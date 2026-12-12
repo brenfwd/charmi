@@ -1,0 +1,722 @@
+// code.mcp: `charmi code mcp`, the verbs of `charmi code` as Model Context Protocol tools over stdio.
+//
+// The protocol is the current revision, 2026-07-28 (modelcontextprotocol.io/specification/2026-07-28): stateless,
+// every request carries `_meta` with the protocol version and the client's capabilities; `server/discover` names the
+// versions and capabilities.  A client of the earlier handshake revisions (2025-11-25, 2025-06-18, 2025-03-26,
+// 2024-11-05) is served too: its `initialize` is answered with the version it asked for, and its requests carry no
+// `_meta` (the spec's "dual-era" server, versioning page).  stdio framing: one JSON message per line; the server exits
+// when stdin closes (the spec's shutdown; there is no shutdown message).  Notifications are accepted and ignored.
+//
+// The front is protocol only.  A tool call becomes the command line it stands for (`code.verbs` says how), and runs as
+// the CLI runs it: a read verb through `code.entry.answer` (the daemon when it is enabled and running, else this
+// process's warm state, refreshed against the disk before each call, `code.warm`), a write verb through
+// `code.write`.  The text content is what the CLI prints on stdout (stderr follows as a second block); a read verb
+// with a `--json` form also returns its records as structured content.  A status of 2 or more (usage, unknown
+// target, no semantic answer) is a tool error, not a protocol error.
+
+import backend.llvm as backend
+import code.entry
+import code.verbs
+import code.verbs.Kind
+import code.verbs.Param
+import code.verbs.Verb
+import code.warm.Counts
+import code.warm.Workspace
+import code.write
+import daemon.client as dclient
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import lsp.io
+import lsp.jsonrpc
+import std.collections.List
+import std.env.Env
+import std.json
+import std.json.JsonRef
+import std.json.NodeKind
+import std.mem
+import usage
+
+/// The revision served statelessly: every request names it in `_meta`.
+const MODERN: []u8 = "2026-07-28"
+/// The handshake revisions served after `initialize`, newest first.
+const LEGACY: [_][]u8 = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+/// The revisions whose tool results may carry `structuredContent`.
+const STRUCTURED: [_][]u8 = ["2026-07-28", "2025-11-25", "2025-06-18"]
+
+const META_VERSION: []u8 = "io.modelcontextprotocol/protocolVersion"
+const META_CAPABILITIES: []u8 = "io.modelcontextprotocol/clientCapabilities"
+const META_SERVER: []u8 = "io.modelcontextprotocol/serverInfo"
+const SERVER_NAME: []u8 = "charmi-code"
+
+const UNSUPPORTED_VERSION: i64 = -32022
+/// How long a client may keep `tools/list` and `server/discover` results: the tools change with the binary only.
+const TTL_MS: []u8 = "3600000"
+
+const INSTRUCTIONS: []u8 =
+    "Semantic queries and refactors for Charmi code, answered by the compiler's language engine. Names are TARGETs: MODULE.NAME[.MEMBER], FILE:NAME, FILE:LINE:WORD, or a bare NAME; every path and line in an answer is a TARGET again. Paths are relative to the server's working directory. Tools that edit files say so in their description; each is one transaction and `undo` restores it."
+
+const NO_VERSION: []u8 =
+    "no protocol version: a request carries `_meta` io.modelcontextprotocol/protocolVersion (2026-07-28), or follows `initialize`"
+
+const USAGE: []u8 =
+    \\usage: charmi code mcp
+    \\
+    \\Serves the verbs of `charmi code` as Model Context Protocol tools on stdin/stdout (one JSON message per line,
+    \\protocol revision 2026-07-28 and the earlier initialize-based revisions).  A harness starts it in the project's
+    \\directory; the process keeps its analyses between calls and exits when stdin closes.  Register it with a
+    \\`.mcp.json` entry {"mcpServers":{"charmi":{"command":"charmi","args":["code","mcp"]}}} (docs/tooling.md).
+    \\
+
+/// What the server holds between messages.
+const Mcp = struct {
+    alloc: mem.Allocator,
+    held: List(Workspace),
+    counts: Counts,
+    mode: dclient.Mode,
+    workers: ?backend.Workers,
+    /// The revision `initialize` agreed on; empty before it (and for a stateless client, which never sends it).
+    legacy: List(u8),
+
+    fn deinit(self: Self) void {
+        let Mcp { alloc: _, held, counts: _, mode: _, workers: _, legacy } = self
+        held.deinit()
+        legacy.deinit()
+    }
+}
+
+/// How the request that is being answered opened.
+const Era = enum { Modern, Legacy }
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn listed(all: [][]u8, v: []u8) bool {
+    for x in all {
+        if x == v { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Replies: each is one line.
+
+/// `{"jsonrpc":"2.0","id":ID,` into `out`.
+fn put_head(out: &mut List(u8), id: []u8) Abort!void {
+    add(out, "{\"jsonrpc\":\"2.0\",\"id\":")?
+    add(out, id)?
+    add(out, ",")
+}
+
+/// An error reply; `data` is JSON text or empty.
+fn put_error(out: &mut List(u8), id: []u8, code: i64, message: []u8, data: []u8) Abort!void {
+    put_head(out, id)?
+    add(out, "\"error\":{\"code\":")?
+    jsonrpc.put_i64(out, code)?
+    add(out, ",\"message\":")?
+    jsonrpc.put_str(out, message)?
+    if data.len > 0 {
+        add(out, ",\"data\":")?
+        add(out, data)?
+    }
+    add(out, "}}\n")
+}
+
+/// A result reply: `body` is the members of the result object (JSON text, no braces).  A stateless reply also names
+/// its type and the server.
+fn put_result(out: &mut List(u8), id: []u8, era: Era, body: []u8) Abort!void {
+    put_head(out, id)?
+    add(out, "\"result\":{")?
+    if era == Era.Modern {
+        add(out, "\"resultType\":\"complete\",\"_meta\":{\"")?
+        add(out, META_SERVER)?
+        add(out, "\":")?
+        put_implementation(out)?
+        add(out, "}")?
+        if body.len > 0 { add(out, ",")? }
+    }
+    add(out, body)?
+    add(out, "}}\n")
+}
+
+/// `{"name":..,"version":..}`.
+fn put_implementation(out: &mut List(u8)) Abort!void {
+    add(out, "{\"name\":")?
+    jsonrpc.put_str(out, SERVER_NAME)?
+    add(out, ",\"version\":")?
+    jsonrpc.put_str(out, usage.VERSION)?
+    add(out, "}")
+}
+
+/// `["2026-07-28","2025-11-25",...]`: every revision this server speaks.
+fn put_supported(out: &mut List(u8)) Abort!void {
+    add(out, "[")?
+    jsonrpc.put_str(out, MODERN)?
+    for v in LEGACY {
+        add(out, ",")?
+        jsonrpc.put_str(out, v)?
+    }
+    add(out, "]")
+}
+
+fn put_unsupported(out: &mut List(u8), id: []u8, requested: []u8) Abort!void {
+    defer var data = List(u8).init(out.alloc)
+    add(&mut data, "{\"supported\":")?
+    put_supported(&mut data)?
+    add(&mut data, ",\"requested\":")?
+    jsonrpc.put_str(&mut data, requested)?
+    add(&mut data, "}")?
+    put_error(out, id, UNSUPPORTED_VERSION, "Unsupported protocol version", data.as_slice())
+}
+
+// ---------------------------------------------------------------------------
+// The handshake and the era of a request.
+
+/// The request's `_meta`.
+fn meta_of(params: ?JsonRef) ?JsonRef {
+    match params {
+        Some(p) => p.get("_meta"),
+        None => None,
+    }
+}
+
+/// How the request opened: Modern when its `_meta` names the revision, Legacy after `initialize`; None (the error is
+/// in `out`) when it is neither or malformed.
+fn era_of(st: &Mcp, params: ?JsonRef, id: []u8, out: &mut List(u8)) Abort!?Era {
+    if meta_of(params) is Some(m) and m.get(META_VERSION) is Some(v) {
+        let ver = v.as_bytes() ?? {
+            put_error(
+                out,
+                id,
+                jsonrpc.INVALID_PARAMS,
+                "`_meta` protocolVersion must be a string",
+                "",
+            )?
+            return Ok(None)
+        }
+        if ver != MODERN {
+            put_unsupported(out, id, ver)?
+            return Ok(None)
+        }
+        if m.get(META_CAPABILITIES) is Some(c) and c.kind() == NodeKind.Object {
+            return Ok(Some(Era.Modern))
+        }
+        put_error(
+            out,
+            id,
+            jsonrpc.INVALID_PARAMS,
+            "`_meta` lacks io.modelcontextprotocol/clientCapabilities",
+            "",
+        )?
+        return Ok(None)
+    }
+    if st.legacy.len() > 0 { return Ok(Some(Era.Legacy)) }
+    put_error(out, id, jsonrpc.INVALID_PARAMS, NO_VERSION, "")?
+    Ok(None)
+}
+
+/// `initialize` (the handshake revisions): agrees on the requested revision when this server speaks it, else
+/// answers its newest.
+fn initialize(st: &mut Mcp, params: ?JsonRef, id: []u8, out: &mut List(u8)) Abort!void {
+    let asked = match params {
+        Some(p) => p.get("protocolVersion"),
+        None => None,
+    }
+    let want = match asked {
+        Some(a) => a.as_bytes(),
+        None => None,
+    } ?? {
+        put_error(out, id, jsonrpc.INVALID_PARAMS, "initialize needs a protocolVersion string", "")?
+        return Ok()
+    }
+    let agreed: []u8 = if listed(&LEGACY, want) { want } else { LEGACY[0] }
+    st.legacy.clear()
+    add(&mut st.legacy, agreed)?
+    defer var body = List(u8).init(out.alloc)
+    add(&mut body, "\"protocolVersion\":")?
+    jsonrpc.put_str(&mut body, agreed)?
+    add(&mut body, ",\"capabilities\":")?
+    put_capabilities(&mut body)?
+    add(&mut body, ",\"serverInfo\":")?
+    put_implementation(&mut body)?
+    add(&mut body, ",\"instructions\":")?
+    jsonrpc.put_str(&mut body, INSTRUCTIONS)?
+    put_result(out, id, Era.Legacy, body.as_slice())
+}
+
+fn put_capabilities(out: &mut List(u8)) Abort!void { add(out, "{\"tools\":{}}") }
+
+/// `server/discover`.
+fn discover(id: []u8, out: &mut List(u8)) Abort!void {
+    defer var body = List(u8).init(out.alloc)
+    add(&mut body, "\"supportedVersions\":")?
+    put_supported(&mut body)?
+    add(&mut body, ",\"capabilities\":")?
+    put_capabilities(&mut body)?
+    add(&mut body, ",\"instructions\":")?
+    jsonrpc.put_str(&mut body, INSTRUCTIONS)?
+    put_cache_hints(&mut body)?
+    put_result(out, id, Era.Modern, body.as_slice())
+}
+
+fn put_cache_hints(out: &mut List(u8)) Abort!void {
+    add(out, ",\"ttlMs\":")?
+    add(out, TTL_MS)?
+    add(out, ",\"cacheScope\":\"public\"")
+}
+
+fn list_tools(id: []u8, era: Era, out: &mut List(u8)) Abort!void {
+    defer var body = List(u8).init(out.alloc)
+    add(&mut body, "\"tools\":")?
+    verbs.put_tools(&mut body)?
+    if era == Era.Modern { put_cache_hints(&mut body)? }
+    put_result(out, id, era, body.as_slice())
+}
+
+// ---------------------------------------------------------------------------
+// Tool calls.
+
+/// The words of `r`: one string, or an array of strings; false when it is anything else.
+fn put_words(r: JsonRef, words: &mut List([]u8)) Abort!bool {
+    if r.as_bytes() is Some(s) {
+        words.push(s)?
+        return Ok(true)
+    }
+    if r.kind() != NodeKind.Array { return Ok(false) }
+    var it = r.items()
+    loop {
+        let x = it.next() ?? break
+        words.push(x.as_bytes() ?? return Ok(false))?
+    }
+    Ok(true)
+}
+
+fn say_arg(err: &mut List(u8), name: []u8, what: []u8) Abort!void {
+    add(err, "error: argument `")?
+    add(err, name)?
+    add(err, "` ")?
+    add(err, what)?
+    add(err, "\n")
+}
+
+/// Standard input carries the protocol here, so a `-` value (stdin to the CLI) cannot be honored.
+fn refuse_stdin(err: &mut List(u8), p: Param, words: [][]u8) Abort!bool {
+    for w in words {
+        if w == "-" {
+            say_arg(err, p.name, "cannot be `-`: standard input carries the protocol; pass a file")?
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// One parameter's words from the call's arguments onto the command line (`words`, then `flags`); false (a message in
+/// `err`) when the argument is of the wrong type or missing.
+fn put_param(
+    p: Param,
+    args: ?JsonRef,
+    words: &mut List([]u8),
+    flags: &mut List([]u8),
+    err: &mut List(u8),
+) Abort!bool {
+    let given = (args ?? return Ok(not p.required)).get(p.name)
+    let r = given ?? {
+        if p.required {
+            say_arg(err, p.name, "is required")?
+            return Ok(false)
+        }
+        return Ok(true)
+    }
+    if p.kind == Kind.Flag {
+        let on = match r.kind() {
+            NodeKind.True => true,
+            NodeKind.False => false,
+            _ => {
+                say_arg(err, p.name, "must be true or false")?
+                return Ok(false)
+            },
+        }
+        if on { flags.push(p.flag)? }
+        return Ok(true)
+    }
+    defer var got = List([]u8).init(words.alloc)
+    if not put_words(r, &mut got)? or
+        (p.kind != Kind.Words and p.kind != Kind.Values and got.len() > 1) {
+        say_arg(
+            err,
+            p.name,
+            if p.kind == Kind.Words or p.kind == Kind.Values {
+                "must be a string or an array of strings"
+            } else {
+                "must be a string"
+            },
+        )?
+        return Ok(false)
+    }
+    if p.required and got.len() == 0 {
+        say_arg(err, p.name, "is required")?
+        return Ok(false)
+    }
+    if refuse_stdin(err, p, got.as_slice())? { return Ok(false) }
+    for w in got.as_slice() {
+        if p.flag.len == 0 {
+            words.push(w)?
+        } else {
+            flags.push(p.flag)?
+            flags.push(w)?
+        }
+    }
+    Ok(true)
+}
+
+/// The arguments no parameter of `v` is named by: the first, or "".
+fn stray_argument(v: Verb, args: ?JsonRef) []u8 {
+    var it = (args ?? return "").entries()
+    loop {
+        let (k, _) = it.next_bytes() ?? return ""
+        var known = false
+        var i: usize = 0
+        while verbs.param_at(v, i) is Some(p) {
+            if p.name == k { known = true }
+            i +%= 1
+        }
+        if not known { return k }
+    }
+}
+
+/// The command line a call of `v` stands for: the verb, its positional words, then its flags.  False (a message in
+/// `err`, the CLI's style) when the arguments do not fit the verb.
+fn command_line(v: Verb, args: ?JsonRef, line: &mut List([]u8), err: &mut List(u8)) Abort!bool {
+    let stray = stray_argument(v, args)
+    if stray.len > 0 {
+        say_arg(err, stray, "is not an argument of this tool (see its inputSchema)")?
+        return Ok(false)
+    }
+    defer var flags = List([]u8).init(line.alloc)
+    line.push(v.name)?
+    var i: usize = 0
+    while verbs.param_at(v, i) is Some(p) {
+        if not put_param(p, args, line, &mut flags, err)? { return Ok(false) }
+        i +%= 1
+    }
+    for f in flags.as_slice() {
+        line.push(f)?
+    }
+    Ok(true)
+}
+
+/// Runs the line the CLI would run; its exit status.  An internal failure is status 70 with a message.
+fn run_line(
+    env: &Env,
+    st: &mut Mcp,
+    v: Verb,
+    line: [][]u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    defer var ds = Diagnostics.init(st.alloc)
+    let result = if v.writes {
+        write.run_line(env, &mut ds, line, st.workers, stdout, stderr)
+    } else {
+        entry.answer(env, &mut ds, st.mode, line, "", &mut st.held, &mut st.counts, stdout, stderr)
+    }
+    match result {
+        Ok(s) => Ok(s),
+        Err(_) => {
+            add(stderr, "error: charmi code: internal failure while answering\n")?
+            Ok(70)
+        },
+    }
+}
+
+/// The records of a `--json` answer (`stdout`, one JSON object per line) as `"records":[...]`.
+fn put_records(out: &mut List(u8), stdout: []u8) Abort!void {
+    add(out, "\"records\":[")?
+    var rest = stdout
+    var first = true
+    while rest.len > 0 {
+        let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let rec = rest.slice(0, nl) ?? ""
+        rest = rest.slice(nl +% 1, rest.len) ?? ""
+        if rec.len == 0 { continue }
+        if not first { add(out, ",")? }
+        first = false
+        add(out, rec)?
+    }
+    add(out, "]")
+}
+
+fn put_text_block(out: &mut List(u8), text: []u8) Abort!void {
+    add(out, "{\"type\":\"text\",\"text\":")?
+    jsonrpc.put_str(out, text)?
+    add(out, "}")
+}
+
+/// A `tools/call` result: what the CLI printed as text (stdout, then stderr as a second block), `isError` for a status
+/// of 2 or more, and `records` (the `--json` answer's lines, or empty) as structured content.
+fn put_tool_result(
+    out: &mut List(u8),
+    id: []u8,
+    era: Era,
+    stdout: []u8,
+    stderr: []u8,
+    status: u8,
+    records: []u8,
+) Abort!void {
+    defer var body = List(u8).init(out.alloc)
+    add(&mut body, "\"content\":[")?
+    if stdout.len > 0 or stderr.len == 0 { put_text_block(&mut body, stdout)? }
+    if stderr.len > 0 {
+        if stdout.len > 0 { add(&mut body, ",")? }
+        put_text_block(&mut body, stderr)?
+    }
+    add(&mut body, "],\"isError\":")?
+    add(&mut body, if status >= 2 { "true" } else { "false" })?
+    if records.len > 0 {
+        add(&mut body, ",\"structuredContent\":{\"status\":")?
+        jsonrpc.put_u64(&mut body, status as u64)?
+        add(&mut body, ",")?
+        put_records(&mut body, records)?
+        add(&mut body, "}")?
+    }
+    put_result(out, id, era, body.as_slice())
+}
+
+/// Whether results of the revision this request speaks may carry structured content.
+fn structured_ok(st: &Mcp, era: Era) bool {
+    era == Era.Modern or listed(&STRUCTURED, st.legacy.as_slice())
+}
+
+/// `tools/call`: the tool's verb runs as the CLI runs it.  A tool that does not exist or a call that is no
+/// CallToolRequest is a protocol error; everything the verb or its arguments get wrong is a tool error.
+fn call_tool(
+    env: &Env,
+    st: &mut Mcp,
+    params: ?JsonRef,
+    id: []u8,
+    era: Era,
+    out: &mut List(u8),
+) Abort!void {
+    let named = match params {
+        Some(p) => p.get("name"),
+        None => None,
+    }
+    let name = match named {
+        Some(n) => n.as_bytes(),
+        None => None,
+    } ?? {
+        put_error(out, id, jsonrpc.INVALID_PARAMS, "tools/call needs a tool `name`", "")?
+        return Ok()
+    }
+    let found = verbs.find(name)
+    let v = match found {
+        Some(f) => f,
+        None => return unknown_tool(out, id, name),
+    }
+    if not v.tool { return unknown_tool(out, id, name) }
+    var args: ?JsonRef = None
+    if params is Some(p) and p.get("arguments") is Some(a) and a.kind() != NodeKind.Null {
+        if a.kind() != NodeKind.Object {
+            put_error(
+                out,
+                id,
+                jsonrpc.INVALID_PARAMS,
+                "tools/call `arguments` must be an object",
+                "",
+            )?
+            return Ok()
+        }
+        args = Some(a)
+    }
+    defer var line = List([]u8).init(st.alloc)
+    defer var stdout = List(u8).init(st.alloc)
+    defer var stderr = List(u8).init(st.alloc)
+    if not command_line(v, args, &mut line, &mut stderr)? {
+        return put_tool_result(out, id, era, "", stderr.as_slice(), 2, "")
+    }
+    let status = run_line(env, st, v, line.as_slice(), &mut stdout, &mut stderr)?
+    // The records of the answer, for a client that reads structured content: the same verb once more with `--json`
+    // (a warm state answers it at once).
+    defer var records = List(u8).init(st.alloc)
+    if v.json and status < 2 and structured_ok(st, era) {
+        line.push(verbs.JSON_FLAG)?
+        defer var ignored = List(u8).init(st.alloc)
+        if run_line(env, st, v, line.as_slice(), &mut records, &mut ignored)? >= 2 {
+            records.clear()
+        }
+    }
+    put_tool_result(out, id, era, stdout.as_slice(), stderr.as_slice(), status, records.as_slice())
+}
+
+fn unknown_tool(out: &mut List(u8), id: []u8, name: []u8) Abort!void {
+    defer var msg = List(u8).init(out.alloc)
+    add(&mut msg, "Unknown tool: ")?
+    add(&mut msg, name)?
+    put_error(out, id, jsonrpc.INVALID_PARAMS, msg.as_slice(), "")
+}
+
+// ---------------------------------------------------------------------------
+// Messages.
+
+/// Answers the message `text` (one line) into `out`: nothing for a notification or a response.
+fn handle(env: &Env, st: &mut Mcp, text: []u8, out: &mut List(u8)) Abort!void {
+    defer var doc = match json.parse_with(st.alloc, text, jsonrpc.parse_options()) {
+        Ok(d) => d,
+        Err(_) => return put_error(out, "null", jsonrpc.PARSE_ERROR, "Parse error", ""),
+    }
+    let root = doc.root()
+    if root.kind() != NodeKind.Object {
+        return put_error(
+            out,
+            "null",
+            jsonrpc.INVALID_REQUEST,
+            "a message is one JSON object per line",
+            "",
+        )
+    }
+    let method = match root.get("method") {
+        Some(m) => m.as_bytes(),
+        None => None,
+    }
+    // A response to a request of ours (this server sends none), or a notification: nothing to answer.
+    let asked = match root.get("id") {
+        Some(i) => i,
+        None => return Ok(),
+    }
+    defer var id = List(u8).init(st.alloc)
+    if asked.kind() == NodeKind.String or asked.kind() == NodeKind.Number {
+        jsonrpc.put_value(&mut id, asked)?
+    } else {
+        return put_error(
+            out,
+            "null",
+            jsonrpc.INVALID_REQUEST,
+            "a request id is a string or a number",
+            "",
+        )
+    }
+    let m = method
+        ?? return put_error(
+            out,
+            id.as_slice(),
+            jsonrpc.INVALID_REQUEST,
+            "a request needs a method",
+            "",
+        )
+    let params = root.get("params")
+    dispatch(env, st, m, params, id.as_slice(), out)
+}
+
+fn dispatch(
+    env: &Env,
+    st: &mut Mcp,
+    method: []u8,
+    params: ?JsonRef,
+    id: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    match method {
+        "initialize" => initialize(st, params, id, out),
+        "ping" => {
+            let era = if meta_of(params) is Some(m) and m.get(META_VERSION).is_some() {
+                Era.Modern
+            } else {
+                Era.Legacy
+            }
+            put_result(out, id, era, "")
+        },
+        "server/discover" | "tools/list" | "tools/call" => {
+            let era = era_of(st, params, id, out)? ?? return Ok()
+            if method == "server/discover" {
+                if era == Era.Modern { discover(id, out) } else { no_method(out, id, method) }
+            } else if method == "tools/list" {
+                list_tools(id, era, out)
+            } else {
+                call_tool(env, st, params, id, era, out)
+            }
+        },
+        _ => no_method(out, id, method),
+    }
+}
+
+fn no_method(out: &mut List(u8), id: []u8, method: []u8) Abort!void {
+    defer var msg = List(u8).init(out.alloc)
+    add(&mut msg, "Method not found: ")?
+    add(&mut msg, method)?
+    put_error(out, id, jsonrpc.METHOD_NOT_FOUND, msg.as_slice(), "")
+}
+
+// ---------------------------------------------------------------------------
+// The loop.
+
+/// Answers the complete lines of `pending` (the last partial one too when `last`), writing each reply; the bytes not
+/// consumed stay.  False when the client has gone (stdout closed).
+fn drain(env: &Env, st: &mut Mcp, pending: &mut List(u8), last: bool) Abort!bool {
+    var at: usize = 0
+    var alive = true
+    loop {
+        let rest = pending.as_slice().slice(at, pending.len()) ?? break
+        let nl = mem.index_of(u8, rest, b'\n')
+        let end = match nl {
+            Some(n) => n,
+            None => if last and rest.len > 0 { rest.len } else { break },
+        }
+        let raw = rest.slice(0, end) ?? ""
+        at +%= end +% 1
+        let text = if raw.len > 0 and raw[raw.len -% 1] == b'\r' {
+            raw.slice(0, raw.len -% 1) ?? ""
+        } else {
+            raw
+        }
+        if text.len == 0 { continue }
+        defer var reply = List(u8).init(st.alloc)
+        handle(env, st, text, &mut reply)?
+        if reply.len() > 0 and not io.write_all(1, reply.as_slice()) {
+            alive = false
+            break
+        }
+    }
+    defer var tail = List(u8).init(st.alloc)
+    add(
+        &mut tail,
+        pending.as_slice().slice(if at < pending.len() { at } else { pending.len() }, pending.len())
+            ?? "",
+    )?
+    pending.clear()
+    add(pending, tail.as_slice())?
+    Ok(alive)
+}
+
+/// `charmi code mcp`: serves the tools until stdin closes.
+pub fn serve(
+    env: &Env,
+    ds: &mut Diagnostics,
+    args: [][]u8,
+    workers: ?backend.Workers,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    if args.len > 0 {
+        let help = *(args.get(0) ?? return Ok(2)) == "--help" or
+            *(args.get(0) ?? return Ok(2)) == "-h"
+        add(if help { stdout } else { stderr }, USAGE)?
+        return Ok(if help { 0 } else { 2 })
+    }
+    let alloc = ds.alloc()
+    defer var st = Mcp {
+        alloc: alloc,
+        held: List(Workspace).init(alloc),
+        counts: Counts.init(),
+        mode: if dclient.auto_start(env)? { dclient.Mode.Start } else { dclient.Mode.IfRunning },
+        workers: workers,
+        legacy: List(u8).init(alloc)
+    }
+    defer var pending = List(u8).init(alloc)
+    loop {
+        if not drain(env, &mut st, &mut pending, false)? { return Ok(0) }
+        match io.read_stdin(-1, &mut pending) {
+            io.Wait.Eof => break,
+            _ => {},
+        }
+    }
+    let _ = drain(env, &mut st, &mut pending, true)?
+    Ok(0)
+}
