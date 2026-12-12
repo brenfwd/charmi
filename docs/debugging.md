@@ -35,7 +35,7 @@ The debugger itself comes from PATH: on macOS, Xcode's `lldb`; on Linux, your di
 | `E!T` | `Ok(5)`, `Err(Range)` | `v r.Ok`, `v r.Err` | `p r.payload.Ok` |
 | enum | `Green`, `Rect({x = 3, y = 4})` | `v sh.Rect.x` | `p sh.payload.Rect.x` |
 | `Map(K, V)` | `len=N` and `[key] = value` | `v map` | `p map` |
-| tuple | `(3, true)` | `v t.0` | `p t.0` does not parse: `p t` |
+| tuple | `(3, true)` | `v t` (`v t.0` does not parse) | `p t` (`p t.0` does not parse) |
 
 Structs, integers, floats, `bool` and references print as they are.  An optional reference `?&T` is a pointer
 (`0x0` is `None`).  lldb names Charmi integer types by their C equivalent (`int` for `i32`).
@@ -68,5 +68,3 @@ there.  Use Xcode's lldb (`charmi lldb ./app`); gdb does not run on Apple Silico
 
 - Optimized builds (`-O2 -g`) show line tables and backtraces, but locals may be `<optimized out>`.
 - A local is listed from the start of its function, before the line that binds it.
-- Decisions: [debugger printers](decisions.md) (`./x d -k 'pretty-printers'`), [expressions and the DWARF
-  language](decisions.md) (`./x d -k 'Debugger expressions'`).

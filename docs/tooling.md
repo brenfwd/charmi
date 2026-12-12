@@ -2,14 +2,13 @@
 
 ## fmt plugins
 
-A project adds its own checks and rewrites to `charmc fmt` with plugins (decision fmt-plugins in
-`docs/decisions/`): Charmi modules that list rules, in the manner of clang-tidy matchers, clippy lints and
-semgrep's `fix`.
+A project adds its own checks and rewrites to `charmc fmt` with plugins: Charmi modules that list rules, in the
+manner of clang-tidy matchers, clippy lints and semgrep's `fix`.
 
 ### A plugin
 
 ```
-// tools/fmt/rules.charmi
+// lint/rules.charmi
 import std.syntax.Rule
 
 pub const rules = [
@@ -96,10 +95,11 @@ match every node, and is an error.  Put a narrow matcher first in `.All`: the re
 matches.  A finding is reported at the method's name for `.Method`, `.MethodOn`, `.Field` (and an `.All` holding
 one, an `.Any` of only them), elsewhere at the code's start.
 
-Except for `where` and `fix` (below), the rules are read as constant data, not run: every field is a literal (a string, an integer, a bool, an enum
+Except for `where` and `fix` (below), the rules are read as constant data, not run: every field is a literal (a string,
+an integer, a bool, an enum
 shorthand) written in the `Rule { ... }` itself, so a plugin cannot do I/O and its result depends only on the
 source.  A `const`, a helper function or `++` is not followed (each is an error naming the field): repeat the
-text.  A plugin is ordinary Charmi that imports `std.syntax.Rule`: `charmc check tools/fmt/rules.charmi`
+text.  A plugin is ordinary Charmi that imports `std.syntax.Rule`: `charmc check lint/rules.charmi`
 type-checks it, and the editor completes `Rule` and its fields.
 
 `charmc fmt` matches one file at a time, without running the type checker (`charmc check` adds sema's types,
@@ -110,7 +110,8 @@ full.  `.Method` does not know types: it skips calls on an imported module but m
 `.MethodOn` to name the receiver's type, which counts only types the file declares, so it can miss: in
 `let a = make()` the type of `a` is not written, and `a.unwrap()` is not matched.  Where a miss matters, use
 `.Method("unwrap")` (every receiver) and silence the exceptions.  A binding counts from the end of its `let`
-inside its block, so `let x = x.unwrap()` and a block's own `x` do not confuse it.  `.Literal` matches every literal of its kind, in tests too (add `skip_tests: true` or
+inside its block, so `let x = x.unwrap()` and a block's own `x` do not confuse it.  `.Literal` matches every literal of
+its kind, in tests too (add `skip_tests: true` or
 `.Not(&.InTest)`).
 
 ### Code: `where` and `fix`
@@ -125,7 +126,7 @@ functions) and is `.Absent` above it; `kid` goes down.  A node
 that is not there (`arg(5)` of a call with two) is `.Absent`, with an empty `text`.
 
 ```
-// tools/fmt/rules.charmi
+// lint/rules.charmi
 import std.syntax.Node
 import std.syntax.Rule
 
@@ -160,7 +161,8 @@ within 10 s (`CHARMI_FMT_PLUGIN_TIMEOUT=SECONDS`, 0 for no limit), the finding i
 the match (`charmc fmt` exits 1), the program's own message is printed above it, and the rules with code are
 skipped for the rest of the run, in every file; a note at the end names them and the later files they were skipped
 in.  A `fix` replaces the match with what it writes, so a `fix` that
-writes nothing deletes it: leave out the matches it cannot fix with `where`.  A plugin whose code does not compile is reported with the compiler's messages, pointing into the plugin;
+writes nothing deletes it: leave out the matches it cannot fix with `where`.  A plugin whose code does not compile is
+reported with the compiler's messages, pointing into the plugin;
 a syntax error inside a rule (a `;` in a closure) is reported where it is.
 
 ### Using plugins
@@ -168,7 +170,7 @@ a syntax error inside a rule (a `;` in a closure) is reported where it is.
 ```
 # charmi.toml
 [fmt]
-plugins = ["tools/fmt/rules.charmi"]   # relative to charmi.toml
+plugins = ["lint/rules.charmi"]   # relative to charmi.toml
 
 [lints]
 no-exit = "forbid"                     # "allow" (off), "lint" or "forbid": overrides the rule's action
@@ -206,9 +208,12 @@ warning[X0102]: is_some on an option
 ```
 
 a `.Lint` is warning X0102, a `.Forbid` error X0101 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
-fmt`.  `.Rewrite` rules are left to `charmc fmt` and `charmi code fix` (below).  Every file of the package is checked (not the standard library
-or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration such as a
-slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
+fmt`.  `.Rewrite` rules are left to `charmc fmt` and `charmi code fix` (below).  Every file of the package is checked
+(not the standard library
+or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration
+such as a
+slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language
+server).
 
 ### In `charmi code fix`: typed rewrites, verified, to a fixed point
 
@@ -221,7 +226,12 @@ src/main.charmi:6:18: skipped `list-len`: the result would not type-check; rolle
 charmi code fix: 411 rewrites in 12 of 40 files (list-len 411); skipped 1 site (listed above)
 ```
 
-Every write verb of `charmi code` is one transaction (`charmc/src/code/txn.charmi`): the plan is made on the files as read, each file is compared with that text right before writing (a file that changed since: exit 4, nothing written), the pre-images go to `target/charmi-code/txn/ID/`, then the files are written one by one through a temporary file and a rename; a failed write restores the others.  `charmi code undo [ID]` restores the pre-images of the last (or of that) transaction and leaves, and lists, a file that changed since.  A dirty git or jj tree is never refused: the journal is the protection.  A journal left `pending` by a killed process is rolled back at the next write.
+Every write verb of `charmi code` is one transaction: the plan is made on the files as read, each file is compared with
+that text right before writing (a file that changed since: exit 4, nothing written), the pre-images go to
+`target/charmi-code/txn/ID/`, then the files are written one by one through a temporary file and a rename; a failed
+write restores the others.  `charmi code undo [ID]` restores the pre-images of the last (or of that) transaction and
+leaves, and lists, a file that changed since.  A dirty git or jj tree is never refused: the journal is the protection.
+A journal left `pending` by a killed process is rolled back at the next write.
 
 The passes repeat until one applies nothing (at most 8): overlapping matches keep the outer one, and the next pass
 rewrites the inner one.  A file that comes back to an earlier text is a cycle: the rules that undo each other are
@@ -235,11 +245,11 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 | `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it |
 | `--dry-run` (`--full`), `--check` | print the unified diff (its first 12 KiB; `--full`: all) instead of writing, for every mode (a package or workspace, `--rule`, `builtin:` rules, `-e`, compiler fixes; exit 0); `--check` is the same and exits 1 when something is pending |
 | `-v`, `--verbose` | also list the files without fixes (by default only files with fixes get an `applied N fixes to PATH` line, then one `charmi code fix: ...` summary line per kind: rewrites by rule, compiler fixes) |
-| `--verify=parse` | each file alone, its passes only parsed, files in parallel on the native workers (fmt.fixpoint) |
-| `--stats` | the counted work: `fix-stats: files= prefiltered= parses= passes= analyses= rewrites= rolled_back= cycles= parallel=` |
+| `--verify=parse` | each file alone, its passes only parsed, files in parallel on the native workers |
+| `--stats` | the counted work: `fix-stats: files= prefiltered= parses= passes= analyses= fix_analyses= rewrites= rolled_back= cycles= parallel=` |
 
 Files named on the command line without any of the rules' required words are neither analyzed nor parsed (the
-prefilter).  Decision `fx-typed`.
+prefilter).
 
 The stages after the typed rewrites need no analysis per file:
 
@@ -251,7 +261,7 @@ The stages after the typed rewrites need no analysis per file:
 T0909 is not a `charmi fmt` built-in: whether `x?` unwraps an option or an error union is sema's answer, and fmt
 reads one file without types.
 
-The engine is `charmc/src/tools/fix/typed.charmi`; the driver is `charmc/src/lsp/fixcmd.charmi`:
+For work on Charmi itself: the engine is `charmc/src/tools/fix/typed.charmi`, the driver `charmc/src/lsp/fixcmd.charmi`:
 
 | API | What it does |
 |---|---|
@@ -266,10 +276,10 @@ The engine is `charmc/src/tools/fix/typed.charmi`; the driver is `charmc/src/lsp
 
 ### One-off migrations: `charmi code fix` with an inline rule
 
-A change that breaks downstream code (a rename, a moved module) is migrated by a rule written inline and run once:
-nothing is checked in, and the changelog entry of the change gives each downstream app the rule to run.  The rule is
-typed and verified as above, `--dry-run` previews it, and `--rule -` reads the plugin from standard input (as `./x try`
-reads a program).  Copy-paste form; `on: .Code(..)` matches an expression, a type or an `import` line, `$t` is a
+A change that breaks code (a rename, a moved module) is migrated by a rule written inline and run once: nothing
+needs to be checked in.  The rule is typed and verified as above, `--dry-run` previews it, and `--rule -` reads the
+plugin from standard input.
+Copy-paste form; `on: .Code(..)` matches an expression, a type or an `import` line, `$t` is a
 hole, and a rule with no `fix`/`where` code needs no build:
 
 ```
@@ -277,45 +287,41 @@ charmi code fix --rule - --dry-run <<'EOF'
 import std.syntax.Rule
 
 pub const rules = [
-    Rule { name: "import-inbox", on: .Code("import std.fiber.Inbox"), action: .Rewrite, message: "now std.sync.Channel", rewrite: "import std.sync.Channel" },
-    Rule { name: "import-inbox-rx", on: .Code("import std.fiber.InboxReceiver"), action: .Rewrite, message: "now std.sync.Receiver", rewrite: "import std.sync.Receiver" },
-    Rule { name: "import-inbox-tx", on: .Code("import std.fiber.InboxSender"), action: .Rewrite, message: "now std.sync.Sender", rewrite: "import std.sync.Sender" },
-    Rule { name: "inbox", on: .Code("Inbox($t)"), action: .Rewrite, message: "now Channel", rewrite: "Channel($t)" },
-    Rule { name: "inbox-rx", on: .Code("InboxReceiver($t)"), action: .Rewrite, message: "now Receiver", rewrite: "Receiver($t)" },
-    Rule { name: "inbox-tx", on: .Code("InboxSender($t)"), action: .Rewrite, message: "now Sender", rewrite: "Sender($t)" },
+    Rule { name: "import-counter", on: .Code("import util.Counter"), action: .Rewrite, message: "moved", rewrite: "import shapes.Counter" },
+    Rule { name: "counter-len", on: .Code("Counter.size($c)"), action: .Rewrite, message: "now len", rewrite: "Counter.len($c)" },
 ]
 EOF
 ```
 
-Drop `--dry-run` to write.  For one pattern, no plugin: `charmi code fix -e 'InboxSender($t) => Sender($t)' --dry-run`.  The
-example is the `std.fiber.Inbox` to `std.sync.Channel` rename, run by `tests/lsp/test_fix_inline_rule.py`.
+Drop `--dry-run` to write.  For one pattern, no plugin: `charmi code fix -e 'Counter.size($c) => Counter.len($c)'
+--dry-run`.
 
-After a rename the code no longer type-checks (`N0004 no associated function named `new``): that is the case these
-rules exist for.  `charmi code fix` then matches the rules by syntax, without types, keeps each rewrite that adds no
-error, and says whether the program type-checks afterwards; `--typed` refuses instead.  Every module of the package
-is matched, also those only tests reach (`*_test_support` files).  A rename of an associated function takes two
-rules per type, the bare and the qualified name:
+After a rename the code no longer type-checks (`N0004 no associated function named `make` in `util.Counter``): that is
+the case these rules exist for.  `charmi code fix` then matches the rules by syntax, without types, keeps each rewrite
+that adds no error, and says whether the program type-checks afterwards; `--typed` refuses instead.  Every module of
+the package is matched, also those only tests reach.  A rename of an associated function takes two rules per type,
+the bare and the qualified name:
 
 ```
 charmi code fix --rule - --dry-run <<'EOF'
 import std.syntax.Rule
 
 pub const rules = [
-    Rule { name: "zlib", on: .Code("Zlib($t).new($..a)"), action: .Rewrite, message: "now init", rewrite: "Zlib($t).init($..a)" },
-    Rule { name: "zlib-m", on: .Code("$m.Zlib($t).new($..a)"), action: .Rewrite, message: "now init", rewrite: "$m.Zlib($t).init($..a)" },
-    // A call through a local alias (`const Zlib = pipe.Zlib(pipe.Leb128)`) is matched by the alias's name.
-    Rule { name: "zlib-alias", on: .Code("Zlib.new($..a)"), action: .Rewrite, message: "now init", rewrite: "Zlib.init($..a)" },
+    Rule { name: "counter", on: .Code("Counter.make($..a)"), action: .Rewrite, message: "now init", rewrite: "Counter.init($..a)" },
+    Rule { name: "counter-m", on: .Code("$m.Counter.make($..a)"), action: .Rewrite, message: "now init", rewrite: "$m.Counter.init($..a)" },
+    // A call through a local alias (`const C = util.Counter`) is matched by the alias's name.
+    Rule { name: "counter-alias", on: .Code("C.make($..a)"), action: .Rewrite, message: "now init", rewrite: "C.init($..a)" },
 ]
 EOF
 ```
 
 Syntax matching does not follow an alias: a call left behind shows as the same `N0004` in `charmi check`, and the
-note says so.  `tests/lsp/test_fix_migrate.py` runs this case.
+note says so.
 
 ### Migrating to a new charmc
 
 1. Nothing to prepare: a dirty tree is fine, and `charmi code undo` restores the last write.
-2. Read the changelog entries between your charmc and the new one: a breaking change carries its inline rule (above).
+2. Write the inline rule for each breaking change (above).
 3. Run each rule with `--dry-run`, read it, then without `--dry-run`; a site that would not type-check is skipped and
    listed: fix those by hand.
 4. `charmi code fix` (no options): the compiler's machine-applicable fixes and the package's `[fmt] plugins` rewrites,
@@ -385,17 +391,18 @@ EOF
 
 prints the findings (each rewrite as a `rewrite:` line) and the diff of the rewritten files; `--rewrite` writes
 the rewrites.  The rules are kept under `build/fmt-try/` (the first output line names the file, which mistakes in
-the rules point at), ready to move to `tools/fmt/`.
+the rules point at), ready to move to `lint/`.
 
 ### Testing a rule
 
 A rewrite rule (a plugin's or a built-in one) states its `examples` beside it: whole programs, `before` and
-`after`.  The harness (`tests/charmc/fix_harness.py`; `tests/charmc/test_fix_examples.py` runs it over the built-in
+`after`.  For work on Charmi itself, the harness (`tests/charmc/fix_harness.py`; `tests/charmc/test_fix_examples.py`
+runs it over the built-in
 rules and `tests/fix_harness/`) checks each example against four promises:
 
 | Promise | Fails when |
 |---|---|
-| the rewrite matches | one `charmc fmt --rule FILE --fix` of `before` is not `after` |
+| the rewrite matches | one `charmc code fix --rule FILE` of `before` is not `after` |
 | a second run is a no-op | the result of the first run changes again |
 | comments survive | a `//` comment of `before` is missing from the result |
 | the result type-checks | `charmc check` rejects `before` or `after` |
@@ -409,7 +416,7 @@ rewrite that failed; 2 a usage error or a mistake in a plugin or in `[fmt]`.
 
 ## Built-in rules
 
-charmc ships lint rules of its own (decision builtin-lints), on in every package (a directory with a
+charmc ships lint rules of its own, on in every package (a directory with a
 `charmi.toml`) without a setting: `charmc fmt` (and `--check`), `charmc check` and the language server report
 them as they report a plugin's rules, and `[lints]` and `// fmt-allow:` turn them off.  Code outside a
 package (a lone file, the compiler's test corpus) is not linted.  They read the syntax only, so `charmc fmt` and
@@ -442,10 +449,11 @@ plugin rule with a built-in rule's name takes its place.
 
 | Rule | Group | Finds | Fix |
 |---|---|---|---|
+| `unformatted` | style | a file `charmi fmt` would change (shows the diff) | - (`charmi fmt` formats it) |
 | `self-assign` | correctness | `x = x` | removes it |
-| `option-release` | correctness | `errdefer if x is Some(v) { v.deinit() }` (also `defer`; rejected, T0806) | `errdefer x.deinit()` (D-option-release) |
+| `option-release` | correctness | `errdefer if x is Some(v) { v.deinit() }` (also `defer`; rejected, T0806) | `errdefer x.deinit()` |
 | `sort-with` | correctness | `xs.sort_by(less)` (also `sort_by_ctx`, `sort_unstable_by`, `sort_unstable_by_ctx`): renamed `sort_with*`; `sort_by(.field)` is the key-path sort | the method renamed |
-| `abort-for-fatal` | style | `unsafe { process.abort() }` alone in a block | `process.fatal("unreachable")`: safe, `never`, prints the location (D-safe-fatal) |
+| `abort-for-fatal` | style | `unsafe { process.abort() }` alone in a block | `process.fatal("unreachable")`: safe, `never`, prints the location |
 | `errdefer-discard` | style | `errdefer _ = x.m()` | `errdefer x.m()` |
 | `compound-assign` | style | `x = x + y` (also `-`, `*`, `&`, `\|`, `^`, `+%`, `-%`, `*%`) | `x += y` |
 | `bool-compare` | style | `c == true`, `c != false`, `c == false` | `c`, `not c` |
@@ -490,10 +498,11 @@ cognitive-complexity = 30
 A dispatch `match` is exempt by itself: for `too-long-fn`, a `match` of at least 6 arms that are all simple (no
 `if`, loop, closure or nested `match`, and one expression or at most 3 statements) counts 3 lines, however long;
 one heavy arm makes it count in full.  `cognitive-complexity` scores any `match` +1 in all, as Sonar scores a
-`switch`; branching inside an arm counts with its nesting.  A genuine exception (a generated table) takes `// fmt-allow: too-long-fn REASON` above the
-function; without the reason the comment silences nothing.  In std and charmc/src the rules are a ratchet
-(`./x style-lint`, tools/style-lint-baseline.tsv): each existing offender has a row with its measure, and CI
-fails on a new offender or one that grew; a function that shrank must lower its row with `./x style-lint --update`.
+`switch`; branching inside an arm counts with its nesting.  A genuine exception (a generated table) takes `// fmt-allow:
+too-long-fn REASON` above the
+function; without the reason the comment silences nothing.  In Charmi's own std and charmc/src the rules are a ratchet
+(`./x style-lint`, tools/style-lint-baseline.tsv): each existing offender has a row with its measure, a new offender
+or one that grew fails, and a function that shrank lowers its row with `./x style-lint --update`.
 
 A rule matches only the shapes its fix keeps the meaning of: `compound-assign` and `self-assign` only places
 without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` only a loop whose bound cannot change inside (a literal,
@@ -505,7 +514,7 @@ their help says what to do.
 Not rules, because the compiler already warns: an unused `E!T` (T0905), a local shadowing an import (N0009), a
 variant constructor named alone (T0108), a `defer` that never runs (L0204); and a narrowing `as` is an error
 (T0402).  A `defer x.close()` whose `close` returns `E!T` drops the error silently; no rule reports it yet, since
-a linear `x` has no way to drop the error on purpose inside `defer` (the backlog's entry).
+a linear `x` has no way to drop the error on purpose inside `defer`.
 
 ### Writing rules
 
@@ -515,12 +524,13 @@ decision (a name, a doc comment, a split, an owner); its `help` then says exactl
 matches only the shapes whose fix keeps the meaning, and runs twice to the same result (its fix is not matched
 again).
 
-## `charmi code`: semantic queries for agents
+## `charmi code`: semantic queries
 
-`charmi code VERB TARGET...` answers from the language server's engine (the same code as the editor), one-shot and in
+`charmi code --help` lists the verbs and targets (`charmi help code` does not).  `charmi code VERB TARGET...` answers
+from the language server's engine (the same code as the editor), one-shot and in
 process: `find`, `refs`, `hover`, `doc`, `members`, `outline`, `symbols`, `diag`, `actions`, `status`, and `q` (one verb
-per stdin line, one session).  `./x hover|def|sig|check FILE` forward to it (`code hover|find|doc|diag`).  The design
-and its next steps (transactions, fix ids, a daemon, disk tiers) are docs/design/agent-lsp-cli.md.
+per stdin line, one session); the write verbs are `fix`, `imports`, `rename`, `move`, `apply` and `undo` (below).  In
+the Charmi repository, `./x hover|def|sig|check FILE` forward to it (`code hover|find|doc|diag`).
 
 ```
 charmi code find std.fs.Fs.write_file             # MODULE.NAME[.MEMBER]: definition range, signature, doc, uses by file
@@ -533,10 +543,12 @@ charmi code diag src --code T0001 --json          # compiler diagnostics; exit 1
 ```
 
 A bare `NAME` names a declaration under the working directory; several candidates exit 2 and are listed
-(`path:line:name`).  Text output is `./x grep`-shaped: the path once, then `  LINE [decl A-B] source`; every printed
-`path` + `LINE` is a TARGET again.  `--json` prints versioned NDJSON (`{"v":1,"t":"ref","path":..,"line":..,"at":"path:line:word",...}`,
+(`path:line:name`).  Text output is grep-shaped: the path once, then `  LINE [decl A-B] source`; every printed
+`path` + `LINE` is a TARGET again.  `--json` prints versioned NDJSON
+(`{"v":1,"t":"ref","path":..,"line":..,"at":"path:line:word",...}`,
 the last record `{"t":"summary"}`).  A truncated answer ends with the flag that gives the rest (`+17 refs: --in DIR`).
-`--stats` prints the counted work on stderr (`analyses= docs= bytes_out=`).  Exit codes: 0 answered, 1 findings, 2 usage
+`--stats` (after the verb) prints the counted work on stderr (`analyses= docs= bytes_out=`).  Exit codes: 0 answered, 1
+findings, 2 usage
 or an unknown or ambiguous target, 5 no semantic answer (the file does not analyze).  `refs` and `find` analyze every
 package file that spells the name, so over the compiler's own tree they take as long as a `charmi check`.
 
@@ -545,7 +557,8 @@ package file that spells the name, so over the compiler's own tree they take as 
 `[lints]` of charmi.toml is the one place that sets how strict a package is.  Every command that analyzes the package
 (`check`, `check --tests`, `build`, `run`, `test`, `package`'s builds, the language server and `charmi code diag`)
 runs the built-in rules and the plugins' rules at these levels and fails on a `forbid` finding; none skips them.
-Formatting is a lint: the built-in rule `unformatted` (group `style`, a warning by default) finds a file that `charmi fmt`
+Formatting is a lint: the built-in rule `unformatted` (group `style`, a warning by default) finds a file that `charmi
+fmt`
 would change, shows the diff and is fixed by `charmi fmt` (in the editor, by its quick fix).
 
 ```toml
@@ -557,19 +570,22 @@ pedantic = "warn"            # a group: opt-in groups are turned on this way
 ```
 
 A rule's own setting wins over its group's, which wins over `level`.  `level` takes "warn" or "forbid"; it moves the
-rules that are on (a rule that is off stays off).  Findings are warning X0102 or error X0101, identical in every command;
+rules that are on (a rule that is off stays off).  Findings are warning X0102 or error X0101, identical in every
+command;
 `// fmt-allow: NAME` silences one place, `// fmt: ignore-file` a whole file (formatting included).  A misspelt name is
-error X0104 with a "did you mean".  There is no other table for this: `[fmt.rules]` is gone (`[fmt]` keeps `plugins`,
-`export`, `groups` and `limits`); a package migrates with `sed -i 's/^\[fmt\.rules\]/[lints]/' charmi.toml`.
+error X0104 with a "did you mean".  There is no other table for this (`[fmt]` keeps `plugins`,
+`export`, `groups` and `limits`; `[fmt.rules]` is error X0104).
 
 A clean file is remembered by its content (the build cache, namespace `fmt`, keyed by the text, the loaded rules and the
-compiler; `CHARMI_NO_CACHE` turns it off), so a repeated build re-lints only the files that changed.  The formatter runs once
+compiler; `CHARMI_NO_CACHE` turns it off), so a repeated build re-lints only the files that changed.  The formatter runs
+once
 per changed file.
 
 ## Lints in charmi.toml: file size and `unsafe`
 
-Two package rules (both in the same `[lints]` and `[audit]` tables) run on **every** `charmc check`, `build`, `run` and `test`, and in the language server, as errors
-(decision manifest-lints).  Neither is on in a package that does not ask: `charmi new` / `charmi init` write both.
+Two package rules (in the `[lints]` and `[audit]` tables) run on **every** `charmc check`, `build`, `run` and `test`,
+and in the language server, as errors.  Neither is on in a package that does not ask: `charmi new` / `charmi init` write
+both.
 Cargo's `[lints]` and `cargo deny` are the nearest tools; `go vet` has no such limit.
 
 ```toml
@@ -587,14 +603,15 @@ of charmi.toml is 1000", with the help to split it into modules.  A generated ta
 root package's own files count (not dependencies, not std).
 
 `deny_unsafe` (F0002) names each site: "an `unsafe` block in module `main` is outside `[audit] allow_unsafe`", at the
-`unsafe` keyword.  It is `charmc audit --deny-unsafe` run on every compile, with the same detection and the same
+`unsafe` keyword.  It is `charmi audit --deny-unsafe` run on every compile, with the same detection and the same
 `allow_unsafe` entries (spec 7.6, "Audit policy"); std is always allowed, and so is a dependency or module listed.  A
-`[lints]` key other than `max_file_lines`, a value that is not a whole number from 1, or a `deny_unsafe` that is not
-`true` or `false` is `K0001`.
+`max_file_lines` that is not a whole number from 1, a `deny_unsafe` that is not `true` or `false`, or a `[lints]`
+value that is not a string (other than `max_file_lines`) is `K0001`.
 
 ## Renames and moves
 
-`charmi code rename` and `charmi code move` are the language server's rename and reference index behind a command, over every
+`charmi code rename` and `charmi code move` are the language server's rename and reference index behind a command, over
+every
 module file and Markdown ```` ```charmi ```` block under the given paths (default: the workspace or package here):
 
 ```
@@ -608,7 +625,7 @@ EOF
 charmi code move src/lexer.charmi src/front/lexer.charmi
 charmi code move src/util.charmi:next src/shapes.charmi   # a declaration to another module
 charmi code move --batch moves.tsv                         # many at once: DECL<TAB>DEST.charmi per line (or `apply -`)
-charmi code move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preserving split: users untouched
+charmi code move --keep-forwarders src/util.charmi:next src/shapes.charmi   # users untouched
 ```
 
 - **Exact.**  Each file that spells the name is analyzed, and only occurrences that refer to the def are edited: a
@@ -616,9 +633,11 @@ charmi code move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-pre
   analyzed as a module beside its file; a block that mentions the name but does not analyze is listed, not edited.
 - **Refused, nothing written**: the editor's checks (a keyword, a built-in type name, an extern function, a name in
   a macro's raw tokens), and a new name that is taken or would hide the def in any file that uses it.
-- **One transaction** (`charmc/src/code/txn.charmi`): `--dry-run` prints the diff (`--full`: all of it), `--check` exits 1 when edits are pending, a commit is compare-and-swap (a file that changed while planning: exit 4), and `charmi code undo` restores it.  The report counts the errors of the checked modules before and after (`errors 0 -> 0`) and names the transaction.
+- **One transaction**: `--dry-run` prints the diff (`--full`: all of it), `--check` exits 1 when edits are pending, a
+  commit is compare-and-swap (a file that changed while planning: exit 4), and `charmi code undo` restores it.  The
+  report counts the errors of the checked modules before and after (`errors 0 -> 0`) and names the transaction.
 - **Verified before writing** (a rename): each analysis the plan came from is repeated in memory with the new
-  texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
+  texts as overlays (the same check `charmi code fix` makes), all at once; one with more errors than before
   refuses the rename and names the first new error, exit 1, nothing written.  A declaration move is verified the
   same way; a module move is checked after the commit and its transaction rolled back.  Verification is not optional.
 - **Members of a constructed type** are found by the constructor's name (`std.collections.List.init_like`,
@@ -629,11 +648,14 @@ charmi code move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-pre
 - **Not yet**: a name spelled in a macro's `quote` template (`fmt`'s `format.Formatted(..).init(args)`): the
   index does not link template tokens, so verification refuses the rename.  Edit the template by hand first,
   then rename: the expansions' errors that edit makes are gone after the rename, so the check passes.
-- **Batch** (`charmi code apply -`, `rename TARGET NEW` and `move DECL DEST` lines on standard input; consecutive lines of one verb are planned and verified together, each run is one transaction): a line that names no def, or a NEW that is not beside OLD (a move), refuses the whole run with every such line.
+- **Batch** (`charmi code apply -`, `rename TARGET NEW` and `move DECL DEST` lines on standard input; consecutive lines
+  of one verb are planned and verified together, each run is one transaction): a line that names no def, or a NEW that
+  is not beside OLD (a move), refuses the whole run with every such line.
 - **`move`** rewrites each import of the module and of its items (`import lexer.Token` becomes `import
   front.lexer.Token`); when the last segment changes, the uses of the name a plain import binds are renamed too.
   A relative import of the module is refused.
-- **`move DECL DEST.charmi`** (DECL as `rename` takes it: `charmi code move src/util.charmi:next src/shapes.charmi`) cuts
+- **`move DECL DEST.charmi`** (DECL as `rename` takes it: `charmi code move src/util.charmi:next src/shapes.charmi`)
+  cuts
   the declaration with the comment (`///` and `//`) and `@attribute` lines right above it (not the file's leading
   comment), appends it to DEST (`pub(package)` added after its attributes when it was private; `pub` when DEST is in
   another package), and gives DEST the source's imports it uses and an `import` of each source item it uses (made
@@ -647,7 +669,7 @@ charmi code move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-pre
   on a dry run or a refusal).  Markdown blocks are not edited by a declaration move.
 - **`--keep-forwarders`** (a declaration move, or a batch): the source keeps `const NAME = dest.NAME` (with its
   docs and visibility; a fn with comptime or default parameters gets a wrapper fn that calls `dest.NAME`) and an
-  `import dest`, and no user is rewritten: the split of a std module that keeps its API.
+  `import dest`, and no user is rewritten: a split of a module that keeps its API.
 - **`move --batch FILE`**: each line `DECL<TAB>DEST.charmi` (`#` comments), planned together against the files as
   they are and verified once.  Declarations that move together keep working: a moved one that uses another is
   given an import of it only when they go to different modules, and a reference inside a moved text is edited
@@ -659,7 +681,7 @@ charmi code move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-pre
 - Cost: one analysis per package that has a file spelling a name, from its entry module (every module whose `test`
   blocks it checks is indexed from it), one for the standard library's files (a document importing each), one per
   file no such analysis reached (a test file in no package), and as many again to verify; the summary counts
-  them.  `std.fs.Fs.write_file` over `std charmc/src tests examples docs`: see docs/checklists/w23-fx-rename.md.
+  them.
 - **The tree's std**: the library is the `std` above the first PATH (else the working directory), as charmc
   finds its own above the working directory; `CHARMI_STDLIB` still wins.  So a rename in a worktree edits that
   worktree's `std`, whichever charmc runs it.
@@ -676,7 +698,8 @@ docs/std/30-typed-sql.md "Editor support".
 
 ## Fuzzing the front end
 
-`tools/fuzz/front.py` is a mutation fuzzer for charmc's lexer, parser, checker, formatter and language server.  It
+For work on Charmi itself.  `tools/fuzz/front.py` is a mutation fuzzer for charmc's lexer, parser, checker, formatter
+and language server.  It
 takes the Charmi files under `tests/run`, `docs/by-example` and `examples`, and mutates and recombines them: token
 deletion and duplication, lines spliced in from another file or swapped, literals and operators swapped, a token
 wrapped in thousands of parentheses, blocks or unary operators, unicode in strings, identifiers and comments, and
@@ -701,14 +724,16 @@ Findings are deduplicated by signature (the oracle and the first failure line wi
 taken out); the first input with a new signature is shrunk by delta debugging (lines, then tokens) to a minimal
 input with the same signature, and both go to `build/fuzz/front/<hash>/` (`input.charmi`, `min.charmi`,
 `info.json`).  It uses `build/dev/charmc` when built (`--charmc` or `$CHARMC` choose another).  Each charmc
-child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), in chunks of a few thousand.
+child has a 30 s timeout; run campaigns in chunks of a few thousand.
 
-`tests/unit/test_fuzz_front.py` runs a fixed-seed campaign of 100 inputs; a regression it finds replays with
+`tests/unit/test_fuzz_front.py` runs a fixed-seed campaign (100 inputs, 30 in the quick tier); a regression it finds
+replays with
 `--seed 20261116 --print INDEX`.
 
 ## Fuzzing the SQL parser
 
-The SQL parser and checker of `std.db.orm` run at compile time on macro tokens, so `tools/fuzz/sql.py` feeds them
+For work on Charmi itself.  The SQL parser and checker of `std.db.orm` run at compile time on macro tokens, so
+`tools/fuzz/sql.py` feeds them
 through the conformance runner (`tools/sqlconf`): a seeded grammar generator of valid SQLite (CTEs, windows, upsert,
 RETURNING, every join, CASE, collations, deep nesting), token soup, and mutations of the generated and
 `tests/sql` statements (delete, swap, duplicate, truncate, unbalanced quotes, huge literals).  Each statement is
@@ -729,8 +754,8 @@ first, only when needed:
 const WEB = @embed_dir("../web/dist", build = "bun run build")
 ```
 
-Before (fridgie's Makefile): `make web` then `charmi build`, with `test -d web/dist || (cd web && bun run build)`
-in front of `check`, `test` and `smoke`; a stale `dist` was embedded silently.  After: `charmi build`.
+Without it, a Makefile runs `make web` before `charmi build`, and a stale `dist` is embedded silently.  With it, `charmi
+build` is enough.
 
 - The command runs with `sh -c` in the directory's parent (`web/`), with the compiler's environment, and prints
   `Building web/dist (bun run build)` on standard error when it runs.
@@ -770,53 +795,49 @@ in front of `check`, `test` and `smoke`; a stale `dist` was embedded silently.  
 variables decide whether it runs again.  Undeclared dependencies (a global tool upgrade other than the program's
 `--version`, a program under `node_modules`, a file outside its directory) are not seen: name them in `inputs` or
 `env`.  A step is stopped after
-30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
+30 minutes.
 
-## The comptime data pipeline: generators, fetched inputs, large data
+## Generators and fetched inputs
 
-A `[[build.generate]]` generator turns data files into Charmi modules at build time, in the comptime evaluator.
-Tuff (a Minecraft server) has 14 of them over the vanilla server's data; this section is the plan for what they
-still work around, with Tuff's generators as the before/after.  Each part says **landed** or **planned**.
-
-**Reads are tracked, not listed (landed).**  `input.read("data/x.json")` reads any file of the package (below
-`charmi.toml`'s directory, never outside it), as does a plain `@embed_file` in the generator's modules, and every file a run reads is recorded with its hash in the cache
-entry, as every `.charmi` file it imports is: an edit to one runs the generator again, an edit to anything else
-does not.  `inputs` is needed only for the files a generator enumerates (`for f in input.files`, globs such as
-`tags/**/*.json`).
-
-Before (Tuff's charmi.toml, `tool_table`; 14 entries, about 170 lines, most listing a helper module too):
+A `[[build.generate]]` generator turns data files into Charmi modules at build time, in the comptime evaluator
+(spec 7.6 "Generators" has the full rules):
 
 ```toml
 [[build.generate]]
-name = "tool_table"
-module = "tuff.gen.tools"
-inputs = [
-    "src/tuff/registry/data/vanilla/tools.json",
-    "src/tuff/registry/data/vanilla/tags/block/**/*.json",
-    "src/tuff/registry/data/vanilla/ids/block.txt",
-    "src/tuff/registry/data/vanilla/ids/item.txt",
-    "src/tuff/gen/table.charmi",
-]
+name = "words"
+module = "gen.words"              # a module of the package with `pub fn generate(comptime input: GenInput) void`
+inputs = ["tags/**/*.json"]       # only what the generator enumerates
 ```
 
-After: the files it reads by name and the helper module drop out; the enumerated glob stays.
+```charmi
+// src/gen/words.charmi
+import std.build.gen
+import std.meta.text
 
-```toml
-[[build.generate]]
-name = "tool_table"
-module = "tuff.gen.tools"
-inputs = ["src/tuff/registry/data/vanilla/tags/block/**/*.json"]
+pub fn generate(comptime input: gen.GenInput) void {
+    comptime {
+        var total: usize = input.read("data/words.txt").len     // any file of the package, by name
+        for f in input.files { total += f.data.len }             // the files `inputs` matched
+        gen.write("sizes.charmi", text.fmt("pub const TOTAL_BYTES: usize = {}\n", total))
+    }
+}
 ```
 
-(A generator's `.charmi` imports never needed listing: the key has always covered the package's `.charmi` files.)
+The program then says `import sizes` and reads `sizes.TOTAL_BYTES`.
 
-**Fetched inputs: `[[build.fetch]]` (landed).**  Tuff downloads the 62 MB vanilla server jar with Java
-(`tools/regen-vanilla.sh`).  With `[[build.fetch]]`:
+**Reads are tracked, not listed.**  `input.read("data/x.json")` reads any file of the package (below `charmi.toml`'s
+directory, never outside it), as does a plain `@embed_file` in the generator's modules, and every file a run reads is
+recorded with its hash in the cache entry, as every `.charmi` file it imports is: an edit to one runs the generator
+again, an edit to anything else does not.  `inputs` is needed only for the files a generator enumerates
+(`for f in input.files`, globs such as `tags/**/*.json`); adding or removing a matching file runs it again.
+
+**Fetched inputs: `[[build.fetch]]`.**  A large file a program needs at build time (a data set, a vendor's release
+archive) is named by URL and SHA-256 instead of being checked in:
 
 ```toml
 [[build.fetch]]
-name = "vanilla"
-url = "https://piston-data.mojang.com/v1/objects/<sha1>/server.jar"
+name = "dataset"
+url = "https://example.com/releases/data.zip"
 sha256 = "..."
 ```
 
@@ -826,7 +847,7 @@ sha256 = "..."
   interrupted download removes the temporary file and fails (`K0207`) without leaving a cache entry.
   `--offline` and the language server never download: a missing or corrupt entry fails with `K0207` naming the
   command that fetches it.
-- A generator reads it with `input.fetched("vanilla")`; `@embed_file(fetch = "vanilla")` embeds it.  The hash is
+- A generator reads it with `input.fetched("dataset")`; `@embed_file(fetch = "dataset")` embeds it.  The hash is
   the key, so a cached build is deterministic and offline, and changing `sha256` re-runs the generator.
 - Downloads use `std.http.client` (`http://` and `https://`) with a default size limit of 500 MiB (configured via
   `CHARMI_FETCH_MAX`, `[build] fetch-limit`, or `[workspace] fetch-limit` in MiB; `0` disables the limit).
@@ -835,21 +856,20 @@ sha256 = "..."
   this grants only the IP addresses that `HOST` resolves to (not loopback plus the whole LAN; cloud metadata
   endpoints remain blocked).
 
-**Large embeds (landed).**  `@embed_file` has no size cap (the bytes are streamed into the pool once and indexing
-does not copy them), so a generator can read the jar itself instead of a staged subset.
-
-**Comptime json and zip memory (landed in part).**  The evaluator has a 4 GiB memory cap (C0002), native
-`json.parse`, native inflate and native zip central-directory helpers.  Tuff's loot generator (1201 json files)
-peaked at 8.3 GB on the 2026-11-28 compiler.
+**Large embeds.**  `@embed_file` has no size cap (the bytes are streamed into the pool once and indexing does not
+copy them), so a generator can read a large archive itself instead of a staged subset.  The comptime evaluator has a
+4 GiB memory cap (C0002) and native `json.parse`, inflate and zip central-directory helpers.
 
 ## `charmi.lock` and the toolchain
 
-`web = "toolchain"` means "follow the toolchain's copy".  Every first-party package under `pkg/` (`errors`, `image`, `linalg`,
-`pdf`, `wasm`, `web`) is shipped this way: `pdf = "toolchain"`, `charmi add pdf`.  The list is `project.FIRST_PARTY`, kept equal
-to `pkg/` by `tests/unit/test_first_party_table.py`; any other name is a path or a git dependency (`K0001`).
-Unlike Go's standard library (implicit imports with no manifest entry or lock) or Cargo (crates fetched from a registry),
+`web = "toolchain"` means "follow the toolchain's copy".  Every first-party package (`errors`, `image`, `linalg`,
+`pdf`, `wasm`, `web`) is shipped this way: `pdf = "toolchain"`, `charmi add pdf`; any other `"toolchain"` name is
+`K0001`.
+Unlike Go's standard library (implicit imports with no manifest entry or lock) or Cargo (crates fetched from a
+registry),
 toolchain dependencies appear explicitly in `[dependencies]` and resolve from the installed `charmc` without fetching,
-avoiding version skew with `std` while still letting `[patch]` (`charmi dev`) override them locally.  After a compiler install the lock names the old
+avoiding version skew with `std` while still letting `[patch]` override them locally.  After a compiler install the lock
+names the old
 toolchain; every command (`check`, `build`, `run`, `test`, `package`, ...) re-records the entry's `toolchain`
 (the compiler's first 12 digits) and prints `note: charmi.lock: web now follows toolchain <id>`.  Commit the
 changed lock.  Nothing else in the lock changes, so it stays deterministic.  `charmi package --locked` (what CI
@@ -884,12 +904,13 @@ timings (wall clock):
 A cache hit compiles nothing, so its table is the replay alone: add `--no-cache` to time a compile.  The times are
 wall clock, so a loaded machine inflates them; compare runs on the same machine.  `CHARMI_PHASE_TIMES=FILE` is the
 machine-readable form (a JSON line per compile with the stage times and the cache and work counters, `=-` a raw
-table), for scripts and the compiler's own tests (docs/internals/12-driver-and-cli.md "Phase times").
+table), for scripts and the compiler's own tests.
 
 ## How much stack each entry needs: `--stack-report`
 
 `charmi build --stack-report` (also `run`, `test`) prints, on stderr, the static worst-case stack bound that
-P0202 checks, for every entry: `main`, and each thread or fiber spawn site with the closure it starts.  Each row
+P0202 checks, for every entry: `main` (shown as its start-up entry, `charmi:env_start`), and each thread or fiber spawn
+site with the closure it starts.  Each row
 gives the bound (the frames of the object LLVM emitted along the call graph's deepest path, plus the reserves
 of spec 5.5), the stack the entry gets (`--main-stack`, the spawn's `stack_size`) and the deepest path, naming
 each recursion (bounded by its `@recursive` count) and the extern it ends in.  An indirect call counts every
@@ -898,10 +919,10 @@ type-compatible address-taken function.  The report turns the build cache off: c
 ```
 $ charmi build --stack-report app.charmi
 stack report: each entry's worst-case stack bound, of the stack it gets, and its deepest path
-  main `main`: 28240 bytes (about 28 KiB) of 8388608 bytes (8 MiB)
-    path: main -> mid -> leaf
-  thread `{closure@app.charmi:19:48}` spawned at app.charmi:19:48: 29312 bytes (about 29 KiB) of 65536 bytes (64 KiB)
-    path: {closure@app.charmi:19:48} -> mid -> leaf
+  main `charmi:env_start`: 21440 bytes (about 21 KiB) of 8388608 bytes (8 MiB)
+    path: charmi:env_start -> main -> std.thread.spawn(F = {closure@app.charmi:8:54}, stack_size = 65536) -> ... -> extern sysconf
+  thread `{closure@app.charmi:8:54}` spawned at app.charmi:8:54: 5384 bytes (about 5 KiB) of 65536 bytes (64 KiB)
+    path: {closure@app.charmi:8:54} -> mid -> leaf
 ```
 
 Pick a spawn's `stack_size` from it: the bound plus headroom.
@@ -916,16 +937,75 @@ and `build` always report it.
 `charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
 type-mismatch`.  A code is a letter (the checker that reports it) and four digits (block, number); every code has a
 kebab-case name.
-`tools/codemods/renumber_codes.py` applies `tools/codes/mapping.tsv` to the tree; `--check` (run by
-`tests/unit/test_renumber_codes.py`) refuses an old-style code anywhere new.
+
+## The other commands
+
+`charmi help` lists every command and `charmi help CMD` its options; this is what the commands not covered
+elsewhere do.  Without a FILE a command works on the package around the current directory (the nearest `charmi.toml`).
+
+- **`charmi fmt [--check] [--list] [--rule FILE]... [--examples] [--error-format=human|short] [FILE|DIR|-]...`**
+  formats files in place (`-`: standard input to standard output), or every `.charmi` file of the package.  `--check`
+  writes nothing, prints a diff and exits 1 if a file would change; `--list` lists the rules; `--rule` and `--examples`
+  are the plugin tools above.  A file with `// fmt: ignore-file` as its first or last line is skipped.  Exit status:
+  0 formatted, 1 unformatted (`--check`) or a syntax error or a `forbid` finding, 2 usage, I/O or internal errors.
+- **`charmi watch [--no-clear] [-q] [--ignore GLOB]... [CMD [ARGS...]]`** runs `CMD` (`check` by default; also
+  `build`, `run`, `test`, `bench`, `fmt`) again each time a file of the package changes (not `target/`, `.git/`,
+  hidden or ignored files; in a workspace the other members and their path dependencies too).  A change while `run`
+  or `test` is running stops it and starts again.  Watch's options come before `CMD`; an option after it is `CMD`'s
+  own: `charmi watch test -q` quiets the tests, not watch.
+- **`charmi fuzz [NAME] [FILE...|DIR] [--cases N] [--time SECS] [--seed S] [-j N] [--filter TEXT]... [--json]`**
+  builds the program's `fuzz` blocks (`fuzz "name" (n: u32) { .. }`, with `import std.testing`) and runs them until a
+  counterexample fails, `--cases` or `--time` is reached, or Ctrl-C.  Failing inputs are saved under
+  `fuzz/corpus/NAME/HASH.bin` and replayed first.  It reports the cases, cases per second and the corpus size.
+  `charmi test` also runs each `fuzz` block briefly (`--fuzz-cases N`, `--fuzz-time S`).
+- **`charmi audit [FILE|DIR|std] [--format=human|json] [--deny-unsafe] [--deny-audited] [--require-safety]
+  [--include-std] [--no-tests]`** lists every `unsafe` block and `unsafe fn` and the FFI surface (extern functions,
+  `@link`, `@export`, `@audited` functions, linker arguments, C sources, system libraries, generators), per package;
+  only the front end runs.  `--deny-unsafe` makes an `unsafe` outside `[audit] allow_unsafe` of `charmi.toml` an error
+  (F0002), `--deny-audited` the same for an `@audited` function (F0004), `--require-safety` an `unsafe` without a
+  `// SAFETY:` comment (F0003).  `--format=json` writes one JSON document (`version`, `ok`, `groups`, `sites`, `ffi`,
+  `violations`).
+- **`charmi doc [std|DIR] [--open] [--private] [-o DIR]`** writes the package's documentation and the standard
+  library's as HTML into `target/doc/` (`index.html`): every public item with its signature and its `///` comment as
+  Markdown, a module's doc being the file's leading `//` comment.  `--private` adds private items.  Code blocks in
+  `///` comments are compiled and run by `charmi test` (write ```` ```text ```` for one that is only shown).
+- **`charmi man [CMD] [--raw]`** builds the package with `--emit-artifacts` and shows the man page the program
+  generated (`std.cli.parse` in `main` emits it); `--raw`, or output that is not a terminal, prints the roff source.
+  Without `std.cli.parse` it fails with that hint.
+- **`charmi bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]... [--allow REGEX]... [--block REGEX]...
+  [--link LIB] [--pub]`** writes `extern "c"` declarations, `@repr(c)` types and constants for a C header through
+  libclang (to `OUT`, else standard output).  Every type the bound declarations reach is bound too; what Charmi cannot
+  express is skipped with a `// skipped:` comment.  The bindings are raw: every call is `unsafe`.
+- **`charmi target list|add TARGET|remove TARGET`** manages cross-compilation targets: the C runtime and SDK of
+  each (`x86_64-linux`, `aarch64-linux`, `aarch64-macos`, `wasm32-wasi`).  `--target` installs a missing one on first
+  use; `CHARMI_NO_AUTO_TARGET=1` requires `charmi target add`.
+- **`charmi cache dir|stats|verify|clean [--dry-run]`** shows, checks and empties the build cache
+  (`$XDG_CACHE_HOME/charmi`; limit `CHARMI_CACHE_MAX`, default 10G).  `charmi clean [--cache]` removes `target/` (and
+  the cache).  `--no-cache` (or `CHARMI_NO_CACHE=1`) turns the cache off for one command and `--explain-cache` says why
+  a compile missed.
+- **`charmi tree`, `query`, `update`, `fetch`, `vendor`** work on dependencies.  `tree [-p NAME] [--depth N]
+  [--features] [--outdated] [--why NAME] [--json]` prints the dependency tree from `charmi.lock` and the package cache
+  (no network).  `query members|deps|rdeps NAME|why NAME|affected [REV]` prints the workspace's package graph, one name
+  per line (`--json`); `build`, `check`, `run` and `test` take `--affected[=REV]` to work on the members a change
+  reaches.  `update [NAME...]` moves tag and branch dependencies to their current commits (`--dry-run`), `fetch
+  [--locked] [--offline] [--verify]` downloads them and writes `charmi.lock`, and `vendor [DIR]` copies them into
+  `vendor/`, which builds then use without the network.
+- **`charmi toolchain show|pin`** prints this compiler's identity and the workspace's pin, or writes the identity as
+  `toolchain = "..."` into the root `charmi.toml`.  A pin that is not the running compiler is a warning on every
+  command, an error with `--locked-toolchain` or `CHARMI_LOCKED_TOOLCHAIN=1`.
+- **`charmi debug WHAT [FILE...]`** prints the compiler's internal views of a file or package: `tokens`, `ast`,
+  `modules`, `test-modules`, `hir`, `cir`, `cir-lowered`, `llvm-raw PATH`.
+- **`charmi gdb`, `charmi lldb`** start the debugger with Charmi's pretty-printers loaded (docs/debugging.md).
+- **`charmi lsp [--stdio] [--log-file PATH]`** is the language server (docs/lsp.md); editors start it.
 
 ## Machine-wide job budget (load governor)
 
-Every worktree's parallel test/compile jobs share one budget, so devhost's load stays near its core count however many
-lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
+For work on Charmi itself.  The parallel test and compile jobs of every checkout on a machine share one budget, so the
+load stays near the core count however many run `./x test`, `run_tests.py` or `./ci.sh` at once.
 
 - `tests/slots.py`: `flock` slots in `~/.cache/charmi-tmp/slots` (next to `charmc-slot`'s).  A job (`tests/jobserver.py`
-  `acquire`/`token`, a test shard) holds one; `CHARMC_JOB_SLOTS=N` sets the total (default nproc, `0` = off).  Waiters queue
+  `acquire`/`token`, a test shard) holds one; `CHARMC_JOB_SLOTS=N` sets the total (default nproc, `0` = off).  Waiters
+  queue
   FIFO, so nobody starves; a killed job frees its slot.  A shard holds one slot for its children
   (`CHARMC_JOB_SLOTS=0`).
 - `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
@@ -942,22 +1022,23 @@ linearity, borrow or range errors inside test bodies; `charmc test --no-run` doe
 
 ## Model checking with TLA+
 
-Concurrency and protocol designs (std.sync channels and select, the dev build's concurrency) have TLA+ specs
-in `specs/tla/<area>/`, each with a README mapping the spec to the code; skill `charmi-tla` says when to write one.
+For work on Charmi itself.  Concurrency and protocol designs (std.sync channels and select, the dev build's
+concurrency) have TLA+ specs in `specs/tla/<area>/`, each with a README mapping the spec to the code.
 
 - Install (user-local, no sudo): `./x tla install` runs `tools/tla/install.sh`, which fetches pinned, sha256-checked
   tla2tools.jar v1.8.0 (TLC, SANY, PlusCal; MIT) and Apalache 0.63.0 (Apache-2.0) into `~/.local/opt/charmi-tla`,
   and a Temurin JDK 21 when no JDK 17+ is found.  These
   are developer tools: nothing is vendored into or linked by Charmi.
 - Check: `./x tla check SPEC.tla [--cfg CFG] [--workers N] [--heap 4g] [--timeout S]` runs TLC on every
-  `SPEC_*.cfg` next to the spec (or `--cfg`) inside charmi.slice, 4 workers and a 4 GB heap by default; one verdict
+  `SPEC_*.cfg` next to the spec (or `--cfg`), 4 workers and a 4 GB heap by default; one verdict
   line per model, and on a violation the trace with only the variables each step changed.  `--apalache --length N`
   runs Apalache instead (it needs type annotations).  `./x tla sany SPEC` parses; `./x tla pcal SPEC` translates
   PlusCal.  Full output: `build/tla/<model>.log`.
 
 ## Git or jj: `tools/vcs.py`
 
-Every script reaches the version control through one helper, so it runs the same in a git checkout and in a
+For work on Charmi itself.  Every script reaches the version control through one helper, so it runs the same in a git
+checkout and in a
 colocated jj (Jujutsu) checkout: `tools/vcs.py` (Python: `import vcs`; CLI: `python3 tools/vcs.py [-C DIR] OP`) and
 `tools/coord/vcs.sh` (shell: `. "$S/vcs.sh"`, then `vcs OP`).  It picks jj when the checkout root has `.jj/` and `jj`
 is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
@@ -965,12 +1046,12 @@ is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
 - **Reads** (`rev`, `head`, `is-ancestor`, `merge-base`, `changed`, `show`, and `vcs git ARGS` for any other
   plumbing such as `cherry` or `merge-tree`) are git on the shared `.git`, which a colocated jj repo keeps.  In a jj
   workspace (no `.git` of its own) `HEAD` in an argument means the workspace's head commit.
-- **Mutations** in jj mode are jj commands, used the jj way: `worktree-add` makes a workspace (`<repo>-ws-<lane>`)
+- **Mutations** in jj mode are jj commands, used the jj way: `worktree-add` makes a workspace (`<repo>-ws-<name>`)
   whose change is described first; `commit` is `jj commit` plus `jj bookmark set`; `merge` is `jj new A B -m`, one
-  two-parent merge per lane (a first-parent bisect then names the lane), touching no working copy; `rebase`; `push` sets one
+  two-parent merge per branch (a first-parent bisect then names the branch), touching no working copy; `rebase`; `push` sets
+  one
   bookmark and runs `jj git push --bookmark` (never `--all`); `fast-forward` needs no clean tree and no stash.
-  `undo` and `op-log` recover.  jj runs no git hooks, so `commit` and `merge` check the message themselves (no
-  `Claude-Session:` trailer).
+  `undo` and `op-log` recover.  jj runs no git hooks, so `commit` and `merge` check the message themselves.
 - **Conflicts** never abort in jj: a conflicted merge or rebase is kept and `vcs conflicts [REVSET]` lists it, to be
   resolved in place (`jj new <change>`, fix, `jj squash`).  git mode keeps git's behaviour: the merge or rebase is
   aborted and reported.
@@ -996,13 +1077,16 @@ perf report --no-children -g caller,0.5,callee,function,percent,srcline
 `-g` is full DWARF; without it you get function names but no lines.  `perf record --call-graph dwarf` also works
 but is heavy; prefer `-g` (frame pointers).  Inlined functions show as their caller unless `-g` is given.  There
 is no `charmi run --profile`: `perf`/`samply` already take the binary as an argument, and a wrapper would only hide
-which tool and options were used.  Frame pointers cost a register and a push/pop per non-leaf function: not measurable on a call-heavy
-benchmark here (binary +0.5%), 1-2% in the literature, the price Go, Fedora and Ubuntu pay for working profiles by
-default.
+which tool and options were used.  Frame pointers cost a register and a push/pop per non-leaf function, the price
+Go, Fedora and Ubuntu pay for working profiles by default.
 
 ## Packaging services: `charmi package`
 
-`[package.service]` in `charmi.toml` makes `charmi package` write a hardened `Type=notify` systemd unit (`NAME.service`, `Documentation=man:NAME(1)` followed by `[package] homepage` when set, `TimeoutStopSec=90s`, a dynamic user, `StateDirectory=` and `LogsDirectory=`, `ConfigurationDirectory=<pkg>` when `[package.dist] etc` is non-empty, systemd credentials; the full key table is in `charmc/src/tools/sdunit.charmi`).  A service that sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
+`[package.service]` in `charmi.toml` makes `charmi package` write a hardened `Type=notify` systemd unit (`NAME.service`,
+`Documentation=man:NAME(1)` followed by `[package] homepage` when set, `TimeoutStopSec=90s`, a dynamic user,
+`StateDirectory=` and `LogsDirectory=`, `ConfigurationDirectory=<pkg>` when `[package.dist] etc` is non-empty, systemd
+credentials; the full key table is in `charmc/src/tools/sdunit.charmi`).  A service that sets `listen` also gets
+`NAME.socket`, which is how a redeploy drops no request:
 
 - `NAME.socket` (`ListenStream=` the `listen` address; a bare port is `127.0.0.1:PORT`) owns the listening socket.
   `NAME.service` has `Requires=`/`After=NAME.socket`.  On macOS, `share/NAME/NAME.plist` emits `<key>Sockets</key>`
@@ -1020,7 +1104,7 @@ default.
   config cannot crash-loop fast; `open_files` sets `LimitNOFILE=` on systemd and `NumberOfFiles` on launchd;
   `socket = false` omits `NAME@.socket` and its `After=` ordering for apps that do not use socket activation.
   Outside systemd (`$NOTIFY_SOCKET` unset: macOS, Windows, terminals), readiness, watchdog and extend-stop calls are
-  no-ops (macOS and Windows live service runs are verified manually).
+  no-ops.
 - **Hardening defaults and opt-outs**: generated systemd units enable `DynamicUser=yes`, `NoNewPrivileges=yes`,
   `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernel*`,
   `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`,
@@ -1032,9 +1116,12 @@ default.
 - **Man page, default config, `[package.dist] etc`, and completions**: `@cli.app` programs automatically emit
   `share/man/man1/NAME.1` (flags, environment variables, config layering and instances; referenced by
   `Documentation=man:NAME(1)`), `etc/NAME/FILE.toml` (every config field with its doc comment and commented-out
-  default, a `%config(noreplace)` file in `.rpm`, in `.deb` a default under `usr/share/NAME/etc-defaults/` that `postinst` copies to `/etc` only when absent (never a dpkg conffile: an upgrade over an edited file must not prompt; `purge` removes it), and via `pkgetc.install` in Homebrew), and bash/zsh/fish
+  default, a `%config(noreplace)` file in `.rpm`, in `.deb` a default under `usr/share/NAME/etc-defaults/` that
+  `postinst` copies to `/etc` only when absent (never a dpkg conffile: an upgrade over an edited file must not prompt;
+  `purge` removes it), and via `pkgetc.install` in Homebrew), and bash/zsh/fish
   completions.  `[package.dist] etc = [...]` stages additional conffiles under `etc/NAME/`, staging each string
-  entry by its basename (e.g. `"data/dist/app.toml"` -> `etc/NAME/app.toml`) and accepting `{ src = "...", dst = "..." }`
+  entry by its basename (e.g. `"data/dist/app.toml"` -> `etc/NAME/app.toml`) and accepting `{ src = "...", dst = "..."
+  }`
   for an explicit destination below `etc/NAME/` (overriding a generated file at the same path when desired),
   and adds `ConfigurationDirectory=NAME` (or `[package.dist] name`) to the generated systemd unit when non-empty.
 - **Inspecting staged files (`--show`, `--json`)**: `charmi package --show PATH` prints one staged manifest/generated
@@ -1050,7 +1137,7 @@ default.
 
 ### Instances: `[package.service] instances = true`
 
-One program, several configurations (`NAME --instance I`, docs/proposals/multi-instance.md).  The key replaces
+One program, several configurations (`NAME --instance I`).  The key replaces
 `NAME.service` by a template and a target, and each platform gets its own backend:
 
 | Target | Written | Install an instance |
@@ -1079,7 +1166,7 @@ One program, several configurations (`NAME --instance I`, docs/proposals/multi-i
 - `label = "com.example"` is the reverse-DNS prefix of the macOS `Label` (default: none, so `NAME.I`).
 - A plain `[package.service]` (no `instances`) gets `NAME.service` (Linux), `share/NAME/NAME.plist` (macOS, a launch
   agent) or `share/NAME/NAME-service.cmd` installing the service `NAME` (Windows).  The Windows script needs a
-  program that talks to the Service Control Manager (`std.service` on Windows, slice 12o-16) to report `RUNNING`.
+  program that talks to the Service Control Manager (`std.service` on Windows) to report `RUNNING`.
 - The OCI image (one image, no instance baked in) sets `XDG_CONFIG_HOME=/etc` and `XDG_STATE_HOME=/var/lib`, exposes
   no port and has no default `Cmd`: `docker run -v ...:/etc/NAME:ro NAME --instance I`.
 - The brew formula has no `service do` (brew runs one service per formula); its caveats name the install command.
