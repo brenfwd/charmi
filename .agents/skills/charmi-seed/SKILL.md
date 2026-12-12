@@ -9,7 +9,8 @@ description: >-
 
 # Seed refresh and the two phases
 
-charmc is built from the wasm seed: a GitHub release asset (`seed-<short sha>/charmc.wasm.gz`) pinned by url and
+charmc is built from the wasm seed: a GitHub release asset (`seed-<key>/charmc.wasm.gz`, the key being the first
+12 hex digits of the hash of `charmc/` and `std/` at the seed's commit) pinned by url and
 sha256 in `third_party/deps.toml` `[seed]` and fetched into the deps cache like every vendored source (`./x deps
 fetch seed`; it is not in git).  `bootstrap/charmc.wasm.txt`, the manifest, names the commit the seed was built
 from.  Stage 1 is that commit's compiler, and it must be able to compile the current `charmc/` and `std/`.  So
