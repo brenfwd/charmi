@@ -1,125 +1,74 @@
 ## Pipeline and module APIs
 
+`build/driver.charmi` runs one compile as a fixed sequence of stages (`compile_file_stages`; each is `run_stage(name)`,
+dispatched by `do_stage`).  `charmc check` stops after the CIR checkers, `charmc build` and `charmc test` go on to the
+back end.  The language server runs the early stages one at a time and keeps their data.
+
 ```
 source text
-  project.search_path_for_file(path, cli_paths, stdlib, diags) -> project.SearchPath
-      # the charmi.toml above the entry file (read_manifest), its source roots,
-      # [source] path, -I roots, the standard library
-  lexer.lex(src: SourceFile, diags) -> list[Token]
-  parser.parse(src: SourceFile, diags) -> ast.Module          # calls lex()
-  parser.parse_fragment(src, tokens, kind, diags) -> ast.Node | None
-      # exactly one `AstKind` `kind` ("Expr", "Stmt", "Block", "Item",
-      # "Type", "Pattern") from a token list ending in `eof`, every token
-      # consumed (`Tokens.parse(K)` through
-      # macros.parse_tokens, which flattens a `Tokens` value into virtual
-      # slots and maps the first diagnostic back to a `ParseError`); phase
-      # 4f's splice positions add "Stmts" (block contents: an ast.Block
-      # without braces) and "Items" (an ast.Module)
-  resolve.resolve(module: ast.Module, diags, stdlib=None, search=None,
-                  entry_main=True, overlay=None, extra=None, implicit=None) -> resolve.ModuleScope
-      # the entry module's scope; loads (reads + parses) every imported module,
-      # scope.graph.modules lists them all, entry first; search
-      # defaults to search_path_for_file(module.path, [], stdlib)
-      # extra -- files loaded as modules too
-      # (`charmc test` of a package or of std; N0205 at the first line of a
-      # shadowed one); implicit -- module paths loaded when they exist
-      # (std.testing for the test runner)
-  sema.check(module: ast.Module, scope, diags, embeds=None, tests=None, leak_check=False,
-             target=None) -> hir.HProgram   # every module of scope.graph; uses patterns.py
-      # target -- the build's targets.TargetInfo (None:
-      # targets.default_target(), the host triple and generic CPU, as the
-      # language server uses), read by std.target, @target_features, cpu_has
-      # tests -- a sema.TestMode (the test-root
-      # modules, whether to generate the runner) or None (`build` / `run`:
-      # no test body is even name-resolved); the checked tests are
-      # HProgram.tests, the runner charmi:test_main HProgram.test_main
-      # resolves every inferred error set `f.Error`; evaluates
-      # comptime code with comptime.Evaluator over its HIR,
-      # after checking its linearity and borrows on CIR lowered for the
-      # checkers only (lower.lower_for_checks, linearity/borrow.check_function)
-      # instances of generics, memoized type
-      # constructors, members of constructed types checked once used
-      # (lazy), and the pre-check functions of `pub` generics
-      # (HProgram.prechecks, never codegen'd; checked before the bodies)
-      # type reflection through reflect.py
-      # (pure functions over types.Type, lists cached on the types),
-      # `comptime if` (only the taken branch is checked), `comptime for`
-      # (unrolled into hir.HUnrolled), `@compile_error` (C0005), `@This()`
-      # `@embed_file` through embed.py -- embeds:
-      # the embed.EmbedSession that reads each file once (default: a new
-      # one; the driver and the language server pass theirs)
-      # `Tokens`, `Ast(K)` and `quote` -- code
-      # values evaluated by comptime.py over macros.py's value model
-      # raw `{ ... }` arguments converted per
-      # parameter, macro calls expanded in place (see "Macros" below)
-      # interfaces -- member tables, satisfaction,
-      # constrained generics checked at their definition, default-method
-      # instances (see "Sema")
-      # `dyn I` views -- conversions, calls and
-      # constants through views, upcasts, one function table per (type,
-      # interface) in HProgram.vtables (see "Sema")
-  lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
-      # comptime code for the two checkers (never codegen'd)
-  lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
-      # also cir.Program.prechecks (lower_for_checks each) and the link-name
-      # check (I0001)
-  linearity.check_program(prog: cir.Program, diags) -> None
-      # prechecks first: L-codes -> L0006, the rest dropped;
-      # then the functions (instance notes added)
-  borrow.check_program(prog: cir.Program, diags) -> None      # likewise
-  ranges.check_program(prog: cir.Program, diags) -> None   # P0101-P0001, P0002; marks proven ops (3b)
-  callgraph.check_program(prog: cir.Program, diags) -> callgraph.CallGraph   # P0201
-      # over the functions reachable from callgraph.run_time_roots(prog);
-      # marks cir.Function.reachable / cir.VTable.reachable
-  codegen.generate(prog: cir.Program, opts: codegen.Options) -> str   # LLVM IR text
-      # of the reachable functions and tables only (emitted_program)
-      # with opts.debug: DWARF metadata built by debuginfo.DebugInfo
-  codegen.emit_object(ir_text: str, opts, frames=None) -> bytes
-      # frames: dict filled with the frame size LLVM laid out per LLVM name;
-      # codegen.charmi_frames(frames) gives them by CIR symbol
-  callgraph.check_stack_bounds(graph, frames, entry, limit, limit_how, diags) -> int
-      # P0202 for the entry point `main`; returns its stack bound
-  driver.compile_file(path, opts, diags) -> driver.Result             # orchestrates all
-      # then writes opts.emit_deps_path when the compile succeeded
-      # opts.tests / test_runner / test_scope / test_files: which tests are
-      # checked, and `charmc test`'s runner
-  testrun.run_tests(args, usage) -> int      # `charmc test`
-      # select_targets -> compile_file per executable -> run_one per test
-      # (fd 3 the verdict pipe) -> the report; `--target` is the
-      # build's triple, `--no-run` stops after the link
+  project    build/driver/settle.charmi stage_project: the charmi.toml above the entry file, its dependencies
+             (charmi.lock and the package cache), the source roots, -I roots, the standard library; a
+             SearchPath (build/project/search.charmi)
+  parse      frontend/lexer.charmi lex -> TokList; frontend/parser.charmi parse -> ast.Module   (driver.parse_into)
+  resolve    frontend/resolve.charmi resolve: loads (reads and parses) every imported module, one scope each,
+             binds imports; `extra` files are loaded too (`charmc test`), `implicit` modules when they exist
+             (std.testing for the test runner, std.bench, ...)
+  steps      build steps ([[build.step]], @embed_dir builds) that make files sema embeds
+  sema       sema/run.charmi check_program -> Program { ts: Types, hir: Hir, hprog: HProgram, vals, consts, tools }
+  lower      middle/lower.charmi lower_program(hir, hprog, ts, cir, ds) -> cir.Program   (the CIR, middle/cir.charmi)
+  linearity  checkers/linearity.charmi check_program     } the three per-function checkers read the CIR
+  borrow     checkers/borrow_fn.charmi check_program     } (results may come from the `check` cache, build/checkcache)
+  ranges     checkers/ranges_fn.charmi check_program     }
+  callgraph  checkers/callgraph.charmi check_program: reachability, recursion (P0201); marks reachable code
+  codegen    build/driver/codegen.charmi stage_codegen: backend/codegen.charmi writes LLVM IR text of the reachable
+             functions and tables (backend/llvmir.charmi); backend/shards.charmi splits it into one LLVM module
+             per Charmi module
+  stack      checkers/stack.charmi: the stack bound of `main` and of every thread and fiber entry (P0202) from
+             the frame sizes LLVM reported while emitting the object
+  object     backend/llvm.charmi (the one module that calls LLVM): optimizes and emits object bytes
+  link       build/driver/link.charmi: backend/lld.charmi (lld in the compiler's own process) and
+             backend/staticlink.charmi (LLVM-libc, the static-link checks)
 ```
 
-A *program* is the entry file plus every module its imports reach (spec
-7.6); from sema on it is one unit (one
-`HProgram`, one `cir.Program`, one object file).  Every `Span` points into
-the `SourceFile` of its own module, so diagnostics carry the right file
-path.  Warnings (N0205, M0005, T0905, N0009, C0006, `diagnostics.WARNING_CODES`) go through
-`Diagnostics.warning`, never count as errors and never stop a stage;
-code-less notes (`Diagnostics.note`, an ignored `charmi.toml` key) neither.
+The chapters that follow describe the stages in order: lexer, parser, sema, macros, lowering, the CIR checkers, codegen.
 
-Each stage reports errors through the shared `diagnostics.Diagnostics` sink and
-keeps going where it can (parser recovers at item/statement boundaries, sema
-continues after a bad expression by typing it as an error type that never
-cascades). The driver stops after a stage that reported errors, except that the
-four CIR checkers (linearity, borrow, ranges, callgraph) always all run once lowering
-succeeded. Lowering only runs if sema reported no errors other than the
-no-panic obligations P0101-P0001 it finds while folding constants)
-and L0006 for a pre-check function:
-`driver.OBLIGATION_CODES`, shared with the language
-server), and `hir.HProgram.lowerable` is set: sema clears it when it left
-an error to one of those P005s (a linear element moved out of, or
-overwritten at, a constant index past an array's end). No code is
-generated for a program with errors.  After codegen the `stack` stage checks
-the stack bound of `main` (P0202) from the frame sizes LLVM reported while
-emitting the object, at every optimization level; `charmc check` and the
-language server stop before codegen, so they never report P0202.
+### The data
 
-`diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
-Internal failures (Python exceptions inside a stage) are reported as `I0001`
-with the traceback in a note, never as a crash. Nesting deeper than the driver's
-recursion budget (a `RecursionError`) is `I0102`, an implementation limit.  While `compile_file` runs it also raises the cyclic
-garbage collector's generation-0 threshold to `driver.GC_THRESHOLD`
-(`tune_collector`; the old thresholds are restored afterwards): the
-compiler's objects live for the whole run, and Python's default made the
-collector cost 15-25% of a large compile.
+A compile owns one `Diagnostics` (the sink and the text pool), one `TokenArena`, one `Ast` and one `Resolve`, all
+arenas addressed by `u32` ids (`NodeId`, `ModId`, `SymId`, `TypeId`, `hir.FnId`, `cir.FnId`).  A program is the entry
+file plus every module its imports reach (spec 7.6); from sema on it is one unit: one `HProgram`, one `cir.Program`,
+one object file.  Every `Span` carries the id of the file it points into, so a diagnostic about a module that is not
+the entry carries the right path.  `driver.Result` holds the arenas and each stage's output; the driver frees what a
+later stage does not read (`release_syntax` before `lower`, `release_front_end` before the checkers and codegen)
+unless the compile is check-only and keeps them for tools.
 
+### Errors and stopping
+
+Each stage reports through the shared `Diagnostics` and keeps going where it can: the parser recovers at item and
+statement boundaries, and sema types a failed expression as an error type that never cascades.  A stage ends in one of
+`diagnostics.Abort`'s outcomes: `CompileError` (it reported its errors and stopped), `TooManyErrors` (the 50th error,
+`MAX_ERRORS`), `StackExhausted` (nesting beyond the recursion limit of a stage: I0102), `OutOfMemory` (I0101) or
+`Internal` (a failed internal check: I0001).  `run_stage` turns the last three into those diagnostics, so charmc never
+exits with a bare failure.  A warning (`codes.WARNING_CODES`, e.g. N0205, T0905) goes through `Diagnostics.warning`,
+never counts as an error and never stops a stage; neither does a code-less note.
+
+The driver stops after a stage that reported errors, with two exceptions.
+
+- Sema errors that are only the no-panic obligations it finds while folding constants (`OBLIGATION_CODES`: P0101-P0104,
+  P0001, and L0006 for a generic's pre-check) leave the HIR complete, so lowering and the checkers still run; nothing
+  is generated.  `HProgram.lowerable` is cleared when sema left an error to one of those codes' checks (a linear
+  element moved out of, or overwritten at, a constant index past the end of an array).
+- Other sema errors skip lowering unless the program is `lowerable` and the errors are in function bodies only
+  (`errors_in_bodies_only`): then the bodies that were checked clean are lowered and linearity, borrow and ranges run on
+  them, and only their B- and P-codes are kept (`range_checks_after_errors`).  The call graph does not run.
+
+Once lowering succeeded without errors, the four checkers all run, so one compile reports every finding.  After codegen
+the `stack` stage checks the stack bound (P0202) at every optimization level; `charmc check` and the language server
+stop before codegen and never report it.
+
+### Looking at a stage
+
+`charmi debug WHAT FILE` prints a stage's output on stdout: `tokens`, `ast`, `modules` (the module graph, through
+resolve), `test-modules` (the graph of the test build), `hir`, `cir` (the checked CIR), `cir-lowered` (before the
+checkers) and `llvm-raw PATH` (the IR text codegen wrote, unverified).  `charmi help debug` lists the options, which are
+`check`'s (`test`'s for `test-modules`, `build`'s for `llvm-raw`).

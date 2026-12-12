@@ -1,66 +1,60 @@
 ## Lexer
 
-`lex(src, diags, trivia=None)`; with a `lexer.TriviaSink` (the formatter) the comments (`lexer.Trivia`: kind, exact text, span,
-`own_line`, `blank_lines_before`) and the newline count before each token
-are kept too, the tokens unchanged.
+`frontend.lexer.lex(ds, tk, file)` turns the text of one source file into a token list that always ends in an
+`eof` token.  Tokens live in the compile's `TokenArena` (`frontend/lexer/token_list.charmi`): `toks` holds the
+`Token`s, `lists` the `u32` ids that make up each `TokList` (a start and a length), `errors` the lexical errors kept on
+tokens (below).  Token texts are slices of the diagnostics text pool and every `Span` carries its file id, so a
+diagnostic about a token needs nothing else.  Every loop is iterative and groups nest through an explicit stack, so no
+input deepens the call stack.  The lexer reports S0003 (unterminated literal), S0004 (invalid escape), S0005 (invalid
+number), S0006 (invalid character), S0007 (invalid hex byte string) and M0002 (unterminated brace group), and goes on
+lexing.
 
-`Token(kind, text, span, value, nl_before)`:
-* `kind`: `"ident"`, `"int"`, `"float"`, `"str"`, `"char"`, `"kw"`,
-  `"punct"`, `"builtin"` (`@name`), `"group"` (a raw brace group, phase
-  4f), `"eof"`.
-* A hex byte string `x"de ad"` (`Lexer.lex_hex_string`, decision
-  hex-bytes-literal) is a `"str"` token whose value is the decoded bytes; its
-  text (which may span lines) starts with `x"`.  A group with a non-hex
-  character (`bad_hex_digit`) or an odd digit count (`odd_hex_group`) is
-  S0007 with a help; with no closing `"` (or a later line holding other
-  than hex digits and whitespace) it is S0003 and ends at its first line.  The formatter prints a multi-line one with `Trivia.hex_string`.
-* Raw brace groups: `lexer.GroupMarker`
-  decides from the tokens so far whether a plain `{` is in a candidate
-  argument position -- the first token after a call's `(` or after a `,`
-  in it, or on the same line after a call's `)` (a trailing group); never
-  after a name or a path (a struct literal and the paren-less `name { .. }`
-  are ordinary code), nor the `{` ending an `if` / `while` / `match` /
-  `for` head or opening a `fn` / closure body.  The group is one `group` token: `value` its inner tokens
-  (nested groups are `group` tokens), `open_tok` / `close_tok` its braces,
-  its span `{`..`}`, the `{`'s `nl_before` / `doc`; braces are counted
-  iteratively (escaped `\{` `\}` never count).  Inside, a mid-line `\\`
-  is one escaped `punct`, a `\\` starting its line still a raw string;
-  any other `\`, a stray `@`, `#`, a backquote or a non-ASCII character a
-  one-character `punct` with `invalid` set; S0004 / S0005 / S0006 are kept on
-  the token (`deferred`, `lexer.LexError`) for the parser, S0003 is
-  reported.  An unterminated group is M0002 at its `{`.  A group with a
-  mid-line `\\` directly inside has `relex` set: read as code (a block, a
-  struct-literal body) the parser takes `lexer.relex_group(src, g)`, its
-  text lexed again as ordinary Charmi (errors kept on the tokens; None
-  when that reading does not end at the group's `}`), so a raw string may
-  start there.
-  `lexer.nest_groups(src, flat)` makes the same groups of a flat token
-  list (a macro expansion's).
-* `nl_before`: True if at least one newline separates this token from the
-  previous one. The parser uses it for the newline rules below.
-* `value`: decoded int / float / bytes / code point; for `builtin` the name
-  without `@`.
-* Doc comments (`///`) are attached to the next token as `doc`.
-* Extra fields: `suffix` (`"u8"`, `"f32"` on int/float literals, else None),
-  `is_byte` (`b'a'`), `is_raw` (`\\` raw string), `escaped` (`\{` / `\}`
-  punctuation; its `text` is the two source characters). `text` is always
-  the exact source slice.  `invisible` marks a
-  parenthesis made up by a fragment parse for an invisible group; `lex`
-  never sets it, and the parser copies it into `ast.Paren.invisible`.
-  `??` is one
-  token (longest match, so `x??` is never two `?`), and
-  so is `|>` (closure capture bars are unaffected).
-  `interface` (4g) and `dyn` (4h) are reserved keywords.
+`lex_trivia(ds, tk, file, sink)` makes the same tokens and also fills a `TriviaSink` for the formatter: every comment
+in source order (`Trivia`: `is_doc`, `text`, `span`, `own_line`, `blank_lines_before`) and, per byte offset, the number
+of newlines before the token that starts there.
 
-`lex_token` tries identifiers first (`IDENT_START_CHARS`,
-the rest matched by the compiled `IDENT_REST_RE` at a position), then the
-punctuation that can start with the character (`PUNCT_BY_FIRST`, longest
-first, the order PUNCT3 / PUNCT2 / PUNCT1 gave), then numbers, strings,
-chars, `@` and `\\`; blanks are skipped with `BLANKS_RE`.  `Token` is a
-slotted dataclass (no attribute outside its fields can be set).
-`SourceFile` finds its line starts with `str.find`.  GroupMarker, the
-raw-string lines and `nl_before` are unchanged; tests/unit/test_compiler_perf.py
-compared every token stream of the repository with the old lexer's while
-the slice was open; the old lexer was then deleted and its streams for the
-edge texts kept as digests (`LexerTests`).
+### Tokens
 
+`Token` has `kind`, `sym`, `text` (the exact source slice), `span`, `value` and `nl_before` (a newline separates it
+from the previous token; the parser's newline rules read it).
+
+- `Kind` is `Ident`, `Kw`, `Int`, `Float`, `Str`, `Char`, `Punct`, `Builtin` (`@name`), `Group` (a raw brace group,
+  below) or `Eof`.  For a `Kw` or `Punct`, `sym` is its index plus one in `KEYWORDS` or `PUNCTS` (0 for none), so the
+  parser compares small integers.  `PUNCTS` is ordered longest first, so the first match is the longest.  `??` and
+  `|>` are single tokens (`x??` is never two `?`), and `interface` and `dyn` are keywords.
+- `Value` is `Int` (decimal digits, any size), `Float`, `Bytes` (a string's decoded UTF-8), `Char` (a code point or a
+  byte), `Name` (a builtin's name without `@`) or `Group` (the inner token list).
+- `suffix` is the type suffix of a number (`u8`, `f32`); `is_byte` marks `b'a'`; `is_raw` a `\\` raw string.
+- A doc comment (`///`) attaches to the next token as `doc`.
+- A hex byte string `x"de ad"` is a `Str` token whose value is the decoded bytes.  A non-hex character or an odd digit
+  count is S0007 with a help; a missing closing `"` is S0003.
+- `invisible` marks a parenthesis a fragment parse made up for an `Ast(K)` splice; the lexer never sets it and the
+  parser copies it into `ast.Paren`.
+
+`charmi debug tokens FILE` prints the stream, with `nl`, `doc=`, `suffix=`, `byte`, group sizes and kept errors.
+
+### Raw brace groups
+
+A `{ ... }` in a macro-call argument position is lexed as one `Group` token whose `value` is the inner token list, so
+a macro receives its argument as code, not as a block.  `GroupMarker` (`lexer/groups.charmi`) decides, from the tokens
+fed so far, whether a plain `{` opens a group.  It does when the `{` is
+
+- the first token after the `(` of a call, or after a `,` directly inside it; or
+- on the same line as the `)` that closes a call (where newlines matter: at the top level or directly inside braces).
+
+A `(` opens a call after an identifier (unless that follows `fn`), a builtin, `)`, `]` or `?`.  A `{` after a name or
+a path (`Foo { a: 1 }`), in the head of an `if`, `while`, `match` or `for`, or in a function signature is ordinary
+code.
+
+Inside a group, braces are counted with a stack and an escaped `\{` or `\}` never counts (a `Punct` with `escaped`
+set and no `sym`).  A character that cannot be code (a stray `\`, `@`, `#`, a backquote, a non-ASCII character) is a
+one-character `Punct` with `invalid` set, and S0004, S0005 and S0006 are kept on the token (`has_deferred`,
+`deferred`, `LexError`) for the parser to report when the group is read as code; S0003 is reported at once.  A group
+the file ends inside is M0002 at its `{`.  `open_tok` and `close_tok` hold the brace tokens and the group's span runs
+from `{` to `}`.
+
+A mid-line `\\` inside a group is one escaped `Punct`; a `\\` that starts its line is a raw string.  A group with a
+mid-line `\\` has `relex` set: when the parser reads it as code (a block, a struct-literal body) it calls
+`relex_group`, which lexes the group's text again as ordinary Charmi so a raw string can start there; it returns
+`None` when that reading does not end at the group's `}`.  `nest_groups(ds, tk, flat)` makes the same groups from a
+flat token list, as a macro expansion's.

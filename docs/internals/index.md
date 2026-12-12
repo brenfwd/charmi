@@ -1,21 +1,18 @@
-# Compiler internals: stage contracts (charmi0 and charmc)
+# Compiler internals
 
-> charmi0 (`charmi0/*.py`, `charmi0.X` below) was deleted from HEAD; it is at the tag `charmi0-seed-1`.  Sections that
-> describe its modules are the contracts charmc ports; the file and function names in them are the Python ones.
+`charmc`, the compiler (`charmc/src`), is written in Charmi and links statically against LLVM.  A compile is a fixed
+sequence of stages over arenas addressed by `u32` ids: `project` (the `charmi.toml`, dependencies and source roots),
+`parse` (lexer and parser, `frontend/`), `resolve` (the module graph and name binding), `sema` (types, comptime
+evaluation, macro expansion, the typed HIR; `sema/`), `lower` (HIR to CIR, `middle/`), the CIR checkers (linearity,
+borrow, ranges and the call graph; `checkers/`), and the back end (LLVM IR text, object code, an in-process lld link;
+`backend/`).  `build/driver.charmi` runs them and decides when to stop; the first chapter draws the sequence and the
+second lists where each error code is reported.  `charmi debug WHAT FILE` prints a stage's output (tokens, AST, module
+graph, HIR, CIR, LLVM IR).
 
-This document is the contract between the stages of the bootstrap compiler.
-`charmc` (`charmc/src`) ports the same stages and keeps their contracts; where it
-differs, its section says so.  `charmi0` was deleted from HEAD (the tag
-`charmi0-seed-1` keeps it, see "Seed tag" below and docs/bootstrap.md): new stages
-and contracts land in `charmc` only.
-The language itself is defined by the spec (`docs/spec/index.md`); deviations and
-gap-filling rules live in `docs/decisions.md`. When this file and the code
-disagree, fix one of them in the same change.
-
-charmi0 was Python 3.12, standard library + `llvmlite` only, written so that its
-structure ports line by line to Charmi (it did); charmc is Charmi on std and
-LLVM-C (`std.llvm`). The test drivers (tests/*.py, examples/check.py) are Python,
-run with **uv** (`uv run python tests/run_tests.py ...`). No parser generators.
+The language is defined by the spec (`docs/spec/index.md`); when a chapter and the code disagree, fix one of them in the
+same change.  The remaining chapters describe the stages and the tools built on them (the `charmi` command, the
+formatter, the package graph, generators, tests, bootstrap).  Test drivers in `tests/*.py` and `examples/check.py` are
+Python, run with `uv`.
 
 <!-- split-docs:toc -->
 ## Chapters
