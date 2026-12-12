@@ -472,6 +472,16 @@ import std.fs.File        import std.str as text        import mylib.util.*
   `TypedArena(T, Id)`, `Interner`.
 - **Memory**: `env.allocator()`; `heap.Arena.init(heap.page())?` and `arena.allocator()` (many allocations, one
   free); `mem.Box(T)` (one heap value); `sync.Shared(T)` (reference counted).
+- **JSON** (`import std.json`): `json.decode_text(T, alloc, text)?` fills the `pub` fields of a struct
+  (`@json.field("name")` renames one); `json.parse(alloc, bytes)?` gives a `Document` to read by reference
+  (`doc.root().path("a.b[1]")`, then `.as_u64()`).  Writing: [by example 32](by-example/32-json.md).
+- **Command line** (`import std.cli`): `let cfg = cli.parse(Config, env).into_plain()` fills a struct whose fields
+  carry `@cli.arg("help text", short = 'p', default = "8080")`; `--help` and the errors are generated
+  ([by example 31](by-example/31-command-line.md)).
+- **More tasks**: [processes](by-example/30-processes.md), [sockets](by-example/35-networking.md),
+  [HTTP](std/29-http.md), [SQL](std/30-typed-sql.md), [time](by-example/38-time-and-clocks.md),
+  [hashing](by-example/39-hashing.md), [crypto](by-example/40-crypto.md),
+  [compression](by-example/41-compression.md).
 - **Modules**: text `str ascii base64 url uuid toml json`; data `collections mem heap bytes table math hash rand
   units simd`; I/O `io fs net http process os time log`; concurrency `thread sync fiber event`; protocols `wire rpc
   pipe compress crypto`; storage `db` (typed SQL, migrations); programs `cli service metrics embed build target`;
