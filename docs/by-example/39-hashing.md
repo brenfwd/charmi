@@ -1,7 +1,7 @@
 # 39. Hashing
 
-`std.hash` has SHA-256, SHA-1, MD5, CRC-32, SipHash and FxHash with one shape: `init`, `update` any number of
-times, `finish`, plus a one-shot function in each module. Hashers are plain data: no allocator, nothing to close.
+`std.hash` (CRC-32, SipHash, FxHash) and `std.crypto` (SHA-256, and SHA-1 and MD5 in `std.crypto.legacy`) share one
+shape: `init`, `update` any number of times, `finish`, plus a one-shot function in each module. Hashers are plain data: no allocator, nothing to close.
 
 ```charmi
 import std.crypto

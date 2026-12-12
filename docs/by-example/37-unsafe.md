@@ -44,10 +44,10 @@ back: 3.1415927
 - `charmi audit` lists every `unsafe` block and the FFI surface, per package. Its first lines for this file:
 
 ```text
-37-unsafe.charmi:13:9: unsafe block in main
-37-unsafe.charmi:16:17: unsafe block in main [no SAFETY comment]
-37-unsafe.charmi:19:5: unsafe block in main
-37-unsafe.charmi:24:16: unsafe block in main [no SAFETY comment]
+37-unsafe.charmi:11:9: unsafe block in main
+37-unsafe.charmi:13:17: unsafe block in main
+37-unsafe.charmi:16:5: unsafe block in main
+37-unsafe.charmi:21:16: unsafe block in main [no SAFETY comment]
 ```
 
 - [Audited functions](49-audited.md) shows `@audited("reason")`, which records a promise that is not about memory.

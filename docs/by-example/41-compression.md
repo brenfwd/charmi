@@ -76,6 +76,6 @@ corrupt data: an error, not a crash
 - Every failure is an `InflateError` value (`Truncated`, `ChecksumMismatch`, `LimitExceeded`, ...). On an error
   `out` is left as it was.
 - `inflate.Inflater` and `deflate.Deflater` handle data that arrives in pieces, and `ZlibReader` / `ZlibWriter`
-  wrap an `io.Reader` / `io.Writer` ([`std.md`](../std/13-compression.md#compression)).
+  wrap an `io.Reader` / `io.Writer` ([std: Compression](../std/13-compression.md#compression)).
 
 Previous: [Cryptography](40-crypto.md) | [Index](README.md) | Next: [Vectors and SIMD](42-simd.md)
