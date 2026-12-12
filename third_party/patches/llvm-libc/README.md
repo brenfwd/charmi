@@ -2,19 +2,13 @@
 
 `tools/llvm_libc_build.py` (the hook of `third_party/deps.toml` `[llvm-libc]`, whose `patches` names this
 directory) applies these patches, in name order, to the pinned
-llvm-project **main** commit (`LLVM_COMMIT`; decisions D-456, D-458, D-500) before building
-LLVM-libc for `charmc build --static`.  They add C and POSIX functions that std and the
-generated start-up call and LLVM-libc on main still lacks, so a static build calls the C
-library as a dynamic one does.  A patch that does not apply stops the build; the patches'
+llvm-project **main** commit (`LLVM_COMMIT`) before building
+LLVM-libc, the C library every Linux program is linked against.  They add C and POSIX functions
+that std and the generated start-up call and that LLVM-libc on main still lacks.  A patch that
+does not apply stops the build; the patches'
 names and contents are part of the recipe hash, so changing one makes a new cache entry.
-`tools/llvm_libc_bump.py` moves the pin and rebases the series (D-500); a patch upstream has
-made unnecessary is dropped then.  Nine patches of the 22.1.2 series were dropped that way
-on 2026-11-07 (the socket calls, the AArch64 socket I/O list, `<sys/eventfd.h>`,
-`sinh`/`cosh`/`tanh`, the `CndVar` timed wait, `pthread_cond_*`, the thread-specific-data
-destructor rounds, `getegid`, `usleep`): main has them.  On 2026-11-22 (main bb550669) the
-`clock_nanosleep` patch was dropped (main has it), and `posix_spawn_file_actions_addchdir`
-was ported to main's new file-action storage (the path allocated with the action, freed by
-the generic destroy).
+`tools/llvm_libc_bump.py` moves the pin and rebases the series; a patch that upstream has
+made unnecessary is dropped then.
 
 The series follows LLVM-libc's stated goals (`libc/docs/index.rst`: a modular,
 multiplatform C library for static linking into applications; `contributing.rst`
@@ -23,7 +17,7 @@ interface, C or POSIX, implemented on Linux, except the Linux `<sys/eventfd.h>` 
 event loop wakes epoll with it) and `accept4` (a close-on-exec socket in one call).
 Nothing is added only to match glibc: the series has no `syscall`, no
 `pthread_getattr_np`, no `statx` (std uses POSIX `stat` / `fstat` with
-`st_mtim`) and no `_np` file action (D-458).
+`st_mtim`) and no `_np` file action.
 
 Each patch is one topic in LLVM-libc's own style (`LLVM_LIBC_FUNCTION`,
 `add_entrypoint_object`, the entrypoint listed for `x86_64` and `aarch64` in
@@ -46,7 +40,7 @@ discussion first.
 | 0009 | POSIX (a config fix) | ready for PR | AArch64 lists `<nl_types.h>` and `catopen`, `catclose`, `catgets`, as x86_64 does: libc++ with localization includes `<nl_types.h>` (`<__locale_dir/messages.h>`). |
 | 0010 | POSIX (a config fix) | ready for PR | AArch64 lists `utimes` (`<sys/time.h>`; generic, over `utimensat`), as x86_64 does: libc++'s filesystem calls `::utimes`. |
 | 0011 | POSIX 2024 (Darwin overlay) | local only | The macOS overlay defines `posix_spawn_file_actions_addchdir` / `addfchdir`, forwarding to libSystem's `_np` forms (macOS 10.15+; libSystem has the POSIX names only from macOS 26), so charmc names only the POSIX functions on every target. |
-| 0012 | C (`<math.h>`, a correctness fix) | ready for PR (still on main 2026-11-30) | `atan` takes its `x - sign(x) * epsilon` shortcut only below 2^-27: on [2^-27, 2^-26) `x^3/3` can exceed half an ulp and the shortcut was one ulp off (found by std.math.float's correctly-rounded table, tests/run/std_math_cr).  Its test checks those inputs and a sweep of the binade against MPFR in every rounding mode. |
+| 0012 | C (`<math.h>`, a correctness fix) | ready for PR | `atan` takes its `x - sign(x) * epsilon` shortcut only below 2^-27: on [2^-27, 2^-26) `x^3/3` can exceed half an ulp and the shortcut was one ulp off (found by std.math.float's correctly-rounded table, tests/run/std_math_cr).  Its test checks those inputs and a sweep of the binade against MPFR in every rounding mode. |
 
 ## Working on the patches
 
@@ -59,5 +53,5 @@ The series is the history of a git checkout of the pinned commit (docs/internals
     ./x deps patch llvm-libc --save   # rewrites this directory's NNNN-*.patch from the commits
 
 then delete the `-dev` entries and rebuild with the series (`./x deps build llvm-libc --arch all`).  To move to a
-newer main: `uv run python tools/llvm_libc_bump.py` (D-500), then build both architectures and run the full ./ci.sh
+newer main: `uv run python tools/llvm_libc_bump.py`, then build both architectures and run the full ./ci.sh
 before committing.

@@ -62,7 +62,7 @@ COMMANDS = (
             needs_slice=True),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
             "coord"),
-    Command("deps", "deps fetch [NAME] [--link DIR] | list | add NAME URL --license ID | bind NAME", "Fetch vendored dependencies (third_party/deps.toml): sha256-checked, cached by checksum", COORD,
+    Command("deps", "deps fetch [NAME] [--link DIR] | list | add NAME URL --license ID | bind NAME | build NAME | patch NAME [--save]", "Vendored dependencies (third_party/deps.toml): fetch (sha256-checked, cached by checksum), build one, edit its patches", COORD,
             "coord"),
     Command("tla", "tla check SPEC [--cfg CFG] [--workers N] [--apalache] | sany|pcal SPEC | install",
             "Model-check a TLA+ spec (TLC or Apalache, 4 workers, 4G heap, in charmi.slice): one verdict per\n"
