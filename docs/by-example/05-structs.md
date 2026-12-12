@@ -57,8 +57,7 @@ demo is 800x400
   lets them write.
 - Each file is a module. `import std.io` brings a module in; `import std.str.Str` brings one item in.
 - `let Point { y: py, .. } = &mut p` destructures through a reference: each part is bound `&mut` (a `&` reference gives
-  `&`
-  parts), as in a `match` arm, and the struct stays borrowed while they are used.  `..` skips the other fields.
+  `&` parts), as in a `match` arm, and the struct stays borrowed while they are used.  `..` skips the other fields.
 - `Self { x, y }` is shorthand for `Self { x: x, y: y }`.
 - `width: u32 = 800` gives the field a default: `Window { title: "demo" }` is 800x600. A default is a constant,
   evaluated once where the struct is declared; adding a defaulted field does not break existing literals.

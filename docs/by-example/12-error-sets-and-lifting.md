@@ -94,7 +94,7 @@ http: not a number
   every variant.
 - A `!T` set that gets both `ProtoError` (with `@from Wire(WireError)`) and `WireError` takes `WireError` through
   `Wire`: `match e { .Wire(w) => .., .Truncated => .. }`, no clash between two `Truncated`s.
-- Two enums' variants with one name stay apart in a `!T` set: `Utf8Error.TooLarge(usize)` (from `path.join`) and
+- Two enums' variants with one name stay apart in a `!T` set: `Utf8Error.TooLarge(usize)` (from `Str.from_utf8`) and
   `FetchError.TooLarge` (from `http.Client.init`) are two members.  Match them by enum, `Err(FetchError.TooLarge)`,
   or by `.TooLarge` / `.TooLarge(n)` while the name and shape fit one member; an ambiguous `.Name` is `T0902`,
   whose help lists the qualified patterns.

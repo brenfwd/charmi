@@ -74,7 +74,7 @@ v = 5
 - `Err(.Empty)` is short for `Err(ParseError.Empty)` where the type is known.
 - `??` does not work on `E!T` (it would throw the error away); use `match`, `is_ok()`, `ok()`, or `?`.
 - When an error leaves `main`, the program prints it and exits with status 1: the variant's name (for example
-  `error: BadDigit`), or, when the error enum has a `{}` method
+  `error: BadDigit`), or, when `main` returns that enum (`E!void`) and it has a `{}` method
   `pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void`, what it writes (`error: invalid value 209,
   expected 210`), so a payload reaches the user without a `match` in `main`.  In an inferred set
   (`!void`), a variant whose payload has `{}` prints the payload: a missing file in `main` reports

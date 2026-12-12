@@ -3,7 +3,7 @@
 `distinct T` makes a new type with the same representation as `T`. It does not mix with `T` or with other
 distinct types, so ids and units cannot be swapped by mistake.  `distinct(.secret) T` is for timing-safe code: the
 compiler refuses every operation whose time or memory access would depend on the value, and `std.ct` has the
-constant-time replacements (spec 3.1, "Secret types").
+constant-time replacements (`charmc explain T1104`).
 
 ```charmi
 import std.collections.Map
@@ -115,8 +115,8 @@ high limb: 1
   of two units give the product (`Meters / Seconds`), which you can also write as a type. Units that cancel give
   the base: `back / d` is a plain `f64`. A wrong formula names both units and the factor between them: "expected
   `Meters/Seconds^2`, found `Meters/Seconds`", help "`Meters/Seconds` is `Meters/Seconds^2` times `Seconds`: check
-  the formula". Messages print a product by its factors, in the order the units are declared, not by an alias
-  (`Speed` prints as `Meters/Seconds`). Like F#'s `float<m/s>`, but the units are ordinary types (and `f64 in m/s`
+  the formula". Messages print a product by the name you declared for it (`Speed`), or else by its factors, in
+  the order the units are declared. Like F#'s `float<m/s>`, but the units are ordinary types (and `f64 in m/s`
   below is F#'s spelling without declaring `m` and `s`).
 - `f64 in m/s^2` spells a unit with SI symbols: `m`, `s`, `kg`, `N`, `Hz`, `km`, `ms`, ... name the units of
   `std.units`, with no declaration or import, and the symbols exist only after `in` (a variable `m` is
@@ -133,7 +133,7 @@ high limb: 1
   text.
 - `distinct(.all) i64` has every operator.
 - `UserId.from(x)` goes in, `id.raw()` goes out. A literal coerces directly.
-- `distinct(.niche = u32.MAX) u32` makes `?UserId` four bytes (spec section on typed ids). `UserId.MAX` is then the
+- `distinct(.niche = u32.MAX) u32` makes `?UserId` four bytes (spec 3, "Compound types"). `UserId.MAX` is then the
   largest valid id, a `UserId` (`u32.MAX - 1`), and `UserId.niche` is `Some(u32.MAX)`.
 
 Previous: [No-panic arithmetic](14-no-panic-arithmetic.md) | [Index](README.md) | Next: [Generics and comptime](16-generics-and-comptime.md)
