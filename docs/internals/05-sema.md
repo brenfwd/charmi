@@ -229,7 +229,7 @@ run natively instead of interpreted (`ct/native.charmi`).
 - **Type constructors.**  A function whose result holds `type` is comptime-only and memoized (`memoized`, `memo_entry`);
   `make_nominal` evaluates its `struct` / `enum` result expression (`create_struct`, `create_enum`) and names the type
   after the call.  The functions of a constructed type are declared on first lookup and checked after the bodies
-  (`use_fn`, `check_lazy_fns`).
+  (`use_fn`).
 - **Linearity and borrows of comptime code.**  `check_comptime_code` lowers a comptime-only function or a top-level
   evaluation with `lower_for_checks` and runs the linearity and borrow checkers on it before evaluating it; code that
   cannot break either rule (`borrow_free_comptime`: no address taken, every type copyable) is not lowered.

@@ -460,6 +460,7 @@ plugin rule with a built-in rule's name takes its place.
 | `needless-return` | style | `return v` (or a bare `return`) ending a function | `v` |
 | `collapsible-else-if` | style | `else { if .. }` | `else if ..` |
 | `empty-else` | style | `else {}` | removes it |
+| `unused-import` | style | an `import` whose name (the alias or last segment) the file never writes again, not in code, a `test` block, a string or a comment; `pub import` and `.*` imports are kept | deletes the line |
 | `needless-parens` | style | `if (c)`, `while (c)`, `match (x)`, `return (v)`, `= (v)` | drops them |
 | `explicit-array-length` | style | `let a: [3]u8 = [1, 2, 3]` | `[_]u8` |
 | `let-and-return` | style | `let v = e` then `v` as the block's value | `e` |

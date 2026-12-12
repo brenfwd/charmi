@@ -95,6 +95,7 @@ pub const Check = enum {
     ErrdeferDiscard,
     NamingVerbs,
     AbortForFatal,
+    UnusedImport,
     Unformatted,
 }
 
@@ -538,6 +539,20 @@ pub const RULES = [
             ),
         ],
     },
+    Spec {
+        name: "unused-import",
+        group: Group.Style,
+        check: Check.UnusedImport,
+        fixes: true,
+        message: "this import is never used",
+        help: "remove it (a `pub import` re-exports and stays; a name only a `test` block or a doc comment mentions counts as used)",
+        examples: &[
+            (
+                "import std.mem\nimport std.heap\n\nfn f() void { heap.page() }\n\npub fn main() void {}\n",
+                "import std.heap\n\nfn f() void { heap.page() }\n\npub fn main() void {}\n"
+            ),
+        ],
+    },
 ]
 
 /// The limits of `too-long-fn` and `cognitive-complexity` (`[fmt.limits]`, each a ceiling: a value above it is
@@ -754,6 +769,7 @@ pub fn find(cx: &Cx, check: Check, out: &mut Out) Abort!void {
             Check.SortWith => sort_with(cx, id, k, out)?,
             Check.ErrdeferDiscard => errdefer_discard(cx, id, k, out)?,
             Check.AbortForFatal => abort_for_fatal(cx, id, k, out)?,
+            Check.UnusedImport => unused_import(cx, id, k, out)?,
             Check.Unformatted => {},
         }
         keep_comments(cx, out, first)
@@ -1466,6 +1482,63 @@ fn empty_else(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
 
 // `(e)` around the whole of `id`: its replacement, `e`.  A `{` inside could be read as the block of an
 // `if` or `while` without them (`brace_ok`: false for a condition, true for a value after `=`).
+// `import a.b.c` / `import a.b.c as d`: the name the file uses for it (the alias or the last path segment).
+fn import_bound(cx: &Cx, id: NodeId, d: &ast.ImportDecl) ?[]u8 {
+    if d.alias is Some(a) { return Some(cx.a.name(a)) }
+    let s = src(cx, id)
+    var end = s.len
+    while end > 0 and not is_ident_byte(byte_at(s, end -% 1)) { end -%= 1 }
+    var start = end
+    while start > 0 and is_ident_byte(byte_at(s, start -% 1)) { start -%= 1 }
+    if start == end { return None }
+    s.slice(start, end)
+}
+
+// Whether the import declaration (any, `pub` or not) spans byte `at`.
+fn inside_import(cx: &Cx, at: usize) bool {
+    let pos = u32.try_from(at) ?? return true
+    for it in cx.items {
+        let n = cx.a.get(it) ?? continue
+        if n.kind is Kind.ImportDecl(_) and n.span.start <= pos and pos < n.span.end { return true }
+    }
+    false
+}
+
+// Whether `word` occurs as a whole identifier outside the import lines: in code, in a `test` block, in a
+// string, in a comment or a doc sample (all count as a use).
+fn named_outside_imports(cx: &Cx, word: []u8) bool {
+    var i: usize = 0
+    while i +% word.len <= cx.text.len {
+        let at = i +%
+            (mem.index_of_slice(u8, cx.text.slice(i, cx.text.len) ?? "", word) ?? return false)
+        i = at +% 1
+        if at > 0 and is_ident_byte(byte_at(cx.text, at -% 1)) { continue }
+        if is_ident_byte(byte_at(cx.text, at +% word.len)) { continue }
+        if not inside_import(cx, at) { return true }
+    }
+    false
+}
+
+fn defines_main(cx: &Cx) bool {
+    mem.index_of_slice(u8, cx.text, "\nfn main(").is_some() or
+        mem.index_of_slice(u8, cx.text, "\npub fn main(").is_some()
+}
+
+fn unused_import(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let d = match k {
+        Kind.ImportDecl(d) => d,
+        _ => return Ok(),
+    }
+    // A `pub import` re-exports, `.*` binds no name, and a module with `main` is a build root: its imports pull
+    // modules into the build (charmc/src/main.charmi).
+    if d.head.is_pub or d.star or defines_main(cx) { return Ok() }
+    let bound = import_bound(cx, id, d) ?? return Ok()
+    if named_outside_imports(cx, bound) { return Ok() }
+    let sp = span(cx, id)
+    let (from, to) = whole_lines(cx, sp.start, sp.end)
+    out.fix(id, from, to, sp.start, "")
+}
+
 fn unneeded_paren(cx: &Cx, id: NodeId, brace_ok: bool, out: &mut Out) Abort!void {
     let p = match kind(cx, id) {
         Some(Kind.Paren(p)) => p,

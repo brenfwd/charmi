@@ -110,7 +110,7 @@ wrappers contain `unsafe`, each with a `// SAFETY:` comment.  The cryptographic 
 
 ### std.thread, std.sync and `Send` / `Sync`
 
-* **Send / Sync** (`is_send` / `is_sync` in charmc/src/sema/types_sendsync.charmi, the reason from
+* **Send / Sync** (`is_send` in charmc/src/sema/types_sendsync.charmi, the reason from
   `send_sync_problem`): a walk over the type's parts with a visited set; a nominal reached again or still being
   defined counts as `Send`.  The answer is cached per nominal (`kind_cache`) when it does not rest on a pending
   answer, and the walk is bounded by `MAX_SEND_DEPTH`.  Raw pointers, `dyn` views and type parameters are neither;
@@ -167,8 +167,8 @@ allocates, fibers do not exist at compile time (C0003, `fail_fiber`).  The compi
 * **The switch** is the only compiler-made piece: the run-time intrinsics `fiber.switch(from, to)` (unsafe) and
   `fiber.tls_slot()` (charmc/src/backend/codegen/fibers.charmi).  A switch site loads `charmi:stack_limit` and every
   `charmi:depth:<sym>` (`recursive_functions`) into values, calls `charmi:fiber_switch(from, to,
-  @"charmi:fiber_entry")` -- the target's machine code (`fiber_switch_code`, from `FIBER_SWITCH_X86_64` or
-  `FIBER_SWITCH_AARCH64` and the saved registers `FIBER_SAVED_*`), in an internal constant global, called through its
+  @"charmi:fiber_entry")` -- the target's machine code (`switch_code_for`: `FIBER_SWITCH_X86_64_CODE` or
+  `FIBER_SWITCH_AARCH64_CODE`), in an internal constant global, called through its
   address -- and stores the values back.  The contexts are `std.fiber`'s `@repr(c)` context, read at the `FIBER_CTX_*`
   offsets: a context whose `fresh` word is set is started on its stack instead of resumed (sp at the top, a zero return
   address, a jump to `charmi:fiber_entry`, which clears `fresh`, sets the limit, zeroes the depth counts and calls the
@@ -392,7 +392,7 @@ LLVM-libc's series is `third_party/patches/llvm-libc/` (its README says what eac
 
 ### std.llvm: the LLVM-C API for the self-hosted compiler
 
-* **Modules.**  `std.llvm` (std/llvm.charmi: `init`, `set_fatal_hook`; `pub import`s the modules below) and the package
+* **Modules.**  `std.llvm` (std/llvm.charmi: `init`; `pub import`s the modules below) and the package
   std/llvm/: `std.llvm.c` (raw bindings, generated, `pub(package)`), `std.llvm.heavy` (hand-declared calls with
   `@stack_hint(2097152)`), `std.llvm.ir` (`Context`, `MemoryBuffer`, `Module`, `Builder`, the free views `Type` /
   `Function` / `Value` / `Block`, `parse_ir`, `LlvmError`), `std.llvm.target` (`TargetMachine`, `OptLevel`, `emit`,
