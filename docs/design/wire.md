@@ -49,8 +49,8 @@ the right thing is the easy thing, mistakes are errors at the token, and the boi
 **Why annotations on the struct.**  The struct is already the documentation of the message.  A second
 description (an IDL, a generator, a macro language) can disagree with the first, needs its own tooling and error
 messages, and is one more thing to learn.  The design was measured against real protocols: Minecraft's login and
-play packets, Postgres startup and query messages, DNS headers, RESP, MQTT and WebSocket.  A Postgres backend message set
-is seven variant lines and a struct, where a hand-written client library spends hundreds of lines.
+play packets, Postgres startup and query messages, DNS headers, RESP, MQTT and WebSocket.  A Postgres backend message
+set is seven variant lines and a struct, where a hand-written client library spends hundreds of lines.
 
 **Why limits are not optional.**  Most wire-format vulnerabilities are a length trusted before it is checked.
 Making the limit a compile-time requirement, and checking it against the remaining input before any allocation,
@@ -76,7 +76,7 @@ named field and a byte offset turn "bad packet" into a place to look.
 
 - **An IDL and a generator (protobuf style).**  Right for schemas you own end to end, wrong for protocols that
   already exist.  Its zigzag varint kind covers protobuf's integers.
-- **Hand-written codecs with helpers.**  What came before: verbose, and each codec re-implements limit checks, its
+- **Hand-written codecs with helpers.**  Verbose, and each codec re-implements limit checks, its
   own error shape, and its own bugs.
 - **A `Codec` interface.**  See above.
 - **A type-level protocol default.**  See above.
@@ -94,7 +94,8 @@ named field and a byte offset turn "bad packet" into a place to look.
   token.
 - Protocols the annotations cannot express (text framing, HTTP) use custom codecs and still get the same limits and
   errors; the friction they report goes to the backlog.
-- A published protocol can be locked: an incompatible layout change to a locked type fails the build (renames and appended optional fields stay compatible).
+- A published protocol can be locked: an incompatible layout change to a locked type fails the build (renames and
+  appended optional fields stay compatible).
 
 ## What would change the answer
 

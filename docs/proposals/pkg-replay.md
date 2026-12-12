@@ -1,30 +1,33 @@
-# pkg/replay: session replay for pkg/web apps
+# replay: session replay for `web` apps
 
-Status: design (2026-12-09 UTC), no code yet.  Lane `pkg-replay`.
+> **Status: proposal.** Nothing in this document is implemented.
 
-**Template note: install through a web extension.**  `pkg/replay` is a `web` extension (pkg/web/docs/extensions.md,
-docs/decisions/unassigned/web-app-extensions.md), not a set of calls the app wires: `pub mut replay: replay.Ext = replay.Ext {}`
-in the state is the whole install (the recorder script as its `HEAD`, the ingest and playback routes from `routes()`,
-`replay.db` opened in `open(env, dir)` beside the app's database, closed in `close()`; settings as
-`replay.ExtWith(replay.Config { .. })`).  Any app wiring described below is superseded by that field.
+**Installation is a web extension.**  The `replay` package is a `web` extension (pkg/web/docs/extensions.md), not a
+set of calls the app wires: `pub mut replay: replay.Ext = replay.Ext {}` in the app's state is the whole install (the
+recorder script as its `HEAD`, the ingest and playback routes from `routes()`, `replay.db` opened in `open(env, dir)`
+beside the app's database and closed in `close()`; settings as `replay.ExtWith(replay.Config { .. })`), the way
+`pkg/errors` installs.
 
-**Decisions (approved 2026-12-09 UTC)**, which answer section 10:
+**Decisions** that shape the rest:
 
-1. Vendor rrweb (MIT, one pinned 2.x tag), in a later slice (not with `pkg/errors`).
+1. Vendor rrweb (MIT, one pinned 2.x tag), after `pkg/errors`.
 2. A separate `replay.db`, not the app's file.
 3. Retention 30 days / 1 GiB by default, configurable.
 4. `DNT` and `Sec-GPC: 1` turn recording off by default.
-5. A generic `pkg/errors` comes first, as its own package, and replay depends on it instead of owning an error
-   reporter.  Section 5 is therefore superseded: the browser script, ingest, grouping, storage, retention and the
-   operator page are `pkg/errors` (landed: `errors = "toolchain"`, installed by the state field `pub mut errors: errors.Ext`, web.ext).  Replay links to it through the visit id: the browser script sets `X-Charmi-Session` on every
-   same-origin fetch and sends the same id in each batch (`charmi.errors.session`); a server failure records the
-   header, so a replay recorded under that id shows its errors and an error's page can link to the replay.  Replay
-   reads errors by session from the errors database; it never writes them.
-Goal: a first-party package (`replay = "toolchain"`, like `web`) that records what a user saw and did in a
+5. Error reporting is `pkg/errors`, its own package (`errors = "toolchain"`, installed by the state field
+   `pub mut errors: errors.Ext`); replay depends on it instead of owning an error reporter.  Replay links to it
+   through the visit id: the browser script sets `X-Charmi-Session` on every same-origin fetch and sends the same
+   id in each batch (`charmi.errors.session`); a server failure records the header, so a replay recorded under
+   that id shows its errors and an error's page can link to the replay.  Replay reads errors by session from the
+   errors database; it never writes them.
+
+## Goal
+
+A first-party package (`replay = "toolchain"`, like `web`) that records what a user saw and did in a
 pkg/web PWA, stores it on the app's own server, and plays it back on an admin page, with Sentry Session Replay's
 behaviour as the model and privacy on by default.  Not a std module: it is app-layer, and it ships JavaScript.
 
-## 1. How Sentry Session Replay works (what we mirror)
+## 1. How Sentry Session Replay works (what replay mirrors)
 
 * **Recorder**: rrweb.  One full DOM snapshot (a serialized node tree with ids), then incremental events:
   `MutationObserver` batches (adds/removes/attributes/text), input values, scroll, mouse move/click/touch,
@@ -51,7 +54,7 @@ Size: rrweb's record bundle is ~40-50 kB gzip (with its packer and plugins more)
 
 ## 2. Recommendation: vendor rrweb (recorder and player), pinned, behind our own small shim
 
-Vendor `rrweb` record + replay (one pinned 2.x tag) under `pkg/replay/web/vendor/`, MIT text alongside, built into
+Vendor `rrweb` record + replay (one pinned 2.x tag) under the package's `web/vendor/`, MIT text alongside, built into
 one minified script at package build time (no npm at app build time: the minified files are checked in with
 their source tag and a hash, refreshed by `./x deps`).  Write our own shim (~300 lines TS) for sampling,
 buffering, privacy config, IndexedDB queue and upload; do not vendor `@sentry/*`.
@@ -71,37 +74,25 @@ recorder) and is cached by the service worker.  Revisit native only if rrweb goe
 
 ## 3. Package surface
 
-Routes in pkg/web are a comptime tuple (`const ROUTES = web.secure((...))`), so the package contributes routes
-and a page snippet rather than an `app.use` call:
+The package is installed by its extension field (above); its settings are `replay.Config`:
 
 ```charmi
-import replay
-
 const REPLAY = replay.Config {
-    sample = 0.1,        // sessions recorded continuously
-    on_error = 1.0,      // sessions buffered, uploaded when an error happens
+    sample: 0.1,        // sessions recorded continuously
+    on_error: 1.0,      // sessions buffered, uploaded when an error happens
 }
-
-const ROUTES = web.secure((
-    ...,
-    replay.routes(REPLAY),                    // POST /_replay/segments, the player under /_replay/
-    web.public(web.pwa(WEB, MANIFEST).with(replay.client(REPLAY))),
-))
-
-// in main: the store opens next to the app's own tables
-let replays = replay.Store.open(&env, opts.db, replay.Retention { days = 30, max_bytes = 2 * GiB })?
+// in the app's state: pub mut replay: replay.ExtWith(REPLAY) = replay.ExtWith(REPLAY) {}
 ```
 
-* `replay.client(cfg)` injects into `index.html` a `<script type="module" src="/_replay/r.js">` with the config as
+* The extension's `HEAD` injects into `index.html` a `<script type="module" src="/_replay/r.js">` with the config as
   JSON, and adds `/_replay/` to the SW's never-cache list plus a `sw-extra` handler for the offline queue (§6).
-  `web.pwa` gains a generic `.with(Snippet)` hook for this (also useful to other packages), not a replay field.
-* `replay.routes` mounts: `POST /_replay/segments` (ingest), `GET /_replay/r.js`, `/_replay/` (list),
+* `replay.Ext.routes()` mounts: `POST /_replay/segments` (ingest), `GET /_replay/r.js`, `/_replay/` (list),
   `/_replay/{id}` (player), `/_replay/{id}/segments` (data).  Player routes require `cfg.viewer` (§4).
 * Config fields with defaults: `sample = 0.0`, `on_error = 0.0` (off unless asked), `buffer_seconds = 60`,
   `idle_minutes = 15`, `max_minutes = 60`, `mask = .All`, `block_media = true`, `unmask: []selector`,
   `block: []selector`, `ignore: []selector`, `network = .Summary` (`.Off | .Summary | .Details(allow_urls)`),
   `console = true`, `consent = .Implied` (`.Implied | .Required`), `viewer = .Operators`.
-  None of the app numbers (Fridgie's, agentio's) become defaults.
+  No number of one application becomes a default.
 * JS API (`window.charmi.replay`): `start()`, `stop()`, `consent(bool)`, `tag(key, value)`, `id()`,
   `capture_error(err)`; events `charmi:replay-started`.
 
@@ -133,16 +124,14 @@ let replays = replay.Store.open(&env, opts.db, replay.Retention { days = 30, max
 
 ## 5. Error linkage
 
-Neither std nor pkg/web has an error reporter today (std.log and std.metrics only; `web.Ops` is health).  The
-package therefore owns a minimal one rather than waiting:
+Error reporting is `pkg/errors` (decision 5); replay adds the link between a recording and its errors:
 
-* Browser: the shim hooks `window.onerror`, `unhandledrejection`, `console.error`, and failed `fetch` (5xx) when
-  `on_error > 0`; an error flushes the ring buffer, switches the session to continuous mode, and sends an
-  `error` record (message, stack, url, replay id, segment, timestamp) to the same ingest route.
-* Server: requests carry `X-Charmi-Replay: <id>` (set by the shim on same-origin fetches); pkg/web's request log
-  line records it, so a 500 in the server log links to the replay and the replay timeline shows the 500.
-  A small hook `replay.server_error(req, err)` marks the replay as errored from a handler.
-* Later: if a std/pkg error reporter or OpenTelemetry tracing lands, map replay id to its trace id; out of scope.
+* Browser: `pkg/errors`' script hooks `window.onerror`, `unhandledrejection`, `console.error` and failed `fetch`
+  (5xx); when `on_error > 0` an error flushes the replay's ring buffer and switches the session to continuous mode.
+  The session id both share is `charmi.errors.session`.
+* Server: requests carry `X-Charmi-Session: <id>` (set by the script on same-origin fetches); `pkg/errors` records
+  it with a server failure, so a 500 links to the replay and the replay timeline shows the 500.
+* Tracing: if OpenTelemetry tracing lands, map the session id to its trace id; out of scope.
 
 ## 6. PWA specifics
 
@@ -182,13 +171,13 @@ SQLite tables (std.db ORM, in the app's db or a separate file by option):
 * `replay_segment(replay_id, seq, start, end, bytes, body BLOB)`
 * `replay_error(replay_id, at, message, stack, url)`; `replay_view(replay_id, viewer, at)` (audit).
 
-Sizes (rrweb public figures and Sentry docs; measure on Fridgie in the first step): a typical app session is
+Sizes (rrweb public figures and Sentry docs; to be measured on a real application): a typical app session is
 ~20-100 kB/min compressed, a mostly idle PWA much less; the full snapshot dominates the first segment
 (50-300 kB raw, 5-10x smaller gzipped).  Masked text compresses better.  Retention default 30 days and 1 GiB.
 
 ## 8. Comparison
 
-| | Sentry | PostHog | LogRocket | OpenReplay | pkg/replay |
+| | Sentry | PostHog | LogRocket | OpenReplay | replay |
 |---|---|---|---|---|---|
 | recorder | rrweb | rrweb | own | own (tracker) | rrweb |
 | hosting | SaaS / self-host heavy | SaaS / self-host (ClickHouse) | SaaS | self-host | in the app, SQLite |
@@ -200,27 +189,11 @@ Copy: Sentry's default-deny privacy, buffer-on-error, sampling, segments; PostHo
 Skip: heatmaps, funnels, analytics, cross-app search, live co-browsing (OpenReplay assist), canvas recording
 (opt-in later), mobile-native SDKs, hosted multi-tenant storage.
 
-## 9. Rollout (each a lane; apps adopt in their own sessions)
+## 9. Order of work
 
-1. **Recorder + ingest + storage**: pkg/replay skeleton (`charmi.toml`, README, docs), vendored rrweb record with
-   license entry, shim with sampling/masking/buffer, `web.pwa(...).with(Snippet)` in pkg/web, ingest route with
-   limits and scrubber, Store + retention, e2e test (headless page records, server stores).
+1. **Recorder, ingest, storage**: the package skeleton (`charmi.toml`, README, docs), vendored rrweb record with
+   its license entry, a shim with sampling, masking and buffer, an ingest route with limits and scrubber, store and
+   retention, an end-to-end test (a headless page records, the server stores).
 2. **Player**: vendored rrweb replay, list and player pages, authz, audit log, sandbox and CSP tests.
-3. **Error linkage**: browser error hooks, `X-Charmi-Replay` header, server log link, `server_error`.
+3. **Error linkage**: the session header and the link between a replay and `pkg/errors`' records.
 4. **PWA offline**: IndexedDB queue, SW drain, navigation segments, multi-tab grouping.
-
-Adoption (one PR each, after the second step; after the fourth for offline-heavy apps):
-* Fridgie: `on_error = 1.0, sample = 0.05`, operator viewer via its Tailscale cap; kiosk screens first.
-* Scannie: `on_error = 1.0`, block the camera preview element (`block_media` covers video; document it).
-* Moonbeam: `on_error = 1.0`, `consent = .Required` if it has outside users.
-* agentio: `on_error = 1.0`, keep `mask = .All` (thread text is private); validates multi-tab and offline.
-
-## 10. Open questions for the user
-
-1. Vendor rrweb (recommended) vs. a native recorder: accept ~45 kB gzip for sampled sessions only?
-2. Storage in the app's SQLite file or a separate `replay.db` (default proposed: separate, easier to cap/delete)?
-3. Default retention 30 days / 1 GiB acceptable?  Any app needing longer?
-4. Should `DNT`/`Sec-GPC` disable recording by default (proposed: yes)?
-5. Is the minimal error reporter in this package fine, or should a separate `pkg/errors` (Sentry-issues-like
-   grouping) come first and replay depend on it?
-6. Moonbeam's location and whether it is on pkg/web yet (not found under ~/projects).

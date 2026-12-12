@@ -15,7 +15,7 @@ pub const Kv = rpc.Service(struct {
     @rpc.public pub ping: fn() u64,
 }, KvRole)
 
-var server = rpc.serve(&env, Kv.bind(&mut store))?
+var server = rpc.serve(env, Kv.bind(&mut store))?
 var kv = rpc.local(&mut server)         // in-process; `rpc.dial(env, Kv, address)?` over a network
 defer kv.deinit()
 let v = kv.get("k1")?                   // a method per service method, checked like any call
@@ -45,7 +45,7 @@ same.  Handlers change once, when the service first declares `roles:`.
 |---|---|---|
 | Hobby | `rpc.serve(&env, Kv.bind(&mut store))?` | mTLS on loopback with a generated per-user dev CA, 24 h leaves reissued before expiry, per-method counters and latency histograms kept by the server, one rate-limited log line per fault (service errors are not logged unless `log_app_errors`) |
 | Small team | `listen:`, `security: rpc.mtls(.{ cert_file, key_file, roots_file })`, an observer | own PKI, a network address, metrics into a `std.metrics.Registry` (`MetricsObserver`) |
-| Company, Google scale | further seams (peers, authn, policy, audit, quota, balancing, retry) | planned, not in `std/rpc.charmi` today |
+| Company | `grants` (peer to roles), `max_conn_age`, `peer_check`, own PKI | roles from certificates, revocation reaching live connections |
 
 Each seam is a comptime interface, so std's default and a package's implementation are interchangeable and a wrong
 implementation is a compile error naming the missing method.  Option fields are seams or plain data.  Secure by
@@ -76,20 +76,19 @@ Every rpc, auth and tls change is checked against these.  Each fails closed.
    a compile error.
 4. A present but invalid credential is `Unauthenticated`; it never falls through to another scheme.
 5. Roles come only from the role map; an unmapped principal holds none.
-6. JWT: the key decides the algorithm; no `none`; `exp` required; exact `iss`.
-7. A failing policy engine, key source or audit sink denies.
-8. Revocation reaches live sessions: sessions have a maximum age, and short certificate lifetimes stand in for
-   CRL/OCSP.
+6. Reserved for token schemes (`std.rpc` has none).
+7. Reserved for policy engines and audit sinks (`std.rpc` has none).
+8. Revocation reaches live sessions: `ServerOptions.max_conn_age` closes old connections, `peer_check` is asked
+   before every call, and short certificate lifetimes stand in for CRL/OCSP.
 9. Limits apply before authentication (handshakes, pre-auth frame sizes, auth failures), never keyed by an
    unverified claim.
 10. Secrets cannot be printed: logging a `NO_FORMAT` secret type is a compile error (`C0005`) whose help names
     `log.redact`; key files are created atomically with mode 0600.
-11. Unknown servers are refused unless trust-on-first-use is written out.
+11. Reserved for trust on first use (`std.rpc` has none: an unknown server is always refused).
 
-Invariants 1-3 and 10 are enforced in `std/rpc.charmi` and `std/log.charmi` today (1 and 2 at run time by `serve`'s
-security check, 3 and 10 at compile time).  Invariant 9 is partial: pre-authentication frame and handshake sizes
-are capped (`Limits`), the rest is not.  4-8 and 11 (JWT, role maps, policy engines, audit, TOFU) have no code yet
-and belong to planned auth slices.
+Invariants 1-3 and 10 are enforced in `std/rpc.charmi` and `std/log.charmi` (1 and 2 at run time by `serve`'s
+security check, 3 and 10 at compile time).  4 and 5 follow from mTLS and `Grant` tables (`std.rpc.roles_of`).
+Invariant 9 is partial: pre-authentication frame and handshake sizes are capped (`Limits`), the rest is not.
 
 ## Deadlines and cancellation
 
@@ -127,12 +126,10 @@ handler returns either its own `[]T`, or an `rpc.Seq(T)` from an `rpc.SeqBuilder
 - **Two client types** (one per bound server, one per service): code written for one could not take the other.
 - **A transport type parameter** (`Client(Svc, T)`): splits the type again.
 - **A separate enterprise API or mode**: rungs are option fields, not a different library.
-- **Noise as the first-party default**: the earlier design, when std had no TLS; TLS now exists and is what the
-  ecosystem speaks.  Noise remains a planned second `Security` for key-only meshes; no Noise code exists.
-- **rustls or an external TLS build**: TLS and X.509 come from `std.crypto` (over aws-lc), as will JWT's
-  algorithms when the planned JWT slice lands.
+- **Noise as the first-party default**: TLS is what the ecosystem speaks, and std has it.
+- **rustls or an external TLS build**: TLS and X.509 come from `std.crypto` (over aws-lc).
 - **Owned `Vec<T>` list results** (tonic, Go `[]*T`): an allocation per item.
-- **A scheme in the address** (`tcp://`): left for later.
+- **A scheme in the address** (`tcp://`): `unix:` is the only prefix; the rest is an IP literal.
 
 ## Consequences
 
@@ -146,7 +143,7 @@ handler returns either its own `[]T`, or an `rpc.Seq(T)` from an `rpc.SeqBuilder
 
 ## What would change the answer
 
-- A security slice that cannot meet an invariant would change the default, never the invariant.
+- A security mechanism that cannot meet an invariant would change the default, never the invariant.
 - If most callers hold list results across calls, `Seq` would need to own its memory.
 - If a second security mechanism cannot be expressed as a pipe stack that yields a `Peer`, the `Security` seam
   needs a different shape.

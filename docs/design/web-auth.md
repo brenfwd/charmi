@@ -1,12 +1,10 @@
 # web.auth: one auth mechanism for routes, sockets and operator surfaces
 
-Status: implemented in pkg/web (`pkg/web/src/auth.charmi`, docs `pkg/web/docs/auth.md`).  Decision note:
-`docs/decisions/unassigned/web-auth.md`.
+Implemented in pkg/web (`pkg/web/src/auth.charmi`); the user guide is `pkg/web/docs/auth.md`.
 
 ## Problem
 
-Apps call `web.tailscale_login(req)` in each handler and turn `None` into 401 by hand (Fridgie: 9 handlers call
-`login(req)`, and `person(req)` is `login(req) ?? return Err(ApiError.Unauthorized)`).  A new route is public unless
+Apps that call an identity helper in each handler and turn `None` into 401 by hand have a route that is public unless
 its author remembers the check; nothing lists which routes are protected; sessions (web.session), API tokens and
 the operator console each need their own ad-hoc check.
 
@@ -36,19 +34,19 @@ const _ = web.route_table(ROUTES)                    // "GET /statusz  operator\
 ```
 
 - `web.Principal { id, display, provider, pic, attrs }`; `who.name()` is display-or-id; `who.attr("team")`.
-- Providers (`web.Provider`): `.Tailscale` (pkg/web only; std stays vendor-neutral), `.Session`, `.Bearer`,
+- Providers (`web.Provider`): `.Tailscale` (in pkg/web only; std stays vendor-neutral), `.Session`, `.Bearer`,
   `.Localhost` (a loopback peer, a loopback Host, and none of the proxy forwarding headers), `.Fixed(p)`.
 - Requirements: `web.AUTHENTICATED`, `web.OPERATOR`, `web.any_of(ids)`, `web.via(provider)`, or any
   `fn(p: &web.Principal) bool`.  Nested requirements all apply; `web.public` only lifts `web.secure`'s default.
   No principal: 401; a principal that falls short: 403.
 - Tests: `App { auth: web.as_principal(web.Principal { id: "ada", provider: "test" }) }`.
-- Mechanism: std.http's route guards now also take a struct whose `check(comptime S, state, req, res)` is generic
+- Mechanism: std.http's route guards also take a struct whose `check(comptime S, state, req, res)` is generic
   in the server state (as route handlers already could); `http.server.matches` tells a guard which route a request
   reaches.  Everything else is pkg/web.
 
-## Before / after (Fridgie, `~/projects/fridgie/src`)
+## Before / after
 
-Before (`store.charmi`, `api.charmi`, `main.charmi`):
+Before, in an app with an identity helper (`login(req)`) called in every handler:
 
 ```charmi
 pub fn login(req: &http.Request) ?[]u8 { web.tailscale_login(req) }
@@ -56,7 +54,7 @@ pub fn person(req: &http.Request) ApiError![]u8 { Ok(login(req) ?? return Err(Ap
 
 pub fn add_items(app: &App, req: &Req, res: &mut Res) ApiError!void {
     defer let n = req.json(wire.NewItem)?
-    let who = login(req)                 // repeated in 9 handlers; a forgotten one is a public route
+    let who = login(req)                 // repeated in every handler; a forgotten one is a public route
     ...
 const ROUTES = (http.get("/api/items", api.items), http.post("/api/items", api.add_items), ...)
 ```
@@ -71,8 +69,7 @@ const ROUTES = web.secure((web.get("/api/items", api.items), web.post("/api/item
 ```
 
 `login`/`person` and every `let who = login(req)` go; a route added later is protected without anyone thinking of
-it, and `web.route_table(ROUTES)` shows the operator routes.  (Scannie, `~/projects/scannie`, has no auth calls
-today; it would start at rung 1 below.)
+it, and `web.route_table(ROUTES)` shows the operator routes.
 
 ## Scaling ladder
 
@@ -95,15 +92,14 @@ today; it would start at rung 1 below.)
 - Charmi: the requirement is part of the route value (comptime), the handler's parameter list says it needs a
   principal (so it can never see none), and `route_table` makes the policy auditable as text.
 
-## Not in this slice
+## Not covered
 
-- mTLS: std.http's server does not expose a TLS peer certificate yet; `Provider` gets a `.ClientCert` arm when it does.
-- std.rpc: rpc runs over its own transport (TLS/Noise, `std.rpc.transport`), not std.http, so there is no HTTP
-  request for `web.Auth` to identify; its handlers already take the peer's proof (`auth: Auth(Roles, level)`).  A
-  principal in rpc handlers needs rpc over HTTP first (its own slice).
-- `/statusz` itself (its own lane) uses `web.require(web.OPERATOR, ..)`.
+- mTLS: std.http's server does not expose a TLS peer certificate; `Provider` gets a client-certificate arm when it
+  does.
+- std.rpc: rpc runs over its own transport (TLS, `std.rpc.transport`), not std.http, so there is no HTTP request for
+  `web.Auth` to identify; its handlers take the peer's proof (`auth: Auth(Roles, level)`).
 
-## web-auth-2: capability grants, the principal in push routes, `web.testing`
+## Capability grants, the principal in push routes, `web.testing`
 
 - **Capability grants (devices without a login).**  `tailscale serve --accept-app-caps=<cap>,..` (Tailscale v1.92+)
   forwards the caller's app capabilities as JSON in `Tailscale-App-Capabilities`, RFC 2047-encoded when not ASCII
@@ -117,8 +113,8 @@ today; it would start at rung 1 below.)
   grants of a request), `web.cap(name).with(fact, value)` as a `Need`, and `Auth.operator_caps(&[needs])` for the
   operator role.  Shape chosen over a predicate per app: the route table prints it (`cap(name, role=admin)`).
 - **`web.Push(A).routes(prefix, audience_of)`** takes `audience_of(who: &web.Principal)` (or `(app, who)`): the
-  routes identify the request themselves (401), as principal routes do, and None is 403.  `web.tailscale_login`
-  and `web.tailscale_user` are gone (the provider is the one way to read the headers).
-- **`web.testing.serve(&env, &app, ROUTES, steps)`** (and `serve_with(.., opts, ..)`): the routes on 127.0.0.1 and a
+  routes identify the request themselves (401), as principal routes do, and None is 403.  The provider is the one way
+  to read the identity headers.
+- **`web.testing.serve(env, &app, ROUTES, steps)`** (and `serve_with(.., opts, ..)`): the routes on 127.0.0.1 and a
   raw HTTP/1.1 client; replies are free values a test's steps can return.
 - `web.route_table` returns `Str` (std's UTF-8 view; the table is checked UTF-8 at compile time).
