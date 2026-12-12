@@ -66,7 +66,7 @@ may not change) stay in force.
 - Tests are part of the directory: `test` blocks for units, fixture files beside the code for stage tests.  A
   directory is done when its acceptance list passes, not when its code compiles.
 - Until the compiler is complete, a construct that is not implemented yet is reported, never mis-compiled:
-  `base.unimplemented(what)` stops the compile, and the driver prints `charmc: not implemented: WHAT` and exits
+  `ctx.unimplemented(what)` stops the compile, and the driver prints `charmc: not implemented: WHAT` and exits
   with status 70.  The corpus runner counts such a case as not yet supported and any other wrong result as a
   failure.  No call of it may remain at milestone 8 (a test counts them).
 

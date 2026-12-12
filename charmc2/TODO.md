@@ -31,8 +31,9 @@ exists and the last directory contract is gone.
   directory; another directory that needs more asks for the surface to grow.
 - Error sets: a function that can fail because the *input program* is wrong reports a diagnostic and continues with
   a recovery value; it does not return an error.  A function returns an error only for failures of the compiler's
-  own environment (out of memory, cancelled, an internal inconsistency).  The shared set is
-  `base.Stop = error { OutOfMemory, Cancelled, Bug }`; a `Bug` carries a static description (`base.bug`).
+  own environment (out of memory, cancelled, an internal inconsistency, a construct not implemented yet).  The
+  shared set is `base.Stop`, a one-byte error enum; the reason for a `Bug` or `Unimplemented` is recorded in the
+  job's context (`ctx.bug(what)`, `ctx.unimplemented(what)`), not carried in the result.
 - Cancellation: every loop over a program-sized collection calls `ctx.check()?` (a relaxed atomic load) at least
   once per declaration or per basic block.
 - Sizes: a record that exists once per token, node, type or instruction states its size in bytes in its doc
