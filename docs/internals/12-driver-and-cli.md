@@ -147,7 +147,7 @@ link.
   clang's resource directory; otherwise the link's C compiler, then `zig cc -target` for a cross target) and parses
   the expansion (`errno_function_of_tokens`).  The answer is cached in `<build cache>/cheaders/<sha>.json` with the
   size and mtime of every header and of the compiler.  F0103 when no command gives an answer.  The call graph counts
-  the intrinsic as an extern call of `callgraph.ERRNO_STACK` bytes.
+  the intrinsic as an extern call of the `ERRNO_FN` stack hint.
 * Two more facts use the same machinery, each its own `cheaders.answer` kind: `sys.spawn_addchdir` is lowered to the
   call of the file action `<spawn.h>` declares (the POSIX.1-2024 name, else `_np`), and `sys.c_layout` is the
   address of a private constant (`C_LAYOUT_FIELDS`: offsets of `st_mode`, `st_size`, `st_mtim`, and the sizes of
