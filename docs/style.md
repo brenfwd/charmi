@@ -1,15 +1,14 @@
 # Charmi style
 
 This is the one canonical layout of Charmi source, the layout `charmc fmt`
-writes (the rules and their reasons are recorded in
-`docs/decisions.md`). There are no options and no
+writes. There are no options and no
 configuration files: every Charmi file in the one style is easier to read,
 review and diff than a dozen house styles, and nobody has to agree on
 settings. The formatter is syntax only (lexer and parser): it never changes
 what a program means, keeps every comment, and refuses a file that does not
 parse.
 
-The examples below are `charmc fmt` output (re-checked 2026-12-09; no test reads this file):
+The examples below are `charmc fmt` output:
 each block marked "before" formats to the block that follows it, and every
 other block is already formatted.
 
@@ -367,20 +366,23 @@ and where own-line comments are.
 ## Lints
 
 Layout is the formatter's; the rest of the style is lints, never docs alone.  charmc's built-in rules
-(`charmc/src/fmt/builtin.charmi`) are reported by `charmc fmt`, `charmc check` (X0102) and the editor, in every
-package (a directory with a `charmi.toml`); code outside a package is not linted.  Groups as clippy's:
-`correctness`, `style` and `complexity` are on, `pedantic` and `restriction` opt in (`[fmt] groups = [..]`, or a
-rule by name in `[fmt.rules]`).  `charmc fmt --fix` (and the editor's quick fix) applies every rule marked "fix".
-The manifest's `[lints] max_file_lines` (X0103) and `[audit] deny_unsafe` are checked on every compile.
+(`charmc fmt --list` lists them) are reported by `charmc fmt`, `charmc check` (warning X0102, error X0101 under
+`forbid`) and the editor, in every package (a directory with a `charmi.toml`); code outside a package is not linted.
+Groups as clippy's: `correctness`, `style` and `complexity` are on, `pedantic` and `restriction` opt in
+(`[fmt] groups = ["pedantic"]`, or a group or a rule by name in `[lints]`: `needless-return = "allow"`,
+`heap-page = "forbid"`, `compound-assign = "fix"`).  `charmi code fix` (and the editor's quick fix) applies every
+rule marked "fix"; a rule set to `"fix"` is applied by every `charmc fmt`.  The manifest's `[lints] max_file_lines`
+(X0103) and `[audit] deny_unsafe` are checked on every compile; docs/tooling.md "Lint levels" has the settings.
 
 | Rule | Group | Fix | Rule it enforces |
 |---|---|---|---|
 | `self-assign`, `option-release`, `sort-with` | correctness | fix | idioms E5, I5 |
 | `compound-assign`, `bool-compare`, `needless-return`, `collapsible-else-if`, `empty-else`, `needless-parens`, `explicit-array-length`, `let-and-return`, `ok-unit`, `errdefer-discard`, `abort-for-fatal`, `lent-env` | style | fix | idioms N1, A2, E5 |
+| `unformatted` | style | -- (`charmc fmt` rewrites the file) | this page |
 | `naming-verbs` | style | -- | C1-C3, D1-D2 below |
 | `needless-bool`, `manual-unwrap-or`, `single-arm-match`, `manual-try`, `manual-range-loop` | complexity | fix | idioms O1, O5, E3, I2 |
 | `too-long-fn` (60 lines), `cognitive-complexity` (25) | complexity | -- | split into helpers |
-| `manual-let-else`, `if-not-else`, `needless-ok` | pedantic | fix | idioms O2 |
+| `manual-let-else`, `if-not-else`, `needless-ok` | pedantic | fix | idioms O2, E3 |
 | `missing-docs`, `throwaway-name` | pedantic | -- | idioms C1, C4 |
 | `allocator-first` | pedantic | -- | P1 below (a receiver or state handle, `comptime` parameters and `&Env` / `&Fs` / `&Net` may precede the allocator) |
 | `undocumented-unsafe-deref` | restriction | fix | `// SAFETY:` above `unsafe` |
@@ -393,18 +395,23 @@ A rule with no fix needs a person's decision (a name, a sentence, a split); its 
 `charmc fmt` fixes the layout; these rules fix the names, so that an API can
 be guessed before it is looked up.  They bind `std/` and are the default for
 packages.  The rules are numbered (C1, A2, ...): `tools/std-renames.tsv` and
-the style lint (`./x style-lint`: tools/lint-plugin/rules.charmi and tools/style_lint.py, decision style-lint) cite them.
-Every rule has a lint there (`c1-new`, `c1-new-prefix`, `c2-with-init`, `c3-create`, `d1-deinit-void`,
+the style lint (`./x style-lint`: `tools/lint-plugin/rules.charmi` and `tools/style_lint.py`) cite them.
+Most rules have a lint there (`c1-new`, `c1-new-prefix`, `c2-with-init`, `c3-create`, `d1-deinit-void`,
 `d1-release-verb`, `d2-close-error`, `a1-len-is-empty`, `a2-count-operand`, `a4-add-operand`, `a4-add-str`,
-`a6-copy`, `p1-allocator-order`, `e1-invalid-word` .. `e8-bare-error`); renames are fixed automatically
-(`./x style-lint --fix-script`), signature changes are report-only.  In packages the built-in `naming-verbs` rule covers C1-C3.
+`a6-copy`, `p1-allocator-order`, `e1-invalid-word`, `e2-end-of-input`, `e3-too-word`, `e6-out-of-memory`,
+`e7-io-words`, `e8-bare-error`; the rest, A3, A5, E4 and E5, are checked in review); renames are fixed automatically
+(`./x style-lint --fix-script`), signature changes are report-only.  Existing offenders are listed in
+`tools/style-lint-baseline.tsv`: a new one fails, and the list only shrinks.  The lint also reports `m3-testdata`
+(test data under `tests/`, not `std/`) and the readable-code rules `n1-throwaway-name`, `n2-magic-index` (an integer
+literal as an index: name the slot) and `h1-copy-paste` (two functions with the same body), and measures
+`too-long-fn` and `cognitive-complexity`.  In packages the built-in `naming-verbs` rule covers C1-C3.
 
 **Constructors**
 
 | Rule | Spelling | Example |
 |---|---|---|
 | C1 | `init(...)` is the primary constructor, fallible (`CryptoError!Handle`) or not; there is no `new` | `List(u8).init(a)`, `Ipv4Addr.init(127, 0, 0, 1)` |
-| C2 | variants are `init_<what>`, conversions `from` / `from_<source>`, other named constructors a plain noun or adjective, never `new_*`; `with_*` is a method that takes `self` and returns a modified copy (`zlib.with_level(6)`), never a constructor | `init_capacity(a, n)`, `init_like(&other)`, `String.from_utf8(a, b)`, `Roots.system()`, `Rng.seeded(s)` |
+| C2 | variants are `init_<what>`, conversions `from` / `from_<source>`, other named constructors a plain noun or adjective, never `new_*`; `with_*` is a method that takes `self` and returns a modified copy (`dt.with_time(t)`), never a constructor | `init_capacity(a, n)`, `other.init_like()`, `String.from_utf8(a, b)`, `Roots.system()`, `Rng.seeded(s)` |
 | C3 | `open` acquires an existing named resource; `create` makes a new file; `connect` / `bind` / `listen` for sockets | `fs.open(path)`, `fs.create(path)`, `sqlite.Conn.open(a, target)` |
 
 **Release**
@@ -446,10 +453,11 @@ pair (`tls.types.release(handle)` decrements, it does not free); none is a destr
 | E5 | a variant wrapping another error is named for its source: `Io(IoError)`, `Crypto(CryptoError)` | `TransportError`, `AppError` |
 | E6 | `OutOfMemory` for every allocation failure (`@from(AllocError)`) | `Alloc` |
 | E7 | `NotFound`, `AlreadyExists`, `PermissionDenied`, `TimedOut`, `Closed`, `WouldBlock`: `io.ErrorKind`'s words | `Timeout` |
-| E8 | an error type is `<Domain>Error` (`IoError`, `WireError`): it is imported and used unqualified; the stutter (`rpc.RpcError`) is accepted, and `import std.rpc.RpcError as Err` shortens it where wanted | `Error` |
+| E8 | an error type is `<Domain>Error` (`IoError`, `WireError`): it is imported and used unqualified; a long one is shortened where wanted with `import std.io.IoError as Err` | a bare `Error` (a few std modules still have one; they are in the baseline) |
 
-**Modules**: one type family per file under 1,500 lines (the ratchet, `tools/ratchet.py`, counts the files over; a split lowers it) (`std/collections/list.charmi`, re-exported by
-`std.collections`); test data lives under `tests/`, not `std/`; one module per job (no second `ct`).
+**Modules**: one type family per file, under 1,500 lines (`tools/ratchet.py` counts the files over; a split lowers
+it), re-exported by the parent module (`std/collections/*.charmi` by `std.collections`); test data lives under
+`tests/`, not `std/`; one module per job (no second `ct`).
 
 **Compared with Rust, Zig and Go.**  Zig spells constructors `init` / `initCapacity` and destructors `deinit`
 with the allocator first, as here; Rust uses `new` / `with_capacity` and `Drop`, Go `NewX` and `Close() error`.
