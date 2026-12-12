@@ -52,7 +52,7 @@ FAST_PARTS = (
     "examples/0", "examples/1", "std/collections.charmi", "std/fmt.charmi", "std/json.charmi", "std/testing.charmi",
     "std/str.charmi", "tests/run/comptime", "tests/run/generic", "tests/run/interface", "tests/run/closure",
     "tests/run/linear", "tests/run/error_set", "tests/run/macro", "tests/run/pattern", "tests/run/match",
-    "tests/run/dyn", "tests/test/",
+    "tests/run/dyn", "tests/run/saturating", "tests/test/",
 )
 
 

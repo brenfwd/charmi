@@ -188,7 +188,9 @@ remote legs.
 | `ast` | the syntax tree as nested lists: `(module@1:1 (fn@1:1 main pub ..))` | the parser |
 | `modules` | one line per module in load order: `module NAME path=P roots=[..] imports=[..]` | name resolution |
 | `test-modules` | the same for the test build's module graph (`charmc test`'s inputs) | name resolution |
+| `hir` | the typed tree sema made, one S-expression per function, extern, struct, vtable, test (`--dump-hir`) | sema |
 | `cir-lowered` | the CIR as lowered, before the checkers | lowering |
+| `cir` | the CIR after the checkers (`--dump-cir`; both flags together: HIR, `;; cir`, lowered CIR) | the checkers |
 | `llvm-raw PATH` | the LLVM IR text generation wrote, into PATH | code generation |
 
 Several FILEs each follow a `== PATH` line.  Paths in a module dump are `$STD/...` below the standard library.  Each is
@@ -210,3 +212,25 @@ uv run python tests/charmc/golden.py --diff NAME MODE --against OTHER_CHARMC
 For a non-std case the `modules` and `cir` dumps leave out the standard library's internal modules, functions and
 vtables, so a std edit does not dirty a user golden.  Whoever changes what charmc emits runs `--update` and commits the
 diff; nothing regenerates the goldens automatically.  That every other case still compiles and runs is the corpus's job.
+
+#### The IR oracle
+
+`./x golden` (tests/charmc/ir_golden.py) is the check that a refactoring of sema, lowering or resolution leaves charmc's
+output alone.  For every program of tests/run and tests/test, every example (the numbered programs and each package), every
+`std/*.charmi` module with its tests, and `charmc/src/main.charmi`, it runs `charmc check --dump-hir --dump-cir=lowered`
+(the typed tree, a `;; cir` line, the lowered CIR) and compares a hash of each part with tests/charmc/goldens/ir.tsv
+(`PATH<TAB>HIR<TAB>CIR`).  The dumps are the same bytes for any directory, job count and run: file paths in them are
+`<std>/..` or relative to the working directory, and a dump that names the checkout fails the run.
+
+```
+./x golden                      # every input; exit 1 and the names that differ (DIFF, MISSING, STALE)
+./x golden --fast               # the fast subset (FAST_PARTS in the script)
+./x golden -k NAME --dump DIR   # NAME.hir and NAME.cir of the inputs into DIR (run on both sides, then diff -r)
+./x golden --update [-k NAME]   # rewrite the table (or those rows)
+```
+
+Run it with the compiler built from the tree under test (`./x dev`, or the HEAD build `tests/charmc/wasm_build.py`
+makes; the latter is about four times faster).  Run it after every refactoring step: a step that must not change
+output leaves the table alone.  A step that means to change it (a new coercion, a fixed fold) says so in its commit
+message and runs `--update` in the same commit, so the table's diff is the change's footprint.  Not part of ci.sh: the
+whole set costs minutes.
