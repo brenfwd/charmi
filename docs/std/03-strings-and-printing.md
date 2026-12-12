@@ -20,16 +20,19 @@ binds the `Str` view; inside another value, a `String` is compared with `==`).
 
 Printing: `env.stdout().println("{} = {}", k, v)?` and `print(..)` format like `fmt` (checked at
 compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `env.stdout().println(x)?` (also
-`Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
+`Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a
+newline;
 `fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer`.
 
 `fmt` is in the prelude (no import).  To build an owned `String`, pass an allocator to `to_string`; the
 `String` is linear, so it is returned, `deinit`ed or moved:
 
 ```charmi
-let greeting = fmt("hello, {} ({} bytes)", name, name.len).to_string(env.allocator())?
-defer greeting.deinit()
-env.println("{}", &greeting)
+fn greet(env: &Env, name: []u8) !void {
+    let greeting = fmt("hello, {} ({} bytes)", name, name.len).to_string(env.allocator())?
+    defer greeting.deinit()
+    env.println("{}", &greeting)
+}
 ```
 
 `fmt(..).append_to(&mut s)?` adds to a `String` you already have.  `{}` of an `?T` is refused; print it with
@@ -37,7 +40,7 @@ env.println("{}", &greeting)
 
 A program's own status lines, where a failed write leaves nothing to do, use `env.println("listening on {}", a)`
 (also `print`, and `eprintln` / `eprint` for standard error): the same formatting, but `void`, so no `let _ =`.
-Output another program reads keeps `out.println(..)?` (decision ergo-audit-m).
+Output another program reads keeps `out.println(..)?`.
 
 `{}` of an enum whose variants all have a `///` doc prints the variant's doc (its lines joined by a space): an
 error enum's messages are written once, next to the variants (Rust's thiserror `#[error("..")]`).
@@ -45,6 +48,8 @@ error enum's messages are written once, next to the variants (Rust's thiserror `
 undocumented variant is named by C0005: ``variant `B` has no `///` doc``.
 
 ```charmi
+import std.mem
+
 /// What ended the net thread badly.
 pub const NetError = enum {
     /// accepting connections failed
@@ -53,6 +58,8 @@ pub const NetError = enum {
     @from(mem.AllocError) OutOfMemory,
 }
 
-env.eprintln("error: {}", err)  // error: accepting connections failed
+fn report(env: &Env, err: NetError) void {
+    env.eprintln("error: {}", err)  // error: accepting connections failed
+}
 ```
 

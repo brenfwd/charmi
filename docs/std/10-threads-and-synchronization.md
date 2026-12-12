@@ -38,7 +38,7 @@
   its own use, but a thread that captures one (it may view a non-`Sync`
   `Arena`) is refused (C0005: allocate in the thread from `heap.page()`).
   `for x in &mut xs { g.spawn(fn |x| () { .. }) }` gives each thread its
-  own element (decision loan-field-paths).
+  own element.
 * `thread.try_scope(E, alloc, fn |paths, &total| (g) { .. })` is `scope` for
   threads that can fail: `g.spawn(fn |p, &total| () { use(fetch(p)?) })`
   takes a closure returning `E!T` (its `?` errors convert to `E`) or `void`.
@@ -67,7 +67,7 @@
   `pool.chunks_mut(xs, size, fn (chunk) { .. })`, `list.split_at_mut(i)` and `mem.split_at_mut(xs, i)`
   (`?([]mut T, []mut T)`, None past the end); one-call forms `thread.par_chunks_mut`, `thread.par_for_each_entry_mut`.
   A pool closure may not keep a parameter past the call: a `&mut` capture, or a captured lock or channel holding
-  borrows, is C0005.  A collection's `Allocator` crosses threads by its loan (see decisions sync-collections).
+  borrows, is C0005.  A collection's `Allocator` crosses threads by its loan.
 * `Mutex(T)` and `RwLock(T)` are disposable when `T` is (`DISPOSABLE = true`) or has a `deinit(self: Self) void`
   and no `DISPOSABLE`: `deinit` releases the value, so a struct holding one gets the derived `deinit` (spec 4.9).
   An explicit `DISPOSABLE = false` in `T` still refuses; take the value with `into_inner()`.
@@ -82,14 +82,15 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
 
 `import std.sync` has the primitives:
 
-* `Atomic(T)` for integers up to 64 bits and `bool`: `load`, `store`,
+* `Atomic(T)` for integers up to 64 bits and `bool` (linear: `defer a.deinit()`): `load`, `store`,
   `swap`, `compare_exchange` (`T!T`), `fetch_add` / `sub` / `and` / `or` /
   `xor` / `max` / `min`, each with a constant `Ordering` (`.Relaxed`,
   `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`); `sync.fence(order)`.
 * `Mutex(T)`: `lock()` gives a linear `MutexGuard(T)` (`get`, `get_mut`,
   `unlock`); `try_lock()` an `?MutexGuard(T)`; `m.with(f)` runs the closure
-  `f` on `&mut T` under the lock and returns its result (`f` may capture).  For a longer critical section write `var g = m.lock()` then
-  `defer g.unlock()` (11c).  On a fiber, `fiber.with_lock(T, &m, f)` waits
+  `f` on `&mut T` under the lock and returns its result (`f` may capture).  For a longer critical section write `var g =
+  m.lock()` then
+  `defer g.unlock()`.  On a fiber, `fiber.with_lock(T, &m, f)` waits
   as `fiber.lock` does, letting other fibers run:
 
   ```charmi

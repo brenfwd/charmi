@@ -1,16 +1,19 @@
 ## JSON
 
 `std.json` is RFC 8259: a flat `Document` you read by reference, a streaming `Writer`, and
-encoding and decoding derived from types by reflection.  Everything allocating takes its allocator once; every failure is a value.
+encoding and decoding derived from types by reflection.  Everything allocating takes its allocator once; every failure
+is a value.
 
-```
+```charmi
 import std.json
 
-let doc = json.parse(alloc, text)?   // ParseError!Document
-errdefer doc.deinit()
-let name = doc.root().get("name") ?? return Err(error.NoName)      // ?JsonRef, borrows doc
-let n = (doc.root().get("count") ?? return Err(error.NoCount)).as_u64() ?? 0
-doc.deinit()                                                       // after the last JsonRef
+fn read_count(alloc: Allocator, text: []u8) !u64 {
+    let doc = json.parse(alloc, text)?   // ParseError!Document
+    defer doc.deinit()                   // after the last JsonRef
+    let name = doc.root().get("name") ?? return Err(error.NoName)      // ?JsonRef, borrows doc
+    let count = doc.root().get("count") ?? return Err(error.NoCount)
+    Ok(count.as_u64() ?? 0)
+}
 ```
 
 * **Reading.** `JsonRef`: `kind`, `as_bool`, `as_i64` / `as_u64` / `as_int(T)` (an integer literal only: `1.0` is
@@ -18,7 +21,8 @@ doc.deinit()                                                       // after the 
   `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
   `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
   `items()`, `entries()`.  A `JsonRef` borrows its `Document`: `doc.deinit()` while one is used later is `L0104`.
-* **Comptime documents and decoding.** `const DOC = json.parse_const(@embed_file("data.json"))` parses at compile time into a
+* **Comptime documents and decoding.** `const DOC = json.parse_const(@embed_file("data.json"))` parses at compile time
+  into a
   `Document` whose nodes and bytes live in `.rodata` with no run-time allocation or `deinit` (`DOC.deinit()` is
   `L0106`), and uses the identical `&Document` / `root()` / `JsonRef` / `json.decode` / `write.stringify` /
   `DecodeError.explain` API. Inside a function, `let doc = comptime json.parse_const(src)` yields an owned
@@ -31,7 +35,8 @@ doc.deinit()                                                       // after the 
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
   `line_col(text)`); `{}` prints `unexpected byte at byte 13`.  A `DecodeError` prints with `{}` too, and
   `e.explain(&doc, w)` names where it is: `.members[1].age: a value is of the wrong JSON kind for the field's type
-  (found a string)` (`doc.write_path(id, w)` writes a node's path).  `ParseOptions { max_depth: 128, max_nodes: 1 << 24 }`.  The parser is a loop (nesting costs
+  (found a string)` (`doc.write_path(id, w)` writes a node's path).  `ParseOptions { max_depth: 128, max_nodes: 1 << 24
+  }`.  The parser is a loop (nesting costs
   heap, not stack): 10,000 nested brackets with a larger `max_depth` is fine.
 * **Writing.** `json.Writer.init(dyn io.Writer(&mut out), json.Pretty { indent: 2 })` onto stdout, a `File`, a hasher,
   `StrBuf(N)` or `json.write.ListWriter`; `begin_object`, `key`, `end_object`, `begin_array`, `end_array`,
@@ -46,13 +51,22 @@ doc.deinit()                                                       // after the 
 * **Merge patches.**  A `??T` field is a field of a JSON merge patch (RFC 7396), whose three states decoding keeps
   apart: the key absent is `None`, `null` is `Some(None)`, a value is `Some(Some(v))` (a `?T` field reads both
   absent and `null` as `None`).  Encoding leaves a `None` `??T` field out.  `std.db.orm` binds such a field
-  straight into `SET col = $patch.col ?? col` (docs/std/30-typed-sql.md), so a PATCH handler is two lines:
+  straight into `SET col = $patch.col ?? col` ([typed SQL](30-typed-sql.md)), so a PATCH handler decodes the body
+  with `req.json(ItemPatch)?` and runs one `UPDATE`.  Decoding a body by hand:
 
-  ```
-  const ItemPatch = struct { pub name: ?String, pub brand: ??String, pub quantity: ?f64 }
+  ```charmi
+  import std.json
 
-  let p = req.json(ItemPatch)?   // {"brand": null} clears the brand and keeps the rest
-  let _ = d.exec { UPDATE items SET name = $p.name ?? name, brand = $p.brand ?? brand, quantity = $p.quantity ?? quantity WHERE id = $id }?
+  const ItemPatch = struct { pub quantity: ?f64, pub price: ??f64 }
+
+  fn apply(alloc: Allocator, body: []u8, price: &mut ?f64) !void {
+      let patch = json.decode_text(ItemPatch, alloc, body)?
+      match patch.price {
+          None => {},                           // key absent: keep the price
+          Some(None) => { *price = None },      // `"price": null` clears it
+          Some(Some(p)) => { *price = Some(p) },
+      }
+  }
   ```
 * **Strict decoding.**  `json.decode_strict(T, alloc, v)`, `json.decode_text_strict(T, alloc, text)` and
   std.http's `req.json_strict(T)` refuse a key the type has no field for (`DecodeError.UnknownField`, at the key's
@@ -67,22 +81,26 @@ doc.deinit()                                                       // after the 
   positional (`@json.field("enforcesSecureChat")`: the first field is `name`), and the path follows the import
   (`import std.json as js` gives `@js.field(..)`).  Encoding and decoding such a struct:
 
-  ```
+  ```charmi
+  import std.io
   import std.json
   import std.json.write.ListWriter
 
+  /// A chat server's status, as its JSON names it.
   pub const Status = struct {
       @json.field("enforcesSecureChat") pub enforces_secure_chat: bool,
       @json.field(skip = true) pub cached: ?u64,
   }
 
-  var lw = ListWriter.init(alloc)
-  var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
-  json.encode(&s, &mut w)?            // {"enforcesSecureChat":false}
-  w.finish()?
-  let doc = json.parse(alloc, lw.bytes())?
-  let back = json.decode(Status, alloc, doc.root())   // a DecodeError!Status
-  doc.deinit()
-  lw.into_list().deinit()
+  fn round_trip(alloc: Allocator, s: &Status) !Status {
+      var lw = ListWriter.init(alloc)
+      defer lw.into_list().deinit()
+      var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+      json.encode(s, &mut w)?          // {"enforcesSecureChat":false}
+      w.finish()?
+      let doc = json.parse(alloc, lw.bytes())?
+      defer doc.deinit()
+      Ok(json.decode(Status, alloc, doc.root())?)
+  }
   ```
 

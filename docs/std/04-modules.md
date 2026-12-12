@@ -1,5 +1,90 @@
 ## Modules
 
+Every module of `std/`.  A name is imported as `import std.NAME` (`import std.fs.path`); the prelude (`List`, `Map`,
+`Set`, `String`, `Str`, `Allocator`, `AllocError`, `IoError`) and `Env` need no import.
+
+**Core**
+
+| Module | What it is |
+| --- | --- |
+| `std.mem` | memory helpers, the `Allocator` interfaces, the owning pointer `Box(T)`, slice helpers |
+| `std.heap` | the allocators: `Gpa` (correctness allocator), `Arena`, `FixedBuffer`, `page()` (`std.heap.gpa`, `std.heap.cmalloc`, `std.heap.cexport`: the C `malloc` family served by Charmi's allocator) |
+| `std.collections` | `List`, `Deque`, `Slab`, `PriorityQueue`, `Map`, `Set`, `Interner`, `SmallList`, `TypedArena`, `StaticMap`; sub-modules `arena`, `base`, `interner`, `map`, `seq`, `small`, `sort` |
+| `std.str` | UTF-8 text: `Str`, `String`, `StrBuf`, `fmt`; sub-modules `format`, `num` (numbers to text), `parse` (text to numbers), `utf8` |
+| `std.ascii` | ASCII classification and case mapping on bytes |
+| `std.bytes` | a cursor over a byte slice and a growing buffer, for hand-framed formats |
+| `std.math` | integer helpers, bit operations, byte order; `std.math.float` (floating point), `std.math.libm` (the C math functions behind it) |
+| `std.hash` | non-cryptographic hashes: `crc32`, `fxhash`, `siphash`, and the `Hasher` interface (`std.hash.hasher`) |
+| `std.rand` | seeded pseudo-random numbers (`Rng`), reproducible on every target |
+| `std.simd` | slice loops written with `Vector(N, T)` |
+| `std.arch` | run-time CPU feature detection; `std.arch.x86`, `std.arch.aarch64`: intrinsics |
+| `std.hint` | optimizer hints: `likely`, `prefetch`, `assume` |
+| `std.target` | the build target (`arch`, `os`, `cpu`, `has_feature`), known at compile time |
+| `std.build` | what this build of the package is (`feature`, `option`, `profile`, `package_version`), known at compile time; `std.build.gen`: what a build-time generator is written against |
+| `std.table` | comptime data tables that live in `.rodata` |
+| `std.units` | SI units of measure (`Meters`, `Seconds`, ...) as distinct `f64` types |
+| `std.uuid` | RFC 9562 UUIDs |
+| `std.base64` | RFC 4648 base64 |
+| `std.toml` | TOML text: `toml.get` on a flat config, and a parser |
+| `std.ct` | constant-time helpers for `distinct(.secret)` types |
+| `std.meta` | code values and reflection helpers for macros; `ast`, `text`, `annotation`, `build`, `keypath`, `list` |
+| `std.syntax` | the rules of `charmc fmt` plugins; `std.syntax.language`: the API of a DSL's editor support |
+| `std.testing`, `std.bench`, `std.sim` | `test` expectations and fixtures (`fixtures`, `snapshot`, `service`, `fuzz_gen`, `fuzz_runner`, `self_tests`: its own tests), `bench` blocks, deterministic simulation (`charmi test --sim`) |
+| `std.valgrind` | Valgrind client requests |
+
+**I/O, processes, time**
+
+| Module | What it is |
+| --- | --- |
+| `std.env` | the `Env` capability bundle |
+| `std.io` | `Reader`, `Writer`, `Stream`, `Closer`, `BufReader`, `BufWriter`, `IoError` |
+| `std.fs` | files and directories; `std.fs.path` (path helpers), `std.fs.watch` (file watching) |
+| `std.process` | the process, its arguments, environment and child processes; `std.process.pump` reads both pipes of a child with a time limit and an output cap |
+| `std.os` | the `IoError`-reporting layer over `std.sys` (package-private); `std.os.signal`, `std.os.sigcap` (the `Signals` capability) |
+| `std.sys` | the operating-system interface (package-private): `linux`, `macos`, `wasi`, `seccomp` (`env.seal()`), `errno_slot` |
+| `std.time` | durations, instants, the wall clock; `core`, `civil`, `error`, `tz` (IANA time zones), `tzif`, `tzdata` (the embedded database) |
+| `std.event` | a readiness-based event loop: `Poller`, `Source`, `Waker` |
+| `std.thread` | OS threads, scopes and `Pool`; `std.thread.parked` (the pool's parked workers) |
+| `std.sync` | `Atomic`, `Mutex`, `RwLock`, `Channel`, `Shared`, `Watch`, `Cancel`, `Actor`; `actor`, `cancel`, `channels`, `fallible`, `owned`, `wait`, `watch` |
+| `std.fiber` | stackful fibers and their scheduler; `group`, `queues`, `stacks`, `waits`, `wake` |
+| `std.embed` | the value of `@embed_dir("path")`, a read-only file tree compiled into the program |
+| `std.log` | structured key/value logging where secrets cannot leak |
+| `std.metrics` | counters, gauges, histograms, Prometheus text |
+| `std.service` | a program as a service: `sd_notify`, watchdog, `NAME service install` (`lifecycle`, `manage`, `plan`) |
+| `std.cli` | command lines derived from a struct (`app`, `completions`, `defaults`, `help`, `man`, `parse`, `watch`) |
+
+**Network, data formats, protocols**
+
+| Module | What it is |
+| --- | --- |
+| `std.net` | TCP, UDP, DNS; `std.net.policy` (which addresses a connection may reach), `std.net.rfcomm` (Bluetooth serial); `std.netcap` (the `Net` capability) |
+| `std.http` | HTTP/1.1 servers and clients; `client`, `server`, `cookie`, `guard`, `options`, `param`, `parse`, `path_check`, `route_match`, `status`, `task`, `websocket`, `wire` |
+| `std.url` | WHATWG URLs; `host`, `parser` |
+| `std.json` | RFC 8259 JSON; `ct` (at compile time), `derive`, `write` |
+| `std.wire` | declarative binary protocols; `derive`, `linked`, `read`, `schema`, `write`, `typescript`, `ts_runtime` |
+| `std.compat` | compatibility locks for `std.wire` messages |
+| `std.rpc` | typed services over `std.wire`; `client`, `server`, `transport`, `scope`, `observe`, `dev_ca` |
+| `std.pipe` | typed stream pipelines; `auth`, `checks`, `cipher`, `framers`, `layers`, `tls` |
+| `std.web` | the protocol layer of the web: `std.web.push` (Web Push: RFC 8030, 8291, 8292), `push_reason`, `std.web.ts` (TypeScript declarations) |
+| `std.compress` | DEFLATE with zlib and gzip containers, LZ4, zip; `adler32`, `deflate`, `gzip`, `inflate`, `lz4`, `zlib`, `zip` (`std.compress.zip.write`) |
+
+**Cryptography and databases**
+
+| Module | What it is |
+| --- | --- |
+| `std.crypto` | the safe API over aws-lc: `aead`, `algo`, `box`, `ct`, `error`, `fips`, `hash`, `kdf`, `keys`, `legacy`, `mac`, `password`, `pem`, `pke`, `random`, `secret`, `unauthenticated`, `x509`; `kx` (`kx.x25519`, `kx.ecdh`); `sign` (`sign.ed25519`, `sign.ecdsa`, `sign.rsa`); `tls` (`tls.config`, `tls.session`, `tls.stream`, `tls.conn`, `tls.cache`, `tls.pin`, `tls.types`, `tls.error`); `ec_core` and `testdata` are internal |
+| `std.db` | the generic database interface; `std.db.sqlite` (the SQLite driver: `handles`, `row`, `udf`), `std.db.migrate` (migrations: `backup`, `fingerprint`, `sql_text`) |
+| `std.db.orm` | typed SQL checked at compile time; `core`, `args`, `ddl`, `fields`, `json_check`, `json_param`, `list`, `parse`, `rows`, `run_call` |
+| `std.db.sql` | SQL as a compiled language: `ast`, `dialect`, `grammar`, `lex`, `pragmas`, `render`, `resolve`, `scope`, `signature`; `parse` (`dml`, `expr`, `from`, `primary`, `select`, `window`, `with`); `typing` (`call`, `expr`, `narrow`, `rules`, `select`, `window`, `write`); `sqlite`, the SQLite dialect (`grammar`, `operators`, `functions` with `fts5`, `json`, `math`) |
+| `std.llvm` | the LLVM-C API for the self-hosted compiler: `ir`, `passes`, `target`, `heavy`, `c` |
+
+**Raw bindings** (generated or hand-declared `unsafe` declarations of a vendored C library, used by the safe modules
+above; import one only to write a binding of your own): `std.awslc` and `std.awslc.ssl` (aws-lc, behind `std.crypto`),
+`std.sqlite3` (SQLite, behind `std.db.sqlite`), `std.blake2_raw` (BLAKE2, behind `std.crypto.hash`), `std.lz4_raw`
+(LZ4, behind `std.compress.lz4`), `std.turbojpeg_raw` (libjpeg-turbo), `std.wamr_raw` (WebAssembly Micro Runtime).
+
+### Selected modules in detail
+
 * `std.io`: `Reader`, `Writer`, `Stream`, `Closer`, `ReadCloser`,
   `WriteCloser`; `IoError` and `ErrorKind` (`e.is(.NotFound)` works on every
   OS); an error from `std.fs`, `std.net` or `std.process` on a named path, address or program is
@@ -18,7 +103,8 @@ false at the end with nothing appended: one `var line` before the loop,
   `SeekFrom`, `Dir` / `DirEntry`, `Metadata`, `FileKind`; `Fs` methods
   `stat`, `create_dir`, `remove_dir`, `remove_file`, `rename`, `read_file`,
   `read_into`, `read_to_string` (these three return an inferred `!T`: `IoError` plus `AllocError`, and
-  `Utf8Error` for `read_to_string`; call them from a `!T` function: an inferred set is not an `@from` source; in a named error enum use `File.open`
+  `Utf8Error` for `read_to_string`; call them from a `!T` function: an inferred set is not an `@from` source; in a named
+  error enum use `File.open`
   and `File.read_to_end`),
   `write_file`.  `std.fs.path`: `basename`,
   `dirname`, `extension`, `join`.
@@ -28,7 +114,7 @@ false at the end with nothing appended: one `var line` before the loop,
   `take_stderr`), `ExitStatus`.
 * `std.os.signal`: `Signal` (`Interrupt`, `Terminate`, `Hangup`; `number`,
   `exit_code`, `name`), `listen(env.signals(), ...)`, `Listener`
-  (linear: `stop`), `ListenError` -- see "Signals" below.
+  (linear: `stop`), `ListenError` ([Signals](12-signals.md)).
 * `std.time`: `Duration` (checked or saturating arithmetic; `Duration.parse("1h30m")`, and `{}` writes
   `1h30m0s`, `1.5s`, `250ms`), `Instant`, `SystemTime`, `UNIX_EPOCH`, `Clock` (`now`, `wall`, `now_in(tz)`,
   `set_wall`); IANA time zones (`std.time.tz`): `TimeZone` (`UTC`, `load("America/Los_Angeles")`, `from_tzif`,
@@ -43,7 +129,8 @@ false at the end with nothing appended: one `var line` before the loop,
   `std.meta.ast` builds `Ast(.Expr)` nodes.  A macro documents what it emits
   with the attribute `///` is sugar for: `let d = meta.lit(text)`, then
   `quote { @doc($d) pub const $n = .. }`; a field's doc reads back
-  as `f.doc` on a `T.fields` row (in a `comptime for`).  `std.meta.text`: `concat(a, b)`, `fmt("{} at {}", (F, path))` and
+  as `f.doc` on a `T.fields` row (in a `comptime for`).  `std.meta.text`: `concat(a, b)`, `fmt("{} at {}", (F, path))`
+  and
   `name(T)` build `[]u8`s at compile time (no `@comptime_alloc`, no
   `unsafe`); a call runs at compile time wherever it is written.  `fmt`
   shows `[]u8`, integers, `bool` and types (by name), takes a tuple or one
@@ -60,16 +147,16 @@ false at the end with nothing appended: one `var line` before the loop,
 * `std.wire`: binary protocols derived
   from structs: `Protocol`, `VarKind`, the `@wire.field(..)` annotation,
   `decode` / `read` / `encode`, `In` / `Out`, `Error` with the field path;
-  see "Binary protocols" below.
-* `std.compat` (decision compat-locks): `@compat.locked(@embed_file("compat.lock"))` keeps a std.wire message
-  compatible with the shape its committed lock records; see "Compatibility locks" below.
+  see [Binary protocols](18-binary-protocols.md).
+* `std.compat`: `@compat.locked(@embed_file("compat.lock"))` keeps a std.wire message
+  compatible with the shape its committed lock records; see [Compatibility locks](19-compatibility-locks.md).
 * `std.pipe`: stream pipelines: a declared stack
   of byte layers, one framer and frame layers, read and written in both
-  directions, with layers switched on mid-stream; see "Stream pipelines"
-  below.
+  directions, with layers switched on mid-stream; see
+  [Stream pipelines](21-stream-pipelines.md).
 * `std.cli`: command-line options derived from an
   annotated struct (`@cli.arg(..)`), subcommands, library option groups, help
-  and errors; see "Command lines" below.
+  and errors; see [Command lines](22-command-lines.md).
 * `std.toml`: `toml.get(text, "table.key")`, the scalar values of a TOML text as views; used
   by `std.cli`'s config files.
 * `std.collections`: `List`, `Deque`, `Slab`, `TypedArena`, `PriorityQueue`,
@@ -167,7 +254,7 @@ may capture, and `push_n(n, v)` / `resize(n, v)` for copyable `T`:
 ```charmi
 let id: u32 = 7                              // `|id|` captures this local
 let p = players.find(fn |id| (p: &Player) bool { p.id == id }) ?? return Err(.NotFound)
-buf.push_n(8192, 0u8)?                       // was extend_from_slice(&[0u8] ** 8192)
+buf.push_n(8192, 0u8)?                       // 8192 zero bytes
 out.push_be(u32, payload.len.truncate(u32))? // 4 bytes, most significant first (List(u8))
 let _ = math.store_be(u32, out.as_mut_slice(), at, n)  // store_be(T, b: []mut u8, at, x) bool: false if out of range
 ```
@@ -177,9 +264,9 @@ for values, `math.load_be` / `store_be` (and `_le`) at an offset in a slice,
 and `List(u8).push_be` / `push_le` to append.
 
 Every container over an allocator is made with `X.init(alloc)`, `String`
-too (`String.init(alloc)`; `String.new` is the old name).
+too (`String.init(alloc)`).
 
-### Conventions: collections and streams (lane ergo-std-b)
+### Conventions: collections and streams
 
 * **An index out of range** is `None`, never a `bool`: `get`, `remove`, `swap_remove` answer `?T`; `swap` and
   `String.truncate` answer `?void`; `List.insert`, which can also run out of memory, answers
@@ -195,8 +282,7 @@ too (`String.init(alloc)`; `String.new` is the old name).
 * **`Map.get(&k) ?&V` lends; `StaticMap.get(k) ?V` copies**: a `StaticMap` holds comptime data, nothing to borrow.
 * **Verbs:** `push` adds at an end (`List`, `PriorityQueue`, `TypedArena`, `Deque.push_back`/`push_front`), `insert`
   places by index or key (`List.insert(i, x)`, `Map.insert(k, v)` returns the displaced value, `Slab.insert(x)` the
-  new key).  The verbs follow what happens, so they stay (decision: keep): a rename would
-  break every caller for little gain.
+  new key).  The verbs follow what happens.
 * **Sorted lists:** `dedup` (also `dedup_by`, `dedup_by_key`) drops each element equal to its predecessor, disposing
   it; `binary_search` (also `_by`, `_by_key`) answers `Found(i)` or `Insert(i)`, the index that keeps the list
   sorted, so a sorted insert is one `match`.  `collections.search_sorted(T, slice, &x)` is the same on any
@@ -209,11 +295,11 @@ xs.swap(i, j) ?? return Err(.Range)                       // ?void
 xs.retain(fn (x: &u32) bool { *x > 2 })                   // keep what holds, dispose the rest
 all.append(&mut batch)?                                    // moves every element, `batch` stays usable
 let n = m.take(&id) ?? 0                                  // remove and keep only the value
-let list = groups.entry_with(id, fn () List(u32) { List(u32).init(a) })?   // built only when absent
+let list = groups.entry_with(id, fn |a| () List(u32) { List(u32).init(a) })?   // built only when absent
 let both = a.common(b)?                                   // Set: `a.merged(b)` is the union, `common` the intersection, `without` the difference
 ```
 
-### Collections: `StaticMap(K, V)`, a table built at compile time (lane comptime-meta)
+### Collections: `StaticMap(K, V)`, a table built at compile time
 
 A read-only map whose entries are a literal: `init` runs at compile time,
 sorts the entries and emits them as static data, so there is no allocator,
@@ -222,23 +308,13 @@ on wasm.  A key given twice is a compile error (C0005 at the `init` call,
 naming the key and both entries).
 
 ```charmi
+import std.collections.StaticMap
+import std.fs.path
+
 const MIME = StaticMap([]u8, []u8).init(&[("html", "text/html"), ("css", "text/css"), ("png", "image/png")])
 
 fn content_type(file: []u8) []u8 {
     MIME.get(path.extension(file) ?? "") ?? "application/octet-stream"
-}
-```
-
-was
-
-```charmi
-const TYPES: [3]([]u8, []u8) = [(".html", "text/html"), (".css", "text/css"), (".png", "image/png")]
-
-fn content_type(path: []u8) []u8 {
-    for (ext, mime) in TYPES {
-        if mem.ends_with(u8, path, ext) { return mime }
-    }
-    "application/octet-stream"
 }
 ```
 
@@ -248,9 +324,7 @@ fn content_type(path: []u8) []u8 {
 needs no `&`.  Keys are those of `Map`; ordered ones (integers, `[]u8`,
 payload-free enums, tuples of them) are binary-searched above
 `STATIC_MAP_LINEAR_MAX` (16) entries and scanned below it; a `Hashable`
-struct key is always scanned.  Compared: Zig's `std.StaticStringMap` (string
-keys only, sorted by length), Rust's `phf::phf_map!` (a proc-macro crate, a
-perfect hash); Charmi's is ordinary comptime code in std, any `Map` key type.
+struct key is always scanned.  It is ordinary comptime code in std, for any `Map` key type.
 
 ### Strings and ASCII
 
@@ -262,7 +336,7 @@ UTF-8 passes through.  It is the only ASCII family (no `u32` forms in `std.str.p
 `Str.trim` in `std.str`.
 
 Bytes that need not be UTF-8 (command output, preprocessor output, binary records) have the `Str` family as free
-functions of `std.str` on `[]u8` (lane std-bytes-scan): `str.lines(b)` (split at `\n`, one trailing `\r` dropped, no
+functions of `std.str` on `[]u8` `str.lines(b)` (split at `\n`, one trailing `\r` dropped, no
 piece after a final `\n`), `str.split(b, b',')` (`n` separators give `n + 1` pieces) and `str.split_terminator(b, 0)`
 (no piece after a final separator; `Str.split_terminator` too) are iterators of `[]u8` views of `b`, used with
 `for piece in ...`; a piece borrows `b`, not the iterator, so it may be kept past the loop.  `str.trim`,
@@ -289,8 +363,10 @@ fn valid_name(s: []u8) bool {
 Generic std functions whose `comptime T: type` a later parameter names as `T`, `&T`, `&mut T`, `[]T` or `*T` take it
 from that argument: `mem.swap(&mut a, &mut b)`, `mem.replace(&mut self.buf, fresh)`,
 `mem.eql(a, b)` on two slices, `json.encode(&p, &mut w)`, `math.checked_pow(x, 3)`; writing `T` stays accepted
-(`mem.swap(u32, &mut a, &mut b)`).  A type constructor applied to `T` is a source too (`xs: &mut List(T)`): `sort.sort_ctx(&mut idx, ix, less)`.
-`mem.take(TcpStream, &mut self.conn)` moves the value out of an optional and leaves `None` (Rust's `Option::take`): how a
+(`mem.swap(u32, &mut a, &mut b)`).  A type constructor applied to `T` is a source too (`xs: &mut List(T)`):
+`sort.sort_ctx(&mut idx, ix, less)`.
+`mem.take(TcpStream, &mut self.conn)` moves the value out of an optional and leaves `None` (Rust's `Option::take`): how
+a
 linear value such as a cached `?TcpStream` leaves a field.
 
 Which interfaces a std type satisfies is declared on the type with
@@ -307,7 +383,8 @@ allocators `mem.RawAllocator`s; `str.Str` / `String` a `Format`,
 `fmt("{} ({} bytes)", name, n)`.
 
 The byte buffers these interfaces lend are borrowed for the call only: `io.Writer.write` / `write_all`,
-`io.Reader.read` / `read_exact` and `hash.Hasher.update` promise `@noescape` on their buffer (spec 4.4), so `w.write_all(stage.as_slice())?; stage.clear()` through a `dyn io.Writer` compiles, and an
+`io.Reader.read` / `read_exact` and `hash.Hasher.update` promise `@noescape` on their buffer (spec 4.4), so
+`w.write_all(stage.as_slice())?; stage.clear()` through a `dyn io.Writer` compiles, and an
 implementation that keeps the buffer is B0103 (copy what you need to keep, e.g. `List(u8).from_slice`).  The
 `std.sys` byte pointers handed to `read` / `write` / `pread` / `pwrite` / `send` / `recv` carry the same promise.
 

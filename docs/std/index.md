@@ -1,7 +1,7 @@
 # The Charmi standard library: a user's guide
 
-The language is specified in docs/spec/index.md; this guide shows how the
-standard library's I/O modules fit together.
+The language is specified in docs/spec/index.md; this guide shows how the standard library fits together, chapter
+by topic.  [Modules](04-modules.md) lists every module of `std/` with a line on what it is.
 
 <!-- split-docs:toc -->
 ## Chapters

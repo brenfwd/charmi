@@ -38,7 +38,8 @@ async and no coloured functions.
   `io.Reader` / `io.Writer`), `set_timeout(Some(d))` (`TimedOut` once one wait
   passes: a stalled peer), `set_deadline(clock, Some(t))` (`DeadlineExceeded` once the whole
   operation is past `t`; neither is `WouldBlock`, which keeps meaning "try again"), `readable_now()`
-  (has anything arrived? never waits; also `fiber.readable_now(S, &src)`), `shutdown`, `close`.  `fiber.Listener.bind(env.net(), "127.0.0.1:8080")?`
+  (has anything arrived? never waits; also `fiber.readable_now(S, &src)`), `shutdown`, `close`.
+  `fiber.Listener.bind(env.net(), "127.0.0.1:8080")?`
   (or `fiber.Listener.from(listener)`) and `l.accept()?` give `Conn`s;
   `fiber.connect(env.net(), addr)?` connects, and `fiber.connect_timeout(net, addr, d)?`
   gives up after `d` (`TimedOut`) instead of the kernel's minutes of SYN retries.
@@ -58,7 +59,8 @@ async and no coloured functions.
   receiving fiber, share the inbox instead (`sync.Shared(Channel(T))`,
   store a `clone()`; a server's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
-  fiber until a value arrives (`let (tx, var rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?` waits
+  fiber until a value arrives (`let (tx, var rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?`
+  waits
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
   `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
   timeout to poll.  From a fiber to a thread, send on a
@@ -83,20 +85,41 @@ it, give it to an actor.  One fiber of the scope owns the value and runs the clo
 mailbox order, so the value needs no lock and none of its methods overlap.  Shared data that many fibers touch
 briefly is still a `Mutex`; an actor is for a service.
 
-Before: a `Channel` of job enums, a loop fiber with a `match`, a reply channel per question, and a cancel channel.
+Without an actor this takes a `Channel` of job enums, a loop fiber with a `match`, a reply channel per question and a
+cancel channel; with one:
 
-After:
+```charmi
+import std.fiber
+import std.sync.actor
 
+const Printer = struct {
+    queued: u32,
+
+    fn enqueue(self: &mut Self, job: u32) void { self.queued += 1 }
+
+    fn flush(self: &mut Self) void { self.queued = 0 }
+}
+
+fn demo(alloc: Allocator) !void {
+    fiber.scope(alloc, fn |alloc| (g) !void {
+        var printer = actor.Actor(Printer).start(alloc, g, Printer { queued: 0 })?   // g: the scope's group
+        printer.send(7u32, fn (p, job) { p.enqueue(job) })                           // returns at once
+        let extra: u32 = 2                                                           // `|extra|` captures this local
+        let queued = printer.call(fn |extra| (p) {
+            p.enqueue(extra)
+            p.queued
+        })                                                                           // parks for the result
+        let h = printer.handle()                                                     // copyable, for other fibers
+        fiber.scope(alloc, fn |h| (clients) {
+            clients.spawn(fn |h| () { h.call(fn (p) { p.flush() }) })
+        })
+        let printer_state: Printer = printer.stop()   // queued requests run, then the state is back
+    })
+}
 ```
-var printer = actor.Actor(Printer).start(alloc, g, Printer.init(cfg))?   // g: the fiber.scope's group
-printer.send("a", fn (p, label) { p.enqueue(label) })                    // returns at once; a plain fn, data moved in
-let queued = printer.call(fn |label| (p) { p.enqueue(label); p.pending() })   // parks for the result
-let h = printer.handle()                                                // copyable, for other fibers
-fiber.scope(alloc, fn |h| (clients) { clients.spawn(fn |h| () { h.call(fn (p) { p.flush() }) }) })
-let printer_state: Printer = printer.stop()                             // queued requests run, then the state is back
-```
 
-* `start(alloc, g, state)` (or `start_with(.., cap)`, default `sync.actor.MAILBOX` = 64) gives `(AllocError, S)!Actor(S)`;
+* `start(alloc, g, state)` (or `start_with(.., cap)`, default `sync.actor.MAILBOX` = 64) gives `(AllocError,
+  S)!Actor(S)`;
   a failure hands the state back.  A full mailbox makes `send` and `call` wait for room.
 * `call(f)` runs `f(&mut state)` on the actor's fiber and returns its result.  `f` may borrow the caller's frame (the
   caller cannot run before the reply).  The result may not hold a reference into the state (a compile error: return

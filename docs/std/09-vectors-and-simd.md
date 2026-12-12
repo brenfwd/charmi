@@ -4,7 +4,8 @@
 `V.splat(x)`, `V.from_array([..])`, `v[i]`, lane-wise operators, comparisons
 that give masks (`(a == b).all()`, `m.count()`, `m.select(a, b)`), `shuffle`
 / `swizzle` with constant indices, reductions and the lifted math as methods
-(`v.sqrt()`, `v.min(w)`, `v.reduce_add()`).  Integer lanes use the wrapping
+(`v.sqrt()`, `v.min(w)`, `v.reduce_add_wrapping()` on integer lanes, `v.reduce_add()` on float lanes).  Integer lanes
+use the wrapping
 operators `+% -% *%`, `saturating_*` or `checked_*` (`?V`): plain `+` on
 integer lanes is `P0101`.  A loop over a slice reads one vector at a time with
 `V.load(xs, at) ?? break` (`None` past the end) and finishes the tail with
@@ -17,18 +18,34 @@ b'\n')`, `simd.count`, `simd.eql`.
 
 `import std.target` describes the build: `target.arch` (`TargetArch.X86_64`
 or `.Aarch64`), `target.os`, `target.cpu` and `target.has_feature("avx2")`,
-all constants, so `comptime if target.has_feature("avx2") { .. }` picks code
+all constants (`target.is_x86_64()`, `is_aarch64()`, `is_linux()`, `is_macos()`, `is_wasi()` and `is_static()` too), so
+`comptime if target.has_feature("avx2") { .. }` picks code
 for the CPU named by `--cpu` / `--target-features` (the default, `generic`,
 runs on every machine of the architecture; `--cpu native` targets the build
 machine).  To pick at run time instead, compile a function with more
 features and call it after asking the CPU:
 
-```
+```charmi
 import std.arch
+
+fn sum_lanes(comptime N: usize, xs: []i32) i32 {
+    const V = Vector(N, i32)
+    var acc = V.splat(0)
+    var at: usize = 0
+    loop {
+        let v = V.load(xs, at) ?? break
+        acc +%= v
+        at += N
+    }
+    var total = acc.reduce_add_wrapping()
+    for i in at..xs.len { total +%= xs[i] }
+    total
+}
 
 @target_features("avx2")
 fn sum_avx2(xs: []i32) i32 { sum_lanes(8, xs) }   // its generic instances get AVX2 too
 
+/// The sum of `xs`, wrapping, with AVX2 when the CPU has it.
 pub fn sum(xs: []i32) i32 {
     if arch.cpu_has("avx2") {
         // SAFETY: the CPU reported AVX2
