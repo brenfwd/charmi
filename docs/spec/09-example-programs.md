@@ -1,13 +1,10 @@
 ## 9. Example programs
 
-These are normative: each must compile (or be rejected, where marked) once its features exist, and belongs in `tests/`.
+These are normative: each compiles (or is rejected with the error codes marked). The fragments in 9.4 and 9.6 assume the declarations of 9.2 and the types they name.
 
 ### 9.1 Hello world
 
 ```
-import std.env.Env
-import std.io
-
 pub fn main(env: &Env) !void {                        // the runtime owns the Env and finishes it
     env.stdout().println("Hello, {}!", "Charmi")?
 }
@@ -28,7 +25,7 @@ A program with no std uses a reduced form: `extern "c" { fn puts(s: *u8) i32 }` 
 const Ticket = linear struct {
     id: u32,
 
-    pub fn new(id: u32) Ticket { Ticket { id: id } }
+    pub fn init(id: u32) Ticket { Ticket { id: id } }
     pub fn redeem(self: Ticket) u32 {
         let Ticket { id } = self       // destructure: allowed in defining module
         id
@@ -36,18 +33,18 @@ const Ticket = linear struct {
 }
 
 fn ok() u32 {
-    let t = Ticket.new(7)
+    let t = Ticket.init(7)
     t.redeem()
 }
 
 fn leaks(flag: bool) u32 {
-    let t = Ticket.new(7)
+    let t = Ticket.init(7)
     if flag { return 0 }               // error L0001: `t` not consumed on this path
     t.redeem()
 }
 
 fn twice() u32 {
-    let t = Ticket.new(7)
+    let t = Ticket.init(7)
     let a = t.redeem()
     a + t.redeem()                     // error L0101: `t` used after move
 }
@@ -78,6 +75,8 @@ fn bad(xs: []u8, i: usize) u8 {
 ### 9.4 Comptime generics
 
 ```
+import std.meta
+
 fn max(comptime T: type, a: T, b: T) T {
     comptime if not T.kind_of.is_numeric() { @compile_error("max needs a number") }
     if a > b { a } else { b }
@@ -98,11 +97,9 @@ comptime { std.meta.assert(P.linear) }
 ```
 import std.net
 import std.thread
-import std.collections.List
 
 pub fn main(env: &Env) !void {
     serve(env)?
-    Ok()
 }
 
 fn join_all(handles: List(thread.JoinHandle(void))) void {
@@ -118,25 +115,23 @@ fn serve(env: &Env) !void {
     loop {
         match listener.accept() {
             Ok(stream) => {
-                let h = match thread.spawn(handles.alloc, 256 * 1024, fn |stream| () void { echo(stream) }) {
+                let h = match thread.spawn(handles.alloc, 256 * 1024, fn |stream| () void {
+                    echo(stream)
+                }) {
                     Ok(h) => h,
                     Err((e, f)) => {               // the closure comes back (4.7)
                         f()                        // serve this one on this thread
                         return Err(e)              // the defers run
                     },
                 }
-                match handles.try_push(h) {
-                    Ok(_) => {},
-                    Err((e, h)) => {               // the handle comes back
-                        h.join()
-                        return Err(e)
-                    },
+                if handles.try_push(h) is Err((e, h)) {   // the handle comes back
+                    h.join()
+                    return Err(e)
                 }
             },
-            Err(_) => break,
+            Err(_) => break,  // the defers join the handles, close the listener
         }
     }
-    Ok()                                     // the defers join the handles, close the listener
 }
 
 fn echo(stream: net.TcpStream) void {
@@ -145,7 +140,8 @@ fn echo(stream: net.TcpStream) void {
     loop {
         match s.read(&mut buf) {
             Ok(0) | Err(_) => break,
-            Ok(n) => {                         // n: Range(usize, 1, 4097)
+            Ok(n) => {
+                if n > buf.len { break }           // proves the slice below in range
                 if s.write_all(buf[0..n]).is_err() { break }
             },
         }
@@ -157,6 +153,9 @@ fn echo(stream: net.TcpStream) void {
 ### 9.6 Binary protocol fragment
 
 ```
+import std.net
+import std.crypto.unauthenticated
+
 // VarInt decoding without panics: bounded loop, checked shifts
 pub fn read_varint(r: &mut Reader) ProtoError!i32 {
     var value: u32 = 0
@@ -168,10 +167,12 @@ pub fn read_varint(r: &mut Reader) ProtoError!i32 {
     Err(ProtoError.VarIntTooLong)
 }
 
+const State = enum { Handshake, Status, Login, Play }
+
 const Connection = linear struct {
     stream: net.TcpStream,
-    state: enum { Handshake, Status, Login, Play },
-    cipher: ?crypto.Aes128Cfb8,
+    state: State,
+    cipher: ?unauthenticated.Aes128Cfb8,
     compression: ?u32,
 
     pub fn disconnect(self: Connection, reason: []u8) void {
