@@ -1,0 +1,277 @@
+// cir.inst: the instructions and terminators of CIR, with their operands and typing rules.
+//
+// Exports, each imported by name (`import cir.inst.BinaryOp`): `BorrowKind`, `UnaryOp`,
+// `BinaryOp`, `CastKind`, `AggregateKind`, `Callee`, `ViewKind`, `IntrinsicOp`, `ObligationKind`,
+// `Operand`, `Projection`.
+//
+// A function body is blocks; a block is a list of instructions and one terminator.  Nothing is
+// implicit: every evaluation step, move, copy, borrow, projection, conversion, call and exit below
+// is written out by lowering, and no instruction changes afterwards.
+//
+// Notation
+// --------
+//
+//   %l            a local; `ty(%l)` is its declared type
+//   p, q          places: a local and a path of projections; `ty(p)` follows the path
+//   a, b, c       operands: `copy p`, `move p` or `const v`
+//   T, U          types;  `int` any integer type, `float` `f32` or `f64`
+//   [obl: K]      the instruction carries an obligation of kind K (see "Obligations")
+//
+// Operands
+// --------
+//
+//   copy p        reads `p`; `ty(p)` must be copyable (3, 4.5)
+//   move p        reads `p` and leaves it moved-out; `ty(p)` must not be copyable: a linear type,
+//                 or one of the free types that a use moves (`&mut T`, a mutable view `dyn I`)
+//   const v       an interned compile-time value; its type is the value's type
+//
+// The tag is part of the meaning: linearity and borrow checking read it, and no pass turns one
+// into the other.
+//
+// Places and projections
+// ----------------------
+//
+// A place is `%l` followed by zero or more projections, each typed from the type before it:
+//
+//   .N  (field)        struct, union or closure `S` -> the type of its N-th declared field
+//                      (for a closure: its N-th capture); tuple `(T0, .., Tk)` -> `TN`
+//   .Case(V)           enum, `?T` or `E!T` -> the payload of variant V, as the tuple of the
+//                      variant's payload types (so `.Case(V).0` is its first payload value);
+//                      reading it is defined only where the value holds V
+//   [N] (constant)     `[M]T` -> `T`, with N < M checked by the verifier, no obligation;
+//                      `[]T`, `[]mut T` -> `T`  [obl: Index]
+//   [%i] (by a local)  `[M]T`, `[]T`, `[]mut T` -> `T`; `ty(%i)` is `usize` or a
+//                      `Range(usize, ..)`  [obl: Index]
+//   .*  (dereference)  `&T`, `&mut T`, `*T`, `*mut T` -> `T`
+//
+// Every place has a value type.  A slice is indexed directly; an array behind a reference is
+// dereferenced first.  A sub-slice is not a place: `xs[a..b]` is the `Slice` instruction.  A
+// vector lane is not a place (it has no address, 3.6): lanes are read and replaced by intrinsics.
+// Writing
+// through a place needs every step to be writable: a `var` local, a `&mut` or `*mut`
+// dereference, a `[]mut` element.  `is_prefix(p, q)` holds when `q` is `p` followed by more
+// projections; borrows conflict on prefixes (4.4).
+//
+// Obligations (5.2, 5.3)
+// ----------------------
+//
+// An obligation is a run-time failure that the range analysis must rule out, or, for `Overflow`
+// outside `@no_trap`, may leave to a trap.  It belongs to one instruction or terminator; one made
+// by a projection belongs to each instruction that uses the place.  The analysis answers each in
+// the function's `Proofs` side table: proven, traps at run time, or reported.
+//
+//   Overflow          `+ - *` and negation of integers            traps unless proven; P0101 in
+//                                                                 a `@no_trap` function
+//   DivisorNonZero    `/`, `%`: the divisor excludes 0            P0102
+//   DivisionOverflow  signed `/`, `%`: not `MIN / -1`             P0103
+//   ShiftAmount       `<<`, `>>`: the amount is in `0..bits`      P0104
+//   Index             an index is in `[0, len)`                   P0001
+//   SliceBounds       `Slice` bounds: `lo <= hi <= len`           P0001
+//   LenEq             two lengths are equal (`copy_from`)         P0001
+//   RangeFit          a value is inside the bounds of the         P0002
+//                     `Range` type, or non-negative for a signed
+//                     to unsigned `as`
+//
+// Instructions
+// ------------
+//
+// `d` is the destination place; `ty(d)` must equal the result type given.
+//
+// Assign(d, a)
+//     `ty(d) == ty(a)`.  Stores `a`.  The analyses, not the verifier, require that a linear `d`
+//     holds no value at that point (L0003).
+//
+// Ref(d, p, kind)                kind: Shared | Exclusive | Reserved
+//     Shared: `ty(d) == &ty(p)`.  Exclusive, Reserved: `ty(d) == &mut ty(p)` and `p` writable.
+//     An implicit reborrow is written out: `Ref(d, r.*, Exclusive)`.
+//     Reserved is the two-phase argument borrow of 4.4: nothing goes through `d` until the
+//     `Call` that takes `move d` activates it; `d` must be a temporary used by exactly one call.
+//
+// RawAddr(d, p, mutable)
+//     `ty(d)` is `*ty(p)` or `*mut ty(p)`.  Takes no loan (7.1).  A raw pointer into a range of
+//     elements is this and `PtrAdd`.
+//
+// Slice(d, p, lo?, hi?, kind)    kind: Shared | Exclusive
+//     `ty(p)` is `[N]T`, `[]T` or `[]mut T`; `lo` and `hi` are operands of type `usize` or a
+//     `Range(usize, ..)`, an absent one standing for 0 and for the length.  `ty(d)` is `[]T`
+//     (Shared) or `[]mut T` (Exclusive, `p` writable): the elements `lo..hi` of `p` (5.3).  It
+//     borrows `p` exactly as `Ref` does; the loan keeps the bounds.  [obl: SliceBounds]
+//
+// Unary(d, op, a)
+//     Neg     `ty(a)` int: result `ty(a)`  [obl: Overflow];  float or float vector: no obligation
+//     Not     `bool` -> `bool`
+//     BitNot  int, int vector or mask -> the same type
+//
+// Binary(d, op, a, b)            `ty(a) == ty(b) == T` unless said otherwise
+//     Add Sub Mul                T int: result T  [obl: Overflow];  T float or float vector
+//     AddWrap SubWrap MulWrap    T int or int vector: result T (two's complement wrap)
+//     Div Rem                    T int: result T  [obl: DivisorNonZero; signed T also
+//                                DivisionOverflow];  Div also T float or float vector;
+//                                T int vector: `b` is a constant with no 0 lane (signed: no -1)
+//     BitAnd BitOr BitXor        T int, int vector, mask or `bool`: result T
+//     Shl Shr                    `ty(a)` = T int or int vector, `ty(b)` any int: result T; `Shr`
+//                                is arithmetic for signed T  [obl: ShiftAmount]
+//     ShlMask ShrMask            T int or int vector, `ty(b) == T`: the amount is taken modulo
+//                                the bit width (`shl_wrapping`, `shr_wrapping`)
+//     Eq Ne                      T int, float, `bool`, a raw pointer, a payload-free enum, a
+//                                function value: result `bool`; T vector or mask: result the mask
+//     Lt Le Gt Ge                T int or float: result `bool`; T int or float vector: the mask
+//     A `distinct` type or a `Range` type takes the rule of its base.  Equality and ordering of
+//     aggregates, slices and options are lowered to these (3, Equality), never one instruction.
+//
+// Cast(d, kind, a)               `ty(a) == S`, `ty(d) == D`
+//     IntWiden        S int, D int holding every value of S; or S signed, D unsigned and at
+//                     least as wide  [obl: RangeFit]; lane by lane on vectors
+//     IntTruncate     S, D int (or vectors of the same lanes): the low bits of `a`
+//     BoolToInt       `bool` -> int: 0 or 1
+//     EnumToInt       a payload-free enum -> int: the variant's declared number (3, Enums)
+//     IntToFloat      int -> float, rounded to nearest even when inexact; lane by lane
+//     FloatToInt      float -> int, rounded toward zero, clamped to D's bounds, NaN gives 0
+//     FloatWiden      `f32` -> `f64`;  FloatNarrow  `f64` -> `f32`, rounded to nearest even
+//     BitCast         S and D of equal size: the same bits (`bit_cast`, `@bit_cast`)
+//     ToRange         T -> `Range(T, lo, hi)`  [obl: RangeFit]
+//     FromRange       `Range(T, lo, hi)` -> T, or -> a `Range` of T containing it
+//     Distinct        between a `distinct` type and its base, either way, and between two unit
+//                     types of one representation (`from`, `raw`, 3 Units): the same bits
+//     RefToRaw        `&T` -> `*T`; `&mut T` -> `*mut T` or `*T`
+//     PtrToPtr        a raw pointer -> a raw pointer of another pointee or mutability
+//     PtrToInt        a raw pointer -> `usize`;  IntToPtr  `usize` -> a raw pointer
+//     MutToShared     `&mut T` -> `&T`; `[]mut T` -> `[]T`; `dyn I` -> `dyn &I`
+//     ArrayToSlice    `&[N]T` -> `[]T`; `&mut [N]T` -> `[]mut T` or `[]T`
+//     SliceToPtr      `[]T` -> `*T`; `[]mut T` -> `*mut T` (`xs.ptr`)
+//     FnToPtr         a function reference (a constant) -> the `fn(..) R` value of its type
+//
+// Aggregate(d, kind, a..)
+//     Struct          `ty(d)` a struct: one operand per field, in declaration order
+//     Tuple           `ty(d)` a tuple: one operand per element
+//     Array           `ty(d) == [N]T`: N operands of type T
+//     Case(V)         `ty(d)` an enum, `?T` or `E!T`: one operand per payload value of variant V
+//     Union(N)        `ty(d)` a union: one operand, the value of field N
+//     Closure         `ty(d)` a closure type: one operand per capture, in capture order
+//
+// Repeat(d, a)
+//     `ty(d) == [N]ty(a)`; `a` is `copy` or `const` (3, Arrays: `[x] ** N`).
+//
+// Len(d, p)
+//     `ty(p)` is `[N]T`, `[]T` or `[]mut T`; `ty(d) == usize`.
+//
+// Discriminant(d, p)
+//     `ty(p)` an enum, `?T` or `E!T`; `ty(d)` an unsigned integer type that numbers every
+//     variant.  The index of the variant `p` holds; reads `p` without consuming it.
+//
+// Call(d?, callee, a..)
+//     callee Direct(f)        `f` a function reference constant (a declaration or an instance,
+//                             an `extern` function included); its type gives the signature
+//            Indirect(c)      `ty(c)` a function type
+//            Method(c, N, S)  `ty(c)` a view `dyn I`, `dyn &I` or `linear dyn I`; calls member N
+//                             of I with the view as receiver; S is that member's function type
+//                             with the view in the receiver's position
+//     One operand per parameter with the parameter's type (more for a C variadic function); the
+//     view of a `Method` call is its first argument.  `d` has the result type; it is absent
+//     when the result is `never`, and may be absent when the result's type is free (discarded).
+//     A call never ends a block, because nothing unwinds: control always comes back to the
+//     next instruction.  One that returns `never` is the last instruction of its block and the
+//     block ends in `Unreachable`.  The call activates every reserved borrow among its
+//     arguments.
+//
+// MakeView(d, kind, a, T)        kind: Shared | Exclusive | Linear
+//     Shared: `ty(a) == &T`, `ty(d) == dyn &I`.  Exclusive: `ty(a) == &mut T`, `ty(d) == dyn I`.
+//     Linear: `ty(a) == Box(T)`, `ty(d) == linear dyn I`.  The view's table is the one of
+//     (I, T) in the program.
+//
+// ViewUpcast(d, a)
+//     `ty(a)` a view of I, `ty(d)` the view of the same kind of an interface J embedded in I.
+//
+// ViewConst(d, a, N)
+//     `ty(a)` a view of I (read, not consumed: `copy`, or a place for a mutable view); `ty(d)`
+//     the type of I's N-th associated constant, read from the view's table.
+//
+// Intrinsic(d?, op, a..)
+//     A built-in operation; operands and result per `IntrinsicOp` below.  A compile-time
+//     argument of the declaration (an atomic ordering, a lane count, a feature name) is a
+//     `const` operand.
+//
+// StorageLive(%l), StorageDead(%l)
+//     `%l` is a named variable or a temporary whose scope is smaller than the function.
+//     Between them the local has storage; a use outside is a violation.  Parameters and the
+//     result have storage throughout.
+//
+// Deferred(D, n)
+//     D names one `defer` or `errdefer` statement of the function; the next n instructions of
+//     the block are its call as it runs at this exit: the borrows and copies of its arguments
+//     and, last, one `Call` whose result is absent.  `analysis/` decides per occurrence (the
+//     `Defers` side table) whether the group runs or is skipped as a whole (4.6); the values the
+//     call takes with `move` are the ones the statement names.  Groups do not nest, a group
+//     ends inside its block, and nothing a group defines is used after it.  The reader offers two
+//     walks of a block: every instruction (for the analyses), and, given `Defers`, only what
+//     executes, so no back end and no interpreter implements skipping.
+//
+// Terminators
+// -----------
+//
+// Goto(B)
+// Branch(a, B_then, B_else)      `ty(a) == bool`
+// SwitchInt(a, (v => B).., B_default)
+//                                `ty(a)` int; each `v` a distinct constant of that type
+// SwitchCase(p, (V => B).., B_default?)
+//                                `ty(p)` an enum, `?T` or `E!T`; reads the case `p` holds without
+//                                consuming it; each variant at most once; no default only when
+//                                every variant has an arm.  Payloads are read in the target
+//                                block through `.Case(V)`.
+// Return                         leaves the function with the value of the result local
+// Unreachable                    control never arrives: after a call that returns `never`, or
+//                                `std.hint.unreachable`
+//
+// Intrinsic operations
+// --------------------
+//
+// `P` is `*mut T`, `O` a constant ordering (0 Relaxed .. 4 SeqCst), `V` a vector type, `M` its
+// mask.  An integer or float operation applies lane by lane when its operands are vectors.
+//
+//   atomics    AtomicLoad(P, O) T;  AtomicStore(P, T, O);  AtomicSwap(P, T, O) T;
+//              AtomicCmpxchg(P, T, T, O, O) T;  AtomicCmpxchgWeak(P, T, T, O, O) T;
+//              AtomicAdd, AtomicSub, AtomicAnd, AtomicOr, AtomicXor, AtomicMax, AtomicMin:
+//              (P, T, O) T, the value before;  AtomicFence(O)
+//   memory     MemCopy(*mut T, *T, usize);  MemSet(*mut u8, u8, usize);  MemLeak(T) (consumes
+//              its operand, emits nothing);  MemUninit() T;  SliceFromRaw(*T, usize) []T;
+//              SliceFromRawMut(*mut T, usize) []mut T;  SecureZero(*mut u8, usize);
+//              PtrAdd(*T, usize) *T;  PtrSub(*T, usize) *T;  CopyFrom([]mut T, []T)
+//              [obl: LenEq]
+//   integers   CheckedAdd, CheckedSub, CheckedMul, CheckedDiv, CheckedRem: (T, T) ?T;
+//              SaturatingAdd, SaturatingSub, SaturatingMul, Min, Max: (T, T) T;
+//              AddUnchecked, SubUnchecked, MulUnchecked: (T, T) T (7.1);
+//              CountOnes, LeadingZeros, TrailingZeros: (T) the declared `Range(u32, 0, bits+1)`
+//              (the vector type itself for vectors);  ByteSwap, ReverseBits: (T) T;
+//              ValueBarrier(T) T
+//   floats     Sqrt, Floor, Ceil, Trunc, Round, RoundEven, Abs: (T) T;  Copysign, Minimum,
+//              Maximum: (T, T) T;  Fma(T, T, T) T
+//   vectors    Splat(T) V;  FromArray([N]T) V;  ToArray(V) [N]T;  Lane(V, usize) T
+//              [obl: Index];  WithLane(V, usize, T) V  [obl: Index];  Select(M, V, V) V;
+//              All(M) bool;  Any(M) bool;  Count(M) Range(u32, 0, N + 1);  ToBits(M) uN;
+//              Shuffle(V, V, const [K]u32) Vector(K, T);  ReduceAddWrap, ReduceMulWrap,
+//              ReduceMin, ReduceMax, ReduceAnd, ReduceOr, ReduceXor, ReduceAdd, ReduceMul,
+//              ReduceMinimum, ReduceMaximum: (V) T;  VectorLoad(*T) V;  VectorStore(*mut T, V)
+//   hints      Likely(bool) bool;  Unlikely(bool) bool;  Assume(bool);
+//              Prefetch(*u8, usize, const bool, const u32)
+//   run time   StackCheck() bool: the prologue test of a `@recursive(max_depth = N)` function,
+//              false when the activation count or the stack limit is reached (5.5);
+//              StackLeave(): the matching decrement before each `Return`;
+//              Trap(const kind) never: ends the process as an overflow does (5.2);
+//              FiberSwitch(*mut u8, *mut u8);  TlsSlot() *mut usize;  SetStackLow(usize);
+//              ProcessState() *mut u8;  CLayout() *usize;  ErrnoLocation() *mut i32;
+//              CpuHas(const name) bool
+//   targets    X86Pshufb, X86Crc32c, Aarch64Tbl1, Aarch64Crc32: as `std.arch` declares them
+//
+// The operations that exist only at compile time (`std.meta`, `std.build`, `std.target`,
+// reflection) are not here: they are `Direct` calls of their body-less declarations, which the
+// interpreter's host answers.  The verifier's mode for code generation makes such a callee a
+// violation.
+//
+// Positions
+// ---------
+//
+// Every instruction and terminator names one span of the function's span table: `lo` and `hi`,
+// byte offsets from the first byte of the function's declaration, and an optional origin.  An
+// origin is one frame of macro expansion: the span of the call site and the macro's declaration,
+// so a diagnostic can say what a piece of code was expanded from and debug information can
+// describe expanded code.  Many instructions share one span.
