@@ -1,0 +1,955 @@
+// types.pool: the session's intern pool of types, compile-time values and instance keys.
+//
+// Exports, each imported by name (`import types.pool.Pool`): `Pool`.
+//
+// Two structurally equal keys get the same id, from any worker, and an entry never changes after
+// it is made.  An entry is one 16-byte record (a tag, a small field, a 32-bit field and a 64-bit
+// field) plus, for a key with a run (the elements of a tuple, the parameters of a function type,
+// the arguments of a nominal type, the bytes of a string), one block that holds the run.  Beside
+// each entry the pool keeps the entry's stable hash, 16 bytes, computed once when the entry is
+// made.
+//
+// An id is a number of this session and differs from run to run.  Whatever is observable
+// (fingerprints, cache keys, symbol names, orderings) uses `stable_hash`, which is computed from
+// structure and declaration paths alone.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.table.AppendTable
+import std.hash.SipHash13
+import std.heap
+import std.mem
+import std.sync.Mutex
+import types.key.BOOL
+import types.key.COMPTIME_INT
+import types.key.CallConv
+import types.key.CodeKind
+import types.key.DynMode
+import types.key.FloatKind
+import types.key.FnRef
+import types.key.InstanceId
+import types.key.InstanceKey
+import types.key.IntKind
+import types.key.NominalKind
+import types.key.PRIMITIVES
+import types.key.Param
+import types.key.PointerBase
+import types.key.TYPE
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.ValueId
+import types.key.ValueKey
+
+// The record of one entry.  16 bytes.  What `small`, `a` and `b` hold depends on `tag`; when the
+// key has a run, `b` is the address of its block.
+const Entry = struct {
+    tag: u8,
+    small: u8,
+    a: u32,
+    b: u64,
+}
+
+// What a table stores per id: the entry and its stable hash.  32 bytes.
+const Slot = struct {
+    entry: Entry,
+    fingerprint: Fingerprint,
+}
+
+// A key on its way into a table: the entry it will be, with its run still in the caller's memory.
+const Raw = struct {
+    entry: Entry,
+    run: ?[]u8,
+
+    fn plain(tag: u8, small: u8, a: u32, b: u64) Raw {
+        Raw { entry: Entry { tag, small, a, b }, run: None }
+    }
+
+    fn with_run(tag: u8, small: u8, a: u32, run: []u8) Raw {
+        Raw { entry: Entry { tag, small, a, b: 0 }, run: Some(run) }
+    }
+
+    // The table's hash of the key.  Of this session only: it reads ids.
+    fn hash(self: &Raw) u64 {
+        var h = SipHash13.init(0, 0)
+        let entry = &self.entry
+        h.update_u64((entry.tag as u64) << 40 | (entry.small as u64) << 32 | (entry.a as u64))
+        if self.run is Some(bytes) {
+            h.update_u64(bytes.len as u64)
+            h.update(bytes)
+        } else {
+            h.update_u64(entry.b)
+        }
+        h.finish()
+    }
+
+    // True when `have` is the entry of this key.  The tag decides whether an entry has a run.
+    fn matches(self: &Raw, have: &Slot) bool {
+        let entry = &have.entry
+        if entry.tag != self.entry.tag or entry.small != self.entry.small or entry.a != self.entry.a {
+            return false
+        }
+        if self.run is Some(bytes) { return block_bytes(entry.b) == bytes }
+        entry.b == self.entry.b
+    }
+}
+
+// The tags of type entries.
+const TypeTag = enum(u8) {
+    Bool = 0,
+    Void = 1,
+    Never = 2,
+    Type = 3,
+    ComptimeInt = 4,
+    ComptimeFloat = 5,
+    Int = 6,
+    Float = 7,
+    Code = 8,
+    Ref = 9,
+    Ptr = 10,
+    Slice = 11,
+    Array = 12,
+    Tuple = 13,
+    Option = 14,
+    ErrorUnion = 15,
+    Fn = 16,
+    Vector = 17,
+    Range = 18,
+    Dyn = 19,
+    Nominal = 20,
+}
+
+// The tags of value entries.  An integer has two: one that keeps a value of the range of `i64` in
+// the entry, one with a block of two words.
+const ValueTag = enum(u8) {
+    Zst = 0,
+    Bool = 1,
+    IntSmall = 2,
+    IntWide = 3,
+    Big = 4,
+    Float = 5,
+    Bytes = 6,
+    Aggregate = 7,
+    Case = 8,
+    Type = 9,
+    Fn = 10,
+    Pointer = 11,
+}
+
+const INSTANCE_TAG: u8 = 0
+
+// The first byte fed to a stable hash says which table the entry is of.
+const HASH_OF_TYPE: u8 = 1
+const HASH_OF_VALUE: u8 = 2
+const HASH_OF_INSTANCE: u8 = 3
+
+// `small` of a `Fn` or `Pointer` value: what `b` names.
+const TARGET_DECL: u8 = 0
+const TARGET_INSTANCE: u8 = 1
+const BASE_FROZEN: u8 = 0
+const BASE_FUNCTION: u8 = 1
+
+const HIGH_HALF: u32 = 32
+const LOW_HALF: u64 = 0xFFFF_FFFF
+
+// A block begins with one word, the number of bytes of its run; the run follows.
+const BLOCK_HEADER_BYTES: usize = 8
+const BLOCK_ALIGN: usize = 8
+// A chunk begins with two words: the address of the chunk before it (0: none) and its own size.
+const CHUNK_PREVIOUS: usize = 0
+const CHUNK_SIZE: usize = 1
+const CHUNK_HEADER_BYTES: usize = 16
+// A run longer than a chunk gets a chunk of its own.
+const CHUNK_BYTES: usize = 256 * 1024
+
+// Where the runs are kept: a chain of chunks, filled front to back, never moved.
+const Blocks = struct {
+    // Address of the chunk being filled, 0 before the first.
+    chunk: usize,
+    // Bytes of it in use, header included; a multiple of `BLOCK_ALIGN`.
+    used: usize,
+    // Its size.
+    size: usize,
+    // Bytes mapped in all chunks.
+    held: usize,
+
+    fn empty() Blocks { Blocks { chunk: 0, used: 0, size: 0, held: 0 } }
+
+    // Copies `run` into a new block; the block's address.
+    fn keep(self: &mut Blocks, run: []u8) Stop!usize {
+        let padded = run.len.checked_add(BLOCK_ALIGN - 1) ?? return Err(.OutOfMemory)
+        let need = BLOCK_HEADER_BYTES + padded / BLOCK_ALIGN * BLOCK_ALIGN
+        if self.chunk == 0 or need > self.size - self.used { self.map_chunk(need)? }
+        let at = self.chunk + self.used
+        // SAFETY: the chunk has `need` free bytes from `at` on, aligned for a word, and nothing
+        // else names them yet.
+        unsafe {
+            *@bit_cast(*mut usize, at) = run.len
+            let copy = mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, at + BLOCK_HEADER_BYTES), run.len)
+            // `copy` is exactly as long as `run`, so this cannot be `TooShort`.
+            _ = mem.copy(u8, copy, run)
+        }
+        self.used += need
+        Ok(at)
+    }
+
+    // Starts a chunk with room for `need` bytes.
+    fn map_chunk(self: &mut Blocks, need: usize) Stop!void {
+        let wanted = need.checked_add(CHUNK_HEADER_BYTES) ?? return Err(.OutOfMemory)
+        let size = if wanted > CHUNK_BYTES { wanted } else { CHUNK_BYTES }
+        let block = heap.page().alloc(u8, size)?
+        // SAFETY: a page block is aligned for a `usize` and larger than the two header words.
+        unsafe {
+            let header = @bit_cast(*mut usize, block)
+            *header.add(CHUNK_PREVIOUS) = self.chunk
+            *header.add(CHUNK_SIZE) = size
+        }
+        // SAFETY: a pointer and a `usize` have the same representation.
+        self.chunk = unsafe { @bit_cast(usize, block) }
+        self.used = CHUNK_HEADER_BYTES
+        self.size = size
+        self.held += size
+    }
+
+    // Unmaps every chunk.
+    fn unmap(self: Blocks) void {
+        var chunk = self.chunk
+        while chunk != 0 {
+            // SAFETY: `map_chunk` wrote the header and allocated the chunk with the size it
+            // records; nothing reads the chunk again.
+            unsafe {
+                let header = @bit_cast(*mut usize, chunk)
+                let previous = *header.add(CHUNK_PREVIOUS)
+                heap.page().free(u8, @bit_cast(*mut u8, chunk), *header.add(CHUNK_SIZE))
+                chunk = previous
+            }
+        }
+    }
+}
+
+// The run of the block at `address`.
+fn block_bytes(address: u64) []u8 {
+    let at = address.truncate(usize)
+    // SAFETY: `address` is the `b` of an entry with a run, which `Blocks.keep` returned: the
+    // block's first word is the run's length, the run follows, and neither changes or is
+    // unmapped while the pool lives.
+    unsafe {
+        let len = *@bit_cast(*usize, at)
+        mem.from_raw_parts(u8, @bit_cast(*u8, at + BLOCK_HEADER_BYTES), len)
+    }
+}
+
+// The bytes of `items`.  `T` has no padding.
+fn bytes_of(comptime T: type, items: []T) []u8 {
+    // SAFETY: `items` covers `items.len * T.size` initialized bytes; any byte may be read as `u8`.
+    unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, items.ptr), items.len * T.size) }
+}
+
+// The `T`s that a block's run holds: the inverse of `bytes_of`.
+fn items_of(comptime T: type, run: []u8) []T {
+    // SAFETY: the run was copied from a `[]T` by `bytes_of`, and a block is aligned for a word,
+    // which is enough for every `T` kept in one.
+    unsafe { mem.from_raw_parts(T, @bit_cast(*T, run.ptr), run.len / T.size) }
+}
+
+// Two 32-bit fields in the 64-bit field of an entry.
+fn pair(low: u32, high: u32) u64 { (high as u64) << HIGH_HALF | (low as u64) }
+
+fn low_of(word: u64) u32 { (word & LOW_HALF).truncate(u32) }
+
+fn high_of(word: u64) u32 { (word >> HIGH_HALF).truncate(u32) }
+
+// The id a field of an entry holds.
+fn id_of(comptime Id: type, raw: u32) Id {
+    Id.try_from(raw) ?? fatal_bug("an entry of the intern pool holds the niche of an id")
+}
+
+fn flag(on: bool) u8 { if on { 1 } else { 0 } }
+
+/// The intern pool: every type, every frozen compile-time value and every instance key of a
+/// session, each stored once.
+///
+/// Safe to share between workers (`&Pool`); reading, and interning a key that is already there,
+/// take no lock.  Append-only: an id stays valid, and what `type_key` and `value_key` hand out
+/// stays where it is, for the pool's life.  The primitive types are there from the start with the
+/// ids of `types.key` (`BOOL` .. `F64`); every other id depends on the order of arrival.
+pub const Pool = linear struct {
+    types: AppendTable(Slot, TypeId),
+    values: AppendTable(Slot, ValueId),
+    instances: AppendTable(Slot, InstanceId),
+    blocks: Mutex(Blocks),
+
+    /// The pool with the primitive types in it.
+    pub fn init() Stop!Pool {
+        let types = AppendTable(Slot, TypeId).init()?
+        errdefer types.deinit()
+        let values = AppendTable(Slot, ValueId).init()?
+        errdefer values.deinit()
+        let instances = AppendTable(Slot, InstanceId).init()?
+        let pool = Pool { types, values, instances, blocks: Mutex(Blocks).init(Blocks.empty()) }
+        errdefer pool.deinit()
+        for key in PRIMITIVES {
+            let raw = encode_type(&key)
+            let fingerprint = pool.hash_type(None, &key)
+            _ = pool.keep(TypeId, &pool.types, &raw, raw.hash(), fingerprint)?
+        }
+        Ok(pool)
+    }
+
+    /// Unmaps the tables and every run.
+    pub fn deinit(self: Pool) void {
+        let Pool { types, values, instances, blocks } = self
+        types.deinit()
+        values.deinit()
+        instances.deinit()
+        blocks.into_inner().unmap()
+    }
+
+    /// The number of types, the primitive ones included.
+    pub fn type_count(self: &Pool) usize { self.types.len() }
+
+    /// The number of values.
+    pub fn value_count(self: &Pool) usize { self.values.len() }
+
+    /// The number of instance keys.
+    pub fn instance_count(self: &Pool) usize { self.instances.len() }
+
+    /// The bytes of memory mapped for the tables and the runs, for the session's budget.
+    pub fn bytes(self: &Pool) usize {
+        var blocks = self.blocks.lock()
+        defer blocks.unlock()
+        self.types.bytes() + self.values.bytes() + self.instances.bytes() + blocks.get().held
+    }
+
+    /// The id of the type `key`, interned when it is new.  A key that is no type (an empty tuple, a
+    /// vector of 3 lanes, a range of a float, a view of a struct) is a `Bug`.
+    pub fn intern_type(self: &Pool, ctx: &Ctx, decls: &Decls, key: TypeKey) Stop!TypeId {
+        self.check_type(ctx, &key)?
+        let raw = encode_type(&key)
+        let hash = raw.hash()
+        if self.types.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
+            return Ok(id)
+        }
+        self.keep(TypeId, &self.types, &raw, hash, self.hash_type(Some(decls), &key))
+    }
+
+    /// What the type `id` is.  Its runs are the pool's and live as long as it.
+    pub fn type_key(self: &Pool, id: TypeId) TypeKey { decode_type(&self.types.get(id).entry) }
+
+    /// The id of the value `key`, interned when it is new.  A key that is not in its one stored
+    /// form (an integer outside its type, a `Big` that fits `i128`) is a `Bug`.
+    pub fn intern_value(self: &Pool, ctx: &Ctx, decls: &Decls, key: ValueKey) Stop!ValueId {
+        self.check_value(ctx, &key)?
+        var wide: [2]u64 = [0, 0]
+        let raw = encode_value(&key, &mut wide)
+        let hash = raw.hash()
+        if self.values.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
+            return Ok(id)
+        }
+        self.keep(ValueId, &self.values, &raw, hash, self.hash_value(decls, &key))
+    }
+
+    /// What the value `id` is.  Its runs are the pool's and live as long as it.
+    pub fn value_key(self: &Pool, id: ValueId) ValueKey { decode_value(&self.values.get(id).entry) }
+
+    /// The type of the value `id`.
+    pub fn type_of(self: &Pool, id: ValueId) TypeId {
+        match self.value_key(id) {
+            .Zst(ty) => ty,
+            .Bool(_) => BOOL,
+            .Int(int) => int.ty,
+            .Big(_) => COMPTIME_INT,
+            .Float(float) => float.ty,
+            .Bytes(bytes) => bytes.ty,
+            .Aggregate(aggregate) => aggregate.ty,
+            .Case(case) => case.ty,
+            .Type(_) => TYPE,
+            .Fn(function) => function.ty,
+            .Pointer(pointer) => pointer.ty,
+        }
+    }
+
+    /// The id of the instance `key`, interned when it is new.
+    pub fn intern_instance(self: &Pool, decls: &Decls, key: InstanceKey) Stop!InstanceId {
+        let raw = Raw.with_run(INSTANCE_TAG, 0, key.template.raw(), bytes_of(ValueId, key.args))
+        let hash = raw.hash()
+        if self.instances.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
+            return Ok(id)
+        }
+        var h = Hasher.init()
+        h.update_u8(HASH_OF_INSTANCE)
+        h.update_fingerprint(decls.fingerprint(key.template))
+        self.feed_values(&mut h, key.args)
+        self.keep(InstanceId, &self.instances, &raw, hash, h.finish())
+    }
+
+    /// The template and the arguments of the instance `id`.
+    pub fn instance_key(self: &Pool, id: InstanceId) InstanceKey {
+        let entry = &self.instances.get(id).entry
+        InstanceKey {
+            template: id_of(DeclId, entry.a),
+            args: items_of(ValueId, block_bytes(entry.b)),
+        }
+    }
+
+    /// The stable hash of a `TypeId`, a `ValueId` or an `InstanceId`: computed from structure and
+    /// declaration paths when the entry was made, equal in every session and on every worker for
+    /// the same type, value or instance.  This, never the id, goes into fingerprints, cache keys,
+    /// symbol names and anything ordered.
+    pub fn stable_hash(self: &Pool, comptime Id: type, id: Id) Fingerprint {
+        comptime if Id == TypeId {
+            return self.types.get(id).fingerprint
+        }
+        comptime if Id == ValueId {
+            return self.values.get(id).fingerprint
+        }
+        comptime if Id != InstanceId {
+            @compile_error("Pool.stable_hash: `id` must be a TypeId, a ValueId or an InstanceId")
+        }
+        self.instances.get(id).fingerprint
+    }
+
+    /// `&T` or `&mut T`.
+    pub fn ref_to(self: &Pool, to: TypeId, exclusive: bool) Stop!TypeId {
+        self.intern_plain(.Ref(.{ to, exclusive }))
+    }
+
+    /// `*T` or `*mut T`.
+    pub fn ptr_to(self: &Pool, to: TypeId, mutable: bool) Stop!TypeId {
+        self.intern_plain(.Ptr(.{ to, mutable }))
+    }
+
+    /// `[]T` or `[]mut T`.
+    pub fn slice_of(self: &Pool, of: TypeId, mutable: bool) Stop!TypeId {
+        self.intern_plain(.Slice(.{ of, mutable }))
+    }
+
+    /// `[len]T`.
+    pub fn array_of(self: &Pool, of: TypeId, len: u64) Stop!TypeId {
+        self.intern_plain(.Array(.{ of, len }))
+    }
+
+    /// `?T`.
+    pub fn option_of(self: &Pool, of: TypeId) Stop!TypeId { self.intern_plain(.Option(of)) }
+
+    /// `E!T`.
+    pub fn error_union(self: &Pool, err: TypeId, ok: TypeId) Stop!TypeId {
+        self.intern_plain(.ErrorUnion(.{ err, ok }))
+    }
+
+    // Interns a key that needs no check and names no declaration.
+    fn intern_plain(self: &Pool, key: TypeKey) Stop!TypeId {
+        let raw = encode_type(&key)
+        let hash = raw.hash()
+        if self.types.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
+            return Ok(id)
+        }
+        self.keep(TypeId, &self.types, &raw, hash, self.hash_type(None, &key))
+    }
+
+    // Stores `raw` under a new id unless another worker did so first.
+    fn keep(
+        self: &Pool,
+        comptime Id: type,
+        table: &AppendTable(Slot, Id),
+        raw: &Raw,
+        hash: u64,
+        fingerprint: Fingerprint,
+    ) Stop!Id {
+        table.intern_with(
+            hash,
+            fn |raw| (have) { raw.matches(have) },
+            fn |self, raw, fingerprint| () Stop!Slot {
+                var entry = raw.entry
+                if raw.run is Some(run) {
+                    var blocks = self.blocks.lock()
+                    defer blocks.unlock()
+                    entry.b = blocks.get_mut().keep(run)? as u64
+                }
+                Ok(Slot { entry, fingerprint })
+            },
+        )
+    }
+
+    // `Err` with its reason unless `key` is a type.
+    fn check_type(self: &Pool, ctx: &Ctx, key: &TypeKey) Stop!void {
+        match *key {
+            .Tuple(elems) => if elems.len == 0 {
+                return Err(ctx.bug("a tuple type without elements"))
+            },
+            .Vector(vector) => {
+                let lanes = vector.lanes
+                if lanes < 2 or lanes > 64 or lanes & (lanes - 1) != 0 {
+                    return Err(ctx.bug("a vector type whose lanes are not a power of two from 2 to 64"))
+                }
+            },
+            .Range(range) => {
+                if not (self.type_key(range.of) is .Int(_)) {
+                    return Err(ctx.bug("a range type of a type that is no integer"))
+                }
+                if not self.is_comptime_int(range.lo) or not self.is_comptime_int(range.hi) {
+                    return Err(ctx.bug("a range type whose bound is no compile-time integer"))
+                }
+            },
+            .Dyn(view) => {
+                let .Nominal(nominal) = self.type_key(view.iface) else {
+                    return Err(ctx.bug("a view of a type that is no interface"))
+                }
+                if nominal.kind != .Interface {
+                    return Err(ctx.bug("a view of a type that is no interface"))
+                }
+            },
+            .Bool | .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat | .Int(_) | .Float(_) => {},
+            .Code(_) | .Ref(_) | .Ptr(_) | .Slice(_) | .Array(_) | .Option(_) | .ErrorUnion(_) => {},
+            .Fn(_) | .Nominal(_) => {},
+        }
+        Ok()
+    }
+
+    // True when `id` is an integer of the type `comptime_int`, of either stored form.
+    fn is_comptime_int(self: &Pool, id: ValueId) bool {
+        match self.value_key(id) {
+            .Int(int) => int.ty == COMPTIME_INT,
+            .Big(_) => true,
+            .Zst(_) | .Bool(_) | .Float(_) | .Bytes(_) | .Aggregate(_) | .Case(_) => false,
+            .Type(_) | .Fn(_) | .Pointer(_) => false,
+        }
+    }
+
+    // `Err` with its reason unless `key` is a value in its one stored form.
+    fn check_value(self: &Pool, ctx: &Ctx, key: &ValueKey) Stop!void {
+        match *key {
+            .Int(int) => {
+                let fits = match self.type_key(int.ty) {
+                    .Int(kind) => int_fits(kind, int.bits),
+                    .ComptimeInt => true,
+                    _ => false,
+                }
+                if not fits { return Err(ctx.bug("an integer value outside its type")) }
+            },
+            .Big(big) => if not big_is_canonical(big.negative, big.limbs) {
+                return Err(ctx.bug("a big integer value that is not in its one stored form"))
+            },
+            .Float(float) => {
+                let fits = match self.type_key(float.ty) {
+                    .Float(kind) => kind == .F64 or float.bits <= (u32.MAX as u64),
+                    .ComptimeFloat => true,
+                    _ => false,
+                }
+                if not fits { return Err(ctx.bug("a float value outside its type")) }
+            },
+            .Case(case) => {
+                let is_cased = match self.type_key(case.ty) {
+                    .Option(_) | .ErrorUnion(_) => case.index < 2,
+                    .Nominal(nominal) => nominal.kind == .Enum or nominal.kind == .ErrorSet,
+                    _ => false,
+                }
+                if not is_cased { return Err(ctx.bug("a case value of a type without that case")) }
+            },
+            .Zst(_) | .Bool(_) | .Bytes(_) | .Aggregate(_) | .Type(_) | .Fn(_) | .Pointer(_) => {},
+        }
+        Ok()
+    }
+
+    // The stable hash of the type `key`.  Only a nominal type reads `decls`.
+    fn hash_type(self: &Pool, decls: ?&Decls, key: &TypeKey) Fingerprint {
+        var h = Hasher.init()
+        h.update_u8(HASH_OF_TYPE)
+        h.update_u8(type_tag(key) as u8)
+        match *key {
+            .Bool | .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat => {},
+            .Int(kind) => h.update_u8(kind as u8),
+            .Float(kind) => h.update_u8(kind as u8),
+            .Code(kind) => h.update_u8(kind as u8),
+            .Ref(reference) => {
+                h.update_bool(reference.exclusive)
+                self.feed_type(&mut h, reference.to)
+            },
+            .Ptr(pointer) => {
+                h.update_bool(pointer.mutable)
+                self.feed_type(&mut h, pointer.to)
+            },
+            .Slice(slice) => {
+                h.update_bool(slice.mutable)
+                self.feed_type(&mut h, slice.of)
+            },
+            .Array(array) => {
+                self.feed_type(&mut h, array.of)
+                h.update_u64(array.len)
+            },
+            .Tuple(elems) => {
+                h.update_u64(elems.len as u64)
+                for elem in elems { self.feed_type(&mut h, elem) }
+            },
+            .Option(of) => self.feed_type(&mut h, of),
+            .ErrorUnion(union) => {
+                self.feed_type(&mut h, union.err)
+                self.feed_type(&mut h, union.ok)
+            },
+            .Fn(function) => {
+                h.update_u8(function.conv as u8)
+                self.feed_type(&mut h, function.result)
+                h.update_u64(function.params.len as u64)
+                for param in function.params {
+                    self.feed_type(&mut h, param.ty)
+                    h.update_u32(param.escape as u32)
+                }
+            },
+            .Vector(vector) => {
+                h.update_u8(vector.lanes)
+                self.feed_type(&mut h, vector.of)
+            },
+            .Range(range) => {
+                self.feed_type(&mut h, range.of)
+                self.feed_values(&mut h, &[range.lo, range.hi])
+            },
+            .Dyn(view) => {
+                h.update_u8(view.mode as u8)
+                self.feed_type(&mut h, view.iface)
+            },
+            .Nominal(nominal) => {
+                let paths = decls ?? fatal_bug("a nominal type is interned without the declarations")
+                h.update_u8(nominal.kind as u8)
+                h.update_fingerprint(paths.fingerprint(nominal.decl))
+                self.feed_values(&mut h, nominal.args)
+            },
+        }
+        h.finish()
+    }
+
+    // The stable hash of the value `key`.
+    fn hash_value(self: &Pool, decls: &Decls, key: &ValueKey) Fingerprint {
+        var h = Hasher.init()
+        h.update_u8(HASH_OF_VALUE)
+        match *key {
+            .Zst(ty) => self.feed_tagged(&mut h, .Zst, ty),
+            .Bool(on) => {
+                h.update_u8(ValueTag.Bool as u8)
+                h.update_bool(on)
+            },
+            .Int(int) => {
+                // One tag for both stored forms: the hash is of the value, not of its encoding.
+                self.feed_tagged(&mut h, .IntSmall, int.ty)
+                h.update_u64(int.bits.truncate(u64))
+                h.update_u64((int.bits >> 64).truncate(u64))
+            },
+            .Big(big) => {
+                h.update_u8(ValueTag.Big as u8)
+                h.update_bool(big.negative)
+                h.update_u64(big.limbs.len as u64)
+                for limb in big.limbs { h.update_u64(limb) }
+            },
+            .Float(float) => {
+                self.feed_tagged(&mut h, .Float, float.ty)
+                h.update_u64(float.bits)
+            },
+            .Bytes(bytes) => {
+                self.feed_tagged(&mut h, .Bytes, bytes.ty)
+                h.update_bytes(bytes.bytes)
+            },
+            .Aggregate(aggregate) => {
+                self.feed_tagged(&mut h, .Aggregate, aggregate.ty)
+                self.feed_values(&mut h, aggregate.elems)
+            },
+            .Case(case) => {
+                self.feed_tagged(&mut h, .Case, case.ty)
+                h.update_u32(case.index)
+                if case.payload is Some(payload) {
+                    self.feed_values(&mut h, &[payload])
+                } else {
+                    h.update_u64(0)
+                }
+            },
+            .Type(ty) => self.feed_tagged(&mut h, .Type, ty),
+            .Fn(function) => {
+                self.feed_tagged(&mut h, .Fn, function.ty)
+                match function.target {
+                    .Decl(decl) => {
+                        h.update_u8(TARGET_DECL)
+                        h.update_fingerprint(decls.fingerprint(decl))
+                    },
+                    .Instance(instance) => {
+                        h.update_u8(TARGET_INSTANCE)
+                        h.update_fingerprint(self.instances.get(instance).fingerprint)
+                    },
+                }
+            },
+            .Pointer(pointer) => {
+                self.feed_tagged(&mut h, .Pointer, pointer.ty)
+                match pointer.base {
+                    .Frozen(object) => {
+                        h.update_u8(BASE_FROZEN)
+                        self.feed_values(&mut h, &[object])
+                    },
+                    .Function(function) => {
+                        h.update_u8(BASE_FUNCTION)
+                        self.feed_values(&mut h, &[function])
+                    },
+                }
+                h.update_u32(pointer.offset)
+            },
+        }
+        h.finish()
+    }
+
+    // Feeds the stable hash of the type `id`.
+    fn feed_type(self: &Pool, h: &mut Hasher, id: TypeId) void {
+        h.update_fingerprint(self.types.get(id).fingerprint)
+    }
+
+    // Feeds a value's tag and the stable hash of its type.
+    fn feed_tagged(self: &Pool, h: &mut Hasher, tag: ValueTag, ty: TypeId) void {
+        h.update_u8(tag as u8)
+        self.feed_type(h, ty)
+    }
+
+    // Feeds the number of `ids` and the stable hash of each.
+    fn feed_values(self: &Pool, h: &mut Hasher, ids: []ValueId) void {
+        h.update_u64(ids.len as u64)
+        for id in ids { h.update_fingerprint(self.values.get(id).fingerprint) }
+    }
+}
+
+// The tag of the entry of `key`.
+fn type_tag(key: &TypeKey) TypeTag {
+    match *key {
+        .Bool => .Bool,
+        .Void => .Void,
+        .Never => .Never,
+        .Type => .Type,
+        .ComptimeInt => .ComptimeInt,
+        .ComptimeFloat => .ComptimeFloat,
+        .Int(_) => .Int,
+        .Float(_) => .Float,
+        .Code(_) => .Code,
+        .Ref(_) => .Ref,
+        .Ptr(_) => .Ptr,
+        .Slice(_) => .Slice,
+        .Array(_) => .Array,
+        .Tuple(_) => .Tuple,
+        .Option(_) => .Option,
+        .ErrorUnion(_) => .ErrorUnion,
+        .Fn(_) => .Fn,
+        .Vector(_) => .Vector,
+        .Range(_) => .Range,
+        .Dyn(_) => .Dyn,
+        .Nominal(_) => .Nominal,
+    }
+}
+
+// The entry of the type `key`; its run stays in the key's memory.
+fn encode_type(key: &TypeKey) Raw {
+    let tag = type_tag(key) as u8
+    match *key {
+        .Bool | .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat => Raw.plain(tag, 0, 0, 0),
+        .Int(kind) => Raw.plain(tag, kind as u8, 0, 0),
+        .Float(kind) => Raw.plain(tag, kind as u8, 0, 0),
+        .Code(kind) => Raw.plain(tag, kind as u8, 0, 0),
+        .Ref(reference) => Raw.plain(tag, flag(reference.exclusive), reference.to.raw(), 0),
+        .Ptr(pointer) => Raw.plain(tag, flag(pointer.mutable), pointer.to.raw(), 0),
+        .Slice(slice) => Raw.plain(tag, flag(slice.mutable), slice.of.raw(), 0),
+        .Array(array) => Raw.plain(tag, 0, array.of.raw(), array.len),
+        .Tuple(elems) => Raw.with_run(tag, 0, 0, bytes_of(TypeId, elems)),
+        .Option(of) => Raw.plain(tag, 0, of.raw(), 0),
+        .ErrorUnion(union) => Raw.plain(tag, 0, union.err.raw(), union.ok.raw() as u64),
+        .Fn(function) => Raw.with_run(
+            tag,
+            function.conv as u8,
+            function.result.raw(),
+            bytes_of(Param, function.params),
+        ),
+        .Vector(vector) => Raw.plain(tag, vector.lanes, vector.of.raw(), 0),
+        .Range(range) => Raw.plain(tag, 0, range.of.raw(), pair(range.lo.raw(), range.hi.raw())),
+        .Dyn(view) => Raw.plain(tag, view.mode as u8, view.iface.raw(), 0),
+        .Nominal(nominal) => Raw.with_run(
+            tag,
+            nominal.kind as u8,
+            nominal.decl.raw(),
+            bytes_of(ValueId, nominal.args),
+        ),
+    }
+}
+
+// A small field of an entry as the enum it was stored from.
+fn kind_of(comptime Kind: type, small: u8) Kind {
+    Kind.try_from(small) ?? fatal_bug("an entry of the intern pool holds an unknown kind")
+}
+
+// The key of a type entry: the inverse of `encode_type`.
+fn decode_type(entry: &Entry) TypeKey {
+    let a = entry.a
+    match kind_of(TypeTag, entry.tag) {
+        .Bool => .Bool,
+        .Void => .Void,
+        .Never => .Never,
+        .Type => .Type,
+        .ComptimeInt => .ComptimeInt,
+        .ComptimeFloat => .ComptimeFloat,
+        .Int => .Int(kind_of(IntKind, entry.small)),
+        .Float => .Float(kind_of(FloatKind, entry.small)),
+        .Code => .Code(kind_of(CodeKind, entry.small)),
+        .Ref => .Ref(.{ to: id_of(TypeId, a), exclusive: entry.small != 0 }),
+        .Ptr => .Ptr(.{ to: id_of(TypeId, a), mutable: entry.small != 0 }),
+        .Slice => .Slice(.{ of: id_of(TypeId, a), mutable: entry.small != 0 }),
+        .Array => .Array(.{ of: id_of(TypeId, a), len: entry.b }),
+        .Tuple => .Tuple(items_of(TypeId, block_bytes(entry.b))),
+        .Option => .Option(id_of(TypeId, a)),
+        .ErrorUnion => .ErrorUnion(.{ err: id_of(TypeId, a), ok: id_of(TypeId, low_of(entry.b)) }),
+        .Fn => .Fn(.{
+            params: items_of(Param, block_bytes(entry.b)),
+            result: id_of(TypeId, a),
+            conv: kind_of(CallConv, entry.small),
+        }),
+        .Vector => .Vector(.{ lanes: entry.small, of: id_of(TypeId, a) }),
+        .Range => .Range(.{
+            of: id_of(TypeId, a),
+            lo: id_of(ValueId, low_of(entry.b)),
+            hi: id_of(ValueId, high_of(entry.b)),
+        }),
+        .Dyn => .Dyn(.{ iface: id_of(TypeId, a), mode: kind_of(DynMode, entry.small) }),
+        .Nominal => .Nominal(.{
+            kind: kind_of(NominalKind, entry.small),
+            decl: id_of(DeclId, a),
+            args: items_of(ValueId, block_bytes(entry.b)),
+        }),
+    }
+}
+
+// The entry of the value `key`; its run stays in the key's memory, or in `wide` for an integer
+// outside the range of `i64`.
+fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
+    match *key {
+        .Zst(ty) => Raw.plain(ValueTag.Zst as u8, 0, ty.raw(), 0),
+        .Bool(on) => Raw.plain(ValueTag.Bool as u8, flag(on), 0, 0),
+        .Int(int) => {
+            if i64.try_from(int.bits.bit_cast(i128)) is Some(small) {
+                return Raw.plain(ValueTag.IntSmall as u8, 0, int.ty.raw(), small.bit_cast(u64))
+            }
+            *wide = [int.bits.truncate(u64), (int.bits >> 64).truncate(u64)]
+            Raw.with_run(ValueTag.IntWide as u8, 0, int.ty.raw(), bytes_of(u64, wide))
+        },
+        .Big(big) => Raw.with_run(ValueTag.Big as u8, flag(big.negative), 0, bytes_of(u64, big.limbs)),
+        .Float(float) => Raw.plain(ValueTag.Float as u8, 0, float.ty.raw(), float.bits),
+        .Bytes(bytes) => Raw.with_run(ValueTag.Bytes as u8, 0, bytes.ty.raw(), bytes.bytes),
+        .Aggregate(aggregate) => Raw.with_run(
+            ValueTag.Aggregate as u8,
+            0,
+            aggregate.ty.raw(),
+            bytes_of(ValueId, aggregate.elems),
+        ),
+        .Case(case) => {
+            // The payload's number plus one, so that 0 says there is none.
+            let payload = if case.payload is Some(id) { id.raw() +% 1 } else { 0 }
+            Raw.plain(ValueTag.Case as u8, 0, case.ty.raw(), pair(case.index, payload))
+        },
+        .Type(ty) => Raw.plain(ValueTag.Type as u8, 0, ty.raw(), 0),
+        .Fn(function) => match function.target {
+            .Decl(decl) => Raw.plain(ValueTag.Fn as u8, TARGET_DECL, function.ty.raw(), decl.raw() as u64),
+            .Instance(instance) => Raw.plain(
+                ValueTag.Fn as u8,
+                TARGET_INSTANCE,
+                function.ty.raw(),
+                instance.raw() as u64,
+            ),
+        },
+        .Pointer(pointer) => match pointer.base {
+            .Frozen(object) => Raw.plain(
+                ValueTag.Pointer as u8,
+                BASE_FROZEN,
+                pointer.ty.raw(),
+                pair(object.raw(), pointer.offset),
+            ),
+            .Function(function) => Raw.plain(
+                ValueTag.Pointer as u8,
+                BASE_FUNCTION,
+                pointer.ty.raw(),
+                pair(function.raw(), pointer.offset),
+            ),
+        },
+    }
+}
+
+// The key of a value entry: the inverse of `encode_value`.
+fn decode_value(entry: &Entry) ValueKey {
+    let ty = entry.a
+    match kind_of(ValueTag, entry.tag) {
+        .Zst => .Zst(id_of(TypeId, ty)),
+        .Bool => .Bool(entry.small != 0),
+        .IntSmall => .Int(.{
+            ty: id_of(TypeId, ty),
+            bits: (entry.b.bit_cast(i64) as i128).bit_cast(u128),
+        }),
+        .IntWide => {
+            let words = items_of(u64, block_bytes(entry.b))
+            let low = *(words.get(0) ?? fatal_bug("a wide integer of the intern pool lacks a word"))
+            let high = *(words.get(1) ?? fatal_bug("a wide integer of the intern pool lacks a word"))
+            .Int(.{ ty: id_of(TypeId, ty), bits: (high as u128) << 64 | (low as u128) })
+        },
+        .Big => .Big(.{ negative: entry.small != 0, limbs: items_of(u64, block_bytes(entry.b)) }),
+        .Float => .Float(.{ ty: id_of(TypeId, ty), bits: entry.b }),
+        .Bytes => .Bytes(.{ ty: id_of(TypeId, ty), bytes: block_bytes(entry.b) }),
+        .Aggregate => .Aggregate(.{
+            ty: id_of(TypeId, ty),
+            elems: items_of(ValueId, block_bytes(entry.b)),
+        }),
+        .Case => {
+            let payload = high_of(entry.b)
+            .Case(.{
+                ty: id_of(TypeId, ty),
+                index: low_of(entry.b),
+                payload: if payload == 0 { None } else { Some(id_of(ValueId, payload - 1)) },
+            })
+        },
+        .Type => .Type(id_of(TypeId, ty)),
+        .Fn => {
+            let target: FnRef = if entry.small == TARGET_DECL {
+                .Decl(id_of(DeclId, low_of(entry.b)))
+            } else {
+                .Instance(id_of(InstanceId, low_of(entry.b)))
+            }
+            .Fn(.{ ty: id_of(TypeId, ty), target })
+        },
+        .Pointer => {
+            let object = id_of(ValueId, low_of(entry.b))
+            let base: PointerBase = if entry.small == BASE_FROZEN {
+                .Frozen(object)
+            } else {
+                .Function(object)
+            }
+            .Pointer(.{ ty: id_of(TypeId, ty), base, offset: high_of(entry.b) })
+        },
+    }
+}
+
+// True when `bits` is a value of the integer type of `kind` in the form `IntValue` describes.
+fn int_fits(kind: IntKind, bits: u128) bool {
+    let value = bits.bit_cast(i128)
+    match kind {
+        .I8 => value >= -0x80 and value < 0x80,
+        .I16 => value >= -0x8000 and value < 0x8000,
+        .I32 => value >= -0x8000_0000 and value < 0x8000_0000,
+        .I64 | .Isize => i64.try_from(value) is Some(_),
+        .I128 | .U128 => true,
+        .U8 => bits <= 0xFF,
+        .U16 => bits <= 0xFFFF,
+        .U32 => bits <= 0xFFFF_FFFF,
+        .U64 | .Usize => bits <= 0xFFFF_FFFF_FFFF_FFFF,
+    }
+}
+
+const TOP_BIT: u64 = 0x8000_0000_0000_0000
+
+// True when a magnitude is outside the range of `i128` and has no zero limb at its end.
+fn big_is_canonical(negative: bool, limbs: []u64) bool {
+    let last = *(limbs.last() ?? return false)
+    if last == 0 or limbs.len < 2 { return false }
+    if limbs.len > 2 { return true }
+    // Two limbs: the magnitude must be above `i128.MAX`, and for a negative value above 2^127.
+    if last < TOP_BIT { return false }
+    if not negative { return true }
+    last > TOP_BIT or limbs[0] != 0
+}
