@@ -42,7 +42,7 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 
 - All functions `nounwind`; never emit `mustprogress`, landing pads, or personality functions.
 - Linear and free types lower identically; linearity is erased. No drop flags exist.
-- Structs: LLVM named struct types (reordered by alignment unless `@repr(c)`). Enums: `{ tag, [payload bytes] }` with niche optimization for `?&T`, `?&mut T` and `?*T` (null = None) and for `?D` of a `distinct(.niche)` type `D` (3), and for no other type: `?bool`, `?` of an enum, a struct, a slice, a `Box`, a function or another option stores its own tag.
+- Structs: LLVM named struct types (reordered by alignment unless `@repr(c)`). Enums: `{ tag, [payload bytes] }` with niche optimization for `?&T`, `?&mut T`, `?*T` and `?extern "c" fn(..)` (null = None) and for `?D` of a `distinct(.niche)` type `D` (3), and for no other type: `?bool`, `?` of an enum, a struct, a slice, a `Box`, a Charmi `fn` value or another option stores its own tag (10.4).
 - Slices: `{ ptr, i64 }`. References: plain pointers.
 - Emit `add nsw/nuw` only when range analysis proved it; otherwise plain `add`. Same for `inbounds` GEPs and `exact` divisions. Attach `!range` metadata to loads of `Range` types and `llvm.assume` for proven facts.
 - Signed division/remainder emitted only after the `MIN / -1` obligation is discharged (5.2).
@@ -84,7 +84,7 @@ charmi/
 
 ### 8.5 Diagnostics
 
-Errors have a code, a primary span, optional secondary spans with labels, and a help line. Format like `rustc`: file:line:col, source excerpt with carets (a tab in the excerpt is shown as 4 columns, so carets line up). Linearity errors name the value, where it was created, and the path on which it escapes. The test harness matches on error code and line. A compile reports at most 50 errors, whatever stage finds them, and ends with `error: aborting due to N previous errors`. Source nested more than 256 levels deep (parentheses, blocks, ...) is `I0102` at the token that starts level 257; `CHARMI_MAX_NESTING` raises the limit.
+Errors have a code, a primary span, optional secondary spans with labels, and a help line. Format like `rustc`: file:line:col, source excerpt with carets (a tab in the excerpt is shown as 4 columns, so carets line up). The column after `file:line:` is 1-based and counts code points (a tab, a wide or a combining character is one each); the carets are placed by display width: a tab is 4 cells, East Asian wide and emoji characters 2, combining marks 0, anything else 1. Linearity errors name the value, where it was created, and the path on which it escapes. The test harness matches on error code and line. A compile reports at most 50 errors, whatever stage finds them, and ends with `error: aborting due to N previous errors`. Source nested more than 256 levels deep (parentheses, blocks, ...) is `I0102` at the token that starts level 257; `CHARMI_MAX_NESTING` raises the limit.
 
 A code is a letter naming the checker that reports it and four digits, and has a kebab-case name: `charmi explain CODE` or `charmi explain NAME` (`charmi explain type-mismatch` is `T0001`) prints the code, its name, its severity and category, and its long explanation.
 

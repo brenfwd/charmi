@@ -1,0 +1,538 @@
+// targets.target: what the compiler knows about a target.
+//
+// Exports, each imported by name (`import targets.target.Target`): `Target`, `Env`, `Endian`,
+// `FeatureQuery`, `ObjectFormat`, `CAbi`, `RelocModel`, `TlsModel`.
+//
+// A `Target` is a small value: a platform (architecture and operating system, only combinations
+// the compiler builds for), a CPU name and the CPU's features.  Everything `std.target` shows a
+// program, the type layer's layouts and the back ends' conventions is computed from it here, by
+// `match` over the platform, so adding a target is one `Platform` variant and one arm per fact.
+// There is no I/O: the host is detected by the driver and passed in.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import std.testing
+import targets.arch.Arch
+import targets.arch.Os
+import targets.arch.Platform
+import targets.cpu.Cpu
+import targets.features.Feature
+import targets.features.Features
+import targets.prim
+import targets.prim.Prim
+import targets.prim.SizeAlign
+import targets.triple
+
+/// The C library a target links.
+pub const Env = enum {
+    /// LLVM-libc, linked statically (every Linux target and WASI).
+    LlvmLibc,
+    /// libSystem, the only library a macOS executable links.
+    LibSystem,
+}
+
+/// Byte order.
+pub const Endian = enum { Little, Big }
+
+/// The object file format of a target.
+pub const ObjectFormat = enum { Elf, MachO, Wasm }
+
+/// The C calling convention (and aggregate passing) of a target.
+pub const CAbi = enum {
+    /// System V AMD64.
+    SysV64,
+    /// Arm's AAPCS64 (Linux).
+    Aapcs64,
+    /// Apple's arm64 variant of AAPCS64.
+    AppleArm64,
+    /// The WebAssembly tool conventions' basic C ABI.
+    WasmC,
+}
+
+/// How code and data find their addresses.
+pub const RelocModel = enum {
+    /// Fixed addresses (WebAssembly; a Linux `--no-pie` link).
+    Absolute,
+    /// Position-independent, loaded by the system's loader (macOS).
+    Pie,
+    /// Position-independent with no loader: the start-up code applies the relative relocations
+    /// (the default of every Linux build).
+    StaticPie,
+}
+
+/// How a `thread_local` is addressed.
+pub const TlsModel = enum {
+    /// The executable's own thread-local segment at a fixed offset from the thread pointer.
+    LocalExec,
+    /// Mach-O thread-local variable descriptors, resolved through `__tlv_bootstrap`.
+    MachOTlv,
+    /// Plain globals: the target has one thread.
+    Global,
+}
+
+/// The answer of `Target.query_feature`.
+pub const FeatureQuery = enum { Enabled, Disabled, OtherArch, Unknown }
+
+/// A build target.  48 bytes.
+@sealed
+pub const Target = struct {
+    /// The architecture and operating system together.
+    pub platform: Platform,
+    /// The architecture.
+    pub arch: Arch,
+    /// The operating system.
+    pub os: Os,
+    /// The CPU the code is generated for.
+    pub cpu: Cpu,
+    /// The CPU features the code may use, closed under implication.
+    pub features: Features,
+
+    /// The platform with the generic CPU and its baseline features.
+    pub fn init(platform: Platform) Target {
+        let cpu = Cpu.generic()
+        let arch = platform.arch()
+        Target {
+            platform,
+            arch,
+            os: platform.os(),
+            cpu,
+            features: cpu.features(arch) ?? Features.empty(),
+        }
+    }
+
+    /// The target of an architecture and system, `None` when no target is that pair.
+    pub fn from_parts(arch: Arch, os: Os) ?Target {
+        let platform = Platform.init(arch, os)?
+        Some(Target.init(platform))
+    }
+
+    /// The target `text` names: a canonical triple, an alias, or another spelling of one
+    /// (section 8.3).  `None` for everything else; `triple.classify` says why.
+    pub fn parse(text: []u8) ?Target {
+        match triple.classify(text) {
+            .Supported(platform) => Some(Target.init(platform)),
+            .ForeignLibc | .Unsupported | .Unknown => None,
+        }
+    }
+
+    /// The same target with another CPU and the features the driver resolved for it.
+    pub fn with_cpu(self: &Target, cpu: Cpu, features: Features) Target {
+        Target { platform: self.platform, arch: self.arch, os: self.os, cpu, features }
+    }
+
+    /// The same target for a CPU of the known table, `None` for a name outside it.
+    pub fn for_cpu(self: &Target, cpu: Cpu) ?Target {
+        let features = cpu.features(self.arch)?
+        Some(self.with_cpu(cpu, features))
+    }
+
+    /// The canonical triple: `x86_64-unknown-linux-llvm`, `aarch64-unknown-linux-llvm`,
+    /// `aarch64-apple-darwin`, `wasm32-wasi`.
+    pub fn triple(self: &Target) []u8 { triple.canonical(self.platform) }
+
+    /// The short alias: `x86_64-linux`, `aarch64-linux`, `aarch64-macos`, `wasm32-wasi`.
+    pub fn alias(self: &Target) []u8 { triple.alias(self.platform) }
+
+    /// The C library environment.
+    pub fn env(self: &Target) Env {
+        match self.platform {
+            .X86_64Linux | .Aarch64Linux | .Wasm32Wasi => .LlvmLibc,
+            .Aarch64Macos => .LibSystem,
+        }
+    }
+
+    /// What `std.target.has_feature(name)` answers on this target (spec 3.6): a feature of this
+    /// architecture is `Enabled` or `Disabled`, one only another architecture has is `OtherArch`
+    /// (the program sees `false`), and a name no architecture has is `Unknown` (a compile error).
+    pub fn query_feature(self: &Target, name: []u8) FeatureQuery {
+        if Feature.from_name(self.arch, name) is Some(f) {
+            return if self.features.has(f) { .Enabled } else { .Disabled }
+        }
+        if Feature.is_known_name(name) { .OtherArch } else { .Unknown }
+    }
+
+    /// Feeds everything that distinguishes this target into a fingerprint: the platform, the CPU
+    /// name and the feature set.
+    pub fn hash_into(self: &Target, hasher: &mut Hasher) {
+        hasher.update_u8(self.platform as u8)
+        hasher.update_bytes(self.cpu.name())
+        hasher.update_u64(self.features.raw())
+    }
+
+    // ---- facts of the platform ----
+
+    /// The size of a pointer in bytes: 4 on wasm32, 8 elsewhere.
+    pub fn pointer_bytes(self: &Target) u32 {
+        match self.arch {
+            .X86_64 | .Aarch64 => 8,
+            .Wasm32 => 4,
+        }
+    }
+
+    /// The size of `usize` and `isize` in bytes: 8 on every target, as the language defines it.
+    pub fn usize_bytes(self: &Target) u32 { prim.layout(.Usize, self.pointer_bytes()).size }
+
+    /// The byte order: little on every supported target.
+    pub fn endian(self: &Target) Endian {
+        match self.arch {
+            .X86_64 | .Aarch64 | .Wasm32 => .Little,
+        }
+    }
+
+    /// Size and alignment of a primitive type.
+    pub fn prim_layout(self: &Target, p: Prim) SizeAlign { prim.layout(p, self.pointer_bytes()) }
+
+    /// Size and alignment of `Vector(lanes, lane)` (a mask for a `Bool` lane); `None` for a shape
+    /// the language rejects.  The same on every target.
+    pub fn vector_layout(self: &Target, lane: Prim, lanes: u32) ?SizeAlign {
+        prim.vector_layout(lane, lanes)
+    }
+
+    /// The largest alignment any type has: 64, a 512-bit vector.
+    pub fn max_align(self: &Target) u32 { MAX_VECTOR_ALIGN }
+
+    /// The alignment `malloc` guarantees (C's `max_align_t`): 16 on every supported target.
+    pub fn malloc_align(self: &Target) u32 {
+        match self.arch {
+            .X86_64 | .Aarch64 | .Wasm32 => 16,
+        }
+    }
+
+    /// The alignment of the stack pointer at a call, in bytes: 16 on every supported target
+    /// (System V AMD64 3.2.2, AAPCS64 6.4.5.1, Apple arm64, the WebAssembly C ABI's shadow stack).
+    pub fn stack_align(self: &Target) u32 {
+        match self.arch {
+            .X86_64 | .Aarch64 | .Wasm32 => 16,
+        }
+    }
+
+    /// Bytes below the stack pointer that a leaf function may use without adjusting it: 128 on
+    /// x86-64 (System V AMD64 3.2.2), none elsewhere (AAPCS64 reserves nothing below `sp`;
+    /// WebAssembly has no addressable stack pointer to protect).
+    pub fn red_zone(self: &Target) u32 {
+        match self.platform {
+            .X86_64Linux => 128,
+            .Aarch64Linux | .Aarch64Macos | .Wasm32Wasi => 0,
+        }
+    }
+
+    /// The page size a guard region is a multiple of, whatever page size the machine has: 4 KiB on
+    /// x86-64, 64 KiB on AArch64 Linux (kernels use 4, 16 or 64 KiB), 16 KiB on Apple silicon and
+    /// 64 KiB on WebAssembly (its page).
+    pub fn page_size(self: &Target) u32 {
+        match self.platform {
+            .X86_64Linux => 4096,
+            .Aarch64Linux | .Wasm32Wasi => 65536,
+            .Aarch64Macos => 16384,
+        }
+    }
+
+    /// Whether `std.thread` and `std.fiber`'s multi-threaded scheduler exist: not on WASI
+    /// preview 1.
+    pub fn has_threads(self: &Target) bool { self.has_operating_system() }
+
+    /// Whether processes can be spawned and signalled.
+    pub fn has_processes(self: &Target) bool { self.has_operating_system() }
+
+    /// Whether sockets exist.
+    pub fn has_sockets(self: &Target) bool { self.has_operating_system() }
+
+    // Linux and macOS have threads, processes and sockets; WASI preview 1 has none of them.
+    fn has_operating_system(self: &Target) bool {
+        match self.os {
+            .Linux | .Macos => true,
+            .Wasi => false,
+        }
+    }
+
+    /// The object file format.
+    pub fn object_format(self: &Target) ObjectFormat {
+        match self.os {
+            .Linux => .Elf,
+            .Macos => .MachO,
+            .Wasi => .Wasm,
+        }
+    }
+
+    /// The C ABI.
+    pub fn c_abi(self: &Target) CAbi {
+        match self.platform {
+            .X86_64Linux => .SysV64,
+            .Aarch64Linux => .Aapcs64,
+            .Aarch64Macos => .AppleArm64,
+            .Wasm32Wasi => .WasmC,
+        }
+    }
+
+    /// The default relocation model; a `--no-pie` Linux link is `Absolute`.
+    pub fn reloc_model(self: &Target) RelocModel {
+        match self.os {
+            .Linux => .StaticPie,
+            .Macos => .Pie,
+            .Wasi => .Absolute,
+        }
+    }
+
+    /// The thread-local model.
+    pub fn tls_model(self: &Target) TlsModel {
+        match self.os {
+            .Linux => .LocalExec,
+            .Macos => .MachOTlv,
+            .Wasi => .Global,
+        }
+    }
+
+    /// Whether the native back end (CIR to LIR to machine code) can produce code for the target.
+    /// WebAssembly goes through LLVM only.
+    pub fn supports_native(self: &Target) bool {
+        match self.arch {
+            .X86_64 | .Aarch64 => true,
+            .Wasm32 => false,
+        }
+    }
+
+    /// Whether the LLVM back end can produce code for the target: every target.
+    pub fn supports_llvm(self: &Target) bool {
+        match self.arch {
+            .X86_64 | .Aarch64 | .Wasm32 => true,
+        }
+    }
+}
+
+const MAX_VECTOR_ALIGN: u32 = 64
+
+// One row per platform, the document each fact comes from beside it.
+const Row = struct {
+    platform: Platform,
+    pointer: u32,
+    red_zone: u32,
+    page: u32,
+    abi: CAbi,
+    format: ObjectFormat,
+    reloc: RelocModel,
+    tls: TlsModel,
+    env: Env,
+    threads: bool,
+    doc: []u8,
+}
+
+const ROWS: [4]Row = [
+    Row {
+        platform: .X86_64Linux,
+        pointer: 8,
+        red_zone: 128,
+        page: 4096,
+        abi: .SysV64,
+        format: .Elf,
+        reloc: .StaticPie,
+        tls: .LocalExec,
+        env: .LlvmLibc,
+        threads: true,
+        // System V AMD64 ABI 1.0: 3.1.2 (data types), 3.2.2 (stack frame, red zone); spec 8.3 (static-PIE)
+        doc: "sysv-amd64 3.1.2 3.2.2",
+    },
+    Row {
+        platform: .Aarch64Linux,
+        pointer: 8,
+        red_zone: 0,
+        page: 65536,
+        abi: .Aapcs64,
+        format: .Elf,
+        reloc: .StaticPie,
+        tls: .LocalExec,
+        env: .LlvmLibc,
+        threads: true,
+        // Arm IHI 0055 (AAPCS64): 5.1 (fundamental data types), 6.2.2 (the stack); spec 8.3
+        doc: "aapcs64 5.1 6.2.2",
+    },
+    Row {
+        platform: .Aarch64Macos,
+        pointer: 8,
+        red_zone: 0,
+        page: 16384,
+        abi: .AppleArm64,
+        format: .MachO,
+        reloc: .Pie,
+        tls: .MachOTlv,
+        env: .LibSystem,
+        threads: true,
+        // Apple, "Writing ARM64 code for Apple platforms": data types and the stack
+        doc: "apple-arm64",
+    },
+    Row {
+        platform: .Wasm32Wasi,
+        pointer: 4,
+        red_zone: 0,
+        page: 65536,
+        abi: .WasmC,
+        format: .Wasm,
+        reloc: .Absolute,
+        tls: .Global,
+        env: .LlvmLibc,
+        threads: false,
+        // WebAssembly tool conventions, BasicCABI.md "Data Representation"; spec 8.3 (WebAssembly)
+        doc: "wasm-basic-c-abi",
+    },
+]
+
+fn check_row(row: Row) testing.TestError!void {
+    let t = Target.init(row.platform)
+    testing.expect_eq(u32, row.pointer, t.pointer_bytes())?
+    testing.expect_eq(u32, row.red_zone, t.red_zone())?
+    testing.expect_eq(u32, row.page, t.page_size())?
+    testing.expect(t.c_abi() == row.abi and t.object_format() == row.format)?
+    testing.expect(
+        t.reloc_model() == row.reloc and t.tls_model() == row.tls and t.env() == row.env,
+    )?
+    testing.expect(t.has_threads() == row.threads and t.has_processes() == row.threads)?
+    testing.expect(t.has_sockets() == row.threads and t.endian() == .Little)?
+    testing.expect_eq(u32, 8, t.usize_bytes())?
+    testing.expect_eq(u32, 16, t.stack_align())?
+    testing.expect_eq(u32, 16, t.malloc_align())?
+    testing.expect_eq(u32, 64, t.max_align())?
+}
+
+fn expect_layout(t: &Target, p: Prim, size: u32) testing.TestError!void {
+    let got = t.prim_layout(p)
+    testing.expect_eq(u32, size, got.size)?
+    testing.expect_eq(u32, size, got.align)?
+}
+
+test "the facts of each platform match the platform documents" {
+    for row in ROWS { check_row(row)? }
+}
+
+test "every primitive has its natural alignment, only the pointer differs" {
+    for row in ROWS {
+        let t = Target.init(row.platform)
+        let sizes = [
+            (Prim.Bool, 1u32),
+            (.I8, 1),
+            (.I16, 2),
+            (.I32, 4),
+            (.I64, 8),
+            (.I128, 16),
+            (.Usize, 8),
+            (.F32, 4),
+            (.F64, 8),
+        ]
+        for (p, size) in sizes { expect_layout(&t, p, size)? }
+        expect_layout(&t, .Ptr, row.pointer)?
+    }
+}
+
+fn expect_vector(t: &Target, lane: Prim, lanes: u32, size: u32) testing.TestError!void {
+    let got = t.vector_layout(lane, lanes)
+        ?? return Err(testing.fail("a vector shape was rejected"))
+    testing.expect_eq(u32, size, got.size)?
+    testing.expect_eq(u32, size, got.align)?
+}
+
+test "vectors have one layout everywhere: lanes times the lane size, a mask bit-packed" {
+    for row in ROWS {
+        let t = Target.init(row.platform)
+        expect_vector(&t, .F32, 4, 16)?
+        expect_vector(&t, .I32, 16, 64)?
+        expect_vector(&t, .I8, 2, 2)?
+        expect_vector(&t, .I8, 64, 64)?
+        expect_vector(&t, .Usize, 8, 64)?
+        expect_vector(&t, .Bool, 2, 1)?
+        expect_vector(&t, .Bool, 8, 1)?
+        expect_vector(&t, .Bool, 16, 2)?
+        expect_vector(&t, .Bool, 64, 8)?
+    }
+}
+
+test "a vector shape the language rejects has no layout" {
+    let t = Target.init(.X86_64Linux)
+    testing.expect(t.vector_layout(.I128, 4) is None and t.vector_layout(.Ptr, 4) is None)?
+    testing.expect(t.vector_layout(.I32, 1) is None and t.vector_layout(.I32, 3) is None)?
+    testing.expect(t.vector_layout(.I32, 128) is None and t.vector_layout(.I32, 32) is None)?
+    testing.expect(t.vector_layout(.F64, 16) is None and t.vector_layout(.Bool, 128) is None)?
+}
+
+test "aliases and triples give the platform's target, and `triple()` round-trips" {
+    let pairs = [
+        ("x86_64-linux", "x86_64-unknown-linux-llvm"),
+        ("aarch64-linux", "aarch64-unknown-linux-llvm"),
+        ("aarch64-macos", "aarch64-apple-darwin"),
+        ("wasm32-wasi", "wasm32-wasi"),
+        ("wasm32-wasip1", "wasm32-wasi"),
+        ("wasm32-unknown-wasi", "wasm32-wasi"),
+    ]
+    for (spelled, canonical) in pairs {
+        let t = Target.parse(spelled) ?? return Err(testing.fail("an alias did not parse"))
+        testing.expect_eq([]u8, canonical, t.triple())?
+        let back = Target.parse(t.triple()) ?? return Err(testing.fail("a triple did not parse"))
+        testing.expect(back.platform == t.platform)?
+    }
+    testing.expect(
+        Target.parse("x86_64-unknown-linux-gnu") is None and Target.parse("riscv64-linux") is None,
+    )?
+}
+
+test "only the pairs that are targets exist" {
+    testing.expect(Target.from_parts(.X86_64, .Linux) is Some(_))?
+    testing.expect(Target.from_parts(.Aarch64, .Macos) is Some(_))?
+    testing.expect(
+        Target.from_parts(.X86_64, .Macos) is None and Target.from_parts(.Wasm32, .Linux) is None,
+    )?
+    for p in Platform.ALL {
+        let t = Target.init(p)
+        testing.expect(t.arch == p.arch() and t.os == p.os())?
+    }
+}
+
+test "the generic CPU has the baseline of its architecture" (alloc: Allocator) {
+    let x86 = Target.init(.X86_64Linux)
+    testing.expect(x86.features.has(.Sse2) and not x86.features.has(.Avx) and x86.cpu.is_generic())?
+    let arm = Target.init(.Aarch64Linux)
+    testing.expect(arm.features.has(.Neon) and not arm.features.has(.Crc))?
+    let wasm = Target.init(.Wasm32Wasi)
+    testing.expect(not wasm.features.has(.Simd128))?
+    let v3 = x86.for_cpu(Cpu.init("x86-64-v3") ?? return Ok())
+        ?? return Err(testing.fail("a known CPU has no table"))
+    testing.expect(v3.features.has(.Avx2) and v3.features.has(.Ssse3))?
+    testing.expect(x86.for_cpu(Cpu.init("meteorlake") ?? return Ok()) is None)?
+}
+
+test "native and LLVM back ends per target" {
+    for p in Platform.ALL {
+        let t = Target.init(p)
+        testing.expect(t.supports_llvm())?
+        testing.expect(t.supports_native() == (t.arch != .Wasm32))?
+    }
+}
+
+fn key_of(t: &Target) Fingerprint {
+    var hasher = Hasher.init()
+    t.hash_into(&mut hasher)
+    hasher.finish()
+}
+
+test "std.target.has_feature follows the target, its architecture and the unknown names" {
+    let t = Target.init(.X86_64Linux)
+    testing.expect(t.query_feature("sse2") == .Enabled and t.query_feature("avx2") == .Disabled)?
+    testing.expect(t.query_feature("neon") == .OtherArch and t.query_feature("crc") == .OtherArch)?
+    testing.expect(
+        t.query_feature("crc32") == .Disabled and t.query_feature("nonsense") == .Unknown,
+    )?
+    let arm = Target.init(.Aarch64Macos)
+    testing.expect(
+        arm.query_feature("neon") == .Enabled and arm.query_feature("sse4.2") == .OtherArch,
+    )?
+}
+
+test "a target is 48 bytes" {
+    testing.expect_eq(usize, 48, Target.size)?
+}
+
+test "a fingerprint tells targets, CPUs and features apart and is repeatable" {
+    let a = Target.init(.X86_64Linux)
+    let b = Target.init(.Aarch64Linux)
+    let v3 = a.for_cpu(Cpu.init("x86-64-v3") ?? return Ok()) ?? return Ok()
+    let narrowed = a.with_cpu(a.cpu, a.features.with(.Avx))
+    testing.expect(key_of(&a).eql(&key_of(&Target.init(.X86_64Linux))))?
+    testing.expect(not key_of(&a).eql(&key_of(&b)) and not key_of(&a).eql(&key_of(&v3)))?
+    testing.expect(not key_of(&a).eql(&key_of(&narrowed)))?
+}

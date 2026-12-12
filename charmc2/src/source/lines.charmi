@@ -1,0 +1,211 @@
+// source.lines: line tables and the column units.
+//
+// Exports, each imported by name (`import source.lines.LineTable`): `LineTable`, `ColUnit`,
+// `LineCol`.
+//
+// A line ends at `\n`; a `\r` right before it belongs to the terminator, not to the line.  A file
+// with `n` newlines has `n + 1` lines (so a file that ends in a newline ends in an empty line, and
+// an empty file has one empty line).  Positions are computed from bytes only: a byte that is not
+// part of a valid UTF-8 sequence is one column in every unit, and never an error here.
+//
+// Lines and columns in the public surface are 1-based, as users read them; the functions of this
+// module that take a 0-based index say so.
+
+import base.stop.Stop
+import std.testing
+
+/// The unit a column is counted in.  The three differ only on a line that has bytes of 0x80 or
+/// more; a tab is one column in every unit (the renderer expands it for display).
+pub const ColUnit = enum {
+    /// bytes from the start of the line
+    Bytes,
+    /// code points: the column the human rendering prints after `file:line:`
+    Chars,
+    /// UTF-16 code units: the column of the language server protocol
+    Utf16,
+}
+
+/// A position as users see it.  8 bytes.
+pub const LineCol = struct {
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based column, in the unit that was asked for.
+    pub col: u32,
+}
+
+// What an invalid byte decodes to, and the first code point that takes two UTF-16 units.
+const INVALID: u32 = 0xFFFF_FFFF
+const FIRST_ASTRAL: u32 = 0x10000
+const LAST_CODE_POINT: u32 = 0x10FFFF
+const FIRST_SURROGATE: u32 = 0xD800
+const LAST_SURROGATE: u32 = 0xDFFF
+
+/// The offsets at which the lines of one file start.  Built once, when the file is added.
+pub const LineTable = linear struct {
+    starts: List(u32),
+
+    /// The table of `bytes`, which must be shorter than 4 GiB.
+    pub fn build(alloc: Allocator, bytes: []u8) Stop!LineTable {
+        var starts = List(u32).init(alloc)
+        errdefer starts.deinit()
+        starts.push(0)?
+        for i in 0..bytes.len {
+            if bytes[i] == b'\n' { starts.push(u32.try_from(i + 1) ?? return Err(.OutOfMemory))? }
+        }
+        Ok(LineTable { starts })
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: LineTable) void {
+        let LineTable { starts } = self
+        starts.deinit()
+    }
+
+    /// The number of lines, at least 1.
+    pub fn line_count(self: &LineTable) u32 { u32.try_from(self.starts.len()) ?? u32.MAX }
+
+    /// The 0-based line holding `offset`; an offset past the end is on the last line.
+    pub fn line_of(self: &LineTable, offset: u32) usize {
+        match self.starts.binary_search(&offset) {
+            .Found(i) => i,
+            .Insert(i) => if i > 0 { i - 1 } else { 0 },
+        }
+    }
+
+    /// The byte range `[lo, hi)` of 0-based line `line` in `bytes`, terminator excluded; `None`
+    /// for a line past the last.
+    pub fn range(self: &LineTable, bytes: []u8, line: usize) ?(u32, u32) {
+        let lo = *self.starts.get(line)?
+        var hi = match self.starts.get(line + 1) {
+            Some(next) => *next - 1,
+            None => u32.try_from(bytes.len) ?? u32.MAX,
+        }
+        if hi > lo and *(bytes.get(hi as usize - 1) ?? &0) == b'\r' { hi -= 1 }
+        Some((lo, hi))
+    }
+}
+
+// The code point at `at` and the number of bytes it takes; `INVALID` and 1 for a byte that does not
+// start a well-formed sequence (overlong forms, surrogates and values past U+10FFFF included).
+fn decode(text: []u8, at: usize) (u32, usize) {
+    let lead = *(text.get(at) ?? &0) as u32
+    if lead < 0x80 { return (lead, 1) }
+    var follow: usize = 0
+    var least: u32 = 0
+    var cp: u32 = 0
+    if lead >= 0xC2 and lead <= 0xDF {
+        follow = 1
+        least = 0x80
+        cp = lead & 0x1F
+    } else if lead >= 0xE0 and lead <= 0xEF {
+        follow = 2
+        least = 0x800
+        cp = lead & 0x0F
+    } else if lead >= 0xF0 and lead <= 0xF4 {
+        follow = 3
+        least = FIRST_ASTRAL
+        cp = lead & 0x07
+    } else {
+        return (INVALID, 1)
+    }
+    for k in 1..=follow {
+        let next = *(text.get(at + k) ?? return (INVALID, 1)) as u32
+        if next & 0xC0 != 0x80 { return (INVALID, 1) }
+        cp = (cp << 6) | (next & 0x3F)
+    }
+    let bad = cp < least or cp > LAST_CODE_POINT or (cp >= FIRST_SURROGATE and cp <= LAST_SURROGATE)
+    if bad { (INVALID, 1) } else { (cp, follow + 1) }
+}
+
+// How many columns of `unit` the sequence `cp` of `len` bytes takes.
+fn width(unit: ColUnit, cp: u32, len: usize) u32 {
+    match unit {
+        .Bytes => len.truncate(u32),
+        .Chars => 1,
+        .Utf16 => if cp != INVALID and cp >= FIRST_ASTRAL { 2 } else { 1 },
+    }
+}
+
+/// The 0-based column, in `unit`, of byte `byte_col` of `text` (a line without its terminator).
+/// A `byte_col` inside a sequence counts the sequence; one past the end is the line's length.
+pub fn column_of(text: []u8, byte_col: usize, unit: ColUnit) u32 {
+    var at: usize = 0
+    var col: u32 = 0
+    while at < byte_col and at < text.len {
+        let (cp, len) = decode(text, at)
+        col += width(unit, cp, len)
+        at += len
+    }
+    col
+}
+
+/// The byte offset in `text` of 0-based column `col` of `unit`; `None` when the column is past the
+/// end of the line or falls inside a sequence (the second unit of a UTF-16 pair).
+pub fn byte_of(text: []u8, col: u32, unit: ColUnit) ?usize {
+    var at: usize = 0
+    var seen: u32 = 0
+    while seen < col {
+        if at >= text.len { return None }
+        let (cp, len) = decode(text, at)
+        seen += width(unit, cp, len)
+        at += len
+    }
+    if seen == col { Some(at) } else { None }
+}
+
+fn table(alloc: Allocator, text: []u8) Stop!LineTable { LineTable.build(alloc, text) }
+
+test "an empty file has one empty line; a final newline starts another" (alloc: Allocator) {
+    let empty = table(alloc, "")?
+    defer empty.deinit()
+    testing.expect_eq(u32, 1, empty.line_count())?
+    testing.expect(empty.range("", 0) == Some((0, 0)))?
+    let two = table(alloc, "a\n")?
+    defer two.deinit()
+    testing.expect_eq(u32, 2, two.line_count())?
+    testing.expect(two.range("a\n", 1) == Some((2, 2)))?
+    testing.expect(two.range("a\n", 2) is None)?
+}
+
+test "a file without a final newline, and CRLF" (alloc: Allocator) {
+    let text = "ab\r\ncd\r\nef"
+    let t = table(alloc, text)?
+    defer t.deinit()
+    testing.expect_eq(u32, 3, t.line_count())?
+    testing.expect(t.range(text, 0) == Some((0, 2)))?
+    testing.expect(t.range(text, 1) == Some((4, 6)))?
+    testing.expect(t.range(text, 2) == Some((8, 10)))?
+    testing.expect_eq(usize, 0, t.line_of(3))?
+    testing.expect_eq(usize, 1, t.line_of(4))?
+    testing.expect_eq(usize, 2, t.line_of(10))?
+    testing.expect_eq(usize, 2, t.line_of(99))?
+}
+
+test "a tab is one column in every unit" {
+    let text = "\ta\tb"
+    testing.expect_eq(u32, 3, column_of(text, 3, .Chars))?
+    testing.expect_eq(u32, 3, column_of(text, 3, .Bytes))?
+    testing.expect_eq(u32, 3, column_of(text, 3, .Utf16))?
+}
+
+test "multi-byte characters count per unit" {
+    // e-acute (2 bytes), CJK (3), emoji (4 bytes, 2 UTF-16 units), then `x`.
+    let text = x"c3 a9 e4 b8 96 f0 9f 98 80 78"
+    testing.expect_eq(u32, 3, column_of(text, 9, .Chars))?
+    testing.expect_eq(u32, 4, column_of(text, 9, .Utf16))?
+    testing.expect_eq(u32, 9, column_of(text, 9, .Bytes))?
+    testing.expect_eq(u32, 2, column_of(text, 5, .Chars))?
+    testing.expect(byte_of(text, 3, .Chars) == Some(9))?
+    testing.expect(byte_of(text, 2, .Utf16) == Some(5))?
+    testing.expect(byte_of(text, 3, .Utf16) is None)?
+    testing.expect(byte_of(text, 4, .Utf16) == Some(9))?
+    testing.expect(byte_of(text, 5, .Utf16) == Some(10))?
+    testing.expect(byte_of(text, 6, .Utf16) is None)?
+}
+
+test "an invalid byte is one column" {
+    // A lone continuation byte, a truncated sequence, an overlong form and a surrogate.
+    let text = x"80 e4 b8 c0 80 ed a0 80"
+    testing.expect_eq(u32, 8, column_of(text, 8, .Chars))?
+    testing.expect_eq(u32, 8, column_of(text, 8, .Utf16))?
+}

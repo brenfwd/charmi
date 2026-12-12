@@ -68,7 +68,7 @@ extern "c" {
 
 The standard library is the source root of package `std`; [the module map](../std/04-modules.md) lists every module.
 A module is imported as `import std.NAME` (`import std.fs.path`).  **The prelude** needs no import: `List`, `Map`,
-`Set`, `String`, `Str`, `fmt`, `Allocator`, `AllocError`, `IoError` and `Env` are in scope in every module, and
+`Set`, `String`, `Str`, `fmt` (`std.str.fmt`), `Allocator`, `AllocError`, `IoError` and `Env` are in scope in every module, and
 `testing` in a file that has a `test` block (`expect` and `fuzz` still need `import std.testing`).  A declaration of
 the module, an `import` or an `import a.b.*` that brings the same name hides a prelude name, with no warning.  `Some`,
 `None`, `Ok` and `Err` are the variants of the built-in `?T` and `E!T`, in scope everywhere (a module item of that
