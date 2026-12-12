@@ -1,28 +1,19 @@
-// An epoll echo server (spec 7.4, 7.5's `std.net` and `std.event`): one
-// thread, one `Poller`.  The listener (non-blocking, on
-// 127.0.0.1 with a port the OS picks) and every accepted connection are
-// registered with a token; `poll` says which are ready, level-triggered,
-// and each ready connection is read until `WouldBlock` and echoed.  The
-// connections live in a `Slab(Conn)` whose key is the token, so a
-// connection is found in O(1) and removed when its peer closes.  The
-// clients are on the same thread: each connects, writes a line and,
-// after a turn of the loop, reads its echo.  Every handle is linear --
-// the compiler makes every path close it -- so the code uses `?`
-// throughout.
-// Run it with `charmi run examples/35_event_echo.charmi`.
+// An epoll echo server on one thread: a non-blocking listener on 127.0.0.1
+// (port 0: the OS picks) and every accepted connection are registered with a
+// `Poller` under a token; `poll` says which are ready, and each ready
+// connection is read until `WouldBlock` and echoed.  Connections live in a
+// `Slab(Conn)` keyed by the token.  Every handle is linear, so the compiler
+// makes every path close it.  Run it with `charmi run examples/35_event_echo.charmi`.
 
-import std.collections.List
 import std.collections.Slab
 import std.event.Events
 import std.event.Interest
 import std.event.Poller
 import std.io
-import std.io.IoError
 import std.net.SocketAddr
 import std.net.TcpListener
 import std.net.TcpStream
 import std.str.StrBuf
-import std.str.fmt
 import std.time.Duration
 
 // The listener's token: no slab key is all ones.
@@ -64,7 +55,7 @@ const Server = linear struct {
     // One turn of the loop: waits up to a second, then serves what is ready.
     fn turn(self: &mut Self) !void {
         var evs = Events(32).init()
-        let _ = self.poller.poll(32, &mut evs, Some(Duration.from_secs(1)))?
+        _ = self.poller.poll(32, &mut evs, Some(Duration.from_secs(1)))?
         for e in evs.iter() {
             if e.token == LISTENER {
                 self.accept_all()?
@@ -81,17 +72,17 @@ const Server = linear struct {
                     var s = s
                     errdefer s.close()
                     s.set_nonblocking(true)?
-                    let key = match self.conns.try_insert(Conn { s: s }) {
+                    let key = match self.conns.try_insert(Conn { s }) {
                         Ok(k) => k,
                         Err((e, c)) => {
                             c.close()
                             return Err(e)
                         },
                     }
-                    let c = self.conns.get(key) ?? return Ok({})
+                    let c = self.conns.get(key) ?? return Ok()
                     self.poller.register(&c.s, token_of(key), Interest.READABLE)?
                 },
-                Err(IoError.WouldBlock) => return Ok({}),
+                Err(IoError.WouldBlock) => return Ok(),
                 Err(e) => return Err(e),
             }
         }
@@ -101,21 +92,21 @@ const Server = linear struct {
         let key = key_of(token)
         var buf: [256]u8 = [0u8] ** 256
         loop {
-            let c = self.conns.get_mut(key) ?? return Ok({})
+            let c = self.conns.get_mut(key) ?? return Ok()
             match c.s.read(&mut buf) {
                 Ok(0) => {
                     // The peer closed: forget the connection.
-                    let gone = self.conns.remove(key) ?? return Ok({})
+                    let gone = self.conns.remove(key) ?? return Ok()
                     gone.close()
                     self.closed += 1
-                    return Ok({})
+                    return Ok()
                 },
                 Ok(n) => {
-                    let part = buf.slice(0, n) ?? return Ok({})
+                    let part = buf.slice(0, n) ?? return Ok()
                     c.s.write_all(part)?
                     self.echoed += n
                 },
-                Err(IoError.WouldBlock) => return Ok({}),
+                Err(IoError.WouldBlock) => return Ok(),
                 Err(e) => return Err(e),
             }
         }
@@ -127,7 +118,7 @@ fn close_all(cs: List(TcpStream)) void {
     empty.free_empty()
 }
 
-fn clients(env: &Env, w: dyn io.Writer, server: &mut Server, addr: SocketAddr) !void {
+fn clients(env: &Env, out: &mut io.Stdout, server: &mut Server, addr: SocketAddr) !void {
     let names: [_][]u8 = ["ada", "grace", "barbara"]
     var cs = List(TcpStream).init(env.allocator())
     errdefer close_all(cs)
@@ -151,8 +142,8 @@ fn clients(env: &Env, w: dyn io.Writer, server: &mut Server, addr: SocketAddr) !
     for s in cs.iter_mut() {
         var buf: [64]u8 = [0u8] ** 64
         let n = s.read(&mut buf)?
-        w.print("echo: ")?
-        w.write_all(buf.slice(0, n) ?? "")?
+        out.print("echo: ")?
+        out.write_all(buf.slice(0, n) ?? "")?
     }
     close_all(cs)
     turns = 0
@@ -162,7 +153,7 @@ fn clients(env: &Env, w: dyn io.Writer, server: &mut Server, addr: SocketAddr) !
     }
 }
 
-fn run(env: &Env, w: dyn io.Writer) !void {
+fn run(env: &Env, out: &mut io.Stdout) !void {
     var listener = TcpListener.bind(env.net(), "127.0.0.1:0")?
     errdefer listener.close()
     listener.set_nonblocking(true)?
@@ -171,17 +162,15 @@ fn run(env: &Env, w: dyn io.Writer) !void {
     errdefer poller.close()
     poller.register(&listener, LISTENER, Interest.READABLE)?
     var server = Server {
-        listener: listener,
-        poller: poller,
+        listener,
+        poller,
         conns: Slab(Conn).init(env.allocator()),
         echoed: 0,
         closed: 0,
     }
     defer server.close()
-    clients(env, w, &mut server, addr)?
-    fmt("server: {} bytes echoed, {} connections closed\n", server.echoed, server.closed).write_to(
-        w,
-    )?
+    clients(env, out, &mut server, addr)?
+    out.println("server: {} bytes echoed, {} connections closed", server.echoed, server.closed)?
 }
 
 pub fn main(env: &Env) !void {

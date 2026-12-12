@@ -62,7 +62,7 @@ Numbers 32, 34, 40 and 53 and up are not used.
 | `27_collections.charmi` | `Slab`, `Map`, `Deque`, `PriorityQueue`, `List`, sorting, draining linear elements |
 | `28_strings_fmt.charmi` | `Str`, `String`, `fmt` widths and alignment, `char_indices`, parsing, `StrBuf` |
 | `29_env_io.charmi` | the `Env` capability: files, directories, a child process, `Duration`, `defer` / `errdefer` |
-| `30_math_hash.charmi` | `std.math`, `std.float`, SHA-2, MD5, CRC-32, SipHash, compile-time digests |
+| `30_math_hash.charmi` | `std.math` and `std.math.float` helpers that return options, SHA-256, SHA-1, MD5, CRC-32, SipHash, a compile-time CRC-32, a signed SHA-1 hex digest |
 | `31_errdefer.charmi` | `errdefer` for a file and a list owned together; a refused `try_push` handing a box back |
 | `33_ffi.charmi` | `@repr(c)` structs by value, `qsort` with a Charmi comparator, field offsets, a `union` |
 | `35_event_echo.charmi` | an epoll echo server on `std.event` and `std.net`: one thread, one `Poller` |
