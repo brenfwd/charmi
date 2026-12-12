@@ -1,0 +1,514 @@
+// base.table: the concurrent append-only table behind the symbols and the intern pool.
+//
+// Three kinds of blocks, all mapped from the page allocator and all kept until `deinit`:
+//
+// - value segments: segment `k` holds `FIRST_SLOTS << k` values, so a value never moves when the table
+//   grows and 23 segments hold every id;
+// - one index per shard: an open-addressed array of words, each 0 (free) or the low half of a key's hash
+//   and its id's number plus one.  A full index is replaced by one twice as large; the old block stays
+//   mapped, because a reader may still be walking it;
+// - the segment directory and the shards themselves.
+//
+// A reader loads a shard's index address and walks it with atomic loads: no lock.  A miss takes the
+// shard's lock, looks again, and only then inserts, so one key gets one id.  Appending the value and
+// issuing its id happen under one lock for the table, value first: an id below `issued` always names a
+// finished value, which is what `get` relies on.
+
+import base.id.Run
+import base.id.is_id
+import base.stop.Stop
+import base.stop.fatal_bug
+import std.collections.Hashable
+import std.hash.SipHash13
+import std.heap
+import std.math
+import std.sync.Atomic
+import std.sync.Mutex
+import std.testing
+import std.thread
+
+// Slots of the first value segment; each later segment has twice the slots of the one before.
+const FIRST_SLOT_BITS: u32 = 10
+const FIRST_SLOTS: u64 = 1024
+// 1024 * (2^23 - 1) slots: more than the 2^32 - 1 ids of a `distinct(.niche) u32`.
+const SEGMENTS: usize = 23
+
+// The top bits of a hash pick the shard; the low half goes into the index entry.
+const SHARD_BITS: u32 = 6
+const SHARDS: usize = 64
+const LOW_HALF: u64 = 0xFFFF_FFFF
+
+// The words of an index block: its number of entry slots (a power of two), the address of the block it
+// replaced (0 for a shard's first), then the entries.
+const INDEX_CAPACITY: usize = 0
+const INDEX_PREVIOUS: usize = 1
+const INDEX_HEADER: usize = 2
+const INDEX_FIRST_CAPACITY: u64 = 256
+
+/// One shard of the index.
+const Shard = linear struct {
+    /// Entries in the current index block; its lock serializes the shard's inserts.
+    count: Mutex(u64),
+    /// Address of the current index block, 0 before the first insert.
+    index: Atomic(usize),
+}
+
+/// Hash-consing of free values `K` to dense ids `Id`, from any number of workers.
+///
+/// A value, once interned, never moves or changes, and `get` takes no lock.  Ids count up from 0 in
+/// the order values arrive, so an array indexed by id is a side table; that order differs from run to
+/// run and from thread count to thread count, so nothing observable may depend on an id's number.
+///
+/// The table takes no allocator: it maps its blocks from the page allocator, which is stateless, so a
+/// `&AppendTable` can be captured by workers.
+pub fn AppendTable(comptime K: type, comptime Id: type) type {
+    comptime if not is_id(Id) {
+        @compile_error("AppendTable(K, Id): `Id` must be a `distinct(.niche) u32`")
+    }
+    comptime if K.linear or K.size == 0 {
+        @compile_error("AppendTable(K, Id): `K` must be a free type with a size")
+    }
+    return linear struct {
+        /// Address of the `SEGMENTS` segment addresses (0: not mapped yet).
+        segments: usize,
+        /// Address of the `SHARDS` shards.
+        shards: usize,
+        /// The number of ids issued, for readers: every id below it names a finished value.
+        issued: Atomic(u32),
+        /// The same number for writers; its lock serializes appends.
+        appended: Mutex(u32),
+        /// Bytes mapped.
+        held: Atomic(usize),
+
+        const Self = @This()
+
+        /// An empty table.
+        pub fn init() Stop!Self {
+            let page = heap.page()
+            let segments = page.alloc(Atomic(usize), SEGMENTS)?
+            let shards = page.alloc(Shard, SHARDS) else |_| {
+                // SAFETY: allocated just above with this length.
+                unsafe { page.free(Atomic(usize), segments, SEGMENTS) }
+                return Err(.OutOfMemory)
+            }
+            // SAFETY: both blocks are fresh and have room for the elements written.
+            unsafe {
+                for k in 0..SEGMENTS { segments.add(k).write(Atomic(usize).init(0)) }
+                for i in 0..SHARDS {
+                    shards.add(i).write(Shard { count: Mutex(u64).init(0), index: Atomic(usize).init(0) })
+                }
+            }
+            Ok(Self {
+                segments: address(Atomic(usize), segments),
+                shards: address(Shard, shards),
+                issued: Atomic(u32).init(0),
+                appended: Mutex(u32).init(0),
+                held: Atomic(usize).init(SEGMENTS * Atomic(usize).size + SHARDS * Shard.size),
+            })
+        }
+
+        /// Unmaps everything; every reference `get` returned must be gone, which the borrow of the
+        /// table already says.
+        pub fn deinit(self: Self) void {
+            let page = heap.page()
+            for k in 0..SEGMENTS {
+                let base = self.segment(k).load(.Acquire)
+                if base != 0 {
+                    // SAFETY: `append_value` mapped this block with this length.
+                    unsafe { page.free(K, @bit_cast(*mut K, base), segment_slots(k)) }
+                }
+            }
+            for i in 0..SHARDS { unmap_indexes(self.shard_at(i).index.load(.Acquire)) }
+            // SAFETY: the two blocks `init` allocated, with their lengths; nothing reads them again.
+            unsafe {
+                page.free(Atomic(usize), @bit_cast(*mut Atomic(usize), self.segments), SEGMENTS)
+                page.free(Shard, @bit_cast(*mut Shard, self.shards), SHARDS)
+            }
+            let Self { segments: _, shards: _, issued, appended, held } = self
+            issued.deinit()
+            appended.deinit()
+            held.deinit()
+        }
+
+        /// The number of values, which is also the number of ids issued.
+        pub fn len(self: &Self) usize { self.issued.load(.Acquire) as usize }
+
+        pub fn is_empty(self: &Self) bool { self.len() == 0 }
+
+        /// The bytes of memory the table has mapped, for the session's budget.
+        pub fn bytes(self: &Self) usize { self.held.load(.Relaxed) }
+
+        /// Every id issued so far, in increasing order.
+        pub fn ids(self: &Self) Run(Id) { Run(Id).init(Id.MIN, self.issued.load(.Acquire)) }
+
+        /// The value of `id`.  Its address is stable for the table's life.  An id that this table did
+        /// not issue is a fatal invariant (the process ends): ids are passed around, never made up.
+        pub fn get(self: &Self, id: Id) &K {
+            self.try_get(id) ?? fatal_bug("a table was asked for an id that it did not issue")
+        }
+
+        /// The value of an id that comes from outside the session (a cache file); `None` when this
+        /// table has not issued it.
+        pub fn try_get(self: &Self, id: Id) ?&K {
+            let raw = id.raw()
+            if raw >= self.issued.load(.Acquire) { return None }
+            // SAFETY: an id below `issued` names a slot that was written before `issued` covered it,
+            // and a slot is never written twice.
+            Some(unsafe { &*self.slot(raw) })
+        }
+
+        /// The id of the value for which `same` answers true, among the values whose hash is `hash`;
+        /// `None` when there is none yet.  Takes no lock.
+        pub fn find(self: &Self, hash: u64, comptime Same: fn(&K) bool, same: Same) ?Id {
+            self.probe(self.shard(hash).index.load(.Acquire), hash, &same)
+        }
+
+        /// The id of the value that `same` recognises, interning the value `make` builds when there
+        /// is none: for keys that are looked up in one form and stored in another (a symbol's bytes).
+        /// `hash` is the hash of the key in either form.  `make` runs at most once, under a lock that
+        /// keeps a second worker from interning the same key, and only on a miss; when it fails
+        /// the table is unchanged.
+        pub fn intern_with(
+            self: &Self,
+            hash: u64,
+            comptime Same: fn(&K) bool,
+            same: Same,
+            comptime Make: fn() Stop!K,
+            make: Make,
+        ) Stop!Id {
+            let shard = self.shard(hash)
+            if self.probe(shard.index.load(.Acquire), hash, &same) is Some(id) { return Ok(id) }
+            var count = shard.count.lock()
+            defer count.unlock()
+            // Another worker may have interned the key between the look above and the lock.
+            if self.probe(shard.index.load(.Acquire), hash, &same) is Some(id) { return Ok(id) }
+            // A closure that counts or collects changes its captures when it runs.
+            var make = make
+            let value = make()?
+            let index = self.reserve(shard, *count.get())?
+            let id = self.append_value(value)?
+            index_place(index, (hash & LOW_HALF) << 32 | ((id.raw() as u64) + 1))
+            let entries = count.get_mut()
+            *entries += 1
+            Ok(id)
+        }
+
+        /// The id of `key`, interning it when it is new.  `K` declares `hash` and `eql`
+        /// (`std.collections.Hashable`).
+        pub fn intern(self: &Self, key: K) Stop!Id {
+            comptime if not K.satisfies(Hashable) {
+                @compile_error("AppendTable.intern: `K` must declare `hash` and `eql`; or use intern_with")
+            }
+            self.intern_with(key.hash(), fn |&key| (have) { have.eql(&key) }, fn |key| () Stop!K { Ok(key) })
+        }
+
+        fn segment(self: &Self, k: usize) &Atomic(usize) {
+            // SAFETY: the directory holds `SEGMENTS` atomics for the table's life; `locate` and the
+            // loops over `0..SEGMENTS` give no other `k`.
+            unsafe { &*@bit_cast(*Atomic(usize), self.segments).add(k) }
+        }
+
+        fn shard_at(self: &Self, i: usize) &Shard {
+            // SAFETY: the block holds `SHARDS` shards for the table's life; `i` is below `SHARDS`.
+            unsafe { &*@bit_cast(*Shard, self.shards).add(i) }
+        }
+
+        fn shard(self: &Self, hash: u64) &Shard { self.shard_at((hash >> (64 - SHARD_BITS)).truncate(usize)) }
+
+        // The slot of the id whose number is `raw`; its segment is mapped once the id is being issued.
+        fn slot(self: &Self, raw: u32) *mut K {
+            let (k, at) = locate(raw)
+            let base = self.segment(k).load(.Acquire)
+            // SAFETY: `at` is below the segment's length.
+            unsafe { @bit_cast(*mut K, base).add(at) }
+        }
+
+        // Walks the index block at `index` for the key of `hash`.
+        fn probe(self: &Self, index: usize, hash: u64, comptime Same: fn(&K) bool, same: &Same) ?Id {
+            if index == 0 { return None }
+            let capacity = index_capacity(index)
+            let mask = capacity - 1
+            var at = hash & mask
+            // At most half of the slots are taken, so the walk meets a free one; the bound is for the reader.
+            for _ in 0u64..capacity {
+                let entry = index_entry(index, at)
+                if entry == 0 { return None }
+                if entry >> 32 == hash & LOW_HALF {
+                    let raw = ((entry & LOW_HALF) - 1).truncate(u32)
+                    // SAFETY: an entry is published after its value was written.
+                    if same(unsafe { &*self.slot(raw) }) { return Id.try_from(raw) }
+                }
+                at = (at + 1) & mask
+            }
+            None
+        }
+
+        // The shard's index block, with room for one more entry than the `count` it holds: the
+        // current block, or a new one twice as large that the entries were copied into.  The caller
+        // holds the shard's lock.
+        fn reserve(self: &Self, shard: &Shard, count: u64) Stop!usize {
+            let index = shard.index.load(.Acquire)
+            let capacity = if index == 0 { 0 } else { index_capacity(index) }
+            if (count + 1) * 2 <= capacity { return Ok(index) }
+            let wider = if capacity == 0 { INDEX_FIRST_CAPACITY } else { capacity * 2 }
+            let grown = map_index(wider, index)?
+            _ = self.held.fetch_add(index_bytes(wider), .Relaxed)
+            for at in 0u64..capacity {
+                let entry = index_entry(index, at)
+                if entry != 0 { index_place(grown, entry) }
+            }
+            shard.index.store(grown, .Release)
+            Ok(grown)
+        }
+
+        // Writes `value` into the next slot and issues its id.
+        fn append_value(self: &Self, value: K) Stop!Id {
+            comptime assert_free(K)
+            var appended = self.appended.lock()
+            defer appended.unlock()
+            let raw = *appended.get()
+            // Running out of ids is reported as running out of memory: both mean the session is too big.
+            let id = Id.try_from(raw) ?? return Err(.OutOfMemory)
+            let (k, at) = locate(raw)
+            let base = self.mapped_segment(k)?
+            // SAFETY: slot `at` is inside segment `k`; no reader looks at it before `issued` covers it,
+            // and no other writer has the lock.
+            unsafe { @bit_cast(*mut K, base).add(at).write(value) }
+            let next = appended.get_mut()
+            *next = raw + 1
+            self.issued.store(raw + 1, .Release)
+            Ok(id)
+        }
+
+        // The address of segment `k`, mapping it first when this is its first value.  The caller holds
+        // the append lock.
+        fn mapped_segment(self: &Self, k: usize) Stop!usize {
+            let have = self.segment(k).load(.Acquire)
+            if have != 0 { return Ok(have) }
+            let slots = segment_slots(k)
+            let base = address(K, heap.page().alloc(K, slots)?)
+            _ = self.held.fetch_add(slots * K.size, .Relaxed)
+            self.segment(k).store(base, .Release)
+            Ok(base)
+        }
+    }
+}
+
+// The address a pointer holds.
+fn address(comptime T: type, p: *mut T) usize {
+    // SAFETY: a pointer and a `usize` have the same representation.
+    unsafe { @bit_cast(usize, p) }
+}
+
+// The segment of the id whose number is `raw`, and its slot there.
+fn locate(raw: u32) (usize, usize) {
+    let shifted = (raw as u64) + FIRST_SLOTS
+    let top_bit = 63 - (math.leading_zeros(u64, shifted) as u32)
+    let k = (top_bit - FIRST_SLOT_BITS) as usize
+    (k, (shifted - (segment_slots(k) as u64)).truncate(usize))
+}
+
+// The number of slots of segment `k`.
+fn segment_slots(k: usize) usize {
+    if k < SEGMENTS { FIRST_SLOTS.truncate(usize) << k } else { 0 }
+}
+
+fn index_bytes(capacity: u64) usize { (capacity.truncate(usize) + INDEX_HEADER) * Atomic(u64).size }
+
+fn index_words(index: usize) *mut Atomic(u64) {
+    // SAFETY: an index address is the address of a block of atomic words.
+    unsafe { @bit_cast(*mut Atomic(u64), index) }
+}
+
+fn index_capacity(index: usize) u64 {
+    // SAFETY: every index block has its header words.
+    unsafe { (*index_words(index).add(INDEX_CAPACITY)).load(.Relaxed) }
+}
+
+fn index_entry(index: usize, at: u64) u64 {
+    // SAFETY: callers mask `at` with the block's capacity.
+    unsafe { (*index_words(index).add(INDEX_HEADER + at.truncate(usize))).load(.Acquire) }
+}
+
+// Puts `entry` into the first free slot of its walk.  The block is at most half full and only the
+// holder of the shard's lock, or the maker of a block not yet published, writes to it.
+fn index_place(index: usize, entry: u64) void {
+    let mask = index_capacity(index) - 1
+    var at = (entry >> 32) & mask
+    while index_entry(index, at) != 0 { at = (at + 1) & mask }
+    // SAFETY: `at` is masked with the block's capacity.
+    unsafe { (*index_words(index).add(INDEX_HEADER + at.truncate(usize))).store(entry, .Release) }
+}
+
+// A zeroed index block of `capacity` entry slots that replaces the block at `previous`.
+fn map_index(capacity: u64, previous: usize) Stop!usize {
+    let words = capacity.truncate(usize) + INDEX_HEADER
+    let block = heap.page().alloc(Atomic(u64), words)?
+    // SAFETY: the block is fresh and has `words` words.
+    unsafe {
+        for i in 0..words { block.add(i).write(Atomic(u64).init(0)) }
+        (*block.add(INDEX_CAPACITY)).store(capacity, .Relaxed)
+        (*block.add(INDEX_PREVIOUS)).store(previous as u64, .Relaxed)
+    }
+    Ok(address(Atomic(u64), block))
+}
+
+// Unmaps the index block at `index` and every block it replaced.
+fn unmap_indexes(index: usize) void {
+    var block = index
+    while block != 0 {
+        let words = index_capacity(block).truncate(usize) + INDEX_HEADER
+        // SAFETY: the header words of a mapped block.
+        let previous = unsafe { (*index_words(block).add(INDEX_PREVIOUS)).load(.Relaxed) }
+        // SAFETY: `map_index` allocated the block with this length; nothing reads it again.
+        unsafe { heap.page().free(Atomic(u64), index_words(block), words) }
+        block = previous.truncate(usize)
+    }
+}
+
+const PairId = distinct(.niche) u32
+
+const Pair = struct {
+    pub a: u32,
+    pub b: u32,
+
+    pub fn of(n: u32) Pair { Pair { a: n, b: n *% 2654435761 } }
+
+    pub fn hash(self: &Pair) u64 {
+        var h = SipHash13.init(0, 0)
+        h.update_u64((self.a as u64) << 32 | (self.b as u64))
+        h.finish()
+    }
+
+    pub fn eql(self: &Pair, other: &Pair) bool { self.a == other.a and self.b == other.b }
+}
+
+const Pairs = AppendTable(Pair, PairId)
+
+// Where a value lives, to see that it does not move.
+fn place(pair: &Pair) usize {
+    // SAFETY: only the address is taken.
+    unsafe { @bit_cast(usize, pair as *Pair) }
+}
+
+test "a key gets one id; ids count up from 0; values read back" {
+    defer let table = Pairs.init()?
+    expect table.is_empty()
+    let first = table.intern(Pair.of(10))?
+    let second = table.intern(Pair.of(20))?
+    expect first.raw() == 0
+    expect second.raw() == 1
+    expect table.intern(Pair.of(10))? == first
+    expect table.len() == 2
+    expect table.get(second).eql(&Pair.of(20))
+    let ids = table.ids()
+    expect ids.len == 2
+    expect ids.get(1) == Some(second)
+}
+
+test "find sees what was interned and nothing else; try_get refuses a foreign id" {
+    defer let table = Pairs.init()?
+    let want = Pair.of(7)
+    expect table.find(want.hash(), fn |&want| (have) { have.eql(&want) }) is None
+    let id = table.intern(want)?
+    expect table.find(want.hash(), fn |&want| (have) { have.eql(&want) }) == Some(id)
+    let other = Pair.of(8)
+    expect table.find(other.hash(), fn |&other| (have) { have.eql(&other) }) is None
+    expect table.try_get(id) is Some(_)
+    let foreign: PairId = 1
+    expect table.try_get(foreign) is None
+    expect table.try_get(PairId.MAX) is None
+}
+
+test "make runs once on a miss and never on a hit; a failing make changes nothing" {
+    defer let table = Pairs.init()?
+    let key = Pair.of(3)
+    var made: u32 = 0
+    for _ in 0..3 {
+        _ = table.intern_with(key.hash(), fn |&key| (have) { have.eql(&key) }, fn |key, &mut made| () Stop!Pair {
+            made += 1
+            Ok(key)
+        })?
+    }
+    expect made == 1
+    let absent = Pair.of(4)
+    let refused = table.intern_with(
+        absent.hash(),
+        fn |&absent| (have) { have.eql(&absent) },
+        fn () Stop!Pair { Err(.Cancelled) },
+    )
+    expect refused is Err(Stop.Cancelled)
+    expect table.len() == 1
+    expect table.find(absent.hash(), fn |&absent| (have) { have.eql(&absent) }) is None
+}
+
+test "growth keeps every value where it was: segments and indexes are added, not moved" {
+    defer let table = Pairs.init()?
+    let first = table.intern(Pair.of(0))?
+    let before = table.bytes()
+    let home = place(table.get(first))
+    for n in 1u32..5000 {
+        let id = table.intern(Pair.of(n))?
+        expect id.raw() == n
+    }
+    expect table.len() == 5000
+    expect table.bytes() > before
+    expect place(table.get(first)) == home
+    for id in table.ids().iter() {
+        let have = table.get(id)
+        expect have.eql(&Pair.of(id.raw()))
+        expect table.intern(*have)? == id
+    }
+    expect table.len() == 5000
+}
+
+test "locate: segments double and cover every id" {
+    expect locate(0) == (0usize, 0usize)
+    expect locate(1023) == (0usize, 1023usize)
+    expect locate(1024) == (1usize, 0usize)
+    expect locate(3071) == (1usize, 2047usize)
+    expect locate(3072) == (2usize, 0usize)
+    let (k, at) = locate(PairId.MAX.raw())
+    expect k == SEGMENTS - 1
+    expect at < segment_slots(k)
+    expect segment_slots(0) == 1024
+    expect segment_slots(SEGMENTS) == 0
+}
+
+const WORKERS: u32 = 8
+const SHARED_KEYS: u32 = 4000
+// Each worker walks the keys with its own stride (coprime with the key count) from its own start, so
+// that every worker meets every key and no two meet them in the same order.
+const STRIDES: [8]u32 = [1, 3, 7, 9, 11, 13, 17, 19]
+
+// One worker of the concurrent test: interns every shared key and counts what is wrong with the ids.
+fn intern_all(table: &Pairs, worker: u32, wrong: &Atomic(u32)) void {
+    let stride = STRIDES.get(worker as usize) ?? &1
+    for step in 0u32..SHARED_KEYS {
+        let key = Pair.of((step * *stride + worker * 499) % SHARED_KEYS)
+        let id = table.intern(key) else |_| {
+            _ = wrong.fetch_add(1, .Relaxed)
+            continue
+        }
+        let again = table.find(key.hash(), fn |&key| (have) { have.eql(&key) })
+        if not table.get(id).eql(&key) or again != Some(id) { _ = wrong.fetch_add(1, .Relaxed) }
+    }
+}
+
+test "many workers interning overlapping keys: every key gets one id and reads back" (alloc: Allocator) {
+    defer let table = Pairs.init()?
+    defer let wrong = Atomic(u32).init(0)
+    thread.scope(alloc, fn |&table, &wrong| (g) {
+        for worker in 0u32..WORKERS {
+            g.spawn(fn |&table, &wrong, worker| () { intern_all(&table, worker, &wrong) })
+        }
+    })
+    expect wrong.load(.Relaxed) == 0
+    // One id per key: as many ids as keys, and each id is the one its own value is found under.
+    testing.expect_eq(SHARED_KEYS as usize, table.len())?
+    for id in table.ids().iter() {
+        let have = table.get(id)
+        expect have.a < SHARED_KEYS
+        expect table.find(have.hash(), fn |have| (other) { other.eql(have) }) == Some(id)
+    }
+}
