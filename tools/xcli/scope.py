@@ -1,5 +1,5 @@
-"""Entering the charmi.slice 8G cgroup scope (CLAUDE.md "Memory safety"), idempotently: the port of `charmi_scope` in
-tools/coord/lib.sh (which shell scripts still source) and of `enter_slice_if_needed` of the old `x`."""
+"""Entering the charmi.slice 8G cgroup scope (CLAUDE.md "Memory safety"), idempotently, as `charmi_scope` in
+tools/coord/lib.sh does for shell scripts."""
 
 from __future__ import annotations
 

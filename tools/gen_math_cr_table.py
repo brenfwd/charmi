@@ -27,7 +27,7 @@ F32_ROWS = 20
 SEED = 0x6c6c766d
 PREC = 400
 
-TUFF_ANGLE = 0x4016007021BE9CD8  # Tuff worldgen: the C library cos was 1 ulp off here; the correctly rounded bits are ...BA01
+GAME_ANGLE = 0x4016007021BE9CD8  # game world-generation: the C library cos was 1 ulp off here; the correctly rounded bits are ...BA01
 # atan on [2^-27, 2^-26): LLVM-libc's shortcut was 1 ulp off (third_party/patches/llvm-libc/0012)
 ATAN_NEAR_2_M26 = [0x3E4ECB23FF47407B, 0x3E4F937DD87EA9B2, 0x3E4DACBD160E2197, 0xBE4EC11A11B39BF0, 0x3E4D16CAEBB74296,
                    0xBE4FB6988C4E7447]
@@ -68,9 +68,9 @@ def pi_multiples() -> list[float]:
 
 
 def inputs(rng: random.Random, count: int, single: bool) -> list[int]:
-    """Bit patterns: the Tuff angle, the specials, then seeded values over many binades."""
+    """Bit patterns: the game-server angle, the specials, then seeded values over many binades."""
     pack = bits32 if single else bits64
-    vals = [] if single else [TUFF_ANGLE]
+    vals = [] if single else [GAME_ANGLE]
     for x in SPECIALS + pi_multiples():
         if single and x != 0.0 and not 1e-30 < abs(x) < 1e30:
             continue

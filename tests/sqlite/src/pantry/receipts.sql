@@ -1,4 +1,4 @@
--- Step 2 (fridgie c077cb8): receipts.  (Copied from fridgie for std.db.migrate's tests.)
+-- Step 2 (pantry c077cb8): receipts.  (Copied from pantry for std.db.migrate's tests.)
 
 -- A shopping trip: the receipt's photo (cleaned up: straightened, black and white), what was read off it, and the
 -- items added from it (items.receipt_id).

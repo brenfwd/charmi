@@ -286,7 +286,7 @@ class TripleTests(unittest.TestCase):
             self.assertEqual(r.stderr.count("error["), 1, r.stderr)
 
     def test_unknown_target_names_the_nearest_spelling(self):
-        # fix19c C5 (phase12j item 12): the help names the nearest known target and lists them all.
+        # fix19c C5 (phase12j): the help names the nearest known target and lists them all.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
             with open(src, "w", encoding="utf-8") as f:

@@ -93,7 +93,7 @@ def lib(name: str, version: str = "1.0.0", deps_text: str = "", files: dict[str,
 
 
 # ---------------------------------------------------------------------------
-# Interactions (spec checklist item 5)
+# Interactions (spec checklist)
 
 
 # ---------------------------------------------------------------------------

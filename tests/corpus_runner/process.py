@@ -26,7 +26,7 @@ class Options:
         self.sample_seed = ""
         # ``--no-shared-front-end``: a compile per flag set, as before.
         self.share_front_end = True
-        # ``--cache-twice`` (phase 7c): every run/reject/test case is
+        # ``--cache-twice``: every run/reject/test case is
         # judged twice, the second time from the build cache; the two results
         # must be the same.  ``cache_twice_debug`` names the one run case
         # that is also built with ``-g`` both times.
@@ -35,7 +35,7 @@ class Options:
         # Variables added to each compiler run's environment (``--cache-twice``'s
         # third build: ``CHARMI_CACHE_ONLY=ast,check,obj``).
         self.compiler_env: dict[str, str] = {}
-        # ``--cache-twice``'s remote leg (phase 12l): every Nth case
+        # ``--cache-twice``'s remote leg: every Nth case
         # (by a stable hash of its name; 0: none, 1: all) is also built by a
         # writer and then by a reader of a ``file://`` remote, each with an
         # empty local cache of its own; the results must be the same.

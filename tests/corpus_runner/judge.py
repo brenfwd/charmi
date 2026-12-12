@@ -35,7 +35,7 @@ def judge_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str
 
 
 def judge_test_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -> Result:
-    """A `tests/test` case (phase 5a): ``charmc test`` prints the
+    """A `tests/test` case: ``charmc test`` prints the
     report the case expects and exits with its status."""
     exp = spec.exp
     expected_out = exp.output if exp.output is not None else ""
@@ -127,7 +127,7 @@ def judge_run_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -
     return Result(case, PASS, detail)
 
 
-# `error[CODE]: message` and `  --> path:line:col` of the human format (phase 11a).
+# `error[CODE]: message` and `  --> path:line:col` of the human format.
 HUMAN_HEAD_RE = re.compile(r"^(error|warning)\[([A-Z][0-9]{4})\]: ")
 HUMAN_AT_RE = re.compile(r"^\s*--> (.+?):([0-9]+):([0-9]+)\s*$")
 
@@ -215,7 +215,7 @@ def needs_backend(expected: set[tuple[str, str, int]]) -> bool:
 
 def run_reject_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
     with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
-        bind_flags, bind_error = bindgen_modules(case, tmp, opts)  # phase 6b
+        bind_flags, bind_error = bindgen_modules(case, tmp, opts)
         if bind_error != "":
             return Result(case, FAIL, "the `// c-bindgen:` bindings were not generated:\n" + bind_error)
         if needs_backend(spec.expected):

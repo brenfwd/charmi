@@ -37,8 +37,8 @@ Test kinds:
   (``Box.new``, or a dotted suffix naming one function), not to its line, so
   std edits above it move no test; ``at line N in <std>/FILE`` only for a line
   outside every function.  tests/anchor_std_expectations.py rewrites pinned ones.
-* ``// expect-message: CODE at line N [in FILE]: TEXT`` (run and reject tests;
-  phase 11a) checks wording: once the case passes, ``charmc check`` (``build`` when a backend
+* ``// expect-message: CODE at line N [in FILE]: TEXT`` (run and reject tests)
+  checks wording: once the case passes, ``charmc check`` (``build`` when a backend
   error is expected) renders the diagnostics in the human format and TEXT must be a substring of the
   diagnostic that has CODE at that line: its message, a label, a note or the help.  Several per case
   are allowed; each needs a matching ``expect-error`` / ``expect-warning`` line.  Keep a line's place
@@ -47,14 +47,14 @@ Test kinds:
   ``// expect-*`` directive (or declares ``pub fn main(``, which without a
   directive is a TEST BUG); other files are helper modules that tests
   import (``tests/run/shared/helper.charmi``), never tests of their own.
-* ``tests/test/**/*.charmi`` (phase 5a): `test` blocks,
+* ``tests/test/**/*.charmi``: `test` blocks,
   run with ``charmc test FILE --error-format=short`` (a package directory
   below ``tests/test``: ``charmc test`` in that directory, its directives
   in ``src/main.charmi``); the report on stdout must equal the ``//
   expect-output:`` block exactly and the exit status ``// expect-exit:``
   (default 0); warnings are matched as for run tests.  ``--variants``
   applies to them too.
-* Run-test directives of phase 5f (following D-032's
+* Run-test directives (following the
   block rules): ``// run-args: a b c`` (split on whitespace, the program's
   arguments), a ``// run-stdin:`` comment block fed to its standard input
   (without one, stdin is /dev/null, so no test can hang), repeatable
@@ -86,7 +86,7 @@ Usage::
     uv run python tests/run_tests.py [-k SUBSTR] [-v] [-j N] [--unit] [--perf] [--lint] [--variants FLAGS;FLAGS...] [--cache-twice]
 
 ``--lint`` only parses and cross-checks the test headers (no compiler needed).
-``--cache-twice`` (phase 7c) judges every run, reject and test case
+``--cache-twice`` judges every run, reject and test case
 three times at -O0: the second time served by the build cache (spec 8.7), the
 third with ``CHARMI_CACHE_ONLY=ast,check,obj`` (the front end runs, LLVM's
 output comes from ``obj``; 12b adds ``ast`` and ``check``); the results must be the
@@ -97,7 +97,7 @@ run case (the first, by name) is also built with ``-g`` each time.  Under
 With ``--cache-twice`` every ``--cache-twice-remote N``-th case (default 16, by a
 stable hash of its name; 1 is all, 0 none) is also built by a writer and then by a
 reader of a ``file://`` remote in a temporary directory, each with an empty
-local cache, and the results must be the same (phase 12l, spec 8.7).
+local cache, and the results must be the same (spec 8.7).
 ``--variants`` builds every run test once per semicolon-separated set of
 extra ``build`` flags (``"-O0;-O2;-Os;-O0 -g;-O2 -g"``); each build must
 print exactly the expected output, i.e. what the default ``-O0`` build

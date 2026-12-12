@@ -34,8 +34,8 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     ``opts.also_variants`` its result over those flag sets (else None).
     With ``--cache-twice`` the case is judged three times and the results must
     agree: the second build is served by the build cache, the third runs the
-    front end again and takes LLVM's output from ``obj`` (and, once phase 12b
-    has it, the CIR checkers' results from ``check``), so everything the
+    front end again and takes LLVM's output from ``obj`` (and the CIR checkers'
+    results from ``check``), so everything the
     test's directives check (``expect-error``, ``// <-``, ``expect-output``)
     must hold on a hit exactly as on a miss."""
     if not opts.cache_twice:
@@ -46,8 +46,7 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     first, first_more = run_case_once(case, opts)
     second, second_more = run_case_once(case, opts)
     # The third build runs the front end again with the `build` namespace off:
-    # the object comes from `obj` (and the CIR checkers' results from `check`
-    # once phase 12b has it).
+    # the object comes from `obj` (and the CIR checkers' results from `check`).
     third_opts = copy.copy(opts)
     third_opts.compiler_env = dict(opts.compiler_env)
     third_opts.compiler_env["CHARMI_CACHE_ONLY"] = "ast,check,obj"
@@ -73,7 +72,7 @@ def remote_leg_selected(case: TestCase, opts: Options) -> bool:
 
 
 def remote_leg(case: TestCase, opts: Options, first: Result, first_more: Result | None) -> list:
-    """The remote leg of ``--cache-twice`` (phase 12l): a writer, then a reader, of a ``file://`` remote in a
+    """The remote leg of ``--cache-twice``: a writer, then a reader, of a ``file://`` remote in a
     temporary directory, each with its own empty local cache; their results join the comparison with the first
     build's (a remote hit is byte for byte a local compile: spec 8.7)."""
     out = []

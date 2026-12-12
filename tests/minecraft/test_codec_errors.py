@@ -80,7 +80,7 @@ pub fn main() i32 {
 """)
         self.assertNotEqual(rc, 0)
         self.assertEqual(len(errors), 1, text)
-        # One C0005 at the field (lane std-wire), not the instantiation limit.
+        # One C0005 at the field, not the instantiation limit.
         self.assertIn("C0005", errors[0])
         self.assertIn("`Node.kids` holds a `Node` again", text)
         self.assertNotIn("nested instantiations", text)
@@ -129,7 +129,7 @@ pub fn main() i32 {
         self.assertNotEqual(rc, 0)
         self.assertEqual(len(errors), 1, text)
         self.assertIn("C0005", errors[0])
-        # One type in two variants names the variants (lane std-wire), not the type twice.
+        # One type in two variants names the variants, not the type twice.
         self.assertIn("`Wrong.Ping` and `Wrong.Ping2` both carry a", text)
 
 

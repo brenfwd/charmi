@@ -1,5 +1,5 @@
--- Fridgie's tables as first released (fridgie 30c8b54), the plan's step 1: CREATE ... IF NOT EXISTS, so a
--- database made before migrations is adopted as it is.  (Copied from fridgie for std.db.migrate's tests.)
+-- Pantry's tables as first released (pantry 30c8b54), the plan's step 1: CREATE ... IF NOT EXISTS, so a
+-- database made before migrations is adopted as it is.  (Copied from pantry for std.db.migrate's tests.)
 
 -- What the user buys, learned from what they add.  A barcode (UPC/EAN) is optional: hand-typed products have none.
 CREATE TABLE IF NOT EXISTS products (

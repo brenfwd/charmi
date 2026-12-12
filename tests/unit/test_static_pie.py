@@ -30,7 +30,7 @@ TRIPLES = {"x86_64": "x86_64-unknown-linux-llvm", "aarch64": "aarch64-unknown-li
 
 @unittest.skipIf(clang() is None, "no clang to compile the test objects")
 class RelocationReaderTests(unittest.TestCase):
-    """``elf_relocations`` / ``position_dependent_relocations`` (item 1)."""
+    """``elf_relocations`` / ``position_dependent_relocations``."""
 
     SRC = "extern int g; int *p = &g; int get(void) { return g; }\nstatic const char *s = \"x\"; const char *t(void) { return s; }\n"
 
@@ -54,7 +54,7 @@ class StubTests(unittest.TestCase):
 
 
 class PieLinkTests(unittest.TestCase):
-    """The link command with a fake `$CC` (item 5) and the interface (item 2)."""
+    """The link command with a fake `$CC` and the interface."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="charmi-pie-link-")

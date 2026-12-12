@@ -1,4 +1,4 @@
-"""Regression tests for the tooling findings of fix wave 19 lane B:
+"""Regression tests for the tooling findings:
 docs-only detection, ci.sh's unfinished-stage report, `./x test -k`, the systemd-run fallback, preflight's SKIP
 lines and `./x dev`.  Temporary git repos only; no wall-clock assertions.
 """

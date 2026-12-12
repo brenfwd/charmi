@@ -1,4 +1,4 @@
-"""``charmc fmt`` against plain goldens (the tooling port of the Python formatter)
+"""``charmc fmt`` against plain goldens (the formatter in the tooling)
 No Python compiler is run:
 
 * tests/fmt/<name>.in formats to <name>.charmi (a fixed point);

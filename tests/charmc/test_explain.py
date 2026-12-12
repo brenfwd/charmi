@@ -5,7 +5,7 @@
 * its Example is rejected by `charmi check` with that code and no other, and its Fix is accepted with no diagnostic,
   so the explanations cannot rot;
 * a diagnostic whose code has an explanation ends with `= for more: charmi explain CODE`;
-* the command: a code, its name and a pre-w23 code answer; an unknown one and no argument are refused.
+* the command: a code, its name and an old-style code answer; an unknown one and no argument are refused.
 
     uv run python -m unittest tests.charmc.test_explain   (CHARMC=path overrides the binary)
 """

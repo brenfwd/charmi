@@ -247,7 +247,6 @@ class GenerateTest(unittest.TestCase):
 
     def test_member_used_unqualified_gets_self(self):
         # A struct's member named without `Self.`: N0001's help and the quick fix write `Self.make`
-        # (lane macro-ergo).
         text = ("const Q = struct {\n    fn make() i32 { 7 }\n    pub fn run() i32 { make() }\n}\n\n"
                 "pub fn main() i32 { Q.run() }\n")
         uri = uri_for("code_actions_member_self.charmi")

@@ -1,4 +1,4 @@
--- Fridgie's database.  Applied on every start: every statement is idempotent.
+-- Pantry's database.  Applied on every start: every statement is idempotent.
 -- Dates are ISO 'YYYY-MM-DD' in the user's local time zone (the client sends them); timestamps are UTC
 -- 'YYYY-MM-DD HH:MM:SS' from SQLite's datetime('now').
 
@@ -51,7 +51,6 @@ CREATE TABLE IF NOT EXISTS items (
     waste_fraction REAL CHECK (waste_fraction IS NULL OR (waste_fraction >= 0 AND waste_fraction <= 1)),
     discard_reason TEXT,
     actor          TEXT,                       -- who made the last change (the Tailscale login)
-    receipt_id     INTEGER REFERENCES receipts (id) ON DELETE SET NULL,
     created_at     TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -79,23 +78,6 @@ CREATE TABLE IF NOT EXISTS shopping (
     done        INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     done_at     TEXT
-);
-
--- A shopping trip: the receipt's photo (cleaned up: straightened, black and white), what was read off it, and the
--- items added from it (items.receipt_id).
-CREATE TABLE IF NOT EXISTS receipts (
-    id          INTEGER PRIMARY KEY,
-    store       TEXT,
-    purchased_on TEXT,
-    total       REAL CHECK (total IS NULL OR total >= 0),
-    currency    TEXT,
-    ocr_text    TEXT,
-    lines       TEXT CHECK (lines IS NULL OR json_valid(lines)),   -- [{name, quantity, price, ...}] as read
-    source      TEXT NOT NULL DEFAULT 'manual',                    -- 'ocr', 'gemini' or 'manual'
-    image       BLOB,
-    image_type  TEXT,
-    actor       TEXT,
-    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Client preferences (label size, "expiring soon" window, ...): one JSON object per key.
@@ -216,7 +198,7 @@ SELECT v.id, v.serial, v.status, v.finished_at,
            'open_days', v.open_days, 'use_by', v.use_by, 'fraction_left', v.fraction_left,
            'price', v.price, 'image_url', v.image_url, 'notes', v.notes, 'status', v.status,
            'finished_at', v.finished_at, 'waste_fraction', v.waste_fraction, 'discard_reason', v.discard_reason,
-           'actor', v.actor, 'receipt_id', v.receipt_id, 'created_at', v.created_at, 'updated_at', v.updated_at
+           'actor', v.actor, 'created_at', v.created_at, 'updated_at', v.updated_at
        ) AS j
 FROM item_view v;
 
@@ -241,13 +223,3 @@ SELECT s.id, s.done, s.created_at,
                    'image_url', (SELECT p.image_url FROM products p WHERE p.id = s.product_id),
                    'category', (SELECT p.category FROM products p WHERE p.id = s.product_id)) AS j
 FROM shopping s;
-
-DROP VIEW IF EXISTS receipt_json;
-CREATE VIEW receipt_json AS
-SELECT r.id, r.purchased_on, r.created_at,
-       json_object('id', r.id, 'store', r.store, 'purchased_on', r.purchased_on, 'total', r.total,
-                   'currency', r.currency, 'ocr_text', r.ocr_text, 'lines', json(coalesce(r.lines, '[]')),
-                   'source', r.source, 'has_image', json(CASE WHEN r.image IS NULL THEN 'false' ELSE 'true' END),
-                   'actor', r.actor, 'created_at', r.created_at,
-                   'items', (SELECT count(*) FROM items i WHERE i.receipt_id = r.id)) AS j
-FROM receipts r;

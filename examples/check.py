@@ -490,7 +490,7 @@ def check_notes_program(pkg_dir):
 # examples/protobuf: packages whose `charmc test` must pass.
 PROTOBUF_TESTED = ["protobuf/runtime", "protobuf/demo"]
 
-# The network demos on std.wire / std.pipe (docs/checklists/phase11z-network-demos.md): packages checked like
+# The network demos on std.wire / std.pipe: packages checked like
 # examples/packages/* (their `main` runs a loopback session and prints it) whose `charmc test` must pass too.
 # raft_kv's `main` runs its deterministic simulation; tests/unit/test_raft_kv_example.py runs it as processes.
 NETWORK_DEMOS = ["dns", "http", "raft_kv", "websocket"]

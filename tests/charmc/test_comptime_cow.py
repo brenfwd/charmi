@@ -1,4 +1,4 @@
-"""Copy-on-write comptime aggregates (lane comptime-mem, w21 G2): a read of an aggregate shares it, and the first
+"""Copy-on-write comptime aggregates: a read of an aggregate shares it, and the first
 write through a holder copies what the write walks through, one level at a time.  The tests count the copies the
 evaluator made (``ct_copies`` in the ``CHARMI_PHASE_TIMES`` line), never time; the values themselves are checked by
 tests/run/comptime_copy_on_write.charmi.

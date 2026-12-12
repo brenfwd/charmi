@@ -187,7 +187,7 @@ class DebugPrefixMapTests(unittest.TestCase):
 
 class CiOptionLoopTests(unittest.TestCase):
     """ci.sh takes --quick, --charmc-only, --charmc-full and --bootstrap from
-    any position and passes every other argument through in order (8z item 9).
+    any position and passes every other argument through in order.
     The loop is cut out of ci.sh and run on its own."""
 
     def loop(self, *args: str) -> str:

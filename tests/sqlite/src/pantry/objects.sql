@@ -1,4 +1,4 @@
--- Fridgie's views and triggers today: the plan's objects, re-created after the steps.  (Copied from fridgie
+-- Pantry's views and triggers today: the plan's objects, re-created after the steps.  (Copied from pantry
 -- for std.db.migrate's tests.)
 
 -- An item as the client sees it: the expiry that actually applies (the earlier of the printed date and

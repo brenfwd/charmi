@@ -130,7 +130,7 @@ class SemaMessageTests(MessageTestCase):
     def test_return_value_on_next_line_help(self):
         d = self.only("fn f() u32 {\n    return\n        5\n}\n", "T0001")
         self.assertIn("same line", d.help)
-        self.assertNotIn("D-038", d.help)  # decision numbers are not shown to users
+        self.assertNotRegex(d.help, r"\bD-[0-9]+\b")  # decision numbers are not shown to users
 
     def test_bang_is_not_negation(self):
         d = self.only("fn f(a: bool) bool { !a }\n", "N0006")
@@ -253,7 +253,7 @@ class UserSpanTests(MessageTestCase):
 
     def test_shared_of_a_reference_keeps_its_argument_borrowed(self):
         # backlog ST2 was B0102 inside std/sync.charmi for `Shared(&T).init` (a view from two parameters);
-        # since decisions view-many-params the handle borrows both arguments: writing `x` while it lives is
+        # since a rule change the handle borrows both arguments: writing `x` while it lives is
         # B0002 at the user's code, not in std.
         src = ("import std.sync.Shared\nimport std.heap\n\n"
                "pub fn main() void {\n    var x: i32 = 5\n"
@@ -356,7 +356,7 @@ class CheckerMessageTests(MessageTestCase):
                          [(3, "borrows `x`, dropped at the end of the function")])
 
     def test_places_through_references_use_auto_deref(self):
-        # Decisions D-097 /: `r.x`, not `(*r).x`; a raw pointer keeps `(*p).x`.
+        # `r.x`, not `(*r).x`; a raw pointer keeps `(*p).x`.
         src = ("const S = struct { x: i32, y: i32 }\n"
                "fn f(r: &mut S) i32 {\n    let r2 = &mut *r\n    r.x = 5\n    r2.y = 1\n    r.y\n}\n")
         d = self.only(src, "B0001")
@@ -688,7 +688,7 @@ class HelpTextTests(MessageTestCase):
         self.assertIn("hex digits are `0-9 a-f A-F`", d.help)
 
     def test_t0101_comptime_help_written_and_extra(self):
-        # ergo-sweep (D-3362 nits): a call that wrote every comptime parameter gets no all-or-none rule, and a call
+        # a call that wrote every comptime parameter gets no all-or-none rule, and a call
         # with too many arguments says which have no parameter
         pre = "import std.mem\nfn f(c: []u8) bool {\n    "
         d = self.diag(pre + "mem.eql(u8, c)\n}\n", "T0101")

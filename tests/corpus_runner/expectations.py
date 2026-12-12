@@ -39,7 +39,7 @@ class Expectations:
         # expect-message (file or None for this file, code, line, text).
         self.messages: list[tuple[str | None, str, int, str]] = []
         self.problems: list[str] = []  # malformed headers (test bugs)
-        # Phase 5f: how a run test's program runs and what its
+        # How a run test's program runs and what its
         # standard error must be.  ``stderr`` None: unchecked; ``stdin``
         # None: /dev/null.
         self.stderr: str | None = None
@@ -48,11 +48,11 @@ class Expectations:
         self.has_run_args = False
         self.run_env: list[tuple[str, str]] = []
         self.run_timeout: float | None = None  # `// run-timeout: SECONDS`, unscaled
-        # Phase 6a: `// c-source: FILE.c` -- C files (relative to
+        # `// c-source: FILE.c` -- C files (relative to
         # the test) compiled with `cc -c` at each build's -O level and
         # linked through `--link-arg`.
         self.c_sources: list[str] = []
-        # Phase 6b: `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`
+        # `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`
         # -- `charmc bindgen` run before the build (HEADER relative to the
         # test unless absolute), MODULE written to a directory added with
         # `-I`; skipped (reported as passing) under CHARMI_SKIP_BINDGEN=1.
@@ -64,7 +64,7 @@ class Expectations:
         # runs a test whose list names neither `wasm32` nor `wasi` only when
         # it has no list: `// run-hosts: linux macos` keeps a test off wasm.
         self.hosts: list[str] = []
-        # `// expect-compiler: charmc` (phase 8za): None for every
+        # `// expect-compiler: charmc`: None for every
         # compiler.
         self.compiler: str | None = None
 

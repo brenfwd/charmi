@@ -20,7 +20,7 @@ from .util import read_source
 
 
 def lint_frozen_trees(root: str = ROOT) -> list[str]:
-    """`// expect-compiler:` in std/ or charmc/ (phase 8za): both stay
+    """`// expect-compiler:` in std/ or charmc/: both stay
     in the language the seed accepts until a later seed is cut."""
     out: list[str] = []
     for tree in ("std", "charmc"):
@@ -80,7 +80,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="compile every flag set of a test separately (no `charmc --variants`)")
     ap.add_argument("--cache-twice", action="store_true",
                     help="judge every case three times (the second build from the build cache, the third with the "
-                         "checkers' results from its `check` namespace, phase 7c) and fail if the results differ; "
+                         "checkers' results from its `check` namespace) and fail if the results differ; "
                          "at -O0, plus one run case also built with -g")
     ap.add_argument("--cache-smoke", action="store_true",
                     help="fast pre-merge subset of --cache-twice (~32 representative run/reject/test/package cases, "
@@ -101,6 +101,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "(--unit) runs in shard 1 only")
     ap.add_argument("--cache-twice-remote", type=int, default=REMOTE_EVERY, metavar="N",
                     help="with --cache-twice: every Nth case (by a stable hash of its name) is also built by a writer "
-                         "and a reader of a file:// remote with empty local caches (phase 12l); 0: none, 1: all "
+                         "and a reader of a file:// remote with empty local caches; 0: none, 1: all "
                          f"(default {REMOTE_EVERY})")
     return ap

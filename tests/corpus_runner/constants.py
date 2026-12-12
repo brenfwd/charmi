@@ -41,7 +41,7 @@ DIRECTIVE_RE = re.compile(r"^\s*//\s*((?:expect|run|c)-[a-z]+)\s*:(.*)$")
 LOCATION = r"at\s+(?:line\s+([0-9]+)|fn\s+([A-Za-z_][\w.]*))"
 EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{4})\s+" + LOCATION + r"(?:\s+in\s+(\S+))?\s*$")
 EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
-# `// expect-message: CODE at line N [in FILE]: TEXT` (phase 11a).
+# `// expect-message: CODE at line N [in FILE]: TEXT`.
 EXPECT_MESSAGE_RE = re.compile(r"^\s*([A-Z][0-9]{4})\s+" + LOCATION + r"(?:\s+in\s+([^\s:]+))?\s*:\s?(.*?)\s*$")
 # `// <- L0001` or `// <- L0001, L0002`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{4}(?:\s*,\s*[A-Z][0-9]{4})*)?")
@@ -51,7 +51,7 @@ TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{4}(?:\s*,\s*[A-Z][0-9]{4})*)"
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
                     "run-timeout",
                     "c-source", "c-bindgen", "compiler")
-# `// expect-compiler: charmc` (phase 8za): a case only the
+# `// expect-compiler: charmc`: a case only the
 # self-hosted charmc passes (language the bootstrap chain's last link does not accept); `charmc` is the only value.
 COMPILER_VALUES = ("charmc",)
 
@@ -62,7 +62,7 @@ STDLIB_NAME = "std"
 FLAGS_SIDECAR = "charmc.flags"  # extra compiler words of a package test
 # `// expect-error: CODE at line N in <std>/meta.charmi` expects an error in a
 # file of the repository's standard library (an instance of a std generic
-# reporting `@compile_error`, phase 4e): std files carry no
+# reporting `@compile_error`): std files carry no
 # `// <-` markers.
 STD_PREFIX = "<std>/"
 STD_DIR = os.path.join(ROOT, STDLIB_NAME)

@@ -30,8 +30,8 @@ def charmc(args: list[str], env: dict[str, str] | None = None) -> subprocess.Com
 # Item 6: the lexer
 
 
-# The old lexer (kept as tests/unit/lexer_reference.py while slice 5i was
-# open) gave the same token streams for every `.charmi` file of the
+# The old lexer (kept as tests/unit/lexer_reference.py while the
+# new one was open) gave the same token streams for every `.charmi` file of the
 # repository; it was deleted when the slice was ticked.  These are its
 # streams for the edge texts, frozen as sha256 digests of `token_rows` plus
 # the diagnostics.

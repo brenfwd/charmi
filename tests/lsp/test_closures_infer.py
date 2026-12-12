@@ -165,7 +165,7 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertIn("impl fn() u32", self.hover("counter(3)", 1))
 
     def test_constrained_type_argument_left_out(self):
-        # `comptime S: Shape` is inferred from `s: &S` (lane infer-type-args): the first argument fills `s`
+        # `comptime S: Shape` is inferred from `s: &S`: the first argument fills `s`
         sh = self.signature("area_of(&sq, 3)", len("area_of("))
         self.assertIn("comptime S: Shape", sh["signatures"][0]["label"])
         self.assertEqual(self.active_label(sh), "s: &S")
