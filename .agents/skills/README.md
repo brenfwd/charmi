@@ -34,6 +34,7 @@ of task, loaded only when the task calls for it.  Each skill is a directory with
 - One job per skill, and a `description` that names the moment to load it: an agent decides from that sentence
   alone.
 - Every command in a skill must run as written, and every path must exist: `tests/unit/test_agent_skills.py`
-  checks the front matter, this table, the `./x` commands and the paths the skills name.
+  checks the front matter, this table and the `./x` commands, and `tests/unit/test_docs_drift.py` the paths, std
+  names and diagnostic codes the skills mention.
 - Say what to do now.  History, reasons that no longer apply and notes to particular people do not belong here.
 - `charmi/SKILL.md` is a link to `docs/llms.md`; edit that file (skill `charmi-docs` says how it is tested).
