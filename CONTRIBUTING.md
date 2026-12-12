@@ -57,8 +57,8 @@ These are short here; [AGENTS.md](AGENTS.md) has them in full, and they bind peo
 - **Language features and std APIs must be pleasant to use**, not only correct: diagnostics point at the user's
   token and say how to fix it; style rules are lints with automatic fixes.
 - **No panics in safe code, and no new `unsafe` without a `// SAFETY:` comment** that says why it holds.
-- **Fully static.**  Everything Charmi builds links statically against LLVM-libc (libSystem on macOS).  No glibc,
-  no musl, no shared libraries.
+- **Fully static.**  Everything Charmi builds links statically against LLVM-libc (libSystem on macOS).  No other
+  libc, no shared libraries.
 - **No home-made cryptography.**  Primitives come from the vendored libraries (aws-lc) through `std.crypto`.
 - **Permissive dependencies only**, each pinned in `third_party/deps.toml` with its license text
   (`tools/third_party_licenses.py` holds the allowlist).
