@@ -25,7 +25,7 @@ def read(rel: str) -> str | None:
     try:
         with open(os.path.join(REPO, rel), encoding="utf-8") as f:
             return f.read()
-    except (UnicodeDecodeError, IsADirectoryError):
+    except (UnicodeDecodeError, IsADirectoryError, FileNotFoundError):
         return None
 
 

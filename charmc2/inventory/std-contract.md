@@ -372,7 +372,7 @@ Semantic token legend types: namespace, type, struct, enum, parameter, variable,
 
 
 ## 5. Project model
-Sources: S7.6 = docs/spec/07-unsafe-ffi-modules-standard-library.md 7.6; S8.7 = docs/spec/08-...md 8.7 (build cache); S8.6 = same, 8.6; T = docs/tooling.md; GS = docs/getting-started.md; APK = docs/design/app-packager.md; HB = `charmi help build`; HP = `charmi help package`. "(obs)" = observed by running build/bin/charmi.
+Sources: S7.6 = docs/spec/07-unsafe-ffi-modules-standard-library.md 7.6; S8.7 = docs/spec/08-compiler-architecture-and-llvm-lowering.md 8.7 (build cache); S8.6 = same, 8.6; T = docs/tooling.md; GS = docs/getting-started.md; APK = docs/design/app-packager.md; HB = `charmi help build`; HP = `charmi help package`. "(obs)" = observed by running build/bin/charmi.
 General: a table of unknown name is ignored with a note; known name with non-table value is K0001 (S7.6 Manifest). Dependency manifests' `[audit] [profile.*] [targets.*] [cache] [workspace]` are not read. Edition: `"2026"` only.
 ### 5.1 charmi.toml tables and keys
 | Table.key | Type / default | Meaning | Source |
@@ -609,7 +609,7 @@ Tests: reject corpus tests/reject/tNNNN_*.charmi named by code (e.g. t0001_*); r
 
 ### 6.6 Explain texts
 - charmc/explain/: 6 files: `README.md` plus `B0001.md`, `L0001.md`, `N0001.md`, `T0001.md`, `T0202.md` (5 explanations; probe `ls`). Matches `EXPLAINED` (codes.charmi:635). tests/charmc/test_explain.py checks each (README.md in the dir).
-- Format (charmc/explain/README.md): `# CODE: kebab-name`; prose paragraph(s); `## Example` with one ```charmi block (whole file that `charmi check` rejects with only this code); `## Fix` with prose + one block that checks clean; `## Spec` with `docs/spec/NN-name.md, SECTION`. Lines under 100 columns.
+- Format (charmc/explain/README.md): `# CODE: kebab-name`; prose paragraph(s); `## Example` with one ```charmi block (whole file that `charmi check` rejects with only this code); `## Fix` with prose + one block that checks clean; `## Spec` naming a chapter file under `docs/spec/` and a section. Lines under 100 columns.
 - `charmi explain CODE|NAME...` (probe `explain T0001`): first line `T0001 type-mismatch (error, types)` (code, name, severity, category), indented summary line `  type mismatch`, blank, then the `.md` body from the prose paragraph on (the `# heading` line is not repeated). `explain type-mismatch` prints the same. For a code in the registry without a file: output UNKNOWN (not probed).
 - Unknown: `error: no diagnostic code or name `Z9999`` + `  = help: codes look like `T0001`, names like `type-mismatch``, exit 1 (probe).
 - A diagnostic whose code is in `EXPLAINED` ends with `  = for more: charmi explain CODE` (probe, human format; absent in short/JSON, probe).
