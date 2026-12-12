@@ -10,44 +10,13 @@ from .constants import (
     DEFAULT_RUN_TIMEOUT,
     DIRECTIVE_RE,
     FAIL,
-    KNOWN_FAILURES,
     PASS,
     ROOT,
     SKIP,
-    XFAIL,
 )
 from .sampling import FULL_VARIANTS_EVERY
 from .process import REMOTE_EVERY, Result
 from .util import read_source
-
-
-def read_known_failures(path: str = KNOWN_FAILURES) -> dict[str, str]:
-    """``CASE  # reason`` lines -> {case: reason}."""
-    out: dict[str, str] = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                head, _, reason = line.partition("#")
-                name = head.strip()
-                if name != "" and not line.lstrip().startswith("#"):
-                    out[name] = reason.strip()
-    except OSError:
-        pass
-    return out
-
-
-def apply_known(r: "Result", known: dict[str, str], lint_only: bool = False) -> "Result":
-    """A listed case's failure is XFAIL; a listed case that passes fails, except under `--lint`, where a case
-    whose failure is at run time passes its lint and stays listed."""
-    if r.case.name not in known:
-        return r
-    if lint_only and r.status == PASS:
-        return r
-    if r.status == FAIL:
-        return Result(r.case, XFAIL, f"known failure ({known[r.case.name]})\n{r.detail}")
-    if r.status == PASS:
-        return Result(r.case, FAIL, "listed in tests/known_failures.txt but passes now: remove the line")
-    return r
 
 
 def lint_frozen_trees(root: str = ROOT) -> list[str]:
@@ -75,7 +44,7 @@ def lint_frozen_trees(root: str = ROOT) -> list[str]:
 
 def print_result(r: Result, verbose: bool) -> None:
     print(f"{r.status:8} {r.case.name}", flush=True)
-    if (r.status != PASS and r.status != SKIP and r.status != XFAIL) or verbose:
+    if (r.status != PASS and r.status != SKIP) or verbose:
         if r.detail != "":
             for line in r.detail.split("\n"):
                 print("    " + line)

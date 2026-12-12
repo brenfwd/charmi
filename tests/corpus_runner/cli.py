@@ -14,10 +14,10 @@ try:
 except ImportError:  # imported as tests.run_tests
     from tests import jobserver
 
-from .constants import FAIL, PASS, SKIP, TESTS_DIR, TEST_BUG, XFAIL
+from .constants import FAIL, PASS, SKIP, TESTS_DIR, TEST_BUG
 from .process import Options, REMOTE_EVERY, Result
 from .cases import TestCase, discover, select
-from .args import apply_known, build_arg_parser, lint_frozen_trees, print_result, read_known_failures
+from .args import build_arg_parser, lint_frozen_trees, print_result
 from .diagnostics import clip
 from .sampling import changed_paths, parse_flag_sets, parse_shard, select_cache_smoke, select_rotation, select_shard, touched_cases
 from .shards import run_perf_tests, run_unit_tests, unit_summary
@@ -41,7 +41,7 @@ def main(argv: list[str]) -> int:
         return run_perf_tests(args.verbose)
     if args.compiler in ("", "charmc") and not args.lint:
         # charmc, the compiler (D-1374): HEAD's charmc as the wasm route builds
-        # it (D-1951), against the expectations; its known failures are listed.
+        # it (D-1951), against the expectations.
         import compiler as charmc_compiler
         binary = charmc_compiler.charmc_binary()
         if not os.path.isfile(binary):
@@ -50,7 +50,6 @@ def main(argv: list[str]) -> int:
             return 2
         args.compiler = shlex.quote(binary)
     opts = Options()
-    opts.known = read_known_failures()
     if args.compiler != "":
         opts.compiler = shlex.split(args.compiler)
     opts.run_timeout = args.timeout
@@ -134,10 +133,9 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
             futures = [pool.submit(timed_case, c, opts) for c in cases]
             for fut in futures:
                 r, more = fut.result()
-                r = apply_known(r, opts.known, opts.lint_only)
                 results.append(r)
                 if more is not None:
-                    also.append(apply_known(more, opts.known, opts.lint_only))
+                    also.append(more)
                 print_result(r, opts.verbose)
     also_ok = True
     if len(opts.also_variants) > 0:
@@ -170,7 +168,6 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
     failed = sum(1 for r in results if r.status == FAIL)
     bugs = sum(1 for r in results if r.status == TEST_BUG)
     skipped = sum(1 for r in results if r.status == SKIP)
-    xfailed = sum(1 for r in results if r.status == XFAIL)
     if opts.lint_only:
         for problem in lint_frozen_trees():
             print(f"{TEST_BUG:8} {problem}")
@@ -193,7 +190,6 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
 
     mode = ", lint only" if opts.lint_only else ""
     skip_text = f", skipped (charmc-only): {skipped}" if skipped > 0 else ""
-    skip_text += f", known failures: {xfailed}" if xfailed > 0 else ""
     print(
         f"\n{passed} passed, {failed} failed, {bugs} test bugs"
         f" (of {len(results)} tests{mode}){skip_text}{unit_text}"

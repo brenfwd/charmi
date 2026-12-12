@@ -83,8 +83,6 @@ this chapter is the map.
   <-` markers are matched against the diagnostics (a compile error means exit 1 and an empty report).  Examples:
   tests/test/mixed.charmi (every failure description), tests/test/pkg_tests/, tests/test/early_exit.charmi (`exit` and
   a signal).
-* `tests/known_failures.txt` lists corpus cases charmc does not pass yet, `CASE  # reason`: a listed case's failure
-  counts as a known failure, and a listed case that passes fails until its line is removed.
 
 ### Running the corpus
 

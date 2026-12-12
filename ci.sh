@@ -221,8 +221,8 @@ want() {
 # (bootstrap/verify.sh: stage 1 is the wasm route's HEAD charmc,
 # built from the wasm seed's cached stage 1; stages 2 and 3 built
 # by charmc, which must be byte-identical, binaries and IR), then the corpus
-# (tests/run, tests/reject, tests/test) under the stage-2 charmc, whose
-# failures must be exactly tests/known_failures.txt.  A tier of
+# (tests/run, tests/reject, tests/test) under the stage-2 charmc, which
+# must pass every case.  A tier of
 # its own: it runs nothing else.  Every stage of bootstrap.sh is memory-capped
 # and has a timeout; the corpus run uses the job server like the full tier.
 # `--bootstrap --charmc-full` (the nightly's second half) adds the -O0

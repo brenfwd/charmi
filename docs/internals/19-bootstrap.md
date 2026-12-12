@@ -20,8 +20,7 @@
   strings.
 * CI. `./ci.sh --bootstrap`: the -O2 pair (the level of the chain's HEAD charmc, which stage 2 must equal), then
   tests/run, tests/reject and tests/test under the stage-2 charmc
-  (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/known_failures.txt`, which only
-  shrinks). `./ci.sh --bootstrap --charmc-full` adds the -O0 and -O0 -g pairs.
+  (`tests/charmc/bootstrap_corpus.py`; every case must pass). `./ci.sh --bootstrap --charmc-full` adds the -O0 and -O0 -g pairs.
 * The seed. A WebAssembly build of charmc (a release asset pinned in `third_party/deps.toml`, manifest
   `bootstrap/charmc.wasm.txt`) is the only seed; no older compiler is kept. `// expect-compiler: charmc`
   (tests/run_tests.py) marks a case only charmc passes; `--lint` rejects the directive in std/ and charmc/ (they stay
