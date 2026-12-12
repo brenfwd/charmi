@@ -26,11 +26,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 FILES = {
     "charmi.toml": '[package]\nname = "lspdemo"\n',
     "src/main.charmi": """\
-        import util
         import net.http.client
         import net.http.client as hc
-        import util.Point
         import shapes.*
+        import util
+        import util.Point
 
         pub fn main() i32 {
             let p = Point { x: 1, y: 2 }
@@ -366,7 +366,7 @@ class EmbedPackageTest(unittest.TestCase):
         data_uri = self.uri("src/data/t.txt")
         self.c.notify("textDocument/didOpen", {"textDocument": {"uri": data_uri, "languageId": "plaintext",
                                                                 "version": 1, "text": "abcdef"}})
-        self.c.change(main, 2, [{"text": self.texts["src/main.charmi"] + "\n"}])
+        self.c.change(main, 2, [{"text": self.texts["src/main.charmi"] + "// touched\n"}])
         self.assertEqual([d["code"] for d in self.c.diagnostics_for(main, 2)], ["C0201"])
         self.c.notify("textDocument/didClose", {"textDocument": {"uri": data_uri}})
         self.c.sync()
@@ -577,7 +577,7 @@ name = "checks"
 version = "1.0.0"
 ''',
     "devapp/checks/src/eq.charmi": """\
-        pub fn same(a: i32, b: i32) void { if a != b { } }
+        pub fn same(a: i32, b: i32) void { if a != b {} }
         """,
     # A package of the cache: no lock of its own, a git dependency.
     "cached/gl-0123456789ab/charmi.toml": '''[package]
@@ -672,7 +672,7 @@ class DependencyPackageTest(unittest.TestCase):
         diags = self.c.open(uri, text)
         self.assertEqual(diags, [])  # `import helper` resolves in the dependency's own view
         # A dependency module that imports a module of the root package is an error.
-        self.c.change(uri, 2, [{"text": "import main\n" + text}])
+        self.c.change(uri, 2, [{"text": text.replace("import helper\n", "import helper\nimport main\n")}])
         diags = self.c.diagnostics_for(uri, 2)
         self.assertEqual([d["code"] for d in diags], ["N0201"])
 
@@ -847,8 +847,8 @@ class LockedGitDepNavigationTest(unittest.TestCase):
             with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
                 f.write(f'[package]\nname = "app"\n\n[dependencies]\nhttp = "{gh_url}@v1.0.0"\n')
             main_src = textwrap.dedent("""\
-                import http.client
                 import com.github.foo.http.client as rclient
+                import http.client
 
                 pub fn main() i32 {
                     client.probe() +% rclient.probe()
