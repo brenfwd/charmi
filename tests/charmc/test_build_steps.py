@@ -1,4 +1,4 @@
-"""Build steps: ``@embed_dir("../web/dist", build = "...")`` and ``[[build.step]]`` (decision build-steps).
+"""Build steps: ``@embed_dir("../web/dist", build = "...")`` and ``[[build.step]]``.
 
 The fixture's build command is a shell script that appends a line to ``runs.log`` (outside its inputs) each time
 it runs, so the tests count work, never time.  Its behaviour comes from its inputs: ``web/mode`` says ``fail``

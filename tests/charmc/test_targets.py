@@ -106,7 +106,7 @@ class AliasTests(unittest.TestCase):
 
 @unittest.skipUnless(_available(), "no charmc binary")
 class DiagnosticTests(unittest.TestCase):
-    """Item 12 of docs/checklists/phase12j-fuzz-cross.md: exact texts."""
+    """Item 12 of.md: exact texts."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="charmc-targets-diag-")
@@ -166,7 +166,7 @@ def _elf_machine(path: str) -> int:
 
 @unittest.skipUnless(_available(), "no charmc binary")
 class TargetCommandTests(unittest.TestCase):
-    """Items 10 and 12 of docs/checklists/phase12j-fuzz-cross.md."""
+    """Items 10 and 12 of"""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="charmc-targetcmd-")
@@ -273,7 +273,7 @@ class TargetCommandTests(unittest.TestCase):
 
 @unittest.skipUnless(_available(), "no charmc binary")
 class TargetManifestTests(unittest.TestCase):
-    """Item 11 of docs/checklists/phase12j-fuzz-cross.md: [targets.\"TRIPLE\"] overrides."""
+    """Item 11 of.md: [targets.\"TRIPLE\"] overrides."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="charmc-target-manifest-")
@@ -344,7 +344,7 @@ class TargetManifestTests(unittest.TestCase):
 
 @unittest.skipUnless(_available() and _x86_linux() and _has_aarch64_libc(), "needs x86 Linux + aarch64 libc")
 class TargetCacheIsolationTests(unittest.TestCase):
-    """Item 13 of docs/checklists/phase12j-fuzz-cross.md: build cache isolates targets."""
+    """Item 13 of.md: build cache isolates targets."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="charmc-target-cache-")

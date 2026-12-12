@@ -1,4 +1,4 @@
-"""11x phase B (D-1833): drop the explicit type argument of `mem.swap(T, a, b)` / `mem.replace(T, dst, v)`: `T` follows
+"""11x phase B: drop the explicit type argument of `mem.swap(T, a, b)` / `mem.replace(T, dst, v)`: `T` follows
 from `a` / `dst`.  One file per invocation (re-runnable after a rebase): python3 tools/codemods/11x_comptime_arg.py FILE."""
 import re
 import sys

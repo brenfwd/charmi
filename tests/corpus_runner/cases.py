@@ -13,7 +13,7 @@ from .util import read_source
 class TestCase:
     """One test: a single ``.charmi`` file, or a package test directory
     (``root`` given, with ``charmi.toml``) built without FILE from its
-    entry module ``path`` (D-088, D-108)."""
+    entry module ``path``."""
 
     def __init__(self, kind: str, path: str, tests_dir: str, root: str | None = None):
         self.kind = kind  # "run" | "reject"
@@ -35,7 +35,7 @@ class TestCase:
         self.cwd = self.root if root is not None else ROOT
 
     def target(self) -> list[str]:
-        """The FILE argument: none for a package test (D-108)."""
+        """The FILE argument: none for a package test."""
         if self.multi:
             return []
         return [self.path]
@@ -73,7 +73,7 @@ def case_name(c: TestCase) -> str:
 
 
 def package_entry(root: str) -> str:
-    """The entry module file of the package test ``root`` (D-108): ``[package]
+    """The entry module file of the package test ``root``: ``[package]
     main`` (default ``main``) in the first of ``[source] roots`` (default
     ``src``); "" if ``charmi.toml`` cannot be read."""
     import tomllib
@@ -104,7 +104,7 @@ def is_test_file(path: str) -> bool:
     """True if the ``.charmi`` file ``path`` (not inside a multi-file test)
     is a single-file test: it has an ``// expect-*`` directive, or it
     declares ``pub fn main(`` (then the missing directives are a TEST BUG).
-    Any other file is a helper module that tests import (decisions D-088).
+    Any other file is a helper module that tests import.
     An unreadable file counts as a test, so the failure is reported."""
     try:
         text = read_source(path)
@@ -125,7 +125,7 @@ def discover(tests_dir: str = TESTS_DIR) -> list[TestCase]:
     """Every test below ``tests_dir/run`` and ``tests_dir/reject``: a
     directory with ``charmi.toml`` is one package test (nothing below it
     is a test of its own); any other ``.charmi`` file is a single-file
-    test if ``is_test_file`` says so (decisions D-088, D-108)."""
+    test if ``is_test_file`` says so."""
     cases: list[TestCase] = []
     for kind in ("run", "reject", "test"):
         base = os.path.join(tests_dir, kind)

@@ -1,4 +1,4 @@
-"""The language server and method families (decision method-family): after `x.` on a type with
+"""The language server and method families: after `x.` on a type with
 `fn [name in S]`, completion offers one method per field of `S` (not the hidden `[]` members), and hover on
 `x.get` shows the field of `S` that gives the method, with its doc."""
 

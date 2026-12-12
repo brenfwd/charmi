@@ -1,4 +1,4 @@
-"""gdb and lldb on a Charmi program built with -g (docs/debugging.md, docs/checklists/debugger.md).
+"""gdb and lldb on a Charmi program built with -g (docs/debugging.md).
 
 `charmi gdb` / `charmi lldb` load charmc/debugger/*.py; each test drives the debugger in batch mode: break at a
 function, step, list the locals, print values through the printers.  A test is skipped when its debugger is not

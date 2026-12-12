@@ -1,4 +1,4 @@
-"""8zb item 4a.2 (split-checker, D-1376): a body's comptime-region state moves out of `BodyVars` into its own owner,
+"""8zb item 4a.2 (split-checker): a body's comptime-region state moves out of `BodyVars` into its own owner,
 `bc.ct` (`sema.body.CtRegion`), which `expr.enter_ct_region` saves and `leave_ct_region` restores whole.
 
 `bc.v.ct_all` -> `bc.ct.all`, `bc.v.ct_floor` -> `bc.ct.floor`, ... (the eleven fields in FIELDS).  Only the uses are

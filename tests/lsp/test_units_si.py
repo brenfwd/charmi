@@ -1,4 +1,4 @@
-"""The language server and `f64 in m/s` (decision si-unit-symbols): the program
+"""The language server and `f64 in m/s`: the program
 checks clean without importing std.units, hover prints the unit as written,
 and completion after `in` offers the SI symbols."""
 
@@ -86,7 +86,7 @@ class UnitsSiTest(unittest.TestCase):
         self.assertIn("kg", labels)
         self.assertIn("km", labels)
         self.assertIn("N", labels)
-        # The prefixed symbols of the prefix typed (decision si-unit-prefixes):
+        # The prefixed symbols of the prefix typed:
         # `kN` after `k`, not `MN`; `km` once, from the table.
         self.assertIn("kN", labels)
         self.assertIn("kHz", labels)

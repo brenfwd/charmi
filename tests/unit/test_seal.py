@@ -1,4 +1,4 @@
-"""Sealed binaries, rung 1 (decision sealed-binaries): `env.seal()` installs a seccomp allowlist derived from the call
+"""Sealed binaries, rung 1: `env.seal()` installs a seccomp allowlist derived from the call
 graph, `charmc build --seal-report` prints it, and F0205 refuses a sealing program that reaches a C function no table
 knows.  Linux only (elsewhere the seal is a no-op)."""
 

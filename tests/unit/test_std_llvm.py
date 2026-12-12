@@ -1,4 +1,4 @@
-"""Std.llvm, the LLVM-C bindings and linear wrappers (docs/checklists/phase8a-std-llvm.md)
+"""Std.llvm, the LLVM-C bindings and linear wrappers
 .
 
 Always run (no LLVM needed):

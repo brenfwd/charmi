@@ -1,4 +1,4 @@
-"""method-macros-b (D-3060, D-3062): `io.println(&mut X, args..)` -> `X.println(args..)`, `io.print` likewise.
+"""method-macros-b: `io.println(&mut X, args..)` -> `X.println(args..)`, `io.print` likewise.
 
 Phase A (default): only where `X` is a standard stream, which already has the `println` method macro: `env.stdout()`
 / `env.stderr()` themselves, a name the same file binds to one (`var out = env.stdout()`), or a parameter declared
@@ -7,7 +7,7 @@ Phase A (default): only where `X` is a standard stream, which already has the `p
 `--all` (phase B, after the seed refresh that lets `io.Writer` carry the `println` / `print` method macros): every
 writer, and also `fmt(args..).write_to(&mut X)` -> `X.print(args..)` / `.write_to(X)` with `X` a `&mut` parameter.
 
-charmc/ and std/ are never rewritten in phase A (they must stay in the wasm seed's language, D-1953); `--count`
+charmc/ and std/ are never rewritten in phase A (they must stay in the wasm seed's language); `--count`
 prints the sites per tree, phase-B ones included, without writing.  tests/reject is left alone (its files pin
 diagnostics on the old spellings).
 

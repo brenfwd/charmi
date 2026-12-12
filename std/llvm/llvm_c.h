@@ -1,5 +1,5 @@
 /* The LLVM-C headers std/llvm/c.charmi is generated from (
- * docs/checklists/phase8a-std-llvm.md item 2; tools/gen_std_llvm.sh). */
+ *.md item 2; tools/gen_std_llvm.sh). */
 #include <llvm-c/Core.h>
 #include <llvm-c/IRReader.h>
 #include <llvm-c/Target.h>

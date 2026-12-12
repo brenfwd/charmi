@@ -1,4 +1,4 @@
-"""`--sanitize=address` and `--valgrind`: heap checking for Charmi's static executables (decision sanitizers).
+"""`--sanitize=address` and `--valgrind`: heap checking for Charmi's static executables.
 
 * SanitizeFlagTests: `--sanitize=address` instruments the code (the `--emit-obj` object calls AddressSanitizer's
   checks); a target the static runtime is not built for is F0104; another sanitizer is a usage error.

@@ -1,4 +1,4 @@
-"""8zb items 4a.3..4a.5 (split-checker, D-1376): `BodyChecker`'s state moves out of `BodyVars` (`bc.v.x`) and off
+"""8zb items 4a.3..4a.5 (split-checker): `BodyChecker`'s state moves out of `BodyVars` (`bc.v.x`) and off
 `BodyChecker` itself (`bc.x`) into owners, one per concern: `bc.exits` (4a.3), `bc.places` / `bc.results` (4a.4),
 `bc.pats` / `bc.closure` / `bc.scopes` (4a.5).
 

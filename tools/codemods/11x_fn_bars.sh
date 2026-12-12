@@ -1,5 +1,5 @@
 #!/bin/sh
-# 11x phase B (D-1831): `fn || (` -> `fn (` in the trees `charmc fmt --check` covers, one file at a time (token-only;
+# 11x phase B: `fn || (` -> `fn (` in the trees `charmc fmt --check` covers, one file at a time (token-only;
 # re-runnable after a rebase).  std needs the charmc-seed link that accepts `fn (` closures (see STATE.md).
 W=$(git rev-parse --show-toplevel) || exit 2
 cd "$W" || exit 2

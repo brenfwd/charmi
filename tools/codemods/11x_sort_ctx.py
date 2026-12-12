@@ -1,4 +1,4 @@
-"""11x phase B (D-1833): drop the two explicit type arguments of `sort.sort_ctx(T, C, xs, ctx, less)`: `T` follows from
+"""11x phase B: drop the two explicit type arguments of `sort.sort_ctx(T, C, xs, ctx, less)`: `T` follows from
 `xs: &mut List(T)` (the constructor call that made its type) and `C` from `ctx: &C`.  One file per invocation
 (re-runnable after a rebase): python3 tools/codemods/11x_sort_ctx.py FILE.  Needs a charmc that infers `T` from a
 generic struct argument (tests/run/comptime_infer_generic_struct.charmi)."""

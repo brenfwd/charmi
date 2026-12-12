@@ -2,7 +2,7 @@
 the module after the passes is split into ``CHARMI_CODEGEN_SPLIT`` partitions
 (by default at -O0, with or without -g, and -O2: as many as its size gives) whose objects ``cc -r`` combines.  The executable must not depend on the number of
 threads (``--threads``), and must behave as the one-module build.  The function bodies are made
-on worker threads too (decision sp-codegen-2): the IR text must not depend on the threads either."""
+on worker threads too: the IR text must not depend on the threads either."""
 
 from __future__ import annotations
 

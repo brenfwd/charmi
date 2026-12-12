@@ -1,4 +1,4 @@
-"""8zb item 4a.1 (split-checker, D-1376): drop a sema parameter from every function whose body never names it.
+"""8zb item 4a.1 (split-checker): drop a sema parameter from every function whose body never names it.
 
 D-1376's step 0 did this once for `bc: &mut BodyChecker`; new code brought unused ones back, and the same holds for
 `ck: &mut Checker` (a helper that only reads its other arguments).  For each function in charmc/src whose parameter

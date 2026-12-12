@@ -1,4 +1,4 @@
-"""8zb items 4a.7 / 4a.8 (split-checker, D-1376): a sema function whose only use of `ck: &Checker` / `&mut Checker`
+"""8zb items 4a.7 / 4a.8 (split-checker): a sema function whose only use of `ck: &Checker` / `&mut Checker`
 (or `bc: &mut BodyChecker`) is one owner (`ck.hir`, `ck.ts`, `bc.exits`, ...) takes that owner instead:
 `fn f(ck: &mut Checker, e: ExprId) { ck.hir.x(e) }` becomes `fn f(h: &mut Hir, e: ExprId) { h.x(e) }`, and its calls
 pass `&mut ck.hir` (`&ck.hir` for a `&Checker`).  Repeated to a fixpoint: a caller whose only use of `ck` was

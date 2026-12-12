@@ -27,7 +27,7 @@ the remaining arguments) and its ``pristine_source()`` gives the unpatched tree.
 
 ``patches`` (any entry; tools/dep_patches.py) lists patch directories applied in order to the fetched tree before
 the build; ``patch NAME`` opens a git checkout of the patched tree (build/deps-patch/NAME) to edit, one commit per
-patch, and ``patch NAME --save`` writes the commits back as the patch files (docs/internals/index.md "Patching a vendored
+patch, and ``patch NAME --save`` writes the commits back as the patch files (docs/internals/14-standard-library.md "Patching a vendored
 library").
 Stdlib only; ``./x deps`` runs it.
 """

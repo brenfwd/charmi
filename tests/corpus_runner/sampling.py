@@ -42,7 +42,7 @@ def select_shard(cases: list[TestCase], shard: tuple[int, int]) -> list[TestCase
 
 
 def select_cache_smoke(cases: list[TestCase], seed: str = "", touched: list[TestCase] | None = None) -> list[TestCase]:
-    """Deterministic ~32-case representative sample across single/multi run, reject, and test cases (D-2485);
+    """Deterministic ~32-case representative sample across single/multi run, reject, and test cases;
     a non-empty ``seed`` (--sample-seed) rotates which cases of each kind are picked."""
     quotas = {
         ("run", False): 12,

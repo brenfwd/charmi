@@ -51,7 +51,7 @@ def apply_known(r: "Result", known: dict[str, str], lint_only: bool = False) -> 
 
 
 def lint_frozen_trees(root: str = ROOT) -> list[str]:
-    """`// expect-compiler:` in std/ or charmc/ (phase 8za, D-1366): both stay
+    """`// expect-compiler:` in std/ or charmc/ (phase 8za): both stay
     in the language the seed accepts until a later seed is cut."""
     out: list[str] = []
     for tree in ("std", "charmc"):
@@ -94,7 +94,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lint", action="store_true",
                     help="only check test headers and markers; do not run the compiler")
     ap.add_argument("--compiler", default="",
-                    help="charmc (the default: HEAD's charmc from the bootstrap chain, D-1374) or a "
+                    help="charmc (the default: HEAD's charmc from the bootstrap chain) or a "
                          "compiler command")
     ap.add_argument("--timeout", type=float, default=DEFAULT_RUN_TIMEOUT,
                     help="seconds a test program may run")
@@ -109,21 +109,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "`-k run/ -k test/ --variants FLAGS` run reports)")
     ap.add_argument("--no-shared-front-end", action="store_true",
                     help="compile every flag set of a test separately (no `charmc --variants`)")
-    ap.add_argument("--check-front-unchanged", action="store_true",
-                    help="with --also-variants: also check that no flag set's back end changes the shared front "
-                         "end's CIR/HIR (tests/front_digest.py; what tests/unit/test_variants.py's "
-                         "CodegenUnchangedTests checks, which CHARMI_FRONT_DIGESTS=corpus then skips)")
-    ap.add_argument("--trap-audit", action="store_true",
-                    help="with --also-variants: also trap-audit the -O0 IR of the single-file run programs "
-                         "(tests/trap_audit_hook.py; what tests/unit/test_trap_audit.py's test_every_program checks "
-                         "for them, which CHARMI_TRAP_AUDIT=corpus then leaves out)")
     ap.add_argument("--cache-twice", action="store_true",
                     help="judge every case three times (the second build from the build cache, the third with the "
                          "checkers' results from its `check` namespace, phase 7c) and fail if the results differ; "
                          "at -O0, plus one run case also built with -g")
     ap.add_argument("--cache-smoke", action="store_true",
                     help="fast pre-merge subset of --cache-twice (~32 representative run/reject/test/package cases, "
-                         "including -g and file:// remote cache legs; D-2485)")
+                         "including -g and file:// remote cache legs)")
     ap.add_argument("--cache-sample-every", type=int, default=0, metavar="N",
                     help="with --cache-twice: judge one case in N (chosen by --sample-seed, so the picks rotate) "
                          "plus every case --touched-since names, not all of them; 0: all (the default)")

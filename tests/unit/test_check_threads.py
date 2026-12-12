@@ -1,4 +1,4 @@
-"""The per-function checkers on worker threads (decision stack-plan-and-threaded-checkers): the diagnostics
+"""The per-function checkers on worker threads: the diagnostics
 and the code do not depend on ``--threads`` -- the threaded run and the serial one (``=1``) print the
 same diagnostics, byte for byte, stop at the error limit at the same one, and emit the same LLVM IR (the range
 checks' ``proven`` flags decide which checks codegen leaves in; linearity's errdefer rewrite, which blocks

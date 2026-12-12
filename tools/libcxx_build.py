@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds libc++, libc++abi and libunwind as static archives against LLVM-libc: the C++ runtime of a
-static charmc (LLVM, clang and lld are C++; decision dlopen, step 3) and of any C++ a static program links.
+static charmc (LLVM, clang and lld are C++, step 3) and of any C++ a static program links.
 
     uv run python tools/libcxx_build.py [--arch x86_64|aarch64|all] [--jobs N] [--cache DIR] [--libc DIR]
                                         [--lto] [--profile llvm] [--keep-build]

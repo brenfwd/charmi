@@ -79,7 +79,7 @@ def error_triples(diags: list[ShortDiag], root: str, cwd: str = ROOT,
     """Distinct (file, code, line) of the diagnostics of ``severity``
     (errors by default); ``file`` relative to ``root``, a relative path in
     the output relative to the compiler's working directory ``cwd``; a std
-    line inside a function is its function chain (D-1482)."""
+    line inside a function is its function chain."""
     out: set[tuple[str, str, int | str]] = set()
     for d in diags:
         if d.severity == severity:

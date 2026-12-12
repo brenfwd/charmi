@@ -35,7 +35,7 @@ def judge_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str
 
 
 def judge_test_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -> Result:
-    """A `tests/test` case (phase 5a, D-217): ``charmc test`` prints the
+    """A `tests/test` case (phase 5a): ``charmc test`` prints the
     report the case expects and exits with its status."""
     exp = spec.exp
     expected_out = exp.output if exp.output is not None else ""
@@ -215,7 +215,7 @@ def needs_backend(expected: set[tuple[str, str, int]]) -> bool:
 
 def run_reject_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
     with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
-        bind_flags, bind_error = bindgen_modules(case, tmp, opts)  # phase 6b, D-340
+        bind_flags, bind_error = bindgen_modules(case, tmp, opts)  # phase 6b
         if bind_error != "":
             return Result(case, FAIL, "the `// c-bindgen:` bindings were not generated:\n" + bind_error)
         if needs_backend(spec.expected):
@@ -253,7 +253,7 @@ def compare_reject(
     expected: set[tuple[str, str, int]], actual: set[tuple[str, str, int]], returncode: int, stderr: str,
     entry: str,
 ) -> list[str]:
-    """Reasons a reject test failed; empty if it passed (decisions D-022).
+    """Reasons a reject test failed; empty if it passed.
     Errors are (file, code, line); ``entry`` is the file named without
     ``in FILE`` in the messages."""
     msgs: list[str] = []

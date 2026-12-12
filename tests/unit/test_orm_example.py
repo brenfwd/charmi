@@ -402,7 +402,7 @@ class QueryErrorTests(unittest.TestCase):
                 self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 
     def test_a_parameter_of_the_wrong_type_is_an_error_at_it(self) -> None:
-        # An integer of another width is taken (decision orm-int-params); text is not.
+        # An integer of another width is taken; text is not.
         proc = check("SELECT name FROM users WHERE age > $name")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         col = len(QUERY_PREFIX) + len("SELECT name FROM users WHERE age > $") + 1

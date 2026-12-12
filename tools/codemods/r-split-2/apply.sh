@@ -4,7 +4,7 @@
 set -e
 CC=${CHARMC:-$HOME/.cache/charmi-ci/charmc-O2/latest/charmc}
 for d in $(cut -f2 tools/codemods/r-split-2/moves.tsv | sort -u); do
-  [ -e "$d" ] || printf '// %s: part of the former %s split (see docs/checklists/w23-r-split-2.md).\n' \
+  [ -e "$d" ] || printf '// %s: part of the former %s split.\n' \
     "$(basename "$d" .charmi)" "$(basename "$d" .charmi | sed 's/_.*//')" > "$d"
 done
 "$CC" move --no-verify "$@" --batch tools/codemods/r-split-2/moves.tsv charmc/src

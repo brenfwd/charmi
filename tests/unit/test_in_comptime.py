@@ -1,4 +1,4 @@
-"""`@in_comptime()` (decision in-comptime): the program's code has only the run-time path.
+"""`@in_comptime()`: the program's code has only the run-time path.
 
 `if @in_comptime() { pure } else { extern }` is lowered without its comptime branch, so the function's IR calls the
 extern and has no branch on the builtin, at -O0 as at -O2.

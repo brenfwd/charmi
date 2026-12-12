@@ -1,5 +1,5 @@
 """AB5, first batch: accessors that exist only to hold the `Abort.Internal` fallback (idioms E4) return the `?&T`
-of the table lookup; every caller already writes `acc(..)?` (`Internal` is `@from(None)`, D-1660), so none changes.
+of the table lookup; every caller already writes `acc(..)?` (`Internal` is `@from(None)`), so none changes.
 `linearity.func(c, fid)` wraps `Cir.func(fid)` and goes: its 14 callers call `c.func(k.fid)?`.
 Run: ./x py tools/codemods/ab5_option_accessors.py   (a miss fails loudly and writes nothing)."""
 LL = "charmc/src/llvmir.charmi"

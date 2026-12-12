@@ -1,4 +1,4 @@
-"""8zb item 4a.6 (split-checker, D-1376): the comptime values and the report state leave sema.state's `Checker`
+"""8zb item 4a.6 (split-checker): the comptime values and the report state leave sema.state's `Checker`
 for two owners, `ck.ct` (`Comptime`, sema/ct_state.charmi) and `ck.reports` (`Reports`, sema/state.charmi).
 
 Only the uses through `ck` are rewritten (`ck.cvals` -> `ck.ct.values`, `ck.buf` -> `ck.reports.buf`); a method

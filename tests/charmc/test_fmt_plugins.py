@@ -1,4 +1,4 @@
-"""fmt plugins (decision fmt-plugins; docs/tooling.md "fmt plugins"): `charmc fmt --rule FILE` and the
+"""fmt plugins (docs/tooling.md "fmt plugins"): `charmc fmt --rule FILE` and the
 `[fmt] plugins` of charmi.toml -- lint, forbid and rewrite rules, suppression comments, exit codes and
 determinism.  The example plugin is tests/fmt_plugins/rules.charmi.
 
@@ -443,7 +443,7 @@ class MatcherTests(Tmp):
 
 
 class CodePatternTests(Tmp):
-    """`.Code` patterns with holes, statement sequences, `.Has`, `.HasParent`, `.Bind` (decision fx-pattern)."""
+    """`.Code` patterns with holes, statement sequences, `.Has`, `.HasParent`, `.Bind`."""
 
     def fmt(self, rule: str, src: str, write: bool = True) -> subprocess.CompletedProcess:
         r = self.write("r.charmi", plugin(rule))
@@ -701,7 +701,7 @@ pub fn main() void {
 
 
 class SemaTests(Tmp):
-    """Unit 3: matching over sema's types and callees (`charmc check`), decision fmt-plugins."""
+    """Unit 3: matching over sema's types and callees (`charmc check`)."""
 
     def package(self, rules_toml: str = "") -> str:
         self.write("pkg/charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["rules.charmi"]\n' + rules_toml)
@@ -783,7 +783,7 @@ class EditorParityTests(Tmp):
 
 class CodeTests(Tmp):
     """`where` and `fix` code (unit 3): the plugin is built into a program that charmc asks about each match over a
-    pipe (std.syntax `serve`, decision fmt-plugins "the wire").  One build cache for the class, so that the same
+    pipe (std.syntax `serve`"the wire").  One build cache for the class, so that the same
     plugin text is built once."""
 
     cache = ""

@@ -1,4 +1,4 @@
-"""comptime-type-infer phase B (D-1833, D-3362): drop the leading type argument of a std call when the compiler infers
+"""comptime-type-infer phase B: drop the leading type argument of a std call when the compiler infers
 it: `mem.eql(u8, a, b)` -> `mem.eql(a, b)`, `testing.expect_eq(i32, x, y)` -> `testing.expect_eq(x, y)`.
 
 Which functions: every top-level `pub fn f(comptime T: type, ...)` in std/ whose remaining parameters have no other

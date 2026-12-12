@@ -1,4 +1,4 @@
-"""errlift phase B (D-2770): a tail `Ok(<expr>?)` becomes `<expr>` where the whole-result lift applies (`E2!T` into
+"""errlift phase B: a tail `Ok(<expr>?)` becomes `<expr>` where the whole-result lift applies (`E2!T` into
 `E!T` through `@from`, or the same error type).  Only a line that is a block's last statement is rewritten.  The
 codemod does not know the result types: run it, `./x q check`, and put the failing sites in an exclude file
 (one `path:line` per line, lines of the ORIGINAL file), then re-run on a clean tree:

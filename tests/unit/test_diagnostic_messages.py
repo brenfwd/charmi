@@ -188,7 +188,7 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertIn("... 5 more frames", d.notes)
 
     def test_c0003_for_a_comptime_argument_computed_by_comptime_code(self):
-        # The signature names `T`, so the call is checked eagerly (decision comptime-lazy-instances).
+        # The signature names `T`, so the call is checked eagerly.
         d = self.only("fn pick(comptime T: type, x: T) T { x }\n"
                       "const X: u64 = {\n    var s: u64 = 0\n    var t: type = u64\n"
                       "    for i in 0..4 { s = s +% pick(t, i) }\n    s\n}\n"
@@ -665,7 +665,7 @@ class HelpTextTests(MessageTestCase):
         self.assertIn("closing delimiter", d.help)
 
     def test_s0007_hex_byte_string_help(self):
-        # decision hex-bytes-literal: a bad digit and an odd group each name the fix
+        # a bad digit and an odd group each name the fix
         d = self.diag("const A: []u8 = x\"de ag\"\n", "S0007")
         self.assertIn("invalid hex digit `g`", d.message)
         self.assertIn("hex digits are `0-9 a-f A-F`, two per byte", d.help)

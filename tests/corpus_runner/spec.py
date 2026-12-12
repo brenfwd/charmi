@@ -50,7 +50,7 @@ def load_case_files(case: TestCase) -> CaseSpec:
         if not has_directives(exp):
             spec.problems.append("a test needs an `// expect-*` directive (`// expect-exit: 0` for a run test "
                                  "with no output); a file without one and without `pub fn main` is a helper "
-                                 "module, not a test (decisions D-088)")
+                                 "module, not a test")
         return spec
     spec.problems = list(exp.problems)
     for f, code, line in exp.other_errors:

@@ -1067,7 +1067,7 @@ class TimingsTests(CacheCase):
         self.assertLess(many - few, 65_536, (few, many))
 
     def test_comptime_fold_of_distinct_values_keeps_no_copies(self) -> None:
-        """Regression guard (lane comptime-mem-2, decision comptime-value-params): a comptime fold that passes a
+        """Regression guard (lane comptime-mem-2): a comptime fold that passes a
         growing table through a helper (`add(comptime t: Table, comptime i: usize) Table`, its body one `comptime`
         block) calls one erased instance that takes the table as a parameter of comptime code.  An instance per
         call froze a copy of the table and keyed it by its canonical text each time (Tuff's split `loot_table`

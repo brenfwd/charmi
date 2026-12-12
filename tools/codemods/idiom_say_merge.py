@@ -1,4 +1,4 @@
-"""G3b unit 2 (D-3080): adjacent `say(ck, "a")?` `say(ck, "b")?` lines become one `say(ck, "ab")?`.
+"""G3b unit 2: adjacent `say(ck, "a")?` `say(ck, "b")?` lines become one `say(ck, "ab")?`.
 Only a run of lines that are each exactly `[state.]say(CK, "literal")?` with the same prefix, indentation and CK is
 merged (the diagnostic text is byte-identical).  Re-runnable.
 Usage:  uv run python tools/codemods/idiom_say_merge.py [FILE...]   (default: charmc/src); prints `FILE: N merges`."""

@@ -1,5 +1,5 @@
 """L1 (lane defer-linear): `errdefer X.m(..)` plus a hand release `X.m(..)` at the end of the same block -> one
-`defer X.m(..)` (spec 4.6, D-1620: a deferred call on a linear value runs at every exit where the value is live).
+`defer X.m(..)` (spec 4.6: a deferred call on a linear value runs at every exit where the value is live).
 
 Only the safe shape is converted, so the codemod can also run on charmc/ and std/ (phase B):
 - the errdefer's own call appears as a bare statement at its indent, and nothing but other bare releases and a tail

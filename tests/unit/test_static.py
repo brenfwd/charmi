@@ -1,5 +1,5 @@
 """Static executables linked against LLVM-libc (decisions D-447 to
-; spec 8.3; docs/checklists/phase7d-static-llvm-libc.md).
+; spec 8.3).
 
 Everything here but `RealLibcTests` runs without a built LLVM-libc: a FAKE
 libc directory (`make_fake_libc`: an `ar` archive of empty functions made with
@@ -649,12 +649,12 @@ class ProbeTests(unittest.TestCase):
                   "epoll_wait", "posix_spawnp", "memcpy", "fmod", "floor", "mmap", "getauxval", "signal", "cosh",
                   "pthread_cond_timedwait", "accept4", "eventfd", "clock_nanosleep", "pthread_attr_setstack"):
             self.assertIn(n, libc)
-        # std.sys.seccomp's raw `seccomp(2)` (decision sealed-binaries; no libc wrapper); the start-up still makes
+        # std.sys.seccomp's raw `seccomp(2)` (no libc wrapper); the start-up still makes
         # none (test_startup_maps_its_stack: it maps the main stack itself)
         self.assertIn("syscall", libc)
         for n in ("statx", "pthread_getattr_np", "pthread_attr_getstack", "pthread_attr_setstacksize",
                   "posix_spawn_file_actions_addchdir_np", "posix_spawn_file_actions_addinherit_np"):
-            self.assertNotIn(n, libc)  # D-458
+            self.assertNotIn(n, libc)  #
         self.assertNotIn("thread_main", libc)  # std's own `extern "c" fn` definition
         self.assertNotIn("EVP_CipherInit_ex", libc)
         self.assertIn("EVP_CipherInit_ex", self.lists["awslc"])

@@ -25,21 +25,9 @@
 # The corpus and its variants share one stage: each run/test case is
 # compiled once with every flag set (`charmc build|test --variants`: one
 # front end, a back end per set; tests/unit/test_variants.py checks that
-# the back end leaves the front end's output unchanged), and the variants
+# each set prints and exits as its own compile would), and the variants
 # are reported as their own list with their own count after the corpus
-# (tests/run_tests.py --also-variants).  The compiles are forked from a
-# process per compile.
-# Two unit-test checks over the same programs are done inside those
-# compiles instead of compiling the programs again (tests/corpus_hooks.py):
-# that no flag set's back end changes the shared front end
-# (--check-front-unchanged; tests/unit/test_variants.py's
-# CodegenUnchangedTests, skipped with CHARMI_FRONT_DIGESTS=corpus), and the
-# trap audit of the single-file run programs' -O0 IR (--trap-audit;
-# tests/unit/test_trap_audit.py's test_every_program audits the other
-# programs with CHARMI_TRAP_AUDIT=corpus).  When extra arguments narrow the
-# corpus (-k) or rule those checks out (--no-shared-front-end, --compiler),
-# tests/run_tests.py drops the variable and the unit test does its whole
-# check again.
+# (tests/run_tests.py --also-variants).
 #
 # The stages are independent, so they run concurrently, each with its output
 # in its own log; the logs are printed whole, one stage after another in the
@@ -667,21 +655,13 @@ elif [ -n "$quick" ]; then
 else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
-    #; from the same front end as that build.
-    # The variants' compiles also check that no flag set's back end changes
-    # the front end they share (--check-front-unchanged, tests/front_digest.py):
-    # what tests/unit/test_variants.py's CodegenUnchangedTests checks over the
-    # same cases and flag sets, which CHARMI_FRONT_DIGESTS=corpus skips; and
-    # the -O0 builds of the single-file run programs trap-audit their IR
-    # (--trap-audit, tests/trap_audit_hook.py), which tests/unit/test_trap_audit.py's
-    # test_every_program then leaves out (CHARMI_TRAP_AUDIT=corpus).
+    # from the same front end as that build.
     # `--no-variants`: the default build only; the full tier covers the variants.
     variants="-O2;-Os;-g;-O2 -g;-Os -g"
     [ -z "$no_variants" ] || variants=""
     maybe_start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_STATIC=skip \
-        CHARMI_FRONT_DIGESTS=corpus \
-        CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
-        ${variants:+--also-variants="$variants"} ${variants:+--check-front-unchanged} --trap-audit $sample_args -j "$jobs" "$@"
+        uv run --group bindgen python tests/run_tests.py --unit \
+        ${variants:+--also-variants="$variants"} $sample_args -j "$jobs" "$@"
     # The build cache: every run, reject and test case
     # judged twice, the second build from the build cache (spec 8.7), at -O0 (plus one run case with -g).  Under
     # --affected, when no cache/driver/harness file changed, --cache-smoke exercises ~32 representative cases + remote

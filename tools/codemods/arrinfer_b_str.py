@@ -1,5 +1,5 @@
-"""11w phase B (SW5, D-1829): `.write_to(dyn io.Writer(W))` -> `.write_to(W)` (write_to infers the writer type) and
-`Str.lit("text")` -> `"text"` (a string literal coerces to `Str`, D-1821).  tests/reject is left alone (its files
+"""11w phase B (SW5): `.write_to(dyn io.Writer(W))` -> `.write_to(W)` (write_to infers the writer type) and
+`Str.lit("text")` -> `"text"` (a string literal coerces to `Str`).  tests/reject is left alone (its files
 pin the diagnostics on the old spellings).
 
   uv run python tools/codemods/arrinfer_b_str.py [--write] [PATH ...]     (default: std examples tests docs)
@@ -51,13 +51,13 @@ def rewrite(s: str) -> tuple[str, int]:
             continue
         end = close_paren(s, m.end())
         arg = s[m.end() : end].strip() if end >= 0 else ""
-        # only an argument position coerces (D-1821): not a method receiver (`Str.lit("a b").split`), not `&Str.lit(..)`
+        # only an argument position coerces: not a method receiver (`Str.lit("a b").split`), not `&Str.lit(..)`
         if end >= 0 and (s[end + 1 : end + 2] == "." or s[max(m.start() - 1, 0) : m.start()] == "&"):
             continue
         if not re.fullmatch(r'"(?:[^"\\\n]|\\.)*"', arg):
             continue
         head = s[pos : m.start()]
-        # `let s = Str.lit("x")` has no expected type: annotate it, `let s: Str = "x"` (D-1821)
+        # `let s = Str.lit("x")` has no expected type: annotate it, `let s: Str = "x"`
         head = re.sub(r"(\blet\s+\w+)(\s*=\s*)$", r"\1: Str\2", head)
         out.append(head)
         out.append(arg)

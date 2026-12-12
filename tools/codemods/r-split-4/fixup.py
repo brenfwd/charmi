@@ -4,7 +4,7 @@
 2. A newer `charmc move` makes a used private item `pub(package)`; charmc/src spells it `pub` (as the seed and
    tools/style_lint.py's declaration reader expect).
 3. A moved text that spells a full path (`sema.run.Program`) needs the module's `import sema.run`.
-4. MANUAL: the lane's hand fixes (docs/checklists/w23-r-split-4.md); visibility.py re-applies its `pub` / `pub mut`."""
+4. MANUAL: the lane's hand fixes; visibility.py re-applies its `pub` / `pub mut`."""
 import glob, os, re
 
 os.chdir(os.path.join(os.path.dirname(__file__), "..", "..", ".."))

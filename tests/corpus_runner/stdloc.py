@@ -109,7 +109,7 @@ def resolve_std_location(f: str, code: str, loc: int | str, what: str) -> tuple[
         chain = sf.chains[loc - 1]
         if chain != "":
             return loc, (f"{where}: the line is in a std function; anchor it so std edits do not move it "
-                         f"(D-1482): `{code} at fn {chain} in {f}`")
+                         f": `{code} at fn {chain} in {f}`")
         return loc, ""
     found = sf.resolve(loc)
     if len(found) == 1:

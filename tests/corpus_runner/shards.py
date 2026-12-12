@@ -33,65 +33,29 @@ from .diagnostics import clip
 # (``test_lower.CallTests``); a shard missing here (a new module) counts as
 # long and starts early -- add it with its time.
 UNIT_WEIGHTS: dict[str, float] = {
-    "test_lower.SourceTests.test_corpus_lowers_with_invariants": 381, "test_harness": 329,
-    "test_fmt_roundtrip": 317, "test_phase5_1b.SweepTests.test_examples_have_no_t0905": 220,
-    "test_trap_audit.TrapAuditTests.test_every_program": 153, "test_phase5i.WorklistTests": 125,
-    "test_trap_audit.TrapAuditTests.test_every_test_executable": 122, "test_forkserver.EnvMainRunTests": 66,
-    "test_incremental.InvalidationTests": 40, "test_incremental.InteractionTests": 40,
+    "test_harness": 329, "test_incremental.InvalidationTests": 40, "test_incremental.InteractionTests": 40,
     "test_incremental.StoreTests": 15, "test_incremental.FuzzTests": 45, "test_incremental.WarmTests": 8,
-    "test_incremental.CheckCacheTests": 40, "test_incremental.CheckCacheBuildTests": 12,
-    "test_cross.StdTests": 62, "test_satisfies.StdAdoptionTests": 58, "test_std_perf": 52,
-    "test_cross.IrTests": 50, "test_phase5i.AstCacheTests": 46, "test_testing": 39,
-    "test_cross.InteractionTests": 39, "test_std_crypto.Differential": 38, "test_phase5f": 35,
-    "test_phase5_1b.SweepTests.test_std_and_its_tests_have_no_t0905": 26, "test_forkserver.ForkServerTests": 26,
-    "test_std_compress": 25, "test_phase5c": 24, "test_std_str": 23, "test_simd.CrossTests": 22,
-    "test_phase5i.RangeCheckReplayTests": 21, "test_embed": 17, "test_std_json": 17, "test_fiber.SwitchTests": 17,
-    "test_simd.IrTests": 16, "test_phase6d": 15, "test_sema": 14, "test_std_fmt.DeterminismTests": 12,
-    "test_cross.DeterminismTests": 12, "test_std_fmt.MessageTests": 12, "test_variants.VariantsCliTests": 12,
-    "test_cross.HeaderTests": 12, "test_macros.DeterminismTests": 12, "test_phase6c": 11,
-    "test_phase5h.LayerStackTests": 11, "test_fiber.StackTests": 11, "test_codegen": 10, "test_phase5d": 9.9,
-    "test_phase5h.LinearDynBoxInlineTests": 9.2, "test_std_hash": 8.8, "test_std_fmt.BoundTests": 8.4,
-    "test_std_fmt.ReviewFixTests": 8.4, "test_std_math": 8.3, "test_fmt_fuzz": 8.1, "test_quote": 7.8,
-    "test_std": 7.8, "test_phase5h.DisposablePrecheckTests": 7.7, "test_std_crypto.Rsa": 7.3,
-    "test_phase5h.RobustnessTests": 7.0, "test_reflect": 6.8, "test_satisfies.ScaleTests": 6.6,
-    "test_cross.TripleTests": 6.3, "test_bindgen": 5.9, "test_fmt": 5.8, "test_phase5i.CopyOnWriteTests": 5.5,
-    "test_std_fmt.ExpansionTests": 5.5, "test_callgraph": 5.4, "test_phase2b": 4.9, "test_simd.TargetTests": 4.8,
-    "test_phase5i.TypeMemoTests": 4.6, "test_phase4b": 4.5, "test_phase4h": 4.5,
-    "test_phase5i.PhaseTimeTests": 4.3, "test_phase2c": 4.0, "test_phase5i.ImportTests": 3.9,
-    "test_std_crypto.IrChecks": 3.8, "test_fmt_cli": 3.6, "test_packages.ReviewRegressionTests": 3.4,
-    "test_phase5h.StoredReferenceNoteTests": 3.4, "test_phase2e": 3.2, "test_phase5i.LexerTests": 3.2,
-    "test_std_crypto.Source": 3.0, "test_packages.CliTests": 2.7, "test_parser": 2.7, "test_cross.ProbeTests": 2.6,
-    "test_debuginfo": 2.6, "test_ffi": 2.3, "test_comptime": 2.1, "test_indexing": 2.1,
-    "test_satisfies.ParseTests": 1.7, "test_macros.HygieneTests": 1.5, "test_std_crypto.Signatures": 1.5,
-    "test_std_tests": 1.3, "test_ranges": 1.2, "test_phase4g": 1.0, "test_phase5i.ShapeTests": 1.0,
-    "test_macros.ArgumentErrorTests": 0.9, "test_modules": 0.9, "test_phase5_1": 0.9,
-    "test_trap_audit.AuditRuleTests": 0.9, "test_phase2a": 0.8, "test_cabi": 0.7, "test_error_sets": 0.7,
-    "test_phase2b_review": 0.7, "test_simd.FoldTests": 0.7, "test_diagnostic_messages": 0.6,
-    "test_trap_audit.TrapAuditHookTests": 0.6, "test_std_crypto.Reference": 0.5,
-    "test_variants.FrontDigestHookTests": 0.5, "test_macros.SpanTests": 0.4, "test_phase5_1b.DedupTests": 0.4,
-    "test_satisfies.NoDotTupleTests": 0.4, "test_cross.CorpusTests": 0.3, "test_lower.ControlFlowTests": 0.3,
-    "test_lower.OperandTests": 0.3, "test_lower.ProgramStructureTests": 0.3, "test_lower.ScopeTests": 0.3,
-    "test_lower.SourceTests.test_control_flow_source": 0.3, "test_lower.SourceTests.test_spec_9_2_source": 0.3,
-    "test_lower.VerifierSelfTests": 0.3, "test_macros.PerformanceTests": 0.3, "test_macros.UnsafeSiteTests": 0.3,
-    "test_packages.WarningTests": 0.3, "test_phase2_3": 0.3, "test_phase2c_review": 0.3,
-    "test_phase5_1b.MacroOriginTests": 0.3, "test_phase5_1b.NestingTests": 0.3, "test_phase5i.KindCacheTests": 0.3,
-    "test_simd.LayoutTests": 0.3, "test_borrow": 0.2, "test_fiber.StressTests": 0.2, "test_fmt_perf": 0.2,
-    "test_fmt_relocate": 0.2, "test_lexer": 0.2, "test_lower.CallTests": 0.2, "test_lower.FormatTests": 0.2,
-    "test_lower.LinearTempTests": 0.2, "test_lower.Spec92Tests": 0.2, "test_lower.StatementTests": 0.2,
-    "test_macros.ConversionTests": 0.2, "test_packages.AnalysisOptionsTests": 0.2,
-    "test_packages.ConflictTests": 0.2, "test_packages.ImportFormTests": 0.2, "test_phase2_2": 0.2,
-    "test_phase5_1b.RuleTests": 0.2, "test_linearity": 0.1, "test_packages.PackageVisibilityTests": 0.1,
-    "test_phase5h.AllocatorDepthTests": 0.1, "test_variants.CodegenUnchangedTests": 0.1,
+    "test_incremental.CheckCacheTests": 40, "test_incremental.CheckCacheBuildTests": 12, "test_cross.StdTests": 62,
+    "test_std_perf": 52, "test_cross.IrTests": 50, "test_testing": 39, "test_cross.InteractionTests": 39,
+    "test_std_compress": 25, "test_std_str": 23, "test_embed": 17, "test_std_json": 17,
+    "test_fiber.SwitchTests": 17, "test_std_fmt.DeterminismTests": 12, "test_cross.DeterminismTests": 12,
+    "test_std_fmt.MessageTests": 12, "test_variants.VariantsCliTests": 12, "test_cross.HeaderTests": 12,
+    "test_macros.DeterminismTests": 12, "test_fiber.StackTests": 11, "test_codegen": 10, "test_std_hash": 8.8,
+    "test_std_fmt.BoundTests": 8.4, "test_std_math": 8.3, "test_std": 7.8, "test_cross.TripleTests": 6.3,
+    "test_callgraph": 5.4, "test_packages.ReviewRegressionTests": 3.4, "test_packages.CliTests": 2.7,
+    "test_cross.ProbeTests": 2.6, "test_ffi": 2.3, "test_comptime": 2.1, "test_std_tests": 1.3,
+    "test_modules": 0.9, "test_trap_audit.AuditRuleTests": 0.9, "test_diagnostic_messages": 0.6,
+    "test_macros.SpanTests": 0.4, "test_cross.CorpusTests": 0.3, "test_macros.PerformanceTests": 0.3,
+    "test_fiber.StressTests": 0.2, "test_fmt_perf": 0.2,
 }
 UNKNOWN_WEIGHT = 1000.0
 
 # Long modules (of tests/unit or tests/lsp) run as one process per TestCase
 # class, and the classes listed here as one process per test method (each
 # process repeats only the module's import and the class's setUpClass).
-SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants",
-                 "test_cross", "test_phase5_1b", "test_phase5i", "test_simd", "test_satisfies", "test_features",
-                 "test_macros", "test_math_hash", "test_packages", "test_std_fmt",
-                 "test_phase5h", "test_fiber", "test_incremental"}
+SPLIT_MODULES = {"test_trap_audit", "test_units", "test_variants", "test_cross", "test_simd", "test_satisfies",
+                 "test_features", "test_macros", "test_math_hash", "test_packages", "test_std_fmt", "test_fiber",
+                 "test_incremental"}
 SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests", "SweepTests"}
 
 # Corpus-wide shards run as N shards each (``name#K/N``), shard K with
@@ -395,7 +359,7 @@ def run_perf_tests(verbose: bool) -> int:
     os.environ.pop("CHARMI_PERF", None)
     os.environ.pop("CHARMI_QUICK", None)
     # The budgets time the compiler, not a replay of a compile from the build
-    # cache (D-440): only the parsed files (as when they were calibrated, D-287).
+    # cache: only the parsed files (as when they were calibrated).
     os.environ["CHARMI_CACHE_ONLY"] = "ast"
     t0 = time.monotonic()
     proc = subprocess.run([sys.executable, "-c", LIST_PERF_TESTS, os.path.join(TESTS_DIR, "unit")],

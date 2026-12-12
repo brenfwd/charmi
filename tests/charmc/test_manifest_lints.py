@@ -1,4 +1,4 @@
-"""Package lints of charmi.toml, enforced on every check, build and test (decision manifest-lints):
+"""Package lints of charmi.toml, enforced on every check, build and test:
 `[lints] max_file_lines` (X0103, `// fmt-allow: too-long-file REASON`) and `[audit] deny_unsafe` with
 `allow_unsafe` (F0002); both on in a package `charmi new` makes.
 

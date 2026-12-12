@@ -1,4 +1,4 @@
-"""std.ct's masks survive -O2 as masks (decision tls-ct-check).
+"""std.ct's masks survive -O2 as masks.
 
 LLVM recognizes ``b ^ (m & (a ^ b))`` and ``x == 0 ? -1 : 0`` and may turn
 them into a ``select`` or a conditional branch.  ``std.ct`` passes every mask

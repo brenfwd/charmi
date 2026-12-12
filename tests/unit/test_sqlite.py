@@ -1,4 +1,4 @@
-"""std.sqlite3 / std.db.sqlite (decision std-sqlite): SQLite as part of Charmi, built by tools/cdep_build.py.
+"""std.sqlite3 / std.db.sqlite: SQLite as part of Charmi, built by tools/cdep_build.py.
 
 * the pin (third_party/deps.toml) is well formed and std/sqlite3.charmi was generated from that version;
 * the package tests/sqlite (the safe API against in-memory databases, `sqlite_version()` against the pin) is built

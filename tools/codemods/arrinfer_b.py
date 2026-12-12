@@ -1,4 +1,4 @@
-"""arrinfer-b (WD1, D-2680): `name: [N]T = [a, b, ...]` -> `name: [_]T = [a, b, ...]` when the literal has exactly N
+"""arrinfer-b (WD1): `name: [N]T = [a, b, ...]` -> `name: [_]T = [a, b, ...]` when the literal has exactly N
 elements.  Declarations whose literal length differs, repeat literals (`[x] ** N`) and `[0]T = []` are left alone.
 
   uv run python tools/codemods/arrinfer_b.py            # dry run: lists every declaration it would change

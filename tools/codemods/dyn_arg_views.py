@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`f(dyn I(&mut x))` -> `f(&mut x)`; `f(dyn I(&x))` -> `f(&x)` (decisions dyn-arg-views).
+"""`f(dyn I(&mut x))` -> `f(&mut x)`; `f(dyn I(&x))` -> `f(&x)`.
 
 A call argument `&x` / `&mut x` for a `dyn I` parameter is made into the view implicitly.  Only a `dyn I(&..)`
 that is a whole argument (after `(` or `,`, before `,` or `)`) of a call that is not an enum constructor
