@@ -8,7 +8,9 @@ the failure or needs a static proof; there is no unwinding, no `unwrap`, no `ass
 - **Errors are ordinary enums.**  `E!T` is `Result(T, E)`.  Variants may carry payloads, linear ones included.
 - **Inferred sets.**  `!T` in a return type asks the compiler to infer `E` as the union of every error enum the body
   can propagate, plus every `error.Name` it writes.  The set is a generated, flattened enum named `fnname.Error`.
-  Variants of equal name and equal payload are one member; one name with two payloads is `T0902`.  Only enums widen:
+  A member is keyed by its source enum and variant name, so `A.Truncated(u32)` and `B.Truncated(u8)` are two
+  members; the same variant reached by two paths is one.  A bare `.Truncated` pattern that fits two members is
+  `T0902`; qualify it (`A.Truncated(n)`).  Only enums widen:
   a tuple or integer error does not.  `!T` is allowed only on a function or closure result, where there is a body to
   infer from (`I0002` elsewhere).  Mutually recursive functions share a fixpoint; using a set's variants before it
   is resolved is `T0903`.
@@ -19,8 +21,9 @@ the failure or needs a static proof; there is no unwinding, no `unwrap`, no `ass
 - **`@from` lifts.**  A marker before a variant says which source types become it: `@from Io(IoError)` (payload),
   `@from(AllocError) OutOfMemory` (payload-free: the free source is dropped).  Exactly one variant lifts a given
   source (`T0904`).  An inferred set lifts variant by variant: each of its errors is the target's own (same name and
-  payload) or a variant of a source enum one `@from` names.  Lifting acts only at `?` and at `Err(e)` under an expected `E!T` (and a whole `E2!T` result
-  coerces to an expected `E!T`), never on a bare `E2` value, and is one step unless the outer enum names a nested lift.
+  payload) or a variant of a source enum one `@from` names.  Lifting acts only at `?` and at `Err(e)` under an
+  expected `E!T` (and a whole `E2!T` result coerces to an expected `E!T`), never on a bare `E2` value, and is one step
+  unless the outer enum names a nested lift.
 - **Boundaries.**  `let x = r else |e| { .. }` handles an error in place: `x` is the value, `e` the error, the block
   leaves, and `return Err(e)` lifts as `?` does.
 - **Hand-back errors.**  An error that returns a value with it, `(E, T)!R`, propagates `E` through `?` when every
@@ -34,8 +37,8 @@ the failure or needs a static proof; there is no unwinding, no `unwrap`, no `ass
 - **Reporting.**  `main` returning `Err(e)` prints `error: ` and the value's `{}` form when its type has one (or the
   payload's, for an inferred set), else the variant name, and exits 1.  `IoError` carries the operation, target and
   errno of a named operation (`open "config.toml": no such file or directory (ENOENT)`) while staying a 16-byte
-  copyable value: the target text
-  lives in a fixed lock-free ring and the error holds a slot handle.  `e.is(.NotFound)` tests the portable kind.
+  copyable value: the target text lives in a fixed lock-free ring and the error holds a slot handle.
+  `e.is(.NotFound)` tests the portable kind.
 - **Compile-time errors** from libraries (`@compile_error`) report at the user's code (see macros.md).
 
 ## Why
@@ -48,13 +51,12 @@ like any other return.
 **Inferred sets** (Zig's idea) remove the declaration where the function is small and its callers only propagate.
 Declared enums stay for public APIs, where the set of errors is a contract.
 
-**`@from` exists because adapter code dominated.**  Before it, the compiler had about 3,000 `oom(..)` calls through
-28 module-private adapters, and a game server rewrapped `IoError` by hand 19 times plus 33 `map_err`s through 14
-adapter functions.  `@from` is explicit to declare and implicit to use: one attribute on the variant says which
-errors may become it, and no code appears at the `?`.  The reader of the enum sees every conversion; the reader of
-the function sees only the propagation.  Restricting lifting to `?` and `Err(e)` is where Rust's `From` acts too,
-and keeps an `IoError` from silently passing as a `ConnError` argument.  Lifting is one step so there is no search
-and no ambiguity.
+**`@from` exists because adapter code dominates.**  Without it, a large program fills with `oom(..)` calls and
+module-private adapter functions that rewrap `IoError` by hand through `map_err`.  `@from` is explicit to declare and
+implicit to use: one attribute on the variant says which errors may become it, and no code appears at the `?`.  The
+reader of the enum sees every conversion; the reader of the function sees only the propagation.  Restricting lifting
+to `?` and `Err(e)` is where Rust's `From` acts too, and keeps an `IoError` from silently passing as a `ConnError`
+argument.  Lifting is one step so there is no search and no ambiguity.
 
 **Errors carry their context.**  A bare errno reaches the user as `error: Os`, which is useless.  Go's `PathError`
 names the operation and file; Rust's `io::Error` does not, and crates such as `fs-err` add it; Zig's error sets carry

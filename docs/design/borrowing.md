@@ -1,7 +1,7 @@
 # Borrowing
 
-Spec: 4.4 (borrows and view types), 4.6 (`defer` and borrows).  Checker: `charmc/src/checkers/borrow.charmi` and `borrow_fn.charmi`, on the mid-level
-IR, using per-function escape summaries.
+Spec: 4.4 (borrows and view types), 4.6 (`defer` and borrows).  Checker: `charmc/src/checkers/borrow.charmi` and
+`borrow_fn.charmi`, on the mid-level IR, using per-function escape summaries.
 
 ## The rule
 
@@ -23,9 +23,9 @@ the compiler can compute, the borrow checker computes them:
 - **Escape summaries.**  For each function, two bit sets over its parameters: *result* (a reference passed through
   this parameter may be part of the return value) and *stored* (it may be kept beyond the call: written through a
   parameter, a static, an untracked pointer, an extern function or a thread).  A parameter in neither set is
-  borrowed for the call only.  A newcomer's first programs hit the opposite rule, where any `&mut` method of a struct
-  with a slice was assumed to keep every slice argument; `lexer.skip(seps.as_slice())` followed by `seps.push(..)`
-  was an error although `skip` only reads.  Summaries are computed callee-first and only ever filter the older
+  borrowed for the call only.  Without summaries, any `&mut` method of a struct with a slice would be assumed to keep
+  every slice argument, and `lexer.skip(seps.as_slice())` followed by `seps.push(..)` would be an error although
+  `skip` only reads.  Summaries are computed callee-first and only ever filter the older
   type-based rule, so no call is coarser than the signature alone would be.
 - **Boundary annotations only where no body is visible.**  `@noescape` on an interface member, a `fn` type or an
   extern pointer parameter is a promise (checked against every implementation, `B0103`); `@escapes` pins a summary
@@ -39,8 +39,7 @@ the compiler can compute, the borrow checker computes them:
 - **Two-phase call borrows.**  A `&mut` argument (the receiver `v.push(..)`, an explicit `&mut x`, a `&mut` place
   passed on) is evaluated left to right but only *reserved* until the call.  Later arguments may read or change the
   place (`v.push(v.len())`).  At the call all borrows activate at once as fresh `&mut`s: `f(&mut s, &mut s)` is
-  `B0001`.  The earlier approximation created the receiver borrow last, which evaluated the place in the wrong order.
-- **No self-reference.**  Storing a borrow of memory behind `*p` into the value behind the same `*p`
+  `B0001`.- **No self-reference.**  Storing a borrow of memory behind `*p` into the value behind the same `*p`
   (`self.data = self.path[0..2]`) is `B0101`: the value's owner can move it, and the reference would dangle.  Rust
   refuses the same.  Storing a position instead is the help.
 - **Constant borrows are static.**  `&5` or a borrow of a literal tuple is the address of one read-only static, so it

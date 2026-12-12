@@ -1,14 +1,17 @@
 # Range proofs
 
-Spec: section 5 (5.1 to 5.3), section 3's primitive types table (`Range`).  Checker: `charmc/src/checkers/ranges.charmi` and `ranges_fn.charmi`, a forward dataflow on the
-mid-level IR, per function.
+Spec: section 5 (5.1 to 5.3), section 3's primitive types table (`Range`).  Checker:
+`charmc/src/checkers/ranges.charmi` and `ranges_fn.charmi`, a forward dataflow on the mid-level IR, per function.
 
 ## The rule
 
-Safe code cannot panic, trap or invoke undefined behavior.  Every operation that could fail at run time either
-returns a value describing the failure or needs a **static proof**.  The proof is found by *range analysis*:
+Safe code cannot panic or invoke undefined behavior.  Every operation that could fail at run time either returns a
+value describing the failure or needs a **static proof**, with one exception: plain `+ - *` and unary `-` need no
+proof.  The proof is found by *range analysis*:
 
-- `a + b`, `a - b`, `a * b`, unary `-`: the exact result interval must lie in the type (`P0101`).  The wrapping forms
+- `a + b`, `a - b`, `a * b`, unary `-`: always allowed.  Where the exact result interval lies in the type the
+  operation costs nothing; otherwise it traps when it overflows (a message with the location on stderr, exit status
+  101, in every build mode).  In a function marked `@no_trap` an unproven one is `P0101` instead.  The wrapping forms
   `+% -% *%`, `checked_*` and `saturating_*` are always allowed.
 - `a / b`, `a % b`: the divisor's interval excludes 0 (`P0102`); signed also needs the dividend to exclude `MIN` or
   the divisor to exclude -1 (`P0103`).
@@ -21,11 +24,15 @@ returns a value describing the failure or needs a **static proof**.  The proof i
 
 ## Why a proof and not a run-time check
 
-A run-time check needs a failure path, and in a language with no panics and no unwinding the only failure path is
-a value.  Forcing `Option` through every `+` and every index is unusable; trapping is a panic by another name.  A
-proof makes the *common* code, a guarded index or a bounded loop, free of both checks and failure paths, and moves
+A run-time check needs a failure path, and in a language with no unwinding the only recoverable failure path is a
+value.  Forcing `Option` through every index, division and shift is unusable, and a trap is a panic by another name.
+A proof makes the *common* code, a guarded index or a bounded loop, free of both checks and failure paths, and moves
 the rare unproven case to the source where the programmer picks the semantics (wrap, saturate, check).  It also
 removes the bounds checks from the generated code and lets the backend attach `!range` metadata.
+
+Plain `+ - *` are the one exception.  Proving every addition would make ordinary code unwritable, and a silent wrap
+would hide bugs, so an unproven overflow is a deterministic trap that never wraps and is never undefined.  Code that
+must not trap says so with `@no_trap`, which turns each unproven operation into `P0101`.
 
 ## Why simple intervals
 
@@ -78,9 +85,8 @@ fact across: a free, copyable type laid out as `T`, whose values are the `T` in 
 
 ## Alternatives rejected
 
-- **Arithmetic only on constants** (the first checkpoint's rule).  Fine for a demo, unusable for real loops.  It was
-  kept only until the interval analysis arrived.
-- **Run-time checks that panic**, or checked arithmetic everywhere: see above.
+- **Arithmetic only on constants.**  Fine for a demo, unusable for real loops.
+- **Run-time checks that panic** for indexing, division and shifts, or checked arithmetic everywhere: see above.
 - **Refinement types with an SMT solver** (Dafny, SPARK, Liquid Haskell).  Complete for more programs but slow,
   fragile under small edits, and requires contracts; the guard `if i < xs.len()` is the whole proof here.
 - **A `@len_of` attribute for container accessors.**  Reading the body needs no annotation and keeps std free of
@@ -101,5 +107,5 @@ fact across: a free, copyable type laid out as `T`, whose values are the `T` in 
 ## What would change the answer
 
 A recurring, common pattern the intervals cannot prove, such as two differences through a temporary, would justify
-extending the relational facts (they were added once already).  A need to prove properties across calls without
+extending the relational facts.  A need to prove properties across calls without
 `Range` types would justify summaries of integer facts, computed like the borrow summaries.

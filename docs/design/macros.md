@@ -32,8 +32,7 @@ a function in a position that expects code is expanded in place, and the result 
   expansion of `m`".  `@compile_error_at(span, msg)` stops the expansion at a token, node, field row, type or element.
   `@caller_span()` names the call that reached a library function, and a `@compile_error` raised inside std reports at
   the user's innermost call into std.
-- **Limits.**  Expansion nests at most 128 deep (the 129th level is `M0003`) and shares the comptime quota.
-  Walking code is charged per token before it runs, so a tree that shares its groups cannot evade the quota.  Two
+- **Limits.**  Expansion nests at most 128 deep (the 129th level is `M0003`).  Two
   calls whose code differs in any observable way (spans and line breaks included) are two instances.
 - **Module-level macros** run first, per module in import order, before constants, signatures and bodies.  They
   cannot generate imports (those are resolved before macros run) and a non-macro call at module level is an error.

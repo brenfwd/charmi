@@ -6,9 +6,9 @@ Runner: `charmi test` (`charmc/src/tools/testrun.charmi`, `doctest.charmi`); lib
 ## The rule
 
 - A test is a `test "name" { ... }` block in the module it tests, with that module's private items in scope.  It may
-  take no parameter, `env: Env`, `alloc: Allocator`, or both; any other parameter list is X0002.  Its body is a
-  `!void` body, so `?` works.  An `Env` parameter is a fresh environment, consumed like any linear parameter; the
-  `Allocator` is the process allocator.
+  take no parameter, `env: Env` (or `&Env`), `alloc: Allocator`, or both, written `test "name" (alloc: Allocator) { ..
+  }`; any other parameter list is `X0002`, and a test with parameters needs `import std.testing`.  Its body is a
+  `!void` body, so `?` works.  An `Env` parameter is a fresh environment; the `Allocator` is the process allocator.
 - **Each test runs in its own process.**  A failure, a crash or a leak cannot leak into another test.
 - **Leaks fail the test.**  After a test returns `Ok` the runner reads the allocator's live blocks; any makes it fail
   with `leaked N allocations (B bytes)`.  A failed test reports its error, not its leaks.
@@ -26,21 +26,16 @@ Runner: `charmi test` (`charmc/src/tools/testrun.charmi`, `doctest.charmi`); lib
   (`std.sim.seed()`); the fiber scheduler seeds itself from it and picks the next fiber at random from the run
   queue, so every interleaving point of a fiber program (they switch only where they park) is covered.  A failure
   prints `replay: charmi test FILES --sim --seed 0xN --exact --filter "name"`.  Without `--sim` the queue is FIFO.
-  Planned rungs: a virtual `env.clock()`, fault knobs, `--seeds N` with kept regression seeds, in-memory network and
-  file system behind `Env`, and record/replay of every `Env` result.
 - **Compiler and repository tests.**  Programs that must run live in `tests/run`, programs that must be rejected in
   `tests/reject` with the diagnostic they expect, language-server tests in `tests/lsp`.  No test asserts a measured
   duration or sleeps for another process; tests synchronize on events or inject a clock.
-- **Gate tiers.**  The pre-push gate runs the stages a change affects (an oracle skips programs whose compiler
-  inputs did not change); the full tier runs on the trunk after each push.  The performance stage runs serially
-  and last, because its budgets need the machine to themselves.  The full gate took 36 to 47 minutes under load;
-  affected-stage selection brought a front-end-only change to about 15.
 
 ## Why
 
 - One process per test keeps a crash, a leaked allocation or global state from corrupting the next test, and makes a
   failing test reproducible alone (a replay line names one test and one seed).
-- Leak checking in the runner turns the allocator's accounting (exact when no allocation is in flight) into a property every test gets for free.
+- Leak checking in the runner turns the allocator's accounting (exact when no allocation is in flight) into a property
+  every test gets for free.
 - Doc examples as tests need no wrapper `main`, keep exact spans in diagnostics and cost no extra compile.  Rejected:
   rustdoc-style separate programs and hidden `#` lines (what the reader sees is what runs).
 - A manual clock and a seeded scheduler make timing and interleaving a function of inputs, not of the machine, so a
@@ -53,17 +48,16 @@ Runner: `charmi test` (`charmc/src/tools/testrun.charmi`, `doctest.charmi`); lib
 - **A separate `ManualClock` type.**  The scheduler's clock field and every user of it would need a sum type.
 - **An environment variable for shuffling.**  More to remember than `--shuffle` and `--seed`, which follow Go's
   `-shuffle=on|N` and Cargo's `--shuffle`.
-- **Running every stage on every push.**  Too slow at the rate lanes gate.
 
 ## Consequences
 
-- `--sim` covers only fiber scheduling and the manual clock for now; code that reads the OS clock, network or file
-  system through `Env` is not yet simulated.
+- `--sim` covers only fiber scheduling and the manual clock; code that reads the OS clock, network or file system
+  through `Env` is not simulated.
 - A manual clock is meaningful only when every waiter is on one scheduler; tests that wait on other threads use no
-  timers.  `--sim` does not randomize timer ties; a `test sim "name" (world)` block was deferred.
+  timers.  `--sim` does not randomize timer ties.
 - A decimal `--seed` also shuffles test order; a replay tolerates that because each test runs in its own process.
 
 ## What would change the answer
 
-The simulation rungs listed above are the planned growth.  Per-test processes are the isolation guarantee; dropping
+Per-test processes are the isolation guarantee; dropping
 them would need another way to keep one test's crash or leak from reaching the next.
