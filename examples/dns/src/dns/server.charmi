@@ -4,17 +4,25 @@
 // listener's backlog before `accept`, so every blocking call has its data already coming.
 package dns
 
-import dns.msg
-import dns.msg.*
+import dns.msg.DNS
+import dns.msg.Header
+import dns.msg.Outcome
+import dns.msg.Question
+import dns.msg.RCODE_FORMERR
+import dns.msg.RCODE_NOTIMP
+import dns.msg.RCODE_NXDOMAIN
+import dns.msg.RCODE_OK
+import dns.msg.Record
+import dns.msg.TYPE_A
+import dns.msg.TYPE_AAAA
+import dns.msg.Zone
+import dns.msg.answer
+import dns.msg.write_query
 import dns.name.Name
 import dns.tcp
 import dns.tcp.Link
 import dns.tcp.ServeError
-import std.env.Env
 import std.io
-import std.io.IoError
-import std.mem
-import std.net
 import std.net.Ipv4Addr
 import std.net.Ipv6Addr
 import std.net.Shutdown
@@ -25,7 +33,8 @@ import std.net.UdpSocket
 import std.pipe
 import std.str.fmt
 import std.wire
-import std.wire.*
+import std.wire.In
+import std.wire.Out
 
 /// Everything the demo can fail with (std.wire's and std.pipe's errors share variant names, so each is wrapped).
 pub const DemoError = enum {
@@ -33,36 +42,23 @@ pub const DemoError = enum {
     @from Pipe(pipe.Error),
     @from Serve(ServeError),
     @from Io(IoError),
-    @from(mem.AllocError) OutOfMemory,
-    BadOrigin,
+    @from(AllocError) OutOfMemory,
+    /// A zone origin or a query name that is not a valid domain name.
+    BadName,
 }
 
 /// The zone: two names, one with an IPv6 address too, and `big.example.com` with 40 addresses (a response over
 /// 512 bytes).
-pub fn demo_zone(alloc: mem.Allocator) DemoError!Zone {
-    errdefer var z = Zone.init(alloc, "example.com") ?? return Err(DemoError.BadOrigin)
-    let _ = z.add_a("www.example.com", [93u8, 184, 216, 34])?
-    let _ = z.add_aaaa("www.example.com", [
-        0x26u8,
-        0x06,
-        0x28,
-        0,
-        0x2,
-        0x20,
-        0,
-        1,
-        0x2,
-        0x48,
-        0x18,
-        0x93,
-        0x25,
-        0xc8,
-        0x19,
-        0x46,
-    ])?
-    let _ = z.add_a("mail.example.com", [10u8, 0, 0, 25])?
+pub fn demo_zone(alloc: Allocator) DemoError!Zone {
+    errdefer var z = Zone.init(alloc, "example.com") ?? return Err(DemoError.BadName)
+    _ = z.add_a("www.example.com", [93u8, 184, 216, 34])?
+    _ = z.add_aaaa(
+        "www.example.com",
+        Ipv6Addr.init(0x2606, 0x2800, 0x220, 1, 0x248, 0x1893, 0x25c8, 0x1946).octets(),
+    )?
+    _ = z.add_a("mail.example.com", [10u8, 0, 0, 25])?
     for k in 0usize..40 {
-        let _ = z.add_a("big.example.com", [10u8, 1, 0, k.truncate(u8)])?
+        _ = z.add_a("big.example.com", [10u8, 1, 0, k.truncate(u8)])?
     }
     Ok(z)
 }
@@ -70,7 +66,7 @@ pub fn demo_zone(alloc: mem.Allocator) DemoError!Zone {
 /// One line for a response: `id 7: NOERROR, 1 answer, tc=false` and one line per record.
 pub fn describe(resp: []u8, w: dyn io.Writer) DemoError!void {
     var r = In { pos: 0 }
-    let h = read(DNS, Header, resp, &mut r)?
+    let h = wire.read(DNS, Header, resp, &mut r)?
     let rc = match h.flags.rcode {
         RCODE_OK => "NOERROR",
         RCODE_NXDOMAIN => "NXDOMAIN",
@@ -81,9 +77,9 @@ pub fn describe(resp: []u8, w: dyn io.Writer) DemoError!void {
     fmt("id {}: {}, {} answers, tc={}, {} bytes\n", h.id, rc, h.an, h.flags.tc, resp.len).write_to(
         w,
     )?
-    for _ in 0..h.qd { let _ = read(DNS, Question, resp, &mut r)? }
+    for _ in 0..h.qd { _ = wire.read(DNS, Question, resp, &mut r)? }
     for _ in 0..h.an {
-        let rec = read(DNS, Record, resp, &mut r)?
+        let rec = wire.read(DNS, Record, resp, &mut r)?
         if h.an > 3 { continue }
         w.print("  {} {} ttl {}: ", rec.name, type_name(rec.rtype), rec.ttl)?
         if rec.rtype == TYPE_A and rec.rdata.len == 4 {
@@ -97,7 +93,6 @@ pub fn describe(resp: []u8, w: dyn io.Writer) DemoError!void {
             w.print("?\n")?
         }
     }
-    Ok()
 }
 
 fn type_name(t: u16) []u8 {
@@ -110,34 +105,33 @@ fn type_name(t: u16) []u8 {
 
 /// UDP: ask `server` (answered by `answer`, `udp = true`) from `client` and print the response.
 pub fn ask_udp(
+    alloc: Allocator,
     zone: &Zone,
     server: &mut UdpSocket,
     client: &mut UdpSocket,
     id: u16,
     name: []u8,
     qtype: u16,
-    alloc: mem.Allocator,
     w: dyn io.Writer,
 ) DemoError!void {
     defer var q = Out.init(alloc)
     defer var out = Out.init(alloc)
-    let n = Name.parse(name) ?? return Err(DemoError.Io(IoError.Os(22)))
+    let n = Name.parse(name) ?? return Err(DemoError.BadName)
     write_query(&mut q, id, &n, qtype)?
     let to = server.local_addr()?
-    let _ = client.send_to(q.as_slice(), to)?
+    _ = client.send_to(q.as_slice(), to)?
     var buf: [1500]u8 = [0u8] ** 1500
     let (got, from) = server.recv_from(&mut buf)?
     let o = answer(zone, buf.slice(0, got) ?? "", true, &mut out)?
-    if o == Outcome.Replied { let _ = server.send_to(out.as_slice(), from)? }
+    if o == Outcome.Replied { _ = server.send_to(out.as_slice(), from)? }
     let (m, _) = client.recv_from(&mut buf)?
     w.print("udp ")?
     describe(buf.slice(0, m) ?? "", w)?
-    Ok()
 }
 
 /// Accept one connection and serve it until the client closes its sending side; the connection is closed on return
 /// (the client's reads end there).
-fn serve_connection(zone: &Zone, listener: &mut TcpListener, alloc: mem.Allocator) DemoError!usize {
+fn serve_connection(alloc: Allocator, zone: &Zone, listener: &mut TcpListener) DemoError!usize {
     var served = listener.accept()?
     defer served.close()
     defer var slink = Link.init(alloc)
@@ -148,11 +142,11 @@ fn serve_connection(zone: &Zone, listener: &mut TcpListener, alloc: mem.Allocato
 /// TCP: connect to `listener`, send each query, close the sending side, serve the connection (`serve_stream`) and
 /// print the responses.
 pub fn ask_tcp(
+    alloc: Allocator,
     zone: &Zone,
     env: &Env,
     listener: &mut TcpListener,
     queries: []([]u8, u16),
-    alloc: mem.Allocator,
     w: dyn io.Writer,
 ) DemoError!void {
     var client = TcpStream.connect(env.net(), listener.local_addr()?)?
@@ -161,42 +155,41 @@ pub fn ask_tcp(
     defer var out = Out.init(alloc)
     var id: u16 = 100
     for (name, qtype) in queries {
-        let n = Name.parse(name) ?? return Err(DemoError.Io(IoError.Os(22)))
+        let n = Name.parse(name) ?? return Err(DemoError.BadName)
         out.clear()
         write_query(&mut out, id, &n, qtype)?
         clink.write_frame(out.as_slice())?
-        id +%= 1
+        id += 1
     }
     clink.flush_to(&mut client)?
     client.shutdown(Shutdown.Write)?
-    let n = serve_connection(zone, listener, alloc)?
+    let n = serve_connection(alloc, zone, listener)?
     w.print("tcp: served {} queries on one connection\n", n)?
     while clink.read_frame(&mut client)? is Some(resp) {
         w.print("tcp ")?
         describe(resp, w)?
     }
-    Ok()
 }
 
 /// The whole demo, printed to `w`.
-pub fn run(env: &Env, alloc: mem.Allocator, w: dyn io.Writer) DemoError!void {
+pub fn run(env: &Env, w: dyn io.Writer) DemoError!void {
+    let alloc = env.allocator()
     defer let zone = demo_zone(alloc)?
-    let at = SocketAddr.parse("127.0.0.1:0") ?? return Err(DemoError.Io(IoError.Os(22)))
+    let at = SocketAddr.lit("127.0.0.1:0")
     var server = UdpSocket.bind(env.net(), at)?
     defer server.close()
     var client = UdpSocket.bind(env.net(), at)?
     defer client.close()
     var listener = TcpListener.bind_addr(env.net(), at)?
     defer listener.close()
-    ask_udp(&zone, &mut server, &mut client, 1, "www.example.com", TYPE_A, alloc, w)?
-    ask_udp(&zone, &mut server, &mut client, 2, "WWW.EXAMPLE.COM", TYPE_AAAA, alloc, w)?
-    ask_udp(&zone, &mut server, &mut client, 3, "nope.example.com", TYPE_A, alloc, w)?
-    ask_udp(&zone, &mut server, &mut client, 4, "big.example.com", TYPE_A, alloc, w)?
+    ask_udp(alloc, &zone, &mut server, &mut client, 1, "www.example.com", TYPE_A, w)?
+    ask_udp(alloc, &zone, &mut server, &mut client, 2, "WWW.EXAMPLE.COM", TYPE_AAAA, w)?
+    ask_udp(alloc, &zone, &mut server, &mut client, 3, "nope.example.com", TYPE_A, w)?
+    ask_udp(alloc, &zone, &mut server, &mut client, 4, "big.example.com", TYPE_A, w)?
     let queries: [_]([]u8, u16) = [
         ("big.example.com", TYPE_A),
         ("mail.example.com", TYPE_A),
         ("www.example.com", TYPE_AAAA),
     ]
-    ask_tcp(&zone, env, &mut listener, &queries, alloc, w)?
-    Ok()
+    ask_tcp(alloc, &zone, env, &mut listener, &queries, w)?
 }
