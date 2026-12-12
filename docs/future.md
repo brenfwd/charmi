@@ -188,13 +188,13 @@ what a sub-300 ms re-check needs.
 - **The language server is the first user:** an editor keeps the query database in memory across edits, so the win
   shows there before the command-line cache stores it on disk.
 
-## Sealed binaries: a sandbox derived from the capability closure
+## Sealed binaries: what is left
 
-A Charmi binary is fully static and every effect starts at an `Env` capability, so the compiler knows which syscalls
-the program can make, often with which arguments.  `charmi build --seal` would emit a seccomp / Landlock / `pledge`
-policy from that closure and install it at the start of `main`, so a compromised parser cannot open a socket the
-program never asked for.  The policy cannot drift from the code because it is derived from it; a program that
-narrows its own capabilities (a `Net`-less worker) gets a smaller set.
+A Charmi binary is fully static and every effect starts at an `Env` capability, so the compiler knows which system
+calls the program can make.  `env.seal()` installs a seccomp allowlist derived from that closure, and `charmc build
+--seal-report` prints it ([by example 58](by-example/58-sealed-binaries.md)).  Left to build: file-path rules
+(Landlock); narrowing the allowlist to what is reachable after the `seal()` call instead of in the whole program;
+and `@seal.forbid(.Exec)`, which would make the absence of a capability a claim the compiler checks.
 
 ## Fault sweep: every fallible site fails once
 
@@ -308,7 +308,23 @@ level derived from the public API's difference between two versions; locks of de
 check a new revision against every revision still running.
 
 **`std.rpc`.**  Streams (server, client and bidirectional); a Noise transport next to TLS; concurrency across
-connections of one server.
+connections of one server; seams for authentication and policy beyond mutual TLS (tokens, trust on first use),
+quotas, load balancing and retries.
+
+**`std.http` and the `web` package.**  TLS in the server, HTTP/2, one scheduler per core, connection pooling in the
+client, middleware as route tuples; precompressed assets, a typed `fetch` client generated from the route table, a
+client-certificate provider for `web.auth`, and session replay ([proposal](proposals/pkg-replay.md)).
+
+**`std.db.orm`.**  PostgreSQL and MySQL dialects beside SQLite: the grammar and the type tables are per dialect by
+design ([docs/design/sql-compiler.md](design/sql-compiler.md)).
+
+**`std.sync`.**  Cancellation as an error of `recv` and `send`, a deadline on a scope, `select` arms for a scope's
+cancellation and for a socket becoming readable, and a broadcast channel whose slow receivers learn how many values
+they missed.
+
+**`std.table`.**  A struct type built from a table's columns at compile time, so that each row is a typed struct.
+
+**`std.crypto`.**  A FIPS mode: a build that links aws-lc's validated module and refuses the primitives outside it.
 
 **`std.wire`.**  A version table for ids that change between protocol versions, so one message type serves several
 versions of a protocol with the right id for each.
@@ -316,6 +332,42 @@ versions of a protocol with the right id for each.
 **`std.cli`.**  A `NAME.toml(5)` man page for the config file; completions of the config file's keys; a cross-field
 `check` method on the options struct; `cli.reload` for a running daemon; `charmi run --env-file`; arrays of tables in
 the config file; per-option `[file: key]` notes in `--help`.
+
+## Growable stacks for recursion
+
+`@recursive(max_depth = N)` bounds the stack of a recursive function and turns a deeper call into an error value.
+`@recursive(grow)` would grow the stack in segments on demand instead.  The attribute and the `max-grow-stack`
+setting are parsed, but the run time behind them is not built: using it is the error F0204.
+
+## Importing C headers
+
+Today C is reached through `extern "c"` declarations, `@repr(c)` types, `@link` and the declarations `charmi bindgen`
+writes from a header.  [docs/proposals/c-interop.md](proposals/c-interop.md) designs the next step: importing a
+header directly, a per-library file of ownership facts, and C handles as linear values.
+
+## Typestate declarations
+
+`@sealed linear` types with consuming methods express typestates today
+([docs/design/linear-sugar.md](design/linear-sugar.md)).  A declarative form would generate the state types and
+their transitions from one table.
+
+## Deterministic simulation beyond the scheduler
+
+`charmi test --sim` seeds the fiber schedulers, and a manual clock gives virtual time.  Next: a virtual
+`env.clock()`, an in-memory network and file system, fault injection, a sweep over many seeds in one command, and
+recording an `Env` to replay it.
+
+## More of `charmi code`
+
+Queries for callers and implementations, structural search and rewrite, extract and inline refactorings, filters on
+`find` and `diag`, stable names for fixes and the sites they apply to, and a daemon that keeps checked modules in
+memory across commands and workspaces.
+
+## More of `charmi package`
+
+A Windows target (an archive layout, a service wrapper, an installer); generated CI workflows; `tar.zst` archives;
+more sections in the generated man page and a page for the config file; PowerShell completions; a software bill of
+materials; notarization on macOS.
 
 ## Recursive comptime builders
 
