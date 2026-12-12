@@ -1,100 +1,72 @@
-// The `Env` capability (spec 7.3): `pub fn main(env: &Env) !void` receives
-// the process's only `Env`, a bundle of capabilities, by reference.  Its
-// accessors all take `&Self`, so `env.stdout()`, `env.fs()` and a
-// `List(String)` from `env.allocator()` live side by side.
-//
-// A container whose release cannot fail gets `defer x.deinit()` right
-// after it is made: it runs at every exit (spec 4.6).  A handle whose
-// `close()` can fail gets an `errdefer` for the error exits and an
-// explicit `close()?` on the normal path, which disarms the `errdefer`.
-//
+// The `Env` capability: `main(env: &Env)` gets the process's stdout, file
+// system, clock, allocator and process spawner.  The program writes a file
+// through a `BufWriter`, reads it back line by line and whole, lists a
+// directory, reports a missing file and carries on, reads a child process's
+// output and does `Duration` arithmetic.  Containers use `defer var`; handles
+// whose `close()` can fail use `errdefer` plus `close()?`.
 // Run it with `charmi run examples/29_env_io.charmi`.
-//
-// The program makes a scratch directory under /tmp named with
-// `process.id()`, writes a file through `BufWriter(File, 256)`, reads it
-// back line by line through a `BufReader` and once more whole with
-// `read_to_string`, counts a `Dir` listing, reports a missing file (`e.is(.NotFound)`; `{}` names the
-// operation, the path and the errno) and continues, runs `/bin/sh -c 'echo child'` reading its piped
-// stdout before `wait`, measures a monotonic elapsed time (checked, not
-// printed, so the output is deterministic), shows `Duration` arithmetic,
-// closes every handle, releases its containers and removes the directory.
 
-import std.collections.List
 import std.fs
 import std.fs.Dir
 import std.fs.File
 import std.fs.path
 import std.io
-import std.io.IoError
-import std.mem.Allocator
 import std.process
 import std.str
-import std.str.Str
-import std.str.String
 import std.str.fmt
 import std.time.Duration
 
 const LINES: []u8 = "alpha\nbeta\ngamma delta\n"
 
 pub fn main(env: &Env) !void {
-    run(env)
-}
-
-fn run(env: &Env) !void {
+    var out = env.stdout()
     let start = env.clock().now()
-    scratch(env)?
-    let out = env.stdout()
-    let later = env.clock().now()
-    let ordered = later.since(start).is_some()
-    out.print(
-        if ordered { "elapsed time is non-negative\n" } else { "the clock went backwards\n" },
-    )?
+    scratch(env, &mut out)?
+    // Checked, not printed, so the output is deterministic.
+    let ordered = env.clock().now().since(start).is_some()
+    out.println("elapsed time is {}", if ordered { "non-negative" } else { "negative" })?
     let d = Duration.from_millis(1500).checked_add(Duration.from_micros(250)) ?? Duration.ZERO
     let short = d.saturating_sub(Duration.from_secs(2))
-    var o = env.stdout()
-    o.println(
+    out.println(
         "1.5 s + 250 us = {} us; minus 2 s saturates to zero: {}",
         d.as_nanos() / 1000,
         short.is_zero(),
     )?
-    o.println("live allocations: {}", env.alloc_stats().live_allocations)
+    out.println("live allocations: {}", env.alloc_stats().live_allocations)?
 }
 
 // The scratch paths and the list of lines, all released when it returns.
-fn scratch(env: &Env) !void {
+fn scratch(env: &Env, out: &mut io.Stdout) !void {
     let a = env.allocator()
     defer let dir = fmt("/tmp/charmi-29-{}", process.id()).to_string(a)?
     defer let file = path.join(a, dir.as_bytes(), "notes.txt")?
-    var lines = List(String).init(a)
-    defer lines.deinit()                 // one deep `deinit()` frees every String
-    work(env, dir.as_bytes(), file.as_bytes(), &mut lines)
+    defer var lines = List(String).init(a)   // one deep `deinit()` frees every String
+    work(env, out, dir.as_bytes(), file.as_bytes(), &mut lines)
 }
 
 // Borrows everything.
-fn work(env: &Env, dir: []u8, file: []u8, lines: &mut List(String)) !void {
-    var out = env.stdout()
-    let w = dyn io.Writer(&mut out)
+fn work(env: &Env, out: &mut io.Stdout, dir: []u8, file: []u8, lines: &mut List(String)) !void {
     let fs = env.fs()
     fs.create_dir(dir)?
-    w.print("made a scratch directory\n")?
+    out.print("made a scratch directory\n")?
     write_notes(fs, file)?
     let size = fs.stat(file)?.size()
-    w.print("notes.txt: {} bytes\n", size)?
-    read_lines(fs, file, lines, w)?
-    w.print("{} lines in a List(String)\n", lines.len())?
-    whole(lines.alloc, fs, file, w)?
-    w.print("entries in the directory: {}\n", count_dir(fs, dir)?)?
+    out.print("notes.txt: {} bytes\n", size)?
+    read_lines(fs, file, lines, out)?
+    out.print("{} lines in a List(String)\n", lines.len())?
+    whole(lines.alloc, fs, file, out)?
+    out.print("entries in the directory: {}\n", count_dir(fs, dir)?)?
     match File.open(fs, "/tmp/charmi-29-no-such-file") {
         Ok(f) => f.close()?,
         Err(e) => {
             if not e.is(.NotFound) { return Err(e) }
-            w.print("{}; carrying on\n", &e)?
+            out.print("{}; carrying on\n", &e)?
         },
     }
-    child(env, lines.alloc, w)?
+    child(env, lines.alloc, out)?
     fs.remove_file(file)?
     fs.remove_dir(dir)?
-    w.print("removed the scratch directory\n")
+    out.print("removed the scratch directory\n")
 }
 
 // The `File` is closed on every path.
@@ -113,32 +85,42 @@ fn buffered(f: &mut File) IoError!void {
     bw.close()
 }
 
-fn read_lines(fs: &fs.Fs, file: []u8, lines: &mut List(String), w: dyn io.Writer) !void {
+fn read_lines(fs: &fs.Fs, file: []u8, lines: &mut List(String), out: &mut io.Stdout) !void {
     var f = File.open(fs, file)?
     errdefer f.close()
     defer var line = List(u8).init(lines.alloc)
-    each_line(&mut f, &mut line, lines, w)?
+    each_line(&mut f, &mut line, lines, out)?
     f.close()
 }
 
-fn each_line(f: &mut File, line: &mut List(u8), lines: &mut List(String), w: dyn io.Writer) !void {
+fn each_line(
+    f: &mut File,
+    line: &mut List(u8),
+    lines: &mut List(String),
+    out: &mut io.Stdout,
+) !void {
     var br = io.BufReader(File, 8).init(f)
     loop {
         line.clear()
         let n = br.read_until(b'\n', line)?
         if n == 0 {
-            return Ok({})
+            return Ok()
         }
         let text = Str.from_utf8(str.trim(&line))?
         lines.push(String.from(lines.alloc, text)?)?
-        w.print("line {}: {} ({} bytes)\n", lines.len(), text, n)?
+        out.print("line {}: {} ({} bytes)\n", lines.len(), text, n)?
     }
 }
 
-fn whole(a: Allocator, fs: &fs.Fs, file: []u8, w: dyn io.Writer) !void {
+fn whole(a: Allocator, fs: &fs.Fs, file: []u8, out: &mut io.Stdout) !void {
     defer var s = String.init(a)
     let n = fs.read_to_string(file, &mut s)?
-    w.print("read_to_string: {} bytes, {} newlines, same text: {}\n", n, s.count("\n"), s == LINES)
+    out.print(
+        "read_to_string: {} bytes, {} newlines, same text: {}\n",
+        n,
+        s.count("\n"),
+        s == LINES,
+    )
 }
 
 fn count_dir(fs: &fs.Fs, dir: []u8) IoError!usize {
@@ -156,7 +138,7 @@ fn count_entries(d: &mut Dir) IoError!usize {
 }
 
 // Runs `/bin/sh -c 'echo child'`, reading its piped stdout before `wait`.
-fn child(env: &Env, a: Allocator, w: dyn io.Writer) !void {
+fn child(env: &Env, a: Allocator, out: &mut io.Stdout) !void {
     let argv: [_][]u8 = ["/bin/sh", "-c", "echo child"]
     var cmd = process.Command.init(&argv)
     cmd.stdout = process.Stdio.Pipe
@@ -169,8 +151,8 @@ fn child(env: &Env, a: Allocator, w: dyn io.Writer) !void {
     }
     let st = c.wait()?
     let said = buf.slice(0, n) ?? ""
-    w.print("the child said: {}", Str.from_utf8(said)?)?
-    w.print("the child exited successfully: {}\n", st.success())?
+    out.print("the child said: {}", Str.from_utf8(said)?)?
+    out.print("the child exited successfully: {}\n", st.success())?
 }
 
 fn read_pipe(p: process.ChildStdout, buf: []mut u8) IoError!usize {

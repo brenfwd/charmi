@@ -53,14 +53,14 @@ Numbers 32, 34, 40 and 53 and up are not used.
 | `18_generics.charmi` | `comptime T: type` generics, a type constructor `Pair(A, B)`, a fixed-capacity `Stack(T, N)` |
 | `19_reflection.charmi` | `T.fields`, `T.variants`, `T.kind_of`, `T.has`, `comptime for` / `if`, `@compile_error` |
 | `20_tokens_quote.charmi` | code as values: `quote`, `$x` splices, repetitions, `Ast(.Expr)`, `std.meta.ast` |
-| `21_macros.charmi` | macros: statements spliced into a `!T` function, a brace-argument DSL, hygienic `gensym` |
+| `21_macros.charmi` | macros: statements spliced into a `!T` function, a brace-argument DSL, a hygienic `gensym` swap |
 | `22_interfaces.charmi` | interfaces with static dispatch: default methods, constants, `@satisfies`, `T.satisfies` |
 | `23_dyn_views.charmi` | `dyn I` views: heterogeneous arrays, default methods through the table, upcasts, no heap |
 | `24_testing.charmi` | `test` blocks and `std.testing`: `expect_eq`, `expect_err`, a linear value in a test |
-| `25_heap.charmi` | `Gpa`, `Box`, `Arena`, `FixedBuffer`, refused allocations handing a linear value back |
+| `25_heap.charmi` | `Gpa`, `Box` freed by `defer`, a reset `Arena`, `FixedBuffer`, `try_init` handing a value back |
 | `26_linear_dyn.charmi` | `linear dyn I`: boxed jobs consumed exactly once, a boxed writer closed on every path |
-| `27_collections.charmi` | `Slab`, `Map`, `Deque`, `PriorityQueue`, `List`, sorting, draining linear elements |
-| `28_strings_fmt.charmi` | `Str`, `String`, `fmt` widths and alignment, `char_indices`, parsing, `StrBuf` |
+| `27_collections.charmi` | `Slab`, `Map`, `Deque`, `PriorityQueue`, `List` under `defer var`, sorting, a linear drain |
+| `28_strings_fmt.charmi` | `Str`, `String`, `fmt` widths and alignment, `char_indices`, parsing, `StrBuf`, word counts |
 | `29_env_io.charmi` | the `Env` capability: files, directories, a child process, `Duration`, `defer` / `errdefer` |
 | `30_math_hash.charmi` | `std.math`, `std.float`, SHA-2, MD5, CRC-32, SipHash, compile-time digests |
 | `31_errdefer.charmi` | `errdefer` for a file and a list owned together; a refused `try_push` handing a box back |
