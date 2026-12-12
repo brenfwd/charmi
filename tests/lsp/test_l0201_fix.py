@@ -1,5 +1,5 @@
 """L0201 quick fix: `defer { if o is Some(v) { v.m() } }` around a linear `?T` becomes `defer o.m()`
-(decisions D-option-release).  Other L0201 blocks get no such fix."""
+.  Other L0201 blocks get no such fix."""
 
 from __future__ import annotations
 

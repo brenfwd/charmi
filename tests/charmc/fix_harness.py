@@ -74,7 +74,7 @@ def rewrite(rule_args: list[str], text: str, cwd: str) -> str:
 
 # The built-in rules that rewrite code the compiler rejects, and the error their `before` must fail with.
 REJECTED_BEFORE = {
-    "option-release": "error[T0806]",  # `errdefer if x is Some(v) { v.deinit() }` (D-option-release)
+    "option-release": "error[T0806]",  # `errdefer if x is Some(v) { v.deinit() }`
 }
 
 

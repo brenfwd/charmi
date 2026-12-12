@@ -1,4 +1,4 @@
-"""The language server and `?T`'s forwarded release methods (decisions D-option-release): after `k.` on a
+"""The language server and `?T`'s forwarded release methods: after `k.` on a
 `?Key` of a linear `Key`, completion lists `Key`'s release methods (`deinit`), not its other methods."""
 
 from __future__ import annotations

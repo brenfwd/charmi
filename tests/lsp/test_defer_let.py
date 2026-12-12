@@ -1,5 +1,5 @@
-"""The language server and `defer let x = e` / `errdefer let x = e` (decisions
-D-defer-let), end to end over JSON-RPC: no diagnostics; hover on the keyword says
+"""The language server and `defer let x = e` / `errdefer let x = e`,
+end to end over JSON-RPC: no diagnostics; hover on the keyword says
 the statement binds the name and releases it where it is still live; the bound
 name has hover and its uses resolve to it."""
 

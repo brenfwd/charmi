@@ -39,7 +39,7 @@ CODE = re.compile(r"(?<![A-Za-z0-9_.-])([SNTLBPCMFKXI][0-9]{4})(?![0-9A-Za-z_])"
 STD = re.compile(r"(?<![\w./-])(std(?:\.[a-z_][a-z_0-9]*)+)(?:\.([A-Za-z_][A-Za-z_0-9]*))?")
 
 INTERNAL = (
-    ("a decision number", re.compile(r"\bD-[0-9]{3,4}\b")),
+    ("a decision number", re.compile(r"\bD-(?:[0-9]{3,4}|[a-z]+(?:-[a-z0-9]+)+)\b")),
     ("a decision name", re.compile(r"\bdecisions? [a-z0-9]+(?:-[a-z0-9]+)+\b")),
     ("a planning document", re.compile(r"\bdocs/(?:checklists|decisions)\b")),
     ("the old trunk", re.compile(r"\borigin/master\b|\bmaster-ci\b")),  # the names this check forbids
