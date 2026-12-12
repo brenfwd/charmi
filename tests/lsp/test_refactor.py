@@ -1,4 +1,4 @@
-"""`charmi code rename` and `charmi code move` (w23 sprint section 8 #4, charmc/src/lsp/refactor.charmi): renames and moves
+"""`charmi code rename` and `charmi code move` (sprint section 8 #4, charmc/src/lsp/refactor.charmi): renames and moves
 across the files of a package over the language server's reference index, Markdown ```charmi blocks included,
 checked again after writing and undone when a module got worse; and the editor's rename, which now edits the
 package's other files with the same occurrences."""
@@ -469,7 +469,7 @@ class RefactorTest(unittest.TestCase):
 
     def test_a_batch_between_new_modules_analyzes_each_root_once(self):
         # Each new module is analyzed alone.  Planning kept only the last two analyses, so a batch that went back
-        # and forth between three roots analyzed them again on every turn (126 analyses and an 8 GB peak on Tuff's
+        # and forth between three roots analyzed them again on every turn (126 analyses and an 8 GB peak on a game server's
         # 59-move batch); every root is analyzed once now.
         with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
             f.write("".join(f"\npub fn f{i}() i32 {{ {i} }}\n" for i in range(6)))
@@ -521,7 +521,7 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("has no group to split off", r.stderr)
 
     def test_a_refactor_analysis_serves_generators_from_the_cache(self):
-        # Without the `gen` cache every analysis ran every `[[build.generate]]` generator again (minutes on Tuff).
+        # Without the `gen` cache every analysis ran every `[[build.generate]]` generator again (minutes on a game server).
         with open(os.path.join(self.tmp, "charmi.toml"), "a", encoding="utf-8") as f:
             f.write('\n[[build.generate]]\nname = "tables"\nmodule = "tools.tables"\ninputs = ["data/*.csv"]\n')
         self.write("data/nums.csv", "a,1\n")

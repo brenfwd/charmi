@@ -1,4 +1,4 @@
-"""A comptime `List.leak()` result is static data (lane ct-alloc-2): tests/run/ct_alloc_leak.charmi's `SQUARES`
+"""A comptime `List.leak()` result is static data: tests/run/ct_alloc_leak.charmi's `SQUARES`
 (1,000 `u64`) and `BLOCKS` (1,000 decoded JSON objects) are private constants in the IR, not run-time code.  The
 values themselves are checked by that run test.
 

@@ -1,4 +1,4 @@
--- Fridgie's items with notes of at most 500 bytes: a CHECK that ALTER TABLE cannot add, so a rebuild (a
+-- Pantry's items with notes of at most 500 bytes: a CHECK that ALTER TABLE cannot add, so a rebuild (a
 -- hypothetical step 4, for std.db.migrate's tests).
 CREATE TABLE items (
     id             INTEGER PRIMARY KEY,

@@ -37,7 +37,7 @@ fn wait(env: &Env, req: &http.Request, res: &mut http.Response) !void {
 
 pub fn main(env: Env) !void {
     defer env.finish()
-    // ADDR: the socket-activation tests pass the port of the socket they hand over.
+    // ADDR: the socket-activation tests pass the port number of the socket they hand over.
     let addr = env.vars().get("ADDR") ?? "127.0.0.1:0"
     http.serve_with(&env, addr, &env, (http.get("/", ok), http.get("/wait", wait)))?
     Ok()

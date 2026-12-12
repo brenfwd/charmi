@@ -225,7 +225,7 @@ class TrackedReadTests(GenerateTest):
         self.assertIn("generator read `data/typo.csv`, which does not exist", err)
 
 
-# A loot-table-shaped generator (Tuff's `loot_table` decodes 1201 such files): every file of `inputs` decoded with
+# A loot-table-shaped generator (a game server's `loot_table` decodes 1201 such files): every file of `inputs` decoded with
 # `json.parse` (comptime-native), summing a field.
 JSON_GENERATOR = """import std.build.gen
 import std.heap
@@ -252,7 +252,7 @@ pub fn generate(comptime input: gen.GenInput) void {
 
 
 # The same generator with `json.decode_const` into typed structs: `f.data` is computed by the comptime loop, so
-# each call is made when the loop runs (spec 6.1); Tuff wrote its own json tape for want of this.
+# each call is made when the loop runs (spec 6.1); a game server wrote its own json tape for want of this.
 DECODE_GENERATOR = """import std.build.gen
 import std.json
 import std.meta.text
@@ -284,7 +284,7 @@ class MemoryBudgetTests(GenerateTest):
     """The comptime json pipeline stays within a memory budget: peak RSS of the compile, a count, not a time."""
 
     FILES = 400
-    BUDGET_KB = 1_500_000  # Tuff's 1201-file loot generator took 8.3 GB on the 2026-11-28 compiler.
+    BUDGET_KB = 1_500_000  # a game server's 1201-file loot generator took 8.3 GB on the 2026-11-28 compiler.
 
     def test_many_json_files_decode_within_budget(self) -> None:
         toml = TOML.replace('"data/*.csv"', '"data/loot/*.json"')

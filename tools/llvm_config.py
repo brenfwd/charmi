@@ -46,7 +46,7 @@ PIN = (22, 1)
 LINK_MODES = ("static", "cc", "dynamic")
 FALLBACK = (21, 1)
 
-# The LLVM components std.llvm needs (checklist item 4): IR, the IR
+# The LLVM components std.llvm needs (checklist): IR, the IR
 # reader, target machines, the new pass manager, the verifier, bitcode
 # writing, support, and the x86-64 and aarch64 back ends with their
 # assembly parsers (inline asm), descriptions and target infos, and the
@@ -212,7 +212,7 @@ def lld_flags(config: str) -> list[str]:
 
 
 def link_words(config: str, mode: str) -> list[str]:
-    """The linker arguments, in order (checklist item 4)."""
+    """The linker arguments, in order (checklist)."""
     words: list[str] = []
     if sys.platform == "darwin":
         return darwin_link_words(config, mode)

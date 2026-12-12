@@ -158,7 +158,7 @@ def occurrences(path: str):
 
 
 def pending_split_codes() -> set[str]:
-    """Codes the w23 mapping adds by `split` that no emitter reports yet: a later lane carves them out of their old
+    """Codes the mapping adds by `split` that no emitter reports yet: a later lane carves them out of their old
     code (tools/codes/mapping.tsv), and they are checked like any code once a call site names them."""
     with open(os.path.join(ROOT, "tools", "codes", "mapping.tsv"), encoding="utf-8") as f:
         split = {line.split("\t")[1] for line in f if line.rstrip("\n").split("\t")[5:6] == ["split"]}

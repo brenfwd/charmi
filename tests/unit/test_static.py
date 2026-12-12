@@ -1,5 +1,4 @@
-"""Static executables linked against LLVM-libc (decisions D-447 to
-; spec 8.3).
+"""Static executables linked against LLVM-libc (spec 8.3).
 
 Everything here but `RealLibcTests` runs without a built LLVM-libc: a FAKE
 libc directory (`make_fake_libc`: an `ar` archive of empty functions made with
@@ -144,8 +143,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 # the output is a copy of `$FAKE_CC_COPY`, else of the hand-made static-PIE
-# image `make_fake_cc` writes beside the script (the static-PIE check of
-# phase 7f reads it)
+# image `make_fake_cc` writes beside the script (the static-PIE check
+# reads it)
 [ -n "$out" ] && cp "${FAKE_CC_COPY:-$(dirname "$0")/fake-cc-image}" "$out"
 exit ${FAKE_CC_STATUS:-0}
 """

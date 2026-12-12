@@ -47,7 +47,7 @@ class StdTestPolicyTests(unittest.TestCase):
             if rel == os.path.join("heap", "cexport.charmi"):
                 self.assertEqual(count, 0, rel)
                 continue
-            # A submodule split out of an over-2,000-line parent (w23 r-split-5) is tested by its parent's blocks,
+            # A submodule split out of an over-2,000-line parent (r-split-5) is tested by its parent's blocks,
             # which exercise the public face; its own tests move in as the code does.
             parent = os.path.join(std, os.path.dirname(rel) + ".charmi")
             if count == 0 and os.path.dirname(rel) and os.path.exists(parent):

@@ -106,7 +106,7 @@ def reply(query: Query, rcode: int = 0, truncated: bool = False, addresses: tupl
 
 
 class FakeDns:
-    """UDP and TCP on one port of 127.0.0.1.  `events` lists (transport, name, qtype, OPT payload)."""
+    """UDP and TCP on one port at 127.0.0.1.  `events` lists (transport, name, qtype, OPT payload)."""
 
     def __init__(self, behaviours):
         self.behaviours = behaviours  # name -> function(Query, transport) -> bytes | None

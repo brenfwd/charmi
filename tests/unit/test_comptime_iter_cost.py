@@ -1,4 +1,4 @@
-"""A comptime loop's per-iteration cost stays flat (lane ct-iter).
+"""A comptime loop's per-iteration cost stays flat.
 
 `for line in str.lines(src)` at comptime once made a memory object for every
 binding of every call on every round and never reused one: 60 objects a line,

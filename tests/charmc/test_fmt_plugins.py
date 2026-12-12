@@ -738,7 +738,7 @@ class SemaTests(Tmp):
 
     def test_too_many_errors_are_printed_with_plugins_on(self) -> None:
         # The plugins' own analysis of a program with MAX_ERRORS errors stops early (`TooManyErrors`): charmc check
-        # used to end in I0001 with no diagnostic printed (w23 r-split-3).
+        # used to end in I0001 with no diagnostic printed (r-split-3).
         pkg = self.package()
         self.write("pkg/src/main.charmi",
                    "pub fn main() void {\n" + "".join(f'    let x{i}: u8 = "s"\n' for i in range(60)) + "}\n")
@@ -922,7 +922,7 @@ class CodeTests(Tmp):
 
     def test_a_standard_library_found_from_the_working_directory_builds_the_program(self) -> None:
         # A charmc with no std above its executable (a cached compiler) finds std from the working directory; the
-        # program's build runs in the cache directory, so it is handed that std, absolute (lane style-lint: the
+        # program's build runs in the cache directory, so it is handed that std, absolute (the
         # build failed with N0201 "cannot find module `std.syntax`").
         bin_dir = tempfile.mkdtemp(prefix="charmc-bin-")  # not below the `std` of the working directory
         self.addCleanup(shutil.rmtree, bin_dir, True)

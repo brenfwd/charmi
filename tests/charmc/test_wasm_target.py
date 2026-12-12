@@ -1,6 +1,6 @@
 """charmc's own wasm32-wasi build (`src/main_wasm.charmi`, the wasm seed and the VS Code server) must pass
 `charmc check`: a std module WASI cannot back (std.event, std.thread, ...) imported anywhere in its import graph is
-F0204 (wave 13's deps.charmi imported std.event).  `check` runs the whole front end, where F0204 is reported,
+F0204 (deps.charmi imported std.event).  `check` runs the whole front end, where F0204 is reported,
 so it catches what `build --target wasm32-wasi` would, without the code generation.
 
     uv run python -m unittest tests.charmc.test_wasm_target   (CHARMC=path overrides the binary)

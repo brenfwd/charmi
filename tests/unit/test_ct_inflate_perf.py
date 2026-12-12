@@ -213,7 +213,7 @@ def _run_check_stats(
 
 class ComptimeInflatePerfTest(unittest.TestCase):
     def test_scaled_gzip_templates_bounded_memory_and_bit_identity(self) -> None:
-        # 400 templates * 28.5 KiB ~= 11.4 MiB inflated (matches Tuff's 400-template benchmark).
+        # 400 templates * 28.5 KiB ~= 11.4 MiB inflated (matches a game server's 400-template benchmark).
         blob, want_len_400, want_crc_400 = _pack_templates(400, 29_184)
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "templates.bin"), "wb") as f:

@@ -1031,7 +1031,7 @@ class TimingsTests(CacheCase):
                          ["module", "items", "constants", "signatures", "generic", "bodies", "used"], err)
 
     def test_env_scope_walks_grow_linearly(self) -> None:
-        """Regression guard (lane check-perf): sema's walks of a scope's comptime entries visit that scope's entries,
+        """Regression guard: sema's walks of a scope's comptime entries visit that scope's entries,
         not every entry of the program, so doubling the generic instances about doubles the visits (a scan of
         every entry per walk quadruples them)."""
         def visits(n: int) -> int:
@@ -1045,9 +1045,9 @@ class TimingsTests(CacheCase):
         self.assertLess(big, 3 * small, (small, big))
 
     def test_comptime_loop_reuses_instance_of_large_value(self) -> None:
-        """Regression guard (lane comptime-mem): a comptime loop that passes the same large value to a `comptime`
+        """Regression guard: a comptime loop that passes the same large value to a `comptime`
         parameter on every iteration reuses the instance the first iteration made: it neither freezes a copy of
-        the value nor keeps its instance key per iteration.  Each copy was ~10 MB for a 1 MB value (Tuff's
+        the value nor keeps its instance key per iteration.  Each copy was ~10 MB for a 1 MB value (a game server's
         `loot_table` generator passes its 1.5 MB `Env` thousands of times and was killed at 8 GB).  The frozen
         copies are value cells: their peak must not grow with the iterations."""
         def peak_cells(calls: int) -> int:
@@ -1067,10 +1067,10 @@ class TimingsTests(CacheCase):
         self.assertLess(many - few, 65_536, (few, many))
 
     def test_comptime_fold_of_distinct_values_keeps_no_copies(self) -> None:
-        """Regression guard (lane comptime-mem-2): a comptime fold that passes a
+        """Regression guard: a comptime fold that passes a
         growing table through a helper (`add(comptime t: Table, comptime i: usize) Table`, its body one `comptime`
         block) calls one erased instance that takes the table as a parameter of comptime code.  An instance per
-        call froze a copy of the table and keyed it by its canonical text each time (Tuff's split `loot_table`
+        call froze a copy of the table and keyed it by its canonical text each time (a game server's split `loot_table`
         generator, ~1,200 calls, past 8 GB).  The split fold peaks like the same fold written in one body, and its
         key bytes do not grow with the calls."""
         step = "        var u = t\n        u.cells[i % 4096] = i.truncate(u32)\n        u.n +%= 1\n"
@@ -1092,7 +1092,7 @@ class TimingsTests(CacheCase):
         self.assertLess(many.get("ct_canon_bytes", 0), 2 * few.get("ct_canon_bytes", 0) + 4096, (few, many))
 
     def test_sql_query_memo_keys_stay_small(self) -> None:
-        """Regression guard (lane sql-check-perf): the typed-SQL checker passes its `Parser` (whose tokens hold
+        """Regression guard: the typed-SQL checker passes its `Parser` (whose tokens hold
         comptime-only `TokenTree`s, but no `type`) through many small helpers.  Those calls are not memoized, so no
         call encodes the whole parser and schema as a key: the canonical-text bytes do not grow with the number of
         queries (memoizing them encoded ~50 KB per `tok(p)` call, about 7 MB per query)."""

@@ -151,7 +151,7 @@ def affected(paths: list[str]) -> list[str]:
     return [s for s in ALL if s in got]
 
 
-# Corpus tests by import closure (w23 proposal 8): the std modules a change touches select the corpus tests that
+# Corpus tests by import closure (proposal 8): the std modules a change touches select the corpus tests that
 # import them, directly or through other std modules.  charmc/ is not selectable: no corpus test imports it.
 CORPUS_DIRS = ("run", "reject", "test")
 CORPUS_MANIFEST = "charmi.toml"  # a directory holding one is one package test

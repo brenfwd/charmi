@@ -47,4 +47,4 @@ cd examples/orm/demo && charmi run
   a constraint error, an UPDATE and an INSERT .. RETURNING, and the SQL a
   statement compiles to (`Db.sql()`).  Read `main` top-down.
 * `tests/unit/test_orm_example.py`: the compile errors, at their columns, and
-  run cases; `tests/run/orm_fridgie.charmi`: the SQL of a real application.
+  run cases; `tests/run/orm_pantry.charmi`: the SQL of a real application.

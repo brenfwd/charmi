@@ -941,7 +941,7 @@ class StoreTests(unittest.TestCase):
         # Entries of the old std-ast layout and a package cache.
         os.makedirs(os.path.join(lab.xdg, "charmi", "std-ast"))
         os.makedirs(os.path.join(lab.xdg, "charmi", "pkg", "git"))
-        lab.write({"xdg/charmi0/std-ast/x.pickle": "x", "xdg/charmi/pkg/git/keep": "keep"})
+        lab.write({"xdg/charmi-old/std-ast/x.pickle": "x", "xdg/charmi/pkg/git/keep": "keep"})
         c = lab.charmi(["cache", "clean"])
         self.assertEqual(c.rc, 0)
         self.assertEqual(os.listdir(os.path.join(lab.xdg, "charmi", "pkg", "git")), ["keep"])

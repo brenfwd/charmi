@@ -1,5 +1,4 @@
-"""Unit tests for: ``@embed_dir`` (spec 6.1;;
-docs/checklists/phase9a-embed-dir.md).
+"""Unit tests for: ``@embed_dir`` (spec 6.1).
 
 Every tree is written to a fresh temporary directory, so the file system cases
 (symbolic links in and out of the package, a loop, the size limit through
