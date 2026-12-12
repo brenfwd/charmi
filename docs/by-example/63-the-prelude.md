@@ -1,8 +1,8 @@
 # 63. The prelude
 
-Nine names need no `import` in any file: `List`, `Map` and `Set`, `String` and `Str`, `Allocator` and `AllocError`,
-`IoError`, and, in a file with a `test` block, `testing`. Each is imported by hundreds of files; the prelude is the
-few lines every file would otherwise open with. Everything else in std is imported as usual.
+Eleven names need no `import` in any file: `List`, `Map` and `Set`, `String`, `Str` and `fmt`, `Allocator` and
+`AllocError`, `IoError`, `Env`, and, in a file with a `test` block, `testing`. Each is imported by hundreds of files;
+the prelude is the few lines every file would otherwise open with. Everything else in std is imported as usual.
 
 ```charmi
 import std.str.fmt

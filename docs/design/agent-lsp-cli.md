@@ -15,7 +15,7 @@ grammar, one transaction engine for every write, and an optional daemon.
 ## Name and tree
 
 `charmi code VERB`.  `charmi lsp` stays the editor's stdio endpoint only.  Not `lsp`: half the tree is not LSP
-(transactions, undo, batch edits).  `charmi code --help` lists the verbs (`charmi help code` does not work).
+(transactions, undo, batch edits).  `charmi code --help` (or `charmi help code`) lists the verbs.
 
 The write commands live only under `code`: there is no top-level `charmi fix`, `charmi rename` or `charmi move`, and
 no `charmi fmt --fix`; each prints an error naming `charmi code ...` instead.  `check`, `fmt`, `doc`, `audit` and
@@ -147,8 +147,9 @@ The daemon serves several agents, worktrees and editors at once (`specs/tla/daem
   author's job.
 - **Output is the budget.**  Every call an agent makes costs the tokens of its answer, so answers are capped and say
   how to get the rest.
-- **No MCP server.**  A CLI works in every harness, hook and script and costs no tool-schema tokens per turn; a facade
-  over `--json` is small when a harness wants it.
+- **A CLI first, MCP as a facade.**  A CLI works in every harness, hook and script and costs no tool-schema tokens per
+  turn; `charmi code mcp` serves the same verbs as MCP tools for a harness that wants them, running each exactly as
+  the command line does (docs/tooling.md).
 - **Not mirrored: one method per LSP request** (hover, definition, declaration, typeDefinition, signatureHelp as five
   verbs, LSP JSON out): it costs three calls where one answers.
 - **Compared.**  gopls has `definition|references|rename` one-shot; rust-analyzer has `ssr` and `search` but no query
@@ -177,4 +178,4 @@ The daemon serves several agents, worktrees and editors at once (`specs/tla/daem
 
 - A compiler with per-module incremental analysis: the daemon's per-workspace state would shrink to invalidating the
   changed module's dependents.
-- A harness that needs a typed tool schema: an MCP facade over `--json`.
+- A harness that needs more than the MCP facade's tool schemas (streaming, resources): a richer MCP surface.

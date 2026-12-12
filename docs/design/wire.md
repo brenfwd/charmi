@@ -6,20 +6,20 @@ the right thing is the easy thing, mistakes are errors at the token, and the boi
 
 ## The rules
 
-- **A message is a struct; the wire is annotations.**  `@wire(.be)`, `@wire.field(.CStr, max = 64)`,
-  `@wire.packet(id)` and similar on the fields.  There is no schema file and no codegen step.
+- **A message is a struct; the wire is annotations.**  `@wire.field(.CStr, max = 64)`, `@wire.bits(4)`,
+  `@wire.packet(id)` and similar on the fields and types.  There is no schema file and no codegen step.
 - **Transport-agnostic.**  A codec reads from a slice, a stream, a datagram or a buffer, synchronously or on
   fibers.  Nothing in `std.wire` names a socket.  Framing is an adapter (length-prefixed, fixed size,
   datagram).
 - **The container names the protocol.**  `wire.Protocol` states every default (endianness, varint kind, bool
-  decoding, string rules, `max_len`, `max_depth`, version range); a message meets it through its container
-  (`wire.Inbound(P, ..)`, `wire.encode(P, ..)`).  There is no type-level default.
+  decoding, length prefix, `max_len`, the unit of string limits); a message meets it through the call that codes it
+  (`wire.decode(P, T, ..)`, `wire.encode(P, ..)`, `wire.dispatch(P, E, ..)`).  There is no type-level default.
 - **Limits are mandatory.**  Every length prefix has a maximum, per field or from the protocol; a field with
   neither is a compile error at the field.  Decode checks a length against the limit and the remaining input
   before allocating or slicing, so it allocates at most the smaller of the two.  Nesting is bounded.  Encode checks
   the same limits: an over-long string is an error, never a truncation.
 - **One error type with a location.**  `wire.Error` (`Truncated`, `TooLong`, `BadUtf8`, `BadBool`, `BadEnum`,
-  `UnknownId`, `WrongState`, `TrailingBytes`, `TooDeep`, `Custom`, ...) carries the field path and byte offset, and
+  `UnknownId`, `Invalid`, `TrailingBytes`, `TooDeep`, ...) carries the field path and byte offset, and
   prints as "`EncryptionRequest.public_key`: length 70000 exceeds max 1024".  `?` lifts it into the caller's error
   type through `@from`.
 - **Text is validated.**  Decode checks UTF-8 and errors; it never replaces lossily.  The unit of a string limit
@@ -30,10 +30,10 @@ the right thing is the easy thing, mistakes are errors at the token, and the boi
   input follows a per-kind policy (accept where the reference implementation does, reject for canonical-only
   protocols).
 - **Zero copy by default.**  `[]u8` and `Str` fields borrow the input, which the borrow checker enforces;
-  `String` and `List` fields are owned, for messages that outlive the buffer.
-- **Packets and versions are declared.**  `@wire.packet(id, state, dir)` on a struct; `Inbound` and `Outbound` are
-  generated dispatchers whose compile-time checks name both sides of a conflict (a duplicate id, a member in the
-  wrong state).  `@wire.since(v)` and `@wire.until(v)` make a field optional outside its range.
+  `String` fields are owned (`decode_owned`), for messages that outlive the buffer.
+- **Packets and versions are declared.**  `@wire.packet(id)` on a struct; a dispatch enum (one packet struct per
+  variant) is decoded by `dispatch` and written by `encode_packet`, and its compile-time checks name both sides of a
+  conflict (a duplicate id).  `@wire.since(v)` and `@wire.until(v)` make a field optional outside its range.
 - **Linked fields are derived on encode.**  A tag, size or count that is structure rather than meaning
   (`@wire.tagged_by`, `sized_by`, `counted_by`) is computed from the body, so a sender cannot write a header that
   disagrees with its payload; a decoded message re-encodes byte-exact.  A flag that carries meaning beyond presence

@@ -7,8 +7,9 @@ Runner: `charmi test` (`charmc/src/tools/testrun.charmi`, `doctest.charmi`); lib
 
 - A test is a `test "name" { ... }` block in the module it tests, with that module's private items in scope.  It may
   take no parameter, `env: Env` (or `&Env`), `alloc: Allocator`, or both, written `test "name" (alloc: Allocator) { ..
-  }`; any other parameter list is `X0002`, and a test with parameters needs `import std.testing`.  Its body is a
-  `!void` body, so `?` works.  An `Env` parameter is a fresh environment; the `Allocator` is the process allocator.
+  }`, and fixtures (a type with `pub fn test_fixture(t: &mut testing.Context) !Self`, such as `testing.Rng`); a
+  second `Env` or `Allocator` is `X0002`, and a parameter of another type is `C0005` ("not a test fixture").  Its
+  body is a `!void` body, so `?` works.  An `Env` parameter is a fresh environment; the `Allocator` is the process allocator.
 - **Each test runs in its own process.**  A failure, a crash or a leak cannot leak into another test.
 - **Leaks fail the test.**  After a test returns `Ok` the runner reads the allocator's live blocks; any makes it fail
   with `leaked N allocations (B bytes)`.  A failed test reports its error, not its leaks.

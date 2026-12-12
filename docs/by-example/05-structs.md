@@ -1,7 +1,7 @@
 # 5. Structs and methods
 
-A struct is a value bound with `const`. Fields come first, then constants and functions. A function whose first
-parameter is `self` is a method.
+A struct is a value bound with `const`. It holds fields, constants and functions, in any order (fields usually
+first). A function whose first parameter is `self` is a method.
 
 ```charmi
 import std.io

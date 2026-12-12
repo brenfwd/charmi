@@ -81,7 +81,7 @@ $ charmc build --seal-report app.charmi
 seal: x86_64-linux, env.seal() is reached
   allowed (23): brk clock_getres clock_gettime exit exit_group futex getpid getrandom ... tgkill write
   denied, among others: accept4 bind clone clone3 connect execve execveat fork kill listen mkdirat open ...
-  paths: not restricted (Landlock rules are a later rung)
+  paths: not restricted
 ```
 
 Check the report in as a golden to see a change that newly reaches `execve`
