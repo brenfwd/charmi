@@ -109,7 +109,7 @@ class UnfinishedStageReportTests(unittest.TestCase):
 
 
 class XTestArgsTests(unittest.TestCase):
-    """B4: `-k VALUE` pairs stay with the unittest modules; ci.sh's GATE_TESTS split the same way."""
+    """B4: `-k VALUE` pairs stay with the unittest modules."""
 
     def route(self, *args: str) -> str:
         env = dict(os.environ, CHARMI_X_NO_SLICE="1", CHARMI_X_DRY_RUN="1")
