@@ -1,7 +1,7 @@
 ## Web front ends: `web`
 
 `web` ships a browser front end inside the one static binary that serves its API (design:
-docs/proposals/std-web.md).  It sits on std.http's routes and fibers and adds four things, each one line in the
+docs/design/std-web.md).  It sits on std.http's routes and fibers and adds four things, each one line in the
 common case:
 
 ```charmi

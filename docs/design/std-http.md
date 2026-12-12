@@ -1,14 +1,12 @@
 # std.http: an HTTP/1.1 server and client
 
-Status: first release (lanes std-http and std-http-2, wave 23).  Checklist: `docs/checklists/w23-std-http.md`.
-
 ## Why
 
-`examples/http` is a bounded, sans-io request parser and a single-threaded loopback demo; `examples/45_static_site`
-hand-writes a response head.  A real program (agentio: a phone UI over an agent server) needs concurrent
-connections, routing, JSON in and out, streaming responses (Server-Sent Events), long-poll handlers, embedded static
-files, bearer tokens, graceful shutdown, and an HTTPS client for Web Push.  None of that should be written again in
-each program.
+A bounded, sans-io request parser and a single-threaded loopback demo (`examples/http`) and a hand-written response
+head (`examples/45_static_site.charmi`) are not a server.  A real program (a phone UI over an agent server) needs
+concurrent connections, routing, JSON in and out, streaming responses (Server-Sent Events), long-poll handlers,
+embedded static files, bearer tokens, graceful shutdown, and an HTTPS client for Web Push.  None of that should be
+written again in each program.
 
 ## What it reuses
 
@@ -17,15 +15,15 @@ each program.
 | Concurrency | `std.fiber`: one fiber per connection on a `Scheduler`; blocking-style code, parks on I/O |
 | Sockets | `fiber.Listener` / `fiber.Conn` (non-blocking `std.net`), `fiber.connect` (works on and off fibers) |
 | Shutdown | `std.os.signal.listen` into an `Inbox(Signal)`, `fiber.select` on listener + inbox (example 46's shape); a sealed `sync.Channel` as the broadcast to connections and the background task (`fiber.select_consumer`, with the idle timeout as its deadline) |
-| Request parsing | `examples/http/src/http/parse.charmi` (the example's limits and statuses), moved to `std/http/parse.charmi`; `examples/http` now imports it |
+| Request parsing | `std/http/parse.charmi` (bounded limits and statuses); `examples/http` imports its `Limits` |
 | JSON | `json.encode` (reflection) for responses, `json.decode_text` for request bodies |
 | Static files | `@embed_dir` / `std.embed.Entry` (sha256 computed by the compiler = ETag) |
 | TLS client | `std.crypto.tls.ClientConfig` (aws-lc; system roots, SNI, host check) over a `fiber.Conn` |
 
 ## Before and after
 
-Before (examples/45_static_site, abridged): a hand-written head reader, header scanner, target parser, status lines
-in string literals, a 2048-byte head limit, one request per connection, no keep-alive, no bodies:
+Before (`examples/45_static_site.charmi`, abridged): a hand-written head reader, header scanner, target parser, status
+lines in string literals, a 2048-byte head limit, one request per connection, no keep-alive, no bodies:
 
 ```charmi
 fn handle(conn: Conn) IoError!void {
@@ -38,7 +36,6 @@ fn handle(conn: Conn) IoError!void {
         None => { c.print("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")? },
         Some(path) => match SITE.entry(path) { ... 20 lines of status lines and ETag handling ... },
     }
-    Ok()
 }
 ```
 
@@ -51,17 +48,14 @@ const SITE = @embed_dir("site")
 
 fn hello(req: &http.Request, res: &mut http.Response) !void {
     res.text("hello\n")
-    Ok()
 }
 
 fn site(req: &http.Request, res: &mut http.Response) !void {
     res.file(req, SITE.entry(req.param("path") ?? ""))  // 404, 304 on a matching If-None-Match, or the bytes
-    Ok()
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
-    http.serve(&env, "127.0.0.1:8080", (http.get("/hello", hello), http.get("/{*path}", site)))
+fn serve_site(env: &Env) !void {
+    http.serve(env, "127.0.0.1:8080", (http.get("/hello", hello), http.get("/{*path}", site)))
 }
 ```
 
@@ -77,23 +71,20 @@ fn notifier(app: &App, stop: http.Stop) void {
     }
 }
 
-http.serve_with_task(&env, addr, &app, routes, notifier)
+http.serve_with_task(env, addr, &app, routes, notifier)
 ```
 
 A JSON API with state (handlers with three parameters get `&S` first; mutation goes through `Cell`/`fiber.lock`
 since every connection's fiber holds the same `&S`):
 
 ```charmi
-const Todo = struct { id: u64, title: String }
-
 fn add(app: &App, req: &http.Request, res: &mut http.Response) !void {
     let user = req.bearer()?                       // 401 without `Authorization: Bearer ...`
     let todo = req.json(NewTodo)?                  // 400 on a bad body
     res.status(201).json(&app.insert(user, todo)?)
-    Ok()
 }
 
-http.serve_with(&env, addr, &app, (
+http.serve_with(env, addr, &app, (
     http.get("/todos/{id}", get_todo),
     http.post("/todos", add),
 ))
@@ -109,14 +100,13 @@ fn events(app: &App, req: &http.Request, res: &mut http.Response) !void {
     while rx.recv() is Ok(ev) {                    // parks this fiber only
         sse.send("update", ev.text())?             // multi-line data is split into `data:` lines
     }
-    Ok()
 }
 ```
 
 Client (Web Push: one HTTPS POST with headers and a body):
 
 ```charmi
-let r = http.fetch(&env, endpoint, http.Fetch {
+let r = http.fetch(env, endpoint, http.Fetch {
     method: "POST",
     headers: &[("TTL", "60"), ("Authorization", vapid), ("Content-Encoding", "aes128gcm")],
     body: payload,
@@ -143,15 +133,13 @@ coding) and the connection closes.  The chunked body is scanned incrementally (s
 1-byte drip costs linear time); a head that never ends a line is rejected once it is past the limits (414 or 431),
 not buffered without bound.  A target holding `#` is 400; an `Expect` other than `100-continue` is 417, and an
 HTTP/1.0 client's `Expect` is ignored.  Each read wait has a timeout (`Options.read_timeout`, 30 s), so a slow-loris
-client holds one fiber at most that long between bytes (a deadline for a whole head is a later slice, below).
+client holds one fiber at most that long between bytes, and `Options.head_timeout` (20 s) bounds a whole head.
 Field names and methods the program sends (`res.header`, `Fetch.headers`, `Fetch.method`) must be tokens and values
 free of CR, LF and NUL (`parse.valid_field`), so neither side can split a message.  The client follows at most 8
 interim (1xx) responses.
 
-Reviewed adversarially (checklist item 13): the parser held against smuggling (CL+TE, duplicate or differing
-Content-Length, TE not exactly `chunked`, obs-fold, bare CR/LF, space before a colon), length and chunk-size
-overflow, and out-of-bounds slicing; the findings fixed are those of the paragraph above, the others are recorded in
-the limits below.
+The parser is held against smuggling (CL+TE, duplicate or differing Content-Length, TE not exactly `chunked`,
+obs-fold, bare CR/LF, space before a colon), length and chunk-size overflow, and out-of-bounds slicing.
 
 ## Comparison
 
@@ -168,26 +156,19 @@ plain blocking code (fibers), with none of axum's async colouring; unlike Go the
 
 ## Scaling ladder (progressive disclosure)
 
-1. `http.serve(&env, addr, routes)`: hobby; Ctrl-C stops it.
-2. `http.serve_with(&env, addr, &state, routes)`: state, JSON, auth.
-3. `http.serve_with_task(&env, addr, &state, routes, task)`: a background job beside the server, stopped with it.
-4. `http.Server.bind(&env, addr, options)` + `srv.run(&state, routes, &mut stops)` (or `run_with_task`) on your own
+1. `http.serve(env, addr, routes)`: hobby; Ctrl-C stops it.
+2. `http.serve_with(env, addr, &state, routes)`: state, JSON, auth.
+3. `http.serve_with_task(env, addr, &state, routes, task)`: a background job beside the server, stopped with it.
+4. `http.Server.bind(env, addr, options)` + `srv.run(&state, routes, &mut stops)` (or `run_with_task`) on your own
    `Scheduler`: tests, several servers in one program, a stop message instead of a signal, `Options` (limits,
    timeouts).
-5. Later slices: TLS server (`Options.tls`), one scheduler per core over `SO_REUSEPORT`, middleware tuples
-   (logging, metrics through std.metrics, CORS), HTTP/2 behind the same `Request`/`Response`, connection pooling
-   and redirects in `http.Client`.
 
-## Limits of the first release
+## Limits
 
-- No server TLS (put it behind a proxy, or a later release).  The client speaks TLS 1.2+ with system roots.
+- No server TLS (put it behind a proxy).  The client speaks TLS 1.2+ with system roots.
 - One scheduler thread per `Server`.
 - A streaming handler learns of shutdown only when its next write fails or its own inbox closes.
-- The client sends `Connection: close` (no pooling) and does not follow redirects.  `ClientResponse.into_body()`
-  hands the body over without a copy.
-- No deadline for a whole head or body (only `read_timeout` between bytes) and no cap on concurrent connections;
-  when no fiber can be spawned the accept loop serves that connection itself.  Both are for the slice with
-  per-core schedulers.
+- The client sends `Connection: close` (no pooling).  `ClientResponse.into_body()` hands the body over without a copy.
 - Paths and parameters are raw: no percent-decoding, no `..` or `//` normalisation (`res.file` only looks the
   name up in an embedded tree, so it cannot leave it).  A handler that maps `{*rest}` to a file system must check it.
 - Trailer fields of a chunked body are bounded by `header_bytes` and dropped unvalidated.

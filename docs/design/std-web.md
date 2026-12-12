@@ -1,35 +1,34 @@
-# std.web: a web front end from one static binary
+# web: a web front end from one static binary
 
-Status: SPA serving, reload, the live channel, TypeScript types and the PWA files are implemented in lane std-web-1;
-Web Push (`std.web.push`) in lane std-web-4.  User guide: pkg/web/docs/front-ends.md.
+The front end of a program lives in the first-party package `web` (`pkg/web/src/site.charmi`, `live.charmi`,
+`pwa.charmi`); TypeScript types (`std/web/ts.charmi`) and Web Push (`std.web.push`, docs/design/std-web-push.md) are
+in std.  User guide: pkg/web/docs/front-ends.md.
 
 The bar is MAGICAL (charmi-language-feature): a Charmi program that has a browser front end ships it inside its own
 static binary, and the right thing (cache headers, SPA fallback, reload on deploy, live updates, one source of truth
 for the API's types, an installable app) is one line each.
 
-## Why `std.web`, not `std.app`
+## Why `web`, not `app`
 
 `@cli.app` already means "the program's settings" in std.cli (`docs/std/22-command-lines.md`), and an "app" is the
-whole program.  This module is the browser-facing side of a program: its pages, their reloads, their live data, their
-install.  std.http stays the protocol (routes, requests, responses, SSE framing); std.web is what a front end needs on
-top of it, and depends on std.http, never the other way.
+whole program.  This package is the browser-facing side of a program: its pages, their reloads, their live data,
+their install.  std.http stays the protocol (routes, requests, responses, SSE framing); `web` is what a front end
+needs on top of it, and depends on std.http, never the other way.
 
-## Before and after: agentio
+## Before and after
 
-agentio (`~/projects/agentio`) is a Charmi std.http server with a PWA board, in daily use.  It hand-rolls each piece.
+A std.http server with a PWA board hand-rolls each piece.
 
-Static files and the page (`src/server/app.charmi:169-177`, plus routes `/` and `/{*path}`):
+Static files and the page:
 
 ```charmi
 // before: no cache policy, no SPA fallback (/threads/7 is a 404), and /api/typo answers with a 404 page only
 // because nothing falls back
 fn page(req: &http.Request, res: &mut http.Response) !void {
     res.file(req, WEB.entry("index.html"))
-    Ok()
 }
 fn static_file(req: &http.Request, res: &mut http.Response) !void {
     res.file(req, WEB.entry(req.param("path") ?? ""))
-    Ok()
 }
     http.get("/", page),
     ...
@@ -42,11 +41,11 @@ fn static_file(req: &http.Request, res: &mut http.Response) !void {
     web.pwa(WEB, MANIFEST),
 ```
 
-Reload on a new build (`app.charmi:111-139` build_id and hex32, `:197-201`, `index.html:1020-1033`): a CRC of
-`/proc/self/exe`, an `X-Agentio-Build` header, a `build` event and 14 lines of page script.  After: nothing; the
+Reload on a new build: a CRC of `/proc/self/exe`, an `X-App-Build` header, a `build` event and 14 lines of page
+script.  After: nothing; the
 injected client compares `web.build_id(WEB)` on every (re)connect.
 
-Live board (`app.charmi:196-224`): each `/events` client polls the store every `POLL_MS`, renders the whole state,
+Live board: each `/events` client polls the store every `POLL_MS`, renders the whole state,
 compares it with its own last copy and sends it, so N open tabs render N times per tick:
 
 ```charmi
@@ -58,7 +57,6 @@ fn events(app: &App, req: &http.Request, res: &mut http.Response) http.HttpError
     var last = List(u8).init(app.store.alloc)
     defer last.deinit()
     while send_changes(app, &mut sse, &mut last).is_ok() and req.stop.sleep(Duration.from_millis(POLL_MS)) {}
-    Ok()
 }
 fn send_changes(app: &App, sse: &mut http.Sse, last: &mut List(u8)) !void { .. 14 lines .. }
 ```
@@ -72,7 +70,7 @@ fn events(app: &App, req: &http.Request, res: &mut http.Response) !void {
 }
 fn watch_store(app: &App, stop: http.Stop) void {
     while stop.sleep(Duration.from_millis(POLL_MS)) {
-        if app.store.changed() { let _ = app.live.publish(&state.snapshot(app.store)) }
+        if app.store.changed() { _ = app.live.publish(&app.store.snapshot()) }
     }
 }
 ```
@@ -80,13 +78,11 @@ fn watch_store(app: &App, stop: http.Stop) void {
 The page: `es = new EventSource(..); es.addEventListener("build", ..); es.onmessage = ..` becomes
 `charmi.live("/events" + keyQuery(), render)`.
 
-Shared types: agentio's board JSON is written by hand in `state.render` (a `json.Writer` walk) and read by
-`index.html` with no types.  After: `const API_TS = web.typescript(&[State])`, written to the front end with
-`--emit-ts`, and a test that the checked-in file is current (examples/web_spa does exactly this).
+Shared types: the board's JSON is written by hand (a `json.Writer` walk) and read by `index.html` with no types.
+After: `const API_TS = web.typescript(&[State])`, written to the front end with `--emit-ts`, and a test that the
+checked-in file is current (examples/web_spa does exactly this).
 
-Line counts for the port are measured in lane std-web-port (agentio's own repository).
-
-## API (as shipped)
+## API
 
 | Name | What |
 |---|---|
@@ -96,24 +92,23 @@ Line counts for the port are measured in lane std-web-port (agentio's own reposi
 | `web.Manifest.named(n).short_name(..).description(..).theme_color(..).background_color(..).display(..).start_url(..).icon(..)` | the manifest, built at compile time |
 | `web.Icon.png(path, px)`, `.maskable(path, px)`, `.svg(path)` | icons; a path not in the tree is a compile error at the call |
 | `web.build_id(DIST)` | 16 hex digits over the tree's paths and sha256s |
-| `web.Live(T).init(alloc, DIST)`, `.init_with(alloc, ?Dir, LiveOptions)` | a typed live channel |
+| `web.Live(T).init(env, DIST)`, `.init_with(env, ?Dir, LiveOptions)` | a typed live channel |
 | `live.publish(&v) PublishError!u64` | encode once, keep in the history, wake every stream |
 | `live.stream(req, res)` | an SSE route's whole handler |
 | `live.clients()`, `live.shut()`, `live.deinit()` | |
 | `web.typescript(&[T, ..]) []u8` | comptime: the `.ts` text for every struct and enum reachable from the types |
-| `web.write_typescript(&env, path, text) IoError!bool` | write it if it changed |
+| `web.write_typescript(env, path, text) IoError!bool` | write it if it changed |
 | client: `charmi.live(url, onMessage, onResync)`, `charmi.beforeReload`, `charmi.build` | `/_web/client.js`, injected |
 
-std.http gained what std.web needed and other handlers want too: `req.stop()` (the server's shutdown, a `select`
-arm via `.channel()`), `Sse.send_with_id`, `Sse.retry`, `Response.not_modified()`, and `NoState.init()` (which also
-fixes `http.serve`, whose `NoState {}` did not compile outside std.http).
+std.http has what `web` needs and other handlers want too: `req.stop()` (the server's shutdown, a `select`
+arm via `.channel()`), `Sse.send_with_id`, `Sse.retry` and `Response.not_modified()`.
 
 ## Scaling ladder
 
 1. Hobby: `web.spa(DIST)` as the last route.  Files, caching, fallback, reload: done.
 2. Live page: `web.Live(T)`, `publish` from handlers; the page calls `charmi.live`.
 3. Typed front end: `web.typescript(&[..])` + `--emit-ts` + the "file is current" test in CI.
-4. Installable app: `web.pwa(DIST, MANIFEST)`; Web Push with `std.web.push` (lane std-web-4).
+4. Installable app: `web.pwa(DIST, MANIFEST)`; Web Push with `std.web.push`.
 5. Many clients: `LiveOptions { history, max_clients, keepalive }`; one publisher per change, no per-client polling;
    a channel per topic (`Live(Board)`, `Live(Chat)`).
 6. Several servers behind a load balancer: the history is per process, so a client that reconnects to another
@@ -125,7 +120,7 @@ fixes `http.serve`, whose `NoState {}` did not compile outside std.http).
 
 ## Compared
 
-| | Go `embed` + `net/http` | Rust axum + tower-http + rust-embed | Next.js | Charmi `std.web` |
+| | Go `embed` + `net/http` | Rust axum + tower-http + rust-embed | Next.js | Charmi `web` |
 |---|---|---|---|---|
 | embed the build | `//go:embed dist` | `#[derive(RustEmbed)]` | n/a (Node server) | `@embed_dir("dist")` |
 | SPA fallback | hand-written handler | `ServeDir::fallback(ServeFile)` | built in | built in, never for `/api/*` or a missing asset |
@@ -139,23 +134,16 @@ fixes `http.serve`, whose `NoState {}` did not compile outside std.http).
 Charmi's spelling is the shortest of the four for each row, and the only one where the service worker's cache
 version, the page's reload and the asset ETags all come from one compile-time hash.
 
-## Slices
+## Where it lives
 
-1. **SPA, reload, live channel** (done): `std/web.charmi`, `std/web/site.charmi`, `std/web/live.charmi`;
-   tests: `std.web.site`, `tests/run/web_site.charmi`.
-2. **TypeScript types** (done): `std/web/ts.charmi`; tests: `std.web.ts`, `tests/reject/c0005_web_typescript_no_json`,
-   examples/web_spa's "api.ts is current" test.
-3. **PWA** (done): `std/web/pwa.charmi`, `web.pwa`; tests: `std.web.pwa`, `tests/run/web_pwa.charmi`,
-   `tests/reject/c0005_web_pwa_icon_missing`.
-4. **Web Push** (lane std-web-4): `std.web.push`, RFC 8291 + RFC 8292 over std.crypto (aws-lc).
-5. **Later**: precompressed assets (gzip/brotli at compile time, `Accept-Encoding`); `web.typescript` for route
-   tables once magic-plan item 8 (typed handlers, OpenAPI) lands: the same reflection writes a typed `fetch` client
-   per route; `Live` over std.sync.Watch/Notify once lane std-serve-live lands (the wake channels inside `Live` are
-   the seam; the API does not change); a `charmi web` subcommand that runs `--emit-ts` and the front end's build.
+- SPA, reload, live channel: `pkg/web/src/site.charmi`, `pkg/web/src/live.charmi`.
+- PWA: `pkg/web/src/pwa.charmi`.
+- TypeScript types: `std/web/ts.charmi`; `examples/web_spa` checks that its generated `api.ts` is current.
+- Web Push: `std/web/push.charmi`.
 
 ## Decisions
 
-- **Name `std.web`** (above).
+- **Name `web`** (above).
 - **One catch-all route, not a router object.**  `web.spa(DIST)` is an ordinary `http.get("/{*path}", ..)` route:
   it composes with any route tuple and with `serve_with`'s state, and earlier routes win.
 - **Fallback rule**: no file and no extension → index; `api/` prefix or an extension → 404.  Serving HTML for
@@ -182,5 +170,5 @@ version, the page's reload and the asset ETags all come from one compile-time ha
   plugin: no new build-step machinery; CI checks the checked-in file with an `@embed_file` test.  Option fields
   are `T | null` (std.json writes `null`), not optional properties.
 - **The service worker is generated** from the tree (precache list and version from the same build id) with the
-  push and notification-click handlers agentio's hand-written one has; a `sw.js` in the tree replaces it and a
+  push and notification-click handlers a hand-written one needs; a `sw.js` in the tree replaces it and a
   `sw-extra.js` extends it.
