@@ -148,6 +148,7 @@ def render_blocks(extract):
         "",
         "/// Every block state (`maxStateId` + 1 of the last block).",
         f"pub const STATE_COUNT: u32 = {blocks[-1]['maxStateId'] + 1}",
+        "/// Every block (`id` + 1 of the last block).",
         f"pub const BLOCK_COUNT: usize = {len(blocks)}",
         "",
         "/// The blocks, in state order.",

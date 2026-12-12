@@ -66,7 +66,7 @@ class DocsOnlyTests(unittest.TestCase):
         return out.getvalue().split()
 
     def test_docs_that_tests_read_are_not_docs_only(self) -> None:
-        read = ["docs/spec/03-type-system.md", "docs/bootstrap.md", "docs/internals/03-lexer.md", "docs/minecraft-protocol.md"]
+        read = ["docs/spec/03-type-system.md", "docs/bootstrap.md", "docs/internals/03-lexer.md", "examples/minecraft/PROTOCOL.md"]
         self.assertEqual(self.ci_paths(*read), read)
 
     def test_pure_documentation_is_docs_only(self) -> None:

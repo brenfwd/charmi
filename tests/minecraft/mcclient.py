@@ -1,6 +1,6 @@
 """An independent Minecraft 1.21.1 (protocol 767) test client.
 
-Python standard library only, written from docs/minecraft-protocol.md and the
+Python standard library only, written from examples/minecraft/PROTOCOL.md and the
 vendored minecraft-data extract (tests/minecraft/data), never from the Charmi
 code: the packet IDs come from the extract's packet tables.
 
