@@ -10,6 +10,6 @@ hashed), else `run_child`: it writes `target/gen/NAME/_run.charmi` (`runner_text
 `restore` writes the outputs under `target/gen/NAME/`; `project.add_generated_root` makes that directory a source
 root (kind package).  Inside the child `cli` calls `generate.child_setup` (`Diagnostics.gen_inputs`, `gen_quota`)
 before the compile and `generate.child_flush` after it; `ct.eval.allocator.ev_gen_write` (the intrinsic
-`build.gen_write` of std/build/gen.charmi) appends to `Diagnostics.gen_outputs`; `sema.embed_check.gen_may_read`
+`build.gen_write` of std/build/gen.charmi) appends to `Diagnostics.gen_outputs`; `sema.embed_check` (`gen_read`, `gen_fetched`, `gen_may_embed_dir`)
 refuses any other file; `sema.fnbody.run_comptime` applies `gen_quota`.  In the child (`CHARMI_GEN_NAME` set)
 `run_all` only adds the roots of the generators before it.

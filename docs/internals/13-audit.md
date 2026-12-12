@@ -1,119 +1,77 @@
-## Audit (`charmi0/audit.py`)
+## Audit
 
-`charmc audit [FILE|DIR|std]` is dispatched by `__main__.main_inner` to
-`audit.main` before `parse_args` (its own flags, like `fmt`); it imports no
-LLVM (`driver` is import-light, `codegen` and `lower` are never run: a test
-runs it with `targets.native_cpu` replaced by a bomb and checks that
-`llvmlite` and `charmi0.codegen` were not imported).
+`charmi audit [FILE|DIR|std]` is charmc/src/tools/audit.charmi (with audit_collect, audit_index, audit_model and
+audit_output beside it).  cli.run dispatches to `audit.main` before the argument parser (its own flags, like `fmt`);
+it runs only the front end and never reaches code generation.
 
-**Collection** (`audit.Collector`).  The program is chosen like
-`charmc test`'s (`testrun.select_targets`: a FILE, the package around the
-working directory or a DIR with `charmi.toml` -- own roots and `tests/` --,
-or the word `std`, which is `testrun.std_target`: `test_scope == "std"`,
-every std module loaded, `drop_file_root`), and compiled by
-`driver.compile_file` with `Options.front_only`: project, parse,
-resolve, sema, and then stop -- no lowering, no checkers, no `main` needed
-(so no T0501), `tests=True` unless `--no-tests` (the `test` blocks are checked
-as `charmc check` does; `test_runner` is off, so `std.testing` is not loaded
-for the runner and the std counts do not depend on it; `--no-tests` also drops
-the files of `tests/` from the loaded set).  A compile error is printed as
-usual, the exit status is 1 (2 for I0001) and `--format=json` still writes a
-complete document: `{"version": 1, "ok": false, "groups": [], "sites": [],
-"ffi": [], "violations": []}`.  The HIR is never cached (the AST cache
-holds parser output only); if a later slice caches sema, its entry must carry
-`HFunction.unsafe_blocks`, `macro_origin`, `HProgram.link_uses`,
-`send_overrides` and `exports`, or the audit bypasses it.
+**Collection.**  `select_target` chooses the program like `charmi test` does (testrun_select: a FILE, the package
+around the working directory, or a DIR with `charmi.toml`: its own roots and `tests/`), or the word `std`, which loads
+every std module.  `audit_target` compiles it with `Options.front_only` through the stages in `FRONT` (project, parse,
+resolve, sema) and stops: no lowering, no checkers, no `main` needed.  The `test` blocks are checked as `charmi
+check` does unless `--no-tests`, which also drops the files of `tests/` from the loaded set (`target_files`).  A
+compile error is printed as usual and the exit status is 1 (2 for an internal error); `--format=json` still writes a
+complete document with `"ok": false` and empty lists.  The HIR is never cached, so the audit always sees a fresh one.
 
-*Sites.*  `hir.unsafe_sites(prog)` walks `functions`, then `prechecks`, then
-`comptime_fns`, and merges sightings by `hir.unsafe_site_key` (kind, file,
-range, macro, macro definition, call): one `UnsafeSite` with `instances` =
-the number of run-time `HFunction`s (closure call functions included) holding
-it (0 for a site only the generic pre-check or a comptime-only function saw)
-and `comptime` (only comptime-only functions saw it).  `function` is the
-declared name: the audit walks each loaded module's AST once
-(`index_module`, iterative, each node once, `macros.child_nodes` plus a
-`RawGroup`'s parsed block) recording *scopes* (function, test, constant,
-module-level `comptime` item or `comptime` block, named by the declaration
-nesting: `Ticket.redeem`, `List.push`, `test "adds"`) and every `unsafe`
-block / `unsafe fn`; a site's function, `test` and lexical `comptime` come
-from the innermost scope at its position (a macro-made site: at its call).
-An AST `unsafe` the HIR never saw is added with `checked: false` -- an
-uninstantiated generic, an untaken `comptime if` -- except in a module-level
-`comptime` item or constant initializer, which the compiler always evaluates
-(`checked: true, comptime: true`).  Nodes with an expansion link or a
-`macro_origin` are skipped (the HIR has them).  An `unsafe` written in a
-`quote` that no expansion of this program contains is listed as an unchecked
-macro-made site at its keyword (`Template`).  Macro-made sites are listed at
-`MacroOrigin.call` (the outermost caller-written call), attributed to
-`MacroOrigin.macro` / `def_span` and to the *defining* module and group; an
-`unsafe` the caller wrote inside a macro argument keeps origin None (the
-caller's), and when `outer`'s quote passes its own `unsafe` through `inner`
-the keyword is `outer`'s.  `MacroOrigin.keyword` (set by
-`macros.keyword_at` from the expansion's token slot, new field
-`ast.Block.macro_keyword` / `FnDecl.macro_keyword`) is the `unsafe` token's
-real span in the quote.  Review fixes: a constant initializer's macro-made
-`unsafe` block, which no function holds, is in `HProgram.const_unsafe_blocks` and
-joins `unsafe_sites` (`comptime`, named after the macro); `UnsafeSite.copies` is the
-most blocks one function made at one key (a repeated `$( unsafe {..} )*`: same span);
-`const T = struct/enum/union/interface {..}` is a non-comptime scope; a bodiless interface
-`unsafe fn` is no site; each `AstSite` carries its innermost statement's start, which
-`Collector.finish_groups` tries for the SAFETY window after the keyword's own line.
+*Sites.*  `collect_sites` merges the HIR's sightings of an `unsafe` (functions, generic pre-checks, comptime-only
+functions) by key (kind, file, range, macro, macro definition, call) into one `Site` with `instances` (the number of
+run-time functions holding it; 0 when only a generic pre-check or a comptime-only function saw it) and `comptime`
+(only comptime-only functions saw it).  The AST side is audit_index: `index_module` walks each loaded module once,
+iteratively, and records its *scopes* (`Scope`: function, test, constant, module-level `comptime` item or block,
+named by declaration nesting: `Ticket.redeem`, `List.push`, `test "adds"`) and every `unsafe` block and `unsafe fn`
+(`AstSite`); a site's function, test and `comptime` come from the innermost scope holding its position
+(`scope_at`).  An AST `unsafe` the HIR never saw is added with `checked: false` (an uninstantiated generic, an
+untaken `comptime if`), except in a module-level `comptime` item or constant initializer, which the compiler always
+evaluates (`checked: true, comptime: true`).  Nodes with an expansion link are skipped: the HIR has them.  An
+`unsafe` in a `quote` that no expansion of this program contains is listed as an unchecked site at its keyword
+(`Template`, found by `scan_quote`).  A macro-made site is listed at the call (the outermost caller-written one) and
+attributed to the macro's definition and to the module and group defining it; an `unsafe` the caller wrote inside a
+macro argument keeps the caller's.  `Site.copies` is the most blocks one function made at one key (a repeated
+`$( unsafe {..} )*`).  `const T = struct/enum/union/interface {..}` is a non-comptime scope, and a bodiless
+interface `unsafe fn` is no site.
 
-*FFI.*  `HProgram.externs` (link name, abi, variadic, span), the new
-`HProgram.link_uses` (each valid `@link`, from `Checker.link_attr`;
-`link_libs` is unchanged), `exports` (each `@export`) and `send_overrides`
-(each std `@send(cond)` / `@sync(cond)`, once per attribute, with the
-condition's source text); the `[build] link_args` of every package
-(`project.key_span` of the key) and `--link-arg` (`"source": "cli"`, no
-file).  An entry whose span has an `ExpansionLink` (a macro made it) gets a `macro` object and the
-module and group of the link's origin (`Collector.ffi_at`).  A module whose first line is `// generated by charmc bindgen` marks
-its entries `generated: "bindgen"`.  `// c-source:` is test tooling
-and is not audited.
+*FFI.*  `collect_ffi` lists, per `FfiEntry` kind: `extern` (link name, abi, variadic), `link` (each valid
+`@link`), `export`, `audited` (an `@audited` fn, the reason in `attribute`), `send_override` / `sync_override` (each
+std `@send(cond)` / `@sync(cond)`, with the condition's source text), and from the manifests of the root and of every
+dependency `link_arg` (`[build] link_args`, located at the key), `c_source` (`[build] c_sources`) and `generator`
+(`[[build.generate]]`), plus `--link-arg` (`source: "cli"`, no file).  An entry whose span is a macro expansion gets a
+`macro` object and the module and group of its origin (`ffi_at`).  A module whose first line is
+`// generated by charmc bindgen` marks its entries `generated: "bindgen"`.
 
-*Groups* (`Group`): `root` (own roots, the file's directory, `tests/`),
-`path` (`[source] path`), `cli` (`-I`), `dep:NAME` (one per package of the
-build, with version, source, locked commit and hash from `PackageInfo`) and
-`std`, in that order; counts of blocks, fns, macro-made, unchecked, externs,
-links, exports, overrides, link args and missing SAFETY.  A shadowed module
-(N0205) is not loaded, so not audited.  Sites and FFI entries sort by (group,
-file, line, column, kind, name); everything is built from lists and dicts in
-insertion order, so the output does not depend on `PYTHONHASHSEED`.
+*Groups* (`Group`): `root` (own roots, the file's directory, `tests/`), `path` (`[source] path`), `cli` (`-I`),
+`dep:NAME` (one per package of the build, with version, source, locked commit and hash from the search path) and
+`std`, in that order (`group_kind_rank`); each carries counts of blocks, fns, macro-made sites, unchecked sites,
+externs, links, exports, overrides, link args and missing SAFETY comments.  A shadowed module (N0205) is not loaded,
+so not audited.  Sites and FFI entries sort by (group, file, line, column, kind, name), so the output is
+deterministic.
 
-*SAFETY* (`Comments`): the file is lexed again with a `TriviaSink` (the AST
-cache keeps no comments and the trivia is never cached); a site's `safety` is
-a `SAFETY:` comment on the keyword's line, on one of the three lines before
-it, or in the run of own-line comments directly above it (the rule of the
-text scan `tests/unit/test_std.py` used to apply).  The keyword is the
-`unsafe` token, for a macro-made site the one in the `quote`.
+*SAFETY* (`Comments`, `read_comments`): each file is lexed again (the lexer keeps no comments in the token stream)
+and a site's `safety` is a `SAFETY:` comment on the keyword's line, on one of the three lines before it, or in the run
+of own-line comments directly above it (`has_safety`; `finish_groups` also tries the start of the innermost statement
+for the window after the keyword's own line).  The keyword is the `unsafe` token; for a macro-made site, the one in
+the `quote`.
 
-*Policy* (`apply_policy`): `[audit] allow_unsafe` of the root's
-`charmi.toml` (`project.read_audit_table`; K0001 for an unknown key or a bad
-value; default `["std"]`; a dependency's table is ignored); an entry is a
-dependency name (`std` included), a module path or `prefix.*`
-(`entry_allows`).  `--deny-unsafe`: a site whose group / module the list does
-not allow is F0002; `--require-safety` (the default when the subject is `std`)
-makes a site with no SAFETY comment F0003.  Both are reported in the
-document's `violations` (code, file, line, column, message, group, module,
-function) and in the human output after the table; there is no stderr
-diagnostic and `run_tests.py` has no audit cases (tests/unit/test_audit.py
-and tests/audit/ hold them).  The standard library's own sites and FFI
-entries are only counted unless `--include-std` (always listed for `audit
-std`).  Exit status 0 clean, 1 compile errors or violations, 2 usage or
-internal errors.
+*Policy* (`apply_policy`, audit_output): `[audit] allow_unsafe` of the root's `charmi.toml` (K0001 for an unknown key
+or a bad value; default `["std"]`; a dependency's table is ignored); an entry is a dependency name (`std` included),
+a module path, or `prefix.*` (`entry_allows`).  `--deny-unsafe`: a site whose group or module the list does not allow
+is F0002.  `--require-safety` (the default when the subject is `std`): a site without a SAFETY comment is F0003.
+`--deny-audited`: an `@audited` fn outside the list is F0004.  Violations are reported in the document's
+`violations` and in the human output after the table; there is no stderr diagnostic.  `[audit] deny_unsafe = true`
+turns the F0002 check on for every `check`, `build` and `test` of the package: `enforce_deny_unsafe` runs the same
+collection after sema and reports each violation as an error at its `unsafe` keyword (std is always allowed).  The
+standard library's own sites and FFI entries are only counted unless `--include-std` (always listed for `audit
+std`).  Exit status 0 clean, 1 compile errors or violations, 2 usage or internal errors.
 
-*Output.*  JSON (`report_json`): `{"version", "ok", "groups", "sites", "ffi",
-"violations"}`; a site is `{kind, file, line, col, function, module, group,
-macro: {name, def_file, def_line, call_line} | null, safety, instances,
-checked, test, comptime}`; an FFI entry `{kind: extern | link | export |
-link_arg | send_override | sync_override, file, line, col, name, module,
-group, generated, ...}` with `abi` / `variadic` (extern), `source` (`manifest`
-or `cli`; link args) or `attribute` (overrides).  Human (`report_human`):
-`FILE:LINE:COL: unsafe block in FUNCTION` / `unsafe fn NAME` with bracketed
-notes (macro, unchecked, instances, test, comptime, no SAFETY comment), the
-FFI lines, the group table, then the violations.
+*Output.*  JSON (`report_json`): `{"version", "ok", "groups", "sites", "ffi", "violations"}`; a site is `{kind, file,
+line, col, function, module, group, macro: {name, def_file, def_line, call_line} | null, safety, instances, copies,
+checked, test, comptime}`; an FFI entry `{kind, file, line, col, name, module, group, macro, generated, ...}` with
+`abi` / `variadic` (extern), `source` (`manifest` or `cli`; link args, C sources, generators) or `attribute`
+(`audited`, overrides); a violation `{code, file, line, col, message, group, module, function}`.  Human
+(`report_human`): `FILE:LINE:COL: unsafe block in FUNCTION` / `unsafe fn NAME` with bracketed notes (macro,
+unchecked, instances, test, comptime, no SAFETY comment), the FFI lines, the group table (`table_text`), then the
+violations.
 
-*Language server*: `Index.unsafe_total` / `unsafe_macro` /
-`macro_unsafe` are filled from `hir.unsafe_sites` by `HirLinker.link_unsafe`;
-`features.code_lenses` adds "N unsafe (M macro-made)" (`charmi.audit`) and
-`macro_hover` names what a macro call made unsafe.
+*Language server*: the index keeps each file's `unsafe` sites and macro-made ones (charmc/src/lsp/index.charmi); code lenses add "N unsafe (M macro-made)" and hovers name what a macro call
+made unsafe.
 
+Tests: tests/charmc/test_audit.py (C sources and generators), the programs and goldens of tests/audit/ (run by
+tests/charmc/tooling.py).

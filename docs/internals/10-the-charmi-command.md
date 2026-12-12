@@ -1,19 +1,21 @@
 ## The charmi command
 
 `charmi` is charmc's binary under the language's name (`argv[0]` decides nothing).  cli.run dispatches the
-tool's own commands first: the overview, `help CMD` (cli.help_for), `--version` (`--json`: cli.version_json),
-`new` / `init` (tools/scaffold.charmi), `add` / `remove` / `tree` / `clean` (tools/pkgcmd.charmi, editing charmi.toml with
-build/manifest_edit.charmi), then the compiler's (`fmt`, `audit`, `fix`, `lsp`, `bindgen`, `cache`, `fetch` / `update`,
-and `build|run|check|test` through parse_args).  usage.charmi holds the texts: OVERVIEW and one per build command
+tool's own commands first: the overview (no arguments, `-h`, `help`), `--version` (`--json`: cli.version_json),
+`--licenses`, `help CMD` (cli.help_for), `new` / `init` (charmc/src/tools/scaffold.charmi), `doc`, `toolchain`, `target`,
+`debug`, `gdb` / `lldb`, then run_tool (`query`, `package`, `man`, and `add` / `remove` / `tree` / `clean` of
+charmc/src/tools/pkgcmd.charmi, which edit charmi.toml with build/manifest_edit.charmi) and `watch`; the compiler's commands
+(cli.COMMANDS: `build|run|check|test|bench|fuzz` through parse_args, `fmt`, `audit`, `bindgen`, `fetch` / `update`,
+`cache`, `code`, `daemon`; `lsp` and `explain` too) come last.  `fix`, `rename` and `move` only print a pointer to
+`charmi code`.  usage.charmi holds the texts: OVERVIEW and one per build command
 (BUILD_USAGE, RUN_USAGE, CHECK_USAGE, TEST_USAGE; usage_of / usage_line); a usage error prints the error and
 cli.usage_hint (the usage line and ``run `charmi help CMD` ``).  A package's build passes a `Unit` (name, version,
 `target/` path) down run_file / cmd_build / cmd_run / cmd_check to compile_with, which writes the status lines
-(`Compiling` when the `build_hits` counter did not move, `Finished`; only when cli.shows_status: not
-`-q` or `--json`, and stderr a terminal (sys.is_terminal) or `-v`) or, with `--json`, the events of
+(`Compiling` when the compile was not a cache hit, `Finished`; only when cli.shows_status: not `-q`, `--json`
+or `--error-format=json`, and stderr a terminal (sys.is_terminal) or `-v`) or, with `--json`, the events of
 build/events.charmi (`diagnostic` from the `Diagnostics` accessors in the human renderer's order, `artifact`,
 `finished`) on stdout instead of rendering.  The caches are below `$XDG_CACHE_HOME/charmi` (buildcache.root_dir;
-deps.package_cache_dir is its `pkg/`).  tests/charmc/wasm_build.py links `build/bin/charmi` and `build/bin/charmc`
-to HEAD's binary; driver.default_stdlib finds `std/` above the executable's real path.
+deps.package_cache_dir is its `pkg/`).  driver.default_stdlib takes `CHARMI_STDLIB`, else finds `std/` above the executable's real path.
 
 Profiles: project.read_profiles reads the root manifest's `[profile.NAME]` tables into
 `Manifest.profiles` (`ProfileSpec`: only the settings written; a dependency's are skipped) and checks every
