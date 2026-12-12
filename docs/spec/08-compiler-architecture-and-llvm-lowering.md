@@ -42,7 +42,7 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 
 - All functions `nounwind`; never emit `mustprogress`, landing pads, or personality functions.
 - Linear and free types lower identically; linearity is erased. No drop flags exist.
-- Structs: LLVM named struct types (reordered by alignment unless `@repr(c)`). Enums: `{ tag, [payload bytes] }` with niche optimization for `?&T`, `?&mut T` and `?*T` (null = None) and for `?D` of a `distinct(.niche)` type `D` (3), and for no other type: `?bool`, `?` of an enum, a struct, a slice, a `Box`, a function or another option stores its own tag.
+- Structs: LLVM named struct types (reordered by alignment unless `@repr(c)`). Enums: `{ tag, [payload bytes] }` with niche optimization for `?&T`, `?&mut T`, `?*T` and `?extern "c" fn(..)` (null = None) and for `?D` of a `distinct(.niche)` type `D` (3), and for no other type: `?bool`, `?` of an enum, a struct, a slice, a `Box`, a Charmi `fn` value or another option stores its own tag (10.4).
 - Slices: `{ ptr, i64 }`. References: plain pointers.
 - Emit `add nsw/nuw` only when range analysis proved it; otherwise plain `add`. Same for `inbounds` GEPs and `exact` divisions. Attach `!range` metadata to loads of `Range` types and `llvm.assume` for proven facts.
 - Signed division/remainder emitted only after the `MIN / -1` obligation is discharged (5.2).
