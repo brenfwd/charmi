@@ -103,6 +103,9 @@ class MapTests(unittest.TestCase):
         self.assertEqual(got, ["fmt", "lsp", "vscode", "charmc", "bootstrap"])
         self.assertNotIn("corpus", got)
 
+    def test_the_new_compiler_runs_only_its_own_stage(self) -> None:
+        self.assertEqual(self.stages("charmc2/src/base/ids.charmi"), ["next"])
+
     def test_examples(self) -> None:
         got = self.stages("examples/minecraft/src/main.charmi")
         for s in ("examples", "game_server", "game_server_load", "static", "lsp"):

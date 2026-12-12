@@ -31,7 +31,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CI_STAGES = (
     "corpus", "cache_twice", "cross", "static", "std", "std_opt", "pkg", "examples",
-    "game_server", "game_server_load", "fmt", "llvm", "lsp", "vscode", "charmc", "performance",
+    "game_server", "game_server_load", "fmt", "llvm", "next", "lsp", "vscode", "charmc", "performance",
 )
 BOOTSTRAP_STAGES = ("bootstrap", "bootstrap_full")
 ALL = CI_STAGES + BOOTSTRAP_STAGES
@@ -70,6 +70,8 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("docs/internals/*",), ("performance",), "tests/unit/test_std_perf.py's corpus"),
     (("docs/*", "CLAUDE.md", "AGENTS.md", "README.md", ".agents/*", ".claude/*", ".gitignore"), (),
      "documentation"),
+    # The new compiler's package: its own stage (type-check, test blocks, layering); its corpus runs by hand.
+    (("charmc2/*",), ("next",), "the new compiler (charmc2/)"),
     # The editor extension: only its own tests read it (no test outside editors/ names it).
     (("editors/*",), ("vscode",), "the VS Code extension"),
     # The language server's tests (tests/run_lsp.py imports tests/run_tests.py, not the reverse).

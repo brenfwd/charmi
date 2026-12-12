@@ -1,8 +1,8 @@
-"""Layering of charmc2/src (PLAN.md section 4), checked from the import lines alone: no compiler needed.
+"""Layering of charmc2/src (PLAN.md section 1), checked from the import lines alone: no compiler needed.
 
-A file may import from its own directory, from a directory of the same or a lower layer, and from `std`.  An import
-of a higher layer, of `charmc`, or of a directory the table does not list is a violation.  `src/main.charmi` sits
-above every layer and may import anything listed.
+The rule is the table `layers.tsv`: a file may import its own directory, `std`, and the directories its directory
+lists.  Any other import, an import of `charmc`, a directory the table does not list, and a cycle in the table are
+failures.  `src/main.charmi` may import only `cli`.
 
 Run: `python3 charmc2/tests/layers.py` (or `./x next lint`).
 """
@@ -17,32 +17,39 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHARMC2 = os.path.dirname(HERE)
 SRC = os.path.join(CHARMC2, "src")
-PLAN = os.path.join(CHARMC2, "PLAN.md")
+TABLE_FILE = os.path.join(HERE, "layers.tsv")
 
-TABLE_ROW = re.compile(r"^\|\s*(\d+)\s*\|([^|]*)\|")
-DIRECTORY = re.compile(r"`([a-z_]+)/`")
 IMPORT = re.compile(r"^\s*(?:pub\s+)?import\s+(\S+)", re.MULTILINE)
 ENTRY = "main.charmi"
-EXTERNAL = ("std",)
+ENTRY_MAY_IMPORT = ("cli",)
+EXTERNAL = "std"
+
+Table = dict[str, frozenset[str]]
 
 
-def read_layers(plan_text: str) -> dict[str, int]:
-    """Directory name -> layer, from the rows of the directory map in PLAN.md section 4."""
-    layers: dict[str, int] = {}
-    for line in plan_text.splitlines():
-        row = TABLE_ROW.match(line)
-        if row is None:
-            continue
-        for name in DIRECTORY.findall(row.group(2)):
-            layers[name] = int(row.group(1))
-    return layers
+def read_table(text: str) -> Table:
+    """Directory (below the source root, '/'-separated) -> the directories it may import."""
+    table: Table = {}
+    for line in text.splitlines():
+        if line.strip() and not line.startswith("#"):
+            name, _, deps = line.partition("\t")
+            table[name] = frozenset(deps.split())
+    return table
 
 
-def module_of(importer_dir: str, target: str) -> str | None:
-    """The absolute module path (dotted, below the source root) an import names; None when a relative path leaves
-    the source root.  `importer_dir` is the importing file's directory relative to the source root, '/'-separated."""
+def owner(table: Table, parts: list[str]) -> str | None:
+    """The deepest directory of the table that holds a path (or a module path) of these components."""
+    for n in range(len(parts), 0, -1):
+        if "/".join(parts[:n]) in table:
+            return "/".join(parts[:n])
+    return None
+
+
+def module_parts(importer_dir: str, target: str) -> list[str] | None:
+    """The components of the module path an import names, below the source root; None when a relative path leaves
+    the root.  `importer_dir` is the importing file's directory relative to the root."""
     if not target.startswith("."):
-        return target
+        return target.split(".")
     parts = [p for p in importer_dir.split("/") if p]
     for step in target.split("/"):
         if step == "..":
@@ -51,73 +58,97 @@ def module_of(importer_dir: str, target: str) -> str | None:
             parts.pop()
         elif step not in (".", ""):
             parts.append(step)
-    return ".".join(parts)
+    return parts
 
 
-def violations_in(root: str, layers: dict[str, int]) -> list[str]:
-    """One message per violating import of a `.charmi` file below `root`, in path order."""
+def table_problems(table: Table) -> list[str]:
+    """Edges to unknown directories, and one cycle if there is one."""
+    found = [f"{k}: lists {d}, which has no line" for k, ds in sorted(table.items()) for d in sorted(ds) if d not in table]
+    state: dict[str, int] = {}
+
+    def visit(k: str, path: list[str]) -> None:
+        if state.get(k) == 2 or found and found[-1].startswith("cycle"):
+            return
+        if state.get(k) == 1:
+            found.append("cycle: " + " -> ".join(path[path.index(k):] + [k]))
+            return
+        state[k] = 1
+        for d in sorted(table.get(k, ())):
+            visit(d, path + [d])
+        state[k] = 2
+
+    for k in sorted(table):
+        visit(k, [k])
+    return found
+
+
+def violations_in(root: str, table: Table) -> list[str]:
+    """One message per violating file or import below `root`, in path order."""
     found: list[str] = []
     for folder, dirs, files in os.walk(root):
         dirs.sort()
         for name in sorted(files):
             if name.endswith(".charmi"):
-                found += file_violations(root, os.path.join(folder, name), layers)
+                found += file_violations(root, os.path.join(folder, name), table)
     return found
 
 
-def file_violations(root: str, path: str, layers: dict[str, int]) -> list[str]:
+def file_violations(root: str, path: str, table: Table) -> list[str]:
     rel = os.path.relpath(path, root).replace(os.sep, "/")
-    own = rel.split("/")[0] if "/" in rel else None
-    if own is None and rel != ENTRY:
-        return [f"{rel}: a file outside every directory of the table (only {ENTRY} may sit in the source root)"]
-    if own is not None and own not in layers:
-        return [f"{rel}: the directory {own}/ is not in the table of PLAN.md section 4"]
+    directory = os.path.dirname(rel)
+    own = owner(table, directory.split("/")) if directory else None
+    if rel != ENTRY and own is None:
+        return [f"{rel}: not inside a directory of layers.tsv (only {ENTRY} may sit in the source root)"]
+    allowed = frozenset(ENTRY_MAY_IMPORT) if own is None else table[own] | {own}
     with open(path, encoding="utf-8") as f:
         text = f.read()
     out = []
     for target in IMPORT.findall(text):
-        why = import_problem(rel, own, target, layers)
+        why = import_problem(table, directory, allowed, target)
         if why:
             out.append(f"{rel}: `import {target}`: {why}")
     return out
 
 
-def import_problem(rel: str, own: str | None, target: str, layers: dict[str, int]) -> str:
-    """Why importing `target` from file `rel` (in directory `own`, None for the entry file) is wrong; "" when fine."""
-    module = module_of(os.path.dirname(rel), target)
-    if module is None:
+def import_problem(table: Table, directory: str, allowed: frozenset[str], target: str) -> str:
+    """Why a file in `directory` (allowed to import `allowed`) may not import `target`; "" when it may."""
+    parts = module_parts(directory, target)
+    if parts is None:
         return "a relative path that leaves the source root"
-    top = module.split(".")[0]
-    if top in EXTERNAL or top == own:
+    if parts[0] == EXTERNAL:
         return ""
-    if top == "charmc":
+    if parts[0] == "charmc":
         return "charmc2 never imports the previous compiler"
-    if top not in layers:
-        return f"{top}/ is not in the table of PLAN.md section 4"
-    if own is not None and layers[top] > layers[own]:
-        return f"{top}/ (layer {layers[top]}) is above {own}/ (layer {layers[own]})"
+    imported = owner(table, parts)
+    if imported is None:
+        return f"{parts[0]}/ is not a directory of layers.tsv"
+    if imported not in allowed:
+        return f"{imported} is not among the directories its own directory may import"
     return ""
 
 
-def real_violations() -> list[str]:
-    with open(PLAN, encoding="utf-8") as f:
-        layers = read_layers(f.read())
-    return violations_in(SRC, layers)
+def read_real_table() -> Table:
+    with open(TABLE_FILE, encoding="utf-8") as f:
+        return read_table(f.read())
 
 
 class RealTree(unittest.TestCase):
-    def test_the_table_lists_every_source_directory(self) -> None:
-        with open(PLAN, encoding="utf-8") as f:
-            layers = read_layers(f.read())
-        self.assertGreaterEqual(len(layers), 20)
+    def test_the_table_is_sound(self) -> None:
+        table = read_real_table()
+        self.assertGreaterEqual(len(table), 40)
+        self.assertEqual(table_problems(table), [])
+        self.assertEqual(table["base"], frozenset())
+
+    def test_every_source_directory_has_a_line(self) -> None:
+        table = read_real_table()
         on_disk = {d for d in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, d))}
-        self.assertEqual(sorted(on_disk - set(layers)), [])
+        self.assertEqual(sorted(on_disk - set(table)), [])
 
-    def test_no_import_goes_up_or_out(self) -> None:
-        self.assertEqual(real_violations(), [])
+    def test_no_import_is_outside_the_table(self) -> None:
+        self.assertEqual(violations_in(SRC, read_real_table()), [])
 
 
-TABLE = {"base": 0, "source": 1, "syntax": 2, "sema": 5, "cli": 11}
+TABLE = read_table("base\t\nsource\tbase\nsyntax\tbase source\nsema\tsema/query base\nsema/query\tbase\ncli\tsyntax\n")
 
 
 class Detection(unittest.TestCase):
@@ -135,17 +166,20 @@ class Detection(unittest.TestCase):
     def test_legal_imports_pass(self) -> None:
         files = {
             "syntax/a.charmi": "import base.ids\nimport std.mem\nimport source.span\nimport syntax.b\n",
-            "sema/q/b.charmi": "pub import syntax.tree\nimport sema.x\nimport ../../base/ids\n",
+            "sema/a.charmi": "pub import sema.query.table\nimport ./b\nimport ../base/ids\n",
             "main.charmi": "import cli.main\n",
         }
         self.assertEqual(self.check(files), [])
 
-    def test_a_higher_layer_fails(self) -> None:
-        got = self.check({"syntax/a.charmi": "import sema.query\n"})
+    def test_an_import_missing_from_the_table_fails(self) -> None:
+        got = self.check({"source/a.charmi": "import syntax.tree\n"})
         self.assertEqual(len(got), 1)
-        self.assertIn("above", got[0])
+        self.assertIn("syntax", got[0])
 
-    def test_a_relative_import_of_a_higher_layer_fails(self) -> None:
+    def test_a_child_does_not_import_its_parent(self) -> None:
+        self.assertEqual(len(self.check({"sema/query/a.charmi": "import sema.b\n"})), 1)
+
+    def test_a_relative_import_is_checked_too(self) -> None:
         self.assertEqual(len(self.check({"base/a.charmi": "import ../cli/main\n"})), 1)
 
     def test_the_previous_compiler_fails(self) -> None:
@@ -156,11 +190,20 @@ class Detection(unittest.TestCase):
         self.assertEqual(len(self.check({"base/a.charmi": "import mystery.x\n"})), 1)
         self.assertEqual(len(self.check({"mystery/a.charmi": "import base.x\n"})), 1)
 
+    def test_the_entry_file_imports_only_cli(self) -> None:
+        self.assertEqual(len(self.check({"main.charmi": "import syntax.tree\n"})), 1)
+
     def test_a_stray_file_in_the_source_root_fails(self) -> None:
         self.assertEqual(len(self.check({"extra.charmi": "import base.x\n"})), 1)
 
     def test_a_relative_path_leaving_the_root_fails(self) -> None:
         self.assertEqual(len(self.check({"base/a.charmi": "import ../../x\n"})), 1)
+
+    def test_a_cycle_in_the_table_fails(self) -> None:
+        cyclic = read_table("a\tb\nb\tc\nc\ta\n")
+        self.assertTrue(table_problems(cyclic)[0].startswith("cycle"))
+        self.assertEqual(table_problems(read_table("a\tb\nb\t\n")), [])
+        self.assertEqual(len(table_problems(read_table("a\tzzz\n"))), 1)
 
 
 if __name__ == "__main__":

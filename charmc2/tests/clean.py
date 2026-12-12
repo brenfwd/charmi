@@ -65,7 +65,7 @@ class Detection(unittest.TestCase):
             return offences(root)
 
     def test_a_comment_naming_the_old_sources_fails(self) -> None:
-        got = self.tree({"src/base/a.charmi": "// ported from " + FORBIDDEN[0] + "/x.charmi\n"})
+        got = self.tree({"src/base/a.charmi": "// see " + FORBIDDEN[0] + "/x.charmi\n"})
         self.assertEqual(got, [f"src/base/a.charmi:1: names {FORBIDDEN[0]}"])
 
     def test_the_internals_notes_fail_in_any_file_type(self) -> None:
