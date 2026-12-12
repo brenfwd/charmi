@@ -1,143 +1,181 @@
 # Charmi examples
 
-Small, complete programs that compile with `charmc`, the compiler (Checkpoint 1 + Phase 2 slices 2a–2f +, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote` + Phase 4f macro calls, splicing and hygiene + Phase 4g interfaces with static dispatch + Phase 4h `dyn I` views + revisions: `@embed_file` confined to the package, untaken `comptime if` branches name-resolved, P0201 / P0202 over what runs at run time + Phase 5a `test` blocks, `std.testing` and `charmi test` + Phase 5b `[]mut T`, `std.mem`, `std.heap` and `Box(T)` + Phase 5c `linear dyn I` and `std.io`'s interfaces + Phase 5d `std.collections`, `std.hash.fxhash` and `for` over iterators and drains + Phase 5e `std.str`, `String` and `fmt` + Phase 5f the `Env` capability, `std.io`, `std.fs`, `std.process` and `std.time` + Phase 5g `std.math`, `std.hash`, `x.bit_cast(U)` and the numeric conversions +.1 `errdefer` +.3 `Vector(N, T)`, `std.simd`, `std.arch`, `std.target` and `std.hint` + Phase 6a FFI: `@repr(c)` structs and unions by value, `extern "c" fn` pointers, `@export`, `--link-arg` + Phase 6b `charmi bindgen` + Phase 6c `std.net` and `std.event` + Phase 6d `std.thread`, `std.sync` and `Send` / `Sync` + Phase 6e `std.compress` + Phase 6h cross-platform targets + Phase 6i `std.fiber` + Phase 7a packages: path and git dependencies, `charmi.lock` + Phase 7b `charmi audit`: every `unsafe` (macro-made ones attributed to the macro) and the FFI surface, with an `[audit]` policy + Phase 7c the build cache).  Examples 24-31, 35-39 and 42-44 start at `pub fn main(env: Env) !void` and print through `env.stdout()`. Each file ends with its exact output in an `// expect-output:` block; a file with `test` blocks also has the exact `charmi test` report in an `// expect-test-output:` block.
+Small, complete programs that compile with `charmi`, in the order a newcomer meets the language: the numbered
+single-file programs `01` to `52` first, then rejected programs, packages and applications.  Each numbered file starts
+with a comment saying what it shows and how to run it, and ends with its exact output in an `// expect-output:` block;
+a file with `test` blocks also has the exact `charmi test` report in an `// expect-test-output:` block.  Programs
+from `24` on and most others start at `pub fn main(env: &Env) !void` and print through `env.stdout()`.
 
-A project of your own starts with `charmi new` (`charmi` is `charmc` under the language's name):
+A project of your own starts with `charmi new`:
 
 ```
 charmi new hello && cd hello && charmi run          # Hello, world!
 ```
 
 ```
-charmi run examples/03_linear_handle.charmi        # build + run one
-uv run python examples/check.py                     # check them all (also part of ./ci.sh)
-charmi build examples/13_views.charmi -O2 -g        # optimized, with DWARF debug info
+charmi run examples/04_tickets.charmi               # build and run one
+charmi build examples/13_views.charmi -O2 -g        # optimized, with DWARF debug information
 charmi fmt --check examples                         # the canonical layout (docs/style.md)
+uv run python examples/check.py                     # check them all
 ```
 
-`charmi` (the same program as `charmc`) is HEAD's compiler, built from the wasm seed by `uv run python tests/charmc/wasm_build.py`, which also links `build/bin/charmi` to it: `export PATH=$PWD/build/bin:$PATH` once (docs/bootstrap.md; `examples/check.py` finds the binary by itself, or set `$CHARMC`).
+`charmi` is the compiler `charmc` under the language's name; `docs/bootstrap.md` says how to build it from a checkout
+(`examples/check.py` finds the binary by itself, or set `$CHARMC`).
 
-`check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.  With `zig` on PATH it also cross-builds every example and package for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (IR and link only, against stub C libraries; phase 6h). `01_hello` and `44_fibers` are also built `--static` (LLVM-libc, phase 7d; checked to be static-PIE, phase 7f) and run when the cache `uv run python tools/llvm_libc_build.py` fills exists (`check.py` says so when it does not). An example with `test` blocks is also run with `charmi test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.
+`check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.  With
+`zig` on `PATH` it also cross-builds every example and package for `aarch64-unknown-linux-gnu` and
+`aarch64-apple-darwin` (IR and link only, against stub C libraries).  An example with `test` blocks is also run with
+`charmi test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.
+
+## Single-file programs
+
+Numbers 32, 34, 40 and 53 and up are not used.
 
 | File | Shows |
 | --- | --- |
-| `01_hello.charmi` | hello world; C calls live in `unsafe` blocks |
-| `02_structs_methods.charmi` | structs, associated functions, `self` / `&self` / `&mut self`, auto-borrow |
-| `03_linear_handle.charmi` | a linear resource the compiler forces every path to close |
-| `04_tickets.charmi` | spec 9.2: linear tokens consumed exactly once, in branches and loops |
-| `05_shapes.charmi` | algebraic data types: enums with payloads, exhaustive `match`, `enumerate()` |
-| `06_no_panic_math.charmi` | spec 9.3 verbatim `average` (a division the range analysis proves nonzero) and `third` (an index proven by testing `xs.len`), `xs[i]` under `if i < xs.len`, a `Range(u8, 0, 10)` digit type, `checked_*`, `saturating_*`, `try_from`, `?` on `Option`, plain `+`/`*` proven by range tests |
-| `07_arrays_slices.charmi` | arrays, slices, `[x] ** N`, `for` over ranges, slices, and `&mut` arrays |
-| `08_defer.charmi` | `defer` on normal exit, loop iterations and early `return` |
+| `01_hello.charmi` | hello world: `main` takes the `Env` capability and prints a checked format string |
+| `02_structs_methods.charmi` | structs, associated functions, `Self` / `&Self` / `&mut Self`, auto-borrow |
+| `03_linear_handle.charmi` | a linear resource the compiler forces every path to close; C `printf` for its log |
+| `04_tickets.charmi` | linear tokens consumed exactly once, in branches and loops |
+| `05_shapes.charmi` | enums with payloads, exhaustive `match`, `enumerate()` |
+| `06_no_panic_math.charmi` | range-proven divisions and indexes, `Range` types, `checked_*`, `+%`, `saturating_*` |
+| `07_arrays_slices.charmi` | arrays, slices, `[x] ** N`, `for` over ranges, slices and `&mut` arrays |
+| `08_defer.charmi` | `defer` on normal exit, loop iterations and early `return`; C `printf` for its log |
 | `09_calculator.charmi` | byte literals, a checked-arithmetic evaluator, `?` chains |
-| `10_errors_linear.charmi` | spec 4.7: error paths hand linear values back inside the error |
-| `11_raw_pointers.charmi` | `malloc`/`free` via FFI, `?*mut u8` unwrapped with `?? { ... return 1 }`, pointer writes in `unsafe` |
-| `12_closures.charmi` | spec 3.3: `fn` values, closures with `x` / `&x` / `&mut x` captures, a linear closure called once, `map` / `map_err` |
-| `13_views.charmi` | spec 4.4: view types -- a word iterator over a text, a struct of two slices returned from one parameter; spec 5.1's `opt ?? alt` (`?? ""`, `?? return None`, `?? break`) |
-| `14_error_sets.charmi` | spec 5.1's inferred error sets: `!T` collects every error of three layers into `parse_setting.Error` (an explicit enum widened by `?`, `error.Name` members), matched exhaustively by name |
-| `15_recursion.charmi` | spec 5.5: a recursive-descent parser marked `@recursive(max_depth = 16)`; input nested deeper returns `error.StackExhausted` instead of overflowing the stack, and the stack bound of `main` is checked after code generation |
-| `16_pipelines.charmi` | spec 2's pipelines `lhs \|> rhs`: multi-stage chains with `_` as the piped value (no currying), `?` in a stage, range facts flowing through the stages (`_.min(100) \|> Ok(_ * 2)` needs no wrapping), a linear report threaded through `\|> _.add(v)` stages and closed by the last one; `06` and `14` use pipelines too |
-| `17_comptime.charmi` | spec 6.1's comptime: a CRC-32 table computed by an ordinary function into a `const` (one static global), an array length from a comptime call, a comptime-only `tri(n) comptime_int` that recurses, and `ring(comptime n: usize) [n]u32` with one instance per distinct `n` |
-| `18_generics.charmi` | spec 6.1-6.3 and 9.4's generics: `max(comptime T: type, a: T, b: T)` with explicit type arguments (one instance per type) and spec 9.4's "numbers only" guard, the type constructor `Pair(A, B)` (memoized, linear with a `Ticket` component, destructured through an alias), a `pub` generic that passes the linear pre-check, and a fixed-capacity `Stack(comptime T: type, comptime N: usize)` of free elements (`comptime assert_free(T)`) |
-| `19_reflection.charmi` | spec 3.2's reflection: a layout dump of a struct -- field names, types, sizes and offsets -- unrolled with `comptime for f in T.fields`, `T.variants` with payload types, `T.kind_of` in a `match` (with a `comptime if T.linear` inside), `T.has(name)`, `const Self = @This()`, and spec 9.4's `max` guarded by `comptime if ... { @compile_error(..) }` |
-| `20_tokens_quote.charmi` | spec 6.4's code as comptime values: `quote { ... }` with `$x` splices and a `$( pub $names: $types, )*` repetition building a record type from two slices, an `Ast(.Expr)` splice that stays one operand (`$e * 2` with `e` = `x + 1`), `parse(.Expr)` and the accessors (`as_binary()`, `children`, `kind_of`), `std.meta.lit` and the `std.meta.ast` constructors; macro functions run at compile time, so the generated code is printed through `[]u8` constants (`21` splices it into the program) |
-| `21_macros.charmi` | spec 6.4's macros: `ensure({ len <= 4096 }, { error.TooLong })` spliced as statements into a `!T` function (both `{ ... }` arguments parsed as `Ast(.Expr)`), a `Tokens` DSL taking a trailing brace argument `csv() { name \| { nested \| pair } \| \{ brace \} }` with a nested group and escaped braces (`tok.escaped`), and a `swap` whose temporary is a `std.meta.gensym("tmp")` next to the caller's own `tmp` |
-| `22_interfaces.charmi` | spec 3.5's interfaces with static dispatch: a `Shape` interface with an associated constant and a default `describe` built from the required `area` / `name` (a `Circle` with its own `describe`, which wins), a `Writer` whose default `write_all` loops over `write` -- satisfied by a writer into a fixed `[64]u8` buffer (4 bytes per call) and by a counting writer --, `greet(comptime W: Writer, ..)` instantiated for both, each type declaring what it satisfies with `@satisfies(Shape)` / `@satisfies(Writer)` (checked at its definition), `Writer.write_all(&mut bw, "!")` called explicitly, and `comptime if T.satisfies(Writer)` choosing a branch per instance |
-| `23_dyn_views.charmi` | spec 3.5's `dyn I` views: a heterogeneous `[3]dyn &Shape` (a square, a rectangle and a zero-sized dot) summed in a `for` loop, spec 3.5's `log_all(w: dyn Writer, ..)` over a fixed-buffer writer -- its own `write` and the default `write_all` reached through the function table, its `BUFFERED` constant read through the view --, and `dyn Reader(s)` upcasting a `dyn Stream`; a view is two pointers and borrows what it was made from while it lives, so nothing touches the heap |
-| `24_testing.charmi` | spec 7.5's `test "name" { ... }` blocks and `std.testing` (`main` prints through `env.stdout()` with `fmt`): a parser returning `!u32` tested with `expect_eq` / `expect_ok` / `expect_err`, `expect_eq` on `[]u8`, a payload-free enum, an array and a struct with its own `eq` method, `expect_some`, `?? return Err(testing.fail(".."))` for a missing value, and a linear `Ticket` consumed before the `?` that could leave the test; `charmi test` runs each test in its own process, while `run` / `build` ignore the tests |
-| `25_heap.charmi` | spec 5.4's allocators: a `Gpa` over `std.heap.page()`, `Box(u32).init(a, 7)?` in a worker that uses `?`, a `Box(Box(u32))` freed with one `deinit()`, a linear `Ticket` boxed with `Box(Ticket).try_new` (unboxed, then redeemed), an `Arena` reused for per-iteration scratch with `reset`, a `FixedBuffer` over a stack array filled until `try_new` fails and hands the ticket back, `std.mem.copy` into a `[]mut u8`, and `gpa.deinit()` reporting no live allocations; allocation failure is always `AllocError.OutOfMemory`, a value |
-| `26_linear_dyn.charmi` | spec 3.5's `linear dyn I`: boxes of three job types -- one holding a linear `Ticket` (boxed with `try_new`), a zero-sized one and one with its own `run_twice` beside the interface's default consuming method -- erased to `[3]linear dyn Job` and each consumed exactly once by a `for` loop; a boxed in-memory writer erased to `linear dyn Notes` (an interface embedding `io.WriteCloser`), written with `write_all`, lent to spec 3.5's `log_all` as `dyn io.Writer(&mut out)`, its text printed through `env.stdout()`, then closed on every path; each box is freed by its consuming call, through its own allocator, and the Gpa reports no live allocations |
-| `27_collections.charmi` | spec 7.5's `std.collections` in style: a `Slab` of linear `Conn` tokens, a `Map(u32, Slab(Conn).Key)` of ids, a `Deque` of events, a `PriorityQueue` of timer ticks and a `List(u8)` log, each storing the allocator it was made with (`init(alloc)` / `init_capacity(alloc, n)`); `main` creates them, each followed by an `errdefer` that releases it, so it uses `?` throughout and releases them explicitly at the end; a `close_all` drain is the errdefer of the slab of linear connections; event kinds counted with `Map.entry`, ids sorted with `sort_unstable`, events with the stable `sort_with`, a list seeded with `List(u32).from_slice`; a `try_push` of a `Conn` into a tiny `FixedBuffer` hands it back, a `fill` whose `push(x)?` of a `u32` there propagates `OutOfMemory` frees its list with `errdefer xs.deinit()`; containers of disposable elements are released with one `deinit()`, the connections by a drain `for` (each closed once) and a `drain_each`, then `free_empty()`; the Gpa reports no live allocations |
-| `28_strings_fmt.charmi` | spec 7.5's `std.str`, printed through `dyn io.Writer(&mut out)` over `env.stdout()`: a linear `String` built with `String.from(alloc, ..)`, `push_char` and `push_str`; `char_indices()` over `"héllo, 世界 😀"` printing byte offsets and code points; `slice` / `char_at` giving `None` off a char boundary; `parse_int` / `parse_f64` with `??`; a table printed with `fmt` widths, alignment, hex and `{:.3}`, `{:?}` of a struct, an enum and an option, all through a `dyn io.Writer`; formatting into a `StrBuf(64)` without allocating; words pushed with `words.push(String.from(words.alloc, w)?)?` and counted with `Map(String, u32).entry_str`; one deep `deinit()` per container and no live Gpa allocations |
-| `29_env_io.charmi` | spec 7.3's `Env`: `main` owns the `Env` and lends it to `run` under `defer env.finish()` (spec 4.6: it runs at every exit, also after `run(&env)?` fails), and every handle and container has an `errdefer` right after it is made, so the owners use `?`; the `&Self` accessors side by side (`env.stdout()` while `env.fs()` and a `List(String)` from `env.allocator()` live); a scratch directory under /tmp named with `process.id()`; a file written through `BufWriter(File, 256)` and closed, read back line by line through `BufReader` and whole with `Fs.read_to_string`, its size from `stat`; a `Dir` listing counted; a missing file reported by `e.kind()` (`NotFound`) and skipped; `/bin/sh -c 'echo child'` with its piped stdout read before `wait`; a monotonic elapsed time checked (not printed); `Duration` arithmetic; every handle closed, the list released with one deep `deinit()`, the directory removed, and `env.alloc_stats()` reporting no live allocation |
-| `30_math_hash.charmi` | spec 7.5's `std.math` and `std.hash`, printed through `dyn io.Writer(&mut out)` over `env.stdout()`: `checked_pow` overflowing to `None`, `isqrt`, `ilog2`, `gcd`; a range-preserving `clamp` whose `Range` result indexes a table with no test; `float.sqrt` / `floor` / `sin` and `i32.try_from(float.floor(x))` for a block coordinate (`None` for NaN and out-of-range values); the SHA-256, SHA-1, MD5, CRC-32 and SipHash-2-4 of known inputs and a `const` digest (computed at compile time) equal to the run-time one; and use as example code: the Minecraft server-hash hex digest (SHA-1 read as a two's-complement number, `Notch` -> `4ed1f46b...`, `jeb_` -> `-7c9d5b00...`); the offline-mode UUID v3 moved to `minecraft/src/mc/auth/offline.charmi` |
-| `31_errdefer.charmi` | spec 4.6's `errdefer <call>`: `load` opens a file and reads it into a `List(u8)` under `errdefer f.close()` / `errdefer out.deinit()`, so it may use `?` while it owns both (no owner/worker split); `f.close()?` consumes the file on the normal path, which disarms its errdefer; loading a directory fails in the middle of reading and both cleanups run; `keep` stores a `Box` with `try_push(b)?`, whose failure hands the box back inside the error and disarms `errdefer b.deinit()`; `main` owns the Gpa and the containers the same way, and the `Env` under `defer env.finish()` |
-| `33_ffi.charmi` | spec 7.2's FFI: C's `ldiv` returns the `@repr(c)` struct `LDiv` by value; libc's `qsort` sorts `@repr(c)` records in place with an item-level `extern "c" fn` comparator (its name is an `extern "c" fn(*u8, *u8) i32` value); `Player.size` / `.align` / `.fields[2].offset` give the C layout; an untagged `union` shows a float's bits (writing a member is safe, reading one is `unsafe`) |
-| `35_event_echo.charmi` | spec 7.4 / 7.5's `std.event` and `std.net`: a single-threaded epoll echo server -- a non-blocking `TcpListener` on 127.0.0.1 port 0 and each accepted `TcpStream` registered on one `Poller` with a `Token`, `poll` into a fixed `Events(32)` (no allocation), each ready connection read until `WouldBlock` and echoed; the connections live in a `Slab(Conn)` whose key is the token (stored with `try_insert`, which hands a connection back on failure) and are removed when the peer closes; three clients on the same thread; every handle is linear, so the compiler makes every path close it |
-| `36_udp_dns.charmi` | spec 7.5's `std.net`: `net.resolve` of `localhost` (through `getaddrinfo`, no outside network) into a `List(SocketAddr)` that stores its allocator, canonical address printing (`[::1]:9`); a UDP request / reply between two sockets on 127.0.0.1 with `send_to` / `recv_from` and the sender's address, and a receive timeout that expires as `WouldBlock`; an address literal parsed at compile time (`const SERVER: ?SocketAddr = SocketAddr.parse(..)`) |
-| `37_threads.charmi` | spec 7.4's `std.thread`: four scoped threads (`thread.Scope`, linear, closed after its handles are joined) each sum a quarter of one stack array through a borrowed `[]u32` view and `fetch_add` into one `Atomic(u64)`; their `ScopedHandle`s wait in a `List` until every thread has started; a plain `thread.spawn(heap.page(), STACK, fn |seed| ...)` of a moved `Send` value returns its result through `join`; a failed spawn hands the closure back to run on this thread |
-| `38_sync_channel.charmi` | spec 7.4's `std.sync`: three scoped producers read a setting through an `RwLock` read guard and send into one bounded `Channel(u32)` of room for 2 (a full channel blocks the sender), each bumping a `Mutex(u64)` count through a linear guard when done; the receiver on this thread takes all 12 values, then the channel is sealed and the next `recv` gives `Closed` |
-| `39_compress.charmi` | spec 7.5's `std.compress`: a buffer compressed with zlib at levels 1, 6 and 9 (`Range(u8, 0, 10)` levels) and decompressed again, its sizes and Adler-32 printed with `fmt` -- the Adler-32 also computed at compile time --, a gzip file of it decoded back, a zlib file embedded with `@embed_file` (`compress_data/notes.zz`) inflated at run time, a `limit` the stream exceeds reported as `LimitExceeded` (a value: a zip bomb costs no more memory than the limit), and a streaming `Inflater` fed 4 bytes at a time under `errdefer d.deinit()`; pure, safe Charmi with no C library, every encoder, decoder and list released explicitly |
-| `41_json.charmi` | spec 7.5's `std.json`: a status-ping-like document parsed into a `Document` and read through `JsonRef` (`get`, `at`, `as_i64`, `as_str`); a struct with a `?String`, an enum (`Away(5)` is `{"Away":5}`) and a `List(String)` encoded pretty-printed by reflection (`json.encode`) and decoded back (`json.decode`); a missing key and an out-of-range integer as `DecodeError` values; a `ParseError` shown with its line and column; documents and decoded values are linear and freed (the leak check prints 0) |
-| `42_targets.charmi` | the build target: `match target.os` / `target.arch` and `comptime if target.is_macos()` fold to the branch the `--target` (else the host) takes, so the same file builds for x86-64 Linux, aarch64 Linux and aarch64 macOS (`CC="zig cc -target aarch64-macos" charmi build 42_targets.charmi --target aarch64-apple-darwin`); std.fs (create, `sync` -- `F_FULLFSYNC` on macOS --, `stat`, remove) and std.time (a monotonic sleep) are one API over std's per-OS layer; `check.py` cross-builds every example for both aarch64 targets |
-| `43_simd.charmi` | spec 3.6's `Vector(N, T)`: a byte count 16 lanes at a time (`V.load(text, at) ?? break`, a mask's `count()`), a dot product (`(a * b).reduce_add()`), `shuffle` / `swizzle` with constant lane indices, masks from comparisons with `any` / `all`, `std.simd`'s `sum_wrapping` / `max` / `find`, and the spec's dispatched `sum`: AVX2 at compile time under `comptime if target.has_feature("avx2")`, else an `unsafe` call of a `@target_features("avx2")` function after `arch.cpu_has("avx2")`, else 4 lanes -- the same output on x86-64 and AArch64 |
-| `44_fibers.charmi` | spec 7.4's `std.fiber`: an echo server and three clients as fibers on one thread -- a `fiber.Scheduler` made from `env.allocator()` and `env.clock()`, a `fiber.Listener` on 127.0.0.1 port 0, an acceptor fiber that starts a handler fiber per connection with `fiber.spawn` and keeps the linear `JoinHandle`s in a `List` (`try_push`, drained), handlers written as plain blocking code (`conn.read(&mut buf)?` with `errdefer conn.close()`) that park on the poller, counters and output buffers lent to the fibers by plain borrows (no `Send` needed), `fiber.connect`, `fmt` through a `Conn` as `dyn io.Writer`, and `s.run()` before the joins |
-| `45_static_site.charmi` | spec 6.1's `@embed_dir`: `const SITE = @embed_dir("site")` compiles a directory into the executable as a `std.embed.Dir` (dot-files and `*~` left out), and an HTTP/1.1 server on 127.0.0.1 over `std.fiber` answers `GET` from `SITE.entry(path)` with `Content-Type` from a small table here and the compiler's sha256 as `ETag` (`If-None-Match` gets a 304); its browser is a fiber on the same thread |
-| `46_echo_shutdown.charmi` | a fiber echo server with graceful shutdown: `fiber.Listener.bind`, `fiber.select` on the listener and a stop inbox (where `signal.listen` delivers Ctrl-C), per-connection timeouts, every connection fiber joined; clients with `fiber.connect_timeout` |
-| `47_line_protocol.charmi` | a line protocol over TCP: std.pipe's `Lines` framer over a socket (lines split across writes), a small command parser over `Str`, `time.TokenBucket` per client on a manual clock |
-| `50_postgres_wire.charmi` | std.wire linked fields (lane wire-next): the PostgreSQL v3 protocol declared once (`@wire.tagged_by` type byte / request code, `@wire.sized_by(.., plus = 4)` self-counting lengths, `@wire.counted_by` column counts, `.CStr`); the client's startup and query are encoded from the declarations, a captured server reply decodes message by message (unknown types kept by `@wire.otherwise`) and re-encodes byte-exact; a cut message is an error at its field and byte |
-| `minecraft/` | spec 11 example application, a Minecraft Java Edition 1.21.1 server (slices 6.1a, 6.1b and 6.1c: protocol, status, login, configuration, play in a flat world with several players, the world saved in Anvil region files; see `minecraft/README.md`): a `charmi.toml` package built by `check.py` at -O0 only and run with `--port 0` and stdin `/dev/null`, plus `charmi test`; `minecraft/bot/` is the load bots' package (one thread per bot; `[source] path = ["../src"]`), built and run with `--bots 0` the same way; the protocol, persistence and load tests are the `minecraft` and `minecraft_load` stages of `./ci.sh`, the hour-long soak `minecraft/scripts/soak.sh` is run by hand; the write-up is docs/minecraft-writeup.md |
-| `protobuf/` | Protocol Buffers (see `protobuf/README.md`): `runtime/` is the wire format (`protobuf.wire`) and comptime `.proto` schema macro (`protobuf.proto.schema`, generating a `linear struct` per message with owned fields, an open enum per enum, oneofs, maps, recursive messages, setters, `encode`/`decode`/`merge_from` directly from `@embed_file("...proto")`), `demo/` an address book and a key-value RPC message set whose `src/pb/*.charmi` modules invoke `proto.schema` with zero duplicate struct or wire definitions (`tests/unit/test_protobuf_example.py` checks DRY macro usage, compile-time diagnostics, and interop with Google's Python runtime).  `check.py` checks the demo like a package and runs `charmi test` in both packages; the earlier friction notes are in docs/protobuf-findings.md |
-| `dns/` | a DNS server for a small static zone on std.wire and std.pipe (`dns/README.md`): the header's bit-field flags and names with compression pointers as custom codecs, UDP datagrams (TC at 512 bytes) and TCP on `pipe.Framed` with a 2-byte length, hostile-name limits, a fuzz loop; `main` runs a loopback session, `charmi test` the rest; `check.py` checks it like a package and runs `charmi test` |
-| `http/` | a minimal HTTP/1.1 server (`http/README.md`): an incremental allocation-free request parser with hard limits (414 / 431 / 413 / 400), Content-Length and chunked bodies, keep-alive and pipelining over an in-memory `Session` or a socket; every limit tested at max and max + 1, a fuzz loop |
-| `websocket/` | a WebSocket (RFC 6455) echo server (`websocket/README.md`): the Upgrade handshake on the HTTP demo's parser (a path dependency), the frame header's bit fields and three length forms as one std.wire custom codec, masking, fragments with control frames between them, the close handshake, a protocol switch with read-ahead kept, a fuzz loop |
+| `10_errors_linear.charmi` | error paths hand linear values back inside the error |
+| `11_raw_pointers.charmi` | `malloc` / `free` through FFI, `?*mut u8` unwrapped with `??`, pointer writes in `unsafe` |
+| `12_closures.charmi` | `fn` values, closures with explicit captures, a linear closure called once, `map` / `map_err` |
+| `13_views.charmi` | view types: a word iterator over a text, a struct of two slices, `opt ?? alt` |
+| `14_error_sets.charmi` | inferred error sets (`!T`) over three layers, matched exhaustively by name |
+| `15_recursion.charmi` | `@recursive(max_depth = N)`: deeper input returns `error.StackExhausted` |
+| `16_pipelines.charmi` | `lhs \|> rhs` with `_`, `?` in a stage, a linear report threaded through the stages |
+| `17_comptime.charmi` | a CRC-32 table computed at compile time, comptime-only functions, `comptime` parameters |
+| `18_generics.charmi` | `comptime T: type` generics, a type constructor `Pair(A, B)`, a fixed-capacity `Stack(T, N)` |
+| `19_reflection.charmi` | `T.fields`, `T.variants`, `T.kind_of`, `T.has`, `comptime for` / `if`, `@compile_error` |
+| `20_tokens_quote.charmi` | code as values: `quote`, `$x` splices, repetitions, `Ast(.Expr)`, `std.meta.ast` |
+| `21_macros.charmi` | macros: statements spliced into a `!T` function, a brace-argument DSL, hygienic `gensym` |
+| `22_interfaces.charmi` | interfaces with static dispatch: default methods, constants, `@satisfies`, `T.satisfies` |
+| `23_dyn_views.charmi` | `dyn I` views: heterogeneous arrays, default methods through the table, upcasts, no heap |
+| `24_testing.charmi` | `test` blocks and `std.testing`: `expect_eq`, `expect_err`, a linear value in a test |
+| `25_heap.charmi` | `Gpa`, `Box`, `Arena`, `FixedBuffer`, refused allocations handing a linear value back |
+| `26_linear_dyn.charmi` | `linear dyn I`: boxed jobs consumed exactly once, a boxed writer closed on every path |
+| `27_collections.charmi` | `Slab`, `Map`, `Deque`, `PriorityQueue`, `List`, sorting, draining linear elements |
+| `28_strings_fmt.charmi` | `Str`, `String`, `fmt` widths and alignment, `char_indices`, parsing, `StrBuf` |
+| `29_env_io.charmi` | the `Env` capability: files, directories, a child process, `Duration`, `defer` / `errdefer` |
+| `30_math_hash.charmi` | `std.math`, `std.float`, SHA-2, MD5, CRC-32, SipHash, compile-time digests |
+| `31_errdefer.charmi` | `errdefer` for a file and a list owned together; a refused `try_push` handing a box back |
+| `33_ffi.charmi` | `@repr(c)` structs by value, `qsort` with a Charmi comparator, field offsets, a `union` |
+| `35_event_echo.charmi` | an epoll echo server on `std.event` and `std.net`: one thread, one `Poller` |
+| `36_udp_dns.charmi` | `net.resolve`, UDP request and reply, a receive timeout as `WouldBlock` |
+| `37_threads.charmi` | scoped threads borrowing the stack, `Atomic`, `thread.spawn`, `join` |
+| `38_sync_channel.charmi` | `RwLock`, `Mutex`, a bounded channel, sealing it by dropping the last sender |
+| `39_compress.charmi` | zlib and gzip with `std.compress`, a compile-time Adler-32, a streaming `Inflater` |
+| `41_json.charmi` | `std.json`: parse and read a document, encode and decode a struct by reflection |
+| `42_targets.charmi` | `target.os` / `target.arch` at compile time; one program for Linux and macOS |
+| `43_simd.charmi` | `Vector(N, T)`, masks, `shuffle`, `std.simd`, AVX2 dispatch |
+| `44_fibers.charmi` | an echo server and its clients as fibers on one thread |
+| `45_static_site.charmi` | `@embed_dir`: a static file server with `ETag`s over `std.fiber` (assets in `site/`) |
+| `46_echo_shutdown.charmi` | a fiber echo server that stops gracefully with `fiber.select` |
+| `47_line_protocol.charmi` | a TCP line protocol: `pipe.Lines` framing, a parser, a `TokenBucket` limiter |
+| `48_tree_hash.charmi` | hash every `.txt` file under a tree on scoped threads, with a `@recursive` walk |
+| `49_service_config.charmi` | `std.cli`: flags, environment and config file layered over one struct; a JSON report |
+| `50_postgres_wire.charmi` | `std.wire`: the PostgreSQL v3 protocol declared once, decoded and re-encoded byte-exact |
+| `51_http_server.charmi` | `std.http`: routes, JSON bodies, shared state, Server-Sent Events (run with an argument) |
+| `52_live_counter.charmi` | SQLite commits waking Server-Sent Event streams (run with an argument) |
 
-`rejected/` holds programs the compiler must refuse, each with the expected error in its header:
+`compress_data/notes.zz` is the zlib file `39_compress.charmi` embeds with `@embed_file`.
+
+## Rejected programs
+
+`rejected/` holds programs the compiler must refuse, each with the expected errors in its header:
 
 | File | Error |
 | --- | --- |
 | `rejected/leaked_handle.charmi` | `L0001`: a linear handle not closed on the error path |
 | `rejected/used_twice.charmi` | `L0101`: a linear ticket redeemed twice |
-| `rejected/fmt_mismatch.charmi` | `C0005`: `fmt("price: {:x}", 2.5)` -- the format string is checked at compile time, and `{:x}` applies only to integers |
+| `rejected/fmt_mismatch.charmi` | `C0005`: `fmt("price: {:x}", 2.5)`; `{:x}` applies only to integers |
 | `rejected/dangling_view.charmi` | `B0102`: a view of a local buffer returned from the function |
-| `rejected/unproven_math.charmi` | `P0101` / `P0102` / `P0103` / `P0104`: overflow, division, `MIN / -1` and shifts the range analysis cannot prove safe |
-| `rejected/unproven_index.charmi` | `P0001`: an index not proven in range (test it first, or use `xs.get(i)`, which is always allowed) |
+| `rejected/unproven_math.charmi` | `P0101`-`P0104`: in a `@no_trap` function, overflow, division, `MIN / -1`, shifts |
+| `rejected/unproven_index.charmi` | `P0001`: an index not proven in range (test it, or use `xs.get(i)`) |
 | `rejected/borrow_conflict.charmi` | `B0001`: reading a value while it is mutably borrowed |
-| `rejected/closure_called_twice.charmi` | `L0105`: a linear closure (it owns a ticket) called twice |
-| `rejected/pipeline_without_placeholder.charmi` | `T0105`: `x \|> double` -- a pipeline stage that never uses `_` (no currying: write `x \|> double(_)`) |
-| `rejected/unbounded_recursion.charmi` | `P0201`: recursion with nothing bounding its depth (mark it `@recursive(max_depth = N)` or write a loop) |
-| `rejected/comptime_extern.charmi` | `C0001`: a constant's evaluation reaches a call of the C function `puts` (comptime code performs no I/O; an untaken branch may hold such a call) |
-| `rejected/errdefer_partial_move.charmi` | `L0202`: `errdefer close_both(a, b)` with `a` closed before the `?`: at that error exit the cleanup can neither run nor be skipped (give each handle its own `errdefer`) |
-| `rejected/errdefer_block.charmi` | `T0806`: `errdefer { h.close() }` -- unlike `defer`, an `errdefer` takes one call, not a block |
-| `rejected/comptime_quota.charmi` | `C0002`: a comptime loop that never ends runs out of the eval quota (1,000,000 backward branches and calls) at its keyword |
-| `rejected/generic_leak.charmi` | `L0006`: the linear pre-check of a `pub` generic -- `keep_first(comptime T: type, a: T, b: T)` drops `b`, which would leak a linear `T` (consume it, or require a free `T` with `comptime assert_free(T)`) |
-| `rejected/compile_error.charmi` | `C0005`: spec 9.4's `max(Point, p, p)` stops at its `@compile_error("max needs a number")` guard -- the only error, with a note naming the instance |
-| `rejected/embed_escape.charmi` | `C0201`: `@embed_file("../01_hello.charmi")` leaves the file's boundary -- no `charmi.toml` lies above it, so it is in no package and the boundary is its own directory; inside a package, paths must stay inside the package directory |
-| `rejected/macro_capture.charmi` | `N0001`: macro hygiene -- the caller reads `sq`, a binding the macro's `quote` made, so it lives in the expansion's own context (export a name with `std.meta.ident`, or take it as an argument) |
-| `rejected/satisfies_missing.charmi` | `T0301`: `const Console = @satisfies(Writer) struct { .. }` without `flush` -- reported at the attribute, once, with one note per missing member; the constrained call below it reports nothing more |
-| `rejected/unsatisfied_interface.charmi` | `T0301`: `log_to(Console, ..)` requires `Console` to satisfy `Writer`, but its `write` takes `&Console` instead of `&mut Self` and it has no `flush` -- one error at the type argument, one note per member (the defaulted `write_all` may be left out) |
-| `rejected/dyn_mut_through_shared.charmi` | `T0303`: `bump` takes `self: &mut Self`, but `dyn Counter(&c)` is a view made from `&c` (a `dyn &Counter`), which calls only `&Self` methods -- make the view from `&mut c` |
-| `rejected/box_used_after_unbox.charmi` | `L0101`: a box used after `unbox()` moved its value out and freed the block |
-| `rejected/arena_reset_while_borrowed.charmi` | `B0002`: `arena.reset()` while an `Allocator` of the arena is still used (it would hand out memory the reset reclaims) |
-| `rejected/box_new_linear.charmi` | `C0005`: `Box(Ticket).new` -- `new` destroys a value it fails to store, so it exists only for disposable types; the message names `try_new`, which hands the ticket back |
-| `rejected/ignored_expectation.charmi` | `L0004`: `testing.expect(n > 0)` as a statement without `?` -- an expectation's error carries a linear `Failure`, so it can never be dropped silently |
-| `rejected/linear_dyn_not_consumed.charmi` | `L0001`: a `linear dyn Job` only borrowed (`peek`) and never consumed by one of `Job`'s `self: Self` methods -- the box would leak |
-| `rejected/linear_dyn_no_consumer.charmi` | `T0303`: a `linear dyn Show` of an interface with no `self: Self` method could never be consumed |
-| `rejected/unclosed_file.charmi` | `L0001`: a `File` still open on the path of a `?` (close it first, or write `errdefer f.close()` after the open) |
-| `rejected/target_branch_leak.charmi` | `L0001`: a `File` closed only in the `comptime if target.is_macos()` branch -- only the branch the target takes is checked, so it is an error on Linux (this build) and builds with `--target aarch64-apple-darwin` |
-| `rejected/linear_list_clear.charmi` | `C0005`: `clear()` on a `List(Ticket)` -- it would discard linear elements, so it exists only for disposable ones; `pop()` them, or `drain()` the list and `free_empty()` the marker |
-| `rejected/packed_field_borrow.charmi` | `T0603`: `&ev.events` borrows a `u32` field of a `@repr(c, packed)` struct, which may sit at any address while every `&u32` is aligned; copy the field out instead |
-| `rejected/bindgen_layout.charmi` | `C0005`: a generated binding's layout assertion -- the binding says a field is at offset 8, Charmi lays it out at 4 -- stops the build naming the field (`charmi bindgen` writes one such `comptime` check per size, alignment and field offset; regenerate bindings, never edit them) |
-| `rejected/vector_checked_add.charmi` | `P0101`: `a + b` on `Vector(4, u32)` -- the range analysis gives vector lanes no intervals, so the plain operator is refused; write `+%`, `saturating_add` or `checked_add` (a `?Vector(4, u32)`, `None` if some lane overflows) |
-| `rejected/leaked_inflater.charmi` | `L0001`: an `Inflater` owns its window and tables, so it is linear; the early `return Ok(false)` for an unfinished stream skips `d.deinit()` -- and `errdefer d.deinit()` does not cover it, since that return is no error exit |
-| `rejected/unfreed_cipher.charmi` | `L0001`: an `Aes256Gcm` owns an OpenSSL cipher context and a copy of its key, so it is linear; the early `return Ok(false)` for an empty message skips `g.deinit()` -- `errdefer g.deinit()` covers only error exits |
-| `rejected/mc_dropped_connection.charmi` | `L0001`: a minimal copy of the Minecraft server's linear `Connection`, whose only consumer is `disconnect`; the early `return Err(..)` for a bad next state skips it |
-| `rejected/mc_dropped_botconn.charmi` | `L0001`: a minimal copy of the Minecraft bots' linear `BotConn` (only `disconnect` consumes it); `login(&mut c)?` leaves it live on the error exit -- the real bot writes `errdefer c.disconnect()` right after connecting |
-| `rejected/mc_send_after_disconnect.charmi` | `L0101`: the `Connection` moved into the fiber that serves (and disconnects) it, then used again by the acceptor |
-| `rejected/mc_view_escape.charmi` | `B0101`: the Minecraft server's rule that a decoded field is a view of the fiber's payload buffer -- put into a `ToTick` message for the tick thread, it outlives the buffer (the server copies chat text into an owned `List(u8)`) |
-| `rejected/json_recursive_type.charmi` | `C0005`: `json.encode` of a `Tree` that holds a `List(Tree)` -- a type that reaches itself has no finite derived encoding ("recursive type: use json.Document", naming the field path); `json.Document` is the model for trees |
+| `rejected/closure_called_twice.charmi` | `L0105`: a linear closure called twice |
+| `rejected/pipeline_without_placeholder.charmi` | `T0105`: `x \|> double`; write `x \|> double(_)` |
+| `rejected/unbounded_recursion.charmi` | `P0201`: recursion with nothing bounding its depth |
+| `rejected/comptime_extern.charmi` | `C0001`: a constant's evaluation reaches a C call (comptime code does no I/O) |
+| `rejected/errdefer_partial_move.charmi` | `L0202`: `errdefer close_both(a, b)` with `a` closed before the `?` |
+| `rejected/errdefer_block.charmi` | `T0806`: `errdefer { .. }`; an `errdefer` takes one call, not a block |
+| `rejected/generic_leak.charmi` | `L0006`: a `pub` generic that would drop a linear `T` |
+| `rejected/compile_error.charmi` | `C0005`: `max(Point, p, p)` stops at its `@compile_error` guard |
+| `rejected/embed_escape.charmi` | `C0201`: `@embed_file` leaving its package directory |
+| `rejected/macro_capture.charmi` | `N0001`: macro hygiene: the caller cannot read a binding the macro's `quote` made |
+| `rejected/satisfies_missing.charmi` | `T0301`: `@satisfies(Writer)` on a type without `flush` |
+| `rejected/unsatisfied_interface.charmi` | `T0301`: a type argument that does not satisfy the interface |
+| `rejected/dyn_mut_through_shared.charmi` | `T0303`: a `&mut Self` method through a `dyn` view made from `&c` |
+| `rejected/box_used_after_unbox.charmi` | `L0101`: a box used after `unbox()` |
+| `rejected/arena_reset_while_borrowed.charmi` | `B0002`: `arena.reset()` while an allocator of the arena is in use |
+| `rejected/box_new_linear.charmi` | `C0005`: `Box(Ticket).new`; a linear value needs `try_new`, which hands it back |
+| `rejected/ignored_expectation.charmi` | `L0004`: an expectation as a statement without `?` |
+| `rejected/linear_dyn_not_consumed.charmi` | `L0001`: a `linear dyn` only borrowed, never consumed |
+| `rejected/linear_dyn_no_consumer.charmi` | `T0303`: a `linear dyn` of an interface with no consuming method |
+| `rejected/unclosed_file.charmi` | `L0001`: a `File` still open on the path of a `?` |
+| `rejected/target_branch_leak.charmi` | `L0001`: a leak only in the `comptime if` branch the target takes |
+| `rejected/linear_list_clear.charmi` | `C0005`: `clear()` on a `List` of linear elements |
+| `rejected/packed_field_borrow.charmi` | `T0603`: a reference to a field of a `@repr(c, packed)` struct |
+| `rejected/bindgen_layout.charmi` | `C0005`: a generated binding's layout assertion fails |
+| `rejected/vector_checked_add.charmi` | `P0101`: `a + b` on integer vectors; write `+%` or `saturating_add` |
+| `rejected/leaked_inflater.charmi` | `L0001`: an `Inflater` not released on an early return |
+| `rejected/unfreed_cipher.charmi` | `L0001`: an `Aes256Gcm` not released on an early return |
+| `rejected/mc_dropped_connection.charmi` | `L0001`: a linear `Connection` dropped on an error exit |
+| `rejected/mc_dropped_botconn.charmi` | `L0001`: a linear `BotConn` left live on an error exit |
+| `rejected/mc_send_after_disconnect.charmi` | `L0101`: a `Connection` moved into a fiber, then used again |
+| `rejected/mc_view_escape.charmi` | `B0101`: a decoded view of a payload buffer sent to another thread |
+| `rejected/json_recursive_type.charmi` | `C0005`: `json.encode` of a type that reaches itself; use `json.Document` |
+| `rejected/json_decode_bytes_field.charmi` | `C0005`: `json.decode` into a `[]u8` or `Str` field; use a `String` |
+| `rejected/json_encode_no_pub_fields.charmi` | `C0005`: `json.encode` of a struct with no `pub` fields |
 
-`packages/` holds multi-module packages (spec 7.6), each a directory with `charmi.toml` and `src/`; `check.py` runs each one from its own directory without FILE, which builds its entry module `src/main.charmi`:
+## Packages
+
+Each is a directory with `charmi.toml` and `src/` (spec 7.6); `check.py` runs it from its own directory without FILE,
+which builds its entry module `src/main.charmi`.
 
 | Package | Shows |
 | --- | --- |
-| `packages/hello_pkg/` | module paths from directories (`greet.english`), the import forms (a module, `as`, a single item, a package's modules on demand with `.*`), `package greet` lines, `pub(package)` shared inside a package |
-| `packages/embed_table/` | spec 6.1's `@embed_file`: `data/blocks.txt` beside `src/` (a table of blocks with `#` comment lines; `@embed_file("../data/blocks.txt")` is confined to the package directory, the one holding `charmi.toml`) embedded as a constant `&[N]u8`, its rows counted and parsed at compile time by a hand-written digit loop into a constant `[ROWS]Block` (names are slices of the embedded bytes), checked by a `comptime` block (a malformed row or a repeated id would be `C0005`), and printed and searched at run time; `--emit-deps` lists `blocks.txt` as a build input |
-| `packages/deps_app/` | spec 7.6's dependencies: a path dependency `util = { path = "deps/util", version = "1.2" }` in `deps/util/` (outside `src/`, with its own `charmi.toml`); the app imports `util.stats`, `util` imports its own `text` unprefixed; `charmc fetch` would lock git dependencies into `charmi.lock`, `build` never uses the network |
-| `packages/audit_demo/` | `charmi audit` (spec 7.1): the `unsafe` of a package -- an `unsafe fn` and a `pub(package)` helper in `sys.libc`, an `unsafe` block the macro `sys.macros.abs_of` makes at its call in `main` (listed at the call, attributed to the macro's definition), one block in `main` -- and the `extern` it declares, judged by `[audit] allow_unsafe = ["main", "sys.*"]`; `audit.expected.txt` is the exact output of `charmi audit --deny-unsafe --require-safety`, which `check.py` compares |
-| `packages/incremental/` | the build cache (spec 8.7): eleven small modules -- a generic type (`geom.vec`), a generic function (`stats.sum`), a macro (`macros.checks`) expanded in `main`, a data file (`data/palette.txt`) counted at compile time (`text.palette`), comptime constants used by other modules (`config`, `stats.hist`), a linear handle (`res.handle`) and a `test` block (`util.math`; `test.expected.txt` is the exact output of `charmi test`, which `check.py` compares).  charmc has no build cache yet, so every build is a full one; tests/perf/incremental.py measures what the cache saved under the seed |
+| `packages/hello_pkg/` | module paths from directories, the import forms, `pub(package)` |
+| `packages/embed_table/` | `@embed_file` of `data/blocks.txt`, parsed into a constant table at compile time |
+| `packages/deps_app/` | a path dependency with its own `charmi.toml`, imported as `util.stats` |
+| `packages/audit_demo/` | `charmi audit`: every `unsafe` and extern of a package against an `[audit]` policy |
+| `packages/incremental/` | eleven small modules (generics, a macro, embedded data, a linear handle, a `test`) |
 
 ```
 cd examples/packages/hello_pkg && charmi run
 ```
 
-Printing goes through C `printf`/`puts` until `Env` and `std.io` arrive. Multi-file programs and imports:, Java-style packages and absolute imports:.
+## Applications and larger programs
+
+Each has its own README unless noted; `check.py` builds and runs them as its header describes.
+
+| Directory | Shows |
+| --- | --- |
+| `cli_app/` | `doorbell`: a daemon's settings from flags, `DOORBELL_*` variables and `doorbell.toml` (`@cli.app`) |
+| `dns/` | a DNS server for a static zone on `std.wire` and `std.pipe`: compressed names, UDP and TCP, a fuzz loop |
+| `http/` | an HTTP/1.1 server core: allocation-free parser with hard limits, chunked bodies, keep-alive, a fuzz loop |
+| `websocket/` | a WebSocket (RFC 6455) echo server on the `http/` parser: frames, fragments, the close handshake |
+| `protobuf/` | Protocol Buffers: a wire library and a comptime `.proto` schema macro, with a demo package |
+| `orm/` | `std.db.orm`: SQL written inline and checked against plain structs at compile time, on SQLite |
+| `notes/` | `notesd`, a notes service over mTLS on `std.rpc` and SQLite, and its command-line client `notes` |
+| `raft_kv/` | a replicated key-value store on Raft: a deterministic simulation, or a real cluster over TCP |
+| `minecraft/` | a Minecraft Java Edition 1.21.1 server (spec 11), its load bots in `bot/` |
+| `web_spa/` | an installable single-page app with a live channel, served from one static binary (no README) |
+| `scmjit/` | a tiny Scheme with an interpreter and an LLVM ORC JIT; `build.sh` builds it (no README) |
+| `site/` | the static files `45_static_site.charmi` embeds |
 
 ## Static executables
 
-`charmi build examples/01_hello.charmi --static -o hello` makes a static-PIE executable (position-independent, loaded at a random address; `--no-pie` for a fixed one) linked against LLVM-libc (no musl, never static glibc;
-x86-64 and AArch64 Linux; spec 8.3, docs/std/24-static-builds.md "Static builds").  Build LLVM-libc once into the cache with `uv run python
-tools/llvm_libc_build.py` (about ten minutes, no sudo; `--llvm-libc DIR` or `[build] llvm-libc` name another install);
-`readelf -l hello` then has no `INTERP`.  `std.crypto` links aws-lc's `libcrypto.a`, built from source for that LLVM-libc by
-`uv run python tools/awslc_build.py` (needs `cmake` and `ninja`); without it the build is error F0202 and names that command.  Programs that need
-`getaddrinfo` or `dlopen` get error F0202 at compile time instead of a linker error.
+On Linux every build is a static-PIE executable (position-independent, loaded at a random address) linked against
+LLVM-libc: no musl, never glibc.  `charmi build examples/01_hello.charmi -o hello` makes one; `readelf -l hello` shows
+no `INTERP`.  `--no-pie` links a fixed-address executable instead.  It works on x86-64 and AArch64 Linux; macOS links
+only libSystem.  LLVM-libc comes from a cache that `uv run python tools/llvm_libc_build.py` fills once (about ten
+minutes, no sudo; `--llvm-libc DIR` or `[build] llvm-libc` name another install).  `std.crypto` links aws-lc's
+`libcrypto.a`, built from source for that LLVM-libc by `uv run python tools/awslc_build.py` (needs `cmake` and
+`ninja`).  A program that needs `getaddrinfo` or `dlopen` gets error F0202 at compile time instead of a linker error;
+`docs/std/24-static-builds.md` has the details.
