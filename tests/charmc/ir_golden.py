@@ -56,6 +56,10 @@ FAST_PARTS = (
 )
 
 
+# Inputs `check` cannot compile alone: they need a module a build step generates.
+SKIP = ("tests/test/bindgen_tests.charmi",)
+
+
 class Input:
     def __init__(self, name: str, cwd: str, args: list[str]) -> None:
         self.name = name  # the row's path, relative to the checkout
@@ -83,6 +87,7 @@ def inputs() -> list[Input]:
     for fn in sorted(os.listdir(std)):
         if fn.endswith(".charmi"):
             out.append(Input("std/" + fn, ROOT, ["std/" + fn]))
+    out[:] = [i for i in out if i.name not in SKIP]
     out.append(Input("charmc/src/main.charmi", ROOT, ["charmc/src/main.charmi"]))
     out.sort(key=lambda i: i.name)
     return out
