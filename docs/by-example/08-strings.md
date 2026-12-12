@@ -64,8 +64,9 @@ ELF magic: 4 bytes, true
 
 - `[]u8` is raw bytes; `Str` is bytes known to be UTF-8. A literal becomes either where one is expected.
 - `chars()` yields code points, not grapheme clusters.
-- `==`, `<`, `<=`, `>` and `>=` compare a `Str`, a `String` and a literal by their bytes (code point order); `a.cmp(b)`
-  gives the `mem.Order` for a `sort_with` comparator.
+- `==`, `<`, `<=`, `>` and `>=` compare a `Str`, a `String` and a literal by their bytes (code point
+  order); `Str`'s `a.cmp(b)` gives the `mem.Order` (`a.cmp(b) == .Less` is `a < b`). A `sort_with` comparator returns
+  a `bool`: "a sorts first".
 - `match` on a string compares bytes, so commands and keywords need no `if` chains.  A literal also matches a `String`
   inside an option, tuple or struct: `match &arg { Some("-v") => .., Some(other) => .., None => .. }`.
 - `Str` and `String` share their methods: `trim`, `split_once`, `starts_with`, `find`, `lines`, `chars`,

@@ -71,7 +71,8 @@ second call failed: true
   but dead (it only disarms the `defer`): warning `L0203` says to delete it.  A `defer` whose value is handed off
   before every exit never runs: warning `L0204` labels each hand-off.  That includes `defer b.deinit()` before
   `xs.push(b)?`: `push` takes `b` on every path (it disposes of `b` when it cannot store it; `try_push` hands it back
-  instead).
+  instead).  `push` needs a disposable `T`: `deinit(self: Self) void` and `pub const DISPOSABLE: bool = true`, which a
+  derived `deinit` (below) has; any other linear `T` uses `try_push`.
 - `defer let x = e` binds an owned linear value `x` and defers its release in one line (a plain value has nothing to
   release: `L0205`): `defer let buf = List(u8).init(a)` is
   `let buf = ..` followed by `defer buf.deinit()`. The release is the type's `@release` method, else `deinit`; a

@@ -1,6 +1,6 @@
 # 21. Collections
 
-`std.collections` has `List`, `Map`, `Set`, `Deque`, `PriorityQueue`, `Slab` and `Arena`. Each is linear,
+`std.collections` has `List`, `Map`, `Set`, `Deque`, `PriorityQueue`, `Slab` and `TypedArena`. Each is linear,
 takes its allocator in `init`, and is freed with `deinit`.
 
 ```charmi
