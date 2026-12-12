@@ -4,7 +4,7 @@
 program compiles.  A statement is written inline, as SQL; its names, types and clauses are checked, its result
 columns become a row struct, and its `$parameters` bind Charmi values of the right type.  Nothing is parsed or
 built at run time: each statement is one prepared SQL string, so there is no injection to get wrong.  It runs on
-any `std.db` driver; SQLite is `std.db.sqlite` (decision std-orm).
+any `std.db` driver; SQLite is `std.db.sqlite`.
 
 ## The schema is structs
 
@@ -17,24 +17,27 @@ const Product = struct {
     @orm.unique pub upc: ?[]u8,                       // `?T`: the column may be NULL
     @orm.check("length(trim(name)) > 0") pub name: []u8,
     @orm.default("'item'") pub unit: []u8,            // an INSERT may leave it out
-    @orm.index pub times_bought: i64,                 // CREATE INDEX "products.times_bought"
+    @orm.default("0") @orm.index pub times_bought: i64,   // CREATE INDEX "products.times_bought"
     @orm.index(name = "products_name", collate = .Nocase) pub brand: ?[]u8,
     @orm.references(table = "products", on_delete = "SET NULL") pub replaced_by: ?i64,
 }
 
 const Db = orm.Database(struct { pub products: Product }, sqlite.Driver)
 
-var db = Db.open(env.allocator(), "fridge.db")?
-defer db.close()
-db.create_tables()?                                  // CREATE TABLE / INDEX IF NOT EXISTS, views
+pub fn main(env: &Env) !void {
+    var db = Db.open(env.allocator(), "products.db")?
+    defer db.close()
+    db.create_tables()?                              // CREATE TABLE / INDEX IF NOT EXISTS, views
+}
 ```
 
 A column is an integer type, `bool`, `f64`, `[]u8` or `String` (TEXT), a plain `enum` without payloads (TEXT, with an
 auto-generated `CHECK ("col" IN ('v1', 'v2', ...))`), `List(u8)` (a BLOB), or `?` of one, and `NOT NULL` unless it is
 `?T`, except an `INTEGER PRIMARY KEY`: that is SQLite's rowid, never NULL, and the DDL writes it as SQLite's own idiom
-does (`"id" INTEGER PRIMARY KEY`), so `pragma_table_info` reads the same for an ORM table and a hand-written one.  `@orm.index` names its index `"table.column"`; `name =` names it, and `collate =`
-(`.Binary`, `.Nocase`, `.Rtrim`) makes it compare by that collation: the `brand` above is
-`CREATE INDEX "products_name" ON "products" ("brand" COLLATE NOCASE)`.
+does (`"id" INTEGER PRIMARY KEY`), so `pragma_table_info` reads the same for an ORM table and a hand-written one. 
+`@orm.index` names its index `"table.column"`; `name =` names it, and `collate =` (`.Binary`, `.Nocase`, `.Rtrim`)
+makes it compare by that collation: the `brand` above is `CREATE INDEX "products_name" ON "products" ("brand" COLLATE
+NOCASE)`.
 
 The schema struct's `pub` fields are the tables, in the order `create_tables` makes them.  `Db.CREATE` is the
 whole DDL as a string; for migrations (docs/std/31-database-migrations.md) it comes in parts:
@@ -48,7 +51,8 @@ whole DDL as a string; for migrations (docs/std/31-database-migrations.md) it co
 
 **Raw SQL** is the escape hatch for what the statements do not cover: `db.exec_sql(text)` runs a step that returns
 no rows (a PRAGMA that sets something, `ALTER TABLE`, a trigger), unchecked; `db.connection()` is the driver's
-connection (`std.db`), whose `statement(sql)` steps and reads rows by hand.  SQLite's own tables need neither:
+connection (`std.db`), whose `statement(sql)` steps and reads rows by hand, and `db.lock()` its guard.  `db.insert(Row,
+&row)` inserts a row struct into its table (found by type) and returns the rowid.  SQLite's own tables need neither:
 `sqlite_master` (`sqlite_schema`) and every `pragma_NAME` table function of SQLite's documented pragmas
 (`pragma_table_info("t")`, `pragma_application_id`, `pragma_journal_mode`, ..) are read like tables, checked and typed;
 `PRAGMA name` and `PRAGMA name = v` answer typed rows too (`db.scalar(String, { PRAGMA journal_mode = WAL })`), and
@@ -118,31 +122,31 @@ aggregate that are not grouped; an INSERT that leaves out a NOT NULL column with
 may be NULL) written to a NOT NULL column; ON CONFLICT on columns that are not unique; writes to a view; result
 columns without a name or with the same name.  Each error is at the SQL token, with the fix as `help`.
 
-A statement costs what it has when the program compiles: its tokens are kept in a list of their own length and
-the schema's columns are read in place, so checking fridgie's 45 statements takes about 15 s of CPU and 1.2 GB
-(it was 43 s and 2.3 GB).
-
 The SQL covered: `WITH [RECURSIVE]`, compound selects (`UNION [ALL]`, `INTERSECT`, `EXCEPT`), joins, subqueries
 in FROM, `(VALUES (1, "a"), (2, "b")) AS v` as a table (columns `column1 ..`; name them with a CTE,
 `WITH v(k, label) AS (VALUES ..)`: SQLite has no `AS v(k, label)`, and std.db.orm accepts SQLite's grammar and no
 more, so its SQL always pastes into sqlite3), `RIGHT` and `FULL [OUTER] JOIN`, `GROUP BY 1`,
-`IS [NOT] DISTINCT FROM`, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE ..)`,
-`count(DISTINCT ..)`, an aggregate's own `ORDER BY` (`group_concat(name, ", " ORDER BY name)`, SQLite 3.44),
+`IS [NOT] DISTINCT FROM`, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE
+..)`, `count(DISTINCT ..)`, an aggregate's own `ORDER BY` (`group_concat(name, ", " ORDER BY name)`, SQLite 3.44),
 `json_each(..)` as a table; `INSERT .. VALUES | SELECT | DEFAULT VALUES`, `INSERT OR ..`,
-`ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col` (the target is a unique column, the primary key, or all the columns of an `@orm.unique_together` key, in any order); `UPDATE .. SET .. [FROM ..]
-WHERE` (SQLite 3.33: the FROM's tables and subqueries are in scope in the SET and WHERE, so a value worked out per
-row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: every function of SQLite as std.db.sqlite builds it (the core, date and time, math, JSON, aggregate and
-window functions of sqlite.org's lists), each with its argument kinds, result type and nullability, from the
-dialect's table (`std.db.sql.sqlite.functions`; a math function with a domain, `sqrt`, `ln`, `pow`, is nullable;
-`floor`, `ceil`, `trunc` keep an integer an integer; `iif(c, v)` without an else is nullable).  SQL text is written in double
-quotes, `"Fridge"` (the macro renders `'Fridge'`).  A `""` inside the text is an escaped quote (`"say ""hi"""` is `say "hi"`).  SQL's `-- comment` is not supported (it is an error at the `--`): comments in a statement are Charmi's `//`.  A date function takes a number
-(Julian day, Unix time) as its time value as well as text.  A parameter tested with `IS NULL` (`($cat IS NULL OR category_id = $cat)`) binds a `?T`, in every place the same `$cat` is written.  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
-also fills a `bool` field, and a truth value meeting a number (`coalesce(done, 0)`, a CASE with a `1` branch) stays
-one.  A `$param` nothing in the statement types (`SELECT $devices AS devices`) binds as its Charmi value is: an
-integer, `f64`, `bool`, text (`[]u8`, `String`, an enum's name) or `?` of one, and the column has that type.  An
-integer `$param` binds as its own width: compared, it takes any integer type (an `i32` id meets an `i64` key and a
-view's `i32` column alike); written to a column, any type the column holds every value of (`i32` into an `i64`
-column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?)`).
+`ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col` (the target is a unique column, the
+primary key, or all the columns of an `@orm.unique_together` key, in any order); `UPDATE .. SET .. [FROM ..] WHERE`
+(SQLite 3.33: the FROM's tables and subqueries are in scope in the SET and WHERE, so a value worked out per row is
+written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions:
+every function of SQLite as std.db.sqlite builds it (the core, date and time, math, JSON, aggregate and window
+functions of sqlite.org's lists), each with its argument kinds, result type and nullability, from the dialect's table
+(`std.db.sql.sqlite.functions`; a math function with a domain, `sqrt`, `ln`, `pow`, is nullable; `floor`, `ceil`,
+`trunc` keep an integer an integer; `iif(c, v)` without an else is nullable).  SQL text is written in double quotes,
+`"Fridge"` (the macro renders `'Fridge'`).  A `""` inside the text is an escaped quote (`"say ""hi"""` is `say "hi"`). 
+SQL's `-- comment` is not supported (it is an error at the `--`): comments in a statement are Charmi's `//`.  A date
+function takes a number (Julian day, Unix time) as its time value as well as text.  A parameter tested with `IS NULL`
+(`($cat IS NULL OR category_id = $cat)`) binds a `?T`, in every place the same `$cat` is written.  `TRUE` and `FALSE`
+are truth values; a literal `0` or `1` also fills a `bool` field, and a truth value meeting a number (`coalesce(done,
+0)`, a CASE with a `1` branch) stays one.  A `$param` nothing in the statement types (`SELECT $devices AS devices`)
+binds as its Charmi value is: an integer, `f64`, `bool`, text (`[]u8`, `String`, an enum's name) or `?` of one, and the
+column has that type.  An integer `$param` binds as its own width: compared, it takes any integer type (an `i32` id
+meets an `i64` key and a view's `i32` column alike); written to a column, any type the column holds every value of
+(`i32` into an `i64` column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?)`).
 
 Every statement is first read by `std.db.sql`'s parser, which knows SQLite's whole grammar: a syntax error is
 reported at its token (a misspelt keyword read as an alias, `SELECT a FORM t`, is named as such), and a construct
@@ -153,7 +157,7 @@ any type name takes the dialect's affinity, `LIMIT n, m` renders as `LIMIT m OFF
 string (`AS "total"`).  A part with no precise rule (a row value) is of the type checked at run time.  A write
 that uses a construct its checker does not type yet (`SET (a, b) = ..`, an alias on the written table, a USING in
 its subquery) still compile: tables checked, SQL from its own text, result columns checked at
-run time (docs/design/sql-compiler.md, unit 4 types them).  When a column may be NULL and the row's field is not
+run time (docs/design/sql-compiler.md).  When a column may be NULL and the row's field is not
 optional, the error says why: the optional side of an outer join, an aggregate of no rows, a window frame that can
 be empty, `lag` past the partition's edge, a CASE without ELSE, a subquery that finds no row.  OFFSET needs a
 LIMIT, as in SQLite: `LIMIT -1 OFFSET n`.  Triggers and
@@ -205,7 +209,7 @@ CTE, then filter that), `no window `v` in this SELECT` with did-you-mean, a fram
 GROUPS without ORDER BY, a RANGE offset over more than one ORDER BY term or over text, DISTINCT in a window
 aggregate.  Two of them:
 
-```
+```text
 SELECT row_number() AS n FROM orders
 error: `row_number` is a window function: it needs `OVER (..)`
   help: write `row_number(..) OVER (PARTITION BY .. ORDER BY ..)`
@@ -214,8 +218,8 @@ error: no window `v` in this SELECT
   help: did you mean `w`?
 ```
 
-A plain column beside a lone `max(x)` is refused (SQLite would take the row holding the max; decision
-orm-sql-compiler): write `ORDER BY x DESC LIMIT 1`, or `WHERE x = (SELECT max(x) FROM ..)`.
+A plain column beside a lone `max(x)` is refused (SQLite would take the row holding the max): write `ORDER BY x DESC
+LIMIT 1`, or `WHERE x = (SELECT max(x) FROM ..)`.
 
 ## Row types you name
 
@@ -224,8 +228,9 @@ and described to a client.  Each result column must be a field of `Row`, of a ty
 text, `List(u8)` for a blob, `?` where the column may be NULL), and each field must be a column; a mismatch is an
 error at the field.  The struct needs no `deinit`: `query_as` returns `orm.Rows(Row)`, whose `deinit` releases
 each row's `String`s and blobs (a `List(Row)` when `Row` has a `deinit` of its own).  `first_as` returns
-`orm.First(Row)`, which is `orm.OneRow(Row)` for a row that owns text or blobs, released the same way: `get()` borrows the row (None when there was none), `take()` keeps it
-past the scope (its owner then releases it); a `Row` of plain values (no `String`, no blob) is plain `?Row`.
+`orm.First(Row)`, which is `orm.OneRow(Row)` for a row that owns text or blobs, released the same way: `get()` borrows
+the row (None when there was none), `take()` keeps it past the scope (its owner then releases it); a `Row` of plain
+values (no `String`, no blob) is plain `?Row`.
 
 ```charmi
 const ProductRow = struct { pub id: i64, pub name: String, pub upc: ?String }
@@ -273,10 +278,10 @@ A PATCH body sets the fields it names and keeps the others.  Write the body as a
 more than the column, or, on a nullable column, the same `?` count: `None` keeps the column and `Some(x)`
 sets it.  Only `??T` can also clear: `Some(None)` sets NULL.
 `std.json` decodes a JSON merge patch into exactly that (a `??T` field: absent is `None`, `null` is
-`Some(None)`), so `let patch = req.json(ItemPatch)?` and the one UPDATE below are the whole handler.
+`Some(None)`), so `defer let patch = req.json(ItemPatch)?` and the one UPDATE below are the whole handler.
 
 ```charmi
-const ItemPatch = struct { pub name: ?[]u8, pub brand: ??[]u8, pub quantity: ?f64 }  // `quantity` is nullable: None keeps, Some(x) sets
+const ItemPatch = struct { pub name: ?String, pub brand: ??String, pub quantity: ?f64 }  // `quantity` is nullable: None keeps, Some(x) sets
 
 let changed = db.exec {
     UPDATE items SET
@@ -287,8 +292,8 @@ let changed = db.exec {
 }?
 ```
 
-A patch value with the column's own type is a compile error (it never keeps the column): write `?[]u8` to keep or set,
-`??[]u8` to also clear.  Likewise `coalesce($x, col)` needs `$x` to be
+A patch value with the column's own type is a compile error (it never keeps the column): write `?String` to keep or set,
+`??String` to also clear.  Likewise `coalesce($x, col)` needs `$x` to be
 a `?T`.
 
 `$p ?? e` renders `CASE WHEN ?1 THEN ?2 ELSE e END`: one statement for every combination of fields.
@@ -359,7 +364,7 @@ import std.db.orm
 import std.db.sql
 import std.db.sqlite
 
-// Derive a dialect variant: add functions, switch features, rename for diagnostics.
+/// A dialect variant: add functions, switch features, rename for diagnostics.
 pub const LIBSQL = sqlite.Driver.DIALECT
     .named("libSQL")
     .with_functions(&[
@@ -372,6 +377,7 @@ pub const LIBSQL = sqlite.Driver.DIALECT
     ])
     .with_features(&[(sql.Feature.RightJoin, true), (sql.Feature.JsonArrows, false)])
 
+/// The SQLite driver whose statements are checked against that dialect.
 pub const Driver = sqlite.Driver.with_dialect(LIBSQL)
 ```
 
@@ -379,7 +385,10 @@ Register the runtime implementation on the SQLite connection with `conn.create_f
 
 ```charmi
 fn slugify(args: &sqlite.FnArgs, out: &mut sqlite.FnResult) void {
-    if args.is_null(0) { out.set_null(); return }
+    if args.is_null(0) {
+        out.set_null()
+        return
+    }
     let text = args.text(0) ?? return  // ?[]u8: None for a NULL (or a value that is not text)
     // transform `text` and write out.text(..)
 }
@@ -436,12 +445,12 @@ did not type) gets the ordinary completion.  `const V = orm.view(Row, { .. })` u
 ## Conformance
 
 The SQL compiler is proven against SQLite itself.  `tests/sql/sqlite/*.test` is a corpus in sqllogictest's record
-format (`statement ok|error`, `query <types> <sort>`): fridgie's sqltorture queries, and select1/select2/evidence
-style cases.  `tools/sql_conformance.py` turns each file into one Charmi program (every query a `db.query_as`),
-builds it, and compares the rows with Python's sqlite3 running the same text.  Each case is **pass**, **rejected**
-(SQLite refuses the text and so does the checker), **unsupported** (SQLite accepts it, the checker does not yet),
-or **fail** (a wrong answer).  `tests/sql/expected.tsv` holds each case's status: CI fails on a regression, a
-better result is recorded with `uv run python tools/sql_conformance.py run --update`.  The table below is
+format (`statement ok|error`, `query <types> <sort>`): torture queries from a real application, and
+select1/select2/evidence style cases.  `tools/sql_conformance.py` turns each file into one Charmi program (every query
+a `db.query_as`), builds it, and compares the rows with Python's sqlite3 running the same text.  Each case is **pass**,
+**rejected** (SQLite refuses the text and so does the checker), **unsupported** (SQLite accepts it, the checker does
+not yet), or **fail** (a wrong answer).  `tests/sql/expected.tsv` holds each case's status: a regression fails the
+test, a better result is recorded with `uv run python tools/sql_conformance.py run --update`.  The table below is
 generated by `uv run python tools/sql_conformance.py docs`.
 
 <!-- sql-conformance:begin -->

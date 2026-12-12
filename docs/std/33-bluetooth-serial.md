@@ -7,14 +7,17 @@ HC-05) speaks RFCOMM.  `net.RfcommStream` is that link, shaped like `TcpStream`:
 `std.event` all take it.  The address is a `net.BtAddr`, as `bluetoothctl devices` prints it; the channel is the
 device's serial-port channel (1 on most printers; `sdptool browse ADDR` lists it).
 
-```
+```charmi
 import std.net
+import std.time.Duration
 
-let addr = net.BtAddr.parse("3A:9F:3B:3D:C4:E5")?   // or "3A9F3B3DC4E5"; a typo says where and how to write it
-var link = net.RfcommStream.connect(env.net(), addr, 1)?
-defer link.close()
-link.set_write_timeout(Some(Duration.from_secs(10)))?   // a stuck printer is an error, not a hang
-link.write_all(label)?
+fn print_label(env: &Env, label: []u8) !void {
+    let addr = net.BtAddr.parse("3A:9F:3B:3D:C4:E5")?   // or "3A9F3B3DC4E5"; a typo says where and how to write it
+    var link = net.RfcommStream.connect(env.net(), addr, 1)?
+    defer link.close()
+    link.set_write_timeout(Some(Duration.from_secs(10)))?   // a stuck printer is an error, not a hang
+    link.write_all(label)?
+}
 ```
 
 It uses BlueZ's kernel sockets directly: no libbluetooth, no D-Bus, and the binary stays fully static.  Pairing is
@@ -113,12 +116,15 @@ replies with `std.event` (`register(RfcommStream, &link, ...)`), as it would on 
 
 ### In a fiber service: stop, stalls and deadlines
 
-`fiber.connect_rfcomm(net, addr, chan, t)` parks a fiber for a page, and `fiber.connect_rfcomm_or(stop, net, addr, chan, t)`
-also ends with `Err(IoError.Cancelled)` the moment `stop` (a `sync.Cancel`) fires, instead of waiting out the page; both run out `t` with `Err(IoError.TimedOut)`, as `connect_timeout` does.  Like `RfcommStream.connect`, they return `EBUSY` (`ErrorKind.Busy`) unchanged if the previous process's link is still tearing down after a restart, so wrap the connect in a backoff loop using `RfcommStream.should_retry(&e)` and `stop.sleep(delay)` (which wakes immediately when `stop` fires).
-The link is a `fiber.RfcommConn`: `read_or` / `write_or` / `with_cancel(stop)` take the same cancel.  Its errors tell a
-retry loop what happened: `set_timeout` (one wait went too long: a stalled peer) ends with `TimedOut`, `set_deadline`
-(the whole job is past its end) with `DeadlineExceeded`, neither is `WouldBlock`.  `link.readable_now()` asks, without
-waiting, whether a reply has arrived.
+`fiber.connect_rfcomm(net, addr, chan, t)` parks a fiber for a page, and `fiber.connect_rfcomm_or(stop, net, addr,
+chan, t)` also ends with `Err(IoError.Cancelled)` the moment `stop` (a `sync.Cancel`) fires, instead of waiting out the
+page; both run out `t` with `Err(IoError.TimedOut)`, as `connect_timeout` does.  Like `RfcommStream.connect`, they
+return `EBUSY` (`ErrorKind.Busy`) unchanged if the previous process's link is still tearing down after a restart, so
+wrap the connect in a backoff loop using `RfcommStream.should_retry(&e)` and `stop.sleep(delay)` (which wakes
+immediately when `stop` fires). The link is a `fiber.RfcommConn`: `read_or` / `write_or` / `with_cancel(stop)` take the
+same cancel.  Its errors tell a retry loop what happened: `set_timeout` (one wait went too long: a stalled peer) ends
+with `TimedOut`, `set_deadline` (the whole job is past its end) with `DeadlineExceeded`, neither is `WouldBlock`. 
+`link.readable_now()` asks, without waiting, whether a reply has arrived.
 
 ```charmi
 import std.fiber
