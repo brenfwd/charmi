@@ -1,0 +1,213 @@
+// source.loader: how files are found and read.
+//
+// Exports, each imported by name (`import source.loader.Loader`): `Loader`, `LoadError`, `Names`,
+// `normalize`, `next_part`, `content_key`.
+//
+// `Loader` is the interface every question about the outside world goes through; the file-system
+// loader (`source.fsloader`), the in-memory one (`source.memloader`) and the editor overlay
+// (`source.overlay`) satisfy it, and `source.inputlog` wraps any of them to record the questions.
+// Methods take `&self`, so one loader is shared by every worker.  Paths are bytes and `/` separates
+// components.
+
+import base.hash.ContentKey
+import base.hash.Hasher
+import std.mem
+import std.testing
+
+/// Why a loader could not answer.
+pub const LoadError = enum {
+    /// out of memory
+    @from(AllocError) OutOfMemory,
+    /// no such file or directory
+    NotFound,
+    /// a directory was read, or a file was listed
+    WrongKind,
+    /// permission denied
+    Denied,
+    /// the system reported another error
+    Io,
+}
+
+/// The files of a directory: bytes names, no `/`, each once, in byte order.
+pub const Names = linear struct {
+    text: List(u8),
+    ends: List(u32),
+    alloc: Allocator,
+
+    /// No names.
+    pub fn init(alloc: Allocator) Names {
+        Names { text: List(u8).init(alloc), ends: List(u32).init(alloc), alloc }
+    }
+
+    /// Frees the names.
+    pub fn deinit(self: Names) void {
+        let Names { text, ends, alloc: _ } = self
+        text.deinit()
+        ends.deinit()
+    }
+
+    /// The number of names.
+    pub fn len(self: &Names) usize { self.ends.len() }
+
+    /// Appends `name`; call `sorted` once all are in.
+    pub fn push(self: &mut Names, name: []u8) AllocError!void {
+        self.text.extend_from_slice(name)?
+        self.ends.push(u32.try_from(self.text.len()) ?? return Err(.OutOfMemory))?
+    }
+
+    /// The `i`-th name, `None` past the end.
+    pub fn get(self: &Names, i: usize) ?[]u8 {
+        let hi = *self.ends.get(i)? as usize
+        let lo = if i == 0 { 0 } else { *self.ends.get(i - 1)? as usize }
+        self.text.as_slice().slice(lo, hi)
+    }
+
+    /// The same names in byte order.
+    pub fn sorted(self: Names) AllocError!Names {
+        defer self.deinit()
+        var order = List(usize).init(self.alloc)
+        defer order.deinit()
+        for i in 0..self.len() { order.push(i)? }
+        order.sort_with_ctx(Names, &self, by_name)?
+        var out = Names.init(self.alloc)
+        errdefer out.deinit()
+        for i in 0..order.len() { out.push(self.get(order[i]) ?? "")? }
+        Ok(out)
+    }
+
+    /// The hash of the names in order, for the input log.
+    pub fn key(self: &Names) ContentKey {
+        var hasher = Hasher.init()
+        hasher.update_u64(self.len() as u64)
+        for i in 0..self.len() { hasher.update_bytes(self.get(i) ?? "") }
+        hasher.finish_key()
+    }
+
+    /// True when `name` is one of the names.
+    pub fn contains(self: &Names, name: []u8) bool {
+        for i in 0..self.len() {
+            if (self.get(i) ?? "") == name { return true }
+        }
+        false
+    }
+}
+
+/// The hash of file contents, as the input log and the cache hold it.
+pub fn content_key(bytes: []u8) ContentKey {
+    var hasher = Hasher.init()
+    hasher.update_bytes(bytes)
+    hasher.finish_key()
+}
+
+/// The questions a compile asks the outside world.
+pub const Loader = interface {
+    /// The bytes of the file `path`, in a new list.
+    fn read(self: &Self, alloc: Allocator, path: []u8) LoadError!List(u8)
+
+    /// True when `path` names a file or a directory.
+    fn exists(self: &Self, path: []u8) bool
+
+    /// The names in directory `dir`, in byte order.
+    fn list(self: &Self, alloc: Allocator, dir: []u8) LoadError!Names
+
+    /// `path` with `.`, `..` and repeated `/` resolved (and symbolic links, where the loader has
+    /// them), in a new list.  A path that does not exist is resolved as far as it goes.
+    fn canonical(self: &Self, alloc: Allocator, path: []u8) LoadError!List(u8)
+}
+
+/// The error of a failed `read`, `None` for a success (whose list is freed): for tests.
+pub(test) fn read_error(result: LoadError!List(u8)) ?LoadError {
+    match result {
+        Ok(bytes) => {
+            bytes.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+/// The error of a failed `list`, `None` for a success (whose names are freed): for tests.
+pub(test) fn list_error(result: LoadError!Names) ?LoadError {
+    match result {
+        Ok(names) => {
+            names.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+fn by_name(names: &Names, a: &usize, b: &usize) bool {
+    mem.compare(u8, names.get(*a) ?? "", names.get(*b) ?? "") == .Less
+}
+
+/// The first component of `rest` and what follows its `/`; `None` when `rest` is empty.  A
+/// leading `/` gives an empty first component.
+pub fn next_part(rest: []u8) ?([]u8, []u8) {
+    if rest.len == 0 { return None }
+    match mem.index_of(u8, rest, b'/') {
+        Some(at) => Some((rest.slice(0, at) ?? "", rest.slice(at + 1, rest.len) ?? "")),
+        None => Some((rest, "")),
+    }
+}
+
+/// `path` with empty and `.` components dropped and `x/..` cancelled, in a new list.  A leading
+/// `/` stays; `..` at the start of a relative path stays; `..` at the root is dropped.  The result
+/// of an empty path is `.`.
+pub fn normalize(alloc: Allocator, path: []u8) AllocError!List(u8) {
+    let absolute = path.len > 0 and path[0] == b'/'
+    var parts = List([]u8).init(alloc)
+    defer parts.deinit()
+    var rest = path
+    loop {
+        let Some((part, after)) = next_part(rest) else { break }
+        rest = after
+        if part.len == 0 or part == "." { continue }
+        let after_name = *(parts.last() ?? &"..") != ".."
+        if part == ".." and after_name {
+            _ = parts.pop()
+        } else if part != ".." or not absolute {
+            parts.push(part)?
+        }
+    }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if absolute { out.push(b'/')? }
+    for i in 0..parts.len() {
+        if i > 0 { out.push(b'/')? }
+        out.extend_from_slice(parts[i])?
+    }
+    if out.len() == 0 { out.push(b'.')? }
+    Ok(out)
+}
+
+test "names sort in byte order" (alloc: Allocator) {
+    errdefer var unsorted = Names.init(alloc)
+    for name in &["b", "a.charmi", "B", "ab", "a"] { unsorted.push(name)? }
+    let names = unsorted.sorted()?
+    defer names.deinit()
+    var seen = List(u8).init(alloc)
+    defer seen.deinit()
+    for i in 0..names.len() {
+        seen.extend_from_slice(names.get(i) ?? "?")?
+        seen.push(b' ')?
+    }
+    testing.expect_eq([]u8, "B a a.charmi ab b ", seen.as_slice())?
+    testing.expect(names.contains("ab") and not names.contains("c"))?
+}
+
+test "normalize" (alloc: Allocator) {
+    let cases = [
+        ("/a/b/../c//./d", "/a/c/d"),
+        ("a/../..", ".."),
+        ("../x/./y", "../x/y"),
+        ("/..", "/"),
+        ("", "."),
+        ("a/b/", "a/b"),
+    ]
+    for (given, want) in &cases {
+        let got = normalize(alloc, given)?
+        defer got.deinit()
+        testing.expect_eq([]u8, want, got.as_slice())?
+    }
+}
