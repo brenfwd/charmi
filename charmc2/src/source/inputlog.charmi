@@ -1,0 +1,663 @@
+// source.inputlog: every question a loader answered during a compile, and its replay.
+//
+// Exports, each imported by name (`import source.inputlog.InputLog`): `InputLog`, `Logged`,
+// `Change`, `ChangeKind`, `Outcome`.
+//
+// `Logged(L)` wraps a loader `L` and records each `read`, `exists`, `list` and `canonical` in the order
+// asked, with the answer: the hash of a file's content or of a listing, a yes or no, the failure,
+// the resolved path.  Paths are recorded as anchored paths, so a log made in one checkout equals
+// the log of the same compile in another.  The cache stores the log; `replay` asks the same
+// questions of a loader (under the replaying compile's anchors) and names the first answer that
+// differs.  `--emit-deps` prints `read_paths`.
+
+import base.hash.ContentKey
+import base.hash.Hasher
+import base.stop.Stop
+import source.anchor.Anchor
+import source.anchor.AnchoredPath
+import source.anchor.Anchors
+import source.anchor.Under
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.Names
+import source.loader.content_key
+import source.memloader.MemLoader
+import std.sync.Mutex
+import std.testing
+
+/// A range of the log's text.
+const Text = struct {
+    at: u32,
+    len: u32,
+}
+
+/// A path as the log holds it: the three shapes of `AnchoredPath`, with their text in the log.
+const Place = enum {
+    Under(UnderText),
+    Relative(Text),
+    Absolute(Text),
+}
+
+const UnderText = struct {
+    anchor: Anchor,
+    rel: Text,
+}
+
+/// What a `read` or a `list` found.
+pub const Outcome = enum {
+    /// the hash of the file's bytes, or of the listing's names
+    Content(ContentKey),
+    /// the loader refused
+    Failed(LoadError),
+}
+
+/// What `canonical` found.
+const Resolution = enum {
+    Path(Place),
+    Failed(LoadError),
+}
+
+/// A question and its answer.
+const Fact = enum {
+    Read(Outcome),
+    Exists(bool),
+    List(Outcome),
+    Canonical(Resolution),
+}
+
+const Entry = struct {
+    place: Place,
+    fact: Fact,
+}
+
+/// How the first differing answer differs.
+pub const ChangeKind = enum {
+    /// a file or a listing has other content
+    Content,
+    /// something that was there is gone, or can no longer be read
+    Deleted,
+    /// something that was not there is now
+    Appeared,
+    /// it fails in another way than before
+    Failure,
+    /// a path resolves somewhere else
+    Resolved,
+    /// the anchor of the path has no root in this compile
+    NoAnchor,
+}
+
+/// The first answer of a log that is not the same now.
+pub const Change = struct {
+    /// the position in the log of the question
+    pub index: usize,
+    pub kind: ChangeKind,
+}
+
+/// The questions of one compile, in the order asked.
+pub const InputLog = linear struct {
+    entries: List(Entry),
+    text: List(u8),
+    complete: bool,
+
+    /// An empty log.
+    pub fn init(alloc: Allocator) InputLog {
+        InputLog { entries: List(Entry).init(alloc), text: List(u8).init(alloc), complete: true }
+    }
+
+    /// Frees the log.
+    pub fn deinit(self: InputLog) void {
+        let InputLog { entries, text, complete: _ } = self
+        entries.deinit()
+        text.deinit()
+    }
+
+    /// False when a question could not be recorded (out of memory): the log must not be stored.
+    pub fn is_complete(self: &InputLog) bool { self.complete }
+
+    /// The number of questions.
+    pub fn len(self: &InputLog) usize { self.entries.len() }
+
+    /// True when both logs hold the same questions and answers.
+    pub fn eql(self: &InputLog, other: &InputLog) bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.len() {
+            let a = self.entries.get(i) ?? return false
+            let b = other.entries.get(i) ?? return false
+            if not (self.same_place(&a.place, other, &b.place) and
+                self.same_fact(&a.fact, other, &b.fact)) {
+                return false
+            }
+        }
+        true
+    }
+
+    /// True when every path in the log is below an anchor or relative: a log with an `Absolute`
+    /// path names this machine, and nothing keyed on it may be shared.
+    pub fn is_portable(self: &InputLog) bool {
+        for e in &self.entries {
+            if not self.view(&e.place).is_portable() { return false }
+            if e.fact is .Canonical(.Path(resolved)) and not self.view(&resolved).is_portable() {
+                return false
+            }
+        }
+        true
+    }
+
+    /// The hash of the log, for the cache key of what depends on it.
+    pub fn key(self: &InputLog) ContentKey {
+        var hasher = Hasher.init()
+        hasher.update_u64(self.len() as u64)
+        for e in &self.entries {
+            self.hash_place(&mut hasher, &e.place)
+            self.hash_fact(&mut hasher, &e.fact)
+        }
+        hasher.finish_key()
+    }
+
+    /// The files read successfully, in the order first read, resolved under `anchors`: what
+    /// `--emit-deps` prints.
+    pub fn read_paths(self: &InputLog, alloc: Allocator, anchors: &Anchors) AllocError!Names {
+        errdefer var paths = Names.init(alloc)
+        for e in &self.entries {
+            if not (e.fact is .Read(.Content(_))) { continue }
+            let anchored = self.view(&e.place)
+            let resolved = anchors.resolve(alloc, &anchored)? ?? continue
+            defer resolved.deinit()
+            if not paths.contains(resolved.as_slice()) { paths.push(resolved.as_slice())? }
+        }
+        Ok(paths)
+    }
+
+    /// Asks `loader` the questions again, in order, with paths resolved under `anchors`; the first
+    /// whose answer differs, `None` when all are the same.
+    pub fn replay(
+        self: &InputLog,
+        alloc: Allocator,
+        loader: dyn &Loader,
+        anchors: &Anchors,
+    ) Stop!?Change {
+        for i in 0..self.entries.len() {
+            let e = self.entries.get(i) ?? break
+            let anchored = self.view(&e.place)
+            let path = anchors.resolve(alloc, &anchored)?
+                ?? return Ok(Some(Change { index: i, kind: .NoAnchor }))
+            defer path.deinit()
+            let kind = self.recheck(alloc, loader, anchors, path.as_slice(), &e.fact)?
+            if kind is Some(why) { return Ok(Some(Change { index: i, kind: why })) }
+        }
+        Ok(None)
+    }
+
+    // Records a question about `path` (as given) and its answer.
+    fn record(self: &mut InputLog, anchors: &Anchors, path: []u8, fact: Fact) AllocError!void {
+        let place = self.place_of(&anchors.anchor(path))?
+        self.entries.push(Entry { place, fact })?
+    }
+
+    // The log's own copy of `anchored`.
+    fn place_of(self: &mut InputLog, anchored: &AnchoredPath) AllocError!Place {
+        match *anchored {
+            .Under(held) => Ok(.Under(UnderText {
+                anchor: held.anchor,
+                rel: self.keep(held.rel)?
+            })),
+            .Relative(text) => Ok(.Relative(self.keep(text)?)),
+            .Absolute(text) => Ok(.Absolute(self.keep(text)?)),
+        }
+    }
+
+    fn keep(self: &mut InputLog, bytes: []u8) AllocError!Text {
+        let at = u32.try_from(self.text.len()) ?? return Err(.OutOfMemory)
+        let len = u32.try_from(bytes.len) ?? return Err(.OutOfMemory)
+        self.text.extend_from_slice(bytes)?
+        Ok(Text { at, len })
+    }
+
+    fn slice(self: &InputLog, text: &Text) []u8 {
+        self.text.as_slice().slice(text.at as usize, (text.at + text.len) as usize) ?? ""
+    }
+
+    // The anchored path a place stands for; it borrows the log.
+    fn view(self: &InputLog, place: &Place) AnchoredPath {
+        match *place {
+            .Under(held) => .Under(Under { anchor: held.anchor, rel: self.slice(&held.rel) }),
+            .Relative(text) => .Relative(self.slice(&text)),
+            .Absolute(text) => .Absolute(self.slice(&text)),
+        }
+    }
+
+    fn same_place(self: &InputLog, a: &Place, other: &InputLog, b: &Place) bool {
+        self.view(a).eql(&other.view(b))
+    }
+
+    fn same_fact(self: &InputLog, a: &Fact, other: &InputLog, b: &Fact) bool {
+        match (*a, *b) {
+            (.Read(x), .Read(y)) => same_outcome(&x, &y),
+            (.List(x), .List(y)) => same_outcome(&x, &y),
+            (.Exists(x), .Exists(y)) => x == y,
+            (.Canonical(x), .Canonical(y)) => self.same_resolution(&x, other, &y),
+            _ => false,
+        }
+    }
+
+    fn same_resolution(self: &InputLog, a: &Resolution, other: &InputLog, b: &Resolution) bool {
+        match (*a, *b) {
+            (.Path(p), .Path(q)) => self.same_place(&p, other, &q),
+            (.Failed(x), .Failed(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    fn hash_place(self: &InputLog, hasher: &mut Hasher, place: &Place) void {
+        match self.view(place) {
+            .Under(held) => {
+                hasher.update_u8(0)
+                hasher.update_u8(held.anchor as u8)
+                hasher.update_bytes(held.rel)
+            },
+            .Relative(text) => {
+                hasher.update_u8(1)
+                hasher.update_bytes(text)
+            },
+            .Absolute(text) => {
+                hasher.update_u8(2)
+                hasher.update_bytes(text)
+            },
+        }
+    }
+
+    fn hash_fact(self: &InputLog, hasher: &mut Hasher, fact: &Fact) void {
+        match *fact {
+            .Read(o) => {
+                hasher.update_u8(0)
+                hash_outcome(hasher, &o)
+            },
+            .List(o) => {
+                hasher.update_u8(1)
+                hash_outcome(hasher, &o)
+            },
+            .Exists(found) => {
+                hasher.update_u8(2)
+                hasher.update_bool(found)
+            },
+            .Canonical(.Path(place)) => {
+                hasher.update_u8(3)
+                self.hash_place(hasher, &place)
+            },
+            .Canonical(.Failed(why)) => {
+                hasher.update_u8(4)
+                hasher.update_u8(why as u8)
+            },
+        }
+    }
+
+    // Asks one question again; how its answer differs from `fact`, `None` when it does not.
+    fn recheck(
+        self: &InputLog,
+        alloc: Allocator,
+        loader: dyn &Loader,
+        anchors: &Anchors,
+        path: []u8,
+        fact: &Fact,
+    ) Stop!?ChangeKind {
+        match *fact {
+            .Read(was) => Ok(outcome_change(&was, &read_outcome(alloc, loader, path)?)),
+            .List(was) => Ok(outcome_change(&was, &list_outcome(alloc, loader, path)?)),
+            .Exists(was) => {
+                let now = loader.exists(path)
+                Ok(if was == now { None } else if now { Some(.Appeared) } else { Some(.Deleted) })
+            },
+            .Canonical(was) => self.recheck_canonical(alloc, loader, anchors, path, &was),
+        }
+    }
+
+    fn recheck_canonical(
+        self: &InputLog,
+        alloc: Allocator,
+        loader: dyn &Loader,
+        anchors: &Anchors,
+        path: []u8,
+        was: &Resolution,
+    ) Stop!?ChangeKind {
+        match loader.canonical(alloc, path) {
+            Err(now) => Ok(
+                match *was {
+                    .Failed(before) => if before == now { None } else { Some(.Failure) },
+                    .Path(_) => Some(.Deleted),
+                },
+            ),
+            Ok(now) => {
+                defer now.deinit()
+                match *was {
+                    .Failed(_) => Ok(Some(.Appeared)),
+                    .Path(place) => {
+                        let wanted = self.view(&place)
+                        let found = anchors.anchor(now.as_slice())
+                        Ok(if wanted.eql(&found) { None } else { Some(.Resolved) })
+                    },
+                }
+            },
+        }
+    }
+}
+
+fn same_outcome(a: &Outcome, b: &Outcome) bool {
+    match (*a, *b) {
+        (.Content(x), .Content(y)) => x.eql(&y),
+        (.Failed(x), .Failed(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn hash_outcome(hasher: &mut Hasher, outcome: &Outcome) void {
+    match *outcome {
+        .Content(key) => {
+            hasher.update_u8(0)
+            hasher.update_key(&key)
+        },
+        .Failed(why) => {
+            hasher.update_u8(1)
+            hasher.update_u8(why as u8)
+        },
+    }
+}
+
+// How the answer `now` differs from the recorded `was`.
+fn outcome_change(was: &Outcome, now: &Outcome) ?ChangeKind {
+    match *was {
+        .Content(before) => match *now {
+            .Content(after) => if before.eql(&after) { None } else { Some(.Content) },
+            .Failed(_) => Some(.Deleted),
+        },
+        .Failed(before) => match *now {
+            .Content(_) => Some(.Appeared),
+            .Failed(after) => if before == after { None } else { Some(.Failure) },
+        },
+    }
+}
+
+fn read_outcome(alloc: Allocator, loader: dyn &Loader, path: []u8) Stop!Outcome {
+    match loader.read(alloc, path) {
+        Ok(bytes) => {
+            defer bytes.deinit()
+            Ok(.Content(content_key(bytes.as_slice())))
+        },
+        Err(.OutOfMemory) => Err(.OutOfMemory),
+        Err(why) => Ok(.Failed(why)),
+    }
+}
+
+fn list_outcome(alloc: Allocator, loader: dyn &Loader, path: []u8) Stop!Outcome {
+    match loader.list(alloc, path) {
+        Ok(names) => {
+            defer names.deinit()
+            Ok(.Content(names.key()))
+        },
+        Err(.OutOfMemory) => Err(.OutOfMemory),
+        Err(why) => Ok(.Failed(why)),
+    }
+}
+
+/// A loader that records what it is asked.  Linear: `finish` hands over the log.
+pub fn Logged(comptime L: Loader) type {
+    return @satisfies(Loader) linear struct {
+        const Self = @This()
+
+        inner: &L,
+        anchors: &Anchors,
+        log: Mutex(InputLog),
+
+        /// Records the questions asked of `inner`; paths are anchored by `anchors`.
+        pub fn init(alloc: Allocator, inner: &L, anchors: &Anchors) Self {
+            Self { inner, anchors, log: Mutex(InputLog).init(InputLog.init(alloc)) }
+        }
+
+        /// Ends the recording and gives the log.
+        pub fn finish(self: Self) InputLog {
+            let Self { inner: _, anchors: _, log } = self
+            log.into_inner()
+        }
+
+        /// Reads from the loader below and records the content's hash, or the failure.
+        pub fn read(self: &Self, alloc: Allocator, path: []u8) LoadError!List(u8) {
+            match self.inner.read(alloc, path) {
+                Ok(bytes) => {
+                    errdefer bytes.deinit()
+                    self.note(path, .Read(.Content(content_key(bytes.as_slice()))))?
+                    Ok(bytes)
+                },
+                Err(.OutOfMemory) => Err(.OutOfMemory),
+                Err(why) => {
+                    self.note(path, .Read(.Failed(why)))?
+                    Err(why)
+                },
+            }
+        }
+
+        /// Asks the loader below and records the answer.
+        pub fn exists(self: &Self, path: []u8) bool {
+            let found = self.inner.exists(path)
+            if self.note(path, .Exists(found)) is Err(_) {
+                // `exists` cannot fail: the log says it is no longer whole instead.
+                var log = self.log.lock()
+                defer log.unlock()
+                log.get_mut().complete = false
+            }
+            found
+        }
+
+        /// Lists through the loader below and records the hash of the names, or the failure.
+        pub fn list(self: &Self, alloc: Allocator, dir: []u8) LoadError!Names {
+            match self.inner.list(alloc, dir) {
+                Ok(names) => {
+                    errdefer names.deinit()
+                    self.note(dir, .List(.Content(names.key())))?
+                    Ok(names)
+                },
+                Err(.OutOfMemory) => Err(.OutOfMemory),
+                Err(why) => {
+                    self.note(dir, .List(.Failed(why)))?
+                    Err(why)
+                },
+            }
+        }
+
+        /// Resolves through the loader below and records where `path` went.
+        pub fn canonical(self: &Self, alloc: Allocator, path: []u8) LoadError!List(u8) {
+            match self.inner.canonical(alloc, path) {
+                Ok(found) => {
+                    errdefer found.deinit()
+                    self.note_resolution(path, found.as_slice())?
+                    Ok(found)
+                },
+                Err(.OutOfMemory) => Err(.OutOfMemory),
+                Err(why) => {
+                    self.note(path, .Canonical(.Failed(why)))?
+                    Err(why)
+                },
+            }
+        }
+
+        fn note(self: &Self, path: []u8, fact: Fact) AllocError!void {
+            var log = self.log.lock()
+            defer log.unlock()
+            log.get_mut().record(self.anchors, path, fact)
+        }
+
+        fn note_resolution(self: &Self, path: []u8, found: []u8) AllocError!void {
+            var log = self.log.lock()
+            defer log.unlock()
+            let place = log.get_mut().place_of(&self.anchors.anchor(found))?
+            log.get_mut().record(self.anchors, path, .Canonical(.Path(place)))
+        }
+    }
+}
+
+// A package at `root` with a source file and a directory, as a loader.
+fn sample_package(alloc: Allocator, root: []u8) AllocError!MemLoader {
+    var files = MemLoader.init(alloc)
+    errdefer files.deinit()
+    let paths = ["/src/main.charmi", "/src/util.charmi", "/charmi.toml"]
+    let texts = ["main", "util", "[package]"]
+    for i in 0..paths.len {
+        var path = List(u8).from_slice(alloc, root)?
+        defer path.deinit()
+        path.extend_from_slice(paths[i])?
+        files.put(path.as_slice(), texts[i])?
+    }
+    Ok(files)
+}
+
+fn anchors_at(alloc: Allocator, root: []u8) AllocError!Anchors {
+    var anchors = Anchors.init(alloc)
+    errdefer anchors.deinit()
+    anchors.put_root(.Package, root)?
+    Ok(anchors)
+}
+
+fn join(alloc: Allocator, root: []u8, rest: []u8) AllocError!List(u8) {
+    var path = List(u8).from_slice(alloc, root)?
+    errdefer path.deinit()
+    path.extend_from_slice(rest)?
+    Ok(path)
+}
+
+// One compile's questions about the package at `root`: what the front end asks of a source tree.
+fn compile(alloc: Allocator, loader: dyn &Loader, root: []u8) LoadError!void {
+    let main = join(alloc, root, "/src/main.charmi")?
+    defer main.deinit()
+    let earlier = join(alloc, root, "/vendor/util.charmi")?
+    defer earlier.deinit()
+    let dir = join(alloc, root, "/src")?
+    defer dir.deinit()
+    let bytes = loader.read(alloc, main.as_slice())?
+    bytes.deinit()
+    _ = loader.exists(earlier.as_slice())
+    let names = loader.list(alloc, dir.as_slice())?
+    names.deinit()
+    let canon = loader.canonical(alloc, dir.as_slice())?
+    canon.deinit()
+}
+
+fn record(alloc: Allocator, files: &MemLoader, anchors: &Anchors, root: []u8) LoadError!InputLog {
+    let logged = Logged(MemLoader).init(alloc, files, anchors)
+    let done = compile(alloc, dyn Loader(&logged), root)
+    let log = logged.finish()
+    match done {
+        Ok(_) => Ok(log),
+        Err(e) => {
+            log.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn first_change(
+    alloc: Allocator,
+    log: &InputLog,
+    files: &MemLoader,
+    anchors: &Anchors,
+) Stop!?Change {
+    log.replay(alloc, dyn Loader(files), anchors)
+}
+
+fn is_change(found: ?Change, index: usize, kind: ChangeKind) bool {
+    match found {
+        Some(change) => change.index == index and change.kind == kind,
+        None => false,
+    }
+}
+
+test "every question is recorded in order" (alloc: Allocator) {
+    var files = sample_package(alloc, "/a/pkg")?
+    defer files.deinit()
+    let anchors = anchors_at(alloc, "/a/pkg")?
+    defer anchors.deinit()
+    let log = record(alloc, &files, &anchors, "/a/pkg")?
+    defer log.deinit()
+    testing.expect_eq(usize, 4, log.len())?
+    testing.expect(log.is_complete() and log.is_portable())?
+    let deps = log.read_paths(alloc, &anchors)?
+    defer deps.deinit()
+    testing.expect_eq(usize, 1, deps.len())?
+    testing.expect_eq([]u8, "/a/pkg/src/main.charmi", deps.get(0) ?? "")?
+}
+
+test "a replay against an unchanged tree reports no difference" (alloc: Allocator) {
+    var files = sample_package(alloc, "/a/pkg")?
+    defer files.deinit()
+    let anchors = anchors_at(alloc, "/a/pkg")?
+    defer anchors.deinit()
+    let log = record(alloc, &files, &anchors, "/a/pkg")?
+    defer log.deinit()
+    testing.expect(first_change(alloc, &log, &files, &anchors)? is None)?
+}
+
+test "each kind of change is reported at its question" (alloc: Allocator) {
+    var files = sample_package(alloc, "/a/pkg")?
+    defer files.deinit()
+    let anchors = anchors_at(alloc, "/a/pkg")?
+    defer anchors.deinit()
+    let log = record(alloc, &files, &anchors, "/a/pkg")?
+    defer log.deinit()
+    // a new file in the listed directory
+    files.put("/a/pkg/src/new.charmi", "")?
+    testing.expect(is_change(first_change(alloc, &log, &files, &anchors)?, 2, .Content))?
+    // a new file earlier in a search path: reported before the listing
+    files.put("/a/pkg/vendor/util.charmi", "")?
+    testing.expect(is_change(first_change(alloc, &log, &files, &anchors)?, 1, .Appeared))?
+    // new content: reported before everything after it
+    files.put("/a/pkg/src/main.charmi", "changed")?
+    testing.expect(is_change(first_change(alloc, &log, &files, &anchors)?, 0, .Content))?
+    // deletion
+    testing.expect(files.remove("/a/pkg/src/main.charmi"))?
+    testing.expect(is_change(first_change(alloc, &log, &files, &anchors)?, 0, .Deleted))?
+}
+
+test "a path that did not exist and a listing that fails" (alloc: Allocator) {
+    var files = sample_package(alloc, "/a/pkg")?
+    defer files.deinit()
+    let anchors = anchors_at(alloc, "/a/pkg")?
+    defer anchors.deinit()
+    var empty = MemLoader.init(alloc)
+    defer empty.deinit()
+    let log = record(alloc, &files, &anchors, "/a/pkg")?
+    defer log.deinit()
+    // everything under the package is gone: the first read fails
+    testing.expect(is_change(first_change(alloc, &log, &empty, &anchors)?, 0, .Deleted))?
+}
+
+test "the same package in two directories gives equal logs and keys" (alloc: Allocator) {
+    var one = sample_package(alloc, "/a/pkg")?
+    defer one.deinit()
+    var two = sample_package(alloc, "/b/deep/pkg")?
+    defer two.deinit()
+    let anchors_one = anchors_at(alloc, "/a/pkg")?
+    defer anchors_one.deinit()
+    let anchors_two = anchors_at(alloc, "/b/deep/pkg")?
+    defer anchors_two.deinit()
+    let log_one = record(alloc, &one, &anchors_one, "/a/pkg")?
+    defer log_one.deinit()
+    let log_two = record(alloc, &two, &anchors_two, "/b/deep/pkg")?
+    defer log_two.deinit()
+    testing.expect(log_one.eql(&log_two))?
+    testing.expect(log_one.key().eql(&log_two.key()))?
+    // and a log made in one place replays in the other
+    testing.expect(first_change(alloc, &log_one, &two, &anchors_two)? is None)?
+    two.put("/b/deep/pkg/src/main.charmi", "changed")?
+    let changed = record(alloc, &two, &anchors_two, "/b/deep/pkg")?
+    defer changed.deinit()
+    testing.expect(not changed.eql(&log_one))?
+}
+
+test "an anchor without a root is a change" (alloc: Allocator) {
+    var files = sample_package(alloc, "/a/pkg")?
+    defer files.deinit()
+    let anchors = anchors_at(alloc, "/a/pkg")?
+    defer anchors.deinit()
+    let log = record(alloc, &files, &anchors, "/a/pkg")?
+    defer log.deinit()
+    let none = Anchors.init(alloc)
+    defer none.deinit()
+    testing.expect(is_change(first_change(alloc, &log, &files, &none)?, 0, .NoAnchor))?
+}
