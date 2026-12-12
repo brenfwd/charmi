@@ -1,4 +1,4 @@
-## Stream pipelines: `std.pipe` (phase 11y)
+## Stream pipelines: `std.pipe`
 
 A connection is a stack of layers, lowest first: **byte layers** (a stream cipher) transform the byte stream,
 **one framer** cuts it into frames, **frame layers** (compression, a checksum, an AEAD record) transform whole
@@ -32,22 +32,19 @@ loop {
 }
 ```
 
-Every `pipe` example below elides the `main`; in a program it is this once (an `Env`, a `dyn io.Writer` over its stdout,
-and `env.finish()` after the work so the output is flushed), and text is written with `fmt(..).write_to(w)?`:
+Every `pipe` example below elides the `main`; in a program it is this once (an `&Env` and a `dyn io.Writer` over its
+stdout), and text is written with `fmt(..).write_to(w)?` (`import std.str.fmt`):
 
 ```
-pub fn main(env: Env) !void {
+pub fn main(env: &Env) !void {
     var stdout = env.stdout()
-    let r = run(dyn io.Writer(&mut stdout))      // run(w) holds the stacks; `?` inside it, the error comes back here
-    env.finish()
-    r
+    run(dyn io.Writer(&mut stdout))              // run(w) holds the stacks; `?` inside it, the error comes back here
 }
 fn run(w: dyn io.Writer) !void {
     var link = Io.init(heap.page())
     defer link.deinit()
     link.write_frame("hi")?
     fmt("{} bytes out\n", link.output().len).write_to(w)?
-    Ok()
 }
 ```
 
@@ -70,7 +67,7 @@ while true {
 }
 ```
 
-(tests/run/pipe_link_roles).
+(a complete program: tests/run/pipe_link_roles.charmi).
 
 **Messages.**  Put `pub codec: pipe.Codec(MC)` last and read and write std.wire packets instead of frames:
 `link.write(Login, &Login { name: "steve" })?` encodes one packet (or a dispatch enum value) as one frame, and
@@ -87,7 +84,7 @@ a byte layer; it must come before the framer `framing`").  The fields must be `p
 `link.disable(L)?` turns it off again.  Enable a cipher right after `next` returns the frame that tells you to
 (a legacy protocol's EncryptionResponse): the stack keeps its read-ahead raw and runs byte layers only up to the end of the
 frame being cut, so every byte after that frame is deciphered with the new cipher, however much was already read
-from the socket.  Enabling a byte layer while a frame is partly read is `Error.NotAtBoundary` (`io.at_boundary()`
+from the socket.  Enabling a byte layer while a frame is partly read is `Error.NotAtBoundary` (`link.at_boundary()`
 tells).  On the write side every `write_frame` is encoded completely before it returns, so a switch applies from
 the next frame written.
 
@@ -113,7 +110,7 @@ contains the terminator (`Reject.Delimiter`: the reader would cut it in two).  `
 keeps message boundaries (UDP, a queue): `link.feed_datagram(bytes)?` takes one datagram as one frame,
 `link.next_datagram()` hands the next encoded one out (a view until the next call); `drain_to` moves them one by one.
 The layers above (frame layers, `Codec`) are the same over every framer, so one message layer serves a datagram
-transport and a 2-byte length prefix (tests/run/pipe_datagram).  A framer of your own declares `SCAN = true` (std/pipe.charmi "scanning framers"):
+transport and a 2-byte length prefix (tests/run/pipe_datagram.charmi).  `pipe.Mqtt(max)` cuts MQTT packets (a type byte, a remaining length of 1..4 bytes, then the rest; the frame is the whole packet), and `pipe.WebSocket(max)` and `pipe.Http(max)` are scanning framers too.  A framer of your own declares `SCAN = true`; this is `pipe.Mqtt`'s `scan` written out:
 
 ```
 pub const Mqtt = struct {                              // MQTT: a type byte, a varint length, then that many bytes
@@ -133,18 +130,30 @@ pub const Mqtt = struct {                              // MQTT: a type byte, a v
     // the framer keeps for the frame it has not finished (`pipe.Http` remembers how far into a chunked body it parsed;
     // zeroed when a frame is cut; ignore it when `skip` is enough).
     pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64, resume: &mut pipe.Resume) pipe.Reject!?pipe.Found {
-        if data.len < 2 { return Ok(None) }                // None: not enough bytes yet
-        var len: usize = 0
-        // ... decode the varint at data[1..] into `len`, return Ok(None) if it is cut ...
-        let total = used +% len                            // header bytes + body
-        if total > limit {                                 // refuse from the header, before the bytes arrive
-            return Err(pipe.Reject.TooLarge(pipe.Limit { value: total as u64, max: limit as u64 }))
+        var len: u32 = 0
+        var mul: u32 = 1
+        var i: usize = 1
+        while i < 5 {
+            if i >= data.len { return Ok(None) }           // None: not enough bytes yet
+            let b = data[i] as u32
+            len = len +% ((b & 127) *% mul)
+            mul = mul *% 128
+            i += 1
+            if b & 128 == 0 {
+                let total = i +% (len as usize)            // header bytes + body
+                if total > limit {                         // refuse from the header, before the bytes arrive
+                    return Err(pipe.Reject.TooLarge(pipe.Limit { value: total as u64, max: limit as u64 }))
+                }
+                if data.len < total { return Ok(None) }
+                return Ok(Some(pipe.Found { head: 0, body: total, tail: 0 }))
+            }
         }
-        if data.len < total { return Ok(None) }
-        Ok(Some(pipe.Found { head: 0, body: total, tail: 0 }))
+        Err(pipe.Reject.malformed(-2))                     // a length of more than 4 bytes
     }
     // Checks a body about to be written (a frame you cannot frame: it holds the terminator, it is over `limit`).
-    pub fn check(body: []u8, limit: usize) pipe.Reject!void { Ok() }
+    pub fn check(body: []u8, limit: usize) pipe.Reject!void {
+        if body.len > limit { return Err(pipe.Reject.malformed(body.len.truncate(i64))) }
+    }
 }
 ```
 
@@ -156,7 +165,7 @@ byte should not be in the body would use `head: 1`.  `Err(pipe.Reject.TooLarge(p
 usual refusal (printed "mqtt: frame 0: size 5003 exceeds max 4096") and ends the stream (only a framer error is final);
 `Reject.malformed(n)` (`Invalid` with no expected value) is for a malformed header.  On the write side the stack calls `check(body, limit)`, writes the body,
 then `TERMINATOR`: a framer whose frames carry their own header (MQTT) writes the whole packet as the body, as the
-example does.  Full program: tests/run/pipe_scan_mqtt (byte-by-byte delivery, an oversize packet).
+example does.  Full program: tests/run/pipe_scan_mqtt.charmi (byte-by-byte delivery, an oversize packet).
 
 **Text protocols and messages.**  `pipe.Codec` decodes std.wire packets, which are binary, so a text protocol has no
 codec: a `Lines` or `Delimited` stack gives the application each line's bytes from `link.next()` and it parses them by hand
@@ -182,8 +191,8 @@ lines.upgrade_to(Binary, &mut bin)?                // `bin` reads the rest, whol
 never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX`): `feed` past it is
 `Error.Buffered`.  No layer allocates per frame in steady state: the stack reuses one read-ahead, one frame buffer
 and one output buffer.  A protocol that accepts only small frames until a login lowers the cap while it runs:
-`io.limit_bodies(max)` refuses, from the head, a body the header declares over `max` (`Http`: its `Content-Length`; `Resume.body_max`).
-`io.limit_reads(2048)` (a value over the framer's `max` is clamped to it, so `FRAME.max` lifts the cap again); a longer frame
+`link.limit_bodies(max)` refuses, from the head, a body the header declares over `max` (`Http`: its `Content-Length`; `Resume.body_max`).
+`link.limit_reads(2048)` (a value over the framer's `max` is clamped to it, so `FRAME.max` lifts the cap again); a longer frame
 is refused from its prefix with the framer's usual error, as a game server does for its handshake, status and
 login states.
 
@@ -206,10 +215,9 @@ pub const Xor = struct {
 
     pub fn decode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
         for k in 0..buf.len {
-            buf[k] = buf[k] ^ self.key
-            self.key = self.key +% 1
+            buf[k] ^= self.key
+            self.key +%= 1
         }
-        Ok()
     }
 
     pub fn encode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void { self.decode_in_place(buf) }
@@ -225,7 +233,6 @@ pub const Sum = struct {
     pub fn encode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
         let s = sum(frame.as_slice())
         frame.push(s)?
-        Ok()
     }
 
     pub fn decode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
@@ -249,8 +256,7 @@ costs at most `inflate_max` bytes.  There is no default `inflate_max`; `Stack.in
 (a compile error saying so): build the stack with `Io.with(alloc, layers)`, or put `pub z: pipe.Switch(pipe.Zlib(pipe.Leb128))` in
 it and `link.enable(pipe.Zlib(pipe.Leb128) { threshold: 256, inflate_max: 8 * MiB })?` when the protocol says so.
 `pipe.Deflate { inflate_max }` is raw DEFLATE per frame (permessage-deflate): the same bound, a bomb stops at
-`inflate_max` + 1.  Both compress at zlib's default level 6 and allocate a decoder per compressed frame (a kept decoder
-needs linear layers: unit 4).
+`inflate_max` + 1.  Both compress at zlib's default level 6 and allocate a decoder per compressed frame (a kept decoder needs a linear layer).
 
 **Checksums.**  `pipe.Crc32` is a frame layer (`LEVEL = .Frames`, `init()`) that appends a 4-byte big-endian
 CRC-32/ISO-HDLC trailer (`std.hash.crc32`) on write and verifies and strips it on read (under 4 bytes is `TooSmall`;
@@ -281,8 +287,7 @@ into directly and `link.commit(n)` keeps the `n` bytes that arrived (no copy, fo
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
 framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmc audit std` lists them.
 
-**Encryption** (`import std.pipe.cipher`; a module of its own; its ciphers are std's own, so it builds
-for WASI too).  Its layers hold an expanded key per direction, so they are linear: put them in a
+**Encryption** (`import std.pipe.cipher`; a module of its own; its ciphers come from `std.crypto`).  Its layers hold an expanded key per direction, so they are linear: put them in a
 `pipe.Switch` and switch them on with `link.enable_key(T, key)?`, which takes a `crypto.Secret` (consumed: the stack
 wipes it once both directions are made, so one key is not enabled twice by accident).
 
@@ -329,10 +334,12 @@ small-order point `AuthFailed`.  The exchange is not authenticated by itself: si
 the peer's key out of band.
 
 ```
-var hs = cipher.Handshake(Seal).start(&env)?
-link.write_frame(&hs.hello())?
+let hs = cipher.Handshake(Seal).start(env)?
+let sent = link.write_frame(&hs.hello())           // `hs` is linear: `finish` consumes it on every path
 // .. `peer`: the peer's hello, the next frame read ..
-link.enable_key(Seal, hs.finish(peer)?)?
+let on = link.enable_key(Seal, hs.finish(peer)?)
+sent?
+on?
 ```
 
 `cipher.Rekeyed(algo, role, cipher.Rekey { frames: N, bytes: M })` is AEAD records that retire their key after `N`

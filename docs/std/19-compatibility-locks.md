@@ -1,9 +1,12 @@
-## Compatibility locks: `std.compat` (decision compat-locks)
+## Compatibility locks: `std.compat`
 
 A message other programs already speak is marked `@compat.locked`; its shape is compared at compile time with the
 table recorded for it in a committed `compat.lock` (TOML, one table per type, one line per field in wire order):
 
 ```charmi
+import std.compat
+import std.wire
+
 @compat.locked(@embed_file("compat.lock"))
 pub const Handshake = struct {
     @wire.field(.Varint) pub version: i32,
@@ -28,10 +31,8 @@ port = "u16"
   strict on purpose); removing one is reported at the type.  Each `help` gives the compatible alternative and the
   lock line that accepts the break.
 - **The first lock.**  Create an empty `compat.lock` beside the source; a locked type with no table is an error
-  whose `help` is the table to paste.  A table no type uses is not reported yet (rung 2).
+  whose `help` is the table to paste.  A table no type uses is not reported.
 - **`name =`** names the table (`@compat.locked(@embed_file("compat.lock"), name = "mc-handshake")`) when the type's
   own name should stay free to change.  `wire.compat_shape(T)` is the shape the lock records.
 
-Later rungs (decision compat-locks): rpc and db surfaces, `[compat]` in `charmi.toml` locking every wire type of a
-package, `charmc compat update`, semver from the public API, and locks of deployed revisions.
-
+The lock covers `std.wire` message types.

@@ -9,7 +9,9 @@ limit and the remaining input before anything is sliced, and every failure is an
 path and the byte offset.  Nothing in std.wire names a socket: it reads a `[]u8` (a datagram, a frame, a file) and
 appends to an `Out` buffer.
 
-```
+```charmi
+import std.heap
+import std.str.fmt
 import std.wire
 import std.wire.*
 
@@ -30,7 +32,7 @@ let bytes = out.as_slice()                     // the message
 
 match decode(MC, Handshake, bytes.slice(0, 5) ?? "") {
     Ok(_) => {},
-    Err(e) => fmt("bad handshake: {}\n", e).write_to(w)?,   // `Handshake.host`: the input ends at byte 5 (7 more bytes needed)
+    Err(e) => fmt("bad handshake: {}\n", e).write_to(w)?,   // `Handshake.port`: the input ends at byte 5 (1 more byte needed)
 }
 ```
 
@@ -40,7 +42,7 @@ Test inputs are byte arrays or strings: `&[0x02u8, 0xc3, 0xa9]` (the `u8` on the
 `import std.wire.*` brings `Protocol`, `decode` and the rest into scope; `import std.wire` binds the module, so the
 annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`, `@wire.until`).
 
-**The protocol** (no field has a default; each is stated):
+**The protocol** (the first five fields have no default; each is stated):
 
 | field | values | meaning |
 | --- | --- | --- |
@@ -50,6 +52,8 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 | `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` / `.List` / `.Sub` fields without their own |
 | `max_len` | a `usize` | the limit of every length without its own `max` |
 | `unit` | `.Bytes` (default), `.Scalars`, `.Utf16` | what the `max` of a `.Str` field without its own `unit` counts |
+| `id` | an integer type (default `i32`) | the type a `@wire.packet` id is written as, a varint of this type; an id that does not fit is a compile error |
+| `enum_var` | `Some(T)`, or `None` (default) | the integer type a varint enum value is written as; `None` picks `i32` for enums up to 2 bytes and `i64` for wider ones |
 
 **Representations** (each has a test in tests/run/wire_*.charmi):
 
@@ -89,12 +93,13 @@ is a compile error: it would need storage, and std.wire decodes without allocati
 borrowed view, `len()` counts them and `iter()` decodes them again one by one (nothing allocates, nothing fails while
 iterating); or decode a fixed count as `[N]T`, or take `.Rest` and `read` the items in a loop.
 
+`wire.Uuid { hi, lo }` is a ready-made 16-byte field (most significant byte first whatever the protocol's `endian`), `wire.zigzag(i64) u64` / `wire.unzigzag(u64) i64` are the zigzag mapping for a codec of your own, and `wire.packet_id(P)` / `wire.is_message(T)` ask a type for its packet id and whether it is a message.  `wire.compat_shape(T)` is the text a compatibility lock records (chapter 19).
+
 A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves out is the protocol's `max_len`.  Any
 other field type (an enum with payloads, a pointer), a parameter a kind does not take (`max` on an integer, `unit` on
 `.Bytes`, `item` outside `.List`, `max_bytes` on a fixed-width field), `@wire.since` on a field that is not `?T`, `.Rest`
 before the last field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path
-(one C0005 each; `@wire.since` / `@wire.until` on a non-`?T`, `.Rest` not last, and `dispatch` errors point at the user's field or packet, while field-kind errors still point inside `std/wire.charmi` with the instance note at the user's call: docs/backlog.md
-"std.wire follow-ups").
+(one C0005 each).
 
 **Bit fields**.  `@wire.bits(n)` on consecutive integer, `bool` (`n` = 1) or plain-enum fields packs them
 into a run of whole bytes, from the most significant bit of the run's first byte (network bit order: DNS, WebSocket,
@@ -129,7 +134,7 @@ pub const WsHead = struct {                 // WebSocket: FIN RSV(3) opcode(4) M
 }
 ```
 
-**Linked fields: tags, sizes and counts that live elsewhere** (lane wire-next).  Real headers keep a body's type, size
+**Linked fields: tags, sizes and counts that live elsewhere.**  Real headers keep a body's type, size
 or count away from it: Postgres's type byte and self-counting length, DNS's `rtype` and `rdlength` around `class` and
 `ttl`, its four section counts in the header.  The dependent field names its source, an earlier integer field of the
 same struct; decode reads the source first and uses it, encode **derives** it (a tag from the variant, a count from the
@@ -190,8 +195,8 @@ tests/run/wire_tagged.charmi decodes captured Postgres and DNS EDNS(0) bytes and
 takes the maximum length), `.Sleb` (signed LEB128) or `.Zigzag` (protobuf `sint32` / `sint64`).  A field of `N` bits
 takes at most `ceil(N / 7)` bytes (5 for `i32`, 10 for `i64`); one more is `VarIntTooLong`, a cut-off one
 `Truncated`.  `overlong` says what decode does with an encoding longer than its value needs (`0x80 0x00` for 0) or
-with bits beyond the field's width in the last byte: `.Accept` ignores them (`VarKind.LEB_LENIENT`, what vanilla
-a legacy protocol does), `.Reject` is `VarIntTooLong` (`VarKind.LEB`).  Encode always writes the shortest form.  `.Leb`,
+with bits beyond the field's width in the last byte: `.Accept` ignores them (`VarKind.LEB_LENIENT`, what a legacy protocol's
+VarInt does), `.Reject` is `VarIntTooLong` (`VarKind.LEB`).  Encode always writes the shortest form.  `.Leb`,
 `.Sleb` and `.Zigzag` on a field use the protocol's `overlong`; they always reject a value outside the field's range
 (they are not wrap encodings).  Write `.Varint` for "the protocol's varint" (what most fields want); `.Leb`, `.Sleb`
 and `.Zigzag` name an encoding the protocol's default is not (protobuf: `.Varint` for `int32`, `.Zigzag` for
@@ -230,6 +235,7 @@ a comptime string naming the part in errors):
 | `r.byte(field, data) Error!u8` | `out.byte(b)`, `out.raw(bytes)` |
 | `r.take(field, data, n) Error![]u8` (a view), `r.rest(data) []u8` (consumed), `r.peek(data) []u8` (left unread), `r.remaining(data) usize` | |
 | `r.line(field, data, max, term) Error![]u8` (the bytes before `term`, at most `max`), `r.decimal(field, data, T, term) Error!T` (`-12\r\n`) | |
+| `r.prefix_value(field, data, proto, prefix, cap) Error!i64` (a prefix's value, unchecked against any limit) | |
 | `r.fixed(field, data, T, endian) Error!T` | `out.fixed(field, T, endian, v)` |
 | `r.boolean(field, data, bools) Error!bool` | `out.boolean(field, v)` |
 | `r.varint(field, data, T, kind) Error!T`; `r.varint_capped(field, data, T, kind, max_bytes)` | `out.varint(field, T, kind, v)`; `out.varint_capped(field, T, kind, max_bytes, v)` |
@@ -237,8 +243,8 @@ a comptime string naming the part in errors):
 | `r.bytes(field, data, proto, prefix, max) Error![]u8` | `out.bytes(field, proto, prefix, max, b)` |
 | `r.str(field, data, proto, prefix, max, unit) Error![]u8` | `out.str(field, proto, prefix, max, unit, s)` |
 | | `out.mark() usize`, `out.prefix_from(field, proto, prefix, max_bytes: ?usize, start, max)` |
-| | `out.as_slice()`, `out.len()`, `out.as_mut_slice()` (in-place transforms: a cipher), `out.truncate(start)`, `out.clear()`, `out.into_list() List(u8)` |
-| `wire.packet_id(P) i32` (a `@wire.packet` struct's id) | |
+| | `out.as_slice()`, `out.len()`, `out.as_mut_slice()` (in-place transforms: a cipher), `out.truncate(start)`, `out.written_mut(start)` (the bytes since a mark, for an in-place transform), `out.capacity()`, `out.clear()`, `out.into_list() List(u8)` |
+| `wire.packet_id(P) i64` (a `@wire.packet` struct's id) | |
 
 (`max_bytes` of the `_capped` forms is a `usize`, 0 for none; `prefix_from` takes `?usize` like `Framing`.)
 
@@ -329,8 +335,7 @@ match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version))? {
 `@wire.until` one absent, is the default of the trailing `cx` parameter of `decode`, `read` and `encode`:
 `decode(MC, Say, bytes, Ctx.at(764))`).  A versioned field must be `?T`: outside its range it decodes as `None` and is not written; inside it, encoding
 `None` is `Missing`.  `@wire.since(a)` is "version >= a", `@wire.until(b)` "version < b".  A packet's own `@wire.since` / `@wire.until`
-makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
-packet; a version table is slice 11y's translation layer).
+makes its id unknown outside the range.  An id that changes between versions is not expressible (one id per packet).
 
 **State a codec keeps while encoding**: `Ctx` carries the version only; the state of a codec that points back at
 what it already wrote lives in the `Out`.  `out.remember(key, at)` notes that the bytes `key` were written at offset
@@ -360,9 +365,9 @@ end_frame(MC, FRAME, &mut out, at)?
 A failed `encode` leaves what it wrote before the failure in `out`: take `let at = out.mark()` first and
 `out.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@wire.since` /
 `@wire.until` is `UnknownId`.  Under `VarKind.LEB_LENIENT` a packet id, like any varint, accepts overlong forms and drops
-bits beyond 32 (`87 80 80 80 10` is id 7): some legacy protocols does the same.
+bits beyond 32 (`87 80 80 80 10` is id 7): some legacy protocols do the same.
 
-`next_frame` never copies or compacts: the caller owns the buffer.  After a read, drop what was consumed (copy
+`next_frame_capped(proto, f, max, data, &mut r)` is the same with the longest frame given at run time (at most `f.max`), for a connection that accepts only small frames before its login.  `next_frame` never copies or compacts: the caller owns the buffer.  After a read, drop what was consumed (copy
 `buf[r.pos..]` to the front and set `r.pos = 0`) before appending more, so a long connection's buffer stays as small
 as its largest frame.  (`std.pipe` owns the buffer for you: "Stream pipelines" below.)
 
@@ -374,7 +379,7 @@ fixed header, the packet id in the body).
 **TypeScript.**  `wire.typescript(PROTO, &[Login, Reply])` is, at compile time, the text of a TypeScript module that
 reads and writes exactly the bytes std.wire does, generated from the same types and annotations (std/wire/typescript.charmi;
 a browser page, Bun, Node or Deno program speaks the protocol with no codec written by hand).  Write it to a file
-from the program (`ts.write_typescript(&env, "web/src/codec.ts", CODEC_TS)`, std.web.ts) or embed it.  For every
+from the program (`ts.write_typescript(env, "web/src/codec.ts", CODEC_TS)`, std.web.ts) or embed it.  For every
 struct and enum the listed types reach it declares the TypeScript type and, for each struct, a value of the same
 name:
 
@@ -409,13 +414,13 @@ field: they describe someone else's protocol, which a script does not speak.  te
 holds the two codecs to each other on every field kind, both directions, and on broken input.  web.socket uses it
 for the page's `connect` (pkg/web/docs/sockets.md).
 
-**Worked examples** (each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
+**Worked examples** (each has a README and runs a loopback session): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
 head parser and chunked-body decoder over messages cut by `pipe.Http`, keep-alive), `examples/websocket` (`pipe.Http`
 cuts the Upgrade request, `upgrade_to` hands the stream to a `pipe.WebSocket` stack, the frame header's bit fields and
 three length forms are one custom codec, masking),
 `examples/protobuf` (wire format runtime, code generator, and demo on std.wire: varint kinds, ZigZag, little-endian fixed widths, length-delimited fields, unknown-field preservation), and
-a game-server example.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
+`examples/minecraft` (a Minecraft Java Edition server: packets, versions and framing on std.wire).
 
 **Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` and `examples/http` use the scanning framers `pipe.WebSocket` (a length inside the header) and `pipe.Http` (a header block, then a `Content-Length` or chunked body).
 
