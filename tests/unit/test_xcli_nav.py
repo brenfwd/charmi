@@ -1,4 +1,4 @@
-"""./x map | outline | sym | d | doc | q | why (tools/xcli): the output stays small
+"""./x map | outline | sym | d | doc | q (tools/xcli): the output stays small
 and names the right line ranges."""
 
 import contextlib
@@ -161,35 +161,6 @@ class CtxTest(unittest.TestCase):
         _, out = self.run_ctx("map", "src")
         self.assertIn("src/demo.charmi\tdemo: a file for the outline test.", out)
 
-    def test_why_finds_the_fast_lane_logs(self):
-        base = os.path.join(self.root, "logs")
-        fast = os.path.join(base, "queue-fast")
-        os.makedirs(os.path.join(base, "queue"))
-        os.makedirs(fast)
-        self.write("logs/queue-fast/train-quick-tier.out", "FAIL: test_x (m.C.test_x)\nGATE FAILED quick tier\n")
-        with unittest.mock.patch.dict(os.environ, {"CHARMI_GATE_LOG_DIR": base}):
-            _, queue = self.run_ctx("why", "queue")
-        self.assertIn("-- queue-fast/train-quick-tier.out", queue)
-        self.assertIn("GATE FAILED quick tier", queue)
-
-    def test_why_shows_only_the_failed_log(self):
-        logs = os.path.join(self.root, "lane")
-        os.makedirs(logs)
-        self.write("lane/g-bs.log", "bootstrap: PASS (1 s)\n")
-        self.write("lane/gp1.out", textwrap.dedent("""\
-            FAIL     test_x: 1 failure
-            ci.sh stage                result  seconds
-              corpus + variants + unit FAIL    10
-              fmt --check              PASS    1
-            VERIFY full=1 bootstrap=0 12 s
-            """))
-        _, out = self.run_ctx("why", logs)
-        self.assertIn("-- gp1.out", out)
-        self.assertNotIn("-- g-bs.log", out)
-        self.assertIn("corpus + variants + unit FAIL", out)
-        self.assertIn("1\tFAIL     test_x: 1 failure", out)
-        self.assertIn("latest verdict: gp1.out: VERIFY full=1", out)
-
     def test_todo_prints_only_open_items_under_their_heading(self):
         os.makedirs(os.path.join(self.root, "docs", "checklists"))
         self.write("docs/checklists/phase9z-demo.md", textwrap.dedent("""\
@@ -342,7 +313,7 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(out.getvalue(), "1\tFAIL test_0\n51\terror: other\n")
 
     def test_an_x_test_refusal_is_a_failure_line(self):
-        # train 14's spot checks failed on `x test: no std module ...` alone, and `./x why` showed nothing
+        # a run failed on `x test: no std module ...` alone, and the failure report showed nothing
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             ctx.print_failures(["$ ./x test std.diagnostics", "x test: no std module std.diagnostics", "x test: unittest passed"], 5, "log")
@@ -648,92 +619,6 @@ class CtxTest(unittest.TestCase):
         code, out = self.run_ctx("sym", "special_helper", "scripts")
         self.assertEqual(code, 1)
         self.assertIn("no definition", out)
-
-    def test_why_prints_the_blocks_of_the_first_two_distinct_failures(self):
-        logs = os.path.join(self.root, "lane")
-        os.makedirs(logs)
-        self.write("lane/gp2.out", textwrap.dedent("""\
-            FAIL: test_alpha (tests.unit.test_a.A)
-            ----------------------------------------------------------------------
-            Traceback (most recent call last):
-              File "t.py", line 3, in test_alpha
-            AssertionError: 1 != 2
-            ======================================================================
-            FAIL: test_beta (tests.unit.test_b.B)
-            ----------------------------------------------------------------------
-            Traceback (most recent call last):
-              File "t.py", line 9, in test_beta
-            AssertionError: beta broke
-            ======================================================================
-            FAIL: test_gamma (tests.unit.test_c.C)
-            AssertionError: gamma broke
-            VERIFY full=1 bootstrap=0 12 s
-            """))
-        _, out = self.run_ctx("why", logs)
-        self.assertIn("AssertionError: 1 != 2", out)
-        self.assertIn("AssertionError: beta broke", out)
-        self.assertEqual(out.count("-- failure (line"), 2)
-
-    GATE_LOG = textwrap.dedent("""\
-        ==== ci.sh: alpha (5 s, exit 1) ====
-        FAIL: test_one (tests.unit.test_a.A)
-        AssertionError: 12 != 2
-        ==== ci.sh: beta (6 s, exit 1) ====
-        FAIL: test_one (tests.unit.test_a.A)
-        AssertionError: 99 != 2
-        ==== ci.sh: gamma (7 s, exit 1) ====
-        FAIL: test_other (tests.unit.test_g.G)
-        AssertionError: gamma only
-        ==== ci.sh: delta (1 s, exit 0) ====
-        all fine
-        ci.sh stage   result  seconds
-          alpha       FAIL    5
-          beta        FAIL    6
-          gamma       FAIL    7
-          delta       PASS    1
-        """)
-
-    def why_gate_log(self, *args):
-        os.makedirs(os.path.join(self.root, "lane"), exist_ok=True)
-        self.write("lane/g.log", self.GATE_LOG)
-        return self.run_ctx("why", os.path.join(self.root, "lane"), *args)[1]
-
-    def test_why_groups_failures_by_stage_and_prints_a_shared_first_error_once(self):
-        out = self.why_gate_log()
-        self.assertIn("-- alpha (lines 1-3)", out)
-        self.assertIn("-- gamma (lines 7-9)", out)
-        self.assertNotIn("-- delta", out)
-        self.assertEqual(out.count("AssertionError: 12 != 2"), 1)
-        self.assertIn("also the first error of: beta", out)
-        self.assertIn("same as in alpha", out)
-        self.assertIn("AssertionError: gamma only", out)
-
-    def test_why_k_finds_compiler_diagnostic_blocks_next_to_unittest_failures(self):
-        os.makedirs(os.path.join(self.root, "lane"))
-        self.write("lane/g.log", "==== ci.sh: only (3 s, exit 1) ====\nerror[T0404]: missing field `zork`\n  --> a.charmi:1\nFAIL: test_x (m.C)\nboom\nci.sh stage  result  seconds\n  only  FAIL  3\n")
-        out = self.run_ctx("why", os.path.join(self.root, "lane"), "-k", "zork")[1]
-        self.assertIn("-- match (line 2)", out)
-        self.assertEqual(out.count("-- match"), 1)
-        self.assertIn("no failure block matches", self.run_ctx("why", os.path.join(self.root, "lane"), "-k", "qqq")[1])
-
-    def test_why_keeps_the_summary_table_out_of_the_last_stage_and_reads_suffixed_rows(self):
-        os.makedirs(os.path.join(self.root, "lane"))
-        self.write("lane/g.log", "==== ci.sh: only (3 s, exit 1) ====\nFAIL: test_x (m.C)\nboom\n\nci.sh stage  result  seconds\n"
-                   "  only        FAIL    3 host1\n  fine        PASS    ?\n")
-        out = self.run_ctx("why", os.path.join(self.root, "lane"))[1]
-        self.assertIn("-- only (lines 1-4)", out)
-
-    def test_why_stage_prints_one_stage_and_k_selects_blocks(self):
-        out = self.why_gate_log("--stage", "gamma")
-        self.assertIn("-- gamma (lines 7-9)", out)
-        self.assertIn("AssertionError: gamma only", out)
-        self.assertNotIn("-- alpha (", out)
-        out = self.why_gate_log("-k", "gamma only")
-        self.assertEqual(out.count("-- match"), 1)
-        self.assertIn("test_other", out)
-        out = self.why_gate_log("--stage", "alpha", "-k", "gamma")
-        self.assertNotIn("-- match", out)
-        self.assertIn("no stage name contains", self.why_gate_log("--stage", "zzz"))
 
     def test_grep_files_only_lists_the_file_with_most_hits_first(self):
         self.write("src/few.charmi", "foo\n")

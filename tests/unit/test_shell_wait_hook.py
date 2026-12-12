@@ -68,7 +68,7 @@ class WaitHookTest(unittest.TestCase):
         self.assertIn('"deny"', self.run_main(command)[1])
         self.assertEqual(self.run_main(command, background=True), (0, ""))
         self.assertIn("./x wait FILE -k REGEX", self.run_main("until grep -q x f; do sleep 9; done")[1])
-        self.assertEqual(hook.verdict("./x why integ26; ./x st")[0], "")
+        self.assertEqual(hook.verdict("./x outline x.py; ./x st")[0], "")
 
     def test_what_was_found_is_named(self):
         self.assertEqual(hook.verdict("until x; do sleep 5; done"), ("deny", "a loop that sleeps"))

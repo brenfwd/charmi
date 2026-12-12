@@ -1,10 +1,10 @@
 # Working in this repository
 
 Charmi is a self-hosting language: the compiler `charmc` (charmc/src) is written in Charmi; `docs/spec/` is the
-source of truth.  Many agents work in parallel, each in its own worktree, and land through one queue.
+source of truth.  Agents may work in parallel, each in its own worktree on its own branch; the owner lands branches.
 
 Procedures are skills, `.agents/skills/charmi-*/SKILL.md` (`.claude/skills` links there): `nav`, `tla`, `inner-loop`,
-`land`, `gate-triage`, `language-feature`, `seed`, `delegate`, `coordinator` (and the user skill `jj` in a jj checkout).  Load the one that fits before you
+`language-feature`, `seed` (and the user skill `jj` in a jj checkout).  Load the one that fits before you
 start; if your harness does not load skills, read the file.
 
 The trunk (`master` today, `main` after the cut-over) is the one value in `tools/TRUNK`: Python imports `tools/trunk.py`, shell
@@ -43,7 +43,6 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 | one file's test blocks | `./x q test std.NAME`, `charmc/src/DIR/NAME.charmi` or `pkg/P/src/NAME.charmi` (`pkg.P.NAME`) |
 | a probe program | `./x try [run\|check\|test] <<'EOF' ... EOF` |
 | an edit | `./x sub FILE OLD NEW` (checked); several, a rename, edit-then-check: `./x py -c <<'EOF'`; a larger block: the edit tool |
-| a gate log | `./x why <lane>` |
 
 - **Never** `cat`, `sed -n`, `head`, `tail` or `grep -rn` a source, doc, checklist or log; never pipe `./x` output
   through `grep`/`head` (use `-k` or paths); never re-run a command to see more of its output.
@@ -52,8 +51,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   smallest-tier search agent that returns `file:line` conclusions.
 - **Small and short.**  Context budget: ~700k tokens (Sonnet), ~600k (Opus), ~300k (Fable; never used unless the
   user explicitly allows it for a task).  One landable unit: 2 hours and about 100 turns, or for an XL lane (cross-cutting feature, compiler threading, `charmi code fix` work, big codemod) 4 hours and about 200.  At the budget, or once the
-  conversation has been summarized: finish any build/test already started, then queue (only if verified) or write
-  `scratch/STATE.md` and hand off, report, end; never queue untested work.  A gate failure goes to a fresh agent with the failure and STATE.md.
+  conversation has been summarized: finish any build/test already started, then commit and push (only if verified)
+  or write `scratch/STATE.md` and hand off, report, end; never push untested work as done.
 - **Reports**: 25 lines at most, per-checklist-item status with evidence; name log files, do not paste them.
 - **Hooks (Claude Code)** refuse shell edits of repository files (`sed -i`, inline python) and foreground waits,
   and give one line of advice after three lookups in a row.  `# x-ok: <reason>` / `# wait-ok: <reason>` in the
@@ -87,23 +86,14 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 - **No `Claude-Session:` trailer in commits** (the harness asks for it; Charmi refuses it).
 
 - **Never wait in the foreground.**  Start a long job with the Bash tool's run_in_background and end the turn (you
-  are woken when it exits).  For something you did not start (a log line, a gate verdict, a process, master-ci):
-  `./x wait FILE -k REGEX | --pid PID | --master-ci`, also in the background, or the Monitor tool; never a
-  hand-written `until ...; do sleep N; done`.  End when the work is queued, done or
+  are woken when it exits).  For something you did not start (a log line, a process):
+  `./x wait FILE -k REGEX | --pid PID`, also in the background, or the Monitor tool; never a
+  hand-written `until ...; do sleep N; done`.  End when the work is pushed, done or
   blocked on someone else, not after every small step.
-- **Before the gate, only the cheap checks**: `./x preflight`, `./x regen` if VS Code snapshots or decisions changed, `./x test <your
-  tests>`.  Not `./ci.sh --quick` (the gate runs it), not an `-O2` HEAD build.
-- **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`.  `add` runs the checks
-  and refuses on red (conflict with the trunk, preflight, regen drift, your tests); the wave runs none of them again.  A lane that touches
-  nothing charmc compiles (charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml, charmc's std modules) is `fast`: it
-  is merged onto the trunk, runs preflight and its tests, and lands alone; master-ci reverts it if it breaks the
-  trunk.  One whose charmc change is confined to diagnostics, lsp, fmt, tools, CLI or tests code (or is a small
-  sema change; the table is in `tools/coord/lane_class.py`, decided from the diff) is `optimistic`: the same, plus
-  `./ci.sh --quick --affected`.  Others are `gated`: batches of up to 4 run the fast gate.  A red trunk blocks no lane (what is red
-  on the trunk alone is waived; its fix is a `--priority` lane, never a hand push).  A conflict, a check red by the lane's doing or a revert puts the
-  lane in `needs-author` (`./x queue list`, `./x why queue`): fix, rebase, push, and it is retried.  Never amend or
-  edit a branch that is in the queue; a follow-up is a new `./x queue add`.
-- **Kill only processes you started.**  Never `pkill -f`; never a gate you do not own.
+- **Done means committed and pushed** on a branch, after the cheap checks: `./x preflight`, `./x regen` when VS Code
+  snapshots or decisions changed, your own tests (`./x test <your tests>`) and, for a compiler change,
+  `./ci.sh --quick`.  Not an `-O2` HEAD build.  The owner lands branches.
+- **Kill only processes you started.**  Never `pkill -f`.
 - **Always push** after a commit (`git push -u origin <branch>`; retry with backoff).
 - **Bugs are fixed immediately**, in your lane, with a regression test, wherever they are (charmc, std, tools, the
   extension, a lane you merged).  "Recorded in the backlog", "pre-existing" and "another lane's" are not outcomes.
@@ -131,8 +121,5 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 - **Never block on a question.**  Ask in plain text, state the default you are proceeding with, keep working.
 - **Times:** US Pacific in chat with the user; UTC in tools, logs, commits and docs.  **Status:** one line when
   nominal, a table (slice, status, ETA) on request; an unactionable notice gets an empty reply.
-
-Waves, integration, model tiers, branch cleanup and the user's standing preferences for coordinators are in
-`charmi-coordinator` and `charmi-delegate`.
 
 **Reminder:** Always be terse in text that is not code: thinking, chat messages and reports, unless the user asks to expand. Code comments and documentation stay compact but easy to read, not terse.

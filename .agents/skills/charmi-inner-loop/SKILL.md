@@ -14,8 +14,8 @@ description: >-
 | Check the compiler | `./x q check` | ~10 s | no link; once per batch of edits, and before committing |
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test test_x` / `tests.unit.test_x -k name` / `-k NAME` | varies | a module name, a module with a unittest filter, or a corpus filter; any mix of kinds in one call (std modules, `charmc/src/DIR/X.charmi`, unittest modules, `-k`) runs per kind with one summary line; uses `build/dev/charmc` when built |
-| One file's `test` blocks | `./x q test std.NAME` or `std/NAME.charmi`; `./x q test charmc/src/DIR/NAME.charmi`; packages: `./x q test pkg/web/src/oidc.charmi`, `pkg.web.oidc`, `pkg/web` (also valid in `queue add --tests`; the gate's `pkg` stage runs `charmc test pkg/web`) | s; ~1 min | the charmc form links LLVM for you (a hand-run `charmc test` cannot) |
-| Machine load | `CHARMC_JOB_SLOTS=N` (default nproc), `CHARMI_CI_JOBS=N` | all worktrees share one flock job budget (tests/slots.py); the gate owns half; docs/tooling.md "Machine-wide job budget" |
+| One file's `test` blocks | `./x q test std.NAME` or `std/NAME.charmi`; `./x q test charmc/src/DIR/NAME.charmi`; packages: `./x q test pkg/web/src/oidc.charmi`, `pkg.web.oidc`, `pkg/web` (ci.sh's `pkg` stage runs `charmc test pkg/web`) | s; ~1 min | the charmc form links LLVM for you (a hand-run `charmc test` cannot) |
+| Machine load | `CHARMC_JOB_SLOTS=N` (default nproc), `CHARMI_CI_JOBS=N` | all worktrees share one flock job budget (tests/slots.py); docs/tooling.md "Machine-wide job budget" |
 | Try a small program | `./x try [run\|check\|test] <<'EOF' ... EOF` (or FILE) | seconds | 60 s limit, output capped; flags after `--` |
 | Cross-lane lint | `./x lint` | ~2 s | codes table, check keys, corpus lint, CLI flags; one FAIL line per check naming the fix; `./x preflight` runs it too |
 | Format | `./x fmt PATHS` | seconds | what you touched, before committing; Charmi files only |
@@ -26,7 +26,7 @@ block, the distinct failure lines and the last 12 lines.  `./x q --last [-k PATT
 without running anything.  It is for builds and tests (not for wrapping `grep` or `git`), and it already truncates:
 no `| tail`, no re-run to see more.
 
-`./x test` uses the gate's timeout margins (`CHARMI_TIMEOUT_SCALE=3` unless set).
+`./x test` uses wide timeout margins (`CHARMI_TIMEOUT_SCALE=3` unless set).
 
 **A probe** goes on stdin of `./x try`, never into a scratch file first.  The first output line names the compiler
 (`build/dev/charmc` when newer than `charmc/src`, else the cached HEAD compiler) and says when it is stale.  A probe
@@ -85,11 +85,11 @@ Antigravity has no hooks; the rules are the same.
   `./x q check && ./x q dev && ./x q test tests.unit.test_x`.
 - **Long jobs** (over ~90 s) run as `./x q -t SECS ...` with the Bash tool's run_in_background; end the turn or do
   other work, then `./x q --last` when woken.  To be woken by something you did not start, `./x wait FILE -k REGEX`
-  (or `--pid PID`; Charmi's `--master-ci [SHA]`), also in the background (user skill `x-wait`; exit 124 is "NOT a
+  (or `--pid PID`), also in the background (user skill `x-wait`; exit 124 is "NOT a
   result").  Never an outer `timeout` shorter than `-t`.  Exit 124 = hung, not
   slow; exit 137 = over the memory cap (`~/.local/state/charmi-rss-guard.log`): report both as findings.
-- **No `-O2` HEAD build in the loop** (`tests/charmc/wasm_build.py`, `./ci.sh`, `./x gate`), and no
-  `./ci.sh --quick` before queueing: both are the gate's job.
+- **No `-O2` HEAD build in the loop** (`tests/charmc/wasm_build.py`, the full `./ci.sh`); `./ci.sh --quick` once,
+  before pushing a compiler change.
 - **std or examples-only work** needs no compiler build: `./x q test` picks the cached compiler.
 - **Tests you add:** no wall-clock assertions, no `sleep` synchronization, small inputs (100, 1,000).
 
@@ -100,4 +100,5 @@ Antigravity has no hooks; the rules are the same.
 - Needs Python orchestration: `tests/unit/test_*.py`.
 - VS Code snapshots or decision numbers changed on purpose: `./x q regen`; a curated charmc dump golden (about 40 cases, `tests/charmc/goldens/dumps/`): `./x run -- uv run python tests/charmc/golden.py --update`; then review `git diff --stat`, not the diff.
 
-When the unit is ready: `charmi-land`.
+When the unit is ready: the cheap checks (`./x preflight`, `./x regen` when needed, your tests), commit, push
+(CLAUDE.md "Done means committed and pushed").

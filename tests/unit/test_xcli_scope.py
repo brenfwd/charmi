@@ -119,7 +119,7 @@ class ScopeTests(unittest.TestCase):
             prefix = scope.scope_prefix()
         self.assertIn("CPUWeight=" + scope.LANE_WEIGHT, prefix)
         self.assertIn("IOWeight=" + scope.LANE_WEIGHT, prefix)
-        with self.env(OUTSIDE, CHARMI_CPU_WEIGHT="10000", CHARMI_IO_WEIGHT="10000"):  # the queue runner's stages
+        with self.env(OUTSIDE, CHARMI_CPU_WEIGHT="10000", CHARMI_IO_WEIGHT="10000"):  # a job that asks for more
             prefix = scope.scope_prefix(nested=True)
         self.assertIn("CPUWeight=10000", prefix)
         self.assertIn("IOWeight=10000", prefix)

@@ -150,33 +150,32 @@ while [ "$n" -gt 0 ]; do
     esac
 done
 
-# `--affected [BASE]` (decisions D-1479): the pre-push gate's tier.  The stages
+# `--affected [BASE]` (decisions D-1479): the pre-push tier.  The stages
 # a change can affect run; the others print `SKIP (not affected)` in the table.
 # tools/affected.py maps the changed paths (against BASE, default the
 # merge-base with origin/<trunk>; committed, uncommitted and untracked) to
 # stages, conservatively: a path it does not know, and any change to ci.sh,
 # tools/ or the test harness, runs everything.  The cross and static
 # stages narrow further by the IR-hash oracle (tools/irhash.py): with the keys
-# of a post-push master run of BASE (or an ancestor) in
+# of a full run of BASE (or an ancestor) published in
 # ${CHARMI_IRHASH_DIR:-~/.cache/charmi-ci/irhash}/<sha>.json, a cross item whose
-# program emits the same IR as when master passed it is not built again, and
+# program emits the same IR as when that run passed it is not built again, and
 # the static stage is skipped when no program's IR changed; without them every
 # item runs.  `--bootstrap --affected` builds stage 2 (it must equal the wasm
 # route's HEAD charmc) and skips stage 3 and the stage-2 corpus, which that equality
 # and a deterministic charmc imply; it skips everything for a change that
-# cannot reach charmc's build.  The post-push master run
-# (tools/master_ci.sh) runs every tier in full on each new origin/<trunk>: what
-# a skipped stage would have caught is found there, after landing.
-# `--sample[=SEED]` (the train's gate; tools/coord/gate.sh): the corpus stage builds each case with one of the
+# cannot reach charmc's build.  A plain ./ci.sh runs every tier in full: what a
+# skipped stage would have caught is found there.
+# `--sample[=SEED]`: the corpus stage builds each case with one of the
 # variant flag sets (every 8th case with all five) and --cache-smoke picks its cases by SEED, so the stage costs
 # about a third as much; SEED defaults to HEAD's tree hash, so a RED reproduces with the same tree or
-# `--sample=SEED` (printed below).  Unsampled runs (tools/master_ci.sh, a plain ./ci.sh) cover every case and
-# variant: what the sample skipped is found there, after landing.
+# `--sample=SEED` (printed below).  Unsampled runs (a plain ./ci.sh) cover every case and variant: what the
+# sample skipped is found there.
 # `--smoke` (D-1480): the quick tier plus fmt --check, charmc's dump and tools
-# goldens, the VS Code tests and the lane's own tests (GATE_TESTS="tests.unit.test_x
+# goldens, the VS Code tests and the branch's own tests (GATE_TESTS="tests.unit.test_x
 # NAME std.x ...": `./x test` targets, split per runner); with
-# --affected, each only when the change can affect it.  It is gate.sh smoke's
-# tier.  `--only=STAGE,...` (master-ci's bisect) runs just those stages.
+# --affected, each only when the change can affect it.  `--only=STAGE,...`
+# (a bisect) runs just those stages.
 affected_stages=""
 if [ -n "$only" ]; then
     affected=1
@@ -274,9 +273,9 @@ if [ -n "$bootstrap" ]; then
     if [ "$brc" -eq 0 ] && [ -n "$stage2_only" ]; then
         # stage 2 == the wasm route's HEAD charmc, so stage 3 (stage 2 building the same
         # sources) is that build again, and the stage-2 corpus is the full tier's
-        # corpus stage, run with the same binary (D-1479); the master run does both.
+        # corpus stage, run with the same binary (D-1479); a plain --bootstrap run does both.
         echo "bootstrap: stage 2 == the wasm route's HEAD charmc; stage 3 and the stage-2 corpus: SKIP (implied;" \
-            "the post-push master run builds them)"
+            "a plain ./ci.sh --bootstrap builds them)"
         crc=0
     elif [ "$brc" -eq 0 ]; then
         uv run python tests/charmc/bootstrap_corpus.py build/bootstrap/stage2/charmc
@@ -302,7 +301,7 @@ fi
 # only exercises the seed and std would re-prove unchanged code.  This tier runs the charmc stages, the
 # charmc unit tests and fmt --check, and refuses (exit 2) when the branch or
 # the working tree changes anything else: those changes need the full tier.
-# master still gets a full run after each charmc push (the coordinator's).
+# Run the full tier before landing a change that needs it.
 if [ -n "$charmc_only" ]; then
     base=$(git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null) || { echo "ci.sh --charmc-only: no $ORIGIN_TRUNK to diff against" >&2; exit 2; }
     outside=$( { git diff --name-only "$base"; git diff --name-only HEAD; git ls-files --others --exclude-standard; } \
@@ -340,7 +339,7 @@ else
 fi
 if [ -n "$smoke" ]; then
     echo "ci.sh: SMOKE TIER (--smoke): the quick tier, fmt --check, charmc's goldens, vscode and GATE_TESTS" \
-        "(D-1480); the full tier runs on master after the push"
+        "(D-1480); run the full tier before landing a change it can affect"
     CHARMI_QUICK=1
     export CHARMI_QUICK
 elif [ -n "$quick" ]; then
@@ -378,10 +377,10 @@ descendants() {
         descendants "$c"
     done
 }
-# unfinished_report: on an interrupt (the gate's `timeout` sends TERM), name each
+# unfinished_report: on an interrupt (a `timeout` sends TERM), name each
 # stage still running, with the end of its log and its processes, before the
-# logs are removed: otherwise a hung stage leaves no trace (queue train
-# ffe52282e, 2026-11-23: an hour idle, then full=124 and nothing to read).
+# logs are removed: otherwise a hung stage leaves no trace (2026-11-23: an
+# hour idle, then exit 124 and nothing to read).
 unfinished_report() {
     for name in $stages; do
         [ ! -s "$logs/$name.rc" ] || continue
@@ -499,7 +498,7 @@ fmt_check() {
 
 # lane_tests: GATE_TESTS with `./x test`'s splitter (tools/xcli/build.py split_test_targets): charmc in-file test
 # files, std modules, unittest modules and corpus names (tests/run_tests.py -k NAME) each with their runner, against
-# the gate's $CHARMC; a target that selects no test fails the stage.
+# this run's $CHARMC; a target that selects no test fails the stage.
 lane_tests() {
     # shellcheck disable=SC2086
     ./x test $GATE_TESTS
@@ -576,12 +575,12 @@ fi
 
 
 # The IR-hash oracle (tools/irhash.py, D-1479).  Under --affected, with a
-# master run's published keys for BASE or an ancestor, this tree's keys are
+# full run's published keys for BASE or an ancestor, this tree's keys are
 # computed beside the stages (one host -O0 compile per program, with job
 # tokens); the cross stage then builds only the items whose key changed (or
-# that master did not pass) and the static stage runs only when some
-# program's key changed.  CHARMI_IRHASH_PUBLISH=FILE (tools/master_ci.sh's
-# full run) computes the keys too and, at the end, writes them with this
+# that the published run did not pass) and the static stage runs only when
+# some program's key changed.  CHARMI_IRHASH_PUBLISH=FILE (on a full run of
+# the trunk) computes the keys too and, at the end, writes them with this
 # run's cross and static results to FILE.
 irhash_master=""
 irhash_keys=""
@@ -659,7 +658,7 @@ elif [ -n "$quick" ]; then
     # Phase 8a (D-479): only whether the pinned LLVM is there (a skip passes).
     maybe_start llvm "llvm --check" sh tools/ci_llvm.sh --quick
     if [ -n "$smoke" ]; then
-        # The checks gates failed on most: stale generated files (D-1480).
+        # The checks CI runs failed on most: stale generated files (D-1480).
         maybe_start fmt "fmt --check" fmt_check
         maybe_start charmc "charmc goldens" sh -c 'uv run python tests/charmc/golden.py && uv run python tests/charmc/tooling.py'
         if command -v bun >/dev/null 2>&1; then
@@ -681,7 +680,7 @@ else
     # the -O0 builds of the single-file run programs trap-audit their IR
     # (--trap-audit, tests/trap_audit_hook.py), which tests/unit/test_trap_audit.py's
     # test_every_program then leaves out (CHARMI_TRAP_AUDIT=corpus).
-    # `--no-variants` (master-ci's fast tier): the default build only; the full tier covers the variants.
+    # `--no-variants`: the default build only; the full tier covers the variants.
     variants="-O2;-Os;-g;-O2 -g;-Os -g"
     [ -z "$no_variants" ] || variants=""
     maybe_start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_STATIC=skip \
@@ -691,7 +690,7 @@ else
     # Phase 7c (decisions D-440, D-2485), back with charmc's build cache (phase 12a): every run, reject and test case
     # judged twice, the second build from the build cache (spec 8.7), at -O0 (plus one run case with -g).  Under
     # --affected, when no cache/driver/harness file changed, --cache-smoke exercises ~32 representative cases + remote
-    # leg; master-ci always runs full --cache-twice.
+    # leg; an unaffected run always runs full --cache-twice.
     cache_flag=--cache-twice
     if [ -n "$cache_smoke" ]; then
         cache_flag=--cache-smoke
@@ -699,9 +698,9 @@ else
             [ "$(python3 -I tools/affected.py --cache-mode --base "$affected_base" 2>/dev/null)" = "smoke" ]; then
         cache_flag=--cache-smoke
     fi
-    # --cache-rotate (master-ci's default; CHARMI_CACHE_FULL=1 overrides): one case in 4, picked by
-    # the HEAD tree hash, plus the cases the HEAD commit (its first parent's diff) touched; the rest rotate in
-    # on later commits.  Costs a quarter of the full run, which dominated master-ci's wall time.
+    # --cache-rotate (CHARMI_CACHE_FULL=1 overrides): one case in 4, picked by the HEAD tree hash, plus the
+    # cases the HEAD commit (its first parent's diff) touched; the rest rotate in on later commits.  Costs a
+    # quarter of the full run, which dominated a full run's wall time.
     cache_args=$sample_args
     if [ "$cache_flag" = --cache-twice ] && [ -n "$cache_rotate" ] && [ "${CHARMI_CACHE_FULL:-}" != "1" ]; then
         cache_args="$cache_args --sample-seed=$(git rev-parse 'HEAD^{tree}') --cache-sample-every=4"
@@ -776,7 +775,7 @@ if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
 fi
 
 if [ -n "${CHARMI_IRHASH_PUBLISH:-}" ] && [ -n "$irhash_keys" ]; then
-    # tools/master_ci.sh: this run's keys and results for later --affected runs
+    # CHARMI_IRHASH_PUBLISH: this run's keys and results for later --affected runs
     wait
     if [ -s "$irhash_keys" ] && [ -s "$logs/cross.rc" ]; then
         python3 -I tools/irhash.py publish --keys "$irhash_keys" --cross-record "$logs/cross.record" \

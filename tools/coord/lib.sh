@@ -16,26 +16,15 @@ charmi_scope() {
     if [ "${1:-}" != nested ] && [ "$_charmi_mem" = 8G ] && grep -q '/charmi\.slice/' "${CHARMI_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null; then
         return 0
     fi
-    # CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT: lane work defaults to 100 (tools/xcli/scope.py LANE_WEIGHT); the train's
-    # runner asks for 10000, so lane builds do not slow the one gate everyone waits on.
+    # CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT: work defaults to 100 (tools/xcli/scope.py LANE_WEIGHT); a job that must
+    # not be slowed by other builds asks for more (up to 10000).
     # OOMPolicy=continue: a process over the cap is killed alone (its test fails with 137); by default systemd then
-    # stops the whole scope, and a gate ended as "VERIFY full=143" with no failing test (2026-11-15).
+    # stops the whole scope, and a CI run ended with exit 143 and no failing test (2026-11-15).
     _charmi_props="-p MemoryMax=$_charmi_mem -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=${CHARMI_CPU_WEIGHT:-100} -p IOWeight=${CHARMI_IO_WEIGHT:-100}"
     # shellcheck disable=SC2086
     if systemd-run --user --scope -q --slice=charmi.slice $_charmi_props -- true >/dev/null 2>&1; then
         SCOPE="systemd-run --user --scope -q --slice=charmi.slice $_charmi_props --"
     else
         echo "warning: systemd-run cannot start a user scope (no user bus?); running WITHOUT the $_charmi_mem memory cap" >&2
-    fi
-}
-
-# ci_paths BASE HEAD: the paths changed between BASE and HEAD that some CI stage can read, by tools/affected.py's
-# mapping (docs/spec/index.md is read by tests, docs/notes.md is not).  Run in the worktree.  When affected.py is missing
-# or too old to know --ci-paths, every changed path counts: never skip CI by mistake.
-ci_paths() {
-    if [ -f tools/affected.py ] && _ci=$(python3 -I tools/affected.py --ci-paths --base "$1" --head "$2" 2>/dev/null); then
-        [ -z "$_ci" ] || printf '%s\n' "$_ci"
-    else
-        git diff --name-only "$1" "$2"
     fi
 }

@@ -1,4 +1,4 @@
-"""./x wait (tools/xcli/wait.py): wake on a matching line, a non-empty file, a process exit or a master-ci verdict;
+"""./x wait (tools/xcli/wait.py): wake on a matching line, a non-empty file or a process exit;
 read only what was appended; a timeout is exit 124 and never a result.  (The clock and the watcher are passed in;
 the one test with the real inotify watcher synchronizes on an event and counts wake-ups.)"""
 
@@ -101,7 +101,7 @@ class WaitTest(unittest.TestCase):
         self.assertFalse(cond.met())
         other = os.path.join(self.dir, "new")
         self.append("deadbeef RED game_server_load\n", other)
-        os.replace(other, self.log)  # the way master-ci writes its verdict
+        os.replace(other, self.log)  # the way a verdict file is written atomically
         self.assertTrue(cond.met())
         self.assertIn(":1: deadbeef RED", cond.found)
 
@@ -138,20 +138,6 @@ class WaitTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = wait.main("wait", list(argv))
         return code, out.getvalue()
-
-    def test_master_ci_verdict_sets_the_exit_status(self):
-        verdict = os.path.join(self.dir, "latest")
-        with mock.patch.object(wait, "MASTER_CI", verdict):
-            self.append("64d46d1ba0c1 GREEN corpus unit\n", verdict)
-            self.assertEqual(self.run_cmd("--master-ci", "64d46d1b", "-t", "5")[0], 0)
-            os.remove(verdict)
-            self.append("64d46d1ba0c1 RED game_server_load culprit 64d46d1ba0c1\n", verdict)
-            code, out = self.run_cmd("--master-ci", "64d46d1b", "-t", "5")
-            self.assertEqual(code, 1)
-            self.assertIn("RED game_server_load", out)
-            os.remove(verdict)
-            self.append("64d46d1ba0c1 INFRA bootstrap\n", verdict)
-            self.assertEqual(self.run_cmd("--master-ci", "64d46d1b", "-t", "5")[0], 2)  # out of time: not RED
 
     def test_a_timeout_says_it_is_not_a_result(self):
         self.append("f6bcd24b GREEN\n")

@@ -17,7 +17,6 @@ from xcli import coord  # noqa: E402
 from xcli import registry  # noqa: E402
 
 NEEDS_SLICE = {"check", "dev", "fmt", "test", "preflight", "regen", "run", "seed-step", "bootstrap", "sig", "hover", "def", "py", "tla"}
-NOT_IN_SLICE = {"gate", "land", "queue"}  # they open two 8G scopes themselves
 
 
 def x(*args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
@@ -68,7 +67,6 @@ class RegistryTests(unittest.TestCase):
     def test_the_slice_is_entered_by_the_compile_and_test_subcommands_only(self):
         entering = {c.name for c in xmain.COMMANDS if c.needs_slice}
         self.assertEqual(entering, NEEDS_SLICE)
-        self.assertFalse(entering & NOT_IN_SLICE)
 
     def test_the_wrapper_is_a_few_lines_of_sh(self):
         with open(os.path.join(ROOT, "x"), encoding="utf-8") as f:

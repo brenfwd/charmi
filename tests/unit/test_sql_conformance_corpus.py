@@ -1,7 +1,7 @@
 """The SQL conformance corpus (tests/sql/*/*.test, tools/sql_conformance.py) against tests/sql/expected.tsv.
 
-It builds one program per corpus file (about two minutes), so the quick tier (`./ci.sh --quick`, the optimistic
-lanes) runs it only for a lane that changes std/db, the corpus or the runner; the full tier (gates, master-ci) always.
+It builds one program per corpus file (about two minutes), so the quick tier (`./ci.sh --quick`) runs it only for a
+change to std/db, the corpus or the runner; the full tier always.
 A regression fails; a better result is listed, and `run --update` records it."""
 
 from __future__ import annotations

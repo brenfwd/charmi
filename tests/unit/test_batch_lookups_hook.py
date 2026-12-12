@@ -73,7 +73,7 @@ class BatchLookupsTest(unittest.TestCase):
         self.assertIn("3 lookups in a row", notes[2])
         self.assertIn("ONE call", notes[2])
         self.assertIn("8 lookups in a row", notes[7])
-        self.assertIn("charmi-delegate", notes[7])
+        self.assertIn("search agent", notes[7])
         with open(hook.LOG, encoding="utf-8") as f:
             self.assertEqual(f.read().count(" NUDGE "), 2)
 

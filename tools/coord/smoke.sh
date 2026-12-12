@@ -1,6 +1,6 @@
 #!/bin/sh
-# tools/coord/smoke.sh [CHECK...] -- the cheap checks of what only master-ci ran before (2026-11-27: one P0202 and one
-# F0204 broke seven of its stages, each visible in seconds):
+# tools/coord/smoke.sh [CHECK...] -- cheap checks of what only the full tier catches otherwise (2026-11-27: one P0202 and
+# one F0204 broke seven of its stages, each visible in seconds):
 #
 #   std-link  `charmc test std` builds one binary of all std's tests (P0202: test_main or a fiber stack over 8 MiB)
 #   wasm      examples/01_hello.charmi and docs/by-example/46-webassembly.charmi build for wasm32-wasi (F0204: a std
@@ -8,7 +8,7 @@
 #   static    examples/01_hello.charmi links statically against LLVM-libc and runs
 #
 # Each prints `SMOKE <check> PASS|FAIL|SKIP <s> s`; a failure also prints `FAIL     smoke/<check>` and the compiler's
-# first error lines (the queue attributes a red by those names).  Exit 1 when a check failed; a missing
+# first error lines.  Exit 1 when a check failed; a missing
 # LLVM-libc cache or wasmtime skips what needs it.  CHARMC is the compiler (default build/dev/charmc); run under
 # `./x run --` (charmi.slice).
 CHARMC=${CHARMC:-build/dev/charmc}

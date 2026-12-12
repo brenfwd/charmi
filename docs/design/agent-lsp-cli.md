@@ -452,8 +452,8 @@ and the one-compiler-thread concurrency of "Daemon: a cache with disk as the tru
 - **One opt-in daemon per (user, charmc build id)**: `charmi daemon start|stop|status`, or auto-started by the
   first `charmi code` when `[daemon] enabled = true` in the user config (`~/.config/charmi/config.toml`).  It serves
   `charmi code` queries **and** `charmc build|test|check` RPC: when a daemon of the same build id is running, those
-  commands forward their argv to it; otherwise they run one-shot with the same output, byte for byte.  CI and the
-  landing queue stay one-shot unless they opt in (`--daemon`).  `--no-daemon` forces one-shot.
+  commands forward their argv to it; otherwise they run one-shot with the same output, byte for byte.  CI stays
+  one-shot unless they opt in (`--daemon`).  `--no-daemon` forces one-shot.
 - **Per-workspace state inside one process**, keyed by the workspace root's real path; immutable std (keyed by
   std real path + content fingerprint) is shared by every workspace.  A new compiler (another build id) never talks
   to an old daemon: the socket name contains the build id, and the old daemon exits when idle or when its binary

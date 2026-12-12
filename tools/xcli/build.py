@@ -20,7 +20,7 @@ COMPILER_PY = os.path.join(ROOT, "tests", "compiler.py")
 FMT_DEFAULT_PATHS = ["std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc"]
 UV_TESTS = ["uv", "run", "--group", "bindgen", "python"]
 UNITTEST_FLAGS = ("-v", "--verbose", "-f", "--failfast", "-b", "--buffer")
-GATE_TIMEOUT_SCALE = "3"
+TEST_TIMEOUT_SCALE = "3"  # CHARMI_TIMEOUT_SCALE for `./x test`: margins for a loaded host
 MODULE_FILE_PATTERNS = ("tests.*.py", "tests/*/*.py")
 
 
@@ -77,7 +77,7 @@ def find_fast_charmc() -> str:
 
 def rebuild_stale_dev(newer: str) -> None:
     """Rebuild build/dev/charmc (`./x dev`, ~90 s) before a test run: results from the old compiler look like
-    regressions or fixes that are not there (2026-11-15: a master-ci failure was \"reproduced\" with a dev charmc
+    regressions or fixes that are not there (2026-11-15: a trunk failure was \"reproduced\" with a dev charmc
     8 hours old).  Exits if the build fails.  To test an older compiler on purpose, set CHARMC."""
     print(f"x: build/dev/charmc is older than charmc/src (e.g. {newer}); rebuilding it first (./x dev)",
           file=sys.stderr)
@@ -496,7 +496,7 @@ def run_test_groups(plans: list[tuple[str, list[str]]], targets: dict[str, list[
 
 def cmd_test(argv: list[str]) -> int:
     os.chdir(ROOT)
-    os.environ.setdefault("CHARMI_TIMEOUT_SCALE", GATE_TIMEOUT_SCALE)  # the gate's timeout margins (tools/coord/gate.sh)
+    os.environ.setdefault("CHARMI_TIMEOUT_SCALE", TEST_TIMEOUT_SCALE)
     if not argv:
         return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
     try:

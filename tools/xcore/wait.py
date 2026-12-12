@@ -212,9 +212,8 @@ def wait_for(conditions: list, watcher, seconds: float, clock=time.monotonic, ne
 
 
 class Extension:
-    """A project's own kind of wait target (Charmi: `--master-ci [SHA]`), added to `wait` by its plugin:
-    `add_wait(sub, (MyExtension(),))`."""
-    usage = ""  # the usage fragment, e.g. "--master-ci [SHA]"
+    """A project's own kind of wait target, added to `wait` by its plugin: `add_wait(sub, (MyExtension(),))`."""
+    usage = ""  # the usage fragment, e.g. "--verdict [SHA]"
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:
         pass

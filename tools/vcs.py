@@ -11,9 +11,8 @@ command, used the jj way: a lane's workspace is described first (`worktree_add(i
 clean tree or a stash, merges are `jj new A B -m` (one two-parent merge per lane), and a conflict never aborts:
 the conflicted change is kept and `conflicts()` lists it for a resolve task.  `undo()` / `op_log()` recover.
 
-Scratch checkouts a tool owns outright and only reads master in (master-ci's, seed_step's) are git worktrees in
-both modes (`git_worktree_add`).  The queue runner's are colocated jj clones of their own (`runner_clone`): it
-builds batches with jj there and keeps git for resets and pushes (docs/tooling.md "Git or jj").
+Scratch checkouts a tool owns outright and only reads the trunk in are git worktrees in both modes
+(`git_worktree_add`).
 
 jj facts relied on: a colocated git HEAD is detached; bookmarks never advance by themselves (`commit` moves the
 workspace's bookmark); jj runs no git hooks, so `commit` and `merge` check the message themselves (no
@@ -178,8 +177,8 @@ def head(cwd: str = ".") -> str:
     if kind(cwd) == "git":
         return _run(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
     template = 'if(description, commit_id, parents.map(|c| c.commit_id()).join("\\n")) ++ "\\n"'
-    # not read-only: in a colocated checkout a plain git command (the runner's `git reset --hard`) may have moved HEAD,
-    # and jj sees that only when it imports, which --ignore-working-copy skips (2026-12-07: a stale head refused a gate)
+    # not read-only: in a colocated checkout a plain git command (a `git reset --hard`) may have moved HEAD, and jj
+    # sees that only when it imports, which --ignore-working-copy skips (2026-12-07: a stale head)
     return _jj(cwd, "log", "--no-graph", "-r", "@", "-T", template).stdout.split()[0]
 
 
@@ -680,26 +679,6 @@ def merge(base: str, other: str, message: str, cwd: str = ".", set_branch: str =
     if set_branch:
         git(cwd, "update-ref", f"refs/heads/{set_branch}", sha, check=True)
     return sha
-
-
-def runner_clone(path: str, ref: str, source: str) -> bool:
-    """A checkout of the queue runner's own: a colocated jj repo cloned from `source` (objects hard-linked, origin
-    the same remote), detached at `ref`.  Untracked files are never snapshotted (build output); no watchman."""
-    url = git(source, "remote", "get-url", "origin").stdout.strip()
-    steps = [["git", "clone", "-q", "--no-checkout", git_dir(source), path],
-             ["git", "-C", path, "remote", "set-url", "origin", url],
-             ["git", "-C", path, "fetch", "-q", "--prune", "origin"],
-             ["git", "-C", path, "checkout", "-q", "--detach", ref],
-             ["jj", "git", "init", "--colocate", "--quiet", path],
-             ["jj", "-R", path, "config", "set", "--repo", "snapshot.auto-track", "none()"]]
-    # no watchman: the runner is machine-driven and snapshots when it runs jj; a background snapshot could race its git
-    # commands or leave a stale index.lock
-    steps.append(["jj", "-R", path, "config", "set", "--repo", "fsmonitor.backend", "none"])
-    steps.append(["jj", "-R", path, "status", "--quiet"])
-    for argv in steps:
-        if _run(argv, cwd=source, check=False).returncode != 0:
-            return False
-    return True
 
 
 def resolve_task(base: str, other: str, message: str, cwd: str = ".", fetch: tuple[str, ...] = ()) -> str:

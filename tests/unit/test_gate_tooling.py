@@ -1,13 +1,12 @@
-"""Regression tests for the gate and tooling findings of fix wave 19 lane B (docs/checklists/fix19b-gate-tooling.md)
-docs-only detection, the perf retry, clean_wave safety, `./x test -k`, the systemd-run fallback and
-preflight's SKIP lines.  Temporary git repos only; no wall-clock assertions.
+"""Regression tests for the tooling findings of fix wave 19 lane B (docs/checklists/fix19b-gate-tooling.md):
+docs-only detection, ci.sh's unfinished-stage report, `./x test -k`, the systemd-run fallback, preflight's SKIP
+lines and `./x dev`.  Temporary git repos only; no wall-clock assertions.
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
-import json
 import os
 import re
 import shutil
@@ -23,7 +22,6 @@ for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord
         sys.path.insert(0, _p)
 
 import affected  # noqa: E402
-import clean_wave  # noqa: E402
 import preflight  # noqa: E402
 from xcli import common  # noqa: E402
 
@@ -74,61 +72,6 @@ class DocsOnlyTests(unittest.TestCase):
     def test_pure_documentation_is_docs_only(self) -> None:
         self.assertEqual(self.ci_paths("docs/notes.md", "CLAUDE.md", "README.md", "AGENTS.md", "docs/decisions.md"), [])
 
-    def test_lib_ci_paths_in_a_repo(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            repo = init_repo(os.path.join(d, "r"))
-            shutil.copytree(os.path.join(ROOT, "tools"), os.path.join(repo, "tools"),
-                            ignore=shutil.ignore_patterns("__pycache__", "coord"))
-            base = commit_file(repo, "docs/notes.md", "a\n")
-            only_notes = commit_file(repo, "docs/other.md", "b\n")
-            with_spec = commit_file(repo, "docs/spec/03-type-system.md", "c\n")
-            run = lambda a, b: sh(f'. "{LIB_SH}"; ci_paths {a} {b}', cwd=repo).stdout.split()  # noqa: E731
-            self.assertEqual(run(base, only_notes), [])
-            self.assertEqual(run(base, with_spec), ["docs/spec/03-type-system.md"])
-            shutil.rmtree(os.path.join(repo, "tools"))
-            # No affected.py: every changed path counts, so CI is never skipped by mistake.
-            self.assertEqual(run(base, only_notes), ["docs/other.md"])
-
-    def test_scripts_use_the_shared_mapping(self) -> None:
-        for name in ("gate.sh", "push.sh", "gatepush.sh"):
-            with open(os.path.join(COORD, name), encoding="utf-8") as f:
-                self.assertNotIn("^docs/", f.read(), name)
-
-
-class NoChangeGateTests(unittest.TestCase):
-    """A gate of a HEAD with no change from origin/<trunk> (the eviction bisect's probe of the trunk alone) answers
-    at once: it does not wait for the gate lock or master-ci, which held one such probe for 96 min (2026-11-25)."""
-
-    def test_no_change_does_not_wait_for_the_gate_lock(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        origin = os.path.join(tmp.name, "origin.git")
-        git(tmp.name, "init", "-q", "--bare", "-b", "master", origin)
-        repo = init_repo(os.path.join(tmp.name, "repo"))
-        commit_file(repo, "charmc/src/a.charmi", "fn a() {}\n")
-        git(repo, "remote", "add", "origin", origin)
-        git(repo, "push", "-q", "origin", "master")
-        home = os.path.join(tmp.name, "home")
-        waiting = os.path.join(home, ".cache", "charmi-tmp", "master-ci", "waiting")
-        os.makedirs(os.path.dirname(waiting))
-        open(waiting, "w").close()  # master-ci waits for the slots: every gate with work to do holds off
-        env = {"HOME": home, "LANE": "nochange", "CHARMI_SOURCE_ROOT": tmp.name}
-        out = sh(f"sh {os.path.join(COORD, 'gate.sh')} full", env=env, cwd=repo)  # its timeout stops a hung gate
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("VERIFY docs=0 bootstrap=0", out.stdout)
-
-
-class PerfRetryTests(unittest.TestCase):
-    def test_failed_perf_retry_fails_the_gate(self) -> None:
-        with open(os.path.join(COORD, "gate.sh"), encoding="utf-8") as f:
-            text = f.read()
-        branch = text[text.index("PERF RETRY 1 PASS"):text.index("PERF RETRY 1 FAIL")]
-        fail_to_end = text[text.index("PERF RETRY 1 FAIL"):text.index('tail -22 "$L/g-main.log"')]
-        self.assertEqual(branch.count("a=0"), 0, "a=0 is set only before the PASS echo")
-        self.assertNotIn("a=0", fail_to_end, "a failed retry must leave the gate verdict failed")
-        self.assertNotIn("PERF WARN", text)
-
-
 def shell_function(text: str, name: str) -> str:
     """The text of the top-level shell function NAME in TEXT, from `NAME() {` to its closing `}` line."""
     start = text.index(f"\n{name}() {{\n") + 1
@@ -136,12 +79,7 @@ def shell_function(text: str, name: str) -> str:
 
 
 class UnfinishedStageReportTests(unittest.TestCase):
-    """A gate that times out names its hung stages (queue train ffe52282e, 2026-11-23: full=124 and no trace)."""
-
-    def test_gate_signals_ci_sh_alone(self) -> None:
-        with open(os.path.join(COORD, "gate.sh"), encoding="utf-8") as f:
-            text = f.read()
-        self.assertIn('timeout --foreground -k 120 "$tmo" $main', text)
+    """A ci.sh run that times out names its hung stages (2026-11-23: full=124 and no trace)."""
 
     def test_stop_all_reports_running_stages_with_their_processes(self) -> None:
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
@@ -170,132 +108,8 @@ class UnfinishedStageReportTests(unittest.TestCase):
         self.assertRegex(out, r"(?m)^\s*\d+ S")  # the stage's process: its pid, its state, the rest of its ps row
 
 
-class CleanWaveSafetyTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        d = self.tmp.name
-        self.bare = os.path.join(d, "origin.git")
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "master", self.bare], check=True)
-        self.repo = init_repo(os.path.join(d, "charmi"))
-        git(self.repo, "remote", "add", "origin", self.bare)
-        commit_file(self.repo, "f.txt", "1\n")
-        git(self.repo, "push", "-q", "-u", "origin", "master")
-        self.logs = os.path.join(d, "logs")
-
-    def merged_lane(self, name: str) -> None:
-        """A remote branch `name` whose commit is on master."""
-        git(self.repo, "checkout", "-qb", name, "master")
-        commit_file(self.repo, f"{name}.txt", "x\n")
-        git(self.repo, "push", "-q", "origin", name)
-        git(self.repo, "checkout", "-q", "master")
-        git(self.repo, "merge", "-q", "--no-ff", name, "-m", f"merge {name}")
-        git(self.repo, "push", "-q", "origin", "master")
-
-    def clean(self, *lanes: str, grace_hours: float = 0, remove_worktrees: bool = False) -> dict:
-        return clean_wave.execute_cleanup(self.repo, wave_label="t", log_dir=self.logs, only_names=list(lanes) or None,
-                                          remove_worktrees=remove_worktrees, grace_hours=grace_hours)
-
-    def local_exists(self, name: str) -> bool:
-        return subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/heads/{name}"], cwd=self.repo,
-                              capture_output=True).returncode == 0
-
-    def test_local_branch_with_unpushed_commits_survives(self) -> None:
-        self.merged_lane("lane")
-        git(self.repo, "checkout", "-q", "lane")
-        commit_file(self.repo, "unpushed.txt", "precious\n")
-        git(self.repo, "checkout", "-q", "master")
-        res = self.clean("lane")
-        self.assertEqual([n for n, _, _ in res["deleted"]], ["lane"])
-        self.assertTrue(self.local_exists("lane"), "unpushed local commits were lost")
-        self.assertEqual(res["kept_local"], ["lane"])
-
-    def test_merged_local_branch_is_deleted(self) -> None:
-        self.merged_lane("lane")
-        self.clean("lane")
-        self.assertFalse(self.local_exists("lane"))
-
-    def test_worktree_with_untracked_files_is_not_removed(self) -> None:
-        self.merged_lane("lane")
-        wt = os.path.join(self.tmp.name, "charmi-lane")
-        git(self.repo, "worktree", "add", "-q", "--detach", wt, "master")
-        with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
-            f.write("untracked work\n")
-        res = self.clean("lane", remove_worktrees=True)
-        self.assertEqual(res["removed_worktrees"], [])
-        self.assertTrue(os.path.exists(os.path.join(wt, "new.txt")))
-        os.remove(os.path.join(wt, "new.txt"))
-        res = self.clean("lane", remove_worktrees=True)
-        self.assertEqual(res["removed_worktrees"], [wt])
-
-    def test_sweep_keeps_lanes_with_a_live_worktree(self) -> None:
-        self.merged_lane("busy")
-        self.merged_lane("done")
-        wt = os.path.join(self.tmp.name, "charmi-busy")
-        git(self.repo, "worktree", "add", "-q", "--detach", wt, "master")
-        res = self.clean()
-        self.assertEqual([n for n, _, _ in res["deleted"]], ["done"])
-        self.assertEqual([(n, why) for n, _, why in res["kept"]], [("busy", "live worktree")])
-        # Naming the lane explicitly is the coordinator's decision: then it is cleaned.
-        self.assertEqual([n for n, _, _ in self.clean("busy")["deleted"]], ["busy"])
-
-    def test_sweep_keeps_lanes_with_a_recent_wip_snapshot(self) -> None:
-        self.merged_lane("lane")
-        git(self.repo, "push", "-q", "origin", "lane:refs/heads/wip/lane")
-        snapshot_time = int(git(self.repo, "log", "-1", "--format=%ct", "origin/wip/lane"))
-        to_delete, kept = clean_wave.plan_cleanup(self.repo, now=snapshot_time + 60, grace_hours=1)
-        self.assertEqual(to_delete, [])
-        self.assertEqual({why for _, _, why in kept}, {"recent wip snapshot"})
-        to_delete, _ = clean_wave.plan_cleanup(self.repo, now=snapshot_time + 7200, grace_hours=1)
-        self.assertEqual([n for n, _, _ in to_delete], ["lane", "wip/lane"])
-
-
-class CleanWaveProtectedRefTests(CleanWaveSafetyTests):
-    """Never-selected refs (integ, seed-*, queued lanes, phase-b) and a remote that refuses a delete."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.queue = os.path.join(self.tmp.name, "queue")
-        for kind in ("pending", "train"):
-            os.makedirs(os.path.join(self.queue, kind))
-        patcher = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": self.queue})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def queue_lane(self, kind: str, lane: str) -> None:
-        with open(os.path.join(self.queue, kind, f"1-{lane}.json"), "w", encoding="utf-8") as f:
-            json.dump({"lane": lane}, f)
-
-    def test_protected_queued_and_phaseb_refs_are_never_selected(self) -> None:
-        for name in ("integ", "queue", "seed-3", "wip/main", "wip/queue", "q-pending", "q-train", "x-phaseb", "plain"):
-            self.merged_lane(name)
-        self.queue_lane("pending", "q-pending")
-        self.queue_lane("train", "q-train")
-        to_delete, kept = clean_wave.plan_cleanup(self.repo)
-        self.assertEqual([n for n, _, _ in to_delete], ["plain"])
-        self.assertEqual({n for n, _, _ in kept}, {"q-pending", "q-train", "x-phaseb"})
-
-    def test_refused_ref_is_reported_and_the_rest_deleted(self) -> None:
-        for name in ("a", "b", "c"):
-            self.merged_lane(name)
-        real_delete = clean_wave.vcs.push_delete
-
-        def remote_refusing_b(names: list[str], root: str, remote: str = "origin") -> subprocess.CompletedProcess[str]:
-            if "b" in names:  # a protected branch fails its whole push
-                return subprocess.CompletedProcess(names, 1, "", "error: protected branch b\n! [remote rejected] b")
-            return real_delete(names, root, remote)
-
-        with mock.patch.object(clean_wave.vcs, "push_delete", remote_refusing_b):
-            res = self.clean()
-        self.assertEqual([n for n, _ in res["failed"]], ["b"])
-        remote = git(self.repo, "ls-remote", "--heads", "origin")
-        self.assertIn("refs/heads/b", remote)
-        self.assertNotIn("refs/heads/a", remote)
-        self.assertNotIn("refs/heads/c", remote)
-
-
 class XTestArgsTests(unittest.TestCase):
-    """B4: `-k VALUE` pairs stay with the unittest modules; the gate's GATE_TESTS split the same way."""
+    """B4: `-k VALUE` pairs stay with the unittest modules; ci.sh's GATE_TESTS split the same way."""
 
     def route(self, *args: str) -> str:
         env = dict(os.environ, CHARMI_X_NO_SLICE="1", CHARMI_X_DRY_RUN="1")
@@ -330,7 +144,7 @@ class XTestArgsTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual((p.returncode, p.stderr), (1, "x test: FAILED: no test matched -k -k, -k no_corpus_xyzzy\n"))
 
-    def test_the_gate_runs_lane_tests_with_x_test(self) -> None:
+    def test_ci_sh_runs_lane_tests_with_x_test(self) -> None:
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
             body = f.read().split("lane_tests() {", 1)[1].split("\n}", 1)[0]
         self.assertIn("./x test $GATE_TESTS", body)
@@ -407,56 +221,13 @@ class ScopeHelperTests(unittest.TestCase):
 
     def test_every_script_uses_the_helper(self) -> None:
         for rel in (os.path.join("tools", "coord", n) for n in
-                    ("gate.sh", "devbuild.sh", "regen.sh", "publish_o2.sh")):
+                    ("devbuild.sh", "regen.sh")):
             with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
                 text = f.read()
             self.assertNotIn("--slice=charmi.slice", text, rel)
             self.assertIn("charmi_scope", text, rel)
 
 
-class ChecklistMergeTests(unittest.TestCase):
-    def test_two_lanes_ticking_neighbouring_items_merge_cleanly(self):
-        with tempfile.TemporaryDirectory() as top:
-            def git(*argv):
-                return subprocess.run(["git", "-C", top, "-c", "user.name=t", "-c", "user.email=t@example.com", *argv],
-                                      capture_output=True, text=True, check=False)
-            os.makedirs(os.path.join(top, "docs", "checklists"))
-            shutil.copy(os.path.join(ROOT, ".gitattributes"), top)
-            plan = os.path.join(top, "docs", "checklists", "plan.md")
-
-            def write(lines):
-                with open(plan, "w", encoding="utf-8") as f:
-                    f.write("".join(line + "\n" for line in lines))
-            items = ["- [ ] a", "- [ ] b", "- [ ] c"]
-            git("init", "-q", "-b", "main")
-            git("config", "merge.checklist.driver",
-                f"python3 -I {os.path.join(ROOT, 'tools', 'coord', 'checklist_merge.py')} %O %A %B")
-            write(items)
-            git("add", "-A")
-            git("commit", "-qm", "base")
-            git("checkout", "-qb", "one")
-            write(["- [x] a", *items[1:]])
-            git("commit", "-qam", "one")
-            git("checkout", "-q", "main")
-            write([items[0], "- [x] b", items[2]])
-            git("commit", "-qam", "two")
-            self.assertEqual(git("merge", "-q", "one").returncode, 0)
-            with open(plan, encoding="utf-8") as f:
-                self.assertEqual(f.read(), "- [x] a\n- [x] b\n- [ ] c\n")
-            git("checkout", "-qb", "four", "HEAD~2")  # base again: two lanes appending their own sections at the end
-            write([*items, "#### four", "- [ ] d"])
-            git("commit", "-qam", "four")
-            git("checkout", "-qb", "five", "HEAD~1")
-            write([*items, "#### five", "- [ ] e"])
-            git("commit", "-qam", "five")
-            self.assertEqual(git("merge", "-q", "four").returncode, 0)
-            with open(plan, encoding="utf-8") as f:
-                self.assertEqual(f.read(), "".join(line + "\n" for line in
-                                                   [*items, "#### five", "- [ ] e", "#### four", "- [ ] d"]))
-            git("checkout", "-qb", "three", "HEAD~2")  # base again: changing a line "one" changed still conflicts
-            write(["- [x] a (other note)", *items[1:]])
-            git("commit", "-qam", "three")
-            self.assertNotEqual(git("merge", "-q", "one").returncode, 0)
 class CachedCompilerTests(unittest.TestCase):
     """build/dev/charmc counts as this tree's compiler only while no charmc/src file is newer than it."""
 
@@ -608,15 +379,6 @@ class Stage1SeedTests(unittest.TestCase):
                 self.assertEqual(calls[0][:3], ["/x/stage1/charmc", "check", entry])
 
 
-class RebaseMarkerTests(unittest.TestCase):
-    def test_setext_underline_in_a_log_survives_conflict_resolution(self) -> None:
-        # Covered end to end by tests/unit/test_workflow_dx.py (rebase_auto); here the marker filter alone.
-        with open(os.path.join(COORD, "rebase_auto.sh"), encoding="utf-8") as f:
-            text = f.read()
-        self.assertNotIn('ln == "=======\\n"', text)
-        self.assertTrue(re.search(r"inside and ln\.rstrip", text))
-
-
 # A stand-in for the previous charmc: `build ... -o OUT` writes OUT.  The first run to start announces itself on
 # the `started` FIFO and blocks on `release` until the test lets it go; then it fails if its own executable was
 # removed or rewritten meanwhile (a real charmc dies with SIGSEGV when that happens).
@@ -659,7 +421,7 @@ class DevbuildConcurrencyTests(unittest.TestCase):
             f.write("0::/user.slice/charmi.slice/test.scope\n")  # already capped: charmi_scope adds no wrapper
         self.env = dict(os.environ, SYNC=self.sync, CHARMI_CGROUP_FILE=cgroup,
                         CHARMC_SLOT_DIR=os.path.join(self.tmp, "slots"),
-                        CHARMC_SLOTS="3", CHARMC_SLOT_RESERVE="0")  # master-ci exports RESERVE=2: one slot, a deadlock
+                        CHARMC_SLOTS="3")
 
     def fake_charmc(self, name: str, extra: str) -> str:
         path = os.path.join(self.tmp, name)
@@ -690,9 +452,9 @@ class DevbuildConcurrencyTests(unittest.TestCase):
 
 
 class DevbuildCompilerChoiceTests(DevbuildConcurrencyTests):
-    """build/dev/charmc compiles the next tree only when it was built from an ancestor of HEAD.  A queue worktree
-    reset to the next batch's merge kept the last batch's dev compiler, which had an evicted lane's language change
-    and the same trunk base, and rejected charmc/src with I0002 on `fmt.cli.main` (2026-12-06)."""
+    """build/dev/charmc compiles the next tree only when it was built from an ancestor of HEAD.  A worktree
+    reset to another merge kept the last merge's dev compiler, which had another branch's language change and the
+    same trunk base, and rejected charmc/src with I0002 on `fmt.cli.main` (2026-12-06)."""
 
     def tagged_charmc(self, path: str, tag: str) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)

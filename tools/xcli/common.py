@@ -52,7 +52,7 @@ def dev_stamp(compiler: str) -> dict[str, str]:
 
 
 def stale_source(compiler: str, top: str) -> str | None:
-    """Why `compiler` is not `top`'s: its stamp names other charmc/src contents (a queue worktree reset to another
+    """Why `compiler` is not `top`'s: its stamp names other charmc/src contents (a worktree reset to another
     tree keeps the old build, and checked-out files need not be newer than it), or a charmc/src file is newer (an
     uncommitted edit); None when it is current."""
     key = dev_stamp(compiler).get("src", "")

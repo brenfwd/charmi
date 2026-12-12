@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""10-second fail-fast preflight check for `./x preflight`, `ci.sh`, and `tools/coord/gate.sh`.
+"""10-second fail-fast preflight check for `./x preflight` and `ci.sh`.
 
 Catches the four high-frequency invariant slips BEFORE spending 3–10 minutes on `-O2` compiler builds and 12-way CI:
   1. Tracked files under `scratch/` (`git add -f scratch/...` leaks).
   2. Formatting violations (`charmc fmt --check`) using an already-cached `charmc` binary (~6 s).
   3. Frozen Wasm seed compatibility (`$STAGE1 check charmc/src/main.charmi --stdlib std`) whenever `charmc/`
      or `std/` changed without refreshing `bootstrap/charmc.wasm.gz` and the current tree does not yet have a cached
-     `wasm-head` build (~35 s instead of failing mid-gate).
+     `wasm-head` build (~35 s instead of failing mid-CI).
 
   4. Unconverted `var x = ..; defer x.deinit()` pairs in changed charmc/std files (`--fix` rewrites them).
 
@@ -103,7 +103,7 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
         return dev_cc, True
 
     home = os.path.expanduser("~")
-    # tiers, the first with a compiler wins: this tree's, the gate's latest master build, then any cached chain
+    # tiers, the first with a compiler wins: this tree's, the cached trunk build (charmc-O2/latest), then any cached chain
     # link (the newest of those can be a stale branch's, which cannot build the fmt plugin over this std)
     for tier in (
         [os.path.join(root, "build", "bin", "charmc"), os.path.join(root, "build", "wasm-bin", "*", "charmc")],
@@ -135,7 +135,7 @@ def find_stage1_compiler(root: str = ROOT) -> str:
     """The stage-1 charmc of THIS tree's seed (bootstrap/charmc.wasm.txt), or "" when it is not cached yet.
 
     The cache is keyed by the seed's sha256 and the host; `wasm_bootstrap.sh --print-stage1` computes the
-    key, so the compiler is the one the gate's `--stop-after head` build starts from.  Never "the newest cached
+    key, so the compiler is the one the `--stop-after head` build starts from.  Never "the newest cached
     one": that is a newer seed's compiler after a refresh, and accepts what this seed rejects."""
     script = os.path.join(root, "bootstrap", "wasm_bootstrap.sh")
     if not os.path.isfile(script):
@@ -190,7 +190,7 @@ DEFER_LET_TREES = ("charmc/src/", "std/")
 
 def unconverted_defer_let(changed: list[str], root: str = ROOT, fix: bool = False) -> list[str]:
     """Changed charmc/std files that still hold a `var x = ..; defer x.deinit()` pair (tests/unit/test_codemod_defer_let.py
-    fails on them in the gate); with `fix`, rewrites them in place and returns []."""
+    fails on them); with `fix`, rewrites them in place and returns []."""
     left = []
     for rel in changed:
         path = os.path.join(root, rel)
@@ -211,12 +211,12 @@ def unconverted_defer_let(changed: list[str], root: str = ROOT, fix: bool = Fals
 
 def without_skipped_lines(text: str) -> str:
     """fmt --check's output without its `skipped FILE` lines (one per `// fmt: ignore-file` test, ~150): they buried
-    the real failure at the top of the queue's RED summary and `./x why` (2026-11-15)."""
+    the real failure in a red run's summary (2026-11-15)."""
     return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("skipped "))
 
 
 class Lap:
-    """Per-check timing: `preflight: NAME N s` on stderr after each check that ran (the queue logs them as PREFLIGHT)."""
+    """Per-check timing: `preflight: NAME N s` on stderr after each check that ran."""
 
     def __init__(self, quiet: bool):
         self.quiet, self.last = quiet, time.monotonic()
@@ -302,7 +302,7 @@ def run_preflight(
             return 1
         lap.done("lint")
 
-    # 1b'. The generated vendored-recipe table matches deps.toml and the recipe files (a stale one fails master-ci).
+    # 1b'. The generated vendored-recipe table matches deps.toml and the recipe files (a stale one fails the full tier).
     if wanted("recipes"):
         stale = recipes_stale(root)
         lap.done("recipes")
@@ -314,7 +314,7 @@ def run_preflight(
     changed = changed_files(base, root)
     cc = ""
 
-    # 1c. `var x = ..; defer x.deinit()` pairs the defer_let codemod would convert (a gate unit test fails on them).
+    # 1c. `var x = ..; defer x.deinit()` pairs the defer_let codemod would convert (a unit test fails on them).
     unconverted = unconverted_defer_let(changed, root, fix=fix) if wanted("defer-let") else []
     if wanted("defer-let"):
         lap.done("defer-let")

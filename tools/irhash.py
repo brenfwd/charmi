@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The IR-hash oracle of `./ci.sh --affected`: which cross and static work can be skipped
-because the compiler emits the same program and depends on the same transitive std/user sources as master did when
-master's post-push run passed it.
+because the compiler emits the same program and depends on the same transitive std/user sources as a published run of
+the trunk did when it passed (`./ci.sh` with CHARMI_IRHASH_PUBLISH=FILE publishes one).
 
     tools/irhash.py keys --out FILE [-j N]              this tree's keys (JSON)
     tools/irhash.py publish --keys FILE --cross-record FILE --static-rc N --sha SHA --out FILE
-                                                        a master run's keys and results (tools/master_ci.sh)
+                                                        a full run's keys and results (CHARMI_IRHASH_PUBLISH)
     tools/irhash.py find BASE                           the newest published file for BASE or an ancestor
     tools/irhash.py static-verdict --master FILE --keys FILE
                                                         exit 0 (and why) when the static stage can be skipped

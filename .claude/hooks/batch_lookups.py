@@ -35,8 +35,7 @@ HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", re.DOTA
 QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 # A call that changes or runs something: it is work, not a lookup, and ends a run of lookups.
 ACTION = re.compile(
-    r"\./x\s+(?:sub|py|q|test|check|dev|try|fmt|preflight|regen|run|build|rebase|decision|gate|land|queue|seed-step|"
-    r"clean-wave)\b"
+    r"\./x\s+(?:sub|py|q|test|check|dev|try|fmt|preflight|regen|run|build|decision|seed-step)\b"
     r"|\bgit\s+(?:add|commit|push|merge|checkout|switch|rebase|stash|worktree|reset|restore|cherry-pick|tag|rm|mv)\b"
     r"|\b(?:python3?|uv|sed\s+(?:-E\s+)?-i|perl|rm|mkdir|cp|mv|touch|chmod|ln|tee|kill|curl|make|sh|bash)\b"
     r"|(?<![0-9&])>{1,2}\s*[^&\s]"
@@ -46,7 +45,7 @@ FIRST_NOTE = (
     "ONE call, e.g. `./x at a.charmi:120 b.charmi:88-140; ./x sym foo; ./x sig bar; ./x grep 'x|y' charmc/src/sema`.")
 SECOND_NOTE = (
     "{count} lookups in a row.  If you are still mapping this area, hand it to a smallest-tier search agent "
-    "(skill charmi-delegate) and ask for file:line conclusions; otherwise write down the one question you are "
+    "and ask for file:line conclusions; otherwise write down the one question you are "
     "answering and make the next call the last lookup before you edit.")
 
 

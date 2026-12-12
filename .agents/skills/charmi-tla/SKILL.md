@@ -1,12 +1,12 @@
 ---
 name: charmi-tla
-description: Find concurrency and protocol bugs in Charmi with TLA+ model checking (`./x tla check`): when a spec is worth writing, how to write and run one in specs/tla/, keeping the state space small, and mapping a counterexample trace back to code. Use when changing std.sync (channels, select, wait lists, pool, fibers), a lock-free or multi-step protocol, or a state machine in tools/coord (the queue runner), or when a race or "stuck" bug is reported there.
+description: Find concurrency and protocol bugs in Charmi with TLA+ model checking (`./x tla check`): when a spec is worth writing, how to write and run one in specs/tla/, keeping the state space small, and mapping a counterexample trace back to code. Use when changing std.sync (channels, select, wait lists, pool, fibers), a lock-free or multi-step protocol, or a state machine in tools/coord (the dev build), or when a race or "stuck" bug is reported there.
 ---
 
 # TLA+ for Charmi
 
 **When:** code where several threads, fibers or processes share state and the bug would be an interleaving
-(lost wake-up, double receive, a lane stuck or wrongly blamed): std/sync, the scheduler, tools/coord's queue.  Not
+(lost wake-up, double receive, a build stuck or overwritten): std/sync, the scheduler, tools/coord's dev build.  Not
 for sequential logic; a unit test is cheaper there.  Specs live in `specs/tla/<area>/` (`Spec.tla`, a
 `MCSpec.tla` of small constants, `MCSpec_<model>.cfg` each), with a README table mapping spec names to code.
 

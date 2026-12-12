@@ -92,19 +92,12 @@ language of this repository:
 
 ## Install
 
-There is no Marketplace release yet: install a prebuilt `.vsix`. On every
-green `master` run, `tools/master_ci.sh` publishes one (with the bundled
-WebAssembly language server included, so it works on a machine with no
-`charmi` installed) to `~/.cache/charmi-tmp/master-ci/charmi-latest.vsix`
-(and per-commit `<sha>.vsix`):
-
-```sh
-code --install-extension ~/.cache/charmi-tmp/master-ci/charmi-latest.vsix
-```
-
-(or *Extensions: Install from VSIX...* in the command palette). Building a
-`.vsix` yourself needs this repository (Bun, uv, and the charmc this
-checkout builds).
+There is no Marketplace release yet: install a `.vsix` built from this
+repository (with the bundled WebAssembly language server included, so it works
+on a machine with no `charmi` installed; see "To build and install a `.vsix`"
+below), with `code --install-extension charmi-0.1.0.vsix` or *Extensions:
+Install from VSIX...* in the command palette. Building one needs this
+repository (Bun, uv, and the charmc this checkout builds).
 
 The server is chosen in this order:
 

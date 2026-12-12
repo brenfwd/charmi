@@ -23,10 +23,8 @@ for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord
         sys.path.insert(0, _p)
 
 import chain_hash  # noqa: E402
-import clean_wave  # noqa: E402
 import decisions  # noqa: E402
 import doctor  # noqa: E402
-import merge_queue as coord_queue  # noqa: E402
 import preflight  # noqa: E402
 import run_tests  # noqa: E402
 import wasm_seed  # noqa: E402
@@ -52,7 +50,7 @@ class XWrapperTests(unittest.TestCase):
         x_bin = os.path.join(ROOT, "x")
         p = subprocess.run([x_bin, "--help"], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
-        for subcmd in ("check", "dev", "fmt", "test", "preflight", "seed-step", "gate", "land", "queue", "clean-wave", "doctor", "grep", "changed"):
+        for subcmd in ("check", "dev", "fmt", "test", "preflight", "seed-step", "doctor", "grep", "changed"):
             self.assertIn(f"./x {subcmd}", p.stdout)
 
         env = dict(os.environ, CHARMI_X_NO_SLICE="1")
@@ -293,110 +291,6 @@ class DecisionsAndSeedManifestTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-qm", "c3-std"], cwd=repo, check=True)
             c3 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
             self.assertNotEqual(wasm_seed.restamp(c3, root=repo, manifest_path=manifest), 0)
-
-
-class RebaseAutoQueueAndCleanWaveTests(unittest.TestCase):
-    def test_rebase_auto_resolves_logs_and_goldens_keeping_setext_headings(self) -> None:
-        with tempfile.TemporaryDirectory() as repo:
-            _git_init(repo)
-            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n")
-            _write(os.path.join(repo, "editors", "vscode", "test", "grammar", "spec", "a.txt"), "cir a 111\n")
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
-
-            # Branch lane edits llm.md, decisions.md, and grammar/spec/a.txt
-            subprocess.run(["git", "checkout", "-qb", "lane"], cwd=repo, check=True)
-            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n## D-100 Lane\n")
-            _write(os.path.join(repo, "editors", "vscode", "test", "grammar", "spec", "a.txt"), "cir a 222\n")
-            _write(os.path.join(repo, "lane_only.txt"), "ok\n")
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "lane work"], cwd=repo, check=True)
-
-            # Master deletes docs/llm.md, appends to decisions.md, updates grammar/spec/a.txt
-            subprocess.run(["git", "checkout", "-q", "master"], cwd=repo, check=True)
-            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n## D-99 Master\n")
-            _write(os.path.join(repo, "editors", "vscode", "test", "grammar", "spec", "a.txt"), "cir a 333\n")
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "master move"], cwd=repo, check=True)
-
-            subprocess.run(["git", "checkout", "-q", "lane"], cwd=repo, check=True)
-            r = subprocess.run(
-                ["sh", os.path.join(ROOT, "tools", "coord", "rebase_auto.sh"), "--no-fetch", "master"],
-                cwd=repo, capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            with open(os.path.join(repo, "docs", "decisions.md"), encoding="utf-8") as f:
-                dec = f.read()
-            self.assertIn("Setext\n=======\n", dec)
-            self.assertNotIn("<<<<<<<", dec)
-            self.assertIn("## D-99 Master", dec)
-            self.assertIn("## D-100 Lane", dec)
-            with open(os.path.join(repo, "editors", "vscode", "test", "grammar", "spec", "a.txt"), encoding="utf-8") as f:
-                self.assertEqual(f.read(), "cir a 333\n")
-
-    def test_queue_micro_batch_isolates_culprit_and_merges_clean_lanes(self) -> None:
-        with tempfile.TemporaryDirectory() as repo:
-            _git_init(repo)
-            _write(os.path.join(repo, "ok.txt"), "base\n")
-            subprocess.run(["git", "add", "ok.txt"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
-
-            for name, bad in (("lane-a", False), ("lane-b", True), ("lane-c", False)):
-                subprocess.run(["git", "checkout", "-qb", name, "master"], cwd=repo, check=True)
-                _write(os.path.join(repo, f"{name}.txt"), "bad\n" if bad else "good\n")
-                subprocess.run(["git", "add", f"{name}.txt"], cwd=repo, check=True)
-                subprocess.run(["git", "commit", "-qm", name], cwd=repo, check=True)
-
-            subprocess.run(["git", "checkout", "-qb", "integ", "master"], cwd=repo, check=True)
-            gate_cmd = f"{sys.executable} -c \"import os, sys; sys.exit(1 if os.path.exists('lane-b.txt') else 0)\""
-            rc = coord_queue.main(["--root", repo, "--target", "master", "--gate-cmd", gate_cmd, "lane-a", "lane-b", "lane-c"])
-            self.assertEqual(rc, 0)
-            self.assertTrue(os.path.exists(os.path.join(repo, "lane-a.txt")))
-            self.assertFalse(os.path.exists(os.path.join(repo, "lane-b.txt")))
-            self.assertTrue(os.path.exists(os.path.join(repo, "lane-c.txt")))
-
-    def test_clean_wave_deletes_merged_and_keeps_unmerged(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            bare = os.path.join(d, "origin.git")
-            subprocess.run(["git", "init", "-q", "--bare", "-b", "master", bare], check=True)
-            repo = os.path.join(d, "charmi")
-            os.makedirs(repo)
-            _git_init(repo)
-            subprocess.run(["git", "remote", "add", "origin", bare], cwd=repo, check=True)
-            _write(os.path.join(repo, "f.txt"), "1\n")
-            subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
-            subprocess.run(["git", "push", "-q", "-u", "origin", "master"], cwd=repo, check=True)
-
-            # Merged branch (ancestor)
-            subprocess.run(["git", "checkout", "-qb", "merged-lane", "master"], cwd=repo, check=True)
-            _write(os.path.join(repo, "m.txt"), "merged\n")
-            subprocess.run(["git", "add", "m.txt"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "merged work"], cwd=repo, check=True)
-            subprocess.run(["git", "push", "-q", "origin", "merged-lane", "HEAD:refs/heads/wip/merged-lane"], cwd=repo, check=True)
-            subprocess.run(["git", "update-ref", "refs/wip/merged-lane-head", "HEAD"], cwd=repo, check=True)
-
-            subprocess.run(["git", "checkout", "-q", "master"], cwd=repo, check=True)
-            subprocess.run(["git", "merge", "-q", "--no-ff", "merged-lane", "-m", "Merge merged-lane"], cwd=repo, check=True)
-            subprocess.run(["git", "push", "-q", "origin", "master"], cwd=repo, check=True)
-
-            # Unmerged branch (must be kept!)
-            subprocess.run(["git", "checkout", "-qb", "active-lane", "master"], cwd=repo, check=True)
-            _write(os.path.join(repo, "unmerged.txt"), "wip\n")
-            subprocess.run(["git", "add", "unmerged.txt"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-qm", "active work"], cwd=repo, check=True)
-            subprocess.run(["git", "push", "-q", "origin", "active-lane"], cwd=repo, check=True)
-            subprocess.run(["git", "checkout", "-q", "master"], cwd=repo, check=True)
-
-            log_dir = os.path.join(d, "logs")
-            res = clean_wave.execute_cleanup(repo, target_ref="origin/master", wave_label="wtest", log_dir=log_dir, remove_worktrees=False, grace_hours=0)
-            deleted_names = [n for n, _, _ in res["deleted"]]
-            kept_names = [n for n, _, _ in res["kept"]]
-            self.assertEqual(deleted_names, ["merged-lane", "wip/merged-lane"])
-            self.assertEqual(kept_names, ["active-lane"])
-            self.assertTrue(os.path.isfile(res["record_path"]))
-            wip_ref = subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/wip/merged-lane-head"], cwd=repo, capture_output=True)
-            self.assertNotEqual(wip_ref.returncode, 0)
 
 
 class CacheSmokeTests(unittest.TestCase):

@@ -9,7 +9,7 @@ from __future__ import annotations
 from trunk import ORIGIN_TRUNK
 
 INNER = "Inner loop (auto-capped in charmi.slice on Linux):"
-COORD = "Bootstrap, landing & coordination:"
+COORD = "Bootstrap & project tools:"
 NAV = "Small-output navigation for agents (.agents/skills/charmi-nav):"
 HELP_COLUMN = 25
 
@@ -24,7 +24,7 @@ class Command:
         self.help = help  # the right column; a newline continues on the next line
         self.group = group
         self.module = module  # handler module: xcli.<module>, or a dotted path (xcore.nav), with main(name, argv)
-        self.needs_slice = needs_slice  # re-exec inside charmi.slice first (gate, land and queue open two scopes)
+        self.needs_slice = needs_slice  # re-exec inside charmi.slice first
         self.aliases = aliases
 
 
@@ -60,39 +60,15 @@ COMMANDS = (
     Command("seed-step", "seed-step [-m MSG]", "Refresh bootstrap/charmc.wasm.{gz,txt} + warm stage 1 on Phase A", COORD,
             "coord",
             needs_slice=True),
-    Command("rebase", "rebase [target_ref]", f"Rebase onto {ORIGIN_TRUNK} auto-resolving goldens/logs/manifests", COORD,
-            "coord"),
-    Command("gate", "gate [smoke|full|co]", "Run pre-merge gate (two 8G scopes: affected CI + bootstrap)", COORD, "coord"),
-    Command("land", "land [auto|smoke|full]", f"Gate and push to {ORIGIN_TRUNK} with optimistic rebase retry", COORD,
-            "coord"),
-    Command("queue", "queue add LANE [--tests T] [--priority] | list | stats | promote CAT | run | rm|remove LANE | evict LANE [--reason R] | edit LANE --tests T | restart | status",
-            "The landing queue: a done lane is added; a fast one (nothing charmc compiles) lands alone after preflight\n"
-            "and its tests, an optimistic one (diagnostics/lsp/fmt/tools/cli charmc code) also after the affected quick\n"
-            "tier, a gated one in a batch of up to 4 after the full gate; a red or conflict -> needs-author", COORD, "coord"),
-    Command("autopilot", "autopilot status|run|install|seed|phaseb|seed-now|enable|disable [--dry-run]",
-            "Install, seed and phase B with no coordinator (timer every 10 min; queues priority lanes, never pushes the\n"
-            "trunk): status, one pass, a manual seed trigger, the timer on/off", COORD, "coord"),
-    Command("known-good", "known-good [--set HASH] [--publish CHECKOUT [--charmc PATH] [--sha SHA]]",
-            "The known-good charmc + std at ~/.local/share/charmi/known-good/current (the autopilot refreshes it after each\n"
-            "install whose canary passed; last 3 kept, never cleaned): show it, pin another build, or publish a checkout's",
-            COORD, "coord"),
-    Command("canary", "canary [--app tuff|fridgie|all] [--compiler PATH] [--stdlib DIR] [--rebaseline]",
-            "Downstream canary: `charmc check` of Tuff's and fridgie's current tree with an -O2 charmc (default: the installed one);\n"
-            "exit 1 on errors the installed charmc does not report.  master-ci runs it on every trunk; before a checkers/sema/std\n"
-            "lane run it with your -O2 charmc: ./x canary --compiler build/wasm-bin/charmc --stdlib std", COORD,
-            "coord"),
-    Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
-            "coord"),
-    Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",
-            "Table of every worktree (branch, merged, dirty, pushed, locked, age); --prune removes merged clean ones\n"
-            "(+ `branch -d`) and stale agent-* ones, --unmerged-pushed also the pushed unmerged ones (branch kept)",
-            COORD, "coord"),
     Command("decision", "decision <new|assign>", "Manage conflict-free notes in docs/decisions/unassigned/", COORD,
             "coord"),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
             "coord"),
     Command("deps", "deps fetch [NAME] [--link DIR] | list | add NAME URL --license ID | bind NAME", "Fetch vendored dependencies (third_party/deps.toml): sha256-checked, cached by checksum", COORD,
             "coord"),
+    Command("tla", "tla check SPEC [--cfg CFG] [--workers N] [--apalache] | sany|pcal SPEC | install",
+            "Model-check a TLA+ spec (TLC or Apalache, 4 workers, 4G heap, in charmi.slice): one verdict per\n"
+            "model, the counterexample trace on a violation (skill charmi-tla)", COORD, "tla", needs_slice=True),
     Command("map", "map [DIR] [-k PAT]", "Files of DIR (default charmc/src): line counts and header summaries", NAV, "xcore.nav"),
     Command("outline", "outline FILE [A-B] [-k PAT] [--rev REF]",
             "Declarations (or Markdown headings) of a file with line ranges; A-B: only those in those lines", NAV,
@@ -114,7 +90,7 @@ COMMANDS = (
     Command("uses", "uses NAME [paths...]", "Every use of NAME, each with the declaration it is in", NAV, "xcore.nav"),
     Command("todo", "todo [CHECKLIST]",
             "Open items of a checklist (11c, phase12a, a path); no argument: all with open items", NAV, "docs"),
-    Command("st", "st", "One screen of lane state: branch, commits, dirty files, compiler, last gate", NAV, "run"),
+    Command("st", "st", "One screen of branch state: commits, dirty files, compiler, STATE.md", NAV, "run"),
     Command("try", "try [run|check|test] [FILE] [-- ARGS]", "Compile and run a small program (FILE or stdin), time-limited, output capped",
             NAV, "run"),
     Command("fmt-try", "fmt-try [--rewrite] [--rules FILE] PATHS...",
@@ -142,13 +118,9 @@ COMMANDS = (
     Command("q", "q [-t SECS] <cmd...>",
             "Run an ./x subcommand (or `-- command`) with output in build/q/*.log;\n"
             "print only exit status, failure lines and the tail", NAV, "xcore.q"),
-    Command("wait", "wait FILE... [-k REGEX] | --pid PID | --master-ci [SHA]",
-            "Wake when a file has a matching line, a process has exited, or master-ci has a verdict\n"
+    Command("wait", "wait FILE... [-k REGEX] | --pid PID",
+            "Wake when a file has a matching line or a process has exited\n"
             "(inotify, no polling; exit 124 on a timeout); run it in the background", NAV, "wait"),
-    Command("tla", "tla check SPEC [--cfg CFG] [--workers N] [--apalache] | sany|pcal SPEC | install",
-            "Model-check a TLA+ spec (TLC or Apalache, 4 workers, 4G heap, in charmi.slice): one verdict per\n"
-            "model, the counterexample trace on a violation (skill charmi-tla)", COORD, "tla", needs_slice=True),
-    Command("why", "why [LANE|LOGDIR]", "Why a gate failed: verdict, failed stages, distinct failure lines", NAV, "run"),
 )
 
 

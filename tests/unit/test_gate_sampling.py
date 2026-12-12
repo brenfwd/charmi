@@ -1,5 +1,5 @@
-"""The train's sampled gate (`./ci.sh --sample`, tests/run_tests.py --sample-seed): deterministic per seed, every
-variant still covered, a different seed picks different work, master-ci runs unsampled."""
+"""The sampled corpus run (`./ci.sh --sample`, tests/run_tests.py --sample-seed): deterministic per seed, every
+variant still covered, a different seed picks different work."""
 
 from __future__ import annotations
 
@@ -73,18 +73,9 @@ class SampleTests(unittest.TestCase):
         names = [c.name for c in run_tests.select_cache_smoke(cases, "s", touched)]
         self.assertIn(cases[-1].name, names)
 
-    def test_master_ci_rotates_the_cache_stage(self) -> None:
-        with open(os.path.join(ROOT, "tools/master_ci.sh"), encoding="utf-8") as f:
-            self.assertIn("./ci.sh --no-preflight --cache-rotate", f.read())  # the all-variants run stays; only --cache-twice rotates
-
-    def test_ci_sh_and_gate_wiring(self) -> None:
-        def read(p: str) -> str:
-            with open(os.path.join(ROOT, p), encoding="utf-8") as f:
-                return f.read()
-        ci, gate, master = read("ci.sh"), read("tools/coord/gate.sh"), read("tools/master_ci.sh")
-        self.assertIn("--sample-seed=$sample_seed", ci)
-        self.assertIn('main="./ci.sh$aff$npf$smp"', gate)
-        self.assertNotIn("--sample", master)  # master-ci keeps the full, unsampled tier
+    def test_ci_sh_wiring(self) -> None:
+        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+            self.assertIn("--sample-seed=$sample_seed", f.read())
 
 
 if __name__ == "__main__":

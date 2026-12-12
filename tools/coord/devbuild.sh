@@ -26,8 +26,8 @@ trap 'rm -rf "$run"' EXIT
 # (stale_source); the stamp key (the index) does not see an uncommitted edit.
 touch "$run/start"
 prev=${1:-}
-# The dev compiler is reused only when it was built from an ancestor of HEAD.  Any other one (a queue worktree reset
-# to another batch's merge keeps the last batch's build) may carry an evicted lane's language change and reject this
+# The dev compiler is reused only when it was built from an ancestor of HEAD.  Any other one (a worktree reset
+# to another merge keeps the last merge's build) may carry another branch's language change and reject this
 # tree's charmc/src: ergo-lang-1, binary-size-regress, ergo-overflow (2026-12-06, I0002 on `fmt.cli.main`), whose
 # stale compiler had the same trunk base, so a base comparison did not catch it.  The trunk's build comes first then.
 dev_head=$(sed -n 's/^head //p' "$W/build/dev/charmc.src" 2>/dev/null || true)

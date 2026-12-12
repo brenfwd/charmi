@@ -640,9 +640,9 @@ charmi for full speed and matching diagnostics", and the *Run test* / *Run bench
 is never replaced. Under WASI the server skips the client-process check (no
 `kill`; the host ends when the client closes stdin), declares `poll`'s `nfds_t`
 as `usize` (32 bits on wasm32), and under wasm32 frees a document's old analysis
-before building the new one (4 GiB in all). `tools/master_ci.sh` publishes a
-prebuilt `.vsix` on each green `master` run, and `ci.sh`'s `vscode` stage
-unpacks the seed with `--from-seed` so `wasm-server.test.ts` runs in gates. The
+before building the new one (4 GiB in all). `bun run package` in
+editors/vscode builds a `.vsix` with the bundled server, and `ci.sh`'s `vscode`
+stage unpacks the seed with `--from-seed` so `wasm-server.test.ts` runs in CI. The
 extension spawns the server process itself and does not wait for its handshake:
 a server that never answers `initialize` is killed after 2 seconds when the
 server is restarted, its settings change, or the window closes.

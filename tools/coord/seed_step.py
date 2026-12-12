@@ -15,10 +15,7 @@ Automates the bootstrap seed refresh workflow on top of a clean Phase A commit:
 from __future__ import annotations
 
 import argparse
-import datetime
-import json
 import os
-import shutil
 import subprocess
 import sys
 
@@ -33,8 +30,6 @@ SEED_GZ = os.path.join("bootstrap", "charmc.wasm.gz")  # wasm_seed.py's output; 
 SEED_MANIFEST = os.path.join("bootstrap", "charmc.wasm.txt")
 COMMITTED = ["bootstrap/charmc.wasm.txt", "third_party/deps.toml"]
 KEY_LEN = 12  # characters of the source tree hash that name a seed
-RETENTION_DAYS = 90  # an untagged seed release is deleted after this many days (docs/proposals/w23-sprint.md section 3)
-CANDIDATE_FILE = "candidate.json"  # in the runner's candidate directory, beside the seed and its manifest
 
 
 def seed_key(tree: str) -> str:
@@ -108,100 +103,6 @@ def build_seed(root: str) -> int:
     return 0
 
 
-def read_candidate(state_dir: str) -> dict:
-    """The candidate seed the last train left in `state_dir` ({} when none)."""
-    try:
-        with open(os.path.join(state_dir, CANDIDATE_FILE), encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
-        return {}
-
-
-def candidate(root: str, sha: str, state_dir: str, do_upload: bool) -> int:
-    """Builds the seed of commit `sha` (a green trunk commit) in a detached worktree and leaves it in `state_dir` with
-    its manifest and candidate.json.  The release asset is uploaded only with `do_upload`; the next train pins a
-    candidate only once it is uploaded.  A seed already built from the same sources is not built again."""
-    wt = os.path.join(state_dir, "build")
-    shutil.rmtree(wt, ignore_errors=True)
-    vcs.git(root, "worktree", "prune")
-    if not vcs.git_worktree_add(wt, sha, root):  # the step's own scratch worktree: git in either mode
-        return 1
-    try:
-        return _build_candidate(wt, sha, state_dir, do_upload)
-    finally:
-        vcs.git_worktree_remove(wt, root)
-
-
-def _build_candidate(wt: str, sha: str, state_dir: str, do_upload: bool) -> int:
-    tree = subprocess.run([sys.executable, "-I", os.path.join(wt, "tools", "wasm_seed.py"), "--tree-hash"],
-                          cwd=wt, capture_output=True, text=True).stdout.strip()
-    if not tree:
-        print("seed-step: cannot compute the source tree hash", file=sys.stderr)
-        return 1
-    key, have = seed_key(tree), read_candidate(state_dir)
-    if have.get("key") == key and (have.get("uploaded") or not do_upload):
-        print(f"seed-step: candidate {key} already built")
-        return 0
-    if build_seed(wt) != 0:
-        return 1
-    uploaded = do_upload and upload(wt, sha, key)
-    if do_upload and not uploaded:
-        print("seed-step: uploading the candidate seed failed", file=sys.stderr)
-    gz, manifest = os.path.join(wt, SEED_GZ), os.path.join(wt, SEED_MANIFEST)
-    shutil.copy(gz, os.path.join(state_dir, "charmc.wasm.gz"))
-    shutil.copy(manifest, os.path.join(state_dir, "charmc.wasm.txt"))
-    record = {"key": key, "commit": sha, "tree": tree, "sha256": deps.sha256_of(gz), "uploaded": uploaded}
-    with open(os.path.join(state_dir, CANDIDATE_FILE), "w", encoding="utf-8") as f:
-        json.dump(record, f)
-    if uploaded:
-        prune_releases(wt, pinned=release_tag(key))
-    return 0 if uploaded or not do_upload else 1
-
-
-def pinned_sha256(root: str) -> str:
-    return deps.manifest(os.path.join(root, "third_party", "deps.toml"))[SEED_DEP]["sha256"]
-
-
-def pin_candidate(root: str, state_dir: str) -> str:
-    """Commits the uploaded candidate seed as the pin (deps.toml and the manifest) on the checked-out branch;
-    its key, or "" when there is none, it is already the pin, or the candidate was never uploaded."""
-    cand = read_candidate(state_dir)
-    gz = os.path.join(state_dir, "charmc.wasm.gz")
-    if not cand.get("uploaded") or cand["sha256"] == pinned_sha256(root):
-        return ""
-    if not os.path.isfile(gz) or deps.sha256_of(gz) != cand["sha256"]:
-        return ""
-    shutil.copy(os.path.join(state_dir, "charmc.wasm.txt"), os.path.join(root, SEED_MANIFEST))
-    pin_seed(root, cand["key"], gz)
-    msg = f"bootstrap: pin candidate seed {cand['key']} (built by the train from {cand['commit'][:8]})"
-    vcs.commit(msg, COMMITTED, root)
-    return cand["key"]
-
-
-def expired_seeds(releases: list[dict], pinned: str, now: datetime.datetime, days: int = RETENTION_DAYS) -> list[str]:
-    """Tags of `seed-*` releases (`tagName`, `createdAt` as `gh release list --json` prints them) older than `days`.
-    The pinned one and every release not named by a seed key (a tagged release) are kept forever."""
-    old = []
-    for r in releases:
-        tag = r["tagName"]
-        created = datetime.datetime.fromisoformat(r["createdAt"].replace("Z", "+00:00"))
-        if tag.startswith("seed-") and tag != pinned and now - created > datetime.timedelta(days=days):
-            old.append(tag)
-    return old
-
-
-def prune_releases(root: str, pinned: str) -> None:
-    """Deletes the expired seed releases (and their branch) from GitHub.  Failures are not fatal."""
-    listing = subprocess.run(["gh", "release", "list", "--limit", "500", "--json", "tagName,createdAt"], cwd=root,
-                             capture_output=True, text=True)
-    if listing.returncode != 0:
-        return
-    now = datetime.datetime.now(datetime.timezone.utc)
-    for tag in expired_seeds(json.loads(listing.stdout or "[]"), pinned, now):
-        _run(["gh", "release", "delete", tag, "--yes", "--cleanup-tag"], cwd=root)
-        vcs.push_delete([tag], root)
-
-
 def _run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL)
 
@@ -213,10 +114,6 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--no-commit", action="store_true", help="leave the manifest and deps.toml uncommitted")
     ap.add_argument("--no-upload", action="store_true", help="do not upload the release asset (the commit's url is dead "
                     "until someone does)")
-    ap.add_argument("--candidate", metavar="SHA", default="",
-                    help="build the seed of this green trunk commit in a detached worktree (the train runner's step)")
-    ap.add_argument("--state-dir", default="", help="with --candidate: where the seed and candidate.json are left")
-    ap.add_argument("--upload", action="store_true", help="with --candidate: upload the release asset (off by default)")
     ap.add_argument("--skip-warm", action="store_true", help="skip warming wasm-stage1 after refreshing the seed")
     args = ap.parse_args(argv)
 
@@ -226,9 +123,6 @@ def main(argv: list[str]) -> int:
             root = vcs.root()
         except vcs.VcsError:
             root = DEFAULT_ROOT
-
-    if args.candidate:
-        return candidate(root, args.candidate, args.state_dir, args.upload)
 
     dirty = "\n".join(vcs.blocking_changes(root))  # jj: none, the seed commit takes only its own files
     if dirty:

@@ -926,10 +926,8 @@ lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
 
 - `tests/slots.py`: `flock` slots in `~/.cache/charmi-tmp/slots` (next to `charmc-slot`'s).  A job (`tests/jobserver.py`
   `acquire`/`token`, a test shard) holds one; `CHARMC_JOB_SLOTS=N` sets the total (default nproc, `0` = off).  Waiters queue
-  FIFO per class, so nobody starves; a killed job frees its slot.  A shard holds one slot for its children
+  FIFO, so nobody starves; a killed job frees its slot.  A shard holds one slot for its children
   (`CHARMC_JOB_SLOTS=0`).
-- The train's gate (`CHARMC_JOB_SLOTS=N,gate`, set by `tools/coord/gate.sh`) owns the first half of the
-  slots while it runs; lanes use them when no gate does.
 - `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
   `-j` and `CHARMI_TEST_JOBS` still win.
 
@@ -944,7 +942,7 @@ linearity, borrow or range errors inside test bodies; `charmc test --no-run` doe
 
 ## Model checking with TLA+
 
-Concurrency and protocol designs (std.sync channels and select, the landing queue's state machine) have TLA+ specs
+Concurrency and protocol designs (std.sync channels and select, the dev build's concurrency) have TLA+ specs
 in `specs/tla/<area>/`, each with a README mapping the spec to the code; skill `charmi-tla` says when to write one.
 
 - Install (user-local, no sudo): `./x tla install` runs `tools/tla/install.sh`, which fetches pinned, sha256-checked
@@ -969,26 +967,15 @@ is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
   workspace (no `.git` of its own) `HEAD` in an argument means the workspace's head commit.
 - **Mutations** in jj mode are jj commands, used the jj way: `worktree-add` makes a workspace (`<repo>-ws-<lane>`)
   whose change is described first; `commit` is `jj commit` plus `jj bookmark set`; `merge` is `jj new A B -m`, one
-  two-parent merge per lane (master-ci's bisect needs it), touching no working copy; `rebase`; `push` sets one
+  two-parent merge per lane (a first-parent bisect then names the lane), touching no working copy; `rebase`; `push` sets one
   bookmark and runs `jj git push --bookmark` (never `--all`); `fast-forward` needs no clean tree and no stash.
   `undo` and `op-log` recover.  jj runs no git hooks, so `commit` and `merge` check the message themselves (no
   `Claude-Session:` trailer).
 - **Conflicts** never abort in jj: a conflicted merge or rebase is kept and `vcs conflicts [REVSET]` lists it, to be
   resolved in place (`jj new <change>`, fix, `jj squash`).  git mode keeps git's behaviour: the merge or rebase is
   aborted and reported.
-- **The queue runner (jj since 2026-12-07):** its checkouts (charmi-queue, -fast, -precheck) are colocated jj
-  clones of their own (`vcs.runner_clone`: no shared op log with the agents' workspaces; untracked build output is
-  never snapshotted; fsmonitor is off: background snapshots would race the runner's git
-  commands).  A batch is one `jj new BATCH LANE` merge change per lane (`merge_queue.merge_lanes`), so master-ci's
-  first-parent bisect still names a lane; generated files are settled on the merge change (goldens, VS Code
-  snapshots and decision drafts take the batch's side and are regenerated, ratchet and style baselines go through
-  `merge_drivers`, `docs/decisions.md`/`docs/backlog.md` are a union).  A lane that still conflicts with the trunk
-  leaves the batch and is held with a **resolve task**: its conflicted merge is a change in the main jj repo
-  (`vcs.resolve_task`), named in the hold (`jj new CHANGE`, resolve, `jj squash`, `jj bookmark set LANE -r CHANGE`,
-  `jj git push -b LANE`).  A clash with another lane of the batch only defers it.  A master that moved is merged in
-  as one more merge change; master itself is pushed with `git push HEAD:master`, which a server refuses unless it is
-  a fast-forward (`jj git push` would force a moved bookmark).  master-ci, seed_step and publish_o2 keep git
-  worktrees for their read-only checkouts of master.
+- Scratch checkouts a tool owns outright (`./x seed-step`'s) are git worktrees in both modes
+  (`git_worktree_add`).
 
 Tests: `tests/unit/test_vcs.py` runs every operation in a temp git repo and a temp colocated jj repo.
 

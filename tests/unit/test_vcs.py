@@ -352,7 +352,7 @@ class Cases:
         self.assertFalse(vcs.fast_forward(vcs.commit("diverge", cwd=other), self.main))  # not a fast-forward
 
     def test_fast_forward_takes_a_detached_checkout_onto_the_branch(self) -> None:
-        # 2026-12-07: a detached main checkout made `./x queue restart` refuse; clean, it is taken onto the trunk
+        # 2026-12-07: a detached main checkout was refused; clean, it is taken onto the trunk
         other = os.path.join(self.tmp, "pusher")
         self.sh(self.tmp, "git", "clone", "-q", self.remote, other)
         write(other, "new.txt", "n\n")

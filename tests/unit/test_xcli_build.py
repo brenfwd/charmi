@@ -49,20 +49,6 @@ class StaleDevCompilerTests(unittest.TestCase):
             self.ensure(stale=os.path.join(ROOT, "charmc", "src", "main.charmi"), build_exit=1)
 
 
-class RunnerExitBlockTests(unittest.TestCase):
-    def test_a_script_exit_line_prints_the_failing_output_before_it(self):
-        rows = ["$ bun test/crosscheck.ts", "✓ a.charmi run successfully.", "a.charmi:7:15: invalid scope on \"µ\"",
-                "crosscheck: 2 with problems", 'error: script "test:crosscheck" exited with code 1']
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            covered = xrun.print_block_at(rows, 4, 100, "first failure")
-        text = out.getvalue()
-        self.assertIn("invalid scope on", text)
-        self.assertIn("line 104", text)
-        self.assertNotIn("run successfully", text)
-        self.assertEqual(covered, range(2, 5))
-
-
 class FmtRoutingTests(unittest.TestCase):
     def test_charmi_files_and_directories_pass_and_flags_split_off(self):
         self.assertEqual(build.fmt_arguments(["--check", "std", "charmc/src/main.charmi"]),
@@ -267,7 +253,7 @@ class MixedTargetsTests(unittest.TestCase):
 
     def test_dotted_unittest_names_route_to_unittest(self):
         mod = "tests.unit.test_xcli_build"
-        for argv in (["tests.unit.test_queue_runner", "tests.unit.test_affected"], [mod], [f"{mod}.MixedTargetsTests.test_x"],
+        for argv in (["tests.unit.test_vcs", "tests.unit.test_affected"], [mod], [f"{mod}.MixedTargetsTests.test_x"],
                      ["tests.charmc.test_x"], ["-k", mod]):
             self.assertEqual(list(build.split_test_targets(argv)), ["unittest"], argv)
         self.assertEqual(build.split_test_targets(["-k", mod]), {"unittest": [mod]})

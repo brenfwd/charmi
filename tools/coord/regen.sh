@@ -3,8 +3,8 @@
 # Regenerate generated files (the vendored-recipe table charmc/src/backend/staticlink/recipes.charmi, VS Code spec snapshots, and any unassigned decision files in
 # docs/decisions/unassigned/*.md) and commit them unless --no-commit.  Needs no charmc: charmc's dump goldens are a
 # curated set, updated by hand in the lane that changes them (tests/charmc/golden.py --update).
-# Decision numbers are the train's alone (`--train`, passed by the queue runner): in a lane the notes stay in
-# docs/decisions/unassigned/ (two lanes once took the same number).  A commit holds only regen's own outputs.
+# Unassigned decision notes are numbered here (tools/coord/decisions.py assign).  A commit holds only regen's own
+# outputs.
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
@@ -16,12 +16,10 @@ export PATH
 . "$S/trunk.sh"
 
 no_commit=""
-train=""
 for a in "$@"; do
     case "$a" in
         --no-commit) no_commit=1 ;;
-        --train) train=1 ;;
-        *) echo "regen: usage: regen.sh [--no-commit] [--train]" >&2; exit 2 ;;
+        *) echo "regen: usage: regen.sh [--no-commit]" >&2; exit 2 ;;
     esac
 done
 L=${L:-$HOME/.cache/charmi-tmp/regen}
@@ -29,18 +27,13 @@ mkdir -p "$L"
 
 charmi_scope
 
-outputs="editors/vscode/test/grammar/spec charmc/src/backend/staticlink/recipes.charmi"
-if [ -n "$train" ]; then
-    outputs="docs/decisions.md docs/decisions/unassigned $outputs"
-else
-    echo "regen: decision notes in docs/decisions/unassigned/ are numbered by the train, not here" >&2
-fi
+outputs="docs/decisions.md docs/decisions/unassigned editors/vscode/test/grammar/spec charmc/src/backend/staticlink/recipes.charmi"
 
-if [ -n "$train" ] && [ -d docs/decisions/unassigned ]; then
+if [ -d docs/decisions/unassigned ]; then
     python3 -I "$S/decisions.py" --root "$W" assign >/dev/null || exit 1
 fi
 
-# step_done NAME: one line with the step's seconds (the merge queue's batches spent 30 min here unexplained).
+# step_done NAME: one line with the step's seconds (30 min once went here unexplained).
 step_start=$(date +%s)
 step_done() {
     now=$(date +%s)
@@ -68,7 +61,7 @@ if [ "$(vcs kind)" = jj ]; then  # no index: commit exactly the outputs that exi
     for g in $outputs; do [ -e "$g" ] && present="$present $g"; done
     base_short=$(vcs short $ORIGIN_TRUNK 2>/dev/null || vcs short HEAD)
     # shellcheck disable=SC2086
-    if [ -z "$present" ] || ! vcs commit "generated test data (VS Code spec examples, decision numbers) regenerated on $base_short (gate)" $present 2>/dev/null; then
+    if [ -z "$present" ] || ! vcs commit "generated test data (VS Code spec examples, decision numbers) regenerated on $base_short" $present 2>/dev/null; then
         echo "regen: unchanged"
         exit 0
     fi
@@ -89,5 +82,5 @@ if [ -z "$staged" ] || git diff --cached --quiet -- $staged; then
 fi
 base_short=$(vcs git rev-parse --short $ORIGIN_TRUNK 2>/dev/null || vcs git rev-parse --short HEAD)
 # shellcheck disable=SC2086
-git commit -qm "generated test data (VS Code spec examples, decision numbers) regenerated on $base_short (gate)" -- $staged
+git commit -qm "generated test data (VS Code spec examples, decision numbers) regenerated on $base_short" -- $staged
 echo "regen: committed $(vcs git rev-parse --short HEAD)"

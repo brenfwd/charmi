@@ -191,10 +191,10 @@ Use `./x` for day-to-day compiler and stdlib development (automatically configur
 ./x test tests.unit.test_std     # run targeted unit or corpus tests (-k SUBSTR)
 ./x fmt --check                  # check canonical Charmi formatting
 ./x preflight                    # ~10s check: tracked scratch/*, fmt --check, $STAGE1 compatibility
-./x gate smoke                   # pre-merge smoke + self-hosting bootstrap gate
+./ci.sh --quick                  # quick tier before pushing a compiler change
 make check                       # quick tier, about a minute
 make test                        # full tier, about 14 min
 ```
 
-Read [CLAUDE.md](CLAUDE.md) for the gate, the test tiers and the lane workflow, and
+Read [CLAUDE.md](CLAUDE.md) for the test tiers and the branch workflow, and
 [docs/bootstrap.md](docs/bootstrap.md) for how self-hosting and seeds work.

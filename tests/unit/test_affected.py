@@ -35,8 +35,8 @@ class MapTests(unittest.TestCase):
         self.assertEqual(started, set(affected.CI_STAGES))
 
     def test_every_label_maps_to_one_stage(self) -> None:
-        # tools/master_ci.sh maps each failing row of ci.sh's table back to its stage (--stage-of) for the bisect's
-        # `./ci.sh --only=`: every label names exactly one known stage
+        # each row of ci.sh's table maps back to its stage (for `./ci.sh --only=`): every label names exactly one
+        # known stage
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
             text = f.read()
         pairs = affected.STAGE_LINE.findall(text)
@@ -45,10 +45,7 @@ class MapTests(unittest.TestCase):
         for name, label in pairs:
             self.assertIn(name, affected.CI_STAGES + affected.EXTRA_STAGES, label)
             self.assertEqual(seen.setdefault(label, name), name, f"the label {label!r} names two stages")
-        self.assertEqual(affected.stage_labels(text)["build cache (--cache-twice)"], "cache_twice")
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--stage-of",
-                            "game server load"], capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.stdout.strip(), "game_server_load")
+        self.assertEqual(seen["build cache (--cache-twice)"], "cache_twice")
 
     def test_unknown_paths_run_everything(self) -> None:
         self.assertEqual(self.stages("somewhere/new.txt"), list(affected.ALL))
@@ -59,13 +56,13 @@ class MapTests(unittest.TestCase):
                   "bootstrap/charmc.wasm.txt", "third_party/deps.toml", "tools/llvm_static_build.py",
                   "tools/vendored.py", "tools/wasm_seed.py"):
             self.assertEqual(self.stages(p), list(affected.ALL), p)
-        for p in ("tools/affected.py", "tools/ci_static.sh", "tools/master_ci.sh", "tests/run_tests.py",
+        for p in ("tools/affected.py", "tools/ci_static.sh", "tests/run_tests.py",
                   "tests/corpus_runner/cli.py", "tests/jobserver.py", "uv.lock", "x"):
             self.assertEqual(self.stages(p), list(affected.CI_STAGES), p)
 
     def test_bootstrap_only_when_the_compiler_changed(self) -> None:
-        # the train's gate (ci.sh --bootstrap --affected) skips the bootstrap for tooling, std, tests and docs
-        for p in ("tools/coord/gate.sh", "tools/lint.py", "std/fs.charmi", "tests/run/x.charmi", "docs/spec/03-type-system.md",
+        # ci.sh --bootstrap --affected skips the bootstrap for tooling, std, tests and docs
+        for p in ("tools/coord/regen.sh", "tools/lint.py", "std/fs.charmi", "tests/run/x.charmi", "docs/spec/03-type-system.md",
                   "tests/unit/test_x.py", "editors/vscode/package.json"):
             self.assertNotIn("bootstrap", self.stages(p), p)
         for p in ("charmc/src/sema/expr.charmi", "bootstrap/charmc.wasm.txt", "third_party/deps.toml"):
@@ -75,7 +72,7 @@ class MapTests(unittest.TestCase):
         for p in ("tools/xcli/__main__.py", "tools/xcli/nav.py", "tools/xcli/build.py"):
             self.assertEqual(self.stages(p), ["corpus"], p)
         self.assertEqual(self.stages("x"), list(affected.CI_STAGES))
-        self.assertEqual(self.stages("tools/coord/gate.sh"), list(affected.CI_STAGES))
+        self.assertEqual(self.stages("tools/coord/devbuild.sh"), list(affected.CI_STAGES))
         self.assertEqual(self.stages(".agents/skills/charmi-nav/SKILL.md"), [])
 
     def test_compiler_and_std_run_everything(self) -> None:
@@ -92,7 +89,7 @@ class MapTests(unittest.TestCase):
                 "CLAUDE.md",
                 "AGENTS.md",
                 "README.md",
-                ".agents/skills/charmi-coordinator/SKILL.md",
+                ".agents/skills/charmi-nav/SKILL.md",
             ),
             [],
         )
@@ -132,22 +129,7 @@ class MapTests(unittest.TestCase):
         self.assertNotIn("cross", self.stages("tests/unit/test_std.py"))
         self.assertIn("cross", self.stages("tests/unit/charmc_diag.py"))
 
-    def test_gate_choice(self) -> None:
-        self.assertEqual(affected.needs_full(["charmc/src/sema/expr.charmi", "std/fs.charmi", "tests/run/x.charmi",
-                                              "docs/a.md", "examples/minecraft/src/main.charmi"]), [])
-        for p in ("ci.sh", "tools/affected.py", "bootstrap/verify.sh", "bootstrap/charmc.wasm.txt", "tests/run_tests.py",
-                  "tests/corpus_runner/cli.py",
-                  "charmc/src/build/driver.charmi", "charmc/src/backend/llvm.charmi", "charmc/src/sema/ct/eval.charmi"):
-            self.assertEqual(affected.needs_full([p]), [p])
-        # developer tooling with its own unit tests does not force the full gate; the gate's own scripts do
-        self.assertEqual(affected.needs_full(["tools/xcli/nav.py", "tools/coord/queue_runner.py", "tools/lint.py",
-                                              "tools/coord/merge_queue.py"]), [])
-        self.assertEqual(affected.needs_full(["tools/coord/gate.sh", "tools/preflight.py"]),
-                         ["tools/coord/gate.sh", "tools/preflight.py"])
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--gate", "std/a.charmi",
-                            "charmc/src/backend/staticlink.charmi"], capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.stdout.strip(), "full")
-        self.assertIn("charmc/src/backend/staticlink.charmi", r.stderr)
+    def test_cache_mode(self) -> None:
         # --cache-mode selects smoke unless build-cache / driver / harness files changed
         r_smoke = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--cache-mode",
                                   "charmc/src/sema/expr.charmi", "std/fs.charmi"],

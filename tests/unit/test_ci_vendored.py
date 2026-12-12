@@ -1,4 +1,4 @@
-"""ci.sh and tools/master_ci.sh build the vendored libraries (tools/vendored.py) before any stage runs."""
+"""ci.sh builds the vendored libraries (tools/vendored.py) before any stage runs."""
 
 import os
 import unittest
@@ -18,10 +18,6 @@ class VendoredFirstTest(unittest.TestCase):
         at = text.index(VENDORED)
         self.assertLess(at, text.index("\nwant() {"))
         self.assertLess(at, text.index("sh bootstrap/verify.sh"))
-
-    def test_master_ci_runs_vendored_before_ci_sh(self):
-        text = read("tools/master_ci.sh")
-        self.assertLess(text.index(VENDORED), text.index(' bootstrap_run "'))
 
 
 if __name__ == "__main__":

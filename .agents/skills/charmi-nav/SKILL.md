@@ -26,7 +26,7 @@ reports a `scratch/STATE.md`, read that first.  Do not read a doc "for backgroun
 
 **Then one call per question.**  Name everything the checklist item needs, and ask for it together:
 `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration of 8+ lookups goes to a
-smallest-tier search agent that returns `file:line` conclusions (`charmi-delegate`).
+smallest-tier search agent that returns `file:line` conclusions.
 
 | You want | Run | Prints |
 |---|---|---|
@@ -43,7 +43,7 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
 | A doc section; its contents; its list items | `./x doc NAME "heading"`; `./x doc NAME [-k PAT]`; `./x doc NAME --items` (`--lead N`) | the section (capped); headings with ranges; one line per item |
 | Decisions | `./x d D-1953 2482`; `./x d D-1760..D-1769`; `./x d -k 'wasm seed'` (`--full`, `-n N`) | the entries (40 lines each; over 3 ids: title + 3 lines); matching titles |
 | What is left in a slice | `./x todo [CHECKLIST] [-k LANE]` | open items (no argument: every checklist's counts; `-k` matches items and headings) |
-| Where this lane stands | `./x st` | branch, commits, dirty files, compiler, last gate, master-ci |
+| Where this branch stands | `./x st` | branch, commits, dirty files, compiler, STATE.md |
 
 - `NAME` in `./x doc` is any `docs/**/NAME.md` or `.agents/**` file, or a path; with no file match it is searched as
   a heading (decisions.md excluded: `./x d -k`).
@@ -66,7 +66,7 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
 - `tests/run`, `tests/reject`, `tests/test`: the corpus (runs, is rejected, test blocks); `tests/unit`: Python
   unittest modules; `tests/charmc`: goldens and bootstrap builds; `tests/lsp`.
 - `docs/spec/` (the language), `docs/internals/` (the compiler), `docs/std/` (std; each a directory: `index.md` and a file per chapter, `./x doc spec "heading"` searches them all), `docs/decisions.md` (every `D-NNNN`),
-  `docs/checklists/` (one file per slice or wave), `docs/backlog.md`.
+  `docs/checklists/` (one file per slice), `docs/backlog.md`.
 - `./x`: `tools/xcli/` (Charmi's commands), registered by `.xcli/plugins/charmi_x.py` with `tools/xcore/` (the
-  pinned generic `x` core, user skill `x-plugins`); `tools/coord/`: gate, landing and seed scripts behind it;
+  pinned generic `x` core, user skill `x-plugins`); `tools/coord/`: build, regen and seed scripts behind it;
   `.claude/hooks/`.

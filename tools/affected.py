@@ -7,10 +7,9 @@ prints the affected stages, one line, space-separated (the names ./ci.sh gives t
 `bootstrap_full` are `./ci.sh --bootstrap`'s).  Without PATHs the paths are the change of the working tree
 against BASE (default: the merge-base of HEAD and origin/<trunk>), or `BASE..HEAD` when `--head` is given.
 `--explain` prints, per path, the rule it matched and its stages.
-`--gate` prints `full` (with the paths that need it on stderr) or `smoke`.
 `--ci-paths` prints the paths (one per line) that some CI stage can read, i.e. not pure documentation.
 `--corpus-tests` prints the corpus tests (`run/x.charmi`, `reject/pkg/`, ...) whose import closure reaches a changed
-std module, nearest first, capped (`--cap N`): the train's spot checks run them besides the lanes' own tests.
+std module, nearest first, capped (`--cap N`): the corpus tests worth running beside a std change's own tests.
 `--cache-mode` prints `full` when build-cache / driver files changed, else `smoke` (`--cache-smoke`).
 """
 
@@ -39,9 +38,9 @@ ALL = CI_STAGES + BOOTSTRAP_STAGES
 EVERY_CI = CI_STAGES
 UNKNOWN = ALL
 
-# The bootstrap runs (`./ci.sh --bootstrap --affected`, the train's gate) only for a change to these or to charmc/:
-# the compiler changed.  A std/ change does not run it (every other stage builds std's tests, and the gate builds
-# HEAD's charmc from the wasm seed anyway); tools/master_ci.sh runs the bootstrap on every master.
+# The bootstrap runs (`./ci.sh --bootstrap --affected`) only for a change to these or to charmc/: the compiler
+# changed.  A std/ change does not run it (every other stage builds std's tests, and they build HEAD's charmc from
+# the wasm seed anyway); a plain `./ci.sh --bootstrap` runs it whatever changed.
 BOOTSTRAP_INPUTS = (
     "ci.sh", "bootstrap/*", "third_party/*", "tests/charmc/wasm_build.py", "tools/wasm_seed.py",
     "tools/llvm_libc_wasm_build.py", "tools/wasi_shim/*", "tools/vendored.py", "tools/cache_entry.py", "tools/cbuild.py", "tools/cdep_build.py",
@@ -52,8 +51,7 @@ BOOTSTRAP_INPUTS = (
 
 RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # Developer tooling that no CI stage runs: only its own unit tests can see a change to it.
-    (("tools/coord/queue_runner.py", "tools/coord/merge_queue.py", "tools/lint.py"), ("corpus",),
-     "developer tooling (the merge queue, ./x lint): its unit tests"),
+    (("tools/lint.py",), ("corpus",), "developer tooling (./x lint): its unit tests"),
     # The ./x packages (Charmi's commands, the pinned xcli core, the .xcli plugin; x itself stays a machinery file
     # below): only their unit tests read them, and they run in `corpus`.
     (("tools/xcli/*", "tools/xcore/*", ".xcli/*"), ("corpus",),
@@ -111,15 +109,8 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("tests/unit/*",), ("corpus", "cross", "static", "performance"), "a unit test helper"),
 ]
 
-# Unified gate requirement (replaces unversioned gate_needed.sh).
-FULL_ONLY = (
-    "ci.sh", "x", "Makefile", "tools/**", "bootstrap/**", "pyproject.toml", "uv.lock",
-    "tests/run_tests.py", "tests/corpus_runner/**", "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
-    "tests/charmc/wasm_build.py",
-)
-
-# Pre-merge gates run `--cache-smoke` (~32 representative cases + debug + remote leg) unless one of these
-# build-cache / driver / harness paths changed; `tools/master_ci.sh` always runs full `--cache-twice`.
+# `--affected` runs `--cache-smoke` (~32 representative cases + debug + remote leg) unless one of these
+# build-cache / driver / harness paths changed; an unaffected run always runs full `--cache-twice`.
 CACHE_FULL_ONLY = (
     "ci.sh", "x", "tools/**", "bootstrap/**", "tests/run_tests.py",
     "tests/corpus_runner/**",
@@ -136,31 +127,14 @@ def _irhash():
     return irhash
 
 
-# Developer tooling under tools/ that no CI stage runs and that has its own unit tests: the smoke gate (which
-# runs those tests) is enough.  The gate itself (ci.sh, gate.sh, affected.py, the build and CI scripts) stays full.
-DEV_TOOLING = ("tools/xcli/**", "tools/xcore/**", ".xcli/**", "tools/coord/queue_runner.py", "tools/coord/merge_queue.py",
-               "tools/lint.py")
-
-
-def needs_full(paths: list[str]) -> list[str]:
-    """The paths that need the full gate (FULL_ONLY, irhash.TARGET_SENSITIVE), DEV_TOOLING excepted."""
-    irhash = _irhash()
-    globs = FULL_ONLY + tuple(irhash.TARGET_SENSITIVE)
-    return [p for p in paths if irhash.matches(p, globs) and not irhash.matches(p, DEV_TOOLING)]
-
-
 def needs_cache_full(paths: list[str]) -> list[str]:
-    """The paths that require full `--cache-twice` during pre-merge `--affected` gates."""
+    """The paths that require full `--cache-twice` during an `--affected` run."""
     irhash = _irhash()
     return [p for p in paths if irhash.matches(p, CACHE_FULL_ONLY)]
 
 
 EXTRA_STAGES = ("charmc_build", "charmc_unit", "lane_tests")
 STAGE_LINE = re.compile(r'^\s*(?:start|maybe_start) ([a-z_]+) "([^"]+)"', re.MULTILINE)
-
-
-def stage_labels(ci_text: str) -> dict[str, str]:
-    return {label: name for name, label in STAGE_LINE.findall(ci_text)}
 
 
 def match(path: str) -> tuple[tuple[str, ...], str]:
@@ -276,7 +250,7 @@ def corpus_tests_affected(paths: list[str], root: str = ROOT, cap: int = DEFAULT
         reach = [distance[m] for m in used if m in distance]
         if reach:
             ranked.append((min(reach), hashlib.sha1(name.encode()).hexdigest(), name))
-    if len(ranked) > cap:  # the uncapped count, for the queue's log line
+    if len(ranked) > cap:  # the uncapped count
         print(f"closure: {len(ranked)} corpus test(s), capped to {cap}", file=sys.stderr)
     return [name for _, _, name in sorted(ranked)[:cap]]
 
@@ -305,8 +279,6 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--base", default="", help=f"the revision to diff against (default: merge-base with {ORIGIN_TRUNK})")
     ap.add_argument("--head", default="", help="optional head revision to diff `base..head` instead of working tree")
     ap.add_argument("--explain", action="store_true", help="print each path's rule and stages")
-    ap.add_argument("--gate", action="store_true",
-                    help="print `full` (with the paths that need it on stderr) or `smoke`: the gate the change needs")
     ap.add_argument("--ci-paths", action="store_true",
                     help="print the changed paths that affect at least one stage (none: the change is documentation only)")
     ap.add_argument("--cache-mode", action="store_true",
@@ -314,14 +286,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--corpus-tests", action="store_true",
                     help="print the corpus tests whose import closure reaches a changed std module (one per line)")
     ap.add_argument("--cap", type=int, default=DEFAULT_CAP, help="most tests --corpus-tests prints (default %(default)s)")
-    ap.add_argument("--stage-of", metavar="LABEL", help="print the stage name of a ci.sh table label")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args(argv)
-    if a.stage_of is not None:
-        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
-            labels = stage_labels(f.read())
-        print(labels.get(a.stage_of.strip(), a.stage_of.strip().replace(" ", "_")))
-        return 0
     if a.paths:
         paths = a.paths
     else:
@@ -332,7 +298,7 @@ def main(argv: list[str]) -> int:
             print(f"affected.py: git failed ({e.stderr.strip()}): every stage", file=sys.stderr)
             if a.ci_paths:
                 return 1
-            print("full" if (a.gate or a.cache_mode) else " ".join(ALL))
+            print("full" if a.cache_mode else " ".join(ALL))
             return 0
     if a.corpus_tests:
         print("\n".join(corpus_tests_affected(paths, cap=a.cap)))
@@ -341,12 +307,6 @@ def main(argv: list[str]) -> int:
         for p in paths:
             if match(p)[0]:
                 print(p)
-        return 0
-    if a.gate:
-        full = needs_full(paths)
-        for p in full:
-            print(f"  {p}: needs the full gate", file=sys.stderr)
-        print("full" if full else "smoke")
         return 0
     if a.cache_mode:
         full = needs_cache_full(paths)

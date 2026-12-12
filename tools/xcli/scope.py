@@ -1,5 +1,5 @@
 """Entering the charmi.slice 8G cgroup scope (CLAUDE.md "Memory safety"), idempotently: the port of `charmi_scope` in
-tools/coord/lib.sh (which the gate scripts still source) and of `enter_slice_if_needed` of the old `x`."""
+tools/coord/lib.sh (which shell scripts still source) and of `enter_slice_if_needed` of the old `x`."""
 
 from __future__ import annotations
 
@@ -23,9 +23,8 @@ def memory_max() -> str:
     return want
 
 
-# Lane work gets a low CPU and IO weight: the integration train's runner and the scopes of its stages ask for 10000
-# (tools/coord/queue_runner.py GATE_CPU_WEIGHT, through CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT), so the one gate every
-# lane waits on is not starved by lanes' builds and tests (2026-11-21: load 16-21 on 16 cores).
+# Work gets a low CPU and IO weight by default; a job that must not be starved by other builds and tests on the same
+# host asks for more through CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT (up to 10000).
 LANE_WEIGHT = "100"
 
 

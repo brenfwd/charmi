@@ -25,15 +25,10 @@ class SlotsTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_budget_and_reserve(self) -> None:
+    def test_budget(self) -> None:
         self.assertEqual(slots.total(), 4)
-        self.assertEqual(slots.job_class(), "lane")
-        with mock.patch.dict(os.environ, {slots.ENV: "8,gate"}):
-            self.assertEqual((slots.total(), slots.job_class()), (8, slots.GATE))
-        self.assertEqual(slots.reserved(4), 2)
-        self.assertEqual(slots.candidates(4, "lane", gate_running=False), [0, 1, 2, 3])
-        self.assertEqual(slots.candidates(4, "lane", gate_running=True), [2, 3])
-        self.assertEqual(slots.candidates(4, slots.GATE, gate_running=True), [0, 1, 2, 3])
+        with mock.patch.dict(os.environ, {slots.ENV: "8"}):
+            self.assertEqual(slots.total(), 8)
 
     def test_budget_off_takes_nothing(self) -> None:
         with mock.patch.dict(os.environ, {slots.ENV: "0"}):
@@ -76,20 +71,6 @@ class SlotsTests(unittest.TestCase):
         self.assertNotEqual(out.stdout.strip(), "None")
         for _ in range(3):
             slots.release()
-
-    def test_lane_jobs_leave_the_reserve_to_a_running_gate(self) -> None:
-        gate_env = {slots.ENV: "4,gate"}
-        probe = PROBE_PREFIX + "slots.acquire(); import time; print('up', flush=True); time.sleep(30)"
-        gate = subprocess.Popen([sys.executable, "-c", probe, self.dir.name], cwd=ROOT, env={**os.environ, **gate_env},
-                                stdout=subprocess.PIPE, text=True)
-        self.addCleanup(gate.kill)
-        self.assertEqual(gate.stdout.readline().strip(), "up")
-        self.assertTrue(slots._gate_running())
-        taken = [slots._try_take(slots.candidates(4, "lane", True)) for _ in range(3)]
-        self.assertEqual(sum(fd is not None for fd in taken), 2)  # slots 2 and 3; 0 and 1 are the gate's
-        for fd in taken:
-            if fd is not None:
-                os.close(fd)
 
 
 if __name__ == "__main__":

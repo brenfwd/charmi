@@ -1,6 +1,6 @@
 """The `Claude-Session:` commit-trailer rule: no Charmi commit carries one (user rule, 2026-11-23).
 
-`./x queue add` and `./x preflight` refuse a lane that has one; both call `offending_commits(root, base)`; the w23 history rewrite strips the trailer
+`./x preflight` refuses a branch that has one (`offending_commits(root, base)`); the w23 history rewrite strips the trailer
 from old commits (`strip_trailer`).  Standard library only.
 """
 

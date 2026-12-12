@@ -195,7 +195,7 @@ git add bootstrap/charmc.wasm.txt third_party/deps.toml && git commit -m "wasm s
 ```
 
 Merge the branch `--no-ff` (never squash, never rebase the seed commit away from `A`).  Cut it only from a green
-commit (master-ci's `green` tag).
+commit (one the full tier, `./ci.sh`, passed).
 
 The manifest names the commit the seed was built from; it must stay in master's history (stage 0 takes that commit's
 source with `git archive`), so commit the seed on top of it, with no change under `charmc/` or `std/`.  tests/unit/test_wasm.py's SeedTests (`./ci.sh`'s `cross` stage) check the

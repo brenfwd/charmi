@@ -2,7 +2,7 @@
 """The wasm seed's stage-0 memory guard: the peak RSS of the bootstrap's stage 1 (the seed compiling HEAD's charmc,
 tests/charmc/wasm_build.py) must stay under `limits["wasm stage-0 peak RSS (MB)"]` in tools/ratchet.json.  wasm32 has
 4 GiB; the limit leaves headroom below it, so charmc/ and std/ growth is caught here, long before the seed cannot
-compile them.  Measuring needs the build, so master-ci's bootstrap stage runs it on the bootstrap log (the report
+compile them.  Measuring needs the build, so it runs on a bootstrap log (the report
 line `stage1: ok, wall N s, peak RSS M MB` that bootstrap/verify.sh prints); a build served from the cache is small.
 
     bootstrap_peak.py LOG [--root DIR]      exit 1 when the stage-1 peak is over the limit

@@ -43,24 +43,6 @@ class PeakTest(unittest.TestCase):
                 f.write(report(1))
             self.assertEqual(bp.main([log]), 0)
 
-    def test_master_ci_skips_peak_guard_when_checkout_predates_it(self):
-        import re
-        import subprocess
-        with open(os.path.join(ROOT, "tools", "master_ci.sh"), encoding="utf-8") as f:
-            body = re.search(r"^bootstrap_run\(\) \{.*?^\}", f.read(), re.M | re.S).group(0)
-        self.assertIn("tools/bootstrap_peak.py", body)
-        self.assertIn("2>&1", body)
-        with tempfile.TemporaryDirectory() as d:
-            out = os.path.join(d, "out")
-            os.makedirs(out)
-            script = (
-                f'O="{out}"; sha=deadbeef; MASTER_CI_T1_TIMEOUT=60; SCOPE=""\n'
-                'timed_part() { echo "bootstrap: PASS"; return 0; }\n'
-                + body + "\nbootstrap_run 1\n"
-            )
-            r = subprocess.run(["sh", "-c", script], cwd=d, capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 """charmc's readable dump goldens (cut to a curated set): the token, AST,
 module-graph and lowered-CIR dumps (for a rejected program, its diagnostics) of about 40 chosen corpus cases, as plain
 text under tests/charmc/goldens/dumps/MODE/CASE.txt.  A change in what charmc emits for them shows as a readable diff
-in review.  The lane that changes the output runs `--update` and commits the diff; the train does not regenerate them.
+in review.  The lane that changes the output runs `--update` and commits the diff; nothing regenerates them automatically.
 That every other corpus case still compiles and runs is the corpus' job (tests/run_tests.py).
 
 For non-`std/` cases, `modules` and `cir` dumps exclude `<std>` internal modules/functions/vtables/unused libc
