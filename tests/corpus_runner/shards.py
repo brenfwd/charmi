@@ -78,6 +78,22 @@ UNIT_WEIGHTS: dict[str, float] = {
     "test_phase5_1b.RuleTests": 0.2, "test_linearity": 0.1, "test_packages.PackageVisibilityTests": 0.1,
     "test_phase5h.AllocatorDepthTests": 0.1, "test_variants.CodegenUnchangedTests": 0.1,
 }
+# Re-measured 2026-12-12 (CHARMI_SHARD_TIMES, a whole --unit run, the host shared with other agents): the shards
+# the table above lacks or puts near the end.  test_cross.CorpusTests (0.3 above: zig was missing then) took 770 s
+# and, started last, was the stage's tail.  Slicing it 4 ways (SLICED_SHARDS) was tried: each slice took 450 s and
+# 1,150 CPU-s on the saturated host, more CPU in total, so it runs whole and early instead.
+UNIT_WEIGHTS.update({
+    "test_cross.CorpusTests": 770, "test_wasm.WasmCorpusTests": 427, "test_wasm.SeedTests": 168,
+    "test_wasm.SeedStackTests": 542,
+    "test_discarded_error_union": 341, "test_fuzz_front": 261, "test_by_example": 253,
+    "test_cross.CharmcTests": 212, "test_orm_example": 186, "test_codegen_split": 170,
+    "test_std_crypto_awslc": 119, "test_doc_programs": 108, "test_cross.StdTests": 103, "test_check_threads": 100,
+    "test_incremental.InvalidationTests": 99, "test_incremental.FuzzTests": 97, "test_service_lifecycle": 89,
+    "test_diagnostic_messages": 87, "test_testing": 85, "test_vendored_link": 78, "test_c_malloc": 74,
+    "test_incremental.InteractionTests": 69, "test_incremental.CheckCacheBuildTests": 63, "test_compiler_perf": 63,
+    "test_fmt_perf": 62, "test_std": 49, "test_static": 48, "test_protobuf_example": 46, "test_check_memory": 39,
+    "test_notes_example": 38,
+})
 UNKNOWN_WEIGHT = 1000.0
 
 # Long modules (of tests/unit or tests/lsp) run as one process per TestCase
@@ -86,7 +102,7 @@ UNKNOWN_WEIGHT = 1000.0
 SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants",
                  "test_cross", "test_phase5_1b", "test_phase5i", "test_simd", "test_satisfies", "test_features",
                  "test_macros", "test_math_hash", "test_packages", "test_std_fmt",
-                 "test_phase5h", "test_fiber", "test_incremental"}
+                 "test_phase5h", "test_fiber", "test_incremental", "test_wasm"}
 SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests", "SweepTests"}
 
 # Corpus-wide shards run as N shards each (``name#K/N``), shard K with
