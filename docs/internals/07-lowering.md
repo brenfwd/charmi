@@ -1,5 +1,9 @@
 ## Lowering (HIR -> CIR)
 
+Lowering is charmc/src/middle/lower.charmi (program and function entry, `lower_program`, `lower_for_checks`) and
+charmc/src/middle/lower/ (`places`, `calls`, `patterns`, `scopes`, `loops`, `vectors`, `error_sets`, ...); the CIR
+data model is charmc/src/middle/cir.charmi.  The notes below are the contracts the checkers and codegen rely on.
+
 * One `cir.Function` per `hir.HFunction`, same `symbol`.
 * Locals: params (`kind="param"`), user bindings (`"user"`), temps (`"temp"`).
   Diagnostic-only fields: `Local.note` (an extra L0001 note) and
@@ -22,8 +26,9 @@
   its `HBlock` declares the hidden `_` like any `let` in a block (the CIR
   local is a user local named `_` with `Local.topic`), and ends it at the
   `|>` (`end_span`), where L0001 / B0101 for the topic are reported.
-* Scope exit protocol: see `cir.py` module docstring (StorageLive/Dead,
-  Discard, Destructure). Early exits emit StorageDead for all locals of all
+* Scope exit protocol: each local is bracketed by `StorageLive` / `StorageDead`;
+  `Discard` and `Destructure` end a value or a destructured place (instruction list: charmc/src/middle/cir.charmi).
+  Early exits emit StorageDead for all locals of all
   scopes being exited, innermost first, with the exiting expression's span,
   *after* the return/break value has been evaluated into a temporary.
 * `HLet(HPatStruct)`: evaluate init into a place (a temp if not a place);
@@ -31,7 +36,7 @@
   nested struct pattern -> recurse; `HPatWild` -> nothing; then
   `Destructure(place)`.
 * `HExprStmt(e)`: lower `e`; if it produced a value operand, `Discard(op)`.
-* `HLet(HPatTuple)` lowers like a struct pattern (`lower_destructure`:
+* `HLet(HPatTuple)` lowers like a struct pattern (`lower_let`, `bind_pattern`:
   bind/recurse per element, then `Destructure`).
 * `HTupleLit`/`HArrayLit` -> `MakeAggregate` (operands evaluated
   like struct-literal fields), `HArrayRepeat` -> `RepeatArray`, `HIndex`
@@ -65,7 +70,7 @@
   comparisons selecting into a temporary (`select_by`).
   `let` patterns go through the same `bind_pattern` (no tests).
 * `lower_place(e, mut)` -- an element that
-  is not a static constant one (`_static_index`) is `element_place`: the
+  is not a static constant one (`static_index`) is `element_place`: the
   index first, then the slice (`ptr`) or a borrow of the array
   (`array_ref`: `&mut` when `mut`, or the element reference of an outer
   index itself), an `IndexRef` with a `cir.BoundsSite` (none when sema
@@ -109,8 +114,7 @@
   still emitted, for L0001).  It builds the `match` of only the body's own
   `HErrWiden`s (`widen_body`: those under the body, then those the built
   matches contain), not the program's (`widen_all`, which `lower_program`
-  keeps): one comptime body per `comptime` expression and comptime-only
-  function made that quadratic (examples/minecraft on std.wire: 3.7 GB).
+  keeps): building them for every comptime body would be quadratic in the number of comptime expressions.
 * `hir.HTypeValue` / `HTypeExpr` lower to
   an opaque `Const` of type `type` (comptime code, `check_only`, only);
   `hir.HOpaque` (pre-check functions only) to a `Call` of a fresh stub whose
@@ -241,9 +245,7 @@
   with no predecessors (dropped from `reachable_blocks`).
 * Evaluation order, temporaries and the remaining details (receiver
   detection, scoped holders for pending linear temporaries, `and`/`or`
-  merge span from `HBinary.op_span`).
-  `tests/unit/test_lower.py` has an invariant checker (`Verifier`) for the
-  protocol that every lowered function is run through.
+  merge span from `HBinary.op_span`) are in charmc/src/middle/lower/.
 
 ### FFI
 
