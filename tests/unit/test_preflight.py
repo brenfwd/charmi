@@ -24,7 +24,6 @@ class OnlyTest(unittest.TestCase):
         self.lint = self.patch("lint", mock.Mock(run_lint=mock.Mock(return_value=0)))
         self.patch("session_trailer", mock.Mock(offending_commits=mock.Mock(return_value=[])))
         self.patch("changed_files", mock.Mock(return_value=["std/x.charmi"]))
-        self.patch("unconverted_defer_let", mock.Mock(return_value=[]))
         self.recipes = self.patch("recipes_stale", mock.Mock(return_value=False))
 
     def patch(self, name, value):
@@ -68,7 +67,7 @@ class OnlyTest(unittest.TestCase):
         code, err = self.run_only()
         self.assertEqual(code, 0)
         self.fmt.assert_called_once()
-        for check in ("scratch", "trailer", "lint", "defer-let"):
+        for check in ("scratch", "trailer", "lint"):
             self.assertIn(f"preflight: {check} ", err)
 
     def test_a_session_trailer_fails(self):

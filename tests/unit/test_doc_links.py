@@ -12,8 +12,8 @@ LINK = re.compile(r"\]\(([^)\s]+)\)")
 MENTION = re.compile(r"(?<![\w.-])docs/(?:spec|internals|std)/[\w.-]+\.md(?:[ \t]+\\?\"([^\"\n]+?)\\?\")?")
 FENCE = re.compile(r"^\s*(```+|~~~+)")
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
-IGNORED = ("tests/unit/test_xcli_nav.py", "tests/unit/test_split_docs.py",
-           "tests/unit/test_doc_links.py", "tools/codemods/split_docs.py")
+IGNORED = ("tests/unit/test_xcli_nav.py",
+           "tests/unit/test_doc_links.py")
 
 
 def tracked() -> list[str]:
