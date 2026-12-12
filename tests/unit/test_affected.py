@@ -84,8 +84,7 @@ class MapTests(unittest.TestCase):
     def test_docs(self) -> None:
         self.assertEqual(
             self.stages(
-                "docs/decisions.md",
-                "docs/checklists/x.md",
+                "docs/notes.md",
                 "CLAUDE.md",
                 "AGENTS.md",
                 "README.md",

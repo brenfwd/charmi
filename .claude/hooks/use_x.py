@@ -2,18 +2,18 @@
 """Claude Code hook (Bash, PreToolUse and PostToolUse): raw shell where `./x` does the job.
 
 PreToolUse refuses the one raw command that cannot work: a hand-run `charmc test` on a charmc source file fails to
-link LLVM, and lanes concluded "cannot link" from it (2026-11-14); `./x q test charmc/src/X.charmi` links it.
+link LLVM (it looks like "cannot link"); `./x q test charmc/src/X.charmi` links it.
 
 PostToolUse gives advice, never a refusal, with the exact replacement where it can be built, for the habits the
 transcript reviews kept finding after the `./x` tools existed:
 
   sed -n 'A,Bp' FILE on a repository file     -> ./x at FILE:A-B
   grep -rn / grep -n / git grep -n on sources -> ./x grep (or ./x find NAME)
-  cat / head / tail of docs and checklists    -> ./x doc, ./x todo
+  cat / head / tail of docs                  -> ./x doc
   a hand-run compiler or systemd-run wrapper  -> ./x try, ./x check, ./x q test
 
 Each kind is mentioned at most once per QUIET_CALLS Bash calls of an agent (the key is the session and the
-directory the command starts in), so a lane is told once and not nagged.  Files outside the repository, ignored
+directory the command starts in), so a session is told once and not nagged.  Files outside the repository, ignored
 files, logs and pipes are left alone.
 
 $CHARMI_USE_X_HOOK = on (default) | off.  `# x-ok: <reason>` lets a refused command through (logged).
@@ -98,7 +98,7 @@ def advice(command: str, base: str) -> list[tuple[str, str]]:
     if doc and tracked(doc.group("file"), base):
         name = os.path.splitext(os.path.basename(doc.group("file")))[0]
         found.append(("cat doc", (f"Reading a doc whole: next time `./x doc {name} \"heading\"` (or `--items`; "
-                                 "a checklist: `./x todo FILE -k LANE`).")))
+                                 "`-k REGEX` for the headings that match).")))
     unquoted = QUOTED.sub("'q'", code)  # a `|` inside the pattern is not a pipe
     if not GREP_ON_PIPE.search(unquoted) or GREP.search(unquoted):
         for m in GREP.finditer(unquoted):

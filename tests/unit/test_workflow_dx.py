@@ -23,7 +23,6 @@ for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord
         sys.path.insert(0, _p)
 
 import chain_hash  # noqa: E402
-import decisions  # noqa: E402
 import doctor  # noqa: E402
 import preflight  # noqa: E402
 import run_tests  # noqa: E402
@@ -237,28 +236,7 @@ class GoldenStdFilterTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(stale))
 
 
-class DecisionsAndSeedManifestTests(unittest.TestCase):
-    def test_unassigned_decisions_auto_numbered(self) -> None:
-        with tempfile.TemporaryDirectory() as repo:
-            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\n## D-2499 Prior note\n\nText.\n")
-            p1 = decisions.create_note(repo, "alpha", "Alpha decision")
-            p2 = decisions.create_note(repo, "beta", "Beta decision")
-            with open(p1, "a", encoding="utf-8") as f:
-                f.write("Body of alpha referencing D-XXXX.\n")
-            with open(p2, "a", encoding="utf-8") as f:
-                f.write("Body of beta.\n")
-            assigned = decisions.assign_unassigned(repo, commit=False)
-            self.assertEqual(assigned, [
-                ("docs/decisions/unassigned/alpha.md", ["D-2500", "D-2501"]),
-                ("docs/decisions/unassigned/beta.md", ["D-2502"]),
-            ])
-            self.assertFalse(os.path.exists(p1))
-            self.assertFalse(os.path.exists(p2))
-            with open(os.path.join(repo, "docs", "decisions.md"), encoding="utf-8") as f:
-                merged = f.read()
-            self.assertIn("### D-2500: Alpha decision", merged)
-            self.assertIn("### D-2502: Beta decision", merged)
-
+class SeedManifestTests(unittest.TestCase):
     def test_source_tree_hash_and_wasm_seed_restamp(self) -> None:
         with tempfile.TemporaryDirectory() as repo:
             _git_init(repo)

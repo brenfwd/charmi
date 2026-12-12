@@ -9,12 +9,12 @@ import sys
 import time
 
 from trunk import ORIGIN_TRUNK
-from xcli.common import ROOT, dispatch, git, newest_mtime, pick_compiler, read_lines, shorten
+from xcli.common import ROOT, dispatch, git, newest_mtime, pick_compiler, shorten
 from xcore.text import unique_path
 
 
 def cmd_st(args: argparse.Namespace) -> int:
-    """One screen of branch state: what `git status`, `git log`, `date` and STATE.md would say."""
+    """One screen of branch state: what `git status` and `git log` would say."""
     top = git("rev-parse", "--show-toplevel") or ROOT
     print(f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}  {top}")
     counts = git("rev-list", "--left-right", "--count", f"{ORIGIN_TRUNK}...HEAD", cwd=top).split()
@@ -37,10 +37,6 @@ def cmd_st(args: argparse.Namespace) -> int:
         print("build/dev/charmc: " + ("older than charmc/src (./x dev to rebuild)" if stale else "up to date"))
     else:
         print("build/dev/charmc: not built (./x test uses the cached HEAD compiler)")
-    state = os.path.join(top, "scratch", "STATE.md")
-    on_trunk = f"origin/{git('rev-parse', '--abbrev-ref', 'HEAD', cwd=top)}" == ORIGIN_TRUNK
-    if os.path.isfile(state) and not on_trunk:  # the main checkout's file is a stale hand-off, never a branch's
-        print(f"scratch/STATE.md: {len(read_lines(state))} lines (read it before anything else)")
     return 0
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""One-command Phase A -> Wasm seed step (`./x seed-step`).
+"""One-command refresh of the Wasm seed (`./x seed-step`).
 
-Automates the bootstrap seed refresh workflow on top of a clean Phase A commit:
+Automates the bootstrap seed refresh workflow on top of a clean commit:
 1. Verifies the working tree is clean and `charmc/` + `std/` pass the outgoing seed's `$STAGE1 check`.
 2. Builds `HEAD`'s compiler via `tests/charmc/wasm_build.py`.
 3. Runs `tools/wasm_seed.py --compiler <head-charmc>` (recording both `commit <sha>` and `tree <hash>`), then
@@ -9,7 +9,7 @@ Automates the bootstrap seed refresh workflow on top of a clean Phase A commit:
    sha256) and installs the new bootstrap/charmc.wasm.gz (not in git) into the deps cache.
 4. Warms and verifies the new seed's Stage 1 binary via `sh bootstrap/wasm_bootstrap.sh --stop-after 1`.
 5. Uploads the seed as that GitHub release asset (`gh release create`; unless `--no-upload`).
-6. Commits `bootstrap/charmc.wasm.txt` and `third_party/deps.toml` on top of Phase A (unless `--no-commit`).
+6. Commits `bootstrap/charmc.wasm.txt` and `third_party/deps.toml` on top of that commit (unless `--no-commit`).
 """
 
 from __future__ import annotations
@@ -126,17 +126,17 @@ def main(argv: list[str]) -> int:
 
     dirty = "\n".join(vcs.blocking_changes(root))  # jj: none, the seed commit takes only its own files
     if dirty:
-        print("seed-step: working tree has uncommitted tracked changes; commit Phase A first:", file=sys.stderr)
+        print("seed-step: working tree has uncommitted tracked changes; commit them first:", file=sys.stderr)
         print(dirty, file=sys.stderr)
         return 2
 
     head_sha = vcs.head(root)
     short_sha = head_sha[:8]
 
-    # 1. Preflight check on Phase A before building seed
+    # 1. Preflight check before building seed
     pf = _run([sys.executable, "-I", os.path.join(root, "tools", "preflight.py")], cwd=root)
     if pf.returncode != 0:
-        print("seed-step: Phase A preflight failed (fix before refreshing the wasm seed)", file=sys.stderr)
+        print("seed-step: preflight failed (fix before refreshing the wasm seed)", file=sys.stderr)
         return 1
 
     # 2-3. Build HEAD's compiler and refresh bootstrap/charmc.wasm.{gz,txt}
@@ -159,7 +159,7 @@ def main(argv: list[str]) -> int:
         print("seed-step: uploading the seed's release asset failed (re-run, or upload it by hand)", file=sys.stderr)
         return 1
 
-    # 6. Commit on top of Phase A
+    # 6. Commit on top of the clean commit
     if args.no_commit:
         print(f"seed-step: refreshed the seed manifest and deps.toml on {short_sha} (--no-commit)")
         return 0
@@ -170,7 +170,7 @@ def main(argv: list[str]) -> int:
 
     msg = args.message.strip() or f"bootstrap: refresh wasm seed on {short_sha}"
     new_sha = vcs.commit(msg, COMMITTED, root)[:7]
-    print(f"seed-step: committed {new_sha} ({msg}); Phase B edits can now use the new language/std constructs")
+    print(f"seed-step: committed {new_sha} ({msg}); edits can now use the new language/std constructs")
     return 0
 
 

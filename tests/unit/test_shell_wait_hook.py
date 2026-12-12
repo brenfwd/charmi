@@ -20,7 +20,7 @@ REFUSED = (
     "t=0; until grep -q 'EXIT' build.log || [ $t -ge 580 ]; do sleep 10; t=$((t+10)); done; tail -5 build.log",
     "while ! grep -q VERIFY gp1.out; do sleep 30; done",
     "while pgrep -f wasm_build >/dev/null; do sleep 2; done; echo built",
-    "for i in 1 2 3 4 5 6; do git fetch -q; git log -1 origin/master; sleep 60; done",
+    "for i in 1 2 3 4 5 6; do git fetch -q; git log -1 origin/main; sleep 60; done",
     "for i in $(seq 1 20); do [ -f out.txt ] && break; sleep 1; done",
     "sleep 60; cat ~/.cache/charmi-tmp/embed/build.log",
     "cd /home/x/charmi-12a && grep -n check tests/unit/test_x.py | head; sleep 20; cat scratch/bld.out",

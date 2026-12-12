@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Claude Code PostToolUse hook (Bash): one line of advice after several lookups in a row.  It never blocks.
 
-Every turn re-reads the whole conversation, and lookups come in runs: measured on lane agents on 2026-11-14,
+Every turn re-reads the whole conversation, and lookups come in runs: measured on coding-agent sessions,
 48% of tool calls were read-only lookups and 31% of ALL calls were the second-or-later lookup of a consecutive
 run (79 runs of eight or more).  After the FIRST_NUDGE-th read-only call in a row the agent is told to put what it
 still needs into one call; after the SECOND_NUDGE-th, to hand the exploration to a cheap search agent or to write
 down the question.  At most those two notes per run; any call that changes or runs something ends the run.
 
 A run belongs to one agent in one worktree: the key is the session and the directory the command starts in (its
-leading `cd DIR`, else the session's directory), since lanes of one session each work in their own worktree.
+leading `cd DIR`, else the session's directory), since the agents of one session may each work in their own worktree.
 
 $CHARMI_LOOKUP_NUDGE = on (default) | off.  Each note is appended to ~/.local/state/charmi-lookup-nudge.log.
 Reads the hook payload on stdin, prints the hook output as JSON.  Standard library only.
@@ -35,7 +35,7 @@ HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", re.DOTA
 QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 # A call that changes or runs something: it is work, not a lookup, and ends a run of lookups.
 ACTION = re.compile(
-    r"\./x\s+(?:sub|py|q|test|check|dev|try|fmt|preflight|regen|run|build|decision|seed-step)\b"
+    r"\./x\s+(?:sub|py|q|test|check|dev|try|fmt|preflight|regen|run|build|seed-step)\b"
     r"|\bgit\s+(?:add|commit|push|merge|checkout|switch|rebase|stash|worktree|reset|restore|cherry-pick|tag|rm|mv)\b"
     r"|\b(?:python3?|uv|sed\s+(?:-E\s+)?-i|perl|rm|mkdir|cp|mv|touch|chmod|ln|tee|kill|curl|make|sh|bash)\b"
     r"|(?<![0-9&])>{1,2}\s*[^&\s]"

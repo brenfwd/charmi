@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What static builds need from the C library, and whether a given LLVM-libc
-has it (docs/checklists/phase7d-static-llvm-libc.md).
+has it.
 
 Run with ``python -I tools/llvm_libc_probe.py ...`` (standard library only;
 the ELF and archive readers are tools/staticlink.py, which imports nothing

@@ -25,11 +25,11 @@ def memory_max() -> str:
 
 # Work gets a low CPU and IO weight by default; a job that must not be starved by other builds and tests on the same
 # host asks for more through CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT (up to 10000).
-LANE_WEIGHT = "100"
+WORK_WEIGHT = "100"
 
 
 def weight(var: str) -> str:
-    want = os.environ.get(var, "").strip() or LANE_WEIGHT
+    want = os.environ.get(var, "").strip() or WORK_WEIGHT
     if not want.isdigit() or not 1 <= int(want) <= 10000:
         sys.exit(f"x: {var}={want} is not a cgroup weight (1..10000)")
     return want

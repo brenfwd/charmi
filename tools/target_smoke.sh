@@ -6,7 +6,7 @@
 # It is the runtime check of a target that ./ci.sh cannot run here: the
 # repository has no hosted CI, and macOS behaviour stays unverified until
 # someone runs this script on a Mac (aarch64, macOS 11 or later) and records
-# the result in docs/decisions.md.  On Linux it repeats what ./ci.sh
+# the result in the pull request.  On Linux it repeats what ./ci.sh
 # already runs.  Needs uv and a C compiler (`cc` / clang; on macOS the Xcode
 # command-line tools) and the vendored libraries (`make vendored`: aws-lc for
 # the std.crypto programs).  bindgen tests need

@@ -7,8 +7,8 @@ else git.  `CHARMI_VCS=git|jj` overrides it.  A jj repository must be colocated 
 `for-each-ref`, `log`, `diff A B`) keeps working through `git()`, which in a jj workspace (no `.git` of its own)
 runs against the main checkout's git directory with no work tree.  git underneath is for READ-ONLY plumbing:
 every mutation in jj mode (commit, bookmark move, workspace, fetch, push, merge, rebase, fast-forward) is a jj
-command, used the jj way: a lane's workspace is described first (`worktree_add(intent=...)`), no operation needs a
-clean tree or a stash, merges are `jj new A B -m` (one two-parent merge per lane), and a conflict never aborts:
+command, used the jj way: a workspace is described first (`worktree_add(intent=...)`), no operation needs a
+clean tree or a stash, merges are `jj new A B -m` (one two-parent merge per branch), and a conflict never aborts:
 the conflicted change is kept and `conflicts()` lists it for a resolve task.  `undo()` / `op_log()` recover.
 
 Scratch checkouts a tool owns outright and only reads the trunk in are git worktrees in both modes
@@ -353,7 +353,7 @@ def branch_delete(name: str, cwd: str = ".", force: bool = False) -> bool:
 
 
 def workspace_path(name: str, cwd: str = ".") -> str:
-    """Where a lane's checkout goes: `<repo>-ws-<name>` beside the main checkout in jj, `<repo>-<name>` in git."""
+    """Where a branch's checkout goes: `<repo>-ws-<name>` beside the main checkout in jj, `<repo>-<name>` in git."""
     main = main_checkout(cwd)
     return f"{main}-ws-{name}" if kind(cwd) == "jj" else f"{main}-{name}"
 
@@ -375,7 +375,7 @@ def worktree_add(path: str, branch_name: str, base: str = "", cwd: str = ".", de
                  intent: str = "") -> None:
     """A new checkout at `path` on `branch_name`, created off `base` when missing (`detach`: on `base` with no
     branch).  jj: a workspace named after the directory whose working-copy change is described first with
-    `intent` (`jj describe`): the lane's change exists and has a message from the start."""
+    `intent` (`jj describe`): the change exists and has a message from the start."""
     main = main_checkout(cwd)
     if kind(cwd) == "git":
         if detach:
@@ -721,8 +721,8 @@ def fast_forward(to: str, cwd: str = ".", branch_name: str = "") -> bool:
 
 
 def checkout_trunk(trunk: str, cwd: str = ".") -> bool:
-    """Move a checkout with no local changes onto `trunk` fast-forwarded to `origin/<trunk>` (an agent's operation left
-    it on a lane branch).  False when it has changes, or `trunk` has commits `origin/<trunk>` lacks."""
+    """Move a checkout with no local changes onto `trunk` fast-forwarded to `origin/<trunk>` (an earlier operation left
+    it on a feature branch).  False when it has changes, or `trunk` has commits `origin/<trunk>` lacks."""
     if status(cwd):
         return False
     target = f"origin/{trunk}"

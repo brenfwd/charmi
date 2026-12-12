@@ -38,16 +38,6 @@ class Fixture(unittest.TestCase):
 
 
 class MeasureTests(Fixture):
-    def test_counts_lines_per_area_and_skips_the_registry(self):
-        self.write("std/a.charmi", "// D-123 and D-4567\n// none\n// D-99\n")
-        self.write("docs/decisions.md", "D-123\n")
-        self.write("docs/decisions/x.md", "D-123\n")
-        self.write("docs/spec.md", "see D-1234\n")
-        counts, _ = ratchet.measure(self.root)
-        self.assertEqual(counts["decision citations: std"], 1)
-        self.assertEqual(counts["decision citations: docs"], 1)
-        self.assertEqual(counts["decision citations: tools"], 0)
-
     def test_history_wording_counts_lines(self):
         self.write("std/a.charmi", "// TEMP(8l) phase 4 charmi0\n// slice R\n// slice of bread\n")
         counts, _ = ratchet.measure(self.root)
@@ -73,13 +63,13 @@ class MeasureTests(Fixture):
 
 class BaselineTests(Fixture):
     def test_first_run_writes_the_baseline_and_passes(self):
-        self.write("std/a.charmi", "// D-123\n")
+        self.write("std/a.charmi", "// phase 1\n")
         self.assertEqual(self.run_ratchet()[0], 0)
         with open(os.path.join(self.root, ratchet.BASELINE)) as f:
-            self.assertEqual(json.load(f)["counts"]["decision citations: std"], 1)
+            self.assertEqual(json.load(f)["counts"]["history wording: phase N"], 1)
 
     def test_update_keeps_the_limits(self):
-        self.write("std/a.charmi", "// D-123\n")
+        self.write("std/a.charmi", "// phase 1\n")
         self.run_ratchet()
         path = os.path.join(self.root, ratchet.BASELINE)
         with open(path) as f:
@@ -92,29 +82,29 @@ class BaselineTests(Fixture):
             self.assertEqual(json.load(f)["limits"], {"wasm stage-0 peak RSS (MB)": 3584})
 
     def test_a_rise_fails_naming_what_rose(self):
-        self.write("std/a.charmi", "// D-123\n")
+        self.write("std/a.charmi", "// phase 1\n")
         self.run_ratchet()
-        self.write("std/b.charmi", "// D-124\nCHARMI_NEW\n" + LONG_FN)
+        self.write("std/b.charmi", "// phase 2\nCHARMI_NEW\n" + LONG_FN)
         rc, err = self.run_ratchet()
         self.assertEqual(rc, 1)
-        self.assertIn("decision citations: std rose 1 -> 2", err)
+        self.assertIn("history wording: phase N rose 1 -> 2", err)
         self.assertIn("distinct CHARMI_* variables rose 0 -> 1: new CHARMI_NEW", err)
         self.assertIn("functions over 150 lines rose 0 -> 1: new std/b.charmi:big", err)
 
     def test_a_fall_passes_and_update_lowers_but_never_raises(self):
-        self.write("std/a.charmi", "// D-123\n// D-124\n")
+        self.write("std/a.charmi", "// phase 1\n// phase 2\n")
         self.run_ratchet()
-        self.write("std/a.charmi", "// D-123\n")
+        self.write("std/a.charmi", "// phase 1\n")
         self.assertEqual(self.run_ratchet(update=True)[0], 0)
-        self.write("std/a.charmi", "// D-123\n// D-124\n// D-125\n")
+        self.write("std/a.charmi", "// phase 1\n// phase 2\n// phase 3\n")
         self.assertEqual(self.run_ratchet(update=True)[0], 1)
         with open(os.path.join(self.root, ratchet.BASELINE)) as f:
-            self.assertEqual(json.load(f)["counts"]["decision citations: std"], 1)
+            self.assertEqual(json.load(f)["counts"]["history wording: phase N"], 1)
 
     def test_force_raises_the_baseline(self):
-        self.write("std/a.charmi", "// D-123\n")
+        self.write("std/a.charmi", "// phase 1\n")
         self.run_ratchet()
-        self.write("std/a.charmi", "// D-123\n// D-124\n")
+        self.write("std/a.charmi", "// phase 1\n// phase 2\n")
         self.assertEqual(self.run_ratchet(force=True)[0], 0)
         self.assertEqual(self.run_ratchet()[0], 0)
 

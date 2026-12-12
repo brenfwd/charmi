@@ -121,7 +121,7 @@ def fmt_compiler(root: str) -> tuple[str, bool]:
     """`(charmc, current)` for the fmt check: a compiler proven to be this tree's, else this tree's dev build.
 
     A cached compiler of another tree may predate syntax the tree uses (`let x = r else |e|`) and reject correct
-    files, so it is never used: `./x dev` builds one (incremental) and the lane's fmt is judged by it.  "" when
+    files, so it is never used: `./x dev` builds one (incremental) and this tree's fmt is judged by it.  "" when
     that build fails too."""
     cc, current = find_cached_compiler(root)
     if cc and current:

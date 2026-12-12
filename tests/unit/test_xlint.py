@@ -42,8 +42,7 @@ class LintTests(unittest.TestCase):
         self.assertEqual(targets, ["tests.unit.test_codes", "tests.charmc.test_checkkey.FieldListTests",
                                    "tests.unit.test_harness.CorpusLintTests", "tests.unit.test_cli_flags",
                                    "tests.unit.test_by_example.ByExample.test_every_page_shows_its_program",
-                                   "tests.unit.test_std_tests", "tests.unit.test_std_str.StdStrSource",
-                                   "tests.unit.test_decision_ids"])
+                                   "tests.unit.test_std_tests", "tests.unit.test_std_str.StdStrSource"])
 
     def test_all_passing_is_exit_0_with_the_skip_count(self):
         rc, out, err = self.run_lint([completed(0, PASSING)] * len(lint.LINT_CHECKS))

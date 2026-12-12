@@ -61,7 +61,7 @@ class RegistryTests(unittest.TestCase):
             self.assertIs(xmain.lookup("demo"), command)
 
     def test_dropped_aliases_are_gone(self):
-        for alias in ("devbuild", "gatepush", "decisions"):
+        for alias in ("devbuild", "gatepush", "decisions", "decision", "d", "todo"):
             self.assertIsNone(xmain.lookup(alias))
 
     def test_the_slice_is_entered_by_the_compile_and_test_subcommands_only(self):

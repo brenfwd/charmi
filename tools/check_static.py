@@ -1,4 +1,4 @@
-"""Fail unless every given executable is fully static (docs/decisions/unassigned/dlopen.md).
+"""Fail unless every given executable is fully static.
 
 Linux (ELF): no program interpreter and no ``DT_NEEDED`` entry (``readelf -ld``).  macOS (Mach-O):
 the only dylib is libSystem (``otool -L``), the one library macOS supports linking.
