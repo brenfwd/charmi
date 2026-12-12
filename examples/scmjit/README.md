@@ -19,7 +19,8 @@ cd examples/scmjit
 ```
 
 The demo prints each result with the mode and the time it took, for example `jit     832040    (6.726 ms)`; the
-interpreter and the JIT print the same values.  Run `foreign.scm` from this directory: it loads `./libscm.so`.
+interpreter and the JIT print the same values.  The interpreter recurses on the native stack, so very deep recursion
+(millions of calls) overflows it.  Run `foreign.scm` from this directory: it loads `./libscm.so`.
 
 ## What to read
 
