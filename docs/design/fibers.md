@@ -2,17 +2,17 @@
 
 Spec: 7.4 (concurrency, including std.fiber), 5.5 (stack depth), 4.7 (hand-back of a failed spawn).
 Code: `std/fiber.charmi`, `std/thread.charmi`, `std/sync.charmi` (`Channel`, `Select`); the stack switch is the
-only compiler piece (`fiber.switch`, `fiber.tls_slot`, in codegen);
-stack bounds are checked by P0202 in the call-graph pass.
+only compiler piece (`fiber.switch`, `fiber.tls_slot`, in codegen); stack bounds are checked by P0202 in the
+call-graph pass.
 
 ## The rule
 
 There is **no async/await and no coloured function**.  Concurrency comes in two forms that share one vocabulary:
 
-- **Threads** (`std.thread`).  `thread.spawn(alloc, stack_size, f)` returns a linear `JoinHandle(R)` that must be
+- **Threads** (`std.thread`).  `thread.spawn(F, alloc, stack_size, f)` returns a linear `JoinHandle(R)` that must be
   joined (no detached threads in safe code).  A spawn that fails hands the closure back (`(SpawnError, F)`).
-  `thread.Scope` runs *scoped* threads whose closures may borrow the spawner's stack; the scope and each
-  `ScopedHandle` are linear, and `close` while a handle lives is L0104.  Thread closures must be `Send`.
+  `thread.Scope` and `thread.scope` run *scoped* threads whose closures may borrow the spawner's stack; the scope and
+  each `ScopedHandle` are linear, and `close` while a handle lives is L0104.  Thread closures must be `Send`.
 - **Fibers** (`std.fiber`).  A `fiber.Scheduler` (made from an allocator and a `&time.Clock`) runs stackful fibers
   on **one OS thread**.  A fiber is plain blocking-style code on a stack of its own; a `fiber.Conn` operation that
   would block parks the fiber on the scheduler's poller instead of the thread.  `sched.spawn(F, stack_size, f)`
@@ -68,18 +68,16 @@ clock lets time jump to the first timer, so interleavings replay by seed.  Witho
 
 ## Alternatives rejected
 
-- **Async/await in v1.**  The spec leaves it out of v1 (servers use fibers, an event loop or
-  thread-per-connection); fibers add no syntax and no coloured functions.  This is a deferral, not a final rejection:
-  the roadmap keeps async/await around linear futures open as a later item if event loops prove too painful.
+- **Async/await.**  The language has none (servers use fibers, an event loop or thread-per-connection); fibers add
+  no syntax and no coloured functions.  Async/await around linear futures is not excluded if event loops prove too
+  painful.
 - **`ucontext` for the switch.**  `swapcontext` costs a `sigprocmask` system call per switch; the switch is a few
   saved registers instead.
 - **`sigaltstack` for guard-page hits.**  Not provided; P0202 is meant to make the hit unreachable.
-- **Inline assembly for the switch** (in the bootstrap compiler): its backend could emit assembly only for the host
-  target, so the switch was emitted as machine code in a constant.  The self-hosted compiler may use naked functions.
 - **Implicit cancellation.**  Left out; a handle must be joined and shutdown is by message or flag.
 - **A `select` macro or per-read helper task** (Go's goroutine feeding a channel, tokio's `select!`): `fiber.select`
   is one call and a three-arm `match` with a fixed documented order.
-- **Silent overwrite of a second I/O waiter** (what `kqueue` did, while `epoll` failed): refused uniformly.
+- **Silent overwrite of a second I/O waiter** (`kqueue` would replace it, `epoll` fails): refused uniformly.
 
 ## Consequences
 
@@ -92,8 +90,7 @@ clock lets time jump to the first timer, so interleavings replay by seed.  Witho
   timer or inbox wait left, `run` blocks forever.
 - Fibers do not exist at compile time (C0003).
 - Memory-safety of stacks depends on P0202 and on `@stack_hint` of C code; C code that exceeds its hint can hit the
-  guard page.  On macOS the measured hints are unverified; give fibers 64 KiB or more there.
-- Programs link with every symbol bound at load on Linux so lazy binding does not run on a fiber stack.
+  guard page.
 - I/O wake-ups have no ordering guarantee; only timer ties and the run queue are ordered (and seeded in `--sim`).
 - Timer ties are not randomized under `--sim`; seeds explore run-queue orders only.
 
@@ -106,6 +103,5 @@ clock lets time jump to the first timer, so interleavings replay by seed.  Witho
 - **Growable or segmented stacks** would make P0202 sizing and the 32 KiB floor unnecessary.
 - **A scheduler-aware `Mutex` or `Channel` blocking path** (detecting a fiber and parking) would remove the
   blocking-call hazard; `Channel` already parks fibers, `Mutex.lock` does not.
-- **Mac measurements of extern stack hints** may lower the recommended minimum stack there.
 - **Wider use of the `select` statement**: `fiber.select` has no timeout (`fiber.select_timeout` and
-  `select_consumer` take one), and the statement is meant to replace these helpers.
+  `select_consumer` take one), and the statement covers the same ground.

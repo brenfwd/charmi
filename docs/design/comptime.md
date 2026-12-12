@@ -1,6 +1,7 @@
 # Comptime
 
-Spec: section 6 (6.1 to 6.4), 3.5 (interface constraints).  Interpreter: `charmc/src/sema/ct/`, inside semantic analysis.
+Spec: section 6 (6.1 to 6.4), 3.5 (interface constraints).  Interpreter: `charmc/src/sema/ct/`, inside semantic
+analysis.
 
 ## The rule
 
@@ -17,7 +18,8 @@ an interpreter that evaluates comptime code on the typed HIR before lowering.
 - Comptime code cannot do I/O, call `extern` functions or create linear values (`C0001`).  It may allocate through a
   comptime-only allocator; the memory is discarded after compilation.  A slice over comptime memory that reaches
   run time is frozen into static data.
-- A branch quota (1,000,000 backward branches) and a call depth of 1,000 guarantee termination (`C0002`).
+- There is no step quota: an evaluation runs until it finishes.  What stops a runaway one is a memory cap per
+  top-level evaluation and a call depth of 1,000 frames, both `C0002`.
 - `@compile_error` has type `never` and fails only when evaluated.  `@compile_error_at` and `@caller_span()` report
   at a field, variant, element or the user's call, so a library check points into the user's code.
 
@@ -70,12 +72,11 @@ Linearity is untouched: `comptime if false { t.redeem() }` still leaves `t` live
 - Comptime code may call a generic with arguments it computed (the call is made when it runs), so a builder
   recurses through a comptime loop; callees whose signature names a parameter stay eager and recurse over an index.
 - Strings are built with `std.meta.text.concat` and `fmt` at compile time without `unsafe`, and `text.name(T)` is the
-  reflected name.  The toolkit exists because the real codecs each re-implemented the same helpers with
-  raw-pointer writes in `unsafe`.
-- `comptime match T` was first deferred: a `comptime if F == A` ladder was about as long.  It was added after a
-  before/after on a real codec: the match names the scrutinee once, `u8 | i8` reads as a pattern, and a type no
-  arm covers is an error (`C0103`) instead of falling through an `else`.  Arms are types joined by `|` (or `_`),
-  each meaning `T == A`; no guards and no binding patterns, so no new pattern grammar for types.
+  reflected name.  The toolkit exists so that codecs do not each re-implement the same helpers with raw-pointer
+  writes in `unsafe`.
+- `comptime match T` replaces a `comptime if F == A` ladder: the match names the scrutinee once, `u8 | i8` reads as a
+  pattern, and a type no arm covers is an error (`C0103`) instead of falling through an `else`.  Arms are types joined
+  by `|` (or `_`), each meaning `T == A`; no guards and no binding patterns, so no new pattern grammar for types.
 - `@in_comptime()` chooses a pure path at compile time and an extern one in the program, so a function can be both
   comptime-callable and fast without two names.
 
@@ -84,7 +85,7 @@ Linearity is untouched: `comptime if false { t.redeem() }` still leaves `t` live
 A call to a comptime function returning `Tokens` or `Ast(K)` in a position that expects code is expanded in place.
 Design points: bare `{ }` arguments are raw token trees only when the parameter type is `Tokens` or `Ast`, so
 `f({ a + b })` is still an ordinary block elsewhere; hygiene by context (`quote` identifiers cannot capture or be
-captured; `meta.ident` opts out, `gensym` makes a fresh one); a depth limit of 128 and the shared quota; method
+captured; `meta.ident` opts out, `gensym` makes a fresh one); a depth limit of 128; method
 macros (first parameter `comptime self: Ast(.Expr)`) so a type can offer `out.println("x = {}", x)` with a
 compile-time-checked format.
 
@@ -95,7 +96,7 @@ compile-time-checked format.
 - **Rust-style trait bounds as the only generic mechanism.**  Interfaces constrain a type when wanted, but the
   unconstrained form keeps the Zig-style ability to branch on `T`'s shape (`T.fields`, `T.kind_of`).
 - **Proc-macro crates or a separate macro language.**  A second toolchain and a second semantics; comptime Charmi
-  already has the reflection.  The cost is that macros run inside the compiler, so they are bounded by the quota.
+  already has the reflection.  The cost is that macros run inside the compiler, so a slow macro slows every build.
 - **Evaluating comptime on lowered IR.**  Sema needs values while types are still being built.
 - **Type-checking untaken branches** (a Zig-like lazy approach checks nothing).  Name resolution is cheap and
   catches typos without needing types.
@@ -106,7 +107,7 @@ compile-time-checked format.
 ## Consequences
 
 - Comptime memory is copy-on-write: an aggregate read marks the value shared, a write copies one level, so reads do
-  not deep-copy.  Work is still charged as if copied, so the quota and every diagnostic are unchanged.
+  not deep-copy.
 - Errors in library instances are reported at the user's call with the library line as a note.
 - A package feature is a comptime `bool` (`comptime if build.feature("tls") { .. }`), so a configuration choice
   reaches code through `comptime if` like everything else, and the untaken branch is still name-resolved.

@@ -21,23 +21,23 @@ Writer` (static dispatch) or `dyn Writer` (a view).
 - **Default methods** are checked once at the interface, as a generic with an implicit `comptime Self: I`.  A call on
   a type uses the type's own method when it has one, else the default instantiated for that type (one instance per
   default and type, shared by static calls and function tables).
-- **Member table.**  Embedded interfaces' members come first in listing order (a diamond keeps one copy), then the
-  own members in declaration order.  A duplicate name in one body is N0002.  An own default with the signature of an embedded required member completes
-  it as one entry.  A conflict (the same name with different signatures, a method and a constant
-  of one name, two different default bodies) is an error at the later member with a "first declared here" label.  An
-  interface with an error satisfies nothing, silently, to avoid cascades.
-- **`dyn I`** is a view: two pointers (value and function table), made explicitly with `dyn I(&mut x)` or
-  `dyn &I(&x)`.  The receiver kind is part of the type: a view made from `&x` and one from `&mut x` call different
-  methods.  `dyn I` is affine like `&mut T`; `dyn &I` is copyable.  There are no implicit conversions to a view (the
-  error shows the call to write), and a view of a view is refused unless the view type itself satisfies `I`.
+- **Member table.**  Embedded interfaces' members come first in listing order (a diamond keeps one copy), then the own
+  members in declaration order.  A duplicate name in one body is N0002.  An own default with the signature of an
+  embedded required member completes it as one entry.  A conflict (the same name with different signatures, a method
+  and a constant of one name, two different default bodies) is an error at the later member with a "first declared
+  here" label.  An interface with an error satisfies nothing, silently, to avoid cascades.
+- **`dyn I`** is a view: two pointers (value and function table), made with `dyn I(&mut x)` (type `dyn I`) or
+  `dyn I(&x)` (type `dyn &I`).  The receiver kind is part of the type: a view made from `&x` and one from `&mut x`
+  call different methods.  `dyn I` is affine like `&mut T`; `dyn &I` is copyable.  The one implicit conversion is a
+  call argument of reference type passed for a `dyn I`, `dyn &I` or `?dyn I` parameter (`&x` fits only `dyn &I`);
+  everywhere else the view is written, and a view of a view is refused unless the view type itself satisfies `I`.
 - **Upcasts.**  `dyn J(v)` for `v: dyn I` is allowed when `J` is `I` or is embedded in `I` at any depth; the table
   holds one pointer per embedded interface, so an upcast is one load per level.  Any other conversion names that `I`
   does not embed `J`.
 - **Function tables** have a slot per method callable through a view, then one per readable constant, then one per
-  embedded interface.  Methods taking `self: Self` have no slot (only `linear dyn` can call them); methods mentioning `Self` elsewhere and
-  `Self`-dependent or comptime-only constants are refused through a view (T0303).  A `dyn I` does not satisfy
-  `comptime T: I` (T0301).  Tables are made
-  once per (interface, concrete type) after monomorphization.
+  embedded interface.  Methods taking `self: Self` have no slot (only `linear dyn` can call them); methods mentioning
+  `Self` elsewhere and `Self`-dependent or comptime-only constants are refused through a view (T0303).  A `dyn I` does
+  not satisfy `comptime T: I` (T0301).  Tables are made once per (interface, concrete type) after monomorphization.
 - **Self-reference.**  An interface may name views of itself (`fn next(self: &Self) ?dyn &Node`), and two
   interfaces may name each other's views, since a view is two pointers whatever the interface.  What needs the
   members (a constraint by the interface in its own signature) is an error "used while it is being defined".
@@ -56,15 +56,16 @@ Writer` (static dispatch) or `dyn Writer` (a view).
   struct literal of a type named `interface`, and `dyn Writer(&mut f)` would parse as a call of a function `dyn`.
 - Checking constrained generics at the definition gives errors where the author wrote the code and keeps the set of
   usable operations equal to the stated interface.
-- Conversions to views are explicit (spec 3.5, "no implicit conversions"), so passing `&mut f` where a `dyn Writer`
-  is expected is an error whose help shows `dyn Writer(&mut f)`.
+- Conversions to views are explicit except for call arguments (spec 3.5), so a `let` or a struct field that wants a
+  view writes `dyn Writer(&mut f)`, and the error for a bare `&mut f` there shows that call.
 - Concrete receivers may use an interface macro (unlike default methods, which a plain call on a concrete type does
   not see) because the expansion is ordinary code checked at the call site through the type's own members: nothing
   is generated behind the reader's back.
 
 ## Alternatives rejected
 
-- **Implicit conversion to `dyn`.**  Hides dynamic dispatch and the receiver kind.
+- **Implicit conversion to `dyn` everywhere.**  Hides dynamic dispatch and the receiver kind where a view is stored;
+  only call arguments, where the parameter type already says `dyn`, convert.
 - **Interfaces as ordinary value types** (`let x: Writer`).  Refused (N0005); the error names `comptime W: Writer`
   and `dyn Writer` instead.
 - **Library-only spellings of `println`.**  Compared: Rust's `write!` works on any `Write` because `write_fmt` is a

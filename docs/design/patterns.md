@@ -37,32 +37,32 @@ desugaring of `is`.
 
 ## Why
 
-- **`is`, from counts.**  charmc had 1,829 `None => {}`, 730 `_ => {}`, 383 `Ok(_) => {}` arms, 893 `=> match`
-  nestings and about 330 `match e { P => true, _ => false }`; std and the Minecraft server showed the same shape.
+- **`is` replaces the commonest `match` shapes.**  Large programs are full of `None => {}`, `_ => {}` and `Ok(_) => {}`
+  arms, `=> match` nestings and `match e { P => true, _ => false }` tests; one test expression says each of them.
 - **The parser desugars `is`; the checker checks existing nodes.**  `lowered` is a `Match` the parser makes, so
   exhaustiveness, move rules, scopes, test-tail typing and comptime handling are the `match`'s.  Rejected
   alternatives: a new HIR node (every pass, lowering and the interpreter would learn it), duplicating the `else` as HIR
   (locals defined twice), a flag variable (types of the branches).
-- **`var` follows Swift's `case var x`**, the same keyword as its declarations.  Rust spells it `mut x`, and `mut` resets
-  the binding mode, a known trap.  Example: `Err((_, f)) => { var g = f  g() }` became `Err((_, var f)) => f()`.
+- **`var` follows Swift's `case var x`**, the same keyword as its declarations.  Rust spells it `mut x`, and `mut`
+  resets the binding mode, a known trap.  Example: `Err((_, var f)) => f()` instead of `Err((_, f)) => { var g = f
+  g() }`.
 - **Per-field modes** because binding every field `&mut` under `&mut` made a read-only use of a plain-`pub` field
   `T0602` when the arm only read it.  Rust's default binding modes bind every field `&mut`, with no per-field visibility
   of writes.
 - **`else |other|` narrows rather than binds the payload.**  Binding the payload when one variant is left (Zig's
   `catch |e|`) would change what `other` means by the number of variants; `let .Err(e) = other` says it in one line.
-  Rust's `let .. else` and Swift's `guard case` cannot name the other value at all; Kotlin and TypeScript narrow by flow typing,
-  which this matches for the one place it matters.
-- **Strings.**  charmc had 720 `mem.eql(u8, x, "lit")` calls and 45 if-chains of four or more literal compares, which
-  `match s { "fn" => .. }` spells directly.  A string constant is a `[5]u8`, so a literal whose length differs from a `[N]u8` scrutinee's `N`
-  is not reported: `match MODE { "debug" => .., "release" => .., _ => .. }` stays legal.  `Str` was first matched
-  through `s.bytes()` and then directly, on the review's evidence.  Literals are UTF-8 source text: `\x` escapes stop
-  at 0x7f, so a raw byte of 0x80 or more is matched with integer patterns on the elements.  There are no `name @ "x"`
-  bindings (Charmi has no `@` patterns).
+  Rust's `let .. else` and Swift's `guard case` cannot name the other value at all; Kotlin and TypeScript narrow by
+  flow typing, which this matches for the one place it matters.
+- **Strings.**  `mem.eql(u8, x, "lit")` calls and long if-chains of literal compares are what `match s { "fn" => .. }`
+  spells directly.  A string constant is a `[5]u8`, so a literal whose length differs from a `[N]u8` scrutinee's `N`
+  is not reported: `match MODE { "debug" => .., "release" => .., _ => .. }` stays legal.  A `Str` is matched directly,
+  not through `s.bytes()`.  Literals are UTF-8 source text: `\x` escapes stop at 0x7f, so a raw byte of 0x80 or more
+  is matched with integer patterns on the elements.  There are no `name @ "x"` bindings (Charmi has no `@` patterns).
 
 ## Alternatives rejected
 
-- **A `@lang("str")` marker on `Str`** so that patterns see through it.  Not taken: `Str` was first matched through
-  `s.bytes()`, and is now matched by a `Str` struct pattern over the byte pattern.
+- **A `@lang("str")` marker on `Str`** so that patterns see through it.  Not taken: a `Str` is matched by a `Str`
+  struct pattern over the byte pattern.
 - **`!is`.**  One more operator; the parentheses are the price.
 
 ## What would change the answer
