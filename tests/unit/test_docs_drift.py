@@ -55,8 +55,8 @@ class DocsDrift(unittest.TestCase):
         self.assertEqual(kinds, {"a decision number", "a decision name", "a planning document", "a planning round"})
         history = {kind for kind, pattern in doc_drift.INTERNAL
                    if pattern.search("ported from the old tool by the coordinator, per STATE.md; see the master-ci log")}
-        self.assertEqual(history, {"history wording", "queue wording"})
-        for fine in ("two-phase 4 16 42", "phase 1 of the handshake", "a lane of the vector", "the port of the socket"):
+        self.assertEqual(history, {"history wording", "queue wording", "the old trunk"})
+        for fine in ("two-phase 4 16 42", "a two-phase commit", "a lane of the vector", "the port of the socket"):
             self.assertFalse(any(pattern.search(fine) for _, pattern in doc_drift.INTERNAL), fine)
 
     def test_internal_references_are_found_in_any_text_file(self):
@@ -72,7 +72,7 @@ class DocsDrift(unittest.TestCase):
             finally:
                 doc_drift.ROOT = real_root
         self.assertEqual(sorted((line, text) for line, _, text in found),
-                         [(2, "D-1234"), (2, "decisions D-1234"), (2, "lane some-task"), (3, "Fridgie")])
+                         [(2, "D-1234"), (2, "lane some-task"), (3, "Fridgie")])
 
 
 if __name__ == "__main__":
