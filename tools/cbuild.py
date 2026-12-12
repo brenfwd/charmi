@@ -98,8 +98,12 @@ REPO_VENV_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__f
 
 def venv_tool(name: str) -> str:
     """``name`` (cmake, ninja) from the interpreter's own environment (`uv run`), else the repository's
-    `.venv/bin` (`uv sync --group libcbuild`; `./x deps build` runs the system python), else the PATH."""
-    for directory in (os.path.dirname(sys.executable), REPO_VENV_BIN):
+    `.venv/bin` (`uv sync --group libcbuild`; `./x deps build` runs the system python), else the PATH.
+
+    The interpreter's directory counts only inside a virtual environment: the system python's is /usr/bin,
+    whose distribution cmake can be older than LLVM's minimum and would shadow the pinned wheel."""
+    in_venv = sys.prefix != sys.base_prefix
+    for directory in ((os.path.dirname(sys.executable),) if in_venv else ()) + (REPO_VENV_BIN,):
         here = os.path.join(directory, name)
         if os.path.isfile(here):
             return here

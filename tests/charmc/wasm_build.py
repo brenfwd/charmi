@@ -113,8 +113,9 @@ def build(out: str) -> int:
     head = os.path.join(work, "head", "charmc")
     if p.returncode != 0 or not os.path.isfile(head):
         print(f"charmc-build: FAIL: bootstrap/wasm_bootstrap.sh --stop-after head exited with {p.returncode}"
-              " (`head failed` above: the seed's commit, bootstrap/charmc.wasm.txt, cannot compile this tree;"
-              " refresh the seed, docs/bootstrap.md \"Refreshing the seed\")", file=sys.stderr)
+              " (its error is above; only if it reads `head failed` is the seed at fault: the seed's commit,"
+              " bootstrap/charmc.wasm.txt, cannot compile this tree; refresh the seed, docs/bootstrap.md"
+              " \"Refreshing the seed\")", file=sys.stderr)
         return 1
     part = os.path.join(out, f"charmc.part.{os.getpid()}")
     shutil.copy2(head, part)

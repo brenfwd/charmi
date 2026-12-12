@@ -31,6 +31,27 @@ class VenvToolTests(unittest.TestCase):
                     mock.patch.object(sys, "executable", "/nonexistent/bin/python"):
                 self.assertEqual(cbuild.venv_tool("cmake"), tool)
 
+    def test_the_system_pythons_directory_does_not_shadow_the_repo_venv(self) -> None:
+        # /usr/bin/python3 beside an old /usr/bin/cmake: the pinned wheel in .venv/bin still wins
+        with tempfile.TemporaryDirectory() as system, tempfile.TemporaryDirectory() as venv:
+            for d in (system, venv):
+                with open(os.path.join(d, "cmake"), "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\n")
+            with mock.patch.object(cbuild, "REPO_VENV_BIN", venv), \
+                    mock.patch.object(sys, "executable", os.path.join(system, "python3")), \
+                    mock.patch.object(sys, "prefix", "/usr"), mock.patch.object(sys, "base_prefix", "/usr"):
+                self.assertEqual(cbuild.venv_tool("cmake"), os.path.join(venv, "cmake"))
+
+    def test_a_venv_interpreters_own_tools_come_first(self) -> None:
+        with tempfile.TemporaryDirectory() as env, tempfile.TemporaryDirectory() as venv:
+            for d in (env, venv):
+                with open(os.path.join(d, "cmake"), "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\n")
+            with mock.patch.object(cbuild, "REPO_VENV_BIN", venv), \
+                    mock.patch.object(sys, "executable", os.path.join(env, "python3")), \
+                    mock.patch.object(sys, "prefix", "/env"), mock.patch.object(sys, "base_prefix", "/usr"):
+                self.assertEqual(cbuild.venv_tool("cmake"), os.path.join(env, "cmake"))
+
     def test_missing_tool_names_the_sync_command(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.object(cbuild, "REPO_VENV_BIN", d), mock.patch("shutil.which", return_value=None), \

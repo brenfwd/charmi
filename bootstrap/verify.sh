@@ -64,6 +64,11 @@ done
 scope=${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=${CHARMI_CPU_WEIGHT:-100} -p IOWeight=${CHARMI_IO_WEIGHT:-100} --}
 # no systemd (macOS): no scope unless CHARMI_BOOTSTRAP_SCOPE names one
 if [ -z "${CHARMI_BOOTSTRAP_SCOPE+set}" ] && ! command -v systemd-run >/dev/null 2>&1; then scope=""; fi
+# systemd-run with no user bus (containers, ssh without a session, cron): as ./x does, warn and run uncapped
+if [ -z "${CHARMI_BOOTSTRAP_SCOPE+set}" ] && [ -n "$scope" ] && ! $scope true >/dev/null 2>&1; then
+    echo "warning: systemd-run cannot start a user scope (no user bus?); running WITHOUT the 8G memory cap" >&2
+    scope=""
+fi
 # GNU time (`-f %M`, KiB) or BSD time (macOS: `-l`, bytes) for the peak RSS
 timekind=""
 if [ -x /usr/bin/time ]; then
