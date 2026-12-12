@@ -44,7 +44,8 @@ let app = App { auth: web.Auth.chain(&[.Tailscale, .Localhost]).operators(&["ada
   handler taking the principal, says otherwise.  Wrap the whole route tuple once.
 - `web.public(routes)`: no principal needed (inside `secure`).
 - `web.require(need, routes)`: `web.AUTHENTICATED`, `web.OPERATOR` (localhost or `Auth.operators`),
-  `web.any_of(&["id", ..])`, `web.via("token")`, `web.cap(name)` (optionally `.with("role", "admin")`), or a predicate `fn(p: &web.Principal) bool`.  Nested requirements
+  `web.any_of(&["id", ..])`, `web.via("token")`, `web.cap(name)` (optionally `.with("role", "admin")`), or a predicate
+`fn(p: &web.Principal) bool`.  Nested requirements
   all apply.  No principal: 401; one that falls short: 403.
 - `web.get/post/put/patch/delete(pattern, h)`: `h` takes `who: &web.Principal` after the state.
 - `web.socket(pattern, h)` with `h(app, who: &web.Principal, req, ws)`: identified before the upgrade (401), and the
@@ -62,42 +63,42 @@ header.  Grant it an app capability in the tailnet policy instead, and let `tail
 "grants": [
   {
     "src": ["tag:tv", "tag:kiosk"],
-    "dst": ["tag:fridgie"],
-    "app": { "example.com/cap/fridgie": [{ "id": "kitchen-devices", "role": "viewer" }] }
+    "dst": ["tag:board"],
+    "app": { "example.com/cap/board": [{ "id": "kitchen-devices", "role": "viewer" }] }
   },
   {
     "src": ["group:family"],
-    "dst": ["tag:fridgie"],
-    "app": { "example.com/cap/fridgie": [{ "role": "admin" }] }
+    "dst": ["tag:board"],
+    "app": { "example.com/cap/board": [{ "role": "admin" }] }
   }
 ]
 ```
 
 ```sh
-tailscale serve --bg --accept-app-caps=example.com/cap/fridgie 8080
+tailscale serve --bg --accept-app-caps=example.com/cap/board 8080
 ```
 
-`tailscale serve` then sends `Tailscale-App-Capabilities: {"example.com/cap/fridgie":[{"role":"viewer"}]}` (JSON,
+`tailscale serve` then sends `Tailscale-App-Capabilities: {"example.com/cap/board":[{"role":"viewer"}]}` (JSON,
 RFC 2047-encoded when it is not ASCII) for users and tagged devices alike.  The app names the capabilities it reads,
 and requires them per route:
 
 ```charmi
-const FRIDGIE: []u8 = "example.com/cap/fridgie"
+const BOARD: []u8 = "example.com/cap/board"
 
 let app = App {
     auth: web.Auth.chain(&[.Tailscale, .Localhost])
-        .caps(&[FRIDGIE])                                      // the same names as --accept-app-caps
-        .operator_caps(&[web.cap(FRIDGIE).with("role", "admin")]),
+        .caps(&[BOARD])                                      // the same names as --accept-app-caps
+        .operator_caps(&[web.cap(BOARD).with("role", "admin")]),
 }
 
 const ROUTES = web.secure((
-    web.require(web.cap(FRIDGIE), web.get("/api/board", board)),
-    web.require(web.cap(FRIDGIE).with("role", "admin"), http.post("/api/reset", reset)),
+    web.require(web.cap(BOARD), web.get("/api/board", board)),
+    web.require(web.cap(BOARD).with("role", "admin"), http.post("/api/reset", reset)),
     web.require(web.OPERATOR, http.get("/statusz", statusz)),   // localhost, or a cap admin
 ))
 
 fn board(app: &App, who: &web.Principal, req: &http.Request, res: &mut http.Response) !void {
-    let role = who.caps.attr(FRIDGIE, "role") ?? "viewer"
+    let role = who.caps.attr(BOARD, "role") ?? "viewer"
     ...
 }
 ```
@@ -161,21 +162,23 @@ Pass `who.id` to the ORM (`actor = $who.id`, `created_by = $who.id`).
 
 ## Testing (`web.testing`)
 
-`web.testing.serve(&env, &app, ROUTES, steps)` serves the routes on 127.0.0.1 and runs `steps(&client)` beside them;
+`web.testing.serve(env, &app, ROUTES, steps)` serves the routes on 127.0.0.1 and runs `steps(&client)` beside them;
 the client sends one request per call (`get`, `get_as(path, headers)`, `post`, `request`) and returns a free
 `web.testing.Reply` (`status`, `text()`).  `steps` returns what the test checks:
 
 ```charmi
-test "the board needs the capability" (env: Env) {
-    defer env.finish()
+const TOKENS = [web.ApiToken { token: "ci-token", id: "ci" }]
+
+test "a route that takes the principal needs a login" (env: &Env) {
     let app = App { auth: web.Auth.chain(&[.Bearer]).tokens(&TOKENS) }
-    let (anon, ci) = web.testing.serve(&env, &app, ROUTES, fn || (c: &web.testing.Client) (u16, u16) {
-        (c.get("/api/board").status, c.get_as("/api/board", &[("Authorization", "Bearer ci-token")]).status)
+    let (anon, ci) = web.testing.serve(env, &app, ROUTES, fn || (c: &web.testing.Client) (u16, u16) {
+        (c.get("/api/me").status, c.get_as("/api/me", &[("Authorization", "Bearer ci-token")]).status)
     })?
     testing.expect_eq(u16, 401, anon)?
     testing.expect_eq(u16, 200, ci)?
 }
 ```
 
-`auth: web.as_principal(web.Principal { id: "ada", provider: "test", caps: .. })` calls every route as Ada; `web.testing.serve_with(&env, http.Options.default().host("*.ts.net"), &app, ROUTES, steps)` with a
+`auth: web.as_principal(web.Principal { id: "ada", provider: "test", caps: .. })` calls every route as Ada;
+`web.testing.serve_with(env, http.Options.default().host("*.ts.net"), &app, ROUTES, steps)` with a
 `("Host", "x.tail1.ts.net")` header and the Tailscale headers tests the `.Tailscale` provider end to end.

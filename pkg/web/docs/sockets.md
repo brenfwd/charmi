@@ -9,9 +9,10 @@ declared once, in Charmi, and the page's types come from them.
 ```charmi
 import std.http
 import std.meta.text
+import std.str.String
 import web
 
-pub const Say = struct { pub text: []u8 }
+pub const Say = struct { pub text: String }
 pub const Said = struct { pub who: []u8, pub text: []u8 }
 pub const ChatSocket = web.Socket(Say, Said)
 
@@ -23,8 +24,9 @@ fn chat(app: &App, req: &http.Request, ws: &mut ChatSocket) !void {
     defer var seat = app.rooms.join(ws, req.param("room") ?? "lobby")?
     seat.broadcast(&Said { who: who, text: "joined" })?
     while seat.recv()? is Some(say) {
+        defer say.deinit()
         seat.with_state(fn (lines) { *lines +%= 1 })
-        seat.broadcast(&Said { who: who, text: say.text })?
+        seat.broadcast(&Said { who: who, text: say.text.as_bytes() })?
     }
     seat.broadcast_others(&Said { who: who, text: "left" })?    // presence: the loop ended, the member leaves
     Ok()
@@ -32,7 +34,7 @@ fn chat(app: &App, req: &http.Request, ws: &mut ChatSocket) !void {
 
 const ROUTES = (web.socket("/chat/{room}", chat), web.spa(DIST))
 
-/// The page's types: `Say`, `Said` and the pair `Chat` (`web.write_typescript(&env, "web/src/api.ts", API_TS)`).
+/// The page's types: `Say`, `Said` and the pair `Chat` (`web.write_typescript(env, "web/src/api.ts", API_TS)`).
 pub const API_TS = text.concat(web.typescript(&[Say, Said]), web.socket_typescript("Chat", ChatSocket))
 ```
 
@@ -47,7 +49,8 @@ for await (const m of s) show(m.who, m.text);             // each `Said`; the lo
 
 The page never writes a message type or a codec: `web.typescript` declares `Say` and `Said` from the Charmi types,
 `web.socket_typescript("Chat", ChatSocket)` generates the pair `Chat` (a `SocketPair<Say, Said>`, carrying the
-std.wire codec when the types are std.wire messages, below), and `connect(Chat, url)` is typed by it.  A dropped connection is dialled again with backoff (250 ms doubling to 30 s, with jitter); messages sent while
+std.wire codec when the types are std.wire messages, below), and `connect(Chat, url)` is typed by it.  A dropped
+connection is dialled again with backoff (250 ms doubling to 30 s, with jitter); messages sent while
 it is down are kept and go out once it is back.  A close the server or page meant (1000, a refused message
 1003/1007/1008/1009, an app code 4000-4999) ends the loop for good.
 
@@ -75,6 +78,7 @@ changes (`web.SocketOptions { max_message: 4096 }`):
 | `ping_every` | 30 s | after this much silence the server pings; after another `ping_every` the client is gone (1001).  Inside the 60 s idle timeout of nginx (`proxy_read_timeout`) and of the AWS and Google Cloud load balancers, so no proxy cuts a quiet socket |
 | `origins` | none | origins besides the server's own that may open the socket (`"https://app.example"`) |
 | `protocols` | none | subprotocols the server speaks (`Sec-WebSocket-Protocol`), in its order of preference; the first one the client offers is chosen (`ws.protocol()`) |
+| `max_age` | none | the longest a socket that `watch`es its session stays open; then it closes with 1008 `"session expired"` and the client reconnects with a fresh session |
 | `codec` | `Codec.Auto` | `Auto`: JSON, or std.wire binary frames for a client that asks (below); `Json`; `Wire` (a compile error unless both types are std.wire messages) |
 
 **Origin check.** A browser always sends `Origin` on a WebSocket.  The socket opens only if that origin is the
@@ -117,10 +121,12 @@ fn board(app: &App, req: &http.Request, ws: &mut web.Socket(Up, Down)) !void { .
 
 A client that offers the `charmi.wire` subprotocol (`Sec-WebSocket-Protocol: charmi.wire`: the page's `connect`, a
 native app, a Charmi client, a bot) gets binary frames in `web.WIRE` (little-endian, LEB128 varints; a message is its
-packet id, then its fields, as `wire.encode_packet` writes it); any other client gets JSON in the same room.  The codec follows std.wire's rules for versions: a packet id `In` has no variant for closes with 1003, a
+packet id, then its fields, as `wire.encode_packet` writes it); any other client gets JSON in the same room.  The
+codec follows std.wire's rules for versions: a packet id `In` has no variant for closes with 1003, a
 malformed packet with 1007, and `ws.refusal()` says which field and byte.  Add messages under new packet ids and
 fields with `@wire.since`, so an older client keeps working; std.compat locks a message's shape
-(`wire.compat_shape`).  Text is a `String` field (`@wire.packet(1) pub const Say = struct { pub text: String }`): the socket decodes it
+(`wire.compat_shape`).  Text is a `String` field (`@wire.packet(1) pub const Say = struct { pub text: String }`): the
+socket decodes it
 as a copy in the request's allocator (`wire.decode_packet_owned`), as JSON does, so the handler owns each message,
 keeps it across `recv`s and `send`s while it holds it.  An `In` with a `[]u8` view does not compile (B0001: the view
 would borrow the socket's frame); use `String`.

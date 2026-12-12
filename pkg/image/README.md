@@ -1,7 +1,9 @@
 # image
 
 Owned images and borrowed views of `u8` or `f32` samples (gray, RGB, RGBA), with the operations a scanning or
-vision pipeline needs, and JPEG / PNG decoding.  Add it with `charmi add image` (`image = "toolchain"`).
+vision pipeline needs, and JPEG / PNG decoding.  Add it with `charmi add image` (`image = "toolchain"`).  JPEG goes
+through the vendored libjpeg-turbo, so a project that sets `[audit] deny_unsafe = true` (the `charmi new` default)
+lists the package: `allow_unsafe = ["image"]`.
 
 | Module | What it has |
 |---|---|
@@ -9,8 +11,8 @@ vision pipeline needs, and JPEG / PNG decoding.  Add it with `charmi add image` 
 | `image.geometry` | `to_gray`, `to_rgb`, `to_float`, `to_bytes`; bilinear `sample` with `Edge` modes; `remap` (dense backward map), `remap_mesh` (coarse grid of source points); `Homography.from_points`, `warp_perspective`; `resize` (`Interp.Bilinear`, `Interp.Area`) |
 | `image.filter` | separable `gaussian_blur`, `sobel`, `gradient_magnitude` |
 | `image.binary` | `threshold_sauvola` (integral images), `otsu_level` / `threshold_otsu`, `invert`, `connected_components` (labels plus bbox, area and centroid per component) |
-| `image.codec` | `decode` (sniffs JPEG / PNG, applies EXIF orientation), `decode_with` (`DecodeOptions`: gray, and a minimum size a JPEG is DCT-scaled down to while decoding), `info` (format, upright and stored size, EXIF orientation from the header alone; `Info.fit_long_side`, `Info.scale_for`), `exif_orientation`, `orient` |
-| `image.jpeg`, `image.png` | `decode_jpeg`, `decode_jpeg_with`, `encode_jpeg` (libjpeg-turbo, vendored and linked statically); `decode_png` (in Charmi, over std.compress) |
+| `image.codec` | `decode` (sniffs JPEG / PNG, applies EXIF orientation), `decode_with` (`DecodeOptions`: `gray`, a minimum size `min_width` / `min_height` a JPEG is DCT-scaled down to while decoding, and `max_shrink` to limit the factor), `info` (format, upright and stored size, EXIF orientation from the header alone; `Info.fit_long_side`, `Info.scale_for`), `sniff` (`Format`), `exif_orientation`, `orient` |
+| `image.jpeg`, `image.png` | `decode_jpeg`, `decode_jpeg_with`, `encode_jpeg(src, quality, Subsampling, &mut out)` (libjpeg-turbo, vendored and linked statically); `decode_png` (in Charmi, over std.compress) |
 
 Conventions: pixel centres are at whole coordinates; sides are at most 65535 pixels; a mask is a gray `Image(u8)`
 whose foreground is 255, and the thresholds mark the *dark* side (ink on paper) as foreground.  Most operations
@@ -21,7 +23,6 @@ are also methods of `View(T)`, so a pipeline reads left to right.
 ```charmi
 import image
 import image.binary
-import image.Connectivity
 import std.mem.Allocator
 
 /// Draws a red box around every ink blob of a page photo that is bigger than a speck.
@@ -32,7 +33,7 @@ fn outline_blobs(alloc: Allocator, jpeg_bytes: []u8) !image.Image(u8) {
     defer gray.deinit()
     var ink = binary.threshold_sauvola(alloc, gray.view(), 25, 0.3)?   // robust to uneven lighting
     defer ink.deinit()
-    var blobs = binary.connected_components(alloc, ink.view(), Connectivity.Eight)?
+    var blobs = binary.connected_components(alloc, ink.view(), image.Connectivity.Eight)?
     defer blobs.deinit()
     for c in blobs.stats.iter() {
         if c.area >= 20 { photo.draw_rect(c.x, c.y, c.width, c.height, 2, &[255u8, 0, 0]) }
@@ -49,8 +50,10 @@ target).
 
 ```charmi
 import image
+import std.mem.Allocator
 
-/// The box `[x, y, width, height]` (full-resolution pixels) of the first ink blob of a photo, found on a 1280-pixel decode.
+/// The box `[x, y, width, height]` of the first ink blob of a photo, in full-resolution pixels, found on a
+/// 1280-pixel decode.
 fn first_blob(alloc: Allocator, bytes: []u8) ![4]u32 {
     let info = image.info(bytes)?                         // header only: upright size, orientation
     let options = info.fit_long_side(1280)                // decode at the smallest scale that keeps 1280 px
@@ -74,14 +77,20 @@ For a PNG, or an image smaller than the target, `scale` is 8/8 and the decode is
 To straighten the page instead, map its four corners onto a rectangle and warp:
 
 ```charmi
-import image.Edge
-import image.Homography
-import image.Point
-
-let corners = [Point { x: 412.0, y: 230.0 }, Point { x: 2890.0, y: 310.0 }, Point { x: 2950.0, y: 3920.0 }, Point { x: 350.0, y: 3880.0 }]
-let page = [Point { x: 0.0, y: 0.0 }, Point { x: 1699.0, y: 0.0 }, Point { x: 1699.0, y: 2199.0 }, Point { x: 0.0, y: 2199.0 }]
-let h = Homography.from_points(corners, page) ?? return Err(...)
-var flat = photo.view().warp_perspective(alloc, h, 1700, 2200, Edge.Clamp)?
+let corners = [
+    image.Point { x: 412.0, y: 230.0 },
+    image.Point { x: 2890.0, y: 310.0 },
+    image.Point { x: 2950.0, y: 3920.0 },
+    image.Point { x: 350.0, y: 3880.0 },
+]
+let page = [
+    image.Point { x: 0.0, y: 0.0 },
+    image.Point { x: 1699.0, y: 0.0 },
+    image.Point { x: 1699.0, y: 2199.0 },
+    image.Point { x: 0.0, y: 2199.0 },
+]
+let h = image.Homography.from_points(corners, page) ?? return Err(image.ImageError.BadSize)
+var flat = photo.view().warp_perspective(alloc, h, 1700, 2200, image.Edge.Clamp)?
 defer flat.deinit()
 ```
 

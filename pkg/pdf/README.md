@@ -12,21 +12,19 @@ Add it with `charmi add pdf` (`pdf = "toolchain"`).  The guide is [docs/pdf.md](
 | `pdf.jpeg` | `jpeg_info`: an 8-bit baseline/progressive DCT JPEG's size, components and Adobe APP14 `color_transform` |
 | `pdf.text` | PDF numbers and strings, UTF-8 to WinAnsi, full standard-14 Helvetica widths, WinAnsi & Type0 ToUnicode CMaps |
 
-Writing only: reading and parsing PDFs is a later slice.
+Writing only: reading and parsing PDFs is not supported.
 
 ## Example: a searchable scan
 
 ```charmi
 import pdf
-import pdf.Scan
-import pdf.Word
 import std.collections.List
 import std.mem.Allocator
 
 /// Builds one A4 PDF page in memory: the JPEG photo fitted inside 1 cm margins, with OCR words on top.
-fn scan_to_pdf(alloc: Allocator, photo: []u8, words: []Word) pdf.PdfError!List(u8) {
+fn scan_to_pdf(alloc: Allocator, photo: []u8, words: []pdf.Word) pdf.PdfError!List(u8) {
     pdf.to_bytes(alloc, fn |photo, words| (doc) {
-        doc.scan_page(pdf.A4, Scan { jpeg: photo, words: words, margin: pdf.cm(1.0) })
+        doc.scan_page(pdf.A4, pdf.Scan { jpeg: photo, words: words, margin: pdf.cm(1.0) })
     })
 }
 ```

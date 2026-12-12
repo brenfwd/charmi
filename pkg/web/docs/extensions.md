@@ -22,17 +22,17 @@ const ROUTES = web.secure((
     web.spa(WEB),                                // adds every extension's <head> snippet to the page
 ))
 
-pub fn main(env: &Env) !void {
+fn run(env: &Env, opts: &Options) !void {
     ...
-    defer var app = App { auth: web.Auth.chain(&[.Localhost]) }
-    defer let _open = web.open_extensions(App, &env, &mut app, web.data_dir(opts.db))?   // closes them when dropped
-    http.serve_with(&env, opts.listen, &app, ROUTES)
+    var app = App { auth: web.Auth.chain(&[.Localhost]) }
+    defer let _open = web.open_extensions(App, env, &mut app, web.data_dir(opts.db))?   // closes them when dropped
+    http.serve_with(env, opts.listen, &app, ROUTES)
 }
 ```
 
-Before (`errors` today, five edits): a `charmi.toml` dependency, `pub errors: errors.Store`, a `errors.Store.open(&env,
-"errors.db", errors.Options {})?` plus a database-path setting, `errors.routes()` in the route tuple, and
-`web.spa_with(WEB, web.SpaOptions.default().with(errors.client()))`.  After: the toml dependency and one field.
+Without extensions each package costs five edits: a `charmi.toml` dependency, a state field, opening its store with a
+database path, its routes in the route tuple, and its snippet in `web.SpaOptions`.  With them, the toml dependency and
+one field.
 
 ## What the app decides
 
@@ -75,7 +75,7 @@ installed.  Everything else is optional and found by name at compile time (as st
 | Declares | Used by |
 |---|---|
 | `pub fn routes() R` (a route, or a tuple of routes) | `web.extensions(S)` |
-| `pub const HEAD: []u8` (HTML for `<head>`) | `web.spa`, `web.spa_with` |
+| `pub const HEAD: []u8` or `pub fn head(comptime ctx: web.ExtContext) []u8` (HTML for `<head>`) | `web.spa`, `web.spa_with` |
 | `pub fn open(self: &mut Self, env: &Env, dir: []u8) !void` | `web.open_extensions` |
 | `pub fn close(self: &mut Self) void` | the guard, and an `open` that failed later |
 | `HTTP_FAILURES` and `failed(..)`, `HTTP_OBSERVER`, ... | std.http, as for any state field |
@@ -83,13 +83,14 @@ installed.  Everything else is optional and found by name at compile time (as st
 What it owns lives in a `web.Slot(T)`: a free, defaulted handle to one heap-held `T` (a linear `Store`, say; `T`
 needs `deinit(self: Self) void`, and holds owned data only, not borrowed slices).  Because a `Slot` is free and
 defaulted, the app builds no value for the field.  Handlers read it through the state they are given: `S` is the
-app's state, and the extension finds its own field by type (see `pkg/errors/src/serve.charmi`, `store_of`).
+app's state, and the extension finds its own field by type (see `pkg/errors/src/serve.charmi`, `store_of`).  A trimmed
+`errors.ExtWith`:
 
 ```charmi
 pub fn ExtWith(comptime c: Config) type {
     struct {
         pub const WEB_EXT: bool = true
-        pub const HEAD: []u8 = client_with(c.client).head
+        pub fn head(comptime ctx: web.ExtContext) []u8 { client_with(c.client).head }
         pub slot: web.Slot(Store) = web.Slot(Store) {},
         pub path: ?[]u8 = None,
         pub fn routes() (..) { errors_routes() }
@@ -99,4 +100,4 @@ pub fn ExtWith(comptime c: Config) type {
 }
 ```
 
-A test builds the state and adopts a store of its own (a manual clock, `:memory:`): `app.errors.adopt(&env, store)?`.
+A test builds the state and adopts a store of its own (a manual clock, `:memory:`): `app.errors.adopt(env, store)?`.

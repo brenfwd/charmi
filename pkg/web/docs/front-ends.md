@@ -48,7 +48,8 @@ One catch-all route.  For a request it did not leave to an earlier route it answ
 
 Every answer carries `X-Content-Type-Options: nosniff`.
 
-`index.html` gets `<script src="/_web/client.js">` (not deferred, so an inline script may call `charmi` at once) before its first script, under its own ETag.  `web.spa_with(DIST,
+`index.html` gets `<script src="/_web/client.js">` (not deferred, so an inline script may call `charmi` at once)
+before its first script, under its own ETag.  `web.spa_with(DIST,
 opts)` changes the index page, the API prefix, the assets directory or the injection (`web.SpaOptions.default()`
 and the fields to change).
 
@@ -73,14 +74,15 @@ one, so a deploy (or `charmc run` after an edit) reloads every open tab.  Set `c
 page to keep a draft or a scroll position.  Under a controlling service worker a plain reload would load the old
 precached app, so the client first asks the registration to `update()`, then reloads on `controllerchange` (the new
 worker must `skipWaiting` and claim its clients: `web.pwa`'s does, workbox needs `skipWaiting: true, clientsClaim:
-true`), or after four seconds anyway (a fallback for a worker that never takes control, not a setting); it reloads at most once.  An app with state a reload would lose chooses
+true`), or after four seconds anyway (a fallback for a worker that never takes control, not a setting); it reloads at
+most once.  An app with state a reload would lose chooses
 the moment itself: `Manifest.update(web.Update.Prompt)` (below).
 
 ### A live channel: `web.Live(T)`
 
 ```charmi
-var app = App { live: web.Live(Board).init(&env, DIST)? }   // DIST: its streams carry the build id
-defer app.deinit()          // App's own deinit destructures it: `let App { live } = self; live.deinit()`
+defer var app = App { live: web.Live(Board).init(env, DIST)? }   // DIST: its streams carry the build id
+// (App's own `deinit` destructures it: `let App { live } = self; live.deinit()`)
 ...
 app.live.publish(&board)?        // from any handler, background task, fiber or thread
 ```
@@ -99,7 +101,8 @@ random per channel, so a restarted server never mistakes an old run's id for its
 `InvalidValue` is a value with no JSON form (a NaN), and `live.Hub.publish_json` refuses text with a CR or LF (it
 would forge SSE fields).  Streams end at once when the server
 stops (`req.stop()`) or the channel closes (`live.shut()`).  `web.LiveOptions` sets the history, the client limit
-(past it a client gets `retry:` and no event, so its `EventSource` reconnects 5 s later; a 503 would end it for good), the keep-alive and the greeting; `Live(T).init_with(&env, None, opts)` makes a channel with no build id.
+(past it a client gets `retry:` and no event, so its `EventSource` reconnects 5 s later; a 503 would end it for good),
+the keep-alive and the greeting; `Live(T).init_with(env, None, opts)` makes a channel with no build id.
 
 #### Following the database: `live.follow(&source, f)`
 
@@ -113,7 +116,7 @@ const App = struct { commits: Shared(Notify), live: web.Live(Board), .. }   // c
 
 fn board(app: &App) !Board { .. }                // read the current state
 
-http.serve_with_task(&env, addr, &app, ROUTES, app.live.follow(&app.commits, board))?
+http.serve_with_task(env, addr, &app, ROUTES, app.live.follow(&app.commits, board))?
 ```
 
 The source is a `sync.Notify` (a `Shared(Notify)` such as `sqlite.Conn.commits()`) or a `sync.Watch`.  Commits
@@ -131,7 +134,8 @@ reachable from the listed types, in the shapes std.json writes: an `interface` p
 skips applied, an option `T | null`), a string union per plain enum, `{ Variant: payload }` members for variants with
 a payload, `number`, `boolean`, `string`, `T[]`, tuples and `Record<string, V>`.  A 64-bit integer (`u64`, `i64`)
 anywhere in a field is a compile error at the field: `JSON.parse` rounds it past 2^53, so an id would silently name
-another row.  Send it as text (a `String` field) or narrow it to `u32` or `i32`; `usize` stays `number`.  `web.write_typescript(&env, path,
+another row.  Send it as text (a `String` field) or narrow it to `u32` or `i32`; `usize` stays `number`.
+`web.write_typescript(env, path,
 API_TS)?` writes it only when it changed; call it from a flag of the program (`--emit-ts web/src/api.ts`) and check the
 file in, so a CI step `app --emit-ts web/src/api.ts && git diff --exit-code` catches a front end out of date.  A field
 with no JSON form is a compile error naming the type and the field path.
@@ -156,7 +160,8 @@ own replaces it.  `sw.js` is served `no-cache` with `Service-Worker-Allowed: /`.
 compile error at the `web.Icon.png(..)` that names it.
 
 By default a new build's worker takes over at once and the page reloads (`web.Update.Reload`).  An app with state a
-reload would lose (an editor, a form in progress) sets `.update(web.Update.Prompt)`: the new worker installs but waits, the page
+reload would lose (an editor, a form in progress) sets `.update(web.Update.Prompt)`: the new worker installs but
+waits, the page
 never reloads by itself, and tells the app instead:
 
 ```ts
@@ -167,7 +172,8 @@ if (charmi.updateReady) { /* the event fired before this script ran */ }
 `charmi.update()` activates the waiting worker (resolves `false` when none waits) and the page reloads once, when the
 worker controls it; save state first.  `web.Update.Manual` waits the same way and announces nothing: the browser's
 own behavior, for an app that drives the service worker registration itself.  The client tag carries the policy's name
-(`data-update="prompt"`), so a page that writes its own tag copies it.  The page can also `postMessage({type: "skip-waiting"})` to the waiting worker
+(`data-update="prompt"`), so a page that writes its own tag copies it.  The page can also `postMessage({type:
+"skip-waiting"})` to the waiting worker
 (`navigator.serviceWorker.getRegistration()`) in a client of its own.  For an install button of your own, cancel the
 `charmi:install-ready` event (the browser's `beforeinstallprompt`) and call `charmi.install()` from the click:
 
@@ -177,11 +183,10 @@ installButton.onclick = () => charmi.install();   // "accepted" | "dismissed" | 
 addEventListener("charmi:installed", () => { installButton.hidden = true; });   // the browser's `appinstalled`
 ```
 
-The manifest follows the W3C fields: `.id(..)`, `.scope(..)`, `.lang(..)`, `.dir(..)`, `.display_override(&[..])`,
-`.category(..)`, `.shortcut(web.Shortcut.to("New note", "/new"))` and `.screenshot(web.Screenshot.png("shot.png", 1280,
-720).wide())` (a screenshot not in the tree is a compile error, like an icon).
+The manifest follows the W3C fields: `.id(..)`, `.scope(..)`, `.lang(..)`, `.display_override(&[..])` and
+`.category(..)`.
 
-### Authentication: Tailscale, signed sessions and OIDC
+### Authentication: signed sessions, OIDC and Tailscale
 
 One mechanism ties these together (auth.md): `auth: web.Auth.chain(&[.Tailscale, .Session, .Bearer, .Localhost])`
 in the server's state, `web.secure(ROUTES)` to deny by default, and handlers that take `who: &web.Principal`.  The
