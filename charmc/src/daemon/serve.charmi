@@ -5,7 +5,8 @@
 // The loop: accept every waiting connection (peer uid checked, request read, job queued in `daemon.sched`), then
 // start the next job the scheduler picks: interactive before batch, least-served client first.  A client that has
 // gone before its job starts is dropped.  Disk is the truth: before a job runs, the workspace's sources are stat-ed
-// and their fingerprint compared with the one its state was built from; any difference starts a fresh state.
+// and their fingerprint compared with the one its state was built from: edited files keep the state, their open
+// documents re-read; a file added, removed or renamed, or a changed `charmi.toml`, starts a fresh state.
 // Memory: after each job the process RSS is held under the budget by dropping the least recently used workspace
 // states, and everything is shed above 70% of the cgroup's limit.  It exits after `IDLE_MS` without a request, when
 // asked to stop (draining the queue first), or when its binary is replaced; it unlinks its socket under the start
@@ -63,7 +64,7 @@ const Workspace = struct {
     pub root: List(u8),
     pub srv: Server,
     /// The fingerprint of the sources `srv` has seen.
-    pub fp: u64,
+    pub fp: Fingerprint,
     pub last_used: u64,
     pub jobs: u64,
 
@@ -131,6 +132,8 @@ const State = struct {
     pub served: u64,
     pub dropped: u64,
     pub fresh_states: u64,
+    /// States kept across an edit, their open documents re-read (`workspace_for`).
+    pub resynced_states: u64,
     pub stats_walked: u64,
     pub budget: u64,
     pub stopping: bool,
@@ -153,6 +156,7 @@ const State = struct {
             served: _,
             dropped: _,
             fresh_states: _,
+            resynced_states: _,
             stats_walked: _,
             budget: _,
             stopping: _,
@@ -183,13 +187,22 @@ fn mix_bytes(h: u64, s: []u8) u64 {
 
 fn is_source(name: []u8) bool { mem.ends_with(u8, name, ".charmi") or name == "charmi.toml" }
 
-/// Folds every `.charmi` file and `charmi.toml` under `dir` (path, size, mtime, inode) into `h`; `walked` counts
-/// the files stat-ed.  Hidden directories and build output are skipped.
+/// What a workspace's sources looked like: `shape` hashes which source files there are (and each `charmi.toml`'s
+/// stat), `full` also every file's size, mtime and inode.  Only `full` changed: some files were edited, and the warm
+/// state is kept with its open documents re-read (`client.resync`); `shape` changed: a fresh state.
+const Fingerprint = struct {
+    pub shape: u64,
+    pub full: u64,
+}
+
+const FNV_BASIS: u64 = 0xcbf29ce484222325
+
+/// Folds every `.charmi` file and `charmi.toml` under `dir` into `fp`; `walked` counts the files stat-ed.  Hidden
+/// directories and build output are skipped.
 @recursive(max_depth = 64)
-fn walk(dir: &mut List(u8), h: u64, walked: &mut u64) Abort!u64 {
+fn walk(dir: &mut List(u8), fp: &mut Fingerprint, walked: &mut u64) Abort!void {
     defer var names = List(u8).init(dir.alloc)
-    if csys.list_dir(dir.as_slice(), &mut names) != 0 { return Ok(h) }
-    var x = h
+    if csys.list_dir(dir.as_slice(), &mut names) != 0 { return Ok() }
     var rest = names.as_slice()
     while rest.len > 0 {
         let z = mem.index_of(u8, rest, 0) ?? rest.len
@@ -203,18 +216,20 @@ fn walk(dir: &mut List(u8), h: u64, walked: &mut u64) Abort!u64 {
             Some(st) => {
                 let is_dir = st.mode & 0o170000 == 0o040000
                 if is_dir and not skipped(name) {
-                    x = walk(dir, x, walked)?
+                    walk(dir, fp, walked)?
                 } else if not is_dir and is_source(name) {
                     *walked +%= 1
-                    x = mix_bytes(x, dir.as_slice())
-                    x = mix(mix(mix(x, st.size), st.mtime_ns.truncate(u64)), st.ino)
+                    let stat = mix(mix(mix(FNV_BASIS, st.size), st.mtime_ns.truncate(u64)), st.ino)
+                    fp.shape = mix_bytes(fp.shape, dir.as_slice())
+                    if name == "charmi.toml" { fp.shape = mix(fp.shape, stat) }
+                    fp.full = mix(mix_bytes(fp.full, dir.as_slice()), stat)
                 }
             },
             None => {},
         }
         dir.truncate(keep)
     }
-    Ok(x)
+    Ok()
 }
 
 fn skipped(name: []u8) bool {
@@ -226,16 +241,17 @@ fn skipped(name: []u8) bool {
 
 /// The fingerprint of `root` and of the std tree (when it lies outside `root`).  `readdir` order is stable while a
 /// directory is unchanged, and any change to it changes the fingerprint anyway.
-fn fingerprint(alloc: mem.Allocator, root: []u8, std: []u8, walked: &mut u64) Abort!u64 {
+fn fingerprint(alloc: mem.Allocator, root: []u8, std: []u8, walked: &mut u64) Abort!Fingerprint {
     defer var dir = List(u8).init(alloc)
     add(&mut dir, root)?
-    var h = walk(&mut dir, 0xcbf29ce484222325, walked)?
+    var fp = Fingerprint { shape: FNV_BASIS, full: FNV_BASIS }
+    walk(&mut dir, &mut fp, walked)?
     if std.len > 0 and not mem.starts_with(std, root) {
         dir.clear()
         add(&mut dir, std)?
-        h = walk(&mut dir, h, walked)?
+        walk(&mut dir, &mut fp, walked)?
     }
-    Ok(h)
+    Ok(fp)
 }
 
 /// The workspace `cwd` belongs to: the nearest ancestor holding `.git` or `.jj` (one state per checkout or
@@ -361,15 +377,21 @@ fn enforce_memory(env: &Env, st: &mut State) Abort!void {
 // ---------------------------------------------------------------------------
 // Jobs.
 
-/// The warm state for `root` matching fingerprint `fp`: the cached one, or a fresh one in its place.
-fn workspace_for(env: &Env, st: &mut State, root: []u8, fp: u64) Abort!usize {
-    let all = st.workspaces.as_slice()
-    for i in 0..all.len {
-        if all[i].root.as_slice() == root {
-            if all[i].fp == fp { return Ok(i) }
-            if st.workspaces.remove(i) is Some(old) { old.deinit() }
-            break
+/// The warm state for `root` matching fingerprint `fp`: the cached one (its open documents re-read when only file
+/// contents changed), or a fresh one in its place.
+fn workspace_for(env: &Env, st: &mut State, root: []u8, fp: Fingerprint) Abort!usize {
+    for i in 0..st.workspaces.len() {
+        let ws = st.workspaces.as_mut_slice().get_mut(i) ?? break
+        if ws.root.as_slice() != root { continue }
+        if ws.fp.full == fp.full { return Ok(i) }
+        if ws.fp.shape == fp.shape {
+            st.resynced_states +%= 1
+            client.resync(env, &mut ws.srv)?
+            ws.fp = fp
+            return Ok(i)
         }
+        if st.workspaces.remove(i) is Some(old) { old.deinit() }
+        break
     }
     st.fresh_states +%= 1
     errdefer var r = List(u8).init(st.alloc)
@@ -441,6 +463,7 @@ fn status_text(env: &Env, st: &State, out: &mut List(u8)) Abort!void {
     put_line(out, "builds started: ", st.started_runs)?
     put_line(out, "builds cancelled (client gone): ", st.cancelled_runs)?
     put_line(out, "fresh states: ", st.fresh_states)?
+    put_line(out, "states kept across an edit: ", st.resynced_states)?
     put_line(out, "files stat-ed: ", st.stats_walked)?
     put_line(out, "rss MiB: ", rss_bytes(env) / (1024 * 1024))?
     put_line(out, "budget MiB: ", st.budget / (1024 * 1024))?
@@ -895,6 +918,7 @@ fn new_state(env: &Env, exe: List(u8), budget: u64, status_path: List(u8)) State
         served: 0,
         dropped: 0,
         fresh_states: 0,
+        resynced_states: 0,
         stats_walked: 0,
         budget: budget,
         stopping: false,
