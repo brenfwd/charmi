@@ -79,6 +79,7 @@ send reply
   error, so a frame never splits in two on the wire.
 - `pipe.Datagrams(max)` takes `feed_datagram` and gives `next_datagram` for UDP-like transports. A stream
   stack's `feed` is a compile error there, because it would lose the boundaries.
-- With a socket use `link.fill(dyn io.Reader(&mut conn))?` and `link.flush_to(..)` as in page 34.
+- With a socket, `rx.fill(&mut conn)?` reads once into the stack (0 is the end of the stream) and
+  `rx.flush_to(&mut conn)?` sends its output, as on [page 34](34-stream-pipelines.md).
 
 Previous: [WebAssembly](46-webassembly.md) | [Index](README.md) | Next: [Switching protocols](48-protocol-upgrade.md)

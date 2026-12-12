@@ -71,7 +71,6 @@ import textkit.count
 pub fn main(env: &Env) !void {
     var out = env.stdout()
     out.println("area {}, vowels {}", shapes.area(3, 4), count.vowels("education"))?
-    Ok()
 }
 ```
 
@@ -97,15 +96,16 @@ test result: ok. 1 passed; 0 failed; 0 filtered out
 
 - `members = ["crates/*"]` is a glob, so `charmi new crates/NAME` adds a member with nothing else to edit. A member
   that depends on another names it with a path: `geometry = { path = "../geometry" }`.
-- `charmi run -p app` picks one member. `charmi build` builds every program member; `charmi test` tests every
-  member and ends with a summary naming any that failed.
+- `charmi run -p app` picks one member. `charmi build` builds every program member (a library is skipped:
+  `charmi test` checks it); `charmi test` tests every member and ends with a summary of each member's result (on
+  stderr).
 - Members are listed in alphabetical order; `app` has no tests, which is fine. `charmi new crates/NAME` creates a
   member.
 - `-j N` (or `--jobs N`) works on `build`, `check` and `test`: `N` members at a time, each in its own process. The
   output stays in member order, so it does not depend on which finished first, and `-j auto` picks the CPU count
-  as far as memory holds. A compile takes 1.5 to 3 GB, so `-j` is also how you spend memory on speed.
+  as far as memory holds. Each member compiles in its own process, so `-j` also spends memory on speed.
 - `build` and `check` stop starting members after the first failure and say so:
-  `note: stopped after a failure; 2 packages not built (geometry, textkit)`.
+  `note: stopped after a failure; 1 package not checked (textkit)` (`not built` for `build`).
   `--keep-going` finishes the rest and reports every error. `test` always reports every member.
 - `charmi build --workspace --exclude lint` and `charmi tree -p app` select members; see
   [Getting started](../getting-started.md) for the rest.

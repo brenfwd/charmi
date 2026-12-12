@@ -50,7 +50,7 @@ demo
 
 ```text
 error[N0001]: cannot find value `io` in this scope
-  = help: add `import std.io`
+  = help: `io` is a standard-library module: add `import std.io` (spec 7.6)
 ```
 
 - std's own modules have no prelude: they import what they use.

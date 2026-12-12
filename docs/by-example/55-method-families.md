@@ -82,4 +82,4 @@ hello, world; hello, stranger; 2 calls
 Like Ruby's `method_missing`, but checked: every method exists at compile time, with its own signature.  Rust
 needs a macro (or a build script) for this and Swift a `@dynamicMemberLookup` that loses the argument types.
 
-Previous: [Select](54-select.md) | [Index](README.md)
+Previous: [Select](54-select.md) | [Index](README.md) | Next: [Valgrind client requests](56-valgrind.md)

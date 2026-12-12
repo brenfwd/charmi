@@ -3,7 +3,7 @@
 `@cli.app(instances)` turns one daemon binary into many independent instances, each selected with `--instance NAME`
 (or `$NAME_INSTANCE`). Every instance reads `NAME.toml` beside its own `I.toml` for shared defaults, keeps
 `@cli.arg(per_instance)` settings in its own file, and gets isolated state, log, and cache directories via
-`app.dirs(&env)`. Adding `service` (and optionally `label = "com.example"` for macOS) exposes the generated
+`app.dirs(env)`. Adding `service` (and optionally `label = "com.example"` for macOS) exposes the generated
 `NAME service install|uninstall|list [INSTANCE]` subcommand for systemd, launchd, and Windows SCM.
 
 ```charmi

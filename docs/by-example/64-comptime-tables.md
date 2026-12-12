@@ -50,11 +50,11 @@ owner 2: rows 2..5
 ```
 
 - The rows can come from code instead of a literal: a `comptime` block that pushes onto a `std.meta.list.List(Row)`
-  (parsed JSON, a CSV, `@embed_file` data). A table of 27,000 rows checks in about two minutes and 1.5 GB today
-  (the sort of an `Index` dominates); the arrays are the same read-only data either way.
+  (parsed JSON, a CSV, `@embed_file` data). The arrays are the same read-only data either way.
 - `charmi build --emit-llvm=out.ll` shows each array as a `private constant`, and there is no `llvm.global_ctors`.
-- A column is a method (`blocks.name()`), because a type with one field per column needs `std.meta.Struct`, which
-  is planned. A duplicate key in `index` is a compile error; an `Index` takes integer, `bool` and `[]u8` keys.
-- Raising the comptime quota for a big table is done for you (`@set_eval_quota`, spec 6.1).
+- A column is a method (`blocks.name()`), not a field. A duplicate key in `index` is a compile error; an `Index`
+  takes integer and `[]u8` keys (a `bool` key is T0006: it has no `<`).
+- Comptime evaluation has no step quota (spec 6.1), so a big table needs no setting; only the evaluator's memory cap
+  limits it.
 
 Previous: [The prelude](63-the-prelude.md) | [Index](README.md) | Next: [Multi-instance services](65-multi-instance.md)

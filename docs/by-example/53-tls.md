@@ -67,8 +67,8 @@ $ charmi run
   `close()`
   sends the TLS close_notify.  A config is linear (`deinit`) and cheap to `clone()`, so make one and reuse it.
 - Failures are `TlsError` values: `CertVerify(reason)` (an untrusted, expired or wrong-host chain), `Handshake(failure)`
-  (not TLS, no shared version, cipher or ALPN, an alert), and `{}` prints each with the host and advice;
-  `Rejected` (a `PeerVerifier` hook said no), `Io(e)`, `Crypto(e)` and `Closed`.  Match the ones you handle.
+  (not TLS, no shared version, cipher or ALPN, an alert), `Rejected` (a `PeerVerifier` hook said no), `Io(e)`,
+  `Crypto(e)` and `Closed`.  `{}` prints each with the host and advice.  Match the ones you handle.
 - A server is `tls.ServerConfig` (`from_pem` or a builder with SNI identities and `client_auth`) and `cfg.accept(..)`;
   `tls.Session` is the same engine without I/O, and `tls.Conn` drives it from a `std.event.Poller`.
 - `read` returns 0 only at the peer's close_notify.  A single `read` may return part of a record: for lines, wrap the

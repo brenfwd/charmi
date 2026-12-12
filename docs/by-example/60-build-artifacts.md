@@ -18,7 +18,7 @@ const Args = struct {
     loud: bool,
 }
 
-// A man page computed from the type at compile time (std.cli will generate the real one).
+// A man page computed from the type at compile time (`cli.parse` emits the real one).
 fn man_page(comptime T: type) []u8 {
     text.fmt(".TH GREET 1\n.SH NAME\ngreet \\- reads {}\n", (T.name,))
 }
