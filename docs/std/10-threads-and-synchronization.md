@@ -45,7 +45,7 @@
   The first error cancels the scope (`g.cancel_signal()` fires) and is the
   call's result once every thread has ended; else the body's result as an
   `E!T` (a body using `?` gives its own).  `E` is free: later errors are
-  dropped (docs/by-example/61-fallible-scopes).
+  dropped ([by example 61](../by-example/61-fallible-scopes.md)).
 * `thread.Scope.init(alloc)` makes a linear scope (the lower level); `s.spawn(stack_size,
   closure)` starts a scoped thread whose closure may borrow from the
   enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
