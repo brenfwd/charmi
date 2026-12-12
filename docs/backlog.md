@@ -38,9 +38,7 @@ safety, composable, autocompleted, lean output; plus compile speed.
 
 ## Diagnostics
 
-- **Missing helps** (T0001 / N0001 and others): a `!void` body ending in `x?` or `let` ("end with the call without `?`,
-  or `Ok()`"); `xs[i]` on a `List` (name `xs.get(i)`); `out.println(42)` T0004 and `out.println(&s)` with `s: Str`;
-  `u.eq("abc")` (`&Str` against `&[3]u8`); fmt-width N0001 inside a closure; N0001 for `String` / `Str` ("import
+- **Missing helps** (T0001 / N0001 and others): `u.eq("abc")` (`&Str` against `&[3]u8`); fmt-width N0001 inside a closure; N0001 for `String` / `Str` ("import
   std.str.String"); capture-list N0001; T0001 arity help for a payload constructor where `fn(u32)` is expected; T0108
   for a bare `E.A` statement; L0001 of `build` with a linear field without `deinit` (say add one); by-value `match o {
   Some("x") .. }` with `o: ?String` L0004 (say match `&o`); `if c { Ok(1) } else { Err(E.A) }` T0002 and the literal
@@ -58,6 +56,8 @@ safety, composable, autocompleted, lean output; plus compile speed.
   names `log_line`, not the macro; bare `Log.line(m, ..)` N0004 should say "a method macro: call it as `m.line(..)`";
   a `t: &T` receiver's `dyn &Log` T0001 should say `&mut`; a plain expression for a fixed `Ast` parameter should help
   with `expect_eq({ 1 })`; unknown reflection-row member N0003 should list the row's members.
+- **`for x in &mut xs` with `xs: &mut List(T)`** reports T0602 and then a T0001 about `&mut &mut List`; the help should
+  say `for x in xs`.
 - **Flow-fact leftovers.**  `math.min(usize, a.len, b.len)` is not proven; P0001's help after a kill ("test the index
   after the change"); the T0001 `for` help is one long clause; never-taken `?? &` fallbacks need range facts kept across
   a loop or in a struct.
@@ -84,8 +84,7 @@ safety, composable, autocompleted, lean output; plus compile speed.
   resolves callees by name before the receiver's type is known.  A multi-line `\\` string is not taken for a format
   (`io.line_call` tests the first character for `"`).
 - **Tail-result error lifting and a reflective variant builder.**  `Ok(x?)` at a function tail; `@from` constructor
-  mismatches and `CE.W` discard warnings; `meta.build_variant` with partial linear cleanup; `std.cli`'s
-  `gen_commands` / `gen_unit_variant` moving to `build_variant`.
+  mismatches and `CE.W` discard warnings; `meta.build_variant` with partial linear cleanup.
 - **`build(P, ..)` partial linear cleanup.**  `build` reads fields into hidden locals with an `errdefer` disposing each
   when a later field fails (L0001 today, `tests/reject/l0001_build_linear_partial.charmi`); then std.wire's
   `linear_message` check lifts, and `gen_decode` supports linear fields.
@@ -95,8 +94,7 @@ safety, composable, autocompleted, lean output; plus compile speed.
   helpers); charmc's IR builder `fb.binop(op, l, r, "")`; a method named after a built-in type (`fn i64(..)` is N0002
   though `fb.i64(0)` is unambiguous).
 - **Closures.**  A capture initializer `|var c = 0|`; a closure-bound parameter whose call takes `&mut self` needs
-  `var f = f` in the callee (implicit mutable copy or a `var` parameter); `ok_or` / `ok_or_else` take no hint from a
-  `let` annotation; a `void` closure accepts a trailing value (decide whether a non-`void` tail in a `void` body is an
+  `var f = f` in the callee (implicit mutable copy or a `var` parameter); a `void` closure accepts a trailing value (decide whether a non-`void` tail in a `void` body is an
   error); `fn |caps| { .. }` without `()`; per-path captures (`fn |&mut s| () { s.x += 1 }` borrows all of `s`; a
   capture-list path `fn |&mut s.x|` or by-use narrowing would borrow `s.x` only).
 - **A `Cancel` passed into a scope body from outside and taken by a thread is C0005**: its `&Channel` may hold a
@@ -105,24 +103,18 @@ safety, composable, autocompleted, lean output; plus compile speed.
 - **Closure `Sync` for user `linear struct`s.**  `Shared(MyStruct)` cannot cross threads; a user-declarable
   "immutable through `&`" marker or a derived `Sync` for linear structs of `Sync` parts (sockets are linear structs
   whose `&self` methods do I/O: needs a design).
-- **Recursive comptime builders** with lazily evaluated arguments.
 - **Arena moves.**  `mem.replace(T, &mut x, T.init(alloc))` pairs appear where a struct cannot hold a `&mut` across
   calls; a view struct with `&mut` fields would remove them.  `mem.dispose(T, x)` on `?T` (`o.consume(..)` covers it).
-- **Distinct types and units.**  `.niche` without `= N` meaning the base's MAX; the range analysis ignores niches;
+- **Distinct types and units.**  The range analysis ignores niches;
   `d / d` of `.additive` (T1102) waits for units; `f64 in m` units are scoped.
-- **Strings.**  `Str.from_ascii`; comptime `fmt` to `[]u8` when all arguments are comptime-known.
+- **Strings.**  Comptime `fmt` to `[]u8` when all arguments are comptime-known.
 - **Struct spread for views.**  A view over `i.*` repeats the table's columns in its struct; embedding the table's
   struct (`pub item: Item`) needs the row decoder to build a nested struct value from reflection.
 
 ## Standard library
 
-- **`std.cli`.**  A rest positional that takes every remaining word (a view of argv, no allocation) with help, usage
-  (`OP...`), completions and `--` handling (today a variable-length operand list is one quoted string); an optional
-  subcommand (`@cli.arg(subcommand) cmd: ?Command`, so "no command" is a value; C0005 at the field today, and a
-  program adds an explicit `Idle` variant); repeated options (`List(T)` for `--tag a --tag b`) and bundled short
-  switches (`-abc`).
 - **`std.pipe`.**  `Reject.Invalid(209)` has no expected value; compression allocates per frame (a `Zlib` decoder per
-  frame, level fixed at 1 until `Zlib.at`); linear layers in `Switch`; Translate and Tap do not descend into dispatch
+  frame); linear layers in `Switch`; Translate and Tap do not descend into dispatch
   payloads; a user layer's `LEVEL` in hover; user framers / `Lines` / `Delimited`; masking as a frame layer;
   `send(writer)` keeping an offset; `feed` copies from a read buffer (spare-capacity `fill`); a failing-socket
   regression test for the advanced cipher.
@@ -144,8 +136,7 @@ safety, composable, autocompleted, lean output; plus compile speed.
   `String` needs `$(s.as_bytes())` (the generated `run` should take the argument's type).
 - **Std prelude.**  `fmt` is not in the prelude (`import std.str.fmt` appears in most programs); `charmi fix --imports`
   does not remove unused imports, for lack of an unused-import diagnostic.
-- **Flat helpers.**  `Str.lit(` and `dyn io.Writer(` sites in std and the examples move to the flat forms; remove
-  `Str.bytes()` with an N0004 help naming `as_bytes()`; `[_]T` for charmc's hand-counted tables; `x = x +% y` to
+- **Flat helpers.**  `Str.lit(` and `dyn io.Writer(` sites in std and the examples move to the flat forms; `[_]T` for charmc's hand-counted tables; `x = x +% y` to
   `x +%= y`; `List(u8).init(out.alloc)` sites to `init_like()`.
 - **Split `std.crypto` out as an optional package**, so a program's aws-lc comes from a dependency.
 
@@ -155,7 +146,7 @@ safety, composable, autocompleted, lean output; plus compile speed.
   `internal` / `oom(` helper sites; `.Variant => "Variant"` name arms (reflection would generate them; a few modules
   need `import std.meta as ..`); `examples/minecraft`'s manual `unlock`s to `with_lock`; arena accessors returning
   `?&Node` and the `?? return Err(Abort.Internal)` sites; splitting sema's `Checker` / `BodyChecker`; index loops and
-  `say` builders; `TEMP(` markers that name unfinished work.  Struct keys need `pub` fields and no padding.
+  `say` builders.  Struct keys need `pub` fields and no padding.
 
 ## Output size and runtime
 
@@ -179,8 +170,6 @@ safety, composable, autocompleted, lean output; plus compile speed.
   kqueue notifications (measure first).
 - **WASI.**  `charmc test --target wasm32-wasi` should run under the WASI runner (needs `--no-run` today); F0204 at
   `import std.thread` should fire only when a refused function is reached; a file-I/O `--dir` example in the docs.
-- **`charmi watch`.**  Path dependencies and workspace members are not watched; `--ignore GLOB` and nested
-  `.gitignore`; which file changed and a run counter (needs per-file hashes).
 - **Remote build cache and workspaces.**  Prefetch of a `--variants` build's `obj` entries and other members' `build`
   keys; one compile of a shared path dependency across members (per-module cache entries); `build --variants` stays
   `obj`-only until measured.
@@ -196,6 +185,6 @@ safety, composable, autocompleted, lean output; plus compile speed.
   reason and `see charmi help add`); `charmi add file://$PWD/../repo` keeps `..` in the URL (canonicalize `file:`
   paths); `charmi update` prints "Unchanged N packages" and then fetch's "locked N packages" line; K0101 covers a
   module/dependency name clash, a `[patch]` without charmi.toml and a toolchain without the package (the clash should
-  have a code of its own, with `charmi explain`); a moved-module hint for `import std.web`.
+  have a code of its own, with `charmi explain`).
 - **`charmi.llvm` package.**  Raw LLVM C API bindings and a safe IR builder, ORC JIT, `clang.compile_c`, `lld.link`;
   outside core std, static, embedded in release charmc.

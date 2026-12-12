@@ -156,12 +156,10 @@ operate).
 `charmi doc` writes a static HTML site of a package's public items with their doc comments, runs the examples in doc
 comments as tests, and links types.  What is left:
 
-- diagnostics on a fence line show rewritten text, with no "in doc example ITEM (line N)" note;
 - module imports on the page; lifted examples run after items; examples of items that are not shown (private items,
   `extern`, nested members; `--private`); `~~~` fences; the column of an unresolved link through the diagnostic
   renderer;
 - a flat side bar (nest it, collapse std); the type signature's body line; the summary shows raw Markdown;
-- a syntax error in the package stops `charmi doc` (document the modules that parse);
 - generate the std reference (`docs/std`) from the sources instead of writing it by hand.
 
 ## Remote execution and a build daemon
@@ -318,3 +316,8 @@ versions of a protocol with the right id for each.
 **`std.cli`.**  A `NAME.toml(5)` man page for the config file; completions of the config file's keys; a cross-field
 `check` method on the options struct; `cli.reload` for a running daemon; `charmi run --env-file`; arrays of tables in
 the config file; per-option `[file: key]` notes in `--help`.
+
+## Recursive comptime builders
+
+A comptime builder that calls itself with lazily evaluated arguments, so recursive type and value constructors need no
+explicit unrolling.
