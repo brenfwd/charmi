@@ -1,6 +1,7 @@
 ## Bootstrap (user guide: docs/bootstrap.md)
 
-* Stages. Stage 1 is HEAD's charmc built from the wasm seed (`tests/charmc/wasm_build.py`, `build/wasm-bin/<hash>/charmc`, -O2).
+* Stages. Stage 1 is HEAD's charmc built from the wasm seed (`tests/charmc/wasm_build.py`,
+  `build/wasm-bin/<hash>/charmc`, -O2).
   Stage 2 is charmc built by stage 1, stage 3 charmc built by stage 2, both by `bootstrap/verify.sh` into
   `build/bootstrap/stage{2,3}` (`--out DIR` elsewhere), each with its pre-opt `charmc.ll` written by the same run
   (`--emit-llvm=`). The script exits 0 only when `cmp` finds stage 2 and stage 3 identical, both the executables
