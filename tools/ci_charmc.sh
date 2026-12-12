@@ -25,6 +25,17 @@ unit_modules() {
     done
 }
 
+# The slowest modules (about 60-215 s each, measured 2026-12-12) first, then the rest: the parallel run's tail.
+SLOW_MODULES="test_charmi_cmd test_charmi_doc test_buildcache test_package_bins_build test_generate test_cli_man
+test_packages_toolchain"
+unit_modules_longest_first() {
+    all=$(unit_modules)
+    for mod in $SLOW_MODULES; do
+        echo "$all" | grep -qx "$mod" && echo "$mod"
+    done
+    echo "$all" | grep -vxF "$(echo "$SLOW_MODULES" | tr ' ' '\n')"
+}
+
 case "${1:-}" in
 list)
     unit_modules
@@ -77,9 +88,27 @@ check)
     # every tests/charmc/test_*.py module, discovered (a new module runs with no edit here), except the
     # ones in tests/charmc/ci_skip.txt (each with its reason; tests/unit/test_ci_discover.py enforces this).
     # test_buildcache's contract (spec 8.7) must be exercised, not skipped: a charmc that stores no entry fails.
-    for mod in $(unit_modules); do
-        step env CHARMC="$charmc" CHARMI_BUILDCACHE_REQUIRED=1 uv run python -m unittest "tests.charmc.$mod"
+    # The modules run half of CHARMI_CI_JOBS (or of the CPUs) at a time, each with one
+    # job token, the longest first; each module's log is printed whole, in that order, after all have finished.
+    # (One after another they took 1,250 s of the stage's 1,488 s, measured 2026-12-12.)
+    jobs=$(( ${CHARMI_CI_JOBS:-$(nproc 2>/dev/null || echo 4)} / 2 ))
+    [ "$jobs" -ge 1 ] || jobs=1
+    out=$(mktemp -d "${TMPDIR:-/tmp}/ci-charmc-XXXXXX")
+    t0=$(date +%s)
+    echo "== charmc: tests/charmc modules, $jobs at a time"
+    unit_modules_longest_first | CHARMC="$charmc" CHARMI_BUILDCACHE_REQUIRED=1 xargs -P "$jobs" -I{} sh -c '
+        t0=$(date +%s)
+        python3 -I tests/jobserver.py 1 uv run python -m unittest "tests.charmc.$1" >"$2/$1.log" 2>&1
+        echo $? >"$2/$1.rc"
+        echo $(($(date +%s) - t0)) >"$2/$1.s"' _ {} "$out" || true
+    for mod in $(unit_modules_longest_first); do
+        echo "== charmc: uv run python -m unittest tests.charmc.$mod"
+        cat "$out/$mod.log" 2>/dev/null || true
+        [ "$(cat "$out/$mod.rc" 2>/dev/null)" = "0" ] || status=1
+        echo "== charmc: $(cat "$out/$mod.s" 2>/dev/null || echo '?') s"
     done
+    rm -rf "$out"
+    echo "== charmc: tests/charmc modules: $(($(date +%s) - t0)) s"
     exit $status
     ;;
 *)

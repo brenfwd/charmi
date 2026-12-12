@@ -12,6 +12,7 @@ import concurrent.futures
 import os
 import re
 import select
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -72,6 +73,21 @@ class CodeDaemon(unittest.TestCase):
         return subprocess.run(argv, cwd=self.work, env=self.env, input=stdin, capture_output=True, text=True,
                               timeout=TIMEOUT, check=False)
 
+    def start_warm(self) -> None:
+        """Starts the daemon for a test that counts warm answers.  The daemon sheds its states while its cgroup is
+        nearly full (serve.charmi enforce_memory), as it is when ./ci.sh's stages fill charmi.slice: started in a
+        scope of its own (with systemd-run), its cgroup is its own and the counts are the same under any load."""
+        argv = server_argv()[:-1] + ["daemon", "start"]
+        env = self.env
+        if shutil.which("systemd-run") and os.environ.get("XDG_RUNTIME_DIR"):
+            # systemd-run finds the user manager through the caller's XDG_RUNTIME_DIR; the daemon gets the test's.
+            argv = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=2G", "--", "env",
+                    "XDG_RUNTIME_DIR=" + self.runtime, "HOME=" + self.env["HOME"]] + argv
+            env = dict(self.env, XDG_RUNTIME_DIR=os.environ["XDG_RUNTIME_DIR"])
+        r = subprocess.run(argv, cwd=self.work, env=env, capture_output=True, text=True, timeout=TIMEOUT,
+                           check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def daemon_pid(self) -> int | None:
         r = self.charmi("daemon", "status")
         m = re.search(r"daemon pid (\d+)", r.stdout)
@@ -106,6 +122,7 @@ class CodeDaemon(unittest.TestCase):
         self.assertEqual(os.stat(os.path.join(self.runtime, "charmi", sock[0])).st_mode & 0o777, 0o600)
 
     def test_answers_are_byte_identical_and_warm(self):
+        self.start_warm()
         one_shot = self.charmi("code", "--no-daemon", "hover", "src/util.charmi:2:helper")
         self.assertEqual(one_shot.returncode, 0, one_shot.stderr)
         first = self.charmi("code", "--daemon", "hover", "src/util.charmi:2:helper", "--stats")
@@ -128,6 +145,7 @@ class CodeDaemon(unittest.TestCase):
         self.assertEqual(r.stdout, self.charmi("code", "--no-daemon", "doc", "src/util.charmi:helper").stdout)
 
     def test_an_edit_keeps_the_warm_state_and_a_new_file_does_not(self):
+        self.start_warm()
         self.charmi("code", "--daemon", "hover", "src/util.charmi:2:helper")
         self.charmi("code", "diag", "src/main.charmi")
         self.write("src/util.charmi", "/// Triples `n`.\npub fn helper(n: i32) i32 { n *% 3 }\n")
@@ -164,6 +182,7 @@ class CodeDaemon(unittest.TestCase):
         self.assertEqual((got.returncode, got.stdout), (want.returncode, want.stdout), got.stderr)
 
     def test_concurrent_clients_are_all_answered(self):
+        self.start_warm()
         self.charmi("daemon", "start")
         want = self.charmi("code", "--no-daemon", "hover", "src/util.charmi:2:helper").stdout
         with concurrent.futures.ThreadPoolExecutor(6) as pool:
