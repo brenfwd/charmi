@@ -74,6 +74,11 @@ ALLOWED_FILES = {
 NOT_SCANNED = ("third_party/", "editors/vscode/node_modules/", "bootstrap/charmc.wasm", "uv.lock")
 
 
+# Inventories that cite sources in shorthand (`07:35`, `charmc/test_x.py` for a file under tests/): only the
+# internal-reference check applies to them.
+SHORTHAND_CITATIONS = ("charmc2/inventory/",)
+
+
 def tracked_docs() -> list[str]:
     out = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
     skip = ("third_party/", "tests/", "editors/vscode/node_modules/")
@@ -157,15 +162,16 @@ def findings(doc: str, codes: set[str]) -> list[tuple[int, str, str]]:
         if (doc, text) not in ALLOWED:
             out.append((line, kind, text))
 
+    names_checked = not doc.startswith(SHORTHAND_CITATIONS)
     for number, text in enumerate(lines, 1):
-        for m in CODE.finditer(text):
+        for m in CODE.finditer(text) if names_checked else ():
             if m.group(1) not in codes:
                 add(number, "unknown diagnostic code", m.group(1))
-        for m in PATH.finditer(text):
+        for m in PATH.finditer(text) if names_checked else ():
             path = m.group(1).rstrip(".,")
             if not PLACEHOLDER.search(path) and not path_exists(doc, path):
                 add(number, "missing path", path)
-        for m in STD.finditer(text):
+        for m in STD.finditer(text) if names_checked else ():
             if not std_resolves(m.group(1), m.group(2)):
                 add(number, "unknown std name", m.group(0))
         for kind, pattern in INTERNAL:

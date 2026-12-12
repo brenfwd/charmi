@@ -1,0 +1,34 @@
+# sema/errset/: errors, options and early exits
+
+Layer 5.  Depends on: layers 0-4, `sema/query`, `sema/tt`, `sema/body`.  Milestone 1 (declared sets, `?`, `??`),
+3 (inferred sets, conversions).  Specification: the error chapters (3 and 5.1) and section 4.6-4.7; inventory
+section 6.
+
+## Owns
+
+- The `error_set(function)` query: for a function whose result type has an inferred error set (`!T`), the set
+  of errors its body can produce: every error it constructs, every set propagated by `?` or `try` from a callee
+  (the callee's `error_set`, through the conversion in force), every explicit `return Err`.  For recursion the
+  set is the smallest that satisfies every body of the cycle; the query engine reports the cycle and this
+  directory solves it as a fixed point over the cycle's members.  The inferred set is observable
+  (`@type_of(f).Error`), so its contents and order are specified: follow the specification.
+- Checking of `?`, `try`, `??` (every right-hand form: a value, `return`, `break`, `continue`, a block),
+  `Ok`/`Err`/`Some`/`None` construction, and the conversions between error sets: widening to a superset,
+  `@from` conversions on error enums, payload-carrying errors, and the rule that only a `?` operand may see a set
+  that is not resolved yet.
+- What `main` and test blocks may return, and what the program does with it (the exit status and message), as
+  typed-tree nodes that `entry/` uses.
+- The warning for an unused error-union result and the rule for what an `E!void` body may end with.
+
+## Notes
+
+- A body job that needs a callee's inferred set asks the query; it does not look into the callee's body.
+- The typed tree makes the propagation explicit: the test, the conversion of the error value, the early exit.
+  The pending `defer`s that run at that exit are added by `lower/`, from the scope structure.
+
+## Acceptance
+
+- Fixtures: each propagation form with each result shape; conversion between sets, accepted and rejected;
+  inferred sets for straight-line, branching, mutually recursive and generic functions, compared with the sets
+  the installed compiler reports through `@type_of(f).Error`.
+- The reject and run cases of the error family.

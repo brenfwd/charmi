@@ -1,0 +1,52 @@
+# analysis/: what the compiler proves about a function
+
+Layer 6.  Depends on: `base`, `source`, `diag`, `target`, `types`, `cir`.  Milestone 2.  The rules are chapters 4
+and 5 of the specification; this file fixes how the analyses are organized.  Subdirectories: `flow/`, `linear/`,
+`borrow/`, `ranges/`, `callgraph/`.
+
+## One function, one job, three results
+
+```
+pub fn analyze(ctx: &Ctx, f: &cir.Function, env: &Env, out: &mut diag.Buf) Stop!Analyzed
+```
+
+- `Env` answers what the analyses need from outside the function, and nothing else: classification of types
+  (from `types/`), and the **summary** of any function `f` calls (below).  It is an interface, so fixtures supply
+  summaries by hand.
+- `Analyzed` holds the function's side tables (`cir.Proofs`, `cir.Defers`), its own `Summary`, and the facts
+  tools ask for (where a value was consumed, which borrow blocks a use).  The CIR itself is never modified.
+- Inside, `flow` is built once and shared; then linearity, borrows and ranges run, each as a dataflow problem
+  over it.  They are independent of each other except where the specification says one uses another's result
+  (the resolution of `Deferred` instructions comes from linearity and is visible to the others).
+
+## Summaries: what crosses a call
+
+`Summary` is the only thing one function's analysis may know about another function:
+- for each reference parameter, whether the result may hold it and whether it may be kept beyond the call, and
+  the finer result relation of section 4.4 (into the referent's own memory, or only what the referent holds);
+- the annotations `@noescape` and `@escapes` as given;
+- whether the function may recurse, its frame size once known, and what it calls (for `callgraph/`);
+- whether it can trap, for `@no_trap` checking.
+
+Summaries are computed bottom-up over the call graph.  Functions of one strongly connected component are
+summarized together, to the smallest summaries that cover every body (4.4).  The scheduler in `driver/` runs the
+components level by level; this directory provides `summarize_component(functions) List(Summary)`.
+A summary has a fingerprint: a caller is analyzed again only when a callee's summary changed, not when its body
+did.
+
+## Invariants
+
+- The result for a function depends only on its CIR and the summaries it asked for.  Diagnostics and tables are
+  identical whatever the order or thread on which functions are analyzed.
+- Every diagnostic text and code is the specification's; where the specification describes a message's content
+  (what a linearity error names, 8.5), the fixture checks it.
+- No analysis reads syntax or the typed tree; if it seems to need to, CIR is missing something: ask.
+
+## Acceptance
+
+- Each subdirectory's fixture suite (CIR text in, diagnostics and tables out), written from the specification
+  rule by rule before the implementation.
+- Every reject case of the linearity, borrow and no-panic families passes once `sema/` produces CIR; until then
+  the cases that need no standard library are translated to CIR fixtures by hand for the rules they cover.
+- Analysis of the compiler's own functions on 16 cores takes under 1.5 s, and a body edit re-analyzes that
+  function and only the callers whose summaries changed (measured, recorded).

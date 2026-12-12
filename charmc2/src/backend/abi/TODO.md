@@ -1,0 +1,35 @@
+# backend/abi/: calling conventions
+
+Layer 7.  Depends on: `base`, `target`, `types`.  Milestone 1 (System V x86-64), 4 (WebAssembly C ABI, through
+LLVM), 5 (AAPCS64 and Apple's arm64 variant).  Shared by both back ends, so that a native-built function and an
+LLVM-built function, or C code, can call each other.
+
+## Surface
+
+- `classify(signature, pool, target) CallShape`: for each parameter and for the result, a list of **parts**:
+  `IntReg(k)` (the k-th integer argument register), `FloatReg(k)`, `Stack(offset, size, align)`,
+  `Indirect(part)` (passed as a pointer to a copy), `ResultPointer` (the hidden pointer for a result returned in
+  memory), `Ignore` (zero-sized).  Plus the stack space the call needs and its alignment.
+- Two conventions per target: the platform's C convention (for `extern "c"` and exported functions, exactly as
+  the platform document specifies, including variadic calls) and Charmi's own convention for everything else.
+  Charmi's convention is the C convention's register assignment with these documented differences only: slices
+  and other two-word values in two registers; small aggregates by the same splitting rule on every target.  Keep
+  the list of differences in the module's doc comment; an undocumented difference is a bug.
+- Register *numbers* are abstract here: "integer argument register 3".  The target directories and the LLVM
+  back end map them.
+- The callee-saved and caller-saved classes, the stack alignment at a call, the red zone, the variadic save
+  area, as abstract sets and sizes.
+
+## Invariants
+
+- Pure functions of types and target.  No register names, no encodings.
+- For `extern "c"` signatures the classification equals what a C compiler does: this is tested, not assumed.
+
+## Acceptance
+
+- For a table of C signatures covering every class of the platform documents (integers of each width, floats,
+  small and large structs, homogeneous float aggregates, mixed structs, unions' sizes, variadics), the parts
+  equal what the platform's C compiler produces.  The expected parts are in the test with the C declaration; a
+  helper script regenerates them from a C compiler when one is present, and the test fails on any difference.
+- A round-trip run test per target: Charmi calls C and C calls Charmi with every signature of that table and the
+  values arrive intact (built with each back end).

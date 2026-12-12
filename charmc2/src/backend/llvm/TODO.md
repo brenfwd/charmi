@@ -1,0 +1,45 @@
+# backend/llvm/: the optimizing back end
+
+Layer 7.  Depends on: `base`, `source`, `target`, `types`, `cir`, `backend/abi`.  Milestone 4.  The lowering rules
+are section 8.3 of the specification.
+
+## Design
+
+- **IR is built in the compiler's own data structure and written as LLVM bitcode.**  No LLVM API call constructs
+  IR, and no IR text is produced except for `--emit-llvm` (which disassembles the bitcode with LLVM).  Bitcode is
+  plain bytes: the WebAssembly build of the compiler can write it without linking LLVM, and LLVM reads the
+  bitcode of older writers, which keeps a tip-of-tree LLVM pin from breaking the writer.
+- **LLVM is called through its C API for three things only**: reading a bitcode buffer into a module, running
+  the optimization pipeline for the profile, and emitting an object (plus the frame sizes it reports).
+  The bindings for exactly those entry points live in this directory.
+- **Shards**: functions are grouped into modules by stable identity; each module is optimized and emitted on its
+  own worker.  Release profiles write ThinLTO summaries and run the thin link across shards, so that sharding
+  costs no run-time performance; the development LLVM profile uses many small shards and no cross-shard step.
+- Optimization facts come from the analyses: `nsw`/`nuw`, `inbounds`, `exact` and range metadata are attached
+  only where `Proofs` says proven (8.3).  Unproven shifts are masked.  Overflow traps use the
+  `with.overflow` intrinsics and a cold call.
+
+## Contents
+
+- `ir/`: types, constants, instructions, metadata and attributes as flat arrays; a builder.
+- `bc/`: the bitcode writer (abbreviations, the bitstream, the module, type, constant, function, metadata and
+  summary blocks).
+- `lower/`: CIR function plus tables to `ir`, one function at a time, in parallel.
+- `run/`: the C API bindings, target machine set-up from `target/`, pipelines per profile, object emission.
+- Debug information as LLVM metadata, equivalent in content to what `dwarf/` writes for the native back end.
+
+## Invariants
+
+- The same CIR, tables, target and options produce the same bitcode bytes on every host and thread count.
+- This directory is the only place that mentions LLVM.  The rest of the compiler builds and runs without it
+  when only the native back end is used.
+
+## Acceptance
+
+- Bitcode written for every fixture is accepted by the vendored LLVM's verifier, and its disassembly is stable
+  (stored expected text for a small set).
+- The run corpus passes at every profile and for every target, including `wasm32-wasi`; results agree with the
+  native back end.
+- The specification's lowering rules each have a fixture that checks the emitted IR for the flag or its absence.
+- Build time recorded for the compiler itself at the release profile on 16 cores, with the share spent in LLVM
+  and the number of cores it used on average.
