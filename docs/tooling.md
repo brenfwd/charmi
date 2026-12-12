@@ -998,16 +998,10 @@ elsewhere do.  Without a FILE a command works on the package around the current 
 - **`charmi gdb`, `charmi lldb`** start the debugger with Charmi's pretty-printers loaded (docs/debugging.md).
 - **`charmi lsp [--stdio] [--log-file PATH]`** is the language server (docs/lsp.md); editors start it.
 
-## Machine-wide job budget (load governor)
+## Job budget
 
-For work on Charmi itself.  The parallel test and compile jobs of every checkout on a machine share one budget, so the
-load stays near the core count however many run `./x test`, `run_tests.py` or `./ci.sh` at once.
+For work on Charmi itself.
 
-- `tests/slots.py`: `flock` slots in `~/.cache/charmi-tmp/slots` (next to `charmc-slot`'s).  A job (`tests/jobserver.py`
-  `acquire`/`token`, a test shard) holds one; `CHARMC_JOB_SLOTS=N` sets the total (default nproc, `0` = off).  Waiters
-  queue
-  FIFO, so nobody starves; a killed job frees its slot.  A shard holds one slot for its children
-  (`CHARMC_JOB_SLOTS=0`).
 - `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
   `-j` and `CHARMI_TEST_JOBS` still win.
 

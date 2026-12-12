@@ -1,8 +1,7 @@
 """The trunk's name: the one branch changes land on.  The value is the single line of tools/TRUNK.
 
 Python imports TRUNK / ORIGIN_TRUNK; shell reads `$(cat tools/TRUNK)` (tools/coord/lib.sh sets TRUNK and
-ORIGIN_TRUNK); `python3 tools/trunk.py [--remote]` prints it.  tests/unit/test_trunk_const.py fails on a trunk name
-written anywhere else.
+ORIGIN_TRUNK); `python3 tools/trunk.py [--remote]` prints it.
 """
 
 from __future__ import annotations

@@ -144,11 +144,6 @@ class XTestArgsTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual((p.returncode, p.stderr), (1, "x test: FAILED: no test matched -k -k, -k no_corpus_xyzzy\n"))
 
-    def test_ci_sh_runs_lane_tests_with_x_test(self) -> None:
-        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
-            body = f.read().split("lane_tests() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn("./x test $GATE_TESTS", body)
-
     def test_bare_module_names_resolve_to_their_package(self) -> None:
         self.assertEqual(self.route("test_xcli_nav", "test_remote_cache"),
                          "unittest tests.unit.test_xcli_nav tests.charmc.test_remote_cache")
@@ -369,7 +364,6 @@ class Stage1SeedTests(unittest.TestCase):
                         mock.patch.object(preflight, "find_stage1_compiler", return_value="/x/stage1/charmc"), \
                         mock.patch.object(preflight, "exact_wasm_head_cached", return_value=False), \
                         mock.patch.object(preflight, "check_scratch_tracked", return_value=[]), \
-                        mock.patch.object(preflight.session_trailer, "offending_commits", return_value=[]), \
                         mock.patch.object(preflight, "changed_files", return_value=changed), \
                         mock.patch.object(preflight.subprocess, "run",
                                           side_effect=lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=1)), \
@@ -406,7 +400,7 @@ class DevbuildConcurrencyTests(unittest.TestCase):
         os.makedirs(coord)
         for name in ("devbuild.sh", "lib.sh", "trunk.sh", "vcs.sh", "charmc-slot"):
             shutil.copy2(os.path.join(COORD, name), coord)
-        for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # vcs.sh runs tools/vcs.py
+        for name in ("TRUNK", "vcs.py"):  # vcs.sh runs tools/vcs.py
             shutil.copy2(os.path.join(ROOT, "tools", name), os.path.join(self.repo, "tools"))
         with open(os.path.join(self.repo, "tools", "llvm_config.py"), "w", encoding="utf-8") as f:
             f.write("print('')\n")

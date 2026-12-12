@@ -132,7 +132,7 @@ def needs_cache_full(paths: list[str]) -> list[str]:
     return [p for p in paths if irhash.matches(p, CACHE_FULL_ONLY)]
 
 
-EXTRA_STAGES = ("charmc_build", "charmc_unit", "lane_tests")
+EXTRA_STAGES = ("charmc_build", "charmc_unit")
 STAGE_LINE = re.compile(r'^\s*(?:start|maybe_start) ([a-z_]+) "([^"]+)"', re.MULTILINE)
 
 

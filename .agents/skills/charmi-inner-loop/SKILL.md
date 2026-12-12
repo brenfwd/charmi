@@ -38,8 +38,7 @@ pub fn main(env: &Env) !void {
 EOF
 ```
 
-Machine load: every checkout shares one job budget (`tests/slots.py`); `CHARMC_JOB_SLOTS=N` and `CHARMI_CI_JOBS=N`
-lower it (docs/tooling.md "Machine-wide job budget").  `./x test` uses wide timeout margins
+Machine load: `CHARMI_CI_JOBS=N` lowers the job count (docs/tooling.md "Job budget").  `./x test` uses wide timeout margins
 (`CHARMI_TIMEOUT_SCALE=3` unless set).
 
 ## Editing

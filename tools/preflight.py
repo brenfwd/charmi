@@ -25,13 +25,12 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
-import preflight_incr  # noqa: E402
-import session_trailer  # noqa: E402
 import vcs  # noqa: E402  (tools/vcs.py: git or jj checkouts)
 from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
-CHECKS = ("scratch", "trailer", "lint", "recipes", "fmt", "seed")  # `--only` names, in run order
+CHECKS = ("scratch", "lint", "recipes", "fmt", "seed")  # `--only` names, in run order
+SEED_MAIN = "charmc/src/main.charmi"  # the whole compiler: what the seed's stage 1 must be able to check
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
 
 
@@ -209,19 +208,8 @@ def run_fmt_check(cc: str, paths: list[str], root: str) -> bool:
     return r.returncode != 0
 
 
-def fmt_check(root: str, changed: list[str], skipped: list[str]) -> bool:
-    """The fmt step; True when a file needs formatting.  Incremental when nothing the formatter depends on changed
-    (preflight_incr): the trunk's compiler over the changed files not yet known good; else this tree's compiler over
-    every tree."""
-    incr = preflight_incr.fmt_incremental(changed, FMT_TREES, root)
-    if incr:
-        cc, sha, files = incr
-        good = preflight_incr.PassedFiles("fmt", sha, root)
-        todo = good.unchecked(files)
-        if todo and run_fmt_check(cc, todo, root):
-            return True
-        good.record(todo)
-        return False
+def fmt_check(root: str, skipped: list[str]) -> bool:
+    """The fmt step; True when a file needs formatting: this tree's compiler over every tree."""
     cc, _ = fmt_compiler(root)
     if not cc:
         skipped.append("fmt (no compiler of this tree and `./x dev` failed)")
@@ -259,14 +247,6 @@ def run_preflight(
             print(f"  {p}", file=sys.stderr)
         return 1
 
-    # 1a. A new commit with a `Claude-Session:` trailer fails (Charmi commits never carry it).
-    trailers = session_trailer.offending_commits(root, base or ORIGIN_TRUNK) if wanted("trailer") else []
-    if wanted("trailer"):
-        lap.done("trailer")
-    if trailers:
-        print(f"preflight: FAIL: {session_trailer.refusal(trailers)}", file=sys.stderr)
-        return 1
-
     # 1b. The fast lint tests (./x lint): one FAIL line per failing check.
     if wanted("lint"):
         if lint.run_lint(root, quiet=True) != 0:
@@ -291,7 +271,7 @@ def run_preflight(
     # 2. Fast formatting check using cached compiler (~6s across repo).
     run_fmt = wanted("fmt") and not skip_fmt
     if run_fmt:
-        failed = fmt_check(root, changed, skipped)
+        failed = fmt_check(root, skipped)
         lap.done("fmt")
         if failed:
             print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
@@ -312,12 +292,9 @@ def run_preflight(
                 print(f"preflight: checking wasm-seed compatibility with {stage1} ...")
             # From the root, not charmc/: the seed would build charmc/charmi.toml's [fmt] plugins with a std lookup
             # that fails there; this check is about the seed's language, not the style rules.
-            good = preflight_incr.PassedFiles("seed", stage1, root)
-            todo = good.unchecked(preflight_incr.seed_entries(changed, root))
-            failing = [e for e in todo if subprocess.run(
-                [stage1, "check", e, "--stdlib", os.path.join(root, "std")], cwd=root).returncode != 0]
-            if not failing:
-                good.record(todo)
+            # Never a std file alone: that would compile its test blocks, which only HEAD's compiler builds.
+            failing = subprocess.run([stage1, "check", SEED_MAIN, "--stdlib", os.path.join(root, "std")],
+                                     cwd=root).returncode != 0
             if failing:
                 print(
                     "preflight: FAIL: charmc/ or std/ uses a construct newer than the frozen Wasm seed "

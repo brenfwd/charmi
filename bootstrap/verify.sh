@@ -26,8 +26,7 @@
 # unit test).  Stages 2 and 3 run in a scrubbed environment (`env -i` with
 # PATH, HOME, TMPDIR, LC_ALL=C, TZ=UTC).  Wall seconds and peak RSS of each
 # stage go to OUT/report.txt.  A stage that ends without its result was
-# killed (memory, timeout): it is reported as a crash, never waited on;
-# see ~/.local/state/charmi-rss-guard.log.
+# killed (memory, timeout): it is reported as a crash, never waited on.
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$(pwd)
 
@@ -116,7 +115,7 @@ run() {
     if [ "$rc" -ne 0 ]; then
         what="exit $rc"
         if [ "$rc" -eq 124 ]; then what="timed out after $limit s"; fi
-        if [ "$rc" -ge 128 ]; then what="killed by signal $((rc - 128)) (a crash or the memory cap; see ~/.local/state/charmi-rss-guard.log)"; fi
+        if [ "$rc" -ge 128 ]; then what="killed by signal $((rc - 128)) (a crash or the memory cap)"; fi
         echo "$name: FAIL ($what) wall ${secs} s, peak RSS $rss" | tee -a "$report"
         return 1
     fi
