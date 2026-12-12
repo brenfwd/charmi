@@ -1,6 +1,6 @@
 # interp/: running CIR at compile time
 
-Layer 5.  Depends on: `base`, `source`, `diag`, `target`, `types`, `cir`.  Milestone 3 (a first version that
+Layer 5.  Depends on: `base`, `source`, `diag`, `targets`, `types`, `cir`.  Milestone 3 (a first version that
 executes integer and control-flow fixtures is needed in milestone 1 as the reference for back-end tests).
 The language rules are chapter 6 of the specification.
 

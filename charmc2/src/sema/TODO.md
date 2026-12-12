@@ -1,6 +1,6 @@
 # sema/: what a program means
 
-Layer 5.  Depends on: everything in layers 0-4 (`base`, `source`, `diag`, `target`, `syntax`, `project`, `index`,
+Layer 5.  Depends on: everything in layers 0-4 (`base`, `source`, `diag`, `targets`, `syntax`, `project`, `index`,
 `types`, `cir`) and `interp` through the `Host` interface.  Milestones 1-4.  The language is chapters 2-7 of the
 specification; `charmc2/inventory/language.md` lists every rule with its section.  This file fixes the structure
 that every subdirectory fits into.

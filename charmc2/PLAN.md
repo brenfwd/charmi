@@ -148,7 +148,7 @@ A directory may import from directories in lower layers and from `std`.  `M` is 
 | 0 | `base/` | typed ids, flat arrays, bit sets, stable hashing, interned symbols, small utilities std lacks | 0 |
 | 1 | `source/` | files, bytes, line tables, positions and spans, the overlay for unsaved editor text | 0 |
 | 1 | `diag/` | diagnostics as values, the code table, per-job buffers, ordering, renderers (human, short, JSON) | 0 |
-| 1 | `target/` | target triples, CPU features, data layout facts, object format and C ABI selection | 0 |
+| 1 | `targets/` | target triples, CPU features, data layout facts, object format and C ABI selection | 0 |
 | 2 | `syntax/` | tokens, lexer, tree, parser, tree text form, token-level queries | 0 |
 | 2 | `project/` | `charmi.toml`, packages, source roots, features and options, the lock file (data only) | 1 |
 | 3 | `index/` | per-file declaration index, lexical scopes, imports, the module graph | 1 |
