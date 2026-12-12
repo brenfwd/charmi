@@ -29,7 +29,6 @@ pub fn main(env: &Env) !void {
     server.write_all("pong")?
     let m = client.read(&mut buf)?
     out.println("client got: {}", buf.slice(0, m) ?? "")?
-    Ok()
 }
 ```
 

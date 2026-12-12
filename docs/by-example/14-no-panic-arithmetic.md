@@ -48,7 +48,6 @@ pub fn main(env: &Env) !void {
         Ok(_) => out.println("deep: ok")?,
         Err(.StackExhausted) => out.println("deep: stack exhausted")?,
     }
-    Ok()
 }
 ```
 

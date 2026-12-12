@@ -14,7 +14,7 @@ fn find(xs: []u32, want: u32) ?usize {  // `?T`: a value or `None`
 fn first_two(xs: []u32) ?u32 {
     let a = xs.get(0)?  // `?` returns `None` early
     let b = xs.get(1)?
-    Some(*a +% *b)
+    Some(*a + *b)
 }
 
 const LookupError = enum { Missing }
@@ -31,7 +31,7 @@ pub fn main(env: &Env) !void {
     let j = find(&xs, 42) ?? 99
     out.println("found at {}, missing gives {}", i, j)?
     if find(&xs, 16) is Some(k) { out.println("16 is at {}", k)? }
-    let doubled = find(&xs, 8).map(fn (k: usize) usize { k *% 2 })
+    let doubled = find(&xs, 8).map(fn (k: usize) usize { k * 2 })
     out.println("doubled: {}, is_some: {}", doubled ?? 0, doubled.is_some())?
     out.println("first two: {}", first_two(&xs) ?? 0)?
     out.println("first two of []: {}", first_two(&[]) ?? 0)?
@@ -46,7 +46,6 @@ pub fn main(env: &Env) !void {
         index_of(&xs, 15).ok() ?? 0,
         index_of(&xs, 42).is_err(),
     )?
-    Ok()
 }
 ```
 

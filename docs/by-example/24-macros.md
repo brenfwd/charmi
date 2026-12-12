@@ -7,7 +7,7 @@ A macro is a comptime function that takes or returns code. `Tokens` is raw code,
 import std.meta
 
 // A macro is a comptime function that takes or returns code (`Tokens`, `Ast(K)`).
-fn square(comptime e: Ast(.Expr)) Tokens { quote { ($e) *% ($e) } }
+fn square(comptime e: Ast(.Expr)) Tokens { quote { ($e) * ($e) } }
 
 // A macro can write items: this one defines a function, with a doc (`@doc` is
 // what `///` is sugar for; `meta.lit` makes the text a string literal).
@@ -55,20 +55,20 @@ fn as_type(comptime T: type, comptime e: Ast(.Expr)) Tokens {
 fn as_u8(comptime e: Ast(.Expr)) Tokens { as_type(u8, e) }
 
 // Repetition: `$( ... )*` repeats for each element.
-fn sum_all(comptime args: ..Ast(.Expr)) Tokens { quote { 0 $( +% $args )* } }
+fn sum_all(comptime args: ..Ast(.Expr)) Tokens { quote { 0 $( + $args )* } }
 
 // A method macro: `comptime self` first, called as `acc.add_all(..)` with the receiver as code.
 const Acc = struct {
     total: i32,
 
-    pub fn add(self: &mut Self, x: i32) void { self.total +%= x }
+    fn add(self: &mut Self, x: i32) void { self.total += x }
 
-    pub fn add_all(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
-        quote { ($self).add(0 $( +% $args )*) }
+    fn add_all(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
+        quote { ($self).add(0 $( + $args )*) }
     }
 
     // `acc.add_words { .. }`: a method macro takes a brace argument without `()`.
-    pub fn add_words(comptime self: Ast(.Expr), comptime body: Tokens) Tokens {
+    fn add_words(comptime self: Ast(.Expr), comptime body: Tokens) Tokens {
         quote { ($self).add(count_words() { $body }) }
     }
 }
@@ -103,7 +103,6 @@ pub fn main(env: &Env) !void {
     out.println("words added: {}", acc.total)?
     acc.add_twice(5)
     out.println("twice: {}", acc.total)?
-    Ok()
 }
 ```
 
@@ -132,12 +131,12 @@ twice: 23
   the error shows that token and one note, not the chain of comptime calls.
 - In a type's own methods, its members are `Self.name` (an unqualified one is an error whose fix writes `Self.`).
 - A macro in a type whose first parameter is `comptime self: Ast(.Expr)` is a method macro: `acc.add_all(..)`
-  passes the receiver as code (`($self).add(..)` calls a method on it; decisions D-3060).
+  passes the receiver as code (`($self).add(..)` calls a method on it).
 - A method macro in an interface (`Adder.add_twice`) works on every type that satisfies it, a `dyn` and a
-  constrained `T` too; the receiver arrives borrowed, so `dyn Adder($self)` takes any of them (decisions D-3062).
+  constrained `T` too; the receiver arrives borrowed, so `dyn Adder($self)` takes any of them.
 - Integers, booleans and strings are spliced through `meta.lit(v)`.
 - Emitted items get docs with `@doc($d)`, the attribute `///` is sugar for; a computed text goes through
-  `let d = meta.lit(text)` first (decisions D-2610).
+  `let d = meta.lit(text)` first.
 - Names in `quote` are hygienic. `meta.ident("n")` names something on purpose.
 - Prefer a generic function when one works. Macros are for new syntax and generated items.
 

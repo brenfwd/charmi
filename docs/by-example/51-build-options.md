@@ -34,7 +34,6 @@ pub fn main(env: &Env) !void {
     } else {
         out.println("profile: release/size")?
     }
-    Ok()
 }
 ```
 
@@ -72,7 +71,8 @@ error[K0003]: package `server` has no option `max_playes`
   = help: did you mean `max_players`?  options are: max_players, verbose, motd
 ```
 
-  A value of the wrong type is `K0003` too: ``error[K0003]: `--option verbose=maybe`: `verbose` is a boolean, not `maybe` ``.
+  A value of the wrong type is `K0003` too: ``error[K0003]: `--option verbose=maybe`: `verbose` is a boolean, not
+  `maybe` ``.
 - The build cache includes the `--option` values, so changing one rebuilds, and an unchanged build is still a hit.
 - Options are not features: features only add up across packages, an option has one value per package per build.
 

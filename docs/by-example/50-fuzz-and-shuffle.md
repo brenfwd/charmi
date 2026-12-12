@@ -64,7 +64,8 @@ fuzz "percent keeps what is in range" failed with n = 1 (reproduce: CHARMI_FUZZ_
 - A `fuzz` block needs at least one parameter and `import std.testing`. It cannot take an `Allocator`: use
   `heap.page()` inside when it needs one.
 - `--shuffle` prints `shuffle seed: N`; `--seed N` repeats that order. Without `--seed` the order is new on every
-  run, so a failure in CI is repeated by copying the seed from its log. The page passes `--seed 7` so its output is fixed too. The five tests are the four `fuzz` blocks and one `test`.
+  run, so a failure in CI is repeated by copying the seed from its log. The page passes `--seed 7` so its output is
+  fixed too. The five tests are the four `fuzz` blocks and one `test`.
 - Both combine with `--filter`, `--list` and `--fail-fast`.
 
 Previous: [Audited functions](49-audited.md) | [Index](README.md) | Next: [Build options](51-build-options.md)

@@ -1,4 +1,4 @@
-# 62. Comptime tables
+# 64. Comptime tables
 
 `std.table` builds data tables while the compiler checks the program, so they are read-only data (`.rodata`) with
 nothing to run at start-up. `table.columns(Row, rows)` turns a list of rows into a struct of arrays: `t.id()` is
@@ -41,7 +41,7 @@ pub fn main(env: &Env) !void {
 ```
 
 ```console
-$ charmi run 62-comptime-tables.charmi
+$ charmi run 64-comptime-tables.charmi
 5 rows
 id 44 is glass
 id 99 is unknown
@@ -57,4 +57,4 @@ owner 2: rows 2..5
   is planned. A duplicate key in `index` is a compile error; an `Index` takes integer, `bool` and `[]u8` keys.
 - Raising the comptime quota for a big table is done for you (`@set_eval_quota`, spec 6.1).
 
-Previous: [Following a source with a live channel](61-live-follow.md) | [Index](README.md)
+Previous: [The prelude](63-the-prelude.md) | [Index](README.md) | Next: [Multi-instance services](65-multi-instance.md)

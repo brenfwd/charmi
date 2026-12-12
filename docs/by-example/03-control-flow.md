@@ -15,11 +15,11 @@ pub fn main(env: &Env) !void {
     out.println("{} {}", sign(-4), sign(0))?
 
     var total: u32 = 0
-    for i in 0u32..5 { total +%= i }  // half-open range
+    for i in 0u32..5 { total += i }  // half-open range
     out.println("sum 0..5 = {}", total)?
     let squares = [0u32, 1, 4, 9, 16]
     var sq: u32 = 0
-    for i in 0..5 { sq +%= squares[i] }  // `i` indexes, so it is a `usize` (else an `i32`)
+    for i in 0..5 { sq += squares[i] }  // `i` indexes, so it is a `usize` (else an `i32`)
     out.println("sum of squares = {}", sq)?
 
     for (i, w) in ["a", "b", "c"].enumerate() { out.print("{}={} ", i, w)? }
@@ -28,15 +28,15 @@ pub fn main(env: &Env) !void {
     var n: u32 = 27
     var steps: u32 = 0
     while n != 1 {
-        n = if n % 2 == 0 { n / 2 } else { n *% 3 +% 1 }
-        steps +%= 1  // `steps += 1` is an error: the compiler cannot prove it never overflows
+        n = if n % 2 == 0 { n / 2 } else { n * 3 + 1 }
+        steps += 1  // an overflow would stop the program (exit 101)
     }
     out.println("collatz(27) takes {} steps", steps)?
 
     var i: u32 = 0
     let first = loop {  // only `loop` can `break` with a value
-        if i *% i > 50 { break i }
-        i +%= 1
+        if i * i > 50 { break i }
+        i += 1
     }
     let size = match first {
         0 => "none",
@@ -44,7 +44,6 @@ pub fn main(env: &Env) !void {
         _ => "large",
     }
     out.println("first square over 50: {}^2 ({})", first, size)?
-    Ok()
 }
 ```
 
@@ -61,7 +60,6 @@ first square over 50: 8^2 (large)
 - `a..b` is half-open. `for i in 0..5` gives `i32` values; write `0u32..5` or `0usize..n` for another type.
 - `.enumerate()` gives `(index, value)` pairs over an array or slice.
 - A `match` must cover every case; `_` matches anything. `1 | 2 | 3` matches any of them.
-- The compiler proves that arithmetic cannot overflow. In the Collatz loop it cannot, so the program uses the
-  wrapping `+%`.
+- Plain `+`, `-`, `*` stop the program with exit status 101 on overflow; write `+%` only where wrapping is meant.
 
 Previous: [Values and variables](02-values.md) | [Index](README.md) | Next: [Functions](04-functions.md)

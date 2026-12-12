@@ -9,11 +9,11 @@ import std.io
 // A linear value must be consumed exactly once on every path: forgetting to close is a compile error.
 const Conn = linear struct {
     id: u32,
-    pub fn open(id: u32) Conn { Conn { id } }
-    pub fn send(self: &Self, out: &mut io.Stdout, msg: []u8) io.IoError!void {
+    fn open(id: u32) Conn { Conn { id } }
+    fn send(self: &Self, out: &mut io.Stdout, msg: []u8) io.IoError!void {
         out.println("conn {}: send {}", self.id, msg)
     }
-    pub fn close(self: Self, out: &mut io.Stdout) void {  // takes `self` by value: consumes it
+    fn close(self: Self, out: &mut io.Stdout) void {  // takes `self` by value: consumes it
         let Conn { id } = self
         _ = out.println("conn {}: closed", id)
     }
@@ -36,7 +36,6 @@ fn talk(out: &mut io.Stdout, ok: bool) !void {
     let b = dial(out, 2, ok)?
     defer b.close(out)
     b.send(out, "bye")?
-    Ok()
 }
 
 pub fn main(env: &Env) !void {
@@ -45,7 +44,6 @@ pub fn main(env: &Env) !void {
     out.println("---")?
     let r = talk(&mut out, false)
     out.println("second call failed: {}", r.is_err())?
-    Ok()
 }
 ```
 
@@ -72,8 +70,10 @@ second call failed: true
   release on the success path, no double close. A leftover `x.close()` written by hand right before the exit is legal
   but dead (it only disarms the `defer`): warning `L0203` says to delete it.  A `defer` whose value is handed off
   before every exit never runs: warning `L0204` labels each hand-off.  That includes `defer b.deinit()` before
-  `xs.push(b)?`: `push` takes `b` on every path (it disposes of `b` when it cannot store it; `try_push` hands it back instead).
-- `defer let x = e` binds an owned linear value `x` and defers its release in one line (a plain value has nothing to release: `L0205`): `defer let buf = List(u8).init(a)` is
+  `xs.push(b)?`: `push` takes `b` on every path (it disposes of `b` when it cannot store it; `try_push` hands it back
+  instead).
+- `defer let x = e` binds an owned linear value `x` and defers its release in one line (a plain value has nothing to
+  release: `L0205`): `defer let buf = List(u8).init(a)` is
   `let buf = ..` followed by `defer buf.deinit()`. The release is the type's `@release` method, else `deinit`; a
   type whose release is named otherwise marks it, `@release pub fn close(self: Self) void { .. }`. Every rule above
   holds: it is skipped where `buf` was handed on or released by hand. `errdefer let x = e` releases only at error
@@ -110,7 +110,8 @@ second call failed: true
 - **Unforgeable tokens and typestates (`@sealed`):** mark a `struct` or `enum` `@sealed` (or `@sealed(package)`) so
   only its defining module (or package) can construct it (`N0102` outside), while keeping `pub` fields directly
   readable (`w.epoch`) and `@sealed` enums exhaustively matchable, with zero dummy seal bytes:
-  `pub const Written = @sealed linear struct { pub epoch: u64, pub fn ack(self: Self) void { let Written { .. } = self } }`.
+  `pub const Written = @sealed linear struct { pub epoch: u64, pub fn ack(self: Self) void { let Written { .. } = self }
+  }`.
   Dropping a linear value automatically names its visible consuming methods (including multi-parameter transitions like
   `t.land(j)`) or same-module consumers (`Ledger.init(boot)`) in `L0001`/`L0002`.
 - **Draining linear containers:** `c.drain_into(fn (x) { x.burn(led) })` consumes every element and frees the

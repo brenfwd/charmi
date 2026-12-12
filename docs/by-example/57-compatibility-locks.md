@@ -33,7 +33,7 @@ const P = Protocol { endian: .Big, varint: VarKind.LEB, bools: .Strict, prefix: 
 
 // Old clients send `version` and `name`; `@wire.since(2)` adds a field they do not send.
 @compat.locked(@embed_file("compat.lock"))
-pub const Hello = struct {
+const Hello = struct {
     @field(.Varint) pub version: i32,
     @field(.Str, max = 64) pub name: []u8,
     @since(2) pub color: ?u8,
@@ -59,7 +59,8 @@ Widening `name` to `max = 255` is caught where it is written:
 
     error[C0005]: `Hello.name` is `[]u8 Str max=255` here, but peers built against compat.lock send `[]u8 Str max=64`
       --> src/main.charmi:13:30
-       = help: keep `name` as `[]u8 Str max=64` and add the new form as a last field, `@wire.since(2) pub name_v2: ?[]u8`; or accept the break: set `name = "[]u8 Str max=255"` under `[wire.Hello]` in compat.lock
+       = help: keep `name` as `[]u8 Str max=64` and add the new form as a last field, `@wire.since(2) pub name_v2:
+       ?[]u8`; or accept the break: set `name = "[]u8 Str max=255"` under `[wire.Hello]` in compat.lock
 
 To lock a new type, create an empty `compat.lock` beside the source: the first build's error has the table to paste
 as its `help`.

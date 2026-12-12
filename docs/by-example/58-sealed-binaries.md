@@ -27,7 +27,6 @@ fn sum_fields(line: []u8) u64 {
 pub fn main(env: &Env) !void {
     env.seal()  // from here on: only the system calls this program can reach (Linux)
     io.println(&mut env.stdout(), "{}", sum_fields("1,20,300"))?
-    Ok()
 }
 ```
 
@@ -52,7 +51,7 @@ seal: x86_64-linux, env.seal() is reached
   `warning:` line names risky calls (`openat`, `connect`, `execve`, ...) the program still reaches somewhere.
 - A sealing program that reaches a hand-written `extern "c"` function charmc has no system call entry for is F0205.
 - Rung 1 allows the whole program's reachable set; narrowing to what is reachable after the `seal()` call, Landlock
-  path rules and `@seal.forbid(.Exec)` are later rungs (decision sealed-binaries).
+  path rules and `@seal.forbid(.Exec)` are planned.
 
 Compared with OpenBSD's `pledge("stdio", NULL)` (one call, but the promise is written by hand) and Rust's
 `seccompiler` (a JSON or code allowlist kept beside the program), the Charmi spelling is one call with nothing to

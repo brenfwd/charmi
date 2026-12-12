@@ -25,7 +25,7 @@ fn parse(line: Str) ?Cmd {
 
 fn distance(line: Str) i32 {
     let Some(Cmd.Move(x, y)) = parse(line) else { return -1 }  // any pattern, `else` must leave
-    x +% y
+    x + y
 }
 
 fn verb(line: Str) []u8 {
@@ -50,7 +50,6 @@ pub fn main(env: &Env) !void {
         if parse(l) is Some(.Say(text)) { out.println("  says {:?}", text)? }
     }
     out.println("{:?} {:?}", as_text("hi"), as_text(&[0xff]))?
-    Ok()
 }
 ```
 

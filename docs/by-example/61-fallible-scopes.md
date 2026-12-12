@@ -14,7 +14,7 @@ const FetchError = enum { NotFound, Timeout }
 /// Stands in for a network fetch: the size of the page at `path`.
 fn fetch(path: []u8) FetchError!u64 {
     if path == "/missing" { return Err(FetchError.NotFound) }
-    Ok(path.len as u64 *% 100)
+    Ok(path.len as u64 * 100)
 }
 
 /// Fetches every page at once; the first error cancels the rest and is the result.
@@ -30,17 +30,15 @@ fn total_size(env: &Env, paths: [][]u8) FetchError!u64 {
     Ok(size)
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
-    let good: [3][]u8 = ["/", "/about", "/blog"]
-    out.println("total: {}", total_size(&env, &good)?)?
-    let bad: [3][]u8 = ["/", "/missing", "/blog"]
-    match total_size(&env, &bad) {
+    let good = ["/", "/about", "/blog"]
+    out.println("total: {}", total_size(env, &good)?)?
+    let bad = ["/", "/missing", "/blog"]
+    match total_size(env, &bad) {
         Ok(n) => out.println("total: {}", n)?,
         Err(e) => out.println("failed: {:?}", e)?,
     }
-    Ok()
 }
 ```
 
@@ -64,4 +62,4 @@ failed: FetchError.NotFound
   in .. try await group.waitForAll() }` (needs `async` and `await`); Go's `errgroup.WithContext` (no borrow safety,
   `Wait()` by hand); Zig has no scope (a `std.Thread` and a `join` per thread, errors collected by hand).
 
-Previous: [Build artifacts](60-build-artifacts.md) | [Index](README.md)
+Previous: [Build artifacts](60-build-artifacts.md) | [Index](README.md) | Next: [Following a source with a live channel](62-live-follow.md)

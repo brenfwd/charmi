@@ -9,7 +9,7 @@ import std.wire
 import std.wire.*
 
 // One value states the protocol's defaults; `@wire.field(..)` marks fields that differ.
-pub const MC = Protocol {
+const MC = Protocol {
     endian: .Big,
     varint: VarKind.LEB_LENIENT,
     bools: .Strict,
@@ -17,7 +17,7 @@ pub const MC = Protocol {
     max_len: 32767
 }
 
-pub const Handshake = struct {
+const Handshake = struct {
     @wire.field(.Varint) pub version: i32,
     @wire.field(.Str, max = 255) pub host: []u8,  // decoding gives a view into the input: no allocation
     pub port: u16,  // big-endian, as the protocol says
@@ -25,7 +25,7 @@ pub const Handshake = struct {
 }
 
 // A DNS header's flag word: consecutive `@wire.bits(n)` fields share bytes, most significant bit first.
-pub const Flags = struct {
+const Flags = struct {
     @wire.bits(1) pub qr: bool,
     @wire.bits(4) pub opcode: u8,
     @wire.bits(4) pub other: u8,  // AA TC RD RA, kept together here
@@ -34,13 +34,13 @@ pub const Flags = struct {
 }
 
 // A type byte and a length elsewhere in the header pick and bound the body; encode fills both in.
-pub const Body = enum {
+const Body = enum {
     @wire.when(1) Ping(u32),
     @wire.when(2) @wire.field(.CStr, max = 32) Text([]u8),  // NUL-terminated
     @wire.otherwise Unknown([]u8),  // any other type: its bytes, kept
 }
 
-pub const Packet = struct {
+const Packet = struct {
     pub kind: u8 = 0,
     pub len: u16 = 0,
     @wire.tagged_by("kind") @wire.sized_by("len") pub body: Body,
@@ -77,7 +77,6 @@ pub fn main(env: &Env) !void {
         Body.Text(t) => out.println("text: {}", t)?,
         _ => out.println("other")?,
     }
-    Ok()
 }
 ```
 

@@ -10,20 +10,20 @@ import std.json.write.ListWriter
 import std.mem.AllocError
 import std.str.String
 
-pub const Server = struct {
+const Server = struct {
     pub name: String,
     pub port: u16,
     @json.field("maxPlayers") pub max_players: u32,  // a different key in the JSON
     @json.field(skip = true) pub cached: ?u64,  // not written, `None` when read
 
-    pub fn deinit(self: Self) void {  // `String` is linear, so `Server` is too
+    fn deinit(self: Self) void {  // `String` is linear, so `Server` is too
         let Server { name, port: _, max_players: _, cached: _ } = self
         name.deinit()
     }
 }
 
 // A PATCH body (a JSON merge patch): a `??T` field tells a missing key (`None`) from `null` (`Some(None)`).
-pub const ServerPatch = struct {
+const ServerPatch = struct {
     pub port: ??u16,
     @json.field("maxPlayers") pub max_players: ?u32,
 }
@@ -41,13 +41,7 @@ const AppError = enum {
     @from(None) Missing,
 }
 
-pub fn main(env: Env) !void {
-    let r = run(&env)
-    env.finish()
-    r
-}
-
-fn run(env: &Env) AppError!void {
+pub fn main(env: &Env) AppError!void {
     var out = env.stdout()
     let alloc = env.allocator()
 
@@ -102,7 +96,6 @@ fn run(env: &Env) AppError!void {
         Ok(_) => out.println("strict: accepted")?,
         Err(e) => out.println("strict: {:?}", e)?,
     }
-    Ok()
 }
 ```
 
@@ -122,7 +115,8 @@ strict: error.UnknownField(std.json.NodeId { .. })
 - `doc.root().get("port")` returns `?JsonRef`; `as_u64`, `as_str`, `at(i)`, `items()` and `entries()` read it.
   A `JsonRef` borrows the document.
 - `json.parse_const(text)` parses JSON at compile time into a read-only `Document` in `.rodata` with no
-  run-time allocation or `deinit`, sharing the identical `Document`, `JsonRef`, `json.decode`, and `write.stringify` API.
+  run-time allocation or `deinit`, sharing the identical `Document`, `JsonRef`, `json.decode`, and `write.stringify`
+  API.
 - Every failure is a value with the byte offset; parsing is strict RFC 8259.
 - A `??T` field keeps a merge patch's three states apart: key absent `None`, `null` `Some(None)`, a value
   `Some(Some(v))`; `std.db.orm` binds it into `SET col = $p.col ?? col`.

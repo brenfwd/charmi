@@ -1,6 +1,7 @@
 # 9. Formatting and printing
 
-`out.println("..", args..)` writes a formatted line to a writer such as `out`; `io.println(&mut w, "..", args..)` does the same for any writer reference. `fmt(..)` builds the same formatted
+`out.println("..", args..)` writes a formatted line to a writer such as `out`; `io.println(&mut w, "..", args..)` does
+the same for any writer reference. `fmt(..)` builds the same formatted
 value without writing it; you can write it, measure it or turn it into a `String`. The format string is checked
 at compile time.
 
@@ -10,6 +11,7 @@ import std.str.fmt
 
 const Money = struct {
     cents: u64,
+    /// Prints dollars and cents.
     pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {  // makes `{}` work
         w.print("${}.{:02}", self.cents / 100, self.cents % 100)
     }
@@ -27,7 +29,6 @@ pub fn main(env: &Env) !void {
     defer let s = fmt("{}-{}", 1, 2).to_string(env.allocator())?  // format into a String; linear values print as `&s`
     out.println("built '{}' ({} bytes)", &s, s.len())?
     out.print("no formatting here\n")?
-    Ok()
 }
 ```
 

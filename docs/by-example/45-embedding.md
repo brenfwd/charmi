@@ -52,7 +52,6 @@ pub fn main(env: &Env) !void {
     let home = PAGES.get("index.html") ?? ""
     out.print("{}", home)?
     out.println("missing: {}", PAGES.get("nope.html").is_none())?
-    Ok()
 }
 ```
 

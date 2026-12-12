@@ -259,7 +259,7 @@ class CliManPackageTest(unittest.TestCase):
             )
 
     def test_service_help_and_man_agree(self) -> None:
-        with open(os.path.join(ROOT, "docs/by-example/63-multi-instance.charmi"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "docs/by-example/65-multi-instance.charmi"), encoding="utf-8") as f:
             src = f.read()
         pkg = self.make_pkg("doorbell", src)
         art = os.path.join(pkg, "target", "dev", "artifacts")

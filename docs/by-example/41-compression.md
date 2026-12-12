@@ -58,7 +58,6 @@ pub fn main(env: &Env) !void {
         Ok(_) => out.println("corruption went unnoticed")?,
         Err(_) => out.println("corrupt data: an error, not a crash")?,
     }
-    Ok()
 }
 ```
 

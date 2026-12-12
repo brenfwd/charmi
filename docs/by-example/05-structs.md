@@ -10,11 +10,11 @@ const Point = struct {
     pub x: i32,
     pub y: i32,
 
-    pub const ORIGIN: Point = Point { x: 0, y: 0 }
+    const ORIGIN: Point = Point { x: 0, y: 0 }
 
-    pub fn new(x: i32, y: i32) Self { Self { x, y } }  // `Self` is the struct
-    pub fn len_sq(self: &Self) i32 { self.x *% self.x +% self.y *% self.y }
-    pub fn shift(self: &mut Self, dx: i32) void { self.x +%= dx }
+    fn new(x: i32, y: i32) Self { Self { x, y } }  // `Self` is the struct
+    fn len_sq(self: &Self) i32 { self.x * self.x + self.y * self.y }
+    fn shift(self: &mut Self, dx: i32) void { self.x += dx }
 }
 
 const Window = struct {
@@ -38,7 +38,6 @@ pub fn main(env: &Env) !void {
     out.println("p == (5, 0): {}, p == origin: {}", p == Point.new(5, 0), p == o)?  // field by field
     let w = Window { title: "demo", height: 400 }  // width is 800
     out.println("{} is {}x{}", w.title, w.width, w.height)?
-    Ok()
 }
 ```
 
@@ -57,7 +56,8 @@ demo is 800x400
   [Linear types](18-linear-types-and-defer.md)) other modules can read `pub` fields but not write them; `pub mut`
   lets them write.
 - Each file is a module. `import std.io` brings a module in; `import std.str.Str` brings one item in.
-- `let Point { y: py, .. } = &mut p` destructures through a reference: each part is bound `&mut` (a `&` reference gives `&`
+- `let Point { y: py, .. } = &mut p` destructures through a reference: each part is bound `&mut` (a `&` reference gives
+  `&`
   parts), as in a `match` arm, and the struct stays borrowed while they are used.  `..` skips the other fields.
 - `Self { x, y }` is shorthand for `Self { x: x, y: y }`.
 - `width: u32 = 800` gives the field a default: `Window { title: "demo" }` is 800x600. A default is a constant,

@@ -28,8 +28,8 @@ pub fn main(env: &Env) !void {
     out.println("as a writer: {}", w.finish().eq(&digest))?
 
     out.println("crc32: {:x}", hash.crc32.crc32("hello"))?
-    let md5 = legacy.md5("hello")  // MD5 and SHA-1 are for old protocols only
-    out.println("md5: {}", md5.hex())?
+    let old = legacy.md5("hello")  // MD5 and SHA-1 are for old protocols only
+    out.println("md5: {}", old.hex())?
 
     // Fast non-cryptographic hashes for tables. SipHash takes a key, so attackers cannot predict it.
     let key: [16]u8 = [7u8] ** 16
@@ -39,7 +39,6 @@ pub fn main(env: &Env) !void {
     // The non-cryptographic hashes are plain data, so they also run at compile time.
     const EMPTY = hash.crc32.crc32("hello")
     out.println("crc32 at compile time: {:x}", EMPTY)?
-    Ok()
 }
 ```
 
@@ -58,8 +57,10 @@ crc32 at compile time: 3610a686
 - `finish` consumes a SHA hasher (copy it first to keep hashing); the `std.hash` hashers borrow it.
 - A hasher is an `io.Writer`, so it can be the target of `io.print` or a copy loop.
 - Use SHA-256 for integrity, [`std.crypto`](40-crypto.md) for secrets. SHA-1 and MD5 (`std.crypto.legacy`) are broken
-  and exist for old protocols only; `std.hash` has no cryptographic hashes. For hash tables, SipHash with a random key (`env.random().siphash_key()`) resists attackers and
+  and exist for old protocols only; `std.hash` has no cryptographic hashes. For hash tables, SipHash with a random key
+  (`env.random().siphash_key()`) resists attackers and
   FxHash is the fast choice when the keys are trusted.
-- `digest.hex()` prints any digest. The `std.hash` functions run at compile time, as `const EMPTY` shows; aws-lc's do not.
+- `digest.hex()` prints any digest. The `std.hash` functions run at compile time, as `const EMPTY` shows; aws-lc's do
+  not.
 
 Previous: [Time and clocks](38-time-and-clocks.md) | [Index](README.md) | Next: [Cryptography](40-crypto.md)

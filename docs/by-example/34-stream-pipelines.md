@@ -19,12 +19,12 @@ const MC = Protocol {
 const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
 
 @packet(0x00)
-pub const Login = struct { @wire.field(.Str, max = 16) pub name: []u8 }
+const Login = struct { @wire.field(.Str, max = 16) pub name: []u8 }
 
 @packet(0x01)
-pub const Chat = struct { @wire.field(.Str, max = 32) pub text: []u8 }
+const Chat = struct { @wire.field(.Str, max = 32) pub text: []u8 }
 
-pub const In = enum { Login(Login), Chat(Chat) }  // what the server reads, by packet id
+const In = enum { Login(Login), Chat(Chat) }  // what the server reads, by packet id
 
 // A connection is a stack of layers, lowest first: here a length-prefix framer, then a packet codec.
 const Link = pipe.Stack(
@@ -53,7 +53,6 @@ pub fn main(env: &Env) !void {
     }
     let long = Chat { text: "this text is longer than thirty-two bytes" }
     if client.write(Chat, &long) is Err(e) { out.println("error: {}", e)? }  // errors name the field
-    Ok()
 }
 ```
 
@@ -67,7 +66,8 @@ error: codec: frame 2: `Chat.text`: length 41 bytes exceeds max 32 bytes (at byt
 
 - The layer order is checked at compile time; a misplaced layer is an error naming the field.
 - `link.write(T, &msg)` encodes into `link.output()`; `link.read(In)` returns the next whole message or `None`.
-- With a socket, use `link.read_frame(&mut conn)` and `link.flush_to(&mut conn)`: the call makes the `dyn io.Reader` / `dyn io.Writer` view.
+- With a socket, use `link.read_frame(&mut conn)` and `link.flush_to(&mut conn)`: the call makes the `dyn io.Reader` /
+  `dyn io.Writer` view.
 - `pipe.Switch(L)` starts off and is turned on mid-stream with `link.enable(..)` (encryption, compression).
 
 Previous: [Binary protocols](33-binary-protocols.md) | [Index](README.md) | Next: [Networking](35-networking.md)
