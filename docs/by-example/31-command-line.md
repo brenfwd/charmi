@@ -7,7 +7,7 @@
 import std.cli
 import std.io
 
-pub const Level = enum { Debug, Info, Warn }
+const Level = enum { Debug, Info, Warn }
 
 @cli.arg("A small file server.")
 const Config = struct {
@@ -20,16 +20,14 @@ const Config = struct {
     pub idle_timeout: ?u32,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
-    let cfg = cli.parse(Config, &env).into_plain()  // `--help` prints help and exits 0; a bad option exits 2
+pub fn main(env: &Env) !void {
+    let cfg = cli.parse(Config, env).into_plain()  // `--help` prints help and exits 0; a bad option exits 2
     // A check the type cannot make: rejected as `parse` rejects a bad option.
-    if cfg.root.len == 0 { cli.fail(Config, &env, "the directory is empty") }
+    if cfg.root.len == 0 { cli.fail(Config, env, "the directory is empty") }
     var out = env.stdout()
     out.println("serving {} on port {}", cfg.root, cfg.port)?
     out.println("level is warn: {}, verbose: {}", cfg.level == Level.Warn, cfg.verbose)?
     out.println("idle timeout: {}", cfg.idle_timeout ?? 0)?
-    Ok()
 }
 ```
 
@@ -63,7 +61,8 @@ Options:
 ```
 
 - Subcommands are an enum of structs: `match cli.parse(Command, &env).into_plain() { .Serve(s) => .., .Status => .. }`.
-- `parse` returns a `cli.Parsed(T)`: options that hold a list or read `--config` keep memory, so write `let opts = cli.parse(T, &env)`, `defer opts.deinit()` and read `opts.get()`; `into_plain()` is for options that own none.
+- `parse` returns a `cli.Parsed(T)`: options that hold a list or read `--config` keep memory, so write `let opts =
+  cli.parse(T, &env)`, `defer opts.deinit()` and read `opts.get()`; `into_plain()` is for options that own none.
 - In tests, `cli.try_parse(T, &cli.Argv { words: &["prog", "--port", "1"], env: &[] }, alloc)` returns an error value
   instead of exiting.
 

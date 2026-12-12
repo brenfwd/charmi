@@ -10,7 +10,7 @@ import std.meta.build.build_variant
 import std.str.fmt
 
 @annotation
-pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation type is a marked struct
+const label = struct { name: ?[]u8, hidden: bool }  // an annotation type is a marked struct
 
 const User = struct {
     @label(name = "user id") pub id: u32,
@@ -43,7 +43,6 @@ fn show(comptime T: type, x: &T, out: &mut io.Stdout) io.IoError!void {
             out.println("  {}: {}", key, @field(x, f.name))?
         }
     }
-    Ok()
 }
 
 pub fn main(env: &Env) !void {
@@ -63,7 +62,6 @@ pub fn main(env: &Env) !void {
     if color_named("Blue") is Some(Color.Blue) { out.println("\"Blue\" names Color.Blue")? }
     out.println("u16: {} bits, max {}; User has `admin`: {}", u16.BITS, u16.MAX, User.has("admin"))?
     out.print("{}\n", comptime { if User.linear { "linear" } else { "free" } })?
-    Ok()
 }
 ```
 
@@ -85,7 +83,8 @@ free
   `label { name: "user id" }`; a left-out field takes its default (`?T` is `None`, `bool` is `false`). Writing or
   reading an unmarked struct (`@User`, `f.annotation(User)`) is an error that asks you to mark it, so an ordinary
   struct or a typo can never pass for an annotation and read `None` silently.
-- Read one with `f.annotation(label)` on a field row (`v.annotation(label)` on a variant row), or `annotation.of_field(T, "name", label)` from
+- Read one with `f.annotation(label)` on a field row (`v.annotation(label)` on a variant row), or
+  `annotation.of_field(T, "name", label)` from
   `std.meta.annotation`.
 - A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),
   `@cli.arg(..)` (see [Command-line arguments](31-command-line.md)).

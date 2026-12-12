@@ -1,6 +1,7 @@
 # 12. Error sets and lifting
 
-Two features keep error handling short. `@from` marks a variant as the target of a conversion, so `?` converts the other error into it.
+Two features keep error handling short. `@from` marks a variant as the target of a conversion, so `?` converts the other
+error into it.
 `!T` without a name infers the error set from what the function can return.
 
 ```charmi
@@ -26,7 +27,7 @@ fn step(n: u8, out: &mut List(u8)) ConnError!u8 {
     out.push(b)?  // AllocError -> ConnError.OutOfMemory
     let first = out.first()?  // a `&u8`; None -> ConnError.Missing
     let v = decode(b).map_err(ConnError.Proto)?  // a payload variant is a function
-    Ok(v +% *first)
+    Ok(v + *first)
 }
 
 fn port(s: []u8) !u16 {  // `!T`: the error set is inferred (`port.Error`)
@@ -63,7 +64,6 @@ pub fn main(env: &Env) !void {
             Err(.TooBig) => out.println("{}: too big", p)?,
         }
     }
-    Ok()
 }
 ```
 
@@ -81,9 +81,9 @@ http: not a number
 - `@from(AllocError) OutOfMemory`: a payload-free variant; the original error is dropped.
 - `@from(None) Missing`: in a function returning this error type, `?` on a `None` returns `Missing`. One per enum.
 - A whole result lifts too: in a function returning `ConnError!u32`, the tail `read(n)` (an `IoError!u32`) is
-  returned as is; no `Ok(read(n)?)` (D-2770).
+  returned as is; no `Ok(read(n)?)`.
 - `@from(ProtoError, AllocError) Proto(ProtoError)`, where `ProtoError` has `@from(AllocError) OutOfMemory`,
-  turns an `AllocError` into `Proto(ProtoError.OutOfMemory)` (D-2773).
+  turns an `AllocError` into `Proto(ProtoError.OutOfMemory)`.
 - A hand-back error `(E, T)` gives an argument back with the error (`try_push`, `tx.send`).  When `T` is
   free, `?` drops it and propagates `E` by the rules above: `tx.send(v)?` in a `!T` function or one whose enum
   marks `@from(SendError)`.  A linear `T` must be taken back (`L0004`): `.or_dispose()?` calls its `deinit`,
@@ -93,11 +93,11 @@ http: not a number
 - In `!T`, each `error.Name` adds a variant. The set is named `port.Error`, and `match` on it is checked for
   every variant.
 - A `!T` set that gets both `ProtoError` (with `@from Wire(WireError)`) and `WireError` takes `WireError` through
-  `Wire`: `match e { .Wire(w) => .., .Truncated => .. }`, no clash between two `Truncated`s (decisions D-3312).
+  `Wire`: `match e { .Wire(w) => .., .Truncated => .. }`, no clash between two `Truncated`s.
 - Two enums' variants with one name stay apart in a `!T` set: `Utf8Error.TooLarge(usize)` (from `path.join`) and
   `FetchError.TooLarge` (from `http.Client.init`) are two members.  Match them by enum, `Err(FetchError.TooLarge)`,
   or by `.TooLarge` / `.TooLarge(n)` while the name and shape fit one member; an ambiguous `.Name` is `T0902`,
-  whose help lists the qualified patterns (decision errset-keyed-members).
+  whose help lists the qualified patterns.
 - A closure's `!T` set takes the errors of its body, so `match e` on a set that took `io.IoError` must list all of
   its variants. Name the ones you handle and end with `_ =>` for everything else: `Err(.Closed) => retry(),
   Err(_) => give_up()`.

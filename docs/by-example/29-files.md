@@ -45,7 +45,6 @@ pub fn main(env: &Env) !void {
         },
     }
     fs.remove_file("notes.txt")?
-    Ok()
 }
 ```
 

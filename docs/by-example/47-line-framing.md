@@ -52,7 +52,6 @@ pub fn main(env: &Env) !void {
     for try p in &mut peer { out.println("datagram of {} bytes", p.len)? }
     peer.write_frame("reply")?
     while peer.next_datagram() is Some(d) { out.println("send {}", d)? }
-    Ok()
 }
 ```
 
@@ -75,7 +74,8 @@ send reply
 - `pipe.Lines(max)` ends a frame at `\n` and drops a `\r` before it, so both line endings work. It writes `\r\n`.
 - `pipe.Delimited(delim, max)` is the same for any terminator, such as `"\0"` or a blank line `"\n\n"`.
 - `next()?` is `None` until a whole frame is buffered, so chunks can end anywhere.
-- A line over `max` is an error (`next` returns `Err`, and the number is the frame's index), never buffered without bound. Writing a body that holds the terminator is an
+- A line over `max` is an error (`next` returns `Err`, and the number is the frame's index), never buffered without
+  bound. Writing a body that holds the terminator is an
   error, so a frame never splits in two on the wire.
 - `pipe.Datagrams(max)` takes `feed_datagram` and gives `next_datagram` for UDP-like transports. A stream
   stack's `feed` is a compile error there, because it would lose the boundaries.

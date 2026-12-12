@@ -11,7 +11,7 @@ import std.testing
 
 fn sum(xs: []u64) u64 {
     var t: u64 = 0
-    for x in xs { t +%= x }
+    for x in xs { t += x }
     t
 }
 

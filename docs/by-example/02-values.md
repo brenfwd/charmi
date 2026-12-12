@@ -18,7 +18,7 @@ pub fn main(env: &Env) !void {
 
     var count: u32 = 0  // `var` can change; `let` cannot
     count += 1
-    count *%= 3  // `*%` wraps instead of overflowing
+    count *%= 3  // `*%` wraps; plain `*=` would stop the program on overflow
     count <<= 2  // every binary operator has its `op=`: `/=`, `%=`, `<<=`, `>>=` too
     count /= 4
     out.println("count = {}", count)?
@@ -32,7 +32,6 @@ pub fn main(env: &Env) !void {
     let t = (1, "two")  // a tuple
     out.println("{} {} {}", c, t.0, t.1)?
     out.println("{} {}", u8.MAX, i16.MIN)?
-    Ok()
 }
 ```
 
@@ -47,7 +46,7 @@ count = 3
 
 - An integer literal with nothing else to give it a type is `i32`; a float literal is `f64`.
 - `as` only widens without loss. To narrow, use `T.try_from(x)` (an option) or `x.truncate(T)` (wraps).
-- `+%`, `-%`, `*%` wrap. Plain `+`, `-`, `*` must be proven not to overflow (see
+- `+%`, `-%`, `*%` wrap. Plain `+`, `-`, `*` stop the program on overflow unless the compiler proves there is none (see
   [No-panic arithmetic](14-no-panic-arithmetic.md)).
 - `b'A'` is a `u8`; `'A'` is a `u32` code point. Write `and`, `or`, `not`: there are no `&&`, `||`, `!`.
 - There are no semicolons. Statements end at the end of the line.

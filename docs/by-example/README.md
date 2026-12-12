@@ -79,7 +79,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 41. [Compression](41-compression.md)
 42. [Vectors and SIMD](42-simd.md)
 43. [Event loop](43-event-loop.md)
-61. [Following a source with a live channel](61-live-follow.md) (`web.Live(T).follow`, `http.tasks`)
+62. [Following a source with a live channel](62-live-follow.md) (`web.Live(T).follow`, `http.tasks`)
 
 ## Protocols
 
@@ -101,9 +101,10 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 44. [Packages and modules](44-packages.md) (a directory with `charmi.toml` and several files)
 45. [Embedding files](45-embedding.md) (`@embed_file` and `@embed_dir`)
 60. [Build artifacts](60-build-artifacts.md) (`std.build.emit`, `--emit-artifacts`: a man page computed at compile time)
-61. [The prelude](61-the-prelude.md) (`List`, `String`, `Allocator`, `testing`, ... with no `import`)
-62. [Comptime tables](62-comptime-tables.md) (`std.table`: `columns`, `index`, `ranges` in `.rodata`)
-63. [Multi-instance services](63-multi-instance.md) (`@cli.app(instances, service)`, `app.dirs`, `service install|uninstall|list`)
+63. [The prelude](63-the-prelude.md) (`List`, `String`, `Allocator`, `testing`, ... with no `import`)
+64. [Comptime tables](64-comptime-tables.md) (`std.table`: `columns`, `index`, `ranges` in `.rodata`)
+65. [Multi-instance services](65-multi-instance.md) (`@cli.app(instances, service)`, `app.dirs`, `service
+    install|uninstall|list`)
 46. [WebAssembly](46-webassembly.md) (`--target wasm32-wasi`)
 51. [Build options](51-build-options.md) (`[options]` and `--option`)
 52. [Workspaces](52-workspaces.md) (`-j N`, `--keep-going`)
@@ -123,7 +124,12 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 Write `NN-topic.charmi` and `NN-topic.md` (copy a page: a title, a short introduction, an empty ```` ```charmi ````
 block, a ```` ```console ```` block whose first line is `$ charmi run NN-topic.charmi`, then notes), link it
 above, and fill in the code and output with
-`uv run python -m tests.unit.test_by_example --update NN-topic`. Run `charmi fmt` on the program first.
+`uv run python -m tests.unit.test_by_example --update NN-topic` (without a name it refreshes every page). The page
+must show exactly the program and its real output: the test runs each console block's command on a copy of the
+program in a fresh directory. Other commands are `$ charmi test NN-topic.charmi` and
+`$ charmi bench NN-topic.charmi --list` (benchmark times vary, so only the list is checked); `-- ARGS` passes
+arguments. Run `charmi fmt` and `charmi fmt --check --rule builtin:correctness,style,complexity,pedantic` on the
+program first.
 
 A page about a package (several modules, `charmi.toml`, embedded data files) is a directory `NN-topic/` beside
 `NN-topic.md`, and its console blocks say `$ charmi run` or `$ charmi test`. The page shows every file of the

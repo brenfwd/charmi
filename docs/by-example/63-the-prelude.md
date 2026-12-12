@@ -1,4 +1,4 @@
-# 61. The prelude
+# 63. The prelude
 
 Nine names need no `import` in any file: `List`, `Map` and `Set`, `String` and `Str`, `Allocator` and `AllocError`,
 `IoError`, and, in a file with a `test` block, `testing`. Each is imported by hundreds of files; the prelude is the
@@ -26,7 +26,6 @@ pub fn main(env: &Env) !void {
     fmt("{} names, {} distinct\n", ns.len(), seen.len()).write_to(&mut out)?
     let c = Config { name: "demo" }
     fmt("{}\n", c.name).write_to(&mut out)?
-    Ok({})
 }
 
 test "testing needs no import in a file with tests" (alloc: Allocator) {
@@ -38,7 +37,7 @@ test "testing needs no import in a file with tests" (alloc: Allocator) {
 ```
 
 ```console
-$ charmi run 61-the-prelude.charmi
+$ charmi run 63-the-prelude.charmi
 3 names, 2 distinct
 demo
 ```
@@ -55,3 +54,5 @@ error[N0001]: cannot find value `io` in this scope
 ```
 
 - std's own modules have no prelude: they import what they use.
+
+Previous: [Following a source with a live channel](62-live-follow.md) | [Index](README.md) | Next: [Comptime tables](64-comptime-tables.md)

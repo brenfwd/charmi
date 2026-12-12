@@ -30,7 +30,7 @@ fn parse(s: []u8) ParseError!u32 {  // `E!T`: `Ok(T)` or `Err(E)`
 fn sum(a: []u8, b: []u8) ParseError!u32 {
     let x = parse(a)?  // `?` passes an error up to the caller
     let y = parse(b)?
-    Ok(x +% y)
+    Ok(x + y)
 }
 
 fn describe(r: ParseError!u32) []u8 {
@@ -76,7 +76,7 @@ v = 5
 - When an error leaves `main`, the program prints it and exits with status 1: the variant's name (for example
   `error: BadDigit`), or, when the error enum has a `{}` method
   `pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void`, what it writes (`error: invalid value 209,
-  expected 210`), so a payload reaches the user without a `match` in `main` (decisions D-3270).  In an inferred set
+  expected 210`), so a payload reaches the user without a `match` in `main`.  In an inferred set
   (`!void`), a variant whose payload has `{}` prints the payload: a missing file in `main` reports
   `error: open "config.toml": no such file or directory (ENOENT)`, since std's file, socket and process errors carry
   the operation and the path (`e.is(.NotFound)` tests the kind).  The same holds for `{}` of your own error enum

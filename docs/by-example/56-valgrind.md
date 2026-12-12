@@ -53,7 +53,6 @@ pub fn main(env: &Env) !void {
     mem.set(u8, arena.bytes(a) ?? return Ok({}), 0xaa)  // the arena stays usable while a block is written
     arena.give_back(a)
     io.println(&mut out, "Valgrind layers: {}", valgrind.layers())?
-    Ok({})
 }
 ```
 
@@ -63,10 +62,12 @@ Valgrind layers: 0
 ```
 
 - Without `--valgrind` every request is the constant 0 and compiles to nothing, so a library keeps its requests in.
-  With `--valgrind` each is a few instructions that do nothing outside Valgrind; `running()` is false there and true under Valgrind (`layers()` counts nested ones).
+  With `--valgrind` each is a few instructions that do nothing outside Valgrind; `running()` is false there and true
+  under Valgrind (`layers()` counts nested ones).
 - They take the bytes as a shared `[]u8`, not an address and a length, borrowed only for the call (a request never
   writes them), so the arena stays usable while a block is alive: `malloclike(block, redzone, zeroed)` /
   `freelike(block, redzone)` mark a block's life; `resize_in_place(block, new_len, redzone)` changes its size;
   `make_noaccess`, `make_undefined` and `make_defined` set what memcheck believes about bytes.
 - `valgrind.request(code, a1, a2, a3, a4, a5)` is the raw request of `<valgrind/valgrind.h>` (`unsafe`: some codes run
-  a function of the program); `valgrind.Code` names the codes the functions above use (`Code.DoLeakCheck as usize`).  No Valgrind header or library is needed, and the executable stays static.
+  a function of the program); `valgrind.Code` names the codes the functions above use (`Code.DoLeakCheck as usize`).  No
+  Valgrind header or library is needed, and the executable stays static.

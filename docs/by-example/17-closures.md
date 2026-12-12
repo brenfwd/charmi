@@ -14,7 +14,7 @@ fn twice(f: fn(i32) i32, x: i32) i32 { f(f(x)) }
 fn count_if(xs: []u32, comptime F: fn(&u32) bool, pred: F) usize {
     var n: usize = 0
     for x in xs {
-        if pred(&x) { n +%= 1 }
+        if pred(&x) { n += 1 }
     }
     n
 }
@@ -24,41 +24,41 @@ fn update(x: &mut u32, comptime F: fn(&mut u32) _, f: F) F.result { f(x) }
 
 // `impl fn(i32) i32`: the result is the returned closure's own type, callable as `fn(i32) i32`.
 fn make_adder(n: i32) impl fn(i32) i32 {
-    fn |n| (x) { x +% n }  // `x: i32` and the result from `impl fn(i32) i32`
+    fn |n| (x) { x + n }  // `x: i32` and the result from `impl fn(i32) i32`
 }
 
 // `!impl fn(..)`: a fallible function returns a closure; the closure is the `Ok` payload's own type.
 fn checked_adder(n: i32) !impl fn(i32) i32 {
     if n < 0 { return Err(error.Negative) }
-    Ok(fn |n| (x) { x +% n })
+    Ok(fn |n| (x) { x + n })
 }
 
 // `|var c|`: the closure's own copy of `c`, which its calls change: a counter.
 fn make_counter() impl fn() u32 {
     let c: u32 = 0
     fn |var c| () {
-        c +%= 1
+        c += 1
         c
     }
 }
 
 // Calling a closure with a `var` capture changes it, so a callee takes it as `&mut F` (or writes `var f = f`).
-fn call_twice(comptime F: fn() u32, f: &mut F) u32 { f() +% f() }
+fn call_twice(comptime F: fn() u32, f: &mut F) u32 { f() + f() }
 
 pub fn main(env: &Env) !void {
     var out = env.stdout()
-    let inc = fn (x: i32) i32 { x +% 1 }  // no captures: an ordinary `fn` value
+    let inc = fn (x: i32) i32 { x + 1 }  // no captures: an ordinary `fn` value
     out.println("twice inc: {}", twice(inc, 5))?
-    out.println("inline: {}", twice(fn (x) { x *% 3 }, 2))?  // types from the expected `fn(i32) i32`
+    out.println("inline: {}", twice(fn (x) { x * 3 }, 2))?  // types from the expected `fn(i32) i32`
 
     let step: i32 = 10
-    let add_step = fn |step| (x: i32) i32 { x +% step }  // captures are listed: by value ...
+    let add_step = fn |step| (x: i32) i32 { x + step }  // captures are listed: by value ...
     var calls: u32 = 0
-    var count = fn |&mut calls| () void { calls +%= 1 }  // ... or by `&mut` (then the closure is a `var`)
+    var count = fn |&mut calls| () void { calls += 1 }  // ... or by `&mut` (then the closure is a `var`)
     count()
     count()
     out.println("add_step: {}, calls: {}", add_step(1), calls)?
-    let later = fn |step| () { step *% 4 }  // no expected `fn` type: the result is the body's, `i32`
+    let later = fn |step| () { step * 4 }  // no expected `fn` type: the result is the body's, `i32`
     out.println("later: {}", later())?
 
     defer var xs = List(u32).init(env.allocator())
@@ -80,12 +80,11 @@ pub fn main(env: &Env) !void {
     out.println("twice: {}", call_twice(&mut other))?
     var n: u32 = 7
     let doubled = update(&mut n, fn (x) {
-        *x *%= 2
+        *x *= 2
         *x  // the result is `u32`, from the tail
     })
     let big = update(&mut n, fn |limit| (x) { *x > limit })  // ... here `bool`
     out.println("first: {}, big: {}", doubled, big)?
-    Ok()
 }
 ```
 
@@ -113,7 +112,8 @@ first: 14, big: true
 - A function returns a capturing closure with the result type `impl fn(i32) i32`: the caller gets the closure's own
   type, callable as `fn(i32) i32` (linear if it captured a linear value), and the closure leaves its types out.
   It is not a `fn` value: `let f: fn(i32) i32 = make_adder(5)` is an error; `let f = make_adder(5)` keeps its type.
-- A fallible function writes `!impl fn(i32) i32` (or `Fail!impl fn(i32) i32`) and returns `Ok(fn |n| (x) { .. })`; the caller
+- A fallible function writes `!impl fn(i32) i32` (or `Fail!impl fn(i32) i32`) and returns `Ok(fn |n| (x) { .. })`; the
+  caller
   writes `let f = make_adder(5)?`.  As a parameter type use a bound, `comptime F: fn(i32) i32, f: F`.
   A returned closure cannot borrow the function's locals (`fn |&mut count|` is B0102): capture values.
 - A `var` capture is the closure's own copy, which its body may change, and the change is kept from one call to the
@@ -125,7 +125,7 @@ first: 14, big: true
 - A bound may leave the result to the closure, `comptime F: fn(&mut u32) _, f: F`: the closure's result is what
   its body gives (its tail, or its first `return`), and the callee names it `F.result`, so a helper returns whatever
   its closure returns.  A body that uses `?` on an error union gets an error-union result `S!T`, its own error set
-  `S` and the type `T` its tail gives (decision closure-try-infer).  A body that cannot give a type (`None`,
+  `S` and the type `T` its tail gives.  A body that cannot give a type (`None`,
   `Ok(x)`, a `?` on an optional) writes the result: `fn (x) ?u32 { .. }`.
 - `sort_with` takes a comparison, `find` and `position` take a predicate.
 

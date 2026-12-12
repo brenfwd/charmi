@@ -21,24 +21,22 @@ fn worker(env: &Env, name: []u8, steps: u32) u32 {
     steps
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let sched = Scheduler.init(env.allocator(), env.clock())?
-    let a = sched.spawn(STACK, fn |&env| () { worker(&env, "a", 3) })
-    let b = sched.spawn(STACK, fn |&env| () { worker(&env, "b", 2) })
+    let a = sched.spawn(STACK, fn |env| () { worker(env, "a", 3) })
+    let b = sched.spawn(STACK, fn |env| () { worker(env, "b", 2) })
     var total: u32 = 0
     match a {
-        Ok(h) => { total +%= h.join() },  // `join` runs the scheduler until that fiber ends
-        Err((_, f)) => { total +%= f() },  // could not start it: run it here
+        Ok(h) => { total += h.join() },  // `join` runs the scheduler until that fiber ends
+        Err((_, f)) => { total += f() },  // could not start it: run it here
     }
     match b {
-        Ok(h) => { total +%= h.join() },
-        Err((_, f)) => { total +%= f() },
+        Ok(h) => { total += h.join() },
+        Err((_, f)) => { total += f() },
     }
     sched.close()
     var out = env.stdout()
     out.println("{} steps in all", total)?
-    Ok()
 }
 ```
 

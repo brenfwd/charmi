@@ -1,4 +1,4 @@
-# 63. Multi-instance services
+# 65. Multi-instance services
 
 `@cli.app(instances)` turns one daemon binary into many independent instances, each selected with `--instance NAME`
 (or `$NAME_INSTANCE`). Every instance reads `NAME.toml` beside its own `I.toml` for shared defaults, keeps
@@ -18,12 +18,11 @@ const Doorbell = struct {
     @cli.arg("Greeting", default = "hello") pub greeting: []u8,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
-    let app = cli.parse(Doorbell, &env)
+pub fn main(env: &Env) !void {
+    let app = cli.parse(Doorbell, env)
     defer app.deinit()
     let cfg = app.get()
-    let dirs = app.dirs(&env)
+    let dirs = app.dirs(env)
     var out = env.stdout()
     io.println(
         &mut out,
@@ -33,12 +32,11 @@ pub fn main(env: Env) !void {
         cfg.greeting,
         dirs.state ?? ".",
     )?
-    Ok()
 }
 ```
 
 ```console
-$ charmi run 63-multi-instance.charmi
+$ charmi run 65-multi-instance.charmi
 instance=plain port=8080 greeting=hello state=.
 ```
 
@@ -48,4 +46,4 @@ instance=plain port=8080 greeting=hello state=.
 - Use `--dry-run` with `service install` or `service uninstall` to inspect the unit files, plists, and commands without
   touching the host.
 
-Previous: [Comptime tables](62-comptime-tables.md) | [Index](README.md)
+Previous: [Comptime tables](64-comptime-tables.md) | [Index](README.md)

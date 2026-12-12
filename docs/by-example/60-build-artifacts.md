@@ -32,7 +32,6 @@ pub fn main(env: &Env) !void {
     }
     var out = env.stdout()
     out.println("hello")?
-    Ok()
 }
 ```
 

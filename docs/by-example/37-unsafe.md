@@ -14,7 +14,7 @@ pub fn main(env: &Env) !void {
     let p = alloc.alloc(u32, 4)?  // a `*mut u32` to 4 elements
     for i in 0usize..4 {
         // SAFETY: i < 4, the number of elements allocated.
-        unsafe { *p.add(i) = i.truncate(u32) *% 10 }
+        unsafe { *p.add(i) = i.truncate(u32) * 10 }
     }
     let third = unsafe { *p.add(2) }
     out.println("third: {}", third)?
@@ -26,7 +26,6 @@ pub fn main(env: &Env) !void {
     out.println("bits of 1.0: {:x}", f.bit_cast(u32))?
     let back = unsafe { @bit_cast(f32, 0x40490fdb_u32) }  // the builtin needs `unsafe`
     out.println("back: {}", back)?
-    Ok()
 }
 ```
 

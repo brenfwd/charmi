@@ -20,12 +20,12 @@ pub fn main(env: &Env) !void {
     var total: u32 = 0
     var round: u32 = 0
     while round < 3 {
-        if round > 0 { tx.send(round *% 10)? }  // a message arrives in rounds 1 and 2
+        if round > 0 { tx.send(round * 10)? }  // a message arrives in rounds 1 and 2
         round += 1
         select {
-            let n = inbox.recv() => { total +%= n },
+            let n = inbox.recv() => { total += n },
             inbox.closed() => break,  // required: the end of the stream is a decision
-            after(Duration.from_millis(5)) => { ticks +%= 1 },  // nothing came in time
+            after(Duration.from_millis(5)) => { ticks += 1 },  // nothing came in time
         }
     }
     io.println(&mut out, "ticks {}, total {}", ticks, total)?
@@ -36,7 +36,6 @@ pub fn main(env: &Env) !void {
         tx.send(job) => io.println(&mut out, "sent")?,
         tx.closed() => io.println(&mut out, "sealed: job {} is still ours", job)?,
     }
-    Ok({})
 }
 ```
 

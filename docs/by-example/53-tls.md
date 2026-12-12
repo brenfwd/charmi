@@ -1,6 +1,7 @@
 # 53. TLS
 
-`std.crypto.tls` is TLS over aws-lc, built into the compiler's standard library: no package to add and no library to install.
+`std.crypto.tls` is TLS over aws-lc, built into the compiler's standard library: no package to add and no library to
+install.
 `tls.connect(env, "host:port")` resolves the name, connects, sends it as the SNI, makes the handshake and verifies the
 certificate against the system's trusted roots and the name; there is no switch to turn verification off on this path.
 The result is a `tls.Stream`, a reader and writer like the socket it wraps.
@@ -31,14 +32,12 @@ fn fetch(env: &Env, target: []u8) !void {
     if mem.index_of(line, b'\r') is Some(end) { line = line.slice(0, end) ?? line }
     var out = env.stdout()
     out.println("{}", line)?
-    Ok()
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let net = env.net()
-    if env.args().get(1) is Some(target) { return fetch(&env, target) }
+    if env.args().get(1) is Some(target) { return fetch(env, target) }
 
     // Without the network: a local server that does not speak TLS.
     var listener = TcpListener.bind(net, "127.0.0.1:0")?
@@ -54,7 +53,6 @@ pub fn main(env: Env) !void {
         Ok(conn) => conn.close(),
         Err(e) => out.println("{}", e)?,  // names the host and what to do about it
     }
-    Ok()
 }
 ```
 
@@ -65,9 +63,11 @@ $ charmi run
 
 - `tls.connect(env, "host:port")` is the one-call client.  For a stream you connected yourself, make a
   `tls.ClientConfig` (`default(alloc)` trusts the system roots; `ClientConfig.builder(alloc)` adds `roots`, `identity`,
-  `alpn`, `min_version`/`max_version`) and call `cfg.connect(TcpStream, tcp, name)`: it consumes the stream, and `close()`
+  `alpn`, `min_version`/`max_version`) and call `cfg.connect(TcpStream, tcp, name)`: it consumes the stream, and
+  `close()`
   sends the TLS close_notify.  A config is linear (`deinit`) and cheap to `clone()`, so make one and reuse it.
-- Failures are `TlsError` values: `CertVerify(reason)` (an untrusted, expired or wrong-host chain), `Handshake(failure)` (not TLS, no shared version, cipher or ALPN, an alert), and `{}` prints each with the host and advice;
+- Failures are `TlsError` values: `CertVerify(reason)` (an untrusted, expired or wrong-host chain), `Handshake(failure)`
+  (not TLS, no shared version, cipher or ALPN, an alert), and `{}` prints each with the host and advice;
   `Rejected` (a `PeerVerifier` hook said no), `Io(e)`, `Crypto(e)` and `Closed`.  Match the ones you handle.
 - A server is `tls.ServerConfig` (`from_pem` or a builder with SNI identities and `client_auth`) and `cfg.accept(..)`;
   `tls.Session` is the same engine without I/O, and `tls.Conn` drives it from a `std.event.Poller`.

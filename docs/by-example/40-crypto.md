@@ -92,7 +92,6 @@ pub fn main(env: &Env) !void {
     // A key you were given arrives as PEM text, here a `\\` multiline string.
     defer let given = PublicKey.from_spki_pem(PUBLIC_PEM)?
     out.println("given key bits: {}", given.bits())?
-    Ok()
 }
 ```
 

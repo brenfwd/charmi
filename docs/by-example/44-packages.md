@@ -23,7 +23,6 @@ pub fn main(env: &Env) !void {
     let n = words.count(sample)
     out.println("{} words", n)?
     report.print_longest(&mut out, sample)?
-    Ok()
 }
 ```
 
@@ -88,7 +87,8 @@ test text.words: "longest takes the first of equals" ... ok
 test result: ok. 2 passed; 0 failed; 0 filtered out
 ```
 
-- The notes below go beyond the files shown. Items are private to their module unless marked `pub`. `pub(package)` makes an item visible to the files of
+- The notes below go beyond the files shown. Items are private to their module unless marked `pub`. `pub(package)` makes
+  an item visible to the files of
   the same directory, which share the `package text` line at their top.
 - `import text.words` imports the module, used as `words.count(..)`; `import text.words.count` imports one item,
   and `import text.words as w` renames the module.

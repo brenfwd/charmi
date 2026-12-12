@@ -35,7 +35,6 @@ pub fn main(env: &Env) !void {
     let n = fs.read_to_string("note.txt", &mut text)?
     out.println("read back {} bytes", n)?
     fs.remove_file("note.txt")?
-    Ok()
 }
 ```
 
@@ -55,13 +54,15 @@ calls need; `charmi run` passes it for you, and `$CHARMI_WASM_RUNNER` replaces t
   same program runs natively and as wasm; the output above says which it was.
 - Pointers are 4 bytes, but `usize` stays 64 bits.
 - A file path works only under a directory you grant the runtime (`wasmtime run --dir . hello.wasm`, called
-  preopening, as the program above needs); without one every open fails. Test `e.kind().is(ErrorKind.NotFound)` as in [Files](29-files.md), not an error number: WASI's differ
+  preopening, as the program above needs); without one every open fails. Test `e.kind().is(ErrorKind.NotFound)` as in
+  [Files](29-files.md), not an error number: WASI's differ
   from Linux's.
 - Threads, sockets, `std.event`, [fibers](28-fibers.md) and RSA (`crypto.rsa`, which calls OpenSSL) are not
   available: calling one is compile error F0204 (error codes are listed in [internals.md](../internals/index.md)).
   `std.crypto`'s ciphers (AES-GCM, ChaCha20-Poly1305, CFB8), `Secret`, `ct` and `random` work. Spawning a process
   fails at run time.
 - WASI preview 1 only: no components and no browser target.
-- Next steps: [examples/](../../examples/README.md) for longer programs, [spec.md](../spec/index.md) for the target list.
+- Next steps: [examples/](../../examples/README.md) for longer programs, [spec.md](../spec/index.md) for the target
+  list.
 
 Previous: [Embedding files](45-embedding.md) | [Index](README.md) | Next: [Line and datagram framing](47-line-framing.md)

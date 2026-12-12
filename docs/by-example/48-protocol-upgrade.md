@@ -45,7 +45,6 @@ pub fn main(env: &Env) !void {
     for try f in &mut bin { out.println("binary frame: {}", f)? }
     bin.write_frame("xy")?
     out.println("to send: {} bytes", bin.output().len)?  // `OK\r\n`, then the frame `\x02xy`
-    Ok()
 }
 ```
 
@@ -58,9 +57,11 @@ binary frame: de
 to send: 7 bytes
 ```
 
-- The binary frames have a one-byte length prefix, which the stack strips: `abc` and `de` are the bodies. The 7 bytes to send are `OK\r\n` (4) and the frame `\x02xy` (3).
+- The binary frames have a one-byte length prefix, which the stack strips: `abc` and `de` are the bodies. The 7 bytes to
+  send are `OK\r\n` (4) and the frame `\x02xy` (3).
 - Call `old.upgrade_to(New, &mut new)?` right after the last frame of the old protocol is read. The new stack is
-  made with `New.init(alloc)` first. `FRAME` and `PROTO` describe the binary framing as on [page 34](34-stream-pipelines.md).
+  made with `New.init(alloc)` first. `FRAME` and `PROTO` describe the binary framing as on [page
+  34](34-stream-pipelines.md).
 - The reply (`OK\r\n` here) was written by the old stack and is still in its output; it goes out first, then the new
   protocol's frames, in order.
 - A first binary frame that is only partly buffered is fine: feed the rest to the new stack when it arrives.

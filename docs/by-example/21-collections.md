@@ -25,7 +25,7 @@ const WAIT_SECONDS = static_map(&[(Light.Red, 30), (.Amber, 3), (.Green, 0)])
 // Takes any run of `u32`s: an array, a slice of one, or a `List(u32)`.
 fn total(xs: []u32) u32 {
     var t: u32 = 0
-    for x in xs { t +%= x }
+    for x in xs { t += x }
     t
 }
 
@@ -50,7 +50,7 @@ pub fn main(env: &Env) !void {
     let text: Str = "a b a c b a"
     for w in text.split(' ') {
         let c = counts.entry(w, 0)?  // insert 0 if missing, then a `&mut` to the value
-        *c +%= 1
+        *c += 1
     }
     let key: Str = "a"
     out.println("map: {} keys, a = {}", counts.len(), *(counts.get(&key) ?? &0))?
@@ -82,7 +82,6 @@ pub fn main(env: &Env) !void {
         MIME.get("css") ?? "?",
     )?
     out.println("wait at amber: {} s", WAIT_SECONDS.get(.Amber) ?? 0)?
-    Ok()
 }
 ```
 

@@ -62,7 +62,6 @@ pub fn main(env: &Env) !void {
         out.println("token {}: woken", ev.token)?
     }
     waker.reset()?  // level-triggered: it stays ready until reset
-    Ok()
 }
 ```
 

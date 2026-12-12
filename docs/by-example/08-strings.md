@@ -30,7 +30,7 @@ pub fn main(env: &Env) !void {
     s.push_char('!')?
     out.println("{} has {} bytes", &s, s.len())?
     var n: u32 = 0
-    for _ in s.chars() { n +%= 1 }
+    for _ in s.chars() { n += 1 }
     out.println("and {} characters", n)?
     out.println("equal to \"abcdéf!\": {}", s == "abcdéf!")?
     out.println("sorts before \"b\": {}, \"app\" < \"apple\": {}", s < "b", "app" < "apple")?
@@ -41,10 +41,9 @@ pub fn main(env: &Env) !void {
     let csv: []u8 = "id,name,,\r\n 7,ada,x \r\n"  // raw bytes: `str.lines`, `str.split`, `str.trim`
     for row in str.lines(csv) {
         var cells: u32 = 0
-        for _ in str.split(row, b',') { cells +%= 1 }
+        for _ in str.split(row, b',') { cells += 1 }
         out.println("{} cells in '{}'", cells, str.trim(row))?
     }
-    Ok()
 }
 ```
 

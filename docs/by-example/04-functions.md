@@ -6,7 +6,7 @@ result; `return` leaves early. Functions are values of type `fn(A) R`.
 ```charmi
 import std.io
 
-fn add(a: i32, b: i32) i32 { a +% b }  // the last expression is the result
+fn add(a: i32, b: i32) i32 { a + b }  // the last expression is the result
 
 fn divmod(a: u32, b: u32) ?(u32, u32) {
     if b == 0 { return None }  // early return
@@ -15,9 +15,9 @@ fn divmod(a: u32, b: u32) ?(u32, u32) {
 
 fn apply(f: fn(i32) i32, x: i32) i32 { f(x) }
 
-fn double(x: i32) i32 { x *% 2 }
+fn double(x: i32) i32 { x * 2 }
 
-fn scale(x: i32, by: i32 = 10) i32 { x *% by }  // `by` may be left out
+fn scale(x: i32, by: i32 = 10) i32 { x * by }  // `by` may be left out
 
 pub fn main(env: &Env) !void {
     var out = env.stdout()
@@ -28,7 +28,6 @@ pub fn main(env: &Env) !void {
     let n = 10 |> add(_, 5) |> double(_)  // a pipeline: `_` is the value so far
     out.println("pipeline: {}", n)?
     out.println("scale: {} {}", scale(5), scale(5, 3))?
-    Ok()
 }
 ```
 

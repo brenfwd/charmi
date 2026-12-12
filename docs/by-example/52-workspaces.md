@@ -20,7 +20,7 @@ name = "geometry"
 import std.testing
 
 /// The area of a `w` by `h` rectangle.
-pub fn area(w: u32, h: u32) u32 { w *% h }
+pub fn area(w: u32, h: u32) u32 { w * h }
 
 test "area" {
     testing.expect_eq(12, area(3, 4))?
@@ -42,7 +42,7 @@ import std.testing
 pub fn vowels(s: Str) usize {
     var n: usize = 0
     for c in s.as_bytes() {
-        if c == b'a' or c == b'e' or c == b'i' or c == b'o' or c == b'u' { n +%= 1 }
+        if c == b'a' or c == b'e' or c == b'i' or c == b'o' or c == b'u' { n += 1 }
     }
     n
 }
@@ -99,7 +99,8 @@ test result: ok. 1 passed; 0 failed; 0 filtered out
   that depends on another names it with a path: `geometry = { path = "../geometry" }`.
 - `charmi run -p app` picks one member. `charmi build` builds every program member; `charmi test` tests every
   member and ends with a summary naming any that failed.
-- Members are listed in alphabetical order; `app` has no tests, which is fine. `charmi new crates/NAME` creates a member. `+%` and `*%` are wrapping arithmetic, which Charmi asks for where overflow is not ruled out.
+- Members are listed in alphabetical order; `app` has no tests, which is fine. `charmi new crates/NAME` creates a
+  member.
 - `-j N` (or `--jobs N`) works on `build`, `check` and `test`: `N` members at a time, each in its own process. The
   output stays in member order, so it does not depend on which finished first, and `-j auto` picks the CPU count
   as far as memory holds. A compile takes 1.5 to 3 GB, so `-j` is also how you spend memory on speed.

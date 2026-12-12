@@ -12,8 +12,8 @@ import std.io
 const Words = struct {
     text: []u8,
     pos: usize,
-    pub fn of(text: []u8) Words { Words { text, pos: 0 } }
-    pub fn next(self: &mut Self) ?[]u8 {  // `for w in it` calls this until `None`
+    fn of(text: []u8) Words { Words { text, pos: 0 } }
+    fn next(self: &mut Self) ?[]u8 {  // `for w in it` calls this until `None`
         while self.pos < self.text.len and self.text[self.pos] == b' ' { self.pos += 1 }
         let start = self.pos
         while self.pos < self.text.len and self.text[self.pos] != b' ' { self.pos += 1 }
@@ -29,7 +29,7 @@ const NAMES: [_][]u8 = ["zero", "one"]
 fn name(k: usize) &[]u8 { NAMES.get(k) ?? &"many" }
 
 fn bump_all(xs: &mut List(u32)) void {
-    for x in xs.iter_mut() { *x +%= 1 }
+    for x in xs.iter_mut() { *x += 1 }
 }
 
 pub fn main(env: &Env) !void {
@@ -47,7 +47,6 @@ pub fn main(env: &Env) !void {
     bump_all(&mut xs)  // so an exclusive borrow is fine here
     out.println("names: {} {}", *name(1), *name(7))?
     for x in xs.iter() { out.println("after bump: {}", *x)? }
-    Ok()
 }
 ```
 
