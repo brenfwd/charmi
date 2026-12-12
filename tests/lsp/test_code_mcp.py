@@ -15,7 +15,6 @@ import json
 import os
 import re
 import selectors
-import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -34,11 +33,16 @@ META = {
 }
 FILES = {
     **test_code_cli.FILES,
-    # A warning in a file other than the one asked about.
+    # An error in a file `main` imports: not in `main`'s own diagnostics.
     "src/lint.charmi": """\
-        pub fn lint() i32 {
-            let unused = 1
-            2
+        pub fn lint() i32 { "text" }
+        """,
+    "src/main.charmi": """\
+        import lint
+        import util
+
+        pub fn main() i32 {
+            util.helper(1) +% util.helper(2)
         }
         """,
 }
@@ -53,7 +57,7 @@ READ_CALLS = [
     ("symbols", {"query": "point", "kind": "struct"}, ["symbols", "point", "--kind", "struct"]),
     ("diag", {"paths": ["src/bad.charmi"]}, ["diag", "src/bad.charmi"]),
     ("diag", {"paths": ["src/main.charmi"], "severity": "error"}, ["diag", "src/main.charmi", "--severity", "error"]),
-    ("actions", {"target": "src/main.charmi:4:helper"}, ["actions", "src/main.charmi:4:helper"]),
+    ("actions", {"target": "src/main.charmi:5:helper"}, ["actions", "src/main.charmi:5:helper"]),
     ("status", {}, ["status"]),
 ]
 
@@ -64,22 +68,29 @@ class Mcp:
     def __init__(self, cwd: str, env: dict[str, str]):
         argv = server_argv()[:-1] + ["code", "mcp"]
         self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True, bufsize=1)
+                                     stderr=subprocess.PIPE, bufsize=0)
         self.next_id = 1
+        self.pending = b""  # bytes read past the last line returned
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.proc.stdout, selectors.EVENT_READ)
 
     def send(self, message: dict) -> None:
-        self.proc.stdin.write(json.dumps(message) + "\n")
+        self.write(json.dumps(message) + "\n")
+
+    def write(self, text: str) -> None:
+        self.proc.stdin.write(text.encode("utf-8"))
         self.proc.stdin.flush()
 
     def read_line(self) -> str:
-        if not self.selector.select(TIMEOUT):
-            raise TimeoutError("no message from `charmi code mcp`")
-        line = self.proc.stdout.readline()
-        if line == "":
-            raise EOFError("`charmi code mcp` closed its output: " + self.proc.stderr.read())
-        return line
+        while b"\n" not in self.pending:
+            if not self.selector.select(TIMEOUT):
+                raise TimeoutError("no message from `charmi code mcp`")
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if chunk == b"":
+                raise EOFError("`charmi code mcp` closed its output: " + self.proc.stderr.read().decode())
+            self.pending += chunk
+        line, self.pending = self.pending.split(b"\n", 1)
+        return line.decode("utf-8")
 
     def request(self, method: str, params: dict | None = None, meta: dict | None = META) -> dict:
         """One request and its reply (the whole message: ``result`` or ``error``)."""
@@ -101,6 +112,7 @@ class Mcp:
     def close(self) -> int:
         self.proc.stdin.close()
         code = self.proc.wait(TIMEOUT)
+        assert self.pending == b"", self.pending
         self.selector.close()
         self.proc.stdout.close()
         self.proc.stderr.close()
@@ -168,8 +180,7 @@ class CodeMcp(unittest.TestCase):
         self.assertIn("result", self.server.request("ping"))
 
     def test_garbage_lines_get_protocol_errors_and_the_server_goes_on(self):
-        self.server.proc.stdin.write("{not json\n[1]\n\n")
-        self.server.proc.stdin.flush()
+        self.server.write("{not json\n[1]\n\n")
         self.assertEqual(json.loads(self.server.read_line())["error"]["code"], -32700)
         self.assertEqual(json.loads(self.server.read_line())["error"]["code"], -32600)
         self.assertIn("result", self.server.request("ping"))
@@ -259,10 +270,10 @@ class CodeMcp(unittest.TestCase):
         self.assertNotIn("structuredContent", result)
 
     def test_diag_of_a_file_does_not_report_other_files(self):
-        # `lint.charmi` has a warning; it is not in `main.charmi`'s answer, whatever the program analyzes.
+        # `lint.charmi` has an error; `main.charmi` imports it, and its answer does not list it.
         mine = text_of(self.server.call("diag", {"paths": ["src/main.charmi"]}))
-        self.assertNotIn("unused", mine)
-        self.assertIn("src/lint.charmi", text_of(self.server.call("diag", {"paths": ["src/lint.charmi"]})))
+        self.assertNotIn("T0001", mine)
+        self.assertIn("error T0001", text_of(self.server.call("diag", {"paths": ["src/lint.charmi"]})))
 
     def test_bad_arguments_are_tool_errors_that_say_what_is_wrong(self):
         for tool, arguments, fragment in (

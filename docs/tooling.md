@@ -549,7 +549,7 @@ verbs (the write verbs are described below; `charmi code mcp` serves them all as
 | `imports` | write | `[PATH...] [--dry-run] [--check] [--full]` | add the imports the program is missing |
 | `rename` | write | `TARGET NEW [PATH...] [--dry-run] [--check] [--full]` | a symbol and every reference (all or nothing) |
 | `move` | write | `[FROM] [TO] [PATH...] [--batch FILE] [--keep-forwarders] [--dry-run] [--check] [--full]` | a declaration to another module, or a module file to a new path |
-| `apply` | write |  | `rename TARGET NEW` / `move DECL DEST` lines from stdin, planned together |
+| `apply` | cli |  | `rename TARGET NEW` / `move DECL DEST` lines from stdin, planned together |
 | `undo` | write | `[ID]` | restore a transaction's pre-images (default: the last) |
 | `mcp` | cli |  | serve these verbs as Model Context Protocol tools on stdio |
 | `verbs` | cli |  | print this table as Markdown |
