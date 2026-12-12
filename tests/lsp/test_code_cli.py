@@ -38,6 +38,8 @@ FILES = {
     "src/bad.charmi": """\
         pub fn broken() i32 { "text" }
         """,
+    # Not Charmi: `symbols` must not list it.
+    "src/native.c": "fn helper_c(void) {}\n",
 }
 # Bytes a verb may print per answered name (the table in the design: tokens x 4 bytes).
 HOVER_BUDGET = 60 * 4 * 3
@@ -143,6 +145,13 @@ class CodeCli(unittest.TestCase):
         self.assertIn("analyses=0", r.stderr)
         r = self.code("symbols", "point", "--kind", "struct")
         self.assertEqual(r.stdout, "src/util.charmi\n  4-7 struct Point\n")
+
+    def test_fix_outside_a_package_says_what_to_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = server_argv()[:-1] + ["code", "fix", "--dry-run"]
+            r = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, timeout=TIMEOUT, check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(r.stderr.startswith("error: no charmi.toml here or above"), r.stderr)
 
     def test_status_names_the_standard_library(self):
         r = self.code("status")
