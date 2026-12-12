@@ -17,6 +17,7 @@ names describe the previous implementation; this contract replaces them, and the
 | code | function fingerprint + tables + target + back end + options | the emitted function (machine code or bitcode) |
 | shard object | hash of the shard's inputs | the object file and frame sizes (LLVM back end) |
 | build | settings + the input log | everything needed to replay a compile whose inputs did not change |
+| test verdict | fingerprint of what the test reaches + files read + settings | passed, with its captured output |
 
 All keys are built from content hashes and stable names; none contains an absolute path, an id or a time.
 

@@ -18,6 +18,24 @@ chapter of `docs/`, and the std inventory's description of the runner's interfac
 - Test binaries are built with the development profile's back end unless the command says otherwise; the
   output of a test must not depend on the back end.
 
+## Fast by design (PLAN.md section 6)
+
+- **Test results are cached by what the test can reach.**  For each `test` block the compiler computes a
+  fingerprint over the functions reachable from it (their code fingerprints), the constants and statics they
+  use, the files the input log says the test's build read, and the settings.  A test whose fingerprint equals a
+  stored passing result is reported as passed without being run (`ok (unchanged)`), unless `--rerun` is given
+  or the test declares that it depends on something outside (time, network, a file it opens at run time): the
+  specification gets an attribute for that, and tests using the file-system or network capabilities are treated
+  as such by default.
+- `charmc test --affected [BASE]`: only the tests whose fingerprint differs from the stored one (or, with a
+  base revision, from that revision's).
+- **`charmc corpus DIR...`**: the corpus runner as a command of the compiler: it reads the expectation headers
+  of `tests/run`, `tests/reject`, `tests/test` (the directives are listed in `charmc2/inventory/tests.md`
+  section 2), checks or builds every case in one long-lived session per worker, runs the built programs, compares
+  results, and prints the same summary the existing runner prints.  The standard library is processed once per
+  worker session; a case's verdict is cached by the fingerprint of what it reached.
+- Test execution uses the driver's pool and job classes; the runner never starts its own threads beyond it.
+
 ## Invariants
 
 - The order in which results are printed is the order of the test table, whatever the execution order.
@@ -29,3 +47,8 @@ chapter of `docs/`, and the std inventory's description of the runner's interfac
 - The standard library's own tests pass under both back ends (milestones 3 and 4), with leak checking where
   the CI uses it.
 - A bench and a fuzz fixture produce output in the documented formats.
+- Caching is sound: for a fixture project, after each of a list of edits (a function a test reaches, one it does
+  not, a constant, a file a test embeds), exactly the tests that should re-run do, and a forced re-run of all
+  agrees with the cached verdicts.
+- `charmc corpus` gives the same verdict as the existing runner on every case, and the whole corpus runs within
+  the budget of PLAN.md section 6 when warm; the cold time is recorded.
