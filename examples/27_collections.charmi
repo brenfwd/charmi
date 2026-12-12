@@ -1,5 +1,5 @@
 // std.collections (spec 7.5): a small connection registry in the
-// style of.1's server.  A `Slab` holds linear `Conn` tokens, a `Map`
+// style of a server.  A `Slab` holds linear `Conn` tokens, a `Map`
 // finds a connection's slab key by its id, a `Deque` queues events, a
 // `PriorityQueue` orders timer ticks and a `List(u8)` collects a log.
 // Every container stores the allocator it was made with (`init(alloc)` /
@@ -11,7 +11,8 @@
 // container explicitly, which disarms its `errdefer`.  Containers of disposable
 // elements are released with one `deinit()`; the slab of linear `Conn`s is
 // drained -- each connection closed exactly once -- and its `Empty` marker
-// freed.  Output goes to `env.stdout()` through 5e's `fmt`.
+// freed.  Output goes to `env.stdout()` through `fmt`.
+// Run it with `charmi run examples/27_collections.charmi`.
 
 import std.collections.*
 import std.heap
@@ -22,8 +23,8 @@ import std.str.fmt
 /// A connection: linear, it must be closed exactly once.
 const Conn = linear struct {
     id: u32,
-    pub fn open(id: u32) Conn { Conn { id: id } }
-    pub fn close(self: Conn) u32 {
+    fn open(id: u32) Conn { Conn { id: id } }
+    fn close(self: Conn) u32 {
         let Conn { id } = self
         id
     }
@@ -54,9 +55,42 @@ fn fill(a: mem.Allocator) mem.AllocError!List(u32) {
 fn count(counts: &mut Map(u8, u32), events: &Deque(Event)) mem.AllocError!void {
     for e in events.iter() {
         let n = counts.entry(e.kind, 0)?
-        *n +%= 1
+        *n += 1
     }
-    Ok({})
+}
+
+// Sorting: the remaining ids with `sort_unstable`, the events by kind
+// with the stable `sort_with` (events of one kind keep their order).
+fn sorting(a: Allocator, w: dyn io.Writer, events: &mut Deque(Event)) !void {
+    let seed: [_]u32 = [3, 1]
+    defer var order = List(u32).from_slice(a, &seed)?
+    order.sort_unstable()
+    w.print("ids: {} {}\n", *(order.get(0) ?? &0), *(order.get(1) ?? &0))?
+    defer var evs = List(Event).init(a)
+    loop {
+        let e = events.pop_front() ?? break
+        evs.push(e)?
+    }
+    evs.sort_with(by_kind)?
+    w.print("events:")?
+    for e in evs.iter() { w.print(" {}/{}", e.conn, e.kind)? }
+    w.print("\n")?
+}
+
+// A tiny fixed buffer: storing a `Conn` fails and hands it back.
+fn fixed_buffer(w: dyn io.Writer) !void {
+    var room: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut room)
+    var tiny = List(Conn).init(fb.allocator())
+    let refused = if tiny.try_push(Conn.open(9)) is Err((_, c)) { Some(c.close()) } else { None }
+    tiny.drain_each(close_conn).free_empty()
+    if refused is Some(id) { w.print("closed {}\nrefused: conn {} came back\n", id, id)? }
+    // A plain `push(x)?` of a `u32` there propagates the error; the
+    // function's `errdefer` releases its list.
+    match fill(fb.allocator()) {
+        Ok(words) => words.deinit(),
+        Err(mem.AllocError.OutOfMemory) => w.print("worker: OutOfMemory\n")?,
+    }
 }
 
 pub fn main(env: &Env) !void {
@@ -96,55 +130,22 @@ pub fn main(env: &Env) !void {
 
     // Close connection 2 early: its key comes out of the map, its token
     // out of the slab.
-    if ids.remove(&2) is Some((_, k2)) {
-        if conns.remove(k2) is Some(c) { w.print("closed {}\n", c.close())? }
-        let stale: []u8 = if conns.get(k2).is_none() { "none" } else { "some" }
+    if ids.remove(&2) is Some((_, closed_key)) {
+        if conns.remove(closed_key) is Some(c) { w.print("closed {}\n", c.close())? }
+        let stale: []u8 = if conns.get(closed_key).is_none() { "none" } else { "some" }
         w.print("stale key: {}\n", stale)?
     }
     w.print("next timer: {}\n", *(timers.peek() ?? &0))?
 
-    // Sorting: the remaining ids with `sort_unstable`, the events by kind
-    // with the stable `sort_with` (events of one kind keep their order).
-    let seed: [_]u32 = [3, 1]
-    var order = match List(u32).from_slice(a, &seed) { Ok(l) => l, Err(_) => List(u32).init(a) }
-    order.sort_unstable()
-    let _ = w.print("ids: {} {}\n", *(order.get(0) ?? &0), *(order.get(1) ?? &0))
-    order.deinit()
-    var evs = List(Event).init(a)
-    loop {
-        match events.pop_front() {
-            Some(e) => { match evs.push(e) { Ok(_) => {}, Err(_) => {} } },
-            None => break,
-        }
-    }
-    match evs.sort_with(by_kind) { Ok(_) => {}, Err(_) => {} }
-    let _ = w.print("events:")
-    for e in evs.iter() { let _ = w.print(" {}/{}", e.conn, e.kind) }
-    let _ = w.print("\n")
-    evs.deinit()
-
-    // A tiny fixed buffer: storing a `Conn` fails and hands it back.
-    var room: [8]u8 = [0u8] ** 8
-    var fb = heap.FixedBuffer.init(&mut room)
-    var tiny = List(Conn).init(fb.allocator())
-    if tiny.try_push(Conn.open(9)) is Err((_, c)) {
-        let id = c.close()
-        let _ = w.print("closed {}\nrefused: conn {} came back\n", id, id)
-    }
-    tiny.drain_each(close_conn).free_empty()
-    // A plain `push(x)?` of a `u32` there propagates the error; the
-    // function's `errdefer` releases its list.
-    match fill(fb.allocator()) {
-        Ok(words) => words.deinit(),
-        Err(mem.AllocError.OutOfMemory) => { let _ = w.print("worker: OutOfMemory\n") },
-    }
+    sorting(a, w, &mut events)?
+    fixed_buffer(w)?
 
     // Release: one `deinit()` for disposable elements, a drain for the
     // linear connections.
     ids.deinit()
     events.deinit()
     var ticks: u32 = 0
-    for _ in timers.drain() { ticks +%= 1 } |> _.free_empty()
+    for _ in timers.drain() { ticks += 1 } |> _.free_empty()
     let _ = w.print("timers fired: {}, log {} bytes\n", ticks, log.len())
     log.deinit()
     let empty = for c in conns.drain() {
@@ -154,7 +155,6 @@ pub fn main(env: &Env) !void {
     empty.free_empty()
     let done: []u8 = match gpa.deinit() { Ok(_) => "live allocations: 0\n", Err(_) => "leaked\n" }
     let _ = env.stdout().print(done)
-    Ok({})
 }
 
 // expect-output:
