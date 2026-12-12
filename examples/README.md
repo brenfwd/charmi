@@ -95,7 +95,7 @@ Numbers 32, 34, 40 and 53 and up are not used.
 | `rejected/used_twice.charmi` | `L0101`: a linear ticket redeemed twice |
 | `rejected/fmt_mismatch.charmi` | `C0005`: `fmt("price: {:x}", 2.5)`; `{:x}` applies only to integers |
 | `rejected/dangling_view.charmi` | `B0102`: a view of a local buffer returned from the function |
-| `rejected/unproven_math.charmi` | `P0101`-`P0104`: in a `@no_trap` function, overflow, division, `MIN / -1`, shifts |
+| `rejected/unproven_math.charmi` | `P0101` for `+ - *` in `@no_trap` code only (elsewhere unproven ones trap); `P0102`-`P0104`: division, shifts |
 | `rejected/unproven_index.charmi` | `P0001`: an index not proven in range (test it, or use `xs.get(i)`) |
 | `rejected/borrow_conflict.charmi` | `B0001`: reading a value while it is mutably borrowed |
 | `rejected/closure_called_twice.charmi` | `L0105`: a linear closure called twice |
@@ -140,11 +140,11 @@ which builds its entry module `src/main.charmi`.
 
 | Package | Shows |
 | --- | --- |
-| `packages/hello_pkg/` | module paths from directories, the import forms, `pub(package)` |
-| `packages/embed_table/` | `@embed_file` of `data/blocks.txt`, parsed into a constant table at compile time |
+| `packages/hello_pkg/` | module paths from directories, the import forms, `pub(package)`, printing through a passed `Stdout` |
+| `packages/embed_table/` | `@embed_file` of `data/blocks.txt`, parsed with `std.str` into a constant table at compile time |
 | `packages/deps_app/` | a path dependency with its own `charmi.toml`, imported as `util.stats` |
 | `packages/audit_demo/` | `charmi audit`: every `unsafe` and extern of a package against an `[audit]` policy |
-| `packages/incremental/` | eleven small modules (generics, a macro, embedded data, a linear handle, a `test`) |
+| `packages/incremental/` | small modules for the build cache (generics, a macro, embedded data, a linear handle, a `test`) |
 
 ```
 cd examples/packages/hello_pkg && charmi run

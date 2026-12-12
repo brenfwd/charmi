@@ -1,79 +1,49 @@
-// A data table compiled into the program (spec 6.1): `@embed_file` hands
-// the bytes of data/blocks.txt to the compiler as a constant, and
-// ordinary Charmi code -- run at compile time -- counts its rows, parses
-// them with a hand-written digit loop into a constant array, and checks
-// them.  The program carries the finished array as static data: nothing
-// is parsed, and no file is opened, at run time.  `charmc build
-// --emit-deps app.d` lists blocks.txt as a build input next to the modules.
-extern "c" {
-    fn printf(fmt: *u8, ...) i32
-}
+// A data table compiled into the program: `@embed_file` hands the bytes of
+// data/blocks.txt to the compiler as a constant, and ordinary Charmi code, run at
+// compile time with the same `std.str` calls a program uses at run time, counts
+// its rows, parses them into a constant array and checks them.  The program
+// carries the finished array as static data: nothing is parsed, and no file is
+// opened, at run time.  `charmi build --emit-deps app.d` lists blocks.txt as a
+// build input next to the modules.  Run it with `charmi run` in this directory.
 
-// Relative to this file (src/), confined to the package -- the directory
-// holding charmi.toml -- so the data may live beside src/.
-const TEXT = @embed_file("../data/blocks.txt")
-
+/// A row of data/blocks.txt.
 const Block = struct {
-    name: []u8,   // a slice of the embedded bytes
+    name: Str,   // a slice of the embedded text
     id: u32,
     hardness: u32,   // tenths of a second
 }
 
-// The index after the '\n' that ends the line starting at `pos`.
-fn line_end(data: []u8, pos: usize) usize {
-    var i = pos
-    while i < data.len {
-        if data[i] == b'\n' { return i + 1 }
-        i += 1
-    }
-    i
+// Relative to this file (src/), confined to the package -- the directory
+// holding charmi.toml -- so the data may live beside src/.
+const TEXT = match Str.from_utf8(@embed_file("../data/blocks.txt")) {
+    Ok(text) => text,
+    Err(_) => @compile_error("data/blocks.txt is not UTF-8"),
 }
 
 // A row is a line that is neither empty nor a `#` comment.
-fn is_row(data: []u8, pos: usize) bool {
-    if pos < data.len { data[pos] != b'#' and data[pos] != b'\n' } else { false }
+fn is_row(line: Str) bool {
+    let text = line.trim()
+    text.len() != 0 and not text.starts_with("#")
 }
 
-fn count_rows(data: []u8) usize {
-    var n: usize = 0
-    var pos: usize = 0
-    while pos < data.len {
-        if is_row(data, pos) { n +%= 1 }
-        pos = line_end(data, pos)
+fn count_rows(text: Str) usize {
+    var rows: usize = 0
+    for line in text.lines() {
+        if is_row(line) { rows += 1 }
     }
-    n
+    rows
 }
 
 const ROWS = count_rows(TEXT)
 
-// Up to `stop`: a field and the index after `stop`.
-fn field(data: []u8, pos: usize, stop: u8) ?([]u8, usize) {
-    for i in pos..data.len {
-        if data[i] == stop {
-            let text = data.slice(pos, i)?
-            return Some((text, i + 1))
-        }
-    }
-    None
-}
+fn parse_u32(text: Str) ?u32 { u32.try_from(text.parse_int(10)?) }
 
-// A decimal number: digits only, no overflow.
-fn number(text: []u8) ?u32 {
-    if text.len == 0 { return None }
-    var value: u32 = 0
-    for c in text {
-        if c < b'0' or c > b'9' { return None }
-        value = (value.checked_mul(10)?).checked_add((c - b'0') as u32)?
-    }
-    Some(value)
-}
-
-fn parse_row(data: []u8, pos: usize) ?(Block, usize) {
-    let (name, p1) = field(data, pos, b',')?
-    let (id, p2) = field(data, p1, b',')?
-    let (hardness, p3) = field(data, p2, b'\n')?
-    if name.len == 0 { return None }
-    Some((Block { name: name, id: number(id)?, hardness: number(hardness)? }, p3))
+// A `name,id,hardness` line; `None` for any other shape.
+fn parse_row(line: Str) ?Block {
+    let (name, numbers) = line.split_once(",")?
+    let (id, hardness) = numbers.split_once(",")?
+    if name.len() == 0 { return None }
+    Some(Block { name, id: parse_u32(id)?, hardness: parse_u32(hardness)? })
 }
 
 const Table = struct {
@@ -81,42 +51,31 @@ const Table = struct {
     bad_line: usize,   // 0, or the first line that is not `name,id,hardness`
 }
 
-fn parse(data: []u8) Table {
-    var t = Table { rows: [Block { name: "", id: 0, hardness: 0 }] ** ROWS, bad_line: 0 }
-    var pos: usize = 0
-    var line: usize = 1
-    var k: usize = 0
-    while pos < data.len {
-        if is_row(data, pos) {
-            if k >= ROWS { return t }
-            match parse_row(data, pos) {
-                Some((p, next)) => {
-                    t.rows[k] = p
-                    k += 1
-                    pos = next
-                },
-                None => {
-                    t.bad_line = line
-                    return t
-                },
-            }
-        } else {
-            pos = line_end(data, pos)
+fn parse(text: Str) Table {
+    var table = Table { rows: [Block { name: "", id: 0, hardness: 0 }] ** ROWS, bad_line: 0 }
+    var count: usize = 0
+    for (i, line) in text.lines().enumerate() {
+        if not is_row(line) { continue }
+        let Some(block) = parse_row(line) else {
+            table.bad_line = i + 1
+            return table
         }
-        line +%= 1
+        if count >= ROWS { return table }
+        table.rows[count] = block
+        count += 1
     }
-    t
+    table
 }
 
 const TABLE = parse(TEXT)
 
 // Checked while compiling: a malformed row or a repeated id is a compile
 // error (C0005), never a surprise at run time.
-fn ids_unique(bs: []Block) bool {
-    for (i, b) in bs.enumerate() {
-        let before = bs.slice(0, i) ?? return false
-        for a in before {
-            if a.id == b.id { return false }
+fn ids_unique(blocks: []Block) bool {
+    for (i, block) in blocks.enumerate() {
+        let before = blocks.slice(0, i) ?? return false
+        for earlier in before {
+            if earlier.id == block.id { return false }
         }
     }
     true
@@ -134,43 +93,34 @@ comptime {
 const BLOCKS: [ROWS]Block = TABLE.rows
 
 fn find(id: u32) ?Block {
-    for b in BLOCKS {
-        if b.id == id { return Some(b) }
+    for block in BLOCKS {
+        if block.id == id { return Some(block) }
     }
     None
 }
 
-pub fn main() i32 {
-    unsafe {
-        printf("%zu blocks from %zu bytes, parsed at compile time\n".ptr, BLOCKS.len, TEXT.len)
-    }
+pub fn main(env: &Env) !void {
+    var out = env.stdout()
+    out.println("{} blocks from {} bytes, parsed at compile time", BLOCKS.len, TEXT.len())?
     var hardest = BLOCKS[0]
     var total: u64 = 0
-    for b in BLOCKS {
-        unsafe {
-            printf(
-                "  %3u %-12.*s %3u.%u s\n".ptr,
-                b.id,
-                b.name.len.truncate(i32),
-                b.name.ptr,
-                b.hardness / 10,
-                b.hardness % 10,
-            )
-        }
-        if b.hardness > hardest.hardness { hardest = b }
-        total +%= b.hardness as u64
+    for block in BLOCKS {
+        out.println(
+            "  {:>3} {:<12} {:>3}.{} s",
+            block.id,
+            block.name,
+            block.hardness / 10,
+            block.hardness % 10,
+        )?
+        if block.hardness > hardest.hardness { hardest = block }
+        total += block.hardness as u64
     }
-    unsafe {
-        printf("hardest: %.*s\n".ptr, hardest.name.len.truncate(i32), hardest.name.ptr)
-        printf("all of them by hand: %lu.%lu s\n".ptr, total / 10, total % 10)
-    }
+    out.println("hardest: {}", hardest.name)?
+    out.println("all of them by hand: {}.{} s", total / 10, total % 10)?
     match find(12) {
-        Some(b) => unsafe {
-            printf("block 12 is %.*s\n".ptr, b.name.len.truncate(i32), b.name.ptr)
-        },
-        None => unsafe { printf("no block 12\n".ptr) },
+        Some(block) => out.println("block 12 is {}", block.name)?,
+        None => out.println("no block 12")?,
     }
-    0
 }
 
 // expect-output:
