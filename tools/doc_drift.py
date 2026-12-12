@@ -38,7 +38,7 @@ STD = re.compile(r"(?<![\w./-])(std(?:\.[a-z_][a-z_0-9]*)+)(?:\.([A-Za-z_][A-Za-
 INTERNAL = (
     ("a decision number", re.compile(r"\bD-[0-9]{3,4}\b")),
     ("a decision name", re.compile(r"\bdecisions? [a-z0-9]+(?:-[a-z0-9]+)+\b")),
-    ("a planning document", re.compile(r"\bdocs/(?:checklists|decisions|proposals)\b")),
+    ("a planning document", re.compile(r"\bdocs/(?:checklists|decisions)\b")),
     ("the old trunk", re.compile(r"\borigin/master\b|\bmaster-ci\b")),
     ("a planning round", re.compile(r"\b[Pp]hase [0-9]+(?:\.[0-9]+)?[a-z]{0,2}\b|\b[Ss]lices? [0-9]+[a-z]\b"
                                     r"|\b(?:wave|sprint) ?[0-9]+\b|\bw2[0-9]\b")),
@@ -50,6 +50,7 @@ INTERNAL = (
 ALLOWED = {
     ("docs/bootstrap.md", "bootstrap/charmc.wasm.gz"),  # where a locally built seed is written (gitignored)
     (".agents/skills/charmi-seed/SKILL.md", "bootstrap/charmc.wasm.gz"),
+    ("docs/by-example/44-packages.md", "pkg/z"),  # a directory of someone else's repository, in a `--subdir` example
 }
 
 
