@@ -65,7 +65,7 @@ has about.html: true
 missing: true
 ```
 
-- `@embed_file` is a `[]u8` constant; `@embed_dir` is a `std.embed.Dir`: plain data that is `Copy`, with
+- `@embed_file` is a `&[N]u8` constant (N is the file's size), which coerces to `[]u8` like a string literal; `@embed_dir` is a `std.embed.Dir`: plain data that is `Copy`, with
   `get(path)`, `contains`, `entries()` (sorted by path), `dir("sub")` for a subtree and `len()`.
 - Each `Entry` has the file's `path`, `bytes`, `size` and sha256 `hash`, computed by the compiler, which makes
   an ETag free. Entries are sorted bytewise, so the order is the same on every machine.

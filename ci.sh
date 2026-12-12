@@ -620,6 +620,7 @@ elif [ -n "$quick" ]; then
     maybe_start pkg "pkg -O0" "$CHARMC" test pkg/web
     # Only whether the pinned LLVM is there (a skip passes).
     maybe_start llvm "llvm --check" sh tools/ci_llvm.sh --quick
+    maybe_start next "next (charmc2)" sh tools/ci_next.sh
 else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
@@ -678,6 +679,7 @@ else
     # std.llvm against the pinned LLVM 22.1 (skipped, and
     # passing, without it; tools/ci_llvm.sh).
     maybe_start llvm "llvm (std.llvm)" sh tools/ci_llvm.sh ${charmc_full:+--full}
+    maybe_start next "next (charmc2)" sh tools/ci_next.sh
 fi
 
 if [ -n "$quick" ] || [ -n "$charmc_only" ]; then

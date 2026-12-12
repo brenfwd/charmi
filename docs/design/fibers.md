@@ -48,7 +48,7 @@ written order).  For a fiber that must wait on a socket *and* an inbox, `fiber.s
 
 **I/O waits.**  Per descriptor the scheduler keeps a table; a second concurrent waiter in the same direction is
 refused (`AlreadyExists`) on every OS, read plus write on one descriptor is allowed.  `Conn.set_timeout` limits each
-wait and reports `WouldBlock`.  `fiber.sleep` and timeouts read the scheduler's clock.
+wait and reports `TimedOut` (`WouldBlock` keeps meaning "try again").  `fiber.sleep` and timeouts read the scheduler's clock.
 
 **Testing.**  `charmi test --sim [--seed N]` seeds the scheduler's choice of next fiber (`dequeue`), and a manual
 clock lets time jump to the first timer, so interleavings replay by seed.  Without a seed the queue is FIFO.

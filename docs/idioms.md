@@ -200,8 +200,9 @@ pub const Abort = enum { TooManyErrors, CompileError, StackExhausted, @from(mem.
 
 *Why:* the conversion is one fact about the error type ("an `IoError` is a `ConnError.Io`"), so it is written once,
 on the type, and every call site reads like its success path.  The lift is visible in the signature's enum; hover
-on a `?` names it ("lifts `IoError` into `ConnError.Io`").  A hand-back error `(AllocError, T)!R` never lifts (it
-would drop `T`: L0004): handle it with `match` or `if r is Err((e, back))`.  A value that stores the result instead of
+on a `?` names it ("lifts `IoError` into `ConnError.Io`").  A hand-back error `(AllocError, T)!R` is never a `@from`
+source; `?` on it drops a free `T` and propagates the `AllocError`, but with a linear `T` it is L0004 (it would drop
+`T`): handle that with `match`, `if r is Err((e, back))` or `or_dispose()`.  A value that stores the result instead of
 returning it (`let r = oom(xs.push(x))`, cleanup after) keeps one shared adapter.
 
 <a id="E3"></a>
@@ -1020,8 +1021,8 @@ for i in 0..block_stmt_count(ck, bc, cur) {
 }
 ```
 
-`i` has the type of the bounds (`u32` here); with two literal bounds it is `i32`, so write `0usize..N` for
-indexes.  A `continue` in a `while` counter loop that skips the increment is a classic infinite loop; `for` has no
+`i` has the type of the bounds (`u32` here); with two literal bounds it is a `usize` when the body indexes with it
+and an `i32` otherwise (spec 5.3), and a typed bound (`0u8..N`) picks another type.  A `continue` in a `while` counter loop that skips the increment is a classic infinite loop; `for` has no
 such failure.
 
 <a id="I3"></a>
@@ -1107,7 +1108,7 @@ let hit = memo.get(&(ty, field))
 
 A struct key needs every field `pub` (std sees only `pub` fields; C0005 says so otherwise), or a tuple.  Floats are
 not keys (key by
-`to_bits()`); enums with payloads implement `Hashable`.
+`x.bit_cast(u64)`); enums with payloads implement `Hashable`.
 
 ---
 
@@ -1205,8 +1206,8 @@ if mem.eql(u8, s, "match") { return .Match }             "let" => .Let,
 ```
 
 and a single test of several spellings is `if arg is "-h" | "--help" { .. }`.  Both work on a `Str` too
-(`match cmd { "GET" => .., _ => .. }`, `cmd == "SET"`); `==` works on a `String` too, a `match` on
-one goes through `s.as_str()`.
+(`match cmd { "GET" => .., _ => .. }`, `cmd == "SET"`); `==` and `match` work on a `String` too (`match s { "GET" => .. }`, also inside an
+option or tuple: spec 2 "String patterns").
 
 <a id="S4"></a>
 
@@ -1274,8 +1275,9 @@ one instantiation.
 *Look for:* `comptime T: type` on a function called with one type; generic helpers whose body is full of `comptime
 if` per type.
 
-*Write:* a plain function; generalise when the second caller appears.  Type arguments are explicit at every call
-(T0101), so an unneeded generic also costs every caller a type argument.
+*Write:* a plain function; generalise when the second caller appears.  A type argument is left out only when a
+later argument's type gives it (spec 6.1); otherwise every call passes it, so an unneeded generic can also cost every
+caller a type argument.
 
 <a id="G3"></a>
 

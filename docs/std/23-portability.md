@@ -25,8 +25,9 @@ the host).  The differences a program can notice:
 
 Per-OS code of your own is `match target.os` or `comptime if target.is_macos()`
 (std.target, `is_linux` / `is_macos` / `is_windows`, `is_static`, `macos_min`): only the
-branch the target takes is compiled and checked, so a resource leaked on one
-OS's path is an error when building for that OS.  To build for a Mac from
+branch the target takes is compiled (a `comptime if` checks only that branch; a
+`match` type-checks every arm but runs the linearity check on the taken one), so a
+resource leaked on one OS's path is an error when building for that OS.  To build for a Mac from
 Linux, link through `zig cc` (the link's `$CC`); a Linux target is always static (LLVM-libc), so it needs no
 sysroot:
 

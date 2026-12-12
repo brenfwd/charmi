@@ -3,9 +3,12 @@
 Source files are UTF-8 with extension `.charmi`. One file is one module. The grammar uses braces and has no semicolons
 (a `;` is S0001).  Inside a block a statement ends where the next one starts, so line breaks matter in two places only:
 a line that starts with `(` or `[` begins a new statement rather than calling or indexing the expression before it, and a
-line that starts with `-`, `*`, `**` or `&` begins a new statement (a negation, a dereference, a reference) rather than
+line that starts with `-`, `*`, `**` or `&` begins a new statement (a negation, a dereference, a reference; a prefix
+`**` is two dereferences, `**pp = 7`) rather than
 continuing a binary expression.  Every other binary operator at the start of a line continues the expression (`+`,
-`and`, `|>`, ...), as does an operator at the end of a line.  Inside `( )`, `[ ]` and argument lists line breaks are
+`and`, `|>`, `??`, ...), as does an operator at the end of a line.  A line that starts with `.` continues the
+expression before it as a member access or method call (`s` then `    .trim()` on the next line), so a statement cannot
+begin with an enum shorthand: write `E.B` or `(.B)` there.  Inside `( )`, `[ ]` and argument lists line breaks are
 insignificant.
 
 ```
@@ -30,13 +33,13 @@ let n = 10
   }
   ```
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants are `PascalCase` by convention only.
-- **Integer literals:** `123`, `0x7f`, `0b1010`, `0o17`, `1_000_000`, optional suffix `u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize` (`3u8`). Unsuffixed literals have type `comptime_int` until coerced; a `let` with no type makes one an `i32`.
-- **Float literals:** `1.5`, `2e10`, suffix `f32`/`f64`. Unsuffixed ones have type `comptime_float` until coerced; a `let` with no type makes one an `f64`.
-- **String literals:** `"..."` with escapes `\n \t \\ \" \0 \x7f \u{1F600}`, UTF-8 encoded. A literal of N bytes has type `&[N]u8`, a reference to static bytes; it coerces to `[]u8` and, its bytes checked as UTF-8 at compile time (T0403 otherwise), to `Str` (3.4). Multiline raw: consecutive lines that start with `\\` after their indentation; the text after each `\\` is one line of the string, the lines are joined with `\n`, and there are no escapes.
+- **Integer literals:** `123`, `0x7f`, `0b1010`, `0o17`, `1_000_000`, optional suffix `u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize` (`3u8`, or after a `_`: `0xff_u8`). Unsuffixed literals have type `comptime_int` until coerced; a `let` with no type makes one an `i32`. A `_` may stand anywhere after the first digit or the base prefix (`1__0`, `10_`, `0x_ff`) and means nothing.
+- **Float literals:** `1.5`, `2e10`, suffix `f32`/`f64` (also after a `_`: `2.5_f32`). Unsuffixed ones have type `comptime_float` until coerced; a `let` with no type makes one an `f64`. A `.` makes a float only with a digit on each side (`1.` is the integer `1` followed by a `.`, and `.5` is S0001); the exponent is `e` or `E` with an optional sign (`1.5e-3`, `1E+3`); a float suffix makes a float of digits without a `.` (`3f32`); there are no hexadecimal floats (`0x1p3` is S0005). After a `.`, digits are a tuple index, never a float: `t.1.0` is field `0` of field `1`.
+- **String literals:** `"..."` with escapes `\n \t \r \\ \" \' \0 \{ \} \x7f \u{1F600}`, UTF-8 encoded; `\x` takes two hex digits up to `7f` (above it, S0004: write `\u{..}`), and any other escape is S0004. A literal of N bytes has type `&[N]u8`, a reference to static bytes followed by a NUL byte that N does not count (so `"lit".ptr` is a C string); it coerces to `[]u8` and, its bytes checked as UTF-8 at compile time (T0403 otherwise), to `Str` (3.4). Multiline raw: consecutive lines that start with `\\` after their indentation; the text after each `\\` is one line of the string, the lines are joined with `\n`, and there are no escapes.
 - **Hex byte strings:** `x"de ad be ef"`: the bytes as pairs of hex digits (either case), with spaces, tabs or newlines between bytes but not inside one; the same type as `"..."` (it compares, matches and coerces like one, to `Str` only when its bytes are UTF-8: T0403). A group with a non-hex character or an odd number of digits is S0007. For test fixtures and binary constants.
-- **Char literals:** `'a'`, type `u32` (Unicode scalar) unless the context expects another integer type: `b == '\n'` with `b: u8`, `let c: u8 = 'z'` take that type when the code point fits it (T0401 at the literal when it does not). Byte: `b'a'`, type `u8`.
-- **Keywords:** `fn struct enum union interface type const let var mut if else while for in loop break continue return match comptime pub import package extern unsafe linear dyn and or not true false null defer errdefer try as quote`.
-- **Contextual keywords** are identifiers except in one position, so they stay usable as names: `is` (a pattern test after an operand on the same line, Pattern tests below), `impl` (before the `fn` of a result type, 3.3), `distinct` (before a type or an option list, 3), `select` and `biased` (before `{`, 7.4), `inline` (before `for`, 6.1), `test`, `bench` and `fuzz` (before a string at module level, 7.5), `measure` (before `{` in a `bench`), `expect` (at the start of a statement, 7.5).
+- **Char literals:** `'a'`, type `u32` (Unicode scalar) unless the context expects another integer type: `b == '\n'` with `b: u8`, `let c: u8 = 'z'` take that type when the code point fits it (T0401 at the literal when it does not). Byte: `b'a'`, type `u8`. Both take the escapes of string literals; only a byte literal takes `\x80` to `\xff`.
+- **Keywords:** `fn struct enum union interface type const let var mut if else while for in loop break continue return match comptime pub import package extern unsafe linear dyn and or not true false null defer errdefer try as quote`. `null` is the value of the nullable raw pointer types `?*T` and `?*mut T` and of nothing else: it has no type of its own (`let p = null` is T0002) and is not an option value (`let x: ?i32 = null` is T0001: write `None`). `self` and `Self` are ordinary names (`const Self = @This()`), not keywords, and so is `error`: `error.Name` (an error of an inferred set, 5.1) is a built-in name that a declaration named `error` hides.
+- **Contextual keywords** are identifiers except in one position, so they stay usable as names: `is` (a pattern test after an operand on the same line, Pattern tests below), `impl` (before the `fn` of a result type, 3.3), `distinct` (before a type or an option list, 3), `select` and `biased` (before `{`, 7.4), `inline` (before `for`, 6.1), `test`, `bench` and `fuzz` (before a string at module level, 7.5), `measure` (before `{` in a `bench`), `expect` (at the start of a statement, 7.5), `destructure` (after a visibility, before a type expression, 7.3).
 - **Builtins and attributes:** `@` followed by an identifier is one token: a builtin call (`@type_of(x)`, `@field(s, "a")`, 6) or an attribute before a declaration, a field, a variant, a parameter or a type expression (`@repr(c)`, `@from`, `@noescape`, `@doc("..")`, user annotations, 3.2).
 
 ### Grammar (EBNF, abridged)
@@ -49,7 +52,7 @@ vis         = "pub" [ "(" ( "package" | "test" ) ")" ] ;              (* 7.6 *)
 attribute   = "@" IDENT [ "(" [ expr { "," expr } ] ")" ] ;          (* `k = v` arguments too, 3.2 *)
 import_decl = "import" ( path | rel_path ) ( "." "*" | [ "as" IDENT ] ) ;
 path        = IDENT { "." IDENT } ;
-rel_path    = ( "./" | "../" { "../" } ) IDENT { "/" IDENT } ;      (* 7.6 *)
+rel_path    = ( "./" | "../" { "../" } ) IDENT { "/" IDENT } ;      (* parsed only to report N0201, 7.3 *)
 const_decl  = "const" IDENT [ ":" expr ] "=" expr ;
 fn_decl     = [ "unsafe" ] "fn" IDENT "(" [ params ] ")" [ result ] block ;
 c_fn_decl   = "extern" STRING fn_decl ;                             (* a Charmi body with the C ABI, 7.2 *)
@@ -68,8 +71,9 @@ let_stmt    = "let" pattern [ ":" expr ] "=" expr [ "else" [ "|" IDENT "|" ] blo
 var_stmt    = "var" IDENT [ ":" expr ] "=" expr [ "else" [ "|" IDENT "|" ] block ] ;
 assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "/=" | "%=" | "<<=" | ">>="
                     | "+%=" | "-%=" | "*%=" ) expr ;
-defer_stmt  = "defer" ( block | expr | let_stmt | var_stmt ) ;        (* run at every exit; 4.6 *)
-errdefer_stmt = "errdefer" ( expr | let_stmt | var_stmt ) ;          (* one call, run on error exits; 4.6 *)
+defer_stmt  = "defer" ( block | expr | "_" "=" expr | let_stmt | var_stmt ) ;   (* run at every exit; 4.6 *)
+errdefer_stmt = "errdefer" ( expr | "_" "=" expr | let_stmt | var_stmt ) ;   (* one call, run on error exits; 4.6 *)
+                (* `_ = e` discards the call's result on purpose; any other assignment there is S0001 *)
 
 expr        = unary { BINOP unary } | expr "is" pattern | expr "as" unary ;   (* precedence table below *)
 unary       = ( "-" | "not" | "~" | "&" [ "mut" ] | "*" | "try" ) unary | postfix [ "!" unary ] ;
@@ -85,9 +89,11 @@ literal     = INT | FLOAT | STRING | HEX_STRING | CHAR | "true" | "false" | "nul
 array_lit   = [ "&" ] "[" [ expr { "," expr } [ "," ] ] "]" ;          (* `[x] ** N` repeats, 3 *)
 if_expr     = [ "comptime" ] "if" cond block [ "else" ( if_expr | block ) ] ;
 cond        = expr ;                      (* `and`-joined conjuncts may be pattern tests; see Pattern tests *)
-match_expr  = [ "comptime" ] "match" expr "{" { pattern "=>" expr "," | pattern "=>" block } "}" ;
+match_expr  = [ "comptime" ] "match" expr "{" { pattern "=>" ( expr "," | block [ "," ] ) } [ pattern "=>" expr ] "}" ;
+                                          (* the last arm's `,` is optional; no guards: compare in an `if` in the arm *)
 loop_expr   = "while" cond block | "loop" block
             | [ "comptime" | "inline" ] "for" [ "try" ] pattern "in" expr block ;   (* `for try`: 5.1 *)
+                                          (* no loop labels: `break` and `continue` act on the innermost loop *)
 select_expr = "select" [ "biased" ] "{" { ( [ "let" pattern "=" ] expr | "else" ) "=>" expr "," } "}" ;   (* 7.4 *)
 closure     = "fn" [ "|" [ capture { "," capture } ] "|" ] "(" [ cparam { "," cparam } ] ")" [ expr ] block ;
 capture     = [ "var" | "&" [ "mut" ] ] IDENT ;                     (* 3.3 *)
@@ -111,6 +117,7 @@ variant     = { attribute } IDENT [ "(" expr { "," expr } ")" ] [ "=" expr ] ;
 union_type  = "union" "{" { IDENT ":" expr "," } "}" ;
 interface_type = "interface" "{" { path [ "," ] | "const" IDENT ":" expr [ "=" expr ]
                                  | "fn" IDENT "(" [ params ] ")" [ result ] [ block ] } "}" ;   (* 3.5 *)
+                (* members are separated by a new line or `,` (S0001 otherwise) *)
 
 pattern     = alt { "|" alt } ;
 alt         = single [ ( ".." | "..=" ) single ] ;                  (* literal ends; see Range patterns *)
@@ -142,15 +149,27 @@ field_pat   = [ "var" ] IDENT [ ":" pattern ] ;
 | 14 | `..` `..=` (range, below) | none (no chaining) |
 
 Chaining a comparison (`a < b < c`) is S0201, chaining a range (`0..2..3`) S0001.  `&&` and `||` are S0001 with
-the fix (`and`, `or`).
+the fix (`and`, `or`).  There is no prefix `!`: `!b` reads as the error-union type `!T` (3), so in a value position it
+is N0006, whose help names `not`.  A unit value `LIT in U` (3) is one operand, as a literal is, so a prefix operator
+applies to all of it: `-3.0 in m` is `-(3.0 in m)`.  The pattern after `is` takes the `|` alternatives that follow it
+(`x is .A | .B` is one test, not a bitwise or).
 
 The struct-literal ambiguity (`if x { ... }`) is resolved like Rust: struct literals are not allowed directly in `if`/`while`/`match`/`for` heads unless parenthesized.
+
+### Bindings, functions and loops
+
+- `let` binds a name once; assigning to it is T0601, whose help offers `var`.  `var` declares a mutable local.  `let
+  mut x` is S0001 (write `var x`), as is `->` before a result type.
+- A named function is declared at module level or in a type's body.  A `fn` declaration inside a block is S0101: use
+  a closure (3.3) or a module-level function.
+- `loop { .. }` is the one loop with a value: `break v` ends it with `v` (`let first = loop { if i * i > 50 { break i }
+  i += 1 }`).  `break v` in a `while` or a `for` is an error whose help names `loop`; a plain `break` leaves any loop.
 
 ### Ranges
 
 `a..b` is the integers from `a` up to but not including `b`, and `a..=b` includes `b`.  A range is written in three
 places: as the iterable of a `for` (`for i in 0..n`), as a slice index (`xs[a..b]`, `xs[a..]`, `xs[..b]`,
-`xs[a..=b]`; the bounds are proven in range, P0001, 5.3), and as a pattern (Range patterns below).  A range as a
+`xs[a..=b]`, `xs[..=b]`; the bounds are proven in range, P0001, 5.3), and as a pattern (Range patterns below).  A range as a
 value anywhere else (`let r = 0..3`) is I0002.
 
 ### Pipelines
@@ -168,7 +187,7 @@ let line = xs
     |> fmt_u64(&mut buf, _)                      // multi-line: a leading `|>` continues the expression
 ```
 
-- **Placeholder.** `rhs` must contain at least one `_`; a pipeline whose right-hand side has none is T0105 (the value would be silently dropped). `_` refers to the nearest enclosing pipeline. Outside the right-hand side of a pipeline, `_` is only the discard target `_ = e` and the wildcard pattern.
+- **Placeholder.** `rhs` must contain at least one `_`; a pipeline whose right-hand side has none is T0105 (the value would be silently dropped). `_` refers to the nearest enclosing pipeline. Outside the right-hand side of a pipeline, `_` is only the discard target `_ = e`, the wildcard pattern and a parameter name that binds nothing (several parameters of one function or closure may be `_`: `fn (_, v) { .. }`); used as a value there it is T0106.
 - **Linearity and borrowing.** The hidden local follows the ordinary rules: a linear `lhs` must be consumed exactly once by `rhs` (`L0001`/`L0101` otherwise), an affine `&mut` may be used once, and copyable values may be used any number of times. `&x |> f(_)` pipes a borrow.
 - **Closures.** `_` may not appear inside a closure body in `rhs` (T0107); captures stay explicit (3.3), so bind the value with `let` first.
 - **Precedence.** `|>` binds looser than every other binary operator except `..`, and associates left: `a |> f(_) |> g(_)` is `(a |> f(_)) |> g(_)`, and `x |> _ * 2 +% 1` takes the whole arithmetic expression as `rhs`. Postfix operators belong to `rhs`, so `x |> parse(_)?` applies `?` to the call. `|>` is a single token.
@@ -323,5 +342,5 @@ fn serve(s: &mut Server) void {
 
 `var name` in a pattern binds a mutable local, as `var` declares one; a plain name binds like `let`:
 `let (n, var acc) = pair`, `Some(var x) => ..`, `Point { var x, y }`, `Err((_, var f)) => f()` (a closure that
-changes its captures).  It binds a value, so `var` in a pattern matched through a reference is `T0201`.
+changes its captures).  It binds a value, so `var` in a pattern matched through a reference is `T0201`.  `var` declares one name: `var (a, b) = e` is `S0001`, whose message writes `let (var a, var b) = e`.
 

@@ -3,25 +3,11 @@
 Read `PLAN.md` first.  This file is the contract for the package itself; it is deleted when the scaffolding below
 exists and the last directory contract is gone.
 
-## Scaffolding (milestone 0, before any directory)
+## Scaffolding (milestone 0)
 
-- `charmc2/charmi.toml`: a package named `charmc-next` with one binary, built by the installed compiler.  Lints
-  at the levels `charmc/charmi.toml` uses, plus `unused-import = "forbid"`.  No dependency on the `charmc` package.
-- `charmc2/src/main.charmi`: calls `cli.main`; nothing else.
-- Commands (through `./x`, so the memory cap applies): `./x next check`, `./x next build` (binary at
-  `build/next/charmc`), `./x next test [DIR...]` (the `test` blocks of the named source directories, default all),
-  `./x next corpus [-k PATTERN]` (the corpus runner with `--compiler build/next/charmc`; it prints pass, fail and
-  not-yet-supported counts and stores them under `build/next/` so a later run can show what changed).
-- `charmc2/tests/layers`: a fast test (no compiler) that reads the import lines of every file under
-  `charmc2/src/` and fails when a directory imports from a higher layer of the table in `PLAN.md` section 4, from
-  `charmc`, or from a directory that table does not list.
-- `charmc2/tests/clean`: a test that fails when a file under `charmc2/` names a path under `charmc/src/` or
-  `docs/internals/`.
-- A CI stage `next` that runs `./x next check`, `./x next test` and the two tests above; it joins the quick tier.
-- `charmc2/explain/`: the texts `charmi explain CODE` prints, one file per code, copied once from
-  `charmc/explain/` (they are user documentation); from then on this copy is the one that is edited.
-- `charmc2/data/codes.tsv`: the diagnostic codes (code, name, family, default severity), written once from the
-  installed compiler's table; `diag/` generates its code table from it.
+Done.  Commands: `./x next check | build | test [DIR...] | corpus [-k PATTERN] | lint`; the CI stage `next` runs
+check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed imports; `charmc2/data/codes.tsv` and
+`charmc2/explain/` hold the diagnostic codes and their texts.
 
 ## Conventions every directory follows
 
@@ -29,6 +15,9 @@ exists and the last directory contract is gone.
   outputs for stage tests; a module's unit tests are `test` blocks at its end.
 - A directory's public surface is what its `TODO.md` lists under "Surface".  Everything else is private to the
   directory; another directory that needs more asks for the surface to grow.
+- There are no re-exporting root modules.  An item is imported from the module that defines it
+  (`import base.stop.Stop`); where a contract writes `base.Stop` it names the item.  Each module's doc comment
+  starts with the list of what it exports.
 - Error sets: a function that can fail because the *input program* is wrong reports a diagnostic and continues with
   a recovery value; it does not return an error.  A function returns an error only for failures of the compiler's
   own environment (out of memory, cancelled, an internal inconsistency, a construct not implemented yet).  The
@@ -38,6 +27,28 @@ exists and the last directory contract is gone.
   once per declaration or per basic block.
 - Sizes: a record that exists once per token, node, type or instruction states its size in bytes in its doc
   comment, and a test asserts it.
+
+## Deliberate differences from the installed compiler
+
+The corpus is the oracle, with one refinement: where a test pins a code or a text, the new compiler reproduces
+it until the old one is gone; where nothing pins it and the specification or the code table has the better
+answer, the new compiler does the better thing from the start.  Decided so far (each belongs to the directory
+that reports it; if a corpus case turns out to pin the old behaviour, move the item to the list below):
+
+- `break` with a value in a `while` or `for` reports the code the table has for exactly that, not the general
+  type-mismatch code.
+- The help of the not-implemented-method diagnostic on floats names `bit_cast`; the help that writes an error
+  union writes it as `E!T`; the help of the compile-time side-effect diagnostic says what section 6.1 says
+  (compile-time code may create and consume linear values; its result may not be one).
+- A `select` evaluated at compile time is reported at the `select` keyword, not inside the standard library.
+- An unknown key in any table of `charmi.toml`, `[package.dist.hooks]` included, is a diagnostic.
+- A `closed()` arm alone in a `select` is accepted (the table's summary is corrected to match).
+
+## After the flip (changes of behaviour that wait until the old compiler is gone, because the corpus must pass
+on both until then)
+
+- Report `;`, `&&` and `||` with the foreign-syntax code and a help that names the Charmi form, instead of the
+  unexpected-token code.
 
 ## Acceptance for the package as a whole (milestone 8)
 
