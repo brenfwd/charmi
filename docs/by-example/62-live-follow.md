@@ -86,6 +86,6 @@ $ charmi run
   comes last.
 - An `Err` from `f` is printed to stderr and the channel goes on following.
 - `http.tasks((http.every(period, tick), app.live.follow(&app.commits, board)))` runs it beside other tasks.
-- [Web front ends](../../pkg/web/docs/front-ends.md) has the whole channel; [54](54-select.md) the waiting underneath.
+- [Web front ends](../../pkg/web/docs/front-ends.md) has the whole channel; [Select](54-select.md) the waiting underneath.
 
 Previous: [Fallible scopes](61-fallible-scopes.md) | [Index](README.md) | Next: [The prelude](63-the-prelude.md)

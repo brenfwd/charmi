@@ -71,3 +71,5 @@ Valgrind layers: 0
 - `valgrind.request(code, a1, a2, a3, a4, a5)` is the raw request of `<valgrind/valgrind.h>` (`unsafe`: some codes run
   a function of the program); `valgrind.Code` names the codes the functions above use (`Code.DoLeakCheck as usize`).  No
   Valgrind header or library is needed, and the executable stays static.
+
+Previous: [Method families](55-method-families.md) | [Index](README.md) | Next: [Compatibility locks](57-compatibility-locks.md)

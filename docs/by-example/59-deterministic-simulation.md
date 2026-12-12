@@ -48,7 +48,7 @@ test result: ok. 1 passed; 0 failed; 0 filtered out
 ```text
 sim seed: 0x3 (replay with --sim --seed 0x3)
 test 59-deterministic-simulation: "the consumer waits for the producer" ... FAILED
-  replay: charmi test 59-deterministic-simulation.charmi --sim --seed 0x3 --exact --filter "the consumer waits for the producer"
+  replay: charmi test 59-deterministic-simulation.charmi --sim --seed 0x3 --exact --filter 'the consumer waits for the producer'
 ```
 
 - Without `--seed`, `--sim` draws a new seed on every run, so CI explores new interleavings and a failure in its
@@ -56,7 +56,7 @@ test 59-deterministic-simulation: "the consumer waits for the producer" ... FAIL
 - A test that wants one interleaving whatever the flags passes the seed itself:
   `fiber.Scheduler.init_seeded(heap.page(), &clock, 7)`. `sim.seed()` (`import std.sim`) is the run's seed, or
   `None` without `--sim`.
-- Only what goes through a `Scheduler` and a manual clock is simulated so far; a simulated `env.clock()`,
-  a simulated network and file system are planned.
+- Only what goes through a `Scheduler` and a manual clock is simulated; `env.clock()`, the network and the file
+  system are real.
 
-Previous: [Valgrind client requests](56-valgrind.md) | [Index](README.md) | Next: [Build artifacts](60-build-artifacts.md)
+Previous: [Sealed binaries](58-sealed-binaries.md) | [Index](README.md) | Next: [Build artifacts](60-build-artifacts.md)

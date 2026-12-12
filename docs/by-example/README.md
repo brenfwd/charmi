@@ -18,6 +18,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 7. [Arrays and slices](07-arrays-and-slices.md)
 8. [Strings](08-strings.md)
 9. [Formatting and printing](09-formatting.md)
+63. [The prelude](63-the-prelude.md) (`List`, `String`, `Allocator`, `testing`, ... with no `import`)
 
 ## Options and errors
 
@@ -32,6 +33,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 15. [Distinct types and units](15-distinct-types-and-units.md)
 16. [Generics and comptime](16-generics-and-comptime.md)
 17. [Closures](17-closures.md)
+64. [Comptime tables](64-comptime-tables.md) (`std.table`: `columns`, `index`, `ranges` in `.rodata`)
 
 ## Ownership and memory
 
@@ -85,7 +87,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 
 47. [Line and datagram framing](47-line-framing.md) (`pipe.Lines`, `pipe.Delimited`, `pipe.Datagrams`)
 48. [Switching protocols](48-protocol-upgrade.md) (`upgrade_to`)
-53. [TLS](53-tls.md) (`tls.connect`, `tls.dial`, `Config.with_roots_pem`)
+53. [TLS](53-tls.md) (`tls.connect`, `tls.ClientConfig`, `tls.ServerConfig`)
 57. [Compatibility locks](57-compatibility-locks.md) (`@compat.locked`, `compat.lock`)
 
 ## Auditing and testing tools
@@ -100,22 +102,19 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 
 44. [Packages and modules](44-packages.md) (a directory with `charmi.toml` and several files)
 45. [Embedding files](45-embedding.md) (`@embed_file` and `@embed_dir`)
-60. [Build artifacts](60-build-artifacts.md) (`std.build.emit`, `--emit-artifacts`: a man page computed at compile time)
-63. [The prelude](63-the-prelude.md) (`List`, `String`, `Allocator`, `testing`, ... with no `import`)
-64. [Comptime tables](64-comptime-tables.md) (`std.table`: `columns`, `index`, `ranges` in `.rodata`)
-65. [Multi-instance services](65-multi-instance.md) (`@cli.app(instances, service)`, `app.dirs`, `service
-    install|uninstall|list`)
-46. [WebAssembly](46-webassembly.md) (`--target wasm32-wasi`)
 51. [Build options](51-build-options.md) (`[options]` and `--option`)
 52. [Workspaces](52-workspaces.md) (`-j N`, `--keep-going`)
+46. [WebAssembly](46-webassembly.md) (`--target wasm32-wasi`)
+60. [Build artifacts](60-build-artifacts.md) (`std.build.emit`, `--emit-artifacts`: a man page computed at compile time)
+65. [Multi-instance services](65-multi-instance.md) (`@cli.app(instances, service)`, `app.dirs`, `service
+    install|uninstall|list`)
 
 ## More
 
-- [Getting started](../getting-started.md): install, packages, dependencies, profiles, and a Rust-to-Charmi mapping.
+- [Getting started](../getting-started.md): building the toolchain, packages, dependencies, profiles, and a Rust-to-Charmi mapping.
 - [docs/idioms.md](../idioms.md): rules for idiomatic Charmi, each with a before and after.
 - [docs/std/index.md](../std/index.md): the standard library in detail, including what these pages leave out (RSA,
   ChaCha20-Poly1305, streaming compression, `std.arch` and run-time CPU dispatch, `std.pipe` layers).
-- Creating a package, dependencies and profiles are in [Getting started](../getting-started.md).
 - [docs/spec/index.md](../spec/index.md): the specification.
 - [examples/](../../examples/README.md): longer programs.
 
@@ -135,4 +134,4 @@ A page about a package (several modules, `charmi.toml`, embedded data files) is 
 `NN-topic.md`, and its console blocks say `$ charmi run` or `$ charmi test`. The page shows every file of the
 package, each in a fenced block under a line holding its path in backticks (see [44](44-packages.md)); the test
 checks that the blocks equal the files and that none is missing. A command with `--target wasm32-wasi` is
-skipped where the WASI SDK is not installed.
+skipped where the LLVM-libc build for wasm32 is not installed (`charmi target add wasm32-wasi`).

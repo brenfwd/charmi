@@ -1,10 +1,10 @@
 # 46. WebAssembly
 
 `--target wasm32-wasi` builds a WASI preview 1 module that any WASI runtime runs. `charmi run --target
-wasm32-wasi` builds it and runs it under `wasmtime` (or the command in `$CHARMI_WASM_RUNNER`). The link needs the
-WASI SDK once (`uv run python tools/wasi_sdk.py` in a Charmi checkout installs it; without it the link fails and the
-error names that command), and running needs `wasmtime` installed. `main` gets its arguments as on any target:
-argument 0 is the program, so `one two` gives 3.
+wasm32-wasi` builds it and runs it under `wasmtime` (or the command in `$CHARMI_WASM_RUNNER`). The link needs
+an LLVM-libc build for wasm32 (`charmi target add wasm32-wasi` installs it, and the first `--target wasm32-wasi`
+build does so itself unless `CHARMI_NO_AUTO_TARGET=1` is set), and running needs `wasmtime` installed.
+`main` gets its arguments as on any target: argument 0 is the program, so `one two` gives 3.
 
 ```charmi
 import std.io
@@ -57,10 +57,9 @@ calls need; `charmi run` passes it for you, and `$CHARMI_WASM_RUNNER` replaces t
   preopening, as the program above needs); without one every open fails. Test `e.kind().is(ErrorKind.NotFound)` as in
   [Files](29-files.md), not an error number: WASI's differ
   from Linux's.
-- Threads, sockets, `std.event`, [fibers](28-fibers.md) and RSA (`crypto.rsa`, which calls OpenSSL) are not
-  available: calling one is compile error F0204 (error codes are listed in [internals.md](../internals/index.md)).
-  `std.crypto`'s ciphers (AES-GCM, ChaCha20-Poly1305, CFB8), `Secret`, `ct` and `random` work. Spawning a process
-  fails at run time.
+- Threads (`std.thread`), sockets (`std.net`), `std.event` and [fibers](28-fibers.md) are not available: calling
+  one is compile error F0204 (`charmi explain F0204`); importing one that is never called builds. `std.crypto`
+  works, RSA included. Spawning a process fails at run time with `ENOSYS`.
 - WASI preview 1 only: no components and no browser target.
 - Next steps: [examples/](../../examples/README.md) for longer programs, [spec.md](../spec/index.md) for the target
   list.

@@ -40,19 +40,20 @@ $ charmi run 58-sealed-binaries.charmi
 ```
 $ charmc build --seal-report 58-sealed-binaries.charmi
 seal: x86_64-linux, env.seal() is reached
-  allowed (25): brk clock_getres clock_gettime exit exit_group futex getpid getrandom gettid madvise ... write
-  denied, among others: accept4 bind clone clone3 connect execve execveat fork kill listen mkdirat open openat ...
+  allowed (23): brk clock_getres clock_gettime exit exit_group futex getpid getrandom gettid madvise mmap mprotect mremap munmap restart_syscall rt_sigaction rt_sigprocmask rt_sigreturn sched_yield seccomp sigaltstack tgkill write
+  denied, among others: accept4 bind clone clone3 connect execve execveat fork kill listen mkdirat open openat renameat2 socket unlinkat vfork
   paths: not restricted (Landlock rules are a later rung)
 ```
 
 - `env.seal_audit()` logs a call outside the policy (`dmesg`, type SECCOMP) and lets it run: try a seal on a program
   before enforcing it.
-- Rung 1's allowlist is the whole program's: calling `env.seal()` first or last gives the same one, and the report's
-  `warning:` line names risky calls (`openat`, `connect`, `execve`, ...) the program still reaches somewhere.
+- The allowlist is the whole program's: calling `env.seal()` first or last gives the same one, and the report's
+  `warning:` line names risky calls (such as `open`, `openat`, `connect`, `execve`) the program still reaches somewhere.
 - A sealing program that reaches a hand-written `extern "c"` function charmc has no system call entry for is F0205.
-- Rung 1 allows the whole program's reachable set; narrowing to what is reachable after the `seal()` call, Landlock
-  path rules and `@seal.forbid(.Exec)` are planned.
+- The seal does not narrow to what is reachable after the `seal()` call, and it restricts no file paths.
 
 Compared with OpenBSD's `pledge("stdio", NULL)` (one call, but the promise is written by hand) and Rust's
 `seccompiler` (a JSON or code allowlist kept beside the program), the Charmi spelling is one call with nothing to
 keep in step.
+
+Previous: [Compatibility locks](57-compatibility-locks.md) | [Index](README.md) | Next: [Deterministic simulation](59-deterministic-simulation.md)

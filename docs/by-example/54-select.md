@@ -54,12 +54,12 @@ sealed: job 7 is still ours
 - `after(d)` (a `Duration`) or `at(t)` (an `Instant`) fires when nothing else was ready in time; `else => ..`
   runs at once when nothing is ready.  A `select` has at most one of each, and not both (T0809).
 - `break`, `continue`, `return` and `?` in an arm leave the loop or function around the `select`.
-- Among ready arms the choice is unspecified (random once the channels' waiters land, so no arm starves);
+- Among ready arms the choice is random, so no arm starves;
   `select biased { .. }` takes the first ready arm in written order, for priorities such as "shutdown before
   work".  `select` is an expression: `let x = select { .. }`.
-- A `closed()` arm inside a loop with an empty body would be chosen again at once on every round (T0810).
+- A `closed()` arm with an empty body inside a loop is chosen again at once on every round: warning T0810.
 - A channel is written as a variable or field (`rx`, `self.inbox`): it is read again on every round, and arms on
-  the same text are one channel.  `after` and `at` read the real monotonic clock in this release (a manual
-  test clock does not drive them yet).
+  the same text are one channel.  `after` and `at` run on the clock the code waits by: a fiber's scheduler clock
+  (a test's manual clock included), else the monotonic clock.
 
 Previous: [TLS](53-tls.md) | [Index](README.md) | Next: [Method families](55-method-families.md)
