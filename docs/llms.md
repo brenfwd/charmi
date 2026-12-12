@@ -447,17 +447,17 @@ import std.fs.File        import std.str as text        import mylib.util.*
 - **Prelude** (no import): `List`, `Map`, `Set`, `String`, `Str`, `Allocator`, `AllocError`, `IoError`, and the
   name `testing` in a file with a `test` block (`expect` and `fuzz` blocks still need `import std.testing`).
   Everything else is `import std.MODULE` or `import std.MODULE.Item`; the error for a missing import names it.
-- **`Env`** (`env: &Env`): `stdout()`, `stderr()`, `stdin()`, `allocator()`, `fs()`, `net()`, `clock()`, `args()`
-  (the program's name first), `vars()`, `random()`, `spawner()`, `signals()`; `env.println(..)` and
-  `env.eprintln(..)` are best effort and return `void`.  Keep `Env` in `main` and pass capabilities down: an
-  `Allocator`, `&mut out`, the `fs`.
+- **`Env`** (`env: &Env`): `stdout()`, `stderr()`, `stdin()`, `allocator()`, `fs()`, `net()`, `clock()`, `vars()`,
+  `random()`, `spawner()`, `signals()`, and `args()`: the program's name first, `args().len()`, and `args().get(1)`
+  is a `?[]u8` (`Str.from_utf8(a)?` before parsing it).  `env.println(..)` and `env.eprintln(..)` are best effort
+  and return `void`.  Keep `Env` in `main` and pass capabilities down: an `Allocator`, `&mut out`, the `fs`.
 - **Printing**: `out.println("{} {:?}", a, b)?`, `out.print(..)?`, on any writer.  Build text with
   `fmt("{}-{}", a, b).to_string(alloc)?` (`import std.str.fmt`).  Specs: `{}`, `{:?}` (debug), `{:x}` `{:b}` `{:o}`,
   `{:>6}` `{:<6}` `{:^6}`, `{:08.3}`, `{:+}`, `{:c}`, `{{`.  The format string is checked at compile time.  A type
   prints with `{}` when it has `pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void`; an option needs
   `{:?}`.
 - **Text**: `Str` and `String` share `len()`, `trim()`, `split(' ')`, `split_once("=")`, `lines()`, `chars()`,
-  `starts_with(..)`, `ends_with(..)`, `contains(..)`, `find(..)`, `parse_int(10)`, `as_bytes()`.  `String`:
+  `starts_with(..)`, `ends_with(..)`, `contains(..)`, `find(..)`, `parse_int(10)`, `to_ascii_lower(alloc)?`, `as_bytes()`.  `String`:
   `String.init(alloc)`, `String.from(alloc, "..")?`, `push_str(..)?`, `push_char('x')?`, `as_str()`.
   `Str.from_utf8(bytes)?` checks outside bytes.  Raw bytes: `std.str.split(b, b',')`, `std.str.trim(b)`,
   `std.mem.index_of(xs, x)`.  Text compares with `==` and `<`, and `match` takes string patterns.
@@ -467,7 +467,7 @@ import std.fs.File        import std.str as text        import mylib.util.*
   `as_slice()`, `deinit()`.
 - **`Map(K, V)`**: `init(alloc)`, `insert(k, v)?` (the old value, if any), `get(&k)` (a `?&V`), `get_mut(&k)`,
   `entry(k, default)?` (a `&mut V`), `contains(&k)`, `remove(&k)` (a `?(K, V)`), `len()`, `iter()` (pairs of
-  references), `keys()`, `values()`.  **`Set(T)`**: `insert(x)?`, `contains(&x)`, `remove(&x)`, `len()`, `iter()`.
+  references: `for (k, v) in m.iter() { .. }`), `keys()`, `values()`.  **`Set(T)`**: `insert(x)?`, `contains(&x)`, `remove(&x)`, `len()`, `iter()`.
   Also in `std.collections`: `Deque`, `PriorityQueue`, `Slab`, `StaticMap` / `static_map` (compile-time tables),
   `TypedArena(T, Id)`, `Interner`.
 - **Memory**: `env.allocator()`; `heap.Arena.init(heap.page())?` and `arena.allocator()` (many allocations, one
@@ -477,7 +477,12 @@ import std.fs.File        import std.str as text        import mylib.util.*
   its newline and returns `false` at the end of the input.  `io.BufReader` buffers a large input.
 - **JSON** (`import std.json`): `json.decode_text(T, alloc, text)?` fills the `pub` fields of a struct
   (`@json.field("name")` renames one); `json.parse(alloc, bytes)?` gives a `Document` to read by reference
-  (`doc.root().path("a.b[1]")`, then `.as_u64()`).  Writing: [by example 32](by-example/32-json.md).
+  (`doc.root().path("a.b[1]")`, then `.as_u64()`).  Writing (structs, lists, maps): `var buf = ListWriter.init(alloc)`
+  (`import std.json.write.ListWriter`), `defer buf.into_list().deinit()`,
+  `var w = json.Writer.init(&mut buf, json.Pretty.compact())`, `json.encode(&value, &mut w)?`, `w.finish()?`, then
+  `buf.bytes()`; [by example 32](by-example/32-json.md).
+- **Exit status**: an error that leaves `main` prints `error: MESSAGE` and exits 1.  For your own message and
+  status: `env.eprintln("usage: ..")` then `process.exit(2)` (`import std.process`; it returns `never`).
 - **Command line** (`import std.cli`): `let cfg = cli.parse(Config, env).into_plain()` fills a struct whose fields
   carry `@cli.arg("help text", short = 'p', default = "8080")`; `--help` and the errors are generated
   ([by example 31](by-example/31-command-line.md)).
