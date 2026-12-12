@@ -37,7 +37,6 @@ run with **uv** (`uv run python tests/run_tests.py ...`). No parser generators.
 - [Formatter](15-formatter.md)
 - [charmc support](16-charmc-support.md)
 - [The package graph](17-the-package-graph.md)
-- [Seed tag](18-seed-tag.md)
 - [Bootstrap](19-bootstrap.md)
 - [Tests](20-tests.md)
 - [C sources and system libraries](21-c-sources-and-system-libraries.md)

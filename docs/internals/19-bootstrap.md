@@ -17,7 +17,11 @@
 * Diagnosis. `tools/bootstrap_diff.py STAGE_A STAGE_B` prints the first differing pre-opt IR function with
   context, the first differing executable offset and its section, a build-id note, and `/tmp/` or checkout-path
   strings.
-* CI. `./ci.sh --bootstrap`: the -O2 pair (the level of the chain's HEAD charmc, which stage 2 must equal), then tests/run, tests/reject and tests/test under the stage-2 charmc
+* CI. `./ci.sh --bootstrap`: the -O2 pair (the level of the chain's HEAD charmc, which stage 2 must equal), then
+  tests/run, tests/reject and tests/test under the stage-2 charmc
   (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/known_failures.txt`, which only
   shrinks). `./ci.sh --bootstrap --charmc-full` adds the -O0 and -O0 -g pairs.
-
+* The seed. A WebAssembly build of charmc (a release asset pinned in `third_party/deps.toml`, manifest
+  `bootstrap/charmc.wasm.txt`) is the only seed; no older compiler is kept. `// expect-compiler: charmc`
+  (tests/run_tests.py) marks a case only charmc passes; `--lint` rejects the directive in std/ and charmc/ (they stay
+  in the language the seed's commit accepts) and any value other than `charmc`. The `fmt` stage leaves such files out.

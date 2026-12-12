@@ -1,7 +1,7 @@
 #!/bin/sh
 # bootstrap/wasm_bootstrap.sh -- build charmc from source with nothing but a C
 # compiler, sh, clang and LLVM 22's static libraries (docs/bootstrap.md "The
-# wasm seed", decisions D-1949, D-1950):
+# wasm seed"):
 #
 #   seed:    charmc for wasm32-wasi, no LLVM: the `seed` entry of third_party/deps.toml
 #            (a release asset, fetched and sha256-checked into the deps cache), or $CHARMI_SEED_GZ
@@ -16,7 +16,7 @@
 #
 # and exits 0 only when stages 2 and 3 are byte-identical.  Stage 1 is the
 # seed's commit as a native compiler; charmc/ and std/ use only what that
-# commit accepts (D-1953, docs/bootstrap.md "The wasm seed").  When this
+# commit accepts (docs/bootstrap.md "The wasm seed").  When this
 # tree's charmc/ and std/ are the seed's commit's, `head` is stage 1 itself.
 # Outside a git checkout (or with --from-tree) stage 0 compiles this tree
 # instead, and stage 1 is not cached.
@@ -26,19 +26,19 @@
 #   --out        the output directory (default build/wasm-bootstrap)
 #   --runtime    what runs the seed: `auto` (default, or $CHARMI_WASM_RUNTIME:
 #                `wasmtime` when on PATH, else `interp`), `interp`
-#                (bootstrap/wasm.c, the trust root; about 6 minutes) or
-#                `wasmtime` (about 16 s; a third-party binary)
+#                (bootstrap/wasm.c, the trust root; several minutes) or
+#                `wasmtime` (about a minute; a third-party binary)
 #   --level      the level of head and stages 2 and 3 (default O2, the
 #                tests' HEAD level, so stage 2 equals the tests' HEAD charmc)
 #   --stop-after stop after stage 0 (the IR; no cache), stage 1 or head (both
 #                read and fill the stage-1 cache; `head` always builds
 #                OUT/head/charmc, even when the tree is the seed's commit:
-#                tests/charmc/wasm_build.py, the tests' charmc, D-1951)
+#                tests/charmc/wasm_build.py, the tests' charmc)
 #   --from-tree  stage 0 compiles this tree's charmc, not the seed's commit
 #                (checks that the seed still compiles HEAD; never cached)
 #   --no-cache   rebuild stage 1 even when the cache has it
 #   --print-stage1  print the cached stage-1 charmc this tree's seed maps to (even if not built yet) and exit;
-#                the seed-compatibility check of tools/preflight.py uses exactly that compiler (D-3276)
+#                the seed-compatibility check of tools/preflight.py uses exactly that compiler
 # Environment: CC (default cc) builds the interpreter and runs the C probes;
 # CLANG (default: the clang beside llvm-config, else clang) compiles the IR; LLVM_CONFIG (default: llvm-config-22,
 # llvm-config, ~/.local/opt/llvm-22/bin/llvm-config, Homebrew's llvm@22) gives LLVM's libraries;
@@ -283,7 +283,7 @@ stage0() {
     wasmtime)
         # shellcheck disable=SC2086
         # wasmtime runs wasm calls on the native stack: raise its limit and
-        # wasmtime's own (deep recursion in the compiler, D-1950).
+        # wasmtime's own (deep recursion in the compiler).
         (ulimit -s unlimited 2> /dev/null; cd "$src/charmc" && wasmtime run -W max-memory-size=4294967296 \
             -W max-wasm-stack=${CHARMI_WASM_STACK:-1073741824} --dir "$ROOT" --dir "$out" $stage0_libc \
             --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C "$seed" $args) ;;
@@ -346,8 +346,8 @@ stages="head 2 3"
 [ "$stop" = head ] && stages=head
 [ -n "$same_as_seed" ] && [ "$stop" != head ] && stages="2 3" && say "head: this tree's charmc/ and std/ are the seed's commit's: stage 1 is HEAD's charmc"
 # The seed's commit splits -O2 code generation only when asked (`CHARMI_CODEGEN_SPLIT=auto`); this tree
-# splits by default at -O2 (D-3340).  The head build asks for it, so that the wasm route's HEAD charmc
-# is byte-identical to stage 2 (ci.sh --bootstrap).  A no-op once the seed's commit has D-3340's default.
+# splits by default at -O2.  The head build asks for it, so that the wasm route's HEAD charmc
+# is byte-identical to stage 2 (ci.sh --bootstrap).  A no-op once the seed's commit has that default.
 head_split=""
 [ "$level" = O2 ] && head_split=CHARMI_CODEGEN_SPLIT=auto
 for n in $stages; do
