@@ -69,8 +69,8 @@ $ charmi run 27-threads.charmi
   ```
 
   A parameter the closure does not use is written `_`.  The closure gets each part for one call: change data
-  through its parameter, not a capture; a `&mut` capture, or a captured lock that could keep a parameter past the
-  call, is C0005.  `mem.split_at_mut(xs, i)` splits any `[]mut T`; `thread.par_chunks_mut` and
+  through its parameter, not a capture; a `&mut` capture, or a captured lock or channel that holds borrows (it could keep a
+  parameter past the call), is C0005.  `mem.split_at_mut(xs, i)` splits any `[]mut T`; `thread.par_chunks_mut` and
   `thread.par_for_each_entry_mut` are the one-call forms.
 
   Two `&mut` of the same list at once do not compile (B0001); a collection of a `@not_sync` type is not `Sync`.

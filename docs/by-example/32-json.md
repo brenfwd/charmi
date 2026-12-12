@@ -108,7 +108,7 @@ patch: port Some(None), max_players None
 strict: error.UnknownField(std.json.NodeId { .. })
 ```
 
-- `main` calls `run(&env)` and then finishes `env` itself, so `run` can use an explicit error enum.
+- `main` returns `AppError!void`, an explicit error enum: `?` lifts each of the library errors named by `@from`.
 - `defer lw.into_list().deinit()` runs at the end, after the buffer was used.
 - `@json.field("maxPlayers")` renames a field; `@json.field(skip = true)` leaves it out.
 - `json.decode` builds owned values, so strings are `String`, and the decoded struct is freed with `deinit`.

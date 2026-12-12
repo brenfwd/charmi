@@ -48,9 +48,13 @@ sorted by C: -2 0 5 9
 - `*T` and `*mut T` are raw pointers. `"lit".ptr` is a NUL-terminated `*u8`. `@bit_cast(*i32, a)` reinterprets a
   pointer; `i32.size` is a type's size in bytes.
 - Items at module level can be used before they are declared (`LDiv` here).
-- `charmi bindgen header.h -o bindings.charmi --link z` generates the declarations and `@repr(c)` types from a C
-  header (it needs libclang). Commit the output and write safe wrappers by hand; see `examples/bindings`.
-- `@link("z")` on an `extern` block, or `[build] link_args` in charmi.toml, links a library.
+- `charmi bindgen header.h -o bindings.charmi --link sqlite3` generates the declarations and `@repr(c)` types
+  from a C header (it needs libclang; `charmi help bindgen` lists the options). Commit the output and write safe
+  wrappers by hand.
+- `@link("m")` on an `extern` block names a part of the C library (`m`, `pthread`) or a vendored static library
+  (`crypto`, `sqlite3`). Any other static library, built for LLVM-libc, is given with `--link-arg PATH` or
+  `[build] link_args` in charmi.toml. A C function LLVM-libc lacks (`dlopen`, `zlibVersion` without its library) is
+  F0202 at compile time.
 - `@export("my_entry") pub fn f(..)` lets C call a Charmi function by name. Defining a C library function itself
   is refused unless you say so: `@export("dlopen", replace_libc) pub fn my_dlopen(file: ?*i8, mode: i32) ?*mut u8`
   replaces it for every caller in the executable (C's included); give it the C header's exact signature.
