@@ -37,6 +37,7 @@ one another.
 | | |
 |---|---|
 | [Design notes](design/README.md) | One document per topic: the rule, why, the alternatives that were rejected, and what would change the answer. |
+| [Proposals](proposals/README.md) | Designs of features that are not implemented yet; each says so on its first line. |
 | [Compiler internals](internals/index.md) | The stages of `charmc` and their contracts, the diagnostic codes and where they are reported, the driver, the tests. |
 | [Bootstrap](bootstrap.md) | The WebAssembly seed, the stages, and how to check that the compiler reproduces itself. |
 | [Backlog](backlog.md) and [future features](future.md) | Known bugs and agreed work; directions that are intended but not scheduled. |
