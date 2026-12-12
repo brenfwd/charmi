@@ -36,7 +36,7 @@ LLMS = os.path.join("docs", "llms.md")
 LLMS_MAX_BYTES = 40_000
 MUST_SHOW_A_PROGRAM = ("README.md", os.path.join("docs", "getting-started.md"))
 UNCHECKED = ("third_party/", "tests/", "docs/by-example/", "docs/spec/", "docs/proposals/", "charmc/explain/",
-             "editors/vscode/node_modules/")
+             "charmc2/explain/", "charmc2/inventory/", "editors/vscode/node_modules/")
 # A fenced block and, when one follows it directly, the console block that shows its output.
 BLOCK = re.compile(r"^(```+)(\w+)\n(.*?)^\1\n(?:\n```console\n\$ charmi run\n(.*?)```\n)?", re.S | re.M)
 MAIN = re.compile(r"^pub fn main\(", re.M)
