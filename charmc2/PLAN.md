@@ -38,7 +38,12 @@ may not change) stay in force.
   that directory, and never changes another directory's contract or invents a cross-directory interface.
 - A contract that turns out wrong, incomplete or ambiguous is a question, not a judgement call.  Stop, ask, and
   work on another part of the directory until the contract is amended.
-- No directory imports from a layer above its own (section 4).  `charmc2/tests/layers` fails on a violation.
+- A directory imports only the directories its contract names under "Depends on".  Those are in lower layers,
+  or in its own layer where the contract says so; there are no cycles between directories.  The allowed edges are
+  one table, `charmc2/tests/layers.tsv`, and `charmc2/tests/layers` fails on an import outside it.  Changing the
+  table is a design decision.  Inside `sema/`, directories that need each other in both directions meet through
+  queries: a query's key and result types are declared in `sema/query`, its implementation is registered by its
+  owner, and a caller imports only the declaration.
 - No adapter to, import from, or data format shared with `charmc/`.
 
 ### Code
@@ -60,6 +65,10 @@ may not change) stay in force.
   alone from files and a failure is reported as a small input.
 - Tests are part of the directory: `test` blocks for units, fixture files beside the code for stage tests.  A
   directory is done when its acceptance list passes, not when its code compiles.
+- Until the compiler is complete, a construct that is not implemented yet is reported, never mis-compiled:
+  `base.unimplemented(what)` stops the compile, and the driver prints `charmc: not implemented: WHAT` and exits
+  with status 70.  The corpus runner counts such a case as not yet supported and any other wrong result as a
+  failure.  No call of it may remain at milestone 8 (a test counts them).
 
 ## 2. Process
 
