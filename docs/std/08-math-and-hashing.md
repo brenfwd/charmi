@@ -4,8 +4,9 @@
 `None`, `math.isqrt(u64, x)`, `math.gcd`, `math.div_floor`, `math.rotl`,
 `math.to_be_bytes`, `math.load_le`, ...); every generic takes its type
 explicitly, and a wrong type is a compile-time error that names the right
-function.  `math.clamp(T, x, lo, hi)` returns a `Range`, so the result can
-index a table of `hi + 1` entries without a test.  The float functions are in
+function.  `math.clamp(T, x, lo, hi)` (constant bounds) returns a `Range`, so with
+`T = usize` the result can index a table of `hi + 1` entries without a test; `math.clamp_to` takes bounds known only
+at run time and returns a plain `T`.  The float functions are in
 `std.math.float` (`float.sqrt`, `float.floor`, `float.fma`, `float.fmod`,
 `float.remainder`, `float.frexp`, `float.ldexp`, `float.pow`, `float.sin`,
 `float.asinh`, and the rest, each with an `_f32` twin); every one of them
@@ -24,7 +25,7 @@ time.  SHA-2, SHA-1 and MD5 live only in `std.crypto` (`std.crypto.hash`,
 `std.crypto.legacy`: aws-lc, statically linked); `std.hash` has no
 cryptographic hashes, and aws-lc's do not run at compile time.
 
-`import std.rand` gives seeded pseudo-random numbers (lane ergo-scan-3c):
+`import std.rand` gives seeded pseudo-random numbers:
 `var rng = rand.Rng.seeded(42)` (a `var`: drawing advances it), then
 `rng.below(6) +% 1` for a die (`below(n)` is unbiased, in `[0, n)`),
 `rng.between(lo, hi)` (half-open, `[lo, hi)`: a jittered timeout is

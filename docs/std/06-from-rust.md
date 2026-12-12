@@ -10,7 +10,7 @@ allocator):
 | `v.push(x)` | `v.push(x)?` |
 | `String::from(s)` | `String.from(a, s)?` |
 | `drop(v)` | `v.deinit()` |
-| `*m.entry(w).or_insert(0) += 1` | `let n = m.entry_str(w, 0)?` then `*n = (*n).saturating_add(1)` |
+| `*m.entry(w).or_insert(0) += 1` (`HashMap<String, u32>`) | `let n = m.entry_str(w, 0)?` (`m: Map(String, u32)`) then `*n = (*n).saturating_add(1)` |
 | `v.sort_unstable()` | `v.sort_unstable()` |
 | `v.sort_by_key(\|r\| r.id)` | `v.sort_by_key(fn (r) { r.id })?` |
 | `ids.sort_with(\|a, b\| s[*a].cmp(&s[*b]))` (captures `s`) | `ids.sort_with_ctx(&s, fn (s, a, b) { .. })?` (the state is the context) |

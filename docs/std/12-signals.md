@@ -4,20 +4,26 @@ By default Ctrl-C (SIGINT), `kill PID` (SIGTERM) and a closed terminal
 (SIGHUP) end the process at once: no `defer` runs, nothing is saved.  A
 program that must stop cleanly asks for them as messages in a `Channel`:
 
-```
+```charmi
+import std.process
 import std.sync.Channel
+import std.os.signal
 import std.os.signal.Signal
 
-var signals = Channel(Signal).init(env.allocator(), 4)?
-defer signals.deinit()
-let listening = signal.listen(env.signals(), &signals, &[.Interrupt, .Terminate])?
-defer listening.stop()
-var rx = signals.receiver() ?? return Err(error.NoReceiver)
-defer rx.close()
-// ... a loop that polls `rx.try_recv()`, or a thread / fiber parked in `rx.recv()`:
-if rx.try_recv() is Ok(sig) {
-    save_everything()?
-    return Err(error.Stopped)  // or process.exit(sig.exit_code())
+fn save_everything() !void {}
+
+pub fn main(env: &Env) !void {
+    var signals = Channel(Signal).init(env.allocator(), 4)?
+    defer signals.deinit()
+    let listening = signal.listen(env.signals(), &signals, &[.Interrupt, .Terminate])?
+    defer listening.stop()
+    var rx = signals.receiver() ?? return Err(error.NoReceiver)
+    defer rx.close()
+    // ... a loop that polls `rx.try_recv()`, or a thread / fiber parked in `rx.recv()`:
+    if rx.try_recv() is Ok(sig) {
+        save_everything()?
+        return Err(error.Stopped)  // or process.exit(sig.exit_code())
+    }
 }
 ```
 

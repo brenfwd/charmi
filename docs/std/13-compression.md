@@ -1,19 +1,21 @@
 ## Compression
 
-`std.compress` reads and writes DEFLATE data in the zlib and gzip formats.  It is written in safe Charmi -- no C library --
+`std.compress` reads and writes DEFLATE data in the zlib and gzip formats.  The DEFLATE, zlib, gzip and zip code is
+written in safe Charmi -- no C library --
 so decoding hostile input cannot crash, and the bytes are the same on every
-platform.
+platform (LZ4 is the vendored reference C, below).
 
-```
+```charmi
 import std.compress.zlib
-import std.compress.inflate
 
-var z = List(u8).init(alloc)
-errdefer z.deinit()
-zlib.compress(alloc, data, 6, &mut z)?            // level 0..9: a Range(u8, 0, 10)
-var back = List(u8).init(alloc)
-errdefer back.deinit()
-zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes out
+fn round_trip(alloc: Allocator, data: []u8) !void {
+    var z = List(u8).init(alloc)
+    defer z.deinit()
+    zlib.compress(alloc, data, 6, &mut z)?               // level 0..9: a Range(u8, 0, 10)
+    var back = List(u8).init(alloc)
+    defer back.deinit()
+    zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes out
+}
 ```
 
 * `zlib`, `gzip` and the raw `deflate` / `inflate` modules each have a
