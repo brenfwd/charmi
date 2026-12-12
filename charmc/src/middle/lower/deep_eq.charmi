@@ -11,6 +11,7 @@ import diagnostics.Pool
 import diagnostics.Span
 import diagnostics.Text
 import sema.hir
+import sema.hir.BinOp
 import sema.hir.HExprKind
 import sema.hir.Hir
 import sema.hir_walk
@@ -40,7 +41,6 @@ import middle.lower.scopes.find_loop
 import middle.lower.scopes.finish_pending
 import middle.lower.goto
 import middle.lower.purity.has_dyn_index
-import middle.lower.heq
 import middle.lower.scopes.hold_in_scope
 import middle.lower.hty
 import middle.lower.hx
@@ -63,7 +63,7 @@ import middle.lower.op_place
 import middle.lower.purity.op_site
 import middle.lower.op_ty
 import middle.lower.operand_to_temp_local
-import middle.lower.patterns.Mode
+import sema.hir.BindMode
 import middle.lower.patterns.bind_pattern
 import middle.lower.patterns.branch_on
 import middle.lower.patterns.variant_name_text
@@ -94,13 +94,11 @@ import sema.types.Types
 
 /// `==` / `!=` whose operands lower through `lower_deep_eq`.
 pub fn is_deep_eq(h: &Hir, hp: &Pool, ts: &mut Types, b: hir.HBinary) Abort!bool {
-    if is_order_op(hp, b.op) { return Ok(is_seq(ts, hty(h, b.lhs)?)) }  // `[]u8 < []u8`
-    if not (heq(hp, b.op, "eq") or heq(hp, b.op, "ne")) { return Ok(false) }
-    deep_eq_ty(ts, hty(h, b.lhs)?)
-}
-
-fn is_order_op(hp: &Pool, op: Text) bool {
-    heq(hp, op, "lt") or heq(hp, op, "le") or heq(hp, op, "gt") or heq(hp, op, "ge")
+    match b.op {
+        .Lt | .Le | .Gt | .Ge => Ok(is_seq(ts, hty(h, b.lhs)?)),  // `[]u8 < []u8`
+        .Eq | .Ne => deep_eq_ty(ts, hty(h, b.lhs)?),
+        _ => Ok(false),
+    }
 }
 
 /// A slice, an array or a reference to one.
@@ -154,15 +152,17 @@ pub fn lower_deep_eq(
     }
     let sp = Some(x.span)
     if nopanic.exact_compare_parts(h, hp, b)? is Some((ca, v, checked_first)) {
-        let ne = heq(hp, b.op, "ne")
+        let ne = b.op == .Ne
         return nopanic.lower_exact_compare(fl, h, hp, ts, c, e, ca, v, checked_first, ne)
     }
     let (l0, lt) = eq_operand(fl, h, hp, ts, c, b.lhs)?
     let l1 = eq_stable(fl, c, ts, l0, lt, sp)?
     let (r0, rt) = eq_operand(fl, h, hp, ts, c, b.rhs)?
     let r1 = eq_stable(fl, c, ts, r0, rt, sp)?
-    if is_order_op(hp, b.op) { return seq_order(fl, c, ts, hp.get(b.op), l1, r1, lt, rt, sp) }
-    let ne = heq(hp, b.op, "ne")
+    if b.op.is_comparison() and not (b.op == .Eq or b.op == .Ne) {
+        return seq_order(fl, c, ts, b.op, l1, r1, lt, rt, sp)
+    }
+    let ne = b.op == .Ne
     let result = new_temp(fl, c, types.BOOL, sp)?
     let fail = fl.b.new_block()?
     let join = fl.b.new_block()?
@@ -179,13 +179,13 @@ pub fn lower_deep_eq(
     Ok(Operand.Copy(cir.local_place(cir.LocalId.try_from(result)?)))
 }
 
-/// `a < b` (`op`: `lt`, `le`, `gt`, `ge`) on slices or arrays of integers, in order: the first element
+/// `a < b` (`op`: `Lt`, `Le`, `Gt`, `Ge`) on slices or arrays of integers, in order: the first element
 /// where they differ decides; when one is a prefix of the other, their lengths do.
 fn seq_order(
     fl: &mut Fl,
     c: &mut Cir,
     ts: &mut Types,
-    op: []u8,
+    op: BinOp,
     a: Operand,
     b: Operand,
     ta: TypeId,
@@ -210,20 +210,20 @@ fn seq_order(
     set_merge(fl, join, sp)
     goto(fl, header, sp)?
     fl.b.switch_to(header)
-    let more_a = bin_temp(fl, c, ts, "lt", idx, la, types.USIZE, types.BOOL, sp)?
+    let more_a = bin_temp(fl, c, ts, BinOp.Lt, idx, la, types.USIZE, types.BOOL, sp)?
     branch(fl, more_a, in_b, by_len, sp)?
     fl.b.switch_to(in_b)
-    let more_b = bin_temp(fl, c, ts, "lt", idx, lb, types.USIZE, types.BOOL, sp)?
+    let more_b = bin_temp(fl, c, ts, BinOp.Lt, idx, lb, types.USIZE, types.BOOL, sp)?
     branch(fl, more_b, body, by_len, sp)?
     fl.b.switch_to(body)
     let xa = elem_at(fl, c, ts, ba, ea, idx, sp)?
     let xb = elem_at(fl, c, ts, bb, ea, idx, sp)?
-    let same = bin_temp(fl, c, ts, "eq", xa, xb, ea, types.BOOL, sp)?
+    let same = bin_temp(fl, c, ts, BinOp.Eq, xa, xb, ea, types.BOOL, sp)?
     let next = fl.b.new_block()?
     branch(fl, same, next, differ, sp)?
     fl.b.switch_to(next)
     let one = c.int_op(1, types.USIZE)?
-    assign(fl, cir.local_place(i), binop(c, "add", idx, one, types.USIZE)?, sp)?
+    assign(fl, cir.local_place(i), binop(BinOp.Add, idx, one, types.USIZE), sp)?
     goto(fl, header, sp)?
     fl.b.switch_to(differ)
     let by_elem = bin_temp(fl, c, ts, op, xa, xb, ea, types.BOOL, sp)?
@@ -325,7 +325,7 @@ pub fn eq_values(
         Ty.Tuple(el) => return eq_parts(fl, c, ts, a, b, ta, el.len, fail, sp),
         _ => {},
     }
-    let eq = bin_temp(fl, c, ts, "eq", a, b, ta, types.BOOL, sp)?
+    let eq = bin_temp(fl, c, ts, BinOp.Eq, a, b, ta, types.BOOL, sp)?
     branch_on(fl, eq, fail, sp)
 }
 
@@ -416,14 +416,14 @@ fn eq_enum(
         tag_ty,
         sp,
     )?
-    let same = bin_temp(fl, c, ts, "eq", da, db, tag_ty, types.BOOL, sp)?
+    let same = bin_temp(fl, c, ts, BinOp.Eq, da, db, tag_ty, types.BOOL, sp)?
     branch_on(fl, same, fail, sp)?
     let done = fl.b.new_block()?
     set_merge(fl, done, sp)
     for v in 0..nv {
         let pt = variant_payload_mk(ts, ty, v)? ?? continue
         let tag = c.int_op(v as i128, tag_ty)?
-        let is_v = bin_temp(fl, c, ts, "eq", da, tag, tag_ty, types.BOOL, sp)?
+        let is_v = bin_temp(fl, c, ts, BinOp.Eq, da, tag, tag_ty, types.BOOL, sp)?
         let payload_bb = fl.b.new_block()?
         let next = fl.b.new_block()?
         branch(fl, is_v, payload_bb, next, sp)?
@@ -486,7 +486,7 @@ fn eq_seq(
     let (bb, _) = eq_base(fl, c, ts, b, tb, sp)?
     let (la, _) = base_length(fl, c, ts, ba, false)?
     let (lb, _) = base_length(fl, c, ts, bb, false)?
-    let same = bin_temp(fl, c, ts, "eq", la, lb, types.USIZE, types.BOOL, sp)?
+    let same = bin_temp(fl, c, ts, BinOp.Eq, la, lb, types.USIZE, types.BOOL, sp)?
     branch_on(fl, same, fail, sp)?
     let i = fl.b.new_local(types.USIZE, cir.LocalKind.Temp, None, sp, false)?
     let zero = c.int_op(0, types.USIZE)?
@@ -502,7 +502,7 @@ fn eq_seq(
         fl,
         c,
         ts,
-        "lt",
+        BinOp.Lt,
         Operand.Copy(cir.local_place(i)),
         la,
         types.USIZE,
@@ -529,7 +529,7 @@ fn eq_seq(
     let pb = c.deref(op_place(xb)?)?
     eq_values(fl, c, ts, Operand.Copy(pa), Operand.Copy(pb), ea, ea, fail, sp)?
     let one = c.int_op(1, types.USIZE)?
-    let add = binop(c, "add", idx, one, types.USIZE)?
+    let add = binop(BinOp.Add, idx, one, types.USIZE)
     assign(fl, cir.local_place(i), add, sp)?
     goto(fl, header, sp)?
     fl.b.switch_to(done)
@@ -545,7 +545,7 @@ pub fn tuple_compare(
     hp: &Pool,
     ts: &mut Types,
     c: &mut Cir,
-    op: Text,
+    op: BinOp,
     lhs: Operand,
     rhs: Operand,
     ty: TypeId,
@@ -553,8 +553,7 @@ pub fn tuple_compare(
 ) Abort!Rvalue {
     let lp = op_place(lhs)?
     let rp = op_place(rhs)?
-    let combine = if heq(hp, op, "ne") { c.add_text("or")? } else { c.add_text("and")? }
-    let cop = copy_text(c, hp, op)?
+    let combine = if op == .Ne { BinOp.BitOr } else { BinOp.BitAnd }
     let Ty.Tuple(elems) = ts.kind(ty) else { return Err(LOWER_ERROR) }
     defer var parts = List(Operand).init(h.alloc)
     var i: u32 = 0
@@ -571,7 +570,7 @@ pub fn tuple_compare(
         let rv = if is_tuple {
             tuple_compare(fl, h, hp, ts, c, op, a, b, et, span)?
         } else {
-            Rvalue.BinOp(cir.BinOp { op: cop, lhs: a, rhs: b, ty: et, site: None })
+            Rvalue.BinOp(cir.BinOp { op: op, lhs: a, rhs: b, ty: et, site: None })
         }
         if elems.len == 1 {
             return Ok(rv)
@@ -986,7 +985,7 @@ pub fn lower_let(
                     )
                 }
             }
-            bind_pattern(fl, h, hp, ts, c, l.pattern, p, Mode.Value, true, None)
+            bind_pattern(fl, h, hp, ts, c, l.pattern, p, BindMode.Value, true, None)
         },
     }
 }
@@ -1004,7 +1003,7 @@ pub fn lower_assign(
     let v = hx(h, a.value)?
     defer var ops = List(Operand).init(h.alloc)
     if v.kind is HExprKind.Binary(b) {
-        if a.compound and not heq(hp, b.op, "land") and not heq(hp, b.op, "lor") {
+        if a.compound and not b.op.is_short_circuit() {
             defer var cp = Pending.init(h.alloc)
             let args = [b.rhs]
             lower_args(fl, h, hp, ts, c, &args, None, &[], false, &mut cp, false, &mut ops)?
@@ -1012,12 +1011,11 @@ pub fn lower_assign(
             let lhs = lower_operand(fl, h, hp, ts, c, b.lhs)?
             let p = lower_place(fl, h, hp, ts, c, a.place, true)?
             let site = op_site(h, hp, ts, c, a.value)?
-            let op = copy_text(c, hp, b.op)?
             let lt = hty(h, b.lhs)?
             assign(
                 fl,
                 p,
-                Rvalue.BinOp(cir.BinOp { op: op, lhs: lhs, rhs: rhs, ty: lt, site: site }),
+                Rvalue.BinOp(cir.BinOp { op: b.op, lhs: lhs, rhs: rhs, ty: lt, site: site }),
                 Some(span),
             )?
             finish_pending(fl, &mut cp, Some(span))?
@@ -1138,10 +1136,10 @@ fn lower_cond_branch(
     sp: Span,
 ) Abort!void {
     let x = hx(h, e)?
-    if x.kind is HExprKind.Binary(b) and (heq(hp, b.op, "land") or heq(hp, b.op, "lor")) {
+    if x.kind is HExprKind.Binary(b) and b.op.is_short_circuit() {
         let rhs_bb = fl.b.new_block()?
         let op_span = b.op_span ?? x.span
-        if heq(hp, b.op, "land") {
+        if b.op == .LAnd {
             lower_cond_branch(fl, h, hp, ts, c, b.lhs, rhs_bb, no, op_span)?
         } else {
             lower_cond_branch(fl, h, hp, ts, c, b.lhs, yes, rhs_bb, op_span)?
@@ -1171,7 +1169,7 @@ pub fn lower_short_circuit(
     let short_bb = fl.b.new_block()?
     let join = fl.b.new_block()?
     set_merge(fl, join, Some(op_span))
-    let land = heq(hp, b.op, "land")
+    let land = b.op == .LAnd
     if land {
         branch(fl, lhs, rhs_bb, short_bb, Some(op_span))?
     } else {

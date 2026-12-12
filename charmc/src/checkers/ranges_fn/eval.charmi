@@ -584,12 +584,10 @@ pub fn eval_overflow(
     let b = operand_iv(fr, c, ts, s, op_of(rv.rhs))? ?? return Ok()
     let tb = ranges.type_bounds(&mut fr.z, ts, rv.ty)? ?? return Ok()
     if iempty(fr, a) or iempty(fr, b) { return Ok() }
-    let exact = if c.eq(rv.op, "add") {
-        ranges.add_iv(&mut fr.z, a, b)?
-    } else if c.eq(rv.op, "sub") {
-        ranges.sub_iv(&mut fr.z, a, b)?
-    } else {
-        ranges.mul_iv(&mut fr.z, a, b)?
+    let exact = match rv.op {
+        .Sub => ranges.sub_iv(&mut fr.z, a, b)?,
+        .Mul => ranges.mul_iv(&mut fr.z, a, b)?,
+        _ => ranges.add_iv(&mut fr.z, a, b)?,
     }
     let inside = imeet(fr, exact, tb)
     let f0 = one_key(fr, ranges.field_code(0))?
@@ -616,7 +614,7 @@ pub fn eval_unop(
     rv: cir.UnOp,
 ) Abort!void {
     let a = operand_iv(fr, c, ts, s, op_of(rv.operand))?
-    if c.eq(rv.op, "not") {
+    if rv.op == .Not {
         if a is Some(x) and not iempty(fr, x) {
             let lo = nsub(fr, n0(1), x.hi)?
             let hi = nsub(fr, n0(1), x.lo)?
@@ -633,7 +631,7 @@ pub fn eval_unop(
     let x = a ?? return Ok()
     if not is_int_type(ts, rv.ty) { return Ok() }
     if iempty(fr, x) { return push_fact(fr, ROOT, EMPTY) }
-    if c.eq(rv.op, "bitnot") {
+    if rv.op == .BitNot {
         let signed = match int_info(ts, rv.ty) {
             Some((_, sg)) => sg,
             None => false,
@@ -647,7 +645,7 @@ pub fn eval_unop(
         let hi = nsub(fr, tb.hi, x.lo)?
         return push_fact(fr, ROOT, Iv { lo: lo, hi: hi })
     }
-    if not c.eq(rv.op, "neg") { return Ok() }
+    if rv.op != .Neg { return Ok() }
     let exact = ranges.neg_iv(&mut fr.z, x)?
     let ok = ranges.subset_iv(&fr.z, exact, tb)
     if fr.checking {
@@ -696,12 +694,7 @@ pub fn eval_binop(
 ) Abort!void {
     var ty = rv.ty
     if ts.kind(ty) is Ty.Range(r) { ty = r.base }  // an element-wise tuple comparison of `Range` values
-    if (c.eq(rv.op, "eq") or
-        c.eq(rv.op, "ne") or
-        c.eq(rv.op, "lt") or
-        c.eq(rv.op, "le") or
-        c.eq(rv.op, "gt") or
-        c.eq(rv.op, "ge")) {
+    if rv.op.is_comparison() {
         if is_int_type(ts, ty) { eval_compare(fr, c, ts, s, rv)? }
         return Ok()
     }
@@ -711,65 +704,100 @@ pub fn eval_binop(
     let a = operand_iv(fr, c, ts, s, op_of(rv.lhs))? ?? return Ok()
     let b = operand_iv(fr, c, ts, s, op_of(rv.rhs))? ?? return Ok()
     if iempty(fr, a) or iempty(fr, b) { return push_fact(fr, ROOT, EMPTY) }  // no value reaches here
-    let wrap = c.eq(rv.op, "add_wrap") or c.eq(rv.op, "sub_wrap") or c.eq(rv.op, "mul_wrap")
-    if wrap or (c.eq(rv.op, "add") or c.eq(rv.op, "sub") or c.eq(rv.op, "mul")) {
-        var exact = EMPTY
-        if c.eq(rv.op, "add") or c.eq(rv.op, "add_wrap") {
+    match rv.op {
+        .Add | .AddWrap | .Sub | .SubWrap | .Mul | .MulWrap => {
+            eval_arith(fr, c, ts, ds, s, at, rv, a, b, tb, dest, dkey)
+        },
+        .Div | .Rem => eval_division(fr, c, ts, ds, rv, a, b, tb),
+        .Shl | .Shr => {
+            let bits = match int_info(ts, ty) {
+                Some((bb, _)) => bb,
+                None => 0,
+            }
+            let ok = nle(fr, n0(0), b.lo) and nlt(fr, b.hi, n0(bits as i128))
+            if fr.checking {
+                set_proven(fr, at, ok)?
+                if not ok and rv.site.is_some() { report_p0104(fr, c, ts, ds, rv, b, bits)? }
+            }
+            if not ok { return Ok() }  // type bounds
+            let v = if rv.op == .Shl {
+                ranges.shl_iv(&mut fr.z, a, b, tb)?
+            } else {
+                ranges.shr_iv(&mut fr.z, a, b)?
+            }
+            push_fact(fr, ROOT, v)
+        },
+        .BitAnd => push_fact(fr, ROOT, ranges.and_iv(&fr.z, a, b, tb)),
+        .BitOr | .BitXor => {
+            let v = ranges.or_xor_iv(&mut fr.z, a, b, rv.op == .BitOr, tb)?
+            push_fact(fr, ROOT, v)
+        },
+        // Comparisons are above; float, pointer and short-circuit operators have no integer interval.
+        .Eq |
+            .Ne |
+            .Lt |
+            .Le |
+            .Gt |
+            .Ge |
+            .FAdd |
+            .FSub |
+            .FMul |
+            .FDiv |
+            .PtrAdd |
+            .PtrSub |
+            .LAnd |
+            .LOr => Ok(),
+    }
+}
+
+/// `+ - *` and their wrapping forms: the exact interval, the P0101 obligation of a checked one, and the
+/// relational facts of `x + k`.
+fn eval_arith(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    s: StId,
+    at: u32,
+    rv: cir.BinOp,
+    a: Iv,
+    b: Iv,
+    tb: Iv,
+    dest: cir.Place,
+    dkey: ?Key,
+) Abort!void {
+    var exact = EMPTY
+    match rv.op {
+        .Add | .AddWrap => {
             exact = ranges.add_iv(&mut fr.z, a, b)?
-        } else if c.eq(rv.op, "sub") or c.eq(rv.op, "sub_wrap") {
+        },
+        .Sub | .SubWrap => {
             exact = ranges.sub_iv(&mut fr.z, a, b)?
             if difference(fr, c, ts, s, op_of(rv.rhs), op_of(rv.lhs))? is Some(d) {  // `if a < b { b - a }`
                 exact = imeet(fr, exact, d)
             }
-        } else {
+        },
+        _ => {
             exact = ranges.mul_iv(&mut fr.z, a, b)?
+        },
+    }
+    let ok = ranges.subset_iv(&fr.z, exact, tb)
+    if rv.op.is_wrapping() {
+        if ok {
+            push_fact(fr, ROOT, exact)?
+            shift_rel_facts(fr, c, ts, s, rv, dest, dkey)?
         }
-        let ok = ranges.subset_iv(&fr.z, exact, tb)
-        if wrap {
-            if ok {
-                push_fact(fr, ROOT, exact)?
-                shift_rel_facts(fr, c, ts, s, rv, dest, dkey)?
-            }
-            return Ok()
-        }
-        if fr.checking {
-            set_proven(fr, at, ok)?
-            if not ok and rv.site.is_some() { report_p0101(fr, c, ts, ds, rv, a, b, exact, tb)? }
-        }
-        let v = after_obligation(fr, exact, tb, ok)
-        push_fact(fr, ROOT, v)?
-        if ok or rv.site.is_none() { shift_rel_facts(fr, c, ts, s, rv, dest, dkey)? }
         return Ok()
     }
-    if c.eq(rv.op, "div") or c.eq(rv.op, "rem") {
-        return eval_division(fr, c, ts, ds, rv, a, b, tb)
-    }
-    if c.eq(rv.op, "shl") or c.eq(rv.op, "shr") {
-        let bits = match int_info(ts, ty) {
-            Some((bb, _)) => bb,
-            None => 0,
+    if fr.checking {
+        set_proven(fr, at, ok)?
+        if not ok and rv.site.is_some() {
+            report_p0101(fr, c, ts, ds, rv, a, b, exact, tb)?
         }
-        let ok = nle(fr, n0(0), b.lo) and nlt(fr, b.hi, n0(bits as i128))
-        if fr.checking {
-            set_proven(fr, at, ok)?
-            if not ok and rv.site.is_some() { report_p0104(fr, c, ts, ds, rv, b, bits)? }
-        }
-        if not ok { return Ok() }  // type bounds
-        if c.eq(rv.op, "shl") {
-            let v = ranges.shl_iv(&mut fr.z, a, b, tb)?
-            return push_fact(fr, ROOT, v)
-        }
-        let v = ranges.shr_iv(&mut fr.z, a, b)?
-        return push_fact(fr, ROOT, v)
     }
-    if c.eq(rv.op, "and") {
-        let v = ranges.and_iv(&fr.z, a, b, tb)
-        return push_fact(fr, ROOT, v)
-    }
-    if c.eq(rv.op, "or") or c.eq(rv.op, "xor") {
-        let v = ranges.or_xor_iv(&mut fr.z, a, b, c.eq(rv.op, "or"), tb)?
-        return push_fact(fr, ROOT, v)
-    }
+    let v = after_obligation(fr, exact, tb, ok)
+    push_fact(fr, ROOT, v)?
+    if ok or rv.site.is_none() { shift_rel_facts(fr, c, ts, s, rv, dest, dkey)? }
     Ok()
 }
 
@@ -788,8 +816,8 @@ pub fn shift_rel_facts(
     if escaped(fr, dest.local.raw()) { return Ok() }
     var src: ?Op = None
     var k = n0(0)
-    let is_add = c.eq(rv.op, "add") or c.eq(rv.op, "add_wrap")
-    let is_sub = c.eq(rv.op, "sub") or c.eq(rv.op, "sub_wrap")
+    let is_add = rv.op == .Add or rv.op == .AddWrap
+    let is_sub = rv.op == .Sub or rv.op == .SubWrap
     let lv = const_int(fr, c, op_of(rv.lhs))?
     let rvv = const_int(fr, c, op_of(rv.rhs))?
     if is_add and rvv.is_some() {
@@ -903,7 +931,7 @@ pub fn eval_division(
         if fr.checking and rv.site.is_some() { report_p0103(fr, c, ts, ds, rv, a, b)? }
         return Ok()
     }
-    if c.eq(rv.op, "div") {
+    if rv.op == .Div {
         let v = ranges.div_iv(&mut fr.z, a, b)?
         return push_fact(fr, ROOT, v)
     }
@@ -939,16 +967,16 @@ fn compare_operands(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, rv: cir.BinOp
 }
 
 /// `gt` / `ge` are evaluated as `lt` / `le` with swapped operands.
-fn is_flipped(c: &Cir, rv: cir.BinOp) bool {
-    c.eq(rv.op, "gt") or c.eq(rv.op, "ge")
-}
+fn is_flipped(c: &Cir, rv: cir.BinOp) bool { rv.op == .Gt or rv.op == .Ge }
 
 /// The normalized comparison: 0 lt, 1 le, 2 eq, 3 ne (`gt` / `ge` count as `lt` / `le`).
 fn compare_code(c: &Cir, rv: cir.BinOp) u8 {
-    if c.eq(rv.op, "le") or c.eq(rv.op, "ge") { return 1 }
-    if c.eq(rv.op, "eq") { return 2 }
-    if c.eq(rv.op, "ne") { return 3 }
-    0
+    match rv.op {
+        .Le | .Ge => 1,
+        .Eq => 2,
+        .Ne => 3,
+        _ => 0,
+    }
 }
 
 pub fn eval_compare(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, rv: cir.BinOp) Abort!void {
@@ -1101,7 +1129,7 @@ pub fn eval_bool_op(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, rv: cir.BinOp
     let one = n0(1)
     var wt = ranges.NO_FACTS
     var wf = ranges.NO_FACTS
-    if c.eq(rv.op, "and") {
+    if rv.op == .BitAnd {
         let lo: i128 = if neqn(fr, a.lo, one) and neqn(fr, b.lo, one) { 1 } else { 0 }
         let hi: i128 = if neqn(fr, a.hi, one) and neqn(fr, b.hi, one) { 1 } else { 0 }
         push_fact(fr, ROOT, Iv.of(lo, hi))?
@@ -1111,7 +1139,7 @@ pub fn eval_bool_op(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, rv: cir.BinOp
         let lf = bool_part(fr, c, ts, s, op_of(rv.lhs), false)?
         let rf = bool_part(fr, c, ts, s, op_of(rv.rhs), false)?
         wf = hull_facts(fr, c, ts, s, lf, rf)?
-    } else if c.eq(rv.op, "or") {
+    } else if rv.op == .BitOr {
         let lo: i128 = if neqn(fr, a.lo, one) or neqn(fr, b.lo, one) { 1 } else { 0 }
         let hi: i128 = if neqn(fr, a.hi, one) or neqn(fr, b.hi, one) { 1 } else { 0 }
         push_fact(fr, ROOT, Iv.of(lo, hi))?

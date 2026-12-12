@@ -123,20 +123,23 @@ lowering relies on:
 - `e?`, `try e`, `is_some()` and `opt ?? alt` are desugared into `HMatch`, whose `match_span` is the `?` or `??` token
   so lowering's join and L0002 point there.  Desugaring locals have names starting with `$` (`hir.is_internal_local`)
   and no message may show them.
-- `for` is `HFor` of a `kind` (`range`, `array`, `view`, `mut`, the iterator forms below, `tokens`); a `comptime for` is
-  unrolled into `HUnrolled`.  `defer` is `HDefer`.  A `for` whose iterable always diverges becomes an `HBlock` that only
-  evaluates the head.
+- `for` is `HFor` of a `kind` (`hir.ForKind`: `range`, `array`, `view`, `mut`, the iterator forms below, `tokens`)
+  that binds by `mode` (`hir.BindMode`); a `comptime for` is unrolled into `HUnrolled`.  `defer` is `HDefer`.  A `for`
+  whose iterable always diverges becomes an `HBlock` that only evaluates the head.
 - A closure is converted at its literal: its captures become the fields of a fresh `StructType` with `closure:
   ClosureInfo` (signature, `self_kind`, capture modes, the call function), and its body is a separate `HFunction`
   checked by a nested `BodyChecker`.  `closure_to_fn` is the spec 3.3 coercion to a `fn` value (L0105 for a linear
   capture).
-- Arithmetic `HBinary` keeps its `op_span`, and the written operator and a help line when it came from a compound
-  assignment.  `saturating_*`, `shl_wrapping` and `min` / `max` / `clamp` are `HIntOp`.  Sema folds constants and
+- `HBinary.op` is a `hir.BinOp` and `HUnary.op` a `hir.UnOp`: the source operator resolved to the operation on its
+  operand type (`+` on floats is `FAdd`, `p.add(n)` is `PtrAdd`, `and` is `LAnd`); CIR's `BinOp`, `UnOp` and
+  `OverflowOp` hold the same enums, and the dumps print `spelling()` (`add`, `fadd`, `land`).  Arithmetic `HBinary`
+  keeps its `op_span`, and the written operator and a help line when it came from a compound assignment.
+  `saturating_*`, `shl_wrapping` and `min` / `max` / `clamp` are `HIntOp`.  Sema folds constants and
   reports the obligations no range can discharge (P0102 for a constant zero divisor, P0103 for `MIN / -1`, P0104 for a
   constant shift amount outside `[0, bits)`); the range analysis on the CIR handles every other P0101-P0104.
-- `HCoerce` has a `kind` per coercion (`ptr`, `range`, `slice_shared`, `view_shared`, `never`, ...); `HMakeView`,
-  `HUpcast`, `HCallView` and `HViewConst` are the `dyn` forms; `HReflect`, `HTypeValue`, `HQuote`, `HMeta`,
-  `HComptimeBuiltin`, `HIntrinsicCall` and `HOpaque` appear only in comptime code and generic pre-checks.
+- `HCoerce` has a `kind` per coercion (`hir.CoerceKind`: `ptr`, `range`, `slice_shared`, `view_shared`, `never`,
+  ...); `HMakeView`, `HUpcast`, `HCallView` and `HViewConst` are the `dyn` forms; `HReflect`, `HTypeValue`, `HQuote`,
+  `HMeta`, `HComptimeBuiltin`, `HIntrinsicCall` and `HOpaque` appear only in comptime code and generic pre-checks.
 
 ### Checking bodies
 
