@@ -1,5 +1,5 @@
 #!/bin/sh
-# ./x -- Ergonomic, memory-safe developer & swarm CLI for Charmi (D-2480).
+# ./x -- Ergonomic, memory-safe developer CLI for Charmi.
 #
 # A wrapper: resolves the repository root, prepends the user tool directories (~/.local/bin, ~/.bun/bin, ~/.cargo/bin)
 # to PATH and runs the generic `x` core (tools/xcore, a pinned copy of the xcli repository) on this project: it loads

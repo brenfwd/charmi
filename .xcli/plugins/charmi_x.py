@@ -1,4 +1,4 @@
-"""Charmi's commands for the `x` core: every entry of tools/xcli/registry.py (build, test, gate, queue, navigation of
+"""Charmi's commands for the `x` core: every entry of tools/xcli/registry.py (build, test, lint, navigation of
 Charmi sources, ...) with the core's navigation handlers (xcore.nav, xcore.docs, xcore.q), Charmi's language and
 `q` settings, and the charmi.slice memory cap (CLAUDE.md "Memory safety") entered before each command whose
 entry has `needs_slice`."""

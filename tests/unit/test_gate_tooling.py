@@ -70,7 +70,7 @@ class DocsOnlyTests(unittest.TestCase):
         self.assertEqual(self.ci_paths(*read), read)
 
     def test_pure_documentation_is_docs_only(self) -> None:
-        self.assertEqual(self.ci_paths("docs/notes.md", "CLAUDE.md", "README.md", "AGENTS.md", "docs/decisions.md"), [])
+        self.assertEqual(self.ci_paths("docs/notes.md", "CLAUDE.md", "README.md", "AGENTS.md"), [])
 
 def shell_function(text: str, name: str) -> str:
     """The text of the top-level shell function NAME in TEXT, from `NAME() {` to its closing `}` line."""

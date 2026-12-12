@@ -21,8 +21,8 @@ LOOKUPS = (
     "cd /w/charmi-lane && ./x grep 'foo|bar' charmc/src/sema | head -20; ./x sym baz",
     "sed -n 10,40p std/io.charmi; grep -n main std/io.charmi",
     "git log --oneline -5 && git status --short; git diff --stat",
-    "./x st; ./x todo 11c; ./x d D-1953",
-    "cat docs/checklists/x.md 2>/dev/null | wc -l",
+    "./x st; ./x doc spec; ./x outline std/io.charmi",
+    "cat docs/notes/x.md 2>/dev/null | wc -l",
     "ls build/dev 2>&1; echo done",
 )
 ACTIONS = (

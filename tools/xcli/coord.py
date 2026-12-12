@@ -22,7 +22,6 @@ class Script:
 SCRIPTS = {
     "doctor": Script([*PY, os.path.join(ROOT, "tools", "doctor.py")]),
     "deps": Script([*PY, os.path.join(ROOT, "tools", "deps.py")]),
-    "decision": Script([*PY, os.path.join(COORD, "decisions.py"), "--root", ROOT]),
     "preflight": Script([*PY, os.path.join(ROOT, "tools", "preflight.py")], chdir_root=True),
     "ratchet": Script([*PY, os.path.join(ROOT, "tools", "ratchet.py")], chdir_root=True),
     "style-lint": Script([*PY, os.path.join(ROOT, "tools", "style_lint.py")], chdir_root=True),

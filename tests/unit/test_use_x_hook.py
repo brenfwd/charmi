@@ -24,9 +24,9 @@ class UseXTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.top = os.path.realpath(tmp.name)
         self.repo = os.path.join(self.top, "repo")
-        for folder in ("charmc/src/sema", "docs/checklists", "build"):
+        for folder in ("charmc/src/sema", "docs/notes", "build"):
             os.makedirs(os.path.join(self.repo, folder))
-        for rel in ("charmc/src/sema/types.charmi", "docs/spec.md", "docs/checklists/w1.md", "build/out.log"):
+        for rel in ("charmc/src/sema/types.charmi", "docs/spec.md", "docs/notes/w1.md", "build/out.log"):
             with open(os.path.join(self.repo, rel), "w", encoding="utf-8") as f:
                 f.write("x\n" * 50)
         with open(os.path.join(self.repo, ".gitignore"), "w", encoding="utf-8") as f:
@@ -75,7 +75,7 @@ class UseXTest(unittest.TestCase):
         self.assertEqual(self.kinds("grep -rn 'foo(' charmc/src | head"), ["grep"])
         self.assertEqual(self.kinds("git grep -n -E 'a|b' -- std charmc"), ["grep"])
         self.assertEqual(self.kinds("cat docs/spec.md | wc -l"), ["cat doc"])
-        self.assertEqual(self.kinds("head -40 docs/checklists/w1.md"), ["cat doc"])
+        self.assertEqual(self.kinds("head -40 docs/notes/w1.md"), ["cat doc"])
         self.assertEqual(self.kinds("build/dev/charmc run probe.charmi --stdlib std"), ["compiler"])
         for command in ("sed -n 1,20p build/out.log", "sed -n 1,20p $F", "sed -n 1,20p /nonexistent/x.charmi",
                         "./x grep foo charmc/src", "./x at charmc/src/sema/types.charmi:10-40",

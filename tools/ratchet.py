@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""./x ratchet: counts that may only fall, so parallel lanes cannot regress each other (checked in: tools/ratchet.json).
+"""./x ratchet: counts that may only fall, so changes cannot regress each other (checked in: tools/ratchet.json).
 
-Counted over tracked files: decision citations per area, phase/slice wording, files over 1,500 lines and functions
+Counted over tracked files: phase/slice wording, files over 1,500 lines and functions
 over 150 lines in charmc/src and std, and distinct CHARMI_* environment variables.  A rise fails (exit 1) and names
 what rose and where; `--update` lowers the baseline (never raises it, unless `--force`).  Stdlib only; about 1 s.
 """
@@ -18,12 +18,9 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 BASELINE = "tools/ratchet.json"
-CITATION_AREAS = ("charmc/src", "std", "tests", "docs", "tools", "editors", "examples")
-CITATION_EXEMPT = ("docs/decisions.md", "docs/decisions/", "tests/unit/data/xcli_nav/")  # the last: copies of repo text
-# Records of the past and plans: a variable they name is not one the tools read.
-ENV_VAR_EXEMPT = ("docs/decisions.md", "docs/decisions/", "docs/checklists/", "docs/proposals/")
+# Plans: a variable they name is not one the tools read.
+ENV_VAR_EXEMPT = ("docs/proposals/",)
 SELF_FILES = (BASELINE, "tools/ratchet.py", "tests/unit/test_ratchet.py")  # name the patterns, so they are not counted
-DECISION = re.compile(r"D-[0-9]{3,4}\b")
 HISTORY_WORDING = {
     "TEMP(8": ("TEMP(8", re.compile(r"TEMP\(8")),
     "phase N": ("hase ", re.compile(r"[Pp]hase [0-9]")),
@@ -58,10 +55,6 @@ def matching_lines(pat: re.Pattern, text: str) -> int:
     return len({text.rfind("\n", 0, m.start()) for m in pat.finditer(text)})
 
 
-def area_of(path: str) -> str | None:
-    return next((a for a in CITATION_AREAS if path.startswith(a + "/")), None)
-
-
 def long_functions(path: str, lines: list[str]) -> list[str]:
     if len(lines) <= MAX_FN_LINES:
         return []
@@ -78,10 +71,6 @@ def measure(root: str = ROOT) -> tuple[Counts, Items]:
         text = read_text(root, path)
         if text is None:
             continue
-        area = area_of(path)
-        if area and not path.startswith(CITATION_EXEMPT):
-            n = matching_lines(DECISION, text)
-            counts[f"decision citations: {area}"] = counts.get(f"decision citations: {area}", 0) + n
         for name, (needle, pat) in HISTORY_WORDING.items():  # the literal needle skips the regex on most files
             n = matching_lines(pat, text) if needle in text else 0
             counts[f"history wording: {name}"] = counts.get(f"history wording: {name}", 0) + n
@@ -92,8 +81,6 @@ def measure(root: str = ROOT) -> tuple[Counts, Items]:
             if len(lines) > MAX_FILE_LINES:
                 items["long_files"].append(path)
             items["long_functions"] += long_functions(path, lines)
-    for area in CITATION_AREAS:
-        counts.setdefault(f"decision citations: {area}", 0)
     items["env_vars"] = sorted(env_vars)
     counts[f"files over {MAX_FILE_LINES} lines"] = len(items["long_files"])
     counts[f"functions over {MAX_FN_LINES} lines"] = len(items["long_functions"])
@@ -120,8 +107,6 @@ def compare(base: Counts, cur: Counts, base_items: Items, cur_items: Items) -> l
         if key:
             new = sorted(set(cur_items[key]) - set(base_items.get(key, [])))
             msg += ": new " + ", ".join(new[:8]) + (f" (+{len(new) - 8} more)" if len(new) > 8 else "")
-        elif name.startswith("decision citations"):
-            msg += f" (find them: ./x grep 'D-[0-9]{{3,4}}' {name.split(': ')[1]}); explain in words, not by number"
         else:
             msg += " (find them: ./x grep -e 'TEMP\\(8' -e 'phase [0-9]' -e charmi0 -e 'slice [A-Z0-9]')"
         problems.append(msg)

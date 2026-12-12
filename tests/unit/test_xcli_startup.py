@@ -41,41 +41,10 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn(name, loaded)
 
     def test_st_does_not_load_the_language_server_or_other_areas(self):
-        self.check(["st"], ("xcli.code", "xcore.nav", "xcore.docs", "xcli.docs", "xcli.build", "xcli.coord", "json", "typing"))
+        self.check(["st"], ("xcli.code", "xcore.nav", "xcore.docs", "xcli.build", "xcli.coord", "json", "typing"))
 
     def test_sym_loads_only_the_nav_area(self):
-        self.check(["sym", "main"], ("xcli.code", "xcli.run", "xcli.docs", "xcli.build", "xcli.coord", "json"))
-
-
-class StateFileTests(unittest.TestCase):
-    """`./x st` points at scratch/STATE.md in a lane's checkout, never in the main checkout on the trunk."""
-
-    def st_output(self, branch: str) -> str:
-        import contextlib
-        import io
-        import tempfile
-        from unittest import mock
-        sys.path.insert(0, os.path.join(ROOT, "tools"))
-        from xcli import run
-        with tempfile.TemporaryDirectory() as top:
-            os.makedirs(os.path.join(top, "scratch"))
-            with open(os.path.join(top, "scratch", "STATE.md"), "w", encoding="utf-8") as f:
-                f.write("old\n")
-
-            def fake_git(*argv, cwd=None):
-                return {"--show-toplevel": top, "--abbrev-ref": branch}.get(argv[1] if len(argv) > 1 else "", "")
-
-            out = io.StringIO()
-            with mock.patch.object(run, "git", fake_git), contextlib.redirect_stdout(out):
-                run.cmd_st(mock.Mock(n=3))
-        return out.getvalue()
-
-    def test_a_lane_checkout_points_at_its_state_file(self):
-        self.assertIn("scratch/STATE.md", self.st_output("my-lane"))
-
-    def test_the_main_checkout_on_the_trunk_does_not(self):
-        from trunk import ORIGIN_TRUNK
-        self.assertNotIn("scratch/STATE.md", self.st_output(ORIGIN_TRUNK.split("/", 1)[1]))
+        self.check(["sym", "main"], ("xcli.code", "xcli.run", "xcli.build", "xcli.coord", "json"))
 
 
 if __name__ == "__main__":

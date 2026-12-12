@@ -1,4 +1,4 @@
-"""./x map | outline | sym | d | doc | q (tools/xcli): the output stays small
+"""./x map | outline | sym | doc | q (tools/xcli): the output stays small
 and names the right line ranges."""
 
 import contextlib
@@ -14,11 +14,11 @@ import unittest.mock
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from xcli import common, docs, run as xrun  # noqa: E402
+from xcli import common, run as xrun  # noqa: E402
 from xcore import docs as core_docs, nav, q, text  # noqa: E402
 from xcli.__main__ import main as xmain  # noqa: E402
 
-MODULES = (common, nav, core_docs, q, text, docs, xrun)
+MODULES = (common, nav, core_docs, q, text, xrun)
 
 
 class Ctx:
@@ -64,21 +64,6 @@ test "helper works" {
 }
 """
 
-DECISIONS = """\
-# Design decisions
-
-## D-001 First
-one
-
-## D-010..D-012 A range
-ten to twelve
-
-## Later notes
-* **D-020 Bullet form.** twenty
-* **D-021 Another.** twenty-one
-"""
-
-
 class CtxTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -87,7 +72,6 @@ class CtxTest(unittest.TestCase):
         os.makedirs(os.path.join(self.root, "docs"))
         os.makedirs(os.path.join(self.root, "src"))
         self.write("src/demo.charmi", SOURCE)
-        self.write("docs/decisions.md", DECISIONS)
         self.write("docs/guide.md", "# Guide\n\n## Alpha\na\n\n```\n## not a heading\n```\n\n## Beta\nb1\nb2\n")
         old = ctx.ROOT
         ctx.ROOT = self.root
@@ -139,58 +123,9 @@ class CtxTest(unittest.TestCase):
         self.assertIn("read docs/long.md:11-", out)
         self.assertNotIn("line 20", out)
 
-    def test_decision_by_heading_range_and_bullet(self):
-        _, out = self.run_ctx("d", "D-001")
-        self.assertIn("## D-001 First", out)
-        self.assertNotIn("range", out)
-        _, out = self.run_ctx("d", "11")
-        self.assertIn("ten to twelve", out)
-        _, out = self.run_ctx("d", "D-021")
-        self.assertIn("twenty-one", out)
-        self.assertNotIn("Bullet form", out)
-        code, out = self.run_ctx("d", "999")
-        self.assertEqual(code, 1)
-        self.assertIn("not in docs/decisions.md", out)
-
-    def test_decision_title_search(self):
-        _, out = self.run_ctx("d", "-k", "bullet")
-        self.assertIn("D-020", out)
-        self.assertNotIn("D-021", out)
-
     def test_map_lists_files_with_their_header_line(self):
         _, out = self.run_ctx("map", "src")
         self.assertIn("src/demo.charmi\tdemo: a file for the outline test.", out)
-
-    def test_todo_prints_only_open_items_under_their_heading(self):
-        os.makedirs(os.path.join(self.root, "docs", "checklists"))
-        self.write("docs/checklists/phase9z-demo.md", textwrap.dedent("""\
-            # Demo
-            ## Parser
-            - [x] 1. done thing
-            - [ ] 2. open thing
-              with a second line
-            ## Docs
-            - [~] 3. partly done
-            """))
-        code, out = self.run_ctx("todo", "9z")
-        self.assertEqual(code, 0)
-        self.assertIn("2 done, 1 open", out)
-        self.assertIn("4\t- [ ] 2. open thing", out)
-        self.assertIn("with a second line", out)
-        self.assertNotIn("partly done", out)  # `[~]` is resolved, not open
-        self.assertNotIn("done thing", out)
-        _, out = self.run_ctx("todo")
-        self.assertIn("2 done    1 open  docs/checklists/phase9z-demo.md", out)
-
-    def test_todo_skips_the_archive_but_finds_its_files_by_name(self):
-        os.makedirs(os.path.join(self.root, "docs", "checklists", "archive"))
-        self.write("docs/checklists/archive/phase8q-old.md", "# Old\n- [ ] 1. superseded\n")
-        self.write("docs/checklists/phase9z-demo.md", "# Demo\n- [ ] 1. open\n")
-        _, out = self.run_ctx("todo")
-        self.assertNotIn("phase8q", out)
-        self.assertIn("phase9z-demo.md", out)
-        _, out = self.run_ctx("todo", "8q")
-        self.assertIn("docs/checklists/archive/phase8q-old.md: 0 done, 1 open", out)
 
     def names_fixture(self):
         self.write("src/names.py", "def alpha():\n    pass\n\n\ndef beta():\n    alpha()\n\n\nclass Gamma:\n    pass\n")
@@ -223,38 +158,6 @@ class CtxTest(unittest.TestCase):
         _, out = self.run_ctx("sym", "alpha", "src/names.py")
         self.assertNotIn("== alpha", out)
 
-    def test_todo_k_matches_headings_and_prints_their_open_items(self):
-        os.makedirs(os.path.join(self.root, "docs", "checklists"))
-        self.write("docs/checklists/w9-lanes.md", textwrap.dedent("""\
-            # Plan
-            ## lane-one
-            - [ ] 1. first open
-            - [x] 2. done
-            ### sub part
-            - [ ] 3. nested open
-            ## lane-two
-            - [ ] 4. second open
-            """))
-        _, out = self.run_ctx("todo", "w9", "-k", "lane-one")
-        self.assertIn("first open", out)
-        self.assertIn("nested open", out)
-        self.assertNotIn("second open", out)
-        self.assertNotIn("done", out.split("\n", 1)[1])
-        _, out = self.run_ctx("todo", "w9", "-k", "second")
-        self.assertNotIn("first open", out)
-
-    def test_todo_without_k_counts_per_heading_over_the_threshold(self):
-        os.makedirs(os.path.join(self.root, "docs", "checklists"))
-        rows = "".join(f"- [ ] item {n}\n" for n in range(docs.TODO_LISTING_LIMIT))
-        self.write("docs/checklists/w9-big.md", f"# Plan\n## lane-a\n{rows}## lane-b\n- [ ] one more\n")
-        _, out = self.run_ctx("todo", "w9-big")
-        self.assertNotIn("item 3", out)
-        self.assertIn(f"{docs.TODO_LISTING_LIMIT:4} open  2-{docs.TODO_LISTING_LIMIT + 2}\t## lane-a", out)
-        self.assertIn("   1 open", out)
-        self.assertTrue(out.rstrip().endswith("narrow with -k HEADING"))
-        _, out = self.run_ctx("todo", "w9-big", "-k", "lane-b")
-        self.assertIn("one more", out)
-
     def test_enclosing_names_the_innermost_declaration(self):
         entries = ctx.entries_of("demo.charmi", SOURCE.split("\n"), consts=True)
         self.assertEqual(ctx.enclosing_label(entries, 8), "[norm 7-9] ")
@@ -265,16 +168,12 @@ class CtxTest(unittest.TestCase):
     def rev_fixture(self):
         """A repository whose HEAD~1 (tagged old) differs from the working tree: the --rev options must see the old one."""
         self.names_fixture()
-        self.write("docs/decisions.md", "# Decisions\n\n* **D-7. Old choice.**\n  body line\n")
-        os.makedirs(os.path.join(self.root, "docs", "decisions", "unassigned"))
-        self.write("docs/decisions/unassigned/note.md", "# note\nrelates to D-9 pending\n")
-        self.commit_all("old")
+        self.git("commit", "-q", "--allow-empty", "-m", "old")
         self.git("tag", "old")
         self.write("src/names.py", "def renamed():\n    pass\n")
-        self.write("docs/decisions.md", "# Decisions\n\n* **D-8. New choice.**\n")
         self.commit_all("new")
 
-    def test_rev_reads_the_object_store_in_grep_outline_at_and_d(self):
+    def test_rev_reads_the_object_store_in_grep_outline_and_at(self):
         self.rev_fixture()
         _, out = self.run_ctx("grep", "alpha", "src", "--rev", "old")
         self.assertIn("src/names.py (2)", out)
@@ -289,16 +188,6 @@ class CtxTest(unittest.TestCase):
         self.assertIn("alpha()", out)
         _, out = self.run_ctx("at", "src/names.py@HEAD:1", "--rev", "old")  # an explicit @REV wins
         self.assertIn("renamed", out)
-        code, out = self.run_ctx("d", "D-7", "--rev", "old")
-        self.assertEqual(code, 0)
-        self.assertIn("== docs/decisions.md@old:3-3", out)
-        self.assertIn("Old choice", out)
-        self.assertEqual(self.run_ctx("d", "D-7")[0], 1)
-        _, out = self.run_ctx("d", "-k", "Old", "--rev", "old")
-        self.assertIn("Old choice", out)
-        code, out = self.run_ctx("d", "D-9", "--rev", "old")  # only an unassigned note mentions it
-        self.assertEqual(code, 1)
-        self.assertIn("docs/decisions/unassigned/note.md:2:", out)
 
     def test_rev_with_an_unknown_revision_or_file_is_one_error_line(self):
         self.rev_fixture()
@@ -505,16 +394,6 @@ class CtxTest(unittest.TestCase):
         self.assertIn("unrecognized arguments: --bogus", text)
         self.assertIn("flags: ", text)
         self.assertIn("-l/--files-only/--files/--names", text.rsplit("flags: ", 1)[1])
-
-    def test_d_full_lifts_the_line_cap_and_the_tail_names_it(self):
-        body = "".join(f"line {n}\n" for n in range(60))
-        self.write("docs/decisions.md", "# Design decisions\n\n## D-001 Long\n" + body)
-        _, capped = self.run_ctx("d", "D-001")
-        self.assertIn("more lines: read docs/decisions.md:", capped)
-        self.assertIn("--full", capped)
-        _, full = self.run_ctx("d", "D-001", "--full")
-        self.assertIn("line 59", full)
-        self.assertNotIn("more lines", full)
 
     def test_grep_ignore_case_matches_other_cases(self):
         self.grep_fixture()
@@ -789,15 +668,6 @@ class CtxTest(unittest.TestCase):
         self.assertIn("continued here", out)
         self.assertNotIn("Sema", out)
 
-    def test_decision_default_cap_names_the_rest(self):
-        body = "".join(f"line {i}\n" for i in range(60))
-        self.write("docs/decisions.md", "# D\n\n## D-001 Long\n" + body)
-        _, out = self.run_ctx("d", "1")
-        self.assertIn("(22 more lines: read docs/decisions.md:43-64; or rerun with --full)", out)
-        self.assertNotIn("line 50", out)
-        _, out = self.run_ctx("d", "1", "-n", "100")
-        self.assertIn("line 59", out)
-
     def test_try_accepts_a_file_with_or_without_a_mode(self):
         seen = []
         self.addCleanup(setattr, ctx, "cmd_try", ctx.cmd_try)
@@ -805,34 +675,6 @@ class CtxTest(unittest.TestCase):
         for argv in (["a.charmi"], ["check", "a.charmi"], [], ["check"], ["-"]):
             self.run_ctx("try", *argv)
         self.assertEqual(seen, [("run", "a.charmi"), ("check", "a.charmi"), ("run", None), ("check", None), ("run", "-")])
-
-    def test_decision_range_prints_a_shared_heading_once_and_skips_unassigned_ids(self):
-        code, out = self.run_ctx("d", "D-010..D-012")
-        self.assertEqual(code, 0)
-        self.assertEqual(out.count("## D-010..D-012 A range"), 1)
-        self.assertIn("ten to twelve", out)
-        code, out = self.run_ctx("d", "1..21")
-        self.assertEqual(code, 0)
-        self.assertNotIn("not in docs/decisions.md", out)
-        self.assertIn("## D-001 First", out)
-        self.assertIn("D-021 Another", out)
-        code, out = self.run_ctx("d", "500..502")
-        self.assertEqual(code, 1)
-        self.assertIn("no decision in", out)
-        code, out = self.run_ctx("d", "1", "999")
-        self.assertEqual(code, 1)  # a missing explicit id fails, whatever else was found
-        self.assertIn("D-999: not in docs/decisions.md", out)
-
-    def test_decision_summary_shows_three_lines_and_full_text_with_n(self):
-        self.write("docs/decisions.md", "# D\n\n## D-001 First\na\nb\nc\nd\ne\n\n## D-002 Second\nx\n")
-        _, out = self.run_ctx("d", "1..2", "D-1", "D-2")
-        self.assertIn("## D-001 First\n4\ta\n5\tb\n6\tc\n(", out)
-        self.assertIn("more lines: read docs/decisions.md:7-", out)
-        self.assertNotIn("\te\n", out)
-        _, out = self.run_ctx("d", "1..2", "D-1", "D-2", "-n", "20")
-        self.assertIn("\te\n", out)
-        _, out = self.run_ctx("d", "1", "2")
-        self.assertIn("\te\n", out)
 
     def test_grep_in_markdown_shows_the_nearest_heading(self):
         self.write("docs/spec.md", "# Spec\n\n## 4.6 Defer\ntext marker here\n\n### 4.6.1 Inner\nmarker deeper\n")

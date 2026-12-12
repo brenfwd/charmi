@@ -10,7 +10,7 @@ from trunk import ORIGIN_TRUNK
 
 INNER = "Inner loop (auto-capped in charmi.slice on Linux):"
 COORD = "Bootstrap & project tools:"
-NAV = "Small-output navigation for agents (.agents/skills/charmi-nav):"
+NAV = "Small-output navigation (for people and coding agents):"
 HELP_COLUMN = 25
 
 
@@ -43,13 +43,13 @@ COMMANDS = (
     Command("preflight", "preflight [args...]", "10s fail-fast check: scratch/*, lint, fmt --check, and $STAGE1 check", INNER,
             "coord",
             needs_slice=True),
-    Command("ratchet", "ratchet [--update [--force]]", "1s: counts that may only fall (decision cites, phase wording, long files/fns, CHARMI_* vars); `lint` and `preflight` run it", INNER,
+    Command("ratchet", "ratchet [--update [--force]]", "1s: counts that may only fall (phase wording, long files/fns, CHARMI_* vars); `lint` and `preflight` run it", INNER,
             "coord"),
     Command("style-lint", "style-lint [--update] [--fix-script [-k RULE]]", "1s: std/charmc naming and readability rules (fmt plugin tools/lint-plugin + tools/style_lint.py), temporary baseline only shrinks; `lint` and `preflight` run it", INNER,
             "coord"),
-    Command("lint", "lint [-q]", "Seconds: the fast lint tests behind cross-lane breaks (codes, check keys, corpus, flags); exit 1 on any", INNER,
+    Command("lint", "lint [-q]", "Seconds: the fast lint tests (diagnostic codes, check keys, corpus, flags); exit 1 on any", INNER,
             "coord"),
-    Command("regen", "regen [--no-commit]", "Regenerate VS Code spec snapshots and decision numbers (no charmc needed)", INNER,
+    Command("regen", "regen [--no-commit]", "Regenerate the VS Code spec snapshots and the vendored-recipe table (no charmc needed)", INNER,
             "coord",
             needs_slice=True),
     Command("run", "run [--] <cmd...>", "Run any command inside PATH + idempotent charmi.slice 8G scope", INNER, "coord",
@@ -57,11 +57,9 @@ COMMANDS = (
     Command("bootstrap", "bootstrap [--verify]",
             "Seed -> stage 0 -> stage 1 -> build/bin/charmc (HEAD, cached); --verify adds stages 2 and 3 and compares them", COORD,
             "bootstrap", needs_slice=True),
-    Command("seed-step", "seed-step [-m MSG]", "Refresh bootstrap/charmc.wasm.{gz,txt} + warm stage 1 on Phase A", COORD,
+    Command("seed-step", "seed-step [-m MSG]", "Refresh the bootstrap seed bootstrap/charmc.wasm.{gz,txt} and warm stage 1", COORD,
             "coord",
             needs_slice=True),
-    Command("decision", "decision <new|assign>", "Manage conflict-free notes in docs/decisions/unassigned/", COORD,
-            "coord"),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
             "coord"),
     Command("deps", "deps fetch [NAME] [--link DIR] | list | add NAME URL --license ID | bind NAME", "Fetch vendored dependencies (third_party/deps.toml): sha256-checked, cached by checksum", COORD,
@@ -88,15 +86,12 @@ COMMANDS = (
             "code",
             needs_slice=True),
     Command("uses", "uses NAME [paths...]", "Every use of NAME, each with the declaration it is in", NAV, "xcore.nav"),
-    Command("todo", "todo [CHECKLIST]",
-            "Open items of a checklist (11c, phase12a, a path); no argument: all with open items", NAV, "docs"),
-    Command("st", "st", "One screen of branch state: commits, dirty files, compiler, STATE.md", NAV, "run"),
+    Command("st", "st", "One screen of branch state: commits, dirty files, compiler", NAV, "run"),
     Command("try", "try [run|check|test] [FILE] [-- ARGS]", "Compile and run a small program (FILE or stdin), time-limited, output capped",
             NAV, "run"),
     Command("fmt-try", "fmt-try [--rewrite] [--rules FILE] PATHS...",
             "Run an ad-hoc fmt plugin (rules on stdin) over PATHS: findings and the rewrite diff; --rewrite writes",
             NAV, "run"),
-    Command("d", "d D-1479 [...] | -k PAT [--rev REF]", "Print decisions by number, or search decision titles; --rev: as of a branch", NAV, "docs"),
     Command("doc", "doc NAME [heading... | -k REGEX]", "One section of docs/NAME.md (spec, internals, std, ...); no heading lists them",
             NAV, "xcore.docs"),
     Command("grep", "grep [-i] [-F] [-w] [-l|-c] [-m N] [-k PAT] [--rev REF] [--at [N]] [--include GLOB] [--exclude GLOB] REGEX|-e RE [-e RE...] [paths...]",

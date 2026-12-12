@@ -1,7 +1,7 @@
 """The navigation commands that moved into the xcore core (outline, at, map, grep, find, uses, sym, changed, doc, q)
 print byte for byte what Charmi's own implementation printed.
 
-`data/xcli_nav/cases.json` holds the outputs of the pre-split `./x` (tools/xcli/nav.py, docs.py, run.py of master)
+`data/xcli_nav/cases.json` holds the outputs of the pre-split `./x` (tools/xcli/nav.py, docs.py, run.py of the previous implementation)
 for fixed invocations on the fixture repository in `data/xcli_nav/files`.  The test builds that repository in a
 temporary directory, runs this checkout's `./x` and compares.  To record again from another checkout:
 `uv run python tests/unit/test_xcli_nav_golden.py --record CHECKOUT` (its tools/xcli and x run the cases)."""

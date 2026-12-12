@@ -16,7 +16,7 @@ charmi_scope() {
     if [ "${1:-}" != nested ] && [ "$_charmi_mem" = 8G ] && grep -q '/charmi\.slice/' "${CHARMI_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null; then
         return 0
     fi
-    # CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT: work defaults to 100 (tools/xcli/scope.py LANE_WEIGHT); a job that must
+    # CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT: work defaults to 100 (tools/xcli/scope.py WORK_WEIGHT); a job that must
     # not be slowed by other builds asks for more (up to 10000).
     # OOMPolicy=continue: a process over the cap is killed alone (its test fails with 137); by default systemd then
     # stops the whole scope, and a CI run ended with exit 143 and no failing test (2026-11-15).

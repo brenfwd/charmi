@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""./x style-lint: the style rules of std and charmc/src (docs/style.md "Naming in the standard library",
-docs/proposals/w23-std-renames.md section 4), enforced, not only described.
+"""./x style-lint: the style rules of std and charmc/src (docs/style.md "Naming in the standard library"), enforced, not only described.
 
 Two kinds of rule, one report.  The rules one function's declaration decides are fmt plugin rules
 (tools/lint-plugin/rules.charmi, also run by `charmc fmt`, `charmc check` and the editor in charmc/ through
@@ -663,7 +662,7 @@ def allowed(f: Finding, allow: list[list[str]]) -> bool:
 
 BASELINE_HEADER = """\
 # The style-lint offenders of the day the lint was added (tools/style_lint.py): TEMPORARY.  A row only goes: the
-# lane that fixes an item deletes its row (`./x style-lint --update`); a new offender is never added.  When the
+# change that fixes an item deletes its row (`./x style-lint --update`); a new offender is never added.  When the
 # last row goes, delete this file: every rule is then a plain lint.  Columns: rule, file, item, and for too-long-fn
 # and cognitive-complexity the measure: a function may not grow past it, and a function that shrank lowers its row
 # (`./x style-lint --update`).
@@ -690,8 +689,8 @@ def find_compiler(root: str) -> tuple[str, bool]:
 
 
 def rules_changed(root: str) -> bool:
-    """Whether this lane changes the built-in rules or the fmt code (a compiler of another tree then judges
-    differently from the one the gate builds)."""
+    """Whether this tree changes the built-in rules or the fmt code (a compiler of another tree then judges
+    differently from the one this tree builds)."""
     import preflight
 
     return any(p.startswith("charmc/src/fmt/") for p in preflight.changed_files("", root))
@@ -707,7 +706,7 @@ def build_dev(root: str) -> str:
 
 def matching_compiler(root: str, cc: str, current: bool, why: str) -> str:
     """`cc` when it judges as this tree's would; else this tree's dev compiler, built now; "" when that fails.  The
-    measured rules never go unchecked: a compiler without them (NO_MEASURES), or one of another tree while the lane
+    measured rules never go unchecked: a compiler without them (NO_MEASURES), or one of another tree while this tree
     changes the rules, is replaced, not skipped."""
     if why != NO_MEASURES and (current or not rules_changed(root)):
         return cc
@@ -786,7 +785,7 @@ def describe(f: Finding) -> str:
 
 # -- automatic fixes: an `./x py` script (renames through the language server, so every caller follows) --------
 
-RENAMES = "tools/std-renames.tsv"  # the reviewed new names (lanes std-api-1..4)
+RENAMES = "tools/std-renames.tsv"  # the reviewed new names
 DEFAULT_NAMES = {  # rule -> (old name -> new name) where the style rules fix the new name
     "c1-new": lambda old: "init",
     "c1-new-prefix": lambda old: "init_" + old.removeprefix("try_new").removeprefix("new_").lstrip("_")
@@ -902,8 +901,8 @@ def run(root: str = ROOT, update: bool = False, init: bool = False, quiet: bool 
         print(f"style-lint: baseline written ({len(found)} rows)")
         return 0
     new, stale, lowered = compare(found, baseline, ran, lambda row: still_defines(root, row))
-    # A cached compiler from another tree may predate a rule change on trunk (e.g. an optimistic fmt lane landed
-    # without refreshing charmc-O2/latest); re-judge plugin discrepancies with this tree's dev compiler before failing.
+    # A cached compiler from another tree may predate a rule change on trunk (e.g. a fmt change landed
+    # without refreshing the cached compiler); re-judge plugin discrepancies with this tree's dev compiler before failing.
     if auto_cc and cc and not current and any(not RULES[x.rule].message for x in (*new, *stale, *lowered)):
         print("style-lint: cached compiler disagrees with baseline; re-checking with ./x dev", file=sys.stderr)
         rebuilt = build_dev(root)
