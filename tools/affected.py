@@ -68,7 +68,6 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("docs/spec/*",), ("corpus", "vscode", "performance"),
      "tests/unit/test_std_thread_sync.py, editors/vscode/test (spec examples, keywords), tests/unit/test_std_perf.py"),
     (("docs/internals/*",), ("performance",), "tests/unit/test_std_perf.py's corpus"),
-    (("docs/minecraft-protocol.md",), ("game_server", "static"), "tests/minecraft/test_data.py (static runs it too)"),
     (("docs/*", "CLAUDE.md", "AGENTS.md", "README.md", ".agents/*", ".claude/*", ".gitignore"), (),
      "documentation"),
     # The editor extension: only its own tests read it (no test outside editors/ names it).

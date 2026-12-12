@@ -22,6 +22,6 @@ page for 1.21.1: <https://minecraft.wiki/w/Java_Edition_protocol?oldid=2789623>
 1.21.1, PVN 767).
 
 `tests/minecraft/test_data.py` checks `examples/minecraft/src/mc/proto/ids.charmi`,
-`examples/minecraft/src/mc/version.charmi` and `docs/minecraft-protocol.md`
+`examples/minecraft/src/mc/version.charmi` and `examples/minecraft/PROTOCOL.md`
 against these files; `tests/minecraft/mcclient.py` reads its packet IDs from
 here, not from the Charmi code.

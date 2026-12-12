@@ -20,8 +20,7 @@ the wiki's "Protocol version numbers" table links for PVN 767), and the
 vendored extract of PrismarineJS minecraft-data (`tests/minecraft/data/`,
 commit `bd8b5c6048e5af9694374b83f25f5b4aade619cc`).
 `tests/minecraft/test_data.py` checks the tables below, `ids.charmi`,
-`version.charmi` and `registries.charmi` against the extract.  Decisions:
-docs/decisions.md D-401 .. D-410 (6.1a), D-411 .. D-418 (6.1b).
+`version.charmi` and `registries.charmi` against the extract.
 
 ## Wire types
 
@@ -144,7 +143,7 @@ the rest of the table.
 * Next state 3 (transfer) enters login and is answered "Transfers are not
   accepted"; another protocol number "Outdated client! Please use 1.21.1" /
   "Outdated server! I'm still on 1.21.1"; any other next state closes.
-* **Configuration** (6.1b): the server sends Feature Flags
+* **Configuration**: the server sends Feature Flags
   (`[minecraft:vanilla]`) and Known Packs (`minecraft:core` `1.21.1`); the
   client sends Client Information (its view distance, clamped into 2..32),
   the `minecraft:brand` plugin message and its Known Packs, which must list
@@ -210,7 +209,7 @@ the rest of the table.
   Teleport Entity past 8 blocks, and Set Head Rotation; leaving the view
   Remove Entities, leaving the server also Player Info Remove.
 
-## The world files (slice 6.1c)
+## The world files
 
 Not the protocol, but version-specific in the same way: `--world DIR` holds
 `DIR/region/r.<cx >> 5>.<cz >> 5>.mca`, vanilla's Anvil format.

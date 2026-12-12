@@ -1,6 +1,6 @@
 """Offline checks of examples/minecraft's version data against the vendored
 minecraft-data extract (tests/minecraft/data): every packet ID in
-mc/proto/ids.charmi and every row of docs/minecraft-protocol.md's packet
+mc/proto/ids.charmi and every row of examples/minecraft/PROTOCOL.md's packet
 table, the protocol version, block states, items, entity types and
 registries in mc/version.charmi and the generated mc/registries.charmi, and the rule
 that version numbers and names live in those files only.
@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SRC = os.path.join(ROOT, "examples", "minecraft", "src")
 IDS = os.path.join(SRC, "mc", "proto", "ids.charmi")
 VERSION = os.path.join(SRC, "mc", "version.charmi")
-DOC = os.path.join(ROOT, "docs", "minecraft-protocol.md")
+DOC = os.path.join(ROOT, "examples", "minecraft", "PROTOCOL.md")
 
 
 def load(name):
@@ -104,7 +104,7 @@ class IdsTest(unittest.TestCase):
         for line in ids.splitlines():
             m = re.match(r"pub const \w+: i64 = 0x[0-9A-F]+\s+// (configuration|play) (toServer|toClient) (\w+)", line)
             if m and m.group(3) not in SKIPPED:
-                self.assertIn(m.groups(), named, f"{m.groups()} has no row in docs/minecraft-protocol.md")
+                self.assertIn(m.groups(), named, f"{m.groups()} has no row in examples/minecraft/PROTOCOL.md")
         for state, direction, hexid, name, md_fields in rows:
             self.assertEqual(table(state, direction).get(name), int(hexid, 16), f"{state} {direction} {name}")
             self.assertRegex(ids, rf"= {hexid}\s+// {state} {direction} {name}\n", f"{name} not in ids.charmi")

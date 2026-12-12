@@ -94,7 +94,7 @@ class MapTests(unittest.TestCase):
         )
         self.assertEqual(self.stages("docs/spec/03-type-system.md"), ["corpus", "vscode", "performance"])
         self.assertEqual(self.stages("docs/bootstrap.md"), ["corpus"])
-        self.assertIn("game_server", self.stages("docs/minecraft-protocol.md"))
+        self.assertIn("game_server", self.stages("examples/minecraft/PROTOCOL.md"))
 
     def test_tooling(self) -> None:
         self.assertEqual(self.stages("editors/vscode/src/extension.ts"), ["vscode"])
