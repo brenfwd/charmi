@@ -88,10 +88,10 @@ check)
     # every tests/charmc/test_*.py module, discovered (a new module runs with no edit here), except the
     # ones in tests/charmc/ci_skip.txt (each with its reason; tests/unit/test_ci_discover.py enforces this).
     # test_buildcache's contract (spec 8.7) must be exercised, not skipped: a charmc that stores no entry fails.
-    # The modules run CHARMI_CHARMC_JOBS at a time (default: half of CHARMI_CI_JOBS or of the CPUs), each with one
+    # The modules run half of CHARMI_CI_JOBS (or of the CPUs) at a time, each with one
     # job token, the longest first; each module's log is printed whole, in that order, after all have finished.
     # (One after another they took 1,250 s of the stage's 1,488 s, measured 2026-12-12.)
-    jobs=${CHARMI_CHARMC_JOBS:-$(( ${CHARMI_CI_JOBS:-$(nproc 2>/dev/null || echo 4)} / 2 ))}
+    jobs=$(( ${CHARMI_CI_JOBS:-$(nproc 2>/dev/null || echo 4)} / 2 ))
     [ "$jobs" -ge 1 ] || jobs=1
     out=$(mktemp -d "${TMPDIR:-/tmp}/ci-charmc-XXXXXX")
     t0=$(date +%s)
