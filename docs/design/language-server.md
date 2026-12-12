@@ -1,8 +1,7 @@
 # Language server and editor integration
 
 Docs: `docs/lsp.md`, `editors/vscode/README.md`.  Code: `charmc/src/lsp/` (`server`, `analysis`, `features`,
-`refindex`, `index`, `actions`, `formatting`), `editors/vscode/src/`.  The spec mentions it in 8.1 (layout) and the
-roadmap (phases 5, 7, 11aa, 12g).
+`refindex`, `index`, `actions`, `formatting`), `editors/vscode/src/`.  The spec mentions it in 8.1 (layout).
 
 ## The rule
 
@@ -17,7 +16,7 @@ hover (types from sema's checked program, `///` docs, borrow escape summaries), 
 references (package-wide), document highlight, document symbols, completion (triggered by `.`; module paths after
 `import`, members after a type or module, method families), signature help, rename with prepare, semantic tokens
 (full), code lenses (Run test), formatting and range formatting (same engine as `charmc fmt`), and code actions
-(`quickfix`, `refactor.rewrite`: the structured fixes `charmc fix` applies, generators, idiom refactors).
+(`quickfix`, `refactor.rewrite`: the structured fixes `charmi code fix` applies, generators, idiom refactors).
 
 Analysis is **staged and cancellable**.  An analysis is a list of steps (project, parse, resolve, sema, symbol
 index, then the back stages).  The index is built right after sema.  A feature request on a stale document waits
@@ -50,19 +49,18 @@ vscode.dev / github.dev entry.
   end and checkers on the buffer makes the editor's diagnostics equal to `charmc check`'s by construction, and a
   new language feature or diagnostic reaches the editor without a second implementation.  Tests compare the two
   (`tests/lsp`); the lints are held to the same parity.
-- **In the compiler, in Charmi.**  The server was first a Python server beside the bootstrap compiler; it was ported
-  into charmc with the other tools (running `charmc check` as a subprocess was considered and deferred).  As a
-  result the compiler's own data (HIR, the symbol index, escape summaries) answers hover and references, and the
+- **In the compiler, in Charmi.**  Running `charmc check` as a subprocess is the alternative.  Inside the compiler
+  the compiler's own data (HIR, the symbol index, escape summaries) answers hover and references, and the
   server is built and shipped with every charmc.
 - **Front first.**  Whole-program analysis of a large package is seconds to tens of seconds; most requests (hover,
   completion, definition) only need the front.  Answering after the front and finishing the back in idle time
-  roughly halved the wait of a hover right after an edit on `examples/minecraft` (about 11-14 s to 6-9 s on
-  unoptimized builds, recorded, not asserted), while the diagnostics stay `charmc check`'s.
+  roughly halves the wait of a hover right after an edit in a large package, while the diagnostics stay `charmc
+  check`'s.
 - **Single thread.**  Cancellation and debounce need only "has input arrived?" between steps; a reader thread would
   add shared state to a server whose analysis state is already large.
 - **Bundled wasm fallback.**  The extension should work with no charmi installed and without a download or release
-  channel.  Measured against native -O2 on `charmc/src` and `examples/minecraft`, the wasm server is 1.2-1.45x
-  slower and uses about the same memory; it starts in about 40 ms.  Under wasm32 the server frees a document's old
+  channel.  Against a native -O2 server on large packages, the wasm server is somewhat
+  slower and uses about the same memory.  Under wasm32 the server frees a document's old
   analysis before building the new one, because the largest program otherwise exhausts the 4 GiB address space.
 - **Explicit setting wins.**  A broken `charmi.server.command` is reported, not replaced, so a typo is not hidden
   behind a slower server with different diagnostics.
@@ -71,13 +69,13 @@ vscode.dev / github.dev entry.
 
 - **A separate analyzer for the editor** (a lighter parser or a cached partial checker): two behaviours to keep
   equal, and each language feature would need two implementations.
-- **A reader thread**, as the Python server had: not needed once `poll` carries the debounce deadline.
+- **A reader thread**: not needed once `poll` carries the debounce deadline.
 - **`ContentModified` for a request whose document changes while it runs**: the request belongs to the old version,
   and VS Code cancels the requests it no longer wants.
 - **Stopping the front for any waiting message**: a request usually needs that front.
 - **Running the wasm module in the extension host** (a worker): a trap or a 4 GiB heap would take the extension
-  host down and fork the lifecycle code.  `@vscode/wasm-wasi` now: it needs another extension and a pre-1.0 API; it
-  is the route for vscode.dev, handled separately.  wasmtime: a second native binary per platform.
+  host down and fork the lifecycle code.  `@vscode/wasm-wasi`: it needs another extension and a pre-1.0 API.  wasmtime:
+  a second native binary per platform.
 - **A second `charmi.path` setting**: `charmi.server.command` already is that setting.
 - **Downloading the wasm module at activation**: needs a release channel and a version check.
 - **Falling back when an explicit command is missing**: hides the mistake.
@@ -85,18 +83,16 @@ vscode.dev / github.dev entry.
 ## Consequences
 
 - Latency is a whole-document re-analysis.  There is **no incremental sema**: the server keeps one analysis per open
-  document (plus kept reference indexes) and rebuilds it on change.  Large packages are the cost
-  (`charmc/src`, native -O2, debounce included: about 11 s from open to first diagnostics, 2.6 s after an
-  edit that adds an error, 11 s after reverting it).
+  document (plus kept reference indexes) and rebuilds it on change.  Large packages are the cost.
 - Cancellation granularity is a step: sema of a large program runs to its end before a cancel is seen.  Finer
   cancellation needs a hook inside the compiler.
 - Unsaved edits are visible to analysis as overlays; a file changed on disk with no notification is not seen until
   the next notification clears the caches.
 - The server never uses the network and never writes the lock; it reads the lock and the package cache read-only,
-  so locked and vendored dependencies are navigable.  It reads and writes no build cache entry (`obj`, `build`);
-  serving `check` results from the build cache is planned.  Its only caches are its own, in memory.
+  so locked and vendored dependencies are navigable.  It reads and writes no build cache entry (`obj`, `build`).  Its
+  only caches are its own, in memory.
 - Every user-facing language feature, diagnostic or std API must say what the server does with it (completion,
-  hover, fix), and the VS Code grammar and formatter move with the syntax (`charmi-language-feature`).
+  hover, fix), and the VS Code grammar and formatter move with the syntax.
 - The server's analysis code is part of charmc, so it stays in the language the wasm seed accepts.
 - Test hooks (`CHARMI_TEST_HOOKS=lsp-pause=...`, `CHARMI_LSP_SERVER`, the analysis trace line) keep tests event-ordered,
   not timed.

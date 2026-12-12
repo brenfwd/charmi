@@ -7,7 +7,9 @@ with the same status, writes the same files and prints the same output as the sa
 
 - **Namespaces.**  `ast` (parse of a file that parsed cleanly), `obj` (the object LLVM made from one IR text, with its
   frame sizes), `build` (a whole compile: diagnostics, the facts back end needs, the object's key, and the input
-  log), `check` (what the three CIR checkers did to each function), `gen` (generator outputs).  Name resolution, sema,
+  log), `check` (what the three CIR checkers did to each function), `gen` (generator outputs), and `fmt`, `std-ast` and
+  `pkg` (formatter results, the standard library's
+  parse, the package cache).  Name resolution, sema,
   comptime and lowering are not cached: their results depend on the whole program.
 - **Keys are inputs.**  A key holds the compiler's identity (the hash of the executable, which links its LLVM), the
   optimisation level, `-g`, the target triple, CPU and features, the option values, the standard library and package
@@ -26,10 +28,13 @@ with the same status, writes the same files and prints the same output as the sa
 - **Entries are immutable and whole.**  Written to a temporary file and renamed, with a header naming namespace,
   format and key and the payload's hash; a short, corrupt or misfiled entry is a miss.  A new key scheme is a new
   format word; old entries are ignored.
-- **Local store.**  Mode 0700, used only when owned by the user, size-capped (default 1 GiB) with oldest-first eviction
-  by one process at a time.  `--no-cache` and `CHARMI_NO_CACHE` switch it off; `--explain-cache` says why a compile
+- **Local store.**  Mode 0700, used only when owned by the user, size-capped (`CHARMI_CACHE_MAX`, default 10 GiB) with
+  oldest-first eviction
+  by one process at a time.  `--no-cache` and `CHARMI_NO_CACHE=1` switch it off, `--no-remote-cache` and
+  `CHARMI_NO_REMOTE_CACHE=1` skip the remote; `--explain-cache` says why a compile
   missed, naming the first changed input.
-- **Remote cache** (opt-in: `CHARMI_REMOTE_CACHE=URL` or `[cache] remote`).  `GET` reads, `PUT` writes, the body is the
+- **Remote cache** (opt-in: `CHARMI_REMOTE_CACHE=URL` or `[cache] remote`).  `GET` reads, `PUT` writes (only with
+  `CHARMI_REMOTE_CACHE_WRITE=1` or `--remote-cache-write`), the body is the
   local entry byte for byte, 404 is a miss.  `https`, or `http` to this machine only, or a `file:///` directory.  A
   remote entry is used only when its header names the asked key and its payload hash matches.  Writes come from
   trusted CI; secrets are never in `charmi.toml` and never in a key.  `charmi cache verify` rebuilds sampled remote
@@ -42,7 +47,7 @@ with the same status, writes the same files and prints the same output as the sa
 **Correctness is the only invariant.**  A cache that is sometimes stale is a cache users learn to distrust and bypass,
 and the first stale hit on a release build costs more than every cache hit saves.  So every design choice that
 trades exactness for speed was refused, and each namespace had to be able to prove its key covers its reads.  A
-reviewer's hunt for stale hits (search roots, symlinks, embedded files, manifests, dependencies, linked-library
+hunt for stale hits (search roots, symlinks, embedded files, manifests, dependencies, linked-library
 symbols, C header facts, `--cpu native`) found gaps, each fixed with a test.
 
 **An input log, not a manifest of files.**  Cargo fingerprints the inputs rustc reports in its dep-info; Zig's
