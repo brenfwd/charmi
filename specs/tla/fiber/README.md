@@ -14,7 +14,7 @@
 
 Checked: deadlock (a thread asleep beside a value), `NoDuplicate`.
 
-Bug found (2026-12-05, lane tla-fix-fiber-select-wake): with `PassWake = FALSE` it deadlocks in 7 steps: the select
+The bug this spec found: with `PassWake = FALSE` it deadlocks in 7 steps: the select
 and then a thread wait on the channel; the descriptor turns readable and a poll queues the fiber; a send claims the
 fiber's waiter (the head) and the value stays queued; the fiber returns Readable and the thread sleeps beside the
 value (forever with `recv()`, until its deadline with `recv_timeout`).  Regression:

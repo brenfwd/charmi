@@ -51,7 +51,7 @@ Checked: deadlock (a `closed()` arm waiting on an ended channel, or any waiter n
 `OkNotBack`, `RendezvousOk`, `Bounded`, `Conservation`, `EnderSawEnd`, `ListedOnce`.  A `closed()` arm still waiting
 on a channel that has not ended (a value left, nobody to receive it) is a normal end of a run (`AllDone`).
 
-Bug found (2026-12-05, lane tla-fix-rendezvous-ender): with `FixEnders = FALSE` the `end_timeout` model deadlocks in
+The bug this spec found: with `FixEnders = FALSE` the `end_timeout` model deadlocks in
 7 steps: a rendezvous `send_timeout` puts its value; `seal()` sees a value queued and wakes no ender; the deadline
 passes and `await_taken` takes the value back, leaving the channel sealed and empty with the `closed()` arm asleep.
 Regression: `sealed_then_sender_timed_out` in tests/run/select_runtime.charmi.

@@ -15,9 +15,9 @@ requests, replays them, and replays the OIDC callback.
 |---|---|---|
 | `MCSessionCookie_login.cfg` | `OneSessionPerCode`, `NoActionAfterExpiry` | hold (46,880 states) |
 | `MCSessionCookie_revoke.cfg` | `NoActionAfterRevoke` | holds (46,880 states): `ServerRevoke = TRUE` |
-| `SessionCookie.stateless-bug.cfg` | `NoActionAfterRevoke` | fails by design: the cookie before lane sec-web |
+| `SessionCookie.stateless-bug.cfg` | `NoActionAfterRevoke` | fails by design: a cookie with no server-side revocation |
 
-Fixed by lane sec-web (D-3555): `SessionCookie.logout` revokes the session's id in a `RevocationStore`
+The fix: `SessionCookie.logout` revokes the session's id in a `RevocationStore`
 (in memory by default, `use_store` for a shared one) and `verify_token` refuses it; `logout_everywhere` bumps the
 user's generation.  `OneSessionPerCode` relies on the IdP's single-use codes: the flow cookie itself is replayable
 within its TTL.

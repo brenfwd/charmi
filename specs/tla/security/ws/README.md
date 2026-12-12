@@ -17,6 +17,6 @@ session cookie once and reads messages until close.
 | `WsAuth.expiry.cfg` | holds (76 states) with `Watch = TRUE` |
 | `WsAuth.unwatched.cfg` | fails by design: a socket checked only at the upgrade |
 
-Fixed by lane sec-web (D-3555): the handler calls `sock.watch(sessions.watch(&s, env.clock()))`;
+The fix: the handler calls `sock.watch(sessions.watch(&s, env.clock()))`;
 `take_message` checks the watch before every message and the read wakes for it (1008 on revocation or expiry;
 `SocketOptions.max_age`).  A revocation in another process reaches the socket at its expiry or `max_age`.

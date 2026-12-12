@@ -15,5 +15,5 @@
 | `MCRpcPeer_revoke.cfg` | `NoActionAfterRevoke` | holds (834 states) with `PeerCheck = TRUE` |
 | `RpcPeer.unchecked.cfg` | `NoActionAfterRevoke` | fails by design: roles fixed at accept |
 
-Fixed by lane sec-web (D-3555): `ServerOptions.peer_check` is asked before every call (`may_call` in
+The fix: `ServerOptions.peer_check` is asked before every call (`may_call` in
 `serve_conn`) and `max_conn_age` bounds a connection; either closes it with `Error.Unauthenticated`.
