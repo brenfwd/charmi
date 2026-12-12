@@ -1,0 +1,285 @@
+// base.hash: stable hashing for fingerprints and cache keys.
+//
+// A fingerprint says "these values are the same as last time".  It must depend on the values alone:
+// not on a pool id, an address, or the order in which a map happens to yield its entries.  So a symbol
+// is fed by its text, and an unordered collection through `update_unordered`.
+//
+// The hash is the BLAKE2b that std vendors; this module only frames what it feeds: an integer as its
+// little-endian bytes, a byte string as its length (a `u64`) and its bytes.  Fixed widths and length
+// prefixes make two different sequences of feeds differ in the bytes hashed.  The framing is part of
+// every cache key: a test pins it.
+
+import base.stop.Stop
+import base.sym.Sym
+import base.symbols.Symbols
+import std.crypto
+import std.hash as std_hash
+import std.testing
+
+const FINGERPRINT_BYTES: usize = 16
+const KEY_BYTES: usize = 32
+const WORD_BYTES: usize = 8
+
+/// 128 bits that stand for a set of values: equal values give equal fingerprints in every run, on
+/// every machine.  16 bytes.  For results that stay inside one build cache.
+pub const Fingerprint = struct {
+    hi: u64,
+    lo: u64,
+
+    /// The fingerprint whose 16 bytes are `bytes`, as `to_bytes` gives them.
+    pub fn from_bytes(bytes: &[FINGERPRINT_BYTES]u8) Fingerprint {
+        Fingerprint { hi: word_at(bytes, 0), lo: word_at(bytes, WORD_BYTES) }
+    }
+
+    /// The 16 bytes, for a file or another hasher.
+    pub fn to_bytes(self: &Fingerprint) [FINGERPRINT_BYTES]u8 {
+        var bytes = [0u8] ** FINGERPRINT_BYTES
+        put_word(&mut bytes, 0, self.hi)
+        put_word(&mut bytes, WORD_BYTES, self.lo)
+        bytes
+    }
+
+    /// The 32 lower-case hexadecimal digits of `to_bytes`.
+    pub fn to_hex(self: &Fingerprint) [FINGERPRINT_BYTES * 2]u8 {
+        std_hash.to_hex(FINGERPRINT_BYTES, &self.to_bytes())
+    }
+
+    /// A hash for `Map` and `Set`: the bits are already uniform.
+    pub fn hash(self: &Fingerprint) u64 { self.lo }
+
+    pub fn eql(self: &Fingerprint, other: &Fingerprint) bool { self.hi == other.hi and self.lo == other.lo }
+
+    /// A total order with no meaning beyond being the same in every run: what `update_unordered`
+    /// sorts by.
+    pub fn precedes(self: &Fingerprint, other: &Fingerprint) bool {
+        self.hi < other.hi or (self.hi == other.hi and self.lo < other.lo)
+    }
+}
+
+/// 256 bits that name a cache entry which may leave the machine: wide enough that nobody can
+/// make two inputs with one key.  32 bytes.
+pub const ContentKey = struct {
+    bytes: [KEY_BYTES]u8,
+
+    /// The key whose bytes are `bytes`, read back from a cache.
+    pub fn from_bytes(bytes: &[KEY_BYTES]u8) ContentKey { ContentKey { bytes: *bytes } }
+
+    pub fn as_bytes(self: &ContentKey) &[KEY_BYTES]u8 { &self.bytes }
+
+    /// The 64 lower-case hexadecimal digits of the key: a file name.
+    pub fn to_hex(self: &ContentKey) [KEY_BYTES * 2]u8 { std_hash.to_hex(KEY_BYTES, &self.bytes) }
+
+    /// A hash for `Map` and `Set`: the bits are already uniform.
+    pub fn hash(self: &ContentKey) u64 { word_at(&self.bytes, 0) }
+
+    pub fn eql(self: &ContentKey, other: &ContentKey) bool { self.bytes == other.bytes }
+}
+
+/// Feeds values to BLAKE2b and gives their `Fingerprint` or `ContentKey`.
+///
+/// The result depends on the values and the order of the calls, and on nothing else.  Feed a symbol
+/// with `update_sym`, never by its number; feed what a `Map` or `Set` holds with `update_unordered`.
+/// A free value: copy it to keep a prefix.
+pub const Hasher = struct {
+    state: crypto.Blake2b(KEY_BYTES),
+
+    pub fn init() Hasher { Hasher { state: crypto.Blake2b(KEY_BYTES).init() } }
+
+    pub fn update_u8(self: &mut Hasher, x: u8) void { self.state.update(&[x]) }
+
+    pub fn update_bool(self: &mut Hasher, x: bool) void { self.update_u8(if x { 1 } else { 0 }) }
+
+    /// `x` as 4 little-endian bytes.
+    pub fn update_u32(self: &mut Hasher, x: u32) void {
+        let bytes = little_endian(x as u64)
+        self.state.update(bytes.slice(0, 4) ?? &bytes)
+    }
+
+    /// `x` as 8 little-endian bytes.
+    pub fn update_u64(self: &mut Hasher, x: u64) void { self.state.update(&little_endian(x)) }
+
+    /// A byte string: its length, then its bytes, so that `"ab", "c"` and `"a", "bc"` differ.
+    pub fn update_bytes(self: &mut Hasher, bytes: []u8) void {
+        self.update_u64(bytes.len as u64)
+        self.state.update(bytes)
+    }
+
+    /// A symbol, by its text: the same name gives the same result whatever its number in `symbols`.
+    pub fn update_sym(self: &mut Hasher, symbols: &Symbols, sym: Sym) void {
+        self.update_bytes(symbols.text(sym))
+    }
+
+    /// The fingerprint of a part hashed on its own.
+    pub fn update_fingerprint(self: &mut Hasher, part: Fingerprint) void { self.state.update(&part.to_bytes()) }
+
+    /// The key of a part hashed on its own.
+    pub fn update_key(self: &mut Hasher, part: &ContentKey) void { self.state.update(&part.bytes) }
+
+    /// The parts of an unordered collection (the entries of a `Map`, the members of a `Set`), each
+    /// hashed on its own into a fingerprint: their number, then the fingerprints in sorted order.
+    /// Sorts `parts` in place, so the order they were collected in does not matter.
+    pub fn update_unordered(self: &mut Hasher, parts: &mut List(Fingerprint)) void {
+        parts.sort_unstable_with(fn (a, b) { a.precedes(b) })
+        self.update_u64(parts.len() as u64)
+        for part in parts { self.update_fingerprint(part) }
+    }
+
+    /// The fingerprint of everything fed: the first 128 bits of the BLAKE2b-256 digest.
+    pub fn finish(self: Hasher) Fingerprint {
+        let digest = self.state.finish()
+        let bytes = digest.as_bytes()
+        Fingerprint { hi: word_at(bytes, 0), lo: word_at(bytes, WORD_BYTES) }
+    }
+
+    /// The content key of everything fed: the whole BLAKE2b-256 digest.
+    pub fn finish_key(self: Hasher) ContentKey {
+        let digest = self.state.finish()
+        ContentKey { bytes: *digest.as_bytes() }
+    }
+}
+
+// The 8 bytes of `bytes` from `start` on as a big-endian word; 0 for bytes past the end.
+fn word_at(bytes: []u8, start: usize) u64 {
+    var word: u64 = 0
+    for i in 0usize..WORD_BYTES { word = (word << 8) | (*(bytes.get(start + i) ?? &0) as u64) }
+    word
+}
+
+// Writes `word` big-endian into the 8 bytes of `bytes` from `start` on.
+fn put_word(bytes: []mut u8, start: usize, word: u64) void {
+    var rest = word
+    for i in 0usize..WORD_BYTES {
+        if bytes.get_mut(start + WORD_BYTES - 1 - i) is Some(slot) { *slot = (rest & 0xFF).truncate(u8) }
+        rest = rest >> 8
+    }
+}
+
+fn little_endian(x: u64) [WORD_BYTES]u8 {
+    var bytes = [0u8] ** WORD_BYTES
+    var rest = x
+    for i in 0usize..WORD_BYTES {
+        bytes[i] = (rest & 0xFF).truncate(u8)
+        rest = rest >> 8
+    }
+    bytes
+}
+
+test "a fingerprint is 16 bytes and a content key 32" {
+    expect Fingerprint.size == 16
+    expect ContentKey.size == 32
+}
+
+fn sample() Hasher {
+    var hasher = Hasher.init()
+    hasher.update_u8(7)
+    hasher.update_bool(true)
+    hasher.update_u32(0x01020304)
+    hasher.update_u64(0x0102030405060708)
+    hasher.update_bytes("abc")
+    hasher
+}
+
+test "the framing is pinned: these digits are part of every cache key" {
+    let fingerprint = sample().finish()
+    testing.expect_eq([]u8, "f7c33ea2e9ac6a9425f208779c44fb86", &fingerprint.to_hex())?
+    let key = sample().finish_key()
+    testing.expect_eq([]u8, "f7c33ea2e9ac6a9425f208779c44fb861ba062dfa13236e11caa576c85fac954", &key.to_hex())?
+}
+
+test "the hasher only frames: BLAKE2b-256 of the framed bytes is the key, and its first half the fingerprint" {
+    // u8 7, bool 1, u32 and u64 little-endian, the length 3 as a u64, then "abc".
+    let framed = x"07 01 04030201 0807060504030201 0300000000000000 616263"
+    let digest = crypto.blake2b256(framed)
+    let key = sample().finish_key()
+    expect key.as_bytes() == digest.as_bytes()
+    let fingerprint = sample().finish()
+    expect fingerprint.to_bytes() == (digest.as_bytes().slice(0, FINGERPRINT_BYTES) ?? "")
+}
+
+test "bytes and hex round-trip" {
+    let fingerprint = sample().finish()
+    expect Fingerprint.from_bytes(&fingerprint.to_bytes()).eql(&fingerprint)
+    let key = sample().finish_key()
+    expect ContentKey.from_bytes(key.as_bytes()).eql(&key)
+    expect fingerprint.to_hex().len == 32
+    expect key.to_hex().len == 64
+}
+
+test "different values, widths, splits and orders give different fingerprints" {
+    var split_one = Hasher.init()
+    split_one.update_bytes("ab")
+    split_one.update_bytes("c")
+    var split_two = Hasher.init()
+    split_two.update_bytes("a")
+    split_two.update_bytes("bc")
+    expect not split_one.finish().eql(&split_two.finish())
+    var narrow = Hasher.init()
+    narrow.update_u32(5)
+    var wide = Hasher.init()
+    wide.update_u64(5)
+    expect not narrow.finish().eql(&wide.finish())
+    var forward = Hasher.init()
+    forward.update_u32(1)
+    forward.update_u32(2)
+    var backward = Hasher.init()
+    backward.update_u32(2)
+    backward.update_u32(1)
+    expect not forward.finish().eql(&backward.finish())
+    expect Hasher.init().finish().eql(&Hasher.init().finish())
+}
+
+test "a symbol is hashed by its text, not by its number" {
+    defer let one = Symbols.init()?
+    defer let two = Symbols.init()?
+    _ = one.intern("first")?
+    let here = one.intern("name")?
+    let there = two.intern("name")?
+    _ = two.intern("first")?
+    expect here != there
+    var a = Hasher.init()
+    a.update_sym(&one, here)
+    var b = Hasher.init()
+    b.update_sym(&two, there)
+    expect a.finish().eql(&b.finish())
+    var plain = Hasher.init()
+    plain.update_bytes("name")
+    expect a.finish().eql(&plain.finish())
+}
+
+// The fingerprint of a map's entries, whatever order the map yields them in.
+fn map_fingerprint(alloc: Allocator, map: &Map(u32, u64)) Stop!Fingerprint {
+    defer var parts = List(Fingerprint).init(alloc)
+    for (key, value) in map.iter() {
+        var entry = Hasher.init()
+        entry.update_u32(*key)
+        entry.update_u64(*value)
+        parts.push(entry.finish())?
+    }
+    var all = Hasher.init()
+    all.update_unordered(&mut parts)
+    Ok(all.finish())
+}
+
+// The keys in the order the map yields them, hashed in that order: what must not be done.
+fn order_fingerprint(map: &Map(u32, u64)) Fingerprint {
+    var hasher = Hasher.init()
+    for (key, _) in map.iter() { hasher.update_u32(*key) }
+    hasher.finish()
+}
+
+test "the same entries inserted into a Map in two orders give the same fingerprint" (alloc: Allocator) {
+    defer var ascending = Map(u32, u64).init(alloc)
+    defer var descending = Map(u32, u64).init(alloc)
+    for n in 0u32..500 { _ = ascending.insert(n, (n as u64) * 3)? }
+    // The second map also grows past these entries and shrinks back, so that it lays them out differently.
+    for n in 0u32..5000 { _ = descending.insert(4999 - n, ((4999 - n) as u64) * 3)? }
+    for n in 500u32..5000 {
+        let key: u32 = n
+        _ = descending.remove(&key)
+    }
+    expect ascending.len() == descending.len()
+    expect not order_fingerprint(&ascending).eql(&order_fingerprint(&descending))
+    expect map_fingerprint(alloc, &ascending)?.eql(&map_fingerprint(alloc, &descending)?)
+    _ = descending.insert(7, 0)?
+    expect not map_fingerprint(alloc, &ascending)?.eql(&map_fingerprint(alloc, &descending)?)
+}
