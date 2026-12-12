@@ -59,6 +59,9 @@ ANY_INTERNAL = re.compile("|".join("(?:" + p.pattern + ")" for _, p in INTERNAL)
 ALLOWED = {
     ("docs/bootstrap.md", "bootstrap/charmc.wasm.gz"),  # where a locally built seed is written (gitignored)
     (".agents/skills/charmi-seed/SKILL.md", "bootstrap/charmc.wasm.gz"),
+    # One comment in a workflow file; changing a workflow needs a token with the `workflow` scope.  Remove this
+    # line together with the words "(decision embed-vendored, ...)" in that file.
+    (".github/workflows/release.yml", "decision embed-vendored"),
     ("docs/by-example/44-packages.md", "pkg/z"),  # a directory of someone else's repository, in a `--subdir` example
 }
 
