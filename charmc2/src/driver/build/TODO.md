@@ -35,6 +35,11 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
   program using each vendored library build as static-pie executables that start at `charmi_entry` and run
   (needs the lowering of 10.1's `start.*` and `rt.*` intrinsics), and `backend.link.stack.frame_sizes` feeds
   the stack-bound check.
+- **The start-up module** (spec 10.3.1 rule 11): the compiler's `runtime/start.charmi` is added to every program
+  it links, at the path `sema.builtin.intrinsics.START_UP_MODULE` (`charmi.start`), in the package
+  `project.refs.START_UP_PACKAGE`, which only the compiler supplies: no dependency may take the name, and a
+  module of the package's own roots below `charmi` is refused, so no other module can claim the path.  Its
+  root is looked up before the package's own roots.
 
 ## Invariants
 

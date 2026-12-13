@@ -23,7 +23,7 @@ SOURCES = os.path.join(PACKAGE, "src")
 OUT_DIR = os.path.join(ROOT, "build", "next")
 BINARY = os.path.join(OUT_DIR, "charmc")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
-CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py")
+CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py")
 USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint | fmt [--write]"
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
@@ -127,7 +127,8 @@ def cmd_fmt(argv: list[str]) -> int:
 
 
 def cmd_lint(argv: list[str]) -> int:
-    """The tests that need no compiler: layering, clean room, and `unsafe` only in the foundations."""
+    """The tests that need no compiler: layering, clean room, `unsafe` only in the foundations, file sizes, and no
+    silent fallback on a lookup that cannot miss."""
     failed = [name for name in CHECKS if run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) != 0]
     print("x next lint: " + ("FAILED: " + ", ".join(failed) if failed else "ok"))
     return 1 if failed else 0

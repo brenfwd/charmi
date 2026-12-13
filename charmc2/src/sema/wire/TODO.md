@@ -34,7 +34,7 @@ The one place that may import both the checker and lowering.  The directories be
 
 ## Acceptance
 
-- Unit tests over `sema.queries.kit.Session`: `body` lowers the parked tree once and checks again when the tree is
+- Unit tests over `sema.queries.kit_test.Session`: `body` lowers the parked tree once and checks again when the tree is
   gone, with the same CIR and no second diagnostic; a failed check gives no function; a region evaluates to its
   frozen value and a failing one reports C0004 once.
 - The cross-check that `lower/` cannot make in its own directory (layers): this directory's tests run the real
