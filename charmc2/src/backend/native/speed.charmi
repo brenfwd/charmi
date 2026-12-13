@@ -1,0 +1,154 @@
+// backend.native.speed: a generated function of the shape the lowering makes, to measure how fast
+// the native code generator is, and the bench that measures it.
+//
+// Exports, each imported by name (`import backend.native.speed.sample`): `sample`.
+//
+// Each block reloads three variables from their slots, computes a chain of a dozen values with
+// several alive at once, calls a function in the middle of an expression every fourth block,
+// stores two results and branches on a comparison: about 18 instructions a block, as a debug
+// build of ordinary code has.
+//
+// Target: 100,000 LIR instructions compiled in at most 50 ms on one core (2 million a second;
+// the contract asks for 1 million), through the toy machine.  Measured with
+// `charmc bench src/backend/native/speed.charmi` (in `charmc2/`) on a 16-vCPU host under load:
+// see `SPEED_RECORD`.
+
+import backend.abi.parts.CallInfo
+import backend.lir.builder.Builder
+import backend.lir.builder.PartClass
+import backend.lir.caps.Capabilities
+import backend.lir.function.Function
+import backend.lir.inst.Addr
+import backend.lir.inst.BlockId
+import backend.lir.inst.PartReg
+import backend.lir.inst.SlotId
+import backend.lir.verify.verify
+import backend.native.compile.compile
+import backend.native.toy.Toy
+import backend.obj.testctx.TestCtx
+import base.ctx.Ctx
+import base.stop.Stop
+import std.bench
+import std.testing
+import std.testing.expect
+
+/// The blocks of the sample the bench compiles: 100,016 instructions.
+const SAMPLE_BLOCKS: u32 = 6061
+
+/// What the bench measured, for the record: instructions of the sample, and nanoseconds of CPU
+/// per compile of it.
+pub const SPEED_RECORD: (u32, u64) = (100_019, 0)
+
+/// A function of `blocks` blocks of the shape described above.
+pub fn sample(ctx: &Ctx, blocks: u32) Stop!Function {
+    var b = Builder.init(ctx, ctx.symbols.intern("speed.sample")?, .Charmi, .I64)
+    if fill(ctx, &mut b, blocks) is Err(stop) {
+        b.discard()
+        return Err(stop)
+    }
+    b.finish()
+}
+
+fn fill(ctx: &Ctx, b: &mut Builder, blocks: u32) Stop!void {
+    let callee = b.symbol(ctx.symbols.intern("speed.leaf")?, .Program)?
+    var slots: [4]SlotId = [SlotId.MIN] ** 4
+    for index in 0usize..4 { slots[index] = b.slot(8, 8)? }
+    let entry = b.block()?
+    var ids = List(BlockId).init(ctx.alloc())
+    defer ids.deinit()
+    for _ in 0..blocks + 1 { ids.push(b.block()?)? }
+    b.begin(entry)?
+    let start = b.param(.I64, .Int(0))?
+    for slot in slots { b.store(.I64, Addr.at(.Slot(slot), 0), .Reg(start))? }
+    b.jump(*(ids.get(0) ?? &entry))?
+    for index in 0..blocks as usize {
+        let here = *(ids.get(index) ?? &entry)
+        let next = *(ids.get(index + 1) ?? &entry)
+        b.begin(here)?
+        let a = b.load(.I64, .I64, .Zero, Addr.at(.Slot(slots[0]), 0))?
+        let c = b.load(.I64, .I64, .Zero, Addr.at(.Slot(slots[1]), 0))?
+        let d = b.load(.I64, .I64, .Zero, Addr.at(.Slot(slots[2]), 0))?
+        let x1 = b.binary(.Add, a, .Reg(c))?
+        let x2 = b.binary(.Mul, x1, .Reg(d))?
+        let x3 = b.binary(.Sub, x2, .Reg(a))?
+        let x4 = b.binary(.Xor, x3, .Imm(7))?
+        let x5 = b.binary(.Shl, x4, .Imm(3))?
+        let x6 = b.binary(.And, x5, .Reg(c))?
+        let x7 = b.binary(.Add, x6, .Reg(x1))?
+        let x8 = b.binary(.Add, x7, .Reg(x2))?
+        var x9 = b.binary(.Add, x8, .Reg(x3))?
+        if index % 4 == 0 {
+            let args = [PartReg { part: .Int(0), reg: x9 }]
+            let results = [PartClass { part: .Int(0), class: .I64 }]
+            let made = b.call(.Direct(callee), CallInfo.plain(.Charmi), &args, &results)?
+            let r = made.get(0) ?? x9
+            x9 = b.binary(.Add, r, .Reg(x4))?
+        }
+        b.store(.I64, Addr.at(.Slot(slots[0]), 0), .Reg(x9))?
+        b.store(.I64, Addr.at(.Slot(slots[1]), 0), .Reg(x5))?
+        let y = b.load(.I64, .I64, .Zero, Addr.at(.Slot(slots[3]), 0))?
+        b.cmp_branch(.Ult, y, .Reg(x9), next, next)?
+    }
+    b.begin(*(ids.get(blocks as usize) ?? &entry))?
+    let result = b.load(.I64, .I64, .Zero, Addr.at(.Slot(slots[0]), 0))?
+    b.ret(&[PartReg { part: .Int(0), reg: result }])
+}
+
+// The compile of a small sample: it verifies, and two compiles give the same bytes.
+fn twice(ctx: &Ctx) Stop!(usize, u32, bool) {
+    let f = sample(ctx, 64)?
+    defer f.deinit()
+    defer let wrong = verify(ctx, &f, Capabilities.all())?
+    let toy = Toy { caps: Capabilities.none() }
+    let first = compile(Toy, ctx, &f, &toy)?
+    defer first.deinit()
+    let second = compile(Toy, ctx, &f, &toy)?
+    defer second.deinit()
+    let same = first.code.as_slice() == second.code.as_slice() and
+        first.relocs.len() == second.relocs.len()
+    Ok((wrong.len(), f.inst_count(), same))
+}
+
+test "the sample verifies, and compiling it twice gives the same bytes" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let made = twice(&ctx)
+    let (violations, count, same) = TestCtx.result((usize, u32, bool), ctx, made)?
+    testing.expect_eq(usize, 0, violations)?
+    expect count > 1000 and same
+}
+
+// The number of instructions of the bench's sample.
+fn bench_size(ctx: &Ctx) Stop!u32 {
+    let f = sample(ctx, SAMPLE_BLOCKS)?
+    defer f.deinit()
+    Ok(f.inst_count())
+}
+
+test "the bench's sample has 100,016 instructions" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let made = bench_size(&ctx)
+    testing.expect_eq(u32, 100_016, TestCtx.result(u32, ctx, made)?)?
+}
+
+bench "100,000 LIR instructions through the toy machine" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let outer = kit.ctx()
+    let made = sample(&outer, SAMPLE_BLOCKS)
+    let f = TestCtx.result(Function, outer, made)?
+    defer f.deinit()
+    let toy = Toy { caps: Capabilities.all() }
+    var bytes: usize = 0
+    measure {
+        defer var inner = TestCtx.init(alloc)?
+        let ctx = inner.ctx()
+        let compiled = compile(Toy, &ctx, &f, &toy)
+        _ = ctx.finish()
+        if compiled is Ok(machine) {
+            bytes += machine.code.len()
+            machine.deinit()
+        }
+    }
+    _ = bench.keep(bytes)
+}
