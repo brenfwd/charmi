@@ -148,6 +148,7 @@ A directory may import from directories in lower layers and from `std`.  `M` is 
 | 0 | `base/` | typed ids, flat arrays, bit sets, stable hashing, interned symbols, small utilities std lacks | 0 |
 | 1 | `source/` | files, bytes, line tables, positions and spans, the overlay for unsaved editor text | 0 |
 | 1 | `diag/` | diagnostics as values, the code table, per-job buffers, ordering, renderers (human, short, JSON) | 0 |
+| 1 | `jobs/` | the worker pool: running slots, job classes, scopes, futures, cancellation | 1 |
 | 1 | `targets/` | target triples, CPU features, data layout facts, object format and C ABI selection | 0 |
 | 2 | `syntax/` | tokens, lexer, tree, parser, tree text form, token-level queries | 0 |
 | 2 | `project/` | `charmi.toml`, packages, source roots, features and options, the lock file (data only) | 1 |
@@ -158,7 +159,7 @@ A directory may import from directories in lower layers and from `std`.  `M` is 
 | 5 | `interp/` | the CIR interpreter for compile-time evaluation | 3 |
 | 6 | `analysis/` | flow analysis, linearity, borrows, ranges and proofs, call graph, summaries | 2 |
 | 7 | `backend/` | ABI, LIR, the native targets, LLVM, objects, debug info, linking (subdirectories below) | 1-5 |
-| 8 | `driver/` | jobs, the compile session, the incremental cache, build plans, packages, test running | 1-6 |
+| 8 | `driver/` | the compile session, the incremental cache, build plans, packages, test running | 1-6 |
 | 9 | `api/` | the query interface for tools | 6 |
 | 10 | `fmt/`, `lint/`, `code/`, `lsp/`, `doc/`, `bindgen/`, `audit/`, `dist/`, `dev/` | the tools | 0-7 |
 | 11 | `cli/` | the command table, argument parsing, `main` | 1 |
@@ -175,7 +176,7 @@ its builder from CIR, verifier, text form), `native/` (liveness, register alloca
 `x86_64/`, `arm64/` (legalization and encoding), `obj/` (ELF and Mach-O writers), `dwarf/` (line tables, frame
 information, variables), `llvm/` (bitcode writer, CIR to LLVM IR, running LLVM), `link/` (lld, the start-up entry).
 
-`driver/` subdirectories: `jobs/` (the pool, cancellation), `session/` (wiring the stages), `cache/` (the store,
+`driver/` subdirectories: `session/` (wiring the stages), `cache/` (the store,
 fingerprints, the remote cache), `build/` (profiles, targets, steps, C dependencies), `pkg/` (fetching, version
 selection, lock), `test/` (test, bench and fuzz running, doc tests).
 
@@ -225,7 +226,7 @@ What makes these reachable is designed in, not added later:
 - **The corpus runs in one session per worker.**  `charmc corpus` (`driver/test`) reads the expectation headers
   itself and checks every case in a long-lived session, so the standard library is parsed, checked and compiled
   once, not once per case.  A case's result is cached by the fingerprint of what it reached.
-- **One job budget.**  Everything the CI runs asks the same pool for its slots (`driver/jobs`), with a separate
+- **One job budget.**  Everything the CI runs asks the same pool for its slots (`jobs`), with a separate
   limit for memory-heavy work; no stage brings its own pool.
 - **No stage waits for another that it does not need.**  The CI's stages are jobs with declared inputs; a change
   that cannot affect a stage (decided from fingerprints, not from file paths) skips it.

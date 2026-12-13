@@ -1,6 +1,6 @@
-# driver/jobs/: the worker pool
+# jobs/: the worker pool
 
-Layer 8.  Depends on: `base`.  Milestone 1.
+Layer 1.  Depends on: `base`.  Milestone 1.
 
 ## Surface
 
