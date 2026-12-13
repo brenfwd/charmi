@@ -207,9 +207,30 @@ unsafe fn ending_of(r: usize) (?StopReason, ?Stop) {
 
 /// The session's worker pool: the one budget of running jobs.  `init`, any number of `run`s,
 /// `deinit`.  The allocator must be safe to use from several threads.
+// Why a run stopped, kept between runs as numbers: a reason read through a job's address would
+// otherwise borrow, for the borrow checker, everything the pool's caller lends to a run.
+const Ending = struct {
+    stop: Stop,
+    text: usize,
+    len: usize,
+
+    fn of(reason: StopReason) Ending {
+        // SAFETY: an address is only read.
+        let text = unsafe { @bit_cast(usize, reason.what.ptr) }
+        Ending { stop: reason.stop, text, len: reason.what.len }
+    }
+
+    fn reason(self: Ending) StopReason {
+        // SAFETY: a reason's text is a `comptime` string (`Ctx.bug` and the like): a static that
+        // outlives every run.
+        let what = unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, self.text), self.len) }
+        StopReason { stop: self.stop, what }
+    }
+}
+
 pub const Pool = linear struct {
     pub(package) core: usize,
-    last: ?StopReason,
+    last: ?Ending,
     // Lent for the pool's life: its jobs' contexts read them.
     symbols: &Symbols,
     cancel: &Atomic(bool),
@@ -240,7 +261,7 @@ pub const Pool = linear struct {
     /// Runs `f` as the root job on this thread, which holds the session's implicit slot, and
     /// returns when every job it started (futures included) is done.
     pub fn run(
-        self: &mut Self,
+        @noescape self: &mut Self,
         comptime T: type,
         comptime F: fn(&Job) Stop!T,
         @noescape f: F,
@@ -274,16 +295,22 @@ pub const Pool = linear struct {
     }
 
     // Keeps why the done root `r` stopped; how it ended.
-    fn keep_ending(self: &mut Self, r: usize) ?Stop {
+    fn keep_ending(@noescape self: &mut Self, r: usize) ?Stop {
         // SAFETY: `r` is the done root of the last `run`.
         let (reason, outcome) = unsafe { ending_of(r) }
-        self.last = reason
+        self.last = match reason {
+            Some(found) => Some(Ending.of(found)),
+            None => None,
+        }
         outcome
     }
 
     /// Why the last `run` stopped with `Bug` or `Unimplemented`: the root's reason, else the first
     /// failed job's in spawn order.
-    pub fn reason(self: &Self) ?StopReason { self.last }
+    pub fn reason(self: &Self) ?StopReason {
+        let last = self.last?
+        Some(last.reason())
+    }
 
     /// The accounting so far; read between runs.
     pub fn stats(self: &Self) Stats {
