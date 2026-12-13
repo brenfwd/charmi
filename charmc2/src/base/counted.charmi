@@ -1,0 +1,156 @@
+// base.counted: one value behind counted handles.
+//
+// Exports, each imported by name (`import base.counted.Counted`): `Counted`.
+//
+// What several owners share and the last one frees: the core every generation of the query engine
+// holds, a generation that its successor still reads.  `init` moves the value into a block of its
+// own; `clone` makes one more handle to the same value; a handle is linear and ends with
+// `into_inner`, which hands the value back to the last holder to release.
+//
+// Unlike `std.sync.Shared` a handle is one address: it holds no allocator, so a type that keeps
+// one borrows nothing and can be shared with workers by `&`.  The block comes from the page
+// allocator.
+
+import std.heap
+import std.sync.Atomic
+import std.testing
+import std.thread
+
+// The block the handles of one value point at.
+fn Block(comptime T: type) type {
+    return linear struct {
+        handles: Atomic(usize),
+        value: T,
+
+        const Self = @This()
+
+        // Ends the block's content; the value.
+        fn take(self: Self) T {
+            let Self { handles, value } = self
+            handles.deinit()
+            value
+        }
+    }
+}
+
+/// A handle to a `T` shared by counted handles.  Every handle reads the one value through `get`;
+/// none writes it.  Linear: `into_inner` ends it.
+pub fn Counted(comptime T: type) type {
+    return linear struct {
+        // The address of the block: an address, not a pointer, so that a holder stays shareable.
+        block: usize,
+
+        const Self = @This()
+
+        /// The first handle to `value`; the value comes back when there is no memory for it.
+        /// `T` must be `Send` and `Sync`: the holders may be on different threads.
+        pub fn init(value: T) (AllocError, T)!Self {
+            comptime if not (T.send and T.sync) {
+                @compile_error(
+                    "Counted(T): its holders share the value, so `T` must be Send and Sync",
+                )
+            }
+            let block = heap.page().alloc(Block(T), 1) else |e| { return Err((e, value)) }
+            // SAFETY: the block is fresh and has room for one `Block(T)`; an address is a
+            // pointer's bits.
+            unsafe {
+                block.write(Block(T) { handles: Atomic(usize).init(1), value })
+                Ok(Self { block: @bit_cast(usize, block) })
+            }
+        }
+
+        fn at(self: &Self) &Block(T) {
+            // SAFETY: the block lives while any handle does, and `self` is one.
+            unsafe { &*@bit_cast(*Block(T), self.block) }
+        }
+
+        /// The shared value.
+        pub fn get(self: &Self) &T { &self.at().value }
+
+        /// One more handle to the same value.
+        pub fn clone(self: &Self) Self {
+            _ = self.at().handles.fetch_add(1, .Relaxed)
+            Self { block: self.block }
+        }
+
+        /// How many handles there are (a snapshot: other holders may change it at once).
+        pub fn handle_count(self: &Self) usize { self.at().handles.load(.Acquire) }
+
+        /// Drops this handle.  The last one gets the value, to release it; any other gets `None`.
+        pub fn into_inner(self: Self) ?T {
+            let Self { block } = self
+            // SAFETY: this handle keeps the block alive until the count is read; when it was the
+            // last one nobody else names the block: the value is read out once and the block
+            // freed.
+            unsafe {
+                let at = @bit_cast(*mut Block(T), block)
+                if (*at).handles.fetch_sub(1, .AcqRel) != 1 { return None }
+                let value = at.read().take()
+                heap.page().free(Block(T), at, 1)
+                Some(value)
+            }
+        }
+    }
+}
+
+// A value that counts its releases.
+const Token = linear struct {
+    n: u32,
+    released: &Atomic(u32),
+
+    fn release(self: Token) void {
+        let Token { n: _, released } = self
+        _ = released.fetch_add(1, .Relaxed)
+    }
+}
+
+// Ends a handle: releases the value when this was the last one.
+fn end(handle: Counted(Token)) void {
+    if handle.into_inner() is Some(token) { token.release() }
+}
+
+// A handle to a new token; `None`, with the token released, when there is no memory.
+fn token(n: u32, released: &Atomic(u32)) ?Counted(Token) {
+    match Counted(Token).init(Token { n, released }) {
+        Ok(handle) => Some(handle),
+        Err((_, back)) => {
+            back.release()
+            None
+        },
+    }
+}
+
+test "the value lives until the last handle ends, and is handed back once" {
+    defer let released = Atomic(u32).init(0)
+    let Some(first) = token(7, &released) else { return Err(testing.fail("no memory")) }
+    let second = first.clone()
+    let (n, count) = (second.get().n, first.handle_count())
+    end(first)
+    let after_first = released.load(.Relaxed)
+    let still = second.get().n
+    end(second)
+    expect n == 7 and count == 2 and still == 7
+    expect after_first == 0
+    testing.expect_eq(1u32, released.load(.Relaxed))?
+}
+
+test "handles cloned and ended on many threads free the value exactly once" (alloc: Allocator) {
+    defer let released = Atomic(u32).init(0)
+    let Some(root) = token(1, &released) else { return Err(testing.fail("no memory")) }
+    thread.scope(alloc, fn |&root| (group) {
+        for _ in 0u32..8 {
+            group.spawn(fn |&root| () {
+                for _ in 0u32..1000 {
+                    let mine = root.clone()
+                    let seen = mine.get().n
+                    end(mine)
+                    if seen != 1 { return }
+                }
+            })
+        }
+    })
+    let before = released.load(.Relaxed)
+    end(root)
+    expect before == 0
+    testing.expect_eq(1u32, released.load(.Relaxed))?
+}

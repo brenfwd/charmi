@@ -1,0 +1,134 @@
+// base.once: a value that is written once and read by everybody afterwards.
+//
+// Exports, each imported by name (`import base.once.Once`): `Once`.
+//
+// The one-time publication the shared tables are made of: a job that holds the right to fill a
+// place builds the value privately and publishes it with `set`; from then on any worker reads it
+// through `get` without a lock, and nobody writes it again.  A reader that comes before the
+// publication sees `None`.  Zero bytes are an empty `Once`, so a `Slots(Once(T))`, or a record with
+// a `Once` field, starts out empty.
+
+import std.mem
+import std.sync.Atomic
+import std.testing
+import std.thread
+
+// The states of the flag: nothing, a writer at work, a value everybody may read.
+const EMPTY: u8 = 0
+const WRITING: u8 = 1
+const SET: u8 = 2
+
+/// A place for one `T`, empty until `set`.  Shared by `&`: `set` and `get` may race from any number
+/// of workers.  `T` must be `Send` and `Sync`, since every reader gets a `&T` to the one value.
+pub fn Once(comptime T: type) type {
+    comptime if not (T.send and T.sync) {
+        @compile_error("Once(T): workers share the value, so `T` must be Send and Sync")
+    }
+    return linear struct {
+        flag: Atomic(u8),
+        value: T,
+
+        const Self = @This()
+
+        /// All-zero bytes are an empty place (`base.slots.is_zeroable`).
+        pub const ZERO_IS_EMPTY: bool = true
+
+        /// An empty place.
+        pub fn init() Self {
+            // SAFETY: the value is never read while the flag is not `SET`.
+            Self { flag: Atomic(u8).init(EMPTY), value: unsafe { mem.uninit(T) } }
+        }
+
+        /// Publishes `value` if the place is empty.  `None` when it did; when another value is
+        /// there already, or being written, the place is unchanged and `value` comes back.
+        pub fn set(self: &Self, value: T) ?T {
+            if self.flag.compare_exchange(EMPTY, WRITING, .AcqRel) is Err(_) { return Some(value) }
+            // SAFETY: the exchange made this call the only writer the place will ever have, and no
+            // reader looks at the value before the flag says `SET`.
+            unsafe { @bit_cast(*mut T, &self.value as *T).write(value) }
+            self.flag.store(SET, .Release)
+            None
+        }
+
+        /// The value, once it is published.  It never changes and never moves afterwards.
+        pub fn get(self: &Self) ?&T {
+            if self.flag.load(.Acquire) == SET { Some(&self.value) } else { None }
+        }
+
+        /// Whether a value is published.
+        pub fn is_set(self: &Self) bool { self.flag.load(.Acquire) == SET }
+
+        /// Ends a place whose value needs no release.
+        pub fn deinit(self: Self) void {
+            comptime if T.linear {
+                @compile_error(
+                    "Once(T).deinit(): a linear value must be taken out with into_inner()",
+                )
+            }
+            _ = self.into_inner()
+        }
+
+        /// Ends the place; its value, if one was published.
+        pub fn into_inner(self: Self) ?T {
+            let Self { flag, value } = self
+            if flag.into_inner() == SET { return Some(value) }
+            // SAFETY: nothing was written: there is no value to release.
+            unsafe { mem.leak(T, value) }
+            None
+        }
+    }
+}
+
+test "a place is empty, then holds the first value given" {
+    defer let place = Once(u64).init()
+    expect place.get() is None
+    expect not place.is_set()
+    expect place.set(7) is None
+    expect place.set(9) == Some(9)
+    expect place.is_set()
+    testing.expect_eq(7u64, *(place.get() ?? &0))?
+    expect Once(u64).init().into_inner() is None
+}
+
+// A value that must be released.
+const Token = linear struct {
+    n: u32,
+
+    pub fn deinit(self: Token) void { let Token { n: _ } = self }
+}
+
+// Releases `token`; its number, 0 for none.
+fn number_of(token: ?Token) u32 {
+    let Some(have) = token else { return 0 }
+    let n = have.n
+    have.deinit()
+    n
+}
+
+test "a linear value comes back when the place is taken, and out at the end" {
+    let place = Once(Token).init()
+    let first = number_of(place.set(Token { n: 1 }))
+    let second = number_of(place.set(Token { n: 2 }))
+    let seen = if place.get() is Some(token) { token.n } else { 0 }
+    let kept = number_of(place.into_inner())
+    // The first was taken, the second came back, and the first came out at the end.
+    expect first == 0 and second == 2
+    expect seen == 1 and kept == 1
+}
+
+test "workers that race to fill a place: one wins and all read its value" (alloc: Allocator) {
+    for _ in 0u32..200 {
+        defer let place = Once(u32).init()
+        defer let winners = Atomic(u32).init(0)
+        thread.scope(alloc, fn |&place, &winners| (group) {
+            for worker in 1u32..9 {
+                group.spawn(fn |&place, &winners, worker| () {
+                    if place.set(worker) is None { _ = winners.fetch_add(1, .Relaxed) }
+                })
+            }
+        })
+        testing.expect_eq(1u32, winners.load(.Relaxed))?
+        let value = *(place.get() ?? &0)
+        expect value >= 1 and value <= 8
+    }
+}
