@@ -1,0 +1,478 @@
+// fmt.build: the builder that turns a file's tree into a document, and what every node kind's
+// layout shares.
+//
+// Exports, each imported by name (`import fmt.build.Builder`): `Builder`, `Piece`, `Pieces`.
+//
+// Bottom-up.  Children come before their parent in the node arrays, so the builder makes the
+// document of every node in node order, each from the finished documents of its children: one
+// pass, no recursion.  A parent that lays a child out in another shape than the child's own (the
+// blocks of an `if` chain, the operands of a chain of `+`) makes that shape again from the
+// child's children; a document part costs a few bytes and an unused one is never printed.
+//
+// Pieces.  A node's tokens and children in source order are its pieces (`pieces`): a token that
+// no child holds, or a child.  A node's layout is decided over its pieces, so no layout does
+// token arithmetic.
+//
+// Comments.  Every token goes out through `tok`, which also writes the comments around it, so a
+// comment cannot be lost or written twice:
+//
+// - A comment with no line break between the token before it and itself trails that token.  It
+//   is written right after the token as a `Trailing` part: at the end of the line, and nothing
+//   else may follow it there.
+// - Every other comment leads the token after it: each on a line of its own at the indentation
+//   of that token, a blank line kept where the source had one or more between two comments or
+//   between the last comment and the token.
+//
+// Lists take the comments at their seams: the trailing comment of an element (after its comma,
+// so `a,  // c`) and the own-line comments before a closing bracket, which are written inside
+// the list at the elements' indentation.  Which tokens' comments a list takes is decided before
+// building (`claim`), so the token's own `tok` leaves them out.
+
+import base.bitset.BitSet
+import fmt.doc.Break
+import fmt.doc.Doc
+import fmt.doc.DocId
+import fmt.doc.Mark
+import fmt.doc.text_width
+import syntax.lexer.Comment
+import syntax.token.Tok
+import syntax.token.TokenKind
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+
+/// A token that no child of a node holds, or a child of the node.
+pub const Piece = enum {
+    /// A token of the node itself.
+    Tok(Tok),
+    /// A child.
+    Kid(Node),
+}
+
+/// The pieces of one node, in source order.
+pub const Pieces = List(Piece)
+
+/// What the layouts of the node kinds share: the syntax, the document under construction, and
+/// each node's finished document.  Linear: `deinit` frees it.
+pub const Builder = linear struct {
+    /// The file.
+    pub syn: Syntax,
+    /// The document under construction.
+    pub mut doc: Doc,
+    /// Job memory for pieces and other short-lived lists.
+    pub alloc: Allocator,
+    docs: List(DocId),
+    parents: List(u32),
+    // Per token: how many gaps up to and including the one before it hold a comment.
+    commented: List(u32),
+    // Tokens whose trailing comment a list writes.
+    after_taken: BitSet,
+    // Tokens whose leading comments a list writes.
+    before_taken: BitSet,
+
+    /// A builder for `syn`; its memory comes from `alloc`.
+    pub fn init(alloc: Allocator, syn: Syntax) AllocError!Builder {
+        let tokens = syn.tree.token_count() as usize + 1
+        var doc = Doc.init(alloc)?
+        var after_taken = BitSet.init(alloc, tokens) else |e| {
+            doc.deinit()
+            return Err(e)
+        }
+        var before_taken = BitSet.init(alloc, tokens) else |e| {
+            doc.deinit()
+            after_taken.deinit()
+            return Err(e)
+        }
+        var builder = Builder {
+            syn,
+            doc,
+            alloc,
+            docs: List(DocId).init(alloc),
+            parents: List(u32).init(alloc),
+            commented: List(u32).init(alloc),
+            after_taken,
+            before_taken,
+        }
+        if builder.link() is Err(e) {
+            builder.deinit()
+            return Err(e)
+        }
+        Ok(builder)
+    }
+
+    /// Frees the builder and its document.
+    pub fn deinit(self: Builder) void {
+        let Builder {
+            syn: _,
+            doc,
+            alloc: _,
+            docs,
+            parents,
+            commented,
+            after_taken,
+            before_taken,
+        } = self
+        commented.deinit()
+        doc.deinit()
+        docs.deinit()
+        parents.deinit()
+        after_taken.deinit()
+        before_taken.deinit()
+    }
+
+    // Records every node's parent; gives every node the empty document for now.
+    fn link(self: &mut Builder) AllocError!void {
+        let count = self.syn.tree.node_count()
+        for _ in 0..count {
+            self.parents.push(u32.MAX)?
+            self.docs.push(self.doc.empty())?
+        }
+        for raw in 0..count {
+            let node = Node.try_from(raw) ?? break
+            var kids = self.syn.children(node)
+            while kids.next() is Some(kid) {
+                if self.parents.get_mut(kid.raw() as usize) is Some(slot) { *slot = raw }
+            }
+        }
+        var seen: u32 = 0
+        for raw in 0..self.syn.tree.token_count() {
+            if self.has_comment(tok_at(raw)) { seen += 1 }
+            self.commented.push(seen)?
+        }
+        Ok()
+    }
+
+    /// True when a comment stands between two tokens of `node`.
+    pub fn comments_in(self: &Builder, node: Node) bool {
+        let lo = *(self.commented.get(self.first(node).raw() as usize) ?? &0)
+        let hi = *(self.commented.get(self.last(node).raw() as usize) ?? &0)
+        hi > lo
+    }
+
+    /// The parent of `node`; `None` for the root of an item.
+    pub fn parent(self: &Builder, node: Node) ?Node {
+        Node.try_from(*(self.parents.get(node.raw() as usize) ?? return None))
+    }
+
+    /// The finished document of `node`.
+    pub fn doc_of(self: &Builder, node: Node) DocId {
+        *(self.docs.get(node.raw() as usize) ?? &self.doc.empty())
+    }
+
+    /// Records the document of `node`.
+    pub fn set_doc(self: &mut Builder, node: Node, id: DocId) void {
+        if self.docs.get_mut(node.raw() as usize) is Some(slot) { *slot = id }
+    }
+
+    /// Pushes the finished document of `node`.
+    pub fn kid(self: &mut Builder, node: Node) AllocError!void {
+        let id = self.doc_of(node)
+        self.doc.push(id)
+    }
+
+    /// The kind of `node`.
+    pub fn kind(self: &Builder, node: Node) NodeKind { self.syn.kind(node) }
+
+    /// The kind of `tok`.
+    pub fn tkind(self: &Builder, tok: Tok) TokenKind { self.syn.token_kind(tok) }
+
+    /// The first token of `node`.
+    pub fn first(self: &Builder, node: Node) Tok { self.syn.tree.first_token(node) }
+
+    /// The last token of `node`.
+    pub fn last(self: &Builder, node: Node) Tok { self.syn.tree.last_token(node) }
+
+    /// The token after `tok`.
+    pub fn next_tok(self: &Builder, tok: Tok) Tok { self.syn.token_after(tok, 1) }
+
+    /// The token before `tok`; `tok` itself for the first.
+    pub fn prev_tok(self: &Builder, tok: Tok) Tok {
+        if tok.raw() == 0 { tok } else { tok_at(tok.raw() - 1) }
+    }
+
+    /// The pieces of `node` in source order.
+    pub fn pieces(self: &Builder, node: Node) AllocError!Pieces {
+        var out = Pieces.init(self.alloc)
+        errdefer out.deinit()
+        var at = self.first(node).raw()
+        let end = self.last(node).raw()
+        var kids = self.syn.children(node)
+        while kids.next() is Some(kid) {
+            let lo = self.first(kid).raw()
+            while at < lo {
+                out.push(.Tok(tok_at(at)))?
+                at += 1
+            }
+            out.push(.Kid(kid))?
+            let hi = self.last(kid).raw() + 1
+            if hi > at { at = hi }
+        }
+        while at <= end {
+            out.push(.Tok(tok_at(at)))?
+            at += 1
+        }
+        Ok(out)
+    }
+
+    // ---- the bytes between tokens ----
+
+    /// The offset where the gap before `tok` starts: the end of the token before it.
+    pub fn gap_start(self: &Builder, tok: Tok) u32 {
+        if tok.raw() == 0 { 0 } else { self.syn.token_end(tok_at(tok.raw() - 1)) }
+    }
+
+    /// The number of line breaks in `bytes[lo .. hi)`.
+    pub fn breaks(self: &Builder, lo: u32, hi: u32) u32 {
+        var n: u32 = 0
+        for b in self.syn.bytes.slice(lo as usize, hi as usize) ?? "" {
+            if b == b'\n' { n += 1 }
+        }
+        n
+    }
+
+    /// True when a line break stands between the token before `tok` and `tok`.
+    pub fn starts_line(self: &Builder, tok: Tok) bool { self.syn.tree.line_start(tok) }
+
+    /// True when the gap before `tok` holds a comment.
+    pub fn has_comment(self: &Builder, tok: Tok) bool {
+        var comments = self.syn.trivia(tok)
+        comments.next() is Some(_)
+    }
+
+    /// True when `comment`, in the gap before `tok`, is on the line of the token before.
+    pub fn is_trailing(self: &Builder, tok: Tok, comment: Comment) bool {
+        tok.raw() > 0 and self.breaks(self.gap_start(tok), comment.lo) == 0
+    }
+
+    /// True when the gap before `tok` holds an own-line comment.
+    pub fn has_own_line_comment(self: &Builder, tok: Tok) bool {
+        var comments = self.syn.trivia(tok)
+        while comments.next() is Some(comment) {
+            if not self.is_trailing(tok, comment) { return true }
+        }
+        false
+    }
+
+    /// True when a comment trails `tok`: it stands after `tok` on its line.
+    pub fn has_trailing(self: &Builder, tok: Tok) bool {
+        let next = tok_at(tok.raw() + 1)
+        var comments = self.syn.trivia(next)
+        if comments.next() is Some(comment) { return self.is_trailing(next, comment) }
+        false
+    }
+
+    /// True when the gap before `tok` holds an empty line before its first comment, or before
+    /// `tok` when it has no comment.
+    pub fn blank_before(self: &Builder, tok: Tok) bool {
+        let lo = self.gap_start(tok)
+        var comments = self.syn.trivia(tok)
+        while comments.next() is Some(comment) {
+            if not self.is_trailing(tok, comment) {
+                return self.breaks(self.end_of_trailing(tok, lo), comment.lo) >= 2
+            }
+        }
+        self.breaks(self.end_of_trailing(tok, lo), self.syn.tree.token_start(tok)) >= 2
+    }
+
+    // Where the gap before `tok` continues after the comment trailing the token before.
+    fn end_of_trailing(self: &Builder, tok: Tok, lo: u32) u32 {
+        var comments = self.syn.trivia(tok)
+        if comments.next() is Some(comment) and self.is_trailing(tok, comment) {
+            comment.hi
+        } else {
+            lo
+        }
+    }
+
+    // ---- writing tokens ----
+
+    /// Leaves the trailing comment of `tok` to the caller (`trailing`).
+    pub fn take_after(self: &mut Builder, tok: Tok) void {
+        _ = self.after_taken.insert(tok.raw() as usize)
+    }
+
+    /// Leaves the own-line comments before `tok` to the caller (`leading`).
+    pub fn take_before(self: &mut Builder, tok: Tok) void {
+        _ = self.before_taken.insert(tok.raw() as usize)
+    }
+
+    /// Pushes `tok` with its comments.
+    pub fn tok(self: &mut Builder, tok: Tok) AllocError!void {
+        if not self.before_taken.contains(tok.raw() as usize) { self.leading(tok)? }
+        self.doc.push_text(self.syn.token_text(tok))?
+        if not self.after_taken.contains(tok.raw() as usize) { self.trailing(tok)? }
+        Ok()
+    }
+
+    /// Pushes the comments of `tok` but not its text: for a token the layout leaves out.
+    pub fn drop_tok(self: &mut Builder, tok: Tok) AllocError!void {
+        if not self.before_taken.contains(tok.raw() as usize) { self.leading(tok)? }
+        if not self.after_taken.contains(tok.raw() as usize) { self.trailing(tok)? }
+        Ok()
+    }
+
+    /// Pushes the own-line comments before `tok`, each on its own line; ends on a fresh line.
+    pub fn leading(self: &mut Builder, tok: Tok) AllocError!void { self.own_line(tok, true) }
+
+    /// Pushes the own-line comments before `tok`, each on its own line, without the line after
+    /// the last: for a closer whose list breaks the line itself.
+    pub fn dangling(self: &mut Builder, tok: Tok) AllocError!void { self.own_line(tok, false) }
+
+    fn own_line(self: &mut Builder, tok: Tok, end_line: bool) AllocError!void {
+        var comments = self.syn.trivia(tok)
+        var last: ?u32 = None
+        while comments.next() is Some(comment) {
+            if self.is_trailing(tok, comment) { continue }
+            match last {
+                None => self.doc.push_line(.Fresh)?,
+                Some(end) => self.doc.push_line(self.line_between(end, comment.lo))?,
+            }
+            self.doc.push_text(self.comment_text(comment))?
+            last = Some(comment.hi)
+        }
+        if end_line and last is Some(end) {
+            self.doc.push_line(self.line_between(end, self.syn.tree.token_start(tok)))?
+        }
+        Ok()
+    }
+
+    /// True when `tok` has own-line comments before it that its `tok` would write.
+    pub fn leads(self: &Builder, tok: Tok) bool {
+        not self.before_taken.contains(tok.raw() as usize) and self.has_own_line_comment(tok)
+    }
+
+    /// Pushes the comment that trails `tok`, if any.
+    pub fn trailing(self: &mut Builder, tok: Tok) AllocError!void {
+        let next = tok_at(tok.raw() + 1)
+        var comments = self.syn.trivia(next)
+        let comment = comments.next() ?? return Ok()
+        if not self.is_trailing(next, comment) { return Ok() }
+        let part = self.doc.comment(self.comment_text(comment), self.column_of(comment.lo))?
+        self.doc.push(part)
+    }
+
+    fn line_between(self: &Builder, lo: u32, hi: u32) Break {
+        if self.breaks(lo, hi) >= 2 { .Blank } else { .Hard }
+    }
+
+    // The text of a comment without trailing blanks.
+    fn comment_text(self: &Builder, comment: Comment) []u8 {
+        var hi = comment.hi as usize
+        while hi > comment.lo as usize {
+            let b = *(self.syn.bytes.get(hi - 1) ?? &0)
+            if b != b' ' and b != b'\t' { break }
+            hi -= 1
+        }
+        self.syn.bytes.slice(comment.lo as usize, hi) ?? ""
+    }
+
+    /// The column, in code points, of the byte at `offset`.
+    pub fn column_of(self: &Builder, offset: u32) u32 {
+        var lo = offset as usize
+        while lo > 0 and *(self.syn.bytes.get(lo - 1) ?? &0) != b'\n' { lo -= 1 }
+        text_width(self.syn.bytes.slice(lo, offset as usize) ?? "")
+    }
+
+    // ---- small document helpers ----
+
+    /// Pushes a space.
+    pub fn space(self: &mut Builder) AllocError!void { self.doc.push_text(" ") }
+
+    /// Pushes a line.
+    pub fn line(self: &mut Builder, kind: Break) AllocError!void { self.doc.push_line(kind) }
+
+    /// The build stack now.
+    pub fn mark(self: &Builder) Mark { self.doc.mark() }
+
+    /// What was pushed since `mark`, as one part.
+    pub fn take(self: &mut Builder, mark: Mark) AllocError!DocId { self.doc.concat_from(mark) }
+
+    /// What was pushed since `mark`, as one indented part, pushed back.
+    pub fn indent_from(self: &mut Builder, mark: Mark) AllocError!void {
+        let inner = self.doc.concat_from(mark)?
+        let id = self.doc.indent(inner)?
+        self.doc.push(id)
+    }
+
+    /// What was pushed since `mark`, as one group, pushed back.
+    pub fn group_from(self: &mut Builder, mark: Mark) AllocError!void {
+        let inner = self.doc.concat_from(mark)?
+        let id = self.doc.group(inner)?
+        self.doc.push(id)
+    }
+
+    /// Pushes `piece`: a token with its comments, or a child's document.
+    pub fn piece(self: &mut Builder, piece: Piece) AllocError!void {
+        match piece {
+            .Tok(tok) => self.tok(tok),
+            .Kid(node) => self.kid(node),
+        }
+    }
+
+    /// The document of `piece`: a child's, or the token's text.
+    pub fn doc_of_piece(self: &mut Builder, piece: Piece) AllocError!DocId {
+        match piece {
+            .Tok(tok) => self.doc.text(self.syn.token_text(tok)),
+            .Kid(node) => Ok(self.doc_of(node)),
+        }
+    }
+
+    /// True when `piece` is a child of kind `kind`.
+    pub fn is_kid(self: &Builder, piece: Piece, kind: NodeKind) bool {
+        match piece {
+            .Tok(_) => false,
+            .Kid(node) => self.kind(node) == kind,
+        }
+    }
+
+    /// The first token of `piece`.
+    pub fn piece_first(self: &Builder, piece: Piece) Tok {
+        match piece {
+            .Tok(tok) => tok,
+            .Kid(node) => self.first(node),
+        }
+    }
+
+    /// The last token of `piece`.
+    pub fn piece_last(self: &Builder, piece: Piece) Tok {
+        match piece {
+            .Tok(tok) => tok,
+            .Kid(node) => self.last(node),
+        }
+    }
+
+    /// Pushes `pieces` joined by the default spacing (`spaced`).
+    pub fn spaced_run(self: &mut Builder, pieces: []Piece) AllocError!void {
+        for (i, p) in pieces.enumerate() {
+            if i > 0 {
+                let before = *(pieces.get(i - 1) ?? &p)
+                if spaced(self.tkind(self.piece_last(before)), self.tkind(self.piece_first(p))) {
+                    self.space()?
+                }
+            }
+            self.piece(p)?
+        }
+        Ok()
+    }
+}
+
+/// The token numbered `raw`.
+pub fn tok_at(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
+
+/// The default spacing between two tokens: none inside brackets, before a comma, a colon or a
+/// dot, after a dot; a space elsewhere.
+pub fn spaced(left: TokenKind, right: TokenKind) bool {
+    if left is .Comma | .Colon | .FatArrow | .KwLet | .KwVar | .KwConst | .KwReturn { return true }
+    if left.is_assign() or left is .KwIn | .KwAs | .KwAnd | .KwOr | .KwNot | .KwElse {
+        return true
+    }
+    if left is .LParen | .LBracket | .Dot | .DotDot | .DotDotEq | .Tilde { return false }
+    if right == .LParen {
+        return not (left is .Ident | .RParen | .RBracket | .Builtin | .Question | .KwEnum | .KwPub)
+    }
+    if right == .LBracket { return not (left is .Ident | .RParen | .RBracket | .Question) }
+    match right {
+        .RParen | .RBracket | .Comma | .Colon | .Dot | .DotDot | .DotDotEq | .Question => false,
+        _ => true,
+    }
+}

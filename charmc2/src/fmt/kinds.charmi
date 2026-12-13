@@ -1,0 +1,177 @@
+// fmt.kinds: the layout of every node kind, chosen in one exhaustive match.
+//
+// Exports, each imported by name (`import fmt.kinds.build_all`): `build_all`.
+//
+// `build_all` first lets every list take the comments at its seams (`fmt.lists`), then makes the
+// document of each node in node order (`fmt.build`: children first).  The layouts of the
+// expression kinds are in `fmt.exprs`, those of declarations and type bodies in `fmt.decls`;
+// what is left here are the kinds laid out as a run of their pieces:
+//
+// - tight: no space between pieces (`a.b`, `-x`, `[N]T`, `E!T`, `x?`, a unit `m/s^2`);
+// - words: one space between pieces (`var x`, `return x`);
+// - spaced: the default spacing of `fmt.build.spaced`.
+
+import fmt.build.Builder
+import fmt.build.Piece
+import fmt.decls
+import fmt.doc.DocId
+import fmt.exprs
+import fmt.lists
+import fmt.lists.Bounds
+import fmt.lists.Comma
+import fmt.lists.Style
+import syntax.tree.Node
+
+/// Makes the document of every node of the builder's tree.
+pub fn build_all(b: &mut Builder) AllocError!void {
+    let count = b.syn.tree.node_count()
+    for item in b.syn.items() { b.take_after(item.last_tok) }
+    for raw in 0..count {
+        let node = Node.try_from(raw) ?? break
+        claim(b, node)?
+    }
+    for raw in 0..count {
+        let node = Node.try_from(raw) ?? break
+        let id = build(b, node)?
+        b.set_doc(node, id)
+    }
+    Ok()
+}
+
+// Lets a list or a block take the comments at its seams.
+fn claim(b: &mut Builder, node: Node) AllocError!void {
+    defer var pieces = b.pieces(node)?
+    if lists.bounds_of(b, node, pieces.as_slice()) is Some(bounds) {
+        lists.claim_seams(b, pieces.as_slice(), bounds)?
+    }
+    Ok()
+}
+
+fn build(b: &mut Builder, node: Node) AllocError!DocId {
+    defer var pieces = b.pieces(node)?
+    let ps = pieces.as_slice()
+    if b.kind(node) is .Field | .Call | .Propagate | .Index and not exprs.continues_chain(b, node) {
+        if exprs.chain(b, node)? is Some(id) { return Ok(id) }
+    }
+    match b.kind(node) {
+        .Name |
+            .Underscore |
+            .TypeType |
+            .IntLit |
+            .FloatLit |
+            .StrLit |
+            .CharLit |
+            .ByteLit |
+            .BoolLit |
+            .NullLit |
+            .Continue |
+            .Rest |
+            .DotName |
+            .Neg |
+            .BitNot |
+            .Ref |
+            .Deref |
+            .Opt |
+            .ErrUnion |
+            .UnitPow |
+            .ArrayType |
+            .Propagate |
+            .Index |
+            .Paren |
+            .Field => tight(b, ps),
+        .VarPat | .Capture | .RefMut | .PtrMut | .SliceType => prefix_words(b, ps),
+        .Attr => decls.attr(b, node, ps),
+        .Vis => decls.vis(b, ps),
+        .Fn | .FnType | .Distinct => decls.fn_decl(b, ps),
+        .Import => decls.import_line(b, ps),
+        .Param => decls.param(b, ps),
+        .Let | .Var | .Const | .Assign | .FieldDecl | .Variant | .DistinctOption => {
+            decls.binding(b, ps)
+        },
+        .Error | .Measure | .FieldPat | .FieldInit | .Package | .Test | .Bench | .Fuzz => {
+            spaced(b, ps)
+        },
+        .Not | .Try | .Impl | .Dyn | .Quote | .Unsafe | .Comptime | .Defer | .Errdefer => {
+            spaced(b, ps)
+        },
+        .Expect | .Return | .Break | .Loop | .While | .For | .BraceCall | .Arm | .SelectArm => {
+            spaced(b, ps)
+        },
+        .Family | .InUnit | .Range | .HexLit | .RawStrLit | .RawGroup => spaced(b, ps),
+        .Is | .As => exprs.around(b, ps),
+        .Else => exprs.else_clause(b, ps),
+        .Closure => exprs.closure(b, ps),
+        .Captures => exprs.captures(b, node, ps),
+        .If => exprs.if_chain(b, node),
+        .Binary | .OrPat => exprs.binary(b, node),
+        .Call | .BuiltinCall => with_bounds(b, node, ps, exprs.call),
+        .StructLit | .StructPat => with_bounds(b, node, ps, exprs.struct_lit),
+        .Match | .Select => with_bounds(b, node, ps, exprs.match_expr),
+        .Tuple | .Payload => list(
+            b,
+            node,
+            ps,
+            if single(b, node) { Comma.Keep } else { Comma.Add },
+        ),
+        .AttrArgs | .Params | .ArrayLit | .DistinctOptions => list(b, node, ps, Comma.Add),
+        .Block => with_bounds(b, node, ps, decls.block),
+        .ExternBlock | .StructType | .EnumType | .UnionType | .InterfaceType => {
+            with_bounds(b, node, ps, decls.body)
+        },
+    }
+}
+
+// True when the list `node` has one element.
+fn single(b: &Builder, node: Node) bool {
+    var kids = b.syn.list(node)
+    kids.next() is Some(_) and kids.next() is None
+}
+
+// A list of `pieces`, from its head to its closer.
+fn list(b: &mut Builder, node: Node, pieces: []Piece, comma: Comma) AllocError!DocId {
+    let bounds = lists.bounds_of(b, node, pieces) ?? return spaced(b, pieces)
+    let mark = b.mark()
+    b.spaced_run(pieces.slice(0, bounds.open) ?? &[])?
+    let style = Style { comma, padded: false, forced: false, blanks: false, grouped: true }
+    let id = lists.comma_list(b, pieces, bounds, style)?
+    b.doc.push(id)?
+    b.take(mark)
+}
+
+// Gives `layout` the brackets of a list kind; a run of pieces when it has none.
+fn with_bounds(
+    b: &mut Builder,
+    node: Node,
+    pieces: []Piece,
+    comptime F: fn(&mut Builder, Node, []Piece, Bounds) AllocError!DocId,
+    layout: F,
+) AllocError!DocId {
+    let bounds = lists.bounds_of(b, node, pieces) ?? return spaced(b, pieces)
+    layout(b, node, pieces, bounds)
+}
+
+fn tight(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    for p in pieces { b.piece(p)? }
+    b.take(mark)
+}
+
+// A prefix of tokens stuck together but for a space after a word: `&mut x`, `[]mut u8`,
+// `var x`.
+fn prefix_words(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    for (i, p) in pieces.enumerate() {
+        if i > 0 {
+            let before = *(pieces.get(i - 1) ?? &p)
+            if b.tkind(b.piece_last(before)).is_keyword() { b.space()? }
+        }
+        b.piece(p)?
+    }
+    b.take(mark)
+}
+
+fn spaced(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    b.spaced_run(pieces)?
+    b.take(mark)
+}

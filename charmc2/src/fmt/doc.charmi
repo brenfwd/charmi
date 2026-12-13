@@ -1,0 +1,322 @@
+// fmt.doc: the document a file becomes before it is laid out.
+//
+// Exports, each imported by name (`import fmt.doc.Doc`): `Doc`, `DocId`, `Part`, `Break`,
+// `Trailing`, `Verbatim`, `Mark`, `text_width`, `INDENT`.
+//
+// A document is the Wadler/Leijen algebra that prettier-style printers use, held as a flat arena
+// of parts addressed by `DocId`.  Parts are made children first, so a part's children always have
+// smaller ids, and its flat width and whether it holds a hard break are computed when it is made:
+//
+// - `Text`: bytes printed as they are; its width is its number of code points.
+// - `Line(Break)`: a place where the line may break.  `Soft` prints nothing when its group is
+//   flat, `Space` a space; both print a newline and the indentation when the group is broken.
+//   `Hard` is always a newline and `Blank` a newline after an empty line; both force every
+//   enclosing group to break; `Fresh` is a newline unless the line is still empty.
+// - `Group`: its child printed flat (every `Soft` and `Space` line of it and of the groups inside
+//   it as nothing or a space) when that fits, else broken: its own lines become newlines and the
+//   groups inside it decide again, each for itself.
+// - `Indent`: a newline broken inside the child is followed by four more columns of indentation.
+// - `Concat`: a run of parts, in order.
+// - `IfBroken`: one of two parts, chosen by whether the innermost enclosing group is broken: the
+//   comma a broken list ends with.
+// - `Trailing`: a comment after code, printed at the end of its line (`fmt.layout` says where);
+//   it forces the enclosing groups to break, since nothing may follow it on its line.
+// - `Verbatim`: bytes over several lines, printed as they are but for the indentation of the
+//   lines after the first, which moves with the indentation of the code around it: a raw brace
+//   group, a hex string, a `\\` string line run is lines of `Text` instead.
+// - `Choice`: the first alternative when its first line fits, else the second: the hug of a last
+//   argument.
+// - `Flat`: its child printed flat whatever its width: the arguments before a hugged one.
+//
+// What "fits" means is `fmt.layout`'s.
+
+import std.testing
+
+/// A part of a document: its index in the document's arena.  4 bytes.
+pub const DocId = distinct(.niche) u32
+
+/// The columns one level of indentation adds.
+pub const INDENT: u32 = 4
+
+/// How a `Line` prints.
+pub const Break = enum {
+    /// Nothing when its group is flat, a newline when it is broken.
+    Soft,
+    /// A space when its group is flat, a newline when it is broken.
+    Space,
+    /// Always a newline; every enclosing group breaks.
+    Hard,
+    /// Always a newline after one empty line; every enclosing group breaks.
+    Blank,
+    /// A newline unless the line holds nothing but its indentation yet; every enclosing group
+    /// breaks.  What starts an own-line comment.
+    Fresh,
+}
+
+/// A comment after code on the same line.
+pub const Trailing = struct {
+    /// The comment, from its `//` to the end of its line.
+    pub text: []u8,
+    /// The column (in code points) the comment started at in the source.
+    pub column: u32,
+}
+
+/// Bytes over several lines whose later lines move with the indentation of the code around them.
+pub const Verbatim = struct {
+    /// The bytes.
+    pub text: []u8,
+    /// When `Some(c)`, each later line is shifted by the indentation it is printed at minus `c`;
+    /// when `None`, the bytes are printed unchanged.
+    pub anchor: ?u32,
+}
+
+/// What a part is.
+pub const Part = enum {
+    /// Bytes printed as they are.
+    Text([]u8),
+    /// A place where the line may break.
+    Line(Break),
+    /// A part printed flat when it fits.
+    Group(DocId),
+    /// A part whose broken lines are indented one more level.
+    Indent(DocId),
+    /// The parts `first .. first + len` of the document's run store, in order.
+    Concat(Span),
+    /// The first part when the enclosing group is broken, the second when it is flat.
+    IfBroken(Pair),
+    /// A comment at the end of its line.
+    Comment(Trailing),
+    /// Lines that move with the indentation around them.
+    Lines(Verbatim),
+    /// The first part when its first line fits, else the second.
+    Choice(Pair),
+    /// A part printed flat whatever its width.
+    Flat(DocId),
+}
+
+/// A range of the run store.
+pub const Span = struct {
+    /// The first entry.
+    pub first: u32,
+    /// The number of entries.
+    pub len: u32,
+}
+
+/// Two parts.
+pub const Pair = struct {
+    /// The first.
+    pub a: DocId,
+    /// The second.
+    pub b: DocId,
+}
+
+/// The length of the build stack, to collect what was pushed after it into a `Concat`.
+pub const Mark = struct {
+    at: usize,
+}
+
+/// The number of code points in `bytes`: the bytes that do not continue a UTF-8 sequence.
+pub fn text_width(bytes: []u8) u32 {
+    var n: u32 = 0
+    for b in bytes {
+        if b & 0xC0 != 0x80 { n += 1 }
+    }
+    n
+}
+
+// A width large enough that it never fits, kept from overflowing.
+const WIDE: u32 = 1 << 30
+
+fn add_width(a: u32, b: u32) u32 { if a + b > WIDE { WIDE } else { a + b } }
+
+/// The parts of one document.  Linear: `deinit` frees it.
+pub const Doc = linear struct {
+    parts: List(Part),
+    widths: List(u32),
+    hards: List(bool),
+    runs: List(DocId),
+    stack: List(DocId),
+    empty_id: DocId,
+
+    /// A document with no parts but the empty one; its arrays come from `alloc`.
+    pub fn init(alloc: Allocator) AllocError!Doc {
+        var doc = Doc {
+            parts: List(Part).init(alloc),
+            widths: List(u32).init(alloc),
+            hards: List(bool).init(alloc),
+            runs: List(DocId).init(alloc),
+            stack: List(DocId).init(alloc),
+            empty_id: DocId.from(0),
+        }
+        if doc.add(.Concat(Span { first: 0, len: 0 }), 0, false) is Err(e) {
+            doc.deinit()
+            return Err(e)
+        }
+        Ok(doc)
+    }
+
+    /// Frees the arrays.
+    pub fn deinit(self: Doc) void {
+        let Doc { parts, widths, hards, runs, stack, empty_id: _ } = self
+        parts.deinit()
+        widths.deinit()
+        hards.deinit()
+        runs.deinit()
+        stack.deinit()
+    }
+
+    fn add(self: &mut Doc, part: Part, width: u32, hard: bool) AllocError!DocId {
+        let id = DocId.try_from(self.parts.len().truncate(u32)) ?? return Err(.OutOfMemory)
+        self.parts.push(part)?
+        self.widths.push(width)?
+        self.hards.push(hard)?
+        Ok(id)
+    }
+
+    /// The number of parts.
+    pub fn len(self: &Doc) usize { self.parts.len() }
+
+    /// The part `id`.
+    pub fn part(self: &Doc, id: DocId) Part {
+        *(self.parts.get(id.raw() as usize) ?? return .Concat(Span { first: 0, len: 0 }))
+    }
+
+    /// The width of `id` printed flat.
+    pub fn width(self: &Doc, id: DocId) u32 { *(self.widths.get(id.raw() as usize) ?? &0) }
+
+    /// True when `id` holds a hard line or a trailing comment, so its groups cannot be flat.
+    pub fn is_hard(self: &Doc, id: DocId) bool { *(self.hards.get(id.raw() as usize) ?? &false) }
+
+    /// The entry `i` of the run store.
+    pub fn run_at(self: &Doc, i: u32) DocId { *(self.runs.get(i as usize) ?? &self.empty_id) }
+
+    /// The part that prints nothing.
+    pub fn empty(self: &Doc) DocId { self.empty_id }
+
+    /// True when `id` prints nothing.
+    pub fn is_empty(self: &Doc, id: DocId) bool {
+        match self.part(id) {
+            .Concat(span) => span.len == 0,
+            _ => false,
+        }
+    }
+
+    /// Bytes printed as they are; `bytes` must hold no line break.
+    pub fn text(self: &mut Doc, bytes: []u8) AllocError!DocId {
+        self.add(.Text(bytes), text_width(bytes), false)
+    }
+
+    /// A place where the line may break.
+    pub fn line(self: &mut Doc, kind: Break) AllocError!DocId {
+        match kind {
+            .Soft => self.add(.Line(kind), 0, false),
+            .Space => self.add(.Line(kind), 1, false),
+            .Hard | .Blank | .Fresh => self.add(.Line(kind), WIDE, true),
+        }
+    }
+
+    /// `child`, printed flat when it fits.
+    pub fn group(self: &mut Doc, child: DocId) AllocError!DocId {
+        self.add(.Group(child), self.width(child), self.is_hard(child))
+    }
+
+    /// `child`, with its broken lines one level deeper.
+    pub fn indent(self: &mut Doc, child: DocId) AllocError!DocId {
+        self.add(.Indent(child), self.width(child), self.is_hard(child))
+    }
+
+    /// `broken` when the enclosing group is broken, else `flat`.
+    pub fn if_broken(self: &mut Doc, broken: DocId, flat: DocId) AllocError!DocId {
+        self.add(.IfBroken(Pair { a: broken, b: flat }), self.width(flat), self.is_hard(flat))
+    }
+
+    /// A comment printed at the end of its line.
+    pub fn comment(self: &mut Doc, text: []u8, column: u32) AllocError!DocId {
+        self.add(.Comment(Trailing { text, column }), 0, true)
+    }
+
+    /// Lines printed as they are, the later ones moved with the indentation (see `Verbatim`).
+    pub fn lines(self: &mut Doc, text: []u8, anchor: ?u32) AllocError!DocId {
+        var first: usize = 0
+        while first < text.len and *(text.get(first) ?? &0) != b'\n' { first += 1 }
+        let head = text.slice(0, first) ?? text
+        self.add(.Lines(Verbatim { text, anchor }), text_width(head), first < text.len)
+    }
+
+    /// `a` when its first line fits, else `b`.
+    pub fn choice(self: &mut Doc, a: DocId, b: DocId) AllocError!DocId {
+        self.add(.Choice(Pair { a, b }), self.width(a), self.is_hard(a) and self.is_hard(b))
+    }
+
+    /// `child`, printed flat whatever its width.
+    pub fn flat(self: &mut Doc, child: DocId) AllocError!DocId {
+        self.add(.Flat(child), self.width(child), self.is_hard(child))
+    }
+
+    /// The parts of `ids` in order.
+    pub fn concat(self: &mut Doc, ids: []DocId) AllocError!DocId {
+        let mark = self.mark()
+        for id in ids { self.push(id)? }
+        self.concat_from(mark)
+    }
+
+    /// The length of the build stack now.
+    pub fn mark(self: &Doc) Mark { Mark { at: self.stack.len() } }
+
+    /// Pushes `id` on the build stack; empty parts are left out.
+    pub fn push(self: &mut Doc, id: DocId) AllocError!void {
+        if self.is_empty(id) { return Ok() }
+        self.stack.push(id)
+    }
+
+    /// Pushes the text `bytes`.
+    pub fn push_text(self: &mut Doc, bytes: []u8) AllocError!void {
+        let id = self.text(bytes)?
+        self.push(id)
+    }
+
+    /// Pushes a line.
+    pub fn push_line(self: &mut Doc, kind: Break) AllocError!void {
+        let id = self.line(kind)?
+        self.push(id)
+    }
+
+    /// The parts pushed since `mark`, in order, taken off the stack as one part.
+    pub fn concat_from(self: &mut Doc, mark: Mark) AllocError!DocId {
+        let count = self.stack.len() - mark.at
+        if count == 0 { return Ok(self.empty_id) }
+        if count == 1 {
+            let only = *(self.stack.get(mark.at) ?? &self.empty_id)
+            self.stack.truncate(mark.at)
+            return Ok(only)
+        }
+        let first = self.runs.len().truncate(u32)
+        var width: u32 = 0
+        var hard = false
+        for i in mark.at..self.stack.len() {
+            let id = *(self.stack.get(i) ?? &self.empty_id)
+            width = add_width(width, self.width(id))
+            hard = hard or self.is_hard(id)
+            self.runs.push(id)?
+        }
+        self.stack.truncate(mark.at)
+        self.add(.Concat(Span { first, len: count.truncate(u32) }), width, hard)
+    }
+}
+
+test "widths add up, and a hard line makes its groups hard" (alloc: Allocator) {
+    defer var doc = Doc.init(alloc)?
+    let a = doc.text("abc")?
+    let sp = doc.line(.Space)?
+    let b = doc.text("µs")?
+    let flat = doc.concat(&[a, sp, b])?
+    let g = doc.group(flat)?
+    testing.expect_eq(6u32, doc.width(g))?
+    expect not doc.is_hard(g)
+    let hard = doc.line(.Hard)?
+    let both = doc.concat(&[g, hard])?
+    let outer = doc.group(both)?
+    expect doc.is_hard(outer)
+    let none = doc.concat(&[])?
+    expect doc.is_empty(none)
+}
