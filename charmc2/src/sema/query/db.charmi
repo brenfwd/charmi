@@ -1,4 +1,4 @@
-// sema.query.db: what a job asks queries through.
+// sema.query.db: what a job asks queries through, and the job's side of the engine.
 //
 // Exports, each imported by name (`import sema.query.db.Db`): `Db`.
 //
@@ -19,34 +19,96 @@
 // any other stop (`?`); the engine then makes the result with the query's `recover`.  It fails
 // with `Cancelled` on the first call after the session is cancelled; what was running is given
 // up and can be computed again, what is stored stays.
+//
+// The job's side.  `demand(node, want)` returns when the node is valid in this generation
+// (`Valid`) or valid with its value in memory (`Value`).  Whoever finds the node `Empty` claims it
+// with one compare-and-swap and pushes a frame; the frame stack is the job's explicit stack of
+// computations.  A node with a past record is validated first: its past reads are demanded in
+// their order, and the first one that is not Green ends the validation and the node is computed.
+// A node somebody else runs is waited for through the job pool, on a future made by the first
+// waiter (`jobs.pool`'s rules for `future_for`: the producer settles the future when it publishes
+// or gives up; a waiter looks at the state word again after making the future known and settles
+// it itself when the producer is already past that point).
+//
+// Recursion.  compute -> get -> demand -> compute goes through function values, and validation
+// demands each past read: every such cycle passes through `descend`, the one function compiled
+// with a depth and stack check (`@recursive`).  Its depth on one stack segment stays below its
+// bound because every `Limits.frames_per_stack` frames the work continues on a fresh segment of
+// the pool (`Job.grow_stack`); a call it refuses for lack of stack is repeated on a fresh segment.
+// The depth of the whole nesting is the frame stack's, bounded by `Limits.depth`.
 
 import base.ctx.Ctx
 import base.hash.Fingerprint
 import base.stop.Stop
+import base.store.Store
 import diag.buf.Buf
+import diag.codec.is_absolute
+import diag.diagnostic.Diagnostic
 import jobs.pool.Job
-import sema.query.asker.Asker
-import sema.query.asker.Want
-import sema.query.asker.colour_of
+import jobs.pool.JobId
+import sema.query.cycle
 import sema.query.decl.Node
 import sema.query.decl.check_query
 import sema.query.engine.Engine
 import sema.query.engine.Table
+import sema.query.gen.Core
 import sema.query.gen.Gen
+import sema.query.gen.Ops
+import sema.query.gen.Past
+import sema.query.gen.Place
+import sema.query.gen.same_print
+import sema.query.kept.keep_diagnostic
+import sema.query.past.PastRecord
+import sema.query.past.carry_diagnostics
+import sema.query.past.past_of
+import sema.query.past.past_read
+import sema.query.past.value_bytes
 import sema.query.saved.write_table
-import sema.query.slots.zeroed
+import sema.query.state.ABANDONED
+import sema.query.state.Body
 import sema.query.state.DONE
+import sema.query.state.EMPTY
+import sema.query.state.Frame
+import sema.query.state.GREEN
+import sema.query.state.GROUP_SHIFT
+import sema.query.state.Kept
+import sema.query.state.LOADABLE
+import sema.query.state.Local
+import sema.query.state.MEMBER
+import sema.query.state.RED
+import sema.query.state.RERUN
+import sema.query.state.ROOT
+import sema.query.state.RUNNING
+import sema.query.state.Record
 import sema.query.state.TAG
 import sema.query.state.Tally
 import sema.query.state.UNKNOWN
-import sema.query.state.VIEW_BYTES
-import std.mem
+import sema.query.state.frame_id
+import sema.query.state.frame_of
+import std.thread
+
+/// What a `demand` asks of a node.
+pub(package) const Want = enum {
+    /// Valid in this generation, with its value in its cell.
+    Value,
+    /// Valid in this generation; the value may stay out of memory.
+    Valid,
+}
+
+// What `descend` fails with: a stop, or its own refusal to nest deeper on this stack.
+const Deep = enum {
+    StackExhausted,
+    @from Stop(Stop),
+}
 
 /// A job's handle on an engine whose host is an `H`.  Linear: `finish` gives the job's state back.
 pub fn Db(comptime H: type) type {
     return linear struct {
-        asker: Asker,
-        gen: &Gen,
+        gen: &Gen(H),
+        past: &Past(H),
+        local: &Local,
+        number: u32,
+        memory: &Store,
         shared: &H,
         job: &Job,
 
@@ -56,50 +118,28 @@ pub fn Db(comptime H: type) type {
         /// `db.host()`.
         pub fn init(engine: &Engine(H), host: &H, job: &Job) Stop!Self {
             let gen = engine.generation()
-            let local = gen.shared().lend()?
-            let asker = Asker { local }
-            // SAFETY: the job state is this handle's until `finish`; addresses are pointers' bits,
-            // and the handle borrows what they name.
-            unsafe {
-                (*local).gen = @bit_cast(usize, gen as *Gen)
-                (*local).job = @bit_cast(usize, job as *Job)
-                (*local).host = @bit_cast(usize, host as *H)
-                (*local).on_segment = 0
-                (*local).depth = 0
-                (*local).top = 0
-                (*local).reads_len = 0
-                (*local).tally = Tally {}
+            let core = gen.shared()
+            let number = core.lend()?
+            let local = core.local(number) ?? return Err(.Bug)
+            let memory = local.memory() else |e| {
+                core.take_back(number)
+                return Err(e)
             }
-            // SAFETY: as above; the view block is this job state's and has room for one handle.
-            unsafe {
-                (*local).used_at_lend = asker.keep_used()
-                if (*local).view == 0 { (*local).view = @bit_cast(usize, zeroed(u8, VIEW_BYTES)?) }
-                @bit_cast(*mut Self, (*local).view).write(Self { asker, gen, shared: host, job })
-            }
-            Ok(Self { asker, gen, shared: host, job })
+            local.used_at_lend.store(memory.used() as u64, .Relaxed)
+            Ok(Self { gen, past: engine.past_ref(), local, number, memory, shared: host, job })
         }
 
         /// Ends the handle: the job's counts go to the generation's totals.
         pub fn finish(self: Self) void {
-            let Self { asker, gen, shared: _, job: _ } = self
+            let Self { gen, past: _, local, number, memory, shared: _, job: _ } = self
             let core = gen.shared()
-            // SAFETY: the job state is this handle's until it is given back below.
-            unsafe {
-                gen.add_tally(&(*asker.local).tally)
-                let grown = asker.keep_used().saturating_sub((*asker.local).used_at_lend)
-                _ = core.held.fetch_add(grown, .Relaxed)
-            }
-            core.take_back(asker.local)
+            gen.add_tally(&local.tally)
+            let grown = (memory.used() as u64).saturating_sub(local.used_at_lend.load(.Relaxed))
+            _ = core.held.fetch_add(grown, .Relaxed)
+            core.take_back(number)
         }
 
-        /// The handle a compute function sees while the job of `asker` runs it: a copy of the
-        /// job's own handle that `init` put where it does not move.
-        pub(package) fn view(asker: &Asker) &Self {
-            comptime if Self.size > VIEW_BYTES { @compile_error("a Db must fit its view block") }
-            // SAFETY: `init` wrote a handle there; what it borrows outlives every computation the
-            // job runs, because the job's own handle borrows the same.
-            unsafe { &*@bit_cast(*Self, (*asker.local).view) }
-        }
+        // -- what a compute function uses -------------------------------------------------------
 
         /// The result of query `Q` for `key`: the stored one, or computed now.  Recorded as a read
         /// of the computation that asks.  The reference is valid as long as the engine.
@@ -107,17 +147,12 @@ pub fn Db(comptime H: type) type {
             comptime check_query(Q)
             self.job.ctx.check()?
             let table = Table(H, Q).from(self.gen)?
-            let number = table.key_number(&self.job.ctx, key)?
+            let number = Table(H, Q).key_number(self.core(), &self.job.ctx, key)?
             let cell = table.cell(number)?
             let node = Node.init(Q.SLOT, number)
-            // SAFETY: the cell is mapped; its state word is atomic.
-            if unsafe { (*cell).state.load(.Acquire) } & TAG != DONE {
-                self.asker.demand(node, Want.Value)?
-            }
-            self.asker.note(node)?
-            // SAFETY: a Done cell's value is written and never changes while its generation
-            // lives; the handle borrows the engine.
-            Ok(unsafe { &(*cell).value })
+            if cell.state.load(.Acquire) & TAG != DONE { self.demand(node, Want.Value)? }
+            self.local.note(node.number())?
+            cell.value.get().ok_or(Stop.Bug)
         }
 
         /// Makes the result of `Q` for `key` valid in this generation without bringing its value
@@ -125,40 +160,10 @@ pub fn Db(comptime H: type) type {
         pub fn ensure(self: &Self, comptime Q: type, key: Q.Key) Stop!void {
             comptime check_query(Q)
             self.job.ctx.check()?
-            let table = Table(H, Q).from(self.gen)?
-            let node = Node.init(Q.SLOT, table.key_number(&self.job.ctx, key)?)
-            self.asker.demand(node, Want.Valid)?
-            self.asker.note(node)
-        }
-
-        /// The numbers of the nodes the stored result of `Q` for `key` read, in first-read order;
-        /// and the number of that node itself.  For tests of what the engine records.
-        pub(test) fn reads_of(self: &Self, comptime Q: type, key: Q.Key) Stop![]u32 {
-            let table = Table(H, Q).from(self.gen)?
-            let node = Node.init(Q.SLOT, table.key_number(&self.job.ctx, key)?)
-            let record = self.gen.record(node)?
-            // SAFETY: the test asks after the result is stored: a published record's reads are
-            // `reads_len` numbers in session memory.
-            Ok(unsafe {
-                mem.from_raw_parts(
-                    u32,
-                    @bit_cast(*u32, (*record).reads),
-                    (*record).reads_len as usize,
-                )
-            })
-        }
-        /// The fingerprint stored with the result of `Q` for `key`, once it is valid.
-        pub(test) fn fingerprint_of(self: &Self, comptime Q: type, key: Q.Key) Stop!Fingerprint {
-            let table = Table(H, Q).from(self.gen)?
-            let node = Node.init(Q.SLOT, table.key_number(&self.job.ctx, key)?)
-            let record = self.gen.record(node)?
-            if colour_of(record) == UNKNOWN { return Err(.Bug) }
-            // SAFETY: a published record is never written again.
-            Ok(unsafe { (*record).fingerprint })
-        }
-        pub(test) fn number_of(self: &Self, comptime Q: type, key: Q.Key) Stop!u32 {
-            let table = Table(H, Q).from(self.gen)?
-            Ok(Node.init(Q.SLOT, table.key_number(&self.job.ctx, key)?).number())
+            _ = Table(H, Q).from(self.gen)?
+            let node = Node.init(Q.SLOT, Table(H, Q).key_number(self.core(), &self.job.ctx, key)?)
+            self.demand(node, Want.Valid)?
+            self.local.note(node.number())
         }
 
         /// What the compute functions share besides queries.
@@ -169,15 +174,468 @@ pub fn Db(comptime H: type) type {
 
         /// Session memory: what a result points to is allocated here and lives as long as the
         /// engine's results do.
-        pub fn keep(self: &Self) Allocator { self.asker.keep() }
+        pub fn keep(self: &Self) Allocator { self.memory.allocator() }
 
         /// Hands the diagnostics of the computation that is running to the engine, which stores
         /// them with its result.  Outside a computation it is an internal error.
-        pub fn report(self: &Self, buf: Buf) Stop!void { self.asker.report(buf) }
+        pub fn report(self: &Self, buf: Buf) Stop!void {
+            let kept = self.keep_buf(&buf)
+            buf.deinit()
+            kept
+        }
 
         /// Appends to `out` the table of every result that is valid in this generation, for
         /// `Engine.load` in a later session or `Engine.next_compact` in this one.  Call it when the
         /// session's jobs are done.
-        pub fn save(self: &Self, out: &mut List(u8)) Stop!void { write_table(&self.asker, out) }
+        pub fn save(self: &Self, out: &mut List(u8)) Stop!void { write_table(H, self, out) }
+
+        /// The numbers of the nodes the stored result of `Q` for `key` read, in first-read order.
+        /// For tests of what the engine records.
+        pub(test) fn reads_of(self: &Self, comptime Q: type, key: Q.Key) Stop![]u32 {
+            let node = Node.init(Q.SLOT, Table(H, Q).key_number(self.core(), &self.job.ctx, key)?)
+            let body = self.gen.place(node)?.record.body.get() ?? return Err(.Bug)
+            Ok(body.reads)
+        }
+
+        /// The fingerprint stored with the result of `Q` for `key`, once it is valid.
+        pub(test) fn fingerprint_of(self: &Self, comptime Q: type, key: Q.Key) Stop!Fingerprint {
+            let node = Node.init(Q.SLOT, Table(H, Q).key_number(self.core(), &self.job.ctx, key)?)
+            let body = self.gen.place(node)?.record.body.get() ?? return Err(.Bug)
+            Ok(body.fingerprint)
+        }
+
+        /// The number of the node of `Q` for `key`.
+        pub(test) fn number_of(self: &Self, comptime Q: type, key: Q.Key) Stop!u32 {
+            Ok(Node.init(Q.SLOT, Table(H, Q).key_number(self.core(), &self.job.ctx, key)?).number())
+        }
+
+        // -- what the engine's other modules use ------------------------------------------------
+
+        /// The generation this job asks, its core, its past and the job's state.
+        pub(package) fn generation(self: &Self) &Gen(H) { self.gen }
+        pub(package) fn core(self: &Self) &Core { self.gen.shared() }
+        pub(package) fn past_ref(self: &Self) &Past(H) { self.past }
+        pub(package) fn state(self: &Self) &Local { self.local }
+
+        /// The number of the job's state: what a claim of this job starts with.
+        pub(package) fn state_number(self: &Self) u32 { self.number }
+
+        /// The job's session memory.
+        pub(package) fn session(self: &Self) &Store { self.memory }
+
+        /// The bytes of session memory this job's store has handed out.
+        pub(package) fn used(self: &Self) u64 { self.memory.used() as u64 }
+
+        /// Whether the asking computation was abandoned: its `get`s fail.
+        pub(package) fn abandoned(self: &Self) bool {
+            let Some(frame) = self.local.top() else { return false }
+            frame.flags.load(.Relaxed) & ABANDONED != 0
+        }
+
+        /// Starts a computation of `node` on this job's stack.
+        pub(package) fn push(self: &Self, node: Node, flags: u32, group: u32) Stop!&Frame {
+            let limit = self.core().limits.depth
+            self.local.push(
+                &self.job.ctx,
+                limit,
+                node,
+                flags,
+                group,
+                self.job.id().raw(),
+                self.used(),
+            )
+        }
+
+        // Says which node the asking computation is about to wait for or run: what another job
+        // follows when it finds a cycle.
+        fn set_asking(self: &Self, node: Node) void {
+            if self.local.top() is Some(frame) { frame.asking.store(node.number(), .Release) }
+        }
+
+        // -- diagnostics ------------------------------------------------------------------------
+
+        fn keep_buf(self: &Self, buf: &Buf) Stop!void {
+            let Some(frame) = self.local.top() else {
+                return Err(
+                    self.job.ctx.bug("diagnostics were handed to the engine outside a query"),
+                )
+            }
+            if buf.len() == 0 { return Ok() }
+            let alloc = self.keep()
+            var items = List(Diagnostic).init(alloc)
+            errdefer items.deinit()
+            var absolute = false
+            for d in buf.as_slice() {
+                absolute = absolute or is_absolute(&d)
+                items.push(keep_diagnostic(alloc, &d)?)?
+            }
+            let before = frame.diags.load(.Relaxed)
+            let group = Kept { decl: buf.key(), items: items.leak(), next: before, absolute }
+            frame.diags.store(self.core().keep(group)?, .Relaxed)
+            Ok()
+        }
+
+        // Whether a group of the diagnostics from `link` on holds an absolute position.
+        fn any_absolute(self: &Self, link: u32) bool {
+            let core = self.core()
+            var at = link
+            while core.kept_at(at) is Some(group) {
+                if group.absolute { return true }
+                at = group.next
+            }
+            false
+        }
+
+        // -- demand -----------------------------------------------------------------------------
+
+        /// Returns when `node` is what `want` asks.  `Abandoned` when the asking computation is on
+        /// a cycle; any other error is the failure of the job that ran the node.
+        pub(package) fn demand(self: &Self, node: Node, want: Want) Stop!void {
+            match self.descend(node, want) {
+                Ok(_) => Ok(),
+                Err(.Stop(e)) => Err(e),
+                Err(.StackExhausted) => self.demand_on_fresh_stack(node, want),
+            }
+        }
+
+        // `descend` again, on a fresh stack segment: this one has no room for it.
+        fn demand_on_fresh_stack(self: &Self, node: Node, want: Want) Stop!void {
+            let me = self
+            self.job.grow_stack(void, fn |me, node, want| (job) Stop!void {
+                _ = job
+                match me.descend(node, want) {
+                    Ok(_) => Ok(),
+                    Err(.Stop(e)) => Err(e),
+                    Err(.StackExhausted) => Err(
+                        me.job.ctx.exhausted("stack of one computation (1 MiB)"),
+                    ),
+                }
+            })
+        }
+
+        // The body of `demand`.  The one function every recursion of the engine passes through:
+        // compiled with a depth and stack check, it refuses a call (`StackExhausted`, before it
+        // does anything) that would nest deeper than its bound or leave too little stack.
+        @recursive(max_depth = 64)
+        fn descend(self: &Self, node: Node, want: Want) Deep!void {
+            let place = self.gen.place(node)?
+            loop {
+                let word = place.state.load(.Acquire)
+                let tag = word & TAG
+                if tag == DONE { return Ok() }
+                if self.abandoned() { return Err(.Stop(.Abandoned)) }
+                self.set_asking(node)
+                if tag == EMPTY {
+                    if want is .Valid and place.record.colour() != UNKNOWN { return Ok() }
+                    if place.state.compare_exchange(word, RUNNING, .AcqRel) is Ok(_) {
+                        if self.produce(node, &place, want)? { return Ok() }
+                    }
+                } else if tag == RUNNING {
+                    self.attend(node, &place, word)?
+                } else {
+                    cycle.attend_member(H, self, node, &place, word)?
+                }
+            }
+        }
+
+        // Runs the node this job just claimed.  True when it is settled; false when it was parked
+        // as a member of a cycle this job's asking computation is not on, so the caller looks
+        // again.
+        fn produce(self: &Self, node: Node, place: &Place, want: Want) Stop!bool {
+            let frame = self.push(node, 0, 0) else |e| {
+                place.state.store(EMPTY, .Release)
+                self.fail(place.record, e)
+                return Err(e)
+            }
+            place.record.claim.store(frame_id(self.number, self.local.depth() - 1), .Release)
+            let outcome = self.settle_on_stack(node, place.record, want)
+            let abandoned = frame.flags.load(.Relaxed) & ABANDONED != 0
+            if abandoned and (outcome is Ok(_) or outcome is Err(Stop.Abandoned)) {
+                return self.unwound(frame, place)
+            }
+            self.local.pop()
+            place.record.claim.store(0, .Release)
+            match outcome {
+                Ok(has_value) => {
+                    place.state.store(if has_value { DONE } else { EMPTY }, .Release)
+                    self.wake(place.record)
+                    Ok(true)
+                },
+                Err(e) => {
+                    place.state.store(EMPTY, .Release)
+                    let stop = if e is .Abandoned {
+                        self.job.ctx.bug("a computation that is on no cycle was abandoned")
+                    } else {
+                        e
+                    }
+                    self.fail(place.record, stop)
+                    Err(stop)
+                },
+            }
+        }
+
+        // `settle`, on a fresh stack segment when this one has had its share of frames.
+        fn settle_on_stack(self: &Self, node: Node, record: &Record, want: Want) Stop!bool {
+            let counter = &self.local.on_segment
+            let on_segment = counter.load(.Relaxed)
+            if on_segment < self.core().limits.frames_per_stack {
+                counter.store(on_segment + 1, .Relaxed)
+                let outcome = self.settle(node, record, want)
+                counter.store(on_segment, .Relaxed)
+                return outcome
+            }
+            counter.store(1, .Relaxed)
+            let me = self
+            let outcome = self.job.grow_stack(bool, fn |me, node, record, want| (job) Stop!bool {
+                _ = job
+                me.settle(node, record, want)
+            })
+            counter.store(on_segment, .Relaxed)
+            outcome
+        }
+
+        // Validates and, where needed, computes the node of the top frame.  Whether its value is
+        // in its cell afterwards.
+        fn settle(self: &Self, node: Node, record: &Record, want: Want) Stop!bool {
+            let ops = self.gen.ops_of(node) ?? return Err(.Bug)
+            if record.colour() == UNKNOWN {
+                let Some(known) = past_of(H, self, node, record)? else {
+                    self.compute(node, record, ops, None)?
+                    return Ok(true)
+                }
+                if known.rerun or ops.store is .Volatile or not self.verify(&known)? {
+                    self.compute(node, record, ops, Some(known.fingerprint))?
+                    return Ok(true)
+                }
+                if self.carry(node, record, ops, &known)? { return Ok(true) }
+            }
+            // Green, and the value is not in memory.
+            if want is .Valid { return Ok(false) }
+            if not self.load(node, record, ops)? { self.recompute(node, record, ops)? }
+            Ok(true)
+        }
+
+        // Demands the past reads in their order; false at the first that is not Green now.
+        fn verify(self: &Self, known: &PastRecord) Stop!bool {
+            for at in 0..known.reads_len {
+                let Some(read) = past_read(H, self, known, at)? else {
+                    return Ok(self.unverified())
+                }
+                self.set_asking(read)
+                self.demand(read, .Valid)?
+                if self.gen.place(read)?.record.colour() != GREEN { return Ok(self.unverified()) }
+                if known.replay { self.local.push_read(read.number())? }
+            }
+            Ok(true)
+        }
+
+        // Drops the reads a failed validation replayed; false, for `verify` to return.
+        fn unverified(self: &Self) bool {
+            self.local.drop_reads()
+            false
+        }
+
+        // Makes the node Green from its past record.  Whether its value is in memory.
+        fn carry(
+            self: &Self,
+            node: Node,
+            record: &Record,
+            ops: &Ops(H),
+            known: &PastRecord,
+        ) Stop!bool {
+            let reads = if known.replay {
+                self.local.take_reads(&self.job.ctx, self.memory)?
+            } else {
+                known.reads
+            }
+            let has_value = if self.past is .Generation(old) {
+                let bring = ops.carry
+                bring(self.gen, old.get(), node.key())?
+            } else {
+                false
+            }
+            let body = Body {
+                fingerprint: known.fingerprint,
+                reads,
+                diags: carry_diagnostics(H, self, known)?,
+                bytes: known.bytes,
+                flags: if known.loadable { LOADABLE } else { 0 },
+                colour: GREEN,
+            }
+            if record.body.set(body) is Some(_) {
+                return Err(self.job.ctx.bug("a record was published twice"))
+            }
+            Tally.count(&self.local.tally.reused)
+            _ = self.gen.live.fetch_add(known.bytes as u64, .Relaxed)
+            Ok(has_value)
+        }
+
+        // Runs the compute function and publishes the record.
+        fn compute(
+            self: &Self,
+            node: Node,
+            record: &Record,
+            ops: &Ops(H),
+            was: ?Fingerprint,
+        ) Stop!void {
+            let run = ops.compute
+            let fingerprint = run(self, node.key())?
+            self.publish(record, self.record_body(fingerprint, was, 0)?)?
+            Tally.count(&self.local.tally.computed)
+            Ok()
+        }
+
+        /// The record of the top frame's node, from what the frame gathered: Green when
+        /// `fingerprint` is the past one (`was`), Red otherwise.  The frame's reads are taken.
+        pub(package) fn record_body(
+            self: &Self,
+            fingerprint: Fingerprint,
+            was: ?Fingerprint,
+            flags: u8,
+        ) Stop!Body {
+            let frame = self.local.top() ?? return Err(.Bug)
+            let reads = self.local.take_reads(&self.job.ctx, self.memory)?
+            let diags = frame.diags.load(.Relaxed)
+            Ok(Body {
+                fingerprint,
+                reads,
+                diags,
+                bytes: self.local.charge(frame, self.used()),
+                flags: if self.any_absolute(diags) { flags | RERUN } else { flags },
+                colour: if same_print(was, &fingerprint) { GREEN } else { RED },
+            })
+        }
+
+        /// Publishes the record of a node this job holds.
+        pub(package) fn publish(self: &Self, record: &Record, body: Body) Stop!void {
+            let bytes = body.bytes
+            if record.body.set(body) is Some(_) {
+                return Err(self.job.ctx.bug("a record was published twice"))
+            }
+            _ = self.gen.live.fetch_add(bytes as u64, .Relaxed)
+            Ok()
+        }
+
+        // Computes the value of a Green node again because somebody wants it and it is not in
+        // memory.  The record stays as it was carried: by the first invariant the computation
+        // reads the same and reports the same.
+        fn recompute(self: &Self, node: Node, record: &Record, ops: &Ops(H)) Stop!void {
+            let run = ops.compute
+            let fingerprint = run(self, node.key())?
+            self.local.drop_reads()
+            let body = record.body.get() ?? return Err(.Bug)
+            if not body.fingerprint.eql(&fingerprint) {
+                return Err(
+                    self.job.ctx.bug("a query's result changed although nothing it read did"),
+                )
+            }
+            Tally.count(&self.local.tally.computed)
+            Ok()
+        }
+
+        // Reads the value of a Green node from the loaded table; false when the table does not
+        // have it (any more: a sealed generation has given its table up).
+        fn load(self: &Self, node: Node, record: &Record, ops: &Ops(H)) Stop!bool {
+            let body = record.body.get() ?? return Err(.Bug)
+            if body.flags & LOADABLE == 0 { return Ok(false) }
+            let Some(bytes) = value_bytes(H, self, record) else { return Ok(false) }
+            let read_back = ops.load
+            read_back(self, node.key(), bytes)?
+            Tally.count(&self.local.tally.loaded)
+            Ok(true)
+        }
+
+        // The top frame's computation was abandoned and has returned.  A root closes its cycle and
+        // is settled (true).  Any other member is parked; its asker is told `Abandoned` when it is
+        // on the cycle too, and looks again (false) when it is not.
+        fn unwound(self: &Self, frame: &Frame, place: &Place) Stop!bool {
+            let group = frame.group.load(.Relaxed)
+            let root = frame.flags.load(.Relaxed) & ROOT != 0
+            self.local.pop()
+            place.record.claim.store(0, .Release)
+            if root {
+                cycle.close(H, self, group)?
+                return Ok(true)
+            }
+            place.state.store(MEMBER | (group as u64) << GROUP_SHIFT, .Release)
+            self.wake(place.record)
+            if self.abandoned() { Err(.Abandoned) } else { Ok(false) }
+        }
+
+        // -- waiting ----------------------------------------------------------------------------
+
+        /// Settles the future of a node's waiters, if there is one: they look at the node again.
+        pub(package) fn wake(self: &Self, record: &Record) void {
+            let token = record.future.swap(0, .AcqRel)
+            if self.gen.parked_at(token) is Some(future) { future.complete({}) }
+        }
+
+        /// Fails the future of a node's waiters, if there is one.
+        pub(package) fn fail(self: &Self, record: &Record, stop: Stop) void {
+            let token = record.future.swap(0, .AcqRel)
+            if self.gen.parked_at(token) is Some(future) { future.fail(stop) }
+        }
+
+        // `node` is running (state word `word`).  On this job's own stack that is a cycle; in
+        // another job it is waited for.
+        fn attend(self: &Self, node: Node, place: &Place, word: u64) Stop!void {
+            let claim = place.record.claim.load(.Acquire)
+            let (owner, index) = frame_of(claim)
+            let frame: ?&Frame = if claim == 0 { None } else { self.frame_of_job(owner, index) }
+            let Some(running) = frame else {
+                // Claimed a moment ago, or released: the frame is not known yet.
+                thread.yield_now()
+                return Ok()
+            }
+            if running.node.load(.Acquire) != node.number() { return Ok() }
+            if owner == self.number { return cycle.on_stack(H, self, index) }
+            self.sleep_on(node, place, word, claim, running.job.load(.Acquire))
+        }
+
+        /// Frame `index` of the job state `owner`.
+        pub(package) fn frame_of_job(self: &Self, owner: u32, index: u32) ?&Frame {
+            let local = self.core().local(owner)?
+            local.frame(index)
+        }
+
+        /// Waits for the producer of `node` (the job `producer`, whose claim is `claim`; 0 for a
+        /// parked member, whose cycle the producer closes) to change the node's state from `word`.
+        pub(package) fn sleep_on(
+            self: &Self,
+            node: Node,
+            place: &Place,
+            word: u64,
+            claim: u64,
+            producer: u64,
+        ) Stop!void {
+            let record = place.record
+            var token = record.future.load(.Acquire)
+            if token == 0 {
+                let future = self.job.future_for(void, JobId.from(producer), node.number() as u64)?
+                let mine = self.gen.park(future)?
+                match record.future.compare_exchange(0, mine, .AcqRel) {
+                    Ok(_) => { token = mine },
+                    Err(theirs) => {
+                        // Nobody will wait on it: settle it so that it holds nothing back.
+                        if self.gen.parked_at(mine) is Some(unused) { unused.complete({}) }
+                        token = theirs
+                    },
+                }
+            }
+            // The waiter's side of the pool's rule: the producer may have published, or have
+            // changed, before the future was known; then no producer will settle it for this
+            // state.
+            if place.state.load(.Acquire) != word or record.claim.load(.Acquire) != claim {
+                self.wake(record)
+                return Ok()
+            }
+            let Some(future) = self.gen.parked_at(token) else { return Ok() }
+            Tally.count(&self.local.tally.waits)
+            match self.job.wait(void, future) {
+                .Done(_) => Ok(),
+                .Stopped(e) => Err(e),
+                .Cycle(_) => cycle.across(H, self, node, place.state, word),
+            }
+        }
     }
 }

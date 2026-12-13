@@ -22,9 +22,7 @@ SRC = os.path.join(os.path.dirname(HERE), "src")
 ALLOWED = ("base", "jobs")
 # Files outside them that still use `unsafe` while they move onto `base.store`.  A test fails when an entry no
 # longer offends, so that it is deleted.
-PENDING: tuple[str, ...] = tuple(
-    "sema/query/" + name + ".charmi"
-    for name in ("asker", "cycle", "db", "engine", "gen", "past", "saved", "slots", "state", "stress", "toy")
+PENDING: tuple[str, ...] = ()
 )
 
 UNSAFE = re.compile(r"\bunsafe\s*(?:\{|fn\b)")

@@ -9,14 +9,12 @@ import sema.query.db.Db
 import sema.query.decl.Limits
 import sema.query.engine.Engine
 import sema.query.toy.Calc
-import sema.query.toy.Formula
 import sema.query.toy.Id
 import sema.query.toy.ON_CYCLE
 import sema.query.toy.Ref
 import sema.query.toy.Session
 import sema.query.toy.World
 import sema.query.toy.chain_world
-import sema.query.toy.free_reads
 import sema.query.toy.toy_engine
 import std.sync.Atomic
 import std.testing
@@ -51,14 +49,16 @@ pub fn random_world(
     errdefer world.deinit()
     for _ in 0..inputs { world.inputs.push(rng.next() % 1000)? }
     for k in 0..formulas {
-        var reads = List(Ref).init(alloc)
-        errdefer reads.deinit()
+        defer var reads = List(Ref).init(alloc)
         if k > 0 {
             reads.push(Ref.Calc(k - 1))?
             for _ in 0..rng.below(4) { reads.push(Ref.Calc(rng.below(k)))? }
         }
         for _ in 0..(1 + rng.below(2)) { reads.push(Ref.Leaf(rng.below(inputs)))? }
-        world.formulas.push(Formula { reads: reads.leak(), scale: 1 + (rng.next() % 3) })?
+        world.append(reads.as_slice())?
+        if world.formulas.get_mut(k as usize) is Some(formula) {
+            formula.scale = 1 + (rng.next() % 3)
+        }
     }
     Ok(world)
 }
@@ -119,12 +119,10 @@ test "16 workers ask overlapping keys of a deep graph: each is computed once, as
     for seed in 1u64..5 {
         // 4096 formulas: a count no odd stride shares a factor with.
         defer var alone = random_world(alloc, &session.cancel, seed, 64, 4096)?
-        defer free_reads(alloc, &alone)
         defer var one = session.pool(alloc, 1)?
         defer var sequential = toy_engine(Limits {})?
         defer let expected = all_values(alloc, &mut one, &sequential, &alone)?
         defer var shared = random_world(alloc, &session.cancel, seed, 64, 4096)?
-        defer free_reads(alloc, &shared)
         defer var many = session.pool(alloc, 16)?
         defer var engine = toy_engine(Limits {})?
         ask_from_all_sides(&mut many, &engine, &shared, expected.as_slice(), 16)?
@@ -139,7 +137,6 @@ test "a chain of 5,000 nested computations runs on grown stacks; the depth limit
 ) {
     defer let session = Session.init()?
     defer var world = chain_world(alloc, &session.cancel, 4, 5000)?
-    defer free_reads(alloc, &world)
     defer var pool = session.pool(alloc, 2)?
     defer var engine = toy_engine(Limits {})?
     let deep = pool.run(u64, fn |&engine, &world| (job) Stop!u64 {
@@ -174,17 +171,11 @@ test "after a cancellation the computation makes one more get, and the table sta
 ) {
     defer let session = Session.init()?
     defer var world = chain_world(alloc, &session.cancel, 4, 200)?
-    defer free_reads(alloc, &world)
     // Formula 120 gets many more reads: they would all be asked for if the session went on.
-    if world.formulas.get_mut(120) is Some(formula) {
-        var reads = List(Ref).init(alloc)
-        errdefer reads.deinit()
-        reads.extend_from_slice(formula.reads)?
-        for n in 0u32..100 { reads.push(Ref.Calc(n))? }
-        // SAFETY: the old list is the storage a `List(Ref)` of `alloc` gave up with `leak`.
-        unsafe { alloc.free(Ref, @bit_cast(*mut Ref, formula.reads.ptr), formula.reads.len) }
-        formula.reads = reads.leak()
-    }
+    defer var wide = List(Ref).init(alloc)
+    wide.extend_from_slice(world.reads(120))?
+    for n in 0u32..100 { wide.push(Ref.Calc(n))? }
+    world.set_reads(120, wide.as_slice())?
     world.cancel_at = Some(120)
     defer var pool = session.pool(alloc, 1)?
     defer var engine = toy_engine(Limits {})?
@@ -220,15 +211,11 @@ pub fn ring_world(alloc: Allocator, cancel: &Atomic(bool), ring: u32, tails: u32
     errdefer world.deinit()
     world.inputs.push(5)?
     for k in 0..(ring + tails) {
-        var reads = List(Ref).init(alloc)
-        errdefer reads.deinit()
         if k < ring {
-            reads.push(Ref.Calc((k + 1) % ring))?
+            world.append(&[Ref.Calc((k + 1) % ring)])?
         } else {
-            reads.push(Ref.Calc(k % ring.max(1)))?
-            reads.push(Ref.Leaf(0))?
+            world.append(&[Ref.Calc(k % ring.max(1)), Ref.Leaf(0)])?
         }
-        world.formulas.push(Formula { reads: reads.leak() })?
     }
     Ok(world)
 }
@@ -241,7 +228,6 @@ test "a cycle that runs through several workers is found, and every member recov
     for k in 0u32..24 { expected.push(if k < 8 { ON_CYCLE } else { ON_CYCLE + 5 })? }
     for round in 0u64..200 {
         defer var world = ring_world(alloc, &session.cancel, 8, 16)?
-        defer free_reads(alloc, &world)
         // Seeded schedules on four threads: different interleavings of the same asks.
         let config = Config {
             threads: 4,
@@ -270,7 +256,6 @@ test "two jobs that each run one half of a cycle: the pool reports it and both h
 ) {
     defer let session = Session.init()?
     defer var world = ring_world(alloc, &session.cancel, 2, 2)?
-    defer free_reads(alloc, &world)
     // Formulas 0 and 1 read each other; each waits until both have started, so each is running
     // in its own job when it asks for the other.
     world.gated = 2
