@@ -66,3 +66,6 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
   call graph (summaries bottom-up) and the rendering belong to the build's later stage.
 - Data objects of lowered functions, function values in frozen objects, `for` over arrays, slices and iterators and
   generic types written as type functions (`sema/body`, the evaluator).
+- Found by probing programs (owners named): `Some(x)` as a call or a pattern and `?T` constructors (`sema/errset`),
+  a `const` whose value is not a type (`ConstValue` is not provided by the wiring: `sema/consteval`), `for` over a
+  slice (`sema/body` part 6), generic types as type functions (evaluator).
