@@ -41,7 +41,6 @@ compiler included; each lands only with every existing finding in the repository
   (`xs.get(id.raw() as usize) ?? &0`, `?? &None`).  Such a lookup cannot miss; when it does the compiler is
   broken.  Help: `?? fatal_bug("...")`, `?? return Err(ctx.bug("..."))`, or a structure that cannot miss.
   `charmc2/tests/fallbacks.py` has the first version (`./x next lint`); this one replaces it.
-Add them to the documentation's rule tables with this lane.
 
 Two more, decided 2026-12-13, `warn`, on everywhere, each with an automatic fix where one exists and no baseline
 (`charmc2/tests/tables.py` is the first version, run by `./x next lint`; these rules replace it):
@@ -67,6 +66,12 @@ first version (`./x next lint`), which this replaces:
   knows the receiver is a size or alignment from its source (a `Layout`, `SizeAlign`, `Aggregate` field, a
   parameter so named) and that it is not a constant.  Help: `u32.try_from(x) ?? return Err(ctx.bug(...))`, or
   a field wide enough.
+- `test-only-module` (syntactic, across the files of a package; decided 2026-12-13): a module not named
+  `*_test.charmi` (spec 7.6: a test module) that exports test machinery (a `pub fn` that uses `std.testing`
+  or `std.bench` outside a test context) or that nothing imports, exports nothing and holds `test`,
+  `bench` or `fuzz` blocks.  Help: rename it `NAME_test.charmi`, or make the machinery `pub(test)`.  The first
+  version is `charmc2/tests/testonly.py` (`./x next lint`); this one replaces it.
+Add them to the documentation's rule tables with this lane.
 
 ## Acceptance
 

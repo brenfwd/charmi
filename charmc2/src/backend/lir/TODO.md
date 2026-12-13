@@ -125,7 +125,7 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   the width, division, calls, array reads and writes); every obligation is left to a trap there.  The calls of
   the generated programs give the same again on the processor, compiled for x86-64 (`crossrun.native_test`).
   Memory effects are compared through results only.
-- Partial: lowering speed recorded (`lower_speed.charmi`, `charmc bench src/backend/lir/lower_speed_test.charmi`, release,
+- Partial: lowering speed recorded (`lower_speed_test.charmi`, `charmc bench src/backend/lir/lower_speed_test.charmi`, release,
   100,000 generated CIR instructions, proofs and decisions made beforehand): 92-102 ms median per 100,000
   under a load of 8-16 on 16 vCPUs, minimum 41.6-53.8 ms (1.9-2.4 million a second).  The target, at least 2
   million CIR instructions per second on one core, is met by the best samples only; per-function setup (the
