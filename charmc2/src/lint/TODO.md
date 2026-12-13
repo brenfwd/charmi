@@ -38,6 +38,17 @@ compiler included; each lands only with every existing finding in the repository
   Help: extract the shared part.  `tools/` has the first version (`./x next lint`); this one replaces it.
 Add both to the documentation's rule tables with this lane.
 
+Two more, decided 2026-12-13, `warn`, on everywhere, each with an automatic fix where one exists and no baseline
+(`charmc2/tests/tables.py` is the first version, run by `./x next lint`; these rules replace it):
+- `hand-written-variant-names` (syntactic): a tuple array or slice whose rows pair an enum variant with a string
+  literal, in either order (two or more rows within three lines of each other; a call such as `f(.V, "x")` is not
+  a row).  Help: derive the text with `std.meta.variant` (`text_of`, `from_text`; `@variant.rename("word")` on a
+  variant that an outside format spells differently).  Fix: none (the enum gains the annotation by hand).
+- `linear-table-search` (syntactic): a module-level or local fixed array of (key, value) pairs that a `for` loop
+  walks to compare and return.  Help: use `static_map` (`std.collections.map.StaticMap`), which is sorted and
+  binary-searched at compile time and refuses a repeated key.  A loop that only runs each row (test cases) is
+  not a search.
+
 ## Acceptance
 
 - The built-in lint suite (`tests/fmt_builtin` and the lint cases the test inventory lists) passes: findings and
