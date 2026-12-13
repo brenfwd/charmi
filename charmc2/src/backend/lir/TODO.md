@@ -118,7 +118,9 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   `fixtures/lower/conversions.cir`: 301) lowers and verifies, 65 refused by the CIR verifier (`lower_suite_test`).
   Under `eval` the lowered code agrees with the CIR interpreter on results and trap kinds
   (`backend/crossrun/runs_test.charmi`): 108 run lines, 331 calls of fixture functions with integer and bool
-  parameters, and the calls of generated programs (`lower_gen_test`); every obligation is left to a trap there.
+  parameters, and the calls of generated programs (`lower_gen_test`: integers, floats, vectors, shifts past
+  the width, division, calls, array reads and writes); every obligation is left to a trap there.  The calls of
+  the generated programs give the same again on the processor, compiled for x86-64 (`crossrun.native_test`).
   Memory effects are compared through results only.
 - Partial: lowering speed recorded (`lower_speed.charmi`, `charmc bench src/backend/lir/lower_speed_test.charmi`, release,
   100,000 generated CIR instructions, proofs and decisions made beforehand): 92-102 ms median per 100,000

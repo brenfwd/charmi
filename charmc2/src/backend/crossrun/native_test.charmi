@@ -1,0 +1,254 @@
+// backend.crossrun.native_test: the lowered code of a crossrun program, and the calls `eval`
+// made of it with what each gave, as one LIR fixture (`backend.lir.fixture_test`) that
+// `backend.x86_64.harness_test.run_fixture_natively` compiles for x86-64, links and runs on the
+// processor.  So each call is checked three ways: the CIR interpreter, `eval` on the lowered
+// code, and the processor on the compiled code, as Csmith-style differential testing compares
+// one program under several implementations.
+//
+// Exports, each imported by name (`import backend.crossrun.native_test.Native`): `Native`,
+// `PartBits`.
+//
+// A program goes to the processor whole, so it must not need what only `eval` gives it: a
+// function code generation refused (another may call it), a frozen object or a method table
+// (their bytes hold `eval`'s addresses).  `Native.possible` says whether the program is free of
+// them.  A call is recorded when its arguments and results travel by value in registers or stack
+// slots: one that passes or returns the address of a copy is left to `eval`.  The trap messages
+// keep `eval`'s form, one byte of the trap kind, padded with zeros to the site's length.
+
+import backend.abi.parts.Part
+import backend.abi.shape.Piece
+import backend.lir.inst.Class
+import backend.lir.lower.push_decimal
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import base.text.push_escaped
+import std.ascii
+
+/// A part of a call and the bits that travel in it.
+pub const PartBits = struct {
+    /// Where the bits travel.
+    pub part: Part,
+    /// The bytes of the piece: they give the class of the part.
+    pub bytes: u32,
+    /// The bits, zero-extended.
+    pub bits: u64,
+}
+
+// A trap message `eval` holds: its address there, its name and its length.
+const Message = struct {
+    at: u64,
+    name: Sym,
+    length: u32,
+}
+
+/// The fixture text of a lowered program and of the calls made of it.
+pub const Native = struct {
+    /// The functions and the data objects.
+    program: List(u8),
+    /// The `run` lines.
+    runs: List(u8),
+    messages: List(Message),
+    /// False once the program needs what only `eval` gives it.
+    pub possible: bool,
+    /// The `run` lines written.
+    pub count: usize,
+
+    /// An empty fixture.
+    pub fn init(alloc: Allocator) Native {
+        Native {
+            program: List(u8).init(alloc),
+            runs: List(u8).init(alloc),
+            messages: List(Message).init(alloc),
+            possible: true,
+            count: 0,
+        }
+    }
+
+    /// Frees the text.
+    pub fn deinit(self: Native) void {
+        let Native { program, runs, messages, possible: _, count: _ } = self
+        program.deinit()
+        runs.deinit()
+        messages.deinit()
+    }
+
+    /// Appends the text of a lowered function (`backend.lir.text.Printer` writes it).
+    pub fn add_function(self: &mut Native, text: []u8) AllocError!void {
+        self.program.extend_from_slice(text)
+    }
+
+    /// A data object of `size` zero bytes.
+    pub fn add_zeros(self: &mut Native, ctx: &Ctx, name: Sym, size: u64) Stop!void {
+        self.data_head(ctx, name)?
+        self.program.extend_from_slice(" zero ")?
+        push_decimal(&mut self.program, size.max(1))?
+        self.program.push(b'\n')?
+        Ok()
+    }
+
+    /// The trap message `name`, at `at` in `eval`: `length` bytes, the first the trap `kind`.
+    pub fn add_message(
+        self: &mut Native,
+        ctx: &Ctx,
+        at: u64,
+        name: Sym,
+        length: u32,
+        kind: u8,
+    ) Stop!void {
+        for known in self.messages.as_slice() { if known.name == name { return Ok() } }
+        self.messages.push(Message { at, name, length })?
+        self.data_head(ctx, name)?
+        self.program.extend_from_slice(" = \"")?
+        defer var bytes = message_bytes(ctx, length, kind)?
+        push_escaped(&mut self.program, bytes.as_slice())?
+        self.program.extend_from_slice("\"\n")?
+        Ok()
+    }
+
+    /// A call of `entry` with `args` that returned `results`.
+    pub fn add_return(
+        self: &mut Native,
+        ctx: &Ctx,
+        entry: Sym,
+        args: []PartBits,
+        results: []PartBits,
+    ) Stop!void {
+        self.run_head(ctx, entry, args)?
+        self.runs.extend_from_slice(" -> returns ")?
+        parts(&mut self.runs, results)?
+        self.end_run()
+    }
+
+    /// A call of `entry` with `args` that trapped with the message at `at` in `eval`; `false`
+    /// when no message is there, and nothing is written.
+    pub fn add_trap(
+        self: &mut Native,
+        ctx: &Ctx,
+        entry: Sym,
+        args: []PartBits,
+        at: u64,
+        kind: u8,
+    ) Stop!bool {
+        var length: ?u32 = None
+        for known in self.messages.as_slice() { if known.at == at { length = Some(known.length) } }
+        let Some(bytes) = length else { return Ok(false) }
+        self.run_head(ctx, entry, args)?
+        self.runs.extend_from_slice(" -> traps \"")?
+        defer var message = message_bytes(ctx, bytes, kind)?
+        push_escaped(&mut self.runs, message.as_slice())?
+        self.runs.push(b'"')?
+        self.end_run()?
+        Ok(true)
+    }
+
+    /// Marks the program as one the processor cannot run.
+    pub fn give_up(self: &mut Native) { self.possible = false }
+
+    /// Appends the whole fixture, the program then the runs, to `out`.
+    pub fn copy_into(self: &Native, out: &mut List(u8)) AllocError!void {
+        out.extend_from_slice(self.program.as_slice())?
+        out.extend_from_slice(self.runs.as_slice())
+    }
+
+    // `data @"NAME" align 16`.
+    fn data_head(self: &mut Native, ctx: &Ctx, name: Sym) Stop!void {
+        self.program.extend_from_slice("data ")?
+        symbol(&mut self.program, ctx, name)?
+        self.program.extend_from_slice(" align 16")?
+        Ok()
+    }
+
+    // `run @"ENTRY" (ARGS)`.
+    fn run_head(self: &mut Native, ctx: &Ctx, entry: Sym, args: []PartBits) Stop!void {
+        self.runs.extend_from_slice("run ")?
+        symbol(&mut self.runs, ctx, entry)?
+        self.runs.push(b' ')?
+        parts(&mut self.runs, args)?
+        Ok()
+    }
+
+    fn end_run(self: &mut Native) Stop!void {
+        self.runs.push(b'\n')?
+        self.count += 1
+        Ok()
+    }
+}
+
+/// True when every piece of `pieces` travels by value in a register or a stack slot: none carries
+/// the address of a copy.
+pub fn by_value(pieces: []Piece) bool {
+    for piece in pieces {
+        if piece.copy { return false }
+        if piece.part is .Sret { return false }
+    }
+    true
+}
+
+// A message of `length` bytes: the trap kind, then zeros.
+fn message_bytes(ctx: &Ctx, length: u32, kind: u8) Stop!List(u8) {
+    var bytes = List(u8).init(ctx.alloc())
+    errdefer bytes.deinit()
+    bytes.push(kind)?
+    for _ in 1..length.max(1) { bytes.push(0)? }
+    Ok(bytes)
+}
+
+// `@"NAME"`: the quoted form takes any name.
+fn symbol(out: &mut List(u8), ctx: &Ctx, name: Sym) Stop!void {
+    out.extend_from_slice("@\"")?
+    push_escaped(out, ctx.symbols.text(name))?
+    out.push(b'"')?
+    Ok()
+}
+
+// `(PART = 0xBITS:CLASS, ...)`.
+fn parts(out: &mut List(u8), values: []PartBits) Stop!void {
+    out.push(b'(')?
+    for (index, value) in values.enumerate() {
+        if index > 0 { out.extend_from_slice(", ")? }
+        part_name(out, value.part)?
+        out.extend_from_slice(" = ")?
+        // Signed decimal: the reader takes a number of 64 bits whatever the class.
+        let signed = value.bits.bit_cast(i64)
+        if signed < 0 { out.push(b'-')? }
+        push_decimal(out, if signed < 0 { 0 -% value.bits } else { value.bits })?
+        out.push(b':')?
+        push_class(out, class_of(value))?
+    }
+    out.push(b')')?
+    Ok()
+}
+
+fn part_name(out: &mut List(u8), part: Part) Stop!void {
+    let (word, number): ([]u8, u64) = match part {
+        .Int(k) => ("int ", k as u64),
+        .Float(k) => ("float ", k as u64),
+        .Stack(offset) => ("stack ", offset as u64),
+        .Sret => ("sret", u64.MAX),
+    }
+    out.extend_from_slice(word)?
+    if number != u64.MAX { push_decimal(out, number)? }
+    Ok()
+}
+
+// The class of a part: a float register's by its bytes, else an integer of its bytes.
+fn class_of(value: PartBits) Class {
+    let float = value.part is .Float(_)
+    match value.bytes {
+        1 => .I8,
+        2 => .I16,
+        4 => if float { .F32 } else { .I32 },
+        _ => if float { .F64 } else { .I64 },
+    }
+}
+
+// The name of `class` in the text form: its variant's name in lower case (`I64` is `i64`).
+fn push_class(out: &mut List(u8), class: Class) Stop!void {
+    comptime for v in Class.variants {
+        if @tag_of(&class) == v.tag {
+            for byte in v.name { out.push(ascii.to_lower(byte))? }
+        }
+    }
+    Ok()
+}

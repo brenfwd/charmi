@@ -14,6 +14,10 @@
 // is left to a trap, so the lowered code checks each (`backend.lir.lower_check`); a trap site's
 // message is one byte, its kind, which tells which kind of trap stopped a run.
 //
+// The generated programs go one step further: every call `eval` made of them by value is made
+// again on the processor, the lowered code compiled for x86-64, linked and run
+// (`backend.crossrun.native_test`, `backend.x86_64.harness_test.run_fixture_natively`).
+//
 // A line is not run, and is counted by why, when:
 // - it expects a failure no obligation describes (a dead or uninitialized read, a quota of the
 //   interpreter, ...), which only compile-time evaluation detects;
@@ -26,10 +30,13 @@ import backend.abi.runtime
 import backend.abi.runtime.TrapKind
 import backend.abi.shape.CallShape
 import backend.abi.vtable.TableLayout
+import backend.crossrun.native_test.Native
+import backend.crossrun.native_test.PartBits
+import backend.crossrun.native_test.by_value
 import backend.crossrun.support.define_support
 import backend.lir.eval.Eval
 import backend.lir.function.Function
-import backend.lir.lower.Env
+import backend.lir.lower.Env as LowerEnv
 import backend.lir.lower.Names
 import backend.lir.lower.lower
 import backend.lir.lower.push_decimal
@@ -42,6 +49,10 @@ import backend.lir.lower_suite_test
 import backend.lir.lower_suite_test.answered
 import backend.lir.lower_suite_test.name_program
 import backend.lir.ops.Fault
+import backend.lir.text.Printer as LirPrinter
+import backend.obj.toolchain_test.StaticLink
+import backend.x86_64.harness_test.run_fixture_natively
+import backend.x86_64.machine.X86
 import base.ctx.Ctx
 import base.stop.Stop
 import base.store.Store
@@ -63,8 +74,10 @@ import interp.run.Request
 import interp.run.run as interp_run
 import interp.trap.Quotas
 import interp.trap.Trap
+import std.fs.TempDir
 import std.mem
 import std.testing
+import targets.features.Features
 import targets.target.Target
 import types.classify
 import types.facts.AssocConst
@@ -80,6 +93,15 @@ import types.text.Printer
 // The size of the property test: generated functions, and runs of each.
 const GENERATED_FUNCTIONS: usize = 80
 const GENERATED_CHECKS: usize = 4
+
+// The bytes of the word the stack checks compare with: 0 in a test, so no stack is too deep.
+const STACK_LOW_BYTES: u64 = 8
+
+// The seed of the programs run on the processor: other programs than the property test's.
+const NATIVE_SEED: u64 = 0x2545_F491_4F6C_DD1D
+
+// The bytes of a trap message: the trap kind.
+const MESSAGE_BYTES: u32 = 1
 
 // The instructions one run may execute.
 const RUN_FUEL: u64 = 100_000_000
@@ -187,7 +209,7 @@ fn line_of(text: []u8, number: usize) ?Line {
 
 // A program lowered and linked: the machine, the functions it runs, and what names them.
 const Machine = struct {
-    env: &Env,
+    env: &LowerEnv,
     oracle: &Oracle,
     functions: []Function,
     // The number of each CIR function among `functions`; `None` for one not lowered.
@@ -307,7 +329,7 @@ fn read_bits(eval: &Eval, at: u64, size: u64) !u128 {
 }
 
 // True when a piece of one of `values` is an address.
-fn any_address(ctx: &Ctx, env: &Env, values: []ValueId) Stop!bool {
+fn any_address(ctx: &Ctx, env: &LowerEnv, values: []ValueId) Stop!bool {
     defer var pieces = List(Leaf).init(ctx.alloc())
     for value in values { leaves(ctx, env.types, env.layouts, value, &mut pieces)? }
     for piece in pieces.as_slice() {
@@ -343,7 +365,7 @@ fn define_program_data(
 }
 
 // The shape of the tables of `iface`.
-fn table_layout(ctx: &Ctx, env: &Env, iface: TypeId) Stop!TableLayout {
+fn table_layout(ctx: &Ctx, env: &LowerEnv, iface: TypeId) Stop!TableLayout {
     let embeds = if env.types.shape(ctx, iface)? is Some(.Interface(shape)) {
         shape.embeds.len
     } else {
@@ -464,16 +486,34 @@ fn call(
     args: []ValueId,
     number: usize,
     fuel: u64,
+    native: &mut Native,
 ) !Gave {
     let lowered = *(m.lowered.get(callee.index) ?? &None) ?? return Err(error.Refused)
     let f = m.functions.get(lowered as usize) ?? return Err(error.Refused)
     let fn_ty = m.env.types.type_of(callee.value)
     let shape = call_shape(ctx, m.env.types, m.env.layouts, fn_ty, &[])?
     eval.parts.clear()
+    defer var handed = List(PartBits).init(ctx.alloc())
     for (k, value) in args.enumerate() {
         let bytes = scratch_value(ctx, m, eval, "arg.", number * 64 + k, value)?
-        hand_over(eval, &shape, k, bytes)?
+        hand_over(eval, &shape, k, bytes, &mut handed)?
     }
+    let gave = run_call(ctx, m, eval, f, &shape, fn_ty, number, fuel)?
+    record(ctx, eval, native, f.name, &shape, handed.as_slice(), gave)?
+    Ok(gave)
+}
+
+// Runs `f`, whose arguments are handed over, by `shape`: what it gave.
+fn run_call(
+    ctx: &Ctx,
+    m: &Machine,
+    eval: &mut Eval,
+    f: &Function,
+    shape: &CallShape,
+    fn_ty: TypeId,
+    number: usize,
+    fuel: u64,
+) !Gave {
     let .Fn(key) = m.env.types.key(fn_ty) else { return Err(error.Refused) }
     let out = scratch(ctx, eval, "result.", number, size_of(ctx, m.env.layouts, key.result)?)?
     if shape.result_pointer is Some(part) { put(eval, part, out)? }
@@ -501,14 +541,59 @@ fn call(
     Ok(.Returned(out))
 }
 
-// Hands argument `index`, whose bytes are at `bytes`, to the callee by its pieces.
-fn hand_over(eval: &mut Eval, shape: &CallShape, index: usize, bytes: u64) !void {
+// Records for the processor the call of `entry` with the arguments `handed`, when everything of
+// it travels by value and it returned or trapped.
+fn record(
+    ctx: &Ctx,
+    eval: &Eval,
+    native: &mut Native,
+    entry: Sym,
+    shape: &CallShape,
+    handed: []PartBits,
+    gave: Gave,
+) !void {
+    if not native.possible or shape.result_pointer is Some(_) { return Ok() }
+    for index in 0..shape.params.len { if not by_value(shape.param(index)) { return Ok() } }
+    match gave {
+        .Returned(out) => {
+            if not by_value(shape.result_pieces()) { return Ok() }
+            defer var results = List(PartBits).init(ctx.alloc())
+            for piece in shape.result_pieces() {
+                let bits = read_bits(eval, out + piece.offset as u64, piece.bytes as u64)?
+                results.push(PartBits {
+                    part: piece.part,
+                    bytes: piece.bytes,
+                    bits: bits.truncate(u64)
+                })?
+            }
+            native.add_return(ctx, entry, handed, results.as_slice())?
+        },
+        .Trapped(_) => {
+            let at = eval.trap_address() ?? return Ok()
+            let kind = read_bits(eval, at, 1)?.truncate(u8)
+            _ = native.add_trap(ctx, entry, handed, at, kind)?
+        },
+        .Undefined(_) => {},
+    }
+    Ok()
+}
+
+// Hands argument `index`, whose bytes are at `bytes`, to the callee by its pieces; the bits of
+// each piece that travels by value into `handed`.
+fn hand_over(
+    eval: &mut Eval,
+    shape: &CallShape,
+    index: usize,
+    bytes: u64,
+    handed: &mut List(PartBits),
+) !void {
     for piece in shape.param(index) {
         if piece.copy {
             put(eval, piece.part, bytes)?
             continue
         }
         let value = read_bits(eval, bytes + piece.offset as u64, piece.bytes as u64)?
+        handed.push(PartBits { part: piece.part, bytes: piece.bytes, bits: value.truncate(u64) })?
         match piece.part {
             .Stack(offset) => write_bits(
                 eval,
@@ -634,6 +719,7 @@ fn run_line(
     line: &Line,
     tally: &mut Tally,
     wrong: &mut List(u8),
+    native: &mut Native,
 ) !void {
     if *(line.expected.get(0) ?? &0) == b'!' and
         not checked_name(line.expected.slice(2, line.expected.len) ?? "") {
@@ -665,6 +751,7 @@ fn run_line(
         args.as_slice(),
         line.number,
         fuel,
+        native,
     )?
     if gave is .Undefined(.UnknownSymbol) {
         tally.outside += 1
@@ -699,15 +786,17 @@ fn run_fixture(
     lines: []u8,
     tally: &mut Tally,
     wrong: &mut List(u8),
-) !void {
-    defer var kit = Kit.init(alloc)?
+    fixture: &mut List(u8),
+) !Recorded {
+    defer var owned = Kit.init(alloc)?
+    let kit = &owned
     let reading = kit.ctx()
-    let read = parse_fixture(&reading, &kit, text)
+    let read = parse_fixture(&reading, kit, text)
     _ = reading.finish()
     defer var parsed = read?
     let target = Target.init(.X86_64Linux)
     defer let store = Store.init()
-    let types = types_of(&kit, &parsed.defs)
+    let types = types_of(kit, &parsed.defs)
     let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
     // Before the job: a job's context may keep what it is handed until it ends.
     var functions = List(Function).init(alloc)
@@ -725,14 +814,23 @@ fn run_fixture(
     defer _ = ctx.finish()
     defer var names = Names.init(alloc)
     defer var frozen = List(ValueId).init(alloc)
-    name_program(&ctx, &kit, &parsed.program, &types, &mut names, &mut frozen)?
-    let env = Env { types: &types, layouts: &layouts, names: &names }
+    name_program(&ctx, kit, &parsed.program, &types, &mut names, &mut frozen)?
+    let env = LowerEnv { types: &types, layouts: &layouts, names: &names }
     defer var eval = Eval.init(alloc)?
     define_support(&ctx, &mut eval)?
     defer var lowered = List(?u32).init(alloc)
-    lower_program(&ctx, &env, &parsed.program, &mut eval, &mut functions, &mut lowered)?
+    // The fixture for the processor, written from the lowered program and the calls.
+    defer var recording = Native.init(alloc)
+    let native = &mut recording
+    let program = &parsed.program
+    lower_program(&ctx, &env, program, kit, &mut eval, native, &mut functions, &mut lowered)?
     eval.link(functions.as_slice())?
-    _ = define_zeros(&ctx, &mut eval, ctx.symbols.intern(runtime.STACK_LOW)?, 8)?
+    print_functions(&ctx, kit, functions.as_slice(), native)?
+    let stack_low = ctx.symbols.intern(runtime.STACK_LOW)?
+    _ = define_zeros(&ctx, &mut eval, stack_low, STACK_LOW_BYTES)?
+    native.add_zeros(&ctx, stack_low, STACK_LOW_BYTES)?
+    // Their bytes hold `eval`'s addresses.
+    if frozen.len() > 0 or parsed.program.vtable_count() > 0 { native.give_up() }
     let m = Machine {
         env: &env,
         oracle: &oracle,
@@ -740,8 +838,15 @@ fn run_fixture(
         lowered: lowered.as_slice()
     }
     define_program_data(&ctx, &m, &mut eval, &parsed.program, frozen.as_slice())?
-    run_lines(&ctx, &kit, &parsed.program, &m, &mut eval, lines, tally, wrong)?
-    Ok()
+    run_lines(&ctx, kit, &parsed.program, &m, &mut eval, lines, tally, wrong, native)?
+    recording.copy_into(fixture)?
+    Ok(Recorded { possible: recording.possible, count: recording.count })
+}
+
+// Whether the processor can run the program, and the runs recorded for it.
+const Recorded = struct {
+    possible: bool,
+    count: usize,
 }
 
 // The decisions of every function of `program`, all deferred groups run.
@@ -849,6 +954,7 @@ fn run_lines(
     text: []u8,
     tally: &mut Tally,
     wrong: &mut List(u8),
+    native: &mut Native,
 ) !void {
     var number: usize = 0
     var start: usize = 0
@@ -856,7 +962,7 @@ fn run_lines(
         let end = index_from(text, "\n", start) ?? text.len
         number += 1
         if line_of(text.slice(start, end) ?? "", number) is Some(line) {
-            if run_line(ctx, kit, program, m, eval, &line, tally, wrong) is Err(e) {
+            if run_line(ctx, kit, program, m, eval, &line, tally, wrong, native) is Err(e) {
                 note(wrong, &line, "stopped the test")?
                 return Err(e)
             }
@@ -866,13 +972,26 @@ fn run_lines(
     Ok()
 }
 
+// Appends the text of each lowered function to the fixture for the processor.
+fn print_functions(ctx: &Ctx, kit: &Kit, functions: []Function, native: &mut Native) Stop!void {
+    let printer = LirPrinter.init(ctx, &kit.pool, &kit.decls)
+    for f in functions {
+        defer var printed = List(u8).init(ctx.alloc())
+        printer.write_function(&mut printed, f)?
+        native.add_function(printed.as_slice())?
+    }
+    Ok()
+}
+
 // Lowers every function of `program` code generation accepts into `functions`, recording the
 // number of each in `lowered`, and defines the data the lowering asks for in `eval`.
 fn lower_program(
     ctx: &Ctx,
-    env: &Env,
+    env: &LowerEnv,
     program: &Program,
+    kit: &Kit,
     eval: &mut Eval,
+    native: &mut Native,
     functions: &mut List(Function),
     lowered: &mut List(?u32),
 ) !void {
@@ -883,6 +1002,8 @@ fn lower_program(
         for found in broken.as_slice() { refused = refused or found.function == index }
         if refused {
             lowered.push(None)?
+            // A function that calls it would not link.
+            native.give_up()
             continue
         }
         defer var proofs = answered(ctx.alloc(), function, true)?
@@ -896,16 +1017,21 @@ fn lower_program(
             return Err(error.OutOfMemory)
         }
         lowered.push(Some(at.truncate(u32)))?
+        // The message is the trap kind, one byte (`eval` reads it back).
+        let f = functions.get_mut(at) ?? continue
+        for row in traps.as_slice() { _ = f.set_message_length(row.site, MESSAGE_BYTES) }
         let f = functions.get(at) ?? continue
         for row in traps.as_slice() {
             let site = f.trap(row.site) ?? continue
             let message = f.symbol(site.message) ?? continue
             // One byte, the kind: the run's trap address tells which site stopped it.
-            let addr = define_zeros(ctx, eval, message.name, 1)?
+            let addr = define_zeros(ctx, eval, message.name, MESSAGE_BYTES as u64)?
             eval.mem.store(addr, 1, row.kind as u64)?
+            native.add_message(ctx, addr, message.name, site.length, row.kind as u8)?
         }
         for object in data.as_slice() {
             _ = define_zeros(ctx, eval, object.name, object.size as u64)?
+            native.add_zeros(ctx, object.name, object.size as u64)?
         }
     }
     Ok()
@@ -925,7 +1051,10 @@ test "the run lines of the interpreter's fixtures give the same on the lowered c
 ) {
     var tally = Tally.ZERO
     defer var wrong = List(u8).init(alloc)
-    for (_, text) in &FIXTURES { run_fixture(alloc, text, text, &mut tally, &mut wrong)? }
+    for (_, text) in &FIXTURES {
+        defer var fixture = List(u8).init(alloc)
+        _ = run_fixture(alloc, text, text, &mut tally, &mut wrong, &mut fixture)?
+    }
     expect_tally(
         alloc,
         &tally,
@@ -943,7 +1072,10 @@ test "every function of every CIR fixture with integer and bool parameters agree
         defer var checks = List(u8).init(alloc)
         checks_of(alloc, text, &mut tally, &mut checks)?
         let before = wrong.len()
-        if run_fixture(alloc, text, checks.as_slice(), &mut tally, &mut wrong) is Err(_) {
+        defer var fixture = List(u8).init(alloc)
+        if run_fixture(alloc, text, checks.as_slice(), &mut tally, &mut wrong, &mut fixture) is Err(
+            _
+        ) {
             wrong.extend_from_slice("stopped: ")?
         }
         if wrong.len() > before {
@@ -968,11 +1100,49 @@ test "generated programs give on the lowered code what the interpreter gives" (a
     lower_gen_test.program(&mut rng, .Everything, GENERATED_FUNCTIONS, GENERATED_CHECKS, &mut text)?
     var tally = Tally.ZERO
     defer var wrong = List(u8).init(alloc)
-    run_fixture(alloc, text.as_slice(), text.as_slice(), &mut tally, &mut wrong)?
+    defer var fixture = List(u8).init(alloc)
+    _ = run_fixture(alloc, text.as_slice(), text.as_slice(), &mut tally, &mut wrong, &mut fixture)?
     expect_tally(
         alloc,
         &tally,
         wrong.as_slice(),
         "run 320; not run: other traps 0, refused functions 0, addresses 0, calls outside 0, functions unchecked 0",
     )?
+}
+
+test "generated programs give on the processor what they give under eval" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    defer let link = StaticLink.find(env, alloc)?
+    var rng = Rng { state: NATIVE_SEED }
+    defer var text = List(u8).init(alloc)
+    lower_gen_test.program(&mut rng, .Everything, GENERATED_FUNCTIONS, GENERATED_CHECKS, &mut text)?
+    var tally = Tally.ZERO
+    defer var wrong = List(u8).init(alloc)
+    defer var fixture = List(u8).init(alloc)
+    let native = run_fixture(
+        alloc,
+        text.as_slice(),
+        text.as_slice(),
+        &mut tally,
+        &mut wrong,
+        &mut fixture,
+    )?
+    testing.expect_eq([]u8, "", wrong.as_slice())?
+    expect native.possible
+    let machine = X86.init(Features.empty())
+    let got = run_fixture_natively(
+        env,
+        alloc,
+        &dir,
+        &link,
+        "generated",
+        fixture.as_slice(),
+        &machine,
+    )?
+    testing.expect_eq(usize, native.count, got.runs)?
+    testing.expect_eq(usize, 0, got.wrong)?
+    testing.expect(got.runs - got.skipped > got.runs / 2)?
 }

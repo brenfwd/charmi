@@ -15,32 +15,23 @@
 
 import backend.lir.caps.Capabilities
 import backend.lir.fixture_test.Fixture
-import backend.lir.fixture_test.PartValue
-import backend.lir.fixture_test.Run
 import backend.lir.fixture_test.check
-import backend.lir.fixture_test.read_fixture
 import backend.lir.function.Function
-import backend.lir.ops.Fault
 import backend.lir.read.Failure
 import backend.native.compile.compile
-import backend.obj.toolchain_test.StaticLibc
-import backend.obj.toolchain_test.find_libc
-import backend.obj.toolchain_test.find_tool
-import backend.obj.toolchain_test.joined
+import backend.obj.toolchain_test.StaticLink
 import backend.x86_64.harness_test.Plan
-import backend.x86_64.harness_test.Record
-import backend.x86_64.harness_test.TRAP_STATUS
+import backend.x86_64.harness_test.fixture_of
 import backend.x86_64.harness_test.harness_functions
-import backend.x86_64.harness_test.harness_object
-import backend.x86_64.harness_test.read_records
-import backend.x86_64.harness_test.read_u64
+import backend.x86_64.harness_test.object_bytes
+import backend.x86_64.harness_test.read_or_say
+import backend.x86_64.harness_test.run_fixture_natively
 import backend.x86_64.machine.X86
 import base.ctx.Ctx
 import base.stop.Stop
 import base.testctx.TestCtx
 import std.fs.TempDir
 import std.mem
-import std.process.Command
 import std.testing
 import targets.features.Feature
 import targets.features.Features
@@ -54,41 +45,6 @@ const FIXTURES: [_]([]u8, []u8) = [
     ("stress", @embed_file("../native/fixtures/stress.lir")),
     ("x86", X86_FIXTURE),
 ]
-// The signals that stop a process: an arithmetic fault, an illegal instruction, a fault of
-// memory.
-const SIGFPE: u32 = 8
-const SIGILL: u32 = 4
-const SIGSEGV: u32 = 11
-
-// What one fixture made on one machine.
-const Outcome = struct {
-    runs: usize,
-    skipped: usize,
-    wrong: usize,
-}
-
-// The tools a link needs: `ld.lld` and LLVM-libc's start-up objects and libraries.
-const Tools = struct {
-    lld: List(u8),
-    libc: StaticLibc,
-
-    // This host's tools; `None` when either is not found.
-    fn find(env: &Env, alloc: Allocator) !?Tools {
-        let lib = find_libc(env, alloc)? ?? return Ok(None)
-        defer lib.deinit()
-        let lld = find_tool(env, alloc, "ld.lld", false)? ?? return Ok(None)
-        errdefer lld.deinit()
-        let libc = StaticLibc.init(alloc, lib.as_slice())?
-        Ok(Some(Tools { lld, libc }))
-    }
-
-    fn deinit(self: Tools) void {
-        let Tools { lld, libc } = self
-        lld.deinit()
-        libc.deinit()
-    }
-}
-
 // The machines the fixtures are made by, with a short name for the messages.  The host's adds
 // `ibt`, whose `endbr64` is a no-op where indirect-branch tracking is off.
 fn machines(host: Features) [3]([]u8, X86) {
@@ -118,16 +74,12 @@ fn host_features(env: &Env, alloc: Allocator) Features {
 
 test "every fixture run on the processor gives the result of eval" (env: &Env, dir: TempDir) {
     let alloc = env.allocator()
-    let tools = Tools.find(env, alloc)?
-        ?? return testing.skip(
-            "no ld.lld or LLVM-libc: set $CHARMI_LLVM_CONFIG and $CHARMI_LLVM_LIBC",
-        )
-    defer tools.deinit()
+    defer let link = StaticLink.find(env, alloc)?
     var wrong: usize = 0
     var runs: usize = 0
     for (machine_name, machine) in machines(host_features(env, alloc)) {
         for (name, text) in FIXTURES {
-            let got = run_fixture(env, alloc, &dir, &tools, name, text, &machine)?
+            let got = run_fixture_natively(env, alloc, &dir, &link, name, text, &machine)?
             if got.wrong > 0 {
                 env.eprintln(
                     "{} on {}: {} of {} runs wrong",
@@ -143,192 +95,6 @@ test "every fixture run on the processor gives the result of eval" (env: &Env, d
     }
     testing.expect_eq(0usize, wrong)?
     testing.expect(runs > 0)?
-}
-
-// Builds, links and runs one fixture; how its runs went.
-fn run_fixture(
-    env: &Env,
-    alloc: Allocator,
-    dir: &TempDir,
-    tools: &Tools,
-    name: []u8,
-    text: []u8,
-    machine: &X86,
-) !Outcome {
-    var plans = List(Plan).init(alloc)
-    defer plans.deinit()
-    defer let bytes = object_bytes(alloc, text, machine, &mut plans)?
-    defer let output = link_and_run(env, alloc, dir, tools, name, bytes.as_slice())?
-    defer let kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    let read = fixture_of(&kit, &ctx, text)
-    defer let fixture = TestCtx.result(Fixture, ctx, read)?
-    compare(env, alloc, name, &fixture, plans.as_slice(), output.as_slice())
-}
-
-// The object of the fixture `text` for `machine`, made in a fresh job and symbol table; the plans
-// of its runs go to `plans`.
-fn object_bytes(alloc: Allocator, text: []u8, machine: &X86, plans: &mut List(Plan)) !List(u8) {
-    defer let kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    let made = object_of(&kit, &ctx, text, machine, plans)
-    defer let bytes = TestCtx.result(List(u8), ctx, made)?
-    Ok(List(u8).from_slice(alloc, bytes.as_slice())?)
-}
-
-// The fixture read from `text`.
-fn fixture_of(kit: &Kit, ctx: &Ctx, text: []u8) Stop!Fixture {
-    var failure: ?Failure = None
-    read_or_say(kit, ctx, text, &mut failure)
-}
-
-// The fixture read from `text`; why it is refused into `failure`.
-fn read_or_say(kit: &Kit, ctx: &Ctx, text: []u8, failure: &mut ?Failure) Stop!Fixture {
-    let read = read_fixture(ctx, &kit.pool, &kit.decls, text, failure)?
-    let Some(fixture) = read else { return Err(ctx.bug("test: the fixture is refused")) }
-    Ok(fixture)
-}
-
-// The ELF object of the fixture in `text` for `machine`.
-fn object_of(kit: &Kit, ctx: &Ctx, text: []u8, machine: &X86, plans: &mut List(Plan)) Stop!List(
-    u8,
-) {
-    let fixture = fixture_of(kit, ctx, text)?
-    defer fixture.deinit()
-    var built = harness_functions(ctx, &fixture, plans)?
-    defer built.deinit()
-    let bytes = harness_object(ctx, &fixture, &built, machine)?
-    defer bytes.deinit()
-    Ok(List(u8).from_slice(ctx.alloc(), bytes.as_slice())?)
-}
-
-// Writes `NAME.o`, links `NAME.exe` and runs it; its standard output.
-fn link_and_run(
-    env: &Env,
-    alloc: Allocator,
-    dir: &TempDir,
-    tools: &Tools,
-    name: []u8,
-    object: []u8,
-) !List(u8) {
-    defer let obj = joined(alloc, &[name, ".o"])?
-    defer let exe = joined(alloc, &[name, ".exe"])?
-    defer let obj_path = dir.join(alloc, obj.as_slice())?
-    defer let exe_path = dir.join(alloc, exe.as_slice())?
-    env.fs().write_file(obj_path.as_slice(), object)?
-    let c = &tools.libc
-    let argv = [
-        tools.lld.as_slice(),
-        "-static",
-        "-o",
-        exe_path.as_slice(),
-        c.crt1.as_slice(),
-        c.crti.as_slice(),
-        obj_path.as_slice(),
-        c.libc.as_slice(),
-        c.libm.as_slice(),
-        c.builtins.as_slice(),
-        c.crtn.as_slice(),
-    ]
-    defer let linked = env.spawner().output(alloc, &Command.init(&argv))?
-    if not linked.status.success() or linked.stderr.len() > 0 {
-        env.eprintln("ld.lld refused {}: {}", obj.as_slice(), linked.stderr.as_slice())
-        return Err(testing.fail("the object does not link"))
-    }
-    defer let ran = env.spawner().output(alloc, &Command.init(&[exe_path.as_slice()]))?
-    if not ran.status.success() {
-        env.eprintln("{} failed: {:?} {}", exe.as_slice(), ran.status, ran.stderr.as_slice())
-        return Err(testing.fail("the harness did not finish"))
-    }
-    Ok(List(u8).from_slice(alloc, ran.stdout.as_slice())?)
-}
-
-// Compares each live run's record with what the fixture expects.
-fn compare(
-    env: &Env,
-    alloc: Allocator,
-    name: []u8,
-    fixture: &Fixture,
-    plans: []Plan,
-    output: []u8,
-) !Outcome {
-    var live: usize = 0
-    for plan in plans { if plan == .Live { live += 1 } }
-    var records = List(Record).init(alloc)
-    defer records.deinit()
-    if not read_records(output, live, &mut records)? {
-        env.eprintln("{}: the output of {} bytes is cut short", name, output.len)
-        return Err(testing.fail("the harness's output is not whole"))
-    }
-    var outcome = Outcome { runs: plans.len, skipped: plans.len - live, wrong: 0 }
-    var at: usize = 0
-    for (index, run) in fixture.runs().enumerate() {
-        if *(plans.get(index) ?? &Plan.Skipped) == .Skipped { continue }
-        let record = *(records.get(at) ?? continue)
-        at += 1
-        if not as_expected(fixture, &run, record, output) {
-            outcome.wrong += 1
-            env.eprintln("{}: run {} ended with status {}", name, index + 1, record.status)
-        }
-    }
-    Ok(outcome)
-}
-
-// True when `record` is how `run` must end.
-fn as_expected(fixture: &Fixture, run: &Run, record: Record, output: []u8) bool {
-    let payload = match record.payload {
-        Some((start, end)) => output.slice(start, end) ?? &[],
-        None => &[],
-    }
-    match run.expected {
-        .Returns(span) => exited(record.status) == Some(0) and
-            returned(fixture, fixture.parts_of(span), run, payload),
-        .Traps(span) => exited(record.status) == Some(TRAP_STATUS.truncate(u32)) and
-            payload == fixture.bytes_of(span),
-        .Undefined(fault) => record.payload is None and
-            signal(record.status) == Some(signal_of(fault)),
-    }
-}
-
-// True when `payload` holds the results `wanted` (8 bytes each) and the bytes `run` leaves.
-fn returned(fixture: &Fixture, wanted: []PartValue, run: &Run, payload: []u8) bool {
-    for (k, want) in wanted.enumerate() {
-        let got = read_u64(payload, 8 * k) ?? return false
-        let ok = match want.value {
-            .Bits(bits) => got & want.class.mask() == bits & want.class.mask(),
-            .Address(_, _) => got == 0,
-        }
-        if not ok { return false }
-    }
-    let rest = payload.slice(8 * wanted.len, payload.len) ?? return false
-    match run.leaving {
-        Some(leaving) => rest == fixture.bytes_of(leaving.bytes),
-        None => rest.len == 0,
-    }
-}
-
-// The exit status of a process that exited, from its wait status.
-fn exited(status: u32) ?u32 {
-    if status & 0x7F != 0 { return None }
-    Some((status >> 8) & 0xFF)
-}
-
-// The signal that stopped a process, from its wait status.
-fn signal(status: u32) ?u32 {
-    let number = status & 0x7F
-    if number == 0 or number == 0x7F { return None }
-    Some(number)
-}
-
-// The signal a processor stops a program by for `fault`; 0 for a fault no processor shows.
-fn signal_of(fault: Fault) u32 {
-    match fault {
-        .DivisionByZero | .DivisionOverflow => SIGFPE,
-        .Unreachable => SIGILL,
-        .OutOfBounds | .StackOverflow => SIGSEGV,
-        .ConversionOutOfRange | .Overlap | .Misaligned | .MissingPart | .MissingResult => 0,
-        .BadCallee | .UnknownSymbol | .BadContext | .Invalid | .StepLimit => 0,
-    }
 }
 
 // The runs of `text` that `backend.lir.eval` makes another way than the fixture says.
