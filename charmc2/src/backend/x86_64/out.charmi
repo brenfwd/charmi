@@ -1,0 +1,199 @@
+// backend.x86_64.out: appending encoded instructions to a function's code, with their
+// relocations and the distances to labels; and the fix-up of those distances.
+//
+// Exports, each imported by name (`import backend.x86_64.out.Out`): `Out`, `patch_branch`,
+// `gpr`, `xmm`, `preg_of_gpr`, `preg_of_xmm`, `SCRATCH`, `FSCRATCH`, `TABLE_ENTRY`.
+//
+// Every byte of code goes through `Out.put` and its relatives, which hand the instruction to
+// `backend.x86_64.encode.encode`: nothing here or in the files that use it writes a raw byte.
+//
+// A distance to a label is written when the label is bound already and the short form reaches
+// it; otherwise the near form is written with its field zero and a `Fixup` whose form number
+// says where the field is: the low four bits its offset in the instruction, bit 4 a field of one
+// byte (else four).  The field is always the last bytes of the instruction, so the distance is
+// counted from the field's end.  `TABLE_ENTRY` is the form of a jump table entry: four bytes
+// holding the target less the entry's own offset.
+//
+// Registers.  A `PReg` is a general-purpose register's encoding number (0 to 15), or 16 plus an
+// SSE register's number.  `r11` and `xmm15` are the scratch registers an instruction's code may
+// use freely; no value is ever allocated to them.
+
+import backend.native.machine.PReg
+import backend.native.sink.Fixup
+import backend.native.sink.Label
+import backend.native.sink.RelocTarget
+import backend.native.sink.Sink
+import backend.native.sink.write_u32
+import backend.x86_64.encode.Encoded
+import backend.x86_64.encode.Inst
+import backend.x86_64.encode.Operand
+import backend.x86_64.encode.encode
+import backend.x86_64.forms.Op
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.Size
+import backend.x86_64.registers.Xmm
+import base.stop.Stop
+import std.testing.expect
+import targets.features.Features
+
+/// The integer scratch register.
+pub const SCRATCH: Gpr = Gpr.R11
+/// The float scratch register.
+pub const FSCRATCH: Xmm = Xmm.Xmm15
+/// The fix-up form of a jump table entry.
+pub const TABLE_ENTRY: u8 = 0x80
+// The form bit of a one-byte distance field.
+const SHORT_FIELD: u8 = 0x10
+// The first `PReg` number of the SSE registers.
+const XMM_BASE: u8 = 16
+
+/// The general-purpose register numbered `r`; `rax` for an SSE register's number.
+pub fn gpr(r: PReg) Gpr { Gpr.from_num(r.raw()) ?? Gpr.Rax }
+
+/// The SSE register numbered `r`; `xmm0` for a general-purpose register's number.
+pub fn xmm(r: PReg) Xmm { Xmm.from_num(r.raw() -% XMM_BASE) ?? Xmm.Xmm0 }
+
+/// The `PReg` of a general-purpose register.
+pub fn preg_of_gpr(reg: Gpr) PReg { PReg.try_from(reg.num()) ?? PReg.MIN }
+
+/// The `PReg` of an SSE register.
+pub fn preg_of_xmm(reg: Xmm) PReg { PReg.try_from(XMM_BASE + reg.num()) ?? PReg.MIN }
+
+/// Where instructions are appended: the code of one function, for a CPU with `features`.
+pub const Out = struct {
+    pub sink: &mut Sink,
+    pub features: Features,
+
+    /// Appends `inst` and records its relocation; its encoding.
+    pub fn put(self: &mut Out, inst: Inst) Stop!Encoded {
+        let code = encode(&inst, self.features).ok() ?? return Err(.Bug)
+        let start = self.sink.offset()
+        self.sink.put_bytes(code.as_slice())?
+        if code.reloc is Some(r) {
+            self.sink.reloc(start + r.at as u32, r.kind, .Symbol(r.symbol), r.addend)?
+        }
+        Ok(code)
+    }
+
+    /// `op size a`.
+    pub fn op1(self: &mut Out, op: Op, size: Size, a: Operand) Stop!void {
+        _ = self.put(Inst.of1(op, size, a))?
+        Ok()
+    }
+
+    /// `op size a, b`.
+    pub fn op2(self: &mut Out, op: Op, size: Size, a: Operand, b: Operand) Stop!void {
+        _ = self.put(Inst.of2(op, size, a, b))?
+        Ok()
+    }
+
+    /// `op size a, b, c`.
+    pub fn op3(self: &mut Out, op: Op, size: Size, a: Operand, b: Operand, c: Operand) Stop!void {
+        _ = self.put(Inst.of3(op, size, a, b, c))?
+        Ok()
+    }
+
+    /// `lock op size a, b`.
+    pub fn locked(self: &mut Out, op: Op, size: Size, a: Operand, b: Operand) Stop!void {
+        _ = self.put(Inst.of2(op, size, a, b).locked())?
+        Ok()
+    }
+
+    /// `op` without operands.
+    pub fn op0(self: &mut Out, op: Op, size: Size) Stop!void {
+        _ = self.put(Inst.of0(op, size))?
+        Ok()
+    }
+
+    /// A jump (`Jmp` or `Jcc`) to `label`: short when the label is bound and near enough.
+    pub fn jump(self: &mut Out, op: Op, label: Label) Stop!void {
+        let start = self.sink.offset()
+        if self.sink.bound(label) is Some(target) {
+            let short = encode(&Inst.of1(op, .B64, .Rel8(0)), self.features).ok()
+                ?? return Err(.Bug)
+            let distance = (target as i64) -
+                (start as i64 + short.as_slice().len.truncate(u32) as i64)
+            if distance >= -128 and distance < 128 {
+                return self.op1(op, .B64, .Rel8(distance.truncate(i8)))
+            }
+        }
+        self.to_label(Inst.of1(op, .B64, .Rel32(0)), label)
+    }
+
+    /// Appends `inst`, whose distance field (a `Rel32` or a `rip`-relative `Mem.rip`) is
+    /// filled when `label` is bound.
+    pub fn to_label(self: &mut Out, inst: Inst, label: Label) Stop!void {
+        let start = self.sink.offset()
+        let code = self.put(inst)?
+        let field = code.patch ?? return Err(.Bug)
+        if field.at as usize + field.width as usize != code.as_slice().len { return Err(.Bug) }
+        let short = if field.width == 1 { SHORT_FIELD } else { 0 }
+        self.sink.fixup(start, label, field.at | short)
+    }
+
+    /// A jump table entry for `label`, four bytes filled when it is bound.
+    pub fn table_entry(self: &mut Out, label: Label) Stop!void {
+        let at = self.sink.offset()
+        self.sink.put_u32(0)?
+        self.sink.fixup(at, label, TABLE_ENTRY)
+    }
+
+    /// `mov` of a 64-bit constant into `dst` in the shortest form.
+    pub fn load_const(self: &mut Out, dst: Gpr, value: i64) Stop!void {
+        if value == 0 { return self.op2(.Xor, .B32, .Gpr(dst), .Gpr(dst)) }
+        if value >= 0 and value <= 0xFFFF_FFFF {
+            return self.op2(.Mov, .B32, .Gpr(dst), .Imm(value))
+        }
+        if value >= -0x8000_0000 and value < 0 {
+            return self.op2(.Mov, .B64, .Gpr(dst), .Imm(value))
+        }
+        self.op2(.Movabs, .B64, .Gpr(dst), .Imm(value))
+    }
+
+    /// A call of `to`, which is not a symbol of the function's table (the trap routine).
+    pub fn call_routine(self: &mut Out, to: RelocTarget) Stop!void {
+        let start = self.sink.offset()
+        let code = self.put(Inst.of1(.Call, .B64, .Rel32(0)))?
+        let field = code.patch ?? return Err(.Bug)
+        self.sink.reloc(start + field.at as u32, .X86Call32, to, -(field.width as i64))
+    }
+}
+
+/// Writes the distance of `fixup` to `target` into `code`; false when it does not fit its field.
+pub fn patch_branch(code: []mut u8, fixup: Fixup, target: u32) bool {
+    if fixup.form == TABLE_ENTRY {
+        let value = (target as i64) - (fixup.at as i64)
+        return write_u32(code, fixup.at, value.truncate(i32).bit_cast(u32))
+    }
+    let field = fixup.at + (fixup.form & 0xF) as u32
+    let width: u32 = if fixup.form & SHORT_FIELD != 0 { 1 } else { 4 }
+    let distance = (target as i64) - (field as i64 + width as i64)
+    if width == 4 {
+        if distance < i32.MIN as i64 or distance > i32.MAX as i64 { return false }
+        return write_u32(code, field, distance.truncate(i32).bit_cast(u32))
+    }
+    if distance < -128 or distance > 127 { return false }
+    let byte = code.get_mut(field as usize) ?? return false
+    *byte = distance.truncate(i8).bit_cast(u8)
+    true
+}
+
+test "register numbers map to the two files and back" {
+    expect gpr(preg_of_gpr(.R13)) == Gpr.R13 and xmm(preg_of_xmm(.Xmm15)) == Xmm.Xmm15
+    expect preg_of_xmm(.Xmm0).raw() == 16 and preg_of_gpr(.Rdi).raw() == 7
+}
+
+test "a branch distance is counted from the end of its field" {
+    var code: [_]u8 = [0x0f, 0x84, 0, 0, 0, 0]
+    let near = Fixup { at: 0, label: Label.MIN, form: 2 }
+    expect patch_branch(&mut code, near, 16)
+    expect code[2] == 10 and code[3] == 0
+    var short: [_]u8 = [0xeb, 0]
+    expect patch_branch(&mut short, Fixup { at: 0, label: Label.MIN, form: 1 | SHORT_FIELD }, 0)
+    expect short[1] == 0xfe
+    expect not patch_branch(
+        &mut short,
+        Fixup { at: 0, label: Label.MIN, form: 1 | SHORT_FIELD },
+        300,
+    )
+}
