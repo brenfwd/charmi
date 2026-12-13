@@ -1,0 +1,228 @@
+// base.typed: owned values of different types, each in a numbered place.
+//
+// Exports, each imported by name (`import base.typed.Typed`): `Typed`.
+//
+// A table whose rows are of different types (one state per query, each with its own key and result
+// types) keeps them here: `put` moves a value into a place, `get` hands it back as the type it was
+// put in, and to nobody who asks for another type.  A place is filled once, by one atomic store,
+// and read without a lock; the value never moves and lives until `deinit`, which releases it.
+//
+// A type is recognised by its name as reflection gives it (`std.meta.text.name`: the compiler
+// keeps the names of distinct types distinct, `Inner` and `Inner#1`) and its size.
+
+import std.heap
+import std.mem
+import std.meta.text
+import std.sync.Atomic
+import std.testing
+import std.thread
+
+// What a box begins with: which type it holds, and how to release it.
+const Head = struct {
+    name: []u8,
+    size: usize,
+    drop: fn(usize) void,
+}
+
+// The largest alignment a boxed value may ask for: a box is a block of whole pages.
+const MAX_ALIGN: usize = 4096
+
+// The layout of the box of a `T`, and its release.
+fn Boxed(comptime T: type) type {
+    return struct {
+        // Where the value starts in the box: after the head, aligned for `T`.
+        const VALUE_AT: usize = (Head.size + T.align.max(Head.align) - 1) &
+            ~(T.align.max(Head.align) - 1)
+        const BYTES: usize = Self.VALUE_AT + T.size.max(1)
+
+        const Self = @This()
+
+        // A box holding `value`; the value comes back when there is no memory.
+        fn make(value: T) (AllocError, T)!usize {
+            let block = heap.page().alloc(u8, Self.BYTES) else |e| { return Err((e, value)) }
+            // SAFETY: the block is fresh, page-aligned and has room for a head and, at
+            // `VALUE_AT`, an aligned `T`; an address is a pointer's bits.
+            unsafe {
+                let address = @bit_cast(usize, block)
+                @bit_cast(*mut Head, address).write(Head {
+                    name: text.name(T),
+                    size: T.size,
+                    drop: Self.drop,
+                })
+                @bit_cast(*mut T, address + Self.VALUE_AT).write(value)
+                Ok(address)
+            }
+        }
+
+        // Takes the value out of the box at `address` and frees the box.
+        fn open(address: usize) T {
+            // SAFETY: the address of a box `make` made for a `T`, which nobody else names any more.
+            unsafe {
+                let value = @bit_cast(*mut T, address + Self.VALUE_AT).read()
+                heap.page().free(u8, @bit_cast(*mut u8, address), Self.BYTES)
+                value
+            }
+        }
+
+        fn drop(address: usize) void { mem.release(T, Self.open(address)) }
+    }
+}
+
+/// `N` places, each empty or holding one value of some type.  Shared by `&`.  Linear: `deinit`
+/// releases what the places hold.
+pub fn Typed(comptime N: usize) type {
+    return linear struct {
+        /// The address of each place's box, 0 while it is empty; read and written as atomics.
+        places: [N]usize,
+
+        const Self = @This()
+
+        /// Every place empty.
+        pub fn init() Self { Self { places: [0usize] ** N } }
+
+        /// Releases the value of every filled place (`deinit` or `close`; nothing for a free
+        /// type) and frees the boxes.
+        pub fn deinit(self: Self) void {
+            let Self { places } = self
+            for address in places {
+                if address != 0 {
+                    // SAFETY: the address of a box, whose head `Boxed.make` wrote; the table is
+                    // consumed, so nobody else reads it.
+                    let head = unsafe { @bit_cast(*Head, address).read() }
+                    let drop = head.drop
+                    drop(address)
+                }
+            }
+        }
+
+        /// Moves `value` into `place` if it is empty.  `None` when it did; when the place is
+        /// taken or out of range, or there is no memory, nothing changes and `value` comes back.
+        /// `T` must be `Send` and `Sync` (every worker may `get` it) and releasable
+        /// (`std.mem.releasable`).
+        pub fn put(self: &Self, comptime T: type, place: usize, value: T) ?T {
+            comptime if not (T.send and T.sync) {
+                @compile_error("Typed.put(): workers share the value, so `T` must be Send and Sync")
+            }
+            comptime if not mem.releasable(T) {
+                @compile_error("Typed.put(): `T` must be free or have a `deinit` or `close`")
+            }
+            comptime if T.align > MAX_ALIGN {
+                @compile_error("Typed.put(): `T` is aligned beyond a page")
+            }
+            if place >= N or self.word(place).load(.Acquire) != 0 { return Some(value) }
+            let address = match Boxed(T).make(value) {
+                Ok(address) => address,
+                Err((_, back)) => return Some(back),
+            }
+            if self.word(place).compare_exchange(0, address, .AcqRel) is Ok(_) { return None }
+            Some(Boxed(T).open(address))
+        }
+
+        /// The value in `place` when it is a `T`; `None` for an empty place, a place out of range
+        /// and a value of another type.
+        pub fn get(self: &Self, comptime T: type, place: usize) ?&T {
+            if place >= N { return None }
+            let address = self.word(place).load(.Acquire)
+            if address == 0 { return None }
+            // SAFETY: a published address is a box whose head was written before; it lives until
+            // `deinit`, which the borrow of the table rules out.
+            let head = unsafe { &*@bit_cast(*Head, address) }
+            if head.size != T.size or not same_name(head.name, text.name(T)) { return None }
+            // SAFETY: the head says the box was made for this `T`: an aligned, written `T` is at
+            // `VALUE_AT`, and nobody writes it again.
+            Some(unsafe { &*@bit_cast(*T, address + Boxed(T).VALUE_AT) })
+        }
+
+        /// Whether `place` holds a value.
+        pub fn holds(self: &Self, place: usize) bool {
+            place < N and self.word(place).load(.Acquire) != 0
+        }
+
+        fn word(self: &Self, place: usize) &Atomic(usize) {
+            let at = if place < N { &self.places[place] } else { &self.places[N - 1] }
+            // SAFETY: an `Atomic(usize)` is a `usize`; every access to a place's word after `init`
+            // goes through this view.
+            unsafe { &*@bit_cast(*Atomic(usize), at as *usize) }
+        }
+    }
+}
+
+// Whether two type names are the same: the one constant, or equal texts.
+fn same_name(a: []u8, b: []u8) bool { (a.ptr == b.ptr and a.len == b.len) or a == b }
+
+const Small = struct { n: u32 }
+const Other = struct { n: u32 }
+
+// A value that counts its releases.
+const Counted = linear struct {
+    released: &Atomic(u32),
+
+    pub fn deinit(self: Counted) void {
+        let Counted { released } = self
+        _ = released.fetch_add(1, .Relaxed)
+    }
+}
+
+fn Wrap(comptime T: type) type {
+    return struct { inner: T }
+}
+
+test "a value comes back as the type it was put in, and as no other" {
+    defer let table = Typed(4).init()
+    expect table.get(Small, 0) is None
+    expect not table.holds(0)
+    expect table.put(Small, 0, Small { n: 7 }) is None
+    expect table.put(u64, 1, 99) is None
+    expect table.put(Wrap(Small), 2, Wrap(Small) { inner: Small { n: 5 } }) is None
+    expect table.holds(0)
+    testing.expect_eq(7u32, (table.get(Small, 0) ?? &Small { n: 0 }).n)?
+    testing.expect_eq(99u64, *(table.get(u64, 1) ?? &0))?
+    // The same size, another type; the same generic, another argument.
+    expect table.get(Other, 0) is None
+    expect table.get(u32, 0) is None
+    expect table.get(Wrap(Other), 2) is None
+    expect table.get(Wrap(Small), 2) is Some(_)
+    // A filled place and a place out of range hand the value back.
+    expect table.put(Small, 0, Small { n: 8 }) is Some(_)
+    expect table.put(Small, 4, Small { n: 8 }) is Some(_)
+    expect table.get(Small, 4) is None
+    testing.expect_eq(7u32, (table.get(Small, 0) ?? &Small { n: 0 }).n)?
+}
+
+test "what the places hold is released once, at the end" {
+    defer let released = Atomic(u32).init(0)
+    let table = Typed(3).init()
+    let first = dropped(table.put(Counted, 0, Counted { released: &released }))
+    let second = dropped(table.put(Counted, 2, Counted { released: &released }))
+    // The place is taken: the value comes back and is the caller's to release.
+    let third = dropped(table.put(Counted, 2, Counted { released: &released }))
+    let before = released.load(.Relaxed)
+    table.deinit()
+    expect first == 0 and second == 0 and third == 1
+    testing.expect_eq(1u32, before)?
+    testing.expect_eq(3u32, released.load(.Relaxed))?
+}
+
+// Releases a value `put` handed back; how many it released.
+fn dropped(back: ?Counted) u32 {
+    let Some(value) = back else { return 0 }
+    value.deinit()
+    1
+}
+
+test "workers that race for a place: one value stays, the others come back" (alloc: Allocator) {
+    for _ in 0u32..100 {
+        defer let table = Typed(1).init()
+        defer let kept = Atomic(u32).init(0)
+        thread.scope(alloc, fn |&table, &kept| (group) {
+            for worker in 1u64..9 {
+                group.spawn(fn |&table, &kept, worker| () {
+                    if table.put(u64, 0, worker) is None { _ = kept.fetch_add(1, .Relaxed) }
+                })
+            }
+        })
+        testing.expect_eq(1u32, kept.load(.Relaxed))?
+        let value = *(table.get(u64, 0) ?? &0)
+        expect value >= 1 and value <= 8
+    }
+}
