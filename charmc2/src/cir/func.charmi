@@ -1,7 +1,8 @@
 // cir.func: a function of CIR, its reader and its builder.
 //
 // Exports, each imported by name (`import cir.func.Function`): `Function`, `Builder`, `Refusal`,
-// `Local`, `LocalKind`, `Place`, `Span`, `Origin`, `Attrs`, `Inline`, `Site`, `Obligation`.
+// `Local`, `LocalKind`, `Place`, `Span`, `Origin`, `Attrs`, `Recursion`, `Inline`, `Site`,
+// `Obligation`.
 //
 // A `Function` is flat arrays: locals, places with their projection runs, blocks, one 16-byte
 // record per instruction, and side arrays for what does not fit three slots (operand runs, calls,
@@ -69,6 +70,7 @@ import cir.inst.RawAddr
 import cir.inst.Ref
 import cir.inst.Repeat
 import cir.inst.Slice
+import cir.inst.Spawn
 import cir.inst.SwitchCase
 import cir.inst.SwitchInt
 import cir.inst.Terminator
@@ -140,14 +142,28 @@ pub const Inline = enum(u8) {
     Never,
 }
 
+/// What a function says about recursing through itself (5.5).
+pub const Recursion = enum {
+    /// Not marked: a cycle through it is P0201 unless something else on the cycle allows it.
+    None,
+    /// `@recursive(max_depth = N)`.
+    Bounded(u32),
+    /// `@recursive(grow)`: accepted by the checks, F0204 when a build reaches it.
+    Grow,
+}
+
 /// The attributes of a function.
 pub const Attrs = struct {
     /// Rarely called (`@cold`).
     pub cold: bool,
     /// An unproven `Overflow` obligation is an error, not a trap (`@no_trap`).
     pub no_trap: bool,
-    /// The bound of `@recursive(max_depth = N)`.
-    pub recursion: ?u32,
+    /// `@recursive`.
+    pub recursion: Recursion,
+    /// An `unsafe fn` (7.1).
+    pub unsafe_fn: bool,
+    /// `@stack_hint(N)`: the stack an `extern` function is assumed to use (5.5).
+    pub stack_hint: ?u32,
     /// The features of `@target_features`, beyond the build's.
     pub features: Features,
     pub conv: CallConv,
@@ -155,12 +171,18 @@ pub const Attrs = struct {
     pub export_name: ?Sym,
     pub inlining: Inline,
 
+    /// True for a function C may call: an item-level `extern "c" fn` with a body, or an
+    /// `@export` (5.5: its stack is what a C caller leaves).
+    pub fn c_entry(self: &Attrs) bool { self.conv == .C or self.export_name is Some(_) }
+
     /// No attribute, the compiler's own calling convention.
     pub fn plain() Attrs {
         Attrs {
             cold: false,
             no_trap: false,
-            recursion: None,
+            recursion: .None,
+            unsafe_fn: false,
+            stack_hint: None,
             features: Features.empty(),
             conv: .Charmi,
             export_name: None,
@@ -290,6 +312,8 @@ const CallRec = struct {
     callee: Callee,
     first: u32,
     len: u32,
+    in_unsafe: bool,
+    spawn: ?Spawn,
 }
 
 const BlockRec = struct {
@@ -642,7 +666,14 @@ pub const Function = linear struct {
     fn encode_call(self: &mut Function, v: &Call) Stop!Rec {
         let first = self.keep_operands(v.args)?
         let at = count(self.calls.len())
-        self.calls.push(CallRec { callee: v.callee, first, len: count(v.args.len) })?
+        let rec = CallRec {
+            callee: v.callee,
+            first,
+            len: count(v.args.len),
+            in_unsafe: v.in_unsafe,
+            spawn: v.spawn,
+        }
+        self.calls.push(rec)?
         Ok(plain(.Call, 0, raw_or_none(v.dst), at, 0))
     }
 
@@ -762,7 +793,9 @@ pub const Function = linear struct {
         Call {
             dst: PlaceId.try_from(rec.a),
             callee: call.callee,
-            args: self.operand_run(call.first, call.len)
+            args: self.operand_run(call.first, call.len),
+            in_unsafe: call.in_unsafe,
+            spawn: call.spawn,
         }
     }
 
