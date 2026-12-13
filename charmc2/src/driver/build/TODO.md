@@ -98,6 +98,34 @@ N0001 on `TargetOs`:
   parameters typed by another parameter" (`std.collections::dedup_by`: a call that infers a closure bound), 2 "generic
   functions" (a type function written as a parameter type), value-parameter templates (`comptime N: usize`: they
   stay unchecked, needs an opaque value), enum/union/interface type functions (only a struct's parts are read).
+- `sema/generic` + `sema/body`, generic methods: done (`body/generic_call` with a receiver or an owner type: the type
+  function's arguments come first in the instance's; a method with compile-time parameters of its own; `Self.f(..)`
+  and `Box(u8).f(..)` as callee paths; the receiver's borrow of a type function's `&Self` method read from the written
+  form, `resolve/member`).  Survey of `examples/01_hello.charmi` (2,550 roots): before 1,467 clean, 974 "generic
+  methods"; after 1,494 clean, 0 "generic methods".  `main` of `01_hello` now stops at the next one, 947 roots:
+  - "compile-time functions called with a macro's values" (`std.str::fmt` calls `format.width_names(f)` with the macro's
+    own `comptime f`: the helper has a compile-time value parameter, the macro body's value is known only when the
+    interpreter runs it, so the instance cannot be named while checking the macro; it needs a deferred call that the
+    interpreter instantiates, which crosses `cir`/`interp`: a question for the design owner).  It used to be a false C0003.
+  - then, seen only on the roots that reached past it: `comptime assert_free(T)` (6.2) is not honoured by the
+    definition check (`std.collections.map::StaticMap.get` reports a false L0106 for `Some(e.1)`: an opaque `T` is
+    always linear, `types/classify` `.Param`), 6 "compile-time parameters typed by another parameter", 21 "the
+    compile-time-only built-in types", 6 "constants in a block", 1 `comptime for`; a member called by its bare name
+    inside its type function (`helper(x)`) is "members of a type function called by name".
+- `sema/generic` + `sema/body`, generic methods: done (`body/generic_call` with a receiver or an owner type: the type
+  function's arguments come first in the instance's; a method with compile-time parameters of its own; `Self.f(..)`
+  and `Box(u8).f(..)` as callee paths; the receiver's borrow of a type function's `&Self` method read from the written
+  form, `resolve/member`).  Survey of `examples/01_hello.charmi` (2,550 roots): before 1,467 clean, 974 "generic
+  methods"; after 1,494 clean, 0 "generic methods".  `main` of `01_hello` now stops at the next one, 947 roots:
+  - "compile-time functions called with a macro's values" (`std.str::fmt` calls `format.width_names(f)` with the macro's
+    own `comptime f`: the helper has a compile-time value parameter, the macro body's value is known only when the
+    interpreter runs it, so the instance cannot be named while checking the macro; it needs a deferred call that the
+    interpreter instantiates, which crosses `cir`/`interp`: a question for the design owner).  It used to be a false C0003.
+  - then, seen only on the roots that reached past it: `comptime assert_free(T)` (6.2) is not honoured by the
+    definition check (`std.collections.map::StaticMap.get` reports a false L0106 for `Some(e.1)`: an opaque `T` is
+    always linear, `types/classify` `.Param`), 6 "compile-time parameters typed by another parameter", 21 "the
+    compile-time-only built-in types", 6 "constants in a block", 1 `comptime for`; a member called by its bare name
+    inside its type function (`helper(x)`) is "members of a type function called by name".
 - `sema/entry`: done: the `entry` query (slot 17) judges `main` and reports T0501 in its own buffer (`charmc check` asks it through `Session.check_entry`); the C entry builds the `Env` (`std.env::from_os`), calls `main`, finishes a lent `Env` and maps `Ok`/`Err` to `start_ok(false)` / `start_err(VARIANT NAME)`.  Left: the `format` and `///` error texts of rule 8, `--leak-check`, `start.charmi` into the link (no relocation, main stack or `SIGPIPE` yet), the `PATH:LINE:COL:` trap prefix, a linear-payload error (rule 10), `main` in a library or test build.
 - `sema/errset` + `sema/decl` (inferred sets, `!T`): done (`error_set`, the set's shape, `.InferredSet` bodies, `?`/`Err`/tail widening); the `main` of `examples/01_hello.charmi` now checks as far as `println` (method macros).  What is left is in `sema/errset/TODO.md`.
 - `sema/body` loops: done for arrays, slices, lists, iterators, `iter()` and `.enumerate()` (`sema/body/foreach.charmi`); left: drains (`next(self: Self)`), patterns beyond names and flat tuples, `for try`, `inline for`.
