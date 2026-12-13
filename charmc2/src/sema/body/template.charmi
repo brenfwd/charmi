@@ -14,16 +14,20 @@
 // `ParamEnv` check of a generic body against its where-clauses, which type-checks the body with
 // each parameter an opaque `ty::Param`.
 //
-// A template with a `comptime T: type` (duck-typed, checked only for linearity) or with a value
-// parameter is not checked here: `template_instance` answers `None` for it, and the check stops as
-// not implemented (`sema/generic`'s remaining work, with `comptime`).
+// A `comptime T: type` is the same parameter type without a bound (`Mode.Template(.Duck)`); a
+// template with a value parameter is not checked here: `template_instance` answers `None` for it,
+// and the check stops as not implemented (`sema/generic`'s remaining work, with `comptime`).
 
 import base.decl.DeclId
 import base.stop.Stop
+import sema.ctx.expect.TemplateKind
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.signature.Signature
 import sema.query.db.Db
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
 import types.key.InstanceId
 import types.key.InstanceKey
 import types.key.ParamKey
@@ -41,9 +45,17 @@ pub fn template_instance(db: &Db(Host), decl: DeclId) Stop!?InstanceId {
     defer args.deinit()
     for (i, param) in sig.params.enumerate() {
         if not param.is_comptime { continue }
-        let Some(bound) = param.ty else { return Ok(None) }
-        if bound == TYPE or not is_interface(db, bound) { return Ok(None) }
-        let key = ParamKey { template: decl, index: i.truncate(u32), bound: Some(bound) }
+        let bound: ?TypeId = match param.ty {
+            Some(ty) => if ty == TYPE {
+                None
+            } else if is_interface(db, ty) {
+                Some(ty)
+            } else {
+                return Ok(None)
+            },
+            None => if is_closure_bound(db, decl, i)? { None } else { return Ok(None) },
+        }
+        let key = ParamKey { template: decl, index: i.truncate(u32), bound }
         let ty = host.pool.intern_type(db.ctx(), host.decls, .Param(key))?
         args.push(host.pool.intern_value(db.ctx(), host.decls, .Type(ty))?)?
     }
@@ -52,6 +64,56 @@ pub fn template_instance(db: &Db(Host), decl: DeclId) Stop!?InstanceId {
                 template: decl,
                 args: args.as_slice()
             })?))
+}
+
+/// Whether the definition of `decl` is pre-checked (6.2): a bounded template always, a duck-typed
+/// one when it is `pub`.
+pub fn is_prechecked(db: &Db(Host), decl: DeclId) Stop!bool {
+    if template_kind(db, decl)? == .Bounded { return Ok(true) }
+    let found = db.host().item(db.job(), decl)?
+        ?? return Err(db.ctx().bug("body: a template without syntax"))
+    let written = Decl.from(found.syntax, found.node)
+    let Some(vis) = written.vis() else { return Ok(false) }
+    Ok(vis.scope() == .Pub)
+}
+
+/// Whether `decl` has a `comptime T: type`, whose members the definition check cannot know.
+pub fn template_kind(db: &Db(Host), decl: DeclId) Stop!TemplateKind {
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    for param in sig.params {
+        if not param.is_comptime { continue }
+        let Some(ty) = param.ty else { return Ok(.Duck) }
+        if ty == TYPE or not is_interface(db, ty) { return Ok(.Duck) }
+    }
+    Ok(.Bounded)
+}
+
+// Whether the `index`th parameter of `decl` is a closure bound, `comptime F: fn(..) R` whose name a
+// later parameter has as its type (`f: F`): `F` is then a type parameter that the bound does not
+// constrain here.
+fn is_closure_bound(db: &Db(Host), decl: DeclId, index: usize) Stop!bool {
+    let found = db.host().item(db.job(), decl)?
+        ?? return Err(db.ctx().bug("body: a template without syntax"))
+    let syn = found.syntax
+    let Some(view) = FnView.from(syn, Decl.from(syn, found.node).core) else { return Ok(false) }
+    let Some(list) = view.params() else { return Ok(false) }
+    var name: ?[]u8 = None
+    var at: usize = 0
+    var each = list.iter()
+    while each.next() is Some(node) {
+        defer { at += 1 }
+        let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+        if at == index {
+            let declared = param.ty() ?? return Ok(false)
+            if syn.kind(declared) != .FnType { return Ok(false) }
+            name = Some(syn.token_text(param.name()))
+        } else if at > index and name is Some(wanted) {
+            let written = param.ty() ?? continue
+            let main = syn.main_token(written)
+            if syn.kind(written) == .Name and syn.token_text(main) == wanted { return Ok(true) }
+        }
+    }
+    Ok(false)
 }
 
 // Whether `ty` is an interface.
