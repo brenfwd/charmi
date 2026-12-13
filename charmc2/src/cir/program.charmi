@@ -1,0 +1,213 @@
+// cir.program: a program of CIR: its functions, the functions it only declares, and its virtual
+// tables.
+//
+// Exports, each imported by name (`import cir.program.Program`): `Program`, `VTable`, `Symbol`.
+//
+// Nothing in a program is named by an index into it.  A function is its function reference (a
+// `ValueId`, whose stable name is `types.mangle`'s), a frozen object is its value, and a virtual
+// table is its interface and the type behind the view; `needs` lists what a function refers to
+// in those terms, which is what a back end resolves at link time.
+//
+// The frozen compile-time data a program points at is not listed here: an object is the value a
+// pointer constant of some function names (`Symbol.Frozen`), so two functions that point at equal
+// data name one object.  The run-time state the standard library keeps (10.1, `heap`, `bench`)
+// has no name in CIR either: it is reached through its intrinsic.
+
+import base.stop.Stop
+import cir.func.Function
+import cir.inst.Operand
+import cir.pool.Types
+import cir.typing
+import types.key.TypeId
+import types.key.ValueId
+
+/// A virtual table: the functions and constants of one type seen through one interface, in the
+/// order of the interface's members.
+pub const VTable = struct {
+    pub iface: TypeId,
+    pub concrete: TypeId,
+    /// One function reference per method member.
+    pub methods: []ValueId,
+    /// One value per constant member.
+    pub consts: []ValueId,
+}
+
+/// Something a function refers to that another part of the program provides.
+pub const Symbol = enum {
+    /// A function: called, or taken as a value.
+    Function(ValueId),
+    /// A frozen object a constant points into.
+    Frozen(ValueId),
+    /// The virtual table of (interface, type behind the view).
+    VTable(TypeId, TypeId),
+}
+
+const VTableRec = struct {
+    iface: TypeId,
+    concrete: TypeId,
+    first: u32,
+    methods: u32,
+    consts: u32,
+}
+
+/// The functions, declarations and virtual tables of a program.  Linear: freed with `deinit`.
+pub const Program = linear struct {
+    functions: List(Function),
+    declared: List(ValueId),
+    vtables: List(VTableRec),
+    table_values: List(ValueId),
+
+    /// An empty program.
+    pub fn init(alloc: Allocator) Program {
+        Program {
+            functions: List(Function).init(alloc),
+            declared: List(ValueId).init(alloc),
+            vtables: List(VTableRec).init(alloc),
+            table_values: List(ValueId).init(alloc),
+        }
+    }
+
+    /// Frees the program and its functions.
+    pub fn deinit(self: Program) void {
+        let Program { functions, declared, vtables, table_values } = self
+        functions.drain_into(fn (function) { function.deinit() })
+        declared.deinit()
+        vtables.deinit()
+        table_values.deinit()
+    }
+
+    /// Adds a function with a body.
+    pub fn add_function(self: &mut Program, function: Function) Stop!void {
+        match self.functions.try_push(function) {
+            Ok(_) => Ok(),
+            Err((_, back)) => {
+                back.deinit()
+                Err(.OutOfMemory)
+            },
+        }
+    }
+
+    /// Adds a function the program refers to and does not define: an `extern` function, or a
+    /// declaration the compile-time interpreter answers.
+    pub fn declare(self: &mut Program, name: ValueId) Stop!void { self.declared.push(name)? }
+
+    /// Adds the virtual table of (`iface`, `concrete`).
+    pub fn add_vtable(
+        self: &mut Program,
+        iface: TypeId,
+        concrete: TypeId,
+        methods: []ValueId,
+        consts: []ValueId,
+    ) Stop!void {
+        let first = self.table_values.len().truncate(u32)
+        self.table_values.extend_from_slice(methods)?
+        self.table_values.extend_from_slice(consts)?
+        let rec = VTableRec {
+            iface,
+            concrete,
+            first,
+            methods: methods.len.truncate(u32),
+            consts: consts.len.truncate(u32)
+        }
+        self.vtables.push(rec)?
+    }
+
+    /// The number of functions with a body.
+    pub fn function_count(self: &Program) usize { self.functions.len() }
+
+    /// The `index`-th function, in the order added.
+    pub fn function(self: &Program, index: usize) ?&Function { self.functions.get(index) }
+
+    /// The function that defines `name`.
+    pub fn find(self: &Program, name: ValueId) ?&Function {
+        for index in 0..self.functions.len() {
+            let function = self.functions.get(index) ?? return None
+            if function.name == name { return Some(function) }
+        }
+        None
+    }
+
+    /// The functions the program declares without a body, in the order added.
+    pub fn declared(self: &Program) []ValueId { self.declared.as_slice() }
+
+    /// The number of virtual tables.
+    pub fn vtable_count(self: &Program) usize { self.vtables.len() }
+
+    /// The `index`-th virtual table, in the order added.
+    pub fn vtable(self: &Program, index: usize) ?VTable {
+        let rec = self.vtables.get(index) ?? return None
+        let start = rec.first as usize
+        let middle = start + (rec.methods as usize)
+        let values = self.table_values.as_slice()
+        Some(VTable {
+            iface: rec.iface,
+            concrete: rec.concrete,
+            methods: values.slice(start, middle) ?? &[],
+            consts: values.slice(middle, middle + (rec.consts as usize)) ?? &[],
+        })
+    }
+
+    /// The virtual table of (`iface`, `concrete`).
+    pub fn find_vtable(self: &Program, iface: TypeId, concrete: TypeId) ?VTable {
+        for (index, rec) in self.vtables.as_slice().enumerate() {
+            if rec.iface == iface and rec.concrete == concrete { return self.vtable(index) }
+        }
+        None
+    }
+}
+
+/// Appends what `function` refers to, in the order of its instructions: the functions it calls
+/// or takes as values, the frozen objects its constants point into, and the virtual tables of the
+/// views it makes.  A thing referred to twice is appended twice.
+pub fn needs(function: &Function, types: &Types, out: &mut List(Symbol)) Stop!void {
+    for id in function.insts().iter() {
+        let inst = function.inst(id)
+        match inst {
+            .Call(call) => {
+                if call.callee is .Direct(target) { out.push(Symbol.Function(target))? }
+                constants(types, call.args, out)?
+            },
+            .MakeView(view) => {
+                constants(types, &[view.arg], out)?
+                let made = typing.place_type(function, types, view.dst) ?? continue
+                if types.key(made) is .Dyn(dyn_key) {
+                    out.push(Symbol.VTable(dyn_key.iface, view.concrete))?
+                }
+            },
+            .Assign(v) => constants(types, &[v.src], out)?,
+            .Unary(v) => constants(types, &[v.arg], out)?,
+            .Binary(v) => constants(types, &[v.lhs, v.rhs], out)?,
+            .Cast(v) => constants(types, &[v.arg], out)?,
+            .Aggregate(v) => constants(types, v.args, out)?,
+            .Repeat(v) => constants(types, &[v.arg], out)?,
+            .ViewUpcast(v) => constants(types, &[v.arg], out)?,
+            .Intrinsic(v) => constants(types, v.args, out)?,
+            // These take places, or operands that are indexes, never a pointer constant.
+            .Ref(_) |
+                .RawAddr(_) |
+                .Slice(_) |
+                .Len(_) |
+                .Discriminant(_) |
+                .ViewConst(_) |
+                .StorageLive(_) |
+                .StorageDead(_) |
+                .Deferred(_) => {},
+        }
+    }
+}
+
+// The functions and frozen objects the constants among `operands` refer to.
+fn constants(types: &Types, operands: []Operand, out: &mut List(Symbol)) Stop!void {
+    for operand in operands {
+        let Operand.Const(value) = operand else { continue }
+        match types.pool.value_key(value) {
+            .Fn(_) => out.push(Symbol.Function(value))?,
+            .Pointer(pointer) => match pointer.base {
+                .Frozen(object) => out.push(Symbol.Frozen(object))?,
+                .Function(target) => out.push(Symbol.Function(target))?,
+            },
+            // Every other value is immediate data.
+            _ => {},
+        }
+    }
+}

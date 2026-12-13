@@ -1,0 +1,1172 @@
+// cir.parse: reads the text form of CIR.  The grammar is at the top of `cir.text`.
+//
+// Exports (`import cir.parse.parse`): `parse`.
+//
+// A text is read twice.  The first reading defines the types, registers every function the text
+// declares or defines (so a function may call one written after it) and notes where the function
+// bodies and virtual tables are; the second reads those.  A function goes through the `Builder`
+// like any other, so what `parse` returns obeys the builder's rules; what the builder would
+// refuse is reported as a `SyntaxError` at the line, as is an obligation annotation that differs
+// from what the instruction carries.  Arbitrary bytes are refused, never trusted: no input makes
+// `parse` fail in another way than `ParseError`.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.sym.Sym
+import cir.func.Attrs
+import cir.func.Builder
+import cir.func.Function
+import cir.func.Inline
+import cir.func.Site
+import cir.ids.BlockId
+import cir.ids.DeferId
+import cir.ids.LocalId
+import cir.ids.OriginId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.inst.Aggregate
+import cir.inst.AggregateKind
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.BorrowKind
+import cir.inst.Branch
+import cir.inst.Call
+import cir.inst.Callee
+import cir.inst.CaseArm
+import cir.inst.Cast
+import cir.inst.CastKind
+import cir.inst.Deferred
+import cir.inst.Discriminant
+import cir.inst.Inst
+import cir.inst.IntArm
+import cir.inst.Intrinsic
+import cir.inst.IntrinsicOp
+import cir.inst.Len
+import cir.inst.MakeView
+import cir.inst.Method
+import cir.inst.ObligationKind
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.inst.RawAddr
+import cir.inst.Ref
+import cir.inst.Repeat
+import cir.inst.Slice
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+import cir.inst.Terminator
+import cir.inst.Unary
+import cir.inst.UnaryOp
+import cir.inst.ViewConst
+import cir.inst.ViewUpcast
+import cir.pool.Defs
+import cir.pool.Types
+import cir.pool.parse_decl
+import cir.pool.parse_def
+import cir.program.Program
+import cir.scan.ParseError
+import cir.scan.Scan
+import cir.scan.SyntaxError
+import cir.scan.parse_string
+import cir.scan.skip_string
+import cir.text.ARCH_WORDS
+import cir.text.MODE_WORDS
+import cir.typing
+import std.testing
+import targets.features.Features
+import types.key.DynMode
+import types.key.Escape
+import types.key.FnKey
+import types.key.FnRef
+import types.key.FnValue
+import types.key.Param
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.ValueId
+import types.key.ValueKey
+import types.kit.Kit
+import types.pool.Pool
+
+// A function the text names: its declaration and its function reference.
+const Known = struct {
+    decl: DeclId,
+    value: ValueId,
+}
+
+// What the first reading found.
+const Survey = linear struct {
+    known: List(Known),
+    // The offsets of the `vtable` items and of the `fn` items, after their keyword.
+    tables: List(usize),
+    bodies: List(usize),
+
+    fn init(alloc: Allocator) Survey {
+        Survey {
+            known: List(Known).init(alloc),
+            tables: List(usize).init(alloc),
+            bodies: List(usize).init(alloc)
+        }
+    }
+
+    fn deinit(self: Survey) void {
+        let Survey { known, tables, bodies } = self
+        known.deinit()
+        tables.deinit()
+        bodies.deinit()
+    }
+
+    fn find(self: &Survey, decl: DeclId) ?ValueId {
+        for entry in self.known.as_slice() { if entry.decl == decl { return Some(entry.value) } }
+        None
+    }
+}
+
+// A span as written: `@lo..hi in #origin`.
+const SpanText = struct {
+    lo: u32,
+    hi: u32,
+    origin: ?u32,
+}
+
+// A parameter or a `let` / `var` line.
+const LocalDecl = struct {
+    ty: TypeId,
+    name: ?Sym,
+    mutable: bool,
+    span: ?SpanText,
+}
+
+// A function's first line.
+const Header = struct {
+    decl: DeclId,
+    params: usize,
+    result: TypeId,
+    attrs: Attrs,
+}
+
+// An `origin` line.
+const OriginDecl = struct {
+    span: SpanText,
+    macro_decl: DeclId,
+}
+
+// An obligation annotation, to compare with what the finished function carries.
+const Note = struct {
+    at: Site,
+    text_at: usize,
+    first: usize,
+    len: usize,
+}
+
+// The first words of the instructions and terminators that have one.
+const Keyword = enum {
+    Ref,
+    Addr,
+    Slice,
+    Struct,
+    Tuple,
+    Array,
+    Closure,
+    Case,
+    Union,
+    Repeat,
+    Len,
+    Discriminant,
+    Call,
+    View,
+    Upcast,
+    ViewConst,
+    Live,
+    Dead,
+    Deferred,
+    Goto,
+    Branch,
+    SwitchInt,
+    SwitchCase,
+    Return,
+    Unreachable,
+}
+
+const KEYWORDS: [_](Keyword, []u8) = [
+    (.Ref, "ref"),
+    (.Addr, "addr"),
+    (.Slice, "slice"),
+    (.Struct, "struct"),
+    (.Tuple, "tuple"),
+    (.Array, "array"),
+    (.Closure, "closure"),
+    (.Case, "case"),
+    (.Union, "union"),
+    (.Repeat, "repeat"),
+    (.Len, "len"),
+    (.Discriminant, "discriminant"),
+    (.Call, "call"),
+    (.View, "view"),
+    (.Upcast, "upcast"),
+    (.ViewConst, "view_const"),
+    (.Live, "live"),
+    (.Dead, "dead"),
+    (.Deferred, "deferred"),
+    (.Goto, "goto"),
+    (.Branch, "branch"),
+    (.SwitchInt, "switch_int"),
+    (.SwitchCase, "switch_case"),
+    (.Return, "return"),
+    (.Unreachable, "unreachable"),
+]
+
+/// Reads a program.  Its `type` items are defined in `defs`, its host declarations recorded
+/// there; the functions are allocated from the job's memory.
+pub fn parse(
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+    defs: &mut Defs,
+    text: []u8,
+) ParseError!Program {
+    var program = Program.init(ctx.alloc())
+    errdefer program.deinit()
+    defer var survey = Survey.init(ctx.alloc())
+    var scan = Scan.init(text)
+    loop {
+        scan.skip_lines()
+        if scan.at_end() { break }
+        ctx.check()?
+        survey_item(ctx, pool, decls, defs, &mut scan, &mut program, &mut survey)?
+    }
+    let types = Types { pool, decls, defs }
+    for at in survey.tables.as_slice() {
+        scan.at = at
+        vtable(ctx, &types, &mut scan, &survey, &mut program)?
+    }
+    for at in survey.bodies.as_slice() {
+        ctx.check()?
+        scan.at = at
+        program.add_function(function(ctx, &types, &mut scan, &survey)?)?
+    }
+    Ok(program)
+}
+
+// ---- the first reading
+
+fn survey_item(
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+    defs: &mut Defs,
+    scan: &mut Scan,
+    program: &mut Program,
+    survey: &mut Survey,
+) ParseError!void {
+    if scan.eat_word("type") {
+        _ = parse_def(pool, decls, defs, ctx, scan)?
+        return scan.end_line()
+    }
+    if scan.eat_word("declare") {
+        let host = scan.eat_word("host")
+        if not scan.eat_word("fn") { return Err(scan.fail("`fn`")) }
+        let decl = fn_ref(decls, ctx, scan)?
+        scan.expect(":", "`:`")?
+        let ty = Types { pool, decls, defs }.parse_type(ctx, scan)?
+        if not (pool.type_key(ty) is .Fn(_)) { return Err(scan.fail("a function type")) }
+        let value = register(ctx, pool, decls, scan, survey, decl, ty)?
+        program.declare(value)?
+        if host { defs.mark_host(value)? }
+        return scan.end_line()
+    }
+    if scan.eat_word("vtable") {
+        survey.tables.push(scan.at)?
+        return skip_braces(scan)
+    }
+    if not scan.eat_word("fn") { return Err(scan.fail("`type`, `declare`, `vtable` or `fn`")) }
+    survey.bodies.push(scan.at)?
+    let types = Types { pool, decls, defs }
+    defer var locals = List(LocalDecl).init(ctx.alloc())
+    let head = header(ctx, &types, scan, &mut locals)?
+    defer var params = List(Param).init(ctx.alloc())
+    for local in locals.as_slice().slice(0, head.params) ?? &[] {
+        params.push(Param { ty: local.ty, escape: Escape.May })?
+    }
+    let key = FnKey { params: &params, result: head.result, conv: head.attrs.conv }
+    let ty = pool.intern_type(ctx, decls, TypeKey.Fn(key))?
+    _ = register(ctx, pool, decls, scan, survey, head.decl, ty)?
+    skip_body(scan)
+}
+
+// Makes the function reference of `decl` with type `ty` and records it; a name is given once.
+fn register(
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+    scan: &mut Scan,
+    survey: &mut Survey,
+    decl: DeclId,
+    ty: TypeId,
+) ParseError!ValueId {
+    if survey.find(decl) is Some(_) {
+        return Err(scan.fail("a function that is not declared or defined yet"))
+    }
+    let value = pool.intern_value(ctx, decls, ValueKey.Fn(FnValue {
+        ty,
+        target: FnRef.Decl(decl)
+    }))?
+    survey.known.push(Known { decl, value })?
+    Ok(value)
+}
+
+// `@path`.
+fn fn_ref(decls: &Decls, ctx: &Ctx, scan: &mut Scan) ParseError!DeclId {
+    scan.expect("@", "`@` and a function's path")?
+    parse_decl(decls, ctx, scan)
+}
+
+// Skips an item's `{ .. }`, strings inside it included, and the rest of its last line.
+fn skip_braces(scan: &mut Scan) ParseError!void {
+    loop {
+        let byte = scan.peek() ?? return Err(scan.fail("`{`"))
+        scan.at += 1
+        if byte == b'{' { break }
+    }
+    loop {
+        let byte = scan.peek() ?? return Err(scan.fail("`}`"))
+        if byte == b'"' {
+            _ = skip_string(scan)?
+        } else {
+            scan.at += 1
+            if byte == b'}' { break }
+        }
+    }
+    scan.end_line()
+}
+
+// Skips the lines of a function's body up to and including the line of its closing brace.
+fn skip_body(scan: &mut Scan) ParseError!void {
+    loop {
+        scan.skip_spaces()
+        if scan.at_end() { return Err(scan.fail("`}`")) }
+        if scan.eat("}") { return scan.end_line() }
+        while scan.peek() is Some(byte) and byte != b'\n' { scan.at += 1 }
+        scan.at += 1
+    }
+}
+
+// ---- headers and locals
+
+// After `fn`: `@path(params) %N: T attrs {`.  The parameters are appended to `locals`.
+fn header(
+    ctx: &Ctx,
+    types: &Types,
+    scan: &mut Scan,
+    locals: &mut List(LocalDecl),
+) ParseError!Header {
+    let decl = fn_ref(types.decls, ctx, scan)?
+    scan.expect("(", "`(`")?
+    while not scan.eat(")") {
+        if locals.len() > 0 { scan.expect(",", "`,` or `)`")? }
+        let mutable = scan.eat_word("var")
+        locals.push(local_decl(ctx, types, scan, locals.len(), mutable)?)?
+    }
+    let params = locals.len()
+    local_number(scan, params)?
+    scan.expect(":", "`:`")?
+    let result = types.parse_type(ctx, scan)?
+    let attrs = attributes(ctx, scan)?
+    scan.expect("{", "`{`")?
+    scan.end_line()?
+    Ok(Header { decl, params, result, attrs })
+}
+
+// `%N`, where N must be `expected`: locals are numbered in the order written.
+fn local_number(scan: &mut Scan, expected: usize) ParseError!void {
+    scan.expect("%", "`%` and a local's number")?
+    let number = scan.number_u32() ?? return Err(scan.fail("a local's number"))
+    if (number as usize) != expected { return Err(scan.fail("the next local's number")) }
+}
+
+// `%N "name": T @span`.
+fn local_decl(
+    ctx: &Ctx,
+    types: &Types,
+    scan: &mut Scan,
+    expected: usize,
+    mutable: bool,
+) ParseError!LocalDecl {
+    local_number(scan, expected)?
+    scan.skip_spaces()
+    var name: ?Sym = None
+    if scan.peek() == Some(b'"') {
+        defer var bytes = List(u8).init(ctx.alloc())
+        parse_string(scan, &mut bytes)?
+        name = Some(ctx.symbols.intern(&bytes)?)
+    }
+    scan.expect(":", "`:`")?
+    let ty = types.parse_type(ctx, scan)?
+    Ok(LocalDecl { ty, name, mutable, span: span_text(scan)? })
+}
+
+// `@lo..hi in #K`, or nothing.
+fn span_text(scan: &mut Scan) ParseError!?SpanText {
+    if not scan.eat("@") { return Ok(None) }
+    let lo = scan.number_u32() ?? return Err(scan.fail("a span's start"))
+    scan.expect("..", "`..`")?
+    let hi = scan.number_u32() ?? return Err(scan.fail("a span's end"))
+    var origin: ?u32 = None
+    if scan.eat_word("in") {
+        scan.expect("#", "`#`")?
+        origin = Some(scan.number_u32() ?? return Err(scan.fail("an origin's number")))
+    }
+    Ok(Some(SpanText { lo, hi, origin }))
+}
+
+fn attributes(ctx: &Ctx, scan: &mut Scan) ParseError!Attrs {
+    var attrs = Attrs.plain()
+    loop {
+        scan.skip_spaces()
+        let before = scan.at
+        let word = scan.word() ?? return Ok(attrs)
+        match word {
+            "cold" => { attrs.cold = true },
+            "no_trap" => { attrs.no_trap = true },
+            "recursive" => {
+                scan.expect("(", "`(`")?
+                attrs.recursion = Some(scan.number_u32() ?? return Err(scan.fail("a depth")))
+                scan.expect(")", "`)`")?
+            },
+            "features" => { attrs.features = features(scan)? },
+            "conv" => {
+                scan.expect("(", "`(`")?
+                if not scan.eat_word("c") { return Err(scan.fail("`c`")) }
+                scan.expect(")", "`)`")?
+                attrs.conv = .C
+            },
+            "export" => {
+                scan.expect("(", "`(`")?
+                scan.skip_spaces()
+                defer var bytes = List(u8).init(ctx.alloc())
+                parse_string(scan, &mut bytes)?
+                attrs.export_name = Some(ctx.symbols.intern(&bytes)?)
+                scan.expect(")", "`)`")?
+            },
+            "inline" => { attrs.inlining = inlining(scan)? },
+            _ => {
+                scan.at = before
+                return Ok(attrs)
+            },
+        }
+    }
+}
+
+// After `inline`: `(always)` or `(never)`.
+fn inlining(scan: &mut Scan) ParseError!Inline {
+    scan.expect("(", "`(`")?
+    let always = scan.eat_word("always")
+    if not always and not scan.eat_word("never") { return Err(scan.fail("`always` or `never`")) }
+    scan.expect(")", "`)`")?
+    Ok(if always { Inline.Always } else { Inline.Never })
+}
+
+// After `features`: `(arch: +a,+b)`.
+fn features(scan: &mut Scan) ParseError!Features {
+    scan.expect("(", "`(`")?
+    let word = scan.word() ?? return Err(scan.fail("an architecture"))
+    scan.expect(":", "`:`")?
+    scan.skip_spaces()
+    let start = scan.at
+    while scan.peek() is Some(byte) and byte != b')' and byte != b'\n' { scan.at += 1 }
+    let list = scan.text.slice(start, scan.at) ?? return Err(scan.fail("a feature list"))
+    scan.expect(")", "`)`")?
+    for (arch, text) in &ARCH_WORDS {
+        if text != word { continue }
+        if Features.empty().apply_spec(arch, list) is .Applied(set) { return Ok(set) }
+        return Err(scan.fail("features of that architecture"))
+    }
+    Err(scan.fail("an architecture"))
+}
+
+// ---- virtual tables
+
+// After `vtable`: `I for T { @m, ..; v, .. }`.
+fn vtable(
+    ctx: &Ctx,
+    types: &Types,
+    scan: &mut Scan,
+    survey: &Survey,
+    program: &mut Program,
+) ParseError!void {
+    let iface = types.parse_type(ctx, scan)?
+    if not scan.eat_word("for") { return Err(scan.fail("`for`")) }
+    let concrete = types.parse_type(ctx, scan)?
+    scan.expect("{", "`{`")?
+    defer var methods = List(ValueId).init(ctx.alloc())
+    defer var consts = List(ValueId).init(ctx.alloc())
+    var in_consts = false
+    loop {
+        scan.skip_lines()
+        if scan.eat("}") { break }
+        if scan.eat(";") {
+            in_consts = true
+            continue
+        }
+        let value = constant(ctx, types, scan, survey)?
+        if in_consts { consts.push(value)? } else { methods.push(value)? }
+        scan.skip_lines()
+        _ = scan.eat(",")
+    }
+    program.add_vtable(iface, concrete, &methods, &consts)?
+    scan.end_line()
+}
+
+// A constant: `@path` of a function the text names, or a value.
+fn constant(ctx: &Ctx, types: &Types, scan: &mut Scan, survey: &Survey) ParseError!ValueId {
+    scan.skip_spaces()
+    if scan.peek() != Some(b'@') { return types.parse_value(ctx, scan) }
+    let decl = fn_ref(types.decls, ctx, scan)?
+    Ok(survey.find(decl) ?? return Err(scan.fail("a function the text declares or defines")))
+}
+
+// ---- function bodies
+
+// After `fn`: the whole function.
+fn function(ctx: &Ctx, types: &Types, scan: &mut Scan, survey: &Survey) ParseError!Function {
+    defer var locals = List(LocalDecl).init(ctx.alloc())
+    let head = header(ctx, types, scan, &mut locals)?
+    let name = survey.find(head.decl) ?? return Err(scan.fail("a surveyed function"))
+    var body = Body.init(
+        ctx,
+        *types,
+        survey,
+        Scan { text: scan.text, at: scan.at },
+        Builder.init(ctx, name, head.attrs),
+    )
+    errdefer body.abandon()
+    body.declarations(&head, &mut locals)?
+    body.blocks()?
+    body.finish()
+}
+
+// Reading one function's body: the scanner, the builder and what the lines so far declared.
+const Body = linear struct {
+    ctx: &Ctx,
+    types: Types,
+    survey: &Survey,
+    scan: Scan,
+    builder: Builder,
+    local_types: List(TypeId),
+    spans: Map((u32, u32, u32), SpanId),
+    origins: u32,
+    blocks_made: u32,
+    blocks_defined: u32,
+    defers_made: u32,
+    notes: List(Note),
+    kinds: List(ObligationKind),
+    // Where the line being read starts, for errors about the whole line.
+    line_start: usize,
+
+    fn init(ctx: &Ctx, types: Types, survey: &Survey, scan: Scan, builder: Builder) Body {
+        let alloc = ctx.alloc()
+        Body {
+            ctx,
+            types,
+            survey,
+            scan,
+            builder,
+            local_types: List(TypeId).init(alloc),
+            spans: Map((u32, u32, u32), SpanId).init(alloc),
+            origins: 0,
+            blocks_made: 0,
+            blocks_defined: 0,
+            defers_made: 0,
+            notes: List(Note).init(alloc),
+            kinds: List(ObligationKind).init(alloc),
+            line_start: 0,
+        }
+    }
+
+    // Gives up the function.
+    fn abandon(self: Body) void {
+        let Body { builder, local_types, spans, notes, kinds, .. } = self
+        builder.abandon()
+        local_types.deinit()
+        spans.deinit()
+        notes.deinit()
+        kinds.deinit()
+    }
+
+    // The finished function, when its obligation annotations say what it carries.
+    fn finish(self: Body) ParseError!Function {
+        let Body { types, scan, builder, local_types, spans, notes, kinds, .. } = self
+        local_types.deinit()
+        spans.deinit()
+        defer notes.deinit()
+        defer kinds.deinit()
+        let made = builder.finish(&types)?
+        if mismatch(&made, &notes, &kinds) is Some(at) {
+            made.deinit()
+            return Err(
+                ParseError.Syntax(SyntaxError.init(at, "the obligations this instruction carries")),
+            )
+        }
+        _ = scan
+        Ok(made)
+    }
+
+    fn fail(self: &mut Body, what: []u8) ParseError { self.scan.fail(what) }
+
+    // A bound on the numbers a text of this length can mean: a label or a `defer` beyond it is
+    // refused instead of making that many blocks.
+    fn limit(self: &Body) usize { self.scan.text.len }
+
+    // The `let`, `var` and `origin` lines; then the locals are declared to the builder, the
+    // parameters and the result first.
+    fn declarations(self: &mut Body, head: &Header, locals: &mut List(LocalDecl)) ParseError!void {
+        loop {
+            self.scan.skip_lines()
+            let mutable = self.scan.eat_word("var")
+            if not mutable and not self.scan.eat_word("let") { break }
+            locals.push(
+                local_decl(self.ctx, &self.types, &mut self.scan, locals.len() + 1, mutable)?,
+            )?
+            self.scan.end_line()?
+        }
+        loop {
+            self.scan.skip_lines()
+            if not self.scan.eat_word("origin") { break }
+            self.origin_line()?
+        }
+        for (index, local) in locals.as_slice().enumerate() {
+            if index == head.params { self.declare_result(head.result)? }
+            let span = self.span(local.span)?
+            if index < head.params {
+                _ = self.builder.param(local.ty, local.name, local.mutable, span)?
+            } else {
+                _ = self.builder.local(local.ty, local.name, local.mutable, span)?
+            }
+            self.local_types.push(local.ty)?
+        }
+        if locals.len() == head.params { self.declare_result(head.result)? }
+    }
+
+    fn declare_result(self: &mut Body, ty: TypeId) ParseError!void {
+        _ = self.builder.result(ty)?
+        self.local_types.push(ty)?
+    }
+
+    // After `origin`: `#K = @span path`.
+    fn origin_line(self: &mut Body) ParseError!void {
+        self.scan.expect("#", "`#`")?
+        let number = self.scan.number_u32() ?? return Err(self.fail("an origin's number"))
+        if number != self.origins { return Err(self.fail("the next origin's number")) }
+        self.scan.expect("=", "`=`")?
+        let written = span_text(&mut self.scan)? ?? return Err(self.fail("a span"))
+        let call_site = self.span(Some(written))? ?? return Err(self.fail("a span"))
+        let macro_decl = parse_decl(self.types.decls, self.ctx, &mut self.scan)?
+        _ = self.builder.origin(call_site, macro_decl)?
+        self.origins += 1
+        self.scan.end_line()
+    }
+
+    // The span of the function's table that `written` names; equal spans are one.
+    fn span(self: &mut Body, written: ?SpanText) ParseError!?SpanId {
+        let text = written ?? return Ok(None)
+        var origin: ?OriginId = None
+        var origin_key: u32 = 0
+        if text.origin is Some(number) {
+            if number >= self.origins { return Err(self.fail("an origin written above")) }
+            origin = OriginId.try_from(number)
+            origin_key = number + 1
+        }
+        let key = (text.lo, text.hi, origin_key)
+        if self.spans.get(&key) is Some(have) { return Ok(Some(*have)) }
+        let id = self.builder.span(text.lo, text.hi, origin)?
+        _ = self.spans.insert(key, id)?
+        Ok(Some(id))
+    }
+
+    // The blocks, up to the function's closing brace.
+    fn blocks(self: &mut Body) ParseError!void {
+        loop {
+            self.scan.skip_lines()
+            if self.scan.eat("}") { break }
+            self.ctx.check()?
+            let block = self.label()?
+            if block.raw() != self.blocks_defined {
+                return Err(self.fail("the next block's label"))
+            }
+            self.scan.expect(":", "`:`")?
+            self.scan.end_line()?
+            self.builder.switch_to(block)?
+            self.blocks_defined += 1
+            while not self.statement()? {}
+        }
+        if self.blocks_defined != self.blocks_made {
+            return Err(self.fail("a block for every label"))
+        }
+        if self.blocks_defined == 0 { return Err(self.fail("a block")) }
+        self.scan.end_line()
+    }
+
+    // `bbN`: the block, made when the label is new.
+    fn label(self: &mut Body) ParseError!BlockId {
+        if not self.scan.eat("bb") { return Err(self.fail("a label")) }
+        let number = self.scan.number_u32() ?? return Err(self.fail("a label's number"))
+        if (number as usize) > self.limit() { return Err(self.fail("a label the text can define")) }
+        while self.blocks_made <= number {
+            _ = self.builder.block()?
+            self.blocks_made += 1
+        }
+        Ok(BlockId.try_from(number) ?? return Err(self.fail("a label's number")))
+    }
+
+    // `dN`: the `defer`, made when the number is new.
+    fn defer_id(self: &mut Body) ParseError!DeferId {
+        if not self.scan.eat("d") { return Err(self.fail("`d` and a defer's number")) }
+        let number = self.scan.number_u32() ?? return Err(self.fail("a defer's number"))
+        if (number as usize) > self.limit() { return Err(self.fail("a defer the text can use")) }
+        while self.defers_made <= number {
+            _ = self.builder.new_defer()?
+            self.defers_made += 1
+        }
+        Ok(DeferId.try_from(number) ?? return Err(self.fail("a defer's number")))
+    }
+
+    // One instruction or terminator; true when it was the block's terminator.
+    fn statement(self: &mut Body) ParseError!bool {
+        self.scan.skip_lines()
+        self.line_start = self.scan.at
+        if self.scan.peek() != Some(b'%') { return self.operation(None) }
+        let dst = self.place()?
+        self.scan.expect("=", "`=`")?
+        self.operation(Some(dst))
+    }
+
+    // What follows `%d =`, or a line without a destination.
+    fn operation(self: &mut Body, dst: ?PlaceId) ParseError!bool {
+        let before = self.scan.at
+        let word = self.scan.word() ?? return self.assign(dst)
+        if keyword_of(word) is Some(keyword) { return self.keyword(keyword, dst) }
+        if word == "copy" or word == "move" or word == "true" or word == "false" {
+            self.scan.at = before
+            return self.assign(dst)
+        }
+        if self.scan.peek() == Some(b'.') { return self.intrinsic(dst, before) }
+        let target = dst ?? return Err(self.fail("an instruction"))
+        if UnaryOp.from_text(word) is Some(op) {
+            let arg = self.operand()?
+            return self.emit(Inst.Unary(Unary { dst: target, op, arg }))
+        }
+        if BinaryOp.from_text(word) is Some(op) {
+            let lhs = self.operand()?
+            self.scan.expect(",", "`,`")?
+            let rhs = self.operand()?
+            return self.emit(Inst.Binary(Binary { dst: target, op, lhs, rhs }))
+        }
+        let kind = CastKind.from_text(word) ?? return Err(self.fail("an instruction"))
+        let arg = self.operand()?
+        self.emit(Inst.Cast(Cast { dst: target, kind, arg }))
+    }
+
+    // `%d = operand`.
+    fn assign(self: &mut Body, dst: ?PlaceId) ParseError!bool {
+        let target = dst ?? return Err(self.fail("an instruction"))
+        let src = self.operand()?
+        self.emit(Inst.Assign(Assign { dst: target, src }))
+    }
+
+    fn keyword(self: &mut Body, keyword: Keyword, dst: ?PlaceId) ParseError!bool {
+        match keyword {
+            .Call => self.call(dst),
+            .Live => self.storage(true),
+            .Dead => self.storage(false),
+            .Deferred => self.deferred(),
+            .Goto | .Branch | .SwitchInt | .SwitchCase | .Return | .Unreachable => self.terminator(
+                keyword,
+            ),
+            .Ref | .Addr | .Slice | .Len | .Discriminant | .ViewConst => {
+                self.of_place(keyword, dst ?? return Err(self.fail("a destination")))
+            },
+            .Struct | .Tuple | .Array | .Closure | .Case | .Union => {
+                self.aggregate(keyword, dst ?? return Err(self.fail("a destination")))
+            },
+            .Repeat | .View | .Upcast => self.of_operand(
+                keyword,
+                dst ?? return Err(self.fail("a destination")),
+            ),
+        }
+    }
+
+    // The instructions that take a place: `ref`, `addr`, `slice`, `len`, `discriminant`,
+    // `view_const`.
+    fn of_place(self: &mut Body, keyword: Keyword, dst: PlaceId) ParseError!bool {
+        match keyword {
+            .Ref => {
+                let kind = if self.scan.eat_word("mut") {
+                    BorrowKind.Exclusive
+                } else if self.scan.eat_word("reserved") {
+                    BorrowKind.Reserved
+                } else {
+                    BorrowKind.Shared
+                }
+                let of = self.place()?
+                self.emit(Inst.Ref(Ref { dst, of, kind }))
+            },
+            .Addr => {
+                let mutable = self.scan.eat_word("mut")
+                let of = self.place()?
+                self.emit(Inst.RawAddr(RawAddr { dst, of, mutable }))
+            },
+            .Slice => self.slice(dst),
+            .Len => {
+                let of = self.place()?
+                self.emit(Inst.Len(Len { dst, of }))
+            },
+            .Discriminant => {
+                let of = self.place()?
+                self.emit(Inst.Discriminant(Discriminant { dst, of }))
+            },
+            _ => {
+                let view = self.place()?
+                self.scan.expect(",", "`,`")?
+                let slot = self.scan.number_u32() ?? return Err(self.fail("a member's number"))
+                self.emit(Inst.ViewConst(ViewConst { dst, view, slot }))
+            },
+        }
+    }
+
+    // `slice [mut] place, [lo]..[hi]`.
+    fn slice(self: &mut Body, dst: PlaceId) ParseError!bool {
+        let kind = if self.scan.eat_word("mut") { BorrowKind.Exclusive } else { BorrowKind.Shared }
+        let of = self.place()?
+        self.scan.expect(",", "`,`")?
+        self.scan.skip_spaces()
+        let lo: ?Operand = if self.scan.starts_with("..") { None } else { Some(self.operand()?) }
+        self.scan.expect("..", "`..`")?
+        self.scan.skip_spaces()
+        let ends = self.scan.peek() is None or
+            self.scan.peek() == Some(b'\n') or
+            self.scan.peek() == Some(b'[') or
+            self.scan.peek() == Some(b'@') or
+            self.scan.starts_with("//")
+        let hi: ?Operand = if ends { None } else { Some(self.operand()?) }
+        self.emit(Inst.Slice(Slice { dst, of, lo, hi, kind }))
+    }
+
+    // The instructions that take one operand after their word: `repeat`, `view`, `upcast`.
+    fn of_operand(self: &mut Body, keyword: Keyword, dst: PlaceId) ParseError!bool {
+        if keyword == .View {
+            let word = self.scan.word() ?? return Err(self.fail("`shared`, `mut` or `linear`"))
+            let mode = mode_of(word) ?? return Err(self.fail("`shared`, `mut` or `linear`"))
+            let concrete = self.types.parse_type(self.ctx, &mut self.scan)?
+            let arg = self.operand()?
+            return self.emit(Inst.MakeView(MakeView { dst, mode, arg, concrete }))
+        }
+        let arg = self.operand()?
+        if keyword == .Repeat { return self.emit(Inst.Repeat(Repeat { dst, arg })) }
+        self.emit(Inst.ViewUpcast(ViewUpcast { dst, arg }))
+    }
+
+    fn aggregate(self: &mut Body, keyword: Keyword, dst: PlaceId) ParseError!bool {
+        let kind = match keyword {
+            .Struct => AggregateKind.Struct,
+            .Tuple => AggregateKind.Tuple,
+            .Array => AggregateKind.Array,
+            .Closure => AggregateKind.Closure,
+            .Case => AggregateKind.Case(
+                self.scan.number_u32() ?? return Err(self.fail("a variant's number")),
+            ),
+            _ => AggregateKind.Union(
+                self.scan.number_u32() ?? return Err(self.fail("a field's number")),
+            ),
+        }
+        defer var args = List(Operand).init(self.ctx.alloc())
+        self.operands(&mut args)?
+        self.emit(Inst.Aggregate(Aggregate { dst, kind, args: &args }))
+    }
+
+    // After `call`: the callee and the arguments.
+    fn call(self: &mut Body, dst: ?PlaceId) ParseError!bool {
+        defer var args = List(Operand).init(self.ctx.alloc())
+        self.scan.skip_spaces()
+        var callee: Callee = Callee.Direct(ValueId.MIN)
+        if self.scan.eat_word("method") {
+            let slot = self.scan.number_u32() ?? return Err(self.fail("a member's number"))
+            self.scan.expect(":", "`:`")?
+            callee = Callee.Method(Method {
+                slot,
+                sig: self.types.parse_type(self.ctx, &mut self.scan)?
+            })
+        } else if self.scan.peek() == Some(b'@') {
+            callee = Callee.Direct(constant(self.ctx, &self.types, &mut self.scan, self.survey)?)
+        } else {
+            let target = self.operand()?
+            if target is .Const(_) {
+                return Err(self.fail("`copy` or `move` and the function value"))
+            }
+            callee = Callee.Indirect(target)
+        }
+        self.operands(&mut args)?
+        self.emit(Inst.Call(Call { dst, callee, args: &args }))
+    }
+
+    // `ns.name(operands)`, whose `ns` was read from `before` on.
+    fn intrinsic(self: &mut Body, dst: ?PlaceId, before: usize) ParseError!bool {
+        self.scan.at += 1
+        _ = self.scan.word() ?? return Err(self.fail("an intrinsic's name"))
+        let name = self.scan.text.slice(before, self.scan.at)
+            ?? return Err(self.fail("an intrinsic's name"))
+        let op = IntrinsicOp.from_text(name)
+            ?? return Err(fail_at(&mut self.scan, before, "an intrinsic operation"))
+        defer var args = List(Operand).init(self.ctx.alloc())
+        self.operands(&mut args)?
+        self.emit(Inst.Intrinsic(Intrinsic { dst, op, args: &args }))
+    }
+
+    // `live %N` or `dead %N`.
+    fn storage(self: &mut Body, live: bool) ParseError!bool {
+        let local = self.local()?
+        self.emit(if live { Inst.StorageLive(local) } else { Inst.StorageDead(local) })
+    }
+
+    // `deferred dN, count`.
+    fn deferred(self: &mut Body) ParseError!bool {
+        let defer_id = self.defer_id()?
+        self.scan.expect(",", "`,`")?
+        let len = self.scan.number_u32() ?? return Err(self.fail("a count of instructions"))
+        self.emit(Inst.Deferred(Deferred { defer_id, len }))
+    }
+
+    fn terminator(self: &mut Body, keyword: Keyword) ParseError!bool {
+        match keyword {
+            .Goto => {
+                let target = self.label()?
+                self.end(Terminator.Goto(target))
+            },
+            .Branch => {
+                let cond = self.operand()?
+                self.scan.expect(",", "`,`")?
+                let on_true = self.label()?
+                self.scan.expect(",", "`,`")?
+                let on_false = self.label()?
+                self.end(Terminator.Branch(Branch { cond, on_true, on_false }))
+            },
+            .SwitchInt => self.switch_int(),
+            .SwitchCase => self.switch_case(),
+            .Return => self.end(Terminator.Return),
+            _ => self.end(Terminator.Unreachable),
+        }
+    }
+
+    // `switch_int operand { value => label, .., _ => label }`.
+    fn switch_int(self: &mut Body) ParseError!bool {
+        let value = self.operand()?
+        self.scan.expect("{", "`{`")?
+        defer var arms = List(IntArm).init(self.ctx.alloc())
+        loop {
+            if self.scan.eat("_") { break }
+            let arm = constant(self.ctx, &self.types, &mut self.scan, self.survey)?
+            self.scan.expect("=>", "`=>`")?
+            arms.push(IntArm { value: arm, target: self.label()? })?
+            self.scan.expect(",", "`,`")?
+        }
+        self.scan.expect("=>", "`=>`")?
+        let default = self.label()?
+        self.scan.expect("}", "`}`")?
+        self.end(Terminator.SwitchInt(SwitchInt { value, arms: &arms, default }))
+    }
+
+    // `switch_case place { N => label, .., _ => label }`.
+    fn switch_case(self: &mut Body) ParseError!bool {
+        let of = self.place()?
+        self.scan.expect("{", "`{`")?
+        defer var arms = List(CaseArm).init(self.ctx.alloc())
+        var default: ?BlockId = None
+        loop {
+            if self.scan.eat("}") { break }
+            if arms.len() > 0 { self.scan.expect(",", "`,` or `}`")? }
+            if self.scan.eat("_") {
+                self.scan.expect("=>", "`=>`")?
+                default = Some(self.label()?)
+                self.scan.expect("}", "`}`")?
+                break
+            }
+            let variant = self.scan.number_u32()
+                ?? return Err(self.fail("a variant's number, `_` or `}`"))
+            self.scan.expect("=>", "`=>`")?
+            arms.push(CaseArm { variant, target: self.label()? })?
+        }
+        self.end(Terminator.SwitchCase(SwitchCase { of, arms: &arms, default }))
+    }
+
+    // `(operand, ..)`.
+    fn operands(self: &mut Body, out: &mut List(Operand)) ParseError!void {
+        self.scan.expect("(", "`(`")?
+        while not self.scan.eat(")") {
+            if out.len() > 0 { self.scan.expect(",", "`,` or `)`")? }
+            out.push(self.operand()?)?
+        }
+    }
+
+    fn operand(self: &mut Body) ParseError!Operand {
+        if self.scan.eat_word("copy") { return Ok(Operand.Copy(self.place()?)) }
+        if self.scan.eat_word("move") { return Ok(Operand.Move(self.place()?)) }
+        Ok(Operand.Const(constant(self.ctx, &self.types, &mut self.scan, self.survey)?))
+    }
+
+    // `%N`.
+    fn local(self: &mut Body) ParseError!LocalId {
+        self.scan.expect("%", "`%` and a local's number")?
+        let number = self.scan.number_u32() ?? return Err(self.fail("a local's number"))
+        if (number as usize) >= self.local_types.len() {
+            return Err(self.fail("a local of this function"))
+        }
+        Ok(LocalId.try_from(number) ?? return Err(self.fail("a local's number")))
+    }
+
+    // A local and its projections.
+    fn place(self: &mut Body) ParseError!PlaceId {
+        let local = self.local()?
+        var id = self.builder.place(local)?
+        var ty: ?TypeId = None
+        if self.local_types.get(local.raw() as usize) is Some(declared) {
+            ty = Some(*declared)
+        }
+        loop {
+            if self.scan.starts_with("..") { break }
+            let step = self.projection(ty)? ?? break
+            id = self.builder.project(id, step)?
+            ty = if ty is Some(before) {
+                typing.step_type(&self.types, before, &step)
+            } else {
+                None
+            }
+        }
+        Ok(id)
+    }
+
+    // The next projection of a place of type `ty`, `None` when the place ends here.
+    fn projection(self: &mut Body, ty: ?TypeId) ParseError!?Projection {
+        if self.scan.starts_with(".*") {
+            self.scan.at += 2
+            return Ok(Some(Projection.Deref))
+        }
+        if self.scan.starts_with(".") {
+            self.scan.at += 1
+            if self.scan.number_u32() is Some(index) { return Ok(Some(Projection.Field(index))) }
+            let word = self.scan.word() ?? return Err(self.fail("a field"))
+            let name = self.ctx.symbols.intern(word)?
+            let index = self.types.field_named(
+                ty ?? return Err(self.fail("a field's number")),
+                name,
+            )
+            return Ok(
+                Some(
+                    Projection.Field(index ?? return Err(self.fail("a field of the place's type"))),
+                ),
+            )
+        }
+        if self.scan.starts_with("#") {
+            self.scan.at += 1
+            let variant = self.scan.number_u32() ?? return Err(self.fail("a variant's number"))
+            self.scan.expect(".", "`.` and a payload's number")?
+            let index = self.scan.number_u32() ?? return Err(self.fail("a payload's number"))
+            return Ok(Some(Projection.Payload(variant, index)))
+        }
+        if not self.scan.starts_with("[") { return Ok(None) }
+        self.scan.at += 1
+        self.scan.skip_spaces()
+        let step = if self.scan.peek() == Some(b'%') {
+            Projection.Index(self.local()?)
+        } else {
+            Projection.ConstIndex(self.scan.number_u32() ?? return Err(self.fail("an index")))
+        }
+        self.scan.expect("]", "`]`")?
+        Ok(Some(step))
+    }
+
+    // `[kinds]`, appended to the body's list; where they start and how many, when written.
+    fn kinds_note(self: &mut Body) ParseError!?(usize, usize) {
+        if not self.scan.eat("[") { return Ok(None) }
+        let first = self.kinds.len()
+        while not self.scan.eat("]") {
+            if self.kinds.len() > first { self.scan.expect(",", "`,` or `]`")? }
+            let word = self.scan.word() ?? return Err(self.fail("a kind of obligation"))
+            self.kinds.push(
+                ObligationKind.from_text(word) ?? return Err(self.fail("a kind of obligation")),
+            )?
+        }
+        Ok(Some((first, self.kinds.len() - first)))
+    }
+
+    // The notes and the end of the line; then the instruction is appended.
+    fn emit(self: &mut Body, inst: Inst) ParseError!bool {
+        let written = self.kinds_note()?
+        let span = self.span(span_text(&mut self.scan)?)?
+        self.scan.end_line()?
+        if self.builder.check(&inst, span) is Some(refusal) {
+            return Err(fail_at(&mut self.scan, self.line_start, refusal.text()))
+        }
+        let id = self.builder.push(inst, span)?
+        if written is Some((first, len)) {
+            self.notes.push(Note { at: Site.Inst(id), text_at: self.line_start, first, len })?
+        }
+        Ok(false)
+    }
+
+    // The notes and the end of the line; then the block is ended.
+    fn end(self: &mut Body, term: Terminator) ParseError!bool {
+        let written = self.kinds_note()?
+        let span = self.span(span_text(&mut self.scan)?)?
+        self.scan.end_line()?
+        if self.builder.check_end(&term, span) is Some(refusal) {
+            return Err(fail_at(&mut self.scan, self.line_start, refusal.text()))
+        }
+        let block = self.builder.open_block()
+            ?? return Err(fail_at(&mut self.scan, self.line_start, "an open block"))
+        self.builder.end(term, span)?
+        if written is Some((first, len)) {
+            self.notes.push(Note { at: Site.Term(block), text_at: self.line_start, first, len })?
+        }
+        Ok(true)
+    }
+}
+
+// Where an obligation annotation differs from what its instruction carries.
+fn mismatch(function: &Function, notes: &List(Note), kinds: &List(ObligationKind)) ?usize {
+    for note in notes.as_slice() {
+        let carried = match note.at {
+            .Inst(id) => function.inst_obligations(id),
+            .Term(block) => function.term_obligations(block),
+        }
+        if (carried.len as usize) != note.len { return Some(note.text_at) }
+        for (index, id) in carried.iter().enumerate() {
+            let written = kinds.get(note.first + index) ?? return Some(note.text_at)
+            if function.obligation(id).kind != *written { return Some(note.text_at) }
+        }
+    }
+    None
+}
+
+fn keyword_of(word: []u8) ?Keyword {
+    for (keyword, text) in &KEYWORDS { if text == word { return Some(keyword) } }
+    None
+}
+
+fn mode_of(word: []u8) ?DynMode {
+    for (mode, text) in &MODE_WORDS { if text == word { return Some(mode) } }
+    None
+}
+
+fn fail_at(scan: &mut Scan, at: usize, what: []u8) ParseError {
+    scan.at = at
+    scan.fail(what)
+}
+
+test "a small program is read" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let text = "fn @app::id(%0: u32) %1: u32 {\nbb0:\n    %1 = copy %0\n    return\n}\n"
+    defer var program = parse(&ctx, &kit.pool, &kit.decls, &mut defs, text)?
+    testing.expect_eq(1usize, program.function_count())?
+}
