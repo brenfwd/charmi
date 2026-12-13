@@ -48,6 +48,8 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
   (compile-time code may create and consume linear values; its result may not be one).
 - A `select` evaluated at compile time is reported at the `select` keyword, not inside the standard library.
 - An unknown key in any table of `charmi.toml`, `[package.dist.hooks]` included, is a diagnostic.
+- A manifest error inside an inline table (a target, a profile, a generate step written inline) points at the
+  entry; the installed compiler prints some of these with no location.
 - A `closed()` arm alone in a `select` is accepted (the table's summary is corrected to match).
 - An atomic ordering that is not valid for the operation is a compile error at the call, not a back-end failure.
 - Reading a `mem.uninit` value at compile time is the uninitialized-read diagnostic, not 0.
