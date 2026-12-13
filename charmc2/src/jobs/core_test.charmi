@@ -10,7 +10,6 @@ import jobs.testkit.Session
 import jobs.testkit.churn
 import jobs.testkit.run_in
 import std.mem.Allocator
-import std.sync.Atomic
 import std.testing
 
 // Waits for a chain of `depth` futures, each spawned by the one before.
@@ -42,12 +41,15 @@ test "a waiter of a running job's future sleeps or helps, and gets the value" (a
     for threads in [1u32, 4] {
         let (got, _) = run_in(alloc, Config.for_threads(threads), u64, fn (job) Stop!u64 {
             defer let mine = job.future_for(u64, job.id(), 7)?
-            defer let asker = job.spawn_future(u64, .Ordinary, 8, fn |&mine| (job) Stop!u64 {
-                match job.wait(u64, &mine) {
+            let held = mine.clone()
+            defer let asker = job.spawn_future(u64, .Ordinary, 8, fn |held| (job) Stop!u64 {
+                let got: Stop!u64 = match job.wait(u64, &held) {
                     .Done(v) => Ok(*v + 1),
                     .Cycle(_) => Err(.Bug),
                     .Stopped(e) => Err(e),
                 }
+                held.deinit()
+                got
             })?
             mine.complete(churn(1, 1000) % 1000)
             mine.complete(5)
@@ -97,12 +99,15 @@ test "a wait that leads back to the waiter is a cycle with the tags of its chain
         let (code, stats) = run_in(alloc, Config.for_threads(threads), u64, fn (job) Stop!u64 {
             defer let mine = job.future_for(u64, job.id(), 7)?
             // `x` waits for the value this job completes only after `x` is done.
-            defer let x = job.spawn_future(u64, .Ordinary, 8, fn |&mine| (job) Stop!u64 {
-                match job.wait(u64, &mine) {
+            let held = mine.clone()
+            defer let x = job.spawn_future(u64, .Ordinary, 8, fn |held| (job) Stop!u64 {
+                let code: Stop!u64 = match job.wait(u64, &held) {
                     .Cycle(chain) => Ok(chain_code(chain)),
                     .Done(_) => Ok(0),
                     .Stopped(e) => Err(e),
                 }
+                held.deinit()
+                code
             })?
             // Whichever of the two closes the cycle sees it: this job when `x` already sleeps.
             let mine_code = match job.wait(u64, &x) {
@@ -110,6 +115,7 @@ test "a wait that leads back to the waiter is a cycle with the tags of its chain
                 .Cycle(chain) => chain_code(chain),
                 .Stopped(e) => return Err(e),
             }
+            // When this job saw the cycle, `x` still sleeps on its own hold of `mine`.
             mine.complete(0)
             Ok(mine_code)
         })?
@@ -123,23 +129,25 @@ test "a wait that leads back to the waiter is a cycle with the tags of its chain
 test "two jobs that wait for each other on two threads find the cycle" (alloc: Allocator) {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, Config.for_threads(4))?
-    defer let cycles = Atomic(u32).init(0)
-    _ = pool.run(void, fn |&cycles| (job) Stop!void {
+    // Each side counts the cycle it sees: `q` in its result, this job in its own.
+    let cycles = pool.run(u32, fn (job) Stop!u32 {
         defer let mine = job.future_for(u32, job.id(), 1)?
-        defer let q = job.spawn_future(u32, .Ordinary, 2, fn |&mine, &cycles| (job) Stop!u32 {
-            match job.wait(u32, &mine) {
-                .Cycle(_) => {
-                    _ = cycles.fetch_add(1, .SeqCst)
-                    Ok(0)
-                },
-                .Done(v) => Ok(*v),
+        let held = mine.clone()
+        defer let q = job.spawn_future(u32, .Ordinary, 2, fn |held| (job) Stop!u32 {
+            let seen: Stop!u32 = match job.wait(u32, &held) {
+                .Cycle(_) => Ok(1),
+                .Done(_) => Ok(0),
                 .Stopped(e) => Err(e),
             }
+            held.deinit()
+            seen
         })?
-        let got = job.wait(u32, &q)
+        let mine_saw: u32 = if job.wait(u32, &q) is .Cycle(_) { 1 } else { 0 }
         mine.complete(5)
-        if got is .Cycle(_) { _ = cycles.fetch_add(1, .SeqCst) }
-        Ok()
+        match job.wait(u32, &q) {
+            .Done(q_saw) => Ok(mine_saw + *q_saw),
+            .Cycle(_) | .Stopped(_) => Err(.Bug),
+        }
     })?
-    testing.expect_eq(1u32, cycles.load(.SeqCst))?
+    testing.expect_eq(1u32, cycles)?
 }
