@@ -24,6 +24,7 @@
 import base.ctx.Ctx
 import base.hash.Fingerprint
 import base.once.Once
+import base.pile.Pile
 import base.slots.Slots
 import base.stop.Stop
 import base.store.Store
@@ -186,12 +187,10 @@ pub(package) const Local = struct {
     frames: Slots(Frame),
     /// Frames in use.
     depth: Atomic(u32),
-    /// The read stack and how much of it is in use.
-    reads: Slots(Atomic(u32)),
-    reads_len: Atomic(u32),
-    /// Where the top frame's reads start, and the read last recorded for it (0: none).
+    /// The memory of the read stack; the `Db` that has the job state holds it.
+    pub reads: Pile(u32),
+    /// Where the top frame's reads start on the read stack.
     floor: Atomic(u32),
-    last: Atomic(u32),
     /// The job's session memory.
     store: Once(Store),
     /// Frames pushed since the stack segment was last renewed.
@@ -209,9 +208,7 @@ pub(package) const Local = struct {
             frames,
             depth,
             reads,
-            reads_len,
             floor,
-            last,
             store,
             on_segment,
             charged,
@@ -221,9 +218,7 @@ pub(package) const Local = struct {
         frames.deinit()
         reads.deinit()
         depth.deinit()
-        reads_len.deinit()
         floor.deinit()
-        last.deinit()
         on_segment.deinit()
         charged.deinit()
         used_at_lend.deinit()
@@ -241,9 +236,7 @@ pub(package) const Local = struct {
     /// Makes the state ready for a new `Db`: no frame, no read.
     pub fn reset(self: &Local) void {
         self.depth.store(0, .Relaxed)
-        self.reads_len.store(0, .Relaxed)
         self.floor.store(0, .Relaxed)
-        self.last.store(0, .Relaxed)
         self.on_segment.store(0, .Relaxed)
         self.tally.clear()
     }
@@ -257,8 +250,8 @@ pub(package) const Local = struct {
     /// The frame of the computation that is asking; `None` for a job's own `get`s.
     pub fn top(self: &Local) ?&Frame { self.frames.peek(self.depth().checked_sub(1)?) }
 
-    /// Starts a computation of `node` by job `job`, whose session memory holds `used` bytes.
-    /// `Exhausted` at `limit` frames.
+    /// Starts a computation of `node` by job `job`, whose session memory holds `used` bytes and
+    /// whose read stack holds `reads` numbers.  `Exhausted` at `limit` frames.
     pub fn push(
         self: &Local,
         ctx: &Ctx,
@@ -268,30 +261,30 @@ pub(package) const Local = struct {
         group: u32,
         job: u64,
         used: u64,
+        reads: u32,
     ) Stop!&Frame {
         let index = self.depth()
         if index >= limit { return Err(ctx.exhausted("query depth (Limits.depth)")) }
         let frame = self.frames.at(index)?
-        let start = self.reads_len.load(.Relaxed)
         frame.node.store(node.number(), .Release)
         frame.asking.store(0, .Release)
         frame.job.store(job, .Release)
         frame.flags.store(flags, .Relaxed)
         frame.group.store(group, .Relaxed)
-        frame.reads_start.store(start, .Relaxed)
+        frame.reads_start.store(reads, .Relaxed)
         frame.diags.store(0, .Relaxed)
         frame.used_start.store(used, .Relaxed)
         frame.charged_start.store(self.charged.load(.Relaxed), .Relaxed)
         self.depth.store(index + 1, .Relaxed)
-        self.floor.store(start, .Relaxed)
-        self.last.store(0, .Relaxed)
+        self.floor.store(reads, .Relaxed)
         Ok(frame)
     }
 
-    /// Ends the top computation: its reads still on the read stack are dropped.
-    pub fn pop(self: &Local) void {
-        let Some(frame) = self.top() else { return }
-        self.reads_len.store(frame.reads_start.load(.Relaxed), .Relaxed)
+    /// Ends the top computation; where its reads started on the read stack, for the caller to
+    /// drop them.
+    pub fn pop(self: &Local) u32 {
+        let Some(frame) = self.top() else { return 0 }
+        let start = frame.reads_start.load(.Relaxed)
         self.depth.store(self.depth() - 1, .Relaxed)
         self.floor.store(
             match self.top() {
@@ -300,45 +293,11 @@ pub(package) const Local = struct {
             },
             .Relaxed,
         )
-        self.last.store(0, .Relaxed)
+        start
     }
 
-    /// Records that the asking computation read the node whose number is `number`; nothing for a
-    /// job's own `get`s.
-    pub fn note(self: &Local, number: u32) Stop!void {
-        if self.depth() == 0 or self.last.load(.Relaxed) == number { return Ok() }
-        self.last.store(number, .Relaxed)
-        self.push_read(number)
-    }
-
-    /// Puts `number` on the read stack.
-    pub fn push_read(self: &Local, number: u32) Stop!void {
-        let len = self.reads_len.load(.Relaxed)
-        self.reads.at(len)?.store(number, .Relaxed)
-        self.reads_len.store(len + 1, .Relaxed)
-        Ok()
-    }
-
-    /// Drops the reads of the top frame.
-    pub fn drop_reads(self: &Local) void {
-        self.reads_len.store(self.floor.load(.Relaxed), .Relaxed)
-        self.last.store(0, .Relaxed)
-    }
-
-    /// The reads of the top frame, each once in first-read order, moved into session memory.
-    pub fn take_reads(self: &Local, ctx: &Ctx, memory: &Store) Stop![]u32 {
-        let start = self.floor.load(.Relaxed)
-        let end = self.reads_len.load(.Relaxed)
-        if end == start { return Ok(&[]) }
-        defer var reads = List(u32).init(ctx.alloc())
-        reads.reserve((end - start) as usize)?
-        for at in start..end {
-            if self.reads.peek(at) is Some(read) { reads.push(read.load(.Relaxed))? }
-        }
-        let unique = dedupe(reads.as_mut_slice(), ctx.alloc())?
-        self.drop_reads()
-        memory.keep(u32, reads.as_slice().slice(0, unique) ?? &[])
-    }
+    /// Where the reads of the top frame start on the read stack.
+    pub fn floor(self: &Local) u32 { self.floor.load(.Relaxed) }
 
     /// The session bytes the top frame's computation took (the store holds `used` now), without
     /// those of the computations it nested.
@@ -351,8 +310,9 @@ pub(package) const Local = struct {
     }
 }
 
-// Moves the first occurrence of each number of `reads` to the front, in order; how many there are.
-fn dedupe(reads: []mut u32, alloc: Allocator) Stop!usize {
+/// Moves the first occurrence of each number of `reads` to the front, in order; how many there
+/// are.  `alloc` is scratch memory.
+pub(package) fn dedupe(reads: []mut u32, alloc: Allocator) Stop!usize {
     if reads.len <= SMALL_READS { return Ok(dedupe_small(reads)) }
     var slots: usize = 32
     while slots < reads.len * 2 { slots *= 2 }

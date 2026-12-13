@@ -26,7 +26,7 @@
 // READ PATH (`get` of a Done node): hash the key, one lock-free probe of the key table, one atomic
 // load of the state word, one number pushed on the asking computation's read stack, one relaxed
 // load of the cancel flag.  No lock, no allocation, no fingerprint.  Measured (`sema.query.bench`,
-// one core, release profile): 7 ns from a job, 10 ns inside a computation, where the read is
+// one core, release profile): 8 ns from a job, 10 ns inside a computation, where the read is
 // recorded and the read list reduced to its distinct nodes at the end.
 //
 // REUSE.  A generation has a past: the previous generation (`next`) or a loaded table (`load`,
@@ -53,7 +53,7 @@
 // stops reading its own past, which is then freed when nobody else holds it; what it has stays
 // valid for its readers) and returns the successor, whose past it is.  A no-change revision costs,
 // per reached node: one record read, a colour per read, one record and a value copy; plus
-// the `Volatile` runs.  Values of recomputed nodes stay behind in the shared arenas; `wasteful`
+// the `Volatile` runs.  Values of recomputed nodes stay behind in the shared session memory; `wasteful`
 // says when they outweigh the live ones, and `next_compact` then moves the engine to a fresh core
 // through the bytes of `Db.save` (`.Value` results come back through their codec, `.Proof` values
 // are computed again when asked for), which bounds memory at about twice the live results plus
@@ -68,7 +68,6 @@ import base.hash.Fingerprint
 import base.once.Once
 import base.slots.Slots
 import base.stop.Stop
-import base.table.AppendTable
 import diag.buf.Buf
 import sema.query.cycle.Cycle
 import sema.query.db.Db
@@ -82,6 +81,7 @@ import sema.query.decl.Store
 import sema.query.decl.check_query
 import sema.query.gen.Core
 import sema.query.gen.Gen
+import sema.query.gen.KeyTable
 import sema.query.gen.Ops
 import sema.query.gen.Past
 import sema.query.gen.Place
@@ -302,16 +302,17 @@ pub(package) fn Cell(comptime R: type) type {
 /// table is the core's: every generation shares it.
 pub(package) fn Table(comptime H: type, comptime Q: type) type {
     return linear struct {
+        keys: KeyTable(Q.Key),
         cells: Slots(Cell(Q.Result)),
         records: Slots(Record),
         compute: fn(&Db(H), &Q.Key) Stop!Q.Result,
 
         const Self = @This()
-        const Keys = AppendTable(Q.Key, KeyId)
 
         /// Frees the cells and the records.
         pub fn deinit(self: Self) void {
-            let Self { cells, records, compute: _ } = self
+            let Self { keys, cells, records, compute: _ } = self
+            keys.deinit()
             cells.deinit()
             records.deinit()
         }
@@ -321,12 +322,14 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         pub fn install(gen: &Gen(H), compute: fn(&Db(H), &Q.Key) Stop!Q.Result) Stop!void {
             let core = gen.shared()
             if not core.keys.holds(Q.SLOT) {
-                if core.keys.put(Self.Keys, Q.SLOT, Self.Keys.init()?) is Some(unused) {
+                if core.keys.put(KeyTable(Q.Key), Q.SLOT, KeyTable(Q.Key).init()?) is Some(unused) {
                     unused.deinit()
                     return Err(.OutOfMemory)
                 }
             }
+            let keys = core.keys.get(KeyTable(Q.Key), Q.SLOT) ?? return Err(.Bug)
             let table = Self {
+                keys: keys.share(),
                 cells: Slots(Cell(Q.Result)).init(),
                 records: Slots(Record).init(),
                 compute,
@@ -343,12 +346,10 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         /// internal error: `Q` was not provided, or two declarations share a `SLOT`.
         pub fn from(gen: &Gen(H)) Stop!&Self { gen.tables.get(Self, Q.SLOT).ok_or(Stop.Bug) }
 
-        fn keys(core: &Core) Stop!&Self.Keys { core.keys.get(Self.Keys, Q.SLOT).ok_or(Stop.Bug) }
-
         /// The number of `key`, interning it when it is new.
-        pub fn key_number(core: &Core, ctx: &Ctx, key: Q.Key) Stop!u32 {
+        pub fn key_number(self: &Self, ctx: &Ctx, key: Q.Key) Stop!u32 {
             let hash = key.hash()
-            let keys = Self.keys(core)?
+            let keys = self.keys.get()
             if keys.find(hash, fn |&key| (have) { have.eql(&key) }) is Some(id) {
                 return Ok(id.raw())
             }
@@ -358,9 +359,9 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         }
 
         // The key whose number is `number`.
-        fn key(core: &Core, number: u32) Stop!&Q.Key {
+        fn key(self: &Self, number: u32) Stop!&Q.Key {
             let id = KeyId.try_from(number) ?? return Err(.Bug)
-            Self.keys(core)?.try_get(id).ok_or(Stop.Bug)
+            self.keys.get().try_get(id).ok_or(Stop.Bug)
         }
 
         /// The cell of key `number`.
@@ -407,7 +408,7 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         fn run(db: &Db(H), number: u32) Stop!Fingerprint {
             let me = Self.from(db.generation())?
             let compute = me.compute
-            let value = compute(db, Self.key(db.core(), number)?)?
+            let value = compute(db, me.key(number)?)?
             // A computation on a cycle has no result, whatever it returned.
             if db.abandoned() { return Err(.Abandoned) }
             me.store(db, number, value)
@@ -415,7 +416,7 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
 
         fn recover(db: &Db(H), number: u32, cycle: &Cycle) Stop!Fingerprint {
             let me = Self.from(db.generation())?
-            let value = Q.recover(db, Self.key(db.core(), number)?, cycle)?
+            let value = Q.recover(db, me.key(number)?, cycle)?
             me.store(db, number, value)
         }
 
@@ -440,7 +441,7 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         fn save_key(db: &Db(H), number: u32) Stop!List(u8) {
             var out = List(u8).init(db.ctx().alloc())
             errdefer out.deinit()
-            Q.save_key(db.host(), db.ctx(), Self.key(db.core(), number)?, &mut out)?
+            Q.save_key(db.host(), db.ctx(), Self.from(db.generation())?.key(number)?, &mut out)?
             Ok(out)
         }
 
@@ -458,12 +459,12 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
 
         fn find_key(db: &Db(H), bytes: []u8) Stop!?u32 {
             let Some(key) = Q.load_key(db.host(), db.ctx(), bytes)? else { return Ok(None) }
-            Ok(Some(Self.key_number(db.core(), db.ctx(), key)?))
+            Ok(Some(Self.from(db.generation())?.key_number(db.ctx(), key)?))
         }
 
         fn key_count(core: &Core) u32 {
-            match core.keys.get(Self.Keys, Q.SLOT) {
-                Some(keys) => keys.len().truncate(u32),
+            match core.keys.get(KeyTable(Q.Key), Q.SLOT) {
+                Some(keys) => keys.get().len().truncate(u32),
                 None => 0,
             }
         }

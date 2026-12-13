@@ -39,6 +39,7 @@
 
 import base.ctx.Ctx
 import base.hash.Fingerprint
+import base.pile.Hold
 import base.stop.Stop
 import base.store.Store
 import diag.buf.Buf
@@ -83,6 +84,7 @@ import sema.query.state.Record
 import sema.query.state.TAG
 import sema.query.state.Tally
 import sema.query.state.UNKNOWN
+import sema.query.state.dedupe
 import sema.query.state.frame_id
 import sema.query.state.frame_of
 import std.thread
@@ -105,8 +107,11 @@ const Deep = enum {
 pub fn Db(comptime H: type) type {
     return linear struct {
         gen: &Gen(H),
+        shared_core: &Core,
         past: &Past(H),
         local: &Local,
+        // The job's read stack: the reads of every running computation, the top frame's last.
+        reads: Hold(u32),
         number: u32,
         memory: &Store,
         shared: &H,
@@ -125,14 +130,38 @@ pub fn Db(comptime H: type) type {
                 core.take_back(number)
                 return Err(e)
             }
+            let Some(reads) = local.reads.hold() else {
+                core.take_back(number)
+                return Err(.Bug)
+            }
             local.used_at_lend.store(memory.used() as u64, .Relaxed)
-            Ok(Self { gen, past: engine.past_ref(), local, number, memory, shared: host, job })
+            Ok(Self {
+                gen,
+                shared_core: core,
+                past: engine.past_ref(),
+                local,
+                reads,
+                number,
+                memory,
+                shared: host,
+                job
+            })
         }
 
         /// Ends the handle: the job's counts go to the generation's totals.
         pub fn finish(self: Self) void {
-            let Self { gen, past: _, local, number, memory, shared: _, job: _ } = self
-            let core = gen.shared()
+            let Self {
+                gen,
+                shared_core: core,
+                past: _,
+                local,
+                reads,
+                number,
+                memory,
+                shared: _,
+                job: _,
+            } = self
+            reads.release()
             gen.add_tally(&local.tally)
             let grown = (memory.used() as u64).saturating_sub(local.used_at_lend.load(.Relaxed))
             _ = core.held.fetch_add(grown, .Relaxed)
@@ -147,11 +176,11 @@ pub fn Db(comptime H: type) type {
             comptime check_query(Q)
             self.job.ctx.check()?
             let table = Table(H, Q).from(self.gen)?
-            let number = Table(H, Q).key_number(self.core(), &self.job.ctx, key)?
+            let number = table.key_number(&self.job.ctx, key)?
             let cell = table.cell(number)?
             let node = Node.init(Q.SLOT, number)
             if cell.state.load(.Acquire) & TAG != DONE { self.demand(node, Want.Value)? }
-            self.local.note(node.number())?
+            self.note(node.number())?
             cell.value.get().ok_or(Stop.Bug)
         }
 
@@ -160,10 +189,12 @@ pub fn Db(comptime H: type) type {
         pub fn ensure(self: &Self, comptime Q: type, key: Q.Key) Stop!void {
             comptime check_query(Q)
             self.job.ctx.check()?
-            _ = Table(H, Q).from(self.gen)?
-            let node = Node.init(Q.SLOT, Table(H, Q).key_number(self.core(), &self.job.ctx, key)?)
+            let node = Node.init(
+                Q.SLOT,
+                Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?,
+            )
             self.demand(node, Want.Valid)?
-            self.local.note(node.number())
+            self.note(node.number())
         }
 
         /// What the compute functions share besides queries.
@@ -192,28 +223,38 @@ pub fn Db(comptime H: type) type {
         /// The numbers of the nodes the stored result of `Q` for `key` read, in first-read order.
         /// For tests of what the engine records.
         pub(test) fn reads_of(self: &Self, comptime Q: type, key: Q.Key) Stop![]u32 {
-            let node = Node.init(Q.SLOT, Table(H, Q).key_number(self.core(), &self.job.ctx, key)?)
+            let node = Node.init(
+                Q.SLOT,
+                Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?,
+            )
             let body = self.gen.place(node)?.record.body.get() ?? return Err(.Bug)
             Ok(body.reads)
         }
 
         /// The fingerprint stored with the result of `Q` for `key`, once it is valid.
         pub(test) fn fingerprint_of(self: &Self, comptime Q: type, key: Q.Key) Stop!Fingerprint {
-            let node = Node.init(Q.SLOT, Table(H, Q).key_number(self.core(), &self.job.ctx, key)?)
+            let node = Node.init(
+                Q.SLOT,
+                Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?,
+            )
             let body = self.gen.place(node)?.record.body.get() ?? return Err(.Bug)
             Ok(body.fingerprint)
         }
 
         /// The number of the node of `Q` for `key`.
         pub(test) fn number_of(self: &Self, comptime Q: type, key: Q.Key) Stop!u32 {
-            Ok(Node.init(Q.SLOT, Table(H, Q).key_number(self.core(), &self.job.ctx, key)?).number())
+            Ok(
+                Node
+                    .init(Q.SLOT, Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?)
+                    .number(),
+            )
         }
 
         // -- what the engine's other modules use ------------------------------------------------
 
         /// The generation this job asks, its core, its past and the job's state.
         pub(package) fn generation(self: &Self) &Gen(H) { self.gen }
-        pub(package) fn core(self: &Self) &Core { self.gen.shared() }
+        pub(package) fn core(self: &Self) &Core { self.shared_core }
         pub(package) fn past_ref(self: &Self) &Past(H) { self.past }
         pub(package) fn state(self: &Self) &Local { self.local }
 
@@ -235,15 +276,38 @@ pub fn Db(comptime H: type) type {
         /// Starts a computation of `node` on this job's stack.
         pub(package) fn push(self: &Self, node: Node, flags: u32, group: u32) Stop!&Frame {
             let limit = self.core().limits.depth
-            self.local.push(
-                &self.job.ctx,
-                limit,
-                node,
-                flags,
-                group,
-                self.job.id().raw(),
-                self.used(),
-            )
+            let reads = self.reads.len().truncate(u32)
+            let job = self.job.id().raw()
+            self.local.push(&self.job.ctx, limit, node, flags, group, job, self.used(), reads)
+        }
+
+        /// Ends the top computation: its reads still on the read stack are dropped.
+        pub(package) fn pop(self: &Self) void { self.reads.truncate(self.local.pop() as usize) }
+
+        // Records that the asking computation read the node whose number is `number`; nothing for
+        // a job's own `get`s.
+        fn note(self: &Self, number: u32) Stop!void {
+            if self.local.depth() == 0 { return Ok() }
+            // The read before, when it is the same node, already says it.
+            let fresh = self.reads.len() == (self.local.floor() as usize)
+            if not fresh and self.reads.last() == Some(number) { return Ok() }
+            self.reads.push(number)
+        }
+
+        // Drops the reads of the top frame.
+        fn drop_reads(self: &Self) void { self.reads.truncate(self.local.floor() as usize) }
+
+        // The reads of the top frame, each once in first-read order, moved into session memory.
+        fn take_reads(self: &Self) Stop![]u32 {
+            let start = self.local.floor() as usize
+            let memory = self.memory
+            let alloc = self.job.ctx.alloc()
+            let kept = self.reads.lend_from(start, fn |memory, alloc| (reads) Stop![]u32 {
+                let unique = dedupe(reads, alloc)?
+                memory.keep(u32, reads.slice(0, unique) ?? &[])
+            })
+            self.reads.truncate(start)
+            kept
         }
 
         // Says which node the asking computation is about to wait for or run: what another job
@@ -353,7 +417,7 @@ pub fn Db(comptime H: type) type {
             if abandoned and (outcome is Ok(_) or outcome is Err(Stop.Abandoned)) {
                 return self.unwound(frame, place)
             }
-            self.local.pop()
+            self.pop()
             place.record.claim.store(0, .Release)
             match outcome {
                 Ok(has_value) => {
@@ -424,14 +488,14 @@ pub fn Db(comptime H: type) type {
                 self.set_asking(read)
                 self.demand(read, .Valid)?
                 if self.gen.place(read)?.record.colour() != GREEN { return Ok(self.unverified()) }
-                if known.replay { self.local.push_read(read.number())? }
+                if known.replay { self.reads.push(read.number())? }
             }
             Ok(true)
         }
 
         // Drops the reads a failed validation replayed; false, for `verify` to return.
         fn unverified(self: &Self) bool {
-            self.local.drop_reads()
+            self.drop_reads()
             false
         }
 
@@ -444,7 +508,7 @@ pub fn Db(comptime H: type) type {
             known: &PastRecord,
         ) Stop!bool {
             let reads = if known.replay {
-                self.local.take_reads(&self.job.ctx, self.memory)?
+                self.take_reads()?
             } else {
                 known.reads
             }
@@ -494,7 +558,7 @@ pub fn Db(comptime H: type) type {
             flags: u8,
         ) Stop!Body {
             let frame = self.local.top() ?? return Err(.Bug)
-            let reads = self.local.take_reads(&self.job.ctx, self.memory)?
+            let reads = self.take_reads()?
             let diags = frame.diags.load(.Relaxed)
             Ok(Body {
                 fingerprint,
@@ -522,7 +586,7 @@ pub fn Db(comptime H: type) type {
         fn recompute(self: &Self, node: Node, record: &Record, ops: &Ops(H)) Stop!void {
             let run = ops.compute
             let fingerprint = run(self, node.key())?
-            self.local.drop_reads()
+            self.drop_reads()
             let body = record.body.get() ?? return Err(.Bug)
             if not body.fingerprint.eql(&fingerprint) {
                 return Err(
@@ -551,7 +615,7 @@ pub fn Db(comptime H: type) type {
         fn unwound(self: &Self, frame: &Frame, place: &Place) Stop!bool {
             let group = frame.group.load(.Relaxed)
             let root = frame.flags.load(.Relaxed) & ROOT != 0
-            self.local.pop()
+            self.pop()
             place.record.claim.store(0, .Release)
             if root {
                 cycle.close(H, self, group)?

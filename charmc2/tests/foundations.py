@@ -23,7 +23,6 @@ ALLOWED = ("base", "jobs")
 # Files outside them that still use `unsafe` while they move onto `base.store`.  A test fails when an entry no
 # longer offends, so that it is deleted.
 PENDING: tuple[str, ...] = ()
-)
 
 UNSAFE = re.compile(r"\bunsafe\s*(?:\{|fn\b)")
 # A string literal (with its escapes), a character literal, or a line comment: removed before the search.
