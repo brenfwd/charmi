@@ -34,3 +34,22 @@ before the call; a pattern needs no callback into the checker.
   booleans, integer ranges with gaps and overlaps, slices if the language has slice patterns.
 - Property test: for small generated types and pattern lists, `exhaustive` agrees with enumerating all values.
 - The reject cases of the match family.
+
+## Status
+
+Done (commit by commit, files in this directory):
+- `usefulness.charmi`: Maranget usefulness over `Dp` rows, integer interval splitting, witnesses worded as the
+  installed compiler words them, unreachable arms and alternatives, work limit (`Blowup`) and depth limit.
+  Tested by `usefulness_test.charmi` (variant and integer witnesses) against fake types.
+- `check.charmi`: `check_pattern(cx, node, ty, mode) Stop!Checked` for wild, names (move/copy/ref modes,
+  duplicate and per-alternative binding errors), literals, ranges, tuples, enum/option/result cases,
+  alternatives, matching through references.  Diagnostics in `words.charmi` (T0001, T0201).
+- `deconstruct.charmi`: `CxTypes` (the algorithm's view of real types) and `deconstruct` (checked `Pat` to `Dp`).
+
+Left (acceptance items not met):
+- `compile.charmi`: the decision tree (`Switch`, `SwitchInt`, `Guard`, `Leaf`) from checked patterns.
+- `site.charmi`: `match`, `is`, `let` patterns, `let .. else`, `condition()` for `if`/`while` with `is`; reports
+  T0202, T0203, T0204, T0205 and T0201 for a refutable `let`.  The body routes stay unimplemented:
+  `body/dispatch.charmi` (`.Is | .Match`), `body/block.charmi` (`let` patterns, `let .. else`).
+- Struct patterns, string patterns, constant patterns in `check.charmi` (each reports "unimplemented").
+- The property test (exhaustive versus enumerating values), body fixtures, and the end-to-end enum `match` program.
