@@ -63,8 +63,27 @@ pub fn in_run(b: &Builder, node: Node) bool {
     op_class(b, up) != 0 and op_class(b, up) == op_class(b, node)
 }
 
+/// True when `node` is part of the unit of an `in`: `m/s^2`.
+pub fn in_unit(b: &Builder, node: Node) bool {
+    var at = node
+    while b.parent(at) is Some(up) {
+        match b.kind(up) {
+            .InUnit => return b.syn.child(up, 1) == Some(at),
+            .Binary | .UnitPow | .Paren | .Neg => { at = up },
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// A run of binary operators of one class.
 pub fn binary(b: &mut Builder, node: Node) AllocError!DocId {
+    if in_unit(b, node) {
+        defer var pieces = b.pieces(node)?
+        let mark = b.mark()
+        for p in pieces.as_slice() { b.piece(p)? }
+        return b.take(mark)
+    }
     defer var operands = List(Node).init(b.alloc)
     defer var ops = List(Tok).init(b.alloc)
     flatten(b, node, &mut operands, &mut ops)?
@@ -88,7 +107,21 @@ pub fn binary(b: &mut Builder, node: Node) AllocError!DocId {
     b.indent_from(rest)?
     let whole = b.take(mark)?
     if in_run(b, node) { return Ok(whole) }
-    b.doc.group(whole)
+    let grouped = b.doc.group(whole)?
+    let last = *(operands.get(operands.len() - 1) ?? return Ok(grouped))
+    if not before or b.kind(last) != .Block { return Ok(grouped) }
+    // A block after `??` or `|>` stays on the operator's line when the rest fits before it.
+    let flat = b.mark()
+    for (i, operand) in operands.enumerate() {
+        if i > 0 {
+            b.space()?
+            b.tok(*(ops.get(i - 1) ?? break))?
+            b.space()?
+        }
+        b.kid(operand)?
+    }
+    let line = b.take(flat)?
+    b.doc.choice(line, grouped)
 }
 
 // A step of the walk over a run of operators: an operand or operator still to visit.
@@ -147,7 +180,12 @@ pub fn call(b: &mut Builder, node: Node, pieces: []Piece, bounds: Bounds) AllocE
 // The argument list of a call: hugged when it can be and its first line fits, else the list.
 fn call_args(b: &mut Builder, node: Node, pieces: []Piece, bounds: Bounds) AllocError!DocId {
     var elems = lists.elements(b, pieces, bounds)?
-    let comma = if elems.len() == 1 and in_pattern(b, node) { Comma.Keep } else { Comma.Add }
+    let heads_literal = heads_literal(b, node)
+    let comma = if elems.len() == 1 and in_pattern(b, node) or heads_literal {
+        Comma.Keep
+    } else {
+        Comma.Add
+    }
     let style = Style { comma, padded: false, forced: false, blanks: false, grouped: true }
     let expanded = lists.list_of(b, pieces, bounds, style, elems.as_slice())
     let hugged = hug(b, pieces, bounds, elems.as_slice())
@@ -167,13 +205,18 @@ fn hug(b: &mut Builder, pieces: []Piece, bounds: Bounds, elems: []lists.Element)
     if not huggable(b, last_node) { return Ok(None) }
     let open = *(pieces.get(bounds.open) ?? return Ok(None))
     let close = *(pieces.get(bounds.close) ?? return Ok(None))
-    if b.leads(b.piece_first(close)) { return Ok(None) }
+    if b.has_own_line_comment(b.piece_first(close)) or
+        b.has_own_line_comment(b.piece_first(last.piece)) {
+        return Ok(None)
+    }
     let mark = b.mark()
     b.piece(open)?
     for (i, e) in elems.enumerate() {
         if i + 1 == elems.len { break }
         let id = b.doc_of_piece(e.piece)?
-        if b.doc.is_hard(id) or b.has_trailing(b.piece_last(e.piece)) {
+        let commented = b.has_trailing(b.piece_last(e.piece)) or
+            b.has_own_line_comment(b.piece_first(e.piece))
+        if b.doc.is_hard(id) or commented {
             b.take(mark)?
             return Ok(None)
         }
@@ -191,6 +234,12 @@ fn hug(b: &mut Builder, pieces: []Piece, bounds: Bounds, elems: []lists.Element)
     lists.seam_comments(b, last)?
     b.piece(close)?
     Ok(Some(b.take(rest)?))
+}
+
+// True when `node` is the type of a struct literal or pattern: `Wrap(u8) { .. }`.
+fn heads_literal(b: &Builder, node: Node) bool {
+    let up = b.parent(node) ?? return false
+    b.kind(up) is .StructLit | .StructPat and b.syn.child(up, 0) == Some(node)
 }
 
 /// True when `node` is in a pattern: under the pattern of an arm, an `is`, a `let` or a `for`.
@@ -418,6 +467,27 @@ pub fn around(b: &mut Builder, pieces: []Piece) AllocError!DocId {
     let mark = b.mark()
     for (i, p) in pieces.enumerate() {
         if i > 0 { b.space()? }
+        b.piece(p)?
+    }
+    b.take(mark)
+}
+
+/// `pattern => body`: the body on the arrow's line, or below it one level in when a comment
+/// follows the arrow.
+pub fn arm(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+    let mark = b.mark()
+    for (i, p) in pieces.enumerate() {
+        if i > 0 {
+            let prev = b.piece_last(*(pieces.get(i - 1) ?? &p))
+            if b.tkind(prev) == .FatArrow and b.has_trailing(prev) {
+                let inner = b.mark()
+                b.line(.Hard)?
+                b.piece(p)?
+                b.indent_from(inner)?
+                continue
+            }
+            b.space()?
+        }
         b.piece(p)?
     }
     b.take(mark)
