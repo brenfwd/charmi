@@ -1,0 +1,104 @@
+// sema.lower.exit: what runs when control leaves scopes (4.6).
+//
+// Exports, each imported by name (`import sema.lower.exit.leave`): `leave`, `close_scope`,
+// `end_temps`, `is_error_exit`.
+//
+// At an exit the entries of the scopes left run innermost first, each scope's last to first: a
+// local's storage ends (`dead`), an armed `defer` runs.  An `errdefer` runs only at an error
+// exit.  The function's result is written before the exit runs, so a deferred call sees the
+// value being returned (4.6, `locked_sum`).
+//
+// A `defer <call>` runs as one group at each exit: `deferred dN, n` at the exit's span, then the
+// `n` instructions of the call as the statement wrote it: the borrows and reads of its arguments
+// and the call, whose result is dropped, at the span of the statement.  The group is captured
+// while the call is lowered (`Lowerer.begin_group`), so its length is known before it is written.  `analysis/linearity` decides per
+// group whether it runs.  The call's arguments are lowered again at every exit, into fresh
+// temporaries, so nothing a group writes is used outside it.  A `defer { .. }` block may name
+// only free values (L0201): it is not a group, its code is written at every exit.
+//
+// A `Temp` lives until the end of its statement (`end_temps`), and until the end of the block
+// when it is part of a `let`'s initializer (`&f()` named by a `let` lives as long as the name).
+
+import base.stop.Stop
+import cir.ids.SpanId
+import sema.lower.call
+import sema.lower.expr
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Lowerer
+import sema.lower.scope.Entry
+import sema.lower.scope.Exit
+import sema.lower.scope.Pending
+import sema.tt.ids.NodeId
+import types.key.ERR_CASE
+
+/// Runs the entries of the scopes above `depth`, for an exit of kind `exit` at `at`.
+pub fn leave(l: &mut Lowerer, depth: u32, exit: Exit, at: ?SpanId) Deep!void {
+    if not l.live() { return Ok() }
+    defer var entries = List(Entry).init(l.ctx.alloc())
+    for entry in l.scopes.above(depth) { entries.push(entry)? }
+    var index = entries.len()
+    while index > 0 {
+        index -= 1
+        let entry = *(entries.get(index) ?? continue)
+        match entry {
+            .Local(local) => { _ = l.push(.StorageDead(local), at)? },
+            .Defer(armed) => if exit == .Error or not armed.on_error { run(l, armed, at)? },
+        }
+    }
+    Ok()
+}
+
+/// Ends the innermost scope normally at `at`: its entries run, then it is closed.
+pub fn close_scope(l: &mut Lowerer, at: ?SpanId) Deep!void {
+    let depth = l.scopes.depth()
+    if depth > 0 { leave(l, depth - 1, .Plain, at)? }
+    l.scopes.discard()
+    Ok()
+}
+
+/// Ends the storage of the statement temporaries made since `mark`, last first.
+pub fn end_temps(l: &mut Lowerer, mark: usize) Stop!void {
+    while l.temps.len() > mark {
+        let local = l.temps.pop() ?? break
+        _ = l.push(.StorageDead(local), None)?
+    }
+    Ok()
+}
+
+/// True when returning `value` is an error exit (4.6): its value is syntactically the `Err` case
+/// of an `E!T` or the `None` case of a `?T`.
+pub fn is_error_exit(l: &Lowerer, value: ?NodeId) bool {
+    var at = value ?? return false
+    loop {
+        let ty = l.tree.ty(at)
+        let failing = l.types.key(ty) is .ErrorUnion(_) or l.types.key(ty) is .Option(_)
+        match l.tree.node(at) {
+            .Aggregate(a) => return failing and a.kind is .Case(ERR_CASE),
+            .Const(c) => {
+                let .Case(case) = l.types.pool.value_key(c.value) else { return false }
+                return failing and case.index == ERR_CASE
+            },
+            .Block(b) => { at = b.tail ?? return false },
+            .Convert(c) => { at = c.operand },
+            // A value computed some other way is no error exit, whatever it holds.
+            _ => return false,
+        }
+    }
+}
+
+// Runs one armed `defer` at an exit.
+fn run(l: &mut Lowerer, armed: Pending, at: ?SpanId) Deep!void {
+    let .Call(c) = l.tree.node(armed.body) else {
+        // `defer { .. }`: free code, written out at each exit.
+        return expr.statement(l, armed.body)
+    }
+    l.begin_group()?
+    l.group = l.span(armed.statement)?
+    let lowered = call.call(l, armed.body, c, .Discard)
+    l.group = None
+    if lowered is Err(e) {
+        l.end_group(armed.id, at)?
+        return Err(e)
+    }
+    Ok(l.end_group(armed.id, at)?)
+}

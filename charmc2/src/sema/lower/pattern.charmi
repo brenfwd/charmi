@@ -1,0 +1,473 @@
+// sema.lower.pattern: pattern sites (`Test`, `Match`, `LetPat`), `?` and `??`.
+//
+// Exports, each imported by name (`import sema.lower.pattern.match_value`): `test_branch`,
+// `test_value`, `match_value`, `let_pattern`, `try_value`, `or_else`.
+//
+// A site's subject stands for its scrutinee: the scrutinee's place when it is a place (nothing
+// is read), else a temporary the value is written into.  Its decision is written out with one
+// block per decision reached, each decision once although several may lead to it:
+//
+//   Switch       `switch_case p { v => .. }`, the default for the variants without an arm
+//   SwitchInt    `switch_int copy p { k => .. }`, one arm per value; a range of more than
+//                `INT_ARM_LIMIT` values is a `ge` and `le` chain from the default instead
+//   Guard        its condition branches to the two decisions
+//   Leaf         the leaf's `Let`s, then what the site does with the arm
+//   Fail         what the site does when nothing matched
+//
+// A site consumes its subject when the subject's type is linear and a leaf moves out of it: each
+// leaf, after its bindings, and the failure path then end with `pattern.destructure(move s)` (4.1
+// rule 4), the arms of variants without a linear payload included.
+//
+// What each site does with a leaf: a `Match` goes to the arm's block, whose scope holds the
+// names the leaves of that arm bound (several leaves, for an `|` pattern, bind the same names); a
+// `Test` in a condition goes to the `then` branch, its names in the scope the `if` opened; a
+// `LetPat` goes on, its names in the enclosing block's scope.  A `Test` as a value writes `true`
+// or `false`.  A `LetPat`'s failure runs its `else` block, with `else |other|` bound to the value.
+
+import cir.ids.BlockId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.Branch
+import cir.inst.CaseArm
+import cir.inst.IntArm
+import cir.inst.Intrinsic
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+import sema.lower.control
+import sema.lower.exit
+import sema.lower.expr
+import sema.lower.inline
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Dst
+import sema.lower.lowerer.Lowerer
+import sema.lower.scope.Entry
+import sema.tt.ids.DecId
+import sema.tt.ids.LocalId as TtLocal
+import sema.tt.ids.NodeId
+import sema.tt.node.LetPat
+import sema.tt.node.Match
+import sema.tt.node.OrElse
+import sema.tt.node.Test
+import sema.tt.node.Try
+import sema.tt.pat.IntArm as TtIntArm
+import sema.tt.pat.Leaf
+import sema.tt.pat.SwitchInt as TtSwitchInt
+import types.key.BOOL
+import types.key.ERR_CASE
+import types.key.NONE_CASE
+import types.key.OK_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.ValueId
+
+/// The widest integer range a `switch_int` lists value by value.
+pub const INT_ARM_LIMIT: u128 = 16
+
+// Where a site's leaves and failure go: a `match`'s leaves to the blocks of their arms (`arms`
+// is not empty); a `Test`'s or a `LetPat`'s leaf to `yes`, its failure to `no`.
+const Site = struct {
+    arms: []BlockId,
+    yes: BlockId,
+    no: BlockId,
+}
+
+// A site being written: its subject and whether it consumes it.
+const Subject = struct {
+    place: PlaceId,
+    consumes: bool,
+}
+
+/// Goes to `yes` when `t` matches, binding its names in the innermost scope, and to `no` when it
+/// does not.
+pub fn test_branch(l: &mut Lowerer, n: NodeId, t: Test, yes: BlockId, no: BlockId) Deep!void {
+    let subject = subject_of(l, t.scrutinee, t.subject, t.decision)?
+    defer var unused = List(List(LocalId)).init(l.ctx.alloc())
+    decide(l, n, subject, t.decision, Site { arms: &[], yes, no }, &mut unused)
+}
+
+/// `scrutinee is pat` as a `bool` into `dst`.
+pub fn test_value(l: &mut Lowerer, n: NodeId, t: Test, dst: Dst) Deep!void {
+    let (yes, no, join) = (l.block()?, l.block()?, l.block()?)
+    l.scopes.open()?
+    test_branch(l, n, t, yes, no)?
+    l.open(yes)?
+    expr.write(l, n, dst, .Const(l.bool_value(true)?))?
+    exit.close_scope(l, None)?
+    l.goto(join, None)?
+    l.open(no)?
+    expr.write(l, n, dst, .Const(l.bool_value(false)?))?
+    l.goto(join, None)?
+    l.open(join)?
+    Ok()
+}
+
+/// `match scrutinee { arms.. }` into `dst`.
+pub fn match_value(l: &mut Lowerer, n: NodeId, m: Match, dst: Dst) Deep!void {
+    let subject = subject_of(l, m.scrutinee, m.subject, m.decision)?
+    let alloc = l.ctx.alloc()
+    defer var arms = List(BlockId).init(alloc)
+    var bound = List(List(LocalId)).init(alloc)
+    defer free_bound(bound)
+    for _ in m.arms {
+        arms.push(l.block()?)?
+        if bound.try_push(List(LocalId).init(alloc)) is Err((_, back)) {
+            back.deinit()
+            return Err(.OutOfMemory)
+        }
+    }
+    let first = *(arms.get(0) ?? return Err(l.bug("lower: a match without arms")))
+    let site = Site { arms: arms.as_slice(), yes: first, no: first }
+    decide(l, n, subject, m.decision, site, &mut bound)?
+    let join = l.block()?
+    for i in 0..m.arms.len {
+        let names = bound.get(i) ?? continue
+        let reached = reached_arm(l, m.decision, i.truncate(u32))?
+        if not reached { continue }
+        l.open(*(arms.get(i) ?? continue))?
+        l.scopes.open()?
+        for local in names.as_slice() { l.scopes.declare(Entry.Local(local))? }
+        expr.value_into(l, m.arms[i].body, dst)?
+        exit.close_scope(l, l.end_span(m.arms[i].body)?)?
+        l.goto(join, None)?
+    }
+    l.open(join)?
+    Ok()
+}
+
+/// `let pat = scrutinee` and `let pat = scrutinee else |other| { .. }`: the names are bound in
+/// the enclosing block's scope.
+pub fn let_pattern(l: &mut Lowerer, n: NodeId, v: LetPat) Deep!void {
+    let subject = subject_of(l, v.scrutinee, v.subject, v.decision)?
+    let (after, fail) = (l.block()?, l.block()?)
+    defer var unused = List(List(LocalId)).init(l.ctx.alloc())
+    decide(l, n, subject, v.decision, Site { arms: &[], yes: after, no: fail }, &mut unused)?
+    if v.otherwise is Some(otherwise) {
+        l.open(fail)?
+        l.scopes.open()?
+        if v.other is Some(other) {
+            let local = l.local(other)?
+            _ = l.push(.StorageLive(local), None)?
+            l.scopes.declare(Entry.Local(local))?
+            let at = l.place_of(local)?
+            let value = l.read(subject.place, l.tree.local(other).ty)?
+            _ = l.push(.Assign(Assign { dst: at, src: value }), l.span(n)?)?
+        }
+        expr.value_into(l, otherwise, .Discard)?
+        exit.close_scope(l, None)?
+    }
+    l.open(after)?
+    Ok()
+}
+
+/// `operand?`: the success payload into `dst`; on failure the payload is bound to the failure
+/// local and the exit runs.
+pub fn try_value(l: &mut Lowerer, n: NodeId, t: Try, dst: Dst) Deep!void {
+    let from = inline.place_of_operand(l, t.operand)?
+    let ty = l.tree.ty(t.operand)
+    let (good, failing) = if l.types.key(ty) is .Option(_) {
+        (SOME_CASE, NONE_CASE)
+    } else {
+        (OK_CASE, ERR_CASE)
+    }
+    let (ok, bad) = (l.block()?, l.block()?)
+    switch_two(l, n, from, (good, ok), (failing, bad))?
+    l.open(bad)?
+    l.scopes.open()?
+    if t.failure is Some(failure) {
+        let local = l.local(failure)?
+        _ = l.push(.StorageLive(local), None)?
+        l.scopes.declare(Entry.Local(local))?
+        let at = l.place_of(local)?
+        let payload = l.project(from, .Payload(failing, 0))?
+        let value = l.read(payload, l.tree.local(failure).ty)?
+        _ = l.push(.Assign(Assign { dst: at, src: value }), l.span(n)?)?
+    }
+    destructure(l, n, from, ty)?
+    expr.value_into(l, t.exit, .Discard)?
+    exit.close_scope(l, None)?
+    l.open(ok)?
+    let payload = l.project(from, .Payload(good, 0))?
+    let value = l.read(payload, l.tree.ty(n))?
+    expr.write(l, n, dst, value)?
+    destructure(l, n, from, ty)
+}
+
+/// `operand ?? alt` into `dst`.
+pub fn or_else(l: &mut Lowerer, n: NodeId, o: OrElse, dst: Dst) Deep!void {
+    let from = inline.place_of_operand(l, o.operand)?
+    let ty = l.tree.ty(o.operand)
+    let (some, none, join) = (l.block()?, l.block()?, l.block()?)
+    switch_two(l, n, from, (SOME_CASE, some), (NONE_CASE, none))?
+    l.open(some)?
+    if l.tree.ty(n) == ty {
+        // `?T ?? ?T`: the option itself.
+        expr.write(l, n, dst, l.read(from, ty)?)?
+    } else {
+        let payload = l.project(from, .Payload(SOME_CASE, 0))?
+        expr.write(l, n, dst, l.read(payload, l.tree.ty(n))?)?
+        destructure(l, n, from, ty)?
+    }
+    l.goto(join, None)?
+    l.open(none)?
+    expr.value_into(l, o.alt, dst)?
+    l.goto(join, None)?
+    l.open(join)?
+    Ok()
+}
+
+// ---- the subject and the decision
+
+// The place the subject stands for; a value scrutinee is written into the subject's local.
+fn subject_of(l: &mut Lowerer, scrutinee: NodeId, subject: TtLocal, decision: DecId) Deep!Subject {
+    let place = if l.tree.kind(scrutinee).category() == .Place {
+        let at = expr.place(l, scrutinee)?
+        l.set_alias(subject, at)?
+        at
+    } else {
+        let local = l.local(subject)?
+        let at = l.place_of(local)?
+        expr.value_into(l, scrutinee, .Place(at))?
+        at
+    }
+    let ty = l.tree.local(subject).ty
+    let consumes = l.types.is_linear(l.ctx, ty)? and moves_out(l, decision)?
+    Ok(Subject { place, consumes })
+}
+
+// True when a leaf reached from `root` moves out of the subject.
+fn moves_out(l: &Lowerer, root: DecId) Deep!bool {
+    defer var order = List(DecId).init(l.ctx.alloc())
+    reachable(l, root, &mut order)?
+    for id in order.as_slice() {
+        let .Leaf(leaf) = l.tree.decision(id) else { continue }
+        for binding in leaf.lets {
+            if l.tree.node(binding) is .Let(v) and
+                l.tree.node(v.init) is .Load(load) and
+                load.mode == .Move {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+// True when a leaf reached from `root` takes arm `arm`.
+fn reached_arm(l: &Lowerer, root: DecId, arm: u32) Deep!bool {
+    defer var order = List(DecId).init(l.ctx.alloc())
+    reachable(l, root, &mut order)?
+    for id in order.as_slice() {
+        if l.tree.decision(id) is .Leaf(leaf) and leaf.arm == arm { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// The decisions reached from `root`, each once, in the order they are first reached.
+fn reachable(l: &Lowerer, root: DecId, order: &mut List(DecId)) Deep!void {
+    defer var seen = Set(u32).init(l.ctx.alloc())
+    defer var stack = List(DecId).init(l.ctx.alloc())
+    stack.push(root)?
+    while stack.pop() is Some(id) {
+        if not seen.insert(id.raw())? { continue }
+        order.push(id)?
+        // The successors go on the stack last first, so the first is visited next.
+        match l.tree.decision(id) {
+            .Switch(s) => {
+                if s.default is Some(d) { stack.push(d)? }
+                var i = s.arms.len
+                while i > 0 {
+                    i -= 1
+                    stack.push(s.arms[i].then)?
+                }
+            },
+            .SwitchInt(s) => {
+                stack.push(s.default)?
+                var i = s.arms.len
+                while i > 0 {
+                    i -= 1
+                    stack.push(s.arms[i].then)?
+                }
+            },
+            .Guard(g) => {
+                stack.push(g.no)?
+                stack.push(g.yes)?
+            },
+            .Leaf(_) | .Fail => {},
+        }
+    }
+    Ok()
+}
+
+// Writes the decision graph from `root`, from the open block on.
+// `bound` gets, per arm of a `match`, the names its leaves bind.
+fn decide(
+    l: &mut Lowerer,
+    n: NodeId,
+    subject: Subject,
+    root: DecId,
+    site: Site,
+    bound: &mut List(List(LocalId)),
+) Deep!void {
+    defer var order = List(DecId).init(l.ctx.alloc())
+    reachable(l, root, &mut order)?
+    defer var blocks = Map(u32, BlockId).init(l.ctx.alloc())
+    for id in order.as_slice() { _ = blocks.insert(id.raw(), l.block()?)? }
+    for id in order.as_slice() {
+        l.open(*(blocks.get(&id.raw()) ?? continue))?
+        match l.tree.decision(id) {
+            .Switch(s) => {
+                let of = expr.place(l, s.place)?
+                defer var arms = List(CaseArm).init(l.ctx.alloc())
+                for arm in s.arms {
+                    arms.push(CaseArm {
+                        variant: arm.variant,
+                        target: target(l, &blocks, arm.then)?
+                    })?
+                }
+                let default = if s.default is Some(d) { Some(target(l, &blocks, d)?) } else { None }
+                l.end(
+                    .SwitchCase(SwitchCase { of, arms: l.keep_arms(arms.as_slice())?, default }),
+                    l.span(n)?,
+                )?
+            },
+            .SwitchInt(s) => switch_int(l, n, s, &blocks)?,
+            .Guard(g) => {
+                let (yes, no) = (target(l, &blocks, g.yes)?, target(l, &blocks, g.no)?)
+                control.branch_on(l, g.cond, yes, no)?
+            },
+            .Leaf(leaf) => take_leaf(l, n, subject, leaf, site, bound)?,
+            .Fail => {
+                destructure_subject(l, n, subject)?
+                if site.arms.len > 0 { return Err(l.bug("lower: a match that can fail")) }
+                l.goto(site.no, None)?
+            },
+        }
+    }
+    Ok()
+}
+
+fn target(l: &Lowerer, blocks: &Map(u32, BlockId), id: DecId) Deep!BlockId {
+    Ok(*(blocks.get(&id.raw()) ?? return Err(l.bug("lower: a decision not reached"))))
+}
+
+// A leaf: its bindings, the subject's rest, then the arm.
+fn take_leaf(
+    l: &mut Lowerer,
+    n: NodeId,
+    subject: Subject,
+    leaf: Leaf,
+    site: Site,
+    bound: &mut List(List(LocalId)),
+) Deep!void {
+    if site.arms.len == 0 {
+        for binding in leaf.lets { expr.statement(l, binding)? }
+        destructure_subject(l, n, subject)?
+        return Ok(l.goto(site.yes, None)?)
+    }
+    l.scopes.open()?
+    for binding in leaf.lets { expr.statement(l, binding)? }
+    destructure_subject(l, n, subject)?
+    let names = bound.get_mut(leaf.arm as usize) ?? return Err(l.bug("lower: a leaf of no arm"))
+    l.scopes.take_locals(names)?
+    let arm = *(site.arms.get(leaf.arm as usize) ?? return Err(l.bug("lower: a leaf of no arm")))
+    Ok(l.goto(arm, None)?)
+}
+
+// `switch_int`: small ranges value by value, wide ones as a chain of comparisons from the
+// default.
+fn switch_int(l: &mut Lowerer, n: NodeId, s: TtSwitchInt, blocks: &Map(u32, BlockId)) Deep!void {
+    let of = expr.place(l, s.place)?
+    let span = l.span(n)?
+    defer var arms = List(IntArm).init(l.ctx.alloc())
+    defer var wide = List(TtIntArm).init(l.ctx.alloc())
+    for arm in s.arms {
+        let .Int(lo) = l.types.pool.value_key(arm.lo) else { return Err(not_int(l)) }
+        let .Int(hi) = l.types.pool.value_key(arm.hi) else { return Err(not_int(l)) }
+        let count = (hi.bits -% lo.bits) +% 1
+        if count == 0 or count > INT_ARM_LIMIT {
+            wide.push(arm)?
+            continue
+        }
+        let goes = target(l, blocks, arm.then)?
+        for k in 0..count {
+            arms.push(IntArm { value: l.int_value(lo.ty, lo.bits +% k)?, target: goes })?
+        }
+    }
+    let default = target(l, blocks, s.default)?
+    let first = if wide.is_empty() { default } else { l.block()? }
+    l.end(
+        .SwitchInt(SwitchInt {
+            value: .Copy(of),
+            arms: l.keep_int_arms(arms.as_slice())?,
+            default: first
+        }),
+        span,
+    )?
+    if wide.is_empty() { return Ok() }
+    l.open(first)?
+    for i in 0..wide.len() {
+        let arm = *(wide.get(i) ?? continue)
+        let next = if i + 1 == wide.len() { default } else { l.block()? }
+        let upper = l.block()?
+        compare(l, .Ge, of, arm.lo, upper, next, span)?
+        l.open(upper)?
+        compare(l, .Le, of, arm.hi, target(l, blocks, arm.then)?, next, span)?
+        if next != default { l.open(next)? }
+    }
+    Ok()
+}
+
+fn not_int(l: &Lowerer) Deep { l.bug("lower: an integer switch on a value that is no integer") }
+
+// `c = op copy p, const v; branch copy c, yes, no`.
+fn compare(
+    l: &mut Lowerer,
+    op: BinaryOp,
+    of: PlaceId,
+    value: ValueId,
+    yes: BlockId,
+    no: BlockId,
+    span: ?SpanId,
+) Deep!void {
+    let c = l.temp_place(BOOL)?
+    _ = l.push(.Binary(Binary { dst: c, op, lhs: .Copy(of), rhs: .Const(value) }), span)?
+    Ok(l.end(.Branch(Branch { cond: .Copy(c), on_true: yes, on_false: no }), span)?)
+}
+
+// `switch_case from { a => .., b => .. }`.
+fn switch_two(
+    l: &mut Lowerer,
+    n: NodeId,
+    from: PlaceId,
+    a: (u32, BlockId),
+    b: (u32, BlockId),
+) Deep!void {
+    let arms = [CaseArm { variant: a.0, target: a.1 }, CaseArm { variant: b.0, target: b.1 }]
+    let switch = SwitchCase { of: from, arms: l.keep_arms(&arms)?, default: None }
+    Ok(l.end(.SwitchCase(switch), l.span(n)?)?)
+}
+
+fn destructure_subject(l: &mut Lowerer, n: NodeId, subject: Subject) Deep!void {
+    if not subject.consumes { return Ok() }
+    push_destructure(l, n, subject.place)
+}
+
+// What is left of `from`, of type `ty`, when the type is linear.
+fn destructure(l: &mut Lowerer, n: NodeId, from: PlaceId, ty: TypeId) Deep!void {
+    if not l.types.is_linear(l.ctx, ty)? { return Ok() }
+    push_destructure(l, n, from)
+}
+
+fn push_destructure(l: &mut Lowerer, n: NodeId, of: PlaceId) Deep!void {
+    let consume = Intrinsic { dst: None, op: .PatternDestructure, args: l.one(.Move(of))? }
+    _ = l.push(.Intrinsic(consume), l.span(n)?)?
+    Ok()
+}
+
+fn free_bound(bound: List(List(LocalId))) void {
+    let rest = for names in bound.drain() { names.deinit() }
+    rest.free_empty()
+}
