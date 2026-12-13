@@ -21,6 +21,7 @@ import cir.inst.BinaryOp
 import cir.inst.Call
 import cir.inst.Callee
 import cir.inst.Cast
+import cir.inst.CastKind
 import cir.inst.Discriminant
 import cir.inst.Inst
 import cir.inst.Len
@@ -239,17 +240,20 @@ const Rules = struct {
         }
     }
 
-    // True when `place` can be written: the last reference, pointer or slice its path goes
-    // through, if any, is a mutable one.
+    // True when `place` can be written: every reference and slice its path goes through is a
+    // mutable one, back to the last raw pointer, which counts alone.  A raw pointer is copied out
+    // of whatever holds it, so a `*mut T` read through a `&` still writes; an exclusive reference
+    // or a `[]mut T` behind a shared one does not (rustc's `is_mutable` over a place's
+    // projections).
     fn writable(self: &Rules, function: &Function, place: PlaceId) Stop!bool {
         let view = function.place(place)
         var ty = function.local(view.local).ty
         var through_mutable = true
         for step in view.path {
             match self.types.key(ty) {
-                .Ref(reference) => { through_mutable = reference.exclusive },
+                .Ref(reference) => { through_mutable = through_mutable and reference.exclusive },
                 .Ptr(pointer) => { through_mutable = pointer.mutable },
-                .Slice(slice) => { through_mutable = slice.mutable },
+                .Slice(slice) => { through_mutable = through_mutable and slice.mutable },
                 // A step inside a value keeps what the path went through.
                 _ => {},
             }
@@ -341,13 +345,10 @@ const Rules = struct {
         let exclusive = v.kind == .Exclusive
         let of = self.place(function, v.of)? ?? return Ok(Some(.PlaceType))
         let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
-        // The elements of a `[]mut` are written through the slice itself, those of an array
-        // through whatever the place went through.
-        let through = if self.types.key(of) is .Slice(source) {
-            source.mutable
-        } else {
-            self.writable(function, v.of)?
-        }
+        // The elements of an array are written through whatever the place went through, those
+        // of a slice through that and the slice itself.
+        let through = self.writable(function, v.of)? and
+            (if self.types.key(of) is .Slice(source) { source.mutable } else { true })
         if exclusive and not through { return Ok(Some(.NotWritable)) }
         for bound in [v.lo, v.hi] {
             let operand = bound ?? continue
@@ -396,6 +397,7 @@ const Rules = struct {
     fn cast(self: &Rules, function: &Function, v: &Cast) Stop!bool {
         let from = self.of(function, &v.arg)? ?? return Ok(false)
         let to = self.place(function, v.dst)? ?? return Ok(false)
+        if lane_by_lane(v.kind) and self.lanes(from) != self.lanes(to) { return Ok(false) }
         match v.kind {
             .IntWiden => self.int_widens(from, to),
             .IntTruncate => Ok(
@@ -459,6 +461,13 @@ const Rules = struct {
     }
 
     fn lane_class(self: &Rules, ty: TypeId) Stop!Class { self.class(self.lane(ty)) }
+
+    // The lane count of a vector type, `None` for a scalar: a cast that works lane by lane keeps
+    // it.
+    fn lanes(self: &Rules, ty: TypeId) ?u8 {
+        if self.types.key(ty) is .Vector(vector) { return Some(vector.lanes) }
+        None
+    }
 
     // `IntWiden`: every value of `from` is a value of `to`, or `from` is signed and `to` an
     // unsigned type at least as wide (the range analysis rules out the negative values).
@@ -771,6 +780,29 @@ const Rules = struct {
         }
         if v.default is None and (v.arms.len as u64) != (cases as u64) { return Ok(Some(.Switch)) }
         Ok(None)
+    }
+}
+
+// True for a conversion of numbers that applies to a vector lane by lane, so both sides are scalars
+// or both vectors of one lane count.
+fn lane_by_lane(kind: CastKind) bool {
+    match kind {
+        .IntWiden | .IntTruncate | .IntToFloat | .FloatToInt | .FloatWiden | .FloatNarrow => true,
+        .BoolToInt |
+            .EnumToInt |
+            .BitCast |
+            .ToRange |
+            .FromRange |
+            .Distinct |
+            .RefToRaw |
+            .PtrToPtr |
+            .PtrToInt |
+            .IntToPtr |
+            .MutToShared |
+            .ArrayToSlice |
+            .SliceToPtr |
+            .FnToPtr |
+            .DropPromise => false,
     }
 }
 
