@@ -9,9 +9,17 @@
 // vector ones are `lower_vec`'s.  Bounded recursion counts activations in a thread-local word of
 // the function and compares the frame with the thread's stack limit (5.5).
 //
+// The start-up module's intrinsics (specification 10.1 `rt`, `start`, `x86.cpuid`,
+// `x86.xgetbv`): `rt.cpu_features` and `rt.stack_low` are the addresses of the program's state
+// words (`backend.abi.runtime.CPU_FEATURES`, a word of the process, and `STACK_LOW`, a word of
+// each thread), which every function that names one lists as shared data; `start.trampoline` is
+// LIR's `trampoline` to the C library's `_start`, `start.symbol_address` the address of a
+// `linker` symbol, reached pc-relative; `x86.cpuid` and `x86.xgetbv` are LIR's `cpuid` and
+// `xgetbv`.
+//
 // Not lowered yet (`ctx.unimplemented`), until the run-time contract names their symbols:
-// `heap.*`, `fiber.tls_slot`, `sys.*`, `valgrind.request`, `arch.cpu_has`, `bench.*`,
-// `x86.*` and `aarch64.*`.
+// `heap.*`, `fiber.tls_slot`, `sys.*`, `valgrind.request`, `arch.cpu_has`, `bench.*`, the
+// other `x86.*` and `aarch64.*`.
 
 import backend.abi.runtime
 import backend.lir.inst.Addr
@@ -23,6 +31,7 @@ import backend.lir.inst.VReg
 import backend.lir.lower.Data
 import backend.lir.lower.Lower
 import backend.lir.lower.Named
+import backend.lir.lower.Storage
 import backend.lir.lower_call
 import backend.lir.lower_check
 import backend.lir.lower_checked
@@ -161,6 +170,12 @@ pub fn intrinsic(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Intrinsic) Stop!void
             .Aarch64Crc32 => Err(
             ctx.unimplemented("lir.lower: an intrinsic whose run-time symbol is not named yet"),
         ),
+        .RtCpuFeatures |
+            .RtStackLow |
+            .StartTrampoline |
+            .StartSymbolAddress |
+            .X86Cpuid |
+            .X86Xgetbv => start_up(l, ctx, v),
     }
 }
 
@@ -220,6 +235,19 @@ fn const_u8(l: &Lower, ctx: &Ctx, v: &Intrinsic, index: usize) Stop!u8 {
         return Ok(number.bits.truncate(u8))
     }
     Err(ctx.bug("lir.lower: an intrinsic's compile-time operand is not a constant"))
+}
+
+// The bytes of the constant `[]u8` operand `index` of `v`: a slice of a frozen byte array.
+fn const_text(l: &Lower, ctx: &Ctx, v: &Intrinsic, index: usize) Stop![]u8 {
+    let pool = &l.env.types.pool
+    let not_text = ctx.bug("lir.lower: an intrinsic's name operand is not a constant `[]u8`")
+    let .Const(value) = *arg(ctx, v, index)? else { return Err(not_text) }
+    let .Slice(slice) = pool.value_key(value) else { return Err(not_text) }
+    let .Frozen(object) = slice.base else { return Err(not_text) }
+    let .Bytes(text) = pool.value_key(object) else { return Err(not_text) }
+    let start = slice.offset as usize
+    let bytes = text.bytes.slice(start, start + slice.len.truncate(usize)) ?? return Err(not_text)
+    Ok(bytes)
 }
 
 // An ordering operand.
@@ -548,15 +576,78 @@ fn depth_counter(l: &mut Lower, ctx: &Ctx) Stop!VReg {
     name.extend_from_slice(runtime.DEPTH_PREFIX)?
     name.extend_from_slice(ctx.symbols.text(l.symbol))?
     let sym = ctx.symbols.intern(name.as_slice())?
-    var known = false
-    for data in l.data.as_slice() { known = known or data.name == sym }
-    if not known { l.data.push(Data { name: sym, size: Class.I32.bytes() })? }
-    let symbol = l.b.symbol(sym, .Program)?
-    l.b.tls_addr(symbol, 0)
+    data_address(l, Data { name: sym, size: Class.I32.bytes(), storage: .Thread, shared: false })
 }
 
 // The address of the thread's stack limit.
 fn stack_low(l: &mut Lower, ctx: &Ctx) Stop!VReg {
-    let symbol = l.b.symbol(ctx.symbols.intern(runtime.STACK_LOW)?, .Program)?
-    l.b.tls_addr(symbol, 0)
+    state_word(l, ctx, runtime.STACK_LOW, .Thread)
 }
+
+// The address of the program's state word `name`, a `u64` that every function naming it lists.
+fn state_word(l: &mut Lower, ctx: &Ctx, name: []u8, storage: Storage) Stop!VReg {
+    let sym = ctx.symbols.intern(name)?
+    data_address(l, Data { name: sym, size: Class.I64.bytes(), storage, shared: true })
+}
+
+// The address of the data object `data`, listed once among the function's data.
+fn data_address(l: &mut Lower, data: Data) Stop!VReg {
+    var known = false
+    for listed in l.data.as_slice() { known = known or listed.name == data.name }
+    if not known { l.data.push(data)? }
+    let symbol = l.b.symbol(data.name, .Program)?
+    match data.storage {
+        .Thread => l.b.tls_addr(symbol, 0),
+        .Process => l.b.addr(Addr.at(.Symbol(symbol), 0)),
+    }
+}
+
+// -- start-up -----------------------------------------------------------------------------
+
+// The intrinsics of the start-up module (specification 10.1 `rt`, `start`, `x86.cpuid`,
+// `x86.xgetbv`).
+fn start_up(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let result = match v.op {
+        .StartTrampoline => return trampoline(l, ctx, v),
+        .X86Cpuid => return cpuid(l, ctx, v),
+        .RtCpuFeatures => state_word(l, ctx, runtime.CPU_FEATURES, .Process)?,
+        .RtStackLow => stack_low(l, ctx)?,
+        .StartSymbolAddress => {
+            let name = ctx.symbols.intern(const_text(l, ctx, v, 0)?)?
+            let symbol = l.b.symbol(name, .Linker)?
+            l.b.addr(Addr.at(.Symbol(symbol), 0))?
+        },
+        .X86Xgetbv => l.b.xgetbv(lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?)?,
+        _ => return Err(ctx.bug("lir.lower: an intrinsic that is not the start-up's")),
+    }
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(result))
+}
+
+// `start.trampoline(prepare)`: the whole body of the entry, so the block ends here; whatever
+// the CIR has after it is never reached.
+fn trampoline(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let .Const(function) = *arg(ctx, v, 0)? else {
+        return Err(ctx.bug("lir.lower: a trampoline whose preparation is not a named function"))
+    }
+    let named = l.env.names.function(function)
+        ?? return Err(ctx.bug("lir.lower: a preparation the names table does not have"))
+    let prepare = l.b.symbol(named.name, named.linkage)?
+    let start = l.b.symbol(ctx.symbols.intern(runtime.C_START)?, .Foreign)?
+    l.b.trampoline(prepare, start)
+}
+
+// `x86.cpuid(leaf, subleaf)`: the four words into the `[4]u32` destination, in order.
+fn cpuid(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let leaf = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+    let subleaf = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+    let words = l.b.cpuid(leaf, subleaf)?
+    let at = lower_mem.dest(l, ctx, dst(ctx, v)?)?
+        ?? return Err(ctx.bug("lir.lower: the answer of cpuid is not in memory"))
+    for (k, word) in words.enumerate() {
+        l.b.store(.I32, lower_mem.plus(l, at, (k * CPUID_WORD_BYTES) as u64)?, .Reg(word))?
+    }
+    Ok()
+}
+
+// The bytes of one word of `cpuid`'s answer.
+const CPUID_WORD_BYTES: usize = 4

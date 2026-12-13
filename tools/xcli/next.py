@@ -23,7 +23,7 @@ SOURCES = os.path.join(PACKAGE, "src")
 OUT_DIR = os.path.join(ROOT, "build", "next")
 BINARY = os.path.join(OUT_DIR, "charmc")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
-CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "patterns.py", "encodings.py")
+CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "patterns.py", "encodings.py")
 USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint | fmt [--write]"
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)

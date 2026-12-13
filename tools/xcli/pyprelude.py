@@ -17,7 +17,7 @@ import subprocess
 import urllib.parse
 
 from xcli import edit, pylsp as lspq, scope
-from xcore import nav
+from xcore import clean_room, nav
 from xcli.common import ROOT as _ROOT, entries_of, pick_compiler
 from xcli.edit import EditError
 
@@ -60,6 +60,7 @@ def begin() -> Session:
 
 
 def absolute(path: str) -> str:
+    clean_room.guard_file(path, ROOT)
     return os.path.realpath(os.path.join(ROOT, path))
 
 
@@ -129,7 +130,7 @@ def append(p: str, text: str) -> None:
 @api("files(glob) -> [str]", "repository-relative paths matching a glob (`**` recurses), sorted")
 def files(pattern: str) -> list[str]:
     found = globmod.glob(os.path.join(ROOT, pattern), recursive=True)
-    return sorted(display(p) for p in found if os.path.isfile(p))
+    return clean_room.allowed(sorted(display(p) for p in found if os.path.isfile(p)), ROOT)
 
 
 # --- edits -------------------------------------------------------------------------------------------------------
