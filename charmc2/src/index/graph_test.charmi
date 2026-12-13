@@ -36,6 +36,7 @@ import source.anchor.Anchors
 import source.files.FileId
 import source.files.Files
 import source.loader.LoadError
+import source.loader.Loader
 import source.memloader.MemLoader
 import std.mem
 import std.str
@@ -193,33 +194,49 @@ pub fn render(alloc: Allocator, text: []u8) Stop!List(u8) {
             dev_dependencies: spec.devs.as_slice().slice(rows.devs.0, rows.devs.1) ?? &[],
         })?
     }
+    render_build(
+        alloc,
+        inputs.as_slice(),
+        spec.entries.as_slice(),
+        spec.loads.as_slice(),
+        &spec.files,
+        true,
+    )
+}
+
+/// Builds the graph of the packages `inputs` from the files `entries` and the modules `loads`
+/// (each with the index of its package), reading through `loader`, and renders it: each module
+/// in the graph's order (with what its imports name when `with_imports`), a blank line, then the
+/// diagnostics.
+pub fn render_build(
+    alloc: Allocator,
+    inputs: []PackageInput,
+    entries: [](u32, []u8),
+    loads: [](u32, []u8),
+    loader: dyn &Loader,
+    with_imports: bool,
+) Stop!List(u8) {
     defer var scratch = Scratch.init(alloc)?
     defer let symbols = Symbols.init()?
     defer let decls = Decls.init()?
     defer let cancelled = Atomic(bool).init(false)
     defer var files = Files.init(alloc, Anchors.init(alloc))
-    defer var graph = ModuleGraph.init(
-        alloc,
-        scratch.allocator(),
-        &decls,
-        &symbols,
-        inputs.as_slice(),
-    )
+    defer var graph = ModuleGraph.init(alloc, scratch.allocator(), &decls, &symbols, inputs)
     var out = List(u8).init(alloc)
     errdefer out.deinit()
-    for (pkg, path) in spec.entries.as_slice() {
+    for (pkg, path) in entries {
         let id = PackageId.try_from(pkg) ?? return Err(.Bug)
         if graph.add_file(id, path)? is None { return Err(.Bug) }
     }
-    for (pkg, module) in spec.loads.as_slice() {
+    for (pkg, module) in loads {
         let id = PackageId.try_from(pkg) ?? return Err(.Bug)
-        if graph.add_module(id, module, &spec.files)? is None { return Err(.Bug) }
+        if graph.add_module(id, module, loader)? is None { return Err(.Bug) }
     }
     var wave = List(ModuleId).init(alloc)
     defer wave.deinit()
     while graph.take_wanted(&mut wave)? > 0 {
         for id in wave.as_slice() {
-            let file = load(alloc, &mut graph, id, &spec.files, &mut files)? ?? continue
+            let file = load(alloc, &mut graph, id, loader, &mut files)? ?? continue
             let ctx = Ctx.init(&scratch, &symbols, &cancelled)
             var parse_problems = Buf.for_file(scratch.allocator())
             let parsed = parse(&ctx, alloc, &files, file, &mut parse_problems)
@@ -233,13 +250,13 @@ pub fn render(alloc: Allocator, text: []u8) Stop!List(u8) {
             index_problems.deinit()
             _ = index_ctx.finish()
             defer let index = indexed?
-            graph.provide(id, file, &index, syn, &spec.files)?
+            graph.provide(id, file, &index, syn, loader)?
         }
     }
     var problems = Buf.for_file(alloc)
     let finished = graph.finish(&mut problems)
     var rendered: Stop!void = finished
-    if rendered is Ok(_) { rendered = dump_graph(alloc, &graph, &symbols, &mut out) }
+    if rendered is Ok(_) { rendered = dump_graph(alloc, &graph, &symbols, with_imports, &mut out) }
     if rendered is Ok(_) { rendered = out.push(b'\n') }
     for d in problems.as_slice() {
         if rendered is Ok(_) { rendered = render_problem(&files, &d, &mut out) }
@@ -254,7 +271,7 @@ fn load(
     alloc: Allocator,
     graph: &mut ModuleGraph,
     id: ModuleId,
-    loader: &MemLoader,
+    loader: dyn &Loader,
     files: &mut Files,
 ) Stop!?FileId {
     let path = List(u8).from_slice(alloc, graph.file_path(id))?
@@ -275,6 +292,7 @@ fn dump_graph(
     alloc: Allocator,
     graph: &ModuleGraph,
     symbols: &Symbols,
+    with_imports: bool,
     out: &mut List(u8),
 ) Stop!void {
     var order = List(ModuleId).init(alloc)
@@ -295,6 +313,7 @@ fn dump_graph(
                 .Wanted | .Loading => " not loaded\n",
             },
         )?
+        if not with_imports { continue }
         for found in graph.imports_of(id) {
             out.extend_from_slice("  ")?
             out.extend_from_slice(if found.bound is Some(name) { symbols.text(name) } else { "*" })?
