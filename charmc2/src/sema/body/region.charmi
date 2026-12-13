@@ -18,6 +18,9 @@
 
 import base.id.Run
 import base.stop.Stop
+import diag.diagnostic.message_of
+import index.scope.LocalId as ScopeLocal
+import sema.body.block.type_of
 import sema.body.block.with_default
 import sema.ctx.cx.Cx
 import sema.ctx.cx.Subject
@@ -28,9 +31,12 @@ import sema.ctx.frames.BodyFrame
 import sema.pattern.site.condition
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
+import sema.tt.node.Block
 import sema.tt.node.Const
 import sema.tt.tree.Body
+import std.str.fmt
 import syntax.tree.Node
+import syntax.view.ForView
 import syntax.view.IfView
 import types.key.BOOL
 import types.key.COMPTIME_INT
@@ -50,8 +56,8 @@ pub fn comptime_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId
     if cx.mode().is_template() { return cx.unknown_node(at) }
     match cx.source().syntax.kind(inner) {
         .If => comptime_if(cx, at, inner, want),
-        .Match => Err(cx.unimplemented("`comptime match`")),
-        .For => Err(cx.unimplemented("`comptime for`")),
+        .Match => comptime_match(cx, at, inner, want),
+        .For => comptime_for(cx, at, inner, want),
         _ => block_value(cx, at, inner, want),
     }
 }
@@ -128,6 +134,156 @@ fn region_name(cx: &Cx, at: Node, ty: TypeId) Stop!ValueId {
         ty: signature,
         target: .Instance(id)
     }))
+}
+
+// `comptime match T { A | B => .., _ => .. }`: the first arm that names `T` (or `_`) is checked (6.1).
+fn comptime_match(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) Stop!NodeId {
+    let Some(scrutinee) = child_of(cx, inner, 0) else { return cx.error_node(at) }
+    let Some(subject) = type_value_of(cx, scrutinee)? else { return cx.error_node(at) }
+    if subject == ERROR { return cx.error_node(at) }
+    let Some(body) = taken_arm(cx, inner, subject)? else {
+        report_no_arm(cx, scrutinee, subject)?
+        return cx.error_node(at)
+    }
+    cx.value(body, want)
+}
+
+// The body of the first arm of the `match` at `inner` that names `subject`.
+fn taken_arm(@noescape cx: &mut Cx, inner: Node, subject: TypeId) Stop!?Node {
+    defer var arms = List(Node).init(cx.scratch())
+    for arm in cx.source().syntax.list(inner) { arms.push(arm)? }
+    for arm in arms.as_slice() {
+        let (Some(pattern), Some(body)) = (child_of(cx, arm, 0), child_of(cx, arm, 1)) else {
+            return Ok(None)
+        }
+        if arm_names(cx, pattern, subject)? { return Ok(Some(body)) }
+    }
+    Ok(None)
+}
+
+// The `index`-th child of `at`.
+fn child_of(cx: &Cx, at: Node, index: u32) ?Node { cx.source().syntax.child(at, index) }
+
+// Whether the arm pattern `pattern` is `_` or one of the types joined by `|` that is `subject`.
+fn arm_names(@noescape cx: &mut Cx, pattern: Node, subject: TypeId) Stop!bool {
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(pattern)?
+    while pending.pop() is Some(next) {
+        let kind = cx.source().syntax.kind(next)
+        if kind == .Underscore { return Ok(true) }
+        if kind != .OrPat {
+            if type_of(cx, next)? == subject { return Ok(true) }
+            continue
+        }
+        for index in 0u32..2 {
+            if child_of(cx, next, index) is Some(side) { pending.push(side)? }
+        }
+    }
+    Ok(false)
+}
+
+// The type the expression at `at` is, known now; `None` when it failed (reported) or is no type
+// constant.
+fn type_value_of(@noescape cx: &mut Cx, at: Node) Stop!?TypeId {
+    let Some(value) = known_value(cx, at)? else { return Ok(None) }
+    match cx.host().pool.value_key(value) {
+        .Type(ty) => Ok(Some(ty)),
+        _ => Ok(None),
+    }
+}
+
+/// The value of the expression at `at`, known now: folded while checking inside compile-time code,
+/// else evaluated as a region.  `None` when it failed (reported) or is not a constant.
+pub fn known_value(@noescape cx: &mut Cx, at: Node) Stop!?ValueId {
+    if cx.in_region() or cx.mode() == Mode.Const {
+        let node = cx.value(at, Expect.infer())?
+        let .Const(known) = cx.tree().node(node) else { return Ok(None) }
+        return Ok(Some(known.value))
+    }
+    let Some(found) = run_region(cx, at, at, Expect.infer(), .Expression)? else {
+        return Ok(None)
+    }
+    Ok(Some(found.value))
+}
+
+/// `comptime for x in items { .. }` (and `inline for`): the body is checked once per element, `x`
+/// bound to the element as a constant, and the checks are one block (6.1).
+pub fn comptime_for(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) Stop!NodeId {
+    if cx.mode().is_template() { return cx.unknown_node(at) }
+    let Some(view) = ForView.from(cx.source().syntax, inner) else { return cx.error_node(at) }
+    let (Some(pattern), Some(iterable), Some(body)) = (
+        view.pattern(),
+        view.iterable(),
+        view.body(),
+    ) else {
+        return cx.error_node(at)
+    }
+    let Some(items) = known_value(cx, iterable)? else { return cx.error_node(at) }
+    defer var elements = List(ValueId).init(cx.scratch())
+    if not elements_of(cx, items, &mut elements)? {
+        return Err(cx.unimplemented("`comptime for` over a value that is not a constant array"))
+    }
+    var bound: ?ScopeLocal = None
+    if cx.source().syntax.kind(pattern) != .Underscore {
+        bound = Some(
+            cx.declared(pattern)
+                ?? return Err(cx.unimplemented("`comptime for` with a pattern that is no name")),
+        )
+    }
+    defer var rounds = List(NodeId).init(cx.scratch())
+    for element in elements.as_slice() {
+        if bound is Some(local) { cx.bind(local, .Const(element))? }
+        rounds.push(cx.block(body, Expect.init(VOID, Why.rule(.Tail)))?)?
+    }
+    let made = cx.node(VOID, at, .Block(Block {
+        stmts: rounds.as_slice(),
+        tail: None,
+        is_unsafe: false
+    }))?
+    cx.convert(made, want)
+}
+
+// The elements of the frozen array or slice `items`, pushed to `out`; false for any other value.
+fn elements_of(@noescape cx: &mut Cx, items: ValueId, out: &mut List(ValueId)) Stop!bool {
+    let host = cx.host()
+    match host.pool.value_key(items) {
+        .Zst(_) => Ok(true),
+        .Aggregate(array) => {
+            out.extend_from_slice(array.elems)?
+            Ok(true)
+        },
+        .Slice(slice) => {
+            let .Frozen(object) = slice.base else { return Ok(false) }
+            if slice.offset != 0 { return Ok(false) }
+            let .Aggregate(array) = host.pool.value_key(object) else { return Ok(false) }
+            let held = array.elems.slice(0, slice.len as usize) ?? return Ok(false)
+            out.extend_from_slice(held)?
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}
+
+// C0103: no arm of the `comptime match` names `subject`.
+fn report_no_arm(@noescape cx: &mut Cx, at: Node, subject: TypeId) Stop!void {
+    defer var name = List(u8).init(cx.scratch())
+    cx.write_type(&mut name, subject)?
+    let alloc = cx.scratch()
+    let message = message_of(
+        alloc,
+        fmt("no arm of this `comptime match` matches `{}`", name.as_slice()).to_string(alloc),
+    )
+    let help = message_of(
+        alloc,
+        fmt(
+            "add an arm `{} => ..`, or `_ => ..` for every other type (`_ => @compile_error(..)` to refuse it with a message)",
+            name.as_slice(),
+        ).to_string(alloc),
+    )
+    var made = cx.diag_at(.NoComptimeMatchArm, cx.pos(at), "this type", message)?
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
 }
 
 // `comptime if cond { .. } else ..` and its `else if` links: only the taken branch is checked.
