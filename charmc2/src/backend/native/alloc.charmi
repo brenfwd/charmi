@@ -41,12 +41,15 @@ import backend.native.machine.Constraints
 import backend.native.machine.ConvRegs
 import backend.native.machine.Def
 import backend.native.machine.Loc
+import backend.native.machine.MAX_REGS
 import backend.native.machine.PReg
 import backend.native.machine.RegFile
 import backend.native.machine.RegSet
 import backend.native.machine.Use
 import backend.native.sink.LineRow
 import backend.native.toy.Toy
+import backend.native.toy.toy_regs
+import backend.obj.testctx.TestCtx
 import base.ctx.Ctx
 import base.id.Run
 import base.stop.Stop
@@ -77,7 +80,7 @@ pub(package) const RegAlloc = struct {
     // The callee-saved registers of the function's own convention.
     keep: RegSet,
     // The value each register holds.
-    holder: [64]?VReg,
+    holder: RegValues,
     free: RegSet,
     // Every register written: the callee-saved ones among them are saved by the prologue.
     written: RegSet,
@@ -107,7 +110,7 @@ pub(package) const RegAlloc = struct {
     fixed_uses: RegSet,
     fixed_defs: RegSet,
     // The value each register of `fixed_uses` must hold.
-    wanted: [64]?VReg,
+    wanted: RegValues,
     pinned: RegSet,
     operands: RegSet,
     copies: RegSet,
@@ -133,7 +136,7 @@ pub(package) const RegAlloc = struct {
             file,
             banks: [int_set, float_set],
             keep,
-            holder: [None] ** 64,
+            holder: RegValues.empty(),
             free: int_set.join(float_set),
             written: RegSet.empty(),
             reserved: RegSet.empty(),
@@ -154,7 +157,7 @@ pub(package) const RegAlloc = struct {
             busy: RegSet.empty(),
             fixed_uses: RegSet.empty(),
             fixed_defs: RegSet.empty(),
-            wanted: [None] ** 64,
+            wanted: RegValues.empty(),
             pinned: RegSet.empty(),
             operands: RegSet.empty(),
             copies: RegSet.empty(),
@@ -168,8 +171,10 @@ pub(package) const RegAlloc = struct {
         }
     }
 
-    /// Makes the tables of the values of `f`.
-    pub(package) fn prepare(self: &mut RegAlloc, f: &Function) Stop!void {
+    /// Makes the tables of the values of `f`; refuses a register file with a register beyond
+    /// `MAX_REGS`.
+    pub(package) fn prepare(self: &mut RegAlloc, ctx: &Ctx, f: &Function) Stop!void {
+        check_file(ctx, &self.file)?
         let values = f.vreg_count() as usize
         self.home.push_n(values, None)?
         self.spill.push_n(values, None)?
@@ -272,7 +277,7 @@ pub(package) const RegAlloc = struct {
         entry: bool,
     ) Stop!void {
         self.scan(f, run, entry)?
-        self.holder = [None] ** 64
+        self.holder = RegValues.empty()
         self.free = self.banks[0].join(self.banks[1])
         self.spill_used = 0
         for at in 0..run.len as usize {
@@ -392,10 +397,16 @@ pub(package) const RegAlloc = struct {
         self.fixed_uses = RegSet.empty()
         self.fixed_defs = RegSet.empty()
         for k in 0..uses {
-            if self.cons.use_at(k) is .Fixed(r) { self.fixed_uses = self.fixed_uses.with(r) }
+            if self.cons.use_at(k) is .Fixed(r) {
+                check_reg(ctx, r)?
+                self.fixed_uses = self.fixed_uses.with(r)
+            }
         }
         for j in 0..defs {
-            if self.cons.def_at(j) is .Fixed(r) { self.fixed_defs = self.fixed_defs.with(r) }
+            if self.cons.def_at(j) is .Fixed(r) {
+                check_reg(ctx, r)?
+                self.fixed_defs = self.fixed_defs.with(r)
+            }
         }
         let fixed = self.fixed_uses.join(self.fixed_defs)
         self.busy = fixed.join(self.cons.clobbers).join(self.cons.early)
@@ -460,9 +471,9 @@ pub(package) const RegAlloc = struct {
         var regs = held
         while regs.lowest() is Some(r) {
             regs = regs.without(r)
-            let w = self.holder[r.raw() as usize & 63] ?? continue
+            let w = self.holder.get(r) ?? continue
             let (used, dies) = self.use_of(w, ub, ue)
-            let wanted = self.wanted_at(r)
+            let wanted = self.wanted.get(r)
             let read_conflict = self.cons.early.has(r) or (wanted != None and wanted != Some(w))
             let keep_conflict = self.cons.clobbers.has(r) or self.fixed_defs.has(r)
             if used and not read_conflict {
@@ -482,18 +493,16 @@ pub(package) const RegAlloc = struct {
     fn note_wanted(self: &mut RegAlloc, ub: usize, ue: usize) {
         for k in ub..ue {
             if self.cons.use_at(k - ub) is .Fixed(r) {
-                self.wanted[r.raw() as usize & 63] = Some(self.use_value(k))
+                self.wanted.set(r, Some(self.use_value(k)))
             }
         }
     }
-
-    fn wanted_at(self: &RegAlloc, r: PReg) ?VReg { self.wanted[r.raw() as usize & 63] }
 
     fn clear_wanted(self: &mut RegAlloc) {
         var regs = self.fixed_uses
         while regs.lowest() is Some(r) {
             regs = regs.without(r)
-            self.wanted[r.raw() as usize & 63] = None
+            self.wanted.set(r, None)
         }
     }
 
@@ -655,7 +664,7 @@ pub(package) const RegAlloc = struct {
             if *(self.use_next.get(k) ?? &NONE) != NONE { continue }
             let v = self.use_value(k)
             let r = self.home_of(v) ?? continue
-            if self.holder[r.raw() as usize & 63] != Some(v) { continue }
+            if self.holder.get(r) != Some(v) { continue }
             self.release(r)
             self.set_home(v, None)
             self.pinned = self.pinned.without(r)
@@ -759,7 +768,7 @@ pub(package) const RegAlloc = struct {
         var dropped = self.drop_after
         while dropped.lowest() is Some(r) {
             dropped = dropped.without(r)
-            let w = self.holder[r.raw() as usize & 63] ?? continue
+            let w = self.holder.get(r) ?? continue
             if self.is_def_here(w, db, de) { continue }
             self.set_home(w, None)
             self.release(r)
@@ -797,7 +806,7 @@ pub(package) const RegAlloc = struct {
         var furthest: u32 = 0
         for r in self.file.order(bank) {
             if avoid.has(r) or self.locked().has(r) { continue }
-            let w = self.holder[r.raw() as usize & 63] ?? continue
+            let w = self.holder.get(r) ?? continue
             let next = get_u32(&self.next_use, ix(w))
             if victim is None or next > furthest {
                 victim = Some(r)
@@ -808,7 +817,7 @@ pub(package) const RegAlloc = struct {
             ?? return Err(
                 ctx.bug("native: an instruction needs more registers than the machine has"),
             )
-        let w = self.holder[r.raw() as usize & 63]
+        let w = self.holder.get(r)
             ?? return Err(ctx.bug("native: an evicted register holds nothing"))
         self.spill_value(M, m, e, f, w, r)?
         self.set_home(w, None)
@@ -890,7 +899,7 @@ pub(package) const RegAlloc = struct {
     // The registers that hold a value.
     fn held(self: &RegAlloc) RegSet {
         var set = RegSet.empty()
-        for (index, held) in self.holder.enumerate() {
+        for (index, held) in self.holder.values.enumerate() {
             if held is Some(_) and PReg.try_from(index.truncate(u8)) is Some(r) {
                 set = set.with(r)
             }
@@ -899,15 +908,15 @@ pub(package) const RegAlloc = struct {
     }
 
     fn assign(self: &mut RegAlloc, v: VReg, r: PReg) {
-        if self.holder[r.raw() as usize & 63] is Some(old) and old != v { self.set_home(old, None) }
-        self.holder[r.raw() as usize & 63] = Some(v)
+        if self.holder.get(r) is Some(old) and old != v { self.set_home(old, None) }
+        self.holder.set(r, Some(v))
         self.set_home(v, Some(r))
         self.free = self.free.without(r)
         self.written = self.written.with(r)
     }
 
     fn release(self: &mut RegAlloc, r: PReg) {
-        self.holder[r.raw() as usize & 63] = None
+        self.holder.set(r, None)
         if self.banks[0].has(r) or self.banks[1].has(r) { self.free = self.free.with(r) }
     }
 
@@ -951,6 +960,48 @@ pub(package) const RegAlloc = struct {
     }
 
     fn spill_of(self: &RegAlloc, v: VReg) ?i32 { *(self.spill.get(ix(v)) ?? &None) }
+}
+
+// A value per machine register: what each holds, or must hold.
+const RegValues = struct {
+    values: [MAX_REGS]?VReg,
+
+    fn empty() RegValues { RegValues { values: [None] ** MAX_REGS } }
+
+    // The value of `r`.  Every register is checked below `MAX_REGS` where it enters the
+    // allocator (`check_file`, `check_reg`), so none is outside the table.
+    fn get(self: &RegValues, r: PReg) ?VReg { *(self.values.get(r.raw() as usize) ?? &None) }
+
+    fn set(self: &mut RegValues, r: PReg, v: ?VReg) {
+        if self.values.get_mut(r.raw() as usize) is Some(slot) { *slot = v }
+    }
+}
+
+// Refuses a register file that names a register beyond `MAX_REGS`.
+fn check_file(ctx: &Ctx, file: &RegFile) Stop!void {
+    check_regs(ctx, file.int_order)?
+    check_regs(ctx, file.float_order)?
+    for conv in [&file.c, &file.charmi] {
+        check_regs(ctx, conv.int_args)?
+        check_regs(ctx, conv.float_args)?
+        check_regs(ctx, conv.int_results)?
+        check_regs(ctx, conv.float_results)?
+        if conv.sret is Some(r) { check_reg(ctx, r)? }
+    }
+    Ok()
+}
+
+fn check_regs(ctx: &Ctx, regs: []PReg) Stop!void {
+    for r in regs { check_reg(ctx, r)? }
+    Ok()
+}
+
+// Refuses a register that no `RegSet` can hold.
+fn check_reg(ctx: &Ctx, r: PReg) Stop!void {
+    if r.raw() as usize >= MAX_REGS {
+        return Err(ctx.bug("native: the machine names a register beyond `MAX_REGS`"))
+    }
+    Ok()
 }
 
 // True for the instructions after which no caller-saved register keeps its value.
@@ -1038,7 +1089,7 @@ fn first_unexpected(kit: &Kit, ctx: &Ctx, text: []u8, rows: []Expected) Stop!?(E
         e.start(f.block_ids().len)?
         var ra = RegAlloc.init(ctx.alloc(), toy.registers(), f, 0)
         defer ra.deinit()
-        ra.prepare(f)?
+        ra.prepare(ctx, f)?
         _ = ra.function(Toy, &toy, ctx, &mut e, f)?
         let row = rows[index]
         if ra.traffic != row.traffic { return Ok(Some((row, ra.traffic))) }
@@ -1076,4 +1127,18 @@ test "the allocator adds the copies, spills and reloads each small function need
             ),
         )
     }
+}
+
+test "a register file with a register beyond the register sets is refused as a bug" (
+    alloc: Allocator,
+) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let beyond: [_]PReg = [PReg.try_from(64) ?? PReg.MIN]
+    let file = RegFile { int_order: &beyond, float_order: &[], c: toy_regs(), charmi: toy_regs() }
+    let checked = check_file(&ctx, &file)
+    let reason = ctx.finish()
+    expect checked is Err(.Bug)
+    let stopped = reason ?? return Err(testing.fail("no reason recorded"))
+    testing.expect_eq([]u8, "native: the machine names a register beyond `MAX_REGS`", stopped.what)?
 }
