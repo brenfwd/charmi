@@ -41,9 +41,9 @@
 //
 //   .N  (field)        struct, union or closure `S` -> the type of its N-th declared field
 //                      (for a closure: its N-th capture); tuple `(T0, .., Tk)` -> `TN`
-//   .Case(V)           enum, `?T` or `E!T` -> the payload of variant V, as the tuple of the
-//                      variant's payload types (so `.Case(V).0` is its first payload value);
-//                      reading it is defined only where the value holds V
+//   .V.N (payload)     enum, error set, `?T` or `E!T` -> the type of the N-th payload value of
+//                      variant V; reading it is defined only where the value holds V.  One
+//                      step: the payload as a whole is not a place
 //   [N] (constant)     `[M]T` -> `T`, with N < M checked by the verifier, no obligation;
 //                      `[]T`, `[]mut T` -> `T`  [obl: Index]
 //   [%i] (by a local)  `[M]T`, `[]T`, `[]mut T` -> `T`; `ty(%i)` is `usize` or a
@@ -223,7 +223,7 @@
 //                                `ty(p)` an enum, `?T` or `E!T`; reads the case `p` holds without
 //                                consuming it; each variant at most once; no default only when
 //                                every variant has an arm.  Payloads are read in the target
-//                                block through `.Case(V)`.
+//                                block through the payload projections of V.
 // Return                         leaves the function with the value of the result local
 // Unreachable                    control never arrives: after a call that returns `never`, or
 //                                `std.hint.unreachable`
@@ -329,8 +329,8 @@ pub const Operand = enum {
 pub const Projection = enum {
     /// The N-th declared field of a struct or union, capture of a closure, or element of a tuple.
     Field(u32),
-    /// The payload of variant V of an enum, `?T` or `E!T`, as a tuple.
-    Case(u32),
+    /// Payload value N of variant V of an enum, an error set, `?T` or `E!T`: `Payload(V, N)`.
+    Payload(u32, u32),
     /// The N-th element of an array or slice.
     ConstIndex(u32),
     /// The element of an array or slice at the index a local holds.
@@ -919,6 +919,64 @@ pub const Inst = enum {
     StorageLive(LocalId),
     StorageDead(LocalId),
     Deferred(Deferred),
+
+    /// The place the instruction writes its result to.
+    pub fn dst(self: &Inst) ?PlaceId {
+        match *self {
+            .Assign(v) => Some(v.dst),
+            .Ref(v) => Some(v.dst),
+            .RawAddr(v) => Some(v.dst),
+            .Slice(v) => Some(v.dst),
+            .Unary(v) => Some(v.dst),
+            .Binary(v) => Some(v.dst),
+            .Cast(v) => Some(v.dst),
+            .Aggregate(v) => Some(v.dst),
+            .Repeat(v) => Some(v.dst),
+            .Len(v) => Some(v.dst),
+            .Discriminant(v) => Some(v.dst),
+            .Call(v) => v.dst,
+            .MakeView(v) => Some(v.dst),
+            .ViewUpcast(v) => Some(v.dst),
+            .ViewConst(v) => Some(v.dst),
+            .Intrinsic(v) => v.dst,
+            .StorageLive(_) | .StorageDead(_) | .Deferred(_) => None,
+        }
+    }
+
+    /// Appends the places the instruction mentions: its destination, then the others in the
+    /// order of its operands.
+    pub fn places(self: &Inst, out: &mut List(PlaceId)) AllocError!void {
+        if self.dst() is Some(dst) { out.push(dst)? }
+        match *self {
+            .Assign(v) => push_operand_place(out, &v.src)?,
+            .Ref(v) => out.push(v.of)?,
+            .RawAddr(v) => out.push(v.of)?,
+            .Slice(v) => {
+                out.push(v.of)?
+                if v.lo is Some(lo) { push_operand_place(out, &lo)? }
+                if v.hi is Some(hi) { push_operand_place(out, &hi)? }
+            },
+            .Unary(v) => push_operand_place(out, &v.arg)?,
+            .Binary(v) => {
+                push_operand_place(out, &v.lhs)?
+                push_operand_place(out, &v.rhs)?
+            },
+            .Cast(v) => push_operand_place(out, &v.arg)?,
+            .Aggregate(v) => push_operand_places(out, v.args)?,
+            .Repeat(v) => push_operand_place(out, &v.arg)?,
+            .Len(v) => out.push(v.of)?,
+            .Discriminant(v) => out.push(v.of)?,
+            .Call(v) => {
+                if v.callee is .Indirect(target) { push_operand_place(out, &target)? }
+                push_operand_places(out, v.args)?
+            },
+            .MakeView(v) => push_operand_place(out, &v.arg)?,
+            .ViewUpcast(v) => push_operand_place(out, &v.arg)?,
+            .ViewConst(v) => out.push(v.view)?,
+            .Intrinsic(v) => push_operand_places(out, v.args)?,
+            .StorageLive(_) | .StorageDead(_) | .Deferred(_) => {},
+        }
+    }
 }
 
 /// `if a { goto on_true } else { goto on_false }`.
@@ -962,6 +1020,45 @@ pub const Terminator = enum {
     SwitchCase(SwitchCase),
     Return,
     Unreachable,
+
+    /// Appends the places the terminator mentions.
+    pub fn places(self: &Terminator, out: &mut List(PlaceId)) AllocError!void {
+        match *self {
+            .Branch(v) => push_operand_place(out, &v.cond)?,
+            .SwitchInt(v) => push_operand_place(out, &v.value)?,
+            .SwitchCase(v) => out.push(v.of)?,
+            .Goto(_) | .Return | .Unreachable => {},
+        }
+    }
+
+    /// Appends the blocks control may go to, in the order the terminator names them; a block
+    /// named twice is appended twice.
+    pub fn targets(self: &Terminator, out: &mut List(BlockId)) AllocError!void {
+        match *self {
+            .Goto(target) => out.push(target)?,
+            .Branch(v) => {
+                out.push(v.on_true)?
+                out.push(v.on_false)?
+            },
+            .SwitchInt(v) => {
+                for arm in v.arms { out.push(arm.target)? }
+                out.push(v.default)?
+            },
+            .SwitchCase(v) => {
+                for arm in v.arms { out.push(arm.target)? }
+                if v.default is Some(target) { out.push(target)? }
+            },
+            .Return | .Unreachable => {},
+        }
+    }
+}
+
+fn push_operand_place(out: &mut List(PlaceId), operand: &Operand) AllocError!void {
+    if operand.place() is Some(place) { out.push(place)? }
+}
+
+fn push_operand_places(out: &mut List(PlaceId), operands: []Operand) AllocError!void {
+    for operand in operands { push_operand_place(out, &operand)? }
 }
 
 // The text of `value` in a table of names.
