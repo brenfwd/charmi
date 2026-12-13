@@ -1,0 +1,145 @@
+// backend.lir.caps: the optional groups of instructions and what a target says it encodes.
+//
+// Exports, each imported by name (`import backend.lir.caps.Capabilities`): `Capability`,
+// `Capabilities`, `needs`.
+//
+// Section 6 of `backend.lir.inst` defines the groups and the expansion of each.  A target
+// declares a `Capabilities`; the legalizer of `backend/native` rewrites every instruction whose
+// `needs` the target does not cover, in the order of the `Capability` cases; `verify` given the
+// same set reports what is left.
+
+import backend.lir.function.Function
+import backend.lir.inst.Class
+import backend.lir.inst.Inst
+import backend.lir.inst.VReg
+import std.testing.expect
+
+/// An optional group of instructions, in the order the legalizer applies their expansions: an
+/// expansion uses required instructions and groups after its own.
+pub const Capability = enum(u8) {
+    /// Integer arithmetic, checked arithmetic and comparisons at `i8` and `i16`.
+    Narrow = 0,
+    /// The checked forms.
+    Checked = 1,
+    /// `ftosi_sat` and `ftoui_sat`.
+    Saturate = 2,
+    /// `uitof` and `ftoui`.
+    Unsigned = 3,
+    /// `clz` and `ctz`.
+    Count = 4,
+    /// `popcnt`.
+    Popcnt = 5,
+    /// `rotl` and `rotr`.
+    Rotate = 6,
+    /// `bswap`.
+    Bswap = 7,
+    /// `umulh`.
+    Umulh = 8,
+    /// `add_carry` and `sub_borrow`.
+    Carry = 9,
+    /// `fmin` and `fmax`.
+    MinMax = 10,
+    /// `fma`.
+    Fma = 11,
+}
+
+/// A set of optional groups: what a target encodes, or what an instruction belongs to.  2 bytes.
+pub const Capabilities = struct {
+    bits: u16,
+
+    /// No group: a target that encodes the required instructions only.
+    pub fn none() Capabilities { Capabilities { bits: 0 } }
+
+    /// Every group: nothing needs legalizing.
+    pub fn all() Capabilities { Capabilities { bits: ALL_GROUPS } }
+
+    /// The set with `group` added.
+    pub fn with(self: Capabilities, group: Capability) Capabilities {
+        Capabilities { bits: self.bits | bit_of(group) }
+    }
+
+    /// The set with `group` removed.
+    pub fn without(self: Capabilities, group: Capability) Capabilities {
+        Capabilities { bits: self.bits & ~bit_of(group) }
+    }
+
+    /// True when `group` is in the set.
+    pub fn has(self: &Capabilities, group: Capability) bool { self.bits & bit_of(group) != 0 }
+
+    /// True when the set has no group.
+    pub fn is_empty(self: &Capabilities) bool { self.bits == 0 }
+
+    /// True when every group of `needed` is in the set.
+    pub fn covers(self: &Capabilities, needed: Capabilities) bool {
+        needed.bits & ~self.bits == 0
+    }
+}
+
+// One bit per case of `Capability`.
+const ALL_GROUPS: u16 = 0x0FFF
+
+fn bit_of(group: Capability) u16 { (1u16).shl_wrapping(group as u8) }
+
+/// The optional groups `inst` belongs to; empty for an instruction required of every target.
+/// `f` is the function it is in, for the classes of its registers.
+pub fn needs(f: &Function, inst: &Inst) Capabilities {
+    let none = Capabilities.none()
+    match *inst {
+        .Unary(i) => {
+            let by_op = match i.op {
+                .Move => return none,
+                .Not | .Neg => none,
+                .Clz | .Ctz => none.with(.Count),
+                .Popcnt => none.with(.Popcnt),
+                .Bswap => none.with(.Bswap),
+            }
+            narrow(f, i.dst, by_op)
+        },
+        .Binary(i) => {
+            let by_op = match i.op {
+                .Rotl | .Rotr => none.with(.Rotate),
+                .Umulh => none.with(.Umulh),
+                .Add | .Sub | .Mul | .Udiv | .Sdiv | .Urem | .Srem => none,
+                .And | .Or | .Xor | .Shl | .Shr | .Sar => none,
+            }
+            narrow(f, i.dst, by_op)
+        },
+        .Convert(i) => match i.op {
+            .Uitof | .Ftoui => none.with(.Unsigned),
+            .FtosiSat => none.with(.Saturate),
+            .FtouiSat => none.with(.Saturate).with(.Unsigned),
+            .Sext | .Zext | .Trunc | .Sitof | .Ftosi | .Fpromote | .Fdemote | .Bitcast => none,
+        },
+        .Carry(_) => none.with(.Carry),
+        .TrapArith(i) => narrow(f, i.dst, none.with(.Checked)),
+        .CmpTrap(i) => narrow(f, i.a, none),
+        .CmpSet(i) => narrow(f, i.a, none),
+        .Select(i) => narrow(f, i.a, none),
+        .CmpBranch(i) => narrow(f, i.a, none),
+        .FloatBinary(i) => match i.op {
+            .Fmin | .Fmax => none.with(.MinMax),
+            .Fadd | .Fsub | .Fmul | .Fdiv => none,
+        },
+        .Fma(_) => none.with(.Fma),
+        .IConst(_) | .FConst(_) | .AddrOf(_) | .TlsAddr(_) | .FloatUnary(_) | .Load(_) => none,
+        .Store(_) | .Copy(_) | .Fill(_) | .AtomicLoad(_) | .AtomicStore(_) | .AtomicRmw(_) => none,
+        .AtomicCmpXchg(_) | .Fence(_) | .Jump(_) | .Switch(_) | .Ret(_) | .Trap(_) => none,
+        .Unreachable | .Call(_) | .CtxSwitch(_) | .Param(_) | .StackCheck(_) | .Pos(_) => none,
+    }
+}
+
+// `groups`, and `Narrow` when `reg` has a narrow class.
+fn narrow(f: &Function, reg: VReg, groups: Capabilities) Capabilities {
+    let class: Class = f.class_of(reg)
+    if class.is_narrow() { groups.with(.Narrow) } else { groups }
+}
+
+test "a set of groups" {
+    let some = Capabilities.none().with(.Rotate).with(.Fma)
+    expect some.has(.Fma) and some.has(.Rotate) and not some.has(.Narrow)
+    expect Capabilities.all().covers(some) and some.covers(Capabilities.none())
+    expect not some.without(.Fma).covers(some) and some.without(.Fma).without(.Rotate).is_empty()
+    expect Capabilities.all().has(.Fma) and Capabilities.all().has(.Narrow)
+    expect Capabilities.size == 2
+    expect Capability.try_from(11u8) == Some(Capability.Fma) and Capability.try_from(12u8) is None
+}

@@ -23,25 +23,23 @@
 
 import base.hash.Fingerprint
 import base.hash.Hasher
+import base.slots.Slots
 import base.stop.Stop
 import diag.codec
 import diag.diagnostic.Diagnostic
-import sema.query.asker.Asker
-import sema.query.asker.colour_of
+import sema.query.db.Db
 import sema.query.decl.MAX_QUERIES
 import sema.query.decl.Node
+import sema.query.gen.Core
 import sema.query.gen.Gen
 import sema.query.gen.Ops
 import sema.query.past.value_bytes
-import sema.query.slots.Slots
+import sema.query.state.Body
 import sema.query.state.DONE
 import sema.query.state.Kept
 import sema.query.state.LOADABLE
 import sema.query.state.RERUN
-import sema.query.state.Record
 import sema.query.state.TAG
-import sema.query.state.UNKNOWN
-import std.heap
 import std.mem
 import std.sync.Atomic
 import std.testing
@@ -187,21 +185,18 @@ pub(package) const Table = linear struct {
     /// any more, `None` when nobody has read the key yet.
     pub fn node_of(self: &Table, record: u32) ??Node {
         let slot = self.nodes.peek(record)?
-        // SAFETY: the slot is an atomic of this table.
-        let number = unsafe { (*slot).load(.Acquire) }
+        let number = slot.load(.Acquire)
         if number == 0 { return None }
         Some(if number == GONE { None } else { Node.from_number(number) })
     }
 
     /// Remembers the node of a record's key (`None`: the key names nothing any more).
     pub fn set_node(self: &Table, record: u32, node: ?Node) Stop!void {
-        let slot = self.nodes.at(record)?
         let number = match node {
             Some(known) => known.number(),
             None => GONE,
         }
-        // SAFETY: the slot is an atomic of this table.
-        unsafe { (*slot).store(number, .Release) }
+        self.nodes.at(record)?.store(number, .Release)
         Ok()
     }
 }
@@ -283,10 +278,10 @@ pub(package) fn stable_key(key_bytes: []u8) Fingerprint {
 }
 
 /// The fingerprint of the queries a generation declares: what a table's header must match.
-pub(package) fn schema_of(gen: &Gen) Fingerprint {
+pub(package) fn schema_of(comptime H: type, gen: &Gen(H)) Fingerprint {
     var hasher = Hasher.init()
     for slot in 0..MAX_QUERIES {
-        let Some(ops) = gen.ops_of(Node.init(slot, 0)) else { continue }
+        let Some(ops) = gen.ops_in(slot) else { continue }
         hasher.update_u32(slot.truncate(u32))
         hasher.update_bytes(ops.name)
         hasher.update_u32(ops.version)
@@ -299,35 +294,6 @@ pub(package) fn schema_of(gen: &Gen) Fingerprint {
         )
     }
     hasher.finish()
-}
-
-/// Frees the table at `address`, which a generation owned as its past.
-pub(package) fn free_table(address: usize) void {
-    // SAFETY: the address of a block `box_table` made, read once.
-    unsafe {
-        let block = @bit_cast(*mut Table, address)
-        block.read().deinit()
-        heap.page().free(Table, block, 1)
-    }
-}
-
-/// Moves `table` into a block of its own; its address, for `Past.Table`.
-pub(package) fn box_table(table: Table) Stop!usize {
-    let block = heap.page().alloc(Table, 1) else |_| {
-        table.deinit()
-        return Err(.OutOfMemory)
-    }
-    // SAFETY: the block is fresh and has room for one table.
-    unsafe {
-        block.write(table)
-        Ok(@bit_cast(usize, block))
-    }
-}
-
-/// The table at `address`.
-pub(package) fn table_at(address: usize) &Table {
-    // SAFETY: the address of a `box_table` block that the asking generation owns.
-    unsafe { &*@bit_cast(*Table, address) }
 }
 
 // -- writing ----------------------------------------------------------------------------------
@@ -365,50 +331,91 @@ const Parts = linear struct {
         let list = self.numbers.get(node.slot())?
         (*list.get(node.key() as usize)?).checked_sub(1)
     }
+
+    // Appends a blob; its (offset, length) for the record.
+    fn put_blob(self: &mut Parts, bytes: []u8) Stop!(u32, u32) {
+        let offset = u32.try_from(self.blobs.len()) ?? return Err(.OutOfMemory)
+        self.blobs.extend_from_slice(bytes)?
+        Ok((offset, bytes.len.truncate(u32)))
+    }
+
+    // Appends the record, edges and blobs of `row`, which it consumes.
+    fn put(self: &mut Parts, row: Row) Stop!void {
+        defer row.deinit()
+        let key_blob = self.put_blob(row.key.as_slice())?
+        let diag_blob = self.put_blob(row.diagnostics.as_slice())?
+        var value_blob = (0u32, 0u32)
+        var flags: u32 = if row.rerun { SAVED_RERUN as u32 } else { 0 }
+        if &row.value is Some(bytes) {
+            value_blob = self.put_blob(bytes.as_slice())?
+            flags |= SAVED_VALUE as u32
+        }
+        let first_edge = (self.edges.len() / 4).truncate(u32)
+        for number in row.reads {
+            let node = Node.from_number(number) ?? return Err(.Bug)
+            // Everything a valid node read is valid.
+            put_u32(&mut self.edges, self.number_of(node) ?? return Err(.Bug))?
+        }
+        put_u32(&mut self.records, row.slot | flags << 16)?
+        put_u32(&mut self.records, first_edge)?
+        put_u32(&mut self.records, row.reads.len.truncate(u32))?
+        self.records.extend_from_slice(&stable_key(row.key.as_slice()).to_bytes())?
+        self.records.extend_from_slice(&row.fingerprint.to_bytes())?
+        let words = [key_blob.0, key_blob.1, diag_blob.0, diag_blob.1, value_blob.0, value_blob.1]
+        for word in words { put_u32(&mut self.records, word)? }
+        put_u32(&mut self.records, row.session_bytes)
+    }
 }
 
-/// Appends to `out` the table of every node that is valid in the asker's generation.
-pub(package) fn write_table(asker: &Asker, out: &mut List(u8)) Stop!void {
-    let gen = asker.gen()
-    let alloc = asker.ctx().alloc()
+/// Appends to `out` the table of every node that is valid in the generation `db` asks.
+pub(package) fn write_table(comptime H: type, db: &Db(H), out: &mut List(u8)) Stop!void {
+    let gen = db.generation()
+    let alloc = db.ctx().alloc()
     var parts = Parts.init(alloc)
     defer parts.deinit()
-    number_nodes(gen, alloc, &mut parts)?
     for slot in 0..MAX_QUERIES {
-        let Some(ops) = gen.ops_of(Node.init(slot, 0)) else { continue }
-        let keys = ops.key_count(gen.shared().keys_of(slot))
-        for key in 0..keys {
-            asker.ctx().check()?
+        parts.numbers.push(numbers_of(H, gen, alloc, slot, &mut parts.count)?)?
+    }
+    for slot in 0..MAX_QUERIES {
+        let Some(ops) = gen.ops_in(slot) else { continue }
+        let key_count = ops.key_count
+        for key in 0..key_count(gen.shared()) {
+            db.ctx().check()?
             let node = Node.init(slot, key)
             if parts.number_of(node) is None { continue }
-            write_record(asker, ops, node, &mut parts)?
+            parts.put(row_of(H, db, ops, node)?)?
         }
     }
-    assemble(gen, &parts, out)
+    assemble(schema_of(H, gen), &parts, out)
 }
 
-// Whether `node` has a published record in `gen`.
-fn is_valid(gen: &Gen, node: Node) bool {
-    if gen.peek_record(node) is Some(record) { colour_of(record) != UNKNOWN } else { false }
+// The published record of `node` in `gen`.
+fn body_of(comptime H: type, gen: &Gen(H), node: Node) ?&Body {
+    let record = gen.peek_record(node)?
+    record.body.get()
 }
 
-// Gives every valid node its record number: slots in order, keys in order.
-fn number_nodes(gen: &Gen, alloc: Allocator, parts: &mut Parts) Stop!void {
-    for slot in 0..MAX_QUERIES {
-        var numbers = List(u32).init(alloc)
-        errdefer numbers.deinit()
-        if gen.ops_of(Node.init(slot, 0)) is Some(ops) {
-            let keys = ops.key_count(gen.shared().keys_of(slot))
-            numbers.reserve(keys as usize)?
-            for key in 0..keys {
-                let valid = is_valid(gen, Node.init(slot, key))
-                if valid { parts.count += 1 }
-                numbers.push(if valid { parts.count } else { 0 })?
-            }
-        }
-        parts.numbers.push(numbers)?
+// For each key of the query in `slot`, in order: the next record number (counted in `count`) when
+// its node is valid, 0 when it is not.
+fn numbers_of(
+    comptime H: type,
+    gen: &Gen(H),
+    alloc: Allocator,
+    slot: usize,
+    count: &mut u32,
+) Stop!List(u32) {
+    var numbers = List(u32).init(alloc)
+    errdefer numbers.deinit()
+    let Some(ops) = gen.ops_in(slot) else { return Ok(numbers) }
+    let key_count = ops.key_count
+    let keys = key_count(gen.shared())
+    numbers.reserve(keys as usize)?
+    for key in 0..keys {
+        let valid = body_of(H, gen, Node.init(slot, key)) is Some(_)
+        if valid { *count += 1 }
+        numbers.push(if valid { *count } else { 0 })?
     }
-    Ok()
+    Ok(numbers)
 }
 
 fn put_u32(out: &mut List(u8), x: u32) Stop!void {
@@ -420,104 +427,92 @@ fn put_u32(out: &mut List(u8), x: u32) Stop!void {
     Ok()
 }
 
-// Appends a blob; its (offset, length) for the record.
-fn put_blob(parts: &mut Parts, bytes: []u8) Stop!(u32, u32) {
-    let offset = u32.try_from(parts.blobs.len()) ?? return Err(.OutOfMemory)
-    parts.blobs.extend_from_slice(bytes)?
-    Ok((offset, bytes.len.truncate(u32)))
+// What one node contributes to a table, gathered in the job's scratch memory.
+const Row = linear struct {
+    slot: u32,
+    rerun: bool,
+    fingerprint: Fingerprint,
+    session_bytes: u32,
+    reads: []u32,
+    key: List(u8),
+    diagnostics: List(u8),
+    value: ?List(u8),
+
+    fn deinit(self: Row) void {
+        let Row {
+            slot: _,
+            rerun: _,
+            fingerprint: _,
+            session_bytes: _,
+            reads: _,
+            key,
+            diagnostics,
+            value,
+        } = self
+        key.deinit()
+        diagnostics.deinit()
+        if value is Some(bytes) { bytes.deinit() }
+    }
 }
 
-// One node's record, edges and blobs.
-fn write_record(asker: &Asker, ops: &Ops, node: Node, parts: &mut Parts) Stop!void {
-    let gen = asker.gen()
-    let record = gen.record(node)?
-    let alloc = asker.ctx().alloc()
-    defer var scratch = List(u8).init(alloc)
-    ops.save_key(*asker, node.key(), &mut scratch)?
-    let stable = stable_key(scratch.as_slice())
-    let key_blob = put_blob(parts, scratch.as_slice())?
-    scratch.clear()
-    // SAFETY: a published record is never written again.
-    let (flags, diags, bytes, fingerprint) = unsafe {
-        ((*record).flags, (*record).diags, (*record).bytes, (*record).fingerprint)
-    }
-    let stored = encode_groups(asker, diags, &mut scratch)?
-    let rerun = flags & RERUN != 0 or ops.store is .Volatile or not stored
-    let diag_blob = if rerun { (0u32, 0u32) } else { put_blob(parts, scratch.as_slice())? }
-    scratch.clear()
-    let value_blob: ?(u32, u32) = if rerun {
-        None
-    } else {
-        write_value(asker, ops, node, record, &mut scratch, parts)?
-    }
-    let first_edge = (parts.edges.len() / 4).truncate(u32)
-    let edge_count = if rerun { 0 } else { write_edges(record, parts)? }
-    let saved_flags = (if rerun { SAVED_RERUN } else { 0 }) |
-        (if value_blob is Some(_) { SAVED_VALUE } else { 0 })
-    let (value_at, value_len) = value_blob ?? (0, 0)
-    put_u32(&mut parts.records, (slot_word(node, saved_flags)))?
-    put_u32(&mut parts.records, first_edge)?
-    put_u32(&mut parts.records, edge_count)?
-    parts.records.extend_from_slice(&stable.to_bytes())?
-    parts.records.extend_from_slice(&fingerprint.to_bytes())?
-    for word in [key_blob.0, key_blob.1, diag_blob.0, diag_blob.1, value_at, value_len, bytes] {
-        put_u32(&mut parts.records, word)?
-    }
-    Ok()
+// The row of a valid node: its key bytes, its diagnostics and, for a `.Value` query, its value.
+// A node that is run again by every session (`rerun`) keeps only its key and fingerprint.
+fn row_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node) Stop!Row {
+    let body = body_of(H, db.generation(), node) ?? return Err(.Bug)
+    let alloc = db.ctx().alloc()
+    let save_key = ops.save_key
+    var key = save_key(db, node.key())?
+    errdefer key.deinit()
+    var diagnostics = List(u8).init(alloc)
+    errdefer diagnostics.deinit()
+    let stored = encode_groups(db.core(), alloc, body.diags, &mut diagnostics)?
+    let rerun = body.flags & RERUN != 0 or ops.store is .Volatile or not stored
+    if rerun { diagnostics.clear() }
+    let value: ?List(u8) = if rerun { None } else { value_of(H, db, ops, node, body)? }
+    Ok(Row {
+        slot: node.slot().truncate(u32),
+        rerun,
+        fingerprint: body.fingerprint,
+        session_bytes: body.bytes,
+        reads: if rerun { &[] } else { body.reads },
+        key,
+        diagnostics,
+        value,
+    })
 }
-
-fn slot_word(node: Node, flags: u16) u32 { node.slot().truncate(u32) | (flags as u32) << 16 }
 
 // The value bytes of a `.Value` node: from its cell when the value is in memory, else from the
 // loaded table when it was never read back.
-fn write_value(
-    asker: &Asker,
-    ops: &Ops,
-    node: Node,
-    record: *mut Record,
-    scratch: &mut List(u8),
-    parts: &mut Parts,
-) Stop!?(u32, u32) {
+fn value_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node, body: &Body) Stop!?List(u8) {
     if not (ops.store is .Value) { return Ok(None) }
-    let gen = asker.gen()
-    if gen.state(node)?.load(.Acquire) & TAG == DONE {
-        if not ops.save(*asker, node.key(), scratch)? { return Ok(None) }
-        let blob = put_blob(parts, scratch.as_slice())?
-        scratch.clear()
-        return Ok(Some(blob))
+    let place = db.generation().place(node)?
+    if place.state.load(.Acquire) & TAG == DONE {
+        let save = ops.save
+        return save(db, node.key())
     }
-    // SAFETY: a published record is never written again.
-    if unsafe { (*record).flags } & LOADABLE == 0 { return Ok(None) }
-    let Some(bytes) = value_bytes(asker, record) else { return Ok(None) }
-    Ok(Some(put_blob(parts, bytes)?))
+    if body.flags & LOADABLE == 0 { return Ok(None) }
+    let Some(bytes) = value_bytes(H, db, place.record) else { return Ok(None) }
+    var copy = List(u8).init(db.ctx().alloc())
+    errdefer copy.deinit()
+    copy.extend_from_slice(bytes)?
+    Ok(Some(copy))
 }
 
-// The record numbers of what `record` read; how many.
-fn write_edges(record: *mut Record, parts: &mut Parts) Stop!u32 {
-    // SAFETY: a published record's reads are `reads_len` node numbers in session memory.
-    let reads = unsafe {
-        mem.from_raw_parts(u32, @bit_cast(*u32, (*record).reads), (*record).reads_len as usize)
-    }
-    for number in reads {
-        let node = Node.from_number(number) ?? return Err(.Bug)
-        // Everything a valid node read is valid.
-        let saved = parts.number_of(node) ?? return Err(.Bug)
-        put_u32(&mut parts.edges, saved)?
-    }
-    Ok(reads.len.truncate(u32))
-}
-
-// The diagnostics from `link` on as bytes: a count of groups, then per group one byte 0 or 1 and
-// the declaration key, a count of diagnostics, and each as its length and its `diag.codec` bytes.
-// False when one has no byte form.
-fn encode_groups(asker: &Asker, link: u32, out: &mut List(u8)) Stop!bool {
-    let core = asker.gen().shared()
-    let count_at = out.len()
-    put_u32(out, 0)?
-    var groups: u32 = 0
+// The diagnostics from `link` on as bytes, in the order they were handed over: a count of groups,
+// then per group one byte 0 or 1 and the declaration key, a count of diagnostics, and each as its
+// length and its `diag.codec` bytes.  False when one has no byte form.
+fn encode_groups(core: &Core, alloc: Allocator, link: u32, out: &mut List(u8)) Stop!bool {
+    // The chain leads from the newest group to the oldest.
+    defer var groups = List(&Kept).init(alloc)
     var at = link
     while core.kept_at(at) is Some(group) {
         if group.absolute { return Ok(false) }
+        groups.push(group)?
+        at = group.next
+    }
+    put_u32(out, groups.len().truncate(u32))?
+    for back in 0..groups.len() {
+        let Some(group) = groups.get(groups.len() - 1 - back) else { continue }
         match group.decl {
             Some(decl) => {
                 out.push(1)?
@@ -532,10 +527,7 @@ fn encode_groups(asker: &Asker, link: u32, out: &mut List(u8)) Stop!bool {
             if not codec.encode(&d, out)? { return Ok(false) }
             patch_u32(out, len_at, (out.len() - len_at - 4).truncate(u32))
         }
-        groups += 1
-        at = group.next
     }
-    patch_u32(out, count_at, groups)
     Ok(true)
 }
 
@@ -547,13 +539,11 @@ fn patch_u32(out: &mut List(u8), at: usize, x: u32) void {
     }
 }
 
-/// The groups `encode_groups` wrote, kept in the core; the link of the first, 0 for none.
-pub(package) fn decode_groups(asker: &Asker, bytes: []u8) Stop!u32 {
-    let core = asker.gen().shared()
-    let alloc = asker.keep()
+/// The groups `encode_groups` wrote, kept in `core` with their texts in `alloc` (session memory),
+/// chained as they were; the link of the newest, 0 for none.
+pub(package) fn decode_groups(core: &Core, alloc: Allocator, bytes: []u8) Stop!u32 {
     var at: usize = 4
-    var first: u32 = 0
-    var last: u32 = 0
+    var newest: u32 = 0
     for _ in 0..u32_of(bytes, 0) {
         let has_decl = *(bytes.get(at) ?? return Err(.Bug)) == 1
         at += 1
@@ -569,19 +559,17 @@ pub(package) fn decode_groups(asker: &Asker, bytes: []u8) Stop!u32 {
             items.push(codec.decode(encoded, alloc)? ?? return Err(.Bug))?
             at += 4 + len
         }
-        let link = core.keep(Kept { decl, items: items.leak(), next: 0, absolute: false })?
-        if first == 0 { first = link } else { core.chain_kept(last, link) }
-        last = link
+        newest = core.keep(Kept { decl, items: items.leak(), next: newest, absolute: false })?
     }
-    Ok(first)
+    Ok(newest)
 }
 
 // Header, records, edges, index, blobs.
-fn assemble(gen: &Gen, parts: &Parts, out: &mut List(u8)) Stop!void {
+fn assemble(schema: Fingerprint, parts: &Parts, out: &mut List(u8)) Stop!void {
     var index_slots: usize = if parts.count == 0 { 0 } else { 2 }
     while index_slots < (parts.count as usize) * 2 { index_slots *= 2 }
     out.extend_from_slice(&MAGIC)?
-    out.extend_from_slice(&schema_of(gen).to_bytes())?
+    out.extend_from_slice(&schema.to_bytes())?
     put_u32(out, parts.count)?
     put_u32(out, (parts.edges.len() / 4).truncate(u32))?
     put_u32(out, u32.try_from(index_slots) ?? return Err(.OutOfMemory))?

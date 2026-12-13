@@ -481,6 +481,19 @@ fn local_decl(env: &Env, scan: &mut Scan, expected: usize, mutable: bool) ParseE
 // `@lo..hi in #K`, or nothing.
 fn span_text(scan: &mut Scan) ParseError!?SpanText {
     if not scan.eat("@") { return Ok(None) }
+    Ok(Some(span_body(scan)?))
+}
+
+// The span after an operand: `@(lo..hi)` or `@(lo..hi in #N)`.
+fn operand_span_text(scan: &mut Scan) ParseError!?SpanText {
+    if not scan.eat("@(") { return Ok(None) }
+    let text = span_body(scan)?
+    scan.expect(")", "`)`")?
+    Ok(Some(text))
+}
+
+// `lo..hi`, optionally followed by `in #N`.
+fn span_body(scan: &mut Scan) ParseError!SpanText {
     let lo = scan.number_u32() ?? return Err(scan.fail("a span's start"))
     scan.expect("..", "`..`")?
     let hi = scan.number_u32() ?? return Err(scan.fail("a span's end"))
@@ -489,7 +502,7 @@ fn span_text(scan: &mut Scan) ParseError!?SpanText {
         scan.expect("#", "`#`")?
         origin = Some(scan.number_u32() ?? return Err(scan.fail("an origin's number")))
     }
-    Ok(Some(SpanText { lo, hi, origin }))
+    Ok(SpanText { lo, hi, origin })
 }
 
 fn attributes(ctx: &Ctx, scan: &mut Scan) ParseError!Attrs {
@@ -634,6 +647,9 @@ const Body = linear struct {
     defers_made: u32,
     notes: List(Note),
     kinds: List(ObligationKind),
+    // The operands of the statement being read so far, and the spans written after them.
+    operand_count: u32,
+    operand_spans: List((u32, SpanId)),
     // Where the line being read starts, for errors about the whole line.
     line_start: usize,
 
@@ -652,25 +668,29 @@ const Body = linear struct {
             defers_made: 0,
             notes: List(Note).init(alloc),
             kinds: List(ObligationKind).init(alloc),
+            operand_count: 0,
+            operand_spans: List((u32, SpanId)).init(alloc),
             line_start: 0,
         }
     }
 
     // Gives up the function.
     fn abandon(self: Body) void {
-        let Body { builder, local_types, spans, notes, kinds, .. } = self
+        let Body { builder, local_types, spans, notes, kinds, operand_spans, .. } = self
         builder.abandon()
         local_types.deinit()
         spans.deinit()
         notes.deinit()
         kinds.deinit()
+        operand_spans.deinit()
     }
 
     // The finished function, when its obligation annotations say what it carries.
     fn finish(self: Body) ParseError!Function {
-        let Body { env, builder, local_types, spans, notes, kinds, .. } = self
+        let Body { env, builder, local_types, spans, notes, kinds, operand_spans, .. } = self
         local_types.deinit()
         spans.deinit()
+        operand_spans.deinit()
         defer notes.deinit()
         defer kinds.deinit()
         let made = builder.finish(&env.types)?
@@ -804,6 +824,8 @@ const Body = linear struct {
     fn statement(self: &mut Body) ParseError!bool {
         self.scan.skip_lines()
         self.line_start = self.scan.at
+        self.operand_count = 0
+        self.operand_spans.clear()
         if self.scan.peek() != Some(b'%') { return self.operation(None) }
         let dst = self.place()?
         self.scan.expect("=", "`=`")?
@@ -1103,7 +1125,18 @@ const Body = linear struct {
         }
     }
 
+    // An operand and the span written after it, if any.
     fn operand(self: &mut Body) ParseError!Operand {
+        let operand = self.operand_text()?
+        let index = self.operand_count
+        self.operand_count += 1
+        if self.span(operand_span_text(&mut self.scan)?)? is Some(span) {
+            self.operand_spans.push((index, span))?
+        }
+        Ok(operand)
+    }
+
+    fn operand_text(self: &mut Body) ParseError!Operand {
         if self.scan.eat_word("copy") { return Ok(Operand.Copy(self.place()?)) }
         if self.scan.eat_word("move") { return Ok(Operand.Move(self.place()?)) }
         if self.scan.eat_word("const") { return Ok(Operand.Const(self.env.value(&mut self.scan)?)) }
@@ -1206,6 +1239,9 @@ const Body = linear struct {
             return Err(fail_at(&mut self.scan, self.line_start, refusal.text()))
         }
         let id = self.builder.push(inst, span)?
+        for (index, operand_span) in self.operand_spans.as_slice() {
+            self.builder.operand_span(id, index, operand_span)?
+        }
         if written is Some((first, len)) {
             self.notes.push(Note { at: Site.Inst(id), text_at: self.line_start, first, len })?
         }
@@ -1214,6 +1250,9 @@ const Body = linear struct {
 
     // The notes and the end of the line; then the block is ended.
     fn end(self: &mut Body, term: Terminator) ParseError!bool {
+        if self.operand_spans.len() > 0 {
+            return Err(fail_at(&mut self.scan, self.line_start, "no operand span on a terminator"))
+        }
         let written = self.kinds_note()?
         let span = self.span(span_text(&mut self.scan)?)?
         self.scan.end_line()?
