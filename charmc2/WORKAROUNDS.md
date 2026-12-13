@@ -24,6 +24,7 @@ A probe is a program (`.charmi`) or, where the limit needs the real types, a pat
 | closure-loans-reflection | No comptime question on a closure type (`F.borrows` is N0004), and a `&mut` receiver does not keep a closure's loans, so closures move through `std.thread.run_owned` or `Loans.hold` to get the compiler's spawn checks. | closure-loans-reflection | jobs/job.charmi: `Job.spawn_future`; jobs/scope.charmi: `Scope.spawn_class` | `F.borrows` exists, or a `&mut` receiver keeps loans. | |
 | closure-move-capture | A free closure that is not copyable cannot move its capture out when run once (L0106), so its bytes are copied. | closure-move-capture | jobs/job.charmi: `owned`, `held_by` | A closure run once moves its capture out. | |
 | comptime-if-capture | A capture is not found inside a `comptime if` of a closure body (N0001), so there are two closures, one per branch. | comptime-if-capture | jobs/job.charmi: `owned`, `held_by` | One closure with the `comptime if` compiles. | |
+| closure-enum-mut-capture | One closure that captures `var check` (an enum with a `&mut` payload) and matches `&mut check` is refused (B0101, L0104 in `with_fixture`'s instance), though it stores only a `usize` into its capture and so keeps nothing of `kit` (spec 3.3, 4.4).  The probe is a patch of the real code. | closure-enum-mut-capture | analysis/borrow/suite.charmi: `run` (one `with_fixture` closure per `Check` variant) | One closure for both checks compiles. | |
 
 ## Ruled out
 
