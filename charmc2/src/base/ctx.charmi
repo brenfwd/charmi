@@ -6,8 +6,8 @@
 import base.stop.Stop
 import base.symbols.Symbols
 import std.heap
+import std.mem
 import std.sync.Atomic
-import std.sync.Mutex
 import std.testing
 
 /// One job's arena.  The job runner creates it, lends it to the stages through the job's `Ctx` and
@@ -15,16 +15,56 @@ import std.testing
 /// on is copied out or interned first.  Linear: it must be released with `deinit`.
 pub const Scratch = linear struct {
     arena: heap.Arena,
+    // The reason the job stopped, kept by the first stage that records one (`Ctx.bug`).
+    // TODO(workaround/mutex-guard-keeps-self): the natural form is a `Mutex(?StopReason)` in
+    // the `Ctx`; the installed compiler counts its `lock()` as keeping the context, so `bug`
+    // could not promise `@noescape self`, and an atomic field in the `Ctx` itself makes every
+    // result of a function that takes `&Ctx` borrow it.  The reason is kept here, lock-free:
+    // `state` says whether one is (`EMPTY`, `WRITING`, `SET`); `stop` and the static text
+    // `what` (its address and length) are what it is.
+    state: Atomic(u8),
+    stop: Atomic(u8),
+    what_at: Atomic(usize),
+    what_len: Atomic(usize),
 
     /// An empty arena that takes its chunks from `backing`.
     pub fn init(backing: Allocator) Stop!Scratch {
-        Ok(Scratch { arena: heap.Arena.init(backing)? })
+        Ok(Scratch {
+            arena: heap.Arena.init(backing)?,
+            state: Atomic(u8).init(EMPTY),
+            stop: Atomic(u8).init(0),
+            what_at: Atomic(usize).init(0),
+            what_len: Atomic(usize).init(0),
+        })
     }
 
     /// Frees everything allocated from it.
     pub fn deinit(self: Scratch) void {
-        let Scratch { arena } = self
+        let Scratch { arena, state, stop, what_at, what_len } = self
         arena.deinit()
+        _ = state.into_inner()
+        _ = stop.into_inner()
+        _ = what_at.into_inner()
+        _ = what_len.into_inner()
+    }
+
+    // Keeps `stop` and `what` unless a reason is already kept; `stop`, to return.
+    fn record(@noescape self: &Scratch, stop: Stop, comptime what: []u8) Stop {
+        if self.state.compare_exchange(EMPTY, WRITING, .AcqRel) is Err(_) { return stop }
+        self.stop.store(code_of(stop), .Relaxed)
+        self.what_at.store(address_of(what), .Relaxed)
+        self.what_len.store(what.len, .Relaxed)
+        self.state.store(SET, .Release)
+        stop
+    }
+
+    // The reason kept, if any, and none kept afterwards: the next job starts without one.
+    fn take_reason(@noescape self: &Scratch) ?StopReason {
+        if self.state.load(.Acquire) != SET { return None }
+        let what = static_text(self.what_at.load(.Relaxed), self.what_len.load(.Relaxed))
+        let reason = StopReason { stop: stop_of(self.stop.load(.Relaxed)), what }
+        self.state.store(EMPTY, .Release)
+        Some(reason)
     }
 
     /// The arena as an allocator; it borrows the scratch.  Freeing through it is optional.
@@ -34,7 +74,10 @@ pub const Scratch = linear struct {
     pub fn used(self: &Scratch) usize { self.arena.used() }
 
     /// Frees everything but keeps the memory for the next job of the same worker.
-    pub fn reset(self: &mut Scratch) void { self.arena.reset() }
+    pub fn reset(self: &mut Scratch) void {
+        self.arena.reset()
+        self.state.store(EMPTY, .Release)
+    }
 }
 
 /// Why a job stopped with `Stop.Bug`, `Stop.Unimplemented` or `Stop.Exhausted`: the driver turns it
@@ -55,17 +98,16 @@ pub const Ctx = linear struct {
     /// The session's symbols.
     pub symbols: &Symbols,
     cancelled: &Atomic(bool),
-    reason: Mutex(?StopReason),
 
     /// The context of a job.  `cancelled` is the flag the driver sets to cancel it.
     pub fn init(scratch: &Scratch, symbols: &Symbols, cancelled: &Atomic(bool)) Ctx {
-        Ctx { scratch, symbols, cancelled, reason: Mutex(?StopReason).init(None) }
+        Ctx { scratch, symbols, cancelled }
     }
 
     /// Ends the job's context; the reason it stopped for, when a stage recorded one.
     pub fn finish(self: Ctx) ?StopReason {
-        let Ctx { scratch: _, symbols: _, cancelled: _, reason } = self
-        reason.into_inner()
+        let Ctx { scratch, symbols: _, cancelled: _ } = self
+        scratch.take_reason()
     }
 
     /// The job's scratch allocator.
@@ -73,37 +115,70 @@ pub const Ctx = linear struct {
 
     /// `Err(.Cancelled)` once the job is cancelled: one relaxed load.  Every loop over a
     /// program-sized collection calls `ctx.check()?` at least once per declaration or basic block.
-    pub fn check(self: &Ctx) Stop!void {
+    pub fn check(@noescape self: &Ctx) Stop!void {
         if self.cancelled.load(.Relaxed) { return Err(.Cancelled) }
         Ok()
     }
 
     /// An internal inconsistency: `return Err(ctx.bug("a block without a terminator"))`.  `what`
     /// names the broken invariant; the first reason of a job is the one kept.
-    pub fn bug(self: &Ctx, comptime what: []u8) Stop {
-        self.record(StopReason { stop: .Bug, what })
+    pub fn bug(@noescape self: &Ctx, comptime what: []u8) Stop {
+        self.scratch.record(.Bug, what)
     }
 
     /// A construct this compiler does not handle yet: `return Err(ctx.unimplemented("select"))`.
-    pub fn unimplemented(self: &Ctx, comptime what: []u8) Stop {
-        self.record(StopReason { stop: .Unimplemented, what })
+    pub fn unimplemented(@noescape self: &Ctx, comptime what: []u8) Stop {
+        self.scratch.record(.Unimplemented, what)
     }
 
     /// A resource limit was reached: `return Err(ctx.exhausted("query depth"))`.  `what` names the
     /// limit; the program is not wrong and neither is the compiler, so the driver reports a fatal
     /// error that says which limit and how to raise it.
-    pub fn exhausted(self: &Ctx, comptime what: []u8) Stop {
-        self.record(StopReason { stop: .Exhausted, what })
+    pub fn exhausted(@noescape self: &Ctx, comptime what: []u8) Stop {
+        self.scratch.record(.Exhausted, what)
     }
+}
 
-    // Keeps `reason` unless one is already kept; its `stop`, to return.
-    fn record(self: &Ctx, reason: StopReason) Stop {
-        var kept = self.reason.lock()
-        defer kept.unlock()
-        let slot = kept.get_mut()
-        if *slot is None { *slot = Some(reason) }
-        reason.stop
+// The states of a job's reason: none, a stage writing it, kept.
+const EMPTY: u8 = 0
+const WRITING: u8 = 1
+const SET: u8 = 2
+
+// The number a stop is kept as.
+fn code_of(stop: Stop) u8 {
+    match stop {
+        .OutOfMemory => 0,
+        .Cancelled => 1,
+        .Bug => 2,
+        .Unimplemented => 3,
+        .Exhausted => 4,
+        .Abandoned => 5,
     }
+}
+
+// The stop `code_of` gave `code`.
+fn stop_of(code: u8) Stop {
+    match code {
+        0 => .OutOfMemory,
+        1 => .Cancelled,
+        2 => .Bug,
+        3 => .Unimplemented,
+        4 => .Exhausted,
+        _ => .Abandoned,
+    }
+}
+
+// The address of the static text `what`.
+fn address_of(comptime what: []u8) usize {
+    // SAFETY: reading a pointer's bits; nothing is dereferenced.
+    unsafe { @bit_cast(usize, what.ptr) }
+}
+
+// The static text at `address`, `len` bytes long.
+fn static_text(address: usize, len: usize) []u8 {
+    // SAFETY: `address` and `len` are those of a `comptime` text given to `Scratch.record`
+    // (`address_of`): text of the program image, which lives, unchanged, as long as the program.
+    unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, address), len) }
 }
 
 fn stage(ctx: &Ctx, fail: bool) Stop!u32 {

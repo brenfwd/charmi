@@ -32,19 +32,11 @@
 // VIEWS.  The `Checker` and the `Evaluator` live in the `Cx` and are passed down; they are never
 // stored in the `Host` or in anything shared (a `dyn` is neither `Send` nor `Sync`).
 
-import base.store.Store
-import types.facts.Table
-import types.facts.Shape
-import types.display.Sites
-import types.layout.Layouts
-import sema.queries.type_of_decl.TypeOfDecl
-import sema.queries.key.TypeKey as QueryType
-import types.key.TypeKey
-import targets.target.Target as Machine
 import base.ctx.Ctx
 import base.decl.DeclId
 import base.hash.Fingerprint
 import base.stop.Stop
+import base.store.Store
 import base.sym.Sym
 import diag.buf.Buf
 import diag.codes.Code
@@ -69,12 +61,14 @@ import sema.queries.error_set.ErrorMember
 import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
 import sema.queries.key.Item
+import sema.queries.key.TypeKey as QueryType
 import sema.queries.lookup.Lookup
 import sema.queries.lookup.Meaning
 import sema.queries.lookup.Named
 import sema.queries.member.Member
 import sema.queries.member.MemberKey
 import sema.queries.member.Resolved
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import sema.tt.build.Builder
 import sema.tt.ids.BodyId
@@ -98,11 +92,17 @@ import sema.tt.tree.Tree
 import syntax.tree.ItemId
 import syntax.tree.Node
 import syntax.tree.Syntax
+import targets.target.Target as Machine
 import types.classify.Types
 import types.display.Display
+import types.display.Sites
+import types.facts.Shape
+import types.facts.Table
 import types.key.ERROR
 import types.key.TypeId
+import types.key.TypeKey
 import types.key.ValueId
+import types.layout.Layouts
 import types.pool.Pool
 
 /// The bytes of the stack segment a check starts on (`Job.grow_stack_sized`): `STEPS_PER_SEGMENT`
@@ -254,25 +254,6 @@ fn copy_diagnostic(alloc: Allocator, @noescape d: &Diagnostic) Diagnostic {
     made.finish()
 }
 
-// Appends the spelling of `ty`, read over `facts`, to `out`, for a message about `home`.
-fn spell(
-    ctx: &Ctx,
-    host: &Host,
-    spelling: Spelling,
-    home: ?DeclId,
-    facts: &Table,
-    @noescape out: &mut List(u8),
-    ty: TypeId,
-) Stop!void {
-    let Spelling { target, layouts: kept, sites, root } = spelling
-    let layouts = Layouts.init(Types.init(host.pool, facts), target, kept)
-    let display = Display.init(ctx, host.decls, &layouts, sites, root, home)
-    defer var spelled = List(u8).init(ctx.alloc())
-    display.write_type(&mut spelled, ty)?
-    for byte in spelled.as_slice() { out.push(byte)? }
-    Ok()
-}
-
 // The types a nominal type's shape holds directly: its fields', payloads' and base's.
 fn push_shape_types(pending: &mut List(TypeId), shape: &Shape) Stop!void {
     match *shape {
@@ -353,7 +334,6 @@ pub const Cx = linear struct {
     temp: Allocator,
     tree_memory: Allocator,
     nominal: Table,
-    ensured: List(TypeId),
     spelling: Spelling,
     main: Builder,
     region: Builder,
@@ -407,7 +387,6 @@ pub const Cx = linear struct {
             temp: scratch,
             tree_memory: parts.tree,
             nominal: Table.init(scratch),
-            ensured: List(TypeId).init(scratch),
             spelling: parts.spelling,
             main,
             region,
@@ -488,7 +467,6 @@ pub const Cx = linear struct {
             temp: _,
             tree_memory: _,
             nominal,
-            ensured,
             spelling: _,
             main,
             region,
@@ -507,7 +485,6 @@ pub const Cx = linear struct {
         } = self
         region.abandon()
         nominal.deinit()
-        ensured.deinit()
         sources.deinit()
         frames.deinit()
         raised.deinit()
@@ -960,10 +937,11 @@ pub const Cx = linear struct {
     pub fn types(self: &Cx) Types { Types.init(self.queries.host().pool, &self.nominal) }
 
     /// Makes the facts of every nominal type in `ty` known to the check (`type_of_decl`), closed
-    /// over the types of their fields and payloads: called where a type first enters the check
-    /// (a parameter, an annotation, a constant, a call's result, a field).  A type is recorded
-    /// before its fields are visited, so a type that contains itself is visited once.
-    pub fn ensure_facts(self: &mut Cx, ty: TypeId) Stop!void {
+    /// over the types of their fields and payloads.  The readers of facts here (`is_copyable`,
+    /// `is_linear`, `write_type`) call it first; code that reads `types()` itself calls it for
+    /// each type it asks about.  A type is recorded before its fields are visited, so a type
+    /// that contains itself is visited once.
+    pub fn ensure_facts(@noescape self: &mut Cx, ty: TypeId) Stop!void {
         defer var pending = List(TypeId).init(self.temp)
         pending.push(ty)?
         while pending.pop() is Some(next) {
@@ -973,7 +951,6 @@ pub const Cx = linear struct {
                     if self.nominal.has(next) { continue }
                     let parts = self.queries.get(TypeOfDecl, QueryType.from(next))?
                     self.nominal.define(next, parts.shape, parts.marks)?
-                    self.ensured.push(next)?
                     push_shape_types(&mut pending, &parts.shape)?
                 },
                 key => push_key_types(&mut pending, &key)?,
@@ -982,41 +959,28 @@ pub const Cx = linear struct {
         Ok()
     }
 
-    /// The spelling of `ty` in a message, in the check's memory.
-    pub fn display(self: &Cx, ty: TypeId) Stop![]u8 {
-        var out = List(u8).init(self.temp)
-        errdefer out.deinit()
-        self.write_type(&mut out, ty)?
-        Ok(out.leak())
-    }
-
-    /// Appends the spelling of `ty` to `out`: for text the caller owns, so that nothing it builds
-    /// from the spelling borrows the check.  The spelling reads a copy of the facts ensured so
-    /// far, made for it (each a memoized `type_of_decl`): what it is given may be kept as far as
-    /// the borrow checker can tell, and the check's own table may not be.
-    pub fn write_type(self: &Cx, @noescape out: &mut List(u8), ty: TypeId) Stop!void {
-        var facts = Table.init(self.temp)
-        let copied = self.copy_facts(&mut facts)
+    /// Appends the spelling of `ty` to `out`, its facts ensured first.
+    pub fn write_type(@noescape self: &mut Cx, @noescape out: &mut List(u8), ty: TypeId) Stop!void {
+        self.ensure_facts(ty)?
+        let host = self.queries.host()
+        let Spelling { target, layouts: kept, sites, root } = self.spelling
+        let layouts = Layouts.init(Types.init(host.pool, &self.nominal), target, kept)
         let home = Some(self.module())
-        let spelled = if copied is Ok(_) { spell(self.ctx(), self.queries.host(), self.spelling, home, &facts, out, ty) } else { copied }
-        facts.deinit()
-        spelled
+        let display = Display.init(self.ctx(), host.decls, &layouts, sites, root, home)
+        display.write_type(out, ty)
     }
 
-    // The facts of every type ensured so far, defined again in `into`.
-    fn copy_facts(self: &Cx, into: &mut Table) Stop!void {
-        for ty in self.ensured.as_slice() {
-            let parts = self.queries.get(TypeOfDecl, QueryType.from(ty))?
-            into.define(ty, parts.shape, parts.marks)?
-        }
-        Ok()
+    /// Whether a by-value use of `ty` copies it; its facts ensured first.
+    pub fn is_copyable(@noescape self: &mut Cx, ty: TypeId) Stop!bool {
+        self.ensure_facts(ty)?
+        self.types().is_copyable(self.ctx(), ty)
     }
 
-    /// Whether a by-value use of `ty` copies it.  `ty`'s facts were ensured.
-    pub fn is_copyable(self: &Cx, ty: TypeId) Stop!bool { self.types().is_copyable(self.ctx(), ty) }
-
-    /// Whether a value of `ty` must be consumed exactly once.  `ty`'s facts were ensured.
-    pub fn is_linear(self: &Cx, ty: TypeId) Stop!bool { self.types().is_linear(self.ctx(), ty) }
+    /// Whether a value of `ty` must be consumed exactly once; its facts ensured first.
+    pub fn is_linear(@noescape self: &mut Cx, ty: TypeId) Stop!bool {
+        self.ensure_facts(ty)?
+        self.types().is_linear(self.ctx(), ty)
+    }
 
     /// True for the type of a failed check.
     pub fn is_error(self: &Cx, ty: TypeId) bool { ty == ERROR }
