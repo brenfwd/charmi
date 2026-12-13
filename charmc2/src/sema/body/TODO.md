@@ -248,9 +248,9 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 - [x] `convert`'s mismatch helps the installed compiler gives for a one-byte string literal where an
   integer is expected and for a `for` counter over untyped bounds (shown as its integer type).
   Fixture `flow_rejects`.  A `var` local is mutable in the tree (the index marks it by its kind).
-- [ ] Fixtures that need part 3 (`Index`): `flow_counter` (the `usize` counter and its help).  Part 5
-  (calls): the call forms `defer f(x)`, `defer _ = f(x)`, `errdefer x.close()`, T0803 out of a deferred call (its second
-  label), L0004 and L0206 of a deferred call's result.
+- [x] Fixtures that waited on parts 3 and 5: `flow_counter` (the `usize` counter and its help); `defers` (`defer f(x)`,
+  `defer _ = f(x)`, `errdefer x.close()`), `defer_rejects` (T0803 out of a deferred call with its second label, L0004
+  with the `defer` label, L0206 of a deferred call's result).  `?` inside a deferred call waits for errset.
 - Acceptance: fixtures per form and per defer rule; the reject cases of those codes.
 
 ## Part 5, body-call (M1).  Needs: parts 1 and 3, `sema/builtin`
