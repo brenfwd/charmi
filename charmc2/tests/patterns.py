@@ -6,6 +6,10 @@
 - typed-variant-names: a `match` whose every arm maps a variant to a string of its own name
   (`.Abs64 => "Abs64"`).  The names are the enum's own: read them from `E.variants` (`v.name`), so that a
   renamed or added variant cannot leave the table behind.
+- size-truncate: a size or an alignment narrowed by `.truncate(u8|u16|u32)` (`layout.size.truncate(u32)`,
+  `align.truncate(u8)`): a value past the narrow type is cut silently, a 4096-byte alignment becomes 0.  The
+  checked forms say what happens instead: `u32.try_from(size) ?? return Err(ctx.bug(...))`, or a wider field.
+  The size of a primitive type (`u64.size`) is a constant and is not a finding.
 
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
@@ -24,22 +28,44 @@ SOURCES = os.path.join(os.path.dirname(HERE), "src")
 
 TEST_START = re.compile(r'^test\s+"')
 VACUOUS = re.compile(r"\breturn\s+Ok\(\)")
+FUNCTION_LITERAL = re.compile(r"\bfn\b")
 MATCH_START = re.compile(r"\bmatch\b.*\{\s*$")
 NAME_ARM = re.compile(r'^\s*\.(\w+)\s*=>\s*"(\w+)",?\s*$')
 ARM = re.compile(r"^\s*[.\w|( ]+=>")
+SIZE_TRUNCATE = re.compile(r"(?<![\w.])([a-z_]\w*(?:\.[a-z_]\w*)*)\.truncate\(u(?:8|16|32)\)")
+SIZE_NAME = re.compile(r"^(?:size|align|\w+_size|\w+_align)$")
+PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
 def vacuous_tests(lines: list[str]) -> list[int]:
-    """The line numbers of each `return Ok()` inside a top-level `test` block."""
+    """The line numbers of each `return Ok()` of a top-level `test` block itself: one inside a
+    function literal the test passes along returns from that function, not from the test."""
     found: list[int] = []
     inside = False
+    depth = 0
+    closure: int | None = None
+    entered = False
     for number, line in enumerate(lines, 1):
         if TEST_START.match(line):
-            inside = True
+            inside, depth, closure = True, 0, None
         elif inside and line == "}":
             inside = False
-        elif inside and VACUOUS.search(line):
+            continue
+        if not inside:
+            continue
+        code = line.split("//", 1)[0]
+        if closure is not None and depth > closure:
+            entered = True
+        elif closure is not None and entered:
+            closure = None
+        in_closure = closure is not None and entered
+        if not in_closure and VACUOUS.search(code) and not FUNCTION_LITERAL.search(code):
             found.append(number)
+        if closure is None and FUNCTION_LITERAL.search(code) and not TEST_START.match(line):
+            closure, entered = depth, False
+        depth += code.count("{") - code.count("}")
+        if closure is not None and not entered and depth == closure and "{" in code:
+            closure = None  # a function literal on one line
     return found
 
 
@@ -67,7 +93,24 @@ def typed_variant_names(lines: list[str]) -> list[int]:
     return found
 
 
-RULES = {"vacuous-test": vacuous_tests, "typed-variant-names": typed_variant_names}
+def size_truncates(lines: list[str]) -> list[int]:
+    """The line numbers that narrow a size or an alignment of a value with `.truncate`."""
+    found: list[int] = []
+    for number, line in enumerate(lines, 1):
+        code = line.split("//", 1)[0]
+        for match in SIZE_TRUNCATE.finditer(code):
+            path = match.group(1).split(".")
+            if SIZE_NAME.match(path[-1]) and path[0] not in PRIMITIVES:
+                found.append(number)
+                break
+    return found
+
+
+RULES = {
+    "vacuous-test": vacuous_tests,
+    "typed-variant-names": typed_variant_names,
+    "size-truncate": size_truncates,
+}
 
 
 def findings(root: str) -> list[str]:
@@ -104,11 +147,19 @@ class Detection(unittest.TestCase):
             '    let y = g() ?? return Err(testing.fail("no g"))',
             '    let z = h() ?? return testing.skip("no tool")',
             "}",
+            'test "c" {',
+            "    let same = each(fn |name| Stop!void {",
+            "        if name == \"\" { return Ok() }",
+            "        Ok()",
+            "    })?",
+            "    defer list.drain_into(fn (f) { f.deinit() })",
+            "    let z = h() ?? return Ok()",
+            "}",
             "fn k() !void {",
             "    return Ok()",
             "}",
         ]
-        self.assertEqual(vacuous_tests(text), [2])
+        self.assertEqual(vacuous_tests(text), [2, 14])
 
     def test_typed_variant_names(self) -> None:
         text = [
@@ -126,6 +177,17 @@ class Detection(unittest.TestCase):
             "    }",
         ]
         self.assertEqual(typed_variant_names(text), [2])
+
+    def test_size_truncate(self) -> None:
+        text = [
+            "    slot_align: align.truncate(u8),",
+            "    let size = aggregate.size.truncate(u32)",
+            "    let word = u64.size.truncate(u32)",
+            "    let low = value.truncate(u32)",
+            "    let size = u32.try_from(aggregate.size) ?? return Err(ctx.bug(\"too large\"))",
+            "    // `layout.size.truncate(u32)` in a comment",
+        ]
+        self.assertEqual(size_truncates(text), [1, 2])
 
 
 if __name__ == "__main__":

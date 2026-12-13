@@ -40,12 +40,17 @@ Add both to the documentation's rule tables with this lane.
 
 Two more of the same terms, from a review of the back ends (2026-12-13); `charmc2/tests/patterns.py` has the
 first version (`./x next lint`), which this replaces:
-- `vacuous-test` (syntactic): a `return Ok()` inside a `test` block, which ends the test as passed before it
-  checked anything.  Help: `return testing.skip(why)` for a test that cannot run here, `Err(testing.fail(why))`
+- `vacuous-test` (syntactic): a `return Ok()` of a `test` block itself (not of a function literal inside it),
+  which ends the test as passed before it checked anything.  Help: `return testing.skip(why)` for a test that cannot run here, `Err(testing.fail(why))`
   for a value the test needs and did not get.
 - `typed-variant-names` (syntactic): a `match` of two or more arms whose every arm maps a variant to a string of
   its own name (`.Abs64 => "Abs64"`).  Help: read the name from `E.variants` (`v.name` of the row whose `v.tag`
   is the value's `@tag_of`).  Fix: that loop.
+- `size-truncate` (typed): `.truncate(u8|u16|u32)` of a size or an alignment (a value of a layout, an
+  aggregate, a slot), which cuts a large one silently (an alignment of 4096 as a `u8` is 0).  The typed rule
+  knows the receiver is a size or alignment from its source (a `Layout`, `SizeAlign`, `Aggregate` field, a
+  parameter so named) and that it is not a constant.  Help: `u32.try_from(x) ?? return Err(ctx.bug(...))`, or
+  a field wide enough.
 
 ## Acceptance
 

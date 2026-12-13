@@ -52,7 +52,7 @@ what replaces that.  Nothing here changes the `Machine` interface: `constrain`, 
   allocated code.
 - A loop that carries values (`for i in 0..n { sum += i }` lowered from CIR) has no load or store in its body
   on x86-64.
-- Code: on `backend.native.speed`'s sample the loads and stores the allocator adds (`Traffic`) fall by half or
+- Code: on `backend.native.speed_test`'s sample the loads and stores the allocator adds (`Traffic`) fall by half or
   more against the block-local allocator, measured with the same sample in the same run.
 - Speed: at least 1 million LIR instructions a second on one core for that sample (the block-local allocator
   measures about 2.6 million: `backend.x86_64.speed_test`), recorded with the command, the load and the
