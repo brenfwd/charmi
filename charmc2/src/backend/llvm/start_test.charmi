@@ -1,0 +1,182 @@
+// backend.llvm.start_test: the start-up module's operations (`rt`, `start`, `x86.cpuid`,
+// `x86.xgetbv`) compiled through LLVM, linked into a static position-independent executable
+// against LLVM-libc, and run.
+//
+// Exports: nothing; the module is its tests.
+//
+// The probes are CIR functions with the C names `start.c` calls (the x86-64 back end's test uses the
+// same C side with its own LIR probes, so both back ends answer to one checker).  `start_prepare`
+// runs before the C library's `_start`, applies the executable's relocations, and keeps what it
+// saw; `main` compares every probe with the processor's own `cpuid` and `xgetbv`, with the ELF
+// header the kernel's auxiliary vector points past, and with the linker's `_DYNAMIC`; the exit
+// status holds the bit of each check that failed.  The probes are built at `-O0` and `-O2`.  The
+// test is skipped where a tool or the C library is missing, or the host is not x86-64 Linux.
+
+import backend.llvm.fixture.Fixture
+import backend.llvm.lower.session.Options
+import backend.llvm.tools.Tools
+import backend.llvm.tools.find_libc
+import backend.llvm.tools.joined
+import backend.llvm.tools.run
+import std.fs.TempDir
+import std.process.Command
+import std.str
+import std.target
+import std.testing
+import types.kit.Kit
+
+// The C side, shared with the x86-64 back end's test of the same operations.
+const C_SIDE: []u8 = @embed_file("../x86_64/fixtures/start.c")
+
+// The C side's `start_prepare` under the symbol the lowering gives the CIR's declaration of it
+// (`@s::start_prepare`): a declaration as the first line of the source gives it that label.
+const PREPARE_LABEL: []u8 =
+    "void start_prepare(unsigned long *) __asm__(\"charmi.s:s.start_prepare\");\n"
+
+// The entry the trampoline is.
+const ENTRY: []u8 = "charmi_entry"
+
+const PROBES: []u8 =
+    \\declare fn @s::start_prepare: extern "c" fn(*mut usize) void
+    \\
+    \\fn @s::entry () %0: never conv(c) export("charmi_entry") {
+    \\bb0:
+    \\    start.trampoline(@s::start_prepare)
+    \\    unreachable
+    \\}
+    \\
+    \\fn @s::identify (%0: u32, %1: u32, %2: *mut [4]u32) %3: void conv(c) export("charmi_cpuid") {
+    \\bb0:
+    \\    %2.* = x86.cpuid(copy %0, copy %1)
+    \\    return
+    \\}
+    \\
+    \\fn @s::control (%0: u32) %1: u64 conv(c) export("charmi_xgetbv") {
+    \\bb0:
+    \\    %1 = x86.xgetbv(copy %0)
+    \\    return
+    \\}
+    \\
+    \\fn @s::header () %0: usize conv(c) export("charmi_ehdr_start") {
+    \\bb0:
+    \\    %0 = start.symbol_address(const []u8@slice([12]u8"__ehdr_start", 0, 12))
+    \\    return
+    \\}
+    \\
+    \\fn @s::dynamic () %0: usize conv(c) export("charmi_dynamic") {
+    \\bb0:
+    \\    %0 = start.symbol_address(const []u8@slice([8]u8"_DYNAMIC", 0, 8))
+    \\    return
+    \\}
+    \\
+    \\fn @s::features () %0: *mut u64 conv(c) export("charmi_cpu_features") {
+    \\bb0:
+    \\    %0 = rt.cpu_features()
+    \\    return
+    \\}
+    \\
+    \\fn @s::low () %0: *mut usize conv(c) export("charmi_stack_low") {
+    \\bb0:
+    \\    %0 = rt.stack_low()
+    \\    return
+    \\}
+
+// Runs `argv` in `dir`; its standard error is the test's failure when it does not succeed.
+fn tool(env: &Env, dir: &TempDir, argv: [][]u8) !void {
+    let r = run(env, env.allocator(), dir, argv)?
+    defer r.deinit()
+    if not r.ok { testing.expect_eq([]u8, "", r.stderr.as_slice())? }
+    Ok()
+}
+
+// Builds the probes at `level`, links them with the C side, and runs the result.
+fn build_and_run(
+    env: &Env,
+    dir: &TempDir,
+    tools: &Tools,
+    libc: []u8,
+    bitcode: []u8,
+    level: []u8,
+) !void {
+    let alloc = env.allocator()
+    defer let probes_bc = dir.join(alloc, "probes.bc")?
+    env.fs().write_file(probes_bc.as_slice(), bitcode)?
+    defer let source = dir.join(alloc, "start.c")?
+    defer let text = joined(alloc, &[PREPARE_LABEL, C_SIDE])?
+    env.fs().write_file(source.as_slice(), text.as_slice())?
+    let clang = tools.clang.as_slice()
+    tool(env, dir, &[clang, "-c", "-fPIE", level, "probes.bc", "-o", "probes.o"])?
+    tool(env, dir, &[
+        clang,
+        "-c",
+        "-O1",
+        "-fPIE",
+        "-ffreestanding",
+        "-fno-builtin",
+        "-fno-stack-protector",
+        "start.c",
+        "-o",
+        "start.o",
+    ])?
+    // The start-up objects, the objects, the libraries, the end object: one string, split.
+    defer let paths = joined(alloc, &[
+        libc,
+        "/crt1.o ",
+        libc,
+        "/crti.o start.o probes.o ",
+        libc,
+        "/libc.a ",
+        libc,
+        "/libm.a ",
+        libc,
+        "/libclang_rt.builtins-x86_64.a ",
+        libc,
+        "/crtn.o",
+    ])?
+    defer var argv = List([]u8).init(alloc)
+    argv.extend_from_slice(&[
+        tools.lld.as_slice(),
+        "-static",
+        "-pie",
+        "--no-dynamic-linker",
+        "-e",
+        ENTRY,
+        "-o",
+        "start.exe",
+    ])?
+    for part in str.split(paths.as_slice(), b' ') { argv.push(part)? }
+    tool(env, dir, argv.as_slice())?
+    defer let exe = dir.join(alloc, "start.exe")?
+    defer let ran = env.spawner().output(alloc, &Command.init(&[exe.as_slice(), "one", "two"]))?
+    if not ran.status.success() {
+        env.eprintln("start.exe at {}: {:?} (the bits of the failed checks)", level, ran.status)
+    }
+    testing.expect(ran.status.success())
+}
+
+test "the start-up's operations agree with the processor in a static-pie executable" (
+    env: &Env,
+    dir: TempDir,
+) {
+    if target.arch != .X86_64 or target.os != .Linux {
+        return testing.skip("not an x86-64 Linux host")
+    }
+    let alloc = env.allocator()
+    let tools = Tools.find(env, alloc)?
+        ?? return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG")
+    defer tools.deinit()
+    let libc = find_libc(env, alloc, "x86_64")?
+        ?? return testing.skip("no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC")
+    defer libc.deinit()
+    defer var kit = Kit.init(alloc)?
+    defer var fx = Fixture.read(&kit, PROBES, .X86_64Linux)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O0, debug: false })
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer let bitcode = fx.bitcode(&ctx, &s, .Traps)?
+    for level in ["-O0", "-O2"] {
+        build_and_run(env, &dir, &tools, libc.as_slice(), bitcode.as_slice(), level)?
+    }
+}

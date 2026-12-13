@@ -1,0 +1,208 @@
+// backend.llvm.lower.startup: the intrinsic operations of the start-up module (10.1 `rt`, `start`,
+// `x86.cpuid`, `x86.xgetbv`).
+//
+// Exports, each imported by name (`import backend.llvm.lower.startup.startup_op`): `startup_op`.
+//
+// The state words `rt.cpu_features` and `rt.stack_low` are zeroed objects every module that names
+// one defines `linkonce_odr` and hidden, so the linker keeps one (`stack_low` per thread, local-exec).
+// `start.symbol_address(name)` is the address of an external hidden object, which the code
+// generator reaches pc-relative with no GOT entry.  `start.trampoline` is the whole body of a
+// `naked` function: one inline assembly that keeps the stack pointer and the finalizer register
+// the kernel passed, calls `prepare(sp)` on a 16-byte aligned stack, restores both and jumps to the
+// C library's `_start`; the precedent is Zig's `start.zig`.  `x86.cpuid` and `x86.xgetbv` are inline
+// assembly (`xgetbv` needs no `xsave` feature on the function that way).
+
+import backend.abi.runtime.CPU_FEATURES
+import backend.abi.runtime.C_START
+import backend.abi.runtime.STACK_LOW
+import backend.llvm.ir.body.Flags
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.intrinsics.arg
+import backend.llvm.lower.intrinsics.result
+import backend.llvm.lower.machine.const_text
+import backend.llvm.lower.place.address
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.Intrinsic
+
+// The linker-defined symbols `start.symbol_address` reaches.
+const EHDR_START: []u8 = "__ehdr_start"
+const DYNAMIC: []u8 = "_DYNAMIC"
+
+// The bytes of one word of `cpuid`'s answer.
+const CPUID_WORD_BYTES: u32 = 4
+// The words of `cpuid`'s answer: `eax`, `ebx`, `ecx`, `edx`.
+const CPUID_WORDS: usize = 4
+// The halves of `xgetbv`'s answer, and the bits of one.
+const XGETBV_HALF_BITS: u32 = 32
+
+// `cpuid` with `eax = leaf` and `ecx = subleaf`.
+const CPUID_CONSTRAINTS: []u8 = "={ax},={bx},={cx},={dx},{ax},{cx}"
+const CPUID_TEXT: []u8 = "cpuid"
+// `xgetbv` with `ecx = index`; `edx:eax` is the answer.
+const XGETBV_CONSTRAINTS: []u8 = "={ax},={dx},{cx}"
+const XGETBV_TEXT: []u8 = "xgetbv"
+
+// The entry of an x86-64 static executable: the symbols are operands `$0` (`prepare`) and `$1`
+// (`_start`); `$$` is a literal `$`.  `r12` and `r13` keep the stack pointer and the finalizer
+// (`rdx`) across the call, as callee-saved registers.
+const TRAMPOLINE_X86_64: []u8 =
+    \\xorl %ebp, %ebp
+    \\movq %rsp, %r12
+    \\movq %rdx, %r13
+    \\movq %rsp, %rdi
+    \\andq $$-16, %rsp
+    \\call ${0:P}
+    \\movq %r13, %rdx
+    \\movq %r12, %rsp
+    \\jmp ${1:P}
+
+// The same for AArch64: `x19` and `x20` keep the stack pointer and the finalizer (`x0`).
+const TRAMPOLINE_AARCH64: []u8 =
+    \\mov x29, #0
+    \\mov x30, #0
+    \\mov x19, sp
+    \\mov x20, x0
+    \\mov x0, sp
+    \\mov x16, sp
+    \\and x16, x16, #-16
+    \\mov sp, x16
+    \\bl $0
+    \\mov x0, x20
+    \\mov sp, x19
+    \\b $1
+
+// The constraints of the two symbol operands: x86-64's `s`, AArch64's `S`.
+const SYMBOLS_X86_64: []u8 = "s,s"
+const SYMBOLS_AARCH64: []u8 = "S,S"
+
+/// Lowers the start-up module's operation `i`.
+pub fn startup_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    match i.op {
+        .RtCpuFeatures => cpu_features(l, ctx, x, i),
+        .RtStackLow => stack_low(l, ctx, x, i),
+        .StartSymbolAddress => symbol_address(l, ctx, x, i),
+        .StartTrampoline => trampoline(l, ctx, x, i),
+        .X86Cpuid => cpuid(l, ctx, x, i),
+        .X86Xgetbv => xgetbv(l, ctx, x, i),
+        _ => Err(ctx.bug("llvm lower: an operation that is not the start-up's")),
+    }
+}
+
+// `rt.cpu_features()`: the address of the process's word, which starts as 0.
+fn cpu_features(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let i64 = l.int(ctx, 64)?
+    let g = l.m.global(ctx, CPU_FEATURES, .Variable(i64))?
+    let zero = l.m.zero(ctx, i64)?
+    define_word(l, ctx, g, zero, false)?
+    result(l, ctx, x, i, Value.Global(g))
+}
+
+// `rt.stack_low()`: the address of the thread's limit, which starts as 0.  The word is a pointer,
+// as `thread.set_stack_low` and the stack check of bounded recursion name it.
+fn stack_low(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let ptr = l.m.ptr(ctx)?
+    let g = l.m.global(ctx, STACK_LOW, .Variable(ptr))?
+    let zero = l.m.zero(ctx, ptr)?
+    define_word(l, ctx, g, zero, true)?
+    result(l, ctx, x, i, Value.Global(g))
+}
+
+// Makes `g` a zero-initialized word every module that names it defines once.
+fn define_word(l: &mut Lower, ctx: &Ctx, g: GlobalId, zero: ConstId, per_thread: bool) Stop!void {
+    let info = l.m.global_mut(ctx, g)?
+    info.linkage = .LinkOnceOdr
+    info.hidden = true
+    info.thread_local = per_thread
+    info.align = 8
+    info.init = Some(zero)
+    Ok()
+}
+
+// `start.symbol_address(name)`: the address of the linker's `name`, an external hidden object.
+fn symbol_address(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let name = const_text(ctx, x, i, 0)?
+    if name != EHDR_START and name != DYNAMIC {
+        return Err(ctx.bug("llvm lower: a linker symbol the start-up cannot name"))
+    }
+    let byte = l.int(ctx, 8)?
+    let g = l.m.global(ctx, name, .Variable(byte))?
+    l.m.global_mut(ctx, g)?.hidden = true
+    let word = l.int(ctx, x.s.layouts.target.pointer_bytes() * 8)?
+    let at = l.convert(ctx, .PtrToInt, Value.Global(g), word)?
+    result(l, ctx, x, i, at)
+}
+
+// `start.trampoline(prepare)`: the function is `naked` and its body one inline assembly, which
+// never returns (the CIR's `unreachable` after it ends the block).
+fn trampoline(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let (text, constraints) = match x.s.target.arch {
+        .X86_64 => (TRAMPOLINE_X86_64, SYMBOLS_X86_64),
+        .Aarch64 => (TRAMPOLINE_AARCH64, SYMBOLS_AARCH64),
+        .Wasm32 => return Err(ctx.bug("llvm lower: a trampoline for a target that has none")),
+    }
+    let .Const(prepare) = *(i.args.get(0)
+        ?? return Err(ctx.bug("llvm lower: a trampoline without its preparation"))) else {
+        return Err(ctx.bug("llvm lower: a trampoline whose preparation is not a named function"))
+    }
+    let first = l.function(ctx, x.s, prepare)?
+    let ptr = l.m.ptr(ctx)?
+    let void = l.m.void(ctx)?
+    let start_ty = l.m.function(ctx, void, &[], false)?
+    let start = l.m.global(ctx, C_START, .Function(start_ty))?
+    let fn_ty = l.m.function(ctx, void, &[ptr, ptr], false)?
+    let asm = l.m.inline_asm(ctx, fn_ty, text, constraints)?
+    l.naked = true
+    _ = l.b.call(
+        ctx,
+        &mut l.m,
+        fn_ty,
+        Value.Const(asm),
+        &[Value.Global(first), Value.Global(start)],
+        None,
+    )?
+    Ok()
+}
+
+// `x86.cpuid(leaf, subleaf)`: the four words into the `[4]u32` destination, in order.
+fn cpuid(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let dst = i.dst ?? return Err(ctx.bug("llvm lower: a cpuid without a destination"))
+    let leaf = arg(l, ctx, x, i, 0)?
+    let subleaf = arg(l, ctx, x, i, 1)?
+    let i32 = l.int(ctx, 32)?
+    let words = [i32, i32, i32, i32]
+    let answer = l.m.structure(ctx, false, &words)?
+    let fn_ty = l.m.function(ctx, answer, &[i32, i32], false)?
+    let asm = l.m.inline_asm(ctx, fn_ty, CPUID_TEXT, CPUID_CONSTRAINTS)?
+    let got = l.b.call(ctx, &mut l.m, fn_ty, Value.Const(asm), &[leaf, subleaf], None)?
+    let (at, _) = address(l, ctx, x, dst)?
+    for k in 0..CPUID_WORDS {
+        let word = l.b.extract_value(ctx, &mut l.m, got, k as u32)?
+        let to = l.offset(ctx, at, k as u64 * CPUID_WORD_BYTES as u64)?
+        l.store_reg(ctx, to, word, CPUID_WORD_BYTES)?
+    }
+    Ok()
+}
+
+// `x86.xgetbv(index)`: `edx:eax` joined.
+fn xgetbv(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let index = arg(l, ctx, x, i, 0)?
+    let i32 = l.int(ctx, 32)?
+    let i64 = l.int(ctx, 64)?
+    let halves = l.m.structure(ctx, false, &[i32, i32])?
+    let fn_ty = l.m.function(ctx, halves, &[i32], false)?
+    let asm = l.m.inline_asm(ctx, fn_ty, XGETBV_TEXT, XGETBV_CONSTRAINTS)?
+    let got = l.b.call(ctx, &mut l.m, fn_ty, Value.Const(asm), &[index], None)?
+    let low = l.b.extract_value(ctx, &mut l.m, got, 0)?
+    let high = l.b.extract_value(ctx, &mut l.m, got, 1)?
+    let wide_low = l.b.cast(ctx, .ZExt, low, i64)?
+    let wide_high = l.b.cast(ctx, .ZExt, high, i64)?
+    let shift = l.const_int(ctx, i64, XGETBV_HALF_BITS as u128)?
+    let up = l.b.binary(ctx, &mut l.m, .Shl, wide_high, shift, Flags.NONE)?
+    let joined = l.b.binary(ctx, &mut l.m, .Or, up, wide_low, Flags.NONE)?
+    result(l, ctx, x, i, joined)
+}

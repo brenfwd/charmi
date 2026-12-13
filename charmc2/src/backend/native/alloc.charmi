@@ -116,12 +116,13 @@ const Operand = struct {
 }
 
 // The walk of pass 3 over one block: the machine, the code being written, the function, and the
-// instruction being allocated.  The job's `Ctx` is passed beside it.
+// instruction being allocated, and the job's `Ctx`.
 fn BlockWalk(comptime M: type) type {
     struct {
         m: &M,
         e: &mut Emit,
         f: &Function,
+        ctx: &Ctx,
         // The instruction's position in the block, its uses and its results.
         at: usize,
         uses: InstRange,
@@ -269,7 +270,15 @@ pub(package) const RegAlloc = struct {
         e: &mut Emit,
         f: &Function,
     ) Stop!bool {
-        var walk = BlockWalk(M) { m, e, f, at: 0, uses: InstRange.EMPTY, defs: InstRange.EMPTY }
+        var walk = BlockWalk(M) {
+            m,
+            e,
+            f,
+            ctx,
+            at: 0,
+            uses: InstRange.EMPTY,
+            defs: InstRange.EMPTY
+        }
         let blocks = f.block_ids()
         var ends_in_ret = false
         for index in 0..blocks.len {
@@ -277,7 +286,7 @@ pub(package) const RegAlloc = struct {
             walk.e.next = blocks.get(index + 1)
             walk.e.sink.bind(walk.e.block_label(block))
             let run = f.block(block)
-            self.block(M, ctx, &mut walk, run, index == 0)?
+            self.block(M, &mut walk, run, index == 0)?
             if run.get(run.len - 1) is Some(last) { ends_in_ret = f.inst(last) is .Ret(_) }
         }
         Ok(ends_in_ret)
@@ -287,12 +296,11 @@ pub(package) const RegAlloc = struct {
     fn block(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         run: Run(InstId),
         entry: bool,
     ) Stop!void {
-        self.scan(ctx, walk.f, run, entry)?
+        self.scan(walk.ctx, walk.f, run, entry)?
         self.holder = RegValues.empty()
         self.free = self.allocatable
         self.spill_used = 0
@@ -304,11 +312,11 @@ pub(package) const RegAlloc = struct {
                 mark_line(walk.e, position)?
                 continue
             }
-            let info = self.inst_info(ctx, at)?
+            let info = self.inst_info(walk.ctx, at)?
             walk.at = at
             walk.uses = info.uses
             walk.defs = info.defs
-            self.step(M, ctx, walk, &inst)?
+            self.step(M, walk, &inst)?
         }
         Ok()
     }
@@ -372,46 +380,39 @@ pub(package) const RegAlloc = struct {
     }
 
     // Pass 3 for one instruction.
-    fn step(
-        self: &mut RegAlloc,
-        comptime M: type,
-        ctx: &Ctx,
-        walk: &mut BlockWalk(M),
-        inst: &Inst,
-    ) Stop!void {
-        self.constrain(M, ctx, walk, inst)?
-        if inst is .Call(_) { self.empty_out(M, ctx, walk)? }
-        self.evacuate(M, ctx, walk)?
-        self.place_uses(M, ctx, walk)?
-        self.take_temps(M, ctx, walk)?
-        if not self.cons.early_defs { self.free_dying(ctx, walk.uses)? }
-        self.place_defs(M, ctx, walk)?
-        walk.m.encode(ctx, walk.f, walk.e, inst)?
-        self.after(ctx, walk.uses, walk.defs)
+    fn step(self: &mut RegAlloc, comptime M: type, walk: &mut BlockWalk(M), inst: &Inst) Stop!void {
+        self.constrain(M, walk, inst)?
+        if inst is .Call(_) { self.empty_out(M, walk)? }
+        self.evacuate(M, walk)?
+        self.place_uses(M, walk)?
+        self.take_temps(M, walk)?
+        if not self.cons.early_defs { self.free_dying(walk.ctx, walk.uses)? }
+        self.place_defs(M, walk)?
+        walk.m.encode(walk.ctx, walk.f, walk.e, inst)?
+        self.after(walk.ctx, walk.uses, walk.defs)
     }
 
     // The constraints of `inst`: the defaults, the conventions, then the machine's.
     fn constrain(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         inst: &Inst,
     ) Stop!void {
         self.cons.reset(walk.uses.len(), walk.defs.len())?
-        self.conventions(ctx, walk.f, inst)?
+        self.conventions(walk.ctx, walk.f, inst)?
         walk.m.constrain(walk.f, inst, &mut self.cons)
         self.fixed_uses = RegSet.empty()
         self.fixed_defs = RegSet.empty()
         for operand in 0..walk.uses.len() {
             if self.cons.use_at(operand) is .Fixed(reg) {
-                check_reg(ctx, reg)?
+                check_reg(walk.ctx, reg)?
                 self.fixed_uses = self.fixed_uses.with(reg)
             }
         }
         for operand in 0..walk.defs.len() {
             if self.cons.def_at(operand) is .Fixed(reg) {
-                check_reg(ctx, reg)?
+                check_reg(walk.ctx, reg)?
                 self.fixed_defs = self.fixed_defs.with(reg)
             }
         }
@@ -461,30 +462,25 @@ pub(package) const RegAlloc = struct {
 
     // Step 1: empties the registers the instruction fixes, clobbers or writes early of what
     // must not stay there.
-    fn evacuate(
-        self: &mut RegAlloc,
-        comptime M: type,
-        ctx: &Ctx,
-        walk: &mut BlockWalk(M),
-    ) Stop!void {
-        self.note_wanted(ctx, walk.uses)?
+    fn evacuate(self: &mut RegAlloc, comptime M: type, walk: &mut BlockWalk(M)) Stop!void {
+        self.note_wanted(walk.ctx, walk.uses)?
         var regs = self.busy.minus(self.free)
         while regs.lowest() is Some(reg) {
             regs = regs.without(reg)
             let held = self.holder.get(reg) ?? continue
-            let (used, dies) = self.use_of(ctx, held, walk.uses)?
+            let (used, dies) = self.use_of(walk.ctx, held, walk.uses)?
             let wanted = self.wanted.get(reg)
             let read_conflict = self.cons.early.has(reg) or
                 (wanted != None and wanted != Some(held))
             let keep_conflict = self.cons.clobbers.has(reg) or self.fixed_defs.has(reg)
             if used and not read_conflict {
                 if keep_conflict and not dies {
-                    self.spill_value(M, ctx, walk, held, reg)?
+                    self.spill_value(M, walk, held, reg)?
                     self.drop_after = self.drop_after.with(reg)
                 }
                 continue
             }
-            self.relocate(M, ctx, walk, held, reg, used)?
+            self.relocate(M, walk, held, reg, used)?
         }
         self.clear_wanted()
         Ok()
@@ -513,7 +509,6 @@ pub(package) const RegAlloc = struct {
     fn relocate(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         held: VReg,
         reg: PReg,
@@ -522,20 +517,20 @@ pub(package) const RegAlloc = struct {
         let class = walk.f.class_of(held)
         let bank = Bank.from(class)
         let avoid = self.busy.join(self.locked())
-        let prefer_keep = self.crosses_call(ctx, held, walk.at)?
+        let prefer_keep = self.crosses_call(walk.ctx, held, walk.at)?
         var target = self.pick_free(bank, avoid, prefer_keep)
         if target is None and used {
-            target = Some(self.take(M, ctx, walk, bank, avoid, prefer_keep)?)
+            target = Some(self.take(M, walk, bank, avoid, prefer_keep)?)
         }
         match target {
             Some(to) => {
-                self.copy(M, ctx, walk, class, to, reg)?
+                self.copy(M, walk, class, to, reg)?
                 self.release(reg)
-                self.assign(ctx, held, to)?
+                self.assign(walk.ctx, held, to)?
             },
             None => {
-                self.spill_value(M, ctx, walk, held, reg)?
-                self.set_home(ctx, held, None)?
+                self.spill_value(M, walk, held, reg)?
+                self.set_home(walk.ctx, held, None)?
                 self.release(reg)
             },
         }
@@ -543,30 +538,27 @@ pub(package) const RegAlloc = struct {
     }
 
     // Step 2: every use where its constraint wants it.
-    fn place_uses(
-        self: &mut RegAlloc,
-        comptime M: type,
-        ctx: &Ctx,
-        walk: &mut BlockWalk(M),
-    ) Stop!void {
+    fn place_uses(self: &mut RegAlloc, comptime M: type, walk: &mut BlockWalk(M)) Stop!void {
         let uses = walk.uses
         walk.e.uses.clear()
         walk.e.uses.push_n(uses.len(), .Reg(PReg.MIN))?
         for index in uses.first..uses.end {
-            let value = self.use_op(ctx, index)?.value
-            if self.value(ctx, value)?.home is Some(reg) { self.pinned = self.pinned.with(reg) }
+            let value = self.use_op(walk.ctx, index)?.value
+            if self.value(walk.ctx, value)?.home is Some(reg) {
+                self.pinned = self.pinned.with(reg)
+            }
         }
         for index in uses.first..uses.end {
             if self.cons.use_at(index - uses.first) is .Fixed(reg) {
-                self.place_fixed(M, ctx, walk, index, reg)?
+                self.place_fixed(M, walk, index, reg)?
             }
         }
         for index in uses.first..uses.end {
             let operand = index - uses.first
             let want = self.cons.use_at(operand)
             if want is .Fixed(_) { continue }
-            let loc = self.place_free(M, ctx, walk, index, want)?
-            *entry_mut(ctx, &mut walk.e.uses, operand)? = loc
+            let loc = self.place_free(M, walk, index, want)?
+            *entry_mut(walk.ctx, &mut walk.e.uses, operand)? = loc
             if loc is .Reg(reg) { self.operands = self.operands.with(reg) }
         }
         Ok()
@@ -577,27 +569,26 @@ pub(package) const RegAlloc = struct {
     fn place_fixed(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         index: usize,
         reg: PReg,
     ) Stop!void {
-        let use_op = self.use_op(ctx, index)?
+        let use_op = self.use_op(walk.ctx, index)?
         let class = walk.f.class_of(use_op.value)
-        *entry_mut(ctx, &mut walk.e.uses, index - walk.uses.first)? = .Reg(reg)
+        *entry_mut(walk.ctx, &mut walk.e.uses, index - walk.uses.first)? = .Reg(reg)
         self.pinned = self.pinned.with(reg)
         self.operands = self.operands.with(reg)
-        let had = self.value(ctx, use_op.value)?.home
+        let had = self.value(walk.ctx, use_op.value)?.home
         if had == Some(reg) { return Ok() }
         match had {
-            Some(from) => self.copy(M, ctx, walk, class, reg, from)?,
-            None => self.reload(M, ctx, walk, class, reg, use_op.value)?,
+            Some(from) => self.copy(M, walk, class, reg, from)?,
+            None => self.reload(M, walk, class, reg, use_op.value)?,
         }
         self.written = self.written.with(reg)
         let lives = use_op.next != NONE
         let stays = self.cons.clobbers.join(self.fixed_defs).join(self.cons.early)
         if had is None and lives and self.allocatable.has(reg) and not stays.has(reg) {
-            self.assign(ctx, use_op.value, reg)?
+            self.assign(walk.ctx, use_op.value, reg)?
         } else {
             self.copies = self.copies.with(reg)
             self.free = self.free.without(reg)
@@ -609,36 +600,30 @@ pub(package) const RegAlloc = struct {
     fn place_free(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         index: usize,
         want: Use,
     ) Stop!Loc {
-        let value = self.use_op(ctx, index)?.value
-        if self.value(ctx, value)?.home is Some(reg) { return Ok(.Reg(reg)) }
-        if want is .RegOrStack { return Ok(.Stack(self.spill_slot(ctx, value)?)) }
+        let value = self.use_op(walk.ctx, index)?.value
+        if self.value(walk.ctx, value)?.home is Some(reg) { return Ok(.Reg(reg)) }
+        if want is .RegOrStack { return Ok(.Stack(self.spill_slot(walk.ctx, value)?)) }
         let class = walk.f.class_of(value)
         let avoid = self.busy.join(self.locked())
-        let prefer_keep = self.crosses_call(ctx, value, walk.at)?
-        let reg = self.take(M, ctx, walk, Bank.from(class), avoid, prefer_keep)?
-        self.reload(M, ctx, walk, class, reg, value)?
-        self.assign(ctx, value, reg)?
+        let prefer_keep = self.crosses_call(walk.ctx, value, walk.at)?
+        let reg = self.take(M, walk, Bank.from(class), avoid, prefer_keep)?
+        self.reload(M, walk, class, reg, value)?
+        self.assign(walk.ctx, value, reg)?
         self.pinned = self.pinned.with(reg)
         Ok(.Reg(reg))
     }
 
     // The extra registers the encoder asked for.
-    fn take_temps(
-        self: &mut RegAlloc,
-        comptime M: type,
-        ctx: &Ctx,
-        walk: &mut BlockWalk(M),
-    ) Stop!void {
+    fn take_temps(self: &mut RegAlloc, comptime M: type, walk: &mut BlockWalk(M)) Stop!void {
         for bank in [Bank.Int, Bank.Float] {
             walk.e.temps_of(bank).clear()
             for _ in 0..self.cons.temps[bank as usize] {
                 let avoid = self.busy.join(self.locked()).join(self.operands)
-                let reg = self.take(M, ctx, walk, bank, avoid, false)?
+                let reg = self.take(M, walk, bank, avoid, false)?
                 self.temps = self.temps.with(reg)
                 self.free = self.free.without(reg)
                 self.written = self.written.with(reg)
@@ -663,12 +648,7 @@ pub(package) const RegAlloc = struct {
     }
 
     // Step 3: a register for every result.
-    fn place_defs(
-        self: &mut RegAlloc,
-        comptime M: type,
-        ctx: &Ctx,
-        walk: &mut BlockWalk(M),
-    ) Stop!void {
+    fn place_defs(self: &mut RegAlloc, comptime M: type, walk: &mut BlockWalk(M)) Stop!void {
         let defs = walk.defs
         walk.e.defs.clear()
         walk.e.defs.push_n(defs.len(), PReg.MIN)?
@@ -676,25 +656,25 @@ pub(package) const RegAlloc = struct {
             if self.cons.def_at(index - defs.first) is .Fixed(reg) {
                 self.reserved = self.reserved.without(reg)
                 self.copies = self.copies.without(reg)
-                self.claim(M, ctx, walk, index, reg)?
+                self.claim(M, walk, index, reg)?
             }
         }
         for index in defs.first..defs.end {
             if self.cons.def_at(index - defs.first) is .Tied(operand) {
-                self.place_tied(M, ctx, walk, index, operand as usize)?
+                self.place_tied(M, walk, index, operand as usize)?
             }
         }
         for index in defs.first..defs.end {
             if self.cons.def_at(index - defs.first) is .Out(offset) {
-                self.leave_in_out(ctx, index, offset)?
+                self.leave_in_out(walk.ctx, index, offset)?
             }
         }
         for index in defs.first..defs.end {
-            if self.cons.def_at(index - defs.first) is .Reg { self.place_def(M, ctx, walk, index)? }
+            if self.cons.def_at(index - defs.first) is .Reg { self.place_def(M, walk, index)? }
         }
         for index in defs.first..defs.end {
-            let def_op = self.def_op(ctx, index)?
-            self.value_mut(ctx, def_op.value)?.next_use = def_op.next
+            let def_op = self.def_op(walk.ctx, index)?
+            self.value_mut(walk.ctx, def_op.value)?.next_use = def_op.next
         }
         Ok()
     }
@@ -712,28 +692,23 @@ pub(package) const RegAlloc = struct {
     // Before a call, which writes `out`: a value read from there that is also in a register
     // loses its copy in `out` (an eviction stores it to a slot of its own), and one that is only
     // there is copied to a spill slot through a register it borrows.
-    fn empty_out(
-        self: &mut RegAlloc,
-        comptime M: type,
-        ctx: &Ctx,
-        walk: &mut BlockWalk(M),
-    ) Stop!void {
+    fn empty_out(self: &mut RegAlloc, comptime M: type, walk: &mut BlockWalk(M)) Stop!void {
         for index in 0..self.in_out.len() {
-            let value = entry(VReg, ctx, &self.in_out, index)?
-            let state = self.value_mut(ctx, value)?
+            let value = entry(VReg, walk.ctx, &self.in_out, index)?
+            let state = self.value_mut(walk.ctx, value)?
             if state.home is Some(_) { state.spill = None }
         }
         while self.in_out.pop() is Some(value) {
-            let state = self.value(ctx, value)?
+            let state = self.value(walk.ctx, value)?
             let Some(offset) = state.spill else { continue }
-            self.value_mut(ctx, value)?.spill = None
+            self.value_mut(walk.ctx, value)?.spill = None
             if state.next_use == NONE { continue }
             let class = walk.f.class_of(value)
-            let reg = self.take(M, ctx, walk, Bank.from(class), self.locked(), false)?
+            let reg = self.take(M, walk, Bank.from(class), self.locked(), false)?
             self.traffic.reloads += 1
-            walk.m.reload(&mut walk.e.sink, class, reg, offset)?
+            walk.m.reload(walk.ctx, &mut walk.e.sink, class, reg, offset)?
             self.written = self.written.with(reg)
-            self.spill_value(M, ctx, walk, value, reg)?
+            self.spill_value(M, walk, value, reg)?
         }
         Ok()
     }
@@ -742,17 +717,16 @@ pub(package) const RegAlloc = struct {
     fn place_def(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         index: usize,
     ) Stop!void {
-        let result = self.def_op(ctx, index)?.value
+        let result = self.def_op(walk.ctx, index)?.value
         var avoid = self.busy.join(self.locked())
         if self.cons.early_defs { avoid = avoid.join(self.operands) }
         let bank = Bank.from(walk.f.class_of(result))
-        let prefer_keep = self.crosses_call(ctx, result, walk.at)?
-        let reg = self.take(M, ctx, walk, bank, avoid, prefer_keep)?
-        self.claim(M, ctx, walk, index, reg)
+        let prefer_keep = self.crosses_call(walk.ctx, result, walk.at)?
+        let reg = self.take(M, walk, bank, avoid, prefer_keep)?
+        self.claim(M, walk, index, reg)
     }
 
     // The result at `index` in the register of use `operand`, which is copied to a fresh
@@ -760,38 +734,36 @@ pub(package) const RegAlloc = struct {
     fn place_tied(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         index: usize,
         operand: usize,
     ) Stop!void {
-        let result = self.def_op(ctx, index)?.value
+        let result = self.def_op(walk.ctx, index)?.value
         let source = walk.e.use_reg(operand)
-        let dies = self.use_op(ctx, walk.uses.first + operand)?.next == NONE
+        let dies = self.use_op(walk.ctx, walk.uses.first + operand)?.next == NONE
         if dies and self.free.has(source) and not self.copies.has(source) {
-            return self.claim(M, ctx, walk, index, source)
+            return self.claim(M, walk, index, source)
         }
         let class = walk.f.class_of(result)
         let avoid = self.busy.join(self.locked()).join(self.operands)
-        let prefer_keep = self.crosses_call(ctx, result, walk.at)?
-        let reg = self.take(M, ctx, walk, Bank.from(class), avoid, prefer_keep)?
-        self.copy(M, ctx, walk, class, reg, source)?
-        *entry_mut(ctx, &mut walk.e.uses, operand)? = .Reg(reg)
-        self.claim(M, ctx, walk, index, reg)
+        let prefer_keep = self.crosses_call(walk.ctx, result, walk.at)?
+        let reg = self.take(M, walk, Bank.from(class), avoid, prefer_keep)?
+        self.copy(M, walk, class, reg, source)?
+        *entry_mut(walk.ctx, &mut walk.e.uses, operand)? = .Reg(reg)
+        self.claim(M, walk, index, reg)
     }
 
     // The result at `index` is in `reg`.
     fn claim(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         index: usize,
         reg: PReg,
     ) Stop!void {
-        self.assign(ctx, self.def_op(ctx, index)?.value, reg)?
+        self.assign(walk.ctx, self.def_op(walk.ctx, index)?.value, reg)?
         self.pinned = self.pinned.with(reg)
-        *entry_mut(ctx, &mut walk.e.defs, index - walk.defs.first)? = reg
+        *entry_mut(walk.ctx, &mut walk.e.defs, index - walk.defs.first)? = reg
         Ok()
     }
 
@@ -830,7 +802,6 @@ pub(package) const RegAlloc = struct {
     fn take(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         bank: Bank,
         avoid: RegSet,
@@ -842,7 +813,7 @@ pub(package) const RegAlloc = struct {
         for reg in self.file.order(bank) {
             if avoid.has(reg) or self.locked().has(reg) { continue }
             let held = self.holder.get(reg) ?? continue
-            let next = self.value(ctx, held)?.next_use
+            let next = self.value(walk.ctx, held)?.next_use
             if victim is None or next > furthest {
                 victim = Some(reg)
                 furthest = next
@@ -850,12 +821,12 @@ pub(package) const RegAlloc = struct {
         }
         let reg = victim
             ?? return Err(
-                ctx.bug("native: an instruction needs more registers than the machine has"),
+                walk.ctx.bug("native: an instruction needs more registers than the machine has"),
             )
         let held = self.holder.get(reg)
-            ?? return Err(ctx.bug("native: an evicted register holds nothing"))
-        self.spill_value(M, ctx, walk, held, reg)?
-        self.set_home(ctx, held, None)?
+            ?? return Err(walk.ctx.bug("native: an evicted register holds nothing"))
+        self.spill_value(M, walk, held, reg)?
+        self.set_home(walk.ctx, held, None)?
         self.release(reg)
         Ok(reg)
     }
@@ -876,46 +847,43 @@ pub(package) const RegAlloc = struct {
     fn spill_value(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         value: VReg,
         reg: PReg,
     ) Stop!void {
-        if self.value(ctx, value)?.spill is Some(_) { return Ok() }
+        if self.value(walk.ctx, value)?.spill is Some(_) { return Ok() }
         let offset = (self.spill_base + self.spill_used).truncate(i32)
         self.spill_used += SPILL_BYTES
         if self.spill_used > self.spill_top { self.spill_top = self.spill_used }
-        self.value_mut(ctx, value)?.spill = Some(offset)
+        self.value_mut(walk.ctx, value)?.spill = Some(offset)
         self.traffic.spills += 1
-        walk.m.spill(&mut walk.e.sink, walk.f.class_of(value), offset, reg)
+        walk.m.spill(walk.ctx, &mut walk.e.sink, walk.f.class_of(value), offset, reg)
     }
 
     // `dst = src`, counted.
     fn copy(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         class: Class,
         dst: PReg,
         src: PReg,
     ) Stop!void {
         self.traffic.moves += 1
-        walk.m.move(&mut walk.e.sink, class, dst, src)
+        walk.m.move(walk.ctx, &mut walk.e.sink, class, dst, src)
     }
 
     // A load of `value` into `dst` from its spill slot, counted.
     fn reload(
         self: &mut RegAlloc,
         comptime M: type,
-        ctx: &Ctx,
         walk: &mut BlockWalk(M),
         class: Class,
         dst: PReg,
         value: VReg,
     ) Stop!void {
         self.traffic.reloads += 1
-        walk.m.reload(&mut walk.e.sink, class, dst, self.spill_slot(ctx, value)?)
+        walk.m.reload(walk.ctx, &mut walk.e.sink, class, dst, self.spill_slot(walk.ctx, value)?)
     }
 
     fn spill_slot(self: &RegAlloc, ctx: &Ctx, value: VReg) Stop!i32 {
