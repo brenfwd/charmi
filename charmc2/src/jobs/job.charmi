@@ -195,7 +195,7 @@ pub const Job = linear struct {
     /// and gone before the call returns, so what it borrows is borrowed for the call only: it may
     /// capture `&mut` locals of the caller.
     pub fn grow_stack(
-        self: &Self,
+        @noescape self: &Self,
         comptime T: type,
         comptime F: fn(&Job) Stop!T,
         @noescape f: F,
@@ -209,39 +209,34 @@ pub const Job = linear struct {
     /// reuses freed segments of each (it keeps up to 64 per size, for 8 sizes).  Ends with
     /// `OutOfMemory`, `f` unrun, when no segment can be had.
     pub fn grow_stack_sized(
-        self: &Self,
+        @noescape self: &Self,
         comptime bytes: usize,
         comptime T: type,
         comptime F: fn(&Job) Stop!T,
         @noescape f: F,
     ) Stop!T {
-        let Some(fibers) = self.pool().fibers(self.thread) else {
-            // SAFETY: `f` never runs; it holds only what the job lends it.
-            unsafe { mem.leak(F, f) }
+        // The scheduler and the fiber get copies of the bytes of `self` and `f`, not the values,
+        // so that the borrow checker does not hand their loans on (a scheduler keeps the fibers it
+        // runs, a fiber what it captures): `memcpy` promises to keep nothing.  The promises of
+        // `@noescape` hold all the same: the fiber is joined before this call returns, so `f` and
+        // its loans are gone by then, and the job outlives the call.
+        // SAFETY: once `f` is forgotten, its bytes in `code` are the one `F`, which the fiber reads
+        // back once.
+        let code = unsafe { image_of(F, &f) }
+        unsafe { mem.leak(F, f) }
+        let me = unsafe { image_of(&Job, &self) }
+        let job = unsafe { from_image(&Job, &me) }
+        let Some(fibers) = job.pool().fibers(job.thread) else {
+            // SAFETY: `f` never runs; it held only what the job lends it.
+            unsafe { mem.leak(F, from_image(F, &code)) }
             return Err(.OutOfMemory)
         }
-        comptime if F.align > WORD { @compile_error("grow_stack: a closure aligned past 8 bytes") }
-        // The fiber gets a copy of `f`'s bytes, not `f`, so that the borrow checker does not
-        // hand `f`'s loans to it (a fiber keeps what it captures): `memcpy` promises to keep
-        // nothing of `f`.  The promise of `@noescape f` holds all the same: the fiber is joined
-        // before this call returns, so `f` and its loans are gone by then.
-        var image: [(F.size + WORD - 1) / WORD]u64 = [0] ** ((F.size + WORD - 1) / WORD)
-        // SAFETY: `image` is big and aligned enough for an `F`; once `f` is forgotten, its bytes
-        // in `image` are the one `F`, which the fiber reads back once.
-        unsafe {
-            _ = memcpy(
-                @bit_cast(*mut u8, &mut image as *mut @type_of(image)),
-                bytes_of(F, &f),
-                F.size,
-            )
-            mem.leak(F, f)
-        }
-        let job = self
         match fibers.spawn(
             comptime size_class(bytes),
-            fn |job, image| () Stop!T {
-                // SAFETY: the bytes of the one `F` (see above), read once.
-                var call = unsafe { @bit_cast(*F, &image as *@type_of(image)).read() }
+            fn |me, code| () Stop!T {
+                // SAFETY: see above.
+                let job = unsafe { from_image(&Job, &me) }
+                var call = unsafe { from_image(F, &code) }
                 call(job)
             },
         ) {
@@ -279,11 +274,30 @@ extern "c" {
     fn memcpy(dst: *mut u8, @noescape src: *u8, n: usize) *mut u8
 }
 
-// The alignment `Job.grow_stack_sized` keeps a closure's bytes at.
+// The alignment `Job.grow_stack_sized` keeps a value's bytes at.
 const WORD: usize = 8
 
-// The first byte of `*value`.
-unsafe fn bytes_of(comptime T: type, value: &T) *u8 { @bit_cast(*u8, value as *T) }
+// The words that hold a `T`.
+fn words(comptime T: type) usize {
+    comptime if T.align > WORD { @compile_error("jobs: a value aligned past 8 bytes") }
+    (T.size + WORD - 1) / WORD
+}
+
+// A copy of the bytes of `*value`, which carries none of its loans; the value is still there.
+unsafe fn image_of(comptime T: type, @noescape value: &T) [words(T)]u64 {
+    var image: [words(T)]u64 = [0] ** words(T)
+    _ = memcpy(
+        @bit_cast(*mut u8, &mut image as *mut [words(T)]u64),
+        @bit_cast(*u8, value as *T),
+        T.size,
+    )
+    image
+}
+
+// The `T` whose bytes `image` holds, moved out of them: one `T` is read back once.
+unsafe fn from_image(comptime T: type, image: &[words(T)]u64) T {
+    @bit_cast(*T, image as *[words(T)]u64).read()
+}
 
 // The segment size `Job.grow_stack_sized` gives for `bytes`: the least power of two that holds
 // it, and never less than a `SEGMENT`.
@@ -588,14 +602,18 @@ test "a call whose frame is bigger than a segment runs on a sized one" (alloc: A
 // Adds 41 to a local through a closure run on a grown stack, then uses the local again.
 fn borrowed_on_segment(job: &Job) Stop!u64 {
     var count: u64 = 1
-    let counter = &mut count
-    let seen = job.grow_stack(u64, fn |counter| (job) Stop!u64 {
+    let seen = add_on_segment(job, &mut count)?
+    count += seen
+    Ok(count)
+}
+
+// Adds 41 to `*counter` on a grown stack; keeps neither the job nor the counter.
+fn add_on_segment(@noescape job: &Job, @noescape counter: &mut u64) Stop!u64 {
+    job.grow_stack(u64, fn |counter| (job) Stop!u64 {
         _ = job
         *counter += 41
         Ok(*counter)
-    })?
-    count += seen
-    Ok(count)
+    })
 }
 
 test "a closure that borrows a caller's local mutably runs on a grown stack" (alloc: Allocator) {
