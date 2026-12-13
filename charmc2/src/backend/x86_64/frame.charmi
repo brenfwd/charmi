@@ -31,6 +31,9 @@ import backend.x86_64.out.xmm
 import backend.x86_64.registers.Gpr
 import backend.x86_64.registers.SysV
 import base.stop.Stop
+import std.mem
+import std.testing.expect
+import targets.features.Feature
 import targets.features.Features
 
 /// The size of a page the prologue probes by.
@@ -165,4 +168,55 @@ pub fn reload(sink: &mut Sink, features: Features, class: Class, dst: PReg, offs
         .F64 => out.op2(.Movsd, .B64, .Xmm(xmm(dst)), .Mem(slot)),
         .I8 | .I16 | .I32 | .I64 => out.op2(.Mov, .B64, .Gpr(gpr(dst)), .Mem(slot)),
     }
+}
+
+// The bytes of the prologue of a body of `body_bytes` for `features`, and the frame size.
+fn prologue_of(alloc: Allocator, features: Features, body_bytes: u32) Stop!(List(u8), u32) {
+    var sink = Sink.init(alloc)
+    let frame = Frame {
+        body_bytes,
+        align: 16,
+        saved: RegSet.empty().with(preg_of_gpr(.Rbx)),
+        calls: true,
+        conv: .Charmi,
+    }
+    defer sink.deinit()
+    let size = prologue(&mut sink, features, &frame)?
+    Ok((List(u8).from_slice(alloc, sink.code.as_slice())?, size))
+}
+
+// The number of page probes (`or qword [rsp], 0`) in `code`.
+fn probes(code: []u8) usize {
+    var count: usize = 0
+    var at: usize = 0
+    while code.slice(at, code.len) is Some(rest) and rest.len > 0 {
+        if mem.starts_with(u8, rest, &PROBE) { count += 1 }
+        at += 1
+    }
+    count
+}
+
+const PROBE: [5]u8 = [0x48, 0x83, 0x0c, 0x24, 0x00]
+const ENDBR64: [4]u8 = [0xf3, 0x0f, 0x1e, 0xfa]
+
+test "a function entry is marked for indirect branches only with ibt" (alloc: Allocator) {
+    let (marked, _) = prologue_of(alloc, Features.init(&[Feature.Ibt]), 64)?
+    defer marked.deinit()
+    let (plain, _) = prologue_of(alloc, Features.empty(), 64)?
+    defer plain.deinit()
+    expect mem.starts_with(u8, marked.as_slice(), &ENDBR64)
+    expect not mem.starts_with(u8, plain.as_slice(), &ENDBR64)
+    expect marked.len() == plain.len() + 4
+}
+
+test "a large frame is probed page by page, in a loop past the unrolled count" (alloc: Allocator) {
+    let (small, small_size) = prologue_of(alloc, Features.empty(), 3 * PAGE + 64)?
+    defer small.deinit()
+    let (large, large_size) = prologue_of(alloc, Features.empty(), 40 * PAGE)?
+    defer large.deinit()
+    let (none, _) = prologue_of(alloc, Features.empty(), PAGE - 64)?
+    defer none.deinit()
+    expect probes(small.as_slice()) == 3 and probes(large.as_slice()) == 1
+    expect probes(none.as_slice()) == 0
+    expect small_size == 16 + 8 + 8 + 3 * PAGE + 64 and large_size == 16 + 8 + 8 + 40 * PAGE
 }
