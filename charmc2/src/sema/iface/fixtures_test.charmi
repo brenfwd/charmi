@@ -1,0 +1,201 @@
+// sema.iface.fixtures_test: satisfaction, the slots of a view and the words of T0301.
+//
+// Each `fixtures/*.src` is a `sema.resolve.kit_test` fixture; its questions name types by the
+// constants that declare them:
+//
+//     satisfies TYPE IFACE   `yes`, then what fills each member in view order, or `no MEMBER WHY`
+//     gaps TYPE IFACE        the T0301 text: the header, then one line per note, then the help
+//     slots IFACE            the members of a view of IFACE in view order: number, kind, name,
+//                            receiver, the interface that declares it
+//
+// `signature` and `type_of_decl` are `sema.decl`'s, `lookup` and `member` `sema.resolve`'s,
+// `const_value` is `sema.tyexpr`'s stand-in; `satisfies` is this directory's.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import sema.decl.sig.signature
+import sema.decl.typedecl.type_of_decl
+import sema.iface.explain.Rich
+import sema.iface.explain.explain
+import sema.iface.provide.provide as provide_iface
+import sema.iface.satisfy.Gap
+import sema.iface.satisfy.gaps_of
+import sema.iface.slots.Slot
+import sema.iface.slots.slots_of
+import sema.queries.host.Host
+import sema.queries.lookup.Lookup
+import sema.queries.member.Member
+import sema.queries.satisfies.Pair
+import sema.queries.satisfies.Satisfies
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.resolve.kit_test.Words
+import sema.resolve.kit_test.expect_fixtures
+import sema.resolve.lookup.lookup
+import sema.resolve.member.member
+import sema.tyexpr.declared.declared_type
+import sema.tyexpr.stand_in_test.provide_const_value
+import std.str.fmt
+import types.key.ERROR
+import types.key.TypeId
+import types.text.Printer
+
+const FIXTURES = @embed_dir("fixtures")
+
+// Registers the queries the fixtures read.
+fn provide(engine: &mut Engine(Host)) Stop!void {
+    engine.provide(Lookup, lookup)?
+    engine.provide(Member, member)?
+    provide_iface(engine)?
+    engine.provide(Signature, signature)?
+    engine.provide(TypeOfDecl, type_of_decl)?
+    provide_const_value(engine)
+}
+
+// Answers one question of a fixture.
+fn answer(
+    db: &Db(Host),
+    verb: []u8,
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void {
+    _ = buf
+    if verb == "satisfies" {
+        ask_satisfies(db, words, out)
+    } else if verb == "gaps" {
+        ask_gaps(db, words, out)
+    } else if verb == "slots" {
+        ask_slots(db, words, out)
+    } else {
+        Err(.Bug)
+    }
+}
+
+// The type the constant `decl` stands for.
+fn type_named(db: &Db(Host), words: &mut Words) Stop!TypeId {
+    let decl = words.decl(db)?
+    Ok(declared_type(db, decl)? ?? ERROR)
+}
+
+fn write_decl(db: &Db(Host), @noescape out: &mut List(u8), decl: DeclId) Stop!void {
+    let host = db.host()
+    host.decls.write_path(decl, host.symbols, out)
+}
+
+// `satisfies TYPE IFACE`.
+fn ask_satisfies(db: &Db(Host), words: &mut Words, @noescape out: &mut List(u8)) Stop!void {
+    let ty = type_named(db, words)?
+    let iface = type_named(db, words)?
+    let answer = db.get(Satisfies, Pair { ty, iface })?
+    match *answer {
+        .Yes(fillers) => {
+            out.extend_from_slice("yes")?
+            for filler in fillers {
+                out.push(b' ')?
+                match filler {
+                    .Fn(item) => {
+                        out.extend_from_slice("fn ")?
+                        if item is .Decl(decl) { write_decl(db, out, decl)? }
+                    },
+                    .Default(decl) => {
+                        out.extend_from_slice("default ")?
+                        write_decl(db, out, decl)?
+                    },
+                    .Const(value) => {
+                        out.extend_from_slice("const ")?
+                        let host = db.host()
+                        Printer.init(db.ctx(), host.pool, host.decls).write_value(out, value)?
+                    },
+                }
+            }
+            Ok()
+        },
+        .No(name, why) => {
+            out.extend_from_slice("no ")?
+            match name {
+                Some(sym) => out.extend_from_slice(db.host().symbols.text(sym))?,
+                None => out.extend_from_slice("-")?,
+            }
+            out.push(b' ')?
+            out.extend_from_slice(
+                match why {
+                    .Missing => "missing",
+                    .Mismatch => "mismatch",
+                    .NotVisible => "not-visible",
+                    .Unknown => "unknown",
+                },
+            )
+        },
+    }
+}
+
+// Writes `rich` with the printer of `types.text`.
+fn write_rich(db: &Db(Host), rich: Rich, @noescape out: &mut List(u8)) Stop!void {
+    let host = db.host()
+    let printer = Printer.init(db.ctx(), host.pool, host.decls)
+    for piece in rich {
+        match piece {
+            .Text(words) => out.extend_from_slice(words)?,
+            .Type(ty) => printer.write_type(out, ty)?,
+        }
+    }
+    Ok()
+}
+
+// `gaps TYPE IFACE`.
+fn ask_gaps(db: &Db(Host), words: &mut Words, @noescape out: &mut List(u8)) Stop!void {
+    let ty = type_named(db, words)?
+    let iface = type_named(db, words)?
+    var gaps = List(Gap).init(db.ctx().alloc())
+    defer gaps.deinit()
+    gaps_of(db, ty, iface, &mut gaps)?
+    if gaps.len == 0 {
+        out.extend_from_slice("no gaps")?
+        return Ok()
+    }
+    let said = explain(db, db.ctx().alloc(), ty, iface, gaps.as_slice())?
+    write_rich(db, said.header, out)?
+    for note in said.notes {
+        out.extend_from_slice("\n  note: ")?
+        write_rich(db, note, out)?
+    }
+    out.extend_from_slice("\n  help: ")?
+    write_rich(db, said.help, out)
+}
+
+// `slots IFACE`.
+fn ask_slots(db: &Db(Host), words: &mut Words, @noescape out: &mut List(u8)) Stop!void {
+    let iface = type_named(db, words)?
+    var slots = List(Slot).init(db.ctx().alloc())
+    defer slots.deinit()
+    slots_of(db, iface, &mut slots)?
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    for (at, slot) in slots.as_slice().enumerate() {
+        if at > 0 { out.extend_from_slice("; ")? }
+        out.extend_from_slice(message_of(alloc, fmt("{} ", at).to_string(alloc)))?
+        out.extend_from_slice(if slot.kind == .Method { "method " } else { "const " })?
+        out.extend_from_slice(host.symbols.text(slot.name))?
+        out.extend_from_slice(
+            match slot.receiver {
+                .Shared => " &Self",
+                .Exclusive => " &mut Self",
+                .Value => " Self",
+                .Absent => "",
+            },
+        )?
+        out.extend_from_slice(if slot.has_default { " default" } else { "" })?
+        out.extend_from_slice(" from ")?
+        Printer.init(db.ctx(), host.pool, host.decls).write_type(out, slot.owner)?
+    }
+    Ok()
+}
+
+test "every interface fixture renders as its expectation" (env: &Env) {
+    expect_fixtures(env, FIXTURES, 2, provide, answer)?
+}

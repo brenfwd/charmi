@@ -1,0 +1,326 @@
+// sema.iface.satisfy: the `satisfies` query and the gaps a failure is explained by.
+//
+// Exports, each imported by name (`import sema.iface.satisfy.satisfies`): `satisfies`,
+// `gaps_of`, `Gap`, `Detail`.
+//
+// SPEC 3.5, "Satisfaction".  `T` satisfies `I` when, for every member of `I` (embedded ones
+// included, in view order), `T` declares an associated function or constant of that name whose
+// signature is equal after replacing `Self` by `T`, receiver kind included, except that a `&Self`
+// method also satisfies a `&mut Self` member; a member with a default may be absent, and a
+// type's own method wins over the default.  Parameter names, `@noescape` promises and the
+// `comptime`-ness of nothing are compared: the names are not part of a `fn` type, and a promise
+// is not a property of the type but of every body that implements the member, which
+// `analysis/borrow` checks (B0103).  The precedent for answering by one lookup per member is
+// rustc's trait selection (`impl` candidates matched member by member against the trait's
+// items) with Go's rule that satisfaction is structural; `compare_impl_method` is what `fits`
+// plays here.
+//
+// Two answers are made from one walk.  The query stops at the first member that is not filled
+// (`Conformance.No(member, why)`, what the memo and the dependency graph need); `gaps_of` walks
+// the whole interface and returns every gap with its details, which the T0301 diagnostic lists
+// one note per member.  A type parameter bounded by `B` satisfies `I` when `I` is in the view of
+// `B`; it has no fillers, since a template is never lowered with a table.
+//
+// Visibility ("a declared member must be visible wherever both the type and the interface
+// are") is `Unmet.NotVisible`: `member` answers with the member's own visibility and this walk
+// does not yet compare it with the interface's (a private method satisfies a `pub` interface).
+// It is listed in this directory's TODO.
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.iface.slots.Receiver
+import sema.iface.slots.Slot
+import sema.iface.slots.receiver_of
+import sema.iface.slots.slots_of
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.key.TypeKey
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.queries.member.Resolved
+import sema.queries.satisfies.Conformance
+import sema.queries.satisfies.Filler
+import sema.queries.satisfies.Pair
+import sema.queries.satisfies.Unmet
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.resolve.member.view_order
+import sema.resolve.member.with_self
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.TypeId
+import types.pool.Pool
+
+/// Why one member of an interface is not filled, with the types the words need.
+pub const Detail = enum {
+    /// The type has no member of that name.
+    Missing,
+    /// The type or the member is not known (an error type, a failed signature).
+    Unknown,
+    /// A method is required and the type has a constant of that name.
+    IsConstant,
+    /// A constant is required and the type has a function of that name.
+    IsFunction,
+    /// The receiver differs: the type's method takes this first parameter, `None` for no `self`.
+    Receiver(?TypeId),
+    /// The type's method takes this many parameters after the receiver.
+    ParamCount(u32),
+    /// Parameter `n` (1 is the first after the receiver) has this type.
+    Param(u32, TypeId),
+    /// The result type differs.
+    Result(TypeId),
+    /// The constant's type differs.
+    ConstType(TypeId),
+}
+
+/// One member of the interface that the type does not fill.
+pub const Gap = struct {
+    pub slot: Slot,
+    pub detail: Detail,
+    /// The type's member of that name, when it has one.
+    pub found: ?DeclId,
+
+    /// The reason in the words of `Unmet`.
+    pub fn unmet(self: &Gap) Unmet {
+        match self.detail {
+            .Missing => .Missing,
+            .Unknown => .Unknown,
+            _ => .Mismatch,
+        }
+    }
+}
+
+/// The compute function of `Satisfies`.
+pub fn satisfies(db: &Db(Host), key: &Pair) Stop!Conformance {
+    let pool = db.host().pool
+    if key.ty == ERROR or key.iface == ERROR or not is_interface(pool, key.iface) {
+        return Ok(.No(None, .Unknown))
+    }
+    if pool.type_key(key.ty) is .Param(p) {
+        return bounded(db, p.bound, key.iface)
+    }
+    var slots = List(Slot).init(db.ctx().alloc())
+    defer slots.deinit()
+    slots_of(db, key.iface, &mut slots)?
+    var fillers = List(Filler).init(db.keep())
+    errdefer fillers.deinit()
+    var gaps = List(Gap).init(db.ctx().alloc())
+    defer gaps.deinit()
+    walk(db, key.ty, slots.as_slice(), true, &mut fillers, &mut gaps)?
+    if gaps.as_slice().get(0) is Some(first) {
+        fillers.deinit()
+        return Ok(.No(Some(first.slot.name), first.unmet()))
+    }
+    Ok(.Yes(fillers.leak()))
+}
+
+/// Every member of `iface` that `ty` does not fill, in the order the interfaces are written (an
+/// interface after the ones it embeds, its own members in declaration order); empty when `ty`
+/// satisfies it.
+pub fn gaps_of(db: &Db(Host), ty: TypeId, iface: TypeId, out: &mut List(Gap)) Stop!void {
+    var slots = List(Slot).init(db.ctx().alloc())
+    defer slots.deinit()
+    slots_of(db, iface, &mut slots)?
+    var fillers = List(Filler).init(db.ctx().alloc())
+    defer fillers.deinit()
+    walk(db, ty, slots.as_slice(), false, &mut fillers, out)?
+    in_declaration_order(db, out.as_mut_slice())
+}
+
+// Orders the gaps of each interface as its members are written: slots list methods before
+// constants, a diagnostic lists them as the interface declares them.
+fn in_declaration_order(db: &Db(Host), gaps: []mut Gap) Stop!void {
+    var again = true
+    while again {
+        again = false
+        for at in 1..gaps.len {
+            let (before, after) = (gaps[at - 1], gaps[at])
+            if before.slot.owner != after.slot.owner { continue }
+            if row_of(db, before.slot)? > row_of(db, after.slot)? {
+                gaps[at - 1] = after
+                gaps[at] = before
+                again = true
+            }
+        }
+    }
+    Ok()
+}
+
+// The place of a member among the written members of its interface.
+fn row_of(db: &Db(Host), slot: Slot) Stop!usize {
+    let decl = db.get(TypeOfDecl, TypeKey.from(slot.owner))?
+    for (at, row) in decl.members.enumerate() { if row.name == slot.name { return Ok(at) } }
+    Ok(decl.members.len)
+}
+
+fn is_interface(pool: &Pool, ty: TypeId) bool {
+    match pool.type_key(ty) {
+        .Nominal(n) => n.kind == .Interface,
+        _ => false,
+    }
+}
+
+// A type parameter `comptime T: bound` satisfies `iface` when `iface` is in the view of `bound`.
+fn bounded(db: &Db(Host), bound: ?TypeId, iface: TypeId) Stop!Conformance {
+    let Some(have) = bound else { return Ok(.No(None, .Missing)) }
+    var order = List(TypeId).init(db.ctx().alloc())
+    defer order.deinit()
+    view_order(db, have, &mut order)?
+    for each in order.as_slice() { if each == iface { return Ok(.Yes(&[])) } }
+    Ok(.No(None, .Missing))
+}
+
+// What one member comes to: filled, or a gap.
+const Outcome = enum {
+    Filled(Filler),
+    Unfilled(Gap),
+}
+
+// Looks each member up in `ty`; stops at the first gap when `first_only`.
+fn walk(
+    db: &Db(Host),
+    ty: TypeId,
+    slots: []Slot,
+    first_only: bool,
+    fillers: &mut List(Filler),
+    gaps: &mut List(Gap),
+) Stop!void {
+    for slot in slots {
+        let outcome = match slot.kind {
+            .Method => method(db, ty, &slot)?,
+            .Const => constant(db, ty, &slot)?,
+        }
+        match outcome {
+            .Filled(filler) => fillers.push(filler)?,
+            .Unfilled(gap) => {
+                gaps.push(gap)?
+                if first_only { return Ok() }
+            },
+        }
+    }
+    Ok()
+}
+
+fn gap(slot: &Slot, detail: Detail, found: ?DeclId) Outcome {
+    Outcome.Unfilled(Gap { slot: *slot, detail, found })
+}
+
+// What fills a member that the type does not have: the default, or a gap.
+fn absent(slot: &Slot) Outcome {
+    match slot.kind {
+        .Method => match slot.decl {
+            Some(decl) => if slot.has_default {
+                Outcome.Filled(Filler.Default(decl))
+            } else {
+                gap(slot, .Missing, None)
+            },
+            None => gap(slot, .Unknown, None),
+        },
+        .Const => match slot.default {
+            Some(value) => Outcome.Filled(Filler.Const(value)),
+            None => gap(slot, .Missing, None),
+        },
+    }
+}
+
+// Step: a method of the interface.
+fn method(db: &Db(Host), ty: TypeId, slot: &Slot) Stop!Outcome {
+    let found = db.get(Member, MemberKey { ty, name: slot.name, on_type: true })?
+    match found.found {
+        .Method(decl) => method_found(db, ty, slot, decl, found),
+        .Assoc(decl) => Ok(gap(slot, .IsConstant, Some(decl))),
+        .None(.Unknown) => Ok(gap(slot, .Unknown, None)),
+        .None(_) | .Field(_) | .Variant(_) | .Slot(_) | .Builtin(_) | .Macro(_) => Ok(absent(slot)),
+    }
+}
+
+fn method_found(
+    db: &Db(Host),
+    ty: TypeId,
+    slot: &Slot,
+    decl: DeclId,
+    found: &Resolved,
+) Stop!Outcome {
+    let Some(have) = found.ty else { return Ok(gap(slot, .Unknown, Some(decl))) }
+    let want = with_self(db, slot.sig, Some(ty))?
+    match fits(db.host().pool, ty, slot, want, have) {
+        Some(detail) => Ok(gap(slot, detail, Some(decl))),
+        None => Ok(Outcome.Filled(Filler.Fn(Item.Decl(decl)))),
+    }
+}
+
+// Step: an associated constant of the interface.
+fn constant(db: &Db(Host), ty: TypeId, slot: &Slot) Stop!Outcome {
+    let found = db.get(Member, MemberKey { ty, name: slot.name, on_type: true })?
+    match found.found {
+        .Assoc(decl) => constant_found(db, ty, slot, decl),
+        .Method(decl) => Ok(gap(slot, .IsFunction, Some(decl))),
+        .None(.Unknown) => Ok(gap(slot, .Unknown, None)),
+        .None(_) | .Field(_) | .Variant(_) | .Slot(_) | .Builtin(_) | .Macro(_) => Ok(absent(slot)),
+    }
+}
+
+fn constant_found(db: &Db(Host), ty: TypeId, slot: &Slot, decl: DeclId) Stop!Outcome {
+    let have = db.get(ConstValue, ConstKey.value_of(Item.Decl(decl)))?
+    let Some(value) = have.value else { return Ok(gap(slot, .Unknown, Some(decl))) }
+    if have.ty == ERROR { return Ok(gap(slot, .Unknown, Some(decl))) }
+    let want = with_self(db, slot.sig, Some(ty))?
+    if not const_fits(db.host().pool, have.ty, want) {
+        return Ok(gap(slot, .ConstType(have.ty), Some(decl)))
+    }
+    Ok(Outcome.Filled(Filler.Const(value)))
+}
+
+// Whether a constant of type `have` is one of type `want`: the same type, or an untyped number
+// literal where a number type is wanted (`const N = 1` fills `const N: usize`; probed).  Whether the
+// value is in range is not asked here.
+fn const_fits(pool: &Pool, have: TypeId, want: TypeId) bool {
+    if have == want { return true }
+    match pool.type_key(want) {
+        .Int(_) => have == COMPTIME_INT,
+        .Float(_) => have == COMPTIME_FLOAT or have == COMPTIME_INT,
+        _ => false,
+    }
+}
+
+// How a method's receiver is taken: the first parameter of `have`, as the form of `ty`.
+fn received(pool: &Pool, ty: TypeId, first: ?TypeId) Receiver {
+    let Some(param) = first else { return .Absent }
+    if param == ty { return .Value }
+    match pool.type_key(param) {
+        .Ref(r) => if r.to == ty {
+            if r.exclusive { Receiver.Exclusive } else { Receiver.Shared }
+        } else {
+            Receiver.Absent
+        },
+        _ => .Absent,
+    }
+}
+
+// Whether the type's method `have` fits the interface's `want` (`SELF` already replaced): the
+// first difference, or `None`.  The receiver is compared first, then the parameters, then the
+// result.  A `&Self` method fits a `&mut Self` member.
+fn fits(pool: &Pool, ty: TypeId, slot: &Slot, want: TypeId, have: TypeId) ?Detail {
+    let .Fn(wanted) = pool.type_key(want) else { return Some(.Unknown) }
+    let .Fn(given) = pool.type_key(have) else { return Some(.Unknown) }
+    let first: ?TypeId = if given.params.get(0) is Some(p) { Some(p.ty) } else { None }
+    let taken = received(pool, ty, first)
+    let needed = receiver_of(pool, slot.sig)
+    let lenient = needed == .Exclusive and taken == .Shared
+    if taken != needed and not lenient {
+        return Some(.Receiver(if taken == .Absent { None } else { first }))
+    }
+    if given.params.len != wanted.params.len {
+        return Some(.ParamCount((given.params.len - 1).truncate(u32)))
+    }
+    for at in 1..given.params.len {
+        if given.params[at].ty != wanted.params[at].ty {
+            return Some(.Param(at.truncate(u32), given.params[at].ty))
+        }
+    }
+    if given.result != wanted.result { return Some(.Result(given.result)) }
+    None
+}
