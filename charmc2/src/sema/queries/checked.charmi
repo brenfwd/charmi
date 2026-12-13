@@ -1,0 +1,102 @@
+// sema.queries.checked: the one check of an item's code in a revision.
+//
+// Exports, each imported by name (`import sema.queries.checked.Checked`): `Checked`, `Check`.
+//
+// `checked(item)` runs the body job's checker over the item's code (a function, an instance, a
+// constant's initializer, a test block, a derived member) and its closures.  Its result is small:
+// the errors its own code raises (the members `error_set` starts from), the callees whose inferred
+// sets flow into its own (`a(..)?`, or a call returned as is), and whether checking failed.  The
+// typed tree is in no result: the checker parks it in the host's `Pending` table for `body`.  The
+// diagnostics of checking are this query's.  It reads `item_body`, `item_head`, `settings` and
+// every query of what the code names (`lookup`, `member`, `signature`, `type_of_decl`,
+// `const_value`, `satisfies`, `instance`, `expansion`), never `error_set` or `body`: so a cycle of
+// inferred sets never runs through it.  `.Value`: a later process that loads it does not check
+// the item again to know its error sources.  The fingerprint is the sources, the callees by
+// stable hash and the flag.  On a cycle (a compile-time evaluation that runs the code being
+// checked): failed, nothing raised.
+
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import sema.queries.cycles.report_cycle
+import sema.queries.error_set.ErrorMember
+import sema.queries.error_set.feed_members
+import sema.queries.error_set.load_item_key
+import sema.queries.error_set.load_members
+import sema.queries.error_set.save_members
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+
+/// What the check of an item leaves.  The slices are in session memory.
+pub const Check = struct {
+    /// The errors the item's own code raises (`error.Name`, `?` on a named set), in the order of
+    /// `error_set.sort_members`.
+    pub raised: []ErrorMember,
+    /// The callees whose inferred sets flow into the item's, each once, in source order.
+    pub callees: []Item,
+    /// Checking reported an error: the item is not lowered.
+    pub failed: bool,
+
+    /// A failed check.
+    pub fn failed_check() Check { Check { raised: &[], callees: &[], failed: true } }
+}
+
+/// The check of an item's code.
+pub const Checked = struct {
+    pub const Key = Item
+    pub const Result = Check
+    pub const NAME: []u8 = "checked"
+    pub const SLOT: usize = 15
+    pub const STORE: Store = .Value
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &Check) Fingerprint {
+        let feed = Feed.init(host)
+        var h = Hasher.init()
+        feed_members(&feed, &mut h, result.raised)
+        h.update_u64(result.callees.len as u64)
+        for callee in result.callees { feed.item(&mut h, callee) }
+        h.update_bool(result.failed)
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &Item, out: &mut List(u8)) Stop!void {
+        Saver.init(host, ctx).item(out, *key)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?Item {
+        load_item_key(host, ctx, bytes)
+    }
+
+    pub fn recover(db: &Db(Host), key: &Item, cycle: &Cycle) Stop!Check {
+        _ = key
+        report_cycle(db, cycle)?
+        Ok(Check.failed_check())
+    }
+
+    pub fn save(host: &Host, ctx: &Ctx, result: &Check, out: &mut List(u8)) Stop!void {
+        let saver = Saver.init(host, ctx)
+        save_members(&saver, out, result.raised)?
+        saver.length(out, result.callees.len)?
+        for callee in result.callees { saver.item(out, callee)? }
+        saver.flag(out, result.failed)
+    }
+
+    pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!Check {
+        var loader = Loader.init(db.host(), ctx, bytes)
+        let raised = load_members(&mut loader, db.keep())?
+        var callees = List(Item).init(db.keep())
+        errdefer callees.deinit()
+        for _ in 0..loader.length()? { callees.push(loader.item()?)? }
+        let failed = loader.flag()?
+        loader.finish()?
+        Ok(Check { raised, callees: callees.leak(), failed })
+    }
+}

@@ -1,0 +1,398 @@
+// sema.queries.stable: keys and results as bytes and fingerprints that mean the same in every
+// session.
+//
+// Exports, each imported by name (`import sema.queries.stable.Saver`): `Saver`, `Loader`, `Feed`.
+//
+// A saved key or result is a sequence of parts.  Numbers are little-endian; a text is its length
+// (4 bytes) and its bytes.  A symbol is its text; a declaration is its path (`base.decl`); a type,
+// a value and an item are their text forms (`types.text`).  So no session id is ever written,
+// and a part reads back as the same thing in a session whose ids were given in another order.
+// `Loader` reads the parts in the order `Saver` wrote them; malformed bytes are an internal
+// error, since the engine wrote them.
+//
+// `Feed` puts the same parts into a fingerprint: declarations by their path fingerprints, types,
+// values and instances by their stable hashes, symbols by their texts.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import sema.queries.host.Host
+import sema.queries.key.Item
+import types.key.InstanceId
+import types.key.TypeId
+import types.key.ValueId
+import types.pool.Pool
+import types.read.Reader
+import types.text.Printer
+
+// Bytes of a number part.
+const NUMBER_BYTES: usize = 4
+const WIDE_BYTES: usize = 8
+const BYTE_BITS: u32 = 8
+// Bytes of a fingerprint part: its two words.
+const FINGERPRINT_BYTES: usize = Fingerprint.size
+
+/// Writes the parts of saved bytes.
+pub const Saver = struct {
+    host: &Host,
+    ctx: &Ctx,
+
+    /// A saver over the session of `host`; its scratch texts are `ctx`'s.
+    pub fn init(host: &Host, ctx: &Ctx) Saver { Saver { host, ctx } }
+
+    /// A 32-bit number.
+    pub fn number(self: &Saver, out: &mut List(u8), n: u32) Stop!void {
+        _ = self
+        var rest = n
+        for _ in 0..NUMBER_BYTES {
+            out.push((rest & 0xFF).truncate(u8))?
+            rest >>= BYTE_BITS
+        }
+        Ok()
+    }
+
+    /// A 64-bit number.
+    pub fn wide(self: &Saver, out: &mut List(u8), n: u64) Stop!void {
+        self.number(out, (n & 0xFFFF_FFFF).truncate(u32))?
+        self.number(out, (n >> 32).truncate(u32))
+    }
+
+    /// A count of what follows: the length of a slice.
+    pub fn length(self: &Saver, out: &mut List(u8), n: usize) Stop!void {
+        self.number(out, n.truncate(u32))
+    }
+
+    /// A truth value.
+    pub fn flag(self: &Saver, out: &mut List(u8), yes: bool) Stop!void {
+        _ = self
+        out.push(if yes { 1 } else { 0 })?
+        Ok()
+    }
+
+    /// A small number: an enum's discriminant.
+    pub fn byte(self: &Saver, out: &mut List(u8), b: u8) Stop!void {
+        _ = self
+        out.push(b)?
+        Ok()
+    }
+
+    /// Bytes as they are, with their length.
+    pub fn text(self: &Saver, out: &mut List(u8), bytes: []u8) Stop!void {
+        self.length(out, bytes.len)?
+        out.extend_from_slice(bytes)?
+        Ok()
+    }
+
+    /// A symbol, as its text.
+    pub fn sym(self: &Saver, out: &mut List(u8), sym: Sym) Stop!void {
+        self.text(out, self.host.symbols.text(sym))
+    }
+
+    /// An optional symbol.
+    pub fn opt_sym(self: &Saver, out: &mut List(u8), sym: ?Sym) Stop!void {
+        self.flag(out, sym is Some(_))?
+        if sym is Some(present) { self.sym(out, present)? }
+        Ok()
+    }
+
+    /// A declaration, as its path.
+    pub fn decl(self: &Saver, out: &mut List(u8), decl: DeclId) Stop!void {
+        defer var path = List(u8).init(self.ctx.alloc())
+        self.host.decls.write_path(decl, self.host.symbols, &mut path)?
+        self.text(out, path.as_slice())
+    }
+
+    /// An optional declaration.
+    pub fn opt_decl(self: &Saver, out: &mut List(u8), decl: ?DeclId) Stop!void {
+        self.flag(out, decl is Some(_))?
+        if decl is Some(present) { self.decl(out, present)? }
+        Ok()
+    }
+
+    /// A type, as its text.
+    pub fn ty(self: &Saver, out: &mut List(u8), ty: TypeId) Stop!void {
+        defer var form = List(u8).init(self.ctx.alloc())
+        self.printer().write_type(&mut form, ty)?
+        self.text(out, form.as_slice())
+    }
+
+    /// An optional type.
+    pub fn opt_ty(self: &Saver, out: &mut List(u8), ty: ?TypeId) Stop!void {
+        self.flag(out, ty is Some(_))?
+        if ty is Some(present) { self.ty(out, present)? }
+        Ok()
+    }
+
+    /// A compile-time value, as its text.
+    pub fn value(self: &Saver, out: &mut List(u8), value: ValueId) Stop!void {
+        defer var form = List(u8).init(self.ctx.alloc())
+        self.printer().write_value(&mut form, value)?
+        self.text(out, form.as_slice())
+    }
+
+    /// An optional value.
+    pub fn opt_value(self: &Saver, out: &mut List(u8), value: ?ValueId) Stop!void {
+        self.flag(out, value is Some(_))?
+        if value is Some(present) { self.value(out, present)? }
+        Ok()
+    }
+
+    /// An item, as the text of a function reference.
+    pub fn item(self: &Saver, out: &mut List(u8), item: Item) Stop!void {
+        defer var form = List(u8).init(self.ctx.alloc())
+        self.printer().write_fn_ref(&mut form, item.as_fn())?
+        self.text(out, form.as_slice())
+    }
+
+    /// An instance, as the text of a function reference.
+    pub fn instance(self: &Saver, out: &mut List(u8), instance: InstanceId) Stop!void {
+        self.item(out, .Instance(instance))
+    }
+
+    /// A fingerprint, as its bytes.
+    pub fn fingerprint(self: &Saver, out: &mut List(u8), print: Fingerprint) Stop!void {
+        _ = self
+        out.extend_from_slice(&print.to_bytes())?
+        Ok()
+    }
+
+    fn printer(self: &Saver) Printer { Printer.init(self.ctx, self.host.pool, self.host.decls) }
+}
+
+/// Reads the parts of saved bytes, in the order they were written.
+pub const Loader = struct {
+    pool: &Pool,
+    decls: &Decls,
+    ctx: &Ctx,
+    bytes: []u8,
+    at: usize,
+
+    /// A loader of `bytes` into the session of `host`.
+    pub fn init(host: &Host, ctx: &Ctx, bytes: []u8) Loader {
+        Loader { pool: host.pool, decls: host.decls, ctx, bytes, at: 0 }
+    }
+
+    /// True when every byte was read.
+    pub fn done(self: &Loader) bool { self.at == self.bytes.len }
+
+    /// Fails unless every byte was read: what a `load` ends with.
+    pub fn finish(self: &Loader) Stop!void {
+        if not self.done() {
+            return Err(self.ctx.bug("sema.queries.stable: bytes after the last part"))
+        }
+        Ok()
+    }
+
+    fn take(self: &mut Loader, n: usize) Stop![]u8 {
+        let Some(part) = self.bytes.slice(self.at, self.at + n) else {
+            return Err(self.ctx.bug("sema.queries.stable: saved bytes end inside a part"))
+        }
+        self.at += n
+        Ok(part)
+    }
+
+    /// A 32-bit number.
+    pub fn number(self: &mut Loader) Stop!u32 {
+        let part = self.take(NUMBER_BYTES)?
+        var n: u32 = 0
+        var at = part.len
+        while at > 0 {
+            at -= 1
+            n = (n << BYTE_BITS) | (*(part.get(at) ?? &0) as u32)
+        }
+        Ok(n)
+    }
+
+    /// A 64-bit number.
+    pub fn wide(self: &mut Loader) Stop!u64 {
+        let low = self.number()? as u64
+        let high = self.number()? as u64
+        Ok(low | (high << 32))
+    }
+
+    /// A count of what follows.
+    pub fn length(self: &mut Loader) Stop!usize { Ok(self.number()? as usize) }
+
+    /// A truth value.
+    pub fn flag(self: &mut Loader) Stop!bool {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(self.ctx.bug("sema.queries.stable: a flag that is neither 0 nor 1")),
+        }
+    }
+
+    /// A small number.
+    pub fn byte(self: &mut Loader) Stop!u8 {
+        let part = self.take(1)?
+        Ok(*(part.get(0) ?? return Err(.Bug)))
+    }
+
+    /// Bytes with their length; borrowed from the saved bytes.
+    pub fn text(self: &mut Loader) Stop![]u8 {
+        let n = self.length()?
+        self.take(n)
+    }
+
+    /// A symbol.
+    pub fn sym(self: &mut Loader) Stop!Sym {
+        let text = self.text()?
+        self.ctx.symbols.intern(text)
+    }
+
+    /// An optional symbol.
+    pub fn opt_sym(self: &mut Loader) Stop!?Sym {
+        if not self.flag()? { return Ok(None) }
+        Ok(Some(self.sym()?))
+    }
+
+    /// A declaration.
+    pub fn decl(self: &mut Loader) Stop!DeclId {
+        let text = self.text()?
+        let Some(decl) = self.decls.parse_path(text, self.ctx.symbols)? else {
+            return Err(self.ctx.bug("sema.queries.stable: a saved path that is not a path"))
+        }
+        Ok(decl)
+    }
+
+    /// An optional declaration.
+    pub fn opt_decl(self: &mut Loader) Stop!?DeclId {
+        if not self.flag()? { return Ok(None) }
+        Ok(Some(self.decl()?))
+    }
+
+    /// A type.
+    pub fn ty(self: &mut Loader) Stop!TypeId {
+        let text = self.text()?
+        var reader = Reader.init(self.ctx, self.pool, self.decls, text)
+        let Some(ty) = reader.read_type()? else {
+            return Err(self.ctx.bug("sema.queries.stable: a saved type that does not read"))
+        }
+        Ok(ty)
+    }
+
+    /// An optional type.
+    pub fn opt_ty(self: &mut Loader) Stop!?TypeId {
+        if not self.flag()? { return Ok(None) }
+        Ok(Some(self.ty()?))
+    }
+
+    /// A compile-time value.
+    pub fn value(self: &mut Loader) Stop!ValueId {
+        let text = self.text()?
+        var reader = Reader.init(self.ctx, self.pool, self.decls, text)
+        let Some(value) = reader.read_value()? else {
+            return Err(self.ctx.bug("sema.queries.stable: a saved value that does not read"))
+        }
+        Ok(value)
+    }
+
+    /// An optional value.
+    pub fn opt_value(self: &mut Loader) Stop!?ValueId {
+        if not self.flag()? { return Ok(None) }
+        Ok(Some(self.value()?))
+    }
+
+    /// An item.
+    pub fn item(self: &mut Loader) Stop!Item {
+        let text = self.text()?
+        var reader = Reader.init(self.ctx, self.pool, self.decls, text)
+        let Some(target) = reader.read_fn_ref()? else {
+            return Err(self.ctx.bug("sema.queries.stable: a saved item that does not read"))
+        }
+        Ok(Item.of_fn(target))
+    }
+
+    /// An instance.
+    pub fn instance(self: &mut Loader) Stop!InstanceId {
+        match self.item()? {
+            .Instance(instance) => Ok(instance),
+            .Decl(_) => Err(
+                self.ctx.bug("sema.queries.stable: a saved instance names a declaration"),
+            ),
+        }
+    }
+
+    /// A fingerprint.
+    pub fn fingerprint(self: &mut Loader) Stop!Fingerprint {
+        let part = self.take(FINGERPRINT_BYTES)?
+        var bytes = [0u8] ** FINGERPRINT_BYTES
+        for (at, b) in part.enumerate() {
+            if bytes.get_mut(at) is Some(slot) { *slot = b }
+        }
+        Ok(Fingerprint.from_bytes(&bytes))
+    }
+}
+
+/// Puts parts into a fingerprint by their content.
+pub const Feed = struct {
+    host: &Host,
+
+    /// The feed of the session of `host`.
+    pub fn init(host: &Host) Feed { Feed { host } }
+
+    /// A declaration, by its path's fingerprint.
+    pub fn decl(self: &Feed, h: &mut Hasher, decl: DeclId) void {
+        h.update_fingerprint(self.host.decls.fingerprint(decl))
+    }
+
+    /// An optional declaration.
+    pub fn opt_decl(self: &Feed, h: &mut Hasher, decl: ?DeclId) void {
+        h.update_bool(decl is Some(_))
+        if decl is Some(present) { self.decl(h, present) }
+    }
+
+    /// A type, by its stable hash.
+    pub fn ty(self: &Feed, h: &mut Hasher, ty: TypeId) void {
+        h.update_fingerprint(self.host.pool.stable_hash(TypeId, ty))
+    }
+
+    /// An optional type.
+    pub fn opt_ty(self: &Feed, h: &mut Hasher, ty: ?TypeId) void {
+        h.update_bool(ty is Some(_))
+        if ty is Some(present) { self.ty(h, present) }
+    }
+
+    /// A value, by its stable hash.
+    pub fn value(self: &Feed, h: &mut Hasher, value: ValueId) void {
+        h.update_fingerprint(self.host.pool.stable_hash(ValueId, value))
+    }
+
+    /// An optional value.
+    pub fn opt_value(self: &Feed, h: &mut Hasher, value: ?ValueId) void {
+        h.update_bool(value is Some(_))
+        if value is Some(present) { self.value(h, present) }
+    }
+
+    /// An instance, by its stable hash.
+    pub fn instance(self: &Feed, h: &mut Hasher, instance: InstanceId) void {
+        h.update_fingerprint(self.host.pool.stable_hash(InstanceId, instance))
+    }
+
+    /// An item: a declaration or an instance.
+    pub fn item(self: &Feed, h: &mut Hasher, item: Item) void {
+        match item {
+            .Decl(decl) => {
+                h.update_u8(0)
+                self.decl(h, decl)
+            },
+            .Instance(instance) => {
+                h.update_u8(1)
+                self.instance(h, instance)
+            },
+        }
+    }
+
+    /// A symbol, by its text.
+    pub fn sym(self: &Feed, h: &mut Hasher, sym: Sym) void { h.update_sym(self.host.symbols, sym) }
+
+    /// An optional symbol.
+    pub fn opt_sym(self: &Feed, h: &mut Hasher, sym: ?Sym) void {
+        h.update_bool(sym is Some(_))
+        if sym is Some(present) { self.sym(h, present) }
+    }
+}

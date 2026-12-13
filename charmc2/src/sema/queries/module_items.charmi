@@ -1,0 +1,155 @@
+// sema.queries.module_items: what a module declares, once macros and conditionals have run.
+//
+// Exports, each imported by name (`import sema.queries.module_items.ModuleItems`): `ModuleItems`,
+// `Items`, `NamedItem`, `Import`.
+//
+// The module's declarations after item-level macros and compile-time conditionals (`sema/decl`):
+// its named items (name, path, kind, visibility as written), its unnamed items (tests, benches,
+// fuzz blocks) and its imports.  It reads `module_index`, and for the items the index deferred
+// `item_head`, `expansion` and `const_value`.  The fingerprint is per name its text, path, kind
+// and visibility, the unnamed items' paths and the imports: no body, no position, so an edit
+// inside a function leaves every reader of it green.  `.Value`: a deferred item may run the
+// interpreter, and the result is small.  On a cycle (a macro that defines the names it reads):
+// nothing but what the index alone declares is known, and the recovery is an empty module.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import index.entry.EntryKind
+import index.entry.Vis
+import sema.queries.cycles.report_cycle
+import sema.queries.host.Host
+import sema.queries.item_head.load_decl_key
+import sema.queries.key.DeclKey
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+
+/// A named item of a module.  12 bytes.
+pub const NamedItem = struct {
+    pub name: Sym,
+    pub decl: DeclId,
+    pub kind: EntryKind,
+    /// As written.
+    pub vis: Vis,
+}
+
+/// An `import` of a module.
+pub const Import = struct {
+    /// The module or item it names.
+    pub target: DeclId,
+    /// The name it binds in the module; `None` for an import of every public name (a glob).
+    pub binds: ?Sym,
+    /// As written: a `pub import` re-exports.
+    pub vis: Vis,
+}
+
+/// What a module declares.  The slices are in session memory.
+pub const Items = struct {
+    /// In source order, expanded items where their macro call stood.
+    pub names: []NamedItem,
+    /// Tests, benches and fuzz blocks, in source order.
+    pub unnamed: []DeclId,
+    pub imports: []Import,
+
+    /// A module that declares nothing.
+    pub fn empty() Items { Items { names: &[], unnamed: &[], imports: &[] } }
+}
+
+/// The declarations of a module.
+pub const ModuleItems = struct {
+    pub const Key = DeclKey
+    pub const Result = Items
+    pub const NAME: []u8 = "module_items"
+    pub const SLOT: usize = 4
+    pub const STORE: Store = .Value
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &Items) Fingerprint {
+        let feed = Feed.init(host)
+        var h = Hasher.init()
+        h.update_u64(result.names.len as u64)
+        for named in result.names {
+            feed.sym(&mut h, named.name)
+            feed.decl(&mut h, named.decl)
+            h.update_u8(named.kind as u8)
+            h.update_u8(named.vis as u8)
+        }
+        h.update_u64(result.unnamed.len as u64)
+        for decl in result.unnamed { feed.decl(&mut h, decl) }
+        h.update_u64(result.imports.len as u64)
+        for each in result.imports {
+            feed.decl(&mut h, each.target)
+            feed.opt_sym(&mut h, each.binds)
+            h.update_u8(each.vis as u8)
+        }
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &DeclKey, out: &mut List(u8)) Stop!void {
+        Saver.init(host, ctx).decl(out, key.id)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?DeclKey {
+        load_decl_key(host, ctx, bytes)
+    }
+
+    pub fn recover(db: &Db(Host), key: &DeclKey, cycle: &Cycle) Stop!Items {
+        _ = key
+        report_cycle(db, cycle)?
+        Ok(Items.empty())
+    }
+
+    pub fn save(host: &Host, ctx: &Ctx, result: &Items, out: &mut List(u8)) Stop!void {
+        let saver = Saver.init(host, ctx)
+        saver.length(out, result.names.len)?
+        for named in result.names {
+            saver.sym(out, named.name)?
+            saver.decl(out, named.decl)?
+            saver.byte(out, named.kind as u8)?
+            saver.byte(out, named.vis as u8)?
+        }
+        saver.length(out, result.unnamed.len)?
+        for decl in result.unnamed { saver.decl(out, decl)? }
+        saver.length(out, result.imports.len)?
+        for each in result.imports {
+            saver.decl(out, each.target)?
+            saver.opt_sym(out, each.binds)?
+            saver.byte(out, each.vis as u8)?
+        }
+        Ok()
+    }
+
+    pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!Items {
+        var loader = Loader.init(db.host(), ctx, bytes)
+        var names = List(NamedItem).init(db.keep())
+        errdefer names.deinit()
+        for _ in 0..loader.length()? {
+            let name = loader.sym()?
+            let decl = loader.decl()?
+            let kind = EntryKind.try_from(loader.byte()?)
+                ?? return Err(ctx.bug("a saved entry kind"))
+            let vis = Vis.try_from(loader.byte()?) ?? return Err(ctx.bug("a saved visibility"))
+            names.push(NamedItem { name, decl, kind, vis })?
+        }
+        var unnamed = List(DeclId).init(db.keep())
+        errdefer unnamed.deinit()
+        for _ in 0..loader.length()? { unnamed.push(loader.decl()?)? }
+        var imports = List(Import).init(db.keep())
+        errdefer imports.deinit()
+        for _ in 0..loader.length()? {
+            let target = loader.decl()?
+            let binds = loader.opt_sym()?
+            let vis = Vis.try_from(loader.byte()?) ?? return Err(ctx.bug("a saved visibility"))
+            imports.push(Import { target, binds, vis })?
+        }
+        loader.finish()?
+        Ok(Items { names: names.leak(), unnamed: unnamed.leak(), imports: imports.leak() })
+    }
+}

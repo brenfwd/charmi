@@ -1,0 +1,475 @@
+// sema.queries.stable_test: keys and results mean the same in two sessions.
+//
+// Two sessions index the same two modules in opposite orders, and the second meets other paths
+// and types first, so no id is the same in both.  For each declaration: a key that names one
+// thing in both saves to the same bytes, and those bytes load as the second session's key.  For
+// each `.Value` declaration: a result saved by the first session loads in the second with the
+// same fingerprint.
+
+import base.stop.Stop
+import index.entry.Vis
+import index.hygiene.Mark
+import index.hygiene.USER
+import sema.queries.body.Body
+import sema.queries.checked.Check
+import sema.queries.checked.Checked
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.const_value.Constant
+import sema.queries.error_set.ErrorMember
+import sema.queries.error_set.ErrorSet
+import sema.queries.error_set.Raised
+import sema.queries.expansion.CallKey
+import sema.queries.expansion.Expanded
+import sema.queries.expansion.Expansion
+import sema.queries.expansion.Origin
+import sema.queries.instance.Instance
+import sema.queries.instance.InstanceSig
+import sema.queries.item_body.ItemBody
+import sema.queries.item_head.ItemHead
+import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey
+import sema.queries.key.Item
+import sema.queries.key.NoKey
+import sema.queries.key.TypeKey
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.Side
+import sema.queries.kit.Source
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Named
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.queries.module_index.ModuleIndex
+import sema.queries.module_items.Import
+import sema.queries.module_items.Items
+import sema.queries.module_items.ModuleItems
+import sema.queries.module_items.NamedItem
+import sema.queries.satisfies.Pair
+import sema.queries.satisfies.Satisfies
+import sema.queries.settings.Settings
+import sema.queries.signature.FnSig
+import sema.queries.signature.Param
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.FieldInfo
+import sema.queries.type_of_decl.MemberRow
+import sema.queries.type_of_decl.TypeDecl
+import sema.queries.type_of_decl.TypeOfDecl
+import std.testing
+import types.facts.Field
+import types.facts.Marks
+import types.facts.StructShape
+import types.key.InstanceId
+import types.kit.Kit
+import types.read.Reader
+
+const SHAPES: []u8 =
+    "pub const Point = struct {\n    x: i32,\n    y: i32,\n}\n\npub const Area = interface {\n    fn area(self: &Self) i32\n}\n\npub fn area(p: &Point) i32 { p.x * p.y }\n\nconst LIMIT: i32 = 4\n\ntest \"t\" {}\n"
+const MAIN: []u8 = "import app.shapes\n\npub fn main() void {}\n"
+
+const SHAPES_MODULE: []u8 = "app.shapes"
+const MAIN_MODULE: []u8 = "app.main"
+const POINT: []u8 = "app.shapes::Point"
+const POINT_TYPE: []u8 = "app.shapes::Point"
+const AREA_TYPE: []u8 = "interface app.shapes::Area"
+const AREA_FN: []u8 = "app.shapes::area"
+const LIMIT: []u8 = "app.shapes::LIMIT"
+const TEST_BLOCK: []u8 = "app.shapes::test#0"
+
+// What the second session meets before the program: other paths and types.
+const NOISE_PATHS: [3][]u8 = ["noise.a::b", "app.shapes::Zed", "noise.c"]
+const NOISE_TYPES: [3][]u8 = ["(u8, u16)", "?app.shapes::Zed", "[]app.shapes::Point"]
+
+// Interns `NOISE_PATHS` and `NOISE_TYPES` in `base`.
+fn noise(base: &Kit) Stop!void {
+    for path in NOISE_PATHS { _ = Session.decl(base, path)? }
+    for text in NOISE_TYPES {
+        let ctx = base.ctx()
+        var reader = Reader.init(&ctx, &base.pool, &base.decls, text)
+        let read = reader.read_type()
+        _ = ctx.finish()
+        _ = read?
+    }
+    Ok()
+}
+
+// Runs `check` over two sessions of the same program: whether it held.
+fn compare(
+    alloc: Allocator,
+    comptime F: fn(Allocator, &Side, &Side) Stop!bool,
+    check: F,
+) Stop!bool {
+    let shapes = Source { module: SHAPES_MODULE, text: SHAPES }
+    let main = Source { module: MAIN_MODULE, text: MAIN }
+    defer let first_base = Kit.init(alloc)?
+    defer let second_base = Kit.init(alloc)?
+    noise(&second_base)?
+    defer let first_parsed = Parsed.init(alloc, &first_base, &[shapes, main])?
+    defer let second_parsed = Parsed.init(alloc, &second_base, &[main, shapes])?
+    defer let first_session = Session.init(alloc, &first_base, &first_parsed)?
+    defer let second_session = Session.init(alloc, &second_base, &second_parsed)?
+    defer let first_items = first_session.items(alloc, &first_base, &first_parsed)?
+    defer let second_items = second_session.items(alloc, &second_base, &second_parsed)?
+    let first_host = first_session.host(&first_base, &first_parsed, &first_items)
+    let second_host = second_session.host(&second_base, &second_parsed, &second_items)
+    check(
+        alloc,
+        &Side { base: &first_base, host: &first_host },
+        &Side { base: &second_base, host: &second_host },
+    )
+}
+
+// `first_key` and `second_key` name one thing: they save to the same bytes, which load as
+// `second_key` in the second session.
+fn same_key(
+    comptime Q: type,
+    alloc: Allocator,
+    first: &Side,
+    second: &Side,
+    first_key: Q.Key,
+    second_key: Q.Key,
+) Stop!bool {
+    defer var first_bytes = List(u8).init(alloc)
+    defer var second_bytes = List(u8).init(alloc)
+    first.save_key(Q, &first_key, &mut first_bytes)?
+    second.save_key(Q, &second_key, &mut second_bytes)?
+    if first_bytes.as_slice() != second_bytes.as_slice() { return Ok(false) }
+    let Some(loaded) = second.loaded_key(Q, first_bytes.as_slice())? else { return Ok(false) }
+    defer var again = List(u8).init(alloc)
+    second.save_key(Q, &loaded, &mut again)?
+    Ok(again.as_slice() == second_bytes.as_slice())
+}
+
+// `result`, saved by the first session, loads in the second with the same fingerprint.
+fn round_trip(
+    comptime Q: type,
+    alloc: Allocator,
+    first: &Side,
+    second: &Side,
+    result: &Q.Result,
+) Stop!bool {
+    defer var bytes = List(u8).init(alloc)
+    first.save(Q, result, &mut bytes)?
+    let loaded = second.reloaded(Q, alloc, bytes.as_slice())?
+    Ok(loaded.eql(&Q.fingerprint(first.host, result)))
+}
+
+test "item_head: a declaration's key is its path" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(
+                ItemHead,
+                alloc,
+                a,
+                b,
+                DeclKey.from(a.decl(POINT)?),
+                DeclKey.from(b.decl(POINT)?),
+            )
+        })?)?
+}
+
+test "item_body: a declaration's key is its path" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(
+                ItemBody,
+                alloc,
+                a,
+                b,
+                DeclKey.from(a.decl(AREA_FN)?),
+                DeclKey.from(b.decl(AREA_FN)?),
+            )
+        })?)?
+}
+
+test "module_index: a module's key is its path" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(
+                ModuleIndex,
+                alloc,
+                a,
+                b,
+                DeclKey.from(a.decl(SHAPES_MODULE)?),
+                DeclKey.from(b.decl(SHAPES_MODULE)?),
+            )
+        })?)?
+}
+
+test "settings: the one key is empty" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(Settings, alloc, a, b, NoKey.ONE, NoKey.ONE)
+        })?)?
+}
+
+test "module_items: the key is the module's path" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(
+                ModuleItems,
+                alloc,
+                a,
+                b,
+                DeclKey.from(a.decl(MAIN_MODULE)?),
+                DeclKey.from(b.decl(MAIN_MODULE)?),
+            )
+        })?)?
+}
+
+test "lookup: the key is the module's path and the name's text" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let first = Named { scope: a.decl(MAIN_MODULE)?, name: a.sym("shapes")? }
+            let second = Named { scope: b.decl(MAIN_MODULE)?, name: b.sym("shapes")? }
+            same_key(Lookup, alloc, a, b, first, second)
+        })?)?
+}
+
+test "member: the key is the type's text and the name's" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let first = MemberKey { ty: a.ty(POINT_TYPE)?, name: a.sym("x")? }
+            let second = MemberKey { ty: b.ty(POINT_TYPE)?, name: b.sym("x")? }
+            same_key(Member, alloc, a, b, first, second)
+        })?)?
+}
+
+test "signature: the key is the function's path" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(
+                Signature,
+                alloc,
+                a,
+                b,
+                DeclKey.from(a.decl(AREA_FN)?),
+                DeclKey.from(b.decl(AREA_FN)?),
+            )
+        })?)?
+}
+
+test "type_of_decl: the key is the type's text" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(
+                TypeOfDecl,
+                alloc,
+                a,
+                b,
+                TypeKey.from(a.ty(POINT_TYPE)?),
+                TypeKey.from(b.ty(POINT_TYPE)?),
+            )
+        })?)?
+}
+
+test "const_value: the key is the item's text and the slot" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let first = ConstKey { item: .Decl(a.decl(LIMIT)?), slot: 0 }
+            let second = ConstKey { item: .Decl(b.decl(LIMIT)?), slot: 0 }
+            same_key(ConstValue, alloc, a, b, first, second)
+        })?)?
+}
+
+test "satisfies: the key is the two types' texts" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let first = Pair { ty: a.ty(POINT_TYPE)?, iface: a.ty(AREA_TYPE)? }
+            let second = Pair { ty: b.ty(POINT_TYPE)?, iface: b.ty(AREA_TYPE)? }
+            same_key(Satisfies, alloc, a, b, first, second)
+        })?)?
+}
+
+test "error_set: the key is the item's text" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(ErrorSet, alloc, a, b, .Decl(a.decl(AREA_FN)?), .Decl(b.decl(AREA_FN)?))
+        })?)?
+}
+
+test "instance: the key is the template's path and the arguments' texts" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(
+                Instance,
+                alloc,
+                a,
+                b,
+                InstanceKey.from(instance_of(a)?),
+                InstanceKey.from(instance_of(b)?),
+            )
+        })?)?
+}
+
+test "expansion: the key is the macro's text and the arguments' text" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let first = CallKey { macro: .Decl(a.decl(AREA_FN)?), args: a.value("4")? }
+            let second = CallKey { macro: .Decl(b.decl(AREA_FN)?), args: b.value("4")? }
+            same_key(Expansion, alloc, a, b, first, second)
+        })?)?
+}
+
+test "body: the key is the item's text" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(Body, alloc, a, b, .Decl(a.decl(AREA_FN)?), .Decl(b.decl(AREA_FN)?))
+        })?)?
+}
+
+test "checked: an instance key is its template and arguments" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            same_key(Checked, alloc, a, b, .Instance(instance_of(a)?), .Instance(instance_of(b)?))
+        })?)?
+}
+
+test "a key whose declaration is gone loads as nothing" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            defer var bytes = List(u8).init(alloc)
+            a.save_key(Signature, &DeclKey.from(a.decl("app.shapes::gone")?), &mut bytes)?
+            Ok(b.loaded_key(Signature, bytes.as_slice())? is None)
+        })?)?
+}
+
+// `app.shapes::area` with the argument `i32`.
+fn instance_of(side: &Side) Stop!InstanceId {
+    let ctx = side.base.ctx()
+    var reader = Reader.init(&ctx, &side.base.pool, &side.base.decls, "app.shapes::area(i32)")
+    let read = reader.read_fn_ref()
+    _ = ctx.finish()
+    match read? {
+        Some(.Instance(instance)) => Ok(instance),
+        _ => Err(.Bug),
+    }
+}
+
+test "module_items round-trips" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let names = [
+                NamedItem {
+                    name: a.sym("Point")?,
+                    decl: a.decl(POINT)?,
+                    kind: .Const,
+                    vis: Vis.Pub
+                }
+            ]
+            let unnamed = [a.decl(TEST_BLOCK)?]
+            let imports = [
+                Import {
+                    target: a.decl(SHAPES_MODULE)?,
+                    binds: Some(a.sym("shapes")?),
+                    vis: Vis.Private
+                }
+            ]
+            let items = Items { names: &names, unnamed: &unnamed, imports: &imports }
+            round_trip(ModuleItems, alloc, a, b, &items)
+        })?)?
+}
+
+test "signature round-trips" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let sig = signature_of(a, &[param_of(a)?])?
+            round_trip(Signature, alloc, a, b, &sig)
+        })?)?
+}
+
+fn param_of(side: &Side) Stop!Param {
+    Ok(Param {
+        name: Some(side.sym("p")?),
+        ty: Some(side.ty("&app.shapes::Point")?),
+        is_comptime: false,
+        escape: .Never,
+        has_default: false
+    })
+}
+
+fn signature_of(side: &Side, params: []Param) Stop!FnSig {
+    var sig = FnSig.failed(params)
+    sig.result = Some(side.ty("i32")?)
+    sig.form = .InferredSet
+    Ok(sig)
+}
+
+test "type_of_decl round-trips" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let i32_ty = a.ty("i32")?
+            let fields = [
+                Field { name: a.sym("x")?, ty: i32_ty },
+                Field { name: a.sym("y")?, ty: i32_ty },
+            ]
+            let info = [
+                FieldInfo { vis: .Pub, has_default: false },
+                FieldInfo { vis: .Private, has_default: true },
+            ]
+            let members = [
+                MemberRow {
+                    name: a.sym("area")?,
+                    kind: .Method,
+                    decl: a.decl(AREA_FN)?,
+                    vis: .Pub,
+                    derived: false
+                }
+            ]
+            var marks = Marks.PLAIN
+            marks.own_eql = true
+            let decl = TypeDecl {
+                shape: .Struct(StructShape { fields: &fields, repr: .C }),
+                marks,
+                fields: &info,
+                members: &members,
+                release: Some(a.decl(AREA_FN)?),
+            }
+            round_trip(TypeOfDecl, alloc, a, b, &decl)
+        })?)?
+}
+
+test "const_value round-trips" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let constant = Constant { ty: a.ty("i32")?, value: Some(a.value("4i32")?) }
+            round_trip(ConstValue, alloc, a, b, &constant)
+        })?)?
+}
+
+test "error_set round-trips" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let members = [member_of(a)?]
+            round_trip(ErrorSet, alloc, a, b, &Raised { members: &members })
+        })?)?
+}
+
+fn member_of(side: &Side) Stop!ErrorMember {
+    Ok(ErrorMember {
+        source: side.ty("enum app.shapes::Fail")?,
+        variant: side.sym("TooLarge")?,
+        payload: Some(side.ty("usize")?)
+    })
+}
+
+test "instance round-trips" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let sig = InstanceSig {
+                ty: Some(a.ty("fn(&app.shapes::Point) i32")?),
+                sig: signature_of(a, &[param_of(a)?])?,
+                failed: false
+            }
+            round_trip(Instance, alloc, a, b, &sig)
+        })?)?
+}
+
+test "expansion round-trips" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let marks = [USER, Mark.from(2), Mark.from(2)]
+            let origins = [
+                Origin { from_call: true, at: 0 },
+                Origin { from_call: false, at: 14 },
+                Origin { from_call: false, at: 16 },
+            ]
+            let expanded = Expanded {
+                text: "x + 1",
+                marks: &marks,
+                origins: &origins,
+                failed: false
+            }
+            round_trip(Expansion, alloc, a, b, &expanded)
+        })?)?
+}
+
+test "checked round-trips" (alloc: Allocator) {
+    testing.expect(compare(alloc, fn (alloc, a, b) Stop!bool {
+            let raised = [member_of(a)?]
+            let callees = [Item.Decl(a.decl(AREA_FN)?), Item.Instance(instance_of(a)?)]
+            round_trip(
+                Checked,
+                alloc,
+                a,
+                b,
+                &Check { raised: &raised, callees: &callees, failed: false },
+            )
+        })?)?
+}

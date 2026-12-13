@@ -1,0 +1,191 @@
+// sema.queries.cycles: the one diagnostic of a cycle of queries.
+//
+// Exports, each imported by name (`import sema.queries.cycles.report_cycle`): `report_cycle`,
+// `link_decl`.
+//
+// Every member of a cycle gets its query's `recover` value, and exactly one diagnostic is
+// reported for the whole cycle: by the member whose declaration is first in source order (by
+// file path, then item, then node; a member with no syntax after every member with syntax; equal
+// places by their order in the chain).  The chain is the same from every entry point and on every
+// schedule (`sema.query.cycle`), so the reporter and the text are too.  The diagnostic sits at
+// that declaration's name; the stage that sees the cyclic use may add a label at the use later,
+// through the same buffer.  An inferred error set that reaches itself is not an error (5.1):
+// `error_set`'s `recover` reports nothing.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import index.decls.DeclRef
+import sema.queries.body.Body
+import sema.queries.checked.Checked
+import sema.queries.const_value.ConstValue
+import sema.queries.error_set.ErrorSet
+import sema.queries.expansion.Expansion
+import sema.queries.host.Host
+import sema.queries.instance.Instance
+import sema.queries.item_body.ItemBody
+import sema.queries.item_head.ItemHead
+import sema.queries.key.Item
+import sema.queries.lookup.Lookup
+import sema.queries.member.Member
+import sema.queries.module_index.ModuleIndex
+import sema.queries.module_items.ModuleItems
+import sema.queries.satisfies.Satisfies
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import source.span.Span
+import std.mem
+import std.str.fmt
+import types.key.TypeId
+
+/// Reports the cycle's diagnostic when the member being recovered is the one that reports it.
+pub fn report_cycle(db: &Db(Host), cycle: &Cycle) Stop!void {
+    let host = db.host()
+    let Some(reporter) = reporter_of(host, cycle) else { return Ok() }
+    if reporter != cycle.position() { return Ok() }
+    let Some(decl) = link_decl(host, cycle, reporter) else { return Ok() }
+    let alloc = db.ctx().alloc()
+    let name = host.symbols.text(host.decls.segment(decl).name)
+    let at = name_span(db, decl)?
+    let message = message_of(
+        alloc,
+        fmt("{} `{}` depends on itself", subject(cycle.name(reporter)), name).to_string(alloc),
+    )
+    let chain = chain_text(alloc, host, cycle, reporter)?
+    var b = Builder.init(alloc, Code.TypeNotInferred, at, "defined here", message)
+    b.note(message_of(alloc, fmt("the cycle: {}", chain).to_string(alloc)))
+    b.help("break the cycle: compute one of them without using the other")
+    var buf = Buf.for_decl(alloc, host.decls.fingerprint(decl))
+    buf.report(b.finish())
+    db.report(buf)
+}
+
+/// The declaration link `i` of a cycle is about; `None` for a query about no declaration.
+pub fn link_decl(host: &Host, cycle: &Cycle, i: usize) ?DeclId {
+    if cycle.key(ItemHead, i) is Some(key) { return Some(key.id) }
+    if cycle.key(ItemBody, i) is Some(key) { return Some(key.id) }
+    if cycle.key(ModuleIndex, i) is Some(key) { return Some(key.id) }
+    if cycle.key(ModuleItems, i) is Some(key) { return Some(key.id) }
+    if cycle.key(Signature, i) is Some(key) { return Some(key.id) }
+    if cycle.key(Lookup, i) is Some(key) { return Some(key.scope) }
+    if cycle.key(Member, i) is Some(key) { return type_decl(host, key.ty) }
+    if cycle.key(TypeOfDecl, i) is Some(key) { return type_decl(host, key.id) }
+    if cycle.key(Satisfies, i) is Some(key) { return type_decl(host, key.ty) }
+    if cycle.key(ConstValue, i) is Some(key) { return Some(item_decl(host, key.item)) }
+    if cycle.key(ErrorSet, i) is Some(key) { return Some(item_decl(host, *key)) }
+    if cycle.key(Instance, i) is Some(key) { return Some(item_decl(host, .Instance(key.id))) }
+    if cycle.key(Expansion, i) is Some(key) { return Some(item_decl(host, key.macro)) }
+    if cycle.key(Body, i) is Some(key) { return Some(item_decl(host, *key)) }
+    if cycle.key(Checked, i) is Some(key) { return Some(item_decl(host, *key)) }
+    None
+}
+
+/// The declaration of an item: itself, or an instance's template.
+pub fn item_decl(host: &Host, item: Item) DeclId {
+    match item {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
+}
+
+/// The declaration of a nominal type; `None` for a structural type.
+pub fn type_decl(host: &Host, ty: TypeId) ?DeclId {
+    match host.pool.type_key(ty) {
+        .Nominal(key) => Some(key.decl),
+        _ => None,
+    }
+}
+
+// Where a declaration is, for source order: (file path, item, node).
+const Place = struct {
+    path: []u8,
+    item: u32,
+    node: u32,
+
+    fn of(host: &Host, found: &DeclRef) Place {
+        Place { path: host.files.path(found.file), item: found.item.raw(), node: found.node }
+    }
+
+    fn precedes(self: &Place, other: &Place) bool {
+        match mem.compare(u8, self.path, other.path) {
+            .Less => true,
+            .Greater => false,
+            .Equal => self.item < other.item or
+                (self.item == other.item and self.node < other.node),
+        }
+    }
+}
+
+// The link whose declaration is first in source order; `None` when no link has a declaration.
+fn reporter_of(host: &Host, cycle: &Cycle) ?usize {
+    var best: ?(usize, ?Place) = None
+    for i in 0..cycle.len() {
+        let Some(decl) = link_decl(host, cycle, i) else { continue }
+        let place: ?Place = match host.decl_map.find(decl) {
+            Some(found) => Some(Place.of(host, &found)),
+            None => None,
+        }
+        let better = match best {
+            None => true,
+            Some((_, None)) => place is Some(_),
+            Some((_, Some(held))) => if place is Some(mine) { mine.precedes(&held) } else { false },
+        }
+        if better { best = Some((i, place)) }
+    }
+    let (at, _) = best?
+    Some(at)
+}
+
+// The span of a declaration's name: the first token of its node that spells the name, else the
+// node's main token; the declaration's start for a declaration without syntax.
+fn name_span(db: &Db(Host), decl: DeclId) Stop!Pos {
+    let host = db.host()
+    let ctx = db.ctx()
+    let Some(found) = host.items.item(ctx, decl)? else { return Ok(Pos.rel(0, 0)) }
+    let syn = found.syntax
+    let name = host.symbols.text(host.decls.segment(decl).name)
+    var span: Span = syn.token_span(syn.main_token(found.node))
+    for tok in syn.tokens(found.node) {
+        if syn.token_text(tok) == name {
+            span = syn.token_span(tok)
+            break
+        }
+    }
+    Ok(Pos.Abs(span))
+}
+
+// The words before a member's name in the message, by the query it is a member of.
+fn subject(query: []u8) []u8 {
+    if query == ConstValue.NAME { return "the value of" }
+    if query == Signature.NAME { return "the signature of" }
+    if query == TypeOfDecl.NAME { return "the type" }
+    if query == Instance.NAME { return "the instance of" }
+    if query == Expansion.NAME { return "the expansion of the macro" }
+    "the meaning of"
+}
+
+// The chain as text, in `alloc`, from link `first` on: each member's declaration name (its
+// query's name for a member about no declaration), then the first again.
+fn chain_text(alloc: Allocator, host: &Host, cycle: &Cycle, first: usize) Stop![]u8 {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    if cycle.len() == 0 { return Ok(text.leak()) }
+    for step in 0..cycle.len() + 1 {
+        let i = (first + step) % cycle.len()
+        if step > 0 { text.extend_from_slice(" -> ")? }
+        let name = match link_decl(host, cycle, i) {
+            Some(decl) => host.symbols.text(host.decls.segment(decl).name),
+            None => cycle.name(i),
+        }
+        text.push(b'`')?
+        text.extend_from_slice(name)?
+        text.push(b'`')?
+    }
+    Ok(text.leak())
+}

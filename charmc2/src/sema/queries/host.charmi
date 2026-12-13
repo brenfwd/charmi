@@ -1,0 +1,197 @@
+// sema.queries.host: what every compute function shares, and the map of the query declarations.
+//
+// Exports, each imported by name (`import sema.queries.host.Host`): `Host`.
+//
+// `Host` is the read-only context of a session's queries: the intern pool, the declaration paths,
+// the symbols, the files and their indexes, the module graph, the settings, the syntax of items
+// (`sema.queries.items`) and the trees waiting to be lowered (`sema.queries.pending`).  A compute
+// function reads it through `db.host()`; it changes nothing but the append-only tables (the pool,
+// the paths, the symbols) and the table of pending trees, which no result depends on.  What a
+// result needs from the host it must reach through an INPUT query, so that the engine sees the
+// read.
+//
+// THE DECLARATIONS
+// ----------------
+//
+// One module per query, declarations only; the owner registers the compute function.  `Item` is
+// `Decl(DeclId) | Instance(InstanceId)`: a declaration, or one in the environment of compile-time
+// arguments (`sema.queries.key`).  Every key is 4 to 12 bytes of ids; `save_key` writes a
+// declaration as its path text and a type, value or instance in the text form of `types.text`,
+// so equal things have equal key bytes in every session; `load_key` reads them back and gives
+// `None` when a path no longer names a declaration.
+//
+//   slot  query         key                        result                              store
+//   0     item_head     DeclId                     the declaration's kind and the      Volatile
+//                                                  hash of its tokens outside bodies
+//   1     item_body     DeclId                     the hash of its body's tokens       Volatile
+//   2     module_index  DeclId (a module)          the hash of the file's name table   Volatile
+//                                                  and imports
+//   3     settings      ()                         the hash of target, features,       Volatile
+//                                                  options, profile and mode
+//   4     module_items  DeclId (a module)          `ModuleItems`                       Value
+//   5     lookup        (module DeclId, Sym)       `Lookup`                            Proof
+//   6     member        (TypeId, Sym)              `Member`                            Proof
+//   7     signature     DeclId (a function)        `Signature`                         Value
+//   8     type_of_decl  TypeId (a nominal type)    `TypeDecl`                          Value
+//   9     const_value   (Item, slot)               `ConstValue`                        Value
+//   10    satisfies     (TypeId, TypeId)           `Satisfies`                         Proof
+//   11    error_set     Item (a function)          `ErrorSet`                          Value
+//   12    instance      InstanceId                 `Instance`                          Value
+//   13    expansion     (Item, ValueId)            `Expansion`                         Value
+//   14    body          Item                       `Body`                              Proof
+//   15    checked       Item                       `Checked`                           Value
+//
+// The first four are the inputs: they read the host and nothing else, cost a table read, and are
+// what an edit changes.  `Value`: computing may run the interpreter or a chain of other queries
+// and the result is small, so a later process loads it; `Proof`: cheap to make again from loaded
+// values (`lookup`, `member`, `satisfies`), or large and wanted only when its body changed
+// (`body`: unchanged functions are served from the object cache by fingerprint).
+//
+// module_items   The module's declarations after item-level macros and compile-time
+//                conditionals: its names (name, declaration, kind, visibility as written), its
+//                unnamed items and its imports.  Reads `module_index`, and for an item the index
+//                deferred, `item_head`, `expansion` and `const_value`.  Fingerprint: per name
+//                its text, path, kind and visibility, and the imports; no body, no position.
+//                Cycle: the items evident from the index alone.
+// lookup         What a name that is not a local means in a module (7): one declaration, module
+//                or built-in, or the candidates and why none fits (not visible, ambiguous,
+//                shadowed).  A name written in a quote is asked in the macro's module.  Reads
+//                `module_items` of the module and of what it imports, `settings`.  Fingerprint:
+//                the target's path and kind, the candidates and their reasons.  Cycle: not found.
+// member         The one member lookup: for a receiver type and a name, a field, method,
+//                associated item, variant, interface member, built-in method, method macro or
+//                reflection member, with its visibility and the dereference and borrow steps
+//                taken; or why there is none.  Reads `type_of_decl`, `satisfies`, `signature`
+//                (the receiver's form).  Fingerprint: the member's kind, path or number, type
+//                and steps.  Cycle: no member.
+// signature      A function's parameters (name, type, compile-time, variadic, promise,
+//                default), result (with the marks for an inferred set and an `impl` result),
+//                calling convention and attributes; whether it is a macro, `extern`, has a
+//                body.  What depends on compile-time parameters is `None` here and resolved by
+//                `instance`.  Reads `item_head`, `lookup`, `member`, `type_of_decl`,
+//                `const_value`.  Fingerprint: all of it by names and stable hashes.  Cycle: the
+//                same with error types.
+// type_of_decl   What a nominal type is made of: its `types.facts.Shape` and `Marks`, per field
+//                its visibility, default and annotations, its member table (name, kind,
+//                declaration, visibility; derived members marked), its release method.  The key
+//                is the type, which the pool makes from the declaration and the arguments.
+//                Reads `item_head`, `lookup`, `const_value`, `type_of_decl` of other types.
+//                Fingerprint: the shape, marks and tables by names and stable hashes.  Cycle: a
+//                shape without fields or cases.
+// const_value    The type and frozen value of a constant (slot 0), of the N-th default of a
+//                declaration's parameters or fields (slot N), or of an instance called with
+//                compile-time arguments only (how type functions are memoized).  Reads
+//                `item_head`, `body` of the initializer and of every function the evaluation
+//                runs, and whatever those ask.  Fingerprint: the stable hashes of type and
+//                value.  Cycle: no value.
+// satisfies      Whether a type satisfies an interface: yes with, per member in view order, the
+//                function, default method or constant that fills it; or the first member that
+//                is missing or does not fit and why.  Reads `type_of_decl`, `member`,
+//                `signature`, `satisfies` of embedded interfaces.  Fingerprint: the answer, the
+//                fillers' paths, the failing member.  Cycle: no.
+// error_set      The members of a function's inferred error set in the order 5.1 gives: source
+//                enum, variant, payload.  Reads the function's own error sources and the
+//                `error_set` of the callees whose sets flow in.  Fingerprint: the members by
+//                source path and variant name.  Cycle: the least set over the component
+//                (`sema/errset` computes it in `recover`).
+// instance       A generic instance: the function type and the signature with the arguments in
+//                place.  Reads `signature` of the template, `const_value`, `satisfies` (bounds).
+//                Fingerprint: the instance's stable hash and the signature's.  Cycle: failed.
+// expansion      The syntax a macro call expands to, parsed, with the hygiene context of each
+//                token and the map back to the macro and the call.  The key is the macro and
+//                the frozen argument values (code values carry their own positions), so equal
+//                calls share one expansion.  Reads `body` of the macro and of what it calls.
+//                Fingerprint: token kinds, texts and contexts; no position.  Cycle: an empty
+//                expansion.
+// checked        The one check of an item's code in a revision: the error sources its code
+//                raises itself, the callees whose inferred sets flow into its own, and whether
+//                checking failed.  The typed tree it makes is parked in `Pending` for `body`;
+//                it is in no result.  Reads `item_body`, `item_head` and every query above for
+//                what the code names.  Fingerprint: the sources and callees by stable hashes,
+//                the flag.  Cycle: failed, nothing raised.
+// body           The CIR functions of a declaration's code (its own, then one per closure in
+//                source order), each with its content hash; the facts for tools when the session
+//                records them; whether checking failed.  Reads `checked` and `error_set`, then
+//                lowers the parked tree (or checks again when it is gone: the diagnostics are
+//                `checked`'s, never reported twice).
+//                Fingerprint: the functions' hashes, the facts' hash, the failure flag.  Cycle:
+//                failed, no function.
+//
+// Each `recover` returns the value above and asks nothing on the cycle.  Exactly one diagnostic
+// is reported per cycle, by the member whose declaration is first in source order
+// (`sema.queries.cycles`), at that declaration's name: the chain is the same from every entry
+// point and on every schedule, so the output is too.  The stage that sees the cyclic use may add
+// a label to it later through the same buffer.
+//
+// AFTER AN EDIT TO ONE FUNCTION BODY
+// ----------------------------------
+//
+// Only `item_body(f)` changes among the inputs: the head hash covers the tokens of a declaration
+// outside every body block, and the module's name table does not see bodies.  So:
+//   - `module_items`, `lookup`, `member`, `signature`, `type_of_decl`, `satisfies`, `instance`
+//     never read a body hash: validated green, not computed;
+//   - `checked(f)` and `body(f)` are computed again, `f` checked once (and the same for each
+//     instance of `f` that is reached); its callers are not, because a caller reads
+//     `signature(f)` and `error_set(f)`, never `checked(f)` or `body(f)`;
+//   - `error_set(f)` is computed again when `f` infers its set (it reads `checked(f)`), and its
+//     users stay green when the set is the same;
+//   - `const_value` and `expansion` are computed again only when the evaluation ran `f`, and
+//     their users stay green when the value or the tokens are the same.
+// In a live session that is one body job plus one record read per reached node; in a new
+// process the `Value` results `f`'s body asks for are loaded, and nothing else is computed.
+
+import base.decl.DeclId
+import base.decl.Decls
+import base.symbols.Symbols
+import index.decls.DeclMap
+import index.graph.ModuleGraph
+import index.modules.Modules
+import project.settings.Settings
+import sema.queries.items.ItemSource
+import sema.queries.pending.Pending
+import source.files.Files
+import std.testing.expect
+import types.pool.Pool
+
+/// What every compute function of a session reads, through `db.host()`.
+pub const Host = struct {
+    /// The intern pool of types, values and instances.
+    pub pool: &Pool,
+    /// The paths of declarations.
+    pub decls: &Decls,
+    pub symbols: &Symbols,
+    pub files: &Files,
+    /// Each module's index and fingerprints.
+    pub modules: &Modules,
+    /// What the index knows of each declaration a file writes.
+    pub decl_map: &DeclMap,
+    pub graph: &ModuleGraph,
+    pub settings: &Settings,
+    /// The syntax of declarations.
+    pub items: &ItemSource,
+    /// The typed trees checked and not yet lowered.
+    pub pending: &Pending,
+    /// The session compiles `test` blocks and sees `pub(test)` items.
+    pub testing: bool,
+    /// The session records facts for tools in the results of `body`.
+    pub facts: bool,
+
+    /// Whether `decl` is a declaration of this revision: one a file declares, or a module.
+    pub fn exists(self: &Host, decl: DeclId) bool {
+        self.decl_map.find(decl) is Some(_) or self.modules.index_of(decl) is Some(_)
+    }
+}
+
+test "the host and what it points to are shared by the workers" {
+    expect Pool.sync
+    expect Decls.sync
+    expect Symbols.sync
+    expect Files.sync
+    expect Modules.sync
+    expect DeclMap.sync
+    expect ModuleGraph.sync
+    expect Settings.sync
+    expect Pending.sync
+    expect ItemSource.sync
+    expect Host.send and Host.sync
+}

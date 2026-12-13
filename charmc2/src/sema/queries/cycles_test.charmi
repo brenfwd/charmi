@@ -1,0 +1,111 @@
+// sema.queries.cycles_test: one diagnostic per cycle, the same from every entry point.
+//
+// `const_value` is computed here by a stand-in that asks for the other constant of the module, so
+// `B` and `A` form a cycle.  Entered at `A` or at `B`, the engine reports exactly one diagnostic,
+// by `B` (first in source order), at `B`'s name.
+
+import base.decl.Segment
+import base.stop.Stop
+import diag.buf.Buf
+import jobs.pool.Config
+import jobs.pool.Pool
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.const_value.Constant
+import sema.queries.cycles.item_decl
+import sema.queries.host.Host
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.Source
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import std.str.fmt
+import std.testing
+import std.time
+import types.key.ERROR
+import types.kit.Kit
+
+const PAIR: []u8 = "const B: i32 = A + 1\nconst A: i32 = B + 1\n"
+
+// The value of a constant of `PAIR`: the value of the other one.
+fn chase(db: &Db(Host), key: &ConstKey) Stop!Constant {
+    let host = db.host()
+    let decl = item_decl(host, key.item)
+    let other = if host.symbols.text(host.decls.segment(decl).name) == "A" { "B" } else { "A" }
+    let Some(module) = host.decls.parent(decl) else { return Err(.Bug) }
+    let segment = Segment.item(host.symbols.intern(other)?)
+    let next = host.decls.intern(host.symbols, Some(module), segment)?
+    Ok(*db.get(ConstValue, ConstKey { item: .Decl(next), slot: 0 })?)
+}
+
+// What the engine reports when it is asked for the constant `entry` first: one line per
+// diagnostic (message, place, notes), and the value it gave.
+fn reported(alloc: Allocator, entry: []u8, out: &mut List(u8)) Stop!Constant {
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.pair", text: PAIR }])?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    let key = ConstKey { item: .Decl(Session.decl(&base, entry)?), slot: 0 }
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(1),
+        &base.symbols,
+        &base.cancelled,
+        &clock,
+        None,
+    )?
+    defer var engine = Engine(Host).init(Limits {})?
+    engine.provide(ConstValue, chase)?
+    let shared = &engine
+    let host_ref = &host
+    let value = pool.run(Constant, fn |shared, host_ref, key| (job) Stop!Constant {
+        let db = Db(Host).init(shared, host_ref, job)?
+        defer db.finish()
+        Ok(*db.get(ConstValue, key)?)
+    })?
+    engine.diagnostics(alloc, fn |alloc, out| (buf) Stop!void { describe(alloc, buf, out) })?
+    Ok(value)
+}
+
+// Appends a line per diagnostic of `buf` to `out`, and frees `buf`.
+fn describe(alloc: Allocator, buf: Buf, out: &mut List(u8)) Stop!void {
+    defer buf.deinit()
+    for d in buf.as_slice() {
+        out.extend_from_slice(d.message)?
+        if d.primary is Some(label) {
+            match label.at {
+                .Abs(span) => {
+                    let Ok(text) = fmt(" at {}..{}", span.lo, span.hi).to_string(alloc) else {
+                        return Err(.OutOfMemory)
+                    }
+                    defer text.deinit()
+                    out.extend_from_slice(text.as_bytes())?
+                },
+                .Rel(_) => out.extend_from_slice(" at a relative place")?,
+            }
+        }
+        for note in d.notes {
+            out.extend_from_slice("; ")?
+            out.extend_from_slice(note)?
+        }
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+test "a cycle is reported once, by its first member in source order, from either entry" (
+    alloc: Allocator,
+) {
+    defer var from_a = List(u8).init(alloc)
+    defer var from_b = List(u8).init(alloc)
+    let first = reported(alloc, "app.pair::A", &mut from_a)?
+    let second = reported(alloc, "app.pair::B", &mut from_b)?
+    testing.expect(first.value is None and first.ty == ERROR and second.value is None)?
+    let expected: []u8 =
+        "the value of `B` depends on itself at 6..7; the cycle: `B` -> `A` -> `B`\n"
+    testing.expect_eq(expected, from_a.as_slice())?
+    testing.expect_eq(expected, from_b.as_slice())?
+}
