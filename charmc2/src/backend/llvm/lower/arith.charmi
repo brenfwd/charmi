@@ -27,6 +27,7 @@ import cir.inst.CastKind
 import cir.inst.ObligationKind
 import cir.inst.UnaryOp
 import types.key.TypeId
+import types.key.ValueId
 
 /// What arithmetic does with a type's values (of its lanes, for a vector).
 pub const Scalar = enum {
@@ -425,23 +426,37 @@ fn to_range(l: &mut Lower, ctx: &Ctx, x: &In, to: TypeId, a: Value) Stop!void {
     let .Range(r) = x.s.types.key(to) else { return Ok() }
     let signed = scalar_kind(ctx, x, to)? is .Int(_, true)
     let t = l.b.type_of(ctx, &mut l.m, a)?
-    let (.Int(lo), .Int(hi)) = (
-        x.s.types.pool.value_key(r.lo),
-        x.s.types.pool.value_key(r.hi),
-    ) else {
-        return Err(ctx.bug("llvm lower: a range whose bounds are not integers"))
+    let bits = l.m.int_bits(ctx, t)?
+    // A bound past every value of the type holds for all of them and is not compared: a start
+    // below `i128`, an end one past the type's largest value (2^128 for a `u128`).
+    var ok: ?Value = None
+    if range_bound(ctx, x, r.lo, signed)? is Some(start) {
+        let low = l.const_int(ctx, t, start)?
+        ok = Some(l.b.cmp(ctx, &mut l.m, if signed { .Sge } else { .Uge }, a, low)?)
     }
-    let low = l.const_int(ctx, t, lo.bits)?
-    let ok_low = l.b.cmp(ctx, &mut l.m, if signed { .Sge } else { .Uge }, a, low)?
-    // The upper bound may be one past the type's largest value: then only the lower one holds.
-    let ok = if fits(hi.bits, l.m.int_bits(ctx, t)?, signed) {
-        let high = l.const_int(ctx, t, hi.bits)?
-        let ok_high = l.b.cmp(ctx, &mut l.m, if signed { .Slt } else { .Ult }, a, high)?
-        l.b.binary(ctx, &mut l.m, .And, ok_low, ok_high, Flags.NONE)?
-    } else {
-        ok_low
+    if range_bound(ctx, x, r.hi, signed)? is Some(end) and fits(end, bits, signed) {
+        let high = l.const_int(ctx, t, end)?
+        let below = l.b.cmp(ctx, &mut l.m, if signed { .Slt } else { .Ult }, a, high)?
+        ok = Some(
+            if ok is Some(above) {
+                l.b.binary(ctx, &mut l.m, .And, above, below, Flags.NONE)?
+            } else {
+                below
+            },
+        )
     }
-    check(l, ctx, ok, .RangeFit)
+    let Some(holds) = ok else { return Ok() }
+    check(l, ctx, holds, .RangeFit)
+}
+
+// A range bound as 128 bits: a `comptime_int` past `i128` (a big value) is one for an unsigned
+// type below 2^128; `None` for one past every 128-bit value of the type.
+fn range_bound(ctx: &Ctx, x: &In, bound: ValueId, signed: bool) Stop!?u128 {
+    match x.s.types.pool.value_key(bound) {
+        .Int(int) => Ok(Some(int.bits)),
+        .Big(big) => Ok(if signed { None } else { big.as_u128() }),
+        _ => Err(ctx.bug("llvm lower: a range whose bounds are not integers")),
+    }
 }
 
 // True when the 128-bit value `v` (sign-extended when `signed`) fits `bits` bits.
