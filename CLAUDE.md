@@ -28,7 +28,7 @@ systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwap
 - Exit 137 is a memory kill and prints no summary: a missing summary is a crash to investigate, never "still
   running".
 
-## Context budget (mandatory)
+## Small output (mandatory)
 
 An agent's cost is turns x context size: every turn re-reads the whole conversation.  Use `./x`, not raw shell:
 
@@ -49,10 +49,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 - **One lookup call per question.**  Name what you need first, then one call:
   `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration of 8+ lookups goes to a small,
   cheap search agent that returns `file:line` conclusions.
-- **Small and short.**  One unit of work is one reviewable change: about 2 hours and 100 turns, or 4 hours and 200
-  for a cross-cutting one.  Stay well inside your model's context window.  At the budget, or once the conversation
-  has been summarized: finish any build or test already started, commit and push what is verified, report what is
-  left, and end.  Never present untested work as done.
+- **One unit of work is one reviewable change**, finished by the agent that started it: there is no turn or
+  context budget.  Commit and push what is verified as you go.  Never present untested work as done.
 - **Reports**: 25 lines at most, the status of each part of the task with its evidence; name log files, do not
   paste them.
 - **Hooks (Claude Code)** refuse shell edits of repository files (`sed -i`, inline python) and foreground waits,

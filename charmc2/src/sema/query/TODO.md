@@ -1,6 +1,7 @@
 # sema/query/: the query engine
 
-Layer 5.  Depends on: `base`, `diag`.  Milestone 1, first in `sema/`.  It knows nothing about the language.
+Layer 5.  Depends on: `base`, `diag`, `jobs`.  Milestone 1, first in `sema/`.  It knows nothing about the
+language.
 
 ## Surface
 
@@ -12,7 +13,10 @@ Layer 5.  Depends on: `base`, `diag`.  Milestone 1, first in `sema/`.  It knows 
   own code turns that into its diagnostic and a recovery result.  The engine never deadlocks and never recurses
   without bound: computations run on an explicit stack per worker.
 - **Concurrency**: any worker may call `get`.  Two workers asking for the same key compute it once; the second
-  waits for the first (or helps run other jobs while waiting).  Results are immutable once stored.
+  waits for the first through the job pool's `wait` (which runs the producer if it is still queued, helps only
+  inside the producer's subtree, and otherwise sleeps with its slot handed on).  A cycle on the worker's own
+  stack is detected here before waiting; a cycle across workers comes back from `wait` as its `Cycle` result with
+  the chain of jobs, and becomes the same `Cycle` value.  Results are immutable once stored.
 - **Diagnostics** produced while computing a result are stored with it and reported once, however many users
   the result has.
 - **Fingerprints and reuse**: each result has a fingerprint of its *value*.  With a previous session's table
@@ -36,6 +40,7 @@ Layer 5.  Depends on: `base`, `diag`.  Milestone 1, first in `sema/`.  It knows 
   reports with the right chain, early cut-off, reuse from a saved table after each kind of change.
 - A stress test: 16 workers request overlapping keys of a deep random graph; every key is computed exactly once
   and all results equal the sequential run's.
-- A cancellation test: cancelling during a long computation returns within a millisecond-scale bound and leaves
-  the table consistent.
+- A cancellation test: after the session is cancelled during a long computation, the computation makes at most
+  a fixed, counted number of further `get` calls before `Cancelled` comes back, and the table is consistent (no
+  assertion on a duration).
 - Cost recorded: cached `get` under 50 ns, on one core.
