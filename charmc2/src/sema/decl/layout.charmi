@@ -1,0 +1,87 @@
+// sema.decl.layout: the `layout_of` query, where the bytes of a type are.
+//
+// Exports, each imported by name (`import sema.decl.layout.layout_of`): `layout_of`.
+//
+// The compute of `sema.queries.layout_of`.  It asks for the layout of each part the type holds by
+// value (`Layouts.parts_of`), through the query, so the engine memoizes every part and finds a type
+// that holds itself; then drafts the type once from those answers (`Layouts.layout_given`).  Only
+// the type's own facts are read here (its shape, from `type_of_decl`): the parts' facts are the
+// business of their own queries.
+
+import base.stop.Stop
+import base.store.Store
+import sema.queries.host.Host
+import sema.queries.key.TypeKey
+import sema.queries.layout_of.LayoutOf
+import sema.queries.target.session_target
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import types.classify.Types
+import types.facts.Table
+import types.key.TypeId
+import types.layout.Fields
+import types.layout.Given
+import types.layout.Layout
+import types.layout.Layouts
+import types.layout.Parts
+import types.layout.Sized
+
+/// The layout of the type `key` on the session's target.
+pub fn layout_of(db: &Db(Host), key: &TypeKey) Stop!Sized {
+    let host = db.host()
+    let ctx = db.ctx()
+    defer var facts = Table.init(ctx.alloc())
+    if host.pool.type_key(key.id) is .Nominal(_) {
+        let parts = db.get(TypeOfDecl, TypeKey.from(key.id))?
+        facts.define(key.id, parts.shape, parts.marks)?
+    }
+    answer(db, key.id, &facts)
+}
+
+// The answer with its slices copied into the session's store: the answer of `Layouts` points to
+// the slices of the drafts of one computation, which end with it.
+fn kept_in(store: &Store, @noescape made: &Sized) Stop!Sized {
+    let layout = match *made {
+        .Fits(layout) => layout,
+        .TooLarge(size) => return Ok(.TooLarge(size)),
+        .Endless => return Ok(.Endless),
+    }
+    let parts = match layout.parts {
+        .Empty => Parts.Empty,
+        .Scalar(prim) => .Scalar(prim),
+        .Vector(vector) => .Vector(vector),
+        .Fields(fields) => .Fields(Fields {
+            offsets: store.keep(u64, fields.offsets)?,
+            order: store.keep(u32, fields.order)?
+        }),
+        .Array(elements) => .Array(elements),
+        .Tagged(tagged) => .Tagged(tagged),
+        .Niched(niche) => .Niched(niche),
+    }
+    Ok(.Fits(Layout { size: layout.size, align: layout.align, niche: layout.niche, parts }))
+}
+
+// The layout of `ty`, whose own facts are in `facts`, from the answers for its parts.
+fn answer(db: &Db(Host), ty: TypeId, facts: &Table) Stop!Sized {
+    let host = db.host()
+    let ctx = db.ctx()
+    let target = session_target(db)?
+    let layouts = Layouts.init(Types.init(host.pool, facts), &target, host.layouts)
+    defer var parts = List(TypeId).init(ctx.alloc())
+    layouts.parts_of(ctx, ty, &mut parts)?
+    defer var given = List(Given).init(ctx.alloc())
+    for part in parts.as_slice() {
+        match *db.get(LayoutOf, TypeKey.from(part))? {
+            .Fits(layout) => given.push(Given {
+                ty: part,
+                size: layout.size as u128,
+                align: layout.align,
+                niche: layout.niche
+            })?,
+            .TooLarge(size) => given.push(Given { ty: part, size, align: 1, niche: None })?,
+            .Endless => return Ok(.Endless),
+        }
+    }
+    let made = layouts.layout_given(ctx, ty, given.as_slice())?
+    kept_in(host.layouts, &made)
+}

@@ -1,0 +1,227 @@
+// sema.decl.layout_test: the `layout_of` query answers what `Layouts.layout` answers, computes each
+// type once however deep the nesting and whichever type is asked first, and survives a cycle.
+//
+// Exports: nothing; this module holds tests.
+//
+// The work is counted, not timed: after the facts of every type are known, `Stats.computed` is the
+// number of `layout_of` computes, one per type that is not a scalar or a pointer, and each drafts
+// its type once from its parts' answers.  `Layouts.layout` redrafts every part per question, so
+// a chain of n types asked type by type is n^2/2 drafts.
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.decl.provide.provide
+import sema.queries.facts.ensure_facts
+import sema.queries.host.Host
+import sema.queries.key.TypeKey
+import sema.queries.kit_test.Parsed
+import sema.queries.kit_test.Session
+import sema.queries.kit_test.Source
+import sema.queries.kit_test.provide_inputs
+import sema.queries.kit_test.run
+import sema.queries.layout_of.LayoutOf
+import sema.queries.target.session_target
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.resolve.provide.provide as provide_resolve
+import sema.tyexpr.declared.declared_type
+import sema.tyexpr.stand_in_test.provide_const_value
+import std.str
+import std.testing
+import types.classify.Types
+import types.facts.Table
+import types.key.TypeId
+import types.kit.Kit
+import types.layout.Layout
+import types.layout.Layouts
+import types.layout.Sized
+
+const MIXED: []u8 = @embed_file("layout_mixed.src")
+
+// The names of the types of `MIXED`.
+const NAMES: [_][]u8 = ["Leaf", "Pair", "Kind", "Id", "Holder", "Packed", "Empty"]
+
+// Whether two answers say the same: sizes, alignments, niches and where every part is.
+fn same(a: &Sized, b: &Sized) bool {
+    match (*a, *b) {
+        (.Fits(x), .Fits(y)) => same_layout(&x, &y),
+        (.TooLarge(x), .TooLarge(y)) => x == y,
+        (.Endless, .Endless) => true,
+        _ => false,
+    }
+}
+
+fn same_layout(x: &Layout, y: &Layout) bool {
+    if x.size != y.size or x.align != y.align { return false }
+    let niches = match (x.niche, y.niche) {
+        (Some(p), Some(q)) => p.offset == q.offset and p.bytes == q.bytes and p.value == q.value,
+        (None, None) => true,
+        _ => false,
+    }
+    if not niches { return false }
+    match (x.parts, y.parts) {
+        (.Fields(p), .Fields(q)) => p.offsets == q.offsets and p.order == q.order,
+        (.Array(p), .Array(q)) => p.stride == q.stride and p.len == q.len,
+        (.Tagged(p), .Tagged(q)) => p.tag == q.tag and p.payload == q.payload,
+        (.Scalar(p), .Scalar(q)) => p == q,
+        (.Empty, .Empty) => true,
+        (.Niched(p), .Niched(q)) => p.offset == q.offset and p.value == q.value,
+        _ => false,
+    }
+}
+
+// The count of types of `entries` whose query answer equals `Layouts.layout`'s.
+fn compare(db: &Db(Host), entries: []DeclId) Stop!usize {
+    var agreeing: usize = 0
+    for decl in entries {
+        let Some(ty) = declared_type(db, decl)? else { return Err(.Bug) }
+        let asked = *db.get(LayoutOf, TypeKey.from(ty))?
+        if agrees_with_direct(db, ty, &asked)? { agreeing += 1 }
+    }
+    Ok(agreeing)
+}
+
+// Whether `Layouts.layout` of `ty`, over a table of every type it reaches, is `asked`.
+fn agrees_with_direct(db: &Db(Host), ty: TypeId, @noescape asked: &Sized) Stop!bool {
+    let host = db.host()
+    let target = session_target(db)?
+    defer var facts = Table.init(db.ctx().alloc())
+    ensure_facts(db, &mut facts, ty, db.ctx().alloc())?
+    let layouts = Layouts.init(Types.init(host.pool, &facts), &target, host.layouts)
+    let direct = layouts.layout(db.ctx(), ty)?
+    Ok(same(asked, &direct))
+}
+
+// An engine with the computes this directory's tests ask through.
+fn with_engine() Stop!Engine(Host) {
+    var engine = Engine(Host).init(Limits {})?
+    errdefer engine.deinit()
+    provide_inputs(&mut engine)?
+    provide(&mut engine)?
+    provide_resolve(&mut engine)?
+    provide_const_value(&mut engine)?
+    Ok(engine)
+}
+
+test "layout_of answers what Layouts.layout answers, for scalars, aggregates, enums, options and niches" (
+    alloc: Allocator,
+) {
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.main", text: MIXED }])?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = with_engine()?
+    defer var entries = List(DeclId).init(alloc)
+    for name in NAMES { entries.push(declaration(alloc, &base, name)?)? }
+    let wanted = entries.as_slice()
+    let agreeing = run(usize, alloc, &base, &engine, &host, fn |wanted| (db) Stop!usize {
+        compare(db, wanted)
+    })?
+    testing.expect_eq(NAMES.len, agreeing)?
+}
+
+// The declaration of the constant `name` of `app.main`.
+fn declaration(alloc: Allocator, base: &Kit, name: []u8) Stop!DeclId {
+    defer var path = List(u8).init(alloc)
+    path.extend_from_slice("app.main.")?
+    path.extend_from_slice(name)?
+    Session.decl(base, path.as_slice())
+}
+
+// How many nested types the chain test builds.
+const CHAIN: usize = 100
+
+// `const S0 = struct { x: i32 }` and, for each k up to `n`, `const Sk = struct { inner: S(k-1), pad: u8 }`.
+fn chain_text(alloc: Allocator, n: usize) Stop!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice("const S0 = struct { x: i32 }\n")?
+    var digits: [20]u8 = [0] ** 20
+    for k in 1..n + 1 {
+        out.extend_from_slice("const S")?
+        out.extend_from_slice(str.fmt_u64(&mut digits, k as u64))?
+        out.extend_from_slice(" = struct { inner: S")?
+        out.extend_from_slice(str.fmt_u64(&mut digits, (k - 1) as u64))?
+        out.extend_from_slice(", pad: u8 }\n")?
+    }
+    Ok(out)
+}
+
+// The facts of the types of `entries` (`type_of_decl`), so that what is counted next is the layouts.
+fn know_types(db: &Db(Host), entries: []DeclId) Stop!void {
+    for decl in entries {
+        let Some(ty) = declared_type(db, decl)? else { return Err(.Bug) }
+        _ = db.get(TypeOfDecl, TypeKey.from(ty))?
+    }
+    Ok()
+}
+
+// The layout of the type `decl` declares.
+fn ask_layout(db: &Db(Host), decl: DeclId) Stop!usize {
+    let Some(ty) = declared_type(db, decl)? else { return Err(.Bug) }
+    let .Fits(layout) = *db.get(LayoutOf, TypeKey.from(ty))? else { return Err(.Bug) }
+    Ok(layout.size as usize)
+}
+
+test "a chain of nested types costs one layout compute per type, and none the second time" (
+    alloc: Allocator,
+) {
+    defer let text = chain_text(alloc, CHAIN)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, &[
+        Source {
+            module: "app.main",
+            text: text.as_slice()
+        }
+    ])?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = with_engine()?
+    defer var entries = List(DeclId).init(alloc)
+    var digits: [20]u8 = [0] ** 20
+    for k in 0..CHAIN + 1 {
+        defer var name = List(u8).init(alloc)
+        name.push(b'S')?
+        name.extend_from_slice(str.fmt_u64(&mut digits, k as u64))?
+        entries.push(declaration(alloc, &base, name.as_slice())?)?
+    }
+    let wanted = entries.as_slice()
+    run(void, alloc, &base, &engine, &host, fn |wanted| (db) Stop!void { know_types(db, wanted) })?
+    let known = engine.stats().computed
+    // Outermost first: every part is asked for through the query, once.
+    let outer = wanted.get(CHAIN) ?? return Err(.Bug)
+    let size = run(usize, alloc, &base, &engine, &host, fn |outer| (db) Stop!usize {
+        ask_layout(db, *outer)
+    })?
+    testing.expect_eq((CHAIN + 1) as u64, engine.stats().computed - known)?
+    testing.expect_eq(CHAIN + 1 + 3, size)?
+    let again = engine.stats().computed
+    run(usize, alloc, &base, &engine, &host, fn |wanted| (db) Stop!usize {
+        ask_layout(db, *(wanted.get(0) ?? return Err(.Bug)))
+    })?
+    testing.expect_eq(again, engine.stats().computed)?
+}
+
+test "a type on a cycle gets an answer: the query is cycle-safe" (alloc: Allocator) {
+    let text: []u8 = "const A = struct { x: i32, b: B }\nconst B = struct { a: ?A }\n"
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.main", text }])?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = with_engine()?
+    let a = declaration(alloc, &base, "A")?
+    let b = declaration(alloc, &base, "B")?
+    let sizes = run((usize, usize), alloc, &base, &engine, &host, fn |a, b| (db) Stop!(
+        usize,
+        usize,
+    ) {
+        Ok((ask_layout(db, a)?, ask_layout(db, b)?))
+    })?
+    let (from_a, from_b) = sizes
+    testing.expect_eq(from_a, from_b)?
+}
