@@ -68,3 +68,36 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
   generic types written as type functions (`sema/body`, the evaluator).
 - Found by probing programs (owners named): a `const` whose value is not a type (`ConstValue` is not provided by the wiring: `sema/consteval`), `for` over a
   slice (`sema/body` part 6), generic types as type functions (evaluator).
+
+## M3: std through the new compiler (what remains)
+
+`charmc check` of a program that imports std now loads `$CHARMI_STDLIB` as the `std` package (the program's
+view has the `std` root after its own; the autoloaded modules of `sema.builtin.prelude.AUTOLOAD` are started)
+and checks the program's own functions.  `CHARMC_SURVEY=1 charmc check FILE` (`driver/build/survey.charmi`)
+asks every function of every loaded package in its own run and prints the stops grouped by reason, with the
+first function of each; `CHARMC_SURVEY=TEXT` limits it to functions whose path contains TEXT and prints each.
+Last survey (2,547 functions of std; 766 check and lower clean), by owner module, most roots first:
+
+- `sema/generic` + `sema/body` (body part 6): 943 "the definition-time check of this generic function" (first
+  `std.bench::keep`), 16 "generic functions" (`std.collections.small::check_inline_and_spill`).
+- `sema/errset` + `sema/decl` (inferred sets, `!T`): 655 "the shape of an inferred error set" (`type_of_decl` of
+  a nominal `.ErrorSet`, first `std.collections::str_keys_in`: every caller of a `!T` function), 11 "inferred
+  error sets and `impl fn` results" (`body/job.charmi function_code`, first `std.collections::str_keys`;
+  also the `main` of `examples/01_hello.charmi`), 3 ICE of the same shape (`std.io::target_ring`).  Needs: the `error_set`
+  compute and its registration, `BodyFrame` form `.InferredSet` in `body_root`, `cx.raise`/`cx.flows_from`.
+- `sema/body` loops: 27 "for over arrays, slices and iterators" (`std.bench::config`; `examples/07_arrays_slices.charmi`).
+- `sema/body` calls: 47 "a built-in constructor of this name" (`std.collections::List.sort_by`), 13 "the
+  default of an associated constant" (`std.io::OpError.format`), 1 "an associated item named as a value"
+  (`std.time.tzif::interval_at`), 10 "type declarations written as values" (`std.sync.cancel::Cancel.cancel`),
+  2 "types written as values" (`std.heap.gpa::Gpa.allocator`).
+- `sema/body` statements: 38 "a declaration where a value is expected" (`std.collections::list_helpers`: a
+  `test`-style item inside a body), 1 "string patterns" (`std.time.core::parse_nanos`).
+- `sema/consteval`/`sema/macro`/`sema/closure`: 7 "the compile-time-only built-in types"
+  (`std.math::kind_is`), 2 "types written in a macro expansion" (`std.meta::RfPair.deinit`), 1 `comptime for`
+  (`std.meta.build::shape_named`), 4 "embedded files and assert_free" (`std.time.tzdata::version`).
+- Open: `match lib.CONST { 5 => .., _ => .. }` over a module constant gives "no tree" with no diagnostic
+  (`sema/pattern`); some survey roots stop as a bug that a lone run of the same root does not (`std.heap.gpa::state_at`
+  in a full survey, clean alone): a stale reason or a state left by an earlier stop, to find.
+- `driver/session` `run_roots`: the serial retry after a real stop re-asks every root; a lowering whose parked
+  tree is gone now checks again (`sema/wire/body.charmi take_tree`), which may report the check's diagnostics a
+  second time (not probed).
