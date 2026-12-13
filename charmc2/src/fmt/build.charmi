@@ -63,6 +63,11 @@ pub const Builder = linear struct {
     pub alloc: Allocator,
     docs: List(DocId),
     parents: List(u32),
+    // Per node: its first and its last token, looked up once.
+    firsts: List(u32),
+    lasts: List(u32),
+    // Per token: one past its last byte, scanned once.
+    tok_ends: List(u32),
     // Per token: how many gaps up to and including the one before it hold a comment.
     commented: List(u32),
     // Tokens whose trailing comment a list writes.
@@ -97,6 +102,9 @@ pub const Builder = linear struct {
             alloc,
             docs: List(DocId).init(alloc),
             parents: List(u32).init(alloc),
+            firsts: List(u32).init(alloc),
+            lasts: List(u32).init(alloc),
+            tok_ends: List(u32).init(alloc),
             commented: List(u32).init(alloc),
             after_taken,
             before_taken,
@@ -117,6 +125,9 @@ pub const Builder = linear struct {
             alloc: _,
             docs,
             parents,
+            firsts,
+            lasts,
+            tok_ends,
             commented,
             after_taken,
             before_taken,
@@ -127,6 +138,9 @@ pub const Builder = linear struct {
         doc.deinit()
         docs.deinit()
         parents.deinit()
+        firsts.deinit()
+        lasts.deinit()
+        tok_ends.deinit()
         after_taken.deinit()
         before_taken.deinit()
     }
@@ -134,9 +148,24 @@ pub const Builder = linear struct {
     // Records every node's parent; gives every node the empty document for now.
     fn link(self: &mut Builder) AllocError!void {
         let count = self.syn.tree.node_count()
-        for _ in 0..count {
+        let tokens = self.syn.tree.token_count() as usize
+        self.parents.reserve(count as usize)?
+        self.docs.reserve(count as usize)?
+        self.firsts.reserve(count as usize)?
+        self.lasts.reserve(count as usize)?
+        self.tok_ends.reserve(tokens)?
+        self.commented.reserve(tokens)?
+        // About four parts of the document per token.
+        self.doc.reserve(4 * tokens)?
+        for raw in 0..count {
             self.parents.push(u32.MAX)?
             self.docs.push(self.doc.empty())?
+            let node = Node.try_from(raw) ?? break
+            self.firsts.push(self.syn.tree.first_token(node).raw())?
+            self.lasts.push(self.syn.tree.last_token(node).raw())?
+        }
+        for raw in 0..self.syn.tree.token_count() {
+            self.tok_ends.push(self.syn.token_end(tok_at(raw)))?
         }
         for raw in 0..count {
             let node = Node.try_from(raw) ?? break
@@ -209,10 +238,25 @@ pub const Builder = linear struct {
     pub fn tkind(self: &Builder, tok: Tok) TokenKind { self.syn.token_kind(tok) }
 
     /// The first token of `node`.
-    pub fn first(self: &Builder, node: Node) Tok { self.syn.tree.first_token(node) }
+    pub fn first(self: &Builder, node: Node) Tok {
+        tok_at(*(self.firsts.get(node.raw() as usize) ?? return self.syn.tree.first_token(node)))
+    }
 
     /// The last token of `node`.
-    pub fn last(self: &Builder, node: Node) Tok { self.syn.tree.last_token(node) }
+    pub fn last(self: &Builder, node: Node) Tok {
+        tok_at(*(self.lasts.get(node.raw() as usize) ?? return self.syn.tree.last_token(node)))
+    }
+
+    /// One past the last byte of `tok`.
+    pub fn end_of(self: &Builder, tok: Tok) u32 {
+        *(self.tok_ends.get(tok.raw() as usize) ?? return self.syn.token_end(tok))
+    }
+
+    /// The bytes of `tok`.
+    pub fn text_of(self: &Builder, tok: Tok) []u8 {
+        let lo = self.syn.tree.token_start(tok) as usize
+        self.syn.bytes.slice(lo, self.end_of(tok) as usize) ?? ""
+    }
 
     /// The token after `tok`.
     pub fn next_tok(self: &Builder, tok: Tok) Tok { self.syn.token_after(tok, 1) }
@@ -250,7 +294,7 @@ pub const Builder = linear struct {
 
     /// The offset where the gap before `tok` starts: the end of the token before it.
     pub fn gap_start(self: &Builder, tok: Tok) u32 {
-        if tok.raw() == 0 { 0 } else { self.syn.token_end(tok_at(tok.raw() - 1)) }
+        if tok.raw() == 0 { 0 } else { self.end_of(tok_at(tok.raw() - 1)) }
     }
 
     /// The number of line breaks in `bytes[lo .. hi)`.
@@ -267,6 +311,12 @@ pub const Builder = linear struct {
 
     /// True when the gap before `tok` holds a comment.
     pub fn has_comment(self: &Builder, tok: Tok) bool {
+        let raw = tok.raw() as usize
+        // `commented` is filled once by `link`; before that, the gap is scanned.
+        if self.commented.get(raw) is Some(upto) {
+            let before = if raw == 0 { 0 } else { *(self.commented.get(raw - 1) ?? &0) }
+            return *upto > before
+        }
         var comments = self.syn.trivia(tok)
         comments.next() is Some(_)
     }
@@ -336,7 +386,7 @@ pub const Builder = linear struct {
     /// Pushes `tok` with its comments.
     pub fn tok(self: &mut Builder, tok: Tok) AllocError!void {
         if not self.before_taken.contains(tok.raw() as usize) { self.leading(tok)? }
-        self.doc.push_text(self.syn.token_text(tok))?
+        self.doc.push_text(self.text_of(tok))?
         let raw = tok.raw() as usize
         if not self.after_taken.contains(raw) and not self.ends.contains(raw) {
             self.trailing(tok)?
@@ -386,6 +436,7 @@ pub const Builder = linear struct {
         to: u32,
         end_line: bool,
     ) AllocError!void {
+        if not self.has_comment(tok) { return Ok() }
         var comments = self.syn.trivia(tok)
         var last: ?u32 = None
         var index: u32 = 0
@@ -450,6 +501,7 @@ pub const Builder = linear struct {
     /// Pushes the comment that trails `tok`, if any.
     pub fn trailing(self: &mut Builder, tok: Tok) AllocError!void {
         let next = tok_at(tok.raw() + 1)
+        if not self.has_comment(next) { return Ok() }
         var comments = self.syn.trivia(next)
         let comment = comments.next() ?? return Ok()
         if not self.is_trailing(next, comment) { return Ok() }
@@ -518,7 +570,7 @@ pub const Builder = linear struct {
     /// The document of `piece`: a child's, or the token's text.
     pub fn doc_of_piece(self: &mut Builder, piece: Piece) AllocError!DocId {
         match piece {
-            .Tok(tok) => self.doc.text(self.syn.token_text(tok)),
+            .Tok(tok) => self.doc.text(self.text_of(tok)),
             .Kid(node) => Ok(self.doc_of(node)),
         }
     }
