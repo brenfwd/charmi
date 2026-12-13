@@ -20,6 +20,12 @@ import cir.inst.BorrowKind
 import diag.buf.Buf
 import diag.diagnostic.Pos
 import index.hygiene.USER
+import sema.closure.uses.capture_place
+import sema.closure.uses.capture_value
+import sema.closure.uses.is_foreign_capture
+import sema.closure.uses.is_outside
+import sema.closure.uses.report_uncaptured
+import sema.closure.written.code_decl as written_code_decl
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
@@ -49,17 +55,16 @@ import types.key.ValueId
 import types.pool.Pool
 
 /// The declaration the checked code is written in: the item itself, or the template of an instance.
-pub fn code_decl(cx: &Cx) DeclId {
-    match cx.item() {
-        .Decl(decl) => decl,
-        .Instance(instance) => cx.host().pool.instance_key(instance).template,
-    }
-}
+pub fn code_decl(cx: &Cx) DeclId { written_code_decl(cx) }
 
 /// The name at `at` read as a value, converted to `want`.
 pub fn name_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     match cx.binding(at) {
         Some(.Local(local)) => {
+            if is_outside(cx, local)? {
+                report_uncaptured(cx, at)?
+                return cx.error_node(at)
+            }
             let read = load_local(cx, at, local)?
             cx.convert(read, want)
         },
@@ -67,7 +72,13 @@ pub fn name_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
             let made = cx.node(cx.pool().type_of(value), at, .Const(Const { value, decl: None }))?
             cx.convert(made, want)
         },
-        Some(.Capture(_)) => Err(cx.unimplemented("closure captures")),
+        Some(.Capture(n)) => {
+            if is_foreign_capture(cx, at, n)? {
+                report_uncaptured(cx, at)?
+                return cx.error_node(at)
+            }
+            capture_value(cx, at, n, want)
+        },
         Some(.Failed) => cx.error_node(at),
         None => item_value(cx, at, want),
     }
@@ -75,9 +86,12 @@ pub fn name_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 
 /// The name at `at` used as a place: a local's storage, or the value given storage (`Temp`).
 pub fn name_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
-    if cx.binding(at) is Some(.Local(local)) {
+    if cx.binding(at) is Some(.Local(local)) and not is_outside(cx, local)? {
         let ty = cx.tree().local(local).ty
         return cx.node(ty, at, .Local(local))
+    }
+    if cx.binding(at) is Some(.Capture(n)) and not is_foreign_capture(cx, at, n)? {
+        return capture_place(cx, at, n)
     }
     let value = name_value(cx, at, Expect.infer())?
     if cx.tree().ty(value) == ERROR { return Ok(value) }
@@ -111,7 +125,9 @@ fn item_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
 // The symbol the name at `at` spells.
 fn name_of(cx: &Cx, at: Node) Stop!Sym {
     let syn = cx.source().syntax
-    cx.ctx().symbols.intern(syn.token_text(syn.main_token(at)))
+    // The name of a capture is its last token (`var x`, `&mut x`).
+    let tok = if syn.kind(at) == .Capture { syn.tree.last_token(at) } else { syn.main_token(at) }
+    cx.ctx().symbols.intern(syn.token_text(tok))
 }
 
 // The declaration `decl` named as a value.

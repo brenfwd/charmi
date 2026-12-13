@@ -25,6 +25,7 @@ import base.sym.Sym
 import cir.inst.BorrowKind
 import diag.diagnostic.Pos
 import diag.diagnostic.message_of
+import sema.body.access.require_mutable_call
 import sema.body.access.require_unsafe
 import sema.body.early.guard_operands
 import sema.body.generic_call.generic_call
@@ -34,6 +35,8 @@ import sema.body.words.Report
 import sema.body.words.source_text
 import sema.body.words.span_pos
 import sema.body.words.type_text
+import sema.closure.identity.CallShape
+import sema.closure.identity.call_shape
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -43,9 +46,12 @@ import sema.queries.key.DeclKey
 import sema.queries.signature.Signature
 import sema.tt.ids.NodeId
 import sema.tt.node.Block
+import sema.tt.node.Borrow
 import sema.tt.node.Call
 import sema.tt.node.Callee
 import sema.tt.node.Const
+import sema.tt.node.Load
+import sema.tt.node.Use
 import syntax.tree.Node
 import types.key.ERROR
 import types.key.TypeId
@@ -147,16 +153,17 @@ pub fn value_call(
     args: []Node,
     want: Expect,
 ) Stop!NodeId {
-    let value = cx.value(callee, Expect.infer())?
-    let ty = cx.tree().ty(value)
+    let place = cx.place(callee, .Read)?
+    let ty = cx.tree().ty(place)
     if ty == ERROR {
         check_loosely(cx, args)?
         return cx.error_node(at)
     }
+    if call_shape(cx, ty)? is Some(shape) {
+        return closure_call(cx, at, callee, place, shape, args, want)
+    }
+    let value = read_place(cx, callee, place)?
     let .Fn(key) = cx.pool().type_key(ty) else {
-        if cx.pool().type_key(ty) is .Nominal(nominal) and nominal.kind == .Closure {
-            return Err(cx.unimplemented("calls of closures"))
-        }
         report_not_callable(cx, callee, ty)?
         check_loosely(cx, args)?
         return cx.error_node(at)
@@ -179,6 +186,81 @@ pub fn value_call(
         })?
     }
     finish_call(cx, &site, formals.as_slice(), None, .Value(value), key.result, want)
+}
+
+// The value held in `place`: the value itself when `place` only gives it storage, else a read.
+fn read_place(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!NodeId {
+    if cx.tree().node(place) is .Temp(value) { return Ok(value) }
+    let ty = cx.tree().ty(place)
+    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+    cx.node(ty, at, .Load(Load { place, mode }))
+}
+
+// A call of the closure held in `place`: its function is the callee and the closure its first
+// argument, by reference or by value as the closure's function takes it (spec 3.3).
+fn closure_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    place: NodeId,
+    shape: CallShape,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let held = cx.tree().ty(place)
+    let receiver = match shape.receiver {
+        .Value => read_place(cx, callee, place)?,
+        .Shared => closure_borrow(cx, callee, place, held, .Shared)?,
+        .Exclusive => {
+            let word = if shape.changes is Some(.RefMut) { "`&mut`" } else { "`var`" }
+            if not require_mutable_call(cx, callee, place, word)? {
+                check_loosely(cx, args)?
+                return cx.error_node(at)
+            }
+            closure_borrow(cx, callee, place, held, .Reserved)?
+        },
+    }
+    let .Fn(key) = cx.pool().type_key(shape.call) else {
+        return Err(cx.ctx().bug("callee: a closure whose call type is no function type"))
+    }
+    let site = CallSite {
+        at,
+        shown: source_text(cx, cx.scratch(), callee),
+        args,
+        owner: None,
+        variadic: false,
+        checked: &[]
+    }
+    defer var formals = List(Formal).init(cx.scratch())
+    for (i, param) in key.params.enumerate() {
+        formals.push(Formal {
+            ty: param.ty,
+            name: None,
+            has_default: false,
+            index: i.truncate(u32)
+        })?
+    }
+    finish_call(
+        cx,
+        &site,
+        formals.as_slice(),
+        Some(receiver),
+        .Fn(shape.function),
+        key.result,
+        want,
+    )
+}
+
+// The borrow of the closure in `place` that its call takes.
+fn closure_borrow(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    held: TypeId,
+    kind: BorrowKind,
+) Stop!NodeId {
+    let ty = cx.pool().ref_to(held, kind != BorrowKind.Shared)?
+    cx.node(ty, at, .Borrow(Borrow { place, kind, implicit: true }))
 }
 
 /// T0102: the value `callee` of type `ty` is no function.

@@ -1,0 +1,112 @@
+// sema.body.closure_test: closures cost their own check and nothing that grows with the others.
+//
+// Exports: nothing; this module holds tests.
+//
+// The work is counted, not timed (`Stats.computed`, the number of results computed by a compute
+// function).  `K` functions each make and call one closure that captures a parameter: each added
+// function adds the same work (its own check and what that reads), so the work is linear in the
+// number of closures, and no closure makes a declaration besides its own.
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.body.job.provide
+import sema.decl.fixtures_test.split
+import sema.decl.sig.signature
+import sema.decl.typedecl.type_of_decl
+import sema.generic.instance.provide as provide_instances
+import sema.iface.provide.provide as provide_iface
+import sema.queries.checked.Checked
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.kit_test.Parsed
+import sema.queries.kit_test.Session
+import sema.queries.kit_test.provide_inputs
+import sema.queries.kit_test.run
+import sema.queries.module_items.ModuleItems
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.resolve.kit_test.indexed_items
+import sema.resolve.provide.provide as provide_resolve
+import sema.tyexpr.stand_in_test.provide_const_value
+import std.mem
+import std.testing
+import types.kit.Kit
+
+// What checking every function of a module cost.
+const Work = struct {
+    computed: u64,
+    instances: usize,
+}
+
+// The source: `callers` functions that each make and call a closure.
+fn source(alloc: Allocator, callers: usize) Stop!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for i in 0..callers {
+        out.extend_from_slice("fn caller")?
+        push_number(&mut out, i)?
+        out.extend_from_slice(
+            "(a: u8) u8 {\n    let c = fn |a| (x: u8) u8 { x + a }\n    c(a)\n}\n",
+        )?
+    }
+    Ok(out)
+}
+
+// Appends `n` as two letters, a name no other number shares (below 676).
+fn push_number(out: &mut List(u8), n: usize) Stop!void {
+    out.push(b'a' + (n / 26).truncate(u8))?
+    out.push(b'a' + (n % 26).truncate(u8))?
+    Ok()
+}
+
+// Checks every caller; the work that took.
+fn work(alloc: Allocator, callers: usize) Stop!Work {
+    defer let text = source(alloc, callers)?
+    defer var sources = split(alloc, text.as_slice())?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    engine.provide(ModuleItems, indexed_items)?
+    engine.provide(Signature, signature)?
+    engine.provide(TypeOfDecl, type_of_decl)?
+    provide_resolve(&mut engine)?
+    provide_const_value(&mut engine)?
+    provide(&mut engine)?
+    provide_instances(&mut engine)?
+    provide_iface(&mut engine)?
+    let first = sources.as_slice().get(0) ?? return Err(.Bug)
+    let module = Session.decl(&base, first.module)?
+    run(void, alloc, &base, &engine, &host, fn |module| (db) Stop!void {
+        check_module(db, module)
+    })?
+    Ok(Work {
+        computed: engine.stats().computed,
+        instances: host.pool.instance_count()
+    })
+}
+
+// Checks the callers of `module`.
+fn check_module(db: &Db(Host), module: DeclId) Stop!void {
+    let host = db.host()
+    for named in db.get(ModuleItems, DeclKey.from(module))?.names {
+        if mem.starts_with(host.symbols.text(named.name), "caller") {
+            _ = db.get(Checked, .Decl(named.decl))?
+        }
+    }
+    Ok()
+}
+
+test "each closure adds the same work and makes no instance" (alloc: Allocator) {
+    let few = work(alloc, 5)?
+    let more = work(alloc, 10)?
+    let most = work(alloc, 15)?
+    testing.expect_eq(0usize, most.instances)?
+    testing.expect_eq(more.computed - few.computed, most.computed - more.computed)?
+}

@@ -1,0 +1,279 @@
+// sema.body.closure_args: the function argument of a built-in method: `map`, `consume`,
+// `ok_or_else`, `map_err`, `or_else_back`.
+//
+// Exports, each imported by name (`import sema.body.closure_args.closure_argument`): `Wanted`,
+// `wanted`, `closure_argument`, `closure_result`.
+//
+// Each row says what the function is called with: `map` on an option or a result takes the payload
+// (`Some`, `Ok` or `Err`), `ok_or_else` nothing, `consume` and `or_else_back` take the payload and
+// return `void`.  A closure literal is checked first, so that its own types are known: `consume`
+// and `or_else_back` give it the expected `fn(P) void` (its parameter may be left out), the others
+// give none, as the installed compiler does (an untyped parameter of a `map` closure is T0003).  The
+// function's own type is then compared with what the row calls it with, with the words of the
+// installed compiler: T0101 for a wrong number of parameters, T0001 for a wrong parameter type, a
+// result that must be `void`, or a value that is no function.
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.body.block.with_default
+import sema.body.words.Report
+import sema.body.words.type_text
+import sema.builtin.methods.Form
+import sema.closure.identity.callable_sig
+import sema.closure.literal.closure_against
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.tt.ids.NodeId
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.FnKey
+import types.key.OK_CASE
+import types.key.Param
+import types.key.TypeId
+import types.key.VOID
+
+/// What a built-in method calls its function argument with.
+pub const Wanted = struct {
+    /// The method's name, for the messages.
+    pub method: []u8,
+    /// The one argument the function is called with; `None` for no argument.
+    pub payload: ?TypeId,
+    /// The case the payload is of, as the messages name it: `Some`, `Ok`, `Err`.
+    pub case: []u8,
+    /// The function's result must be `void`, and a closure is checked against `fn(P) void`.
+    pub dropped: bool,
+    /// The row's words for a value that is no function: what it needs, and what to write.
+    pub needs: []u8,
+    pub example: []u8,
+}
+
+const MAP_EXAMPLE: []u8 = "pass a function or closure, e.g. `opt.map(double)`"
+
+/// What the form `form` of `method` called on `subject` calls its function with; `None` for a
+/// subject that is not of the form's kind.
+pub fn wanted(cx: &Cx, form: Form, method: []u8, subject: TypeId) ?Wanted {
+    let pool = cx.pool()
+    match form {
+        .OptionMap | .OptionConsume => {
+            let .Option(inner) = pool.type_key(subject) else { return None }
+            let dropped = form == Form.OptionConsume
+            Some(Wanted {
+                method,
+                payload: Some(inner),
+                case: "Some",
+                dropped,
+                needs: if dropped { " that takes the `Some` payload" } else { "" },
+                example: if dropped { "write `consume(fn (x) { .. })`" } else { MAP_EXAMPLE }
+            })
+        },
+        .OptionOkOrElse => Some(Wanted {
+            method,
+            payload: None,
+            case: "None",
+            dropped: false,
+            needs: " that makes the error",
+            example: "write `ok_or_else(fn () { .. })`, or `ok_or(e)` for an error value"
+        }),
+        .ResultMap(case) => {
+            let .ErrorUnion(sides) = pool.type_key(subject) else { return None }
+            let ok = case == OK_CASE
+            Some(Wanted {
+                method,
+                payload: Some(if ok { sides.ok } else { sides.err }),
+                case: if ok { "Ok" } else { "Err" },
+                dropped: false,
+                needs: "",
+                example: MAP_EXAMPLE
+            })
+        },
+        .OrElseBack => {
+            let .ErrorUnion(sides) = pool.type_key(subject) else { return None }
+            let .Tuple(parts) = pool.type_key(sides.err) else { return None }
+            let back = parts.get(1)?
+            Some(Wanted {
+                method,
+                payload: Some(*back),
+                case: "Err",
+                dropped: true,
+                needs: " that takes the handed-back value",
+                example: "write `or_else_back(fn (b) { .. })`"
+            })
+        },
+        _ => None,
+    }
+}
+
+/// The result type of the function `node`: what a `?R`, `E!R` or `R!T` row is made of.
+pub fn closure_result(@noescape cx: &mut Cx, node: NodeId) Stop!?TypeId {
+    let ty = cx.tree().ty(node)
+    let Some(sig) = callable_sig(cx, ty)? else { return Ok(None) }
+    Ok(Some(sig.result))
+}
+
+/// The function argument `arg` of a built-in method that calls it as `want` says, of a receiver
+/// of the type `subject`; an `Error` node after a report.
+pub fn closure_argument(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    want: Wanted,
+    subject: TypeId,
+) Stop!NodeId {
+    let node = if is_closure_literal(cx, arg) {
+        let expected = expected_type(cx, want)?
+        closure_against(cx, arg, expected)?
+    } else {
+        let value = cx.value(arg, Expect.infer())?
+        with_default(cx, value)?
+    }
+    let ty = cx.tree().ty(node)
+    if ty == ERROR { return Ok(node) }
+    let Some(sig) = callable_sig(cx, ty)? else {
+        report_not_callable(cx, arg, want, ty)?
+        return cx.error_node(arg)
+    }
+    let given: usize = if want.payload is Some(_) { 1 } else { 0 }
+    if sig.arity != given {
+        report_arity(cx, arg, want, sig.arity, given)?
+        return cx.error_node(arg)
+    }
+    if want.payload is Some(payload) and sig.first is Some(first) and first != payload {
+        report_parameter(cx, arg, want, subject, first, payload)?
+        return cx.error_node(arg)
+    }
+    if want.dropped and sig.result != VOID {
+        report_result(cx, arg, want, sig.result)?
+        return cx.error_node(arg)
+    }
+    Ok(node)
+}
+
+fn is_closure_literal(cx: &Cx, arg: Node) bool {
+    match cx.source().syntax.kind(arg) {
+        .Closure => true,
+        _ => false,
+    }
+}
+
+// `fn(P) void` for a row whose function result is dropped; none for the others.
+fn expected_type(@noescape cx: &mut Cx, want: Wanted) Stop!?TypeId {
+    if not want.dropped { return Ok(None) }
+    let Some(payload) = want.payload else { return Ok(None) }
+    let host = cx.host()
+    let params = [Param { ty: payload, escape: .May }]
+    let key = FnKey { params: &params, result: VOID, conv: .Charmi, variadic: false }
+    Ok(Some(host.pool.intern_type(cx.ctx(), host.decls, .Fn(key))?))
+}
+
+// T0001: the argument is no function.
+fn report_not_callable(@noescape cx: &mut Cx, arg: Node, want: Wanted, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let text = fmt("`{}` needs a function or closure{}, found `{}`", want.method, want.needs, shown)
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: "not callable",
+        message: message_of(alloc, text.to_string(alloc)),
+        help: Some(want.example)
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0101: the function takes another number of parameters than the row calls it with.
+fn report_arity(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    want: Wanted,
+    has: usize,
+    given: usize,
+) Stop!void {
+    let alloc = cx.scratch()
+    let taking = if given == 0 { "no arguments" } else { "1 argument" }
+    let text = fmt(
+        "the function passed to `{}` must take {}, but it takes {}",
+        want.method,
+        taking,
+        has,
+    )
+    let label = if given == 0 {
+        "called with no arguments when the option is `None`"
+    } else {
+        message_of(alloc, fmt("called with the `{}` payload", want.case).to_string(alloc))
+    }
+    let help = if given == 0 {
+        "use a function that takes no parameters, e.g. `fn() u32`"
+    } else {
+        "use a function with exactly one parameter, e.g. `fn(x: u32) u32`"
+    }
+    let report = Report {
+        code: .WrongArgumentCount,
+        at: cx.pos(arg),
+        label,
+        message: message_of(alloc, text.to_string(alloc)),
+        help: Some(help)
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0001: the function's parameter is not the payload.
+fn report_parameter(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    want: Wanted,
+    subject: TypeId,
+    has: TypeId,
+    payload: TypeId,
+) Stop!void {
+    let alloc = cx.scratch()
+    let have = type_text(cx, alloc, has)?
+    let need = type_text(cx, alloc, payload)?
+    let text = if want.dropped {
+        fmt(
+            "the function passed to `{}` takes `{}`, but it is called with the `{}` payload, a `{}`",
+            want.method,
+            have,
+            want.case,
+            need,
+        ).to_string(alloc)
+    } else {
+        let whole = type_text(cx, alloc, subject)?
+        let held = message_of(
+            alloc,
+            fmt("the `{}` payload of `{}` is `{}`", want.case, whole, need).to_string(alloc),
+        )
+        fmt("the function passed to `{}` takes `{}`, but {}", want.method, have, held).to_string(
+            alloc,
+        )
+    }
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: message_of(alloc, fmt("expected a function taking `{}`", need).to_string(alloc)),
+        message: message_of(alloc, text),
+        help: Some("use a function whose parameter has that type")
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0001: a function whose result would be dropped.
+fn report_result(@noescape cx: &mut Cx, arg: Node, want: Wanted, result: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, result)?
+    let text = fmt(
+        "the function passed to `{}` must return `void`, but it returns `{}`",
+        want.method,
+        shown,
+    )
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: "its result would be dropped",
+        message: message_of(alloc, text.to_string(alloc)),
+        help: Some("discard it in the closure with `let _ = ..` if that is meant")
+    }
+    report.send(cx)
+    Ok()
+}
