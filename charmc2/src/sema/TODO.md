@@ -66,8 +66,8 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   shared context (pool, declarations, module graph, settings); `Db(Host)` is the per-job handle that holds the
   asking computation's frame stack.  A compute function is `fn(db: &Db(Host), key: &Q.Key) Stop!Q.Result` and
   asks through `db.get(Q, key)`.  It may not hand its `get`s to jobs it spawns.
-- A query declaration is a type (`Key`, `Result`, `NAME`, `SLOT`, `STORE`, `VERSION`, and the hooks
-  `fingerprint`, `save_key`, `load_key`, `recover`, `save`/`load`).  All declarations live in `sema/queries/`
+- A query declaration is a type (`Key`, `Result`, `KeyCodec`, `INFO`, and the hooks `fingerprint`,
+  `recover`, `save`/`load`; `sema.query.decl`).  All declarations live in `sema/queries/`
   (declarations only, no compute functions), which every stage may import; a stage registers its compute
   function with `engine.provide(Q, f)`.  This is how a stage asks for a result a later stage computes.
 - Cycles: every member of a cycle gets the result of its declaration's `recover(db, &key, &Cycle)` and nothing
