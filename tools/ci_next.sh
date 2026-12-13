@@ -8,3 +8,4 @@ export CHARMI_X_NO_SLICE
 ./x next check
 ./x next test
 ./x next lint
+./x next fmt

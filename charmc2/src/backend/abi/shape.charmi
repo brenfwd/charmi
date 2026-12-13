@@ -1,0 +1,226 @@
+// backend.abi.shape: the full description of one call under a convention, as the lowering of a
+// call and of a function's parameters (native and LLVM) read it.
+//
+// Exports, each imported by name (`import backend.abi.shape.CallShape`): `Signature`, `Ext`,
+// `Piece`, `Run`, `Buffer`, `CallShape`.
+//
+// A call is classified into pieces: each piece moves some bytes of one argument (or of the
+// result) in one `backend.abi.parts.Part`.  The parts are the machine-level vocabulary a LIR call
+// lists; a piece adds what the lowering needs to fill or read that part with ordinary
+// instructions: which bytes of the value it carries, how a narrow integer is extended, the width
+// and alignment of a stack slot, and whether the part carries the address of a copy instead of
+// the bytes themselves.
+//
+// Numbering: argument parts and result parts are separate sequences.  `Int(k)` of an argument is
+// the k-th integer argument register, `Int(k)` of a result the k-th integer result register (on
+// x86-64 `rax` then `rdx`).  On wasm32 there are no registers: `k` is the index of the
+// WebAssembly parameter (of the result, for a result), and `Int` and `Float` share that one
+// numbering.  A `Stack` offset counts from the stack pointer at the call; for wasm32's variadic
+// arguments it counts from the start of the buffer they are stored in.
+//
+// A by-value aggregate in the stack area (System V's class MEMORY) is one `Stack` piece that
+// covers the whole value.  An aggregate passed by reference is one piece with `copy` set: the
+// caller copies the value to memory of its own and passes the address in the piece's part.
+
+import backend.abi.parts.CallInfo
+import backend.abi.parts.Conv
+import backend.abi.parts.Part
+import base.stop.Stop
+import std.str
+import std.testing.expect
+import types.key.TypeId
+
+/// The types a call is classified from.
+pub const Signature = struct {
+    /// The type of each argument, the variadic arguments of a variadic call included.
+    pub params: []TypeId,
+    /// The type of the result.
+    pub result: TypeId,
+    /// The callee's convention.
+    pub conv: Conv,
+    /// For a call of a C function with a variable argument list: how many leading parameters are
+    /// named.  The rest are the call's variadic arguments, which `sema` has already promoted by
+    /// C's default argument promotions (an `f32` became an `f64`, a narrower integer an `i32`).
+    pub fixed: ?u32,
+}
+
+/// What the caller does to an integer before it travels.
+pub const Ext = enum(u8) {
+    /// Nothing: the bits above `bytes` are unspecified.
+    None,
+    /// Sign-extended to 32 bits (C's `signext`: System V, Apple arm64, wasm32).
+    Sign,
+    /// Zero-extended to 32 bits (C's `zeroext`; `bool` too).
+    Zero,
+    /// A 64-bit `usize` or `isize` passed as wasm32's 32-bit `size_t` / `ssize_t` (spec 10.4): an
+    /// argument saturates to 32 bits, a result is extended back to 64.
+    SizeT,
+}
+
+/// One piece of a value and where it travels.  24 bytes.
+pub const Piece = struct {
+    /// Where the piece travels.
+    pub part: Part,
+    /// The first byte of the value the piece carries.
+    pub offset: u32,
+    /// How many bytes of the value, from `offset`, it carries; for a `copy`, the size of the value.
+    pub bytes: u32,
+    /// The size and alignment of the slot of a `Stack` part; 0 for a register.
+    pub slot_size: u32,
+    /// The alignment of the slot of a `Stack` part; 0 for a register.
+    pub slot_align: u8,
+    /// What the caller does to an integer before it travels.
+    pub ext: Ext,
+    /// The part carries the address of a copy of the whole value that the caller made.
+    pub copy: bool,
+}
+
+/// The pieces of one argument or of the result: `CallShape.pieces[start..start + len]`, in the
+/// order of their offsets.  None: a zero-sized value, which nothing carries.
+pub const Run = struct {
+    /// The index of the first piece.
+    pub start: u32,
+    /// How many pieces.
+    pub len: u32,
+}
+
+/// wasm32's buffer of variadic arguments: the caller stores them in memory of its own, each at
+/// its alignment, and passes the buffer's address as one more parameter.
+pub const Buffer = struct {
+    /// Where the address travels: the parameter after the named ones.
+    pub pointer: Part,
+    /// The end of the last argument in it.
+    pub bytes: u32,
+    /// The largest alignment of an argument in it.
+    pub align: u32,
+}
+
+/// A call classified under its convention.  The slices live as long as the store `classify` was
+/// given.
+pub const CallShape = struct {
+    /// The convention of the callee.
+    pub conv: Conv,
+    /// Every piece of the call: the arguments' in order, then the result's.
+    pub pieces: []Piece,
+    /// The run of each argument.
+    pub params: []Run,
+    /// The run of the result; empty when it travels in memory.
+    pub result: Run,
+    /// Where the address of a result returned in memory travels: `Int(0)` where it is integer
+    /// argument 0 (System V, which also returns it as integer result 0, and wasm32), `Sret` on
+    /// AAPCS64 and Apple arm64.
+    pub result_pointer: ?Part,
+    /// The bytes of the stack argument area the call fills: past the end of its last slot.
+    pub stack_bytes: u32,
+    /// The callee takes a variable argument list.
+    pub variadic: bool,
+    /// System V's variadic calls: how many float registers the call uses, which the caller puts
+    /// in `al`.
+    pub float_registers: ?u8,
+    /// wasm32's variadic calls: the buffer of variadic arguments.
+    pub buffer: ?Buffer,
+
+    /// The pieces of the argument `index`.
+    pub fn param(self: &CallShape, index: usize) []Piece {
+        let run = self.params.get(index) ?? return &[]
+        self.pieces.slice(run.start as usize, (run.start + run.len) as usize) ?? &[]
+    }
+
+    /// The pieces of the result.
+    pub fn result_pieces(self: &CallShape) []Piece {
+        let run = self.result
+        self.pieces.slice(run.start as usize, (run.start + run.len) as usize) ?? &[]
+    }
+
+    /// What a LIR call keeps of the shape.
+    pub fn info(self: &CallShape) CallInfo {
+        CallInfo { conv: self.conv, variadic: self.variadic, stack_bytes: self.stack_bytes }
+    }
+
+    /// Writes the shape in the text form of the call tables (`fixtures/c_calls.py` has the
+    /// grammar): each argument's pieces, `->`, the result's, then `al=` and `va=` when they apply.
+    pub fn write(self: &CallShape, out: &mut List(u8)) Stop!void {
+        for index in 0..self.params.len {
+            write_run(out, self.param(index))?
+            out.push(b' ')?
+        }
+        out.extend_from_slice("-> ")?
+        if self.result_pointer is Some(part) {
+            out.push(b'*')?
+            write_part(out, part)?
+        } else {
+            write_run(out, self.result_pieces())?
+        }
+        if self.float_registers is Some(count) {
+            out.extend_from_slice(" al=")?
+            write_number(out, count as u32)?
+        }
+        if self.buffer is Some(buffer) {
+            out.extend_from_slice(" va=*")?
+            write_part(out, buffer.pointer)?
+        }
+        Ok()
+    }
+}
+
+fn write_run(out: &mut List(u8), pieces: []Piece) Stop!void {
+    if pieces.len == 0 { return Ok(out.push(b'-')?) }
+    for (index, piece) in pieces.enumerate() {
+        if index > 0 { out.push(b',')? }
+        write_piece(out, piece)?
+    }
+    Ok()
+}
+
+fn write_piece(out: &mut List(u8), piece: Piece) Stop!void {
+    if piece.copy { out.push(b'*')? }
+    write_part(out, piece.part)?
+    if piece.part is .Stack(_) {
+        out.push(b':')?
+        write_number(out, piece.slot_size as u32)?
+        out.push(b'@')?
+        write_number(out, piece.slot_align as u32)?
+    }
+    if piece.copy { return Ok() }
+    out.push(b'<')?
+    write_number(out, piece.offset)?
+    out.push(b',')?
+    write_number(out, piece.bytes)?
+    out.push(b'>')?
+    match piece.ext {
+        .None => {},
+        .Sign => out.push(b's')?,
+        .Zero => out.push(b'z')?,
+        .SizeT => out.push(b'n')?,
+    }
+    Ok()
+}
+
+fn write_part(out: &mut List(u8), part: Part) Stop!void {
+    match part {
+        .Int(k) => {
+            out.push(b'i')?
+            write_number(out, k as u32)?
+        },
+        .Float(k) => {
+            out.push(b'f')?
+            write_number(out, k as u32)?
+        },
+        .Stack(offset) => {
+            out.push(b's')?
+            write_number(out, offset)?
+        },
+        .Sret => out.push(b'x')?,
+    }
+    Ok()
+}
+
+fn write_number(out: &mut List(u8), value: u32) Stop!void {
+    var buf: [str.INT_BUF]u8 = [0] ** str.INT_BUF
+    out.extend_from_slice(str.fmt_int(u32, &mut buf, value, 10, false))?
+    Ok()
+}
+
+test "a piece is 24 bytes and a run 8" {
+    expect Piece.size == 24 and Run.size == 8
+}

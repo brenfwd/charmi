@@ -78,3 +78,25 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   are counted by the stage that owns them, as a function of the key.
 - Long-lived sessions reuse results by reference across revisions (immutable generations); a cold process
   reuses them through the saved table.  Both go through the same verification.
+
+## Decided with the typed tree and the query declarations (this wins over the text above)
+
+- The queries are: four inputs (`item_head`, `item_body`, `module_index`, `settings`: they read the index and
+  the settings and nothing else, and are what an edit changes), the eleven of the table above, and `checked`.
+  `attributes`, `path` and `visible` are plain functions over them.
+- **A function is checked exactly once per revision.**  `checked(item)` is the check; its result is small (the
+  body's error sources, the callees whose inferred sets flow in, the failure flag).  `error_set` reads
+  `checked`, never `body`.  `body` reads `checked` and `error_set`, then lowers.  The typed tree is in no
+  result: the checker leaves it in the session's table of pending trees and `body` takes it from there (and
+  checks again only in the rare case that it is gone).  That table can never change a result.
+- `@in_comptime()` is a node of the tree; `body` holds the run-time CIR and, only for bodies that contain the
+  node, a second CIR for the interpreter.  Checking is never done twice for it.
+- Operators and cast kinds in the tree are `cir.inst`'s own enums; builtins are named by `sema/builtin`'s row
+  ids.  A failed sub-expression has the type `ERROR` (a primitive of `types`), which never reaches CIR.
+- Equality and ordering of aggregates are calls of derived members; a derived member is a real function whose
+  tree is made without syntax.
+- Closures are checked inside the enclosing body job; `body`'s result holds one CIR function per closure.
+- `const_value`'s key is (item, slot): slot 0 a constant's initializer, slot N the N-th default.
+- The checker's context, and the interface through which `pattern`, `errset` and `closure` call back into the
+  checker, live in a directory of their own below them, `sema/ctx` (contract to be written with `body`'s
+  design).
