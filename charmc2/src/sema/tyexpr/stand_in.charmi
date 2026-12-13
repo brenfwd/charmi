@@ -293,74 +293,133 @@ fn written_parts(db: &Db(Host), ty: TypeId) Stop!?Parts {
     let Some(value) = view.value() else { return Ok(None) }
     var site = site_of(db, found, decl, .Decl(decl), &[])?
     // an interface's methods are read with `Self` itself
+    let is_interface = nominal.kind == .Interface
     site.self_type = Some(
-        if nominal.kind == .Interface {
-            host.pool.intern_type(db.ctx(), host.decls, .SelfType)?
-        } else {
-            ty
-        },
+        if is_interface { host.pool.intern_type(db.ctx(), host.decls, .SelfType)? } else { ty },
     )
-    let alloc = db.ctx().alloc()
-    var buf = Buf.for_file(alloc)
-    defer buf.deinit()
-    var data = List((Sym, ?TypeId)).init(alloc)
-    errdefer data.deinit()
-    var fields = List(FieldInfo).init(db.keep())
-    errdefer fields.deinit()
-    var methods = List((Sym, []TypeId, TypeId)).init(alloc)
-    errdefer methods.deinit()
-    var members = List(MemberRow).init(db.keep())
-    errdefer members.deinit()
-    for child in syn.list(Decl.from(syn, value).core) {
-        let core = Decl.from(syn, child).core
-        let vis = if Decl.from(syn, child).vis() is Some(_) { Vis.Pub } else { Vis.Private }
-        if MemberView.from(syn, core) is Some(m) {
-            let name = host.symbols.intern(syn.token_text(m.name()))?
-            let written = m.ty() ?? first_payload(&m)
-            let member_ty = match written {
-                Some(node) => Some(known_or_error(type_of_syntax(db, site, node, &mut buf)?)),
-                None => None,
-            }
-            data.push((name, member_ty))?
-            if m.ty() is Some(_) {
-                fields.push(FieldInfo { vis, has_default: m.value() is Some(_) })?
-            }
-        } else if FnView.from(syn, core) is Some(f) {
-            let Some(name_tok) = f.name() else { continue }
-            let name = host.symbols.intern(syn.token_text(name_tok))?
-            if nominal.kind == .Interface {
-                methods.push(
-                    (
-                        name,
-                        param_types(db, site, &f, &mut buf)?,
-                        result_type(db, site, &f, &mut buf)?,
-                    ),
-                )?
-            } else {
-                let member = host.decls.intern(host.symbols, Some(decl), Segment.item(name))?
-                let kind = if takes_self(&f) { MemberKind.Method } else { MemberKind.Function }
-                members.push(MemberRow { name, kind, decl: member, vis, derived: false })?
-            }
-        } else if ConstView.from(syn, core) is Some(c) {
-            let Some(name_tok) = c.name() else { continue }
-            let name = host.symbols.intern(syn.token_text(name_tok))?
-            let member = host.decls.intern(host.symbols, Some(decl), Segment.item(name))?
-            let kind = if declared_type(db, member)? is Some(_) {
-                MemberKind.Type
-            } else {
-                MemberKind.Const
-            }
-            members.push(MemberRow { name, kind, decl: member, vis, derived: false })?
+    var reading = Reading.init(db, site, decl, is_interface)
+    errdefer reading.deinit()
+    for child in syn.list(Decl.from(syn, value).core) { reading.add(child)? }
+    Ok(Some(reading.finish(nominal.kind)))
+}
+
+// The parts of a type's body, read member by member.
+const Reading = struct {
+    db: &Db(Host),
+    site: Site,
+    decl: DeclId,
+    is_interface: bool,
+    buf: Buf,
+    data: List((Sym, ?TypeId)),
+    fields: List(FieldInfo),
+    methods: List((Sym, []TypeId, TypeId)),
+    members: List(MemberRow),
+
+    fn init(db: &Db(Host), site: Site, decl: DeclId, is_interface: bool) Reading {
+        let alloc = db.ctx().alloc()
+        Reading {
+            db,
+            site,
+            decl,
+            is_interface,
+            buf: Buf.for_file(alloc),
+            data: List((Sym, ?TypeId)).init(alloc),
+            fields: List(FieldInfo).init(db.keep()),
+            methods: List((Sym, []TypeId, TypeId)).init(alloc),
+            members: List(MemberRow).init(db.keep()),
         }
     }
-    Ok(Some(Parts {
-        kind: nominal.kind,
-        decl,
-        data: data.leak(),
-        fields: fields.leak(),
-        methods: methods.leak(),
-        members: members.leak(),
-    }))
+
+    fn deinit(self: Reading) void {
+        let Reading { buf, data, fields, methods, members, .. } = self
+        buf.deinit()
+        data.deinit()
+        fields.deinit()
+        methods.deinit()
+        members.deinit()
+    }
+
+    // The parts, the lists handed over.
+    fn finish(self: Reading, kind: NominalKind) Parts {
+        let Reading { decl, buf, data, fields, methods, members, .. } = self
+        buf.deinit()
+        Parts {
+            kind,
+            decl,
+            data: data.leak(),
+            fields: fields.leak(),
+            methods: methods.leak(),
+            members: members.leak(),
+        }
+    }
+
+    // One member of the body: a field or variant, a function, a constant.
+    fn add(self: &mut Reading, child: Node) Stop!void {
+        let syn = self.site.syntax.syntax
+        let core = Decl.from(syn, child).core
+        let vis = if Decl.from(syn, child).vis() is Some(_) { Vis.Pub } else { Vis.Private }
+        if MemberView.from(syn, core) is Some(m) { return self.add_data(&m, vis) }
+        if FnView.from(syn, core) is Some(f) { return self.add_fn(&f, vis) }
+        if ConstView.from(syn, core) is Some(c) { return self.add_const(&c, vis) }
+        Ok()
+    }
+
+    fn add_data(self: &mut Reading, m: &MemberView, vis: Vis) Stop!void {
+        let name = self.db.host().symbols.intern(m.syn.token_text(m.name()))?
+        let member_ty = match m.ty() ?? first_payload(m) {
+            Some(node) => Some(
+                known_or_error(type_of_syntax(self.db, self.site, node, &mut self.buf)?),
+            ),
+            None => None,
+        }
+        self.data.push((name, member_ty))?
+        if m.ty() is Some(_) {
+            self.fields.push(FieldInfo { vis, has_default: m.value() is Some(_) })?
+        }
+        Ok()
+    }
+
+    fn add_fn(self: &mut Reading, f: &FnView, vis: Vis) Stop!void {
+        let Some(name_tok) = f.name() else { return Ok() }
+        let name = self.db.host().symbols.intern(f.syn.token_text(name_tok))?
+        if self.is_interface {
+            let params = param_types(self.db, self.site, f, &mut self.buf)?
+            let result = result_type(self.db, self.site, f, &mut self.buf)?
+            self.methods.push((name, params, result))?
+            return Ok()
+        }
+        let kind = if takes_self(f) { MemberKind.Method } else { MemberKind.Function }
+        self.add_row(name, self.member_decl(name)?, kind, vis)
+    }
+
+    fn add_const(self: &mut Reading, c: &ConstView, vis: Vis) Stop!void {
+        let Some(name_tok) = c.name() else { return Ok() }
+        let name = self.db.host().symbols.intern(c.syn.token_text(name_tok))?
+        let member = self.member_decl(name)?
+        let kind = if declared_type(self.db, member)? is Some(_) {
+            MemberKind.Type
+        } else {
+            MemberKind.Const
+        }
+        self.add_row(name, member, kind, vis)
+    }
+
+    // The declaration of the member `name` of the type.
+    fn member_decl(self: &Reading, name: Sym) Stop!DeclId {
+        let host = self.db.host()
+        host.decls.intern(host.symbols, Some(self.decl), Segment.item(name))
+    }
+
+    fn add_row(
+        self: &mut Reading,
+        name: Sym,
+        member: DeclId,
+        kind: MemberKind,
+        vis: Vis,
+    ) Stop!void {
+        self.members.push(MemberRow { name, kind, decl: member, vis, derived: false })?
+        Ok()
+    }
 }
 
 // The first payload type of a variant.
