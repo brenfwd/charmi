@@ -17,6 +17,7 @@ import sema.ctx.cx.Checker
 import sema.ctx.cx.Cx
 import sema.ctx.cx.Evaluated
 import sema.ctx.cx.Evaluator
+import sema.ctx.cx.Expansion
 import sema.ctx.cx.Finished
 import sema.ctx.cx.Parts
 import sema.ctx.expect.Access
@@ -92,7 +93,7 @@ const Fake = struct {
 }
 
 // The local a name reads, loaded.
-fn read(cx: &mut Cx, at: Node) Stop!NodeId {
+fn read(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     let Some(.Local(local)) = cx.binding(at) else { return cx.error_node(at) }
     let ty = cx.tree().local(local).ty
     let place = cx.node(ty, at, .Local(local))?
@@ -116,7 +117,11 @@ const FAKE = Fake {}
 const DEPTH: u32 = 10_000
 
 // The nodes of the current source's item that `wanted` accepts, in order.
-fn nodes_where(cx: &Cx, wanted: fn(&Cx, Node) bool, out: &mut List(Node)) Stop!void {
+fn nodes_where(
+    @noescape cx: &Cx,
+    wanted: fn(@noescape &Cx, Node) bool,
+    out: &mut List(Node),
+) Stop!void {
     let source = cx.source()
     var offset: u32 = 0
     while source.syntax.node_in_item(source.item, offset) is Some(node) {
@@ -127,7 +132,7 @@ fn nodes_where(cx: &Cx, wanted: fn(&Cx, Node) bool, out: &mut List(Node)) Stop!v
 }
 
 // The `n`th node that `wanted` accepts.
-fn nth(cx: &Cx, wanted: fn(&Cx, Node) bool, n: usize) Stop!Node {
+fn nth(@noescape cx: &Cx, wanted: fn(@noescape &Cx, Node) bool, n: usize) Stop!Node {
     var found = List(Node).init(cx.scratch())
     defer found.deinit()
     nodes_where(cx, wanted, &mut found)?
@@ -155,7 +160,7 @@ fn paren3(cx: &Cx, at: Node) bool {
 fn bool_literal(cx: &Cx, at: Node) bool { cx.source().syntax.kind(at) == .BoolLit }
 
 // A local of the tree named like the index's local of the name at `at`, bound to it.
-fn declare(cx: &mut Cx, at: Node) Stop!LocalId {
+fn declare(@noescape cx: &mut Cx, at: Node) Stop!LocalId {
     let Some(index_local) = cx.declared(at) else { return Err(cx.ctx().bug("no local declared")) }
     let name = cx.source().scopes.local(index_local).name
     let local = cx.local(Local {
@@ -187,6 +192,7 @@ const Seen = struct {
     accounting: (usize, usize),
     loops: bool,
     g_failed: bool,
+    at_call: bool,
 
     fn init() Seen {
         Seen {
@@ -200,12 +206,13 @@ const Seen = struct {
             accounting: (0, 0),
             loops: false,
             g_failed: false,
+            at_call: false,
         }
     }
 }
 
 // In `f`: bindings, the recursion guard, frames, regions and the error accounting.
-fn run_f(cx: &mut Cx, seen: &mut Seen) Stop!NodeId {
+fn run_f(@noescape cx: &mut Cx, seen: &mut Seen) Stop!NodeId {
     let param = nth(cx, declares, 0)?
     _ = declare(cx, param)?
     let b = nth(cx, declares, 1)?
@@ -229,7 +236,7 @@ fn run_f(cx: &mut Cx, seen: &mut Seen) Stop!NodeId {
 }
 
 // A loop is the innermost body's only.
-fn frames(cx: &mut Cx) Stop!bool {
+fn frames(@noescape cx: &mut Cx) Stop!bool {
     cx.enter_body(BodyFrame.init(Expect.infer(), .Plain, None))?
     let at = nth(cx, paren3, 0)?
     _ = cx.enter_loop(.Loop, at, Expect.infer())?
@@ -243,7 +250,7 @@ fn frames(cx: &mut Cx) Stop!bool {
 }
 
 // A region evaluates once per generation of the compile-time bindings.
-fn regions(cx: &mut Cx, at: Node) Stop!(bool, bool, bool) {
+fn regions(@noescape cx: &mut Cx, at: Node) Stop!(bool, bool, bool) {
     let before = cx.evaluated(at) is None
     cx.enter_region()?
     let inside = cx.in_region()
@@ -261,8 +268,9 @@ fn regions(cx: &mut Cx, at: Node) Stop!(bool, bool, bool) {
     Ok((before and inside, kept, cx.evaluated(at) is None and not cx.in_region()))
 }
 
-// In `g`: a mismatch.
-fn run_g(cx: &mut Cx) Stop!NodeId {
+// In `g`: a mismatch (run twice: in `g`, then in an expansion whose syntax is `g`'s own, where it
+// is placed at the call and names the macro).
+fn run_g(@noescape cx: &mut Cx) Stop!NodeId {
     let lit = nth(cx, bool_literal, 0)?
     cx.value(lit, Expect.init(I32, Why { site: .Tail, from: From.Nowhere }))
 }
@@ -330,8 +338,19 @@ fn with_checks(db: &Db(Host), alloc: Allocator) Stop!Seen {
     seen.accounting = (check.raised.len, check.callees.len)
     if tree is Some(made) { made.deinit() }
     buf.deinit()
-    var g = Cx.init(parts(db, "app.m::g", scratch.allocator(), alloc, types, display, &constant)?)?
+    let g_parts = parts(db, "app.m::g", scratch.allocator(), alloc, types, display, &constant)?
+    let expansion = expansion_of(db, "app.m::g")?
+    let call = expansion.call
+    var g = Cx.init(g_parts)?
+    let call_at = g.pos(call)
     let made = run_g(&mut g) else |stop| {
+        g.abandon()
+        return Err(stop)
+    }
+    let entered = g.enter_expansion(expansion)
+    let expanded = if entered is Ok(_) { run_g(&mut g) } else { Err(.Bug) }
+    let left = if expanded is Ok(_) { g.leave_expansion() } else { Err(.Bug) }
+    if left is Err(stop) {
         g.abandon()
         return Err(stop)
     }
@@ -340,10 +359,32 @@ fn with_checks(db: &Db(Host), alloc: Allocator) Stop!Seen {
     if g_buf.as_slice().get(0) is Some(first) {
         seen.says_both_types = first.message == "mismatched types: expected `i32`, found `bool`"
     }
+    if g_buf.as_slice().get(1) is Some(second) and second.primary is Some(primary) {
+        let noted = second.notes.len == 1 and second.notes[0] == "in this expansion of `app.m`"
+        seen.at_call = noted and primary.at == call_at
+    }
     seen.g_failed = g_check.failed and g_tree is None
     if g_tree is Some(left) { left.deinit() }
     g_buf.deinit()
     Ok(seen)
+}
+
+// An expansion whose syntax is that of the function at `path`, called at its first node.
+fn expansion_of(db: &Db(Host), path: []u8) Stop!Expansion {
+    let host = db.host()
+    let decl = decl_at(host, path)?
+    let module = host.decls.parent(decl) ?? return Err(.Bug)
+    let found = host.items.item(db.job(), decl)? ?? return Err(.Bug)
+    let index = host.modules.index_of(module) ?? return Err(.Bug)
+    Ok(Expansion {
+        syntax: found.syntax,
+        item: found.item,
+        scopes: index.scopes(found.item),
+        call: found.syntax.node_in_item(found.item, 0) ?? return Err(.Bug),
+        macro_decl: module,
+        module,
+        number: 0,
+    })
 }
 
 // The parts of a check of the function at `path`.
@@ -390,11 +431,11 @@ test "a check binds locals, nests across stack segments, keeps frames and region
     testing.expect_eq((1usize, 1usize), seen.accounting)?
 }
 
-test "a mismatch is T0001 with both types; a failed check leaves no tree, a good one a tree" (
+test "a mismatch is T0001 with both types, at the call in an expansion; a failed check leaves no tree" (
     alloc: Allocator,
 ) {
     let seen = in_session(alloc)?
-    testing.expect_eq(1usize, seen.diagnostics)?
-    expect seen.says_both_types
+    testing.expect_eq(2usize, seen.diagnostics)?
+    expect seen.says_both_types and seen.at_call
     expect seen.g_failed and seen.finished_with_tree and not seen.failed
 }
