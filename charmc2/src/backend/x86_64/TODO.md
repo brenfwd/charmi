@@ -13,7 +13,8 @@ point), plus the features a build enables through `targets.Features` where an in
   `asm.charmi`, the Intel syntax reader of the test tables).  Relocations come back as `Encoded.reloc` in
   `obj.kinds.RelocKind` terms, label distances as `Encoded.patch`.  No instruction is emitted by pushing raw
   bytes elsewhere; a form part 2 needs and the table lacks is a new row there, with its rows in the test table.
-  `endbr64` is in the table, but `targets.Features` names no indirect-branch-tracking feature to ask for it.
+  `endbr64` is in the table; part 2 emits it at function entries when the `ibt` feature (`Feature.Ibt`, off by
+  default) is enabled.
 - `encode` for every LIR instruction, with the constraints the allocator needs (two-operand forms, the fixed
   registers of multiply-high, divide and variable shifts).
 - Trapping arithmetic through the flags and a branch to a per-function trap stub; fused compare-and-branch;
