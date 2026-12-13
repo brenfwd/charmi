@@ -18,7 +18,6 @@ not reproduce it (the cause may be a combination of types); try to reproduce it 
 | site-by-value | A `&Site` (an `ItemSyntax` value inside) made the borrow checker keep the site in the diagnostics buffer (B0101), so the site is passed by value. | - | sema/tyexpr/site.charmi: `Site.syntax` and its by-value uses | `Site` passes by reference and `./x next check` accepts it. | unconfirmed |
 | ctx-beside-struct | A `Ctx` (or what holds one) read out of a struct that also holds a `&mut` keeps that borrow alive; `ctx.bug` through `Lx` keeps its `Emit`. | - | backend/native/alloc.charmi: `BlockWalk`; backend/x86_64/isel.charmi: `Lx`; backend/x86_64/lower.charmi: `lower_inst` | `Ctx` is a field of `BlockWalk` and `Lx` and `ctx.bug` is called from them. | unconfirmed |
 | scope-beside-pass | A `Scope` of read-only tables inside `Pass` ties `&mut Pass` to the tables, so it is a separate parameter. | - | analysis/borrow/check.charmi: `Pass`, `check_before`, `check_after` | `Scope` is a field of `Pass`. | unconfirmed |
-| finish-copy-out | `Cx.finish` copies the diagnostics and the result out of the check; returning them in place gives B0101/B0102. | - | sema/ctx/cx.charmi: `Cx.finish` | `finish` hands back the check's own buffers. | unconfirmed |
 | dyn-alloc-recursion | The recursion check sees `Allocator` dynamic dispatch as reaching `Store.alloc_bytes` again, so the page allocator's call sits in an `unsafe` block. | - | base/store.charmi: `Chunks.map_chunk` | The call needs no `unsafe` block. | unconfirmed |
 
 ## Ruled out
