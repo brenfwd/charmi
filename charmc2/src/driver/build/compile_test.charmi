@@ -41,17 +41,18 @@ const WITH_STD: [2]PackageInput = [
     PackageInput { name: "app", roots: &ROOTS, note: None, dev_dependencies: &[] },
     PackageInput { name: "std", roots: &STD_ROOTS, note: None, dev_dependencies: &[] },
 ]
-const STARTS: [1]Start = [Start { pkg: 0, path: "src/main.charmi" }]
-const STARTS_WITH_STD: [2]Start = [
-    Start { pkg: 0, path: "src/main.charmi" },
-    Start { pkg: 1, path: "std/meta.charmi" },
-]
+
+// A module of the `std` package a test supplies: `std/MODULE.charmi` holds `text`.
+const StdFile = struct {
+    module: []u8,
+    text: []u8,
+}
 
 const MANIFEST: []u8 = "[package]\nname = \"app\"\n"
 
 // A program that writes through the C library and returns a status.
 const HELLO: []u8 =
-    "extern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n}\n\nfn main() i32 {\n    let message = \"hello\\n\"\n    // SAFETY: a live slice of the program's data.\n    unsafe { write(1, message.ptr, message.len) }\n    7\n}\n"
+    "extern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n}\n\npub fn main() i32 {\n    let message = \"hello\\n\"\n    // SAFETY: a live slice of the program's data.\n    unsafe { write(1, message.ptr, message.len) }\n    7\n}\n"
 
 // The object of the program `source`, or `None` with its diagnostics in `text`.
 fn object_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!?List(u8) {
@@ -61,13 +62,49 @@ fn object_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!?List(u8)
 // The object of `source`; `meta` is the text of a `std` package's `meta` module when the program
 // needs one (a `quote` is made of its functions).
 fn object_with(alloc: Allocator, source: []u8, meta: ?[]u8, text: &mut List(u8)) Stop!?List(u8) {
+    let own = [StdFile { module: "meta", text: meta ?? "" }]
+    object_std(alloc, source, own.slice(0, if meta is Some(_) { 1 } else { 0 }) ?? &[], text)
+}
+
+// Puts each of `modules` into `files` and names it as a start file of the `std` package.  The
+// paths are in `paths`, which is not changed after it, so the starts point into it.
+fn put_modules(
+    files: &mut MemLoader,
+    modules: []StdFile,
+    paths: &mut List(u8),
+    starts: &mut List(Start),
+) Stop!void {
+    starts.push(Start { pkg: 0, path: "src/main.charmi" })?
+    for module in modules {
+        let at = paths.len()
+        paths.extend_from_slice("std/")?
+        paths.extend_from_slice(module.module)?
+        paths.extend_from_slice(".charmi")?
+        files.put(paths.as_slice().slice(at, paths.len()) ?? "", module.text)?
+    }
+    var at: usize = 0
+    for module in modules {
+        let end = at + "std/".len + module.module.len + ".charmi".len
+        starts.push(Start { pkg: 1, path: paths.as_slice().slice(at, end) ?? "" })?
+        at = end
+    }
+    Ok()
+}
+
+// The object of `source` with the `std` modules `modules`, each one a start file of the `std`
+// package.
+fn object_std(alloc: Allocator, source: []u8, modules: []StdFile, text: &mut List(u8)) Stop!?List(
+    u8,
+) {
     defer var files = MemLoader.init(alloc)
     files.put("src/main.charmi", source)?
-    if meta is Some(bytes) { files.put("std/meta.charmi", bytes)? }
+    defer var paths = List(u8).init(alloc)
+    defer var starts = List(Start).init(alloc)
+    put_modules(&mut files, modules, &mut paths, &mut starts)?
     defer let settings = settings_of(alloc, MANIFEST)?
     let inputs = Inputs {
-        packages: if meta is Some(_) { &WITH_STD } else { &PACKAGES },
-        files: if meta is Some(_) { &STARTS_WITH_STD } else { &STARTS },
+        packages: if modules.len > 0 { &WITH_STD } else { &PACKAGES },
+        files: starts.as_slice(),
         modules: &[],
         settings: &settings,
         testing: false,
@@ -111,10 +148,10 @@ fn object_with(alloc: Allocator, source: []u8, meta: ?[]u8, text: &mut List(u8))
 
 // A program that overflows an `i32` at run time.
 const OVERFLOW: []u8 =
-    "extern \"c\" {\n    fn getpid() i32\n}\n\nfn main() i32 {\n    // SAFETY: getpid has no preconditions.\n    let pid = unsafe { getpid() }\n    pid + 2147483647\n}\n"
+    "extern \"c\" {\n    fn getpid() i32\n}\n\npub fn main() i32 {\n    // SAFETY: getpid has no preconditions.\n    let pid = unsafe { getpid() }\n    pid + 2147483647\n}\n"
 
 // A program that does not type-check.
-const WRONG: []u8 = "fn main() i32 {\n    \"text\"\n}\n"
+const WRONG: []u8 = "pub fn main() i32 {\n    \"text\"\n}\n"
 
 // Compiles `source`, links it in `dir` and runs it; `None` (the test skips) without LLVM-libc.
 fn run_source(env: &Env, dir: &TempDir, source: []u8) !?Output {
@@ -123,11 +160,17 @@ fn run_source(env: &Env, dir: &TempDir, source: []u8) !?Output {
 
 // `run_source` with the `std.meta` module `meta`.
 fn run_with(env: &Env, dir: &TempDir, source: []u8, meta: ?[]u8) !?Output {
+    let own = [StdFile { module: "meta", text: meta ?? "" }]
+    run_std(env, dir, source, own.slice(0, if meta is Some(_) { 1 } else { 0 }) ?? &[])
+}
+
+// `run_source` with the `std` modules `modules`.
+fn run_std(env: &Env, dir: &TempDir, source: []u8, modules: []StdFile) !?Output {
     let alloc = env.allocator()
     let Some(libc) = find_libc(env, alloc)? else { return Ok(None) }
     defer libc.deinit()
     defer var text = List(u8).init(alloc)
-    let object = object_with(alloc, source, meta, &mut text)?
+    let object = object_std(alloc, source, modules, &mut text)?
         ?? return Err(testing.fail(text.as_slice()))
     defer object.deinit()
     let build = dir.join(alloc, "")?
@@ -158,12 +201,12 @@ fn run_with(env: &Env, dir: &TempDir, source: []u8, meta: ?[]u8) !?Output {
 // A program with a struct holding an enum, methods, and a comparison of enum values.  `match` and
 // payload variants are in the next case.
 const NOMINAL: []u8 =
-    "const Kind = enum {\n    A,\n    B,\n}\n\nconst Size = struct {\n    w: i32,\n    kind: Kind,\n\n    fn area(self: &Size) i32 { self.w * 2 }\n\n    fn grow(self: &mut Size) void { self.w = self.w + 1 }\n}\n\nfn weigh(kind: Kind) i32 { if kind == Kind.B { 5 } else { 6 } }\n\nfn main() i32 {\n    var size = Size { w: 3, kind: Kind.B }\n    size.grow()\n    size.area() + weigh(size.kind) + weigh(Kind.A)\n}\n"
+    "const Kind = enum {\n    A,\n    B,\n}\n\nconst Size = struct {\n    w: i32,\n    kind: Kind,\n\n    fn area(self: &Size) i32 { self.w * 2 }\n\n    fn grow(self: &mut Size) void { self.w = self.w + 1 }\n}\n\nfn weigh(kind: Kind) i32 { if kind == Kind.B { 5 } else { 6 } }\n\npub fn main() i32 {\n    var size = Size { w: 3, kind: Kind.B }\n    size.grow()\n    size.area() + weigh(size.kind) + weigh(Kind.A)\n}\n"
 
 // An enum with payloads built and taken apart by `match`, `is` in a condition, `let .. else` and an
 // integer `match`.
 const MATCHED: []u8 =
-    "const Shape = enum {\n    Circle(i32),\n    Rect(i32, i32),\n    Empty,\n}\n\nfn area(s: Shape) i32 {\n    match s {\n        .Circle(r) => r * 3,\n        .Rect(w, h) => w * h,\n        .Empty => 4,\n    }\n}\n\nfn big(s: Shape) i32 {\n    if s is .Rect(w, _) and w > 2 { 1 } else { 2 }\n}\n\nfn side(s: Shape) i32 {\n    let .Rect(w, _) = s else { return 100 }\n    w\n}\n\nfn bucket(n: i32) i32 {\n    match n {\n        0 => 10,\n        1..=9 => 20,\n        _ => 30,\n    }\n}\n\nfn main() i32 {\n    area(Shape.Circle(2)) + area(Shape.Rect(2, 3)) + big(Shape.Rect(3, 1)) + side(Shape.Rect(5, 1)) + side(Shape.Empty) + bucket(7)\n}\n"
+    "const Shape = enum {\n    Circle(i32),\n    Rect(i32, i32),\n    Empty,\n}\n\nfn area(s: Shape) i32 {\n    match s {\n        .Circle(r) => r * 3,\n        .Rect(w, h) => w * h,\n        .Empty => 4,\n    }\n}\n\nfn big(s: Shape) i32 {\n    if s is .Rect(w, _) and w > 2 { 1 } else { 2 }\n}\n\nfn side(s: Shape) i32 {\n    let .Rect(w, _) = s else { return 100 }\n    w\n}\n\nfn bucket(n: i32) i32 {\n    match n {\n        0 => 10,\n        1..=9 => 20,\n        _ => 30,\n    }\n}\n\npub fn main() i32 {\n    area(Shape.Circle(2)) + area(Shape.Rect(2, 3)) + big(Shape.Rect(3, 1)) + side(Shape.Rect(5, 1)) + side(Shape.Empty) + bucket(7)\n}\n"
 
 const NO_LIBC: []u8 = "no LLVM-libc: set $CHARMI_LLVM_LIBC"
 
@@ -215,7 +258,7 @@ test "a program with a struct, an enum and methods runs" (env: &Env, dir: TempDi
 
 // A payload variant built and tested, without any `match`.
 const BUILT: []u8 =
-    "const Shape = enum {\n    Circle(i32),\n    Empty,\n}\n\nfn make(r: i32) Shape { Shape.Circle(r) }\n\nfn main() i32 {\n    let s = make(2)\n    if s is .Circle(r) { r + 40 } else { 1 }\n}\n"
+    "const Shape = enum {\n    Circle(i32),\n    Empty,\n}\n\nfn make(r: i32) Shape { Shape.Circle(r) }\n\npub fn main() i32 {\n    let s = make(2)\n    if s is .Circle(r) { r + 40 } else { 1 }\n}\n"
 
 test "a payload variant is built and tested with is" (env: &Env, dir: TempDir) {
     let output = run_source(env, &dir, BUILT)? ?? return testing.skip(NO_LIBC)
@@ -226,7 +269,7 @@ test "a payload variant is built and tested with is" (env: &Env, dir: TempDir) {
 
 // A program with user enums with payloads (an option and a result) and methods on them.
 const USER_ENUMS: []u8 =
-    "const Maybe = enum {\n    Some(i32),\n    Nothing,\n\n    fn or_else(self: Maybe, d: i32) i32 {\n        match self {\n            .Some(v) => v,\n            .Nothing => d,\n        }\n    }\n}\n\nconst Res = enum {\n    Good(i32),\n    Bad(i32),\n}\n\nfn half(n: i32) Res {\n    if n % 2 == 0 { Res.Good(n / 2) } else { Res.Bad(n) }\n}\n\nfn main() i32 {\n    let a = Maybe.Some(5)\n    let b = Maybe.Nothing\n    var total = a.or_else(0) + b.or_else(7)\n    match half(10) {\n        .Good(v) => { total += v },\n        .Bad(_) => { total += 100 },\n    }\n    total\n}\n"
+    "const Maybe = enum {\n    Some(i32),\n    Nothing,\n\n    fn or_else(self: Maybe, d: i32) i32 {\n        match self {\n            .Some(v) => v,\n            .Nothing => d,\n        }\n    }\n}\n\nconst Res = enum {\n    Good(i32),\n    Bad(i32),\n}\n\nfn half(n: i32) Res {\n    if n % 2 == 0 { Res.Good(n / 2) } else { Res.Bad(n) }\n}\n\npub fn main() i32 {\n    let a = Maybe.Some(5)\n    let b = Maybe.Nothing\n    var total = a.or_else(0) + b.or_else(7)\n    match half(10) {\n        .Good(v) => { total += v },\n        .Bad(_) => { total += 100 },\n    }\n    total\n}\n"
 
 test "a program with user enums with payloads (an option and a result) and methods on them runs" (
     env: &Env,
@@ -240,7 +283,7 @@ test "a program with user enums with payloads (an option and a result) and metho
 
 // A program with arrays, slices, tuples, structs, while and for loops and floats.
 const SLICES: []u8 =
-    "const P = struct {\n    x: i32,\n    y: i32,\n\n    fn sum(self: &P) i32 { self.x + self.y }\n}\n\nfn fill(a: &mut [4]i32) void {\n    for i in 0..4 { a[i] = 3 }\n}\n\nfn total(s: []i32) i32 {\n    var t: i32 = 0\n    for k in 0..s.len { t += s[k] }\n    t\n}\n\nfn main() i32 {\n    var arr: [4]i32 = [0, 0, 0, 0]\n    fill(&mut arr)\n    let p = P { x: 1, y: 2 }\n    let tup = (3, true)\n    var i: i32 = 0\n    var w: i32 = 0\n    while i < 5 {\n        w += i\n        i += 1\n    }\n    let f: f64 = 2.5\n    let g = f * 2.0\n    total(&arr) + p.sum() + tup.0 + w + (if g > 4.0 { 1 } else { 0 })\n}\n"
+    "const P = struct {\n    x: i32,\n    y: i32,\n\n    fn sum(self: &P) i32 { self.x + self.y }\n}\n\nfn fill(a: &mut [4]i32) void {\n    for i in 0..4 { a[i] = 3 }\n}\n\nfn total(s: []i32) i32 {\n    var t: i32 = 0\n    for k in 0..s.len { t += s[k] }\n    t\n}\n\npub fn main() i32 {\n    var arr: [4]i32 = [0, 0, 0, 0]\n    fill(&mut arr)\n    let p = P { x: 1, y: 2 }\n    let tup = (3, true)\n    var i: i32 = 0\n    var w: i32 = 0\n    while i < 5 {\n        w += i\n        i += 1\n    }\n    let f: f64 = 2.5\n    let g = f * 2.0\n    total(&arr) + p.sum() + tup.0 + w + (if g > 4.0 { 1 } else { 0 })\n}\n"
 
 test "a program with arrays, slices, tuples, structs, while and for loops and floats runs" (
     env: &Env,
@@ -254,7 +297,7 @@ test "a program with arrays, slices, tuples, structs, while and for loops and fl
 
 // A program with early return, defer, booleans and unsigned arithmetic.
 const EARLY: []u8 =
-    "fn first_neg(a: []i32) i32 {\n    for k in 0..a.len {\n        if a[k] < 0 { return a[k] }\n    }\n    0\n}\n\nfn count() i32 {\n    var n: i32 = 0\n    defer { n = n + 100 }\n    n = 5\n    n\n}\n\nfn flag(b: bool) i32 {\n    if b and not false { 1 } else { 2 }\n}\n\nfn main() i32 {\n    let a = [1, -4, 3]\n    var r = first_neg(&a) + count() + flag(true)\n    if r < 0 { r = r + 10 }\n    var x: u8 = 200\n    x = x / 3\n    r + x as i32\n}\n"
+    "fn first_neg(a: []i32) i32 {\n    for k in 0..a.len {\n        if a[k] < 0 { return a[k] }\n    }\n    0\n}\n\nfn count() i32 {\n    var n: i32 = 0\n    defer { n = n + 100 }\n    n = 5\n    n\n}\n\nfn flag(b: bool) i32 {\n    if b and not false { 1 } else { 2 }\n}\n\npub fn main() i32 {\n    let a = [1, -4, 3]\n    var r = first_neg(&a) + count() + flag(true)\n    if r < 0 { r = r + 10 }\n    var x: u8 = 200\n    x = x / 3\n    r + x as i32\n}\n"
 
 test "a program with early return, defer, booleans and unsigned arithmetic runs" (
     env: &Env,
@@ -268,7 +311,7 @@ test "a program with early return, defer, booleans and unsigned arithmetic runs"
 
 // A program with generic functions instantiated with a type.
 const GENERIC: []u8 =
-    "fn first_neg(a: []i32) i32 {\n    for k in 0..a.len {\n        if a[k] < 0 { return a[k] }\n    }\n    0\n}\n\nfn count() i32 {\n    var n: i32 = 0\n    defer { n = n + 100 }\n    n = 5\n    n\n}\n\nfn id(comptime T: type, x: T) T { x }\n\nfn pick(comptime T: type, a: T, b: T, first: bool) T { if first { a } else { b } }\n\nfn main() i32 {\n    let a = [1, -4, 3]\n    first_neg(&a) + count() + id(i32, 3) + pick(i32, 1, 2, false)\n}\n"
+    "fn first_neg(a: []i32) i32 {\n    for k in 0..a.len {\n        if a[k] < 0 { return a[k] }\n    }\n    0\n}\n\nfn count() i32 {\n    var n: i32 = 0\n    defer { n = n + 100 }\n    n = 5\n    n\n}\n\nfn id(comptime T: type, x: T) T { x }\n\nfn pick(comptime T: type, a: T, b: T, first: bool) T { if first { a } else { b } }\n\npub fn main() i32 {\n    let a = [1, -4, 3]\n    first_neg(&a) + count() + id(i32, 3) + pick(i32, 1, 2, false)\n}\n"
 
 test "a program with generic functions instantiated with a type runs" (env: &Env, dir: TempDir) {
     let output = run_source(env, &dir, GENERIC)? ?? return testing.skip(NO_LIBC)
@@ -279,7 +322,7 @@ test "a program with generic functions instantiated with a type runs" (env: &Env
 
 // A program with dyn views of two types over one interface (method tables).
 const VIEWS: []u8 =
-    "const Shape = interface {\n    fn area(self: &Self) i32\n}\n\nconst Sq = struct {\n    s: i32,\n    fn area(self: &Sq) i32 { self.s * self.s }\n}\n\nconst Rc = struct {\n    w: i32,\n    h: i32,\n    fn area(self: &Rc) i32 { self.w * self.h }\n}\n\nfn total(a: dyn &Shape, b: dyn &Shape) i32 { a.area() + b.area() }\n\nfn main() i32 {\n    let s = Sq { s: 3 }\n    let r = Rc { w: 2, h: 5 }\n    total(&s, &r)\n}\n"
+    "const Shape = interface {\n    fn area(self: &Self) i32\n}\n\nconst Sq = struct {\n    s: i32,\n    fn area(self: &Sq) i32 { self.s * self.s }\n}\n\nconst Rc = struct {\n    w: i32,\n    h: i32,\n    fn area(self: &Rc) i32 { self.w * self.h }\n}\n\nfn total(a: dyn &Shape, b: dyn &Shape) i32 { a.area() + b.area() }\n\npub fn main() i32 {\n    let s = Sq { s: 3 }\n    let r = Rc { w: 2, h: 5 }\n    total(&s, &r)\n}\n"
 
 test "a program with dyn views of two types over one interface (method tables) runs" (
     env: &Env,
@@ -293,7 +336,7 @@ test "a program with dyn views of two types over one interface (method tables) r
 
 // A program with a dyn view of an interface that embeds another.
 const EMBEDDED_VIEWS: []u8 =
-    "const Named = interface {\n    fn id(self: &Self) i32\n}\n\nconst Scaled = interface {\n    Named\n    fn scale(self: &Self) i32\n}\n\nconst Item = struct {\n    n: i32,\n    fn id(self: &Item) i32 { self.n }\n    fn scale(self: &Item) i32 { self.n * 3 }\n}\n\nfn show(v: dyn &Scaled) i32 {\n    v.id() + v.scale()\n}\n\nfn main() i32 {\n    let a = Item { n: 4 }\n    show(&a)\n}\n"
+    "const Named = interface {\n    fn id(self: &Self) i32\n}\n\nconst Scaled = interface {\n    Named\n    fn scale(self: &Self) i32\n}\n\nconst Item = struct {\n    n: i32,\n    fn id(self: &Item) i32 { self.n }\n    fn scale(self: &Item) i32 { self.n * 3 }\n}\n\nfn show(v: dyn &Scaled) i32 {\n    v.id() + v.scale()\n}\n\npub fn main() i32 {\n    let a = Item { n: 4 }\n    show(&a)\n}\n"
 
 test "a program with a dyn view of an interface that embeds another runs" (
     env: &Env,
@@ -307,7 +350,7 @@ test "a program with a dyn view of an interface that embeds another runs" (
 
 // A program whose every range check is provable: an index below the array's length.
 const PROVEN: []u8 =
-    "fn main() i32 {\n    var a: [4]i32 = [0, 0, 0, 0]\n    for i in 0..4 { a[i] = 3 }\n    a[2]\n}\n"
+    "pub fn main() i32 {\n    var a: [4]i32 = [0, 0, 0, 0]\n    for i in 0..4 { a[i] = 3 }\n    a[2]\n}\n"
 
 test "range checks the analysis proves leave no trap site in the object" (alloc: Allocator) {
     defer var text = List(u8).init(alloc)
@@ -324,7 +367,7 @@ test "range checks the analysis proves leave no trap site in the object" (alloc:
 // A program with two macros: a splice of an argument that is more than an operand, and a hygiene
 // check (the macro's `t` is not the caller's).
 const MACROS: []u8 =
-    "fn twice(comptime x: Ast(.Expr)) Ast(.Expr) {\n    quote { $x + $x }\n}\n\nfn shadow(comptime e: Ast(.Expr)) Ast(.Expr) {\n    quote {\n        {\n            let t = 100\n            $e + t\n        }\n    }\n}\n\nfn main() i32 {\n    let t = 1\n    twice(3 + 1) + shadow(t)\n}\n"
+    "fn twice(comptime x: Ast(.Expr)) Ast(.Expr) {\n    quote { $x + $x }\n}\n\nfn shadow(comptime e: Ast(.Expr)) Ast(.Expr) {\n    quote {\n        {\n            let t = 100\n            $e + t\n        }\n    }\n}\n\npub fn main() i32 {\n    let t = 1\n    twice(3 + 1) + shadow(t)\n}\n"
 
 // The functions of `std.meta` a `quote` is made of.
 const STD_META: []u8 =
@@ -340,7 +383,7 @@ test "a program that calls macros expands them and runs" (env: &Env, dir: TempDi
 // A program with error results and options: constructors, `?` on both, `??`, `try`, the patterns
 // `Ok(..)` and `Err(..)`, and `else |err|` on a result.
 const ERRORS: []u8 =
-    "const E = enum {\n    Bad,\n    Worse(i32),\n}\n\nfn parse(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    if n > 100 { return Err(E.Worse(n)) }\n    Ok(n * 2)\n}\n\nfn add(a: i32, b: i32) E!i32 {\n    let x = parse(a)?\n    let y = try parse(b)\n    Ok(x + y)\n}\n\nfn first(o: ?i32, p: ?i32) ?i32 {\n    let v = o?\n    let w = p ?? 0\n    Some(v + w)\n}\n\nfn check(n: i32) E!void {\n    let _ = parse(n)?\n}\n\nfn code(r: E!i32) i32 {\n    match r {\n        Ok(v) => v,\n        Err(E.Bad) => 1,\n        Err(E.Worse(n)) => n,\n    }\n}\n\nfn recover(n: i32) i32 {\n    let v = parse(n) else |err| { return code(Err(err)) }\n    v\n}\n\nfn main() i32 {\n    var total: i32 = code(add(3, 4))\n    total += code(add(-1, 4))\n    total += code(add(500, 4)) - 498\n    total += first(Some(5), None) ?? 0\n    total += first(None, Some(1)) ?? 20\n    total += match check(5) {\n        Ok(_) => 100,\n        Err(_) => 0,\n    }\n    total += recover(-1) + recover(2)\n    total\n}\n"
+    "const E = enum {\n    Bad,\n    Worse(i32),\n}\n\nfn parse(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    if n > 100 { return Err(E.Worse(n)) }\n    Ok(n * 2)\n}\n\nfn add(a: i32, b: i32) E!i32 {\n    let x = parse(a)?\n    let y = try parse(b)\n    Ok(x + y)\n}\n\nfn first(o: ?i32, p: ?i32) ?i32 {\n    let v = o?\n    let w = p ?? 0\n    Some(v + w)\n}\n\nfn check(n: i32) E!void {\n    let _ = parse(n)?\n}\n\nfn code(r: E!i32) i32 {\n    match r {\n        Ok(v) => v,\n        Err(E.Bad) => 1,\n        Err(E.Worse(n)) => n,\n    }\n}\n\nfn recover(n: i32) i32 {\n    let v = parse(n) else |err| { return code(Err(err)) }\n    v\n}\n\npub fn main() i32 {\n    var total: i32 = code(add(3, 4))\n    total += code(add(-1, 4))\n    total += code(add(500, 4)) - 498\n    total += first(Some(5), None) ?? 0\n    total += first(None, Some(1)) ?? 20\n    total += match check(5) {\n        Ok(_) => 100,\n        Err(_) => 0,\n    }\n    total += recover(-1) + recover(2)\n    total\n}\n"
 
 test "a program with error results and options: ? and ?? and else |err| run" (
     env: &Env,
@@ -355,7 +398,7 @@ test "a program with error results and options: ? and ?? and else |err| run" (
 // A program with inferred error sets (`!T`): `?` and `Err` into a set, a whole result forwarded as
 // the tail, mutual recursion, `is Ok(..)` on the results.
 const INFERRED: []u8 =
-    "const E = enum {\n    Bad,\n    Worse,\n}\n\nfn g(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    Ok(n)\n}\n\nfn a(n: i32) !i32 {\n    let v = g(n)?\n    Ok(v + 1)\n}\n\nfn forwarded(n: i32) !i32 { a(n) }\n\nfn ping(n: i32) !i32 {\n    if n == 0 { return Err(E.Bad) }\n    pong(n - 1)\n}\n\nfn pong(n: i32) !i32 {\n    let v = ping(n)?\n    Ok(v)\n}\n\nfn main() i32 {\n    var total: i32 = 0\n    if a(2) is Ok(v) { total += v }\n    if a(-1) is Ok(_) { total += 100 } else { total += 10 }\n    if forwarded(-1) is Ok(_) { total += 100 } else { total += 20 }\n    if ping(3) is Ok(_) { total += 100 } else { total += 200 }\n    total\n}\n"
+    "const E = enum {\n    Bad,\n    Worse,\n}\n\nfn g(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    Ok(n)\n}\n\nfn a(n: i32) !i32 {\n    let v = g(n)?\n    Ok(v + 1)\n}\n\nfn forwarded(n: i32) !i32 { a(n) }\n\nfn ping(n: i32) !i32 {\n    if n == 0 { return Err(E.Bad) }\n    pong(n - 1)\n}\n\nfn pong(n: i32) !i32 {\n    let v = ping(n)?\n    Ok(v)\n}\n\npub fn main() i32 {\n    var total: i32 = 0\n    if a(2) is Ok(v) { total += v }\n    if a(-1) is Ok(_) { total += 100 } else { total += 10 }\n    if forwarded(-1) is Ok(_) { total += 100 } else { total += 20 }\n    if ping(3) is Ok(_) { total += 100 } else { total += 200 }\n    total\n}\n"
 
 test "a program with inferred error sets compiles, links and runs" (env: &Env, dir: TempDir) {
     let output = run_source(env, &dir, INFERRED)? ?? return testing.skip(NO_LIBC)
@@ -376,4 +419,126 @@ test "a program with for over slices, enumerate, iterators and &mut arrays runs"
     defer output.deinit()
     testing.expect_eq([]u8, "", output.stderr.as_slice())?
     testing.expect(output.status == ExitStatus.Exited(56))?
+}
+
+// A stand-in for `std.env`: the `Env` and the private start-up functions the entry calls
+// (`sema.builtin.items`), without the rest of the standard library.
+const STUB_ENV: []u8 =
+    "pub const Env = struct {\n    argc: i32,\n\n    pub fn finish(self: Env) void {}\n}\n\nextern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n    fn _exit(status: i32) never\n}\n\nunsafe fn from_os(argc: i32, argv: usize, envp: usize) Env { Env { argc } }\n\nfn start_ok(check: bool) i32 { 0 }\n\nfn start_err(variant: []u8) i32 {\n    // SAFETY: plain writes of live slices.\n    unsafe {\n        _ = write(2, \"error: \".ptr, 7)\n        _ = write(2, variant.ptr, variant.len)\n        _ = write(2, \"\\n\".ptr, 1)\n        _exit(1)\n    }\n}\n"
+const STUB: [1]StdFile = [StdFile { module: "env", text: STUB_ENV }]
+
+const SAYS: []u8 =
+    "extern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n}\n\nfn say(text: []u8) void {\n    // SAFETY: a live slice of the program's data.\n    unsafe { _ = write(1, text.ptr, text.len) }\n}\n\n"
+const BORROWED_OK: []u8 =
+    "const Bad = enum {\n    Broken,\n}\n\npub fn main(env: &Env) !void {\n    say(\"ran\\n\")\n}\n"
+const BORROWED_ERR: []u8 =
+    "const Bad = enum {\n    Fine,\n    Broken,\n}\n\nfn step(n: i32) Bad!i32 {\n    if n > 1 { return Err(Bad.Broken) }\n    Ok(n)\n}\n\npub fn main(env: &Env) Bad!void {\n    say(\"before\\n\")\n    let _ = step(2)?\n    say(\"unreachable\\n\")\n}\n"
+const INFERRED_ERR: []u8 =
+    "const Bad = enum {\n    Fine,\n    Broken,\n}\n\nfn step(n: i32) Bad!i32 {\n    if n > 1 { return Err(Bad.Broken) }\n    Ok(n)\n}\n\npub fn main(env: &Env) !void {\n    let _ = step(3)?\n}\n"
+const OWNED_OK: []u8 = "pub fn main(env: Env) void {\n    say(\"owned\\n\")\n    env.finish()\n}\n"
+
+// Compiles `body` after the shared helper `SAYS` against the stub `std.env`, links and runs it.
+fn run_env(env: &Env, dir: &TempDir, body: []u8) !?Output {
+    let alloc = env.allocator()
+    defer var source = List(u8).init(alloc)
+    source.extend_from_slice(SAYS)?
+    source.extend_from_slice(body)?
+    run_std(env, dir, source.as_slice(), &STUB)
+}
+
+test "main(env: &Env) !void that returns Ok runs after the Env is made and exits 0" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_env(env, &dir, BORROWED_OK)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect_eq([]u8, "ran\n", output.stdout.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(0))?
+}
+
+test "main(env: &Env) E!void that returns Err prints the variant's name and exits 1" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_env(env, &dir, BORROWED_ERR)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "before\n", output.stdout.as_slice())?
+    testing.expect_eq([]u8, "error: Broken\n", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(1))?
+}
+
+test "main(env: &Env) !void with an inferred set names the failing variant" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_env(env, &dir, INFERRED_ERR)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "error: Broken\n", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(1))?
+}
+
+test "main(env: Env) owns the Env and finishes it itself" (env: &Env, dir: TempDir) {
+    let output = run_env(env, &dir, OWNED_OK)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "owned\n", output.stdout.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(0))?
+}
+
+// The rendering of the T0501 of `source` (against the stub `std.env`), or "" when it has none.
+fn refusal_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!bool {
+    let object = object_std(alloc, source, &STUB, text)?
+    let refused = object is None
+    if object is Some(bytes) { bytes.deinit() }
+    Ok(refused)
+}
+
+// One `main` that T0501 refuses: the notes the installed compiler writes for it.
+fn expect_refused(alloc: Allocator, source: []u8, notes: [][]u8) !void {
+    defer var text = List(u8).init(alloc)
+    testing.expect(refusal_of(alloc, source, &mut text)?)?
+    testing.expect(
+        mem.index_of_slice(u8, text.as_slice(), "error[T0501]: invalid `main` signature") is Some(
+            _
+        ),
+    )?
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "^^^^ invalid signature") is Some(_))?
+    for note in notes {
+        if mem.index_of_slice(u8, text.as_slice(), note) is None {
+            return Err(testing.fail(text.as_slice()))
+        }
+    }
+    testing.expect(
+        mem.index_of_slice(
+            u8,
+            text.as_slice(),
+            "help: use `pub fn main() i32`, `pub fn main() void` or `pub fn main(env: &Env) !void`",
+        ) is Some(_),
+    )?
+}
+
+test "T0501: a main that is not pub, takes no Env and returns !void, or takes &mut Env" (
+    alloc: Allocator,
+) {
+    expect_refused(alloc, "fn main() void {}\n", &["note: `main` must be `pub`"])?
+    expect_refused(alloc, "pub fn main() !void {}\n", &[
+        "`main` without parameters must return `i32` or `void`, not `"
+    ])?
+    expect_refused(alloc, "pub fn main(env: &mut Env) !void {}\n", &[
+        "`main`'s parameter must be std.env's `Env`, not `&mut std.env.Env` (take `env: &Env` to borrow it, or `env: Env` to own it)"
+    ])?
+}
+
+test "T0501: too many parameters, a result that is not void, an error type that is no enum" (
+    alloc: Allocator,
+) {
+    expect_refused(alloc, "pub fn main(env: &Env, n: i32) void {}\n", &[
+        "`main` takes at most one parameter, `env: Env` (it has 2)"
+    ])?
+    expect_refused(alloc, "pub fn main(env: &Env) i32 { 0 }\n", &[
+        "`main(env: Env)` returns `void`, `!void` or `E!void`, not `i32` (exit with another status through `std.process.exit`)"
+    ])?
+    expect_refused(alloc, "pub fn main(env: &Env) bool!void {}\n", &[
+        "`main`'s error type must be an error enum, not `bool` (the start-up prints the failing variant's name)"
+    ])?
 }
