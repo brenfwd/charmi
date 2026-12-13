@@ -23,8 +23,10 @@ import jobs.pool.Config
 import jobs.pool.Pool
 import source.memloader.MemLoader
 import std.fs.TempDir
+import std.mem
 import std.process.Command
 import std.process.ExitStatus
+import std.process.Output
 import std.testing
 import std.time
 
@@ -89,19 +91,24 @@ fn object_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!?List(u8)
     Ok(outcome.into_object())
 }
 
-test "a program without std compiles, links and runs: output and exit status" (
-    env: &Env,
-    dir: TempDir,
-) {
+// A program that overflows an `i32` at run time.
+const OVERFLOW: []u8 =
+    "extern \"c\" {\n    fn getpid() i32\n}\n\nfn main() i32 {\n    // SAFETY: getpid has no preconditions.\n    let pid = unsafe { getpid() }\n    pid + 2147483647\n}\n"
+
+// A program that does not type-check.
+const WRONG: []u8 = "fn main() i32 {\n    \"text\"\n}\n"
+
+// Compiles `source`, links it in `dir` and runs it; `None` (the test skips) without LLVM-libc.
+fn run_source(env: &Env, dir: &TempDir, source: []u8) !?Output {
     let alloc = env.allocator()
-    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    let Some(libc) = find_libc(env, alloc)? else { return Ok(None) }
     defer libc.deinit()
     defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, HELLO, &mut text)? ?? return Err(testing.fail(text.as_slice()))
+    let object = object_of(alloc, source, &mut text)? ?? return Err(testing.fail(text.as_slice()))
     defer object.deinit()
     let build = dir.join(alloc, "")?
     defer build.deinit()
-    let path = dir.join(alloc, "hello.o")?
+    let path = dir.join(alloc, "program.o")?
     defer path.deinit()
     env.fs().write_file(path.as_slice(), object.as_slice())?
     defer var reported = List(Reported).init(alloc)
@@ -110,15 +117,43 @@ test "a program without std compiles, links and runs: output and exit status" (
         alloc,
         libc.as_slice(),
         build.as_slice(),
-        "hello.o",
-        "hello",
+        "program.o",
+        "program",
         &mut reported,
     )?
     testing.expect(linked)?
-    let exe = dir.join(alloc, "hello")?
+    let exe = dir.join(alloc, "program")?
     defer exe.deinit()
-    let output = env.spawner().output(alloc, &Command.init(&[exe.as_slice()]))?
+    Ok(Some(env.spawner().output(alloc, &Command.init(&[exe.as_slice()]))?))
+}
+
+const NO_LIBC: []u8 = "no LLVM-libc: set $CHARMI_LLVM_LIBC"
+
+test "a program without std compiles, links and runs: output and exit status" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, HELLO)? ?? return testing.skip(NO_LIBC)
     defer output.deinit()
     testing.expect(output.status == ExitStatus.Exited(7))?
     testing.expect_eq([]u8, "hello\n", output.stdout.as_slice())?
+}
+
+test "an overflow traps with its message on standard error and status 101" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let output = run_source(env, &dir, OVERFLOW)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect(output.status == ExitStatus.Exited(101))?
+    testing.expect_eq([]u8, "this operation overflows\n", output.stderr.as_slice())?
+}
+
+test "a program with an error gives its diagnostics and no object" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    let object = object_of(alloc, WRONG, &mut text)?
+    let none = object is None
+    if object is Some(bytes) { bytes.deinit() }
+    testing.expect(none)?
+    testing.expect(mem.index_of_slice(u8, text.as_slice(), "src/main.charmi:2:5") is Some(_))?
 }
