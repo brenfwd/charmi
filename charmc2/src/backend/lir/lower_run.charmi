@@ -32,6 +32,7 @@ import backend.lir.lower.push_decimal
 import backend.lir.lower_call.call_shape
 import backend.lir.lower_const.Leaf
 import backend.lir.lower_const.leaves
+import backend.lir.lower_suite
 import backend.lir.lower_suite.answered
 import backend.lir.lower_suite.name_program
 import backend.lir.ops.Fault
@@ -39,27 +40,41 @@ import base.ctx.Ctx
 import base.stop.Stop
 import base.store.Store
 import base.sym.Sym
+import cir.func.Function as CirFunction
 import cir.parse.parse
 import cir.program.Program
 import cir.side.Defers
 import cir.types.Types
 import cir.verify.Mode
 import cir.verify.verify_program
+import interp.host.Host
+import interp.kit.ProgramHost
+import interp.run.Request
+import interp.run.run as interp_run
+import interp.trap.Quotas
 import std.testing
 import targets.target.Target
 import types.classify
 import types.facts.AssocConst
 import types.facts.Method
 import types.facts.Nominals
+import types.key.Param
 import types.key.PointerBase
 import types.key.TypeId
 import types.key.ValueId
 import types.kit.Kit
 import types.layout.Layouts
 import types.read.Reader
+import types.text.Printer
 
 // The instructions one run may execute.
 const RUN_FUEL: u64 = 100_000_000
+
+// The instructions a `check` line may execute: a function that loops on its arguments stops.
+const CHECK_FUEL: u64 = 10_000_000
+
+// The interpreter's limits for a `check` line.
+const ORACLE_QUOTAS: Quotas = Quotas { steps: Some(1_000_000), memory: 128 << 20, depth: 1000 }
 
 // The interpreter's fixtures that have run lines.
 const FIXTURES: [_]([]u8, []u8) = [
@@ -79,8 +94,17 @@ const Tally = struct {
     refused: usize,
     address: usize,
     outside: usize,
+    // Functions not checked against the interpreter: a parameter is no integer or `bool`.
+    unchecked: usize,
 
-    const ZERO: Tally = Tally { run: 0, other_trap: 0, refused: 0, address: 0, outside: 0 }
+    const ZERO: Tally = Tally {
+        run: 0,
+        other_trap: 0,
+        refused: 0,
+        address: 0,
+        outside: 0,
+        unchecked: 0
+    }
 
     // `run N; not run: ...`, each count with its reason.
     fn show(self: &Tally, out: &mut List(u8)) !void {
@@ -90,6 +114,7 @@ const Tally = struct {
             (", refused functions ", self.refused),
             (", addresses ", self.address),
             (", calls outside ", self.outside),
+            (", functions unchecked ", self.unchecked),
         ]
         for (label, count) in &counts {
             out.extend_from_slice(label)?
@@ -124,8 +149,19 @@ fn after(text: []u8, prefix: []u8) ?[]u8 {
     text.slice(prefix.len, text.len)
 }
 
-// The run line `text`, when it is one; the quota words before the call are dropped.
+// The run line `text`, when it is one; the quota words before the call are dropped.  A
+// `// check @f (args)` line expects what the interpreter gives.
 fn line_of(text: []u8, number: usize) ?Line {
+    if after(text, "// check @") is Some(call) {
+        let open = index_of(call, " (", 0)?
+        let args = call.slice(open + 2, call.len)?
+        return Some(Line {
+            number,
+            function: call.slice(0, open)?,
+            args: args.slice(0, args.len - 1)?,
+            expected: ""
+        })
+    }
     var body = after(text, "// run ") ?? after(text, "// reference ")?
     // `key=N` words: the interpreter's quotas.
     while index_of(body, "@", 0)? > 0 {
@@ -174,9 +210,17 @@ fn function_named(ctx: &Ctx, kit: &Kit, program: &Program, text: []u8) Stop!?usi
 // A program lowered and linked: the machine, the functions it runs, and what names them.
 const Machine = struct {
     env: &Env,
+    oracle: &Oracle,
     functions: []Function,
     // The number of each CIR function among `functions`; `None` for one not lowered.
     lowered: []?u32,
+}
+
+// The interpreter, which gives the expected outcome of a `check` line.
+const Oracle = struct {
+    host: &ProgramHost,
+    types: Types,
+    target: &Target,
 }
 
 // The size of a value of `ty`.
@@ -351,20 +395,26 @@ const Gave = enum {
     Undefined(Fault),
 }
 
-// Calls function `index` of the program, the function value `callee`, with `args`, by its
-// convention; `number` names its scratch objects.
+// A function of the program: its number and its value.
+const Callee = struct {
+    index: usize,
+    value: ValueId,
+}
+
+// Calls `callee` with `args`, by its convention, for at most `fuel` instructions; `number` names
+// its scratch objects.
 fn call(
     ctx: &Ctx,
     m: &Machine,
     eval: &mut Eval,
-    index: usize,
-    callee: ValueId,
+    callee: Callee,
     args: []ValueId,
     number: usize,
+    fuel: u64,
 ) !Gave {
-    let lowered = *(m.lowered.get(index) ?? &None) ?? return Err(error.Refused)
+    let lowered = *(m.lowered.get(callee.index) ?? &None) ?? return Err(error.Refused)
     let f = m.functions.get(lowered as usize) ?? return Err(error.Refused)
-    let fn_ty = m.env.types.type_of(callee)
+    let fn_ty = m.env.types.type_of(callee.value)
     let shape = call_shape(ctx, m.env.types, m.env.layouts, fn_ty, &[])?
     eval.parts.clear()
     for (k, value) in args.enumerate() {
@@ -376,7 +426,7 @@ fn call(
     let .Fn(key) = m.env.types.key(fn_ty) else { return Err(error.Refused) }
     let out = scratch(ctx, eval, "result.", number, size_of(ctx, m.env.layouts, key.result)?)?
     if shape.result_pointer is Some(part) { put(eval, part, out)? }
-    match eval.run(ctx, m.functions, f.name, RUN_FUEL)? {
+    match eval.run(ctx, m.functions, f.name, fuel)? {
         .Returned => {},
         .Trapped => return Ok(.Trapped),
         .Undefined(fault) => return Ok(.Undefined(fault)),
@@ -451,6 +501,64 @@ fn matches(ctx: &Ctx, m: &Machine, eval: &Eval, out: u64, expected: ValueId) !bo
     Ok(true)
 }
 
+// What `line` expects: `Some(true)` for an overflow, `Some(false)` for the value it puts in
+// `expected`; `None`, counted, when the interpreter answers with a failure the lowered code does
+// not check.  The interpreter answers a `check` line, in its reference mode.
+fn want(
+    ctx: &Ctx,
+    kit: &Kit,
+    m: &Machine,
+    line: &Line,
+    callee: ValueId,
+    args: []ValueId,
+    expected: &mut List(ValueId),
+    tally: &mut Tally,
+) !?bool {
+    if line.expected.len > 0 {
+        if *(line.expected.get(0) ?? &0) == b'!' { return Ok(Some(true)) }
+        if not values(ctx, kit, line.expected.slice(2, line.expected.len) ?? "", expected)? {
+            return Err(error.Refused)
+        }
+        return Ok(Some(false))
+    }
+    let request = Request {
+        entry: callee,
+        args,
+        mode: .Reference,
+        quotas: ORACLE_QUOTAS,
+        target: m.oracle.target,
+        observe: &[],
+    }
+    match interp_run(ctx, m.oracle.types, dyn Host(m.oracle.host), &request)? {
+        .Value(done) => {
+            expected.push(done.value)?
+            Ok(Some(false))
+        },
+        .Failed(failure) => {
+            if failure.trap is .Overflow(_) { return Ok(Some(true)) }
+            tally.other_trap += 1
+            Ok(None)
+        },
+    }
+}
+
+// Appends `line` and what the lowered code gave instead to `wrong`.
+fn report(wrong: &mut List(u8), line: &Line, gave: Gave) !void {
+    push_decimal(wrong, line.number as u64)?
+    wrong.extend_from_slice(": ")?
+    wrong.extend_from_slice(line.function)?
+    wrong.extend_from_slice(" wants ")?
+    wrong.extend_from_slice(line.expected)?
+    wrong.extend_from_slice(
+        match gave {
+            .Returned(_) => " but returned another value\n",
+            .Trapped => " but trapped\n",
+            .Undefined(_) => " but did what LIR leaves undefined\n",
+        },
+    )?
+    Ok()
+}
+
 // Appends `line` and what is wrong with it to `wrong`.
 fn note(wrong: &mut List(u8), line: &Line, what: []u8) !void {
     push_decimal(wrong, line.number as u64)?
@@ -473,8 +581,7 @@ fn run_line(
     tally: &mut Tally,
     wrong: &mut List(u8),
 ) !void {
-    let wants_trap = *(line.expected.get(0) ?? &0) == b'!'
-    if wants_trap and line.expected != "! overflow" {
+    if *(line.expected.get(0) ?? &0) == b'!' and line.expected != "! overflow" {
         tally.other_trap += 1
         return Ok()
     }
@@ -484,53 +591,60 @@ fn run_line(
         tally.refused += 1
         return Ok()
     }
+    let callee = (program.function(index) ?? return Err(error.Refused)).name
     defer var args = List(ValueId).init(ctx.alloc())
     if not values(ctx, kit, line.args, &mut args)? {
         return note(wrong, line, "has arguments that do not read")
     }
-    defer var expected = List(ValueId).init(ctx.alloc())
-    if not wants_trap {
-        let text = line.expected.slice(2, line.expected.len) ?? ""
-        if not values(ctx, kit, text, &mut expected)? {
-            return note(wrong, line, "expects a value that does not read")
-        }
-    }
-    if any_address(ctx, m.env, args.as_slice())? or any_address(ctx, m.env, expected.as_slice())? {
+    if any_address(ctx, m.env, args.as_slice())? {
         tally.address += 1
         return Ok()
     }
-    let callee = (program.function(index) ?? return Err(error.Refused)).name
-    let gave = call(ctx, m, eval, index, callee, args.as_slice(), line.number)?
+    // The lowered code first: a run that leaves the program is not asked of the interpreter.
+    let fuel = if line.expected.len == 0 { CHECK_FUEL } else { RUN_FUEL }
+    let gave = call(
+        ctx,
+        m,
+        eval,
+        Callee { index, value: callee },
+        args.as_slice(),
+        line.number,
+        fuel,
+    )?
+    if gave is .Undefined(.UnknownSymbol) {
+        tally.outside += 1
+        return Ok()
+    }
+    if line.expected.len == 0 and gave is .Undefined(.StepLimit) {
+        tally.other_trap += 1
+        return Ok()
+    }
+    defer var expected = List(ValueId).init(ctx.alloc())
+    let wanted = want(ctx, kit, m, line, callee, args.as_slice(), &mut expected, tally)?
+    let Some(wants_trap) = wanted else { return Ok() }
+    if any_address(ctx, m.env, expected.as_slice())? {
+        tally.address += 1
+        return Ok()
+    }
     let right = match gave {
-        .Undefined(.UnknownSymbol) => {
-            tally.outside += 1
-            return Ok()
-        },
         .Undefined(_) => false,
         .Trapped => wants_trap,
         .Returned(out) => not wants_trap and
             matches(ctx, m, eval, out, *(expected.get(0) ?? return Err(error.Refused)))?,
     }
     tally.run += 1
-    if not right {
-        push_decimal(wrong, line.number as u64)?
-        wrong.extend_from_slice(": ")?
-        wrong.extend_from_slice(line.function)?
-        wrong.extend_from_slice(" wants ")?
-        wrong.extend_from_slice(line.expected)?
-        wrong.extend_from_slice(
-            match gave {
-                .Returned(_) => " but returned another value\n",
-                .Trapped => " but trapped\n",
-                .Undefined(_) => " but did what LIR leaves undefined\n",
-            },
-        )?
-    }
+    if not right { report(wrong, line, gave)? }
     Ok()
 }
 
 // Lowers the fixture `text`, links it, and runs its lines, counting them in `tally`.
-fn run_fixture(alloc: Allocator, text: []u8, tally: &mut Tally, wrong: &mut List(u8)) !void {
+fn run_fixture(
+    alloc: Allocator,
+    text: []u8,
+    lines: []u8,
+    tally: &mut Tally,
+    wrong: &mut List(u8),
+) !void {
     defer var kit = Kit.init(alloc)?
     let reading = kit.ctx()
     let read = parse(&reading, &kit.pool, &kit.decls, text)
@@ -546,6 +660,15 @@ fn run_fixture(alloc: Allocator, text: []u8, tally: &mut Tally, wrong: &mut List
     // Before the job: a job's context may keep what it is handed until it ends.
     var functions = List(Function).init(alloc)
     defer functions.drain_into(fn (f) { f.deinit() })
+    var defers = defers_of(alloc, &parsed.program)?
+    defer defers.drain_into(fn (decisions) { decisions.deinit() })
+    let host = ProgramHost {
+        program: &parsed.program,
+        defers: &defers,
+        layouts: Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store),
+        decls: &kit.decls,
+    }
+    let oracle = Oracle { host: &host, types, target: &target }
     let ctx = kit.ctx()
     defer _ = ctx.finish()
     defer var names = Names.init(alloc)
@@ -557,49 +680,136 @@ fn run_fixture(alloc: Allocator, text: []u8, tally: &mut Tally, wrong: &mut List
     lower_program(&ctx, &env, &parsed.program, &mut eval, &mut functions, &mut lowered)?
     eval.link(functions.as_slice())?
     _ = define_zeros(&ctx, &mut eval, ctx.symbols.intern(runtime.STACK_LOW)?, 8)?
-    run_lines(
-        &ctx,
-        &kit,
-        &parsed.program,
-        &env,
-        &mut eval,
-        functions.as_slice(),
-        lowered.as_slice(),
-        frozen.as_slice(),
-        text,
-        tally,
-        wrong,
-    )
+    let m = Machine {
+        env: &env,
+        oracle: &oracle,
+        functions: functions.as_slice(),
+        lowered: lowered.as_slice()
+    }
+    define_program_data(&ctx, &m, &mut eval, &parsed.program, frozen.as_slice())?
+    run_lines(&ctx, &kit, &parsed.program, &m, &mut eval, lines, tally, wrong)?
+    Ok()
 }
 
-// Defines the program's data in `eval`, which has `functions` linked, and runs the lines of the
-// fixture `text`.
+// The decisions of every function of `program`, all deferred groups run.
+fn defers_of(alloc: Allocator, program: &Program) !List(Defers) {
+    var defers = List(Defers).init(alloc)
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? break
+        let made = match Defers.init(alloc, function, .Run) {
+            Ok(made) => made,
+            Err(e) => {
+                defers.drain_into(fn (decisions) { decisions.deinit() })
+                return Err(e)
+            },
+        }
+        if defers.try_push(made) is Err((_, back)) {
+            back.deinit()
+            defers.drain_into(fn (decisions) { decisions.deinit() })
+            return Err(error.OutOfMemory)
+        }
+    }
+    Ok(defers)
+}
+
+/// Appends a `check` line to `out` for every function of the fixture `text` whose parameters are
+/// all integers or `bool`: three sets of arguments (one for a function without parameters).
+/// Counts the other functions in `tally`.
+fn checks_of(alloc: Allocator, text: []u8, tally: &mut Tally, out: &mut List(u8)) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = match parse(&ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(error.Refused),
+    }
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    // Written here and copied: what a printer writes to may not outlive the kit.
+    defer var lines = List(u8).init(alloc)
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? break
+        let .Fn(value) = kit.pool.value_key(function.name) else { continue }
+        let .Fn(key) = types.key(types.type_of(function.name)) else { continue }
+        if reads_addresses(function) {
+            tally.unchecked += 1
+            continue
+        }
+        let sets: usize = if key.params.len == 0 { 1 } else { 3 }
+        for set in 0..sets {
+            let start = lines.len()
+            lines.extend_from_slice("// check @")?
+            Printer.init(&ctx, &kit.pool, &kit.decls).write_fn_ref(&mut lines, value.target)?
+            lines.extend_from_slice(" (")?
+            if not argument_texts(&ctx, &kit, &types, key.params, set, &mut lines)? {
+                lines.truncate(start)
+                tally.unchecked += 1
+                break
+            }
+            lines.extend_from_slice(")\n")?
+        }
+    }
+    out.extend_from_slice(lines.as_slice())
+}
+
+// True when `function` turns an address into a number: what it gives depends on where each
+// machine places its objects.
+fn reads_addresses(function: &CirFunction) bool {
+    for id in function.insts().iter() {
+        if function.inst(id) is .Cast(cast) and cast.kind == .PtrToInt { return true }
+    }
+    false
+}
+
+// The text of argument set `set` for `params`: 0s, 1s, or small numbers that differ by
+// parameter; `false` when a parameter is no integer or `bool`.
+fn argument_texts(
+    ctx: &Ctx,
+    kit: &Kit,
+    types: &Types,
+    params: []Param,
+    set: usize,
+    out: &mut List(u8),
+) Stop!bool {
+    for (k, param) in params.enumerate() {
+        if k > 0 { out.extend_from_slice(", ")? }
+        match types.key(param.ty) {
+            .Bool => out.extend_from_slice(if (set + k) % 2 == 1 { "true" } else { "false" })?,
+            .Int(_) => {
+                let number: u64 = match set {
+                    0 => 0,
+                    1 => 1,
+                    _ => 7 + 3 * k as u64,
+                }
+                push_decimal(out, number)?
+                Printer.init(ctx, &kit.pool, &kit.decls).write_type(out, param.ty)?
+            },
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// Runs the lines of the fixture `text`.
 fn run_lines(
     ctx: &Ctx,
     kit: &Kit,
     program: &Program,
-    env: &Env,
+    m: &Machine,
     eval: &mut Eval,
-    functions: []Function,
-    lowered: []?u32,
-    frozen: []ValueId,
     text: []u8,
     tally: &mut Tally,
     wrong: &mut List(u8),
 ) !void {
-    let m = Machine {
-        env,
-        functions,
-        lowered,
-    }
-    define_program_data(ctx, &m, eval, program, frozen)?
     var number: usize = 0
     var start: usize = 0
     while start < text.len {
         let end = index_of(text, "\n", start) ?? text.len
         number += 1
         if line_of(text.slice(start, end) ?? "", number) is Some(line) {
-            run_line(ctx, kit, program, &m, eval, &line, tally, wrong)?
+            if run_line(ctx, kit, program, m, eval, &line, tally, wrong) is Err(e) {
+                note(wrong, &line, "stopped the test")?
+                return Err(e)
+            }
         }
         start = end + 1
     }
@@ -654,11 +864,39 @@ test "the run lines of the interpreter's fixtures give the same on the lowered c
 ) {
     var tally = Tally.ZERO
     defer var wrong = List(u8).init(alloc)
-    for (_, text) in &FIXTURES { run_fixture(alloc, text, &mut tally, &mut wrong)? }
+    for (_, text) in &FIXTURES { run_fixture(alloc, text, text, &mut tally, &mut wrong)? }
     testing.expect_eq([]u8, "", wrong.as_slice())?
     defer var shown = List(u8).init(alloc)
     tally.show(&mut shown)?
     let counted =
-        "run 62; not run: other traps 34, refused functions 7, addresses 0, calls outside 2"
+        "run 62; not run: other traps 34, refused functions 7, addresses 0, calls outside 2, functions unchecked 0"
+    testing.expect_eq([]u8, counted, shown.as_slice())?
+}
+
+test "every function of every CIR fixture with integer and bool parameters agrees with the interpreter" (
+    alloc: Allocator,
+) {
+    var tally = Tally.ZERO
+    defer var wrong = List(u8).init(alloc)
+    for (name, text) in &lower_suite.FIXTURES {
+        defer var checks = List(u8).init(alloc)
+        checks_of(alloc, text, &mut tally, &mut checks)?
+        let before = wrong.len()
+        if run_fixture(alloc, text, checks.as_slice(), &mut tally, &mut wrong) is Err(_) {
+            wrong.extend_from_slice("stopped: ")?
+        }
+        if wrong.len() > before {
+            wrong.extend_from_slice(name)?
+            wrong.push(b'\n')?
+        }
+    }
+    testing.expect_eq([]u8, "", wrong.as_slice())?
+    defer var shown = List(u8).init(alloc)
+    tally.show(&mut shown)?
+    // Not run: loops the step limits stop and failures only the interpreter checks; functions
+    // code generation refuses; calls of declared functions only the interpreter's host answers;
+    // functions whose parameters are not all integers or `bool`, or that read addresses.
+    let counted =
+        "run 170; not run: other traps 38, refused functions 87, addresses 0, calls outside 67, functions unchecked 50"
     testing.expect_eq([]u8, counted, shown.as_slice())?
 }
