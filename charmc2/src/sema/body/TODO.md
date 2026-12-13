@@ -166,22 +166,30 @@ unless a diagnostic is reported.  `body.bench` measures it on the compiler's own
 
 ## Fixtures (every part)
 
-`fixtures/NAME.charmi` with the expected typed-tree dump (`sema.tt.dump`) and diagnostics in a header, checked
-in-process by `fixture_check` (part 1), one per expression or statement form, per row of the coercion table and
-per literal-typing rule.  A fixture may declare the items it uses in the same file (no standard library at M1).
+`fixtures/NAME.src` with the expected typed-tree dumps (`sema.tt.dump`) and diagnostics in `fixtures/NAME.expect`,
+checked in-process by `fixtures_test` (part 1), one per expression or statement form, per row of the coercion
+table and per literal-typing rule.  A fixture may declare the items it uses in the same file (no standard library
+at M1).
+
+The job function is `check(db, item, evaluator: dyn &Evaluator) Stop!Check`; `sema/wire` registers its own compute
+of `checked` that calls it.  `provide(engine)` registers a compute whose evaluator stops as not implemented
+("compile-time regions"), for the tests of this directory and its siblings; wire never calls it.
 
 ## Part 1, body-core (M1).  Needs: `sema/ctx`, `resolve` (`lookup`), `tyexpr`, `decl` (`signature`)
 
-- `job.charmi`: the design comment, `checked`'s compute function and its registration (`provide(engine)`).
-- `dispatch.charmi`: the `Checker` implementation; `value`/`place`/`block` exhaustive over `NodeKind`, every kind
-  of a later part routed to `cx.unimplemented("KIND")`.
-- Blocks and scopes, `let`/`var` without patterns, names (locals through `cx.binding`; items through `lookup`:
+- [x] `job.charmi`: the design comment, `checked`'s job function `check` and the tests' registration
+  (`provide(engine)`).  `answers.charmi`: `DeclFacts` (`Nominals`) and `DeclSites` (`Sites`) over the queries.
+- [x] `dispatch.charmi`: the `Checker` implementation; `value`/`place`/`block` exhaustive over `NodeKind`, every
+  kind of a later part routed to `cx.unimplemented("KIND")`.
+- [x] Blocks and scopes, `let`/`var` without patterns, names (locals through `cx.binding`; items through `lookup`:
   constants, functions as values), literals (integer, float, char, byte, bool, string, `null`) with their
   defaults, `return`, expression statements and what may be discarded, `unsafe` blocks, `convert` with the rows
-  for literals, `never`, `&[N]T`, `&mut T`, `T` to `?T` and `Range`.
-- `fixture_check.charmi`, `bench.charmi`.
-- Acceptance: fixtures for each form above; the run and reject cases of the type family that need only these
-  forms; `body.bench` measured and recorded.
+  for literals, `never`, `&[N]T`, `&mut T`, `T` to `?T` and `Range` (`block`, `names`, `scalars`, `numbers`,
+  `convert`).  A negative literal is `-` applied to one: part 2 (its T0401 for an unsigned type with it).
+- [x] `fixtures_test.charmi` (fixtures `blocks`, `convert`, `literals`, `literal_rejects`, `names`,
+  `statements`, each diagnostic worded as the installed compiler words it), `bench.charmi`.
+- [x] Acceptance: fixtures for each form above; the run and reject cases of the type family that need only these
+  forms; `body.bench` measured: BENCH_RESULT.
 
 ## Part 2, body-ops (M1).  Needs: part 1
 
@@ -197,7 +205,9 @@ per literal-typing rule.  A fixture may declare the items it uses in the same fi
   index and slice (T0012), deref, `&`/`&mut`, raw addresses, `Len`.
 - `literal.charmi`: struct literals (T0404, N0102, defaults as parts), tuple and array literals with their joins,
   `[x] ** N`, `&[]`, enum cases, `.V` shorthands.
-- `assign.charmi`: assignment, compound assignment (one evaluation of the place), `_ = e`.
+- `assign.charmi`: assignment, compound assignment (one evaluation of the place), `_ = e`.  An `Assign` node
+  carries the span of the whole statement, not of its right-hand side, so that B0001/B0002 on an assignment
+  point at it; a fixture shows it.
 - Acceptance: fixtures per place, literal and assignment form; the reject cases of those codes.
 
 ## Part 4, body-flow (M1).  Needs: part 1
@@ -217,6 +227,10 @@ per literal-typing rule.  A fixture may declare the items it uses in the same fi
   (`@comptime_alloc`, `@comptime_free`, `@comptime_slice`, `@compile_error`, ..) and a `Host` intrinsic row are
   written as `Callee.Fn` of the function reference the host names (10.2, 10.3.4 rule 5), never
   `Callee.Builtin`; a `Const` intrinsic row folds to a `Const` node here.
+- `or_dispose` on `(E, B)!T` with a linear `B`: the `Inline(OrDispose)` call gets a second argument, the function
+  value the checker resolves for an explicit `b.deinit()` on `B` (a derived `deinit` included: the callee a
+  written `.deinit()` call would get).  With a free `B` there is no second argument.  Lowering emits the call and
+  looks nothing up.
 - Acceptance: fixtures per call form, receiver form and builtin row; the reject cases of those codes.
 
 ## Part 6, body-std (M3).  Needs: parts 1-5, `generic`, `iface`, `closure`, `comptime`, `macro`

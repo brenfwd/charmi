@@ -140,11 +140,9 @@
 // allocated outside the scratch arena and the tree; no text is formatted unless a diagnostic is
 // reported.
 
-import base.ctx.Scratch
 import base.decl.DeclId
 import base.id.Run
 import base.stop.Stop
-import base.store.Store
 import sema.body.answers.DeclFacts
 import sema.body.answers.DeclSites
 import sema.body.block.type_of
@@ -153,6 +151,7 @@ import sema.body.names.fn_type
 import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Checker
 import sema.ctx.cx.Cx
+import sema.ctx.cx.Ends
 import sema.ctx.cx.Evaluated
 import sema.ctx.cx.Evaluator
 import sema.ctx.cx.Finished
@@ -164,6 +163,7 @@ import sema.ctx.frames.BodyFrame
 import sema.decl.written.module_of
 import sema.queries.checked.Check
 import sema.queries.checked.Checked
+import sema.queries.error_set.ErrorMember
 import sema.queries.host.Host
 import sema.queries.items.ItemSyntax
 import sema.queries.key.DeclKey
@@ -216,10 +216,23 @@ const NoRegions = struct {
 /// `checked`.  It parks the tree in `Pending` unless the check failed and reports the
 /// diagnostics into the running computation.
 pub fn check(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
-    db.job().grow_stack_sized(CHECK_STACK, Check, fn |db, item, evaluator| (job) Stop!Check {
+    // The check runs on a stack of its own, whose result holds no reference: it leaves its
+    // result here.
+    let asked = Asked { item, evaluator }
+    var result: ?Check = None
+    db.job().grow_stack_sized(CHECK_STACK, void, fn |db, asked, &mut result| (job) Stop!void {
             _ = job
-            check_here(db, item, evaluator)
-        })
+            result = Some(check_here(db, asked.item, asked.evaluator)?)
+            Ok()
+        })?
+    let Some(check) = result else { return Err(db.ctx().bug("body: a check left no result")) }
+    Ok(check)
+}
+
+// What `check` is asked, as one capture.
+const Asked = struct {
+    item: Item,
+    evaluator: dyn &Evaluator,
 }
 
 // What kind of code an item's syntax holds.
@@ -238,33 +251,56 @@ const Code = enum {
 fn check_here(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
     let .Decl(decl) = item else { return Err(db.ctx().unimplemented("generic instances")) }
     let host = db.host()
-    let syntax = host.items.item(db.job(), decl)? ?? return Err(db.ctx().unimplemented("items without syntax"))
-    let module = module_of(host, decl) ?? return Err(db.ctx().bug("body: an item outside every module"))
-    let index = host.modules.index_of(module) ?? return Err(db.ctx().bug("body: a module without its index"))
+    let syntax = host.items.item(db.job(), decl)?
+        ?? return Err(db.ctx().unimplemented("items without syntax"))
     let code = code_of(db, decl, &syntax)?
     if code is .Bodiless { return Ok(Check { raised: &[], callees: &[], failed: false }) }
-    let mode = if code is .Constant(_) { Mode.Const } else { Mode.Code }
-    defer let scratch = Scratch.init(host.backing)?
+    check_in(db, Start { decl, syntax, code, evaluator })
+}
+
+// What one check of a declaration starts from.
+const Start = struct {
+    decl: DeclId,
+    syntax: ItemSyntax,
+    code: Code,
+    evaluator: dyn &Evaluator,
+}
+
+// The check that `start` describes, in the job's scratch memory: the tree is parked and the
+// diagnostics reported.  Everything the check borrows comes from `db`, so that what it leaves may
+// be kept in the session.
+fn check_in(db: &Db(Host), start: Start) Stop!Check {
+    let Start { decl, syntax, code, evaluator } = start
+    let host = db.host()
+    let module = module_of(host, decl)
+        ?? return Err(db.ctx().bug("body: an item outside every module"))
+    let index = host.modules.index_of(module)
+        ?? return Err(db.ctx().bug("body: a module without its index"))
     let facts = DeclFacts.init(db)
     let sites = DeclSites.init(db)
     let types = Types.init(host.pool, dyn Nominals(&facts))
-    defer let store = Store.init()
     let target = Target.init(Platform.X86_64Linux)
-    let layouts = Layouts.init(types, &target, &store)
-    let root = package_of(host, module)
-    let display = Display.init(db.ctx(), host.decls, &layouts, dyn Sites(&sites), root, Some(module))
+    let layouts = Layouts.init(types, &target, host.layouts)
+    let display = Display.init(
+        db.ctx(),
+        host.decls,
+        &layouts,
+        dyn Sites(&sites),
+        package_of(host, module),
+        Some(module),
+    )
     let checker = BodyChecker.init()
     var cx = Cx.init(Parts {
         db,
-        item,
+        item: .Decl(decl),
         key: host.decls.fingerprint(decl),
         syntax,
         scopes: index.scopes(syntax.item),
         module,
-        mode,
+        mode: if code is .Constant(_) { Mode.Const } else { Mode.Code },
         checker: dyn Checker(&checker),
         evaluator,
-        scratch: scratch.allocator(),
+        scratch: db.ctx().alloc(),
         tree: host.backing,
         facts: host.facts,
         types,
@@ -274,20 +310,44 @@ fn check_here(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
         cx.abandon()
         return Err(stop)
     }
-    let finished = cx.finish(db, main)
+    let finished = cx.finish(Ends.from(db), main)
     cx.abandon()
     let Finished { tree, buf, check } = finished?
     if tree is Some(made) {
-        if host.pending.park(item, made) is Err(stop) {
+        if host.pending.park(.Decl(decl), made) is Err(stop) {
             buf.deinit()
             return Err(stop)
         }
     }
     db.report(buf)?
-    Ok(check)
+    copy_check(db.keep(), &check)
 }
 
-// The package a module belongs to: the outermost of its paths.
+// `check` copied into `keep`, value by value: the copy borrows nothing of the check.
+fn copy_check(keep: Allocator, @noescape check: &Check) Stop!Check {
+    var raised = List(ErrorMember).init(keep)
+    errdefer raised.deinit()
+    for member in check.raised {
+        raised.push(ErrorMember {
+            source: member.source,
+            variant: member.variant,
+            payload: member.payload
+        })?
+    }
+    var callees = List(Item).init(keep)
+    errdefer callees.deinit()
+    for callee in check.callees {
+        callees.push(
+            match callee {
+                .Decl(decl) => Item.Decl(decl),
+                .Instance(instance) => Item.Instance(instance),
+            },
+        )?
+    }
+    Ok(Check { raised: raised.leak(), callees: callees.leak(), failed: check.failed })
+}
+
+// The package a module belongs to: the first segment of its path.
 fn package_of(host: &Host, module: DeclId) DeclId {
     var at = module
     while host.decls.parent(at) is Some(outer) { at = outer }
@@ -296,7 +356,8 @@ fn package_of(host: &Host, module: DeclId) DeclId {
 
 // What `decl`'s syntax holds; what is not checked yet stops as not implemented.
 fn code_of(db: &Db(Host), decl: DeclId, syntax: &ItemSyntax) Stop!Code {
-    let kind = db.host().decl_map.kind(decl) ?? return Err(db.ctx().bug("body: an item no file declares"))
+    let kind = db.host().decl_map.kind(decl)
+        ?? return Err(db.ctx().bug("body: an item no file declares"))
     let core = Decl.from(syntax.syntax, syntax.node).core
     match kind {
         .Fn => function_code(db, decl, core),
@@ -313,7 +374,9 @@ fn code_of(db: &Db(Host), decl: DeclId, syntax: &ItemSyntax) Stop!Code {
 fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     let sig = db.get(Signature, DeclKey.from(decl))?
     if not sig.has_body { return Ok(.Bodiless) }
-    if sig.form != .Plain { return Err(db.ctx().unimplemented("inferred error sets and `impl fn` results")) }
+    if sig.form != .Plain {
+        return Err(db.ctx().unimplemented("inferred error sets and `impl fn` results"))
+    }
     let host = db.host()
     let Some(ty) = fn_type(db.ctx(), host.decls, host.pool, sig)? else {
         return Err(db.ctx().unimplemented("generic functions"))
@@ -333,10 +396,20 @@ fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
 }
 
 // A function: its parameters bound to locals of the tree, its body checked against its result.
-fn function_body(@noescape cx: &mut Cx, decl: DeclId, core: Node, result: TypeId, ty: TypeId) Stop!Body {
+fn function_body(
+    @noescape cx: &mut Cx,
+    decl: DeclId,
+    core: Node,
+    result: TypeId,
+    ty: TypeId,
+) Stop!Body {
     let syn = cx.source().syntax
-    let Some(view) = FnView.from(syn, core) else { return Err(cx.ctx().bug("body: a function without its node")) }
-    let Some(body) = view.body() else { return Err(cx.ctx().bug("body: a function without its body")) }
+    let Some(view) = FnView.from(syn, core) else {
+        return Err(cx.ctx().bug("body: a function without its node"))
+    }
+    let Some(body) = view.body() else {
+        return Err(cx.ctx().bug("body: a function without its body"))
+    }
     defer var params = List(Node).init(cx.scratch())
     if view.params() is Some(written) { for param in written.iter() { params.push(param)? } }
     let params = bind_params(cx, decl, params.as_slice())?
@@ -349,7 +422,9 @@ fn bind_params(@noescape cx: &mut Cx, decl: DeclId, params: []Node) Stop!Run(Loc
     var first: ?LocalId = None
     for (at, param) in params.enumerate() {
         let ty = param_type(cx, decl, at)?
-        let Some(declared) = cx.declared(param) else { return Err(cx.ctx().bug("body: a parameter the index did not declare")) }
+        let Some(declared) = cx.declared(param) else {
+            return Err(cx.ctx().bug("body: a parameter the index did not declare"))
+        }
         let name = cx.source().scopes.local(declared).name
         let origin = cx.origin(param)
         let local = cx.local(Local {
@@ -370,7 +445,9 @@ fn bind_params(@noescape cx: &mut Cx, decl: DeclId, params: []Node) Stop!Run(Loc
 // The type the signature of `decl` gives its parameter `at`.
 fn param_type(cx: &Cx, decl: DeclId, at: usize) Stop!TypeId {
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
-    let Some(param) = sig.params.get(at) else { return Err(cx.ctx().bug("body: a parameter the signature does not have")) }
+    let Some(param) = sig.params.get(at) else {
+        return Err(cx.ctx().bug("body: a parameter the signature does not have"))
+    }
     param.ty.ok_or(cx.ctx().unimplemented("generic functions"))
 }
 
@@ -392,15 +469,24 @@ fn function_value(cx: &Cx, decl: DeclId, ty: TypeId) Stop!ValueId {
 // The reference of the nullary function a constant's initializer or a test runs as.
 fn nullary_value(cx: &Cx, decl: DeclId, result: TypeId) Stop!ValueId {
     let host = cx.host()
-    let ty = host.pool.intern_type(cx.ctx(), host.decls, .Fn(FnKey { params: &[], result, conv: .Charmi, variadic: false }))?
+    let ty = host.pool.intern_type(cx.ctx(), host.decls, .Fn(FnKey {
+        params: &[],
+        result,
+        conv: .Charmi,
+        variadic: false
+    }))?
     function_value(cx, decl, ty)
 }
 
 // A constant: its initializer, checked against its type when it has one, compile-time code.
 fn constant_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
     let syn = cx.source().syntax
-    let Some(view) = ConstView.from(syn, core) else { return Err(cx.ctx().bug("body: a constant without its node")) }
-    let Some(value) = view.value() else { return Err(cx.ctx().bug("body: a constant without a value")) }
+    let Some(view) = ConstView.from(syn, core) else {
+        return Err(cx.ctx().bug("body: a constant without its node"))
+    }
+    let Some(value) = view.value() else {
+        return Err(cx.ctx().bug("body: a constant without a value"))
+    }
     let want = match view.ty() {
         Some(written) => Expect.init(type_of(cx, written)?, Why.rule(.Let)),
         None => Expect.infer(),
@@ -409,15 +495,29 @@ fn constant_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
     let root = cx.value(value, want)?
     _ = cx.leave_body()?
     let result = cx.tree().ty(root)
-    Ok(Body { name: nullary_value(cx, decl, result)?, params: Run(LocalId).empty(), result, root, closure: None })
+    Ok(Body {
+        name: nullary_value(cx, decl, result)?,
+        params: Run(LocalId).empty(),
+        result,
+        root,
+        closure: None
+    })
 }
 
 // A test block without parameters: its body, of type `void`.
 fn test_body(@noescape cx: &mut Cx, decl: DeclId, core: Node) Stop!Body {
     let syn = cx.source().syntax
-    let Some(view) = TestView.from(syn, core) else { return Err(cx.ctx().bug("body: a test without its node")) }
+    let Some(view) = TestView.from(syn, core) else {
+        return Err(cx.ctx().bug("body: a test without its node"))
+    }
     if view.params() is Some(_) { return Err(cx.unimplemented("test blocks with parameters")) }
     let Some(body) = view.body() else { return Err(cx.ctx().bug("body: a test without its body")) }
     let root = body_root(cx, body, VOID)?
-    Ok(Body { name: nullary_value(cx, decl, VOID)?, params: Run(LocalId).empty(), result: VOID, root, closure: None })
+    Ok(Body {
+        name: nullary_value(cx, decl, VOID)?,
+        params: Run(LocalId).empty(),
+        result: VOID,
+        root,
+        closure: None
+    })
 }

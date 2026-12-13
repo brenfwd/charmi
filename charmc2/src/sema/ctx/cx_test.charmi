@@ -15,6 +15,7 @@ import jobs.pool.Pool
 import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Checker
 import sema.ctx.cx.Cx
+import sema.ctx.cx.Ends
 import sema.ctx.cx.Evaluated
 import sema.ctx.cx.Evaluator
 import sema.ctx.cx.Expansion
@@ -55,7 +56,8 @@ import types.key.ValueId
 import types.kit.Kit
 import types.layout.Layouts
 
-const TEXT: []u8 = "fn f(a: i32) i32 {\n    let b = a\n    (((b)))\n}\n\nfn g() bool { true }\n"
+const TEXT: []u8 =
+    "fn f(a: i32) i32 {\n    let b = a\n    (((b)))\n}\n\nfn g() bool { true }\n\nfn h(c: i32) i32 { c }\n"
 
 // The checker the tests plug in.
 const Fake = struct {
@@ -193,6 +195,7 @@ const Seen = struct {
     loops: bool,
     g_failed: bool,
     at_call: bool,
+    per_source: bool,
 
     fn init() Seen {
         Seen {
@@ -207,6 +210,7 @@ const Seen = struct {
             loops: false,
             g_failed: false,
             at_call: false,
+            per_source: false,
         }
     }
 }
@@ -275,7 +279,33 @@ fn run_g(@noescape cx: &mut Cx) Stop!NodeId {
     cx.value(lit, Expect.init(I32, Why { site: .Tail, from: From.Nowhere }))
 }
 
-// Runs the checks of `f` and `g` over a session of `TEXT`.
+// In `h`: the bindings of each source are its own.  `h`'s parameter is bound; in an expansion
+// whose syntax is `f`'s, `f`'s names are unbound (`Failed`) until declared there (though the index numbers
+// `f`'s first local as it numbers `h`'s), its block's `b` reads the expansion's local, and back
+// in `h` its parameter still reads `h`'s.
+fn run_h(@noescape cx: &mut Cx, expansion: Expansion) Stop!(NodeId, bool) {
+    let param = declare(cx, nth(cx, declares, 0)?)?
+    cx.enter_expansion(expansion)?
+    let unbound = cx.binding(nth(cx, uses, 0)?) is Some(.Failed)
+    _ = declare(cx, nth(cx, declares, 0)?)?
+    let inner = declare(cx, nth(cx, declares, 1)?)?
+    let read_inner = read(cx, nth(cx, uses, 1)?)?
+    let reads_inner = loads(cx, read_inner, inner)
+    cx.leave_expansion()?
+    let read_param = read(cx, nth(cx, uses, 0)?)?
+    Ok((read_param, unbound and reads_inner and loads(cx, read_param, param)))
+}
+
+// Whether `node` loads the local `local`.
+fn loads(cx: &Cx, node: NodeId, local: LocalId) bool {
+    let tree = cx.tree()
+    if tree.node(node) is .Load(load) and tree.node(load.place) is .Local(found) {
+        return found == local
+    }
+    false
+}
+
+// Runs the checks of `f`, `g` and `h` over a session of `TEXT`.
 fn in_session(alloc: Allocator) Stop!Seen {
     defer let base = Kit.init(alloc)?
     defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.m", text: TEXT }])?
@@ -332,7 +362,7 @@ fn with_checks(db: &Db(Host), alloc: Allocator) Stop!Seen {
         f.abandon()
         return Err(stop)
     }
-    let finished = f.finish(db, body_of(root))
+    let finished = f.finish(Ends.from(db), body_of(root))
     f.abandon()
     let Finished { tree, buf, check } = finished?
     seen.finished_with_tree = tree is Some(_)
@@ -356,7 +386,7 @@ fn with_checks(db: &Db(Host), alloc: Allocator) Stop!Seen {
         g.abandon()
         return Err(stop)
     }
-    let g_finished = g.finish(db, body_of(made))
+    let g_finished = g.finish(Ends.from(db), body_of(made))
     g.abandon()
     let Finished { tree: g_tree, buf: g_buf, check: g_check } = g_finished?
     seen.diagnostics = g_buf.len()
@@ -370,7 +400,43 @@ fn with_checks(db: &Db(Host), alloc: Allocator) Stop!Seen {
     seen.g_failed = g_check.failed and g_tree is None
     if g_tree is Some(left) { left.deinit() }
     g_buf.deinit()
+    seen.per_source = with_h(db, alloc)?
     Ok(seen)
+}
+
+// Runs `run_h` in a check of `h`: whether every binding read its own source's local and nothing
+// was reported.
+fn with_h(db: &Db(Host), alloc: Allocator) Stop!bool {
+    defer let scratch = Scratch.init(alloc)?
+    defer var table = Table.init(alloc)
+    defer var sites = SiteTable.init(alloc)
+    defer let store = Store.init()
+    let target = Target.init(Platform.X86_64Linux)
+    let host = db.host()
+    let layouts = Layouts.init(Types.init(host.pool, &table), &target, &store)
+    let display = Display.init(db.ctx(), host.decls, &layouts, &sites, decl_at(host, "app")?, None)
+    let constant = Constant { value: ValueId.MIN }
+    let expansion = expansion_of(db, "app.m::f")?
+    let h_parts = parts(
+        db,
+        "app.m::h",
+        scratch.allocator(),
+        alloc,
+        Types.init(host.pool, &table),
+        display,
+        &constant,
+    )?
+    var h = Cx.init(h_parts)?
+    let ran = run_h(&mut h, expansion)
+    let (root, own) = if ran is Ok(made) { made } else { (NodeId.MIN, false) }
+    let finished = h.finish(Ends.from(db), body_of(root))
+    h.abandon()
+    let Finished { tree, buf, check: _ } = finished?
+    if tree is Some(made) { made.deinit() }
+    let clean = buf.len() == 0
+    buf.deinit()
+    ran?
+    Ok(own and clean)
 }
 
 // An expansion whose syntax is that of the function at `path`, called at its first node.
@@ -433,6 +499,12 @@ test "a check binds locals, nests across stack segments, keeps frames and region
     expect seen.loops
     expect seen.regions.0 and seen.regions.1 and seen.regions.2
     testing.expect_eq((1usize, 1usize), seen.accounting)?
+}
+
+test "each source has its own bindings: an expansion's locals are not the caller's" (
+    alloc: Allocator,
+) {
+    expect in_session(alloc)?.per_source
 }
 
 test "a mismatch is T0001 with both types, at the call in an expansion; a failed check leaves no tree" (

@@ -6,8 +6,9 @@
 // A block is a scope (`index` bound its names) and a list of statements; its last child, when
 // it is an expression, is its value (the tail), converted to what the block is expected to give.
 // Where the block is expected to give `void`, its last expression is a statement like the others
-// (the installed compiler accepts `fn f() void { 5 }`).  A block with a statement of type `never`
-// diverges: its type is `never` unless it has a tail.  A block that has no tail where a value is
+// (the installed compiler accepts `fn f() void { 5 }`), a literal taking its default type.  A block
+// with a statement that never finishes (of type `never`, or a `let` of such a value) diverges: its
+// type is `never` unless it has a tail.  A block that has no tail where a value is
 // expected is T0001 at its closing brace.  Statements are checked one by one, after a diverging
 // one too.  An expression statement's value is discarded: an `E!T` is T0905 (a warning) and a
 // linear value is L0004.
@@ -24,12 +25,12 @@ import sema.body.convert.push_text
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
-import sema.decl.standin.Site
-import sema.decl.standin.type_of_syntax
 import sema.tt.ids.NodeId
 import sema.tt.node.Block
 import sema.tt.node.Let
 import sema.tt.tree.Local
+import sema.tyexpr.site.Site
+import sema.tyexpr.walk.type_of_syntax
 import syntax.tree.Node
 import syntax.tree.NodeKind
 import syntax.view.LetView
@@ -58,7 +59,7 @@ pub fn check_block(@noescape cx: &mut Cx, at: Node, want: Expect, is_unsafe: boo
             break
         }
         let made = statement(cx, child)?
-        if cx.tree().ty(made) == NEVER { diverges = true }
+        if never_ends(cx, made) { diverges = true }
         stmts.push(made)?
     }
     let ty = if tail is Some(value) { cx.tree().ty(value) } else if diverges { NEVER } else { VOID }
@@ -88,7 +89,10 @@ pub fn return_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
     let result = cx.body_frame()?.result
     let value = match cx.source().syntax.child(at, 0) {
         Some(written) => {
-            let expected = Expect { ty: result.ty, why: Why { site: .Return, from: result.why.from } }
+            let expected = Expect {
+                ty: result.ty,
+                why: Why { site: .Return, from: result.why.from }
+            }
             Some(cx.value(written, expected)?)
         },
         None => {
@@ -117,6 +121,15 @@ fn is_expression(kind: NodeKind) bool {
     }
 }
 
+// Whether the statement `made` never finishes: a value of type `never` (converted to the type
+// expected of it or not), or a `let` of one (`let x: i32 = return 5`).
+fn never_ends(cx: &Cx, made: NodeId) bool {
+    let tree = cx.tree()
+    let value = if tree.node(made) is .Let(bound) { bound.init } else { made }
+    if tree.node(value) is .Convert(converted) { return tree.ty(converted.operand) == NEVER }
+    tree.ty(value) == NEVER
+}
+
 // One statement of a block.
 fn statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     match cx.source().syntax.kind(at) {
@@ -126,7 +139,7 @@ fn statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
         .Defer | .Errdefer => Err(cx.unimplemented("defer and errdefer")),
         .Expect => Err(cx.unimplemented("expect")),
         _ => {
-            let made = cx.value(at, Expect.infer())?
+            let made = with_default(cx, cx.value(at, Expect.infer())?)?
             discard(cx, at, made)?
             Ok(made)
         },
@@ -148,7 +161,11 @@ fn report_unused_result(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
     defer var shown = List(u8).init(alloc)
     cx.write_type(&mut shown, ty)?
     defer var message = List(u8).init(alloc)
-    push_text(alloc, &mut message, fmt("the `{}` result of this expression is never used", shown.as_slice()).to_string(alloc))?
+    push_text(
+        alloc,
+        &mut message,
+        fmt("the `{}` result of this expression is never used", shown.as_slice()).to_string(alloc),
+    )?
     let built = cx.diag(.UnusedErrorResult, at, "this `E!T` is never used", message.as_slice())?
     var made = built
     made.help("handle it with `?` or `match`, or discard it with `_ = e`")
@@ -167,7 +184,13 @@ fn report_discarded(@noescape cx: &mut Cx, at: Node) Stop!void {
     defer var created = List(u8).init(alloc)
     push_text(alloc, &mut created, fmt("`{}` created here", name).to_string(alloc))?
     defer var help = List(u8).init(alloc)
-    push_text(alloc, &mut help, fmt("linear values must be consumed: pass, return, or destructure `{}`", name).to_string(alloc))?
+    push_text(
+        alloc,
+        &mut help,
+        fmt("linear values must be consumed: pass, return, or destructure `{}`", name).to_string(
+            alloc,
+        ),
+    )?
     let built = cx.diag(.LinearValueDiscarded, at, "value discarded here", message.as_slice())?
     var made = built
     if binding_pos(cx, at) is Some(pos) { made.label(pos, created.as_slice()) }
@@ -192,12 +215,32 @@ fn report_no_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!void {
     cx.write_type(&mut shown, want.ty ?? ERROR)?
     let name = shown.as_slice()
     defer var message = List(u8).init(alloc)
-    push_text(alloc, &mut message, fmt("mismatched types: expected `{}`, found `void`", name).to_string(alloc))?
+    push_text(
+        alloc,
+        &mut message,
+        fmt("mismatched types: expected `{}`, found `void`", name).to_string(alloc),
+    )?
     defer var label = List(u8).init(alloc)
-    push_text(alloc, &mut label, fmt("block ends without a value of type `{}`", name).to_string(alloc))?
+    push_text(
+        alloc,
+        &mut label,
+        fmt("block ends without a value of type `{}`", name).to_string(alloc),
+    )?
     defer var help = List(u8).init(alloc)
-    push_text(alloc, &mut help, fmt("end the block with an expression of type `{}`, or `return` a value", name).to_string(alloc))?
-    var made = diagnostic.Builder.init(alloc, .TypeMismatch, closing_brace(cx, at), label.as_slice(), message.as_slice())
+    push_text(
+        alloc,
+        &mut help,
+        fmt("end the block with an expression of type `{}`, or `return` a value", name).to_string(
+            alloc,
+        ),
+    )?
+    var made = diagnostic.Builder.init(
+        alloc,
+        .TypeMismatch,
+        closing_brace(cx, at),
+        label.as_slice(),
+        message.as_slice(),
+    )
     made.help(help.as_slice())
     cx.report(made.finish())
     Ok()
@@ -220,7 +263,11 @@ fn report_missing_value(@noescape cx: &mut Cx, at: Node, result: Expect) Stop!vo
     cx.write_type(&mut shown, result.ty ?? ERROR)?
     let name = shown.as_slice()
     defer var message = List(u8).init(alloc)
-    push_text(alloc, &mut message, fmt("`return` without a value in a function returning `{}`", name).to_string(alloc))?
+    push_text(
+        alloc,
+        &mut message,
+        fmt("`return` without a value in a function returning `{}`", name).to_string(alloc),
+    )?
     defer var label = List(u8).init(alloc)
     push_text(alloc, &mut label, fmt("expected a value of type `{}`", name).to_string(alloc))?
     defer var help = List(u8).init(alloc)
@@ -235,9 +282,13 @@ fn report_missing_value(@noescape cx: &mut Cx, at: Node, result: Expect) Stop!vo
 // `let NAME [: T] = value` and `var NAME [: T] = value`.
 fn let_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     let syn = cx.source().syntax
-    let Some(view) = LetView.from(syn, at) else { return Err(cx.ctx().bug("body: a let that is not one")) }
+    let Some(view) = LetView.from(syn, at) else {
+        return Err(cx.ctx().bug("body: a let that is not one"))
+    }
     if view.otherwise() is Some(_) { return Err(cx.unimplemented("let .. else")) }
-    let (Some(pattern), Some(value)) = (view.pattern(), view.value()) else { return cx.error_node(at) }
+    let (Some(pattern), Some(value)) = (view.pattern(), view.value()) else {
+        return cx.error_node(at)
+    }
     if syn.kind(pattern) != .Name { return Err(cx.unimplemented("patterns in let")) }
     let want = match view.ty() {
         Some(written) => Expect.init(type_of(cx, written)?, Why.rule(.Let)),
@@ -245,7 +296,9 @@ fn let_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     }
     var init = cx.value(value, want)?
     if want.ty is None { init = with_default(cx, init)? }
-    let Some(index_local) = cx.declared(pattern) else { return Err(cx.ctx().bug("body: a let name the index did not declare")) }
+    let Some(index_local) = cx.declared(pattern) else {
+        return Err(cx.ctx().bug("body: a let name the index did not declare"))
+    }
     let declared = *cx.source().scopes.local(index_local)
     let origin = cx.origin(pattern)
     let local = cx.local(Local {
@@ -268,40 +321,29 @@ fn with_default(@noescape cx: &mut Cx, init: NodeId) Stop!NodeId {
     Ok(init)
 }
 
-// N0001 for a type expression the stand-in of `sema/tyexpr` does not know, worded as it words it.
-fn report_unknown_type(@noescape cx: &mut Cx, at: Node) Stop!void {
-    let alloc = cx.scratch()
-    let syn = cx.source().syntax
-    let span = syn.span(at)
-    let text = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
-    defer var message = List(u8).init(alloc)
-    push_text(alloc, &mut message, fmt("cannot find type `{}` in this scope", text).to_string(alloc))?
-    let built = cx.diag(.UnknownName, at, "not found", message.as_slice())?
-    cx.report(built.finish())
-    Ok()
-}
-
-/// The type a type expression written in the body stands for.  Types by syntax only, through the
-/// stand-in of `sema/tyexpr` until it lands; its problems are reported into the check.
+/// The type a type expression written in the body stands for (`sema/tyexpr`); its problems are
+/// reported into the check.
 pub fn type_of(@noescape cx: &mut Cx, at: Node) Stop!TypeId {
     let .Decl(decl) = cx.item() else { return Err(cx.unimplemented("types in an instance's body")) }
-    let Some(syntax) = cx.host().items.item(cx.db().job(), decl)? else { return Err(cx.ctx().bug("body: an item without syntax")) }
+    let db = cx.db()
+    let Some(syntax) = db.host().items.item(db.job(), decl)? else {
+        return Err(cx.ctx().bug("body: an item without syntax"))
+    }
+    let scopes = cx.source().scopes
     let site = Site {
-        syntax: &syntax,
+        syntax,
         module: cx.module(),
         self_type: None,
         generics: &[],
         env: cx.item(),
-        uses: None,
+        uses: Some(&scopes)
     }
-    var problems = Buf.for_decl(cx.scratch(), cx.host().decls.fingerprint(decl))
-    let typed = type_of_syntax(cx.db(), &site, at, &mut problems)
-    let unknown = problems.len() > 0
+    var problems = Buf.for_decl(db.ctx().alloc(), db.host().decls.fingerprint(decl))
+    let typed = type_of_syntax(db, site, at, &mut problems)
+    cx.report_all(&problems)
     problems.deinit()
-    let ty = match typed? {
-        .Known(ty) => ty,
-        .Generic => return Err(cx.unimplemented("types that name a compile-time parameter")),
+    match typed? {
+        .Known(ty) => Ok(ty),
+        .Generic => Err(cx.unimplemented("types that name a compile-time parameter")),
     }
-    if unknown { report_unknown_type(cx, at)? }
-    Ok(ty)
 }
