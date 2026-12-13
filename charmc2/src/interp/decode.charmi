@@ -33,6 +33,7 @@ import cir.inst.Intrinsic
 import cir.inst.Operand
 import cir.inst.Projection
 import cir.inst.Slice
+import cir.inst.ViewConst
 import cir.side.executed
 import cir.typing
 import interp.code.AddrOp
@@ -55,6 +56,7 @@ import interp.code.IndexSrc
 import interp.code.IndexStep
 import interp.code.IntrinsicCode
 import interp.code.LenOp
+import interp.code.MethodCode
 import interp.code.Op
 import interp.code.Part
 import interp.code.PlaceCode
@@ -68,14 +70,18 @@ import interp.code.TagOp
 import interp.code.TagRead
 import interp.code.TagWrite
 import interp.code.UnaryCode
+import interp.code.UpcastOp
 import interp.code.Val
 import interp.code.VariantStep
+import interp.code.ViewConstOp
+import interp.code.ViewOp
 import interp.constant
 import interp.host.Body
 import interp.repr.Env
 import interp.repr.Repr
 import interp.repr.Scalar
 import interp.trap.Halt
+import types.key.DynMode
 import types.key.NONE_CASE
 import types.key.TypeId
 import types.key.VOID
@@ -527,14 +533,65 @@ fn decode_inst(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: InstId) Halt!O
         },
         .Call(v) => decode_call(ctx, d, image, &v),
         .Intrinsic(v) => decode_intrinsic(ctx, d, image, &v),
-        .MakeView(_) | .ViewUpcast(_) | .ViewConst(_) => Err(
-            .Stopped(ctx.unimplemented("views in the interpreter")),
-        ),
+        .MakeView(v) => {
+            let (iface, table_at) = view_type(ctx, d, place_type(ctx, d, v.dst)?)?
+            let arg = operand(ctx, d, image, &v.arg)?
+            Ok(.MakeView(ViewOp {
+                dst: place(ctx, d, image, v.dst)?,
+                part: part(&arg, 0),
+                table: image.table(ctx, d.env, iface, v.concrete)?,
+                table_at,
+            }))
+        },
+        .ViewUpcast(v) => {
+            let (iface, table_at) = view_type(ctx, d, place_type(ctx, d, v.dst)?)?
+            let arg = operand(ctx, d, image, &v.arg)?
+            Ok(.Upcast(UpcastOp {
+                dst: place(ctx, d, image, v.dst)?,
+                arg: arg.arg,
+                size: arg.repr.size,
+                table_at,
+                iface,
+            }))
+        },
+        .ViewConst(v) => decode_view_const(ctx, d, image, &v),
         .StorageLive(local) => Ok(.Live(d.slots + local.raw())),
         .StorageDead(local) => Ok(.Dead(d.slots + local.raw())),
         .Deferred(_) => Err(
             bug(ctx, d, "interp: a deferred marker among the executed instructions"),
         ),
+    }
+}
+
+// The interface of the view type `ty` and the offset of its table pointer.
+fn view_type(ctx: &Ctx, d: &Decoder, ty: TypeId) Halt!(TypeId, u64) {
+    let types = d.env.types
+    let .Dyn(view) = types.key(types.base(ctx, ty)?) else {
+        return Err(bug(ctx, d, "interp: a view instruction on a value of no view type"))
+    }
+    Ok((view.iface, table_word(view.mode, d.env.word as u64)))
+}
+
+fn decode_view_const(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &ViewConst) Halt!Op {
+    let (_, table_at) = view_type(ctx, d, place_type(ctx, d, v.view)?)?
+    let repr = image.reprs.get(ctx, d.env, place_type(ctx, d, v.dst)?)?
+    Ok(.ViewConst(ViewConstOp {
+        dst: dst(ctx, d, image, v.dst)?,
+        view: place(ctx, d, image, v.view)?,
+        table_at,
+        slot: v.slot,
+        scalar: scalar_of(&repr),
+        size: repr.size,
+    }))
+}
+
+// The offset of the table pointer in a view of `mode`, for pointers of `word` bytes (10.4): a
+// shared or exclusive view is the data pointer and the table pointer; a linear one is the `Box`
+// (the box pointer and a three-word allocator) and the table pointer.
+fn table_word(mode: DynMode, word: u64) u64 {
+    match mode {
+        .Shared | .Exclusive => word,
+        .Linear => 4 * word,
     }
 }
 
@@ -721,7 +778,12 @@ fn decode_call(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Call) Halt!Op 
     let callee = match v.callee {
         .Direct(name) => CalleeCode.Direct(image.link(name)?),
         .Indirect(target) => CalleeCode.Indirect(operand(ctx, d, image, &target)?.arg),
-        .Method(method) => CalleeCode.Method(method.slot),
+        .Method(method) => {
+            let receiver = v.args.get(0)
+                ?? return Err(bug(ctx, d, "interp: a method call without its view"))
+            let ty = operand(ctx, d, image, receiver)?.ty
+            CalleeCode.Method(MethodCode { slot: method.slot, table_at: view_type(ctx, d, ty)?.1 })
+        },
     }
     let (first, len) = parts(ctx, d, image, v.args)?
     var target: ?Dst = None

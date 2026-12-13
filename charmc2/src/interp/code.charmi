@@ -2,8 +2,9 @@
 //
 // Exports, each imported by name (`import interp.code.Op`): the decoded instruction `Op` and its
 // records; `Arg`, `ArgTag`, `Dst`, `Part`, `PlaceCode`, `Step`, `StepKind`, `IndexSrc`,
-// `TagRead`, `TagWrite`; `FnCode`, `Slot`, `Link`, `LinkState`, `Arm`, `Val`; and `Image`, which
-// holds them all with the evaluation's memory.
+// `TagRead`, `TagWrite`, `MethodCode`, `ViewOp`, `UpcastOp`, `ViewConstOp`; `FnCode`, `Slot`,
+// `Link`, `LinkState`, `Arm`, `Val`, `Table`; and `Image`, which holds them all with the
+// evaluation's memory.
 //
 // `interp.decode` turns a `cir.func.Function` into this form once, at its first call.  Nothing in
 // it needs a lookup when it runs: a local is a register number or a frame offset, a place is a
@@ -12,6 +13,7 @@
 // position in `Image.ops`.  The instructions of the groups decided `Skip` and the `Deferred`
 // markers are not there at all.
 
+import base.ctx.Ctx
 import cir.func.Function
 import cir.ids.SpanId
 import cir.inst.BinaryOp
@@ -21,9 +23,10 @@ import cir.inst.UnaryOp
 import cir.program.VTable
 import interp.host.MachineOp
 import interp.memory.Memory
+import interp.repr.Env
 import interp.repr.Reprs
 import interp.repr.Scalar
-import types.key.DynMode
+import interp.trap.Halt
 import types.key.TypeId
 import types.key.ValueId
 import types.layout.Niche
@@ -192,9 +195,12 @@ pub const CalleeCode = enum {
     /// `Image.links[n]`.
     Direct(u32),
     Indirect(Arg),
-    /// Member `slot` of the view that is the first argument.
-    Method(u32),
+    /// A member of the view that is the first argument.
+    Method(MethodCode),
 }
+
+/// Member `slot` of the table the view's word at `table_at` points to.
+pub const MethodCode = struct { pub slot: u32, pub table_at: u64 }
 
 pub const CallOp = struct {
     pub dst: ?Dst,
@@ -215,7 +221,25 @@ pub const IntrinsicCode = struct {
     pub scalar: Scalar,
     pub ty: TypeId,
 }
-pub const ViewOp = struct { pub dst: u32, pub arg: Arg, pub mode: DynMode, pub table: u32 }
+/// `MakeView`: the data part at offset 0, the pointer to `Image.tables[table]` at `table_at`.
+pub const ViewOp = struct { pub dst: u32, pub part: Part, pub table: u32, pub table_at: u64 }
+/// `ViewUpcast` to a view of `iface` of `size` bytes, whose table pointer is at `table_at`.
+pub const UpcastOp = struct {
+    pub dst: u32,
+    pub arg: Arg,
+    pub size: u64,
+    pub table_at: u64,
+    pub iface: TypeId,
+}
+/// `ViewConst`: constant `slot` of the table of the view `view`, a value of `scalar` and `size`.
+pub const ViewConstOp = struct {
+    pub dst: Dst,
+    pub view: u32,
+    pub table_at: u64,
+    pub slot: u32,
+    pub scalar: Scalar,
+    pub size: u64,
+}
 pub const BranchOp = struct { pub cond: Arg, pub on_true: u32, pub on_false: u32 }
 pub const SwitchOp = struct {
     pub value: Arg,
@@ -252,6 +276,8 @@ pub const Op = enum {
     Call(CallOp),
     Intrinsic(IntrinsicCode),
     MakeView(ViewOp),
+    Upcast(UpcastOp),
+    ViewConst(ViewConstOp),
     /// `StorageLive` and `StorageDead` of the slot `Image.slots[n]`.
     Live(u32),
     Dead(u32),
@@ -414,6 +440,24 @@ pub const Image = linear struct {
         let index = self.links.len().truncate(u32)
         self.links.push(Link { name, state: .Unresolved })?
         _ = self.link_of.insert(name, index)?
+        Ok(index)
+    }
+
+    /// The index in `tables` of the table of `concrete` through `iface`, made on first use: an
+    /// object without bytes that a view's table pointer points to.
+    pub fn table(self: &mut Image, ctx: &Ctx, env: Env, iface: TypeId, concrete: TypeId) Halt!u32 {
+        for (index, found) in self.tables.as_slice().enumerate() {
+            if found.iface == iface and found.concrete == concrete {
+                return Ok(index.truncate(u32))
+            }
+        }
+        let Some(vtable) = env.host.vtable(ctx, iface, concrete)? else {
+            return Err(.Stopped(ctx.bug("interp: a view of a type the program has no table for")))
+        }
+        let index = self.tables.len().truncate(u32)
+        let addr = self.memory.alloc_block(0, 1)?
+        let prov = self.memory.new_object(addr, 0, .Table, false, index)?
+        self.tables.push(Table { iface, concrete, vtable, addr, prov })?
         Ok(index)
     }
 

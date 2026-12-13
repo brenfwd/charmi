@@ -29,8 +29,13 @@ import interp.code.LinkState
 import interp.code.Part
 import interp.code.RepeatOp
 import interp.code.SliceOp
+import interp.code.Slot
+import interp.code.Table
 import interp.code.TagRead
+import interp.code.UpcastOp
 import interp.code.Val
+import interp.code.ViewConstOp
+import interp.code.ViewOp
 import interp.constant
 import interp.decode.decode
 import interp.memory.BASE
@@ -647,7 +652,9 @@ pub const Machine = linear struct {
                     return Ok(.Call(v, link))
                 },
                 .Intrinsic(v) => return Ok(.Intrinsic(v)),
-                .MakeView(_) => return Err(.Stopped(ctx.unimplemented("views in the interpreter"))),
+                .MakeView(v) => self.make_view(&v)?,
+                .Upcast(v) => self.upcast(ctx, env, &v)?,
+                .ViewConst(v) => self.view_const(ctx, env, &v)?,
                 .Live(slot) => self.storage(slot),
                 .Dead(slot) => self.storage(slot),
                 .RefuseUnion => return Err(self.fail(.Union)),
@@ -848,6 +855,91 @@ pub const Machine = linear struct {
         self.write(v.dst, v.target, out)
     }
 
+    // ---- views
+
+    // The table the view at the arena offset `at` points to; a table pointer that names no
+    // table (a view copied byte by byte) is a pointer without provenance.
+    fn view_table(self: &mut Machine, at: u64, table_at: u64) Halt!Table {
+        let word = self.image.memory.word()
+        let loaded = self.image.memory.load(at + table_at, word)
+        if not loaded.set { return Err(self.uninit(word)) }
+        if self.image.memory.object(loaded.prov) is Some(object) and object.kind == .Table {
+            if self.image.tables.get(object.extra as usize) is Some(found) { return Ok(*found) }
+        }
+        Err(self.fail(.Access(Access {
+            fault: .Wild,
+            write: false,
+            offset: 0,
+            len: word,
+            size: 0
+        })))
+    }
+
+    // Writes the pointer to `Image.tables[index]` at the arena offset `at`.
+    fn store_table(self: &mut Machine, at: u64, index: u32) void {
+        if self.image.tables.get(index as usize) is Some(found) {
+            self.image.memory.store_ptr(at, Ptr { addr: found.addr, prov: found.prov })
+        }
+    }
+
+    // `MakeView`: the data part, then the table pointer.
+    fn make_view(self: &mut Machine, v: &ViewOp) Halt!void {
+        let to = self.locate(v.dst, v.table_at + self.image.memory.word(), true)?
+        self.put(&v.part, to)?
+        self.store_table(to + v.table_at, v.table)
+        Ok()
+    }
+
+    // `ViewUpcast`: the same data part, with the table of the embedded interface for the type
+    // behind the view.
+    fn upcast(self: &mut Machine, ctx: &Ctx, env: Env, v: &UpcastOp) Halt!void {
+        let from = self.bytes_of(v.arg, v.size)?
+        let held = self.view_table(from, v.table_at)?
+        let index = self.image.table(ctx, env, v.iface, held.concrete)?
+        let to = self.locate(v.dst, v.size, true)?
+        self.image.memory.move_bytes(to, from, v.size)
+        if v.arg.moved { self.image.memory.mark(from, v.size, false) }
+        self.store_table(to + v.table_at, index)
+        Ok()
+    }
+
+    // `ViewConst`: the constant in its slot of the view's table.
+    fn view_const(self: &mut Machine, ctx: &Ctx, env: Env, v: &ViewConstOp) Halt!void {
+        let at = self.locate(v.view, v.table_at + self.image.memory.word(), false)?
+        let held = self.view_table(at, v.table_at)?
+        let Some(value) = held.vtable.consts.get(v.slot as usize) else {
+            return Err(.Stopped(ctx.bug("interp: a view constant its table does not have")))
+        }
+        if v.size == 0 { return Ok() }
+        if v.scalar.is_some() {
+            let found = constant.scalar_of(ctx, env, &mut self.image, *value, v.scalar)?
+            return self.write(v.dst, v.scalar, Reg.of(found))
+        }
+        let to = self.locate(v.dst.at, v.size, true)?
+        constant.write_value(ctx, env, &mut self.image, *value, to)
+    }
+
+    // Passes the receiver of a method, the first `slot.size` bytes of the view `part`, to the
+    // parameter `slot` of the frame whose registers start at `regs` and whose block is `block`.
+    fn pass_receiver(
+        self: &mut Machine,
+        part: &Part,
+        slot: &Slot,
+        regs: u32,
+        block: u64,
+    ) Halt!void {
+        let from = self.bytes_of(part.arg, part.size)?
+        if slot.reg {
+            let found = self.load(from, slot.scalar)?
+            if not found.set { return Err(self.uninit(slot.size)) }
+            if self.regs.get_mut((regs as usize) + (slot.at as usize)) is Some(to) { *to = found }
+        } else {
+            self.image.memory.move_bytes(block + slot.at - BASE, from, slot.size)
+        }
+        if part.arg.moved { self.image.memory.mark(from, part.size, false) }
+        Ok()
+    }
+
     // ---- calls
 
     // Calls a function with a body; the link of any other callee, for the caller of `execute`.
@@ -860,10 +952,18 @@ pub const Machine = linear struct {
                 if not (object.kind == .Function) { return Err(self.fail(.Callee)) }
                 object.extra
             },
-            .Method(_) => return Err(.Stopped(ctx.unimplemented("views in the interpreter"))),
+            .Method(method) => {
+                let receiver = self.part(v.first)
+                let at = self.bytes_of(receiver.arg, receiver.size)?
+                let table = self.view_table(at, method.table_at)?
+                let Some(name) = table.vtable.methods.get(method.slot as usize) else {
+                    return Err(.Stopped(ctx.bug("interp: a method its view's table does not have")))
+                }
+                self.image.link(*name)?
+            },
         }
         if self.body(ctx, env, link)? is Some(func) {
-            self.invoke(func, v)?
+            self.invoke(func, v, v.callee is .Method(_))?
             return Ok(None)
         }
         Ok(Some(link))
@@ -897,7 +997,9 @@ pub const Machine = linear struct {
     }
 
     // Calls the decoded function `func`: its frame, the arguments copied into its parameters.
-    fn invoke(self: &mut Machine, func: u32, v: &CallOp) Halt!void {
+    // The first argument of a `method` call is a view, of which the receiver takes the first
+    // bytes: the data pointer, or the `Box` of a linear view.
+    fn invoke(self: &mut Machine, func: u32, v: &CallOp, method: bool) Halt!void {
         let code = *(self.image.fns.get(func as usize) ?? return Ok())
         // The callee's frame is made beside the caller's, which the arguments are read from.
         let regs = self.regs.len().truncate(u32)
@@ -908,13 +1010,17 @@ pub const Machine = linear struct {
         for index in 0..v.len {
             let part = *(self.image.parts.get((v.first + index) as usize) ?? break)
             let slot = *(self.image.slots.get((code.slots + index) as usize) ?? break)
-            if slot.reg {
+            if method and index == 0 {
+                self.pass_receiver(&part, &slot, regs, block)?
+            } else if slot.reg {
                 let found = Reg.of(self.read(part.arg, part.scalar)?)
                 if self.regs.get_mut((regs as usize) + (slot.at as usize)) is Some(to) {
                     *to = found
                 }
             } else if slot.size > 0 {
                 self.put(&part, block + slot.at - BASE)?
+            }
+            if not slot.reg and slot.size > 0 {
                 if self.states.get_mut(states + (slot.ordinal as usize)) is Some(state) {
                     state.charged = slot.footprint
                 }
