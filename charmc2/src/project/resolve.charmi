@@ -8,7 +8,9 @@
 // with the root's name and a dependency with a missing or mismatched name are `K0101`.  A git dependency
 // without a pin is given the lowest tag that satisfies the highest requirement of the whole build
 // (`project.select`); choosing a tag reads its manifest, which can add requirements, so the walk is repeated
-// until the choices stop changing.  Only the last walk reports.
+// until the choices stop changing.  A choice is never lowered: as in Go's minimal version selection, a
+// requirement once met stays in the build (an older tag's manifest asked for it), so every round that changes
+// raises a tag and the rounds end.  Only the last walk reports.
 
 import base.stop.Stop
 import project.graph.*
@@ -29,9 +31,6 @@ import std.heap
 import std.io
 import std.toml.Text
 
-// The rounds after which a walk that still changes its mind is given up (each round only raises tags).
-const MAX_ROUNDS: usize = 64
-
 /// The tag chosen for each repository, as the rounds leave it.
 pub const Selection = linear struct {
     pool: List(u8),
@@ -51,18 +50,25 @@ pub const Selection = linear struct {
 
     /// The tag chosen for `url`.
     pub fn tag_of(self: &Selection, url: []u8) ?[]u8 {
+        let pool = self.pool.as_slice()
         for p in self.picks.as_slice() {
-            let pool = self.pool.as_slice()
             if text_in(pool, p.url) == url { return Some(text_in(pool, p.tag)) }
         }
         None
     }
 
-    // Sets the pick of `url`; true when that changed it.
+    // Sets the pick of `url` (a repository has one), replacing an earlier one; true when that changed it.
     fn set(self: &mut Selection, url: []u8, tag: []u8) Stop!bool {
         if self.tag_of(url) == Some(tag) { return Ok(false) }
-        let u = keep(&mut self.pool, url)?
         let t = keep(&mut self.pool, tag)?
+        let picks = self.picks.as_mut_slice()
+        for i in 0..picks.len {
+            if text_in(self.pool.as_slice(), picks[i].url) == url {
+                picks[i].tag = t
+                return Ok(true)
+            }
+        }
+        let u = keep(&mut self.pool, url)?
         self.picks.push(Pick { url: u, tag: t })?
         Ok(true)
     }
@@ -167,14 +173,13 @@ fn settle_rounds(
     var quiet = Reporter.init(scratch, root.file)
     root.deinit()
     defer quiet.finish().deinit()
-    for _ in 0..MAX_ROUNDS {
+    loop {
         var walk = walk_once(alloc, resolver, root_dir, allow_hosts, sel, &mut quiet)?
             ?? return Ok(false)
         let changed = choose(alloc, resolver, &mut walk, sel)
         walk.deinit()
         if not changed? { return Ok(true) }
     }
-    Ok(true)
 }
 
 // One walk from the root.
@@ -748,9 +753,21 @@ fn choose(alloc: Allocator, resolver: dyn &Resolver, w: &mut Walk, sel: &mut Sel
         let pick = select.select(reqs.as_slice(), tags.as_slice(), w.graph.pool.as_slice()).ok()
             ?? continue
         let t = tags.get(pick) ?? continue
+        if lowers(w, tags.as_slice(), sel.tag_of(w.graph.bytes(want.url)), t) { continue }
         if sel.set(w.graph.bytes(want.url), w.graph.bytes(t.name))? { changed = true }
     }
     Ok(changed)
+}
+
+// Would choosing `t` lower the tag `current` already chosen from `tags`?
+fn lowers(w: &Walk, tags: []Tag, current: ?[]u8, t: &Tag) bool {
+    let Some(name) = current else { return false }
+    for c in tags {
+        if w.graph.bytes(c.name) == name {
+            return t.version.compare(&c.version, w.graph.pool.as_slice()) < 0
+        }
+    }
+    false
 }
 
 fn copy_wants(alloc: Allocator, w: &Walk) Stop!List(Want) {
