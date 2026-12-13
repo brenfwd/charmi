@@ -1,0 +1,224 @@
+// interp.calls: the calls the machine does not execute as code.
+//
+// Exports (`import interp.calls.perform`): `perform`.
+//
+//   Answered    every argument is frozen (`interp.freeze`: an argument that cannot be a value
+//               fails as a result would), the host answers, and the answer is written to the
+//               destination as a constant is
+//   Extern      `Trap.Extern` at compile time; answered by the host in `Mode.Reference`
+//   Machine     the heap of the evaluation (10.2, 10.3.4 rule 5):
+//       @comptime_alloc(T, n)    a block of `n` unwritten `T`s; it counts `n` times the
+//                                footprint of `T`, at least one byte per element
+//       @comptime_free(p)        `p` must be the first byte of a live `@comptime_alloc` block
+//                                (`Trap.Free`); every pointer into it is stale afterwards
+//       @comptime_slice(p, n)    `n` elements at `p` must lie inside one `@comptime_alloc`
+//                                block (`Trap.SliceLeaves`), also when `n` is 0
+//       alloc_bytes(size, align)    `Ok` of a block of `size` unwritten bytes; never `Err`:
+//                                running out is the memory limit's trap
+//       free_bytes(p, size, align)  `p` must be the first byte of a live block of `size` bytes
+//       resize_bytes(..)         false: a block never changes its size in place
+//       remap_bytes(p, old, new, align)    `Ok` of a new block with the first `min(old, new)`
+//                                bytes of the old one, which is released
+//   Template    not implemented yet
+
+import base.ctx.Ctx
+import interp.code.CallOp
+import interp.code.Part
+import interp.code.Val
+import interp.constant
+import interp.exec.HeapBlock
+import interp.exec.Machine
+import interp.exec.Reg
+import interp.freeze.freeze
+import interp.host.MachineOp
+import interp.memory.BASE
+import interp.memory.ObjectKind
+import interp.memory.Ptr
+import interp.repr.Env
+import interp.trap.Bounds
+import interp.trap.Halt
+import interp.trap.Site
+import types.key.OK_CASE
+import types.key.TypeId
+import types.key.ValueId
+
+const USIZE_BYTES: u64 = 8
+
+/// Performs the call `v` of the function behind link `link`, which has no body.
+pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp, link: u32) Halt!void {
+    let Some(found) = m.image.links.get(link as usize) else {
+        return Err(.Stopped(ctx.bug("interp: a call of an unknown function")))
+    }
+    let name = found.name
+    match found.state {
+        .Answered => answered(m, ctx, env, v, name),
+        .Extern => {
+            if env.mode == .CompileTime { return Err(m.fail(.Extern(name))) }
+            answered(m, ctx, env, v, name)
+        },
+        .Machine(op) => machine_op(m, ctx, env, v, op),
+        .Template(_) => Err(.Stopped(ctx.unimplemented("a generic call made when it runs"))),
+        .Unresolved | .Body(_) => Err(.Stopped(ctx.bug("interp: a call that was not resolved"))),
+    }
+}
+
+fn answered(m: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp, name: ValueId) Halt!void {
+    defer var args = List(ValueId).init(ctx.alloc())
+    for index in 0..v.len {
+        let part = m.part(v.first + index)
+        var reg: ?Reg = None
+        var at: u64 = 0
+        if part.scalar.is_some() {
+            reg = Some(m.read_any(part.arg, part.scalar)?)
+        } else {
+            at = m.bytes_of(part.arg, part.size)?
+        }
+        match freeze(ctx, env, &mut m.image, part.ty, reg, at)? {
+            .Value(value) => args.push(value)?,
+            .Refused(fault) => return Err(m.fail(.Result(fault))),
+        }
+    }
+    defer var stack = List(Site).init(ctx.alloc())
+    m.stack(&mut stack)?
+    let value = match env.host.answer(ctx, name, args.as_slice(), stack.as_slice())? {
+        .Value(value) => value,
+        .Failed(diagnostic) => return Err(m.fail(.Host(diagnostic))),
+    }
+    let Some(dst) = v.dst else { return Ok() }
+    if v.size == 0 { return Ok() }
+    if v.scalar.is_some() {
+        let found = constant.scalar_of(ctx, env, &mut m.image, value, v.scalar)?
+        return m.write(dst, v.scalar, Reg { bits: found.bits, prov: found.prov, set: true })
+    }
+    let at = m.locate(dst.at, v.size, true)?
+    constant.write_value(ctx, env, &mut m.image, value, at)
+}
+
+// The size, the alignment and the footprint of what a pointer or slice of type `ty` points to.
+fn element(m: &mut Machine, ctx: &Ctx, env: Env, ty: TypeId) Halt!(u64, u64, u64) {
+    let to = match env.types.key(env.types.base(ctx, ty)?) {
+        .Ptr(pointer) => pointer.to,
+        .Slice(slice) => slice.of,
+        _ => return Err(.Stopped(ctx.bug("interp: a heap operation on no pointer type"))),
+    }
+    let repr = m.image.reprs.get(ctx, env, to)?
+    Ok((repr.size, repr.align as u64, repr.footprint.max(1)))
+}
+
+fn usize_arg(m: &mut Machine, part: &Part) Halt!u64 {
+    Ok(m.read(part.arg, part.scalar)?.bits.truncate(u64))
+}
+
+// A new heap block of `size` bytes that counts `footprint`: a pointer to it.
+fn allocate(m: &mut Machine, kind: ObjectKind, size: u64, align: u64, footprint: u64) Halt!Val {
+    m.account(footprint, true)?
+    let addr = m.image.memory.alloc_block(size, align.max(1))?
+    let prov = m.image.memory.new_object(addr, size, kind, true, 0)?
+    _ = m.blocks.insert(addr, HeapBlock { size, align: align.max(1), footprint, prov })?
+    Ok(Val { bits: addr as u128, prov })
+}
+
+// Releases the heap block of kind `kind` that `p` is the first byte of.
+fn release(m: &mut Machine, kind: ObjectKind, p: Val, size: ?u64) Halt!void {
+    let addr = p.bits.truncate(u64)
+    let object = m.image.memory.object(p.prov) ?? return Err(m.fail(.Free(.Start)))
+    if object.addr != addr or not (object.kind == kind) { return Err(m.fail(.Free(.Start))) }
+    let block = *(m.blocks.get(&addr) ?? return Err(m.fail(.Free(.Start))))
+    if size is Some(given) and given != block.size { return Err(m.fail(.Free(.Size))) }
+    _ = m.blocks.remove(&addr)
+    m.image.memory.kill(p.prov)
+    m.image.memory.free_block(addr, block.size, block.align)
+    m.account(block.footprint, false)
+}
+
+// Writes the pointer result `p`: as it is, or as the `Ok` of an error union.
+fn give_pointer(m: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp, p: Val) Halt!void {
+    let Some(dst) = v.dst else { return Ok() }
+    if v.scalar.is_some() {
+        return m.write(dst, v.scalar, Reg { bits: p.bits, prov: p.prov, set: true })
+    }
+    let repr = m.image.reprs.get(ctx, env, v.ty)?
+    let .Tagged(tag) = repr.shape else {
+        return Err(.Stopped(ctx.bug("interp: an allocation whose result is no error union")))
+    }
+    let at = m.locate(dst.at, repr.size, true)?
+    m.image.memory.mark(at, repr.size, false)
+    m.image.memory.store(at, tag.bytes as u64, OK_CASE as u128)
+    m.image.memory.store_ptr(at + tag.payload, Ptr { addr: p.bits.truncate(u64), prov: p.prov })
+    Ok()
+}
+
+fn machine_op(m: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp, op: MachineOp) Halt!void {
+    let first = m.part(v.first)
+    let second = m.part(v.first + 1)
+    let third = m.part(v.first + 2)
+    let fourth = m.part(v.first + 3)
+    match op {
+        .ComptimeAlloc => {
+            let n = usize_arg(m, &first)?
+            let (size, align, footprint) = element(m, ctx, env, v.ty)?
+            let p = allocate(
+                m,
+                .Comptime,
+                n.saturating_mul(size),
+                align,
+                n.saturating_mul(footprint),
+            )?
+            give_pointer(m, ctx, env, v, p)
+        },
+        .ComptimeFree => {
+            let p = m.read(first.arg, first.scalar)?
+            release(m, .Comptime, p, None)
+        },
+        .ComptimeSlice => {
+            let p = m.read(first.arg, first.scalar)?
+            let n = usize_arg(m, &second)?
+            let (size, _, _) = element(m, ctx, env, first.ty)?
+            let addr = p.bits.truncate(u64)
+            var room: u64 = 0
+            if m.image.memory.object(p.prov) is Some(object) and
+                object.kind == .Comptime and
+                addr >= object.addr and
+                addr - object.addr <= object.size {
+                room = (object.size - (addr - object.addr)) / size.max(1)
+                if n <= room {
+                    let Some(dst) = v.dst else { return Ok() }
+                    let at = m.locate(dst.at, 16, true)?
+                    m.image.memory.store_ptr(at, Ptr { addr, prov: p.prov })
+                    m.image.memory.store(at + USIZE_BYTES, USIZE_BYTES, n as u128)
+                    return Ok()
+                }
+            }
+            Err(m.fail(.SliceLeaves(Bounds { index: n, len: room })))
+        },
+        .PageAlloc => {
+            let size = usize_arg(m, &second)?
+            let align = usize_arg(m, &third)?
+            let p = allocate(m, .Heap, size, align, size)?
+            give_pointer(m, ctx, env, v, p)
+        },
+        .PageFree => {
+            let p = m.read(second.arg, second.scalar)?
+            let size = usize_arg(m, &third)?
+            release(m, .Heap, p, Some(size))
+        },
+        .PageResize => {
+            let Some(dst) = v.dst else { return Ok() }
+            m.write(dst, v.scalar, Reg { bits: 0, prov: 0, set: true })
+        },
+        .PageRemap => {
+            let p = m.read(second.arg, second.scalar)?
+            let old = usize_arg(m, &third)?
+            let new = usize_arg(m, &fourth)?
+            let align = usize_arg(m, &m.part(v.first + 4))?
+            let moved = allocate(m, .Heap, new, align, new)?
+            let kept = if old < new { old } else { new }
+            if kept > 0 {
+                let from = m.resolve(p.bits.truncate(u64), p.prov, kept, false)?
+                m.image.memory.move_bytes(moved.bits.truncate(u64) - BASE, from, kept)
+            }
+            release(m, .Heap, p, Some(old))?
+            give_pointer(m, ctx, env, v, moved)
+        },
+    }
+}

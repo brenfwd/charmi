@@ -1,6 +1,6 @@
 // interp.exec: the machine: frames, registers and the loop that executes decoded code.
 //
-// Exports (`import interp.exec.Machine`): `Machine`, `Reg`.
+// Exports, each imported by name (`import interp.exec.Machine`): `Machine`, `Reg`, `Pause`.
 //
 // The machine runs one evaluation.  Its state is the image (decoded code and memory), the
 // registers of every frame in one array, the saved frames of the callers, and the frame that
@@ -24,6 +24,7 @@ import interp.code.CastCode
 import interp.code.Dst
 import interp.code.Image
 import interp.code.IndexSrc
+import interp.code.IntrinsicCode
 import interp.code.LinkState
 import interp.code.Part
 import interp.code.RepeatOp
@@ -57,6 +58,33 @@ const DIRECT: u64 = u64.MAX
 const NO_AUX: u64 = u64.MAX
 const USIZE: Scalar = Scalar { kind: .Uint, bytes: 8 }
 const BOOL: Scalar = Scalar { kind: .Bool, bytes: 1 }
+
+const NO_PART: Part = Part {
+    arg: Arg { tag: .Imm, moved: false, at: u32.MAX },
+    scalar: Scalar.NONE,
+    size: 0,
+    offset: 0,
+    ty: 0,
+}
+
+/// A live block of the evaluation's heap.
+pub const HeapBlock = struct {
+    pub size: u64,
+    pub align: u64,
+    /// What it counts against the memory limit.
+    pub footprint: u64,
+    pub prov: u64,
+}
+
+/// Why `execute` returned without a trap.
+pub const Pause = enum {
+    /// The entry function returned.
+    Done,
+    /// An intrinsic to perform (`interp.intrinsic`).
+    Intrinsic(IntrinsicCode),
+    /// A call of a function without a body, and its link (`interp.calls`).
+    Call(CallOp, u32),
+}
 
 /// A register: a scalar, its provenance when it is a pointer, and whether it was written.
 pub const Reg = struct {
@@ -94,6 +122,12 @@ pub const Machine = linear struct {
     regs: List(Reg),
     frames: List(Frame),
     states: List(LocalState),
+    // The live activations of each decoded function that asked (`rt.stack_check`).
+    active: List(u32),
+    /// The blocks that stand for run-time state, by `IntrinsicOp` (`interp.intrinsic`).
+    pub mut states_of: List(Val),
+    /// The live heap blocks, by address (`interp.calls`).
+    pub mut blocks: Map(u64, HeapBlock),
     /// Why the evaluation stopped, once `execute` returned `Halt.Trapped`.
     pub trap: ?Trap,
     /// The steps executed.
@@ -115,6 +149,9 @@ pub const Machine = linear struct {
             regs: List(Reg).init(alloc),
             frames: List(Frame).init(alloc),
             states: List(LocalState).init(alloc),
+            active: List(u32).init(alloc),
+            states_of: List(Val).init(alloc),
+            blocks: Map(u64, HeapBlock).init(alloc),
             trap: None,
             steps: 0,
             used: 0,
@@ -129,7 +166,10 @@ pub const Machine = linear struct {
 
     /// Frees the machine and its memory.
     pub fn deinit(self: Machine) void {
-        let Machine { image, regs, frames, states, .. } = self
+        let Machine { image, regs, frames, states, active, states_of, blocks, .. } = self
+        active.deinit()
+        states_of.deinit()
+        blocks.deinit()
         image.deinit()
         regs.deinit()
         frames.deinit()
@@ -252,7 +292,8 @@ pub const Machine = linear struct {
 
     // ---- memory through places
 
-    fn uninit(self: &mut Machine, len: u64) Halt {
+    /// The trap of a read of `len` unwritten bytes.
+    pub(package) fn uninit(self: &mut Machine, len: u64) Halt {
         self.fail(.Access(Access { fault: .Uninit, write: false, offset: 0, len, size: 0 }))
     }
 
@@ -453,7 +494,7 @@ pub const Machine = linear struct {
 
     // Writes a scalar at an arena offset: a pointer with its provenance, an unwritten one as
     // unwritten bytes.
-    fn store(self: &mut Machine, at: u64, scalar: Scalar, value: Reg) void {
+    pub(package) fn store(self: &mut Machine, at: u64, scalar: Scalar, value: Reg) void {
         let len = scalar.bytes as u64
         if not value.set {
             self.image.memory.mark(at, len, false)
@@ -478,8 +519,8 @@ pub const Machine = linear struct {
         Ok()
     }
 
-    // The arena offset of the bytes of an operand that is no scalar.
-    fn bytes_of(self: &mut Machine, arg: Arg, size: u64) Halt!u64 {
+    /// The arena offset of the bytes of an operand that is no scalar.
+    pub(package) fn bytes_of(self: &mut Machine, arg: Arg, size: u64) Halt!u64 {
         match arg.tag {
             .Place => self.locate(arg.at, size, false),
             .Abs => {
@@ -523,8 +564,9 @@ pub const Machine = linear struct {
 
     // ---- the loop
 
-    /// Runs until the entry function returns.
-    pub fn execute(self: &mut Machine, ctx: &Ctx, env: Env) Halt!void {
+    /// Runs until the entry function returns, or until an op the machine does not execute
+    /// itself: the caller performs it and calls `execute` again.
+    pub fn execute(self: &mut Machine, ctx: &Ctx, env: Env) Halt!Pause {
         let limit = self.quotas.steps ?? u64.MAX
         loop {
             self.steps += 1
@@ -591,10 +633,11 @@ pub const Machine = linear struct {
                     let held = self.read_tag(at, v.read)?
                     self.write(v.dst, v.scalar, Reg { bits: held as u128, prov: 0, set: true })?
                 },
-                .Call(v) => self.call(ctx, env, &v)?,
-                .Intrinsic(_) | .MakeView(_) => return Err(
-                    .Stopped(ctx.unimplemented("this operation in the interpreter")),
-                ),
+                .Call(v) => if self.call(ctx, env, &v)? is Some(link) {
+                    return Ok(.Call(v, link))
+                },
+                .Intrinsic(v) => return Ok(.Intrinsic(v)),
+                .MakeView(_) => return Err(.Stopped(ctx.unimplemented("views in the interpreter"))),
                 .Live(slot) => self.storage(slot),
                 .Dead(slot) => self.storage(slot),
                 .RefuseUnion => return Err(self.fail(.Union)),
@@ -613,13 +656,14 @@ pub const Machine = linear struct {
                     let target = self.arm(v.first, v.len, held as u128) ?? v.default
                     self.pc = target ?? return Err(self.fail(.Invalid))
                 },
-                .Return => if self.leave()? { return Ok() },
+                .Return => if self.leave()? { return Ok(.Done) },
                 .Unreachable => return Err(self.fail(.Unreachable)),
             }
         }
     }
 
-    fn ptr_scalar(self: &Machine) Scalar {
+    /// The scalar of a pointer of the target.
+    pub(package) fn ptr_scalar(self: &Machine) Scalar {
         Scalar { kind: .Ptr, bytes: self.image.memory.word().truncate(u8) }
     }
 
@@ -787,7 +831,8 @@ pub const Machine = linear struct {
 
     // ---- calls
 
-    fn call(self: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp) Halt!void {
+    // Calls a function with a body; the link of any other callee, for the caller of `execute`.
+    fn call(self: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp) Halt!?u32 {
         let link = match v.callee {
             .Direct(link) => link,
             .Indirect(target) => {
@@ -798,13 +843,38 @@ pub const Machine = linear struct {
             },
             .Method(_) => return Err(.Stopped(ctx.unimplemented("views in the interpreter"))),
         }
-        if self.body(ctx, env, link)? is Some(func) { return self.invoke(func, v) }
-        let Some(found) = self.image.links.get(link as usize) else { return Ok() }
-        match found.state {
-            .Extern => if env.mode == .CompileTime { return Err(self.fail(.Extern(found.name))) },
-            _ => {},
+        if self.body(ctx, env, link)? is Some(func) {
+            self.invoke(func, v)?
+            return Ok(None)
         }
-        Err(.Stopped(ctx.unimplemented("host calls in the interpreter")))
+        Ok(Some(link))
+    }
+
+    /// The part `index` of `Image.parts`.
+    pub(package) fn part(self: &Machine, index: u32) Part {
+        *(self.image.parts.get(index as usize) ?? &NO_PART)
+    }
+
+    /// Counts one more live activation of the running function against the bound of its
+    /// `@recursive` attribute: false when the bound is reached (`rt.stack_check`).
+    pub(package) fn activate(self: &mut Machine) Halt!bool {
+        let bound = if self.image.fns.get(self.func as usize) is Some(code) {
+            code.recursion
+        } else {
+            None
+        }
+        while self.active.len() <= (self.func as usize) { self.active.push(0)? }
+        let Some(count) = self.active.get_mut(self.func as usize) else { return Ok(true) }
+        if bound is Some(limit) and *count >= limit { return Ok(false) }
+        *count += 1
+        Ok(true)
+    }
+
+    /// Ends one activation of the running function (`rt.stack_leave`).
+    pub(package) fn deactivate(self: &mut Machine) void {
+        if self.active.get_mut(self.func as usize) is Some(count) {
+            *count = count.saturating_sub(1)
+        }
     }
 
     // Calls the decoded function `func`: its frame, the arguments copied into its parameters.
