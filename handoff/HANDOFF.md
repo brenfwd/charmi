@@ -5,6 +5,15 @@ Every background agent was stopped at about 11:50Z. All of their work is pushed 
 else lives only on the old machine. This branch (`coord-handoff`) holds this file and the coordinator's tools and
 briefs under `handoff/`. Never merge this branch into `rewrite`.
 
+**The old machine ("chowder") is being retired.** Everything that lived only there is in the PRIVATE repository
+**brenfwd/charmi-private, branch `chowder-archive`** (orphan; start with its `README.md`): the coordinator's
+memory (63 files: the user's standing rules and the plans that exist nowhere else, such as the magic-plan
+schedule M1-M5, the burndown plan, packages, post-1.0 guides), the private checkout's `scratch/plan-*.md` design
+plans, `waves.txt` and the bug queue, earlier handoffs, user-level skills and settings, and the unpushed or
+uncommitted work of every local repository. Clone it: `git clone -b chowder-archive
+https://github.com/brenfwd/charmi-private`. Restore the memory by copying `claude-memory/-home-bforward-source-charmi/`
+into your environment's Claude Code memory directory. Never copy anything from that branch into this public repo.
+
 ## 1. What you are
 
 You coordinate the clean-room re-implementation of the Charmi compiler in `charmc2/` on branch `rewrite`. You own
