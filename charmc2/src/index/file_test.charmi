@@ -1,0 +1,138 @@
+// index.file_test: the stability of a file's index under edits, and paths by `DeclId`.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.decl.Decls
+import base.hash.Fingerprint
+import base.stop.Stop
+import base.symbols.Symbols
+import diag.buf.Buf
+import index.decls.DeclMap
+import index.entry.EntryId
+import index.file.index_file
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import std.sync.Atomic
+import std.testing
+import syntax.parser.parse
+import syntax.tree.Syntax
+import syntax.tree.Tree
+
+// What a test reads of an index: every fingerprint it has, in a fixed order, and every path.
+const Seen = linear struct {
+    prints: List(Fingerprint),
+    paths: List(u8),
+
+    fn init(alloc: Allocator) Seen {
+        Seen { prints: List(Fingerprint).init(alloc), paths: List(u8).init(alloc) }
+    }
+
+    fn deinit(self: Seen) void {
+        let Seen { prints, paths } = self
+        prints.deinit()
+        paths.deinit()
+    }
+}
+
+fn parse_file(
+    scratch: &Scratch,
+    symbols: &Symbols,
+    cancelled: &Atomic(bool),
+    alloc: Allocator,
+    files: &Files,
+    file: FileId,
+) Stop!Tree {
+    let ctx = Ctx.init(scratch, symbols, cancelled)
+    var problems = Buf.for_file(scratch.allocator())
+    let parsed = parse(&ctx, alloc, files, file, &mut problems)
+    problems.deinit()
+    _ = ctx.finish()
+    parsed
+}
+
+// Indexes `source` and records its fingerprints and its declarations' paths.
+fn observe(alloc: Allocator, source: []u8, seen: &mut Seen) Stop!void {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let decls = Decls.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let file = files.add("a.charmi", source)?
+    defer let tree = parse_file(&scratch, &symbols, &cancelled, alloc, &files, file)?
+    let syn = Syntax.from(&tree, &files)
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var problems = Buf.for_file(scratch.allocator())
+    let indexed = index_file(&ctx, alloc, syn, &mut problems)
+    problems.deinit()
+    _ = ctx.finish()
+    defer let index = indexed?
+    let module = decls.parse_path("app.a", &symbols)? ?? return Err(.Bug)
+    defer let ids = index.declare(alloc, &decls, &symbols, module)?
+    defer var map = DeclMap.init(alloc)
+    map.add_file(&index, &ids)?
+    seen.prints.push(index.names_fingerprint(syn, &symbols))?
+    seen.prints.push(index.imports_fingerprint(&symbols))?
+    for (i, _) in index.entries().enumerate() {
+        let id = EntryId.try_from(i.truncate(u32)) ?? return Err(.Bug)
+        let decl = ids.decl_of(id)
+        let found = map.find(decl) ?? return Err(.Bug)
+        if found.entry != id or not found.head.eql(&index.head_hash(id)) { return Err(.Bug) }
+        seen.prints.push(map.head_hash(decl) ?? return Err(.Bug))?
+        seen.prints.push(map.body_hash(decl) ?? found.head)?
+        decls.write_path(decl, &symbols, &mut seen.paths)?
+        seen.paths.push(b' ')?
+    }
+    Ok()
+}
+
+const BASE: []u8 =
+    "import std.io\n\nconst S = struct {\n    x: u32,\n    fn get(self: &S) u32 { self.x }\n}\n\nfn f(a: u32) u32 {\n    let g = fn |a| () { a + 1 }\n    a + 2\n}\n\nfn h() u32 { 3 }\n\ntest \"t\" {}\n"
+
+const BODY_EDIT: []u8 =
+    "import std.io\n\nconst S = struct {\n    x: u32,\n    fn get(self: &S) u32 { self.x }\n}\n\nfn f(a: u32) u32 {\n    let g = fn |a| () { a + 1 }\n    let more = a * 3\n    a + 2 + more\n}\n\nfn h() u32 { 3 }\n\ntest \"t\" {}\n"
+
+const ABOVE_EDIT: []u8 =
+    "import std.io\n\n// A comment and a new function above.\nfn zero() u32 { 0 }\n\nconst S = struct {\n    x: u32,\n    fn get(self: &S) u32 { self.x }\n}\n\nfn f(a: u32) u32 {\n    let g = fn |a| () { a + 1 }\n    a + 2\n}\n\nfn h() u32 { 3 }\n\ntest \"t\" {}\n"
+
+test "an edit inside a body changes that body's fingerprint and nothing else" (alloc: Allocator) {
+    defer var before = Seen.init(alloc)
+    defer var after = Seen.init(alloc)
+    observe(alloc, BASE, &mut before)?
+    observe(alloc, BODY_EDIT, &mut after)?
+    testing.expect_eq([]u8, before.paths.as_slice(), after.paths.as_slice())?
+    testing.expect_eq(before.prints.len(), after.prints.len())?
+    // names, imports, then head and body per entry: S, S.get, f, f.closure#0, h, test#0.
+    let f_body: usize = 2 + 2 * 2 + 1
+    for i in 0..before.prints.len() {
+        let a = before.prints.get(i) ?? return Err(.Failed)
+        let b = after.prints.get(i) ?? return Err(.Failed)
+        expect a.eql(b) == (i != f_body)
+    }
+}
+
+test "a declaration added above moves no other path or fingerprint" (alloc: Allocator) {
+    defer var before = Seen.init(alloc)
+    defer var after = Seen.init(alloc)
+    observe(alloc, BASE, &mut before)?
+    observe(alloc, ABOVE_EDIT, &mut after)?
+    testing.expect_eq(
+        []u8,
+        "app.a::S app.a::S.get app.a::f app.a::f.closure#0 app.a::h app.a::test#0 ",
+        before.paths.as_slice(),
+    )?
+    testing.expect_eq(
+        []u8,
+        "app.a::zero app.a::S app.a::S.get app.a::f app.a::f.closure#0 app.a::h app.a::test#0 ",
+        after.paths.as_slice(),
+    )?
+    // Everything of S, f, h and the test is the same; only the names fingerprint changed.
+    for i in 2..before.prints.len() {
+        let a = before.prints.get(i) ?? return Err(.Failed)
+        let b = after.prints.get(i + 2) ?? return Err(.Failed)
+        expect a.eql(b)
+    }
+    let names_before = before.prints.get(0) ?? return Err(.Failed)
+    let names_after = after.prints.get(0) ?? return Err(.Failed)
+    expect not names_before.eql(names_after)
+}

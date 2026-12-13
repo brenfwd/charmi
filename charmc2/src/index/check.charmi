@@ -1,0 +1,409 @@
+// index.check: the problems of a file that its index alone decides, and the renaming of block
+// constants that share a name.
+//
+// Exports, each imported by name (`import index.check.check_file`): `check_file`,
+// `builtin_help_module`, `import_name`.
+//
+// Reported here, with the texts the installed compiler writes:
+//
+// - N0008: a function, constant, variant or block constant named `_`;
+// - N0002: two declarations of one name in one parent (the module, a type: functions and
+//   constants share a namespace, fields and variants have their own), two tests, benches or fuzz
+//   blocks of one name (one namespace for the three), a module-level declaration or a type's
+//   constant named like a built-in type;
+// - N0008 and N0002 for the name an import binds (`import m as _`, `import m as u8`).
+//
+// The plural of a test word is `benches` and `fuzz blocks` (the installed compiler writes `benchs` and
+// `fuzzs`; nothing pins it).
+//
+// Imports are checked with the module graph (`index.graph`), which knows what they name.
+
+import base.decl.Segment
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.SELF_TYPE
+import base.sym.Sym
+import base.sym.UNDERSCORE
+import base.symbols.Symbols
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import index.entry.Entry
+import index.entry.EntryId
+import index.entry.EntryKind
+import index.entry.Import
+import index.entry.builtin_type_name
+import index.tables.Tables
+import source.span.Span
+import std.testing
+import syntax.token.Tok
+import syntax.tree.ItemId
+import syntax.tree.Syntax
+
+/// The help of N0002 for a module-level name or import that redefines a built-in type.
+pub fn builtin_help_module(alloc: Allocator, name: []u8) []u8 {
+    message_of(alloc, fmt("pick another name, e.g. `my_{}`", name).to_string(alloc))
+}
+
+const UNDERSCORE_HELP: []u8 =
+    "`_` is the value of a pipeline in its right-hand side (`x |> f(_)`), the discard `_ = e` and the wildcard pattern, so nothing could refer to this item; give it a name"
+
+const TEST_NAME_HELP: []u8 =
+    "`test`, `bench` and `fuzz` names share one namespace: they identify the block in `charmi test`, `charmi bench` output and `--filter`; rename one"
+
+// The span of the token `tok_off` of `item`.
+fn name_span(@noescape syn: Syntax, item: ItemId, tok_off: u32) Span {
+    let found = syn.items().get(item.raw() as usize) ?? fatal_bug("an item of another file")
+    syn.token_span(Tok.try_from(found.first_tok.raw() + tok_off) ?? found.first_tok)
+}
+
+// What the checks read: the session's symbols and the job's memory, and the name spans and test
+// names of the file, read off its syntax first.
+const Checker = struct {
+    symbols: &Symbols,
+    alloc: Allocator,
+    entry_spans: []Span,
+    member_spans: []Span,
+    test_names: []Sym,
+
+    fn entry_at(self: &Checker, i: usize) Span {
+        *(self.entry_spans.get(i) ?? fatal_bug("an entry of another file"))
+    }
+
+    fn member_at(self: &Checker, i: usize) Span {
+        *(self.member_spans.get(i) ?? fatal_bug("a member of another file"))
+    }
+
+    // N0008 at `at`.
+    fn underscore(self: &Checker, at: Span, out: &mut Buf) void {
+        var b = Builder.init(
+            self.alloc,
+            Code.UnderscoreItemName,
+            Pos.Abs(at),
+            "`_` is not a name",
+            "`_` cannot name an item",
+        )
+        b.help(UNDERSCORE_HELP)
+        out.report(b.finish())
+    }
+
+    // N0002 for a name that redefines a built-in type, with the help that fits where it is.
+    fn builtin(self: &Checker, at: Span, name: []u8, help: []u8, out: &mut Buf) void {
+        let message = message_of(
+            self.alloc,
+            fmt("`{}` is a built-in type and cannot be redefined", name).to_string(self.alloc),
+        )
+        var b = Builder.init(
+            self.alloc,
+            Code.DuplicateDefinition,
+            Pos.Abs(at),
+            "redefines a built-in type",
+            message,
+        )
+        b.help(help)
+        out.report(b.finish())
+    }
+
+    // N0002 for a second definition of `name`.
+    fn redefined(self: &Checker, first: Span, second: Span, name: []u8, out: &mut Buf) void {
+        let message = message_of(
+            self.alloc,
+            fmt("`{}` is defined more than once", name).to_string(self.alloc),
+        )
+        let here = message_of(self.alloc, fmt("`{}` redefined here", name).to_string(self.alloc))
+        var b = Builder.init(self.alloc, Code.DuplicateDefinition, Pos.Abs(second), here, message)
+        b.label(
+            Pos.Abs(first),
+            message_of(
+                self.alloc,
+                fmt("first definition of `{}` here", name).to_string(self.alloc),
+            ),
+        )
+        b.help(
+            message_of(
+                self.alloc,
+                fmt("rename one of the two (`{}_2`, say) or delete the duplicate", name).to_string(
+                    self.alloc,
+                ),
+            ),
+        )
+        out.report(b.finish())
+    }
+
+    // N0008 and the built-in names, for one entry.
+    fn entry_name(self: &Checker, t: &Tables, i: usize, entry: &Entry, out: &mut Buf) void {
+        if not is_named(entry.kind) { return }
+        let name = entry.segment.name
+        if name == UNDERSCORE {
+            self.underscore(self.entry_at(i), out)
+            return
+        }
+        if not builtin_type_name(self.symbols, name) { return }
+        let text = self.symbols.text(name)
+        if entry.parent is None and entry.kind != .LocalConst {
+            self.builtin(self.entry_at(i), text, builtin_help_module(self.alloc, text), out)
+        } else if entry.kind == .Const and entry.body is Some(_) {
+            let owner = self.symbols.text(type_name(t, entry))
+            let help = message_of(
+                self.alloc,
+                fmt(
+                    "a method may be named after a built-in type (`fn {}(self: &Self) {}`), a constant may not: `{}.{}` would read as a type; rename it",
+                    text,
+                    text,
+                    owner,
+                    text,
+                ).to_string(self.alloc),
+            )
+            self.builtin(self.entry_at(i), text, help, out)
+        }
+    }
+
+    // Two named entries of one parent.
+    fn duplicate_entries(self: &Checker, t: &mut Tables, out: &mut Buf) Stop!void {
+        var first = Map(u64, u32).init(self.alloc)
+        defer first.deinit()
+        for i in 0..t.entries.len() {
+            let entry = *(t.entries.get(i) ?? break)
+            let named = is_named(entry.kind) and entry.kind != .LocalConst
+            if not named or entry.segment.name == UNDERSCORE { continue }
+            let key = name_key(entry.parent, entry.segment.name)
+            match first.get(&key) {
+                Some(earlier) => {
+                    let before = *(t.entries.get(*earlier as usize) ?? break)
+                    let name = self.symbols.text(entry.segment.name)
+                    self.redefined(self.entry_at(*earlier as usize), self.entry_at(i), name, out)
+                    if t.entries.get_mut(i) is Some(changed) { changed.duplicate = true }
+                },
+                None => { _ = first.insert(key, i.truncate(u32))? },
+            }
+        }
+        Ok()
+    }
+
+    // Two fields, or two variants, of one name in one body.
+    fn duplicate_members(self: &Checker, t: &mut Tables, out: &mut Buf) Stop!void {
+        var first = Map(u64, u32).init(self.alloc)
+        defer first.deinit()
+        for i in 0..t.members.len() {
+            let found = *(t.members.get(i) ?? break)
+            if found.name == UNDERSCORE { continue }
+            let key = ((found.body.raw() as u64) << 32) | (found.name.raw() as u64)
+            match first.get(&key) {
+                Some(earlier) => {
+                    let before = *(t.members.get(*earlier as usize) ?? break)
+                    let name = self.symbols.text(found.name)
+                    self.redefined(self.member_at(*earlier as usize), self.member_at(i), name, out)
+                    if t.members.get_mut(i) is Some(changed) { changed.duplicate = true }
+                },
+                None => { _ = first.insert(key, i.truncate(u32))? },
+            }
+        }
+        Ok()
+    }
+
+    // Two tests, benches or fuzz blocks of one name.
+    fn duplicate_tests(self: &Checker, t: &mut Tables, out: &mut Buf) Stop!void {
+        var first = Map(u32, u32).init(self.alloc)
+        defer first.deinit()
+        for i in 0..t.entries.len() {
+            let entry = *(t.entries.get(i) ?? break)
+            if entry.kind != .Test and entry.kind != .Bench and entry.kind != .Fuzz { continue }
+            let sym = *(self.test_names.get(i) ?? break)
+            let key = sym.raw()
+            match first.get(&key) {
+                Some(earlier) => {
+                    let before = *(t.entries.get(*earlier as usize) ?? break)
+                    self.same_test(
+                        &before,
+                        *earlier as usize,
+                        &entry,
+                        i,
+                        self.symbols.text(sym),
+                        out,
+                    )
+                    if t.entries.get_mut(i) is Some(changed) { changed.duplicate = true }
+                },
+                None => { _ = first.insert(key, i.truncate(u32))? },
+            }
+        }
+        Ok()
+    }
+
+    // N0002 for a test, bench or fuzz block named like an earlier one.
+    fn same_test(
+        self: &Checker,
+        before: &Entry,
+        first: usize,
+        entry: &Entry,
+        second: usize,
+        name: []u8,
+        out: &mut Buf,
+    ) void {
+        let was = before.kind.word()
+        let now = entry.kind.word()
+        let message = if was == now {
+            message_of(
+                self.alloc,
+                fmt("two {} are named `{} {}`", plural(now), now, name).to_string(self.alloc),
+            )
+        } else {
+            message_of(
+                self.alloc,
+                fmt("a {} and a {} are both named `{} {}`", was, now, now, name).to_string(
+                    self.alloc,
+                ),
+            )
+        }
+        let here = message_of(self.alloc, fmt("second {} of this name", now).to_string(self.alloc))
+        var b = Builder.init(
+            self.alloc,
+            Code.DuplicateDefinition,
+            Pos.Abs(self.entry_at(second)),
+            here,
+            message,
+        )
+        b.label(
+            Pos.Abs(self.entry_at(first)),
+            message_of(self.alloc, fmt("first {} of this name", was).to_string(self.alloc)),
+        )
+        b.help(TEST_NAME_HELP)
+        out.report(b.finish())
+    }
+}
+
+/// Reports the problems of the file whose index is `t`, and renames the block constants that
+/// share a name in one function.
+pub fn check_file(
+    alloc: Allocator,
+    @noescape syn: Syntax,
+    symbols: &Symbols,
+    t: &mut Tables,
+    diagnostics: &mut Buf,
+) Stop!void {
+    rename_local_consts(alloc, t)?
+    var entry_spans = List(Span).init(alloc)
+    defer entry_spans.deinit()
+    var test_names = List(Sym).init(alloc)
+    defer test_names.deinit()
+    for entry in t.entries.as_slice() {
+        let span = name_span(syn, entry.item, entry.name_tok)
+        entry_spans.push(span)?
+        let is_test = entry.kind == .Test or entry.kind == .Bench or entry.kind == .Fuzz
+        let text = if is_test {
+            syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+        } else {
+            ""
+        }
+        test_names.push(symbols.intern(text)?)?
+    }
+    var member_spans = List(Span).init(alloc)
+    defer member_spans.deinit()
+    for found in t.members.as_slice() {
+        let body = t.bodies.get(found.body.raw() as usize) ?? return Err(.Bug)
+        member_spans.push(name_span(syn, body.item, found.name_tok))?
+    }
+    let c = Checker {
+        symbols,
+        alloc,
+        entry_spans: entry_spans.as_slice(),
+        member_spans: member_spans.as_slice(),
+        test_names: test_names.as_slice(),
+    }
+    for (i, entry) in t.entries.as_slice().enumerate() { c.entry_name(t, i, &entry, diagnostics) }
+    for (i, found) in t.members.as_slice().enumerate() {
+        if found.name == UNDERSCORE and found.kind == .Variant {
+            c.underscore(c.member_at(i), diagnostics)
+        }
+    }
+    for found in t.imports.as_slice() {
+        let bound = import_name(t, &found) ?? continue
+        let at = if found.alias is Some(_) { found.alias_tok } else { last_path_tok(t, &found) }
+        let span = name_span(syn, found.item, at)
+        if bound == UNDERSCORE {
+            c.underscore(span, diagnostics)
+        } else if builtin_type_name(symbols, bound) {
+            let text = symbols.text(bound)
+            c.builtin(span, text, builtin_help_module(alloc, text), diagnostics)
+        }
+    }
+    c.duplicate_entries(t, diagnostics)?
+    c.duplicate_members(t, diagnostics)?
+    c.duplicate_tests(t, diagnostics)?
+    Ok()
+}
+
+/// The name an import binds: its alias, or the last name of a path import; `None` for a glob or
+/// a relative import.
+pub fn import_name(t: &Tables, found: &Import) ?Sym {
+    if found.alias is Some(alias) { return Some(alias) }
+    if found.form != .Path or found.path_len == 0 { return None }
+    let last = t.paths.get((found.path_start + found.path_len - 1) as usize)?
+    Some(last.name)
+}
+
+// The token of the last name of an import's path.
+fn last_path_tok(t: &Tables, found: &Import) u32 {
+    if found.path_len == 0 { return 0 }
+    let last = t.paths.get((found.path_start + found.path_len - 1) as usize) ?? return 0
+    last.tok
+}
+
+// The name of the type whose body holds `entry`.
+fn type_name(t: &Tables, entry: &Entry) Sym {
+    let parent = entry.parent ?? return SELF_TYPE
+    let found = t.entries.get(parent.raw() as usize) ?? return SELF_TYPE
+    found.segment.name
+}
+
+// The plural of a test word.
+fn plural(word: []u8) []u8 {
+    match word {
+        "bench" => "benches",
+        "fuzz" => "fuzz blocks",
+        _ => "tests",
+    }
+}
+
+// True for the kinds whose name is a declaration of their parent.
+fn is_named(kind: EntryKind) bool {
+    match kind {
+        .Fn | .Const | .ExternFn | .LocalConst => true,
+        .Family | .Test | .Bench | .Fuzz | .Closure | .TypeBody => false,
+    }
+}
+
+// Block constants of one name in one function become `Unnamed(name, k)`, numbered in source order.
+fn rename_local_consts(alloc: Allocator, t: &mut Tables) Stop!void {
+    var seen = Map(u64, u32).init(alloc)
+    defer seen.deinit()
+    for entry in t.entries.as_slice() {
+        if entry.kind != .LocalConst { continue }
+        let slot = seen.entry(name_key(entry.parent, entry.segment.name), 0)?
+        *slot += 1
+    }
+    var taken = Map(u64, u32).init(alloc)
+    defer taken.deinit()
+    for i in 0..t.entries.len() {
+        let entry = *(t.entries.get(i) ?? break)
+        if entry.kind != .LocalConst { continue }
+        let key = name_key(entry.parent, entry.segment.name)
+        if *(seen.get(&key) ?? &0) < 2 { continue }
+        let next = taken.entry(key, 0)?
+        let changed = t.entries.get_mut(i) ?? return Err(.Bug)
+        changed.segment = Segment.unnamed(entry.segment.name, *next)
+        *next += 1
+    }
+    Ok()
+}
+
+// The key of a name below a parent.
+fn name_key(parent: ?EntryId, name: Sym) u64 {
+    let above: u64 = if parent is Some(id) { (id.raw() as u64) + 1 } else { 0 }
+    above << 32 | (name.raw() as u64)
+}
+
+test "plural words" {
+    testing.expect_eq([]u8, "benches", plural("bench"))?
+}

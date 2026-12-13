@@ -1,0 +1,403 @@
+// analysis.linearity.tracked: the move paths the analysis follows, and where options become `None`.
+//
+// Exports, each imported by name (`import analysis.linearity.tracked.Tracked`): `Tracked`, `Slots`,
+// `NoneEdge`.
+//
+// Two sets of move paths get dense numbers ("slots") in `PathId` order, so the slots of a
+// subtree are one range: the linear paths (owned, of a linear type) and the option paths (of
+// type `?T` with `T` linear, owned or not).  Beside them, computed once from the CIR and the
+// environment, what each instruction and each edge does to the options known to hold `None`
+// (4.1 rule 5, 4.3): the instruction that stores `None`, `[None] ** N` or calls `mem.take`, and
+// the edge of a test for a case on which the option is `None` (the two forms `cir.inst`
+// prescribes).
+
+import analysis.flow.paths.PathId
+import analysis.flow.paths.Paths
+import analysis.linearity.env.LinearEnv
+import base.ctx.Ctx
+import base.stop.Stop
+import base.stop.fatal_bug
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.BinaryOp
+import cir.inst.Branch
+import cir.inst.Callee
+import cir.inst.Inst
+import cir.inst.Operand
+import cir.inst.SwitchCase
+import cir.types.Types
+import cir.typing
+import types.key.NONE_CASE
+import types.key.TypeId
+import types.key.ValueKey
+
+/// A range of slots, `first` included, `end` not.
+pub const Slots = struct {
+    pub first: u32,
+    pub end: u32,
+
+    /// True when the range has no slot.
+    pub fn is_empty(self: &Slots) bool { self.first >= self.end }
+}
+
+/// The edge out of a block on which an option is known to hold `None`.
+pub const NoneEdge = struct {
+    pub option: PathId,
+    pub to: BlockId,
+}
+
+/// The tracked paths of one function and the places where options become `None`.
+pub const Tracked = linear struct {
+    // Per path, the number of linear (option) paths with smaller ids; one more entry at the end.
+    linear_before: List(u32),
+    option_before: List(u32),
+    // Per linear slot, its path.
+    linear_paths: List(PathId),
+    // The option paths whose place indexes by local `l`: `indexed[index_first[l]..index_first[l + 1]]`.
+    index_first: List(u32),
+    indexed: List(PathId),
+    // Per instruction: the path whose options it leaves `None`.
+    none_gen: List(?PathId),
+    // Per block: the edge out of it on which an option is `None`.
+    none_edge: List(?NoneEdge),
+
+    /// Numbers the paths of `function` and finds where its options become `None`.
+    pub fn build(
+        comptime E: LinearEnv,
+        ctx: &Ctx,
+        function: &Function,
+        paths: &Paths,
+        types: &Types,
+        env: &E,
+    ) Stop!Tracked {
+        let alloc = ctx.alloc()
+        var tracked = Tracked {
+            linear_before: List(u32).init(alloc),
+            option_before: List(u32).init(alloc),
+            linear_paths: List(PathId).init(alloc),
+            index_first: List(u32).init(alloc),
+            indexed: List(PathId).init(alloc),
+            none_gen: List(?PathId).init(alloc),
+            none_edge: List(?NoneEdge).init(alloc),
+        }
+        errdefer tracked.deinit()
+        tracked.number(ctx, paths, types)?
+        tracked.index(ctx, function, paths)?
+        defer var refs = ref_places(ctx, function)?
+        for id in function.insts().iter() {
+            let made = none_made(ctx, function, types, env, &refs, id)?
+            tracked.none_gen.push(
+                if made is Some(place) { Some(paths.of_place(place)) } else { None },
+            )?
+        }
+        for block in function.blocks().iter() {
+            ctx.check()?
+            tracked.none_edge.push(none_edge(ctx, function, paths, types, block)?)?
+        }
+        Ok(tracked)
+    }
+
+    /// Frees the tables.
+    pub fn deinit(self: Tracked) void {
+        let Tracked {
+            linear_before,
+            option_before,
+            linear_paths,
+            index_first,
+            indexed,
+            none_gen,
+            none_edge,
+        } = self
+        linear_before.deinit()
+        linear_paths.deinit()
+        option_before.deinit()
+        index_first.deinit()
+        indexed.deinit()
+        none_gen.deinit()
+        none_edge.deinit()
+    }
+
+    /// The number of linear slots.
+    pub fn linear_count(self: &Tracked) usize { last(&self.linear_before) as usize }
+
+    /// The number of option slots.
+    pub fn option_count(self: &Tracked) usize { last(&self.option_before) as usize }
+
+    /// The linear slots of the subtree of `path`.
+    pub fn linear_of(self: &Tracked, paths: &Paths, path: PathId) Slots {
+        range_of(&self.linear_before, paths, path)
+    }
+
+    /// The option slots of the subtree of `path`.
+    pub fn options_of(self: &Tracked, paths: &Paths, path: PathId) Slots {
+        range_of(&self.option_before, paths, path)
+    }
+
+    /// The path of linear slot `slot`.
+    pub fn linear_path(self: &Tracked, slot: u32) PathId {
+        *(self.linear_paths.get(slot as usize) ?? fatal_bug("linear: a slot of another function"))
+    }
+
+    /// The linear slot of `path` itself, when it is a linear path.
+    pub fn linear_slot(self: &Tracked, path: PathId) ?u32 { own_slot(&self.linear_before, path) }
+
+    /// The option slot of `path` itself, when it is an option path.
+    pub fn option_slot(self: &Tracked, path: PathId) ?u32 { own_slot(&self.option_before, path) }
+
+    /// The option paths whose place indexes by `local`.
+    pub fn indexed_by(self: &Tracked, local: LocalId) []PathId {
+        let at = local.raw() as usize
+        let first = *(self.index_first.get(at) ?? return &[])
+        let end = *(self.index_first.get(at + 1) ?? return &[])
+        self.indexed.as_slice().slice(first as usize, end as usize) ?? &[]
+    }
+
+    /// The path whose options instruction `id` leaves holding `None`.
+    pub fn none_made(self: &Tracked, id: InstId) ?PathId {
+        *(self.none_gen.get(id.raw() as usize) ?? return None)
+    }
+
+    /// The edge out of `block` on which an option holds `None`.
+    pub fn none_edge(self: &Tracked, block: BlockId) ?NoneEdge {
+        *(self.none_edge.get(block.raw() as usize) ?? return None)
+    }
+
+    // Counts the linear and the option paths before each path.
+    fn number(self: &mut Tracked, ctx: &Ctx, paths: &Paths, types: &Types) Stop!void {
+        var linears: u32 = 0
+        var options: u32 = 0
+        for path in paths.ids().iter() {
+            self.linear_before.push(linears)?
+            self.option_before.push(options)?
+            let ty = paths.ty(path) ?? continue
+            if paths.owned(path) and types.is_linear(ctx, ty)? {
+                linears += 1
+                self.linear_paths.push(path)?
+            }
+            if is_linear_option(ctx, types, ty)? { options += 1 }
+        }
+        self.linear_before.push(linears)?
+        self.option_before.push(options)?
+        Ok()
+    }
+
+    // The option paths indexed by each local, grouped by local.
+    fn index(self: &mut Tracked, ctx: &Ctx, function: &Function, paths: &Paths) Stop!void {
+        let locals = function.locals().len as usize
+        for _ in 0..locals + 1 { self.index_first.push(0)? }
+        defer var pairs = List((u32, PathId)).init(ctx.alloc())
+        for path in paths.ids().iter() {
+            if self.option_slot(path) is None { continue }
+            let place = paths.place(path) ?? continue
+            for step in function.place(place).path {
+                if step is .Index(local) { pairs.push((local.raw(), path))? }
+            }
+        }
+        for (local, _) in pairs.as_slice() {
+            if self.index_first.get_mut(local as usize + 1) is Some(n) { *n += 1 }
+        }
+        for at in 1..locals + 1 {
+            let before = *(self.index_first.get(at - 1) ?? &0)
+            if self.index_first.get_mut(at) is Some(n) { *n += before }
+        }
+        for _ in 0..pairs.len() { self.indexed.push(PathId.MIN)? }
+        defer var fill = List(u32).init(ctx.alloc())
+        for at in 0..locals { fill.push(*(self.index_first.get(at) ?? &0))? }
+        for (local, path) in pairs.as_slice() {
+            let next = fill.get_mut(local as usize) ?? continue
+            if self.indexed.get_mut(*next as usize) is Some(slot) { *slot = path }
+            *next += 1
+        }
+        Ok()
+    }
+}
+
+fn last(list: &List(u32)) u32 {
+    if list.len() == 0 { return 0 }
+    *(list.get(list.len() - 1) ?? &0)
+}
+
+fn own_slot(before: &List(u32), path: PathId) ?u32 {
+    let at = path.raw() as usize
+    let first = *(before.get(at) ?? return None)
+    let next = *(before.get(at + 1) ?? return None)
+    if next > first { Some(first) } else { None }
+}
+
+fn range_of(before: &List(u32), paths: &Paths, path: PathId) Slots {
+    let run = paths.subtree(path)
+    let first = *(before.get(run.first.raw() as usize) ?? &0)
+    let end = *(before.get((run.first.raw() + run.len) as usize) ?? &first)
+    Slots { first, end }
+}
+
+// True when `ty` is `?T` with `T` linear.
+fn is_linear_option(ctx: &Ctx, types: &Types, ty: TypeId) Stop!bool {
+    if types.key(ty) is .Option(payload) { return types.is_linear(ctx, payload) }
+    Ok(false)
+}
+
+// True when `operand` is the constant `None`.
+fn is_none_constant(types: &Types, operand: &Operand) bool {
+    let Operand.Const(value) = *operand else { return false }
+    if types.pool.value_key(value) is .Case(case) {
+        return case.index == NONE_CASE and types.key(case.ty) is .Option(_)
+    }
+    false
+}
+
+// For each local, the place its one `Ref` borrows, when exactly one `Ref` writes it whole.
+fn ref_places(ctx: &Ctx, function: &Function) Stop!List(?PlaceId) {
+    var places = List(?PlaceId).init(ctx.alloc())
+    errdefer places.deinit()
+    defer var count = List(u32).init(ctx.alloc())
+    for _ in function.locals().iter() {
+        places.push(None)?
+        count.push(0)?
+    }
+    for id in function.insts().iter() {
+        let Inst.Ref(v) = function.inst(id) else { continue }
+        let dst = function.place(v.dst)
+        if dst.path.len != 0 { continue }
+        let at = dst.local.raw() as usize
+        if places.get_mut(at) is Some(slot) { *slot = Some(v.of) }
+        if count.get_mut(at) is Some(n) { *n += 1 }
+    }
+    for (at, n) in count.as_slice().enumerate() {
+        if n != 1 and places.get_mut(at) is Some(slot) { *slot = None }
+    }
+    Ok(places)
+}
+
+// The place whose options instruction `id` leaves holding `None`.
+fn none_made(
+    comptime E: LinearEnv,
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    env: &E,
+    refs: &List(?PlaceId),
+    id: InstId,
+) Stop!?PlaceId {
+    match function.inst(id) {
+        .Assign(v) => Ok(if is_none_constant(types, &v.src) { Some(v.dst) } else { None }),
+        .Aggregate(v) => {
+            var made = false
+            if v.kind is .Case(case) { made = case == NONE_CASE }
+            Ok(
+                if made and is_option_place(ctx, function, types, v.dst)? {
+                    Some(v.dst)
+                } else {
+                    None
+                },
+            )
+        },
+        .Repeat(v) => Ok(if is_none_constant(types, &v.arg) { Some(v.dst) } else { None }),
+        .Call(v) => {
+            let Callee.Direct(callee) = v.callee else { return Ok(None) }
+            let after = env.none_after(callee, v.args) ?? return Ok(None)
+            let arg = v.args.get(after.arg as usize) ?? return Ok(None)
+            let Operand.Move(borrow) = *arg else { return Ok(None) }
+            let place = function.place(borrow)
+            if place.path.len != 0 { return Ok(None) }
+            Ok(*(refs.get(place.local.raw() as usize) ?? return Ok(None)))
+        },
+        .Ref(_) |
+            .RawAddr(_) |
+            .Slice(_) |
+            .Unary(_) |
+            .Binary(_) |
+            .Cast(_) |
+            .Len(_) |
+            .Discriminant(_) |
+            .MakeView(_) |
+            .ViewUpcast(_) |
+            .ViewConst(_) |
+            .Intrinsic(_) |
+            .StorageLive(_) |
+            .StorageDead(_) |
+            .Deferred(_) => Ok(None),
+    }
+}
+
+fn is_option_place(ctx: &Ctx, function: &Function, types: &Types, place: PlaceId) Stop!bool {
+    let ty = typing.place_type(ctx, function, types, place)? ?? return Ok(false)
+    Ok(types.key(ty) is .Option(_))
+}
+
+// The edge out of `block` on which a test for a case leaves an option `None`.
+fn none_edge(
+    ctx: &Ctx,
+    function: &Function,
+    paths: &Paths,
+    types: &Types,
+    block: BlockId,
+) Stop!?NoneEdge {
+    match function.terminator(block) {
+        .SwitchCase(v) => case_edge(ctx, function, paths, types, &v),
+        .Branch(v) => Ok(branch_edge(function, paths, types, block, &v)),
+        .Goto(_) | .SwitchInt(_) | .Return | .Unreachable => Ok(None),
+    }
+}
+
+// The `None` arm of a `SwitchCase` on an option, when no other arm goes to its block.
+fn case_edge(
+    ctx: &Ctx,
+    function: &Function,
+    paths: &Paths,
+    types: &Types,
+    v: &SwitchCase,
+) Stop!?NoneEdge {
+    if not is_option_place(ctx, function, types, v.of)? { return Ok(None) }
+    var target: ?BlockId = None
+    for arm in v.arms { if arm.variant == NONE_CASE { target = Some(arm.target) } }
+    let to = target ?? return Ok(None)
+    for arm in v.arms { if arm.variant != NONE_CASE and arm.target == to { return Ok(None) } }
+    if v.default == Some(to) { return Ok(None) }
+    Ok(Some(NoneEdge { option: paths.of_place(v.of), to }))
+}
+
+// `%d = discriminant p; %c = eq|ne copy %d, const k; branch copy %c, ..` with `k` the `None`
+// case: the edge on which `p` holds `None`.
+fn branch_edge(
+    function: &Function,
+    paths: &Paths,
+    types: &Types,
+    block: BlockId,
+    v: &Branch,
+) ?NoneEdge {
+    let Operand.Copy(cond) = v.cond else { return None }
+    let compare = last_write(function, block, cond)?
+    let Inst.Binary(test) = function.inst(compare) else { return None }
+    let equal = test.op == BinaryOp.Eq
+    if not equal and test.op != BinaryOp.Ne { return None }
+    let Operand.Copy(tag) = test.lhs else { return None }
+    let Operand.Const(case) = test.rhs else { return None }
+    let ValueKey.Int(number) = types.pool.value_key(case) else { return None }
+    if number.bits != NONE_CASE as u128 { return None }
+    let read = last_write(function, block, tag)?
+    let Inst.Discriminant(of) = function.inst(read) else { return None }
+    if not (types.key(paths.ty(paths.of_place(of.of))?) is .Option(_)) { return None }
+    let to = if equal { v.on_true } else { v.on_false }
+    Some(NoneEdge { option: paths.of_place(of.of), to })
+}
+
+// The last instruction of `block` that writes the bare local of `place`.
+fn last_write(function: &Function, block: BlockId, place: PlaceId) ?InstId {
+    let wanted = function.place(place)
+    if wanted.path.len != 0 { return None }
+    let insts = function.block_insts(block)
+    var at = insts.len
+    while at > 0 {
+        at -= 1
+        let id = insts.get(at) ?? return None
+        let dst = function.inst(id).dst() ?? continue
+        if function.place(dst).local == wanted.local {
+            return if function.place(dst).path.len == 0 { Some(id) } else { None }
+        }
+    }
+    None
+}

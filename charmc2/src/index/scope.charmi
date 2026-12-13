@@ -1,0 +1,205 @@
+// index.scope: the locals of a top-level item and what each name in it refers to.
+//
+// Exports, each imported by name (`import index.scope.Local`): `LocalId`, `LocalKind`, `Local`,
+// `ScopeId`, `ScopeKind`, `Scope`, `Use`, `ItemScopes`.
+//
+// Every top-level item has one table of locals, one of scopes and one of uses; the ids are
+// counted inside the item, so they do not move when another item changes.  A closure or a type
+// body inside a function is part of its item: a method of a struct written in a type function
+// sees the function's compile-time parameters, and a closure's body may name the function's
+// locals (whether it may is `sema`'s question, T0104; the use is bound here to the local it names,
+// and `Local.owner` tells the closure apart).
+//
+// Positions are node offsets in the item.  Nodes are numbered children first, so a subtree is the
+// offsets from its first descendant to its root, and in a block every statement's subtree comes
+// after the previous one's.  A local is visible from `Local.from` to the end of its scope:
+//
+// - a parameter from the node after its own, so a later parameter's type sees `comptime T`;
+// - a `let`, `var` or block `const` from the node after the statement, so the value does not see
+//   it, the next statements do, and a later `let` of the name hides it in the same block;
+// - a pattern's names in its arm, loop body or condition from the node after the pattern; the
+//   names of a `let .. else` are not visible in its `else` block, which comes before the `let`'s
+//   own node;
+// - the names an `is` binds in an `if` or `while` condition in the later conjuncts and the body,
+//   not in the `else` branch: the scope of the condition ends with the body.
+//
+// Uses.  Every `Name` node of the item, every `FieldInit` without a value (`P { x }` reads the
+// local `x`), every capture of a closure and every binding occurrence of a name has one `Use`,
+// sorted by node: its `Local`, or `None` when the name is not a local and `sema/resolve` looks it
+// up among the module's items, imports and the prelude.  A capture's use is the outer local it
+// takes; the closure's own local has the capture's node too.
+//
+// Patterns.  A name in a pattern that resolves to a constant of the module or of an import is that
+// constant, not a new local (section 7.3); imports, globs included, are not known here.  So a
+// pattern name is always a local, and one that hides no local is marked `const_candidate`: when
+// `sema/resolve` finds a constant of the name, the pattern tests that value, and the uses bound to
+// the local mean `outer` instead (`None`: the name is not a local there either).  `Some`, `None`,
+// `Ok` and `Err` in a pattern are never locals.
+//
+// Hygiene.  A use binds a local of the same name and the same mark only (`index.hygiene`).
+
+import base.stop.fatal_bug
+import base.sym.Sym
+import index.entry.EntryId
+import index.hygiene.Mark
+import std.testing
+
+/// A local of one item: its order among the item's locals.  4 bytes.
+pub const LocalId = distinct(.niche) u32
+
+/// A scope of one item: its order among the item's scopes.  4 bytes.
+pub const ScopeId = distinct(.niche) u32
+
+/// What declares a local.
+pub const LocalKind = enum(u8) {
+    /// A parameter of a function, a test or a closure.
+    Param,
+    /// A `comptime` parameter.
+    ComptimeParam,
+    /// A name of the pattern of a `let`.
+    Let,
+    /// The name of a `var`.
+    Var,
+    /// A name of a pattern of a `match` arm, an `is` test, a `for` or a `select` arm.
+    Pattern,
+    /// A capture of a closure: `x`, `var x`, `&x`, `&mut x`.
+    Capture,
+    /// The `|e|` of a `let .. else`.
+    ElseCapture,
+    /// A `const` written in a block.
+    LocalConst,
+}
+
+/// A local name.  32 bytes.
+pub const Local = struct {
+    /// The name.
+    pub name: Sym,
+    /// The hygiene context that wrote the name.
+    pub mark: Mark,
+    /// What declares it.
+    pub kind: LocalKind,
+    /// True when it may be changed: a `var`, `var` in a pattern, a `var` capture.
+    pub mutable: bool,
+    /// A pattern name that hides no local: it is a constant when one of its name is in scope.
+    pub const_candidate: bool,
+    /// The node that declares it: a `Name`, `VarPat`, `FieldPat`, `Param`, `Capture`, `Else`, `Const`.
+    pub node: u32,
+    /// The first node offset where it is visible.
+    pub from: u32,
+    /// The scope it belongs to; it is visible up to the scope's last node.
+    pub scope: ScopeId,
+    /// The function, test or closure whose body declares it (an entry of the file's index).
+    pub owner: ?EntryId,
+    /// The local the name meant where this one was declared; `None`: no local.
+    pub outer: ?LocalId,
+}
+
+/// What opens a scope.
+pub const ScopeKind = enum(u8) {
+    /// The parameters and body of a function, test, method or closure.
+    Function,
+    /// The value of a constant.
+    Constant,
+    /// `{ .. }`.
+    Block,
+    /// A `match` arm or a `select` arm: its pattern and body.
+    Arm,
+    /// The condition and the body of an `if` or a `while`.
+    Condition,
+    /// An `is` test outside a condition: its names are visible nowhere else.
+    Test,
+    /// The body of a `for`, where its pattern's names are visible.
+    Loop,
+    /// The `else` block of a `let .. else`, where its `|e|` is visible.
+    Else,
+}
+
+/// A lexical scope.  20 bytes.
+pub const Scope = struct {
+    /// The scope around it.
+    pub parent: ?ScopeId,
+    /// What opened it.
+    pub kind: ScopeKind,
+    /// Its first node offset.
+    pub first: u32,
+    /// Its last node offset.
+    pub last: u32,
+    /// The function, test, closure or constant it is in.
+    pub owner: ?EntryId,
+}
+
+/// What one name of the item refers to.  8 bytes.
+pub const Use = struct {
+    /// The node offset of the name.
+    pub node: u32,
+    /// The local; `None` when the name is not a local.
+    pub binding: ?LocalId,
+}
+
+/// The locals, scopes and uses of one top-level item: views of the file's tables.
+pub const ItemScopes = struct {
+    /// The item's locals, in source order.
+    pub locals: []Local,
+    /// The item's scopes, outer before inner.
+    pub scopes: []Scope,
+    /// The item's uses, by node offset.
+    pub uses: []Use,
+
+    /// A local of the item.
+    pub fn local(self: &ItemScopes, id: LocalId) &Local {
+        self.locals.get(id.raw() as usize) ?? fatal_bug("a local of another item")
+    }
+
+    /// A scope of the item.
+    pub fn scope(self: &ItemScopes, id: ScopeId) &Scope {
+        self.scopes.get(id.raw() as usize) ?? fatal_bug("a scope of another item")
+    }
+
+    /// What the name at node offset `node` refers to: `Some(Some(local))`, `Some(None)` when it is
+    /// not a local, `None` when the node is no name.
+    pub fn binding(self: &ItemScopes, node: u32) ??LocalId {
+        var lo: usize = 0
+        var hi = self.uses.len
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let found = self.uses.get(mid) ?? break
+            if found.node == node { return Some(found.binding) }
+            if found.node < node { lo = mid + 1 } else { hi = mid }
+        }
+        None
+    }
+
+    /// The innermost scope that holds node offset `node`; `None` outside every scope.
+    pub fn scope_at(self: &ItemScopes, node: u32) ?ScopeId {
+        var best: ?ScopeId = None
+        for (i, found) in self.scopes.enumerate() {
+            if found.first <= node and node <= found.last {
+                best = ScopeId.try_from(i.truncate(u32))
+            }
+        }
+        best
+    }
+
+    /// The local that a name with `mark` written at node offset `node` would refer to: the latest
+    /// local of that name visible there.  For a name that a macro expansion adds at `node`.
+    pub fn lookup(self: &ItemScopes, node: u32, name: Sym, mark: Mark) ?LocalId {
+        var i = self.locals.len
+        while i > 0 {
+            i -= 1
+            let found = self.locals.get(i) ?? continue
+            if found.name != name or found.mark != mark or found.from > node { continue }
+            let scope = self.scope(found.scope)
+            if scope.first <= node and node <= scope.last {
+                return LocalId.try_from(i.truncate(u32))
+            }
+        }
+        None
+    }
+}
+
+test "the records have the sizes the budget counts" {
+    testing.expect_eq(32usize, Local.size)?
+    testing.expect_eq(20usize, Scope.size)?
+    testing.expect_eq(8usize, Use.size)?
+    testing.expect_eq(4usize, (?LocalId).size)?
+}

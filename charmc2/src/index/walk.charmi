@@ -1,0 +1,901 @@
+// index.walk: one pass over a top-level item that finds its declarations, scopes and uses.
+//
+// Exports, each imported by name (`import index.walk.Walker`): `Walker`, `Task`, `Owner`, `Count`,
+// `OpenTask`, `PatternTask`, `BindTask`, `MemberTask`, `written_vis`.
+//
+// Safe code does not recurse, so the walk is a stack of tasks: a task for a node pushes the tasks
+// of its parts in reverse, so that they run in source order.  Running in source order is what
+// makes the eager binding right: when a name is met, the locals in `active` are exactly those
+// declared before it in the scopes that hold it, so its binding is the latest of its name and
+// mark there.
+//
+// `index.items` decides what a top-level item is and starts the walk; the tasks for type bodies
+// and their members are `index.items`'s too (`Task.Member`), through `Walker.declare`.
+
+import base.decl.Segment
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.ERR
+import base.sym.NONE
+import base.sym.OK
+import base.sym.SOME
+import base.sym.Sym
+import base.symbols.Symbols
+import index.entry.Entry
+import index.entry.EntryId
+import index.entry.EntryKind
+import index.entry.TypeBodyId
+import index.entry.Vis
+import index.hygiene.Mark
+import index.hygiene.Marks
+import index.items.add_type_body
+import index.scope.Local
+import index.scope.LocalId
+import index.scope.LocalKind
+import index.scope.Scope
+import index.scope.ScopeId
+import index.scope.ScopeKind
+import index.scope.Use
+import index.tables.ItemRanges
+import index.tables.Tables
+import syntax.token.Tok
+import syntax.tree.Children
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.BinOp
+import syntax.view.ClosureView
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.ElseView
+import syntax.view.FnView
+import syntax.view.ForView
+import syntax.view.HeadedView
+import syntax.view.IfView
+import syntax.view.LetView
+import syntax.view.NamedView
+import syntax.view.PairView
+import syntax.view.ParamView
+
+/// Whose body the scopes being opened belong to.
+pub const Owner = enum {
+    /// The owner of the scope around.
+    Same,
+    /// A new entry: a function, test, closure or constant.
+    Entry(EntryId),
+}
+
+/// Opening a scope over a range of node offsets.
+pub const OpenTask = struct {
+    pub kind: ScopeKind,
+    pub first: u32,
+    pub last: u32,
+    pub owner: Owner,
+}
+
+/// Binding the names of a pattern.
+pub const PatternTask = struct {
+    /// The pattern node.
+    pub node: Node,
+    /// The node offset from which its names are visible.
+    pub from: u32,
+    /// What the names are.
+    pub kind: LocalKind,
+    /// The first local of the whole pattern: a name an `|` alternative binds again is that local.
+    pub first: u32,
+}
+
+/// Binding a declaration's name as a local at a given node.
+pub const BindTask = struct {
+    /// The declaring node.
+    pub node: Node,
+    /// The name's token.
+    pub tok: Tok,
+    /// What the local is.
+    pub kind: LocalKind,
+    /// `var`.
+    pub mutable: bool,
+    /// The node offset from which it is visible.
+    pub from: u32,
+}
+
+/// A member declaration of a type body.
+pub const MemberTask = struct {
+    /// The member (under its attributes and visibility).
+    pub node: Node,
+    /// The body.
+    pub body: TypeBodyId,
+}
+
+/// A step of the walk.
+pub const Task = enum {
+    /// A node read as an expression or a type.
+    Expr(Node),
+    /// A conjunct of an `if` or `while` condition: an `is` binds into the condition's scope.
+    Cond(Node),
+    /// A pattern.
+    Pattern(PatternTask),
+    /// A parameter: its type and default, then its name.
+    Param(Node),
+    /// One name, bound as a local.
+    Bind(BindTask),
+    /// The captures of a closure, read as names of the scope around.
+    CaptureUses(Node),
+    /// The captures of a closure, declared in its scope.
+    CaptureBinds(Node),
+    /// Opens a scope.
+    Open(OpenTask),
+    /// Closes the innermost scope.
+    Close,
+    /// A declaration of a type body.
+    Member(MemberTask),
+}
+
+// An open scope during the walk.
+const Frame = struct {
+    scope: u32,
+    active: u32,
+    owner: ?EntryId,
+}
+
+/// The kinds of unnamed children an entry numbers.
+pub const Count = enum {
+    /// Its closures.
+    Closure,
+    /// Its type bodies.
+    Body,
+    /// Its method families.
+    Family,
+}
+
+// What an entry has numbered among its children so far.
+const Counts = struct {
+    closures: u32,
+    bodies: u32,
+    families: u32,
+
+    const ZERO = Counts { closures: 0, bodies: 0, families: 0 }
+
+    // Takes the next number of `which`.
+    fn take(self: &mut Counts, which: Count) u32 {
+        let slot = match which {
+            .Closure => &mut self.closures,
+            .Body => &mut self.bodies,
+            .Family => &mut self.families,
+        }
+        *slot += 1
+        *slot - 1
+    }
+}
+
+/// The state of indexing one file.
+pub const Walker = struct {
+    /// The file's syntax.
+    pub syn: Syntax,
+    /// The hygiene marks of its tokens.
+    pub marks: Marks,
+    /// The session's symbols.
+    pub symbols: &Symbols,
+    /// What is built.
+    pub t: &mut Tables,
+    /// The item being walked.
+    pub item: ItemId,
+    first_node: u32,
+    first_tok: u32,
+    /// The walker's own memory.
+    pub alloc: Allocator,
+    tasks: List(Task),
+    item_uses: List(Use),
+    active: List(u32),
+    frames: List(Frame),
+    counts: List(Counts),
+    module_counts: Counts,
+    item_start: ItemRanges,
+
+    /// A walker that writes into `t`; its own stacks are in `alloc`.
+    pub fn init(
+        alloc: Allocator,
+        syn: Syntax,
+        marks: Marks,
+        symbols: &Symbols,
+        t: &mut Tables,
+    ) Walker {
+        Walker {
+            syn,
+            marks,
+            symbols,
+            t,
+            item: ItemId.MIN,
+            first_node: 0,
+            first_tok: 0,
+            alloc,
+            tasks: List(Task).init(alloc),
+            item_uses: List(Use).init(alloc),
+            active: List(u32).init(alloc),
+            frames: List(Frame).init(alloc),
+            counts: List(Counts).init(alloc),
+            module_counts: Counts.ZERO,
+            item_start: ItemRanges {
+                locals: 0,
+                local_count: 0,
+                scopes: 0,
+                scope_count: 0,
+                uses: 0,
+                use_count: 0,
+            },
+        }
+    }
+
+    /// Frees the walker's stacks.
+    pub fn deinit(self: Walker) void {
+        let Walker { tasks, item_uses, active, frames, counts, .. } = self
+        tasks.deinit()
+        item_uses.deinit()
+        active.deinit()
+        frames.deinit()
+        counts.deinit()
+    }
+
+    /// Starts item `item`: positions are counted from its first node and token.
+    pub fn begin_item(self: &mut Walker, item: ItemId) void {
+        self.item = item
+        let found = *(self.syn.items().get(item.raw() as usize)
+            ?? fatal_bug("an item of another file"))
+        self.first_node = found.first_node.raw()
+        self.first_tok = found.first_tok.raw()
+        self.active.clear()
+        self.frames.clear()
+        self.item_uses.clear()
+        self.item_start = ItemRanges {
+            locals: self.t.locals.len().truncate(u32),
+            local_count: 0,
+            scopes: self.t.scopes.len().truncate(u32),
+            scope_count: 0,
+            uses: self.t.uses.len().truncate(u32),
+            use_count: 0,
+        }
+    }
+
+    /// Ends the item: sorts its uses by node and records its ranges.
+    pub fn end_item(self: &mut Walker) Stop!void {
+        var ranges = self.item_start
+        ranges.local_count = self.t.locals.len().truncate(u32) - ranges.locals
+        ranges.scope_count = self.t.scopes.len().truncate(u32) - ranges.scopes
+        self.item_uses.sort_unstable_with(fn (a: &Use, b: &Use) bool { a.node < b.node })
+        self.t.uses.extend_from_slice(self.item_uses.as_slice())?
+        ranges.use_count = self.item_uses.len().truncate(u32)
+        self.t.items.push(ranges)?
+        Ok()
+    }
+
+    /// The offset of `node` in the current item.
+    pub fn off(self: &Walker, node: Node) u32 { node.raw() - self.first_node }
+
+    /// The offset of `tok` in the current item.
+    pub fn tok_off(self: &Walker, tok: Tok) u32 { tok.raw() - self.first_tok }
+
+    /// The symbol of a token's text.
+    pub fn sym(self: &Walker, tok: Tok) Stop!Sym { self.symbols.intern(self.syn.token_text(tok)) }
+
+    /// The first node of the subtree of `node`.
+    pub fn subtree_first(self: &Walker, node: Node) Node {
+        var at = node
+        while self.syn.children(at).next() is Some(child) { at = child }
+        at
+    }
+
+    /// Pushes a task; it runs before those pushed earlier.
+    pub fn push(self: &mut Walker, task: Task) Stop!void {
+        self.tasks.push(task)?
+        Ok()
+    }
+
+    /// Pushes `Expr` for an optional node.
+    pub fn push_expr(self: &mut Walker, node: ?Node) Stop!void {
+        if node is Some(found) { self.push(.Expr(found))? }
+        Ok()
+    }
+
+    /// The entry whose body is being walked.
+    pub fn owner(self: &Walker) ?EntryId {
+        let frame = self.frames.last() ?? return None
+        frame.owner
+    }
+
+    /// Adds an entry and returns its id.
+    pub fn add_entry(self: &mut Walker, entry: Entry) Stop!EntryId {
+        let id = EntryId.try_from(self.t.entries.len().truncate(u32)) ?? return Err(.OutOfMemory)
+        self.t.entries.push(entry)?
+        self.counts.push(Counts.ZERO)?
+        Ok(id)
+    }
+
+    /// A new entry under the current owner, of `kind`, with `segment`, at `node`.
+    pub fn new_entry(
+        self: &mut Walker,
+        kind: EntryKind,
+        segment: Segment,
+        parent: ?EntryId,
+        body: ?TypeBodyId,
+        node: Node,
+        name_tok: Tok,
+    ) Stop!EntryId {
+        let decl = Decl.from(self.syn, node)
+        let vis = written_vis(&decl)
+        self.add_entry(Entry {
+            kind,
+            vis,
+            duplicate: false,
+            segment,
+            parent,
+            body,
+            item: self.item,
+            node: self.off(decl.core),
+            outer: self.off(node),
+            name_tok: self.tok_off(name_tok),
+        })
+    }
+
+    /// The next number of an unnamed child of `parent` (`None`: the module) of kind `which`.
+    pub fn next_count(self: &mut Walker, parent: ?EntryId, which: Count) u32 {
+        match parent {
+            Some(id) => match self.counts.get_mut(id.raw() as usize) {
+                Some(counts) => counts.take(which),
+                None => self.module_counts.take(which),
+            },
+            None => self.module_counts.take(which),
+        }
+    }
+
+    /// Runs tasks until the stack is empty; `member` handles `Task.Member`.
+    pub fn run(self: &mut Walker, on_member: fn(&mut Walker, MemberTask) Stop!void) Stop!void {
+        while self.tasks.pop() is Some(task) {
+            match task {
+                .Expr(node) => self.expr(node)?,
+                .Cond(node) => self.cond(node)?,
+                .Pattern(pattern) => self.pattern(pattern)?,
+                .Param(node) => self.param(node)?,
+                .Bind(bind) => self.bind(bind)?,
+                .CaptureUses(node) => self.capture_uses(node)?,
+                .CaptureBinds(node) => self.capture_binds(node)?,
+                .Open(open) => self.open(open)?,
+                .Close => self.close_scope(),
+                .Member(found) => on_member(self, found)?,
+            }
+        }
+        Ok()
+    }
+
+    /// Opens a scope.
+    pub fn open(self: &mut Walker, task: OpenTask) Stop!void {
+        let parent = if self.frames.last() is Some(frame) {
+            ScopeId.try_from(frame.scope - self.item_start.scopes)
+        } else {
+            None
+        }
+        let owner = match task.owner {
+            .Same => self.owner(),
+            .Entry(id) => Some(id),
+        }
+        let scope = self.t.scopes.len().truncate(u32)
+        self.t.scopes.push(Scope {
+            parent,
+            kind: task.kind,
+            first: task.first,
+            last: task.last,
+            owner
+        })?
+        self.frames.push(Frame { scope, active: self.active.len().truncate(u32), owner })?
+        Ok()
+    }
+
+    /// Closes the innermost scope: its locals are no longer visible.
+    pub fn close_scope(self: &mut Walker) void {
+        let frame = self.frames.pop() ?? return
+        self.active.truncate(frame.active as usize)
+    }
+
+    /// Pushes the tasks that open a scope of `kind` over the subtree of `node`, run `inner`, and
+    /// close it.  `inner` is pushed by the caller after this returns, so it is pushed first here.
+    pub fn open_over(self: &mut Walker, kind: ScopeKind, node: Node, owner: Owner) OpenTask {
+        OpenTask { kind, first: self.off(self.subtree_first(node)), last: self.off(node), owner }
+    }
+
+    /// The local a name with `mark` refers to here.
+    fn lookup(self: &Walker, name: Sym, mark: Mark) ?LocalId {
+        var i = self.active.len()
+        while i > 0 {
+            i -= 1
+            let at = *(self.active.get(i) ?? continue)
+            let found = self.t.locals.get(at as usize) ?? continue
+            if found.name == name and found.mark == mark {
+                return LocalId.try_from(at - self.item_start.locals)
+            }
+        }
+        None
+    }
+
+    /// Records a use of the name `tok` at `node`.
+    pub fn use_name(self: &mut Walker, node: Node, tok: Tok) Stop!void {
+        let name = self.sym(tok)?
+        let binding = self.lookup(name, self.marks.mark_of(tok))
+        self.item_uses.push(Use { node: self.off(node), binding })?
+        Ok()
+    }
+
+    /// Declares a local and records its declaring node as a use of it.
+    pub fn bind(self: &mut Walker, task: BindTask) Stop!void {
+        let name = self.sym(task.tok)?
+        let mark = self.marks.mark_of(task.tok)
+        let outer = self.lookup(name, mark)
+        let frame = self.frames.last() ?? return Err(.Bug)
+        let at = self.t.locals.len().truncate(u32)
+        let id = LocalId.try_from(at - self.item_start.locals) ?? return Err(.OutOfMemory)
+        self.t.locals.push(Local {
+            name,
+            mark,
+            kind: task.kind,
+            mutable: task.mutable,
+            const_candidate: task.kind == .Pattern and outer is None,
+            node: self.off(task.node),
+            from: task.from,
+            scope: ScopeId.try_from(frame.scope - self.item_start.scopes) ?? return Err(.Bug),
+            owner: frame.owner,
+            outer,
+        })?
+        self.active.push(at)?
+        self.item_uses.push(Use { node: self.off(task.node), binding: Some(id) })?
+        Ok()
+    }
+
+    // A node read as an expression.
+    fn expr(self: &mut Walker, node: Node) Stop!void {
+        match self.syn.kind(node) {
+            .Name => self.use_name(node, self.syn.main_token(node))?,
+            .Block => self.block(node)?,
+            .Let | .Var => self.let_stmt(node)?,
+            .Const => self.local_const(node)?,
+            .If => self.if_expr(node)?,
+            .While => self.while_expr(node)?,
+            .For => self.for_expr(node)?,
+            .Match => self.match_expr(node)?,
+            .SelectArm => self.select_arm(node)?,
+            .Arm => self.match_arm(node)?,
+            .Is => self.is_test(node)?,
+            .Closure => self.closure(node)?,
+            .Field => self.push_expr(self.syn.child(node, 0))?,
+            .FieldInit => self.field_init(node)?,
+            .InUnit => self.push_expr(self.syn.child(node, 0))?,
+            .StructType | .EnumType | .UnionType | .InterfaceType => self.type_body(node)?,
+            .DotName | .UnitPow | .Quote | .RawGroup | .Underscore => {},
+            _ => self.children(node)?,
+        }
+        Ok()
+    }
+
+    // Every present child of `node`, as expressions.
+    fn children(self: &mut Walker, node: Node) Stop!void {
+        var found = List(Node).init(self.alloc)
+        defer found.deinit()
+        var it = self.syn.children(node)
+        while it.next() is Some(child) { found.push(child)? }
+        while found.pop() is Some(child) {
+            self.push(.Expr(child))?
+        }
+        Ok()
+    }
+
+    // Pushes `Expr` tasks for the list of `node` in source order.
+    fn push_list(self: &mut Walker, node: Node, make: fn(Node) Task) Stop!void {
+        var found = List(Node).init(self.alloc)
+        defer found.deinit()
+        var it = self.syn.list(node)
+        while it.next() is Some(child) { found.push(child)? }
+        while found.pop() is Some(child) {
+            self.push(make(child))?
+        }
+        Ok()
+    }
+
+    fn block(self: &mut Walker, node: Node) Stop!void {
+        self.push(.Close)?
+        self.push_list(node, fn (n: Node) Task { Task.Expr(n) })?
+        self.push(.Open(self.open_over(.Block, node, .Same)))?
+        Ok()
+    }
+
+    fn let_stmt(self: &mut Walker, node: Node) Stop!void {
+        let view = LetView.from(self.syn, node) ?? return Ok()
+        let kind: LocalKind = if view.is_var() { .Var } else { .Let }
+        if view.pattern() is Some(pattern) {
+            self.push(.Pattern(PatternTask {
+                node: pattern,
+                from: self.off(node) + 1,
+                kind,
+                first: self.t.locals.len().truncate(u32),
+            }))?
+        }
+        if view.otherwise() is Some(otherwise) { self.else_block(otherwise)? }
+        self.push_expr(view.value())?
+        self.push_expr(view.ty())?
+        Ok()
+    }
+
+    fn else_block(self: &mut Walker, view: ElseView) Stop!void {
+        self.push(.Close)?
+        self.push_expr(view.block())?
+        if view.capture() is Some(tok) {
+            let from = self.off(view.node)
+            self.push(.Bind(BindTask {
+                node: view.node,
+                tok,
+                kind: .ElseCapture,
+                mutable: false,
+                from
+            }))?
+        }
+        self.push(.Open(self.open_over(.Else, view.node, .Same)))?
+        Ok()
+    }
+
+    fn if_expr(self: &mut Walker, node: Node) Stop!void {
+        let view = IfView.from(self.syn, node) ?? return Ok()
+        self.push_expr(view.otherwise())?
+        self.condition(view.condition(), view.then())
+    }
+
+    fn while_expr(self: &mut Walker, node: Node) Stop!void {
+        let condition = self.syn.child(node, 0)
+        self.condition(condition, self.syn.child(node, 1))
+    }
+
+    // A condition and the body its `is` tests bind into: one scope over both.
+    fn condition(self: &mut Walker, condition: ?Node, body: ?Node) Stop!void {
+        let first = condition ?? body ?? return Ok()
+        let last = body ?? first
+        self.push(.Close)?
+        self.push_expr(body)?
+        if condition is Some(found) { self.push(.Cond(found))? }
+        let open = OpenTask {
+            kind: .Condition,
+            first: self.off(self.subtree_first(first)),
+            last: self.off(last),
+            owner: .Same,
+        }
+        self.push(.Open(open))?
+        Ok()
+    }
+
+    fn cond(self: &mut Walker, node: Node) Stop!void {
+        match self.syn.kind(node) {
+            .Binary => {
+                let pair = PairView.from(self.syn, node, .Binary) ?? return Ok()
+                if pair.op() != Some(BinOp.And) { return self.push(.Expr(node)) }
+                if pair.right() is Some(right) { self.push(.Cond(right))? }
+                if pair.left() is Some(left) { self.push(.Cond(left))? }
+            },
+            .Is => {
+                if self.syn.child(node, 1) is Some(pattern) {
+                    self.push(.Pattern(PatternTask {
+                        node: pattern,
+                        from: self.off(pattern) + 1,
+                        kind: .Pattern,
+                        first: self.t.locals.len().truncate(u32),
+                    }))?
+                }
+                self.push_expr(self.syn.child(node, 0))?
+            },
+            _ => self.push(.Expr(node))?,
+        }
+        Ok()
+    }
+
+    // An `is` outside a condition: its names are visible in the test only.
+    fn is_test(self: &mut Walker, node: Node) Stop!void {
+        self.push(.Close)?
+        self.push(.Cond(node))?
+        self.push(.Open(self.open_over(.Test, node, .Same)))?
+        Ok()
+    }
+
+    fn for_expr(self: &mut Walker, node: Node) Stop!void {
+        let view = ForView.from(self.syn, node) ?? return Ok()
+        if view.body() is Some(body) {
+            self.push(.Close)?
+            self.push(.Expr(body))?
+            if view.pattern() is Some(pattern) {
+                self.push(.Pattern(PatternTask {
+                    node: pattern,
+                    from: self.off(self.subtree_first(body)),
+                    kind: .Pattern,
+                    first: self.t.locals.len().truncate(u32),
+                }))?
+            }
+            self.push(.Open(self.open_over(.Loop, body, .Same)))?
+        }
+        self.push_expr(view.iterable())?
+        Ok()
+    }
+
+    fn match_expr(self: &mut Walker, node: Node) Stop!void {
+        let view = HeadedView.from(self.syn, node, .Match) ?? return Ok()
+        self.push_list(node, fn (n: Node) Task { Task.Expr(n) })?
+        self.push_expr(view.head())?
+        Ok()
+    }
+
+    fn match_arm(self: &mut Walker, node: Node) Stop!void {
+        let pattern = self.syn.child(node, 0)
+        let from = match pattern {
+            Some(found) => self.off(found) + 1,
+            None => self.off(node),
+        }
+        self.arm(node, pattern, self.syn.child(node, 1), from)
+    }
+
+    // An arm: a scope over it, its pattern's names visible from `from`, then its body.
+    fn arm(self: &mut Walker, node: Node, pattern: ?Node, body: ?Node, from: u32) Stop!void {
+        self.push(.Close)?
+        self.push_expr(body)?
+        if pattern is Some(found) {
+            self.push(.Pattern(PatternTask {
+                node: found,
+                from,
+                kind: .Pattern,
+                first: self.t.locals.len().truncate(u32),
+            }))?
+        }
+        self.push(.Open(self.open_over(.Arm, node, .Same)))?
+        Ok()
+    }
+
+    fn select_arm(self: &mut Walker, node: Node) Stop!void {
+        let pattern = self.syn.child(node, 0)
+        let body = self.syn.child(node, 2)
+        let from = match body {
+            Some(found) => self.off(self.subtree_first(found)),
+            None => self.off(node),
+        }
+        self.arm(node, pattern, body, from)?
+        self.push_expr(self.syn.child(node, 1))?
+        Ok()
+    }
+
+    fn field_init(self: &mut Walker, node: Node) Stop!void {
+        let view = NamedView.from(self.syn, node, .FieldInit) ?? return Ok()
+        match view.value() {
+            Some(value) => self.push(.Expr(value))?,
+            None => self.use_name(node, view.name())?,
+        }
+        Ok()
+    }
+
+    fn closure(self: &mut Walker, node: Node) Stop!void {
+        let view = ClosureView.from(self.syn, node) ?? return Ok()
+        let parent = self.owner()
+        let index = self.next_count(parent, .Closure)
+        let word = self.symbols.intern("closure")?
+        let id = self.new_entry(
+            .Closure,
+            Segment.unnamed(word, index),
+            parent,
+            None,
+            node,
+            self.syn.main_token(node),
+        )?
+        self.push(.Close)?
+        self.push_expr(view.body())?
+        self.push_expr(view.result())?
+        if view.params() is Some(params) {
+            self.push_list(params.node, fn (n: Node) Task { Task.Param(n) })?
+        }
+        let captures = self.syn.child(node, 0)
+        if captures is Some(found) { self.push(.CaptureBinds(found))? }
+        self.push(.Open(self.open_over(.Function, node, .Entry(id))))?
+        if captures is Some(found) { self.push(.CaptureUses(found))? }
+        Ok()
+    }
+
+    fn capture_uses(self: &mut Walker, node: Node) Stop!void {
+        var it = self.syn.list(node)
+        while it.next() is Some(capture) {
+            let view = NamedView.from(self.syn, capture, .Capture) ?? continue
+            self.use_name(capture, view.name())?
+        }
+        Ok()
+    }
+
+    fn capture_binds(self: &mut Walker, node: Node) Stop!void {
+        var it = self.syn.list(node)
+        while it.next() is Some(capture) {
+            let view = NamedView.from(self.syn, capture, .Capture) ?? continue
+            let tok = view.name()
+            let name = self.sym(tok)?
+            let binding = self.lookup(name, self.marks.mark_of(tok))
+            let frame = self.frames.last() ?? return Err(.Bug)
+            let at = self.t.locals.len().truncate(u32)
+            self.t.locals.push(Local {
+                name,
+                mark: self.marks.mark_of(tok),
+                kind: .Capture,
+                mutable: view.is_var(),
+                const_candidate: false,
+                node: self.off(capture),
+                from: self.off(capture),
+                scope: ScopeId.try_from(frame.scope - self.item_start.scopes) ?? return Err(.Bug),
+                owner: frame.owner,
+                outer: binding,
+            })?
+            self.active.push(at)?
+        }
+        Ok()
+    }
+
+    // A parameter: its attributes' arguments, type and default, then its name.
+    fn param(self: &mut Walker, node: Node) Stop!void {
+        if self.syn.kind(node) == .Name {
+            // An untyped closure parameter.
+            let tok = self.syn.main_token(node)
+            if self.syn.token_text(tok) == "_" { return Ok() }
+            let from = self.off(node) + 1
+            return self.bind(BindTask { node, tok, kind: .Param, mutable: false, from })
+        }
+        let decl = Decl.from(self.syn, node)
+        let view = ParamView.from(self.syn, decl.core) ?? return self.push(.Expr(node))
+        let tok = view.name()
+        if self.syn.token_text(tok) != "_" {
+            let kind: LocalKind = if view.is_comptime() { .ComptimeParam } else { .Param }
+            let from = self.off(decl.core) + 1
+            self.push(.Bind(BindTask { node: decl.core, tok, kind, mutable: false, from }))?
+        }
+        self.push_expr(view.default())?
+        self.push_expr(view.ty())?
+        self.attr_args(&decl)?
+        Ok()
+    }
+
+    /// Pushes the arguments of a declaration's attributes, read as expressions.
+    pub fn attr_args(self: &mut Walker, decl: &Decl) Stop!void {
+        var attrs = decl.attrs()
+        while attrs.next() is Some(attr) {
+            if self.syn.child(attr.node, 0) is Some(args) { self.push(.Expr(args))? }
+        }
+        Ok()
+    }
+
+    /// Pushes the walk of a function's parameters, result and body in a new scope owned by `id`.
+    pub fn function(self: &mut Walker, view: FnView, id: ?EntryId) Stop!void {
+        let owner: Owner = match id {
+            Some(found) => .Entry(found),
+            None => .Same,
+        }
+        self.push(.Close)?
+        self.push_expr(view.body())?
+        self.push_expr(view.result())?
+        if view.params() is Some(params) {
+            self.push_list(params.node, fn (n: Node) Task { Task.Param(n) })?
+        }
+        if view.family_set() is Some(set) { self.push(.Expr(set))? }
+        self.push(.Open(self.open_over(.Function, view.node, owner)))?
+        Ok()
+    }
+
+    // A `const` in a block: a local, and an entry its closures and type bodies belong to.
+    fn local_const(self: &mut Walker, node: Node) Stop!void {
+        let view = ConstView.from(self.syn, node) ?? return Ok()
+        let tok = view.name() ?? return self.children(node)
+        let name = self.sym(tok)?
+        let id = self.new_entry(.LocalConst, Segment.item(name), self.owner(), None, node, tok)?
+        self.push(.Close)?
+        self.push_expr(view.value())?
+        self.push_expr(view.ty())?
+        self.push(.Open(self.open_over(.Constant, node, .Entry(id))))?
+        let from = self.off(self.subtree_first(node))
+        self.bind(BindTask { node, tok, kind: .LocalConst, mutable: false, from })?
+        Ok()
+    }
+
+    // The names of a pattern.
+    fn pattern(self: &mut Walker, task: PatternTask) Stop!void {
+        let node = task.node
+        let at = PatternTask { node, from: task.from, kind: task.kind, first: task.first }
+        match self.syn.kind(node) {
+            .Name => self.pattern_name(at, self.syn.main_token(node), false)?,
+            .VarPat => {
+                let view = NamedView.from(self.syn, node, .VarPat) ?? return Ok()
+                self.pattern_name(at, view.name(), true)?
+            },
+            .Underscore | .Rest => {},
+            .Tuple | .Paren | .OrPat => self.sub_patterns(at, self.syn.children(node))?,
+            .Call => {
+                self.sub_patterns(at, self.syn.list(node))?
+                self.push_expr(self.syn.child(node, 0))?
+            },
+            .StructPat => {
+                self.sub_patterns(at, self.syn.list(node))?
+                self.push_expr(self.syn.child(node, 0))?
+            },
+            .FieldPat => {
+                let view = NamedView.from(self.syn, node, .FieldPat) ?? return Ok()
+                match view.value() {
+                    Some(value) => self.push(.Pattern(PatternTask {
+                        node: value,
+                        from: at.from,
+                        kind: at.kind,
+                        first: at.first
+                    }))?,
+                    None => self.pattern_name(at, view.name(), view.is_var())?,
+                }
+            },
+            _ => self.push(.Expr(node))?,
+        }
+        Ok()
+    }
+
+    fn sub_patterns(self: &mut Walker, at: PatternTask, children: Children) Stop!void {
+        var found = List(Node).init(self.alloc)
+        defer found.deinit()
+        var it = children
+        while it.next() is Some(child) { found.push(child)? }
+        while found.pop() is Some(child) {
+            self.push(.Pattern(PatternTask {
+                node: child,
+                from: at.from,
+                kind: at.kind,
+                first: at.first
+            }))?
+        }
+        Ok()
+    }
+
+    // One name of a pattern: a local, the same local again in another `|` alternative, or one of
+    // the built-in variant names.
+    fn pattern_name(self: &mut Walker, at: PatternTask, tok: Tok, mutable: bool) Stop!void {
+        let name = self.sym(tok)?
+        if name == SOME or name == NONE or name == OK or name == ERR {
+            return self.use_name(at.node, tok)
+        }
+        let mark = self.marks.mark_of(tok)
+        var i = at.first as usize
+        while i < self.t.locals.len() {
+            let found = *(self.t.locals.get(i) ?? break)
+            if found.name == name and found.mark == mark {
+                let id = LocalId.try_from(i.truncate(u32) - self.item_start.locals)
+                self.item_uses.push(Use { node: self.off(at.node), binding: id })?
+                return Ok()
+            }
+            i += 1
+        }
+        let kind: LocalKind = if at.kind == .Let and mutable { .Var } else { at.kind }
+        self.bind(BindTask { node: at.node, tok, kind, mutable, from: at.from })
+    }
+
+    // A type body found in an expression: `index.items` records it and its members.
+    fn type_body(self: &mut Walker, node: Node) Stop!void {
+        let body = add_type_body(self, node)?
+        self.push_list_members(node, body)
+    }
+
+    /// Pushes a `Member` task for each member of the body `node`, and the tag of an enum.
+    pub fn push_list_members(self: &mut Walker, node: Node, body: TypeBodyId) Stop!void {
+        var found = List(Node).init(self.alloc)
+        defer found.deinit()
+        var it = self.syn.list(node)
+        while it.next() is Some(child) { found.push(child)? }
+        while found.pop() is Some(child) {
+            self.push(.Member(MemberTask { node: child, body }))?
+        }
+        if self.syn.kind(node) == .EnumType { self.push_expr(self.syn.child(node, 0))? }
+        Ok()
+    }
+}
+
+/// The visibility written before a declaration.
+pub fn written_vis(decl: &Decl) Vis {
+    let found = decl.vis() ?? return .Private
+    match found.scope() {
+        .Pub => .Pub,
+        .Package => .Package,
+        .Test => .Test,
+    }
+}

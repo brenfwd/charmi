@@ -1,0 +1,258 @@
+// analysis.linearity.suite: the fixture tests of this directory.
+//
+// Exports: nothing; the module is its tests.
+//
+// Each fixture is CIR text whose functions are preceded by `// expect` lines: one per diagnostic
+// (`// expect CODE @lo..hi message`) and one per deferred group (`// expect defer N run|skip`, N
+// the marker's instruction number).  A function is analyzed and what it reports is written in the
+// same form; the two lists must be equal (sorted, so that the test does not fix an order the
+// specification leaves open).  The environment of a fixture names functions by the last segment of
+// their path, `// method @t::f` makes `f` a method, and `// take @t::f` makes `f` behave as
+// `std.mem.take` on its first argument.
+
+import analysis.flow.flow.FnFlow
+import analysis.linearity.env.CallName
+import analysis.linearity.env.NoneAfter
+import analysis.linearity.linearity.check
+import analysis.linearity.report.Options
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import cir.func.Function
+import cir.inst.Operand
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.side.Decision
+import cir.types.Types
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import std.mem
+import std.str
+import std.testing
+import types.facts.Nominals
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.text.Printer
+
+const RULES: []u8 = @embed_file("fixtures/rules.cir")
+const DEFERS: []u8 = @embed_file("fixtures/defers.cir")
+
+// A declared function of a fixture as the environment sees it.
+const Known = struct {
+    value: ValueId,
+    name: Sym,
+    method: bool,
+    take: bool,
+    first: ?TypeId,
+}
+
+/// The environment of a fixture: its declared functions.
+const FixtureEnv = struct {
+    known: []Known,
+
+    /// The `LinearEnv` member `consumers`: every declared function whose first parameter is `ty`.
+    pub fn consumers(self: &FixtureEnv, ty: TypeId, out: &mut List(ValueId)) Stop!void {
+        for known in self.known { if known.first == Some(ty) { out.push(known.value)? } }
+        Ok()
+    }
+
+    /// The `LinearEnv` member `call_name`.
+    pub fn call_name(self: &FixtureEnv, callee: ValueId) ?CallName {
+        for known in self.known {
+            if known.value == callee {
+                return Some(CallName { name: known.name, method: known.method })
+            }
+        }
+        None
+    }
+
+    /// The `LinearEnv` member `none_after`.
+    pub fn none_after(self: &FixtureEnv, callee: ValueId, args: []Operand) ?NoneAfter {
+        for known in self.known {
+            if known.value == callee and known.take { return Some(NoneAfter { arg: 0 }) }
+        }
+        None
+    }
+}
+
+// The environment of `text`, whose program is `parsed`.
+fn env_of(ctx: &Ctx, kit: &Kit, parsed: &Parsed, text: []u8) !FixtureEnv {
+    var known = List(Known).init(ctx.alloc())
+    errdefer known.deinit()
+    let printer = Printer.init(ctx, &kit.pool, &kit.decls)
+    for entry in parsed.program.declared() {
+        defer var written = List(u8).init(ctx.alloc())
+        printer.write_value(&mut written, entry.name)?
+        let printed = written.as_slice()
+        // The value prints as `fn t::f: fn(..) ..`: the name is between the keyword and the type.
+        let named = printed.slice(0, mem.index_of_slice(u8, printed, ": ") ?? printed.len)
+            ?? printed
+        let full = if begins(named, "fn ") { named.slice(3, named.len) ?? named } else { named }
+        let last = mem.last_index_of_slice(u8, full, "::") ?? 0
+        let name = ctx.symbols.intern(full.slice(last + 2, full.len) ?? full)?
+        var first: ?TypeId = None
+        if kit.pool.type_key(kit.pool.type_of(entry.name)) is .Fn(sig) {
+            if sig.params.get(0) is Some(param) { first = Some(param.ty) }
+        }
+        let method = directive(text, "// method ", full)
+        let take = directive(text, "// take ", full)
+        known.push(Known { value: entry.name, name, method, take, first })?
+    }
+    Ok(FixtureEnv { known: known.leak() })
+}
+
+// True when `text` has the line `prefix` followed by the function `name` (written `@name`).
+fn directive(text: []u8, prefix: []u8, name: []u8) bool {
+    let bare = if begins(name, "@") { name.slice(1, name.len) ?? name } else { name }
+    for line in str.split(text, b'\n') {
+        if not begins(line, prefix) { continue }
+        let rest = line.slice(prefix.len, line.len) ?? continue
+        if rest.len == bare.len + 1 and
+            begins(rest, "@") and
+            rest.slice(1, rest.len) == Some(bare) {
+            return true
+        }
+    }
+    false
+}
+
+const EXPECT: []u8 = "// expect "
+// The expectation that runs the function under the linear pre-check.
+const PRECHECK: []u8 = "precheck"
+
+fn begins(line: []u8, prefix: []u8) bool { line.slice(0, prefix.len) == Some(prefix) }
+
+// The `// expect` lines before each `fn` line of `text`, per function, without the prefix.
+fn expectations(alloc: Allocator, text: []u8) ![][][]u8 {
+    var all = List([][]u8).init(alloc)
+    errdefer all.deinit()
+    var first: usize = 0
+    defer var pending = List([]u8).init(alloc)
+    for line in str.split(text, b'\n') {
+        if begins(line, EXPECT) {
+            pending.push(line.slice(EXPECT.len, line.len) ?? "")?
+        } else if begins(line, "fn @") {
+            var group = List([]u8).init(alloc)
+            errdefer group.deinit()
+            for at in first..pending.len() { group.push(*(pending.get(at) ?? continue))? }
+            first = pending.len()
+            all.push(group.leak())?
+        }
+    }
+    Ok(all.leak())
+}
+
+// What the analysis of `function` reports, in the form of the `// expect` lines.
+fn analyzed(
+    ctx: &Ctx,
+    function: &Function,
+    flow: &FnFlow,
+    types: &Types,
+    env: &FixtureEnv,
+    options: Options,
+    buf: &mut Buf,
+    out: &mut List(u8),
+) !void {
+    let result = check(FixtureEnv, ctx, function, flow, types, env, options, buf)?
+    defer result.deinit()
+    for d in buf.as_slice() {
+        var lo: u32 = 0
+        var hi: u32 = 0
+        if d.primary is Some(primary) and primary.at is .Rel(offsets) {
+            lo = offsets.lo
+            hi = offsets.hi
+        }
+        out.extend_from_slice(
+            message_of(
+                ctx.alloc(),
+                fmt("{} @{}..{} {}\n", d.code.text(), lo, hi, d.message).to_string(ctx.alloc()),
+            ),
+        )?
+    }
+    for id in function.insts().iter() {
+        if not (function.inst(id) is .Deferred(_)) { continue }
+        let word = if result.defers.get(id) == Decision.Run { "run" } else { "skip" }
+        out.extend_from_slice(
+            message_of(ctx.alloc(), fmt("defer {} {}\n", id.raw(), word).to_string(ctx.alloc())),
+        )?
+    }
+    Ok()
+}
+
+// Runs every function of the fixture `text` and compares with its expectations.
+fn run_fixture(alloc: Allocator, text: []u8) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, text)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    let env = env_of(&ctx, &kit, &parsed, text)?
+    let expected = expectations(ctx.alloc(), text)?
+    testing.expect_eq(expected.len, parsed.program.function_count())?
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+        let wanted = *(expected.get(index) ?? return Err(error.NoFunction))
+        compare(&kit, function, &types, &env, index, wanted)?
+    }
+}
+
+// Analyzes function `index` in a job of its own and compares what it reports with `wanted`.
+fn compare(
+    kit: &Kit,
+    function: &Function,
+    types: &Types,
+    env: &FixtureEnv,
+    index: usize,
+    wanted: [][]u8,
+) !void {
+    var options = Options {}
+    for line in wanted { if line == PRECHECK { options.precheck = true } }
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var report = List(u8).init(job.alloc())
+    {
+        defer var flow = FnFlow.build(&job, function, types)?
+        defer var buf = Buf.for_file(job.alloc())
+        analyzed(&job, function, &flow, types, env, options, &mut buf, &mut report)?
+    }
+    defer var found = List([]u8).init(job.alloc())
+    for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { found.push(line)? } }
+    defer var sorted = List([]u8).init(job.alloc())
+    for line in wanted { if line != PRECHECK { sorted.push(line)? } }
+    found.sort_with(fn (a, b) { *a < *b })?
+    sorted.sort_with(fn (a, b) { *a < *b })?
+    testing.expect_eq(
+        []u8,
+        joined(job.alloc(), index, &sorted)?,
+        joined(job.alloc(), index, &found)?,
+    )?
+}
+
+// The lines of function `index`, one text.
+fn joined(alloc: Allocator, index: usize, lines: &List([]u8)) ![]u8 {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(message_of(alloc, fmt("function {}:\n", index).to_string(alloc)))?
+    for line in lines.as_slice() {
+        text.extend_from_slice(line)?
+        text.push(b'\n')?
+    }
+    Ok(text.leak())
+}
+
+fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
+    match parse(ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => {
+            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
+            Err(error.Refused)
+        },
+    }
+}
+
+test "the rules of 4.1-4.3, function by function" (alloc: Allocator) { run_fixture(alloc, RULES)? }
+
+test "the deferred calls and options of 4.6, function by function" (alloc: Allocator) {
+    run_fixture(alloc, DEFERS)?
+}

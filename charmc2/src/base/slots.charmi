@@ -1,0 +1,241 @@
+// base.slots: a growing array of slots that never move and start as zero bytes.
+//
+// Exports, each imported by name (`import base.slots.Slots`): `Slots`, `is_zeroable`.
+//
+// The storage behind the tables that are indexed by a shared number (a key's number, a node's, a
+// job's frame depth).  Segment `k` holds `FIRST_SLOTS << k` slots and is mapped from the page
+// allocator the first time one of its slots is asked for, so a slot's address is stable, an array
+// costs nothing for the numbers nobody used, and a reader takes no lock: it loads the segment's
+// address.  Two workers that map the same segment race with one compare-and-swap; the loser unmaps
+// its block.
+//
+// A slot is zero bytes until somebody writes it, and the array hands out `&T` to any number of
+// workers, so `T` must be a type whose all-zero value is a valid, empty one and whose changes go
+// through `&T`: atomics, `Once`, other `Slots`, and structs and arrays of them (`is_zeroable`).
+
+import base.stop.Stop
+import std.heap
+import std.math
+import std.mem
+import std.sync.Atomic
+import std.target
+import std.testing
+import std.thread
+
+// Slots of the first segment; each later segment has twice the slots of the one before.
+const FIRST_SLOT_BITS: u32 = 8
+const FIRST_SLOTS: u64 = 256
+// 256 * (2^25 - 1) slots: more than every `u32` number.
+const SEGMENTS: usize = 25
+
+/// Whether all-zero bytes are a valid `T` that can be shared as `&T`: a `bool`, an integer or a
+/// float; an array, struct or tuple of such; or a type that says so itself with
+/// `pub const ZERO_IS_EMPTY: bool = true` (`Slots`, `Once`).  The atomics and locks of std are
+/// structs of integers.  A reference, a slice, a pointer, a function value, an enum or an option
+/// is not: zero is not one of its values, or not one the language promises.
+pub fn is_zeroable(comptime T: type) bool {
+    comptime if T.kind_of == .Bool or T.kind_of == .Int or T.kind_of == .Float {
+        return true
+    } else if T.kind_of == .Array {
+        return is_zeroable(T.child)
+    } else if T.kind_of == .Struct or T.kind_of == .Tuple {
+        comptime if T.kind_of == .Struct and T.has("ZERO_IS_EMPTY") { return T.ZERO_IS_EMPTY }
+        var ok = true
+        comptime for f in T.fields { ok = ok and is_zeroable(f.ty) }
+        return ok
+    }
+    false
+}
+
+/// A growing array of `T` indexed by a `u32`, shared by `&`.  Linear: `deinit` unmaps it.
+pub fn Slots(comptime T: type) type {
+    comptime if T.size == 0 { @compile_error("Slots(T): `T` must have a size") }
+    comptime if not is_zeroable(T) {
+        @compile_error("Slots(T): all-zero bytes must be a valid `T` (see base.slots.is_zeroable)")
+    }
+    comptime if not (T.send and T.sync) {
+        @compile_error("Slots(T): workers share the slots, so `T` must be Send and Sync")
+    }
+    return linear struct {
+        /// The address of each segment, 0 while it is not mapped; read and written as atomics.
+        segments: [SEGMENTS]usize,
+
+        const Self = @This()
+
+        /// All-zero bytes are an array with nothing mapped.
+        pub const ZERO_IS_EMPTY: bool = true
+
+        /// An empty array: nothing is mapped.
+        pub fn init() Self { Self { segments: [0usize] ** SEGMENTS } }
+
+        /// Unmaps every segment without looking at the slots: for a `T` that holds nothing to
+        /// release (atomics, published plain data).
+        pub fn deinit(self: Self) void {
+            let Self { segments } = self
+            for (k, base) in segments.enumerate() {
+                if base != 0 {
+                    // SAFETY: `mapped` allocated this block with this length; it is not read again.
+                    unsafe { heap.page().free(T, @bit_cast(*mut T, base), slots_of(k)) }
+                }
+            }
+        }
+
+        /// Hands the slots `0..count` to `release`, each by value (a slot nobody touched is the
+        /// zero value), then unmaps every segment: for a `T` that owns something.
+        pub fn deinit_each(self: Self, count: u32, comptime F: fn(T) void, release: F) void {
+            var call = release
+            for index in 0..count {
+                let (k, offset) = locate(index)
+                let base = self.segment(k).load(.Acquire)
+                // SAFETY: the array is consumed, so nobody else reads the slot; it is read once.
+                if base != 0 { call(unsafe { @bit_cast(*mut T, base).add(offset).read() }) }
+            }
+            self.deinit()
+        }
+
+        /// Slot `index`, mapping its segment when this is the first use of it.
+        pub fn at(self: &Self, index: u32) Stop!&T {
+            let (k, offset) = locate(index)
+            let have = self.segment(k).load(.Acquire)
+            let base = if have != 0 { have } else { self.mapped(k)? }
+            // SAFETY: `offset` is below the segment's length; the segment stays mapped while the
+            // array is borrowed, its bytes are zero or what was written through `&T`, and either is
+            // a valid `T`.
+            Ok(unsafe { &*@bit_cast(*T, base).add(offset) })
+        }
+
+        /// Slot `index` when its segment is mapped: a reader's look that allocates nothing.
+        pub fn peek(self: &Self, index: u32) ?&T {
+            let (k, offset) = locate(index)
+            let base = self.segment(k).load(.Acquire)
+            if base == 0 { return None }
+            // SAFETY: as in `at`.
+            Some(unsafe { &*@bit_cast(*T, base).add(offset) })
+        }
+
+        /// The bytes mapped so far.
+        pub fn bytes(self: &Self) usize {
+            var total: usize = 0
+            for k in 0..SEGMENTS {
+                if self.segment(k).load(.Relaxed) != 0 { total += slots_of(k) * T.size }
+            }
+            total
+        }
+
+        fn segment(self: &Self, k: usize) &Atomic(usize) {
+            let word = if k < SEGMENTS { &self.segments[k] } else { &self.segments[SEGMENTS - 1] }
+            // SAFETY: an `Atomic(usize)` is a `usize`; every access to a directory word after
+            // `init` goes through this view.
+            unsafe { &*@bit_cast(*Atomic(usize), word as *usize) }
+        }
+
+        // The address of segment `k`, mapped and zeroed first when nobody has done it.
+        fn mapped(self: &Self, k: usize) Stop!usize {
+            let slot = self.segment(k)
+            let have = slot.load(.Acquire)
+            if have != 0 { return Ok(have) }
+            let block = zeroed(T, slots_of(k))?
+            // SAFETY: a pointer and a `usize` have the same representation.
+            let fresh = unsafe { @bit_cast(usize, block) }
+            match slot.compare_exchange(0, fresh, .AcqRel) {
+                Ok(_) => Ok(fresh),
+                Err(winner) => {
+                    // SAFETY: the block lost the race: nobody else has its address.
+                    unsafe { heap.page().free(T, block, slots_of(k)) }
+                    Ok(winner)
+                },
+            }
+        }
+    }
+}
+
+// `n` values of `T` from the page allocator, every byte zero.
+fn zeroed(comptime T: type, n: usize) Stop!*mut T {
+    let block = heap.page().alloc(T, n)?
+    // Fresh pages from the system are zero; a WebAssembly host hands out recycled memory.
+    comptime if target.is_wasi() {
+        // SAFETY: the block has `n * T.size` writable bytes that nothing else names yet.
+        let bytes = unsafe { mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, block), n * T.size) }
+        mem.set(u8, bytes, 0)
+    }
+    Ok(block)
+}
+
+// The segment of slot `index`, and its place there.
+fn locate(index: u32) (usize, usize) {
+    let shifted = (index as u64) + FIRST_SLOTS
+    let top_bit = 63 - (math.leading_zeros(u64, shifted) as u32)
+    let k = (top_bit - FIRST_SLOT_BITS) as usize
+    (k, (shifted - (slots_of(k) as u64)).truncate(usize))
+}
+
+// The number of slots of segment `k`.
+fn slots_of(k: usize) usize { if k < SEGMENTS { FIRST_SLOTS.truncate(usize) << k } else { 0 } }
+
+const Counter = struct { hits: Atomic(u64), tag: Atomic(u32) }
+const Holds = struct { text: []u8 }
+
+test "what may live in a slot" {
+    expect is_zeroable(u32)
+    expect is_zeroable(Counter)
+    expect is_zeroable([4]Counter)
+    expect is_zeroable(Slots(Counter))
+    expect not is_zeroable([]u8)
+    expect not is_zeroable(?u32)
+    expect not is_zeroable(&u32)
+    expect not is_zeroable(Holds)
+}
+
+test "locate: segments double and cover every number" {
+    testing.expect_eq((0usize, 0usize), locate(0))?
+    testing.expect_eq((0usize, 255usize), locate(255))?
+    testing.expect_eq((1usize, 0usize), locate(256))?
+    testing.expect_eq((1usize, 511usize), locate(767))?
+    testing.expect_eq((2usize, 0usize), locate(768))?
+    let (k, offset) = locate(u32.MAX)
+    expect k < SEGMENTS
+    expect offset < slots_of(k)
+}
+
+test "a slot starts as zero, keeps what is written and never moves" {
+    defer let slots = Slots(Counter).init()
+    expect slots.peek(5) is None
+    let first = slots.at(5)?
+    testing.expect_eq(0u64, first.hits.load(.Relaxed))?
+    testing.expect_eq(0u32, first.tag.load(.Relaxed))?
+    first.tag.store(7, .Relaxed)
+    for index in 0u32..5000 { _ = slots.at(index * 97)? }
+    let again = slots.at(5)?
+    testing.expect_eq(7u32, again.tag.load(.Relaxed))?
+    expect slots.peek(5) is Some(_)
+    expect slots.bytes() >= 5000 * Counter.size
+}
+
+test "workers that map the same segments agree on every slot" (alloc: Allocator) {
+    defer let slots = Slots(Counter).init()
+    thread.scope(alloc, fn |&slots| (group) {
+        for _ in 0u32..8 {
+            group.spawn(fn |&slots| () {
+                for index in 0u32..20000 {
+                    if slots.at(index) is Ok(slot) { _ = slot.hits.fetch_add(1, .Relaxed) }
+                }
+            })
+        }
+    })
+    for index in 0u32..20000 { testing.expect_eq(8u64, slots.at(index)?.hits.load(.Relaxed))? }
+}
+
+test "slots that own something are handed out at the end, the untouched ones as zero" {
+    let outer = Slots(Slots(Counter)).init()
+    let touched = if outer.at(3) is Ok(inner) { inner.at(1000) is Ok(_) } else { false }
+    var mapped: usize = 0
+    var seen: u32 = 0
+    outer.deinit_each(10, fn |&mut mapped, &mut seen| (inner) {
+        seen += 1
+        mapped += inner.bytes()
+        inner.deinit()
+    })
+    expect touched
+    testing.expect_eq(10u32, seen)?
+    expect mapped >= 1000 * Counter.size
+}

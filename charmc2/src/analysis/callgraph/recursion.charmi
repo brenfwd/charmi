@@ -1,0 +1,346 @@
+// analysis.callgraph.recursion: P0201, recursion in safe code (5.5).
+//
+// Exports, each imported by name (`import analysis.callgraph.recursion.check_recursion`):
+// `check_recursion`, `describe_call`.
+//
+// The rule (5.5, first bullet; 7.1): safe code may not recurse; a cycle of the reached call
+// graph is rejected unless it passes through an `unsafe fn`, an `@recursive` function or a call
+// written in an `unsafe` block.  So inside each cyclic component the graph drops those functions
+// and calls, and every cycle that is left is a P0201.  Calls through function values and views
+// are edges to everything they may call (5.5, third bullet).
+//
+// What is reported, as the installed compiler does (observed):
+//
+//   - one diagnostic per strongly connected part of what is left, not one per cycle;
+//   - its cycle starts at the part's first function in `Order` (source order) and is the
+//     shortest way from it back to it, ties going to the earlier call;
+//   - the header names the cycle (`` `even` -> `odd` -> `even` ``, or `` `fact` calls itself ``);
+//     the primary label is the call that closes it (``calls `even` again``); the other calls of
+//     the cycle are labels, and every call is a note with its place; a call through a value or
+//     a view also says what it may be and why (the address taken, the function table).
+
+import analysis.callgraph.graph.Graph
+import analysis.callgraph.names.Line
+import analysis.callgraph.names.Names
+import analysis.callgraph.nodes.FnId
+import analysis.callgraph.nodes.Nodes
+import analysis.callgraph.reach.Edge
+import analysis.callgraph.reach.Reach
+import analysis.callgraph.scc.CompId
+import analysis.callgraph.scc.Components
+import analysis.callgraph.scc.Dense
+import analysis.callgraph.scc.calls_itself
+import analysis.callgraph.scc.strongly_connected
+import base.ctx.Ctx
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+
+const HELP: []u8 =
+    "safe code may not recurse (spec 5.5): mark a function of the cycle `@recursive(max_depth = N)` (fixed stack; must return `!T`, a call deeper than N returns `error.StackExhausted`), make one an `unsafe fn` or write the call in an `unsafe` block (the depth is then yours to bound), or use a loop"
+
+/// Reports every recursion of safe code among the functions the roots reach, components in
+/// level order.
+pub fn check_recursion(ctx: &Ctx, graph: &mut Graph, names: dyn &Names, out: &mut Buf) Stop!void {
+    graph.refresh(ctx)?
+    let comps = graph.comps()
+    for level in 0..comps.level_count() {
+        for comp in comps.at_level(level) {
+            ctx.check()?
+            if comps.is_cyclic(comp) { check_component(ctx, graph, comp, names, out)? }
+        }
+    }
+    Ok()
+}
+
+// The calls among the members of one component that recursion is not allowed through, by local
+// index (the member's position in `Order`).
+const Part = linear struct {
+    members: []FnId,
+    first: List(u32),
+    targets: List(u32),
+    // Parallel to `targets`: each call, and the local index of its caller.
+    edges: List(Edge),
+    sources: List(u32),
+
+    fn deinit(self: Part) void {
+        let Part { members: _, first, targets, edges, sources } = self
+        first.deinit()
+        targets.deinit()
+        edges.deinit()
+        sources.deinit()
+    }
+
+    fn dense(self: &Part) Dense {
+        Dense { first: self.first.as_slice(), targets: self.targets.as_slice() }
+    }
+}
+
+fn check_component(
+    ctx: &Ctx,
+    graph: &Graph,
+    comp: CompId,
+    names: dyn &Names,
+    out: &mut Buf,
+) Stop!void {
+    let nodes = graph.nodes()
+    defer var part = restricted(ctx, nodes, graph.reach(), graph.comps(), comp)?
+    let dense = part.dense()
+    defer var component = List(u32).init(ctx.alloc())
+    let count = strongly_connected(ctx, &dense, &mut component)?
+    defer var reported = List(bool).init(ctx.alloc())
+    defer var sizes = List(u32).init(ctx.alloc())
+    for _ in 0..count {
+        reported.push(false)?
+        sizes.push(0)?
+    }
+    for sub in component.as_slice() { if sizes.get_mut(sub as usize) is Some(size) { *size += 1 } }
+    for start in 0..dense.node_count() {
+        let sub = *(component.get(start as usize) ?? continue)
+        let seen = reported.get_mut(sub as usize) ?? continue
+        if *seen { continue }
+        *seen = true
+        let size = *(sizes.get(sub as usize) ?? &0)
+        if size < 2 and not calls_itself(&dense, start) { continue }
+        defer var cycle = shortest_cycle(ctx, &part, component.as_slice(), start)?
+        report(ctx, nodes, cycle.as_slice(), names, out)?
+    }
+    Ok()
+}
+
+// The component without its `unsafe fn` and `@recursive` members and without calls written in
+// `unsafe` blocks.
+fn restricted(ctx: &Ctx, nodes: &Nodes, reach: &Reach, comps: &Components, comp: CompId) Stop!Part {
+    let alloc = ctx.alloc()
+    var part = Part {
+        members: comps.members(comp),
+        first: List(u32).init(alloc),
+        targets: List(u32).init(alloc),
+        edges: List(Edge).init(alloc),
+        sources: List(u32).init(alloc),
+    }
+    errdefer part.deinit()
+    for (local, member) in part.members.enumerate() {
+        part.first.push(part.targets.len().truncate(u32))?
+        if allows_recursion(nodes, member) { continue }
+        for edge in reach.edges(member) {
+            if nodes.site(edge.site).in_unsafe or allows_recursion(nodes, edge.to) { continue }
+            if comps.component_of(edge.to) != Some(comp) { continue }
+            part.targets.push(comps.position_of(edge.to))?
+            part.edges.push(edge)?
+            part.sources.push(local.truncate(u32))?
+        }
+    }
+    part.first.push(part.targets.len().truncate(u32))?
+    Ok(part)
+}
+
+fn allows_recursion(nodes: &Nodes, id: FnId) bool {
+    let node = nodes.node(id)
+    node.unsafe_fn or not (node.recursion is .None)
+}
+
+// The edges of the shortest way from `start` back to it inside its part, in order; ties go to
+// the earlier call.
+fn shortest_cycle(ctx: &Ctx, part: &Part, component: []u32, start: u32) Stop!List(Edge) {
+    let alloc = ctx.alloc()
+    let dense = part.dense()
+    let sub = *(component.get(start as usize) ?? &0)
+    // Per local index: the position in `targets` of the edge it was first reached by.
+    defer var parent = List(?u32).init(alloc)
+    for _ in 0..dense.node_count() { parent.push(None)? }
+    defer var queue = List(u32).init(alloc)
+    queue.push(start)?
+    var head: usize = 0
+    var closing: ?u32 = None
+    while closing is None and queue.get(head) is Some(from) {
+        let from = *from
+        head += 1
+        let base = *(part.first.get(from as usize) ?? &0)
+        for (offset, to) in dense.succs(from).enumerate() {
+            let at = base + offset.truncate(u32)
+            if to == start {
+                closing = Some(at)
+                break
+            }
+            if *(component.get(to as usize) ?? &0) != sub or to == start { continue }
+            let slot = parent.get_mut(to as usize) ?? continue
+            if *slot is Some(_) { continue }
+            *slot = Some(at)
+            queue.push(to)?
+        }
+    }
+    path_to(
+        ctx,
+        part,
+        parent.as_slice(),
+        closing ?? return Err(ctx.bug("callgraph: a cycle without a way back")),
+    )
+}
+
+// The edges from the start to the edge at `closing`, following `parent` back.
+fn path_to(ctx: &Ctx, part: &Part, parent: []?u32, closing: u32) Stop!List(Edge) {
+    var path = List(Edge).init(ctx.alloc())
+    errdefer path.deinit()
+    var at: ?u32 = Some(closing)
+    while at is Some(position) {
+        let edge = *(part.edges.get(position as usize)
+            ?? return Err(ctx.bug("callgraph: an edge out of range")))
+        path.push(edge)?
+        let from = *(part.sources.get(position as usize) ?? break)
+        at = *(parent.get(from as usize) ?? &None)
+    }
+    path.reverse()
+    Ok(path)
+}
+
+fn report(ctx: &Ctx, nodes: &Nodes, cycle: []Edge, names: dyn &Names, out: &mut Buf) Stop!void {
+    let last = *(cycle.get(cycle.len - 1) ?? return Ok())
+    let start = last.to
+    defer var chain = Line.init(ctx, names)
+    chain.function(nodes.node(start).name)?
+    for edge in cycle {
+        chain.word(" -> ")?
+        chain.function(nodes.node(edge.to).name)?
+    }
+    defer var header = Line.init(ctx, names)
+    header.word("recursion in safe code: ")?
+    if cycle.len == 1 {
+        header.function(nodes.node(start).name)?
+        header.word(" calls itself")?
+    } else {
+        header.word(chain.as_slice())?
+    }
+    defer var label = Line.init(ctx, names)
+    describe_call(nodes, &last, true, start, &mut label)?
+    let at = Pos.Abs(nodes.site(last.site).at)
+    var builder = Builder.init(
+        ctx.alloc(),
+        Code.RecursionInSafeCode,
+        at,
+        label.as_slice(),
+        header.as_slice(),
+    )
+    let filled = add_cycle(ctx, nodes, cycle, chain.as_slice(), names, &mut builder)
+    builder.help(HELP)
+    let diagnostic = builder.finish()
+    filled?
+    out.report(diagnostic)
+    Ok()
+}
+
+// The labels of the cycle's other calls, and its notes.
+fn add_cycle(
+    ctx: &Ctx,
+    nodes: &Nodes,
+    cycle: []Edge,
+    chain: []u8,
+    names: dyn &Names,
+    builder: &mut Builder,
+) Stop!void {
+    let start = (*(cycle.get(cycle.len - 1) ?? return Ok())).to
+    defer var line = Line.init(ctx, names)
+    var caller = start
+    for (index, edge) in cycle.enumerate() {
+        if index + 1 < cycle.len {
+            line.clear()
+            describe_call(nodes, &edge, false, caller, &mut line)?
+            builder.label(Pos.Abs(nodes.site(edge.site).at), line.as_slice())
+        }
+        caller = edge.to
+    }
+    line.clear()
+    line.word("the cycle: ")?
+    line.word(chain)?
+    builder.note(line.as_slice())
+    caller = start
+    for edge in cycle {
+        line.clear()
+        note_call(nodes, &edge, caller, &mut line)?
+        builder.note(line.as_slice())
+        caller = edge.to
+    }
+    Ok()
+}
+
+/// The label of a call on a path: `` calls `f` again `` when it closes a cycle, `` `g` calls `f` ``
+/// otherwise; a call through a value or a view says what it may be.
+pub fn describe_call(
+    nodes: &Nodes,
+    edge: &Edge,
+    closes: bool,
+    caller: FnId,
+    line: &mut Line,
+) Stop!void {
+    let site = nodes.site(edge.site)
+    let callee = nodes.node(edge.to).name
+    match site.target {
+        .Direct(_) => {
+            if closes {
+                line.word("calls ")?
+                line.function(callee)?
+                return line.word(" again")
+            }
+            line.function(nodes.node(caller).name)?
+            line.word(" calls ")?
+            line.function(callee)
+        },
+        .Value(ty) => {
+            line.word("calls a ")?
+            line.ty(ty)?
+            line.word(" value, which may be ")?
+            line.function(callee)
+        },
+        .View(iface, slot) => {
+            line.word("calls ")?
+            line.member(iface, slot)?
+            line.word(" through a view, which may be ")?
+            line.function(callee)
+        },
+    }
+}
+
+// The note of one call of a cycle: who calls what, where, and why a value or a view may be it.
+fn note_call(nodes: &Nodes, edge: &Edge, caller: FnId, line: &mut Line) Stop!void {
+    let site = nodes.site(edge.site)
+    let callee = nodes.node(edge.to).name
+    line.function(nodes.node(caller).name)?
+    match site.target {
+        .Direct(_) => {
+            line.word(" calls ")?
+            line.function(callee)?
+            line.word(" at ")?
+            line.place(site.at)
+        },
+        .Value(ty) => {
+            line.word(" calls a ")?
+            line.ty(ty)?
+            line.word(" value at ")?
+            line.place(site.at)?
+            line.word(", which may be ")?
+            line.function(callee)?
+            if edge.via is .Taken(taken) {
+                line.word(" (its address is taken at ")?
+                line.place(nodes.taken_at(taken).at)?
+                line.word(")")?
+            }
+            Ok()
+        },
+        .View(iface, slot) => {
+            line.word(" calls ")?
+            line.member(iface, slot)?
+            line.word(" through a view at ")?
+            line.place(site.at)?
+            line.word(", which may be ")?
+            line.function(callee)?
+            if edge.via is .Table(made) {
+                line.word(" (in the function table of ")?
+                line.ty(nodes.made_at(made).concrete)?
+                line.word(")")?
+            }
+            Ok()
+        },
+    }
+}

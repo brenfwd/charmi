@@ -1,0 +1,269 @@
+// analysis.linearity.defers: the warnings about deferred calls, from the decisions of the walk.
+//
+// Exports, each imported by name (`import analysis.linearity.defers.warn`): `warn`.
+//
+// L0203: a hand-written release is dead when a deferred call identical to it is skipped at the
+// next exit because of it, and nothing but other such releases and a plain tail runs between the
+// two (4.6): stores of values (`Ok(x)`, `x`), storage markers and other deferred groups, along a
+// path of `Goto`s.  L0204: a `defer` all of whose occurrences are skipped, unless every value it
+// names was handed to a release that L0203 reports.
+
+import analysis.linearity.env.LinearEnv
+import analysis.linearity.naming.Subject
+import analysis.linearity.report.Reporter
+import analysis.linearity.walk.Group
+import analysis.linearity.walk.Moved
+import analysis.linearity.walk.Walk
+import base.stop.Stop
+import cir.ids.BlockId
+import cir.ids.DeferId
+import cir.ids.InstId
+import cir.inst.Call
+import cir.inst.Callee
+import cir.inst.Inst
+import cir.inst.Operand
+import cir.inst.Terminator
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+
+/// Reports L0203 and L0204 for the groups of the walk.
+pub fn warn(comptime E: LinearEnv, reporter: &mut Reporter, walk: &Walk, env: &E) Stop!void {
+    defer var dead = List(InstId).init(reporter.alloc())
+    for group in walk.groups.as_slice() {
+        if group.verdict != .Skip { continue }
+        let release = dead_release(walk, &group)? ?? continue
+        if dead.contains(&release) { continue }
+        dead.push(release)?
+        report_dead(E, reporter, walk, env, &group, release)?
+    }
+    defer var seen = List(DeferId).init(reporter.alloc())
+    for group in walk.groups.as_slice() {
+        let id = defer_id(walk, &group) ?? continue
+        if seen.contains(&id) { continue }
+        seen.push(id)?
+        never_runs(reporter, walk, id, dead.as_slice())?
+    }
+    Ok()
+}
+
+fn defer_id(walk: &Walk, group: &Group) ?DeferId {
+    let Inst.Deferred(v) = walk.function.inst(group.marker) else { return None }
+    Some(v.defer_id)
+}
+
+// The hand-written call that consumed every value `group` names, when it is a copy of the
+// group's call followed by nothing but a plain tail up to the group.
+fn dead_release(walk: &Walk, group: &Group) Stop!?InstId {
+    var site: ?InstId = None
+    for path in walk.named_of(group) {
+        let slots = walk.tracked.linear_of(walk.flow.paths(), path)
+        let moved = walk.find_move(slots.first, group.block, group.index)? ?? return Ok(None)
+        if site is Some(other) and other != moved.at { return Ok(None) }
+        site = Some(moved.at)
+    }
+    let release = site ?? return Ok(None)
+    if walk.in_group(release) is Some(_) { return Ok(None) }
+    if not same_call(walk, release, group.call) { return Ok(None) }
+    Ok(if plain_until(walk, release, group.marker) { Some(release) } else { None })
+}
+
+// True when `a` and `b` are calls of one function with the same operands.
+fn same_call(walk: &Walk, a: InstId, b: InstId) bool {
+    let Inst.Call(x) = walk.function.inst(a) else { return false }
+    let Inst.Call(y) = walk.function.inst(b) else { return false }
+    let Callee.Direct(f) = x.callee else { return false }
+    let Callee.Direct(g) = y.callee else { return false }
+    if f != g or x.args.len != y.args.len { return false }
+    for (at, arg) in x.args.enumerate() {
+        let other = y.args.get(at) ?? return false
+        if not same_operand(&arg, other) { return false }
+    }
+    true
+}
+
+fn same_operand(a: &Operand, b: &Operand) bool {
+    match (*a, *b) {
+        (.Copy(x), .Copy(y)) => x == y,
+        (.Move(x), .Move(y)) => x == y,
+        (.Const(x), .Const(y)) => x == y,
+        _ => false,
+    }
+}
+
+// True when the instructions from after `from` to `to`, along `Goto`s, are a plain tail.
+fn plain_until(walk: &Walk, from: InstId, to: InstId) bool {
+    var block = block_of(walk, from) ?? return false
+    var next = from.raw() + 1
+    var budget = walk.function.insts().len + walk.function.blocks().len
+    while budget > 0 {
+        budget -= 1
+        let insts = walk.function.block_insts(block)
+        let end = insts.first.raw() + insts.len
+        while next < end {
+            let id = InstId.try_from(next) ?? return false
+            next += 1
+            if id == to { return true }
+            if walk.in_group(id) is Some(_) { continue }
+            if not plain(walk, id) { return false }
+        }
+        let Terminator.Goto(target) = walk.function.terminator(block) else { return false }
+        block = target
+        next = walk.function.block_insts(block).first.raw()
+    }
+    false
+}
+
+// True when instruction `id` may sit between a dead release and its exit.
+fn plain(walk: &Walk, id: InstId) bool {
+    match walk.function.inst(id) {
+        .Assign(_) |
+            .Aggregate(_) |
+            .Cast(_) |
+            .StorageLive(_) |
+            .StorageDead(_) |
+            .Deferred(_) => true,
+        .Call(_) => is_release(walk, id),
+        .Ref(_) |
+            .RawAddr(_) |
+            .Slice(_) |
+            .Unary(_) |
+            .Binary(_) |
+            .Repeat(_) |
+            .Len(_) |
+            .Discriminant(_) |
+            .MakeView(_) |
+            .ViewUpcast(_) |
+            .ViewConst(_) |
+            .Intrinsic(_) => false,
+    }
+}
+
+// True when call `id` is a copy of the call of some deferred group.
+fn is_release(walk: &Walk, id: InstId) bool {
+    for group in walk.groups.as_slice() { if same_call(walk, id, group.call) { return true } }
+    false
+}
+
+fn block_of(walk: &Walk, id: InstId) ?BlockId {
+    for block in walk.function.blocks().iter() {
+        let insts = walk.function.block_insts(block)
+        if insts.len > 0 and insts.contains(id) { return Some(block) }
+    }
+    None
+}
+
+// L0203 at the dead release `release` of `group`.
+fn report_dead(
+    comptime E: LinearEnv,
+    reporter: &mut Reporter,
+    walk: &Walk,
+    env: &E,
+    group: &Group,
+    release: InstId,
+) Stop!void {
+    let named = *(walk.named_of(group).get(0) ?? return Ok())
+    let value = reporter.namer_ref().value(&Subject.from(walk.flow.paths(), named))?
+    let Inst.Call(v) = walk.function.inst(release) else { return Ok() }
+    let Callee.Direct(callee) = v.callee else { return Ok() }
+    let call = reporter.namer_ref().call(E, env, callee, v.args)? ?? "this call"
+    var b = reporter.start(
+        .RedundantRelease,
+        reporter.pos(walk.function.inst_span(release)),
+        "a hand-written copy of the deferred call",
+        message_of(
+            reporter.alloc(),
+            fmt(
+                "`{}` is dead: the `defer` releases `{}` at this exit anyway",
+                call,
+                value,
+            ).to_string(reporter.alloc()),
+        ),
+    )
+    b.label(reporter.pos(walk.function.inst_span(group.call)), "this `defer` already releases it")
+    b.help(
+        message_of(
+            reporter.alloc(),
+            fmt(
+                "the `defer` already releases `{}` at every exit: delete this call",
+                value,
+            ).to_string(reporter.alloc()),
+        ),
+    )
+    reporter.emit(b)
+    Ok()
+}
+
+// The first occurrence of the `defer` `id` when every occurrence is skipped, with the hand-offs of
+// the values it names in `sites`; `None` when some occurrence runs.
+fn handoffs(walk: &Walk, id: DeferId, sites: &mut List(Moved)) Stop!?Group {
+    var first: ?Group = None
+    for group in walk.groups.as_slice() {
+        if defer_id(walk, &group) != Some(id) { continue }
+        if group.verdict != .Skip or group.named.is_empty() { return Ok(None) }
+        if first is None { first = Some(group) }
+        for path in walk.named_of(&group) {
+            let slots = walk.tracked.linear_of(walk.flow.paths(), path)
+            let moved = walk.find_move(slots.first, group.block, group.index)? ?? continue
+            var known = false
+            for site in sites.as_slice() { if site.at == moved.at { known = true } }
+            if not known { sites.push(moved)? }
+        }
+    }
+    Ok(first)
+}
+
+// L0204 for the `defer` `id` when every occurrence of it is skipped and some value it names is
+// handed to something other than a dead release.
+fn never_runs(reporter: &mut Reporter, walk: &Walk, id: DeferId, dead: []InstId) Stop!void {
+    defer var sites = List(Moved).init(reporter.alloc())
+    let group = handoffs(walk, id, &mut sites)? ?? return Ok()
+    var handed = false
+    for site in sites.as_slice() { if not holds(dead, site.at) { handed = true } }
+    if not handed { return Ok() }
+    let named = *(walk.named_of(&group).get(0) ?? return Ok())
+    let value = reporter.namer_ref().value(&Subject.from(walk.flow.paths(), named))?
+    var earliest: ?Pos = None
+    for site in sites.as_slice() {
+        let at = reporter.moved_pos(&site)
+        if earliest is None or starts_before(&at, &(earliest ?? at)) { earliest = Some(at) }
+    }
+    var b = reporter.start(
+        .DeferNeverRuns,
+        reporter.pos(walk.function.inst_span(group.call)),
+        "skipped at every exit",
+        message_of(
+            reporter.alloc(),
+            fmt("this `defer` never runs: `{}` is consumed before every exit", value).to_string(
+                reporter.alloc(),
+            ),
+        ),
+    )
+    for site in sites.as_slice() { b.label(reporter.moved_pos(&site), "consumed here") }
+    if earliest is Some(at) {
+        let line = b.line(reporter.line_at(&at))
+        b.help(
+            message_of(
+                reporter.alloc(),
+                fmt(
+                    "`{}` is consumed on line {} before every exit, so the `defer` has nothing left to release: delete the `defer`",
+                    value,
+                    line,
+                ).to_string(reporter.alloc()),
+            ),
+        )
+    }
+    reporter.emit(b)
+    Ok()
+}
+
+fn holds(ids: []InstId, wanted: InstId) bool {
+    for id in ids { if id == wanted { return true } }
+    false
+}
+
+fn starts_before(a: &Pos, b: &Pos) bool {
+    match (*a, *b) {
+        (.Rel(x), .Rel(y)) => x.lo < y.lo,
+        _ => false,
+    }
+}

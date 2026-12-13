@@ -14,14 +14,21 @@
 //     u8 VERSION, u16 code, u8 severity, optional rule, text message,
 //     the primary label (a byte 0 for none, or 1 then u32 lo, u32 hi, text),
 //     u32 count and the labels, u32 count and the notes (texts), optional help,
-//     u32 count and the fixes: text title, u8 safety, u32 count and the edits (u32 lo, u32 hi, text)
+//     u32 count and the fixes: text title, u8 safety,
+//     u32 count and the edits (u32 lo, u32 hi, text),
+//     u32 count and the line references: a byte 0 then u32 offset (the own declaration), or a
+//     byte 1, the 16 bytes of the declaration's key and u32 offset
+//
+// A line reference into a file (`LineAt.Abs`) is absolute and has no byte form either.
 
+import base.hash.Fingerprint
 import base.stop.Stop
 import diag.codes.Code
 import diag.diagnostic.Diagnostic
 import diag.diagnostic.Edit
 import diag.diagnostic.Fix
 import diag.diagnostic.Label
+import diag.diagnostic.LineAt
 import diag.diagnostic.Offsets
 import diag.diagnostic.Pos
 import diag.diagnostic.Safety
@@ -29,7 +36,7 @@ import diag.keep.keep_text
 import diag.severity.Severity
 
 /// The first byte of every encoding; `decode` refuses any other.
-pub const VERSION: u8 = 2
+pub const VERSION: u8 = 3
 
 /// Whether a position of `d` is absolute: such a diagnostic has no byte form.
 pub fn is_absolute(d: &Diagnostic) bool {
@@ -38,6 +45,7 @@ pub fn is_absolute(d: &Diagnostic) bool {
     for fix in d.fixes {
         for edit in fix.edits { if edit.at is .Abs(_) { return true } }
     }
+    for line in d.lines { if line is .Abs(_, _) { return true } }
     false
 }
 
@@ -58,6 +66,8 @@ pub fn encode(d: &Diagnostic, out: &mut List(u8)) Stop!bool {
     put_optional(out, d.help)?
     put_u32(out, d.fixes.len.truncate(u32))?
     for fix in d.fixes { put_fix(out, &fix)? }
+    put_u32(out, d.lines.len.truncate(u32))?
+    for line in d.lines { put_line(out, &line)? }
     Ok(true)
 }
 
@@ -81,7 +91,19 @@ fn read_diagnostic(reader: &mut Reader, alloc: Allocator) Stop!?Diagnostic {
     let Some(notes) = read_notes(reader, alloc)? else { return Ok(None) }
     let Some(help) = read_optional(reader, alloc)? else { return Ok(None) }
     let Some(fixes) = read_fixes(reader, alloc)? else { return Ok(None) }
-    Ok(Some(Diagnostic { code, severity, rule, message, primary, labels, notes, help, fixes }))
+    let Some(lines) = read_lines(reader, alloc)? else { return Ok(None) }
+    Ok(Some(Diagnostic {
+        code,
+        severity,
+        rule,
+        message,
+        primary,
+        labels,
+        notes,
+        help,
+        fixes,
+        lines
+    }))
 }
 
 fn severity_byte(severity: Severity) u8 {
@@ -126,6 +148,22 @@ fn put_optional(out: &mut List(u8), text: ?[]u8) Stop!void {
     }
     out.push(1)?
     put_text(out, present)
+}
+
+// A line reference known to be relative: `encode` looked first.
+fn put_line(out: &mut List(u8), line: &LineAt) Stop!void {
+    match *line {
+        .Own(offset) => {
+            out.push(0)?
+            put_u32(out, offset)
+        },
+        .Decl(key, offset) => {
+            out.push(1)?
+            out.extend_from_slice(&key.to_bytes())?
+            put_u32(out, offset)
+        },
+        .Abs(_, _) => Err(.Bug),
+    }
 }
 
 // A position known to be relative: `encode` looked first.
@@ -329,4 +367,36 @@ fn read_fix(reader: &mut Reader, alloc: Allocator) Stop!?Fix(Pos) {
         }
     }
     Ok(Some(Fix(Pos) { title, safety, edits: edits.leak() }))
+}
+
+// The bytes of a declaration's key (`Fingerprint.to_bytes`).
+const KEY_BYTES: usize = 16
+
+// A line reference is at least a tag and an offset.
+const LINE_LEAST: usize = 5
+
+fn read_lines(reader: &mut Reader, alloc: Allocator) Stop!?[]LineAt {
+    let Some(count) = reader.count(LINE_LEAST) else { return Ok(None) }
+    var lines = List(LineAt).init(alloc)
+    errdefer lines.deinit()
+    for _ in 0..count {
+        let Some(line) = read_line(reader) else {
+            lines.deinit()
+            return Ok(None)
+        }
+        lines.push(line)?
+    }
+    Ok(Some(lines.leak()))
+}
+
+fn read_line(reader: &mut Reader) ?LineAt {
+    match reader.u8()? {
+        0 => Some(LineAt.Own(reader.u32()?)),
+        1 => {
+            var key = [0u8] ** KEY_BYTES
+            for at in 0..KEY_BYTES { key[at] = reader.u8()? }
+            Some(LineAt.Decl(Fingerprint.from_bytes(&key), reader.u32()?))
+        },
+        _ => None,
+    }
 }
