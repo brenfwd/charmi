@@ -493,11 +493,12 @@ equal (`T0402`, "the sizes differ"), except between a pointer and `usize` / `isi
 type of `T`'s size (`@bit_cast(f32, 0x3f800000)`), an untyped float `f32` or `f64` by `T`'s size; a constant cast to
 another size is `T0002`.
 
-**`@comptime_alloc(T, n)` and `@comptime_slice(p, n)`** (6.1).  The block lives on the compile-time heap of the
+**`@comptime_alloc(T, n)`, `@comptime_slice(p, n)` and `@comptime_free(p)`** (6.1).  The block lives on the compile-time heap of the
 evaluation and is not initialized: reading an element before it is written is `C0004` ("reads an uninitialized
 cell"), and so is a `@comptime_slice` (or a pointer step) that leaves the block (`@comptime_slice` of 4 elements of a
 3-element block).  `n` is a `usize`.  A slice that reaches run time is emitted as constant read-only data holding the
-bytes it had when the evaluation that made it ended; writing through it at run time is undefined behaviour.
+bytes it had when the evaluation that made it ended; writing through it at run time is undefined behaviour.  `@comptime_free(p)` releases a block `@comptime_alloc` made; it
+is for compile time only.
 
 **`@stack_hint(N)`** (5.5): `N` is a comptime integer, the bytes of stack the C function may use, and replaces the
 default 64 KiB in `P0202`'s bound for every path through a call of that function.

@@ -73,7 +73,8 @@ A module is imported as `import std.NAME` (`import std.fs.path`).  **The prelude
 the module, an `import` or an `import a.b.*` that brings the same name hides a prelude name, with no warning.  `Some`,
 `None`, `Ok` and `Err` are the variants of the built-in `?T` and `E!T`, in scope everywhere (a module item of that
 name hides one); there is no `Option` or `Result` name (`N0001`, whose help names `?T`).  `Box` is not in the prelude:
-`import std.mem.Box`.
+`import std.mem.Box`.  A program with no imports loads `std.collections`, `std.str`, `std.mem`, `std.io`, `std.meta`
+and `std.testing` for the prelude, and `std.env` only when it names `Env`.
 
 **Formatting.** `print`, `println` and `std.str.fmt` check their format string against the arguments' types at
 compile time (`C0005` with a `fmt:` message).  The grammar and the types each placeholder formats are std.str's (the
