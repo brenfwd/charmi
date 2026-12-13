@@ -1,0 +1,133 @@
+// cir.oblige: which obligations an instruction or terminator carries.
+//
+// Exports (`import cir.oblige`): `required`.
+//
+// The rules are the "Obligations" table of `cir.inst`, from 5.2 and 5.3 of the specification.  The
+// builder calls `required` to give every instruction its obligations and the verifier calls it to
+// see that none is missing, so there is one statement of the rules.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.func.Obligation
+import cir.func.Site
+import cir.ids.PlaceId
+import cir.inst.Binary
+import cir.inst.Cast
+import cir.inst.Inst
+import cir.inst.ObligationKind
+import cir.inst.Operand
+import cir.types.Types
+import cir.typing
+import types.key.IntKind
+import types.key.TypeId
+
+/// Appends the obligations of the instruction or terminator at `at`: first those of the operation,
+/// then those of the projections of each place it mentions, in the order it mentions them.
+pub fn required(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    at: Site,
+    out: &mut List(Obligation),
+) Stop!void {
+    defer var places = List(PlaceId).init(out.alloc)
+    match at {
+        .Inst(id) => {
+            let inst = function.inst(id)
+            for kind in operation(ctx, function, types, &inst)? {
+                if kind is Some(found) {
+                    out.push(Obligation { kind: found, at, place: None, step: 0 })?
+                }
+            }
+            inst.places(&mut places)?
+        },
+        .Term(block) => function.terminator(block).places(&mut places)?,
+    }
+    for place in places.as_slice() { projections(ctx, function, types, at, place, out)? }
+}
+
+// The obligations of the operation itself: at most two.
+fn operation(ctx: &Ctx, function: &Function, types: &Types, inst: &Inst) Stop![2]?ObligationKind {
+    Ok(
+        match *inst {
+            .Unary(v) => {
+                let overflows = v.op == .Neg and int_kind(ctx, function, types, &v.arg)? is Some(_)
+                [if overflows { Some(.Overflow) } else { None }, None]
+            },
+            .Binary(v) => binary(&v, int_kind(ctx, function, types, &v.lhs)?),
+            .Cast(v) => [cast(ctx, function, types, &v)?, None],
+            .Slice(_) => [Some(.SliceBounds), None],
+            .Intrinsic(v) => match v.op {
+                .SliceCopyFrom => [Some(.LenEq), None],
+                .VecLane | .VecWithLane => [Some(.Index), None],
+                // No other built-in operation can fail: each is total or `unsafe`.
+                _ => [None, None],
+            },
+            // The other instructions fail only through the projections of their places.
+            _ => [None, None],
+        },
+    )
+}
+
+// The obligations of a binary operator whose left operand has integer kind `kind` (`None`: it
+// is not an integer).
+fn binary(v: &Binary, kind: ?IntKind) [2]?ObligationKind {
+    match v.op {
+        .Add | .Sub | .Mul => [if kind is Some(_) { Some(.Overflow) } else { None }, None],
+        .Div | .Rem => {
+            let int = kind ?? return [None, None]
+            [Some(.DivisorNonZero), if int.signed() { Some(.DivisionOverflow) } else { None }]
+        },
+        .Shl | .Shr => [Some(.ShiftAmount), None],
+        // Wrapping, masked, bitwise and comparison operators are total.
+        _ => [None, None],
+    }
+}
+
+fn cast(ctx: &Ctx, function: &Function, types: &Types, v: &Cast) Stop!?ObligationKind {
+    match v.kind {
+        .ToRange => Ok(Some(.RangeFit)),
+        .IntWiden => {
+            let from = int_kind(ctx, function, types, &v.arg)? ?? return Ok(None)
+            let made = typing.place_type(ctx, function, types, v.dst)? ?? return Ok(None)
+            let to = types.int_kind(ctx, made)? ?? return Ok(None)
+            Ok(if from.signed() and not to.signed() { Some(.RangeFit) } else { None })
+        },
+        // Every other conversion is total.
+        _ => Ok(None),
+    }
+}
+
+// The integer kind of an operand whose type's base is an integer type.
+fn int_kind(ctx: &Ctx, function: &Function, types: &Types, operand: &Operand) Stop!?IntKind {
+    let ty = typing.operand_type(ctx, function, types, operand)? ?? return Ok(None)
+    types.int_kind(ctx, ty)
+}
+
+// The obligations of the projections of `place`: an index by a local, and a constant index into
+// a slice (one into an array is checked against the length by the verifier).
+fn projections(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    at: Site,
+    place: PlaceId,
+    out: &mut List(Obligation),
+) Stop!void {
+    let view = function.place(place)
+    var ty: ?TypeId = Some(function.local(view.local).ty)
+    for (index, step) in view.path.enumerate() {
+        let before = ty ?? return Ok()
+        let indexes_slice = step is .ConstIndex(_) and types.key(before) is .Slice(_)
+        if step is .Index(_) or indexes_slice {
+            out.push(Obligation {
+                kind: .Index,
+                at,
+                place: Some(place),
+                step: index.truncate(u32)
+            })?
+        }
+        ty = typing.step_type(ctx, types, before, &step)?
+    }
+}

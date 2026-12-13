@@ -1,0 +1,676 @@
+// cir.check: the typing rules of the instructions and terminators.
+//
+// Exports, each imported by name (`import cir.check.Rule`): `Rule`, `inst`, `term`,
+// `call_result`.
+//
+// The rules are the ones the doc comment of `cir.inst` states, one function per instruction kind.
+// `inst` and `term` answer the first rule an instruction or terminator breaks; the rules about a
+// whole block or function (storage, deferred groups, reserved borrows, obligations) are
+// `cir.verify`'s.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.builtin
+import cir.func.Function
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.AggregateKind
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.Call
+import cir.inst.Cast
+import cir.inst.Discriminant
+import cir.inst.Inst
+import cir.inst.Len
+import cir.inst.MakeView
+import cir.inst.Operand
+import cir.inst.RawAddr
+import cir.inst.Ref
+import cir.inst.Repeat
+import cir.inst.Slice
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+import cir.inst.Terminator
+import cir.inst.Unary
+import cir.inst.ViewConst
+import cir.inst.ViewUpcast
+import cir.types.Types
+import cir.typing
+import types.facts.AssocConst
+import types.facts.Method
+import types.key.BOOL
+import types.key.F32
+import types.key.F64
+import types.key.FnKey
+import types.key.IntKind
+import types.key.NEVER
+import types.key.SELF
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.USIZE
+
+/// A rule of CIR that a function can break.
+pub const Rule = enum {
+    /// a projection does not apply to the type before it, or a constant index is past an array's end
+    PlaceType,
+    /// `copy` of a type that is not copyable, or `move` of one that is
+    OperandTag,
+    /// an operand's or the destination's type is not the one the instruction requires
+    Type,
+    /// the wrong number of operands
+    Arity,
+    /// a write or an exclusive borrow through a shared reference, pointer or slice
+    NotWritable,
+    /// a local used where it has no storage
+    Storage,
+    /// the obligations carried are not the ones the specification requires
+    Obligations,
+    /// a deferred group of the wrong shape, or something it defines used after it
+    DeferredGroup,
+    /// an instruction after a call that never returns, or a block after one that does not end in
+    /// `Unreachable`
+    NeverReturns,
+    /// a switch with a repeated arm, an arm for no variant, or no default where one is needed
+    Switch,
+    /// a reserved borrow that is not a temporary taken by exactly one call
+    Reserved,
+    /// a callee that is not a function, or one that exists only at compile time in code to emit
+    Callee,
+    /// the parameters and the result local do not have the types of the function's type
+    Signature,
+}
+
+// What an operator sees in a type.
+const Class = enum {
+    Int(IntKind),
+    Float,
+    Bool,
+    Ptr,
+    Fn,
+    // An enum or error set none of whose cases has a payload.
+    Tag,
+    IntVector,
+    FloatVector,
+    Mask,
+    Other,
+}
+
+/// The first typing rule `inst` breaks in `function`, `None` when it breaks none.
+pub fn inst(ctx: &Ctx, function: &Function, types: &Types, inst: &Inst) Stop!?Rule {
+    let rules = Rules { ctx, types }
+    defer var places = List(PlaceId).init(ctx.alloc())
+    inst.places(&mut places)?
+    for place in places.as_slice() {
+        if rules.place_rule(function, place)? is Some(rule) { return Ok(Some(rule)) }
+    }
+    defer var operands = List(Operand).init(ctx.alloc())
+    inst.operands(&mut operands)?
+    for operand in operands.as_slice() {
+        if not rules.tag_fits(function, &operand)? { return Ok(Some(.OperandTag)) }
+    }
+    if inst.dst() is Some(dst) and not rules.writable(function, dst)? {
+        return Ok(Some(.NotWritable))
+    }
+    rules.kind(function, inst)
+}
+
+/// The first typing rule `term` breaks in `function`, `None` when it breaks none.
+pub fn term(ctx: &Ctx, function: &Function, types: &Types, term: &Terminator) Stop!?Rule {
+    let rules = Rules { ctx, types }
+    defer var places = List(PlaceId).init(ctx.alloc())
+    term.places(&mut places)?
+    for place in places.as_slice() {
+        if rules.place_rule(function, place)? is Some(rule) { return Ok(Some(rule)) }
+    }
+    if term.operand() is Some(operand) and not rules.tag_fits(function, &operand)? {
+        return Ok(Some(.OperandTag))
+    }
+    match *term {
+        .Branch(v) => Ok(verdict(rules.of(function, &v.cond)? == Some(BOOL))),
+        .SwitchInt(v) => rules.switch_int(function, &v),
+        .SwitchCase(v) => rules.switch_case(function, &v),
+        .Return => {
+            let result = function.local(function.result()).ty
+            Ok(verdict(result != NEVER))
+        },
+        .Goto(_) | .Unreachable => Ok(None),
+    }
+}
+
+/// The result type of the callee of `v`; `None` when the callee is not a function.
+pub fn call_result(ctx: &Ctx, function: &Function, types: &Types, v: &Call) Stop!?TypeId {
+    let signature = match v.callee {
+        .Direct(target) => types.type_of(target),
+        .Indirect(target) => typing.operand_type(ctx, function, types, &target)? ?? return Ok(None),
+        .Method(method) => method.sig,
+    }
+    if types.key(signature) is .Fn(key) { return Ok(Some(key.result)) }
+    Ok(None)
+}
+
+fn verdict(well_typed: bool) ?Rule { if well_typed { None } else { Some(.Type) } }
+
+// The rules, over one function.
+const Rules = struct {
+    ctx: &Ctx,
+    types: &Types,
+
+    fn of(self: &Rules, function: &Function, operand: &Operand) Stop!?TypeId {
+        typing.operand_type(self.ctx, function, self.types, operand)
+    }
+
+    fn place(self: &Rules, function: &Function, place: PlaceId) Stop!?TypeId {
+        typing.place_type(self.ctx, function, self.types, place)
+    }
+
+    // A place has a type, and every local it indexes by is a `usize`.
+    fn place_rule(self: &Rules, function: &Function, place: PlaceId) Stop!?Rule {
+        if self.place(function, place)? is None { return Ok(Some(.PlaceType)) }
+        for step in function.place(place).path {
+            if step is .Index(local) and not self.is_index(function.local(local).ty)? {
+                return Ok(Some(.Type))
+            }
+        }
+        Ok(None)
+    }
+
+    // True for `usize` and a `Range` of it.
+    fn is_index(self: &Rules, ty: TypeId) Stop!bool { Ok(self.types.base(self.ctx, ty)? == USIZE) }
+
+    // `copy` of a copyable type, `move` of one that is not.
+    fn tag_fits(self: &Rules, function: &Function, operand: &Operand) Stop!bool {
+        match *operand {
+            .Copy(place) => self.types.is_copyable(
+                self.ctx,
+                self.place(function, place)? ?? return Ok(true),
+            ),
+            .Move(place) => Ok(
+                not self.types.is_copyable(
+                    self.ctx,
+                    self.place(function, place)? ?? return Ok(true),
+                )?,
+            ),
+            .Const(_) => Ok(true),
+        }
+    }
+
+    // True when `place` can be written: the last reference, pointer or slice its path goes
+    // through, if any, is a mutable one.
+    fn writable(self: &Rules, function: &Function, place: PlaceId) Stop!bool {
+        let view = function.place(place)
+        var ty = function.local(view.local).ty
+        var through_mutable = true
+        for step in view.path {
+            match self.types.key(ty) {
+                .Ref(reference) => { through_mutable = reference.exclusive },
+                .Ptr(pointer) => { through_mutable = pointer.mutable },
+                .Slice(slice) => { through_mutable = slice.mutable },
+                // A step inside a value keeps what the path went through.
+                _ => {},
+            }
+            ty = typing.step_type(self.ctx, self.types, ty, &step)? ?? return Ok(true)
+        }
+        Ok(through_mutable)
+    }
+
+    fn class(self: &Rules, ty: TypeId) Stop!Class {
+        let base = self.types.base(self.ctx, ty)?
+        Ok(
+            match self.types.key(base) {
+                .Int(kind) => Class.Int(kind),
+                .Float(_) => Class.Float,
+                .Bool => Class.Bool,
+                .Ptr(_) => Class.Ptr,
+                .Fn(_) => Class.Fn,
+                .Vector(vector) => match self.types.key(vector.of) {
+                    .Int(_) => Class.IntVector,
+                    .Float(_) => Class.FloatVector,
+                    .Bool => Class.Mask,
+                    _ => Class.Other,
+                },
+                .Nominal(_) => if self.is_tag(base)? { Class.Tag } else { Class.Other },
+                // Aggregates, references, slices and views are no operands of an operator.
+                _ => Class.Other,
+            },
+        )
+    }
+
+    // True for an enum or error set none of whose cases has a payload.
+    fn is_tag(self: &Rules, ty: TypeId) Stop!bool {
+        let cases = self.types.case_count(self.ctx, ty)? ?? return Ok(false)
+        for case in 0..cases {
+            if self.types.payload_len(self.ctx, ty, case)? != Some(0) { return Ok(false) }
+        }
+        Ok(true)
+    }
+
+    fn kind(self: &Rules, function: &Function, inst: &Inst) Stop!?Rule {
+        match *inst {
+            .Assign(v) => Ok(verdict(self.assign(function, &v)?)),
+            .Ref(v) => self.reference(function, &v),
+            .RawAddr(v) => self.raw_addr(function, &v),
+            .Slice(v) => self.slice(function, &v),
+            .Unary(v) => Ok(verdict(self.unary(function, &v)?)),
+            .Binary(v) => Ok(verdict(self.binary(function, &v)?)),
+            .Cast(v) => Ok(verdict(self.cast(function, &v)?)),
+            .Aggregate(v) => self.aggregate(function, &v),
+            .Repeat(v) => self.repeat(function, &v),
+            .Len(v) => Ok(verdict(self.len(function, &v)?)),
+            .Discriminant(v) => Ok(verdict(self.discriminant(function, &v)?)),
+            .Call(v) => self.call(function, &v),
+            .MakeView(v) => Ok(verdict(self.make_view(function, &v)?)),
+            .ViewUpcast(v) => Ok(verdict(self.upcast(function, &v)?)),
+            .ViewConst(v) => self.view_const(function, &v),
+            .Intrinsic(v) => Ok(verdict(builtin.fits(self.ctx, function, self.types, &v)?)),
+            .StorageLive(_) | .StorageDead(_) | .Deferred(_) => Ok(None),
+        }
+    }
+
+    fn assign(self: &Rules, function: &Function, v: &Assign) Stop!bool {
+        let dst = self.place(function, v.dst)?
+        Ok(dst is Some(_) and dst == self.of(function, &v.src)?)
+    }
+
+    fn reference(self: &Rules, function: &Function, v: &Ref) Stop!?Rule {
+        let exclusive = v.kind != .Shared
+        if exclusive and not self.writable(function, v.of)? { return Ok(Some(.NotWritable)) }
+        let of = self.place(function, v.of)? ?? return Ok(Some(.PlaceType))
+        let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
+        if self.types.key(dst) is .Ref(made) {
+            return Ok(verdict(made.to == of and made.exclusive == exclusive))
+        }
+        Ok(Some(.Type))
+    }
+
+    fn raw_addr(self: &Rules, function: &Function, v: &RawAddr) Stop!?Rule {
+        if v.mutable and not self.writable(function, v.of)? { return Ok(Some(.NotWritable)) }
+        let of = self.place(function, v.of)? ?? return Ok(Some(.PlaceType))
+        let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
+        if self.types.key(dst) is .Ptr(made) {
+            return Ok(verdict(made.to == of and made.mutable == v.mutable))
+        }
+        Ok(Some(.Type))
+    }
+
+    fn slice(self: &Rules, function: &Function, v: &Slice) Stop!?Rule {
+        let exclusive = v.kind == .Exclusive
+        let of = self.place(function, v.of)? ?? return Ok(Some(.PlaceType))
+        let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
+        // The elements of a `[]mut` are written through the slice itself, those of an array
+        // through whatever the place went through.
+        let through = if self.types.key(of) is .Slice(source) {
+            source.mutable
+        } else {
+            self.writable(function, v.of)?
+        }
+        if exclusive and not through { return Ok(Some(.NotWritable)) }
+        for bound in [v.lo, v.hi] {
+            let operand = bound ?? continue
+            let ty = self.of(function, &operand)? ?? return Ok(Some(.PlaceType))
+            if not self.is_index(ty)? { return Ok(Some(.Type)) }
+        }
+        let elem = typing.elem_type(self.types, of) ?? return Ok(Some(.Type))
+        if self.types.key(dst) is .Slice(made) {
+            return Ok(verdict(made.of == elem and made.mutable == exclusive))
+        }
+        Ok(Some(.Type))
+    }
+
+    fn unary(self: &Rules, function: &Function, v: &Unary) Stop!bool {
+        let arg = self.of(function, &v.arg)? ?? return Ok(false)
+        if self.place(function, v.dst)? != Some(arg) { return Ok(false) }
+        let class = self.class(arg)?
+        Ok(
+            match v.op {
+                .Neg => class is .Int(_) or class == Class.Float or class == Class.FloatVector,
+                .Not => class == Class.Bool,
+                .BitNot => class is .Int(_) or class == Class.IntVector or class == Class.Mask,
+            },
+        )
+    }
+
+    fn binary(self: &Rules, function: &Function, v: &Binary) Stop!bool {
+        let lhs = self.of(function, &v.lhs)? ?? return Ok(false)
+        let rhs = self.of(function, &v.rhs)? ?? return Ok(false)
+        let dst = self.place(function, v.dst)? ?? return Ok(false)
+        let class = self.class(lhs)?
+        if v.op == .Shl or v.op == .Shr {
+            return Ok(dst == lhs and operator_fits(v.op, class) and self.class(rhs)? is .Int(_))
+        }
+        if lhs != rhs or not operator_fits(v.op, class) { return Ok(false) }
+        if not v.op.is_comparison() { return Ok(dst == lhs) }
+        if self.types.key(lhs) is .Vector(vector) {
+            if self.types.key(dst) is .Vector(mask) {
+                return Ok(mask.lanes == vector.lanes and mask.of == BOOL)
+            }
+            return Ok(false)
+        }
+        Ok(dst == BOOL)
+    }
+
+    fn cast(self: &Rules, function: &Function, v: &Cast) Stop!bool {
+        let from = self.of(function, &v.arg)? ?? return Ok(false)
+        let to = self.place(function, v.dst)? ?? return Ok(false)
+        match v.kind {
+            .IntWiden => self.int_widens(from, to),
+            .IntTruncate => Ok(
+                self.lane_class(from)? is .Int(_) and self.lane_class(to)? is .Int(_),
+            ),
+            .BoolToInt => Ok(from == BOOL and self.class(to)? is .Int(_)),
+            .EnumToInt => Ok(self.class(from)? == Class.Tag and self.class(to)? is .Int(_)),
+            .IntToFloat => Ok(
+                self.lane_class(from)? is .Int(_) and self.lane_class(to)? == Class.Float,
+            ),
+            .FloatToInt => Ok(
+                self.lane_class(from)? == Class.Float and self.lane_class(to)? is .Int(_),
+            ),
+            .FloatWiden => Ok(self.lane(from) == F32 and self.lane(to) == F64),
+            .FloatNarrow => Ok(self.lane(from) == F64 and self.lane(to) == F32),
+            // The sizes must be equal; that is the layout's to say, not a rule of types.
+            .BitCast => Ok(true),
+            .ToRange => Ok(
+                if self.types.key(to) is .Range(range) { range.of == from } else { false },
+            ),
+            .FromRange => self.from_range(from, to),
+            .Distinct => Ok(
+                from != to and self.types.base(self.ctx, from)? == self.types.base(self.ctx, to)?,
+            ),
+            .RefToRaw |
+                .PtrToPtr |
+                .PtrToInt |
+                .IntToPtr |
+                .MutToShared |
+                .ArrayToSlice |
+                .SliceToPtr => {
+                Ok(self.pointer_cast(v, from, to))
+            },
+            .FnToPtr => Ok(from == to and self.types.key(from) is .Fn(_) and v.arg is .Const(_)),
+        }
+    }
+
+    // The lane type of a vector type, the type itself otherwise.
+    fn lane(self: &Rules, ty: TypeId) TypeId {
+        if self.types.key(ty) is .Vector(vector) { return vector.of }
+        ty
+    }
+
+    fn lane_class(self: &Rules, ty: TypeId) Stop!Class { self.class(self.lane(ty)) }
+
+    // `IntWiden`: every value of `from` is a value of `to`, or `from` is signed and `to` an
+    // unsigned type at least as wide (the range analysis rules out the negative values).
+    fn int_widens(self: &Rules, from: TypeId, to: TypeId) Stop!bool {
+        let Class.Int(source) = self.lane_class(from)? else { return Ok(false) }
+        let Class.Int(target) = self.lane_class(to)? else { return Ok(false) }
+        if source.signed() == target.signed() or source.signed() {
+            return Ok(target.bits() >= source.bits())
+        }
+        Ok(target.bits() > source.bits())
+    }
+
+    fn from_range(self: &Rules, from: TypeId, to: TypeId) Stop!bool {
+        let TypeKey.Range(range) = self.types.key(from) else { return Ok(false) }
+        if self.types.key(to) is .Range(wider) { return Ok(wider.of == range.of) }
+        Ok(to == range.of)
+    }
+
+    // The conversions between references, raw pointers, slices and views.
+    fn pointer_cast(self: &Rules, v: &Cast, from: TypeId, to: TypeId) bool {
+        match v.kind {
+            .RefToRaw => self.ref_to_raw(from, to),
+            .PtrToPtr => self.is_ptr(from) and self.is_ptr(to),
+            .PtrToInt => self.is_ptr(from) and to == USIZE,
+            .IntToPtr => from == USIZE and self.is_ptr(to),
+            .MutToShared => self.mut_to_shared(from, to),
+            .ArrayToSlice => self.array_to_slice(from, to),
+            .SliceToPtr => self.slice_to_ptr(from, to),
+            // The other conversions are not between pointers.
+            _ => false,
+        }
+    }
+
+    fn is_ptr(self: &Rules, ty: TypeId) bool { self.types.key(ty) is .Ptr(_) }
+
+    fn ref_to_raw(self: &Rules, from: TypeId, to: TypeId) bool {
+        if self.types.key(from) is .Ref(source) and self.types.key(to) is .Ptr(made) {
+            return made.to == source.to and (source.exclusive or not made.mutable)
+        }
+        false
+    }
+
+    fn slice_to_ptr(self: &Rules, from: TypeId, to: TypeId) bool {
+        if self.types.key(from) is .Slice(source) and self.types.key(to) is .Ptr(made) {
+            return made.to == source.of and made.mutable == source.mutable
+        }
+        false
+    }
+
+    fn mut_to_shared(self: &Rules, from: TypeId, to: TypeId) bool {
+        if self.types.key(from) is .Ref(source) and self.types.key(to) is .Ref(made) {
+            return source.exclusive and made.to == source.to and not made.exclusive
+        }
+        if self.types.key(from) is .Slice(source) and self.types.key(to) is .Slice(made) {
+            return source.mutable and made.of == source.of and not made.mutable
+        }
+        if self.types.key(from) is .Dyn(source) and self.types.key(to) is .Dyn(made) {
+            return source.mode == .Exclusive and made.iface == source.iface and made.mode == .Shared
+        }
+        false
+    }
+
+    fn array_to_slice(self: &Rules, from: TypeId, to: TypeId) bool {
+        let TypeKey.Ref(source) = self.types.key(from) else { return false }
+        if self.types.key(source.to) is .Array(array) and self.types.key(to) is .Slice(made) {
+            return made.of == array.of and (source.exclusive or not made.mutable)
+        }
+        false
+    }
+
+    fn aggregate(self: &Rules, function: &Function, v: &Aggregate) Stop!?Rule {
+        let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
+        if self.types.key(dst) is .Array(array) and v.kind is .Array {
+            if (v.args.len as u64) != array.len { return Ok(Some(.Arity)) }
+            for arg in v.args {
+                if self.of(function, &arg)? != Some(array.of) { return Ok(Some(.Type)) }
+            }
+            return Ok(None)
+        }
+        let wanted = self.part_count(dst, &v.kind)? ?? return Ok(Some(.Type))
+        if (v.args.len as u64) != (wanted as u64) { return Ok(Some(.Arity)) }
+        for (index, arg) in v.args.enumerate() {
+            let part = self.part_type(dst, &v.kind, index.truncate(u32))?
+            if part is None or self.of(function, &arg)? != part { return Ok(Some(.Type)) }
+        }
+        Ok(None)
+    }
+
+    // How many operands an aggregate of that kind of type `ty` takes; `None` when `ty` is not a
+    // type of that kind.
+    fn part_count(self: &Rules, ty: TypeId, kind: &AggregateKind) Stop!?u32 {
+        let nominal = if self.types.key(ty) is .Nominal(key) { Some(key.kind) } else { None }
+        match *kind {
+            .Struct => if nominal == Some(.Struct) {
+                self.types.field_count(self.ctx, ty)
+            } else {
+                Ok(None)
+            },
+            .Closure => if nominal == Some(.Closure) {
+                self.types.field_count(self.ctx, ty)
+            } else {
+                Ok(None)
+            },
+            .Tuple => if self.types.key(ty) is .Tuple(_) {
+                self.types.field_count(self.ctx, ty)
+            } else {
+                Ok(None)
+            },
+            .Case(variant) => self.types.payload_len(self.ctx, ty, variant),
+            .Union(field) => {
+                if nominal != Some(.Union) { return Ok(None) }
+                Ok(
+                    if self.types.field_type(self.ctx, ty, field)? is Some(_) {
+                        Some(1)
+                    } else {
+                        None
+                    },
+                )
+            },
+            .Array => Ok(None),
+        }
+    }
+
+    // The type of operand `index` of an aggregate of that kind of type `ty`.
+    fn part_type(self: &Rules, ty: TypeId, kind: &AggregateKind, index: u32) Stop!?TypeId {
+        match *kind {
+            .Struct | .Closure | .Tuple => self.types.field_type(self.ctx, ty, index),
+            .Case(variant) => self.types.payload_type(self.ctx, ty, variant, index),
+            .Union(field) => self.types.field_type(self.ctx, ty, field),
+            .Array => Ok(None),
+        }
+    }
+
+    fn repeat(self: &Rules, function: &Function, v: &Repeat) Stop!?Rule {
+        if v.arg is .Move(_) { return Ok(Some(.OperandTag)) }
+        let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
+        if self.types.key(dst) is .Array(array) {
+            return Ok(verdict(self.of(function, &v.arg)? == Some(array.of)))
+        }
+        Ok(Some(.Type))
+    }
+
+    fn len(self: &Rules, function: &Function, v: &Len) Stop!bool {
+        let of = self.place(function, v.of)? ?? return Ok(false)
+        Ok(
+            typing.elem_type(self.types, of) is Some(_) and
+                self.place(function, v.dst)? == Some(USIZE),
+        )
+    }
+
+    fn discriminant(self: &Rules, function: &Function, v: &Discriminant) Stop!bool {
+        let of = self.place(function, v.of)? ?? return Ok(false)
+        let dst = self.place(function, v.dst)? ?? return Ok(false)
+        let cases = self.types.case_count(self.ctx, of)? ?? return Ok(false)
+        let TypeKey.Int(kind) = self.types.key(dst) else { return Ok(false) }
+        // An unsigned type that numbers every case: 2^bits >= cases.
+        Ok(
+            not kind.signed() and
+                (kind.bits() >= 32 or (cases as u64) <= 1u64.shl_wrapping(kind.bits() as u64)),
+        )
+    }
+
+    fn call(self: &Rules, function: &Function, v: &Call) Stop!?Rule {
+        let signature = match v.callee {
+            .Direct(target) => {
+                if not (self.types.pool.value_key(target) is .Fn(_)) { return Ok(Some(.Callee)) }
+                self.types.type_of(target)
+            },
+            .Indirect(target) => self.of(function, &target)? ?? return Ok(Some(.PlaceType)),
+            .Method(method) => method.sig,
+        }
+        let TypeKey.Fn(key) = self.types.key(signature) else { return Ok(Some(.Callee)) }
+        if v.callee is .Method(method) and not self.is_member(&key, method.slot)? {
+            return Ok(Some(.Callee))
+        }
+        if v.args.len != key.params.len { return Ok(Some(.Arity)) }
+        for (index, arg) in v.args.enumerate() {
+            let param = key.params.get(index) ?? return Ok(Some(.Arity))
+            if self.of(function, &arg)? != Some(param.ty) { return Ok(Some(.Type)) }
+        }
+        self.call_result(function, v, &key)
+    }
+
+    // The receiver of a method called through a view is the view, and `slot` numbers a method
+    // of the view's interface.
+    fn is_member(self: &Rules, key: &FnKey, slot: u32) Stop!bool {
+        let receiver = key.params.get(0) ?? return Ok(false)
+        let TypeKey.Dyn(view) = self.types.key(receiver.ty) else { return Ok(false) }
+        defer var methods = List(Method).init(self.ctx.alloc())
+        defer var consts = List(AssocConst).init(self.ctx.alloc())
+        self.types.members(self.ctx, view.iface, &mut methods, &mut consts)?
+        Ok((slot as usize) < methods.len())
+    }
+
+    // The destination has the result's type; it is absent for `never`, and may be absent for a
+    // result that can be discarded.
+    fn call_result(self: &Rules, function: &Function, v: &Call, key: &FnKey) Stop!?Rule {
+        if v.dst is Some(dst) {
+            return Ok(
+                verdict(key.result != NEVER and self.place(function, dst)? == Some(key.result)),
+            )
+        }
+        if key.result == NEVER { return Ok(None) }
+        Ok(verdict(not self.types.is_linear(self.ctx, key.result)?))
+    }
+
+    fn make_view(self: &Rules, function: &Function, v: &MakeView) Stop!bool {
+        let arg = self.of(function, &v.arg)? ?? return Ok(false)
+        let dst = self.place(function, v.dst)? ?? return Ok(false)
+        let TypeKey.Dyn(view) = self.types.key(dst) else { return Ok(false) }
+        if view.mode != v.mode { return Ok(false) }
+        if self.types.key(arg) is .Ref(source) {
+            return Ok(
+                v.mode != .Linear and
+                    source.to == v.concrete and
+                    source.exclusive == (v.mode == .Exclusive),
+            )
+        }
+        // An owning view takes the box of the value: a linear value that is not a reference.
+        Ok(v.mode == .Linear and self.types.is_linear(self.ctx, arg)?)
+    }
+
+    fn upcast(self: &Rules, function: &Function, v: &ViewUpcast) Stop!bool {
+        let arg = self.of(function, &v.arg)? ?? return Ok(false)
+        let dst = self.place(function, v.dst)? ?? return Ok(false)
+        let TypeKey.Dyn(from) = self.types.key(arg) else { return Ok(false) }
+        let TypeKey.Dyn(to) = self.types.key(dst) else { return Ok(false) }
+        Ok(from.mode == to.mode and self.types.embeds(self.ctx, from.iface, to.iface)?)
+    }
+
+    fn view_const(self: &Rules, function: &Function, v: &ViewConst) Stop!?Rule {
+        let view = self.place(function, v.view)? ?? return Ok(Some(.PlaceType))
+        let TypeKey.Dyn(key) = self.types.key(view) else { return Ok(Some(.Type)) }
+        defer var methods = List(Method).init(self.ctx.alloc())
+        defer var consts = List(AssocConst).init(self.ctx.alloc())
+        self.types.members(self.ctx, key.iface, &mut methods, &mut consts)?
+        let constant = consts.get(v.slot as usize) ?? return Ok(Some(.Arity))
+        // A constant of type `Self` has the type behind the view, which the view hides.
+        Ok(verdict(constant.ty == SELF or self.place(function, v.dst)? == Some(constant.ty)))
+    }
+
+    fn switch_int(self: &Rules, function: &Function, v: &SwitchInt) Stop!?Rule {
+        let value = self.of(function, &v.value)? ?? return Ok(Some(.PlaceType))
+        if not (self.class(value)? is .Int(_)) { return Ok(Some(.Type)) }
+        for (index, arm) in v.arms.enumerate() {
+            if self.types.type_of(arm.value) != value { return Ok(Some(.Type)) }
+            for earlier in v.arms.slice(0, index) ?? &[] {
+                if earlier.value == arm.value { return Ok(Some(.Switch)) }
+            }
+        }
+        Ok(None)
+    }
+
+    fn switch_case(self: &Rules, function: &Function, v: &SwitchCase) Stop!?Rule {
+        let of = self.place(function, v.of)? ?? return Ok(Some(.PlaceType))
+        let cases = self.types.case_count(self.ctx, of)? ?? return Ok(Some(.Type))
+        for (index, arm) in v.arms.enumerate() {
+            if arm.variant >= cases { return Ok(Some(.Switch)) }
+            for earlier in v.arms.slice(0, index) ?? &[] {
+                if earlier.variant == arm.variant { return Ok(Some(.Switch)) }
+            }
+        }
+        if v.default is None and (v.arms.len as u64) != (cases as u64) { return Ok(Some(.Switch)) }
+        Ok(None)
+    }
+}
+
+// True when `op` applies to operands of that class.
+fn operator_fits(op: BinaryOp, class: Class) bool {
+    let int = class is .Int(_) or class == Class.IntVector
+    let float = class == Class.Float or class == Class.FloatVector
+    match op {
+        .Add | .Sub | .Mul | .Div | .Lt | .Le | .Gt | .Ge => int or float,
+        .AddWrap | .SubWrap | .MulWrap | .Rem | .Shl | .Shr | .ShlMask | .ShrMask => int,
+        .BitAnd | .BitOr | .BitXor => int or class == Class.Mask or class == Class.Bool,
+        .Eq | .Ne => class != Class.Other,
+    }
+}

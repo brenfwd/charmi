@@ -1,0 +1,366 @@
+// cir.hash: the fingerprints of a function.
+//
+// Exports, each imported by name (`import cir.hash.fingerprint`): `fingerprint`,
+// `debug_fingerprint`, `merge_key`.
+//
+// A fingerprint is made of content alone: types and constants enter by their stable hashes
+// (`types.pool.Pool.stable_hash`), declarations by their path fingerprints, names by their text.
+// No session id enters, so the same function has the same fingerprint in every session and on
+// every worker.  The ids of locals, places and blocks do enter: they count up in the order
+// lowering made them, which is part of the content.
+//
+// - `fingerprint`: the function's name, attributes, locals, places, blocks, instructions and
+//   terminators.  Positions and the names of locals are left out, so an edit that only moves
+//   code or renames a variable keeps it; the cache of generated code is keyed by it.
+// - `debug_fingerprint`: the same and the spans, the origins and the names of locals: what debug
+//   information depends on.
+// - `merge_key`: `fingerprint` without the function's own name, and with every reference to the
+//   function itself replaced by a marker.  Two instances with equal keys have the same code and
+//   are compiled once.
+//
+// The obligations and the register marks are derived from what is hashed and are left out.
+
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.SpanId
+import cir.inst.Callee
+import cir.inst.Inst
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.inst.Terminator
+import cir.types.Types
+import types.key.TypeId
+import types.key.ValueId
+
+// What a fingerprint covers besides the code.
+const Scope = struct {
+    // The function's own name; without it a reference to the function itself is a marker.
+    name: bool,
+    // Spans, origins and the names of locals.
+    positions: bool,
+}
+
+// The tags that separate the kinds of things hashed.
+const TAG_SELF: u8 = 0
+const TAG_COPY: u8 = 1
+const TAG_MOVE: u8 = 2
+const TAG_CONST: u8 = 3
+const TAG_NONE: u8 = 0
+const TAG_SOME: u8 = 1
+
+/// The fingerprint of the function's content, positions and the names of locals left out.
+pub fn fingerprint(ctx: &Ctx, function: &Function, types: &Types) Stop!Fingerprint {
+    content(ctx, function, types, Scope { name: true, positions: false })
+}
+
+/// The fingerprint of the function's content with its positions and the names of its locals.
+pub fn debug_fingerprint(ctx: &Ctx, function: &Function, types: &Types) Stop!Fingerprint {
+    content(ctx, function, types, Scope { name: true, positions: true })
+}
+
+/// Equal for two functions whose code is the same up to their own names.
+pub fn merge_key(ctx: &Ctx, function: &Function, types: &Types) Stop!Fingerprint {
+    content(ctx, function, types, Scope { name: false, positions: false })
+}
+
+fn content(ctx: &Ctx, function: &Function, types: &Types, scope: Scope) Stop!Fingerprint {
+    var writer = Writer { ctx, types, scope, own: function.name, hasher: Hasher.init() }
+    if scope.name { writer.value(function.name) }
+    writer.attrs(function)
+    writer.locals(function)
+    writer.places(function)
+    for block in function.blocks().iter() {
+        ctx.check()?
+        let insts = function.block_insts(block)
+        writer.hasher.update_u32(insts.len)
+        for id in insts.iter() {
+            writer.inst(&function.inst(id))
+            writer.span(function, function.inst_span(id))
+        }
+        writer.term(&function.terminator(block))
+        writer.span(function, function.term_span(block))
+    }
+    let Writer { hasher, .. } = writer
+    Ok(hasher.finish())
+}
+
+// The hasher and what it needs to name things stably.
+const Writer = struct {
+    ctx: &Ctx,
+    types: &Types,
+    scope: Scope,
+    own: ValueId,
+    hasher: Hasher,
+
+    fn ty(self: &mut Writer, ty: TypeId) void {
+        self.hasher.update_fingerprint(self.types.pool.stable_hash(TypeId, ty))
+    }
+
+    // A constant; the function itself is a marker when its name is not part of the fingerprint.
+    fn value(self: &mut Writer, value: ValueId) void {
+        if value == self.own and not self.scope.name {
+            self.hasher.update_u8(TAG_SELF)
+            return
+        }
+        self.hasher.update_u8(TAG_CONST)
+        self.hasher.update_fingerprint(self.types.pool.stable_hash(ValueId, value))
+    }
+
+    fn option(self: &mut Writer, raw: ?u32) void {
+        if raw is Some(number) {
+            self.hasher.update_u8(TAG_SOME)
+            self.hasher.update_u32(number)
+        } else {
+            self.hasher.update_u8(TAG_NONE)
+        }
+    }
+
+    fn attrs(self: &mut Writer, function: &Function) void {
+        let attrs = function.attrs
+        self.hasher.update_bool(attrs.cold)
+        self.hasher.update_bool(attrs.no_trap)
+        self.option(attrs.recursion)
+        self.hasher.update_u64(attrs.features.raw())
+        self.hasher.update_u8(attrs.conv as u8)
+        self.hasher.update_u8(attrs.inlining as u8)
+        if attrs.export_name is Some(name) {
+            self.hasher.update_u8(TAG_SOME)
+            self.hasher.update_sym(self.ctx.symbols, name)
+        } else {
+            self.hasher.update_u8(TAG_NONE)
+        }
+    }
+
+    fn locals(self: &mut Writer, function: &Function) void {
+        self.hasher.update_u32(function.params().len)
+        self.hasher.update_u32(function.locals().len)
+        for id in function.locals().iter() {
+            let local = function.local(id)
+            self.ty(local.ty)
+            self.hasher.update_u8(local.kind as u8)
+            self.hasher.update_bool(local.mutable)
+            if not self.scope.positions { continue }
+            if local.name is Some(name) {
+                self.hasher.update_u8(TAG_SOME)
+                self.hasher.update_sym(self.ctx.symbols, name)
+            } else {
+                self.hasher.update_u8(TAG_NONE)
+            }
+            self.span(function, local.span)
+        }
+        self.hasher.update_u32(function.defer_count())
+    }
+
+    fn places(self: &mut Writer, function: &Function) void {
+        self.hasher.update_u32(function.places().len)
+        for id in function.places().iter() {
+            let place = function.place(id)
+            self.hasher.update_u32(place.local.raw())
+            self.hasher.update_u64(place.path.len as u64)
+            for step in place.path { self.step(&step) }
+        }
+    }
+
+    fn step(self: &mut Writer, step: &Projection) void {
+        match *step {
+            .Field(index) => self.pair(0, index),
+            .Payload(variant, index) => {
+                self.pair(1, variant)
+                self.hasher.update_u32(index)
+            },
+            .ConstIndex(index) => self.pair(2, index),
+            .Index(local) => self.pair(3, local.raw()),
+            .Deref => self.hasher.update_u8(4),
+        }
+    }
+
+    // A tag and one number.
+    fn pair(self: &mut Writer, tag: u8, number: u32) void {
+        self.hasher.update_u8(tag)
+        self.hasher.update_u32(number)
+    }
+
+    fn operand(self: &mut Writer, operand: &Operand) void {
+        match *operand {
+            .Copy(place) => self.pair(TAG_COPY, place.raw()),
+            .Move(place) => self.pair(TAG_MOVE, place.raw()),
+            .Const(value) => self.value(value),
+        }
+    }
+
+    fn operands(self: &mut Writer, operands: []Operand) void {
+        self.hasher.update_u64(operands.len as u64)
+        for operand in operands { self.operand(&operand) }
+    }
+
+    // A span with its chain of origins, when positions are part of the fingerprint.
+    fn span(self: &mut Writer, function: &Function, id: ?SpanId) void {
+        if not self.scope.positions { return }
+        var at = id
+        loop {
+            let span = function.span(at ?? break)
+            self.hasher.update_u8(TAG_SOME)
+            self.hasher.update_u32(span.lo)
+            self.hasher.update_u32(span.hi)
+            let frame = function.origin(span.origin ?? break)
+            self.hasher.update_fingerprint(self.types.decls.fingerprint(frame.macro_decl))
+            at = Some(frame.call_site)
+        }
+        self.hasher.update_u8(TAG_NONE)
+    }
+
+    // fmt-allow: too-long-fn one arm for each kind of instruction, each a few fields
+    fn inst(self: &mut Writer, inst: &Inst) void {
+        match *inst {
+            .Assign(v) => {
+                self.pair(0, v.dst.raw())
+                self.operand(&v.src)
+            },
+            .Ref(v) => {
+                self.pair(1, v.dst.raw())
+                self.pair(v.kind as u8, v.of.raw())
+            },
+            .RawAddr(v) => {
+                self.pair(2, v.dst.raw())
+                self.pair(if v.mutable { 1 } else { 0 }, v.of.raw())
+            },
+            .Slice(v) => {
+                self.pair(3, v.dst.raw())
+                self.pair(v.kind as u8, v.of.raw())
+                for bound in [v.lo, v.hi] {
+                    if bound is Some(operand) {
+                        self.operand(&operand)
+                    } else {
+                        self.hasher.update_u8(TAG_NONE)
+                    }
+                }
+            },
+            .Unary(v) => {
+                self.pair(4, v.dst.raw())
+                self.hasher.update_u8(v.op as u8)
+                self.operand(&v.arg)
+            },
+            .Binary(v) => {
+                self.pair(5, v.dst.raw())
+                self.hasher.update_u8(v.op as u8)
+                self.operand(&v.lhs)
+                self.operand(&v.rhs)
+            },
+            .Cast(v) => {
+                self.pair(6, v.dst.raw())
+                self.hasher.update_u8(v.kind as u8)
+                self.operand(&v.arg)
+            },
+            .Aggregate(v) => {
+                self.pair(7, v.dst.raw())
+                match v.kind {
+                    .Struct => self.hasher.update_u8(0),
+                    .Tuple => self.hasher.update_u8(1),
+                    .Array => self.hasher.update_u8(2),
+                    .Case(variant) => self.pair(3, variant),
+                    .Union(field) => self.pair(4, field),
+                    .Closure => self.hasher.update_u8(5),
+                }
+                self.operands(v.args)
+            },
+            .Repeat(v) => {
+                self.pair(8, v.dst.raw())
+                self.operand(&v.arg)
+            },
+            .Len(v) => {
+                self.pair(9, v.dst.raw())
+                self.hasher.update_u32(v.of.raw())
+            },
+            .Discriminant(v) => {
+                self.pair(10, v.dst.raw())
+                self.hasher.update_u32(v.of.raw())
+            },
+            .Call(v) => {
+                self.hasher.update_u8(11)
+                self.option(if v.dst is Some(dst) { Some(dst.raw()) } else { None })
+                self.callee(&v.callee)
+                self.operands(v.args)
+            },
+            .MakeView(v) => {
+                self.pair(12, v.dst.raw())
+                self.hasher.update_u8(v.mode as u8)
+                self.operand(&v.arg)
+                self.ty(v.concrete)
+            },
+            .ViewUpcast(v) => {
+                self.pair(13, v.dst.raw())
+                self.operand(&v.arg)
+            },
+            .ViewConst(v) => {
+                self.pair(14, v.dst.raw())
+                self.pair(0, v.view.raw())
+                self.hasher.update_u32(v.slot)
+            },
+            .Intrinsic(v) => {
+                self.hasher.update_u8(15)
+                self.option(if v.dst is Some(dst) { Some(dst.raw()) } else { None })
+                self.hasher.update_u8(v.op as u8)
+                self.operands(v.args)
+            },
+            .StorageLive(local) => self.pair(16, local.raw()),
+            .StorageDead(local) => self.pair(17, local.raw()),
+            .Deferred(v) => {
+                self.pair(18, v.defer_id.raw())
+                self.hasher.update_u32(v.len)
+            },
+        }
+    }
+
+    fn callee(self: &mut Writer, callee: &Callee) void {
+        match *callee {
+            .Direct(target) => {
+                self.hasher.update_u8(0)
+                self.value(target)
+            },
+            .Indirect(target) => {
+                self.hasher.update_u8(1)
+                self.operand(&target)
+            },
+            .Method(method) => {
+                self.pair(2, method.slot)
+                self.ty(method.sig)
+            },
+        }
+    }
+
+    fn term(self: &mut Writer, term: &Terminator) void {
+        match *term {
+            .Goto(target) => self.pair(0, target.raw()),
+            .Branch(v) => {
+                self.hasher.update_u8(1)
+                self.operand(&v.cond)
+                self.hasher.update_u32(v.on_true.raw())
+                self.hasher.update_u32(v.on_false.raw())
+            },
+            .SwitchInt(v) => {
+                self.hasher.update_u8(2)
+                self.operand(&v.value)
+                self.hasher.update_u64(v.arms.len as u64)
+                for arm in v.arms {
+                    self.value(arm.value)
+                    self.hasher.update_u32(arm.target.raw())
+                }
+                self.hasher.update_u32(v.default.raw())
+            },
+            .SwitchCase(v) => {
+                self.pair(3, v.of.raw())
+                self.hasher.update_u64(v.arms.len as u64)
+                for arm in v.arms {
+                    self.hasher.update_u32(arm.variant)
+                    self.hasher.update_u32(arm.target.raw())
+                }
+                self.option(if v.default is Some(target) { Some(target.raw()) } else { None })
+            },
+            .Return => self.hasher.update_u8(4),
+            .Unreachable => self.hasher.update_u8(5),
+        }
+    }
+}

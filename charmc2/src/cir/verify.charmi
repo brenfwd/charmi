@@ -1,0 +1,480 @@
+// cir.verify: checks that a function obeys the rules of CIR.
+//
+// Exports, each imported by name (`import cir.verify.verify`): `verify`, `verify_program`,
+// `Violation`, `Where`, `Mode`, `ProgramViolation`.  The rules are `cir.check.Rule`.
+//
+// The builder refuses what it can see without types; the verifier checks the rest, on a finished
+// function:
+//
+// - the parameters and the result local have the types of the function's type;
+// - every instruction and terminator is well typed and its operands are tagged for the class of
+//   their types (`cir.check`);
+// - a call that never returns is the last instruction of its block, which ends in `Unreachable`;
+// - a `Deferred` group lies inside its block, ends in a call without a result and holds no other
+//   group, and a local it writes is mentioned only inside groups;
+// - a reserved borrow is a temporary that exactly one call takes;
+// - a local with `StorageLive` / `StorageDead` is mentioned only where it has storage on every
+//   path;
+// - every instruction carries the obligations the specification requires (`cir.oblige`).
+//
+// It runs after lowering in debug builds and on every fixture.  It reports; it never fails on a
+// function the builder made, whatever text that function came from.
+
+import base.bitset.BitSet
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import cir.check
+import cir.check.Rule
+import cir.func.Function
+import cir.func.Obligation
+import cir.func.Site
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.ObligationId
+import cir.ids.PlaceId
+import cir.inst.Inst
+import cir.inst.Operand
+import cir.oblige
+import cir.parse.parse
+import cir.program.Program
+import cir.types.Types
+import std.testing
+import types.facts.Nominals
+import types.key.NEVER
+import types.key.TypeKey
+import types.kit.Kit
+
+/// Where a rule is broken.
+pub const Where = enum {
+    /// The function as a whole.
+    Function,
+    Local(LocalId),
+    Inst(InstId),
+    /// The terminator of a block.
+    Term(BlockId),
+}
+
+/// One broken rule.
+pub const Violation = struct {
+    pub rule: Rule,
+    pub at: Where,
+}
+
+/// What a program is verified for.
+pub const Mode = enum {
+    /// Any use: analysis, compile-time evaluation.
+    Any,
+    /// Code generation: a call of a declaration that exists only at compile time is a violation.
+    CodeGeneration,
+}
+
+/// A violation in one function of a program.
+pub const ProgramViolation = struct {
+    /// The function's index in the program.
+    pub function: usize,
+    pub violation: Violation,
+}
+
+/// The rules `function` breaks, in the order found: the signature, then per block the
+/// instructions and the terminator, then the rules about the whole function.  Empty for a
+/// well-formed function.
+pub fn verify(ctx: &Ctx, function: &Function, types: &Types) Stop!List(Violation) {
+    var found = List(Violation).init(ctx.alloc())
+    errdefer found.deinit()
+    let verifier = Verifier { ctx, types }
+    verifier.signature(function, &mut found)?
+    for block in function.blocks().iter() {
+        ctx.check()?
+        verifier.block(function, &mut found, block)?
+    }
+    verifier.groups(function, &mut found)?
+    verifier.reserved(function, &mut found)?
+    verifier.storage(function, &mut found)?
+    Ok(found)
+}
+
+/// The rules the functions of `program` break.
+pub fn verify_program(ctx: &Ctx, program: &Program, types: &Types, mode: Mode) Stop!List(
+    ProgramViolation,
+) {
+    var found = List(ProgramViolation).init(ctx.alloc())
+    errdefer found.deinit()
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? continue
+        defer var broken = verify(ctx, function, types)?
+        for violation in broken.as_slice() {
+            found.push(ProgramViolation { function: index, violation })?
+        }
+        if mode == .Any { continue }
+        for id in function.insts().iter() {
+            if function.inst(id) is .Call(call) and
+                call.callee is .Direct(target) and
+                program.is_host(target) {
+                let violation = Violation { rule: .Callee, at: Where.Inst(id) }
+                found.push(ProgramViolation { function: index, violation })?
+            }
+        }
+    }
+    Ok(found)
+}
+
+// The state of verifying one function.
+const Verifier = struct {
+    ctx: &Ctx,
+    types: &Types,
+
+    fn report(self: &Verifier, out: &mut List(Violation), rule: Rule, at: Where) Stop!void {
+        out.push(Violation { rule, at })?
+    }
+
+    // The locals of the signature have the types of the function's type.
+    fn signature(self: &Verifier, function: &Function, out: &mut List(Violation)) Stop!void {
+        let TypeKey.Fn(key) = self.types.key(self.types.type_of(function.name)) else {
+            return self.report(out, .Signature, Where.Function)
+        }
+        if (function.params().len as usize) != key.params.len {
+            return self.report(out, .Signature, Where.Function)
+        }
+        for (index, param) in function.params().iter().enumerate() {
+            let wanted = key.params.get(index)
+                ?? return self.report(out, .Signature, Where.Function)
+            if function.local(param).ty != wanted.ty {
+                self.report(out, .Signature, Where.Local(param))?
+            }
+        }
+        let result = function.result()
+        if function.local(result).ty != key.result {
+            self.report(out, .Signature, Where.Local(result))?
+        }
+    }
+
+    // The instructions and the terminator of one block.
+    fn block(
+        self: &Verifier,
+        function: &Function,
+        out: &mut List(Violation),
+        block: BlockId,
+    ) Stop!void {
+        let insts = function.block_insts(block)
+        for (index, id) in insts.iter().enumerate() {
+            let inst = function.inst(id)
+            if check.inst(self.ctx, function, self.types, &inst)? is Some(rule) {
+                self.report(out, rule, Where.Inst(id))?
+            }
+            self.obligations(
+                function,
+                out,
+                Site.Inst(id),
+                function.inst_obligations(id),
+                Where.Inst(id),
+            )?
+            if not self.never_returns(function, &inst)? { continue }
+            let last = index + 1 == (insts.len as usize)
+            if not last or not (function.terminator(block) is .Unreachable) {
+                self.report(out, .NeverReturns, Where.Inst(id))?
+            }
+        }
+        let term = function.terminator(block)
+        if check.term(self.ctx, function, self.types, &term)? is Some(rule) {
+            self.report(out, rule, Where.Term(block))?
+        }
+        self.obligations(
+            function,
+            out,
+            Site.Term(block),
+            function.term_obligations(block),
+            Where.Term(block),
+        )
+    }
+
+    // True for a call whose callee's result is `never`.
+    fn never_returns(self: &Verifier, function: &Function, inst: &Inst) Stop!bool {
+        let Inst.Call(call) = *inst else { return Ok(false) }
+        Ok(check.call_result(self.ctx, function, self.types, &call)? == Some(NEVER))
+    }
+
+    // The obligations stored for a site are the ones the rules require, in order.
+    fn obligations(
+        self: &Verifier,
+        function: &Function,
+        out: &mut List(Violation),
+        site: Site,
+        carried: Run(ObligationId),
+        at: Where,
+    ) Stop!void {
+        defer var required = List(Obligation).init(self.ctx.alloc())
+        oblige.required(self.ctx, function, self.types, site, &mut required)?
+        var same = (carried.len as usize) == required.len()
+        for (index, id) in carried.iter().enumerate() {
+            let wanted = required.get(index) ?? break
+            let have = function.obligation(id)
+            same = same and
+                have.kind == wanted.kind and
+                have.place == wanted.place and
+                have.step == wanted.step
+        }
+        if not same { self.report(out, .Obligations, at)? }
+    }
+
+    // The shape of the `Deferred` groups, and that what a group writes stays inside groups.
+    fn groups(self: &Verifier, function: &Function, out: &mut List(Violation)) Stop!void {
+        let locals = function.locals().len as usize
+        let insts = function.insts().len as usize
+        defer var written = BitSet.init(self.ctx.alloc(), locals)?
+        defer var grouped = BitSet.init(self.ctx.alloc(), insts)?
+        for block in function.blocks().iter() {
+            self.block_groups(function, out, block, &mut written, &mut grouped)?
+        }
+        if written.is_empty() { return Ok() }
+        defer var mentioned = List(LocalId).init(self.ctx.alloc())
+        for id in function.insts().iter() {
+            if grouped.contains(id.raw() as usize) { continue }
+            mentioned.clear()
+            self.inst_locals(function, id, &mut mentioned)?
+            for local in mentioned.as_slice() {
+                if written.contains(local.raw() as usize) {
+                    self.report(out, .DeferredGroup, Where.Inst(id))?
+                }
+            }
+        }
+        for block in function.blocks().iter() {
+            mentioned.clear()
+            self.term_locals(function, block, &mut mentioned)?
+            for local in mentioned.as_slice() {
+                if written.contains(local.raw() as usize) {
+                    self.report(out, .DeferredGroup, Where.Term(block))?
+                }
+            }
+        }
+    }
+
+    // Checks the groups of one block; records the instructions inside groups and the locals they
+    // write.
+    fn block_groups(
+        self: &Verifier,
+        function: &Function,
+        out: &mut List(Violation),
+        block: BlockId,
+        written: &mut BitSet,
+        grouped: &mut BitSet,
+    ) Stop!void {
+        // The instructions still to come in the group being walked, and its `Deferred`.
+        var left: u32 = 0
+        var opener: ?InstId = None
+        for id in function.block_insts(block).iter() {
+            let inst = function.inst(id)
+            if left == 0 {
+                if inst is .Deferred(group) {
+                    left = group.len
+                    opener = Some(id)
+                    if left == 0 { self.report(out, .DeferredGroup, Where.Inst(id))? }
+                }
+                continue
+            }
+            left -= 1
+            _ = grouped.insert(id.raw() as usize)
+            if inst.dst() is Some(dst) {
+                _ = written.insert(function.place(dst).local.raw() as usize)
+            }
+            let ends_well = if inst is .Call(call) { call.dst is None } else { false }
+            if inst is .Deferred(_) or (left == 0 and not ends_well) {
+                self.report(out, .DeferredGroup, Where.Inst(id))?
+            }
+        }
+        if left > 0 and opener is Some(id) { self.report(out, .DeferredGroup, Where.Inst(id))? }
+    }
+
+    // A reserved borrow is a temporary without projections that one call takes with `move`, and
+    // nothing else mentions.
+    fn reserved(self: &Verifier, function: &Function, out: &mut List(Violation)) Stop!void {
+        let locals = function.locals().len as usize
+        defer var reserved = BitSet.init(self.ctx.alloc(), locals)?
+        for id in function.insts().iter() {
+            let Inst.Ref(borrow) = function.inst(id) else { continue }
+            if borrow.kind != .Reserved { continue }
+            let dst = function.place(borrow.dst)
+            if dst.path.len > 0 or function.local(dst.local).kind != .Temp {
+                self.report(out, .Reserved, Where.Inst(id))?
+            } else {
+                _ = reserved.insert(dst.local.raw() as usize)
+            }
+        }
+        if reserved.is_empty() { return Ok() }
+        defer var mentions = List(u32).init(self.ctx.alloc())
+        defer var taken = List(u32).init(self.ctx.alloc())
+        for _ in 0..locals {
+            mentions.push(0)?
+            taken.push(0)?
+        }
+        defer var mentioned = List(LocalId).init(self.ctx.alloc())
+        for id in function.insts().iter() {
+            mentioned.clear()
+            self.inst_locals(function, id, &mut mentioned)?
+            for local in mentioned.as_slice() { bump(&mut mentions, local) }
+            let Inst.Call(call) = function.inst(id) else { continue }
+            for arg in call.args {
+                let Operand.Move(place) = arg else { continue }
+                if function.place(place).path.len == 0 {
+                    bump(&mut taken, function.place(place).local)
+                }
+            }
+        }
+        for block in function.blocks().iter() {
+            mentioned.clear()
+            self.term_locals(function, block, &mut mentioned)?
+            for local in mentioned.as_slice() { bump(&mut mentions, local) }
+        }
+        for index in reserved.iter() {
+            // The borrow itself and the call's argument.
+            let uses = *(mentions.get(index) ?? continue)
+            let calls = *(taken.get(index) ?? continue)
+            let local = LocalId.try_from(index.truncate(u32)) ?? continue
+            if uses != 2 or calls != 1 { self.report(out, .Reserved, Where.Local(local))? }
+        }
+    }
+
+    // A local with a storage scope is mentioned only where every path to the mention has passed
+    // its `StorageLive` and not its `StorageDead`.
+    fn storage(self: &Verifier, function: &Function, out: &mut List(Violation)) Stop!void {
+        let locals = function.locals().len as usize
+        let alloc = self.ctx.alloc()
+        defer var scoped = BitSet.init(alloc, locals)?
+        for id in function.insts().iter() {
+            if function.inst(id) is .StorageLive(local) {
+                _ = scoped.insert(local.raw() as usize)
+            }
+        }
+        if scoped.is_empty() { return Ok() }
+        // What has storage on entry to each block: everything, until a path says otherwise.
+        var entries = List(BitSet).init(alloc)
+        defer entries.drain_into(fn (set) { set.deinit() })
+        for block in function.blocks().iter() {
+            var entry = BitSet.init(alloc, locals)?
+            entry.fill()
+            if block == BlockId.MIN { _ = entry.subtract(&scoped) }
+            if entries.try_push(entry) is Err((_, back)) {
+                back.deinit()
+                return Err(.OutOfMemory)
+            }
+        }
+        self.flow_storage(function, &mut entries)?
+        defer var mentioned = List(LocalId).init(alloc)
+        for block in function.blocks().iter() {
+            defer var live = (entries.get(block.raw() as usize) ?? continue).clone(alloc)?
+            for id in function.block_insts(block).iter() {
+                mentioned.clear()
+                self.inst_locals(function, id, &mut mentioned)?
+                for local in mentioned.as_slice() {
+                    if not live.contains(local.raw() as usize) {
+                        self.report(out, .Storage, Where.Inst(id))?
+                    }
+                }
+                step_storage(&mut live, &function.inst(id))
+            }
+            mentioned.clear()
+            self.term_locals(function, block, &mut mentioned)?
+            for local in mentioned.as_slice() {
+                if not live.contains(local.raw() as usize) {
+                    self.report(out, .Storage, Where.Term(block))?
+                }
+            }
+        }
+    }
+
+    // Narrows the entry sets until each is the intersection of what its predecessors leave.
+    fn flow_storage(self: &Verifier, function: &Function, entries: &mut List(BitSet)) Stop!void {
+        let alloc = self.ctx.alloc()
+        defer var targets = List(BlockId).init(alloc)
+        var changed = true
+        while changed {
+            changed = false
+            self.ctx.check()?
+            for block in function.blocks().iter() {
+                defer var live = (entries.get(block.raw() as usize) ?? continue).clone(alloc)?
+                for id in function.block_insts(block).iter() {
+                    step_storage(&mut live, &function.inst(id))
+                }
+                targets.clear()
+                function.terminator(block).targets(&mut targets)?
+                for target in targets.as_slice() {
+                    let entry = entries.get_mut(target.raw() as usize) ?? continue
+                    changed = entry.intersect_with(&live) or changed
+                }
+            }
+        }
+    }
+
+    // The locals instruction `id` mentions: the local of each place and the locals its path
+    // indexes by.  The local of a `StorageLive` or `StorageDead` is not a mention.
+    fn inst_locals(
+        self: &Verifier,
+        function: &Function,
+        id: InstId,
+        out: &mut List(LocalId),
+    ) Stop!void {
+        defer var places = List(PlaceId).init(self.ctx.alloc())
+        function.inst(id).places(&mut places)?
+        self.place_locals(function, &places, out)
+    }
+
+    fn term_locals(
+        self: &Verifier,
+        function: &Function,
+        block: BlockId,
+        out: &mut List(LocalId),
+    ) Stop!void {
+        defer var places = List(PlaceId).init(self.ctx.alloc())
+        function.terminator(block).places(&mut places)?
+        if function.terminator(block) is .Return { out.push(function.result())? }
+        self.place_locals(function, &places, out)
+    }
+
+    fn place_locals(
+        self: &Verifier,
+        function: &Function,
+        places: &List(PlaceId),
+        out: &mut List(LocalId),
+    ) Stop!void {
+        for place in places.as_slice() {
+            let view = function.place(place)
+            out.push(view.local)?
+            for step in view.path { if step is .Index(local) { out.push(local)? } }
+        }
+    }
+}
+
+fn bump(counts: &mut List(u32), local: LocalId) void {
+    if counts.get_mut(local.raw() as usize) is Some(count) { *count +%= 1 }
+}
+
+// What an instruction does to the set of locals with storage.
+fn step_storage(live: &mut BitSet, inst: &Inst) void {
+    match *inst {
+        .StorageLive(local) => { _ = live.insert(local.raw() as usize) },
+        .StorageDead(local) => { _ = live.remove(local.raw() as usize) },
+        // No other instruction begins or ends storage.
+        _ => {},
+    }
+}
+
+// How many rules the functions of `program` break, and the first: its function and rule.
+fn broken_rules(ctx: &Ctx, program: &Program, types: &Types) Stop!(usize, ?(usize, Rule)) {
+    defer var found = verify_program(ctx, program, types, .Any)?
+    let first = found.get(0) ?? return Ok((0, None))
+    Ok((found.len(), Some((first.function, first.violation.rule))))
+}
+
+const SAMPLE: []u8 = @embed_file("fixtures/mistyped.cir")
+
+test "a well-formed function has no violation; a mistyped one names the rule" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = parse(&ctx, &kit.pool, &kit.decls, SAMPLE)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    let (count, first) = broken_rules(&ctx, &parsed.program, &types)?
+    testing.expect_eq(1usize, count)?
+    expect first == Some((1usize, Rule.Type))
+}

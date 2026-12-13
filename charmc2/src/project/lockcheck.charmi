@@ -7,35 +7,40 @@
 // missing, short, or has what the graph does not need is `K0202` (`charmi fetch` and `charmi update` choose
 // the lock's content).  A tag that is older than the requirement is named: "records v1.0.0, older than v1.1".
 
+import base.stop.Stop
 import project.graph.NodeSource
 import project.graph.PackageGraph
 import project.lock.Lock
 import project.lock.LockSource
+import project.manifest.Dependency
 import project.problems.Range
 import project.report.Reporter
+import project.version.ReqText
 import std.toml.Text
 
-/// Reports `K0202` for each way `lock` does not cover `graph`; true when it does.
-pub fn check_lock(graph: &PackageGraph, lock: &Lock, rep: &mut Reporter) bool {
+/// Reports `K0202` for each way `lock` does not cover `graph`; true when it does.  A git package that the lock
+/// lacks or records at another tag is reported at the entry that wants it.
+pub fn check_lock(
+    alloc: Allocator,
+    graph: &PackageGraph,
+    lock: &Lock,
+    rep: &mut Reporter,
+) Stop!bool {
     var covered = true
     for (i, node) in graph.list().enumerate() {
         if i == 0 { continue }
         let name = graph.bytes(node.name)
-        let Some(at) = lock.find(name) else {
-            say(rep, fmt("`charmi.lock` has no entry for `{}`", name))
-            covered = false
-            continue
+        let uncovered = match lock.find(name) {
+            None => true,
+            Some(at) => match lock.packages().get(at) {
+                Some(entry) => not same_source(graph, lock, node.source, entry.source) or
+                    tag_differs(graph, lock, node.source, entry.tag),
+                None => false,
+            },
         }
-        let entry = lock.packages().get(at) ?? continue
-        if not same_source(graph, lock, node.source, entry.source) {
-            say(rep, fmt("`charmi.lock` records another source for `{}`", name))
+        if uncovered {
             covered = false
-        } else if tag_differs(graph, lock, node.source, entry.tag) {
-            say(
-                rep,
-                fmt("`charmi.lock` records another tag of `{}` than the manifests ask for", name),
-            )
-            covered = false
+            say_uncovered(alloc, graph, rep, i)?
         }
     }
     for p in lock.packages() {
@@ -44,7 +49,80 @@ pub fn check_lock(graph: &PackageGraph, lock: &Lock, rep: &mut Reporter) bool {
             covered = false
         }
     }
-    covered
+    Ok(covered)
+}
+
+// "`charmi.lock` has no entry for it `v1`: `a` of `URL` needs it", at the entry of the requirer.
+fn say_uncovered(alloc: Allocator, graph: &PackageGraph, rep: &mut Reporter, i: usize) Stop!void {
+    let node = graph.list().get(i) ?? return Ok()
+    let name = graph.bytes(node.name)
+    let parent = parent_of(graph, i) ?? {
+        say(rep, fmt("`charmi.lock` does not cover `{}`", name))
+        return Ok()
+    }
+    let requirer = graph.list().get(parent) ?? return Ok()
+    let m = graph.manifests.get(parent) ?? return Ok()
+    var found: ?Dependency = None
+    for d in m.dependency_list() { if m.bytes(d.name) == name { found = Some(d) } }
+    let dep = found ?? return Ok()
+    rep.switch_file(requirer.file)
+    let shorthand = match dep.source {
+        .Git(gg) => gg.reference == .Free,
+        _ => false,
+    }
+    match (node.source, dep.version) {
+        (.Git(g), Some(req)) => rep.reportf(
+            "K0202",
+            dep.range,
+            fmt(
+                "`charmi.lock` has no entry for it `{}`: `{}` of `{}` needs it",
+                ReqText {
+                    req,
+                    pool: m.pool.as_slice(),
+                    v: shorthand
+                },
+                name,
+                graph.bytes(g.url),
+            ),
+        ),
+        _ => rep.reportf("K0202", dep.range, fmt("`charmi.lock` has no entry for `{}`", name)),
+    }
+    rep.add_label(fmt("not covered"))
+    let chain = chain_to(alloc, graph, parent, name)?
+    defer chain.deinit()
+    rep.add_note(fmt("required by {}", chain.as_slice()))
+    rep.add_help(fmt("run `charmi fetch` to choose the versions again and write `charmi.lock`"))
+}
+
+// The first package with an edge to node `i`.
+fn parent_of(graph: &PackageGraph, i: usize) ?usize {
+    for (j, n) in graph.list().enumerate() {
+        for edge in graph.edges_of(&n) { if edge.to.raw() as usize == i { return Some(j) } }
+    }
+    None
+}
+
+// `p -> x -> NAME`.
+fn chain_to(alloc: Allocator, graph: &PackageGraph, from: usize, name: []u8) Stop!List(u8) {
+    var names = List([]u8).init(alloc)
+    defer names.deinit()
+    var at = from
+    names.push(graph.bytes((graph.list().get(at) ?? return Ok(List(u8).init(alloc))).name))?
+    while parent_of(graph, at) is Some(p) {
+        if p == at or names.len() > graph.list().len { break }
+        names.push(graph.bytes((graph.list().get(p) ?? break).name))?
+        at = p
+    }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var k = names.len()
+    while k > 0 {
+        k -= 1
+        out.extend_from_slice(*(names.get(k) ?? &""))?
+        out.extend_from_slice(" -> ")?
+    }
+    out.extend_from_slice(name)?
+    Ok(out)
 }
 
 fn say(rep: &mut Reporter, comptime M: type, message: M) void {

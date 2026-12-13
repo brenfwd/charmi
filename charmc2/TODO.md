@@ -63,6 +63,13 @@ on both until then)
 - Report `;`, `&&` and `||` with the foreign-syntax code and a help that names the Charmi form, instead of the
   unexpected-token code.
 
+- `docs/tooling.md`'s examples of symbol names take the shape `types.mangle` writes (the package is always
+  written; no braces around a closure's segment).
+- Candidates for better spellings of types and values in messages are listed at the top of
+  `charmc2/src/types/fixtures/display/shapes.txt` (the inferred error set written out in full everywhere, a
+  two-value payload shown as a tuple, byte arrays against byte slices, private fields shown, enum arguments
+  without their type).
+
 ## Acceptance for the package as a whole (milestone 8)
 
 The full CI passes with the new compiler alone; stage 2 equals stage 3 with either back end building the other;

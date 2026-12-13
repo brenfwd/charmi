@@ -1,0 +1,690 @@
+// cir.text: the text form of CIR: its grammar, and `print`.  `cir.parse` reads it back.
+//
+// Exports, each imported by name (`import cir.text.print`): `print`, `print_function`, and for
+// `cir.parse` the word tables `ARCH_WORDS` and `MODE_WORDS`.
+//
+// `print(parse(text))` is `text` for every text `print` wrote, and `parse(print(program))` is a
+// program equal to `program`.  A fixture may leave out what `print` always writes and `parse`
+// can derive or default: the obligation annotations, the spans, blank lines.  A line may end in a
+// `//` comment.  Types, values, function references and the definitions of nominal types are
+// written as `types.text` writes them; its grammar is at the top of that module.
+//
+// Grammar
+// -------
+//
+//     program   = { definition } { item }                  `definition`: an item of `types.text`
+//     item      = "declare" [ "host" ] "fn" fn-ref ":" type
+//               | "vtable" type "for" type "{" [ fn-ref { "," fn-ref } ] [ ";" value { "," value } ] "}"
+//               | function
+//     function  = "fn" fn-ref " " "(" [ param { "," param } ] ")" local ":" type { attr } "{"
+//                 { ( "let" | "var" ) local [ string ] ":" type [ span ] }
+//                 { "origin" "#" N "=" span path }
+//                 { block }
+//                 "}"
+//     param     = [ "var" ] local [ string ] ":" type [ span ]
+//     attr      = "cold" | "no_trap" | "recursive" "(" N ")" | "features" "(" arch ":" features ")"
+//               | "conv" "(" "c" ")" | "export" "(" string ")" | "inline" "(" ( "always" | "never" ) ")"
+//     block     = "bb" N ":" { inst notes } term notes
+//     notes     = [ "[" kind { "," kind } "]" ] [ span ]
+//     span      = "@" N ".." N [ "in" "#" N ]
+//
+//     local     = "%" N
+//     place     = local { "." name | "." N | "#" N "." N | "[" N "]" | "[" local "]" | ".*" }
+//     operand   = "copy" place | "move" place | "const" value | fn-ref
+//     fn-ref    = "@" target                               `target` of `types.text`
+//     operands  = "(" [ operand { "," operand } ] ")"
+//
+//     inst      = place "=" operand                                          Assign
+//               | place "=" "ref" [ "mut" | "reserved" ] place               Ref
+//               | place "=" "addr" [ "mut" ] place                           RawAddr
+//               | place "=" "slice" [ "mut" ] place "," [ operand ] ".." [ operand ]
+//               | place "=" unary operand                                    neg not bit_not
+//               | place "=" binary operand "," operand                       add .. ge
+//               | place "=" cast operand                                     int_widen .. fn_to_ptr
+//               | place "=" ( "struct" | "tuple" | "array" | "closure" ) operands
+//               | place "=" ( "case" | "union" ) N operands
+//               | place "=" "repeat" operand
+//               | place "=" "len" place
+//               | place "=" "discriminant" place
+//               | [ place "=" ] "call" fn-ref " " operands                   Direct
+//               | [ place "=" ] "call" ( "copy" | "move" ) place " " operands   Indirect
+//               | [ place "=" ] "call" "method" N ":" type " " operands      Method
+//               | place "=" "view" ( "shared" | "mut" | "linear" ) type operand
+//               | place "=" "upcast" operand
+//               | place "=" "view_const" place "," N
+//               | [ place "=" ] intrinsic operands                           atomic.load ..
+//               | "live" local | "dead" local
+//               | "deferred" "d" N "," N
+//     term      = "goto" label
+//               | "branch" operand "," label "," label
+//               | "switch_int" operand "{" { value "=>" label "," } "_" "=>" label "}"
+//               | "switch_case" place "{" [ N "=>" label { "," N "=>" label } [ "," "_" "=>" label ] ] "}"
+//               | "return" | "unreachable"
+//     label     = "bb" N
+//
+// Numbers are decimal.  The locals of a function are numbered from 0 in the order written:
+// parameters, the result, then the `let` and `var` lines; a local with a string is a named
+// variable and one without is a temporary.  Blocks are numbered from 0 in the order written, and
+// `bb0` is the entry.  A field is written by its name when the place's type declares one that is
+// an identifier, else by its index; `#V.N` is payload value N of variant V; `.*` dereferences.
+// The mnemonics of the operators, conversions, obligations and intrinsics are the texts of
+// `cir.inst`.  A `declare` or `vtable` item is one line, or several inside its braces; a
+// function's header, each local, each label, each instruction and its closing brace are one line
+// each.  The space after a function reference, before a function's parameters and before a call's
+// operands, is required: a `(` right after the reference would begin the arguments of a generic
+// instance.
+//
+// The definitions come first; the other items may come in any order, and a function may call one
+// that is written later.  A function a text refers to with `@` is defined or declared in it.
+// `declare fn` names a function another object defines (`extern`); `declare host fn` names a
+// body-less declaration that only the compile-time interpreter answers.
+//
+// A complete example
+// ------------------
+//
+// (`fixtures/example.cir`, which the tests read, verify and print back.)
+//
+//     struct app::Buf { ptr: *mut u8, len: usize, cap: usize }
+//     error app::Full { Full }
+//     declare fn @app::grow: fn(&mut app::Buf) bool
+//
+//     fn @app::push (%0 "self": &mut app::Buf, %1 "x": u8) %2: error app::Full!void {
+//         let %3: usize
+//         let %4: bool
+//         let %5: &mut app::Buf
+//         let %6: *mut u8
+//         let %7: error app::Full
+//     bb0:
+//         %3 = copy %0.*.len @12..20
+//         %4 = eq copy %3, copy %0.*.cap
+//         branch copy %4, bb1, bb3
+//     bb1:
+//         %5 = ref reserved %0.*
+//         %4 = call @app::grow (move %5)
+//         branch copy %4, bb3, bb2
+//     bb2:
+//         %7 = case 0()
+//         %2 = case 1(copy %7)
+//         return
+//     bb3:
+//         %6 = ptr.add(copy %0.*.ptr, copy %3)
+//         %6.* = copy %1
+//         %0.*.len = add copy %3, const 1usize [overflow]
+//         %2 = case 0()
+//         return
+//     }
+
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import base.text.push_escaped
+import cir.func.Function
+import cir.func.Local
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.ObligationId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.inst.Aggregate
+import cir.inst.BorrowKind
+import cir.inst.Call
+import cir.inst.Operand
+import cir.inst.Slice
+import cir.inst.Terminator
+import cir.program.Program
+import cir.scan.push_u128
+import cir.types.Types
+import cir.typing
+import targets.arch.Arch
+import types.key.DynMode
+import types.key.TypeId
+import types.key.ValueId
+import types.text.Defs
+import types.text.Printer as TypePrinter
+
+const INDENT: []u8 = "    "
+const QUOTE: u8 = b'"'
+
+/// The word of the text form for each architecture.
+pub const ARCH_WORDS: [_](Arch, []u8) = [
+    (.X86_64, "x86_64"),
+    (.Aarch64, "aarch64"),
+    (.Wasm32, "wasm32"),
+]
+
+/// The word of the text form for each kind of view.
+pub const MODE_WORDS: [_](DynMode, []u8) = [
+    (.Shared, "shared"),
+    (.Exclusive, "mut"),
+    (.Linear, "linear"),
+]
+
+/// Appends the text of `program`: the definitions of `defs`, the declarations, the virtual
+/// tables, then the functions, each kind in the order it was added.
+pub fn print(
+    ctx: &Ctx,
+    program: &Program,
+    types: &Types,
+    defs: &Defs,
+    out: &mut List(u8),
+) Stop!void {
+    let words = TypePrinter.init(ctx, types.pool, types.decls)
+    words.write_defs(out, defs)?
+    for entry in program.declared() {
+        out.extend_from_slice(if entry.host { "declare host fn " } else { "declare fn " })?
+        write_constant(&words, types, entry.name, out)?
+        out.extend_from_slice(": ")?
+        words.write_type(out, types.type_of(entry.name))?
+        out.push(b'\n')?
+    }
+    for index in 0..program.vtable_count() {
+        let table = program.vtable(index) ?? return Err(ctx.bug("cir text: a table out of range"))
+        out.extend_from_slice("vtable ")?
+        words.write_type(out, table.iface)?
+        out.extend_from_slice(" for ")?
+        words.write_type(out, table.concrete)?
+        out.extend_from_slice(" {")?
+        for (at, method) in table.methods.enumerate() {
+            out.extend_from_slice(if at == 0 { " " } else { ", " })?
+            write_constant(&words, types, method, out)?
+        }
+        for (at, constant) in table.consts.enumerate() {
+            out.extend_from_slice(if at == 0 { "; " } else { ", " })?
+            words.write_value(out, constant)?
+        }
+        out.extend_from_slice(" }\n")?
+    }
+    for index in 0..program.function_count() {
+        ctx.check()?
+        if out.len() > 0 { out.push(b'\n')? }
+        let function = program.function(index)
+            ?? return Err(ctx.bug("cir text: a function out of range"))
+        print_function(ctx, function, types, out)?
+    }
+}
+
+/// Appends the text of one function, from `fn` to the line of its closing brace.
+pub fn print_function(ctx: &Ctx, function: &Function, types: &Types, out: &mut List(u8)) Stop!void {
+    let words = TypePrinter.init(ctx, types.pool, types.decls)
+    var printer = Printer { ctx, types, words, out: List(u8).init(out.alloc) }
+    defer printer.deinit()
+    printer.whole(function)?
+    Ok(out.extend_from_slice(&printer.out)?)
+}
+
+// A constant where a function reference may stand: `@target` for a function, else the value.
+fn write_constant(
+    words: &TypePrinter,
+    types: &Types,
+    value: ValueId,
+    out: &mut List(u8),
+) Stop!void {
+    if types.pool.value_key(value) is .Fn(function) {
+        out.push(b'@')?
+        return words.write_fn_ref(out, function.target)
+    }
+    words.write_value(out, value)
+}
+
+// True when `name` can stand after the `.` of a place: letters, digits and `_`, not starting
+// with a digit.
+fn is_field_word(name: []u8) bool {
+    for (index, byte) in name.enumerate() {
+        let letter = (byte >= b'a' and byte <= b'z') or
+            (byte >= b'A' and byte <= b'Z') or
+            byte == b'_'
+        let digit = byte >= b'0' and byte <= b'9'
+        if not letter and not (digit and index > 0) { return false }
+    }
+    name.len > 0
+}
+
+// The state of printing one function: what is printed and the text so far.
+const Printer = linear struct {
+    ctx: &Ctx,
+    types: &Types,
+    words: TypePrinter,
+    out: List(u8),
+
+    fn deinit(self: Printer) void {
+        let Printer { out, .. } = self
+        out.deinit()
+    }
+
+    // The function, from its header to its closing brace.
+    fn whole(self: &mut Printer, function: &Function) Stop!void {
+        self.header(function)?
+        for local in function.locals().iter() {
+            let kind = function.local(local).kind
+            if kind == .Param or kind == .Result { continue }
+            self.text(INDENT)?
+            self.text(if function.local(local).mutable { "var " } else { "let " })?
+            self.local_decl(function, local)?
+            self.text("\n")?
+        }
+        for id in function.origins().iter() {
+            let frame = function.origin(id)
+            self.text(INDENT)?
+            self.text("origin #")?
+            self.number(id.raw())?
+            self.text(" =")?
+            self.span(function, Some(frame.call_site))?
+            self.text(" ")?
+            self.types.decls.write_path(frame.macro_decl, self.ctx.symbols, &mut self.out)?
+            self.text("\n")?
+        }
+        for block in function.blocks().iter() { self.block(function, block)? }
+        self.text("}\n")
+    }
+
+    fn text(self: &mut Printer, text: []u8) Stop!void { self.out.extend_from_slice(text)? }
+
+    fn number(self: &mut Printer, number: u32) Stop!void {
+        push_u128(&mut self.out, number as u128)?
+    }
+
+    fn ty(self: &mut Printer, ty: TypeId) Stop!void { self.words.write_type(&mut self.out, ty) }
+
+    fn string(self: &mut Printer, bytes: []u8) Stop!void {
+        self.out.push(QUOTE)?
+        push_escaped(&mut self.out, bytes)?
+        self.out.push(QUOTE)?
+    }
+
+    // `fn @target (params) %N: T attrs {`.
+    fn header(self: &mut Printer, function: &Function) Stop!void {
+        self.text("fn ")?
+        write_constant(&self.words, self.types, function.name, &mut self.out)?
+        self.text(" (")?
+        for param in function.params().iter() {
+            if param != LocalId.MIN { self.text(", ")? }
+            if function.local(param).mutable { self.text("var ")? }
+            self.local_decl(function, param)?
+        }
+        self.text(") ")?
+        self.local(function.result())?
+        self.text(": ")?
+        self.ty(function.local(function.result()).ty)?
+        self.attrs(function)?
+        self.text(" {\n")
+    }
+
+    fn attrs(self: &mut Printer, function: &Function) Stop!void {
+        let attrs = function.attrs
+        if attrs.cold { self.text(" cold")? }
+        if attrs.no_trap { self.text(" no_trap")? }
+        if attrs.recursion is Some(depth) {
+            self.text(" recursive(")?
+            self.number(depth)?
+            self.text(")")?
+        }
+        var features = attrs.features.iter()
+        if features.next() is Some(first) {
+            self.text(" features(")?
+            self.text(arch_word(first.arch()))?
+            self.text(": ")?
+            attrs.features.write_text(&mut self.out)?
+            self.text(")")?
+        }
+        if attrs.conv == .C { self.text(" conv(c)")? }
+        if attrs.export_name is Some(name) {
+            self.text(" export(")?
+            self.string(self.ctx.symbols.text(name))?
+            self.text(")")?
+        }
+        match attrs.inlining {
+            .Auto => {},
+            .Always => self.text(" inline(always)")?,
+            .Never => self.text(" inline(never)")?,
+        }
+    }
+
+    fn local(self: &mut Printer, local: LocalId) Stop!void {
+        self.text("%")?
+        self.number(local.raw())
+    }
+
+    // `%N "name": T @lo..hi`.
+    fn local_decl(self: &mut Printer, function: &Function, id: LocalId) Stop!void {
+        let local: Local = *function.local(id)
+        self.local(id)?
+        if local.name is Some(name) {
+            self.text(" ")?
+            self.string(self.ctx.symbols.text(name))?
+        }
+        self.text(": ")?
+        self.ty(local.ty)?
+        self.span(function, local.span)
+    }
+
+    // ` @lo..hi in #K`, nothing for no span.
+    fn span(self: &mut Printer, function: &Function, id: ?SpanId) Stop!void {
+        let span = function.span(id ?? return Ok())
+        self.text(" @")?
+        self.number(span.lo)?
+        self.text("..")?
+        self.number(span.hi)?
+        if span.origin is Some(origin) {
+            self.text(" in #")?
+            self.number(origin.raw())?
+        }
+    }
+
+    fn label(self: &mut Printer, block: BlockId) Stop!void {
+        self.text("bb")?
+        self.number(block.raw())
+    }
+
+    fn block(self: &mut Printer, function: &Function, block: BlockId) Stop!void {
+        self.ctx.check()?
+        self.label(block)?
+        self.text(":\n")?
+        for id in function.block_insts(block).iter() {
+            self.text(INDENT)?
+            self.inst(function, id)?
+            self.notes(function, function.inst_obligations(id), function.inst_span(id))?
+        }
+        self.text(INDENT)?
+        let term = function.terminator(block)
+        self.term(function, &term)?
+        self.notes(function, function.term_obligations(block), function.term_span(block))
+    }
+
+    // ` [kinds] @span` and the end of the line.
+    fn notes(
+        self: &mut Printer,
+        function: &Function,
+        obligations: Run(ObligationId),
+        span: ?SpanId,
+    ) Stop!void {
+        for (index, id) in obligations.iter().enumerate() {
+            self.text(if index == 0 { " [" } else { ", " })?
+            self.text(function.obligation(id).kind.text())?
+        }
+        if not obligations.is_empty() { self.text("]")? }
+        self.span(function, span)?
+        self.text("\n")
+    }
+
+    fn place(self: &mut Printer, function: &Function, id: PlaceId) Stop!void {
+        let place = function.place(id)
+        self.local(place.local)?
+        var ty: ?TypeId = Some(function.local(place.local).ty)
+        for step in place.path {
+            match step {
+                .Field(index) => self.field(ty, index)?,
+                .Payload(variant, index) => {
+                    self.text("#")?
+                    self.number(variant)?
+                    self.text(".")?
+                    self.number(index)?
+                },
+                .ConstIndex(index) => {
+                    self.text("[")?
+                    self.number(index)?
+                    self.text("]")?
+                },
+                .Index(local) => {
+                    self.text("[")?
+                    self.local(local)?
+                    self.text("]")?
+                },
+                .Deref => self.text(".*")?,
+            }
+            ty = if ty is Some(before) {
+                typing.step_type(self.ctx, self.types, before, &step)?
+            } else {
+                None
+            }
+        }
+    }
+
+    // `.name` when the type before the step declares a name that can be written, else `.index`.
+    fn field(self: &mut Printer, before: ?TypeId, index: u32) Stop!void {
+        self.text(".")?
+        if before is Some(ty) and self.types.field_name(self.ctx, ty, index)? is Some(name) {
+            let word = self.ctx.symbols.text(name)
+            if is_field_word(word) { return self.text(word) }
+        }
+        self.number(index)
+    }
+
+    fn operand(self: &mut Printer, function: &Function, operand: &Operand) Stop!void {
+        match *operand {
+            .Copy(place) => {
+                self.text("copy ")?
+                self.place(function, place)
+            },
+            .Move(place) => {
+                self.text("move ")?
+                self.place(function, place)
+            },
+            .Const(value) => {
+                if not (self.types.pool.value_key(value) is .Fn(_)) { self.text("const ")? }
+                write_constant(&self.words, self.types, value, &mut self.out)
+            },
+        }
+    }
+
+    // `(a, b, ..)`.
+    fn operands(self: &mut Printer, function: &Function, operands: []Operand) Stop!void {
+        self.text("(")?
+        for (index, operand) in operands.enumerate() {
+            if index > 0 { self.text(", ")? }
+            self.operand(function, &operand)?
+        }
+        self.text(")")
+    }
+
+    // `%d = word`.
+    fn assign(self: &mut Printer, function: &Function, dst: ?PlaceId, word: []u8) Stop!void {
+        if dst is Some(place) {
+            self.place(function, place)?
+            self.text(" = ")?
+        }
+        self.text(word)
+    }
+
+    // `%d = word operand`.
+    fn unary(
+        self: &mut Printer,
+        function: &Function,
+        dst: PlaceId,
+        word: []u8,
+        arg: &Operand,
+    ) Stop!void {
+        self.assign(function, Some(dst), word)?
+        self.text(" ")?
+        self.operand(function, arg)
+    }
+
+    // `%d = word place`.
+    fn of_place(
+        self: &mut Printer,
+        function: &Function,
+        dst: PlaceId,
+        word: []u8,
+        of: PlaceId,
+    ) Stop!void {
+        self.assign(function, Some(dst), word)?
+        self.place(function, of)
+    }
+
+    fn inst(self: &mut Printer, function: &Function, id: InstId) Stop!void {
+        match function.inst(id) {
+            .Assign(v) => {
+                self.assign(function, Some(v.dst), "")?
+                self.operand(function, &v.src)
+            },
+            .Ref(v) => self.of_place(function, v.dst, ref_word(v.kind), v.of),
+            .RawAddr(v) => self.of_place(
+                function,
+                v.dst,
+                if v.mutable { "addr mut " } else { "addr " },
+                v.of,
+            ),
+            .Slice(v) => self.slice(function, &v),
+            .Unary(v) => self.unary(function, v.dst, v.op.text(), &v.arg),
+            .Binary(v) => {
+                self.unary(function, v.dst, v.op.text(), &v.lhs)?
+                self.text(", ")?
+                self.operand(function, &v.rhs)
+            },
+            .Cast(v) => self.unary(function, v.dst, v.kind.text(), &v.arg),
+            .Aggregate(v) => self.aggregate(function, &v),
+            .Repeat(v) => self.unary(function, v.dst, "repeat", &v.arg),
+            .Len(v) => self.of_place(function, v.dst, "len ", v.of),
+            .Discriminant(v) => self.of_place(function, v.dst, "discriminant ", v.of),
+            .Call(v) => self.call(function, &v),
+            .MakeView(v) => {
+                self.assign(function, Some(v.dst), "view ")?
+                self.text(mode_word(v.mode))?
+                self.text(" ")?
+                self.ty(v.concrete)?
+                self.text(" ")?
+                self.operand(function, &v.arg)
+            },
+            .ViewUpcast(v) => self.unary(function, v.dst, "upcast", &v.arg),
+            .ViewConst(v) => {
+                self.of_place(function, v.dst, "view_const ", v.view)?
+                self.text(", ")?
+                self.number(v.slot)
+            },
+            .Intrinsic(v) => {
+                self.assign(function, v.dst, v.op.text())?
+                self.operands(function, v.args)
+            },
+            .StorageLive(local) => {
+                self.text("live ")?
+                self.local(local)
+            },
+            .StorageDead(local) => {
+                self.text("dead ")?
+                self.local(local)
+            },
+            .Deferred(v) => {
+                self.text("deferred d")?
+                self.number(v.defer_id.raw())?
+                self.text(", ")?
+                self.number(v.len)
+            },
+        }
+    }
+
+    fn slice(self: &mut Printer, function: &Function, v: &Slice) Stop!void {
+        self.of_place(
+            function,
+            v.dst,
+            if v.kind == .Exclusive { "slice mut " } else { "slice " },
+            v.of,
+        )?
+        self.text(", ")?
+        if v.lo is Some(lo) { self.operand(function, &lo)? }
+        self.text("..")?
+        if v.hi is Some(hi) { self.operand(function, &hi)? }
+    }
+
+    fn aggregate(self: &mut Printer, function: &Function, v: &Aggregate) Stop!void {
+        match v.kind {
+            .Struct => self.assign(function, Some(v.dst), "struct")?,
+            .Tuple => self.assign(function, Some(v.dst), "tuple")?,
+            .Array => self.assign(function, Some(v.dst), "array")?,
+            .Closure => self.assign(function, Some(v.dst), "closure")?,
+            .Case(variant) => {
+                self.assign(function, Some(v.dst), "case ")?
+                self.number(variant)?
+            },
+            .Union(field) => {
+                self.assign(function, Some(v.dst), "union ")?
+                self.number(field)?
+            },
+        }
+        self.operands(function, v.args)
+    }
+
+    fn call(self: &mut Printer, function: &Function, v: &Call) Stop!void {
+        self.assign(function, v.dst, "call ")?
+        match v.callee {
+            .Direct(target) => write_constant(&self.words, self.types, target, &mut self.out)?,
+            .Indirect(target) => self.operand(function, &target)?,
+            .Method(method) => {
+                self.text("method ")?
+                self.number(method.slot)?
+                self.text(": ")?
+                self.ty(method.sig)?
+            },
+        }
+        self.text(" ")?
+        self.operands(function, v.args)
+    }
+
+    fn term(self: &mut Printer, function: &Function, term: &Terminator) Stop!void {
+        match *term {
+            .Goto(target) => {
+                self.text("goto ")?
+                self.label(target)
+            },
+            .Branch(v) => {
+                self.text("branch ")?
+                self.operand(function, &v.cond)?
+                self.text(", ")?
+                self.label(v.on_true)?
+                self.text(", ")?
+                self.label(v.on_false)
+            },
+            .SwitchInt(v) => {
+                self.text("switch_int ")?
+                self.operand(function, &v.value)?
+                self.text(" { ")?
+                for arm in v.arms {
+                    self.words.write_value(&mut self.out, arm.value)?
+                    self.text(" => ")?
+                    self.label(arm.target)?
+                    self.text(", ")?
+                }
+                self.text("_ => ")?
+                self.label(v.default)?
+                self.text(" }")
+            },
+            .SwitchCase(v) => {
+                self.text("switch_case ")?
+                self.place(function, v.of)?
+                self.text(" {")?
+                for (index, arm) in v.arms.enumerate() {
+                    self.text(if index == 0 { " " } else { ", " })?
+                    self.number(arm.variant)?
+                    self.text(" => ")?
+                    self.label(arm.target)?
+                }
+                if v.default is Some(target) {
+                    self.text(if v.arms.len == 0 { " _ => " } else { ", _ => " })?
+                    self.label(target)?
+                }
+                self.text(" }")
+            },
+            .Return => self.text("return"),
+            .Unreachable => self.text("unreachable"),
+        }
+    }
+}
+
+fn ref_word(kind: BorrowKind) []u8 {
+    match kind {
+        .Shared => "ref ",
+        .Exclusive => "ref mut ",
+        .Reserved => "ref reserved ",
+    }
+}
+
+// The word of the text form for `arch`.
+fn arch_word(arch: Arch) []u8 {
+    for (candidate, word) in &ARCH_WORDS { if candidate == arch { return word } }
+    ""
+}
+
+// The word of the text form for a kind of view.
+fn mode_word(mode: DynMode) []u8 {
+    for (candidate, word) in &MODE_WORDS { if candidate == mode { return word } }
+    ""
+}

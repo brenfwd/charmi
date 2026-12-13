@@ -1,0 +1,1155 @@
+// cir.inst: the instructions and terminators of CIR, with their operands and typing rules.
+//
+// Exports, each imported by name (`import cir.inst.BinaryOp`): the instruction `Inst` and its
+// kinds `Assign`, `Ref`, `RawAddr`, `Slice`, `Unary`, `Binary`, `Cast`, `Aggregate`, `Repeat`,
+// `Len`, `Discriminant`, `Call`, `MakeView`, `ViewUpcast`, `ViewConst`, `Intrinsic`, `Deferred`;
+// the terminator `Terminator` and its kinds `Branch`, `SwitchInt`, `IntArm`, `SwitchCase`,
+// `CaseArm`; `Operand`, `Projection`, `Callee`, `Method`, `BorrowKind`, `UnaryOp`, `BinaryOp`,
+// `CastKind`, `AggregateKind`, `IntrinsicOp`, `ObligationKind`.
+//
+// These are the values the `Builder` takes and the function's reader gives back; how a function
+// stores them is private to `cir.func`.
+//
+// A function body is blocks; a block is a list of instructions and one terminator.  Nothing is
+// implicit: every evaluation step, move, copy, borrow, projection, conversion, call and exit below
+// is written out by lowering, and no instruction changes afterwards.
+//
+// Notation
+// --------
+//
+//   %l            a local; `ty(%l)` is its declared type
+//   p, q          places: a local and a path of projections; `ty(p)` follows the path
+//   a, b, c       operands: `copy p`, `move p` or `const v`
+//   V, N          the number of a variant; of a field, a payload value or a member
+//   T, U          types;  `int` any integer type, `float` `f32` or `f64`
+//   [obl: K]      the instruction carries an obligation of kind K (see "Obligations")
+//
+// Operands
+// --------
+//
+//   copy p        reads `p`; `ty(p)` must be copyable (3, 4.5)
+//   move p        reads `p` and leaves it moved-out; `ty(p)` must not be copyable: a linear type,
+//                 or a free type that a use moves (`&mut T`, `[]mut T`, a mutable view `dyn I`,
+//                 and what holds one)
+//   const v       an interned compile-time value; its type is the value's type
+//
+// The tag is part of the meaning: linearity and borrow checking read it, and no pass turns one
+// into the other.
+//
+// Places and projections
+// ----------------------
+//
+// A place is `%l` followed by zero or more projections, each typed from the type before it:
+//
+//   .N  (field)        struct, union or closure `S` -> the type of its N-th declared field
+//                      (for a closure: its N-th capture); tuple `(T0, .., Tk)` -> `TN`
+//   #V.N (payload)     enum, error set, `?T` or `E!T` -> the type of the N-th payload value of
+//                      variant V; reading it is defined only where the value holds V.  One
+//                      step: the payload as a whole is not a place
+//   [N] (constant)     `[M]T` -> `T`, with N < M checked by the verifier, no obligation;
+//                      `[]T`, `[]mut T` -> `T`  [obl: Index]
+//   [%i] (by a local)  `[M]T`, `[]T`, `[]mut T` -> `T`; `ty(%i)` is `usize` or a
+//                      `Range(usize, ..)`  [obl: Index]
+//   .*  (dereference)  `&T`, `&mut T`, `*T`, `*mut T` -> `T`
+//
+// Every place has a value type.  A slice is indexed directly; an array behind a reference is
+// dereferenced first.  A sub-slice is not a place: `xs[a..b]` is the `Slice` instruction.  A
+// vector lane is not a place (it has no address, 3.6): lanes are read and replaced by intrinsics.
+// Writing
+// through a place needs every step to be writable: a `var` local, a `&mut` or `*mut`
+// dereference, a `[]mut` element.  `is_prefix(p, q)` holds when `q` is `p` followed by more
+// projections; borrows conflict on prefixes (4.4).
+//
+// Obligations (5.2, 5.3)
+// ----------------------
+//
+// An obligation is a run-time failure that the range analysis must rule out, or, for `Overflow`
+// outside `@no_trap`, may leave to a trap.  It belongs to one instruction or terminator; one made
+// by a projection belongs to each instruction that uses the place.  The analysis answers each in
+// the function's `Proofs` side table: proven, traps at run time, or reported.
+//
+//   Overflow          `+ - *` and negation of integers            traps unless proven; P0101 in
+//                                                                 a `@no_trap` function
+//   DivisorNonZero    `/`, `%`: the divisor excludes 0            P0102
+//   DivisionOverflow  signed `/`, `%`: not `MIN / -1`             P0103
+//   ShiftAmount       `<<`, `>>`: the amount is in `0..bits`      P0104
+//   Index             an index is in `[0, len)`                   P0001
+//   SliceBounds       `Slice` bounds: `lo <= hi <= len`           P0001
+//   LenEq             two lengths are equal (`copy_from`)         P0001
+//   RangeFit          a value is inside the bounds of the         P0002
+//                     `Range` type, or non-negative for a signed
+//                     to unsigned `as`
+//
+// Instructions
+// ------------
+//
+// `d` is the destination place; `ty(d)` must equal the result type given.
+//
+// Assign(d, a)
+//     `ty(d) == ty(a)`.  Stores `a`.  The analyses, not the verifier, require that a linear `d`
+//     holds no value at that point (L0003).
+//
+// Ref(d, p, kind)                kind: Shared | Exclusive | Reserved
+//     Shared: `ty(d) == &ty(p)`.  Exclusive, Reserved: `ty(d) == &mut ty(p)` and `p` writable.
+//     An implicit reborrow is written out: `Ref(d, r.*, Exclusive)`.
+//     Reserved is the two-phase argument borrow of 4.4: nothing goes through `d` until the
+//     `Call` that takes `move d` activates it; `d` must be a temporary used by exactly one call.
+//
+// RawAddr(d, p, mutable)
+//     `ty(d)` is `*ty(p)` or `*mut ty(p)`.  Takes no loan (7.1).  A raw pointer into a range of
+//     elements is this and `PtrAdd`.
+//
+// Slice(d, p, lo?, hi?, kind)    kind: Shared | Exclusive
+//     `ty(p)` is `[N]T`, `[]T` or `[]mut T`; `lo` and `hi` are operands of type `usize` or a
+//     `Range(usize, ..)`, an absent one standing for 0 and for the length.  `ty(d)` is `[]T`
+//     (Shared) or `[]mut T` (Exclusive, `p` writable): the elements `lo..hi` of `p` (5.3).  It
+//     borrows `p` exactly as `Ref` does; the loan keeps the bounds.  [obl: SliceBounds]
+//
+// Unary(d, op, a)
+//     Neg     `ty(a)` int: result `ty(a)`  [obl: Overflow];  float or float vector: no obligation
+//     Not     `bool` -> `bool`
+//     BitNot  int, int vector or mask -> the same type
+//
+// Binary(d, op, a, b)            `ty(a) == ty(b) == T` unless said otherwise
+//     Add Sub Mul                T int: result T  [obl: Overflow];  T float or float vector
+//     AddWrap SubWrap MulWrap    T int or int vector: result T (two's complement wrap)
+//     Div Rem                    T int: result T  [obl: DivisorNonZero; signed T also
+//                                DivisionOverflow];  Div also T float or float vector;
+//                                T int vector: `b` is a constant with no 0 lane (signed: no -1)
+//     BitAnd BitOr BitXor        T int, int vector, mask or `bool`: result T
+//     Shl Shr                    `ty(a)` = T int or int vector, `ty(b)` any int: result T; `Shr`
+//                                is arithmetic for signed T  [obl: ShiftAmount]
+//     ShlMask ShrMask            T int or int vector, `ty(b) == T`: the amount is taken modulo
+//                                the bit width (`shl_wrapping`, `shr_wrapping`)
+//     Eq Ne                      T int, float, `bool`, a raw pointer, a payload-free enum, a
+//                                function value: result `bool`; T vector or mask: result the mask
+//     Lt Le Gt Ge                T int or float: result `bool`; T int or float vector: the mask
+//     A `distinct` type or a `Range` type takes the rule of its base.  Equality and ordering of
+//     aggregates, slices and options are lowered to these (3, Equality), never one instruction.
+//
+// Cast(d, kind, a)               `ty(a) == S`, `ty(d) == D`
+//     IntWiden        S int, D int holding every value of S; or S signed, D unsigned and at
+//                     least as wide  [obl: RangeFit]; lane by lane on vectors
+//     IntTruncate     S, D int (or vectors of the same lanes): the low bits of `a`
+//     BoolToInt       `bool` -> int: 0 or 1
+//     EnumToInt       a payload-free enum -> int: the variant's declared number (3, Enums)
+//     IntToFloat      int -> float, rounded to nearest even when inexact; lane by lane
+//     FloatToInt      float -> int, rounded toward zero, clamped to D's bounds, NaN gives 0
+//     FloatWiden      `f32` -> `f64`;  FloatNarrow  `f64` -> `f32`, rounded to nearest even
+//     BitCast         S and D of equal size: the same bits (`bit_cast`, `@bit_cast`)
+//     ToRange         T -> `Range(T, lo, hi)`  [obl: RangeFit]
+//     FromRange       `Range(T, lo, hi)` -> T, or -> a `Range` of T containing it
+//     Distinct        between a `distinct` type and its base, either way, and between two unit
+//                     types of one representation (`from`, `raw`, 3 Units): the same bits
+//     RefToRaw        `&T` -> `*T`; `&mut T` -> `*mut T` or `*T`
+//     PtrToPtr        a raw pointer -> a raw pointer of another pointee or mutability
+//     PtrToInt        a raw pointer -> `usize`;  IntToPtr  `usize` -> a raw pointer
+//     MutToShared     `&mut T` -> `&T`; `[]mut T` -> `[]T`; `dyn I` -> `dyn &I`
+//     ArrayToSlice    `&[N]T` -> `[]T`; `&mut [N]T` -> `[]mut T` or `[]T`
+//     SliceToPtr      `[]T` -> `*T`; `[]mut T` -> `*mut T` (`xs.ptr`)
+//     FnToPtr         a function reference (a constant) -> the `fn(..) R` value of its type
+//
+// Aggregate(d, kind, a..)
+//     Struct          `ty(d)` a struct: one operand per field, in declaration order
+//     Tuple           `ty(d)` a tuple: one operand per element
+//     Array           `ty(d) == [N]T`: N operands of type T
+//     Case(V)         `ty(d)` an enum, `?T` or `E!T`: one operand per payload value of variant V
+//     Union(N)        `ty(d)` a union: one operand, the value of field N
+//     Closure         `ty(d)` a closure type: one operand per capture, in capture order
+//
+// Repeat(d, a)
+//     `ty(d) == [N]ty(a)`; `a` is `copy` or `const` (3, Arrays: `[x] ** N`).
+//
+// Len(d, p)
+//     `ty(p)` is `[N]T`, `[]T` or `[]mut T`; `ty(d) == usize`.
+//
+// Discriminant(d, p)
+//     `ty(p)` an enum, `?T` or `E!T`; `ty(d)` an unsigned integer type that numbers every
+//     variant.  The index of the variant `p` holds; reads `p` without consuming it.
+//
+// Call(d?, callee, a..)
+//     callee Direct(f)        `f` a function reference constant (a declaration or an instance,
+//                             an `extern` function included); its type gives the signature
+//            Indirect(c)      `ty(c)` a function type
+//            Method(c, N, S)  `ty(c)` a view `dyn I`, `dyn &I` or `linear dyn I`; calls member N
+//                             of I with the view as receiver; S is that member's function type
+//                             with the view in the receiver's position
+//     One operand per parameter with the parameter's type; the view of a `Method` call is its
+//     first argument.  N counts the methods of I as its views number them: those of the
+//     interfaces it embeds first, in the order embedded and each numbered the same way, then its
+//     own in declaration order.  `d` has the result type; it is absent
+//     when the result is `never`, and may be absent when the result's type is free (discarded).
+//     A call never ends a block, because nothing unwinds: control always comes back to the
+//     next instruction.  One that returns `never` is the last instruction of its block and the
+//     block ends in `Unreachable`.  The call activates every reserved borrow among its
+//     arguments.
+//
+// MakeView(d, kind, a, T)        kind: Shared | Exclusive | Linear
+//     Shared: `ty(a) == &T`, `ty(d) == dyn &I`.  Exclusive: `ty(a) == &mut T`, `ty(d) == dyn I`.
+//     Linear: `a` is the linear owner of a T (std's `Box(T)`), `ty(d) == linear dyn I`.  The
+//     view's table is the one of (I, T) in the program.
+//
+// ViewUpcast(d, a)
+//     `ty(a)` a view of I, `ty(d)` the view of the same kind of an interface J embedded in I.
+//
+// ViewConst(d, p, N)
+//     `ty(p)` a view of I, read without consuming it; `ty(d)` the type of I's N-th associated
+//     constant, read from the view's table.  The constants are numbered as the methods are.
+//
+// Intrinsic(d?, op, a..)
+//     A built-in operation; operands and result per `IntrinsicOp` below.  A compile-time
+//     argument of the declaration (an atomic ordering, a lane count, a feature name) is a
+//     `const` operand.
+//
+// StorageLive(%l), StorageDead(%l)
+//     `%l` is a named variable or a temporary whose scope is smaller than the function.
+//     Between them the local has storage; a use outside is a violation.  Parameters and the
+//     result have storage throughout.
+//
+// Deferred(D, n)
+//     D names one `defer` or `errdefer` statement of the function; the next n instructions of
+//     the block are its call as it runs at this exit: the borrows and copies of its arguments
+//     and, last, one `Call` whose result is absent.  `analysis/` decides per occurrence (the
+//     `Defers` side table) whether the group runs or is skipped as a whole (4.6); the values the
+//     call takes with `move` are the ones the statement names.  Groups do not nest, a group
+//     ends inside its block, and nothing a group defines is used after it.  The reader offers two
+//     walks of a block: every instruction (for the analyses), and, given `Defers`, only what
+//     executes, so no back end and no interpreter implements skipping.
+//
+// Terminators
+// -----------
+//
+// Goto(B)
+// Branch(a, B_then, B_else)      `ty(a) == bool`
+// SwitchInt(a, (v => B).., B_default)
+//                                `ty(a)` int; each `v` a distinct constant of that type
+// SwitchCase(p, (V => B).., B_default?)
+//                                `ty(p)` an enum, `?T` or `E!T`; reads the case `p` holds without
+//                                consuming it; each variant at most once; no default only when
+//                                every variant has an arm.  Payloads are read in the target
+//                                block through the payload projections of V.
+// Return                         leaves the function with the value of the result local
+// Unreachable                    control never arrives: after a call that returns `never`, or
+//                                `std.hint.unreachable`
+//
+// Intrinsic operations
+// --------------------
+//
+// An operation is written `ns.name`.  Those of the first table are the run-time intrinsics of
+// 10.1 under the names std declares them with, one operation per name unless said; their operands
+// are the declaration's run-time parameters in order, followed by its compile-time parameters
+// other than `T` as `const` operands (`T` is read from the operand types).  Orderings are always
+// valid constants (10.1, atomic).  An integer or float operation applies lane by lane when its
+// operands are vectors (3.6).
+//
+//   atomic.load store swap cmpxchg cmpxchg_weak add sub and or xor max min fence
+//   bench.state keep_addr
+//   crypto.secure_zero
+//   fiber.switch tls_slot
+//   float.sqrt fma floor ceil trunc round round_even abs copysign minimum maximum
+//              (one operation for the `f64` and the `f32` declaration)
+//   heap.process_state c_state tls_stripe c_free c_max_align
+//   hint.likely unlikely assume prefetch_at
+//   math.count_ones leading_zeros trailing_zeros (result `u32`, or the vector type for vector
+//              operands)  byte_swap reverse_bits value_barrier
+//   mem.leak (consumes its operand, emits nothing)  uninit copy set from_raw_parts
+//              from_raw_parts_mut
+//   sys.spawn_addchdir c_layout errno_location
+//   thread.set_stack_low
+//   valgrind.request
+//   arch.cpu_has (only where it is a run-time test; a folded one is a constant)
+//   x86.pshufb  x86.crc32c (the `_u8`, `_u16`, `_u32` and `_u64` declarations: the width is the
+//              second operand's type)
+//   aarch64.tbl1  aarch64.crc32 (`crc32b`, `h`, `w`, `x` likewise)
+//
+// Not operations: `hint.unreachable` is the `Unreachable` terminator; `heap.leak_checked`,
+// `target.*`, `build.*` and `meta.*` are constants or compile-time calls (below).
+//
+// The second table is the built-in methods and compiler-made steps that no declaration names.
+// `T` is an integer type, `V` a vector type, `M` its mask, `P` a raw pointer.
+//
+//   int.checked_add checked_sub checked_mul checked_div checked_rem    (T, T) ?T   (3; also V)
+//   int.saturating_add saturating_sub saturating_mul min max           (T, T) T
+//   int.add_unchecked sub_unchecked mul_unchecked                      (T, T) T    (7.1)
+//   ptr.add ptr.sub              (P, usize) P: P moved by a count of elements (7.1)
+//   slice.copy_from              ([]mut T, []T)  [obl: LenEq]  (5.3)
+//   vec.splat (T) V;  vec.from_array ([N]T) V;  vec.to_array (V) [N]T
+//   vec.lane (V, usize) T  [obl: Index];  vec.with_lane (V, usize, T) V  [obl: Index]
+//   vec.select (M, V, V) V;  vec.all (M) bool;  vec.any (M) bool
+//   vec.count (M) Range(u32, 0, N + 1);  vec.to_bits (M) the unsigned integer of N bits or more
+//   vec.shuffle (V, V, const [K]u32) Vector(K, T)
+//   vec.reduce_add_wrapping reduce_mul_wrapping reduce_min reduce_max reduce_and reduce_or
+//       reduce_xor (integer lanes; and, or, xor also masks)  reduce_add reduce_mul
+//       reduce_minimum reduce_maximum (float lanes, in lane order)      (V) T
+//   vec.load (*T) V;  vec.store (*mut T, V): unaligned, unchecked (the checked forms are lowered
+//       to a bounds test and these)
+//   rt.stack_check () bool: the prologue test of a `@recursive(max_depth = N)` function, false
+//       when the activation count or the stack limit is reached (5.5)
+//   rt.stack_leave (): the matching decrement before each `Return`
+//
+// The operations that exist only at compile time (`std.meta`, `std.build`, `std.target`,
+// reflection) are not here: they are `Direct` calls of their body-less declarations, which the
+// interpreter's host answers.  The verifier's mode for code generation makes such a callee a
+// violation.
+//
+// Positions
+// ---------
+//
+// Every instruction and terminator names one span of the function's span table: `lo` and `hi`,
+// byte offsets from the first byte of the function's declaration, and an optional origin.  An
+// origin is one frame of macro expansion: the span of the call site and the macro's declaration,
+// so a diagnostic can say what a piece of code was expanded from and debug information can
+// describe expanded code.  Many instructions share one span.
+
+import cir.ids.BlockId
+import cir.ids.DeferId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import std.testing
+import types.key.DynMode
+import types.key.TypeId
+import types.key.ValueId
+
+/// How an operand uses its source.
+pub const Operand = enum {
+    /// Reads a place of a copyable type.
+    Copy(PlaceId),
+    /// Reads a place of a type that is not copyable and leaves it moved-out.
+    Move(PlaceId),
+    /// An interned compile-time value.
+    Const(ValueId),
+
+    /// The place the operand reads, `None` for a constant.
+    pub fn place(self: &Operand) ?PlaceId {
+        match *self {
+            .Copy(place) => Some(place),
+            .Move(place) => Some(place),
+            .Const(_) => None,
+        }
+    }
+}
+
+/// One step of a place's path.
+pub const Projection = enum {
+    /// The N-th declared field of a struct or union, capture of a closure, or element of a tuple.
+    Field(u32),
+    /// Payload value N of variant V of an enum, an error set, `?T` or `E!T`: `Payload(V, N)`.
+    Payload(u32, u32),
+    /// The N-th element of an array or slice.
+    ConstIndex(u32),
+    /// The element of an array or slice at the index a local holds.
+    Index(LocalId),
+    /// What a reference or raw pointer points to.
+    Deref,
+}
+
+/// The kinds of borrow `Ref` and `Slice` make.
+pub const BorrowKind = enum(u8) {
+    /// `&p`
+    Shared,
+    /// `&mut p`
+    Exclusive,
+    /// A two-phase `&mut` argument borrow: reserved until the call that takes it (4.4).
+    Reserved,
+
+    /// The word of the text form.
+    pub fn text(self: &BorrowKind) []u8 { name_in(BorrowKind, &BORROW_NAMES, *self) }
+}
+
+const BORROW_NAMES: [_](BorrowKind, []u8) = [
+    (.Shared, ""),
+    (.Exclusive, "mut"),
+    (.Reserved, "reserved"),
+]
+
+/// The operators of `Unary`.
+pub const UnaryOp = enum(u8) {
+    Neg,
+    Not,
+    BitNot,
+
+    /// The mnemonic of the text form.
+    pub fn text(self: &UnaryOp) []u8 { name_in(UnaryOp, &UNARY_NAMES, *self) }
+
+    /// The operator with that mnemonic.
+    pub fn from_text(text: []u8) ?UnaryOp { find_in(UnaryOp, &UNARY_NAMES, text) }
+}
+
+const UNARY_NAMES: [_](UnaryOp, []u8) = [(.Neg, "neg"), (.Not, "not"), (.BitNot, "bit_not")]
+
+/// The operators of `Binary`.
+pub const BinaryOp = enum(u8) {
+    Add,
+    Sub,
+    Mul,
+    AddWrap,
+    SubWrap,
+    MulWrap,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    ShlMask,
+    ShrMask,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+
+    /// The mnemonic of the text form.
+    pub fn text(self: &BinaryOp) []u8 { name_in(BinaryOp, &BINARY_NAMES, *self) }
+
+    /// The operator with that mnemonic.
+    pub fn from_text(text: []u8) ?BinaryOp { find_in(BinaryOp, &BINARY_NAMES, text) }
+
+    /// True for `Eq Ne Lt Le Gt Ge`.
+    pub fn is_comparison(self: &BinaryOp) bool { (*self as u8) >= (BinaryOp.Eq as u8) }
+}
+
+const BINARY_NAMES: [_](BinaryOp, []u8) = [
+    (.Add, "add"),
+    (.Sub, "sub"),
+    (.Mul, "mul"),
+    (.AddWrap, "add_wrap"),
+    (.SubWrap, "sub_wrap"),
+    (.MulWrap, "mul_wrap"),
+    (.Div, "div"),
+    (.Rem, "rem"),
+    (.BitAnd, "bit_and"),
+    (.BitOr, "bit_or"),
+    (.BitXor, "bit_xor"),
+    (.Shl, "shl"),
+    (.Shr, "shr"),
+    (.ShlMask, "shl_mask"),
+    (.ShrMask, "shr_mask"),
+    (.Eq, "eq"),
+    (.Ne, "ne"),
+    (.Lt, "lt"),
+    (.Le, "le"),
+    (.Gt, "gt"),
+    (.Ge, "ge"),
+]
+
+/// The conversions of `Cast`.
+pub const CastKind = enum(u8) {
+    IntWiden,
+    IntTruncate,
+    BoolToInt,
+    EnumToInt,
+    IntToFloat,
+    FloatToInt,
+    FloatWiden,
+    FloatNarrow,
+    BitCast,
+    ToRange,
+    FromRange,
+    Distinct,
+    RefToRaw,
+    PtrToPtr,
+    PtrToInt,
+    IntToPtr,
+    MutToShared,
+    ArrayToSlice,
+    SliceToPtr,
+    FnToPtr,
+
+    /// The mnemonic of the text form.
+    pub fn text(self: &CastKind) []u8 { name_in(CastKind, &CAST_NAMES, *self) }
+
+    /// The conversion with that mnemonic.
+    pub fn from_text(text: []u8) ?CastKind { find_in(CastKind, &CAST_NAMES, text) }
+}
+
+const CAST_NAMES: [_](CastKind, []u8) = [
+    (.IntWiden, "int_widen"),
+    (.IntTruncate, "int_truncate"),
+    (.BoolToInt, "bool_to_int"),
+    (.EnumToInt, "enum_to_int"),
+    (.IntToFloat, "int_to_float"),
+    (.FloatToInt, "float_to_int"),
+    (.FloatWiden, "float_widen"),
+    (.FloatNarrow, "float_narrow"),
+    (.BitCast, "bit_cast"),
+    (.ToRange, "to_range"),
+    (.FromRange, "from_range"),
+    (.Distinct, "distinct"),
+    (.RefToRaw, "ref_to_raw"),
+    (.PtrToPtr, "ptr_to_ptr"),
+    (.PtrToInt, "ptr_to_int"),
+    (.IntToPtr, "int_to_ptr"),
+    (.MutToShared, "mut_to_shared"),
+    (.ArrayToSlice, "array_to_slice"),
+    (.SliceToPtr, "slice_to_ptr"),
+    (.FnToPtr, "fn_to_ptr"),
+]
+
+/// The kinds of run-time failure the range analysis rules out (5.2, 5.3).
+pub const ObligationKind = enum(u8) {
+    Overflow,
+    DivisorNonZero,
+    DivisionOverflow,
+    ShiftAmount,
+    Index,
+    SliceBounds,
+    LenEq,
+    RangeFit,
+
+    /// The word of the text form.
+    pub fn text(self: &ObligationKind) []u8 { name_in(ObligationKind, &OBLIGATION_NAMES, *self) }
+
+    /// The kind with that word.
+    pub fn from_text(text: []u8) ?ObligationKind {
+        find_in(ObligationKind, &OBLIGATION_NAMES, text)
+    }
+}
+
+const OBLIGATION_NAMES: [_](ObligationKind, []u8) = [
+    (.Overflow, "overflow"),
+    (.DivisorNonZero, "divisor"),
+    (.DivisionOverflow, "division_overflow"),
+    (.ShiftAmount, "shift"),
+    (.Index, "index"),
+    (.SliceBounds, "slice_bounds"),
+    (.LenEq, "len_eq"),
+    (.RangeFit, "range_fit"),
+]
+
+/// The built-in operations of `Intrinsic`; the module's doc comment gives each one's operands.
+pub const IntrinsicOp = enum(u8) {
+    AtomicLoad,
+    AtomicStore,
+    AtomicSwap,
+    AtomicCmpxchg,
+    AtomicCmpxchgWeak,
+    AtomicAdd,
+    AtomicSub,
+    AtomicAnd,
+    AtomicOr,
+    AtomicXor,
+    AtomicMax,
+    AtomicMin,
+    AtomicFence,
+    BenchState,
+    BenchKeepAddr,
+    CryptoSecureZero,
+    FiberSwitch,
+    FiberTlsSlot,
+    FloatSqrt,
+    FloatFma,
+    FloatFloor,
+    FloatCeil,
+    FloatTrunc,
+    FloatRound,
+    FloatRoundEven,
+    FloatAbs,
+    FloatCopysign,
+    FloatMinimum,
+    FloatMaximum,
+    HeapProcessState,
+    HeapCState,
+    HeapTlsStripe,
+    HeapCFree,
+    HeapCMaxAlign,
+    HintLikely,
+    HintUnlikely,
+    HintAssume,
+    HintPrefetchAt,
+    MathCountOnes,
+    MathLeadingZeros,
+    MathTrailingZeros,
+    MathByteSwap,
+    MathReverseBits,
+    MathValueBarrier,
+    MemLeak,
+    MemUninit,
+    MemCopy,
+    MemSet,
+    MemFromRawParts,
+    MemFromRawPartsMut,
+    SysSpawnAddchdir,
+    SysCLayout,
+    SysErrnoLocation,
+    ThreadSetStackLow,
+    ValgrindRequest,
+    ArchCpuHas,
+    X86Pshufb,
+    X86Crc32c,
+    Aarch64Tbl1,
+    Aarch64Crc32,
+    IntCheckedAdd,
+    IntCheckedSub,
+    IntCheckedMul,
+    IntCheckedDiv,
+    IntCheckedRem,
+    IntSaturatingAdd,
+    IntSaturatingSub,
+    IntSaturatingMul,
+    IntMin,
+    IntMax,
+    IntAddUnchecked,
+    IntSubUnchecked,
+    IntMulUnchecked,
+    PtrAdd,
+    PtrSub,
+    SliceCopyFrom,
+    VecSplat,
+    VecFromArray,
+    VecToArray,
+    VecLane,
+    VecWithLane,
+    VecSelect,
+    VecAll,
+    VecAny,
+    VecCount,
+    VecToBits,
+    VecShuffle,
+    VecReduceAddWrapping,
+    VecReduceMulWrapping,
+    VecReduceMin,
+    VecReduceMax,
+    VecReduceAnd,
+    VecReduceOr,
+    VecReduceXor,
+    VecReduceAdd,
+    VecReduceMul,
+    VecReduceMinimum,
+    VecReduceMaximum,
+    VecLoad,
+    VecStore,
+    RtStackCheck,
+    RtStackLeave,
+
+    /// The `ns.name` of the text form: std's own name for an intrinsic of 10.1.
+    pub fn text(self: &IntrinsicOp) []u8 {
+        for (op, text, _, _) in &INTRINSICS { if op == *self { return text } }
+        ""
+    }
+
+    /// The operation with that name.
+    pub fn from_text(text: []u8) ?IntrinsicOp {
+        for (op, name, _, _) in &INTRINSICS { if name == text { return Some(op) } }
+        None
+    }
+
+    /// The number of operands the operation takes.
+    pub fn arity(self: &IntrinsicOp) usize {
+        for (op, _, count, _) in &INTRINSICS { if op == *self { return count as usize } }
+        0
+    }
+
+    /// True when the operation has a result (its destination is then required).
+    pub fn has_result(self: &IntrinsicOp) bool {
+        for (op, _, _, result) in &INTRINSICS { if op == *self { return result } }
+        false
+    }
+}
+
+// Each operation's name, operand count and whether it has a result.
+const INTRINSICS: [_](IntrinsicOp, []u8, u8, bool) = [
+    (.AtomicLoad, "atomic.load", 2, true),
+    (.AtomicStore, "atomic.store", 3, false),
+    (.AtomicSwap, "atomic.swap", 3, true),
+    (.AtomicCmpxchg, "atomic.cmpxchg", 5, true),
+    (.AtomicCmpxchgWeak, "atomic.cmpxchg_weak", 5, true),
+    (.AtomicAdd, "atomic.add", 3, true),
+    (.AtomicSub, "atomic.sub", 3, true),
+    (.AtomicAnd, "atomic.and", 3, true),
+    (.AtomicOr, "atomic.or", 3, true),
+    (.AtomicXor, "atomic.xor", 3, true),
+    (.AtomicMax, "atomic.max", 3, true),
+    (.AtomicMin, "atomic.min", 3, true),
+    (.AtomicFence, "atomic.fence", 1, false),
+    (.BenchState, "bench.state", 0, true),
+    (.BenchKeepAddr, "bench.keep_addr", 1, false),
+    (.CryptoSecureZero, "crypto.secure_zero", 1, false),
+    (.FiberSwitch, "fiber.switch", 2, false),
+    (.FiberTlsSlot, "fiber.tls_slot", 0, true),
+    (.FloatSqrt, "float.sqrt", 1, true),
+    (.FloatFma, "float.fma", 3, true),
+    (.FloatFloor, "float.floor", 1, true),
+    (.FloatCeil, "float.ceil", 1, true),
+    (.FloatTrunc, "float.trunc", 1, true),
+    (.FloatRound, "float.round", 1, true),
+    (.FloatRoundEven, "float.round_even", 1, true),
+    (.FloatAbs, "float.abs", 1, true),
+    (.FloatCopysign, "float.copysign", 2, true),
+    (.FloatMinimum, "float.minimum", 2, true),
+    (.FloatMaximum, "float.maximum", 2, true),
+    (.HeapProcessState, "heap.process_state", 0, true),
+    (.HeapCState, "heap.c_state", 0, true),
+    (.HeapTlsStripe, "heap.tls_stripe", 0, true),
+    (.HeapCFree, "heap.c_free", 2, false),
+    (.HeapCMaxAlign, "heap.c_max_align", 0, true),
+    (.HintLikely, "hint.likely", 1, true),
+    (.HintUnlikely, "hint.unlikely", 1, true),
+    (.HintAssume, "hint.assume", 1, false),
+    (.HintPrefetchAt, "hint.prefetch_at", 4, false),
+    (.MathCountOnes, "math.count_ones", 1, true),
+    (.MathLeadingZeros, "math.leading_zeros", 1, true),
+    (.MathTrailingZeros, "math.trailing_zeros", 1, true),
+    (.MathByteSwap, "math.byte_swap", 1, true),
+    (.MathReverseBits, "math.reverse_bits", 1, true),
+    (.MathValueBarrier, "math.value_barrier", 1, true),
+    (.MemLeak, "mem.leak", 1, false),
+    (.MemUninit, "mem.uninit", 0, true),
+    (.MemCopy, "mem.copy", 3, false),
+    (.MemSet, "mem.set", 3, false),
+    (.MemFromRawParts, "mem.from_raw_parts", 2, true),
+    (.MemFromRawPartsMut, "mem.from_raw_parts_mut", 2, true),
+    (.SysSpawnAddchdir, "sys.spawn_addchdir", 2, true),
+    (.SysCLayout, "sys.c_layout", 0, true),
+    (.SysErrnoLocation, "sys.errno_location", 0, true),
+    (.ThreadSetStackLow, "thread.set_stack_low", 1, false),
+    (.ValgrindRequest, "valgrind.request", 6, true),
+    (.ArchCpuHas, "arch.cpu_has", 1, true),
+    (.X86Pshufb, "x86.pshufb", 2, true),
+    (.X86Crc32c, "x86.crc32c", 2, true),
+    (.Aarch64Tbl1, "aarch64.tbl1", 2, true),
+    (.Aarch64Crc32, "aarch64.crc32", 2, true),
+    (.IntCheckedAdd, "int.checked_add", 2, true),
+    (.IntCheckedSub, "int.checked_sub", 2, true),
+    (.IntCheckedMul, "int.checked_mul", 2, true),
+    (.IntCheckedDiv, "int.checked_div", 2, true),
+    (.IntCheckedRem, "int.checked_rem", 2, true),
+    (.IntSaturatingAdd, "int.saturating_add", 2, true),
+    (.IntSaturatingSub, "int.saturating_sub", 2, true),
+    (.IntSaturatingMul, "int.saturating_mul", 2, true),
+    (.IntMin, "int.min", 2, true),
+    (.IntMax, "int.max", 2, true),
+    (.IntAddUnchecked, "int.add_unchecked", 2, true),
+    (.IntSubUnchecked, "int.sub_unchecked", 2, true),
+    (.IntMulUnchecked, "int.mul_unchecked", 2, true),
+    (.PtrAdd, "ptr.add", 2, true),
+    (.PtrSub, "ptr.sub", 2, true),
+    (.SliceCopyFrom, "slice.copy_from", 2, false),
+    (.VecSplat, "vec.splat", 1, true),
+    (.VecFromArray, "vec.from_array", 1, true),
+    (.VecToArray, "vec.to_array", 1, true),
+    (.VecLane, "vec.lane", 2, true),
+    (.VecWithLane, "vec.with_lane", 3, true),
+    (.VecSelect, "vec.select", 3, true),
+    (.VecAll, "vec.all", 1, true),
+    (.VecAny, "vec.any", 1, true),
+    (.VecCount, "vec.count", 1, true),
+    (.VecToBits, "vec.to_bits", 1, true),
+    (.VecShuffle, "vec.shuffle", 3, true),
+    (.VecReduceAddWrapping, "vec.reduce_add_wrapping", 1, true),
+    (.VecReduceMulWrapping, "vec.reduce_mul_wrapping", 1, true),
+    (.VecReduceMin, "vec.reduce_min", 1, true),
+    (.VecReduceMax, "vec.reduce_max", 1, true),
+    (.VecReduceAnd, "vec.reduce_and", 1, true),
+    (.VecReduceOr, "vec.reduce_or", 1, true),
+    (.VecReduceXor, "vec.reduce_xor", 1, true),
+    (.VecReduceAdd, "vec.reduce_add", 1, true),
+    (.VecReduceMul, "vec.reduce_mul", 1, true),
+    (.VecReduceMinimum, "vec.reduce_minimum", 1, true),
+    (.VecReduceMaximum, "vec.reduce_maximum", 1, true),
+    (.VecLoad, "vec.load", 1, true),
+    (.VecStore, "vec.store", 2, false),
+    (.RtStackCheck, "rt.stack_check", 0, true),
+    (.RtStackLeave, "rt.stack_leave", 0, false),
+]
+
+/// `d = a`.
+pub const Assign = struct {
+    pub dst: PlaceId,
+    pub src: Operand,
+}
+
+/// `d = &p`, `&mut p` or a reserved `&mut p`.
+pub const Ref = struct {
+    pub dst: PlaceId,
+    pub of: PlaceId,
+    pub kind: BorrowKind,
+}
+
+/// `d` = the address of `p` as a raw pointer.
+pub const RawAddr = struct {
+    pub dst: PlaceId,
+    pub of: PlaceId,
+    pub mutable: bool,
+}
+
+/// `d = p[lo..hi]`, a borrow of `p`; an absent bound is 0 or the length.
+pub const Slice = struct {
+    pub dst: PlaceId,
+    pub of: PlaceId,
+    pub lo: ?Operand,
+    pub hi: ?Operand,
+    /// `Shared` or `Exclusive`.
+    pub kind: BorrowKind,
+}
+
+/// `d = op a`.
+pub const Unary = struct {
+    pub dst: PlaceId,
+    pub op: UnaryOp,
+    pub arg: Operand,
+}
+
+/// `d = a op b`.
+pub const Binary = struct {
+    pub dst: PlaceId,
+    pub op: BinaryOp,
+    pub lhs: Operand,
+    pub rhs: Operand,
+}
+
+/// `d` = `a` converted.
+pub const Cast = struct {
+    pub dst: PlaceId,
+    pub kind: CastKind,
+    pub arg: Operand,
+}
+
+/// What an `Aggregate` builds.
+pub const AggregateKind = enum {
+    Struct,
+    Tuple,
+    Array,
+    /// Variant V of an enum, `?T` or `E!T`.
+    Case(u32),
+    /// A union with its N-th field set.
+    Union(u32),
+    Closure,
+}
+
+/// `d` = a value built from its parts.
+pub const Aggregate = struct {
+    pub dst: PlaceId,
+    pub kind: AggregateKind,
+    pub args: []Operand,
+}
+
+/// `d = [a] ** N`.
+pub const Repeat = struct {
+    pub dst: PlaceId,
+    pub arg: Operand,
+}
+
+/// `d` = the number of elements of the array or slice `p`.
+pub const Len = struct {
+    pub dst: PlaceId,
+    pub of: PlaceId,
+}
+
+/// `d` = the index of the variant `p` holds.
+pub const Discriminant = struct {
+    pub dst: PlaceId,
+    pub of: PlaceId,
+}
+
+/// A member of an interface called through a view, which is the call's first argument.
+pub const Method = struct {
+    /// The member's index in the interface.
+    pub slot: u32,
+    /// The member's function type with the view in the receiver's position.
+    pub sig: TypeId,
+}
+
+/// What a `Call` calls.
+pub const Callee = enum {
+    /// A function reference: a declaration or an instance.
+    Direct(ValueId),
+    /// A function value.
+    Indirect(Operand),
+    Method(Method),
+}
+
+/// `d = callee(a..)`.
+pub const Call = struct {
+    pub dst: ?PlaceId,
+    pub callee: Callee,
+    pub args: []Operand,
+}
+
+/// `d` = a `dyn` view of `a`, whose referent has type `concrete`.
+pub const MakeView = struct {
+    pub dst: PlaceId,
+    pub mode: DynMode,
+    pub arg: Operand,
+    pub concrete: TypeId,
+}
+
+/// `d` = the view `a` as a view of an embedded interface.
+pub const ViewUpcast = struct {
+    pub dst: PlaceId,
+    pub arg: Operand,
+}
+
+/// `d` = the N-th associated constant of the interface of the view `p`.
+pub const ViewConst = struct {
+    pub dst: PlaceId,
+    pub view: PlaceId,
+    pub slot: u32,
+}
+
+/// `d = op(a..)`.
+pub const Intrinsic = struct {
+    pub dst: ?PlaceId,
+    pub op: IntrinsicOp,
+    pub args: []Operand,
+}
+
+/// The next `len` instructions are the call of `defer_id` at this exit.
+pub const Deferred = struct {
+    pub defer_id: DeferId,
+    pub len: u32,
+}
+
+/// An instruction.
+pub const Inst = enum {
+    Assign(Assign),
+    Ref(Ref),
+    RawAddr(RawAddr),
+    Slice(Slice),
+    Unary(Unary),
+    Binary(Binary),
+    Cast(Cast),
+    Aggregate(Aggregate),
+    Repeat(Repeat),
+    Len(Len),
+    Discriminant(Discriminant),
+    Call(Call),
+    MakeView(MakeView),
+    ViewUpcast(ViewUpcast),
+    ViewConst(ViewConst),
+    Intrinsic(Intrinsic),
+    StorageLive(LocalId),
+    StorageDead(LocalId),
+    Deferred(Deferred),
+
+    /// The place the instruction writes its result to.
+    pub fn dst(self: &Inst) ?PlaceId {
+        match *self {
+            .Assign(v) => Some(v.dst),
+            .Ref(v) => Some(v.dst),
+            .RawAddr(v) => Some(v.dst),
+            .Slice(v) => Some(v.dst),
+            .Unary(v) => Some(v.dst),
+            .Binary(v) => Some(v.dst),
+            .Cast(v) => Some(v.dst),
+            .Aggregate(v) => Some(v.dst),
+            .Repeat(v) => Some(v.dst),
+            .Len(v) => Some(v.dst),
+            .Discriminant(v) => Some(v.dst),
+            .Call(v) => v.dst,
+            .MakeView(v) => Some(v.dst),
+            .ViewUpcast(v) => Some(v.dst),
+            .ViewConst(v) => Some(v.dst),
+            .Intrinsic(v) => v.dst,
+            .StorageLive(_) | .StorageDead(_) | .Deferred(_) => None,
+        }
+    }
+
+    /// Appends the operands of the instruction, in the order written; the callee of an indirect
+    /// call comes first.
+    pub fn operands(self: &Inst, out: &mut List(Operand)) AllocError!void {
+        match *self {
+            .Assign(v) => out.push(v.src)?,
+            .Slice(v) => {
+                if v.lo is Some(lo) { out.push(lo)? }
+                if v.hi is Some(hi) { out.push(hi)? }
+            },
+            .Unary(v) => out.push(v.arg)?,
+            .Binary(v) => {
+                out.push(v.lhs)?
+                out.push(v.rhs)?
+            },
+            .Cast(v) => out.push(v.arg)?,
+            .Aggregate(v) => for arg in v.args { out.push(arg)? },
+            .Repeat(v) => out.push(v.arg)?,
+            .Call(v) => {
+                if v.callee is .Indirect(target) { out.push(target)? }
+                for arg in v.args { out.push(arg)? }
+            },
+            .MakeView(v) => out.push(v.arg)?,
+            .ViewUpcast(v) => out.push(v.arg)?,
+            .Intrinsic(v) => for arg in v.args { out.push(arg)? },
+            .Ref(_) |
+                .RawAddr(_) |
+                .Len(_) |
+                .Discriminant(_) |
+                .ViewConst(_) |
+                .StorageLive(_) |
+                .StorageDead(_) |
+                .Deferred(_) => {},
+        }
+    }
+
+    /// Appends the places the instruction mentions: its destination, then the others in the
+    /// order of its operands.
+    pub fn places(self: &Inst, out: &mut List(PlaceId)) AllocError!void {
+        if self.dst() is Some(dst) { out.push(dst)? }
+        match *self {
+            .Assign(v) => push_operand_place(out, &v.src)?,
+            .Ref(v) => out.push(v.of)?,
+            .RawAddr(v) => out.push(v.of)?,
+            .Slice(v) => {
+                out.push(v.of)?
+                if v.lo is Some(lo) { push_operand_place(out, &lo)? }
+                if v.hi is Some(hi) { push_operand_place(out, &hi)? }
+            },
+            .Unary(v) => push_operand_place(out, &v.arg)?,
+            .Binary(v) => {
+                push_operand_place(out, &v.lhs)?
+                push_operand_place(out, &v.rhs)?
+            },
+            .Cast(v) => push_operand_place(out, &v.arg)?,
+            .Aggregate(v) => push_operand_places(out, v.args)?,
+            .Repeat(v) => push_operand_place(out, &v.arg)?,
+            .Len(v) => out.push(v.of)?,
+            .Discriminant(v) => out.push(v.of)?,
+            .Call(v) => {
+                if v.callee is .Indirect(target) { push_operand_place(out, &target)? }
+                push_operand_places(out, v.args)?
+            },
+            .MakeView(v) => push_operand_place(out, &v.arg)?,
+            .ViewUpcast(v) => push_operand_place(out, &v.arg)?,
+            .ViewConst(v) => out.push(v.view)?,
+            .Intrinsic(v) => push_operand_places(out, v.args)?,
+            .StorageLive(_) | .StorageDead(_) | .Deferred(_) => {},
+        }
+    }
+}
+
+/// `if a { goto on_true } else { goto on_false }`.
+pub const Branch = struct {
+    pub cond: Operand,
+    pub on_true: BlockId,
+    pub on_false: BlockId,
+}
+
+/// One arm of a `SwitchInt`.
+pub const IntArm = struct {
+    pub value: ValueId,
+    pub target: BlockId,
+}
+
+/// A jump on an integer.
+pub const SwitchInt = struct {
+    pub value: Operand,
+    pub arms: []IntArm,
+    pub default: BlockId,
+}
+
+/// One arm of a `SwitchCase`.
+pub const CaseArm = struct {
+    pub variant: u32,
+    pub target: BlockId,
+}
+
+/// A jump on the variant a place holds.
+pub const SwitchCase = struct {
+    pub of: PlaceId,
+    pub arms: []CaseArm,
+    pub default: ?BlockId,
+}
+
+/// How a block ends.
+pub const Terminator = enum {
+    Goto(BlockId),
+    Branch(Branch),
+    SwitchInt(SwitchInt),
+    SwitchCase(SwitchCase),
+    Return,
+    Unreachable,
+
+    /// The operand the terminator reads, when it reads one.
+    pub fn operand(self: &Terminator) ?Operand {
+        match *self {
+            .Branch(v) => Some(v.cond),
+            .SwitchInt(v) => Some(v.value),
+            .Goto(_) | .SwitchCase(_) | .Return | .Unreachable => None,
+        }
+    }
+
+    /// Appends the places the terminator mentions.
+    pub fn places(self: &Terminator, out: &mut List(PlaceId)) AllocError!void {
+        match *self {
+            .Branch(v) => push_operand_place(out, &v.cond)?,
+            .SwitchInt(v) => push_operand_place(out, &v.value)?,
+            .SwitchCase(v) => out.push(v.of)?,
+            .Goto(_) | .Return | .Unreachable => {},
+        }
+    }
+
+    /// Appends the blocks control may go to, in the order the terminator names them; a block
+    /// named twice is appended twice.
+    pub fn targets(self: &Terminator, out: &mut List(BlockId)) AllocError!void {
+        match *self {
+            .Goto(target) => out.push(target)?,
+            .Branch(v) => {
+                out.push(v.on_true)?
+                out.push(v.on_false)?
+            },
+            .SwitchInt(v) => {
+                for arm in v.arms { out.push(arm.target)? }
+                out.push(v.default)?
+            },
+            .SwitchCase(v) => {
+                for arm in v.arms { out.push(arm.target)? }
+                if v.default is Some(target) { out.push(target)? }
+            },
+            .Return | .Unreachable => {},
+        }
+    }
+}
+
+fn push_operand_place(out: &mut List(PlaceId), operand: &Operand) AllocError!void {
+    if operand.place() is Some(place) { out.push(place)? }
+}
+
+fn push_operand_places(out: &mut List(PlaceId), operands: []Operand) AllocError!void {
+    for operand in operands { push_operand_place(out, &operand)? }
+}
+
+// The text of `value` in a table of names.
+fn name_in(comptime E: type, table: [](E, []u8), value: E) []u8 {
+    for (candidate, name) in table { if candidate == value { return name } }
+    ""
+}
+
+// The value named `name` in a table of names.
+fn find_in(comptime E: type, table: [](E, []u8), name: []u8) ?E {
+    for (candidate, text) in table { if text == name { return Some(candidate) } }
+    None
+}
+
+// True when every variant of `E` has one name in `table` and no two share a name.
+fn names_cover(comptime E: type, table: [](E, []u8)) bool {
+    if table.len != E.variants.len { return false }
+    for (value, name) in table {
+        if find_in(E, table, name) != Some(value) { return false }
+        if name_in(E, table, value) != name { return false }
+    }
+    true
+}
+
+test "every operator, conversion and obligation has one name" {
+    expect names_cover(BorrowKind, &BORROW_NAMES)
+    expect names_cover(UnaryOp, &UNARY_NAMES)
+    expect names_cover(BinaryOp, &BINARY_NAMES)
+    expect names_cover(CastKind, &CAST_NAMES)
+    expect names_cover(ObligationKind, &OBLIGATION_NAMES)
+}
+
+test "every intrinsic operation has one name, read back" {
+    testing.expect_eq(IntrinsicOp.variants.len, INTRINSICS.len)?
+    for (op, name, _, _) in &INTRINSICS {
+        testing.expect_eq(Some(op), IntrinsicOp.from_text(name))?
+        testing.expect_eq([]u8, name, op.text())?
+    }
+    testing.expect_eq(5usize, IntrinsicOp.AtomicCmpxchg.arity())?
+    expect not IntrinsicOp.MemCopy.has_result()
+}
+
+test "comparisons are the last operators" {
+    expect BinaryOp.Eq.is_comparison() and BinaryOp.Ge.is_comparison()
+    expect not BinaryOp.ShrMask.is_comparison()
+}

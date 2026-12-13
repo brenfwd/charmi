@@ -1,0 +1,136 @@
+// cir.side: what the analyses learn about a function, kept beside it.
+//
+// Exports, each imported by name (`import cir.side.Proofs`): `Proofs`, `Proof`, `Defers`,
+// `Decision`, `Executed`, `executed`.
+//
+// No instruction is rewritten after lowering.  The range analysis answers every obligation in a
+// `Proofs` table and the linearity analysis decides every `Deferred` group in a `Defers` table;
+// the back ends and the interpreter read the function together with its tables.  A table belongs
+// to the function it was made for: it is indexed by that function's ids.
+//
+// A block has two walks.  `Function.block_insts` gives every instruction, groups included
+// whether they run or not: what the analyses read.  `executed` gives, with a `Defers` table, only
+// what runs: neither the `Deferred` markers nor the groups decided `Skip`.  A reader that
+// executes or emits code uses the second and never sees a `Deferred`.
+
+import base.bitset.BitSet
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.ObligationId
+import cir.inst.Inst
+
+/// The answer to one obligation.
+pub const Proof = enum(u8) {
+    /// The failure cannot happen: the operation is emitted without a check.
+    Proven,
+    /// An `Overflow` that is not proven outside `@no_trap`: the operation traps when it fails
+    /// (5.2).  No other obligation has this answer.
+    Traps,
+    /// Not proven where it must be: the analysis reported the error.  Code generation never
+    /// sees a function with this answer.
+    Reported,
+}
+
+/// The answers to the obligations of one function, indexed by `ObligationId`.
+pub const Proofs = linear struct {
+    answers: List(Proof),
+
+    /// A table for `function` with every answer `fill`.
+    pub fn init(alloc: Allocator, function: &Function, fill: Proof) Stop!Proofs {
+        var answers = List(Proof).init(alloc)
+        errdefer answers.deinit()
+        for _ in 0..function.obligations().len { answers.push(fill)? }
+        Ok(Proofs { answers })
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: Proofs) void {
+        let Proofs { answers } = self
+        answers.deinit()
+    }
+
+    /// The number of answers: the number of obligations of the function.
+    pub fn len(self: &Proofs) usize { self.answers.len() }
+
+    /// The answer to obligation `id`; `Reported` for an id of another function.
+    pub fn get(self: &Proofs, id: ObligationId) Proof {
+        if self.answers.get(id.raw() as usize) is Some(answer) { return *answer }
+        Proof.Reported
+    }
+
+    /// Records the answer to obligation `id`.
+    pub fn set(self: &mut Proofs, id: ObligationId, proof: Proof) void {
+        if self.answers.get_mut(id.raw() as usize) is Some(answer) { *answer = proof }
+    }
+}
+
+/// What happens to one `Deferred` group at its exit (4.6).
+pub const Decision = enum(u8) {
+    /// The values the call names were consumed before the exit: the group does not run.
+    Skip,
+    /// The values are live: the group runs.
+    Run,
+}
+
+/// The decisions for the `Deferred` groups of one function, indexed by the `InstId` of each
+/// group's `Deferred` instruction.
+pub const Defers = linear struct {
+    run: BitSet,
+
+    /// A table for `function` with every group decided `fill`.
+    pub fn init(alloc: Allocator, function: &Function, fill: Decision) Stop!Defers {
+        var run = BitSet.init(alloc, function.insts().len as usize)?
+        if fill == .Run { run.fill() }
+        Ok(Defers { run })
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: Defers) void {
+        let Defers { run } = self
+        run.deinit()
+    }
+
+    /// The decision for the group that the `Deferred` instruction `at` opens.
+    pub fn get(self: &Defers, at: InstId) Decision {
+        if self.run.contains(at.raw() as usize) { Decision.Run } else { Decision.Skip }
+    }
+
+    /// Records the decision for the group that the `Deferred` instruction `at` opens.
+    pub fn set(self: &mut Defers, at: InstId, decision: Decision) void {
+        if decision == .Run {
+            _ = self.run.insert(at.raw() as usize)
+        } else {
+            _ = self.run.remove(at.raw() as usize)
+        }
+    }
+}
+
+/// The instructions of a block that execute, in order: `for id in executed(..) { .. }`.
+pub const Executed = struct {
+    function: &Function,
+    defers: &Defers,
+    // The numbers of the next instruction of the block and of the one after its last.
+    at: u32,
+    end: u32,
+
+    /// The next instruction that executes; `None` at the block's terminator.
+    pub fn next(self: &mut Executed) ?InstId {
+        while self.at < self.end {
+            let id = InstId.try_from(self.at) ?? return None
+            self.at += 1
+            let Inst.Deferred(group) = self.function.inst(id) else { return Some(id) }
+            if self.defers.get(id) == .Skip { self.at = self.at.saturating_add(group.len) }
+        }
+        None
+    }
+}
+
+/// The instructions of `block` that execute under the decisions `defers`: no `Deferred` marker,
+/// and no instruction of a group decided `Skip`.
+pub fn executed(function: &Function, block: BlockId, defers: &Defers) Executed {
+    let insts = function.block_insts(block)
+    let first = insts.first.raw()
+    Executed { function, defers, at: first, end: first + insts.len }
+}
