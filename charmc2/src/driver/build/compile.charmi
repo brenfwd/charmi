@@ -66,17 +66,21 @@ pub const Outcome = linear struct {
 
 /// Compiles the program `session` has loaded: its object is in `alloc`.  The diagnostics are
 /// in the report; a program without a `main` is a bug of the caller (the entry's diagnostic is
-/// the driver's).
+/// the driver's).  When the search for the program's functions stops, `culprit` is the path of
+/// the function whose code it was asking for.
 pub fn compile(
     @noescape session: &mut Session,
     pool: &mut Pool,
     start_up: bool,
     alloc: Allocator,
+    culprit: &mut List(u8),
 ) Stop!Outcome {
     let module = session.entry_module() ?? return Err(.Unimplemented)
     var reached = Reached.init(alloc)
     defer reached.deinit()
-    let main = find_and_reach(session, pool, module, start_up, &mut reached)?
+    let found = find_and_reach(session, pool, module, start_up, &mut reached)
+    if found is Err(_) { name_culprit(session, &reached, culprit)? }
+    let main = found?
     let report = session.report(pool)?
     let Some(main) = main else { return Ok(Outcome { report, object: None }) }
     if report.failed() { return Ok(Outcome { report, object: None }) }
@@ -87,6 +91,18 @@ pub fn compile(
         return Err(stop)
     }
     Ok(Outcome { report, object: Some(object) })
+}
+
+// Writes the path of the item the search was at into `culprit`.
+fn name_culprit(@noescape session: &Session, reached: &Reached, culprit: &mut List(u8)) Stop!void {
+    let Some(item) = reached.at else { return Ok() }
+    let host = session.host()
+    let decl = match item {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
+    host.decls.write_path(decl, host.symbols, culprit)?
+    Ok()
 }
 
 // The `main` of `module` and the items it reaches; their `body` results are computed.
@@ -149,6 +165,8 @@ const TableSpan = struct {
 // What a program's code reaches: the functions with code, in discovery order, `main` first, and
 // the method tables of its `dyn` views.
 const Reached = struct {
+    /// The item whose code the search asked for last.
+    at: ?Item,
     items: List(Item),
     tables: List(TableSpan),
     methods: List(FnRef),
@@ -157,6 +175,7 @@ const Reached = struct {
 
     fn init(alloc: Allocator) Reached {
         Reached {
+            at: None,
             items: List(Item).init(alloc),
             tables: List(TableSpan).init(alloc),
             methods: List(FnRef).init(alloc),
@@ -185,7 +204,7 @@ const Reached = struct {
     }
 
     fn deinit(self: Reached) void {
-        let Reached { items, tables, methods, consts, embeds } = self
+        let Reached { at: _, items, tables, methods, consts, embeds } = self
         items.deinit()
         tables.deinit()
         methods.deinit()
@@ -218,6 +237,7 @@ fn reachable(db: &Db(Host), main: Main, start_up: bool, out: &mut Reached) Stop!
         if next < out.items.len() {
             let item = *(out.items.get(next) ?? break)
             next += 1
+            out.at = Some(item)
             let code = db.get(Body, item)?
             for function in code.functions {
                 enqueue_callees(db, &types, &entry, function, &mut seen, out, &mut wanted)?
@@ -385,8 +405,7 @@ fn object_of(
     entry.parts(&mut functions)?
     defer var tables = reached.defs(ctx.alloc())?
     defer let bytes = program_object(
-        ctx,
-        host,
+        db,
         &types,
         host.layouts,
         functions.as_slice(),
