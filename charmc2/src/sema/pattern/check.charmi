@@ -30,6 +30,8 @@ import diag.diagnostic.message_of
 import index.scope
 import sema.ctx.cx.Cx
 import sema.ctx.frames.Binding
+import sema.pattern.deconstruct.copy
+import sema.pattern.deconstruct.declared_fields
 import sema.pattern.usefulness.Deep
 import sema.pattern.words.Report
 import sema.pattern.words.invalid
@@ -41,6 +43,7 @@ import sema.tt.ids.PatId
 import sema.tt.pat.Bind
 import sema.tt.pat.BindMode
 import sema.tt.pat.CasePat
+import sema.tt.pat.FieldPat
 import sema.tt.pat.Pat
 import sema.tt.pat.RangePat
 import sema.tt.pat.StructPat
@@ -50,7 +53,9 @@ import sema.tt.tree.LocalKind
 import syntax.tree.Node
 import syntax.view.CallView
 import syntax.view.FieldView
+import syntax.view.HeadedView
 import syntax.view.NamedView
+import types.facts.Field
 import types.key.ERROR
 import types.key.ERR_CASE
 import types.key.IntKind
@@ -63,7 +68,7 @@ import types.key.TypeId
 import types.key.ValueId
 
 /// The most nested patterns the checker follows.
-const NESTING: u32 = 64
+const NESTING: u32 = 32
 
 /// A checked pattern site.
 pub const Checked = struct {
@@ -785,5 +790,156 @@ fn struct_pattern(
     ty: TypeId,
     mode: BindMode,
 ) Deep!PatId {
-    Err(Deep.Stop(cx.unimplemented("struct patterns")))
+    defer var items = List(Node).init(cx.scratch())
+    let Some(head) = struct_head(cx, node, &mut items)? else {
+        return Ok(cx.pat(ty, node, Pat.Error)?)
+    }
+    let Some(declared) = struct_fields(cx, cx.scratch(), head, ty)? else {
+        let found = struct_text(cx, cx.scratch(), head)?
+        let help = "write a struct pattern for the matched type, or bind the value with a name"
+        mismatch(cx, node, ty, found, Some(help))?
+        return Ok(cx.pat(ty, node, Pat.Error)?)
+    }
+    defer var parts = List(FieldPat).init(cx.scratch())
+    var has_rest = false
+    var failed = false
+    for item in items.as_slice() {
+        if cx.source().syntax.kind(item) == .Rest {
+            has_rest = true
+            continue
+        }
+        match field_pattern(cx, names, item, ty, declared, parts.as_slice(), mode)? {
+            Some(made) => parts.push(made)?,
+            None => { failed = true },
+        }
+    }
+    if failed { return Ok(cx.pat(ty, node, Pat.Error)?) }
+    let all = in_declared_order(cx, cx.scratch(), node, declared, parts.as_slice())?
+    Ok(cx.pat(ty, node, Pat.Struct(StructPat { fields: all, has_rest }))?)
+}
+
+// Every declared field with a pattern, in declaration order: the unwritten ones are wildcards
+// (a struct pattern needs no `..`: the installed compiler takes absent fields as `_`).
+fn in_declared_order(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    node: Node,
+    declared: []Field,
+    written: []FieldPat,
+) Stop![]FieldPat {
+    defer var out = List(FieldPat).init(alloc)
+    for (i, each) in declared.enumerate() {
+        let index = i.truncate(u32)
+        let pat = written_pat(written, index) ?? cx.pat(each.ty, node, Pat.Wild)?
+        out.push(FieldPat { field: index, pat })?
+    }
+    copy(alloc, FieldPat, out.as_slice())
+}
+
+// The pattern written for the field `index`.
+fn written_pat(written: []FieldPat, index: u32) ?PatId {
+    for each in written {
+        if each.field == index { return Some(each.pat) }
+    }
+    None
+}
+
+// The type name of the struct pattern `node`, its field patterns pushed to `items`.
+fn struct_head(@noescape cx: &mut Cx, node: Node, items: &mut List(Node)) Stop!?Node {
+    let syn = cx.source().syntax
+    let view = HeadedView.from(syn, node, .StructPat) ?? return Ok(None)
+    let head = view.head() ?? return Ok(None)
+    for item in view.items() { items.push(item)? }
+    Ok(Some(head))
+}
+
+// "struct pattern `P`", for the mismatch report.
+fn struct_text(@noescape cx: &mut Cx, alloc: Allocator, head: Node) Stop![]u8 {
+    let syn = cx.source().syntax
+    let shown = copy(alloc, u8, syn.token_text(syn.main_token(head)))?
+    Ok(message_of(alloc, fmt("struct pattern `{}`", shown).to_string(alloc)))
+}
+
+// The declared fields of the struct `ty` when the pattern's head `head` names it.
+fn struct_fields(@noescape cx: &mut Cx, alloc: Allocator, head: Node, ty: TypeId) Stop!?[]Field {
+    if not names_type(cx, head, ty)? { return Ok(None) }
+    cx.ensure_facts(ty)?
+    declared_fields(cx, alloc, ty)
+}
+
+// One `name`, `name: pattern` or `var name` of a struct pattern; `None` after a report.
+@recursive(max_depth = NESTING)
+fn field_pattern(
+    @noescape cx: &mut Cx,
+    names: &mut List(scope.LocalId),
+    item: Node,
+    ty: TypeId,
+    declared: []Field,
+    seen: []FieldPat,
+    mode: BindMode,
+) Deep!?FieldPat {
+    let syn = cx.source().syntax
+    let Some(view) = NamedView.from(syn, item, .FieldPat) else { return Ok(None) }
+    let name = cx.ctx().symbols.intern(syn.token_text(view.name()))?
+    let Some(index) = field_index(declared, name) else {
+        unknown_field(cx, item, ty, name)?
+        return Ok(None)
+    }
+    for each in seen {
+        if each.field == index.truncate(u32) {
+            repeated_field(cx, item, name)?
+            return Ok(None)
+        }
+    }
+    let field_ty = (declared.get(index) ?? return Ok(None)).ty
+    let pat = match view.value() {
+        Some(inner) => pattern(cx, names, inner, field_ty, mode)?,
+        None => bind_name(cx, names, item, field_ty, mode, view.is_var())?,
+    }
+    Ok(Some(FieldPat { field: index.truncate(u32), pat }))
+}
+
+// The declaration index of the field `name`.
+fn field_index(declared: []Field, name: Sym) ?usize {
+    for (i, each) in declared.enumerate() {
+        if each.name == name { return Some(i) }
+    }
+    None
+}
+
+// N0003: a field the struct does not have.
+fn unknown_field(@noescape cx: &mut Cx, item: Node, ty: TypeId, name: Sym) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let message = message_of(
+        alloc,
+        fmt("no field `{}` on type `{}`", cx.ctx().symbols.text(name), shown).to_string(alloc),
+    )
+    let help = "use one of the struct's field names, or remove this field from the pattern"
+    Report {
+        code: .UnknownField,
+        at: item,
+        label: "unknown field",
+        message,
+        help: Some(help)
+    }.send(cx)
+}
+
+// T0201: a field named twice.
+fn repeated_field(@noescape cx: &mut Cx, item: Node, name: Sym) Stop!void {
+    let alloc = cx.scratch()
+    let message = message_of(
+        alloc,
+        fmt(
+            "field `{}` appears more than once in the pattern",
+            cx.ctx().symbols.text(name),
+        ).to_string(alloc),
+    )
+    invalid(
+        cx,
+        item,
+        message,
+        "duplicate field",
+        Some("name each field once and remove the repeated one"),
+    )
 }
