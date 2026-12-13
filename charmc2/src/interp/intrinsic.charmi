@@ -65,6 +65,8 @@ import interp.trap.ArithOp
 import interp.trap.Halt
 import interp.trap.Lengths
 import interp.vector
+import interp.vector.CHECKED_NO_OPTION
+import interp.vector.give
 import types.key.NONE_CASE
 import types.key.SOME_CASE
 import types.key.TypeId
@@ -201,12 +203,6 @@ fn on_vector(m: &Machine, v: &IntrinsicCode) bool { not operand(m, v, 0).scalar.
 fn value(m: &mut Machine, v: &IntrinsicCode, index: u32) Halt!Val {
     let part = operand(m, v, index)
     m.read(part.arg, part.scalar)
-}
-
-// Writes the scalar result `bits`.
-fn give(m: &mut Machine, v: &IntrinsicCode, bits: u128) Halt!void {
-    let Some(dst) = v.dst else { return Ok() }
-    m.write(dst, v.scalar, Reg { bits: arith.wrap(v.scalar, bits), prov: 0, set: true })
 }
 
 // The size of what a pointer or slice of type `ty` points to.
@@ -446,6 +442,24 @@ fn bits_of(m: &mut Machine, v: &IntrinsicCode) Halt!void {
     give(m, v, ops.bits_op(v.op, scalar, value(m, v, 0)?.bits))
 }
 
+// Copies `count` elements of the type the first operand points to from `src` to `dst`.
+fn copy_elements(
+    m: &mut Machine,
+    ctx: &Ctx,
+    env: Env,
+    v: &IntrinsicCode,
+    dst: Val,
+    src: Val,
+    count: u64,
+) Halt!void {
+    let len = count.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
+    if len == 0 { return Ok() }
+    let from = m.resolve(src.bits.truncate(u64), src.prov, len, false)?
+    let to = m.resolve(dst.bits.truncate(u64), dst.prov, len, true)?
+    m.image.memory.move_bytes(to, from, len)
+    Ok()
+}
+
 fn uninit_value(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
     let Some(dst) = v.dst else { return Ok() }
     if dst.reg { return m.write(dst, v.scalar, Reg { bits: 0, prov: 0, set: false }) }
@@ -461,11 +475,7 @@ fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
             let dst = value(m, v, 0)?
             let src = value(m, v, 1)?
             let n = value(m, v, 2)?.bits.truncate(u64)
-            let len = n.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
-            if len == 0 { return Ok() }
-            let from = m.resolve(src.bits.truncate(u64), src.prov, len, false)?
-            let to = m.resolve(dst.bits.truncate(u64), dst.prov, len, true)?
-            m.image.memory.move_bytes(to, from, len)
+            copy_elements(m, ctx, env, v, dst, src, n)?
         },
         .MemSet => {
             let dst = value(m, v, 0)?
@@ -487,11 +497,7 @@ fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
             if dst_len != src_len {
                 return Err(m.fail(.LenEq(Lengths { dst: dst_len, src: src_len })))
             }
-            let len = dst_len.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
-            if len == 0 { return Ok() }
-            let from = m.resolve(src.bits.truncate(u64), src.prov, len, false)?
-            let to = m.resolve(dst.bits.truncate(u64), dst.prov, len, true)?
-            m.image.memory.move_bytes(to, from, len)
+            copy_elements(m, ctx, env, v, dst, src, dst_len)?
         },
         _ => {
             // `mem.from_raw_parts(p, n)` and its `_mut` form.
@@ -532,12 +538,7 @@ fn checked(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
     let b = value(m, v, 1)?.bits
     let result = arith.binary(ops.checked_op(v.op), scalar, a, b).ok()
     let Some(dst) = v.dst else { return Ok() }
-    let repr = m.image.reprs.get(ctx, env, v.ty)?
-    let .Tagged(tag) = repr.shape else {
-        return Err(.Stopped(ctx.bug("interp: a checked operation whose result is no option")))
-    }
-    let at = m.locate(dst.at, repr.size, true)?
-    m.image.memory.mark(at, repr.size, false)
+    let (tag, at) = m.tagged_result(ctx, env, dst.at, v.ty, CHECKED_NO_OPTION)?
     if result is Some(bits) {
         m.image.memory.store(at, tag.bytes as u64, SOME_CASE as u128)
         m.image.memory.store(at + tag.payload, scalar.bytes as u64, bits)
