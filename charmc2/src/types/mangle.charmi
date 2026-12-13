@@ -1,0 +1,481 @@
+// types.mangle: the names of symbols.
+//
+// Exports, each imported by name (`import types.mangle.Mangler`): `Mangler` (writes a symbol),
+// `demangle` with `Demangled` (reads one), `PROGRAM_MAIN`, `MAIN_ENTRY`, `LIMIT`.
+//
+// A symbol is a function of a declaration's path and an instance's arguments, never of an id,
+// so it is the same in every session; two different functions, instances or frozen objects
+// never have the same symbol.  It is readable as it stands:
+//
+//     symbol   = "charmi." modules ":" modules "." items [ "(" [ arguments ] ")" ]
+//              | "charmi." modules ":" modules "." items "(#" hash ")"
+//              | "charmi:frozen." hash
+//     modules  = the package and the modules of the path, as `base.decl` writes them
+//     items    = the items of the path, as `base.decl` writes them
+//     arguments
+//              = the values of the instance in the text form of `types.text`, separated by `,`
+//     hash     = 32 hexadecimal digits: a stable hash
+//
+// All of it is written tight: no space after a comma, `~` for any other space, `$` for `@`, and
+// inside a quoted name or string `\x20`, `\x7e`, `\x24` and `\x40` for a space, `~`, `$` and
+// `@`.  A symbol therefore holds no space and no `@` (which a linker reads as a version), and
+// what stands in it reads back.
+//
+//     std.env::report                    charmi.std.env:std.env.report
+//     app.main::outer.closure#1          charmi.app.main:app.main.outer.closure#1
+//     app.main::id((u8, bool))           charmi.app.main:app.main.id((u8,bool))
+//     app.main::id(&mut app.main::Point) charmi.app.main:app.main.id(&mut~app.main::Point)
+//
+// An instance whose arguments would make the symbol longer than `LIMIT` has the stable hash of
+// the instance in their place.  A frozen object is named by the stable hash of its value: two
+// objects of equal type and content are one symbol.
+//
+// Three kinds of names are not made here and are never changed: `PROGRAM_MAIN`, `MAIN_ENTRY`,
+// and the names a program gives with `@export` and `extern`.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.hash.Fingerprint
+import base.stop.Stop
+import std.mem
+import std.str
+import std.testing
+import types.grow.Grower
+import types.key.FnRef
+import types.key.InstanceId
+import types.key.ValueId
+import types.kit.Kit
+import types.pool.Pool
+import types.read.Reader
+import types.text.Printer
+
+/// The symbol of the program's `main` function.
+pub const PROGRAM_MAIN: []u8 = "charmi.main"
+
+/// The symbol of the function the start-up code calls: it makes the environment, calls the
+/// program's `main` and reports the error that leaves it.
+pub const MAIN_ENTRY: []u8 = "charmi:main"
+
+/// The longest symbol that holds an instance's arguments, in bytes; a longer one holds the
+/// instance's stable hash instead.
+pub const LIMIT: usize = 240
+
+const PREFIX = "charmi."
+const FROZEN_PREFIX = "charmi:frozen."
+const HASH_DIGITS: usize = 32
+const QUOTE: u8 = b'"'
+const BACKSLASH: u8 = b'\\'
+
+// How a byte that the tight form reserves is written inside a quoted name or a string.
+fn escape_of(byte: u8) ?[]u8 {
+    match byte {
+        b' ' => Some("\\x20"),
+        b'~' => Some("\\x7e"),
+        b'$' => Some("\\x24"),
+        b'@' => Some("\\x40"),
+        _ => None,
+    }
+}
+
+// Appends `text`, a path or values of the text form, written tight.
+fn push_tight(out: &mut List(u8), text: []u8) AllocError!void {
+    var after_comma = false
+    var at: usize = 0
+    while text.get(at) is Some(next) {
+        let byte = *next
+        at += 1
+        if byte == QUOTE {
+            out.push(QUOTE)?
+            at = push_tight_string(out, text, at)?
+        } else if byte != b' ' {
+            out.push(if byte == b'@' { b'$' } else { byte })?
+        } else if not after_comma {
+            out.push(b'~')?
+        }
+        after_comma = byte == b','
+    }
+}
+
+// Appends the rest of the quoted name or string of `text` whose opening quote stands before
+// `at`, its closing quote included; the position after it.
+fn push_tight_string(out: &mut List(u8), text: []u8, start: usize) AllocError!usize {
+    var at = start
+    while text.get(at) is Some(next) {
+        let byte = *next
+        at += 1
+        if escape_of(byte) is Some(escape) {
+            out.extend_from_slice(escape)?
+            continue
+        }
+        out.push(byte)?
+        if byte == QUOTE { break }
+        // What a backslash escapes is copied with it: a quote there ends nothing.
+        if byte == BACKSLASH and text.get(at) is Some(escaped) {
+            out.push(*escaped)?
+            at += 1
+        }
+    }
+    Ok(at)
+}
+
+// Appends the text that `tight` was written from, but for the space after a comma.
+fn push_loose(out: &mut List(u8), tight: []u8) AllocError!void {
+    for byte in tight {
+        out.push(
+            match byte {
+                b'~' => b' ',
+                b'$' => b'@',
+                _ => byte,
+            },
+        )?
+    }
+}
+
+/// Writes symbols.  It reads the pool and the declarations and keeps nothing; its scratch
+/// memory is the job's.
+pub const Mangler = struct {
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+
+    /// A writer of the session's symbols for the job of `ctx`.
+    pub fn init(ctx: &Ctx, pool: &Pool, decls: &Decls) Mangler { Mangler { ctx, pool, decls } }
+
+    /// Appends the symbol of the function `target` to `out`.  The program's `main` and exported
+    /// functions are not named here.
+    pub fn write_fn(self: &Mangler, out: &mut List(u8), target: FnRef) Stop!void {
+        let start = out.len()
+        match target {
+            .Decl(decl) => self.write_path(out, decl),
+            .Instance(instance) => {
+                let key = self.pool.instance_key(instance)
+                self.write_path(out, key.template)?
+                let before_arguments = out.len()
+                out.push(b'(')?
+                self.write_arguments(out, instance)?
+                out.push(b')')?
+                if out.len() - start <= LIMIT { return Ok() }
+                out.truncate(before_arguments)
+                out.extend_from_slice("(#")?
+                out.extend_from_slice(&self.pool.stable_hash(instance).to_hex())?
+                out.push(b')')?
+                Ok()
+            },
+        }
+    }
+
+    /// Appends the symbol of the frozen object that holds `value` to `out`.
+    pub fn write_frozen(self: &Mangler, out: &mut List(u8), value: ValueId) Stop!void {
+        out.extend_from_slice(FROZEN_PREFIX)?
+        out.extend_from_slice(&self.pool.stable_hash(value).to_hex())?
+        Ok()
+    }
+
+    // `charmi.MODULES:MODULES.ITEMS` for the item `decl`.
+    fn write_path(self: &Mangler, out: &mut List(u8), decl: DeclId) Stop!void {
+        var module = decl
+        while self.decls.segment(module).kind == .Item or
+            self.decls.segment(module).kind == .Unnamed {
+            module = self.decls.parent(module)
+                ?? return Err(self.ctx.bug("types.mangle: an item outside every package"))
+        }
+        if module == decl { return Err(self.ctx.bug("types.mangle: a symbol for a module")) }
+        defer var path = List(u8).init(self.ctx.alloc())
+        self.decls.write_path(module, self.ctx.symbols, &mut path)?
+        let modules = path.len()
+        path.clear()
+        self.decls.write_path(decl, self.ctx.symbols, &mut path)?
+        let text = path.as_slice()
+        let module_text = text.slice(0, modules) ?? text
+        out.extend_from_slice(PREFIX)?
+        push_tight(out, module_text)?
+        out.push(b':')?
+        push_tight(out, module_text)?
+        out.push(b'.')?
+        Ok(push_tight(out, text.slice(modules + "::".len, text.len) ?? "")?)
+    }
+
+    // The arguments of `instance` in the text form, tight, separated by `,`.
+    fn write_arguments(self: &Mangler, out: &mut List(u8), instance: InstanceId) Stop!void {
+        let printer = Printer.init(self.ctx, self.pool, self.decls)
+        defer var loose = List(u8).init(self.ctx.alloc())
+        for (index, argument) in self.pool.instance_key(instance).args.enumerate() {
+            if index > 0 { out.push(b',')? }
+            loose.clear()
+            printer.write_value(&mut loose, argument)?
+            push_tight(out, loose.as_slice())?
+        }
+        Ok()
+    }
+}
+
+/// What a symbol names.
+pub const Demangled = enum {
+    /// A function that is not generic, or an instance whose arguments the symbol holds.
+    Fn(FnRef),
+    /// An instance of the template whose arguments the symbol holds only as the instance's
+    /// stable hash.
+    Hashed(DeclId, Fingerprint),
+    /// The frozen object whose value has this stable hash.
+    Frozen(Fingerprint),
+    /// `PROGRAM_MAIN`.
+    ProgramMain,
+    /// `MAIN_ENTRY`.
+    MainEntry,
+}
+
+/// What the symbol `symbol` names, interning its path and arguments; `None` for a name this
+/// module did not make (an exported or foreign name, a name of the run time).
+pub fn demangle(ctx: &Ctx, pool: &Pool, decls: &Decls, symbol: []u8) Stop!?Demangled {
+    if symbol == PROGRAM_MAIN { return Ok(Some(.ProgramMain)) }
+    if symbol == MAIN_ENTRY { return Ok(Some(.MainEntry)) }
+    if mem.starts_with(u8, symbol, FROZEN_PREFIX) {
+        let hash = parse_hash(symbol.slice(FROZEN_PREFIX.len, symbol.len) ?? "") ?? return Ok(None)
+        return Ok(Some(.Frozen(hash)))
+    }
+    if not mem.starts_with(u8, symbol, PREFIX) { return Ok(None) }
+    defer var text = List(u8).init(ctx.alloc())
+    if not push_function_text(&mut text, symbol.slice(PREFIX.len, symbol.len) ?? "")? {
+        return Ok(None)
+    }
+    let function = text.as_slice()
+    let (template, taken) = decls.scan_path(function, ctx.symbols)? ?? return Ok(None)
+    if mem.starts_with(u8, function.slice(taken, function.len) ?? "", "(#") {
+        let hash = hash_in_parentheses(function.slice(taken, function.len) ?? "") ?? return Ok(None)
+        return Ok(Some(.Hashed(template, hash)))
+    }
+    var reader = Reader.init(ctx, pool, decls, function)
+    let target = reader.read_fn_ref()? ?? return Ok(None)
+    Ok(if reader.scan.at == function.len { Some(.Fn(target)) } else { None })
+}
+
+// Appends the text form of the function that `tight` (a symbol after its prefix) names:
+// `MODULES::ITEMS` and what follows.  False when `tight` is not `MODULES:MODULES.ITEMS..`.
+fn push_function_text(out: &mut List(u8), tight: []u8) AllocError!bool {
+    let colon = first_outside_strings(tight, b':') ?? return Ok(false)
+    let modules = tight.slice(0, colon) ?? ""
+    let rest = tight.slice(colon + 1, tight.len) ?? ""
+    let after_modules = rest.slice(modules.len, rest.len) ?? ""
+    if modules.len == 0 or not mem.starts_with(u8, rest, modules) { return Ok(false) }
+    if not mem.starts_with(u8, after_modules, ".") { return Ok(false) }
+    push_loose(out, modules)?
+    out.extend_from_slice("::")?
+    push_loose(out, after_modules.slice(1, after_modules.len) ?? "")?
+    Ok(true)
+}
+
+// The position of the first `byte` of `text` that is not inside a quoted name or a string.
+fn first_outside_strings(text: []u8, byte: u8) ?usize {
+    var in_string = false
+    var at: usize = 0
+    while text.get(at) is Some(next) {
+        if in_string and *next == BACKSLASH {
+            at += 2
+            continue
+        }
+        if *next == QUOTE {
+            in_string = not in_string
+        } else if *next == byte and not in_string {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+// The hash that `text`, all of it `(#HASH)`, holds.
+fn hash_in_parentheses(text: []u8) ?Fingerprint {
+    if not mem.ends_with(u8, text, ")") { return None }
+    parse_hash(text.slice("(#".len, text.len - 1)?)
+}
+
+fn hex_value(digit: u8) ?u8 {
+    if digit >= b'0' and digit <= b'9' { return Some(digit - b'0') }
+    if digit >= b'a' and digit <= b'f' { return Some(digit - b'a' + 10) }
+    None
+}
+
+// The hash that the 32 hexadecimal digits `digits` spell, as `Fingerprint.to_hex` writes it.
+fn parse_hash(digits: []u8) ?Fingerprint {
+    if digits.len != HASH_DIGITS { return None }
+    var bytes = [0u8] ** (HASH_DIGITS / 2)
+    for (index, slot) in (&mut bytes).enumerate() {
+        let high = hex_value(*digits.get(2 * index)?)?
+        let low = hex_value(*digits.get(2 * index + 1)?)?
+        *slot = high << 4 | low
+    }
+    Some(Fingerprint.from_bytes(&bytes))
+}
+
+const NAMES: []u8 = @embed_file("fixtures/mangle/names.txt")
+const NOT_SYMBOLS: []u8 = @embed_file("fixtures/mangle/not_symbols.txt")
+const FROZEN_WORD = "frozen "
+
+// The symbol of what `text` spells: a function in the text form, or `frozen` and a value.
+fn symbol_of(kit: &Kit, ctx: &Ctx, text: []u8, out: &mut List(u8)) Stop!void {
+    let mangler = Mangler.init(ctx, &kit.pool, &kit.decls)
+    let is_frozen = mem.starts_with(u8, text, FROZEN_WORD)
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    out.clear()
+    if is_frozen {
+        reader.scan.at = FROZEN_WORD.len
+        let value = reader.read_value()? ?? return Err(ctx.bug("a fixture's value was refused"))
+        mangler.write_frozen(out, value)?
+    } else {
+        let target = reader.read_fn_ref()?
+            ?? return Err(ctx.bug("a fixture's function was refused"))
+        mangler.write_fn(out, target)?
+    }
+    if reader.scan.at != text.len { return Err(ctx.bug("a fixture's line has text after it")) }
+    Ok()
+}
+
+// Whether `symbol` reads back as what `text` spells.
+fn reads_back(kit: &Kit, ctx: &Ctx, text: []u8, symbol: []u8) Stop!bool {
+    let demangled = demangle(ctx, &kit.pool, &kit.decls, symbol)? ?? return Ok(false)
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    match demangled {
+        .Fn(target) => Ok(reader.read_fn_ref()? == Some(target)),
+        .Hashed(template, hash) => {
+            let Some(.Instance(instance)) = reader.read_fn_ref()? else { return Ok(false) }
+            Ok(
+                kit.pool.instance_key(instance).template == template and
+                    kit.pool.stable_hash(instance).eql(&hash),
+            )
+        },
+        .Frozen(hash) => {
+            reader.scan.at = FROZEN_WORD.len
+            let value = reader.read_value()? ?? return Ok(false)
+            Ok(kit.pool.stable_hash(value).eql(&hash))
+        },
+        .ProgramMain | .MainEntry => Ok(false),
+    }
+}
+
+// Checks every line of the names fixture; the lines that fail, with the symbol made, in `wrong`.
+fn check_names(kit: &Kit, ctx: &Ctx, wrong: &mut List(u8)) Stop!void {
+    defer var out = List(u8).init(ctx.alloc())
+    for line in str.lines(NAMES) {
+        ctx.check()?
+        if mem.starts_with(u8, line, "//") { continue }
+        let arrow = mem.find_bytes(line, " => ") ?? continue
+        let text = line.slice(0, arrow) ?? ""
+        symbol_of(kit, ctx, text, &mut out)?
+        let is_expected = out.as_slice() == (line.slice(arrow + " => ".len, line.len) ?? "")
+        if is_expected and out.len() <= LIMIT and reads_back(kit, ctx, text, out.as_slice())? {
+            continue
+        }
+        wrong.push(b'\n')?
+        wrong.extend_from_slice(line.slice(0, arrow + " => ".len) ?? "")?
+        wrong.extend_from_slice(out.as_slice())?
+    }
+    Ok()
+}
+
+test "every function of the fixture has the symbol the fixture says, and the symbol reads back" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var wrong = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let checked = check_names(&kit, &ctx, &mut wrong)
+    let reason = ctx.finish()
+    if reason is Some(why) { return Err(testing.failf("stopped: {}", why.what)) }
+    checked?
+    testing.expect_eq([]u8, "", &wrong)?
+}
+
+// The lines of the fixture of names that are no symbols which `demangle` reads all the same.
+fn read_by_mistake(kit: &Kit, ctx: &Ctx, wrong: &mut List(u8)) Stop!void {
+    for line in str.lines(NOT_SYMBOLS) {
+        if line.len == 0 or mem.starts_with(u8, line, "//") { continue }
+        if demangle(ctx, &kit.pool, &kit.decls, line)? is None { continue }
+        wrong.push(b'\n')?
+        wrong.extend_from_slice(line)?
+    }
+    Ok()
+}
+
+test "a name this module did not make is no symbol; the two names of `main` are known" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var wrong = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let checked = read_by_mistake(&kit, &ctx, &mut wrong)
+    let program_main = demangle(&ctx, &kit.pool, &kit.decls, PROGRAM_MAIN)
+    let main_entry = demangle(&ctx, &kit.pool, &kit.decls, MAIN_ENTRY)
+    expect ctx.finish() is None
+    checked?
+    testing.expect_eq([]u8, "", &wrong)?
+    expect program_main? is Some(.ProgramMain)
+    expect main_entry? is Some(.MainEntry)
+}
+
+const GROWN: usize = 2000
+
+// Grows `GROWN` functions and instances over grown values; false, with the symbol in `out`, at
+// the first whose symbol does not read back as it, is too long, or holds a space or an `@`.
+fn grown_read_back(kit: &Kit, ctx: &Ctx, grower: &mut Grower, out: &mut List(u8)) Stop!bool {
+    let mangler = Mangler.init(ctx, &kit.pool, &kit.decls)
+    for _ in 0..GROWN {
+        _ = grower.grow_type()?
+        _ = grower.grow_value()?
+        let target = grower.grow_fn_ref()?
+        out.clear()
+        mangler.write_fn(out, target)?
+        let symbol = out.as_slice()
+        if mem.index_of(u8, symbol, b' ') is Some(_) or mem.index_of(u8, symbol, b'@') is Some(_) {
+            return Ok(false)
+        }
+        let same = match demangle(ctx, &kit.pool, &kit.decls, symbol)? {
+            Some(.Fn(read)) => read == target and symbol.len <= LIMIT,
+            Some(.Hashed(template, hash)) => if target is .Instance(instance) {
+                kit.pool.instance_key(instance).template == template and
+                    kit.pool.stable_hash(instance).eql(&hash)
+            } else {
+                false
+            },
+            Some(.Frozen(_)) | Some(.ProgramMain) | Some(.MainEntry) | None => false,
+        }
+        if not same { return Ok(false) }
+    }
+    Ok(true)
+}
+
+test "the symbols of generated functions and instances read back as them: no two share a name" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    var grower = Grower.init(&kit, &ctx, alloc, 0x6d61_6e67).ok() ?? {
+        _ = ctx.finish()
+        return Err(testing.fail("no grower"))
+    }
+    let same = grown_read_back(&kit, &ctx, &mut grower, &mut out)
+    grower.deinit()
+    let reason = ctx.finish()
+    if reason is Some(why) { return Err(testing.failf("stopped: {}", why.what)) }
+    if not same? { return Err(testing.failf("not read back: {}", out.as_slice())) }
+}
+
+test "the tight form holds no space and no `@`, and reads back but for the space after a comma" (
+    alloc: Allocator,
+) {
+    defer var tight = List(u8).init(alloc)
+    defer var loose = List(u8).init(alloc)
+    push_tight(&mut tight, "f(&mut T, \"a b,  \\\" ~$@\", x@y(1, 2)) ")?
+    testing.expect_eq(
+        []u8,
+        "f(&mut~T,\"a\\x20b,\\x20\\x20\\\"\\x20\\x7e\\x24\\x40\",x$y(1,2))~",
+        &tight,
+    )?
+    push_loose(&mut loose, &tight)?
+    testing.expect_eq(
+        []u8,
+        "f(&mut T,\"a\\x20b,\\x20\\x20\\\"\\x20\\x7e\\x24\\x40\",x@y(1,2)) ",
+        &loose,
+    )?
+}
