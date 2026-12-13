@@ -11,12 +11,15 @@
 
 import backend.abi.runtime
 import backend.lir.inst.BinaryOp
+import backend.lir.inst.CarryOp
 import backend.lir.inst.Cond
+import backend.lir.inst.SIGN_SPREAD
 import backend.lir.inst.VReg
 import backend.lir.lower.Lower
 import backend.lir.lower.Named
 import backend.lir.lower_call
 import backend.lir.lower_check
+import backend.lir.lower_checked
 import backend.lir.lower_mem
 import backend.lir.lower_ops
 import backend.lir.lower_rep.signed_kind
@@ -30,9 +33,7 @@ import cir.inst.Cast
 import cir.inst.ObligationKind
 import cir.inst.Operand
 import cir.inst.Unary
-import types.key.CallConv
 import types.key.Escape
-import types.key.FnKey
 import types.key.Param
 import types.key.TypeId
 
@@ -42,6 +43,13 @@ const Words = struct {
     high: VReg,
 }
 
+// The offset of a 128-bit integer's high word: the bytes of the low one.
+const HIGH_OFFSET: u64 = 8
+// The bits of one word.
+const WORD_BITS: i32 = 64
+// A shift of a 128-bit integer takes its amount modulo 128: the amount's bits under this mask.
+const AMOUNT_MASK: i32 = 127
+
 /// `d = op a` on a value held in memory.
 pub fn unary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Unary) Stop!void {
     let ty = lower_mem.operand_type(l, ctx, &v.arg)?
@@ -50,7 +58,7 @@ pub fn unary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Unary) Stop!void {
         .BitNot => Words { low: l.b.unary(.Not, a.low)?, high: l.b.unary(.Not, a.high)? },
         .Neg => {
             let zero = l.b.iconst(.I64, 0)?
-            let negated = subtract(l, Words { low: zero, high: zero }, a)?
+            let negated = chained(l, .SubBorrow, Words { low: zero, high: zero }, a)?
             if lower_ops.overflow_traps(l, ctx, id)? {
                 let site = l.trap_site(ctx, id, .Negation)?
                 // Signed: only the lowest value; unsigned: every value but 0.
@@ -92,13 +100,13 @@ pub fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
     }
     let result = match v.op {
         .Add | .AddWrap => {
-            let sum = add(l, a, b)?
-            if v.op == .Add { trap_add(l, ctx, id, a, b, sum, signed)? }
+            let sum = chained(l, .AddCarry, a, b)?
+            if v.op == .Add { trap_overflow(l, ctx, id, true, a, b, sum, signed)? }
             sum
         },
         .Sub | .SubWrap => {
-            let difference = subtract(l, a, b)?
-            if v.op == .Sub { trap_sub(l, ctx, id, a, b, difference, signed)? }
+            let difference = chained(l, .SubBorrow, a, b)?
+            if v.op == .Sub { trap_overflow(l, ctx, id, false, a, b, difference, signed)? }
             difference
         },
         .Mul | .MulWrap => {
@@ -133,7 +141,7 @@ pub fn resize(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
     let signed = signed_kind(from.int)
     let value = lower_mem.read_reg(l, ctx, &v.arg)?
     let low = lower_ops.resize(l, value, .I64, signed)?
-    let high = if signed { l.b.binary(.Sar, low, .Imm(63))? } else { l.b.iconst(.I64, 0)? }
+    let high = if signed { l.b.binary(.Sar, low, .Imm(SIGN_SPREAD))? } else { l.b.iconst(.I64, 0)? }
     store_words(l, ctx, v.dst, Words { low, high })
 }
 
@@ -147,7 +155,7 @@ fn signed_of(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!bool {
 fn words(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!Words {
     let at = lower_mem.read_mem(l, ctx, operand)?
     let low = l.b.load(.I64, .I64, .Zero, at)?
-    let high = l.b.load(.I64, .I64, .Zero, lower_mem.plus(l, at, 8)?)?
+    let high = l.b.load(.I64, .I64, .Zero, lower_mem.plus(l, at, HIGH_OFFSET)?)?
     Ok(Words { low, high })
 }
 
@@ -155,20 +163,14 @@ fn words(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!Words {
 fn store_words(l: &mut Lower, ctx: &Ctx, dst: PlaceId, value: Words) Stop!void {
     let at = lower_mem.dest(l, ctx, dst)? ?? return Ok()
     l.b.store(.I64, at, .Reg(value.low))?
-    l.b.store(.I64, lower_mem.plus(l, at, 8)?, .Reg(value.high))
+    l.b.store(.I64, lower_mem.plus(l, at, HIGH_OFFSET)?, .Reg(value.high))
 }
 
-fn add(l: &mut Lower, a: Words, b: Words) Stop!Words {
+// The sum (`AddCarry`) or difference (`SubBorrow`): the low words' carry goes into the high ones.
+fn chained(l: &mut Lower, op: CarryOp, a: Words, b: Words) Stop!Words {
     let none = l.b.iconst(.I8, 0)?
-    let (low, carry) = l.b.carry(.AddCarry, a.low, b.low, none)?
-    let (high, _) = l.b.carry(.AddCarry, a.high, b.high, carry)?
-    Ok(Words { low, high })
-}
-
-fn subtract(l: &mut Lower, a: Words, b: Words) Stop!Words {
-    let none = l.b.iconst(.I8, 0)?
-    let (low, borrow) = l.b.carry(.SubBorrow, a.low, b.low, none)?
-    let (high, _) = l.b.carry(.SubBorrow, a.high, b.high, borrow)?
+    let (low, carry) = l.b.carry(op, a.low, b.low, none)?
+    let (high, _) = l.b.carry(op, a.high, b.high, carry)?
     Ok(Words { low, high })
 }
 
@@ -188,48 +190,26 @@ fn per_word(l: &mut Lower, op: BinaryOp, a: Words, b: Words) Stop!Words {
     })
 }
 
-// Traps when the sum `sum` of `a` and `b` did not fit, if the obligation was left to a trap.
-fn trap_add(
+// Traps when the sum (`add`) or difference `result` of `a` and `b` did not fit, if the obligation
+// was left to a trap.
+fn trap_overflow(
     l: &mut Lower,
     ctx: &Ctx,
     id: CirInst,
+    add: bool,
     a: Words,
     b: Words,
-    sum: Words,
+    result: Words,
     signed: bool,
 ) Stop!void {
     if not lower_ops.overflow_traps(l, ctx, id)? { return Ok() }
     let site = l.trap_site(ctx, id, .Overflow)?
     if signed {
-        // Both operands' signs differ from the sum's.
-        let from_a = l.b.binary(.Xor, sum.high, .Reg(a.high))?
-        let from_b = l.b.binary(.Xor, sum.high, .Reg(b.high))?
-        let both = l.b.binary(.And, from_a, .Reg(from_b))?
-        return l.b.cmp_trap(.Slt, both, .Imm(0), site)
+        let sign = lower_checked.overflow_sign(l, add, a.high, b.high, result.high)?
+        return l.b.cmp_trap(.Slt, sign, .Imm(0), site)
     }
-    let below = less(l, sum, a, false)?
-    l.b.cmp_trap(.Ne, below, .Imm(0), site)
-}
-
-// Traps when the difference `difference` of `a` and `b` did not fit, if left to a trap.
-fn trap_sub(
-    l: &mut Lower,
-    ctx: &Ctx,
-    id: CirInst,
-    a: Words,
-    b: Words,
-    difference: Words,
-    signed: bool,
-) Stop!void {
-    if not lower_ops.overflow_traps(l, ctx, id)? { return Ok() }
-    let site = l.trap_site(ctx, id, .Overflow)?
-    if signed {
-        let operands = l.b.binary(.Xor, a.high, .Reg(b.high))?
-        let result = l.b.binary(.Xor, a.high, .Reg(difference.high))?
-        let both = l.b.binary(.And, operands, .Reg(result))?
-        return l.b.cmp_trap(.Slt, both, .Imm(0), site)
-    }
-    let below = less(l, a, b, false)?
+    // An unsigned sum wrapped when it is below `a`; a difference, when `a` is below `b`.
+    let below = if add { less(l, result, a, false)? } else { less(l, a, b, false)? }
     l.b.cmp_trap(.Ne, below, .Imm(0), site)
 }
 
@@ -280,10 +260,10 @@ fn nonzero(l: &mut Lower, a: Words) Stop!VReg {
 // `a` shifted by `amount` modulo 128: left, or right with zeros or copies of the sign.
 fn shift(l: &mut Lower, a: Words, amount: VReg, left: bool, signed: bool) Stop!Words {
     let wide = lower_mem.widen(l, amount, .I64, false)?
-    let n = l.b.binary(.And, wide, .Imm(127))?
+    let n = l.b.binary(.And, wide, .Imm(AMOUNT_MASK))?
     // For n < 64: the word that crosses over is `other >> (64 - n)`, written as
     // `(other >> 1) >> (63 - n)` so that n = 0 gives 0.
-    let back = l.b.iconst(.I64, 63)?
+    let back = l.b.iconst(.I64, (WORD_BITS - 1) as i64)?
     let rest = l.b.binary(.Sub, back, .Reg(n))?
     if left {
         let near_high = l.b.binary(.Shl, a.high, .Reg(n))?
@@ -293,8 +273,8 @@ fn shift(l: &mut Lower, a: Words, amount: VReg, left: bool, signed: bool) Stop!W
         let small_low = l.b.binary(.Shl, a.low, .Reg(n))?
         // For n >= 64 the low word, shifted by n - 64 (taken modulo 64 by `shl`), is the high one.
         let zero = l.b.iconst(.I64, 0)?
-        let high = l.b.select(.Uge, n, .Imm(64), small_low, small_high)?
-        let low = l.b.select(.Uge, n, .Imm(64), zero, small_low)?
+        let high = l.b.select(.Uge, n, .Imm(WORD_BITS), small_low, small_high)?
+        let low = l.b.select(.Uge, n, .Imm(WORD_BITS), zero, small_low)?
         return Ok(Words { low, high })
     }
     let right = if signed { BinaryOp.Sar } else { BinaryOp.Shr }
@@ -303,9 +283,13 @@ fn shift(l: &mut Lower, a: Words, amount: VReg, left: bool, signed: bool) Stop!W
     let crossing = l.b.binary(.Shl, half, .Reg(rest))?
     let small_low = l.b.binary(.Or, near_low, .Reg(crossing))?
     let small_high = l.b.binary(right, a.high, .Reg(n))?
-    let fill = if signed { l.b.binary(.Sar, a.high, .Imm(63))? } else { l.b.iconst(.I64, 0)? }
-    let low = l.b.select(.Uge, n, .Imm(64), small_high, small_low)?
-    let high = l.b.select(.Uge, n, .Imm(64), fill, small_high)?
+    let fill = if signed {
+        l.b.binary(.Sar, a.high, .Imm(SIGN_SPREAD))?
+    } else {
+        l.b.iconst(.I64, 0)?
+    }
+    let low = l.b.select(.Uge, n, .Imm(WORD_BITS), small_high, small_low)?
+    let high = l.b.select(.Uge, n, .Imm(WORD_BITS), fill, small_high)?
     Ok(Words { low, high })
 }
 
@@ -320,8 +304,7 @@ fn divide(l: &mut Lower, ctx: &Ctx, v: &Binary, ty: TypeId, signed: bool) Stop!v
     let a = lower_mem.read(l, ctx, &v.lhs)?
     let b = lower_mem.read(l, ctx, &v.rhs)?
     let params = [Param { ty, escape: Escape.May }, Param { ty, escape: Escape.May }]
-    let key = FnKey { params: &params, result: ty, conv: CallConv.C, variadic: false }
-    let fn_ty = l.env.types.pool.intern_type(ctx, l.env.types.decls, .Fn(key))?
+    let fn_ty = lower_call.c_fn_type(l, ctx, &params, ty)?
     let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
     let to = lower_mem.dest(l, ctx, v.dst)? ?? return Ok()
     lower_call.call_values(l, ctx, named, fn_ty, &[a, b], to)
