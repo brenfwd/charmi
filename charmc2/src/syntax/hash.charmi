@@ -1,0 +1,119 @@
+// syntax.hash: what an item is, as a fingerprint.
+//
+// Exports, each imported by name (`import syntax.hash.item_hash`): `item_hash`, `doc_hash`.
+//
+// `item_hash` covers an item's token kinds and token texts in order, and nothing else: not
+// offsets, not spacing, not comments, not where lines break.  Two items that differ only in
+// layout or comments hash equal, so reformatting a file or editing a comment changes no item
+// hash, and an edit inside one item changes only that item's.  A brace group is hashed by the
+// tokens inside it, so the layout inside a macro's argument does not count either.
+//
+// `doc_hash` covers the `///` comments of an item: those before it and those inside it.  A
+// `@doc(..)` attribute is tokens, and so is in `item_hash`.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import std.testing
+import syntax.lexer.GroupTokens
+import syntax.lexer.scan
+import syntax.testkit.with_syntax
+import syntax.token.Tok
+import syntax.tree.Item
+import syntax.tree.ItemId
+import syntax.tree.Syntax
+
+fn tok_of(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
+
+fn item_of(syn: &Syntax, item: ItemId) ?Item { Some(*(syn.items().get(item.raw() as usize)?)) }
+
+// The tokens inside a raw group.
+fn hash_raw_group(syn: &Syntax, tok: Tok, hasher: &mut Hasher) void {
+    var inside = GroupTokens.init(syn.bytes, syn.parsed.token_start(tok), syn.token_end(tok))
+    while inside.next() is Some(inner) {
+        hasher.update_u8(inner.kind as u8)
+        hasher.update_bool(inner.escaped)
+        hasher.update_bytes(syn.bytes.slice(inner.lo as usize, inner.hi as usize) ?? "")
+    }
+}
+
+// The ordinary tokens inside a code group.
+fn hash_code_group(syn: &Syntax, tok: Tok, hasher: &mut Hasher) void {
+    let end = syn.token_end(tok)
+    var from = syn.parsed.token_start(tok) + 1
+    var after_dot = false
+    while true {
+        let lexed = scan(syn.bytes, from, after_dot)
+        if lexed.kind == .Eof or lexed.end >= end { break }
+        hasher.update_u8(lexed.kind as u8)
+        hasher.update_bytes(syn.bytes.slice(lexed.start as usize, lexed.end as usize) ?? "")
+        from = lexed.end
+        after_dot = lexed.kind == .Dot
+    }
+}
+
+/// The fingerprint of the item's tokens: their kinds and texts in order.
+pub fn item_hash(syn: Syntax, item: ItemId) Fingerprint {
+    var hasher = Hasher.init()
+    let found = item_of(&syn, item) ?? return hasher.finish()
+    for raw in found.first_tok.raw()..found.last_tok.raw() + 1 {
+        let tok = tok_of(raw)
+        let kind = syn.token_kind(tok)
+        hasher.update_u8(kind as u8)
+        match kind {
+            .Group => hash_raw_group(&syn, tok, &mut hasher),
+            .CodeGroup => hash_code_group(&syn, tok, &mut hasher),
+            _ => hasher.update_bytes(syn.token_text(tok)),
+        }
+    }
+    hasher.finish()
+}
+
+/// The fingerprint of the item's doc comments: the `///` lines before it and inside it.
+pub fn doc_hash(syn: Syntax, item: ItemId) Fingerprint {
+    var hasher = Hasher.init()
+    let found = item_of(&syn, item) ?? return hasher.finish()
+    for raw in found.first_tok.raw()..found.last_tok.raw() + 1 {
+        var comments = syn.trivia(tok_of(raw))
+        while comments.next() is Some(comment) {
+            if comment.is_doc {
+                hasher.update_bytes(syn.bytes.slice(comment.lo as usize, comment.hi as usize) ?? "")
+            }
+        }
+    }
+    hasher.finish()
+}
+
+// The item and doc fingerprints of the first item of `source`.
+fn hashes(alloc: Allocator, source: []u8, out: &mut [2]Fingerprint) !void {
+    with_syntax(alloc, source, fn |out| (syn) {
+        let first = ItemId.try_from(0) ?? return Err(testing.fail("no item id"))
+        if syn.items().len != 1 { return Err(testing.fail("the source is not one item")) }
+        out[0] = item_hash(syn, first)
+        out[1] = doc_hash(syn, first)
+        Ok()
+    })
+}
+
+test "layout and comments change no item hash; a doc comment changes the doc hash only" (
+    alloc: Allocator,
+) {
+    let zero = Hasher.init().finish()
+    var plain: [2]Fingerprint = [zero, zero]
+    var spread: [2]Fingerprint = [zero, zero]
+    var documented: [2]Fingerprint = [zero, zero]
+    var changed: [2]Fingerprint = [zero, zero]
+    hashes(alloc, "fn f(a: i32) i32 { g({ a + 1 }) + t { x y } }", &mut plain)?
+    hashes(
+        alloc,
+        "// note\nfn f(\n    a: i32  // the input\n) i32 {\n    g({ a  +  1 })\n        + t {\n  x  y }\n}\n",
+        &mut spread,
+    )?
+    hashes(alloc, "/// Adds.\nfn f(a: i32) i32 { g({ a + 1 }) + t { x y } }", &mut documented)?
+    hashes(alloc, "fn f(a: i32) i32 { g({ a + 2 }) + t { x y } }", &mut changed)?
+    expect not plain[0].eql(&zero)
+    expect plain[0].eql(&spread[0])
+    expect plain[1].eql(&spread[1])
+    expect plain[0].eql(&documented[0])
+    expect not plain[1].eql(&documented[1])
+    expect not plain[0].eql(&changed[0])
+}

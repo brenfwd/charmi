@@ -1,0 +1,126 @@
+// syntax.query: where an offset is in a file's tokens and tree.
+//
+// Exports, each imported by name (`import syntax.query.token_at`): `token_at`, `token_from`,
+// `item_at`, `node_chain`, `matching_bracket`.
+//
+// For tools that start from a position: the language server, `charmi code`, the formatter's
+// range mode.  An offset is a byte offset into the file.
+
+import std.testing
+import syntax.testkit.with_syntax
+import syntax.token.Tok
+import syntax.token.TokenKind
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.tree.Syntax
+
+fn tok_of(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
+
+/// The first token that ends after `offset`: the token at the offset, or the next one when the
+/// offset is in spacing or a comment.  `Eof` past the last token.
+pub fn token_from(syn: Syntax, offset: u32) Tok {
+    var low: u32 = 0
+    var high = syn.parsed.token_count() - 1
+    while low < high {
+        let middle = low + (high - low) / 2
+        if syn.token_end(tok_of(middle)) <= offset { low = middle + 1 } else { high = middle }
+    }
+    tok_of(low)
+}
+
+/// The token whose bytes hold `offset`; `None` in spacing, in a comment and past the end.
+pub fn token_at(syn: Syntax, offset: u32) ?Tok {
+    let tok = token_from(syn, offset)
+    if syn.token_kind(tok) == .Eof or syn.parsed.token_start(tok) > offset { return None }
+    Some(tok)
+}
+
+/// The item whose tokens surround `offset`, from the start of its first token to the end of its
+/// last.
+pub fn item_at(syn: Syntax, offset: u32) ?ItemId {
+    let items = syn.items()
+    var low: usize = 0
+    var high = items.len
+    while low < high {
+        let middle = low + (high - low) / 2
+        let item = items.get(middle) ?? break
+        if syn.token_end(item.last_tok) <= offset { low = middle + 1 } else { high = middle }
+    }
+    let found = items.get(low) ?? return None
+    if syn.parsed.token_start(found.first_tok) > offset { return None }
+    ItemId.try_from(low.truncate(u32))
+}
+
+/// Appends the nodes that hold `offset`, from the root of its item down to the innermost one.
+pub fn node_chain(syn: Syntax, offset: u32, out: &mut List(Node)) AllocError!void {
+    let item = item_at(syn, offset) ?? return Ok()
+    var current = (syn.items().get(item.raw() as usize) ?? return Ok()).root
+    loop {
+        out.push(current)?
+        var inner: ?Node = None
+        var children = syn.children(current)
+        while children.next() is Some(child) {
+            let span = syn.span(child)
+            if span.lo <= offset and offset < span.hi { inner = Some(child) }
+        }
+        current = inner ?? break
+    }
+    Ok()
+}
+
+fn is_open(kind: TokenKind) bool { kind == .LParen or kind == .LBracket or kind == .LBrace }
+
+fn is_close(kind: TokenKind) bool { kind == .RParen or kind == .RBracket or kind == .RBrace }
+
+/// The bracket that closes or opens the bracket `tok`; `None` when `tok` is no bracket or has no
+/// partner.  A brace group is one token and holds no brackets.
+pub fn matching_bracket(syn: Syntax, tok: Tok) ?Tok {
+    let kind = syn.token_kind(tok)
+    let forward = is_open(kind)
+    if not forward and not is_close(kind) { return None }
+    var depth: u32 = 0
+    var at = tok.raw()
+    let last = syn.parsed.token_count() - 1
+    loop {
+        let here = syn.token_kind(tok_of(at))
+        if is_open(here) == forward and (is_open(here) or is_close(here)) {
+            depth += 1
+        } else if is_open(here) or is_close(here) {
+            depth -= 1
+            if depth == 0 { return Some(tok_of(at)) }
+        }
+        if forward {
+            if at >= last { return None }
+            at += 1
+        } else {
+            if at == 0 { return None }
+            at -= 1
+        }
+    }
+}
+
+test "tokens, items, nodes and brackets at an offset" (alloc: Allocator) {
+    let source: []u8 = "fn a() i32 { 1 }\n\n// gap\nfn b(x: [2]u8) i32 { (x[0] + 2) * 3 }\n"
+    with_syntax(alloc, source, fn |alloc| (syn) {
+        expect token_at(syn, 3) is Some(_)
+        expect token_at(syn, 19) is None
+        testing.expect_eq([]u8, "fn", syn.token_text(token_from(syn, 19)))?
+        expect item_at(syn, 0) == ItemId.try_from(0)
+        expect item_at(syn, 20) is None
+        expect item_at(syn, 40) == ItemId.try_from(1)
+
+        var chain = List(Node).init(alloc)
+        defer chain.deinit()
+        if node_chain(syn, 47, &mut chain) is Err(_) { return Err(testing.fail("out of memory")) }
+        let innermost = *(chain.last() ?? return Err(testing.fail("no node at the offset")))
+        expect syn.kind(innermost) == .Name
+        expect syn.kind(*(chain.first() ?? return Err(testing.fail("no root")))) == .Fn
+        expect chain.len() > 4
+
+        let open = token_at(syn, 46) ?? return Err(testing.fail("no bracket"))
+        let close = matching_bracket(syn, open) ?? return Err(testing.fail("no partner"))
+        testing.expect_eq([]u8, ")", syn.token_text(close))?
+        expect matching_bracket(syn, close) == Some(open)
+        expect matching_bracket(syn, token_from(syn, 0)) is None
+    })?
+}
