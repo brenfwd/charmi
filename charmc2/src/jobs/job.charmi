@@ -10,6 +10,7 @@
 
 import base.ctx.Ctx
 import base.stop.Stop
+import base.stop.fatal_bug
 import base.symbols.Symbols
 import jobs.core.Core
 import jobs.core.core_at
@@ -26,6 +27,7 @@ import jobs.record.SETTLING
 import jobs.record.record_at
 import jobs.record.record_mut
 import jobs.record.release
+import jobs.record.retain
 import jobs.testkit.Gauge
 import jobs.testkit.Session
 import jobs.testkit.churn
@@ -70,6 +72,7 @@ pub const Job = linear struct {
     ///     })?
     pub fn scope(self: &Self, comptime B: fn(&mut Scope) Stop!void, body: B) Stop!void {
         var s = Scope {
+            loans: thread.Loans.init(),
             core: self.core,
             thread: self.thread,
             parent: self.rec,
@@ -84,7 +87,7 @@ pub const Job = linear struct {
 
     // Waits for each job of `s` in spawn order; the first error, its reason kept for this job.
     fn end_scope(self: &Self, s: Scope) Stop!void {
-        let Scope { core: _, thread: _, parent: _, children } = s
+        let Scope { loans: _, core: _, thread: _, parent: _, children } = s
         var first = self.wait_all(children.as_slice())
         for r in children.as_slice() {
             // SAFETY: the scope's reference on its done job, dropped once.
@@ -125,7 +128,10 @@ pub const Job = linear struct {
     }
 
     /// Spawns `f` as a job whose result any job may `wait` for, tagged `tag` (the query engine's
-    /// key, reported in a `Cycle`).  The pool's `run` waits for it even if nobody does.
+    /// key, reported in a `Cycle`).  The pool's `run` waits for it even if nobody does, and
+    /// dropping the future does not, so the job may outlive every frame of its spawner: `f` must
+    /// own what it captures (C0005 at the call otherwise).  A job that waits for another
+    /// future owns a hold on it: `let held = mine.clone()`, then `fn |held| (job) { .. }`.
     pub fn spawn_future(
         self: &Self,
         comptime T: type,
@@ -135,7 +141,8 @@ pub const Job = linear struct {
         f: F,
     ) Stop!Future(T) {
         comptime if not F.send { @compile_error("a job's closure must be Send") }
-        let r = Boxed(F, T).create(self.pool().alloc, class, tag, self.rec, 2, f)?
+        // TODO(workaround/closure-loans-reflection): std's spawn check; the natural form asks `F`.
+        let r = Boxed(F, T).create(self.pool().alloc, class, tag, self.rec, 2, owned(F, f))?
         self.pool().enqueue(self.thread, r)
         // SAFETY: `r` is a box of this type, held by the future.
         Ok(Future(T) {
@@ -222,6 +229,7 @@ pub const Job = linear struct {
         // its loans are gone by then, and the job outlives the call.
         // SAFETY: once `f` is forgotten, its bytes in `code` are the one `F`, which the fiber reads
         // back once.
+        // TODO(workaround/noescape-fiber-join): bytes, not values, so `@noescape` holds; spawn `f`.
         let code = unsafe { image_of(F, &f) }
         unsafe { mem.leak(F, f) }
         let me = unsafe { image_of(&Job, &self) }
@@ -277,6 +285,57 @@ extern "c" {
 // The alignment `Job.grow_stack_sized` keeps a value's bytes at.
 const WORD: usize = 8
 
+// `f`, moved through `thread.run_owned`, which refuses a closure that borrows anything: the job
+// of a future may outlive every frame of its spawner.
+fn owned(comptime F: type, f: F) F {
+    // Keeps the generic pre-check, where `F` is opaque, out of the body.
+    comptime if not F.send { @compile_error("a job's closure must be Send") }
+    var held: ?F = None
+    // SAFETY: an address only.
+    let slot = unsafe { @bit_cast(usize, &mut held as *mut ?F) }
+    // A closure that is not linear may run again, so it may not move a capture out: a free `f`
+    // is copied instead, and the closure's copy is never used again (it has nothing to release).
+    // TODO(workaround/closure-move-capture): a free `f` is copied; a closure run once moves it.
+    // TODO(workaround/comptime-if-capture): two closures; one with `comptime if` in its body.
+    comptime if F.linear {
+        thread.run_owned(fn |f, slot| () void {
+            // SAFETY: `slot` is `held`, which holds `None`.
+            unsafe { @bit_cast(*mut ?F, slot).write(Some(f)) }
+        })
+    } else {
+        thread.run_owned(fn |f, slot| () void {
+            // SAFETY: as above.
+            unsafe { @bit_cast(*mut ?F, slot).write(Some((&f as *F).read())) }
+        })
+    }
+    held ?? fatal_bug("run_owned did not run its closure")
+}
+
+// `f`, moved through `loans.hold`: from here on `*loans` holds what `f` borrows.
+fn held_by(loans: &thread.Loans, comptime F: type, f: F) F {
+    // As in `owned`.
+    comptime if not F.send { @compile_error("a job's closure must be Send") }
+    var held: ?F = None
+    // SAFETY: an address only.
+    let slot = unsafe { @bit_cast(usize, &mut held as *mut ?F) }
+    // A closure that is not linear may run again, so it may not move a capture out: a free `f`
+    // is copied instead, and the closure's copy is never used again (it has nothing to release).
+    // TODO(workaround/closure-move-capture): a free `f` is copied; a closure run once moves it.
+    // TODO(workaround/comptime-if-capture): two closures; one with `comptime if` in its body.
+    comptime if F.linear {
+        loans.hold(fn |f, slot| () void {
+            // SAFETY: `slot` is `held`, which holds `None`.
+            unsafe { @bit_cast(*mut ?F, slot).write(Some(f)) }
+        })
+    } else {
+        loans.hold(fn |f, slot| () void {
+            // SAFETY: as above.
+            unsafe { @bit_cast(*mut ?F, slot).write(Some((&f as *F).read())) }
+        })
+    }
+    held ?? fatal_bug("Loans.hold did not run its closure")
+}
+
 // The words that hold a `T`.
 fn words(comptime T: type) usize {
     comptime if T.align > WORD { @compile_error("jobs: a value aligned past 8 bytes") }
@@ -309,6 +368,10 @@ fn size_class(bytes: usize) usize {
 
 /// The jobs of one `Job.scope` call (`s` in `job.scope(fn |..| (s) { s.spawn(..)? .. })`).
 pub const Scope = linear struct {
+    // What the scope's jobs borrow, held until the scope ends: they may borrow what outlives the
+    // `Job.scope` call, never a local of its body (B0101).
+    // TODO(workaround/scoped-allocator-view): fiber-kind `Loans`; jobs checks `F.send` itself.
+    loans: thread.Loans,
     core: usize,
     thread: u32,
     parent: usize,
@@ -327,10 +390,16 @@ pub const Scope = linear struct {
         f: F,
     ) Stop!void {
         comptime if not F.send { @compile_error("a job's closure must be Send") }
+        // TODO(workaround/closure-loans-reflection): std's spawn check keeps the loans in `self`.
+        let held = held_by(&self.loans, F, f)
         // SAFETY: the pool outlives the scope.
         let c = unsafe { core_at(self.core) }
-        self.children.push(0)?
-        let r = Boxed(F, void).create(c.alloc, class, 0, self.parent, 2, f) else |e| {
+        if self.children.push(0) is Err(e) {
+            // SAFETY: the closure never runs; what it borrows is held by the scope.
+            unsafe { mem.leak(F, held) }
+            return Err(e)
+        }
+        let r = Boxed(F, void).create(c.alloc, class, 0, self.parent, 2, held) else |e| {
             _ = self.children.pop()
             return Err(e)
         }
@@ -390,7 +459,15 @@ pub fn Future(comptime T: type) type {
             unsafe { core_at(self.core) }.settle(self.rec)
         }
 
-        /// Drops this hold on the result.
+        /// Another hold on the same result, for a job to own: `let held = mine.clone()`, then
+        /// `job.spawn_future(.., fn |held| (job) { .. held.deinit() .. })`.
+        pub fn clone(self: &Self) Self {
+            // SAFETY: the future holds its record.
+            unsafe { retain(self.rec) }
+            Self { core: self.core, rec: self.rec, result: self.result }
+        }
+
+        /// Drops this hold on the result; it does not wait for a `spawn_future` job.
         pub fn deinit(self: Self) void {
             let Self { core: _, rec, result: _ } = self
             // SAFETY: the future's reference, dropped once.
@@ -626,4 +703,35 @@ test "sized segments come in powers of two from one segment up" {
     testing.expect_eq(SEGMENT, size_class(SEGMENT))?
     testing.expect_eq(2 * SEGMENT, size_class(SEGMENT + 1))?
     testing.expect_eq(4 * SEGMENT, size_class(3 * SEGMENT))?
+}
+
+test "a job with its own hold on a cell sleeps on it past the return of the cell's owner" (
+    alloc: Allocator,
+) {
+    let (code, stats) = run_in(alloc, Config.for_threads(4), u64, fn (job) Stop!u64 {
+        defer let mine = job.future_for(u64, job.id(), 7)?
+        let held = mine.clone()
+        defer let x = job.spawn_future(u64, .Ordinary, 8, fn |held| (job) Stop!u64 {
+            let got: Stop!u64 = match job.wait(u64, &held) {
+                .Done(v) => Ok(*v),
+                .Cycle(_) => Err(.Bug),
+                .Stopped(e) => Err(e),
+            }
+            held.deinit()
+            got
+        })?
+        // A worker takes `x`, which sleeps on `mine`: this job's wait for `x` closes the cycle.
+        // SAFETY: the future holds its record.
+        while unsafe { record_at(mine.rec) }.sleepers.load(.SeqCst) == 0 { thread.yield_now() }
+        var code: u64 = 0
+        match job.wait(u64, &x) {
+            .Cycle(chain) => for t in chain { code = code * 10 + t },
+            .Done(_) | .Stopped(_) => return Err(.Bug),
+        }
+        // This job returns at once; `x` wakes on its own hold, after this frame is gone.
+        mine.complete(0)
+        Ok(code)
+    })?
+    testing.expect_eq(87u64, code)?
+    testing.expect_eq(1u64, stats.cycles)?
 }
