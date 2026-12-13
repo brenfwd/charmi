@@ -10,7 +10,6 @@ import cir.func.Attrs
 import cir.func.Builder
 import cir.func.Function
 import cir.func.LocalKind
-import cir.func.Refusal
 import cir.ids.BlockId
 import cir.ids.DeferId
 import cir.ids.LocalId
@@ -29,6 +28,7 @@ import cir.inst.Projection
 import cir.inst.Ref
 import cir.inst.Slice
 import cir.inst.Terminator
+import cir.refusal.Refusal
 import cir.types.Types
 import cir.verify.verify
 import std.testing
@@ -120,6 +120,30 @@ fn build_sum(kit: &Kit, ctx: &Ctx, types: &Types, first_param: TypeId) Stop!Func
     builder.finish(types)
 }
 
+// The function a test builds.
+const Subject = enum {
+    // `build_sum` with the first parameter of that type.
+    Sum(TypeId),
+    // `build_variadic_echo`.
+    VariadicEcho,
+}
+
+// Builds `subject` in a kit of its own and runs `body(ctx, function, types)` on it.
+fn with_built(alloc: Allocator, subject: Subject, comptime F: type, body: F) !void {
+    comptime assert_free(F)
+    var check = body
+    defer var kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
+    defer var function = match subject {
+        .Sum(first_param) => build_sum(&kit, &ctx, &types, first_param)?,
+        .VariadicEcho => build_variadic_echo(&kit, &ctx, &types)?,
+    }
+    check(&ctx, &mut function, &types)
+}
+
 // How many rules `function` breaks, and the first.
 fn first_rule(ctx: &Ctx, function: &Function, types: &Types) Stop!(usize, ?Rule) {
     defer var found = verify(ctx, function, types, None)?
@@ -128,107 +152,89 @@ fn first_rule(ctx: &Ctx, function: &Function, types: &Types) Stop!(usize, ?Rule)
 }
 
 test "a defined function may not have a C-variadic type" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    defer var function = build_variadic_echo(&kit, &ctx, &types)?
-    let (count, first) = first_rule(&ctx, &function, &types)?
-    testing.expect_eq(1usize, count)?
-    expect first == Some(Rule.Signature)
+    with_built(alloc, .VariadicEcho, fn (ctx: &Ctx, function: &mut Function, types: &Types) !void {
+        let (count, first) = first_rule(ctx, function, types)?
+        testing.expect_eq(1usize, count)?
+        expect first == Some(Rule.Signature)
+        Ok()
+    })?
 }
 
 test "the reader gives back what the builder took" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    defer var function = build_sum(&kit, &ctx, &types, U32)?
-    testing.expect_eq(2u32, function.params().len)?
-    testing.expect_eq(5u32, function.locals().len)?
-    testing.expect_eq(2u32, function.result().raw())?
-    expect function.local(function.result()).kind == LocalKind.Result
-    expect function.local(LocalId.MIN).kind == LocalKind.Param
-    let pair = function.locals().get(3) ?? return Err(error.Missing)
-    expect function.local(pair).kind == LocalKind.Named and function.local(pair).mutable
-    testing.expect_eq(1u32, function.blocks().len)?
-    testing.expect_eq(4u32, function.insts().len)?
-    let last = function.insts().get(3) ?? return Err(error.Missing)
-    let Inst.Binary(sum) = function.inst(last) else { return Err(error.NotBinary) }
-    expect sum.op == BinaryOp.Add
-    expect function.place(sum.dst).local == function.result() and
-        function.place(sum.dst).path.len == 0
-    let Operand.Copy(lhs) = sum.lhs else { return Err(error.NotCopy) }
-    testing.expect_eq(2usize, function.place(lhs).path.len)?
-    expect function.terminator(BlockId.MIN) is .Return
-    testing.expect_eq(1u32, function.inst_obligations(last).len)?
-    let obligation = function.inst_obligations(last).get(0) ?? return Err(error.Missing)
-    expect function.obligation(obligation).kind == ObligationKind.Overflow
-    let (count, _) = first_rule(&ctx, &function, &types)?
-    testing.expect_eq(0usize, count)?
+    with_built(alloc, .Sum(U32), fn (ctx: &Ctx, function: &mut Function, types: &Types) !void {
+        testing.expect_eq(2u32, function.params().len)?
+        testing.expect_eq(5u32, function.locals().len)?
+        testing.expect_eq(2u32, function.result().raw())?
+        expect function.local(function.result()).kind == LocalKind.Result
+        expect function.local(LocalId.MIN).kind == LocalKind.Param
+        let pair = function.locals().get(3) ?? return Err(error.Missing)
+        expect function.local(pair).kind == LocalKind.Named and function.local(pair).mutable
+        testing.expect_eq(1u32, function.blocks().len)?
+        testing.expect_eq(4u32, function.insts().len)?
+        let last = function.insts().get(3) ?? return Err(error.Missing)
+        let Inst.Binary(sum) = function.inst(last) else { return Err(error.NotBinary) }
+        expect sum.op == BinaryOp.Add
+        expect function.place(sum.dst).local == function.result() and
+            function.place(sum.dst).path.len == 0
+        let Operand.Copy(lhs) = sum.lhs else { return Err(error.NotCopy) }
+        testing.expect_eq(2usize, function.place(lhs).path.len)?
+        expect function.terminator(BlockId.MIN) is .Return
+        testing.expect_eq(1u32, function.inst_obligations(last).len)?
+        let obligation = function.inst_obligations(last).get(0) ?? return Err(error.Missing)
+        expect function.obligation(obligation).kind == ObligationKind.Overflow
+        let (count, _) = first_rule(ctx, function, types)?
+        testing.expect_eq(0usize, count)?
+        Ok()
+    })?
 }
 
 test "equal places are one place, and a prefix is a prefix" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    defer var function = build_sum(&kit, &ctx, &types, U32)?
-    // Nine places for eleven requests: `pair` and `pair.0` were asked for twice.
-    testing.expect_eq(9u32, function.places().len)?
-    let pair = function.places().get(0) ?? return Err(error.Missing)
-    let first = function.places().get(1) ?? return Err(error.Missing)
-    let second = function.places().get(2) ?? return Err(error.Missing)
-    let through = function.places().get(4) ?? return Err(error.Missing)
-    expect function.is_prefix(pair, first) and function.is_prefix(pair, pair)
-    expect not function.is_prefix(first, pair)
-    expect not function.is_prefix(first, second) and not function.is_prefix(second, first)
-    expect not function.is_prefix(pair, through)
+    with_built(alloc, .Sum(U32), fn (ctx: &Ctx, function: &mut Function, types: &Types) !void {
+        // Nine places for eleven requests: `pair` and `pair.0` were asked for twice.
+        testing.expect_eq(9u32, function.places().len)?
+        let pair = function.places().get(0) ?? return Err(error.Missing)
+        let first = function.places().get(1) ?? return Err(error.Missing)
+        let second = function.places().get(2) ?? return Err(error.Missing)
+        let through = function.places().get(4) ?? return Err(error.Missing)
+        expect function.is_prefix(pair, first) and function.is_prefix(pair, pair)
+        expect not function.is_prefix(first, pair)
+        expect not function.is_prefix(first, second) and not function.is_prefix(second, first)
+        expect not function.is_prefix(pair, through)
+        Ok()
+    })?
 }
 
 test "a local whose address is taken, or that is an aggregate, is not a register" (
     alloc: Allocator,
 ) {
-    defer var kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    defer var function = build_sum(&kit, &ctx, &types, U32)?
-    let marks = [true, true, true, false, true]
-    for (index, local) in function.locals().iter().enumerate() {
-        testing.expect_eq(
-            (index, *(marks.get(index) ?? &false)),
-            (index, function.local(local).register),
-        )?
-    }
+    with_built(alloc, .Sum(U32), fn (ctx: &Ctx, function: &mut Function, types: &Types) !void {
+        let marks = [true, true, true, false, true]
+        for (index, local) in function.locals().iter().enumerate() {
+            testing.expect_eq(
+                (index, *(marks.get(index) ?? &false)),
+                (index, function.local(local).register),
+            )?
+        }
+        Ok()
+    })?
 }
 
 test "locals that do not fit the function's type break the signature rule" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    defer var function = build_sum(&kit, &ctx, &types, BOOL)?
-    let (_, first) = first_rule(&ctx, &function, &types)?
-    expect first == Some(Rule.Signature)
+    with_built(alloc, .Sum(BOOL), fn (ctx: &Ctx, function: &mut Function, types: &Types) !void {
+        let (_, first) = first_rule(ctx, function, types)?
+        expect first == Some(Rule.Signature)
+        Ok()
+    })?
 }
 
 test "a function without its obligations breaks the obligations rule" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    defer var function = build_sum(&kit, &ctx, &types, U32)?
-    function.forget_obligations()
-    let (count, first) = first_rule(&ctx, &function, &types)?
-    testing.expect_eq(1usize, count)?
-    expect first == Some(Rule.Obligations)
+    with_built(alloc, .Sum(U32), fn (ctx: &Ctx, function: &mut Function, types: &Types) !void {
+        function.forget_obligations()
+        let (count, first) = first_rule(ctx, function, types)?
+        testing.expect_eq(1usize, count)?
+        expect first == Some(Rule.Obligations)
+        Ok()
+    })?
 }
 
 // What the builder says to a series of instructions that each break one of its rules.
