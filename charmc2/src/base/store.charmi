@@ -8,7 +8,10 @@
 // table.  The store holds no allocator (only addresses behind a `Mutex`), so `&Store` is shared by
 // every worker.
 
+import base.racekit.SPREAD
+import base.racekit.count_wrong
 import base.stop.Stop
+import base.text.U64_DIGITS
 import std.bench
 import std.heap
 import std.mem
@@ -17,7 +20,6 @@ import std.str
 import std.sync.Atomic
 import std.sync.Mutex
 import std.testing
-import std.thread
 
 // A chunk begins with two words: the address of the chunk before it (0: none) and its own size.
 const CHUNK_PREVIOUS: usize = 0
@@ -153,18 +155,7 @@ pub const Store = @satisfies(RawAllocator) linear struct {
     }
 
     /// A copy of `bytes` that stays valid until `deinit`.
-    pub fn keep_bytes(self: &Store, @noescape bytes: []u8) Stop![]u8 {
-        if bytes.len == 0 { return Ok("") }
-        let at = self.reserve(bytes.len, 1)?
-        // SAFETY: `reserve` gave `bytes.len` fresh bytes at `at` that nothing else names; they are
-        // written once here and stay mapped until `deinit`, which needs the store by value.
-        unsafe {
-            let copy = mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, at), bytes.len)
-            // `copy` is exactly as long as `bytes`, so this cannot be `TooShort`.
-            _ = mem.copy(u8, copy, bytes)
-            Ok(mem.from_raw_parts(u8, @bit_cast(*u8, at), bytes.len))
-        }
-    }
+    pub fn keep_bytes(self: &Store, @noescape bytes: []u8) Stop![]u8 { self.keep(u8, bytes) }
 
     /// A copy of `items` that stays valid until `deinit`.  `T` must be plain data (`is_plain`);
     /// another type is a compile error.
@@ -259,7 +250,7 @@ test "kept bytes are a copy that stays put" {
     expect abc == "abc"
     expect store.keep_bytes("")?.len == 0
     let home = abc.ptr
-    var digits = [0u8] ** 20
+    var digits = [0u8] ** U64_DIGITS
     for n in 0u64..20000 { _ = store.keep_bytes(str.fmt_u64(&mut digits, n))? }
     expect abc.ptr == home and abc == "abc"
     expect store.bytes() > CHUNK_BYTES
@@ -299,15 +290,14 @@ test "a list built in the store's allocator holds kept texts" {
     expect kept.len == 2 and kept[0] == "one" and kept[1] == "two"
 }
 
-const WORKERS: u32 = 8
 const COPIES: u32 = 2000
 
 // One worker of the concurrent test: keeps texts and items, then reads every one back, counting
 // those that differ.
 fn keep_and_check(store: &Store, worker: u32, wrong: &Atomic(u32)) void {
-    var digits = [0u8] ** 20
+    var digits = [0u8] ** U64_DIGITS
     for n in 0u32..COPIES {
-        let value = (worker as u64) * 1000003 + (n as u64)
+        let value = (worker as u64) * SPREAD + (n as u64)
         let name = str.fmt_u64(&mut digits, value)
         let text = store.keep_bytes(name) else |_| {
             _ = wrong.fetch_add(1, .Relaxed)
@@ -327,13 +317,10 @@ fn keep_and_check(store: &Store, worker: u32, wrong: &Atomic(u32)) void {
 
 test "eight workers keeping at once: every copy reads back equal" (alloc: Allocator) {
     defer let store = Store.init()
-    defer let wrong = Atomic(u32).init(0)
-    thread.scope(alloc, fn |&store, &wrong| (g) {
-        for worker in 0u32..WORKERS {
-            g.spawn(fn |&store, &wrong, worker| () { keep_and_check(&store, worker, &wrong) })
-        }
+    let wrong = count_wrong(alloc, fn |&store| (worker: u32, wrong: &Atomic(u32)) {
+        keep_and_check(&store, worker, wrong)
     })
-    expect wrong.load(.Relaxed) == 0
+    expect wrong == 0
 }
 
 bench "keep_bytes of 16 bytes, 100,000 times" {

@@ -14,6 +14,7 @@ import backend.lir.inst.BinaryOp
 import backend.lir.inst.Class
 import backend.lir.inst.Cond
 import backend.lir.inst.ConvertOp
+import backend.lir.inst.SIGN_SPREAD
 import backend.lir.inst.VReg
 import backend.lir.lower.Lower
 import backend.lir.lower_intrinsic
@@ -76,27 +77,33 @@ pub fn int_kernel(l: &mut Lower, op: IntrinsicOp, a: VReg, b: VReg, signed: bool
 
 /// The wrapped result of `a op b` and a flag that is 1 when the exact result does not fit.
 fn overflow(l: &mut Lower, arith: Arith, a: VReg, b: VReg, signed: bool) Stop!(VReg, VReg) {
-    match arith {
-        .Add => {
-            let sum = l.b.binary(.Add, a, .Reg(b))?
-            if not signed { return Ok((sum, l.b.cmp_set(.I8, .Ult, sum, .Reg(a))?)) }
-            // Both operands' signs differ from the sum's.
-            let from_a = l.b.binary(.Xor, sum, .Reg(a))?
-            let from_b = l.b.binary(.Xor, sum, .Reg(b))?
-            let both = l.b.binary(.And, from_a, .Reg(from_b))?
-            Ok((sum, l.b.cmp_set(.I8, .Slt, both, .Imm(0))?))
-        },
-        .Sub => {
-            let difference = l.b.binary(.Sub, a, .Reg(b))?
-            if not signed { return Ok((difference, l.b.cmp_set(.I8, .Ult, a, .Reg(b))?)) }
-            // The operands' signs differ, and the difference's differs from `a`'s.
-            let operands = l.b.binary(.Xor, a, .Reg(b))?
-            let result = l.b.binary(.Xor, a, .Reg(difference))?
-            let both = l.b.binary(.And, operands, .Reg(result))?
-            Ok((difference, l.b.cmp_set(.I8, .Slt, both, .Imm(0))?))
-        },
-        .Mul => product(l, a, b, signed),
+    if arith == .Mul { return product(l, a, b, signed) }
+    let add = arith == .Add
+    let result = l.b.binary(if add { BinaryOp.Add } else { BinaryOp.Sub }, a, .Reg(b))?
+    if not signed {
+        // An unsigned sum wrapped when it is below `a`; a difference, when `a` is below `b`.
+        let below = if add {
+            l.b.cmp_set(.I8, .Ult, result, .Reg(a))?
+        } else {
+            l.b.cmp_set(.I8, .Ult, a, .Reg(b))?
+        }
+        return Ok((result, below))
     }
+    let sign = overflow_sign(l, add, a, b, result)?
+    Ok((result, l.b.cmp_set(.I8, .Slt, sign, .Imm(0))?))
+}
+
+/// A register whose sign bit is set when the signed sum (`add`) or difference `result` of `a`
+/// and `b` overflowed.
+pub fn overflow_sign(l: &mut Lower, add: bool, a: VReg, b: VReg, result: VReg) Stop!VReg {
+    let (first, second) = if add {
+        // Both operands' signs differ from the sum's.
+        (l.b.binary(.Xor, result, .Reg(a))?, l.b.binary(.Xor, result, .Reg(b))?)
+    } else {
+        // The operands' signs differ, and the difference's differs from `a`'s.
+        (l.b.binary(.Xor, a, .Reg(b))?, l.b.binary(.Xor, a, .Reg(result))?)
+    }
+    l.b.binary(.And, first, .Reg(second))
 }
 
 // The wrapped product and its overflow flag.
@@ -116,13 +123,13 @@ fn product(l: &mut Lower, a: VReg, b: VReg, signed: bool) Stop!(VReg, VReg) {
     let high = l.b.binary(.Umulh, a, .Reg(b))?
     if not signed { return Ok((low, l.b.cmp_set(.I8, .Ne, high, .Imm(0))?)) }
     // The signed high half: the unsigned one less `b` where `a` is negative and `a` where `b` is.
-    let a_sign = l.b.binary(.Sar, a, .Imm(63))?
-    let b_sign = l.b.binary(.Sar, b, .Imm(63))?
+    let a_sign = l.b.binary(.Sar, a, .Imm(SIGN_SPREAD))?
+    let b_sign = l.b.binary(.Sar, b, .Imm(SIGN_SPREAD))?
     let a_part = l.b.binary(.And, a_sign, .Reg(b))?
     let b_part = l.b.binary(.And, b_sign, .Reg(a))?
     let less_a = l.b.binary(.Sub, high, .Reg(a_part))?
     let signed_high = l.b.binary(.Sub, less_a, .Reg(b_part))?
-    let low_sign = l.b.binary(.Sar, low, .Imm(63))?
+    let low_sign = l.b.binary(.Sar, low, .Imm(SIGN_SPREAD))?
     Ok((low, l.b.cmp_set(.I8, .Ne, signed_high, .Reg(low_sign))?))
 }
 
@@ -131,11 +138,8 @@ fn division(l: &mut Lower, op: IntrinsicOp, a: VReg, b: VReg, signed: bool) Stop
     let class = l.b.class_of(a)
     var invalid = l.b.cmp_set(.I8, .Eq, b, .Imm(0))?
     if signed {
-        let lowest = l.b.iconst(class, lowest_of(class))?
-        let at_lowest = l.b.cmp_set(.I8, .Eq, a, .Reg(lowest))?
-        let by_minus_one = l.b.cmp_set(.I8, .Eq, b, .Imm(-1))?
-        let both = l.b.binary(.And, at_lowest, .Reg(by_minus_one))?
-        invalid = l.b.binary(.Or, invalid, .Reg(both))?
+        let overflows = division_overflows(l, a, b)?
+        invalid = l.b.binary(.Or, invalid, .Reg(overflows))?
     }
     let one = l.b.iconst(class, 1)?
     let divisor = l.b.select(.Ne, invalid, .Imm(0), one, b)?
@@ -146,6 +150,15 @@ fn division(l: &mut Lower, op: IntrinsicOp, a: VReg, b: VReg, signed: bool) Stop
         (false, false) => BinaryOp.Urem,
     }
     Ok((l.b.binary(lir_op, a, .Reg(divisor))?, invalid))
+}
+
+/// 1 when the signed division of `a` by `b` overflows: `a` is the lowest value and `b` is -1.
+pub fn division_overflows(l: &mut Lower, a: VReg, b: VReg) Stop!VReg {
+    let class = l.b.class_of(a)
+    let lowest = l.b.iconst(class, lowest_of(class))?
+    let at_lowest = l.b.cmp_set(.I8, .Eq, a, .Reg(lowest))?
+    let by_minus_one = l.b.cmp_set(.I8, .Eq, b, .Imm(-1))?
+    l.b.binary(.And, at_lowest, .Reg(by_minus_one))
 }
 
 // The lowest value of the signed integers of `class`.

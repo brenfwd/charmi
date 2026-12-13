@@ -32,11 +32,11 @@ import cir.inst.AggregateKind
 import cir.inst.Assign
 import cir.inst.Binary
 import cir.inst.BinaryOp
-import cir.inst.Branch
 import cir.inst.Call
 import cir.inst.Cast
 import cir.inst.Deferred
 import cir.inst.Discriminant
+import cir.inst.Inst
 import cir.inst.Intrinsic
 import cir.inst.IntrinsicOp
 import cir.inst.Len
@@ -46,8 +46,7 @@ import cir.inst.RawAddr
 import cir.inst.Ref
 import cir.inst.Repeat
 import cir.inst.Slice
-import cir.inst.SwitchCase
-import cir.inst.SwitchInt
+import cir.inst.Terminator
 import cir.inst.Unary
 import cir.inst.ViewConst
 import cir.inst.ViewUpcast
@@ -93,10 +92,68 @@ pub const RangeProblem = struct {
         refine.edge(fact, self.terms, self.function, from, to)
     }
 
-    // ---- instructions
+    // ---- transfer
 
-    /// The `Problem` member: I1, I6.
-    pub fn assign(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Assign) Stop!void {
+    /// The `Problem` member `inst`: the table of `analysis.ranges.ranges`.
+    pub fn inst(self: &mut RangeProblem, fact: &mut Fact, at: InstId, inst: &Inst) Stop!void {
+        match *inst {
+            .Assign(v) => self.assign(fact, at, &v),
+            // A mutable borrow forgets what it may change (I11).
+            .Ref(v) => self.overwrite(fact, at, v.dst),
+            .RawAddr(v) => self.overwrite(fact, at, v.dst),
+            .Slice(v) => self.slice(fact, at, &v),
+            .Unary(v) => self.unary(fact, at, &v),
+            .Binary(v) => self.binary(fact, at, &v),
+            .Cast(v) => self.cast(fact, at, &v),
+            .Aggregate(v) => self.aggregate(fact, at, &v),
+            .Repeat(v) => self.overwrite(fact, at, v.dst),
+            // A length (I3) and the index of a variant.
+            .Len(v) => self.measured(fact, at, v.dst),
+            .Discriminant(v) => self.measured(fact, at, v.dst),
+            .Call(v) => self.call(fact, at, &v),
+            .MakeView(v) => self.overwrite(fact, at, v.dst),
+            .ViewUpcast(v) => self.overwrite(fact, at, v.dst),
+            .ViewConst(v) => self.overwrite(fact, at, v.dst),
+            .Intrinsic(v) => self.intrinsic(fact, at, &v),
+            // The local's terms die (I11).
+            .StorageLive(local) => self.storage(fact, local),
+            .StorageDead(local) => self.storage(fact, local),
+            // The group's instructions follow as themselves.
+            .Deferred(_) => Ok(),
+        }
+    }
+
+    /// The `Problem` member `term`: a terminator's condition acts on the edges, not here.
+    pub fn term(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        block: BlockId,
+        term: &Terminator,
+    ) Stop!void {
+        Ok()
+    }
+
+    // An instruction whose new value says nothing: forgets what it writes.
+    fn overwrite(self: &mut RangeProblem, fact: &mut Fact, at: InstId, dst: PlaceId) Stop!void {
+        self.write(fact, at, dst)
+        Ok()
+    }
+
+    // An instruction whose value its effect describes (a length, a variant's index).
+    fn measured(self: &mut RangeProblem, fact: &mut Fact, at: InstId, dst: PlaceId) Stop!void {
+        if not fact.reached { return Ok() }
+        self.write(fact, at, dst)
+        self.apply_effect(fact, at)
+    }
+
+    // A local's storage begins or ends: its terms say nothing more.
+    fn storage(self: &mut RangeProblem, fact: &mut Fact, local: LocalId) Stop!void {
+        self.forget_local(fact, local)
+        Ok()
+    }
+
+    // A copy (I1, I6).
+    fn assign(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Assign) Stop!void {
         if not fact.reached { return Ok() }
         let src = v.src.place()
         if src is Some(place) and
@@ -109,20 +166,8 @@ pub const RangeProblem = struct {
         self.copy_into(fact, d, &v.src)
     }
 
-    /// The `Problem` member: a mutable borrow forgets what it may change (I11).
-    pub fn ref(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Ref) Stop!void {
-        self.write(fact, at, v.dst)
-        Ok()
-    }
-
-    /// The `Problem` member.
-    pub fn raw_addr(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &RawAddr) Stop!void {
-        self.write(fact, at, v.dst)
-        Ok()
-    }
-
-    /// The `Problem` member: the new slice's length is `hi - lo` (I9).
-    pub fn slice(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Slice) Stop!void {
+    // The new slice's length is `hi - lo` (I9).
+    fn slice(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Slice) Stop!void {
         if not fact.reached { return Ok() }
         let base = self.base_len(fact, v.of)
         let lo = if v.lo is Some(op) {
@@ -147,8 +192,8 @@ pub const RangeProblem = struct {
         Ok()
     }
 
-    /// The `Problem` member: negation and `~` by their arithmetic, `not` swaps (I8, I10).
-    pub fn unary(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Unary) Stop!void {
+    // Negation and `~` by their arithmetic, `not` swaps (I8, I10).
+    fn unary(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Unary) Stop!void {
         if not fact.reached { return Ok() }
         let arg = self.operand_interval(fact, &v.arg)
         let bool_term = if v.arg.place() is Some(place) { self.terms.exact(place) } else { None }
@@ -170,8 +215,8 @@ pub const RangeProblem = struct {
         Ok()
     }
 
-    /// The `Problem` member: arithmetic (I7, I8) and comparisons (I10).
-    pub fn binary(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Binary) Stop!void {
+    // Arithmetic (I7, I8) and comparisons (I10).
+    fn binary(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Binary) Stop!void {
         if not fact.reached { return Ok() }
         if v.op.is_comparison() { return self.comparison(fact, at, v) }
         let a = self.operand_interval(fact, &v.lhs)
@@ -249,8 +294,8 @@ pub const RangeProblem = struct {
         fact.set_cond(d, Test.Cmp(v.op, l, r), Test.Cmp(negated(v.op), l, r))
     }
 
-    /// The `Problem` member: conversions keep the value they convert (I6, I8).
-    pub fn cast(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Cast) Stop!void {
+    // Conversions keep the value they convert (I6, I8).
+    fn cast(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Cast) Stop!void {
         if not fact.reached { return Ok() }
         let arg = self.operand_interval(fact, &v.arg)
         let s = self.operand_term(&v.arg)
@@ -281,14 +326,9 @@ pub const RangeProblem = struct {
         Ok()
     }
 
-    /// The `Problem` member: each operand is written to the part it fills; the payloads of the
-    /// variants not built are EMPTY.
-    pub fn aggregate(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        at: InstId,
-        v: &Aggregate,
-    ) Stop!void {
+    // Each operand is written to the part it fills; the payloads of the
+    // variants not built are EMPTY.
+    fn aggregate(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Aggregate) Stop!void {
         if not fact.reached { return Ok() }
         defer var parts = List((TermId, Operand)).init(self.alloc)
         let d = self.terms.exact(v.dst)
@@ -312,73 +352,15 @@ pub const RangeProblem = struct {
         Ok()
     }
 
-    /// The `Problem` member.
-    pub fn repeat(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Repeat) Stop!void {
-        self.write(fact, at, v.dst)
-        Ok()
-    }
-
-    /// The `Problem` member: I3.
-    pub fn len(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Len) Stop!void {
-        if not fact.reached { return Ok() }
-        self.write(fact, at, v.dst)
-        self.apply_effect(fact, at)
-    }
-
-    /// The `Problem` member: the index of a variant.
-    pub fn discriminant(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        at: InstId,
-        v: &Discriminant,
-    ) Stop!void {
-        if not fact.reached { return Ok() }
-        self.write(fact, at, v.dst)
-        self.apply_effect(fact, at)
-    }
-
-    /// The `Problem` member: I11, I12.
-    pub fn call(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Call) Stop!void {
+    // A call (I11, I12).
+    fn call(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Call) Stop!void {
         if not fact.reached { return Ok() }
         if v.dst is Some(dst) { self.write(fact, at, dst) } else { self.forget_effect(fact, at) }
         self.apply_effect(fact, at)
     }
 
-    /// The `Problem` member.
-    pub fn make_view(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &MakeView) Stop!void {
-        self.write(fact, at, v.dst)
-        Ok()
-    }
-
-    /// The `Problem` member.
-    pub fn view_upcast(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        at: InstId,
-        v: &ViewUpcast,
-    ) Stop!void {
-        self.write(fact, at, v.dst)
-        Ok()
-    }
-
-    /// The `Problem` member.
-    pub fn view_const(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        at: InstId,
-        v: &ViewConst,
-    ) Stop!void {
-        self.write(fact, at, v.dst)
-        Ok()
-    }
-
-    /// The `Problem` member: the integer operations by their arithmetic (I8).
-    pub fn intrinsic(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        at: InstId,
-        v: &Intrinsic,
-    ) Stop!void {
+    // The integer operations by their arithmetic (I8).
+    fn intrinsic(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Intrinsic) Stop!void {
         if not fact.reached { return Ok() }
         let a = if v.args.get(0) is Some(op) { self.operand_interval(fact, op) } else { None }
         let b = if v.args.get(1) is Some(op) { self.operand_interval(fact, op) } else { None }
@@ -452,74 +434,6 @@ pub const RangeProblem = struct {
         }
         Ok()
     }
-
-    /// The `Problem` member.
-    pub fn storage_live(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        at: InstId,
-        local: LocalId,
-    ) Stop!void {
-        self.forget_local(fact, local)
-        Ok()
-    }
-
-    /// The `Problem` member: the local's terms die (I11).
-    pub fn storage_dead(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        at: InstId,
-        local: LocalId,
-    ) Stop!void {
-        self.forget_local(fact, local)
-        Ok()
-    }
-
-    /// The `Problem` member: the group's instructions follow as themselves.
-    pub fn deferred(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Deferred) Stop!void {
-        Ok()
-    }
-
-    // ---- terminators: their conditions act on the edges
-
-    /// The `Problem` member.
-    pub fn goto(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        block: BlockId,
-        target: BlockId,
-    ) Stop!void { Ok() }
-
-    /// The `Problem` member.
-    pub fn branch(self: &mut RangeProblem, fact: &mut Fact, block: BlockId, v: &Branch) Stop!void {
-        Ok()
-    }
-
-    /// The `Problem` member.
-    pub fn switch_int(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        block: BlockId,
-        v: &SwitchInt,
-    ) Stop!void {
-        Ok()
-    }
-
-    /// The `Problem` member.
-    pub fn switch_case(
-        self: &mut RangeProblem,
-        fact: &mut Fact,
-        block: BlockId,
-        v: &SwitchCase,
-    ) Stop!void {
-        Ok()
-    }
-
-    /// The `Problem` member.
-    pub fn exit(self: &mut RangeProblem, fact: &mut Fact, block: BlockId) Stop!void { Ok() }
-
-    /// The `Problem` member.
-    pub fn unreachable(self: &mut RangeProblem, fact: &mut Fact, block: BlockId) Stop!void { Ok() }
 
     // ---- helpers
 
