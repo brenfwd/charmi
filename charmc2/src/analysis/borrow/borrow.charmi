@@ -5,15 +5,20 @@
 // The directory
 // -------------
 //
-//   loans    `Loans`, `LoanId`, `Loan`: the loans of one function and the overlap of two places.
+//   shapes   `fits`, `Shapes`, `holds_mark`: the type questions (what a type holds by value or
+//            behind a pointer, the type-based rule of 4.4, the marks of 7.4).
+//   loans    `Loans`, `LoanId`, `Loan`, `Places`: the loans of one function, the steps of a
+//            place path and the overlap of two places.
 //   summary  `Summary`, `ParamFlow`, `Reach`, `Stored`: what a call does with its arguments.
-//   env      `Env`: what the analysis asks from outside the function.
-//   fits     `fits`: the type-based rule of 4.4 as a pure question about two types.
-//   holds    `Holds`, `Held`: the forward problem, which holder may hold which loan.
-//   alive    `Alive`: the loans in use at a point, from the holds fact and liveness.
+//   env      `BorrowEnv`, `Promise`: what the analysis asks from outside the function.
+//   fact     `Fact`, `Holders`: the relation "holder may hold loan".
+//   tables   `Tables`: reading the fact (`value`, `deep`, `contents`, `targets`).
+//   holds    `Setup`, `Holds`: the forward problem, which holder may hold which loan.
+//   alive    `Alive`, `Reservations`: the loans in use at a point, and their states.
 //   check    the pass that finds conflicts, escapes and the function's own summary.
-//   report   the diagnostics: codes, positions and texts.
+//   report   `Reporter`: the diagnostics, their codes, positions and texts.
 //   borrow   `check_function`: all of it for one function.
+//   suite    the fixtures (`fixtures/*.cir`), the generated cross-checks and the scale test.
 //
 // Loans
 // -----
@@ -37,19 +42,22 @@
 // Holders and the fact
 // --------------------
 //
-// A holder is a local, or `Behind(i)`: the memory a parameter refers to, which outlives the
-// function and so is always in use.  A local is one holder whatever its fields: a view value has
+// A holder is a local; `Behind(i)`, the memory a parameter refers to, which outlives the
+// function and so is always in use; or `Kept`, anywhere else that outlives the call (a static,
+// an extern function, a thread).  A local is one holder whatever its fields: a view value has
 // one lifetime shared by all its references (4.4 "one lifetime shared by all of them").
 //
 // The fact at a point is the relation "holder may hold loan": a sorted list of (holder, loan)
 // pairs, 8 bytes each.  Its lattice is the subsets ordered by inclusion: bottom is empty, the
 // boundary gives each carrying parameter its `Own`, join and widen are union (the lattice is
 // finite).  It is not a dense bit matrix, because that costs holders x loans bits per block; the
-// relation holds only the pairs of holders that are still in use, so its size is the number of
-// live loans.  Along an edge the pairs of holders that are dead in the target are dropped.
+// relation holds only the pairs of holders whose storage is live, so its size follows the live
+// loans.  A local's pairs go where its storage ends (`StorageDead`) or it is written whole; no
+// pair is dropped along an edge, so the join at a block's entry is a plain union, and liveness
+// decides only which of the pairs are in use.
 //
 // `value(p)` is what reading place `p` yields: nothing when the type of `p` can carry no borrow;
-// `held(local)` when the path has no dereference; else `deep(local)`: the union over the loans
+// `held(local)` when the path has no dereference; else (whatever the depth) `deep(local)`: the union over the loans
 // `L` held by the local of `contents(L)`, where the contents of a loan of a local's own memory
 // are what that local holds, of a loan behind a dereference what lies deep behind that local,
 // of `Own(i)` and `Deep(i)` `Deep(i)` and what `Behind(i)` holds.
@@ -179,6 +187,13 @@
 // memory.  B0103 is reported for a promised parameter (`Env.promises`) whose inferred flow is
 // not empty, at the instruction that keeps or returns it.
 //
+// A value stored into a counted handle's cell (4.8: a channel's `Tx`, a `Shared`) may not
+// borrow the frame: B0101 where a local whose type holds a `@counted` part by value gains a loan
+// of the function's own memory that it did not hold before, except by being written whole (making
+// the handle is where it borrows what it may).  A shared reference to an `@interior_mut` type
+// receives the type-based rule as an exclusive one does.  A store through a parameter's handle
+// lands behind the parameter and is checked at the caller.
+//
 // Positions: a conflict is reported at the span of the accessing instruction with a label at the
 // loan's instruction; B0102 at the `Return`; B0101 at the `StorageDead` or `Return`.
 //
@@ -192,12 +207,52 @@
 // nothing, which means the type-based rule.  The analysis of a caller depends on that one answer;
 // the engine records it, so adding an implementation re-checks exactly the callers of that member.
 //
+// `Env.member` returning `None` everywhere is the modular rule, 4.4 as written; the fixtures run
+// both (`views.cir`, and `modular.cir` with its `// modular` line).
+//
+// Candidates
+// ----------
+//
+// Shapes that the installed compiler rejects and this analysis rejects too, where a finer rule
+// would accept.  None is changed before a decision; each would change 4.4.
+//
+//   1. Slice field in a long-lived struct (`c.pre: []u32` receives a borrow of `h`): required
+//      whenever the body hands both to a `fn` value, `dyn` call or extern ("type-based rule ...
+//      any argument whose type fits").  Candidate: fit by exact pointee type instead of "could
+//      point into a part".
+//   2. Results tied to reference arguments: required only for the type-based callees and for
+//      made-up results ("borrows every reference argument, also one whose type cannot point to
+//      it").  With an inferred summary only the returned parameters are tied.  Candidate:
+//      made-up results tie to the receiver only.
+//   3. View struct holding a reference beside a context: required ("one lifetime shared by
+//      all"): anything read out of the view holds every loan of the view.  Candidate: per-field
+//      loans for view structs (as closures already have per capture).
+//   4. A local allocator handed to a value built over a `dyn Loader` parameter was taken as
+//      stored into the caller's loader only while `Logged(MemLoader)` (pass-through methods to
+//      `inner`) was in the package: the join over the implementations present.  The join here
+//      rejects it too when a present implementation's summary stores the argument behind
+//      `self`; a pass-through has exactly its `inner`'s summary, so it adds nothing a direct
+//      call would not, unless its body reaches `inner` by the type-based rule.  Not reduced to
+//      a probe.  Candidate: the modular rule (3) below, with `@noescape` on the member.
+//   5. Observed while writing this directory: the installed compiler takes a call such as
+//      `check_function(.., env, .., out)` to keep `env` in `out` and in the result (results tied
+//      to every reference argument, shape 2).  The callers here scope the result in a block and
+//      copy out what they need.  This analysis infers the callee's summary instead.
+//
+// The view calls, rule (3): a modular rule is the specification as written.  It would newly
+// reject: a caller that, after `d.m(x)` on an unpromised member no present implementation
+// keeps, changes/moves/drops what `x` borrows while `d`, another fitting `&mut` argument or the
+// result is still used (observed accepted today: `out.put(b); *b = 2; out.put(b)`).  The count
+// over the corpus needs the front end; `Env.member` returning `None` everywhere measures it.
+//
 // Cost
 // ----
 //
 // Let n be the largest number of pairs in a fact (the live loans).  A transfer costs O(n); the
 // solve is O((d + 2) * (I + E) * n) (`flow`'s bound), the conflict pass O(I * n * depth of a
-// place), the memory B facts of at most n pairs: linear in instructions times live loans.
+// place), the memory B facts of at most n pairs: linear in instructions times live loans.  The
+// scale test (1,000 loans over 10,000 instructions, once ending soon and once all held to the
+// end) reads, summarizes and checks both functions in about 6 s in a debug build (2026-12-13).
 
 import analysis.borrow.alive.Reservations
 import analysis.borrow.check.Found
