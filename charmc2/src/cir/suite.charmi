@@ -197,6 +197,79 @@ test "every fixture verifies, and reading and printing it gives it back" (alloc:
     for text in CANONICAL { reprints(alloc, text, text)? }
 }
 
+// The fingerprint and the debug fingerprint of every function of `program`, in order.
+fn all_prints(ctx: &Ctx, program: &Program, types: &Types, out: &mut List(Fingerprint)) Stop!void {
+    for index in 0..program.function_count() {
+        let (plain, debug, _) = prints(ctx, program, types, index)?
+        out.push(plain)?
+        out.push(debug)?
+    }
+}
+
+// Reads `text`, prints it, and reads the print back in a session of its own: the same program,
+// printed the same and with the same fingerprints.  With `layouts`, the text read is first
+// verified for code generation on x86-64 Linux.  A refused text prints as nothing.
+fn round_trip(alloc: Allocator, text: []u8, layouts: bool) !void {
+    // Copies of what the first session printed and hashed: each session's output is tied to its
+    // `Ctx`, which ends before the second starts.
+    defer var printed = List(u8).init(alloc)
+    defer var before = List(Fingerprint).init(alloc)
+    {
+        let target = Target.init(.X86_64Linux)
+        defer let store = Store.init()
+        defer var kit = Kit.init(alloc)?
+        let ctx = kit.ctx()
+        defer _ = ctx.finish()
+        defer var out = List(u8).init(alloc)
+        defer var prints = List(Fingerprint).init(alloc)
+        match parse(&ctx, &kit.pool, &kit.decls, text) {
+            Ok(parsed) => {
+                defer parsed.deinit()
+                let types = types_of(&kit, &parsed.defs)
+                if layouts {
+                    let layouts = layouts_of(&kit, &parsed.defs, &target, &store)
+                    _ = broken(&ctx, &parsed.program, &types, .CodeGeneration(&layouts))?
+                }
+                print(&ctx, &parsed.program, &types, &parsed.defs, &mut out)?
+                all_prints(&ctx, &parsed.program, &types, &mut prints)?
+            },
+            Err(e) => if not (e is .Syntax(_) or e is .StackExhausted) {
+                return Err(error.Stopped)
+            },
+        }
+        printed.extend_from_slice(&out)?
+        before.extend_from_slice(&prints)?
+    }
+    reads_back(alloc, &printed, &before)
+}
+
+// Reads `printed` in a session of its own and fails unless it prints as itself and its functions
+// have the fingerprints `before`.
+fn reads_back(alloc: Allocator, printed: []u8, before: []Fingerprint) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var again = read(&ctx, &kit, printed)?
+    let types = types_of(&kit, &again.defs)
+    defer var after = List(Fingerprint).init(alloc)
+    all_prints(&ctx, &again.program, &types, &mut after)?
+    testing.expect_eq(before.len, after.len())?
+    for (index, print) in before.enumerate() {
+        // The index is twice the function's number, plus 1 for its debug fingerprint.
+        let same = if after.get(index) is Some(other) { other.eql(&print) } else { false }
+        testing.expect_eq((index, true), (index, same))?
+    }
+    defer var out = List(u8).init(alloc)
+    print(&ctx, &again.program, &types, &again.defs, &mut out)?
+    testing.expect_eq([]u8, printed, &out)?
+}
+
+test "a printed program reads back as the same functions: types, attributes and spans" (
+    alloc: Allocator,
+) {
+    for text in CANONICAL { round_trip(alloc, text, false)? }
+}
+
 test "a text written by hand prints in the one form, annotations added" (alloc: Allocator) {
     reprints(alloc, LOOSE, LOOSE_PRINTED)?
     reprints(alloc, KINDS_BARE, KINDS)?
@@ -314,6 +387,8 @@ test "a call of a compile-time declaration is a violation only for code generati
     alloc: Allocator,
 ) {
     let target = Target.init(.X86_64Linux)
+    // The printed text outlives the session that reads it back.
+    defer var out = List(u8).init(alloc)
     defer let store = Store.init()
     defer var kit = Kit.init(alloc)?
     let ctx = kit.ctx()
@@ -333,6 +408,8 @@ test "with the target's layouts, a resizing bit cast and a local without a fitti
     alloc: Allocator,
 ) {
     let target = Target.init(.X86_64Linux)
+    // The printed text outlives the session that reads it back.
+    defer var out = List(u8).init(alloc)
     defer let store = Store.init()
     defer var kit = Kit.init(alloc)?
     let ctx = kit.ctx()
@@ -562,29 +639,7 @@ fn edited(rng: &mut Rng, text: []u8, out: &mut List(u8)) AllocError!void {
     }
 }
 
-// Reads `text`; what was read is verified for code generation and printed.  True when nothing
-// stopped: the text was refused with a `SyntaxError`, or read, verified and printed.
-fn survives(alloc: Allocator, text: []u8) !bool {
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    match parse(&ctx, &kit.pool, &kit.decls, text) {
-        Ok(parsed) => {
-            defer parsed.deinit()
-            let types = types_of(&kit, &parsed.defs)
-            let layouts = layouts_of(&kit, &parsed.defs, &target, &store)
-            _ = broken(&ctx, &parsed.program, &types, .CodeGeneration(&layouts))?
-            defer var out = List(u8).init(alloc)
-            print(&ctx, &parsed.program, &types, &parsed.defs, &mut out)?
-            Ok(true)
-        },
-        Err(e) => Ok(e is .Syntax(_) or e is .StackExhausted),
-    }
-}
-
-fuzz "no text stops the parser, and what it reads never stops the verifier or the printer" (
+fuzz "no text stops the parser, and what it reads prints as text that reads back the same" (
     seed: u64,
 ) {
     let alloc = heap.page()
@@ -600,7 +655,7 @@ fuzz "no text stops the parser, and what it reads never stops the verifier or th
         text.clear()
         text.extend_from_slice(&next)?
     }
-    expect survives(alloc, &text)?
+    round_trip(alloc, &text, true)?
 }
 
 fuzz "arbitrary bytes are refused" (seed: u64) {
@@ -608,5 +663,5 @@ fuzz "arbitrary bytes are refused" (seed: u64) {
     var rng = Rng.seeded(seed)
     defer var text = List(u8).init(alloc)
     for _ in 0..rng.below(200) { text.push(rng.below(256).truncate(u8))? }
-    expect survives(alloc, &text)?
+    round_trip(alloc, &text, true)?
 }
