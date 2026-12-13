@@ -149,7 +149,9 @@ import sema.body.block.type_of
 import sema.body.dispatch.BodyChecker
 import sema.body.names.fn_type
 import sema.body.region.run_region
+import sema.body.template.is_prechecked
 import sema.body.template.template_instance
+import sema.body.template.template_kind
 import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Checker
 import sema.ctx.cx.Cx
@@ -252,6 +254,9 @@ const Code = enum {
     Test(Node),
     /// A function without a body: nothing to check.
     Bodiless,
+    /// A template's definition check: the check of the instance whose arguments are its own
+    /// type parameters.
+    Instantiated(InstanceId),
 }
 
 // The check on the job's current stack.
@@ -270,6 +275,10 @@ fn check_here(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
         },
     }
     if code is .Bodiless { return Ok(Check.bare(false)) }
+    if code is .Instantiated(own) {
+        let found = db.get(Checked, Item.Instance(own))?
+        return copy_check(db.keep(), found)
+    }
     check_in(db, Start { item, decl, syntax, code, evaluator })
 }
 
@@ -498,10 +507,21 @@ fn new_cx(
 // an ordinary body.
 fn mode_of(db: &Db(Host), item: Item, code: &Code) Stop!Mode {
     if *code is .Constant(_) { return Ok(Mode.Const) }
-    if item is .Decl(_) and checked_instance(db, item)? is Some(_) {
-        return Ok(Mode.Template(.Bounded))
+    if item is .Instance(instance) and has_parameter_argument(db, instance) {
+        let template = db.host().pool.instance_key(instance).template
+        return Ok(Mode.Template(template_kind(db, template)?))
     }
     Ok(Mode.Code)
+}
+
+// Whether an argument of `instance` is a type parameter of a template: the instance is a
+// definition check.
+fn has_parameter_argument(db: &Db(Host), instance: InstanceId) bool {
+    let pool = db.host().pool
+    for arg in pool.instance_key(instance).args {
+        if pool.value_key(arg) is .Type(ty) and pool.type_key(ty) is .Param(_) { return true }
+    }
+    false
 }
 
 // `check` copied into `keep`, value by value: the copy borrows nothing of the check.
@@ -565,25 +585,23 @@ fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     if sig.form == .Impl { return Err(db.ctx().unimplemented("`impl fn` results")) }
     let host = db.host()
     let Some(ty) = fn_type(db.ctx(), host.decls, host.pool, sig)? else {
-        return template_code(db, decl, core)
+        return template_code(db, decl)
     }
-    let result = sig.result ?? return template_code(db, decl, core)
+    let result = sig.result ?? return template_code(db, decl)
     Ok(.Function(core, result, ty))
 }
 
 // A generic function's code for its definition-time check (6.2): its signature as the instance
-// of its own bounded parameters gives it.  What `sema.body.template` does not take stops as not
-// implemented.
-fn template_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
-    let Some(instance) = template_instance(db, decl)? else {
-        return Err(db.ctx().unimplemented("the definition-time check of this generic function"))
-    }
+// of its own type parameters gives it.  A template the specification does not pre-check (a private
+// one with an unconstrained type parameter), one with a parameter that is no type
+// (`sema.body.template`), and one whose own signature does not read, have nothing to check here:
+// each instance is checked when it is made.
+fn template_code(db: &Db(Host), decl: DeclId) Stop!Code {
+    if not is_prechecked(db, decl)? { return Ok(.Bodiless) }
+    let Some(instance) = template_instance(db, decl)? else { return Ok(.Bodiless) }
     let found = db.get(Instance, InstanceKey.from(instance))?
-    let ty = found.ty
-        ?? return Err(db.ctx().unimplemented("the definition-time check of a failed signature"))
-    let result = found.sig.result
-        ?? return Err(db.ctx().unimplemented("the definition-time check of a failed signature"))
-    Ok(.Function(core, result, ty))
+    if found.ty is None or found.sig.result is None { return Ok(.Bodiless) }
+    Ok(.Instantiated(instance))
 }
 
 // The instance whose parameters and arguments the check of `item` binds: the instance itself, or
@@ -601,7 +619,9 @@ fn walk(@noescape cx: &mut Cx, decl: DeclId, code: Code) Stop!Body {
         .Function(core, result, ty) => function_body(cx, decl, core, result, ty),
         .Constant(core) => constant_body(cx, decl, core),
         .Test(core) => test_body(cx, decl, core),
-        .Bodiless => Err(cx.ctx().bug("body: a function without a body is not checked")),
+        .Bodiless | .Instantiated(_) => {
+            Err(cx.ctx().bug("body: code that is not walked is not checked"))
+        },
     }
 }
 
