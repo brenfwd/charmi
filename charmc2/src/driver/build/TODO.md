@@ -77,11 +77,16 @@ and checks the program's own functions.  `CHARMC_SURVEY=1 charmc check FILE` (`d
 asks every function of every loaded package in its own run and prints the stops grouped by reason, with the
 first function of each; `CHARMC_SURVEY=TEXT` limits it to functions whose path contains TEXT and prints each.
 The survey counts a root as clean when it stops nowhere and adds no error diagnostic (the session keeps the
-diagnostics of earlier roots, so a root's own are the new ones; the first error's code is its group).  Run it against a
-std copy that declares `TargetArch` and `TargetOs` (the compiler's soft enums are not provided to `std/target.charmi`
-yet: every root that reaches it reports N0001).
-Last survey (2,550 functions of std; 1,580 clean; before the generic work 766 stopped-or-clean by the old count), by
-owner module, most roots first:
+diagnostics of earlier roots, so a root's own are the new ones; the first error's code is its group).
+`TargetArch` and `TargetOs` are declared for `std/target.charmi` by `driver/session/served` (the loader appends the
+text of `sema.builtin.platform.declarations()`); `charmc check` wraps its loader in it.  Deferred: the language
+server (`lsp`) must wrap its loader the same way when it opens sessions over the file system, and the benches of
+`driver/session` read std through the bare `FsLoader`.  `target.arch` / `target.os` themselves stop as "compile-time
+builtins and reflection" (`std.target::is_linux`, 7 roots plus `std.bench::start_batch` and one more).
+Last survey (2,550 functions of std; 1,692 clean), by owner module, most roots first.  Before this lane: 1,607
+clean, 160 internal errors "the recovery of a cycle asked for a member of the cycle" (the evaluator's whole-pool
+cover asked for the inferred error set of the function being checked, `sema/queries/facts` `facts_of`), and 37
+N0001 on `TargetOs`:
 
 - `sema/generic` + `sema/body` (body part 6): the 943 "definition-time check of this generic function" are gone (a
   duck-typed or closure-bound `pub` generic is checked; private ones are not pre-checked; 631 were members of type
