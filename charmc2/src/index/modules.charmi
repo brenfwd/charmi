@@ -1,0 +1,118 @@
+// index.modules: each module's index and fingerprints, by the module's `DeclId`.
+//
+// Exports, each imported by name (`import index.modules.Modules`): `Modules`.
+//
+// The table the queries read: from a module (the `DeclId` of its path, as `ModuleGraph` names it)
+// to its file's `FileIndex`, the fingerprint of its names (`FileIndex.names_fingerprint`) and the
+// fingerprint of what its imports name (`ModuleGraph.resolution_fingerprint`).  The driver owns
+// it and changes it between revisions only (`ModuleGraph.record` after a module's file is
+// provided); during a revision every worker reads it through `&Modules`, so it needs no lock.
+// A lookup is one hash-map probe and one list index.
+
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import index.file.FileIndex
+import std.mem
+
+// One module's row.
+const Row = linear struct {
+    decl: DeclId,
+    index: FileIndex,
+    names: Fingerprint,
+    resolution: Fingerprint,
+
+    pub const DISPOSABLE = true
+
+    pub fn deinit(self: Row) void {
+        let Row { decl: _, index, names: _, resolution: _ } = self
+        index.deinit()
+    }
+}
+
+/// The indexes and fingerprints of the modules of a build.
+pub const Modules = linear struct {
+    rows: List(Row),
+    by_decl: Map(u32, u32),
+
+    /// No modules.
+    pub fn init(alloc: Allocator) Modules {
+        Modules { rows: List(Row).init(alloc), by_decl: Map(u32, u32).init(alloc) }
+    }
+
+    /// Frees the table and the indexes it holds.
+    pub fn deinit(self: Modules) void {
+        let Modules { rows, by_decl } = self
+        rows.deinit()
+        by_decl.deinit()
+    }
+
+    /// The number of modules.
+    pub fn len(self: &Modules) usize { self.rows.len() }
+
+    fn row(self: &Modules, module: DeclId) ?&Row {
+        let at = self.by_decl.get(&module.raw())?
+        self.rows.get(*at as usize)
+    }
+
+    /// Sets a module's index and fingerprints; an index it had before is freed.
+    pub fn put(
+        self: &mut Modules,
+        module: DeclId,
+        index: FileIndex,
+        names: Fingerprint,
+        resolution: Fingerprint,
+    ) Stop!void {
+        let fresh = Row { decl: module, index, names, resolution }
+        let at = match self.by_decl.get(&module.raw()) {
+            Some(at) => *at as usize,
+            None => self.rows.len(),
+        }
+        if self.rows.get_mut(at) is Some(slot) {
+            let old = mem.replace(Row, slot, fresh)
+            old.deinit()
+            return Ok()
+        }
+        let at = self.rows.len().truncate(u32)
+        self.rows.push(fresh)?
+        _ = self.by_decl.insert(module.raw(), at)?
+        Ok()
+    }
+
+    /// Sets the resolution fingerprint of a module already in the table (its imports now name
+    /// other modules); false when it is not.
+    pub fn set_resolution(self: &mut Modules, module: DeclId, resolution: Fingerprint) bool {
+        let at = self.by_decl.get(&module.raw()) ?? return false
+        let slot = self.rows.get_mut(*at as usize) ?? return false
+        slot.resolution = resolution
+        true
+    }
+
+    /// The index of a module's file.
+    pub fn index_of(self: &Modules, module: DeclId) ?&FileIndex {
+        let found = self.row(module)?
+        Some(&found.index)
+    }
+
+    /// The fingerprint of a module's names.
+    pub fn names_fingerprint(self: &Modules, module: DeclId) ?Fingerprint {
+        let found = self.row(module)?
+        Some(found.names)
+    }
+
+    /// The fingerprint of what a module's imports name.
+    pub fn resolution_fingerprint(self: &Modules, module: DeclId) ?Fingerprint {
+        let found = self.row(module)?
+        Some(found.resolution)
+    }
+
+    /// Both fingerprints combined: what a name in the module can mean.
+    pub fn module_fingerprint(self: &Modules, module: DeclId) ?Fingerprint {
+        let found = self.row(module)?
+        var h = Hasher.init()
+        h.update_fingerprint(found.names)
+        h.update_fingerprint(found.resolution)
+        Some(h.finish())
+    }
+}

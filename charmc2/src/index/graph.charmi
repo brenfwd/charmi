@@ -1,0 +1,1321 @@
+// index.graph: which file each import names, from the source roots and the files' indexes.
+//
+// Exports, each imported by name (`import index.graph.ModuleGraph`): `ModuleGraph`, `ModuleId`,
+// `PackageId`, `PackageInput`, `Module`, `ModuleState`, `Target`, `ItemRef`, `Resolved`.
+//
+// The graph is built in waves, so that the driver reads, parses and indexes the files of a wave in
+// parallel and the graph itself asks the outside world one kind of question only:
+//
+//     var graph = ModuleGraph.init(alloc, arena, &decls, &symbols, packages)
+//     graph.add_file(root_package, "src/main.charmi", loader)?     // or add_module("std.meta", ..)
+//     while graph.take_wanted(&mut wave) > 0 {
+//         for module in wave: read graph.file_path(module), parse, index; then
+//             graph.provide(module, file, &index, syn, loader)?     // or graph.unreadable(module, e)
+//     }
+//     graph.finish(&mut diagnostics)?
+//
+// `provide` resolves the module's imports at once and makes the modules they reach wanted.  The
+// loader is asked `list` only, each directory once (`index.lookup`); whether a module exists is a
+// name in its directory's listing.  So the input log of a graph is its listings and the reads of
+// its files, and a change the replay finds in a listing (a file added, removed or renamed) is
+// what makes the driver build the graph again; a changed file whose `imports_fingerprint` is the
+// same leaves the graph as it is (`ModuleGraph.update`).
+//
+// Packages.  Every package of the build is a `PackageInput`: its name (the first segment of its
+// modules' paths, `std` for the standard library) and its view, the roots its modules' imports
+// are looked up in, in the specification's order (7.6).  A module belongs to the package whose
+// root holds it: the importing package for its own, `[source] path`, `-I` and `tests/` roots; the
+// dependency for a dependency's root (found by its mount); `std` for the standard library.  Its
+// own imports are looked up in its own package's view.
+//
+// Lookup of `import s1. .. .sn` in a view: for each root in order, strip the root's mount (its
+// name, or the reverse-DNS identifier) from the path; the longest prefix of what is left that
+// names a file `.charmi` below the root is the module, and at most one name may follow it (the
+// item of `import m.Item`).  A glob `import p.*` is the module `p`'s items, else every module of
+// the directory `p` in every root.  The first root that holds the module wins; a later root that
+// holds the same module is N0205 (once per module path, at the first import in module order).
+// What is found nowhere is N0201 with the search path and a help that fits; a directory where a
+// module was asked for is N0201 too; names in one directory that differ only in case are N0206;
+// a `package` line that does not name the file's directory is N0202; two imports that bind one
+// name to different things, or an import named like a module-level declaration, are N0203.
+//
+// Order.  Module ids follow the order of `provide` calls, which may differ from run to run;
+// everything the graph shows (`sorted`, the dump, the diagnostics) is ordered by package name,
+// then module path.
+//
+// Fingerprints.  `resolution_fingerprint(module)` is the targets of the module's imports, by
+// path text; `Modules.module_fingerprint` combines it with the module's
+// `FileIndex.names_fingerprint` in `index.modules.Modules` (`record`): what a name in this module
+// can mean.
+
+import base.decl.DeclId
+import base.decl.Decls
+import base.decl.Segment
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.Sym
+import base.symbols.Symbols
+import diag.buf.Buf
+import index.entry.PathSeg
+import index.file.FileIndex
+import index.lookup.Found
+import index.lookup.Listings
+import index.lookup.RootSpec
+import index.lookup.join
+import index.modules.Modules
+import index.report.Pending
+import index.report.case_clash
+import index.report.conflicting_import
+import index.report.is_package
+import index.report.not_found
+import index.report.not_regular
+import index.report.package_mismatch
+import index.report.relative_import
+import index.report.search_path
+import index.report.shadowed
+import project.roots.RootKind
+import source.files.FileId
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.normalize
+import source.span.Span
+import std.hash.SipHash13
+import std.mem
+import syntax.token.Tok
+import syntax.tree.Syntax
+
+/// A module of the graph: its order of arrival.  4 bytes.
+pub const ModuleId = distinct(.niche) u32
+
+/// A package of the graph's input: its index in the list given to `init`.  4 bytes.
+pub const PackageId = distinct(.niche) u32
+
+/// One package of the build, as the graph needs it.  The slices are the caller's.
+pub const PackageInput = struct {
+    /// Its name: the first segment of its modules' paths.
+    pub name: []u8,
+    /// The roots its modules' imports are looked up in, in order.
+    pub roots: []RootSpec,
+    /// A note for the diagnostics in its files (`in the dependency package `mid 0.1.0` (..)`).
+    pub note: ?[]u8,
+    /// Its `[dev-dependencies]`: visible only to the modules of its `tests/` root.
+    pub dev_dependencies: [][]u8,
+}
+
+/// Where a module is in its life.
+pub const ModuleState = enum(u8) {
+    /// Reached by an import; its file is not read yet.
+    Wanted,
+    /// Handed to the driver by `take_wanted`.
+    Loading,
+    /// Read and indexed; its imports are resolved.
+    Loaded,
+    /// Its file could not be read.
+    Unreadable,
+}
+
+// A run of a pool.
+const Text = struct {
+    start: u32,
+    len: u32,
+
+    const EMPTY = Text { start: 0, len: 0 }
+}
+
+/// One module of the graph.
+pub const Module = struct {
+    /// Its path: package, then modules.
+    pub decl: DeclId,
+    /// The package that owns it.
+    pub owner: PackageId,
+    /// The kind of root that holds it.
+    pub root_kind: RootKind,
+    /// Where it is in its life.
+    pub state: ModuleState,
+    /// Its file, once provided.
+    pub file: ?FileId,
+    written: Text,
+    path: Text,
+    root_dir: Text,
+    file_path: Text,
+    imports: Text,
+    names: Text,
+}
+
+/// One item of a module, named by an import.
+pub const ItemRef = struct {
+    /// The module.
+    pub module: ModuleId,
+    /// The item's name.
+    pub name: Sym,
+}
+
+/// A run of `ModuleGraph.glob_modules`.
+pub const GlobRun = struct {
+    /// The first module of the run.
+    pub start: u32,
+    /// The number of modules.
+    pub len: u32,
+}
+
+/// What an import names.
+pub const Target = enum {
+    /// A module: `import a.b`.
+    Module(ModuleId),
+    /// One item of a module: `import a.b.Item`.  Whether the module declares it is `sema`'s.
+    Item(ItemRef),
+    /// Every `pub` item of a module: `import a.b.*`.
+    ModuleGlob(ModuleId),
+    /// Every module of a package directory: `import a.*`.
+    PackageGlob(GlobRun),
+    /// Nothing (reported).
+    Unresolved,
+
+    // True when both name the same thing; never for an unresolved one.
+    fn same(self: &Target, other: &Target) bool {
+        match (*self, *other) {
+            (.Module(a), .Module(b)) => a == b,
+            (.Item(a), .Item(b)) => a.module == b.module and a.name == b.name,
+            (.ModuleGlob(a), .ModuleGlob(b)) => a == b,
+            (.PackageGlob(a), .PackageGlob(b)) => a.start == b.start and a.len == b.len,
+            _ => false,
+        }
+    }
+}
+
+/// An import of a module and what it names.
+pub const Resolved = struct {
+    /// What it names.
+    pub target: Target,
+    /// The import's whole span.
+    pub span: Span,
+    /// The span of the name it binds (the alias, else its last name).
+    pub bound_span: Span,
+    /// The name it binds; `None` for a glob and a relative import.
+    pub bound: ?Sym,
+}
+
+// A module-level declaration name of a module, for N0203.
+const Declared = struct {
+    name: Sym,
+    span: Span,
+}
+
+// Where an import is, for the diagnostics of its lookup.
+const Site = struct {
+    module: ModuleId,
+    order: u32,
+    span: Span,
+}
+
+// What a search below one root found.
+const Search = struct {
+    // The number of names that make the module's path; 0: no module.
+    module_len: u32,
+    // True when all the names make a directory.
+    dir_whole: bool,
+}
+
+/// The modules of a build and what their imports name.
+pub const ModuleGraph = linear struct {
+    alloc: Allocator,
+    messages: Allocator,
+    decls: &Decls,
+    symbols: &Symbols,
+    packages: []PackageInput,
+    modules: List(Module),
+    by_decl: Map(u32, u32),
+    text: List(u8),
+    syms: List(Sym),
+    resolved: List(Resolved),
+    globs: List(ModuleId),
+    declared: List(Declared),
+    pending: List(Pending),
+    listings: Listings,
+
+    /// An empty graph over `packages` (the root package first).  Its diagnostics are built in
+    /// `messages`, the memory of the buffer `finish` fills (an arena: they are never freed one by
+    /// one).
+    pub fn init(
+        alloc: Allocator,
+        messages: Allocator,
+        decls: &Decls,
+        symbols: &Symbols,
+        packages: []PackageInput,
+    ) ModuleGraph {
+        ModuleGraph {
+            alloc,
+            messages,
+            decls,
+            symbols,
+            packages,
+            modules: List(Module).init(alloc),
+            by_decl: Map(u32, u32).init(alloc),
+            text: List(u8).init(alloc),
+            syms: List(Sym).init(alloc),
+            resolved: List(Resolved).init(alloc),
+            globs: List(ModuleId).init(alloc),
+            declared: List(Declared).init(alloc),
+            pending: List(Pending).init(alloc),
+            listings: Listings.init(alloc),
+        }
+    }
+
+    /// Frees the graph.
+    pub fn deinit(self: ModuleGraph) void {
+        let ModuleGraph {
+            alloc: _,
+            messages: _,
+            decls: _,
+            symbols: _,
+            packages: _,
+            modules,
+            by_decl,
+            text,
+            syms,
+            resolved,
+            globs,
+            declared,
+            pending,
+            listings,
+        } = self
+        modules.deinit()
+        by_decl.deinit()
+        text.deinit()
+        syms.deinit()
+        resolved.deinit()
+        globs.deinit()
+        declared.deinit()
+        pending.deinit()
+        listings.deinit()
+    }
+
+    /// The number of modules.
+    pub fn len(self: &ModuleGraph) usize { self.modules.len() }
+
+    /// The number of directories listed.
+    pub fn listing_count(self: &ModuleGraph) usize { self.listings.len() }
+
+    /// A module.
+    pub fn module(self: &ModuleGraph, id: ModuleId) &Module {
+        self.modules.get(id.raw() as usize) ?? fatal_bug("a module of another graph")
+    }
+
+    /// The module whose path is `decl`.
+    pub fn find(self: &ModuleGraph, decl: DeclId) ?ModuleId {
+        let at = self.by_decl.get(&decl.raw())?
+        ModuleId.try_from(*at)
+    }
+
+    fn text_of(self: &ModuleGraph, t: Text) []u8 {
+        self.text.as_slice().slice(t.start as usize, (t.start + t.len) as usize) ?? ""
+    }
+
+    fn keep(self: &mut ModuleGraph, bytes: []u8) Stop!Text {
+        let start = self.text.len().truncate(u32)
+        self.text.extend_from_slice(bytes)?
+        Ok(Text { start, len: bytes.len.truncate(u32) })
+    }
+
+    /// The file of a module, as the driver reads it.
+    pub fn file_path(self: &ModuleGraph, id: ModuleId) []u8 {
+        self.text_of(self.module(id).file_path)
+    }
+
+    /// The module's name: its path below its package, after the package's name unless it is the
+    /// root package's: `main`, `net.http.client`, `std.mem`, `http.http`.
+    pub fn written(self: &ModuleGraph, id: ModuleId) []u8 { self.text_of(self.module(id).written) }
+
+    /// The directory of the root that holds a module.
+    pub fn root_dir(self: &ModuleGraph, id: ModuleId) []u8 {
+        self.text_of(self.module(id).root_dir)
+    }
+
+    /// The module's names below its package.
+    pub fn path(self: &ModuleGraph, id: ModuleId) []Sym {
+        let found = self.module(id).path
+        self.syms.as_slice().slice(found.start as usize, (found.start + found.len) as usize) ?? &[]
+    }
+
+    /// What the imports of a module name, in the order of its file's imports.
+    pub fn imports_of(self: &ModuleGraph, id: ModuleId) []Resolved {
+        let found = self.module(id).imports
+        self.resolved.as_slice().slice(found.start as usize, (found.start + found.len) as usize)
+            ?? &[]
+    }
+
+    /// The modules of a package glob.
+    pub fn glob_modules(self: &ModuleGraph, run: GlobRun) []ModuleId {
+        self.globs.as_slice().slice(run.start as usize, (run.start + run.len) as usize) ?? &[]
+    }
+
+    // True when the glob run that starts at `start` (and is still growing) holds `id`.
+    fn glob_has(self: &ModuleGraph, start: u32, id: ModuleId) bool {
+        for i in (start as usize)..self.globs.len() {
+            if self.globs.get(i) is Some(found) and *found == id { return true }
+        }
+        false
+    }
+
+    /// The package of a name in the input, when one has it.
+    pub fn package_named(self: &ModuleGraph, name: []u8) ?PackageId {
+        for (i, found) in self.packages.enumerate() {
+            if found.name == name { return PackageId.try_from(i.truncate(u32)) }
+        }
+        None
+    }
+
+    /// A package of the input.
+    pub fn package_input(self: &ModuleGraph, id: PackageId) &PackageInput {
+        self.packages.get(id.raw() as usize) ?? fatal_bug("a package of another graph")
+    }
+
+    // The package that owns the modules of `root`, seen from `viewer`.
+    fn owner_of(self: &ModuleGraph, root: &RootSpec, viewer: PackageId) PackageId {
+        match root.kind {
+            .Dependency => self.package_named(root.mount) ?? viewer,
+            .Std => self.package_named("std") ?? viewer,
+            .Own | .Tests | .SearchPath | .Extra => viewer,
+        }
+    }
+
+    // The module of `package` with names `path` below it, made `Wanted` when new.
+    fn intern_module(
+        self: &mut ModuleGraph,
+        pkg: PackageId,
+        path: []Sym,
+        root: &RootSpec,
+        file: []u8,
+    ) Stop!ModuleId {
+        let root_name = self.symbols.intern(self.package_input(pkg).name)?
+        var decl = self.decls.intern(self.symbols, None, Segment.root(root_name))?
+        for name in path {
+            decl = self.decls.intern(self.symbols, Some(decl), Segment.module(name))?
+        }
+        if self.find(decl) is Some(id) { return Ok(id) }
+        let id = ModuleId.try_from(self.modules.len().truncate(u32)) ?? return Err(.OutOfMemory)
+        let start = self.syms.len().truncate(u32)
+        self.syms.extend_from_slice(path)?
+        let written_start = self.text.len().truncate(u32)
+        if pkg.raw() != 0 {
+            self.text.extend_from_slice(self.package_input(pkg).name)?
+            self.text.push(b'.')?
+        }
+        for (i, name) in path.enumerate() {
+            if i > 0 { self.text.push(b'.')? }
+            self.text.extend_from_slice(self.symbols.text(name))?
+        }
+        let written_text = Text {
+            start: written_start,
+            len: self.text.len().truncate(u32) - written_start
+        }
+        let root_dir = self.keep(root.dir)?
+        let file_path = self.keep(file)?
+        self.modules.push(Module {
+            decl,
+            owner: pkg,
+            root_kind: root.kind,
+            state: .Wanted,
+            file: None,
+            written: written_text,
+            path: Text { start, len: path.len.truncate(u32) },
+            root_dir,
+            file_path,
+            imports: Text.EMPTY,
+            names: Text.EMPTY,
+        })?
+        _ = self.by_decl.insert(decl.raw(), id.raw())?
+        Ok(id)
+    }
+
+    /// Hands the modules waiting for their file to the caller (appended to `out`) and returns
+    /// their number.
+    pub fn take_wanted(self: &mut ModuleGraph, out: &mut List(ModuleId)) Stop!usize {
+        out.clear()
+        for i in 0..self.modules.len() {
+            let found = self.modules.get_mut(i) ?? break
+            if found.state != .Wanted { continue }
+            found.state = .Loading
+            out.push(ModuleId.try_from(i.truncate(u32)) ?? return Err(.Bug))?
+        }
+        Ok(out.len())
+    }
+
+    /// Records that a module's file could not be read: N0201 at the first import that names it.
+    pub fn unreadable(self: &mut ModuleGraph, id: ModuleId, why: LoadError) void {
+        _ = why
+        if self.modules.get_mut(id.raw() as usize) is Some(found) { found.state = .Unreadable }
+    }
+
+    /// Adds the module of the file `file` of `package` (a program's entry, or every file of a
+    /// package): the first root of the package's view that holds it names it.  `None` when the
+    /// file is under none of them.
+    pub fn add_file(self: &mut ModuleGraph, pkg: PackageId, file: []u8) Stop!?ModuleId {
+        for root in self.package_input(pkg).roots {
+            if root.dir.len == 0 or not mem.starts_with(file, root.dir) { continue }
+            let rest = file.slice(root.dir.len, file.len) ?? continue
+            if not mem.starts_with(rest, "/") or not mem.ends_with(rest, ".charmi") { continue }
+            let inner = rest.slice(1, rest.len - 7) ?? continue
+            var path = List(Sym).init(self.alloc)
+            defer path.deinit()
+            for part in pieces(inner, b'/') { path.push(self.symbols.intern(part)?)? }
+            let owner = self.owner_of(&root, pkg)
+            return Ok(Some(self.intern_module(owner, path.as_slice(), &root, file)?))
+        }
+        Ok(None)
+    }
+
+    /// Adds the module that `written` (`std.meta`) names in `package`'s view: a module every
+    /// program loads.  `None` when it names none (the caller reports it).
+    pub fn add_module(
+        self: &mut ModuleGraph,
+        pkg: PackageId,
+        written: []u8,
+        loader: dyn &Loader,
+    ) Stop!?ModuleId {
+        var segs = List(Sym).init(self.alloc)
+        defer segs.deinit()
+        for part in pieces(written, b'.') { segs.push(self.symbols.intern(part)?)? }
+        let found = self.find_in_view(pkg, segs.as_slice(), loader)? ?? return Ok(None)
+        Ok(Some(found.0))
+    }
+
+    // The name `sym`'s text.
+    fn name_of(self: &ModuleGraph, sym: Sym) []u8 { self.symbols.text(sym) }
+
+    // The number of leading names of `segs` that the mount of `root` takes; `None` when the path
+    // is not below the root.
+    fn strip(self: &ModuleGraph, root: &RootSpec, segs: []Sym) ?u32 {
+        if root.mount.len == 0 { return Some(0) }
+        let first = segs.get(0)?
+        if self.name_of(*first) == root.mount { return Some(1) }
+        if root.id.len == 0 { return None }
+        var taken: u32 = 0
+        for part in pieces(root.id, b'.') {
+            let seg = segs.get(taken as usize)?
+            if self.name_of(*seg) != part { return None }
+            taken += 1
+        }
+        Some(taken)
+    }
+
+    // The names of a path below a root once the mount is stripped; a path that is the mount alone
+    // names the module of the package's own name (`import http` is `http.http`).
+    fn below_mount(
+        self: &mut ModuleGraph,
+        root: &RootSpec,
+        segs: []Sym,
+        taken: u32,
+        out: &mut List(Sym),
+    ) Stop!void {
+        out.clear()
+        let rest = segs.slice(taken as usize, segs.len) ?? &[]
+        if rest.len > 0 {
+            out.extend_from_slice(rest)?
+        } else if root.mount.len > 0 {
+            out.push(self.symbols.intern(root.mount)?)?
+        }
+        Ok()
+    }
+
+    // How many leading names of `rel` make a module below `dir`, and whether all of them make a
+    // directory.  Reports N0206 for a name used here that has a case-only twin in its directory.
+    fn search(
+        self: &mut ModuleGraph,
+        dir0: []u8,
+        rel: []Sym,
+        site: ?Site,
+        loader: dyn &Loader,
+    ) Stop!Search {
+        var dir = List(u8).from_slice(self.alloc, dir0)?
+        defer dir.deinit()
+        var result = Search { module_len: 0, dir_whole: false }
+        for (k, sym) in rel.enumerate() {
+            let name = self.symbols.text(sym)
+            let found = self.listings.lookup(loader, dir.as_slice(), name)?
+            if found == .Nothing { break }
+            self.check_case(dir.as_slice(), name, found, site, loader)?
+            if found == .Module or found == .Both { result.module_len = (k + 1).truncate(u32) }
+            if found == .Module { break }
+            dir.push(b'/')?
+            dir.extend_from_slice(name)?
+            if k + 1 == rel.len { result.dir_whole = true }
+        }
+        Ok(result)
+    }
+
+    // N0206 when `name` (found as `found` in `dir`) has a twin that differs only in case.
+    fn check_case(
+        self: &mut ModuleGraph,
+        dir: []u8,
+        name: []u8,
+        found: Found,
+        site: ?Site,
+        loader: dyn &Loader,
+    ) Stop!void {
+        let at = site ?? return Ok()
+        let twin = self.listings.case_twin(loader, dir, name)? ?? return Ok()
+        let is_module = found == .Module or found == .Both
+        var first = List(u8).init(self.alloc)
+        defer first.deinit()
+        join(&mut first, dir, name)?
+        if is_module { first.extend_from_slice(".charmi")? }
+        var second = List(u8).init(self.alloc)
+        defer second.deinit()
+        join(&mut second, dir, twin)?
+        let d = case_clash(self.messages, at.span, first.as_slice(), second.as_slice(), is_module)
+        let key = pair_key(first.as_slice(), second.as_slice())
+        self.pending.push(Pending {
+            module: at.module.raw(),
+            at_import: at.order,
+            once: Some(key),
+            diagnostic: d
+        })?
+        Ok()
+    }
+
+    // The file below `dir` of the first `len` names of `rel`.
+    fn module_file(
+        self: &ModuleGraph,
+        dir: []u8,
+        rel: []Sym,
+        len: u32,
+        out: &mut List(u8),
+    ) Stop!void {
+        out.clear()
+        out.extend_from_slice(dir)?
+        for i in 0..len {
+            let sym = rel.get(i as usize) ?? break
+            out.push(b'/')?
+            out.extend_from_slice(self.symbols.text(*sym))?
+        }
+        out.extend_from_slice(".charmi")?
+        Ok()
+    }
+
+    // The path as written of the first `taken + len` names of `segs` (or all of `segs` when the
+    // module is the package's own name).
+    fn written_of(self: &ModuleGraph, segs: []Sym, count: usize, out: &mut List(u8)) Stop!void {
+        out.clear()
+        for i in 0..count {
+            let sym = segs.get(i) ?? break
+            if i > 0 { out.push(b'.')? }
+            out.extend_from_slice(self.symbols.text(*sym))?
+        }
+        Ok()
+    }
+
+    // The module that `segs` names in the view of `package`, with the number of names after it;
+    // `None` when no root holds it.  No diagnostic.
+    fn find_in_view(
+        self: &mut ModuleGraph,
+        pkg: PackageId,
+        segs: []Sym,
+        loader: dyn &Loader,
+    ) Stop!?(ModuleId, u32) {
+        let roots = self.package_input(pkg).roots
+        var rel = List(Sym).init(self.alloc)
+        defer rel.deinit()
+        for root in roots {
+            let taken = self.strip(&root, segs) ?? continue
+            self.below_mount(&root, segs, taken, &mut rel)?
+            let found = self.search(root.dir, rel.as_slice(), None, loader)?
+            if found.module_len == 0 { continue }
+            let id = self.make_module(pkg, &root, rel.as_slice(), found.module_len)?
+            return Ok(Some((id, rel.len().truncate(u32) - found.module_len)))
+        }
+        Ok(None)
+    }
+
+    // The module of the first `len` names of `rel` below `root`.
+    fn make_module(
+        self: &mut ModuleGraph,
+        viewer: PackageId,
+        root: &RootSpec,
+        rel: []Sym,
+        len: u32,
+    ) Stop!ModuleId {
+        var file = List(u8).init(self.alloc)
+        defer file.deinit()
+        self.module_file(root.dir, rel, len, &mut file)?
+        let path = rel.slice(0, len as usize) ?? rel
+        let owner = self.owner_of(root, viewer)
+        self.intern_module(owner, path, root, file.as_slice())
+    }
+    /// Records the file of a module that `take_wanted` handed out, with its index and syntax:
+    /// resolves its imports (the modules they reach become wanted), checks its `package` line,
+    /// and keeps what N0203 needs.
+    pub fn provide(
+        self: &mut ModuleGraph,
+        id: ModuleId,
+        file: FileId,
+        @noescape index: &FileIndex,
+        @noescape syn: Syntax,
+        loader: dyn &Loader,
+    ) Stop!void {
+        let start = self.resolved.len().truncate(u32)
+        for (i, found) in index.imports().enumerate() {
+            let item = syn.items().get(found.item.raw() as usize) ?? return Err(.Bug)
+            let span = syn.span(item.root)
+            let path = index.import_path(&found)
+            let site = Site { module: id, order: i.truncate(u32), span }
+            var bound: ?Sym = found.alias
+            var bound_tok = found.alias_tok
+            if found.alias is None and found.form == .Path {
+                if path.get(path.len - 1) is Some(last) {
+                    bound = Some(last.name)
+                    bound_tok = last.tok
+                }
+            }
+            let bound_span = syn.token_span(
+                Tok.try_from(item.first_tok.raw() + bound_tok) ?? item.first_tok,
+            )
+            let target = match found.form {
+                .Relative => {
+                    self.relative(site, path, found.parents, loader)?
+                    Target.Unresolved
+                },
+                .Path | .Glob => self.resolve(site, path, found.form == .Glob, loader)?,
+            }
+            self.resolved.push(Resolved { target, span, bound_span, bound })?
+        }
+        let names_start = self.declared.len().truncate(u32)
+        for entry in index.entries() {
+            let top_level = entry.parent is None and not entry.duplicate
+            if not top_level or
+                not (entry.kind == .Fn or entry.kind == .Const or entry.kind == .ExternFn) {
+                continue
+            }
+            let item = syn.items().get(entry.item.raw() as usize) ?? return Err(.Bug)
+            let span = syn.token_span(
+                Tok.try_from(item.first_tok.raw() + entry.name_tok) ?? item.first_tok,
+            )
+            self.declared.push(Declared { name: entry.segment.name, span })?
+        }
+        if index.package_line() is Some(line) {
+            let item = syn.items().get(line.item.raw() as usize) ?? return Err(.Bug)
+            self.package_line(id, index, syn.span(item.root))?
+        }
+        let module = self.modules.get_mut(id.raw() as usize) ?? return Err(.Bug)
+        module.imports = Text { start, len: self.resolved.len().truncate(u32) - start }
+        module.names = Text {
+            start: names_start,
+            len: self.declared.len().truncate(u32) - names_start
+        }
+        module.file = Some(file)
+        module.state = .Loaded
+        Ok()
+    }
+
+    // N0202 when the `package` line does not name the module's directory below its root.
+    fn package_line(self: &mut ModuleGraph, id: ModuleId, index: &FileIndex, at: Span) Stop!void {
+        let path = self.path(id)
+        let dir = path.slice(0, if path.len > 0 { path.len - 1 } else { 0 }) ?? &[]
+        let written = index.package_path()
+        var same = written.len == dir.len
+        for (i, seg) in written.enumerate() {
+            if dir.get(i) is Some(name) { same = same and *name == seg.name }
+        }
+        if same { return Ok() }
+        var line_text = List(u8).init(self.alloc)
+        defer line_text.deinit()
+        for (i, seg) in written.enumerate() {
+            if i > 0 { line_text.push(b'.')? }
+            line_text.extend_from_slice(self.symbols.text(seg.name))?
+        }
+        var dir_text = List(u8).init(self.alloc)
+        defer dir_text.deinit()
+        for (i, name) in dir.enumerate() {
+            if i > 0 { dir_text.push(b'.')? }
+            dir_text.extend_from_slice(self.symbols.text(name))?
+        }
+        let d = package_mismatch(
+            self.messages,
+            at,
+            line_text.as_slice(),
+            self.file_path(id),
+            dir_text.as_slice(),
+            self.root_dir(id),
+        )
+        self.pending.push(Pending { module: id.raw(), at_import: 0, once: None, diagnostic: d })?
+        Ok()
+    }
+
+    // The note for diagnostics in the files of the module `id`'s package.
+    fn note_of(self: &ModuleGraph, id: ModuleId) ?[]u8 {
+        self.package_input(self.module(id).owner).note
+    }
+
+    // What an import names: the first root of the importer's view that holds it wins.
+    fn resolve(
+        self: &mut ModuleGraph,
+        site: Site,
+        path: []PathSeg,
+        glob: bool,
+        loader: dyn &Loader,
+    ) Stop!Target {
+        var segs = List(Sym).init(self.alloc)
+        defer segs.deinit()
+        for seg in path { segs.push(seg.name)? }
+        let viewer = self.module(site.module).owner
+        let roots = self.package_input(viewer).roots
+        var rel = List(Sym).init(self.alloc)
+        defer rel.deinit()
+        var package_dir: ?(usize, bool) = None
+        for (r, root) in roots.enumerate() {
+            let taken = self.strip(&root, segs.as_slice()) ?? continue
+            self.below_mount(&root, segs.as_slice(), taken, &mut rel)?
+            let found = self.search(root.dir, rel.as_slice(), Some(site), loader)?
+            let n = rel.len().truncate(u32)
+            let whole = found.module_len == n
+            let item = found.module_len > 0 and found.module_len + 1 == n and not glob
+            if whole or item {
+                let id = self.make_module(viewer, &root, rel.as_slice(), found.module_len)?
+                self.shadows(site, segs.as_slice(), r, id, found.module_len, loader)?
+                if glob { return Ok(.ModuleGlob(id)) }
+                if whole { return Ok(.Module(id)) }
+                let last = rel.get(rel.len() - 1) ?? return Err(.Bug)
+                return Ok(.Item(ItemRef { module: id, name: *last }))
+            }
+            let mount_only = segs.len().truncate(u32) == taken
+            if glob and found.dir_whole { return self.package_glob(site, segs.as_slice(), loader) }
+            if package_dir is None and (found.dir_whole or mount_only) {
+                package_dir = Some((r, mount_only))
+            }
+        }
+        match package_dir {
+            Some((r, mount_only)) => self.report_package(
+                site,
+                segs.as_slice(),
+                r,
+                mount_only,
+                loader,
+            )?,
+            None => self.report_missing(site, segs.as_slice())?,
+        }
+        Ok(.Unresolved)
+    }
+
+    // N0205 for each root after `winner` that holds the module `id` too (`len` names below it).
+    fn shadows(
+        self: &mut ModuleGraph,
+        site: Site,
+        segs: []Sym,
+        winner: usize,
+        id: ModuleId,
+        len: u32,
+        loader: dyn &Loader,
+    ) Stop!void {
+        let roots = self.package_input(self.module(site.module).owner).roots
+        var rel = List(Sym).init(self.alloc)
+        defer rel.deinit()
+        for r in (winner + 1)..roots.len {
+            let root = *(roots.get(r) ?? break)
+            let taken = self.strip(&root, segs) ?? continue
+            self.below_mount(&root, segs, taken, &mut rel)?
+            if rel.len() < len as usize { continue }
+            let found = self.search(root.dir, rel.as_slice(), None, loader)?
+            if found.module_len < len { continue }
+            var hidden = List(u8).init(self.alloc)
+            defer hidden.deinit()
+            self.module_file(root.dir, rel.as_slice(), len, &mut hidden)?
+            let first_root = (roots.get(winner) ?? break).dir
+            let d = shadowed(
+                self.messages,
+                site.span,
+                self.written(id),
+                hidden.as_slice(),
+                self.file_path(id),
+                first_root,
+                root.dir,
+            )
+            let key = path_key(self.written(id))
+            self.pending.push(Pending {
+                module: site.module.raw(),
+                at_import: site.order,
+                once: Some(key),
+                diagnostic: d
+            })?
+            return Ok()
+        }
+        Ok()
+    }
+
+    // Every module of the package directory `segs`, in every root of the view; the first root
+    // that holds a module name wins it.
+    fn package_glob(
+        self: &mut ModuleGraph,
+        site: Site,
+        segs: []Sym,
+        loader: dyn &Loader,
+    ) Stop!Target {
+        let viewer = self.module(site.module).owner
+        let roots = self.package_input(viewer).roots
+        let start = self.globs.len().truncate(u32)
+        var rel = List(Sym).init(self.alloc)
+        defer rel.deinit()
+        var dir = List(u8).init(self.alloc)
+        defer dir.deinit()
+        var full = List(Sym).init(self.alloc)
+        defer full.deinit()
+        for (r, root) in roots.enumerate() {
+            let taken = self.strip(&root, segs) ?? continue
+            self.below_mount(&root, segs, taken, &mut rel)?
+            dir.clear()
+            dir.extend_from_slice(root.dir)?
+            for sym in rel.as_slice() {
+                dir.push(b'/')?
+                dir.extend_from_slice(self.symbols.text(sym))?
+            }
+            let listing = self.listings.listing(loader, dir.as_slice())?
+            for i in 0..self.listings.count(listing) {
+                let name = self.listings.name(listing, i)
+                if not mem.ends_with(name, ".charmi") { continue }
+                let stem = name.slice(0, name.len - 7) ?? continue
+                full.clear()
+                full.extend_from_slice(segs)?
+                full.push(self.symbols.intern(stem)?)?
+                rel.push(self.symbols.intern(stem)?)?
+                let n = rel.len().truncate(u32)
+                let id = self.make_module(viewer, &root, rel.as_slice(), n)?
+                _ = rel.pop()
+                if self.glob_has(start, id) { continue }
+                self.globs.push(id)?
+                self.shadows(site, full.as_slice(), r, id, n, loader)?
+            }
+        }
+        Ok(.PackageGlob(GlobRun { start, len: self.globs.len().truncate(u32) - start }))
+    }
+
+    // N0201 for a directory where a module was asked for.
+    fn report_package(
+        self: &mut ModuleGraph,
+        site: Site,
+        segs: []Sym,
+        r: usize,
+        mount_only: bool,
+        loader: dyn &Loader,
+    ) Stop!void {
+        let roots = self.package_input(self.module(site.module).owner).roots
+        let root = *(roots.get(r) ?? return Err(.Bug))
+        var dir = List(u8).from_slice(self.alloc, root.dir)?
+        defer dir.deinit()
+        var rel = List(Sym).init(self.alloc)
+        defer rel.deinit()
+        if not mount_only {
+            let taken = self.strip(&root, segs) ?? 0
+            self.below_mount(&root, segs, taken, &mut rel)?
+            for sym in rel.as_slice() {
+                dir.push(b'/')?
+                dir.extend_from_slice(self.symbols.text(sym))?
+            }
+        }
+        let listing = self.listings.listing(loader, dir.as_slice())?
+        let has_mod = self.listings.has(listing, "mod.charmi")
+        var written = List(u8).init(self.alloc)
+        defer written.deinit()
+        self.written_of(segs, segs.len, &mut written)?
+        let d = is_package(
+            self.messages,
+            site.span,
+            written.as_slice(),
+            dir.as_slice(),
+            has_mod,
+            self.note_of(site.module),
+        )
+        self.pending.push(Pending {
+            module: site.module.raw(),
+            at_import: site.order,
+            once: None,
+            diagnostic: d
+        })?
+        Ok()
+    }
+
+    // N0201 for a module no root holds, with the help that fits the first name.
+    fn report_missing(self: &mut ModuleGraph, site: Site, segs: []Sym) Stop!void {
+        let viewer = self.module(site.module).owner
+        let pkg = self.package_input(viewer)
+        let roots_text = search_path(self.alloc, pkg.roots, pkg.name)?
+        defer roots_text.deinit()
+        var written = List(u8).init(self.alloc)
+        defer written.deinit()
+        self.written_of(segs, segs.len, &mut written)?
+        let first = if segs.get(0) is Some(sym) { self.symbols.text(*sym) } else { "" }
+        var help = List(u8).init(self.alloc)
+        defer help.deinit()
+        let in_tests = self.module(site.module).root_kind == .Tests
+        let mounted = self.is_mount(pkg.roots, first)
+        if not in_tests and contains(pkg.dev_dependencies, first) {
+            help.extend_from_slice("`")?
+            help.extend_from_slice(first)?
+            help.extend_from_slice(
+                "` is a `[dev-dependencies]` entry, visible only to modules of the `tests/` root",
+            )?
+        } else if not mounted and self.package_named(first) is Some(_) {
+            help.extend_from_slice("add `")?
+            help.extend_from_slice(first)?
+            help.extend_from_slice(
+                "` to `[dependencies]` in the root `charmi.toml`: a package sees its own direct dependencies only",
+            )?
+        } else {
+            help.extend_from_slice("module `")?
+            help.extend_from_slice(written.as_slice())?
+            help.extend_from_slice("` is the file `")?
+            for (i, sym) in segs.enumerate() {
+                if i > 0 { help.push(b'/')? }
+                help.extend_from_slice(self.symbols.text(sym))?
+            }
+            help.extend_from_slice(".charmi` under a source root (spec 7.6)")?
+            if not mounted {
+                help.extend_from_slice("; if `")?
+                help.extend_from_slice(first)?
+                help.extend_from_slice(
+                    "` is a package, add it with `charmi add PATH` (a directory or a git URL)",
+                )?
+            }
+        }
+        let d = not_found(
+            self.messages,
+            site.span,
+            written.as_slice(),
+            roots_text.as_slice(),
+            help.as_slice(),
+            self.note_of(site.module),
+        )
+        self.pending.push(Pending {
+            module: site.module.raw(),
+            at_import: site.order,
+            once: None,
+            diagnostic: d
+        })?
+        Ok()
+    }
+
+    // True when a root of `roots` is mounted below `name`.
+    fn is_mount(self: &ModuleGraph, roots: []RootSpec, name: []u8) bool {
+        for root in roots {
+            if root.mount.len > 0 and root.mount == name { return true }
+        }
+        false
+    }
+
+    // N0201 for `import ./a` and `import ../a`: the help names the absolute path when the file it
+    // would be is below a root of the view.
+    fn relative(
+        self: &mut ModuleGraph,
+        site: Site,
+        path: []PathSeg,
+        parents: u32,
+        loader: dyn &Loader,
+    ) Stop!void {
+        _ = loader
+        var spelled = List(u8).init(self.alloc)
+        defer spelled.deinit()
+        if parents == 0 { spelled.extend_from_slice("./")? }
+        for _ in 0..parents { spelled.extend_from_slice("../")? }
+        for (i, seg) in path.enumerate() {
+            if i > 0 { spelled.push(b'/')? }
+            spelled.extend_from_slice(self.symbols.text(seg.name))?
+        }
+        let importer = self.file_path(site.module)
+        let dir = match mem.last_index_of(u8, importer, b'/') {
+            Some(at) => importer.slice(0, at) ?? "",
+            None => ".",
+        }
+        var joined = List(u8).init(self.alloc)
+        defer joined.deinit()
+        join(&mut joined, dir, spelled.as_slice())?
+        joined.extend_from_slice(".charmi")?
+        let file = normalize(self.alloc, joined.as_slice())?
+        defer file.deinit()
+        let roots = self.package_input(self.module(site.module).owner).roots
+        var help = List(u8).init(self.alloc)
+        defer help.deinit()
+        var absolute: ?[]u8 = None
+        for root in roots {
+            let rest = file.as_slice().slice(root.dir.len, file.len()) ?? continue
+            if mem.starts_with(file.as_slice(), root.dir) and mem.starts_with(rest, "/") {
+                absolute = rest.slice(1, rest.len - 7)
+            }
+            if absolute is Some(_) { break }
+        }
+        match absolute {
+            Some(rest) => {
+                help.extend_from_slice("write `import ")?
+                for byte in rest { help.push(if byte == b'/' { b'.' } else { byte })? }
+                help.extend_from_slice("`: imports are absolute module paths (spec 7.6)")?
+            },
+            None => {
+                let roots_text = search_path(
+                    self.alloc,
+                    roots,
+                    self.package_input(self.module(site.module).owner).name,
+                )?
+                defer roots_text.deinit()
+                help.extend_from_slice("imports are absolute module paths on the search path (")?
+                help.extend_from_slice(roots_text.as_slice())?
+                help.extend_from_slice("); `")?
+                help.extend_from_slice(file.as_slice())?
+                help.extend_from_slice("` is not under any of them (spec 7.6)")?
+            },
+        }
+        let d = relative_import(
+            self.messages,
+            site.span,
+            spelled.as_slice(),
+            help.as_slice(),
+            self.note_of(site.module),
+        )
+        self.pending.push(Pending {
+            module: site.module.raw(),
+            at_import: site.order,
+            once: None,
+            diagnostic: d
+        })?
+        Ok()
+    }
+
+    /// The modules in the graph's order: by package name, then by module path.
+    pub fn sorted(self: &ModuleGraph, out: &mut List(ModuleId)) Stop!void {
+        out.clear()
+        for i in 0..self.modules.len() {
+            out.push(ModuleId.try_from(i.truncate(u32)) ?? return Err(.Bug))?
+        }
+        out.sort_unstable_with_ctx(ModuleGraph, self, module_before)
+        Ok()
+    }
+
+    // True when `a` comes before `b`.
+    fn before(self: &ModuleGraph, a: ModuleId, b: ModuleId) bool {
+        let pa = self.package_input(self.module(a).owner).name
+        let pb = self.package_input(self.module(b).owner).name
+        match mem.compare(u8, pa, pb) {
+            .Less => return true,
+            .Greater => return false,
+            .Equal => {},
+        }
+        let xa = self.path(a)
+        let xb = self.path(b)
+        for (i, name) in xa.enumerate() {
+            let other = xb.get(i) ?? return false
+            match mem.compare(u8, self.symbols.text(name), self.symbols.text(*other)) {
+                .Less => return true,
+                .Greater => return false,
+                .Equal => {},
+            }
+        }
+        xa.len < xb.len
+    }
+
+    /// Ends the build: N0201 for unreadable modules and N0203 for conflicting imports, then every
+    /// diagnostic of the graph into `out`, ordered by module and import, each `once` key once.
+    pub fn finish(self: &mut ModuleGraph, out: &mut Buf) Stop!void {
+        var order = List(ModuleId).init(self.alloc)
+        defer order.deinit()
+        self.sorted(&mut order)?
+        var rank = List(u32).init(self.alloc)
+        defer rank.deinit()
+        rank.push_n(self.modules.len(), 0)?
+        for (i, id) in order.as_slice().enumerate() {
+            if rank.get_mut(id.raw() as usize) is Some(slot) { *slot = i.truncate(u32) }
+        }
+        for id in order.as_slice() {
+            self.unreadable_uses(id)?
+            self.conflicts(id)?
+        }
+        var pending = mem.replace(List(Pending), &mut self.pending, List(Pending).init(self.alloc))
+        let ranks = rank.as_slice()
+        // Last first, so that popping reports them in order.
+        let sorted = pending.sort_with(fn |ranks| (a: &Pending, b: &Pending) bool {
+            let ra = *(ranks.get(a.module as usize) ?? &0)
+            let rb = *(ranks.get(b.module as usize) ?? &0)
+            ra > rb or (ra == rb and a.at_import > b.at_import)
+        })
+        var seen = Map(u64, bool).init(self.alloc)
+        defer seen.deinit()
+        while pending.pop() is Some(found) {
+            if found.once is Some(key) {
+                if seen.contains(&key) { continue }
+                _ = seen.insert(key, true)
+            }
+            out.report(found.diagnostic)
+        }
+        pending.deinit()
+        sorted?
+        Ok()
+    }
+
+    // N0201 at each import of `id` that names a module whose file could not be read.
+    fn unreadable_uses(self: &mut ModuleGraph, id: ModuleId) Stop!void {
+        let run = self.module(id).imports
+        for i in 0..run.len {
+            let found = *(self.resolved.get((run.start + i) as usize) ?? break)
+            let target = match found.target {
+                .Module(m) | .ModuleGlob(m) => m,
+                .Item(item) => item.module,
+                .PackageGlob(_) | .Unresolved => continue,
+            }
+            if self.module(target).state != .Unreadable { continue }
+            let d = not_regular(
+                self.messages,
+                found.span,
+                self.written(target),
+                self.file_path(target),
+                self.note_of(id),
+            )
+            self.pending.push(Pending {
+                module: id.raw(),
+                at_import: i,
+                once: Some(path_key(self.written(target))),
+                diagnostic: d
+            })?
+        }
+        Ok()
+    }
+
+    // N0203 for the imports of `id` that bind a name to something an earlier import or a
+    // module-level declaration binds it to.
+    fn conflicts(self: &mut ModuleGraph, id: ModuleId) Stop!void {
+        let run = self.module(id).imports
+        let names = self.module(id).names
+        var first = Map(u32, u32).init(self.alloc)
+        defer first.deinit()
+        for i in 0..run.len {
+            let found = *(self.resolved.get((run.start + i) as usize) ?? break)
+            let bound = found.bound ?? continue
+            if found.target is .Unresolved { continue }
+            var declared: ?Span = None
+            for k in 0..names.len {
+                let d = self.declared.get((names.start + k) as usize) ?? break
+                if d.name == bound { declared = Some(d.span) }
+            }
+            let name = self.symbols.text(bound)
+            if declared is Some(at) {
+                let d = conflicting_import(self.messages, found.span, at, name, true)
+                self.pending.push(Pending {
+                    module: id.raw(),
+                    at_import: i,
+                    once: None,
+                    diagnostic: d
+                })?
+                continue
+            }
+            match first.get(&bound.raw()) {
+                Some(earlier) => {
+                    let other = *(self.resolved.get((run.start + *earlier) as usize) ?? break)
+                    if other.target.same(&found.target) { continue }
+                    let d = conflicting_import(self.messages, found.span, other.span, name, false)
+                    self.pending.push(Pending {
+                        module: id.raw(),
+                        at_import: i,
+                        once: None,
+                        diagnostic: d
+                    })?
+                },
+                None => { _ = first.insert(bound.raw(), i)? },
+            }
+        }
+        Ok()
+    }
+
+    /// The fingerprint of what the imports of `id` name, by path text: changed when an import
+    /// names another module or item, not when a module elsewhere changes.
+    pub fn resolution_fingerprint(self: &ModuleGraph, id: ModuleId) Fingerprint {
+        var h = Hasher.init()
+        let run = self.module(id).imports
+        h.update_u32(run.len)
+        for i in 0..run.len {
+            let found = self.resolved.get((run.start + i) as usize) ?? break
+            h.update_bool(found.bound is Some(_))
+            if found.bound is Some(name) { h.update_sym(self.symbols, name) }
+            match found.target {
+                .Module(m) => {
+                    h.update_u8(1)
+                    h.update_bytes(self.written(m))
+                },
+                .Item(item) => {
+                    h.update_u8(2)
+                    h.update_bytes(self.written(item.module))
+                    h.update_sym(self.symbols, item.name)
+                },
+                .ModuleGlob(m) => {
+                    h.update_u8(3)
+                    h.update_bytes(self.written(m))
+                },
+                .PackageGlob(run) => {
+                    h.update_u8(4)
+                    for m in self.glob_modules(run) { h.update_bytes(self.written(m)) }
+                },
+                .Unresolved => h.update_u8(5),
+            }
+        }
+        h.finish()
+    }
+
+    /// Hands a provided module's index to the table the queries read, with its names
+    /// fingerprint (`FileIndex.names_fingerprint`) and its resolution fingerprint.
+    pub fn record(
+        self: &ModuleGraph,
+        id: ModuleId,
+        index: FileIndex,
+        names: Fingerprint,
+        table: &mut Modules,
+    ) Stop!void {
+        table.put(self.module(id).decl, index, names, self.resolution_fingerprint(id))
+    }
+}
+
+// The key of an unordered pair of paths, for reporting a clash once.
+fn pair_key(a: []u8, b: []u8) u64 {
+    var h = SipHash13.init(1, 2)
+    let (lo, hi) = if mem.compare(u8, a, b) == .Less { (a, b) } else { (b, a) }
+    h.update(lo)
+    h.update(&[0])
+    h.update(hi)
+    h.finish()
+}
+
+// The key of a module path, for reporting a shadowed module once.
+fn path_key(path: []u8) u64 {
+    var h = SipHash13.init(3, 4)
+    h.update(path)
+    h.finish()
+}
+
+// True when `names` holds `name`.
+fn contains(names: [][]u8, name: []u8) bool {
+    for found in names {
+        if found == name { return true }
+    }
+    false
+}
+
+fn module_before(graph: &ModuleGraph, a: &ModuleId, b: &ModuleId) bool { graph.before(*a, *b) }
+
+// The pieces of `text` between the bytes `sep`, in order; the empty text gives none.
+fn pieces(text: []u8, sep: u8) Pieces { Pieces { rest: text, sep, done: text.len == 0 } }
+
+// The iterator of `pieces`.
+const Pieces = struct {
+    rest: []u8,
+    sep: u8,
+    done: bool,
+
+    fn next(self: &mut Pieces) ?[]u8 {
+        if self.done { return None }
+        match mem.index_of(u8, self.rest, self.sep) {
+            Some(at) => {
+                let piece = self.rest.slice(0, at) ?? ""
+                self.rest = self.rest.slice(at + 1, self.rest.len) ?? ""
+                Some(piece)
+            },
+            None => {
+                self.done = true
+                Some(self.rest)
+            },
+        }
+    }
+}
