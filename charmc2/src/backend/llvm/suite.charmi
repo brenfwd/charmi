@@ -9,7 +9,9 @@
 // a `main` written in LLVM's text calls the line's function, chosen by its first argument, and
 // writes the result's bytes to its standard output.  A value is compared with the encoding of the
 // value the line writes (`lower.consts`), padding left out; a trap with the exit status and the
-// message of its kind.  Both `-O0` and `-O2` builds are run.
+// message of its kind.  Both `-O0` and `-O2` builds are run, for x86-64 and for AArch64 Linux:
+// a target the host does not run is run under `qemu-aarch64` when it is on `PATH`, and is only
+// compiled, verified and linked (the test skips) when it is not.
 //
 // A line is left to the interpreter when native code cannot reproduce it: limits of compile-time
 // evaluation (`steps=`, `depth=`, `memory=`), the evaluator's own checks of memory and of
@@ -25,11 +27,13 @@ import backend.llvm.lower.func.lower_function
 import backend.llvm.lower.names.function_symbol
 import backend.llvm.lower.session.Options
 import backend.llvm.lower.session.Session
+import backend.llvm.lower.session.llvm_triple
 import backend.llvm.lower.shapes.Shapes
 import backend.llvm.lower.trap.TRAP_STATUS
 import backend.llvm.shard.Shard
 import backend.llvm.tools.Tools
 import backend.llvm.tools.find_libc
+import backend.llvm.tools.find_on_path
 import backend.llvm.tools.joined
 import backend.llvm.tools.run
 import base.ctx.Ctx
@@ -47,7 +51,9 @@ import std.fs.TempDir
 import std.mem
 import std.process.ExitStatus
 import std.str
+import std.target
 import std.testing
+import targets.arch.Platform
 import targets.target.Target
 import types.classify
 import types.key.TypeId
@@ -415,9 +421,6 @@ fn expected(
     Ok(e.bytes.len() as u64)
 }
 
-// The target the suite builds for.
-const TRIPLE: []u8 = "--target=x86_64-unknown-linux-llvm"
-
 // Compiles the program at `level` and links it statically against LLVM-libc: the program's path.
 fn link(
     env: &Env,
@@ -427,7 +430,9 @@ fn link(
     libc: []u8,
     n: &Native,
     level: []u8,
+    target: &Target,
 ) !List(u8) {
+    defer let triple = joined(alloc, &["--target=", llvm_triple(target)])?
     let bitcode = dir.join(alloc, "program.bc")?
     defer bitcode.deinit()
     env.fs().write_file(bitcode.as_slice(), n.bitcode.as_slice())?
@@ -436,7 +441,7 @@ fn link(
     env.fs().write_file(main.as_slice(), n.main.as_slice())?
     tool(env, alloc, dir, &[
         tools.clang.as_slice(),
-        TRIPLE,
+        triple.as_slice(),
         "-c",
         level,
         "program.bc",
@@ -445,7 +450,7 @@ fn link(
     ])?
     tool(env, alloc, dir, &[
         tools.clang.as_slice(),
-        TRIPLE,
+        triple.as_slice(),
         "-c",
         "-O0",
         "main.ll",
@@ -463,7 +468,9 @@ fn link(
         libc,
         "/libc.a ",
         libc,
-        "/libclang_rt.builtins-x86_64.a ",
+        "/libclang_rt.builtins-",
+        llvm_arch(target.platform),
+        ".a ",
         libc,
         "/crtn.o",
     ])?
@@ -538,11 +545,13 @@ fn tool(env: &Env, alloc: Allocator, dir: &TempDir, argv: [][]u8) !void {
     Ok()
 }
 
-// Runs every kept line with the program at `program`, appending each that differs to `wrong`.
+// Runs every kept line with the program at `program`, under `emulator` unless it is empty,
+// appending each that differs to `wrong`.
 fn compare(
     env: &Env,
     alloc: Allocator,
     dir: &TempDir,
+    emulator: []u8,
     program: []u8,
     n: &Native,
     kept: []Kept,
@@ -553,7 +562,11 @@ fn compare(
         if *(n.skip.get(i) ?? &true) { continue }
         defer var k = List(u8).init(alloc)
         push_number(&mut k, item.k)?
-        let r = run(env, alloc, dir, &[program, k.as_slice()])?
+        let r = if emulator.len == 0 {
+            run(env, alloc, dir, &[program, k.as_slice()])?
+        } else {
+            run(env, alloc, dir, &[emulator, program, k.as_slice()])?
+        }
         defer r.deinit()
         let fine = match item.line.expect {
             .Value(_) => r.ok and same_value(n, i, r.stdout.as_slice()),
@@ -604,19 +617,54 @@ fn program_of(kit: &Kit, text: []u8, kept: &mut List(Kept), combined: &mut List(
     Ok(read.ok() ?? return Err(error.Refused))
 }
 
-// Checks the kept lines of `text` at `-O0` and `-O2`: the number of lines checked.
-fn check_fixture(env: &Env, dir: &TempDir, text: []u8) !usize {
+// What `check_fixture` did: ran this many kept lines, or skipped for the reason.
+const Checked = enum {
+    Ran(usize),
+    Skipped([]u8),
+}
+
+// LLVM's name of the platform's architecture.
+fn llvm_arch(platform: Platform) []u8 {
+    match platform.arch() {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+        .Wasm32 => "wasm32",
+    }
+}
+
+// True when this test program's own target runs `platform`'s programs.
+fn runs_here(platform: Platform) bool {
+    let linux = platform.os() == .Linux and target.os == .Linux
+    match platform.arch() {
+        .X86_64 => linux and target.arch == .X86_64,
+        .Aarch64 => linux and target.arch == .Aarch64,
+        .Wasm32 => false,
+    }
+}
+
+// The emulator `platform`'s programs run under here: empty to run them directly, `None` when
+// there is none.
+fn emulator(env: &Env, alloc: Allocator, platform: Platform) !?List(u8) {
+    if runs_here(platform) { return Ok(Some(List(u8).init(alloc))) }
+    if platform != .Aarch64Linux { return Ok(None) }
+    Ok(find_on_path(env, alloc, "qemu-aarch64")?)
+}
+
+// Checks the kept lines of `text` built for `platform` at `-O0` and `-O2`.
+fn check_fixture(env: &Env, dir: &TempDir, text: []u8, platform: Platform) !Checked {
     let alloc = env.allocator()
-    let tools = Tools.find(env, alloc)? ?? return Ok(0)
+    let tools = Tools.find(env, alloc)?
+        ?? return Ok(.Skipped("no LLVM tools: set $CHARMI_LLVM_CONFIG"))
     defer tools.deinit()
-    let libc = find_libc(env, alloc)? ?? return Ok(0)
+    let libc = find_libc(env, alloc, llvm_arch(platform))?
+        ?? return Ok(.Skipped("no LLVM-libc for the target in its cache"))
     defer libc.deinit()
     defer var kit = Kit.init(alloc)?
     defer var kept = List(Kept).init(alloc)
     defer var combined = List(u8).init(alloc)
     defer let parsed = program_of(&kit, text, &mut kept, &mut combined)?
     let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
-    let target = Target.init(.X86_64Linux)
+    let target = Target.init(platform)
     defer let store = Store.init()
     let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
     defer let positions = Positions.init(alloc)
@@ -637,40 +685,100 @@ fn check_fixture(env: &Env, dir: &TempDir, text: []u8) !usize {
         diagnose(env, alloc, dir, &tools, &ctx, &s, &parsed.program, &mut wrong)?
         testing.expect_eq([]u8, "", wrong.as_slice())?
     }
+    defer let runner = emulator(env, alloc, platform)?
     for level in ["-O0", "-O2"] {
-        defer let program = link(env, alloc, dir, &tools, libc.as_slice(), &n, level)?
-        compare(env, alloc, dir, program.as_slice(), &n, kept.as_slice(), level, &mut wrong)?
+        defer let program = link(env, alloc, dir, &tools, libc.as_slice(), &n, level, &target)?
+        let Some(prefix) = &runner else { continue }
+        compare(
+            env,
+            alloc,
+            dir,
+            prefix.as_slice(),
+            program.as_slice(),
+            &n,
+            kept.as_slice(),
+            level,
+            &mut wrong,
+        )?
     }
     testing.expect_eq([]u8, "", wrong.as_slice())?
+    if runner is None {
+        return Ok(.Skipped("compiled, verified and linked; no qemu-aarch64 to run it"))
+    }
     var checked: usize = 0
     for skipped in n.skip.as_slice() { if not skipped { checked += 1 } }
-    Ok(checked)
+    Ok(.Ran(checked))
 }
 
+// Fails unless `text` built for `platform` ran `want` lines, each as the interpreter did.
+fn expect_lines(env: &Env, dir: &TempDir, text: []u8, platform: Platform, want: usize) !void {
+    match check_fixture(env, dir, text, platform)? {
+        .Ran(n) => testing.expect_eq(want, n)?,
+        .Skipped(why) => testing.skip(why)?,
+    }
+    Ok()
+}
+
+// The run lines of `text`, and how many of them a native program checks.
+fn line_counts(kit: &Kit, text: []u8) !(usize, usize) {
+    let alloc = kit.scratch.allocator()
+    defer var all = List(Line).init(alloc)
+    lines(text, &mut all)?
+    defer var kept = List(Kept).init(alloc)
+    defer var combined = List(u8).init(alloc)
+    defer let parsed = program_of(kit, text, &mut kept, &mut combined)?
+    Ok((all.len(), kept.len()))
+}
+
+// The fixtures native programs check, and their number of checked lines.
+const FIXTURES: [_]([]u8, usize) = [
+    (INTS, 21),
+    (MEMORY, 19),
+    (SPIN, 1),
+    (VIEWS, 5),
+    (ENUMS, 10),
+    (VECTORS, 16),
+]
+
 test "the integer fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
-    testing.expect_eq(21usize, check_fixture(env, &dir, INTS)?)?
+    expect_lines(env, &dir, INTS, .X86_64Linux, 21)?
 }
 
 test "the memory fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
-    testing.expect_eq(19usize, check_fixture(env, &dir, MEMORY)?)?
+    expect_lines(env, &dir, MEMORY, .X86_64Linux, 19)?
 }
 
 test "the loop fixture runs natively as it runs in the interpreter" (env: &Env, dir: TempDir) {
-    testing.expect_eq(1usize, check_fixture(env, &dir, SPIN)?)?
+    expect_lines(env, &dir, SPIN, .X86_64Linux, 1)?
 }
 
 test "the view fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
-    testing.expect_eq(5usize, check_fixture(env, &dir, VIEWS)?)?
+    expect_lines(env, &dir, VIEWS, .X86_64Linux, 5)?
 }
 
 test "the enum fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
-    testing.expect_eq(10usize, check_fixture(env, &dir, ENUMS)?)?
+    expect_lines(env, &dir, ENUMS, .X86_64Linux, 10)?
 }
 
 test "the vector fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
-    testing.expect_eq(16usize, check_fixture(env, &dir, VECTORS)?)?
+    expect_lines(env, &dir, VECTORS, .X86_64Linux, 16)?
 }
 
-test "the template fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
-    testing.expect_eq(0usize, check_fixture(env, &dir, TEMPLATES)?)?
+test "every fixture built for AArch64 Linux runs as it runs in the interpreter" (
+    env: &Env,
+    dir: TempDir,
+) {
+    for (text, want) in FIXTURES { expect_lines(env, &dir, text, .Aarch64Linux, want)? }
+}
+
+test "the template fixture's lines are left to the interpreter: each reaches a template" (
+    env: &Env,
+    dir: TempDir,
+) {
+    defer var kit = Kit.init(env.allocator())?
+    let (all, kept) = line_counts(&kit, TEMPLATES)?
+    testing.expect_eq(3usize, all)?
+    testing.expect_eq(0usize, kept)?
+    // The functions that reach no template still lower, verify and link.
+    expect_lines(env, &dir, TEMPLATES, .X86_64Linux, 0)?
 }
