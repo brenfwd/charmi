@@ -8,7 +8,9 @@
 // `defer _ = <call>` (the same: its result is dropped on purpose), and `defer let x = e` /
 // `errdefer var x = e`, which is exactly the binding followed by `defer x.m()`, `m` the release
 // method of `x`'s type (`@release`, else `deinit`, `TypeDecl.release`): a `Let` and a `Defer` of
-// a `Call` the checker makes, the receiver `x` loaded as the method takes it.  What runs at each
+// a `Call` the checker makes, the receiver `x` loaded or borrowed as the method takes it (T0602 for
+// `&mut self` on a `let`).  For a `?T` of a linear `T` the call is `?T`'s built-in `consume` with
+// `T`'s release method (4.6: `match opt { Some(v) => v.m(), None => {} }`).  What runs at each
 // exit is lowering's, from the scopes.
 //
 // The rules checked here: the operand of `defer` is one call or a block, of `errdefer` one call,
@@ -19,7 +21,11 @@
 // name no linear local (L0201, each local once).  `defer let` binds one name (L0205 for a pattern
 // or `_`) of a type with a release method (L0205 for a free type and for a linear one without).
 // A deferred call's `E!T` result is L0206 (an `errdefer`'s is dropped quietly), its linear result
-// L0004; an `E!T` statement in a `defer` block is L0206 too (`sema.body.block` asks).
+// L0004; an `E!T` statement in a `defer` block is L0206 too (`sema.body.block` asks).  Inside a
+// `defer` block a `break` or `continue` of a loop of that block may not leave a scope with a
+// `defer` of its own still pending (T0804): lowering would write the nested `defer` once more
+// for every such jump.  It is read off the block's syntax after the block is checked, one walk per
+// loop that keeps the `defer`s of the scopes open (a nested loop has its own walk).
 //
 // The installed compiler words every diagnostic here; what it does not show is chosen and named:
 // an `errdefer` form takes its keyword in the message where the installed compiler was seen only
@@ -27,12 +33,15 @@
 
 import base.decl.DeclId
 import base.stop.Stop
+import cir.inst.BorrowKind
 import diag.diagnostic
 import diag.diagnostic.message_of
 import sema.body.block.let_statement
 import sema.body.block.report_discarded
 import sema.body.flow.token_pos
 import sema.body.names.function_value
+import sema.builtin.index.RowId
+import sema.builtin.method_rows
 import sema.ctx.cx.Cx
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
@@ -42,9 +51,12 @@ import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey as QueryType
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
+import sema.tt.ids.BuiltinId
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
+import sema.tt.node.Borrow
 import sema.tt.node.Call
+import sema.tt.node.Const
 import sema.tt.node.Defer
 import sema.tt.node.Load
 import sema.tt.node.Use
@@ -103,21 +115,21 @@ fn defer_let(@noescape cx: &mut Cx, at: Node, binding: Node, stmts: &mut List(No
     let local = made.local
     let ty = cx.tree().local(local).ty
     if ty == ERROR { return Ok(bound) }
-    match release_of(cx, ty)? {
-        .Method(decl) => {
-            let call = release_call(cx, at, pattern, local, decl)?
-            stmts.push(bound)?
-            cx.node(VOID, at, .Defer(Defer { body: call, on_error }))
-        },
+    let call = match release_of(cx, ty)? {
+        .Method(decl) => release_call(cx, at, pattern, local, decl)?,
+        .Optional(decl) => optional_release_call(cx, at, pattern, local, decl)?,
         .Plain => {
             report_nothing_to_release(cx, at, binding, pattern, ty)?
-            Ok(bound)
+            None
         },
         .Missing => {
             report_no_release_method(cx, at, binding, pattern, ty)?
-            Ok(bound)
+            None
         },
     }
+    let Some(body) = call else { return Ok(bound) }
+    stmts.push(bound)?
+    cx.node(VOID, at, .Defer(Defer { body, on_error }))
 }
 
 // The pattern of the `let` or `var` `binding`.
@@ -143,6 +155,8 @@ fn report_pattern(@noescape cx: &mut Cx, at: Node, binding: Node, pattern: Node)
 const Release = enum {
     /// The release method.
     Method(DeclId),
+    /// `?T` of a linear `T`, released by `T`'s release method when it is `Some` (4.6).
+    Optional(DeclId),
     /// A free type: nothing to release.
     Plain,
     /// A linear type without `@release` or `deinit`.
@@ -157,8 +171,9 @@ fn release_of(@noescape cx: &mut Cx, ty: TypeId) Stop!Release {
             if parts.release is Some(decl) { return Ok(.Method(decl)) }
         },
         .Option(payload) => {
-            if cx.is_linear(payload)? {
-                return Err(cx.unimplemented("`defer let` of an optional linear value"))
+            if cx.is_linear(payload)? and cx.pool().type_key(payload) is .Nominal(_) {
+                let parts = cx.db().get(TypeOfDecl, QueryType.from(payload))?
+                if parts.release is Some(decl) { return Ok(.Optional(decl)) }
             }
         },
         _ => {},
@@ -166,31 +181,121 @@ fn release_of(@noescape cx: &mut Cx, ty: TypeId) Stop!Release {
     Ok(if cx.is_linear(ty)? { .Missing } else { .Plain })
 }
 
-// The call `x.m()` of the release method `decl` on the local `local` bound at `pattern`.
+// The call `x.m()` of the release method `decl` on the local `local` bound at `pattern`, its
+// receiver as the method takes it; `None` after T0602 (`&mut self` on a `let`).
 fn release_call(
     @noescape cx: &mut Cx,
     at: Node,
     pattern: Node,
     local: LocalId,
     decl: DeclId,
-) Stop!NodeId {
+) Stop!?NodeId {
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
     let result = sig.result ?? ERROR
-    let takes_value = match sig.params.get(0) {
-        Some(first) => first.ty == Some(cx.tree().local(local).ty),
-        None => false,
-    }
-    if not takes_value {
-        return Err(cx.unimplemented("a release method that borrows its receiver"))
+    let receiver_ty = match sig.params.get(0) {
+        Some(first) => first.ty ?? return Err(cx.unimplemented("`defer let` of a generic type")),
+        None => return Err(cx.ctx().bug("body: a release method without a receiver")),
     }
     let Some((_, value)) = function_value(cx, decl)? else {
         return Err(cx.unimplemented("`defer let` of a generic type"))
     }
+    let Some(receiver) = receiver_of(cx, pattern, local, receiver_ty, decl)? else {
+        return Ok(None)
+    }
+    Ok(Some(cx.node(result, at, .Call(Call {
+                callee: .Fn(value),
+                args: &[receiver],
+                spawn: None
+            }))?))
+}
+
+// The receiver of the release method `decl` whose first parameter has the type `receiver_ty`:
+// the local moved or copied for `self: Self`, borrowed for `&Self` and `&mut Self` (two-phase,
+// as a method call's receiver is); `None` after T0602.
+fn receiver_of(
+    @noescape cx: &mut Cx,
+    pattern: Node,
+    local: LocalId,
+    receiver_ty: TypeId,
+    decl: DeclId,
+) Stop!?NodeId {
+    let ty = cx.tree().local(local).ty
+    if receiver_ty == ty {
+        let place = cx.node(ty, pattern, .Local(local))?
+        let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+        return Ok(Some(cx.node(ty, pattern, .Load(Load { place, mode }))?))
+    }
+    let .Ref(reference) = cx.pool().type_key(receiver_ty) else {
+        return Err(
+            cx.unimplemented("a release method whose receiver is no `Self` or reference to it"),
+        )
+    }
+    if reference.to != ty {
+        return Err(
+            cx.unimplemented("a release method whose receiver is no `Self` or reference to it"),
+        )
+    }
+    if reference.exclusive and not cx.tree().local(local).mutable {
+        report_immutable_receiver(cx, pattern, decl)?
+        return Ok(None)
+    }
+    let kind = if reference.exclusive { BorrowKind.Reserved } else { BorrowKind.Shared }
+    let place = cx.node(ty, pattern, .Local(local))?
+    Ok(Some(cx.node(receiver_ty, pattern, .Borrow(Borrow { place, kind, implicit: true }))?))
+}
+
+// T0602: `defer let x` of a type whose release method takes `&mut self`.
+fn report_immutable_receiver(@noescape cx: &mut Cx, pattern: Node, decl: DeclId) Stop!void {
+    let alloc = cx.scratch()
+    let name = name_text(cx, pattern)
+    let host = cx.host()
+    let method = host.symbols.text(host.decls.segment(decl).name)
+    let message = text(
+        alloc,
+        fmt("cannot borrow `{}` as mutable for method `{}`", name, method).to_string(alloc),
+    )
+    let label = text(alloc, fmt("`{}` is not declared with `var`", name).to_string(alloc))
+    let help = text(alloc, fmt("declare `{}` with `var`", name).to_string(alloc))
+    var made = cx.diag(.MutBorrowOfImmutable, pattern, label, message)?
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+// The release of the optional linear local `local`: `opt.m()`, the built-in `consume` of `?T`
+// (`match opt { Some(v) => v.m(), None => {} }`) with `T`'s release method `decl`.
+fn optional_release_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    pattern: Node,
+    local: LocalId,
+    decl: DeclId,
+) Stop!?NodeId {
+    let Some((fn_ty, value)) = function_value(cx, decl)? else {
+        return Err(cx.unimplemented("`defer let` of a generic type"))
+    }
+    let Some(row) = consume_row() else {
+        return Err(cx.ctx().bug("body: no `consume` row for `?T`"))
+    }
     let ty = cx.tree().local(local).ty
     let place = cx.node(ty, pattern, .Local(local))?
-    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
-    let receiver = cx.node(ty, pattern, .Load(Load { place, mode }))?
-    cx.node(result, at, .Call(Call { callee: .Fn(value), args: &[receiver], spawn: None }))
+    let opt = cx.node(ty, pattern, .Load(Load { place, mode: .Move }))?
+    let release = cx.node(fn_ty, pattern, .Const(Const { value, decl: Some(decl) }))?
+    Ok(Some(cx.node(VOID, at, .Call(Call {
+                callee: .Inline(row),
+                args: &[opt, release],
+                spawn: None
+            }))?))
+}
+
+// The method row of `?T`'s `consume`, as a callee names it.
+fn consume_row() ?BuiltinId {
+    for (at, row) in method_rows.ROWS.enumerate() {
+        if row.lowering is .Inline(.OptionConsume) {
+            return BuiltinId.try_from(RowId { table: .Method, row: at.truncate(u16) }.raw())
+        }
+    }
+    None
 }
 
 // L0205: `defer let` of a free type.
@@ -282,7 +387,120 @@ fn defer_block(@noescape cx: &mut Cx, at: Node, block: Node) Stop!NodeId {
     _ = cx.leave_defer()?
     let body = body?
     report_linear_mentions(cx, at, block)?
+    report_nested_jumps(cx, block)?
     cx.node(VOID, at, .Defer(Defer { body, on_error: false }))
+}
+
+// T0804 for every jump of a loop inside the `defer` block `block` that leaves a pending `defer`.
+fn report_nested_jumps(@noescape cx: &mut Cx, block: Node) Stop!void {
+    defer var bodies = List(Node).init(cx.scratch())
+    loop_bodies(cx, block, &mut bodies)?
+    for body in bodies.as_slice() { report_jumps_of(cx, body)? }
+    Ok()
+}
+
+// The bodies of the loops in `block`, outside closures and nested `defer`s.
+fn loop_bodies(cx: &Cx, block: Node, out: &mut List(Node)) Stop!void {
+    let syn = cx.source().syntax
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(block)?
+    while pending.pop() is Some(next) {
+        let body = match syn.kind(next) {
+            .Loop => syn.child(next, 0),
+            .While => syn.child(next, 1),
+            .For => syn.child(next, 2),
+            .Closure | .Defer | .Errdefer => continue,
+            _ => None,
+        }
+        if body is Some(found) { out.push(found)? }
+        for child in syn.children(next) { pending.push(child)? }
+    }
+    Ok()
+}
+
+// One step of the walk of a loop body: a node to visit at a scope depth, or the end of the
+// scopes at that depth and deeper.
+const Step = enum {
+    Visit(Node, u32),
+    Leave(u32),
+}
+
+// A `defer` of a scope that is open where the walk is, and that scope's depth.
+const Pending = struct {
+    at: Node,
+    depth: u32,
+}
+
+// T0804 for each `break` and `continue` of the loop whose body is `body` that leaves a scope
+// with a pending `defer`.  The walk visits the body in source order; a nested loop or closure has
+// jumps of its own and is not entered.
+fn report_jumps_of(@noescape cx: &mut Cx, body: Node) Stop!void {
+    defer var steps = List(Step).init(cx.scratch())
+    defer var open = List(Pending).init(cx.scratch())
+    steps.push(.Visit(body, 0))?
+    while steps.pop() is Some(step) {
+        match step {
+            .Leave(depth) => {
+                while open.last() is Some(top) and top.depth >= depth { _ = open.pop() }
+            },
+            .Visit(next, depth) => visit(cx, next, depth, &mut open, &mut steps)?,
+        }
+    }
+    Ok()
+}
+
+// One node of the walk of `report_jumps_of`: a `defer` becomes pending, a jump is checked, a
+// block opens a scope, anything else is walked through.
+fn visit(
+    @noescape cx: &mut Cx,
+    next: Node,
+    depth: u32,
+    open: &mut List(Pending),
+    steps: &mut List(Step),
+) Stop!void {
+    let inner = match cx.source().syntax.kind(next) {
+        .Defer | .Errdefer => return Ok(open.push(Pending { at: next, depth })?),
+        .Break | .Continue => {
+            if open.last() is Some(top) { report_nested_jump(cx, next, top.at)? }
+            return Ok()
+        },
+        .Loop | .While | .For | .Closure => return Ok(),
+        .Block => {
+            steps.push(.Leave(depth + 1))?
+            depth + 1
+        },
+        _ => depth,
+    }
+    // Pushed last to first, so that they are visited in source order.
+    defer var children = List(Node).init(cx.scratch())
+    for child in cx.source().syntax.children(next) { children.push(child)? }
+    while children.pop() is Some(child) { steps.push(.Visit(child, inner))? }
+    Ok()
+}
+
+// T0804: the jump `jump` would run the pending `defer` `nested` inside a `defer` block.
+fn report_nested_jump(@noescape cx: &mut Cx, jump: Node, nested: Node) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let word = syn.token_text(syn.main_token(jump))
+    let keyword = syn.token_text(syn.main_token(nested))
+    let message = text(
+        alloc,
+        fmt("`{}` cannot run a nested `{}` inside a `defer` block", word, keyword).to_string(alloc),
+    )
+    let pending = text(alloc, fmt("this `{}` is pending here", keyword).to_string(alloc))
+    var made = cx.diag(
+        .JumpRunsNestedDefer,
+        jump,
+        "this jump would run the nested deferred block",
+        message,
+    )?
+    made.label(keyword_pos(cx, nested), pending)
+    made.help(
+        "inside a deferred block, a nested `defer` may only run at the normal end of its block, since every jump would copy it again; run that code explicitly before the jump, or move the loop into a function and call it from the `defer`",
+    )
+    cx.report(made.finish())
+    Ok()
 }
 
 // L0201 for each linear local the `defer` block `block` names, at its first mention.
