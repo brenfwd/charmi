@@ -108,7 +108,7 @@ anything shared (a `dyn` is neither `Send` nor `Sync`).
 
 ## Acceptance
 
-- Unit tests with a fake `Checker` (a few syntax kinds) and a fake `Evaluator` over `sema.queries.kit.Session`:
+- Unit tests with a fake `Checker` (a few syntax kinds) and a fake `Evaluator` over `sema.queries.kit_test.Session`:
   bindings through nested scopes and hygiene marks; loop and body frames; region memo; the recursion guard
   continues on a fresh segment at a depth of 10,000 nested parentheses; `finish` parks nothing on failure.
 - A diagnostic in an expansion is placed at the call site with the macro's note.
