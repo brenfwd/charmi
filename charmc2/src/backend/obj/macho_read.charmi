@@ -41,6 +41,15 @@ import backend.obj.macho.N_UNDF
 import backend.obj.macho.N_WEAK_DEF
 import backend.obj.macho.N_WEAK_REF
 import backend.obj.macho.RELOC_SIZE
+import backend.obj.macho.R_EXTERN
+import backend.obj.macho.R_LENGTH_LONG
+import backend.obj.macho.R_LENGTH_MASK
+import backend.obj.macho.R_LENGTH_QUAD
+import backend.obj.macho.R_LENGTH_SHIFT
+import backend.obj.macho.R_PCREL
+import backend.obj.macho.R_SYMBOLNUM_BITS
+import backend.obj.macho.R_SYMBOLNUM_MASK
+import backend.obj.macho.R_TYPE_SHIFT
 import backend.obj.macho.SECTION_SIZE
 import backend.obj.macho.SECTION_TYPE
 import backend.obj.macho.SEGMENT_SIZE
@@ -242,10 +251,10 @@ fn read_symbols(r: &mut MachReader, file: &mut ObjectFile, alloc: Allocator) Rea
         let at = st.symoff + k * NLIST_SIZE
         raw.push(RawSymbol {
             name: Input.name_in(strtab, input.u32_at(at)? as u64)?,
-            n_type: input.u8_at(at + 4)?,
-            n_sect: input.u8_at(at + 5)?,
-            n_desc: input.u16_at(at + 6)?,
-            value: input.u64_at(at + 8)?,
+            n_type: input.u8_at(at + N_TYPE_AT)?,
+            n_sect: input.u8_at(at + N_SECT_AT)?,
+            n_desc: input.u16_at(at + N_DESC_AT)?,
+            value: input.u64_at(at + N_VALUE_AT)?,
         })?
     }
     let has_vars = mem.index_of(?ReadSectionId, r.ids.as_slice(), None) is Some(_)
@@ -329,16 +338,26 @@ const Info = struct {
 
     fn decode(info: u32) Info {
         Info {
-            symbolnum: info & 0x00ff_ffff,
-            pcrel: info & (1 << 24) != 0,
-            length: (info >> 25) & 3,
-            external: info & (1 << 27) != 0,
-            typ: info >> 28,
+            symbolnum: info & R_SYMBOLNUM_MASK,
+            pcrel: info & R_PCREL != 0,
+            length: (info >> R_LENGTH_SHIFT) & R_LENGTH_MASK,
+            external: info & R_EXTERN != 0,
+            typ: info >> R_TYPE_SHIFT,
         }
     }
 }
 
 const R_SCATTERED: u32 = 0x8000_0000
+// nlist.h: the offsets of the fields of `nlist_64` after `n_strx`.
+const N_TYPE_AT: u64 = 4
+const N_SECT_AT: u64 = 5
+const N_DESC_AT: u64 = 6
+const N_VALUE_AT: u64 = 8
+// reloc.h: `r_info` follows the 4-byte `r_address`.
+const R_INFO_AT: u64 = 4
+// The bytes of the fields an `ARM64_RELOC_UNSIGNED` patches.
+const FIELD_32: u64 = 4
+const FIELD_64: u64 = 8
 
 fn read_relocs(r: &MachReader, file: &mut ObjectFile) ReadError!void {
     for (i, h) in r.headers.as_slice().enumerate() {
@@ -349,7 +368,7 @@ fn read_relocs(r: &MachReader, file: &mut ObjectFile) ReadError!void {
         var at: u64 = 0
         while at < records.len as u64 {
             let address = r.input.u32_at(h.reloff as u64 + at)?
-            let info = Info.decode(r.input.u32_at(h.reloff as u64 + at + 4)?)
+            let info = Info.decode(r.input.u32_at(h.reloff as u64 + at + R_INFO_AT)?)
             at += RELOC_SIZE
             if address & R_SCATTERED != 0 { return Err(.Unsupported) }
             if info.typ == ARM64_RELOC_ADDEND {
@@ -366,8 +385,9 @@ fn read_relocs(r: &MachReader, file: &mut ObjectFile) ReadError!void {
 }
 
 fn sign_extend_24(x: u32) i64 {
-    let v = (x & 0x00ff_ffff) as i64
-    if v >= 1 << 23 { v - (1 << 24) } else { v }
+    let v = (x & R_SYMBOLNUM_MASK) as i64
+    let all = 1i64 << R_SYMBOLNUM_BITS
+    if v >= all / 2 { v - all } else { v }
 }
 
 fn read_reloc(
@@ -384,15 +404,15 @@ fn read_reloc(
     if end > h.size or is_zero_fill(h.flags) { return Err(.BadIndex) }
     let field_at = h.offset as u64 + offset
     let (to, base) = reloc_target(r, info)?
-    let kind = macho_kind_of(info, if width == 4 { r.input.u32_at(field_at)? } else { 0 })
+    let kind = macho_kind_of(info, if width == FIELD_32 { r.input.u32_at(field_at)? } else { 0 })
     if info.typ != ARM64_RELOC_UNSIGNED {
         if pending is Some(_) and not takes_addend(info.typ) { return Err(.BadRelocation) }
         return Ok(ReadReloc { section, offset, raw: info.typ, kind, to, addend: pending ?? 0 })
     }
     if pending is Some(_) { return Err(.BadRelocation) }
-    let field = if width == 8 {
+    let field = if width == FIELD_64 {
         r.input.u64_at(field_at)?.bit_cast(i64)
-    } else if width == 4 {
+    } else if width == FIELD_32 {
         r.input.u32_at(field_at)? as i64
     } else {
         return Err(.BadRelocation)
@@ -429,13 +449,12 @@ fn clear_field(file: &mut ObjectFile, section: ReadSectionId, offset: u64, width
 fn macho_kind_of(info: &Info, word: u32) ?RelocKind {
     match info.typ {
         ARM64_RELOC_UNSIGNED => match info.length {
-            3 => Some(.Abs64),
-            2 => Some(.Abs32),
+            R_LENGTH_QUAD => Some(.Abs64),
+            R_LENGTH_LONG => Some(.Abs32),
             _ => None,
         },
-        // bl has bit 31 set, b does not
         ARM64_RELOC_BRANCH26 => Some(
-            if word & 0x8000_0000 != 0 { RelocKind.A64Call26 } else { .A64Jump26 },
+            if word & BL_LINK_BIT != 0 { RelocKind.A64Call26 } else { .A64Jump26 },
         ),
         ARM64_RELOC_PAGE21 => Some(.A64Page21),
         ARM64_RELOC_PAGEOFF12 => lo12_kind(word),
@@ -447,15 +466,29 @@ fn macho_kind_of(info: &Info, word: u32) ?RelocKind {
     }
 }
 
+// The Arm ARM C4.1: the fields that tell an `add` (immediate), bits 28-23 `100010`, from a load
+// or store with an unsigned offset, bits 29-27 `111` and 25-24 `01`, and the size (bits 31-30),
+// the vector bit (26) and the `opc` (bits 23-22) of the latter.
+const ADD_IMM_SHIFT: u32 = 23
+const ADD_IMM_MASK: u32 = 0x3f
+const ADD_IMM: u32 = 0x22
+const LDST_UIMM_SHIFT: u32 = 24
+const LDST_UIMM_MASK: u32 = 0x3b
+const LDST_UIMM: u32 = 0x39
+const LDST_SIZE_SHIFT: u32 = 30
+const LDST_V_SHIFT: u32 = 26
+const LDST_OPC_SHIFT: u32 = 22
+const LDST_OPC_MASK: u32 = 3
+// Bit 31 of a branch: set in `bl`, clear in `b`.
+const BL_LINK_BIT: u32 = 0x8000_0000
+
 // The low-12-bits kind of an `add` (immediate) or a load or store with an unsigned offset.
 fn lo12_kind(word: u32) ?RelocKind {
-    // add (immediate): bits 28-23 are 100010
-    if (word >> 23) & 0x3f == 0x22 { return Some(.A64AddLo12) }
-    // load/store (unsigned immediate): bits 29-27 are 111, bits 25-24 are 01
-    if (word >> 24) & 0x3b != 0x39 { return None }
-    let size = word >> 30
-    let vector = (word >> 26) & 1 == 1
-    let opc = (word >> 22) & 3
+    if (word >> ADD_IMM_SHIFT) & ADD_IMM_MASK == ADD_IMM { return Some(.A64AddLo12) }
+    if (word >> LDST_UIMM_SHIFT) & LDST_UIMM_MASK != LDST_UIMM { return None }
+    let size = word >> LDST_SIZE_SHIFT
+    let vector = (word >> LDST_V_SHIFT) & 1 == 1
+    let opc = (word >> LDST_OPC_SHIFT) & LDST_OPC_MASK
     if vector and size == 0 and opc >= 2 { return Some(.A64Ldst128Lo12) }
     match size {
         0 => Some(.A64Ldst8Lo12),

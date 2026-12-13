@@ -35,7 +35,7 @@
 //   - otherwise the past reads are demanded in their saved order, each becoming Green or Red in
 //     this generation by the same rule.  The first read that is not Green ends the validation and
 //     the node is computed; later reads are not touched, so nothing is computed that the new
-//     program would not ask for.  From a table, a read's key comes from `Q.load_key`; a key that
+//     program would not ask for.  From a table, a read's key comes from `Q.KeyCodec.load`; a key that
 //     names nothing any more counts as Red.
 //   - all Green: the node is Green without computing: fingerprint, reads and diagnostics are the
 //     past ones.  Its value is taken by reference from the previous generation (a shallow copy of
@@ -130,7 +130,7 @@ pub fn Engine(comptime H: type) type {
             comptime check_query(Q)
             let gen = self.gen.get()
             let fresh = &self.past is .None and self.gen.handle_count() == 1 and gen.alone()
-            if not fresh or gen.tables.holds(Q.SLOT) { return Err(.Bug) }
+            if not fresh or gen.tables.holds(Q.INFO.slot) { return Err(.Bug) }
             Table(H, Q).install(gen, compute)
         }
 
@@ -295,6 +295,7 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         compute: fn(&Db(H), &Q.Key) Stop!Q.Result,
 
         const Self = @This()
+        const SLOT: usize = Q.INFO.slot
 
         /// Frees the cells and the records.
         pub fn deinit(self: Self) void {
@@ -308,30 +309,32 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         /// the query's typed code.
         pub fn install(gen: &Gen(H), compute: fn(&Db(H), &Q.Key) Stop!Q.Result) Stop!void {
             let core = gen.shared()
-            if not core.keys.holds(Q.SLOT) {
-                if core.keys.put(KeyTable(Q.Key), Q.SLOT, KeyTable(Q.Key).init()?) is Some(unused) {
+            if not core.keys.holds(Self.SLOT) {
+                if core.keys.put(KeyTable(Q.Key), Self.SLOT, KeyTable(Q.Key).init()?) is Some(
+                    unused
+                ) {
                     unused.deinit()
                     return Err(.OutOfMemory)
                 }
             }
-            let keys = core.keys.get(KeyTable(Q.Key), Q.SLOT) ?? return Err(.Bug)
+            let keys = core.keys.get(KeyTable(Q.Key), Self.SLOT) ?? return Err(.Bug)
             let table = Self {
                 keys: keys.share(),
                 cells: Slots(Cell(Q.Result)).init(),
                 records: Slots(NodeRecord).init(),
                 compute,
             }
-            if gen.tables.put(Self, Q.SLOT, table) is Some(unused) {
+            if gen.tables.put(Self, Self.SLOT, table) is Some(unused) {
                 unused.deinit()
                 return Err(.OutOfMemory)
             }
-            if not gen.set_ops(Q.SLOT, Self.ops())? { return Err(.Bug) }
+            if not gen.set_ops(Self.SLOT, Self.ops())? { return Err(.Bug) }
             Ok()
         }
 
         /// The table of `Q` in `gen`.  A slot that holds no table, or another query's, is an
-        /// internal error: `Q` was not provided, or two declarations share a `SLOT`.
-        pub fn from(gen: &Gen(H)) Stop!&Self { gen.tables.get(Self, Q.SLOT).ok_or(Stop.Bug) }
+        /// internal error: `Q` was not provided, or two declarations share a slot.
+        pub fn from(gen: &Gen(H)) Stop!&Self { gen.tables.get(Self, Self.SLOT).ok_or(Stop.Bug) }
 
         /// The number of `key`, interning it when it is new.
         pub fn key_number(self: &Self, ctx: &Ctx, key: Q.Key) Stop!u32 {
@@ -357,9 +360,9 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         // The query's typed code.
         fn ops() Ops(H) {
             Ops(H) {
-                name: Q.NAME,
-                store: Q.STORE,
-                version: Q.VERSION,
+                name: Q.INFO.name,
+                store: Q.INFO.store,
+                version: Q.INFO.version,
                 place: Self.place,
                 peek: Self.peek,
                 compute: Self.run,
@@ -380,7 +383,7 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         }
 
         fn peek(gen: &Gen(H), number: u32) ?&NodeRecord {
-            let me = gen.tables.get(Self, Q.SLOT)?
+            let me = gen.tables.get(Self, Self.SLOT)?
             me.records.peek(number)
         }
 
@@ -401,10 +404,14 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
             me.store(db, number, value)
         }
 
+        // A query without `recover` is on no cycle (`sema.query.decl`).
         fn recover(db: &Db(H), number: u32, cycle: &Cycle) Stop!Fingerprint {
-            let me = Self.from(db.generation())?
-            let value = Q.recover(db, me.key(number)?, cycle)?
-            me.store(db, number, value)
+            comptime if Q.has("recover") {
+                let me = Self.from(db.generation())?
+                let value = Q.recover(db, me.key(number)?, cycle)?
+                return me.store(db, number, value)
+            }
+            Err(.Bug)
         }
 
         fn carry(gen: &Gen(H), old: &Gen(H), number: u32) Stop!bool {
@@ -416,7 +423,7 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         }
 
         fn load(db: &Db(H), number: u32, bytes: []u8) Stop!void {
-            comptime if Q.STORE == Reuse.Value {
+            comptime if Q.INFO.store == Reuse.Value {
                 let me = Self.from(db.generation())?
                 let value = Q.load(db, db.ctx(), bytes)?
                 _ = me.store(db, number, value)?
@@ -428,12 +435,13 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         fn save_key(db: &Db(H), number: u32) Stop!List(u8) {
             var out = List(u8).init(db.ctx().alloc())
             errdefer out.deinit()
-            Q.save_key(db.host(), db.ctx(), Self.from(db.generation())?.key(number)?, &mut out)?
+            let key = Self.from(db.generation())?.key(number)?
+            Q.KeyCodec.save(key, db.host(), db.ctx(), &mut out)?
             Ok(out)
         }
 
         fn save(db: &Db(H), number: u32) Stop!?List(u8) {
-            comptime if Q.STORE == Reuse.Value {
+            comptime if Q.INFO.store == Reuse.Value {
                 let me = Self.from(db.generation())?
                 let value = me.cells.at(number)?.value.get() ?? return Err(.Bug)
                 var out = List(u8).init(db.ctx().alloc())
@@ -445,12 +453,12 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
         }
 
         fn find_key(db: &Db(H), bytes: []u8) Stop!?u32 {
-            let Some(key) = Q.load_key(db.host(), db.ctx(), bytes)? else { return Ok(None) }
+            let Some(key) = Q.KeyCodec.load(db.host(), db.ctx(), bytes)? else { return Ok(None) }
             Ok(Some(Self.from(db.generation())?.key_number(db.ctx(), key)?))
         }
 
         fn key_count(core: &Core) u32 {
-            match core.keys.get(KeyTable(Q.Key), Q.SLOT) {
+            match core.keys.get(KeyTable(Q.Key), Self.SLOT) {
                 Some(keys) => keys.get().len().truncate(u32),
                 None => 0,
             }
