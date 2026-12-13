@@ -103,14 +103,22 @@ pub fn binary(b: &mut Builder, node: Node) AllocError!DocId {
             b.line(.Space)?
         }
         b.kid(operand)?
+        if i + 2 < operands.len() { b.flattened_trailing(operand)? }
     }
     b.indent_from(rest)?
     let whole = b.take(mark)?
     if in_run(b, node) { return Ok(whole) }
+    let last = *(operands.get(operands.len() - 1) ?? return b.doc.group(whole))
+    // A last operand that is a hugging call stays on the line when the line up to its first
+    // hard line fits: `?? return Ok(S {`, the literal one level deeper.
+    let first = *(operands.get(0) ?? &last)
+    if hugs_call(b, last) or b.holds_group(b.first(first), b.last(first)) {
+        return b.doc.loose_group(whole)
+    }
     let grouped = b.doc.group(whole)?
-    let last = *(operands.get(operands.len() - 1) ?? return Ok(grouped))
-    if not before or b.kind(last) != .Block { return Ok(grouped) }
-    // A block after `??` or `|>` stays on the operator's line when the rest fits before it.
+    if not opens_body(b, last) { return Ok(grouped) }
+    // A last operand that opens a body (`{`, `match x {`, `S {`) stays on the operator's line
+    // when the rest fits before it.
     let flat = b.mark()
     for (i, operand) in operands.enumerate() {
         if i > 0 {
@@ -119,9 +127,10 @@ pub fn binary(b: &mut Builder, node: Node) AllocError!DocId {
             b.space()?
         }
         b.kid(operand)?
+        if i + 1 < operands.len() { b.flattened_trailing(operand)? }
     }
     let line = b.take(flat)?
-    b.doc.choice(line, grouped)
+    b.doc.either(line, grouped)
 }
 
 // A step of the walk over a run of operators: an operand or operator still to visit.
@@ -159,13 +168,64 @@ fn flatten(
     Ok()
 }
 
+// True for a call whose last argument is hugged, also after `return` or `break`.
+fn hugs_call(b: &Builder, node: Node) bool {
+    var at = node
+    while b.kind(at) is .Return | .Break { at = b.syn.child(at, 0) ?? return false }
+    b.kind(at) == .Call and huggable(b, at)
+}
+
+// True for an operand that ends a line with an opening brace: a block, `match` or `if`, also
+// after `return` or `break`.
+fn opens_body(b: &Builder, node: Node) bool {
+    var at = node
+    while b.kind(at) is .Return | .Break | .Comptime | .Unsafe {
+        at = b.syn.child(at, 0) ?? return false
+    }
+    b.kind(at) is .Block | .Match | .If
+}
+
 // ---- calls ----
 
 // True for an argument the call may hug: its opening bracket stays on the call's line.
+// A call is one when its own last argument is (`Some(S {`); a reference only to an array
+// literal (`&[`).
 fn huggable(b: &Builder, node: Node) bool {
     var at = node
+    loop {
+        match b.kind(at) {
+            .Ref | .RefMut => {
+                let inner = b.syn.child(at, 0) ?? return false
+                return b.kind(inner) == .ArrayLit
+            },
+            .Call => { at = last_arg(b, at) ?? return false },
+            .Comptime | .Unsafe => {
+                let inner = b.syn.child(at, 0) ?? return false
+                return b.kind(inner) != .If
+            },
+            .StructLit | .Closure | .Block | .ArrayLit | .RawGroup | .Quote | .BraceCall => {
+                return true
+            },
+            _ => return false,
+        }
+    }
+}
+
+// True for an argument before the last that keeps the last from being hugged: a literal or a
+// closure.
+fn blocks_hug(b: &Builder, node: Node) bool {
+    var at = node
     while b.kind(at) is .Ref | .RefMut { at = b.syn.child(at, 0) ?? return false }
-    b.kind(at) is .StructLit | .Closure | .Block | .ArrayLit | .RawGroup | .Comptime | .Unsafe
+    b.kind(at) is .StructLit | .ArrayLit | .Closure or
+        (b.kind(at) is .Call | .Comptime and huggable(b, at))
+}
+
+// The last argument of a call.
+fn last_arg(b: &Builder, call: Node) ?Node {
+    var args = b.syn.list(call)
+    var last: ?Node = None
+    while args.next() is Some(arg) { last = Some(arg) }
+    last
 }
 
 /// `callee(args)` and `@name(args)`; in a pattern a one-element list keeps its comma.
@@ -180,34 +240,45 @@ pub fn call(b: &mut Builder, node: Node, pieces: []Piece, bounds: Bounds) AllocE
 // The argument list of a call: hugged when it can be and its first line fits, else the list.
 fn call_args(b: &mut Builder, node: Node, pieces: []Piece, bounds: Bounds) AllocError!DocId {
     var elems = lists.elements(b, pieces, bounds)?
-    let heads_literal = heads_literal(b, node)
-    let comma = if elems.len() == 1 and in_pattern(b, node) or heads_literal {
+    let comma = if elems.len() == 1 and in_pattern(b, node) or in_literal(b, node) {
         Comma.Keep
     } else {
         Comma.Add
     }
     let style = Style { comma, padded: false, forced: false, blanks: false, grouped: true }
     let expanded = lists.list_of(b, pieces, bounds, style, elems.as_slice())
-    let hugged = hug(b, pieces, bounds, elems.as_slice())
+    let hugged = hug(b, pieces, bounds, elems.as_slice(), comma)
     elems.deinit()
     let list = expanded?
     let tight = hugged? ?? return Ok(list)
-    b.doc.choice(tight, list)
+    b.doc.hug(tight, list)
 }
 
 // The arguments with the last one hugged: the others flat, `(` and the last argument's opening
 // bracket on one line.  `None` when the last argument is not one to hug or an earlier one
 // cannot be flat.
-fn hug(b: &mut Builder, pieces: []Piece, bounds: Bounds, elems: []lists.Element) AllocError!?DocId {
+fn hug(
+    b: &mut Builder,
+    pieces: []Piece,
+    bounds: Bounds,
+    elems: []lists.Element,
+    comma: Comma,
+) AllocError!?DocId {
     if elems.len == 0 { return Ok(None) }
     let last = *(elems.get(elems.len - 1) ?? return Ok(None))
     let last_node = if last.piece is .Kid(n) { n } else { return Ok(None) }
     if not huggable(b, last_node) { return Ok(None) }
     let open = *(pieces.get(bounds.open) ?? return Ok(None))
     let close = *(pieces.get(bounds.close) ?? return Ok(None))
+    let last_commented = b.has_trailing(b.piece_last(last.piece)) or
+        (if last.comma is Some(c) { b.has_trailing(c) } else { false })
     if b.has_own_line_comment(b.piece_first(close)) or
-        b.has_own_line_comment(b.piece_first(last.piece)) {
+        b.has_own_line_comment(b.piece_first(last.piece)) or
+        last_commented {
         return Ok(None)
+    }
+    for (i, e) in elems.enumerate() {
+        if i + 1 < elems.len and e.piece is .Kid(n) and blocks_hug(b, n) { return Ok(None) }
     }
     let mark = b.mark()
     b.piece(open)?
@@ -215,7 +286,8 @@ fn hug(b: &mut Builder, pieces: []Piece, bounds: Bounds, elems: []lists.Element)
         if i + 1 == elems.len { break }
         let id = b.doc_of_piece(e.piece)?
         let commented = b.has_trailing(b.piece_last(e.piece)) or
-            b.has_own_line_comment(b.piece_first(e.piece))
+            b.has_own_line_comment(b.piece_first(e.piece)) or
+            (if e.comma is Some(c) { b.has_trailing(c) } else { false })
         if b.doc.is_hard(id) or commented {
             b.take(mark)?
             return Ok(None)
@@ -230,16 +302,23 @@ fn hug(b: &mut Builder, pieces: []Piece, bounds: Bounds, elems: []lists.Element)
     let rest = b.mark()
     b.doc.push(forced)?
     b.piece(last.piece)?
-    if last.comma is Some(c) { b.drop_tok(c)? }
+    if last.comma is Some(c) {
+        if comma == .Keep { b.tok(c)? } else { b.drop_tok(c)? }
+    }
     lists.seam_comments(b, last)?
     b.piece(close)?
     Ok(Some(b.take(rest)?))
 }
 
-// True when `node` is the type of a struct literal or pattern: `Wrap(u8) { .. }`.
-fn heads_literal(b: &Builder, node: Node) bool {
-    let up = b.parent(node) ?? return false
-    b.kind(up) is .StructLit | .StructPat and b.syn.child(up, 0) == Some(node)
+/// True when `node` is inside a struct literal or pattern, its type included: a list there
+/// keeps the source's last comma, since the braces may be a macro's argument that counts it.
+pub fn in_literal(b: &Builder, node: Node) bool {
+    var at = node
+    while b.parent(at) is Some(up) {
+        if b.kind(up) is .StructLit | .StructPat { return true }
+        at = up
+    }
+    false
 }
 
 /// True when `node` is in a pattern: under the pattern of an arm, an `is`, a `let` or a `for`.
@@ -287,21 +366,44 @@ pub fn chain(b: &mut Builder, node: Node) AllocError!?DocId {
         at = b.syn.child(at, 0) ?? break
     }
     if calls < 2 { return Ok(None) }
-    // `spine` runs from the outermost node to the receiver.
-    let receiver = *(spine.last() ?? return Ok(None))
+    let whole = chain_links(b, spine.as_slice())?
+    let broken = b.doc.group(whole)?
+    if not loose_chain(b, spine.as_slice()) { return Ok(Some(broken)) }
+    // Only the last call may break: the chain stays on one line when that line fits.
+    let loose = b.doc.loose_group(whole)?
+    Ok(Some(b.doc.hug(loose, broken)?))
+}
+
+// True when no call of the chain but the outermost holds a hard line, and the outermost hugs
+// its last argument, if it holds one.
+fn loose_chain(b: &Builder, spine: []Node) bool {
+    var seen_last = false
+    for n in spine {
+        if b.kind(n) != .Call or not is_method_call(b, n) { continue }
+        let hard = b.doc.is_hard(b.doc_of(n))
+        if hard and (seen_last or not huggable(b, n)) { return false }
+        seen_last = true
+    }
+    true
+}
+
+// The links of a chain from its spine (outermost first): the receiver, then each link, a line
+// before the `.name` of each method call.
+fn chain_links(b: &mut Builder, spine: []Node) AllocError!DocId {
+    let receiver = *(spine.get(spine.len - 1) ?? return Ok(b.doc.empty()))
     let mark = b.mark()
     b.kid(receiver)?
     let rest = b.mark()
-    var i = spine.len() - 1
+    var i = spine.len - 1
     while i > 0 {
         i -= 1
         let link = *(spine.get(i) ?? break)
         if b.kind(link) == .Field and calls_up(b, link) { b.line(.Soft)? }
         tail(b, link)?
+        b.owned_trailing(link)?
     }
     b.indent_from(rest)?
-    let whole = b.take(mark)?
-    Ok(Some(b.doc.group(whole)?))
+    b.take(mark)
 }
 
 // True when `field` is the callee of a method call.
@@ -358,6 +460,7 @@ pub fn if_chain(b: &mut Builder, node: Node) AllocError!DocId {
                     if b.kind(kid) == .Block {
                         let id = decls.block_of(b, kid, false)?
                         b.doc.push(id)?
+                        b.owned_trailing(kid)?
                     } else if b.syn.child(at, 2) == Some(kid) {
                         next = Some(kid)
                         break

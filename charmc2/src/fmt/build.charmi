@@ -69,6 +69,8 @@ pub const Builder = linear struct {
     after_taken: BitSet,
     // Tokens whose leading comments a list writes.
     before_taken: BitSet,
+    // Tokens that end a node: their trailing comment goes after the outermost such node.
+    ends: BitSet,
 
     /// A builder for `syn`; its memory comes from `alloc`.
     pub fn init(alloc: Allocator, syn: Syntax) AllocError!Builder {
@@ -83,6 +85,12 @@ pub const Builder = linear struct {
             after_taken.deinit()
             return Err(e)
         }
+        var ends = BitSet.init(alloc, tokens) else |e| {
+            doc.deinit()
+            after_taken.deinit()
+            before_taken.deinit()
+            return Err(e)
+        }
         var builder = Builder {
             syn,
             doc,
@@ -92,6 +100,7 @@ pub const Builder = linear struct {
             commented: List(u32).init(alloc),
             after_taken,
             before_taken,
+            ends,
         }
         if builder.link() is Err(e) {
             builder.deinit()
@@ -111,7 +120,9 @@ pub const Builder = linear struct {
             commented,
             after_taken,
             before_taken,
+            ends,
         } = self
+        ends.deinit()
         commented.deinit()
         doc.deinit()
         docs.deinit()
@@ -129,6 +140,7 @@ pub const Builder = linear struct {
         }
         for raw in 0..count {
             let node = Node.try_from(raw) ?? break
+            _ = self.ends.insert(self.last(node).raw() as usize)
             var kids = self.syn.children(node)
             while kids.next() is Some(kid) {
                 if self.parents.get_mut(kid.raw() as usize) is Some(slot) { *slot = raw }
@@ -164,10 +176,30 @@ pub const Builder = linear struct {
         if self.docs.get_mut(node.raw() as usize) is Some(slot) { *slot = id }
     }
 
-    /// Pushes the finished document of `node`.
+    /// Pushes the finished document of `node`, and the comment that trails it when no
+    /// enclosing node ends with it too.
     pub fn kid(self: &mut Builder, node: Node) AllocError!void {
         let id = self.doc_of(node)
-        self.doc.push(id)
+        self.doc.push(id)?
+        self.owned_trailing(node)
+    }
+
+    /// Pushes the comment that trails the last token of `node` when its parent ends there too
+    /// but is laid out flattened into a run, so it never writes the comment itself.
+    pub fn flattened_trailing(self: &mut Builder, node: Node) AllocError!void {
+        let last = self.last(node)
+        if self.after_taken.contains(last.raw() as usize) { return Ok() }
+        if self.parent(node) is Some(up) and self.last(up) == last { return self.trailing(last) }
+        Ok()
+    }
+
+    /// Pushes the comment that trails the last token of `node` when `node` is the outermost
+    /// node that ends there and no list took it.
+    pub fn owned_trailing(self: &mut Builder, node: Node) AllocError!void {
+        let last = self.last(node)
+        if self.after_taken.contains(last.raw() as usize) { return Ok() }
+        if self.parent(node) is Some(up) and self.last(up) == last { return Ok() }
+        self.trailing(last)
     }
 
     /// The kind of `node`.
@@ -300,7 +332,10 @@ pub const Builder = linear struct {
     pub fn tok(self: &mut Builder, tok: Tok) AllocError!void {
         if not self.before_taken.contains(tok.raw() as usize) { self.leading(tok)? }
         self.doc.push_text(self.syn.token_text(tok))?
-        if not self.after_taken.contains(tok.raw() as usize) { self.trailing(tok)? }
+        let raw = tok.raw() as usize
+        if not self.after_taken.contains(raw) and not self.ends.contains(raw) {
+            self.trailing(tok)?
+        }
         Ok()
     }
 
@@ -466,6 +501,14 @@ pub const Builder = linear struct {
             .Tok(tok) => self.doc.text(self.syn.token_text(tok)),
             .Kid(node) => Ok(self.doc_of(node)),
         }
+    }
+
+    /// True when a brace group token stands between `lo` and `hi`, both included.
+    pub fn holds_group(self: &Builder, lo: Tok, hi: Tok) bool {
+        for raw in lo.raw()..hi.raw() + 1 {
+            if self.tkind(tok_at(raw)) is .Group | .CodeGroup { return true }
+        }
+        false
     }
 
     /// True when `piece` is a child of kind `kind`.

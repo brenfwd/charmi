@@ -32,6 +32,18 @@ const Cmd = struct {
     indent: u32,
     mode: Mode,
     doc: DocId,
+    // True inside the chosen first alternative of a `Hug`: what follows a group there is
+    // measured flat, as the alternative itself was.
+    hugged: bool = false,
+    // True while measuring what follows the part being decided.
+    rest: bool = false,
+
+    // This command for another part.
+    fn with_doc(self: Cmd, doc: DocId) Cmd {
+        var cmd = self
+        cmd.doc = doc
+        cmd
+    }
 }
 
 const Printer = linear struct {
@@ -188,10 +200,13 @@ const Printer = linear struct {
         if self.measure.pop() is Some(top) { return Some(top) }
         if *rest == 0 { return None }
         *rest -= 1
-        Some(*(self.cmds.get(*rest)?))
+        var cmd = *(self.cmds.get(*rest)?)
+        cmd.rest = true
+        Some(cmd)
     }
 
     // True when `next`, then the commands left on the stack, fit before the first broken line.
+    // In `next` a group is measured in the mode it is given; after it, flat.
     fn fits(self: &mut Printer, next: Cmd) AllocError!bool {
         var left: i64 = self.width as i64 - self.column as i64
         var rest = self.cmds.len()
@@ -211,12 +226,30 @@ const Printer = linear struct {
                     if kind == .Space { left -= 1 }
                 },
                 .Group(child) => {
-                    let mode = if self.doc.is_hard(cmd.doc) { Mode.Broken } else { cmd.mode }
-                    self.measure.push(Cmd { indent: cmd.indent, mode, doc: child })?
+                    let mode = if self.doc.is_hard(cmd.doc) {
+                        Mode.Broken
+                    } else {
+                        cmd.mode
+                    }
+                    self.measure.push(Cmd {
+                        indent: cmd.indent,
+                        mode,
+                        doc: child,
+                        hugged: cmd.hugged,
+                        rest: cmd.rest
+                    })?
                 },
-                .Choice(pair) => {
-                    let doc = if cmd.mode == .Broken { pair.b } else { pair.a }
-                    self.measure.push(Cmd { indent: cmd.indent, mode: cmd.mode, doc })?
+                .Choice(pair) | .Hug(pair) | .Either(pair) => {
+                    let flat = cmd.mode == .Flat
+                    let doc = if flat { pair.a } else { pair.b }
+                    let mode = if flat { Mode.Flat } else { cmd.mode }
+                    self.measure.push(Cmd {
+                        indent: cmd.indent,
+                        mode,
+                        doc,
+                        hugged: cmd.hugged,
+                        rest: cmd.rest
+                    })?
                 },
                 .Indent(_) | .Concat(_) | .IfBroken(_) | .Flat(_) => {},
             }
@@ -225,19 +258,27 @@ const Printer = linear struct {
     }
 
     fn group(self: &mut Printer, cmd: Cmd, child: DocId) AllocError!void {
-        let flat = Cmd { indent: cmd.indent, mode: .Flat, doc: child }
-        if cmd.mode == .Flat { return self.cmds.push(flat) }
-        if not self.doc.is_hard(cmd.doc) and self.fits(flat)? { return self.cmds.push(flat) }
-        self.cmds.push(Cmd { indent: cmd.indent, mode: .Broken, doc: child })
+        let flat = Cmd { indent: cmd.indent, mode: .Flat, doc: child, hugged: cmd.hugged }
+        let hard = self.doc.is_hard(cmd.doc)
+        if cmd.mode == .Flat and not hard { return self.cmds.push(flat) }
+        if not hard and self.fits(flat)? { return self.cmds.push(flat) }
+        self.cmds.push(Cmd { indent: cmd.indent, mode: .Broken, doc: child, hugged: cmd.hugged })
     }
 
-    fn choice(self: &mut Printer, cmd: Cmd, a: DocId, b: DocId) AllocError!void {
+    fn either(self: &mut Printer, cmd: Cmd, a: DocId, b: DocId) AllocError!void {
+        let flat = Cmd { indent: cmd.indent, mode: .Flat, doc: a, hugged: cmd.hugged }
+        let doc = if cmd.mode == .Flat or self.fits(flat)? { a } else { b }
+        self.cmds.push(Cmd { indent: cmd.indent, mode: cmd.mode, doc, hugged: cmd.hugged })
+    }
+
+    fn choice(self: &mut Printer, cmd: Cmd, a: DocId, b: DocId, hug: bool) AllocError!void {
+        let hugged = cmd.hugged or hug
         if cmd.mode == .Flat {
-            return self.cmds.push(Cmd { indent: cmd.indent, mode: .Flat, doc: a })
+            return self.cmds.push(Cmd { indent: cmd.indent, mode: .Flat, doc: a, hugged })
         }
-        let first = Cmd { indent: cmd.indent, mode: .Broken, doc: a }
+        let first = Cmd { indent: cmd.indent, mode: .Broken, doc: a, hugged }
         if self.fits(first)? { return self.cmds.push(first) }
-        self.cmds.push(Cmd { indent: cmd.indent, mode: .Broken, doc: b })
+        self.cmds.push(Cmd { indent: cmd.indent, mode: .Broken, doc: b, hugged: cmd.hugged })
     }
 
     fn step(self: &mut Printer, cmd: Cmd) AllocError!void {
@@ -248,7 +289,9 @@ const Printer = linear struct {
             .Line(kind) => self.line(cmd, kind),
             .Comment(comment) => self.pending.push(comment),
             .Group(child) => self.group(cmd, child),
-            .Choice(pair) => self.choice(cmd, pair.a, pair.b),
+            .Choice(pair) => self.choice(cmd, pair.a, pair.b, false),
+            .Hug(pair) => self.choice(cmd, pair.a, pair.b, true),
+            .Either(pair) => self.either(cmd, pair.a, pair.b),
             .Indent(_) | .Concat(_) | .IfBroken(_) | .Flat(_) => Ok(),
         }
     }
@@ -259,25 +302,35 @@ const Printer = linear struct {
 fn open(doc: &Doc, cmd: Cmd, into: &mut List(Cmd)) AllocError!bool {
     match doc.part(cmd.doc) {
         .Indent(child) => {
-            into.push(Cmd { indent: cmd.indent + INDENT, mode: cmd.mode, doc: child })?
+            var inner = cmd.with_doc(child)
+            inner.indent += INDENT
+            into.push(inner)?
         },
         .Concat(span) => {
             var i = span.len
             while i > 0 {
                 i -= 1
-                into.push(Cmd {
-                    indent: cmd.indent,
-                    mode: cmd.mode,
-                    doc: doc.run_at(span.first + i)
-                })?
+                into.push(cmd.with_doc(doc.run_at(span.first + i)))?
             }
         },
-        .IfBroken(pair) => {
-            let doc = if cmd.mode == .Broken { pair.a } else { pair.b }
-            into.push(Cmd { indent: cmd.indent, mode: cmd.mode, doc })?
+        .IfBroken(pair) => into.push(
+            cmd.with_doc(if cmd.mode == .Broken { pair.a } else { pair.b }),
+        )?,
+        .Flat(child) => {
+            var inner = cmd.with_doc(child)
+            inner.mode = .Flat
+            into.push(inner)?
         },
-        .Flat(child) => into.push(Cmd { indent: cmd.indent, mode: .Flat, doc: child })?,
-        .Text(_) | .Line(_) | .Group(_) | .Comment(_) | .Lines(_) | .Choice(_) => return Ok(false),
+        .Text(_) |
+            .Line(_) |
+            .Group(_) |
+            .Comment(_) |
+            .Lines(_) |
+            .Choice(_) |
+            .Hug(_) |
+            .Either(_) => {
+            return Ok(false)
+        },
     }
     Ok(true)
 }
