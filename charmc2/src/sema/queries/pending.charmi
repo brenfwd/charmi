@@ -1,0 +1,114 @@
+// sema.queries.pending: typed trees between the check of a body and its lowering.
+//
+// Exports, each imported by name (`import sema.queries.pending.Pending`): `Pending`.
+//
+// A function is checked once per revision: `checked(item)` makes the typed tree, keeps the small
+// result, and parks the tree here; `body(item)` takes it and lowers it.  When the tree is not
+// here (`body` ran in a later process, or the tree was freed), `body` checks the item again.  So
+// the table never changes a result: it only saves a second check.  The checker builds a tree it
+// parks in memory that outlives its job (the allocator the session gives it), not in its arena.
+//
+// The table is bounded by one generation: the driver calls `end_generation` when a generation of
+// the engine is done, which frees every tree nobody took.
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.queries.key.Item
+import sema.tt.kit.add_tree
+import sema.tt.tree.Tree
+import std.mem
+import std.sync.Mutex
+import std.testing
+import types.kit.Kit
+
+/// The trees checked and not yet lowered, by item.  Shared by the workers (`&Pending`).
+pub const Pending = linear struct {
+    alloc: Allocator,
+    trees: Mutex(Map(Item, Tree)),
+
+    /// An empty table whose index is allocated from `alloc`.
+    pub fn init(alloc: Allocator) Pending {
+        Pending { alloc, trees: Mutex(Map(Item, Tree)).init(Map(Item, Tree).init(alloc)) }
+    }
+
+    /// Frees the table and every tree in it.
+    pub fn deinit(self: Pending) void {
+        let Pending { alloc: _, trees } = self
+        free_all(trees.into_inner())
+    }
+
+    /// Keeps the tree of `item` until `take` or the end of the generation; a tree parked
+    /// before for the same item is freed.
+    pub fn park(self: &Pending, item: Item, tree: Tree) Stop!void {
+        var held = self.trees.lock()
+        defer held.unlock()
+        match held.get_mut().try_insert(item, tree) {
+            Ok(Some(older)) => {
+                let (_, old_tree) = older
+                old_tree.deinit()
+            },
+            Ok(None) => {},
+            Err(failed) => {
+                let (_, _, lost) = failed
+                lost.deinit()
+                return Err(.OutOfMemory)
+            },
+        }
+        Ok()
+    }
+
+    /// The tree parked for `item`, which leaves the table; `None` when there is none.
+    pub fn take(self: &Pending, item: Item) ?Tree {
+        var held = self.trees.lock()
+        defer held.unlock()
+        held.get_mut().take(&item)
+    }
+
+    /// How many trees are parked.
+    pub fn len(self: &Pending) usize {
+        var held = self.trees.lock()
+        defer held.unlock()
+        held.get_mut().len()
+    }
+
+    /// Frees every tree that was not taken: the generation that parked them is over.
+    pub fn end_generation(self: &Pending) void {
+        var held = self.trees.lock()
+        defer held.unlock()
+        free_all(mem.replace(Map(Item, Tree), held.get_mut(), Map(Item, Tree).init(self.alloc)))
+    }
+}
+
+// Frees `trees` and the trees in it.
+fn free_all(trees: Map(Item, Tree)) void {
+    let rest = for (_, tree) in trees.drain() { tree.deinit() }
+    rest.free_empty()
+}
+
+test "a parked tree is taken once; one not taken is freed at the end of the generation" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer let pending = Pending.init(alloc)
+    let taken = Item.Decl(DeclId.from(1))
+    let left = Item.Decl(DeclId.from(2))
+    for item in [taken, left] {
+        let ctx = kit.ctx()
+        let made = add_tree(&kit, &ctx, alloc)
+        _ = ctx.finish()
+        pending.park(item, made?)?
+    }
+    testing.expect_eq(2usize, pending.len())?
+    let Some(tree) = pending.take(taken) else { return Err(.Bug) }
+    tree.deinit()
+    if pending.take(taken) is Some(again) {
+        again.deinit()
+        return Err(.Bug)
+    }
+    pending.end_generation()
+    testing.expect_eq(0usize, pending.len())?
+    if pending.take(left) is Some(kept) {
+        kept.deinit()
+        return Err(.Bug)
+    }
+}

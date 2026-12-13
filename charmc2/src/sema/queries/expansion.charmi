@@ -1,0 +1,135 @@
+// sema.queries.expansion: the code a macro call expands to (6.4).
+//
+// Exports, each imported by name (`import sema.queries.expansion.Expansion`): `Expansion`,
+// `CallKey`, `Expanded`, `Origin`.
+//
+// The key is the macro and the frozen values of its arguments: a code argument is a value that
+// carries its own tokens and positions, so two calls with equal arguments share one expansion.
+// The result is the expansion's source text, the hygiene mark of each of its tokens
+// (`index.hygiene`), and per token where it came from: the macro's own `quote` or a code argument
+// of the call.  The reader parses the text (`syntax.parser.parse_fragment`) and indexes it with
+// the marks (`index.index_fragment`).  It reads `checked` and `body` of the macro and of what it
+// calls (through the interpreter).  `.Value`: running the interpreter costs more than loading
+// text.  The fingerprint is the text and the marks, no position: an expansion that moved is the
+// same expansion.  On a cycle (a macro whose expansion needs its own expansion): empty, and
+// failed.
+
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import index.hygiene.Mark
+import sema.queries.cycles.item_decl
+import sema.queries.cycles.report_cycle
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.shape.kept
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+import types.key.ValueId
+
+/// A macro and its arguments.  12 bytes.
+pub const CallKey = struct {
+    pub macro: Item,
+    /// The arguments as one frozen tuple value.
+    pub args: ValueId,
+
+    pub fn hash(self: &CallKey) u64 { self.macro.hash() ^ ((self.args.raw() as u64) << 17) }
+
+    pub fn eql(self: &CallKey, other: &CallKey) bool {
+        self.macro.eql(&other.macro) and self.args == other.args
+    }
+}
+
+/// Where a token of an expansion was written.  8 bytes.
+pub const Origin = struct {
+    /// True for a token of a code argument, false for one of the macro's own `quote`.
+    pub from_call: bool,
+    /// Its byte offset: in the macro's declaration, or in the argument's code value.
+    pub at: u32,
+}
+
+/// An expansion.  The slices are in session memory.
+pub const Expanded = struct {
+    /// The source text, as the macro's `quote`s and the arguments made it.
+    pub text: []u8,
+    /// The hygiene mark of each token of `text`, in token order.
+    pub marks: []Mark,
+    /// Where each token of `text` came from, in token order.
+    pub origins: []Origin,
+    /// The macro failed (its diagnostics are its own): the call expands to nothing.
+    pub failed: bool,
+}
+
+/// The expansion of a macro call.
+pub const Expansion = struct {
+    pub const Key = CallKey
+    pub const Result = Expanded
+    pub const NAME: []u8 = "expansion"
+    pub const SLOT: usize = 13
+    pub const STORE: Store = .Value
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &Expanded) Fingerprint {
+        _ = host
+        var h = Hasher.init()
+        h.update_bytes(result.text)
+        h.update_u64(result.marks.len as u64)
+        for mark in result.marks { h.update_u32(mark.raw()) }
+        h.update_bool(result.failed)
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &CallKey, out: &mut List(u8)) Stop!void {
+        let saver = Saver.init(host, ctx)
+        saver.item(out, key.macro)?
+        saver.value(out, key.args)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?CallKey {
+        var loader = Loader.init(host, ctx, bytes)
+        let macro = loader.item()?
+        let args = loader.value()?
+        loader.finish()?
+        Ok(if host.exists(item_decl(host, macro)) { Some(CallKey { macro, args }) } else { None })
+    }
+
+    pub fn recover(db: &Db(Host), key: &CallKey, cycle: &Cycle) Stop!Expanded {
+        _ = key
+        report_cycle(db, cycle)?
+        Ok(Expanded { text: "", marks: &[], origins: &[], failed: true })
+    }
+
+    pub fn save(host: &Host, ctx: &Ctx, result: &Expanded, out: &mut List(u8)) Stop!void {
+        let saver = Saver.init(host, ctx)
+        saver.text(out, result.text)?
+        saver.length(out, result.marks.len)?
+        for mark in result.marks { saver.number(out, mark.raw())? }
+        saver.length(out, result.origins.len)?
+        for origin in result.origins {
+            saver.flag(out, origin.from_call)?
+            saver.number(out, origin.at)?
+        }
+        saver.flag(out, result.failed)
+    }
+
+    pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!Expanded {
+        var loader = Loader.init(db.host(), ctx, bytes)
+        let text = kept(u8, db.keep(), loader.text()?)?
+        var marks = List(Mark).init(db.keep())
+        errdefer marks.deinit()
+        for _ in 0..loader.length()? { marks.push(Mark.from(loader.number()?))? }
+        var origins = List(Origin).init(db.keep())
+        errdefer origins.deinit()
+        for _ in 0..loader.length()? {
+            let from_call = loader.flag()?
+            origins.push(Origin { from_call, at: loader.number()? })?
+        }
+        let failed = loader.flag()?
+        loader.finish()?
+        Ok(Expanded { text, marks: marks.leak(), origins: origins.leak(), failed })
+    }
+}

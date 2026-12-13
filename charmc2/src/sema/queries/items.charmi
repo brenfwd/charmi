@@ -1,0 +1,178 @@
+// sema.queries.items: where a compute function gets the syntax of a declaration.
+//
+// Exports, each imported by name (`import sema.queries.items.ItemSource`): `ItemSource`,
+// `ItemSyntax`.
+//
+// A body or a signature is read from the parsed top-level item that holds its declaration.  What
+// an item says is a function of `item_head` and `item_body`, which the asker has read, so where
+// the tree comes from is invisible to the queries.
+//
+// `ItemSource` holds parsed files: the driver hands it the trees it parsed to index the files
+// (`provide`) and keeps them across generations, since a body in an unchanged file may need a new
+// check when a signature it uses changed.  The driver bounds what it holds by evicting files
+// between generations (`evict`).  The declarations of a file then cost no parse, whichever
+// workers ask, in any order.  A tree is published once (`base.once.Once`), in a slot of the
+// file's number (a file's revision is a new number) that never moves, so a reader takes no lock
+// and keeps the tree as long as it borrows the source.
+//
+// A file without a tree (evicted, or never provided) is parsed on demand on a job stack large
+// enough for the parser; until the job pool offers such a stack it is `Stop.Unimplemented`.
+//
+// It is a concrete type, not an interface: the host is shared by the workers, and a `dyn` view
+// is neither `Send` nor `Sync` (7.4).
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.once.Once
+import base.slots.Slots
+import base.stop.Stop
+import index.decls.DeclMap
+import source.files.FileId
+import source.files.Files
+import std.mem
+import std.sync.Atomic
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.tree.Tree
+
+/// The syntax of one declaration: its file's tree, its item and its outermost node.  Borrowed from
+/// the `ItemSource`.
+pub const ItemSyntax = struct {
+    pub syntax: Syntax,
+    pub item: ItemId,
+    pub node: Node,
+}
+
+// A provided tree and the file it is the parse of.
+const Held = linear struct {
+    file: FileId,
+    tree: Tree,
+
+    fn deinit(self: Held) void {
+        let Held { file: _, tree } = self
+        tree.deinit()
+    }
+}
+
+/// The syntax of the session's declarations, by `DeclId`.
+pub const ItemSource = linear struct {
+    files: &Files,
+    decl_map: &DeclMap,
+    trees: Slots(Once(Held)),
+    /// One more than the highest file number a tree was provided for.
+    used: Atomic(u32),
+    held: Atomic(u32),
+
+    /// A source over `files` with no tree yet.
+    pub fn init(files: &Files, decl_map: &DeclMap) ItemSource {
+        ItemSource {
+            files,
+            decl_map,
+            trees: Slots(Once(Held)).init(),
+            used: Atomic(u32).init(0),
+            held: Atomic(u32).init(0),
+        }
+    }
+
+    /// Frees every tree.
+    pub fn deinit(self: ItemSource) void {
+        let ItemSource { files: _, decl_map: _, trees, used, held } = self
+        free_trees(trees, used.load(.Acquire))
+        used.deinit()
+        held.deinit()
+    }
+
+    /// Keeps `tree`, the parse of `file`, for this generation; a second tree of the same file is
+    /// freed.
+    pub fn provide(self: &ItemSource, file: FileId, tree: Tree) Stop!void {
+        let slot = match self.trees.at(file.raw()) {
+            Ok(slot) => slot,
+            Err(stop) => {
+                tree.deinit()
+                return Err(stop)
+            },
+        }
+        _ = self.used.fetch_max(file.raw() + 1, .AcqRel)
+        match slot.set(Held { file, tree }) {
+            Some(again) => again.deinit(),
+            None => {
+                _ = self.held.fetch_add(1, .Relaxed)
+            },
+        }
+        Ok()
+    }
+
+    /// The syntax of `decl`; `None` for a declaration that no file writes (a package, a module, an
+    /// item a macro made).  Problems of syntax are not reported again: the file's parse reported
+    /// them.
+    pub fn item(self: &ItemSource, ctx: &Ctx, decl: DeclId) Stop!?ItemSyntax {
+        let Some(found) = self.decl_map.find(decl) else { return Ok(None) }
+        let syntax = Syntax.from(self.tree_of(ctx, found.file)?, self.files)
+        let Some(node) = syntax.node_in_item(found.item, found.node) else {
+            return Err(ctx.bug("sema.queries.items: a declaration's node is not in its item"))
+        }
+        Ok(Some(ItemSyntax { syntax, item: found.item, node }))
+    }
+
+    /// How many trees are held.
+    pub fn len(self: &ItemSource) u32 { self.held.load(.Relaxed) }
+
+    /// Frees the trees of `files`, between generations: nobody reads a tree meanwhile.
+    pub fn evict(self: &mut ItemSource, files: []FileId) Stop!void {
+        let trees = mem.replace(Slots(Once(Held)), &mut self.trees, Slots(Once(Held)).init())
+        let count = self.used.load(.Acquire)
+        var kept: u32 = 0
+        var failed: ?Stop = None
+        let fresh = &self.trees
+        trees.deinit_each(count, fn |files, fresh, &mut kept, &mut failed| (place) {
+            let Some(held) = place.into_inner() else { return }
+            if failed is Some(_) or contains(files, held.file) {
+                held.deinit()
+                return
+            }
+            match fresh.at(held.file.raw()) {
+                Ok(slot) => {
+                    if slot.set(held) is Some(again) { again.deinit() } else { kept += 1 }
+                },
+                Err(stop) => {
+                    held.deinit()
+                    failed = Some(stop)
+                },
+            }
+        })
+        self.held.store(kept, .Relaxed)
+        if failed is Some(stop) { return Err(stop) }
+        Ok()
+    }
+
+    // The tree of `file`.
+    fn tree_of(self: &ItemSource, ctx: &Ctx, file: FileId) Stop!&Tree {
+        let found = match self.trees.peek(file.raw()) {
+            Some(slot) => slot.get(),
+            None => None,
+        }
+        let Some(found) = found else {
+            return Err(
+                ctx.unimplemented(
+                    "parsing a file on demand: it needs a job stack sized for the parser",
+                ),
+            )
+        }
+        Ok(&found.tree)
+    }
+}
+
+// Frees the trees of the slots below `count`, and the slots.
+fn free_trees(trees: Slots(Once(Held)), count: u32) void {
+    trees.deinit_each(count, fn (place) {
+        if place.into_inner() is Some(held) { held.deinit() }
+    })
+}
+
+fn contains(files: []FileId, file: FileId) bool {
+    for each in files {
+        if each == file { return true }
+    }
+    false
+}

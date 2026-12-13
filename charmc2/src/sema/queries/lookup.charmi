@@ -1,0 +1,119 @@
+// sema.queries.lookup: what a name that is not a local means in a module.
+//
+// Exports, each imported by name (`import sema.queries.lookup.Lookup`): `Lookup`, `Named`,
+// `Meaning`, `Unfound`.
+//
+// Chapter 7's name resolution for one module and one name: a declaration of the module, an
+// imported module or item, a declaration of the prelude, or a built-in (`sema/builtin`'s row);
+// or the candidates and why none fits.  A name written in a macro's `quote` is asked in the
+// macro's module.  It reads `module_items` of the module and of the modules it imports, and
+// `settings` (for `pub(test)` items).  `.Proof`: making it again from loaded `module_items` costs a
+// few probes.  The fingerprint is the meaning's kind and path or row, and the candidates and the
+// reason by path.  On a cycle (a glob import that reaches itself through a macro): not found.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import sema.queries.cycles.report_cycle
+import sema.queries.host.Host
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+import sema.tt.ids.BuiltinId
+
+/// A name asked in a module.  8 bytes.
+pub const Named = struct {
+    /// The module the name is written in (or the macro's module, for a name of a `quote`).
+    pub scope: DeclId,
+    pub name: Sym,
+
+    pub fn hash(self: &Named) u64 { (self.scope.raw() as u64) << 32 | self.name.raw() as u64 }
+
+    pub fn eql(self: &Named, other: &Named) bool {
+        self.scope == other.scope and self.name == other.name
+    }
+}
+
+/// Why a name has no meaning.
+pub const Unfound = enum(u8) {
+    /// Nothing of that name is in scope.
+    Missing = 0,
+    /// The candidates exist and are not visible from the module.
+    NotVisible = 1,
+    /// Two glob imports bring different declarations of the name.
+    Ambiguous = 2,
+}
+
+/// What a name means.
+pub const Meaning = enum {
+    /// A declaration: an item of the module, an imported item, an item of the prelude.
+    Decl(DeclId),
+    /// A module, through an import.
+    Module(DeclId),
+    /// A built-in name of `sema/builtin`.
+    Builtin(BuiltinId),
+    /// No meaning: why, and the candidates (in session memory, by path order).
+    None(Unfound, []DeclId),
+}
+
+/// The meaning of a non-local name in a module.
+pub const Lookup = struct {
+    pub const Key = Named
+    pub const Result = Meaning
+    pub const NAME: []u8 = "lookup"
+    pub const SLOT: usize = 5
+    pub const STORE: Store = .Proof
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &Meaning) Fingerprint {
+        let feed = Feed.init(host)
+        var h = Hasher.init()
+        match *result {
+            .Decl(decl) => {
+                h.update_u8(0)
+                feed.decl(&mut h, decl)
+            },
+            .Module(decl) => {
+                h.update_u8(1)
+                feed.decl(&mut h, decl)
+            },
+            .Builtin(row) => {
+                h.update_u8(2)
+                h.update_u32(row.raw())
+            },
+            .None(why, candidates) => {
+                h.update_u8(3)
+                h.update_u8(why as u8)
+                h.update_u64(candidates.len as u64)
+                for decl in candidates { feed.decl(&mut h, decl) }
+            },
+        }
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &Named, out: &mut List(u8)) Stop!void {
+        let saver = Saver.init(host, ctx)
+        saver.decl(out, key.scope)?
+        saver.sym(out, key.name)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?Named {
+        var loader = Loader.init(host, ctx, bytes)
+        let scope = loader.decl()?
+        let name = loader.sym()?
+        loader.finish()?
+        Ok(if host.exists(scope) { Some(Named { scope, name }) } else { None })
+    }
+
+    pub fn recover(db: &Db(Host), key: &Named, cycle: &Cycle) Stop!Meaning {
+        _ = key
+        report_cycle(db, cycle)?
+        Ok(.None(.Missing, &[]))
+    }
+}

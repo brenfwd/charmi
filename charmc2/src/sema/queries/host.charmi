@@ -3,10 +3,12 @@
 // Exports, each imported by name (`import sema.queries.host.Host`): `Host`.
 //
 // `Host` is the read-only context of a session's queries: the intern pool, the declaration paths,
-// the symbols, the files and their indexes, the module graph and the settings.  A compute
-// function reads it through `db.host()`; it changes nothing but the append-only tables (the
-// pool, the paths, the symbols).  What a result needs from the host it must reach through an
-// INPUT query, so that the engine sees the read.
+// the symbols, the files and their indexes, the module graph, the settings, the syntax of items
+// (`sema.queries.items`) and the trees waiting to be lowered (`sema.queries.pending`).  A compute
+// function reads it through `db.host()`; it changes nothing but the append-only tables (the pool,
+// the paths, the symbols) and the table of pending trees, which no result depends on.  What a
+// result needs from the host it must reach through an INPUT query, so that the engine sees the
+// read.
 //
 // THE DECLARATIONS
 // ----------------
@@ -37,6 +39,7 @@
 //   12    instance      InstanceId                 `Instance`                          Value
 //   13    expansion     (Item, ValueId)            `Expansion`                         Value
 //   14    body          Item                       `Body`                              Proof
+//   15    checked       Item                       `Checked`                           Value
 //
 // The first four are the inputs: they read the host and nothing else, cost a table read, and are
 // what an edit changes.  `Value`: computing may run the interpreter or a chain of other queries
@@ -100,15 +103,25 @@
 //                calls share one expansion.  Reads `body` of the macro and of what it calls.
 //                Fingerprint: token kinds, texts and contexts; no position.  Cycle: an empty
 //                expansion.
+// checked        The one check of an item's code in a revision: the error sources its code
+//                raises itself, the callees whose inferred sets flow into its own, and whether
+//                checking failed.  The typed tree it makes is parked in `Pending` for `body`;
+//                it is in no result.  Reads `item_body`, `item_head` and every query above for
+//                what the code names.  Fingerprint: the sources and callees by stable hashes,
+//                the flag.  Cycle: failed, nothing raised.
 // body           The CIR functions of a declaration's code (its own, then one per closure in
 //                source order), each with its content hash; the facts for tools when the session
-//                records them; whether checking failed.  Its diagnostics go to the engine.
-//                Reads `item_body`, `item_head`, and every query above for what the code names.
+//                records them; whether checking failed.  Reads `checked` and `error_set`, then
+//                lowers the parked tree (or checks again when it is gone: the diagnostics are
+//                `checked`'s, never reported twice).
 //                Fingerprint: the functions' hashes, the facts' hash, the failure flag.  Cycle:
 //                failed, no function.
 //
-// Each `recover` reports one diagnostic, from the first member of the chain, and returns the
-// value above; it asks nothing on the cycle.
+// Each `recover` returns the value above and asks nothing on the cycle.  Exactly one diagnostic
+// is reported per cycle, by the member whose declaration is first in source order
+// (`sema.queries.cycles`), at that declaration's name: the chain is the same from every entry
+// point and on every schedule, so the output is too.  The stage that sees the cyclic use may add
+// a label to it later through the same buffer.
 //
 // AFTER AN EDIT TO ONE FUNCTION BODY
 // ----------------------------------
@@ -117,11 +130,68 @@
 // outside every body block, and the module's name table does not see bodies.  So:
 //   - `module_items`, `lookup`, `member`, `signature`, `type_of_decl`, `satisfies`, `instance`
 //     never read a body hash: validated green, not computed;
-//   - `body(f)` is computed again (and the body of each instance of `f` that is reached); its
-//     callers are not, because a caller reads `signature(f)` and `error_set(f)`, never `body(f)`;
-//   - `error_set(f)` is computed again when `f` infers its set, and its users stay green when
-//     the set is the same;
+//   - `checked(f)` and `body(f)` are computed again, `f` checked once (and the same for each
+//     instance of `f` that is reached); its callers are not, because a caller reads
+//     `signature(f)` and `error_set(f)`, never `checked(f)` or `body(f)`;
+//   - `error_set(f)` is computed again when `f` infers its set (it reads `checked(f)`), and its
+//     users stay green when the set is the same;
 //   - `const_value` and `expansion` are computed again only when the evaluation ran `f`, and
 //     their users stay green when the value or the tokens are the same.
 // In a live session that is one body job plus one record read per reached node; in a new
 // process the `Value` results `f`'s body asks for are loaded, and nothing else is computed.
+
+import base.decl.DeclId
+import base.decl.Decls
+import base.symbols.Symbols
+import index.decls.DeclMap
+import index.graph.ModuleGraph
+import index.modules.Modules
+import project.settings.Settings
+import sema.queries.items.ItemSource
+import sema.queries.pending.Pending
+import source.files.Files
+import std.testing.expect
+import types.pool.Pool
+
+/// What every compute function of a session reads, through `db.host()`.
+pub const Host = struct {
+    /// The intern pool of types, values and instances.
+    pub pool: &Pool,
+    /// The paths of declarations.
+    pub decls: &Decls,
+    pub symbols: &Symbols,
+    pub files: &Files,
+    /// Each module's index and fingerprints.
+    pub modules: &Modules,
+    /// What the index knows of each declaration a file writes.
+    pub decl_map: &DeclMap,
+    pub graph: &ModuleGraph,
+    pub settings: &Settings,
+    /// The syntax of declarations.
+    pub items: &ItemSource,
+    /// The typed trees checked and not yet lowered.
+    pub pending: &Pending,
+    /// The session compiles `test` blocks and sees `pub(test)` items.
+    pub testing: bool,
+    /// The session records facts for tools in the results of `body`.
+    pub facts: bool,
+
+    /// Whether `decl` is a declaration of this revision: one a file declares, or a module.
+    pub fn exists(self: &Host, decl: DeclId) bool {
+        self.decl_map.find(decl) is Some(_) or self.modules.index_of(decl) is Some(_)
+    }
+}
+
+test "the host and what it points to are shared by the workers" {
+    expect Pool.sync
+    expect Decls.sync
+    expect Symbols.sync
+    expect Files.sync
+    expect Modules.sync
+    expect DeclMap.sync
+    expect ModuleGraph.sync
+    expect Settings.sync
+    expect Pending.sync
+    expect ItemSource.sync
+    expect Host.send and Host.sync
+}
