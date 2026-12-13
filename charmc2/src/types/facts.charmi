@@ -1,0 +1,528 @@
+// types.facts: what a nominal type is made of, and the one callback through which this directory
+// learns it.
+//
+// Exports, each imported by name (`import types.facts.Nominals`): the callback `Nominals`; what it
+// answers, `Shape` with its records (`StructShape`, `Field`, `Repr`, `EnumShape`, `Case`,
+// `DistinctShape`, `Ops`, `Scale`, `ClosureShape`, `Capture`, `CaptureMode`, `InterfaceShape`,
+// `AssocConst`, `Method`) and `Marks` with `Declared`; and `Table`, an answerer filled by hand.
+//
+// The pool knows a nominal type by its declaration and arguments only.  Its fields, cases and
+// declared properties are answers of queries in a higher layer, so layout, classification, text
+// and display take a `dyn &Nominals` and ask.  A shape lists what the declaration says, in
+// declaration order, with every type already resolved for this instance; nothing in it is
+// computed from other types (whether a struct is linear because a field is, is
+// `types.classify`'s answer, not a mark).
+//
+// The slices of a shape are borrowed from the answerer and live as long as it does.  A type that
+// contains itself by value has a shape like any other; the layout that never ends is the caller's
+// to detect (the query engine sees the cycle).
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import types.key.NominalKind
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+
+/// How the fields of a struct are placed (10.2, "`@repr`").
+pub const Repr = enum(u8) {
+    /// No `@repr`: the compiler chooses the order.
+    Auto = 0,
+    /// `@repr(c)`: declaration order with C's padding.
+    C = 1,
+    /// `@repr(c, packed)`: declaration order, no padding, alignment 1.
+    Packed = 2,
+}
+
+/// A field of a struct or a member of a union: its name and its type.  8 bytes.
+pub const Field = struct {
+    pub name: Sym,
+    pub ty: TypeId,
+}
+
+/// A `struct`: its fields in declaration order.
+pub const StructShape = struct {
+    pub fields: []Field,
+    pub repr: Repr,
+}
+
+/// A variant of an enum.  12 bytes.
+pub const Case = struct {
+    pub name: Sym,
+    /// `None` for a variant without a payload; the payload's type for `B(T)`; a tuple type for
+    /// `C(T, U)`.
+    pub payload: ?TypeId,
+    /// The discriminant of a variant of a numbered enum (`Add = 1`, and the variants after it):
+    /// an integer value of the tag type.  `None` where the discriminant is the variant's index.
+    pub number: ?ValueId,
+}
+
+/// An `enum`: its variants in declaration order; a variant's index is its position.
+pub const EnumShape = struct {
+    pub cases: []Case,
+    /// The declared tag type of `enum(T)`; `None` when the compiler chooses it.
+    pub tag: ?TypeId,
+    /// `@repr(c)`: the value is the discriminant as a `tag` and nothing else (7.2).
+    pub repr_c: bool,
+}
+
+/// The operator set of a `distinct` type (3, "Distinct types" and "Secret types").
+pub const Ops = enum(u8) {
+    /// The default: comparison and hashing.
+    Comparison = 0,
+    /// `.additive`: a unit of measure.
+    Additive = 1,
+    /// `.all`: every operator and method of the base.
+    All = 2,
+    /// `.secret`: constant-time operations only.
+    Secret = 3,
+}
+
+/// `.scale = of * num / den` of a unit (3, "Scales and conversion").
+pub const Scale = struct {
+    /// The unit this one is a multiple of.
+    pub of: TypeId,
+    /// Positive `comptime_int` values.
+    pub num: ValueId,
+    pub den: ValueId,
+}
+
+/// A `distinct` type.
+pub const DistinctShape = struct {
+    /// The integer or float type whose representation it has.
+    pub base: TypeId,
+    pub ops: Ops,
+    /// The one base value that is never a value of the type (`.niche`, 3 "Niches"): an integer
+    /// value of `base`.
+    pub niche: ?ValueId,
+    pub scale: ?Scale,
+}
+
+/// How a closure takes a capture (3.3).
+pub const CaptureMode = enum(u8) {
+    /// `x`: moved in.
+    Move = 0,
+    /// `var x`: moved into a copy the closure may change.
+    Var = 1,
+    /// `&x`.
+    Ref = 2,
+    /// `&mut x`.
+    RefMut = 3,
+}
+
+/// A capture of a closure.  12 bytes.
+pub const Capture = struct {
+    pub name: Sym,
+    /// The type of what the closure value stores: `T` for `x` and `var x`, `&T` for `&x`,
+    /// `&mut T` for `&mut x`.
+    pub ty: TypeId,
+    pub mode: CaptureMode,
+}
+
+/// The type of one closure expression: its captures in the order they are listed.
+pub const ClosureShape = struct {
+    pub captures: []Capture,
+    /// The `fn(P..) R` type the closure is called as.
+    pub call: TypeId,
+}
+
+/// An associated constant of an interface.  12 bytes.
+pub const AssocConst = struct {
+    pub name: Sym,
+    /// Its type, in which `Self` is `types.key.SELF`.
+    pub ty: TypeId,
+    /// The default a satisfying type may leave out.
+    pub default: ?ValueId,
+}
+
+/// A method of an interface.  12 bytes.
+pub const Method = struct {
+    pub name: Sym,
+    /// Its `fn` type, receiver first, with `Self` as `types.key.SELF`: `fn read(self: &mut Self,
+    /// buf: []u8) usize` is `fn(&mut Self, []u8) usize`.
+    pub sig: TypeId,
+    /// True for a default method (one with a body).
+    pub has_default: bool,
+}
+
+/// An `interface` (3.5): what it declares itself, in declaration order.  The members of an
+/// embedded interface are not repeated here.
+pub const InterfaceShape = struct {
+    /// The interfaces it embeds (`interface { Reader, Writer }`).
+    pub embeds: []TypeId,
+    pub consts: []AssocConst,
+    pub methods: []Method,
+}
+
+/// What a nominal type is made of, one case per `NominalKind`.
+pub const Shape = enum {
+    Struct(StructShape),
+    Enum(EnumShape),
+    /// A `union`: its members in declaration order.
+    Union([]Field),
+    Interface(InterfaceShape),
+    /// A declared error enum or an inferred error set: its error names.  The index of a name is
+    /// its position; the order of an inferred set is the answerer's and must not depend on ids.
+    ErrorSet([]Sym),
+    Distinct(DistinctShape),
+    Closure(ClosureShape),
+    /// An `extern` type: nothing is known, and it has no layout.
+    Opaque,
+
+    /// The kind of nominal type this is the shape of.
+    pub fn kind(self: &Shape) NominalKind {
+        match *self {
+            .Struct(_) => .Struct,
+            .Enum(_) => .Enum,
+            .Union(_) => .Union,
+            .Interface(_) => .Interface,
+            .ErrorSet(_) => .ErrorSet,
+            .Distinct(_) => .Distinct,
+            .Closure(_) => .Closure,
+            .Opaque => .Opaque,
+        }
+    }
+}
+
+/// A property a declaration may state instead of leaving it to its parts.
+pub const Declared = enum(u8) {
+    /// Not stated: it follows from the parts.
+    Computed = 0,
+    /// Stated true (`@send(true)`, `@sync(T.send)` where `T` is `Send`).
+    Yes = 1,
+    /// Stated false (`@not_sync`, `@send(false)`).  `@not_send` states both `send` and `sync`
+    /// false (7.4).
+    No = 2,
+}
+
+/// What a nominal declaration states about itself.  5 bytes.
+pub const Marks = struct {
+    /// Declared `linear` (4.5).
+    pub is_linear: bool,
+    /// `@send(cond)` or `@not_send` (7.4, 10.2).
+    pub send: Declared,
+    /// `@sync(cond)` or `@not_sync` (7.4, 10.2).
+    pub sync: Declared,
+    /// A standard-library type that is changed through shared references (an atomic, a lock, a
+    /// metrics counter).  The rules for constants and for promoted temporaries read it (4.4);
+    /// classification does not: such a type states its `sync` itself.
+    pub interior_mut: bool,
+    /// It declares its own `eql` method, so it has no derived `==` (3, "Equality").
+    pub own_eql: bool,
+
+    /// The marks of a declaration that states nothing.
+    pub const PLAIN: Marks = Marks {
+        is_linear: false,
+        send: .Computed,
+        sync: .Computed,
+        interior_mut: false,
+        own_eql: false,
+    }
+}
+
+/// The callback that answers for nominal types.  Both methods take a type whose key is
+/// `Nominal`; the shape's `kind()` equals the key's kind.  An error is the answerer's own (a
+/// cancelled query, a cycle the engine reported); a type the answerer does not know is a `Bug`.
+pub const Nominals = interface {
+    /// The shape of the nominal type `ty`.
+    fn shape(self: &Self, ctx: &Ctx, ty: TypeId) Stop!Shape
+
+    /// The declared properties of the nominal type `ty`.
+    fn marks(self: &Self, ctx: &Ctx, ty: TypeId) Stop!Marks
+}
+
+// A run of one of the table's lists.
+const Span = struct {
+    start: usize,
+    end: usize,
+}
+
+// Appends `items` to `list`; where they are.
+fn keep(comptime T: type, list: &mut List(T), items: []T) Stop!Span {
+    let start = list.len()
+    list.extend_from_slice(items)?
+    Ok(Span { start, end: list.len() })
+}
+
+// The items of `list` that `keep` put at `span`.
+fn kept(comptime T: type, list: &List(T), span: Span) []T {
+    list.as_slice().slice(span.start, span.end) ?? &[]
+}
+
+// A shape whose slices are spans of the table's lists.
+const Stored = enum {
+    Struct(Span, Repr),
+    Enum(Span, ?TypeId, bool),
+    Union(Span),
+    Interface(Span, Span, Span),
+    ErrorSet(Span),
+    Distinct(DistinctShape),
+    Closure(Span, TypeId),
+    Opaque,
+}
+
+// One defined type.
+const Entry = struct {
+    stored: Stored,
+    marks: Marks,
+}
+
+/// Nominal facts held in memory: `define` each type once, then pass `&table` wherever a
+/// `dyn &Nominals` is taken.  The tests of this directory and the definitions parsed from a text
+/// fixture answer through it.
+pub const Table = linear struct {
+    index: Map(TypeId, usize),
+    entries: List(Entry),
+    fields: List(Field),
+    cases: List(Case),
+    names: List(Sym),
+    captures: List(Capture),
+    embeds: List(TypeId),
+    consts: List(AssocConst),
+    methods: List(Method),
+
+    /// An empty table.
+    pub fn init(alloc: Allocator) Table {
+        Table {
+            index: Map(TypeId, usize).init(alloc),
+            entries: List(Entry).init(alloc),
+            fields: List(Field).init(alloc),
+            cases: List(Case).init(alloc),
+            names: List(Sym).init(alloc),
+            captures: List(Capture).init(alloc),
+            embeds: List(TypeId).init(alloc),
+            consts: List(AssocConst).init(alloc),
+            methods: List(Method).init(alloc),
+        }
+    }
+
+    /// The number of types defined.
+    pub fn len(self: &Table) usize { self.entries.len() }
+
+    /// True when `ty` has been defined.
+    pub fn has(self: &Table, ty: TypeId) bool { self.index.contains(&ty) }
+
+    /// Records the shape and marks of `ty`, copying the shape's slices.  Defining a type again
+    /// replaces its facts.
+    pub fn define(self: &mut Table, ty: TypeId, shape: Shape, marks: Marks) Stop!void {
+        let stored: Stored = match shape {
+            .Struct(s) => .Struct(keep(Field, &mut self.fields, s.fields)?, s.repr),
+            .Enum(e) => .Enum(keep(Case, &mut self.cases, e.cases)?, e.tag, e.repr_c),
+            .Union(members) => .Union(keep(Field, &mut self.fields, members)?),
+            .Interface(i) => .Interface(
+                keep(TypeId, &mut self.embeds, i.embeds)?,
+                keep(AssocConst, &mut self.consts, i.consts)?,
+                keep(Method, &mut self.methods, i.methods)?,
+            ),
+            .ErrorSet(names) => .ErrorSet(keep(Sym, &mut self.names, names)?),
+            .Distinct(d) => .Distinct(d),
+            .Closure(c) => .Closure(keep(Capture, &mut self.captures, c.captures)?, c.call),
+            .Opaque => .Opaque,
+        }
+        let at = self.entries.len()
+        self.entries.push(Entry { stored, marks })?
+        _ = self.index.insert(ty, at)?
+        Ok()
+    }
+
+    /// The shape `define` recorded for `ty`; a `Bug` for a type never defined.
+    pub fn shape(self: &Table, ctx: &Ctx, ty: TypeId) Stop!Shape {
+        let entry = self.entry(ty)
+            ?? return Err(ctx.bug("facts.Table: a type that was not defined"))
+        Ok(
+            match entry.stored {
+                .Struct(fields, repr) => .Struct(StructShape {
+                    fields: kept(Field, &self.fields, fields),
+                    repr,
+                }),
+                .Enum(cases, tag, repr_c) => .Enum(EnumShape {
+                    cases: kept(Case, &self.cases, cases),
+                    tag,
+                    repr_c,
+                }),
+                .Union(members) => .Union(kept(Field, &self.fields, members)),
+                .Interface(embeds, consts, methods) => .Interface(InterfaceShape {
+                    embeds: kept(TypeId, &self.embeds, embeds),
+                    consts: kept(AssocConst, &self.consts, consts),
+                    methods: kept(Method, &self.methods, methods),
+                }),
+                .ErrorSet(names) => .ErrorSet(kept(Sym, &self.names, names)),
+                .Distinct(d) => .Distinct(d),
+                .Closure(captures, call) => .Closure(ClosureShape {
+                    captures: kept(Capture, &self.captures, captures),
+                    call,
+                }),
+                .Opaque => .Opaque,
+            },
+        )
+    }
+
+    /// The marks `define` recorded for `ty`; a `Bug` for a type never defined.
+    pub fn marks(self: &Table, ctx: &Ctx, ty: TypeId) Stop!Marks {
+        let entry = self.entry(ty)
+            ?? return Err(ctx.bug("facts.Table: a type that was not defined"))
+        Ok(entry.marks)
+    }
+
+    fn entry(self: &Table, ty: TypeId) ?&Entry { self.entries.get(*self.index.get(&ty)?) }
+}
+
+test "the records have the sizes their doc comments state" {
+    testing.expect_eq(8usize, Field.size)?
+    testing.expect_eq(12usize, Case.size)?
+    testing.expect_eq(12usize, Capture.size)?
+    testing.expect_eq(12usize, AssocConst.size)?
+    testing.expect_eq(12usize, Method.size)?
+    testing.expect_eq(5usize, Marks.size)?
+}
+
+// Asks through the view, as layout and classification do.
+fn shape_through(facts: dyn &Nominals, ctx: &Ctx, ty: TypeId) Stop!Shape { facts.shape(ctx, ty) }
+
+// The ids of the tests below are never looked up in a pool: the table keys on the id alone.
+const POINT: TypeId = 100
+const TOKEN: TypeId = 101
+const OP: TypeId = 102
+const BITS: TypeId = 103
+const READER: TypeId = 104
+const FAILURE: TypeId = 105
+const NODE_ID: TypeId = 106
+const ADDER: TypeId = 107
+const HANDLE: TypeId = 108
+const SOME_FN: TypeId = 109
+const U8_TYPE: TypeId = 12
+const U32_TYPE: TypeId = 14
+const A: Sym = 200
+const B: Sym = 201
+const ONE: ValueId = 7
+
+fn define_samples(table: &mut Table) Stop!void {
+    let fields = [Field { name: A, ty: U32_TYPE }, Field { name: B, ty: U8_TYPE }]
+    table.define(POINT, .Struct(StructShape { fields: &fields, repr: .C }), Marks.PLAIN)?
+    var owned = Marks.PLAIN
+    owned.is_linear = true
+    owned.sync = .Yes
+    table.define(TOKEN, .Struct(StructShape { fields: &[], repr: .Auto }), owned)?
+    let cases = [
+        Case { name: A, payload: None, number: Some(ONE) },
+        Case { name: B, payload: Some(U32_TYPE), number: None },
+    ]
+    table.define(
+        OP,
+        .Enum(EnumShape { cases: &cases, tag: Some(U8_TYPE), repr_c: false }),
+        Marks.PLAIN,
+    )?
+    table.define(BITS, .Union(&fields), Marks.PLAIN)?
+    table.define(READER, .Interface(InterfaceShape {
+            embeds: &[READER],
+            consts: &[AssocConst { name: A, ty: U8_TYPE, default: Some(ONE) }],
+            methods: &[Method { name: B, sig: SOME_FN, has_default: true }],
+        }), Marks.PLAIN)?
+    table.define(FAILURE, .ErrorSet(&[B, A]), Marks.PLAIN)?
+    table.define(NODE_ID, .Distinct(DistinctShape {
+            base: U32_TYPE,
+            ops: .Comparison,
+            niche: Some(ONE),
+            scale: None
+        }), Marks.PLAIN)?
+    table.define(ADDER, .Closure(ClosureShape {
+            captures: &[Capture { name: A, ty: U32_TYPE, mode: .Var }],
+            call: SOME_FN,
+        }), Marks.PLAIN)?
+    table.define(HANDLE, .Opaque, Marks.PLAIN)
+}
+
+// Every sample read back through the view, compared with what was defined.
+fn check_samples(table: &Table, ctx: &Ctx) Stop!bool {
+    let .Struct(point) = shape_through(table, ctx, POINT)? else { return Ok(false) }
+    let .Struct(token) = shape_through(table, ctx, TOKEN)? else { return Ok(false) }
+    let .Enum(op) = shape_through(table, ctx, OP)? else { return Ok(false) }
+    let .Union(bits) = shape_through(table, ctx, BITS)? else { return Ok(false) }
+    let .Interface(reader) = shape_through(table, ctx, READER)? else { return Ok(false) }
+    let .ErrorSet(failure) = shape_through(table, ctx, FAILURE)? else { return Ok(false) }
+    let .Distinct(node_id) = shape_through(table, ctx, NODE_ID)? else { return Ok(false) }
+    let .Closure(adder) = shape_through(table, ctx, ADDER)? else { return Ok(false) }
+    let fields = [Field { name: A, ty: U32_TYPE }, Field { name: B, ty: U8_TYPE }]
+    let cases = [
+        Case { name: A, payload: None, number: Some(ONE) },
+        Case { name: B, payload: Some(U32_TYPE), number: None },
+    ]
+    let token_marks = table.marks(ctx, TOKEN)?
+    Ok(
+        point.fields == &fields and
+            point.repr == .C and
+            token.fields.len == 0 and
+            token_marks.is_linear and
+            token_marks.sync == .Yes and
+            table.marks(ctx, POINT)? == Marks.PLAIN and
+            op.cases == &cases and
+            op.tag == Some(U8_TYPE) and
+            not op.repr_c and
+            bits == &fields and
+            reader.embeds == &[READER] and
+            reader.consts.len == 1 and
+            reader.methods == &[Method { name: B, sig: SOME_FN, has_default: true }] and
+            failure == &[B, A] and
+            node_id.base == U32_TYPE and
+            node_id.niche == Some(ONE) and
+            adder.captures == &[Capture { name: A, ty: U32_TYPE, mode: .Var }] and
+            adder.call == SOME_FN and
+            shape_through(table, ctx, HANDLE)? is .Opaque,
+    )
+}
+
+test "a table answers, through the view, what was defined for every kind" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    define_samples(&mut table)?
+    testing.expect_eq(9usize, table.len())?
+    expect table.has(POINT) and not table.has(U8_TYPE)
+    let ctx = kit.ctx()
+    let same = check_samples(&table, &ctx)
+    expect ctx.finish() is None
+    expect same?
+}
+
+test "the kind of a shape is the kind of the nominal type it describes" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    define_samples(&mut table)?
+    let ctx = kit.ctx()
+    let kinds = [
+        (POINT, NominalKind.Struct),
+        (OP, NominalKind.Enum),
+        (BITS, NominalKind.Union),
+        (READER, NominalKind.Interface),
+        (FAILURE, NominalKind.ErrorSet),
+        (NODE_ID, NominalKind.Distinct),
+        (ADDER, NominalKind.Closure),
+        (HANDLE, NominalKind.Opaque),
+    ]
+    var agree = true
+    for (ty, kind) in kinds {
+        if table.shape(&ctx, ty) is Ok(shape) and shape.kind() == kind { continue }
+        agree = false
+    }
+    expect ctx.finish() is None
+    expect agree
+}
+
+test "a type that was never defined is a bug with its reason, and a later definition wins" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let ctx = kit.ctx()
+    let missing = table.shape(&ctx, POINT)
+    let reason = ctx.finish()
+    expect missing is Err(.Bug)
+    let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
+    expect why.what == "facts.Table: a type that was not defined"
+    table.define(POINT, .Opaque, Marks.PLAIN)?
+    table.define(POINT, .Union(&[]), Marks.PLAIN)?
+    let again = kit.ctx()
+    let shape = table.shape(&again, POINT)
+    _ = again.finish()
+    expect shape? is .Union(_)
+}
