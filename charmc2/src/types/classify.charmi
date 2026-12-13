@@ -1,0 +1,604 @@
+// types.classify: the questions about a type that its structure answers.
+//
+// Exports, each imported by name (`import types.classify.Types`): `Types`, the pool and the
+// nominal facts together, with the questions as its methods: `is_linear`, `holds_borrow`,
+// `is_view`, `is_copyable`, `is_zero_sized`, `is_send`, `is_sync`.
+//
+// Every answer is a function of the type's key and, for the nominal types inside it, of their
+// shapes and marks (`types.facts`).  Each question asks whether some part of the type, held by
+// value, has one property; a nominal type is entered once per question, so a type that refers
+// to itself (`struct { next: ?&Node }`) gets the answer its other parts give.  Nothing here is kept: a caller that asks often keeps the answers (they are query
+// results in `sema/`).
+//
+// The answers are the ones a program observes through `T.linear`, `T.view`, `T.copyable`,
+// `T.size == 0`, `T.send` and `T.sync` (3.2).
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import types.facts.Capture
+import types.facts.Case
+import types.facts.ClosureShape
+import types.facts.Declared
+import types.facts.DistinctShape
+import types.facts.EnumShape
+import types.facts.Field
+import types.facts.Marks
+import types.facts.Nominals
+import types.facts.StructShape
+import types.facts.Table
+import types.key.BOOL
+import types.key.DynKey
+import types.key.DynMode
+import types.key.F32
+import types.key.FnKey
+import types.key.NEVER
+import types.key.SELF
+import types.key.TYPE
+import types.key.TypeId
+import types.key.U32
+import types.key.U8
+import types.key.VOID
+import types.key.VectorKey
+import types.kit.Kit
+import types.pool.Pool
+
+// The property a walk looks for among the parts of a type.
+const Flaw = enum(u8) {
+    // A part that must be consumed.
+    Linear,
+    // A reference, a slice or an interface view.
+    Borrow,
+    // An exclusive borrow: `&mut T`, `[]mut T`, `dyn I`.
+    Exclusive,
+    // A part that may not move to another thread.
+    NotSend,
+    // A part that may not be shared between threads.
+    NotSync,
+    // A part that takes room.
+    Sized,
+}
+
+// A nominal type under examination for one property.
+const Visit = struct {
+    pub ty: TypeId,
+    pub flaw: Flaw,
+}
+
+/// The pool and the nominal facts of a session: what a structural question about a type needs.
+pub const Types = struct {
+    pub pool: &Pool,
+    pub facts: dyn &Nominals,
+
+    /// The questions over `pool`, answered for nominal types by `facts`.
+    pub fn init(pool: &Pool, facts: dyn &Nominals) Types { Types { pool, facts } }
+
+    /// Whether a value of `ty` must be consumed exactly once.  A type is linear when it is
+    /// declared `linear` or holds a linear part by value: a field, a payload, an element (an
+    /// array's kind follows its element; `[0]T` holds none and is free), a capture of a closure
+    /// (3, "Linear structs", "Enums", "Arrays"; 3.3; 4.5).  `linear dyn I` is linear, the other views are
+    /// not (3.5); references, slices, raw pointers and function values are free whatever they
+    /// point to (3).
+    pub fn is_linear(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool { self.has(ctx, ty, .Linear) }
+
+    /// Whether a value of `ty` holds, by value, a reference, a slice or an interface view: in a
+    /// field, payload, element or capture, at any depth (4.4).  True for the reference, slice or
+    /// view itself.  Raw pointers and function values hold no loan (3, 7.1).
+    pub fn holds_borrow(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        self.has(ctx, ty, .Borrow)
+    }
+
+    /// `T.view` (3.2, 4.4): a struct or an enum that holds a borrow, and every `dyn` view.  A
+    /// reference, a slice, a tuple, an array, an option, a result and a closure are not view
+    /// types themselves, whatever they hold; a struct that holds one of them is.
+    pub fn is_view(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        match self.pool.type_key(ty) {
+            .Dyn(_) => Ok(true),
+            .Nominal(nominal) => match nominal.kind {
+                .Struct | .Enum => self.has(ctx, ty, .Borrow),
+                .Union | .Interface | .ErrorSet | .Distinct | .Closure | .Opaque => Ok(false),
+            },
+            .Bool |
+                .Void |
+                .Never |
+                .Type |
+                .ComptimeInt |
+                .ComptimeFloat |
+                .Int(_) |
+                .Float(_) |
+                .Code(_) |
+                .SelfType => Ok(false),
+            .Ref(_) | .Ptr(_) | .Slice(_) | .Array(_) | .Tuple(_) | .Option(_) => Ok(false),
+            .ErrorUnion(_) | .Fn(_) | .Vector(_) | .Range(_) => Ok(false),
+        }
+    }
+
+    /// `T.copyable` (3.2): a by-value use copies the value.  True for a free type (4.5) that
+    /// holds no exclusive borrow by value: `&mut T`, `[]mut T` and `dyn I` move (3,
+    /// "References"; 3.5), and so does whatever holds one.
+    pub fn is_copyable(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        Ok(not self.has(ctx, ty, .Linear)? and not self.has(ctx, ty, .Exclusive)?)
+    }
+
+    /// Whether `ty` takes no room on any target (10.4): `void`, `never`, an array of length 0
+    /// or of a zero-sized element, and a struct, tuple, union or closure whose every part is
+    /// zero-sized.  An enum, an option and a result always hold a tag or a payload.  The
+    /// compile-time-only types and an opaque type have no size and are not zero-sized.
+    pub fn is_zero_sized(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        Ok(not self.has(ctx, ty, .Sized)?)
+    }
+
+    /// `T.send` (7.4): whether a value may move to another thread.  A declaration's `@send(cond)`
+    /// decides for its type, and `@not_send` says no (10.2); otherwise a type is `Send` unless
+    /// a part held by value is not.  Raw pointers and `dyn` views are not; `&T` and `[]T` are
+    /// when `T` is `Sync`; `&mut T` and `[]mut T` are when `T` is `Send`.
+    pub fn is_send(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        Ok(not self.has(ctx, ty, .NotSend)?)
+    }
+
+    /// `T.sync` (7.4): whether `&T` may be shared between threads.  A declaration's
+    /// `@sync(cond)` decides for its type, and `@not_sync` and `@not_send` say no (10.2);
+    /// otherwise a type is `Sync` unless a part held by value is not.  Raw pointers and `dyn`
+    /// views are not; a reference or slice is when what it points to is.
+    pub fn is_sync(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        Ok(not self.has(ctx, ty, .NotSync)?)
+    }
+
+    // Whether `ty` has a part with `flaw`: a search over the parts held by value, without
+    // recursion.  `seen` lists the nominal types already entered, each with the property it was
+    // entered for.
+    fn has(self: &Types, ctx: &Ctx, ty: TypeId, flaw: Flaw) Stop!bool {
+        defer var todo = List(Visit).init(ctx.alloc())
+        defer var seen = List(Visit).init(ctx.alloc())
+        todo.push(Visit { ty, flaw })?
+        while todo.pop() is Some(visit) {
+            if self.settles(ctx, visit, &mut todo, &mut seen)? { return Ok(true) }
+        }
+        Ok(false)
+    }
+
+    // Whether the type of `visit` has the flaw itself.  Where its parts decide, they join `todo`
+    // and the answer here is no.
+    fn settles(
+        self: &Types,
+        ctx: &Ctx,
+        visit: Visit,
+        todo: &mut List(Visit),
+        seen: &mut List(Visit),
+    ) Stop!bool {
+        let flaw = visit.flaw
+        match self.pool.type_key(visit.ty) {
+            .Void | .Never => {},
+            .Bool | .Int(_) | .Float(_) | .Fn(_) | .Vector(_) => return Ok(flaw == .Sized),
+            .Type | .ComptimeInt | .ComptimeFloat | .Code(_) => return Ok(flaw == .Sized),
+            .SelfType => return Err(ctx.bug("classify: `Self` outside the shape of an interface")),
+            .Ptr(_) => return Ok(flaw == .NotSend or flaw == .NotSync or flaw == .Sized),
+            .Ref(reference) => return borrowed(reference.to, reference.exclusive, flaw, todo),
+            .Slice(slice) => return borrowed(slice.of, slice.mutable, flaw, todo),
+            .Array(array) => {
+                let holds_none = array.len == 0 and (flaw == .Sized or flaw == .Linear)
+                if not holds_none { todo.push(Visit { ty: array.of, flaw })? }
+            },
+            .Tuple(elems) => for elem in elems { todo.push(Visit { ty: elem, flaw })? },
+            .Option(of) => {
+                if flaw == .Sized { return Ok(true) }
+                todo.push(Visit { ty: of, flaw })?
+            },
+            .ErrorUnion(result) => {
+                if flaw == .Sized { return Ok(true) }
+                todo.push(Visit { ty: result.err, flaw })?
+                todo.push(Visit { ty: result.ok, flaw })?
+            },
+            .Range(range) => todo.push(Visit { ty: range.of, flaw })?,
+            .Dyn(view) => return Ok(
+                match flaw {
+                    .Linear => view.mode == .Linear,
+                    .Exclusive => view.mode == .Exclusive,
+                    .Borrow | .NotSend | .NotSync | .Sized => true,
+                },
+            ),
+            .Nominal(_) => return self.nominal(ctx, visit, todo, seen),
+        }
+        Ok(false)
+    }
+
+    // A nominal type: what its declaration states, else its parts join `todo`, once.
+    fn nominal(
+        self: &Types,
+        ctx: &Ctx,
+        visit: Visit,
+        todo: &mut List(Visit),
+        seen: &mut List(Visit),
+    ) Stop!bool {
+        let flaw = visit.flaw
+        if stated(self.facts.marks(ctx, visit.ty)?, flaw) is Some(answer) { return Ok(answer) }
+        if seen.contains(&visit) { return Ok(false) }
+        ctx.check()?
+        seen.push(visit)?
+        match self.facts.shape(ctx, visit.ty)? {
+            .Struct(shape) => for field in shape.fields {
+                todo.push(Visit { ty: field.ty, flaw })?
+            },
+            .Union(members) => for member in members { todo.push(Visit { ty: member.ty, flaw })? },
+            .Enum(shape) => {
+                if flaw == .Sized { return Ok(true) }
+                for case in shape.cases {
+                    if case.payload is Some(payload) { todo.push(Visit { ty: payload, flaw })? }
+                }
+            },
+            .Closure(shape) => {
+                for capture in shape.captures { todo.push(Visit { ty: capture.ty, flaw })? }
+            },
+            .Distinct(shape) => todo.push(Visit { ty: shape.base, flaw })?,
+            .Interface(_) | .ErrorSet(_) => return Ok(flaw == .Sized),
+            .Opaque => return Ok(flaw == .NotSend or flaw == .NotSync or flaw == .Sized),
+        }
+        Ok(false)
+    }
+}
+
+// A reference or slice to `to`: the borrow itself, and what crossing a thread with it asks of
+// `to`, which joins `todo`.
+fn borrowed(to: TypeId, exclusive: bool, flaw: Flaw, todo: &mut List(Visit)) Stop!bool {
+    match flaw {
+        .Linear => {},
+        .Borrow | .Sized => return Ok(true),
+        .Exclusive => return Ok(exclusive),
+        .NotSend => todo.push(Visit { ty: to, flaw: if exclusive { .NotSend } else { .NotSync } })?,
+        .NotSync => todo.push(Visit { ty: to, flaw: .NotSync })?,
+    }
+    Ok(false)
+}
+
+// What a declaration's marks say about `flaw`; `None` when its parts decide.
+fn stated(marks: Marks, flaw: Flaw) ?bool {
+    match flaw {
+        .Linear => if marks.is_linear { Some(true) } else { None },
+        .NotSend => denied(marks.send),
+        .NotSync => denied(marks.sync),
+        .Borrow | .Exclusive | .Sized => None,
+    }
+}
+
+// Whether a declared property is denied; `None` when it is not declared.
+fn denied(declared: Declared) ?bool {
+    match declared {
+        .Computed => None,
+        .Yes => Some(false),
+        .No => Some(true),
+    }
+}
+
+// A type and the answers the installed compiler gives for it: six places, in the order linear,
+// view, copyable, send, sync, zero-sized, each its letter of `lvcsyz` or `-`.
+const Row = struct {
+    name: []u8,
+    ty: TypeId,
+    want: []u8,
+}
+
+// Builds the types of the table below and their rows.
+const Sample = struct {
+    kit: &Kit,
+    ctx: &Ctx,
+    table: &mut Table,
+    rows: &mut List(Row),
+    // The name every field, case and capture has: no question depends on names.
+    part: Sym,
+
+    fn row(self: &mut Sample, name: []u8, ty: TypeId, want: []u8) Stop!void {
+        self.rows.push(Row { name, ty, want })?
+        Ok()
+    }
+
+    // Gives the struct `ty` its fields.
+    fn fields(self: &mut Sample, ty: TypeId, types: []TypeId, marks: Marks) Stop!void {
+        defer var fields = List(Field).init(self.ctx.alloc())
+        for field in types { fields.push(Field { name: self.part, ty: field })? }
+        self.table.define(
+            ty,
+            .Struct(StructShape { fields: fields.as_slice(), repr: .Auto }),
+            marks,
+        )
+    }
+
+    // A struct with fields of `types`, declared at `app.t::NAME`.
+    fn structure(self: &mut Sample, path: []u8, types: []TypeId, marks: Marks) Stop!TypeId {
+        let ty = self.kit.nominal(self.ctx, .Struct, path)?
+        self.fields(ty, types, marks)?
+        Ok(ty)
+    }
+
+    // A struct that states nothing, and its row.
+    fn plain(self: &mut Sample, path: []u8, types: []TypeId, want: []u8) Stop!TypeId {
+        let ty = self.structure(path, types, Marks.PLAIN)?
+        self.row(path, ty, want)?
+        Ok(ty)
+    }
+
+    // An enum with one case per entry of `payloads`.
+    fn enumeration(self: &mut Sample, path: []u8, payloads: []?TypeId) Stop!TypeId {
+        let ty = self.kit.nominal(self.ctx, .Enum, path)?
+        defer var cases = List(Case).init(self.ctx.alloc())
+        for payload in payloads { cases.push(Case { name: self.part, payload, number: None })? }
+        let shape = EnumShape { cases: cases.as_slice(), tag: None, repr_c: false }
+        self.table.define(ty, .Enum(shape), Marks.PLAIN)?
+        Ok(ty)
+    }
+
+    // The type of a closure that stores `stored`, and its row.
+    fn closure(self: &mut Sample, path: []u8, stored: []TypeId, want: []u8) Stop!TypeId {
+        let ty = self.kit.nominal(self.ctx, .Closure, path)?
+        defer var captures = List(Capture).init(self.ctx.alloc())
+        for capture in stored {
+            captures.push(Capture { name: self.part, ty: capture, mode: .Move })?
+        }
+        let call = self.function()?
+        let shape = ClosureShape { captures: captures.as_slice(), call }
+        self.table.define(ty, .Closure(shape), Marks.PLAIN)?
+        self.row(path, ty, want)?
+        Ok(ty)
+    }
+
+    // `fn() void`.
+    fn function(self: &Sample) Stop!TypeId {
+        let key = FnKey { params: &[], result: VOID, conv: .Charmi }
+        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Fn(key))
+    }
+
+    fn tuple(self: &Sample, elems: []TypeId) Stop!TypeId {
+        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Tuple(elems))
+    }
+
+    // A view of the interface `app.t::NAME`.
+    fn view(self: &mut Sample, path: []u8, mode: DynMode) Stop!TypeId {
+        let iface = self.kit.nominal(self.ctx, .Interface, path)?
+        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Dyn(DynKey { iface, mode }))
+    }
+}
+
+fn marks(is_linear: bool, send: Declared, sync: Declared) Marks {
+    Marks { is_linear, send, sync, interior_mut: false, own_eql: false }
+}
+
+// Primitive and structural types over primitives.
+fn structural_rows(s: &mut Sample) Stop!void {
+    let pool = &s.kit.pool
+    s.row("u32", U32, "--csy-")?
+    s.row("bool", BOOL, "--csy-")?
+    s.row("void", VOID, "--csyz")?
+    s.row("never", NEVER, "--csyz")?
+    s.row("&u32", pool.ref_to(U32, false)?, "--csy-")?
+    s.row("&mut u32", pool.ref_to(U32, true)?, "---sy-")?
+    s.row("*u32", pool.ptr_to(U32, false)?, "--c---")?
+    s.row("*mut u32", pool.ptr_to(U32, true)?, "--c---")?
+    s.row("[]u8", pool.slice_of(U8, false)?, "--csy-")?
+    s.row("[]mut u8", pool.slice_of(U8, true)?, "---sy-")?
+    s.row("[4]u8", pool.array_of(U8, 4)?, "--csy-")?
+    s.row("[0]u32", pool.array_of(U32, 0)?, "--csyz")?
+    s.row("[3]void", pool.array_of(VOID, 3)?, "--csyz")?
+    s.row("[2]&u32", pool.array_of(pool.ref_to(U32, false)?, 2)?, "--csy-")?
+    s.row("[0]&mut u32", pool.array_of(pool.ref_to(U32, true)?, 0)?, "---syz")?
+    s.row("[0]*u8", pool.array_of(pool.ptr_to(U8, false)?, 0)?, "--c--z")?
+    s.row("(u8, &mut u32)", s.tuple(&[U8, pool.ref_to(U32, true)?])?, "---sy-")?
+    s.row("?&mut u32", pool.option_of(pool.ref_to(U32, true)?)?, "---sy-")?
+    s.row("?void", pool.option_of(VOID)?, "--csy-")?
+    s.row("?*u8", pool.option_of(pool.ptr_to(U8, false)?)?, "--c---")?
+    s.row("fn() void", s.function()?, "--csy-")?
+    let lanes = pool.intern_type(s.ctx, &s.kit.decls, .Vector(VectorKey { lanes: 4, of: F32 }))?
+    s.row("Vector(4, f32)", lanes, "--csy-")?
+    s.row("dyn &I", s.view("app.t::I", .Shared)?, "-vc---")?
+    s.row("dyn I", s.view("app.t::I", .Exclusive)?, "-v----")?
+    s.row("linear dyn J", s.view("app.t::J", .Linear)?, "lv----")?
+    s.row("?dyn &I", pool.option_of(s.view("app.t::I", .Shared)?)?, "--c---")
+}
+
+// Structs, enums, a union and a distinct type, free and linear, with and without borrows.
+fn nominal_rows(s: &mut Sample) Stop!void {
+    let pool = &s.kit.pool
+    let shared = pool.ref_to(U32, false)?
+    let empty = s.plain("app.t::Empty", &[], "--csyz")?
+    let owned = s.structure("app.t::Lin", &[U32], marks(true, .Computed, .Computed))?
+    s.row("Lin", owned, "l--sy-")?
+    _ = s.plain("app.t::HasLin", &[owned], "l--sy-")?
+    s.row("[2]Lin", pool.array_of(owned, 2)?, "l--sy-")?
+    s.row("[0]Lin", pool.array_of(owned, 0)?, "--csyz")?
+    s.row("(u8, Lin)", s.tuple(&[U8, owned])?, "l--sy-")?
+    s.row("?Lin", pool.option_of(owned)?, "l--sy-")?
+    let view = s.plain("app.t::View", &[shared], "-vcsy-")?
+    _ = s.plain("app.t::SliceView", &[pool.slice_of(U8, false)?], "-vcsy-")?
+    _ = s.plain("app.t::MutView", &[pool.ref_to(U32, true)?], "-v-sy-")?
+    _ = s.plain("app.t::HoldsView", &[view], "-vcsy-")?
+    _ = s.plain("app.t::OptRef", &[pool.option_of(shared)?], "-vcsy-")?
+    _ = s.plain("app.t::TupRef", &[s.tuple(&[shared, U8])?], "-vcsy-")?
+    _ = s.plain("app.t::ZeroRefs", &[pool.array_of(shared, 0)?], "-vcsyz")?
+    _ = s.plain("app.t::DynS", &[s.view("app.t::I", .Shared)?], "-vc---")?
+    _ = s.plain("app.t::FnS", &[s.function()?], "--csy-")?
+    _ = s.plain("app.t::Zs", &[VOID, pool.array_of(U8, 0)?, empty], "--csyz")?
+    s.row("?View", pool.option_of(view)?, "--csy-")?
+    s.row("(View, u8)", s.tuple(&[view, U8])?, "--csy-")?
+    s.row("?Empty", pool.option_of(empty)?, "--csy-")?
+    let failure = s.kit.nominal(s.ctx, .ErrorSet, "app.t::Failure")?
+    s.table.define(failure, .ErrorSet(&[s.part]), Marks.PLAIN)?
+    s.row("Failure", failure, "--csy-")?
+    s.row("Failure!Lin", pool.error_union(failure, owned)?, "l--sy-")?
+    s.row("Failure!void", pool.error_union(failure, VOID)?, "--csy-")?
+    _ = s.plain("app.t::ErrRef", &[pool.error_union(failure, shared)?], "-vcsy-")?
+    s.row("One", s.enumeration("app.t::One", &[None])?, "--csy-")?
+    s.row("EZ", s.enumeration("app.t::EZ", &[Some(empty)])?, "--csy-")?
+    s.row("ELin", s.enumeration("app.t::ELin", &[None, Some(owned)])?, "l--sy-")?
+    s.row("ERef", s.enumeration("app.t::ERef", &[None, Some(shared)])?, "-vcsy-")?
+    let number = s.kit.nominal(s.ctx, .Distinct, "app.t::Id")?
+    let id = DistinctShape { base: U32, ops: .Comparison, niche: None, scale: None }
+    s.table.define(number, .Distinct(id), Marks.PLAIN)?
+    s.row("Id", number, "--csy-")?
+    s.row("?Id", pool.option_of(number)?, "--csy-")
+}
+
+// What threads may do with a type: raw pointers, the declared properties, and borrows of both.
+fn thread_rows(s: &mut Sample) Stop!void {
+    let pool = &s.kit.pool
+    let raw = pool.ptr_to(U8, false)?
+    _ = s.plain("app.t::PtrS", &[raw], "--c---")?
+    _ = s.plain("app.t::PtrMutS", &[pool.ptr_to(U8, true)?], "--c---")?
+    let bits = s.kit.nominal(s.ctx, .Union, "app.t::Bits")?
+    s.table.define(
+        bits,
+        .Union(&[Field { name: s.part, ty: U32 }, Field { name: s.part, ty: raw }]),
+        Marks.PLAIN,
+    )?
+    s.row("Bits", bits, "--c---")?
+    let nowhere = s.kit.nominal(s.ctx, .Union, "app.t::Nowhere")?
+    s.table.define(nowhere, .Union(&[Field { name: s.part, ty: VOID }]), Marks.PLAIN)?
+    s.row("Nowhere", nowhere, "--csyz")?
+    let not_send = s.structure("app.t::NotSend", &[U32], marks(false, .No, .No))?
+    let not_sync = s.structure("app.t::NotSync", &[U32], marks(false, .Computed, .No))?
+    s.row("NotSend", not_send, "--c---")?
+    s.row("NotSync", not_sync, "--cs--")?
+    _ = s.plain("app.t::HoldsNotSync", &[not_sync], "--cs--")?
+    s.row("&NotSync", pool.ref_to(not_sync, false)?, "--c---")?
+    s.row("&mut NotSync", pool.ref_to(not_sync, true)?, "---s--")?
+    s.row("[]NotSync", pool.slice_of(not_sync, false)?, "--c---")?
+    s.row("[]mut NotSync", pool.slice_of(not_sync, true)?, "---s--")?
+    s.row("&mut NotSend", pool.ref_to(not_send, true)?, "------")?
+    s.row("(NotSend, u8)", s.tuple(&[not_send, U8])?, "--c---")?
+    s.row("[2]NotSync", pool.array_of(not_sync, 2)?, "--cs--")?
+    let atomic = s.structure("std.sync::Atomic", &[U32], marks(true, .Yes, .Yes))?
+    s.row("Atomic(u32)", atomic, "l--sy-")?
+    _ = s.plain("app.t::HoldsAtomic", &[atomic], "l--sy-")?
+    s.row(
+        "Mutex(*u8)",
+        s.structure("std.sync::Mutex", &[U32, raw], marks(true, .No, .No))?,
+        "l-----",
+    )?
+    let env = s.structure("std.env::Env", &[raw], marks(true, .Computed, .Yes))?
+    s.row("Env", env, "l---y-")?
+    s.row("&Env", pool.ref_to(env, false)?, "--csy-")?
+    _ = s.plain("app.t::HoldsEnv", &[env], "l---y-")?
+    s.row(
+        "Cipher",
+        s.structure("std.crypto::Cipher", &[raw], marks(true, .Yes, .Computed))?,
+        "l--s--",
+    )?
+    let unknown = s.kit.nominal(s.ctx, .Opaque, "app.t::T")?
+    s.table.define(unknown, .Opaque, marks(true, .Computed, .Computed))?
+    s.row("an opaque linear T", unknown, "l-----")
+}
+
+// Closures, and types that refer to themselves.
+fn closure_and_cycle_rows(s: &mut Sample) Stop!void {
+    let pool = &s.kit.pool
+    _ = s.closure("app.t::main.closure#0", &[], "--csyz")?
+    _ = s.closure("app.t::main.closure#1", &[U32], "--csy-")?
+    let by_ref = s.closure("app.t::main.closure#2", &[pool.ref_to(U32, false)?], "--csy-")?
+    let by_mut = s.closure("app.t::main.closure#3", &[pool.ref_to(U32, true)?], "---sy-")?
+    _ = s.plain("app.t::HoldsByRef", &[by_ref], "-vcsy-")?
+    _ = s.plain("app.t::HoldsByMut", &[by_mut], "-v-sy-")?
+    let node = s.kit.nominal(s.ctx, .Struct, "app.t::Node")?
+    s.fields(node, &[U32, pool.option_of(pool.ref_to(node, false)?)?], Marks.PLAIN)?
+    s.row("Node", node, "-vcsy-")?
+    s.row("?Node", pool.option_of(node)?, "--csy-")?
+    let mut_node = s.kit.nominal(s.ctx, .Struct, "app.t::MutNode")?
+    let next = pool.option_of(pool.ref_to(mut_node, true)?)?
+    s.fields(mut_node, &[U32, next, pool.slice_of(mut_node, false)?], Marks.PLAIN)?
+    s.row("MutNode", mut_node, "-v-sy-")?
+    let raw_node = s.kit.nominal(s.ctx, .Struct, "app.t::PNode")?
+    s.fields(raw_node, &[U32, pool.option_of(pool.ptr_to(raw_node, false)?)?], Marks.PLAIN)?
+    s.row("PNode", raw_node, "--c---")?
+    // `&A` is `Send` only if `A` is `Sync`, and `A` is not: the walk that meets `A` again asks
+    // another question than the one it entered `A` for.
+    let not_sync = s.structure("app.t::Unshared", &[U32], marks(false, .Computed, .No))?
+    let cyclic = s.kit.nominal(s.ctx, .Struct, "app.t::A")?
+    s.fields(cyclic, &[not_sync, pool.option_of(pool.ref_to(cyclic, false)?)?], Marks.PLAIN)?
+    s.row("A", cyclic, "-vc---")?
+    let inside = s.kit.nominal(s.ctx, .Struct, "app.t::Inside")?
+    s.fields(inside, &[inside, VOID], Marks.PLAIN)?
+    s.row("a struct that holds itself", inside, "--csyz")
+}
+
+fn build_rows(kit: &Kit, ctx: &Ctx, table: &mut Table, rows: &mut List(Row)) Stop!void {
+    var sample = Sample { kit, ctx, table, rows, part: kit.sym("part")? }
+    structural_rows(&mut sample)?
+    nominal_rows(&mut sample)?
+    thread_rows(&mut sample)?
+    closure_and_cycle_rows(&mut sample)
+}
+
+fn letter(on: bool, name: u8) u8 { if on { name } else { b'-' } }
+
+// The six answers for `ty`, as a row writes them.
+fn answers(types: &Types, ctx: &Ctx, ty: TypeId) Stop![6]u8 {
+    Ok([
+        letter(types.is_linear(ctx, ty)?, b'l'),
+        letter(types.is_view(ctx, ty)?, b'v'),
+        letter(types.is_copyable(ctx, ty)?, b'c'),
+        letter(types.is_send(ctx, ty)?, b's'),
+        letter(types.is_sync(ctx, ty)?, b'y'),
+        letter(types.is_zero_sized(ctx, ty)?, b'z'),
+    ])
+}
+
+// The name of the first row whose answers differ from the installed compiler's; "" when none.
+fn first_wrong_row(kit: &Kit, ctx: &Ctx, table: &mut Table) Stop![]u8 {
+    defer var rows = List(Row).init(ctx.alloc())
+    build_rows(kit, ctx, table, &mut rows)?
+    let types = Types.init(&kit.pool, table)
+    for row in rows {
+        if &answers(&types, ctx, row.ty)? != row.want { return Ok(row.name) }
+    }
+    Ok("")
+}
+
+test "every question has the installed compiler's answer for each shape of type" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let ctx = kit.ctx()
+    let wrong = first_wrong_row(&kit, &ctx, &mut table)
+    expect ctx.finish() is None
+    expect wrong? == ""
+}
+
+// Whether a struct of `fields` holds a borrow, by `holds_borrow` and by `is_view`.
+fn borrow_of(kit: &Kit, ctx: &Ctx, table: &mut Table, field: TypeId) Stop!(bool, bool, bool) {
+    let holder = kit.nominal(ctx, .Struct, "app.t::Holder")?
+    table.define(
+        holder,
+        .Struct(StructShape { fields: &[Field { name: kit.sym("f")?, ty: field }], repr: .Auto }),
+        Marks.PLAIN,
+    )?
+    let types = Types.init(&kit.pool, table)
+    Ok((types.holds_borrow(ctx, field)?, types.is_view(ctx, field)?, types.is_view(ctx, holder)?))
+}
+
+test "a slice holds a borrow without being a view type; the struct that holds it is one" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let bytes = kit.pool.slice_of(U8, false)?
+    let raw = kit.pool.ptr_to(U8, false)?
+    let ctx = kit.ctx()
+    let of_slice = borrow_of(&kit, &ctx, &mut table, bytes)
+    let of_pointer = borrow_of(&kit, &ctx, &mut table, raw)
+    expect ctx.finish() is None
+    expect of_slice? == (true, false, true)
+    expect of_pointer? == (false, false, false)
+}
+
+test "`Self` has no answer outside an interface, and the compile-time types are not zero-sized" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let types = Types.init(&kit.pool, &table)
+    let ctx = kit.ctx()
+    let of_self = types.is_linear(&ctx, SELF)
+    let of_type = types.is_zero_sized(&ctx, TYPE)
+    let reason = ctx.finish()
+    expect of_self is Err(.Bug)
+    expect not of_type?
+    let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
+    expect why.what == "classify: `Self` outside the shape of an interface"
+}

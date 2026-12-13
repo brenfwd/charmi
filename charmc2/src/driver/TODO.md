@@ -3,15 +3,15 @@
 Layer 8.  Depends on: every layer below.  Milestones 1 (a session that checks, builds and runs one package), 6
 (everything else).  Behaviour visible to users comes from `docs/` (the tooling chapter), section 7.6 and 8.7 of
 the specification, and `charmc2/inventory/std-contract.md` sections 4-6 (commands, flags, the project model,
-output formats).  Subdirectories: `jobs/`, `session/`, `cache/`, `build/`, `pkg/`, `test/`.
+output formats).  Subdirectories: `session/`, `cache/`, `build/`, `pkg/`, `test/`.
 
 The driver is the only directory (with `source/`) that performs effects: reads and writes files, starts
-processes and threads, uses the network and the clock.  Everything below it is a function of its inputs, which
+processes, uses the network, and owns the clock.  Only `jobs/` starts threads; it reads the clock the driver lends
+it for `Stats` only, and no scheduling decision depends on time.  Everything below it is a function of its inputs, which
 is what lets the driver schedule, cache and cancel freely.
 
 ## Responsibilities by subdirectory
 
-- `jobs/`: the worker pool and the job graph.
 - `session/`: one compile from settings to results: which stages run, in what order of dependencies, with which
   capabilities; the long-lived form used by the daemon and the language server.
 - `cache/`: what is remembered between compiles, locally and through the remote cache.

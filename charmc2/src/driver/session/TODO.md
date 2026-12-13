@@ -1,6 +1,6 @@
 # driver/session/: one compile, wired
 
-Layer 8.  Depends on: every layer below, `driver/jobs`, `driver/cache`.  Milestone 1.
+Layer 8.  Depends on: every layer below, `jobs`, `driver/cache`.  Milestone 1.
 
 ## Surface
 

@@ -32,3 +32,11 @@ section 6.
   inferred sets for straight-line, branching, mutually recursive and generic functions, compared with the sets
   the installed compiler reports through `@type_of(f).Error`.
 - The reject and run cases of the error family.
+
+## Decided with the query engine
+
+The fixed point over mutually recursive functions is computed in `error_set`'s `recover`, not by the engine:
+a separate query that cannot be cyclic, `error_sources(function)`, gives one function's direct error sources
+and the callees whose sets flow into it; `recover` walks the strongly connected component over that query
+itself (the cycle the engine names is one simple cycle, not the whole component) and returns the least set.
+Every member computes the same component, so the results agree whatever the entry point.
