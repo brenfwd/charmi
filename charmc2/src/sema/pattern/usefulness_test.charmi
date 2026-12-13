@@ -129,3 +129,91 @@ test "integer witnesses follow the installed compiler" (alloc: Allocator) {
     testing.expect_eq([]u8, "-2", witness(a, &[ints(2, 2)], I8)?)?
     testing.expect_eq([]u8, "-2..=-1", witness(a, &[ints(2, 3)], I8)?)?
 }
+
+// ---- the property: the algorithm agrees with listing every value
+//
+// Arms over the tuple `(bool, u2)` (`U16`), eight values.  Each arm is a wildcard or a value for the
+// bool, and a wildcard or an interval for the integer; a value `(b, n)` is the bit `b * 4 + n`.
+// An arm is unreachable exactly when it covers no value the arms before it do not; the arms are
+// exhaustive exactly when together they cover all eight (Maranget, "Warnings for pattern
+// matching", 2007: usefulness is decided by the value sets the patterns describe).
+
+const ALL_VALUES: u32 = 0xff
+const INT_VALUES: u32 = 4
+
+// One arm: `bool_case` 0 is `_`, 1 is `false`, 2 is `true`; `wild_int` is `_`, else `lo..=hi`.
+const Arm = struct {
+    bool_case: u32,
+    wild_int: bool,
+    lo: u32,
+    hi: u32,
+}
+
+// A linear congruential generator (Numerical Recipes constants, below 2^31 so the product fits).
+fn draw(state: &mut u64, below: u32) u32 {
+    *state = (*state * 1103515245 + 12345) % 2147483648
+    if below == 0 { return 0 }
+    ((*state / 65536) % (below as u64)).truncate(u32)
+}
+
+fn random_arm(state: &mut u64) Arm {
+    let lo = draw(state, INT_VALUES)
+    let hi = lo + draw(state, INT_VALUES - lo)
+    Arm { bool_case: draw(state, 3), wild_int: draw(state, 4) == 0, lo, hi }
+}
+
+// The value set of one position.
+fn bit(n: u32) u32 { if n < 32 { 1u32 << n } else { 0 } }
+
+fn arm_pattern(alloc: Allocator, arm: Arm) Stop!Dp {
+    let first = if arm.bool_case == 0 { Dp.Wild } else { case(arm.bool_case - 1, &[]) }
+    let second = if arm.wild_int { Dp.Wild } else { ints(arm.lo as u128, arm.hi as u128) }
+    var fields = List(Dp).init(alloc)
+    errdefer fields.deinit()
+    fields.push(first)?
+    fields.push(second)?
+    Ok(Dp.Ctor(CtorPat { ctor: .Single, fields: fields.leak() }))
+}
+
+// The values the arm matches, as a bit set.
+fn arm_values(arm: Arm) u32 {
+    var set: u32 = 0
+    for flag in 0..2u32 {
+        for n in 0..INT_VALUES {
+            let bool_ok = arm.bool_case == 0 or arm.bool_case - 1 == flag
+            let int_ok = arm.wild_int or (arm.lo <= n and n <= arm.hi)
+            if bool_ok and int_ok { set |= bit(flag * INT_VALUES + n) }
+        }
+    }
+    set
+}
+
+test "exhaustiveness and unreachable arms agree with listing every value" (alloc: Allocator) {
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    let a = arena.allocator()
+    var state: u64 = 20261213
+    for _ in 0..2000u32 {
+        let count = 1 + draw(&mut state, 5)
+        defer var dps = List(Dp).init(a)
+        var seen: u32 = 0
+        var expected_unreachable: u32 = 0
+        for index in 0..count {
+            let arm = random_arm(&mut state)
+            dps.push(arm_pattern(a, arm)?)?
+            let values = arm_values(arm)
+            if values & (seen ^ ALL_VALUES) == 0 { expected_unreachable |= bit(index) }
+            seen |= values
+        }
+        var table = Table {}
+        var env = Env.init(&mut table, a)
+        let found = match exhaustive(&mut env, dps.as_slice(), U16) {
+            Ok(c) => c,
+            Err(_) => return Err(Stop.Bug),
+        }
+        testing.expect_eq(bool, seen == ALL_VALUES, found.missing is None)?
+        var reported: u32 = 0
+        for each in found.redundant { reported |= bit(each.arm) }
+        testing.expect_eq(u32, expected_unreachable, reported)?
+    }
+}
