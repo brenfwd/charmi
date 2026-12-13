@@ -52,6 +52,7 @@ import std.sync.fallible
 import std.sync.fallible.FirstError
 import std.sys
 import std.testing
+import std.thread.loans
 import std.thread.parked
 
 /// Why a thread could not be started.  The closure always comes back.
@@ -416,57 +417,16 @@ pub fn available_parallelism() usize {
 /// Lets another thread run.
 pub fn yield_now() void { sys.yield_now() }
 
-// -- closures run now under a spawn's borrow rules -----------------------------------
+// -- closures run now under a spawn's borrow rules (std.thread.loans) ------------------
 
-// The stack a `run_owned` or `Loans.hold` closure is checked against.  It runs on the caller's
-// stack, whose own bound already counts it, so the check gets the largest size a spawn takes.
-const RUN_NOW_STACK: usize = 1024 * 1024 * 1024
-
-/// Runs `f` now, on this thread, and returns its result.  `f` must own everything it captures,
-/// as a detached thread's closure must (C0005 at the call otherwise): for a library that keeps
-/// a closure past the call that gave it, such as an executor's queue, moving the closure in
-/// through `run_owned` makes its caller show that it borrows nothing.
-///
-///     let parts = List(u32).init(heap.page())
-///     let n = thread.run_owned(fn |parts| () usize { parts.len() })  // `parts` is moved in
-///     thread.run_owned(fn |&n| () usize { n })  // C0005: the closure borrows `n`
+/// Runs `f` now, on this thread, and returns its result; `f` must own everything it captures
+/// (C0005 at the call otherwise), as a detached thread's closure must.  `loans.run_owned` has the
+/// details and an example.
 @thread_spawn(thread, F, f)
-pub fn run_owned(comptime F: type, f: F) F.result { run_owned_sized(F, RUN_NOW_STACK, f) }
+pub fn run_owned(comptime F: type, f: F) F.result { loans.run_owned(F, f) }
 
-@thread_spawn(thread, stack_size, f)
-fn run_owned_sized(comptime F: type, comptime stack_size: usize, f: F) F.result {
-    comptime if not F.send { @compile_error("thread.run_owned needs a Send closure") }
-    var call = f
-    call()
-}
-
-/// A marker that holds the loans of the closures `hold` runs, as a fiber scope holds its fibers'
-/// loans: a closure may borrow what outlives the `Loans`, never a local that ends before it
-/// (B0101).  For a library whose scope keeps closures until the scope ends, such as an executor's
-/// scope beside its queued jobs; whether the closure may cross threads (`F.send`) is the
-/// library's own check.
-///
-///     let total: u64 = 5
-///     let loans = thread.Loans.init()
-///     loans.hold(fn |&total| () { log(total) })  // a local declared after `loans`: B0101
-pub const Loans = struct {
-    const Self = @This()
-
-    /// A marker that holds no loan yet.
-    pub fn init() Loans { Loans {} }
-
-    /// Runs `f` now, on this thread; from here on `*self` holds what `f` borrows.  `f` takes no
-    /// parameter and returns nothing.
-    @thread_spawn(fiber, F, f)
-    pub fn hold(self: &Self, comptime F: type, f: F) void { self.hold_sized(F, RUN_NOW_STACK, f) }
-
-    @thread_spawn(fiber, stack_size, f)
-    fn hold_sized(self: &Self, comptime F: type, comptime stack_size: usize, f: F) void {
-        _ = self
-        var call = f
-        call()
-    }
-}
+/// Holds the loans of the closures it runs now (`loans.Loans`).
+pub const Loans = loans.Loans
 
 // -- scoped threads ----------------------------------------------------------------
 
@@ -1523,24 +1483,4 @@ test "Pool: 1000 scopes of 4 tasks start no thread after init" {
         })
     }
     testing.expect(runs.load(.Relaxed) == 4000 and pool.threads_started() == 3)?
-}
-
-test "run_owned runs a closure that owns its captures, now" {
-    var parts = List(u32).init(heap.page())
-    let _ = parts.try_push(4)
-    let _ = parts.try_push(5)
-    let n = run_owned(fn |parts| () usize {
-        let k = parts.len()
-        parts.deinit()
-        k
-    })
-    testing.expect(n == 2)?
-}
-
-test "Loans.hold runs closures that borrow what outlives the Loans, now" {
-    defer let total = Atomic(u64).init(0)
-    let loans = Loans.init()
-    loans.hold(fn |&total| () { _ = total.fetch_add(5, .Relaxed) })
-    loans.hold(fn |&total| () { _ = total.fetch_add(2, .Relaxed) })
-    testing.expect(total.load(.Relaxed) == 7)?
 }
