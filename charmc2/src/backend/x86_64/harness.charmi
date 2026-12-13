@@ -3,7 +3,7 @@
 // writes what happened.  Only tests use it.
 //
 // Exports, each imported by name (`import backend.x86_64.harness.harness_object`):
-// `harness_functions`, `harness_object`, `Plan`, `Record`, `read_records`, `read_u64`, `MARKER`,
+// `harness_functions`, `harness_object`, `program_object`, `Plan`, `Record`, `read_records`, `read_u64`, `MARKER`,
 // `TRAP_STATUS`, `RECORD_LIMIT`.
 //
 // The object holds the fixture's functions compiled by an `X86`, its data (`.data`, or `.tdata`
@@ -22,6 +22,11 @@
 // The fixture's symbols are local to the object, so no name of the fixture meets one of the C
 // library's; `main` and the C library's `prctl`, `fork`, `waitpid`, `write`, `_exit`, `fma`, `fmaf`,
 // `memcpy` and `memset` are global.
+//
+// `program_object` is the other shape, for a test that links LIR functions with C code: every
+// function is a global symbol, a `linker` symbol is referenced hidden, and the program's shared
+// state words (`backend.lir.lower.Data`) are defined weak and hidden, zero-filled, as the back
+// end's emitter defines them (LLVM's `linkonce_odr`), so that the link keeps one.
 
 import backend.abi.parts.CallInfo
 import backend.abi.parts.Conv
@@ -43,6 +48,7 @@ import backend.lir.inst.SlotId
 import backend.lir.inst.SymbolId
 import backend.lir.inst.TRAP_ROUTINE
 import backend.lir.inst.VReg
+import backend.lir.lower.Data
 import backend.lir.lower.push_decimal
 import backend.lir.ops.Fault
 import backend.native.compile.compile
@@ -55,6 +61,7 @@ import backend.obj.kinds.Binding
 import backend.obj.kinds.RelocKind
 import backend.obj.kinds.SectionKind
 import backend.obj.kinds.SymbolKind
+import backend.obj.kinds.Visibility
 import backend.obj.write.write_object
 import backend.x86_64.machine.X86
 import backend.x86_64.registers.SysV
@@ -110,6 +117,8 @@ fn seen_by_processor(fault: Fault) bool {
         .DivisionByZero | .DivisionOverflow | .OutOfBounds | .StackOverflow | .Unreachable => true,
         .ConversionOutOfRange | .Overlap | .Misaligned | .MissingPart | .MissingResult => false,
         .BadCallee | .UnknownSymbol | .BadContext | .Invalid | .StepLimit => false,
+        // The processor runs it; what it gives is the processor's.
+        .MachineOnly => false,
     }
 }
 
@@ -172,6 +181,8 @@ const Pending = struct {
     kind: RelocKind,
     name: Sym,
     addend: i64,
+    // The target is the linker's (`Linkage.Linker`): referenced hidden.
+    hidden: bool,
 }
 
 // The fixture's data objects and the record buffer, each with a local symbol; an object a
@@ -252,15 +263,64 @@ fn add_function(
     })?
     _ = names.insert(f.name, id)?
     for r in code.relocs.as_slice() {
-        let name = match r.to {
-            .Symbol(symbol) => (code.symbols.get(symbol.raw() as usize)
-                ?? return Err(
-                    ctx.bug("harness: a relocation to a symbol the function lacks"),
-                )).name,
-            .TrapRoutine => ctx.symbols.intern(TRAP_ROUTINE)?,
+        let (name, hidden) = match r.to {
+            .Symbol(symbol) => {
+                let named = code.symbols.get(symbol.raw() as usize)
+                    ?? return Err(ctx.bug("harness: a relocation to a symbol the function lacks"))
+                (named.name, named.linkage == .Linker)
+            },
+            .TrapRoutine => (ctx.symbols.intern(TRAP_ROUTINE)?, false),
         }
-        pending.push(Pending { at: base + r.offset as u64, kind: r.kind, name, addend: r.addend })?
+        let at = base + r.offset as u64
+        pending.push(Pending { at, kind: r.kind, name, addend: r.addend, hidden })?
     }
+    Ok()
+}
+
+/// The ELF object of `functions`, each a global symbol, and of the shared state words
+/// `states`, compiled for `machine`.
+pub fn program_object(ctx: &Ctx, functions: []Function, states: []Data, machine: &X86) Stop!List(
+    u8,
+) {
+    let alloc = ctx.alloc()
+    var obj = ObjectBuilder.init(alloc)
+    defer obj.deinit()
+    var names = Map(Sym, ObjSymbol).init(alloc)
+    defer names.deinit()
+    var pending = List(Pending).init(alloc)
+    defer pending.deinit()
+    for state in states { add_state(ctx, &mut obj, &mut names, state)? }
+    for f in functions {
+        add_function(ctx, &mut obj, &mut names, &mut pending, machine, f, .Global)?
+    }
+    resolve(ctx, &mut obj, &mut names, pending.as_slice())?
+    write_object(ctx, alloc, &obj, &Target.init(.X86_64Linux))
+}
+
+// A shared state word: zero-filled, weak and hidden, in the thread-local zero section for a
+// word of each thread.
+fn add_state(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    names: &mut Map(Sym, ObjSymbol),
+    state: Data,
+) Stop!void {
+    let (section, kind): (SectionKind, SymbolKind) = match state.storage {
+        .Thread => (.ThreadZero, .ThreadLocal),
+        .Process => (.Zero, .Object),
+    }
+    let size = state.size as u64
+    let offset = obj.reserve(ctx, section, size, size)?
+    let binding: Binding = if state.shared { .Weak } else { .Local }
+    let id = obj.add_symbol(ctx, SymbolDef {
+        name: ctx.symbols.text(state.name),
+        place: Some(Place { section, offset }),
+        size,
+        binding,
+        kind,
+        visibility: if state.shared { .Hidden } else { .Default },
+    })?
+    _ = names.insert(state.name, id)?
     Ok()
 }
 
@@ -276,7 +336,9 @@ fn resolve(
         let id = match names.get(&p.name) {
             Some(id) => *id,
             None => {
-                let id = obj.add_symbol(ctx, SymbolDef { name: ctx.symbols.text(p.name) })?
+                let visibility: Visibility = if p.hidden { .Hidden } else { .Default }
+                let def = SymbolDef { name: ctx.symbols.text(p.name), visibility }
+                let id = obj.add_symbol(ctx, def)?
                 _ = names.insert(p.name, id)?
                 id
             },
