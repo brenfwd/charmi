@@ -1,0 +1,221 @@
+// types.layout_kit: what the tests of the layout modules share.
+//
+// Exports, each imported by name (`import types.layout_kit.Definer`): the targets of the tests
+// (`all_targets`), an expected layout and its check (`Want`, `lays_out`, `cell`, `number`),
+// small types (`int`, `vector`, `view`, `c_function`) and `Definer` with `define_shapes`, the
+// nominal types the acceptance tables are about.  Only tests use it.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import std.str
+import std.str.parse
+import targets.target.Target
+import types.abi.Scalar
+import types.facts.DistinctShape
+import types.facts.Marks
+import types.facts.Table
+import types.key.BOOL
+import types.key.DynKey
+import types.key.DynMode
+import types.key.F32
+import types.key.FnKey
+import types.key.IntValue
+import types.key.TypeId
+import types.key.U128
+import types.key.U16
+import types.key.U32
+import types.key.U64
+import types.key.U8
+import types.key.VOID
+import types.key.ValueId
+import types.key.VectorKey
+import types.kit.Kit
+import types.layout.Fields
+import types.layout.Layout
+import types.layout.Layouts
+import types.layout.Tagged
+
+/// The four targets, in the order of the columns of fixtures/c_layout.tsv.  A test makes them
+/// before its pool and store: a `Layouts` borrows its target for as long as those live.
+pub fn all_targets() [4]Target {
+    [
+        Target.init(.X86_64Linux),
+        Target.init(.Aarch64Linux),
+        Target.init(.Aarch64Macos),
+        Target.init(.Wasm32Wasi),
+    ]
+}
+
+/// A size, an alignment and the offsets of the fields in declaration order.
+pub const Want = struct {
+    pub size: u64,
+    pub align: u32,
+    pub offsets: []u64,
+}
+
+/// The offsets of the fields of `layout`, none for a type without fields.
+pub fn field_offsets(layout: &Layout) []u64 {
+    match layout.parts {
+        .Fields(fields) => fields.offsets,
+        .Empty | .Scalar(_) | .Vector(_) | .Array(_) | .Tagged(_) | .Niched(_) => &[],
+    }
+}
+
+/// Whether `ty` is laid out as `want` by `layouts`.
+pub fn lays_out(layouts: &Layouts, ctx: &Ctx, ty: TypeId, want: &Want) Stop!bool {
+    let .Fits(layout) = layouts.layout(ctx, ty)? else { return Ok(false) }
+    Ok(
+        layout.size == want.size and
+            layout.align == want.align and
+            field_offsets(&layout) == want.offsets,
+    )
+}
+
+/// The decimal number that all of `text` spells.
+pub fn number(text: []u8) ?u64 { u64.try_from(parse.parse_int(text, 10)?) }
+
+/// A layout cell: `SIZE ALIGN OFFSETS`, the offsets comma-separated or `-`.
+pub fn cell(ctx: &Ctx, text: []u8, offsets: &mut List(u64)) Stop!(u64, u32) {
+    var words = str.split(text, b' ')
+    let size = number(words.next() ?? "") ?? return Err(ctx.bug("c_layout.tsv: a size"))
+    let align = number(words.next() ?? "") ?? return Err(ctx.bug("c_layout.tsv: an alignment"))
+    let list = words.next() ?? "-"
+    offsets.clear()
+    if list != "-" {
+        for item in str.split(list, b',') {
+            offsets.push(number(item) ?? return Err(ctx.bug("c_layout.tsv: an offset")))?
+        }
+    }
+    Ok((size, align.truncate(u32)))
+}
+
+/// The integer `bits` of the type `ty`.
+pub fn int(kit: &Kit, ctx: &Ctx, ty: TypeId, bits: u128) Stop!ValueId {
+    kit.pool.intern_value(ctx, &kit.decls, .Int(IntValue { ty, bits }))
+}
+
+/// `Vector(lanes, of)`.
+pub fn vector(kit: &Kit, ctx: &Ctx, lanes: u8, of: TypeId) Stop!TypeId {
+    kit.pool.intern_type(ctx, &kit.decls, .Vector(VectorKey { lanes, of }))
+}
+
+/// A view of the interface `l.t::I`.
+pub fn view(kit: &Kit, ctx: &Ctx, mode: DynMode) Stop!TypeId {
+    let iface = kit.nominal(ctx, .Interface, "l.t::I")?
+    kit.pool.intern_type(ctx, &kit.decls, .Dyn(DynKey { iface, mode }))
+}
+
+/// `extern "c" fn() void`.
+pub fn c_function(kit: &Kit, ctx: &Ctx) Stop!TypeId {
+    let key = FnKey { params: &[], result: VOID, conv: .C }
+    kit.pool.intern_type(ctx, &kit.decls, .Fn(key))
+}
+
+/// Defines the nominal types of the table below.  A row names its type by the path it is
+/// declared at, so the rows are built without the table.
+pub const Definer = struct {
+    pub kit: &Kit,
+    pub ctx: &Ctx,
+    pub table: &mut Table,
+
+    /// A struct without `@repr` at `path`, with fields of `types`.
+    pub fn structure(self: &mut Definer, path: []u8, types: []TypeId) Stop!TypeId {
+        let ty = self.kit.nominal(self.ctx, .Struct, path)?
+        self.kit.define_struct(self.ctx, self.table, ty, types, .Auto, Marks.PLAIN)?
+        Ok(ty)
+    }
+
+    /// An enum at `path` with one variant per payload and the declared tag type `tag`.
+    pub fn enumeration(
+        self: &mut Definer,
+        path: []u8,
+        payloads: []?TypeId,
+        tag: ?TypeId,
+    ) Stop!TypeId {
+        let ty = self.kit.nominal(self.ctx, .Enum, path)?
+        self.kit.define_enum(self.ctx, self.table, ty, payloads, tag)?
+        Ok(ty)
+    }
+
+    /// A closure type at `path` that stores `stored`.
+    pub fn closure(self: &mut Definer, path: []u8, stored: []TypeId) Stop!void {
+        let ty = self.kit.nominal(self.ctx, .Closure, path)?
+        self.kit.define_closure(self.ctx, self.table, ty, stored)
+    }
+
+    /// A `distinct` type at `path` over `base`; `niche` is the value no value of it has.
+    pub fn distinct(self: &mut Definer, path: []u8, base: TypeId, niche: ?u128) Stop!void {
+        let ty = self.kit.nominal(self.ctx, .Distinct, path)?
+        var value: ?ValueId = None
+        if niche is Some(bits) { value = Some(int(self.kit, self.ctx, base, bits)?) }
+        let shape = DistinctShape { base, ops: .Comparison, niche: value, scale: None }
+        self.table.define(ty, .Distinct(shape), Marks.PLAIN)
+    }
+
+    /// The structs, tuples' holders and closures of the acceptance tables, under `l.t`.
+    pub fn structs(self: &mut Definer) Stop!void {
+        let kit = self.kit
+        let pool = &kit.pool
+        let empty = self.structure("l.t::Empty", &[])?
+        _ = self.structure("l.t::S1", &[U8, U64, U16, U32, U8])?
+        _ = self.structure("l.t::S2", &[U8, U8, U32, U8, U16, U64, U16])?
+        _ = self.structure("l.t::S3", &[U16, U8, U16, U8])?
+        _ = self.structure("l.t::S4", &[U8, empty, U32, pool.array_of(U64, 0)?, U8])?
+        let slice = pool.slice_of(U8, false)?
+        _ = self.structure("l.t::S5", &[
+            BOOL,
+            U128,
+            F32,
+            slice,
+            pool.ref_to(U32, false)?,
+            pool.option_of(U8)?,
+        ])?
+        _ = self.structure("l.t::S6", &[U8, vector(kit, self.ctx, 4, F32)?, U64])?
+        let pair = kit.tuple(self.ctx, &[U8, U32])?
+        _ = self.structure("l.t::S7", &[pool.array_of(U8, 3)?, U16, pair, U8])?
+        _ = self.structure("l.t::S9", &[VOID, U8, VOID])?
+        let packed = kit.nominal(self.ctx, .Struct, "l.t::P2")?
+        kit.define_struct(self.ctx, self.table, packed, &[U8, U32, U64, U16], .Packed, Marks.PLAIN)?
+        _ = self.structure("l.t::HoldsP", &[U64, packed, U8])?
+        let overlay = kit.nominal(self.ctx, .Union, "l.t::U1")?
+        kit.define_union(self.ctx, self.table, overlay, &[U8, U64, pool.array_of(U16, 3)?])?
+        let owning = view(kit, self.ctx, .Linear)?
+        _ = self.structure("l.t::HoldsLin", &[U8, owning])?
+        let shared = view(kit, self.ctx, .Shared)?
+        _ = self.structure("l.t::HoldsDyn", &[U8, shared, view(kit, self.ctx, .Exclusive)?])?
+        self.closure("l.t::main.closure#0", &[])?
+        self.closure("l.t::main.closure#1", &[U8, U64, U8])?
+        self.closure("l.t::main.closure#2", &[U8, pool.ref_to(U64, false)?])
+    }
+
+    /// The enums, the error set and the distinct types of the acceptance tables, under `l.t`.
+    pub fn enums(self: &mut Definer) Stop!void {
+        let kit = self.kit
+        let empty = kit.nominal(self.ctx, .Struct, "l.t::Empty")?
+        _ = self.enumeration("l.t::E1", &[None, Some(U64), Some(U8)], None)?
+        let wide = kit.tuple(self.ctx, &[U8, U64])?
+        _ = self.enumeration("l.t::E2", &[Some(wide), Some(U16)], None)?
+        let bytes = kit.tuple(self.ctx, &[U8, U8, U8])?
+        _ = self.enumeration("l.t::E3", &[Some(U8), Some(bytes)], None)?
+        _ = self.enumeration("l.t::E4", &[None, None], Some(U32))?
+        _ = self.enumeration("l.t::E5", &[None, Some(U8)], Some(U16))?
+        _ = self.enumeration("l.t::E6", &[Some(U128)], None)?
+        _ = self.enumeration("l.t::E8", &[Some(empty), None], None)?
+        _ = self.enumeration("l.t::E9", &[Some(kit.pool.slice_of(U8, false)?), Some(U8)], None)?
+        let padded = kit.tuple(self.ctx, &[U8, U64, U8])?
+        _ = self.enumeration("l.t::E10", &[Some(padded)], None)?
+        _ = self.enumeration("l.t::Big", &[None, None], Some(U64))?
+        let failure = kit.nominal(self.ctx, .ErrorSet, "l.t::Failure")?
+        self.table.define(failure, .ErrorSet(&[kit.sym("NotFound")?]), Marks.PLAIN)?
+        self.distinct("l.t::Id", U32, Some(0xFFFF_FFFF))?
+        self.distinct("l.t::Id8", U8, Some(0))?
+        self.distinct("l.t::D", U16, None)
+    }
+}
+
+/// Defines in `table` every nominal type the acceptance tables are about.
+pub fn define_shapes(kit: &Kit, ctx: &Ctx, table: &mut Table) Stop!void {
+    var definer = Definer { kit, ctx, table }
+    definer.structs()?
+    definer.enums()
+}
