@@ -1,9 +1,9 @@
 // syntax.tree: the tokens and the tree of one file, and how they are read.
 //
 // Exports, each imported by name (`import syntax.tree.Syntax`): `Node`, `NodeKind`, `Layout`,
-// `ItemId`, `Item`, `Parsed`, `Syntax`, `Children`, `TOKEN_BYTES`, `NODE_BYTES`.
+// `ItemId`, `Item`, `Tree`, `Syntax`, `Children`, `TOKEN_BYTES`, `NODE_BYTES`.
 //
-// `Parsed` owns what `parse` made of a file: the token arrays (`syntax.token`), the node arrays,
+// `Tree` owns what `parse` made of a file: the token arrays (`syntax.token`), the node arrays,
 // the list of items and the problems.  `Syntax` reads it together with the file's bytes:
 // `let syn = Syntax.of(&parsed, &files)`.  Other directories read nodes through `Syntax` and the
 // typed views of `syntax.view`; nothing outside this directory looks at the arrays.
@@ -30,6 +30,7 @@
 // later stages keep, since an edit above an item moves all its node numbers together.
 
 import base.id.Run
+import diag.buf.Buf
 import source.files.FileId
 import source.files.Files
 import source.span.Span
@@ -427,19 +428,18 @@ const Stash = struct {
     len: u32,
 }
 
-/// Lengths of a `Parsed` under construction, to go back to.
+/// Lengths of a `Tree` under construction, to go back to.
 pub const Mark = struct {
     tokens: usize,
     nodes: usize,
     extra: usize,
-    problems: usize,
     stashes: usize,
 }
 
 fn tok_of(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
 
-/// The tokens, the tree, the items and the problems of one file.  Linear: `deinit` frees it.
-pub const Parsed = linear struct {
+/// The tokens, the nodes and the items of one file.  Linear: `deinit` frees it.
+pub const Tree = linear struct {
     /// The file this was parsed from.
     pub file: FileId,
     kinds: List(u8),
@@ -450,14 +450,12 @@ pub const Parsed = linear struct {
     rhs: List(u32),
     extra: List(u32),
     items: List(Item),
-    /// The problems found, in source order.
-    pub(package) mut problems: Problems,
     stashed: Problems,
     stashes: List(Stash),
 
     /// Nothing parsed yet; every array is allocated from `alloc`.
-    pub fn init(alloc: Allocator, file: FileId) Parsed {
-        Parsed {
+    pub fn init(alloc: Allocator, file: FileId) Tree {
+        Tree {
             file,
             kinds: List(u8).init(alloc),
             starts: List(u32).init(alloc),
@@ -467,15 +465,14 @@ pub const Parsed = linear struct {
             rhs: List(u32).init(alloc),
             extra: List(u32).init(alloc),
             items: List(Item).init(alloc),
-            problems: Problems.init(alloc),
             stashed: Problems.init(alloc),
             stashes: List(Stash).init(alloc),
         }
     }
 
     /// Frees the arrays.
-    pub fn deinit(self: Parsed) void {
-        let Parsed {
+    pub fn deinit(self: Tree) void {
+        let Tree {
             file: _,
             kinds,
             starts,
@@ -485,7 +482,6 @@ pub const Parsed = linear struct {
             rhs,
             extra,
             items,
-            problems,
             stashed,
             stashes,
         } = self
@@ -497,17 +493,16 @@ pub const Parsed = linear struct {
         rhs.deinit()
         extra.deinit()
         items.deinit()
-        problems.deinit()
         stashed.deinit()
         stashes.deinit()
     }
 
     /// Makes `file` the file this belongs to: for a tree that was not parsed from a file.
-    pub(package) fn rebind(self: &mut Parsed, file: FileId) void { self.file = file }
+    pub(package) fn rebind(self: &mut Tree, file: FileId) void { self.file = file }
 
     /// True when `other` has the same token kinds and line-start bits, the same nodes and the
     /// same items: everything but byte offsets and problems.
-    pub fn same_shape(self: &Parsed, other: &Parsed) bool {
+    pub fn same_shape(self: &Tree, other: &Tree) bool {
         same_kinds(self.kinds.as_slice(), other.kinds.as_slice()) and
             self.tags.as_slice() == other.tags.as_slice() and
             self.mains.as_slice() == other.mains.as_slice() and
@@ -518,13 +513,13 @@ pub const Parsed = linear struct {
     }
 
     /// The number of tokens, `Eof` included.
-    pub fn token_count(self: &Parsed) u32 { self.kinds.len().truncate(u32) }
+    pub fn token_count(self: &Tree) u32 { self.kinds.len().truncate(u32) }
 
     /// The number of nodes.
-    pub fn node_count(self: &Parsed) u32 { self.tags.len().truncate(u32) }
+    pub fn node_count(self: &Tree) u32 { self.tags.len().truncate(u32) }
 
     /// The bytes held by the token and node arrays.
-    pub fn memory(self: &Parsed) usize {
+    pub fn memory(self: &Tree) usize {
         self.kinds.len() * TOKEN_BYTES +
             self.tags.len() * NODE_BYTES +
             self.extra.len() * u32.size +
@@ -532,37 +527,47 @@ pub const Parsed = linear struct {
     }
 
     /// The file's items in source order.
-    pub fn items(self: &Parsed) []Item { self.items.as_slice() }
+    pub fn items(self: &Tree) []Item { self.items.as_slice() }
 
     /// The kind of `tok`; `Eof` for a token that does not exist.
-    pub fn token_kind(self: &Parsed, tok: Tok) TokenKind {
+    pub fn token_kind(self: &Tree, tok: Tok) TokenKind {
         TokenKind.of_byte(*(self.kinds.get(tok.raw() as usize) ?? return .Eof))
     }
 
     /// True when a line break stands between `tok` and the token before it.
-    pub fn line_start(self: &Parsed, tok: Tok) bool {
+    pub fn line_start(self: &Tree, tok: Tok) bool {
         *(self.kinds.get(tok.raw() as usize) ?? return false) & LINE_START != 0
     }
 
     /// The offset of the first byte of `tok`.
-    pub fn token_start(self: &Parsed, tok: Tok) u32 {
+    pub fn token_start(self: &Tree, tok: Tok) u32 {
         *(self.starts.get(tok.raw() as usize) ?? self.starts.last() ?? &0)
     }
 
     /// The kind of `node`.
-    pub fn kind(self: &Parsed, node: Node) NodeKind {
+    pub fn kind(self: &Tree, node: Node) NodeKind {
         NodeKind.of_byte(*(self.tags.get(node.raw() as usize) ?? return .Error))
     }
 
     /// The token that names `node`.
-    pub fn main_token(self: &Parsed, node: Node) Tok {
+    pub fn main_token(self: &Tree, node: Node) Tok {
         tok_of(*(self.mains.get(node.raw() as usize) ?? &0))
     }
 
-    /// The problems of the struct-literal reading that the raw group `node` replaced: a later
-    /// stage reports them when the callee turns out not to be a macro.  Their texts are read
-    /// through `stashed_texts`.
-    pub fn stashed_problems(self: &Parsed, node: Node) []Problem {
+    /// The number of problems kept from the struct-literal reading that the group `node`
+    /// replaced.
+    pub fn stashed_count(self: &Tree, node: Node) usize { self.stashed_of(node).len }
+
+    /// Reports the problems kept from the struct-literal reading that the group `node` replaced:
+    /// what a later stage does when the braces follow something that is no macro.  The texts are
+    /// built in `alloc`, the job's memory.
+    pub fn report_stashed(self: &Tree, node: Node, alloc: Allocator, into: &mut Buf) void {
+        for problem in self.stashed_of(node) {
+            self.stashed.report_into(&problem, self.file, alloc, into)
+        }
+    }
+
+    fn stashed_of(self: &Tree, node: Node) []Problem {
         for stash in &self.stashes {
             if stash.node == node {
                 let first = stash.first as usize
@@ -572,14 +577,11 @@ pub const Parsed = linear struct {
         &[]
     }
 
-    /// The list that holds the texts of `stashed_problems`.
-    pub fn stashed_texts(self: &Parsed) &Problems { &self.stashed }
-
     // ---- construction: the parser and the dump reader only ----
 
     /// Appends a token.
     pub(package) fn push_token(
-        self: &mut Parsed,
+        self: &mut Tree,
         kind: TokenKind,
         line_start: bool,
         start: u32,
@@ -589,27 +591,18 @@ pub const Parsed = linear struct {
     }
 
     /// The lengths now.
-    pub(package) fn mark(self: &Parsed) Mark {
+    pub(package) fn mark(self: &Tree) Mark {
         Mark {
             tokens: self.kinds.len(),
             nodes: self.tags.len(),
             extra: self.extra.len(),
-            problems: self.problems.len(),
             stashes: self.stashes.len(),
         }
     }
 
-    /// Forgets the tokens after the first `keep_tokens` and every node, problem and stash made
-    /// since `mark`; the problems go to the stash, from index `first_stashed` on, when `keep` says so.
-    pub(package) fn rewind(
-        self: &mut Parsed,
-        mark: Mark,
-        keep_tokens: usize,
-        keep: bool,
-    ) AllocError!u32 {
-        let first_stashed = self.stashed.len().truncate(u32)
-        if keep { self.problems.move_tail(mark.problems, &mut self.stashed)? }
-        self.problems.truncate(mark.problems)
+    /// Forgets the tokens after the first `keep_tokens` and every node and stash made since
+    /// `mark`.
+    pub(package) fn rewind(self: &mut Tree, mark: Mark, keep_tokens: usize) void {
         self.kinds.truncate(keep_tokens)
         self.starts.truncate(keep_tokens)
         self.tags.truncate(mark.nodes)
@@ -618,17 +611,24 @@ pub const Parsed = linear struct {
         self.rhs.truncate(mark.nodes)
         self.extra.truncate(mark.extra)
         self.stashes.truncate(mark.stashes)
-        Ok(first_stashed)
+    }
+
+    /// Keeps the problems of `from` from index `first` on aside, taking them out of `from`; the
+    /// index they start at in the store, for `stash_for`.
+    pub(package) fn keep_aside(self: &mut Tree, from: &mut Problems, first: usize) AllocError!u32 {
+        let start = self.stashed.len().truncate(u32)
+        from.move_tail(first, &mut self.stashed)?
+        Ok(start)
     }
 
     /// Gives the raw group `node` the stashed problems from `first` on.
-    pub(package) fn stash_for(self: &mut Parsed, node: Node, first: u32) AllocError!void {
+    pub(package) fn stash_for(self: &mut Tree, node: Node, first: u32) AllocError!void {
         let len = self.stashed.len().truncate(u32) - first
         if len == 0 { return Ok() }
         self.stashes.push(Stash { node, first, len })
     }
 
-    fn add(self: &mut Parsed, kind: NodeKind, main: Tok, a: u32, b: u32) AllocError!Node {
+    fn add(self: &mut Tree, kind: NodeKind, main: Tok, a: u32, b: u32) AllocError!Node {
         let node = Node.try_from(self.tags.len().truncate(u32)) ?? return Err(.OutOfMemory)
         self.tags.push(kind as u8)?
         self.mains.push(main.raw())?
@@ -639,7 +639,7 @@ pub const Parsed = linear struct {
 
     /// A node of a `Leaf` kind whose tokens run from `main` to `last`.
     pub(package) fn add_leaf(
-        self: &mut Parsed,
+        self: &mut Tree,
         kind: NodeKind,
         main: Tok,
         last: Tok,
@@ -649,7 +649,7 @@ pub const Parsed = linear struct {
 
     /// A node of a `One` kind that ends at `last`.
     pub(package) fn add_one(
-        self: &mut Parsed,
+        self: &mut Tree,
         kind: NodeKind,
         main: Tok,
         child: ?Node,
@@ -660,7 +660,7 @@ pub const Parsed = linear struct {
 
     /// A node of a `Two` kind.
     pub(package) fn add_two(
-        self: &mut Parsed,
+        self: &mut Tree,
         kind: NodeKind,
         main: Tok,
         a: ?Node,
@@ -672,7 +672,7 @@ pub const Parsed = linear struct {
     /// A node of a `Run` kind: `slots` are its fixed slots, an absent child as `None`, and then
     /// its list, in which a `None` is left out; its tokens run from `first` to `last`.
     pub(package) fn add_run(
-        self: &mut Parsed,
+        self: &mut Tree,
         kind: NodeKind,
         main: Tok,
         slots: []?Node,
@@ -695,7 +695,7 @@ pub const Parsed = linear struct {
 
     /// Appends an item whose root is `root`; its nodes start at `first_node`.
     pub(package) fn push_item(
-        self: &mut Parsed,
+        self: &mut Tree,
         root: Node,
         first_node: Node,
         first_tok: Tok,
@@ -704,15 +704,15 @@ pub const Parsed = linear struct {
         self.items.push(Item { root, first_node, first_tok, last_tok })
     }
 
-    fn data(self: &Parsed, node: Node) (u32, u32) {
+    fn data(self: &Tree, node: Node) (u32, u32) {
         let i = node.raw() as usize
         (*(self.lhs.get(i) ?? &NONE), *(self.rhs.get(i) ?? &NONE))
     }
 
-    fn extra_at(self: &Parsed, i: u32) u32 { *(self.extra.get(i as usize) ?? &NONE) }
+    fn extra_at(self: &Tree, i: u32) u32 { *(self.extra.get(i as usize) ?? &NONE) }
 
     /// The number of child slots of `node`, absent children included.
-    pub fn slot_count(self: &Parsed, node: Node) u32 {
+    pub fn slot_count(self: &Tree, node: Node) u32 {
         match self.kind(node).layout() {
             .Leaf => 0,
             .One => 1,
@@ -725,7 +725,7 @@ pub const Parsed = linear struct {
     }
 
     /// The child in slot `i` of `node`: the fixed slots first, then the list.
-    pub fn slot(self: &Parsed, node: Node, i: u32) ?Node {
+    pub fn slot(self: &Tree, node: Node, i: u32) ?Node {
         let (a, b) = self.data(node)
         let raw = match self.kind(node).layout() {
             .Leaf => NONE,
@@ -737,7 +737,7 @@ pub const Parsed = linear struct {
     }
 
     /// The first token of `node`.
-    pub fn first_token(self: &Parsed, node: Node) Tok {
+    pub fn first_token(self: &Tree, node: Node) Tok {
         var current = node
         var best = self.main_token(node).raw()
         while true {
@@ -759,7 +759,7 @@ pub const Parsed = linear struct {
     }
 
     /// The last token of `node`.
-    pub fn last_token(self: &Parsed, node: Node) Tok {
+    pub fn last_token(self: &Tree, node: Node) Tok {
         var current = node
         var best = self.main_token(node).raw()
         while true {
@@ -806,7 +806,7 @@ fn slot_of(child: ?Node) u32 { if child is Some(node) { node.raw() } else { NONE
 
 /// The present children of a node, in source order.
 pub const Children = struct {
-    parsed: &Parsed,
+    tree: &Tree,
     node: Node,
     at: u32,
     end: u32,
@@ -814,7 +814,7 @@ pub const Children = struct {
     /// The next child.
     pub fn next(self: &mut Children) ?Node {
         while self.at < self.end {
-            let child = self.parsed.slot(self.node, self.at)
+            let child = self.tree.slot(self.node, self.at)
             self.at += 1
             if child is Some(found) { return Some(found) }
         }
@@ -823,45 +823,43 @@ pub const Children = struct {
 }
 
 /// A file's tree and tokens together with its bytes: what every reader of syntax holds.  It
-/// borrows the `Parsed` and the session's files, and is free to copy.
+/// borrows the `Tree` and the session's files, and is free to copy.
 pub const Syntax = struct {
-    /// The tokens, nodes, items and problems.
-    pub parsed: &Parsed,
+    /// The tokens, nodes and items.
+    pub tree: &Tree,
     /// The file's bytes.
     pub bytes: []u8,
 
     /// The reader of `parsed`, whose file is in `files`.
-    pub fn of(parsed: &Parsed, files: &Files) Syntax {
-        Syntax { parsed, bytes: files.bytes(parsed.file) }
-    }
+    pub fn of(tree: &Tree, files: &Files) Syntax { Syntax { tree, bytes: files.bytes(tree.file) } }
 
     /// The kind of `node`.
-    pub fn kind(self: &Syntax, node: Node) NodeKind { self.parsed.kind(node) }
+    pub fn kind(self: &Syntax, node: Node) NodeKind { self.tree.kind(node) }
 
     /// The token that names `node`.
-    pub fn main_token(self: &Syntax, node: Node) Tok { self.parsed.main_token(node) }
+    pub fn main_token(self: &Syntax, node: Node) Tok { self.tree.main_token(node) }
 
     /// The child in fixed slot `i` of `node` (see `NodeKind`: the bracketed children in order).
-    pub fn child(self: &Syntax, node: Node, i: u32) ?Node { self.parsed.slot(node, i) }
+    pub fn child(self: &Syntax, node: Node, i: u32) ?Node { self.tree.slot(node, i) }
 
     /// Every present child of `node`, in source order.
     pub fn children(self: &Syntax, node: Node) Children {
-        Children { parsed: self.parsed, node, at: 0, end: self.parsed.slot_count(node) }
+        Children { tree: self.tree, node, at: 0, end: self.tree.slot_count(node) }
     }
 
     /// The children in the list of `node`, after its fixed slots.
     pub fn list(self: &Syntax, node: Node) Children {
-        let fixed = match self.parsed.kind(node).layout() {
-            .Leaf | .One | .Two => self.parsed.slot_count(node),
+        let fixed = match self.tree.kind(node).layout() {
+            .Leaf | .One | .Two => self.tree.slot_count(node),
             .Run(n) => n,
         }
-        Children { parsed: self.parsed, node, at: fixed, end: self.parsed.slot_count(node) }
+        Children { tree: self.tree, node, at: fixed, end: self.tree.slot_count(node) }
     }
 
     /// The tokens of `node`, from its first to its last.
     pub fn tokens(self: &Syntax, node: Node) Run(Tok) {
-        let first = self.parsed.first_token(node)
-        let last = self.parsed.last_token(node)
+        let first = self.tree.first_token(node)
+        let last = self.tree.last_token(node)
         Run(Tok).init(
             first,
             if last.raw() >= first.raw() { last.raw() - first.raw() + 1 } else { 0 },
@@ -870,31 +868,31 @@ pub const Syntax = struct {
 
     /// The bytes of `node`, from the start of its first token to the end of its last.
     pub fn span(self: &Syntax, node: Node) Span {
-        let lo = self.parsed.token_start(self.parsed.first_token(node))
-        Span.init(self.parsed.file, lo, self.token_end(self.parsed.last_token(node)))
+        let lo = self.tree.token_start(self.tree.first_token(node))
+        Span.init(self.tree.file, lo, self.token_end(self.tree.last_token(node)))
     }
 
     /// The kind of `tok`.
-    pub fn token_kind(self: &Syntax, tok: Tok) TokenKind { self.parsed.token_kind(tok) }
+    pub fn token_kind(self: &Syntax, tok: Tok) TokenKind { self.tree.token_kind(tok) }
 
     /// One past the last byte of `tok`.
     pub fn token_end(self: &Syntax, tok: Tok) u32 {
-        token_end(self.bytes, self.parsed.token_kind(tok), self.parsed.token_start(tok))
+        token_end(self.bytes, self.tree.token_kind(tok), self.tree.token_start(tok))
     }
 
     /// The bytes of `tok`.
     pub fn token_text(self: &Syntax, tok: Tok) []u8 {
-        self.bytes.slice(self.parsed.token_start(tok) as usize, self.token_end(tok) as usize) ?? ""
+        self.bytes.slice(self.tree.token_start(tok) as usize, self.token_end(tok) as usize) ?? ""
     }
 
     /// The bytes of `tok` as a range of the file.
     pub fn token_span(self: &Syntax, tok: Tok) Span {
-        Span.init(self.parsed.file, self.parsed.token_start(tok), self.token_end(tok))
+        Span.init(self.tree.file, self.tree.token_start(tok), self.token_end(tok))
     }
 
     /// The token `n` after `tok`; `Eof` past the end.
     pub fn token_after(self: &Syntax, tok: Tok, n: u32) Tok {
-        let last = self.parsed.token_count() - 1
+        let last = self.tree.token_count() - 1
         let want = tok.raw() + n
         tok_of(if want < last { want } else { last })
     }
@@ -902,15 +900,15 @@ pub const Syntax = struct {
     /// The comments between the token before `tok` and `tok`.
     pub fn trivia(self: &Syntax, tok: Tok) Comments {
         let lo = if tok.raw() == 0 { 0 } else { self.token_end(tok_of(tok.raw() - 1)) }
-        Comments.init(self.bytes, lo, self.parsed.token_start(tok))
+        Comments.init(self.bytes, lo, self.tree.token_start(tok))
     }
 
     /// The file's items in source order.
-    pub fn items(self: &Syntax) []Item { self.parsed.items() }
+    pub fn items(self: &Syntax) []Item { self.tree.items() }
 
     /// The item that holds `node`.
     pub fn item_of(self: &Syntax, node: Node) ?ItemId {
-        let items = self.parsed.items()
+        let items = self.tree.items()
         var low: usize = 0
         var high = items.len
         while low < high {
@@ -926,13 +924,13 @@ pub const Syntax = struct {
     /// The offset of `node` from the first node of its item: the node's identity above this layer.
     pub fn offset_in_item(self: &Syntax, node: Node) ?u32 {
         let id = self.item_of(node) ?? return None
-        let item = self.parsed.items().get(id.raw() as usize) ?? return None
+        let item = self.tree.items().get(id.raw() as usize) ?? return None
         Some(node.raw() - item.first_node.raw())
     }
 
     /// The node at `offset` in `item`.
     pub fn node_in_item(self: &Syntax, item: ItemId, offset: u32) ?Node {
-        let found = self.parsed.items().get(item.raw() as usize) ?? return None
+        let found = self.tree.items().get(item.raw() as usize) ?? return None
         let raw = found.first_node.raw() + offset
         if raw > found.root.raw() { return None }
         Node.try_from(raw)
@@ -949,48 +947,50 @@ test "the records have the sizes the budget counts" {
 
 test "each layout gives a node its children and its token range" (alloc: Allocator) {
     // Tokens 0..8 stand for `f ( a + b , c ) ?`; only their numbers matter here.
-    defer var parsed = Parsed.init(alloc, FileId.from(0))
-    for start in 0u32..9 { parsed.push_token(.Ident, false, start)? }
-    let f = parsed.add_leaf(.Name, Tok.from(0), Tok.from(0))?
-    let a = parsed.add_leaf(.Name, Tok.from(2), Tok.from(2))?
-    let b = parsed.add_leaf(.Name, Tok.from(4), Tok.from(4))?
-    let sum = parsed.add_two(.Binary, Tok.from(3), Some(a), Some(b))?
-    let c = parsed.add_leaf(.Name, Tok.from(6), Tok.from(6))?
-    let call = parsed.add_run(
+    defer var tree = Tree.init(alloc, FileId.from(0))
+    for start in 0u32..9 { tree.push_token(.Ident, false, start)? }
+    let f = tree.add_leaf(.Name, Tok.from(0), Tok.from(0))?
+    let a = tree.add_leaf(.Name, Tok.from(2), Tok.from(2))?
+    let b = tree.add_leaf(.Name, Tok.from(4), Tok.from(4))?
+    let sum = tree.add_two(.Binary, Tok.from(3), Some(a), Some(b))?
+    let c = tree.add_leaf(.Name, Tok.from(6), Tok.from(6))?
+    let call = tree.add_run(
         .Call,
         Tok.from(1),
         &[Some(f), Some(sum), Some(c)],
         Tok.from(0),
         Tok.from(7),
     )?
-    let whole = parsed.add_one(.Propagate, Tok.from(8), Some(call), Tok.from(8))?
+    let whole = tree.add_one(.Propagate, Tok.from(8), Some(call), Tok.from(8))?
 
-    testing.expect_eq(2u32, parsed.first_token(sum).raw())?
-    testing.expect_eq(4u32, parsed.last_token(sum).raw())?
-    testing.expect_eq(0u32, parsed.first_token(whole).raw())?
-    testing.expect_eq(8u32, parsed.last_token(whole).raw())?
-    testing.expect_eq(7u32, parsed.last_token(call).raw())?
-    testing.expect_eq(3u32, parsed.slot_count(call))?
-    expect parsed.slot(call, 0) == Some(f) and
-        parsed.slot(call, 2) == Some(c) and
-        parsed.slot(call, 3) is None
-    expect parsed.slot(whole, 0) == Some(call) and parsed.slot(f, 0) is None
-    expect parsed.kind(whole) == .Propagate and parsed.main_token(sum).raw() == 3
+    testing.expect_eq(2u32, tree.first_token(sum).raw())?
+    testing.expect_eq(4u32, tree.last_token(sum).raw())?
+    testing.expect_eq(0u32, tree.first_token(whole).raw())?
+    testing.expect_eq(8u32, tree.last_token(whole).raw())?
+    testing.expect_eq(7u32, tree.last_token(call).raw())?
+    testing.expect_eq(3u32, tree.slot_count(call))?
+    expect tree.slot(call, 0) == Some(f) and
+        tree.slot(call, 2) == Some(c) and
+        tree.slot(call, 3) is None
+    expect tree.slot(whole, 0) == Some(call) and tree.slot(f, 0) is None
+    expect tree.kind(whole) == .Propagate and tree.main_token(sum).raw() == 3
 }
 
 test "a rewind forgets what was made since the mark" (alloc: Allocator) {
-    defer var parsed = Parsed.init(alloc, FileId.from(0))
-    parsed.push_token(.Ident, false, 0)?
-    let mark = parsed.mark()
-    parsed.push_token(.LBrace, false, 2)?
-    let leaf = parsed.add_leaf(.Name, Tok.from(0), Tok.from(0))?
-    _ = parsed.add_run(.Block, Tok.from(1), &[Some(leaf)], Tok.from(1), Tok.from(1))?
-    parsed.problems.report(.UnexpectedToken, 2, 3, &["unexpected"], "")?
-    let first = parsed.rewind(mark, 1, true)?
-    testing.expect_eq(1u32, parsed.token_count())?
-    testing.expect_eq(0u32, parsed.node_count())?
-    expect parsed.problems.is_empty()
-    let group = parsed.add_leaf(.RawGroup, Tok.from(1), Tok.from(1))?
-    parsed.stash_for(group, first)?
-    testing.expect_eq(1usize, parsed.stashed_problems(group).len)?
+    defer var tree = Tree.init(alloc, FileId.from(0))
+    defer var problems = Problems.init(alloc)
+    tree.push_token(.Ident, false, 0)?
+    let mark = tree.mark()
+    tree.push_token(.LBrace, false, 2)?
+    let leaf = tree.add_leaf(.Name, Tok.from(0), Tok.from(0))?
+    _ = tree.add_run(.Block, Tok.from(1), &[Some(leaf)], Tok.from(1), Tok.from(1))?
+    problems.report(.UnexpectedToken, 2, 3, &["unexpected"], "")?
+    let first = tree.keep_aside(&mut problems, 0)?
+    tree.rewind(mark, 1)
+    testing.expect_eq(1u32, tree.token_count())?
+    testing.expect_eq(0u32, tree.node_count())?
+    expect problems.is_empty()
+    let group = tree.add_leaf(.RawGroup, Tok.from(1), Tok.from(1))?
+    tree.stash_for(group, first)?
+    testing.expect_eq(1usize, tree.stashed_count(group))?
 }

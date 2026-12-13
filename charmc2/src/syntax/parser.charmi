@@ -27,6 +27,8 @@
 
 import base.ctx.Ctx
 import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
 import source.files.FileId
 import source.files.Files
 import std.str
@@ -41,16 +43,16 @@ import syntax.lexer.Fault
 import syntax.lexer.scan
 import syntax.lexer.token_end
 import syntax.pattern.pattern_body
-import syntax.problem.Code
+import syntax.problem.Problems
 import syntax.stmt.block_body
 import syntax.stmt.statement_body
-import syntax.testkit.with_syntax
+import syntax.testkit.with_clean_syntax
 import syntax.token.Tok
 import syntax.token.TokenKind
 import syntax.tree.Mark
 import syntax.tree.Node
 import syntax.tree.NodeKind
-import syntax.tree.Parsed
+import syntax.tree.Tree
 import syntax.types.unit_body
 
 /// Tokens the cursor keeps lexed past the current one.
@@ -128,6 +130,7 @@ pub const Op = struct {
 /// Lengths of the parser's state to come back to (`Parser.mark`, `Parser.rewind_to`).
 pub const Checkpoint = struct {
     mark: Mark,
+    problems: usize,
     stack: usize,
     ops: usize,
     braces: usize,
@@ -174,7 +177,8 @@ fn starts_statement_word(kind: TokenKind) bool {
 pub const Parser = linear struct {
     ctx: &Ctx,
     bytes: []u8,
-    out: Parsed,
+    out: Tree,
+    problems: Problems,
     lexed_to: u32,
     pos: u32,
     stack: List(?Node),
@@ -213,7 +217,8 @@ pub const Parser = linear struct {
         Parser {
             ctx,
             bytes,
-            out: Parsed.init(alloc, file),
+            out: Tree.init(alloc, file),
+            problems: Problems.init(ctx.alloc()),
             lexed_to: 0,
             pos: 0,
             stack: List(?Node).init(ctx.alloc()),
@@ -237,11 +242,12 @@ pub const Parser = linear struct {
         }
     }
 
-    fn finish(self: Parser) Parsed {
+    fn finish(self: Parser) (Tree, Problems) {
         let Parser {
             ctx: _,
             bytes: _,
             out,
+            problems,
             lexed_to: _,
             pos: _,
             stack,
@@ -266,7 +272,7 @@ pub const Parser = linear struct {
         stack.deinit()
         ops.deinit()
         braces.deinit()
-        out
+        (out, problems)
     }
 
     // ---- the cursor ----
@@ -461,8 +467,7 @@ pub const Parser = linear struct {
         let tok = self.here()
         let start = self.out.token_start(tok)
         let line_start = self.out.line_start(tok)
-        let mark = self.out.mark()
-        _ = self.out.rewind(mark, self.pos as usize, false)?
+        self.out.rewind(self.out.mark(), self.pos as usize)
         self.out.push_token(kind, line_start, start)?
         self.lexed_to = end
         self.pos += 1
@@ -472,13 +477,13 @@ pub const Parser = linear struct {
 
     /// Forgets the problems of tokens lexed ahead of byte `offset`: what follows is lexed again.
     pub(package) fn drop_problems_after(self: &mut Parser, offset: u32) void {
-        var keep = self.out.problems.len()
+        var keep = self.problems.len()
         while keep > 0 {
-            let last = self.out.problems.as_slice().get(keep - 1) ?? break
+            let last = self.problems.as_slice().get(keep - 1) ?? break
             if last.lo <= offset { break }
             keep -= 1
         }
-        self.out.problems.truncate(keep)
+        self.problems.truncate(keep)
     }
 
     // ---- open braces ----
@@ -497,6 +502,7 @@ pub const Parser = linear struct {
     pub(package) fn mark(self: &Parser) Checkpoint {
         Checkpoint {
             mark: self.out.mark(),
+            problems: self.problems.len(),
             stack: self.stack.len(),
             ops: self.ops.len(),
             braces: self.braces.len()
@@ -504,13 +510,16 @@ pub const Parser = linear struct {
     }
 
     /// The number of problems reported so far.
-    pub(package) fn problem_count(self: &Parser) usize { self.out.problems.len() }
+    pub(package) fn problem_count(self: &Parser) usize { self.problems.len() }
 
     /// Goes back to the token `at` as it was at `saved`: nodes made since are forgotten, and the
     /// problems reported since are kept aside when `keep` says so.  The index of the first
     /// problem kept aside.
     pub(package) fn rewind_to(self: &mut Parser, saved: Checkpoint, at: Tok, keep: bool) Halt!u32 {
-        let first = self.out.rewind(saved.mark, at.raw() as usize + 1, keep)?
+        var first: u32 = 0
+        if keep { first = self.out.keep_aside(&mut self.problems, saved.problems)? }
+        self.problems.truncate(saved.problems)
+        self.out.rewind(saved.mark, at.raw() as usize + 1)
         self.stack.truncate(saved.stack)
         self.ops.truncate(saved.ops)
         self.braces.truncate(saved.braces)
@@ -528,7 +537,7 @@ pub const Parser = linear struct {
 
     /// True when a problem reported since there were `from` of them lies in the bytes `[lo, hi)`.
     pub(package) fn problems_within(self: &Parser, from: usize, lo: u32, hi: u32) bool {
-        let all = self.out.problems.as_slice()
+        let all = self.problems.as_slice()
         for problem in all.slice(from, all.len) ?? &[] {
             if problem.lo >= lo and problem.lo < hi { return true }
         }
@@ -575,15 +584,15 @@ pub const Parser = linear struct {
         help: []u8,
     ) Halt!void {
         if self.aborted { return Ok() }
-        if self.out.problems.is_last(code, lo) { return Ok() }
-        self.out.problems.report(code, lo, if hi > lo { hi } else { lo }, parts, help)?
+        if self.problems.is_last(code, lo) { return Ok() }
+        self.problems.report(code, lo, if hi > lo { hi } else { lo }, parts, help)?
         Ok()
     }
 
     /// Gives the problem reported last a note at the bytes `[lo, hi)`.
     pub(package) fn note_last(self: &mut Parser, lo: u32, hi: u32, text: []u8) Halt!void {
         if self.aborted { return Ok() }
-        self.out.problems.note_last(lo, hi, text)?
+        self.problems.note_last(lo, hi, text)?
         Ok()
     }
 
@@ -874,38 +883,44 @@ fn fragment(p: &mut Parser, what: Fragment) Halt!void {
     record_item(p, rest_node, rest, skipped)
 }
 
-fn finish(ctx: &Ctx, parser: Parser, outcome: Halt!void) Stop!Parsed {
-    var parsed = parser.finish()
-    match outcome {
-        Ok(_) => {
-            if parsed.problems.sort_by_place() is Err(_) {
-                parsed.deinit()
-                return Err(.OutOfMemory)
-            }
-            Ok(parsed)
-        },
-        Err(halt) => {
-            parsed.deinit()
-            Err(
-                match halt {
-                    .OutOfMemory => .OutOfMemory,
-                    .Stopped(stop) => stop,
-                    .StackExhausted => ctx.bug(
-                        "the parser's depth limit is above its recursion guard",
-                    ),
-                },
-            )
-        },
+// Ends the parse: the tree, and its problems as diagnostics in `into`.
+fn finish(ctx: &Ctx, parser: Parser, outcome: Halt!void, into: &mut Buf) Stop!Tree {
+    let (tree, found) = parser.finish()
+    var problems = found
+    defer problems.deinit()
+    let sorted = problems.sort_by_place()
+    let stop: ?Stop = match outcome {
+        Ok(_) => if sorted is Err(_) { Some(.OutOfMemory) } else { None },
+        Err(.OutOfMemory) => Some(.OutOfMemory),
+        Err(.Stopped(stopped)) => Some(stopped),
+        Err(.StackExhausted) => Some(
+            ctx.bug("the parser's depth limit is above its recursion guard"),
+        ),
     }
+    if stop is Some(reason) {
+        tree.deinit()
+        return Err(reason)
+    }
+    for problem in problems.as_slice() {
+        problems.report_into(&problem, tree.file, ctx.alloc(), into)
+    }
+    Ok(tree)
 }
 
-/// Parses `file`: its tokens, its tree and its problems.  The arrays of the result are allocated
-/// from `alloc`; the parser's own memory from the job's scratch arena.  The input never makes
-/// this fail: an error is the job's (out of memory, cancelled).
-pub fn parse(ctx: &Ctx, alloc: Allocator, files: &Files, file: FileId) Stop!Parsed {
+/// Parses `file`: its tokens and its tree, with the problems of its syntax reported into
+/// `diagnostics` in source order.  The arrays of the tree are allocated from `alloc` and outlive
+/// the job; the parser's own memory and the diagnostics' texts are the job's.  The input never
+/// makes this fail: an error is the job's (out of memory, cancelled).
+pub fn parse(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &Files,
+    file: FileId,
+    diagnostics: &mut Buf,
+) Stop!Tree {
     var parser = Parser.init(ctx, alloc, files.bytes(file), file)
     let outcome = module(&mut parser)
-    finish(ctx, parser, outcome)
+    finish(ctx, parser, outcome, diagnostics)
 }
 
 /// Parses the bytes `[lo, hi)` of `file` as one `what`: how a later stage reads a brace group as
@@ -919,18 +934,18 @@ pub fn parse_fragment(
     lo: u32,
     hi: u32,
     what: Fragment,
-) Stop!Parsed {
+    diagnostics: &mut Buf,
+) Stop!Tree {
     let bytes = files.bytes(file)
     var parser = Parser.init(ctx, alloc, bytes.slice(0, hi as usize) ?? bytes, file)
     parser.lexed_to = lo
     let outcome = fragment(&mut parser, what)
-    finish(ctx, parser, outcome)
+    finish(ctx, parser, outcome, diagnostics)
 }
 
 test "a small file parses into items without a problem" (alloc: Allocator) {
     let source: []u8 = "import std.io\n\nfn add(a: i32, b: i32) i32 { a + b * 2 }\n"
-    with_syntax(alloc, source, fn (syn) {
-        testing.expect_eq(0usize, syn.parsed.problems.len())?
+    with_clean_syntax(alloc, source, fn (syn) {
         testing.expect_eq(2usize, syn.items().len)?
     })?
 }

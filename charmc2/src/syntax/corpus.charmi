@@ -7,7 +7,10 @@
 import base.ctx.Ctx
 import base.ctx.Scratch
 import base.hash.Hasher
+import base.stop.Stop
 import base.symbols.Symbols
+import diag.buf.Buf
+import diag.codes.Code
 import source.anchor.Anchors
 import source.files.Files
 import std.fs.Fs
@@ -117,12 +120,31 @@ const Totals = struct {
     failed: usize,
 }
 
-// Parses the file at `path` and gives its reader to `check`, which returns false for a failure.
+// A diagnostic of a parse, as the tests look at it.
+const Found = struct {
+    code: Code,
+    lo: u32,
+    message: []u8,
+}
+
+fn found_in(diagnostics: &Buf, out: &mut List(Found)) AllocError!void {
+    for diagnostic in diagnostics.as_slice() {
+        let lo = match diagnostic.primary.at {
+            .Abs(span) => span.lo,
+            .Rel(offsets) => offsets.lo,
+        }
+        out.push(Found { code: diagnostic.code, lo, message: diagnostic.message })?
+    }
+    Ok()
+}
+
+// Parses the file at `path` and gives its reader and its diagnostics to `check`, which returns
+// false for a failure.
 fn with_file(
     env: &Env,
     path: []u8,
     totals: &mut Totals,
-    comptime F: fn(&Env, []u8, Syntax, &Files) bool,
+    comptime F: fn(&Env, []u8, Syntax, &Files, []Found) bool,
     check: F,
 ) !void {
     let alloc = env.allocator()
@@ -133,22 +155,29 @@ fn with_file(
     let bytes = env.fs().read_file(alloc, path)?
     let file = files.add_owned(path, bytes)?
     let ctx = Ctx.init(&scratch, &symbols, &cancelled)
-    let result = parse(&ctx, alloc, &files, file)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let result = parse(&ctx, alloc, &files, file, &mut diagnostics)
+    defer var found = List(Found).init(alloc)
+    let listed = found_in(&diagnostics, &mut found)
+    diagnostics.deinit()
     _ = ctx.finish()
-    let parsed = result?
-    defer parsed.deinit()
+    let tree = result?
+    defer tree.deinit()
+    listed?
     totals.files += 1
     totals.bytes += files.bytes(file).len
-    totals.tokens += parsed.token_count() as usize
-    totals.nodes += parsed.node_count() as usize
-    totals.memory += parsed.memory()
-    if not check(env, path, Syntax.of(&parsed, &files), &files) { totals.failed += 1 }
+    totals.tokens += tree.token_count() as usize
+    totals.nodes += tree.node_count() as usize
+    totals.memory += tree.memory()
+    if not check(env, path, Syntax.of(&tree, &files), &files, found.as_slice()) {
+        totals.failed += 1
+    }
 }
 
 fn for_each_file(
     env: &Env,
     roots: [][]u8,
-    comptime F: fn(&Env, []u8, Syntax, &Files) bool,
+    comptime F: fn(&Env, []u8, Syntax, &Files, []Found) bool,
     check: F,
 ) !Totals {
     let alloc = env.allocator()
@@ -257,62 +286,67 @@ const NOT_SOURCE: []u8 = "/tests/unit/data/"
 const FROZEN: []u8 = "../charmc/"
 
 // A file that is no rejection case has no problem and a sound tree.
-fn accepted(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
+fn accepted(env: &Env, path: []u8, syn: Syntax, files: &Files, found: []Found) bool {
     if is_rejection(path, syn.bytes) or find(path, NOT_SOURCE) is Some(_) { return true }
     if not sound(env, path, syn) { return false }
-    let problems = &syn.parsed.problems
-    let first = problems.as_slice().get(0) ?? return true
-    let place = files.line_col(syn.parsed.file, first.lo, .Chars)
-    let message = if find(path, FROZEN) is Some(_) { "" } else { problems.message(first) }
+    let first = found.get(0) ?? return true
+    let place = files.line_col(syn.tree.file, first.lo, .Chars)
+    let message = if find(path, FROZEN) is Some(_) { "" } else { first.message }
     env.eprintln("{}:{}:{}: {} {}", path, place.line, place.col, first.code.text(), message)
     false
 }
 
 // A problem as a rejection case names it.
 const Reported = struct {
-    code: []u8,
+    code: Code,
     line: u32,
 }
 
-// What the stages after the parser report from this file's groups: the problems of a raw group
-// read as a block (an argument of an ordinary parameter), and the problems kept from a
-// struct-literal reading (braces after a name that is no macro).
 fn later_problems(env: &Env, syn: Syntax, files: &Files, out: &mut List(Reported)) !void {
     let alloc = env.allocator()
     defer var scratch = Scratch.init(alloc)?
     defer let symbols = Symbols.init()?
     defer let cancelled = Atomic(bool).init(false)
-    let file = syn.parsed.file
-    for raw in 0..syn.parsed.node_count() {
+    let file = syn.tree.file
+    for raw in 0..syn.tree.node_count() {
         let node = Node.try_from(raw) ?? break
         if syn.kind(node) != .RawGroup { continue }
-        for problem in syn.parsed.stashed_problems(node) {
-            out.push(Reported {
-                code: problem.code.text(),
-                line: files.line_col(file, problem.lo, .Chars).line
-            })?
-        }
         let tok = syn.main_token(node)
-        if syn.token_kind(tok) != .Group { continue }
         let ctx = Ctx.init(&scratch, &symbols, &cancelled)
-        let result = parse_fragment(
-            &ctx,
-            alloc,
-            files,
-            file,
-            syn.parsed.token_start(tok),
-            syn.token_end(tok),
-            .Block,
-        )
-        _ = ctx.finish()
-        let block = result?
-        defer block.deinit()
-        for problem in block.problems.as_slice() {
-            out.push(Reported {
-                code: problem.code.text(),
-                line: files.line_col(file, problem.lo, .Chars).line
-            })?
+        var diagnostics = Buf.for_file(scratch.allocator())
+        syn.tree.report_stashed(node, scratch.allocator(), &mut diagnostics)
+        var stopped = false
+        if syn.token_kind(tok) == .Group {
+            let lo = syn.tree.token_start(tok)
+            match parse_fragment(
+                &ctx,
+                alloc,
+                files,
+                file,
+                lo,
+                syn.token_end(tok),
+                .Block,
+                &mut diagnostics,
+            ) {
+                Ok(block) => block.deinit(),
+                Err(_) => { stopped = true },
+            }
         }
+        var full = false
+        for diagnostic in diagnostics.as_slice() {
+            let lo = match diagnostic.primary.at {
+                .Abs(span) => span.lo,
+                .Rel(offsets) => offsets.lo,
+            }
+            let reported = Reported {
+                code: diagnostic.code,
+                line: files.line_col(file, lo, .Chars).line
+            }
+            if out.push(reported) is Err(_) { full = true }
+        }
+        diagnostics.deinit()
+        _ = ctx.finish()
+        if stopped or full { return Err(Stop.OutOfMemory) }
     }
 }
 
@@ -325,14 +359,16 @@ fn needs_names(path: []u8, want: &Expectation) bool {
 }
 
 fn is_reported(list: []Reported, code: []u8, line: u32) bool {
-    for reported in list { if reported.code == code and reported.line == line { return true } }
+    for reported in list {
+        if reported.code.text() == code and reported.line == line { return true }
+    }
     false
 }
 
 // A rejection case has a sound tree, reports every syntax problem it expects in its own file at
 // the expected line (the parser, or a later stage from a group), and the parser reports nothing
 // the case does not expect.
-fn rejected(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
+fn rejected(env: &Env, path: []u8, syn: Syntax, files: &Files, found: []Found) bool {
     if not is_rejection(path, syn.bytes) { return true }
     if not sound(env, path, syn) { return false }
     let alloc = env.allocator()
@@ -344,11 +380,10 @@ fn rejected(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
     defer later.deinit()
     if expectations(syn.bytes, &mut expected) is Err(_) { return false }
     if later_problems(env, syn, files, &mut later) is Err(_) { return false }
-    let file = syn.parsed.file
-    let problems = &syn.parsed.problems
-    for problem in problems.as_slice() {
+    let file = syn.tree.file
+    for problem in found {
         let reported = Reported {
-            code: problem.code.text(),
+            code: problem.code,
             line: files.line_col(file, problem.lo, .Chars).line
         }
         if ours.push(reported) is Err(_) { return false }
@@ -363,7 +398,7 @@ fn rejected(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
         env.eprintln("{}:{}: expected {} is not reported", path, want.line, want.code)
         good = false
     }
-    for problem in problems.as_slice() {
+    for problem in found {
         let place = files.line_col(file, problem.lo, .Chars)
         var wanted = false
         for want in &expected {
@@ -375,8 +410,8 @@ fn rejected(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
             path,
             place.line,
             place.col,
-            problem.code.text(),
-            problems.message(&problem),
+            problem.code,
+            problem.message,
         )
         good = false
     }
@@ -411,9 +446,9 @@ fn dump_round_trips(env: &Env, path: []u8, syn: Syntax) bool {
 // `change_docs` the doc comments get more text.
 fn relaid(syn: Syntax, change_docs: bool, out: &mut List(u8)) AllocError!void {
     var end: u32 = 0
-    for raw in 0..syn.parsed.token_count() {
+    for raw in 0..syn.tree.token_count() {
         let tok = Tok.try_from(raw) ?? break
-        let start = syn.parsed.token_start(tok)
+        let start = syn.tree.token_start(tok)
         let gap = syn.bytes.slice(end as usize, start as usize) ?? ""
         if find(gap, "\n") is Some(_) {
             out.push(b'\n')?
@@ -461,16 +496,19 @@ fn hashes_survive(env: &Env, path: []u8, syn: Syntax, change_docs: bool) !bool {
     defer var files = Files.init(alloc, Anchors.init(alloc))
     let file = files.add(path, text.as_slice())?
     let ctx = Ctx.init(&scratch, &symbols, &cancelled)
-    let result = parse(&ctx, alloc, &files, file)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let result = parse(&ctx, alloc, &files, file, &mut diagnostics)
+    let clean = diagnostics.len() == 0
+    diagnostics.deinit()
     _ = ctx.finish()
-    let parsed = result?
-    defer parsed.deinit()
-    Ok(parsed.problems.is_empty() and same_hashes(syn, Syntax.of(&parsed, &files), change_docs))
+    let tree = result?
+    defer tree.deinit()
+    Ok(clean and same_hashes(syn, Syntax.of(&tree, &files), change_docs))
 }
 
 // An accepted file keeps its item hashes under a new layout and under doc comment edits.
-fn hashed(env: &Env, path: []u8, syn: Syntax) bool {
-    if is_rejection(path, syn.bytes) or not syn.parsed.problems.is_empty() { return true }
+fn hashed(env: &Env, path: []u8, syn: Syntax, found: []Found) bool {
+    if is_rejection(path, syn.bytes) or found.len > 0 { return true }
     for change_docs in [false, true] {
         let survived = match hashes_survive(env, path, syn, change_docs) {
             Ok(same) => same,
@@ -500,8 +538,8 @@ fn report(env: &Env, totals: &Totals) void {
 }
 
 test "every file that is no rejection case parses without a problem into a sound tree" (env: &Env) {
-    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files) {
-        accepted(env, path, syn, files)
+    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files, found) {
+        accepted(env, path, syn, files, found)
     })?
     report(env, &totals)
     expect totals.files > 3000
@@ -509,8 +547,8 @@ test "every file that is no rejection case parses without a problem into a sound
 }
 
 test "every rejection case gets a sound tree and its expected syntax problems" (env: &Env) {
-    let totals = for_each_file(env, &REJECTED, fn (env, path, syn, files) {
-        rejected(env, path, syn, files)
+    let totals = for_each_file(env, &REJECTED, fn (env, path, syn, files, found) {
+        rejected(env, path, syn, files, found)
     })?
     report(env, &totals)
     expect totals.files > 1000
@@ -518,7 +556,7 @@ test "every rejection case gets a sound tree and its expected syntax problems" (
 }
 
 test "the dump of every file reads back as an equal tree" (env: &Env) {
-    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files) {
+    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files, found) {
         dump_round_trips(env, path, syn)
     })?
     report(env, &totals)
@@ -529,8 +567,8 @@ test "the dump of every file reads back as an equal tree" (env: &Env) {
 test "item hashes survive a new layout and comment edits; doc hashes follow the doc comments" (
     env: &Env,
 ) {
-    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files) {
-        hashed(env, path, syn)
+    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files, found) {
+        hashed(env, path, syn, found)
     })?
     report(env, &totals)
     expect totals.files > 3000
