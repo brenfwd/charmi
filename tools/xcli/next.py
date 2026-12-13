@@ -50,10 +50,17 @@ def cmd_check(argv: list[str]) -> int:
     before the CIR checks (linearity, borrows).  A test build of the whole package checks every module, and its
     calls through `dyn` views see every implementation the package has; `--no-run` stops before running.
     A test build of one file checks only that file's program, so it can miss errors the package shows.
-    `test` does not build `bench` blocks, so `bench --list` (which builds them without running) follows."""
+    `test` does not build `bench` blocks, so `bench --list` (which builds them without running) runs beside it."""
     charmc = find_fast_charmc()
-    status = run([charmc, "test", "--no-run", *argv], cwd=PACKAGE)
-    return status or run([charmc, "bench", "--list", *argv], cwd=PACKAGE)
+    steps = [[charmc, "test", "--no-run", *argv], [charmc, "bench", "--list", *argv]]
+    jobs = [subprocess.Popen(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True) for step in steps]
+    status = 0
+    for job in jobs:  # the two builds run side by side; their output is printed one after the other
+        out, _ = job.communicate()
+        sys.stdout.write(out)
+        status = status or job.returncode
+    return status
 
 
 def cmd_build(argv: list[str]) -> int:
