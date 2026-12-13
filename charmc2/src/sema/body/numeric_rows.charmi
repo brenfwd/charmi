@@ -1,0 +1,177 @@
+// sema.body.numeric_rows: the arguments and receivers of the built-in rows that move between
+// numbers, `distinct` types and enums: `raw`, `declassify`, `from` and `try_from`.
+//
+// Exports, each imported by name (`import sema.body.numeric_rows.from_argument`):
+// `base_of`, `reveal_raw`, `from_argument`, `try_from_argument`, `reason_argument`.
+//
+// - `x.raw()` takes the base value out of a `distinct` type; a secret type has only
+//   `declassify`, so `raw` on one is T1104 (`reveal_raw`).
+// - `x.declassify("why")` is the one way out of a secret type: its argument is one non-empty
+//   string literal, kept in the call so that a reviewer finds the reason (T1104 otherwise).
+// - `D.from(v)` takes a base value into a `distinct` type: `v` is checked against the base.  On a
+//   type with a niche the value must be known at compile time and not the niche (T1103); a value
+//   that is only known at run time goes through `D.try_from(v)`.
+// - `T.try_from(v)` converts an integer (or, to or from a float, a float) exactly, `None`
+//   otherwise; on an enum the integer is a variant's discriminant.  Anything else is T0001 with
+//   the installed compiler's words.
+
+import base.stop.Stop
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.body.block.with_default
+import sema.body.opdiag.Secret
+import sema.body.opdiag.report_secret
+import sema.body.operand.classify
+import sema.body.scalars.string_literal
+import sema.body.words.Report
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.tt.ids.NodeId
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.TypeId
+
+/// The base value type of the `distinct` type `ty`; `None` for any other type.
+pub fn base_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?TypeId {
+    if classify(cx, ty)? is .Distinct(numbered) { return Ok(Some(numbered.base)) }
+    Ok(None)
+}
+
+/// False, after T1104 at `at`, when `ty` is a secret type: `raw` cannot take its value out.
+pub fn reveal_raw(@noescape cx: &mut Cx, at: Pos, ty: TypeId) Stop!bool {
+    if classify(cx, ty)? is .Distinct(numbered) and numbered.ops == .Secret {
+        report_secret(cx, at, .Raw, ty)?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+/// The argument `arg` of `D.from(arg)` (`call` is the whole call): a base value of `ty`.
+pub fn from_argument(@noescape cx: &mut Cx, call: Node, arg: Node, ty: TypeId) Stop!NodeId {
+    let .Distinct(numbered) = classify(cx, ty)? else {
+        return Err(cx.ctx().bug("body: `from` on a type that is no distinct type"))
+    }
+    let node = cx.value(arg, Expect.init(numbered.base, Why.rule(.Arg)))?
+    if cx.tree().ty(node) == ERROR or numbered.niche is None { return Ok(node) }
+    let .Const(folded) = cx.tree().node(node) else {
+        report_niche_needs_constant(cx, call, arg, ty)?
+        return cx.error_node(arg)
+    }
+    if numbered.niche == Some(folded.value) { return Ok(cx.error_node(arg)?) }
+    Ok(node)
+}
+
+// T1103: `D.from(x)` of a value not known at compile time, on a type with a niche.
+fn report_niche_needs_constant(@noescape cx: &mut Cx, call: Node, arg: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = Report {
+        code: .InvalidNiche,
+        at: cx.pos(call),
+        label: "not known at compile time",
+        message: message_of(
+            alloc,
+            fmt(
+                "`{}.from(x)` takes a constant: `{}` has a niche, and `x` could be it",
+                shown,
+                shown,
+            ).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "use `{}.try_from(x)`, which gives `None` for the niche or a value out of range",
+                    shown,
+                ).to_string(alloc),
+            ),
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// The argument `arg` of `T.try_from(arg)` on the type `ty`, an enum when `is_enum`: an integer, or
+/// a float where `ty` is a number.  The node, with an untyped literal defaulted.
+pub fn try_from_argument(@noescape cx: &mut Cx, arg: Node, ty: TypeId, is_enum: bool) Stop!NodeId {
+    let node = cx.value(arg, Expect.infer())?
+    let have = cx.tree().ty(node)
+    if have == ERROR { return Ok(node) }
+    let accepted = match classify(cx, have)? {
+        .ComptimeInt | .Int(_) => true,
+        .ComptimeFloat | .Float(_) => not is_enum,
+        .Distinct(numbered) => not is_enum and numbered.ops != .Secret and not numbered.product,
+        _ => false,
+    }
+    if accepted { return with_default(cx, node) }
+    report_try_from_argument(cx, arg, ty, have, is_enum)?
+    cx.error_node(arg)
+}
+
+// T0001: `T.try_from` of a value that is no number.
+fn report_try_from_argument(
+    @noescape cx: &mut Cx,
+    arg: Node,
+    ty: TypeId,
+    have: TypeId,
+    is_enum: bool,
+) Stop!void {
+    let alloc = cx.scratch()
+    let target = type_text(cx, alloc, ty)?
+    let found = type_text(cx, alloc, have)?
+    let help = if is_enum {
+        enum_help(cx, alloc, ty)?
+    } else {
+        Some(
+            message_of(
+                alloc,
+                fmt("pass an integer: `{}.try_from(n)` with `n: u32`", target).to_string(alloc),
+            ),
+        )
+    }
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: "expected an integer",
+        message: message_of(
+            alloc,
+            fmt("`{}.try_from` converts an integer, found `{}`", target, found).to_string(alloc),
+        ),
+        help,
+    }
+    report.send(cx)
+    Ok()
+}
+
+// The help of `E.try_from` on a non-integer: the enum's declared tag type.  An enum whose tag the
+// compiler chooses has no help (the installed compiler's choice is not observable).
+fn enum_help(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId) Stop!?[]u8 {
+    cx.ensure_facts(ty)?
+    let .Enum(shape) = cx.types().facts.shape(cx.ctx(), ty)? else { return Ok(None) }
+    let Some(tag) = shape.tag else { return Ok(None) }
+    let shown = type_text(cx, alloc, tag)?
+    Ok(
+        Some(
+            message_of(
+                alloc,
+                fmt("the integer is the value `e as {}` gives for a variant", shown).to_string(
+                    alloc,
+                ),
+            ),
+        ),
+    )
+}
+
+/// The reason argument `arg` of `x.declassify(..)` (at `name` the method's name): one non-empty
+/// string literal.
+pub fn reason_argument(@noescape cx: &mut Cx, name: Pos, arg: Node, ty: TypeId) Stop!NodeId {
+    let syn = cx.source().syntax
+    let literal = syn.kind(arg) == .StrLit and syn.span(arg).hi - syn.span(arg).lo > 2
+    if not literal {
+        report_secret(cx, name, .Reason, ty)?
+        return cx.error_node(arg)
+    }
+    string_literal(cx, arg, Expect.infer())
+}

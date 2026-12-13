@@ -266,11 +266,17 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 - [x] `method.charmi`: method calls through `member` and its steps (receiver forms, T0103, T0602 naming the
   method, N0004, I0002 on scalars), `x.len` as a call.  Left: `Slot` (`View` callee), `Bound` and `Duck`
   (templates), method macros.
+- [x] `numeric_rows.charmi`: the `distinct`, secret and number rows `raw` (T1104 on a secret), `declassify` (its
+  reason, T1104), `from` (the base value; T1103 for a run-time value on a niche type), `try_from` on integer, float,
+  enum and distinct types (T0001 words), primitive heads (`u8.try_from(x)`, I0002 for a missing name), T1102/T1104/I0002
+  for a method a `distinct` type lacks.  Fixtures `builtins`, `builtin_rejects`.  Not fixtured: `D.from(..)` and
+  `D.try_from(..)` through a `distinct` constant, whose path stops in the fixture harness (the stand-in
+  `const_value` gives no type for `distinct u32`), and the T1103 cases that need it; `declassify` also takes
+  receivers `DistinctInt` in `sema/builtin`'s row.
 - [ ] `builtins.charmi`: rows of `sema/builtin`'s method table for numbers, options, results, hand-backs
   (`or_dispose` with its release callee), arrays and slices, raw pointers; fixtures `builtins`,
   `builtin_rejects`.  Left: vector and mask rows, rows with a closure argument (`map`, `ok_or_else`,
-  `consume`, `map_err`, `or_else_back`), the `distinct`/secret rows (`raw`, `from`, `try_from`, `declassify`),
-  `try_from` on integer, float and enum types, the `Result` forms `OptionOfClosure`, `ResultOfClosure`,
+  `consume`, `map_err`, `or_else_back`), the `Result` forms `OptionOfClosure`, `ResultOfClosure`,
   `ResultErrOfClosure`, `BaseValue`, `Lane` and the vector ones; the `@builtin` calls of 13.1 (`BuiltinCall`
   still stops as not implemented), the `Const` intrinsic rows and the `Host` ones (`Callee.Fn` of the host's
   function reference); `Callee.Intrinsic` for the std declarations that name an intrinsic.
