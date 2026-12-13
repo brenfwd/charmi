@@ -88,13 +88,16 @@ clean, 160 internal errors "the recovery of a cycle asked for a member of the cy
 cover asked for the inferred error set of the function being checked, `sema/queries/facts` `facts_of`), and 37
 N0001 on `TargetOs`:
 
-- `sema/generic` + `sema/body` (body part 6): the 943 "definition-time check of this generic function" are gone (a
-  duck-typed or closure-bound `pub` generic is checked; private ones are not pre-checked; 631 were members of type
-  functions and value-parameter templates, whose check is empty for now, see `sema/generic/TODO.md`); left: 39 "generic
-  methods" (`std.collections::List.retain`), 18 "generic functions" (a type function written as a parameter type,
-  `std.collections.small::check_inline_and_spill`), 2 "compile-time parameters typed by another parameter"
-  (`std.collections::dedup_by`: a call that infers a closure bound), 38 N0001 on members of type functions
-  (`std.collections::List.from_slice`: `T` of the type function is not in scope in the signature).
+- `sema/generic` + `sema/body` (body part 6): members of type functions are definition-checked (`List(T).push`,
+  `Self` and the type function's parameters; a `pub` member of a `pub` type function, duck mode).  Survey before this
+  lane: 2,550 roots, 1,482 clean (about 530 members had an empty check), 40 N0001 (38 on `T` not in scope in a member
+  signature), 26 "generic methods", 19 "type declarations written as values", 19 "a declaration where a value is
+  expected"; after: 1,343 clean, 0 member N0001, 34 "generic methods" (the calls of one member from another, e.g.
+  `Self.init(..)`: the instance of a member needs the receiver type's arguments, `sema/body/generic_call`), 1,035
+  "method macros" (the bodies now run up to their first `assert`/`println`), no new error codes.  Left: 6 "compile-time
+  parameters typed by another parameter" (`std.collections::dedup_by`: a call that infers a closure bound), 2 "generic
+  functions" (a type function written as a parameter type), value-parameter templates (`comptime N: usize`: they
+  stay unchecked, needs an opaque value), enum/union/interface type functions (only a struct's parts are read).
 - `sema/entry`: `main(env: &Env) !void` and T0501 for a non-`pub` `main` or `main() !void` (installed words: note "`main` must be `pub`" / "`main` without parameters must return `i32` or `void`, not `main.Error!void` (take `env: Env` to return `!void`)") are not done: T0501 needs a way to report from outside a query (the report merges only query buffers and the graph buffer), and the `Env` form needs the error text of rule 8 (a `format` method, variant docs: no docs query exists yet).
 - `sema/errset` + `sema/decl` (inferred sets, `!T`): done (`error_set`, the set's shape, `.InferredSet` bodies, `?`/`Err`/tail widening); the `main` of `examples/01_hello.charmi` now checks as far as `println` (method macros).  What is left is in `sema/errset/TODO.md`.
 - `sema/body` loops: done for arrays, slices, lists, iterators, `iter()` and `.enumerate()` (`sema/body/foreach.charmi`); left: drains (`next(self: Self)`), patterns beyond names and flat tuples, `for try`, `inline for`.
