@@ -1,0 +1,216 @@
+// sema.tyexpr.fixtures_test: every type form and every diagnostic of a type expression.
+//
+// Each `fixtures/*.src` is a `sema.resolve.kit` fixture; its questions:
+//
+//     type ITEM          the type ITEM writes: a `const`'s annotation (its value when it has
+//                        none), a function's result (its compile-time parameters are generic)
+//     declared ITEM      the type the declaration ITEM stands for, or `none`
+//     same ITEM ITEM     whether the two items write one type
+//
+// A type is rendered in `types.text`'s form, `generic` when it depends on a parameter; each
+// diagnostic is a line below its question (`sema.resolve.kit.render_diagnostics`).
+//
+// `signature` and `const_value` are stand-ins: a function's parameters are read as written, and
+// a constant is an integer literal, a name of another constant, or a type expression read here;
+// an instance of a type function is a struct of its template and its arguments.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import sema.queries.host.Host
+import sema.queries.lookup.Lookup
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.resolve.kit.Outcome
+import sema.resolve.kit.Words
+import sema.resolve.kit.builtin_name
+import sema.resolve.kit.expect_path
+import sema.resolve.kit.in_session
+import sema.resolve.kit.render_diagnostics
+import sema.resolve.lookup.lookup
+import sema.resolve.member.member
+import sema.tyexpr.declared.declared_type
+import sema.tyexpr.site.Typed
+import sema.tyexpr.stand_in.provide_stand_ins
+import sema.tyexpr.stand_in.written
+import std.mem
+import std.str.fmt
+import types.key.ERROR
+import types.key.TypeId
+import types.text.Printer
+
+const FIXTURES = @embed_dir("fixtures")
+
+// Registers `lookup` and the stand-ins.
+fn provide(engine: &mut Engine(Host)) Stop!void {
+    engine.provide(Lookup, lookup)?
+    engine.provide(Member, member)?
+    provide_stand_ins(engine)
+}
+
+// Answers one question of a fixture.
+fn ask(db: &Db(Host), line: []u8, @noescape out: &mut List(u8)) Stop!void {
+    var words = Words.init(line)
+    let verb = words.next() ?? return Err(.Bug)
+    out.extend_from_slice(line)?
+    out.extend_from_slice(": ")?
+    var buf = Buf.for_file(db.ctx().alloc())
+    let asked = if verb == "type" {
+        ask_type(db, &mut words, out, &mut buf)
+    } else if verb == "declared" {
+        ask_declared(db, &mut words, out)
+    } else if verb == "member" {
+        ask_member(db, &mut words, out, &mut buf)
+    } else if verb == "same" {
+        ask_same(db, &mut words, out, &mut buf)
+    } else {
+        Err(.Bug)
+    }
+    let rendered = render_diagnostics(&buf, out)
+    buf.deinit()
+    match asked {
+        Err(.Bug) => out.extend_from_slice("bug\n")?,
+        Err(.Unimplemented) => out.extend_from_slice("unimplemented\n")?,
+        _ => asked?,
+    }
+    rendered
+}
+
+// `type ITEM`.
+fn ask_type(
+    db: &Db(Host),
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void {
+    let typed = written(db, item_named(db, words)?, buf)?
+    render_typed(db, typed, out)
+}
+
+// `member ITEM NAME [type]`: the member NAME of the type ITEM writes (of the type itself with
+// `type`): what it is, its type, its visibility and the steps to it.
+fn ask_member(
+    db: &Db(Host),
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void {
+    let host = db.host()
+    let receiver = known(written(db, item_named(db, words)?, buf)?) ?? return Err(.Bug)
+    let name = host.symbols.intern(words.next() ?? return Err(.Bug))?
+    let on_type = if words.next() is Some(word) { word == "type" } else { false }
+    let found = db.get(Member, MemberKey { ty: receiver, name, on_type })?
+    match found.found {
+        .Field(at) => write_numbered(db.ctx().alloc(), out, "field ", at)?,
+        .Variant(at) => write_numbered(db.ctx().alloc(), out, "variant ", at)?,
+        .Slot(at) => write_numbered(db.ctx().alloc(), out, "slot ", at)?,
+        .Method(decl) => write_decl(host, out, "method ", decl)?,
+        .Assoc(decl) => write_decl(host, out, "assoc ", decl)?,
+        .Macro(decl) => write_decl(host, out, "macro ", decl)?,
+        .Builtin(id) => {
+            out.extend_from_slice("builtin ")?
+            out.extend_from_slice(builtin_name(id))?
+        },
+        .None(why) => out.extend_from_slice(
+            match why {
+                .Missing => "none missing",
+                .NotVisible => "none not-visible",
+                .Unknown => "none unknown",
+            },
+        )?,
+    }
+    if found.ty is Some(ty) {
+        out.extend_from_slice(": ")?
+        Printer.init(db.ctx(), host.pool, host.decls).write_type(out, ty)?
+    }
+    if found.found is .None(_) { return Ok() }
+    out.extend_from_slice(if found.vis == .Pub { " pub" } else { " private" })?
+    for step in found.steps {
+        out.extend_from_slice(
+            match step {
+                .Deref => " deref",
+                .Borrow => " borrow",
+                .BorrowMut => " borrow-mut",
+            },
+        )?
+    }
+    Ok()
+}
+
+fn write_numbered(alloc: Allocator, @noescape out: &mut List(u8), what: []u8, at: u32) Stop!void {
+    out.extend_from_slice(message_of(alloc, fmt("{}{}", what, at).to_string(alloc)))?
+    Ok()
+}
+
+fn write_decl(host: &Host, @noescape out: &mut List(u8), what: []u8, decl: DeclId) Stop!void {
+    out.extend_from_slice(what)?
+    host.decls.write_path(decl, host.symbols, out)?
+    Ok()
+}
+
+// `declared ITEM`.
+fn ask_declared(db: &Db(Host), words: &mut Words, @noescape out: &mut List(u8)) Stop!void {
+    match declared_type(db, item_named(db, words)?)? {
+        Some(ty) => render_typed(db, .Known(ty), out),
+        None => {
+            out.extend_from_slice("none")?
+            Ok()
+        },
+    }
+}
+
+// `same ITEM ITEM`.
+fn ask_same(
+    db: &Db(Host),
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void {
+    let first = known(written(db, item_named(db, words)?, buf)?)
+    let second = known(written(db, item_named(db, words)?, buf)?)
+    let same = if first is Some(a) { second == Some(a) and a != ERROR } else { false }
+    out.extend_from_slice(if same { "same" } else { "different" })?
+    Ok()
+}
+
+// The type of a typed result that is known.
+fn known(typed: Typed) ?TypeId {
+    match typed {
+        .Known(ty) => Some(ty),
+        .Generic => None,
+    }
+}
+
+fn item_named(db: &Db(Host), words: &mut Words) Stop!DeclId {
+    let host = db.host()
+    let path = words.next() ?? return Err(.Bug)
+    host.decls.parse_path(path, host.symbols)?.ok_or(Stop.Bug)
+}
+
+fn render_typed(db: &Db(Host), typed: Typed, @noescape out: &mut List(u8)) Stop!void {
+    match typed {
+        .Known(ty) => {
+            let host = db.host()
+            Printer.init(db.ctx(), host.pool, host.decls).write_type(out, ty)
+        },
+        .Generic => {
+            out.extend_from_slice("generic")?
+            Ok()
+        },
+    }
+}
+
+test "every type fixture renders as its expectation" (env: &Env) {
+    var outcome = Outcome.init()
+    for e in FIXTURES.entries() {
+        if not mem.ends_with(e.path, ".src") { continue }
+        let path = expect_path(env.allocator(), e.path)?
+        defer path.deinit()
+        let want = FIXTURES.get(path.as_slice()) ?? ""
+        outcome.compare(env, e.path, in_session(env.allocator(), e.bytes, provide, ask)?, want)
+    }
+    outcome.expect_passed(2)
+}

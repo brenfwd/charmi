@@ -1,0 +1,116 @@
+// backend.abi.positions: where in the source the code of each function comes from, for the
+// positions trap messages print and for debug lines.
+//
+// Exports, each imported by name (`import backend.abi.positions.Positions`): `Positions`,
+// `Position`.
+//
+// The driver fills the table before code generation, from the files it read; both back ends read
+// it and never change it.  A CIR span is a pair of byte offsets from the first byte of its
+// function's declaration (`cir.func.Span`), so a function's entry is its file, the line and column
+// of that first byte, and where each later line of the declaration begins.  Lines and columns
+// count from 1; a column counts bytes.
+
+import base.stop.Stop
+import base.sym.Sym
+import std.testing
+
+/// A place in a file.
+pub const Position = struct {
+    /// The file's path, as the program's messages print it.
+    pub file: Sym,
+    pub line: u32,
+    pub col: u32,
+
+    /// The same file, line and column.
+    pub fn eq(self: &Position, other: &Position) bool {
+        self.file == other.file and self.line == other.line and self.col == other.col
+    }
+}
+
+// One function: its file, the place of its declaration, and its line starts in `Positions.breaks`.
+const Origin = struct {
+    file: Sym,
+    line: u32,
+    col: u32,
+    first: u32,
+    count: u32,
+}
+
+/// The positions of the functions of a program, by function symbol.  Linear: freed with `deinit`.
+pub const Positions = linear struct {
+    origins: Map(Sym, Origin),
+    // The line starts of every function, one run each: byte offsets from the declaration's first
+    // byte, ascending.
+    breaks: List(u32),
+
+    /// An empty table allocating from `alloc`.
+    pub fn init(alloc: Allocator) Positions {
+        Positions { origins: Map(Sym, Origin).init(alloc), breaks: List(u32).init(alloc) }
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: Positions) void {
+        let Positions { origins, breaks } = self
+        origins.deinit()
+        breaks.deinit()
+    }
+
+    /// Records that `function` is declared in `file` at (`line`, `col`), and that the later lines
+    /// of its declaration begin at the offsets `breaks` (ascending, from the declaration's first
+    /// byte).
+    pub fn record(
+        self: &mut Positions,
+        function: Sym,
+        file: Sym,
+        at: (u32, u32),
+        breaks: []u32,
+    ) Stop!void {
+        let (line, col) = at
+        let first = self.breaks.len().truncate(u32)
+        self.breaks.extend_from_slice(breaks)?
+        let origin = Origin { file, line, col, first, count: breaks.len.truncate(u32) }
+        _ = self.origins.insert(function, origin)?
+        Ok()
+    }
+
+    /// The position of the byte `offset` bytes past the first byte of `function`'s declaration;
+    /// `None` for a function the table does not have.
+    pub fn position(self: &Positions, function: Sym, offset: u32) ?Position {
+        let origin = *self.origins.get(&function)?
+        let first = origin.first as usize
+        let starts = self.breaks.as_slice().slice(first, first + origin.count as usize)?
+        // The number of later lines that begin at or before `offset`, by bisection.
+        var lo: usize = 0
+        var hi = starts.len
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if *(starts.get(mid) ?? &0) <= offset { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 {
+            return Some(Position { file: origin.file, line: origin.line, col: origin.col + offset })
+        }
+        let start = *(starts.get(lo - 1) ?? &0)
+        Some(Position {
+            file: origin.file,
+            line: origin.line + lo.truncate(u32),
+            col: offset - start + 1,
+        })
+    }
+}
+
+test "a span offset is placed on the declaration's lines" (alloc: Allocator) {
+    defer var table = Positions.init(alloc)
+    let file = Sym.try_from(1u32) ?? return Err(error.Refused)
+    let function = Sym.try_from(2u32) ?? return Err(error.Refused)
+    // A declaration at 10:5 whose later lines begin at offsets 9 and 20.
+    table.record(function, file, (10, 5), &[9, 20])?
+    let cases: [_](u32, u32, u32) = [(3, 10, 8), (9, 11, 1), (13, 11, 5), (22, 12, 3)]
+    for (offset, line, col) in &cases {
+        testing.expect_eq(
+            ?Position,
+            Some(Position { file, line, col }),
+            table.position(function, offset),
+        )?
+    }
+    testing.expect_eq(?Position, None, table.position(file, 0))?
+}

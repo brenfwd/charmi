@@ -1,0 +1,432 @@
+// sema.tyexpr.walk: a type expression to a `TypeId`, form by form.
+//
+// Exports, each imported by name (`import sema.tyexpr.walk.type_of_syntax`): `type_of_syntax`,
+// `Walk`.
+//
+// The forms that are types by their syntax are read here: the primitive names, `type`, `&T`,
+// `&mut T`, `*T`, `*mut T`, `[]T`, `[]mut T`, `[N]T`, `?T`, `E!T`, tuples, `fn` types,
+// `dyn I`, `dyn &I`, `linear dyn I`, a `struct`, `enum`, `union`, `interface` or `distinct`
+// written in place, names and paths (`sema.tyexpr.names`), `Vector(N, T)`, `Range(T, lo, hi)`
+// and calls of type functions (`sema.tyexpr.calls`).  Every other expression in a type position
+// is evaluated at compile time (`const_value(env, .Expr(node))`) and must give a type.
+//
+// The same type written two ways is one `TypeId`: parentheses are looked through, an alias is
+// its value, a left-out argument of a type function is its default.  A wrong part is reported
+// once, at its node, into the caller's buffer, and the whole expression is the error type; a
+// part that depends on a compile-time parameter makes the whole `Generic`.  `!T` (an inferred
+// error set) is the result form of a function, which `signature` reads (`inferred_result`);
+// anywhere else it is T0907.
+
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.host.Host
+import sema.query.db.Db
+import sema.tyexpr.calls.Length
+import sema.tyexpr.calls.call_type
+import sema.tyexpr.calls.length_of
+import sema.tyexpr.declared.body_type
+import sema.tyexpr.names.field_type
+import sema.tyexpr.names.name_type
+import sema.tyexpr.site.Deep
+import sema.tyexpr.site.NESTING
+import sema.tyexpr.site.Out
+import sema.tyexpr.site.Site
+import sema.tyexpr.site.Typed
+import sema.tyexpr.site.flush
+import std.str.fmt
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.ArrayTypeView
+import syntax.view.AttrView
+import syntax.view.ClosureView
+import syntax.view.ParamView
+import types.key.CallConv
+import types.key.DynKey
+import types.key.DynMode
+import types.key.ERROR
+import types.key.Escape
+import types.key.FnKey
+import types.key.Param
+import types.key.TYPE
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.VOID
+
+/// The type the expression `node` of `site` stands for; its problems are reported into `out`.
+pub fn type_of_syntax(db: &Db(Host), site: Site, node: Node, out: &mut Buf) Stop!Typed {
+    let walk = Walk { db, site }
+    var sink = Out.init(db.ctx().alloc())
+    let walked = walk.ty(&mut sink, node)
+    let flushed = flush(db, &site, &sink, out)
+    sink.deinit()
+    flushed?
+    match walked {
+        Ok(typed) => Ok(typed),
+        Err(.Stop(stop)) => Err(stop),
+        Err(.StackExhausted) => Err(db.ctx().exhausted("a type expression nested too deeply")),
+    }
+}
+
+/// One walk over a type expression: what every form reads.
+pub const Walk = struct {
+    pub db: &Db(Host),
+    pub site: Site,
+
+    /// The item's syntax.
+    pub fn syn(self: &Walk) Syntax { self.site.syntax.syntax }
+
+    /// The place of `node`, relative to the first byte of the declaration being read.
+    pub fn pos(self: &Walk, node: Node) Pos {
+        let syn = self.syn()
+        let base = syn.span(self.site.syntax.node).lo
+        let span = syn.span(node)
+        Pos.rel(span.lo - base.min(span.lo), span.hi - base.min(span.hi))
+    }
+
+    /// The place of the token `tok`, relative to the first byte of the declaration being read.
+    pub fn token_pos(self: &Walk, tok: Tok) Pos {
+        let syn = self.syn()
+        let base = syn.span(self.site.syntax.node).lo
+        let span = syn.token_span(tok)
+        Pos.rel(span.lo - base.min(span.lo), span.hi - base.min(span.hi))
+    }
+
+    /// The source text of `node`.
+    pub fn text(self: &Walk, node: Node) []u8 {
+        let syn = self.syn()
+        let span = syn.span(node)
+        let bytes = self.db.host().files.bytes(span.file)
+        bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    }
+
+    /// Reports a diagnostic of `code` at `node`.
+    pub fn report(
+        self: &Walk,
+        out: &mut Out,
+        code: Code,
+        node: Node,
+        label: []u8,
+        message: []u8,
+        help: ?[]u8,
+    ) void {
+        var b = Builder.init(self.db.ctx().alloc(), code, self.pos(node), label, message)
+        if help is Some(text) { b.help(text) }
+        out.report(b.finish())
+    }
+
+    /// The type of the expression `node`.
+    @recursive(max_depth = NESTING)
+    pub fn ty(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        let syn = self.syn()
+        match syn.kind(node) {
+            .Name => name_type(self, out, node),
+            .TypeType => Ok(.Known(TYPE)),
+            .Paren => self.child(out, node, 0),
+            .Ref | .RefMut => self.wrap(out, node, .Ref),
+            .Deref | .PtrMut => self.wrap(out, node, .Ptr),
+            .Opt => self.wrap(out, node, .Option),
+            .SliceType | .ArrayType => self.sequence(out, node),
+            .ErrUnion => self.error_union(out, node),
+            .Tuple => self.tuple(out, node),
+            .FnType => self.fn_type(out, node),
+            .Dyn => self.dyn_type(out, node),
+            .Field => field_type(self, out, node),
+            .Call => call_type(self, out, node),
+            .BuiltinCall => self.builtin_call(out, node),
+            .StructType | .EnumType | .UnionType | .InterfaceType | .Distinct => body_type(
+                self,
+                out,
+                node,
+            ),
+            .Attr => self.child(out, node, 1),
+            .Vis => self.child(out, node, 0),
+            .Impl => {
+                self.report(
+                    out,
+                    Code.NotImplemented,
+                    node,
+                    "not allowed here",
+                    "`impl` stands only before the result type of a function",
+                    None,
+                )
+                Ok(.Known(ERROR))
+            },
+            .InUnit | .UnitPow => Err(
+                .Stop(self.db.ctx().unimplemented("units of measure in a type")),
+            ),
+            .Error => Ok(.Known(ERROR)),
+            // every other expression is evaluated: it must give a type
+            _ => self.evaluated(out, node),
+        }
+    }
+
+    // The type of child `i` of `node`; the error type when it is missing (the parser reported).
+    fn child(self: &Walk, out: &mut Out, node: Node, i: u32) Deep!Typed {
+        let Some(inner) = self.syn().child(node, i) else { return Ok(.Known(ERROR)) }
+        self.ty(out, inner)
+    }
+
+    // `&T`, `&mut T`, `*T`, `*mut T`, `?T`.
+    fn wrap(self: &Walk, out: &mut Out, node: Node, form: Wrapper) Deep!Typed {
+        let .Known(inner) = self.child(out, node, 0)? else { return Ok(.Generic) }
+        if inner == ERROR { return Ok(.Known(ERROR)) }
+        let pool = self.db.host().pool
+        let exclusive = self.syn().kind(node) == .RefMut or self.syn().kind(node) == .PtrMut
+        Ok(
+            .Known(
+                match form {
+                    .Ref => pool.ref_to(inner, exclusive)?,
+                    .Ptr => pool.ptr_to(inner, exclusive)?,
+                    .Option => pool.option_of(inner)?,
+                },
+            ),
+        )
+    }
+
+    // `[]T`, `[]mut T`, `[N]T`.
+    fn sequence(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        let Some(view) = ArrayTypeView.from(self.syn(), node) else { return Ok(.Known(ERROR)) }
+        let Some(element) = view.element() else { return Ok(.Known(ERROR)) }
+        let of = self.ty(out, element)?
+        let pool = self.db.host().pool
+        if view.is_slice() {
+            let .Known(inner) = of else { return Ok(.Generic) }
+            if inner == ERROR { return Ok(.Known(ERROR)) }
+            return Ok(.Known(pool.slice_of(inner, view.is_mut())?))
+        }
+        let length = match view.length() {
+            Some(found) => length_of(self, out, found)?,
+            None => Length.Failed,
+        }
+        match (of, length) {
+            (.Known(inner), .Known(len)) => if inner == ERROR {
+                Ok(.Known(ERROR))
+            } else {
+                Ok(.Known(pool.array_of(inner, len)?))
+            },
+            (_, .Failed) => Ok(.Known(ERROR)),
+            _ => Ok(.Generic),
+        }
+    }
+
+    // `E!T`; `!T` here is T0907.
+    fn error_union(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        let syn = self.syn()
+        let ok = self.child(out, node, 1)?
+        let Some(set) = syn.child(node, 0) else {
+            self.report(
+                out,
+                Code.ErrorSetMisplaced,
+                node,
+                "inferred error set",
+                "an inferred error set `!T` is written only as the result of a function",
+                Some("name the error set: `E!T`"),
+            )
+            return Ok(.Known(ERROR))
+        }
+        let err = self.ty(out, set)?
+        let (.Known(e), .Known(t)) = (err, ok) else { return Ok(.Generic) }
+        if e == ERROR or t == ERROR { return Ok(.Known(ERROR)) }
+        Ok(.Known(self.db.host().pool.error_union(e, t)?))
+    }
+
+    // `(A, B, ..)`.
+    fn tuple(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        let syn = self.syn()
+        var elems = List(TypeId).init(self.db.ctx().alloc())
+        defer elems.deinit()
+        var generic = false
+        var failed = false
+        for each in syn.list(node) {
+            match self.ty(out, each)? {
+                .Known(t) => {
+                    failed = failed or t == ERROR
+                    elems.push(t)?
+                },
+                .Generic => { generic = true },
+            }
+        }
+        if elems.len() == 0 and not generic {
+            self.report(
+                out,
+                Code.ExpectedType,
+                node,
+                "not a type",
+                "`()` is not a type",
+                Some("the type with no data is `void`"),
+            )
+            return Ok(.Known(ERROR))
+        }
+        if generic { return Ok(.Generic) }
+        if failed { return Ok(.Known(ERROR)) }
+        Ok(.Known(self.intern(.Tuple(elems.as_slice()))?))
+    }
+
+    // `fn(P..) R`, `extern "c" fn(P.., ...) R`, with the `@noescape` promises.
+    fn fn_type(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        let syn = self.syn()
+        let Some(view) = ClosureView.from(syn, node) else { return Ok(.Known(ERROR)) }
+        var params = List(Param).init(self.db.ctx().alloc())
+        defer params.deinit()
+        var generic = false
+        var failed = false
+        var variadic = false
+        if view.params() is Some(list) {
+            variadic = list.is_variadic()
+            for each in list.iter() {
+                let (ty_node, escape) = param_parts(syn, each)
+                let Some(written) = ty_node else { continue }
+                match self.ty(out, written)? {
+                    .Known(t) => {
+                        failed = failed or t == ERROR
+                        params.push(Param { ty: t, escape })?
+                    },
+                    .Generic => { generic = true },
+                }
+            }
+        }
+        let result = match view.result() {
+            Some(found) => self.ty(out, found)?,
+            None => .Known(VOID),
+        }
+        let .Known(r) = result else { return Ok(.Generic) }
+        if generic { return Ok(.Generic) }
+        if failed or r == ERROR { return Ok(.Known(ERROR)) }
+        let conv = if view.abi() is Some(_) { CallConv.C } else { CallConv.Charmi }
+        let key = FnKey {
+            params: params.as_slice(),
+            result: r,
+            conv,
+            variadic: variadic and conv == .C
+        }
+        Ok(.Known(self.intern(.Fn(key))?))
+    }
+
+    // `dyn I`, `dyn &I`, `linear dyn I`: a view of an interface.
+    fn dyn_type(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        let syn = self.syn()
+        let Some(operand) = syn.child(node, 0) else { return Ok(.Known(ERROR)) }
+        let is_linear = syn.token_kind(syn.main_token(node)) == .KwLinear
+        let (iface_node, mode) = if syn.kind(operand) == .Ref {
+            (syn.child(operand, 0) ?? operand, DynMode.Shared)
+        } else if is_linear {
+            (operand, DynMode.Linear)
+        } else {
+            (operand, DynMode.Exclusive)
+        }
+        let .Known(iface) = self.ty(out, iface_node)? else { return Ok(.Generic) }
+        if iface == ERROR { return Ok(.Known(ERROR)) }
+        if not self.is_interface(iface) {
+            let alloc = self.db.ctx().alloc()
+            let message = message_of(
+                alloc,
+                fmt("`{}` is not an interface", self.text(iface_node)).to_string(alloc),
+            )
+            self.report(
+                out,
+                Code.ExpectedType,
+                iface_node,
+                "not an interface",
+                message,
+                Some(DYN_HELP),
+            )
+            return Ok(.Known(ERROR))
+        }
+        Ok(.Known(self.intern(.Dyn(DynKey { iface, mode }))?))
+    }
+
+    // Whether a type is an interface.
+    fn is_interface(self: &Walk, ty: TypeId) bool {
+        match self.db.host().pool.type_key(ty) {
+            .Nominal(n) => n.kind == .Interface,
+            .Param(_) => false,
+            _ => false,
+        }
+    }
+
+    // `@This()`; any other builtin is evaluated.
+    fn builtin_call(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        let syn = self.syn()
+        if syn.token_text(syn.main_token(node)) != "@This" { return self.evaluated(out, node) }
+        match self.site.self_type {
+            Some(ty) => Ok(.Known(ty)),
+            None => {
+                self.report(
+                    out,
+                    Code.UnknownName,
+                    node,
+                    "no enclosing type",
+                    "`@This()` is used outside a type",
+                    Some(
+                        "`@This()` names the `struct`, `enum`, `union` or `interface` whose body holds it",
+                    ),
+                )
+                Ok(.Known(ERROR))
+            },
+        }
+    }
+
+    /// The type an expression that is no type by its syntax evaluates to.
+    pub fn evaluated(self: &Walk, out: &mut Out, node: Node) Deep!Typed {
+        if self.site.generics.len > 0 and self.site.uses is None { return Ok(.Generic) }
+        let Some(offset) = self.syn().offset_in_item(node) else { return Ok(.Known(ERROR)) }
+        let key = ConstKey { item: self.site.env, slot: .Expr(offset) }
+        let constant = self.db.get(ConstValue, key)?
+        let Some(value) = constant.value else { return Ok(.Known(ERROR)) }
+        match self.db.host().pool.value_key(value) {
+            .Type(ty) => Ok(.Known(ty)),
+            _ => {
+                let alloc = self.db.ctx().alloc()
+                let message = message_of(
+                    alloc,
+                    fmt("expected a type, found `{}`", self.text(node)).to_string(alloc),
+                )
+                self.report(
+                    out,
+                    Code.ExpectedType,
+                    node,
+                    "not a type",
+                    message,
+                    Some("name a type instead"),
+                )
+                Ok(.Known(ERROR))
+            },
+        }
+    }
+
+    /// The id of a structural type.
+    pub fn intern(self: &Walk, key: TypeKey) Stop!TypeId {
+        let host = self.db.host()
+        host.pool.intern_type(self.db.ctx(), host.decls, key)
+    }
+}
+
+// The forms `wrap` makes.
+const Wrapper = enum {
+    Ref,
+    Ptr,
+    Option,
+}
+
+const DYN_HELP: []u8 =
+    "`dyn I` is a view through the interface `I`'s function table: name an interface, e.g. `dyn Writer`; a generic one in parentheses, `dyn (Iter(u8))` (spec 3.5)"
+
+// The type node of a parameter of a `fn` type, and its promise: `Param` nodes with a name, bare
+// type nodes without, `@noescape` / `@escapes` as attributes around either.
+fn param_parts(syn: Syntax, node: Node) (?Node, Escape) {
+    var at = node
+    var escape = Escape.May
+    while AttrView.from(syn, at) is Some(attr) {
+        if attr.name() == "@noescape" { escape = .Never }
+        at = attr.target() ?? return (None, escape)
+    }
+    if ParamView.from(syn, at) is Some(param) { return (param.ty(), escape) }
+    (Some(at), escape)
+}

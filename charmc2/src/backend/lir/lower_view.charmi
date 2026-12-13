@@ -1,0 +1,219 @@
+// backend.lir.lower_view: `dyn` views lowered: making one, its upcast, its constants, and the
+// function of one of its methods.
+//
+// Exports, each imported by name (`import backend.lir.lower_view.make_view`): `make_view`,
+// `upcast`, `view_const`, `method_target`, `table_layout`, `box_bytes`; for the lowering alone.
+//
+// A view is two words, the referent's address and the table's (10.4); the table is laid out by
+// `backend.abi.vtable`.  A linear view is three parts (10.4): the bytes of the box it owns (its
+// pointer, then its allocator), then the table; its referent is the box's pointer.
+
+import backend.abi.vtable.TableLayout
+import backend.lir.inst.Addr
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower_mem
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.PlaceId
+import cir.inst.MakeView
+import cir.inst.Operand
+import types.facts.AssocConst
+import types.facts.Method
+import types.key.TypeId
+
+// How many interfaces an upcast may search through.
+const SEARCH_LIMIT: usize = 4096
+
+/// `d = view (a)`: the referent's address and the table of (interface, `v.concrete`).
+pub fn make_view(l: &mut Lower, ctx: &Ctx, v: &MakeView) Stop!void {
+    let ty = lower_mem.place_type(l, ctx, v.dst)?
+    let iface = iface_of(l, ctx, ty)?
+    let name = l.env.names.table(iface, v.concrete)
+        ?? return Err(ctx.bug("lir.lower: a method table the names table does not have"))
+    let referent = if v.mode == .Linear {
+        Owner.Box(lower_mem.read_mem(l, ctx, &v.arg)?)
+    } else {
+        Owner.Referent(lower_mem.read_reg(l, ctx, &v.arg)?)
+    }
+    let symbol = l.b.symbol(name, .Program)?
+    let table = lower_mem.symbol_addr(l, symbol, 0)?
+    store_view(l, ctx, v.dst, ty, referent, table)
+}
+
+/// `d = upcast a`: the same referent, the table of the embedded interface.
+pub fn upcast(l: &mut Lower, ctx: &Ctx, dst: PlaceId, arg: &Operand) Stop!void {
+    let from_ty = lower_mem.operand_type(l, ctx, arg)?
+    let to_ty = lower_mem.place_type(l, ctx, dst)?
+    let at = lower_mem.read_mem(l, ctx, arg)?
+    let (referent, table) = view_words(l, ctx, at, from_ty)?
+    let owner = if is_linear_view(l, from_ty) { Owner.Box(at) } else { Owner.Referent(referent) }
+    defer var path = List((TypeId, u32)).init(ctx.alloc())
+    embed_path(l, ctx, iface_of(l, ctx, from_ty)?, iface_of(l, ctx, to_ty)?, &mut path)?
+    var reached = table
+    // The path is in reverse: from the target back to the view's interface.
+    var step = path.len()
+    while step > 0 {
+        step -= 1
+        let (outer, index) = *(path.get(step) ?? break)
+        let layout = table_layout(l, ctx, outer)?
+        let word = Addr.at(.Reg(reached), lower_mem.small(layout.embed_offset(index)))
+        reached = l.b.load(.I64, .I64, .Zero, word)?
+    }
+    store_view(l, ctx, dst, to_ty, owner, reached)
+}
+
+/// `d = view_const p, N`: associated constant N, read through the table.
+pub fn view_const(l: &mut Lower, ctx: &Ctx, dst: PlaceId, view: PlaceId, slot: u32) Stop!void {
+    let ty = lower_mem.place_type(l, ctx, view)?
+    let at = lower_mem.read_place_addr(l, ctx, view)?
+    let (_, table) = view_words(l, ctx, at, ty)?
+    let layout = table_layout(l, ctx, iface_of(l, ctx, ty)?)?
+    let value = l.b.load(
+        .I64,
+        .I64,
+        .Zero,
+        Addr.at(.Reg(table), lower_mem.small(layout.const_offset(slot))),
+    )?
+    let value_at = Addr.at(.Reg(value), 0)
+    let to_ty = lower_mem.place_type(l, ctx, dst)?
+    let found = lower_mem.info(l, ctx, to_ty)?
+    let val = match found.rep {
+        .Zero => return Ok(),
+        .Reg(class) => lower_mem.Val.Reg(l.b.load(class, class, .Zero, value_at)?),
+        .Mem => lower_mem.Val.Mem(value_at),
+    }
+    lower_mem.write(l, ctx, dst, val)
+}
+
+/// The referent's address and the function of method `slot` of the view at `at`, of type `ty`.
+pub fn method_target(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId, slot: u32) Stop!(VReg, VReg) {
+    let (referent, table) = view_words(l, ctx, at, ty)?
+    let layout = table_layout(l, ctx, iface_of(l, ctx, ty)?)?
+    let function = l.b.load(
+        .I64,
+        .I64,
+        .Zero,
+        Addr.at(.Reg(table), lower_mem.small(layout.method_offset(slot))),
+    )?
+    Ok((referent, function))
+}
+
+/// The shape of the method tables of `iface`.
+pub fn table_layout(l: &mut Lower, ctx: &Ctx, iface: TypeId) Stop!TableLayout {
+    defer var methods = List(Method).init(ctx.alloc())
+    defer var consts = List(AssocConst).init(ctx.alloc())
+    l.env.types.members(ctx, iface, &mut methods, &mut consts)?
+    let embeds = if l.env.types.shape(ctx, iface)? is Some(.Interface(shape)) {
+        shape.embeds.len
+    } else {
+        0
+    }
+    Ok(TableLayout {
+        methods: methods.len().truncate(u32),
+        consts: consts.len().truncate(u32),
+        embeds: embeds.truncate(u32),
+        word: 8,
+    })
+}
+
+// The interface of the view type `ty`.
+fn iface_of(l: &Lower, ctx: &Ctx, ty: TypeId) Stop!TypeId {
+    if l.env.types.key(ty) is .Dyn(view) { return Ok(view.iface) }
+    Err(ctx.bug("lir.lower: a view of a type that is not one"))
+}
+
+// What a view holds before its table.
+const Owner = enum {
+    /// The referent's address, of a shared or exclusive view.
+    Referent(VReg),
+    /// The address of the box a linear view owns: its pointer and its allocator, copied whole.
+    Box(Addr),
+}
+
+// True for a linear view type.
+fn is_linear_view(l: &Lower, ty: TypeId) bool {
+    if l.env.types.key(ty) is .Dyn(view) { return view.mode == .Linear }
+    false
+}
+
+/// The bytes of the box a view of type `ty` owns, before its table; `None` for a view that owns
+/// nothing.
+pub fn box_bytes(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!?u64 {
+    if not is_linear_view(l, ty) { return Ok(None) }
+    Ok(Some(lower_mem.field_offset(l, ctx, ty, table_field(l, ty))?))
+}
+
+// The number of the field of the view type `ty` that holds the table: the last one.
+fn table_field(l: &Lower, ty: TypeId) u32 { if is_linear_view(l, ty) { 2 } else { 1 } }
+
+// The referent's address and the table of the view of type `ty` at `at`.
+fn view_words(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId) Stop!(VReg, VReg) {
+    let referent_at = lower_mem.plus(l, at, lower_mem.field_offset(l, ctx, ty, 0)?)?
+    let table_at = lower_mem.plus(l, at, lower_mem.field_offset(l, ctx, ty, table_field(l, ty))?)?
+    Ok((l.b.load(.I64, .I64, .Zero, referent_at)?, l.b.load(.I64, .I64, .Zero, table_at)?))
+}
+
+// Writes the view (referent, table) of type `ty` to `dst`.
+fn store_view(
+    l: &mut Lower,
+    ctx: &Ctx,
+    dst: PlaceId,
+    ty: TypeId,
+    owner: Owner,
+    table: VReg,
+) Stop!void {
+    let at = lower_mem.dest(l, ctx, dst)? ?? return Err(ctx.bug("lir.lower: a view in a register"))
+    let table_offset = lower_mem.field_offset(l, ctx, ty, table_field(l, ty))?
+    match owner {
+        .Referent(referent) => {
+            let referent_at = lower_mem.plus(l, at, lower_mem.field_offset(l, ctx, ty, 0)?)?
+            l.b.store(.I64, referent_at, .Reg(referent))?
+        },
+        .Box(from) => lower_mem.copy_mem(l, at, from, table_offset)?,
+    }
+    l.b.store(.I64, lower_mem.plus(l, at, table_offset)?, .Reg(table))
+}
+
+// The steps from the table of `from` to that of `to`: each an interface and the number of the
+// interface it embeds directly that the next step starts from.
+fn embed_path(
+    l: &Lower,
+    ctx: &Ctx,
+    from: TypeId,
+    to: TypeId,
+    path: &mut List((TypeId, u32)),
+) Stop!void {
+    // Each entry: an interface, the entry it was reached from, and its number among that one's.
+    defer var seen = List((TypeId, ?usize, u32)).init(ctx.alloc())
+    seen.push((from, None, 0))?
+    var next: usize = 0
+    while next < seen.len() and next < SEARCH_LIMIT {
+        let (at, _, _) = *(seen.get(next) ?? break)
+        if at == to { return unwind(&seen, next, path) }
+        if l.env.types.shape(ctx, at)? is Some(.Interface(shape)) {
+            for (index, embedded) in shape.embeds.enumerate() {
+                seen.push((embedded, Some(next), index.truncate(u32)))?
+            }
+        }
+        next += 1
+    }
+    Err(ctx.bug("lir.lower: an upcast to an interface not embedded"))
+}
+
+// The steps that lead to entry `end` of the search, the last step first.
+fn unwind(
+    seen: &List((TypeId, ?usize, u32)),
+    end: usize,
+    path: &mut List((TypeId, u32)),
+) Stop!void {
+    var at = end
+    loop {
+        let (_, parent, index) = *(seen.get(at) ?? break)
+        let from = parent ?? break
+        let (outer, _, _) = *(seen.get(from) ?? break)
+        path.push((outer, index))?
+        at = from
+    }
+    Ok()
+}

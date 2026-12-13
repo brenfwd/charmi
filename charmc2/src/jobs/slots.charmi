@@ -59,6 +59,8 @@ pub(package) const Tokens = linear struct {
     server: ?Jobserver,
     /// Tokens read from the jobserver, for `Stats.tokens_taken`.
     pub(package) mut taken: u64,
+    /// The most tokens held at once, for `Stats.tokens_peak`.
+    pub(package) mut held_peak: u32,
 
     fn take(self: &mut Self) bool {
         if self.free > 0 {
@@ -70,6 +72,7 @@ pub(package) const Tokens = linear struct {
         if not js.try_take() { return false }
         self.held += 1
         self.taken += 1
+        self.held_peak = self.held_peak.max(self.held)
         true
     }
 
@@ -86,7 +89,7 @@ pub(package) const Tokens = linear struct {
 
     /// Closes the jobserver, if any, giving back the tokens still held.
     pub fn deinit(self: Self) void {
-        let Tokens { free: _, held: _, cap: _, server, taken: _ } = self
+        let Tokens { free: _, held: _, cap: _, server, taken: _, held_peak: _ } = self
         if server is Some(js) { js.deinit() }
     }
 
@@ -147,6 +150,7 @@ pub(package) const Slots = linear struct {
                 cap: budget - 1,
                 server,
                 taken: 0,
+                held_peak: 0,
             },
             states,
             started: 1,
@@ -367,6 +371,7 @@ pub(package) const Slots = linear struct {
         var g = self.lock()
         var all = g.get().stats
         all.tokens_taken = g.get().tokens.taken
+        all.tokens_peak = g.get().tokens.held_peak
         g.unlock()
         all.scheduler_locks = self.locks.load(.Relaxed)
         all.wakes = self.wakes.load(.Relaxed)
@@ -443,6 +448,11 @@ test "grant gives a free slot to an idle thread exactly when work is queued" (al
     }
 }
 
+// The pool's costs per job.  The queue's lock is taken once to push and once to remove each job
+// whatever the schedule (looks at empty queues are not counted), so that bound holds on four threads.
+// Scheduler locks and wake-ups also come from how often a thread finds the queues empty and idles,
+// which depends on how the threads interleave under load; they are bounded on one thread, where
+// nothing idles, no schedule varies and nothing waits.
 test "the pool's own costs per job are bounded" (alloc: Allocator) {
     for seed in 0u64..8 {
         defer let sum = Atomic(u64).init(0)
@@ -455,10 +465,15 @@ test "the pool's own costs per job are bounded" (alloc: Allocator) {
         let jobs = stats.ordinary.jobs
         testing.expect_eq(1u64 + 10 + 100 + 1000, jobs)?
         testing.expect_eq(jobs - 1, stats.records)?
-        // Measured on 16 cores, seed 0: 2,478 queue locks, 76 scheduler locks, 6 wake-ups for 1,111
-        // jobs.  The bounds leave room for schedules where idle threads look for work more often.
-        expect stats.queue_locks <= 8 * jobs
-        expect stats.scheduler_locks <= jobs
-        expect stats.wakes <= jobs
+        expect stats.queue_locks <= 2 * jobs
     }
+    defer let sum = Atomic(u64).init(0)
+    let (_, stats) = run_in(alloc, Config.for_threads(1), void, fn |&sum| (job) Stop!void {
+        if fan_out(job, 3, 10, 0, &sum) is Err(_) { return Err(.Bug) }
+        Ok()
+    })?
+    let jobs = stats.ordinary.jobs
+    expect stats.queue_locks <= 2 * jobs
+    expect stats.scheduler_locks <= jobs
+    expect stats.wakes <= jobs
 }

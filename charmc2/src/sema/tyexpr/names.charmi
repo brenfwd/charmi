@@ -1,0 +1,380 @@
+// sema.tyexpr.names: names and dotted paths in a type position.
+//
+// Exports, each imported by name (`import sema.tyexpr.names.name_type`): `name_type`,
+// `field_type`, `primitive`.
+//
+// A name, in order: a local of the item (`Site.uses`: a compile-time parameter, else N0005), a
+// compile-time parameter of a declaration's head (`Site.generics`: `Generic`), `Self`, a
+// primitive type name, then what `lookup` says it means in the module.  A path `a.b.C` is
+// `sema.resolve.path`'s, and its end must be a type: a type declaration, an alias, an associated
+// type.  A name or path that means something else is N0005 (N0007 for a module), one that means
+// nothing is reported by `sema.resolve.report`, with its help.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import diag.codes.Code
+import diag.diagnostic.message_of
+import index.scope.Local
+import index.scope.LocalId
+import index.scope.LocalKind
+import sema.builtin.index.RowId
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Meaning
+import sema.queries.lookup.Named
+import sema.resolve.path.Reached
+import sema.resolve.path.follow
+import sema.resolve.path.path
+import sema.resolve.visible.UseSite
+import sema.tyexpr.declared.declared_type
+import sema.tyexpr.site.Deep
+import sema.tyexpr.site.Out
+import sema.tyexpr.site.Typed
+import sema.tyexpr.walk.Walk
+import std.str.fmt
+import syntax.tree.Node
+import syntax.view.FieldView
+import syntax.view.ParamView
+import types.key.BOOL
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.F32
+import types.key.F64
+import types.key.I128
+import types.key.I16
+import types.key.I32
+import types.key.I64
+import types.key.I8
+import types.key.ISIZE
+import types.key.InstanceId
+import types.key.NEVER
+import types.key.ParamKey
+import types.key.TYPE
+import types.key.TypeId
+import types.key.U128
+import types.key.U16
+import types.key.U32
+import types.key.U64
+import types.key.U8
+import types.key.USIZE
+import types.key.VOID
+
+/// The primitive type a name spells, if it spells one.
+pub fn primitive(text: []u8) ?TypeId {
+    for row in &PRIMITIVE_NAMES { if row.0 == text { return Some(row.1) } }
+    None
+}
+
+const PRIMITIVE_NAMES: [_]([]u8, TypeId) = [
+    ("bool", BOOL),
+    ("void", VOID),
+    ("never", NEVER),
+    ("i8", I8),
+    ("i16", I16),
+    ("i32", I32),
+    ("i64", I64),
+    ("i128", I128),
+    ("isize", ISIZE),
+    ("u8", U8),
+    ("u16", U16),
+    ("u32", U32),
+    ("u64", U64),
+    ("u128", U128),
+    ("usize", USIZE),
+    ("f32", F32),
+    ("f64", F64),
+    ("comptime_int", COMPTIME_INT),
+    ("comptime_float", COMPTIME_FLOAT),
+]
+
+/// The type a `Name` node stands for.
+pub fn name_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
+    let syn = w.syn()
+    let text = w.text(node)
+    let host = w.db.host()
+    let name = host.symbols.intern(text)?
+    if bound_local(w, out, node) is Some(id) { return local_type(w, out, node, id) }
+    for generic in w.site.generics { if generic == name { return Ok(.Generic) } }
+    if text == "Self" { return self_type(w, out, node) }
+    if primitive(text) is Some(ty) { return Ok(.Known(ty)) }
+    let meaning = *w.db.get(Lookup, Named { scope: w.site.module, name })?
+    meaning_type(w, out, node, name, &meaning, text)
+}
+
+// The local the name at `node` is bound to, when the site knows the item's locals.
+fn bound_local(w: &Walk, out: &mut Out, node: Node) ?LocalId {
+    let uses = w.site.uses?
+    let offset = w.syn().offset_in_item(node)?
+    uses.binding(offset)?
+}
+
+// `Self` in a type's body.
+fn self_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
+    if w.site.self_type is Some(ty) { return Ok(.Known(ty)) }
+    w.report(
+        out,
+        Code.UnknownName,
+        node,
+        "not found",
+        "cannot find type `Self` in this scope",
+        Some(
+            "`Self` names the type whose body holds it: use it inside a `struct`, `enum`, `union` or `interface`",
+        ),
+    )
+    Ok(.Known(ERROR))
+}
+
+// The type a meaning of a name stands for; a meaning that is no type is reported.
+fn meaning_type(
+    w: &Walk,
+    out: &mut Out,
+    node: Node,
+    name: Sym,
+    meaning: &Meaning,
+    written: []u8,
+) Deep!Typed {
+    match *meaning {
+        .Decl(decl) => decl_type(w, out, node, decl, meaning, written),
+        .Module(_) => {
+            out.later(.NotAType(w.pos(node), *meaning, written))?
+            Ok(.Known(ERROR))
+        },
+        .Builtin(row) => builtin_type(w, out, node, name, row.raw(), written),
+        .None(_, _) => {
+            out.later(.Unfound(w.pos(node), name, *meaning))?
+            Ok(.Known(ERROR))
+        },
+    }
+}
+
+// The type a declaration stands for, or N0005.
+fn decl_type(
+    w: &Walk,
+    out: &mut Out,
+    node: Node,
+    decl: DeclId,
+    meaning: &Meaning,
+    written: []u8,
+) Deep!Typed {
+    if declared_type(w.db, decl)? is Some(ty) { return Ok(.Known(ty)) }
+    out.later(.NotAType(w.pos(node), *meaning, written))?
+    Ok(.Known(ERROR))
+}
+
+// A built-in name in a type position: a built-in variant is no type (N0001, as the installed
+// compiler reports it); `Vector` and `Range` alone are constructors that want their arguments.
+fn builtin_type(
+    w: &Walk,
+    out: &mut Out,
+    node: Node,
+    name: Sym,
+    raw: u32,
+    written: []u8,
+) Deep!Typed {
+    let Some(row) = RowId.from_raw(raw) else { return Ok(.Known(ERROR)) }
+    match row.table {
+        .Variant => {
+            let missing = Meaning.None(.Missing, &[])
+            out.later(.Unfound(w.pos(node), name, missing))?
+            Ok(.Known(ERROR))
+        },
+        .BuiltinType => {
+            if written == "Vector" or written == "Range" {
+                let alloc = w.db.ctx().alloc()
+                let message = message_of(
+                    alloc,
+                    fmt("`{}` makes a type from its arguments", written).to_string(alloc),
+                )
+                let help = if written == "Vector" {
+                    "write `Vector(4, f32)`"
+                } else {
+                    "write `Range(u8, 0, 10)`"
+                }
+                w.report(out, Code.ExpectedType, node, "not a type", message, Some(help))
+                return Ok(.Known(ERROR))
+            }
+            Err(.Stop(w.db.ctx().unimplemented("the compile-time-only built-in types")))
+        },
+        .Builtin | .Intrinsic | .Attribute | .Method => Ok(.Known(ERROR)),
+    }
+}
+
+/// The type a dotted path (`a.b.C`, `Shape.Inner`, `T.Elem`) stands for.
+pub fn field_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
+    let syn = w.syn()
+    var names = List(Sym).init(w.db.ctx().alloc())
+    defer names.deinit()
+    var nodes = List(Node).init(w.db.ctx().alloc())
+    defer nodes.deinit()
+    var at = node
+    while FieldView.from(syn, at) is Some(field) {
+        names.push(w.db.host().symbols.intern(syn.token_text(field.name()))?)?
+        nodes.push(at)?
+        at = field.base() ?? return Ok(.Known(ERROR))
+    }
+    if syn.kind(at) != .Name { return w.evaluated(out, node) }
+    names.push(w.db.host().symbols.intern(syn.token_text(syn.main_token(at)))?)?
+    nodes.push(at)?
+    names.reverse()
+    nodes.reverse()
+    path_type(w, out, node, names.as_slice(), nodes.as_slice(), at)
+}
+
+// The type the path `names` (written at `nodes`, the first at `head`) stands for.
+fn path_type(
+    w: &Walk,
+    out: &mut Out,
+    node: Node,
+    names: []Sym,
+    nodes: []Node,
+    head: Node,
+) Deep!Typed {
+    let site = UseSite { module: w.site.module, test: false }
+    let reached = match head_type(w, out, head)? {
+        Some(.Known(ty)) => {
+            if ty == ERROR { return Ok(.Known(ERROR)) }
+            follow(w.db, &site, .Type(ty), names, 1)?
+        },
+        Some(.Generic) => return Ok(.Generic),
+        None => path(w.db, &site, names)?,
+    }
+    reached_type(w, out, node, names, nodes, &reached)
+}
+
+// The type a local or `Self` at the head of a path stands for; `None` for a name `lookup` takes.
+fn head_type(w: &Walk, out: &mut Out, head: Node) Deep!?Typed {
+    let syn = w.syn()
+    let text = syn.token_text(syn.main_token(head))
+    if bound_local(w, out, head) is Some(_) or text == "Self" {
+        return Ok(Some(name_type(w, out, head)?))
+    }
+    let name = w.db.host().symbols.intern(text)?
+    for generic in w.site.generics { if generic == name { return Ok(Some(.Generic)) } }
+    Ok(None)
+}
+
+// The end of a path as a type, or its diagnostic.
+fn reached_type(
+    w: &Walk,
+    out: &mut Out,
+    node: Node,
+    names: []Sym,
+    nodes: []Node,
+    reached: &Reached,
+) Deep!Typed {
+    let written = w.text(node)
+    match *reached {
+        .Meaning(meaning) => {
+            let last = *(names.get(names.len - 1) ?? return Ok(.Known(ERROR)))
+            meaning_type(w, out, node, last, &meaning, written)
+        },
+        .Member(_, found) => match found.found {
+            .Assoc(decl) => decl_type(w, out, node, decl, &Meaning.Decl(decl), written),
+            .Method(decl) => decl_type(w, out, node, decl, &Meaning.Decl(decl), written),
+            _ => {
+                let alloc = w.db.ctx().alloc()
+                let message = message_of(
+                    alloc,
+                    fmt("expected a type, found `{}`", written).to_string(alloc),
+                )
+                w.report(
+                    out,
+                    Code.ExpectedType,
+                    node,
+                    "not a type",
+                    message,
+                    Some("name a type instead"),
+                )
+                Ok(.Known(ERROR))
+            },
+        },
+        .Type(ty) => Ok(.Known(ty)),
+        .Stuck(at, stuck) => {
+            let place = *(nodes.get(at as usize) ?? &node)
+            let pos = w.token_pos(w.syn().main_token(place))
+            out.later(
+                .Stuck(pos, List(Sym).from_slice(w.db.ctx().alloc(), names)?.leak(), at, stuck),
+            )?
+            Ok(.Known(ERROR))
+        },
+    }
+}
+
+// The type a local of the item stands for: a compile-time parameter's argument or type
+// parameter; any other local is no type.
+fn local_type(w: &Walk, out: &mut Out, node: Node, id: LocalId) Deep!Typed {
+    let uses = w.site.uses ?? return Ok(.Known(ERROR))
+    let local = uses.local(id)
+    if local.kind != LocalKind.ComptimeParam {
+        let alloc = w.db.ctx().alloc()
+        let text = w.db.host().symbols.text(local.name)
+        let message = message_of(
+            alloc,
+            fmt("expected a type, found the local `{}`", text).to_string(alloc),
+        )
+        w.report(
+            out,
+            Code.ExpectedType,
+            node,
+            "not a type",
+            message,
+            Some("a local holds a value; name a type instead"),
+        )
+        return Ok(.Known(ERROR))
+    }
+    match w.site.env {
+        .Instance(instance) => argument_type(w, out, uses.locals, local, instance),
+        .Decl(template) => parameter_type(w, out, uses.locals, local, template),
+    }
+}
+
+// The argument an instance gives a compile-time parameter: its `comptime` parameters' arguments
+// are the instance's, in order.
+fn argument_type(
+    w: &Walk,
+    out: &mut Out,
+    locals: []Local,
+    local: &Local,
+    instance: InstanceId,
+) Deep!Typed {
+    let index = position(locals, local, true)
+    let key = w.db.host().pool.instance_key(instance)
+    let Some(value) = key.args.get(index) else { return Ok(.Known(ERROR)) }
+    match w.db.host().pool.value_key(*value) {
+        .Type(ty) => Ok(.Known(ty)),
+        _ => Ok(.Known(ERROR)),
+    }
+}
+
+// The type parameter a compile-time parameter is inside its template's definition-time check.
+fn parameter_type(
+    w: &Walk,
+    out: &mut Out,
+    locals: []Local,
+    local: &Local,
+    template: DeclId,
+) Deep!Typed {
+    let index = position(locals, local, false).truncate(u32)
+    let syn = w.syn()
+    var bound: ?TypeId = None
+    if syn.node_in_item(w.site.syntax.item, local.node) is Some(param) {
+        if ParamView.from(syn, param) is Some(view) and view.ty() is Some(written) {
+            if w.ty(out, written)? is .Known(ty) and ty != TYPE and ty != ERROR { bound = Some(ty) }
+        }
+    }
+    Ok(.Known(w.intern(.Param(ParamKey { template, index, bound }))?))
+}
+
+// The place of a parameter among its function's parameters (`comptime_only`: among its
+// compile-time ones): the parameters of one owner are its first locals, in order.
+fn position(locals: []Local, local: &Local, comptime_only: bool) usize {
+    var n: usize = 0
+    for other in locals {
+        if other.owner != local.owner or other.node >= local.node { continue }
+        let counts = other.kind == LocalKind.ComptimeParam or
+            (not comptime_only and other.kind == LocalKind.Param)
+        if counts { n += 1 }
+    }
+    n
+}
