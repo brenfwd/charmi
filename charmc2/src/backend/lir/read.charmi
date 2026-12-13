@@ -88,6 +88,7 @@ import base.decl.Decls
 import base.stop.Stop
 import base.sym.Sym
 import base.text.push_unescaped
+import cir.scan.Scan
 import std.heap
 import std.mem
 import std.str
@@ -176,16 +177,9 @@ pub const Reader = struct {
 
     /// Skips spaces, tabs, line breaks and `//` comments.
     pub fn skip(self: &mut Reader) void {
-        loop {
-            if self.text.get(self.at) is Some(byte) and
-                (*byte == b' ' or *byte == b'\t' or *byte == b'\n' or *byte == b'\r') {
-                self.at += 1
-            } else if mem.starts_with(u8, self.rest(), "//") {
-                while self.text.get(self.at) is Some(byte) and *byte != b'\n' { self.at += 1 }
-            } else {
-                return
-            }
-        }
+        var scan = Scan { text: self.text, at: self.at }
+        scan.skip_lines()
+        self.at = scan.at
     }
 
     /// True when the text at the position begins a function.
@@ -422,8 +416,7 @@ pub const Reader = struct {
         let written = scope.defs.len()
         let inst = self.operation(scope, word, start)?
         if inst.defs().len() != written {
-            self.at = start
-            return Err(self.fail("the instruction defines another number of registers"))
+            return Err(self.fail_at(start, "the instruction defines another number of registers"))
         }
         b.emit(inst)?
         Ok(inst.is_terminator())
@@ -512,8 +505,7 @@ pub const Reader = struct {
             "stack_check" => Ok(.StackCheck(StackCheck { dst, limit: self.reg(scope)? })),
             "pos" => Ok(.Pos(self.count("expected a position")?)),
             _ => {
-                self.at = start
-                Err(self.fail("expected an instruction"))
+                Err(self.fail_at(start, "expected an instruction"))
             },
         }
     }
@@ -841,8 +833,7 @@ pub const Reader = struct {
         let size = self.digits() ?? return Err(self.fail("expected a number"))
         let value = (i64.try_from(size) ?? i64.MAX) *% (if negative { -1 } else { 1 })
         if i32.try_from(value) is Some(disp) { return Ok(disp) }
-        self.at = start
-        Err(self.fail("a displacement outside 32 bits"))
+        Err(self.fail_at(start, "a displacement outside 32 bits"))
     }
 
     // -- words, numbers and names ---------------------------------------------------------------
@@ -852,6 +843,12 @@ pub const Reader = struct {
     pub(package) fn fail(self: &mut Reader, what: []u8) ReadError {
         self.refuse(what)
         ReadError.Syntax
+    }
+
+    // Back to `start`, and the failure `what` there.
+    fn fail_at(self: &mut Reader, start: usize, what: []u8) ReadError {
+        self.at = start
+        self.fail(what)
     }
 
     // The byte at `at`; 0, which no rule of the grammar wants, past the end.
@@ -915,8 +912,7 @@ pub const Reader = struct {
     pub(package) fn word_is(self: &mut Reader, word: []u8, what: []u8) ReadError!void {
         let start = self.at
         if self.word() == word { return Ok() }
-        self.at = start
-        Err(self.fail(what))
+        Err(self.fail_at(start, what))
     }
 
     // The decimal number at the position, `None` (and nothing read) when there is none or it
@@ -938,19 +934,16 @@ pub const Reader = struct {
     }
 
     // A number that fits 32 bits.
-    pub(package) fn count(self: &mut Reader, what: []u8) ReadError!u32 {
-        let start = self.at
-        if self.digits() is Some(value) and u32.try_from(value) is Some(small) { return Ok(small) }
-        self.at = start
-        Err(self.fail(what))
-    }
+    pub(package) fn count(self: &mut Reader, what: []u8) ReadError!u32 { self.number(u32, what) }
 
     // A number that fits 8 bits.
-    fn small(self: &mut Reader, what: []u8) ReadError!u8 {
+    fn small(self: &mut Reader, what: []u8) ReadError!u8 { self.number(u8, what) }
+
+    // A decimal number that fits `T`.
+    fn number(self: &mut Reader, comptime T: type, what: []u8) ReadError!T {
         let start = self.at
-        if self.digits() is Some(value) and u8.try_from(value) is Some(tiny) { return Ok(tiny) }
-        self.at = start
-        Err(self.fail(what))
+        if self.digits() is Some(value) and T.try_from(value) is Some(fits) { return Ok(fits) }
+        Err(self.fail_at(start, what))
     }
 
     // `letter` and a number: `v12`, `b3`.
@@ -962,8 +955,7 @@ pub const Reader = struct {
                 return Ok(number)
             }
         }
-        self.at = start
-        Err(self.fail(what))
+        Err(self.fail_at(start, what))
     }
 
     // The constant of an `iconst`: a decimal number of 64 bits, signed or unsigned.
@@ -994,37 +986,33 @@ pub const Reader = struct {
     }
 
     pub(package) fn class(self: &mut Reader) ReadError!Class {
-        let start = self.at
-        if named_in(&CLASSES, self.word()) is Some(class) { return Ok(class) }
-        self.at = start
-        Err(self.fail("expected a class: i8, i16, i32, i64, f32 or f64"))
+        self.word_in(&CLASSES, "expected a class: i8, i16, i32, i64, f32 or f64")
     }
 
     fn cond(self: &mut Reader) ReadError!Cond {
-        let start = self.at
-        if named_in(&CONDS, self.word()) is Some(cond) {
-            self.spaces()
-            return Ok(cond)
-        }
-        self.at = start
-        Err(self.fail("expected a condition"))
+        let cond = self.word_in(&CONDS, "expected a condition")?
+        self.spaces()
+        Ok(cond)
     }
 
-    fn order(self: &mut Reader) ReadError!Order {
+    fn order(self: &mut Reader) ReadError!Order { self.word_in(&ORDERS, "expected an ordering") }
+
+    // The value the next word names in `table`.
+    fn word_in(self: &mut Reader, comptime E: type, table: [](E, []u8), what: []u8) ReadError!E {
         let start = self.at
-        if named_in(&ORDERS, self.word()) is Some(order) { return Ok(order) }
-        self.at = start
-        Err(self.fail("expected an ordering"))
+        if named_in(table, self.word()) is Some(value) { return Ok(value) }
+        Err(self.fail_at(start, what))
     }
 
     // A register the text defines.
     fn reg(self: &mut Reader, scope: &Scope) ReadError!VReg {
-        let start = self.at
-        let number = self.id(b'v', "expected a register")?
-        if number as usize >= scope.classes.len() {
-            self.at = start
-            return Err(self.fail("a register without a definition"))
-        }
+        let defined = u32.try_from(scope.classes.len()) ?? u32.MAX
+        let number = self.id_below(
+            b'v',
+            "expected a register",
+            defined,
+            "a register without a definition",
+        )?
         Ok(VReg.try_from(number) ?? VReg.MIN)
     }
 
@@ -1041,32 +1029,51 @@ pub const Reader = struct {
         let start = self.at
         let value = self.constant()?
         if i32.try_from(value) is Some(small) { return Ok(.Imm(small)) }
-        self.at = start
-        Err(self.fail("an immediate outside 32 bits"))
+        Err(self.fail_at(start, "an immediate outside 32 bits"))
     }
 
     fn label(self: &mut Reader, scope: &Scope) ReadError!BlockId {
-        let start = self.at
-        let number = self.id(b'b', "expected a block")?
-        if number < scope.blocks { return Ok(BlockId.try_from(number) ?? BlockId.MIN) }
-        self.at = start
-        Err(self.fail("a block the function does not have"))
+        let number = self.id_below(
+            b'b',
+            "expected a block",
+            scope.blocks,
+            "a block the function does not have",
+        )?
+        Ok(BlockId.try_from(number) ?? BlockId.MIN)
     }
 
     fn slot(self: &mut Reader, scope: &Scope) ReadError!SlotId {
-        let start = self.at
-        let number = self.id(b's', "expected a slot")?
-        if number < scope.slots { return Ok(SlotId.try_from(number) ?? SlotId.MIN) }
-        self.at = start
-        Err(self.fail("a slot the function does not declare"))
+        let number = self.id_below(
+            b's',
+            "expected a slot",
+            scope.slots,
+            "a slot the function does not declare",
+        )?
+        Ok(SlotId.try_from(number) ?? SlotId.MIN)
     }
 
     fn site(self: &mut Reader, scope: &Scope) ReadError!TrapId {
+        let number = self.id_below(
+            b't',
+            "expected a trap site",
+            scope.traps,
+            "a trap site the function does not declare",
+        )?
+        Ok(TrapId.try_from(number) ?? TrapId.MIN)
+    }
+
+    // `letter` and a number below `limit`; `outside` names a number at or past it.
+    fn id_below(
+        self: &mut Reader,
+        letter: u8,
+        what: []u8,
+        limit: u32,
+        outside: []u8,
+    ) ReadError!u32 {
         let start = self.at
-        let number = self.id(b't', "expected a trap site")?
-        if number < scope.traps { return Ok(TrapId.try_from(number) ?? TrapId.MIN) }
-        self.at = start
-        Err(self.fail("a trap site the function does not declare"))
+        let number = self.id(letter, what)?
+        if number < limit { return Ok(number) }
+        Err(self.fail_at(start, outside))
     }
 
     // A symbol the function declares.
@@ -1074,8 +1081,7 @@ pub const Reader = struct {
         let start = self.at
         let name = self.name()?
         if scope.symbols.get(&name) is Some(id) { return Ok(*id) }
-        self.at = start
-        Err(self.fail("a symbol the function does not declare"))
+        Err(self.fail_at(start, "a symbol the function does not declare"))
     }
 
     // `@name` or `@"name"`, interned.
@@ -1107,8 +1113,7 @@ pub const Reader = struct {
             Ok(_) => {},
             Err(.OutOfMemory) => return Err(.OutOfMemory),
             Err(.InvalidEscape) => {
-                self.at = start
-                return Err(self.fail("an escape `base.text` does not have"))
+                return Err(self.fail_at(start, "an escape `base.text` does not have"))
             },
         }
         self.at += 1

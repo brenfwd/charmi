@@ -25,6 +25,7 @@ import base.ctx.Ctx
 import base.stop.Stop
 import base.store.Store
 import cir.func.Function as CirFunction
+import cir.parse.Parsed
 import cir.parse.parse
 import cir.program.Program
 import cir.program.Symbol
@@ -147,6 +148,86 @@ fn name_function(
     names.add_function(function, named)
 }
 
+/// A CIR fixture read and its program named as a driver would (`name_program`), with what its
+/// lowering needs that borrows nothing: the target (x86-64 Linux), the store of its layouts, and
+/// the names.  Linear: freed with `deinit`.
+pub(package) const Prepared = linear struct {
+    /// The fixture's program and definitions.
+    pub parsed: Parsed,
+    /// The target of the layouts.
+    pub target: Target,
+    /// Where the layouts keep what they compute.
+    pub store: Store,
+    /// The symbols of the program.
+    pub names: Names,
+    /// The frozen objects of the program, each once.
+    pub frozen: List(ValueId),
+
+    /// The fixture `text` read by `kit`, its program named; `None` when it does not read.
+    pub fn read(alloc: Allocator, kit: &Kit, text: []u8) Stop!?Prepared {
+        let reading = kit.ctx()
+        let read = parse(&reading, &kit.pool, &kit.decls, text)
+        _ = reading.finish()
+        let parsed = match read {
+            Ok(parsed) => parsed,
+            Err(_) => return Ok(None),
+        }
+        var prepared = Prepared {
+            parsed,
+            target: Target.init(.X86_64Linux),
+            store: Store.init(),
+            names: Names.init(alloc),
+            frozen: List(ValueId).init(alloc),
+        }
+        let types = Types {
+            pool: &kit.pool,
+            decls: &kit.decls,
+            facts: prepared.parsed.defs.facts()
+        }
+        let naming = kit.ctx()
+        let program = &prepared.parsed.program
+        let named = name_program(
+            &naming,
+            kit,
+            program,
+            &types,
+            &mut prepared.names,
+            &mut prepared.frozen,
+        )
+        _ = naming.finish()
+        if named is Err(stop) {
+            prepared.deinit()
+            return Err(stop)
+        }
+        Ok(Some(prepared))
+    }
+
+    /// Frees the program, the store and the names.
+    pub fn deinit(self: Prepared) void {
+        let Prepared { parsed, target: _, store, names, frozen } = self
+        parsed.deinit()
+        store.deinit()
+        names.deinit()
+        frozen.deinit()
+    }
+
+    /// The types of the program, `kit`'s.
+    pub fn types(self: &Prepared, kit: &Kit) Types {
+        Types { pool: &kit.pool, decls: &kit.decls, facts: self.parsed.defs.facts() }
+    }
+
+    /// The layouts of the program's types, `kit`'s, on the target.
+    pub fn layouts(self: &Prepared, kit: &Kit) Layouts {
+        let facts = classify.Types.init(&kit.pool, self.parsed.defs.facts())
+        Layouts.init(facts, &self.target, &self.store)
+    }
+
+    /// What lowering the program needs: `types` and `layouts` (the program's) and the names.
+    pub fn env(self: &Prepared, types: &Types, layouts: &Layouts) Env {
+        Env { types, layouts, names: &self.names }
+    }
+}
+
 /// What lowering a fixture gave.
 pub(package) const Count = struct {
     /// Functions lowered and verified.
@@ -162,31 +243,21 @@ pub(package) const Count = struct {
 /// text.
 pub(package) fn lower_fixture(alloc: Allocator, name: []u8, text: []u8, expected: ?[]u8) !Count {
     defer var kit = Kit.init(alloc)?
-    let reading = kit.ctx()
-    let read_result = parse(&reading, &kit.pool, &kit.decls, text)
-    _ = reading.finish()
-    defer var parsed = match read_result {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            _ = fail(alloc, name, 0, "does not read")?
-            return Err(error.Refused)
-        },
+    defer var prepared = Prepared.read(alloc, &kit, text)? ?? {
+        _ = fail(alloc, name, 0, "does not read")?
+        return Err(error.Refused)
     }
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
-    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
+    let program = &prepared.parsed.program
+    let types = prepared.types(&kit)
+    let layouts = prepared.layouts(&kit)
+    let env = prepared.env(&types, &layouts)
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    defer var names = Names.init(alloc)
-    defer var frozen = List(ValueId).init(alloc)
-    name_program(&ctx, &kit, &parsed.program, &types, &mut names, &mut frozen)?
-    let env = Env { types: &types, layouts: &layouts, names: &names }
-    defer var broken = verify_program(&ctx, &parsed.program, &types, Mode.CodeGeneration(&layouts))?
+    defer var broken = verify_program(&ctx, program, &types, Mode.CodeGeneration(&layouts))?
     var count = Count { lowered: 0, refused: 0 }
     defer var shown = List(u8).init(alloc)
-    for index in 0..parsed.program.function_count() {
-        let function = parsed.program.function(index) ?? break
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? break
         var refused = false
         for found in broken.as_slice() { refused = refused or found.function == index }
         if refused {
@@ -208,9 +279,9 @@ pub(package) fn lower_fixture(alloc: Allocator, name: []u8, text: []u8, expected
         }
         defer var violations = verify(&ctx, &result.function, Capabilities.all())?
         if violations.get(0) is Some(first) {
-            defer var shown = List(u8).init(alloc)
-            show_violation(&ctx, &kit, first, &result.function, &mut shown)?
-            return fail(alloc, name, index, shown.as_slice())
+            defer var message = List(u8).init(alloc)
+            show_violation(&ctx, &kit, first, &result.function, &mut message)?
+            return fail(alloc, name, index, message.as_slice())
         }
         if expected is Some(_) { show_lowered(&ctx, &kit, &result, &mut shown)? }
         count.lowered += 1

@@ -287,6 +287,9 @@ fn data(reader: &mut Reader, fixture: &mut Fixture) ReadError!void {
 /// The largest `zero` data object of a fixture.
 const MAX_ZERO_BYTES: usize = 1 << 20
 
+// The word before the data object a run checks.
+const LEAVING: []u8 = "leaving"
+
 // `run @entry (args) -> expected [leaving @name = "bytes"]`, after the word `run`.
 fn run(reader: &mut Reader, fixture: &mut Fixture) ReadError!void {
     reader.spaces()
@@ -323,8 +326,8 @@ fn run(reader: &mut Reader, fixture: &mut Fixture) ReadError!void {
     }
     reader.spaces()
     var leaving: ?Leaving = None
-    if mem.starts_with(u8, reader.rest(), "leaving") {
-        reader.at += 7
+    if mem.starts_with(u8, reader.rest(), LEAVING) {
+        reader.at += LEAVING.len
         reader.spaces()
         let name = reader.name()?
         reader.spaces()
@@ -486,43 +489,46 @@ fn compare(fixture: &Fixture, eval: &Eval, run: &Run, outcome: Outcome) ?Wrong {
 
 // The C library functions a fixture may call, by the C convention.
 
-fn host_fma(memory: &mut Memory, parts: &mut Parts) ?Fault {
-    _ = memory
-    let a = parts.get(.Float(0)) ?? return Some(.MissingPart)
-    let b = parts.get(.Float(1)) ?? return Some(.MissingPart)
-    let c = parts.get(.Float(2)) ?? return Some(.MissingPart)
-    parts.clear()
-    parts.set(.Float(0), ops.fma(.F64, a, b, c))
-    None
-}
+fn host_fma(memory: &mut Memory, parts: &mut Parts) ?Fault { fused(memory, parts, .F64) }
 
-fn host_fmaf(memory: &mut Memory, parts: &mut Parts) ?Fault {
+fn host_fmaf(memory: &mut Memory, parts: &mut Parts) ?Fault { fused(memory, parts, .F32) }
+
+// `fma` of `class` on the three floating-point arguments.
+fn fused(memory: &mut Memory, parts: &mut Parts, class: Class) ?Fault {
     _ = memory
-    let a = parts.get(.Float(0)) ?? return Some(.MissingPart)
-    let b = parts.get(.Float(1)) ?? return Some(.MissingPart)
-    let c = parts.get(.Float(2)) ?? return Some(.MissingPart)
-    parts.clear()
-    parts.set(.Float(0), ops.fma(.F32, a, b, c))
-    None
+    let (a, b, c) = three_args(parts, true) ?? return Some(.MissingPart)
+    returns(parts, .Float(0), ops.fma(class, a, b, c))
 }
 
 fn host_memcpy(memory: &mut Memory, parts: &mut Parts) ?Fault {
-    let dst = parts.get(.Int(0)) ?? return Some(.MissingPart)
-    let src = parts.get(.Int(1)) ?? return Some(.MissingPart)
-    let len = parts.get(.Int(2)) ?? return Some(.MissingPart)
+    let (dst, src, len) = three_args(parts, false) ?? return Some(.MissingPart)
     if memory.copy_bytes(dst, src, len) is Err(fault) { return Some(fault) }
-    parts.clear()
-    parts.set(.Int(0), dst)
-    None
+    returns(parts, .Int(0), dst)
 }
 
 fn host_memset(memory: &mut Memory, parts: &mut Parts) ?Fault {
-    let dst = parts.get(.Int(0)) ?? return Some(.MissingPart)
-    let byte = parts.get(.Int(1)) ?? return Some(.MissingPart)
-    let len = parts.get(.Int(2)) ?? return Some(.MissingPart)
+    let (dst, byte, len) = three_args(parts, false) ?? return Some(.MissingPart)
     if memory.fill_bytes(dst, byte.truncate(u8), len) is Err(fault) { return Some(fault) }
+    returns(parts, .Int(0), dst)
+}
+
+// The first three arguments of a C call: in integer registers, or (`float`) floating-point ones.
+fn three_args(parts: &Parts, float: bool) ?(u64, u64, u64) {
+    let first = argument(parts, float, 0)?
+    let second = argument(parts, float, 1)?
+    let third = argument(parts, float, 2)?
+    Some((first, second, third))
+}
+
+// Argument `index` of a C call, in an integer register or (`float`) a floating-point one.
+fn argument(parts: &Parts, float: bool, index: u8) ?u64 {
+    parts.get(if float { Part.Float(index) } else { Part.Int(index) })
+}
+
+// The call returns `value` in `part`, and nothing else is left in a register.
+fn returns(parts: &mut Parts, part: Part, value: u64) ?Fault {
     parts.clear()
-    parts.set(.Int(0), dst)
+    parts.set(part, value)
     None
 }
 
@@ -567,38 +573,40 @@ fn tally(kit: &Kit, ctx: &Ctx, text: []u8) Stop!Tally {
     })
 }
 
-test "programs of the required instructions end as their fixture says" (alloc: Allocator) {
+// Expects every function of the fixture `text` to verify and every run to end as the fixture
+// says, and the fixture to have `functions` functions, `to_legalize` of them to legalize, and
+// `runs` runs.
+pub(test) fn expect_clean(
+    alloc: Allocator,
+    text: []u8,
+    functions: usize,
+    to_legalize: usize,
+    runs: usize,
+) !void {
     defer let kit = Kit.init(alloc)?
     let ctx = kit.ctx()
-    let counted = tally(&kit, &ctx, BASIC)
+    let counted = tally(&kit, &ctx, text)
     let reason = ctx.finish()
-    expect reason is None
+    testing.expect(reason is None)?
     let got = counted?
     testing.expect_eq(usize, 0, got.violations)?
     testing.expect_eq(u32, 0, got.first_run)?
-    expect got.first_wrong is None and got.mismatches == 0
-    testing.expect_eq(usize, 12, got.functions)?
+    testing.expect(got.first_wrong is None and got.mismatches == 0)?
+    testing.expect_eq(usize, functions, got.functions)?
+    testing.expect_eq(usize, to_legalize, got.to_legalize)?
+    testing.expect_eq(usize, runs, got.runs)?
+}
+
+test "programs of the required instructions end as their fixture says" (alloc: Allocator) {
     // Only `@checked` uses an optional instruction.
-    testing.expect_eq(usize, 1, got.to_legalize)?
-    testing.expect_eq(usize, 31, got.runs)?
+    expect_clean(alloc, BASIC, 12, 1, 31)?
 }
 
 const EXPANSIONS: []u8 = @embed_file("fixtures/eval/expansions.lir")
 
 test "each optional instruction and its expansion end the same way" (alloc: Allocator) {
-    defer let kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    let counted = tally(&kit, &ctx, EXPANSIONS)
-    let reason = ctx.finish()
-    expect reason is None
-    let got = counted?
-    testing.expect_eq(usize, 0, got.violations)?
-    testing.expect_eq(u32, 0, got.first_run)?
-    expect got.first_wrong is None and got.mismatches == 0
-    testing.expect_eq(usize, 44, got.functions)?
-    // The 22 instructions, and the six expansions that use a later group: `umulh` in the two
-    // checked multiplications, `popcnt` in the counts, `ftoui` in the saturating conversion,
-    // `clz`, `ctz` and `bswap` at 32 bits in the two narrow ones.
-    testing.expect_eq(usize, 28, got.to_legalize)?
-    testing.expect_eq(usize, 153, got.runs)?
+    // To legalize: the 22 instructions, and the six expansions that use a later group: `umulh`
+    // in the two checked multiplications, `popcnt` in the counts, `ftoui` in the saturating
+    // conversion, `clz`, `ctz` and `bswap` at 32 bits in the two narrow ones.
+    expect_clean(alloc, EXPANSIONS, 44, 28, 153)?
 }

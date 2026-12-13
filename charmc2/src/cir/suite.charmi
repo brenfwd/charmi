@@ -35,6 +35,7 @@ import cir.side.Defers
 import cir.side.Proof
 import cir.side.Proofs
 import cir.side.executed
+import cir.testkit.types_of
 import cir.text.print
 import cir.types.Types
 import cir.verify.Mode
@@ -81,40 +82,40 @@ const CANONICAL: [_][]u8 = [
 ]
 
 // The rule each function of `broken.cir` breaks, in the order of the file.
-const BROKEN_RULES: [_]Rule = [
-    .Type,
-    .OperandTag,
-    .OperandTag,
-    .PlaceType,
-    .PlaceType,
-    .Arity,
-    .Arity,
-    .NotWritable,
-    .NotWritable,
-    .Storage,
-    .Storage,
-    .DeferredGroup,
-    .NeverReturns,
-    .NeverReturns,
-    .Switch,
-    .Switch,
-    .Reserved,
-    .Reserved,
-    .Callee,
-    .Type,
-    .Type,
-    .Type,
-    .Callee,
-    .Promotion,
-    .Promotion,
-    .Promotion,
-    .Type,
-    .Arity,
-    .Arity,
-    .ResultBelow,
-    .ResultBelow,
-    .Callee,
-    .Type,
+const BROKEN_RULES: [_]?Rule = [
+    Some(.Type),
+    Some(.OperandTag),
+    Some(.OperandTag),
+    Some(.PlaceType),
+    Some(.PlaceType),
+    Some(.Arity),
+    Some(.Arity),
+    Some(.NotWritable),
+    Some(.NotWritable),
+    Some(.Storage),
+    Some(.Storage),
+    Some(.DeferredGroup),
+    Some(.NeverReturns),
+    Some(.NeverReturns),
+    Some(.Switch),
+    Some(.Switch),
+    Some(.Reserved),
+    Some(.Reserved),
+    Some(.Callee),
+    Some(.Type),
+    Some(.Type),
+    Some(.Type),
+    Some(.Callee),
+    Some(.Promotion),
+    Some(.Promotion),
+    Some(.Promotion),
+    Some(.Type),
+    Some(.Arity),
+    Some(.Arity),
+    Some(.ResultBelow),
+    Some(.ResultBelow),
+    Some(.Callee),
+    Some(.Type),
 ]
 
 const INST_KINDS: usize = Inst.variants.len
@@ -130,9 +131,6 @@ fn layouts_of(kit: &Kit, defs: &Defs, target: &Target, store: &Store) Layouts {
 }
 
 // The types of a session whose nominal facts are `defs`.
-fn types_of(kit: &Kit, defs: &Defs) Types {
-    Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-}
 
 // Reads `text`, or fails the test showing where and why it was refused.
 fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
@@ -172,21 +170,49 @@ fn broken(ctx: &Ctx, program: &Program, types: &Types, mode: Mode) Stop!(usize, 
     Ok((found.len(), Some((first.function, first.violation.rule))))
 }
 
-// Reads `text`, verifies it and prints it: the text printed is `printed`.
-fn reprints(alloc: Allocator, text: []u8, printed: []u8) !void {
+// Reads `text` in a kit of its own and runs `body(ctx, parsed, types, layouts)` on what it read,
+// with the layouts of x86-64 Linux.
+fn with_read(alloc: Allocator, text: []u8, comptime F: type, body: F) !void {
+    comptime assert_free(F)
+    var check = body
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
     defer var kit = Kit.init(alloc)?
     let ctx = kit.ctx()
     defer _ = ctx.finish()
     defer var parsed = read(&ctx, &kit, text)?
     let types = types_of(&kit, &parsed.defs)
-    let (count, first) = broken(&ctx, &parsed.program, &types, .Any)?
+    let layouts = layouts_of(&kit, &parsed.defs, &target, &store)
+    // A job of its own: what it is given beside its context stays borrowed while the context lives.
+    let job = kit.ctx()
+    defer _ = job.finish()
+    check(&job, &parsed, &types, &layouts)?
+    Ok()
+}
+
+// Fails unless `program` breaks no rule that holds for any use.
+fn expect_unbroken(ctx: &Ctx, program: &Program, types: &Types) !void {
+    let (count, first) = broken(ctx, program, types, .Any)?
     // On a violation the test shows the function's index and the rule's number.
     if first is Some((function, rule)) {
         testing.expect_eq((count, function, 255u8), (0usize, function, rule as u8))?
     }
-    defer var out = List(u8).init(alloc)
-    print(&ctx, &parsed.program, &types, &parsed.defs, &mut out)?
-    testing.expect_eq([]u8, printed, &out)?
+}
+
+// Reads `text`, verifies it and prints it: the text printed is `printed`.
+fn reprints(alloc: Allocator, text: []u8, printed: []u8) !void {
+    with_read(alloc, text, fn |alloc, printed| (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        expect_unbroken(ctx, &parsed.program, types)?
+        defer var out = List(u8).init(alloc)
+        print(ctx, &parsed.program, types, &parsed.defs, &mut out)?
+        testing.expect_eq([]u8, printed, &out)?
+        Ok()
+    })
 }
 
 test "every fixture verifies, and reading and printing it gives it back" (alloc: Allocator) {
@@ -273,80 +299,70 @@ test "the fixtures hold every kind of instruction, terminator and obligation" (a
 // The number of a rule; 255 stands for none.
 fn rule_number(rule: ?Rule) u8 { if rule is Some(broken) { broken as u8 } else { 255 } }
 
-// The rule each function of `program` breaks first; `None` for one that breaks none.
-fn first_rules(
+// Fails unless the rule each function of `program` breaks first under `mode` is the one at its
+// index in `wanted`; `None` for one that breaks none.
+fn expect_first_rules(
     ctx: &Ctx,
     program: &Program,
     types: &Types,
     mode: Mode,
-    out: &mut List(?Rule),
-) Stop!void {
+    wanted: []?Rule,
+) !void {
     defer var found = verify_program(ctx, program, types, mode)?
-    for _ in 0..program.function_count() { out.push(None)? }
+    defer var rules = List(?Rule).init(ctx.alloc())
+    for _ in 0..program.function_count() { rules.push(None)? }
     for entry in found.as_slice() {
-        let slot = out.get_mut(entry.function) ?? continue
+        let slot = rules.get_mut(entry.function) ?? continue
         if *slot is None { *slot = Some(entry.violation.rule) }
+    }
+    testing.expect_eq(wanted.len, rules.len())?
+    for (index, rule) in wanted.enumerate() {
+        let first = *(rules.get(index) ?? continue)
+        // The index says which function of the file it is.
+        testing.expect_eq((index, rule_number(rule)), (index, rule_number(first)))?
     }
 }
 
 test "the verifier names the rule each broken function breaks" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, BROKEN)?
-    let program = &parsed.program
-    let types = types_of(&kit, &parsed.defs)
-    defer var rules = List(?Rule).init(alloc)
-    first_rules(&ctx, program, &types, .Any, &mut rules)?
-    testing.expect_eq(BROKEN_RULES.len, rules.len())?
-    for (index, wanted) in BROKEN_RULES.enumerate() {
-        let found = *(rules.get(index) ?? continue)
-        // The index says which function of the file it is.
-        testing.expect_eq((index, wanted as u8), (index, rule_number(found)))?
-    }
+    with_read(alloc, BROKEN, fn (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        expect_first_rules(ctx, &parsed.program, types, .Any, &BROKEN_RULES)
+    })?
 }
 
 test "a call of a compile-time declaration is a violation only for code generation" (
     alloc: Allocator,
 ) {
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, NOTES)?
-    let program = &parsed.program
-    let types = types_of(&kit, &parsed.defs)
-    let (any, _) = broken(&ctx, program, &types, .Any)?
-    testing.expect_eq(0usize, any)?
-    let layouts = layouts_of(&kit, &parsed.defs, &target, &store)
-    let (count, first) = broken(&ctx, program, &types, .CodeGeneration(&layouts))?
-    testing.expect_eq(1usize, count)?
-    expect first == Some((2usize, Rule.Callee))
+    with_read(alloc, NOTES, fn (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        expect_unbroken(ctx, &parsed.program, types)?
+        let (count, first) = broken(ctx, &parsed.program, types, .CodeGeneration(layouts))?
+        testing.expect_eq(1usize, count)?
+        expect first == Some((2usize, Rule.Callee))
+        Ok()
+    })?
 }
 
 test "with the target's layouts, a resizing bit cast and a local without a fitting layout are violations" (
     alloc: Allocator,
 ) {
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, SIZES)?
-    let program = &parsed.program
-    let types = types_of(&kit, &parsed.defs)
-    let (any, _) = broken(&ctx, program, &types, .Any)?
-    testing.expect_eq(0usize, any)?
-    let layouts = layouts_of(&kit, &parsed.defs, &target, &store)
-    defer var rules = List(?Rule).init(alloc)
-    first_rules(&ctx, program, &types, .CodeGeneration(&layouts), &mut rules)?
-    testing.expect_eq(SIZE_RULES.len, rules.len())?
-    for (index, wanted) in SIZE_RULES.enumerate() {
-        let found = *(rules.get(index) ?? continue)
-        // The index says which function of the file it is.
-        testing.expect_eq((index, rule_number(wanted)), (index, rule_number(found)))?
-    }
+    with_read(alloc, SIZES, fn (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        expect_unbroken(ctx, &parsed.program, types)?
+        expect_first_rules(ctx, &parsed.program, types, .CodeGeneration(layouts), &SIZE_RULES)
+    })?
 }
 
 // The number of instructions of every block of `function` that execute under `defers`.
@@ -369,83 +385,98 @@ fn groups_of(function: &Function, out: &mut List(InstId)) Stop!void {
 test "a block is walked whole, or as it executes under the decisions for its groups" (
     alloc: Allocator,
 ) {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, DEFERS)?
-    let program = &parsed.program
-    let function = program.function(0) ?? return Err(error.Missing)
-    defer var groups = List(InstId).init(alloc)
-    groups_of(function, &mut groups)?
-    testing.expect_eq(3usize, groups.len())?
-    // Eight instructions: three markers, the four of the groups, and the call that opens.
-    testing.expect_eq(9u32, function.insts().len)?
-    defer var defers = Defers.init(alloc, function, .Run)?
-    testing.expect_eq(6usize, count_executed(function, &defers))?
-    defers.set(*(groups.get(1) ?? return Err(error.Missing)), .Skip)
-    testing.expect_eq(4usize, count_executed(function, &defers))?
-    defer var none = Defers.init(alloc, function, .Skip)?
-    testing.expect_eq(2usize, count_executed(function, &none))?
-    expect none.get(*(groups.get(0) ?? return Err(error.Missing))) == Decision.Skip
+    with_read(alloc, DEFERS, fn |alloc| (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        let program = &parsed.program
+        let function = program.function(0) ?? return Err(error.Missing)
+        defer var groups = List(InstId).init(alloc)
+        groups_of(function, &mut groups)?
+        testing.expect_eq(3usize, groups.len())?
+        // Eight instructions: three markers, the four of the groups, and the call that opens.
+        testing.expect_eq(9u32, function.insts().len)?
+        defer var defers = Defers.init(alloc, function, .Run)?
+        testing.expect_eq(6usize, count_executed(function, &defers))?
+        defers.set(*(groups.get(1) ?? return Err(error.Missing)), .Skip)
+        testing.expect_eq(4usize, count_executed(function, &defers))?
+        defer var none = Defers.init(alloc, function, .Skip)?
+        testing.expect_eq(2usize, count_executed(function, &none))?
+        expect none.get(*(groups.get(0) ?? return Err(error.Missing))) == Decision.Skip
+        Ok()
+    })?
 }
 
 test "an operand's span is found by its instruction and number" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, DEFERS)?
-    let function = parsed.program.function(1) ?? return Err(error.Missing)
-    let destructure = InstId.try_from(1) ?? return Err(error.Missing)
-    let span = function.operand_span(destructure, 0) ?? return Err(error.Missing)
-    testing.expect_eq((38u32, 39u32), (function.span(span).lo, function.span(span).hi))?
-    expect function.operand_span(destructure, 1) is None
-    expect function.operand_span(InstId.MIN, 0) is None
-    let unspanned = InstId.try_from(3) ?? return Err(error.Missing)
-    expect function.operand_span(unspanned, 0) is None
+    with_read(alloc, DEFERS, fn (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        let function = parsed.program.function(1) ?? return Err(error.Missing)
+        let destructure = InstId.try_from(1) ?? return Err(error.Missing)
+        let span = function.operand_span(destructure, 0) ?? return Err(error.Missing)
+        testing.expect_eq((38u32, 39u32), (function.span(span).lo, function.span(span).hi))?
+        expect function.operand_span(destructure, 1) is None
+        expect function.operand_span(InstId.MIN, 0) is None
+        let unspanned = InstId.try_from(3) ?? return Err(error.Missing)
+        expect function.operand_span(unspanned, 0) is None
+        Ok()
+    })?
 }
 
 test "a proofs table has one answer for each obligation" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, OBLIGATIONS)?
-    let program = &parsed.program
-    let function = program.function(0) ?? return Err(error.Missing)
-    defer var proofs = Proofs.init(alloc, function, .Traps)?
-    testing.expect_eq(2usize, proofs.len())?
-    let first = function.obligations().get(0) ?? return Err(error.Missing)
-    proofs.set(first, .Proven)
-    expect proofs.get(first) == Proof.Proven
-    expect proofs.get(function.obligations().get(1) ?? return Err(error.Missing)) == Proof.Traps
-    expect function.obligation(first).kind == ObligationKind.Overflow
+    with_read(alloc, OBLIGATIONS, fn |alloc| (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        let program = &parsed.program
+        let function = program.function(0) ?? return Err(error.Missing)
+        defer var proofs = Proofs.init(alloc, function, .Traps)?
+        testing.expect_eq(2usize, proofs.len())?
+        let first = function.obligations().get(0) ?? return Err(error.Missing)
+        proofs.set(first, .Proven)
+        expect proofs.get(first) == Proof.Proven
+        expect proofs.get(function.obligations().get(1) ?? return Err(error.Missing)) == Proof.Traps
+        expect function.obligation(first).kind == ObligationKind.Overflow
+        Ok()
+    })?
 }
 
 test "a function names what it needs from the rest of the program" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, KINDS)?
-    let program = &parsed.program
-    let types = types_of(&kit, &parsed.defs)
-    defer var symbols = List(Symbol).init(alloc)
-    var functions: usize = 0
-    var tables: usize = 0
-    for index in 0..program.function_count() {
-        let function = program.function(index) ?? continue
-        symbols.clear()
-        needs(&ctx, function, &types, &mut symbols)?
-        for symbol in symbols.as_slice() {
-            match symbol {
-                .Function(_) => { functions += 1 },
-                .VTable(_, _) => { tables += 1 },
-                .Frozen(_) => {},
+    with_read(alloc, KINDS, fn |alloc| (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        let program = &parsed.program
+        defer var symbols = List(Symbol).init(alloc)
+        var functions: usize = 0
+        var tables: usize = 0
+        for index in 0..program.function_count() {
+            let function = program.function(index) ?? continue
+            symbols.clear()
+            needs(ctx, function, types, &mut symbols)?
+            for symbol in symbols.as_slice() {
+                match symbol {
+                    .Function(_) => { functions += 1 },
+                    .VTable(_, _) => { tables += 1 },
+                    .Frozen(_) => {},
+                }
             }
         }
-    }
-    // The calls of `grow` (three) and `exit`, `grow` taken as a value, the function of the
-    // closure `Adder` made and called; three views made.
-    testing.expect_eq(7usize, functions)?
-    testing.expect_eq(3usize, tables)?
+        // The calls of `grow` (three) and `exit`, `grow` taken as a value, the function of the
+        // closure `Adder` made and called; three views made.
+        testing.expect_eq(7usize, functions)?
+        testing.expect_eq(3usize, tables)?
+        Ok()
+    })?
 }
 
 // The fingerprint, the debug fingerprint and the merge key of function `index` of `program`.
@@ -463,46 +494,52 @@ fn prints(ctx: &Ctx, program: &Program, types: &Types, index: usize) Stop!(
 test "fingerprints: a call's `unsafe` and `spawn` facts and the recursion bound are part of the code" (
     alloc: Allocator,
 ) {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, FACTS)?
-    let types = types_of(&kit, &parsed.defs)
-    // Functions 1 to 4 differ only in the facts of their one call; 0, 5 and 6 only in `recursive`.
-    var keys = List(Fingerprint).init(alloc)
-    defer keys.deinit()
-    for index in 0usize..7 {
-        let (_, _, key) = prints(&ctx, &parsed.program, &types, index)?
-        keys.push(key)?
-    }
-    for (index, key) in keys.as_slice().enumerate() {
-        for other in keys.as_slice().slice(index + 1, keys.len()) ?? &[] {
-            expect not key.eql(&other)
+    with_read(alloc, FACTS, fn |alloc| (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        // Functions 1 to 4 differ only in the facts of their one call; 0, 5 and 6 only in `recursive`.
+        var keys = List(Fingerprint).init(alloc)
+        defer keys.deinit()
+        for index in 0usize..7 {
+            let (_, _, key) = prints(ctx, &parsed.program, types, index)?
+            keys.push(key)?
         }
-    }
+        for (index, key) in keys.as_slice().enumerate() {
+            for other in keys.as_slice().slice(index + 1, keys.len()) ?? &[] {
+                expect not key.eql(&other)
+            }
+        }
+        Ok()
+    })?
 }
 
 test "fingerprints: equal code under two names merges; a moved span changes only the debug one" (
     alloc: Allocator,
 ) {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, TWINS)?
-    let types = types_of(&kit, &parsed.defs)
-    let (first, first_debug, first_key) = prints(&ctx, &parsed.program, &types, 0)?
-    let (second, _, second_key) = prints(&ctx, &parsed.program, &types, 1)?
-    let (_, moved_debug, moved_key) = prints(&ctx, &parsed.program, &types, 2)?
-    let (other, _, other_key) = prints(&ctx, &parsed.program, &types, 3)?
-    // `twin_a` and `twin_b`: the same code, each calling itself.
-    expect not first.eql(&second)
-    expect first_key.eql(&second_key)
-    // `twin_a_moved` differs from `twin_a` in its name and its spans: the same key.
-    expect not moved_debug.eql(&first_debug)
-    expect moved_key.eql(&first_key)
-    // `not_a_twin` wraps where the twins add.
-    expect not other_key.eql(&first_key)
-    expect not other.eql(&first)
+    with_read(alloc, TWINS, fn (
+        ctx: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        layouts: &Layouts,
+    ) !void {
+        let (first, first_debug, first_key) = prints(ctx, &parsed.program, types, 0)?
+        let (second, _, second_key) = prints(ctx, &parsed.program, types, 1)?
+        let (_, moved_debug, moved_key) = prints(ctx, &parsed.program, types, 2)?
+        let (other, _, other_key) = prints(ctx, &parsed.program, types, 3)?
+        // `twin_a` and `twin_b`: the same code, each calling itself.
+        expect not first.eql(&second)
+        expect first_key.eql(&second_key)
+        // `twin_a_moved` differs from `twin_a` in its name and its spans: the same key.
+        expect not moved_debug.eql(&first_debug)
+        expect moved_key.eql(&first_key)
+        // `not_a_twin` wraps where the twins add.
+        expect not other_key.eql(&first_key)
+        expect not other.eql(&first)
+        Ok()
+    })?
 }
 
 // The three fingerprints of function 3 of `kinds.cir` in a session of its own; with `warm`, the

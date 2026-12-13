@@ -13,10 +13,10 @@
 import base.stop.Stop
 import project.graph.*
 import project.hosts
-import project.load.Paths
 import project.load.join
 import project.manifest.*
 import project.problems.Range
+import project.reach.Reach
 import project.report.Reporter
 import project.select
 import project.select.Tag
@@ -25,6 +25,7 @@ import project.version.Requirement
 import project.version.parse_version
 import project.version.text_in
 import source.files.FileId
+import source.loader.Names
 import std.heap
 import std.io
 import std.toml.Text
@@ -510,7 +511,7 @@ fn provisional(
 fn tags_of_repo(alloc: Allocator, resolver: dyn &Resolver, w: &mut Walk, url: Text) Stop!?List(
     Tag,
 ) {
-    var names = Paths.init(alloc)
+    var names = Names.init(alloc)
     defer names.deinit()
     if not resolver.tags(alloc, w.graph.bytes(url), &mut names)? { return Ok(None) }
     var out = List(Tag).init(alloc)
@@ -734,10 +735,29 @@ fn same_source(w: &Walk, j: usize, wanted: Wanted) bool {
 // Recomputes the tag of every repository from all its requirements; true when a choice changed.
 fn choose(alloc: Allocator, resolver: dyn &Resolver, w: &mut Walk, sel: &mut Selection) Stop!bool {
     var changed = false
+    each_repository(alloc, resolver, w, fn |sel, &mut changed| (w, _, url, tags, reqs) {
+        let pick = select.select(reqs, tags, w.graph.pool.as_slice()).ok() ?? return Ok()
+        let t = tags.get(pick) ?? return Ok()
+        if sel.set(w.graph.bytes(url), w.graph.bytes(t.name))? { changed = true }
+        Ok()
+    })?
+    Ok(changed)
+}
+
+// Calls `visit` once for each repository the walk wants that has tags, with the wants, its URL,
+// its tags and the requirements made of it.
+fn each_repository(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    comptime F: fn(&mut Walk, &List(Want), Text, []Tag, []Requirement) Stop!void,
+    visit: F,
+) Stop!void {
     var done = List(Text).init(alloc)
     defer done.deinit()
     let wants = copy_wants(alloc, w)?
     defer wants.deinit()
+    var each = visit
     for want in &wants {
         if listed(w, &done, want.url) { continue }
         done.push(want.url)?
@@ -745,12 +765,9 @@ fn choose(alloc: Allocator, resolver: dyn &Resolver, w: &mut Walk, sel: &mut Sel
         defer tags.deinit()
         let reqs = requirements_of(alloc, w, &wants, want.url)?
         defer reqs.deinit()
-        let pick = select.select(reqs.as_slice(), tags.as_slice(), w.graph.pool.as_slice()).ok()
-            ?? continue
-        let t = tags.get(pick) ?? continue
-        if sel.set(w.graph.bytes(want.url), w.graph.bytes(t.name))? { changed = true }
+        each(w, &wants, want.url, tags.as_slice(), reqs.as_slice())?
     }
-    Ok(changed)
+    Ok()
 }
 
 fn copy_wants(alloc: Allocator, w: &Walk) Stop!List(Want) {
@@ -784,22 +801,12 @@ fn report_selection(
     w: &mut Walk,
     rep: &mut Reporter,
 ) Stop!void {
-    var done = List(Text).init(alloc)
-    defer done.deinit()
-    let wants = copy_wants(alloc, w)?
-    defer wants.deinit()
-    for want in &wants {
-        if listed(w, &done, want.url) { continue }
-        done.push(want.url)?
-        let Some(tags) = tags_of_repo(alloc, resolver, w, want.url)? else { continue }
-        defer tags.deinit()
-        let reqs = requirements_of(alloc, w, &wants, want.url)?
-        defer reqs.deinit()
-        if select.select(reqs.as_slice(), tags.as_slice(), w.graph.pool.as_slice()) is Err(why) {
-            explain_selection(alloc, w, rep, &wants, want.url, tags.as_slice(), why)?
+    each_repository(alloc, resolver, w, fn |alloc, rep| (w, wants, url, tags, reqs) {
+        if select.select(reqs, tags, w.graph.pool.as_slice()) is Err(why) {
+            explain_selection(alloc, w, rep, wants, url, tags, why)?
         }
-    }
-    Ok()
+        Ok()
+    })
 }
 
 // The last entry that made a requirement of `url`.
@@ -1002,40 +1009,41 @@ fn first_of(w: &Walk, wants: &List(Want), url: Text) Want {
     last_of(w, wants, url)
 }
 
-// The first want of the repository whose major differs from `than`'s.
-fn differing(w: &Walk, wants: &List(Want), url: Text, than: Want) Want {
+// The first want of the repository whose requirement `holds` accepts; `fallback` when none does.
+fn first_want(
+    w: &Walk,
+    wants: &List(Want),
+    url: Text,
+    fallback: Want,
+    comptime F: fn(&Requirement) bool,
+    holds: F,
+) Want {
+    var accepts = holds
     for other in wants {
-        if w.graph.bytes(other.url) == w.graph.bytes(url) and other.req.major != than.req.major {
-            return other
-        }
-    }
-    than
-}
-
-// The first want of the repository that is a pre-release.
-fn pre_want(w: &Walk, wants: &List(Want), url: Text, fallback: Want) Want {
-    for other in wants {
-        if w.graph.bytes(other.url) == w.graph.bytes(url) and other.req.pre.is_some() {
-            return other
-        }
+        if w.graph.bytes(other.url) == w.graph.bytes(url) and accepts(&other.req) { return other }
     }
     fallback
 }
 
+// The first want of the repository whose major differs from `than`'s.
+fn differing(w: &Walk, wants: &List(Want), url: Text, than: Want) Want {
+    first_want(w, wants, url, than, fn |than| (req) { req.major != than.req.major })
+}
+
+// The first want of the repository that is a pre-release.
+fn pre_want(w: &Walk, wants: &List(Want), url: Text, fallback: Want) Want {
+    first_want(w, wants, url, fallback, fn (req) { req.pre.is_some() })
+}
+
 // The first want of the repository that is not `than`'s pre-release.
 fn differing_pre(w: &Walk, wants: &List(Want), url: Text, than: Want) Want {
-    for other in wants {
-        if w.graph.bytes(other.url) == w.graph.bytes(url) and other.req.pre.is_none() {
-            return other
-        }
-    }
-    than
+    first_want(w, wants, url, than, fn (req) { req.pre.is_none() })
 }
 
 // A package that depends on itself through others is `K0101` (a root's dev-dependencies are not followed).
 fn check_cycles(alloc: Allocator, w: &Walk, rep: &mut Reporter) Stop!void {
     for start in 0..w.graph.nodes.len() {
-        if reaches_itself(w, start)? {
+        if reaches_from(w, start, start)? {
             return report_cycle(alloc, w, rep, start)
         }
     }
@@ -1119,42 +1127,14 @@ fn on_path(path: &List(usize), n: usize) bool {
 
 // Whether `to` is reached from `from` (a package reaches itself only through edges).
 fn reaches_from(w: &Walk, from: usize, to: usize) Stop!bool {
-    var seen = List(bool).init(w.graph.pool.alloc)
-    var work = List(usize).init(w.graph.pool.alloc)
-    defer seen.deinit()
-    defer work.deinit()
-    for _ in 0..w.graph.nodes.len() { seen.push(false)? }
-    work.push(from)?
-    while work.pop() is Some(at) {
+    defer var reach = Reach.init(w.graph.pool.alloc, w.graph.nodes.len(), from)?
+    while reach.next() is Some(at) {
         let node = w.graph.nodes.get(at) ?? continue
         for edge in w.graph.edges_of(node) {
             if edge.kind == .Dev { continue }
             let next = edge.to.raw() as usize
             if next == to { return Ok(true) }
-            if *(seen.get(next) ?? &true) { continue }
-            if seen.get_mut(next) is Some(s) { *s = true }
-            work.push(next)?
-        }
-    }
-    Ok(false)
-}
-
-fn reaches_itself(w: &Walk, start: usize) Stop!bool {
-    var seen = List(bool).init(w.graph.pool.alloc)
-    var work = List(usize).init(w.graph.pool.alloc)
-    defer seen.deinit()
-    defer work.deinit()
-    for _ in 0..w.graph.nodes.len() { seen.push(false)? }
-    work.push(start)?
-    while work.pop() is Some(at) {
-        let node = w.graph.nodes.get(at) ?? continue
-        for edge in w.graph.edges_of(node) {
-            if edge.kind == .Dev { continue }
-            let to = edge.to.raw() as usize
-            if to == start { return Ok(true) }
-            if *(seen.get(to) ?? &true) { continue }
-            if seen.get_mut(to) is Some(s) { *s = true }
-            work.push(to)?
+            reach.meet(next)?
         }
     }
     Ok(false)
