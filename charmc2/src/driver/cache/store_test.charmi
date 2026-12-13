@@ -1,12 +1,24 @@
-// driver.cache.store_test: the local store against a real directory: entries round-trip, a
-// damaged or misfiled entry is a miss and is replaced, the limit removes the oldest entries.
+// driver.cache.store_test: the local store against a real directory, dated by a manual clock:
+// entries round-trip; a damaged or misfiled entry is a miss and is replaced; a hit dates an old
+// entry again; trim runs once a day, reclaims dead temporary files and removes the least recently
+// used entries down to three quarters of the limit; the record of a table's key explains a miss.
 
 import base.hash.Fingerprint
 import driver.cache.cache.Kind
 import driver.cache.cache.NullCache
 import driver.cache.store.Store
+import driver.cache.table.Explain
+import driver.cache.table.TableKey
 import std.fs.TempDir
 import std.testing
+import std.time
+import std.time.Clock
+import std.time.SystemTime
+
+const HOUR: i64 = 60 * 60
+const DAY: i64 = 24 * HOUR
+// A start for the manual clock: 2026-01-01T00:00:00Z.
+const START: i64 = 1767225600
 
 // The key whose first byte is `n` and the rest zero: keys sort, and so do their paths, by `n`.
 fn key_of(n: u8) Fingerprint {
@@ -14,6 +26,9 @@ fn key_of(n: u8) Fingerprint {
     bytes[0] = n
     Fingerprint.from_bytes(&bytes)
 }
+
+// The time `secs` seconds after `START`.
+fn at(secs: i64) SystemTime { SystemTime.from_parts(START + secs, 0) ?? time.UNIX_EPOCH }
 
 // Whether `store` has no entry `kind`/`key`.
 fn misses(env: &Env, store: &Store, kind: Kind, key: Fingerprint) bool {
@@ -26,23 +41,11 @@ fn misses(env: &Env, store: &Store, kind: Kind, key: Fingerprint) bool {
     }
 }
 
-// The store in `dir`, with `limit`.
-fn store_in(env: &Env, dir: &TempDir, limit: u64) !Store {
+// The store in `dir`, with `limit`, dated by `clock`.
+fn store_in(env: &Env, dir: &TempDir, limit: u64, clock: &Clock) !Store {
     let path = dir.join(env.allocator(), "cache")?
     defer path.deinit()
-    Ok(Store.init(env.fs(), env.allocator(), path.as_slice(), limit, 1)?)
-}
-
-// The file of the entry `kind`/`key` below `dir`.
-fn entry_file(env: &Env, dir: &TempDir, kind: Kind, key: Fingerprint) !List(u8) {
-    let hex = key.to_hex()
-    var path = dir.join(env.allocator(), "cache")?
-    errdefer path.deinit()
-    for part in [kind.dir(), hex.slice(0, 2) ?? "", &hex] {
-        path.push(b'/')?
-        path.extend_from_slice(part)?
-    }
-    Ok(path)
+    Ok(Store.init(env.fs(), env.allocator(), path.as_slice(), limit, 1, clock)?)
 }
 
 // Whether `store` gives back exactly `want` for `kind`/`key`.
@@ -52,8 +55,16 @@ fn holds(env: &Env, store: &Store, kind: Kind, key: Fingerprint, want: []u8) boo
     got.as_slice() == want
 }
 
+// The time of the entry `kind`/`key`, in seconds after `START`.
+fn age_of(env: &Env, store: &Store, kind: Kind, key: Fingerprint) !i64 {
+    defer let path = store.entry_path(kind, key)?
+    Ok(env.fs().stat(path.as_slice())?.modified().unix_secs() - START)
+}
+
 test "an entry comes back as it was stored, under its kind and key only" (env: &Env, dir: TempDir) {
-    defer let store = store_in(env, &dir, 0)?
+    defer let clock = time.manual_clock_at(at(0))
+    defer let store = store_in(env, &dir, 0, &clock)?
+    testing.expect(not store.is_refused())?
     store.put(.Queries, key_of(200), "the table")
     testing.expect(holds(env, &store, .Queries, key_of(200), "the table"))?
     testing.expect(misses(env, &store, .Queries, key_of(201)))?
@@ -67,28 +78,26 @@ test "truncated, bit-flipped and misfiled entries are misses, removed, then repl
     env: &Env,
     dir: TempDir,
 ) {
-    defer let store = store_in(env, &dir, 0)?
+    defer let clock = time.manual_clock_at(at(0))
+    defer let store = store_in(env, &dir, 0, &clock)?
     let fs = env.fs()
-    defer let path = entry_file(env, &dir, .Queries, key_of(200))?
+    defer let path = store.entry_path(.Queries, key_of(200))?
     // Truncated.
     store.put(.Queries, key_of(200), "0123456789")
-    let whole = fs.read_file(env.allocator(), path.as_slice())?
-    defer whole.deinit()
+    defer let whole = fs.read_file(env.allocator(), path.as_slice())?
     fs.write_file(path.as_slice(), whole.as_slice().slice(0, whole.len() - 3) ?? "")?
     testing.expect(misses(env, &store, .Queries, key_of(200)))?
     testing.expect(not fs.exists(path.as_slice()))?
     // A flipped bit in the payload.
-    var flipped = List(u8).from_slice(env.allocator(), whole.as_slice())?
-    defer flipped.deinit()
+    defer var flipped = List(u8).from_slice(env.allocator(), whole.as_slice())?
     let flip = flipped.pop() ?? 0
     flipped.push(flip ^ 4)?
     fs.write_file(path.as_slice(), flipped.as_slice())?
     testing.expect(misses(env, &store, .Queries, key_of(200)))?
     // Another key's entry copied to this key's place.
     store.put(.Queries, key_of(201), "0123456789")
-    defer let other = entry_file(env, &dir, .Queries, key_of(201))?
-    let moved = fs.read_file(env.allocator(), other.as_slice())?
-    defer moved.deinit()
+    defer let other = store.entry_path(.Queries, key_of(201))?
+    defer let moved = fs.read_file(env.allocator(), other.as_slice())?
     fs.write_file(path.as_slice(), moved.as_slice())?
     testing.expect(misses(env, &store, .Queries, key_of(200)))?
     // Stored again, it is whole.
@@ -96,18 +105,72 @@ test "truncated, bit-flipped and misfiled entries are misses, removed, then repl
     testing.expect(holds(env, &store, .Queries, key_of(200), "0123456789"))?
 }
 
-test "over its limit, the store keeps the newest entries down to three quarters" (
+test "a hit dates an entry again once it is more than an hour old" (env: &Env, dir: TempDir) {
+    defer let clock = time.manual_clock_at(at(0))
+    defer let store = store_in(env, &dir, 0, &clock)?
+    store.put(.Code, key_of(1), "code")
+    testing.expect_eq(0i64, age_of(env, &store, .Code, key_of(1))?)?
+    clock.set_wall(at(HOUR / 2))
+    testing.expect(holds(env, &store, .Code, key_of(1), "code"))?
+    testing.expect_eq(0i64, age_of(env, &store, .Code, key_of(1))?)?
+    clock.set_wall(at(2 * HOUR))
+    testing.expect(holds(env, &store, .Code, key_of(1), "code"))?
+    testing.expect_eq(2 * HOUR, age_of(env, &store, .Code, key_of(1))?)?
+}
+
+test "over its limit, the store keeps the most recently used entries down to three quarters" (
     env: &Env,
     dir: TempDir,
 ) {
     // Each entry is 56 bytes of header and 100 of payload; the limit holds four.
-    defer let store = store_in(env, &dir, 4 * 156)?
+    defer let clock = time.manual_clock_at(at(0))
+    defer let store = store_in(env, &dir, 4 * 156, &clock)?
     let payload = [b'x'] ** 100
-    // Written in key order: entries with equal times are ordered by path, which is key order too.
-    for n in 0u8..6 { store.put(.Code, key_of(n), &payload) }
+    // Written two hours apart, newest last.
+    for n in 0u8..6 {
+        clock.set_wall(at(2 * HOUR * n as i64))
+        store.put(.Code, key_of(n), &payload)
+    }
+    // Entry 0 is used again: it is now the newest.
+    clock.set_wall(at(12 * HOUR))
+    testing.expect(holds(env, &store, .Code, key_of(0), &payload))?
     store.trim()
     testing.expect_eq(3u64, store.usage(.Code).files)?
-    for n in 0u8..6 { testing.expect_eq(n < 3, misses(env, &store, .Code, key_of(n)))? }
+    for n in 0u8..6 {
+        let kept = n == 0 or n >= 4
+        testing.expect_eq(not kept, misses(env, &store, .Code, key_of(n)))?
+    }
+}
+
+test "trim runs once a day and reclaims temporary files more than an hour old" (
+    env: &Env,
+    dir: TempDir,
+) {
+    defer let clock = time.manual_clock_at(at(0))
+    defer let store = store_in(env, &dir, 4 * 156, &clock)?
+    let fs = env.fs()
+    let payload = [b'x'] ** 100
+    store.put(.Code, key_of(0), &payload)
+    // A write that died: one temporary file left beside the entry.
+    defer var dead = store.entry_path(.Code, key_of(9))?
+    dead.extend_from_slice(".00000000000000ff.tmp")?
+    fs.write_file(dead.as_slice(), "half an entry")?
+    fs.set_modified(dead.as_slice(), at(0))?
+    // Within the hour the file may be a live write: kept.
+    clock.set_wall(at(HOUR / 2))
+    store.trim()
+    testing.expect(fs.exists(dead.as_slice()))?
+    // Not a day later: no trim at all, even over the limit.
+    for n in 1u8..6 { store.put(.Code, key_of(n), &payload) }
+    clock.set_wall(at(2 * HOUR))
+    store.trim()
+    testing.expect_eq(6u64, store.usage(.Code).files)?
+    testing.expect(fs.exists(dead.as_slice()))?
+    // A day after the last trim: the dead write goes, and the cache is brought under its limit.
+    clock.set_wall(at(DAY + HOUR))
+    store.trim()
+    testing.expect(not fs.exists(dead.as_slice()))?
+    testing.expect_eq(3u64, store.usage(.Code).files)?
 }
 
 test "the null cache keeps nothing" (alloc: Allocator) {
@@ -121,4 +184,24 @@ test "the null cache keeps nothing" (alloc: Allocator) {
         None => true,
     }
     testing.expect(missed)?
+}
+
+test "a missed table is explained by the part of its key that changed" (env: &Env, dir: TempDir) {
+    defer let clock = time.manual_clock_at(at(0))
+    defer let store = store_in(env, &dir, 0, &clock)?
+    let key = TableKey { compiler: key_of(1), settings: key_of(2), root: "app" }
+    testing.expect_eq(Explain.NeverSaved, key.explain(env.allocator(), &store))?
+    store.put(.Queries, key.key(), "a table")
+    key.record(&store)
+    testing.expect_eq(Explain.Hit, key.explain(env.allocator(), &store))?
+    let compiler = TableKey { compiler: key_of(3), settings: key.settings, root: "app" }
+    testing.expect_eq(Explain.Compiler, compiler.explain(env.allocator(), &store))?
+    let settings = TableKey { compiler: key.compiler, settings: key_of(4), root: "app" }
+    testing.expect_eq(Explain.Settings, settings.explain(env.allocator(), &store))?
+    let elsewhere = TableKey { compiler: key.compiler, settings: key.settings, root: "lib" }
+    testing.expect_eq(Explain.NeverSaved, elsewhere.explain(env.allocator(), &store))?
+    // The table itself is gone (trimmed, cleared, damaged): the parts match, the entry is lost.
+    defer let table = store.entry_path(.Queries, key.key())?
+    env.fs().remove_file(table.as_slice())?
+    testing.expect_eq(Explain.Lost, key.explain(env.allocator(), &store))?
 }

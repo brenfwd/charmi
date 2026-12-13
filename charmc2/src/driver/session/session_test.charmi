@@ -22,7 +22,11 @@ import driver.session.session.Session
 import jobs.pool.Config
 import jobs.pool.Pool
 import sema.queries.key.Item
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.Names
 import std.mem
+import std.sync.Atomic
 import std.testing
 import std.time
 
@@ -317,4 +321,103 @@ test "a root that stops cancels the others; once fixed, the session checks again
     defer var fresh = List(u8).init(alloc)
     fresh_beside(alloc, &base, &inputs, &mut pool, &loader, &mut fresh)?
     testing.expect_eq(fresh.as_slice(), out.as_slice())?
+}
+
+// The fixture's files, through a loader that cancels the session when it reads `at`.
+const CancellingFiles = @satisfies(Loader) struct {
+    files: &EditableFiles,
+    cancel: &Atomic(bool),
+    at: []u8,
+
+    pub fn read(self: &CancellingFiles, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
+        if path == self.at { self.cancel.store(true, .Release) }
+        self.files.read(alloc, path)
+    }
+
+    pub fn exists(self: &CancellingFiles, @noescape path: []u8) bool { self.files.exists(path) }
+
+    pub fn list(self: &CancellingFiles, alloc: Allocator, @noescape dir: []u8) LoadError!Names {
+        self.files.list(alloc, dir)
+    }
+
+    pub fn canonical(self: &CancellingFiles, alloc: Allocator, @noescape path: []u8) LoadError!List(
+        u8,
+    ) {
+        self.files.canonical(alloc, path)
+    }
+}
+
+test "an update cancelled while it loads new modules loads them on the next update" (
+    alloc: Allocator,
+) {
+    defer let loader = EditableFiles.init(alloc)?
+    loader.put("src/fresh_one.charmi", "pub fn one() void {}\n")?
+    loader.put("src/fresh_two.charmi", "pub fn bad_two_fresh() void {}\n")?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(4),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    // The session keeps a borrow of every loader it read through.
+    let cancelling = CancellingFiles {
+        files: &loader,
+        cancel: &base.cancel,
+        at: "src/fresh_one.charmi"
+    }
+    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+    defer session.deinit()
+    defer var out = List(u8).init(alloc)
+    _ = check_into(&mut session, &mut pool, alloc, &mut out)?
+    // `main` now imports two new modules; reading the first cancels the session, mid-wave.
+    loader.put(
+        "src/main.charmi",
+        "import util\nimport shapes\nimport fresh_one\nimport fresh_two\n\nfn main() void { util.helper() }\n\nfn bad_one() i32 { 1 }\n",
+    )?
+    testing.expect(session.update(&mut pool, &cancelling, &["src/main.charmi"]) is Err(.Cancelled))?
+    // The next update, with nothing edited since, loads what the cancelled one did not.
+    session.update(&mut pool, &loader, &[])?
+    _ = check_into(&mut session, &mut pool, alloc, &mut out)?
+    testing.expect(mem.index_of_slice(u8, out.as_slice(), "src/fresh_two.charmi") is Some(_))?
+    defer var fresh = List(u8).init(alloc)
+    fresh_beside(alloc, &base, &inputs, &mut pool, &loader, &mut fresh)?
+    testing.expect_eq(fresh.as_slice(), out.as_slice())?
+}
+
+test "a check fails with the first root's real stop, on any number of threads" (alloc: Allocator) {
+    defer let loader = EditableFiles.init(alloc)?
+    // Roots are in module path order: the first stop is `Exhausted` (`extra`), then `Bug` (`main`).
+    loader.put("src/extra.charmi", "fn exhausted_first() void {}\n")?
+    loader.put(
+        "src/main.charmi",
+        "import util\nimport shapes\n\nfn broken() void {}\n\nfn broken_too() void {}\n",
+    )?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    for threads in [1u32, 4, 16] {
+        for _ in 0..5 {
+            defer let base = Base.init()?
+            defer let clock = time.manual_clock()
+            defer var pool = Pool.init(
+                alloc,
+                Config.for_threads(threads),
+                &base.symbols,
+                &base.cancel,
+                &clock,
+                None,
+            )?
+            let cache = NullCache.init()
+            var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+            defer session.deinit()
+            defer var out = List(u8).init(alloc)
+            testing.expect(check_into(&mut session, &mut pool, alloc, &mut out) is Err(.Exhausted))?
+        }
+    }
 }
