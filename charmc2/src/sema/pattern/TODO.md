@@ -37,19 +37,23 @@ before the call; a pattern needs no callback into the checker.
 
 ## Status
 
-Done (commit by commit, files in this directory):
+Done (files in this directory):
 - `usefulness.charmi`: Maranget usefulness over `Dp` rows, integer interval splitting, witnesses worded as the
   installed compiler words them, unreachable arms and alternatives, work limit (`Blowup`) and depth limit.
-  Tested by `usefulness_test.charmi` (variant and integer witnesses) against fake types.
-- `check.charmi`: `check_pattern(cx, node, ty, mode) Stop!Checked` for wild, names (move/copy/ref modes,
-  duplicate and per-alternative binding errors), literals, ranges, tuples, enum/option/result cases,
-  alternatives, matching through references.  Diagnostics in `words.charmi` (T0001, T0201).
-- `deconstruct.charmi`: `CxTypes` (the algorithm's view of real types) and `deconstruct` (checked `Pat` to `Dp`).
+  Tested by `usefulness_test.charmi`: witness tables and a property test against listing every value.
+- `check.charmi`: `check_pattern` / `check_name` for wild, names (move/copy/ref modes, duplicate and
+  per-alternative binding errors), literals, ranges, tuples, structs, enum/option/result cases (`Some`,
+  `None`, `.V`, `E.V`), alternatives, matching through references.  Diagnostics in `words.charmi`.
+- `deconstruct.charmi`, `known.charmi`: the algorithm's view of real types, flattened once per site.
+- `compile.charmi`: the decision tree (`Switch`, `SwitchInt`, `Guard`, `Leaf`), places memoized per step.
+- `site.charmi`: `match`, `is`, `let` patterns, `let .. else`, `condition()`; T0201 to T0205.  The body
+  routes (`dispatch`, `flow`, `block`) call it.  Fixtures `body/fixtures/patterns` and `pattern_rejects`;
+  the driver builds and runs an enum `match` program (`driver/build/compile_test.charmi`).
 
-Left (acceptance items not met):
-- `compile.charmi`: the decision tree (`Switch`, `SwitchInt`, `Guard`, `Leaf`) from checked patterns.
-- `site.charmi`: `match`, `is`, `let` patterns, `let .. else`, `condition()` for `if`/`while` with `is`; reports
-  T0202, T0203, T0204, T0205 and T0201 for a refutable `let`.  The body routes stay unimplemented:
-  `body/dispatch.charmi` (`.Is | .Match`), `body/block.charmi` (`let` patterns, `let .. else`).
-- Struct patterns, string patterns, constant patterns in `check.charmi` (each reports "unimplemented").
-- The property test (exhaustive versus enumerating values), body fixtures, and the end-to-end enum `match` program.
+Left:
+- String patterns and constant-name patterns in `check.charmi` (each reports "unimplemented"); `compile.charmi`
+  needs a `Guard` on string equality for `Pat.Bytes`.
+- A type annotation on a `let` pattern, and `else |err|` on a `Result`, report "unimplemented".
+- Building an enum value with a payload (`Shape.Circle(2)`) stops a driver build with an internal error, with or
+  without a `match` (lowering or backend, not patterns): the end-to-end program matches `Shape.Empty` and
+  integers only.
