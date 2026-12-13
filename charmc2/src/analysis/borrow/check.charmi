@@ -2,7 +2,7 @@
 // what they borrow, broken promises, and the function's own summary.
 //
 // Exports, each imported by name (`import analysis.borrow.check.Scope`): `Scope`, `Found`,
-// `check_before`, `check_after`, `check_changes`, `check_term`, `check_return`.
+// `Pass`, `check_before`, `check_after`, `check_changes`, `check_term`, `check_return`.
 //
 // The rules and their codes are the tables "Conflicts" and "Calls and summaries" of the module
 // doc comment of `analysis.borrow.borrow`.  Each instruction's operands are checked against the
@@ -22,11 +22,10 @@ import analysis.borrow.fact.Fact
 import analysis.borrow.fact.Holders
 import analysis.borrow.fact.loan_of
 import analysis.borrow.holds.Setup
-import analysis.borrow.loans.Borrowed
-import analysis.borrow.loans.Loan
 import analysis.borrow.loans.LoanId
 import analysis.borrow.loans.overlap
 import analysis.borrow.report.Access
+import analysis.borrow.report.Conflict
 import analysis.borrow.report.Holding
 import analysis.borrow.report.Reporter
 import analysis.borrow.summary.Reach
@@ -59,6 +58,8 @@ pub const Scope = struct {
     pub has_dead: &BitSet,
     /// How messages name the function.
     pub function_name: []u8,
+    /// The promises the function's parameters made (`BorrowEnv.promises`).
+    pub promises: []Promise,
 
     /// The reading tables.
     pub fn tables(self: &Scope) Tables {
@@ -107,9 +108,9 @@ pub const Scope = struct {
 
     /// True when `check_changes` can report anything in this function: it has a counted
     /// handle's cell, or a parameter promised not to escape.
-    pub fn watches_changes(self: &Scope, promises: []Promise) bool {
+    pub fn watches_changes(self: &Scope) bool {
         if not self.setup.cells.is_empty() { return true }
-        for promise in promises { if not promise.escapes { return true } }
+        for promise in self.promises { if not promise.escapes { return true } }
         false
     }
 
@@ -164,13 +165,25 @@ pub const Found = linear struct {
     }
 }
 
+/// What one check of a function writes: where it reports, and what it has found so far.  What it
+/// reads is a `Scope`, kept apart: a `&mut Pass` holds no reference into the tables.
+pub const Pass = linear struct {
+    pub reporter: Reporter,
+    pub mut found: Found,
+
+    /// Ends the pass: the function's summary, as far as the pass built it.
+    pub fn into_summary(self: Pass) Summary {
+        let Pass { reporter: _, found } = self
+        found.into_summary()
+    }
+}
+
 /// Checks instruction `id`, which is `inst`, before it runs: its reads, moves and borrows
 /// against the loans in use given `fact` and the live locals `live`, the two-phase borrows a call
 /// activates, and a store of a borrow into the value it borrows from.
 pub fn check_before(
     scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
+    pass: &mut Pass,
     id: InstId,
     inst: &Inst,
     fact: &Fact,
@@ -181,10 +194,10 @@ pub fn check_before(
     inst.places(&mut places)?
     if activates or scope.meets_loans(fact, places.as_slice()) {
         defer var alive = scope.alive(fact, live)?
-        check_operands(scope, reporter, found, id, inst, &alive)?
-        if activates { activate(scope, reporter, found, id, &alive)? }
+        check_operands(scope, pass, id, inst, &alive)?
+        if activates { activate(scope, pass, id, &alive)? }
     }
-    if inst.dst() is Some(dst) { self_reference(scope, reporter, id, inst, dst, fact)? }
+    if inst.dst() is Some(dst) { self_reference(scope, pass, id, inst, dst, fact)? }
     Ok()
 }
 
@@ -192,8 +205,7 @@ pub fn check_before(
 /// `live` there: its destination is written, and a `StorageDead` ends a local.
 pub fn check_after(
     scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
+    pass: &mut Pass,
     id: InstId,
     inst: &Inst,
     fact: &Fact,
@@ -208,8 +220,8 @@ pub fn check_after(
     if dead is Some(local) and scope.holds_loan_of(fact, local) { touched = true }
     if not touched { return Ok() }
     defer var alive = scope.alive(fact, live)?
-    if dst is Some(place) { access(scope, reporter, found, id, None, place, .Assign, &alive)? }
-    if dead is Some(local) { ended(scope, reporter, found, local, reporter.inst_pos(id), &alive) }
+    if dst is Some(place) { access(scope, pass, id, None, place, .Assign, &alive)? }
+    if dead is Some(local) { ended(scope, pass, local, pass.reporter.inst_pos(id), &alive) }
     Ok()
 }
 
@@ -218,16 +230,14 @@ pub fn check_after(
 /// a counted handle's cell.  Needed only where `Scope.watches_changes`.
 pub fn check_changes(
     scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
-    promises: []Promise,
+    pass: &mut Pass,
     id: InstId,
     inst: &Inst,
     before: &Fact,
     after: &Fact,
 ) Stop!void {
-    kept_promises(scope, reporter, found, promises, before, after, reporter.inst_pos(id))?
-    cell_stores(scope, reporter, id, inst, before, after)
+    kept_promises(scope, pass, before, after, pass.reporter.inst_pos(id))?
+    cell_stores(scope, pass, id, inst, before, after)
 }
 
 // `B0101` where a store puts a borrow of the frame into a counted handle's cell that the handle
@@ -235,7 +245,7 @@ pub fn check_changes(
 // Making the handle (a whole write of the local) is where it borrows what it may.
 fn cell_stores(
     scope: &Scope,
-    reporter: &mut Reporter,
+    pass: &mut Pass,
     id: InstId,
     inst: &Inst,
     before: &Fact,
@@ -253,9 +263,9 @@ fn cell_stores(
         for loan in held.as_slice() {
             if before.holds(holders.local(local), loan) { continue }
             let borrowed = scope.setup.loans.frame_borrow(&scope.setup.places, loan) ?? continue
-            reporter.cell_store(
+            pass.reporter.cell_store(
                 local,
-                reporter.inst_pos(id),
+                pass.reporter.inst_pos(id),
                 scope.function.place(borrowed.place).local,
                 borrowed.inst,
             )
@@ -268,8 +278,7 @@ fn cell_stores(
 // The reads, moves and borrows of `inst`'s operands and places.
 fn check_operands(
     scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
+    pass: &mut Pass,
     id: InstId,
     inst: &Inst,
     alive: &Alive,
@@ -278,15 +287,15 @@ fn check_operands(
         .Ref(v) => {
             if v.kind != .Reserved {
                 let what: Access = if v.kind == .Shared { .Borrow } else { .BorrowMut }
-                access(scope, reporter, found, id, None, v.of, what, alive)?
+                access(scope, pass, id, None, v.of, what, alive)?
             }
         },
         .Slice(v) => {
             let what: Access = if v.kind == .Shared { .Borrow } else { .BorrowMut }
-            access(scope, reporter, found, id, None, v.of, what, alive)?
+            access(scope, pass, id, None, v.of, what, alive)?
         },
-        .Discriminant(v) => access(scope, reporter, found, id, None, v.of, .Read, alive)?,
-        .ViewConst(v) => access(scope, reporter, found, id, None, v.view, .Read, alive)?,
+        .Discriminant(v) => access(scope, pass, id, None, v.of, .Read, alive)?,
+        .ViewConst(v) => access(scope, pass, id, None, v.view, .Read, alive)?,
         // `Len` reads no element; `RawAddr` takes no loan and is no access (7.1).
         _ => {},
     }
@@ -295,8 +304,8 @@ fn check_operands(
     for (index, operand) in operands.as_slice().enumerate() {
         let n = Some(index.truncate(u32))
         match operand {
-            .Copy(place) => access(scope, reporter, found, id, n, place, .Read, alive)?,
-            .Move(place) => access(scope, reporter, found, id, n, place, .Move, alive)?,
+            .Copy(place) => access(scope, pass, id, n, place, .Read, alive)?,
+            .Move(place) => access(scope, pass, id, n, place, .Move, alive)?,
             .Const(_) => {},
         }
     }
@@ -307,50 +316,46 @@ fn check_operands(
 /// function, the promises, and the summary.
 pub fn check_term(
     scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
-    promises: []Promise,
+    pass: &mut Pass,
     block: BlockId,
     fact: &Fact,
     live: &BitSet,
 ) Stop!void {
     let term = scope.function.terminator(block)
-    let pos = reporter.pos(scope.function.term_span(block))
+    let pos = pass.reporter.pos(scope.function.term_span(block))
     defer var places = List(PlaceId).init(scope.ctx.alloc())
     term.places(&mut places)?
     if scope.meets_loans(fact, places.as_slice()) {
         defer var alive = scope.alive(fact, live)?
         if term.operand() is Some(operand) {
             if operand.place() is Some(place) {
-                access_at(scope, reporter, found, pos, place, .Read, &alive)?
+                access_at(scope, pass, pos, place, .Read, &alive)?
             }
         }
-        if term is .SwitchCase(v) { access_at(scope, reporter, found, pos, v.of, .Read, &alive)? }
+        if term is .SwitchCase(v) { access_at(scope, pass, pos, v.of, .Read, &alive)? }
     }
-    if term is .Return { check_return(scope, reporter, found, promises, fact, pos)? }
+    if term is .Return { check_return(scope, pass, fact, pos)? }
     Ok()
 }
 
 // Checks one access of `place` against the loans in use.
 fn access(
     scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
+    pass: &mut Pass,
     id: InstId,
     operand: ?u32,
     place: PlaceId,
     what: Access,
     alive: &Alive,
 ) Stop!void {
-    let pos = reporter.operand_pos(id, operand)
-    access_at(scope, reporter, found, pos, place, what, alive)
+    let pos = pass.reporter.operand_pos(id, operand)
+    access_at(scope, pass, pos, place, what, alive)
 }
 
 // `access` at a position.
 fn access_at(
     scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
+    pass: &mut Pass,
     pos: Pos,
     place: PlaceId,
     what: Access,
@@ -360,7 +365,7 @@ fn access_at(
     for id in loans.of_local(scope.function.place(place).local) {
         let index = id.raw() as usize
         let state = alive.state(id)
-        if state == .Free or found.conflicted.contains(index) { continue }
+        if state == .Free or pass.found.conflicted.contains(index) { continue }
         let loan = loans.get(id)
         let borrowed = loan.borrowed() ?? continue
         if not overlap(scope.function, place, borrowed.place) { continue }
@@ -374,8 +379,17 @@ fn access_at(
             continue
         }
         if not conflicts(what, state) { continue }
-        _ = found.conflicted.insert(index)
-        report_conflict(scope, reporter, pos, place, what, id, &loan, borrowed, state, alive)?
+        _ = pass.found.conflicted.insert(index)
+        let conflict = Conflict {
+            access: what,
+            place,
+            at: pos,
+            exclusive: state == .Exclusive or state == .ReadReserved,
+            loan: borrowed,
+            loan_kind: loan.kind,
+            holding: scope.holding(alive, id),
+        }
+        report_conflict(scope, pass, &conflict)?
         return Ok()
     }
     Ok()
@@ -391,51 +405,27 @@ fn conflicts(what: Access, state: State) bool {
 }
 
 // Reports a conflict, `L0104` for a linear value moved.
-fn report_conflict(
-    scope: &Scope,
-    reporter: &mut Reporter,
-    pos: Pos,
-    place: PlaceId,
-    what: Access,
-    id: LoanId,
-    loan: &Loan,
-    borrowed: Borrowed,
-    state: State,
-    alive: &Alive,
-) Stop!void {
-    let made = borrowed.inst
-    if what == .Move {
-        let ty = scope.setup.place_type(place)
-        if ty is Some(found) and scope.types.is_linear(scope.ctx, found)? {
-            reporter.consumed(place, pos, borrowed.place, made)
+fn report_conflict(scope: &Scope, pass: &mut Pass, conflict: &Conflict) Stop!void {
+    if conflict.access == .Move {
+        if scope.setup.place_type(conflict.place) is Some(ty) and
+            scope.types.is_linear(scope.ctx, ty)? {
+            pass.reporter.consumed(
+                conflict.place,
+                conflict.at,
+                conflict.loan.place,
+                conflict.loan.inst,
+            )
             return Ok()
         }
     }
-    let exclusive = state == .Exclusive or state == .ReadReserved
-    let loan_mut = loan.kind != .Shared
-    reporter.conflict(
-        what,
-        exclusive,
-        place,
-        pos,
-        borrowed.place,
-        made,
-        loan_mut,
-        scope.holding(alive, id),
-    )
+    pass.reporter.conflict(conflict)
     Ok()
 }
 
 // A call activates the two-phase borrows among its arguments: each, as a fresh `&mut`,
 // conflicts with every other loan in use that is not still reserved, and two that the call
 // activates conflict with each other (reported at the later one).
-fn activate(
-    scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
-    call: InstId,
-    alive: &Alive,
-) Stop!void {
+fn activate(scope: &Scope, pass: &mut Pass, call: InstId, alive: &Alive) Stop!void {
     defer var activated = List(LoanId).init(scope.ctx.alloc())
     for index in 0..alive.len() {
         let id = LoanId.try_from(index.truncate(u32)) ?? continue
@@ -451,12 +441,12 @@ fn activate(
             let other = LoanId.try_from(index.truncate(u32)) ?? continue
             let state = alive.state(other)
             if other == loan or state == .Free or state == .Reserved { continue }
-            activation_conflict(scope, reporter, found, loan, other, state, alive)?
+            activation_conflict(scope, pass, loan, other, state, alive)?
         }
     }
     for (i, later) in activated.as_slice().enumerate() {
         for earlier in activated.as_slice().slice(0, i) ?? &[] {
-            activation_conflict(scope, reporter, found, later, earlier, .Exclusive, alive)?
+            activation_conflict(scope, pass, later, earlier, .Exclusive, alive)?
         }
     }
     Ok()
@@ -465,8 +455,7 @@ fn activate(
 // Reports `loan`, activated, against `other` when their places overlap, once per pair.
 fn activation_conflict(
     scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
+    pass: &mut Pass,
     loan: LoanId,
     other: LoanId,
     state: State,
@@ -480,43 +469,35 @@ fn activation_conflict(
     let place = activated.place
     if not overlap(scope.function, place, borrowed.place) { return Ok() }
     let pair = (loan.raw() as u64) << 32 | other.raw() as u64
-    if found.activations.contains(&pair) { return Ok() }
-    found.activations.push(pair)?
-    _ = found.conflicted.insert(loan.raw() as usize)
-    _ = found.conflicted.insert(other.raw() as usize)
-    let exclusive = state != .Shared
-    reporter.conflict(
-        .BorrowMut,
-        exclusive,
+    if pass.found.activations.contains(&pair) { return Ok() }
+    pass.found.activations.push(pair)?
+    _ = pass.found.conflicted.insert(loan.raw() as usize)
+    _ = pass.found.conflicted.insert(other.raw() as usize)
+    let conflict = Conflict {
+        access: .BorrowMut,
         place,
-        reporter.inst_pos(activated.inst),
-        borrowed.place,
-        borrowed.inst,
-        theirs.kind != .Shared,
-        scope.holding(alive, other),
-    )
+        at: pass.reporter.inst_pos(activated.inst),
+        exclusive: state != .Shared,
+        loan: borrowed,
+        loan_kind: theirs.kind,
+        holding: scope.holding(alive, other),
+    }
+    pass.reporter.conflict(&conflict)
     Ok()
 }
 
 // `B0101` at the end of `local`'s storage, when a loan of its memory is still in use other than
 // by the function's result (which is `B0102` at the return).
-fn ended(
-    scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
-    local: LocalId,
-    pos: Pos,
-    alive: &Alive,
-) void {
-    if found.outlived.contains(local.raw() as usize) { return }
+fn ended(scope: &Scope, pass: &mut Pass, local: LocalId, pos: Pos, alive: &Alive) void {
+    if pass.found.outlived.contains(local.raw() as usize) { return }
     let loans = &scope.setup.loans
     for id in loans.of_local(local) {
         if not alive.in_use(id) { continue }
         let borrowed = loans.frame_borrow(&scope.setup.places, id) ?? continue
         if not alive.held_outside(id) and not alive.held_inside(id) { continue }
         let made = borrowed.inst
-        _ = found.outlived.insert(local.raw() as usize)
-        reporter.outlived(local, pos, made, alive.held_outside(id))
+        _ = pass.found.outlived.insert(local.raw() as usize)
+        pass.reporter.outlived(local, pos, made, alive.held_outside(id))
         return
     }
 }
@@ -526,7 +507,7 @@ fn ended(
 // step through a pointer (4.4 "A value never holds a reference into itself").
 fn self_reference(
     scope: &Scope,
-    reporter: &mut Reporter,
+    pass: &mut Pass,
     id: InstId,
     inst: &Inst,
     dst: PlaceId,
@@ -539,13 +520,13 @@ fn self_reference(
     scope.tables().operand(before, &source, &mut value)?
     let places = &scope.setup.places
     for loan in value.as_slice() {
-        let found = scope.setup.loans.get(loan)
-        let borrowed = found.borrowed() ?? continue
+        let stored = scope.setup.loans.get(loan)
+        let borrowed = stored.borrowed() ?? continue
         let place = borrowed.place
-        if found.through or scope.function.place(place).local != target.local { continue }
+        if stored.through or scope.function.place(place).local != target.local { continue }
         if places.pointers(place) != places.pointers(dst) { continue }
         if not same_base(scope, place, dst) { continue }
-        reporter.self_reference(place, borrowed.inst, reporter.inst_pos(id), target.local)
+        pass.reporter.self_reference(place, borrowed.inst, pass.reporter.inst_pos(id), target.local)
         return Ok()
     }
     Ok()
@@ -569,18 +550,10 @@ fn same_base(scope: &Scope, a: PlaceId, b: PlaceId) bool {
 }
 
 // `B0103` where a promised parameter's loans first reach a holder that outlives the call.
-fn kept_promises(
-    scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
-    promises: []Promise,
-    before: &Fact,
-    after: &Fact,
-    pos: Pos,
-) Stop!void {
+fn kept_promises(scope: &Scope, pass: &mut Pass, before: &Fact, after: &Fact, pos: Pos) Stop!void {
     let holders = Holders.from(scope.function)
-    for promise in promises {
-        if promise.escapes or found.broken.contains(promise.param as usize) { continue }
+    for promise in scope.promises {
+        if promise.escapes or pass.found.broken.contains(promise.param as usize) { continue }
         let own = scope.setup.loans.own(promise.param as usize) ?? continue
         let deep = scope.setup.loans.deep(promise.param as usize) ?? continue
         var keeps = false
@@ -592,59 +565,46 @@ fn kept_promises(
                 }
             }
         }
-        if keeps { broke(scope, reporter, found, &promise, pos, false) }
+        if keeps { broke(scope, pass, &promise, pos, false) }
     }
     Ok()
 }
 
 // Reports a broken promise once per parameter.
-pub fn broke(
-    scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
-    promise: &Promise,
-    pos: Pos,
-    returns: bool,
-) void {
-    _ = found.broken.insert(promise.param as usize)
+pub fn broke(scope: &Scope, pass: &mut Pass, promise: &Promise, pos: Pos, returns: bool) void {
+    _ = pass.found.broken.insert(promise.param as usize)
     let param = LocalId.try_from(promise.param) ?? return
-    reporter.broken_promise(scope.function_name, promise.via, param, pos, returns)
+    pass.reporter.broken_promise(scope.function_name, promise.via, param, pos, returns)
 }
 
 /// The checks of a `Return` with the fact before it: the result holds no loan of the frame
 /// (`B0102`), nothing that outlives the function holds a loan of a local without a scope end of
 /// its own (`B0101`), the result holds no promised parameter (`B0103`); and the function's
 /// summary takes what this return lets out.
-pub fn check_return(
-    scope: &Scope,
-    reporter: &mut Reporter,
-    found: &mut Found,
-    promises: []Promise,
-    fact: &Fact,
-    pos: Pos,
-) Stop!void {
+pub fn check_return(scope: &Scope, pass: &mut Pass, fact: &Fact, pos: Pos) Stop!void {
     let holders = Holders.from(scope.function)
     defer var held = Loanset.init(scope.ctx.alloc())
     fact.held(holders.local(scope.function.result()), &mut held)?
     if frame_loan(scope, held.as_slice(), None) is Some((local, made)) {
-        reporter.returned(local, pos, made)
+        pass.reporter.returned(local, pos, made)
     }
     for holder in holders.locals..holders.kept() + 1 {
         defer var outside = Loanset.init(scope.ctx.alloc())
         fact.held(holder, &mut outside)?
-        let (local, made) = frame_loan(scope, outside.as_slice(), Some(&found.outlived)) ?? continue
-        _ = found.outlived.insert(local.raw() as usize)
-        reporter.outlived(local, pos, made, true)
+        let (local, made) = frame_loan(scope, outside.as_slice(), Some(&pass.found.outlived))
+            ?? continue
+        _ = pass.found.outlived.insert(local.raw() as usize)
+        pass.reporter.outlived(local, pos, made, true)
     }
-    for promise in promises {
-        if promise.escapes or found.broken.contains(promise.param as usize) { continue }
+    for promise in scope.promises {
+        if promise.escapes or pass.found.broken.contains(promise.param as usize) { continue }
         let own = scope.setup.loans.own(promise.param as usize) ?? continue
         let deep = scope.setup.loans.deep(promise.param as usize) ?? continue
         if held.contains(&own) or held.contains(&deep) {
-            broke(scope, reporter, found, &promise, pos, true)
+            broke(scope, pass, &promise, pos, true)
         }
     }
-    summarize(scope, found, fact, held.as_slice())
+    summarize(scope, pass, fact, held.as_slice())
 }
 
 // The first loan of `set` of a local's own memory (one without a scope end of its own and not in
@@ -666,26 +626,26 @@ fn frame_loan(scope: &Scope, set: []LoanId, skip: ?&BitSet) ?(LocalId, InstId) {
 }
 
 // What a return lets out of each parameter, joined into the summary.
-fn summarize(scope: &Scope, found: &mut Found, fact: &Fact, result: []LoanId) Stop!void {
+fn summarize(scope: &Scope, pass: &mut Pass, fact: &Fact, result: []LoanId) Stop!void {
     let holders = Holders.from(scope.function)
     let loans = &scope.setup.loans
     for index in 0..holders.params {
         let at = index as usize
         let own = loans.own(at) ?? continue
         let deep = loans.deep(at) ?? continue
-        _ = found.summary.returns(at, reach_in(result, own, deep))
+        _ = pass.found.summary.returns(at, reach_in(result, own, deep))
         defer var kept = Loanset.init(scope.ctx.alloc())
         fact.held(holders.kept(), &mut kept)?
-        _ = found.summary.keeps(at, reach_in(kept.as_slice(), own, deep))
+        _ = pass.found.summary.keeps(at, reach_in(kept.as_slice(), own, deep))
         for into in 0..holders.params {
             if into == index { continue }
             defer var behind = Loanset.init(scope.ctx.alloc())
             fact.held(holders.behind(into), &mut behind)?
             let reach = reach_in(behind.as_slice(), own, deep)
-            if not reach.is_none() { _ = found.summary.stores(index, into, reach)? }
+            if not reach.is_none() { _ = pass.found.summary.stores(index, into, reach)? }
         }
     }
-    for loan in result { if loan == loans.made_up() { found.summary.set_made_up() } }
+    for loan in result { if loan == loans.made_up() { pass.found.summary.set_made_up() } }
     Ok()
 }
 
