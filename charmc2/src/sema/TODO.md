@@ -125,9 +125,6 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
 - `member` of a type on the type (`T.size`, `T.fields`): no reflection-member table exists in
   `sema/builtin`; until `sema/comptime` adds one these are `none missing`.
 - `member` of a variant has no visibility of its own (`pub(test)` variants): `TypeDecl` has none.
-- A type body written in a type position other than a constant's value
-  (`const x: struct { a: u8 } = ..`, `fn f() struct { .. }`): `items.item` of the constant stops
-  with a `Bug` ("a declaration's node is not in its item"), so `tyexpr.body_type` is untested.
 - The well-formedness rules of chapter 3 that need the type's facts (what may be an array element,
   an option payload, a compile-time-only type at run time) are the checker's, with `types.facts`.
 - A type nested deeper than `tyexpr.site.NESTING` (32) stops the computation (`Exhausted`) instead
