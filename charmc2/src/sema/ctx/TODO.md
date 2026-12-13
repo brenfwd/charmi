@@ -60,7 +60,7 @@ anything shared (a `dyn` is neither `Send` nor `Sync`).
   item and its stable key, its syntax and scopes, `Mode`, the `dyn &Checker`, the `dyn &Evaluator`, the scratch
   and tree allocators, whether facts are recorded.  `finish(self, main: tt.Body) Stop!Finished`
   (`Finished { tree: ?Tree, buf: Buf, check: Check }`: `tree` is `None` when the check failed) and `abandon`.
-- `Expect { ty: ?TypeId, why: Why }`, `Expect.infer()`, `Expect.of(ty, why)`; `Why { site: Site, from: From }`;
+- `Expect { ty: ?TypeId, why: Why }`, `Expect.infer()`, `Expect.init(ty, why)`; `Why { site: Site, from: From }`;
   `From = Here(Origin) | Decl(Fingerprint, u32) | Nowhere`; `Site` (`Let`, `Assign`, `Arg`, `Return`, `Tail`,
   `BreakValue`, `Arm`, `Field`, `Elem`, `Payload`, `Operand`, `Cond`, `Index`, `Default`, `ComptimeArg`).
 - `Access` (`Read`, `Move`, `Write`, `Borrow(BorrowKind)`, `Address(bool)`), `Mode` (`Code`, `Const`,
