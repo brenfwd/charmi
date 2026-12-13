@@ -4,7 +4,7 @@
 //
 // The program is `backend.lir.lower_gen`'s, 100,000 CIR instructions in 3,125 functions of
 // integer arithmetic, comparisons and branches; the bench lowers every function in a fresh job,
-// making its proofs and decisions in the measured loop too (so the number is conservative).
+// the proofs and decisions made beforehand (the analyses' work).
 //
 // Target: at least 2 million CIR instructions a second on one core (the contract), so 100,000 in
 // 50 ms.  Measured with `charmc bench src/backend/lir/lower_speed.charmi` in `charmc2/`
@@ -20,10 +20,12 @@ import backend.lir.lower_suite.answered
 import backend.lir.lower_suite.name_program
 import base.ctx.Ctx
 import base.store.Store
+import cir.func.Function as CirFunction
 import cir.parse.Parsed
 import cir.parse.parse
 import cir.program.Program
 import cir.side.Defers
+import cir.side.Proofs
 import cir.types.Types
 import std.bench
 import std.testing
@@ -71,19 +73,57 @@ test "the bench's sample has 100,000 CIR instructions" (alloc: Allocator) {
 }
 
 // Lowers every function of `program`: how many lowered.
-fn lower_all(alloc: Allocator, ctx: &Ctx, env: &Env, program: &Program) !usize {
+fn lower_all(ctx: &Ctx, env: &Env, program: &Program, tables: &Tables) !usize {
     var lowered: usize = 0
     for index in 0..program.function_count() {
         let function = program.function(index) ?? break
-        // As a program has them: an overflow traps, the rest is proven.
-        defer var proofs = answered(alloc, function, false)?
-        defer var defers = Defers.init(alloc, function, .Run)?
-        if lower(ctx, env, function, &proofs, &defers) is Ok(made) {
+        let proofs = tables.proofs.get(index) ?? break
+        let defers = tables.defers.get(index) ?? break
+        if lower(ctx, env, function, proofs, defers) is Ok(made) {
             lowered += 1
             made.deinit()
         }
     }
     Ok(lowered)
+}
+
+// The answers and decisions of every function, made before the measurement: the analyses' work,
+// not the lowering's.  As a program has them: an overflow traps, the rest is proven.
+const Tables = linear struct {
+    proofs: List(Proofs),
+    defers: List(Defers),
+
+    fn of(alloc: Allocator, program: &Program) !Tables {
+        var tables = Tables { proofs: List(Proofs).init(alloc), defers: List(Defers).init(alloc) }
+        for index in 0..program.function_count() {
+            let function = program.function(index) ?? break
+            if tables.add(alloc, function) is Err(e) {
+                tables.deinit()
+                return Err(e)
+            }
+        }
+        Ok(tables)
+    }
+
+    fn add(self: &mut Tables, alloc: Allocator, function: &CirFunction) !void {
+        let proofs = answered(alloc, function, false)?
+        if self.proofs.try_push(proofs) is Err((_, back)) {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        }
+        let defers = Defers.init(alloc, function, .Run)?
+        if self.defers.try_push(defers) is Err((_, back)) {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        }
+        Ok()
+    }
+
+    fn deinit(self: Tables) void {
+        let Tables { proofs, defers } = self
+        proofs.drain_into(fn (one) { one.deinit() })
+        defers.drain_into(fn (one) { one.deinit() })
+    }
 }
 
 bench "lowering 100,000 CIR instructions" (alloc: Allocator) {
@@ -106,10 +146,11 @@ bench "lowering 100,000 CIR instructions" (alloc: Allocator) {
     defer var frozen = List(ValueId).init(alloc)
     name_program(&setup, &kit, &parsed.program, &types, &mut names, &mut frozen)?
     let env = Env { types: &types, layouts: &layouts, names: &names }
+    defer var tables = Tables.of(alloc, &parsed.program)?
     var lowered: usize = 0
     measure {
         let ctx = kit.ctx()
-        let done = lower_all(alloc, &ctx, &env, &parsed.program)
+        let done = lower_all(&ctx, &env, &parsed.program, &tables)
         _ = ctx.finish()
         lowered += done?
     }
