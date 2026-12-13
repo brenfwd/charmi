@@ -116,10 +116,10 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   (`fixtures/eval/expansions.lir`, 153 runs made of both).
 - Done: every function of every CIR fixture (cir, analysis, interp: 278) lowers and verifies, 65 refused by the
   CIR verifier (`lower_suite`).  Under `eval` the lowered code agrees with the CIR interpreter on results and
-  trap kinds (`backend/crossrun/runs.charmi`): 73 interp run lines, 282 calls of fixture functions with integer
+  trap kinds (`backend/crossrun/runs_test.charmi`): 73 interp run lines, 282 calls of fixture functions with integer
   and bool parameters, 320 calls of generated programs (`lower_gen`); every obligation is left to a trap there.
   Memory effects are compared through results only.
-- Partial: lowering speed recorded (`lower_speed.charmi`, `charmc bench src/backend/lir/lower_speed.charmi`, release,
+- Partial: lowering speed recorded (`lower_speed_test.charmi`, `charmc bench src/backend/lir/lower_speed_test.charmi`, release,
   100,000 generated CIR instructions, proofs and decisions made beforehand): 92-102 ms median per 100,000
   under a load of 8-16 on 16 vCPUs, minimum 41.6-53.8 ms (1.9-2.4 million a second).  The target, at least 2
   million CIR instructions per second on one core, is met by the best samples only; per-function setup (the
