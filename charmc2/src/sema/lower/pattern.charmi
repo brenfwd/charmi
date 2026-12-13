@@ -69,10 +69,15 @@ import types.key.ValueId
 /// The widest integer range a `switch_int` lists value by value.
 pub const INT_ARM_LIMIT: u128 = 16
 
-// Where a site's leaves and failure go: a `match`'s leaves to the blocks of their arms (`arms`
-// is not empty); a `Test`'s or a `LetPat`'s leaf to `yes`, its failure to `no`.
-const Site = struct {
-    arms: []BlockId,
+// Where a site's leaves and failure go.
+const Site = enum {
+    // A `match`: each leaf to the block of its arm; it cannot fail.
+    Arms([]BlockId),
+    // A `Test` or a `LetPat`: its leaf to `yes`, its failure to `no`.
+    Branch(Exits),
+}
+
+const Exits = struct {
     yes: BlockId,
     no: BlockId,
 }
@@ -88,7 +93,7 @@ const Subject = struct {
 pub fn test_branch(l: &mut Lowerer, n: NodeId, t: Test, yes: BlockId, no: BlockId) Deep!void {
     let subject = subject_of(l, t.scrutinee, t.subject, t.decision)?
     defer var unused = List(List(LocalId)).init(l.ctx.alloc())
-    decide(l, n, subject, t.decision, Site { arms: &[], yes, no }, &mut unused)
+    decide(l, n, subject, t.decision, Site.Branch(Exits { yes, no }), &mut unused)
 }
 
 /// `scrutinee is pat` as a `bool` into `dst`.
@@ -121,9 +126,8 @@ pub fn match_value(l: &mut Lowerer, n: NodeId, m: Match, dst: Dst) Deep!void {
             return Err(.OutOfMemory)
         }
     }
-    let first = *(arms.get(0) ?? return Err(l.bug("lower: a match without arms")))
-    let site = Site { arms: arms.as_slice(), yes: first, no: first }
-    decide(l, n, subject, m.decision, site, &mut bound)?
+    if arms.len() == 0 { return Err(l.bug("lower: a match without arms")) }
+    decide(l, n, subject, m.decision, .Arms(arms.as_slice()), &mut bound)?
     let join = l.block()?
     for i in 0..m.arms.len {
         let names = bound.get(i) ?? continue
@@ -152,7 +156,7 @@ pub fn let_pattern(l: &mut Lowerer, n: NodeId, v: LetPat) Deep!void {
         after
     }
     defer var unused = List(List(LocalId)).init(l.ctx.alloc())
-    decide(l, n, subject, v.decision, Site { arms: &[], yes: after, no: fail }, &mut unused)?
+    decide(l, n, subject, v.decision, Site.Branch(Exits { yes: after, no: fail }), &mut unused)?
     l.open(after)?
     Ok()
 }
@@ -396,9 +400,8 @@ fn write_decision(
         .Leaf(leaf) => take_leaf(l, n, subject, leaf, site, bound),
         .Fail => {
             destructure_subject(l, n, subject)?
-            if site.arms.len > 0 { return Err(l.bug("lower: a match that can fail")) }
-            l.goto(site.no, None)?
-            Ok()
+            let .Branch(branch) = site else { return Err(l.bug("lower: a match that can fail")) }
+            Ok(l.goto(branch.no, None)?)
         },
     }
 }
@@ -422,10 +425,16 @@ fn direct(l: &Lowerer, subject: Subject, id: DecId, site: Site) ?BlockId {
     match l.tree.decision(id) {
         .Leaf(leaf) => {
             if leaf.lets.len > 0 { return None }
-            if site.arms.len == 0 { return Some(site.yes) }
-            if site.arms.get(leaf.arm as usize) is Some(arm) { Some(*arm) } else { None }
+            match site {
+                .Branch(branch) => Some(branch.yes),
+                .Arms(arms) => if arms.get(leaf.arm as usize) is Some(arm) {
+                    Some(*arm)
+                } else {
+                    None
+                },
+            }
         },
-        .Fail => if site.arms.len == 0 { Some(site.no) } else { None },
+        .Fail => if site is .Branch(branch) { Some(branch.no) } else { None },
         .Switch(_) | .SwitchInt(_) | .Guard(_) => None,
     }
 }
@@ -443,17 +452,20 @@ fn take_leaf(
     site: Site,
     bound: &mut List(List(LocalId)),
 ) Deep!void {
-    if site.arms.len == 0 {
-        for binding in leaf.lets { expr.statement(l, binding)? }
-        destructure_subject(l, n, subject)?
-        return Ok(l.goto(site.yes, None)?)
+    let arms = match site {
+        .Branch(branch) => {
+            for binding in leaf.lets { expr.statement(l, binding)? }
+            destructure_subject(l, n, subject)?
+            return Ok(l.goto(branch.yes, None)?)
+        },
+        .Arms(arms) => arms,
     }
     l.scopes.open()?
     for binding in leaf.lets { expr.statement(l, binding)? }
     destructure_subject(l, n, subject)?
     let names = bound.get_mut(leaf.arm as usize) ?? return Err(l.bug("lower: a leaf of no arm"))
     l.scopes.take_locals(names)?
-    let arm = *(site.arms.get(leaf.arm as usize) ?? return Err(l.bug("lower: a leaf of no arm")))
+    let arm = *(arms.get(leaf.arm as usize) ?? return Err(l.bug("lower: a leaf of no arm")))
     Ok(l.goto(arm, None)?)
 }
 
