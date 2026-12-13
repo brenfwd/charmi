@@ -1,0 +1,160 @@
+// sema.macro.meta: the code operations a compiled macro calls (6.4).
+//
+// Exports, each imported by name (`import sema.macro.meta.MetaOp`): `MetaOp`, `MetaHost`.
+//
+// A macro that runs in the interpreter holds `Tokens` and `Ast(K)` as handles: the `ValueId` of a
+// frozen code value (`types.key.ValueKey.Code`, `interp.run` "Types without a target layout").
+// What a macro does with them is a handful of body-less functions of `std.meta` that the host
+// answers (`interp.host.Callee.Answered`), each one a `MetaOp` here:
+//
+//   text(piece)      a piece of a `quote`, written by the macro's context
+//   splice(code)     a `$x` of a `quote`: the code as it is, an expression of more than one operand
+//                    in parentheses (`sema.macro.splice`)
+//   concat(a, b)     the code `a` then the code `b`, runs kept
+//   ident(name)      a name written in the caller's context (`meta.ident`)
+//   gensym(prefix)   a name no other has: the macro's context, numbered by the run (`meta.gensym`)
+//   lit(value)       the literal that writes a `[]u8`, an integer or a bool (`meta.lit`)
+//
+// `lower` turns `quote { a $x b }` into `concat(concat(text("a "), splice(x)), text(" b"))` and
+// `$( .. )*` into a loop over the repeated slices, so a macro may use any construct of the
+// language: loops, helper functions, `comptime if`.  The tokens of a macro's argument arrive
+// frozen with `MetaHost.freeze`; its result is read back with `MetaHost.thaw`.
+// Precedent: Zig's `std.meta` and Rust's proc-macro `TokenStream::extend`: the macro is a program
+// over opaque code values, whose operations the compiler provides.
+
+import base.ctx.Ctx
+import base.decl.Decls
+import base.stop.Stop
+import index.hygiene.Mark
+import index.hygiene.USER
+import sema.macro.code.Code
+import sema.macro.code.CodeBuilder
+import sema.macro.splice.push_bool_literal
+import sema.macro.splice.push_int_literal
+import sema.macro.splice.push_operand
+import sema.macro.splice.push_str_literal
+import std.sync.Atomic
+import types.key.BytesValue
+import types.key.CodeKind
+import types.key.TypeKey
+import types.key.ValueId
+import types.key.ValueKey
+import types.pool.Pool
+
+/// An operation of `std.meta` the host answers.
+pub const MetaOp = enum(u8) {
+    Text,
+    Splice,
+    Concat,
+    Ident,
+    Gensym,
+    Lit,
+}
+
+/// The code operations of one run of a macro.
+pub const MetaHost = struct {
+    pub pool: &Pool,
+    pub decls: &Decls,
+    /// The context of what the macro's `quote`s write; `gensym` names count up from it.
+    pub own: Mark,
+    /// How many names `gensym` made in this run.
+    gensyms: Atomic(u32),
+
+    /// The operations over `pool`, for a macro whose quotes are written by `own`.
+    pub fn init(pool: &Pool, decls: &Decls, own: Mark) MetaHost {
+        MetaHost { pool, decls, own, gensyms: Atomic(u32).init(0) }
+    }
+
+    /// Ends the run.
+    pub fn deinit(self: MetaHost) void {
+        let MetaHost { pool: _, decls: _, own: _, gensyms } = self
+        _ = gensyms.into_inner()
+    }
+
+    /// The result of `op` on the frozen `args`.
+    pub fn perform(self: &MetaHost, ctx: &Ctx, op: MetaOp, args: []ValueId) Stop!ValueId {
+        let first = *(args.get(0) ?? return Err(ctx.bug("meta: an operation without arguments")))
+        var b = CodeBuilder.init(ctx.alloc())
+        errdefer b.deinit()
+        let kind = match op {
+            .Text => {
+                b.push_text(self.text_of(ctx, first)?, self.own, false, 0)?
+                CodeKind.Tokens
+            },
+            .Splice => {
+                push_operand(&mut b, self.own, &self.thaw(ctx, first)?)?
+                CodeKind.Tokens
+            },
+            .Concat => {
+                let second = *(args.get(1) ?? return Err(ctx.bug("meta: a concat of one")))
+                b.push_code(&self.thaw(ctx, first)?)?
+                b.push_code(&self.thaw(ctx, second)?)?
+                CodeKind.Tokens
+            },
+            .Ident => {
+                b.push_text(self.text_of(ctx, first)?, USER, false, 0)?
+                CodeKind.Expr
+            },
+            .Gensym => {
+                let mark = Mark.from(self.own.raw() + self.gensyms.fetch_add(1, .Relaxed) + 1)
+                b.push_text(self.text_of(ctx, first)?, mark, false, 0)?
+                CodeKind.Expr
+            },
+            .Lit => {
+                self.push_literal(ctx, &mut b, first)?
+                CodeKind.Expr
+            },
+        }
+        self.freeze(ctx, &b.finish(kind == .Expr), kind)
+    }
+
+    /// The code value `code` of the type `kind`, as a frozen value.
+    pub fn freeze(self: &MetaHost, ctx: &Ctx, code: &Code, kind: CodeKind) Stop!ValueId {
+        let ty = self.pool.intern_type(ctx, self.decls, .Code(kind))?
+        let bytes = code.encode(ctx.alloc())?
+        self.pool.intern_value(ctx, self.decls, .Code(BytesValue { ty, bytes }))
+    }
+
+    /// The code a frozen code value holds, in the job's memory.
+    pub fn thaw(self: &MetaHost, ctx: &Ctx, id: ValueId) Stop!Code {
+        let .Code(held) = self.pool.value_key(id) else {
+            return Err(ctx.bug("meta: an argument that is no code value"))
+        }
+        let expr = self.pool.type_key(held.ty) == TypeKey.Code(.Expr)
+        let made = Code.decode(held.bytes, expr, ctx.alloc())?
+        Ok(made ?? return Err(ctx.bug("meta: a code value that is no code")))
+    }
+
+    // `meta.lit(value)`: the literal of a string, an integer or a bool.
+    fn push_literal(self: &MetaHost, ctx: &Ctx, b: &mut CodeBuilder, value: ValueId) Stop!void {
+        match self.pool.value_key(value) {
+            .Int(int) => push_int_literal(b, self.own, int.bits.bit_cast(i128).truncate(i64)),
+            .Bool(yes) => push_bool_literal(b, self.own, yes),
+            _ => push_str_literal(b, self.own, self.text_of(ctx, value)?),
+        }
+    }
+
+    // The bytes of a `[]u8` value: a slice into frozen bytes, or the empty one.
+    fn text_of(self: &MetaHost, ctx: &Ctx, value: ValueId) Stop![]u8 {
+        match self.pool.value_key(value) {
+            .Zst(_) => Ok(""),
+            .Bytes(held) => Ok(held.bytes),
+            .Slice(slice) => {
+                // An empty text is a slice of the one value of `[0]u8`, which holds no bytes.
+                if slice.len == 0 { return Ok("") }
+                let .Frozen(object) = slice.base else {
+                    return Err(ctx.bug("meta: a text in the code of a function"))
+                }
+                let .Bytes(held) = self.pool.value_key(object) else {
+                    return Err(ctx.bug("meta: a text that is no bytes"))
+                }
+                let from = slice.offset as usize
+                Ok(
+                    held.bytes.slice(from, from + slice.len as usize)
+                        ?? return Err(ctx.bug("meta: a text out of its bytes")),
+                )
+            },
+            _ => Err(ctx.bug("meta: an argument that is no text")),
+        }
+    }
+}

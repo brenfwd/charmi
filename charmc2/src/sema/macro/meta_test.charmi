@@ -1,0 +1,286 @@
+// sema.macro.meta_test: macros run by the interpreter over code values.
+//
+// Exports: nothing; this module holds tests.
+//
+// `fixtures/meta.cir` holds macros as lowering writes them (`quote` pieces joined by `concat`, a
+// repetition as a loop, a helper function).  Each test freezes the call's arguments as code
+// values, runs a macro with `interp.run` through a host that answers the `meta` declarations with
+// `sema.macro.meta`, and compares the code it returns, run by run: the text and the context that
+// wrote it.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.store.Store
+import cir.parse.parse
+import cir.program.VTable
+import cir.side.Defers
+import cir.testkit.function_index
+import cir.testkit.types_of
+import index.hygiene.Mark
+import index.hygiene.USER
+import interp.host.Answer
+import interp.host.Callee
+import interp.host.Host
+import interp.host.Located
+import interp.host.Mode
+import interp.kit.ProgramHost
+import interp.run.Request
+import interp.run.run
+import interp.trap.Quotas
+import interp.trap.Site
+import sema.macro.code.Code
+import sema.macro.code.CodeBuilder
+import sema.macro.meta.MetaHost
+import sema.macro.meta.MetaOp
+import std.meta.variant.from_text_prefix
+import std.testing
+import targets.target.Target
+import types.classify
+import types.key.AggregateValue
+import types.key.CodeKind
+import types.key.SliceValue
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.layout.Layouts
+import types.layout.Sized
+import types.text.Printer
+
+const MACROS: []u8 = @embed_file("fixtures/meta.cir")
+
+// The path of the `std.meta` functions the fixture declares: this and the operation's word.
+const META_PREFIX: []u8 = "meta::"
+
+// The mark the macro's own text carries in these tests; `gensym` names count up from it.
+const OWN: u32 = 1000
+
+// A host that answers the `meta` declarations and everything else as the fixture's program does.
+const MetaProgram = struct {
+    inner: &ProgramHost,
+    meta: &MetaHost,
+
+    pub fn callee(self: &MetaProgram, ctx: &Ctx, name: ValueId) Stop!Callee {
+        self.inner.callee(ctx, name)
+    }
+
+    // The operation the path of the declaration `name` names.
+    fn op_of(self: &MetaProgram, ctx: &Ctx, name: ValueId) Stop!MetaOp {
+        let .Fn(function) = self.meta.pool.value_key(name) else {
+            return Err(ctx.bug("meta test: an answer for no function"))
+        }
+        defer var path = List(u8).init(ctx.alloc())
+        Printer.init(ctx, self.meta.pool, self.meta.decls).write_fn_ref(&mut path, function.target)?
+        let word = path.as_slice().slice(META_PREFIX.len, path.len()) ?? ""
+        let op = from_text_prefix(MetaOp, word)
+        Ok(op ?? return Err(ctx.bug("meta test: a declaration that is no operation")))
+    }
+
+    pub fn answer(
+        self: &MetaProgram,
+        ctx: &Ctx,
+        name: ValueId,
+        args: []ValueId,
+        stack: []Site,
+    ) Stop!Answer {
+        _ = stack
+        Ok(.Value(self.meta.perform(ctx, self.op_of(ctx, name)?, args)?))
+    }
+
+    pub fn instance(self: &MetaProgram, ctx: &Ctx, name: ValueId, args: []ValueId) Stop!ValueId {
+        self.inner.instance(ctx, name, args)
+    }
+
+    pub fn layout(self: &MetaProgram, ctx: &Ctx, ty: TypeId) Stop!Sized {
+        self.inner.layout(ctx, ty)
+    }
+
+    pub fn vtable(self: &MetaProgram, ctx: &Ctx, iface: TypeId, concrete: TypeId) Stop!?VTable {
+        self.inner.vtable(ctx, iface, concrete)
+    }
+
+    pub fn locate(self: &MetaProgram, ctx: &Ctx, site: Site) Stop!Located {
+        self.inner.locate(ctx, site)
+    }
+}
+
+// An expression argument written in the caller's source.
+fn user_expr(meta: &MetaHost, ctx: &Ctx, text: []u8) Stop!ValueId {
+    var b = CodeBuilder.init(ctx.alloc())
+    errdefer b.deinit()
+    b.push_text(text, USER, true, 0)?
+    meta.freeze(ctx, &b.finish(true), CodeKind.Expr)
+}
+
+// The slice value `[]Ast(.Expr)` of the code values `items`.
+fn expr_slice(meta: &MetaHost, ctx: &Ctx, items: []ValueId) Stop!ValueId {
+    let pool = meta.pool
+    let decls = meta.decls
+    let elem = pool.intern_type(ctx, decls, .Code(.Expr))?
+    let array = pool.intern_value(ctx, decls, .Aggregate(AggregateValue {
+        ty: pool.array_of(elem, items.len as u64)?,
+        elems: items,
+    }))?
+    pool.intern_value(ctx, decls, .Slice(SliceValue {
+        ty: pool.slice_of(elem, false)?,
+        base: .Frozen(array),
+        offset: 0,
+        len: items.len as u64,
+    }))
+}
+
+// The code as `[mark:text]` for each run: `q` the macro's own text, `g` and a number a generated
+// name, `u` a name of the caller's, `c` text of the call.
+fn shown(code: &Code, out: &mut List(u8)) Stop!void {
+    var start: usize = 0
+    for seg in code.segs {
+        out.extend_from_slice("[")?
+        if seg.from_call {
+            out.push(b'c')?
+        } else if seg.mark == USER {
+            out.push(b'u')?
+        } else if seg.mark.raw() == OWN {
+            out.push(b'q')?
+        } else {
+            out.push(b'g')?
+            out.push(b'0' + (seg.mark.raw() - OWN).truncate(u8))?
+        }
+        out.push(b':')?
+        out.extend_from_slice(code.text.slice(start, start + seg.len as usize) ?? "")?
+        out.push(b']')?
+        start += seg.len as usize
+    }
+    Ok()
+}
+
+// What running the macro `function` of the fixture on the call's arguments (`args`: the code of
+// each, written by the caller; `each`: the one argument is the slice of them) returns, shown.
+fn expand(alloc: Allocator, function: []u8, args: [][]u8, each: bool) !List(u8) {
+    defer var kit = Kit.init(alloc)?
+    let reading = kit.ctx()
+    let read = parse(&reading, &kit.pool, &kit.decls, MACROS)
+    _ = reading.finish()
+    defer var parsed = match read {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(testing.fail("the fixture reads")),
+    }
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    let types = types_of(&kit, &parsed.defs)
+    var defers = List(Defers).init(alloc)
+    defer defers.drain_into(fn (decisions) { decisions.deinit() })
+    for index in 0..parsed.program.function_count() {
+        let found = parsed.program.function(index) ?? break
+        if defers.try_push(Defers.init(alloc, found, .Run)?) is Err((_, back)) {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        }
+    }
+    let inner = ProgramHost {
+        program: &parsed.program,
+        defers: &defers,
+        layouts: Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store),
+        decls: &kit.decls,
+    }
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer let meta = MetaHost.init(&kit.pool, &kit.decls, Mark.from(OWN))
+    let host = MetaProgram { inner: &inner, meta: &meta }
+    let index = function_index(&ctx, &kit, &parsed.program, function)?
+        ?? return Err(testing.fail("a function of the fixture"))
+    let entry = (parsed.program.function(index) ?? return Err(testing.fail("a function"))).name
+    defer var values = List(ValueId).init(alloc)
+    for text in args { values.push(user_expr(&meta, &ctx, text)?)? }
+    let first = if each {
+        expr_slice(&meta, &ctx, values.as_slice())?
+    } else {
+        *(values.get(0) ?? &ValueId.from(0))
+    }
+    let call = [first]
+    let request = Request {
+        entry,
+        args: &call,
+        mode: Mode.CompileTime,
+        quotas: Quotas.STANDARD,
+        target: &target,
+        observe: &[],
+    }
+    let outcome = match run(&ctx, types, dyn Host(&host), &request) {
+        Ok(done) => done,
+        Err(_) => return Err(testing.fail((ctx.finish() ?? return Err(error.Stopped)).what)),
+    }
+    let .Value(done) = outcome else { return Err(testing.fail("the macro runs to a value")) }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    shown(&meta.thaw(&ctx, done.value)?, &mut out)?
+    Ok(out)
+}
+
+test "a quote is text, splices and concatenations: the argument keeps its context" (
+    alloc: Allocator,
+) {
+    defer var seen = expand(alloc, "m::one", &["a"], false)?
+    testing.expect_eq([]u8, "[q:emit(][c:a][q:);]", seen.as_slice())?
+}
+
+test "a repetition is a loop over the slice of arguments, calling a helper per element" (
+    alloc: Allocator,
+) {
+    defer var seen = expand(alloc, "m::each", &["a", "b + c", "d"], true)?
+    testing.expect_eq(
+        []u8,
+        "[q:emit(][c:a][q:);][q:emit(][q:(][c:b + c][q:)][q:);][q:emit(][c:d][q:);]",
+        seen.as_slice(),
+    )?
+}
+
+test "a macro with no arguments in its repetition returns nothing" (alloc: Allocator) {
+    defer var seen = expand(alloc, "m::each", &[], true)?
+    testing.expect_eq([]u8, "", seen.as_slice())?
+}
+
+test "ident is the caller's name, gensym a name of its own, lit a literal of the macro" (
+    alloc: Allocator,
+) {
+    defer var seen = expand(alloc, "m::named", &["a * 2"], false)?
+    testing.expect_eq(
+        []u8,
+        "[q:let ][g1:tmp][q: = ][q:(][c:a * 2][q:)][q:; ][g1:tmp][q: + ][u:n][q: + ][q:7]",
+        seen.as_slice(),
+    )?
+}
+
+test "a helper that calls itself once per element runs deeper than the syntactic evaluator follows" (
+    alloc: Allocator,
+) {
+    let names: [_][]u8 = [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+    ]
+    defer var seen = expand(alloc, "m::chain", &names, true)?
+    var want = List(u8).init(alloc)
+    defer want.deinit()
+    for name in names {
+        want.extend_from_slice("[q:emit(][c:")?
+        want.extend_from_slice(name)?
+        want.extend_from_slice("][q:);]")?
+    }
+    testing.expect_eq([]u8, want.as_slice(), seen.as_slice())?
+}
