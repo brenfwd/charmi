@@ -47,6 +47,7 @@ import syntax.lexer.Comments
 import syntax.parser.parse
 import syntax.token.Tok
 import syntax.token.TokenKind
+import syntax.tree.Layout
 import syntax.tree.Node
 import syntax.tree.NodeKind
 import syntax.tree.Syntax
@@ -78,6 +79,9 @@ pub const Builder = linear struct {
     piece_store: Pieces,
     // The children of the node `link` is at.
     kids: List(Node),
+    // Per token kind (`kind as u8`): the one text part of a kind whose text is fixed, `UNSEEN`
+    // before the kind is met, `VARIES` for a kind whose text varies (`token_doc`).
+    kind_docs: List(u32),
     // Tokens whose trailing comment a list writes.
     after_taken: BitSet,
     // Tokens whose leading comments a list writes.
@@ -112,6 +116,7 @@ pub const Builder = linear struct {
             toks: List(TokInfo).init(alloc),
             piece_store: Pieces.init(alloc),
             kids: List(Node).init(alloc),
+            kind_docs: List(u32).init(alloc),
             after_taken,
             before_taken,
             ends,
@@ -133,6 +138,7 @@ pub const Builder = linear struct {
             toks,
             piece_store,
             kids,
+            kind_docs,
             after_taken,
             before_taken,
             ends,
@@ -141,6 +147,7 @@ pub const Builder = linear struct {
         toks.deinit()
         piece_store.deinit()
         kids.deinit()
+        kind_docs.deinit()
         doc.deinit()
         ends.deinit()
         after_taken.deinit()
@@ -155,11 +162,13 @@ pub const Builder = linear struct {
         let tokens = self.syn.tree.token_count()
         self.reserve_tables(count as usize, tokens as usize)?
         var seen: u32 = 0
+        var groups: u32 = 0
         var clean = false
         for raw in 0..tokens {
             if not clean and self.gap_holds_comment(tok_at(raw)) { seen += 1 }
+            if self.tkind(tok_at(raw)) is .Group | .CodeGroup { groups += 1 }
             let found = self.find_end(raw, tokens)
-            self.toks.push(TokInfo { end: found.end, commented: seen })?
+            self.toks.push(TokInfo { end: found.end, commented: seen, groups })?
             clean = found.clean_after
         }
         // Children come before their parent, so a node's children are complete when it is met.
@@ -191,13 +200,16 @@ pub const Builder = linear struct {
     // Records the first and last token, the pieces of `node`, and `node` as its children's parent.
     fn link_node(self: &mut Builder, node: Node) AllocError!void {
         self.kids.clear()
-        var kids = self.syn.children(node)
-        while kids.next() is Some(kid) {
-            self.kids.push(kid)?
-            if self.nodes.get_mut(kid.raw() as usize) is Some(info) { info.parent = node.raw() }
+        let layout = self.kind(node).layout()
+        if not (layout is .Leaf) {
+            var kids = self.syn.children(node)
+            while kids.next() is Some(kid) {
+                self.kids.push(kid)?
+                if self.nodes.get_mut(kid.raw() as usize) is Some(info) { info.parent = node.raw() }
+            }
         }
-        let first = self.find_first(node)
-        let last = self.find_last(node)
+        let first = self.find_first(node, layout)
+        let last = self.find_last(node, layout)
         _ = self.ends.insert(last as usize)
         let pieces = self.piece_store.len().truncate(u32)
         self.link_pieces(first, last)?
@@ -218,9 +230,9 @@ pub const Builder = linear struct {
     // The first token of `node`, whose children are in `kids`: the lesser of its main token and
     // its first child's first, for a node with fixed slots, as the tree finds it (children's are
     // known already); the tree finds it at once for the other layouts.
-    fn find_first(self: &Builder, node: Node) u32 {
+    fn find_first(self: &Builder, node: Node, layout: Layout) u32 {
         let main = self.syn.main_token(node).raw()
-        match self.kind(node).layout() {
+        match layout {
             .One | .Two => {
                 let kid = *(self.kids.get(0) ?? return main)
                 let first = self.first(kid).raw()
@@ -233,9 +245,9 @@ pub const Builder = linear struct {
     // The last token of `node`, whose children are in `kids`: for two fixed slots, the greater of
     // its main token and the last child's last, as the tree finds it; the tree stores it for the
     // other layouts.
-    fn find_last(self: &Builder, node: Node) u32 {
+    fn find_last(self: &Builder, node: Node, layout: Layout) u32 {
         let main = self.syn.main_token(node).raw()
-        match self.kind(node).layout() {
+        match layout {
             .Two => {
                 let kid = *(self.kids.last() ?? return main)
                 let last = self.last(kid).raw()
@@ -249,8 +261,9 @@ pub const Builder = linear struct {
         self.nodes.reserve(nodes)?
         self.piece_store.reserve(nodes + tokens)?
         self.toks.reserve(tokens)?
-        // About four parts of the document per token.
-        self.doc.reserve(4 * tokens)
+        for _ in 0..KINDS { self.kind_docs.push(UNSEEN)? }
+        // The document has about two parts per token, and as many run entries.
+        self.doc.reserve(2 * tokens + 16)
     }
 
     // Appends to the piece table the pieces of the node whose tokens are `first ..= last` and
@@ -275,13 +288,13 @@ pub const Builder = linear struct {
         Ok()
     }
 
-    // The end of token `raw` of `count`.  A name or a number holds neither spacing nor a `/`, so
-    // its end is where the spacing before the next token starts, unless a comment stands between
-    // them, and then the gap after it holds no comment; the lexer finds the end of any other token.
+    // The end of token `raw` of `count`.  A name, a number, a keyword or an operator but `/` and
+    // `/=` holds neither spacing nor a `/`, so its end is where the spacing before the next token
+    // starts, unless a comment stands between them, and then the gap after it holds no comment;
+    // the lexer finds the end of a literal, a group and the rest.
     fn find_end(self: &Builder, raw: u32, count: u32) TokenEnd {
         let tok = tok_at(raw)
-        let simple = self.tkind(tok) is .Ident | .Int | .Float | .Index | .Builtin
-        if not simple or raw + 1 >= count { return self.lexed_end(tok) }
+        if may_hold_spacing(self.tkind(tok)) or raw + 1 >= count { return self.lexed_end(tok) }
         let bytes = self.syn.bytes
         let start = self.syn.tree.token_start(tok) as usize
         var end = self.syn.tree.token_start(tok_at(raw + 1)) as usize
@@ -300,6 +313,8 @@ pub const Builder = linear struct {
     // True when the gap before `tok` holds a comment: all it may hold besides spacing is
     // comments, and a byte order mark before the first token.
     fn gap_holds_comment(self: &Builder, tok: Tok) bool {
+        // A comment runs to the end of its line, so the token after one starts a line.
+        if tok.raw() > 0 and not self.starts_line(tok) { return false }
         let lo = self.gap_start(tok)
         let hi = self.syn.tree.token_start(tok)
         // A comment is at least `//`.
@@ -342,9 +357,11 @@ pub const Builder = linear struct {
 
     /// Makes the document of `node` its source text, from its first token to its last.
     pub fn set_sourced(self: &mut Builder, node: Node) AllocError!DocId {
-        let lo = self.syn.tree.token_start(self.first(node)) as usize
-        let text = self.syn.bytes.slice(lo, self.end_of(self.last(node)) as usize) ?? ""
         if self.nodes.get_mut(node.raw() as usize) is Some(info) { info.sourced = true }
+        let first = self.first(node)
+        if first == self.last(node) { return self.token_doc(first) }
+        let lo = self.syn.tree.token_start(first) as usize
+        let text = self.syn.bytes.slice(lo, self.end_of(self.last(node)) as usize) ?? ""
         self.doc.text(text)
     }
 
@@ -374,6 +391,7 @@ pub const Builder = linear struct {
     /// node that ends there and no list took it.
     pub fn owned_trailing(self: &mut Builder, node: Node) AllocError!void {
         let last = self.last(node)
+        if not self.has_comment(self.next_tok(last)) { return Ok() }
         if self.after_taken.contains(last.raw() as usize) { return Ok() }
         if self.parent(node) is Some(up) and self.last(up) == last { return Ok() }
         self.trailing(last)
@@ -401,6 +419,21 @@ pub const Builder = linear struct {
     pub fn end_of(self: &Builder, tok: Tok) u32 {
         let info = self.toks.get(tok.raw() as usize) ?? return self.syn.token_end(tok)
         info.end
+    }
+
+    /// The text of `tok` as a part: one part serves every token of a kind whose text is fixed.
+    pub fn token_doc(self: &mut Builder, tok: Tok) AllocError!DocId {
+        let slot = self.tkind(tok) as u8 as usize
+        let known = *(self.kind_docs.get(slot) ?? &VARIES)
+        if known != UNSEEN and known != VARIES {
+            return Ok(DocId.try_from(known) ?? return self.doc.text(self.text_of(tok)))
+        }
+        let id = self.doc.text(self.text_of(tok))?
+        if known == UNSEEN {
+            let mark = if self.tkind(tok).fixed_text() is Some(_) { id.raw() } else { VARIES }
+            if self.kind_docs.get_mut(slot) is Some(entry) { *entry = mark }
+        }
+        Ok(id)
     }
 
     /// The bytes of `tok`.
@@ -457,6 +490,14 @@ pub const Builder = linear struct {
 
     /// True when a line break stands between the token before `tok` and `tok`.
     pub fn starts_line(self: &Builder, tok: Tok) bool { self.syn.tree.line_start(tok) }
+
+    /// True when the gap after `tok` holds a comment.
+    pub fn comment_after(self: &Builder, tok: Tok) bool { self.has_comment(self.next_tok(tok)) }
+
+    /// True when a gap between `lo` and `hi` holds a comment.
+    pub fn comments_between(self: &Builder, lo: Tok, hi: Tok) bool {
+        self.commented_upto(hi) > self.commented_upto(lo)
+    }
 
     /// True when the gap before `tok` holds a comment.
     pub fn has_comment(self: &Builder, tok: Tok) bool {
@@ -536,11 +577,13 @@ pub const Builder = linear struct {
         // No comment before or after it: just its text.
         if self.commented_upto(self.next_tok(tok)) == self.commented_upto(self.prev_tok(tok)) {
             if tok.raw() > 0 or not self.has_comment(tok) {
-                return self.doc.push_text(self.text_of(tok))
+                let id = self.token_doc(tok)?
+            return self.doc.push(id)
             }
         }
         if not self.before_taken.contains(tok.raw() as usize) { self.leading(tok)? }
-        self.doc.push_text(self.text_of(tok))?
+        let id = self.token_doc(tok)?
+        self.doc.push(id)?
         let raw = tok.raw() as usize
         if not self.after_taken.contains(raw) and not self.ends.contains(raw) {
             self.trailing(tok)?
@@ -726,17 +769,16 @@ pub const Builder = linear struct {
     /// The document of `piece`: a child's, or the token's text.
     pub fn doc_of_piece(self: &mut Builder, piece: Piece) AllocError!DocId {
         match piece {
-            .Tok(tok) => self.doc.text(self.text_of(tok)),
+            .Tok(tok) => self.token_doc(tok),
             .Kid(node) => Ok(self.doc_of(node)),
         }
     }
 
     /// True when a brace group token stands between `lo` and `hi`, both included.
     pub fn holds_group(self: &Builder, lo: Tok, hi: Tok) bool {
-        for raw in lo.raw()..hi.raw() + 1 {
-            if self.tkind(tok_at(raw)) is .Group | .CodeGroup { return true }
-        }
-        false
+        let upto = (self.toks.get(hi.raw() as usize) ?? return false).groups
+        if lo.raw() == 0 { return upto > 0 }
+        upto > (self.toks.get(lo.raw() as usize - 1) ?? return false).groups
     }
 
     /// True when `piece` is a child of kind `kind`.
@@ -778,6 +820,11 @@ pub const Builder = linear struct {
     }
 }
 
+// The number of token kinds `kind as u8` can name, and the marks of `Builder.kind_docs`.
+const KINDS: usize = 256
+const UNSEEN: u32 = u32.MAX
+const VARIES: u32 = u32.MAX - 1
+
 // What `link` records of a node.
 const NodeInfo = struct {
     first: u32,
@@ -801,12 +848,23 @@ const TokInfo = struct {
     end: u32,
     // How many gaps up to and including the one before it hold a comment.
     commented: u32,
+    // How many brace group tokens there are up to and including it.
+    groups: u32,
 }
 
 // Where a token ends, and whether the gap after it is known to hold no comment.
 const TokenEnd = struct {
     end: u32,
     clean_after: bool,
+}
+
+// True for a token kind whose text may hold spacing or a `/`.
+fn may_hold_spacing(kind: TokenKind) bool {
+    match kind {
+        .Str | .RawLine | .HexStr | .Char | .ByteChar | .Group | .CodeGroup => true,
+        .Invalid | .Slash | .SlashEq | .Eof => true,
+        _ => false,
+    }
 }
 
 fn is_spacing(b: u8) bool { b == b' ' or b == b'\t' or b == b'\r' or b == b'\n' }
