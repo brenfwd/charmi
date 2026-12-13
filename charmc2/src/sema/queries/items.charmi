@@ -15,22 +15,28 @@
 // file's number (a file's revision is a new number) that never moves, so a reader takes no lock
 // and keeps the tree as long as it borrows the source.
 //
-// A file without a tree (evicted, or never provided) is parsed on demand on a job stack large
-// enough for the parser; until the job pool offers such a stack it is `Stop.Unimplemented`.
+// A file without a tree (evicted, or never provided) is parsed on demand, on a job stack sized for
+// the parser (`Job.grow_stack_sized(PARSE_STACK, ..)`), in the allocator the source was made with.
+// Two jobs may miss the same file at once and both parse it; the first to publish wins, the other
+// frees its tree, and both read the winner's, so a file has one tree whoever asks.
 //
 // It is a concrete type, not an interface: the host is shared by the workers, and a `dyn` view
 // is neither `Send` nor `Sync` (7.4).
 
-import base.ctx.Ctx
 import base.decl.DeclId
 import base.once.Once
 import base.slots.Slots
 import base.stop.Stop
+import diag.buf.Buf
 import index.decls.DeclMap
+import jobs.job.Job
 import source.files.FileId
 import source.files.Files
 import std.mem
 import std.sync.Atomic
+import std.thread
+import syntax.parser.PARSE_STACK
+import syntax.parser.parse
 import syntax.tree.ItemId
 import syntax.tree.Node
 import syntax.tree.Syntax
@@ -57,66 +63,60 @@ const Held = linear struct {
 
 /// The syntax of the session's declarations, by `DeclId`.
 pub const ItemSource = linear struct {
+    alloc: Allocator,
     files: &Files,
     decl_map: &DeclMap,
     trees: Slots(Once(Held)),
     /// One more than the highest file number a tree was provided for.
     used: Atomic(u32),
     held: Atomic(u32),
+    parses: Atomic(u32),
 
-    /// A source over `files` with no tree yet.
-    pub fn init(files: &Files, decl_map: &DeclMap) ItemSource {
+    /// A source over `files` with no tree yet; trees parsed on demand are made in `alloc`.
+    pub fn init(alloc: Allocator, files: &Files, decl_map: &DeclMap) ItemSource {
         ItemSource {
+            alloc,
             files,
             decl_map,
             trees: Slots(Once(Held)).init(),
             used: Atomic(u32).init(0),
             held: Atomic(u32).init(0),
+            parses: Atomic(u32).init(0),
         }
     }
 
     /// Frees every tree.
     pub fn deinit(self: ItemSource) void {
-        let ItemSource { files: _, decl_map: _, trees, used, held } = self
+        let ItemSource { alloc: _, files: _, decl_map: _, trees, used, held, parses } = self
         free_trees(trees, used.load(.Acquire))
         used.deinit()
         held.deinit()
+        parses.deinit()
     }
 
     /// Keeps `tree`, the parse of `file`, for this generation; a second tree of the same file is
     /// freed.
     pub fn provide(self: &ItemSource, file: FileId, tree: Tree) Stop!void {
-        let slot = match self.trees.at(file.raw()) {
-            Ok(slot) => slot,
-            Err(stop) => {
-                tree.deinit()
-                return Err(stop)
-            },
-        }
-        _ = self.used.fetch_max(file.raw() + 1, .AcqRel)
-        match slot.set(Held { file, tree }) {
-            Some(again) => again.deinit(),
-            None => {
-                _ = self.held.fetch_add(1, .Relaxed)
-            },
-        }
-        Ok()
+        self.publish(file, tree)
     }
 
     /// The syntax of `decl`; `None` for a declaration that no file writes (a package, a module, an
     /// item a macro made).  Problems of syntax are not reported again: the file's parse reported
     /// them.
-    pub fn item(self: &ItemSource, ctx: &Ctx, decl: DeclId) Stop!?ItemSyntax {
+    pub fn item(self: &ItemSource, job: &Job, decl: DeclId) Stop!?ItemSyntax {
         let Some(found) = self.decl_map.find(decl) else { return Ok(None) }
-        let syntax = Syntax.from(self.tree_of(ctx, found.file)?, self.files)
+        let syntax = Syntax.from(self.tree_of(job, found.file)?, self.files)
         let Some(node) = syntax.node_in_item(found.item, found.node) else {
-            return Err(ctx.bug("sema.queries.items: a declaration's node is not in its item"))
+            return Err(job.ctx.bug("sema.queries.items: a declaration's node is not in its item"))
         }
         Ok(Some(ItemSyntax { syntax, item: found.item, node }))
     }
 
     /// How many trees are held.
     pub fn len(self: &ItemSource) u32 { self.held.load(.Relaxed) }
+
+    /// How many files were parsed on demand, counting a parse that lost a race.
+    pub fn parses(self: &ItemSource) u32 { self.parses.load(.Relaxed) }
 
     /// Frees the trees of `files`, between generations: nobody reads a tree meanwhile.
     pub fn evict(self: &mut ItemSource, files: []FileId) Stop!void {
@@ -146,20 +146,60 @@ pub const ItemSource = linear struct {
         Ok()
     }
 
-    // The tree of `file`.
-    fn tree_of(self: &ItemSource, ctx: &Ctx, file: FileId) Stop!&Tree {
-        let found = match self.trees.peek(file.raw()) {
-            Some(slot) => slot.get(),
-            None => None,
+    // The tree of `file`, parsed on demand when none is held.  The tree is published inside the
+    // fiber that made it: a `Tree` is not a value a fiber may return.
+    fn tree_of(self: &ItemSource, job: &Job, file: FileId) Stop!&Tree {
+        if self.held_tree(file) is Some(tree) { return Ok(tree) }
+        job.grow_stack_sized(PARSE_STACK, void, fn |self, file| (job) Stop!void {
+            let tree = self.parse_file(job, file)?
+            self.publish(file, tree)
+        })?
+        self.settled_tree(job, file)
+    }
+
+    // The tree held for `file`, if one is published.
+    fn held_tree(self: &ItemSource, file: FileId) ?&Tree {
+        let slot = self.trees.peek(file.raw()) ?? return None
+        let held = slot.get() ?? return None
+        Some(&held.tree)
+    }
+
+    // The tree of `file` after a `publish`: a racing winner may still be writing it, which takes a
+    // few instructions.
+    fn settled_tree(self: &ItemSource, job: &Job, file: FileId) Stop!&Tree {
+        while true {
+            if self.held_tree(file) is Some(tree) { return Ok(tree) }
+            job.ctx.check()?
+            thread.yield_now()
         }
-        let Some(found) = found else {
-            return Err(
-                ctx.unimplemented(
-                    "parsing a file on demand: it needs a job stack sized for the parser",
-                ),
-            )
+        Err(job.ctx.bug("sema.queries.items: a published tree is gone"))
+    }
+
+    // The parse of `file`; its problems were reported by the parse that indexed the file.
+    fn parse_file(self: &ItemSource, job: &Job, file: FileId) Stop!Tree {
+        _ = self.parses.fetch_add(1, .Relaxed)
+        var problems = Buf.for_file(job.ctx.alloc())
+        defer problems.deinit()
+        parse(&job.ctx, self.alloc, self.files, file, &mut problems)
+    }
+
+    // Publishes `tree`, the parse of `file`; when a tree is held already, `tree` is freed.
+    fn publish(self: &ItemSource, file: FileId, tree: Tree) Stop!void {
+        let slot = match self.trees.at(file.raw()) {
+            Ok(slot) => slot,
+            Err(stop) => {
+                tree.deinit()
+                return Err(stop)
+            },
         }
-        Ok(&found.tree)
+        _ = self.used.fetch_max(file.raw() + 1, .AcqRel)
+        match slot.set(Held { file, tree }) {
+            Some(again) => again.deinit(),
+            None => {
+                _ = self.held.fetch_add(1, .Relaxed)
+            },
+        }
+        Ok()
     }
 }
 
