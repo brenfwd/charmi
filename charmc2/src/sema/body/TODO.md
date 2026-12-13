@@ -146,6 +146,13 @@ returns.  The tree is built over `Host.backing` and owns its lists; `park` keeps
 session's thread-safe general allocator) to `sema/queries`' `Host` and its test kit.  The
 `Check`'s slices are in `db.keep()`.
 
+**Type facts.**  The check owns a job-local `types.facts.Table` (`Cx.nominal`), filled lazily: `cx.ensure_facts(ty)`
+asks `type_of_decl` for every nominal type in `ty` not yet in the table, closed over the types of its fields and
+payloads, recording a type before visiting its fields (so a type that contains itself is visited once).  The
+readers (`is_copyable`, `is_linear`, `write_type`) ensure first; a read of a type never ensured is a `Bug`.  The
+precedent is rustc's `tcx.adt_def` / `type_of` and rust-analyzer's salsa queries, which a type question asks
+directly; a generic facts source that asks the queries itself is a contract item in `sema/TODO.md`.
+
 **What an edit invalidates.**  An edit inside a body changes only `item_body(f)`: `checked(f)` runs again (one
 check), `error_set(f)` too when `f` infers its set (its users stay green when the set is equal), and `body(f)`
 lowers the new tree.  Callers stay green: they read `signature` and `error_set`, never `checked` or `body`.  An
@@ -178,7 +185,7 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 ## Part 1, body-core (M1).  Needs: `sema/ctx`, `resolve` (`lookup`), `tyexpr`, `decl` (`signature`)
 
 - [x] `job.charmi`: the design comment, `checked`'s job function `check` and the tests' registration
-  (`provide(engine)`).  `answers.charmi`: `DeclFacts` (`Nominals`) and `DeclSites` (`Sites`) over the queries.
+  (`provide(engine)`).  `answers.charmi`: `DeclSites` (`Sites`) over the queries.
 - [x] `dispatch.charmi`: the `Checker` implementation; `value`/`place`/`block` exhaustive over `NodeKind`, every
   kind of a later part routed to `cx.unimplemented("KIND")`.
 - [x] Blocks and scopes, `let`/`var` without patterns, names (locals through `cx.binding`; items through `lookup`:
@@ -189,7 +196,8 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 - [x] `fixtures_test.charmi` (fixtures `blocks`, `convert`, `literals`, `literal_rejects`, `names`,
   `statements`, each diagnostic worded as the installed compiler words it), `bench.charmi`.
 - [x] Acceptance: fixtures for each form above; the run and reject cases of the type family that need only these
-  forms; `body.bench` measured: BENCH_RESULT.
+  forms; `body.bench` measured: 2,000 functions, 40,000 lines a pass in 35.4 ms (min 33.5 ms; 16,028 allocations,
+  no leak), about 1.1 million lines a second on one thread (installed charmc, 2026-12-13, host load 15 on 16 cores).
 
 ## Part 2, body-ops (M1).  Needs: part 1
 
