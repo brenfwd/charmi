@@ -184,18 +184,39 @@ pub const Program = linear struct {
         self.sweep()
     }
 
-    // Loads the wanted modules, wave by wave, until none is wanted.
+    // Loads the wanted modules, wave by wave, until none is wanted.  A wave that stops (cancelled,
+    // out of memory) is given back whole, so the next `edit` loads it again.
     fn waves(self: &mut Program, @noescape pool: &mut Pool, loader: dyn &Loader) Stop!void {
         var wave = List(ModuleId).init(self.alloc)
         defer wave.deinit()
         while self.graph.take_wanted(&mut wave)? > 0 {
-            for id in wave.as_slice() {
-                if self.base.cancelled() { return Err(.Cancelled) }
-                if self.read(id, loader)? is Some(file) { self.add_to_batch(id, file)? }
+            if self.load_wave(pool, loader, wave.as_slice()) is Err(stop) {
+                self.abandon(wave.as_slice())
+                return Err(stop)
             }
-            self.run_batch(pool, loader, .Provide)?
         }
         Ok()
+    }
+
+    // Reads, parses and gives to the graph the modules of one wave.
+    fn load_wave(
+        self: &mut Program,
+        @noescape pool: &mut Pool,
+        loader: dyn &Loader,
+        wave: []ModuleId,
+    ) Stop!void {
+        for id in wave {
+            if self.base.cancelled() { return Err(.Cancelled) }
+            if self.read(id, loader)? is Some(file) { self.add_to_batch(id, file)? }
+        }
+        self.run_batch(pool, loader, .Provide)
+    }
+
+    // Undoes a stopped wave: the batch is emptied and the modules not loaded are wanted again.
+    fn abandon(self: &mut Program, wave: []ModuleId) void {
+        self.batch.clear()
+        self.owners.clear()
+        self.graph.give_back(wave)
     }
 
     // Adds the file of module `id` to the wave's batch.
@@ -339,10 +360,21 @@ pub const Program = linear struct {
             let id = source.module
             let old = source.file
             if not contains(paths, self.graph.file_path(id)) { continue }
-            let Some(file) = self.read(id, loader)? else { continue }
-            if file == old { continue }
-            self.add_to_batch(id, file)?
+            if self.base.cancelled() {
+                self.abandon(&[])
+                return Err(.Cancelled)
+            }
+            let added: Stop!void = match self.read(id, loader) {
+                Ok(Some(file)) => if file == old { Ok() } else { self.add_to_batch(id, file) },
+                Ok(None) => Ok(),
+                Err(stop) => Err(stop),
+            }
+            if added is Err(stop) {
+                self.abandon(&[])
+                return Err(stop)
+            }
         }
+        // `run_batch` empties the batch whatever happens.
         self.run_batch(pool, loader, .Update)
     }
 
