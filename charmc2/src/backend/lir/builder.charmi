@@ -44,6 +44,7 @@ import backend.lir.inst.AtomicStore
 import backend.lir.inst.Binary
 import backend.lir.inst.BinaryOp
 import backend.lir.inst.BlockId
+import backend.lir.inst.CPUID_WORDS
 import backend.lir.inst.Call
 import backend.lir.inst.Callee
 import backend.lir.inst.Carry
@@ -56,6 +57,7 @@ import backend.lir.inst.Cond
 import backend.lir.inst.Convert
 import backend.lir.inst.ConvertOp
 import backend.lir.inst.Copy
+import backend.lir.inst.Cpuid
 import backend.lir.inst.CtxSwitch
 import backend.lir.inst.Ext
 import backend.lir.inst.FConst
@@ -83,12 +85,14 @@ import backend.lir.inst.Store
 import backend.lir.inst.Switch
 import backend.lir.inst.SymbolId
 import backend.lir.inst.TlsAddr
+import backend.lir.inst.Trampoline
 import backend.lir.inst.TrapArith
 import backend.lir.inst.TrapId
 import backend.lir.inst.TrapOp
 import backend.lir.inst.Unary
 import backend.lir.inst.UnaryOp
 import backend.lir.inst.VReg
+import backend.lir.inst.Xgetbv
 import base.ctx.Ctx
 import base.id.Run
 import base.stop.Stop
@@ -265,6 +269,9 @@ pub const Builder = linear struct {
     pub fn block(self: &mut Builder) Stop!BlockId {
         add(self.ctx, BlockId, ?Run(InstId), &mut self.runs, None, "lir.Builder: too many blocks")
     }
+
+    /// True while a block is begun and not yet ended by a terminator.
+    pub fn is_open(self: &Builder) bool { self.open is Some(_) }
 
     /// Begins `block`: the instructions emitted from here on are its, up to its terminator.
     pub fn begin(self: &mut Builder, block: BlockId) Stop!void {
@@ -655,6 +662,26 @@ pub const Builder = linear struct {
         self.defined(dst, .StackCheck(StackCheck { dst, limit }))
     }
 
+    /// `trampoline @prepare, @start`: the whole body of a program's entry.
+    pub fn trampoline(self: &mut Builder, prepare: SymbolId, start: SymbolId) Stop!void {
+        self.emit(.Trampoline(Trampoline { prepare, start }))
+    }
+
+    /// `d0, d1, d2, d3 = cpuid leaf, subleaf`: eax, ebx, ecx and edx, of class `i32`.
+    pub fn cpuid(self: &mut Builder, leaf: VReg, subleaf: VReg) Stop![CPUID_WORDS]VReg {
+        var dst = [VReg.MIN] ** CPUID_WORDS
+        for k in 0..CPUID_WORDS { dst[k] = self.fresh(.I32)? }
+        self.emit(.Cpuid(Cpuid { dst, leaf, subleaf }))?
+        Ok(dst)
+    }
+
+    /// `d = xgetbv index`, of class `i64`.
+    pub fn xgetbv(self: &mut Builder, index: VReg) Stop!VReg {
+        let dst = self.fresh(.I64)?
+        self.emit(.Xgetbv(Xgetbv { dst, index }))?
+        Ok(dst)
+    }
+
     /// `pos at`.
     pub fn pos(self: &mut Builder, at: u32) Stop!void { self.emit(.Pos(at)) }
 
@@ -698,6 +725,9 @@ pub const Builder = linear struct {
             .CtxSwitch(i) => Ok(plain(.CtxSwitch, 0, i.from.raw(), i.to.raw(), 0)),
             .Param(i) => Ok(encode_param(i)),
             .StackCheck(i) => Ok(plain(.StackCheck, 0, i.dst.raw(), i.limit.raw(), 0)),
+            .Trampoline(i) => Ok(plain(.Trampoline, 0, i.prepare.raw(), i.start.raw(), 0)),
+            .Cpuid(i) => self.encode_cpuid(i),
+            .Xgetbv(i) => Ok(plain(.Xgetbv, 0, i.dst.raw(), i.index.raw(), 0)),
             .Pos(at) => Ok(plain(.Pos, 0, at, 0, 0)),
         }
     }
@@ -710,6 +740,12 @@ pub const Builder = linear struct {
     fn encode_carry(self: &mut Builder, i: Carry) Stop!Record {
         let extra = [i.b.raw(), i.carry_in.raw(), i.carry_out.raw()]
         self.record_extra(.Carry, 0, i.op as u8, i.dst.raw(), i.a.raw(), extra)
+    }
+
+    fn encode_cpuid(self: &mut Builder, i: Cpuid) Stop!Record {
+        let at = self.extra.len().truncate(u32)
+        for word in i.dst { self.extra.push(word.raw())? }
+        Ok(plain(.Cpuid, 0, i.leaf.raw(), i.subleaf.raw(), at))
     }
 
     fn encode_fma(self: &mut Builder, i: Fma) Stop!Record {
@@ -939,7 +975,7 @@ const INDEXED: Addr = Addr {
 
 // One instruction of every case, and of every way a case stores its operands.
 // fmt-allow: too-long-fn a table
-fn samples() [48]Inst {
+fn samples() [51]Inst {
     let slot1 = SlotId.try_from(1) ?? SlotId.MIN
     let call_info = CallInfo { conv: .Charmi, variadic: true, stack_bytes: 32 }
     [
@@ -1029,10 +1065,13 @@ fn samples() [48]Inst {
         .Call(Call { callee: .Indirect(v(7)), info: CallInfo.plain(.C), args: &[], results: &[] }),
         .CtxSwitch(CtxSwitch { from: v(7), to: v(8) }),
         .StackCheck(StackCheck { dst: v(25), limit: v(7) }),
+        .Cpuid(Cpuid { dst: [v(26), v(27), v(28), v(29)], leaf: v(4), subleaf: v(5) }),
+        .Xgetbv(Xgetbv { dst: v(26), index: v(4) }),
         .CmpBranch(CmpBranch { cond: .Ult, a: v(4), b: .Imm(10), then: b(1), otherwise: b(2) }),
         .Switch(Switch { value: v(4), default: b(3), targets: &SAMPLE_TARGETS }),
         .Ret(&SAMPLE_PARTS),
         .Trap(t(1)),
+        .Trampoline(Trampoline { prepare: y(0), start: y(0) }),
     ]
 }
 
@@ -1066,7 +1105,7 @@ fn misread(ctx: &Ctx, name: Sym) Stop!usize {
             at += 1
         }
     }
-    if at != insts.len + 1 or f.block_ids().len != 5 or f.out_bytes != 32 { wrong += 1 }
+    if at != insts.len + 1 or f.block_ids().len != 6 or f.out_bytes != 32 { wrong += 1 }
     Ok(wrong)
 }
 

@@ -2,7 +2,7 @@
 // calls and the fiber context switch on x86-64.
 //
 // Exports, each imported by name (`import backend.x86_64.lower_control.call`): `jump`,
-// `cmp_branch`, `switch_table`, `ret`, `trap`, `call`, `ctx_switch`.
+// `cmp_branch`, `switch_table`, `ret`, `trap`, `call`, `ctx_switch`, `trampoline`.
 //
 // A jump to the block laid out next is left out.  A `switch` checks its index against the table's
 // length, then jumps through a table of 32-bit distances placed right after the jump, each from
@@ -15,6 +15,13 @@
 // by loading its stack pointer, popping the same registers and returning to the address its own
 // switch pushed, or, when `to` is fresh, calls its `run(arg)` on its stack with a zero return
 // address and frame pointer.
+//
+// The entry trampoline is the whole function (no prologue: `backend.native.compile`).  The kernel
+// enters it with `rsp` at `argc` and, by the System V ABI, the finalizer for `atexit` in `rdx`
+// (0 on Linux).  It ends the frame-pointer chain, keeps both in callee-saved registers, which
+// `prepare` preserves, passes `rsp` as `prepare`'s argument, aligns the stack to 16 for the call,
+// then restores both and jumps to `_start`.  This is the shape of Zig's naked `_start`
+// (`std/start.zig`) and of glibc's `_start`, with a call in the middle.
 
 import backend.abi.parts.Part
 import backend.lir.inst.BlockId
@@ -23,6 +30,7 @@ import backend.lir.inst.CmpBranch
 import backend.lir.inst.PartReg
 import backend.lir.inst.Scale
 import backend.lir.inst.Switch
+import backend.lir.inst.Trampoline
 import backend.lir.inst.TrapId
 import backend.native.machine.Loc
 import backend.x86_64.encode.Inst
@@ -49,6 +57,13 @@ const CONTEXT_SP: i32 = 0
 const CONTEXT_FRESH: i32 = 8
 const CONTEXT_RUN: i32 = 16
 const CONTEXT_ARG: i32 = 24
+// Where the entry trampoline keeps the entry stack pointer and the finalizer across `prepare`.
+const ENTRY_SP_KEPT: Gpr = Gpr.R12
+const FINALIZER_KEPT: Gpr = Gpr.R13
+// The register in which the kernel passes the finalizer, by the System V ABI.
+const FINALIZER: Gpr = Gpr.Rdx
+// The alignment System V wants of the stack pointer at a call.
+const CALL_ALIGN: i64 = 16
 // What a context switch saves on the running stack, in the order it pushes them.
 const SWITCH_SAVED: [6]Gpr = [Gpr.Rbp, .Rbx, .R12, .R13, .R14, .R15]
 
@@ -203,4 +218,18 @@ fn start_fresh(out: &mut Out, to: Gpr) Stop!void {
     out.op2(.Xor, .B32, .Gpr(SysV.FRAME), .Gpr(SysV.FRAME))?
     out.op1(.Push, .B64, .Gpr(SysV.FRAME))?
     out.op1(.Jmp, .B64, .Gpr(SCRATCH))
+}
+
+/// `trampoline @prepare, @start`; see the module comment.
+pub fn trampoline(lx: &mut Lx, i: Trampoline) Stop!void {
+    var out = lx.out()
+    out.op2(.Xor, .B32, .Gpr(SysV.FRAME), .Gpr(SysV.FRAME))?
+    out.op2(.Mov, .B64, .Gpr(ENTRY_SP_KEPT), .Gpr(SysV.STACK))?
+    out.op2(.Mov, .B64, .Gpr(FINALIZER_KEPT), .Gpr(FINALIZER))?
+    out.op2(.Mov, .B64, .Gpr(SysV.INT_ARGS[0]), .Gpr(SysV.STACK))?
+    out.op2(.And, .B64, .Gpr(SysV.STACK), .Imm(-CALL_ALIGN))?
+    out.op1(.Call, .B64, .Symbol(i.prepare, 0))?
+    out.op2(.Mov, .B64, .Gpr(FINALIZER), .Gpr(FINALIZER_KEPT))?
+    out.op2(.Mov, .B64, .Gpr(SysV.STACK), .Gpr(ENTRY_SP_KEPT))?
+    out.op1(.Jmp, .B64, .Symbol(i.start, 0))
 }
