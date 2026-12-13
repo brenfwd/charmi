@@ -1,19 +1,24 @@
 // index.lookup: finding a module's file below the source roots, one directory listing at a time.
 //
 // Exports, each imported by name (`import index.lookup.Listings`): `RootSpec`, `root_specs`,
-// `Listings`, `ListingId`, `Found`, `charmi_name`, `join`.
+// `Listings`, `ListingId`, `Found`, `charmi_name`, `join`, `pieces`.
 //
 // The module graph asks the outside world one kind of question: the names in a directory
 // (`Loader.list`), each directory once per graph (`Listings` keeps the answers, and the input log
 // records them).  Whether `a/b.charmi` exists is the question whether `b.charmi` is in the
 // listing of `a`; reading the file is the driver's, once the graph has asked for it.  A directory
 // is a name without the `.charmi` suffix whose own listing succeeds.
+//
+// A listing is asked into the page allocator and copied at once: an allocator the graph holds,
+// handed to a `dyn Loader`, would count for the borrow checker as the graph lent to the loader.
 
 import base.stop.Stop
 import project.roots.RootKind
 import project.roots.SourceRoots
 import source.loader.Loader
+import source.loader.Names
 import std.hash.SipHash13
+import std.heap
 import std.mem
 import std.testing.expect
 
@@ -163,7 +168,7 @@ pub const Listings = linear struct {
         let names_start = self.names.len().truncate(u32)
         var listed = true
         var names_len: u32 = 0
-        match loader.list(self.alloc, dir) {
+        match loader.list(heap.page(), dir) {
             Ok(found) => {
                 defer found.deinit()
                 for i in 0..found.len() {
@@ -186,6 +191,35 @@ pub const Listings = linear struct {
         })?
         _ = self.by_hash.insert(hash, id.raw())?
         Ok(id)
+    }
+
+    /// True when a directory listed so far lists otherwise now: a name added or removed, or it
+    /// can be listed now and could not before, or the other way round.
+    pub fn changed(self: &Listings, loader: dyn &Loader) Stop!bool {
+        for i in 0..self.listings.len() {
+            let id = ListingId.try_from(i.truncate(u32)) ?? return Err(.Bug)
+            let now = match loader.list(heap.page(), self.dir(id)) {
+                Ok(found) => found,
+                Err(.OutOfMemory) => return Err(.OutOfMemory),
+                Err(_) => {
+                    if self.listed(id) { return Ok(true) }
+                    continue
+                },
+            }
+            let same = self.listed(id) and self.lists(id, &now)
+            now.deinit()
+            if not same { return Ok(true) }
+        }
+        Ok(false)
+    }
+
+    // True when listing `id` holds the names of `now`, in its order.
+    fn lists(self: &Listings, id: ListingId, now: &Names) bool {
+        if now.len() != self.count(id) as usize { return false }
+        for i in 0..now.len() {
+            if (now.get(i) ?? "") != self.name(id, i.truncate(u32)) { return false }
+        }
+        true
     }
 
     /// What `dir` holds under `name`: the module file, the directory, both or nothing.
@@ -237,6 +271,32 @@ pub fn join(out: &mut List(u8), dir: []u8, name: []u8) Stop!void {
     if dir.len > 0 and not mem.ends_with(dir, "/") { out.push(b'/')? }
     out.extend_from_slice(name)?
     Ok()
+}
+
+/// The pieces of `text` between the bytes `sep`, in order; the empty text gives none.
+pub fn pieces(text: []u8, sep: u8) Pieces { Pieces { rest: text, sep, done: text.len == 0 } }
+
+/// The iterator of `pieces`.
+pub const Pieces = struct {
+    rest: []u8,
+    sep: u8,
+    done: bool,
+
+    /// The next piece.
+    pub fn next(self: &mut Pieces) ?[]u8 {
+        if self.done { return None }
+        match mem.index_of(u8, self.rest, self.sep) {
+            Some(at) => {
+                let piece = self.rest.slice(0, at) ?? ""
+                self.rest = self.rest.slice(at + 1, self.rest.len) ?? ""
+                Some(piece)
+            },
+            None => {
+                self.done = true
+                Some(self.rest)
+            },
+        }
+    }
 }
 
 fn lower(byte: u8) u8 { if byte >= b'A' and byte <= b'Z' { byte + 32 } else { byte } }

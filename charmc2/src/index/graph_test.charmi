@@ -26,21 +26,23 @@ import diag.diagnostic.Diagnostic
 import diag.diagnostic.Pos
 import index.file.index_file
 import index.graph.ModuleGraph
-import index.graph.ModuleId
-import index.graph.PackageId
 import index.graph.PackageInput
-import index.graph.Target
 import index.lookup.RootSpec
+import index.resolved.ModuleId
+import index.resolved.PackageId
+import index.resolved.Target
 import project.roots.RootKind
 import source.anchor.Anchors
 import source.files.FileId
 import source.files.Files
 import source.loader.LoadError
 import source.loader.Loader
+import source.loader.Names
 import source.memloader.MemLoader
 import std.mem
 import std.str
 import std.sync.Atomic
+import std.sync.Mutex
 import std.testing
 import syntax.parser.parse
 import syntax.tree.Syntax
@@ -62,7 +64,6 @@ const Spec = linear struct {
     devs: List([]u8),
     entries: List((u32, []u8)),
     loads: List((u32, []u8)),
-    files: MemLoader,
 
     fn init(alloc: Allocator) Spec {
         Spec {
@@ -71,18 +72,16 @@ const Spec = linear struct {
             devs: List([]u8).init(alloc),
             entries: List((u32, []u8)).init(alloc),
             loads: List((u32, []u8)).init(alloc),
-            files: MemLoader.init(alloc),
         }
     }
 
     fn deinit(self: Spec) void {
-        let Spec { packages, roots, devs, entries, loads, files } = self
+        let Spec { packages, roots, devs, entries, loads } = self
         packages.deinit()
         roots.deinit()
         devs.deinit()
         entries.deinit()
         loads.deinit()
-        files.deinit()
     }
 
     // The package being described.
@@ -120,7 +119,8 @@ fn word_of(text: []u8) ([]u8, []u8) {
     }
 }
 
-fn read_spec(alloc: Allocator, text: []u8, spec: &mut Spec) Stop!void {
+// Reads a fixture: its packages into `spec`, its files into `files`.
+fn read_spec(alloc: Allocator, text: []u8, spec: &mut Spec, files: &mut MemLoader) Stop!void {
     var rest = text
     var file: ?[]u8 = None
     var body = List(u8).init(alloc)
@@ -131,7 +131,7 @@ fn read_spec(alloc: Allocator, text: []u8, spec: &mut Spec) Stop!void {
         let line = rest.slice(0, end) ?? ""
         rest = rest.slice(if end < rest.len { end + 1 } else { end }, rest.len) ?? ""
         if after(line, "file") is Some(path) {
-            if file is Some(previous) { spec.files.put(previous, body.as_slice())? }
+            if file is Some(previous) { files.put(previous, body.as_slice())? }
             file = Some(path)
             body.clear()
             continue
@@ -143,7 +143,7 @@ fn read_spec(alloc: Allocator, text: []u8, spec: &mut Spec) Stop!void {
         }
         read_line(line, spec)?
     }
-    if file is Some(last) { spec.files.put(last, body.as_slice())? }
+    if file is Some(last) { files.put(last, body.as_slice())? }
     Ok()
 }
 
@@ -180,29 +180,33 @@ fn read_line(line: []u8, spec: &mut Spec) Stop!void {
     Ok()
 }
 
-/// The rendering of the graph a fixture describes.
-pub fn render(alloc: Allocator, text: []u8) Stop!List(u8) {
-    // Declared before the files the graph reads (see `render_build`).
-    defer var messages = Scratch.init(alloc)?
-    defer var spec = Spec.init(alloc)
-    read_spec(alloc, text, &mut spec)?
-    var inputs = List(PackageInput).init(alloc)
-    defer inputs.deinit()
+// The packages of a fixture, borrowing it.
+fn inputs_of(spec: &Spec, out: &mut List(PackageInput)) Stop!void {
     for rows in spec.packages.as_slice() {
-        inputs.push(PackageInput {
+        out.push(PackageInput {
             name: rows.name,
             roots: spec.roots.as_slice().slice(rows.roots.0, rows.roots.1) ?? &[],
             note: rows.note,
             dev_dependencies: spec.devs.as_slice().slice(rows.devs.0, rows.devs.1) ?? &[],
         })?
     }
+    Ok()
+}
+
+/// The rendering of the graph a fixture describes.
+pub fn render(alloc: Allocator, text: []u8) Stop!List(u8) {
+    defer var spec = Spec.init(alloc)
+    defer var loader = MemLoader.init(alloc)
+    read_spec(alloc, text, &mut spec, &mut loader)?
+    var inputs = List(PackageInput).init(alloc)
+    defer inputs.deinit()
+    inputs_of(&spec, &mut inputs)?
     render_build(
         alloc,
-        messages.allocator(),
         inputs.as_slice(),
         spec.entries.as_slice(),
         spec.loads.as_slice(),
-        &spec.files,
+        &loader,
         true,
     )
 }
@@ -210,26 +214,34 @@ pub fn render(alloc: Allocator, text: []u8) Stop!List(u8) {
 /// Builds the graph of the packages `inputs` from the files `entries` and the modules `loads`
 /// (each with the index of its package), reading through `loader`, and renders it: each module
 /// in the graph's order (with what its imports name when `with_imports`), a blank line, then the
-/// diagnostics.  The graph builds its diagnostics in `messages`; since the graph calls `loader`
-/// through `dyn Loader`, the borrow checker counts what the graph holds as lent to the loader, so
-/// the memory behind `messages` is the caller's, declared before the loader.
+/// diagnostics.
 pub fn render_build(
     alloc: Allocator,
-    messages: Allocator,
     inputs: []PackageInput,
     entries: [](u32, []u8),
     loads: [](u32, []u8),
     loader: dyn &Loader,
     with_imports: bool,
 ) Stop!List(u8) {
+    defer var messages = Scratch.init(alloc)?
     defer var scratch = Scratch.init(alloc)?
     defer let symbols = Symbols.init()?
     defer let decls = Decls.init()?
     defer let cancelled = Atomic(bool).init(false)
     defer var files = Files.init(alloc, Anchors.init(alloc))
-    defer var graph = ModuleGraph.init(alloc, messages, &decls, &symbols, inputs)
-    var out = List(u8).init(alloc)
-    errdefer out.deinit()
+    defer var graph = ModuleGraph.init(alloc, messages.allocator(), &decls, &symbols, inputs)
+    add_starts(&mut graph, entries, loads, loader)?
+    load_waves(alloc, &scratch, &symbols, &cancelled, &mut graph, loader, &mut files)?
+    render_graph(alloc, &mut graph, &symbols, &files, with_imports)
+}
+
+// Adds the files `entries` and the modules `loads` (each with the index of its package).
+fn add_starts(
+    graph: &mut ModuleGraph,
+    entries: [](u32, []u8),
+    loads: [](u32, []u8),
+    loader: dyn &Loader,
+) Stop!void {
     for (pkg, path) in entries {
         let id = PackageId.try_from(pkg) ?? return Err(.Bug)
         if graph.add_file(id, path)? is None { return Err(.Bug) }
@@ -238,34 +250,78 @@ pub fn render_build(
         let id = PackageId.try_from(pkg) ?? return Err(.Bug)
         if graph.add_module(id, module, loader)? is None { return Err(.Bug) }
     }
+    Ok()
+}
+
+// Provides every wanted module, wave by wave, as a driver does.
+fn load_waves(
+    alloc: Allocator,
+    scratch: &Scratch,
+    symbols: &Symbols,
+    cancelled: &Atomic(bool),
+    graph: &mut ModuleGraph,
+    loader: dyn &Loader,
+    files: &mut Files,
+) Stop!void {
     var wave = List(ModuleId).init(alloc)
     defer wave.deinit()
     while graph.take_wanted(&mut wave)? > 0 {
         for id in wave.as_slice() {
-            let file = load(alloc, &mut graph, id, loader, &mut files)? ?? continue
-            let ctx = Ctx.init(&scratch, &symbols, &cancelled)
-            var parse_problems = Buf.for_file(scratch.allocator())
-            let parsed = parse(&ctx, alloc, &files, file, &mut parse_problems)
-            parse_problems.deinit()
-            _ = ctx.finish()
-            defer let tree = parsed?
-            let syn = Syntax.from(&tree, &files)
-            let index_ctx = Ctx.init(&scratch, &symbols, &cancelled)
-            var index_problems = Buf.for_file(scratch.allocator())
-            let indexed = index_file(&index_ctx, alloc, syn, &mut index_problems)
-            index_problems.deinit()
-            _ = index_ctx.finish()
-            defer let index = indexed?
-            graph.provide(id, file, &index, syn, loader)?
+            _ = feed(alloc, scratch, symbols, cancelled, graph, id, loader, files, false)?
         }
     }
+    Ok()
+}
+
+// Reads, parses and indexes the file of module `id` and gives it to the graph: to `update` when
+// `edited` (its result returned), else to `provide`.  False when the file cannot be read.
+fn feed(
+    alloc: Allocator,
+    scratch: &Scratch,
+    symbols: &Symbols,
+    cancelled: &Atomic(bool),
+    graph: &mut ModuleGraph,
+    id: ModuleId,
+    loader: dyn &Loader,
+    files: &mut Files,
+    edited: bool,
+) Stop!bool {
+    let file = load(alloc, graph, id, loader, files)? ?? return Ok(false)
+    let ctx = Ctx.init(scratch, symbols, cancelled)
+    var parse_problems = Buf.for_file(scratch.allocator())
+    let parsed = parse(&ctx, alloc, files, file, &mut parse_problems)
+    parse_problems.deinit()
+    _ = ctx.finish()
+    defer let tree = parsed?
+    let syn = Syntax.from(&tree, files)
+    let index_ctx = Ctx.init(scratch, symbols, cancelled)
+    var index_problems = Buf.for_file(scratch.allocator())
+    let indexed = index_file(&index_ctx, alloc, syn, &mut index_problems)
+    index_problems.deinit()
+    _ = index_ctx.finish()
+    defer let index = indexed?
+    if edited { return graph.update(id, file, &index, syn, loader) }
+    graph.provide(id, file, &index, syn, loader)?
+    Ok(true)
+}
+
+// Ends the graph and renders it as `render_build` describes.
+fn render_graph(
+    alloc: Allocator,
+    graph: &mut ModuleGraph,
+    symbols: &Symbols,
+    files: &Files,
+    with_imports: bool,
+) Stop!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
     var problems = Buf.for_file(alloc)
     let finished = graph.finish(&mut problems)
     var rendered: Stop!void = finished
-    if rendered is Ok(_) { rendered = dump_graph(alloc, &graph, &symbols, with_imports, &mut out) }
+    if rendered is Ok(_) { rendered = dump_graph(alloc, graph, symbols, with_imports, &mut out) }
     if rendered is Ok(_) { rendered = out.push(b'\n') }
     for d in problems.as_slice() {
-        if rendered is Ok(_) { rendered = render_problem(&files, &d, &mut out) }
+        if rendered is Ok(_) { rendered = render_problem(files, &d, &mut out) }
     }
     problems.deinit()
     rendered?
@@ -316,7 +372,7 @@ fn dump_graph(
             match module.state {
                 .Loaded => "\n",
                 .Unreadable => " unreadable\n",
-                .Wanted | .Loading => " not loaded\n",
+                .Wanted | .Loading | .Unreached => " not loaded\n",
             },
         )?
         if not with_imports { continue }
@@ -434,4 +490,239 @@ test "every graph fixture renders as its expectation" (env: &Env) {
         }
     }
     testing.expect_eq(0usize, failed)?
+}
+
+// What `ModuleGraph` did with an edit.
+const Seen = enum {
+    // `update` kept what the imports name and took the new positions and names.
+    Positions,
+    // `update` resolved the file's imports again.
+    Resolved,
+    // `relist` found a directory changed and built the graph again.
+    Relisted,
+}
+
+// One step of an edit sequence: a file's new bytes (`None`: the file is removed) and what the
+// graph is to do with it.
+const Edit = struct {
+    path: []u8,
+    bytes: ?[]u8,
+    expect: Seen,
+}
+
+// The files of an edit test: changed between the steps while the graph, which reads through
+// them, lives on (so through a shared reference).
+const EditedFiles = @satisfies(Loader) linear struct {
+    files: Mutex(MemLoader),
+
+    // The packages of the fixture `text` into `spec`, its files into the result.
+    fn from(alloc: Allocator, text: []u8, spec: &mut Spec) Stop!EditedFiles {
+        var files = MemLoader.init(alloc)
+        if read_spec(alloc, text, spec, &mut files) is Err(e) {
+            files.deinit()
+            return Err(e)
+        }
+        Ok(EditedFiles { files: Mutex(MemLoader).init(files) })
+    }
+
+    fn deinit(self: EditedFiles) void {
+        let EditedFiles { files } = self
+        files.into_inner().deinit()
+    }
+
+    // Sets the bytes of the file `path`, or removes it.
+    fn edit(self: &EditedFiles, path: []u8, bytes: ?[]u8) Stop!void {
+        defer var guard = self.files.lock()
+        match bytes {
+            Some(found) => guard.get_mut().put(path, found)?,
+            None => { _ = guard.get_mut().remove(path) },
+        }
+        Ok()
+    }
+
+    fn read(self: &EditedFiles, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
+        defer var guard = self.files.lock()
+        guard.get().read(alloc, path)
+    }
+
+    fn exists(self: &EditedFiles, @noescape path: []u8) bool {
+        defer var guard = self.files.lock()
+        guard.get().exists(path)
+    }
+
+    fn list(self: &EditedFiles, alloc: Allocator, @noescape dir: []u8) LoadError!Names {
+        defer var guard = self.files.lock()
+        guard.get().list(alloc, dir)
+    }
+
+    fn canonical(self: &EditedFiles, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
+        defer var guard = self.files.lock()
+        guard.get().canonical(alloc, path)
+    }
+}
+
+// The module whose file is `path`.
+fn module_at(alloc: Allocator, graph: &ModuleGraph, path: []u8) Stop!?ModuleId {
+    var order = List(ModuleId).init(alloc)
+    defer order.deinit()
+    graph.sorted(&mut order)?
+    for id in order.as_slice() {
+        if graph.file_path(id) == path { return Ok(Some(id)) }
+    }
+    Ok(None)
+}
+
+// Tells the graph about the edit of `path`, as a driver does: a changed listing first, else the
+// edited module's new file; then provides the modules wanted.
+fn apply(
+    alloc: Allocator,
+    scratch: &Scratch,
+    symbols: &Symbols,
+    cancelled: &Atomic(bool),
+    graph: &mut ModuleGraph,
+    path: []u8,
+    loader: dyn &Loader,
+    files: &mut Files,
+) Stop!Seen {
+    var seen = Seen.Relisted
+    if not graph.relist(loader)? {
+        let id = module_at(alloc, graph, path)? ?? return Err(.Bug)
+        let resolved = feed(alloc, scratch, symbols, cancelled, graph, id, loader, files, true)?
+        seen = if resolved { .Resolved } else { .Positions }
+    }
+    load_waves(alloc, scratch, symbols, cancelled, graph, loader, files)?
+    Ok(seen)
+}
+
+// Builds the graph of the fixture `text`, then makes `edits` to its files one by one, telling the
+// one graph about each; after each, its rendering must be that of a fresh build of the files as
+// they are, and the graph must have done what the edit expects.  The number of steps that failed
+// (each printed).
+fn edit_sequence(env: &Env, text: []u8, edits: []Edit) Stop!usize {
+    let alloc = env.allocator()
+    defer var messages = Scratch.init(alloc)?
+    defer var spec = Spec.init(alloc)
+    defer let loader = EditedFiles.from(alloc, text, &mut spec)?
+    var inputs = List(PackageInput).init(alloc)
+    defer inputs.deinit()
+    inputs_of(&spec, &mut inputs)?
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let decls = Decls.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    defer var graph = ModuleGraph.init(
+        alloc,
+        messages.allocator(),
+        &decls,
+        &symbols,
+        inputs.as_slice(),
+    )
+    add_starts(&mut graph, spec.entries.as_slice(), spec.loads.as_slice(), &loader)?
+    load_waves(alloc, &scratch, &symbols, &cancelled, &mut graph, &loader, &mut files)?
+    var failed: usize = 0
+    for (step, edit) in edits.enumerate() {
+        loader.edit(edit.path, edit.bytes)?
+        let seen = apply(
+            alloc,
+            &scratch,
+            &symbols,
+            &cancelled,
+            &mut graph,
+            edit.path,
+            &loader,
+            &mut files,
+        )?
+        let got = render_graph(alloc, &mut graph, &symbols, &files, true)?
+        defer got.deinit()
+        let want = render_build(
+            alloc,
+            inputs.as_slice(),
+            spec.entries.as_slice(),
+            spec.loads.as_slice(),
+            &loader,
+            true,
+        )?
+        defer want.deinit()
+        if got.as_slice() != want.as_slice() or seen != edit.expect {
+            failed += 1
+            env.eprintln(
+                "=== step {}\n{}=== fresh\n{}=== end",
+                step,
+                got.as_slice(),
+                want.as_slice(),
+            )
+        }
+    }
+    Ok(failed)
+}
+
+// A build whose files the edit test changes.
+const EDITED: []u8 =
+    \\package app
+    \\root own /p/src
+    \\root std /std std
+    \\entry /p/src/main.charmi
+    \\load std.meta
+    \\package std
+    \\root std /std std
+    \\file /p/src/main.charmi
+    \\import a
+    \\import b.Thing
+    \\import gone
+    \\fn main() {}
+    \\file /p/src/a.charmi
+    \\fn helper() {}
+    \\file /p/src/b.charmi
+    \\import missing
+    \\pub const Thing = 1
+    \\file /std/meta.charmi
+    \\
+
+test "a graph updated edit by edit is the graph built fresh" (env: &Env) {
+    let edits = [
+        // A line above every import: the positions of `main`'s diagnostics move.
+        Edit {
+            path: "/p/src/main.charmi",
+            bytes: Some("// moved\nimport a\nimport b.Thing\nimport gone\nfn main() {}\n"),
+            expect: .Positions,
+        },
+        // A declaration named like an import: N0203, though the imports are the same.
+        Edit {
+            path: "/p/src/main.charmi",
+            bytes: Some("import a\nimport b.Thing\nimport gone\nfn main() {}\nfn a() {}\n"),
+            expect: .Positions,
+        },
+        // A body edit above an import of `b`: its N0201 moves.
+        Edit {
+            path: "/p/src/b.charmi",
+            bytes: Some("// one\n// two\nimport missing\npub const Thing = 2\n"),
+            expect: .Positions,
+        },
+        // `b` is imported no more: it leaves the graph, and its N0201 with it.
+        Edit {
+            path: "/p/src/main.charmi",
+            bytes: Some("import a\nimport gone\nfn main() {}\n"),
+            expect: .Resolved,
+        },
+        // Imported again: read again.
+        Edit {
+            path: "/p/src/main.charmi",
+            bytes: Some("import a\nimport b.Thing\nimport gone\nfn main() {}\n"),
+            expect: .Resolved,
+        },
+        // A wrong `package` line is part of what the graph reads.
+        Edit {
+            path: "/p/src/a.charmi",
+            bytes: Some("package elsewhere\nfn helper() {}\n"),
+            expect: .Resolved,
+        },
+        // A file added where an import looked for it: the listing changed.
+        Edit { path: "/p/src/gone.charmi", bytes: Some("fn here() {}\n"), expect: .Relisted },
+        // A file removed.
+        Edit { path: "/p/src/a.charmi", bytes: None, expect: .Relisted },
+        // A file added that nothing imports changes the listing too.
+        Edit { path: "/p/src/extra.charmi", bytes: Some("\n"), expect: .Relisted },
+    ]
+    testing.expect_eq(0usize, edit_sequence(env, EDITED, &edits)?)?
 }

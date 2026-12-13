@@ -1,0 +1,178 @@
+// analysis.ranges.refine: what a condition that held adds to a fact.
+//
+// Exports, each imported by name (`import analysis.ranges.refine.edge`): `edge`, `compare`,
+// `negated`, `side_of`.
+//
+// On the edge of a `Branch` the condition's `bool` tells what held (5.2 "comparisons in
+// `if`/`while` conditions (narrowing in the taken branch)"): its remembered comparison, or, for a
+// constant, whether the edge is taken at all.  On the edge of a `SwitchInt` to an arm the value is
+// that arm's; on the default edge it is none of them.  A comparison of two terms adds their
+// difference; of a term and a constant, it narrows the term's interval; `!=` removes a value only
+// at an end of the interval (5.2 "a value is one interval, so `!=` narrows only at an end of
+// it").  A comparison that cannot hold makes the edge unreached (5.2 "code the analysis finds
+// unreachable carries no obligations").
+
+import analysis.ranges.fact.Fact
+import analysis.ranges.fact.Side
+import analysis.ranges.fact.Test
+import analysis.ranges.num.Interval
+import analysis.ranges.num.Num
+import analysis.ranges.terms.Terms
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+import cir.inst.BinaryOp
+import cir.inst.Operand
+import cir.inst.SwitchInt
+
+/// Refines `fact` as it flows from `from` to `to`.
+pub fn edge(
+    fact: &mut Fact,
+    terms: &Terms,
+    function: &Function,
+    from: BlockId,
+    to: BlockId,
+) Stop!void {
+    if not fact.reached { return Ok() }
+    match function.terminator(from) {
+        .Branch(v) => {
+            if v.on_true == v.on_false { return Ok() }
+            truth(fact, terms, &v.cond, to == v.on_true)
+        },
+        .SwitchInt(v) => switch(fact, terms, &v, to),
+        // The other terminators test nothing.
+        .Goto(_) | .SwitchCase(_) | .Return | .Unreachable => Ok(),
+    }
+}
+
+// On the edge to `to`: the value is the arm's, or none of the arms' on the default edge.
+fn switch(fact: &mut Fact, terms: &Terms, v: &SwitchInt, to: BlockId) Stop!void {
+    let value = side_of(terms, &v.value) ?? return Ok()
+    var hits: u32 = 0
+    var hit: ?Num = None
+    for arm in v.arms {
+        if arm.target != to { continue }
+        hits += 1
+        if terms.constant(arm.value) is .Int(n) { hit = Some(n) }
+    }
+    if v.default != to {
+        if hits == 1 and hit is Some(n) { compare(fact, terms, .Eq, value, .Value(n))? }
+        return Ok()
+    }
+    if hits != 0 { return Ok() }
+    for arm in v.arms {
+        if terms.constant(arm.value) is .Int(n) { compare(fact, terms, .Ne, value, .Value(n))? }
+    }
+    Ok()
+}
+
+// Adds what holds when `cond` is `value`.
+fn truth(fact: &mut Fact, terms: &Terms, cond: &Operand, value: bool) Stop!void {
+    match *cond {
+        .Const(v) => {
+            if terms.constant(v) is .Bool(known) and known != value { fact.contradict() }
+            Ok()
+        },
+        .Copy(place) | .Move(place) => {
+            let t = terms.exact(place) ?? return Ok()
+            let found = fact.cond(t) ?? return Ok()
+            apply(fact, terms, if value { found.on_true } else { found.on_false })
+        },
+    }
+}
+
+// Adds what `test` says held.
+fn apply(fact: &mut Fact, terms: &Terms, test: Test) Stop!void {
+    match test {
+        .Nothing => Ok(),
+        .Never => {
+            fact.contradict()
+            Ok()
+        },
+        .Cmp(op, lhs, rhs) => compare(fact, terms, op, lhs, rhs),
+    }
+}
+
+/// The side an operand is in a comparison: a constant, or an integer term.
+pub fn side_of(terms: &Terms, operand: &Operand) ?Side {
+    match *operand {
+        .Const(v) => if terms.constant(v) is .Int(n) { Some(Side.Value(n)) } else { None },
+        .Copy(place) | .Move(place) => {
+            let t = terms.exact(place) ?? return None
+            let kind = terms.kind(t)
+            if kind == .Int or kind == .Len { Some(Side.Term(t)) } else { None }
+        },
+    }
+}
+
+/// The comparison that holds when `op` does not.
+pub fn negated(op: BinaryOp) BinaryOp {
+    match op {
+        .Eq => .Ne,
+        .Ne => .Eq,
+        .Lt => .Ge,
+        .Le => .Gt,
+        .Gt => .Le,
+        .Ge => .Lt,
+        // Only comparisons are negated.
+        _ => op,
+    }
+}
+
+/// Adds that `lhs op rhs` held.
+pub fn compare(fact: &mut Fact, terms: &Terms, op: BinaryOp, lhs: Side, rhs: Side) Stop!void {
+    match op {
+        .Lt => less(fact, terms, lhs, rhs, Num.MINUS_ONE),
+        .Le => less(fact, terms, lhs, rhs, Num.ZERO),
+        .Gt => less(fact, terms, rhs, lhs, Num.MINUS_ONE),
+        .Ge => less(fact, terms, rhs, lhs, Num.ZERO),
+        .Eq => {
+            less(fact, terms, lhs, rhs, Num.ZERO)?
+            less(fact, terms, rhs, lhs, Num.ZERO)
+        },
+        .Ne => {
+            not_equal(fact, terms, lhs, rhs)?
+            not_equal(fact, terms, rhs, lhs)
+        },
+        // Only comparisons hold or fail.
+        _ => Ok(),
+    }
+}
+
+// `lhs - rhs <= c`.
+fn less(fact: &mut Fact, terms: &Terms, lhs: Side, rhs: Side, c: Num) Stop!void {
+    match (lhs, rhs) {
+        (.Term(x), .Term(y)) => fact.add_diff(terms, x, y, c),
+        (.Term(x), .Value(v)) => fact.narrow(terms, x, Interval.init(Num.NEG_INF, v.add(c))),
+        (.Value(v), .Term(y)) => fact.narrow(terms, y, Interval.init(v.sub(c), Num.POS_INF)),
+        (.Value(a), .Value(b)) => {
+            if not a.sub(b).le(c) { fact.contradict() }
+            Ok()
+        },
+    }
+}
+
+// `lhs != rhs`, where `rhs` has one value: removes it from an end of `lhs`'s interval.
+fn not_equal(fact: &mut Fact, terms: &Terms, lhs: Side, rhs: Side) Stop!void {
+    let value = match rhs {
+        .Value(v) => v,
+        .Term(y) => fact.interval(terms, y).value() ?? return Ok(),
+    }
+    match lhs {
+        .Term(x) => {
+            let ival = fact.interval(terms, x)
+            if ival.is_empty() { return Ok() }
+            if ival.lo.eq(value) {
+                return fact.narrow(terms, x, Interval.init(value.add(Num.ONE), Num.POS_INF))
+            }
+            if ival.hi.eq(value) {
+                return fact.narrow(terms, x, Interval.init(Num.NEG_INF, value.sub(Num.ONE)))
+            }
+            Ok()
+        },
+        .Value(v) => {
+            if v.eq(value) { fact.contradict() }
+            Ok()
+        },
+    }
+}

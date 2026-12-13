@@ -1,0 +1,178 @@
+// backend.x86_64.encode_test: every form of the table against LLVM's bytes.
+//
+// Exports nothing.  `fixtures/encode.tsv` holds instructions in the Intel syntax with the bytes
+// and the relocation LLVM's assembler gives them (`fixtures/encode.py` says how, and rewrites
+// them).  Its test blocks read each row with `backend.x86_64.asm`, encode it, and compare; and
+// check that the rows exercise every row of every operation's forms.
+
+import backend.x86_64.asm.parse
+import backend.x86_64.encode.Encoded
+import backend.x86_64.encode.Inst
+import backend.x86_64.encode.Patch
+import backend.x86_64.encode.encode
+import backend.x86_64.forms.OP_NAMES
+import backend.x86_64.forms.Op
+import std.bench
+import std.mem
+import std.str
+import std.testing
+import std.testing.expect
+import targets.features.Feature
+import targets.features.Features
+
+const TABLE: []u8 = @embed_file("fixtures/encode.tsv")
+// The symbols the table names, `SymbolId` 0 and 1.
+const SYMBOLS: [_][]u8 = ["foo", "bar"]
+const HEX: []u8 = "0123456789abcdef"
+
+// The features of the forms that need one.
+fn features() Features { Features.init(&[Feature.Bmi1, .Lzcnt, .Popcnt, .Fma]) }
+
+// The cells of the table's rows: instruction, bytes, relocation.
+fn rows() RowIter { RowIter { lines: str.split(TABLE, b'\n') } }
+
+const RowIter = struct {
+    lines: str.ByteSplit,
+
+    fn next(self: &mut RowIter) ?([]u8, []u8, []u8) {
+        while self.lines.next() is Some(line) {
+            if line.len == 0 or mem.starts_with(u8, line, "#") { continue }
+            var cells = str.split(line, b'\t')
+            let asm = cells.next() ?? ""
+            let bytes = cells.next() ?? ""
+            return Some((asm, bytes, cells.next() ?? ""))
+        }
+        None
+    }
+}
+
+// The bytes as the table writes them: hex pairs separated by spaces.
+fn write_bytes(code: &Encoded, out: &mut List(u8)) AllocError!void {
+    for (i, byte) in code.as_slice().enumerate() {
+        if i > 0 { out.push(b' ')? }
+        out.push(HEX[(byte >> 4) as usize])?
+        out.push(HEX[(byte & 0xf) as usize])?
+    }
+}
+
+// The relocation as the table writes it: `-`, or `KIND @AT SYMBOL+ADDEND`.
+fn write_reloc(code: &Encoded, out: &mut List(u8)) AllocError!void {
+    let Some(reloc) = code.reloc else { return out.push(b'-') }
+    out.extend_from_slice(reloc.kind.text())?
+    out.extend_from_slice(" @")?
+    write_decimal(reloc.at as u64, out)?
+    out.push(b' ')?
+    out.extend_from_slice(*(SYMBOLS.get(reloc.symbol.raw() as usize) ?? &"?"))?
+    out.push(if reloc.addend < 0 { b'-' } else { b'+' })?
+    write_decimal(if reloc.addend < 0 { (-reloc.addend) as u64 } else { reloc.addend as u64 }, out)
+}
+
+fn write_decimal(n: u64, out: &mut List(u8)) AllocError!void {
+    var digits = [0u8] ** 20
+    var count: usize = 0
+    var rest = n
+    while count < digits.len {
+        digits[count] = b'0' + (rest % 10).truncate(u8)
+        count += 1
+        rest /= 10
+        if rest == 0 { break }
+    }
+    while count > 0 {
+        count -= 1
+        out.push(digits[count])?
+    }
+    Ok()
+}
+
+// Appends to `wrong` what differs between the encoding of `asm` and the table's cells.
+fn check_row(
+    alloc: Allocator,
+    asm: []u8,
+    bytes: []u8,
+    reloc: []u8,
+    wrong: &mut List(u8),
+) AllocError!void {
+    let inst = parse(asm, &SYMBOLS) else { return out_line(wrong, asm, "does not read", "") }
+    let code = encode(&inst, features()) else { return out_line(wrong, asm, "does not encode", "") }
+    defer var cell = List(u8).init(alloc)
+    write_bytes(&code, &mut cell)?
+    if cell.as_slice() != bytes { out_line(wrong, asm, "bytes", cell.as_slice())? }
+    cell.clear()
+    write_reloc(&code, &mut cell)?
+    if cell.as_slice() != reloc { out_line(wrong, asm, "relocation", cell.as_slice())? }
+    Ok()
+}
+
+fn out_line(wrong: &mut List(u8), asm: []u8, what: []u8, detail: []u8) AllocError!void {
+    wrong.push(b'\n')?
+    wrong.extend_from_slice(asm)?
+    wrong.extend_from_slice(": ")?
+    wrong.extend_from_slice(what)?
+    wrong.push(b' ')?
+    wrong.extend_from_slice(detail)
+}
+
+test "every instruction of the table encodes to LLVM's bytes and relocation" (alloc: Allocator) {
+    defer var wrong = List(u8).init(alloc)
+    var count: usize = 0
+    for (asm, bytes, reloc) in rows() {
+        check_row(alloc, asm, bytes, reloc, &mut wrong)?
+        count += 1
+    }
+    testing.expect_eq([]u8, "", wrong.as_slice())?
+    expect count > 600
+}
+
+test "the table exercises every row of every operation" (alloc: Allocator) {
+    defer var used = List((Op, u8)).init(alloc)
+    for (asm, _, _) in rows() {
+        let inst = parse(asm, &SYMBOLS) else { continue }
+        let code = encode(&inst, features()) else { continue }
+        used.push((inst.op, code.row))?
+    }
+    defer var missing = List(u8).init(alloc)
+    for (name, op) in OP_NAMES {
+        for row in 0..op.rows().len {
+            if not was_used(used.as_slice(), &op, row) {
+                missing.extend_from_slice(" ")?
+                missing.extend_from_slice(name)?
+                missing.push(b'#')?
+                missing.push(b'0' + row.truncate(u8))?
+            }
+        }
+    }
+    testing.expect_eq([]u8, "", missing.as_slice())?
+}
+
+test "a distance field is reported for the caller to fill" {
+    let near = encode(&parse("jne near 0x100", &SYMBOLS)?, features())?
+    expect near.patch == Some(Patch { at: 2, width: 4 })
+    let short = encode(&parse("jmp short -2", &SYMBOLS)?, features())?
+    expect short.patch == Some(Patch { at: 1, width: 1 })
+    let rip = encode(&parse("lea rax, [rip + 0x10]", &SYMBOLS)?, features())?
+    expect rip.patch == Some(Patch { at: 3, width: 4 }) and rip.reloc is None
+    let symbol = encode(&parse("lea rax, [rip + foo]", &SYMBOLS)?, features())?
+    expect symbol.patch is None and symbol.reloc is Some(_)
+}
+
+// True when `used` has the row `row` of `op`.
+fn was_used(used: [](Op, u8), op: &Op, row: usize) bool {
+    for entry in used { if entry.0.same_form(op) and entry.1 as usize == row { return true } }
+    false
+}
+
+// The table's instructions, read once.
+fn table_insts(alloc: Allocator) !List(Inst) {
+    var insts = List(Inst).init(alloc)
+    errdefer insts.deinit()
+    for (asm, _, _) in rows() { insts.push(parse(asm, &SYMBOLS)?)? }
+    Ok(insts)
+}
+
+bench "encode the table's instructions" (alloc: Allocator) {
+    defer let insts = table_insts(alloc)?
+    let enabled = features()
+    measure {
+        for inst in &insts { _ = bench.keep(encode(&inst, enabled).is_ok()) }
+    }
+}

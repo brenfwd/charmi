@@ -2,13 +2,17 @@
 // what they borrow, broken promises, and the function's own summary.
 //
 // Exports, each imported by name (`import analysis.borrow.check.Scope`): `Scope`, `Found`,
-// `check_inst`, `check_return`.
+// `check_before`, `check_after`, `check_changes`, `check_term`, `check_return`.
 //
 // The rules and their codes are the tables "Conflicts" and "Calls and summaries" of the module
 // doc comment of `analysis.borrow.borrow`.  Each instruction's operands are checked against the
 // loans in use before it; its destination, and the end of a local's storage, against those in use
 // after it.  A conflict is reported once per loan (the first access that meets it), so one borrow
 // kept too long gives one error.
+//
+// An access can conflict only with a loan of a place of the same local, so the loans in use are
+// worked out only at a point where some pair of the fact holds such a loan, or where a call
+// activates a two-phase borrow; elsewhere the check costs one look at the accessed locals.
 
 import analysis.borrow.alive.Alive
 import analysis.borrow.alive.Reservations
@@ -16,6 +20,7 @@ import analysis.borrow.alive.State
 import analysis.borrow.env.Promise
 import analysis.borrow.fact.Fact
 import analysis.borrow.fact.Holders
+import analysis.borrow.fact.loan_of
 import analysis.borrow.holds.Setup
 import analysis.borrow.loans.Loan
 import analysis.borrow.loans.LoanId
@@ -80,6 +85,33 @@ pub const Scope = struct {
         )
     }
 
+    /// True when some holder of `fact` holds a borrow of a place of `local`: only then can an
+    /// access of `local` meet a loan in use.
+    pub fn holds_loan_of(self: &Scope, fact: &Fact, local: LocalId) bool {
+        let loans = &self.setup.loans
+        if loans.of_local(local).len == 0 { return false }
+        for pair in fact.as_slice() {
+            if loans.local_of(loan_of(pair)) == Some(local) { return true }
+        }
+        false
+    }
+
+    /// True when some place of `places` is of a local `holds_loan_of` names.
+    fn meets_loans(self: &Scope, fact: &Fact, places: []PlaceId) bool {
+        for place in places {
+            if self.holds_loan_of(fact, self.function.place(place).local) { return true }
+        }
+        false
+    }
+
+    /// True when `check_changes` can report anything in this function: it has a counted
+    /// handle's cell, or a parameter promised not to escape.
+    pub fn watches_changes(self: &Scope, promises: []Promise) bool {
+        if not self.setup.cells.is_empty() { return true }
+        for promise in promises { if not promise.escapes { return true } }
+        false
+    }
+
     /// Who holds `loan` for a message.
     pub fn holding(self: &Scope, alive: &Alive, loan: LoanId) Holding {
         var holder: ?(LocalId, u32) = None
@@ -131,39 +163,70 @@ pub const Found = linear struct {
     }
 }
 
-/// The facts at one instruction.
-pub const Point = struct {
-    pub before: &Fact,
-    pub after: &Fact,
-    pub live_before: &BitSet,
-    pub live_after: &BitSet,
+/// Checks instruction `id`, which is `inst`, before it runs: its reads, moves and borrows
+/// against the loans in use given `fact` and the live locals `live`, the two-phase borrows a call
+/// activates, and a store of a borrow into the value it borrows from.
+pub fn check_before(
+    scope: &Scope,
+    reporter: &mut Reporter,
+    found: &mut Found,
+    id: InstId,
+    inst: &Inst,
+    fact: &Fact,
+    live: &BitSet,
+) Stop!void {
+    let activates = inst is .Call(_) and scope.reservations.activates(id)
+    defer var places = List(PlaceId).init(scope.ctx.alloc())
+    inst.places(&mut places)?
+    if activates or scope.meets_loans(fact, places.as_slice()) {
+        defer var alive = scope.alive(fact, live)?
+        check_operands(scope, reporter, found, id, inst, &alive)?
+        if activates { activate(scope, reporter, found, id, &alive)? }
+    }
+    if inst.dst() is Some(dst) { self_reference(scope, reporter, id, inst, dst, fact)? }
+    Ok()
 }
 
-/// Checks instruction `id`.
-pub fn check_inst(
+/// Checks instruction `id`, which is `inst`, after it ran, given `fact` and the live locals
+/// `live` there: its destination is written, and a `StorageDead` ends a local.
+pub fn check_after(
+    scope: &Scope,
+    reporter: &mut Reporter,
+    found: &mut Found,
+    id: InstId,
+    inst: &Inst,
+    fact: &Fact,
+    live: &BitSet,
+) Stop!void {
+    let dst = inst.dst()
+    let dead = if *inst is .StorageDead(local) { Some(local) } else { None }
+    var touched = false
+    if dst is Some(place) and scope.holds_loan_of(fact, scope.function.place(place).local) {
+        touched = true
+    }
+    if dead is Some(local) and scope.holds_loan_of(fact, local) { touched = true }
+    if not touched { return Ok() }
+    defer var alive = scope.alive(fact, live)?
+    if dst is Some(place) { access(scope, reporter, found, id, None, place, .Assign, &alive)? }
+    if dead is Some(local) { ended(scope, reporter, found, local, reporter.inst_pos(id), &alive) }
+    Ok()
+}
+
+/// Checks what instruction `id`, which is `inst`, changed from `before` to `after`: a promised
+/// parameter's loans reaching a holder that outlives the call, a borrow of the frame stored into
+/// a counted handle's cell.  Needed only where `Scope.watches_changes`.
+pub fn check_changes(
     scope: &Scope,
     reporter: &mut Reporter,
     found: &mut Found,
     promises: []Promise,
     id: InstId,
-    at: &Point,
+    inst: &Inst,
+    before: &Fact,
+    after: &Fact,
 ) Stop!void {
-    let inst = scope.function.inst(id)
-    {
-        defer var alive = scope.alive(at.before, at.live_before)?
-        check_operands(scope, reporter, found, id, &inst, &alive)?
-        if inst is .Call(_) { activate(scope, reporter, found, id, &alive)? }
-        if inst.dst() is Some(dst) { self_reference(scope, reporter, id, &inst, dst, at.before)? }
-    }
-    defer var after = scope.alive(at.after, at.live_after)?
-    if inst.dst() is Some(dst) {
-        access(scope, reporter, found, id, None, dst, .Assign, &after)?
-    }
-    if inst is .StorageDead(local) {
-        ended(scope, reporter, found, local, reporter.inst_pos(id), &after)
-    }
-    kept_promises(scope, reporter, found, promises, at, reporter.inst_pos(id))?
-    cell_stores(scope, reporter, id, &inst, at)
+    kept_promises(scope, reporter, found, promises, before, after, reporter.inst_pos(id))?
+    cell_stores(scope, reporter, id, inst, before, after)
 }
 
 // `B0101` where a store puts a borrow of the frame into a counted handle's cell that the handle
@@ -174,7 +237,8 @@ fn cell_stores(
     reporter: &mut Reporter,
     id: InstId,
     inst: &Inst,
-    at: &Point,
+    before: &Fact,
+    after: &Fact,
 ) Stop!void {
     let holders = Holders.from(scope.function)
     for raw in scope.setup.cells.iter() {
@@ -184,9 +248,9 @@ fn cell_stores(
             if view.local == local and view.path.len == 0 { continue }
         }
         defer var held = Loanset.init(scope.ctx.alloc())
-        at.after.held(holders.local(local), &mut held)?
+        after.held(holders.local(local), &mut held)?
         for loan in held.as_slice() {
-            if at.before.holds(holders.local(local), loan) { continue }
+            if before.holds(holders.local(local), loan) { continue }
             if not scope.setup.loans.is_frame(&scope.setup.places, loan) { continue }
             let found = scope.setup.loans.get(loan)
             let place = found.place ?? continue
@@ -254,7 +318,9 @@ pub fn check_term(
 ) Stop!void {
     let term = scope.function.terminator(block)
     let pos = reporter.pos(scope.function.term_span(block))
-    {
+    defer var places = List(PlaceId).init(scope.ctx.alloc())
+    term.places(&mut places)?
+    if scope.meets_loans(fact, places.as_slice()) {
         defer var alive = scope.alive(fact, live)?
         if term.operand() is Some(operand) {
             if operand.place() is Some(place) {
@@ -293,8 +359,8 @@ fn access_at(
     alive: &Alive,
 ) Stop!void {
     let loans = &scope.setup.loans
-    for index in 0..alive.len() {
-        let id = LoanId.try_from(index.truncate(u32)) ?? continue
+    for id in loans.of_local(scope.function.place(place).local) {
+        let index = id.raw() as usize
         let state = alive.state(id)
         if state == .Free or found.conflicted.contains(index) { continue }
         let loan = loans.get(id)
@@ -446,12 +512,9 @@ fn ended(
 ) void {
     if found.outlived.contains(local.raw() as usize) { return }
     let loans = &scope.setup.loans
-    for index in 0..alive.len() {
-        let id = LoanId.try_from(index.truncate(u32)) ?? continue
+    for id in loans.of_local(local) {
         if not alive.in_use(id) or not loans.is_frame(&scope.setup.places, id) { continue }
         let loan = loans.get(id)
-        let place = loan.place ?? continue
-        if scope.function.place(place).local != local { continue }
         if not alive.held_outside(id) and not alive.held_inside(id) { continue }
         let made = loan_inst(&loan) ?? continue
         _ = found.outlived.insert(local.raw() as usize)
@@ -513,7 +576,8 @@ fn kept_promises(
     reporter: &mut Reporter,
     found: &mut Found,
     promises: []Promise,
-    at: &Point,
+    before: &Fact,
+    after: &Fact,
     pos: Pos,
 ) Stop!void {
     let holders = Holders.from(scope.function)
@@ -525,7 +589,7 @@ fn kept_promises(
         for holder in holders.locals..holders.kept() + 1 {
             if holders.as_behind(holder) == Some(promise.param) { continue }
             for loan in [own, deep] {
-                if at.after.holds(holder, loan) and not at.before.holds(holder, loan) {
+                if after.holds(holder, loan) and not before.holds(holder, loan) {
                     keeps = true
                 }
             }
