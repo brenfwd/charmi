@@ -1,0 +1,208 @@
+// sema.tt.tree: the typed tree of one body job.
+//
+// Exports, each imported by name (`import sema.tt.tree.Tree`): `Tree`, `Record`, `Local`,
+// `LocalKind`, `Body`, `Source`, `Ref`, `Target`.
+//
+// WHAT IT IS
+// ----------
+//
+// The checked form of the code of one declaration: a function, an instance, a constant's
+// initializer or a test block, together with the closures written inside it.  `body/` and its
+// siblings make it through `sema.tt.build.Builder`; `lower/` walks it once and writes CIR;
+// `sema.tt.facts` reads it when the session records facts for tools; then it goes with the job's
+// arena.  Every decision of the language is in it: lowering reads the tree, the intern pool and
+// the static tables of `sema/builtin`, and asks no query.  There is one tree shape for run-time
+// code, compile-time code, a template checked against its bounds and an instance.
+//
+// ARRAYS (all in the job's arena)
+// -------------------------------
+//
+//   nodes      one `Record` per place, value and statement                          `NodeId`
+//   pats       one `Record` per checked pattern                                     `PatId`
+//   decisions  one `Record` per step of a compiled pattern match                    `DecId`
+//   extra      `u32` words: the runs and the wide payloads of the three above
+//   locals     `Local`, 16 bytes: name, type, kind, mutability, binding site        `LocalId`
+//   bodies     `Body`: the declaration's own code (`BodyId` 0) and one per closure literal: its
+//              parameters (a run of locals), result type, root node and closure type
+//   sources    `Source`: where syntax comes from.  Source 0 is the declaration's item; every
+//              other is one macro expansion: its call site (a source and a node), the macro's
+//              declaration, and the number the checker knows the expansion's tree by
+//   refs       `Ref`, only when facts are recorded: what a piece of syntax that has no node of
+//              its own refers to (a name in a type expression, a field name in a literal, a
+//              segment of a path)
+//
+// THE RECORD: 20 bytes, alignment 4
+// ---------------------------------
+//
+//   kind    u8        `Kind`, `PatKind` or `DecKind`, by the array
+//   aux     u8        the kind's small field: an operator, a mode, a conversion, flag bits
+//   source  u16       the `SourceId` that `syntax` counts in
+//   ty      TypeId    of a place or value: its type; of a statement: `void`; of a pattern: the
+//                     type it matches; of a decision: unused
+//   syntax  ?Syn      the syntax node it came from, as the node's offset in its item (or in its
+//                     expansion); `None` for a node the checker made without syntax
+//   a, b    u32       an id, a number, or an index into `extra`, by the kind
+//
+// A record never changes once made.  A node's children exist before it, so a tree is built bottom
+// up and a `NodeId` is never forward; what a node must name before it exists (the loop a `break`
+// leaves) is a `LabelId` or a `LocalId`, issued by the builder first.  ORDER OF EVALUATION is the
+// order in which a kind lists its children below, left to right; lowering never reorders.
+//
+// PLACES, VALUES, STATEMENTS
+// --------------------------
+//
+// The category is part of the kind.  A place names storage and reads nothing; a value is computed
+// once; a statement is a `void` node that stands only in a `Block`'s list.  A place becomes a
+// value only through `Load`, `Borrow`, `RawAddr`, `SliceOf` or `Len`, and a value becomes a place
+// only through `Temp`: so every copy, move, borrow and temporary of the program is one node.
+// `→[..]` is a run in `extra`; `?` an optional word; `n,` a count before a list.
+//
+// Places
+//   Local      a=LocalId                    a parameter, variable, pattern binding or hidden local
+//   Capture    a=index                      the running closure's own field for its N-th capture:
+//                                           what it stores (`T`, or `&T` / `&mut T`, read through
+//                                           `Deref`)
+//   Static     a=ValueId  b=?DeclId         a frozen object used as storage: a constant aggregate,
+//                                           a string, `&literal` (4.4, constant borrows); `b` the
+//                                           constant named, for tools
+//   Field      a=base  b=index              a field of a struct, union or tuple, by declaration index
+//   Payload    a=base  b→[variant, index]   payload value N of variant V of an enum, `?T`, `E!T`
+//                                           or error set; made only where V was tested
+//   Index      a=base  b=index value        an element of an array or slice
+//   Deref      a=base                       what the reference or raw pointer held in `base` points to
+//   Temp       a=value                      a value given storage until the end of the enclosing
+//                                           statement: a receiver, `&f()`, an indexed call result
+//
+// Values
+//   Const      a=ValueId  b=?DeclId         a literal, a folded compile-time value, a constant, a
+//                                           function reference, a type, `{}`; `b` the declaration
+//                                           named, for tools
+//   Load       a=place  aux=Use             reads the place: `Copy` (copyable type) or `Move`
+//   Borrow     a=place  aux=BorrowKind      `&p`, `&mut p`, or a two-phase argument borrow
+//                       | IMPLICIT          (`Reserved`, 4.4); IMPLICIT: an auto-borrowed receiver
+//                                           or a reborrow the program did not write
+//   RawAddr    a=place  aux=mutable         the address as `*T` / `*mut T`; no loan
+//   SliceOf    a=place  b→[lo?, hi?]        `p[lo..hi]`: a borrow of the elements;
+//                       aux=BorrowKind | INCLUSIVE
+//   Len        a=place                      the element count of an array or slice
+//   Unary      a=operand  aux=UnOp          `Neg`, `Not`, `BitNot`
+//   Binary     a=lhs  b=rhs  aux=BinOp      one primitive operation (the operators of CIR, the
+//                                           wrapping and masking forms included); equality and
+//                                           ordering of aggregates are calls, never one node
+//   And, Or    a=lhs  b=rhs                 short-circuit; under an `If` condition an operand of
+//                                           `And` may be a `Test` that binds
+//   Convert    a=operand  aux=Conv          a coercion or cast, written or IMPLICIT: the cast
+//                       | IMPLICIT          kinds of CIR and `ToOption`, `ErrLift`, `MakeView`,
+//              b→ the kind's data           `ViewUpcast`, `Never`, `DropPromise`
+//   Call       aux=CalleeKind  a=callee     `Fn`: a function reference (`ValueId`: a declaration,
+//              b→[n, args..]                an instance, an `extern` function, a closure's function);
+//                                           `Value`: a node, evaluated first; `View`: →[slot, sig],
+//                                           the view is the first argument; `Builtin`: a row of
+//                                           `sema/builtin`.  The receiver is the first argument
+//   ViewConst  a=view place  b=slot         an associated constant read through a view
+//   Aggregate  aux=AggKind  b→[n, parts..]  `Struct` (parts are (field, node) pairs in the order
+//              a=variant | field | BodyId   written; a default is a part), `Tuple`, `Array`,
+//                                           `Case` (a variant, `Some`, `Ok`, `Err`), `Union`,
+//                                           `Closure` (one part per capture; `a` its body)
+//   Repeat     a=element                    `[x] ** N`; N is in the type
+//   Block      a→[n, stmts..]  b=?tail      a scope; aux UNSAFE for an `unsafe` region
+//   If         a=cond  b→[then, else?]
+//   Test       a→[scrutinee, subject, pat, decision]
+//                                           `e is P`: `bool`.  As a condition its bindings are in
+//                                           scope in the later conjuncts and the `then` branch
+//   Match      a→[scrutinee, subject, decision, n, (pat, body)..]
+//   Loop       a=LabelId  b=body            `loop`; `while` is `Loop` of `If .. else Break` (2)
+//   ForRange   a→[label, counter, lo, hi, body]  aux=INCLUSIVE
+//                                           the counted loop; the counter's type carries its bounds
+//   Break      a=LabelId  b=?value
+//   Continue   a=LabelId
+//   Return     a=?value
+//   Try        a=operand  b→[failure?, exit]
+//                                           `e?`, `try e`: the success payload is the value; else
+//                                           the failure payload is bound to the local `failure`
+//                                           (absent for `None`) and `exit` runs: a `Return` whose
+//                                           value holds the conversion applied, as ordinary nodes
+//   OrElse     a=operand  b=alt             `opt ?? alt`: `alt` only on `None`; `alt` is a `T`, a
+//                                           `?T` (the type says which) or diverges
+//   Error                                   what a failed check leaves; has the error type
+//
+// Statements
+//   Let        a=LocalId  b=init            binds one local; also every hidden local (a pipeline's
+//                                           topic, an operand kept for release)
+//   LetPat     a→[scrutinee, subject, pat, decision, else?, other?]
+//                                           a destructuring `let`, and `let .. else`: `else`
+//                                           diverges; `other` is the local of `else |other|`
+//   Assign     a=place  b=value
+//   AssignOp   a=place  b=value  aux=BinOp  `p op= v`: the place is evaluated once
+//   Defer      a=body  aux=ON_ERROR         `defer` / `errdefer`: `body` is the resolved call, or a
+//                                           block; it runs at the exits of the enclosing `Block`
+//
+// What has no kind, because the checker writes it with the nodes above: `while`; `for` over
+// arrays, slices and iterators (a `ForRange` or a `Loop` over the protocol's calls); `for try`;
+// pipelines (a `Let` of the topic and the right-hand side); compound `defer let`; `@call`;
+// `select`, `expect`, `measure`, `quote` (calls of the library items they stand for); the
+// release of operands when a later operand leaves early (4.6: hidden `Let`s and `Defer`s in a
+// `Block`); method calls (a `Call` with its receiver borrowed or moved); compile-time `if`, `for`
+// and `match` (only what was taken or unrolled is in the tree); a macro call (the checked
+// expansion stands in its place, its nodes naming the expansion's source).
+//
+// PATTERNS AND DECISIONS
+// ----------------------
+//
+// Every pattern site (`Match`, `Test`, `LetPat`) keeps both the patterns as written and the
+// decision `pattern/` compiled from them.  The site's SUBJECT is a local of kind `Subject` that
+// stands for the scrutinee, evaluated once: lowering makes it an alias of the scrutinee when
+// that is a place (nothing is read: an `is` test only borrows) and a temporary when it is a
+// value.  Every place a decision tests or binds is an ordinary place node rooted at
+// `Local(subject)`.
+//
+// Patterns (`PatKind`; `ty` is the type matched)
+//   Wild                                    `_`
+//   Bind       a=LocalId  aux=BindMode      a name: `Move`, `Copy`, `Ref` or `RefMut`
+//   Value      a=ValueId  b=?DeclId         equal to a frozen value: a literal, a constant
+//   Bytes      a=ValueId                    a string literal against bytes, `Str` or `String`
+//   Range      a=lo  b=hi                   both `ValueId`s, both inclusive
+//   Case       a=variant  b→[n, pats..]     a variant, `Some`, `None`, `Ok`, `Err`, an error name
+//   Tuple      a→[n, pats..]
+//   Struct     a→[n, (field, pat)..]  aux=HAS_REST
+//   Or         a→[n, alts..]
+//   Deref      a=pat                        the scrutinee is a reference: `pat` matches what it
+//                                           points to, and names below bind references
+//   Error
+//
+// Decisions (`DecKind`; a decision may be shared by several parents)
+//   Switch     a=place  b→[n, (variant, DecId).., default?]      on the variant the place holds
+//   SwitchInt  a=place  b→[n, (lo, hi, DecId).., default]        disjoint ascending integer ranges
+//   Guard      a=condition  b→[yes, no]     any other test, as a `bool` node (bytes, floats)
+//   Leaf       a=arm  b→[n, lets..]         arm number `arm` is taken; `lets` are `Let` nodes that
+//                                           bind its names from places (`Load` or `Borrow`)
+//   Fail                                    nothing matched: the `else` of a `Test` or `LetPat`
+//
+// WHAT LOWERING READS
+// -------------------
+//
+// Per body: the parameters, the result type, the root.  Per node: its type (the destination's),
+// the operand tag (`Load.aux`), the borrow kind, field, variant and slot numbers, the resolved
+// callee, the conversion; scopes (`Block`, an arm, a loop body) for `StorageDead` and for the
+// `Defer`s that run at each exit; labels for `break` and `continue`; locals with their names and
+// mutability for debuggers; `(source, syntax)` for positions and macro origins.  Obligations are
+// derived by CIR's builder from the operator and the types.  An inferred error set's members are
+// given to lowering with the tree (an `ErrLift` into the body's own set names the source enum and
+// variant, not a member number).
+//
+// WHAT TOOLS READ
+// ---------------
+//
+// Nothing outside `sema/` sees the tree.  `sema.tt.facts.collect` turns a finished tree into
+// `Facts`, flat rows sorted by (source, syntax): the type of every expression and binding (hover,
+// inlay hints of `let` and closure parameters); what each name, field, variant, callee and path
+// segment refers to: a declaration, a local's binding site, a field or variant of a type, a
+// built-in (definition, references, rename); the implicit steps (auto-borrow, dereference,
+// coercion kind) and the instance a call made (inlay hints, instances); and each expansion's
+// call site.
+//
+// INVARIANTS
+// ----------
+//
+// A finished tree has no unresolved name and no inference variable; `Tree.lowerable()` is false
+// when any `Error` node or pattern was made, and such a tree is not lowered.  `Record.size == 20`.
