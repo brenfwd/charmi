@@ -1,7 +1,7 @@
 # sema/macro/: macros
 
 Layer 5.  Depends on: layers 0-4, `syntax` (the parser, re-entered on expansions), `interp`, `sema/query`,
-`sema/comptime`, `sema/resolve`.  Milestone 3.  Specification: section 6.4; inventory sections 1.10 and 9.5.
+`sema/consteval`, `sema/resolve`.  Milestone 3.  Specification: section 6.4; inventory sections 1.10 and 9.5.
 
 A macro is a compile-time function that takes or returns code.  Expansion is: check and lower the macro like
 any function, run it in the interpreter with the call's arguments as code values, parse what it returns, and

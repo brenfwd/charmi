@@ -168,8 +168,8 @@ A directory may import from directories in lower layers and from `std`.  `M` is 
 `sema/` subdirectories: `query/` (the engine), `decl/` (items, visibility, attributes), `resolve/` (module-level and
 member lookup), `tyexpr/` (type expressions), `body/` (expressions, statements, calls, methods, operators,
 coercions), `pattern/` (patterns and exhaustiveness), `errset/` (error sets, `?`, `??`, `defer`), `closure/`,
-`generic/` (instances, constraints), `iface/` (interfaces, `dyn`), `comptime/` (compile-time regions, reflection,
-type functions), `macro/` (expansion, hygiene, quoting), `builtin/` (built-in methods and intrinsics as tables),
+`generic/` (instances, constraints), `iface/` (interfaces, `dyn`), `consteval/` (compile-time regions, reflection,
+type functions; not `comptime`, a keyword), `wire/` (the queries that need the checker and lowering together), `macro/` (expansion, hygiene, quoting), `builtin/` (built-in methods and intrinsics as tables),
 `tt/` (the typed tree), `lower/` (typed tree to CIR), `entry/` (program roots: `main`, tests, benches, exports).
 
 `backend/` subdirectories: `abi/` (calling conventions and aggregate passing per target), `lir/` (the low-level IR,

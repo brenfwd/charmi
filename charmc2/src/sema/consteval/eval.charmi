@@ -1,0 +1,105 @@
+// sema.consteval.eval: one compile-time evaluation, from its roots to a frozen value or a diagnostic.
+//
+// Exports, each imported by name (`import sema.consteval.eval.evaluate`): `Evaluation`,
+// `evaluate`, `result_type`.
+//
+// The caller puts the CIR it already has (a constant's `body`, the lowered tree of a region) into a
+// `Reach`; `evaluate` closes it over the functions they name, runs the entry in the interpreter
+// with a `QueryHost` and freezes the result into the pool.  There is one semantics: the
+// interpreter runs the code the back ends compile (chapter 6), with the quotas of 6.1: 128 MiB of
+// memory, 1,000 frames, no step limit.  Whether the answer is a value or a diagnostic is a
+// function of the code and of what it read, never of the order other evaluations ran in (Zig's
+// comptime call cache and rustc's const eval make the same promise).
+
+import base.decl.DeclId
+import base.stop.Stop
+import cir.func.Function
+import diag.diagnostic.Diagnostic
+import interp.host.Host as InterpHost
+import interp.host.Mode
+import interp.report.diagnostic
+import interp.repr.Env
+import interp.run.Request
+import interp.run.run
+import interp.trap.Quotas
+import sema.consteval.host.QueryHost
+import sema.consteval.reach.Reach
+import sema.queries.host.Host
+import sema.queries.target.session_target
+import sema.query.db.Db
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.ValueId
+
+/// How an evaluation ended.
+pub const Evaluation = enum {
+    /// The result, frozen.
+    Value(ValueId),
+    /// It failed.  The diagnostic is the failure's (C0001 to C0005), in the job's memory; `None`
+    /// when a function it needed failed its own check, whose diagnostics stand.
+    Failed(?Diagnostic),
+}
+
+// The stack segment an evaluation runs on: the interpreter's frames are deep, and it sits in the
+// cycle `checked`, `body`, `const_value` of the queries that ask for it.
+const EVAL_STACK: usize = 16 * 1024 * 1024
+
+/// Runs the function `entry`, one of `roots` (nullary), and freezes its result.  `home` is the
+/// declaration whose diagnostics buffer receives the failure: positions in it are relative.  The
+/// set of functions the run can call is made and ended here, so nothing of the run is kept.
+pub fn evaluate(db: &Db(Host), home: DeclId, roots: []Function, entry: ValueId) Stop!Evaluation {
+    var result: ?Evaluation = None
+    db
+        .job()
+        .grow_stack_sized(EVAL_STACK, void, fn |db, home, roots, entry, &mut result| (
+            job,
+        ) Stop!void {
+            _ = job
+            var reach = Reach.init(db.ctx().alloc(), roots)
+            let made = run_reach(db, home, entry, &mut reach)
+            reach.deinit()
+            result = Some(made?)
+            Ok()
+        })?
+    let Some(done) = result else {
+        return Err(db.ctx().bug("consteval: an evaluation left no result"))
+    }
+    Ok(done)
+}
+
+fn run_reach(db: &Db(Host), home: DeclId, entry: ValueId, reach: &mut Reach) Stop!Evaluation {
+    reach.close(db)?
+    if reach.failed { return Ok(.Failed(None)) }
+    let target = session_target(db)?
+    let types = reach.types(db)
+    let host = QueryHost { db, reach, home }
+    let view = dyn InterpHost(&host)
+    let request = Request {
+        entry,
+        args: &[],
+        mode: .CompileTime,
+        quotas: Quotas.STANDARD,
+        target: &target,
+        observe: &[],
+    }
+    match run(db.ctx(), types, view, &request)? {
+        .Value(done) => Ok(.Value(done.value)),
+        .Failed(failure) => {
+            let word = target.pointer_bytes().truncate(u8)
+            let env = Env { types, host: view, mode: Mode.CompileTime, word }
+            Ok(.Failed(Some(diagnostic(db.ctx(), env, &failure)?)))
+        },
+    }
+}
+
+/// The result type of the nullary function value `entry`.
+pub fn result_type(db: &Db(Host), entry: ValueId) Stop!TypeId {
+    let pool = db.host().pool
+    let .Fn(made) = pool.value_key(entry) else {
+        return Err(db.ctx().bug("comptime: an entry that is no function reference"))
+    }
+    let TypeKey.Fn(signature) = pool.type_key(made.ty) else {
+        return Err(db.ctx().bug("comptime: a function reference without a function type"))
+    }
+    Ok(signature.result)
+}

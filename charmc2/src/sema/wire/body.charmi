@@ -1,0 +1,184 @@
+// sema.wire.body: the `body` query, and the lowering both it and compile-time regions use.
+//
+// Exports, each imported by name (`import sema.wire.body.provide`): `provide`, `Lowering`,
+// `lower_tree`.
+//
+// `body(item)` reads `checked(item)`, takes the typed tree the check parked, lowers it and hashes the
+// functions (`cir.hash.fingerprint`).  The functions of a result outlive the job, so the context is an
+// arena over the session's store (`place`), and the lowered list leaves through `detach` and
+// `attach`: the borrows of the job do not follow it.  A tree that reads `@in_comptime()` is lowered a
+// second time for the interpreter, and `Code` keeps both sets.  `lower_tree` is the part a
+// compile-time region shares: the nominal facts of the tree's types, the positions of its syntax,
+// and `sema.lower.lower.lower`.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.kept.attach
+import base.kept.detach
+import base.kept.place
+import base.stop.Stop
+import cir.func.Attrs
+import cir.func.Function
+import cir.hash.fingerprint
+import cir.types.Types
+import diag.buf.Buf
+import sema.lower.input.Input
+import sema.lower.input.Lowered
+import sema.lower.input.SourceText
+import sema.lower.lower.lower
+import sema.queries.body.Body
+import sema.queries.body.Code
+import sema.queries.checked.Checked
+import sema.queries.facts.ensure_facts
+import sema.queries.host.Host
+import sema.queries.instance.Instance
+import sema.queries.items.ItemSyntax
+import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey
+import sema.queries.key.Item
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.tt.facts.Facts
+import sema.tt.tree.Tree
+import std.sync.Atomic
+import types.facts.Table
+
+// The stack segment lowering runs on.
+const LOWER_STACK: usize = 8 * 1024 * 1024
+
+/// Registers the compute of `body`.
+pub fn provide(engine: &mut Engine(Host)) Stop!void { engine.provide(Body, body) }
+
+/// The syntax of the item `decl`, which a lowered tree's positions are read from.
+pub fn item_syntax(db: &Db(Host), decl: DeclId) Stop!ItemSyntax {
+    let Some(found) = db.host().item(db.job(), decl)? else {
+        return Err(db.ctx().bug("wire: a lowered tree of an item without syntax"))
+    }
+    Ok(found)
+}
+
+/// The tree of an item (whose syntax is `found`) lowered with `ctx`'s memory against `types`: the
+/// functions, the interpreter's copies and the diagnostics lowering found.  `attrs` are those of
+/// the tree's own function.
+pub fn lower_tree(
+    ctx: &Ctx,
+    tree: &Tree,
+    attrs: Attrs,
+    found: &ItemSyntax,
+    types: &Types,
+) Stop!Lowered {
+    // A `Syn` counts from the item's first node and positions from the declaration's first byte.
+    let first = found.syntax.items().get(found.item.raw() as usize)
+        ?? return Err(ctx.bug("wire: an item the syntax does not have"))
+    let base = found.syntax.span(found.node).lo
+    let sources = [SourceText { syntax: Some(&found.syntax), first: first.first_node, base }]
+    let input = Input { attrs, sources: &sources, sets: &[] }
+    lower(ctx, tree, types, &input)
+}
+
+// The compute of `body`.  The engine's own nesting guard bounds how deep `body` asks `body`; the
+// stack proof needs the same bound on this function, which sits in the cycle body, checked,
+// body of a callee.
+fn body(db: &Db(Host), key: &Item) Stop!Code {
+    var result: ?Code = None
+    db.job().grow_stack_sized(LOWER_STACK, void, fn |db, key, &mut result| (job) Stop!void {
+            _ = job
+            result = Some(lower_item(db, key)?)
+            Ok()
+        })?
+    let Some(code) = result else { return Err(db.ctx().bug("body: a lowering left no result")) }
+    Ok(code)
+}
+
+// The declaration an item's code is written in, and the attributes of its function.
+fn head_of(db: &Db(Host), key: Item) Stop!(DeclId, Attrs) {
+    var attrs = Attrs.plain()
+    match key {
+        .Decl(decl) => {
+            let sig = db.get(Signature, DeclKey.from(decl))?
+            attrs.conv = sig.conv
+            attrs.unsafe_fn = sig.is_unsafe
+            Ok((decl, attrs))
+        },
+        .Instance(id) => {
+            let sig = db.get(Instance, InstanceKey.from(id))?.sig
+            attrs.conv = sig.conv
+            attrs.unsafe_fn = sig.is_unsafe
+            Ok((db.host().pool.instance_key(id).template, attrs))
+        },
+    }
+}
+
+// The CIR of an item: its parked tree, lowered into the session's memory.
+fn lower_item(db: &Db(Host), key: &Item) Stop!Code {
+    let check = db.get(Checked, *key)?
+    if check.failed { return Ok(Code.failed_code()) }
+    let host = db.host()
+    let Some(tree) = host.pending.take(*key) else {
+        return Err(db.ctx().unimplemented("a second lowering of a checked item"))
+    }
+    defer tree.deinit()
+    if not tree.lowerable() { return Ok(Code.failed_code()) }
+    let (decl, attrs) = head_of(db, *key)?
+    let store = host.layouts
+    let scratch = place(Scratch, store, Scratch.init(store.allocator())?)?
+    let never = place(Atomic(bool), store, Atomic(bool).init(false))?
+    let ctx = Ctx.init(scratch, db.ctx().symbols, never)
+    defer end_context(ctx)
+    let found = item_syntax(db, decl)?
+    defer var facts = Table.init(ctx.alloc())
+    fill_facts(db, &mut facts, &tree, ctx.alloc())?
+    let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+    let lowered = lower_tree(&ctx, &tree, attrs, &found, &types)
+    let (functions, interpreted, diagnostics) = lowered?.split()
+    errdefer functions.drain_into(fn (function) { function.deinit() })
+    errdefer interpreted.drain_into(fn (function) { function.deinit() })
+    var buf = Buf.for_decl(db.keep(), host.decls.fingerprint(decl))
+    let rest = for report in diagnostics.drain() { buf.report(report) }
+    rest.free_empty()
+    db.report(buf)?
+    var hashes = List(Fingerprint).init(db.keep())
+    errdefer hashes.deinit()
+    hash_into(&ctx, &types, functions.as_slice(), &mut hashes)?
+    var interpreted_hashes = List(Fingerprint).init(db.keep())
+    errdefer interpreted_hashes.deinit()
+    hash_into(&ctx, &types, interpreted.as_slice(), &mut interpreted_hashes)?
+    let (at, count) = detach(Function, functions)
+    let (interpreted_at, interpreted_count) = detach(Function, interpreted)
+    Ok(Code {
+        functions: attach(Function, host.layouts, at, count),
+        hashes: hashes.leak(),
+        interpreted: attach(Function, host.layouts, interpreted_at, interpreted_count),
+        interpreted_hashes: interpreted_hashes.leak(),
+        facts: Facts.none(),
+        failed: false,
+    })
+}
+
+// Appends the fingerprint of each function.
+fn hash_into(
+    ctx: &Ctx,
+    types: &Types,
+    functions: []Function,
+    out: &mut List(Fingerprint),
+) Stop!void {
+    for function in functions { out.push(fingerprint(ctx, function, types)?)? }
+    Ok()
+}
+
+// Defines in `facts` every nominal type the tree mentions: the lowering asks for none the checker
+// did not see, so the types of its nodes, patterns and locals close over everything it needs.
+pub fn fill_facts(db: &Db(Host), facts: &mut Table, tree: &Tree, temp: Allocator) Stop!void {
+    for id in tree.node_ids() { ensure_facts(db, facts, tree.ty(id), temp)? }
+    for id in tree.pat_ids() { ensure_facts(db, facts, tree.pat_ty(id), temp)? }
+    for id in tree.local_ids() { ensure_facts(db, facts, tree.local(id).ty, temp)? }
+    for id in tree.body_ids() { ensure_facts(db, facts, tree.body(id).result, temp)? }
+    Ok()
+}
+
+// Ends a context made over the session's store; the reason it recorded, if any, is not wanted: the
+// stop itself travels.
+fn end_context(ctx: Ctx) void { _ = ctx.finish() }

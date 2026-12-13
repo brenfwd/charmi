@@ -1,6 +1,6 @@
 # sema/generic/: generic functions and their instances
 
-Layer 5.  Depends on: layers 0-4, `sema/query`, `sema/queries`, `sema/decl`, `sema/iface`, `sema/comptime` (it is
+Layer 5.  Depends on: layers 0-4, `sema/query`, `sema/queries`, `sema/decl`, `sema/iface`, `sema/consteval` (it is
 below `body/`: the body checks are `checked` queries).
 Milestone 3.  Specification: sections 6.1-6.3; inventory section 9.3.
 

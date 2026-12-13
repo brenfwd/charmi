@@ -2,7 +2,7 @@
 
 Layer 5.  Depends on: layers 0-4, `sema/ctx`, `sema/tt`, `sema/query`, `sema/queries`, `sema/builtin`, `sema/resolve`,
 `sema/tyexpr`, `sema/decl`, and the siblings it calls at the syntax kinds they own: `sema/pattern`, `sema/errset`,
-`sema/closure`, `sema/generic`, `sema/iface`, `sema/comptime`, `sema/macro`.  Milestone 1 (parts 1-5), extended
+`sema/closure`, `sema/generic`, `sema/iface`, `sema/consteval`, `sema/macro`.  Milestone 1 (parts 1-5), extended
 through 3 (part 6).  Specification: chapters 2-3 (expressions, statements, types, coercions), 5.1-5.2
 (arithmetic), 7 (unsafe); inventory sections 3, 5 and 6.
 

@@ -1,0 +1,121 @@
+// sema.wire.evaluate_test: compile-time evaluation of checked and lowered code, end to end.
+//
+// Exports: nothing; this module holds tests.
+//
+// A function is checked, lowered by `body`, and run in the interpreter through `sema.consteval`:
+// the result is the frozen value the pool holds.  The work is counted, not timed.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.codes.Code
+import sema.consteval.eval.evaluate
+import sema.decl.fixtures_test.split
+import sema.decl.layout.layout_of
+import sema.decl.sig.signature
+import sema.decl.typedecl.type_of_decl
+import sema.generic.instance.provide as provide_instance
+import sema.iface.provide.provide as provide_iface
+import sema.queries.body.Body
+import sema.queries.checked.Checked
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.kit_test.Parsed
+import sema.queries.kit_test.Session
+import sema.queries.kit_test.provide_inputs
+import sema.queries.kit_test.run
+import sema.queries.layout_of.LayoutOf
+import sema.queries.module_items.ModuleItems
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.resolve.kit_test.indexed_items
+import sema.resolve.provide.provide as provide_resolve
+import sema.tyexpr.stand_in_test.provide_const_value
+import sema.wire.body.provide as provide_body
+import sema.wire.checked.checked
+import std.testing
+import types.kit.Kit
+
+const SOURCE: []u8 =
+    "fn square(x: u32) u32 { x * x }\nfn forty_nine() u32 { square(7) }\nfn overflow() u8 { let x: u8 = 200\n x + 100 }\n"
+
+/// What an evaluation came to: an integer, or the its diagnostic's code (both `None`
+/// when a function it needed failed its own check).
+const Seen = struct { int: ?u128, code: ?Code }
+
+/// An outcome and the queries the engine computed to get it.
+const Ran = struct { seen: Seen, computed: u64 }
+
+// Evaluates the function `name` of the module `times` times in one session.
+fn evaluated(alloc: Allocator, name: []u8, times: usize) Stop!Ran {
+    defer var text = List(u8).init(alloc)
+    text.extend_from_slice(SOURCE)?
+    defer var sources = split(alloc, text.as_slice())?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    engine.provide(ModuleItems, indexed_items)?
+    engine.provide(Signature, signature)?
+    engine.provide(TypeOfDecl, type_of_decl)?
+    engine.provide(LayoutOf, layout_of)?
+    provide_resolve(&mut engine)?
+    provide_const_value(&mut engine)?
+    provide_instance(&mut engine)?
+    provide_iface(&mut engine)?
+    engine.provide(Checked, checked)?
+    provide_body(&mut engine)?
+    let first = sources.as_slice().get(0) ?? return Err(.Bug)
+    let module = Session.decl(&base, first.module)?
+    let seen = run(Seen, alloc, &base, &engine, &host, fn |module, name, times| (db) Stop!Seen {
+        var last = Seen { int: None, code: None }
+        for _ in 0..times { last = value_of(db, module, name)? }
+        Ok(last)
+    })?
+    Ok(Ran { seen, computed: engine.stats().computed })
+}
+
+fn value_of(db: &Db(Host), module: DeclId, name: []u8) Stop!Seen {
+    let host = db.host()
+    for named in db.get(ModuleItems, DeclKey.from(module))?.names {
+        if host.symbols.text(named.name) != name { continue }
+        let code = db.get(Body, .Decl(named.decl))?
+        let entry = code.functions.get(0) ?? return Err(db.ctx().bug("a function without code"))
+        let outcome = evaluate(db, named.decl, code.functions, entry.name)?
+        return match outcome {
+            .Value(value) => {
+                let .Int(found) = host.pool.value_key(value) else {
+                    return Err(db.ctx().bug("not an integer"))
+                }
+                Ok(Seen { int: Some(found.bits), code: None })
+            },
+            .Failed(Some(diagnostic)) => Ok(Seen { int: None, code: Some(diagnostic.code) }),
+            .Failed(None) => Ok(Seen { int: None, code: None }),
+        }
+    }
+    Err(db.ctx().bug("no such function"))
+}
+
+test "a call chain runs in the interpreter and freezes into the pool" (alloc: Allocator) {
+    testing.expect_eq(Some(49u128), evaluated(alloc, "forty_nine", 1)?.seen.int)?
+}
+
+test "an overflow fails the evaluation with C0004" (alloc: Allocator) {
+    let failed = evaluated(alloc, "overflow", 1)?.seen.code
+        ?? return Err(testing.fail("the evaluation did not fail"))
+    testing.expect(failed == Code.ComptimeEvaluationFailed)?
+}
+
+test "asking again computes no query again: the work is the checks and lowerings of the chain" (
+    alloc: Allocator,
+) {
+    let once = evaluated(alloc, "forty_nine", 1)?
+    let twice = evaluated(alloc, "forty_nine", 2)?
+    testing.expect_eq(once.computed, twice.computed)?
+    testing.expect_eq(Some(49u128), twice.seen.int)?
+}
