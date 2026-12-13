@@ -1,8 +1,8 @@
 // interp.run: the interpreter over CIR: the entry point of an evaluation and its design.
 //
-// Exports, each imported by name (`import interp.run.run`): `run`, `Quotas`, `Outcome`, `Reads`.
+// Exports, each imported by name (`import interp.run.run`): `run`, `Request`, `Outcome`, `Done`.
 // The rest of the surface: `interp.host` (`Host`, `Callee`, `Body`, `MachineOp`, `Answer`,
-// `Site`, `Located`) and `interp.trap` (`Trap`, `Failure`).
+// `Located`, `Mode`) and `interp.trap` (`Trap`, `Failure`, `Site`, `Quotas`).
 //
 // The interpreter is two things: the compile-time evaluator of the language (chapter 6), which
 // knows nothing of `sema/` and takes what only the compiler knows from a `Host`; and the reference
@@ -165,3 +165,105 @@
 // A failed evaluation is a `Failure`: the `Trap` with the values that explain it, and the call
 // stack as `Site`s (a function and a span of it), innermost first.  `interp.report` makes the
 // `Diagnostic` from it; the host turns each site into a position and the source text under it.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.types.Types
+import interp.constant
+import interp.exec.Machine
+import interp.freeze.freeze
+import interp.host.Host
+import interp.host.Mode
+import interp.memory.BASE
+import interp.repr.Env
+import interp.trap.Failure
+import interp.trap.Halt
+import interp.trap.Quotas
+import interp.trap.Site
+import interp.trap.Trap
+import targets.target.Target
+import types.key.ValueId
+
+/// One evaluation to make.
+pub const Request = struct {
+    /// The function to evaluate and its arguments, frozen.
+    pub entry: ValueId,
+    pub args: []ValueId,
+    pub mode: Mode,
+    pub quotas: Quotas,
+    /// The target whose layout and pointer size the evaluation has.
+    pub target: &Target,
+    /// `Mode.Reference`: frozen objects the evaluation may write (through the pointers the
+    /// arguments hold into them) and whose final bytes the caller wants.
+    pub observe: []ValueId,
+}
+
+/// A finished evaluation.
+pub const Done = struct {
+    /// The result, frozen.
+    pub value: ValueId,
+    /// The final bytes of each object of `Request.observe`, in that order.
+    pub effects: [][]u8,
+    /// The steps the evaluation took.
+    pub steps: u64,
+}
+
+/// How an evaluation ended.
+pub const Outcome = enum {
+    Value(Done),
+    Failed(Failure),
+}
+
+/// Evaluates `request.entry` on its arguments.  `Err` only for the compiler's own stops; a
+/// program that fails is `Outcome.Failed`.  The slices of the outcome live in the job's memory.
+pub fn run(ctx: &Ctx, types: Types, host: dyn &Host, request: &Request) Stop!Outcome {
+    if request.target.endian() == .Big {
+        return Err(ctx.unimplemented("compile-time evaluation for a big-endian target"))
+    }
+    let word = request.target.pointer_bytes()
+    let env = Env { types, host, mode: request.mode, word: word.truncate(u8) }
+    var machine = Machine.init(ctx.alloc(), word, request.quotas)
+    let outcome = evaluate(ctx, env, &mut machine, request)
+    machine.deinit()
+    outcome
+}
+
+fn evaluate(ctx: &Ctx, env: Env, machine: &mut Machine, request: &Request) Stop!Outcome {
+    match finish(ctx, env, machine, request) {
+        Ok(done) => Ok(.Value(done)),
+        Err(halt) => {
+            if halt.stop() is Some(stop) { return Err(stop) }
+            let trap = machine.trap ?? return Err(ctx.bug("interp: a halt without a trap"))
+            var stack = List(Site).init(ctx.alloc())
+            errdefer stack.deinit()
+            // What cannot be a result is reported for the whole evaluation: no site.
+            if not (trap is .Result(_)) { machine.stack(&mut stack)? }
+            Ok(.Failed(Failure { trap, stack: stack.leak() }))
+        },
+    }
+}
+
+fn finish(ctx: &Ctx, env: Env, machine: &mut Machine, request: &Request) Halt!Done {
+    for object in request.observe {
+        let found = constant.object_of(ctx, env, &mut machine.image, object)?
+        machine.image.memory.set_writable(found.prov, true)
+    }
+    machine.enter(ctx, env, request.entry, request.args)?
+    machine.execute(ctx, env)?
+    let (reg, at, ty) = machine.result()
+    let value = match freeze(ctx, env, &mut machine.image, ty, reg, at)? {
+        .Value(value) => value,
+        .Refused(fault) => return Err(machine.fail(Trap.Result(fault))),
+    }
+    var effects = List([]u8).init(ctx.alloc())
+    errdefer effects.deinit()
+    for object in request.observe {
+        let found = *(machine.image.objects.get(&object) ?? continue)
+        let size = machine.image.reprs.get(ctx, env, env.types.type_of(object))?.size
+        var bytes = List(u8).init(ctx.alloc())
+        errdefer bytes.deinit()
+        bytes.extend_from_slice(machine.image.memory.bytes(found.bits.truncate(u64) - BASE, size))?
+        effects.push(bytes.leak())?
+    }
+    Ok(Done { value, effects: effects.leak(), steps: machine.steps })
+}

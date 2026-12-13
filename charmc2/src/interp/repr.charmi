@@ -1,7 +1,7 @@
 // interp.repr: how the interpreter holds a value of each type.
 //
 // Exports, each imported by name (`import interp.repr.Reprs`): `Reprs`, `Repr`, `Shape`, `Scalar`,
-// `ScalarKind`, `TagShape`, `Env`, `HANDLE_BYTES`.
+// `ScalarKind`, `TagShape`, `Env`, `Nested`, `HANDLE_BYTES`.
 //
 // A type the target can hold has exactly the target's layout, asked from the host.  The types
 // that exist only at compile time have none: `type`, `comptime_int`, `comptime_float` and the
@@ -37,9 +37,9 @@ pub const HANDLE_BYTES: u8 = 4
 // How deep types may hold types by value.
 const NESTING: u32 = 64
 
-/// What the interpreter works in: the job, the session's types, the host and the mode.
+/// What the interpreter works in besides the job's `Ctx`, which is always passed on its own:
+/// the session's types, the host and the mode.
 pub const Env = struct {
-    pub ctx: &Ctx,
     pub types: Types,
     pub host: dyn &Host,
     pub mode: Mode,
@@ -135,9 +135,18 @@ pub const Repr = struct {
     }
 }
 
-const ReprError = enum {
+/// The error of a function that follows the nesting of types or values with a bounded depth.
+pub const Nested = enum {
     @from(Halt, Stop, AllocError) Halted(Halt),
     StackExhausted,
+
+    /// The halt this error is; nesting beyond the bound is a `Bug`.
+    pub fn halt(self: &Nested, ctx: &Ctx) Halt {
+        match *self {
+            .Halted(halt) => halt,
+            .StackExhausted => .Stopped(ctx.bug("interp: types or values nested too deep")),
+        }
+    }
 }
 
 /// The representations of the types of one evaluation.  Linear: freed with `deinit`.
@@ -154,43 +163,40 @@ pub const Reprs = linear struct {
     }
 
     /// How a value of `ty` is held.
-    pub fn get(self: &mut Reprs, env: &Env, ty: TypeId) Halt!Repr {
+    pub fn get(self: &mut Reprs, ctx: &Ctx, env: Env, ty: TypeId) Halt!Repr {
         if self.known.get(&ty) is Some(found) { return Ok(*found) }
-        match self.build(env, ty) {
+        match self.build(ctx, env, ty) {
             Ok(repr) => Ok(repr),
-            Err(e) => match e {
-                .Halted(halt) => Err(halt),
-                .StackExhausted => Err(.Stopped(env.ctx.bug("interp: a type nested too deep"))),
-            },
+            Err(e) => Err(e.halt(ctx)),
         }
     }
 
     @recursive(max_depth = NESTING)
-    fn build(self: &mut Reprs, env: &Env, ty: TypeId) ReprError!Repr {
+    fn build(self: &mut Reprs, ctx: &Ctx, env: Env, ty: TypeId) Nested!Repr {
         if self.known.get(&ty) is Some(found) { return Ok(*found) }
-        let repr = self.derive(env, ty)?
+        let repr = self.derive(ctx, env, ty)?
         _ = self.known.insert(ty, repr)?
         Ok(repr)
     }
 
     @recursive(max_depth = NESTING)
-    fn derive(self: &mut Reprs, env: &Env, ty: TypeId) ReprError!Repr {
-        let ctx = env.ctx
+    fn derive(self: &mut Reprs, ctx: &Ctx, env: Env, ty: TypeId) Nested!Repr {
+        let ctx = ctx
         match env.types.key(ty) {
             .Type | .ComptimeInt | .ComptimeFloat | .Code(_) => Ok(
                 Repr.of_scalar(.Handle, HANDLE_BYTES),
             ),
             .Void | .Never => Ok(Repr.zst()),
-            .Range(range) => self.build(env, range.of),
-            .Units(units) => self.build(env, units.number),
+            .Range(range) => self.build(ctx, env, range.of),
+            .Units(units) => self.build(ctx, env, units.number),
             .Tuple(elems) => {
                 defer var parts = List(Repr).init(ctx.alloc())
-                for elem in elems { parts.push(self.build(env, elem)?)? }
-                self.aggregate(env, ty, parts.as_slice(), false)
+                for elem in elems { parts.push(self.build(ctx, env, elem)?)? }
+                self.aggregate(ctx, env, ty, parts.as_slice(), false)
             },
             .Array(array) => {
-                let elem = self.build(env, array.of)?
-                if not elem.private { return self.from_target(env, ty, Some(elem)) }
+                let elem = self.build(ctx, env, array.of)?
+                if not elem.private { return self.from_target(ctx, env, ty, Some(elem)) }
                 let size = elem.size.saturating_mul(array.len)
                 let shape = Shape.Array(Elements { stride: elem.size, len: array.len })
                 Ok(Repr {
@@ -203,17 +209,19 @@ pub const Reprs = linear struct {
                 })
             },
             .Option(of) => {
-                let payload = self.build(env, of)?
-                if not payload.private { return self.from_target(env, ty, None) }
+                let payload = self.build(ctx, env, of)?
+                if not payload.private { return self.from_target(ctx, env, ty, None) }
                 Ok(tagged(1, &[payload]))
             },
             .ErrorUnion(sides) => {
-                let ok = self.build(env, sides.ok)?
-                let err = self.build(env, sides.err)?
-                if not ok.private and not err.private { return self.from_target(env, ty, None) }
+                let ok = self.build(ctx, env, sides.ok)?
+                let err = self.build(ctx, env, sides.err)?
+                if not ok.private and not err.private {
+                    return self.from_target(ctx, env, ty, None)
+                }
                 Ok(tagged(1, &[ok, err]))
             },
-            .Nominal(_) => self.nominal(env, ty),
+            .Nominal(_) => self.nominal(ctx, env, ty),
             .Bool |
                 .Int(_) |
                 .Float(_) |
@@ -222,40 +230,40 @@ pub const Reprs = linear struct {
                 .Slice(_) |
                 .Fn(_) |
                 .Vector(_) |
-                .Dyn(_) => self.from_target(env, ty, None),
+                .Dyn(_) => self.from_target(ctx, env, ty, None),
             .SelfType => Err(.Halted(.Stopped(ctx.bug("interp: a value of the type `Self`")))),
         }
     }
 
     @recursive(max_depth = NESTING)
-    fn nominal(self: &mut Reprs, env: &Env, ty: TypeId) ReprError!Repr {
-        let ctx = env.ctx
+    fn nominal(self: &mut Reprs, ctx: &Ctx, env: Env, ty: TypeId) Nested!Repr {
+        let ctx = ctx
         let shape = env.types.facts.shape(ctx, ty)?
         defer var parts = List(Repr).init(ctx.alloc())
         match shape {
             .Struct(found) => {
-                for field in found.fields { parts.push(self.build(env, field.ty)?)? }
-                self.aggregate(env, ty, parts.as_slice(), false)
+                for field in found.fields { parts.push(self.build(ctx, env, field.ty)?)? }
+                self.aggregate(ctx, env, ty, parts.as_slice(), false)
             },
             .Union(members) => {
-                for member in members { parts.push(self.build(env, member.ty)?)? }
-                self.aggregate(env, ty, parts.as_slice(), true)
+                for member in members { parts.push(self.build(ctx, env, member.ty)?)? }
+                self.aggregate(ctx, env, ty, parts.as_slice(), true)
             },
             .Closure(found) => {
                 for capture in found.captures {
-                    parts.push(self.build(env, capture.ty)?)?
+                    parts.push(self.build(ctx, env, capture.ty)?)?
                 }
-                self.aggregate(env, ty, parts.as_slice(), false)
+                self.aggregate(ctx, env, ty, parts.as_slice(), false)
             },
             .Enum(found) => {
                 var private = false
                 for case in found.cases {
                     let Some(payload) = case.payload else { continue }
-                    let part = self.build(env, payload)?
+                    let part = self.build(ctx, env, payload)?
                     private = private or part.private
                     parts.push(part)?
                 }
-                if not private { return self.from_target(env, ty, None) }
+                if not private { return self.from_target(ctx, env, ty, None) }
                 let tag: u8 = if found.cases.len <= 0x100 {
                     1
                 } else if found.cases.len <= 0x1_0000 {
@@ -265,8 +273,8 @@ pub const Reprs = linear struct {
                 }
                 Ok(tagged(tag, parts.as_slice()))
             },
-            .Distinct(found) => self.build(env, found.base),
-            .ErrorSet(_) => self.from_target(env, ty, None),
+            .Distinct(found) => self.build(ctx, env, found.base),
+            .ErrorSet(_) => self.from_target(ctx, env, ty, None),
             .Interface(_) | .Opaque => Err(
                 .Halted(.Stopped(ctx.bug("interp: a value of an interface or an opaque type"))),
             ),
@@ -276,15 +284,16 @@ pub const Reprs = linear struct {
     // A struct, tuple, closure or union of `parts`: the target's layout unless one is private.
     fn aggregate(
         self: &mut Reprs,
-        env: &Env,
+        ctx: &Ctx,
+        env: Env,
         ty: TypeId,
         parts: []Repr,
         overlaid: bool,
-    ) ReprError!Repr {
+    ) Nested!Repr {
         var private = false
         for part in parts { private = private or part.private }
-        if not private { return self.from_target(env, ty, None) }
-        var offsets = List(u64).init(env.ctx.alloc())
+        if not private { return self.from_target(ctx, env, ty, None) }
+        var offsets = List(u64).init(ctx.alloc())
         errdefer offsets.deinit()
         var end: u64 = 0
         var align: u32 = 1
@@ -308,8 +317,8 @@ pub const Reprs = linear struct {
     }
 
     // The representation of a type the target lays out; `elem` is the element of an array.
-    fn from_target(self: &mut Reprs, env: &Env, ty: TypeId, elem: ?Repr) ReprError!Repr {
-        let ctx = env.ctx
+    fn from_target(self: &mut Reprs, ctx: &Ctx, env: Env, ty: TypeId, elem: ?Repr) Nested!Repr {
+        let ctx = ctx
         let sized = env.host.layout(ctx, ty)?
         let Sized.Fits(layout) = sized else {
             return Err(.Halted(.Stopped(ctx.bug("interp: a value of a type without a size"))))
@@ -320,7 +329,7 @@ pub const Reprs = linear struct {
         if key is .Array(array) and layout.size == 0 and elem is Some(of) {
             footprint = array.len.saturating_mul(of.footprint.max(1))
         }
-        let (scalar, shape) = self.shape_of(env, key, &layout)?
+        let (scalar, shape) = self.shape_of(ctx, env, key, &layout)?
         Ok(Repr {
             size: layout.size,
             align: layout.align,
@@ -331,7 +340,7 @@ pub const Reprs = linear struct {
         })
     }
 
-    fn shape_of(self: &mut Reprs, env: &Env, key: TypeKey, layout: &Layout) ReprError!(
+    fn shape_of(self: &mut Reprs, ctx: &Ctx, env: Env, key: TypeKey, layout: &Layout) Nested!(
         Scalar,
         Shape,
     ) {
@@ -361,16 +370,14 @@ pub const Reprs = linear struct {
             .Vector(vector) => {
                 let .Vector(of) = key else {
                     return Err(
-                        .Halted(.Stopped(env.ctx.bug("interp: a vector layout of another type"))),
+                        .Halted(.Stopped(ctx.bug("interp: a vector layout of another type"))),
                     )
                 }
                 let lane = match env.types.key(of.of) {
                     .Bool => Scalar { kind: .Bool, bytes: 1 },
                     .Int(kind) => int_scalar(kind),
                     .Float(kind) => float_scalar(kind),
-                    _ => return Err(
-                        .Halted(.Stopped(env.ctx.bug("interp: a vector of no lane type"))),
-                    ),
+                    _ => return Err(.Halted(.Stopped(ctx.bug("interp: a vector of no lane type")))),
                 }
                 Ok((Scalar.NONE, Shape.Vector(lane, vector.lanes)))
             },

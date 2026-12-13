@@ -1,0 +1,267 @@
+// interp.constant: bringing a frozen value of the pool into the memory of an evaluation.
+//
+// Exports, each imported by name (`import interp.constant.scalar_of`): `scalar_of`, `object_of`,
+// `fn_ptr`, `write_value`.
+//
+// A scalar constant is its bits.  A constant that is no scalar, and every frozen object a
+// pointer constant names, becomes a read-only object the first time the evaluation meets it: one
+// object per `ValueId`, so two constants that point into one frozen object point into one block
+// here, as they share one object at run time.  A function reference becomes an object without
+// bytes, which a function value points to.
+//
+// The bytes are the target's layout of the value's type (`interp.repr`); a value of a
+// compile-time-only type is its handle.  Writing follows the nesting of the value; the objects
+// its pointers name are written afterwards, from a work list, so a long chain of pointers is
+// not a deep nesting.
+
+import base.ctx.Ctx
+import interp.code.Image
+import interp.code.Val
+import interp.memory.BASE
+import interp.memory.Ptr
+import interp.repr.Env
+import interp.repr.Nested
+import interp.repr.Repr
+import interp.repr.Scalar
+import interp.trap.Halt
+import types.key.NONE_CASE
+import types.key.TypeId
+import types.key.ValueId
+
+// An object reserved and not yet written: the value and the arena offset of its block.
+const Pending = struct {
+    value: ValueId,
+    at: u64,
+}
+
+const NESTING: u32 = 64
+
+/// The scalar constant `value`, whose type has the scalar `scalar`.
+pub fn scalar_of(ctx: &Ctx, env: Env, image: &mut Image, value: ValueId, scalar: Scalar) Halt!Val {
+    defer var pending = List(Pending).init(ctx.alloc())
+    let found = scalar_value(ctx, env, image, &mut pending, value, scalar)?
+    drain(ctx, env, image, &mut pending)?
+    Ok(found)
+}
+
+/// A pointer to the read-only object that holds `value`.
+pub fn object_of(ctx: &Ctx, env: Env, image: &mut Image, value: ValueId) Halt!Val {
+    defer var pending = List(Pending).init(ctx.alloc())
+    let found = reserve(ctx, env, image, &mut pending, value)?
+    drain(ctx, env, image, &mut pending)?
+    Ok(found)
+}
+
+/// The function value of the function reference `name`: a pointer to its object.
+pub fn fn_ptr(image: &mut Image, name: ValueId) Halt!Val {
+    if image.objects.get(&name) is Some(found) { return Ok(*found) }
+    let link = image.link(name)?
+    let addr = image.memory.alloc_block(0, 1)?
+    let prov = image.memory.new_object(addr, 0, .Function, false, link)?
+    let made = Val { bits: addr as u128, prov }
+    _ = image.objects.insert(name, made)?
+    Ok(made)
+}
+
+/// Writes `value` at the arena offset `at`, in the layout of its type.
+pub fn write_value(ctx: &Ctx, env: Env, image: &mut Image, value: ValueId, at: u64) Halt!void {
+    defer var pending = List(Pending).init(ctx.alloc())
+    match write(ctx, env, image, &mut pending, value, at) {
+        Ok(_) => {},
+        Err(e) => return Err(e.halt(ctx)),
+    }
+    drain(ctx, env, image, &mut pending)
+}
+
+// Writes the objects reserved so far, and those their pointers reserve in turn.
+fn drain(ctx: &Ctx, env: Env, image: &mut Image, pending: &mut List(Pending)) Halt!void {
+    loop {
+        let next = pending.pop() ?? return Ok()
+        ctx.check()?
+        match write(ctx, env, image, pending, next.value, next.at) {
+            Ok(_) => {},
+            Err(e) => return Err(e.halt(ctx)),
+        }
+    }
+}
+
+// The pointer to the object of `value`, reserved and queued for writing when it is new.
+fn reserve(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    pending: &mut List(Pending),
+    value: ValueId,
+) Halt!Val {
+    if image.objects.get(&value) is Some(found) { return Ok(*found) }
+    let repr = image.reprs.get(ctx, env, env.types.type_of(value))?
+    let addr = image.memory.alloc_block(repr.size, repr.align as u64)?
+    let prov = image.memory.new_object(addr, repr.size, .Constant, false, 0)?
+    let made = Val { bits: addr as u128, prov }
+    _ = image.objects.insert(value, made)?
+    pending.push(Pending { value, at: addr - BASE })?
+    Ok(made)
+}
+
+fn scalar_value(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    pending: &mut List(Pending),
+    value: ValueId,
+    scalar: Scalar,
+) Halt!Val {
+    if scalar.kind == .Handle { return Ok(Val { bits: value.raw() as u128, prov: 0 }) }
+    match env.types.pool.value_key(value) {
+        .Bool(flag) => Ok(Val { bits: if flag { 1 } else { 0 }, prov: 0 }),
+        .Int(int) => Ok(Val { bits: int.bits, prov: 0 }),
+        .Float(float) => Ok(Val { bits: float.bits as u128, prov: 0 }),
+        .Fn(_) => fn_ptr(image, value),
+        .Pointer(pointer) => {
+            let base = match pointer.base {
+                .Frozen(object) => reserve(ctx, env, image, pending, object)?,
+                .Function(target) => fn_ptr(image, target)?,
+            }
+            Ok(Val { bits: base.bits + (pointer.offset as u128), prov: base.prov })
+        },
+        .Zst(_) | .Big(_) | .Bytes(_) | .Aggregate(_) | .Case(_) | .Type(_) | .Slice(_) => Err(
+            .Stopped(ctx.bug("interp: a constant that is no scalar where one is expected")),
+        ),
+    }
+}
+
+@recursive(max_depth = NESTING)
+fn write(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    pending: &mut List(Pending),
+    value: ValueId,
+    at: u64,
+) Nested!void {
+    let repr = image.reprs.get(ctx, env, env.types.type_of(value))?
+    if repr.size == 0 { return Ok() }
+    if repr.scalar.is_some() and repr.shape is .Scalar {
+        let found = scalar_value(ctx, env, image, pending, value, repr.scalar)?
+        store_scalar(image, at, repr.scalar, found)
+        return Ok()
+    }
+    match env.types.pool.value_key(value) {
+        .Bytes(bytes) => image.memory.write(at, bytes.bytes),
+        .Aggregate(aggregate) => write_parts(ctx, env, image, pending, &repr, aggregate.elems, at)?,
+        .Case(case) => write_case(ctx, env, image, pending, &repr, case.index, case.payload, at)?,
+        .Slice(slice) => {
+            let base = match slice.base {
+                .Frozen(object) => reserve(ctx, env, image, pending, object)?,
+                .Function(_) => return Err(
+                    .Halted(.Stopped(ctx.bug("interp: a slice into the code of a function"))),
+                ),
+            }
+            let first = Ptr {
+                addr: base.bits.truncate(u64) + (slice.offset as u64),
+                prov: base.prov
+            }
+            image.memory.store_ptr(at, first)
+            image.memory.store(at + 8, 8, slice.len as u128)
+        },
+        .Zst(_) | .Bool(_) | .Int(_) | .Big(_) | .Float(_) | .Type(_) | .Fn(_) | .Pointer(_) => {
+            return Err(.Halted(.Stopped(ctx.bug("interp: a constant that fits no layout"))))
+        },
+    }
+    Ok()
+}
+
+// The elements of a struct, tuple, closure, array or vector, each at its offset.
+@recursive(max_depth = NESTING)
+fn write_parts(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    pending: &mut List(Pending),
+    repr: &Repr,
+    elems: []ValueId,
+    at: u64,
+) Nested!void {
+    match repr.shape {
+        .Fields(offsets) => for (index, elem) in elems.enumerate() {
+            write(ctx, env, image, pending, elem, at + *(offsets.get(index) ?? &0))?
+        },
+        .Array(elements) => for (index, elem) in elems.enumerate() {
+            write(ctx, env, image, pending, elem, at + (index as u64) * elements.stride)?
+        },
+        .Vector(lane, _) => {
+            if lane.kind == .Bool { return write_mask(ctx, env, image, repr, elems, at) }
+            for (index, elem) in elems.enumerate() {
+                write(ctx, env, image, pending, elem, at + (index as u64) * (lane.bytes as u64))?
+            }
+        },
+        .Zst | .Scalar | .Slice | .View(_) | .Tagged(_) | .Niched(_) | .Discriminant => return Err(
+            .Halted(.Stopped(ctx.bug("interp: an aggregate constant of another shape"))),
+        ),
+    }
+    Ok()
+}
+
+// A mask is one bit per lane, lane 0 lowest.
+fn write_mask(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    repr: &Repr,
+    elems: []ValueId,
+    at: u64,
+) Nested!void {
+    var bits: u128 = 0
+    for (index, elem) in elems.enumerate() {
+        if env.types.pool.value_key(elem) is .Bool(flag) and flag {
+            bits |= (1u128).shl_wrapping(index as u128)
+        }
+    }
+    image.memory.store(at, repr.size, bits)
+    Ok()
+}
+
+@recursive(max_depth = NESTING)
+fn write_case(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    pending: &mut List(Pending),
+    repr: &Repr,
+    index: u32,
+    payload: ?ValueId,
+    at: u64,
+) Nested!void {
+    match repr.shape {
+        .Tagged(tag) => {
+            image.memory.store(at, tag.bytes as u64, index as u128)
+            if payload is Some(inner) { write(ctx, env, image, pending, inner, at + tag.payload)? }
+        },
+        .Niched(niche) => {
+            if index == NONE_CASE {
+                image.memory.store(at + niche.offset, niche.bytes as u64, niche.value)
+            } else if payload is Some(inner) {
+                write(ctx, env, image, pending, inner, at)?
+            }
+        },
+        .Discriminant => return Err(
+            .Halted(.Stopped(ctx.unimplemented("a `@repr(c)` enum in the interpreter"))),
+        ),
+        .Zst | .Scalar | .Slice | .View(_) | .Fields(_) | .Array(_) | .Vector(_, _) => return Err(
+            .Halted(.Stopped(ctx.bug("interp: a case constant of another shape"))),
+        ),
+    }
+    Ok()
+}
+
+// Stores a scalar at an arena offset, a pointer with its provenance.
+fn store_scalar(image: &mut Image, at: u64, scalar: Scalar, value: Val) void {
+    if scalar.kind == .Ptr {
+        image.memory.store_ptr(at, Ptr { addr: value.bits.truncate(u64), prov: value.prov })
+    } else {
+        image.memory.store(at, scalar.bytes as u64, value.bits)
+    }
+}
+
+// The type of a frozen object, for a caller that sizes it.
+fn object_type(ctx: &Ctx, env: Env, value: ValueId) TypeId { env.types.type_of(value) }

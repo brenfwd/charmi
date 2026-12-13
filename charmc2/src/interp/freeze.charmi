@@ -1,0 +1,524 @@
+// interp.freeze: from the memory of a finished evaluation to a value of the pool.
+//
+// Exports, each imported by name (`import interp.freeze.freeze`): `freeze`, `Frozen`.
+//
+// A value is frozen by its type: a scalar as its value, a struct, tuple, closure, array or
+// vector as an `Aggregate` of its parts (an array of `u8` as `Bytes`, a value without bytes as
+// `Zst`), an enum, option or error union as a `Case`, a function value as the function
+// reference it points to, a handle as the value it names.
+//
+// A reference `&T` covers `T.size` bytes of the object it points into, and a slice `[]T` of
+// `len` elements covers `len` elements: a *range* of that object, typed `T` or `[len]T`.  The
+// ranges of one object that a result reaches are compared before anything is interned.  A range
+// that lies inside another belongs to it; a range inside no other is *outermost* and becomes one
+// frozen object, and every pointer into it is that object and an offset.  So pointers that
+// aliased in the evaluation alias in the result.  Two ranges that overlap without one holding
+// the other have no such object (`ResultFault.Overlap`).
+//
+// A frozen object is named by its content, so the object a pointer names is frozen before the
+// value that holds the pointer; a reference that reaches its own object has no value
+// (`ResultFault.Cycle`).  The walk of a value never follows a pointer: an object whose pointers
+// name objects not frozen yet waits on a stack until they are.
+//
+// What a result may not hold is in `interp.trap.ResultFault`; each is reported for the whole
+// evaluation, not for a place in it.
+
+import base.ctx.Ctx
+import interp.arith
+import interp.code.Image
+import interp.exec.Reg
+import interp.memory.BASE
+import interp.memory.Loaded
+import interp.repr.Env
+import interp.repr.Nested
+import interp.repr.Repr
+import interp.repr.Scalar
+import interp.trap.Halt
+import interp.trap.ResultFault
+import types.key.AggregateValue
+import types.key.BytesValue
+import types.key.CaseValue
+import types.key.FloatValue
+import types.key.IntValue
+import types.key.NONE_CASE
+import types.key.PointerValue
+import types.key.SOME_CASE
+import types.key.SliceValue
+import types.key.TypeId
+import types.key.U8
+import types.key.VOID
+import types.key.ValueId
+import types.key.ValueKey
+
+const NESTING: u32 = 64
+
+// The states of a range on its way to a frozen object.
+const NEW: u8 = 0
+const OPEN: u8 = 1
+const DONE: u8 = 2
+
+// A range of an object that a pointer of the result covers.
+const Range = struct {
+    // The address of the object's first byte: its identity.
+    object: u64,
+    start: u64,
+    size: u64,
+    // `T` for a reference, `[len]T` for a slice.
+    ty: TypeId,
+    // The outermost range that holds this one; itself when none does.
+    outer: u32,
+    state: u8,
+    value: ?ValueId,
+}
+
+const RangeKey = struct {
+    start: u64,
+    size: u64,
+    ty: TypeId,
+
+    pub fn hash(self: &RangeKey) u64 {
+        (self.start *% 0x9E37_79B9_7F4A_7C15) ^ self.size ^ ((self.ty.raw() as u64) << 40)
+    }
+
+    pub fn eql(self: &RangeKey, other: &RangeKey) bool {
+        self.start == other.start and self.size == other.size and self.ty == other.ty
+    }
+}
+
+const Freezer = linear struct {
+    ranges: List(Range),
+    index: Map(RangeKey, u32),
+    // Collecting: the ranges not scanned yet.  Freezing: the outermost ranges a walk needs.
+    todo: List(u32),
+    // The first pass only finds ranges; nothing is interned.
+    collecting: bool,
+    // A walk met a pointer whose object is not frozen: its value is not to be interned.
+    blocked: bool,
+    fault: ?ResultFault,
+
+    fn init(alloc: Allocator) Freezer {
+        Freezer {
+            ranges: List(Range).init(alloc),
+            index: Map(RangeKey, u32).init(alloc),
+            todo: List(u32).init(alloc),
+            collecting: true,
+            blocked: false,
+            fault: None,
+        }
+    }
+
+    fn deinit(self: Freezer) void {
+        let Freezer { ranges, index, todo, .. } = self
+        ranges.deinit()
+        index.deinit()
+        todo.deinit()
+    }
+}
+
+// The value a walk gives where it may not intern.
+const PLACEHOLDER: ValueId = ValueId.MIN
+
+/// What freezing gives: the value, or why the result cannot be one.
+pub const Frozen = enum {
+    Value(ValueId),
+    Refused(ResultFault),
+}
+
+/// The result of an evaluation as a value of the pool: the scalar `reg` when the result local
+/// is a register, else the bytes at the arena offset `at`.
+pub fn freeze(ctx: &Ctx, env: Env, image: &mut Image, ty: TypeId, reg: ?Reg, at: u64) Halt!Frozen {
+    if env.types.is_linear(ctx, ty)? { return Ok(.Refused(.Linear)) }
+    var f = Freezer.init(ctx.alloc())
+    let done = settle(ctx, env, image, &mut f, ty, reg, at)
+    let fault = f.fault
+    f.deinit()
+    match done {
+        Ok(value) => Ok(
+            if fault is Some(found) { Frozen.Refused(found) } else { Frozen.Value(value) },
+        ),
+        Err(e) => Err(e.halt(ctx)),
+    }
+}
+
+fn settle(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    f: &mut Freezer,
+    ty: TypeId,
+    reg: ?Reg,
+    at: u64,
+) Nested!ValueId {
+    // First pass: every range the result reaches.
+    _ = root(ctx, env, image, f, ty, reg, at)?
+    while f.todo.pop() is Some(next) {
+        ctx.check()?
+        let range = *(f.ranges.get(next as usize) ?? continue)
+        _ = value_at(ctx, env, image, f, range.ty, range.start - BASE)?
+        if f.fault is Some(_) { return Ok(PLACEHOLDER) }
+    }
+    if f.fault is Some(_) { return Ok(PLACEHOLDER) }
+    nest(ctx, env, f)?
+    // Second pass: the outermost ranges become objects, pointees first.
+    f.collecting = false
+    loop {
+        f.blocked = false
+        let value = root(ctx, env, image, f, ty, reg, at)?
+        if f.fault is Some(_) or not f.blocked { return Ok(value) }
+        freeze_objects(ctx, env, image, f)?
+        if f.fault is Some(_) { return Ok(PLACEHOLDER) }
+    }
+}
+
+fn root(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    f: &mut Freezer,
+    ty: TypeId,
+    reg: ?Reg,
+    at: u64,
+) Nested!ValueId {
+    if reg is Some(found) {
+        let repr = image.reprs.get(ctx, env, ty)?
+        let loaded = Loaded { bits: found.bits, prov: found.prov, set: found.set }
+        return scalar_value(ctx, env, image, f, ty, repr.scalar, loaded)
+    }
+    value_at(ctx, env, image, f, ty, at)
+}
+
+// Freezes the ranges on `f.todo`, each after the ranges its pointers need.
+fn freeze_objects(ctx: &Ctx, env: Env, image: &mut Image, f: &mut Freezer) Nested!void {
+    defer var stack = List(u32).init(ctx.alloc())
+    while f.todo.pop() is Some(needed) { stack.push(needed)? }
+    loop {
+        let top = *(stack.last() ?? return Ok())
+        ctx.check()?
+        let range = *(f.ranges.get(top as usize) ?? return Ok())
+        if range.state == DONE {
+            _ = stack.pop()
+            continue
+        }
+        if f.ranges.get_mut(top as usize) is Some(slot) { slot.state = OPEN }
+        f.blocked = false
+        let value = value_at(ctx, env, image, f, range.ty, range.start - BASE)?
+        if f.fault is Some(_) { return Ok() }
+        if not f.blocked {
+            if f.ranges.get_mut(top as usize) is Some(slot) {
+                slot.state = DONE
+                slot.value = Some(value)
+            }
+            _ = stack.pop()
+            continue
+        }
+        while f.todo.pop() is Some(needed) {
+            // A range that is open waits for this one: the pointers form a cycle.
+            let state = if f.ranges.get(needed as usize) is Some(found) {
+                found.state
+            } else {
+                DONE
+            }
+            if state == OPEN {
+                f.fault = Some(.Cycle)
+                return Ok()
+            }
+            stack.push(needed)?
+        }
+    }
+}
+
+// Gives every range its outermost range, object by object.
+fn nest(ctx: &Ctx, env: Env, f: &mut Freezer) Nested!void {
+    defer var order = List(u32).init(ctx.alloc())
+    for index in 0..f.ranges.len() { order.push(index.truncate(u32))? }
+    let ranges = f.ranges.as_slice()
+    // By object, then by start, the longer first: a range comes after every range that holds it.
+    order.sort_with(fn |ranges| (a, b) {
+        let x = ranges.get(*a as usize) ?? return false
+        let y = ranges.get(*b as usize) ?? return false
+        if x.object != y.object { return x.object < y.object }
+        if x.start != y.start { return x.start < y.start }
+        x.size > y.size
+    })?
+    var outer: u32 = 0
+    var object: u64 = u64.MAX
+    var end: u64 = 0
+    for index in order {
+        let range = *(f.ranges.get(index as usize) ?? continue)
+        let range_end = range.start + range.size
+        // A range without bytes holds nothing and is held by nothing.
+        if range.size == 0 { continue }
+        if range.object != object or range.start >= end {
+            outer = index
+            object = range.object
+            end = range_end
+        } else if range_end > end {
+            f.fault = Some(.Overlap)
+            return Ok()
+        }
+        if f.ranges.get_mut(index as usize) is Some(slot) { slot.outer = outer }
+    }
+    Ok()
+}
+
+fn intern(ctx: &Ctx, env: Env, f: &Freezer, key: ValueKey) Nested!ValueId {
+    if f.collecting or f.blocked { return Ok(PLACEHOLDER) }
+    Ok(env.types.pool.intern_value(ctx, env.types.decls, key)?)
+}
+
+fn refuse(f: &mut Freezer, fault: ResultFault) ValueId {
+    if f.fault is None { f.fault = Some(fault) }
+    PLACEHOLDER
+}
+
+// The value of type `ty` at the arena offset `at`.
+@recursive(max_depth = NESTING)
+fn value_at(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    f: &mut Freezer,
+    ty: TypeId,
+    at: u64,
+) Nested!ValueId {
+    let repr = image.reprs.get(ctx, env, ty)?
+    if repr.size == 0 { return intern(ctx, env, f, .Zst(ty)) }
+    match repr.shape {
+        .Zst => intern(ctx, env, f, .Zst(ty)),
+        .Scalar => {
+            let loaded = image.memory.load(at, repr.size)
+            scalar_value(ctx, env, image, f, ty, repr.scalar, loaded)
+        },
+        .Slice => slice_value(ctx, env, image, f, ty, at),
+        .View(_) => Ok(refuse(f, .View)),
+        .Fields(offsets) => {
+            defer var elems = List(ValueId).init(ctx.alloc())
+            for (index, offset) in offsets.enumerate() {
+                let field = env.types.field_type(ctx, ty, index.truncate(u32))?
+                    ?? return Err(.Halted(.Stopped(ctx.bug("interp: a field without a type"))))
+                elems.push(value_at(ctx, env, image, f, field, at + offset)?)?
+            }
+            intern(ctx, env, f, .Aggregate(AggregateValue { ty, elems: elems.as_slice() }))
+        },
+        .Array(elements) => {
+            let .Array(array) = env.types.key(env.types.base(ctx, ty)?) else {
+                return Err(.Halted(.Stopped(ctx.bug("interp: an array layout of another type"))))
+            }
+            if array.of == U8 {
+                if not image.memory.is_set(at, repr.size) { return Ok(refuse(f, .Uninit)) }
+                let bytes = image.memory.bytes(at, repr.size)
+                return intern(ctx, env, f, .Bytes(BytesValue { ty, bytes }))
+            }
+            defer var elems = List(ValueId).init(ctx.alloc())
+            for index in 0..elements.len {
+                elems.push(value_at(ctx, env, image, f, array.of, at + index * elements.stride)?)?
+            }
+            intern(ctx, env, f, .Aggregate(AggregateValue { ty, elems: elems.as_slice() }))
+        },
+        .Vector(lane, lanes) => vector_value(ctx, env, image, f, ty, &repr, lane, lanes, at),
+        .Tagged(tag) => {
+            let loaded = image.memory.load(at, tag.bytes as u64)
+            if not loaded.set { return Ok(refuse(f, .Uninit)) }
+            case_value(ctx, env, image, f, ty, loaded.bits.truncate(u32), at + tag.payload)
+        },
+        .Niched(niche) => {
+            let loaded = image.memory.load(at + niche.offset, niche.bytes as u64)
+            if not loaded.set { return Ok(refuse(f, .Uninit)) }
+            let index = if loaded.bits == niche.value { NONE_CASE } else { SOME_CASE }
+            case_value(ctx, env, image, f, ty, index, at)
+        },
+        .Discriminant => Err(
+            .Halted(.Stopped(ctx.unimplemented("a `@repr(c)` enum in the interpreter"))),
+        ),
+    }
+}
+
+@recursive(max_depth = NESTING)
+fn case_value(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    f: &mut Freezer,
+    ty: TypeId,
+    index: u32,
+    at: u64,
+) Nested!ValueId {
+    var payload: ?ValueId = None
+    let inner = env.types.payload(ctx, ty, index)? ?? VOID
+    if inner != VOID { payload = Some(value_at(ctx, env, image, f, inner, at)?) }
+    intern(ctx, env, f, .Case(CaseValue { ty, index, payload }))
+}
+
+fn vector_value(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    f: &mut Freezer,
+    ty: TypeId,
+    repr: &Repr,
+    lane: Scalar,
+    lanes: u32,
+    at: u64,
+) Nested!ValueId {
+    let .Vector(vector) = env.types.key(ty) else {
+        return Err(.Halted(.Stopped(ctx.bug("interp: a vector layout of another type"))))
+    }
+    defer var elems = List(ValueId).init(ctx.alloc())
+    let mask = image.memory.load(at, repr.size)
+    for index in 0..lanes {
+        var loaded = image.memory.load(at + (index as u64) * (lane.bytes as u64), lane.bytes as u64)
+        if lane.kind == .Bool {
+            loaded = Loaded {
+                bits: mask.bits.shr_wrapping(index as u128) & 1,
+                prov: 0,
+                set: mask.set
+            }
+        }
+        elems.push(scalar_value(ctx, env, image, f, vector.of, lane, loaded)?)?
+    }
+    intern(ctx, env, f, .Aggregate(AggregateValue { ty, elems: elems.as_slice() }))
+}
+
+// The value of a scalar of type `ty` whose bytes are `loaded`.
+fn scalar_value(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    f: &mut Freezer,
+    ty: TypeId,
+    scalar: Scalar,
+    loaded: Loaded,
+) Nested!ValueId {
+    if not loaded.set { return Ok(refuse(f, .Uninit)) }
+    let base = env.types.base(ctx, ty)?
+    match scalar.kind {
+        .Bool => intern(ctx, env, f, .Bool(loaded.bits != 0)),
+        .Uint | .Sint => {
+            let bits = arith.wrap(scalar, loaded.bits)
+            intern(ctx, env, f, .Int(IntValue { ty: base, bits }))
+        },
+        .F32 | .F64 => intern(ctx, env, f, .Float(FloatValue {
+            ty: base,
+            bits: loaded.bits.truncate(u64)
+        })),
+        .Handle => Ok(ValueId.try_from(loaded.bits.truncate(u32)) ?? PLACEHOLDER),
+        .Ptr => pointer_value(ctx, env, image, f, ty, base, loaded),
+        .None => Err(.Halted(.Stopped(ctx.bug("interp: a scalar without a kind")))),
+    }
+}
+
+// A function value, a reference or a raw pointer.
+fn pointer_value(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    f: &mut Freezer,
+    ty: TypeId,
+    base: TypeId,
+    loaded: Loaded,
+) Nested!ValueId {
+    match env.types.key(base) {
+        .Fn(_) => {
+            let object = image.memory.object(loaded.prov) ?? return Ok(refuse(f, .Dangling))
+            if not (object.kind == .Function) { return Ok(refuse(f, .Dangling)) }
+            let link = image.links.get(object.extra as usize) ?? return Ok(refuse(f, .Dangling))
+            Ok(link.name)
+        },
+        .Ref(reference) => {
+            if reference.exclusive { return Ok(refuse(f, .Mutable)) }
+            let size = image.reprs.get(ctx, env, reference.to)?.size
+            let Some(range) = range_of(image, f, loaded, size, reference.to)? else {
+                return Ok(PLACEHOLDER)
+            }
+            let Some((object, offset)) = frozen(f, range) else { return Ok(PLACEHOLDER) }
+            intern(ctx, env, f, .Pointer(PointerValue { ty, base: .Frozen(object), offset }))
+        },
+        _ => Ok(refuse(f, .RawPointer)),
+    }
+}
+
+fn slice_value(
+    ctx: &Ctx,
+    env: Env,
+    image: &mut Image,
+    f: &mut Freezer,
+    ty: TypeId,
+    at: u64,
+) Nested!ValueId {
+    let .Slice(slice) = env.types.key(env.types.base(ctx, ty)?) else {
+        return Err(.Halted(.Stopped(ctx.bug("interp: a slice layout of another type"))))
+    }
+    let first = image.memory.load(at, image.memory.word())
+    let count = image.memory.load(at + 8, 8)
+    if not first.set or not count.set { return Ok(refuse(f, .Uninit)) }
+    let len = count.bits.truncate(u64)
+    let elems = env.types.pool.array_of(slice.of, len)?
+    if len == 0 {
+        // The pool has one empty slice per type, wherever it was cut from.
+        if f.collecting { return Ok(PLACEHOLDER) }
+        let nothing = env.types.pool.intern_value(ctx, env.types.decls, .Zst(elems))?
+        return intern(ctx, env, f, .Slice(SliceValue {
+            ty,
+            base: .Frozen(nothing),
+            offset: 0,
+            len: 0
+        }))
+    }
+    if slice.mutable { return Ok(refuse(f, .Mutable)) }
+    let size = image.reprs.get(ctx, env, slice.of)?.size.saturating_mul(len)
+    let Some(range) = range_of(image, f, first, size, elems)? else { return Ok(PLACEHOLDER) }
+    let Some((object, offset)) = frozen(f, range) else { return Ok(PLACEHOLDER) }
+    intern(ctx, env, f, .Slice(SliceValue { ty, base: .Frozen(object), offset, len }))
+}
+
+// The range of `size` bytes typed `ty` that `pointer` covers: found, or added while collecting.
+// `None` with a fault when the pointer reaches no memory a result may keep.
+fn range_of(
+    image: &mut Image,
+    f: &mut Freezer,
+    pointer: Loaded,
+    size: u64,
+    ty: TypeId,
+) Nested!?u32 {
+    let addr = pointer.bits.truncate(u64)
+    let Some(object) = image.memory.object(pointer.prov) else {
+        _ = refuse(f, .Dangling)
+        return Ok(None)
+    }
+    let inside = addr >= object.addr and addr - object.addr + size <= object.size
+    let kept = object.kind == .Heap or object.kind == .Comptime or object.kind == .Constant
+    if not inside or not kept {
+        _ = refuse(f, .Dangling)
+        return Ok(None)
+    }
+    let key = RangeKey { start: addr, size, ty }
+    if f.index.get(&key) is Some(found) { return Ok(Some(*found)) }
+    let index = f.ranges.len().truncate(u32)
+    f.ranges.push(Range {
+        object: object.addr,
+        start: addr,
+        size,
+        ty,
+        outer: index,
+        state: NEW,
+        value: None
+    })?
+    _ = f.index.insert(key, index)?
+    f.todo.push(index)?
+    Ok(Some(index))
+}
+
+// The frozen object that holds `range` and the range's offset in it.  `None` while collecting,
+// and when the object is not frozen yet: the walk is then blocked and the object is asked for.
+fn frozen(f: &mut Freezer, range: u32) ?(ValueId, u32) {
+    if f.collecting { return None }
+    let inner = *f.ranges.get(range as usize)?
+    let outer = *f.ranges.get(inner.outer as usize)?
+    if outer.value is Some(value) {
+        return Some((value, (inner.start - outer.start).truncate(u32)))
+    }
+    f.blocked = true
+    // Asking twice is harmless: a frozen range is skipped.
+    _ = f.todo.push(inner.outer)
+    None
+}

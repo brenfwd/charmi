@@ -1,0 +1,895 @@
+// interp.exec: the machine: frames, registers and the loop that executes decoded code.
+//
+// Exports (`import interp.exec.Machine`): `Machine`, `Reg`.
+//
+// The machine runs one evaluation.  Its state is the image (decoded code and memory), the
+// registers of every frame in one array, the saved frames of the callers, and the frame that
+// runs, kept in the machine itself: the function, the position, where its registers and its
+// block are.  `execute` runs until the entry function returns; a trap is recorded in `trap` and
+// ends it with `Halt.Trapped`.
+//
+// Counting.  Every op executed is one step.  The job's cancellation is asked every `CHECK_EVERY`
+// steps, so an evaluation without a step limit can still be stopped.  The memory count is
+// changed where a memory local is first written, where it dies, and where a heap block is made
+// or released.
+
+import base.ctx.Ctx
+import cir.inst.BinaryOp
+import interp.arith
+import interp.arith.Failed
+import interp.code.Arg
+import interp.code.BuildOp
+import interp.code.CallOp
+import interp.code.CastCode
+import interp.code.Dst
+import interp.code.Image
+import interp.code.IndexSrc
+import interp.code.LinkState
+import interp.code.Part
+import interp.code.RepeatOp
+import interp.code.SliceOp
+import interp.code.TagRead
+import interp.code.Val
+import interp.constant
+import interp.decode.decode
+import interp.memory.BASE
+import interp.memory.Ptr
+import interp.repr.Env
+import interp.repr.Scalar
+import interp.trap.Access
+import interp.trap.Arith
+import interp.trap.Bounds
+import interp.trap.Fit
+import interp.trap.Halt
+import interp.trap.Quotas
+import interp.trap.Site
+import interp.trap.SliceRange
+import interp.trap.Trap
+import types.key.NONE_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.ValueId
+
+/// How many steps pass between two looks at the job's cancellation flag.
+const CHECK_EVERY: u64 = 1 << 16
+// The provenance of an address inside the running frame's own locals: no check is needed.
+const DIRECT: u64 = u64.MAX
+const NO_AUX: u64 = u64.MAX
+const USIZE: Scalar = Scalar { kind: .Uint, bytes: 8 }
+const BOOL: Scalar = Scalar { kind: .Bool, bytes: 1 }
+
+/// A register: a scalar, its provenance when it is a pointer, and whether it was written.
+pub const Reg = struct {
+    pub bits: u128,
+    pub prov: u64,
+    pub set: bool,
+
+    const UNSET: Reg = Reg { bits: 0, prov: 0, set: false }
+
+    fn of(value: Val) Reg { Reg { bits: value.bits, prov: value.prov, set: true } }
+}
+
+// A caller, saved while its callee runs.
+const Frame = struct {
+    func: u32,
+    // The position after the call.
+    pc: u32,
+    regs: u32,
+    states: u32,
+    block: u64,
+    // Where the callee's result goes.
+    dst: ?Dst,
+}
+
+// What the machine knows about one memory local of a live frame: the object pointers to it
+// name (0: none yet), and the bytes it is charged for (0: it holds no value yet).
+const LocalState = struct {
+    prov: u64,
+    charged: u64,
+}
+
+/// One evaluation in progress.  Linear: freed with `deinit`.
+pub const Machine = linear struct {
+    pub mut image: Image,
+    regs: List(Reg),
+    frames: List(Frame),
+    states: List(LocalState),
+    /// Why the evaluation stopped, once `execute` returned `Halt.Trapped`.
+    pub trap: ?Trap,
+    /// The steps executed.
+    pub steps: u64,
+    /// The bytes counted against the memory limit.
+    pub used: u64,
+    quotas: Quotas,
+    // The frame that runs.
+    func: u32,
+    pc: u32,
+    rbase: u32,
+    sbase: u32,
+    block: u64,
+
+    /// A machine with nothing loaded.
+    pub fn init(alloc: Allocator, word: u32, quotas: Quotas) Machine {
+        Machine {
+            image: Image.init(alloc, word),
+            regs: List(Reg).init(alloc),
+            frames: List(Frame).init(alloc),
+            states: List(LocalState).init(alloc),
+            trap: None,
+            steps: 0,
+            used: 0,
+            quotas,
+            func: 0,
+            pc: 0,
+            rbase: 0,
+            sbase: 0,
+            block: 0,
+        }
+    }
+
+    /// Frees the machine and its memory.
+    pub fn deinit(self: Machine) void {
+        let Machine { image, regs, frames, states, .. } = self
+        image.deinit()
+        regs.deinit()
+        frames.deinit()
+        states.deinit()
+    }
+
+    /// Records `trap` as the reason the evaluation stops: `return Err(self.fail(..))`.
+    pub(package) fn fail(self: &mut Machine, trap: Trap) Halt {
+        if self.trap is None { self.trap = Some(trap) }
+        Halt.Trapped
+    }
+
+    /// The call stack, innermost first, appended to `out`.
+    pub fn stack(self: &Machine, out: &mut List(Site)) AllocError!void {
+        out.push(self.site(self.func, self.pc))?
+        var index = self.frames.len()
+        while index > 0 {
+            index -= 1
+            let Some(frame) = self.frames.get(index) else { break }
+            // The outermost saved frame is the caller of the entry function: no code.
+            if index > 0 { out.push(self.site(frame.func, frame.pc))? }
+        }
+        Ok()
+    }
+
+    // The site of the op before position `pc` of function `func`.
+    fn site(self: &Machine, func: u32, pc: u32) Site {
+        let name = if self.image.fns.get(func as usize) is Some(code) {
+            code.name
+        } else {
+            ValueId.MIN
+        }
+        let span = *(self.image.spans.get((pc as usize).saturating_sub(1)) ?? &None)
+        Site { function: name, span }
+    }
+
+    // ---- loading and entering
+
+    /// Decodes the function of link `link` when it has a body: its index in `image.fns`.
+    fn body(self: &mut Machine, ctx: &Ctx, env: Env, link: u32) Halt!?u32 {
+        let Some(found) = self.image.links.get(link as usize) else { return Ok(None) }
+        if found.state is .Body(index) { return Ok(Some(index)) }
+        if not (found.state is .Unresolved) { return Ok(None) }
+        let name = found.name
+        let state: LinkState = match env.host.callee(ctx, name)? {
+            .Body(body) => .Body(decode(ctx, env, &mut self.image, body)?),
+            .Machine(op) => .Machine(op),
+            .Answered => .Answered,
+            .Template(mask) => .Template(mask),
+            .Extern => .Extern,
+        }
+        if self.image.links.get_mut(link as usize) is Some(slot) { slot.state = state }
+        Ok(if state is .Body(index) { Some(index) } else { None })
+    }
+
+    /// Makes the frame of the entry function `name` with the frozen arguments `args`.
+    pub fn enter(
+        self: &mut Machine,
+        ctx: &Ctx,
+        env: Env,
+        name: ValueId,
+        args: []ValueId,
+    ) Halt!void {
+        let link = self.image.link(name)?
+        let func = self.body(ctx, env, link)?
+            ?? return Err(.Stopped(ctx.bug("interp: the function to evaluate has no body")))
+        self.frames.push(Frame { func: 0, pc: 0, regs: 0, states: 0, block: 0, dst: None })?
+        self.open(func)?
+        let code = *(self.image.fns.get(func as usize) ?? return Ok())
+        for (index, value) in args.enumerate() {
+            let slot = *(self.image.slots.get((code.slots as usize) + index) ?? break)
+            if slot.reg {
+                let found = constant.scalar_of(ctx, env, &mut self.image, value, slot.scalar)?
+                self.set_reg(slot.at.truncate(u32), Reg.of(found))
+            } else {
+                self.charge(code.slots + index.truncate(u32))?
+                constant.write_value(ctx, env, &mut self.image, value, self.block + slot.at - BASE)?
+            }
+        }
+        Ok()
+    }
+
+    // Makes `func` the running frame: fresh registers, states and a block.  The caller's frame
+    // was saved before.
+    fn open(self: &mut Machine, func: u32) Halt!void {
+        if self.frames.len() > (self.quotas.depth as usize) {
+            return Err(self.fail(.Limit(.Depth)))
+        }
+        let code = *(self.image.fns.get(func as usize) ?? return Ok())
+        self.rbase = self.regs.len().truncate(u32)
+        self.sbase = self.states.len().truncate(u32)
+        self.regs.push_n(code.regs as usize, Reg.UNSET)?
+        self.states.push_n(code.memory_locals as usize, LocalState { prov: 0, charged: 0 })?
+        self.block = self.image.memory.alloc_block(code.frame, code.align)?
+        self.func = func
+        self.pc = code.entry
+        Ok()
+    }
+
+    /// The result of the entry function after `execute` returned: a register's value, or the
+    /// arena offset of the result local.
+    pub fn result(self: &Machine) (?Reg, u64, TypeId) {
+        let Some(code) = self.image.fns.get(self.func as usize) else { return (None, 0, 0) }
+        let Some(slot) = self.image.slots.get((code.slots + code.params) as usize) else {
+            return (None, 0, 0)
+        }
+        if slot.reg { return (Some(self.reg(slot.at.truncate(u32))), 0, slot.ty) }
+        (None, self.block + slot.at - BASE, slot.ty)
+    }
+
+    // ---- registers
+
+    fn reg(self: &Machine, at: u32) Reg {
+        *(self.regs.get((self.rbase + at) as usize) ?? &Reg.UNSET)
+    }
+
+    fn set_reg(self: &mut Machine, at: u32, value: Reg) void {
+        if self.regs.get_mut((self.rbase + at) as usize) is Some(slot) { *slot = value }
+    }
+
+    // ---- memory through places
+
+    fn uninit(self: &mut Machine, len: u64) Halt {
+        self.fail(.Access(Access { fault: .Uninit, write: false, offset: 0, len, size: 0 }))
+    }
+
+    /// The arena offset of an access of `len` bytes at `addr` with provenance `prov`.
+    pub(package) fn resolve(
+        self: &mut Machine,
+        addr: u64,
+        prov: u64,
+        len: u64,
+        write: bool,
+    ) Halt!u64 {
+        if prov == DIRECT { return Ok(addr - BASE) }
+        match self.image.memory.check(Ptr { addr, prov }, len, write) {
+            Ok(at) => Ok(at),
+            Err(fault) => {
+                var access = Access { fault, write, offset: 0, len, size: 0 }
+                if self.image.memory.object(prov) is Some(object) {
+                    access.offset = (addr as i128) - (object.addr as i128)
+                    access.size = object.size
+                }
+                Err(self.fail(.Access(access)))
+            },
+        }
+    }
+
+    // The value of an index: a register, a `usize` of the frame, a constant.
+    fn index_of(self: &mut Machine, source: IndexSrc) Halt!u64 {
+        match source {
+            .Const(n) => Ok(n),
+            .Reg(at) => {
+                let found = self.reg(at)
+                if not found.set { return Err(self.uninit(8)) }
+                Ok(found.bits.truncate(u64))
+            },
+            .Frame(offset) => {
+                let found = self.image.memory.load(self.block + offset - BASE, 8)
+                if not found.set { return Err(self.uninit(8)) }
+                Ok(found.bits.truncate(u64))
+            },
+        }
+    }
+
+    // Follows the place `index` to its address: (address, provenance).
+    fn walk(self: &mut Machine, index: u32) Halt!(u64, u64) {
+        let place = *(self.image.places.get(index as usize) ?? return Ok((0, 0)))
+        var addr = self.block + place.offset
+        var prov = DIRECT
+        let word = self.image.memory.word()
+        for at in place.first..(place.first + place.len) {
+            let step = *(self.image.steps.get(at as usize) ?? break)
+            match step.kind {
+                .Deref => {
+                    // A register root holds the pointer; else it is loaded from the address.
+                    var found = self.reg(place.local)
+                    if not place.reg or at > place.first {
+                        let from = self.resolve(addr, prov, word, false)?
+                        let loaded = self.image.memory.load(from, word)
+                        found = Reg { bits: loaded.bits, prov: loaded.prov, set: loaded.set }
+                    }
+                    if not found.set { return Err(self.uninit(word)) }
+                    addr = found.bits.truncate(u64)
+                    prov = found.prov
+                },
+                .Index(v) => {
+                    let i = self.index_of(v.index)?
+                    if i >= v.len { return Err(self.fail(.Index(Bounds { index: i, len: v.len }))) }
+                    addr +%= i *% v.stride
+                },
+                .SliceIndex(v) => {
+                    let from = self.resolve(addr, prov, 16, false)?
+                    let first = self.image.memory.load(from, word)
+                    let len = self.image.memory.load(from + 8, 8)
+                    if not first.set or not len.set { return Err(self.uninit(16)) }
+                    let i = self.index_of(v.index)?
+                    let count = len.bits.truncate(u64)
+                    if i >= count { return Err(self.fail(.Index(Bounds { index: i, len: count }))) }
+                    addr = first.bits.truncate(u64) +% i *% v.stride
+                    prov = first.prov
+                },
+                .Variant(v) => {
+                    let from = self.resolve(addr, prov, tag_bytes(v.read), false)?
+                    let held = self.read_tag(from, v.read)?
+                    if held != v.variant { return Err(self.fail(.Variant(held, v.variant))) }
+                },
+            }
+            addr +%= step.offset
+        }
+        Ok((addr, prov))
+    }
+
+    /// The arena offset of the `len` bytes of place `index`, checked for a read or a write.  A
+    /// write into a local of the running frame is counted against the memory limit.
+    pub(package) fn locate(self: &mut Machine, index: u32, len: u64, write: bool) Halt!u64 {
+        let (addr, prov) = self.walk(index)?
+        if write and prov == DIRECT {
+            let Some(place) = self.image.places.get(index as usize) else { return Ok(0) }
+            let local = place.local
+            self.charge(local)?
+        }
+        self.resolve(addr, prov, len, write)
+    }
+
+    // Counts the memory local of slot `slot` against the limit, once per life.
+    fn charge(self: &mut Machine, slot: u32) Halt!void {
+        let Some(info) = self.image.slots.get(slot as usize) else { return Ok() }
+        let footprint = info.footprint
+        let Some(state) = self.states.get_mut((self.sbase + info.ordinal) as usize) else {
+            return Ok()
+        }
+        if state.charged != 0 or footprint == 0 { return Ok() }
+        state.charged = footprint
+        self.used = self.used.saturating_add(footprint)
+        if self.used > self.quotas.memory { return Err(self.fail(.Limit(.Memory))) }
+        Ok()
+    }
+
+    /// Counts `bytes` more, or fewer, against the memory limit.
+    pub(package) fn account(self: &mut Machine, bytes: u64, more: bool) Halt!void {
+        if not more {
+            self.used = self.used.saturating_sub(bytes)
+            return Ok()
+        }
+        self.used = self.used.saturating_add(bytes)
+        if self.used > self.quotas.memory { return Err(self.fail(.Limit(.Memory))) }
+        Ok()
+    }
+
+    // A pointer to the place `index`: a local of the running frame becomes an object.
+    fn pointer_to(self: &mut Machine, index: u32) Halt!Val {
+        let (addr, prov) = self.walk(index)?
+        if prov != DIRECT { return Ok(Val { bits: addr as u128, prov }) }
+        let Some(place) = self.image.places.get(index as usize) else {
+            return Ok(Val { bits: 0, prov: 0 })
+        }
+        let slot = *(self.image.slots.get(place.local as usize)
+            ?? return Ok(Val { bits: 0, prov: 0 }))
+        let at = (self.sbase + slot.ordinal) as usize
+        var object = if self.states.get(at) is Some(state) { state.prov } else { 0 }
+        if object == 0 {
+            object = self.image.memory.new_object(self.block + slot.at, slot.size, .Local, true, 0)?
+            if self.states.get_mut(at) is Some(state) { state.prov = object }
+        }
+        Ok(Val { bits: addr as u128, prov: object })
+    }
+
+    // Ends the life of the memory local behind state `at`: pointers to it are stale, and it is
+    // counted no more.
+    fn end_local(self: &mut Machine, at: usize) void {
+        let Some(state) = self.states.get_mut(at) else { return }
+        let ended = *state
+        *state = LocalState { prov: 0, charged: 0 }
+        if ended.prov != 0 { self.image.memory.kill(ended.prov) }
+        self.used = self.used.saturating_sub(ended.charged)
+    }
+
+    // ---- scalars
+
+    /// Reads an operand as a scalar, with its written flag; a `move` leaves the source unwritten.
+    pub(package) fn read_any(self: &mut Machine, arg: Arg, scalar: Scalar) Halt!Reg {
+        let len = scalar.bytes as u64
+        match arg.tag {
+            .Reg => {
+                let found = self.reg(arg.at)
+                if arg.moved { self.set_reg(arg.at, Reg.UNSET) }
+                Ok(found)
+            },
+            .Imm => Ok(
+                Reg.of(*(self.image.imms.get(arg.at as usize) ?? &Val { bits: 0, prov: 0 })),
+            ),
+            .Place => {
+                let at = self.locate(arg.at, len, false)?
+                let found = self.load(at, scalar)?
+                if arg.moved { self.image.memory.mark(at, len, false) }
+                Ok(found)
+            },
+            .Abs => {
+                let addr = (self.image.imms.get(arg.at as usize) ?? &Val { bits: 0, prov: 0 }).bits
+                self.load(addr.truncate(u64) - BASE, scalar)
+            },
+        }
+    }
+
+    /// Reads an operand as a scalar that an operation uses: it must be written.
+    pub(package) fn read(self: &mut Machine, arg: Arg, scalar: Scalar) Halt!Val {
+        let found = self.read_any(arg, scalar)?
+        if not found.set { return Err(self.uninit(scalar.bytes as u64)) }
+        Ok(Val { bits: found.bits, prov: found.prov })
+    }
+
+    // The scalar at an arena offset in its stored form; a `bool` byte must be 0 or 1.
+    fn load(self: &mut Machine, at: u64, scalar: Scalar) Halt!Reg {
+        let loaded = self.image.memory.load(at, scalar.bytes as u64)
+        if loaded.set and scalar.kind == .Bool and loaded.bits > 1 {
+            return Err(self.fail(.Invalid))
+        }
+        Ok(Reg { bits: arith.wrap(scalar, loaded.bits), prov: loaded.prov, set: loaded.set })
+    }
+
+    // Writes a scalar at an arena offset: a pointer with its provenance, an unwritten one as
+    // unwritten bytes.
+    fn store(self: &mut Machine, at: u64, scalar: Scalar, value: Reg) void {
+        let len = scalar.bytes as u64
+        if not value.set {
+            self.image.memory.mark(at, len, false)
+        } else if scalar.kind == .Ptr {
+            self.image.memory.store_ptr(at, Ptr {
+                addr: value.bits.truncate(u64),
+                prov: value.prov
+            })
+        } else {
+            self.image.memory.store(at, len, value.bits)
+        }
+    }
+
+    /// Writes a scalar result.
+    pub(package) fn write(self: &mut Machine, dst: Dst, scalar: Scalar, value: Reg) Halt!void {
+        if dst.reg {
+            self.set_reg(dst.at, value)
+            return Ok()
+        }
+        let at = self.locate(dst.at, scalar.bytes as u64, true)?
+        self.store(at, scalar, value)
+        Ok()
+    }
+
+    // The arena offset of the bytes of an operand that is no scalar.
+    fn bytes_of(self: &mut Machine, arg: Arg, size: u64) Halt!u64 {
+        match arg.tag {
+            .Place => self.locate(arg.at, size, false),
+            .Abs => {
+                let addr = (self.image.imms.get(arg.at as usize) ?? &Val { bits: 0, prov: 0 }).bits
+                Ok(addr.truncate(u64).saturating_sub(BASE))
+            },
+            .Reg | .Imm => Ok(0),
+        }
+    }
+
+    /// Copies the operand of `part` to the arena offset `at`.
+    pub(package) fn put(self: &mut Machine, part: &Part, at: u64) Halt!void {
+        if part.size == 0 { return Ok() }
+        if part.scalar.is_some() {
+            let found = self.read_any(part.arg, part.scalar)?
+            self.store(at, part.scalar, found)
+            return Ok()
+        }
+        let from = self.bytes_of(part.arg, part.size)?
+        self.image.memory.move_bytes(at, from, part.size)
+        if part.arg.moved { self.image.memory.mark(from, part.size, false) }
+        Ok()
+    }
+
+    // The variant of the value at an arena offset.
+    fn read_tag(self: &mut Machine, at: u64, read: TagRead) Halt!u32 {
+        match read {
+            .Tag(bytes, cases) => {
+                let loaded = self.image.memory.load(at, bytes as u64)
+                if not loaded.set { return Err(self.uninit(bytes as u64)) }
+                if loaded.bits >= (cases as u128) { return Err(self.fail(.Invalid)) }
+                Ok(loaded.bits.truncate(u32))
+            },
+            .Niche(niche) => {
+                let loaded = self.image.memory.load(at + niche.offset, niche.bytes as u64)
+                if not loaded.set { return Err(self.uninit(niche.bytes as u64)) }
+                Ok(if loaded.bits == niche.value { NONE_CASE } else { SOME_CASE })
+            },
+        }
+    }
+
+    // ---- the loop
+
+    /// Runs until the entry function returns.
+    pub fn execute(self: &mut Machine, ctx: &Ctx, env: Env) Halt!void {
+        let limit = self.quotas.steps ?? u64.MAX
+        loop {
+            self.steps += 1
+            if self.steps > limit { return Err(self.fail(.Limit(.Steps))) }
+            if self.steps % CHECK_EVERY == 0 { ctx.check()? }
+            let op = *(self.image.ops.get(self.pc as usize)
+                ?? return Err(.Stopped(ctx.bug("interp: execution left the code"))))
+            self.pc += 1
+            match op {
+                .Nop => {},
+                .Copy(v) => {
+                    let found = self.read_any(v.src, v.scalar)?
+                    self.write(v.dst, v.scalar, found)?
+                },
+                .CopyBytes(v) => {
+                    let from = self.bytes_of(v.src, v.size)?
+                    let to = self.locate(v.dst, v.size, true)?
+                    self.image.memory.move_bytes(to, from, v.size)
+                    if v.src.moved { self.image.memory.mark(from, v.size, false) }
+                },
+                .Addr(v) => {
+                    let found = self.pointer_to(v.of)?
+                    self.write(v.dst, self.ptr_scalar(), Reg.of(found))?
+                },
+                .Slice(v) => self.slice(&v)?,
+                .Unary(v) => {
+                    let a = self.read(v.arg, v.scalar)?
+                    let bits = match arith.unary(v.op, v.scalar, a.bits) {
+                        Ok(bits) => bits,
+                        Err(e) => return Err(
+                            self.failed(ctx, env, e, .Sub, v.scalar, v.ty, 0, a.bits),
+                        ),
+                    }
+                    self.write(v.dst, v.scalar, Reg { bits, prov: 0, set: true })?
+                },
+                .Binary(v) => {
+                    let a = self.read(v.lhs, v.scalar)?
+                    let b = self.read(v.rhs, v.right)?
+                    let bits = match arith.binary(v.op, v.scalar, a.bits, b.bits) {
+                        Ok(bits) => bits,
+                        Err(e) => return Err(
+                            self.failed(ctx, env, e, v.op, v.scalar, v.ty, a.bits, b.bits),
+                        ),
+                    }
+                    let scalar = if v.op.is_comparison() { BOOL } else { v.scalar }
+                    // Arithmetic on a pointer's bits makes a number, not a pointer.
+                    self.write(v.dst, scalar, Reg { bits, prov: 0, set: true })?
+                },
+                .Cast(v) => self.cast(ctx, env, &v)?,
+                .Build(v) => self.build(&v)?,
+                .Repeat(v) => self.repeat(&v)?,
+                .Len(v) => {
+                    var len = v.array ?? 0
+                    if v.array is None {
+                        let at = self.locate(v.of, 16, false)?
+                        let found = self.load(at + 8, USIZE)?
+                        if not found.set { return Err(self.uninit(8)) }
+                        len = found.bits.truncate(u64)
+                    }
+                    self.write(v.dst, USIZE, Reg { bits: len as u128, prov: 0, set: true })?
+                },
+                .Discriminant(v) => {
+                    let at = self.locate(v.of, tag_bytes(v.read), false)?
+                    let held = self.read_tag(at, v.read)?
+                    self.write(v.dst, v.scalar, Reg { bits: held as u128, prov: 0, set: true })?
+                },
+                .Call(v) => self.call(ctx, env, &v)?,
+                .Intrinsic(_) | .MakeView(_) => return Err(
+                    .Stopped(ctx.unimplemented("this operation in the interpreter")),
+                ),
+                .Live(slot) => self.storage(slot),
+                .Dead(slot) => self.storage(slot),
+                .RefuseUnion => return Err(self.fail(.Union)),
+                .Goto(target) => { self.pc = target },
+                .Branch(v) => {
+                    let cond = self.read(v.cond, BOOL)?
+                    self.pc = if cond.bits != 0 { v.on_true } else { v.on_false }
+                },
+                .SwitchInt(v) => {
+                    let value = self.read(v.value, v.scalar)?
+                    self.pc = self.arm(v.first, v.len, value.bits) ?? v.default
+                },
+                .SwitchCase(v) => {
+                    let at = self.locate(v.of, tag_bytes(v.read), false)?
+                    let held = self.read_tag(at, v.read)?
+                    let target = self.arm(v.first, v.len, held as u128) ?? v.default
+                    self.pc = target ?? return Err(self.fail(.Invalid))
+                },
+                .Return => if self.leave()? { return Ok() },
+                .Unreachable => return Err(self.fail(.Unreachable)),
+            }
+        }
+    }
+
+    fn ptr_scalar(self: &Machine) Scalar {
+        Scalar { kind: .Ptr, bytes: self.image.memory.word().truncate(u8) }
+    }
+
+    // The target of the arm of a switch whose value is `value`.
+    fn arm(self: &Machine, first: u32, len: u32, value: u128) ?u32 {
+        for index in (first as usize)..((first + len) as usize) {
+            let arm = self.image.arms.get(index)?
+            if arm.value == value { return Some(arm.target) }
+        }
+        None
+    }
+
+    // The trap of an arithmetic failure.
+    fn failed(
+        self: &mut Machine,
+        ctx: &Ctx,
+        env: Env,
+        why: Failed,
+        op: BinaryOp,
+        scalar: Scalar,
+        ty: TypeId,
+        lhs: u128,
+        rhs: u128,
+    ) Halt {
+        _ = op
+        let values = Arith { ty, signed: scalar.kind == .Sint, lhs, rhs }
+        match why {
+            .Overflow => self.fail(.Overflow(values)),
+            .DivisorZero => self.fail(.DivisorZero(values)),
+            .DivisionOverflow => self.fail(.DivisionOverflow(values)),
+            .ShiftAmount => self.fail(.ShiftAmount(values)),
+            .Kind => .Stopped(ctx.bug("interp: an operator on a value it does not apply to")),
+        }
+    }
+
+    // `StorageLive` and `StorageDead`: the local holds no value, and pointers to it are stale.
+    fn storage(self: &mut Machine, index: u32) void {
+        let slot = *(self.image.slots.get(index as usize) ?? return)
+        if slot.reg {
+            self.set_reg(slot.at.truncate(u32), Reg.UNSET)
+            return
+        }
+        self.end_local((self.sbase + slot.ordinal) as usize)
+        self.image.memory.mark(self.block + slot.at - BASE, slot.size, false)
+    }
+
+    fn slice(self: &mut Machine, v: &SliceOp) Halt!void {
+        var first: Val = Val { bits: 0, prov: 0 }
+        var len = v.array ?? 0
+        if v.array is Some(_) {
+            first = self.pointer_to(v.of)?
+        } else {
+            let at = self.locate(v.of, 16, false)?
+            let loaded = self.load(at, self.ptr_scalar())?
+            let count = self.load(at + 8, USIZE)?
+            if not loaded.set or not count.set { return Err(self.uninit(16)) }
+            first = Val { bits: loaded.bits, prov: loaded.prov }
+            len = count.bits.truncate(u64)
+        }
+        var lo: u64 = 0
+        var hi = len
+        if v.lo is Some(bound) { lo = self.read(bound, USIZE)?.bits.truncate(u64) }
+        if v.hi is Some(bound) { hi = self.read(bound, USIZE)?.bits.truncate(u64) }
+        if lo > hi or hi > len { return Err(self.fail(.SliceBounds(SliceRange { lo, hi, len }))) }
+        let to = self.locate(v.dst, 16, true)?
+        let start = first.bits.truncate(u64) +% lo *% v.stride
+        self.image.memory.store_ptr(to, Ptr { addr: start, prov: first.prov })
+        self.image.memory.store(to + 8, 8, (hi - lo) as u128)
+        Ok()
+    }
+
+    fn build(self: &mut Machine, v: &BuildOp) Halt!void {
+        let to = self.locate(v.dst, v.size, true)?
+        // The bytes of another variant's payload are no part of the new value.
+        if not (v.tag is .None) { self.image.memory.mark(to, v.size, false) }
+        for index in v.first..(v.first + v.len) {
+            let part = *(self.image.parts.get(index as usize) ?? break)
+            self.put(&part, to + part.offset)?
+        }
+        match v.tag {
+            .None => {},
+            .Tag(bytes, value) => self.image.memory.store(to, bytes as u64, value as u128),
+            .Niche(niche) => self.image.memory.store(
+                to + niche.offset,
+                niche.bytes as u64,
+                niche.value,
+            ),
+        }
+        Ok()
+    }
+
+    fn repeat(self: &mut Machine, v: &RepeatOp) Halt!void {
+        let stride = v.part.size
+        let to = self.locate(v.dst, stride.saturating_mul(v.count), true)?
+        if stride == 0 or v.count == 0 { return Ok() }
+        self.put(&v.part, to)?
+        // Each pass doubles what is filled, copying it onto what follows.
+        var filled: u64 = 1
+        while filled < v.count {
+            let more = if filled < v.count - filled { filled } else { v.count - filled }
+            self.image.memory.move_bytes(to + filled * stride, to, more * stride)
+            filled += more
+        }
+        Ok()
+    }
+
+    fn cast(self: &mut Machine, ctx: &Ctx, env: Env, v: &CastCode) Halt!void {
+        let a = self.read(v.arg, v.source)?
+        var out = Reg { bits: a.bits, prov: 0, set: true }
+        let refuse_addresses = env.mode == .CompileTime
+        match v.kind {
+            .IntWiden => if v.source.kind == .Sint and
+                v.target.kind == .Uint and
+                a.bits.bit_cast(i128) < 0 {
+                return Err(self.fail(.RangeFit(Fit { ty: v.ty, signed: true, value: a.bits })))
+            },
+            .IntTruncate => { out.bits = arith.wrap(v.target, a.bits) },
+            .BoolToInt => {},
+            .EnumToInt => if v.aux != NO_AUX {
+                let number = self.image.imms.get((v.aux + a.bits.truncate(u64)) as usize)
+                out.bits = (number ?? return Err(self.fail(.Invalid))).bits
+            },
+            .IntToFloat => { out.bits = arith.int_to_float(v.source, v.target, a.bits) },
+            .FloatToInt => { out.bits = arith.float_to_int(v.source, v.target, a.bits) },
+            .FloatWiden | .FloatNarrow => {
+                out.bits = arith.of_f64(v.target, arith.to_f64(v.source, a.bits))
+            },
+            .BitCast | .PtrToInt | .IntToPtr => {
+                let from_ptr = v.source.kind == .Ptr
+                let to_ptr = v.target.kind == .Ptr
+                if refuse_addresses and from_ptr != to_ptr and (from_ptr or a.bits != 0) {
+                    return Err(self.fail(.Address))
+                }
+                out.bits = arith.wrap(v.target, a.bits)
+                if from_ptr and to_ptr { out.prov = a.prov }
+            },
+            .ToRange => if v.aux != NO_AUX {
+                let lo = (self.image.imms.get(v.aux as usize) ?? &Val { bits: 0, prov: 0 }).bits
+                let hi = (self.image.imms.get((v.aux + 1) as usize)
+                    ?? &Val { bits: 0, prov: 0 }).bits
+                let value = a.bits.bit_cast(i128)
+                if value < lo.bit_cast(i128) or value >= hi.bit_cast(i128) {
+                    let signed = v.source.kind == .Sint
+                    return Err(self.fail(.RangeFit(Fit { ty: v.ty, signed, value: a.bits })))
+                }
+            },
+            .ArrayToSlice => {
+                let to = self.locate(v.dst.at, 16, true)?
+                self.image.memory.store_ptr(to, Ptr { addr: a.bits.truncate(u64), prov: a.prov })
+                self.image.memory.store(to + 8, 8, v.aux as u128)
+                return Ok()
+            },
+            .Distinct |
+                .FromRange |
+                .RefToRaw |
+                .PtrToPtr |
+                .MutToShared |
+                .SliceToPtr |
+                .FnToPtr => {
+                out.prov = a.prov
+            },
+        }
+        self.write(v.dst, v.target, out)
+    }
+
+    // ---- calls
+
+    fn call(self: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp) Halt!void {
+        let link = match v.callee {
+            .Direct(link) => link,
+            .Indirect(target) => {
+                let found = self.read(target, self.ptr_scalar())?
+                let object = self.image.memory.object(found.prov) ?? return Err(self.fail(.Callee))
+                if not (object.kind == .Function) { return Err(self.fail(.Callee)) }
+                object.extra
+            },
+            .Method(_) => return Err(.Stopped(ctx.unimplemented("views in the interpreter"))),
+        }
+        if self.body(ctx, env, link)? is Some(func) { return self.invoke(func, v) }
+        let Some(found) = self.image.links.get(link as usize) else { return Ok() }
+        match found.state {
+            .Extern => if env.mode == .CompileTime { return Err(self.fail(.Extern(found.name))) },
+            _ => {},
+        }
+        Err(.Stopped(ctx.unimplemented("host calls in the interpreter")))
+    }
+
+    // Calls the decoded function `func`: its frame, the arguments copied into its parameters.
+    fn invoke(self: &mut Machine, func: u32, v: &CallOp) Halt!void {
+        let code = *(self.image.fns.get(func as usize) ?? return Ok())
+        // The callee's frame is made beside the caller's, which the arguments are read from.
+        let regs = self.regs.len().truncate(u32)
+        let states = self.states.len()
+        self.regs.push_n(code.regs as usize, Reg.UNSET)?
+        self.states.push_n(code.memory_locals as usize, LocalState { prov: 0, charged: 0 })?
+        let block = self.image.memory.alloc_block(code.frame, code.align)?
+        for index in 0..v.len {
+            let part = *(self.image.parts.get((v.first + index) as usize) ?? break)
+            let slot = *(self.image.slots.get((code.slots + index) as usize) ?? break)
+            if slot.reg {
+                let found = self.read_any(part.arg, part.scalar)?
+                if self.regs.get_mut((regs as usize) + (slot.at as usize)) is Some(to) {
+                    *to = found
+                }
+            } else if slot.size > 0 {
+                self.put(&part, block + slot.at - BASE)?
+                if self.states.get_mut(states + (slot.ordinal as usize)) is Some(state) {
+                    state.charged = slot.footprint
+                }
+                self.account(slot.footprint, true)?
+            }
+        }
+        let saved = Frame {
+            func: self.func,
+            pc: self.pc,
+            regs: self.rbase,
+            states: self.sbase,
+            block: self.block,
+            dst: v.dst,
+        }
+        self.frames.push(saved)?
+        if self.frames.len() > (self.quotas.depth as usize) {
+            return Err(self.fail(.Limit(.Depth)))
+        }
+        self.func = func
+        self.pc = code.entry
+        self.rbase = regs
+        self.sbase = states.truncate(u32)
+        self.block = block
+        Ok()
+    }
+
+    // `Return`: true when the entry function returned.  The frame's locals end before the
+    // caller's destination is written, so a returned value is counted once.
+    fn leave(self: &mut Machine) Halt!bool {
+        let code = *(self.image.fns.get(self.func as usize) ?? return Ok(true))
+        let slot = *(self.image.slots.get((code.slots + code.params) as usize) ?? return Ok(true))
+        if self.frames.len() <= 1 { return Ok(true) }
+        let result = if slot.reg { self.reg(slot.at.truncate(u32)) } else { Reg.UNSET }
+        let from = self.block + slot.at - BASE
+        for at in (self.sbase as usize)..self.states.len() { self.end_local(at) }
+        let callee_regs = self.rbase
+        let callee_states = self.sbase
+        let callee_block = self.block
+        let caller = self.frames.pop() ?? return Ok(true)
+        self.func = caller.func
+        self.pc = caller.pc
+        self.rbase = caller.regs
+        self.sbase = caller.states
+        self.block = caller.block
+        if caller.dst is Some(dst) and slot.size > 0 {
+            if slot.scalar.is_some() and (slot.reg or dst.reg) {
+                let value = if slot.reg { result } else { self.load(from, slot.scalar)? }
+                self.write(dst, slot.scalar, value)?
+            } else {
+                let to = self.locate(dst.at, slot.size, true)?
+                self.image.memory.move_bytes(to, from, slot.size)
+            }
+        }
+        self.image.memory.free_block(callee_block, code.frame, code.align)
+        self.regs.truncate(callee_regs as usize)
+        self.states.truncate(callee_states as usize)
+        Ok(false)
+    }
+}
+
+// The bytes a tag read touches, from the value's first byte.
+fn tag_bytes(read: TagRead) u64 {
+    match read {
+        .Tag(bytes, _) => bytes as u64,
+        .Niche(niche) => niche.offset + (niche.bytes as u64),
+    }
+}
