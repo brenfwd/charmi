@@ -1,0 +1,250 @@
+// project.roots: where a package's modules are found.
+//
+// Exports: `SourceRoots`, `SourceRoot`, `RootKind`, `DepRoot`, `source_roots`.
+//
+// The lookup order is the specification's (7.6): the package's own roots, the `[source] path` entries, the
+// roots given on the command line, the roots of the direct dependencies, the standard library; the first root
+// that holds a module wins.  A root of a dependency mounts its modules below the dependency's name (and, for a
+// git dependency, below its reverse-DNS identifier too); the standard library mounts below `std`; the others
+// are unprefixed.  Paths are joined and normalized text; whether a directory exists is the loader's business.
+
+import base.stop.Stop
+import project.kit.Kit
+import project.manifest.Manifest
+import source.loader.normalize
+import std.mem
+import std.toml.Text
+
+/// What a root is, which fixes how its modules are named.
+pub const RootKind = enum {
+    /// the package's own source root (`[source] roots`, default `src`)
+    Own,
+    /// the package's `tests/` directory, for its tests only
+    Tests,
+    /// an entry of `[source] path`
+    SearchPath,
+    /// a `-I DIR` of the command line
+    Extra,
+    /// a root of a direct dependency
+    Dependency,
+    /// the standard library
+    Std,
+}
+
+/// One source root, in lookup order.
+pub const SourceRoot = struct {
+    pub kind: RootKind,
+    /// The directory (joined and normalized), a run of the table's pool.
+    pub dir: Text,
+    /// The name its modules are mounted under: the dependency's name or `std`; empty for the unprefixed roots.
+    pub mount: Text,
+    /// The reverse-DNS identifier it is also mounted under (a git dependency's), else empty.
+    pub id: Text,
+}
+
+/// A direct dependency as the driver found it: where its package is, and its manifest.
+pub const DepRoot = struct {
+    /// The dependency's key in the manifest.
+    pub name: []u8,
+    /// Its reverse-DNS identifier, for a git dependency.
+    pub id: ?[]u8,
+    /// The directory of the package.
+    pub dir: []u8,
+    pub manifest: &Manifest,
+}
+
+/// The roots of one package, in lookup order.
+pub const SourceRoots = linear struct {
+    pool: List(u8),
+    roots: List(SourceRoot),
+
+    /// Releases the table.
+    pub fn deinit(self: SourceRoots) void {
+        let SourceRoots { pool, roots } = self
+        pool.deinit()
+        roots.deinit()
+    }
+
+    /// The roots, in lookup order.
+    pub fn list(self: &SourceRoots) []SourceRoot { self.roots.as_slice() }
+
+    /// The bytes of a text of the table.
+    pub fn bytes(self: &SourceRoots, t: Text) []u8 {
+        let a = t.start as usize
+        self.pool.as_slice().slice(a, a + (t.len as usize)) ?? ""
+    }
+
+    fn add(self: &mut SourceRoots, kind: RootKind, dir: []u8, mount: []u8, id: []u8) Stop!void {
+        let d = self.keep(dir)?
+        let m = self.keep(mount)?
+        let i = self.keep(id)?
+        self.roots.push(SourceRoot { kind, dir: d, mount: m, id: i })?
+    }
+
+    fn keep(self: &mut SourceRoots, s: []u8) Stop!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(Stop.OutOfMemory)
+        self.pool.extend_from_slice(s)?
+        Ok(Text { start, len: s.len.truncate(u32) })
+    }
+}
+
+/// The roots of the package whose manifest `m` is at `dir`.  `extra` are the `-I` directories, `deps` the
+/// direct dependencies that are in scope (the manifest's `[dependencies]`; with `tests` also its
+/// `[dev-dependencies]`), `std_dir` the standard library.
+pub fn source_roots(
+    alloc: Allocator,
+    m: &Manifest,
+    dir: []u8,
+    extra: [][]u8,
+    deps: []DepRoot,
+    std_dir: []u8,
+    tests: bool,
+) Stop!SourceRoots {
+    var table = SourceRoots { pool: List(u8).init(alloc), roots: List(SourceRoot).init(alloc) }
+    let built = fill(alloc, &mut table, m, dir, extra, deps, std_dir, tests)
+    match built {
+        Ok(_) => Ok(table),
+        Err(e) => {
+            table.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn fill(
+    alloc: Allocator,
+    table: &mut SourceRoots,
+    m: &Manifest,
+    dir: []u8,
+    extra: [][]u8,
+    deps: []DepRoot,
+    std_dir: []u8,
+    tests: bool,
+) Stop!void {
+    add_own(alloc, table, m, dir, .Own)?
+    if tests { add_joined(alloc, table, .Tests, dir, "tests", "", "")? }
+    for p in m.strs(m.source_path) {
+        add_joined(alloc, table, .SearchPath, dir, m.bytes(p), "", "")?
+    }
+    for e in extra { add_joined(alloc, table, .Extra, "", e, "", "")? }
+    for d in deps {
+        let id = d.id ?? ""
+        add_own_of(alloc, table, d.manifest, d.dir, d.name, id)?
+    }
+    add_joined(alloc, table, .Std, "", std_dir, "std", "")
+}
+
+// The roots `[source] roots` names (default `src`) below `dir`, unprefixed.
+fn add_own(
+    alloc: Allocator,
+    table: &mut SourceRoots,
+    m: &Manifest,
+    dir: []u8,
+    kind: RootKind,
+) Stop!void {
+    match m.source_roots {
+        Some(rows) => for r in m.strs(rows) {
+            add_joined(alloc, table, kind, dir, m.bytes(r), "", "")?
+        },
+        None => add_joined(alloc, table, kind, dir, "src", "", "")?,
+    }
+    Ok()
+}
+
+// A dependency's own roots, mounted below `name` (and `id`).
+fn add_own_of(
+    alloc: Allocator,
+    table: &mut SourceRoots,
+    m: &Manifest,
+    dir: []u8,
+    name: []u8,
+    id: []u8,
+) Stop!void {
+    match m.source_roots {
+        Some(rows) => for r in m.strs(rows) {
+            add_joined(alloc, table, .Dependency, dir, m.bytes(r), name, id)?
+        },
+        None => add_joined(alloc, table, .Dependency, dir, "src", name, id)?,
+    }
+    Ok()
+}
+
+fn add_joined(
+    alloc: Allocator,
+    table: &mut SourceRoots,
+    kind: RootKind,
+    dir: []u8,
+    rel: []u8,
+    mount: []u8,
+    id: []u8,
+) Stop!void {
+    var joined = List(u8).init(alloc)
+    defer joined.deinit()
+    if dir.len > 0 and not mem.starts_with(rel, "/") {
+        joined.extend_from_slice(dir)?
+        joined.push(b'/')?
+    }
+    joined.extend_from_slice(rel)?
+    let clean = normalize(alloc, joined.as_slice())?
+    defer clean.deinit()
+    table.add(kind, clean.as_slice(), mount, id)
+}
+
+fn describe(table: &SourceRoots, out: &mut List(u8)) AllocError!void {
+    for r in table.list() {
+        out.extend_from_slice(table.bytes(r.dir))?
+        if r.mount.len > 0 {
+            out.extend_from_slice(" as ")?
+            out.extend_from_slice(table.bytes(r.mount))?
+        }
+        if r.id.len > 0 {
+            out.extend_from_slice(" / ")?
+            out.extend_from_slice(table.bytes(r.id))?
+        }
+        out.push(b';')?
+    }
+    Ok()
+}
+
+test "roots come in the order of the specification" (alloc: Allocator) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let app = kit.parse(
+        "charmi.toml",
+        "[package]\nname = \"app\"\n[source]\npath = [\"../vendor/http/src\"]\n",
+        .Root,
+    )?
+    defer app.deinit()
+    var other = Kit.init(alloc)?
+    defer other.deinit()
+    let dep = other.parse(
+        "dep.toml",
+        "[package]\nname = \"http\"\n[source]\nroots = [\"lib\", \"gen\"]\n",
+        .Dependency,
+    )?
+    defer dep.deinit()
+    let deps = [
+        DepRoot {
+            name: "http",
+            id: Some("com.github.foo.http"),
+            dir: "/pkgs/http",
+            manifest: &dep.manifest
+        }
+    ]
+    let table = source_roots(
+        alloc,
+        &app.manifest,
+        "/work/app",
+        &["/inc"],
+        &deps,
+        "/opt/std",
+        false,
+    )?
+    defer table.deinit()
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    describe(&table, &mut out)?
+    let want =
+        "/work/app/src;/work/vendor/http/src;/inc;/pkgs/http/lib as http / com.github.foo.http;/pkgs/http/gen as http / com.github.foo.http;/opt/std as std;"
+    testing.expect_eq([]u8, want, out.as_slice())?
+}

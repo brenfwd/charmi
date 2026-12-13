@@ -1,0 +1,399 @@
+// jobs.locals: what each thread keeps for itself: its arenas, its fibers, its generator, its
+// counters, and the jobs running on its stack.
+//
+// Exports, inside jobs/ only (`pub(package)`): `Locals`, `Local`, `SEGMENT`.
+//
+// Only thread `i` touches `Local` number `i` (the model's per-thread `stack`), except the frame
+// list, which `lookup` reads under that thread's frame lock: a job's id names its thread and its
+// depth on that thread's stack, so `future_for` finds a running producer, or knows it has ended,
+// without a global table.
+
+import base.ctx.Scratch
+import base.stop.Stop
+import base.stop.fatal_bug
+import jobs.core.core_at
+import jobs.job.Job
+import jobs.job.JobId
+import jobs.pool.Class
+import jobs.pool.Config
+import jobs.pool.Pool
+import jobs.queues.next_random
+import jobs.record.retain
+import jobs.stats.Stats
+import jobs.stats.add_class
+import jobs.testkit.Fanned
+import jobs.testkit.Session
+import jobs.testkit.churn
+import jobs.testkit.run_in
+import std.collections.List
+import std.fiber
+import std.mem.Allocator
+import std.sync.Atomic
+import std.sync.Mutex
+import std.testing
+import std.thread
+import std.time.Clock
+
+// A thread's own reusable arenas, one per nesting depth of the jobs on its stack, and its generator.
+pub(package) const Local = linear struct {
+    scratches: List(usize),
+    // The sequence number of the next job it runs (part of its `JobId`).
+    next_seq: u64,
+    // The fibers `Job.grow_stack` runs on, made the first time the thread needs one.
+    fibers: ?fiber.Scheduler,
+    depth: usize,
+    // Heavy jobs on the thread's stack: a job above one runs under its permit.
+    heavy_frames: u32,
+    rng: u64,
+    stats: Stats,
+}
+
+/// The bytes of one `Job.grow_stack` segment (the fiber's stack, 16 KiB of it its own record).
+pub(package) const SEGMENT: usize = 1024 * 1024
+
+// A job running on a thread's stack: its id (0 once it ended) and its record.
+const Frame = struct {
+    id: u64,
+    rec: usize,
+}
+
+// How a `JobId` packs a thread and a depth below the sequence number.
+const ID_THREAD_BITS: u64 = 12
+const ID_THREAD_MASK: u64 = 0xfff
+const ID_DEPTH_BITS: u64 = 16
+const ID_DEPTH_MASK: u64 = 0xffff
+
+/// The per-thread data of a pool.
+pub(package) const Locals = linear struct {
+    alloc: Allocator,
+    list: List(Local),
+    // Per thread, the jobs running on its stack by depth, for `lookup`.
+    frames: List(Mutex(List(Frame))),
+
+    /// Fresh data for `threads` threads; schedules seeded from `seed`.
+    pub(package) fn init(alloc: Allocator, threads: u32, seed: u64) Stop!Locals {
+        var locals = Locals {
+            alloc,
+            list: List(Local).init(alloc),
+            frames: List(Mutex(List(Frame))).init(alloc)
+        }
+        if locals.fill(threads, seed) is Err(e) {
+            locals.deinit()
+            return Err(e)
+        }
+        Ok(locals)
+    }
+
+    fn fill(self: &mut Self, threads: u32, seed: u64) Stop!void {
+        for i in 0..threads {
+            var rng = seed ^ ((i as u64) *% 0x9e3779b97f4a7c15)
+            _ = next_random(&mut rng)
+            self.list.push(Local {
+                scratches: List(usize).init(self.alloc),
+                next_seq: 1,
+                fibers: None,
+                depth: 0,
+                heavy_frames: 0,
+                rng,
+                stats: Stats {},
+            })?
+            self.frames.push(Mutex(List(Frame)).init(List(Frame).init(self.alloc)))?
+        }
+        Ok()
+    }
+
+    /// Frees it: thread 0's fibers too (the workers closed their own before they ended).
+    pub(package) fn deinit(self: Self) void {
+        let Locals { alloc, list, frames } = self
+        let rest = for l in list.drain() { free_local(alloc, l) }
+        rest.free_empty()
+        let rest = for f in frames.drain() { f.into_inner().deinit() }
+        rest.free_empty()
+    }
+
+    // The data of thread `i`.
+    // SAFETY: only thread `i` calls it, and `i` is below the ceiling
+    pub(package) unsafe fn local(self: &Self, i: u32) *mut Local {
+        // SAFETY: the caller's guarantee; the list is never resized after `Pool.init`.
+        unsafe {
+            let r = self.list.get(i as usize)
+                ?? fatal_bug("a thread index beyond the pool's ceiling")
+            @bit_cast(*mut Local, r as *Local)
+        }
+    }
+
+    /// Thread `i`'s generator; thread `i` is the caller.
+    pub(package) fn rng(self: &Self, i: u32) &mut u64 {
+        // SAFETY: thread `i` is the caller.
+        unsafe { &mut (*self.local(i)).rng }
+    }
+
+    /// Whether a heavy job below the current one on thread `i`'s stack lends its permit.
+    pub(package) fn heavy_inherited(self: &Self, i: u32) bool {
+        // SAFETY: thread `i` is the caller.
+        unsafe { (*self.local(i)).heavy_frames } > 0
+    }
+
+    /// A heavy job starts (`entering`) or ends on thread `i`'s stack.
+    pub(package) fn mark_heavy(self: &Self, i: u32, entering: bool) void {
+        // SAFETY: thread `i` is the caller.
+        let local = unsafe { self.local(i) }
+        // SAFETY: as above.
+        unsafe { if entering { (*local).heavy_frames += 1 } else { (*local).heavy_frames -= 1 } }
+    }
+
+    /// Thread `i`'s nesting depth; thread `i` is the caller.
+    pub(package) fn depth(self: &Self, i: u32) usize {
+        // SAFETY: thread `i` is the caller.
+        unsafe { (*self.local(i)).depth }
+    }
+
+    /// Thread `i`'s nesting depth, and sets it to `depth` (one deeper while a job runs).
+    pub(package) fn swap_depth(self: &Self, i: u32, depth: usize) usize {
+        // SAFETY: thread `i` is the caller.
+        let local = unsafe { self.local(i) }
+        // SAFETY: as above.
+        unsafe {
+            let was = (*local).depth
+            (*local).depth = depth
+            was
+        }
+    }
+
+    // Registers the job `r` starting at `depth` on thread `i`; its id.  A thread or depth beyond what
+    // an id packs gets an id `lookup` never finds.
+    pub(package) fn enter_frame(self: &Self, i: u32, depth: usize, r: usize) u64 {
+        // SAFETY: thread `i` is the caller.
+        let local = unsafe { self.local(i) }
+        // SAFETY: as above.
+        let seq = unsafe {
+            let n = (*local).next_seq
+            (*local).next_seq = n + 1
+            n
+        }
+        let packed_depth = (depth as u64).min(ID_DEPTH_MASK)
+        let id = (seq << (ID_THREAD_BITS + ID_DEPTH_BITS)) |
+            (packed_depth << ID_THREAD_BITS) |
+            (i as u64)
+        let Some(frames) = self.frames.get(i as usize) else { return id }
+        var g = frames.lock()
+        let list = g.get_mut()
+        if depth < list.len() {
+            if list.get_mut(depth) is Some(f) { *f = Frame { id, rec: r } }
+        } else if depth == list.len() and
+            (depth as u64) < ID_DEPTH_MASK and
+            (i as u64) <= ID_THREAD_MASK {
+            _ = list.push(Frame { id, rec: r })
+        }
+        g.unlock()
+        id
+    }
+
+    // The job at `depth` on thread `i` ended.
+    pub(package) fn leave_frame(self: &Self, i: u32, depth: usize) void {
+        let Some(frames) = self.frames.get(i as usize) else { return }
+        var g = frames.lock()
+        if g.get_mut().get_mut(depth) is Some(f) { *f = Frame { id: 0, rec: 0 } }
+        g.unlock()
+    }
+
+    // The record of the running job `id`, with a reference the caller owns; None once it ended.
+    pub(package) fn lookup(self: &Self, id: u64) ?usize {
+        let thread = (id & ID_THREAD_MASK) as usize
+        let depth = ((id >> ID_THREAD_BITS) & ID_DEPTH_MASK) as usize
+        let frames = self.frames.get(thread)?
+        var g = frames.lock()
+        var found: ?usize = None
+        if g.get().get(depth) is Some(f) and f.id == id and id != 0 {
+            // SAFETY: a registered frame's record is live until its thread clears the frame, which
+            // takes this lock.
+            unsafe { retain(f.rec) }
+            found = Some(f.rec)
+        }
+        g.unlock()
+        found
+    }
+
+    // Thread `i`'s fiber scheduler, made the first time it is needed.
+    pub(package) fn fibers(self: &Self, i: u32, clock: &Clock) ?&fiber.Scheduler {
+        // SAFETY: thread `i` is the caller; its scheduler is its own and lives until it ends.
+        let local = unsafe { self.local(i) }
+        // SAFETY: as above; the clock outlives the pool.
+        unsafe {
+            if (*local).fibers is None {
+                let made = fiber.Scheduler.init(self.alloc, clock).ok()?
+                // The slot holds `None`: nothing is overwritten.
+                (&mut (*local).fibers as *mut ?fiber.Scheduler).write(Some(made))
+            }
+            match &(*local).fibers {
+                Some(f) => Some(f),
+                None => None,
+            }
+        }
+    }
+
+    // A worker ends: its scheduler is closed on its own thread.
+    pub(package) fn close_fibers(self: &Self, i: u32) void {
+        // SAFETY: thread `i` is the caller.
+        let local = unsafe { self.local(i) }
+        // SAFETY: as above.
+        let taken = unsafe { (&mut (*local).fibers as *mut ?fiber.Scheduler).read() }
+        // SAFETY: as above; the slot was just read out.
+        unsafe { (&mut (*local).fibers as *mut ?fiber.Scheduler).write(None) }
+        if taken is Some(f) { f.close() }
+    }
+
+    // Thread `i`'s arena for nesting depth `depth`, made the first time it is needed.
+    pub(package) fn scratch_at(self: &Self, i: u32, depth: usize) ?*mut Scratch {
+        // SAFETY: thread `i` is the caller.
+        let local = unsafe { self.local(i) }
+        // SAFETY: as above.
+        let list = unsafe { &mut (*local).scratches }
+        if list.get(depth) is Some(at) {
+            // SAFETY: a listed arena's address.
+            return Some(unsafe { @bit_cast(*mut Scratch, *at) })
+        }
+        let p = self.alloc.alloc_one(Scratch).ok()?
+        let Ok(s) = Scratch.init(self.alloc) else {
+            // SAFETY: `p` is fresh and unwritten.
+            unsafe { self.alloc.destroy(Scratch, p) }
+            return None
+        }
+        // SAFETY: `p` is fresh; it is kept in the list and freed by `Pool.deinit`.
+        unsafe { p.write(s) }
+        // SAFETY: an address only.
+        let at = unsafe { @bit_cast(usize, p) }
+        if list.push(at) is Err(_) {
+            // SAFETY: `p` holds the arena just written and is not listed.
+            unsafe {
+                p.read().deinit()
+                self.alloc.destroy(Scratch, p)
+            }
+            return None
+        }
+        Some(p)
+    }
+
+    // Adds one job's cost to thread `i`'s own counters.
+    pub(package) fn account(self: &Self, i: u32, class: Class, ns: u128, arena: usize) void {
+        // SAFETY: thread `i` is the caller.
+        let stats = unsafe { &mut (*self.local(i)).stats }
+        let c = stats.of_class(class)
+        c.jobs += 1
+        c.busy_ns = c.busy_ns.saturating_add(u64.try_from(ns) ?? u64.MAX)
+        c.peak_arena = c.peak_arena.max(arena)
+    }
+
+    /// Every thread's job costs added into `all`.  Between runs.
+    pub(package) fn add_costs(self: &Self, all: &mut Stats) void {
+        for local in self.list.as_slice() {
+            add_class(&mut all.ordinary, &local.stats.ordinary)
+            add_class(&mut all.heavy, &local.stats.heavy)
+        }
+    }
+
+    /// Whether every thread's fiber scheduler has no fiber left.  Between runs.
+    pub(package) fn fibers_idle(self: &Self) bool {
+        for local in self.list.as_slice() {
+            if &local.fibers is Some(f) and f.live() != 0 { return false }
+        }
+        true
+    }
+}
+
+fn free_local(alloc: Allocator, l: Local) void {
+    let Local { scratches, fibers, next_seq: _, depth: _, heavy_frames: _, rng: _, stats: _ } = l
+    for at in scratches.as_slice() {
+        // SAFETY: each listed arena was made by `scratch_at` and is no longer lent.
+        unsafe {
+            let p = @bit_cast(*mut Scratch, at)
+            p.read().deinit()
+            alloc.destroy(Scratch, p)
+        }
+    }
+    scratches.deinit()
+    // Thread 0's: the workers closed their own before they ended.
+    if fibers is Some(f) { f.close() }
+}
+
+// -- tests --------------------------------------------------------------------------------------
+
+test "each job gets its thread's arena reset, and its size is counted" (alloc: Allocator) {
+    defer let dirty = Atomic(u32).init(0)
+    let (_, stats) = run_in(alloc, Config.for_threads(2), void, fn |&dirty| (job) Stop!void {
+        job.scope(fn |&dirty| (s) Stop!void {
+            for _ in 0..100 {
+                s.spawn(fn |&dirty| (job) Stop!void {
+                    if job.ctx.scratch.used() != 0 { _ = dirty.fetch_add(1, .SeqCst) }
+                    _ = job.ctx.alloc().alloc(u64, 128)?
+                    Ok()
+                })?
+            }
+            Ok()
+        })
+    })?
+    testing.expect_eq(0u32, dirty.load(.SeqCst))?
+    expect stats.ordinary.peak_arena >= 1024
+}
+
+// How many plain frames `nest` runs on one segment before it grows the stack.
+const NEST_PER_SEGMENT: u32 = 50
+
+// Nests `n` calls deep: `NEST_PER_SEGMENT` plain recursive calls on each stack segment, then a
+// fresh segment for the next ones; the depth reached.
+@recursive(max_depth = 64)
+fn nest(job: &Job, n: u32, left: u32) Fanned!u32 {
+    if n == 0 { return Ok(0) }
+    if left == 0 {
+        let deeper = job.grow_stack(u32, fn |n| (job) Stop!u32 {
+            nest(job, n, NEST_PER_SEGMENT).ok().ok_or(Stop.Bug)
+        })
+        return deeper.ok().ok_or(Fanned.Failed)
+    }
+    Ok(nest(job, n - 1, left - 1)? + 1)
+}
+
+test "nesting 100,000 deep through grown stacks completes" (alloc: Allocator) {
+    let (depth, _) = run_in(alloc, Config.for_threads(2), u32, fn (job) Stop!u32 {
+        nest(job, 100000, NEST_PER_SEGMENT).ok().ok_or(Stop.Bug)
+    })?
+    testing.expect_eq(100000u32, depth)?
+}
+
+test "a wait on a grown stack sleeps or helps, and its segments are returned" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    for round in 0u64..200 {
+        let got = pool.run(u64, fn |round| (job) Stop!u64 {
+            job.grow_stack(u64, fn |round| (job) Stop!u64 {
+                defer let mine = job.future_for(u64, job.id(), 1)?
+                defer let helper = job.spawn_future(u64, .Ordinary, 2, fn |&mine| (job) Stop!u64 {
+                    match job.wait(u64, &mine) {
+                        .Done(v) => Ok(*v * 2),
+                        .Cycle(_) => Err(.Bug),
+                        .Stopped(e) => Err(e),
+                    }
+                })?
+                // Parts this job's waiters may help with, from the segment.
+                job.scope(fn |round| (s) Stop!void {
+                    for k in 0u64..8 {
+                        s.spawn(fn |round, k| (job) Stop!void {
+                            _ = churn(round + k, 500)
+                            job.ctx.check()
+                        })?
+                    }
+                    Ok()
+                })?
+                mine.complete(round)
+                match job.wait(u64, &helper) {
+                    .Done(v) => Ok(*v),
+                    .Cycle(_) => Err(.Bug),
+                    .Stopped(e) => Err(e),
+                }
+            })
+        })?
+        testing.expect_eq(round * 2, got)?
+    }
+    // SAFETY: between runs no thread touches its local data.
+    testing.expect(unsafe { core_at(pool.core) }.locals.fibers_idle())?
+}

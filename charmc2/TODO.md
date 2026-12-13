@@ -54,6 +54,8 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
 - `gen_write` and `gen_read` outside a generator, and `c_layout` of a type that does not fit the target, are
   compile errors (today: nothing, a run-time stop, and zeros).
 - `charmi help build` says the leak check applies to every form of `main` that takes the environment.
+- The too-large-type diagnostic names the limit the compiler has (sizes of 2^61 bytes and up are refused, on
+  every target), not `isize.MAX`.
 
 ## After the flip (changes of behaviour that wait until the old compiler is gone, because the corpus must pass
 on both until then)
