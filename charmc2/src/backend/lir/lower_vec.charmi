@@ -1,0 +1,587 @@
+// backend.lir.lower_vec: vectors, lane by lane.
+//
+// Exports, each imported by name (`import backend.lir.lower_vec.binary`): `unary`, `binary`,
+// `cast`, `lift`, `vector`; for the lowering alone.
+//
+// A numeric vector is its lanes in memory (10.4), worked on one lane at a time with the scalar
+// instructions: vector code of full quality is the LLVM back end's.  A mask (`Vector(N, bool)`)
+// is one integer register, lane k in bit k and the bits above the lanes zero; its lane is read as
+// a `bool` (an `i8` of 0 or 1) and written by setting its bit.  Every lane of the operands is read
+// before any lane of the result is written, so the result may be an operand.  A lane computes
+// exactly what the scalar operation computes: an overflow traps at the operator's site as it does
+// for a scalar.
+
+import backend.lir.inst.Addr
+import backend.lir.inst.Class
+import backend.lir.inst.Cond
+import backend.lir.inst.FloatBinaryOp
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower_check
+import backend.lir.lower_checked
+import backend.lir.lower_intrinsic
+import backend.lir.lower_mem
+import backend.lir.lower_ops
+import backend.lir.lower_rep.signed_kind
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.InstId as CirInst
+import cir.ids.PlaceId
+import cir.inst.Binary
+import cir.inst.BinaryOp as CirBinaryOp
+import cir.inst.Cast
+import cir.inst.Intrinsic
+import cir.inst.IntrinsicOp
+import cir.inst.Operand
+import cir.inst.Unary
+import types.key.TypeId
+
+// What the lowering needs of a vector type, or of an array read as one.
+const Lanes = struct {
+    lane: TypeId,
+    count: u32,
+    // The bytes from one lane to the next when the lanes are in memory.
+    size: u64,
+    class: Class,
+    signed: bool,
+    // The class of the register of a mask, `None` for lanes in memory.
+    mask: ?Class,
+}
+
+// Where the lanes of a vector are.
+const Held = enum {
+    // In memory, from this address.
+    Mem(Addr),
+    // A bit each in this register.
+    Bits(VReg),
+}
+
+// A vector read or written lane by lane.
+const Vec = struct {
+    lanes: Lanes,
+    held: Held,
+}
+
+// The lanes of the vector type `ty`.
+fn lanes_of(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!Lanes {
+    let .Vector(vector) = l.env.types.key(ty) else {
+        return Err(ctx.bug("lir.lower: lanes of no vector"))
+    }
+    let lane = lower_mem.info(l, ctx, vector.of)?
+    let .Reg(class) = lane.rep else { return Err(ctx.bug("lir.lower: a lane held in memory")) }
+    let whole = lower_mem.info(l, ctx, ty)?
+    let mask = if whole.rep is .Reg(bits) { Some(bits) } else { None }
+    Ok(Lanes {
+        lane: vector.of,
+        count: vector.lanes as u32,
+        size: lane.layout.size,
+        class,
+        signed: signed_kind(lane.int),
+        mask,
+    })
+}
+
+// The vector `operand`, to read.
+fn source(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!Vec {
+    let lanes = lanes_of(l, ctx, lower_mem.operand_type(l, ctx, operand)?)?
+    let held = if lanes.mask is Some(_) {
+        Held.Bits(lower_mem.read_reg(l, ctx, operand)?)
+    } else {
+        Held.Mem(lower_mem.read_mem(l, ctx, operand)?)
+    }
+    Ok(Vec { lanes, held })
+}
+
+// The vector `dst`, to write with `put` and then `close`.  `None` when it is never read.
+fn sink(l: &mut Lower, ctx: &Ctx, dst: PlaceId) Stop!?Vec {
+    let lanes = lanes_of(l, ctx, lower_mem.place_type(l, ctx, dst)?)?
+    if lanes.mask is Some(class) {
+        return Ok(Some(Vec { lanes, held: .Bits(l.b.iconst(class, 0)?) }))
+    }
+    let at = lower_mem.dest(l, ctx, dst)? ?? return Ok(None)
+    Ok(Some(Vec { lanes, held: .Mem(at) }))
+}
+
+// Lane `index` of `v`.
+fn get(l: &mut Lower, v: &Vec, index: u32) Stop!VReg {
+    match v.held {
+        .Mem(at) => {
+            let lane = lower_mem.plus(l, at, v.lanes.size * index as u64)?
+            l.b.load(v.lanes.class, v.lanes.class, .Zero, lane)
+        },
+        .Bits(bits) => {
+            let shifted = if index == 0 {
+                bits
+            } else {
+                l.b.binary(.Shr, bits, .Imm(lower_mem.small(index as u64)))?
+            }
+            let bit = l.b.binary(.And, shifted, .Imm(1))?
+            lower_ops.resize(l, bit, .I8, false)
+        },
+    }
+}
+
+// Sets lane `index` of `v`, which is being written, to `value`.
+fn put(l: &mut Lower, v: &mut Vec, index: u32, value: VReg) Stop!void {
+    match v.held {
+        .Mem(at) => {
+            let lane = lower_mem.plus(l, at, v.lanes.size * index as u64)?
+            l.b.store(v.lanes.class, lane, .Reg(value))
+        },
+        .Bits(bits) => {
+            let wide = lower_ops.resize(l, value, l.b.class_of(bits), false)?
+            let bit = if index == 0 {
+                wide
+            } else {
+                l.b.binary(.Shl, wide, .Imm(lower_mem.small(index as u64)))?
+            }
+            v.held = .Bits(l.b.binary(.Or, bits, .Reg(bit))?)
+            Ok()
+        },
+    }
+}
+
+// Writes `values`, lane by lane, to `dst`.
+fn put_all(l: &mut Lower, ctx: &Ctx, dst: PlaceId, values: []VReg) Stop!void {
+    var out = sink(l, ctx, dst)? ?? return Ok()
+    for (index, value) in values.enumerate() { put(l, &mut out, index.truncate(u32), value)? }
+    close(l, ctx, dst, &out)
+}
+
+// Ends the writing of `v` to `dst`: a mask's register is written.
+fn close(l: &mut Lower, ctx: &Ctx, dst: PlaceId, v: &Vec) Stop!void {
+    if v.held is .Bits(bits) { return lower_mem.write(l, ctx, dst, .Reg(bits)) }
+    Ok()
+}
+
+// The value of a scalar `operand` once per lane, or the lanes of a vector one.
+fn lanes_or_splat(
+    l: &mut Lower,
+    ctx: &Ctx,
+    operand: &Operand,
+    count: u32,
+    out: &mut List(VReg),
+) Stop!void {
+    if l.env.types.key(lower_mem.operand_type(l, ctx, operand)?) is .Vector(_) {
+        let v = source(l, ctx, operand)?
+        for index in 0..count { out.push(get(l, &v, index)?)? }
+        return Ok()
+    }
+    let value = lower_mem.read_reg(l, ctx, operand)?
+    for _ in 0..count { out.push(value)? }
+    Ok()
+}
+
+// -- operators ----------------------------------------------------------------------------
+
+/// `d = op a` on a vector.
+pub fn unary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Unary) Stop!void {
+    let a = source(l, ctx, &v.arg)?
+    defer var results = List(VReg).init(ctx.alloc())
+    for index in 0..a.lanes.count {
+        let lane = get(l, &a, index)?
+        let result = match v.op {
+            .Not => l.b.binary(.Xor, lane, .Imm(1))?,
+            .BitNot => l.b.unary(.Not, lane)?,
+            .Neg => if a.lanes.class.is_float() {
+                l.b.float_unary(.Fneg, lane)?
+            } else if lower_ops.overflow_traps(l, ctx, id)? {
+                let site = l.trap_site(ctx, id, .Negation)?
+                l.b.trap_arith(.Neg, a.lanes.signed, lane, None, site)?
+            } else {
+                l.b.unary(.Neg, lane)?
+            },
+        }
+        results.push(result)?
+    }
+    put_all(l, ctx, v.dst, results.as_slice())
+}
+
+/// `d = a op b` on vectors; a shift's amount may be one scalar for every lane.
+pub fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
+    let a = source(l, ctx, &v.lhs)?
+    let lanes = a.lanes
+    defer var rights = List(VReg).init(ctx.alloc())
+    lanes_or_splat(l, ctx, &v.rhs, lanes.count, &mut rights)?
+    defer var results = List(VReg).init(ctx.alloc())
+    for index in 0..lanes.count {
+        let left = get(l, &a, index)?
+        let right = *(rights.get(index as usize)
+            ?? return Err(ctx.bug("lir.lower: a missing lane")))
+        results.push(lane_op(l, ctx, id, v.op, &lanes, left, right)?)?
+    }
+    put_all(l, ctx, v.dst, results.as_slice())
+}
+
+// One lane of a vector operator.
+fn lane_op(
+    l: &mut Lower,
+    ctx: &Ctx,
+    id: CirInst,
+    op: CirBinaryOp,
+    lanes: &Lanes,
+    a: VReg,
+    b: VReg,
+) Stop!VReg {
+    if op.is_comparison() {
+        return l.b.cmp_set(.I8, lower_ops.condition(op, lanes.class, lanes.signed), a, .Reg(b))
+    }
+    if lanes.class.is_float() {
+        let float_op = match op {
+            .Add => FloatBinaryOp.Fadd,
+            .Sub => FloatBinaryOp.Fsub,
+            .Mul => FloatBinaryOp.Fmul,
+            .Div => FloatBinaryOp.Fdiv,
+            _ => return Err(ctx.bug("lir.lower: an operator float lanes do not have")),
+        }
+        return l.b.float_binary(float_op, a, b)
+    }
+    let amount = op == .Shl or op == .Shr or op == .ShlMask or op == .ShrMask
+    let right = if amount { lower_ops.resize(l, b, lanes.class, false)? } else { b }
+    match op {
+        .Div | .Rem => lower_check.check_division(l, ctx, id, a, right, lanes.signed)?,
+        .Shl | .Shr => lower_check.check_shift(l, ctx, id, right, lanes.class.bits())?,
+        _ => {},
+    }
+    if lower_ops.checked_op(op) is Some((trap, operator)) and
+        lower_ops.overflow_traps(l, ctx, id)? {
+        let site = l.trap_site(ctx, id, operator)?
+        return l.b.trap_arith(trap, lanes.signed, a, Some(.Reg(right)), site)
+    }
+    l.b.binary(lower_ops.int_op(ctx, op, lanes.signed)?, a, .Reg(right))
+}
+
+/// A conversion of every lane of a vector.
+pub fn cast(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    let a = source(l, ctx, &v.arg)?
+    let to = lanes_of(l, ctx, lower_mem.place_type(l, ctx, v.dst)?)?
+    defer var results = List(VReg).init(ctx.alloc())
+    for index in 0..a.lanes.count {
+        let lane = get(l, &a, index)?
+        results.push(lower_ops.cast_kernel(l, ctx, v.kind, lane, a.lanes.lane, to.lane)?)?
+    }
+    put_all(l, ctx, v.dst, results.as_slice())
+}
+
+/// A scalar method of the float, bit and `int` tables on vectors: each lane as the scalar one.
+/// A checked one is `None` when any lane has no result.
+pub fn lift(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let first = source(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?
+    let count = first.lanes.count
+    // The lanes of every operand, operand by operand.
+    defer var operands = List(VReg).init(ctx.alloc())
+    for operand in v.args { lanes_or_splat(l, ctx, &operand, count, &mut operands)? }
+    let out = lower_intrinsic.dst(ctx, v)?
+    let out_class = lane_class_of_result(l, ctx, out, &first.lanes)?
+    defer var results = List(VReg).init(ctx.alloc())
+    var failed: ?VReg = None
+    defer var args = List(VReg).init(ctx.alloc())
+    for index in 0..count as usize {
+        args.clear()
+        for k in 0..v.args.len {
+            args.push(
+                *(operands.get(k * count as usize + index)
+                    ?? return Err(ctx.bug("lir.lower: a lane"))),
+            )?
+        }
+        let (result, flag) = lift_lane(l, ctx, v.op, args.as_slice(), &first.lanes, out_class)?
+        results.push(result)?
+        if flag is Some(lane_failed) {
+            failed = Some(
+                if failed is Some(before) {
+                    l.b.binary(.Or, before, .Reg(lane_failed))?
+                } else {
+                    lane_failed
+                },
+            )
+        }
+    }
+    let Some(any) = failed else { return put_all(l, ctx, out, results.as_slice()) }
+    let payload = lower_checked.write_tag(l, ctx, out, any)?
+    for (index, result) in results.as_slice().enumerate() {
+        let lane = lower_mem.plus(l, payload, first.lanes.size * index as u64)?
+        l.b.store(first.lanes.class, lane, .Reg(result))?
+    }
+    Ok()
+}
+
+// The class of a lane of what `out` holds: a vector, or an option of one.
+fn lane_class_of_result(l: &mut Lower, ctx: &Ctx, out: PlaceId, given: &Lanes) Stop!Class {
+    let ty = lower_mem.place_type(l, ctx, out)?
+    if l.env.types.key(ty) is .Vector(_) { return Ok(lanes_of(l, ctx, ty)?.class) }
+    Ok(given.class)
+}
+
+// One lane of a lifted method: its result, and for a checked one the flag that it has none.
+fn lift_lane(
+    l: &mut Lower,
+    ctx: &Ctx,
+    op: IntrinsicOp,
+    args: []VReg,
+    lanes: &Lanes,
+    out_class: Class,
+) Stop!(VReg, ?VReg) {
+    let a = *(args.get(0) ?? return Err(ctx.bug("lir.lower: a method without an operand")))
+    if lanes.class.is_float() { return Ok((lower_intrinsic.float_kernel(l, ctx, op, args)?, None)) }
+    match op {
+        .MathCountOnes |
+            .MathLeadingZeros |
+            .MathTrailingZeros |
+            .MathByteSwap |
+            .MathReverseBits => {
+            Ok((lower_intrinsic.bits_kernel(l, op, a, out_class)?, None))
+        },
+        _ => {
+            let b = *(args.get(1) ?? &a)
+            lower_checked.int_kernel(l, op, a, b, lanes.signed)
+        },
+    }
+}
+
+// -- the vector methods -------------------------------------------------------------------
+
+/// The `vec.*` methods.
+pub fn vector(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    match v.op {
+        .VecSplat => {
+            let out = lower_intrinsic.dst(ctx, v)?
+            let count = lanes_of(l, ctx, lower_mem.place_type(l, ctx, out)?)?.count
+            defer var values = List(VReg).init(ctx.alloc())
+            lanes_or_splat(l, ctx, lower_intrinsic.arg(ctx, v, 0)?, count, &mut values)?
+            put_all(l, ctx, out, values.as_slice())
+        },
+        .VecLane => lane(l, ctx, v),
+        .VecWithLane => with_lane(l, ctx, v),
+        .VecFromArray | .VecToArray | .VecLoad | .VecStore => transfer(l, ctx, v),
+        .VecSelect => select(l, ctx, v),
+        .VecAll | .VecAny | .VecCount | .VecToBits => mask_fact(l, ctx, v),
+        .VecShuffle => shuffle(l, ctx, v),
+        _ => reduce(l, ctx, v),
+    }
+}
+
+// `vec.lane(v, i)`: lane `i`, which the obligations have shown is below the lane count.
+fn lane(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let from = source(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?
+    let index = lower_mem.read_reg(l, ctx, lower_intrinsic.arg(ctx, v, 1)?)?
+    if lower_check.traps_here(l, ctx, .Index)? {
+        lower_check.check(
+            l,
+            ctx,
+            .Index,
+            .Uge,
+            index,
+            .Imm(lower_mem.small(from.lanes.count as u64)),
+        )?
+    }
+    let value = match from.held {
+        .Mem(at) => {
+            let lane = lower_mem.indexed(
+                l,
+                at,
+                lower_mem.widen(l, index, .I64, false)?,
+                from.lanes.size,
+            )?
+            l.b.load(from.lanes.class, from.lanes.class, .Zero, lane)?
+        },
+        .Bits(bits) => {
+            let amount = lower_ops.resize(l, index, l.b.class_of(bits), false)?
+            let shifted = l.b.binary(.Shr, bits, .Reg(amount))?
+            lower_ops.resize(l, l.b.binary(.And, shifted, .Imm(1))?, .I8, false)?
+        },
+    }
+    lower_mem.write(l, ctx, lower_intrinsic.dst(ctx, v)?, .Reg(value))
+}
+
+// `vec.with_lane(v, i, x)`: `v` with lane `i` replaced by `x`.
+fn with_lane(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let from = source(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?
+    let index = lower_mem.read_reg(l, ctx, lower_intrinsic.arg(ctx, v, 1)?)?
+    if lower_check.traps_here(l, ctx, .Index)? {
+        lower_check.check(
+            l,
+            ctx,
+            .Index,
+            .Uge,
+            index,
+            .Imm(lower_mem.small(from.lanes.count as u64)),
+        )?
+    }
+    let value = lower_mem.read_reg(l, ctx, lower_intrinsic.arg(ctx, v, 2)?)?
+    let out = lower_intrinsic.dst(ctx, v)?
+    match from.held {
+        .Mem(at) => {
+            let ty = lower_mem.place_type(l, ctx, out)?
+            let size = lower_mem.info(l, ctx, ty)?.layout.size
+            // Through a copy: the destination may be the source.
+            let copy = lower_mem.temp(l, ctx, ty)?
+            lower_mem.copy_mem(l, copy, at, size)?
+            let lane = lower_mem.indexed(
+                l,
+                copy,
+                lower_mem.widen(l, index, .I64, false)?,
+                from.lanes.size,
+            )?
+            l.b.store(from.lanes.class, lane, .Reg(value))?
+            let to = lower_mem.dest(l, ctx, out)? ?? return Ok()
+            lower_mem.copy_mem(l, to, copy, size)
+        },
+        .Bits(bits) => {
+            let class = l.b.class_of(bits)
+            let amount = lower_ops.resize(l, index, class, false)?
+            let one = l.b.iconst(class, 1)?
+            let place = l.b.binary(.Shl, one, .Reg(amount))?
+            let cleared = l.b.binary(.And, bits, .Reg(l.b.unary(.Not, place)?))?
+            let bit = l.b.binary(.Shl, lower_ops.resize(l, value, class, false)?, .Reg(amount))?
+            lower_mem.write(l, ctx, out, .Reg(l.b.binary(.Or, cleared, .Reg(bit))?))
+        },
+    }
+}
+
+// `vec.from_array`, `vec.to_array`, `vec.load`, `vec.store`: the lanes between a vector and
+// elements in memory.  A numeric vector's bytes are its elements'; a mask's lane is a `bool`
+// element of its own.
+fn transfer(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let vector_operand = if v.op == .VecStore { 1usize } else { 0 }
+    let vector_ty = if v.op == .VecFromArray or v.op == .VecLoad {
+        lower_mem.place_type(l, ctx, lower_intrinsic.dst(ctx, v)?)?
+    } else {
+        lower_mem.operand_type(l, ctx, lower_intrinsic.arg(ctx, v, vector_operand)?)?
+    }
+    let lanes = lanes_of(l, ctx, vector_ty)?
+    let elements = match v.op {
+        .VecLoad | .VecStore => Addr.at(
+            .Reg(lower_mem.read_reg(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?),
+            0,
+        ),
+        .VecFromArray => lower_mem.read_mem(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?,
+        _ => lower_mem.dest(l, ctx, lower_intrinsic.dst(ctx, v)?)? ?? return Ok(),
+    }
+    let into_vector = v.op == .VecFromArray or v.op == .VecLoad
+    if lanes.mask is None {
+        let size = lanes.size * lanes.count as u64
+        if into_vector {
+            let to = lower_mem.dest(l, ctx, lower_intrinsic.dst(ctx, v)?)? ?? return Ok()
+            return lower_mem.copy_mem(l, to, elements, size)
+        }
+        let from = lower_mem.read_mem(l, ctx, lower_intrinsic.arg(ctx, v, vector_operand)?)?
+        return lower_mem.copy_mem(l, elements, from, size)
+    }
+    var bools = lanes
+    bools.mask = None
+    let array = Vec { lanes: bools, held: .Mem(elements) }
+    if into_vector {
+        defer var values = List(VReg).init(ctx.alloc())
+        for index in 0..lanes.count { values.push(get(l, &array, index)?)? }
+        return put_all(l, ctx, lower_intrinsic.dst(ctx, v)?, values.as_slice())
+    }
+    let mask = source(l, ctx, lower_intrinsic.arg(ctx, v, vector_operand)?)?
+    var to = array
+    for index in 0..lanes.count { put(l, &mut to, index, get(l, &mask, index)?)? }
+    Ok()
+}
+
+// `vec.select(m, a, b)`: lane k of `a` where lane k of `m` is set, else of `b`.
+fn select(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let mask = source(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?
+    let a = source(l, ctx, lower_intrinsic.arg(ctx, v, 1)?)?
+    let b = source(l, ctx, lower_intrinsic.arg(ctx, v, 2)?)?
+    defer var results = List(VReg).init(ctx.alloc())
+    for index in 0..a.lanes.count {
+        let set = get(l, &mask, index)?
+        let then = get(l, &a, index)?
+        let otherwise = get(l, &b, index)?
+        results.push(l.b.select(.Ne, set, .Imm(0), then, otherwise)?)?
+    }
+    put_all(l, ctx, lower_intrinsic.dst(ctx, v)?, results.as_slice())
+}
+
+// `vec.all`, `vec.any`, `vec.count`, `vec.to_bits` of a mask.
+fn mask_fact(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let mask = source(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?
+    let .Bits(bits) = mask.held else { return Err(ctx.bug("lir.lower: a mask in memory")) }
+    let class = l.b.class_of(bits)
+    let out = lower_intrinsic.dst(ctx, v)?
+    let out_class = lower_mem.reg_class(l, ctx, lower_mem.place_type(l, ctx, out)?)?
+    let result = match v.op {
+        .VecAll => {
+            let every = every_lane(mask.lanes.count, class)
+            l.b.cmp_set(.I8, .Eq, bits, lower_mem.imm_or_reg(l, class, every)?)?
+        },
+        .VecAny => l.b.cmp_set(.I8, .Ne, bits, .Imm(0))?,
+        .VecCount => lower_ops.resize(l, l.b.unary(.Popcnt, bits)?, out_class, false)?,
+        _ => lower_ops.resize(l, bits, out_class, false)?,
+    }
+    lower_mem.write(l, ctx, out, .Reg(result))
+}
+
+// The mask of `count` lanes with every lane set, as the bits of `class`.
+fn every_lane(count: u32, class: Class) i64 {
+    if count >= 64 { return -1 }
+    var bits: u64 = 0
+    for _ in 0..count { bits = bits << 1 | 1 }
+    lower_mem.cut(bits.bit_cast(i64), class)
+}
+
+// `vec.shuffle(a, b, picks)`: lane k is lane `picks[k]` of `a` followed by `b`.
+fn shuffle(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let a = source(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?
+    let b = source(l, ctx, lower_intrinsic.arg(ctx, v, 1)?)?
+    let .Const(picks) = *lower_intrinsic.arg(ctx, v, 2)? else {
+        return Err(ctx.bug("lir.lower: shuffle indexes that are not a constant"))
+    }
+    let .Aggregate(indexes) = l.env.types.pool.value_key(picks) else {
+        return Err(ctx.bug("lir.lower: shuffle indexes that are not an array"))
+    }
+    defer var results = List(VReg).init(ctx.alloc())
+    for pick in indexes.elems {
+        let .Int(number) = l.env.types.pool.value_key(pick) else {
+            return Err(ctx.bug("lir.lower: a shuffle index that is not an integer"))
+        }
+        let from = number.bits.truncate(u32)
+        let value = if from < a.lanes.count {
+            get(l, &a, from)?
+        } else {
+            get(l, &b, from - a.lanes.count)?
+        }
+        results.push(value)?
+    }
+    put_all(l, ctx, lower_intrinsic.dst(ctx, v)?, results.as_slice())
+}
+
+// `vec.reduce_*(v)`: the lanes combined in order.
+fn reduce(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let from = source(l, ctx, lower_intrinsic.arg(ctx, v, 0)?)?
+    let signed = from.lanes.signed
+    var total = get(l, &from, 0)?
+    for index in 1..from.lanes.count {
+        let next = get(l, &from, index)?
+        total = match v.op {
+            .VecReduceAddWrapping => l.b.binary(.Add, total, .Reg(next))?,
+            .VecReduceMulWrapping => l.b.binary(.Mul, total, .Reg(next))?,
+            .VecReduceAnd => l.b.binary(.And, total, .Reg(next))?,
+            .VecReduceOr => l.b.binary(.Or, total, .Reg(next))?,
+            .VecReduceXor => l.b.binary(.Xor, total, .Reg(next))?,
+            .VecReduceMin => l.b.select(
+                if signed { Cond.Slt } else { Cond.Ult },
+                next,
+                .Reg(total),
+                next,
+                total,
+            )?,
+            .VecReduceMax => l.b.select(
+                if signed { Cond.Slt } else { Cond.Ult },
+                total,
+                .Reg(next),
+                next,
+                total,
+            )?,
+            .VecReduceAdd => l.b.float_binary(.Fadd, total, next)?,
+            .VecReduceMul => l.b.float_binary(.Fmul, total, next)?,
+            .VecReduceMinimum => l.b.float_binary(.Fmin, total, next)?,
+            .VecReduceMaximum => l.b.float_binary(.Fmax, total, next)?,
+            _ => return Err(ctx.bug("lir.lower: a vector method that is not a reduction")),
+        }
+    }
+    lower_mem.write(l, ctx, lower_intrinsic.dst(ctx, v)?, .Reg(total))
+}

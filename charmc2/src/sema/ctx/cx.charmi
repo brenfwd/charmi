@@ -1,0 +1,815 @@
+// sema.ctx.cx: the state of one body check, and the door through which the checker's siblings
+// call back into the checker.
+//
+// Exports, each imported by name (`import sema.ctx.cx.Cx`): `Cx`, `Parts`, `Finished`,
+// `Expansion`, `Checker`, `Evaluator`, `Evaluated`, `CHECK_STACK`, `STEPS_PER_SEGMENT`.
+//
+// One `Cx` per check of one item: linear, made by `sema/body`'s job, ended by `finish` or
+// `abandon`.  It owns the `tt` builder (the item's tree, and while one is checked the tree of a
+// compile-time region), the job's diagnostics (`Buf.for_decl` of the item's stable
+// key: positions relative to the item), the source stack and the bindings of its locals
+// (`sema.ctx.sources`), the body and loop frames (`sema.ctx.frames`), the error accounting that
+// `checked` returns (filled by `sema/errset`), job-local memos of `lookup` and `member`, and the two
+// views plugged in by its maker: the `Checker` (`sema/body`) and the `Evaluator` (`sema/wire`).  It
+// borrows the job's `Db` (every fact about another declaration is a query) and two allocators:
+// `scratch` for what goes when the check ends, `tree` for the tree that outlives it.
+//
+// It checks nothing itself.  `pattern/`, `errset/` and `closure/` take `&mut Cx`, build their nodes
+// with it and check sub-expressions back through `value`, `place`, `block` and `convert`.
+//
+// RECURSION.  Every recursion of the checker passes through those four, whose one guard,
+// `descend`, is compiled `@recursive`: at most `NESTING` activations on one stack segment.  Every
+// `STEPS_PER_SEGMENT` nested steps the check continues on a fresh segment of the job
+// (`Job.grow_stack`), as the query engine does, so its depth is bounded by memory and never by a
+// limit a program can see.  A check starts on a segment of `CHECK_STACK` bytes.
+//
+// REGIONS.  A compile-time region inside a body is checked into a tree of its own:
+// `enter_region` starts a builder, the checker makes the region's nodes, `leave_region` finishes
+// that tree and hands it to the `Evaluator`; the outer tree gets one `Const`.  A region's value is
+// kept in the job by its syntax and the generation of the compile-time bindings (`bind` of a
+// `Const` starts a new one), so a region checked twice under the same bindings runs once.
+//
+// VIEWS.  The `Checker` and the `Evaluator` live in the `Cx` and are passed down; they are never
+// stored in the `Host` or in anything shared (a `dyn` is neither `Send` nor `Sync`).
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.stop.Stop
+import base.sym.Sym
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.LineAt
+import diag.diagnostic.message_of
+import index.scope
+import index.scope.ItemScopes
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Mode
+import sema.ctx.frames.Binding
+import sema.ctx.frames.BodyFrame
+import sema.ctx.frames.Frames
+import sema.ctx.frames.LoopFrame
+import sema.ctx.frames.LoopKind
+import sema.ctx.sources.SourceFrame
+import sema.ctx.sources.Sources
+import sema.queries.checked.Check
+import sema.queries.error_set.ErrorMember
+import sema.queries.host.Host
+import sema.queries.items.ItemSyntax
+import sema.queries.key.Item
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Meaning
+import sema.queries.lookup.Named
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.queries.member.Resolved
+import sema.query.db.Db
+import sema.tt.build.Builder
+import sema.tt.ids.BodyId
+import sema.tt.ids.DecId
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.OWN_SOURCE
+import sema.tt.ids.Origin
+import sema.tt.ids.PatId
+import sema.tt.ids.SourceId
+import sema.tt.ids.Syn
+import sema.tt.node
+import sema.tt.pat.Decision
+import sema.tt.pat.Pat
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import sema.tt.tree.Source
+import sema.tt.tree.Target
+import sema.tt.tree.Tree
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.tree.Syntax
+import types.classify.Types
+import types.display.Display
+import types.key.ERROR
+import types.key.TypeId
+import types.key.ValueId
+import types.pool.Pool
+
+/// The bytes of the stack segment a check starts on (`Job.grow_stack_sized`).
+pub const CHECK_STACK: usize = 1024 * 1024
+
+/// The nested steps of the checker on one stack segment before it continues on a fresh one:
+/// three quarters of `descend`'s bound, so that what a step adds outside the count stays within it.
+pub const STEPS_PER_SEGMENT: u32 = NESTING / 4 * 3
+
+// The activations of `descend` on one stack segment.
+const NESTING: u32 = 64
+
+/// The checker, implemented by `sema/body`.  Every method checks one piece of syntax (or converts
+/// one checked node) and gives the node it made; a failure is an `Error` node after a report.
+pub const Checker = interface {
+    /// The expression `at`, converted to `want`.
+    fn value(self: &Self, @noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId
+    /// The expression `at` as a place used for `access`; a value is given storage.
+    fn place(self: &Self, @noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId
+    /// The block `at`, with its scope, its value converted to `want`.
+    fn block(self: &Self, @noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId
+    /// The checked node `node`, converted to `want` by the coercion table.
+    fn convert(self: &Self, @noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!NodeId
+}
+
+/// What a compile-time region evaluated to.
+pub const Evaluated = enum {
+    /// Its frozen value.
+    Value(ValueId),
+    /// It failed; the evaluator reported why.
+    Failed,
+}
+
+/// Runs compile-time regions, implemented by `sema/wire`.
+pub const Evaluator = interface {
+    /// Lowers the region's tree, runs it in the interpreter through `cx`'s `Db` and freezes the
+    /// result; reports a failure into `cx`.  The tree is the evaluator's to free.
+    fn eval(self: &Self, @noescape cx: &mut Cx, tree: Tree) Stop!Evaluated
+}
+
+/// What a check is made from.
+pub const Parts = struct {
+    pub db: &Db(Host),
+    /// The code checked.
+    pub item: Item,
+    /// The stable key of the declaration the diagnostics are placed in.
+    pub key: Fingerprint,
+    /// The declaration's syntax, its scopes, and the module whose names it sees.
+    pub syntax: ItemSyntax,
+    pub scopes: ItemScopes,
+    pub module: DeclId,
+    pub mode: Mode,
+    pub checker: dyn &Checker,
+    pub evaluator: dyn &Evaluator,
+    /// Memory that goes when the check ends.
+    pub scratch: Allocator,
+    /// Memory of the tree, which outlives the check.
+    pub tree: Allocator,
+    /// Record what tools ask for (`refer`).
+    pub facts: bool,
+    /// The questions about types, and their spelling in messages.
+    pub types: Types,
+    pub display: Display,
+}
+
+/// What a check leaves.
+pub const Finished = pub destructure linear struct {
+    /// The tree; `None` when the check failed (nothing is lowered).
+    pub tree: ?Tree,
+    /// The diagnostics, for `db.report`.
+    pub buf: Buf,
+    /// `checked`'s result; its slices in `db.keep()`.
+    pub check: Check,
+}
+
+/// A macro expansion the checker enters: its syntax and where it was called.
+pub const Expansion = struct {
+    pub syntax: Syntax,
+    pub item: ItemId,
+    pub scopes: ItemScopes,
+    /// The call, a node of the current source.
+    pub call: Node,
+    pub macro_decl: DeclId,
+    /// The macro's module, where the names of its `quote`s are looked up.
+    pub module: DeclId,
+    /// The number the checker knows the expansion's tree by.
+    pub number: u32,
+}
+
+// One nested step of the checker.
+const Step = enum {
+    Value(Node, Expect),
+    Place(Node, Access),
+    Block(Node, Expect),
+    Convert(NodeId, Expect),
+}
+
+// Why `descend` gave up: a stop, or its own refusal to nest deeper on this segment.
+const Deep = enum {
+    @from Stopped(Stop),
+    StackExhausted,
+}
+
+// A region checked under one generation of the compile-time bindings.
+const RegionKey = struct {
+    pub source: SourceId,
+    pub syntax: ?Syn,
+    pub generation: u32,
+
+    pub fn hash(self: &RegionKey) u64 {
+        let syn = if self.syntax is Some(s) { s.raw() as u64 } else { 0xFFFF_FFFF }
+        (self.source.raw() as u64) << 48 ^ syn << 16 ^ self.generation as u64
+    }
+
+    pub fn eql(self: &RegionKey, other: &RegionKey) bool {
+        self.source == other.source and
+            self.syntax == other.syntax and
+            self.generation == other.generation
+    }
+}
+
+/// The state of one check.
+pub const Cx = linear struct {
+    queries: &Db(Host),
+    code: Item,
+    kind: Mode,
+    checker: dyn &Checker,
+    evaluator: dyn &Evaluator,
+    temp: Allocator,
+    tree_memory: Allocator,
+    typing: Types,
+    spelling: Display,
+    main: Builder,
+    region: Builder,
+    in_region: bool,
+    buf: Buf,
+    sources: Sources,
+    frames: Frames,
+    raised: List(ErrorMember),
+    callees: List(Item),
+    lookups: Map(Named, Meaning),
+    members: Map(MemberKey, Resolved),
+    evaluated: Map(RegionKey, Evaluated),
+    generation: u32,
+    on_segment: u32,
+    failure: bool,
+
+    /// A check of `parts.item`, its own source entered.
+    pub fn init(parts: Parts) Stop!Cx {
+        let scratch = parts.scratch
+        var sources = Sources.init(scratch)
+        let frame = SourceFrame {
+            syntax: parts.syntax.syntax,
+            item: parts.syntax.item,
+            scopes: parts.scopes,
+            id: OWN_SOURCE,
+            module: parts.module,
+            base: parts.syntax.syntax.span(parts.syntax.node).lo,
+            site: None,
+            macro_decl: None,
+            first: 0,
+        }
+        if sources.push(frame) is Err(stop) {
+            sources.deinit()
+            return Err(stop)
+        }
+        let main = Builder.init(parts.db.ctx(), parts.tree, parts.facts) else |stop| {
+            sources.deinit()
+            return Err(stop)
+        }
+        let region = Builder.init(parts.db.ctx(), parts.tree, false) else |stop| {
+            main.abandon()
+            sources.deinit()
+            return Err(stop)
+        }
+        Ok(Cx {
+            queries: parts.db,
+            code: parts.item,
+            kind: parts.mode,
+            checker: parts.checker,
+            evaluator: parts.evaluator,
+            temp: scratch,
+            tree_memory: parts.tree,
+            typing: parts.types,
+            spelling: parts.display,
+            main,
+            region,
+            in_region: false,
+            buf: Buf.for_decl(scratch, parts.key),
+            sources,
+            frames: Frames.init(scratch),
+            raised: List(ErrorMember).init(scratch),
+            callees: List(Item).init(scratch),
+            lookups: Map(Named, Meaning).init(scratch),
+            members: Map(MemberKey, Resolved).init(scratch),
+            evaluated: Map(RegionKey, Evaluated).init(scratch),
+            generation: 0,
+            on_segment: 0,
+            failure: false,
+        })
+    }
+
+    /// Ends the check with `main` as the item's own body: the tree (unless the check failed),
+    /// the diagnostics and `checked`'s result.  A region still open is a bug.
+    pub fn finish(self: Cx, main: Body) Stop!Finished {
+        let regions_open = self.in_region()
+        let failed = self.failed()
+        let db = self.queries
+        let result = self.check_result(db, failed)
+        let (builder, buf) = self.release()
+        let check = match result {
+            Ok(made) => made,
+            Err(stop) => {
+                builder.abandon()
+                buf.deinit()
+                return Err(stop)
+            },
+        }
+        if regions_open {
+            builder.abandon()
+            buf.deinit()
+            return Err(db.ctx().bug("ctx: a region left open"))
+        }
+        let tree: ?Tree = if failed {
+            builder.abandon()
+            None
+        } else {
+            match builder.finish(main) {
+                Ok(made) => Some(made),
+                Err(stop) => {
+                    buf.deinit()
+                    return Err(stop)
+                },
+            }
+        }
+        Ok(Finished { tree, buf, check })
+    }
+
+    /// Gives the check up: nothing is kept.
+    pub fn abandon(self: Cx) void {
+        let (builder, buf) = self.release()
+        builder.abandon()
+        buf.deinit()
+    }
+
+    // `checked`'s result, its slices in the engine's memory.
+    fn check_result(self: &Cx, db: &Db(Host), failed: bool) Stop!Check {
+        var raised = List(ErrorMember).init(db.keep())
+        errdefer raised.deinit()
+        raised.extend_from_slice(self.raised.as_slice())?
+        var callees = List(Item).init(db.keep())
+        errdefer callees.deinit()
+        callees.extend_from_slice(self.callees.as_slice())?
+        Ok(Check { raised: raised.leak(), callees: callees.leak(), failed })
+    }
+
+    // Frees everything but the item's builder and the diagnostics.
+    fn release(self: Cx) (Builder, Buf) {
+        let Cx {
+            queries: _,
+            code: _,
+            kind: _,
+            checker: _,
+            evaluator: _,
+            temp: _,
+            tree_memory: _,
+            typing: _,
+            spelling: _,
+            main,
+            region,
+            in_region: _,
+            buf,
+            sources,
+            frames,
+            raised,
+            callees,
+            lookups,
+            members,
+            evaluated,
+            generation: _,
+            on_segment: _,
+            failure: _,
+        } = self
+        region.abandon()
+        sources.deinit()
+        frames.deinit()
+        raised.deinit()
+        callees.deinit()
+        lookups.deinit()
+        members.deinit()
+        evaluated.deinit()
+        (main, buf)
+    }
+
+    // ---- what the check is about
+
+    /// The job's queries.
+    pub fn db(self: &Cx) &Db(Host) { self.queries }
+
+    /// The session's shared tables.
+    pub fn host(self: &Cx) &Host { self.queries.host() }
+
+    /// The job's context.
+    pub fn ctx(self: &Cx) &Ctx { self.queries.ctx() }
+
+    /// The code checked.
+    pub fn item(self: &Cx) Item { self.code }
+
+    /// What kind of code it is.
+    pub fn mode(self: &Cx) Mode { self.kind }
+
+    /// Memory that goes when the check ends.
+    pub fn scratch(self: &Cx) Allocator { self.temp }
+
+    /// True while a compile-time region is checked.
+    pub fn in_region(self: &Cx) bool { self.in_region }
+
+    /// True when a diagnostic of severity error was reported or a failure was recorded.
+    pub fn failed(self: &Cx) bool { self.failure or self.buf.error_count() > 0 }
+
+    // ---- the dispatch, behind the recursion guard
+
+    /// The expression `at`, converted to `want`.
+    pub fn value(@noescape self: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+        self.run(.Value(at, want))
+    }
+
+    /// The expression `at` with no expected type.
+    pub fn infer(@noescape self: &mut Cx, at: Node) Stop!NodeId {
+        self.run(.Value(at, Expect.infer()))
+    }
+
+    /// The expression `at` as a place used for `access`.
+    pub fn place(@noescape self: &mut Cx, at: Node, access: Access) Stop!NodeId {
+        self.run(.Place(at, access))
+    }
+
+    /// The block `at`, its value converted to `want`.
+    pub fn block(@noescape self: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+        self.run(.Block(at, want))
+    }
+
+    /// The checked node `node`, converted to `want`.
+    pub fn convert(@noescape self: &mut Cx, node: NodeId, want: Expect) Stop!NodeId {
+        self.run(.Convert(node, want))
+    }
+
+    // One nested step: here, or on a fresh stack segment when this one has had its share.
+    fn run(@noescape self: &mut Cx, step: Step) Stop!NodeId {
+        self.ctx().check()?
+        if self.on_segment >= STEPS_PER_SEGMENT { return self.run_on_fresh_stack(step) }
+        self.on_segment += 1
+        let outcome = self.descend(step)
+        self.on_segment -= 1
+        match outcome {
+            Ok(made) => Ok(made),
+            Err(.Stopped(stop)) => Err(stop),
+            Err(.StackExhausted) => Err(self.ctx().bug("ctx: a segment's steps outgrew its stack")),
+        }
+    }
+
+    // `run` on a fresh segment of the job, its count of steps started again.
+    fn run_on_fresh_stack(@noescape self: &mut Cx, step: Step) Stop!NodeId {
+        let job = self.queries.job()
+        let me = self
+        job.grow_stack(NodeId, fn |me, step| (job) Stop!NodeId {
+            _ = job
+            let before = me.on_segment
+            me.on_segment = 0
+            let outcome = me.run(step)
+            me.on_segment = before
+            outcome
+        })
+    }
+
+    // The one recursive function of the checker: every nesting passes through it.
+    @recursive(max_depth = NESTING)
+    fn descend(@noescape self: &mut Cx, step: Step) Deep!NodeId {
+        let checker = self.checker
+        let made = match step {
+            .Value(at, want) => checker.value(self, at, want)?,
+            .Place(at, access) => checker.place(self, at, access)?,
+            .Block(at, want) => checker.block(self, at, want)?,
+            .Convert(node, want) => checker.convert(self, node, want)?,
+        }
+        Ok(made)
+    }
+
+    // ---- the tree
+
+    // The builder records go to: the region's, or the item's.
+    fn builder(self: &mut Cx) &mut Builder {
+        if self.in_region { return &mut self.region }
+        &mut self.main
+    }
+
+    /// The tree made so far (of the region while one is checked).
+    pub fn tree(self: &Cx) &Tree {
+        if self.in_region { return self.region.tree() }
+        self.main.tree()
+    }
+
+    /// Where the record of `at` comes from.
+    pub fn origin(self: &Cx, at: Node) Origin { self.sources.origin(at) }
+
+    /// A record of type `ty` for the syntax `at`.
+    pub fn node(self: &mut Cx, ty: TypeId, at: Node, made: node.Node) Stop!NodeId {
+        let origin = self.origin(at)
+        self.builder().node(ty, origin, made)
+    }
+
+    /// A record of type `ty` that no syntax wrote (a conversion, a hidden local's read).
+    pub fn made(self: &mut Cx, ty: TypeId, made: node.Node) Stop!NodeId {
+        self.builder().node(ty, Origin.made(), made)
+    }
+
+    /// The `Error` record for `at`, after its diagnostic was reported.
+    pub fn error_node(self: &mut Cx, at: Node) Stop!NodeId {
+        self.failure = true
+        let origin = self.origin(at)
+        self.builder().error(origin)
+    }
+
+    /// A checked pattern of type `ty` for `at`.
+    pub fn pat(self: &mut Cx, ty: TypeId, at: Node, made: Pat) Stop!PatId {
+        let origin = self.origin(at)
+        self.builder().pat(ty, origin, made)
+    }
+
+    /// A step of a compiled pattern match.
+    pub fn decision(self: &mut Cx, made: Decision) Stop!DecId { self.builder().decision(made) }
+
+    /// A new local of the tree.
+    pub fn local(self: &mut Cx, local: Local) Stop!LocalId { self.builder().local(local) }
+
+    /// The body of a closure literal once its code is checked.
+    pub fn closure_body(self: &mut Cx, body: Body) Stop!BodyId {
+        self.builder().closure_body(body)
+    }
+
+    /// Records what the syntax `at`, which has no node of its own, refers to (only when the
+    /// session records facts).
+    pub fn refer(self: &mut Cx, at: Node, target: Target) Stop!void {
+        let origin = self.origin(at)
+        self.builder().refer(origin, target)
+    }
+
+    // ---- names
+
+    /// What the name at `at` means when it is a local of the current source: its binding, or
+    /// `Failed` for a local the checker has not bound (a use the index bound to a local that the
+    /// check never reached).  `None` when the name is no local: `lookup` it.
+    pub fn binding(self: &Cx, at: Node) ?Binding {
+        let local = self.sources.local_of(at) ?? return None
+        Some(self.sources.binding(local) ?? .Failed)
+    }
+
+    /// Binds the local `local` of the current source.  A compile-time binding starts a new
+    /// generation of the regions' memo.
+    pub fn bind(self: &mut Cx, local: scope.LocalId, binding: Binding) Stop!void {
+        if binding is .Const(_) { self.generation +%= 1 }
+        self.sources.bind(local, binding)
+    }
+
+    /// The index's local that the name at `at` refers to.
+    pub fn local_of(self: &Cx, at: Node) ?scope.LocalId { self.sources.local_of(at) }
+
+    /// The index's local that the node at `at` declares (a binding name, a parameter, a capture).
+    pub fn declared(self: &Cx, at: Node) ?scope.LocalId { self.sources.declared(at) }
+
+    /// The current source's syntax, scopes and module.
+    pub fn source(self: &Cx) &SourceFrame { self.sources.top() }
+
+    /// The module whose names the current source sees.
+    pub fn module(self: &Cx) DeclId { self.sources.top().module }
+
+    /// What a name that is not a local means in `scope_decl` (the `lookup` query, asked once per
+    /// check and name).
+    pub fn lookup(self: &mut Cx, scope_decl: DeclId, name: Sym) Stop!Meaning {
+        let key = Named { scope: scope_decl, name }
+        if self.lookups.get(&key) is Some(known) { return Ok(*known) }
+        let found = *self.queries.get(Lookup, key)?
+        self.lookups.insert(key, found)?
+        Ok(found)
+    }
+
+    /// The member a name selects of a type (the `member` query, asked once per check and key).
+    pub fn member(self: &mut Cx, key: MemberKey) Stop!Resolved {
+        if self.members.get(&key) is Some(known) { return Ok(*known) }
+        let found = *self.queries.get(Member, key)?
+        self.members.insert(key, found)?
+        Ok(found)
+    }
+
+    // ---- sources
+
+    /// Enters a macro expansion: its records name a new source, its diagnostics are placed at
+    /// the call.
+    pub fn enter_expansion(@noescape self: &mut Cx, expansion: Expansion) Stop!SourceId {
+        let site = self.origin(expansion.call)
+        let pos = self.sources.pos(expansion.call)
+        let id = self.builder().expansion(Source {
+                site,
+                macro_decl: expansion.macro_decl,
+                expansion: expansion.number,
+            })?
+        let frame = SourceFrame {
+            syntax: expansion.syntax,
+            item: expansion.item,
+            scopes: expansion.scopes,
+            id,
+            module: expansion.module,
+            base: 0,
+            site: Some(pos),
+            macro_decl: Some(expansion.macro_decl),
+            first: 0,
+        }
+        self.sources.push(frame)?
+        Ok(id)
+    }
+
+    /// Leaves the innermost expansion.
+    pub fn leave_expansion(self: &mut Cx) Stop!void {
+        if self.sources.pop() is None { return Err(self.ctx().bug("ctx: no expansion to leave")) }
+        Ok()
+    }
+
+    // ---- bodies and loops
+
+    /// Enters the item's own body or a closure literal's.
+    pub fn enter_body(self: &mut Cx, frame: BodyFrame) Stop!void { self.frames.enter_body(frame) }
+
+    /// Leaves the innermost body; a loop of it still open is a bug.
+    pub fn leave_body(self: &mut Cx) Stop!BodyFrame {
+        let left = self.frames.leave_body()
+        Ok(left ?? return Err(self.ctx().bug("ctx: a body left with a loop open, or none")))
+    }
+
+    /// The innermost body.
+    pub fn body_frame(self: &mut Cx) Stop!&mut BodyFrame {
+        if self.frames.depth() == 0 { return Err(self.ctx().bug("ctx: no body is checked")) }
+        Ok(self.frames.body() ?? return Err(.Bug))
+    }
+
+    /// Enters a loop of the innermost body: the label its node and its `break`s name.
+    pub fn enter_loop(self: &mut Cx, kind: LoopKind, at: Node, want: Expect) Stop!LabelId {
+        let label = self.builder().label()?
+        self.frames.enter_loop(label, kind, at, want)?
+        Ok(label)
+    }
+
+    /// Leaves the innermost loop.
+    pub fn leave_loop(self: &mut Cx) Stop!LoopFrame {
+        let left = self.frames.leave_loop()
+        Ok(left ?? return Err(self.ctx().bug("ctx: no loop to leave")))
+    }
+
+    /// The loop a `break` or `continue` here leaves; `None` outside every loop of this body.
+    pub fn innermost_loop(self: &mut Cx) ?&mut LoopFrame { self.frames.innermost_loop() }
+
+    // ---- regions
+
+    /// The value of the region at `at` when it was evaluated under the current compile-time
+    /// bindings.
+    pub fn evaluated(self: &Cx, at: Node) ?Evaluated {
+        let key = self.region_key(at)
+        *(self.evaluated.get(&key) ?? return None)
+    }
+
+    /// Starts the tree of a compile-time region.  Regions do not nest: code inside a region
+    /// already runs at compile time, so a `comptime` there is checked as part of it.
+    pub fn enter_region(self: &mut Cx) Stop!void {
+        if self.in_region { return Err(self.ctx().bug("ctx: a region inside a region")) }
+        self.in_region = true
+        Ok()
+    }
+
+    /// Finishes the region at `at` with `main` as its body and evaluates it.  A region whose
+    /// check failed is not evaluated.
+    pub fn leave_region(self: &mut Cx, at: Node, main: Body) Stop!Evaluated {
+        if not self.in_region { return Err(self.ctx().bug("ctx: no region to leave")) }
+        self.in_region = false
+        let lowerable = self.region.tree().lowerable()
+        let tree = self.region.finish_next(main, self.tree_memory)?
+        if not lowerable {
+            tree.deinit()
+            return Ok(.Failed)
+        }
+        let evaluator = self.evaluator
+        let outcome = evaluator.eval(self, tree)?
+        self.evaluated.insert(self.region_key(at), outcome)?
+        Ok(outcome)
+    }
+
+    fn region_key(self: &Cx, at: Node) RegionKey {
+        let origin = self.origin(at)
+        RegionKey { source: origin.source, syntax: origin.syntax, generation: self.generation }
+    }
+
+    // ---- what `checked` returns
+
+    /// An error the item's own code raises; each is kept once.
+    pub fn raise(self: &mut Cx, member: ErrorMember) Stop!void {
+        for known in self.raised.as_slice() {
+            if known.source == member.source and known.variant == member.variant { return Ok() }
+        }
+        Ok(self.raised.push(member)?)
+    }
+
+    /// A callee whose inferred error set flows into the item's; each is kept once, in the order
+    /// first met.
+    pub fn flows_from(self: &mut Cx, callee: Item) Stop!void {
+        for known in self.callees.as_slice() { if known.eql(&callee) { return Ok() } }
+        Ok(self.callees.push(callee)?)
+    }
+
+    // ---- diagnostics
+
+    /// Where a diagnostic about `at` is placed.
+    pub fn pos(self: &Cx, at: Node) diagnostic.Pos { self.sources.pos(at) }
+
+    /// A diagnostic about `at`, labelled `label`; in an expansion it notes the macro.
+    pub fn diag(
+        self: &Cx,
+        code: Code,
+        at: Node,
+        label: []u8,
+        message: []u8,
+    ) Stop!diagnostic.Builder {
+        let note = self.expansion_note()?
+        var made = diagnostic.Builder.init(self.temp, code, self.pos(at), label, message)
+        if note is Some(text) { made.note(text) }
+        Ok(made)
+    }
+
+    // In an expansion, the note that names its macro.
+    fn expansion_note(self: &Cx) Stop!?[]u8 {
+        let macro_decl = self.sources.top().macro_decl ?? return Ok(None)
+        var path = List(u8).init(self.temp)
+        defer path.deinit()
+        self.host().decls.write_path(macro_decl, self.ctx().symbols, &mut path)?
+        let text = fmt("in this expansion of `{}`", path.as_slice()).to_string(self.temp)
+        Ok(Some(message_of(self.temp, text)))
+    }
+
+    /// Reports `diagnostic`.
+    pub fn report(self: &mut Cx, made: Diagnostic) void { self.buf.report(made) }
+
+    /// T0001 at `at`: `have` where `want` is expected; the `Error` record that stands for `at`.
+    pub fn mismatch(self: &mut Cx, at: Node, have: TypeId, want: Expect) Stop!NodeId {
+        let expected = want.ty ?? return self.error_node(at)
+        if have == ERROR or expected == ERROR { return self.error_node(at) }
+        let shown = self.display(expected)?
+        let found = self.display(have)?
+        let label = message_of(self.temp, fmt("expected `{}`", shown).to_string(self.temp))
+        let message = message_of(
+            self.temp,
+            fmt("mismatched types: expected `{}`, found `{}`", shown, found).to_string(self.temp),
+        )
+        var made = self.diag(.TypeMismatch, at, label, message)?
+        self.explain_expectation(&mut made, want)
+        self.report(made.finish())
+        self.error_node(at)
+    }
+
+    // Says where an expected type came from: a label in this item, a note naming another
+    // declaration's line.
+    fn explain_expectation(self: &Cx, made: &mut diagnostic.Builder, want: Expect) void {
+        match want.why.from {
+            .Here(origin) => {
+                if origin.source != self.sources.top().id { return }
+                let syn = origin.syntax ?? return
+                let source_node = self.sources.node_at(syn.raw()) ?? return
+                made.label(self.sources.pos(source_node), "expected because of this")
+            },
+            .Decl(key, offset) => {
+                let line = made.line(LineAt.Decl(key, offset))
+                made.note(
+                    message_of(
+                        self.temp,
+                        fmt("expected because of line {}", line).to_string(self.temp),
+                    ),
+                )
+            },
+            .Nowhere => {},
+        }
+    }
+
+    /// Stops the compile: the construct `what` is not implemented yet.
+    pub fn unimplemented(self: &Cx, comptime what: []u8) Stop { self.ctx().unimplemented(what) }
+
+    /// Marks the check failed without a report of its own (a failure its owner reported).
+    pub fn fail(self: &mut Cx) void { self.failure = true }
+
+    // ---- types
+
+    /// The session's intern pool.
+    pub fn pool(self: &Cx) &Pool { self.typing.pool }
+
+    /// The questions about types.
+    pub fn types(self: &Cx) &Types { &self.typing }
+
+    /// The spelling of `ty` in a message, in the check's memory.
+    pub fn display(self: &Cx, ty: TypeId) Stop![]u8 {
+        var out = List(u8).init(self.temp)
+        errdefer out.deinit()
+        self.spelling.write_type(&mut out, ty)?
+        Ok(out.leak())
+    }
+
+    /// Whether a by-value use of `ty` copies it.
+    pub fn is_copyable(self: &Cx, ty: TypeId) Stop!bool { self.typing.is_copyable(self.ctx(), ty) }
+
+    /// Whether a value of `ty` must be consumed exactly once.
+    pub fn is_linear(self: &Cx, ty: TypeId) Stop!bool { self.typing.is_linear(self.ctx(), ty) }
+
+    /// True for the type of a failed check.
+    pub fn is_error(self: &Cx, ty: TypeId) bool { ty == ERROR }
+}
