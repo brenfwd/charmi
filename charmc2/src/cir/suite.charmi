@@ -36,6 +36,8 @@ import cir.text.print
 import cir.types.Types
 import cir.verify.Mode
 import cir.verify.verify_program
+import std.heap
+import std.rand.Rng
 import std.testing
 import types.facts.Nominals
 import types.kit.Kit
@@ -48,11 +50,14 @@ const NOTES: []u8 = @embed_file("fixtures/notes.cir")
 const LOOSE: []u8 = @embed_file("fixtures/loose.cir")
 const LOOSE_PRINTED: []u8 = @embed_file("fixtures/loose.printed.cir")
 const BROKEN: []u8 = @embed_file("fixtures/broken.cir")
+// The complete example of the doc comment of `cir.text`.
+const EXAMPLE: []u8 = @embed_file("fixtures/example.cir")
+const TWINS: []u8 = @embed_file("fixtures/twins.cir")
 const KINDS_BARE: []u8 = @embed_file("fixtures/kinds.bare.cir")
 const OBLIGATIONS_BARE: []u8 = @embed_file("fixtures/obligations.bare.cir")
 
 // The fixtures that are in the printed form.
-const CANONICAL: [_][]u8 = [KINDS, OBLIGATIONS, DEFERS, NOTES, LOOSE_PRINTED]
+const CANONICAL: [_][]u8 = [KINDS, OBLIGATIONS, DEFERS, NOTES, LOOSE_PRINTED, EXAMPLE, TWINS]
 
 // The rule each function of `broken.cir` breaks, in the order of the file.
 const BROKEN_RULES: [_]Rule = [
@@ -364,8 +369,6 @@ fn prints(ctx: &Ctx, program: &Program, types: &Types, index: usize) Stop!(
     Ok((plain, debug, hash.merge_key(ctx, function, types)?))
 }
 
-const TWINS: []u8 = @embed_file("fixtures/twins.cir")
-
 test "fingerprints: equal code under two names merges; a moved span changes only the debug one" (
     alloc: Allocator,
 ) {
@@ -411,4 +414,79 @@ test "fingerprints are the same in another session" (alloc: Allocator) {
     expect debug.eql(&debug_again)
     expect key.eql(&key_again)
     expect not plain.eql(&key)
+}
+
+// The longest run of bytes one edit removes, repeats or replaces.
+const EDIT_SPAN: u64 = 48
+const EDITS: usize = 3
+
+// `text` with one edit chosen by `rng`: a run of bytes removed, written twice, replaced by
+// arbitrary bytes, or everything after it cut off.
+fn edited(rng: &mut Rng, text: []u8, out: &mut List(u8)) AllocError!void {
+    let start = rng.below((text.len as u64) + 1).truncate(usize)
+    let wanted = start + rng.below(EDIT_SPAN).truncate(usize)
+    let end = if wanted > text.len { text.len } else { wanted }
+    let head = text.slice(0, start) ?? text
+    let run = text.slice(start, end) ?? &[]
+    let tail = text.slice(end, text.len) ?? &[]
+    out.extend_from_slice(head)?
+    match rng.below(4) {
+        0 => out.extend_from_slice(tail)?,
+        1 => {
+            out.extend_from_slice(run)?
+            out.extend_from_slice(run)?
+            out.extend_from_slice(tail)?
+        },
+        2 => {
+            for _ in 0..run.len { out.push(rng.below(256).truncate(u8))? }
+            out.extend_from_slice(tail)?
+        },
+        _ => {},
+    }
+}
+
+// Reads `text`; what was read is verified for code generation and printed.  True when nothing
+// stopped: the text was refused with a `SyntaxError`, or read, verified and printed.
+fn survives(alloc: Allocator, text: []u8) !bool {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    match parse(&ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => {
+            defer parsed.deinit()
+            let types = types_of(&kit, &parsed.defs)
+            _ = broken(&ctx, &parsed.program, &types, .CodeGeneration)?
+            defer var out = List(u8).init(alloc)
+            print(&ctx, &parsed.program, &types, &parsed.defs, &mut out)?
+            Ok(true)
+        },
+        Err(e) => Ok(e is .Syntax(_) or e is .StackExhausted),
+    }
+}
+
+fuzz "no text stops the parser, and what it reads never stops the verifier or the printer" (
+    seed: u64,
+) {
+    let alloc = heap.page()
+    var rng = Rng.seeded(seed)
+    let fixtures: [_][]u8 = [KINDS, OBLIGATIONS, DEFERS, NOTES, BROKEN]
+    let source = *(fixtures.get(rng.below(fixtures.len as u64).truncate(usize)) ?? &KINDS)
+    defer var text = List(u8).init(alloc)
+    defer var next = List(u8).init(alloc)
+    text.extend_from_slice(source)?
+    for _ in 0..EDITS {
+        next.clear()
+        edited(&mut rng, &text, &mut next)?
+        text.clear()
+        text.extend_from_slice(&next)?
+    }
+    expect survives(alloc, &text)?
+}
+
+fuzz "arbitrary bytes are refused" (seed: u64) {
+    let alloc = heap.page()
+    var rng = Rng.seeded(seed)
+    defer var text = List(u8).init(alloc)
+    for _ in 0..rng.below(200) { text.push(rng.below(256).truncate(u8))? }
+    expect survives(alloc, &text)?
 }
