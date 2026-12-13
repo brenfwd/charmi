@@ -1,0 +1,259 @@
+// fmt.format: the formatter's entry points.
+//
+// Exports, each imported by name (`import fmt.format.format`): `format`, `format_bytes`,
+// `Options`, `Formatted`, `Refusal`, `refusal_of`, `item_doc`.
+//
+// `format` rewrites a file into the one layout `docs/style.md` describes:
+//
+// 1. A file is left alone, and says why (`Refusal`), when its first line or its last non-empty
+//    line is exactly `// fmt: ignore-file`, when it holds a carriage return that ends no line, or
+//    when it does not parse: its syntax problems go to the caller's diagnostics.
+// 2. The tree becomes a document (`fmt.kinds`, `fmt.doc`), the file's items one per line, an
+//    empty line kept between two of them where the source has one or more.
+// 3. The document is laid out against the line width (`fmt.layout`), and the result ends with
+//    exactly one line break, unless it is empty.
+//
+// Formatting is idempotent: formatting the output again gives the output.  The author's choices
+// that the layout reads from the source (an empty line between two statements, a line break
+// after the `{` of a block or a struct literal, where own-line comments are) are printed back
+// as they were read.  It is deterministic: the output depends on the file's bytes and the
+// options and on nothing else.
+//
+// What formatting keeps is checked on every output of this directory's tests and fuzz targets,
+// not inside `format`, which stays as fast as a release build: the tokens, the comments and the
+// item hashes (`syntax.hash.item_hash`) of the input, but for the commas the layout adds or drops
+// and empty captures `||` (`fmt.verify` lists them), and idempotence.  A file this parser accepts
+// that the previous formatter refused passes the recorded cases when it comes back unchanged.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import diag.buf.Buf
+import fmt.build.Builder
+import fmt.build.tok_at
+import fmt.doc.DocId
+import fmt.imports.Run
+import fmt.imports.item_order
+import fmt.kinds.build_all
+import fmt.layout.layout
+import source.files.FileId
+import source.files.Files
+import std.mem.index_of
+import syntax.parser.parse
+import syntax.tree.Item
+import syntax.tree.Syntax
+
+/// What can be configured: the line width.
+pub const Options = struct {
+    /// The width of a line, in code points.
+    pub width: u32 = 100,
+}
+
+/// Why a file was left alone.
+pub const Refusal = enum {
+    /// It does not parse; its problems were reported.
+    Syntax,
+    /// It holds a carriage return that ends no line.
+    LoneCr,
+    /// It asks to be left alone with `// fmt: ignore-file`.
+    Ignored,
+}
+
+/// The result of formatting a file.  Linear: `deinit` frees the text.
+pub const Formatted = linear enum {
+    /// The file is formatted already.
+    Unchanged,
+    /// The formatted text.
+    Changed(List(u8)),
+    /// The file was left alone.
+    Refused(Refusal),
+
+    /// Writes the text the file has after formatting to `out`: the new text, or `original` when
+    /// it is unchanged or refused; and why it was refused.
+    pub fn text_into(self: Formatted, original: []u8, out: &mut List(u8)) AllocError!?Refusal {
+        match self {
+            .Changed(text) => {
+                let copied = out.extend_from_slice(text.as_slice())
+                text.deinit()
+                copied?
+                Ok(None)
+            },
+            .Unchanged => {
+                out.extend_from_slice(original)?
+                Ok(None)
+            },
+            .Refused(why) => {
+                out.extend_from_slice(original)?
+                Ok(Some(why))
+            },
+        }
+    }
+
+    /// Frees the text.
+    pub fn deinit(self: Formatted) void {
+        match self {
+            .Changed(text) => text.deinit(),
+            .Unchanged | .Refused(_) => {},
+        }
+    }
+}
+
+const IGNORE: []u8 = "// fmt: ignore-file"
+
+/// Formats `file`: its syntax problems are reported into `diagnostics`; the new text is
+/// allocated from `alloc`, the rest from the job's memory.
+pub fn format(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &Files,
+    file: FileId,
+    options: Options,
+    diagnostics: &mut Buf,
+) Stop!Formatted {
+    let bytes = files.bytes(file)
+    if refusal_of(bytes) is Some(why) { return Ok(.Refused(why)) }
+    let before = diagnostics.error_count()
+    let tree = parse(ctx, ctx.alloc(), files, file, diagnostics)?
+    defer tree.deinit()
+    if diagnostics.error_count() > before { return Ok(.Refused(.Syntax)) }
+    var out = List(u8).init(alloc)
+    // The output is about as long as the input.
+    if out.reserve(bytes.len + bytes.len / 8) is Err(e) {
+        out.deinit()
+        return Err(e)
+    }
+    if format_bytes(ctx.alloc(), Syntax.from(&tree, files), options, &mut out) is Err(e) {
+        out.deinit()
+        return Err(e)
+    }
+    if out.as_slice() == bytes {
+        out.deinit()
+        return Ok(.Unchanged)
+    }
+    Ok(.Changed(out))
+}
+
+/// Appends the formatted text of the parsed file `syn` to `out`; temporary memory comes from
+/// `alloc`.
+pub fn format_bytes(
+    alloc: Allocator,
+    syn: Syntax,
+    options: Options,
+    out: &mut List(u8),
+) AllocError!void {
+    var b = Builder.init(alloc, syn)?
+    let result = lay_out(alloc, &mut b, options, out)
+    b.deinit()
+    result
+}
+
+fn lay_out(
+    alloc: Allocator,
+    b: &mut Builder,
+    options: Options,
+    out: &mut List(u8),
+) AllocError!void {
+    build_all(b)?
+    let root = file_doc(b)?
+    layout(alloc, &b.doc, root, options.width, out)?
+    if out.len() > 0 { out.push(b'\n')? }
+    Ok()
+}
+
+// The items one per line, each run of imports sorted (`fmt.imports`), then the comments after
+// the last item.
+fn file_doc(b: &mut Builder) AllocError!DocId {
+    defer var order = List(usize).init(b.alloc)
+    defer var runs = List(Run).init(b.alloc)
+    item_order(b, &mut order, &mut runs)?
+    let syn = b.syn
+    let items = syn.items()
+    let mark = b.mark()
+    var run: ?Run = None
+    for (pos, index) in order.enumerate() {
+        let source = *(items.get(pos) ?? break)
+        let item = *(items.get(index) ?? break)
+        if run is Some(r) and pos >= r.first + r.len { run = None }
+        if run is Some(_) {
+            b.line(.Hard)?
+        } else {
+            run = run_at(runs.as_slice(), pos)
+            item_start(b, source, pos > 0, run is Some(_))?
+        }
+        let skip = if run is Some(r) and index == r.first {
+            b.detached_count(item.first_tok)
+        } else {
+            0
+        }
+        item_doc(b, item, skip)?
+    }
+    let eof = tok_at(b.syn.tree.token_count() - 1)
+    if b.has_own_line_comment(eof) and order.len() > 0 {
+        b.line(if b.blank_before(eof) { .Blank } else { .Hard })?
+    }
+    b.dangling(eof)?
+    b.take(mark)
+}
+
+/// Pushes the item, its own-line comments from the `skip`-th on before it and its trailing comment.
+pub fn item_doc(b: &mut Builder, item: Item, skip: u32) AllocError!void {
+    if b.kind(item.root) == .Package {
+        b.tight_leading(item.first_tok)?
+    } else {
+        b.own_line_part(item.first_tok, skip, u32.MAX, true)?
+    }
+    b.kid(item.root)?
+    b.trailing(item.last_tok)
+}
+
+// The line before the item at `source`'s place, when it is not the first; at the start of a run
+// of imports, the comments above the run that an empty line keeps there.
+fn item_start(b: &mut Builder, source: Item, after: bool, opens_run: bool) AllocError!void {
+    if after { b.line(if b.blank_before(source.first_tok) { .Blank } else { .Hard })? }
+    if not opens_run { return Ok() }
+    let detached = b.detached_count(source.first_tok)
+    b.own_line_part(source.first_tok, 0, detached, true)
+}
+
+fn run_at(runs: []Run, pos: usize) ?Run {
+    for run in runs {
+        if run.first == pos { return Some(run) }
+    }
+    None
+}
+
+/// Why a file with these bytes is left alone without parsing it: `// fmt: ignore-file`, or a
+/// carriage return that ends no line.
+pub fn refusal_of(bytes: []u8) ?Refusal {
+    if is_ignored(bytes) { return Some(.Ignored) }
+    if has_lone_cr(bytes) { return Some(.LoneCr) }
+    None
+}
+
+// True for `// fmt: ignore-file` as the first line or the last non-empty one.
+fn is_ignored(bytes: []u8) bool {
+    var end = 0usize
+    while end < bytes.len and *(bytes.get(end) ?? &0) != b'\n' { end += 1 }
+    if trim_end(bytes.slice(0, end) ?? "") == IGNORE { return true }
+    var hi = bytes.len
+    while hi > 0 and is_blank(*(bytes.get(hi - 1) ?? &0)) { hi -= 1 }
+    var lo = hi
+    while lo > 0 and *(bytes.get(lo - 1) ?? &0) != b'\n' { lo -= 1 }
+    (bytes.slice(lo, hi) ?? "") == IGNORE
+}
+
+fn is_blank(b: u8) bool { b == b' ' or b == b'\t' or b == b'\n' or b == b'\r' }
+
+fn trim_end(line: []u8) []u8 {
+    var hi = line.len
+    while hi > 0 and is_blank(*(line.get(hi - 1) ?? &0)) { hi -= 1 }
+    line.slice(0, hi) ?? line
+}
+
+fn has_lone_cr(bytes: []u8) bool {
+    var rest = bytes
+    while index_of(u8, rest, b'\r') is Some(at) {
+        if *(rest.get(at + 1) ?? &0) != b'\n' { return true }
+        rest = rest.slice(at + 2, rest.len) ?? return false
+    }
+    false
+}

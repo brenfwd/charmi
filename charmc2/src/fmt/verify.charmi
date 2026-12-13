@@ -1,0 +1,211 @@
+// fmt.verify: the check that formatting kept a file's tokens and comments.
+//
+// Exports, each imported by name (`import fmt.verify.compare`): `compare`, `Mismatch`.
+//
+// The token sequences of the input and the output must be equal apart from what the layout
+// rules change: a comma right before a closing `)`, `]` or `}`, a comma between the members of
+// an interface or an `extern` block, a comma between match arms, empty captures `||`, and the
+// order of the imports within a run.  Imports are
+// therefore compared as a multiset of their token texts, the other tokens in order.  A token
+// over several lines (a brace group kept as written, a hex string) is compared line by line
+// without the indentation, which the layout moves.  The comments must be the same multiset of
+// texts, since a comment may move past a token (`y +  // c`) or with its import.  The items'
+// fingerprints (`syntax.hash.item_hash`) must be the same multiset.
+
+import fmt.build.Builder
+import fmt.build.tok_at
+import fmt.decls.core_of
+import std.hash.FxHasher
+import syntax.hash.item_hash
+import syntax.token.Tok
+import syntax.tree.ItemId
+import syntax.tree.Node
+
+/// Where the output differs from the input.
+pub const Mismatch = enum {
+    /// The `n`-th compared token (0-based) differs, or one sequence ends first.
+    Token(u32),
+    /// The imports are not the same multiset.
+    Imports,
+    /// The comments are not the same multiset.
+    Comments,
+    /// The items' fingerprints are not the same multiset.
+    Items,
+}
+
+/// Compares the file `before` was built from with the one `after` was; `None` when they agree.
+pub fn compare(alloc: Allocator, before: &Builder, after: &Builder) AllocError!?Mismatch {
+    defer var left = Digest.of(alloc, before)?
+    defer var right = Digest.of(alloc, after)?
+    if left.tokens.as_slice() != right.tokens.as_slice() {
+        return Ok(Some(.Token(first_unequal(left.tokens.as_slice(), right.tokens.as_slice()))))
+    }
+    if left.imports.as_slice() != right.imports.as_slice() { return Ok(Some(.Imports)) }
+    if left.comments.as_slice() != right.comments.as_slice() { return Ok(Some(.Comments)) }
+    if not same_items(alloc, before, after)? { return Ok(Some(.Items)) }
+    Ok(None)
+}
+
+// True when the items of both files have the same fingerprints, in any order.
+fn same_items(alloc: Allocator, before: &Builder, after: &Builder) AllocError!bool {
+    let count = before.syn.items().len
+    if after.syn.items().len != count { return Ok(false) }
+    defer var used = List(bool).init(alloc)
+    for _ in 0..count { used.push(false)? }
+    for i in 0..count {
+        let id = ItemId.try_from(i.truncate(u32)) ?? return Ok(false)
+        let want = item_hash(before.syn, id)
+        var found = false
+        for j in 0..count {
+            let other = ItemId.try_from(j.truncate(u32)) ?? return Ok(false)
+            let slot = used.get_mut(j) ?? return Ok(false)
+            if not *slot and item_hash(after.syn, other).eql(&want) {
+                *slot = true
+                found = true
+                break
+            }
+        }
+        if not found { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn first_unequal(a: []u64, b: []u64) u32 {
+    var i: usize = 0
+    while i < a.len and i < b.len and *(a.get(i) ?? &0) == *(b.get(i) ?? &1) { i += 1 }
+    i.truncate(u32)
+}
+
+// What is compared of one file: a hash per token in order, and sorted hashes of its imports
+// and its comments.
+const Digest = linear struct {
+    tokens: List(u64),
+    imports: List(u64),
+    comments: List(u64),
+
+    fn of(alloc: Allocator, b: &Builder) AllocError!Digest {
+        var digest = Digest {
+            tokens: List(u64).init(alloc),
+            imports: List(u64).init(alloc),
+            comments: List(u64).init(alloc),
+        }
+        if digest.fill(alloc, b) is Err(e) {
+            digest.deinit()
+            return Err(e)
+        }
+        Ok(digest)
+    }
+
+    fn deinit(self: Digest) void {
+        let Digest { tokens, imports, comments } = self
+        tokens.deinit()
+        imports.deinit()
+        comments.deinit()
+    }
+
+    fn fill(self: &mut Digest, alloc: Allocator, b: &Builder) AllocError!void {
+        let count = b.syn.tree.token_count() as usize
+        defer var skipped = List(bool).init(alloc)
+        for _ in 0..count + 1 { skipped.push(false)? }
+        self.add_imports(b, &mut skipped)?
+        mark_member_commas(b, &mut skipped)?
+        for raw in 0..count {
+            let tok = tok_at(raw.truncate(u32))
+            self.add_comments(b, tok)?
+            if *(skipped.get(raw) ?? &false) or is_closing_comma(b, tok) { continue }
+            self.tokens.push(token_hash(b, tok))?
+        }
+        self.imports.sort()?
+        self.comments.sort()
+    }
+
+    // Hashes each import item's tokens into `imports` and marks them skipped.
+    fn add_imports(self: &mut Digest, b: &Builder, skipped: &mut List(bool)) AllocError!void {
+        for item in b.syn.items() {
+            if b.kind(core_of(b, item.root)) != .Import { continue }
+            var hasher = FxHasher.init()
+            for raw in item.first_tok.raw()..item.last_tok.raw() + 1 {
+                hasher.update_u64(token_hash(b, tok_at(raw)))
+                if skipped.get_mut(raw as usize) is Some(s) { *s = true }
+            }
+            self.imports.push(hasher.finish())?
+        }
+        Ok()
+    }
+
+    fn add_comments(self: &mut Digest, b: &Builder, tok: Tok) AllocError!void {
+        var comments = b.gap(tok)
+        while comments.next() is Some(comment) {
+            let text = b.syn.bytes.slice(comment.lo as usize, comment.hi as usize) ?? ""
+            self.comments.push(text_hash(trim_end(text)))?
+        }
+        Ok()
+    }
+}
+
+// Marks the commas between the members of interfaces and `extern` blocks and between match
+// arms, and empty captures.
+fn mark_member_commas(b: &Builder, skipped: &mut List(bool)) AllocError!void {
+    let count = b.syn.tree.node_count()
+    for raw in 0..count {
+        let node = Node.try_from(raw) ?? break
+        if not (b.kind(node) is .InterfaceType | .ExternBlock | .Match | .Select | .Captures) {
+            continue
+        }
+        defer var pieces = b.pieces(node)?
+        for p in pieces.as_slice() {
+            if p is .Tok(t) and b.tkind(t) is .Comma | .PipePipe {
+                if skipped.get_mut(t.raw() as usize) is Some(s) { *s = true }
+            }
+        }
+    }
+    Ok()
+}
+
+// True for a comma right before a closing bracket.
+fn is_closing_comma(b: &Builder, tok: Tok) bool {
+    b.tkind(tok) == .Comma and b.tkind(b.next_tok(tok)) is .RParen | .RBracket | .RBrace
+}
+
+fn token_hash(b: &Builder, tok: Tok) u64 {
+    var hasher = FxHasher.init()
+    hasher.update_u64(b.tkind(tok) as u64)
+    add_text(&mut hasher, b.syn.token_text(tok))
+    hasher.finish()
+}
+
+fn text_hash(text: []u8) u64 {
+    var hasher = FxHasher.init()
+    add_text(&mut hasher, text)
+    hasher.finish()
+}
+
+// Adds `text` line by line, each line without its indentation and its trailing spaces, empty
+// lines left out.
+fn add_text(hasher: &mut FxHasher, text: []u8) {
+    var start: usize = 0
+    while start < text.len {
+        var end = start
+        while end < text.len and *(text.get(end) ?? &0) != b'\n' { end += 1 }
+        let line = trim_end(trim_start(text.slice(start, end) ?? ""))
+        if line.len > 0 {
+            hasher.update(line)
+            hasher.update("\n")
+        }
+        start = end + 1
+    }
+}
+
+fn is_blank(c: u8) bool { c == b' ' or c == b'\t' or c == b'\r' }
+
+fn trim_start(text: []u8) []u8 {
+    var i: usize = 0
+    while i < text.len and is_blank(*(text.get(i) ?? &0)) { i += 1 }
+    text.slice(i, text.len) ?? ""
+}
+
+fn trim_end(text: []u8) []u8 {
+    var n = text.len
+    while n > 0 and is_blank(*(text.get(n - 1) ?? &0)) { n -= 1 }
+    text.slice(0, n) ?? ""
+}

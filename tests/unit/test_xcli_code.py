@@ -34,6 +34,13 @@ class ForwardTests(unittest.TestCase):
         with unittest.mock.patch.object(code, "pick_compiler", return_value=("", False)):
             self.assertEqual(code.run_code(["diag", "x.charmi"], ROOT), code.NOT_CHECKED)
 
+    def test_the_compiler_reads_this_checkouts_std(self):
+        done = unittest.mock.Mock(stdout="", returncode=0)
+        with unittest.mock.patch.object(code, "pick_compiler", return_value=("/bin/charmc", False)):
+            with unittest.mock.patch.object(code.subprocess, "run", return_value=done) as run:
+                code.run_code(["diag", "x.charmi"], ROOT)
+        self.assertEqual(run.call_args.kwargs["env"]["CHARMI_STDLIB"], os.path.join(ROOT, "std"))
+
 
 if __name__ == "__main__":
     unittest.main()

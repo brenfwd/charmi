@@ -1,0 +1,100 @@
+// fmt.bench: the throughput of the formatter over the standard library.
+//
+// Exports: nothing; this module holds benchmarks only.
+//
+// `charmi bench src/fmt/bench.charmi`, from the package directory.  The benchmark prints what it
+// measures over (files, lines) once; the time it reports is for formatting all of it once, parse
+// included, on one core.  "parse std" times the parse alone, so the formatter's own share is the
+// difference.
+//
+// The speed target (1 million lines per second on one core over `std/`) is for the release
+// profile, the default of `charmi bench`.  Measured 2026-12-13 on a shared machine at load 8, over
+// 282 files and 181,877 lines: release 234-256 ms (740-790k lines/s), dev profile 1.72 s.  The
+// formatter before its speed work took 380-394 ms and 2.93 s on the same runs; unloaded it took
+// 303 ms, which puts this version near 190 ms (about 950k lines/s) unloaded.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.stop.Stop
+import base.symbols.Symbols
+import diag.buf.Buf
+import fmt.format.Options
+import fmt.format.format
+import source.anchor.Anchors
+import source.files.Files
+import std.bench
+import std.sync.Atomic
+import syntax.parser.parse
+import syntax.testkit.Paths
+import syntax.testkit.walk
+
+// Adds every file of the standard library to `files`.
+fn load(env: &Env, files: &mut Files) !void {
+    let alloc = env.allocator()
+    defer var paths = Paths.init(alloc)
+    walk(env.fs(), alloc, &["../std"], &mut paths)?
+    var lines: usize = 0
+    for entry in &paths.entries {
+        if entry.is_dir { continue }
+        let file = files.add_owned(
+            paths.path(entry),
+            env.fs().read_file(alloc, paths.path(entry))?,
+        )?
+        for c in files.bytes(file) { if c == b'\n' { lines += 1 } }
+    }
+    env.eprintln("std: {} files, {} lines", files.len(), lines)
+    Ok()
+}
+
+bench "format std" (env: &Env) {
+    let alloc = env.allocator()
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    load(env, &mut files)?
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    measure {
+        var changed: usize = 0
+        for file in files.ids().iter() {
+            let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+            var diagnostics = Buf.for_file(scratch.allocator())
+            let result = format(&ctx, alloc, &files, file, Options {}, &mut diagnostics)
+            diagnostics.deinit()
+            _ = ctx.finish()
+            let formatted = result?
+            if &formatted is .Changed(_) { changed += 1 }
+            formatted.deinit()
+            scratch.reset()
+        }
+        _ = bench.keep(changed)
+    }
+}
+
+bench "parse std" (env: &Env) {
+    let alloc = env.allocator()
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    load(env, &mut files)?
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    measure {
+        var tokens: usize = 0
+        for file in files.ids().iter() {
+            let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+            var diagnostics = Buf.for_file(scratch.allocator())
+            let counted: Stop!u32 = match parse(&ctx, ctx.alloc(), &files, file, &mut diagnostics) {
+                Ok(tree) => {
+                    let n = tree.token_count()
+                    tree.deinit()
+                    Ok(n)
+                },
+                Err(e) => Err(e),
+            }
+            diagnostics.deinit()
+            _ = ctx.finish()
+            tokens += counted? as usize
+            scratch.reset()
+        }
+        _ = bench.keep(tokens)
+    }
+}

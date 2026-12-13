@@ -1,0 +1,311 @@
+// sema.decl.fixtures_test: the declaration fixtures.
+//
+// Every `fixtures/NAME.src` is one or more modules: the text before the first line
+// `//! module PATH` is the module `app.main`, and each such line starts the module `PATH`.  The
+// modules are indexed and their declarations asked for, through the queries of this directory:
+// each module's items, the signature of each function, the parts of each type a constant
+// declares, and the signatures of its written methods.  The rendering is the dump of those
+// tables (`sema.decl.dump`), a blank line, then the diagnostics sorted by place, one line each
+// (`error CODE LINE:COL message`) with their labels, notes and help indented below.  It is
+// compared with `fixtures/NAME.expect`; a mismatch prints the actual rendering.
+
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import sema.decl.dump.Dump
+import sema.decl.provide.provide
+import sema.decl.standin.declared_type
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.Source
+import sema.queries.kit.provide_inputs
+import sema.queries.kit.run
+import sema.queries.module_items.ModuleItems
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import source.files.FileId
+import source.files.Files
+import std.mem
+import std.str
+import std.testing
+import types.kit.Kit
+
+const FIXTURES = @embed_dir("fixtures")
+
+// The line that starts a module of a fixture.
+const MODULE_MARK: []u8 = "//! module "
+
+// Where a declaration's diagnostics are placed: its file and the first byte of its outermost node.
+const Place = struct {
+    key: Fingerprint,
+    file: FileId,
+    base: u32,
+}
+
+/// The rendering of the fixture `bytes`.
+pub fn render(alloc: Allocator, bytes: []u8) Stop!List(u8) {
+    defer var sources = split(alloc, bytes)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    provide(&mut engine)?
+    defer var modules = List(DeclId).init(alloc)
+    for source in sources.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
+    let wanted = modules.as_slice()
+    var dumped = Dumped {
+        bytes: [0] ** DUMP_BYTES,
+        len: 0,
+        places: [no_place()] ** MAX_PLACES,
+        place_count: 0
+    }
+    let into = &mut dumped
+    run(void, alloc, &base, &engine, &host, fn |into, wanted| (db) Stop!void {
+        walk(db, into, wanted)
+    })?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(dumped.text())?
+    defer var lines = List(u8).init(alloc)
+    defer var ranges = List((usize, usize)).init(alloc)
+    let held = dumped.places.slice(0, dumped.place_count) ?? &[]
+    let files = &parsed.files
+    engine.diagnostics(alloc, fn |held, files, &mut lines, &mut ranges| (buf) Stop!void {
+        describe(files, held, buf, &mut lines, &mut ranges)
+    })?
+    let all = lines.as_slice()
+    ranges.sort_with(fn |all| (a, b) {
+        let (a_lo, a_hi) = *a
+        let (b_lo, b_hi) = *b
+        mem.compare(u8, all.slice(a_lo, a_hi) ?? "", all.slice(b_lo, b_hi) ?? "") == .Less
+    })?
+    out.push(b'\n')?
+    for (lo, hi) in ranges.as_slice() { out.extend_from_slice(all.slice(lo, hi) ?? "")? }
+    Ok(out)
+}
+
+// The modules of a fixture.
+fn split(alloc: Allocator, bytes: []u8) Stop!List(Source) {
+    var sources = List(Source).init(alloc)
+    errdefer sources.deinit()
+    var module: []u8 = "app.main"
+    var start: usize = 0
+    var at: usize = 0
+    while at < bytes.len {
+        let rest = bytes.slice(at, bytes.len) ?? ""
+        let end = if mem.index_of(u8, rest, b'\n') is Some(n) { at + n + 1 } else { bytes.len }
+        let line = bytes.slice(at, end) ?? ""
+        if mem.starts_with(line, MODULE_MARK) {
+            if at > start or sources.len() > 0 {
+                sources.push(Source { module, text: bytes.slice(start, at) ?? "" })?
+            }
+            module = line.slice(MODULE_MARK.len, line.len - 1) ?? ""
+            start = end
+        }
+        at = end
+    }
+    sources.push(Source { module, text: bytes.slice(start, bytes.len) ?? "" })?
+    Ok(sources)
+}
+
+// Asks for the tables of `modules` and dumps them.
+fn walk(db: &Db(Host), into: &mut Dumped, modules: []DeclId) Stop!void {
+    var text = List(u8).init(db.ctx().alloc())
+    defer text.deinit()
+    var rendered = Rendered { text: &mut text, into }
+    let dump = Dump.init(db.host(), db.ctx())
+    for module in modules {
+        let items = db.get(ModuleItems, DeclKey.from(module))?
+        dump.items(rendered.text, module, items)?
+        for named in items.names {
+            match named.kind {
+                .Fn | .ExternFn => function(db, &dump, &mut rendered, named.decl)?,
+                .Const => type_of(db, &dump, &mut rendered, named.decl)?,
+                _ => {},
+            }
+        }
+    }
+    let Rendered { text: written, into: kept } = rendered
+    kept.keep(written.as_slice())
+}
+
+// Where the dump goes: the text of the job, and what leaves the job.
+const Rendered = struct {
+    text: &mut List(u8),
+    into: &mut Dumped,
+}
+
+// The bytes a dump may have, and the declarations it may place.
+const DUMP_BYTES: usize = 65536
+const MAX_PLACES: usize = 512
+
+// The dump and the places of its declarations, in memory that holds no reference, so that the job
+// that makes them can hand them back.
+const Dumped = struct {
+    bytes: [DUMP_BYTES]u8,
+    len: usize,
+    places: [MAX_PLACES]Place,
+    place_count: usize,
+
+    fn keep(self: &mut Dumped, text: []u8) Stop!void {
+        if text.len > DUMP_BYTES { return Err(.Exhausted) }
+        for (i, b) in text.enumerate() { self.bytes[i] = b }
+        self.len = text.len
+        Ok()
+    }
+
+    fn text(self: &Dumped) []u8 { self.bytes.slice(0, self.len) ?? "" }
+
+    fn place(self: &mut Dumped, place: Place) Stop!void {
+        if self.place_count >= MAX_PLACES { return Err(.Exhausted) }
+        self.places[self.place_count] = place
+        self.place_count += 1
+        Ok()
+    }
+}
+
+// An unused slot of `Dumped.places`.
+fn no_place() Place {
+    Place { key: Fingerprint.from_bytes(&([0] ** 16)), file: FileId.from(0), base: 0 }
+}
+
+fn function(db: &Db(Host), dump: &Dump, rendered: &mut Rendered, decl: DeclId) Stop!void {
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    dump.signature(rendered.text, decl, sig)?
+    place(db, rendered, decl)
+}
+
+fn type_of(db: &Db(Host), dump: &Dump, rendered: &mut Rendered, decl: DeclId) Stop!void {
+    let Some(ty) = declared_type(db, decl)? else { return Ok() }
+    let parts = db.get(TypeOfDecl, TypeKey.from(ty))?
+    dump.type_decl(rendered.text, ty, parts)?
+    place(db, rendered, decl)?
+    for row in parts.members {
+        if row.derived { continue }
+        match row.kind {
+            .Method | .Function => function(db, dump, rendered, row.decl)?,
+            .Const | .Type | .Macro => {},
+        }
+    }
+    Ok()
+}
+
+// Records where the diagnostics of `decl` are placed.
+fn place(db: &Db(Host), rendered: &mut Rendered, decl: DeclId) Stop!void {
+    let Some(written) = Written.find(db, decl)? else { return Ok() }
+    let span = written.syn().span(written.source.node)
+    rendered.into.place(Place {
+        key: db.host().decls.fingerprint(decl),
+        file: span.file,
+        base: span.lo
+    })?
+    Ok()
+}
+
+// The lines of each diagnostic of `buf` (with its labels, notes and help) into `lines`, and their
+// range into `ranges`.
+fn describe(
+    files: &Files,
+    places: []Place,
+    buf: Buf,
+    lines: &mut List(u8),
+    ranges: &mut List((usize, usize)),
+) Stop!void {
+    defer buf.deinit()
+    var at: ?Place = None
+    if buf.key() is Some(key) {
+        for each in places { if each.key.eql(&key) { at = Some(each) } }
+    }
+    for d in buf.as_slice() {
+        let start = lines.len()
+        lines.extend_from_slice(if d.severity == .Error { "error " } else { "warning " })?
+        lines.extend_from_slice(d.code.text())?
+        if d.primary is Some(primary) {
+            lines.push(b' ')?
+            position(files, at, &primary.at, lines)?
+            lines.extend_from_slice(" (")?
+            lines.extend_from_slice(primary.text)?
+            lines.push(b')')?
+        }
+        lines.push(b' ')?
+        lines.extend_from_slice(d.message)?
+        lines.push(b'\n')?
+        rest(files, at, &d, lines)?
+        ranges.push((start, lines.len()))?
+    }
+    Ok()
+}
+
+// The labels, notes and help of a diagnostic.
+fn rest(files: &Files, at: ?Place, d: &Diagnostic, line: &mut List(u8)) Stop!void {
+    for label in d.labels {
+        line.extend_from_slice("  label ")?
+        position(files, at, &label.at, line)?
+        line.push(b' ')?
+        line.extend_from_slice(label.text)?
+        line.push(b'\n')?
+    }
+    for note in d.notes {
+        line.extend_from_slice("  note: ")?
+        line.extend_from_slice(note)?
+        line.push(b'\n')?
+    }
+    if d.help is Some(help) {
+        line.extend_from_slice("  help: ")?
+        line.extend_from_slice(help)?
+        line.push(b'\n')?
+    }
+    Ok()
+}
+
+fn position(files: &Files, at: ?Place, pos: &Pos, out: &mut List(u8)) Stop!void {
+    let (file, offset) = match *pos {
+        .Abs(span) => (span.file, span.lo),
+        .Rel(offsets) => {
+            let Some(place) = at else { return Err(.Bug) }
+            (place.file, place.base + offsets.lo)
+        },
+    }
+    let where = files.line_col(file, offset, .Bytes)
+    var digits: [20]u8 = [0] ** 20
+    out.extend_from_slice(files.path(file))?
+    out.push(b':')?
+    out.extend_from_slice(str.fmt_u64(&mut digits, where.line as u64))?
+    out.push(b':')?
+    out.extend_from_slice(str.fmt_u64(&mut digits, where.col as u64))?
+    Ok()
+}
+
+test "every declaration fixture renders as its expectation" (env: &Env) {
+    let alloc = env.allocator()
+    var failed: usize = 0
+    for e in FIXTURES.entries() {
+        if not mem.ends_with(e.path, ".src") { continue }
+        let name = e.path.slice(0, e.path.len - 4) ?? continue
+        var want_path = List(u8).init(alloc)
+        defer want_path.deinit()
+        want_path.extend_from_slice(name)?
+        want_path.extend_from_slice(".expect")?
+        let want = FIXTURES.get(want_path.as_slice()) ?? ""
+        let got = render(alloc, e.bytes)?
+        defer got.deinit()
+        if got.as_slice() != want {
+            failed += 1
+            env.eprintln("=== {}\n{}=== end", name, got.as_slice())
+        }
+    }
+    testing.expect_eq(0usize, failed)?
+}
