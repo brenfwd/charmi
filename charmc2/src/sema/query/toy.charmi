@@ -76,6 +76,8 @@ pub const World = linear struct {
     /// Set by a test: the formulas below this number each wait, before their first read, until
     /// two of them have started.
     pub mut gated: u32,
+    /// Set by a test: `Calc.recover` asks for the next member of its cycle, which it may not.
+    pub mut bad_recover: bool,
     at_gate: Atomic(u32),
 
     pub fn init(alloc: Allocator, cancel: &Atomic(bool)) World {
@@ -89,6 +91,7 @@ pub const World = linear struct {
             cancel,
             gets_after_cancel: Atomic(u32).init(0),
             gated: 0,
+            bad_recover: false,
             at_gate: Atomic(u32).init(0),
         }
     }
@@ -104,6 +107,7 @@ pub const World = linear struct {
             cancel: _,
             gets_after_cancel,
             gated: _,
+            bad_recover: _,
             at_gate,
         } = self
         inputs.deinit()
@@ -232,6 +236,14 @@ pub const Calc = struct {
     }
     pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop!u64 {
         _ = db.host().recoveries.fetch_add(1, .Relaxed)
+        // A recovery may read what is not on the cycle: the read is recorded as the member's.
+        _ = db.get(Rule, *key)?
+        if db.host().bad_recover {
+            let Some(next) = cycle.key(Calc, (cycle.position() + 1) % cycle.len().max(1)) else {
+                return Err(.Bug)
+            }
+            _ = db.get(Calc, *next)?
+        }
         // One diagnostic per cycle, from the member the chain starts at; it names the chain.
         if cycle.position() == 0 {
             let alloc = db.ctx().alloc()
@@ -519,7 +531,7 @@ test "a result is computed once, however often it is asked for" (alloc: Allocato
     testing.expect_eq(0u64, stats.reused)?
 }
 
-// Appends a formula that reads `reads`.
+/// Appends a formula that reads `reads`.
 pub fn add_formula(alloc: Allocator, world: &mut World, reads: []Ref) Stop!void {
     var own = List(Ref).init(alloc)
     errdefer own.deinit()
@@ -528,7 +540,7 @@ pub fn add_formula(alloc: Allocator, world: &mut World, reads: []Ref) Stop!void 
     Ok()
 }
 
-// The value of formula `n`, asked by a job of `pool`.
+/// The value of formula `n`, asked by a job of `pool`.
 pub fn value_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!u64 {
     pool.run(u64, fn |engine, world, n| (job) Stop!u64 {
         let db = Db(World).init(engine, world, job)?
@@ -537,7 +549,7 @@ pub fn value_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) 
     })
 }
 
-// The messages of every diagnostic the valid results of `engine` hold, in the engine's order.
+/// The messages of every diagnostic the valid results of `engine` hold, in the engine's order.
 pub fn messages(alloc: Allocator, engine: &Engine(World)) Stop!List([]u8) {
     var found = List([]u8).init(alloc)
     errdefer found.deinit()
@@ -590,8 +602,8 @@ test "the reads of a result are recorded once each, in the order of the first as
     })?
 }
 
-// Formulas 0 -> 1 -> 2 -> 0 (2 also reads an input), 3 reads 1 and an input, 4 reads itself,
-// 5 reads an input.
+/// Formulas 0 -> 1 -> 2 -> 0 (2 also reads an input), 3 reads 1 and an input, 4 reads itself,
+/// 5 reads an input.
 pub fn cycle_world(alloc: Allocator, cancel: &Atomic(bool)) Stop!World {
     var world = World.init(alloc, cancel)
     errdefer world.deinit()
@@ -695,7 +707,7 @@ test "a result that points into session memory outlives the job that made it" (a
     testing.expect_eq(2007u64, sum)?
 }
 
-// The value of `Twice(n)`, asked by a job of `pool`.
+/// The value of `Twice(n)`, asked by a job of `pool`.
 pub fn twice_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!u64 {
     pool.run(u64, fn |engine, world, n| (job) Stop!u64 {
         let db = Db(World).init(engine, world, job)?
@@ -704,7 +716,7 @@ pub fn twice_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) 
     })
 }
 
-// Makes formula `n` valid without asking for its value.
+/// Makes formula `n` valid without asking for its value.
 pub fn ensure_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!void {
     pool.run(void, fn |engine, world, n| (job) Stop!void {
         let db = Db(World).init(engine, world, job)?
@@ -713,7 +725,7 @@ pub fn ensure_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32)
     })
 }
 
-// The table of what is valid in `engine`.
+/// The table of what is valid in `engine`.
 pub fn saved_of(alloc: Allocator, pool: &mut Pool, engine: &Engine(World), world: &World) Stop!List(
     u8,
 ) {
@@ -727,8 +739,8 @@ pub fn saved_of(alloc: Allocator, pool: &mut Pool, engine: &Engine(World), world
     })
 }
 
-// Two inputs; formula 0 is input 0 modulo 10, formula 1 reads formula 0 and input 1, formula 2
-// reads formula 1.
+/// Two inputs; formula 0 is input 0 modulo 10, formula 1 reads formula 0 and input 1, formula 2
+/// reads formula 1.
 pub fn cutoff_world(alloc: Allocator, cancel: &Atomic(bool)) Stop!World {
     var world = World.init(alloc, cancel)
     errdefer world.deinit()
@@ -848,4 +860,31 @@ test "validating does not bring a value into memory; asking for it later does" (
     testing.expect_eq(1u64, second.stats().loaded)?
     for k in 0u32..10 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
     expect bytes_first.len() > 0
+}
+
+test "a recovery reads what is not on its cycle, and may not ask for a member" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = cycle_world(alloc, &session.cancel)?
+    defer free_reads(alloc, &world)
+    defer var engine = toy_engine(Limits {})?
+    pool.run(void, fn |&engine, &world| (job) Stop!void {
+        let db = Db(World).init(&engine, &world, job)?
+        defer db.finish()
+        if *db.get(Calc, Id { n: 3 })? != ON_CYCLE + 7 { return Err(.Bug) }
+        // What the abandoned computation of formula 0 read is gone; what its recovery read is
+        // recorded.
+        let reads = db.reads_of(Calc, Id { n: 0 })?
+        if reads != &[db.number_of(Rule, Id { n: 0 })?] { return Err(.Bug) }
+        Ok()
+    })?
+    defer var other = toy_engine(Limits {})?
+    world.bad_recover = true
+    let refused = value_of(&mut pool, &other, &world, 0)
+    expect refused is Err(Stop.Bug)
+    let Some(reason) = pool.reason() else { return Err(testing.fail("the stop has no reason")) }
+    testing.expect_eq([]u8, "the recovery of a cycle asked for a member of the cycle", reason.what)?
+    // Nothing is left half done: with a recovery that behaves, the same engine answers.
+    world.bad_recover = false
+    testing.expect_eq(ON_CYCLE, value_of(&mut pool, &other, &world, 0)?)?
 }
