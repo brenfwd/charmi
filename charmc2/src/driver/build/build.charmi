@@ -15,6 +15,8 @@
 
 import backend.link.report.Reported
 import backend.lir.lower.push_decimal
+import base.ctx.Ctx
+import base.ctx.Scratch
 import base.ctx.StopReason
 import base.stop.Stop
 import driver.build.compile.compile
@@ -176,7 +178,7 @@ fn in_session(
     defer session.deinit()
     match task.mode {
         .Check => check(env, &mut session, pool, alloc),
-        .Build | .Run => build(env, task, &mut session, pool, alloc),
+        .Build | .Run => build(env, task, base, &mut session, pool, alloc),
     }
 }
 
@@ -199,7 +201,14 @@ fn print_report(env: &Env, session: &Session, report: &Report, alloc: Allocator)
 }
 
 // Compiles the program and, with no error, writes and (for `run`) starts the executable.
-fn build(env: &Env, task: &Task, session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!u8 {
+fn build(
+    env: &Env,
+    task: &Task,
+    base: &Base,
+    session: &mut Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+) Stop!u8 {
     let outcome = compile(session, pool, alloc)?
     let printed = print_report(env, session, &outcome.report, alloc)
     let object = outcome.into_object()
@@ -207,7 +216,7 @@ fn build(env: &Env, task: &Task, session: &mut Session, pool: &mut Pool, alloc: 
     defer bytes.deinit()
     let status = printed?
     if status != 0 { return Ok(status) }
-    emit(env, task, bytes.as_slice(), alloc)
+    emit(env, task, base, bytes.as_slice(), alloc)
 }
 
 // The directory and the name of the executable `task` writes.
@@ -217,7 +226,7 @@ const Place = struct {
 }
 
 // Links `object` and moves the executable into place; `run` starts it.
-fn emit(env: &Env, task: &Task, object: []u8, alloc: Allocator) Stop!u8 {
+fn emit(env: &Env, task: &Task, base: &Base, object: []u8, alloc: Allocator) Stop!u8 {
     let Ok(found) = find_libc(env, alloc) else { return Err(.Bug) }
     let Some(libc) = found else {
         env.eprintln("charmc: no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC")
@@ -231,7 +240,15 @@ fn emit(env: &Env, task: &Task, object: []u8, alloc: Allocator) Stop!u8 {
         env.eprintln("charmc: cannot make {}", place.dir)
         return Ok(FAILED)
     }
-    let status = write_and_link(env, place, libc.as_slice(), object, alloc)?
+    // The link's own context: a bug it meets is told here with its reason.
+    defer let scratch = Scratch.init(alloc)?
+    let ctx = Ctx.init(&scratch, &base.symbols, &base.cancel)
+    let linked = write_and_link(&ctx, env, place, libc.as_slice(), object, alloc)
+    let reason = ctx.finish()
+    if linked is Err(_) and reason is Some(why) {
+        env.eprintln("charmc: internal error: {}", why.what)
+    }
+    let status = linked?
     if status != 0 or task.mode != .Run { return Ok(status) }
     run_and_clean(env, task, place, alloc)
 }
@@ -249,7 +266,14 @@ fn place_of(task: &Task, scratch: &mut List(u8)) Stop!Place {
 
 // Writes the object, links it by a temporary name and renames the executable into place; the
 // object and the temporary name are removed.  The link's diagnostics go to standard error.
-fn write_and_link(env: &Env, place: Place, libc: []u8, object: []u8, alloc: Allocator) Stop!u8 {
+fn write_and_link(
+    ctx: &Ctx,
+    env: &Env,
+    place: Place,
+    libc: []u8,
+    object: []u8,
+    alloc: Allocator,
+) Stop!u8 {
     let fs = env.fs()
     var object_name = List(u8).init(alloc)
     defer object_name.deinit()
@@ -271,6 +295,7 @@ fn write_and_link(env: &Env, place: Place, libc: []u8, object: []u8, alloc: Allo
     }
     defer var reported = List(Reported).init(alloc)
     let linked = link_program(
+        ctx,
         env,
         alloc,
         libc,
