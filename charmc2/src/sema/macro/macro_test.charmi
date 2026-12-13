@@ -1,0 +1,133 @@
+// sema.macro.macro_test: the `expansion` query on the arguments of a call.
+//
+// Exports: nothing; this module holds tests.
+//
+// Each test is one source with a macro, one call's arguments (`sema.macro.args`) and the text the
+// query gives back: the macro's `quote`, its splices, and the marks of the tokens.
+
+import base.decl.DeclId
+import base.stop.Stop
+import index.hygiene.USER
+import sema.decl.fixtures_test.split
+import sema.decl.sig.signature
+import sema.decl.typedecl.type_of_decl
+import sema.macro.args.Arg
+import sema.macro.args.Args
+import sema.macro.args.intern
+import sema.macro.code.CodeBuilder
+import sema.macro.provide.provide
+import sema.queries.expansion.CallKey
+import sema.queries.expansion.Expansion
+import sema.queries.host.Host
+import sema.queries.kit_test.Parsed
+import sema.queries.kit_test.Session
+import sema.queries.kit_test.provide_inputs
+import sema.queries.kit_test.run
+import sema.queries.module_items.ModuleItems
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.resolve.kit_test.indexed_items
+import sema.resolve.provide.provide as provide_resolve
+import std.heap
+import std.testing
+import types.kit.Kit
+
+// What the query gave for a call: whether the text is the expected one, whether the macro failed,
+// and whether every token of the text has the user's mark.
+const Seen = struct {
+    text_is: bool,
+    failed: bool,
+    all_user: bool,
+}
+
+// A code argument written in the caller's source: every token has the user's mark.
+fn user_code(alloc: Allocator, text: []u8) Stop!Arg {
+    var b = CodeBuilder.init(alloc)
+    errdefer b.deinit()
+    b.push_text(text, USER, true, 0)?
+    Ok(Arg.Code(b.finish(true)))
+}
+
+// The expansion of `macro_name` called with `items`; its text is copied into `keep`.
+fn expand(alloc: Allocator, source: []u8, macro_name: []u8, items: []Arg, want: []u8) Stop!Seen {
+    defer var sources = split(alloc, source)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let found = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &found)
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    engine.provide(ModuleItems, indexed_items)?
+    engine.provide(Signature, signature)?
+    engine.provide(TypeOfDecl, type_of_decl)?
+    provide_resolve(&mut engine)?
+    provide(&mut engine)?
+    let first = sources.as_slice().get(0) ?? return Err(.Bug)
+    var names = heap.Arena.init(alloc)?
+    defer names.deinit()
+    let macro_decl = Session.decl(&base, macro_path(names.allocator(), first.module, macro_name)?)?
+    run(Seen, alloc, &base, &engine, &host, fn |macro_decl, items, want| (db) Stop!Seen {
+        ask(db, macro_decl, items, want)
+    })
+}
+
+fn ask(db: &Db(Host), macro_decl: DeclId, items: []Arg, want: []u8) Stop!Seen {
+    let host = db.host()
+    let args = intern(host, db.ctx(), &Args { wanted: .Expr, items })?
+    let key = CallKey { macro: .Decl(macro_decl), args }
+    let made = db.get(Expansion, key)?
+    var all_user = true
+    for mark in made.marks {
+        if mark != USER { all_user = false }
+    }
+    Ok(Seen { text_is: made.text == want, failed: made.failed, all_user })
+}
+
+// The path of a function of the module `module`.
+fn macro_path(alloc: Allocator, module: []u8, name: []u8) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(module)?
+    out.extend_from_slice("::")?
+    out.extend_from_slice(name)?
+    Ok(out.leak())
+}
+
+test "a splice puts the argument in the quote, in parentheses when it is more than an operand" (
+    alloc: Allocator,
+) {
+    var scratch = heap.Arena.init(alloc)?
+    defer scratch.deinit()
+    let arena = scratch.allocator()
+    let source: []u8 = "fn twice(comptime x: Ast(.Expr)) Ast(.Expr) { quote { $x + $x } }\n"
+    let operand = expand(alloc, source, "twice", &[user_code(arena, "a")?], " a + a ")?
+    testing.expect(operand.text_is)?
+    let sum = expand(alloc, source, "twice", &[user_code(arena, "a + 1")?], " (a + 1) + (a + 1) ")?
+    testing.expect(sum.text_is)?
+    testing.expect(not sum.failed)?
+}
+
+test "the tokens of a quote have a mark of the expansion, the argument's tokens keep the user's" (
+    alloc: Allocator,
+) {
+    var scratch = heap.Arena.init(alloc)?
+    defer scratch.deinit()
+    let arena = scratch.allocator()
+    let source: []u8 = "fn twice(comptime x: Ast(.Expr)) Ast(.Expr) { quote { $x + 1 } }\n"
+    let seen = expand(alloc, source, "twice", &[user_code(arena, "a")?], " a + 1 ")?
+    testing.expect(seen.text_is)?
+    testing.expect(not seen.all_user)?
+}
+
+test "a macro that reaches @compile_error gives a failed, empty expansion" (alloc: Allocator) {
+    var scratch = heap.Arena.init(alloc)?
+    defer scratch.deinit()
+    let arena = scratch.allocator()
+    let source: []u8 = "fn fail(comptime x: Ast(.Expr)) Ast(.Expr) { @compile_error(\"no\") }\n"
+    let seen = expand(alloc, source, "fail", &[user_code(arena, "a")?], "")?
+    testing.expect(seen.failed)?
+}

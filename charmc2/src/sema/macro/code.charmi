@@ -1,0 +1,125 @@
+// sema.macro.code: a code value, the text a macro builds and which hygiene context wrote each byte.
+//
+// Exports, each imported by name (`import sema.macro.code.Code`): `Seg`, `Code`, `CodeBuilder`.
+//
+// `Tokens` and `Ast(K)` of the specification (6.4) are held as source text: what the call wrote, or
+// what a `quote` made, byte for byte, so that line breaks and comments reach the parser as they
+// stood (a statement ends at its line).  Beside the text, runs of bytes (`Seg`) say who wrote them:
+// the hygiene mark of the context, whether the bytes came in through a call argument, and where
+// they were written (offset in the macro's declaration, or in the argument).  The expansion's
+// per-token marks and origins are read off the runs once the text is parsed (`sema.macro.expand`).
+// Precedent: rustc's `TokenStream` keeps a `Span` (with its `SyntaxContext`) per token; keeping
+// the text and runs is the same information without a token tree the parser must be given back.
+
+import base.stop.Stop
+import index.hygiene.Mark
+import std.heap
+import std.testing.expect
+
+/// A run of bytes of one hygiene context.  16 bytes.
+pub const Seg = struct {
+    /// How many bytes.
+    pub len: u32,
+    /// The context that wrote them.
+    pub mark: Mark,
+    /// True for bytes of a call argument, false for bytes of a macro's own `quote`.
+    pub from_call: bool,
+    /// Where the first byte was written: in the macro's declaration, or in the argument.
+    pub at: u32,
+}
+
+/// A code value.  The slices live in the allocator that built it.
+pub const Code = struct {
+    pub text: []u8,
+    pub segs: []Seg,
+    /// An expression (`Ast(.Expr)`): a splice of it that is more than one operand is parenthesized.
+    pub expr: bool,
+
+    /// The empty `Tokens`.
+    pub fn empty() Code { Code { text: "", segs: &[], expr: false } }
+
+    /// The run that holds byte `offset` of the text, with the offset of the run's first byte.
+    pub fn seg_at(self: &Code, offset: u32) ?(Seg, u32) {
+        var start: u32 = 0
+        for seg in self.segs {
+            if offset < start + seg.len { return Some((seg, start)) }
+            start += seg.len
+        }
+        None
+    }
+}
+
+/// Builds a `Code` from pieces.
+pub const CodeBuilder = linear struct {
+    pub alloc: Allocator,
+    text: List(u8),
+    segs: List(Seg),
+
+    /// An empty builder; memory from `alloc`.
+    pub fn init(alloc: Allocator) CodeBuilder {
+        CodeBuilder { alloc, text: List(u8).init(alloc), segs: List(Seg).init(alloc) }
+    }
+
+    /// Frees what was built.
+    pub fn deinit(self: CodeBuilder) void {
+        let CodeBuilder { alloc: _, text, segs } = self
+        text.deinit()
+        segs.deinit()
+    }
+
+    /// The number of bytes so far.
+    pub fn len(self: &CodeBuilder) usize { self.text.len() }
+
+    /// Appends `bytes` written by `mark`, `at` being the offset of the first one where it was written.
+    pub fn push_text(
+        self: &mut CodeBuilder,
+        bytes: []u8,
+        mark: Mark,
+        from_call: bool,
+        at: u32,
+    ) Stop!void {
+        if bytes.len == 0 { return Ok() }
+        self.text.extend_from_slice(bytes)?
+        let run = Seg { len: bytes.len.truncate(u32), mark, from_call, at }
+        if self.segs.last_mut() is Some(last) {
+            if last.mark == mark and last.from_call == from_call and last.at + last.len == at {
+                last.len += run.len
+                return Ok()
+            }
+        }
+        self.segs.push(run)?
+    }
+
+    /// Appends the code `other` as it is, runs included.
+    pub fn push_code(self: &mut CodeBuilder, other: &Code) Stop!void {
+        var start: usize = 0
+        for seg in other.segs {
+            let bytes = other.text.slice(start, start + seg.len as usize) ?? return Err(.Bug)
+            self.push_text(bytes, seg.mark, seg.from_call, seg.at)?
+            start += seg.len as usize
+        }
+    }
+
+    /// The code built, in `alloc`; the builder's own lists are released.
+    pub fn finish(self: CodeBuilder, expr: bool) Code {
+        let CodeBuilder { alloc: _, text, segs } = self
+        Code { text: text.leak(), segs: segs.leak(), expr }
+    }
+}
+
+test "adjacent bytes of one context are one run; a code value keeps its runs" (alloc: Allocator) {
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    var b = CodeBuilder.init(arena.allocator())
+    errdefer b.deinit()
+    b.push_text("ab", Mark.from(3), false, 10)?
+    b.push_text("cd", Mark.from(3), false, 12)?
+    b.push_text("e", Mark.from(0), true, 0)?
+    let code = b.finish(false)
+    expect code.text == "abcde"
+    expect code.segs.len == 2
+    expect (code.segs.get(0) ?? return Err(.Bug)).len == 4
+    let (seg, start) = code.seg_at(4) ?? return Err(.Bug)
+    expect seg.from_call and start == 4
+    expect code.seg_at(5) is None
+}

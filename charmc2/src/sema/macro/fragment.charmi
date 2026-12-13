@@ -1,0 +1,209 @@
+// sema.macro.fragment: the syntax and the hygiene of an expansion's text.
+//
+// Exports, each imported by name (`import sema.macro.fragment.parse_text`): `parse_text`,
+// `TokenMarks`, `token_marks`.
+//
+// An expansion is text.  It is parsed as one expression, or as the inside of a block, on the
+// parser's stack segment, and indexed with one hygiene mark per token (`index.index_fragment`):
+// a name binds a local only of its own mark.  The text lives in a table of one file that only this
+// parse sees, so the session's file table, immutable while jobs run, is never written; the tree
+// names that file as its own, and nothing outside the parse reads it back (a diagnostic about
+// expanded code is placed at the call).
+
+import base.once.Once
+import base.stop.Stop
+import base.stop.fatal_bug
+import diag.buf.Buf
+import index.file.FileIndex
+import index.file.index_fragment
+import index.hygiene.Mark
+import index.hygiene.Marks as TokenMarkSet
+import index.scope.ItemScopes
+import jobs.job.Job
+import sema.macro.args.Wanted
+import sema.macro.code.Code
+import sema.queries.expansion.Origin
+import source.anchor.Anchors
+import source.files.Files
+import syntax.parser.Fragment
+import syntax.parser.PARSE_STACK
+import syntax.parser.parse_fragment
+import syntax.token.Tok
+import syntax.tree.ItemId
+import syntax.tree.Syntax
+import syntax.tree.Tree
+
+/// The path the expansion's one file goes by.
+const EXPANSION_PATH: []u8 = "<expansion>"
+
+// The fragment `text` makes, on the parser's stack: a `Tree` is no value a fiber may return, so the
+// caller gets what the fiber left in `slot`.
+fn read_text(
+    job: &Job,
+    alloc: Allocator,
+    text: []u8,
+    wanted: Wanted,
+    problems: &mut Buf,
+) Stop!Tree {
+    var files = Files.init(alloc, Anchors.init(alloc))
+    defer files.deinit()
+    let file = files.add(EXPANSION_PATH, text)?
+    parse_fragment(
+        &job.ctx,
+        alloc,
+        &files,
+        file,
+        0,
+        text.len.truncate(u32),
+        what_of(wanted),
+        problems,
+    )
+}
+
+// What the text is read as.
+fn what_of(wanted: Wanted) Fragment {
+    match wanted {
+        .Expr => .Expr,
+        .Stmts => .Block,
+    }
+}
+
+/// The marks and origins of the tokens of `code` read as `wanted`; the syntax problems go to
+/// `problems`.
+pub fn read_marks(
+    job: &Job,
+    alloc: Allocator,
+    code: &Code,
+    eof: Mark,
+    wanted: Wanted,
+    problems: &mut Buf,
+) Stop!TokenMarks {
+    var result: ?TokenMarks = None
+    job.grow_stack_sized(PARSE_STACK, void, fn |&mut result, alloc, code, eof, wanted, problems| (
+        job,
+    ) Stop!void {
+        let tree = read_text(job, alloc, code.text, wanted, problems)?
+        defer tree.deinit()
+        result = Some(token_marks(&tree, code, eof, alloc)?)
+        Ok()
+    })?
+    let marks = result ?? return Err(Stop.Bug)
+    Ok(marks)
+}
+
+/// The marks and origins of each token of a fragment, in token order, `Eof` included.
+pub const TokenMarks = struct {
+    pub marks: []Mark,
+    pub origins: []Origin,
+}
+
+/// The mark of each token of `tree`, read off the runs of `code` that wrote its bytes; the end of
+/// the file has the mark `eof`.
+pub fn token_marks(tree: &Tree, code: &Code, eof: Mark, alloc: Allocator) Stop!TokenMarks {
+    var marks = List(Mark).init(alloc)
+    errdefer marks.deinit()
+    var origins = List(Origin).init(alloc)
+    errdefer origins.deinit()
+    for n in 0..tree.token_count() {
+        let tok = Tok.try_from(n) ?? return Err(.Bug)
+        let start = tree.token_start(tok)
+        if code.seg_at(start) is Some((seg, first)) {
+            marks.push(seg.mark)?
+            origins.push(Origin { from_call: seg.from_call, at: seg.at + (start - first) })?
+        } else {
+            marks.push(eof)?
+            origins.push(Origin { from_call: false, at: 0 })?
+        }
+    }
+    Ok(TokenMarks { marks: marks.leak(), origins: origins.leak() })
+}
+
+/// An expansion read: its tree and its index.  A name the call's arguments brought in is resolved
+/// by the checker (`Cx.binding`) against the sources the call is in.
+pub const Opened = linear struct {
+    tree: Tree,
+    index: FileIndex,
+    text: []u8,
+    /// How many problems of syntax were reported when it was read.
+    pub problems: usize,
+
+    /// The expansion `text` read as `wanted`, its tokens' marks `marks`; the syntax problems are
+    /// reported into `problems`.
+    pub fn open(
+        job: &Job,
+        alloc: Allocator,
+        text: []u8,
+        marks: []Mark,
+        wanted: Wanted,
+        problems: &mut Buf,
+    ) Stop!Opened {
+        var slot = Once(Opened).init()
+        let ran = job.grow_stack_sized(PARSE_STACK, void, fn |
+            &mut slot,
+            alloc,
+            text,
+            marks,
+            wanted,
+            problems,
+        | (job) Stop!void {
+            let tree = read_text(job, alloc, text, wanted, problems)?
+            let syn = Syntax { tree: &tree, bytes: text }
+            let index = index_fragment(
+                &job.ctx,
+                alloc,
+                syn,
+                TokenMarkSet.of_tokens(marks),
+                problems,
+            ) else |stop| {
+                tree.deinit()
+                return Err(stop)
+            }
+            let opened = Opened { tree, index, text, problems: problems.len() }
+            if slot.set(opened) is Some(lost) {
+                lost.deinit()
+                return Err(Stop.Bug)
+            }
+            Ok()
+        })
+        let made = slot.into_inner()
+        if ran is Err(stop) {
+            if made is Some(unused) { unused.deinit() }
+            return Err(stop)
+        }
+        let opened = made ?? return Err(Stop.Bug)
+        Ok(opened)
+    }
+
+    /// Moves the fragment into `arena`, which the caller frees whole (the check's scratch memory):
+    /// nothing frees the tree and the index one by one.  The reference lives as long as the arena,
+    /// which is what a checker's source frame needs, for it outlives the call that made the fragment.
+    pub fn into_arena(self: Opened, arena: Allocator) Stop!&Opened {
+        let Ok(slot) = arena.alloc(Opened, 1) else {
+            self.deinit()
+            return Err(Stop.OutOfMemory)
+        }
+        // SAFETY: `slot` is fresh memory for one `Opened`; the arena owns it from here and the
+        // parts it holds were made in that arena, so dropping the arena frees them.
+        let placed = unsafe {
+            slot.write(self)
+            &*slot
+        }
+        Ok(placed)
+    }
+
+    /// Frees the tree and the index.
+    pub fn deinit(self: Opened) void {
+        let Opened { tree, index, text: _, problems: _ } = self
+        tree.deinit()
+        index.deinit()
+    }
+
+    /// The syntax of the fragment.
+    pub fn syntax(self: &Opened) Syntax { Syntax { tree: &self.tree, bytes: self.text } }
+
+    /// The scopes of the fragment.
+    pub fn scopes(self: &Opened) ItemScopes {
+        let item = ItemId.try_from(0) ?? fatal_bug("an expansion has no item")
+        self.index.scopes(item)
+    }
+}

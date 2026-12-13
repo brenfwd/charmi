@@ -1,0 +1,145 @@
+// sema.macro.shape: what a macro's parameters ask of the call (6.4).
+//
+// Exports, each imported by name (`import sema.macro.shape.Shape`): `Form`, `Take`, `Param`, `Shape`,
+// `shape_of`.
+//
+// A macro is a function with a compile-time parameter or a result of code type.  Its parameters
+// say how the call's arguments become code: `comptime Tokens` takes a brace group raw,
+// `comptime Ast(K)` parses it as `K`, a trailing `comptime args: ..Ast(.Expr)` (or `..Tokens`) takes
+// every remaining argument, and any other compile-time parameter takes a literal.  The classes are
+// read off the written parameter types, which is all a call site has: `signature` leaves a
+// compile-time parameter's type to `instance`.
+
+import base.stop.Stop
+import base.sym.Sym
+import base.symbols.Symbols
+import sema.queries.items.ItemSyntax
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.CallView
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+
+/// The code type of a parameter: `Tokens`, or `Ast(K)` for a kind `K`.
+pub const Form = enum(u8) {
+    Tokens,
+    Expr,
+    Stmt,
+    Block,
+    Item,
+    Type,
+    Pattern,
+}
+
+/// How a parameter takes its argument.
+pub const Take = enum {
+    /// One argument, as code of the form.
+    Code(Form),
+    /// Every remaining argument, each as code of the form (`..Ast(.Expr)`).
+    Rest(Form),
+    /// A slice of code (`[]Ast(.Expr)`): what a helper takes from a macro's variadic tail.
+    Items,
+    /// A compile-time value that is no code: an integer, a string or a bool literal.
+    Literal,
+}
+
+/// A parameter of a macro.
+pub const Param = struct {
+    pub name: Sym,
+    pub take: Take,
+}
+
+/// A macro read off its syntax.
+pub const Shape = struct {
+    pub params: []Param,
+    /// The function's syntax and its body.
+    pub syntax: Syntax,
+    pub node: Node,
+    pub body: ?Node,
+    /// The first byte of the declaration: where offsets in it are counted from.
+    pub base: u32,
+    /// The code type of the result is given: a function that returns code is a macro even when no
+    /// parameter is code.
+    pub returns_code: bool,
+
+    /// Whether the last parameter takes the rest of the arguments.
+    pub fn is_variadic(self: &Shape) bool {
+        if self.params.len == 0 { return false }
+        let Some(last) = self.params.get(self.params.len - 1) else { return false }
+        last.take is .Rest(_)
+    }
+}
+
+/// The macro written at `found`; `None` when it is no function.
+pub fn shape_of(symbols: &Symbols, alloc: Allocator, found: &ItemSyntax) Stop!?Shape {
+    let syn = found.syntax
+    let core = Decl.from(syn, found.node).core
+    let Some(view) = FnView.from(syn, core) else { return Ok(None) }
+    var params = List(Param).init(alloc)
+    errdefer params.deinit()
+    if view.params() is Some(list) {
+        for each in list.iter() {
+            let Some(param) = ParamView.from(syn, each) else { continue }
+            let name = symbols.intern(syn.token_text(param.name()))?
+            params.push(Param { name, take: take_of(&syn, &param) })?
+        }
+    }
+    let returns_code = if view.result() is Some(result) {
+        form_of(&syn, result) is Some(_)
+    } else {
+        false
+    }
+    Ok(Some(Shape {
+        params: params.leak(),
+        syntax: syn,
+        node: core,
+        body: view.body(),
+        base: syn.span(found.node).lo,
+        returns_code,
+    }))
+}
+
+// How `param` takes its argument, by its written type.
+fn take_of(syn: &Syntax, param: &ParamView) Take {
+    let Some(ty) = param.ty() else { return .Literal }
+    if not param.is_comptime() { return .Literal }
+    if param.is_rest() {
+        if form_of(syn, ty) is Some(form) { return .Rest(form) }
+        return .Literal
+    }
+    if syn.kind(ty) == .SliceType {
+        if syn.child(ty, 0) is Some(element) and form_of(syn, element) is Some(_) { return .Items }
+    }
+    if form_of(syn, ty) is Some(form) { .Code(form) } else { .Literal }
+}
+
+// The form of the type written at `ty`: `Tokens`, or `Ast(.K)`; `None` for any other type.
+fn form_of(syn: &Syntax, ty: Node) ?Form {
+    match syn.kind(ty) {
+        .Name => if syn.token_text(syn.main_token(ty)) == "Tokens" { Some(.Tokens) } else { None },
+        .Call => {
+            let view = CallView.from(*syn, ty)?
+            let callee = view.callee()?
+            if syn.kind(callee) != .Name or syn.token_text(syn.main_token(callee)) != "Ast" {
+                return None
+            }
+            var rest = view.args()
+            let first = rest.next()?
+            if syn.kind(first) != .DotName { return None }
+            form_named(syn.token_text(syn.tree.last_token(first)))
+        },
+        _ => None,
+    }
+}
+
+// The form `Ast(.name)` names.
+fn form_named(name: []u8) ?Form {
+    if name == "Expr" { return Some(.Expr) }
+    if name == "Stmt" { return Some(.Stmt) }
+    if name == "Block" { return Some(.Block) }
+    if name == "Item" { return Some(.Item) }
+    if name == "Type" { return Some(.Type) }
+    if name == "Pattern" { return Some(.Pattern) }
+    None
+}
