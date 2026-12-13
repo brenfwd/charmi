@@ -1,0 +1,552 @@
+// backend.lir.lower: a function of CIR lowered to LIR.
+//
+// Exports, each imported by name (`import backend.lir.lower.lower`): `lower`, `Env`, `Names`,
+// `Named`, `Lowered`, `TrapRow`, `Data`.  `Lower`, `Home` and the walk are for the lowering's
+// other modules (`lower_mem`, `lower_ops`, `lower_call`, `lower_intrinsic`).
+//
+// One pass per function, in block order, over the instructions that execute
+// (`cir.side.executed`: a `Deferred` group the linearity analysis decided `Skip` is not seen, one
+// decided `Run` is its call).  The input is the function with its `Proofs` and `Defers` tables;
+// the target enters only through the layouts and the calling conventions (`backend.abi`), so
+// the same input gives the same LIR on every host.  The lowering may emit any instruction, the
+// optional groups included: `backend/native` legalizes what a target lacks.
+//
+// Values.  A type is held as `lower_rep` says: nothing (zero-sized), one register (a machine
+// value of at most 8 bytes: `bool` as an `i8` of 0 or 1, integers, floats, pointers, an enum
+// without payloads as its tag, an option whose `None` is a niche), or bytes in memory
+// (everything else, 128-bit integers and vectors included), moved by `copy`.
+//
+// Locals.  A local lives in a stack slot, with the variable's description when the program names
+// it, unless the CIR marks it as a register candidate (a scalar whose address is never taken),
+// it is held in a register, and every mention of it is in one block, the first a write: then
+// each value written to it is a virtual register of that block.  The result of a function that
+// returns in memory lives where the caller said: its address is kept in a slot.
+//
+// Blocks.  LIR's `b0` receives the parameters (`param`, stored into the parameters' slots) and
+// jumps to the first CIR block, unless nothing branches to that one: then it is lowered into `b0`
+// itself and a parameter may stay in a register.  Each CIR block is one LIR block, laid out in
+// the same order; a `switch_int` on sparse values and a `switch_case` add no block (the index of
+// the arm is computed by `select`s, then one `switch`).
+//
+// Places.  A place is an address: its local's slot (or the address a pointer register holds),
+// a field or payload at the offset its layout gives, an element at its index times the stride
+// (the pointer word of a slice loaded first), a dereference loads the pointer.  No bound is
+// checked: an `Index` or `SliceBounds` obligation reaches code generation only proven.
+//
+// Obligations.  A proven obligation is the plain instruction.  An `Overflow` the range analysis
+// left to a trap is the trapping instruction (`sadd_trap`, `uneg_trap`, ..) at a trap site of its
+// own: the site's message symbol is `backend.abi.runtime.TRAP_PREFIX`, the function's symbol, `.`
+// and the site's number, with length 0, and `Lowered.traps` gives the span and operator of each
+// site, from which the emitter of the object writes the message (10.3.3) and the lengths.  Any
+// other answer reaching the back end is a `Bug`.
+//
+// Calls.  `backend.abi.classify` gives the pieces of every argument and of the result; each is
+// read from the argument's bytes (an integer the convention extends travels in an `i32`
+// register), written to the stack argument area, or, for a piece that carries a copy, made into a
+// fresh slot whose address travels.  A result in memory is written where the destination is.
+// A method of a view is called through the table laid out by `backend.abi.vtable`, with the
+// referent's address as the receiver.
+//
+// Not implemented yet, reported as such: 128-bit division and shifts, the intrinsics whose
+// symbols the run-time contract has not named (`heap.*`, `fiber.tls_slot`, `sys.*`,
+// `valgrind.request`, `arch.cpu_has`, `bench.*`, the x86 and AArch64 ones), linear views, masks
+// (vectors of `bool`).
+
+import backend.abi.parts.Conv
+import backend.abi.runtime.TRAP_PREFIX
+import backend.abi.shape.CallShape
+import backend.lir.builder.Builder
+import backend.lir.function.Function
+import backend.lir.function.SlotVar
+import backend.lir.inst.BlockId
+import backend.lir.inst.Class
+import backend.lir.inst.Linkage
+import backend.lir.inst.SlotId
+import backend.lir.inst.TrapId
+import backend.lir.inst.VReg
+import backend.lir.lower_call
+import backend.lir.lower_intrinsic
+import backend.lir.lower_mem
+import backend.lir.lower_ops
+import backend.lir.lower_rep.Reps
+import backend.lir.lower_term
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import cir.func.Function as CirFunction
+import cir.ids.BlockId as CirBlock
+import cir.ids.InstId as CirInst
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.side.Defers
+import cir.side.Proofs
+import cir.side.executed
+import cir.types.Types
+import types.key.CallConv
+import types.key.TypeId
+import types.key.ValueId
+import types.layout.Layouts
+
+/// A symbol and where it is defined.
+pub const Named = struct {
+    pub name: Sym,
+    pub linkage: Linkage,
+}
+
+/// The symbols of a program, filled before its functions are lowered and only read while they
+/// are: functions (by their function reference), frozen objects (by their value) and method
+/// tables (by interface and type).  Linear: freed with `deinit`.
+pub const Names = linear struct {
+    functions: Map(ValueId, Named),
+    frozen: Map(ValueId, Sym),
+    tables: Map(u64, Sym),
+
+    /// An empty table.
+    pub fn init(alloc: Allocator) Names {
+        Names {
+            functions: Map(ValueId, Named).init(alloc),
+            frozen: Map(ValueId, Sym).init(alloc),
+            tables: Map(u64, Sym).init(alloc),
+        }
+    }
+
+    /// Frees the table.
+    pub fn deinit(self: Names) void {
+        let Names { functions, frozen, tables } = self
+        functions.deinit()
+        frozen.deinit()
+        tables.deinit()
+    }
+
+    /// Names the function `function`.
+    pub fn add_function(self: &mut Names, function: ValueId, named: Named) Stop!void {
+        _ = self.functions.insert(function, named)?
+        Ok()
+    }
+
+    /// Names the frozen object that holds `value`.
+    pub fn add_frozen(self: &mut Names, value: ValueId, name: Sym) Stop!void {
+        _ = self.frozen.insert(value, name)?
+        Ok()
+    }
+
+    /// Names the method table of `concrete` seen through `iface`.
+    pub fn add_table(self: &mut Names, iface: TypeId, concrete: TypeId, name: Sym) Stop!void {
+        _ = self.tables.insert(table_key(iface, concrete), name)?
+        Ok()
+    }
+
+    /// The symbol of the function `function`.
+    pub fn function(self: &Names, function: ValueId) ?Named {
+        if self.functions.get(&function) is Some(named) { return Some(*named) }
+        None
+    }
+
+    /// The symbol of the frozen object that holds `value`.
+    pub fn frozen(self: &Names, value: ValueId) ?Sym {
+        if self.frozen.get(&value) is Some(name) { return Some(*name) }
+        None
+    }
+
+    /// The symbol of the method table of `concrete` seen through `iface`.
+    pub fn table(self: &Names, iface: TypeId, concrete: TypeId) ?Sym {
+        if self.tables.get(&table_key(iface, concrete)) is Some(name) { return Some(*name) }
+        None
+    }
+}
+
+fn table_key(iface: TypeId, concrete: TypeId) u64 {
+    (iface.raw() as u64) << 32 | concrete.raw() as u64
+}
+
+/// What the lowering of every function of a program reads.
+pub const Env = struct {
+    pub types: &Types,
+    /// The layouts of the target code is made for.
+    pub layouts: &Layouts,
+    pub names: &Names,
+}
+
+/// A trap site of a lowered function: where the operation is and which operator it is, from
+/// which the emitter writes the message `PATH:LINE:COL: arithmetic overflow in `OP`` (10.3.3).
+pub const TrapRow = struct {
+    pub site: TrapId,
+    /// The span of the operation: byte offsets from the start of the function's declaration.
+    pub lo: u32,
+    pub hi: u32,
+    /// The operator: `+`, `-` or `*`.
+    pub operator: u8,
+}
+
+/// A data object the lowering made for the function: a thread-local word, zero at the start of
+/// each thread, of `size` bytes aligned to `size`.
+pub const Data = struct {
+    pub name: Sym,
+    pub size: u32,
+}
+
+/// A function lowered, with its trap sites and the data it defines.  Linear: freed with `deinit`.
+pub const Lowered = linear struct {
+    pub function: Function,
+    pub traps: List(TrapRow),
+    pub data: List(Data),
+
+    /// Frees the function and its tables.
+    pub fn deinit(self: Lowered) void {
+        let Lowered { function, traps, data } = self
+        function.deinit()
+        traps.deinit()
+        data.deinit()
+    }
+}
+
+/// Where a local of the CIR function lives.
+pub const Home = enum {
+    /// A zero-sized local: nowhere.
+    Nowhere,
+    /// In a register of the block it is mentioned in.
+    Reg,
+    /// In a stack slot.
+    Slot(SlotId),
+    /// In memory whose address a slot holds: the result of a function that returns in memory.
+    Behind(SlotId),
+}
+
+/// The state of the lowering of one function.  Linear: it ends with `finish` or `discard`.
+pub const Lower = linear struct {
+    pub env: &Env,
+    pub f: &CirFunction,
+    pub proofs: &Proofs,
+    pub mut b: Builder,
+    pub mut reps: Reps,
+    /// The symbol of the function.
+    pub symbol: Sym,
+    /// The class of an address.
+    pub pointer: Class,
+    /// Per local: where it lives.
+    pub mut homes: List(Home),
+    /// Per local held in a register: the register of the value it holds now.
+    pub mut current: List(?VReg),
+    /// Per CIR block: its LIR block.
+    pub mut blocks: List(BlockId),
+    /// The call shapes met so far, by function type.
+    pub mut shapes: Map(TypeId, CallShape),
+    pub mut traps: List(TrapRow),
+    pub mut data: List(Data),
+    /// The source position of the last `pos` of the block being filled.
+    pub mut at: ?u32,
+
+    fn init(ctx: &Ctx, env: &Env, f: &CirFunction, proofs: &Proofs, named: Named) Lower {
+        let alloc = ctx.alloc()
+        let conv = if f.attrs.conv == CallConv.C { Conv.C } else { Conv.Charmi }
+        Lower {
+            env,
+            f,
+            proofs,
+            b: Builder.init(ctx, named.name, conv, .I64),
+            reps: Reps.init(alloc),
+            symbol: named.name,
+            pointer: .I64,
+            homes: List(Home).init(alloc),
+            current: List(?VReg).init(alloc),
+            blocks: List(BlockId).init(alloc),
+            shapes: Map(TypeId, CallShape).init(alloc),
+            traps: List(TrapRow).init(alloc),
+            data: List(Data).init(alloc),
+            at: None,
+        }
+    }
+
+    // Everything but the builder and the tables `Lowered` keeps.
+    fn release(self: Lower) (Builder, List(TrapRow), List(Data)) {
+        let Lower {
+            env: _,
+            f: _,
+            proofs: _,
+            b,
+            reps,
+            symbol: _,
+            pointer: _,
+            homes,
+            current,
+            blocks,
+            shapes,
+            traps,
+            data,
+            at: _,
+        } = self
+        reps.deinit()
+        homes.deinit()
+        current.deinit()
+        blocks.deinit()
+        shapes.deinit()
+        (b, traps, data)
+    }
+
+    fn finish(self: Lower) Stop!Lowered {
+        let (b, traps, data) = self.release()
+        match b.finish() {
+            Ok(function) => Ok(Lowered { function, traps, data }),
+            Err(stop) => {
+                traps.deinit()
+                data.deinit()
+                Err(stop)
+            },
+        }
+    }
+
+    fn discard(self: Lower) void {
+        let (b, traps, data) = self.release()
+        b.discard()
+        traps.deinit()
+        data.deinit()
+    }
+
+    /// Where `local` lives.
+    pub fn home(self: &Lower, local: LocalId) Home {
+        *(self.homes.get(local.raw() as usize) ?? &Home.Nowhere)
+    }
+
+    /// The LIR block of the CIR block `block`.
+    pub fn block_of(self: &Lower, block: CirBlock) BlockId {
+        *(self.blocks.get(block.raw() as usize) ?? &BlockId.MIN)
+    }
+
+    /// The register `local` holds now, in the block being filled.
+    pub fn value_of(self: &Lower, ctx: &Ctx, local: LocalId) Stop!VReg {
+        if self.current.get(local.raw() as usize) is Some(held) and *held is Some(reg) {
+            return Ok(reg)
+        }
+        Err(ctx.bug("lir.lower: a register local read before it is written in its block"))
+    }
+
+    /// Records that `local` now holds `reg`.
+    pub fn set_value(self: &mut Lower, local: LocalId, reg: VReg) void {
+        if self.current.get_mut(local.raw() as usize) is Some(slot) { *slot = Some(reg) }
+    }
+
+    /// A new trap site for an overflow of `operator` at the instruction `inst`.
+    pub fn trap_site(self: &mut Lower, ctx: &Ctx, inst: CirInst, operator: u8) Stop!TrapId {
+        defer var name = List(u8).init(ctx.alloc())
+        name.extend_from_slice(TRAP_PREFIX)?
+        name.extend_from_slice(ctx.symbols.text(self.symbol))?
+        name.push(b'.')?
+        push_decimal(&mut name, self.traps.len() as u64)?
+        let message = self.b.symbol(ctx.symbols.intern(name.as_slice())?, .Program)?
+        let site = self.b.trap_site(message, 0)?
+        var lo: u32 = 0
+        var hi: u32 = 0
+        if self.f.inst_span(inst) is Some(span) {
+            lo = self.f.span(span).lo
+            hi = self.f.span(span).hi
+        }
+        self.traps.push(TrapRow { site, lo, hi, operator })?
+        Ok(site)
+    }
+}
+
+/// Appends the decimal digits of `value`.
+pub fn push_decimal(out: &mut List(u8), value: u64) Stop!void {
+    var digits: [20]u8 = [0] ** 20
+    var at: usize = 20
+    var rest = value
+    loop {
+        at -= 1
+        digits[at] = b'0' + (rest % 10).truncate(u8)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    out.extend_from_slice(digits.slice(at, 20) ?? &[])?
+    Ok()
+}
+
+/// Lowers `function`, whose obligations `proofs` answers and whose deferred groups `defers`
+/// decides, for the target of `env.layouts`.  The function must pass the CIR verifier for code
+/// generation; a construct not handled yet is `ctx.unimplemented`.
+pub fn lower(
+    ctx: &Ctx,
+    env: &Env,
+    function: &CirFunction,
+    proofs: &Proofs,
+    defers: &Defers,
+) Stop!Lowered {
+    if env.layouts.target.pointer_bytes() != 8 {
+        return Err(ctx.unimplemented("the native back end for a target with 32-bit pointers"))
+    }
+    let named = env.names.function(function.name)
+        ?? return Err(ctx.bug("lir.lower: a function the names table does not have"))
+    var l = Lower.init(ctx, env, function, proofs, named)
+    match body(&mut l, ctx, defers) {
+        Ok(_) => l.finish(),
+        Err(stop) => {
+            l.discard()
+            Err(stop)
+        },
+    }
+}
+
+// The whole function: homes, blocks, the entry, then each block.
+fn body(l: &mut Lower, ctx: &Ctx, defers: &Defers) Stop!void {
+    let entry_joins = has_predecessor(l.f, ctx)?
+    place_locals(l, ctx, defers, not entry_joins)?
+    let entry = l.b.block()?
+    for block in l.f.blocks().iter() {
+        let made = if block.raw() == 0 and not entry_joins { entry } else { l.b.block()? }
+        l.blocks.push(made)?
+    }
+    l.b.begin(entry)?
+    lower_call.receive_params(l, ctx)?
+    if entry_joins { l.b.jump(l.block_of(CirBlock.MIN))? }
+    for block in l.f.blocks().iter() {
+        ctx.check()?
+        if block.raw() != 0 or entry_joins { l.b.begin(l.block_of(block))? }
+        l.at = None
+        var walk = executed(l.f, block, defers)
+        while walk.next() is Some(id) { instruction(l, ctx, id)? }
+        lower_term.terminator(l, ctx, block)?
+    }
+    Ok()
+}
+
+// True when a terminator names the first block.
+fn has_predecessor(f: &CirFunction, ctx: &Ctx) Stop!bool {
+    defer var targets = List(CirBlock).init(ctx.alloc())
+    for block in f.blocks().iter() {
+        targets.clear()
+        f.terminator(block).targets(&mut targets)?
+        for target in targets.as_slice() { if target.raw() == 0 { return Ok(true) } }
+    }
+    Ok(false)
+}
+
+// One instruction that executes.
+fn instruction(l: &mut Lower, ctx: &Ctx, id: CirInst) Stop!void {
+    mark_position(l, id)?
+    let inst = l.f.inst(id)
+    match inst {
+        .Call(call) => lower_call.call(l, ctx, &call),
+        .Intrinsic(v) => lower_intrinsic.intrinsic(l, ctx, id, &v),
+        // Storage markers and the markers of deferred groups emit nothing; `executed` never
+        // gives the latter.
+        .StorageLive(_) | .StorageDead(_) | .Deferred(_) => Ok(),
+        .Assign(_) |
+            .Ref(_) |
+            .RawAddr(_) |
+            .Slice(_) |
+            .Unary(_) |
+            .Binary(_) |
+            .Cast(_) |
+            .Aggregate(_) |
+            .Repeat(_) |
+            .Len(_) |
+            .Discriminant(_) |
+            .MakeView(_) |
+            .ViewUpcast(_) |
+            .ViewConst(_) => lower_ops.operation(l, ctx, id, &inst),
+    }
+}
+
+// A `pos` before the first instruction of each new source position in the block.
+fn mark_position(l: &mut Lower, id: CirInst) Stop!void {
+    let span = l.f.inst_span(id) ?? return Ok()
+    let lo = l.f.span(span).lo
+    if l.at == Some(lo) { return Ok() }
+    l.at = Some(lo)
+    l.b.pos(lo)
+}
+
+// -- where the locals live ----------------------------------------------------------------
+
+// What the walk has seen of one local.
+const Seen = struct {
+    block: ?CirBlock,
+    many_blocks: bool,
+    // The first mention in its block writes the whole local.
+    written_first: bool,
+}
+
+// Decides the home of every local and makes the slots.
+fn place_locals(l: &mut Lower, ctx: &Ctx, defers: &Defers, params_in_entry: bool) Stop!void {
+    defer var seen = List(Seen).init(ctx.alloc())
+    for local in l.f.locals().iter() {
+        let param = local.raw() < l.f.params().len
+        let start = if param and params_in_entry { Some(CirBlock.MIN) } else { None }
+        seen.push(Seen { block: start, many_blocks: false, written_first: param })?
+    }
+    mentions(l.f, ctx, defers, &mut seen)?
+    for local in l.f.locals().iter() {
+        let home = home_of(l, ctx, local, seen.get(local.raw() as usize))?
+        l.homes.push(home)?
+        l.current.push(None)?
+    }
+    Ok()
+}
+
+// Notes every mention of every local, in the order the instructions execute.
+fn mentions(f: &CirFunction, ctx: &Ctx, defers: &Defers, seen: &mut List(Seen)) Stop!void {
+    defer var places = List(PlaceId).init(ctx.alloc())
+    for block in f.blocks().iter() {
+        ctx.check()?
+        var walk = executed(f, block, defers)
+        while walk.next() is Some(id) {
+            let inst = f.inst(id)
+            places.clear()
+            inst.places(&mut places)?
+            let writes = inst.dst() is Some(_)
+            for (index, place) in places.as_slice().enumerate() {
+                if index > 0 or not writes { mention(f, seen, block, place, false) }
+            }
+            if inst.dst() is Some(dst) { mention(f, seen, block, dst, true) }
+        }
+        places.clear()
+        f.terminator(block).places(&mut places)?
+        for place in places.as_slice() { mention(f, seen, block, place, false) }
+        // `return` reads the result.
+        if f.terminator(block) is .Return { note(seen, block, f.result(), false) }
+    }
+    Ok()
+}
+
+// One mention of `place`: a write of its whole local when `write` and its path is empty, else a
+// read of its local and of the locals its indexes name.
+fn mention(f: &CirFunction, seen: &mut List(Seen), block: CirBlock, place: PlaceId, write: bool) {
+    let view = f.place(place)
+    note(seen, block, view.local, write and view.path.len == 0)
+    for step in view.path { if step is .Index(index) { note(seen, block, index, false) } }
+}
+
+fn note(seen: &mut List(Seen), block: CirBlock, local: LocalId, write: bool) {
+    let entry = seen.get_mut(local.raw() as usize) ?? return
+    if entry.block is Some(first) {
+        if first != block { entry.many_blocks = true }
+        return
+    }
+    entry.block = Some(block)
+    entry.written_first = write
+}
+
+// The home of `local` given what the walk saw of it.
+fn home_of(l: &mut Lower, ctx: &Ctx, local: LocalId, seen: ?&Seen) Stop!Home {
+    let decl = *l.f.local(local)
+    let info = l.reps.info(ctx, l.env.types, l.env.layouts, decl.ty)?
+    if info.rep is .Zero { return Ok(.Nowhere) }
+    if seen is Some(found) and
+        decl.register and
+        info.rep is .Reg(_) and
+        found.written_first and
+        not found.many_blocks {
+        return Ok(.Reg)
+    }
+    if local == l.f.result() and lower_call.returns_in_memory(l, ctx)? {
+        return Ok(.Behind(l.b.slot(8, 8)?))
+    }
+    let size = round_up(info.layout.size, 8).truncate(u32)
+    let slot = l.b.slot(size, info.layout.align.max(1))?
+    if decl.name is Some(name) {
+        l.b.slot_var(SlotVar { slot, name, ty: decl.ty, scope_from: 0, scope_to: u32.MAX })?
+    }
+    Ok(.Slot(slot))
+}
+
+/// `value` rounded up to a multiple of `to`, a power of two.
+pub fn round_up(value: u64, to: u64) u64 { (value + to - 1) & ~(to - 1) }

@@ -1,0 +1,640 @@
+// backend.lir.lower_mem: places, operands and constants while a function is lowered.
+//
+// Exports, each imported by name (`import backend.lir.lower_mem.Val`): `Loc`, `Val`, and the
+// functions below; for the lowering's modules alone.
+//
+// A place is located once per use: its address is computed in the block that uses it, so no
+// register crosses a block.  An operand is read as a `Val`: a register for a type held in one, the
+// address of its bytes for one held in memory (a constant of such a type is first written to a
+// fresh slot).  Bytes travel between memory and registers in pieces of 1 to 8 bytes; a piece
+// whose size is not a power of two is moved as smaller ones, so no access reaches past the value.
+
+import backend.lir.inst.Addr
+import backend.lir.inst.Class
+import backend.lir.inst.Index
+import backend.lir.inst.Operand as LirOperand
+import backend.lir.inst.Scale
+import backend.lir.inst.SymbolId
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower.round_up
+import backend.lir.lower_rep.Info
+import backend.lir.lower_rep.class_of_bytes
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.typing
+import types.key.PointerBase
+import types.key.TypeId
+import types.key.ValueId
+import types.layout.Layout
+
+/// Where a place is.
+pub const Loc = enum {
+    /// Zero-sized: nowhere.
+    Nowhere,
+    /// The whole of a local held in a register.
+    Reg(LocalId),
+    /// Bytes at an address.
+    Mem(Addr),
+}
+
+/// A value read for an instruction.
+pub const Val = enum {
+    /// A zero-sized value.
+    Nothing,
+    Reg(VReg),
+    /// The address of the value's bytes.
+    Mem(Addr),
+}
+
+/// What the lowering knows of `ty`.
+pub fn info(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!Info {
+    l.reps.info(ctx, l.env.types, l.env.layouts, ty)
+}
+
+/// The type of `place`.
+pub fn place_type(l: &Lower, ctx: &Ctx, place: PlaceId) Stop!TypeId {
+    let ty = typing.place_type(ctx, l.f, l.env.types, place)?
+        ?? return Err(ctx.bug("lir.lower: a place without a type"))
+    Ok(ty)
+}
+
+/// The type of `operand`.
+pub fn operand_type(l: &Lower, ctx: &Ctx, operand: &Operand) Stop!TypeId {
+    let ty = typing.operand_type(ctx, l.f, l.env.types, operand)?
+        ?? return Err(ctx.bug("lir.lower: an operand without a type"))
+    Ok(ty)
+}
+
+// -- addresses ----------------------------------------------------------------------------
+
+/// The address `addr` in a register.
+pub fn addr_reg(l: &mut Lower, addr: Addr) Stop!VReg {
+    if addr.base is .Reg(reg) and addr.index is None and addr.disp == 0 { return Ok(reg) }
+    l.b.addr(addr)
+}
+
+/// `addr` moved `by` bytes further.
+pub fn plus(l: &mut Lower, addr: Addr, by: u64) Stop!Addr {
+    if by == 0 { return Ok(addr) }
+    let disp = addr.disp as i64 + by.bit_cast(i64)
+    if i32.try_from(disp) is Some(near) {
+        return Ok(Addr { base: addr.base, index: addr.index, disp: near })
+    }
+    let base = addr_reg(l, addr)?
+    let step = l.b.iconst(.I64, by.bit_cast(i64))?
+    Ok(Addr.at(.Reg(l.b.binary(.Add, base, .Reg(step))?), 0))
+}
+
+/// An immediate for `value` when it fits one, else a register of `class` holding it.
+pub fn imm_or_reg(l: &mut Lower, class: Class, value: i64) Stop!LirOperand {
+    if i32.try_from(value) is Some(small) { return Ok(.Imm(small)) }
+    Ok(.Reg(l.b.iconst(class, value)?))
+}
+
+/// A fresh slot for a value of `ty`.
+pub fn temp(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!Addr {
+    let found = info(l, ctx, ty)?
+    temp_bytes(l, found.layout.size, found.layout.align)
+}
+
+/// A fresh slot of `size` bytes aligned to `align`.
+pub fn temp_bytes(l: &mut Lower, size: u64, align: u32) Stop!Addr {
+    let slot = l.b.slot(round_up(size.max(1), 8).truncate(u32), align.max(1))?
+    Ok(Addr.at(.Slot(slot), 0))
+}
+
+/// The address of the symbol `symbol`, plus `offset`.
+pub fn symbol_addr(l: &mut Lower, symbol: SymbolId, offset: u64) Stop!VReg {
+    let at = plus(l, Addr.at(.Symbol(symbol), 0), offset)?
+    l.b.addr(at)
+}
+
+// -- places -------------------------------------------------------------------------------
+
+/// Where `place` is.
+pub fn locate(l: &mut Lower, ctx: &Ctx, place: PlaceId) Stop!Loc {
+    let view = l.f.place(place)
+    var ty = l.f.local(view.local).ty
+    var at = match l.home(view.local) {
+        .Nowhere => return Ok(.Nowhere),
+        .Reg => {
+            if view.path.len == 0 { return Ok(.Reg(view.local)) }
+            Addr.at(.Reg(l.value_of(ctx, view.local)?), 0)
+        },
+        .Slot(slot) => Addr.at(.Slot(slot), 0),
+        .Behind(slot) => Addr.at(.Reg(l.b.load(.I64, .I64, .Zero, Addr.at(.Slot(slot), 0))?), 0),
+    }
+    var first = true
+    for step in view.path {
+        // A register local's first step is its dereference, already taken above.
+        if first and l.home(view.local) is .Reg {
+            first = false
+            ty = typing.step_type(ctx, l.env.types, ty, &step)?
+                ?? return Err(ctx.bug("lir.lower: a step"))
+            continue
+        }
+        first = false
+        at = project(l, ctx, at, ty, &step)?
+        ty = typing.step_type(ctx, l.env.types, ty, &step)?
+            ?? return Err(ctx.bug("lir.lower: a projection without a type"))
+    }
+    Ok(.Mem(at))
+}
+
+// The address of `step` applied to the value of type `ty` at `at`.
+fn project(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId, step: &Projection) Stop!Addr {
+    match *step {
+        .Field(index) => plus(l, at, field_offset(l, ctx, ty, index)?),
+        .Payload(variant, index) => plus(l, at, payload_offset(l, ctx, ty, variant, index)?),
+        .ConstIndex(index) => {
+            let (base, stride) = elements(l, ctx, at, ty)?
+            plus(l, base, stride * index as u64)
+        },
+        .Index(local) => {
+            let (base, stride) = elements(l, ctx, at, ty)?
+            let index = index_reg(l, ctx, local)?
+            indexed(l, base, index, stride)
+        },
+        .Deref => Ok(Addr.at(.Reg(l.b.load(.I64, .I64, .Zero, at)?), 0)),
+    }
+}
+
+// The address of element 0 of the array or slice of type `ty` at `at`, and the stride.
+fn elements(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId) Stop!(Addr, u64) {
+    match l.env.types.key(ty) {
+        .Array(array) => Ok((at, info(l, ctx, array.of)?.layout.size)),
+        .Slice(slice) => {
+            let stride = info(l, ctx, slice.of)?.layout.size
+            let pointer = plus(l, at, field_offset(l, ctx, ty, 0)?)?
+            Ok((Addr.at(.Reg(l.b.load(.I64, .I64, .Zero, pointer)?), 0), stride))
+        },
+        // A vector's lanes are elements too, for the intrinsics that read them.
+        .Vector(vector) => Ok((at, info(l, ctx, vector.of)?.layout.size)),
+        _ => Err(ctx.bug("lir.lower: an index into what has no elements")),
+    }
+}
+
+/// `base + index * stride`.
+pub fn indexed(l: &mut Lower, base: Addr, index: VReg, stride: u64) Stop!Addr {
+    if base.index is None and
+        Scale.of_factor(stride) is Some(scale) and
+        not (base.base is .Symbol(_) or base.base is .In or base.base is .Out) {
+        return Ok(Addr {
+            base: base.base,
+            index: Some(Index { reg: index, scale }),
+            disp: base.disp
+        })
+    }
+    let step = imm_or_reg(l, .I64, stride.bit_cast(i64))?
+    let offset = l.b.binary(.Mul, index, step)?
+    let start = addr_reg(l, base)?
+    Ok(Addr.at(.Reg(l.b.binary(.Add, start, .Reg(offset))?), 0))
+}
+
+// The value of the index local `local` as a 64-bit register.
+fn index_reg(l: &mut Lower, ctx: &Ctx, local: LocalId) Stop!VReg {
+    let ty = l.f.local(local).ty
+    let place_reg = match l.home(local) {
+        .Reg => l.value_of(ctx, local)?,
+        .Slot(slot) => {
+            let class = reg_class(l, ctx, ty)?
+            l.b.load(class, class, .Zero, Addr.at(.Slot(slot), 0))?
+        },
+        .Nowhere | .Behind(_) => return Err(ctx.bug("lir.lower: an index local without a value")),
+    }
+    widen(l, place_reg, .I64, false)
+}
+
+/// `reg` extended to `class`, or itself when it has that class.
+pub fn widen(l: &mut Lower, reg: VReg, class: Class, signed: bool) Stop!VReg {
+    let have = l.b.class_of(reg)
+    if have == class or have.bits() > class.bits() { return Ok(reg) }
+    l.b.convert(if signed { .Sext } else { .Zext }, class, reg)
+}
+
+/// The offset of field `index` of the struct, tuple, union or closure type `ty`.
+pub fn field_offset(l: &mut Lower, ctx: &Ctx, ty: TypeId, index: u32) Stop!u64 {
+    let layout = info(l, ctx, ty)?.layout
+    if layout.parts is .Fields(fields) {
+        if fields.offsets.get(index as usize) is Some(offset) { return Ok(*offset) }
+    }
+    Err(ctx.bug("lir.lower: a field the layout does not have"))
+}
+
+/// The offset of payload value `index` of variant `variant` of the enum, option or result `ty`.
+pub fn payload_offset(l: &mut Lower, ctx: &Ctx, ty: TypeId, variant: u32, index: u32) Stop!u64 {
+    let area = match info(l, ctx, ty)?.layout.parts {
+        .Tagged(tagged) => tagged.payload,
+        // The payload of a niched option is the whole value.
+        _ => 0,
+    }
+    let payload = l.env.types.payload(ctx, ty, variant)?
+        ?? return Err(ctx.bug("lir.lower: a payload"))
+    if l.env.types.key(payload) is .Tuple(_) {
+        return Ok(area + field_offset(l, ctx, payload, index)?)
+    }
+    Ok(area)
+}
+
+/// The register class of a type held in a register.
+pub fn reg_class(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!Class {
+    if info(l, ctx, ty)?.rep is .Reg(class) { return Ok(class) }
+    Err(ctx.bug("lir.lower: a register value of a type held in memory"))
+}
+
+// -- reading and writing ------------------------------------------------------------------
+
+/// Reads `operand`.
+pub fn read(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!Val {
+    match *operand {
+        .Const(value) => read_const(l, ctx, value),
+        .Copy(place) => read_place(l, ctx, place),
+        .Move(place) => read_place(l, ctx, place),
+    }
+}
+
+/// Reads the whole of `local`.
+pub fn read_local(l: &mut Lower, ctx: &Ctx, local: LocalId) Stop!Val {
+    let ty = l.f.local(local).ty
+    let rep = info(l, ctx, ty)?.rep
+    let at = match l.home(local) {
+        .Nowhere => return Ok(.Nothing),
+        .Reg => return Ok(.Reg(l.value_of(ctx, local)?)),
+        .Slot(slot) => Addr.at(.Slot(slot), 0),
+        .Behind(slot) => Addr.at(.Reg(l.b.load(.I64, .I64, .Zero, Addr.at(.Slot(slot), 0))?), 0),
+    }
+    match rep {
+        .Zero => Ok(.Nothing),
+        .Reg(class) => Ok(.Reg(l.b.load(class, class, .Zero, at)?)),
+        .Mem => Ok(.Mem(at)),
+    }
+}
+
+/// The address of `place`, a place held in memory.
+pub fn read_place_addr(l: &mut Lower, ctx: &Ctx, place: PlaceId) Stop!Addr {
+    match locate(l, ctx, place)? {
+        .Mem(addr) => Ok(addr),
+        .Nowhere | .Reg(_) => Err(ctx.bug("lir.lower: the bytes of a place held in no memory")),
+    }
+}
+
+/// Reads `place`.
+pub fn read_place(l: &mut Lower, ctx: &Ctx, place: PlaceId) Stop!Val {
+    let ty = place_type(l, ctx, place)?
+    let rep = info(l, ctx, ty)?.rep
+    match locate(l, ctx, place)? {
+        .Nowhere => Ok(.Nothing),
+        .Reg(local) => Ok(.Reg(l.value_of(ctx, local)?)),
+        .Mem(addr) => match rep {
+            .Zero => Ok(.Nothing),
+            .Reg(class) => Ok(.Reg(l.b.load(class, class, .Zero, addr)?)),
+            .Mem => Ok(.Mem(addr)),
+        },
+    }
+}
+
+/// Reads an operand of a type held in a register.
+pub fn read_reg(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!VReg {
+    match read(l, ctx, operand)? {
+        .Reg(reg) => Ok(reg),
+        .Nothing | .Mem(_) => Err(
+            ctx.bug("lir.lower: a register operand of a type held in memory"),
+        ),
+    }
+}
+
+/// Reads an operand held in memory: the address of its bytes.
+pub fn read_mem(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!Addr {
+    match read(l, ctx, operand)? {
+        .Mem(addr) => Ok(addr),
+        .Nothing | .Reg(_) => Err(ctx.bug("lir.lower: a memory operand of a type held otherwise")),
+    }
+}
+
+/// Writes `val` to `place`.
+pub fn write(l: &mut Lower, ctx: &Ctx, place: PlaceId, val: Val) Stop!void {
+    let ty = place_type(l, ctx, place)?
+    let found = info(l, ctx, ty)?
+    match locate(l, ctx, place)? {
+        .Nowhere => Ok(),
+        .Reg(local) => {
+            let .Reg(reg) = val else {
+                return Err(ctx.bug("lir.lower: a register local given bytes"))
+            }
+            l.set_value(local, reg)
+            Ok()
+        },
+        .Mem(addr) => store_val(l, ctx, addr, val, found.layout.size),
+    }
+}
+
+/// Stores `val`, a value of `size` bytes, at `addr`.
+pub fn store_val(l: &mut Lower, ctx: &Ctx, addr: Addr, val: Val, size: u64) Stop!void {
+    match val {
+        .Nothing => Ok(),
+        .Reg(reg) => l.b.store(l.b.class_of(reg), addr, .Reg(reg)),
+        .Mem(from) => copy_mem(l, addr, from, size),
+    }
+}
+
+/// Where a value of `place`'s type is to be written: `None` for a register local or a
+/// zero-sized place, whose value the caller sets with `write`.
+pub fn dest(l: &mut Lower, ctx: &Ctx, place: PlaceId) Stop!?Addr {
+    match locate(l, ctx, place)? {
+        .Mem(addr) => Ok(Some(addr)),
+        .Nowhere | .Reg(_) => Ok(None),
+    }
+}
+
+/// Copies `size` bytes from `src` to `dst`.
+pub fn copy_mem(l: &mut Lower, dst: Addr, src: Addr, size: u64) Stop!void {
+    if size == 0 { return Ok() }
+    if class_of_bytes(size) is Some(class) {
+        let value = l.b.load(class, class, .Zero, src)?
+        return l.b.store(class, dst, .Reg(value))
+    }
+    let to = addr_reg(l, dst)?
+    let from = addr_reg(l, src)?
+    let len = imm_or_reg(l, .I64, size.bit_cast(i64))?
+    l.b.block_copy(to, from, len)
+}
+
+/// Reads `bytes` bytes (1 to 8) at `addr` into the low bits of an integer register.
+pub fn load_piece(l: &mut Lower, addr: Addr, bytes: u32) Stop!VReg {
+    let class = piece_class(bytes)
+    if class.bytes() == bytes { return l.b.load(class, class, .Zero, addr) }
+    var value: ?VReg = None
+    var done: u32 = 0
+    while done < bytes {
+        let step = largest_step(bytes - done)
+        let part = l.b.load(class, step, .Zero, plus(l, addr, done as u64)?)?
+        let placed = if done == 0 {
+            part
+        } else {
+            l.b.binary(.Shl, part, .Imm(small((done * 8) as u64)))?
+        }
+        value = Some(
+            if value is Some(have) { l.b.binary(.Or, have, .Reg(placed))? } else { placed },
+        )
+        done += step.bytes()
+    }
+    Ok(value ?? l.b.iconst(class, 0)?)
+}
+
+/// Writes the low `bytes` bytes (1 to 8) of the integer register `value` at `addr`.
+pub fn store_piece(l: &mut Lower, addr: Addr, bytes: u32, value: VReg) Stop!void {
+    var done: u32 = 0
+    while done < bytes {
+        let step = largest_step(bytes - done)
+        let part = if done == 0 {
+            value
+        } else {
+            l.b.binary(.Shr, value, .Imm(small((done * 8) as u64)))?
+        }
+        l.b.store(step, plus(l, addr, done as u64)?, .Reg(part))?
+        done += step.bytes()
+    }
+    Ok()
+}
+
+/// The integer class that holds `bytes` bytes.
+pub fn piece_class(bytes: u32) Class {
+    if bytes <= 1 { .I8 } else if bytes <= 2 { .I16 } else if bytes <= 4 { .I32 } else { .I64 }
+}
+
+// The widest access of at most `bytes` bytes.
+fn largest_step(bytes: u32) Class {
+    if bytes >= 8 { .I64 } else if bytes >= 4 { .I32 } else if bytes >= 2 { .I16 } else { .I8 }
+}
+
+// -- constants ----------------------------------------------------------------------------
+
+// Reads the constant `value`.
+fn read_const(l: &mut Lower, ctx: &Ctx, value: ValueId) Stop!Val {
+    let ty = l.env.types.type_of(value)
+    match info(l, ctx, ty)?.rep {
+        .Zero => Ok(.Nothing),
+        .Reg(class) => Ok(.Reg(const_reg(l, ctx, value, class)?)),
+        .Mem => {
+            let at = temp(l, ctx, ty)?
+            store_const(l, ctx, at, value)?
+            Ok(.Mem(at))
+        },
+    }
+}
+
+/// The constant `value`, of a type held in a register of `class`, in a register.
+pub fn const_reg(l: &mut Lower, ctx: &Ctx, value: ValueId, class: Class) Stop!VReg {
+    match l.env.types.pool.value_key(value) {
+        .Bool(flag) => l.b.iconst(class, if flag { 1 } else { 0 }),
+        .Int(number) => l.b.iconst(class, number.bits.truncate(u64).bit_cast(i64)),
+        .Float(number) => l.b.fconst(class, number.bits),
+        .Fn(_) => function_addr(l, ctx, value),
+        .Pointer(pointer) => base_addr(l, ctx, pointer.base, pointer.offset as u64),
+        // An enum or option held in a register: written to memory, then read.
+        _ => {
+            let ty = l.env.types.type_of(value)
+            let at = temp(l, ctx, ty)?
+            store_const(l, ctx, at, value)?
+            l.b.load(class, class, .Zero, at)
+        },
+    }
+}
+
+/// The address of the function `function` (a function reference value).
+pub fn function_addr(l: &mut Lower, ctx: &Ctx, function: ValueId) Stop!VReg {
+    let named = l.env.names.function(function)
+        ?? return Err(ctx.bug("lir.lower: a function the names table does not have"))
+    let symbol = l.b.symbol(named.name, named.linkage)?
+    l.b.addr(Addr.at(.Symbol(symbol), 0))
+}
+
+// The address `offset` bytes into what a pointer constant points into.
+fn base_addr(l: &mut Lower, ctx: &Ctx, base: PointerBase, offset: u64) Stop!VReg {
+    match base {
+        .Function(function) => function_addr(l, ctx, function),
+        .Frozen(object) => {
+            let name = l.env.names.frozen(object)
+                ?? return Err(ctx.bug("lir.lower: a frozen object the names table does not have"))
+            let symbol = l.b.symbol(name, .Program)?
+            symbol_addr(l, symbol, offset)
+        },
+    }
+}
+
+/// Writes the constant `value` at `at`, part by part.
+pub fn store_const(l: &mut Lower, ctx: &Ctx, at: Addr, value: ValueId) Stop!void {
+    defer var work = List((ValueId, u64)).init(ctx.alloc())
+    work.push((value, 0))?
+    while work.pop() is Some((next, offset)) {
+        let place = plus(l, at, offset)?
+        store_const_part(l, ctx, place, next, offset, &mut work)?
+    }
+    Ok()
+}
+
+// Writes the scalar `value` at `at`, or puts its parts on `work`.
+fn store_const_part(
+    l: &mut Lower,
+    ctx: &Ctx,
+    at: Addr,
+    value: ValueId,
+    offset: u64,
+    work: &mut List((ValueId, u64)),
+) Stop!void {
+    let ty = l.env.types.type_of(value)
+    let layout = info(l, ctx, ty)?.layout
+    match l.env.types.pool.value_key(value) {
+        .Zst(_) => Ok(),
+        .Bool(flag) => l.b.store(.I8, at, .Imm(if flag { 1 } else { 0 })),
+        .Int(number) => store_int_bits(l, at, number.bits, layout.size),
+        .Float(number) => store_int_bits(l, at, number.bits as u128, layout.size),
+        .Bytes(bytes) => store_bytes(l, at, bytes.bytes),
+        .Fn(_) => {
+            let reg = function_addr(l, ctx, value)?
+            l.b.store(.I64, at, .Reg(reg))
+        },
+        .Pointer(pointer) => {
+            let reg = base_addr(l, ctx, pointer.base, pointer.offset as u64)?
+            l.b.store(.I64, at, .Reg(reg))
+        },
+        .Slice(slice) => {
+            let start = base_addr(l, ctx, slice.base, slice.offset as u64)?
+            l.b.store(.I64, plus(l, at, field_offset(l, ctx, ty, 0)?)?, .Reg(start))?
+            let len = imm_or_reg(l, .I64, slice.len.bit_cast(i64))?
+            l.b.store(.I64, plus(l, at, field_offset(l, ctx, ty, 1)?)?, len)
+        },
+        .Aggregate(aggregate) => {
+            if layout.parts is .Vector(vector) and vector.lane is .Bool {
+                return store_int_bits(l, at, mask_bits(l, aggregate.elems), layout.size)
+            }
+            for (index, elem) in aggregate.elems.enumerate() {
+                let at_elem = element_offset(l, ctx, ty, &layout, index.truncate(u32))?
+                work.push((elem, offset + at_elem))?
+            }
+            Ok()
+        },
+        .Case(case) => store_case(l, ctx, at, ty, &layout, case.index, case.payload, offset, work),
+        .Big(_) | .Type(_) => Err(ctx.bug("lir.lower: a compile-time-only value in code")),
+    }
+}
+
+// The bits of a mask whose lanes are the `bool` values `lanes`: lane k is bit k.
+fn mask_bits(l: &Lower, lanes: []ValueId) u128 {
+    var bits: u128 = 0
+    var k = lanes.len
+    while k > 0 {
+        k -= 1
+        bits <<= 1
+        if lanes.get(k) is Some(lane) and l.env.types.pool.value_key(*lane) is .Bool(true) {
+            bits |= 1
+        }
+    }
+    bits
+}
+
+// The offset of element `index` of an aggregate value of type `ty`.
+fn element_offset(l: &mut Lower, ctx: &Ctx, ty: TypeId, layout: &Layout, index: u32) Stop!u64 {
+    match layout.parts {
+        .Array(elements) => Ok(elements.stride * index as u64),
+        .Vector(vector) => Ok((layout.size.checked_div(vector.lanes as u64) ?? 0) * index as u64),
+        _ => field_offset(l, ctx, ty, index),
+    }
+}
+
+// Writes the tag of case `index` and puts its payload on `work`.
+fn store_case(
+    l: &mut Lower,
+    ctx: &Ctx,
+    at: Addr,
+    ty: TypeId,
+    layout: &Layout,
+    index: u32,
+    payload: ?ValueId,
+    offset: u64,
+    work: &mut List((ValueId, u64)),
+) Stop!void {
+    match layout.parts {
+        .Tagged(tagged) => {
+            let tag_bytes = info(l, ctx, tagged.tag)?.layout.size
+            store_int_bits(l, at, index as u128, tag_bytes)?
+            if payload is Some(inner) { work.push((inner, offset + tagged.payload))? }
+            Ok()
+        },
+        .Niched(niche) => {
+            if payload is Some(inner) {
+                work.push((inner, offset))?
+                return Ok()
+            }
+            store_int_bits(l, plus(l, at, niche.offset)?, niche.value, niche.bytes as u64)
+        },
+        // A `@repr(c)` enum: its declared number.
+        .Scalar(_) => {
+            let number = enum_number(l, ctx, ty, index)?
+            store_int_bits(l, at, number, layout.size)
+        },
+        _ => Err(ctx.bug("lir.lower: a case of a type without cases")),
+    }
+}
+
+/// The number variant `index` of the enum `ty` stands for: its declared number, or its index.
+pub fn enum_number(l: &mut Lower, ctx: &Ctx, ty: TypeId, index: u32) Stop!u128 {
+    if l.env.types.shape(ctx, ty)? is Some(.Enum(shape)) {
+        if shape.cases.get(index as usize) is Some(case) and case.number is Some(number) {
+            if l.env.types.pool.value_key(number) is .Int(found) { return Ok(found.bits) }
+        }
+    }
+    Ok(index as u128)
+}
+
+/// Writes the low `size` bytes of `bits` at `at`.
+pub fn store_int_bits(l: &mut Lower, at: Addr, bits: u128, size: u64) Stop!void {
+    var done: u64 = 0
+    var rest = bits
+    while done < size {
+        let step = largest_step((size - done).min(8).truncate(u32))
+        let word = rest.truncate(u64).bit_cast(i64)
+        let value = imm_or_reg(l, step, cut(word, step))?
+        l.b.store(step, plus(l, at, done)?, value)?
+        for _ in 0..step.bytes() { rest >>= 8 }
+        done += step.bytes() as u64
+    }
+    Ok()
+}
+
+/// A displacement or an amount known to be below 2^31, as an immediate.
+pub fn small(value: u64) i32 { i32.try_from(value) ?? i32.MAX }
+
+/// `value` cut to the bits of `class`, sign-extended, so that a small one is an immediate.
+pub fn cut(value: i64, class: Class) i64 {
+    match class {
+        .I8 => value.truncate(i8) as i64,
+        .I16 => value.truncate(i16) as i64,
+        .I32 | .F32 => value.truncate(i32) as i64,
+        .I64 | .F64 => value,
+    }
+}
+
+// Writes `bytes` at `at`, eight at a time.
+fn store_bytes(l: &mut Lower, at: Addr, bytes: []u8) Stop!void {
+    var done: usize = 0
+    while done < bytes.len {
+        let step = largest_step((bytes.len - done).min(8).truncate(u32))
+        var word: u128 = 0
+        var k = step.bytes() as usize
+        while k > 0 {
+            k -= 1
+            let byte = *(bytes.get(done + k) ?? &0u8)
+            word <<= 8
+            word |= byte as u128
+        }
+        store_int_bits(l, plus(l, at, done as u64)?, word, step.bytes() as u64)?
+        done += step.bytes() as usize
+    }
+    Ok()
+}

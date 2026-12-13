@@ -1,0 +1,319 @@
+// backend.lir.lower_wide: 128-bit integers.
+//
+// Exports, each imported by name (`import backend.lir.lower_wide.binary`): `unary`, `binary`,
+// `resize`; for the lowering alone.
+//
+// A 128-bit integer is two 64-bit words, the low one first (10.4, little-endian targets).  Sums
+// and differences chain `add_carry` and `sub_borrow`; a product is the low product, `umulh`, and
+// the two cross products; comparisons compare the high words, then the low ones unsigned;
+// shifts choose between the two cases of an amount below and above 64 with `select`; division
+// and remainder call the support library (`backend.abi.runtime`).
+
+import backend.abi.runtime
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.Cond
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower.Named
+import backend.lir.lower_call
+import backend.lir.lower_mem
+import backend.lir.lower_ops
+import backend.lir.lower_rep.signed_kind
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.InstId as CirInst
+import cir.ids.PlaceId
+import cir.inst.Binary
+import cir.inst.BinaryOp as CirBinaryOp
+import cir.inst.Cast
+import cir.inst.Operand
+import cir.inst.Unary
+import types.key.CallConv
+import types.key.Escape
+import types.key.FnKey
+import types.key.Param
+import types.key.TypeId
+
+// The two words of a 128-bit integer.
+const Words = struct {
+    low: VReg,
+    high: VReg,
+}
+
+/// `d = op a` on a value held in memory.
+pub fn unary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Unary) Stop!void {
+    let ty = lower_mem.operand_type(l, ctx, &v.arg)?
+    let a = words(l, ctx, &v.arg)?
+    let result = match v.op {
+        .BitNot => Words { low: l.b.unary(.Not, a.low)?, high: l.b.unary(.Not, a.high)? },
+        .Neg => {
+            let zero = l.b.iconst(.I64, 0)?
+            let negated = subtract(l, Words { low: zero, high: zero }, a)?
+            if lower_ops.overflow_traps(l, ctx, id)? {
+                let site = l.trap_site(ctx, id, b'-')?
+                // Signed: only the lowest value; unsigned: every value but 0.
+                let flag = if signed_of(l, ctx, ty)? {
+                    equals_lowest(l, a)?
+                } else {
+                    nonzero(l, a)?
+                }
+                l.b.cmp_trap(.Ne, flag, .Imm(0), site)?
+            }
+            negated
+        },
+        .Not => return Err(ctx.bug("lir.lower: `not` of a 128-bit value")),
+    }
+    store_words(l, ctx, v.dst, result)
+}
+
+/// `d = a op b` on values held in memory.
+pub fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
+    let ty = lower_mem.operand_type(l, ctx, &v.lhs)?
+    let signed = signed_of(l, ctx, ty)?
+    let a = words(l, ctx, &v.lhs)?
+    if v.op == .Shl or v.op == .Shr or v.op == .ShlMask or v.op == .ShrMask {
+        let amount = lower_mem.read_reg(l, ctx, &v.rhs)?
+        let shifted = shift(l, a, amount, v.op == .Shl or v.op == .ShlMask, signed)?
+        return store_words(l, ctx, v.dst, shifted)
+    }
+    let b = words(l, ctx, &v.rhs)?
+    if v.op.is_comparison() {
+        let flag = compare(l, v.op, a, b, signed)?
+        return lower_mem.write(l, ctx, v.dst, .Reg(flag))
+    }
+    let result = match v.op {
+        .Add | .AddWrap => {
+            let sum = add(l, a, b)?
+            if v.op == .Add { trap_add(l, ctx, id, a, b, sum, signed)? }
+            sum
+        },
+        .Sub | .SubWrap => {
+            let difference = subtract(l, a, b)?
+            if v.op == .Sub { trap_sub(l, ctx, id, a, b, difference, signed)? }
+            difference
+        },
+        .Mul | .MulWrap => {
+            if v.op == .Mul and lower_ops.overflow_traps(l, ctx, id)? {
+                return Err(ctx.unimplemented("lir.lower: a 128-bit product that traps"))
+            }
+            multiply(l, a, b)?
+        },
+        .BitAnd => per_word(l, .And, a, b)?,
+        .BitOr => per_word(l, .Or, a, b)?,
+        .BitXor => per_word(l, .Xor, a, b)?,
+        .Div | .Rem => return divide(l, ctx, v, ty, signed),
+        _ => return Err(ctx.bug("lir.lower: an operator 128-bit integers do not have")),
+    }
+    store_words(l, ctx, v.dst, result)
+}
+
+/// `IntWiden` and `IntTruncate` where one side has 128 bits.
+pub fn resize(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    let from_ty = lower_mem.operand_type(l, ctx, &v.arg)?
+    let to_ty = lower_mem.place_type(l, ctx, v.dst)?
+    let from = lower_mem.info(l, ctx, from_ty)?
+    let to = lower_mem.info(l, ctx, to_ty)?
+    if to.rep is .Reg(class) {
+        let low = words(l, ctx, &v.arg)?.low
+        return lower_mem.write(l, ctx, v.dst, .Reg(lower_ops.resize(l, low, class, false)?))
+    }
+    if from.rep is .Mem {
+        let val = lower_mem.read(l, ctx, &v.arg)?
+        return lower_mem.write(l, ctx, v.dst, val)
+    }
+    let signed = signed_kind(from.int)
+    let value = lower_mem.read_reg(l, ctx, &v.arg)?
+    let low = lower_ops.resize(l, value, .I64, signed)?
+    let high = if signed { l.b.binary(.Sar, low, .Imm(63))? } else { l.b.iconst(.I64, 0)? }
+    store_words(l, ctx, v.dst, Words { low, high })
+}
+
+// -- 128-bit integers ---------------------------------------------------------------------
+
+fn signed_of(l: &mut Lower, ctx: &Ctx, ty: TypeId) Stop!bool {
+    Ok(signed_kind(lower_mem.info(l, ctx, ty)?.int))
+}
+
+// The words of a 128-bit operand.
+fn words(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!Words {
+    let at = lower_mem.read_mem(l, ctx, operand)?
+    let low = l.b.load(.I64, .I64, .Zero, at)?
+    let high = l.b.load(.I64, .I64, .Zero, lower_mem.plus(l, at, 8)?)?
+    Ok(Words { low, high })
+}
+
+// Writes the words of a 128-bit value to `dst`.
+fn store_words(l: &mut Lower, ctx: &Ctx, dst: PlaceId, value: Words) Stop!void {
+    let at = lower_mem.dest(l, ctx, dst)? ?? return Ok()
+    l.b.store(.I64, at, .Reg(value.low))?
+    l.b.store(.I64, lower_mem.plus(l, at, 8)?, .Reg(value.high))
+}
+
+fn add(l: &mut Lower, a: Words, b: Words) Stop!Words {
+    let none = l.b.iconst(.I8, 0)?
+    let (low, carry) = l.b.carry(.AddCarry, a.low, b.low, none)?
+    let (high, _) = l.b.carry(.AddCarry, a.high, b.high, carry)?
+    Ok(Words { low, high })
+}
+
+fn subtract(l: &mut Lower, a: Words, b: Words) Stop!Words {
+    let none = l.b.iconst(.I8, 0)?
+    let (low, borrow) = l.b.carry(.SubBorrow, a.low, b.low, none)?
+    let (high, _) = l.b.carry(.SubBorrow, a.high, b.high, borrow)?
+    Ok(Words { low, high })
+}
+
+fn multiply(l: &mut Lower, a: Words, b: Words) Stop!Words {
+    let low = l.b.binary(.Mul, a.low, .Reg(b.low))?
+    let carried = l.b.binary(.Umulh, a.low, .Reg(b.low))?
+    let cross_a = l.b.binary(.Mul, a.low, .Reg(b.high))?
+    let cross_b = l.b.binary(.Mul, a.high, .Reg(b.low))?
+    let partial = l.b.binary(.Add, carried, .Reg(cross_a))?
+    Ok(Words { low, high: l.b.binary(.Add, partial, .Reg(cross_b))? })
+}
+
+fn per_word(l: &mut Lower, op: BinaryOp, a: Words, b: Words) Stop!Words {
+    Ok(Words {
+        low: l.b.binary(op, a.low, .Reg(b.low))?,
+        high: l.b.binary(op, a.high, .Reg(b.high))?
+    })
+}
+
+// Traps when the sum `sum` of `a` and `b` did not fit, if the obligation was left to a trap.
+fn trap_add(
+    l: &mut Lower,
+    ctx: &Ctx,
+    id: CirInst,
+    a: Words,
+    b: Words,
+    sum: Words,
+    signed: bool,
+) Stop!void {
+    if not lower_ops.overflow_traps(l, ctx, id)? { return Ok() }
+    let site = l.trap_site(ctx, id, b'+')?
+    if signed {
+        // Both operands' signs differ from the sum's.
+        let from_a = l.b.binary(.Xor, sum.high, .Reg(a.high))?
+        let from_b = l.b.binary(.Xor, sum.high, .Reg(b.high))?
+        let both = l.b.binary(.And, from_a, .Reg(from_b))?
+        return l.b.cmp_trap(.Slt, both, .Imm(0), site)
+    }
+    let below = less(l, sum, a, false)?
+    l.b.cmp_trap(.Ne, below, .Imm(0), site)
+}
+
+// Traps when the difference `difference` of `a` and `b` did not fit, if left to a trap.
+fn trap_sub(
+    l: &mut Lower,
+    ctx: &Ctx,
+    id: CirInst,
+    a: Words,
+    b: Words,
+    difference: Words,
+    signed: bool,
+) Stop!void {
+    if not lower_ops.overflow_traps(l, ctx, id)? { return Ok() }
+    let site = l.trap_site(ctx, id, b'-')?
+    if signed {
+        let operands = l.b.binary(.Xor, a.high, .Reg(b.high))?
+        let result = l.b.binary(.Xor, a.high, .Reg(difference.high))?
+        let both = l.b.binary(.And, operands, .Reg(result))?
+        return l.b.cmp_trap(.Slt, both, .Imm(0), site)
+    }
+    let below = less(l, a, b, false)?
+    l.b.cmp_trap(.Ne, below, .Imm(0), site)
+}
+
+// 1 when `a < b`.
+fn less(l: &mut Lower, a: Words, b: Words, signed: bool) Stop!VReg {
+    let high_cond = if signed { Cond.Slt } else { Cond.Ult }
+    let high_less = l.b.cmp_set(.I8, high_cond, a.high, .Reg(b.high))?
+    let low_less = l.b.cmp_set(.I8, .Ult, a.low, .Reg(b.low))?
+    l.b.select(.Eq, a.high, .Reg(b.high), low_less, high_less)
+}
+
+// A comparison of two 128-bit integers, as a `bool`.
+fn compare(l: &mut Lower, op: CirBinaryOp, a: Words, b: Words, signed: bool) Stop!VReg {
+    match op {
+        .Eq | .Ne => {
+            let low = l.b.binary(.Xor, a.low, .Reg(b.low))?
+            let high = l.b.binary(.Xor, a.high, .Reg(b.high))?
+            let any = l.b.binary(.Or, low, .Reg(high))?
+            l.b.cmp_set(.I8, if op == .Eq { Cond.Eq } else { Cond.Ne }, any, .Imm(0))
+        },
+        .Lt => less(l, a, b, signed),
+        .Gt => less(l, b, a, signed),
+        .Le => {
+            let greater = less(l, b, a, signed)?
+            l.b.binary(.Xor, greater, .Imm(1))
+        },
+        _ => {
+            let smaller = less(l, a, b, signed)?
+            l.b.binary(.Xor, smaller, .Imm(1))
+        },
+    }
+}
+
+// 1 when `a` is the lowest signed value.
+fn equals_lowest(l: &mut Lower, a: Words) Stop!VReg {
+    let lowest = l.b.iconst(.I64, i64.MIN)?
+    let high = l.b.binary(.Xor, a.high, .Reg(lowest))?
+    let any = l.b.binary(.Or, high, .Reg(a.low))?
+    l.b.cmp_set(.I8, .Eq, any, .Imm(0))
+}
+
+// 1 when `a` is not 0.
+fn nonzero(l: &mut Lower, a: Words) Stop!VReg {
+    let any = l.b.binary(.Or, a.low, .Reg(a.high))?
+    l.b.cmp_set(.I8, .Ne, any, .Imm(0))
+}
+
+// `a` shifted by `amount` modulo 128: left, or right with zeros or copies of the sign.
+fn shift(l: &mut Lower, a: Words, amount: VReg, left: bool, signed: bool) Stop!Words {
+    let wide = lower_mem.widen(l, amount, .I64, false)?
+    let n = l.b.binary(.And, wide, .Imm(127))?
+    // For n < 64: the word that crosses over is `other >> (64 - n)`, written as
+    // `(other >> 1) >> (63 - n)` so that n = 0 gives 0.
+    let back = l.b.iconst(.I64, 63)?
+    let rest = l.b.binary(.Sub, back, .Reg(n))?
+    if left {
+        let near_high = l.b.binary(.Shl, a.high, .Reg(n))?
+        let half = l.b.binary(.Shr, a.low, .Imm(1))?
+        let crossing = l.b.binary(.Shr, half, .Reg(rest))?
+        let small_high = l.b.binary(.Or, near_high, .Reg(crossing))?
+        let small_low = l.b.binary(.Shl, a.low, .Reg(n))?
+        // For n >= 64 the low word, shifted by n - 64 (taken modulo 64 by `shl`), is the high one.
+        let zero = l.b.iconst(.I64, 0)?
+        let high = l.b.select(.Uge, n, .Imm(64), small_low, small_high)?
+        let low = l.b.select(.Uge, n, .Imm(64), zero, small_low)?
+        return Ok(Words { low, high })
+    }
+    let right = if signed { BinaryOp.Sar } else { BinaryOp.Shr }
+    let near_low = l.b.binary(.Shr, a.low, .Reg(n))?
+    let half = l.b.binary(.Shl, a.high, .Imm(1))?
+    let crossing = l.b.binary(.Shl, half, .Reg(rest))?
+    let small_low = l.b.binary(.Or, near_low, .Reg(crossing))?
+    let small_high = l.b.binary(right, a.high, .Reg(n))?
+    let fill = if signed { l.b.binary(.Sar, a.high, .Imm(63))? } else { l.b.iconst(.I64, 0)? }
+    let low = l.b.select(.Uge, n, .Imm(64), small_high, small_low)?
+    let high = l.b.select(.Uge, n, .Imm(64), fill, small_high)?
+    Ok(Words { low, high })
+}
+
+// A quotient or remainder: a call of the support library.
+fn divide(l: &mut Lower, ctx: &Ctx, v: &Binary, ty: TypeId, signed: bool) Stop!void {
+    let name = match (v.op == .Div, signed) {
+        (true, true) => runtime.DIV_I128,
+        (true, false) => runtime.DIV_U128,
+        (false, true) => runtime.REM_I128,
+        (false, false) => runtime.REM_U128,
+    }
+    let a = lower_mem.read(l, ctx, &v.lhs)?
+    let b = lower_mem.read(l, ctx, &v.rhs)?
+    let params = [Param { ty, escape: Escape.May }, Param { ty, escape: Escape.May }]
+    let key = FnKey { params: &params, result: ty, conv: CallConv.C, variadic: false }
+    let fn_ty = l.env.types.pool.intern_type(ctx, l.env.types.decls, .Fn(key))?
+    let named = Named { name: ctx.symbols.intern(name)?, linkage: .Foreign }
+    let to = lower_mem.dest(l, ctx, v.dst)? ?? return Ok()
+    lower_call.call_values(l, ctx, named, fn_ty, &[a, b], to)
+}

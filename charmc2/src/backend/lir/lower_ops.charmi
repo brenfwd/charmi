@@ -1,0 +1,695 @@
+// backend.lir.lower_ops: the computing instructions of CIR lowered: moves, borrows, slices,
+// operators, conversions and the building of aggregates.
+//
+// Exports, each imported by name (`import backend.lir.lower_ops.operation`): `operation`,
+// `discriminant_of`, `overflow_traps`, `int_operand`; for the lowering alone.
+//
+// An operator on integers reads its signedness from the operand type (its base, for a `Range`
+// or `distinct` type); `bool`, pointers and enums compare as unsigned.  An `Overflow` answered
+// `Traps` makes the trapping form of the operation.  A value of 128 bits, and a vector, live in
+// memory: their operators are `lower_wide`'s; vectors are `lower_vec`'s.
+
+import backend.lir.inst.Addr
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.Class
+import backend.lir.inst.Cond
+import backend.lir.inst.ConvertOp
+import backend.lir.inst.FloatBinaryOp
+import backend.lir.inst.Operand as LirOperand
+import backend.lir.inst.TrapOp
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower_mem
+import backend.lir.lower_mem.Val
+import backend.lir.lower_rep.signed_kind
+import backend.lir.lower_vec
+import backend.lir.lower_view
+import backend.lir.lower_wide
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.InstId as CirInst
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.Binary
+import cir.inst.BinaryOp as CirBinaryOp
+import cir.inst.Cast
+import cir.inst.CastKind
+import cir.inst.Inst
+import cir.inst.Operand
+import cir.inst.Slice
+import cir.inst.Unary
+import types.key.IntKind
+import types.key.NONE_CASE
+import types.key.TypeId
+
+/// Lowers one instruction that is not a call, an intrinsic or a marker.
+pub fn operation(l: &mut Lower, ctx: &Ctx, id: CirInst, inst: &Inst) Stop!void {
+    match *inst {
+        .Assign(v) => {
+            let val = lower_mem.read(l, ctx, &v.src)?
+            lower_mem.write(l, ctx, v.dst, val)
+        },
+        .Ref(v) => address_of(l, ctx, v.dst, v.of),
+        .RawAddr(v) => address_of(l, ctx, v.dst, v.of),
+        .Slice(v) => slice(l, ctx, &v),
+        .Unary(v) => unary(l, ctx, id, &v),
+        .Binary(v) => binary(l, ctx, id, &v),
+        .Cast(v) => cast(l, ctx, &v),
+        .Aggregate(v) => aggregate(l, ctx, &v),
+        .Repeat(v) => repeat(l, ctx, v.dst, &v.arg),
+        .Len(v) => {
+            let len = length_of(l, ctx, v.of)?
+            lower_mem.write(l, ctx, v.dst, .Reg(len))
+        },
+        .Discriminant(v) => {
+            let index = discriminant_of(l, ctx, v.of)?
+            let class = lower_mem.reg_class(l, ctx, lower_mem.place_type(l, ctx, v.dst)?)?
+            let fitted = resize(l, index, class, false)?
+            lower_mem.write(l, ctx, v.dst, .Reg(fitted))
+        },
+        .MakeView(v) => lower_view.make_view(l, ctx, &v),
+        .ViewUpcast(v) => lower_view.upcast(l, ctx, v.dst, &v.arg),
+        .ViewConst(v) => lower_view.view_const(l, ctx, v.dst, v.view, v.slot),
+        .Call(_) | .Intrinsic(_) | .StorageLive(_) | .StorageDead(_) | .Deferred(_) => Err(
+            ctx.bug("lir.lower: an instruction that is not an operation"),
+        ),
+    }
+}
+
+/// True when the `Overflow` obligation of instruction `id` is left to a trap.  Every other
+/// obligation must be proven.
+pub fn overflow_traps(l: &Lower, ctx: &Ctx, id: CirInst) Stop!bool {
+    var traps = false
+    for obligation in l.f.inst_obligations(id).iter() {
+        match l.proofs.get(obligation) {
+            .Proven => {},
+            .Traps => {
+                if l.f.obligation(obligation).kind != .Overflow {
+                    return Err(
+                        ctx.bug("lir.lower: an obligation other than overflow answered Traps"),
+                    )
+                }
+                traps = true
+            },
+            .Reported => return Err(
+                ctx.bug("lir.lower: a reported obligation reached code generation"),
+            ),
+        }
+    }
+    Ok(traps)
+}
+
+// `d = &p` or the raw address of `p`.
+fn address_of(l: &mut Lower, ctx: &Ctx, dst: PlaceId, of: PlaceId) Stop!void {
+    let addr = match lower_mem.locate(l, ctx, of)? {
+        .Mem(addr) => addr,
+        // A zero-sized place has no bytes; any address that is not null will do.
+        .Nowhere => lower_mem.temp_bytes(l, 0, 1)?,
+        .Reg(_) => return Err(ctx.bug("lir.lower: the address of a register local")),
+    }
+    let reg = lower_mem.addr_reg(l, addr)?
+    lower_mem.write(l, ctx, dst, .Reg(reg))
+}
+
+// -- slices and lengths -------------------------------------------------------------------
+
+// `d = p[lo..hi]`.
+fn slice(l: &mut Lower, ctx: &Ctx, v: &Slice) Stop!void {
+    let ty = lower_mem.place_type(l, ctx, v.of)?
+    let (start, len, stride) = elements_of(l, ctx, v.of, ty)?
+    let lo = if v.lo is Some(operand) { Some(int_reg(l, ctx, &operand)?) } else { None }
+    let hi = if v.hi is Some(operand) { int_reg(l, ctx, &operand)? } else { len }
+    var first = start
+    var count = hi
+    if lo is Some(from) {
+        let at = lower_mem.indexed(l, backend_addr(start), from, stride)?
+        first = lower_mem.addr_reg(l, at)?
+        count = l.b.binary(.Sub, hi, .Reg(from))?
+    }
+    write_slice(l, ctx, v.dst, first, count)
+}
+
+fn backend_addr(reg: VReg) Addr { Addr.at(.Reg(reg), 0) }
+
+// The address of element 0, the length and the stride of the array or slice at `place`.
+fn elements_of(l: &mut Lower, ctx: &Ctx, place: PlaceId, ty: TypeId) Stop!(VReg, VReg, u64) {
+    match l.env.types.key(ty) {
+        .Array(array) => {
+            let stride = lower_mem.info(l, ctx, array.of)?.layout.size
+            let start = match lower_mem.locate(l, ctx, place)? {
+                .Mem(addr) => lower_mem.addr_reg(l, addr)?,
+                .Nowhere | .Reg(_) => lower_mem.addr_reg(l, lower_mem.temp_bytes(l, 0, 1)?)?,
+            }
+            let len = l.b.iconst(.I64, array.len.bit_cast(i64))?
+            Ok((start, len, stride))
+        },
+        .Slice(slice) => {
+            let stride = lower_mem.info(l, ctx, slice.of)?.layout.size
+            let at = lower_mem.read_mem(l, ctx, &Operand.Copy(place))?
+            let (start, len) = slice_words(l, ctx, at, ty)?
+            Ok((start, len, stride))
+        },
+        _ => Err(ctx.bug("lir.lower: a slice of what has no elements")),
+    }
+}
+
+/// The pointer and the length of the slice of type `ty` at `at`.
+pub fn slice_words(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId) Stop!(VReg, VReg) {
+    let ptr_at = lower_mem.plus(l, at, lower_mem.field_offset(l, ctx, ty, 0)?)?
+    let len_at = lower_mem.plus(l, at, lower_mem.field_offset(l, ctx, ty, 1)?)?
+    Ok((l.b.load(.I64, .I64, .Zero, ptr_at)?, l.b.load(.I64, .I64, .Zero, len_at)?))
+}
+
+/// Writes the slice (`start`, `len`) to `dst`.
+pub fn write_slice(l: &mut Lower, ctx: &Ctx, dst: PlaceId, start: VReg, len: VReg) Stop!void {
+    let ty = lower_mem.place_type(l, ctx, dst)?
+    let at = lower_mem.dest(l, ctx, dst)? ?? return Err(ctx.bug("lir.lower: a slice in a register"))
+    store_slice(l, ctx, at, ty, start, len)
+}
+
+/// Stores the slice (`start`, `len`) of type `ty` at `at`.
+pub fn store_slice(
+    l: &mut Lower,
+    ctx: &Ctx,
+    at: Addr,
+    ty: TypeId,
+    start: VReg,
+    len: VReg,
+) Stop!void {
+    let ptr_at = lower_mem.plus(l, at, lower_mem.field_offset(l, ctx, ty, 0)?)?
+    l.b.store(.I64, ptr_at, .Reg(start))?
+    let len_at = lower_mem.plus(l, at, lower_mem.field_offset(l, ctx, ty, 1)?)?
+    l.b.store(.I64, len_at, .Reg(len))
+}
+
+// The number of elements of the array or slice at `place`.
+fn length_of(l: &mut Lower, ctx: &Ctx, place: PlaceId) Stop!VReg {
+    let ty = lower_mem.place_type(l, ctx, place)?
+    if l.env.types.key(ty) is .Array(array) { return l.b.iconst(.I64, array.len.bit_cast(i64)) }
+    let at = lower_mem.read_mem(l, ctx, &Operand.Copy(place))?
+    let len_at = lower_mem.plus(l, at, lower_mem.field_offset(l, ctx, ty, 1)?)?
+    l.b.load(.I64, .I64, .Zero, len_at)
+}
+
+/// An integer operand (an index or a bound) as a 64-bit register.
+fn int_reg(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!VReg {
+    let reg = lower_mem.read_reg(l, ctx, operand)?
+    lower_mem.widen(l, reg, .I64, false)
+}
+
+// -- operators ----------------------------------------------------------------------------
+
+/// The second operand of an integer operation at `class`: an immediate for a small constant.
+pub fn int_operand(l: &mut Lower, ctx: &Ctx, operand: &Operand, class: Class) Stop!LirOperand {
+    if *operand is .Const(value) and class.is_int() {
+        if l.env.types.pool.value_key(value) is .Int(number) {
+            let bits = lower_mem.cut(number.bits.truncate(u64).bit_cast(i64), class)
+            if i32.try_from(bits) is Some(small) { return Ok(.Imm(small)) }
+        }
+    }
+    Ok(.Reg(lower_mem.read_reg(l, ctx, operand)?))
+}
+
+// The integer kind of `operand`'s type, `None` for any other type.
+fn kind_of(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!?IntKind {
+    let ty = lower_mem.operand_type(l, ctx, operand)?
+    Ok(lower_mem.info(l, ctx, ty)?.int)
+}
+
+// True when `operand`'s type is held in memory: a 128-bit integer or a vector.
+fn is_vector(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!bool {
+    Ok(l.env.types.key(lower_mem.operand_type(l, ctx, operand)?) is .Vector(_))
+}
+
+fn in_memory(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!bool {
+    let ty = lower_mem.operand_type(l, ctx, operand)?
+    Ok(lower_mem.info(l, ctx, ty)?.rep is .Mem)
+}
+
+fn unary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Unary) Stop!void {
+    if is_vector(l, ctx, &v.arg)? { return lower_vec.unary(l, ctx, id, v) }
+    if in_memory(l, ctx, &v.arg)? { return lower_wide.unary(l, ctx, id, v) }
+    let a = lower_mem.read_reg(l, ctx, &v.arg)?
+    let result = match v.op {
+        .Not => l.b.binary(.Xor, a, .Imm(1))?,
+        .BitNot => l.b.unary(.Not, a)?,
+        .Neg => {
+            if l.b.class_of(a).is_float() {
+                l.b.float_unary(.Fneg, a)?
+            } else if overflow_traps(l, ctx, id)? {
+                let signed = signed_kind(kind_of(l, ctx, &v.arg)?)
+                let site = l.trap_site(ctx, id, b'-')?
+                l.b.trap_arith(.Neg, signed, a, None, site)?
+            } else {
+                l.b.unary(.Neg, a)?
+            }
+        },
+    }
+    lower_mem.write(l, ctx, v.dst, .Reg(result))
+}
+
+fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
+    if is_vector(l, ctx, &v.lhs)? { return lower_vec.binary(l, ctx, id, v) }
+    if in_memory(l, ctx, &v.lhs)? { return lower_wide.binary(l, ctx, id, v) }
+    let a = lower_mem.read_reg(l, ctx, &v.lhs)?
+    let class = l.b.class_of(a)
+    let signed = signed_kind(kind_of(l, ctx, &v.lhs)?)
+    let result = if v.op.is_comparison() {
+        let b = int_operand(l, ctx, &v.rhs, class)?
+        l.b.cmp_set(.I8, condition(v.op, class, signed), a, b)?
+    } else if class.is_float() {
+        let b = lower_mem.read_reg(l, ctx, &v.rhs)?
+        l.b.float_binary(float_op(ctx, v.op)?, a, b)?
+    } else {
+        int_binary(l, ctx, id, v, a, signed)?
+    }
+    lower_mem.write(l, ctx, v.dst, .Reg(result))
+}
+
+// An integer operator that is not a comparison.
+fn int_binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary, a: VReg, signed: bool) Stop!VReg {
+    let class = l.b.class_of(a)
+    let b = if v.op == .Shl or v.op == .Shr or v.op == .ShlMask or v.op == .ShrMask {
+        amount_operand(l, ctx, &v.rhs)?
+    } else {
+        int_operand(l, ctx, &v.rhs, class)?
+    }
+    if checked_op(v.op) is Some((op, operator)) and overflow_traps(l, ctx, id)? {
+        let site = l.trap_site(ctx, id, operator)?
+        return l.b.trap_arith(op, signed, a, Some(b), site)
+    }
+    l.b.binary(int_op(ctx, v.op, signed)?, a, b)
+}
+
+// A shift amount: an immediate for a constant, else its register, whatever its class.
+fn amount_operand(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!LirOperand {
+    if *operand is .Const(value) and l.env.types.pool.value_key(value) is .Int(number) {
+        if number.bits < 1 << 31 { return Ok(.Imm(number.bits.truncate(i32))) }
+    }
+    Ok(.Reg(lower_mem.read_reg(l, ctx, operand)?))
+}
+
+/// The trapping form of an operator that may overflow, and the operator's character.
+pub fn checked_op(op: CirBinaryOp) ?(TrapOp, u8) {
+    match op {
+        .Add => Some((.Add, b'+')),
+        .Sub => Some((.Sub, b'-')),
+        .Mul => Some((.Mul, b'*')),
+        _ => None,
+    }
+}
+
+/// The LIR operator of an integer operator.
+pub fn int_op(ctx: &Ctx, op: CirBinaryOp, signed: bool) Stop!BinaryOp {
+    Ok(
+        match op {
+            .Add | .AddWrap => .Add,
+            .Sub | .SubWrap => .Sub,
+            .Mul | .MulWrap => .Mul,
+            .Div => if signed { .Sdiv } else { .Udiv },
+            .Rem => if signed { .Srem } else { .Urem },
+            .BitAnd => .And,
+            .BitOr => .Or,
+            .BitXor => .Xor,
+            .Shl | .ShlMask => .Shl,
+            .Shr | .ShrMask => if signed { .Sar } else { .Shr },
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => return Err(ctx.bug("lir.lower: a comparison")),
+        },
+    )
+}
+
+// The LIR operator of a float operator.
+fn float_op(ctx: &Ctx, op: CirBinaryOp) Stop!FloatBinaryOp {
+    Ok(
+        match op {
+            .Add => .Fadd,
+            .Sub => .Fsub,
+            .Mul => .Fmul,
+            .Div => .Fdiv,
+            _ => return Err(ctx.bug("lir.lower: an operator floats do not have")),
+        },
+    )
+}
+
+/// The condition of a comparison operator on values of `class`.
+pub fn condition(op: CirBinaryOp, class: Class, signed: bool) Cond {
+    if class.is_float() {
+        return match op {
+            .Eq => .Feq,
+            .Ne => .Fne,
+            .Lt => .Flt,
+            .Le => .Fle,
+            .Gt => .Fgt,
+            _ => .Fge,
+        }
+    }
+    match op {
+        .Eq => .Eq,
+        .Ne => .Ne,
+        .Lt => if signed { .Slt } else { .Ult },
+        .Le => if signed { .Sle } else { .Ule },
+        .Gt => if signed { .Sgt } else { .Ugt },
+        _ => if signed { .Sge } else { .Uge },
+    }
+}
+
+// -- conversions --------------------------------------------------------------------------
+
+fn cast(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    let to_ty = lower_mem.place_type(l, ctx, v.dst)?
+    let to = lower_mem.info(l, ctx, to_ty)?
+    let from = lower_mem.info(l, ctx, lower_mem.operand_type(l, ctx, &v.arg)?)?
+    if v.kind != .BitCast and is_vector(l, ctx, &v.arg)? { return lower_vec.cast(l, ctx, v) }
+    if from.rep is .Mem or to.rep is .Mem {
+        return match v.kind {
+            .ArrayToSlice => array_to_slice(l, ctx, v),
+            .SliceToPtr => {
+                let at = lower_mem.read_mem(l, ctx, &v.arg)?
+                let ty = lower_mem.operand_type(l, ctx, &v.arg)?
+                let (start, _) = slice_words(l, ctx, at, ty)?
+                lower_mem.write(l, ctx, v.dst, .Reg(start))
+            },
+            .IntWiden | .IntTruncate => lower_wide.resize(l, ctx, v),
+            // The same bits: a value held in memory is copied, or read as a register.
+            _ => same_bits(l, ctx, v.dst, &v.arg, to.layout.size),
+        }
+    }
+    let .Reg(class) = to.rep else { return lower_mem.write(l, ctx, v.dst, .Nothing) }
+    let a = match lower_mem.read(l, ctx, &v.arg)? {
+        .Reg(reg) => reg,
+        .Nothing | .Mem(_) => return Err(ctx.bug("lir.lower: a cast of nothing")),
+    }
+    let from_ty = lower_mem.operand_type(l, ctx, &v.arg)?
+    let result = cast_kernel(l, ctx, v.kind, a, from_ty, to_ty)?
+    lower_mem.write(l, ctx, v.dst, .Reg(result))
+}
+
+/// The conversion `kind` of `a`, a value of `from_ty`, to a register of `to_ty`: of a scalar,
+/// or of one lane of a vector.
+pub fn cast_kernel(
+    l: &mut Lower,
+    ctx: &Ctx,
+    kind: CastKind,
+    a: VReg,
+    from_ty: TypeId,
+    to_ty: TypeId,
+) Stop!VReg {
+    let from = lower_mem.info(l, ctx, from_ty)?
+    let to = lower_mem.info(l, ctx, to_ty)?
+    let class = lower_mem.reg_class(l, ctx, to_ty)?
+    let signed = signed_kind(from.int)
+    Ok(
+        match kind {
+            .IntWiden | .IntTruncate | .BoolToInt => resize(l, a, class, signed)?,
+            .EnumToInt => enum_to_int(l, ctx, a, from_ty, class)?,
+            .IntToFloat => {
+                let wide = lower_mem.widen(l, a, .I32, signed)?
+                l.b.convert(if signed { .Sitof } else { .Uitof }, class, wide)?
+            },
+            .FloatToInt => float_to_int(l, a, class, signed_kind(to.int))?,
+            .FloatWiden => l.b.convert(.Fpromote, class, a)?,
+            .FloatNarrow => l.b.convert(.Fdemote, class, a)?,
+            .BitCast => if l.b.class_of(a) == class { a } else { l.b.convert(.Bitcast, class, a)? },
+            .FnToPtr |
+                .ToRange |
+                .FromRange |
+                .Distinct |
+                .RefToRaw |
+                .PtrToPtr |
+                .PtrToInt |
+                .IntToPtr |
+                .MutToShared |
+                .ArrayToSlice |
+                .SliceToPtr => a,
+        },
+    )
+}
+
+/// `reg` widened (as `signed` says) or truncated to `class`.
+pub fn resize(l: &mut Lower, reg: VReg, class: Class, signed: bool) Stop!VReg {
+    let have = l.b.class_of(reg)
+    if have == class { return Ok(reg) }
+    if have.bits() > class.bits() { return l.b.convert(.Trunc, class, reg) }
+    l.b.convert(if signed { .Sext } else { .Zext }, class, reg)
+}
+
+// A value whose bits do not change, at least one side held in memory.
+fn same_bits(l: &mut Lower, ctx: &Ctx, dst: PlaceId, arg: &Operand, size: u64) Stop!void {
+    match lower_mem.read(l, ctx, arg)? {
+        .Nothing => Ok(),
+        .Reg(reg) => {
+            let at = lower_mem.dest(l, ctx, dst)? ?? return lower_mem.write(l, ctx, dst, .Reg(reg))
+            l.b.store(l.b.class_of(reg), at, .Reg(reg))
+        },
+        .Mem(from) => {
+            let ty = lower_mem.place_type(l, ctx, dst)?
+            if lower_mem.info(l, ctx, ty)?.rep is .Reg(class) {
+                return lower_mem.write(l, ctx, dst, .Reg(l.b.load(class, class, .Zero, from)?))
+            }
+            let at = lower_mem.dest(l, ctx, dst)? ?? return Ok()
+            lower_mem.copy_mem(l, at, from, size)
+        },
+    }
+}
+
+// `&[N]T` to a slice of its N elements.
+fn array_to_slice(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
+    let from = lower_mem.operand_type(l, ctx, &v.arg)?
+    let len = match l.env.types.key(from) {
+        .Ref(reference) => match l.env.types.key(reference.to) {
+            .Array(array) => array.len,
+            _ => return Err(ctx.bug("lir.lower: array_to_slice of a reference to no array")),
+        },
+        _ => return Err(ctx.bug("lir.lower: array_to_slice of no reference")),
+    }
+    let start = lower_mem.read_reg(l, ctx, &v.arg)?
+    let count = l.b.iconst(.I64, len.bit_cast(i64))?
+    write_slice(l, ctx, v.dst, start, count)
+}
+
+// The declared number of the variant whose index `index` holds.
+fn enum_to_int(l: &mut Lower, ctx: &Ctx, index: VReg, ty: TypeId, class: Class) Stop!VReg {
+    let layout = lower_mem.info(l, ctx, ty)?.layout
+    // A `@repr(c)` enum holds its number already.
+    if layout.parts is .Scalar(_) { return resize(l, index, class, false) }
+    let cases = l.env.types.case_count(ctx, ty)? ?? 0
+    var result = resize(l, index, class, false)?
+    let wide = resize(l, index, .I64, false)?
+    for case in 0..cases {
+        let number = lower_mem.enum_number(l, ctx, ty, case)?
+        if number == case as u128 { continue }
+        let value = l.b.iconst(class, number.truncate(u64).bit_cast(i64))?
+        result = l.b.select(.Eq, wide, .Imm(lower_mem.small(case as u64)), value, result)?
+    }
+    Ok(result)
+}
+
+// A float rounded toward zero and clamped to the integers of `class`, NaN giving 0.
+fn float_to_int(l: &mut Lower, a: VReg, class: Class, signed: bool) Stop!VReg {
+    let op = if signed { ConvertOp.FtosiSat } else { ConvertOp.FtouiSat }
+    if not class.is_narrow() { return l.b.convert(op, class, a) }
+    let wide = l.b.convert(op, .I32, a)?
+    let (lowest, highest) = match (class, signed) {
+        (.I8, true) => (i8.MIN as i32, i8.MAX as i32),
+        (.I8, false) => (0i32, u8.MAX as i32),
+        (_, true) => (i16.MIN as i32, i16.MAX as i32),
+        (_, false) => (0i32, u16.MAX as i32),
+    }
+    let low = l.b.iconst(.I32, lowest as i64)?
+    let high = l.b.iconst(.I32, highest as i64)?
+    let floor = l.b.select(.Slt, wide, .Imm(lowest), low, wide)?
+    let clamped = l.b.select(.Sgt, floor, .Imm(highest), high, floor)?
+    l.b.convert(.Trunc, class, clamped)
+}
+
+// -- aggregates ---------------------------------------------------------------------------
+
+fn aggregate(l: &mut Lower, ctx: &Ctx, v: &Aggregate) Stop!void {
+    let ty = lower_mem.place_type(l, ctx, v.dst)?
+    let found = lower_mem.info(l, ctx, ty)?
+    if found.rep is .Zero { return Ok() }
+    // Built where it goes, unless an operand reads the destination's local or it is a register.
+    let direct = if found.rep is .Mem and not reads_local_of(l, v.dst, v.args) {
+        lower_mem.dest(l, ctx, v.dst)?
+    } else {
+        None
+    }
+    let at = direct ?? lower_mem.temp(l, ctx, ty)?
+    build(l, ctx, at, ty, v)?
+    if direct is Some(_) { return Ok() }
+    let val = if found.rep is .Reg(class) {
+        Val.Reg(l.b.load(class, class, .Zero, at)?)
+    } else {
+        Val.Mem(at)
+    }
+    lower_mem.write(l, ctx, v.dst, val)
+}
+
+// True when an operand of `args` reads the local `dst` is a place of.
+fn reads_local_of(l: &Lower, dst: PlaceId, args: []Operand) bool {
+    let local = l.f.place(dst).local
+    for arg in args {
+        if arg.place() is Some(place) and l.f.place(place).local == local { return true }
+    }
+    false
+}
+
+// Writes the parts of the aggregate `v` of type `ty` at `at`.
+fn build(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId, v: &Aggregate) Stop!void {
+    match v.kind {
+        .Struct | .Tuple | .Closure | .Union(_) => {
+            let first = if v.kind is .Union(member) { member } else { 0 }
+            for (index, arg) in v.args.enumerate() {
+                let field = first + index.truncate(u32)
+                let offset = lower_mem.field_offset(l, ctx, ty, field)?
+                put(l, ctx, lower_mem.plus(l, at, offset)?, &arg)?
+            }
+            Ok()
+        },
+        .Array => {
+            let stride = match l.env.types.key(ty) {
+                .Array(array) => lower_mem.info(l, ctx, array.of)?.layout.size,
+                _ => return Err(ctx.bug("lir.lower: an array aggregate of another type")),
+            }
+            for (index, arg) in v.args.enumerate() {
+                put(l, ctx, lower_mem.plus(l, at, stride * index as u64)?, &arg)?
+            }
+            Ok()
+        },
+        .Case(variant) => build_case(l, ctx, at, ty, variant, v.args),
+    }
+}
+
+// Writes variant `variant` with its payload values `args` at `at`.
+fn build_case(
+    l: &mut Lower,
+    ctx: &Ctx,
+    at: Addr,
+    ty: TypeId,
+    variant: u32,
+    args: []Operand,
+) Stop!void {
+    let layout = lower_mem.info(l, ctx, ty)?.layout
+    match layout.parts {
+        .Tagged(tagged) => {
+            let tag_bytes = lower_mem.info(l, ctx, tagged.tag)?.layout.size
+            lower_mem.store_int_bits(l, at, variant as u128, tag_bytes)?
+        },
+        .Niched(niche) => {
+            if variant == NONE_CASE {
+                let niche_at = lower_mem.plus(l, at, niche.offset)?
+                return lower_mem.store_int_bits(l, niche_at, niche.value, niche.bytes as u64)
+            }
+        },
+        .Scalar(_) => {
+            let number = lower_mem.enum_number(l, ctx, ty, variant)?
+            return lower_mem.store_int_bits(l, at, number, layout.size)
+        },
+        _ => return Err(ctx.bug("lir.lower: a case of a type without cases")),
+    }
+    for (index, arg) in args.enumerate() {
+        let offset = lower_mem.payload_offset(l, ctx, ty, variant, index.truncate(u32))?
+        put(l, ctx, lower_mem.plus(l, at, offset)?, &arg)?
+    }
+    Ok()
+}
+
+// Writes the value of `arg` at `at`.
+fn put(l: &mut Lower, ctx: &Ctx, at: Addr, arg: &Operand) Stop!void {
+    if *arg is .Const(value) { return lower_mem.store_const(l, ctx, at, value) }
+    let size = lower_mem.info(l, ctx, lower_mem.operand_type(l, ctx, arg)?)?.layout.size
+    let val = lower_mem.read(l, ctx, arg)?
+    lower_mem.store_val(l, ctx, at, val, size)
+}
+
+// `d = [a] ** N`: the first element, then copies that double what is written.
+fn repeat(l: &mut Lower, ctx: &Ctx, dst: PlaceId, arg: &Operand) Stop!void {
+    let ty = lower_mem.place_type(l, ctx, dst)?
+    let count = match l.env.types.key(ty) {
+        .Array(array) => array.len,
+        _ => return Err(ctx.bug("lir.lower: a repeat of another type than an array")),
+    }
+    let elem = lower_mem.info(l, ctx, lower_mem.operand_type(l, ctx, arg)?)?.layout.size
+    let at = lower_mem.dest(l, ctx, dst)? ?? return Ok()
+    if count == 0 or elem == 0 { return Ok() }
+    if same_byte(l, arg, elem) is Some(byte) {
+        let to = lower_mem.addr_reg(l, at)?
+        let len = lower_mem.imm_or_reg(l, .I64, (count * elem).bit_cast(i64))?
+        return l.b.block_fill(to, .Imm(byte as i32), len)
+    }
+    put(l, ctx, at, arg)?
+    var written: u64 = 1
+    while written < count {
+        let more = written.min(count - written)
+        let to = lower_mem.plus(l, at, written * elem)?
+        lower_mem.copy_mem(l, to, at, more * elem)?
+        written += more
+    }
+    Ok()
+}
+
+// The byte every byte of a constant integer or `bool` operand is, when they are all one.
+fn same_byte(l: &Lower, arg: &Operand, size: u64) ?u8 {
+    let .Const(value) = *arg else { return None }
+    let bits = match l.env.types.pool.value_key(value) {
+        .Int(number) => number.bits,
+        .Bool(flag) => if flag { 1 } else { 0 },
+        _ => return None,
+    }
+    let byte = bits.truncate(u8)
+    for k in 0..size.min(16) {
+        if (bits >> (k * 8).truncate(u32)).truncate(u8) != byte { return None }
+    }
+    Some(byte)
+}
+
+// -- variants -----------------------------------------------------------------------------
+
+/// The index of the variant the enum, option or result at `place` holds.
+pub fn discriminant_of(l: &mut Lower, ctx: &Ctx, place: PlaceId) Stop!VReg {
+    let ty = lower_mem.place_type(l, ctx, place)?
+    let layout = lower_mem.info(l, ctx, ty)?.layout
+    match layout.parts {
+        .Niched(niche) => {
+            let at = lower_mem.read_place_addr(l, ctx, place)?
+            let niche_at = lower_mem.plus(l, at, niche.offset)?
+            let held = lower_mem.load_piece(l, niche_at, niche.bytes)?
+            let pattern = lower_mem.imm_or_reg(
+                l,
+                l.b.class_of(held),
+                niche.value.truncate(u64).bit_cast(i64),
+            )?
+            // `None` is case 1: the niche's pattern.
+            l.b.cmp_set(.I8, .Eq, held, pattern)
+        },
+        .Scalar(_) => {
+            let number = lower_mem.read_reg(l, ctx, &Operand.Copy(place))?
+            number_to_index(l, ctx, ty, number)
+        },
+        _ => {
+            if lower_mem.info(l, ctx, ty)?.rep is .Reg(_) {
+                return lower_mem.read_reg(l, ctx, &Operand.Copy(place))
+            }
+            let .Tagged(tagged) = layout.parts else {
+                return Err(ctx.bug("lir.lower: a discriminant"))
+            }
+            let class = lower_mem.reg_class(l, ctx, tagged.tag)?
+            let at = lower_mem.read_place_addr(l, ctx, place)?
+            l.b.load(class, class, .Zero, at)
+        },
+    }
+}
+
+// The index of the variant of the `@repr(c)` enum `ty` whose number `number` holds.
+fn number_to_index(l: &mut Lower, ctx: &Ctx, ty: TypeId, number: VReg) Stop!VReg {
+    let class = l.b.class_of(number)
+    let cases = l.env.types.case_count(ctx, ty)? ?? 0
+    var index = l.b.iconst(class, 0)?
+    for case in 0..cases {
+        let declared = lower_mem.enum_number(l, ctx, ty, case)?
+        let probe = lower_mem.imm_or_reg(l, class, declared.truncate(u64).bit_cast(i64))?
+        let mine = l.b.iconst(class, case as i64)?
+        index = l.b.select(.Eq, number, probe, mine, index)?
+    }
+    Ok(index)
+}
