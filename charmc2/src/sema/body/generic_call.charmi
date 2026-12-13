@@ -1,0 +1,604 @@
+// sema.body.generic_call: a call of a generic function, made through an instance.
+//
+// Exports, each imported by name (`import sema.body.generic_call.generic_call`): `generic_call`.
+//
+// A function with `comptime` parameters is called in one of two forms (spec 6.1, "Comptime type
+// arguments from arguments"): every parameter written, comptime ones first and in place
+// (`same(u8, x)`: the *explicit* form), or the `comptime T: type` parameters left out because a
+// later run-time parameter's type names them (`same(x)`: the *omitted* form).  All or none.  The
+// form is read off the call: more arguments than run-time parameters, or a first argument that
+// names a type, is explicit.  The installed compiler decides the same way (probed: `same(u8)` and
+// `pair(u8, a)` are explicit and their counts are reported against all parameters).
+//
+// EXPLICIT: a type parameter's argument is a type expression (`sema.tyexpr`), another comptime
+// parameter's argument a value that must fold to a constant (C0003 otherwise).  A parameter left
+// off the end takes its default.  OMITTED: the run-time arguments are checked first, without an
+// expected type (the one place an argument is checked before its parameter's type is known:
+// `CallSite.checked`), their types are read against the written parameter types
+// (`sema.generic.infer`), and each argument is then converted to the instance's parameter type.
+// The rule is local to the call, as the module comment of `sema.body.job` requires.
+//
+// The call names the instance: the callee is the `Fn` reference of `(template, arguments)`, whose
+// signature is the `instance` query's (`sema.generic.instance`); it passes only the run-time
+// arguments.  The count of a wrong call is T0101 against *all* parameters, comptime ones counted.
+// Not here yet, each named by `unimplemented`: generic methods, a parameter bounded by an
+// interface, a parameter whose type is another parameter's value, inferred error sets, and the
+// type of an argument read through a type constructor (`xs: &mut List(T)`).
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.body.block.type_of
+import sema.body.callee.CallSite
+import sema.body.callee.Formal
+import sema.body.callee.argument
+import sema.body.callee.check_loosely
+import sema.body.callee.count_report
+import sema.body.callee.finish_call
+import sema.body.callee.function_label
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.body.words.source_text
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.generic.infer.Source
+import sema.generic.infer.TypeParams
+import sema.generic.infer.infer_types
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.instance.Instance
+import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.tt.ids.NodeId
+import sema.tyexpr.declared.declared_type
+import sema.tyexpr.names.primitive
+import std.str.fmt
+import syntax.tree.Node
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.FnValue
+import types.key.InstanceKey as PoolInstanceKey
+import types.key.TYPE
+import types.key.TypeId
+import types.key.ValueId
+
+// What a parameter of the template is for a call.
+const Kind = enum {
+    /// `comptime T: type`.
+    Type,
+    /// A compile-time parameter of another type (a number, a `bool`).
+    Value(TypeId),
+    /// A run-time parameter.
+    Runtime,
+}
+
+// The arguments of an instance and the written arguments that go to its run-time parameters.
+const Planned = struct {
+    values: List(ValueId),
+    /// The written run-time arguments, in order.
+    runtime: List(Node),
+    /// Those of them already checked (the omitted form).
+    checked: List(NodeId),
+
+    fn init(alloc: Allocator) Planned {
+        Planned {
+            values: List(ValueId).init(alloc),
+            runtime: List(Node).init(alloc),
+            checked: List(NodeId).init(alloc)
+        }
+    }
+
+    fn deinit(self: Planned) void {
+        let Planned { values, runtime, checked } = self
+        values.deinit()
+        runtime.deinit()
+        checked.deinit()
+    }
+}
+
+/// The call `at` of the generic function `decl` with `args`, converted to `want`.
+pub fn generic_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    receiver: ?NodeId,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    if receiver is Some(_) { return Err(cx.unimplemented("generic methods")) }
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    defer var kinds = List(Kind).init(cx.scratch())
+    classify(cx, sig, &mut kinds)?
+    let shown = function_label(cx, cx.scratch(), decl)?
+    let site = Site { at, decl, sig, kinds: kinds.as_slice(), args, shown, alloc: cx.scratch() }
+    defer var plan = Planned.init(site.alloc)
+    let planned = if is_explicit(cx, &site)? {
+        explicit(cx, &site, &mut plan)?
+    } else {
+        omitted(cx, &site, &mut plan)?
+    }
+    if not planned { return cx.error_node(at) }
+    call_instance(cx, &site, &plan, want)
+}
+
+// What a generic call is made from.
+const Site = struct {
+    at: Node,
+    decl: DeclId,
+    sig: &FnSig,
+    kinds: []Kind,
+    args: []Node,
+    shown: []u8,
+    /// The memory of the plan: the check's scratch, taken once so that no result borrows the `Cx`.
+    alloc: Allocator,
+}
+
+// The kind of every parameter; what the call does not support yet stops as not implemented.
+fn classify(@noescape cx: &mut Cx, sig: &FnSig, out: &mut List(Kind)) Stop!void {
+    for param in sig.params {
+        if not param.is_comptime {
+            out.push(.Runtime)?
+            continue
+        }
+        let Some(ty) = param.ty else {
+            return Err(cx.unimplemented("compile-time parameters typed by another parameter"))
+        }
+        if ty == TYPE {
+            out.push(.Type)?
+        } else if cx.pool().type_key(ty) is .Nominal(n) and n.kind == .Interface {
+            return Err(cx.unimplemented("interface-bounded compile-time parameters"))
+        } else {
+            out.push(.Value(ty))?
+        }
+    }
+    Ok()
+}
+
+// Whether the call writes the comptime arguments.
+fn is_explicit(@noescape cx: &mut Cx, site: &Site) Stop!bool {
+    var runtime: usize = 0
+    for kind in site.kinds { if kind is .Runtime { runtime += 1 } }
+    if site.args.len > runtime { return Ok(true) }
+    let Some(first) = site.args.get(0) else { return Ok(false) }
+    if site.kinds.get(0) is Some(kind) and *kind is .Type { return names_a_type(cx, *first) }
+    Ok(false)
+}
+
+// Whether the argument `node` is written as a type: a type constructor of the language, a name of
+// a primitive or of a declared type, or a compile-time parameter holding one.
+fn names_a_type(@noescape cx: &mut Cx, node: Node) Stop!bool {
+    let syn = cx.source().syntax
+    match syn.kind(node) {
+        .SliceType | .ArrayType | .Opt | .ErrUnion | .TypeType => return Ok(true),
+        .Name => {},
+        _ => return Ok(false),
+    }
+    if cx.binding(node) is Some(bound) {
+        return Ok(if bound is .Const(value) { cx.pool().type_of(value) == TYPE } else { false })
+    }
+    let text = syn.token_text(syn.main_token(node))
+    if primitive(text) is Some(_) { return Ok(true) }
+    let name = cx.ctx().symbols.intern(text)?
+    let module = cx.module()
+    match cx.lookup(module, name)? {
+        .Decl(decl) => Ok(declared_type(cx.db(), decl)? is Some(_)),
+        _ => Ok(false),
+    }
+}
+
+// The explicit form: argument `i` is for parameter `i`.
+fn explicit(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
+    if wrong_count(cx, site)? { return Ok(false) }
+    var failed = false
+    for (i, kind) in site.kinds.enumerate() {
+        let written = site.args.get(i)
+        match kind {
+            .Runtime => if written is Some(arg) { plan.runtime.push(*arg)? },
+            _ => {
+                let value = match written {
+                    Some(arg) => argument_value(cx, kind, *arg)?,
+                    None => default_value(cx, site, i)?,
+                }
+                if value is Some(v) { plan.values.push(v)? } else { failed = true }
+            },
+        }
+    }
+    if failed { check_loosely(cx, plan.runtime.as_slice())? }
+    Ok(not failed)
+}
+
+// The value a written argument gives a compile-time parameter; `None` after a report.
+fn argument_value(@noescape cx: &mut Cx, kind: Kind, arg: Node) Stop!?ValueId {
+    let host = cx.host()
+    match kind {
+        .Type => {
+            let ty = type_of(cx, arg)?
+            if ty == ERROR { return Ok(None) }
+            Ok(Some(host.pool.intern_value(cx.ctx(), host.decls, .Type(ty))?))
+        },
+        .Value(ty) => {
+            let node = cx.value(arg, Expect.init(ty, Why.rule(.Arg)))?
+            if cx.tree().ty(node) == ERROR { return Ok(None) }
+            if cx.tree().node(node) is .Const(c) { return Ok(Some(c.value)) }
+            report_not_comptime(cx, arg)?
+            Ok(None)
+        },
+        .Runtime => Err(cx.ctx().bug("sema.body.generic_call: a run-time parameter's value")),
+    }
+}
+
+// C0003: a compile-time parameter was given a run-time value.
+fn report_not_comptime(@noescape cx: &mut Cx, arg: Node) Stop!void {
+    let alloc = cx.scratch()
+    let shown = source_text(cx, alloc, arg)
+    let report = Report {
+        code: .NotComptimeEvaluable,
+        at: cx.pos(arg),
+        label: "not known at compile time",
+        message: message_of(
+            alloc,
+            fmt("`{}` is a run-time value; it is not known at compile time", shown).to_string(
+                alloc
+            ),
+        ),
+        help: Some(
+            "compile-time code can use constants, comptime parameters and its own locals; pass the value as an argument at run time instead",
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// The default of compile-time parameter `i`; `None` when it has none (the count was checked).
+fn default_value(@noescape cx: &mut Cx, site: &Site, i: usize) Stop!?ValueId {
+    let key = ConstKey { item: .Decl(site.decl), slot: .Default(i.truncate(u32)) }
+    let found = *cx.db().get(ConstValue, key)?
+    if found.value is None { cx.fail() }
+    Ok(found.value)
+}
+
+// T0101 when the written arguments are too few or too many for the parameters, counting the
+// compile-time ones; true after the report.
+fn wrong_count(@noescape cx: &mut Cx, site: &Site) Stop!bool {
+    let given = site.args.len
+    let all = site.sig.params.len
+    var needed: usize = 0
+    for (i, param) in site.sig.params.enumerate() { if not param.has_default { needed = i + 1 } }
+    if given >= needed and given <= all { return Ok(false) }
+    let alloc = cx.scratch()
+    let help = matched_help(cx, alloc, site, given)?
+    let call = CallSite {
+        at: site.at,
+        shown: site.shown,
+        args: site.args,
+        owner: None,
+        variadic: false,
+        checked: &[]
+    }
+    let report = count_report(alloc, &call, all, given, cx.pos(site.at), help)
+    report.send(cx)
+    check_loosely(cx, site.args)?
+    Ok(true)
+}
+
+// "arguments are matched to parameters in order, comptime parameters first: ..." for a wrong count.
+fn matched_help(@noescape cx: &mut Cx, alloc: Allocator, site: &Site, given: usize) Stop![]u8 {
+    defer var out = List(u8).init(alloc)
+    out.extend_from_slice(
+        "arguments are matched to parameters in order, comptime parameters first: ",
+    )?
+    for (i, param) in site.sig.params.enumerate() {
+        let Some(name) = param.name else { continue }
+        if i >= given { break }
+        if i > 0 { out.extend_from_slice(", ")? }
+        out.extend_from_slice(
+            message_of(
+                alloc,
+                fmt("`{}` = argument {}", cx.ctx().symbols.text(name), i + 1).to_string(alloc),
+            ),
+        )?
+    }
+    if given < site.sig.params.len {
+        let next = site.sig.params[given]
+        let word = if next.name is Some(name) { cx.ctx().symbols.text(name) } else { "_" }
+        out.extend_from_slice(
+            message_of(alloc, fmt("; no argument for `{}`", word).to_string(alloc)),
+        )?
+    } else if given > site.sig.params.len {
+        out.extend_from_slice(
+            message_of(
+                alloc,
+                fmt("; argument {} has no parameter: remove it", site.sig.params.len + 1).to_string(
+                    alloc,
+                ),
+            ),
+        )?
+    }
+    Ok(out.leak())
+}
+
+// The omitted form: the run-time arguments are checked first and give the type parameters.
+fn omitted(@noescape cx: &mut Cx, site: &Site, plan: &mut Planned) Stop!bool {
+    var runtime_count: usize = 0
+    for kind in site.kinds { if kind is .Runtime { runtime_count += 1 } }
+    if site.args.len > runtime_count or (site.args.len == 0 and runtime_count > 0) {
+        return missing(cx, site, 0)
+    }
+    defer var types = List(?TypeId).init(site.alloc)
+    for arg in site.args {
+        let node = argument(cx, arg, Expect.infer())?
+        let ty = cx.tree().ty(node)
+        if ty == ERROR { return Ok(false) }
+        plan.checked.push(node)?
+        types.push(if ty == COMPTIME_INT or ty == COMPTIME_FLOAT { None } else { Some(ty) })?
+    }
+    plan.runtime.extend_from_slice(site.args)?
+    defer var inferred = List(?TypeId).init(site.alloc)
+    if not read_types(cx, site, types.as_slice(), &mut inferred)? { return Ok(false) }
+    plan_omitted(cx, site, inferred.as_slice(), plan)
+}
+
+// The inference over the argument types into `out`; false after a report.
+fn read_types(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    types: []?TypeId,
+    out: &mut List(?TypeId),
+) Stop!bool {
+    let db = cx.db()
+    let host = cx.host()
+    let found = host.item(db.job(), site.decl)?
+        ?? return Err(cx.ctx().bug("sema.body.generic_call: a template without syntax"))
+    let syn = found.syntax
+    let view = FnView.from(syn, Decl.from(syn, found.node).core)
+        ?? return Err(cx.ctx().bug("sema.body.generic_call: a template that is no function"))
+    defer var names = List(?[]u8).init(site.alloc)
+    defer var written = List(?Node).init(site.alloc)
+    var at: usize = 0
+    if view.params() is Some(list) {
+        var each = list.iter()
+        while each.next() is Some(node) {
+            let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+            let kind = *(site.kinds.get(at)
+                ?? return Err(cx.ctx().bug("sema.body.generic_call: a parameter without a kind")))
+            at += 1
+            match kind {
+                .Type => names.push(Some(syn.token_text(param.name())))?,
+                .Value(_) => names.push(None)?,
+                .Runtime => written.push(param.ty())?,
+            }
+        }
+    }
+    let params = TypeParams { syn, names: names.as_slice(), written: written.as_slice() }
+    match infer_types(site.alloc, host.pool, &params, types)? {
+        .Types(found) => {
+            out.extend_from_slice(found)?
+            Ok(true)
+        },
+        .Conflict(param, first, second) => {
+            report_conflict(cx, site, param, first, second)?
+            Ok(false)
+        },
+        .OnlyLiterals(param, arg) => {
+            report_literal(cx, site, param, arg)?
+            Ok(false)
+        },
+    }
+}
+
+// The written argument `n`; the call itself when there is none.
+fn arg_node(site: &Site, n: usize) Node { *(site.args.get(n) ?? &site.at) }
+
+// The template parameter number of the `n`th compile-time parameter.
+fn comptime_number(site: &Site, n: usize) usize {
+    var seen: usize = 0
+    for (i, kind) in site.kinds.enumerate() {
+        if kind is .Runtime { continue }
+        if seen == n { return i }
+        seen += 1
+    }
+    0
+}
+
+// The name of the template's parameter number `i`.
+fn param_name(@noescape cx: &mut Cx, site: &Site, i: usize) []u8 {
+    let Some(param) = site.sig.params.get(i) else { return "_" }
+    if param.name is Some(name) { copied(site.alloc, cx.ctx().symbols.text(name)) } else { "_" }
+}
+
+// The name of the `n`th run-time parameter.
+fn runtime_name(@noescape cx: &mut Cx, site: &Site, n: usize) []u8 {
+    var seen: usize = 0
+    for (i, kind) in site.kinds.enumerate() {
+        if not (kind is .Runtime) { continue }
+        if seen == n { return param_name(cx, site, i) }
+        seen += 1
+    }
+    "_"
+}
+
+// T0004: two arguments give the type parameter different types.
+fn report_conflict(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    param: usize,
+    first: Source,
+    second: Source,
+) Stop!void {
+    let alloc = cx.scratch()
+    let number = comptime_number(site, param)
+    let name = param_name(cx, site, number)
+    let one = type_text(cx, alloc, first.ty)?
+    let two = type_text(cx, alloc, second.ty)?
+    let from_one = runtime_name(cx, site, first.arg)
+    let from_two = runtime_name(cx, site, second.arg)
+    let report = Report {
+        code: .ComptimeArgumentNotInferred,
+        at: cx.pos(arg_node(site, second.arg)),
+        label: message_of(alloc, fmt("gives `{}`", two).to_string(alloc)),
+        message: message_of(
+            alloc,
+            fmt(
+                "`{}` is `{}` from `{}` but `{}` from `{}`",
+                name,
+                one,
+                from_one,
+                two,
+                from_two
+            ).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "pass `{}` explicitly as argument {}, or convert one argument",
+                    name,
+                    number + 1
+                ).to_string(alloc),
+            ),
+        ),
+        second: Some(
+            (
+                cx.pos(arg_node(site, first.arg)),
+                message_of(alloc, fmt("gives `{}`", one).to_string(alloc))
+            )
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// T0004: every argument that could give the parameter is an untyped literal.
+fn report_literal(@noescape cx: &mut Cx, site: &Site, param: usize, arg: usize) Stop!void {
+    let alloc = cx.scratch()
+    let number = comptime_number(site, param)
+    let name = param_name(cx, site, number)
+    let literal = source_text(cx, alloc, arg_node(site, arg))
+    let report = Report {
+        code: .ComptimeArgumentNotInferred,
+        at: cx.pos(arg_node(site, arg)),
+        label: "a literal has no type of its own",
+        message: message_of(alloc, fmt("cannot infer `{}` from a literal", name).to_string(alloc)),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "pass `{}` explicitly as argument {}, or give the literal a type: `{} as i64`",
+                    name,
+                    number + 1,
+                    literal
+                ).to_string(alloc),
+            ),
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// The arguments of the instance from the inferred types and the defaults.
+fn plan_omitted(
+    @noescape cx: &mut Cx,
+    site: &Site,
+    inferred: []?TypeId,
+    plan: &mut Planned,
+) Stop!bool {
+    let host = cx.host()
+    var seen: usize = 0
+    for (i, kind) in site.kinds.enumerate() {
+        if kind is .Runtime { continue }
+        let ty = *(inferred.get(seen) ?? &None)
+        seen += 1
+        if ty is Some(found) {
+            plan.values.push(host.pool.intern_value(cx.ctx(), host.decls, .Type(found))?)?
+            continue
+        }
+        var has_default = false
+        if site.sig.params.get(i) is Some(param) { has_default = param.has_default }
+        if not has_default { return missing(cx, site, i) }
+        let Some(value) = default_value(cx, site, i)? else { return Ok(false) }
+        plan.values.push(value)?
+    }
+    Ok(true)
+}
+
+// T0101: a compile-time parameter left out that nothing gives.
+fn missing(@noescape cx: &mut Cx, site: &Site, number: usize) Stop!bool {
+    let alloc = cx.scratch()
+    let name = param_name(cx, site, number)
+    let call = CallSite {
+        at: site.at,
+        shown: site.shown,
+        args: site.args,
+        owner: None,
+        variadic: false,
+        checked: &[]
+    }
+    let help = message_of(
+        alloc,
+        fmt(
+            "the comptime parameter `{}` is not inferred here: pass it as argument {}",
+            name,
+            number + 1,
+        ).to_string(alloc),
+    )
+    let report = count_report(
+        alloc,
+        &call,
+        site.sig.params.len,
+        site.args.len,
+        cx.pos(site.at),
+        help,
+    )
+    report.send(cx)
+    check_loosely(cx, site.args)?
+    Ok(false)
+}
+
+// The call of the instance `plan` names, its arguments checked against the instance's signature.
+fn call_instance(@noescape cx: &mut Cx, site: &Site, plan: &Planned, want: Expect) Stop!NodeId {
+    let host = cx.host()
+    let id = host.pool.intern_instance(host.decls, PoolInstanceKey {
+        template: site.decl,
+        args: plan.values.as_slice()
+    })?
+    let found = cx.db().get(Instance, InstanceKey.from(id))?
+    let Some(ty) = found.ty else {
+        cx.fail()
+        return cx.error_node(site.at)
+    }
+    let function = host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue {
+        ty,
+        target: .Instance(id)
+    }))?
+    defer var formals = List(Formal).init(cx.scratch())
+    var next: usize = 0
+    for (i, kind) in site.kinds.enumerate() {
+        if not (kind is .Runtime) { continue }
+        let param = found.sig.params.get(next)
+            ?? return Err(cx.ctx().bug("sema.body.generic_call: an instance without its parameter"))
+        next += 1
+        formals.push(Formal {
+            ty: param.ty ?? ERROR,
+            name: param.name,
+            has_default: param.has_default,
+            index: i.truncate(u32)
+        })?
+    }
+    let call = CallSite {
+        at: site.at,
+        shown: site.shown,
+        args: plan.runtime.as_slice(),
+        owner: Some(site.decl),
+        variadic: found.sig.variadic,
+        checked: plan.checked.as_slice()
+    }
+    finish_call(cx, &call, formals.as_slice(), None, .Fn(function), found.sig.result ?? ERROR, want)
+}

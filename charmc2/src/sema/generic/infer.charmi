@@ -1,0 +1,204 @@
+// sema.generic.infer: the compile-time type arguments a call leaves out, read off the run-time
+// arguments' types.
+//
+// Exports, each imported by name (`import sema.generic.infer.infer_types`): `infer_types`,
+// `Inference`, `Source`, `TypeParams`.
+//
+// The rule is the specification's (6.1, "Comptime type arguments from arguments"): a `comptime T:
+// type` parameter left out of a call is the type that a later run-time parameter's type names `T`
+// in, read through the same shape of the argument's type: `T`, `&T`, `&mut T`, `[]T` (an `&[N]T`
+// gives `T` too), `*T`, `*mut T`, `?T`, `[N]T` and the elements of a tuple.  Several sources must
+// agree; an argument with no type of its own (an untyped literal, `null`) is no source but
+// follows a typed one.  This is unification of a type pattern against a type with no variable
+// shared between patterns, the way Zig reads `anytype` through a `comptime T: type` pattern and
+// rustc matches a signature's parameter types against the argument types; it is local to one call
+// (the checker has no inference variables), a fixed pass over the parameters in order.
+//
+// A shape the argument's type does not have is no source (the conversion of the argument to the
+// instance's parameter type reports the mismatch); type constructors applied to `T`
+// (`xs: &mut List(T)`) and interface-bounded parameters are not read yet and leave `T` without a
+// source: `NoSource`, which the caller reports as it reports a missing argument.
+
+import base.stop.Stop
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import types.key.TypeId
+import types.pool.Pool
+
+/// Where a type parameter's value was read: the run-time argument (its number among them) and the
+/// type it gave.
+pub const Source = struct {
+    pub arg: usize,
+    pub ty: TypeId,
+}
+
+/// The compile-time type parameters of a template and the run-time parameters' written types.
+pub const TypeParams = struct {
+    pub syn: Syntax,
+    /// The written name of each compile-time type parameter that is inferable, in order; `None` for
+    /// a compile-time parameter of another kind.
+    pub names: []?[]u8,
+    /// The written type of each run-time parameter, in order.
+    pub written: []?Node,
+}
+
+/// What reading the arguments gave for each compile-time parameter.
+pub const Inference = enum {
+    /// The type of each parameter in `TypeParams.names`, `None` where it is no type parameter or
+    /// has no source (left to its default).
+    Types([]?TypeId),
+    /// Two sources disagree: the parameter, the first source and the second.
+    Conflict(usize, Source, Source),
+    /// Every source is an untyped literal: the parameter and the first such argument.
+    OnlyLiterals(usize, usize),
+}
+
+// One step of a shape match: a written type node against the type an argument has.
+const Step = struct { node: Node, ty: TypeId }
+
+/// Reads the type parameters of `params` from `arg_types`, the type of each written run-time
+/// argument (`None` for an untyped literal), allocating in `alloc`.
+pub fn infer_types(
+    alloc: Allocator,
+    pool: &Pool,
+    params: &TypeParams,
+    arg_types: []?TypeId,
+) Stop!Inference {
+    var found = List(?Source).init(alloc)
+    defer found.deinit()
+    var literal = List(?usize).init(alloc)
+    defer literal.deinit()
+    for _ in params.names {
+        found.push(None)?
+        literal.push(None)?
+    }
+    for (arg, ty) in arg_types.enumerate() {
+        let Some(written) = params.written.get(arg) else { continue }
+        let Some(node) = *written else { continue }
+        let Some(have) = ty else {
+            mark_literals(params, node, arg, &mut literal)
+            continue
+        }
+        let mut_found = &mut found
+        if collect(alloc, pool, params, node, have, arg, mut_found)? is Some(clash) {
+            return Ok(.Conflict(clash.param, clash.first, clash.second))
+        }
+    }
+    var types = List(?TypeId).init(alloc)
+    errdefer types.deinit()
+    for (i, source) in found.as_slice().enumerate() {
+        let first_literal = literal.get(i) ?? &None
+        if source is None and *first_literal is Some(arg) {
+            types.deinit()
+            return Ok(.OnlyLiterals(i, arg))
+        }
+        types.push(if source is Some(s) { Some(s.ty) } else { None })?
+    }
+    Ok(.Types(types.leak()))
+}
+
+// Two sources that disagree.
+const Clash = struct { param: usize, first: Source, second: Source }
+
+// Records an untyped literal argument against the parameters its written type names.
+fn mark_literals(params: &TypeParams, node: Node, arg: usize, literal: &mut List(?usize)) void {
+    for (i, name) in params.names.enumerate() {
+        let Some(text) = name else { continue }
+        if not names_param(params.syn, node, text) { continue }
+        if literal.get_mut(i) is Some(slot) and *slot is None { *slot = Some(arg) }
+    }
+}
+
+// Whether the written type `node` is, or is built on, the name `text` (a shape the reader knows).
+fn names_param(syn: Syntax, node: Node, text: []u8) bool {
+    var at = node
+    var depth: u32 = 0
+    while depth < 16 {
+        depth += 1
+        match syn.kind(at) {
+            .Name => return syn.token_text(syn.main_token(at)) == text,
+            .Ref | .RefMut | .SliceType | .Deref | .PtrMut | .Opt => {
+                at = syn.child(at, 0) ?? return false
+            },
+            .ArrayType => { at = syn.child(at, 1) ?? return false },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// Matches the written type `node` against `ty`; a clash with an earlier source is returned.
+fn collect(
+    alloc: Allocator,
+    pool: &Pool,
+    params: &TypeParams,
+    node: Node,
+    ty: TypeId,
+    arg: usize,
+    found: &mut List(?Source),
+) Stop!?Clash {
+    var work = List(Step).init(alloc)
+    defer work.deinit()
+    work.push(Step { node, ty })?
+    while work.pop() is Some(step) {
+        let syn = params.syn
+        let kind = syn.kind(step.node)
+        if kind == .Name {
+            let text = syn.token_text(syn.main_token(step.node))
+            if bind(params, text, step.ty, arg, found) is Some(clash) { return Ok(Some(clash)) }
+            continue
+        }
+        if kind == .Tuple {
+            if pool.type_key(step.ty) is .Tuple(parts) {
+                var each = syn.list(step.node)
+                var i: usize = 0
+                while each.next() is Some(part) {
+                    let Some(have) = parts.get(i) else { break }
+                    work.push(Step { node: part, ty: *have })?
+                    i += 1
+                }
+            }
+            continue
+        }
+        if inner(syn, pool, step) is Some(next) { work.push(next)? }
+    }
+    Ok(None)
+}
+
+// The element a one-level shape reads through: `&T`, `[]T`, `*T`, `?T`, `[N]T`.
+fn inner(syn: Syntax, pool: &Pool, step: Step) ?Step {
+    let kind = syn.kind(step.node)
+    let child: u32 = if kind == NodeKind.ArrayType { 1 } else { 0 }
+    let node = syn.child(step.node, child)?
+    let ty = match (kind, pool.type_key(step.ty)) {
+        (.Ref | .RefMut, .Ref(r)) => r.to,
+        (.SliceType, .Slice(s)) => s.of,
+        (.SliceType, .Ref(r)) => match pool.type_key(r.to) {
+            .Array(a) => a.of,
+            .Slice(s) => s.of,
+            _ => return None,
+        },
+        (.Deref | .PtrMut, .Ptr(p)) => p.to,
+        (.Opt, .Option(o)) => o,
+        (.ArrayType, .Array(a)) => a.of,
+        _ => return None,
+    }
+    Some(Step { node, ty })
+}
+
+// Records `ty` as the type of the parameter named `text`.
+fn bind(params: &TypeParams, text: []u8, ty: TypeId, arg: usize, found: &mut List(?Source)) ?Clash {
+    for (i, name) in params.names.enumerate() {
+        let Some(own) = name else { continue }
+        if own != text { continue }
+        let here = Source { arg, ty }
+        let slot = found.get_mut(i) ?? return None
+        let Some(first) = *slot else {
+            *slot = Some(here)
+            return None
+        }
+        if first.ty != ty { return Some(Clash { param: i, first, second: here }) }
+    }
+    None
+}

@@ -1,0 +1,145 @@
+// sema.generic.instance: the `instance` query, a generic function's signature with its
+// compile-time arguments in place.
+//
+// Exports, each imported by name (`import sema.generic.instance.provide`): `provide`.
+//
+// IDENTITY.  An instance is the pool's `InstanceId` of `(template, arguments)` (spec 6.1: "each
+// distinct tuple of comptime arguments produces one monomorphized instance, memoized by value
+// equality; types compare by identity").  The arguments are interned values, so two call sites
+// with equal arguments intern one id; the query is memoized by that id, which is the precedent of
+// rustc's `Instance` (a def plus its substitutions, `tcx.instance_*` queries keyed by it) and of
+// Zig's comptime-call memoization (one `Fn` instance per tuple of comptime argument values).  A
+// default argument is part of the key, so `f(u8)` and `f(u8, <default>)` are one instance.
+//
+// THE RESULT.  The template's `signature` leaves what depends on a compile-time parameter as `None`.
+// Here the parameter and result types are read again with `sema.tyexpr` at the site of the
+// instance (`env = .Instance(id)`, a `comptime` parameter's name is its argument), so no type in
+// the result depends on a parameter.  Compile-time parameters are not parameters of the instance:
+// its parameters, and its `fn` type, are the run-time ones, in order (a call passes only those).
+//
+// What is not here yet is named, not guessed: a generic method of a type (`Self` of an instance),
+// a parameter bounded by an interface, an inferred error set (`!T`) and an `impl fn` result are
+// `unimplemented`, as the checker's own limits.
+
+import base.stop.Stop
+import diag.buf.Buf
+import sema.decl.written.module_of
+import sema.queries.host.Host
+import sema.queries.instance.Instance
+import sema.queries.instance.InstanceSig
+import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey
+import sema.queries.signature.FnSig
+import sema.queries.signature.Param
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.tyexpr.site.Site
+import sema.tyexpr.walk.type_of_syntax
+import syntax.tree.Node
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+import types.key.ERROR
+import types.key.TypeId
+import types.key.VOID
+
+/// Registers the compute of `instance`.
+pub fn provide(engine: &mut Engine(Host)) Stop!void { engine.provide(Instance, instance_sig) }
+
+// The signature of the instance `key`.
+fn instance_sig(db: &Db(Host), key: &InstanceKey) Stop!InstanceSig {
+    let host = db.host()
+    let template = host.pool.instance_key(key.id).template
+    let sig = db.get(Signature, DeclKey.from(template))?
+    if sig.failed or sig.form != .Plain {
+        if sig.failed { return Ok(failed_sig()) }
+        return Err(db.ctx().unimplemented("inferred error sets and `impl fn` results of instances"))
+    }
+    if host.decls.parent(template) != module_of(host, template) {
+        return Err(db.ctx().unimplemented("generic methods"))
+    }
+    let found = host.item(db.job(), template)?
+        ?? return Err(db.ctx().bug("sema.generic: a template without syntax"))
+    let syn = found.syntax
+    let view = FnView.from(syn, Decl.from(syn, found.node).core)
+        ?? return Err(db.ctx().bug("sema.generic: a template that is no function"))
+    let module = module_of(host, template)
+        ?? return Err(db.ctx().bug("sema.generic: a template outside every module"))
+    let index = host.modules.index_of(module)
+        ?? return Err(db.ctx().bug("sema.generic: a module without its index"))
+    let scopes = index.scopes(found.item)
+    let site = Site {
+        syntax: found,
+        module,
+        self_type: None,
+        generics: &[],
+        env: .Instance(key.id),
+        uses: Some(&scopes)
+    }
+    var buf = Buf.for_decl(db.ctx().alloc(), host.decls.fingerprint(template))
+    let made = signature_in(db, site, &view, sig, &mut buf)
+    db.report(buf)?
+    made
+}
+
+// A signature that could not be made: its problems were reported.
+fn failed_sig() InstanceSig { InstanceSig { ty: None, sig: FnSig.failed(&[]), failed: true } }
+
+// The run-time parameters and the result of `view` read at `site`; types that are wrong are
+// `ERROR` and the signature `failed`.
+fn signature_in(
+    db: &Db(Host),
+    site: Site,
+    view: &FnView,
+    template: &FnSig,
+    buf: &mut Buf,
+) Stop!InstanceSig {
+    let host = db.host()
+    let syn = site.syntax.syntax
+    var failed = false
+    var params = List(Param).init(db.keep())
+    errdefer params.deinit()
+    if view.params() is Some(list) {
+        var each = list.iter()
+        var at: usize = 0
+        while each.next() is Some(node) {
+            let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+            let written = *(template.params.get(at)
+                ?? return Err(db.ctx().bug("sema.generic: a template without its parameter")))
+            at += 1
+            if param.is_comptime() { continue }
+            let ty = type_here(db, site, param.ty(), buf)?
+            if ty == ERROR { failed = true }
+            params.push(Param {
+                name: written.name,
+                ty: Some(ty),
+                is_comptime: false,
+                escape: written.escape,
+                has_default: written.has_default
+            })?
+        }
+    }
+    let result = match view.result() {
+        Some(node) => type_here(db, site, Some(node), buf)?,
+        None => VOID,
+    }
+    if result == ERROR { failed = true }
+    var sig = FnSig.plain(params.leak(), Some(result))
+    sig.conv = template.conv
+    sig.variadic = template.variadic
+    sig.is_unsafe = template.is_unsafe
+    sig.failed = failed
+    let none: ?TypeId = None
+    let ty = if failed { none } else { sig.fn_type(host, db.ctx())? }
+    Ok(InstanceSig { ty, sig, failed })
+}
+
+// The type written at `node`; `ERROR` when it has none or is wrong (reported into `buf`).
+fn type_here(db: &Db(Host), site: Site, node: ?Node, buf: &mut Buf) Stop!TypeId {
+    let Some(written) = node else { return Ok(ERROR) }
+    match type_of_syntax(db, site, written, buf)? {
+        .Known(ty) => Ok(ty),
+        .Generic => Err(db.ctx().bug("sema.generic: a type still generic in an instance")),
+    }
+}
