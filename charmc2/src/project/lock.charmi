@@ -13,6 +13,7 @@ import base.stop.Stop
 import project.kit.Kit
 import project.manifest.Rows
 import project.parse.decode_range
+import project.parse.line_range
 import project.problems.Problems
 import project.problems.Range
 import project.reader.ReadKind
@@ -158,13 +159,15 @@ fn load(
         Err(_) => {
             problems.reportf(
                 "K0201",
-                decode_at(text, doc),
+                line_range(text, decode_at(text, doc)),
                 fmt("`charmi.lock` is not valid TOML: {}", doc.err.as_slice()),
             )
+            problems.add_label(fmt("here"))
+            problems.add_help(fmt("fix or delete the lockfile and run `charmi fetch`"))
             return Ok()
         },
     }
-    var r = Reader.init(doc, strings, problems, alloc, ReadKind.Lock)
+    var r = Reader.init(doc, text, strings, problems, alloc, ReadKind.Lock)
     let done = read_root(&mut r, lock, r.root(root))
     r.deinit()
     done
@@ -172,18 +175,31 @@ fn load(
 
 fn decode_at(text: []u8, doc: &toml.Doc) Range { decode_range(text, doc.err.as_slice()) }
 
+// A fault of the lock as a whole: the first line is underlined.
+fn fault(r: &mut Reader, comptime M: type, @noescape message: M) void {
+    let at = line_range(r.text, Range { lo: 0, hi: 0 })
+    r.say_with(at, message, "here", fmt("fix or delete the lockfile and run `charmi fetch`"))
+}
+
 fn read_root(r: &mut Reader, lock: &mut Lock, top: Tab) Stop!void {
     if r.int(top, "version") is Some(v) {
         if v == 1 or v == 2 {
             lock.version = v.truncate(u32)
         } else {
-            r.say_at(
-                r.key_range_of(top, "version"),
-                fmt("`charmi.lock` has version {}; this compiler reads 1 and 2", v),
+            fault(
+                r,
+                fmt(
+                    "`charmi.lock` has an unsupported lock version (expected `version = 1` or `version = 2`)",
+                ),
             )
         }
     } else {
-        r.say_at(top.at, fmt("`charmi.lock` has no `version`"))
+        fault(
+            r,
+            fmt(
+                "`charmi.lock` has an unsupported lock version (expected `version = 1` or `version = 2`)",
+            ),
+        )
     }
     var tabs = List(Tab).init(r.alloc)
     defer tabs.deinit()
@@ -232,14 +248,20 @@ fn text_run(r: &mut Reader, lock: &mut Lock, t: Tab, key: []u8) Stop!Rows {
 // `source` is `path+REL`, `git+URL` or `toolchain`.
 fn read_source(r: &mut Reader, t: Tab) ?LockSource {
     let (s, at) = r.str_at(t, "source") ?? {
-        r.say_at(t.at, fmt("a locked package needs a `source`"))
+        let pool = r.strings
+        let who = match r.find(t, "name") {
+            Some((_, m)) => toml.bytes_of(pool, r.doc.node(m.val).text),
+            None => "",
+        }
+        fault(r, fmt("`{}` in `charmi.lock` has no `source`", who))
         return None
     }
     let text = r.bytes(s)
     if text == "toolchain" { return Some(LockSource.Toolchain) }
     if mem.starts_with(text, "path+") { return Some(LockSource.Path(sub(s, 5, text.len))) }
     if mem.starts_with(text, "git+") { return Some(LockSource.Git(sub(s, 4, text.len))) }
-    r.say_at(at, fmt("`source` is `{}`; it is `path+DIR`, `git+URL` or `toolchain`", text))
+    let _ = at
+    fault(r, fmt("`source` is `{}`; it is `path+DIR`, `git+URL` or `toolchain`", text))
     None
 }
 
@@ -250,15 +272,22 @@ fn sub(t: toml.Text, lo: usize, hi: usize) toml.Text {
 // A package name is one plain file name, and each name is in the lock once.
 fn check_name(r: &mut Reader, lock: &Lock, name: ?(toml.Text, Range), has_source: bool) bool {
     let (n, at) = name ?? {
-        if has_source { r.say_at(Range { lo: 0, hi: 0 }, fmt("a locked package needs a `name`")) }
+        if has_source { fault(r, fmt("a locked package needs a `name`")) }
         return false
     }
     let text = r.bytes(n)
     if not plain_file_name(text) {
-        r.say_at(at, fmt("`{}` is not a package name: a lock names one plain file name", text))
+        let _ = at
+        fault(
+            r,
+            fmt(
+                "a `[[package]]` of `charmi.lock` has the name `{}`, which is not a package name (one plain file name, not hidden, no spaces)",
+                text,
+            ),
+        )
         false
     } else if listed(r, lock, text) {
-        r.say_at(at, fmt("package `{}` is locked twice", text))
+        fault(r, fmt("`charmi.lock` lists the package `{}` twice", text))
         false
     } else {
         true
@@ -266,8 +295,8 @@ fn check_name(r: &mut Reader, lock: &Lock, name: ?(toml.Text, Range), has_source
 }
 
 fn plain_file_name(s: []u8) bool {
-    if s.len == 0 or s == "." or s == ".." { return false }
-    for c in s { if c == b'/' or c == b'\\' or c == 0 { return false } }
+    if s.len == 0 or *(s.get(0) ?? &b'.') == b'.' { return false }
+    for c in s { if c == b'/' or c == b'\\' or c == 0 or c == b' ' { return false } }
     true
 }
 

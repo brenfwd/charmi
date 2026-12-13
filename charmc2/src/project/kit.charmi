@@ -6,6 +6,9 @@
 import base.stop.Stop
 import diag.buf.Buf
 import diag.diagnostic.Diagnostic
+import diag.human
+import diag.sink.Levels
+import diag.sink.Sink
 import project.config.UserConfig
 import project.config.parse_config
 import project.lock.Lock
@@ -63,6 +66,38 @@ pub const Kit = linear struct {
         }
     }
 
+    /// The human rendering of the problems of the manifest `toml` (as `charmi.toml`) and, when there is one, the
+    /// lock `lock` (as `charmi.lock`), as `diag.human` prints a finished list.
+    pub fn render_case(self: &mut Kit, toml: []u8, lock: ?[]u8, out: &mut List(u8)) Stop!void {
+        let alloc = self.arena.allocator()
+        let toml_file = self.files.add("charmi.toml", toml)?
+        let lock_file = match lock {
+            Some(text) => Some(self.files.add("charmi.lock", text)?),
+            None => None,
+        }
+        var rep = Reporter.init(alloc, toml_file)
+        let manifest = match parse(alloc, toml, .Root, &mut rep) {
+            Ok(m) => m,
+            Err(e) => {
+                rep.deinit()
+                return Err(e)
+            },
+        }
+        manifest.deinit()
+        let first = rep.finish()
+        let second = match lock_file {
+            Some(f) => match lock_buf(alloc, f, lock ?? "") {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    first.deinit()
+                    return Err(e)
+                },
+            },
+            None => None,
+        }
+        render_bufs(alloc, &self.files, first, second, out)
+    }
+
     /// The kit's memory.
     pub fn allocator(self: &Kit) Allocator { self.arena.allocator() }
 
@@ -108,6 +143,13 @@ pub const ReadLock = linear struct {
     pub lock: Lock,
     pub buf: Buf,
 
+    /// The diagnostics; the lock is released.
+    pub fn into_buf(self: ReadLock) Buf {
+        let ReadLock { lock, buf } = self
+        lock.deinit()
+        buf
+    }
+
     /// Releases both.
     pub fn deinit(self: ReadLock) void {
         let ReadLock { lock, buf } = self
@@ -147,6 +189,13 @@ pub const Parsed = linear struct {
     pub manifest: Manifest,
     pub buf: Buf,
 
+    /// The diagnostics; the manifest is released.
+    pub fn into_buf(self: Parsed) Buf {
+        let Parsed { manifest, buf } = self
+        manifest.deinit()
+        buf
+    }
+
     /// Releases both.
     pub fn deinit(self: Parsed) void {
         let Parsed { manifest, buf } = self
@@ -171,4 +220,73 @@ pub fn offset_of(d: &Diagnostic) u32 {
         .Abs(span) => span.lo,
         .Rel(o) => o.lo,
     }
+}
+
+// Merges the buffers into the sink; both are consumed whatever happens.
+fn merge_both(sink: &Sink, first: Buf, second: ?Buf) Stop!void {
+    let a = sink.merge(first, None)
+    match second {
+        Some(b) => {
+            let c = sink.merge(b, None)
+            a?
+            c
+        },
+        None => a,
+    }
+}
+
+// The diagnostics of reading the lock `text` that is file `file`.
+fn lock_buf(alloc: Allocator, file: FileId, text: []u8) Stop!Buf {
+    var rep = Reporter.init(alloc, file)
+    match parse_lock(alloc, text, &mut rep) {
+        Ok(l) => l.deinit(),
+        Err(e) => {
+            rep.deinit()
+            return Err(e)
+        },
+    }
+    Ok(rep.finish())
+}
+
+/// The human rendering of the diagnostics of `first` and then `second`; every file of `files` is in
+/// module-graph order as it was added.  Both buffers are consumed.
+pub fn render_bufs(
+    alloc: Allocator,
+    files: &Files,
+    first: Buf,
+    second: ?Buf,
+    out: &mut List(u8),
+) Stop!void {
+    let rank = match ranks(alloc, files) {
+        Ok(r) => r,
+        Err(e) => {
+            first.deinit()
+            if second is Some(b) { b.deinit() }
+            return Err(e)
+        },
+    }
+    defer rank.deinit()
+    let sink = match Sink.init(Levels.init()) {
+        Ok(s) => s,
+        Err(e) => {
+            first.deinit()
+            if second is Some(b) { b.deinit() }
+            return Err(e)
+        },
+    }
+    if merge_both(&sink, first, second) is Err(e) {
+        sink.deinit()
+        return Err(e)
+    }
+    let finished = sink.finish(files, rank.as_slice())?
+    defer finished.deinit()
+    human.render(out, &finished, files)
+}
+
+// Every file of the table, in the order added.
+fn ranks(alloc: Allocator, files: &Files) Stop!List(FileId) {
+    var out = List(FileId).init(alloc)
+    errdefer out.deinit()
+    for id in files.ids() { out.push(id)? }
+    Ok(out)
 }

@@ -13,11 +13,26 @@ import diag.diagnostic.Builder
 import diag.diagnostic.Diagnostic
 import diag.diagnostic.Pos
 import diag.diagnostic.message_of
+import diag.keep.keep_text
 import project.problems.Problems
 import project.problems.Range
 import source.files.FileId
 import source.span.Span
 import std.mem
+
+// The notes one diagnostic can carry.
+const MAX_NOTES: usize = 4
+
+// A diagnostic whose parts may still be added to: it becomes a `Builder` when the next one starts.
+const Pending = struct {
+    code: Code,
+    at: Pos,
+    message: []u8,
+    label: []u8,
+    help: ?[]u8,
+    notes: [MAX_NOTES][]u8,
+    note_count: u32,
+}
 
 /// The diagnostics of reading one file.  Linear: `finish` hands the buffer on.
 pub const Reporter = linear struct {
@@ -25,7 +40,7 @@ pub const Reporter = linear struct {
     file: FileId,
     buf: Buf,
     // The diagnostic being built: `add_help` may still add to it.
-    pending: ?Builder,
+    pending: ?Pending,
 
     /// An empty reporter for `file`; the diagnostics live in `alloc` (the job's memory).
     pub fn init(alloc: Allocator, file: FileId) Reporter {
@@ -42,7 +57,9 @@ pub const Reporter = linear struct {
     pub fn take(self: &mut Reporter, problems: Problems) void {
         for p in &problems.list {
             self.start(p.code, p.range, problems.message_of(&p))
-            if problems.help_of(&p) is Some(h) { self.add_help(fmt("{}", h)) }
+            self.set_label(problems.label_of(&p))
+            if problems.help_of(&p) is Some(h) { self.set_help(h) }
+            if problems.note_of(&p) is Some(n) { self.set_note(n) }
         }
         problems.deinit()
     }
@@ -72,12 +89,45 @@ pub const Reporter = linear struct {
     /// Gives the last problem reported its help line (formatted like a message).
     pub fn add_help(self: &mut Reporter, comptime H: type, @noescape help: H) void {
         let text = message_of(self.alloc, help.to_string(self.alloc))
-        let current = mem.replace(?Builder, &mut self.pending, None)
-        if current is Some(b) {
-            var builder = b
-            builder.help(text)
-            let none = mem.replace(?Builder, &mut self.pending, Some(builder))
-            self.emit(none)
+        self.set_help(text)
+    }
+
+    /// Gives the last problem reported the text under its span.
+    pub fn add_label(self: &mut Reporter, comptime H: type, @noescape label: H) void {
+        let text = message_of(self.alloc, label.to_string(self.alloc))
+        self.set_label(text)
+    }
+
+    /// Gives the last problem reported a note line.
+    pub fn add_note(self: &mut Reporter, comptime H: type, @noescape note: H) void {
+        let text = message_of(self.alloc, note.to_string(self.alloc))
+        self.set_note(text)
+    }
+
+    fn set_help(self: &mut Reporter, @noescape text: []u8) void {
+        if self.pending is Some(p) {
+            var q = p
+            q.help = Some(copy(self.alloc, text))
+            self.pending = Some(q)
+        }
+    }
+
+    fn set_label(self: &mut Reporter, @noescape text: []u8) void {
+        if self.pending is Some(p) {
+            var q = p
+            q.label = copy(self.alloc, text)
+            self.pending = Some(q)
+        }
+    }
+
+    fn set_note(self: &mut Reporter, @noescape text: []u8) void {
+        if self.pending is Some(p) {
+            var q = p
+            if (q.note_count as usize) < MAX_NOTES {
+                q.notes[q.note_count as usize] = copy(self.alloc, text)
+                q.note_count += 1
+            }
+            self.pending = Some(q)
         }
     }
 
@@ -105,10 +155,10 @@ pub const Reporter = linear struct {
 
     /// Ends the reporter and returns its buffer.
     pub fn finish(self: Reporter) Buf {
-        let Reporter { alloc: _, file: _, buf, pending } = self
-        var out = buf
-        if pending is Some(b) { out.report(b.finish()) }
-        out
+        var r = self
+        r.flush()
+        let Reporter { alloc: _, file: _, buf, pending: _ } = r
+        buf
     }
 
     fn start(
@@ -117,23 +167,30 @@ pub const Reporter = linear struct {
         range: Range,
         @noescape message: []u8,
     ) void {
+        self.flush()
         let c = Code.from_text(code) ?? fatal_bug("an unknown diagnostic code")
         let at = Pos.Abs(Span.init(self.file, range.lo, range.hi))
-        let previous = mem.replace(
-            ?Builder,
-            &mut self.pending,
-            Some(Builder.init(self.alloc, c, at, "", message)),
-        )
-        self.emit(previous)
+        self.pending = Some(Pending {
+            code: c,
+            at,
+            message: copy(self.alloc, message),
+            label: "",
+            help: None,
+            notes: [""] ** MAX_NOTES,
+            note_count: 0,
+        })
     }
 
     fn flush(self: &mut Reporter) void {
-        let previous = mem.replace(?Builder, &mut self.pending, None)
-        self.emit(previous)
-    }
-
-    // Moves a finished builder's diagnostic into the buffer.
-    fn emit(self: &mut Reporter, builder: ?Builder) void {
-        if builder is Some(b) { self.buf.report(b.finish()) }
+        let previous = mem.replace(?Pending, &mut self.pending, None)
+        if previous is Some(p) {
+            var b = Builder.init(self.alloc, p.code, p.at, p.label, p.message)
+            if p.help is Some(h) { b.help(h) }
+            for note in p.notes.slice(0, p.note_count as usize) ?? &[] { b.note(note) }
+            self.buf.report(b.finish())
+        }
     }
 }
+
+// A copy in `alloc` (empty when there is no memory).
+fn copy(alloc: Allocator, @noescape text: []u8) []u8 { keep_text(alloc, text).ok() ?? "" }
