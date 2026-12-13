@@ -1,0 +1,648 @@
+// backend.x86_64.encode: one x86-64 instruction to its bytes.
+//
+// Exports, each imported by name (`import backend.x86_64.encode.encode`): `encode`, `Inst`,
+// `Operand`, `Mem`, `Base`, `Index`, `Disp`, `Encoded`, `Reloc`, `Patch`, `EncodeError`,
+// `MAX_LEN`.
+//
+// An `Inst` is an operation of `backend.x86_64.forms`, an operand size and up to three operands
+// in Intel order.  `encode` finds the first row of the operation that takes the operands and
+// writes it: the prefixes (`66` for 16 bits, `f0` lock, the row's mandatory `66`/`f2`/`f3`, the
+// `fs` segment), REX or VEX, the opcode map and opcode, ModRM, SIB, displacement and immediate.
+// It allocates nothing and returns the bytes by value; the caller copies them where the function
+// is being written.
+//
+// Two things in an instruction are not known when it is encoded:
+// - a symbol's address: `Encoded.reloc` says where the field is and what the linker computes,
+//   in `backend.obj.kinds.RelocKind` terms, with the addend already adjusted for the distance
+//   from the field to the end of the instruction (`rip` points there);
+// - a distance to a label of the same function (`Rel8`, `Rel32`, a `rip`-relative `Mem.rip`):
+//   `Encoded.patch` says where the field is; its value is the target minus the address of the
+//   instruction's end, which the caller writes when it knows the target.
+//
+// Symbols are `backend.lir.inst.SymbolId`s of the function being compiled.  Reaching a symbol
+// pc-relative is `Mem.symbol` (data) or `Operand.Symbol` (a call or jump); through the global
+// offset table `Mem.got`; a thread-local by local exec `Mem.thread_local` (`fs:[sym@tpoff]`) or
+// `Disp.TpOff` beside a base register; `movabs` takes a symbol's absolute address.
+
+import backend.lir.inst.Scale
+import backend.lir.inst.SymbolId
+import backend.obj.kinds.RelocKind
+import backend.x86_64.forms.Kind
+import backend.x86_64.forms.Op
+import backend.x86_64.forms.Row
+import backend.x86_64.forms.Width
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.Size
+import backend.x86_64.registers.Xmm
+import std.testing.expect
+import targets.features.Feature
+import targets.features.Features
+
+/// The longest instruction the processor accepts.
+pub const MAX_LEN: usize = 15
+const MAX_OPERANDS: usize = 3
+
+/// What an address starts from.
+pub const Base = enum {
+    Reg(Gpr),
+    /// The address of the end of the instruction (`rip`): no index may be added.
+    Rip,
+    /// Nothing: the address is the index and the displacement (`fs:[0]`, `[rcx*8 + table]`).
+    Absolute,
+}
+
+/// The scaled index of an address; `rsp` cannot be one.
+pub const Index = struct {
+    pub reg: Gpr,
+    pub scale: Scale,
+}
+
+/// The displacement of an address.
+pub const Disp = enum {
+    /// A constant: with a `Rip` base, the distance from the end of the instruction (`Encoded.patch`).
+    Imm(i32),
+    /// The address of the symbol plus the addend, reached from a `Rip` base.
+    Symbol(SymbolId, i32),
+    /// The symbol's slot of the global offset table, reached from a `Rip` base.
+    Got(SymbolId),
+    /// The offset of the thread-local symbol from the thread pointer, plus the addend (local exec):
+    /// with no base and `fs`, the variable itself; beside a base register holding the thread
+    /// pointer, its address by `lea`.
+    TpOff(SymbolId, i32),
+}
+
+/// A memory operand: `[base + index * scale + disp]`, in the `fs` segment when `fs` is set.
+pub const Mem = struct {
+    pub base: Base,
+    pub index: ?Index = None,
+    pub disp: Disp = .Imm(0),
+    pub fs: bool = false,
+
+    /// `[base + disp]`.
+    pub fn at(base: Gpr, disp: i32) Mem { Mem { base: .Reg(base), disp: .Imm(disp) } }
+
+    /// `[base + index * scale + disp]`.
+    pub fn indexed(base: Gpr, index: Gpr, scale: Scale, disp: i32) Mem {
+        Mem { base: .Reg(base), index: Some(Index { reg: index, scale }), disp: .Imm(disp) }
+    }
+
+    /// `[rip + distance]`: the distance from the end of the instruction to a label, which
+    /// `Encoded.patch` lets the caller write later.
+    pub fn rip(distance: i32) Mem { Mem { base: .Rip, disp: .Imm(distance) } }
+
+    /// The symbol's address plus `addend`, pc-relative.
+    pub fn symbol(sym: SymbolId, addend: i32) Mem {
+        Mem { base: .Rip, disp: .Symbol(sym, addend) }
+    }
+
+    /// The symbol's slot of the global offset table, which holds its address.
+    pub fn got(sym: SymbolId) Mem { Mem { base: .Rip, disp: .Got(sym) } }
+
+    /// The running thread's copy of a thread-local symbol, plus `addend` (local exec).
+    pub fn thread_local(sym: SymbolId, addend: i32) Mem {
+        Mem { base: .Absolute, disp: .TpOff(sym, addend), fs: true }
+    }
+
+    /// The same address in the `fs` segment (whose base is the thread pointer).
+    pub fn in_fs(self: Mem) Mem {
+        Mem { base: self.base, index: self.index, disp: self.disp, fs: true }
+    }
+}
+
+/// One operand of an instruction.
+pub const Operand = enum {
+    Gpr(Gpr),
+    Xmm(Xmm),
+    Mem(Mem),
+    /// An immediate: at the instruction's size N, between -2^(N-1) and 2^N - 1 (the low N bits
+    /// are encoded), except at 64 bits, where only `movabs` takes more than a signed 32-bit value.
+    Imm(i64),
+    /// The distance of a short branch from the end of the instruction.
+    Rel8(i8),
+    /// The distance of a near branch or call from the end of the instruction.
+    Rel32(i32),
+    /// A symbol plus an addend: the target of a call or jump, or the immediate of `movabs`.
+    Symbol(SymbolId, i64),
+}
+
+/// An instruction to encode.
+pub const Inst = struct {
+    pub op: Op,
+    /// The size of its integer operands; ignored by the forms that have none.
+    pub size: Size,
+    /// With a `lock` prefix.
+    pub lock: bool = false,
+    /// The operands in Intel order, the destination first.
+    pub operands: [MAX_OPERANDS]?Operand = [None, None, None],
+
+    /// An instruction without operands.
+    pub fn of0(op: Op, size: Size) Inst { Inst { op, size } }
+
+    /// An instruction with one operand.
+    pub fn of1(op: Op, size: Size, a: Operand) Inst {
+        Inst { op, size, operands: [Some(a), None, None] }
+    }
+
+    /// An instruction with two operands.
+    pub fn of2(op: Op, size: Size, a: Operand, b: Operand) Inst {
+        Inst { op, size, operands: [Some(a), Some(b), None] }
+    }
+
+    /// An instruction with three operands.
+    pub fn of3(op: Op, size: Size, a: Operand, b: Operand, c: Operand) Inst {
+        Inst { op, size, operands: [Some(a), Some(b), Some(c)] }
+    }
+
+    /// The same instruction with a `lock` prefix.
+    pub fn locked(self: Inst) Inst {
+        Inst { op: self.op, size: self.size, lock: true, operands: self.operands }
+    }
+
+    /// The operand at `index`.
+    pub fn operand(self: &Inst, index: usize) ?Operand {
+        *(self.operands.get(index) ?? return None)
+    }
+}
+
+/// A field of an instruction that the linker fills.
+pub const Reloc = struct {
+    /// The field's offset in the instruction.
+    pub at: u8,
+    pub kind: RelocKind,
+    pub symbol: SymbolId,
+    /// What `RelocKind` calls `A`: for the pc-relative kinds, already less the distance from
+    /// the field to the end of the instruction.
+    pub addend: i64,
+}
+
+/// A field of an instruction that holds a distance from the instruction's end to a label.
+pub const Patch = struct {
+    /// The field's offset in the instruction.
+    pub at: u8,
+    /// 1 or 4 bytes, little-endian, signed.
+    pub width: u8,
+}
+
+/// An encoded instruction.
+pub const Encoded = struct {
+    bytes: [MAX_LEN]u8,
+    len: u8,
+    /// The symbol field, when the instruction has one.
+    pub reloc: ?Reloc,
+    /// The label distance field, when the instruction has one.
+    pub patch: ?Patch,
+    /// Which of the operation's rows (`Op.rows`) encoded it.
+    pub row: u8,
+
+    /// The bytes.
+    pub fn as_slice(self: &Encoded) []u8 { self.bytes.slice(0, self.len as usize) ?? &[] }
+}
+
+/// Why an instruction cannot be encoded.  Each is a mistake of the code that built it.
+pub const EncodeError = enum {
+    /// no form of the operation takes these operands at this size
+    NoForm,
+    /// the form needs a CPU feature the target does not enable
+    NeedsFeature(Feature),
+    /// a lock prefix on a form that takes none, or without a memory destination
+    BadLock,
+    /// an address the machine cannot form: `rsp` as an index, an index beside `rip`, a symbol
+    /// displacement without `rip`, a thread-pointer offset beside `rip`
+    BadAddress,
+}
+
+/// The bytes of `inst`, for a CPU with `features`.
+pub fn encode(inst: &Inst, features: Features) EncodeError!Encoded {
+    let rows = inst.op.rows()
+    var row_index: usize = 0
+    while row_index < rows.len {
+        if matches(&rows[row_index], inst) { break }
+        row_index += 1
+    }
+    if row_index >= rows.len { return Err(.NoForm) }
+    let row = &rows[row_index]
+    if row.feature is Some(f) and not features.has(f) { return Err(.NeedsFeature(f)) }
+    if inst.lock and not (row.lock and inst.operand(0) is Some(.Mem(_))) { return Err(.BadLock) }
+    let fields = Fields.of(inst, row)?
+    var out = Writer.init()
+    out.prefixes(inst, row, &fields)
+    out.opcode(inst, row, &fields)
+    out.operands(inst, row, &fields)?
+    Ok(out.finish(row_index.truncate(u8)))
+}
+
+// True when the operands of `inst` are the kinds of `row`, at a size it takes.
+fn matches(row: &Row, inst: &Inst) bool {
+    if row.sizes & size_bit(inst.size) == 0 { return false }
+    for i in 0..MAX_OPERANDS {
+        let kind = *(row.kinds.get(i) ?? return false)
+        if not kind_takes(kind, inst.operand(i), inst.size) { return false }
+    }
+    true
+}
+
+fn size_bit(size: Size) u8 { (1u8).shl_wrapping(size as u32) }
+
+// True when an operand of `kind` may be `operand`.
+fn kind_takes(kind: Kind, operand: ?Operand, size: Size) bool {
+    let Some(op) = operand else { return kind == .None }
+    match kind {
+        .None => false,
+        .R | .O | .Rr => op is .Gpr(_),
+        .Rm | .Rm8 | .Rm16 | .Rm32 => op is .Gpr(_) or op is .Mem(_),
+        .M => op is .Mem(_),
+        .Acc => op is .Gpr(.Rax),
+        .Cl => op is .Gpr(.Rcx),
+        .One => op is .Imm(1),
+        .I => if op is .Imm(v) { normalized(v, size) is Some(_) } else { false },
+        .I8 => if op is .Imm(v) and normalized(v, size) is Some(n) {
+            n >= -128 and n < 128
+        } else {
+            false
+        },
+        .U8 => if op is .Imm(v) { v >= 0 and v < 256 } else { false },
+        .I64 => op is .Imm(_) or op is .Symbol(_, _),
+        .X | .V => op is .Xmm(_),
+        .Xm => op is .Xmm(_) or op is .Mem(_),
+        .Rel8 => op is .Rel8(_),
+        .Rel32 => op is .Rel32(_),
+        .Target => op is .Symbol(_, _),
+    }
+}
+
+// `value` as the signed number the processor sees in an immediate of the instruction's size:
+// `None` when it is outside the size's range (at 64 bits, the sign-extended 32 bits).
+fn normalized(value: i64, size: Size) ?i64 {
+    match size {
+        .B8 => if value >= -0x80 and value < 0x100 {
+            Some(value.truncate(u8).bit_cast(i8) as i64)
+        } else {
+            None
+        },
+        .B16 => if value >= -0x8000 and value < 0x1_0000 {
+            Some(value.truncate(u16).bit_cast(i16) as i64)
+        } else {
+            None
+        },
+        .B32 => if value >= -0x8000_0000 and value < 0x1_0000_0000 {
+            Some(value.truncate(u32).bit_cast(i32) as i64)
+        } else {
+            None
+        },
+        .B64 => if value >= -0x8000_0000 and value < 0x8000_0000 { Some(value) } else { None },
+    }
+}
+
+// What ModRM.rm holds.
+const Rm = enum {
+    None,
+    Reg(u8),
+    Mem(Mem),
+}
+
+// What an immediate field holds.
+const Imm = enum {
+    None,
+    /// The low `width` bytes of the value.
+    Value(i64, u8),
+    /// A symbol's absolute address, 8 bytes.
+    Absolute(SymbolId, i64),
+    /// A distance to a label, 1 or 4 bytes.
+    Distance(i64, u8),
+    /// A call or jump to a symbol, 4 bytes.
+    Call(SymbolId, i64),
+}
+
+// The register numbers and values an instruction's operands put into its fields.
+const Fields = struct {
+    // ModRM.reg, or the register of a `+r` opcode: 4 bits.
+    reg: u8 = 0,
+    rm: Rm = .None,
+    // VEX.vvvv, 4 bits, not yet inverted.
+    vvvv: u8 = 0,
+    // A REX prefix is needed to name `spl`, `bpl`, `sil` or `dil`.
+    byte_rex: bool = false,
+    imm: Imm = .None,
+
+    fn of(inst: &Inst, row: &Row) EncodeError!Fields {
+        var fields = Fields {}
+        for i in 0..MAX_OPERANDS {
+            let kind = *(row.kinds.get(i) ?? continue)
+            // An implied operand (`Acc`, `Cl`, `One`) has no field.
+            if kind == .Acc or kind == .Cl or kind == .One { continue }
+            let operand = inst.operand(i) ?? continue
+            fields.take(kind, operand, inst.size, row.width)?
+        }
+        Ok(fields)
+    }
+
+    // Puts one operand where its kind says.
+    fn take(
+        self: &mut Fields,
+        kind: Kind,
+        operand: Operand,
+        size: Size,
+        width: Width,
+    ) EncodeError!void {
+        match operand {
+            .Gpr(reg) => {
+                let byte_sized = kind == .Rm8 or (size == .B8 and width == .BySize)
+                if byte_sized and reg.byte_needs_rex() { self.byte_rex = true }
+                if kind == .R or kind == .O {
+                    self.reg = reg.num()
+                } else {
+                    self.rm = .Reg(reg.num())
+                }
+            },
+            .Xmm(reg) => {
+                if kind == .X {
+                    self.reg = reg.num()
+                } else if kind == .V {
+                    self.vvvv = reg.num()
+                } else {
+                    self.rm = .Reg(reg.num())
+                }
+            },
+            .Mem(address) => {
+                check_address(&address)?
+                self.rm = .Mem(address)
+            },
+            .Imm(value) => { self.imm = immediate(kind, value, size, width) },
+            .Rel8(distance) => { self.imm = .Distance(distance as i64, 1) },
+            .Rel32(distance) => { self.imm = .Distance(distance as i64, 4) },
+            .Symbol(sym, addend) => {
+                self.imm = if kind == .Target { .Call(sym, addend) } else { .Absolute(sym, addend) }
+            },
+        }
+        Ok()
+    }
+}
+
+// The immediate field of an operand of `kind`.
+fn immediate(kind: Kind, value: i64, size: Size, width: Width) Imm {
+    if kind == .One { return .None }
+    let bytes: u8 = if kind == .I8 or kind == .U8 {
+        1
+    } else if kind == .I64 {
+        8
+    } else if width == .Default64 {
+        4
+    } else {
+        match size {
+            .B8 => 1,
+            .B16 => 2,
+            .B32 | .B64 => 4,
+        }
+    }
+    Imm.Value(value, bytes)
+}
+
+// Refuses the addresses the encoding cannot express.
+fn check_address(mem: &Mem) EncodeError!void {
+    if mem.index is Some(index) and index.reg == .Rsp { return Err(.BadAddress) }
+    let rip = mem.base == .Rip
+    if rip and mem.index is Some(_) { return Err(.BadAddress) }
+    match mem.disp {
+        .Imm(_) => Ok(),
+        .Symbol(_, _) | .Got(_) => if rip { Ok() } else { Err(.BadAddress) },
+        .TpOff(_, _) => if rip { Err(.BadAddress) } else { Ok() },
+    }
+}
+
+// The bytes of one instruction as they are written, and its fields to fill.
+const Writer = struct {
+    bytes: [MAX_LEN]u8,
+    len: usize,
+    // The symbol field, its addend as written until `finish` makes it relative to the end.
+    reloc: ?Reloc,
+    patch: ?Patch,
+
+    fn init() Writer { Writer { bytes: [0u8] ** MAX_LEN, len: 0, reloc: None, patch: None } }
+
+    fn put(self: &mut Writer, byte: u8) {
+        if self.len < MAX_LEN {
+            self.bytes[self.len] = byte
+            self.len += 1
+        }
+    }
+
+    // The low `width` bytes of `value`, little-endian.
+    fn put_le(self: &mut Writer, value: i64, width: u8) {
+        let bits = value.bit_cast(u64)
+        for i in 0u32..(width as u32) { self.put(bits.shr_wrapping(i * 8).truncate(u8)) }
+    }
+
+    // A field the linker fills: zeros now, the relocation with the addend as written in the
+    // source (adjusted by `finish`).
+    fn put_reloc(self: &mut Writer, kind: RelocKind, symbol: SymbolId, addend: i64, width: u8) {
+        self.reloc = Some(Reloc { at: self.len.truncate(u8), kind, symbol, addend })
+        self.put_le(0, width)
+    }
+
+    // A field holding a distance to a label.
+    fn put_patch(self: &mut Writer, value: i64, width: u8) {
+        self.patch = Some(Patch { at: self.len.truncate(u8), width })
+        self.put_le(value, width)
+    }
+
+    // The legacy prefixes in LLVM's order (segment, operand size, lock, mandatory), then REX
+    // unless the row is VEX-encoded.
+    fn prefixes(self: &mut Writer, inst: &Inst, row: &Row, fields: &Fields) {
+        if fields.rm is .Mem(mem) and mem.fs { self.put(0x64) }
+        if row.width == .BySize and inst.size == .B16 { self.put(0x66) }
+        if inst.lock { self.put(0xf0) }
+        if row.vex { return self.vex(row, fields) }
+        match row.prefix {
+            .None => {},
+            .P66 => self.put(0x66),
+            .PF2 => self.put(0xf2),
+            .PF3 => self.put(0xf3),
+        }
+        let rex = 0x40 | rex_bits(inst, row, fields)
+        if rex != 0x40 or fields.byte_rex { self.put(rex) }
+    }
+
+    // The three-byte VEX prefix (128 bits, the row's map, its prefix as pp).
+    fn vex(self: &mut Writer, row: &Row, fields: &Fields) {
+        let bits = rex_bits_of_fields(fields)
+        let map: u8 = match row.map {
+            .Base => 0,
+            .M0F => 1,
+            .M0F38 => 2,
+        }
+        let pp: u8 = match row.prefix {
+            .None => 0,
+            .P66 => 1,
+            .PF3 => 2,
+            .PF2 => 3,
+        }
+        self.put(0xc4)
+        self.put(((~bits & 0b111) << 5) | map)
+        let w: u8 = if row.width == .W1 { 0x80 } else { 0 }
+        self.put(w | ((~fields.vvvv & 0xf) << 3) | pp)
+    }
+
+    // The escape bytes and the opcode, with what the operation, a `+r` register and the byte
+    // form add to it.
+    fn opcode(self: &mut Writer, inst: &Inst, row: &Row, fields: &Fields) {
+        if not row.vex {
+            match row.map {
+                .Base => {},
+                .M0F => self.put(0x0f),
+                .M0F38 => {
+                    self.put(0x0f)
+                    self.put(0x38)
+                },
+            }
+        }
+        var code = row.opcode
+        if row.add_op { code +%= inst.op.code().add }
+        if inst.size == .B8 and row.width == .BySize { code -%= row.narrow }
+        if row.modrm == .PlusReg { code +%= fields.reg & 7 }
+        self.put(code)
+    }
+
+    // ModRM, SIB and displacement, then the immediate.
+    fn operands(self: &mut Writer, inst: &Inst, row: &Row, fields: &Fields) EncodeError!void {
+        let reg = match row.modrm {
+            .None | .PlusReg => None,
+            .Reg => Some(fields.reg & 7),
+            .Digit(d) => Some(d),
+            .OpDigit => Some(inst.op.code().digit),
+            .Byte(byte) => {
+                self.put(byte)
+                None
+            },
+        }
+        if reg is Some(r) {
+            match fields.rm {
+                .None => self.put(0xc0 | (r << 3)),
+                .Reg(n) => self.put(0xc0 | (r << 3) | (n & 7)),
+                .Mem(mem) => self.address(r, &mem),
+            }
+        }
+        match fields.imm {
+            .None => {},
+            .Value(value, width) => self.put_le(value, width),
+            .Absolute(sym, addend) => self.put_reloc(.Abs64, sym, addend, 8),
+            .Distance(value, width) => self.put_patch(value, width),
+            .Call(sym, addend) => self.put_reloc(.X86Call32, sym, addend, 4),
+        }
+        Ok()
+    }
+
+    // ModRM, SIB and displacement of a memory operand, `reg` in ModRM.reg.
+    fn address(self: &mut Writer, reg: u8, mem: &Mem) {
+        let base = match mem.base {
+            .Rip => {
+                self.put((reg << 3) | 0b101)
+                return self.displacement(mem, 4)
+            },
+            .Absolute => {
+                self.put((reg << 3) | 0b100)
+                self.put(sib(mem.index, 0b101))
+                return self.displacement(mem, 4)
+            },
+            .Reg(base) => base,
+        }
+        let width: u8 = match mem.disp {
+            .Imm(0) => if base.low() == 0b101 { 1 } else { 0 },
+            .Imm(d) => if d >= -128 and d < 128 { 1 } else { 4 },
+            .Symbol(_, _) | .Got(_) | .TpOff(_, _) => 4,
+        }
+        let mode: u8 = match width {
+            0 => 0b00,
+            1 => 0b01,
+            _ => 0b10,
+        }
+        if mem.index is Some(_) or base.low() == 0b100 {
+            self.put((mode << 6) | (reg << 3) | 0b100)
+            self.put(sib(mem.index, base.low()))
+        } else {
+            self.put((mode << 6) | (reg << 3) | base.low())
+        }
+        self.displacement(mem, width)
+    }
+
+    // The displacement field of `width` bytes (0, 1 or 4).
+    fn displacement(self: &mut Writer, mem: &Mem, width: u8) {
+        if width == 0 { return }
+        match mem.disp {
+            .Imm(d) => if mem.base == .Rip {
+                self.put_patch(d as i64, 4)
+            } else {
+                self.put_le(d as i64, width)
+            },
+            .Symbol(sym, addend) => self.put_reloc(.Pc32, sym, addend as i64, 4),
+            .Got(sym) => self.put_reloc(.X86GotLoad32, sym, 0, 4),
+            .TpOff(sym, addend) => self.put_reloc(.X86TpOff32, sym, addend as i64, 4),
+        }
+    }
+
+    // The finished instruction: a pc-relative relocation's addend is made relative to the end.
+    fn finish(self: Writer, row: u8) Encoded {
+        let len = self.len.truncate(u8)
+        let reloc = if self.reloc is Some(r) {
+            let to_end = (len - r.at) as i64
+            Some(
+                if r.kind.is_pc_relative() {
+                    Reloc { at: r.at, kind: r.kind, symbol: r.symbol, addend: r.addend - to_end }
+                } else {
+                    r
+                },
+            )
+        } else {
+            None
+        }
+        Encoded { bytes: self.bytes, len, reloc, patch: self.patch, row }
+    }
+}
+
+// The SIB byte of `index` (none: `rsp`'s number, 0b100) over `base_low`.
+fn sib(index: ?Index, base_low: u8) u8 {
+    let Some(i) = index else { return 0b100_000 | base_low }
+    ((i.scale as u8) << 6) | (i.reg.low() << 3) | base_low
+}
+
+// REX.W, R, X and B (bits 3 to 0).
+fn rex_bits(inst: &Inst, row: &Row, fields: &Fields) u8 {
+    let w = (row.width == .BySize and inst.size == .B64) or row.width == .W1
+    (if w { 0b1000u8 } else { 0 }) | rex_bits_of_fields(fields)
+}
+
+// REX.R, X and B (bits 2 to 0) of the registers in the fields.
+fn rex_bits_of_fields(fields: &Fields) u8 {
+    let r = (fields.reg >> 3) & 1
+    match fields.rm {
+        // Without ModRM.rm the register of a `+r` opcode is the one REX.B extends.
+        .None => r,
+        .Reg(n) => (r << 2) | ((n >> 3) & 1),
+        .Mem(address) => {
+            let x: u8 = if address.index is Some(index) and index.reg.is_high() { 1 } else { 0 }
+            let b: u8 = if address.base is .Reg(base) and base.is_high() { 1 } else { 0 }
+            (r << 2) | (x << 1) | b
+        },
+    }
+}
+
+test "the shortest form wins, and a byte register beside REX" {
+    let all = Features.empty()
+    let add = encode(&Inst.of2(.Add, .B32, .Gpr(.Rax), .Imm(5)), all)?
+    expect add.as_slice() == x"83 c0 05"
+    let wide = encode(&Inst.of2(.Add, .B32, .Gpr(.Rax), .Imm(0x1000)), all)?
+    expect wide.as_slice() == x"05 00 10 00 00"
+    let sil = encode(&Inst.of1(.Setcc(.E), .B8, .Gpr(.Rsi)), all)?
+    expect sil.as_slice() == x"40 0f 94 c6"
+}
+
+test "what cannot be encoded says why" {
+    let all = Features.empty()
+    expect encode(&Inst.of2(.Lea, .B64, .Gpr(.Rax), .Gpr(.Rcx)), all) is Err(.NoForm)
+    expect encode(&Inst.of2(.Popcnt, .B64, .Gpr(.Rax), .Gpr(.Rcx)), all) is Err(
+        .NeedsFeature(.Popcnt)
+    )
+    expect encode(&Inst.of2(.Add, .B64, .Gpr(.Rax), .Gpr(.Rcx)).locked(), all) is Err(.BadLock)
+    let rsp_index = Mem.indexed(.Rax, .Rsp, .X1, 0)
+    expect encode(&Inst.of2(.Mov, .B64, .Gpr(.Rax), .Mem(rsp_index)), all) is Err(.BadAddress)
+    expect encode(&Inst.of2(.Mov, .B64, .Gpr(.Rax), .Imm(0x1_0000_0000)), all) is Err(.NoForm)
+}

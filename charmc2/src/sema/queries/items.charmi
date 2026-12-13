@@ -11,26 +11,33 @@
 // (`provide`) and keeps them across generations, since a body in an unchanged file may need a new
 // check when a signature it uses changed.  The driver bounds what it holds by evicting files
 // between generations (`evict`).  The declarations of a file then cost no parse, whichever
-// workers ask, in any order.  A tree is published once (`base.once.Once`), in a slot of the
-// file's number (a file's revision is a new number) that never moves, so a reader takes no lock
-// and keeps the tree as long as it borrows the source.
+// workers ask, in any order.  A tree sits in a slot (`base.once.Once`) that never moves, named by
+// the place of its file (a file's revision is a new number), so a reader takes no lock and keeps
+// the tree as long as it borrows the source.
 //
-// A file without a tree (evicted, or never provided) is parsed on demand on a job stack large
-// enough for the parser; until the job pool offers such a stack it is `Stop.Unimplemented`.
+// A file without a tree (evicted, or never provided) is parsed on demand, on a job stack sized for
+// the parser (`Job.grow_stack_sized(PARSE_STACK, ..)`), in the allocator the source was made with.
+// Two jobs may miss the same file at once and both parse it.  A tree is built whole in a slot of its
+// own, and one compare-and-swap of the file's place then names it, so whoever reads the place sees a
+// finished tree and nobody waits: the first to swap wins, the other's tree stays unnamed (freed at
+// the next eviction) and both read the winner's.
 //
 // It is a concrete type, not an interface: the host is shared by the workers, and a `dyn` view
 // is neither `Send` nor `Sync` (7.4).
 
-import base.ctx.Ctx
 import base.decl.DeclId
 import base.once.Once
 import base.slots.Slots
 import base.stop.Stop
+import diag.buf.Buf
 import index.decls.DeclMap
+import jobs.job.Job
 import source.files.FileId
 import source.files.Files
 import std.mem
 import std.sync.Atomic
+import syntax.parser.PARSE_STACK
+import syntax.parser.parse
 import syntax.tree.ItemId
 import syntax.tree.Node
 import syntax.tree.Syntax
@@ -57,60 +64,56 @@ const Held = linear struct {
 
 /// The syntax of the session's declarations, by `DeclId`.
 pub const ItemSource = linear struct {
+    alloc: Allocator,
     files: &Files,
     decl_map: &DeclMap,
+    /// Every tree made, by the order it was made in.
     trees: Slots(Once(Held)),
-    /// One more than the highest file number a tree was provided for.
-    used: Atomic(u32),
+    /// The place of each file: one more than the number of its tree in `trees`, 0 for none.
+    places: Slots(Atomic(u32)),
+    /// How many slots of `trees` are filled.
+    made: Atomic(u32),
     held: Atomic(u32),
+    parses: Atomic(u32),
 
-    /// A source over `files` with no tree yet.
-    pub fn init(files: &Files, decl_map: &DeclMap) ItemSource {
+    /// A source over `files` with no tree yet; trees parsed on demand are made in `alloc`.
+    pub fn init(alloc: Allocator, files: &Files, decl_map: &DeclMap) ItemSource {
         ItemSource {
+            alloc,
             files,
             decl_map,
             trees: Slots(Once(Held)).init(),
-            used: Atomic(u32).init(0),
+            places: Slots(Atomic(u32)).init(),
+            made: Atomic(u32).init(0),
             held: Atomic(u32).init(0),
+            parses: Atomic(u32).init(0),
         }
     }
 
     /// Frees every tree.
     pub fn deinit(self: ItemSource) void {
-        let ItemSource { files: _, decl_map: _, trees, used, held } = self
-        free_trees(trees, used.load(.Acquire))
-        used.deinit()
+        let ItemSource { alloc: _, files: _, decl_map: _, trees, places, made, held, parses } = self
+        free_trees(trees, made.load(.Acquire))
+        places.deinit()
+        made.deinit()
         held.deinit()
+        parses.deinit()
     }
 
     /// Keeps `tree`, the parse of `file`, for this generation; a second tree of the same file is
     /// freed.
     pub fn provide(self: &ItemSource, file: FileId, tree: Tree) Stop!void {
-        let slot = match self.trees.at(file.raw()) {
-            Ok(slot) => slot,
-            Err(stop) => {
-                tree.deinit()
-                return Err(stop)
-            },
-        }
-        _ = self.used.fetch_max(file.raw() + 1, .AcqRel)
-        match slot.set(Held { file, tree }) {
-            Some(again) => again.deinit(),
-            None => {
-                _ = self.held.fetch_add(1, .Relaxed)
-            },
-        }
-        Ok()
+        self.publish(file, tree)
     }
 
     /// The syntax of `decl`; `None` for a declaration that no file writes (a package, a module, an
     /// item a macro made).  Problems of syntax are not reported again: the file's parse reported
     /// them.
-    pub fn item(self: &ItemSource, ctx: &Ctx, decl: DeclId) Stop!?ItemSyntax {
+    pub fn item(self: &ItemSource, job: &Job, decl: DeclId) Stop!?ItemSyntax {
         let Some(found) = self.decl_map.find(decl) else { return Ok(None) }
-        let syntax = Syntax.from(self.tree_of(ctx, found.file)?, self.files)
+        let syntax = Syntax.from(self.tree_of(job, found.file)?, self.files)
         let Some(node) = syntax.node_in_item(found.item, found.node) else {
-            return Err(ctx.bug("sema.queries.items: a declaration's node is not in its item"))
+            return Err(job.ctx.bug("sema.queries.items: a declaration's node is not in its item"))
         }
         Ok(Some(ItemSyntax { syntax, item: found.item, node }))
     }
@@ -118,48 +121,98 @@ pub const ItemSource = linear struct {
     /// How many trees are held.
     pub fn len(self: &ItemSource) u32 { self.held.load(.Relaxed) }
 
+    /// How many files were parsed on demand, counting a parse that lost a race.
+    pub fn parses(self: &ItemSource) u32 { self.parses.load(.Relaxed) }
+
     /// Frees the trees of `files`, between generations: nobody reads a tree meanwhile.
     pub fn evict(self: &mut ItemSource, files: []FileId) Stop!void {
         let trees = mem.replace(Slots(Once(Held)), &mut self.trees, Slots(Once(Held)).init())
-        let count = self.used.load(.Acquire)
-        var kept: u32 = 0
+        let places = mem.replace(Slots(Atomic(u32)), &mut self.places, Slots(Atomic(u32)).init())
+        let count = self.made.load(.Acquire)
         var failed: ?Stop = None
-        let fresh = &self.trees
-        trees.deinit_each(count, fn |files, fresh, &mut kept, &mut failed| (place) {
+        var kept: u32 = 0
+        let fresh = (&self.trees, &self.places)
+        var seq: u32 = 0
+        trees.deinit_each(count, fn |files, fresh, &places, &mut kept, &mut failed, &mut seq| (
+            place,
+        ) {
+            let at = seq
+            seq += 1
             let Some(held) = place.into_inner() else { return }
-            if failed is Some(_) or contains(files, held.file) {
+            // A tree that lost its race has no place: it is freed too.
+            let named = is_named(&places, held.file, at)
+            if failed is Some(_) or not named or contains(files, held.file) {
                 held.deinit()
                 return
             }
-            match fresh.at(held.file.raw()) {
-                Ok(slot) => {
-                    if slot.set(held) is Some(again) { again.deinit() } else { kept += 1 }
+            match keep(fresh, held, kept) {
+                Ok(_) => {
+                    kept += 1
                 },
                 Err(stop) => {
-                    held.deinit()
                     failed = Some(stop)
                 },
             }
         })
+        places.deinit()
+        self.made.store(kept, .Release)
         self.held.store(kept, .Relaxed)
         if failed is Some(stop) { return Err(stop) }
         Ok()
     }
 
-    // The tree of `file`.
-    fn tree_of(self: &ItemSource, ctx: &Ctx, file: FileId) Stop!&Tree {
-        let found = match self.trees.peek(file.raw()) {
-            Some(slot) => slot.get(),
-            None => None,
+    // The tree of `file`, parsed on demand when none is held.  The tree is published inside the
+    // fiber that made it: a `Tree` is not a value a fiber may return.
+    fn tree_of(self: &ItemSource, job: &Job, file: FileId) Stop!&Tree {
+        if self.held_tree(file) is Some(tree) { return Ok(tree) }
+        job.grow_stack_sized(PARSE_STACK, void, fn |self, file| (job) Stop!void {
+            let tree = self.parse_file(job, file)?
+            self.publish(file, tree)
+        })?
+        let Some(tree) = self.held_tree(file) else {
+            return Err(job.ctx.bug("sema.queries.items: a published tree is gone"))
         }
-        let Some(found) = found else {
-            return Err(
-                ctx.unimplemented(
-                    "parsing a file on demand: it needs a job stack sized for the parser",
-                ),
-            )
+        Ok(tree)
+    }
+
+    // The tree named by the place of `file`, if there is one.
+    fn held_tree(self: &ItemSource, file: FileId) ?&Tree {
+        let place = self.places.peek(file.raw()) ?? return None
+        let named = place.load(.Acquire)
+        if named == 0 { return None }
+        let slot = self.trees.peek(named - 1) ?? return None
+        let held = slot.get() ?? return None
+        Some(&held.tree)
+    }
+
+    // The parse of `file`; its problems were reported by the parse that indexed the file.
+    fn parse_file(self: &ItemSource, job: &Job, file: FileId) Stop!Tree {
+        _ = self.parses.fetch_add(1, .Relaxed)
+        var problems = Buf.for_file(job.ctx.alloc())
+        defer problems.deinit()
+        parse(&job.ctx, self.alloc, self.files, file, &mut problems)
+    }
+
+    // Stores `tree`, the parse of `file`, and names it from the file's place unless a tree is named
+    // already: then `tree` stays in its slot, unnamed, until the next eviction.
+    fn publish(self: &ItemSource, file: FileId, tree: Tree) Stop!void {
+        let Ok(place) = self.places.at(file.raw()) else {
+            tree.deinit()
+            return Err(.OutOfMemory)
         }
-        Ok(&found.tree)
+        let at = self.made.fetch_add(1, .AcqRel)
+        let Ok(slot) = self.trees.at(at) else {
+            tree.deinit()
+            return Err(.OutOfMemory)
+        }
+        if slot.set(Held { file, tree }) is Some(lost) {
+            lost.deinit()
+            return Err(.Bug)
+        }
+        if place.compare_exchange(0, at + 1, .AcqRel) is Ok(_) {
+            _ = self.held.fetch_add(1, .Relaxed)
+        }
+        Ok()
     }
 }
 
@@ -170,9 +223,35 @@ fn free_trees(trees: Slots(Once(Held)), count: u32) void {
     })
 }
 
+// Whether the place of `file` names slot `at`.
+fn is_named(places: &Slots(Atomic(u32)), file: FileId, at: u32) bool {
+    let Some(place) = places.peek(file.raw()) else { return false }
+    place.load(.Acquire) == at + 1
+}
+
 fn contains(files: []FileId, file: FileId) bool {
     for each in files {
         if each == file { return true }
     }
     false
+}
+
+// Puts `held` in slot `at` of the fresh `trees` and names it from its file's place in `places`.
+fn keep(fresh: (&Slots(Once(Held)), &Slots(Atomic(u32))), held: Held, at: u32) Stop!void {
+    let (trees, places) = fresh
+    let file = held.file
+    let Ok(slot) = trees.at(at) else {
+        held.deinit()
+        return Err(.OutOfMemory)
+    }
+    let Ok(place) = places.at(file.raw()) else {
+        held.deinit()
+        return Err(.OutOfMemory)
+    }
+    if slot.set(held) is Some(lost) {
+        lost.deinit()
+        return Err(.Bug)
+    }
+    place.store(at + 1, .Release)
+    Ok()
 }

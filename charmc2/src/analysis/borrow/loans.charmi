@@ -199,6 +199,12 @@ pub const Loans = linear struct {
     // Per parameter: its `Own` loan (its `Deep` loan is the next one), or none.
     params: List(?LoanId),
     made_up: LoanId,
+    // The borrows of each local's places, in increasing order: those of local `l` are
+    // `of_locals[local_first[l]..local_first[l + 1]]`.
+    local_first: List(u32),
+    of_locals: List(LoanId),
+    // Per loan: the local its place is of, or `NO_LOCAL`.
+    local_of: List(u32),
 
     /// Numbers the loans of `function`.
     pub fn build(ctx: &Ctx, function: &Function, types: &Types, shapes: &mut Shapes) Stop!Loans {
@@ -207,6 +213,9 @@ pub const Loans = linear struct {
             by_inst: Map(InstId, LoanId).init(ctx.alloc()),
             params: List(?LoanId).init(ctx.alloc()),
             made_up: LoanId.MIN,
+            local_first: List(u32).init(ctx.alloc()),
+            of_locals: List(LoanId).init(ctx.alloc()),
+            local_of: List(u32).init(ctx.alloc()),
         }
         errdefer loans.deinit()
         for id in function.insts().iter() { loans.add_borrow(ctx, function, types, id)? }
@@ -236,15 +245,34 @@ pub const Loans = linear struct {
             kind: .Shared,
             through: false
         })?
+        loans.index_locals(function)?
         Ok(loans)
     }
 
     /// Frees the tables.
     pub fn deinit(self: Loans) void {
-        let Loans { list, by_inst, params, made_up: _ } = self
+        let Loans { list, by_inst, params, made_up: _, local_first, of_locals, local_of } = self
         list.deinit()
         by_inst.deinit()
         params.deinit()
+        local_first.deinit()
+        of_locals.deinit()
+        local_of.deinit()
+    }
+
+    /// The borrows of places of `local`, in increasing order: the only loans an access of one of
+    /// its places can overlap.
+    pub fn of_local(self: &Loans, local: LocalId) []LoanId {
+        let at = local.raw() as usize
+        let first = *(self.local_first.get(at) ?? return &[]) as usize
+        let end = *(self.local_first.get(at + 1) ?? return &[]) as usize
+        self.of_locals.as_slice().slice(first, end) ?? &[]
+    }
+
+    /// The local whose place `id` borrows, when it borrows one.
+    pub fn local_of(self: &Loans, id: LoanId) ?LocalId {
+        let raw = *(self.local_of.get(id.raw() as usize) ?? return None)
+        if raw == NO_LOCAL { None } else { LocalId.try_from(raw) }
     }
 
     /// The number of loans.
@@ -317,12 +345,45 @@ pub const Loans = linear struct {
         Ok()
     }
 
+    // Groups the borrows by the local of their place (a counting sort, so each group stays in
+    // increasing order).
+    fn index_locals(self: &mut Loans, function: &Function) Stop!void {
+        let locals = function.locals().len as usize
+        self.local_first.push_n(locals + 1, 0)?
+        for loan in self.list.as_slice() {
+            let local = loan_local(function, &loan)
+            self.local_of.push(if local is Some(found) { found.raw() } else { NO_LOCAL })?
+            if local is Some(found) {
+                if self.local_first.get_mut(found.raw() as usize + 1) is Some(n) { *n += 1 }
+            }
+        }
+        for at in 0..locals {
+            let before = *(self.local_first.get(at) ?? break)
+            if self.local_first.get_mut(at + 1) is Some(n) { *n += before }
+        }
+        self.of_locals.push_n(self.list.len(), LoanId.MIN)?
+        defer var next = self.local_first.init_like()
+        next.extend_from_slice(self.local_first.as_slice())?
+        for (index, raw) in self.local_of.as_slice().enumerate() {
+            if raw == NO_LOCAL { continue }
+            let slot = next.get_mut(raw as usize) ?? continue
+            if self.of_locals.get_mut(*slot as usize) is Some(entry) {
+                *entry = LoanId.try_from(index.truncate(u32)) ?? LoanId.MIN
+            }
+            *slot += 1
+        }
+        Ok()
+    }
+
     fn add(self: &mut Loans, loan: Loan) Stop!LoanId {
         let id = LoanId.try_from(self.list.len().truncate(u32)) ?? return Err(.Exhausted)
         self.list.push(loan)?
         Ok(id)
     }
 }
+
+// `local_of` of a loan without a place.
+const NO_LOCAL: u32 = 0xFFFF_FFFF
 
 const MADE_UP: Loan = Loan { source: .MadeUp, place: None, kind: .Shared, through: false }
 

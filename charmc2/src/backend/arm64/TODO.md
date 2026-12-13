@@ -1,6 +1,7 @@
 # backend/arm64/: the arm64 machine
 
-Layer 7.  Depends on: `base`, `targets`, `backend/abi`, `backend/lir`, `backend/native`.  Milestone 5.
+Layer 7.  Depends on: `base`, `targets`, `backend/abi`, `backend/lir`, `backend/native`, `backend/obj` (its relocation
+kinds, `obj.kinds.RelocKind`).  Milestone 5.
 
 Implements `native.Machine` for AArch64 (ARMv8.0-A baseline; later features only where `targets.Features` enables
 them), for Linux and macOS.  It is written after `x86_64/` and must not need a change to `lir/` or `native/`: if

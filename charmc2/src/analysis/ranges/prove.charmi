@@ -1,0 +1,492 @@
+// analysis.ranges.prove: the answer to every obligation of a function, from the facts before it.
+//
+// Exports (`import analysis.ranges.prove.Prover`): `Prover`.
+//
+// One walk of each reached block, in block order, instructions in order, replaying the facts
+// with a `Cursor`; each obligation is answered from the fact just before its instruction (or its
+// terminator).  A point the analysis finds unreached answers every obligation `Proven`.
+//
+//   Overflow          the exact result fits the operands' integer type    Traps; P0101 in a
+//                                                                         `@no_trap` function
+//   DivisorNonZero    0 is outside the divisor's interval                 P0102
+//   DivisionOverflow  the dividend excludes MIN or the divisor -1         P0103
+//   ShiftAmount       the amount lies in `[0, bits)`                      P0104
+//   Index             `i - len <= -1` (a difference or the intervals);   P0001
+//                     for an array, `i` in `[0, N)`
+//   SliceBounds       `lo - hi <= 0` and `hi - len <= 0`                  P0001
+//   LenEq             `len(a) - len(b) = 0`                               P0001
+//   RangeFit          the value inside the `Range`'s interval; for a     P0002
+//                     signed value widened to unsigned, `>= 0`
+
+import analysis.ranges.eval
+import analysis.ranges.fact.Fact
+import analysis.ranges.num.Interval
+import analysis.ranges.num.Num
+import analysis.ranges.report.Bounds
+import analysis.ranges.report.Reporter
+import analysis.ranges.summary.Step
+import analysis.ranges.terms.TermId
+import analysis.ranges.terms.Terms
+import analysis.ranges.terms.type_interval
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.func.LocalKind
+import cir.func.Obligation
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Binary
+import cir.inst.Cast
+import cir.inst.Inst
+import cir.inst.Intrinsic
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.inst.Slice
+import cir.inst.Unary
+import cir.side.Proof
+import cir.types.Types
+import cir.typing.operand_type
+import cir.typing.place_type
+import cir.typing.step_type
+import diag.diagnostic.Pos
+import types.key.IntKind
+import types.key.TypeId
+
+// A value as the prover sees it: its term, when it has one, and its interval.
+const Value = struct {
+    term: ?TermId,
+    ival: Interval,
+}
+
+/// Answers the obligations of one function and reports the ones that must be proven and are not.
+pub const Prover = struct {
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    terms: &Terms,
+    reporter: Reporter,
+
+    /// A prover reporting through `reporter`.
+    pub fn init(
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        terms: &Terms,
+        reporter: Reporter,
+    ) Prover {
+        Prover { ctx, function, types, terms, reporter }
+    }
+
+    /// The answer to obligation `ob`, given the fact before its instruction.
+    pub fn answer(self: &mut Prover, fact: &Fact, ob: &Obligation) Stop!Proof {
+        if not fact.reached { return Ok(.Proven) }
+        let at = match ob.at {
+            .Inst(id) => id,
+            // A terminator's obligations are those of the places it reads: an index.
+            .Term(_) => return self.index(fact, ob, None),
+        }
+        let inst = self.function.inst(at)
+        match ob.kind {
+            .Overflow => self.overflow(fact, at, &inst),
+            .DivisorNonZero => self.divisor(fact, at, &inst),
+            .DivisionOverflow => self.division(fact, at, &inst),
+            .ShiftAmount => self.shift(fact, at, &inst),
+            .Index => if inst is .Intrinsic(v) {
+                self.lane(fact, at, &v)
+            } else {
+                self.index(fact, ob, Some(at))
+            },
+            .SliceBounds => if inst is .Slice(v) { self.slice(fact, at, &v) } else { Ok(.Proven) },
+            .LenEq => if inst is .Intrinsic(v) { self.len_eq(fact, at, &v) } else { Ok(.Proven) },
+            .RangeFit => if inst is .Cast(v) { self.range_fit(fact, at, &v) } else { Ok(.Proven) },
+        }
+    }
+
+    // ---- arithmetic
+
+    fn overflow(self: &mut Prover, fact: &Fact, at: InstId, inst: &Inst) Stop!Proof {
+        match *inst {
+            .Binary(v) => {
+                let kind = self.kind_of(&v.lhs)? ?? return Ok(.Proven)
+                let lhs = self.value(fact, &v.lhs)?
+                let rhs = self.value(fact, &v.rhs)?
+                let a = lhs.ival
+                let b = rhs.ival
+                var result = eval.exact(v.op, a, b, kind)
+                if v.op == .Sub {
+                    // `if a < b { b - a }`: the difference kept bounds the result (5.2).
+                    let up = self.diff(fact, &lhs, &rhs)
+                    let down = self.diff(fact, &rhs, &lhs).negated()
+                    result = result.meet(&Interval.init(down, up))
+                }
+                if result.within(&Interval.of_int(kind)) {
+                    return Ok(.Proven)
+                }
+                if not self.function.attrs.no_trap { return Ok(.Traps) }
+                let op = match v.op {
+                    .Add => "+",
+                    .Sub => "-",
+                    // Only `+ - *` overflow.
+                    _ => "*",
+                }
+                let compound = if v.lhs.place() == Some(v.dst) {
+                    Some((self.place_name(v.dst)?, self.operand_text(&v.rhs)?))
+                } else {
+                    None
+                }
+                self.reporter.overflow(self.reporter.at(at, None), op, compound, a, b, kind)
+                Ok(.Reported)
+            },
+            .Unary(v) => {
+                let kind = self.kind_of(&v.arg)? ?? return Ok(.Proven)
+                let a = self.value(fact, &v.arg)?.ival
+                if eval.negate(a).within(&Interval.of_int(kind)) { return Ok(.Proven) }
+                if not self.function.attrs.no_trap { return Ok(.Traps) }
+                let name = self.operand_text(&v.arg)?
+                self.reporter.negation(self.reporter.at(at, None), name, a, kind)
+                Ok(.Reported)
+            },
+            // Only arithmetic overflows.
+            _ => Ok(.Proven),
+        }
+    }
+
+    fn divisor(self: &mut Prover, fact: &Fact, at: InstId, inst: &Inst) Stop!Proof {
+        let .Binary(v) = *inst else { return Ok(.Proven) }
+        let b = self.value(fact, &v.rhs)?.ival
+        if b.is_empty() or not b.contains(Num.ZERO) { return Ok(.Proven) }
+        self.reporter.divisor(self.reporter.at(at, None), div_text(&v), b)
+        Ok(.Reported)
+    }
+
+    fn division(self: &mut Prover, fact: &Fact, at: InstId, inst: &Inst) Stop!Proof {
+        let .Binary(v) = *inst else { return Ok(.Proven) }
+        let kind = self.kind_of(&v.lhs)? ?? return Ok(.Proven)
+        let a = self.value(fact, &v.lhs)?.ival
+        let b = self.value(fact, &v.rhs)?.ival
+        if a.is_empty() or b.is_empty() { return Ok(.Proven) }
+        if Interval.of_int(kind).lo.lt(a.lo) or not b.contains(Num.MINUS_ONE) { return Ok(.Proven) }
+        // A divisor that may be 0 is reported once, as P0102.
+        if b.contains(Num.ZERO) { return Ok(.Reported) }
+        self.reporter.division_overflow(self.reporter.at(at, None), div_text(&v), a, b, kind)
+        Ok(.Reported)
+    }
+
+    fn shift(self: &mut Prover, fact: &Fact, at: InstId, inst: &Inst) Stop!Proof {
+        let .Binary(v) = *inst else { return Ok(.Proven) }
+        let kind = self.kind_of(&v.lhs)? ?? return Ok(.Proven)
+        let b = self.value(fact, &v.rhs)?.ival
+        let amounts = Interval.init(Num.ZERO, Num.from((kind.bits() - 1) as u128))
+        if b.within(&amounts) { return Ok(.Proven) }
+        self.reporter.shift(self.reporter.at(at, None), v.op == .Shl, b, kind)
+        Ok(.Reported)
+    }
+
+    // ---- lengths
+
+    // An index into an array or a slice: `ob.place` with an index at `ob.step`.
+    fn index(self: &mut Prover, fact: &Fact, ob: &Obligation, at: ?InstId) Stop!Proof {
+        let place = ob.place ?? return Ok(.Proven)
+        let view = self.function.place(place)
+        let prefix = view.path.slice(0, ob.step as usize) ?? return Ok(.Proven)
+        let step = *(view.path.get(ob.step as usize) ?? return Ok(.Proven))
+        let i = match step {
+            .Index(local) => self.local_value(fact, local)?,
+            .ConstIndex(n) => Value { term: None, ival: Interval.single(Num.from(n as u128)) },
+            // Only indexes have this obligation.
+            _ => return Ok(.Proven),
+        }
+        if i.ival.is_empty() { return Ok(.Proven) }
+        let base = self.path_type(view.local, prefix)? ?? return Ok(.Proven)
+        let pos = self.place_pos(at, place)
+        if self.types.key(base) is .Array(array) {
+            let valid = Interval.init(Num.ZERO, Num.from(array.len as u128).sub(Num.ONE))
+            if i.ival.within(&valid) { return Ok(.Proven) }
+            if i.ival.value() is Some(n) {
+                let text = self.reporter.type_text(base)?
+                self.reporter.array_index(pos, n, text, array.len)
+                return Ok(.Reported)
+            }
+            let name = self.path_name(view.local, prefix)?
+            self.reporter.index(pos, name, false, i.ival)
+            return Ok(.Reported)
+        }
+        let len = self.len_value(fact, view.local, prefix)?
+        if self.diff(fact, &i, &len).le(Num.MINUS_ONE) { return Ok(.Proven) }
+        let name = self.path_name(view.local, prefix)?
+        self.reporter.index(pos, name, self.is_accessed(view.local, prefix), i.ival)
+        Ok(.Reported)
+    }
+
+    // `vec.lane` and `vec.with_lane`: the lane below the vector's lane count.
+    fn lane(self: &mut Prover, fact: &Fact, at: InstId, v: &Intrinsic) Stop!Proof {
+        let vector = v.args.get(0) ?? return Ok(.Proven)
+        let index = v.args.get(1) ?? return Ok(.Proven)
+        let ty = operand_type(self.ctx, self.function, self.types, vector)? ?? return Ok(.Proven)
+        let .Vector(key) = self.types.key(ty) else { return Ok(.Proven) }
+        let i = self.value(fact, index)?.ival
+        if i.within(&Interval.init(Num.ZERO, Num.from((key.lanes - 1) as u128))) {
+            return Ok(.Proven)
+        }
+        self.reporter.index(self.reporter.at(at, Some(1)), "the vector", false, i)
+        Ok(.Reported)
+    }
+
+    fn slice(self: &mut Prover, fact: &Fact, at: InstId, v: &Slice) Stop!Proof {
+        let view = self.function.place(v.of)
+        let base = place_type(self.ctx, self.function, self.types, v.of)? ?? return Ok(.Proven)
+        let len = self.len_value(fact, view.local, view.path)?
+        let lo = if v.lo is Some(op) {
+            self.value(fact, &op)?
+        } else {
+            Value { term: None, ival: Interval.single(Num.ZERO) }
+        }
+        let hi = if v.hi is Some(op) { self.value(fact, &op)? } else { len }
+        let start_ok = lo.ival.is_empty() or self.diff(fact, &lo, &hi).le(Num.ZERO)
+        let end_ok = hi.ival.is_empty() or self.diff(fact, &hi, &len).le(Num.ZERO)
+        if start_ok and end_ok { return Ok(.Proven) }
+        let pos = self.reporter.at(at, None)
+        if self.types.key(base) is .Array(array) {
+            if lo.ival.value() is Some(a) and hi.ival.value() is Some(b) {
+                let text = self.reporter.type_text(base)?
+                self.reporter.array_slice(pos, a, b, text, array.len)
+                return Ok(.Reported)
+            }
+        }
+        let name = self.path_name(view.local, view.path)?
+        let bounds = Bounds { name, lo: lo.ival, hi: hi.ival, len: len.ival, start_ok, end_ok }
+        self.reporter.slice_bounds(pos, &bounds)
+        Ok(.Reported)
+    }
+
+    // `dst.copy_from(src)`: the two lengths are equal (5.3).
+    fn len_eq(self: &mut Prover, fact: &Fact, at: InstId, v: &Intrinsic) Stop!Proof {
+        let dst = self.operand_len(fact, v.args.get(0) ?? return Ok(.Proven))?
+        let src = self.operand_len(fact, v.args.get(1) ?? return Ok(.Proven))?
+        if self.diff(fact, &dst, &src).le(Num.ZERO) and self.diff(fact, &src, &dst).le(Num.ZERO) {
+            return Ok(.Proven)
+        }
+        let name = self.operand_text(v.args.get(1) ?? return Ok(.Proven))?
+        let zero = Interval.single(Num.ZERO)
+        let bounds = Bounds {
+            name,
+            lo: zero,
+            hi: dst.ival,
+            len: src.ival,
+            start_ok: true,
+            end_ok: false
+        }
+        self.reporter.slice_bounds(self.reporter.at(at, Some(1)), &bounds)
+        Ok(.Reported)
+    }
+
+    // ---- conversions
+
+    fn range_fit(self: &mut Prover, fact: &Fact, at: InstId, v: &Cast) Stop!Proof {
+        let a = self.value(fact, &v.arg)?.ival
+        if a.is_empty() { return Ok(.Proven) }
+        let target = place_type(self.ctx, self.function, self.types, v.dst)? ?? return Ok(.Proven)
+        let name = self.operand_text(&v.arg)?
+        let pos = self.reporter.at(at, Some(0))
+        if v.kind == .IntWiden {
+            if not a.lo.is_neg() { return Ok(.Proven) }
+            let text = self.reporter.type_text(target)?
+            self.reporter.negative_cast(pos, name, a, text)
+            return Ok(.Reported)
+        }
+        let (_, holds) = type_interval(self.ctx, self.types, target)? ?? return Ok(.Proven)
+        if a.within(&holds) { return Ok(.Proven) }
+        let text = self.reporter.type_text(target)?
+        self.reporter.range_fit(pos, name, a, text, holds)
+        Ok(.Reported)
+    }
+
+    // ---- values
+
+    // The term and interval of an operand: a constant, a tracked place, or its type's interval.
+    fn value(self: &Prover, fact: &Fact, operand: &Operand) Stop!Value {
+        match *operand {
+            .Const(c) => Ok(
+                match self.terms.constant(c) {
+                    .Int(n) => Value { term: None, ival: Interval.single(n) },
+                    .Bool(b) => Value {
+                        term: None,
+                        ival: Interval.single(if b { Num.ONE } else { Num.ZERO })
+                    },
+                    .Other => Value { term: None, ival: Interval.init(Num.NEG_INF, Num.POS_INF) },
+                },
+            ),
+            .Copy(place) | .Move(place) => {
+                if self.terms.exact(place) is Some(t) {
+                    let kind = self.terms.kind(t)
+                    if kind == .Int or kind == .Len {
+                        return Ok(Value { term: Some(t), ival: fact.interval(self.terms, t) })
+                    }
+                }
+                let ty = place_type(self.ctx, self.function, self.types, place)?
+                Ok(Value { term: None, ival: self.type_range(ty)? })
+            },
+        }
+    }
+
+    fn local_value(self: &Prover, fact: &Fact, local: LocalId) Stop!Value {
+        if self.terms.root(local) is Some(t) {
+            if self.terms.kind(t) == .Int {
+                return Ok(Value { term: Some(t), ival: fact.interval(self.terms, t) })
+            }
+        }
+        Ok(Value { term: None, ival: self.type_range(Some(self.function.local(local).ty))? })
+    }
+
+    fn type_range(self: &Prover, ty: ?TypeId) Stop!Interval {
+        let known = ty ?? return Ok(Interval.init(Num.NEG_INF, Num.POS_INF))
+        if type_interval(self.ctx, self.types, known)? is Some((_, range)) { return Ok(range) }
+        Ok(Interval.init(Num.NEG_INF, Num.POS_INF))
+    }
+
+    // The length of the array or slice at `local` + `path`.
+    fn len_value(self: &Prover, fact: &Fact, local: LocalId, path: []Projection) Stop!Value {
+        let ty = self.path_type(local, path)?
+        if ty is Some(known) and self.types.key(known) is .Array(array) {
+            return Ok(Value { term: None, ival: Interval.single(Num.from(array.len as u128)) })
+        }
+        defer var steps = List(Step).init(self.ctx.alloc())
+        let canon = self.terms.canonical(
+            self.ctx,
+            self.function,
+            self.types,
+            local,
+            path,
+            &mut steps,
+        )?
+        if canon.cut == .Whole {
+            if self.terms.lookup(canon.local, steps.as_slice()) is Some(t) {
+                if self.terms.len_of(t) is Some(len) {
+                    return Ok(Value { term: Some(len), ival: fact.interval(self.terms, len) })
+                }
+            }
+        }
+        Ok(Value { term: None, ival: Interval.len() })
+    }
+
+    // The length of a slice or array-reference operand.
+    fn operand_len(self: &Prover, fact: &Fact, operand: &Operand) Stop!Value {
+        let place = operand.place() ?? return Ok(Value { term: None, ival: Interval.len() })
+        let view = self.function.place(place)
+        let ty = place_type(self.ctx, self.function, self.types, place)?
+        if ty is Some(known) and self.types.key(known) is .Ref(reference) {
+            if self.types.key(reference.to) is .Array(array) {
+                return Ok(Value { term: None, ival: Interval.single(Num.from(array.len as u128)) })
+            }
+        }
+        self.len_value(fact, view.local, view.path)
+    }
+
+    // The best bound of `a - b`.
+    fn diff(self: &Prover, fact: &Fact, a: &Value, b: &Value) Num {
+        let implied = a.ival.hi.sub(b.ival.lo)
+        if a.term is Some(x) and b.term is Some(y) {
+            return fact.diff_bound(self.terms, x, y).min(implied)
+        }
+        implied
+    }
+
+    fn kind_of(self: &Prover, operand: &Operand) Stop!?IntKind {
+        let ty = operand_type(self.ctx, self.function, self.types, operand)? ?? return Ok(None)
+        let (kind, _) = type_interval(self.ctx, self.types, ty)? ?? return Ok(None)
+        Ok(Some(kind))
+    }
+
+    fn path_type(self: &Prover, local: LocalId, path: []Projection) Stop!?TypeId {
+        var ty = self.function.local(local).ty
+        for step in path { ty = step_type(self.ctx, self.types, ty, &step)? ?? return Ok(None) }
+        Ok(Some(ty))
+    }
+
+    // ---- names and positions
+
+    fn place_pos(self: &Prover, at: ?InstId, place: PlaceId) Pos {
+        let id = at ?? return self.reporter.pos(None)
+        defer var operands = List(Operand).init(self.ctx.alloc())
+        _ = self.function.inst(id).operands(&mut operands)
+        for (index, operand) in operands.as_slice().enumerate() {
+            if operand.place() == Some(place) {
+                return self.reporter.at(id, Some(index.truncate(u32)))
+            }
+        }
+        self.reporter.at(id, None)
+    }
+
+    fn place_name(self: &Prover, place: PlaceId) Stop![]u8 {
+        let view = self.function.place(place)
+        self.path_name(view.local, view.path)
+    }
+
+    // An operand as a message writes it: a number, or the name of its place.
+    fn operand_text(self: &Prover, operand: &Operand) Stop![]u8 {
+        match *operand {
+            .Const(c) => {
+                var out = List(u8).init(self.ctx.alloc())
+                errdefer out.deinit()
+                if self.terms.constant(c) is .Int(n) { n.write(&mut out)? }
+                Ok(out.leak())
+            },
+            .Copy(place) | .Move(place) => self.place_name(place),
+        }
+    }
+
+    // `local` + `path` as the program writes it: `s`, `p.len`; a slice an accessor call made is
+    // named by the call's receiver; a temporary is "the value".
+    fn path_name(self: &Prover, local: LocalId, path: []Projection) Stop![]u8 {
+        let named = self.receiver(local) ?? local
+        let sym = self.function.local(named).name ?? return Ok("the value")
+        var text = List(u8).init(self.ctx.alloc())
+        errdefer text.deinit()
+        text.extend_from_slice(self.ctx.symbols.text(sym))?
+        if named != local { return Ok(text.leak()) }
+        var ty = self.function.local(local).ty
+        for step in path {
+            if step is .Field(index) {
+                let field = self.types.field_name(self.ctx, ty, index)? ?? break
+                text.push(b'.')?
+                text.extend_from_slice(self.ctx.symbols.text(field))?
+            } else if not (step is .Deref) {
+                break
+            }
+            ty = step_type(self.ctx, self.types, ty, &step)? ?? break
+        }
+        Ok(text.leak())
+    }
+
+    // True when the slice at `local` + `path` is the result of an accessor call.
+    fn is_accessed(self: &Prover, local: LocalId, path: []Projection) bool {
+        path.len == 0 and self.receiver(local) is Some(_)
+    }
+
+    // The local a temporary's accessor call was given: `xs` for `%t = call as_slice(&xs)`.
+    fn receiver(self: &Prover, local: LocalId) ?LocalId {
+        if self.function.local(local).kind != LocalKind.Temp { return None }
+        for id in self.function.insts().iter() {
+            let .Call(call) = self.function.inst(id) else { continue }
+            let dst = call.dst ?? continue
+            if self.function.place(dst).local != local { continue }
+            let first = call.args.get(0) ?? return None
+            let place = first.place() ?? return None
+            return Some(self.referent(self.function.place(place).local))
+        }
+        None
+    }
+
+    // The local a reference temporary borrows, or the local itself.
+    fn referent(self: &Prover, local: LocalId) LocalId {
+        if self.function.local(local).kind != LocalKind.Temp { return local }
+        for id in self.function.insts().iter() {
+            let .Ref(r) = self.function.inst(id) else { continue }
+            if self.function.place(r.dst).local == local { return self.function.place(r.of).local }
+        }
+        local
+    }
+}
+
+fn div_text(v: &Binary) []u8 { if v.op == .Rem { "%" } else { "/" } }

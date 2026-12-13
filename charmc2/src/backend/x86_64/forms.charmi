@@ -1,0 +1,867 @@
+// backend.x86_64.forms: the instruction forms the encoder knows, as data.
+//
+// Exports, each imported by name (`import backend.x86_64.forms.Op`): `Op`, `Cc`, `Row`, `Kind`,
+// `ModRm`, `Prefix`, `Map`, `Width`, `OP_NAMES`.
+//
+// An operation (`Op`, one mnemonic) has one or more rows; a row is one encoding of it, as a
+// line of the Intel manual's opcode tables reads: the kinds of its operands, the sizes it takes,
+// its mandatory prefix, opcode map and opcode, what its ModRM byte holds, how it says the
+// operand size, and the CPU feature it needs.  `backend.x86_64.encode.encode` takes the first
+// row whose operands match, so the rows of an operation are ordered shortest encoding first, as
+// LLVM's assembler chooses: `add eax, 5` takes the sign-extended 8-bit immediate, `add eax,
+// 0x1000` the accumulator form.
+//
+// Everything a function emits is one of these forms: no instruction is written as raw bytes
+// anywhere else.  `fixtures/encode.tsv` holds every row with its bytes as LLVM encodes them.
+
+import std.testing.expect
+import targets.features.Feature
+
+/// A condition of the flags, by its encoding number: `jcc`, `setcc` and `cmovcc` add it to their
+/// opcode.  The names are the Intel ones (`b` below, `a` above, `l` less, `g` greater).
+pub const Cc = enum(u8) {
+    /// Overflow.
+    O = 0,
+    No = 1,
+    /// Below: carry.
+    B = 2,
+    /// Above or equal: no carry.
+    Ae = 3,
+    /// Equal: zero.
+    E = 4,
+    Ne = 5,
+    /// Below or equal, unsigned.
+    Be = 6,
+    /// Above, unsigned.
+    A = 7,
+    /// Sign.
+    S = 8,
+    Ns = 9,
+    /// Parity: an unordered float comparison.
+    P = 10,
+    Np = 11,
+    /// Less, signed.
+    L = 12,
+    Ge = 13,
+    Le = 14,
+    G = 15,
+
+    /// The condition that holds exactly when this one does not.
+    pub fn negated(self: &Cc) Cc { Cc.try_from((*self as u8) ^ 1) ?? *self }
+
+    /// The Intel suffix: `e` of `je`, `ae` of `setae`.
+    pub fn suffix(self: &Cc) []u8 { CC_NAMES[(*self as u8) as usize % CC_NAMES.len] }
+
+    /// The condition whose suffix is `text`.
+    pub fn from_name(text: []u8) ?Cc {
+        for n in 0u8..16 {
+            let cc = Cc.try_from(n) ?? continue
+            if cc.suffix() == text { return Some(cc) }
+        }
+        None
+    }
+}
+
+const CC_NAMES: [16][]u8 = [
+    "o",
+    "no",
+    "b",
+    "ae",
+    "e",
+    "ne",
+    "be",
+    "a",
+    "s",
+    "ns",
+    "p",
+    "np",
+    "l",
+    "ge",
+    "le",
+    "g",
+]
+
+/// One operation: a mnemonic of the Intel syntax, with the condition of the three that take one.
+/// The operand size is not part of it but of the instruction (`encode.Inst.size`): `Add` at
+/// `B32` is `add eax, ..`.  Where the source of an extension has its own size, the operation
+/// says it (`Movzx8`, `Movzx16`).
+pub const Op = enum {
+    Add,
+    Or,
+    Adc,
+    Sbb,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+    Mov,
+    /// `mov r64, imm64`, and the 64-bit absolute address of a symbol.
+    Movabs,
+    Movzx8,
+    Movzx16,
+    Movsx8,
+    Movsx16,
+    Movsxd,
+    Lea,
+    Test,
+    /// With a memory operand, which makes it locked without a prefix.
+    Xchg,
+    Xadd,
+    Cmpxchg,
+    Rol,
+    Ror,
+    Shl,
+    Shr,
+    Sar,
+    Not,
+    Neg,
+    /// Unsigned `rdx:rax = rax * src`.
+    Mul,
+    /// One operand as `Mul`, signed; two and three operands truncating.
+    Imul,
+    Div,
+    Idiv,
+    /// The sign of the accumulator into `rdx`: `cwd`, `cdq` or `cqo` by the size.
+    Cqo,
+    Bsf,
+    Bsr,
+    /// Needs `bmi`.
+    Tzcnt,
+    /// Needs `lzcnt`.
+    Lzcnt,
+    /// Needs `popcnt`.
+    Popcnt,
+    Bswap,
+    Setcc(Cc),
+    Cmovcc(Cc),
+    Jcc(Cc),
+    Jmp,
+    Call,
+    Push,
+    Pop,
+    Ret,
+    Leave,
+    Nop,
+    Int3,
+    Ud2,
+    Pause,
+    Mfence,
+    /// The indirect-branch target marker of CET.
+    Endbr64,
+    /// `rep movsb` (`B8`) or `rep movsq` (`B64`): `rcx` units from `[rsi]` to `[rdi]`.
+    RepMovs,
+    /// `rep stosb` or `rep stosq`: `rcx` units of the accumulator to `[rdi]`.
+    RepStos,
+    Movss,
+    Movsd,
+    Movaps,
+    /// `movd` at `B32`, `movq` at `B64`: between a general register and an SSE register.
+    Movd,
+    Addss,
+    Addsd,
+    Subss,
+    Subsd,
+    Mulss,
+    Mulsd,
+    Divss,
+    Divsd,
+    Sqrtss,
+    Sqrtsd,
+    Minss,
+    Minsd,
+    Maxss,
+    Maxsd,
+    Ucomiss,
+    Ucomisd,
+    Andps,
+    Andpd,
+    Andnps,
+    Andnpd,
+    Orps,
+    Orpd,
+    Xorps,
+    Xorpd,
+    /// With a predicate immediate (0 equal, 1 less, 2 less or equal, 3 unordered, 4 not equal ..).
+    Cmpss,
+    Cmpsd,
+    Cvtss2sd,
+    Cvtsd2ss,
+    /// From a general register or memory of the instruction's size (`B32` or `B64`).
+    Cvtsi2ss,
+    Cvtsi2sd,
+    /// Truncating, into a general register of the instruction's size.
+    Cvttss2si,
+    Cvttsd2si,
+    /// `a = b * c + a`, one rounding; needs `fma`.
+    Vfmadd231ss,
+    Vfmadd231sd,
+
+    /// The encodings of the operation, shortest first.
+    pub fn rows(self: &Op) []Row {
+        match *self {
+            .Add | .Or | .Adc | .Sbb | .And | .Sub | .Xor | .Cmp => &ALU,
+            .Rol | .Ror | .Shl | .Shr | .Sar => &SHIFT,
+            .Not | .Neg | .Mul | .Div | .Idiv => &UNARY,
+            .Mov => &MOV,
+            .Movabs => &MOVABS,
+            .Movzx8 => &MOVZX8,
+            .Movzx16 => &MOVZX16,
+            .Movsx8 => &MOVSX8,
+            .Movsx16 => &MOVSX16,
+            .Movsxd => &MOVSXD,
+            .Lea => &LEA,
+            .Test => &TEST,
+            .Xchg => &XCHG,
+            .Xadd => &XADD,
+            .Cmpxchg => &CMPXCHG,
+            .Imul => &IMUL,
+            .Cqo => &CQO,
+            .Bsf => &BSF,
+            .Bsr => &BSR,
+            .Tzcnt => &TZCNT,
+            .Lzcnt => &LZCNT,
+            .Popcnt => &POPCNT,
+            .Bswap => &BSWAP,
+            .Setcc(_) => &SETCC,
+            .Cmovcc(_) => &CMOVCC,
+            .Jcc(_) => &JCC,
+            .Jmp => &JMP,
+            .Call => &CALL,
+            .Push => &PUSH,
+            .Pop => &POP,
+            .Ret => &RET,
+            .Leave => &LEAVE,
+            .Nop => &NOP,
+            .Int3 => &INT3,
+            .Ud2 => &UD2,
+            .Pause => &PAUSE,
+            .Mfence => &MFENCE,
+            .Endbr64 => &ENDBR64,
+            .RepMovs => &REP_MOVS,
+            .RepStos => &REP_STOS,
+            .Movss => &MOVSS,
+            .Movsd => &MOVSD,
+            .Movaps => &MOVAPS,
+            .Movd => &MOVD,
+            .Addss => &ADDSS,
+            .Addsd => &ADDSD,
+            .Subss => &SUBSS,
+            .Subsd => &SUBSD,
+            .Mulss => &MULSS,
+            .Mulsd => &MULSD,
+            .Divss => &DIVSS,
+            .Divsd => &DIVSD,
+            .Sqrtss => &SQRTSS,
+            .Sqrtsd => &SQRTSD,
+            .Minss => &MINSS,
+            .Minsd => &MINSD,
+            .Maxss => &MAXSS,
+            .Maxsd => &MAXSD,
+            .Ucomiss => &UCOMISS,
+            .Ucomisd => &UCOMISD,
+            .Andps => &ANDPS,
+            .Andpd => &ANDPD,
+            .Andnps => &ANDNPS,
+            .Andnpd => &ANDNPD,
+            .Orps => &ORPS,
+            .Orpd => &ORPD,
+            .Xorps => &XORPS,
+            .Xorpd => &XORPD,
+            .Cmpss => &CMPSS,
+            .Cmpsd => &CMPSD,
+            .Cvtss2sd => &CVTSS2SD,
+            .Cvtsd2ss => &CVTSD2SS,
+            .Cvtsi2ss => &CVTSI2SS,
+            .Cvtsi2sd => &CVTSI2SD,
+            .Cvttss2si => &CVTTSS2SI,
+            .Cvttsd2si => &CVTTSD2SI,
+            .Vfmadd231ss => &VFMADD231SS,
+            .Vfmadd231sd => &VFMADD231SD,
+        }
+    }
+
+    /// What the operation adds to the opcode of a row marked `add_op`, and the digit of a row
+    /// whose ModRM is `OpDigit`: the arithmetic group, the shifts, the one-operand group and the
+    /// conditions.
+    pub fn code(self: &Op) OpCode {
+        match *self {
+            .Add => OpCode { add: 0x00, digit: 0 },
+            .Or => OpCode { add: 0x08, digit: 1 },
+            .Adc => OpCode { add: 0x10, digit: 2 },
+            .Sbb => OpCode { add: 0x18, digit: 3 },
+            .And => OpCode { add: 0x20, digit: 4 },
+            .Sub => OpCode { add: 0x28, digit: 5 },
+            .Xor => OpCode { add: 0x30, digit: 6 },
+            .Cmp => OpCode { add: 0x38, digit: 7 },
+            .Rol => OpCode { add: 0, digit: 0 },
+            .Ror => OpCode { add: 0, digit: 1 },
+            .Shl => OpCode { add: 0, digit: 4 },
+            .Shr => OpCode { add: 0, digit: 5 },
+            .Sar => OpCode { add: 0, digit: 7 },
+            .Not => OpCode { add: 0, digit: 2 },
+            .Neg => OpCode { add: 0, digit: 3 },
+            .Mul => OpCode { add: 0, digit: 4 },
+            .Div => OpCode { add: 0, digit: 6 },
+            .Idiv => OpCode { add: 0, digit: 7 },
+            .Setcc(cc) | .Cmovcc(cc) | .Jcc(cc) => OpCode { add: cc as u8, digit: 0 },
+            .Mov |
+                .Movabs |
+                .Movzx8 |
+                .Movzx16 |
+                .Movsx8 |
+                .Movsx16 |
+                .Movsxd |
+                .Lea |
+                .Test |
+                .Xchg |
+                .Xadd |
+                .Cmpxchg |
+                .Imul |
+                .Cqo |
+                .Bsf |
+                .Bsr |
+                .Tzcnt |
+                .Lzcnt |
+                .Popcnt |
+                .Bswap |
+                .Jmp |
+                .Call |
+                .Push |
+                .Pop |
+                .Ret |
+                .Leave |
+                .Nop |
+                .Int3 |
+                .Ud2 |
+                .Pause |
+                .Mfence |
+                .Endbr64 |
+                .RepMovs |
+                .RepStos |
+                .Movss |
+                .Movsd |
+                .Movaps |
+                .Movd |
+                .Addss |
+                .Addsd |
+                .Subss |
+                .Subsd |
+                .Mulss |
+                .Mulsd |
+                .Divss |
+                .Divsd |
+                .Sqrtss |
+                .Sqrtsd |
+                .Minss |
+                .Minsd |
+                .Maxss |
+                .Maxsd |
+                .Ucomiss |
+                .Ucomisd |
+                .Andps |
+                .Andpd |
+                .Andnps |
+                .Andnpd |
+                .Orps |
+                .Orpd |
+                .Xorps |
+                .Xorpd |
+                .Cmpss |
+                .Cmpsd |
+                .Cvtss2sd |
+                .Cvtsd2ss |
+                .Cvtsi2ss |
+                .Cvtsi2sd |
+                .Cvttss2si |
+                .Cvttsd2si |
+                .Vfmadd231ss |
+                .Vfmadd231sd => OpCode { add: 0, digit: 0 },
+        }
+    }
+
+    /// The Intel mnemonic.  An operation whose mnemonic depends on the size (`Cqo`, `Movd`,
+    /// `RepMovs`, `RepStos`) has its 64-bit one here; `Setcc`, `Cmovcc` and `Jcc` their stem,
+    /// to which the condition's suffix is appended.
+    pub fn mnemonic(self: &Op) []u8 {
+        for entry in OP_NAMES { if entry.1.same_form(self) { return entry.0 } }
+        ""
+    }
+
+    /// True when both are the same operation, whatever their conditions.
+    pub fn same_form(self: &Op, other: &Op) bool {
+        match (*self, *other) {
+            (.Setcc(_), .Setcc(_)) | (.Cmovcc(_), .Cmovcc(_)) | (.Jcc(_), .Jcc(_)) => true,
+            _ => *self == *other,
+        }
+    }
+}
+
+/// What an operation contributes to its rows: see `Op.code`.
+pub const OpCode = struct {
+    pub add: u8,
+    pub digit: u8,
+}
+
+/// Every operation and its mnemonic (`Op.mnemonic`); the conditional ones once, with `Cc.O`.
+pub const OP_NAMES: [93](([]u8, Op)) = [
+    ("add", Op.Add),
+    ("or", .Or),
+    ("adc", .Adc),
+    ("sbb", .Sbb),
+    ("and", .And),
+    ("sub", .Sub),
+    ("xor", .Xor),
+    ("cmp", .Cmp),
+    ("mov", .Mov),
+    ("movabs", .Movabs),
+    ("movzx", .Movzx8),
+    ("movzx", .Movzx16),
+    ("movsx", .Movsx8),
+    ("movsx", .Movsx16),
+    ("movsxd", .Movsxd),
+    ("lea", .Lea),
+    ("test", .Test),
+    ("xchg", .Xchg),
+    ("xadd", .Xadd),
+    ("cmpxchg", .Cmpxchg),
+    ("rol", .Rol),
+    ("ror", .Ror),
+    ("shl", .Shl),
+    ("shr", .Shr),
+    ("sar", .Sar),
+    ("not", .Not),
+    ("neg", .Neg),
+    ("mul", .Mul),
+    ("imul", .Imul),
+    ("div", .Div),
+    ("idiv", .Idiv),
+    ("cqo", .Cqo),
+    ("bsf", .Bsf),
+    ("bsr", .Bsr),
+    ("tzcnt", .Tzcnt),
+    ("lzcnt", .Lzcnt),
+    ("popcnt", .Popcnt),
+    ("bswap", .Bswap),
+    ("set", .Setcc(.O)),
+    ("cmov", .Cmovcc(.O)),
+    ("j", .Jcc(.O)),
+    ("jmp", .Jmp),
+    ("call", .Call),
+    ("push", .Push),
+    ("pop", .Pop),
+    ("ret", .Ret),
+    ("leave", .Leave),
+    ("nop", .Nop),
+    ("int3", .Int3),
+    ("ud2", .Ud2),
+    ("pause", .Pause),
+    ("mfence", .Mfence),
+    ("endbr64", .Endbr64),
+    ("rep movsq", .RepMovs),
+    ("rep stosq", .RepStos),
+    ("movss", .Movss),
+    ("movsd", .Movsd),
+    ("movaps", .Movaps),
+    ("movq", .Movd),
+    ("addss", .Addss),
+    ("addsd", .Addsd),
+    ("subss", .Subss),
+    ("subsd", .Subsd),
+    ("mulss", .Mulss),
+    ("mulsd", .Mulsd),
+    ("divss", .Divss),
+    ("divsd", .Divsd),
+    ("sqrtss", .Sqrtss),
+    ("sqrtsd", .Sqrtsd),
+    ("minss", .Minss),
+    ("minsd", .Minsd),
+    ("maxss", .Maxss),
+    ("maxsd", .Maxsd),
+    ("ucomiss", .Ucomiss),
+    ("ucomisd", .Ucomisd),
+    ("andps", .Andps),
+    ("andpd", .Andpd),
+    ("andnps", .Andnps),
+    ("andnpd", .Andnpd),
+    ("orps", .Orps),
+    ("orpd", .Orpd),
+    ("xorps", .Xorps),
+    ("xorpd", .Xorpd),
+    ("cmpss", .Cmpss),
+    ("cmpsd", .Cmpsd),
+    ("cvtss2sd", .Cvtss2sd),
+    ("cvtsd2ss", .Cvtsd2ss),
+    ("cvtsi2ss", .Cvtsi2ss),
+    ("cvtsi2sd", .Cvtsi2sd),
+    ("cvttss2si", .Cvttss2si),
+    ("cvttsd2si", .Cvttsd2si),
+    ("vfmadd231ss", .Vfmadd231ss),
+    ("vfmadd231sd", .Vfmadd231sd),
+]
+
+/// The kind of one operand of a row: what it may be, and where its bits go.
+pub const Kind = enum(u8) {
+    /// No operand.
+    None,
+    /// A general register of the instruction's size, in ModRM.reg.
+    R,
+    /// A general register or memory of the instruction's size, in ModRM.rm.
+    Rm,
+    /// Memory only, in ModRM.rm.
+    M,
+    /// A general register only, in ModRM.rm (an SSE move's other side).
+    Rr,
+    /// A general register added to the opcode.
+    O,
+    /// The accumulator (`al`, `ax`, `eax`, `rax`), implied.
+    Acc,
+    /// `cl`, implied.
+    Cl,
+    /// The immediate 1, implied.
+    One,
+    /// An immediate of the instruction's size, at most 32 bits (sign-extended at `B64`).
+    I,
+    /// An immediate sign-extended from 8 bits.
+    I8,
+    /// An unsigned 8-bit immediate (a shift amount, a comparison predicate).
+    U8,
+    /// A 64-bit immediate, or a symbol's absolute address.
+    I64,
+    /// An 8-bit general register or memory byte, in ModRM.rm.
+    Rm8,
+    /// A 16-bit general register or memory word, in ModRM.rm.
+    Rm16,
+    /// A 32-bit general register or memory, in ModRM.rm.
+    Rm32,
+    /// An SSE register in ModRM.reg.
+    X,
+    /// An SSE register or memory, in ModRM.rm.
+    Xm,
+    /// An SSE register in VEX.vvvv.
+    V,
+    /// A distance in 8 bits from the end of the instruction.
+    Rel8,
+    /// A distance in 32 bits from the end of the instruction.
+    Rel32,
+    /// A symbol a call or jump reaches pc-relative.
+    Target,
+}
+
+/// What the ModRM byte of a row holds besides its operands.
+pub const ModRm = enum {
+    /// No ModRM byte.
+    None,
+    /// ModRM.reg is an operand (`/r`).
+    Reg,
+    /// ModRM.reg is this digit (`/0` .. `/7`).
+    Digit(u8),
+    /// ModRM.reg is the operation's digit (`Op.code`).
+    OpDigit,
+    /// No ModRM byte: an operand adds its register to the opcode (`+r`).
+    PlusReg,
+    /// A fixed ModRM byte that completes the opcode (`mfence` is `0f ae f0`).
+    Byte(u8),
+}
+
+/// The mandatory prefix of a row, before any REX prefix.
+pub const Prefix = enum(u8) { None, P66, PF2, PF3 }
+
+/// The opcode map: the escape bytes before the opcode.
+pub const Map = enum(u8) {
+    /// One-byte opcodes.
+    Base,
+    /// `0f`.
+    M0F,
+    /// `0f 38` (VEX `mmmmm` 2).
+    M0F38,
+}
+
+/// How a row says its operand size.
+pub const Width = enum(u8) {
+    /// `66` at `B16`, REX.W at `B64`, the byte opcode (`Row.narrow`) at `B8`.
+    BySize,
+    /// 64 bits without REX.W (`push`, `pop`, an indirect `call` or `jmp`).
+    Default64,
+    /// No operand size: the size of the instruction is ignored.
+    Fixed,
+    /// REX.W or VEX.W set, whatever the size.
+    W1,
+}
+
+/// One encoding of an operation.
+pub const Row = struct {
+    /// The operands in Intel order; `None` after the last.
+    pub kinds: [3]Kind,
+    /// The sizes the row takes, one bit per `Size` (bit 0 `B8` .. bit 3 `B64`).
+    pub sizes: u8 = ALL_SIZES,
+    pub prefix: Prefix = .None,
+    pub map: Map = .Base,
+    pub opcode: u8,
+    pub modrm: ModRm = .None,
+    pub width: Width = .BySize,
+    /// What the opcode loses at `B8` (1 for `01` -> `00`, 8 for `b8+r` -> `b0+r`); 0 when the
+    /// row has no byte form.
+    pub narrow: u8 = 0,
+    /// The operation's `code().add` is added to the opcode.
+    pub add_op: bool = false,
+    /// A VEX-encoded row (`0f38` map, 128-bit, the `prefix` as VEX.pp).
+    pub vex: bool = false,
+    /// The CPU feature the row needs.
+    pub feature: ?Feature = None,
+    /// The row may take a `lock` prefix (with a memory destination).
+    pub lock: bool = false,
+}
+
+/// Every size.
+pub const ALL_SIZES: u8 = 0b1111
+const S8_16_32: u8 = 0b0111
+const S16_32_64: u8 = 0b1110
+const S32_64: u8 = 0b1100
+const S8_64: u8 = 0b1001
+const S64: u8 = 0b1000
+
+fn k0() [3]Kind { [Kind.None, .None, .None] }
+fn k1(a: Kind) [3]Kind { [a, .None, .None] }
+fn k2(a: Kind, b: Kind) [3]Kind { [a, b, .None] }
+fn k3(a: Kind, b: Kind, c: Kind) [3]Kind { [a, b, c] }
+
+// `op xmm, xmm/mem` with a mandatory prefix in the 0f map; the size is the instruction's own.
+fn sse(prefix: Prefix, opcode: u8) [1]Row {
+    [Row { kinds: k2(.X, .Xm), prefix, map: .M0F, opcode, modrm: .Reg, width: .Fixed }]
+}
+
+// `op reg, reg/mem` in the 0f map at 16, 32 and 64 bits.
+fn reg_rm(prefix: Prefix, opcode: u8, feature: ?Feature) [1]Row {
+    [Row { kinds: k2(.R, .Rm), sizes: S16_32_64, prefix, map: .M0F, opcode, modrm: .Reg, feature }]
+}
+
+// An operation without operands.
+fn bare(prefix: Prefix, map: Map, opcode: u8, modrm: ModRm) [1]Row {
+    [Row { kinds: k0(), prefix, map, opcode, modrm, width: .Fixed }]
+}
+
+// `add`, `or`, `adc`, `sbb`, `and`, `sub`, `xor`, `cmp`: the opcodes of `add`, plus `Op.code`.
+const ALU: [5]Row = [
+    Row { kinds: k2(.Rm, .R), opcode: 0x01, modrm: .Reg, narrow: 1, add_op: true, lock: true },
+    Row { kinds: k2(.R, .Rm), opcode: 0x03, modrm: .Reg, narrow: 1, add_op: true },
+    Row { kinds: k2(.Rm, .I8), sizes: S16_32_64, opcode: 0x83, modrm: .OpDigit, lock: true },
+    Row { kinds: k2(.Acc, .I), opcode: 0x05, narrow: 1, add_op: true },
+    Row { kinds: k2(.Rm, .I), opcode: 0x81, modrm: .OpDigit, narrow: 1, lock: true },
+]
+const SHIFT: [3]Row = [
+    Row { kinds: k2(.Rm, .One), opcode: 0xd1, modrm: .OpDigit, narrow: 1 },
+    Row { kinds: k2(.Rm, .Cl), opcode: 0xd3, modrm: .OpDigit, narrow: 1 },
+    Row { kinds: k2(.Rm, .U8), opcode: 0xc1, modrm: .OpDigit, narrow: 1 },
+]
+const UNARY: [1]Row = [Row { kinds: k1(.Rm), opcode: 0xf7, modrm: .OpDigit, narrow: 1, lock: true }]
+const MOV: [4]Row = [
+    Row { kinds: k2(.Rm, .R), opcode: 0x89, modrm: .Reg, narrow: 1 },
+    Row { kinds: k2(.R, .Rm), opcode: 0x8b, modrm: .Reg, narrow: 1 },
+    Row { kinds: k2(.O, .I), sizes: S8_16_32, opcode: 0xb8, modrm: .PlusReg, narrow: 8 },
+    Row { kinds: k2(.Rm, .I), opcode: 0xc7, modrm: .Digit(0), narrow: 1 },
+]
+const MOVABS: [1]Row = [Row { kinds: k2(.O, .I64), sizes: S64, opcode: 0xb8, modrm: .PlusReg }]
+const MOVZX8: [1]Row = [
+    Row { kinds: k2(.R, .Rm8), sizes: S16_32_64, map: .M0F, opcode: 0xb6, modrm: .Reg },
+]
+const MOVZX16: [1]Row = [
+    Row { kinds: k2(.R, .Rm16), sizes: S32_64, map: .M0F, opcode: 0xb7, modrm: .Reg }
+]
+const MOVSX8: [1]Row = [
+    Row { kinds: k2(.R, .Rm8), sizes: S16_32_64, map: .M0F, opcode: 0xbe, modrm: .Reg },
+]
+const MOVSX16: [1]Row = [
+    Row { kinds: k2(.R, .Rm16), sizes: S32_64, map: .M0F, opcode: 0xbf, modrm: .Reg }
+]
+const MOVSXD: [1]Row = [Row { kinds: k2(.R, .Rm32), sizes: S64, opcode: 0x63, modrm: .Reg }]
+const LEA: [1]Row = [Row { kinds: k2(.R, .M), sizes: S16_32_64, opcode: 0x8d, modrm: .Reg }]
+const TEST: [3]Row = [
+    Row { kinds: k2(.Rm, .R), opcode: 0x85, modrm: .Reg, narrow: 1 },
+    Row { kinds: k2(.Acc, .I), opcode: 0xa9, narrow: 1 },
+    Row { kinds: k2(.Rm, .I), opcode: 0xf7, modrm: .Digit(0), narrow: 1 },
+]
+const XCHG: [2]Row = [
+    Row { kinds: k2(.M, .R), opcode: 0x87, modrm: .Reg, narrow: 1, lock: true },
+    Row { kinds: k2(.R, .M), opcode: 0x87, modrm: .Reg, narrow: 1, lock: true },
+]
+const XADD: [1]Row = [
+    Row { kinds: k2(.Rm, .R), map: .M0F, opcode: 0xc1, modrm: .Reg, narrow: 1, lock: true },
+]
+const CMPXCHG: [1]Row = [
+    Row { kinds: k2(.Rm, .R), map: .M0F, opcode: 0xb1, modrm: .Reg, narrow: 1, lock: true },
+]
+const IMUL: [4]Row = [
+    Row { kinds: k1(.Rm), opcode: 0xf7, modrm: .Digit(5), narrow: 1 },
+    Row { kinds: k2(.R, .Rm), sizes: S16_32_64, map: .M0F, opcode: 0xaf, modrm: .Reg },
+    Row { kinds: k3(.R, .Rm, .I8), sizes: S16_32_64, opcode: 0x6b, modrm: .Reg },
+    Row { kinds: k3(.R, .Rm, .I), sizes: S16_32_64, opcode: 0x69, modrm: .Reg },
+]
+const CQO: [1]Row = [Row { kinds: k0(), sizes: S16_32_64, opcode: 0x99 }]
+const BSF: [1]Row = reg_rm(.None, 0xbc, None)
+const BSR: [1]Row = reg_rm(.None, 0xbd, None)
+const TZCNT: [1]Row = reg_rm(.PF3, 0xbc, Some(.Bmi1))
+const LZCNT: [1]Row = reg_rm(.PF3, 0xbd, Some(.Lzcnt))
+const POPCNT: [1]Row = reg_rm(.PF3, 0xb8, Some(.Popcnt))
+const BSWAP: [1]Row = [
+    Row { kinds: k1(.O), sizes: S32_64, map: .M0F, opcode: 0xc8, modrm: .PlusReg }
+]
+const SETCC: [1]Row = [
+    Row { kinds: k1(.Rm8), map: .M0F, opcode: 0x90, modrm: .Digit(0), width: .Fixed, add_op: true },
+]
+const CMOVCC: [1]Row = [
+    Row {
+        kinds: k2(.R, .Rm),
+        sizes: S16_32_64,
+        map: .M0F,
+        opcode: 0x40,
+        modrm: .Reg,
+        add_op: true
+    },
+]
+const JCC: [2]Row = [
+    Row { kinds: k1(.Rel8), opcode: 0x70, width: .Fixed, add_op: true },
+    Row { kinds: k1(.Rel32), map: .M0F, opcode: 0x80, width: .Fixed, add_op: true },
+]
+const JMP: [4]Row = [
+    Row { kinds: k1(.Rel8), opcode: 0xeb, width: .Fixed },
+    Row { kinds: k1(.Rel32), opcode: 0xe9, width: .Fixed },
+    Row { kinds: k1(.Target), opcode: 0xe9, width: .Fixed },
+    Row { kinds: k1(.Rm), sizes: S64, opcode: 0xff, modrm: .Digit(4), width: .Default64 },
+]
+const CALL: [3]Row = [
+    Row { kinds: k1(.Rel32), opcode: 0xe8, width: .Fixed },
+    Row { kinds: k1(.Target), opcode: 0xe8, width: .Fixed },
+    Row { kinds: k1(.Rm), sizes: S64, opcode: 0xff, modrm: .Digit(2), width: .Default64 },
+]
+const PUSH: [3]Row = [
+    Row { kinds: k1(.O), sizes: S64, opcode: 0x50, modrm: .PlusReg, width: .Default64 },
+    Row { kinds: k1(.I8), sizes: S64, opcode: 0x6a, width: .Default64 },
+    Row { kinds: k1(.I), sizes: S64, opcode: 0x68, width: .Default64 },
+]
+const POP: [1]Row = [
+    Row { kinds: k1(.O), sizes: S64, opcode: 0x58, modrm: .PlusReg, width: .Default64 }
+]
+const RET: [1]Row = bare(.None, .Base, 0xc3, .None)
+const LEAVE: [1]Row = bare(.None, .Base, 0xc9, .None)
+const NOP: [1]Row = bare(.None, .Base, 0x90, .None)
+const INT3: [1]Row = bare(.None, .Base, 0xcc, .None)
+const UD2: [1]Row = bare(.None, .M0F, 0x0b, .None)
+const PAUSE: [1]Row = bare(.PF3, .Base, 0x90, .None)
+const MFENCE: [1]Row = bare(.None, .M0F, 0xae, .Byte(0xf0))
+const ENDBR64: [1]Row = bare(.PF3, .M0F, 0x1e, .Byte(0xfa))
+const REP_MOVS: [1]Row = [Row { kinds: k0(), sizes: S8_64, prefix: .PF3, opcode: 0xa5, narrow: 1 }]
+const REP_STOS: [1]Row = [Row { kinds: k0(), sizes: S8_64, prefix: .PF3, opcode: 0xab, narrow: 1 }]
+const MOVSS: [2]Row = [
+    Row { kinds: k2(.X, .Xm), prefix: .PF3, map: .M0F, opcode: 0x10, modrm: .Reg, width: .Fixed },
+    Row { kinds: k2(.M, .X), prefix: .PF3, map: .M0F, opcode: 0x11, modrm: .Reg, width: .Fixed },
+]
+const MOVSD: [2]Row = [
+    Row { kinds: k2(.X, .Xm), prefix: .PF2, map: .M0F, opcode: 0x10, modrm: .Reg, width: .Fixed },
+    Row { kinds: k2(.M, .X), prefix: .PF2, map: .M0F, opcode: 0x11, modrm: .Reg, width: .Fixed },
+]
+const MOVAPS: [1]Row = sse(.None, 0x28)
+const MOVD: [2]Row = [
+    Row { kinds: k2(.X, .Rr), sizes: S32_64, prefix: .P66, map: .M0F, opcode: 0x6e, modrm: .Reg },
+    Row { kinds: k2(.Rr, .X), sizes: S32_64, prefix: .P66, map: .M0F, opcode: 0x7e, modrm: .Reg },
+]
+const ADDSS: [1]Row = sse(.PF3, 0x58)
+const ADDSD: [1]Row = sse(.PF2, 0x58)
+const MULSS: [1]Row = sse(.PF3, 0x59)
+const MULSD: [1]Row = sse(.PF2, 0x59)
+const SUBSS: [1]Row = sse(.PF3, 0x5c)
+const SUBSD: [1]Row = sse(.PF2, 0x5c)
+const MINSS: [1]Row = sse(.PF3, 0x5d)
+const MINSD: [1]Row = sse(.PF2, 0x5d)
+const DIVSS: [1]Row = sse(.PF3, 0x5e)
+const DIVSD: [1]Row = sse(.PF2, 0x5e)
+const MAXSS: [1]Row = sse(.PF3, 0x5f)
+const MAXSD: [1]Row = sse(.PF2, 0x5f)
+const SQRTSS: [1]Row = sse(.PF3, 0x51)
+const SQRTSD: [1]Row = sse(.PF2, 0x51)
+const UCOMISS: [1]Row = sse(.None, 0x2e)
+const UCOMISD: [1]Row = sse(.P66, 0x2e)
+const ANDPS: [1]Row = sse(.None, 0x54)
+const ANDPD: [1]Row = sse(.P66, 0x54)
+const ANDNPS: [1]Row = sse(.None, 0x55)
+const ANDNPD: [1]Row = sse(.P66, 0x55)
+const ORPS: [1]Row = sse(.None, 0x56)
+const ORPD: [1]Row = sse(.P66, 0x56)
+const XORPS: [1]Row = sse(.None, 0x57)
+const XORPD: [1]Row = sse(.P66, 0x57)
+const CVTSS2SD: [1]Row = sse(.PF3, 0x5a)
+const CVTSD2SS: [1]Row = sse(.PF2, 0x5a)
+const CMPSS: [1]Row = [
+    Row {
+        kinds: k3(.X, .Xm, .U8),
+        prefix: .PF3,
+        map: .M0F,
+        opcode: 0xc2,
+        modrm: .Reg,
+        width: .Fixed
+    },
+]
+const CMPSD: [1]Row = [
+    Row {
+        kinds: k3(.X, .Xm, .U8),
+        prefix: .PF2,
+        map: .M0F,
+        opcode: 0xc2,
+        modrm: .Reg,
+        width: .Fixed
+    },
+]
+const CVTSI2SS: [1]Row = [
+    Row { kinds: k2(.X, .Rm), sizes: S32_64, prefix: .PF3, map: .M0F, opcode: 0x2a, modrm: .Reg },
+]
+const CVTSI2SD: [1]Row = [
+    Row { kinds: k2(.X, .Rm), sizes: S32_64, prefix: .PF2, map: .M0F, opcode: 0x2a, modrm: .Reg },
+]
+const CVTTSS2SI: [1]Row = [
+    Row { kinds: k2(.R, .Xm), sizes: S32_64, prefix: .PF3, map: .M0F, opcode: 0x2c, modrm: .Reg },
+]
+const CVTTSD2SI: [1]Row = [
+    Row { kinds: k2(.R, .Xm), sizes: S32_64, prefix: .PF2, map: .M0F, opcode: 0x2c, modrm: .Reg },
+]
+const VFMADD231SS: [1]Row = [
+    Row {
+        kinds: k3(.X, .V, .Xm),
+        prefix: .P66,
+        map: .M0F38,
+        opcode: 0xb9,
+        modrm: .Reg,
+        width: .Fixed,
+        vex: true,
+        feature: Some(.Fma),
+    },
+]
+const VFMADD231SD: [1]Row = [
+    Row {
+        kinds: k3(.X, .V, .Xm),
+        prefix: .P66,
+        map: .M0F38,
+        opcode: 0xb9,
+        modrm: .Reg,
+        width: .W1,
+        vex: true,
+        feature: Some(.Fma),
+    },
+]
+
+test "a condition negates by its low bit and has a name" {
+    expect Cc.E.negated() == Cc.Ne and Cc.Ge.negated() == Cc.L and Cc.P.negated() == Cc.Np
+    expect Cc.from_name("ae") == Some(Cc.Ae) and
+        Cc.Be.suffix() == "be" and
+        Cc.from_name("z") is None
+}
+
+test "every operation has rows and a name, and a name names one operation or one family" {
+    for entry in OP_NAMES {
+        expect entry.1.rows().len > 0
+        expect entry.1.mnemonic().len > 0
+    }
+    expect Op.Jcc(.Ne).mnemonic() == "j" and
+        Op.Movzx16.mnemonic() == "movzx" and
+        Op.Cqo.mnemonic() == "cqo"
+    expect Op.Jcc(.E).same_form(&Op.Jcc(.L)) and not Op.Jcc(.E).same_form(&Op.Jmp)
+    expect Op.Sub.code().add == 0x28 and Op.Sar.code().digit == 7 and Op.Setcc(.G).code().add == 15
+}

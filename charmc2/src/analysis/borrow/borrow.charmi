@@ -248,18 +248,30 @@
 // Cost
 // ----
 //
-// Let n be the largest number of pairs in a fact (the live loans).  A transfer costs O(n); the
-// solve is O((d + 2) * (I + E) * n) (`flow`'s bound), the conflict pass O(I * n * depth of a
-// place), the memory B facts of at most n pairs: linear in instructions times live loans.  The
-// scale test (1,000 loans over 10,000 instructions, once ending soon and once all held to the
-// end) reads, summarizes and checks both functions in about 6 s in a debug build (2026-12-13).
+// Let n be the largest number of pairs in a fact.  A transfer costs at most O(n): a holder's run
+// is replaced in place, so a store of nothing into a local that holds nothing is a binary search.
+// The solve is O((d + 2) * (I + E) * n) (`flow`'s bound); facts are kept per block only.  The
+// conflict pass replays each block once in place, copying the fact before an instruction only in
+// a function with a counted cell or a promise (`check_changes`).  An access can meet only the
+// loans of places of its own local (`Loans.of_local`): for a local nothing borrows it costs
+// nothing, else one scan of the fact (O(n)); the loans in use (`Alive`, O(n + loans)) are worked
+// out only where such a loan is held, or where a call activates a two-phase borrow.  Memory: B
+// facts of at most n pairs.
+//
+// Measured on the development host (`charmc test --json`, 2026-12-13): the scale test (1,000
+// loans over 10,000 instructions, once ending soon and once all held to the end), both functions
+// read, summarized and checked, takes about 45 ms in a release build and 0.25 s in a
+// debug build (before this design of the pass: 1.8 s and 7.5 s); 10,000 lines of the rules
+// fixture's functions take about 40 ms in a release build and 0.2 s in a debug
+// build: the budget for 10,000 lines of typical code.
 
 import analysis.borrow.alive.Reservations
 import analysis.borrow.check.Found
-import analysis.borrow.check.Point
 import analysis.borrow.check.Scope
 import analysis.borrow.check.broke
-import analysis.borrow.check.check_inst
+import analysis.borrow.check.check_after
+import analysis.borrow.check.check_before
+import analysis.borrow.check.check_changes
 import analysis.borrow.check.check_term
 import analysis.borrow.env.BorrowEnv
 import analysis.borrow.env.Promise
@@ -274,6 +286,7 @@ import analysis.flow.live.LiveLocals
 import analysis.flow.live.LiveProblem
 import analysis.flow.solution.Cursor
 import analysis.flow.solution.Solution
+import analysis.flow.solve.apply_inst
 import analysis.flow.solve.solve
 import base.bitset.BitSet
 import base.ctx.Ctx
@@ -434,8 +447,9 @@ fn escapes(
     }
 }
 
-// Checks one block: each instruction with the facts and live locals around it, then its
-// terminator.
+// Checks one block: each instruction with the fact and live locals around it, then its
+// terminator.  The block's input is replayed in place, one transfer per instruction; the fact
+// before an instruction is copied only for the checks that compare it with the one after.
 fn walk_block(
     comptime E: BorrowEnv,
     scope: &Scope,
@@ -451,26 +465,30 @@ fn walk_block(
     defer var insts = List(InstId).init(alloc)
     for id in scope.function.block_insts(block).iter() { insts.push(id)? }
     defer var lives = Lives.of(alloc, scope.function, flow, block, insts.as_slice())?
-    var cursor = Cursor(Fact, Holds(E)).init(solution, scope.function, problem, block)?
-    defer cursor.deinit()
+    defer var fact = solution.input(block).clone(alloc)?
+    let watching = scope.watches_changes(promises)
+    defer var before = Fact.empty(alloc)
     for (k, id) in insts.as_slice().enumerate() {
-        if scope.setup.skipped.contains(id.raw() as usize) { continue }
-        defer var before = cursor.before(id)?.clone(alloc)?
-        defer var after = cursor.after(id)?.clone(alloc)?
-        let point = Point {
-            before: &before,
-            after: &after,
-            live_before: lives.at(k)
-                ?? return Err(scope.ctx.bug("borrow: a point outside its block")),
-            live_after: lives.at(k + 1)
-                ?? return Err(scope.ctx.bug("borrow: a point outside its block")),
+        let inst = scope.function.inst(id)
+        let checked = not scope.setup.skipped.contains(id.raw() as usize)
+        if checked {
+            let live = lives.at(k) ?? return Err(scope.ctx.bug("borrow: a point outside its block"))
+            check_before(scope, reporter, found, id, &inst, &fact, live)?
+            if watching { before.assign(&fact)? }
         }
-        check_inst(scope, reporter, found, promises, id, &point)?
+        apply_inst(Fact, Holds(E), problem, &mut fact, id, &inst)?
+        if checked {
+            let live = lives.at(k + 1)
+                ?? return Err(scope.ctx.bug("borrow: a point outside its block"))
+            check_after(scope, reporter, found, id, &inst, &fact, live)?
+            if watching {
+                check_changes(scope, reporter, found, promises, id, &inst, &before, &fact)?
+            }
+        }
     }
-    defer var last = cursor.before_terminator()?.clone(alloc)?
     let live = lives.at(insts.len())
         ?? return Err(scope.ctx.bug("borrow: a point outside its block"))
-    check_term(scope, reporter, found, promises, block, &last, live)
+    check_term(scope, reporter, found, promises, block, &fact, live)
 }
 
 // The live locals at each point of one block: before each instruction, before the terminator,
