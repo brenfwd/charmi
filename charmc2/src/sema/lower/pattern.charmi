@@ -143,8 +143,9 @@ pub fn match_value(l: &mut Lowerer, n: NodeId, m: Match, dst: Dst) Deep!void {
 pub fn let_pattern(l: &mut Lowerer, n: NodeId, v: LetPat) Deep!void {
     let subject = subject_of(l, v.scrutinee, v.subject, v.decision)?
     let (after, fail) = (l.block()?, l.block()?)
-    defer var unused = List(List(LocalId)).init(l.ctx.alloc())
-    decide(l, n, subject, v.decision, Site { arms: &[], yes: after, no: fail }, &mut unused)?
+    // The `else` block is written first: the names the leaves bind are not in its scope.
+    let start = l.block()?
+    l.goto(start, None)?
     if v.otherwise is Some(otherwise) {
         l.open(fail)?
         l.scopes.open()?
@@ -158,7 +159,11 @@ pub fn let_pattern(l: &mut Lowerer, n: NodeId, v: LetPat) Deep!void {
         }
         expr.value_into(l, otherwise, .Discard)?
         exit.close_scope(l, None)?
+        l.end(.Unreachable, None)?
     }
+    l.open(start)?
+    defer var unused = List(List(LocalId)).init(l.ctx.alloc())
+    decide(l, n, subject, v.decision, Site { arms: &[], yes: after, no: fail }, &mut unused)?
     l.open(after)?
     Ok()
 }
@@ -314,9 +319,24 @@ fn decide(
     defer var order = List(DecId).init(l.ctx.alloc())
     reachable(l, root, &mut order)?
     defer var blocks = Map(u32, BlockId).init(l.ctx.alloc())
-    for id in order.as_slice() { _ = blocks.insert(id.raw(), l.block()?)? }
+    // A decision that only goes on is its target; the root is written in the open block.
+    let here = l.b.open_block()
     for id in order.as_slice() {
-        l.open(*(blocks.get(&id.raw()) ?? continue))?
+        let block = if direct(l, subject, id, site) is Some(goes) {
+            goes
+        } else if id == root and here is Some(open) {
+            open
+        } else {
+            l.block()?
+        }
+        _ = blocks.insert(id.raw(), block)?
+    }
+    for id in order.as_slice() {
+        if direct(l, subject, id, site) is Some(goes) {
+            if id == root { l.goto(goes, None)? }
+            continue
+        }
+        if id != root or here is None { l.open(*(blocks.get(&id.raw()) ?? continue))? }
         match l.tree.decision(id) {
             .Switch(s) => {
                 let of = expr.place(l, s.place)?
@@ -347,6 +367,21 @@ fn decide(
         }
     }
     Ok()
+}
+
+// Where decision `id` goes when it writes nothing: a leaf that binds nothing, a failure, when
+// the subject is not consumed.
+fn direct(l: &Lowerer, subject: Subject, id: DecId, site: Site) ?BlockId {
+    if subject.consumes { return None }
+    match l.tree.decision(id) {
+        .Leaf(leaf) => {
+            if leaf.lets.len > 0 { return None }
+            if site.arms.len == 0 { return Some(site.yes) }
+            if site.arms.get(leaf.arm as usize) is Some(arm) { Some(*arm) } else { None }
+        },
+        .Fail => if site.arms.len == 0 { Some(site.no) } else { None },
+        .Switch(_) | .SwitchInt(_) | .Guard(_) => None,
+    }
 }
 
 fn target(l: &Lowerer, blocks: &Map(u32, BlockId), id: DecId) Deep!BlockId {

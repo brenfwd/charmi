@@ -9,10 +9,17 @@ import base.ctx.Ctx
 import base.stop.Stop
 import cir.func.Attrs
 import cir.program.Program
-import cir.text.print
+import cir.text.print_function
+import cir.verify.Where
 import cir.types.Types
 import cir.verify.verify_program
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
 import diag.diagnostic.message_of
+import sema.lower.read_tt.read_tree
+import types.read.Reader
+import types.read_defs.read_defs
+import sema.lower.bench.generated
 import sema.lower.input.Input
 import sema.lower.lower.lower
 import sema.tt.kit.add_tree
@@ -28,7 +35,10 @@ fn lowered(ctx: &Ctx, kit: &Kit, defs: &Defs, tree: &Tree, out: &mut List(u8)) S
     let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(defs) }
     let input = Input { attrs: Attrs.plain(), sources: &[], sets: &[] }
     let (functions, interpreted, diagnostics) = lower(ctx, tree, &types, &input)?.split()
-    let found = diagnostics.len()
+    var written: Stop!void = Ok()
+    for found in diagnostics.as_slice() {
+        if written is Ok(_) { written = write_diagnostic(ctx, &found, out) }
+    }
     diagnostics.deinit()
     interpreted.drain_into(fn (function) { function.deinit() })
     defer var program = Program.init(ctx.alloc())
@@ -38,21 +48,167 @@ fn lowered(ctx: &Ctx, kit: &Kit, defs: &Defs, tree: &Tree, out: &mut List(u8)) S
     }
     rest.free_empty()
     added?
-    print(ctx, &program, &types, defs, out)?
+    written?
+    for index in 0..program.function_count() {
+        if index > 0 { out.push(b'\n')? }
+        print_function(ctx, program.function(index) ?? continue, &types, out)?
+    }
     defer var violations = verify_program(ctx, &program, &types, .Any)?
     for found_one in violations.as_slice() {
         let line = fmt(
-            "// violation: function {} rule {}\n",
+            "// violation: function {}: {} at {}\n",
             found_one.function,
-            found_one.violation.rule as u8,
+            found_one.violation.rule.text(),
+            where_text(ctx.alloc(), &found_one.violation.at),
         )
         out.extend_from_slice(message_of(ctx.alloc(), line.to_string(ctx.alloc())))?
     }
-    if found > 0 { out.extend_from_slice("// diagnostics\n")? }
     Ok()
 }
 
+// Where a violation is: the signature, `%N`, instruction `iN` or the terminator of `bbN`.
+fn where_text(alloc: Allocator, at: &Where) []u8 {
+    let built = match *at {
+        .Function => fmt("the signature").to_string(alloc),
+        .Local(local) => fmt("%{}", local.raw()).to_string(alloc),
+        .Inst(inst) => fmt("i{}", inst.raw()).to_string(alloc),
+        .Term(block) => fmt("the end of bb{}", block.raw()).to_string(alloc),
+    }
+    message_of(alloc, built)
+}
+
+// `// CODE @lo..hi message`, then `//   @lo..hi label` per label.
+fn write_diagnostic(ctx: &Ctx, found: &Diagnostic, out: &mut List(u8)) Stop!void {
+    let alloc = ctx.alloc()
+    let (lo, hi) = if found.primary is Some(label) { offsets_of(label.at) } else { (0, 0) }
+    let head = fmt("// {} @{}..{} {}\n", found.code.text(), lo, hi, found.message)
+    out.extend_from_slice(message_of(alloc, head.to_string(alloc)))?
+    for label in found.labels {
+        let (from, to) = offsets_of(label.at)
+        let line = fmt("//   @{}..{} {}\n", from, to, label.text)
+        out.extend_from_slice(message_of(alloc, line.to_string(alloc)))?
+    }
+    Ok()
+}
+
+fn offsets_of(at: Pos) (u32, u32) {
+    match at {
+        .Rel(offsets) => (offsets.lo, offsets.hi),
+        .Abs(span) => (span.lo, span.hi),
+    }
+}
+
+// A fixture: optional type definitions, then sections separated by `====` lines, each a dump of a
+// typed tree, a `----` line, and the CIR it lowers to.  The text rebuilt with the CIR lowering
+// gives must be the fixture.  Every tree is read first, so that the trees outlive the text.
+fn expect_fixture(alloc: Allocator, text: []u8) !void {
+    defer var kit = Kit.init(alloc)?
+    let reading = kit.ctx()
+    defer _ = reading.finish()
+    defer var defs = Defs.init(alloc)
+    let body_at = find(text, "body b") ?? return Err(error.NoBody)
+    let header = text.slice(0, body_at) ?? ""
+    var reader = Reader.init(&reading, &kit.pool, &kit.decls, header)
+    if read_defs(&mut reader, &mut defs)? is None { return Err(error.BadDefinitions) }
+    defer var dumps = List([]u8).init(alloc)
+    split_sections(text.slice(body_at, text.len) ?? "", &mut dumps)?
+    var trees = List(Tree).init(alloc)
+    defer free_trees(trees)
+    defer var refusals = List(?[]u8).init(alloc)
+    for dump in dumps.as_slice() { read_section(alloc, &reading, &kit, dump, &mut trees, &mut refusals)? }
+    defer var rebuilt = List(u8).init(alloc)
+    rebuilt.extend_from_slice(header)?
+    var tree_at: usize = 0
+    for i in 0..dumps.len() {
+        if i > 0 { rebuilt.extend_from_slice(SECTION_END)? }
+        rebuilt.extend_from_slice(*(dumps.get(i) ?? continue))?
+        rebuilt.extend_from_slice(CIR_START)?
+        if *(refusals.get(i) ?? &None) is Some(refused) {
+            rebuilt.extend_from_slice(refused)?
+            continue
+        }
+        let tree = trees.get(tree_at) ?? return Err(error.Missing)
+        tree_at += 1
+        let ctx = kit.ctx()
+        let made = lowered(&ctx, &kit, &defs, tree, &mut rebuilt)
+        if ctx.finish() is Some(reason) {
+            let line = fmt("// stopped: {}\n", reason.what)
+            rebuilt.extend_from_slice(message_of(alloc, line.to_string(alloc)))?
+        } else {
+            made?
+        }
+    }
+    testing.expect_eq([]u8, text, rebuilt.as_slice())
+}
+
+// The line that ends a section's dump, and the one between sections.
+const CIR_START: []u8 = "----\n"
+const SECTION_END: []u8 = "====\n"
+
+// The dump of each section of `text`.
+fn split_sections(text: []u8, dumps: &mut List([]u8)) !void {
+    var rest = text
+    while rest.len > 0 {
+        let end = find(rest, SECTION_END) ?? rest.len
+        let section = rest.slice(0, end) ?? ""
+        let next = if end + SECTION_END.len < rest.len { end + SECTION_END.len } else { rest.len }
+        rest = rest.slice(next, rest.len) ?? ""
+        dumps.push(section.slice(0, find(section, CIR_START) ?? section.len) ?? "")?
+    }
+    Ok()
+}
+
+// Reads one dump: its tree, or the line saying why it was refused.
+fn read_section(
+    alloc: Allocator,
+    reading: &Ctx,
+    kit: &Kit,
+    dump: []u8,
+    trees: &mut List(Tree),
+    refusals: &mut List(?[]u8),
+) !void {
+    match read_tree(reading, kit, alloc, dump) {
+        Ok(tree) => {
+            if trees.try_push(tree) is Err((_, back)) {
+                back.deinit()
+                return Err(error.OutOfMemory)
+            }
+            refusals.push(None)?
+        },
+        Err(.Refused(refusal)) => {
+            let line = fmt("// refused: line {}: {}\n", refusal.line, refusal.what)
+            refusals.push(Some(message_of(alloc, line.to_string(alloc))))?
+        },
+        Err(_) => return Err(error.Unreadable),
+    }
+    Ok()
+}
+
+fn free_trees(trees: List(Tree)) void {
+    let rest = for tree in trees.drain() { tree.deinit() }
+    rest.free_empty()
+}
+
+// Where `needle` first stands in `text`.
+fn find(text: []u8, needle: []u8) ?usize {
+    if needle.len > text.len { return None }
+    for at in 0..text.len - needle.len + 1 {
+        if text.slice(at, at + needle.len) == Some(needle) { return Some(at) }
+    }
+    None
+}
+
+const CONTROL: []u8 = @embed_file("fixtures/control.txt")
+const PATTERNS: []u8 = @embed_file("fixtures/patterns.txt")
+
+test "control flow: counted loops, continue, break with a value, and/or, early return" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, CONTROL)?
+}
+
 const ADD: []u8 = @embed_file("fixtures/add.cir")
+const GENERATED: []u8 = @embed_file("fixtures/generated.cir")
 
 // Lowers `tree` (with no nominal facts) in a context of its own, which ends before the tree does,
 // and expects `expected`.
@@ -75,4 +231,26 @@ test "a straight-line body: parameters, a let with its storage, the tail into th
     let tree = add_tree(&kit, &built, alloc)?
     defer tree.deinit()
     expect_lowered(alloc, &kit, &tree, ADD)?
+}
+
+test "the generated tree of the benchmark lowers to a function that verifies" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let built = kit.ctx()
+    defer _ = built.finish()
+    let (tree, count) = generated(&kit, &built, alloc, 8)?
+    defer tree.deinit()
+    expect count > 50
+    let defs = Defs.init(alloc)
+    defer defs.deinit()
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var out = List(u8).init(alloc)
+    lowered(&ctx, &kit, &defs, &tree, &mut out)?
+    testing.expect_eq([]u8, GENERATED, out.as_slice())?
+}
+
+test "pattern sites: match, is in a condition, let-else, ?, ??, integer ranges, a linear subject" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, PATTERNS)?
 }
