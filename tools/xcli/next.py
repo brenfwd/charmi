@@ -73,8 +73,18 @@ def cmd_check(argv: list[str]) -> int:
 
 
 def cmd_build(argv: list[str]) -> int:
+    """Builds build/next/charmc and says so: a compile error fails the build and is followed by a verdict line."""
     os.makedirs(OUT_DIR, exist_ok=True)
-    return run([find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words(), *argv], cwd=PACKAGE)
+    step = [find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words(), *argv]
+    job = subprocess.run(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, check=False)
+    sys.stdout.write(job.stdout)
+    # an error line fails the build even when the compiler exits 0 for it
+    if job.returncode or ERROR_LINE.search(job.stdout):
+        print(f"x next build: FAILED (exit {job.returncode})", file=sys.stderr)
+        return job.returncode or 1
+    print(f"x next build: ok ({BINARY})")
+    return 0
 
 
 def source_dir(arg: str) -> str:

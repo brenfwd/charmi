@@ -21,6 +21,7 @@ import backend.link.plan.Roots
 import backend.link.report.ExternDecl
 import backend.link.report.Reported
 import backend.link.report.diagnose
+import base.ctx.Ctx
 import base.stop.Stop
 import diag.codes.Code
 import diag.diagnostic.Builder
@@ -42,6 +43,7 @@ pub const Linker = enum {
 /// passes the checks; otherwise the diagnostics are in `out`, their text in `alloc` (the job's
 /// memory), with `externs` naming the declarations an undefined function is reported at.
 pub fn link(
+    ctx: &Ctx,
     env: &Env,
     alloc: Allocator,
     plan: &Plan,
@@ -52,25 +54,31 @@ pub fn link(
 ) Stop!bool {
     defer let args = match linker {
         .Lld => lld_args(alloc, plan, roots)?,
-        .Driver(driver) => cc_args(alloc, plan, roots, driver)?,
+        .Driver(driver) => cc_args(ctx, alloc, plan, roots, driver)?,
     }
     defer var words = List([]u8).init(alloc)
-    args.slices(&mut words)?
+    args.slices(ctx, &mut words)?
     defer var printed = List(u8).init(alloc)
     let linked = match linker {
-        .Lld => run_lld(alloc, plan.kind, words.as_slice(), &mut printed)?,
+        .Lld => run_lld(ctx, alloc, plan.kind, words.as_slice(), &mut printed)?,
         .Driver(_) => run_driver(env, alloc, words.as_slice(), &mut printed)?,
     }
     if not linked {
-        defer let command = command_text(alloc, plan.kind, &linker, &args)?
+        defer let command = command_text(ctx, alloc, plan.kind, &linker, &args)?
         diagnose(alloc, plan.kind, command.as_slice(), printed.as_slice(), externs, out)?
         return Ok(false)
     }
-    checked(env, alloc, plan, roots, out)
+    checked(ctx, env, alloc, plan, roots, out)
 }
 
 // Runs lld in process; what it printed goes to `printed`.
-fn run_lld(alloc: Allocator, kind: Kind, words: [][]u8, printed: &mut List(u8)) Stop!bool {
+fn run_lld(
+    ctx: &Ctx,
+    alloc: Allocator,
+    kind: Kind,
+    words: [][]u8,
+    printed: &mut List(u8),
+) Stop!bool {
     let flavor = match kind {
         .StaticPie | .StaticExec => Flavor.Elf,
         .MachOExec => .MachO,
@@ -82,7 +90,9 @@ fn run_lld(alloc: Allocator, kind: Kind, words: [][]u8, printed: &mut List(u8)) 
         Err(.OutOfMemory) => Err(.OutOfMemory),
         // A plan's words hold no NUL, and a lost lld is a fact of this process, not of the
         // program: both are the compiler's failures.
-        Err(.InvalidArgument) | Err(.CannotRunAgain) => Err(.Bug),
+        Err(.InvalidArgument) | Err(.CannotRunAgain) => Err(
+            ctx.bug("link: lld refused a plan's words"),
+        ),
     }
 }
 
@@ -95,19 +105,24 @@ fn run_driver(env: &Env, alloc: Allocator, words: [][]u8, printed: &mut List(u8)
 }
 
 // The command as one line, for a diagnostic's note.
-fn command_text(alloc: Allocator, kind: Kind, linker: &Linker, args: &Args) Stop!List(u8) {
+fn command_text(ctx: &Ctx, alloc: Allocator, kind: Kind, linker: &Linker, args: &Args) Stop!List(
+    u8,
+) {
     var text = List(u8).init(alloc)
     errdefer text.deinit()
     if *linker is .Lld { text.extend_from_slice(kind.linker())? }
     for i in 0..args.len() {
         if text.len() > 0 { text.push(b' ')? }
-        text.extend_from_slice(args.get(i) ?? return Err(.Bug))?
+        text.extend_from_slice(
+            args.get(i) ?? return Err(ctx.bug("link: an argument the list does not hold")),
+        )?
     }
     Ok(text)
 }
 
 // Reads the written ELF executable back and checks it; true when it passes.
 fn checked(
+    ctx: &Ctx,
     env: &Env,
     alloc: Allocator,
     plan: &Plan,
@@ -115,7 +130,7 @@ fn checked(
     out: &mut List(Reported),
 ) Stop!bool {
     if plan.kind != .StaticPie and plan.kind != .StaticExec { return Ok(true) }
-    defer let path = plan.output(alloc, roots)?
+    defer let path = plan.output(ctx, alloc, roots)?
     let Some(bytes) = env.fs().read_file(alloc, path.as_slice()).ok() else {
         let message = message_of(
             alloc,

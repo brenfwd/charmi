@@ -40,8 +40,8 @@ Done, in `lower/startup.charmi` (what the native back end does for them is in `l
 - `x86.cpuid`, `x86.xgetbv`: inline `asm` (no `xsave` feature needed on the function).
 - Tests: `rules_test` (the IR of both targets) and `start_test` (the x86-64 back end's C side, run as a
   static-pie executable at `-O0` and `-O2`; skipped without the tools or LLVM-libc).
-- Open: a call of a C function by its own name is not expressible in CIR yet, so `start_test` gives the C
-  side's `start_prepare` the symbol the lowering makes for the declaration (`__asm__` label).
+- A body-less `declare fn` of the C convention is an `extern "c"` declaration: the lowering names it by its own
+  name (`Table.mark_extern`, spec 7.2), so the C side of `start_test` defines plain `start_prepare`.
 
 ## Invariants
 

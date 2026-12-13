@@ -59,3 +59,34 @@ class CheckTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def build_with(output: str, returncode: int) -> tuple[int, str, str]:
+    """Runs cmd_build with the compiler replaced; returns (status, stdout, stderr)."""
+    done = mock.Mock(stdout=output, returncode=returncode)
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(xnext, "find_fast_charmc", return_value="charmc"), \
+            mock.patch.object(xnext, "llvm_link_words", return_value=[]), \
+            mock.patch.object(xnext.os, "makedirs"), \
+            mock.patch.object(xnext.subprocess, "run", return_value=done), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        status = xnext.cmd_build([])
+    return status, out.getvalue(), err.getvalue()
+
+
+class BuildTest(unittest.TestCase):
+    def test_a_good_build_says_so(self):
+        status, out, _ = build_with("", 0)
+        self.assertEqual(status, 0)
+        self.assertIn("x next build: ok", out)
+
+    def test_a_compile_error_is_shown_and_fails_even_with_exit_zero(self):
+        status, out, err = build_with(BORROW_ERROR, 0)
+        self.assertEqual(status, 1)
+        self.assertIn(BORROW_ERROR, out)
+        self.assertIn("x next build: FAILED", err)
+
+    def test_a_failing_compiler_fails_the_build(self):
+        status, _, err = build_with("", 3)
+        self.assertEqual(status, 3)
+        self.assertIn("FAILED (exit 3)", err)

@@ -1,0 +1,355 @@
+// driver.build.build: the commands `check`, `build` and `run` on one file.
+//
+// Exports, each imported by name (`import driver.build.build.execute`): `execute`, `Mode`, `Task`.
+//
+// The file is a package of its own: named by the file's stem, its one root the file's directory,
+// the development profile, the host target.  `check` asks every function's checks and prints the
+// diagnostics; `build` compiles the program from its `main` (`driver.build.compile`), links it
+// (`driver.build.link`) and writes the executable by a temporary name and a rename; `run` builds
+// into a directory of its own, starts the executable and removes the directory.  The manifest,
+// the other flags and the other targets are the command table's (`cli`) and later milestones'.
+//
+// A stage that is not written stops with `Unimplemented`; `execute` says which on one line and
+// exits with 70, the status the corpus runner counts as "not yet supported".  A compiler bug is
+// said the same way and ends with 101.
+
+import backend.link.report.Reported
+import backend.lir.lower.push_decimal
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.ctx.StopReason
+import base.stop.Stop
+import driver.build.compile.compile
+import driver.build.link.link_program
+import driver.build.paths.dir_of
+import driver.build.paths.name_of
+import driver.build.paths.stem_of
+import driver.build.settings.settings_of
+import driver.build.toolchain.find_libc
+import driver.build.wire.WIRING
+import driver.cache.cache.NullCache
+import driver.session.base.Base
+import driver.session.inputs.Inputs
+import driver.session.inputs.Start
+import driver.session.report.Report
+import driver.session.session.Options
+import driver.session.session.Session
+import index.graph.PackageInput
+import index.lookup.RootSpec
+import jobs.pool.Config
+import jobs.pool.Pool
+import sema.queries.key.Item
+import source.fsloader.FsLoader
+import std.mem
+import std.process
+import std.process.Command
+import std.process.ExitStatus
+import std.thread
+
+/// What a command does with the program.
+pub const Mode = enum {
+    /// Report the errors, generate nothing.
+    Check,
+    /// Write the executable.
+    Build,
+    /// Build into a directory of its own and start the executable.
+    Run,
+}
+
+/// One command on one file.
+pub const Task = struct {
+    pub mode: Mode,
+    pub file: []u8,
+    /// Where `build` writes the executable (`-o`); `./STEM` when none.
+    pub output: ?[]u8,
+    /// The arguments `run` passes to the program.
+    pub args: [][]u8,
+}
+
+// The status of a command that is not implemented yet.
+const NOT_IMPLEMENTED: u8 = 70
+// The status of a compiler bug.
+const INTERNAL_ERROR: u8 = 101
+// The status of a command that found errors in the program, or could not finish.
+const FAILED: u8 = 1
+// What `run` makes its directory of.
+const RUN_DIR_PREFIX: []u8 = "/tmp/charmc-run-"
+
+/// Carries `task` out and returns the process's exit status; everything the user is told is
+/// printed to standard error.
+pub fn execute(env: &Env, task: &Task) u8 {
+    let alloc = env.allocator()
+    let stem = stem_of(task.file)
+    var manifest = List(u8).init(alloc)
+    defer manifest.deinit()
+    if manifest_text(stem, &mut manifest) is Err(_) { return INTERNAL_ERROR }
+    let made = settings_of(alloc, manifest.as_slice())
+    let Ok(settings) = made else {
+        env.eprintln("charmc: `{}` is not a name a package can have", stem)
+        return FAILED
+    }
+    defer settings.deinit()
+    // A source root is a directory the file's path starts with: `hello.charmi` is `./hello.charmi`.
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    if dir_of(task.file) == "." and not mem.starts_with(task.file, "./") {
+        if path.extend_from_slice("./").is_err() { return INTERNAL_ERROR }
+    }
+    if path.extend_from_slice(task.file).is_err() { return INTERNAL_ERROR }
+    let roots = [RootSpec { kind: .Own, dir: dir_of(path.as_slice()), mount: "", id: "" }]
+    let packages = [PackageInput { name: stem, roots: &roots, note: None, dev_dependencies: &[] }]
+    let starts = [Start { pkg: 0, path: path.as_slice() }]
+    let inputs = Inputs {
+        packages: &packages,
+        files: &starts,
+        modules: &[],
+        settings: &settings,
+        testing: false,
+        facts: false,
+    }
+    run_inputs(env, task, &inputs, alloc)
+}
+
+// The manifest of the one-file package named `stem`.
+fn manifest_text(stem: []u8, out: &mut List(u8)) Stop!void {
+    out.extend_from_slice("[package]\nname = \"")?
+    out.extend_from_slice(stem)?
+    out.extend_from_slice("\"\n")?
+    Ok()
+}
+
+// Opens the session over `inputs` and runs the command; a stop becomes a line and a status.
+fn run_inputs(env: &Env, task: &Task, inputs: &Inputs, alloc: Allocator) u8 {
+    let Ok(base) = Base.init() else { return INTERNAL_ERROR }
+    defer base.deinit()
+    let threads = thread.available_parallelism().truncate(u32)
+    let made = Pool.init(
+        alloc,
+        Config.for_threads(threads),
+        &base.symbols,
+        &base.cancel,
+        env.clock(),
+        None,
+    )
+    let Ok(made_pool) = made else { return INTERNAL_ERROR }
+    var pool = made_pool
+    defer pool.deinit()
+    let status = in_session(env, task, inputs, &base, &mut pool, alloc)
+    match status {
+        Ok(code) => code,
+        Err(stop) => report_stop(env, stop, Session.reason(&pool)),
+    }
+}
+
+// Says why a command stopped, on one line, and the status it ends with.
+fn report_stop(env: &Env, stop: Stop, reason: ?StopReason) u8 {
+    let what = if reason is Some(r) {
+        r.what
+    } else {
+        "a file outside every source root, or an unreadable one"
+    }
+    if stop == .Unimplemented {
+        env.eprintln("charmc: not implemented: {}", what)
+        return NOT_IMPLEMENTED
+    }
+    env.eprintln("charmc: internal error ({}): {}", stop, what)
+    INTERNAL_ERROR
+}
+
+fn in_session(
+    env: &Env,
+    task: &Task,
+    inputs: &Inputs,
+    base: &Base,
+    pool: &mut Pool,
+    alloc: Allocator,
+) Stop!u8 {
+    let loader = FsLoader.init(env.fs())
+    let cache = NullCache.init()
+    var session = Session.open(
+        alloc,
+        base,
+        inputs,
+        Options { wiring: WIRING },
+        pool,
+        &loader,
+        &cache,
+    )?
+    defer session.deinit()
+    match task.mode {
+        .Check => check(env, &mut session, pool, alloc),
+        .Build | .Run => build(env, task, base, &mut session, pool, alloc),
+    }
+}
+
+// Checks every function; the diagnostics go to standard error.
+fn check(env: &Env, session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!u8 {
+    var roots = List(Item).init(alloc)
+    defer roots.deinit()
+    session.functions(&mut roots)?
+    defer let report = session.check(pool, roots.as_slice())?
+    print_report(env, session, &report, alloc)
+}
+
+// Prints the diagnostics of `report`; 1 when it holds an error, else 0.
+fn print_report(env: &Env, session: &Session, report: &Report, alloc: Allocator) Stop!u8 {
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    session.render(report, &mut text)?
+    if text.len() > 0 { env.eprint("{}", text.as_slice()) }
+    if report.failed() { Ok(FAILED) } else { Ok(0) }
+}
+
+// Compiles the program and, with no error, writes and (for `run`) starts the executable.
+fn build(
+    env: &Env,
+    task: &Task,
+    base: &Base,
+    session: &mut Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+) Stop!u8 {
+    let outcome = compile(session, pool, alloc)?
+    let printed = print_report(env, session, &outcome.report, alloc)
+    let object = outcome.into_object()
+    let Some(bytes) = object else { return printed }
+    defer bytes.deinit()
+    let status = printed?
+    if status != 0 { return Ok(status) }
+    emit(env, task, base, bytes.as_slice(), alloc)
+}
+
+// The directory and the name of the executable `task` writes.
+const Place = struct {
+    dir: []u8,
+    name: []u8,
+}
+
+// Links `object` and moves the executable into place; `run` starts it.
+fn emit(env: &Env, task: &Task, base: &Base, object: []u8, alloc: Allocator) Stop!u8 {
+    let Ok(found) = find_libc(env, alloc) else { return Err(.Bug) }
+    let Some(libc) = found else {
+        env.eprintln("charmc: no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC")
+        return Ok(FAILED)
+    }
+    defer libc.deinit()
+    var scratch = List(u8).init(alloc)
+    defer scratch.deinit()
+    let place = place_of(task, &mut scratch)?
+    if task.mode == .Run and env.fs().create_dir_all(place.dir).is_err() {
+        env.eprintln("charmc: cannot make {}", place.dir)
+        return Ok(FAILED)
+    }
+    // The link's own context: a bug it meets is told here with its reason.
+    defer let scratch = Scratch.init(alloc)?
+    let ctx = Ctx.init(&scratch, &base.symbols, &base.cancel)
+    let linked = write_and_link(&ctx, env, place, libc.as_slice(), object, alloc)
+    let reason = ctx.finish()
+    if linked is Err(_) and reason is Some(why) {
+        env.eprintln("charmc: internal error: {}", why.what)
+    }
+    let status = linked?
+    if status != 0 or task.mode != .Run { return Ok(status) }
+    run_and_clean(env, task, place, alloc)
+}
+
+// Where the executable goes: `-o`, else `./STEM`; for `run`, a directory of the process's own.
+fn place_of(task: &Task, scratch: &mut List(u8)) Stop!Place {
+    if task.mode == .Run {
+        scratch.extend_from_slice(RUN_DIR_PREFIX)?
+        push_decimal(scratch, process.id() as u64)?
+        return Ok(Place { dir: scratch.as_slice(), name: stem_of(task.file) })
+    }
+    let out = task.output ?? stem_of(task.file)
+    Ok(Place { dir: dir_of(out), name: name_of(out) })
+}
+
+// Writes the object, links it by a temporary name and renames the executable into place; the
+// object and the temporary name are removed.  The link's diagnostics go to standard error.
+fn write_and_link(
+    ctx: &Ctx,
+    env: &Env,
+    place: Place,
+    libc: []u8,
+    object: []u8,
+    alloc: Allocator,
+) Stop!u8 {
+    let fs = env.fs()
+    var object_name = List(u8).init(alloc)
+    defer object_name.deinit()
+    object_name.extend_from_slice(place.name)?
+    object_name.extend_from_slice(".o")?
+    var temporary = List(u8).init(alloc)
+    defer temporary.deinit()
+    temporary.extend_from_slice(place.name)?
+    temporary.extend_from_slice(".tmp")?
+    let object_path = joined(alloc, place.dir, object_name.as_slice())?
+    defer object_path.deinit()
+    let temporary_path = joined(alloc, place.dir, temporary.as_slice())?
+    defer temporary_path.deinit()
+    let final_path = joined(alloc, place.dir, place.name)?
+    defer final_path.deinit()
+    if fs.write_file(object_path.as_slice(), object).is_err() {
+        env.eprintln("charmc: cannot write {}", object_path.as_slice())
+        return Ok(FAILED)
+    }
+    defer var reported = List(Reported).init(alloc)
+    let linked = link_program(
+        ctx,
+        env,
+        alloc,
+        libc,
+        place.dir,
+        object_name.as_slice(),
+        temporary.as_slice(),
+        &mut reported,
+    )
+    _ = fs.remove_file(object_path.as_slice())
+    for r in reported.as_slice() {
+        env.eprintln("error[{}]: {}", r.diagnostic.code.text(), r.diagnostic.message)
+    }
+    if not linked? {
+        _ = fs.remove_file(temporary_path.as_slice())
+        return Ok(FAILED)
+    }
+    if fs.rename(temporary_path.as_slice(), final_path.as_slice()).is_err() {
+        env.eprintln("charmc: cannot write {}", final_path.as_slice())
+        return Ok(FAILED)
+    }
+    Ok(0)
+}
+
+// `dir/name`.
+fn joined(alloc: Allocator, dir: []u8, name: []u8) Stop!List(u8) {
+    var path = List(u8).init(alloc)
+    errdefer path.deinit()
+    path.extend_from_slice(dir)?
+    path.push(b'/')?
+    path.extend_from_slice(name)?
+    Ok(path)
+}
+
+// Starts the executable of `place` with the task's arguments, removes it and its directory, and
+// gives the program's status (128 plus the signal for a program a signal ended).
+fn run_and_clean(env: &Env, task: &Task, place: Place, alloc: Allocator) Stop!u8 {
+    let exe = joined(alloc, place.dir, place.name)?
+    defer exe.deinit()
+    var words = List([]u8).init(alloc)
+    defer words.deinit()
+    words.push(exe.as_slice())?
+    for arg in task.args { words.push(arg)? }
+    let ended = env.spawner().status(alloc, &Command.init(words.as_slice()))
+    _ = env.fs().remove_file(exe.as_slice())
+    _ = env.fs().remove_dir(place.dir)
+    match ended {
+        Ok(ExitStatus.Exited(code)) => Ok(code),
+        Ok(ExitStatus.Signaled(signal)) => Ok((SIGNAL_BASE + signal).truncate(u8)),
+        Err(_) => {
+            env.eprintln("charmc: cannot start the program")
+            Ok(FAILED)
+        },
+    }
+}
+
+// The status a shell gives a program a signal ended, before the signal number.
+const SIGNAL_BASE: i32 = 128

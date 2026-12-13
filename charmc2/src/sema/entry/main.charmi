@@ -1,0 +1,150 @@
+// sema.entry.main: the program's `main` and the C entry that calls it.
+//
+// Exports, each imported by name (`import sema.entry.main.find_main`): `Main`, `Form`, `find_main`,
+// `c_main`, `ENTRY_NAME`.
+//
+// Specification 10.3.1 rule 1 gives a program the C entry `main(argc, argv, envp) c_int` that the
+// C library's `_start` calls, and rule 6 says what `main() void` and `main() i32` get: a direct
+// call, no `Env`, no leak check, the status the `i32` truncated to the C `int` (0 for `void`).
+// `c_main` writes exactly that function.  A `main` with an `Env` or a result with an error set
+// needs the standard library's start-up functions (rules 7 to 9) and stops as not implemented.
+//
+// The start-up module (rule 11) is not part of this entry yet: the main thread runs on the stack
+// the kernel gave it, and the executable is a fixed-address one that starts at `_start`.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import cir.func.Attrs
+import cir.func.Builder
+import cir.func.Function
+import cir.ids.PlaceId
+import cir.inst.Assign
+import cir.inst.Call
+import cir.types.Types
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.module_items.ModuleItems
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import types.key.FnKey
+import types.key.FnValue
+import types.key.I32
+import types.key.IntValue
+import types.key.Param
+import types.key.TypeId
+import types.key.USIZE
+import types.key.VOID
+import types.key.ValueId
+
+/// The symbol of the C entry.
+pub const ENTRY_NAME: []u8 = "main"
+// The path the entry function is named by: the start-up module's package and module.
+const PACKAGE: []u8 = "charmi"
+const MODULE: []u8 = "start"
+
+/// What a program's `main` returns.
+pub const Form = enum {
+    /// `main() void`: the status is 0.
+    Plain,
+    /// `main() i32`: the status is the value.
+    Status,
+}
+
+/// The `main` of a program.
+pub const Main = struct {
+    pub decl: DeclId,
+    pub form: Form,
+    /// Its `fn` type.
+    pub ty: TypeId,
+}
+
+/// The `main` function of `module`, when it has one of a form 10.3.1 rule 6 covers.  A `main`
+/// of another form stops as not implemented.
+pub fn find_main(db: &Db(Host), module: DeclId) Stop!?Main {
+    let items = db.get(ModuleItems, DeclKey.from(module))?
+    let host = db.host()
+    for named in items.names {
+        if host.symbols.text(named.name) != "main" or named.kind != .Fn { continue }
+        let sig = db.get(Signature, DeclKey.from(named.decl))?
+        let ty = sig.fn_type(host, db.ctx())?
+            ?? return Err(db.ctx().unimplemented("a generic main"))
+        let result = sig.result ?? return Err(db.ctx().unimplemented("a generic main"))
+        if sig.params.len != 0 or sig.form != .Plain or not sig.has_body {
+            return Err(db.ctx().unimplemented("a main with parameters or an inferred error set"))
+        }
+        let form = if result == VOID {
+            Form.Plain
+        } else if result == I32 {
+            Form.Status
+        } else {
+            return Err(db.ctx().unimplemented("a main that returns a value other than i32"))
+        }
+        return Ok(Some(Main { decl: named.decl, form, ty }))
+    }
+    Ok(None)
+}
+
+/// The C entry `main(argc: i32, argv: usize, envp: usize) i32` that calls `main` and returns
+/// its status.
+pub fn c_main(ctx: &Ctx, host: &Host, types: &Types, main: Main) Stop!Function {
+    let name = entry_value(ctx, host)?
+    var attrs = Attrs.plain()
+    attrs.conv = .C
+    attrs.export_name = Some(ctx.symbols.intern(ENTRY_NAME)?)
+    var b = Builder.init(ctx, name, attrs)
+    if fill(ctx, host, &mut b, main) is Err(stop) {
+        b.abandon()
+        return Err(stop)
+    }
+    b.finish(types)
+}
+
+// The function reference the entry is named by: `charmi.start::main` of the entry's C type.
+fn entry_value(ctx: &Ctx, host: &Host) Stop!ValueId {
+    let symbols = ctx.symbols
+    let root = host.decls.intern(symbols, None, Segment.root(symbols.intern(PACKAGE)?))?
+    let module = host.decls.intern(symbols, Some(root), Segment.module(symbols.intern(MODULE)?))?
+    let decl = host.decls.intern(symbols, Some(module), Segment.item(symbols.intern(ENTRY_NAME)?))?
+    let ty = entry_type(ctx, host)?
+    host.pool.intern_value(ctx, host.decls, .Fn(FnValue { ty, target: .Decl(decl) }))
+}
+
+// `extern "c" fn(i32, usize, usize) i32`.
+fn entry_type(ctx: &Ctx, host: &Host) Stop!TypeId {
+    let params = [
+        Param { ty: I32, escape: .May },
+        Param { ty: USIZE, escape: .May },
+        Param { ty: USIZE, escape: .May },
+    ]
+    host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
+        params: &params,
+        result: I32,
+        conv: .C,
+        variadic: false
+    }))
+}
+
+// The entry's body: the call of `main`, and the status in the result.
+fn fill(ctx: &Ctx, host: &Host, b: &mut Builder, main: Main) Stop!void {
+    for ty in [I32, USIZE, USIZE] { _ = b.param(ty, None, false, None)? }
+    let result = b.result(I32)?
+    let status = b.place(result)?
+    let block = b.block()?
+    b.switch_to(block)?
+    let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: main.ty,
+        target: .Decl(main.decl)
+    }))?
+    let dst: ?PlaceId = match main.form {
+        .Status => Some(status),
+        .Plain => None,
+    }
+    _ = b.push(.Call(Call { dst, callee: .Direct(callee), args: &[] }), None)?
+    if main.form == .Plain {
+        let zero = host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: I32, bits: 0 }))?
+        _ = b.push(.Assign(Assign { dst: status, src: .Const(zero) }), None)?
+    }
+    b.end(.Return, None)
+}
