@@ -1,0 +1,144 @@
+// sema.decl.items: the `module_items` query, what a module declares.
+//
+// Exports, each imported by name (`import sema.decl.items.module_items`): `module_items`,
+// `vis_of`.
+//
+// It reads `module_index` and nothing else: the module's `FileIndex` and its resolved imports are
+// a function of that input.  The names are the module-level entries of the index in source order
+// (functions, constants, `extern` functions); an entry that repeats an earlier name was reported by
+// the index (N0002) and is left out.  Tests, benches and fuzz blocks are the unnamed items.  The
+// imports are the module graph's resolutions in the order of the file's imports, with the
+// visibility written before each:
+//
+// - `import a.b` and `import a.b as c`: the module, bound to its last name or the alias;
+// - `import a.b.Item`: the item's path under the module, bound to its name;
+// - `import a.b.*` of a module: the module, binding every public name (`binds` is `None`);
+// - `import a.*` of a package directory: one import per module of the directory, each bound to
+//   its last name;
+// - an import the graph could not resolve (it reported why) is left out.
+//
+// Items made by a module-level `comptime` block or macro call need the interpreter (`expansion`,
+// `const_value`); until it exists such a module stops with `Unimplemented`.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import base.sym.Sym
+import index.entry.EntryId
+import index.entry.Vis
+import index.file.FileIndex
+import index.resolved.Resolved
+import sema.decl.written.entry_decl
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.module_index.ModuleIndex
+import sema.queries.module_items.Import
+import sema.queries.module_items.Items
+import sema.queries.module_items.NamedItem
+import sema.query.db.Db
+import syntax.tree.ItemId
+import syntax.tree.Syntax
+import syntax.view.Decl
+import syntax.view.VisView
+
+/// The declarations of the module `key`; an empty module for a declaration that is no module.
+pub fn module_items(db: &Db(Host), key: &DeclKey) Stop!Items {
+    if (*db.get(ModuleIndex, *key)?) is None { return Ok(Items.empty()) }
+    let host = db.host()
+    let ctx = db.ctx()
+    let module = key.id
+    let Some(index) = host.modules.index_of(module) else { return Ok(Items.empty()) }
+    if index.deferred().len > 0 {
+        return Err(ctx.unimplemented("items made by a module-level `comptime` block or macro call"))
+    }
+    var names = List(NamedItem).init(db.keep())
+    errdefer names.deinit()
+    var unnamed = List(DeclId).init(db.keep())
+    errdefer unnamed.deinit()
+    for (i, entry) in index.entries().enumerate() {
+        if entry.parent is Some(_) or entry.duplicate { continue }
+        let id = EntryId.try_from(i.truncate(u32)) ?? return Err(ctx.bug("an entry number"))
+        let decl = entry_decl(host, ctx, index, module, id)?
+        match entry.kind {
+            .Fn | .Const | .ExternFn => {
+                names.push(NamedItem {
+                    name: entry.segment.name,
+                    decl,
+                    kind: entry.kind,
+                    vis: entry.vis
+                })?
+            },
+            .Test | .Bench | .Fuzz => unnamed.push(decl)?,
+            .Family | .Closure | .LocalConst | .TypeBody => {},
+        }
+    }
+    let imports = imports_of(db, module, index)?
+    Ok(Items { names: names.leak(), unnamed: unnamed.leak(), imports })
+}
+
+// The imports of `module`, in session memory.
+fn imports_of(db: &Db(Host), module: DeclId, index: &FileIndex) Stop![]Import {
+    let host = db.host()
+    var imports = List(Import).init(db.keep())
+    errdefer imports.deinit()
+    let Some(id) = host.graph.find(module) else { return Ok(imports.leak()) }
+    let resolved = host.graph.imports_of(id)
+    if resolved.len == 0 { return Ok(imports.leak()) }
+    let syn = host.items.file_syntax(db.job(), index.file)?
+    for (i, written) in index.imports().enumerate() {
+        let Some(found) = resolved.get(i) else { break }
+        add_import(host, &mut imports, found, written_vis(syn, written.item))?
+    }
+    Ok(imports.leak())
+}
+
+// Appends what one resolved import binds.
+fn add_import(host: &Host, imports: &mut List(Import), found: &Resolved, vis: Vis) Stop!void {
+    let graph = host.graph
+    match found.target {
+        .Module(id) => imports.push(Import {
+            target: graph.module(id).decl,
+            binds: found.bound,
+            vis
+        })?,
+        .Item(item) => {
+            let target = host.decls.intern(
+                host.symbols,
+                Some(graph.module(item.module).decl),
+                Segment.item(item.name),
+            )?
+            imports.push(Import { target, binds: Some(item.name), vis })?
+        },
+        .ModuleGlob(id) => imports.push(Import {
+            target: graph.module(id).decl,
+            binds: None,
+            vis
+        })?,
+        .PackageGlob(run) => {
+            for each in graph.glob_modules(run) {
+                let decl = graph.module(each).decl
+                let name: Sym = host.decls.segment(decl).name
+                imports.push(Import { target: decl, binds: Some(name), vis })?
+            }
+        },
+        .Unresolved => {},
+    }
+    Ok()
+}
+
+// The visibility written before the top-level item `item` of `syn`.
+fn written_vis(syn: Syntax, item: ItemId) Vis {
+    let Some(found) = syn.items().get(item.raw() as usize) else { return .Private }
+    let decl = Decl.from(syn, found.root)
+    let Some(view) = decl.vis() else { return .Private }
+    vis_of(&view)
+}
+
+/// The visibility a `pub ..` writes.
+pub fn vis_of(view: &VisView) Vis {
+    match view.scope() {
+        .Pub => .Pub,
+        .Package => .Package,
+        .Test => .Test,
+    }
+}

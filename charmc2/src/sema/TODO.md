@@ -66,8 +66,8 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   shared context (pool, declarations, module graph, settings); `Db(Host)` is the per-job handle that holds the
   asking computation's frame stack.  A compute function is `fn(db: &Db(Host), key: &Q.Key) Stop!Q.Result` and
   asks through `db.get(Q, key)`.  It may not hand its `get`s to jobs it spawns.
-- A query declaration is a type (`Key`, `Result`, `NAME`, `SLOT`, `STORE`, `VERSION`, and the hooks
-  `fingerprint`, `save_key`, `load_key`, `recover`, `save`/`load`).  All declarations live in `sema/queries/`
+- A query declaration is a type (`Key`, `Result`, `KeyCodec`, `INFO`, and the hooks `fingerprint`,
+  `recover`, `save`/`load`; `sema.query.decl`).  All declarations live in `sema/queries/`
   (declarations only, no compute functions), which every stage may import; a stage registers its compute
   function with `engine.provide(Q, f)`.  This is how a stage asks for a result a later stage computes.
 - Cycles: every member of a cycle gets the result of its declaration's `recover(db, &key, &Cycle)` and nothing
@@ -115,3 +115,17 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   `Evaluator` (a compile-time region of a body: lowered, run in `interp`, frozen).  `body/` owns `checked`.
 - A template's compile-time type parameter is `types.key.TypeKey.Param`; `member` answers from its bound.
 - A view (`dyn`) is never stored in `Host` or in anything shared: the checker's views live in the job's `Cx`.
+
+## Left by sema/resolve and sema/tyexpr (their TODO.md files are done)
+
+- Hygiene: `lookup` does not yet start a name a macro wrote in the macro definition's scope
+  (section 6.4); it waits for `index/`'s expansion contexts and the macro slice.
+- `visible` has no destructuring rule for linear types yet (`TypeDecl.destructure` exists now); the
+  pattern checker of `sema/body` asks it.
+- `member` of a type on the type (`T.size`, `T.fields`): no reflection-member table exists in
+  `sema/builtin`; until `sema/comptime` adds one these are `none missing`.
+- `member` of a variant has no visibility of its own (`pub(test)` variants): `TypeDecl` has none.
+- The well-formedness rules of chapter 3 that need the type's facts (what may be an array element,
+  an option payload, a compile-time-only type at run time) are the checker's, with `types.facts`.
+- A type nested deeper than `tyexpr.site.NESTING` (32) stops the computation (`Exhausted`) instead
+  of a diagnostic at the type.

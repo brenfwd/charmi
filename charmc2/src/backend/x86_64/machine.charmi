@@ -1,0 +1,259 @@
+// backend.x86_64.machine: x86-64 as a `backend.native.machine.Machine`.
+//
+// Exports, each imported by name (`import backend.x86_64.machine.X86`): `X86`, `baseline_caps`.
+//
+// The machine of a build is `X86.init(features)`: the baseline instruction set every x86-64 CPU
+// has, SSE2 for floating point, plus what `features` enables (`popcnt`, `lzcnt`, `bmi` for
+// `tzcnt`, `fma`, and `ibt`, which puts `endbr64` at every function entry).  Which optional LIR
+// groups it encodes (`baseline_caps`): narrow, checked, count, rotate, bswap, umulh and carry
+// always; popcnt and fma with their features.  Saturating and unsigned conversions and the
+// IEEE 754-2019 minimum and maximum are expanded by the legalizer: SSE2's `cvttsd2si`, `minsd`
+// and `maxsd` do not have their meaning.
+//
+// Registers (`out` numbers them): the allocator may use every general-purpose register but
+// `rsp`, `rbp` (always the frame pointer) and `r11`, and `xmm0` to `xmm14`; `r11` and `xmm15`
+// are the scratch registers of the instruction encoders.  Both conventions, C and Charmi's own,
+// use the System V registers (`backend.x86_64.registers.SysV`): a result returned in memory is
+// an ordinary integer argument, so neither has an `Sret` register.
+//
+// Tests: every LIR fixture is compiled by three machines (with the host's features, the
+// baseline, and the baseline without any optional group), linked statically against LLVM-libc
+// and run on the processor (`run_test`, through `harness`).  The run corpus reaches this machine
+// through the driver, which links whole programs.
+//
+// The work is split by kind of instruction: `constrain` says what the allocator must respect,
+// `lower_int`, `lower_float`, `lower_memory` and `lower_control` write the code, `frame` the
+// prologue, the epilogue, the moves and the trap stubs.
+
+import backend.lir.caps.Capabilities
+import backend.lir.caps.Capability
+import backend.lir.function.Function
+import backend.lir.function.TrapSite
+import backend.lir.inst.Class
+import backend.lir.inst.Inst
+import backend.native.emit.Emit
+import backend.native.machine.Constraints
+import backend.native.machine.ConvRegs
+import backend.native.machine.Frame
+import backend.native.machine.PReg
+import backend.native.machine.RegFile
+import backend.native.machine.RegSet
+import backend.native.sink.Fixup
+import backend.native.sink.Sink
+import backend.x86_64.constrain.constrain_inst
+import backend.x86_64.frame
+import backend.x86_64.lower.lower_inst
+import backend.x86_64.out.patch_branch
+import backend.x86_64.out.preg_of_gpr
+import backend.x86_64.out.preg_of_xmm
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.SysV
+import backend.x86_64.registers.Xmm
+import base.ctx.Ctx
+import base.stop.Stop
+import std.testing.expect
+import targets.features.Feature
+import targets.features.Features
+
+// The integer registers in the order the allocator tries them: the caller-saved ones first, the
+// fixed registers of division and shifts (`rax`, `rdx`, `rcx`) late among them.
+const INT_ORDER: [13]PReg = [
+    p(Gpr.Rsi),
+    p(.Rdi),
+    p(.R8),
+    p(.R9),
+    p(.R10),
+    p(.Rax),
+    p(.Rdx),
+    p(.Rcx),
+    p(.Rbx),
+    p(.R12),
+    p(.R13),
+    p(.R14),
+    p(.R15),
+]
+const FLOAT_ORDER: [15]PReg = [
+    x(Xmm.Xmm0),
+    x(.Xmm1),
+    x(.Xmm2),
+    x(.Xmm3),
+    x(.Xmm4),
+    x(.Xmm5),
+    x(.Xmm6),
+    x(.Xmm7),
+    x(.Xmm8),
+    x(.Xmm9),
+    x(.Xmm10),
+    x(.Xmm11),
+    x(.Xmm12),
+    x(.Xmm13),
+    x(.Xmm14),
+]
+const INT_ARGS: [6]PReg = [p(Gpr.Rdi), p(.Rsi), p(.Rdx), p(.Rcx), p(.R8), p(.R9)]
+const INT_RESULTS: [2]PReg = [p(Gpr.Rax), p(.Rdx)]
+const FLOAT_ARGS: [8]PReg = [
+    x(Xmm.Xmm0),
+    x(.Xmm1),
+    x(.Xmm2),
+    x(.Xmm3),
+    x(.Xmm4),
+    x(.Xmm5),
+    x(.Xmm6),
+    x(.Xmm7),
+]
+const FLOAT_RESULTS: [2]PReg = [x(Xmm.Xmm0), x(.Xmm1)]
+// The allocatable registers a callee preserves (`rbp` is never allocated).
+const KEPT: [5]PReg = [p(Gpr.Rbx), p(.R12), p(.R13), p(.R14), p(.R15)]
+
+fn p(reg: Gpr) PReg { preg_of_gpr(reg) }
+
+fn x(reg: Xmm) PReg { preg_of_xmm(reg) }
+
+// The System V registers, which both conventions use.
+fn sysv() ConvRegs {
+    ConvRegs {
+        int_args: &INT_ARGS,
+        float_args: &FLOAT_ARGS,
+        int_results: &INT_RESULTS,
+        float_results: &FLOAT_RESULTS,
+        sret: None,
+        callee_saved: RegSet.from(&KEPT),
+    }
+}
+
+/// The optional LIR groups x86-64 encodes on a CPU with `features`.
+pub fn baseline_caps(features: Features) Capabilities {
+    var caps = Capabilities
+        .none()
+        .with(.Narrow)
+        .with(.Checked)
+        .with(.Count)
+        .with(.Rotate)
+        .with(.Bswap)
+        .with(.Umulh)
+        .with(.Carry)
+    if features.has(.Popcnt) { caps = caps.with(.Popcnt) }
+    if features.has(.Fma) { caps = caps.with(.Fma) }
+    caps
+}
+
+/// The x86-64 machine for a CPU with `features`, encoding the optional groups `caps`.
+pub const X86 = struct {
+    pub features: Features,
+    pub caps: Capabilities,
+
+    /// The machine of a build: the groups the CPU's features allow.
+    pub fn init(features: Features) X86 { X86 { features, caps: baseline_caps(features) } }
+
+    /// The same machine encoding only the groups of `caps` it can (the others are expanded), as
+    /// the tests use it to run each expansion on the processor.
+    pub fn with_caps(self: X86, caps: Capabilities) X86 {
+        var kept = caps
+        for group in ALL_GROUPS {
+            if not self.caps.has(group) { kept = kept.without(group) }
+        }
+        X86 { features: self.features, caps: kept }
+    }
+
+    /// The registers of the allocator and of the System V convention.
+    pub fn registers(self: &X86) RegFile {
+        _ = self
+        RegFile { int_order: &INT_ORDER, float_order: &FLOAT_ORDER, c: sysv(), charmi: sysv() }
+    }
+
+    /// The groups the machine encodes.
+    pub fn capabilities(self: &X86) Capabilities { self.caps }
+
+    /// 16 bytes, as System V says.
+    pub fn stack_align(self: &X86) u32 {
+        _ = self
+        16
+    }
+
+    /// See `backend.x86_64.constrain`.
+    pub fn constrain(self: &X86, f: &Function, inst: &Inst, c: &mut Constraints) void {
+        constrain_inst(self.features, f, inst, c)
+    }
+
+    /// See `backend.x86_64.lower`.
+    pub fn encode(
+        self: &X86,
+        ctx: &Ctx,
+        f: &Function,
+        @noescape e: &mut Emit,
+        inst: &Inst,
+    ) Stop!void {
+        lower_inst(self.features, ctx, f, e, inst)
+    }
+
+    /// A copy between two registers of `class`'s bank.
+    pub fn move(self: &X86, sink: &mut Sink, class: Class, dst: PReg, src: PReg) Stop!void {
+        frame.move(sink, self.features, class, dst, src)
+    }
+
+    /// A store of a register to its spill slot.
+    pub fn spill(self: &X86, sink: &mut Sink, class: Class, offset: i32, src: PReg) Stop!void {
+        frame.spill(sink, self.features, class, offset, src)
+    }
+
+    /// A load of a register from its spill slot.
+    pub fn reload(self: &X86, sink: &mut Sink, class: Class, dst: PReg, offset: i32) Stop!void {
+        frame.reload(sink, self.features, class, dst, offset)
+    }
+
+    /// See `backend.x86_64.frame.prologue`.
+    pub fn prologue(self: &X86, sink: &mut Sink, f: &Frame) Stop!u32 {
+        frame.prologue(sink, self.features, f)
+    }
+
+    /// See `backend.x86_64.frame.epilogue`.
+    pub fn epilogue(self: &X86, sink: &mut Sink, f: &Frame) Stop!void {
+        frame.epilogue(sink, self.features, f)
+    }
+
+    /// See `backend.x86_64.frame.trap_stub`.
+    pub fn trap_stub(self: &X86, sink: &mut Sink, f: &Function, site: TrapSite) Stop!void {
+        _ = f
+        frame.trap_stub(sink, self.features, site)
+    }
+
+    /// See `backend.x86_64.out.patch_branch`.
+    pub fn patch(self: &X86, code: []mut u8, fixup: Fixup, target: u32) bool {
+        _ = self
+        patch_branch(code, fixup, target)
+    }
+}
+
+const ALL_GROUPS: [12]Capability = [
+    Capability.Narrow,
+    .Checked,
+    .Saturate,
+    .Unsigned,
+    .Count,
+    .Popcnt,
+    .Rotate,
+    .Bswap,
+    .Umulh,
+    .Carry,
+    .MinMax,
+    .Fma,
+]
+
+test "the allocator never sees the stack, frame or scratch registers" {
+    let file = X86.init(Features.empty()).registers()
+    let all = file.allocatable()
+    expect not all.has(p(.Rsp)) and not all.has(p(.Rbp)) and not all.has(p(.R11))
+    expect not all.has(x(.Xmm15)) and all.has(x(.Xmm14)) and all.has(p(.R15))
+    expect file.c.callee_saved.has(p(.Rbx)) and not file.c.callee_saved.has(p(.Rax))
+    expect SysV.int_arg(2) == Some(Gpr.Rdx) and *(file.c.int_args.get(2) ?? &PReg.MIN) == p(.Rdx)
+}
+
+test "the groups follow the features" {
+    let plain = X86.init(Features.empty())
+    expect plain.caps.has(.Narrow) and not plain.caps.has(.Popcnt) and not plain.caps.has(.Fma)
+    expect not plain.caps.has(.MinMax) and not plain.caps.has(.Unsigned)
+    let rich = X86.init(Features.init(&[Feature.Popcnt, .Fma]))
+    expect rich.caps.has(.Popcnt) and rich.caps.has(.Fma)
+    expect not plain.with_caps(Capabilities.all()).caps.has(.Popcnt)
+    expect rich.with_caps(Capabilities.none()).caps.is_empty()
+}

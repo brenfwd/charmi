@@ -93,6 +93,7 @@ import sema.tt.tree.Ref
 import sema.tt.tree.Source
 import sema.tt.tree.Target
 import sema.tt.tree.Tree
+import std.mem
 import std.testing
 import types.key.BOOL
 import types.key.ERROR
@@ -139,6 +140,21 @@ pub const Builder = linear struct {
         let Builder { ctx, made, record_refs: _ } = self
         var tree = made
         let checked = check_body(ctx, &tree, &main)
+        let stored = if checked is Ok(_) { tree.set_body(MAIN_BODY, main) } else { checked }
+        if stored is Err(stop) {
+            tree.deinit()
+            return Err(stop)
+        }
+        Ok(tree)
+    }
+
+    /// Finishes the tree made so far like `finish` and goes on with an empty tree in `alloc`: one
+    /// builder makes several trees in turn (the trees of a body's compile-time regions).
+    pub fn finish_next(@noescape self: &mut Builder, main: Body, alloc: Allocator) Stop!Tree {
+        let fresh = Builder.init(self.ctx, alloc, self.record_refs)?
+        let Builder { ctx: _, made, record_refs: _ } = fresh
+        var tree = mem.replace(Tree, &mut self.made, made)
+        let checked = check_body(self.ctx, &tree, &main)
         let stored = if checked is Ok(_) { tree.set_body(MAIN_BODY, main) } else { checked }
         if stored is Err(stop) {
             tree.deinit()
@@ -710,21 +726,64 @@ fn sample(b: &mut Builder) Stop!NodeId {
     every_control(b, x, place, value)
 }
 
-// Builds the sample and finishes it; whether the finished tree says what was built.
-fn finished_sample(ctx: &Ctx, alloc: Allocator) Stop!bool {
+// The name of the first check in `checks` that does not hold; "" when each holds.
+fn first_failed(checks: [](bool, []u8)) []u8 {
+    for (holds, name) in checks {
+        if not holds { return name }
+    }
+    ""
+}
+
+// Builds the sample and finishes it; the first thing the finished tree says differently from
+// what was built, "" when it says each as built.
+fn finished_sample(ctx: &Ctx, alloc: Allocator) Stop![]u8 {
     var b = Builder.init(ctx, alloc, false)?
     errdefer b.abandon()
     let root = sample(&mut b)?
     let main = Body { name: 1, params: Run(LocalId).init(0, 1), result: I32, root, closure: None }
     let tree = b.finish(main)?
     defer tree.deinit()
-    let marked = tree.lowerable() and not tree.is_template() and tree.has_in_comptime()
-    let bodies = *tree.body(MAIN_BODY) == main and
-        tree.body_ids().len == 2 and
-        tree.closure_body(U8) == Some(1) and
-        tree.closure_body(I32) is None
-    let locals = tree.local(0).kind == .Named and tree.local(1).kind == .Subject
-    Ok(marked and bodies and locals and tree.label_count() == 1)
+    let checks: [_](bool, []u8) = [
+        (tree.lowerable(), "lowerable"),
+        (not tree.is_template(), "not a template"),
+        (tree.has_in_comptime(), "has `InComptime`"),
+        (*tree.body(MAIN_BODY) == main, "the main body"),
+        (tree.body_ids().len == 2, "two bodies"),
+        (tree.closure_body(U8) == Some(1), "the closure's body"),
+        (tree.closure_body(I32) is None, "no body for a type without a closure"),
+        (tree.local(0).kind == .Named, "local 0 is named"),
+        (tree.local(1).kind == .Subject, "local 1 is a subject"),
+        (tree.label_count() == 1, "one label"),
+    ]
+    Ok(first_failed(&checks))
+}
+
+// The sample's own body, whose value is `root`.
+fn sample_body(root: NodeId) Body {
+    Body { name: 1, params: Run(LocalId).init(0, 1), result: I32, root, closure: None }
+}
+
+// Builds the sample twice with one builder, finishing the first tree with `finish_next`: both
+// trees say what was built, and the second starts empty.
+fn sample_twice(ctx: &Ctx, alloc: Allocator) Stop!bool {
+    var b = Builder.init(ctx, alloc, false)?
+    errdefer b.abandon()
+    let first_root = sample(&mut b)?
+    let first = b.finish_next(sample_body(first_root), alloc)?
+    defer first.deinit()
+    let fresh = b.tree().node_ids().len == 0 and b.tree().body_ids().len == 1
+    let second_root = sample(&mut b)?
+    let second = b.finish(sample_body(second_root))?
+    defer second.deinit()
+    Ok(fresh and first.node_ids().len == second.node_ids().len and first.lowerable())
+}
+
+test "one builder makes several trees in turn" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let said = sample_twice(&ctx, alloc)
+    expect ctx.finish() is None
+    expect said is Ok(true)
 }
 
 test "the tree gives back every node, pattern and decision as it was given" (alloc: Allocator) {
@@ -733,7 +792,7 @@ test "the tree gives back every node, pattern and decision as it was given" (all
     let said = finished_sample(&ctx, alloc)
     let reason = ctx.finish()
     expect reason is None
-    expect said is Ok(true)
+    testing.expect_eq([]u8, "", said.ok() ?? return Err(testing.fail("the sample was refused")))?
 }
 
 // What the tree says after an `Error` node, a template-only node and an expansion were made.

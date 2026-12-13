@@ -1,0 +1,587 @@
+// sema.lower.lowerer: the state of lowering one body of a typed tree to one CIR function.
+//
+// Exports, each imported by name (`import sema.lower.lowerer.Lowerer`): `Lowerer`, `Deep`,
+// `Dst`, `Frame`, `NESTING`.
+//
+// A `Lowerer` holds the CIR builder and what lowering keeps while it walks: the CIR local of
+// each tree local (made when its binding is reached), the places that a pattern site's subject
+// stands for, the span of each piece of syntax, the scopes and the loops being lowered.  The
+// walk itself is in the other modules of this directory; they take a `&mut Lowerer`.
+//
+// Code after a diverging node has no open block: `push`, `end` and the storage markers write
+// nothing then, so such code costs nothing and is not in the function.  A block that is made and
+// never reached is ended `Unreachable` when the function is finished.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Attrs
+import cir.func.Builder
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.DeferId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.OriginId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.inst.CaseArm
+import cir.inst.Deferred
+import cir.inst.Inst
+import cir.inst.IntArm
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.inst.Terminator
+import cir.types.Types
+import diag.diagnostic.Diagnostic
+import sema.lower.input.Input
+import sema.lower.scope.Scopes
+import sema.tt.ids.BodyId
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId as TtLocal
+import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.ids.SourceId
+import sema.tt.tree.Tree
+import std.mem
+import syntax.tree.Node
+import types.key.IntValue
+import types.key.TypeId
+import types.key.VOID
+import types.key.ValueId
+
+/// How deep the recursive walk of a tree may nest before lowering gives up (`Stop.Exhausted`).
+pub const NESTING: u32 = 400
+
+/// The errors of the walk: the compiler's own, and a tree nested deeper than `NESTING`.
+pub const Deep = enum {
+    StackExhausted,
+    @from Stop(Stop),
+    @from(AllocError) OutOfMemory,
+}
+
+/// Where a value goes.
+pub const Dst = enum {
+    /// Into this place.
+    Place(PlaceId),
+    /// Nowhere: the node is evaluated for its effects.
+    Discard,
+}
+
+/// A loop being lowered: where `break` and `continue` go.
+pub const Frame = struct {
+    /// The block `continue` goes to.
+    pub next: BlockId,
+    /// The block after the loop.
+    pub exit: BlockId,
+    /// The scopes open around the loop: `break` and `continue` leave the ones above.
+    pub depth: u32,
+    /// Where the value of a `break` goes.
+    pub dst: Dst,
+}
+
+/// One body being lowered.
+pub const Lowerer = linear struct {
+    pub ctx: &Ctx,
+    pub tree: &Tree,
+    pub types: &Types,
+    pub input: &Input,
+    pub mut b: Builder,
+    pub body: BodyId,
+    /// `@in_comptime()` is `true`: the interpreter's copy.
+    pub mut in_comptime: bool,
+    /// The `unsafe` blocks the walk is inside.
+    pub mut unsafe_depth: u32,
+    /// The function's result local.
+    pub mut result: LocalId,
+    /// The closure value a closure's body reads its captures from (through the reference its
+    /// function takes it by).
+    pub mut closure: ?PlaceId,
+    /// The closure a linear closure's function takes by value: what its captures leave of it is
+    /// consumed at each return (`sema.lower.exit.end_closure`).
+    pub mut owned_closure: ?PlaceId,
+    pub mut scopes: Scopes,
+    pub mut diagnostics: List(Diagnostic),
+    /// The statement temporaries alive, innermost last (`sema.lower.exit.end_temps`).
+    pub mut temps: List(LocalId),
+    /// The `let` initializers being lowered: their temporaries live to the block's end.
+    pub mut in_let: u32,
+    /// While a deferred group is written: the span of its `defer` statement, which its call has.
+    pub mut group: ?SpanId,
+    // While a deferred group is written: its instructions, pushed when it is complete (their
+    // operand lists live as long as the job: `keep_operands`).
+    capturing: bool,
+    captured: List(Captured),
+    captured_spans: List(CapturedSpan),
+    // The CIR local of each tree local, once made.
+    locals: List(?LocalId),
+    // The place a pattern site's subject stands for.
+    aliases: List(?PlaceId),
+    // The loop of each label, while it is lowered.
+    loops: List(?Frame),
+    // Whether each block was opened.
+    opened: List(bool),
+    // The span of each (source, syntax) already asked for.
+    spans: Map(u64, SpanId),
+    // The origin of each source, once made.
+    origins: List(?OriginId),
+    void_value: ?ValueId,
+
+    /// A lowerer of body `body` of `tree` into a function named `name`.
+    pub fn init(
+        ctx: &Ctx,
+        tree: &Tree,
+        types: &Types,
+        input: &Input,
+        body: BodyId,
+        attrs: Attrs,
+    ) Lowerer {
+        let alloc = ctx.alloc()
+        Lowerer {
+            ctx,
+            tree,
+            types,
+            input,
+            b: Builder.init(ctx, tree.body(body).name, attrs),
+            body,
+            in_comptime: false,
+            unsafe_depth: 0,
+            result: LocalId.MIN,
+            closure: None,
+            owned_closure: None,
+            scopes: Scopes.init(alloc),
+            diagnostics: List(Diagnostic).init(alloc),
+            temps: List(LocalId).init(alloc),
+            in_let: 0,
+            group: None,
+            capturing: false,
+            captured: List(Captured).init(alloc),
+            captured_spans: List(CapturedSpan).init(alloc),
+            locals: List(?LocalId).init(alloc),
+            aliases: List(?PlaceId).init(alloc),
+            loops: List(?Frame).init(alloc),
+            opened: List(bool).init(alloc),
+            spans: Map(u64, SpanId).init(alloc),
+            origins: List(?OriginId).init(alloc),
+            void_value: None,
+        }
+    }
+
+    /// Gives up the function.
+    pub fn abandon(self: Lowerer) void {
+        let (b, rest) = self.split()
+        b.abandon()
+        rest.deinit()
+    }
+
+    /// Ends every block still empty as unreachable and gives the finished function, with the
+    /// diagnostics found (appended to `out`).
+    pub fn finish(self: Lowerer, out: &mut List(Diagnostic)) Stop!Function {
+        let types: &Types = self.types
+        var me = self
+        let ended = me.end_blocks()
+        var found = List(Diagnostic).init(me.ctx.alloc())
+        mem.swap(List(Diagnostic), &mut found, &mut me.diagnostics)
+        var kept: Stop!void = ended
+        let drained = for diagnostic in found.drain() {
+            if out.push(diagnostic) is Err(_) { kept = Err(Stop.OutOfMemory) }
+        }
+        drained.free_empty()
+        let (b, rest) = me.split()
+        rest.deinit()
+        if kept is Err(stop) {
+            b.abandon()
+            return Err(stop)
+        }
+        b.finish(types)
+    }
+
+    // Ends the open block, and every block made and never reached, as unreachable.
+    fn end_blocks(self: &mut Lowerer) Stop!void {
+        if self.b.open_block() is Some(_) { self.b.end(Terminator.Unreachable, None)? }
+        for index in 0..self.opened.len() {
+            if *(self.opened.get(index) ?? continue) { continue }
+            self.b.switch_to(BlockId.try_from(index.truncate(u32)) ?? continue)?
+            self.b.end(Terminator.Unreachable, None)?
+        }
+        Ok()
+    }
+
+    // The builder and the rest, so that each can be ended.
+    fn split(self: Lowerer) (Builder, Rest) {
+        let Lowerer {
+            ctx: _,
+            tree: _,
+            types: _,
+            input: _,
+            b,
+            body: _,
+            in_comptime: _,
+            unsafe_depth: _,
+            result: _,
+            closure: _,
+            owned_closure: _,
+            scopes,
+            diagnostics,
+            temps,
+            in_let: _,
+            group: _,
+            capturing: _,
+            captured,
+            captured_spans,
+            locals,
+            aliases,
+            loops,
+            opened,
+            spans,
+            origins,
+            void_value: _,
+        } = self
+        let rest = Rest {
+            scopes,
+            diagnostics,
+            temps,
+            captured,
+            captured_spans,
+            locals,
+            aliases,
+            loops,
+            opened,
+            spans,
+            origins,
+        }
+        (b, rest)
+    }
+
+    /// The error of the walk for a broken invariant of the compiler.
+    pub fn bug(self: &Lowerer, comptime what: []u8) Deep { Deep.Stop(self.ctx.bug(what)) }
+
+    /// The error of the walk for a construct not implemented yet.
+    pub fn unimplemented(self: &Lowerer, comptime what: []u8) Deep {
+        Deep.Stop(self.ctx.unimplemented(what))
+    }
+
+    // ---- blocks and instructions
+
+    /// A new block.
+    pub fn block(self: &mut Lowerer) Stop!BlockId {
+        let id = self.b.block()?
+        self.opened.push(false)?
+        Ok(id)
+    }
+
+    /// Opens `block`, ending the open block with a `goto` to it first when there is one.
+    pub fn open(self: &mut Lowerer, block: BlockId) Stop!void {
+        if self.b.open_block() is Some(_) { self.b.end(Terminator.Goto(block), None)? }
+        if self.opened.get_mut(block.raw() as usize) is Some(flag) { *flag = true }
+        self.b.switch_to(block)
+    }
+
+    /// True while code is reachable: a block is open.
+    pub fn live(self: &Lowerer) bool { self.b.open_block() is Some(_) }
+
+    /// Appends `inst` to the open block; nothing when no block is open.  While a group is
+    /// captured, the id is the instruction's number in the group.
+    pub fn push(self: &mut Lowerer, inst: Inst, span: ?SpanId) Stop!?InstId {
+        if not self.live() { return Ok(None) }
+        if self.capturing {
+            let number = self.captured.len().truncate(u32)
+            self.captured.push(Captured { inst, span })?
+            return Ok(InstId.try_from(number))
+        }
+        Ok(Some(self.b.push(inst, span)?))
+    }
+
+    /// Starts capturing the instructions of a deferred group.
+    pub fn begin_group(self: &mut Lowerer) Stop!void {
+        if self.capturing { return Err(self.ctx.bug("lower: a deferred group inside another")) }
+        self.capturing = true
+        self.captured.clear()
+        self.captured_spans.clear()
+        Ok()
+    }
+
+    /// Writes the captured group: `deferred id, n` at `at`, then its `n` instructions.
+    pub fn end_group(self: &mut Lowerer, id: DeferId, at: ?SpanId) Stop!void {
+        self.capturing = false
+        if not self.live() { return Ok() }
+        let len = self.captured.len().truncate(u32)
+        _ = self.b.push(.Deferred(Deferred { defer_id: id, len }), at)?
+        defer var ids = List(InstId).init(self.ctx.alloc())
+        for captured in self.captured.as_slice() {
+            ids.push(self.b.push(captured.inst, captured.span)?)?
+        }
+        for operand in self.captured_spans.as_slice() {
+            let inst = *(ids.get(operand.inst as usize) ?? continue)
+            self.b.operand_span(inst, operand.index, operand.span)?
+        }
+        Ok()
+    }
+
+    /// Ends the open block with `term`; nothing when no block is open.
+    pub fn end(self: &mut Lowerer, term: Terminator, span: ?SpanId) Stop!void {
+        if not self.live() { return Ok() }
+        if self.capturing { return Err(self.ctx.bug("lower: a deferred call that branches")) }
+        self.b.end(term, span)
+    }
+
+    /// Ends the open block with a `goto` to `target`.
+    pub fn goto(self: &mut Lowerer, target: BlockId, span: ?SpanId) Stop!void {
+        self.end(Terminator.Goto(target), span)
+    }
+
+    /// Gives operand `index` of instruction `at` the span of `node`, when both exist.
+    pub fn operand_span(self: &mut Lowerer, at: ?InstId, index: u32, node: NodeId) Stop!void {
+        let inst = at ?? return Ok()
+        let span = self.span(node)? ?? return Ok()
+        if self.capturing {
+            self.captured_spans.push(CapturedSpan { inst: inst.raw(), index, span })?
+            return Ok()
+        }
+        self.b.operand_span(inst, index, span)
+    }
+
+    // ---- locals and places
+
+    /// A temporary of type `ty`: storage for the whole function.
+    pub fn temp(self: &mut Lowerer, ty: TypeId) Stop!LocalId { self.b.local(ty, None, true, None) }
+
+    /// A temporary of type `ty`, as a place.
+    pub fn temp_place(self: &mut Lowerer, ty: TypeId) Stop!PlaceId {
+        let local = self.temp(ty)?
+        self.b.place(local)
+    }
+
+    /// The place of the CIR local `local`.
+    pub fn place_of(self: &mut Lowerer, local: LocalId) Stop!PlaceId { self.b.place(local) }
+
+    /// `base` followed by `step`.
+    pub fn project(self: &mut Lowerer, base: PlaceId, step: Projection) Stop!PlaceId {
+        self.b.project(base, step)
+    }
+
+    /// The CIR local of tree local `id`, made on first use.
+    pub fn local(self: &mut Lowerer, id: TtLocal) Stop!LocalId {
+        let index = id.raw() as usize
+        while self.locals.len() <= index { self.locals.push(None)? }
+        if *(self.locals.get(index) ?? &None) is Some(have) { return Ok(have) }
+        let declared = *self.tree.local(id)
+        let span = self.span_at(declared.origin())?
+        let made = self.b.local(declared.ty, declared.name, declared.mutable, span)?
+        if self.locals.get_mut(index) is Some(slot) { *slot = Some(made) }
+        Ok(made)
+    }
+
+    /// Records the CIR local made for tree local `id` (a parameter).
+    pub fn bind(self: &mut Lowerer, id: TtLocal, local: LocalId) Stop!void {
+        let index = id.raw() as usize
+        while self.locals.len() <= index { self.locals.push(None)? }
+        if self.locals.get_mut(index) is Some(slot) { *slot = Some(local) }
+        Ok()
+    }
+
+    /// The place a subject local stands for, when it is an alias.
+    pub fn alias(self: &Lowerer, id: TtLocal) ?PlaceId {
+        *(self.aliases.get(id.raw() as usize) ?? return None)
+    }
+
+    /// Makes subject `id` stand for `place`.
+    pub fn set_alias(self: &mut Lowerer, id: TtLocal, place: PlaceId) Stop!void {
+        let index = id.raw() as usize
+        while self.aliases.len() <= index { self.aliases.push(None)? }
+        if self.aliases.get_mut(index) is Some(slot) { *slot = Some(place) }
+        Ok()
+    }
+
+    /// The operand that reads `place` of type `ty`: `copy` for a copyable type, `move` otherwise.
+    pub fn read(self: &Lowerer, place: PlaceId, ty: TypeId) Stop!Operand {
+        if self.types.is_copyable(self.ctx, ty)? { Ok(.Copy(place)) } else { Ok(.Move(place)) }
+    }
+
+    // ---- loops
+
+    /// Starts lowering the loop `label`.
+    pub fn enter_loop(self: &mut Lowerer, label: LabelId, frame: Frame) Stop!void {
+        let index = label.raw() as usize
+        while self.loops.len() <= index { self.loops.push(None)? }
+        if self.loops.get_mut(index) is Some(slot) { *slot = Some(frame) }
+        Ok()
+    }
+
+    /// The loop `label`, while it is lowered.
+    pub fn frame(self: &Lowerer, label: LabelId) ?Frame {
+        *(self.loops.get(label.raw() as usize) ?? return None)
+    }
+
+    // ---- positions
+
+    /// The span of node `node`, `None` for a node without syntax.
+    pub fn span(self: &mut Lowerer, node: NodeId) Stop!?SpanId {
+        self.span_at(self.tree.origin(node))
+    }
+
+    /// The span of `origin`: memoized, so instructions of one node share it.
+    pub fn span_at(self: &mut Lowerer, origin: Origin) Stop!?SpanId {
+        let made_in = self.origin_of(origin.source)?
+        self.span_in(origin, made_in)
+    }
+
+    // The span of `origin`, whose source's origin is `made_in`.
+    fn span_in(self: &mut Lowerer, origin: Origin, made_in: ?OriginId) Stop!?SpanId {
+        let syn = origin.syntax ?? return Ok(None)
+        let key = (origin.source.raw() as u64) << 32 | syn.raw() as u64
+        if self.spans.get(&key) is Some(have) { return Ok(Some(*have)) }
+        let (lo, hi) = self.offsets(origin.source, syn.raw())
+        let made = self.b.span(lo, hi, made_in)?
+        _ = self.spans.insert(key, made)?
+        Ok(Some(made))
+    }
+
+    /// The last byte of node `node`'s span (a block's closing brace), `None` without syntax.
+    pub fn end_span(self: &mut Lowerer, node: NodeId) Stop!?SpanId {
+        let origin = self.tree.origin(node)
+        let syn = origin.syntax ?? return Ok(None)
+        let (_, hi) = self.offsets(origin.source, syn.raw())
+        let lo = if hi > 0 { hi - 1 } else { 0 }
+        Ok(Some(self.b.span(lo, hi, self.origin_of(origin.source)?)?))
+    }
+
+    /// The byte range of syntax node `syn` of `source`, counted from the source's base.
+    pub fn offsets(self: &Lowerer, source: SourceId, syn: u32) (u32, u32) {
+        let text = self.input.sources.get(source.raw() as usize) ?? return (syn, syn + 1)
+        let syntax = text.syntax ?? return (syn, syn + 1)
+        let node = Node.try_from(text.first.raw() + syn) ?? return (0, 0)
+        let span = syntax.span(node)
+        let lo = if span.lo >= text.base { span.lo - text.base } else { 0 }
+        let hi = if span.hi >= text.base { span.hi - text.base } else { lo }
+        (lo, hi)
+    }
+
+    // The origin of an expansion's code: its call site (with the site's own origin) and its macro;
+    // `None` for the item.  Expansions nest: the chain of sites not made yet is made outermost
+    // first.
+    fn origin_of(self: &mut Lowerer, source: SourceId) Stop!?OriginId {
+        defer var chain = List(SourceId).init(self.ctx.alloc())
+        var at = source
+        loop {
+            let expansion = self.tree.source(at) ?? break
+            if self.made_origin(at) is Some(_) { break }
+            chain.push(at)?
+            at = expansion.site.source
+        }
+        var index = chain.len()
+        while index > 0 {
+            index -= 1
+            let inner = *(chain.get(index) ?? continue)
+            let expansion = *(self.tree.source(inner) ?? continue)
+            let outer = self.made_origin(expansion.site.source)
+            let site = self.span_in(expansion.site, outer)? ?? continue
+            let made = self.b.origin(site, expansion.macro_decl)?
+            let slot = inner.raw() as usize
+            while self.origins.len() <= slot { self.origins.push(None)? }
+            if self.origins.get_mut(slot) is Some(entry) { *entry = Some(made) }
+        }
+        Ok(self.made_origin(source))
+    }
+
+    // The origin of `source` once made.
+    fn made_origin(self: &Lowerer, source: SourceId) ?OriginId {
+        *(self.origins.get(source.raw() as usize) ?? return None)
+    }
+
+    // ---- operand lists
+
+    /// `operand` as a one-operand list that lives as long as the job.
+    pub fn one(self: &Lowerer, operand: Operand) Stop![]Operand {
+        self.keep_operands(&[operand])
+    }
+
+    /// `operands`, copied to live as long as the job.
+    pub fn keep_operands(self: &Lowerer, operands: []Operand) Stop![]Operand {
+        Ok(List(Operand).from_slice(self.ctx.alloc(), operands)?.leak())
+    }
+
+    /// `arms` of a `switch_int`, copied to live as long as the job.
+    pub fn keep_int_arms(self: &Lowerer, arms: []IntArm) Stop![]IntArm {
+        Ok(List(IntArm).from_slice(self.ctx.alloc(), arms)?.leak())
+    }
+
+    /// `arms`, copied to live as long as the job.
+    pub fn keep_arms(self: &Lowerer, arms: []CaseArm) Stop![]CaseArm {
+        Ok(List(CaseArm).from_slice(self.ctx.alloc(), arms)?.leak())
+    }
+
+    // ---- constants
+
+    /// `{}` of `void`.
+    pub fn void_value(self: &mut Lowerer) Stop!ValueId {
+        if self.void_value is Some(have) { return Ok(have) }
+        let made = self.types.pool.intern_value(self.ctx, self.types.decls, .Zst(VOID))?
+        self.void_value = Some(made)
+        Ok(made)
+    }
+
+    /// The `bool` constant `value`.
+    pub fn bool_value(self: &Lowerer, value: bool) Stop!ValueId {
+        self.types.pool.intern_value(self.ctx, self.types.decls, .Bool(value))
+    }
+
+    /// The integer `bits` of type `ty`.
+    pub fn int_value(self: &Lowerer, ty: TypeId, bits: u128) Stop!ValueId {
+        self.types.pool.intern_value(self.ctx, self.types.decls, .Int(IntValue { ty, bits }))
+    }
+}
+
+// An instruction of a deferred group, before the group is written.
+const Captured = struct {
+    inst: Inst,
+    span: ?SpanId,
+}
+
+// An operand span of a captured instruction, by the instruction's number in the group.
+const CapturedSpan = struct {
+    inst: u32,
+    index: u32,
+    span: SpanId,
+}
+
+// What a lowerer holds besides its builder.
+const Rest = linear struct {
+    scopes: Scopes,
+    diagnostics: List(Diagnostic),
+    temps: List(LocalId),
+    captured: List(Captured),
+    captured_spans: List(CapturedSpan),
+    locals: List(?LocalId),
+    aliases: List(?PlaceId),
+    loops: List(?Frame),
+    opened: List(bool),
+    spans: Map(u64, SpanId),
+    origins: List(?OriginId),
+
+    fn deinit(self: Rest) void {
+        let Rest {
+            scopes,
+            diagnostics,
+            temps,
+            captured,
+            captured_spans,
+            locals,
+            aliases,
+            loops,
+            opened,
+            spans,
+            origins,
+        } = self
+        scopes.deinit()
+        diagnostics.deinit()
+        temps.deinit()
+        captured.deinit()
+        captured_spans.deinit()
+        locals.deinit()
+        aliases.deinit()
+        loops.deinit()
+        opened.deinit()
+        spans.deinit()
+        origins.deinit()
+    }
+}

@@ -28,9 +28,14 @@
 //    0 on x86-64 and wasm32, `Sret` on arm64), as in C.
 // 5. `usize` and `isize` are 64-bit integers on every target; wasm32's C `size_t` does not
 //    apply.
-// 6. A vector of at most 16 bytes travels in one float register (or a stack slot of its size),
-//    a larger one by the address of a copy; a vector result of at most 16 bytes comes back in
-//    `Float(0)`, a larger one in memory.  The C convention takes no vectors (7.2).
+// 6. A vector of at most 16 bytes is split like an aggregate into 8-byte chunks, each in a float
+//    register (a stack slot of its size when the float registers left cannot take every chunk),
+//    a larger one travels by the address of a copy; a vector result of at most 16 bytes comes
+//    back by the same chunks (`Float(0)`, `Float(1)`; in memory on wasm32 without `multivalue`
+//    when there are two), a larger one in memory.  A mask (a vector
+//    of `bool`, at most 8 bytes) is one integer of its size, in an integer register (a stack slot
+//    of 8 bytes when none is left), its result in `Int(0)`.  No target needs a register wider
+//    than 8 bytes for it.  The C convention takes no vectors (7.2).
 // 7. The bytes a chunk carries are the aggregate's bytes in it (the rest of the value, at most
 //    8), whatever its leaves: System V's C convention, as clang applies it, carries only the
 //    leaf of a chunk that holds one.
@@ -38,23 +43,24 @@
 // A Charmi function is never variadic.
 
 import backend.abi.aapcs.aapcs_scalar
-import backend.abi.aapcs.aapcs_scalar_result
 import backend.abi.parts.Part
 import backend.abi.place.Builder
 import backend.abi.place.Call
 import backend.abi.place.Extras
+import backend.abi.place.MAX_IN_REGISTERS
 import backend.abi.place.chunk_bytes
 import backend.abi.place.eightbyte_kind
 import backend.abi.place.round8
 import backend.abi.place.scalar_ext
 import backend.abi.place.vector_bytes
 import backend.abi.sysv.sysv_scalar
-import backend.abi.sysv.sysv_scalar_result
+import backend.abi.wasm.WASM_POINTER
 import backend.abi.wasm.wasm_scalar
 import base.ctx.Ctx
 import base.stop.Stop
 import targets.target.CAbi
 import types.abi.Aggregate
+import types.abi.EIGHTBYTE
 import types.abi.Scalar
 
 /// Places the pieces of `call` by Charmi's convention on a target whose C convention is `abi`.
@@ -68,16 +74,12 @@ pub fn own(ctx: &Ctx, b: &mut Builder, call: &Call, abi: CAbi) Stop!Extras {
         match class {
             .Zero => {},
             .Scalar(scalar) => scalar_arg(b, scalar, abi)?,
-            .Vector(vector) => {
-                let size = vector_bytes(call.target, vector)
-                if size > 16 {
-                    b.by_copy(size, pointer)?
-                } else if b.has_floats(1) {
-                    b.float(0, size)?
-                } else {
-                    b.slot(0, size, .None, size, size)?
-                }
-            },
+            .Vector(vector) => vector_arg(
+                b,
+                vector_bytes(call.target, vector),
+                vector.lane == .Bool,
+                pointer,
+            )?,
             .Aggregate(aggregate) => aggregate_arg(b, &aggregate, pointer)?,
         }
         b.close()?
@@ -90,38 +92,60 @@ fn result(b: &mut Builder, call: &Call, abi: CAbi) Stop!?Part {
     match call.result {
         .Zero => {},
         .Scalar(scalar) => match abi {
-            .SysV64 => sysv_scalar_result(b, scalar, scalar_ext(abi, scalar))?,
-            .Aapcs64 | .AppleArm64 => aapcs_scalar_result(b, scalar, scalar_ext(abi, scalar))?,
+            .SysV64 | .Aapcs64 | .AppleArm64 => b.scalar_result(scalar, scalar_ext(abi, scalar))?,
             .WasmC => match scalar {
                 .Int(.I128) | .Int(.U128) => return Ok(Some(b.result_in_memory()?)),
-                .Float(_) => b.result_float(0, scalar.bytes(4))?,
-                .Bool | .Int(_) | .Pointer => b.result_int(
+                .Float(_) => b.float(.Result, 0, scalar.bytes(WASM_POINTER))?,
+                .Bool | .Int(_) | .Pointer => b.int(
+                    .Result,
                     0,
-                    scalar.bytes(4),
+                    scalar.bytes(WASM_POINTER),
                     scalar_ext(abi, scalar),
                 )?,
             },
         },
         .Vector(vector) => {
             let size = vector_bytes(call.target, vector)
-            if size > 16 { return Ok(Some(in_memory(b, abi)?)) }
-            b.result_float(0, size)?
+            if vector.lane == .Bool {
+                b.int(.Result, 0, size, .None)?
+                return Ok(None)
+            }
+            let count = round8(size as u64) / EIGHTBYTE
+            if size as u64 > MAX_IN_REGISTERS or (single_result(call, abi) and count > 1) {
+                return Ok(Some(in_memory(b, abi)?))
+            }
+            for index in 0..count {
+                b.float(.Result, index * EIGHTBYTE, chunk_bytes(size as u64, index))?
+            }
         },
         .Aggregate(aggregate) => {
-            let count = round8(aggregate.size) / 8
-            let single_result = abi == .WasmC and not call.target.features.has(.Multivalue)
-            if aggregate.size > 16 or (single_result and count > 1) {
+            let count = round8(aggregate.size) / EIGHTBYTE
+            if aggregate.size > MAX_IN_REGISTERS or (single_result(call, abi) and count > 1) {
                 return Ok(Some(in_memory(b, abi)?))
             }
             for index in 0..count {
                 match eightbyte_kind(&aggregate, index) {
-                    .Int => b.result_int(index * 8, chunk_bytes(aggregate.size, index), .None)?,
-                    .Float => b.result_float(index * 8, chunk_bytes(aggregate.size, index))?,
+                    .Int => b.int(
+                        .Result,
+                        index * EIGHTBYTE,
+                        chunk_bytes(aggregate.size, index),
+                        .None,
+                    )?,
+                    .Float => b.float(
+                        .Result,
+                        index * EIGHTBYTE,
+                        chunk_bytes(aggregate.size, index),
+                    )?,
                 }
             }
         },
     }
     Ok(None)
+}
+
+// True on a target that returns one value at most: wasm32 without `multivalue`.
+fn single_result(call: &Call, abi: CAbi) bool {
+    abi == .WasmC and not call.target.features.has(.Multivalue)
 }
 
 // A result in memory: its address as integer argument 0, or in arm64's `x8`.
@@ -139,15 +163,29 @@ fn scalar_arg(b: &mut Builder, scalar: Scalar, abi: CAbi) Stop!void {
         .SysV64 => sysv_scalar(b, scalar, ext),
         .Aapcs64 => aapcs_scalar(b, scalar, ext, false),
         .AppleArm64 => aapcs_scalar(b, scalar, ext, true),
-        .WasmC => wasm_scalar(b, scalar, scalar.bytes(4), ext),
+        .WasmC => wasm_scalar(b, scalar, scalar.bytes(WASM_POINTER), ext),
     }
+}
+
+// A vector of `size` bytes, a mask when `mask`: chunks in float registers, else whole in the
+// stack area; a large one by a copy; a mask in an integer register.
+fn vector_arg(b: &mut Builder, size: u32, mask: bool, pointer: u32) Stop!void {
+    if mask {
+        if b.has_ints(1) { return b.int(.Param, 0, size, .None) }
+        return b.slot(0, size, .None, EIGHTBYTE, EIGHTBYTE)
+    }
+    if size as u64 > MAX_IN_REGISTERS { return b.by_copy(size, pointer) }
+    let count = round8(size as u64) / EIGHTBYTE
+    if not b.has_floats(count) { return b.slot(0, size, .None, size, size) }
+    for index in 0..count { b.float(.Param, index * EIGHTBYTE, chunk_bytes(size as u64, index))? }
+    Ok()
 }
 
 // An aggregate: chunks in registers, else whole in the stack area; a large one by a copy.
 fn aggregate_arg(b: &mut Builder, aggregate: &Aggregate, pointer: u32) Stop!void {
     let size = aggregate.size.truncate(u32)
-    if aggregate.size > 16 { return b.by_copy(size, pointer) }
-    let count = round8(aggregate.size) / 8
+    if aggregate.size > MAX_IN_REGISTERS { return b.by_copy(size, pointer) }
+    let count = round8(aggregate.size) / EIGHTBYTE
     var ints: u32 = 0
     var floats: u32 = 0
     for index in 0..count {
@@ -157,12 +195,12 @@ fn aggregate_arg(b: &mut Builder, aggregate: &Aggregate, pointer: u32) Stop!void
         }
     }
     if not b.has_ints(ints) or not b.has_floats(floats) {
-        return b.slot(0, size, .None, round8(aggregate.size), aggregate.align.max(8))
+        return b.slot(0, size, .None, round8(aggregate.size), aggregate.align.max(EIGHTBYTE))
     }
     for index in 0..count {
         match eightbyte_kind(aggregate, index) {
-            .Int => b.int(index * 8, chunk_bytes(aggregate.size, index), .None)?,
-            .Float => b.float(index * 8, chunk_bytes(aggregate.size, index))?,
+            .Int => b.int(.Param, index * EIGHTBYTE, chunk_bytes(aggregate.size, index), .None)?,
+            .Float => b.float(.Param, index * EIGHTBYTE, chunk_bytes(aggregate.size, index))?,
         }
     }
     Ok()

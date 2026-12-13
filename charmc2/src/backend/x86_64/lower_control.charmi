@@ -1,0 +1,206 @@
+// backend.x86_64.lower_control: jumps, fused compare-and-branch, jump tables, returns, traps,
+// calls and the fiber context switch on x86-64.
+//
+// Exports, each imported by name (`import backend.x86_64.lower_control.call`): `jump`,
+// `cmp_branch`, `switch_table`, `ret`, `trap`, `call`, `ctx_switch`.
+//
+// A jump to the block laid out next is left out.  A `switch` checks its index against the table's
+// length, then jumps through a table of 32-bit distances placed right after the jump, each from
+// the entry itself to its block, so that the code is position-independent and needs no
+// relocation.
+//
+// The context switch (`ctx_switch from, to`) is inline: `call` to the switching code pushes the
+// address of the instruction after it, where the switch completes; the code pushes `rbp` and the
+// other registers System V preserves, stores the stack pointer in `from`, and either resumes `to`
+// by loading its stack pointer, popping the same registers and returning to the address its own
+// switch pushed, or, when `to` is fresh, calls its `run(arg)` on its stack with a zero return
+// address and frame pointer.
+
+import backend.abi.parts.Part
+import backend.lir.inst.BlockId
+import backend.lir.inst.Call
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.PartReg
+import backend.lir.inst.Scale
+import backend.lir.inst.Switch
+import backend.lir.inst.TrapId
+import backend.native.machine.Loc
+import backend.x86_64.encode.Inst
+import backend.x86_64.encode.Mem
+import backend.x86_64.encode.Operand as X
+import backend.x86_64.isel.Lx
+import backend.x86_64.isel.compare
+import backend.x86_64.isel.jump_if
+import backend.x86_64.lower_int.extend
+import backend.x86_64.lower_memory.IN_OFFSET
+import backend.x86_64.lower_memory.load_class
+import backend.x86_64.lower_memory.store_class
+import backend.x86_64.out.FSCRATCH
+import backend.x86_64.out.Out
+import backend.x86_64.out.SCRATCH
+import backend.x86_64.out.gpr
+import backend.x86_64.out.xmm
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.SysV
+import base.stop.Stop
+
+// The words of a fiber context (`backend.lir.inst`, `ctx_switch`), in bytes.
+const CONTEXT_SP: i32 = 0
+const CONTEXT_FRESH: i32 = 8
+const CONTEXT_RUN: i32 = 16
+const CONTEXT_ARG: i32 = 24
+// What a context switch saves on the running stack, in the order it pushes them.
+const SWITCH_SAVED: [6]Gpr = [Gpr.Rbp, .Rbx, .R12, .R13, .R14, .R15]
+
+/// `jump b`.
+pub fn jump(lx: &mut Lx, to: BlockId) Stop!void {
+    if lx.e.next_block() == Some(to) { return Ok() }
+    let label = lx.e.block_label(to)
+    lx.out().jump(.Jmp, label)
+}
+
+/// `cmp_branch C a, b, then, else`: the comparison and one conditional jump, the other way when
+/// `then` is laid out next.
+pub fn cmp_branch(lx: &mut Lx, i: CmpBranch) Stop!void {
+    let test = compare(lx, i.cond, i.a, i.b)?
+    let next = lx.e.next_block()
+    let (then, otherwise) = (lx.e.block_label(i.then), lx.e.block_label(i.otherwise))
+    var out = lx.out()
+    if next == Some(i.then) { return jump_if(&mut out, test.negated(), otherwise) }
+    jump_if(&mut out, test, then)?
+    if next == Some(i.otherwise) { return Ok() }
+    out.jump(.Jmp, otherwise)
+}
+
+/// `switch v, default, [b0, ..]`: a bounds check and a jump through the table that follows.
+pub fn switch_table(lx: &mut Lx, i: Switch) Stop!void {
+    let (value, table_reg) = (lx.reg(0), gpr(lx.e.temp(.Int, 0)))
+    let class = lx.class(i.value)
+    let default = lx.e.block_label(i.default)
+    let count = i.targets.len.truncate(u32)
+    var out = lx.out()
+    if count == 0 { return out.jump(.Jmp, default) }
+    extend(&mut out, class, false, SCRATCH, value)?
+    out.op2(.Cmp, .B64, .Gpr(SCRATCH), .Imm(count as i64))?
+    out.jump(.Jcc(.Ae), default)?
+    let table = out.sink.label()?
+    out.to_label(Inst.of2(.Lea, .B64, .Gpr(table_reg), .Mem(Mem.rip(0))), table)?
+    let entry = Mem.indexed(table_reg, SCRATCH, Scale.X4, 0)
+    out.op2(.Lea, .B64, .Gpr(table_reg), .Mem(entry))?
+    out.op2(.Movsxd, .B64, .Gpr(SCRATCH), .Mem(Mem.at(table_reg, 0)))?
+    out.op2(.Add, .B64, .Gpr(SCRATCH), .Gpr(table_reg))?
+    out.op1(.Jmp, .B64, .Gpr(SCRATCH))?
+    out.sink.bind(table)
+    for target in i.targets {
+        let label = lx.e.block_label(target)
+        lx.out().table_entry(label)?
+    }
+    Ok()
+}
+
+/// `ret (parts)`: the stack parts are stored to `in`, then a jump to the shared epilogue, which
+/// the last block falls into.
+pub fn ret(lx: &mut Lx, parts: []PartReg) Stop!void {
+    for (k, part) in parts.enumerate() {
+        if part.part is .Stack(offset) {
+            let at = Mem.at(SysV.FRAME, IN_OFFSET +% offset.bit_cast(i32))
+            store_part(lx, part, lx.e.use_loc(k), at)?
+        }
+    }
+    if lx.e.next_block() is None { return Ok() }
+    let label = lx.e.epilogue_label()?
+    lx.out().jump(.Jmp, label)
+}
+
+// Stores a part found at `loc` (a register, or its spill slot) to `at`.
+fn store_part(lx: &mut Lx, part: PartReg, loc: Loc, at: Mem) Stop!void {
+    let class = lx.class(part.reg)
+    var out = lx.out()
+    let reg = match loc {
+        .Reg(r) => if class.is_float() { X.Xmm(xmm(r)) } else { X.Gpr(gpr(r)) },
+        .Stack(spilled) => {
+            let scratch = if class.is_float() { X.Xmm(FSCRATCH) } else { X.Gpr(SCRATCH) }
+            load_class(&mut out, class, scratch, Mem.at(SysV.STACK, spilled))?
+            scratch
+        },
+    }
+    store_class(&mut out, class, at, reg)
+}
+
+/// `trap SITE`: a jump to the site's stub.
+pub fn trap(lx: &mut Lx, site: TrapId) Stop!void {
+    let label = lx.e.trap_label(site)?
+    lx.out().jump(.Jmp, label)
+}
+
+/// `call`: the stack arguments are stored to `out`, the register ones are where the allocator
+/// put them; a variadic call says in `al` how many SSE registers it passes; the stack results
+/// stay in `out`, where the allocator reads them (`Def.Out`).
+pub fn call(lx: &mut Lx, i: Call) Stop!void {
+    let first: usize = if i.callee is .Indirect(_) { 1 } else { 0 }
+    for (k, arg) in i.args.enumerate() {
+        if arg.part is .Stack(offset) {
+            let at = Mem.at(SysV.STACK, offset.bit_cast(i32))
+            store_part(lx, arg, lx.e.use_loc(first + k), at)?
+        }
+    }
+    var target = match i.callee {
+        .Direct(symbol) => X.Symbol(symbol, 0),
+        .Indirect(_) => X.Gpr(lx.reg(0)),
+    }
+    var out = lx.out()
+    if i.info.variadic {
+        if target is .Gpr(.Rax) {
+            out.op2(.Mov, .B64, .Gpr(SCRATCH), .Gpr(.Rax))?
+            target = .Gpr(SCRATCH)
+        }
+        out.op2(.Mov, .B32, .Gpr(SysV.VARIADIC_COUNT), .Imm(float_parts(i.args) as i64))?
+    }
+    out.op1(.Call, .B64, target)
+}
+
+// The number of float register parts among `args`.
+fn float_parts(args: []PartReg) u32 {
+    var count: u32 = 0
+    for arg in args { if arg.part is Part.Float(_) { count += 1 } }
+    count
+}
+
+/// `ctx_switch from, to`; see the module comment.
+pub fn ctx_switch(lx: &mut Lx) Stop!void {
+    let (from, to) = (lx.reg(0), lx.reg(1))
+    var out = lx.out()
+    let switch_code = out.sink.label()?
+    let done = out.sink.label()?
+    out.to_label(Inst.of1(.Call, .B64, .Rel32(0)), switch_code)?
+    out.jump(.Jmp, done)?
+    out.sink.bind(switch_code)
+    for reg in SWITCH_SAVED { out.op1(.Push, .B64, .Gpr(reg))? }
+    out.op2(.Mov, .B64, .Mem(Mem.at(from, CONTEXT_SP)), .Gpr(SysV.STACK))?
+    out.op2(.Cmp, .B64, .Mem(Mem.at(to, CONTEXT_FRESH)), .Imm(0))?
+    let fresh = out.sink.label()?
+    out.jump(.Jcc(.Ne), fresh)?
+    out.op2(.Mov, .B64, .Gpr(SysV.STACK), .Mem(Mem.at(to, CONTEXT_SP)))?
+    var at: usize = SWITCH_SAVED.len
+    while at > 0 {
+        at -= 1
+        out.op1(.Pop, .B64, .Gpr(SWITCH_SAVED[at]))?
+    }
+    out.op0(.Ret, .B64)?
+    out.sink.bind(fresh)
+    start_fresh(&mut out, to)?
+    out.sink.bind(done)
+    Ok()
+}
+
+// Calls a fresh context's `run(arg)` on its own stack, never to return: `to` is read before the
+// registers it may share are written.
+fn start_fresh(out: &mut Out, to: Gpr) Stop!void {
+    out.op2(.Mov, .B64, .Mem(Mem.at(to, CONTEXT_FRESH)), .Imm(0))?
+    out.op2(.Mov, .B64, .Gpr(SCRATCH), .Mem(Mem.at(to, CONTEXT_RUN)))?
+    out.op2(.Mov, .B64, .Gpr(SysV.STACK), .Mem(Mem.at(to, CONTEXT_SP)))?
+    out.op2(.Mov, .B64, .Gpr(.Rdi), .Mem(Mem.at(to, CONTEXT_ARG)))?
+    out.op2(.Xor, .B32, .Gpr(SysV.FRAME), .Gpr(SysV.FRAME))?
+    out.op1(.Push, .B64, .Gpr(SysV.FRAME))?
+    out.op1(.Jmp, .B64, .Gpr(SCRATCH))
+}

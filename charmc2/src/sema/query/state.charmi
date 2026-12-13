@@ -33,28 +33,69 @@ import sema.query.decl.Node
 import std.sync.Atomic
 import std.testing
 
-/// The low bits of a state word.
-pub(package) const TAG: u64 = 3
-pub(package) const EMPTY: u64 = 0
-pub(package) const RUNNING: u64 = 1
-pub(package) const MEMBER: u64 = 2
-pub(package) const DONE: u64 = 3
-/// A `Member` word holds its group's number above this many bits.
-pub(package) const GROUP_SHIFT: u32 = 32
+// The low bits of a state word: which state it is.
+const TAG: u64 = 3
+const EMPTY: u64 = 0
+const RUNNING: u64 = 1
+const MEMBER: u64 = 2
+const DONE: u64 = 3
+// A `Member` word holds its group's number above this many bits.
+const GROUP_SHIFT: u32 = 32
 
-/// The colours of a record.
-pub(package) const UNKNOWN: u8 = 0
-pub(package) const GREEN: u8 = 1
-pub(package) const RED: u8 = 2
+/// A node's state, as its state word (an atomic, the first field of its cell) stores it.
+pub(package) const State = enum {
+    Empty,
+    Running,
+    /// On cycle `group`.
+    Member(u32),
+    Done,
 
-/// Record flag: every later session computes the node again instead of verifying it (a member of
-/// a cycle; diagnostics with absolute positions).
-pub(package) const RERUN: u8 = 1
-/// Record flag: the node's value can be read back from the loaded table.
-pub(package) const LOADABLE: u8 = 2
+    /// The word that stores the state.
+    pub fn word(self: State) u64 {
+        match self {
+            .Empty => EMPTY,
+            .Running => RUNNING,
+            .Member(group) => MEMBER | (group as u64) << GROUP_SHIFT,
+            .Done => DONE,
+        }
+    }
+
+    /// The state `word` stores.
+    pub fn from(word: u64) State {
+        match word & TAG {
+            EMPTY => .Empty,
+            RUNNING => .Running,
+            MEMBER => .Member((word >> GROUP_SHIFT).truncate(u32)),
+            _ => .Done,
+        }
+    }
+
+    /// Whether `word` stores `Done`: the value is in the cell.
+    pub fn done(word: u64) bool { word & TAG == DONE }
+}
+
+/// The colour of a published record.
+pub(package) const Colour = enum(u8) {
+    /// The fingerprint is the one of the previous generation's record, or of the saved table's.
+    Green,
+    /// It is not, or there was no previous record.
+    Red,
+}
+
+/// What a published record says about its node besides its colour.
+pub(package) const RecordFlags = struct {
+    /// Every later session computes the node again instead of verifying it (a member of a cycle;
+    /// diagnostics with absolute positions).
+    pub rerun: bool,
+    /// The node's value can be read back from the loaded table.
+    pub loadable: bool,
+
+    /// Neither.
+    pub const NONE: RecordFlags = RecordFlags { rerun: false, loadable: false }
+}
 
 /// The published part of a record.
-pub(package) const Body = struct {
+pub(package) const RecordBody = struct {
     /// Of the value.
     pub fingerprint: Fingerprint,
     /// The nodes its computation asked for, each once, in first-ask order; in session memory.
@@ -63,16 +104,14 @@ pub(package) const Body = struct {
     pub diags: u32,
     /// The session memory its computation took.
     pub bytes: u32,
-    /// `RERUN`, `LOADABLE`.
-    pub flags: u8,
-    /// `GREEN` or `RED`.
-    pub colour: u8,
+    pub flags: RecordFlags,
+    pub colour: Colour,
 }
 
 /// What a generation knows of a node besides its value.  72 bytes.
-pub(package) const Record = struct {
+pub(package) const NodeRecord = struct {
     /// Fingerprint, reads, diagnostics and colour, once the node is valid.
-    pub body: Once(Body),
+    pub body: Once(RecordBody),
     /// The frame of the job that runs it (`frame_id`); 0: nobody.
     pub claim: Atomic(u64),
     /// The future its waiters sleep on, plus one; 0: nobody waits.
@@ -80,16 +119,16 @@ pub(package) const Record = struct {
     /// With a loaded table: its record there plus one; 0: not looked up; `NO_PAST`: it has none.
     pub past: Atomic(u32),
 
-    /// `GREEN` or `RED` once the record is published, `UNKNOWN` before.
-    pub fn colour(self: &Record) u8 {
-        match self.body.get() {
-            Some(body) => body.colour,
-            None => UNKNOWN,
-        }
+    /// The colour, once the record is published.  `RecordBody` is written whole before `Once`
+    /// publishes it (a release store) and read only after (an acquire load), never written
+    /// again: a plain field is enough.
+    pub fn colour(self: &NodeRecord) ?Colour {
+        let body = self.body.get()?
+        Some(body.colour)
     }
 }
 
-/// `Record.past` of a node the loaded table does not have.
+/// `NodeRecord.past` of a node the loaded table does not have.
 pub(package) const NO_PAST: u32 = u32.MAX
 
 /// The name of frame `index` of job state `local`, for a record's claim: never 0.
@@ -97,27 +136,54 @@ pub(package) fn frame_id(local: u32, index: u32) u64 { ((local as u64) + 1) << 3
 
 /// The job state and the frame index a claim names.
 pub(package) fn frame_of(claim: u64) (u32, u32) {
-    (((claim >> 32) -% 1).truncate(u32), (claim & 0xFFFF_FFFF).truncate(u32))
+    (((claim >> 32) -% 1).truncate(u32), claim.truncate(u32))
 }
 
-/// Frame flag: the computation is on a cycle; its `get`s fail with `Abandoned`.
-pub(package) const ABANDONED: u32 = 1
-/// Frame flag: the lowest member of its cycle: the cycle is closed when it ends.
-pub(package) const ROOT: u32 = 2
-/// Frame flag: it runs a `recover` function.
-pub(package) const RECOVER: u32 = 4
+// The bits of `FrameFlags` in a frame's atomic word.
+const ABANDONED: u32 = 1
+const ROOT: u32 = 2
+const RECOVER: u32 = 4
+
+/// What a frame's computation is doing besides computing.
+pub(package) const FrameFlags = struct {
+    /// It is on a cycle; its `get`s fail with `Abandoned`.
+    pub abandoned: bool,
+    /// It is the lowest member of its cycle: the cycle is closed when it ends.
+    pub root: bool,
+    /// It runs a `recover` function.
+    pub recover: bool,
+
+    /// None of them.
+    pub const NONE: FrameFlags = FrameFlags { abandoned: false, root: false, recover: false }
+    /// A computation that runs a `recover` function.
+    pub const RECOVERING: FrameFlags = FrameFlags { abandoned: false, root: false, recover: true }
+
+    fn bits(self: FrameFlags) u32 {
+        bit(self.abandoned, ABANDONED) | bit(self.root, ROOT) | bit(self.recover, RECOVER)
+    }
+
+    fn from_bits(bits: u32) FrameFlags {
+        FrameFlags {
+            abandoned: bits & ABANDONED != 0,
+            root: bits & ROOT != 0,
+            recover: bits & RECOVER != 0,
+        }
+    }
+}
+
+fn bit(set: bool, mask: u32) u32 { if set { mask } else { 0 } }
 
 /// One running computation of a job.  Its job writes it; a job that follows a cycle reads `node`,
 /// `asking` and `job`.  48 bytes.
-pub(package) const Frame = struct {
+pub(package) const QueryFrame = struct {
     /// The node it produces.
     pub node: Atomic(u32),
     /// The node it is asking for, when that one had to be computed or waited for; 0: none yet.
     pub asking: Atomic(u32),
     /// The job that runs it (`JobId.raw()`).
     pub job: Atomic(u64),
-    /// `ABANDONED`, `ROOT`, `RECOVER`.
-    pub flags: Atomic(u32),
+    /// `FrameFlags.bits`: read and written through `flags` and `mark`.
+    flag_bits: Atomic(u32),
     /// The cycle it is on, when abandoned or recovering.
     pub group: Atomic(u32),
     /// Where its reads start on the job's read stack.
@@ -128,6 +194,16 @@ pub(package) const Frame = struct {
     pub used_start: Atomic(u64),
     /// The bytes already charged to finished computations of the job when it started.
     pub charged_start: Atomic(u64),
+
+    /// What the computation is doing besides computing.
+    pub fn flags(self: &QueryFrame) FrameFlags {
+        FrameFlags.from_bits(self.flag_bits.load(.Relaxed))
+    }
+
+    /// Adds the flags of `more` that are set.
+    pub fn mark(self: &QueryFrame, more: FrameFlags) void {
+        self.flag_bits.store(self.flag_bits.load(.Relaxed) | more.bits(), .Relaxed)
+    }
 }
 
 /// The diagnostics of one `Buf` handed to the engine, in session memory.
@@ -163,10 +239,16 @@ pub(package) const Tally = struct {
 
     /// Sets every count to 0.
     pub fn clear(self: &Tally) void {
-        for counter in [&self.computed, &self.reused, &self.loaded, &self.recovered] {
-            counter.store(0, .Relaxed)
-        }
-        for counter in [&self.waits, &self.cycles, &self.across] { counter.store(0, .Relaxed) }
+        let counters = [
+            &self.computed,
+            &self.reused,
+            &self.loaded,
+            &self.recovered,
+            &self.waits,
+            &self.cycles,
+            &self.across,
+        ]
+        for counter in counters { counter.store(0, .Relaxed) }
     }
 
     fn deinit(self: Tally) void {
@@ -183,8 +265,8 @@ pub(package) const Tally = struct {
 
 /// A job's state in the engine: its stack of frames, the reads of the frames, its session memory.
 /// The core lends it to one `Db` at a time; only that `Db`'s job writes it.
-pub(package) const Local = struct {
-    frames: Slots(Frame),
+pub(package) const JobState = struct {
+    frames: Slots(QueryFrame),
     /// Frames in use.
     depth: Atomic(u32),
     /// The memory of the read stack; the `Db` that has the job state holds it.
@@ -203,8 +285,8 @@ pub(package) const Local = struct {
 
     /// Frees the frames, the read stack and the session memory: every result that points into it
     /// is gone.
-    pub fn deinit(self: Local) void {
-        let Local {
+    pub fn deinit(self: JobState) void {
+        let JobState {
             frames,
             depth,
             reads,
@@ -227,14 +309,14 @@ pub(package) const Local = struct {
     }
 
     /// The job's session memory, made on first use.
-    pub fn memory(self: &Local) Stop!&Store {
+    pub fn memory(self: &JobState) Stop!&Store {
         if self.store.get() is Some(have) { return Ok(have) }
         if self.store.set(Store.init()) is Some(unused) { unused.deinit() }
         self.store.get().ok_or(Stop.Bug)
     }
 
     /// Makes the state ready for a new `Db`: no frame, no read.
-    pub fn reset(self: &Local) void {
+    pub fn reset(self: &JobState) void {
         self.depth.store(0, .Relaxed)
         self.floor.store(0, .Relaxed)
         self.on_segment.store(0, .Relaxed)
@@ -242,34 +324,34 @@ pub(package) const Local = struct {
     }
 
     /// How many computations are running on this job.
-    pub fn depth(self: &Local) u32 { self.depth.load(.Relaxed) }
+    pub fn depth(self: &JobState) u32 { self.depth.load(.Relaxed) }
 
     /// The frame at `index`, when the stack ever was that deep.
-    pub fn frame(self: &Local, index: u32) ?&Frame { self.frames.peek(index) }
+    pub fn frame(self: &JobState, index: u32) ?&QueryFrame { self.frames.peek(index) }
 
     /// The frame of the computation that is asking; `None` for a job's own `get`s.
-    pub fn top(self: &Local) ?&Frame { self.frames.peek(self.depth().checked_sub(1)?) }
+    pub fn top(self: &JobState) ?&QueryFrame { self.frames.peek(self.depth().checked_sub(1)?) }
 
     /// Starts a computation of `node` by job `job`, whose session memory holds `used` bytes and
     /// whose read stack holds `reads` numbers.  `Exhausted` at `limit` frames.
     pub fn push(
-        self: &Local,
+        self: &JobState,
         ctx: &Ctx,
         limit: u32,
         node: Node,
-        flags: u32,
+        flags: FrameFlags,
         group: u32,
         job: u64,
         used: u64,
         reads: u32,
-    ) Stop!&Frame {
+    ) Stop!&QueryFrame {
         let index = self.depth()
         if index >= limit { return Err(ctx.exhausted("query depth (Limits.depth)")) }
         let frame = self.frames.at(index)?
         frame.node.store(node.number(), .Release)
         frame.asking.store(0, .Release)
         frame.job.store(job, .Release)
-        frame.flags.store(flags, .Relaxed)
+        frame.flag_bits.store(flags.bits(), .Relaxed)
         frame.group.store(group, .Relaxed)
         frame.reads_start.store(reads, .Relaxed)
         frame.diags.store(0, .Relaxed)
@@ -282,7 +364,7 @@ pub(package) const Local = struct {
 
     /// Ends the top computation; where its reads started on the read stack, for the caller to
     /// drop them.
-    pub fn pop(self: &Local) u32 {
+    pub fn pop(self: &JobState) u32 {
         let Some(frame) = self.top() else { return 0 }
         let start = frame.reads_start.load(.Relaxed)
         self.depth.store(self.depth() - 1, .Relaxed)
@@ -297,11 +379,11 @@ pub(package) const Local = struct {
     }
 
     /// Where the reads of the top frame start on the read stack.
-    pub fn floor(self: &Local) u32 { self.floor.load(.Relaxed) }
+    pub fn floor(self: &JobState) u32 { self.floor.load(.Relaxed) }
 
     /// The session bytes the top frame's computation took (the store holds `used` now), without
     /// those of the computations it nested.
-    pub fn charge(self: &Local, frame: &Frame, used: u64) u32 {
+    pub fn charge(self: &JobState, frame: &QueryFrame, used: u64) u32 {
         let grown = used.saturating_sub(frame.used_start.load(.Relaxed))
         let charged = self.charged.load(.Relaxed)
         let mine = grown.saturating_sub(charged.saturating_sub(frame.charged_start.load(.Relaxed)))
@@ -310,58 +392,60 @@ pub(package) const Local = struct {
     }
 }
 
+// The places of the smallest table `dedupe` makes.
+const MIN_DEDUPE_SLOTS: usize = 32
+// 2^32 divided by the golden ratio: multiplying by it spreads nearby numbers over the table
+// (Fibonacci hashing).
+const FIBONACCI_32: u32 = 0x9E3779B1
+
 /// Moves the first occurrence of each number of `reads` to the front, in order; how many there
-/// are.  `alloc` is scratch memory.
+/// are.  `alloc` is scratch memory.  (The `Bug`s below cannot happen: a probe stays below the
+/// table's size and `kept <= at`; indexing must still be proven in range, 5.3.)
 pub(package) fn dedupe(reads: []mut u32, alloc: Allocator) Stop!usize {
-    if reads.len <= SMALL_READS { return Ok(dedupe_small(reads)) }
-    var slots: usize = 32
+    if reads.len <= SMALL_READS { return dedupe_small(reads) }
+    var slots: usize = MIN_DEDUPE_SLOTS
     while slots < reads.len * 2 { slots *= 2 }
-    defer var seen = List(u32).init(alloc)
-    seen.resize(slots, 0)?
+    defer var table = List(u32).init(alloc)
+    table.resize(slots, 0)?
     let mask = slots - 1
     var kept: usize = 0
     for at in 0..reads.len {
         let number = reads[at]
-        var place = ((number *% 0x9E3779B1) as usize) & mask
-        var fresh = true
+        var place = ((number *% FIBONACCI_32) as usize) & mask
         // The table is at most half full, so the walk meets a free place.
-        for _ in 0..slots {
-            let Some(have) = seen.get(place) else { break }
-            if *have == 0 { break }
-            if *have == number {
-                fresh = false
+        loop {
+            let have = table.get_mut(place) ?? return Err(.Bug)
+            if *have == number { break }
+            if *have == 0 {
+                *have = number
+                *(reads.get_mut(kept) ?? return Err(.Bug)) = number
+                kept += 1
                 break
             }
             place = (place + 1) & mask
         }
+    }
+    Ok(kept)
+}
+
+fn dedupe_small(reads: []mut u32) Stop!usize {
+    var kept: usize = 0
+    for at in 0..reads.len {
+        let number = reads[at]
+        let front = reads.slice(0, kept) ?? return Err(.Bug)
+        var fresh = true
+        for have in front { if have == number { fresh = false } }
         if fresh {
-            if seen.get_mut(place) is Some(slot) { *slot = number }
-            if kept < reads.len { reads[kept] = number }
+            *(reads.get_mut(kept) ?? return Err(.Bug)) = number
             kept += 1
         }
     }
     Ok(kept)
 }
 
-fn dedupe_small(reads: []mut u32) usize {
-    var kept: usize = 0
-    for at in 0..reads.len {
-        let number = reads[at]
-        var fresh = true
-        for before in 0..kept {
-            if before < reads.len and reads[before] == number { fresh = false }
-        }
-        if fresh {
-            if kept < reads.len { reads[kept] = number }
-            kept += 1
-        }
-    }
-    kept
-}
-
 test "the sizes the module states" {
-    testing.expect_eq(72usize, Record.size)?
-    testing.expect_eq(48usize, Frame.size)?
+    testing.expect_eq(72usize, NodeRecord.size)?
+    testing.expect_eq(48usize, QueryFrame.size)?
 }
 
 test "a claim names its job state and frame" {
@@ -385,4 +469,18 @@ test "duplicates go, the first occurrences stay in order" (alloc: Allocator) {
     expect *(many.get(0) ?? &0) == 3
     expect *(many.get(198) ?? &0) == 597
     expect *(many.get(199) ?? &0) == 4
+}
+
+test "a state and a frame's flags come back from the words that store them" {
+    let states: [_]State = [.Empty, .Running, .Member(0), .Member(u32.MAX), .Done]
+    for state in states {
+        expect State.from(state.word()) == state
+        testing.expect_eq(state is .Done, State.done(state.word()))?
+    }
+    let frame_flags: [_]FrameFlags = [
+        FrameFlags.NONE,
+        FrameFlags.RECOVERING,
+        FrameFlags { abandoned: true, root: true, recover: false },
+    ]
+    for flags in frame_flags { expect FrameFlags.from_bits(flags.bits()) == flags }
 }

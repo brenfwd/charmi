@@ -1,0 +1,385 @@
+// sema.lower.suite: the tests of lowering, over trees made by hand and read from fixtures.
+//
+// Exports: nothing; this module holds tests only.
+//
+// Every function lowered is verified (`cir.verify`); a violation is printed after the functions,
+// one line each, so that a test comparing the text shows it.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import cir.func.Attrs
+import cir.func.Function
+import cir.program.Program
+import cir.text.print_function
+import cir.types.Types
+import cir.verify.Where
+import cir.verify.verify_program
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.lower.bench.generated
+import sema.lower.input.Input
+import sema.lower.input.SetMembers
+import sema.lower.lower.lower
+import sema.lower.read_tt.read_tree
+import sema.queries.error_set.ErrorMember
+import sema.tt.kit.add_tree
+import sema.tt.tree.Tree
+import std.testing
+import types.key.TypeId
+import types.kit.Kit
+import types.read.Reader
+import types.read_defs.read_defs
+import types.text.Defs
+
+// Lowers `tree` over the nominal facts `defs` and prints the functions, then the violations of
+// the verifier and the diagnostics, one line each.
+fn lowered(ctx: &Ctx, kit: &Kit, defs: &Defs, tree: &Tree, out: &mut List(u8)) Stop!void {
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
+    defer var sets = List(SetMembers).init(ctx.alloc())
+    inferred_sets(ctx, defs, &mut sets)?
+    let input = Input { attrs: Attrs.plain(), sources: &[], sets: sets.as_slice() }
+    let (functions, interpreted, diagnostics) = lower(ctx, tree, &types, &input)?.split()
+    var written: Stop!void = Ok()
+    for found in diagnostics.as_slice() {
+        if written is Ok(_) { written = write_diagnostic(ctx, &found, out) }
+    }
+    diagnostics.deinit()
+    let any_interpreted = interpreted.len() > 0
+    let compiled = printed(ctx, functions, &types, out)
+    // The interpreter's copies follow, under a line of their own.
+    let marked: Stop!void = if any_interpreted and compiled is Ok(_) {
+        out.extend_from_slice("// interpreted\n")
+    } else {
+        Ok()
+    }
+    let again = printed(ctx, interpreted, &types, out)
+    written?
+    compiled?
+    marked?
+    again
+}
+
+// Prints `functions` as one program, then a line per violation the verifier finds in them.
+fn printed(ctx: &Ctx, functions: List(Function), types: &Types, out: &mut List(u8)) Stop!void {
+    defer var program = Program.init(ctx.alloc())
+    var added: Stop!void = Ok()
+    let rest = for function in functions.drain() {
+        if added is Ok(_) { added = program.add_function(function) } else { function.deinit() }
+    }
+    rest.free_empty()
+    added?
+    for index in 0..program.function_count() {
+        if index > 0 { out.push(b'\n')? }
+        print_function(ctx, program.function(index) ?? continue, types, out)?
+    }
+    defer var violations = verify_program(ctx, &program, types, .Any)?
+    for found_one in violations.as_slice() {
+        let line = fmt(
+            "// violation: function {}: {} at {}\n",
+            found_one.function,
+            found_one.violation.rule.text(),
+            where_text(ctx.alloc(), &found_one.violation.at),
+        )
+        out.extend_from_slice(message_of(ctx.alloc(), line.to_string(ctx.alloc())))?
+    }
+    Ok()
+}
+
+// The inferred error sets of `defs`: an error set every variant of which an earlier error set has
+// is inferred from those sets (the first that has each name is its source).
+fn inferred_sets(ctx: &Ctx, defs: &Defs, out: &mut List(SetMembers)) Stop!void {
+    let alloc = ctx.alloc()
+    let all = defs.types()
+    for i in 0..all.len {
+        let .ErrorSet(names) = defs.shape(ctx, all[i])? else { continue }
+        defer var members = List(ErrorMember).init(alloc)
+        for name in names {
+            let source = earlier_with(ctx, defs, all.slice(0, i) ?? &[], name)? ?? break
+            members.push(ErrorMember { source, variant: name, payload: None })?
+        }
+        if names.len == 0 or members.len() < names.len { continue }
+        let kept = List(ErrorMember).from_slice(alloc, members.as_slice())?.leak()
+        out.push(SetMembers { set: all[i], members: kept })?
+    }
+    Ok()
+}
+
+// The first of `earlier` that is an error set with a variant `name`.
+fn earlier_with(ctx: &Ctx, defs: &Defs, earlier: []TypeId, name: Sym) Stop!?TypeId {
+    for ty in earlier {
+        let .ErrorSet(names) = defs.shape(ctx, ty)? else { continue }
+        for have in names { if have == name { return Ok(Some(ty)) } }
+    }
+    Ok(None)
+}
+
+// Where a violation is: the signature, `%N`, instruction `iN` or the terminator of `bbN`.
+fn where_text(alloc: Allocator, at: &Where) []u8 {
+    let built = match *at {
+        .Function => fmt("the signature").to_string(alloc),
+        .Local(local) => fmt("%{}", local.raw()).to_string(alloc),
+        .Inst(inst) => fmt("i{}", inst.raw()).to_string(alloc),
+        .Term(block) => fmt("the end of bb{}", block.raw()).to_string(alloc),
+    }
+    message_of(alloc, built)
+}
+
+// `// CODE @lo..hi message`, then `//   @lo..hi label` per label.
+fn write_diagnostic(ctx: &Ctx, found: &Diagnostic, out: &mut List(u8)) Stop!void {
+    let alloc = ctx.alloc()
+    let (lo, hi) = if found.primary is Some(label) { offsets_of(label.at) } else { (0, 0) }
+    let head = fmt("// {} @{}..{} {}\n", found.code.text(), lo, hi, found.message)
+    out.extend_from_slice(message_of(alloc, head.to_string(alloc)))?
+    for label in found.labels {
+        let (from, to) = offsets_of(label.at)
+        let line = fmt("//   @{}..{} {}\n", from, to, label.text)
+        out.extend_from_slice(message_of(alloc, line.to_string(alloc)))?
+    }
+    Ok()
+}
+
+fn offsets_of(at: Pos) (u32, u32) {
+    match at {
+        .Rel(offsets) => (offsets.lo, offsets.hi),
+        .Abs(span) => (span.lo, span.hi),
+    }
+}
+
+// A fixture: optional type definitions, then sections separated by `====` lines, each a dump of a
+// typed tree, a `----` line, and the CIR it lowers to.  The text rebuilt with the CIR lowering
+// gives must be the fixture.  Every tree is read first, so that the trees outlive the text.
+fn expect_fixture(alloc: Allocator, text: []u8) !void {
+    defer var kit = Kit.init(alloc)?
+    let reading = kit.ctx()
+    defer _ = reading.finish()
+    defer var defs = Defs.init(alloc)
+    let body_at = find(text, "body b") ?? return Err(error.NoBody)
+    let header = text.slice(0, body_at) ?? ""
+    var reader = Reader.init(&reading, &kit.pool, &kit.decls, header)
+    if read_defs(&mut reader, &mut defs)? is None { return Err(error.BadDefinitions) }
+    defer var dumps = List([]u8).init(alloc)
+    split_sections(text.slice(body_at, text.len) ?? "", &mut dumps)?
+    var trees = List(Tree).init(alloc)
+    defer free_trees(trees)
+    defer var refusals = List(?[]u8).init(alloc)
+    for dump in dumps.as_slice() {
+        read_section(alloc, &reading, &kit, dump, &mut trees, &mut refusals)?
+    }
+    defer var rebuilt = List(u8).init(alloc)
+    rebuilt.extend_from_slice(header)?
+    var tree_at: usize = 0
+    for i in 0..dumps.len() {
+        if i > 0 { rebuilt.extend_from_slice(SECTION_END)? }
+        rebuilt.extend_from_slice(*(dumps.get(i) ?? continue))?
+        rebuilt.extend_from_slice(CIR_START)?
+        if *(refusals.get(i) ?? &None) is Some(refused) {
+            rebuilt.extend_from_slice(refused)?
+            continue
+        }
+        let tree = trees.get(tree_at) ?? return Err(error.Missing)
+        tree_at += 1
+        let ctx = kit.ctx()
+        let made = lowered(&ctx, &kit, &defs, tree, &mut rebuilt)
+        if ctx.finish() is Some(reason) {
+            let line = fmt("// stopped: {}\n", reason.what)
+            rebuilt.extend_from_slice(message_of(alloc, line.to_string(alloc)))?
+        } else {
+            made?
+        }
+    }
+    testing.expect_eq([]u8, text, rebuilt.as_slice())
+}
+
+// The line that ends a section's dump, and the one between sections.
+const CIR_START: []u8 = "----\n"
+const SECTION_END: []u8 = "====\n"
+
+// The dump of each section of `text`.
+fn split_sections(text: []u8, dumps: &mut List([]u8)) !void {
+    var rest = text
+    while rest.len > 0 {
+        let end = find(rest, SECTION_END) ?? rest.len
+        let section = rest.slice(0, end) ?? ""
+        let next = if end + SECTION_END.len < rest.len { end + SECTION_END.len } else { rest.len }
+        rest = rest.slice(next, rest.len) ?? ""
+        dumps.push(section.slice(0, find(section, CIR_START) ?? section.len) ?? "")?
+    }
+    Ok()
+}
+
+// The line a dump the reader stopped on is written as.
+fn stopped_line(stop: Stop) []u8 {
+    match stop {
+        .Bug => "// stopped reading: a bug\n",
+        .Unimplemented => "// stopped reading: not implemented\n",
+        .Exhausted => "// stopped reading: a limit\n",
+        .OutOfMemory | .Cancelled | .Abandoned => "// stopped reading\n",
+    }
+}
+
+// Reads one dump: its tree, or the line saying why it was refused.
+fn read_section(
+    alloc: Allocator,
+    reading: &Ctx,
+    kit: &Kit,
+    dump: []u8,
+    trees: &mut List(Tree),
+    refusals: &mut List(?[]u8),
+) !void {
+    match read_tree(reading, kit, alloc, dump) {
+        Ok(tree) => {
+            if trees.try_push(tree) is Err((_, back)) {
+                back.deinit()
+                return Err(error.OutOfMemory)
+            }
+            refusals.push(None)?
+        },
+        Err(.Refused(refusal)) => {
+            let line = fmt("// refused: line {}: {}\n", refusal.line, refusal.what)
+            refusals.push(Some(message_of(alloc, line.to_string(alloc))))?
+        },
+        Err(.StackExhausted) => return Err(error.Unreadable),
+        // The reading job's reason is kept until it finishes; the kind of stop says enough here.
+        Err(.Stop(stop)) => refusals.push(Some(stopped_line(stop)))?,
+    }
+    Ok()
+}
+
+fn free_trees(trees: List(Tree)) void {
+    let rest = for tree in trees.drain() { tree.deinit() }
+    rest.free_empty()
+}
+
+// Where `needle` first stands in `text`.
+fn find(text: []u8, needle: []u8) ?usize {
+    if needle.len > text.len { return None }
+    for at in 0..text.len - needle.len + 1 {
+        if text.slice(at, at + needle.len) == Some(needle) { return Some(at) }
+    }
+    None
+}
+
+const CONTROL: []u8 = @embed_file("fixtures/control.txt")
+const PATTERNS: []u8 = @embed_file("fixtures/patterns.txt")
+const DEFERS: []u8 = @embed_file("fixtures/defers.txt")
+const CALLS: []u8 = @embed_file("fixtures/calls.txt")
+const PLACES: []u8 = @embed_file("fixtures/places.txt")
+const CONVERT: []u8 = @embed_file("fixtures/convert.txt")
+const LINEARITY_MIRROR: []u8 = @embed_file("fixtures/analysis/linearity.txt")
+const LINEARITY_CIR: []u8 = @embed_file("fixtures/analysis/linearity.cir")
+const BORROW_MIRROR: []u8 = @embed_file("fixtures/analysis/borrow.txt")
+const BORROW_CIR: []u8 = @embed_file("fixtures/analysis/borrow.cir")
+
+test "control flow: counted loops, continue, break with a value, and/or, early return" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, CONTROL)?
+}
+
+const ADD: []u8 = @embed_file("fixtures/add.cir")
+const GENERATED: []u8 = @embed_file("fixtures/generated.cir")
+
+// Lowers `tree` (with no nominal facts) in a context of its own, which ends before the tree does,
+// and expects `expected`.
+fn expect_lowered(alloc: Allocator, kit: &Kit, tree: &Tree, expected: []u8) !void {
+    let defs = Defs.init(alloc)
+    defer defs.deinit()
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var out = List(u8).init(alloc)
+    lowered(&ctx, kit, &defs, tree, &mut out)?
+    testing.expect_eq([]u8, expected, out.as_slice())
+}
+
+test "a straight-line body: parameters, a let with its storage, the tail into the result" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let built = kit.ctx()
+    defer _ = built.finish()
+    let tree = add_tree(&kit, &built, alloc)?
+    defer tree.deinit()
+    expect_lowered(alloc, &kit, &tree, ADD)?
+}
+
+test "the generated tree of the benchmark lowers to a function that verifies" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let built = kit.ctx()
+    defer _ = built.finish()
+    let (tree, count) = generated(&kit, &built, alloc, 8)?
+    defer tree.deinit()
+    expect count > 50
+    let defs = Defs.init(alloc)
+    defer defs.deinit()
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var out = List(u8).init(alloc)
+    lowered(&ctx, &kit, &defs, &tree, &mut out)?
+    testing.expect_eq([]u8, GENERATED, out.as_slice())?
+}
+
+test "pattern sites: match, is in a condition, let-else, ?, ??, integer ranges, a linear subject" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, PATTERNS)?
+}
+
+test "the defer examples of 4.6: errdefer at `?`, defer after the result, defers in a loop" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, DEFERS)?
+}
+
+test "calls: a closure and its body, a function value, an intrinsic, an inline method, B0003" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, CALLS)?
+}
+
+test "places, every obligation kind, and `in_comptime` in the compiled and interpreted copies" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, PLACES)?
+}
+
+test "conversions: to an option, an error and a result widened into an inferred set" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, CONVERT)?
+}
+
+test "the source-level forms of the linearity fixtures lower to the functions their mirror holds" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, LINEARITY_MIRROR)?
+}
+
+// The functions of the mirror `cir` (lines from `fn @` to `}`) that `lowered` does not hold.
+fn missing_from(alloc: Allocator, cir: []u8, lowered: []u8) !usize {
+    defer var missing = List([]u8).init(alloc)
+    var rest = cir
+    // A function starts a line with `fn @` (`declare fn @..` lines are not functions).
+    while find(rest, "\nfn @") is Some(start) {
+        let from = rest.slice(start + 1, rest.len) ?? break
+        let end = (find(from, "\n}\n") ?? break) + 3
+        let function = from.slice(0, end) ?? break
+        if find(lowered, function) is None { missing.push(function)? }
+        rest = from.slice(end, from.len) ?? break
+    }
+    Ok(missing.len())
+}
+
+test "every function the analysis suites run from the mirrors is one lowering makes" (
+    alloc: Allocator,
+) {
+    testing.expect_eq(0usize, missing_from(alloc, LINEARITY_CIR, LINEARITY_MIRROR)?)?
+    testing.expect_eq(0usize, missing_from(alloc, BORROW_CIR, BORROW_MIRROR)?)?
+}
+
+test "the source-level forms of the borrow fixtures lower to the functions their mirror holds" (
+    alloc: Allocator,
+) {
+    expect_fixture(alloc, BORROW_MIRROR)?
+}

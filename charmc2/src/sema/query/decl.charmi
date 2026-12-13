@@ -1,6 +1,6 @@
 // sema.query.decl: what a query declaration is, and the small types every part of the engine uses.
 //
-// Exports, each imported by name (`import sema.query.decl.Store`): `Store`, `Limits`, `Stats`,
+// Exports, each imported by name (`import sema.query.decl.Reuse`): `Info`, `Reuse`, `Limits`, `Stats`,
 // `Node`, `KeyId`, `MAX_QUERIES`, `MAX_KEYS`, `check_query`.
 //
 // A query is declared once, as a type, anywhere below its users:
@@ -8,23 +8,31 @@
 //     pub const Signature = struct {
 //         pub const Key = FnKey            // free, `Send` and `Sync`, with `hash` and `eql`
 //         pub const Result = Sig           // free; what it points to is in session memory
-//         pub const NAME: []u8 = "signature"
-//         pub const SLOT: usize = 3        // its place in the engine, below MAX_QUERIES
-//         pub const STORE: Store = .Proof
-//         pub const VERSION: u32 = 1       // raised when the meaning of a saved result changes
+//         pub const KeyCodec = FnKeyCodec  // the key's saved form (below)
+//         pub const INFO: Info = Info {
+//             name: "signature",
+//             slot: 3,                     // its place in the engine, below MAX_QUERIES
+//             store: .Proof,
+//         }
 //
 //         /// Of the value alone: no pool id, no address, nothing that differs between runs.
 //         pub fn fingerprint(host: &Host, result: &Result) Fingerprint
-//         /// The key as bytes that mean the same in every session (a path, a structural key).
-//         pub fn save_key(host: &Host, ctx: &Ctx, key: &Key, out: &mut List(u8)) Stop!void
-//         /// The key those bytes name now; `None` when the thing no longer exists.
-//         pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?Key
-//         /// The result of a member of a cycle: its diagnostic and its recovery value.
+//         /// The result of a member of a cycle: its diagnostic and its recovery value.  A query
+//         /// that is on no cycle (an input, which asks for nothing) leaves it out: a cycle through
+//         /// it is then an internal error.
 //         pub fn recover(db: &Db(Host), key: &Key, cycle: &Cycle) Stop!Result
 //         // `.Value` only:
 //         pub fn save(host: &Host, ctx: &Ctx, result: &Result, out: &mut List(u8)) Stop!void
 //         pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!Result
 //     }
+//
+// A `KeyCodec` is any type with these two functions; queries with one kind of key share it, and a
+// key type of one query is usually its own:
+//
+//     /// The key as bytes that mean the same in every session (a path, a structural key).
+//     pub fn save(key: &Key, host: &Host, ctx: &Ctx, out: &mut List(u8)) Stop!void
+//     /// The key those bytes name now; `None` when the thing no longer exists.
+//     pub fn load(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?Key
 //
 // `ctx` is the context of the job that saves or loads (its scratch arena, its cancellation flag).
 //
@@ -47,8 +55,19 @@ pub const KeyId = distinct(.niche) u32
 /// How many keys one query may have in a process; one more is `Stop.Exhausted`.
 pub const MAX_KEYS: u32 = 1u32 << KEY_BITS
 
+/// What names a query and says how its results are kept: a declaration's `INFO`.
+pub const Info = struct {
+    /// The query's name in statistics, cycle diagnostics and saved tables.
+    pub name: []u8,
+    /// Its place in the engine, below `MAX_QUERIES`.
+    pub slot: usize,
+    pub store: Reuse,
+    /// Raised when the meaning of a saved result changes.
+    pub version: u32 = 1,
+}
+
 /// What of a query's results a later session may reuse.
-pub const Store = enum {
+pub const Reuse = enum {
     /// Everything: a later session reads the value back with `load` instead of computing it.
     Value,
     /// The proof that it is unchanged (fingerprint, what it read, its diagnostics): users are not
@@ -61,21 +80,28 @@ pub const Store = enum {
     Volatile,
 }
 
+// The defaults of `Limits`; their fields say what each one bounds and why it is this much.
+const DEFAULT_DEPTH: u32 = 100000
+const DEFAULT_FRAMES_PER_STACK: u32 = 16
+const DEFAULT_WASTE_FLOOR: u64 = 16 * 1024 * 1024
+
 /// The limits of an engine.
 pub const Limits = struct {
     /// The deepest nesting of computations.  It is bounded by memory, not by a thread's stack
     /// (the engine continues on a fresh stack segment every `frames_per_stack` computations); one
-    /// more is `Stop.Exhausted`, a fatal error that names this limit.
-    pub depth: u32 = 100000,
+    /// more is `Stop.Exhausted`, a fatal error that names this limit.  A value above the engine's
+    /// bound (`MAX_DEPTH`) is lowered to it.
+    pub depth: u32 = DEFAULT_DEPTH,
     /// Computations nested on one stack segment before the engine asks the pool for a fresh one.
-    /// A segment is 1 MiB: 16 leaves each nested computation 64 KiB, the engine's own frames
-    /// (about 4 KiB) included.  At most 48, three quarters of the nesting the engine's one
-    /// recursive function is compiled for on a segment (64); a call it refuses for lack of stack
-    /// moves to a fresh segment by itself.
-    pub frames_per_stack: u32 = 16,
+    /// With a segment of `jobs.pool.SEGMENT` bytes, 16 leaves each nested computation a sixteenth
+    /// of it, the engine's own frames (about 4 KiB) included.  It is raised to 1 and lowered to
+    /// `MAX_FRAMES_PER_STACK`: three quarters of the nesting the engine's one recursive function is
+    /// compiled for on a segment (`NESTING`); a call it refuses for lack of stack moves to a fresh
+    /// segment by itself.
+    pub frames_per_stack: u32 = DEFAULT_FRAMES_PER_STACK,
     /// Session bytes below which `Engine.wasteful` never says yes: compacting a small engine
     /// costs more than the memory it gives back.
-    pub waste_floor: u64 = 16 * 1024 * 1024,
+    pub waste_floor: u64 = DEFAULT_WASTE_FLOOR,
 }
 
 /// The totals of a generation, for tests and statistics.
@@ -121,7 +147,9 @@ pub const Node = struct {
 /// Refuses, at compile time, a type that is not a query declaration.
 pub fn check_query(comptime Q: type) void {
     comptime {
-        if Q.SLOT >= MAX_QUERIES { @compile_error("a query's SLOT must be below MAX_QUERIES") }
+        if Q.INFO.slot >= MAX_QUERIES {
+            @compile_error("a query's INFO.slot must be below MAX_QUERIES")
+        }
         if Q.Key.linear or Q.Result.linear {
             @compile_error("a query's Key and Result must be free types")
         }

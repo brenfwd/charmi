@@ -49,12 +49,22 @@ import types.layout.Work
 import types.layout.offset_at
 import types.layout.tag_for
 import types.layout_kit.Definer
-import types.layout_kit.all_targets
-import types.layout_kit.c_function
 import types.layout_kit.int
 import types.layout_kit.number
+import types.layout_kit.run_with_table
 import types.layout_kit.vector
 import types.layout_kit.view
+
+/// The bytes of an eightbyte: the unit of eight bytes that System V and AAPCS64 split an aggregate
+/// into, the size of an integer register of a 64-bit target.
+pub const EIGHTBYTE: u32 = 8
+/// The eightbytes of an aggregate that System V passes in registers: at most two.
+pub const EIGHTBYTES: u64 = 2
+/// The members of a homogeneous float aggregate: at most four (AAPCS64, "HFA").
+pub const MAX_FLOAT_MEMBERS: u64 = 4
+// The parts of a linear `dyn` view that `place_words` gives offsets for: the object, the
+// allocator and the table.
+const LINEAR_VIEW_PARTS: usize = 3
 
 /// A value a machine register holds.
 pub const Scalar = enum {
@@ -70,9 +80,9 @@ pub const Scalar = enum {
     pub fn bytes(self: &Scalar, pointer_bytes: u32) u32 {
         match *self {
             .Bool => 1,
-            .Int(kind) => kind.bits() / 8,
-            .Float(.F32) => 4,
-            .Float(.F64) => 8,
+            .Int(kind) => kind.bits() / u8.BITS,
+            .Float(.F32) => f32.size.truncate(u32),
+            .Float(.F64) => f64.size.truncate(u32),
             .Pointer => pointer_bytes,
         }
     }
@@ -136,10 +146,10 @@ pub const Aggregate = struct {
         let .Scalar(.Float(kind)) = (leaves.get(0)?).kind else { return None }
         for leaf in leaves { if leaf.kind != LeafKind.Scalar(.Float(kind)) { return None } }
         let bytes: u64 = match kind {
-            .F32 => 4,
-            .F64 => 8,
+            .F32 => f32.size as u64,
+            .F64 => f64.size as u64,
         }
-        if self.size % bytes != 0 or self.size / bytes > 4 { return None }
+        if self.size % bytes != 0 or self.size / bytes > MAX_FLOAT_MEMBERS { return None }
         Some(FloatMembers { kind, count: (self.size / bytes).truncate(u32) })
     }
 
@@ -148,15 +158,17 @@ pub const Aggregate = struct {
     /// aggregate of class MEMORY.
     pub fn eightbytes(self: &Aggregate) ?[2]Eightbyte {
         let leaves = self.leaves?
-        if self.size > 16 { return None }
+        if self.size > EIGHTBYTES * EIGHTBYTE as u64 { return None }
         var classes = [Eightbyte.Unused, Eightbyte.Unused]
         for leaf in leaves {
             let is_float = leaf.kind is .Scalar(.Float(_))
             // A scalar's size is its alignment, a power of two.
             if leaf.kind is .Scalar(_) and leaf.offset & (leaf.bytes - 1) != 0 { return None }
             for (index, class) in (&mut classes).enumerate() {
-                let start = index.truncate(u32) * 8
-                if leaf.offset >= start + 8 or leaf.offset + leaf.bytes <= start { continue }
+                let start = index.truncate(u32) * EIGHTBYTE
+                if leaf.offset >= start + EIGHTBYTE or leaf.offset + leaf.bytes <= start {
+                    continue
+                }
                 *class = if is_float and *class != Eightbyte.Integer { .Sse } else { .Integer }
             }
         }
@@ -417,7 +429,7 @@ fn view_leaves(layouts: &Layouts, base: u32, offsets: []u128, leaves: &mut List(
     for index in 0..offsets.len {
         insert_leaf(leaves, word(layouts, base + offset_at(offsets, index), .Pointer))?
     }
-    if offsets.len == 3 {
+    if offsets.len == LINEAR_VIEW_PARTS {
         let allocator = base + offset_at(offsets, 1)
         insert_leaf(leaves, word(layouts, allocator + pointer, .Pointer))?
         insert_leaf(leaves, word(layouts, allocator + 2 * pointer, .Int(.U8)))?
@@ -432,8 +444,8 @@ fn c_struct(kit: &Kit, ctx: &Ctx, table: &mut Table, path: []u8, types: []TypeId
     Ok(ty)
 }
 
-// The C types the classification tests name by path: the examples of the platform documents.
-fn define_abi_types(kit: &Kit, ctx: &Ctx, table: &mut Table) Stop!void {
+/// The C types the classification tests name by path: the examples of the platform documents.
+pub(test) fn define_abi_types(kit: &Kit, ctx: &Ctx, table: &mut Table) Stop!void {
     let pool = &kit.pool
     _ = c_struct(kit, ctx, table, "abi.t::Empty", &[])?
     // System V AMD64 ABI 3.2.3: `struct { int a, b; double d; }` and its neighbours.
@@ -493,8 +505,8 @@ fn aggregate_of(
     }
 }
 
-// The number of the first type that is not the scalar it should be; 0 when all are.
-fn first_wrong_scalar(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
+/// The number of the first type that is not the scalar it should be; 0 when all are.
+pub(test) fn first_wrong_scalar(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
     let pool = &kit.pool
     let id = kit.nominal(ctx, .Distinct, "abi.t::Id")?
     let range = RangeKey {
@@ -509,8 +521,8 @@ fn first_wrong_scalar(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
         (F32, Scalar.Float(.F32)),
         (pool.ref_to(U8, false)?, Scalar.Pointer),
         (pool.option_of(pool.ptr_to(U8, false)?)?, Scalar.Pointer),
-        (pool.option_of(c_function(kit, ctx)?)?, Scalar.Pointer),
-        (kit.function(ctx)?, Scalar.Pointer),
+        (pool.option_of(kit.function(ctx, .C)?)?, Scalar.Pointer),
+        (kit.function(ctx, .Charmi)?, Scalar.Pointer),
         (id, Scalar.Int(.U32)),
         (pool.option_of(id)?, Scalar.Int(.U32)),
         (pool.intern_type(ctx, &kit.decls, .Range(range))?, Scalar.Int(.U32)),
@@ -531,9 +543,9 @@ fn first_wrong_scalar(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
     Ok(0)
 }
 
-// The number of the first struct or union whose System V eightbytes are not the document's; 0
-// when all are.
-fn first_wrong_eightbytes(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
+/// The number of the first struct or union whose System V eightbytes are not the document's; 0
+/// when all are.
+pub(test) fn first_wrong_eightbytes(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
     let integer = Eightbyte.Integer
     let sse = Eightbyte.Sse
     let unused = Eightbyte.Unused
@@ -560,9 +572,9 @@ fn first_wrong_eightbytes(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
     Ok(0)
 }
 
-// The number of the first aggregate whose float members or single scalar are not what AAPCS64
-// and the WebAssembly C ABI say; 0 when all are.
-fn first_wrong_members(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
+/// The number of the first aggregate whose float members or single scalar are not what AAPCS64
+/// and the WebAssembly C ABI say; 0 when all are.
+pub(test) fn first_wrong_members(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
     let floats: [_]([]u8, ?FloatMembers) = [
         ("abi.t::FourFloats", Some(FloatMembers { kind: .F32, count: 4 })),
         ("abi.t::FiveFloats", None),
@@ -609,9 +621,9 @@ fn leaves_of(layouts: &Layouts, ctx: &Ctx, ty: TypeId) Stop![]Leaf {
     }
 }
 
-// The number of the first aggregate whose leaves are not the expected ones on a target whose
-// pointers are `word` bytes; 0 when all are.
-fn first_wrong_leaves(kit: &Kit, ctx: &Ctx, layouts: &Layouts, word: u32) Stop!u32 {
+/// The number of the first aggregate whose leaves are not the expected ones on a target whose
+/// pointers are `word` bytes; 0 when all are.
+pub(test) fn first_wrong_leaves(kit: &Kit, ctx: &Ctx, layouts: &Layouts, word: u32) Stop!u32 {
     let pool = &kit.pool
     let pointer = LeafKind.Scalar(.Pointer)
     let slice = leaves_of(layouts, ctx, pool.slice_of(U8, false)?)?
@@ -650,8 +662,8 @@ fn first_wrong_leaves(kit: &Kit, ctx: &Ctx, layouts: &Layouts, word: u32) Stop!u
     Ok(0)
 }
 
-// Every check of `abi_class`: scalars, eightbytes, members, and the leaves on x86-64 and wasm32.
-fn wrong_classes(
+/// Every check of `abi_class`: scalars, eightbytes, members, and the leaves on x86-64 and wasm32.
+pub(test) fn wrong_classes(
     kit: &Kit,
     ctx: &Ctx,
     table: &mut Table,
@@ -674,19 +686,17 @@ fn wrong_classes(
 test "abi_class: scalars, the System V eightbytes, homogeneous float aggregates, single-scalar structs and the leaves of an aggregate" (
     alloc: Allocator,
 ) {
-    let targets = all_targets()
-    defer let store = Store.init()
-    defer let kit = Kit.init(alloc)?
-    defer var table = Table.init(alloc)
-    let ctx = kit.ctx()
-    let wrong = wrong_classes(&kit, &ctx, &mut table, &store, &targets)
-    let reason = ctx.finish()
-    if reason is Some(why) { return Err(testing.fail(why.what)) }
-    expect wrong? == [0u32, 0, 0, 0, 0]
+    let wrong = run_with_table(5, alloc, wrong_classes)?
+    testing.expect_eq([5]u32, [0u32, 0, 0, 0, 0], wrong)?
 }
 
-// The reason `abi_class` gives for refusing `abi.t::Itself`, a struct that holds itself.
-fn class_refusal(kit: &Kit, table: &mut Table, store: &Store, target: &Target) Stop!?[]u8 {
+/// The reason `abi_class` gives for refusing `abi.t::Itself`, a struct that holds itself.
+pub(test) fn class_refusal(
+    kit: &Kit,
+    table: &mut Table,
+    store: &Store,
+    target: &Target,
+) Stop!?[]u8 {
     let ctx = kit.ctx()
     let defined = define_abi_types(kit, &ctx, table)
     let itself = kit.nominal(&ctx, .Struct, "abi.t::Itself")

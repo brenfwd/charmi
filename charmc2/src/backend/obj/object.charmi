@@ -11,6 +11,7 @@
 // keep their names and numbers.  The format's own bookkeeping (string and symbol tables,
 // relocation sections, section symbols, the stack note, Mach-O load commands) is not listed.
 
+import backend.obj.builder.NameSpan
 import backend.obj.builder.ObjectBuilder
 import backend.obj.builder.Place
 import backend.obj.builder.RelocAt
@@ -18,6 +19,7 @@ import backend.obj.builder.RelocTo
 import backend.obj.builder.SymbolDef
 import backend.obj.builder.SymbolId
 import backend.obj.bytes.ReadError
+import backend.obj.idlist.IdList
 import backend.obj.kinds.Binding
 import backend.obj.kinds.RelocKind
 import backend.obj.kinds.SectionKind
@@ -36,8 +38,8 @@ pub const ReadSymbolId = distinct(.niche) u32
 
 /// A section as read.
 pub const ReadSection = struct {
-    name_start: u32,
-    name_len: u32,
+    /// Its name: `ObjectFile.name(section.name)`.
+    pub name: NameSpan,
     data_start: u64,
     /// The kind, when the section is one this directory writes.
     pub kind: ?SectionKind,
@@ -51,8 +53,8 @@ pub const ReadSection = struct {
 
 /// A symbol as read.
 pub const ReadSymbol = struct {
-    name_start: u32,
-    name_len: u32,
+    /// Its name without the format's decoration: `ObjectFile.name(symbol.name)`.
+    pub name: NameSpan,
     /// The section that defines it; `None` when undefined.
     pub section: ?ReadSectionId,
     /// Its offset from the section's start.
@@ -100,8 +102,8 @@ pub const ObjectFile = linear struct {
     pub mut stack_note: bool,
     names: List(u8),
     data: List(u8),
-    sections: List(ReadSection),
-    symbols: List(ReadSymbol),
+    sections: IdList(ReadSectionId, ReadSection),
+    symbols: IdList(ReadSymbolId, ReadSymbol),
     relocs: List(ReadReloc),
 
     /// An empty object of `format` and `arch`, its tables in `alloc`.
@@ -112,8 +114,8 @@ pub const ObjectFile = linear struct {
             stack_note: false,
             names: List(u8).init(alloc),
             data: List(u8).init(alloc),
-            sections: List(ReadSection).init(alloc),
-            symbols: List(ReadSymbol).init(alloc),
+            sections: IdList(ReadSectionId, ReadSection).init(alloc),
+            symbols: IdList(ReadSymbolId, ReadSymbol).init(alloc),
             relocs: List(ReadReloc).init(alloc),
         }
     }
@@ -143,14 +145,7 @@ pub const ObjectFile = linear struct {
     pub fn sections(self: &ObjectFile) []ReadSection { self.sections.as_slice() }
 
     /// The section `id`.
-    pub fn section(self: &ObjectFile, id: ReadSectionId) ?ReadSection {
-        Some(*self.sections.get(id.raw() as usize)?)
-    }
-
-    /// The name of a section.
-    pub fn section_name(self: &ObjectFile, s: &ReadSection) []u8 {
-        self.name_at(s.name_start, s.name_len)
-    }
+    pub fn section(self: &ObjectFile, id: ReadSectionId) ?ReadSection { self.sections.get(id) }
 
     /// The bytes of a section (empty for a zero-fill one).
     pub fn section_bytes(self: &ObjectFile, s: &ReadSection) []u8 {
@@ -162,7 +157,7 @@ pub const ObjectFile = linear struct {
     /// The first section named `name`.
     pub fn find_section(self: &ObjectFile, name: []u8) ?ReadSectionId {
         for (i, s) in self.sections.as_slice().enumerate() {
-            if self.section_name(&s) == name { return ReadSectionId.try_from(i.truncate(u32)) }
+            if self.name(s.name) == name { return ReadSectionId.try_from(i.truncate(u32)) }
         }
         None
     }
@@ -171,21 +166,13 @@ pub const ObjectFile = linear struct {
     pub fn symbols(self: &ObjectFile) []ReadSymbol { self.symbols.as_slice() }
 
     /// The symbol `id`.
-    pub fn symbol(self: &ObjectFile, id: ReadSymbolId) ?ReadSymbol {
-        Some(*self.symbols.get(id.raw() as usize)?)
-    }
-
-    /// The name of a symbol, without the format's decoration.
-    pub fn symbol_name(self: &ObjectFile, s: &ReadSymbol) []u8 {
-        self.name_at(s.name_start, s.name_len)
-    }
+    pub fn symbol(self: &ObjectFile, id: ReadSymbolId) ?ReadSymbol { self.symbols.get(id) }
 
     /// The relocations, grouped by section in section order, each group in file order.
     pub fn relocs(self: &ObjectFile) []ReadReloc { self.relocs.as_slice() }
 
-    fn name_at(self: &ObjectFile, start: u32, len: u32) []u8 {
-        self.names.as_slice().slice(start as usize, start as usize + len as usize) ?? ""
-    }
+    /// The name of a section or a symbol.
+    pub fn name(self: &ObjectFile, span: NameSpan) []u8 { span.text(self.names.as_slice()) }
 
     // ---- building, for the readers ----
 
@@ -196,14 +183,12 @@ pub const ObjectFile = linear struct {
         bytes: []u8,
         s: SectionShape,
     ) ReadError!ReadSectionId {
-        let id = ReadSectionId.try_from(u32.try_from(self.sections.len()) ?? return Err(.Truncated))
-            ?? return Err(.Truncated)
-        let (name_start, name_len) = self.keep_name(name)?
+        let id = self.sections.next_id() ?? return Err(.Truncated)
+        let kept = self.keep_name(name)?
         let data_start = self.data.len() as u64
         self.data.extend_from_slice(bytes)?
         self.sections.push(ReadSection {
-            name_start,
-            name_len,
+            name: kept,
             data_start,
             kind: s.kind,
             align: s.align,
@@ -215,7 +200,7 @@ pub const ObjectFile = linear struct {
 
     /// The bytes of section `id`, to clear a field whose value was an addend.
     pub(package) fn section_bytes_mut(self: &mut ObjectFile, id: ReadSectionId) ?[]mut u8 {
-        let s = *self.sections.get(id.raw() as usize)?
+        let s = self.sections.get(id)?
         if s.zero_fill { return None }
         let start = usize.try_from(s.data_start)?
         let end = start.checked_add(usize.try_from(s.size)?)?
@@ -229,12 +214,10 @@ pub const ObjectFile = linear struct {
         name: []u8,
         sym: SymbolShape,
     ) ReadError!ReadSymbolId {
-        let id = ReadSymbolId.try_from(u32.try_from(self.symbols.len()) ?? return Err(.Truncated))
-            ?? return Err(.Truncated)
-        let (name_start, name_len) = self.keep_name(name)?
+        let id = self.symbols.next_id() ?? return Err(.Truncated)
+        let kept = self.keep_name(name)?
         self.symbols.push(ReadSymbol {
-            name_start,
-            name_len,
+            name: kept,
             section: sym.section,
             offset: sym.offset,
             size: sym.size,
@@ -249,11 +232,11 @@ pub const ObjectFile = linear struct {
         Ok(self.relocs.push(r)?)
     }
 
-    fn keep_name(self: &mut ObjectFile, name: []u8) ReadError!(u32, u32) {
-        let start = u32.try_from(self.names.len()) ?? return Err(.Truncated)
-        let len = u32.try_from(name.len) ?? return Err(.Truncated)
+    fn keep_name(self: &mut ObjectFile, name: []u8) ReadError!NameSpan {
+        let span = NameSpan.between(self.names.len(), self.names.len() + name.len)
+            ?? return Err(.Truncated)
         self.names.extend_from_slice(name)?
-        Ok((start, len))
+        Ok(span)
     }
 
     // ---- the listing ----
@@ -266,23 +249,19 @@ pub const ObjectFile = linear struct {
         errdefer out.deinit()
         for s in self.sections.as_slice() {
             let kind = if s.kind is Some(k) { k.text() } else { "-" }
-            fmt(
-                "section {} {} {} {}\n",
-                self.section_name(&s),
-                kind,
-                s.align,
-                s.size,
-            ).append_to_bytes(&mut out)?
+            fmt("section {} {} {} {}\n", self.name(s.name), kind, s.align, s.size).append_to_bytes(
+                &mut out,
+            )?
         }
         for sym in self.symbols.as_slice() {
             let place = if sym.section is Some(id) and self.section(id) is Some(s) {
-                self.section_name(&s)
+                self.name(s.name)
             } else {
                 "undefined"
             }
             fmt(
                 "symbol {} {} {} {}+{} {}\n",
-                self.symbol_name(&sym),
+                self.name(sym.name),
                 sym.binding.text(),
                 sym.kind.text(),
                 place,
@@ -295,19 +274,19 @@ pub const ObjectFile = linear struct {
             let kind = if r.kind is Some(k) { k.text() } else { "-" }
             let target = match r.to {
                 .Symbol(id) => if self.symbol(id) is Some(sym) {
-                    self.symbol_name(&sym)
+                    self.name(sym.name)
                 } else {
                     "?"
                 },
                 .Section(id) => if self.section(id) is Some(t) {
-                    self.section_name(&t)
+                    self.name(t.name)
                 } else {
                     "?"
                 },
             }
             fmt(
                 "reloc {}+{} {}/{} {}{:+}\n",
-                self.section_name(&s),
+                self.name(s.name),
                 r.offset,
                 kind,
                 r.raw,
@@ -352,7 +331,7 @@ pub const ObjectFile = linear struct {
             None => None,
         }
         b.add_symbol(ctx, SymbolDef {
-            name: self.symbol_name(sym),
+            name: self.name(sym.name),
             place,
             size: sym.size,
             binding: sym.binding,

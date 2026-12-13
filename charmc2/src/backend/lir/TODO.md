@@ -3,7 +3,8 @@
 Layer 7.  Depends on: `base`, `targets`, `types`, `cir`, `backend/abi`.  Milestone 1.  Surface frozen before
 `backend/native`, `backend/x86_64` and `backend/arm64` start.
 
-**What remains is the lowering from CIR (`lir/lower`) and its acceptance items.**  The IR itself is done: the
+**What remains is the lowering's speed target (see Acceptance).**  The lowering from CIR is done (`lower` and
+the `lower_*` modules; its design is the doc comment of `lower.charmi`).  The IR itself is done: the
 definition is the doc comment of `inst.charmi`, the text form is documented in `text.charmi`, and the modules are
 `inst` (instructions), `function` (the stored form and its reader), `builder`, `caps` (optional groups),
 `verify`, `text` and `read` (the text form), `ops` (the meaning of each computing instruction), `eval` (the
@@ -66,7 +67,7 @@ Debug: a source position marker.
 Each instruction is one 16-byte record in a flat array, with side runs for call parts, branch targets and
 operands past the third.
 
-## Lowering from CIR (`lir/lower`) (to do)
+## Lowering from CIR (`lir/lower`) (done)
 
 One pass per function, in block order, reading the CIR function with its `Proofs` and `Defers` tables:
 - a CIR local becomes a stack slot unless it is marked as a non-addressed scalar temporary that lives within one
@@ -87,7 +88,17 @@ One pass per function, in block order, reading the CIR function with its `Proofs
 - Done: `eval`, a small reference interpreter of LIR (integers, floats, memory in a byte array, calls to other
   LIR functions and to a table of host functions, traps, context switches), and `fixture`, the file format in
   which the target directories' tests give functions, data and runs.
-- To do: `lower(ctx, cir function, tables, target) Stop!Function`.
+- Done: `lower(ctx, env, function, proofs, defers) Stop!Lowered`: `Env` is the types, the layouts and the
+  driver-filled `Names` table (function symbols and linkage, frozen objects, method tables), read-only;
+  `Lowered` is the function, its trap sites (span and `backend.abi.runtime.TrapKind`) and the thread-local words
+  it needs.
+- Open: an `Env` cannot be captured by a pool job yet: a job closure capturing `&cir.types.Types` is refused
+  (C0005 "a job's closure must be Send"; its `facts` is a `dyn Nominals` view), while `&Layouts`, `&Names` and
+  `&Program` are accepted.  `Types` (or the `Nominals` view) needs to be `Send`/`Sync` before a driver lowers in
+  parallel jobs.
+- Unimplemented until the runtime contract names the symbols: the intrinsics `bench.*`, `fiber.tls_slot`,
+  `heap.*`, `sys.*`, `valgrind.*`, `arch.cpu_has`, `x86.*`, `aarch64.*`; a trapping 128-bit product; a 128-bit
+  division or shift whose obligation a fixture leaves to a trap.
 
 ## Invariants
 
@@ -103,6 +114,13 @@ One pass per function, in block order, reading the CIR function with its `Proofs
 - Done: size test for the instruction record (16 bytes).
 - Done: `eval` passes `fixtures/eval/basic.lir`, and every optional instruction ends as its expansion does
   (`fixtures/eval/expansions.lir`, 153 runs made of both).
-- To do: for every CIR fixture of `cir/` and `analysis/`: `eval(lower(f))` agrees with the CIR interpreter on
-  results, traps and memory effects (differential test; no machine code involved).
-- To do: lowering speed recorded: at least 2 million CIR instructions per second on one core.
+- Done: every function of every CIR fixture (cir, analysis, interp: 278) lowers and verifies, 65 refused by the
+  CIR verifier (`lower_suite`).  Under `eval` the lowered code agrees with the CIR interpreter on results and
+  trap kinds (`backend/crossrun/runs.charmi`): 73 interp run lines, 282 calls of fixture functions with integer
+  and bool parameters, 320 calls of generated programs (`lower_gen`); every obligation is left to a trap there.
+  Memory effects are compared through results only.
+- Partial: lowering speed recorded (`lower_speed.charmi`, `charmc bench src/backend/lir/lower_speed.charmi`, release,
+  100,000 generated CIR instructions, proofs and decisions made beforehand): 92-102 ms median per 100,000
+  under a load of 8-16 on 16 vCPUs, minimum 41.6-53.8 ms (1.9-2.4 million a second).  The target, at least 2
+  million CIR instructions per second on one core, is met by the best samples only; per-function setup (the
+  type and call-shape caches are per function) is the first place to look.

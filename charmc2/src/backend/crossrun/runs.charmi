@@ -1,0 +1,988 @@
+// backend.crossrun.runs: the lowered code run under `backend.lir.eval` against the CIR
+// interpreter.  A directory of tests alone, allowed to import both `backend/lir` and `interp`;
+// nothing imports it.
+//
+// Exports: nothing; the module is its tests.
+//
+// Each `run` and `reference` line of `interp/fixtures` (the format is `interp.suite`'s) names a
+// function, its arguments and what calling it gives.  The program is lowered as
+// `backend.lir.lower_suite` lowers it, linked into one `backend.lir.eval` machine with its data
+// (the frozen objects, the method tables, the thread-local words, the trap messages), and the
+// function is called by its calling convention: each argument's bytes are written by the pieces
+// of `backend.lir.lower_const` and handed over by the pieces of its call shape; the result is
+// gathered the same way and compared, piece by piece, with the expected value.  Every obligation
+// is left to a trap, so the lowered code checks each (`backend.lir.lower_check`); a trap site's
+// message is one byte, its kind, which tells which kind of trap stopped a run.
+//
+// A line is not run, and is counted by why, when:
+// - it expects a failure no obligation describes (a dead or uninitialized read, a quota of the
+//   interpreter, ...), which only compile-time evaluation detects;
+// - code generation refuses its function (a call of the host);
+// - an argument or the result holds an address, which the comparison cannot match;
+// - the run calls a function outside the program, which only the interpreter's host provides.
+
+import backend.abi.parts.Part
+import backend.abi.runtime
+import backend.abi.runtime.TrapKind
+import backend.abi.shape.CallShape
+import backend.abi.vtable.TableLayout
+import backend.lir.eval.Eval
+import backend.lir.function.Function
+import backend.lir.lower.Env
+import backend.lir.lower.Names
+import backend.lir.lower.lower
+import backend.lir.lower.push_decimal
+import backend.lir.lower_call.call_shape
+import backend.lir.lower_const.Leaf
+import backend.lir.lower_const.leaves
+import backend.lir.lower_gen
+import backend.lir.lower_gen.Rng
+import backend.lir.lower_suite
+import backend.lir.lower_suite.answered
+import backend.lir.lower_suite.name_program
+import backend.lir.ops.Fault
+import base.ctx.Ctx
+import base.stop.Stop
+import base.store.Store
+import base.sym.Sym
+import cir.func.Function as CirFunction
+import cir.parse.parse
+import cir.program.Program
+import cir.side.Defers
+import cir.types.Types
+import cir.verify.Mode
+import cir.verify.verify_program
+import interp.host.Host
+import interp.kit.ProgramHost
+import interp.run.Request
+import interp.run.run as interp_run
+import interp.trap.Quotas
+import interp.trap.Trap
+import std.testing
+import targets.target.Target
+import types.classify
+import types.facts.AssocConst
+import types.facts.Method
+import types.key.Param
+import types.key.PointerBase
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.layout.Layouts
+import types.read.Reader
+import types.text.Printer
+
+// The size of the property test: generated functions, and runs of each.
+const GENERATED_FUNCTIONS: usize = 80
+const GENERATED_CHECKS: usize = 4
+
+// The instructions one run may execute.
+const RUN_FUEL: u64 = 100_000_000
+
+// The instructions a `check` line may execute: a function that loops on its arguments stops.
+const CHECK_FUEL: u64 = 10_000_000
+
+// The interpreter's limits for a `check` line.
+const ORACLE_QUOTAS: Quotas = Quotas { steps: Some(1_000_000), memory: 128 << 20, depth: 1000 }
+
+// The interpreter's fixtures that have run lines.
+const FIXTURES: [_]([]u8, []u8) = [
+    ("ints", @embed_file("../../interp/fixtures/ints.cir")),
+    ("memory", @embed_file("../../interp/fixtures/memory.cir")),
+    ("enums", @embed_file("../../interp/fixtures/enums.cir")),
+    ("views", @embed_file("../../interp/fixtures/views.cir")),
+    ("vectors", @embed_file("../../interp/fixtures/vectors.cir")),
+    ("templates", @embed_file("../../interp/fixtures/templates.cir")),
+    ("spin", @embed_file("../../interp/fixtures/spin.cir")),
+]
+
+// The lines run and those not run, by why.
+const Tally = struct {
+    run: usize,
+    other_trap: usize,
+    refused: usize,
+    address: usize,
+    outside: usize,
+    // Functions not checked against the interpreter: a parameter is no integer or `bool`.
+    unchecked: usize,
+
+    const ZERO: Tally = Tally {
+        run: 0,
+        other_trap: 0,
+        refused: 0,
+        address: 0,
+        outside: 0,
+        unchecked: 0
+    }
+
+    // `run N; not run: ...`, each count with its reason.
+    fn show(self: &Tally, out: &mut List(u8)) !void {
+        let counts = [
+            ("run ", self.run),
+            ("; not run: other traps ", self.other_trap),
+            (", refused functions ", self.refused),
+            (", addresses ", self.address),
+            (", calls outside ", self.outside),
+            (", functions unchecked ", self.unchecked),
+        ]
+        for (label, count) in &counts {
+            out.extend_from_slice(label)?
+            push_decimal(out, count as u64)?
+        }
+        Ok()
+    }
+}
+
+// One `run` or `reference` line: its number and its three texts.
+const Line = struct {
+    number: usize,
+    function: []u8,
+    args: []u8,
+    expected: []u8,
+}
+
+// -- reading the lines --------------------------------------------------------------------
+
+fn index_of(text: []u8, part: []u8, from: usize) ?usize {
+    var at = from
+    while at + part.len <= text.len {
+        if (text.slice(at, at + part.len) ?? return None) == part { return Some(at) }
+        at += 1
+    }
+    None
+}
+
+// `text` after `prefix`, when it begins with it.
+fn after(text: []u8, prefix: []u8) ?[]u8 {
+    if text.len < prefix.len or (text.slice(0, prefix.len)?) != prefix { return None }
+    text.slice(prefix.len, text.len)
+}
+
+// The run line `text`, when it is one; the quota words before the call are dropped.  A
+// `// check @f (args)` line expects what the interpreter gives.
+fn line_of(text: []u8, number: usize) ?Line {
+    if after(text, "// check @") is Some(call) {
+        let open = index_of(call, " (", 0)?
+        let args = call.slice(open + 2, call.len)?
+        return Some(Line {
+            number,
+            function: call.slice(0, open)?,
+            args: args.slice(0, args.len - 1)?,
+            expected: ""
+        })
+    }
+    var body = after(text, "// run ") ?? after(text, "// reference ")?
+    // `key=N` words: the interpreter's quotas.
+    while index_of(body, "@", 0)? > 0 {
+        body = body.slice((index_of(body, " ", 0)?) + 1, body.len)?
+    }
+    let open = index_of(body, " (", 0)?
+    let close = index_of(body, ") = ", open) ?? index_of(body, ") ! ", open)?
+    Some(Line {
+        number,
+        function: body.slice(1, open)?,
+        args: body.slice(open + 2, close)?,
+        expected: body.slice(close + 2, body.len)?,
+    })
+}
+
+// The values `text` lists, separated by commas; `false` for a text that does not read.
+fn values(ctx: &Ctx, kit: &Kit, text: []u8, out: &mut List(ValueId)) Stop!bool {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    loop {
+        while reader.scan.at < text.len and *(text.get(reader.scan.at) ?? &0) == b' ' {
+            reader.scan.at += 1
+        }
+        if reader.scan.at >= text.len { return Ok(true) }
+        out.push(reader.read_value()? ?? return Ok(false))?
+        if reader.scan.at < text.len and *(text.get(reader.scan.at) ?? &0) == b',' {
+            reader.scan.at += 1
+        }
+    }
+}
+
+// The number of the function of `program` that `text` names.
+fn function_named(ctx: &Ctx, kit: &Kit, program: &Program, text: []u8) Stop!?usize {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    let target = reader.read_fn_ref()? ?? return Ok(None)
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? break
+        if kit.pool.value_key(function.name) is .Fn(found) and found.target == target {
+            return Ok(Some(index))
+        }
+    }
+    Ok(None)
+}
+
+// -- the machine --------------------------------------------------------------------------
+
+// A program lowered and linked: the machine, the functions it runs, and what names them.
+const Machine = struct {
+    env: &Env,
+    oracle: &Oracle,
+    functions: []Function,
+    // The number of each CIR function among `functions`; `None` for one not lowered.
+    lowered: []?u32,
+}
+
+// The interpreter, which gives the expected outcome of a `check` line.
+const Oracle = struct {
+    host: &ProgramHost,
+    types: Types,
+    target: &Target,
+}
+
+// The size of a value of `ty`.
+fn size_of(ctx: &Ctx, layouts: &Layouts, ty: TypeId) Stop!u64 {
+    match layouts.layout(ctx, ty)? {
+        .Fits(layout) => Ok(layout.size),
+        .TooLarge(_) | .Endless => Err(ctx.bug("crossrun: a type without a layout")),
+    }
+}
+
+// Defines a data object of `size` zero bytes named `name`, unless the name is defined: its
+// address.
+fn define_zeros(ctx: &Ctx, eval: &mut Eval, name: Sym, size: u64) Stop!u64 {
+    if eval.address_of(name) is Some(found) { return Ok(found) }
+    defer var bytes = List(u8).init(ctx.alloc())
+    for _ in 0..size { bytes.push(0)? }
+    eval.define_data(name, bytes.as_slice(), 16)
+}
+
+// A fresh data object of `size` zero bytes: `prefix` and a number make its name.
+fn scratch(ctx: &Ctx, eval: &mut Eval, prefix: []u8, number: usize, size: u64) Stop!u64 {
+    defer var text = List(u8).init(ctx.alloc())
+    text.extend_from_slice(prefix)?
+    push_decimal(&mut text, number as u64)?
+    define_zeros(ctx, eval, ctx.symbols.intern(text.as_slice())?, size)
+}
+
+// The address a pointer piece holds, `None` when the machine has no object for it.
+fn resolve(names: &Names, eval: &Eval, base: PointerBase, offset: u64) ?u64 {
+    let start = match base {
+        .Frozen(object) => eval.address_of(names.frozen(object)?)?,
+        .Function(function) => {
+            let named = names.function(function)?
+            eval.address_of(named.name)?
+        },
+    }
+    Some(start +% offset)
+}
+
+// Writes the pieces of `value` at `addr`; `false` when one holds an address the machine lacks.
+fn write_value(ctx: &Ctx, m: &Machine, eval: &mut Eval, addr: u64, value: ValueId) !bool {
+    defer var pieces = List(Leaf).init(ctx.alloc())
+    leaves(ctx, m.env.types, m.env.layouts, value, &mut pieces)?
+    for piece in pieces.as_slice() {
+        let at = addr + piece.offset
+        match piece.kind {
+            .Bits(bits, size) => write_bits(eval, at, bits, size)?,
+            .Bytes(bytes) => for (k, byte) in bytes.enumerate() {
+                eval.mem.store(at + k as u64, 1, byte as u64)?
+            },
+            .Function(function) => {
+                let target = resolve(m.env.names, eval, .Function(function), 0) ?? return Ok(false)
+                eval.mem.store(at, 8, target)?
+            },
+            .Pointer(base, offset) => {
+                let target = resolve(m.env.names, eval, base, offset) ?? return Ok(false)
+                eval.mem.store(at, 8, target)?
+            },
+        }
+    }
+    Ok(true)
+}
+
+// Writes the low `size` bytes of `bits` at `at`.
+fn write_bits(eval: &mut Eval, at: u64, bits: u128, size: u64) !void {
+    var rest = bits
+    for k in 0..size {
+        eval.mem.store(at + k, 1, rest.truncate(u8) as u64)?
+        rest >>= 8
+    }
+    Ok()
+}
+
+// The `size` bytes at `at`, little-endian.
+fn read_bits(eval: &Eval, at: u64, size: u64) !u128 {
+    let bytes = eval.mem.read(at, size)?
+    var bits: u128 = 0
+    var k = bytes.len
+    while k > 0 {
+        k -= 1
+        bits = bits << 8 | *(bytes.get(k) ?? &0) as u128
+    }
+    Ok(bits)
+}
+
+// True when a piece of one of `values` is an address.
+fn any_address(ctx: &Ctx, env: &Env, values: []ValueId) Stop!bool {
+    defer var pieces = List(Leaf).init(ctx.alloc())
+    for value in values { leaves(ctx, env.types, env.layouts, value, &mut pieces)? }
+    for piece in pieces.as_slice() {
+        if piece.kind is .Function(_) or piece.kind is .Pointer(_, _) { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// Defines every frozen object and method table of the program in the machine.
+fn define_program_data(
+    ctx: &Ctx,
+    m: &Machine,
+    eval: &mut Eval,
+    program: &Program,
+    frozen: []ValueId,
+) !void {
+    // Every object first, so that a pointer into any of them resolves.
+    for value in frozen {
+        let name = m.env.names.frozen(value) ?? continue
+        _ = define_zeros(ctx, eval, name, size_of(ctx, m.env.layouts, m.env.types.type_of(value))?)?
+    }
+    for value in frozen {
+        let addr = eval.address_of(m.env.names.frozen(value) ?? continue) ?? continue
+        _ = write_value(ctx, m, eval, addr, value)?
+    }
+    for index in 0..program.vtable_count() {
+        let table = program.vtable(index) ?? break
+        let name = m.env.names.table(table.iface, table.concrete) ?? continue
+        _ = define_zeros(ctx, eval, name, table_layout(ctx, m.env, table.iface)?.size())?
+    }
+    for index in 0..program.vtable_count() { fill_table(ctx, m, eval, program, index)? }
+    Ok()
+}
+
+// The shape of the tables of `iface`.
+fn table_layout(ctx: &Ctx, env: &Env, iface: TypeId) Stop!TableLayout {
+    let embeds = if env.types.shape(ctx, iface)? is Some(.Interface(shape)) {
+        shape.embeds.len
+    } else {
+        0
+    }
+    defer var methods = List(Method).init(ctx.alloc())
+    defer var consts = List(AssocConst).init(ctx.alloc())
+    env.types.members(ctx, iface, &mut methods, &mut consts)?
+    Ok(TableLayout {
+        methods: methods.len().truncate(u32),
+        consts: consts.len().truncate(u32),
+        embeds: embeds.truncate(u32),
+        word: 8,
+    })
+}
+
+// Writes the words of table `index` of `program` (`backend.abi.vtable`).
+fn fill_table(ctx: &Ctx, m: &Machine, eval: &mut Eval, program: &Program, index: usize) !void {
+    let table = program.vtable(index) ?? return Ok()
+    let name = m.env.names.table(table.iface, table.concrete) ?? return Ok()
+    let at = eval.address_of(name) ?? return Ok()
+    let layout = table_layout(ctx, m.env, table.iface)?
+    for (k, method) in table.methods.enumerate() {
+        let target = resolve(m.env.names, eval, .Function(method), 0) ?? 0
+        eval.mem.store(at + layout.method_offset(k.truncate(u32)), 8, target)?
+    }
+    for (k, value) in table.consts.enumerate() {
+        let size = size_of(ctx, m.env.layouts, m.env.types.type_of(value))?
+        let object = scratch(ctx, eval, "const.", index * 256 + k, size)?
+        _ = write_value(ctx, m, eval, object, value)?
+        eval.mem.store(at + layout.const_offset(k.truncate(u32)), 8, object)?
+    }
+    if m.env.types.shape(ctx, table.iface)? is Some(.Interface(shape)) {
+        for (k, embedded) in shape.embeds.enumerate() {
+            let inner = m.env.names.table(embedded, table.concrete) ?? continue
+            let target = eval.address_of(inner) ?? 0
+            eval.mem.store(at + layout.embed_offset(k.truncate(u32)), 8, target)?
+        }
+    }
+    Ok()
+}
+
+// -- one run ------------------------------------------------------------------------------
+
+// What a call gave: the result's bytes at an address, or what stopped it.
+const Gave = enum {
+    Returned(u64),
+    // The fixtures' name of the trap's kind.
+    Trapped([]u8),
+    Undefined(Fault),
+}
+
+// What a line expects.
+const Expect = enum {
+    Value,
+    // A trap, by the fixtures' name of its kind.
+    Trap([]u8),
+}
+
+// The kinds the lowered code checks, by the fixtures' names (`interp.suite`); the first two are
+// both an overflow there.
+const CHECKED: [_](TrapKind, []u8) = [
+    (.Overflow, "overflow"),
+    (.Negation, "overflow"),
+    (.DivisionByZero, "divisor"),
+    (.DivisionOverflow, "division_overflow"),
+    (.Shift, "shift"),
+    (.Index, "index"),
+    (.Slice, "slice_bounds"),
+    (.RangeFit, "range_fit"),
+    (.Length, "len_eq"),
+]
+
+// The name of the trap `wants` expects; empty when it expects a value.
+fn wanted_trap(wants: Expect) []u8 {
+    if wants is .Trap(name) { return name }
+    ""
+}
+
+// The fixtures' name of the kind numbered `number`.
+fn kind_name(number: u64) []u8 {
+    for (kind, name) in &CHECKED { if kind as u64 == number { return name } }
+    "unknown"
+}
+
+// True for a trap name the lowered code checks.
+fn checked_name(text: []u8) bool {
+    for (_, name) in &CHECKED { if name == text { return true } }
+    false
+}
+
+// The fixtures' name of an interpreter's trap the lowered code checks, `None` for another.
+fn oracle_name(trap: &Trap) ?[]u8 {
+    match *trap {
+        .Overflow(_) => Some("overflow"),
+        .DivisorZero(_) => Some("divisor"),
+        .DivisionOverflow(_) => Some("division_overflow"),
+        .ShiftAmount(_) => Some("shift"),
+        .Index(_) => Some("index"),
+        .SliceBounds(_) => Some("slice_bounds"),
+        .LenEq(_) => Some("len_eq"),
+        .RangeFit(_) => Some("range_fit"),
+        _ => None,
+    }
+}
+
+// A function of the program: its number and its value.
+const Callee = struct {
+    index: usize,
+    value: ValueId,
+}
+
+// Calls `callee` with `args`, by its convention, for at most `fuel` instructions; `number` names
+// its scratch objects.
+fn call(
+    ctx: &Ctx,
+    m: &Machine,
+    eval: &mut Eval,
+    callee: Callee,
+    args: []ValueId,
+    number: usize,
+    fuel: u64,
+) !Gave {
+    let lowered = *(m.lowered.get(callee.index) ?? &None) ?? return Err(error.Refused)
+    let f = m.functions.get(lowered as usize) ?? return Err(error.Refused)
+    let fn_ty = m.env.types.type_of(callee.value)
+    let shape = call_shape(ctx, m.env.types, m.env.layouts, fn_ty, &[])?
+    eval.parts.clear()
+    for (k, value) in args.enumerate() {
+        let size = size_of(ctx, m.env.layouts, m.env.types.type_of(value))?
+        let bytes = scratch(ctx, eval, "arg.", number * 64 + k, size)?
+        _ = write_value(ctx, m, eval, bytes, value)?
+        hand_over(eval, &shape, k, bytes)?
+    }
+    let .Fn(key) = m.env.types.key(fn_ty) else { return Err(error.Refused) }
+    let out = scratch(ctx, eval, "result.", number, size_of(ctx, m.env.layouts, key.result)?)?
+    if shape.result_pointer is Some(part) { put(eval, part, out)? }
+    match eval.run(ctx, m.functions, f.name, fuel)? {
+        .Returned => {},
+        .Trapped => {
+            let at = eval.trap_address() ?? return Ok(.Trapped("unknown"))
+            return Ok(.Trapped(kind_name(read_bits(eval, at, 1)?.truncate(u64))))
+        },
+        .Undefined(fault) => return Ok(.Undefined(fault)),
+    }
+    if shape.result_pointer is None {
+        for piece in shape.result_pieces() {
+            let value = match piece.part {
+                .Stack(offset) => read_bits(
+                    eval,
+                    eval.arg_area() + offset as u64,
+                    piece.bytes as u64,
+                )?.truncate(u64),
+                _ => eval.parts.get(piece.part) ?? 0,
+            }
+            write_bits(eval, out + piece.offset as u64, value as u128, piece.bytes as u64)?
+        }
+    }
+    Ok(.Returned(out))
+}
+
+// Hands argument `index`, whose bytes are at `bytes`, to the callee by its pieces.
+fn hand_over(eval: &mut Eval, shape: &CallShape, index: usize, bytes: u64) !void {
+    for piece in shape.param(index) {
+        if piece.copy {
+            put(eval, piece.part, bytes)?
+            continue
+        }
+        let value = read_bits(eval, bytes + piece.offset as u64, piece.bytes as u64)?
+        match piece.part {
+            .Stack(offset) => write_bits(
+                eval,
+                eval.arg_area() + offset as u64,
+                value,
+                piece.bytes as u64,
+            )?,
+            _ => eval.parts.set(piece.part, value.truncate(u64)),
+        }
+    }
+    Ok()
+}
+
+// Puts the word `value` in `part`.
+fn put(eval: &mut Eval, part: Part, value: u64) !void {
+    match part {
+        .Stack(offset) => eval.mem.store(eval.arg_area() + offset as u64, 8, value)?,
+        _ => eval.parts.set(part, value),
+    }
+    Ok()
+}
+
+// True when the bytes at `out` hold `expected`, piece by piece.
+fn matches(ctx: &Ctx, m: &Machine, eval: &Eval, out: u64, expected: ValueId) !bool {
+    defer var pieces = List(Leaf).init(ctx.alloc())
+    leaves(ctx, m.env.types, m.env.layouts, expected, &mut pieces)?
+    for piece in pieces.as_slice() {
+        let at = out + piece.offset
+        match piece.kind {
+            .Bits(bits, size) => {
+                let mask = if size >= 16 {
+                    u128.MAX
+                } else {
+                    (1u128 << (size * 8).truncate(u32)) - 1
+                }
+                if read_bits(eval, at, size)? != bits & mask { return Ok(false) }
+            },
+            .Bytes(bytes) => if eval.mem.read(at, bytes.len as u64)? != bytes {
+                return Ok(false)
+            },
+            .Function(_) | .Pointer(_, _) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// What `line` expects: a trap, or the value it puts in `expected`; `None`, counted, when the interpreter answers with a failure the lowered code does
+// not check.  The interpreter answers a `check` line, in its reference mode.
+fn want(
+    ctx: &Ctx,
+    kit: &Kit,
+    m: &Machine,
+    line: &Line,
+    callee: ValueId,
+    args: []ValueId,
+    expected: &mut List(ValueId),
+    tally: &mut Tally,
+) !?Expect {
+    if line.expected.len > 0 {
+        if *(line.expected.get(0) ?? &0) == b'!' {
+            return Ok(Some(.Trap(line.expected.slice(2, line.expected.len) ?? "")))
+        }
+        if not values(ctx, kit, line.expected.slice(2, line.expected.len) ?? "", expected)? {
+            return Err(error.Refused)
+        }
+        return Ok(Some(.Value))
+    }
+    let request = Request {
+        entry: callee,
+        args,
+        mode: .Reference,
+        quotas: ORACLE_QUOTAS,
+        target: m.oracle.target,
+        observe: &[],
+    }
+    match interp_run(ctx, m.oracle.types, dyn Host(m.oracle.host), &request)? {
+        .Value(done) => {
+            expected.push(done.value)?
+            Ok(Some(.Value))
+        },
+        .Failed(failure) => {
+            if oracle_name(&failure.trap) is Some(name) { return Ok(Some(.Trap(name))) }
+            tally.other_trap += 1
+            Ok(None)
+        },
+    }
+}
+
+// Appends `line` and what the lowered code gave instead to `wrong`.
+fn report(wrong: &mut List(u8), line: &Line, gave: Gave) !void {
+    push_decimal(wrong, line.number as u64)?
+    wrong.extend_from_slice(": ")?
+    wrong.extend_from_slice(line.function)?
+    wrong.extend_from_slice(" wants ")?
+    wrong.extend_from_slice(line.expected)?
+    wrong.extend_from_slice(
+        match gave {
+            .Returned(_) => " but returned another value\n",
+            .Trapped(_) => " but trapped for another reason\n",
+            .Undefined(_) => " but did what LIR leaves undefined\n",
+        },
+    )?
+    Ok()
+}
+
+// Appends `line` and what is wrong with it to `wrong`.
+fn note(wrong: &mut List(u8), line: &Line, what: []u8) !void {
+    push_decimal(wrong, line.number as u64)?
+    wrong.extend_from_slice(": ")?
+    wrong.extend_from_slice(line.function)?
+    wrong.extend_from_slice(" ")?
+    wrong.extend_from_slice(what)?
+    wrong.push(b'\n')
+}
+
+// Runs `line` on `m`, counting it in `tally`; a run whose outcome is not the one written appends
+// both to `wrong`.
+fn run_line(
+    ctx: &Ctx,
+    kit: &Kit,
+    program: &Program,
+    m: &Machine,
+    eval: &mut Eval,
+    line: &Line,
+    tally: &mut Tally,
+    wrong: &mut List(u8),
+) !void {
+    if *(line.expected.get(0) ?? &0) == b'!' and
+        not checked_name(line.expected.slice(2, line.expected.len) ?? "") {
+        tally.other_trap += 1
+        return Ok()
+    }
+    let index = function_named(ctx, kit, program, line.function)?
+        ?? return note(wrong, line, "names no function")
+    if *(m.lowered.get(index) ?? &None) is None {
+        tally.refused += 1
+        return Ok()
+    }
+    let callee = (program.function(index) ?? return Err(error.Refused)).name
+    defer var args = List(ValueId).init(ctx.alloc())
+    if not values(ctx, kit, line.args, &mut args)? {
+        return note(wrong, line, "has arguments that do not read")
+    }
+    if any_address(ctx, m.env, args.as_slice())? {
+        tally.address += 1
+        return Ok()
+    }
+    // The lowered code first: a run that leaves the program is not asked of the interpreter.
+    let fuel = if line.expected.len == 0 { CHECK_FUEL } else { RUN_FUEL }
+    let gave = call(
+        ctx,
+        m,
+        eval,
+        Callee { index, value: callee },
+        args.as_slice(),
+        line.number,
+        fuel,
+    )?
+    if gave is .Undefined(.UnknownSymbol) {
+        tally.outside += 1
+        return Ok()
+    }
+    if line.expected.len == 0 and gave is .Undefined(.StepLimit) {
+        tally.other_trap += 1
+        return Ok()
+    }
+    defer var expected = List(ValueId).init(ctx.alloc())
+    let wanted = want(ctx, kit, m, line, callee, args.as_slice(), &mut expected, tally)?
+    let Some(wants) = wanted else { return Ok() }
+    if any_address(ctx, m.env, expected.as_slice())? {
+        tally.address += 1
+        return Ok()
+    }
+    let right = match gave {
+        .Undefined(_) => false,
+        .Trapped(name) => wanted_trap(wants) == name,
+        .Returned(out) => wants is .Value and
+            matches(ctx, m, eval, out, *(expected.get(0) ?? return Err(error.Refused)))?,
+    }
+    tally.run += 1
+    if not right { report(wrong, line, gave)? }
+    Ok()
+}
+
+// Lowers the fixture `text`, links it, and runs its lines, counting them in `tally`.
+fn run_fixture(
+    alloc: Allocator,
+    text: []u8,
+    lines: []u8,
+    tally: &mut Tally,
+    wrong: &mut List(u8),
+) !void {
+    defer var kit = Kit.init(alloc)?
+    let reading = kit.ctx()
+    let read = parse(&reading, &kit.pool, &kit.decls, text)
+    _ = reading.finish()
+    defer var parsed = match read {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(error.Refused),
+    }
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
+    // Before the job: a job's context may keep what it is handed until it ends.
+    var functions = List(Function).init(alloc)
+    defer functions.drain_into(fn (f) { f.deinit() })
+    var defers = defers_of(alloc, &parsed.program)?
+    defer defers.drain_into(fn (decisions) { decisions.deinit() })
+    let host = ProgramHost {
+        program: &parsed.program,
+        defers: &defers,
+        layouts: Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store),
+        decls: &kit.decls,
+    }
+    let oracle = Oracle { host: &host, types, target: &target }
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var names = Names.init(alloc)
+    defer var frozen = List(ValueId).init(alloc)
+    name_program(&ctx, &kit, &parsed.program, &types, &mut names, &mut frozen)?
+    let env = Env { types: &types, layouts: &layouts, names: &names }
+    defer var eval = Eval.init(alloc)?
+    defer var lowered = List(?u32).init(alloc)
+    lower_program(&ctx, &env, &parsed.program, &mut eval, &mut functions, &mut lowered)?
+    eval.link(functions.as_slice())?
+    _ = define_zeros(&ctx, &mut eval, ctx.symbols.intern(runtime.STACK_LOW)?, 8)?
+    let m = Machine {
+        env: &env,
+        oracle: &oracle,
+        functions: functions.as_slice(),
+        lowered: lowered.as_slice()
+    }
+    define_program_data(&ctx, &m, &mut eval, &parsed.program, frozen.as_slice())?
+    run_lines(&ctx, &kit, &parsed.program, &m, &mut eval, lines, tally, wrong)?
+    Ok()
+}
+
+// The decisions of every function of `program`, all deferred groups run.
+fn defers_of(alloc: Allocator, program: &Program) !List(Defers) {
+    var defers = List(Defers).init(alloc)
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? break
+        let made = match Defers.init(alloc, function, .Run) {
+            Ok(made) => made,
+            Err(e) => {
+                defers.drain_into(fn (decisions) { decisions.deinit() })
+                return Err(e)
+            },
+        }
+        if defers.try_push(made) is Err((_, back)) {
+            back.deinit()
+            defers.drain_into(fn (decisions) { decisions.deinit() })
+            return Err(error.OutOfMemory)
+        }
+    }
+    Ok(defers)
+}
+
+/// Appends a `check` line to `out` for every function of the fixture `text` whose parameters are
+/// all integers or `bool`: three sets of arguments (one for a function without parameters).
+/// Counts the other functions in `tally`.
+fn checks_of(alloc: Allocator, text: []u8, tally: &mut Tally, out: &mut List(u8)) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = match parse(&ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => parsed,
+        Err(_) => return Err(error.Refused),
+    }
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    // Written here and copied: what a printer writes to may not outlive the kit.
+    defer var lines = List(u8).init(alloc)
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? break
+        let .Fn(value) = kit.pool.value_key(function.name) else { continue }
+        let .Fn(key) = types.key(types.type_of(function.name)) else { continue }
+        if reads_addresses(function) {
+            tally.unchecked += 1
+            continue
+        }
+        let sets: usize = if key.params.len == 0 { 1 } else { 3 }
+        for set in 0..sets {
+            let start = lines.len()
+            lines.extend_from_slice("// check @")?
+            Printer.init(&ctx, &kit.pool, &kit.decls).write_fn_ref(&mut lines, value.target)?
+            lines.extend_from_slice(" (")?
+            if not argument_texts(&ctx, &kit, &types, key.params, set, &mut lines)? {
+                lines.truncate(start)
+                tally.unchecked += 1
+                break
+            }
+            lines.extend_from_slice(")\n")?
+        }
+    }
+    out.extend_from_slice(lines.as_slice())
+}
+
+// True when `function` turns an address into a number: what it gives depends on where each
+// machine places its objects.
+fn reads_addresses(function: &CirFunction) bool {
+    for id in function.insts().iter() {
+        if function.inst(id) is .Cast(cast) and cast.kind == .PtrToInt { return true }
+    }
+    false
+}
+
+// The text of argument set `set` for `params`: 0s, 1s, or small numbers that differ by
+// parameter; `false` when a parameter is no integer or `bool`.
+fn argument_texts(
+    ctx: &Ctx,
+    kit: &Kit,
+    types: &Types,
+    params: []Param,
+    set: usize,
+    out: &mut List(u8),
+) Stop!bool {
+    for (k, param) in params.enumerate() {
+        if k > 0 { out.extend_from_slice(", ")? }
+        match types.key(param.ty) {
+            .Bool => out.extend_from_slice(if (set + k) % 2 == 1 { "true" } else { "false" })?,
+            .Int(_) => {
+                let number: u64 = match set {
+                    0 => 0,
+                    1 => 1,
+                    _ => 7 + 3 * k as u64,
+                }
+                push_decimal(out, number)?
+                Printer.init(ctx, &kit.pool, &kit.decls).write_type(out, param.ty)?
+            },
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// Runs the lines of the fixture `text`.
+fn run_lines(
+    ctx: &Ctx,
+    kit: &Kit,
+    program: &Program,
+    m: &Machine,
+    eval: &mut Eval,
+    text: []u8,
+    tally: &mut Tally,
+    wrong: &mut List(u8),
+) !void {
+    var number: usize = 0
+    var start: usize = 0
+    while start < text.len {
+        let end = index_of(text, "\n", start) ?? text.len
+        number += 1
+        if line_of(text.slice(start, end) ?? "", number) is Some(line) {
+            if run_line(ctx, kit, program, m, eval, &line, tally, wrong) is Err(e) {
+                note(wrong, &line, "stopped the test")?
+                return Err(e)
+            }
+        }
+        start = end + 1
+    }
+    Ok()
+}
+
+// Lowers every function of `program` code generation accepts into `functions`, recording the
+// number of each in `lowered`, and defines the data the lowering asks for in `eval`.
+fn lower_program(
+    ctx: &Ctx,
+    env: &Env,
+    program: &Program,
+    eval: &mut Eval,
+    functions: &mut List(Function),
+    lowered: &mut List(?u32),
+) !void {
+    defer var broken = verify_program(ctx, program, env.types, Mode.CodeGeneration(env.layouts))?
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? break
+        var refused = false
+        for found in broken.as_slice() { refused = refused or found.function == index }
+        if refused {
+            lowered.push(None)?
+            continue
+        }
+        defer var proofs = answered(ctx.alloc(), function, true)?
+        defer var defers = Defers.init(ctx.alloc(), function, .Run)?
+        let (made, traps, data) = lower(ctx, env, function, &proofs, &defers)?.into_parts()
+        defer traps.deinit()
+        defer data.deinit()
+        let at = functions.len()
+        if functions.try_push(made) is Err((_, back)) {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        }
+        lowered.push(Some(at.truncate(u32)))?
+        let f = functions.get(at) ?? continue
+        for row in traps.as_slice() {
+            let site = f.trap(row.site) ?? continue
+            let message = f.symbol(site.message) ?? continue
+            // One byte, the kind: the run's trap address tells which site stopped it.
+            let addr = define_zeros(ctx, eval, message.name, 1)?
+            eval.mem.store(addr, 1, row.kind as u64)?
+        }
+        for object in data.as_slice() {
+            _ = define_zeros(ctx, eval, object.name, object.size as u64)?
+        }
+    }
+    Ok()
+}
+
+test "the run lines of the interpreter's fixtures give the same on the lowered code" (
+    alloc: Allocator,
+) {
+    var tally = Tally.ZERO
+    defer var wrong = List(u8).init(alloc)
+    for (_, text) in &FIXTURES { run_fixture(alloc, text, text, &mut tally, &mut wrong)? }
+    testing.expect_eq([]u8, "", wrong.as_slice())?
+    defer var shown = List(u8).init(alloc)
+    tally.show(&mut shown)?
+    let counted =
+        "run 73; not run: other traps 25, refused functions 7, addresses 0, calls outside 2, functions unchecked 0"
+    testing.expect_eq([]u8, counted, shown.as_slice())?
+}
+
+test "every function of every CIR fixture with integer and bool parameters agrees with the interpreter" (
+    alloc: Allocator,
+) {
+    var tally = Tally.ZERO
+    defer var wrong = List(u8).init(alloc)
+    for (name, text) in &lower_suite.FIXTURES {
+        defer var checks = List(u8).init(alloc)
+        checks_of(alloc, text, &mut tally, &mut checks)?
+        let before = wrong.len()
+        if run_fixture(alloc, text, checks.as_slice(), &mut tally, &mut wrong) is Err(_) {
+            wrong.extend_from_slice("stopped: ")?
+        }
+        if wrong.len() > before {
+            wrong.extend_from_slice(name)?
+            wrong.push(b'\n')?
+        }
+    }
+    testing.expect_eq([]u8, "", wrong.as_slice())?
+    defer var shown = List(u8).init(alloc)
+    tally.show(&mut shown)?
+    // Not run: loops the step limits stop and failures only the interpreter checks; functions
+    // code generation refuses; calls of declared functions only the interpreter's host answers;
+    // functions whose parameters are not all integers or `bool`, or that read addresses.
+    let counted =
+        "run 282; not run: other traps 38, refused functions 96, addresses 0, calls outside 74, functions unchecked 129"
+    testing.expect_eq([]u8, counted, shown.as_slice())?
+}
+
+test "generated programs give on the lowered code what the interpreter gives" (alloc: Allocator) {
+    var rng = Rng { state: 0x9E37_79B9_7F4A_7C15 }
+    defer var text = List(u8).init(alloc)
+    lower_gen.program(&mut rng, GENERATED_FUNCTIONS, GENERATED_CHECKS, &mut text)?
+    var tally = Tally.ZERO
+    defer var wrong = List(u8).init(alloc)
+    run_fixture(alloc, text.as_slice(), text.as_slice(), &mut tally, &mut wrong)?
+    testing.expect_eq([]u8, "", wrong.as_slice())?
+    defer var shown = List(u8).init(alloc)
+    tally.show(&mut shown)?
+    let counted =
+        "run 320; not run: other traps 0, refused functions 0, addresses 0, calls outside 0, functions unchecked 0"
+    testing.expect_eq([]u8, counted, shown.as_slice())?
+}

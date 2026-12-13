@@ -26,25 +26,30 @@ import sema.query.decl.KeyId
 import sema.query.decl.Limits
 import sema.query.decl.MAX_QUERIES
 import sema.query.decl.Node
+import sema.query.decl.Reuse
 import sema.query.decl.Stats
-import sema.query.decl.Store
 import sema.query.saved.Table as SavedTable
+import sema.query.state.JobState
 import sema.query.state.Kept
-import sema.query.state.Local
 import sema.query.state.MAX_DEPTH
-import sema.query.state.Record
+import sema.query.state.NodeRecord
 import sema.query.state.Tally
 import std.heap
 import std.sync.Atomic
 import std.sync.Mutex
+import std.testing
 
 /// The activations of `Db.descend`, the engine's one recursive function, on one stack segment:
-/// its `@recursive(max_depth = NESTING)`.  The compiler checks `NESTING` activations against the
-/// segment's `jobs.pool.SEGMENT` bytes (P0202) in every build that reaches the engine.  One costs
-/// about 4 KiB (the engine's frames down to a compute function, or down to the switch to another
-/// segment when it waits: a job a wait runs never runs on the waiter's stack), so 64 take about
-/// a quarter of a 1 MiB segment, leaving the rest for the frames a compute function adds.
-pub(package) const NESTING: u32 = 64
+/// its `@recursive(max_depth = NESTING)`.  It sets a budget, not a measurement: one activation
+/// (the engine's frames down to a compute function, and the compute's own frames down to its next
+/// `get`) may take `(jobs.pool.SEGMENT - margin) / NESTING`, about 25 KiB of a segment less
+/// the frames outside the recursion.  Depth is not limited by it: when a segment runs out,
+/// `descend` refuses the call and `demand` goes on on a fresh segment (a wait switches segments
+/// too: a job a wait runs never runs on the waiter's stack).  P0202 enforces the budget in every
+/// build that reaches the engine: a compute function that outgrows it shrinks its frames (writes
+/// its diagnostics after its recursion, keeps text-making in functions that ask nothing), and
+/// this constant stays.
+pub(package) const NESTING: u32 = 40
 
 /// The most stack frames `Limits.frames_per_stack` may ask for: three quarters of `NESTING`, so
 /// that the activations a frame adds outside the count (a validation's demands, a refused call)
@@ -87,20 +92,20 @@ pub(package) fn KeyTable(comptime K: type) type {
 /// A node's state word and its record.
 pub(package) const Place = struct {
     pub state: &Atomic(u64),
-    pub record: &Record,
+    pub record: &NodeRecord,
 }
 
 /// A query's typed code, as functions over key numbers.
 pub(package) fn Ops(comptime H: type) type {
     return struct {
-        /// `Q.NAME`, `Q.STORE`, `Q.VERSION`.
+        /// From `Q.INFO`.
         pub name: []u8,
-        pub store: Store,
+        pub store: Reuse,
         pub version: u32,
         /// The state word and the record of a key in a generation.
         pub place: fn(&Gen(H), u32) Stop!Place,
         /// The record of a key when its part of the table is mapped.
-        pub peek: fn(&Gen(H), u32) ?&Record,
+        pub peek: fn(&Gen(H), u32) ?&NodeRecord,
         /// Runs the compute function for the key and puts the value into its cell.
         pub compute: fn(&Db(H), u32) Stop!Fingerprint,
         /// The same with `Q.recover`.
@@ -161,7 +166,7 @@ pub(package) const Core = linear struct {
     /// The key table of each query, in the place of its slot.
     pub keys: Typed(MAX_QUERIES),
     /// The job states made so far, and the numbers of those no `Db` holds.
-    locals: Slots(Local),
+    locals: Slots(JobState),
     local_count: Atomic(u32),
     idle: Mutex(List(u32)),
     /// The diagnostics kept with results: group `n` is slot `n - 1`.
@@ -179,7 +184,7 @@ pub(package) const Core = linear struct {
                 waste_floor: limits.waste_floor,
             },
             keys: Typed(MAX_QUERIES).init(),
-            locals: Slots(Local).init(),
+            locals: Slots(JobState).init(),
             local_count: Atomic(u32).init(0),
             idle: Mutex(List(u32)).init(List(u32).init(heap.page())),
             kept: Slots(Once(Kept)).init(),
@@ -192,7 +197,7 @@ pub(package) const Core = linear struct {
     pub fn deinit(self: Core) void {
         let Core { limits: _, keys, locals, local_count, idle, kept, kept_count, held } = self
         keys.deinit()
-        locals.deinit_each(local_count.into_inner(), fn (local: Local) { local.deinit() })
+        locals.deinit_each(local_count.into_inner(), fn (local: JobState) { local.deinit() })
         idle.into_inner().deinit()
         kept.deinit_each(kept_count.into_inner(), fn (group: Once(Kept)) { group.deinit() })
         held.deinit()
@@ -216,7 +221,7 @@ pub(package) const Core = linear struct {
     }
 
     /// The job state whose number is `number`.
-    pub fn local(self: &Core, number: u32) ?&Local { self.locals.peek(number) }
+    pub fn local(self: &Core, number: u32) ?&JobState { self.locals.peek(number) }
 
     /// Keeps a group of diagnostics; its link (never 0).
     pub fn keep(self: &Core, group: Kept) Stop!u32 {
@@ -345,7 +350,7 @@ pub(package) fn Gen(comptime H: type) type {
         }
 
         /// The record of `node` if its part of the table is mapped: a look that allocates nothing.
-        pub fn peek_record(self: &Self, node: Node) ?&Record {
+        pub fn peek_record(self: &Self, node: Node) ?&NodeRecord {
             let ops = self.ops_of(node)?
             let peek = ops.peek
             peek(self, node.key())
@@ -413,4 +418,15 @@ pub(package) fn Gen(comptime H: type) type {
 /// The fingerprint a past record had, when there is one.
 pub(package) fn same_print(was: ?Fingerprint, now: &Fingerprint) bool {
     if was is Some(old) { old.eql(now) } else { false }
+}
+
+test "limits beyond the engine's bounds are brought inside them" {
+    let wide = Core.init(Limits { depth: u32.MAX, frames_per_stack: u32.MAX, waste_floor: 0 })
+    defer wide.deinit()
+    testing.expect_eq(MAX_DEPTH, wide.limits.depth)?
+    testing.expect_eq(MAX_FRAMES_PER_STACK, wide.limits.frames_per_stack)?
+    let none = Core.init(Limits { depth: 0, frames_per_stack: 0, waste_floor: 0 })
+    defer none.deinit()
+    testing.expect_eq(0u32, none.limits.depth)?
+    testing.expect_eq(1u32, none.limits.frames_per_stack)?
 }

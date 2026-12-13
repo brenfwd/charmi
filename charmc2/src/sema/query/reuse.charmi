@@ -7,10 +7,15 @@ import jobs.pool.Pool
 import sema.query.db.Db
 import sema.query.decl.Limits
 import sema.query.engine.Engine
+import sema.query.saved.AT_RESULT
+import sema.query.saved.FINGERPRINT_BYTES
+import sema.query.saved.HEADER_BYTES
 import sema.query.stress.Rng
 import sema.query.stress.all_values
+import sema.query.stress.per_formula
 import sema.query.stress.random_world
 import sema.query.toy.Calc
+import sema.query.toy.Chain
 import sema.query.toy.Id
 import sema.query.toy.Leaf
 import sema.query.toy.ON_CYCLE
@@ -20,18 +25,19 @@ import sema.query.toy.Session
 import sema.query.toy.World
 import sema.query.toy.add_formula
 import sema.query.toy.calc
-import sema.query.toy.chain_world
 import sema.query.toy.cutoff_world
 import sema.query.toy.cycle_world
-import sema.query.toy.has_message
+import sema.query.toy.expect_calc_runs
+import sema.query.toy.expect_odd_warnings
 import sema.query.toy.leaf
 import sema.query.toy.messages
 import sema.query.toy.rule
 import sema.query.toy.saved_of
 import sema.query.toy.set_input
 import sema.query.toy.toy_engine
-import sema.query.toy.twice_of
+import sema.query.toy.toy_engine_with
 import sema.query.toy.value_of
+import sema.query.toy.warning_world
 import std.mem
 import std.sync.Atomic
 import std.testing
@@ -43,7 +49,7 @@ fn session_after(
     earlier: &Engine(World),
     world: &World,
 ) Stop!Engine(World) {
-    var engine = toy_engine(Limits {})?
+    var engine = toy_engine()?
     errdefer engine.deinit()
     if not engine.load(saved_of(alloc, pool, earlier, world)?)? { return Err(.Bug) }
     Ok(engine)
@@ -53,128 +59,194 @@ test "a session over a saved table of an unchanged program runs the inputs and r
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 4, 50)?
-    defer var first = toy_engine(Limits {})?
-    let before = value_of(&mut pool, &first, &world, 49)?
-    defer var second = session_after(alloc, &mut pool, &first, &world)?
-    testing.expect_eq(before, value_of(&mut pool, &second, &world, 49)?)?
+    defer var chain = Chain.init(alloc, &session, 4, 50)?
+    defer var first = toy_engine()?
+    let before = chain.value(&first, 49)?
+    defer var second = session_after(alloc, &mut chain.pool, &first, &chain.world)?
+    testing.expect_eq(before, chain.value(&second, 49)?)?
     let stats = second.stats()
     // The 4 leaves and the 50 rules ran; the 50 formulas were validated, and the one asked for
     // was read back.
     testing.expect_eq(54u64, stats.computed)?
     testing.expect_eq(50u64, stats.reused)?
     testing.expect_eq(1u64, stats.loaded)?
-    for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    for k in 0u32..50 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
     // A third session over the second's table: what the second only validated is carried over.
-    defer var third = session_after(alloc, &mut pool, &second, &world)?
-    testing.expect_eq(before, value_of(&mut pool, &third, &world, 49)?)?
-    testing.expect_eq(chain_first(&world), value_of(&mut pool, &third, &world, 0)?)?
-    for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    defer var third = session_after(alloc, &mut chain.pool, &second, &chain.world)?
+    testing.expect_eq(before, chain.value(&third, 49)?)?
+    testing.expect_eq(chain_first(&chain.world), chain.value(&third, 0)?)?
+    for k in 0u32..50 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
 }
 
 fn chain_first(world: &World) u64 { *(world.inputs.get(0) ?? &0) }
 
-test "after a saved table: a changed input, an equal result, a changed formula" (alloc: Allocator) {
+// How a test of edits makes each engine from the one before.
+const Step = enum {
+    /// The next generation of the engine.
+    Generation,
+    /// A new session over the table the engine saved.
+    Table,
+}
+
+// The engine after `earlier`, made the way `step` says.
+fn after(
+    alloc: Allocator,
+    pool: &mut Pool,
+    earlier: &mut Engine(World),
+    world: &World,
+    step: Step,
+) Stop!Engine(World) {
+    match step {
+        .Generation => earlier.next(),
+        .Table => session_after(alloc, pool, earlier, world),
+    }
+}
+
+// An edit of a `cutoff_world`.
+const Edit = enum {
+    /// Input `at` gets a value.
+    Input(usize, u64),
+    /// Formula `n` gets a scale.
+    Scale(usize, u64),
+    /// Formula `n` reads input `at` and nothing else.
+    ReadsInput(u32, u32),
+    /// The last input is removed: its key names nothing, and reading it gives 0.
+    DropInput,
+    /// A new formula reads formula 0 twice.
+    AddDouble,
+}
+
+fn apply(world: &mut World, edit: Edit) Stop!void {
+    match edit {
+        .Input(at, value) => set_input(world, at, value),
+        .Scale(n, scale) => if world.formulas.get_mut(n) is Some(formula) { formula.scale = scale },
+        .ReadsInput(n, at) => world.set_reads(n, &[Ref.Leaf(at)])?,
+        .DropInput => { _ = world.inputs.pop() },
+        .AddDouble => add_formula(world, &[Ref.Calc(0), Ref.Calc(0)])?,
+    }
+    Ok()
+}
+
+// Edits, then the values of formulas 2, 3, .. in the next engine and how often formulas 0, 1, ..
+// have been computed.
+const Wave = struct {
+    edits: []Edit,
+    values: []u64,
+    runs: []u32,
+}
+
+// Input 0 goes 3 -> 13: formula 0 is computed again and is 3 again, so formulas 1 and 2 are not;
+// 13 -> 14: everything above it changes; then the other input: formula 0 is not touched; then a
+// scale of formula 2: only it is computed again.
+const INPUT_WAVES: [4]Wave = [
+    Wave { edits: &[.Input(0, 13)], values: &[103], runs: &[2, 1, 1] },
+    Wave { edits: &[.Input(0, 14)], values: &[104], runs: &[3, 2, 2] },
+    Wave { edits: &[.Input(1, 200)], values: &[204], runs: &[3, 3, 3] },
+    Wave { edits: &[.Scale(2, 3)], values: &[612], runs: &[3, 3, 4] },
+]
+
+// Formula 1 reads only input 1, and formula 0 changes: nothing that is asked for reads formula 0
+// any more.  Then input 1 is removed, so formula 1 is computed again, and a new formula asks for
+// formula 0 again.
+const RESHAPE_WAVES: [2]Wave = [
+    Wave { edits: &[.ReadsInput(1, 1), .Input(0, 4)], values: &[100], runs: &[1, 2, 2] },
+    Wave { edits: &[.DropInput, .AddDouble], values: &[0, 8], runs: &[2, 3, 3, 1] },
+]
+
+// Runs `waves` over a `cutoff_world`, each engine made from the one before as `step` says.
+fn run_waves(alloc: Allocator, step: Step, waves: []Wave) !void {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = cutoff_world(alloc, &session.cancel)?
-    defer var first = toy_engine(Limits {})?
-    testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
-    // 3 -> 13: formula 0 is computed again and is equal, so the formulas above it are reused.
-    set_input(&mut world, 0, 13)
-    defer var second = session_after(alloc, &mut pool, &first, &world)?
-    testing.expect_eq(103u64, value_of(&mut pool, &second, &world, 2)?)?
-    testing.expect_eq(2u32, world.calc_runs_of(0))?
-    testing.expect_eq(1u32, world.calc_runs_of(1))?
-    testing.expect_eq(1u32, world.calc_runs_of(2))?
-    // 13 -> 14: everything above is computed again.
-    set_input(&mut world, 0, 14)
-    defer var third = session_after(alloc, &mut pool, &second, &world)?
-    testing.expect_eq(104u64, value_of(&mut pool, &third, &world, 2)?)?
-    testing.expect_eq(3u32, world.calc_runs_of(0))?
-    testing.expect_eq(2u32, world.calc_runs_of(1))?
-    testing.expect_eq(2u32, world.calc_runs_of(2))?
-    // Formula 2 gets a scale: only it is computed again.
-    if world.formulas.get_mut(2) is Some(formula) { formula.scale = 3 }
-    defer var fourth = session_after(alloc, &mut pool, &third, &world)?
-    testing.expect_eq(312u64, value_of(&mut pool, &fourth, &world, 2)?)?
-    testing.expect_eq(3u32, world.calc_runs_of(0))?
-    testing.expect_eq(2u32, world.calc_runs_of(1))?
-    testing.expect_eq(3u32, world.calc_runs_of(2))?
+    var engine = toy_engine()?
+    defer engine.deinit()
+    testing.expect_eq(103u64, value_of(&mut pool, &engine, &world, 2)?)?
+    for wave in waves {
+        for edit in wave.edits { apply(&mut world, edit)? }
+        let newer = after(alloc, &mut pool, &mut engine, &world, step)?
+        mem.replace(Engine(World), &mut engine, newer).deinit()
+        for (at, value) in wave.values.enumerate() {
+            testing.expect_eq(value, value_of(&mut pool, &engine, &world, (at + 2).truncate(u32))?)?
+        }
+        expect_calc_runs(&world, wave.runs)?
+    }
+}
+
+test "an input that changes recomputes its readers; an equal result stops the wave" (
+    alloc: Allocator,
+) {
+    run_waves(alloc, .Generation, &INPUT_WAVES)?
+}
+
+test "after a saved table: a changed input, an equal result, a changed formula" (alloc: Allocator) {
+    run_waves(alloc, .Table, &INPUT_WAVES)?
+}
+
+test "a formula that changes what it reads is computed again; what it dropped is not asked" (
+    alloc: Allocator,
+) {
+    run_waves(alloc, .Generation, &RESHAPE_WAVES)?
 }
 
 test "after a saved table: an input that is gone, a formula that is new" (alloc: Allocator) {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = cutoff_world(alloc, &session.cancel)?
-    defer var first = toy_engine(Limits {})?
-    testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
-    // Input 1 is removed: its key names nothing, so formula 1, which read it, is computed again
-    // (a missing input counts as 0); formula 0 is not.
-    _ = world.inputs.pop()
-    add_formula(&mut world, &[Ref.Calc(0), Ref.Calc(0)])?
-    defer var second = session_after(alloc, &mut pool, &first, &world)?
-    testing.expect_eq(3u64, value_of(&mut pool, &second, &world, 2)?)?
-    testing.expect_eq(6u64, value_of(&mut pool, &second, &world, 3)?)?
-    testing.expect_eq(1u32, world.calc_runs_of(0))?
-    testing.expect_eq(2u32, world.calc_runs_of(1))?
-    testing.expect_eq(2u32, world.calc_runs_of(2))?
-    testing.expect_eq(1u32, world.calc_runs_of(3))?
+    run_waves(alloc, .Table, &RESHAPE_WAVES)?
 }
 
 test "a table of other queries, or broken bytes, is ignored and everything is computed" (
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 2, 5)?
-    defer var first = toy_engine(Limits {})?
-    let before = value_of(&mut pool, &first, &world, 4)?
+    defer var chain = Chain.init(alloc, &session, 2, 5)?
+    defer var first = toy_engine()?
+    let before = chain.value(&first, 4)?
     // An engine with fewer queries: the table was not made for it.
     var fewer = Engine(World).init(Limits {})?
     defer fewer.deinit()
     fewer.provide(Leaf, leaf)?
     fewer.provide(Calc, calc)?
     fewer.provide(Rule, rule)?
-    expect not fewer.load(saved_of(alloc, &mut pool, &first, &world)?)?
-    testing.expect_eq(before, value_of(&mut pool, &fewer, &world, 4)?)?
+    expect not fewer.load(chain.saved(alloc, &first)?)?
+    testing.expect_eq(before, chain.value(&fewer, 4)?)?
     testing.expect_eq(0u64, fewer.stats().reused)?
     // The right queries, a table cut short.
-    defer var cut = toy_engine(Limits {})?
-    var bytes = saved_of(alloc, &mut pool, &first, &world)?
+    defer var cut = toy_engine()?
+    var bytes = chain.saved(alloc, &first)?
     bytes.truncate(bytes.len() - 1)
     expect not cut.load(bytes)?
-    testing.expect_eq(before, value_of(&mut pool, &cut, &world, 4)?)?
+    testing.expect_eq(before, chain.value(&cut, 4)?)?
     testing.expect_eq(0u64, cut.stats().reused)?
+    // The right queries and length, one bit flipped in the content (the last byte of the first
+    // record's result fingerprint): the table is not trusted.
+    defer var flipped = toy_engine()?
+    var damaged = chain.saved(alloc, &first)?
+    let at = HEADER_BYTES + AT_RESULT + FINGERPRINT_BYTES - 1
+    let had_record = if damaged.get_mut(at) is Some(byte) {
+        *byte ^= 1
+        true
+    } else {
+        false
+    }
+    expect not flipped.load(damaged)?
+    expect had_record
+    testing.expect_eq(before, chain.value(&flipped, 4)?)?
+    testing.expect_eq(0u64, flipped.stats().reused)?
 }
 
-test "diagnostics come back from a saved table and from the previous generation, once" (
+test "diagnostics are kept with their result, and come back from a table and a generation, once" (
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 2, 6)?
-    for formula in world.formulas.iter_mut() { formula.warns = true }
-    defer var first = toy_engine(Limits {})?
-    testing.expect_eq(9u64, value_of(&mut pool, &first, &world, 5)?)?
+    defer var world = warning_world(alloc, &session.cancel, 2, 6)?
+    defer var first = toy_engine()?
+    // Asked twice: the second ask reads the stored result and its diagnostics are not added again.
+    for _ in 0u32..2 { testing.expect_eq(9u64, value_of(&mut pool, &first, &world, 5)?)? }
     defer var second = session_after(alloc, &mut pool, &first, &world)?
     testing.expect_eq(9u64, value_of(&mut pool, &second, &world, 5)?)?
     defer var third = second.next()?
     testing.expect_eq(9u64, value_of(&mut pool, &third, &world, 5)?)?
     testing.expect_eq(6u64, world.calc_runs_total())?
-    for engine in [&first, &second, &third] {
-        defer let found = messages(alloc, engine)?
-        testing.expect_eq(4usize, found.len())?
-        for wanted in [
-            "formula 0 is odd: 1",
-            "formula 1 is odd: 3",
-            "formula 4 is odd: 7",
-            "formula 5 is odd: 9",
-        ] {
-            expect has_message(found.as_slice(), wanted)
-        }
-    }
+    for engine in [&first, &second, &third] { expect_odd_warnings(alloc, engine)? }
     // A generation that asked for nothing has nothing to report.
     defer var idle = third.next()?
     defer let none = messages(alloc, &idle)?
@@ -187,7 +259,7 @@ test "the members of a cycle are run again by every session, and their users are
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = cycle_world(alloc, &session.cancel)?
-    defer var first = toy_engine(Limits {})?
+    defer var first = toy_engine()?
     testing.expect_eq(ON_CYCLE + 7, value_of(&mut pool, &first, &world, 3)?)?
     testing.expect_eq(1u32, world.calc_runs_of(3))?
     defer var second = session_after(alloc, &mut pool, &first, &world)?
@@ -207,17 +279,16 @@ test "a compacted generation reads values through their codec and computes the o
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 4, 30)?
-    defer var first = toy_engine(Limits {})?
-    let before = twice_of(&mut pool, &first, &world, 29)?
+    defer var chain = Chain.init(alloc, &session, 4, 30)?
+    defer var first = toy_engine()?
+    let before = chain.twice(&first, 29)?
     expect not first.wasteful()
-    defer var second = first.next_compact(saved_of(alloc, &mut pool, &first, &world)?)?
-    testing.expect_eq(before, twice_of(&mut pool, &second, &world, 29)?)?
-    for k in 0u32..30 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    defer var second = first.next_compact(chain.saved(alloc, &first)?)?
+    testing.expect_eq(before, chain.twice(&second, 29)?)?
+    for k in 0u32..30 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
     testing.expect_eq(1u64, second.stats().loaded)?
     // The old core is still whole for whoever holds the old generation.
-    testing.expect_eq(before, twice_of(&mut pool, &first, &world, 29)?)?
+    testing.expect_eq(before, chain.twice(&first, 29)?)?
 }
 
 /// The fingerprint the engine stores with every formula's value.
@@ -227,17 +298,9 @@ pub(test) fn all_fingerprints(
     engine: &Engine(World),
     world: &World,
 ) Stop!List(Fingerprint) {
-    pool.run(List(Fingerprint), fn |engine, world, alloc| (job) Stop!List(Fingerprint) {
-        let db = Db(World).init(engine, world, job)?
-        defer db.finish()
-        var found = List(Fingerprint).init(alloc)
-        errdefer found.deinit()
-        for n in 0..world.formulas.len() {
-            let key = Id { n: n.truncate(u32) }
-            _ = db.get(Calc, key)?
-            found.push(db.fingerprint_of(Calc, key)?)?
-        }
-        Ok(found)
+    per_formula(alloc, pool, engine, world, Fingerprint, fn (db, key) Stop!Fingerprint {
+        _ = db.get(Calc, key)?
+        db.fingerprint_of(Calc, key)
     })
 }
 
@@ -287,7 +350,7 @@ test "200 revisions of single edits, some compacted: each equals a fresh engine 
         formula.warns = n % 3 == 0
     }
     var rng = Rng { state: 2024 }
-    var engine = toy_engine(Limits {})?
+    var engine = toy_engine()?
     defer engine.deinit()
     var reused: u64 = 0
     var compactions: u32 = 0
@@ -310,7 +373,7 @@ test "200 revisions of single edits, some compacted: each equals a fresh engine 
             }
             mem.replace(Engine(World), &mut engine, newer).deinit()
         }
-        defer var fresh = toy_engine(Limits {})?
+        defer var fresh = toy_engine()?
         expect same_as_fresh(alloc, &mut pool, &engine, &fresh, &world)?
         reused += engine.stats().reused
     }
@@ -324,11 +387,11 @@ test "readers of the old generation see its values while the new one computes" (
     defer let session = Session.init()?
     defer var world = random_world(alloc, &session.cancel, 7, 16, 600)?
     defer var one = session.pool(alloc, 1)?
-    defer var old = toy_engine(Limits {})?
+    defer var old = toy_engine()?
     defer let old_values = all_values(alloc, &mut one, &old, &world)?
     // Every input changes: the new generation computes every formula again.
     for at in 0usize..16 { set_input(&mut world, at, (at as u64) * 31 + 5) }
-    defer var fresh = toy_engine(Limits {})?
+    defer var fresh = toy_engine()?
     defer let new_values = all_values(alloc, &mut one, &fresh, &world)?
     defer var newer = old.next()?
     defer let old_reads = Atomic(u64).init(0)
@@ -373,9 +436,8 @@ test "generations that keep recomputing become wasteful; a compacted one is not"
 ) {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 2, 40)?
-    for formula in world.formulas.iter_mut() { formula.warns = true }
-    var engine = toy_engine(Limits { waste_floor: 0 })?
+    defer var world = warning_world(alloc, &session.cancel, 2, 40)?
+    var engine = toy_engine_with(Limits { waste_floor: 0 })?
     defer engine.deinit()
     _ = value_of(&mut pool, &engine, &world, 39)?
     expect not engine.wasteful()

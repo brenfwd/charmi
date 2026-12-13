@@ -1,7 +1,7 @@
 // sema.queries.kit: a session in miniature for the tests of the query declarations.
 //
-// Exports (`import sema.queries.kit.Session`): `Parsed`, `Session`, `Source`, `Side`.  Only tests use
-// it.
+// Exports (`import sema.queries.kit.Session`): `Parsed`, `Session`, `Source`, `Side`, `pool_of`, `run`,
+// `provide_inputs`.  Only tests use it.
 //
 // A `Session` indexes a few modules written as text over the symbols, paths and pool of a
 // `types.kit.Kit`, and makes the `Host` the queries read:
@@ -11,6 +11,9 @@
 //     defer let session = Session.init(alloc, &base, &parsed)?
 //     defer let items = session.items(alloc, &base, &parsed)?
 //     let host = session.host(&base, &parsed, &items)
+//     defer var engine = Engine(Host).init(Limits {})?
+//     engine.provide(Q, compute)?
+//     let got = run(T, alloc, &base, &engine, &host, fn |key| (db) Stop!T { db.get(Q, key) })?
 
 import base.decl.DeclId
 import base.hash.Fingerprint
@@ -29,7 +32,12 @@ import project.settings.Overrides
 import project.settings.Settings
 import project.settings.resolve
 import sema.queries.host.Host
+import sema.queries.item_body.ItemBody
+import sema.queries.item_head.Head
+import sema.queries.item_head.ItemHead
 import sema.queries.items.ItemSource
+import sema.queries.key.DeclKey
+import sema.queries.module_index.ModuleIndex
 import sema.queries.pending.Pending
 import sema.query.db.Db
 import sema.query.decl.Limits
@@ -38,6 +46,7 @@ import source.anchor.Anchors
 import source.files.FileId
 import source.files.Files
 import std.time
+import std.time.Clock
 import syntax.parser.parse
 import syntax.tree.Syntax
 import syntax.tree.Tree
@@ -50,6 +59,12 @@ import types.read.Reader
 pub const Source = struct {
     pub module: []u8,
     pub text: []u8,
+}
+
+/// A pool of `threads` workers over the symbols and the cancellation flag of `base`, timed by
+/// `clock`.
+pub fn pool_of(alloc: Allocator, base: &Kit, clock: &Clock, threads: u32) Stop!Pool {
+    Pool.init(alloc, Config.for_threads(threads), &base.symbols, &base.cancelled, clock, None)
 }
 
 // The manifest of every test session.
@@ -264,29 +279,28 @@ pub const Side = struct {
     pub fn sym(self: &Side, text: []u8) Stop!Sym { self.base.symbols.intern(text) }
 
     /// The type whose text form (`types.text`) is `text`.
-    pub fn ty(self: &Side, text: []u8) Stop!TypeId {
-        let ctx = self.base.ctx()
-        var reader = Reader.init(&ctx, &self.base.pool, &self.base.decls, text)
-        let read = reader.read_type()
-        _ = ctx.finish()
-        let Some(ty) = read? else { return Err(.Bug) }
-        Ok(ty)
-    }
+    pub fn ty(self: &Side, text: []u8) Stop!TypeId { self.read(TypeId, text) }
 
     /// The value whose text form is `text`.
-    pub fn value(self: &Side, text: []u8) Stop!ValueId {
+    pub fn value(self: &Side, text: []u8) Stop!ValueId { self.read(ValueId, text) }
+
+    // The type or value whose text form is `text`.
+    fn read(self: &Side, comptime T: type, text: []u8) Stop!T {
         let ctx = self.base.ctx()
         var reader = Reader.init(&ctx, &self.base.pool, &self.base.decls, text)
-        let read = reader.read_value()
+        let read = comptime match T {
+            TypeId => reader.read_type(),
+            ValueId => reader.read_value(),
+        }
         _ = ctx.finish()
-        let Some(value) = read? else { return Err(.Bug) }
-        Ok(value)
+        let Some(found) = read? else { return Err(.Bug) }
+        Ok(found)
     }
 
     /// Appends the saved form of `key` to `out`.
     pub fn save_key(self: &Side, comptime Q: type, key: &Q.Key, out: &mut List(u8)) Stop!void {
         let ctx = self.base.ctx()
-        let saved = Q.save_key(self.host, &ctx, key, out)
+        let saved = Q.KeyCodec.save(key, self.host, &ctx, out)
         _ = ctx.finish()
         saved
     }
@@ -294,7 +308,7 @@ pub const Side = struct {
     /// The key that `bytes`, saved by another session, names here.
     pub fn loaded_key(self: &Side, comptime Q: type, bytes: []u8) Stop!?Q.Key {
         let ctx = self.base.ctx()
-        let loaded = Q.load_key(self.host, &ctx, bytes)
+        let loaded = Q.KeyCodec.load(self.host, &ctx, bytes)
         _ = ctx.finish()
         loaded
     }
@@ -310,14 +324,7 @@ pub const Side = struct {
     /// The fingerprint, here, of the result `bytes` hold when this session loads them.
     pub fn reloaded(self: &Side, comptime Q: type, alloc: Allocator, bytes: []u8) Stop!Fingerprint {
         defer let clock = time.manual_clock()
-        defer var pool = Pool.init(
-            alloc,
-            Config.for_threads(1),
-            &self.base.symbols,
-            &self.base.cancelled,
-            &clock,
-            None,
-        )?
+        defer var pool = pool_of(alloc, self.base, &clock, 1)?
         defer var engine = Engine(Host).init(Limits {})?
         let shared = &engine
         let host = self.host
@@ -328,4 +335,54 @@ pub const Side = struct {
             Ok(Q.fingerprint(host, &loaded))
         })
     }
+}
+
+/// Runs `ask` on the one job of a one-thread pool, with a `Db` over `engine` and `host`: how a
+/// test of a stage asks its queries.
+pub fn run(
+    comptime T: type,
+    comptime F: fn(&Db(Host)) Stop!T,
+    alloc: Allocator,
+    base: &Kit,
+    engine: &Engine(Host),
+    host: &Host,
+    ask: F,
+) Stop!T {
+    comptime if F.linear { @compile_error("kit.run: the closure must be free") }
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(1),
+        &base.symbols,
+        &base.cancelled,
+        &clock,
+        None,
+    )?
+    pool.run(T, fn |engine, host, var ask| (job) Stop!T {
+        let db = Db(Host).init(engine, host, job)?
+        defer db.finish()
+        ask(&db)
+    })
+}
+
+/// Registers the computes of the input queries `item_head`, `item_body` and `module_index` that a
+/// stage's test reads: each is a read of the host's tables, as in a session.
+pub fn provide_inputs(engine: &mut Engine(Host)) Stop!void {
+    engine.provide(ItemHead, head_of)?
+    engine.provide(ItemBody, body_of)?
+    engine.provide(ModuleIndex, index_of)
+}
+
+fn head_of(db: &Db(Host), key: &DeclKey) Stop!Head {
+    let host = db.host()
+    let hash = host.decl_map.head_hash(key.id) ?? host.decls.fingerprint(key.id)
+    Ok(Head { kind: host.decl_map.kind(key.id), hash })
+}
+
+fn body_of(db: &Db(Host), key: &DeclKey) Stop!?Fingerprint {
+    Ok(db.host().decl_map.body_hash(key.id))
+}
+
+fn index_of(db: &Db(Host), key: &DeclKey) Stop!?Fingerprint {
+    Ok(db.host().modules.module_fingerprint(key.id))
 }

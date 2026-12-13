@@ -66,25 +66,15 @@ import sema.query.past.past_of
 import sema.query.past.past_read
 import sema.query.past.value_bytes
 import sema.query.saved.write_table
-import sema.query.state.ABANDONED
-import sema.query.state.Body
-import sema.query.state.DONE
-import sema.query.state.EMPTY
-import sema.query.state.Frame
-import sema.query.state.GREEN
-import sema.query.state.GROUP_SHIFT
+import sema.query.state.FrameFlags
+import sema.query.state.JobState
 import sema.query.state.Kept
-import sema.query.state.LOADABLE
-import sema.query.state.Local
-import sema.query.state.MEMBER
-import sema.query.state.RED
-import sema.query.state.RERUN
-import sema.query.state.ROOT
-import sema.query.state.RUNNING
-import sema.query.state.Record
-import sema.query.state.TAG
+import sema.query.state.NodeRecord
+import sema.query.state.QueryFrame
+import sema.query.state.RecordBody
+import sema.query.state.RecordFlags
+import sema.query.state.State
 import sema.query.state.Tally
-import sema.query.state.UNKNOWN
 import sema.query.state.dedupe
 import sema.query.state.frame_id
 import sema.query.state.frame_of
@@ -110,7 +100,7 @@ pub fn Db(comptime H: type) type {
         gen: &Gen(H),
         shared_core: &Core,
         past: &Past(H),
-        local: &Local,
+        local: &JobState,
         // The job's read stack: the reads of every running computation, the top frame's last.
         reads: Hold(u32),
         number: u32,
@@ -177,10 +167,9 @@ pub fn Db(comptime H: type) type {
             comptime check_query(Q)
             self.job.ctx.check()?
             let table = Table(H, Q).from(self.gen)?
-            let number = table.key_number(&self.job.ctx, key)?
-            let cell = table.cell(number)?
-            let node = Node.init(Q.SLOT, number)
-            if cell.state.load(.Acquire) & TAG != DONE { self.demand(node, Want.Value)? }
+            let node = self.node_for(Q, key)?
+            let cell = table.cell(node.key())?
+            if not State.done(cell.state.load(.Acquire)) { self.demand(node, Want.Value)? }
             self.note(node.number())?
             cell.value.get().ok_or(Stop.Bug)
         }
@@ -191,7 +180,7 @@ pub fn Db(comptime H: type) type {
             comptime check_query(Q)
             self.job.ctx.check()?
             let node = Node.init(
-                Q.SLOT,
+                Q.INFO.slot,
                 Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?,
             )
             self.demand(node, Want.Valid)?
@@ -227,31 +216,28 @@ pub fn Db(comptime H: type) type {
         /// The numbers of the nodes the stored result of `Q` for `key` read, in first-read order.
         /// For tests of what the engine records.
         pub(test) fn reads_of(self: &Self, comptime Q: type, key: Q.Key) Stop![]u32 {
-            let node = Node.init(
-                Q.SLOT,
-                Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?,
-            )
-            let body = self.gen.place(node)?.record.body.get() ?? return Err(.Bug)
-            Ok(body.reads)
+            Ok(self.stored(Q, key)?.reads)
         }
 
         /// The fingerprint stored with the result of `Q` for `key`, once it is valid.
         pub(test) fn fingerprint_of(self: &Self, comptime Q: type, key: Q.Key) Stop!Fingerprint {
-            let node = Node.init(
-                Q.SLOT,
-                Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?,
-            )
-            let body = self.gen.place(node)?.record.body.get() ?? return Err(.Bug)
-            Ok(body.fingerprint)
+            Ok(self.stored(Q, key)?.fingerprint)
         }
 
         /// The number of the node of `Q` for `key`.
         pub(test) fn number_of(self: &Self, comptime Q: type, key: Q.Key) Stop!u32 {
-            Ok(
-                Node
-                    .init(Q.SLOT, Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?)
-                    .number(),
-            )
+            Ok(self.node_for(Q, key)?.number())
+        }
+
+        // The node of `Q` for `key`, its key interned when it is new.
+        fn node_for(self: &Self, comptime Q: type, key: Q.Key) Stop!Node {
+            let number = Table(H, Q).from(self.gen)?.key_number(&self.job.ctx, key)?
+            Ok(Node.init(Q.INFO.slot, number))
+        }
+
+        // The published record of `Q` for `key`.
+        fn stored(self: &Self, comptime Q: type, key: Q.Key) Stop!&RecordBody {
+            self.gen.place(self.node_for(Q, key)?)?.record.body.get().ok_or(Stop.Bug)
         }
 
         // -- what the engine's other modules use ------------------------------------------------
@@ -260,7 +246,7 @@ pub fn Db(comptime H: type) type {
         pub(package) fn generation(self: &Self) &Gen(H) { self.gen }
         pub(package) fn core(self: &Self) &Core { self.shared_core }
         pub(package) fn past_ref(self: &Self) &Past(H) { self.past }
-        pub(package) fn state(self: &Self) &Local { self.local }
+        pub(package) fn state(self: &Self) &JobState { self.local }
 
         /// The number of the job's state: what a claim of this job starts with.
         pub(package) fn state_number(self: &Self) u32 { self.number }
@@ -274,11 +260,16 @@ pub fn Db(comptime H: type) type {
         /// Whether the asking computation was abandoned: its `get`s fail.
         pub(package) fn abandoned(self: &Self) bool {
             let Some(frame) = self.local.top() else { return false }
-            frame.flags.load(.Relaxed) & ABANDONED != 0
+            frame.flags().abandoned
         }
 
         /// Starts a computation of `node` on this job's stack.
-        pub(package) fn push(self: &Self, node: Node, flags: u32, group: u32) Stop!&Frame {
+        pub(package) fn push(
+            self: &Self,
+            node: Node,
+            flags: FrameFlags,
+            group: u32,
+        ) Stop!&QueryFrame {
             let limit = self.core().limits.depth
             let reads = self.reads.len().truncate(u32)
             let job = self.job.id().raw()
@@ -375,7 +366,7 @@ pub fn Db(comptime H: type) type {
                     Ok(_) => Ok(),
                     Err(.Stop(e)) => Err(e),
                     Err(.StackExhausted) => Err(
-                        me.job.ctx.exhausted("stack of one computation (1 MiB)"),
+                        me.job.ctx.exhausted("stack of one computation (jobs.pool.SEGMENT)"),
                     ),
                 }
             })
@@ -389,19 +380,21 @@ pub fn Db(comptime H: type) type {
             let place = self.gen.place(node)?
             loop {
                 let word = place.state.load(.Acquire)
-                let tag = word & TAG
-                if tag == DONE { return Ok() }
+                let state = State.from(word)
+                if state is .Done { return Ok() }
                 if self.abandoned() { return Err(.Stop(.Abandoned)) }
                 self.set_asking(node)
-                if tag == EMPTY {
-                    if want is .Valid and place.record.colour() != UNKNOWN { return Ok() }
-                    if place.state.compare_exchange(word, RUNNING, .AcqRel) is Ok(_) {
-                        if self.produce(node, &place, want)? { return Ok() }
-                    }
-                } else if tag == RUNNING {
-                    self.attend(node, &place, word)?
-                } else {
-                    cycle.attend_member(H, self, node, &place, word)?
+                match state {
+                    .Empty => {
+                        if want is .Valid and place.record.colour() is Some(_) { return Ok() }
+                        let running = State.Running.word()
+                        if place.state.compare_exchange(word, running, .AcqRel) is Ok(_) {
+                            if self.produce(node, &place, want)? { return Ok() }
+                        }
+                    },
+                    .Running => self.attend(node, &place, word)?,
+                    .Member(group) => cycle.attend_member(H, self, node, &place, word, group)?,
+                    .Done => {},
                 }
             }
         }
@@ -410,14 +403,14 @@ pub fn Db(comptime H: type) type {
         // as a member of a cycle this job's asking computation is not on, so the caller looks
         // again.
         fn produce(self: &Self, node: Node, place: &Place, want: Want) Stop!bool {
-            let frame = self.push(node, 0, 0) else |e| {
-                place.state.store(EMPTY, .Release)
+            let frame = self.push(node, FrameFlags.NONE, 0) else |e| {
+                place.state.store(State.Empty.word(), .Release)
                 self.fail(place.record, e)
                 return Err(e)
             }
             place.record.claim.store(frame_id(self.number, self.local.depth() - 1), .Release)
             let outcome = self.settle_on_stack(node, place.record, want)
-            let abandoned = frame.flags.load(.Relaxed) & ABANDONED != 0
+            let abandoned = frame.flags().abandoned
             if abandoned and (outcome is Ok(_) or outcome is Err(Stop.Abandoned)) {
                 return self.unwound(frame, place)
             }
@@ -425,12 +418,15 @@ pub fn Db(comptime H: type) type {
             place.record.claim.store(0, .Release)
             match outcome {
                 Ok(has_value) => {
-                    place.state.store(if has_value { DONE } else { EMPTY }, .Release)
+                    place.state.store(
+                        if has_value { State.Done.word() } else { State.Empty.word() },
+                        .Release,
+                    )
                     self.wake(place.record)
                     Ok(true)
                 },
                 Err(e) => {
-                    place.state.store(EMPTY, .Release)
+                    place.state.store(State.Empty.word(), .Release)
                     let stop = if e is .Abandoned {
                         self.job.ctx.bug("a computation that is on no cycle was abandoned")
                     } else {
@@ -443,7 +439,7 @@ pub fn Db(comptime H: type) type {
         }
 
         // `settle`, on a fresh stack segment when this one has had its share of frames.
-        fn settle_on_stack(self: &Self, node: Node, record: &Record, want: Want) Stop!bool {
+        fn settle_on_stack(self: &Self, node: Node, record: &NodeRecord, want: Want) Stop!bool {
             let counter = &self.local.on_segment
             let on_segment = counter.load(.Relaxed)
             if on_segment < self.core().limits.frames_per_stack {
@@ -464,9 +460,9 @@ pub fn Db(comptime H: type) type {
 
         // Validates and, where needed, computes the node of the top frame.  Whether its value is
         // in its cell afterwards.
-        fn settle(self: &Self, node: Node, record: &Record, want: Want) Stop!bool {
+        fn settle(self: &Self, node: Node, record: &NodeRecord, want: Want) Stop!bool {
             let ops = self.gen.ops_of(node) ?? return Err(.Bug)
-            if record.colour() == UNKNOWN {
+            if record.colour() is None {
                 let Some(known) = past_of(H, self, node, record)? else {
                     self.compute(node, record, ops, None)?
                     return Ok(true)
@@ -491,7 +487,9 @@ pub fn Db(comptime H: type) type {
                 }
                 self.set_asking(read)
                 self.demand(read, .Valid)?
-                if self.gen.place(read)?.record.colour() != GREEN { return Ok(self.unverified()) }
+                if self.gen.place(read)?.record.colour() != Some(.Green) {
+                    return Ok(self.unverified())
+                }
                 if known.replay { self.reads.push(read.number())? }
             }
             Ok(true)
@@ -507,7 +505,7 @@ pub fn Db(comptime H: type) type {
         fn carry(
             self: &Self,
             node: Node,
-            record: &Record,
+            record: &NodeRecord,
             ops: &Ops(H),
             known: &PastRecord,
         ) Stop!bool {
@@ -522,13 +520,13 @@ pub fn Db(comptime H: type) type {
             } else {
                 false
             }
-            let body = Body {
+            let body = RecordBody {
                 fingerprint: known.fingerprint,
                 reads,
                 diags: carry_diagnostics(H, self, known)?,
                 bytes: known.bytes,
-                flags: if known.loadable { LOADABLE } else { 0 },
-                colour: GREEN,
+                flags: RecordFlags { rerun: false, loadable: known.loadable },
+                colour: .Green,
             }
             if record.body.set(body) is Some(_) {
                 return Err(self.job.ctx.bug("a record was published twice"))
@@ -542,13 +540,13 @@ pub fn Db(comptime H: type) type {
         fn compute(
             self: &Self,
             node: Node,
-            record: &Record,
+            record: &NodeRecord,
             ops: &Ops(H),
             was: ?Fingerprint,
         ) Stop!void {
             let run = ops.compute
             let fingerprint = run(self, node.key())?
-            self.publish(record, self.record_body(fingerprint, was, 0)?)?
+            self.publish(record, self.record_body(fingerprint, was, RecordFlags.NONE)?)?
             Tally.count(&self.local.tally.computed)
             Ok()
         }
@@ -559,23 +557,26 @@ pub fn Db(comptime H: type) type {
             self: &Self,
             fingerprint: Fingerprint,
             was: ?Fingerprint,
-            flags: u8,
-        ) Stop!Body {
+            flags: RecordFlags,
+        ) Stop!RecordBody {
             let frame = self.local.top() ?? return Err(.Bug)
             let reads = self.take_reads()?
             let diags = frame.diags.load(.Relaxed)
-            Ok(Body {
+            Ok(RecordBody {
                 fingerprint,
                 reads,
                 diags,
                 bytes: self.local.charge(frame, self.used()),
-                flags: if self.any_absolute(diags) { flags | RERUN } else { flags },
-                colour: if same_print(was, &fingerprint) { GREEN } else { RED },
+                flags: RecordFlags {
+                    rerun: flags.rerun or self.any_absolute(diags),
+                    loadable: flags.loadable,
+                },
+                colour: if same_print(was, &fingerprint) { .Green } else { .Red },
             })
         }
 
         /// Publishes the record of a node this job holds.
-        pub(package) fn publish(self: &Self, record: &Record, body: Body) Stop!void {
+        pub(package) fn publish(self: &Self, record: &NodeRecord, body: RecordBody) Stop!void {
             let bytes = body.bytes
             if record.body.set(body) is Some(_) {
                 return Err(self.job.ctx.bug("a record was published twice"))
@@ -587,7 +588,7 @@ pub fn Db(comptime H: type) type {
         // Computes the value of a Green node again because somebody wants it and it is not in
         // memory.  The record stays as it was carried: by the first invariant the computation
         // reads the same and reports the same.
-        fn recompute(self: &Self, node: Node, record: &Record, ops: &Ops(H)) Stop!void {
+        fn recompute(self: &Self, node: Node, record: &NodeRecord, ops: &Ops(H)) Stop!void {
             let run = ops.compute
             let fingerprint = run(self, node.key())?
             self.drop_reads()
@@ -603,9 +604,9 @@ pub fn Db(comptime H: type) type {
 
         // Reads the value of a Green node from the loaded table; false when the table does not
         // have it (any more: a sealed generation has given its table up).
-        fn load(self: &Self, node: Node, record: &Record, ops: &Ops(H)) Stop!bool {
+        fn load(self: &Self, node: Node, record: &NodeRecord, ops: &Ops(H)) Stop!bool {
             let body = record.body.get() ?? return Err(.Bug)
-            if body.flags & LOADABLE == 0 { return Ok(false) }
+            if not body.flags.loadable { return Ok(false) }
             let Some(bytes) = value_bytes(H, self, record) else { return Ok(false) }
             let read_back = ops.load
             read_back(self, node.key(), bytes)?
@@ -616,16 +617,16 @@ pub fn Db(comptime H: type) type {
         // The top frame's computation was abandoned and has returned.  A root closes its cycle and
         // is settled (true).  Any other member is parked; its asker is told `Abandoned` when it is
         // on the cycle too, and looks again (false) when it is not.
-        fn unwound(self: &Self, frame: &Frame, place: &Place) Stop!bool {
+        fn unwound(self: &Self, frame: &QueryFrame, place: &Place) Stop!bool {
             let group = frame.group.load(.Relaxed)
-            let root = frame.flags.load(.Relaxed) & ROOT != 0
+            let root = frame.flags().root
             self.pop()
             place.record.claim.store(0, .Release)
             if root {
                 cycle.close(H, self, group)?
                 return Ok(true)
             }
-            place.state.store(MEMBER | (group as u64) << GROUP_SHIFT, .Release)
+            place.state.store(State.Member(group).word(), .Release)
             self.wake(place.record)
             if self.abandoned() { Err(.Abandoned) } else { Ok(false) }
         }
@@ -633,13 +634,13 @@ pub fn Db(comptime H: type) type {
         // -- waiting ----------------------------------------------------------------------------
 
         /// Settles the future of a node's waiters, if there is one: they look at the node again.
-        pub(package) fn wake(self: &Self, record: &Record) void {
+        pub(package) fn wake(self: &Self, record: &NodeRecord) void {
             let token = record.future.swap(0, .AcqRel)
             if self.gen.parked_at(token) is Some(future) { future.complete({}) }
         }
 
         /// Fails the future of a node's waiters, if there is one.
-        pub(package) fn fail(self: &Self, record: &Record, stop: Stop) void {
+        pub(package) fn fail(self: &Self, record: &NodeRecord, stop: Stop) void {
             let token = record.future.swap(0, .AcqRel)
             if self.gen.parked_at(token) is Some(future) { future.fail(stop) }
         }
@@ -649,7 +650,11 @@ pub fn Db(comptime H: type) type {
         fn attend(self: &Self, node: Node, place: &Place, word: u64) Stop!void {
             let claim = place.record.claim.load(.Acquire)
             let (owner, index) = frame_of(claim)
-            let frame: ?&Frame = if claim == 0 { None } else { self.frame_of_job(owner, index) }
+            let frame: ?&QueryFrame = if claim == 0 {
+                None
+            } else {
+                self.frame_of_job(owner, index)
+            }
             let Some(running) = frame else {
                 // Claimed a moment ago, or released: the frame is not known yet.
                 thread.yield_now()
@@ -660,8 +665,8 @@ pub fn Db(comptime H: type) type {
             self.sleep_on(node, place, word, claim, running.job.load(.Acquire))
         }
 
-        /// Frame `index` of the job state `owner`.
-        pub(package) fn frame_of_job(self: &Self, owner: u32, index: u32) ?&Frame {
+        /// The frame at `index` of the job state `owner`.
+        pub(package) fn frame_of_job(self: &Self, owner: u32, index: u32) ?&QueryFrame {
             let local = self.core().local(owner)?
             local.frame(index)
         }

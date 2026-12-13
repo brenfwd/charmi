@@ -1,0 +1,187 @@
+// sema.queries.infinite: the diagnostic of a type that holds itself by value (T0502).
+//
+// Exports, each imported by name (`import sema.queries.infinite.report_infinite`):
+// `report_infinite`, `all_types`.
+//
+// `type_of_decl` asks for the type of every field and payload a type holds by value, so a type
+// that holds itself, directly or through others, is a cycle whose every link is a
+// `type_of_decl`.  `report_cycle` hands such a cycle here.  The diagnostic has the installed
+// compiler's words: "recursive struct `Node` has infinite size" (`enum` for an enum; a union is
+// called a struct, as there), at the field of the reporting type that holds the next link
+// ("recursive without indirection"), a note per link (`` `Node.next` stores `Node` by value ``)
+// and the help.  One cycle is one diagnostic, at its first member in source order; the installed
+// compiler reports once per member.
+//
+// The field of a link that holds the next one is found in the syntax: the first field or variant
+// of the type's body whose type expression names the next type's declaration.  A field that holds
+// it through an alias is not found; the note then names the type alone.
+
+import base.decl.DeclId
+import base.decl.SegmentKind
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import index.entry.EntryId
+import index.entry.TypeBody
+import sema.queries.host.Host
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import source.span.Span
+import std.str.fmt
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.tree.Syntax
+import types.key.NominalKind
+import types.key.TypeId
+
+/// True when every link of `cycle` is a `type_of_decl`.
+pub fn all_types(cycle: &Cycle) bool {
+    if cycle.len() == 0 { return false }
+    for i in 0..cycle.len() { if cycle.key(TypeOfDecl, i) is None { return false } }
+    true
+}
+
+// A field or variant that holds the next link: its name and the span of its name.
+const Holder = struct {
+    name: []u8,
+    span: Span,
+}
+
+/// Reports the cycle of `type_of_decl` links that starts at link `first`, whose declaration is
+/// `decl`, at its first field that holds the next link.
+pub fn report_infinite(
+    db: &Db(Host),
+    cycle: &Cycle,
+    first: usize,
+    decl: DeclId,
+    fallback: Pos,
+) Stop!void {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    let name = type_name(host, decl)
+    let kind = if link_type(cycle, first) is Some(ty) { kind_word(host, ty) } else { "struct" }
+    let message = message_of(
+        alloc,
+        fmt("recursive {} `{}` has infinite size", kind, name).to_string(alloc),
+    )
+    let count = cycle.len()
+    if count == 0 { return Ok() }
+    let next = (first + 1) % count
+    let held = holder(db, decl, link_decl(host, cycle, next))?
+    let at: Pos = if held is Some(found) { .Abs(found.span) } else { fallback }
+    var notes = List([]u8).init(alloc)
+    defer notes.deinit()
+    for step in 0..count {
+        let from = (first + step) % count
+        let to = (from + 1) % count
+        let Some(owner) = link_decl(host, cycle, from) else { continue }
+        let target = link_decl(host, cycle, to)
+        let target_name = if target is Some(t) { type_name(host, t) } else { "" }
+        let note = match holder(db, owner, target)? {
+            Some(found) => fmt(
+                "`{}.{}` stores `{}` by value",
+                type_name(host, owner),
+                found.name,
+                target_name,
+            ).to_string(alloc),
+            None => fmt("`{}` stores `{}` by value", type_name(host, owner), target_name).to_string(
+                alloc,
+            ),
+        }
+        notes.push(message_of(alloc, note))?
+    }
+    var b = Builder.init(alloc, Code.InfiniteSizeType, at, "recursive without indirection", message)
+    for note in notes.as_slice() { b.note(note) }
+    b.help("store the recursive part behind a raw pointer (`*T`)")
+    var buf = Buf.for_decl(alloc, host.decls.fingerprint(decl))
+    buf.report(b.finish())
+    db.report(buf)
+}
+
+// The type of link `i`.
+fn link_type(cycle: &Cycle, i: usize) ?TypeId {
+    let key = cycle.key(TypeOfDecl, i)?
+    Some(key.id)
+}
+
+// The declaration of the type of link `i`.
+fn link_decl(host: &Host, cycle: &Cycle, i: usize) ?DeclId {
+    let ty = link_type(cycle, i)?
+    match host.pool.type_key(ty) {
+        .Nominal(key) => Some(key.decl),
+        _ => None,
+    }
+}
+
+fn type_name(host: &Host, decl: DeclId) []u8 { host.symbols.text(host.decls.segment(decl).name) }
+
+// The word for a kind of type, as the installed compiler writes it.
+fn kind_word(host: &Host, ty: TypeId) []u8 {
+    match host.pool.type_key(ty) {
+        .Nominal(key) => if key.kind == NominalKind.Enum { "enum" } else { "struct" },
+        _ => "struct",
+    }
+}
+
+// The first field or variant of `owner`'s body whose type names `target`'s declaration.
+fn holder(db: &Db(Host), owner: DeclId, target: ?DeclId) Stop!?Holder {
+    let host = db.host()
+    let Some(wanted) = target else { return Ok(None) }
+    let wanted_name = type_name(host, wanted)
+    let Some(found) = host.decl_map.find(owner) else { return Ok(None) }
+    let Some(module) = module_of(host, owner) else { return Ok(None) }
+    let Some(index) = host.modules.index_of(module) else { return Ok(None) }
+    let Some(source) = host.items.item(db.job(), owner)? else { return Ok(None) }
+    let syn = source.syntax
+    let Some(wanted_body) = body_of(index.bodies(), found.entry) else { return Ok(None) }
+    for member in index.members() {
+        if member.body.raw() as usize != wanted_body or member.duplicate { continue }
+        let Some(body) = index.bodies().get(wanted_body) else { continue }
+        let Some(node) = syn.node_in_item(body.item, member.node) else { continue }
+        if not names(syn, node, wanted_name) { continue }
+        let Some(item) = syn.items().get(body.item.raw() as usize) else { continue }
+        let Some(tok) = Tok.try_from(item.first_tok.raw() + member.name_tok) else { continue }
+        return Ok(Some(Holder { name: host.symbols.text(member.name), span: syn.token_span(tok) }))
+    }
+    Ok(None)
+}
+
+// The type body `entry` holds.
+fn body_of(bodies: []TypeBody, entry: EntryId) ?usize {
+    for (i, body) in bodies.enumerate() { if body.holder == Some(entry) { return Some(i) } }
+    None
+}
+
+// True when a token of `node` after its name spells `name` and is not behind a reference, a
+// pointer or a slice.
+fn names(syn: Syntax, node: Node, name: []u8) bool {
+    var before: []u8 = ""
+    var two_before: []u8 = ""
+    var first = true
+    for tok in syn.tokens(node) {
+        let text = syn.token_text(tok)
+        if not first and text == name and not indirect(before, two_before) { return true }
+        first = false
+        two_before = before
+        before = text
+    }
+    false
+}
+
+// True when the tokens before a name make it a referent: `&T`, `&mut T`, `*T`, `*mut T`, `[]T`.
+fn indirect(before: []u8, two_before: []u8) bool {
+    before == "*" or before == "&" or before == "mut" or before == "]" and two_before == "["
+}
+
+// The module that declares `decl`.
+fn module_of(host: &Host, decl: DeclId) ?DeclId {
+    var at = decl
+    loop {
+        if host.decls.segment(at).kind == SegmentKind.Module { return Some(at) }
+        at = host.decls.parent(at)?
+    }
+}
