@@ -1,7 +1,7 @@
 # analysis/: what the compiler proves about a function
 
 Layer 6.  Depends on: `base`, `source`, `diag`, `targets`, `types`, `cir`.  Milestone 2.  The rules are chapters 4
-and 5 of the specification; this file fixes how the analyses are organized.  Subdirectories: `flow/`, `linear/`,
+and 5 of the specification; this file fixes how the analyses are organized.  Subdirectories: `flow/`, `linearity/`,
 `borrow/`, `ranges/`, `callgraph/`.
 
 ## One function, one job, three results
@@ -25,12 +25,15 @@ pub fn analyze(ctx: &Ctx, f: &cir.Function, env: &Env, out: &mut diag.Buf) Stop!
 - for each reference parameter, whether the result may hold it and whether it may be kept beyond the call, and
   the finer result relation of section 4.4 (into the referent's own memory, or only what the referent holds);
 - the annotations `@noescape` and `@escapes` as given;
-- whether the function may recurse, its frame size once known, and what it calls (for `callgraph/`);
-- whether it can trap, for `@no_trap` checking.
+- whether the function may recurse, its frame size once known, and what it calls (for `callgraph/`).
+  Nothing about `@no_trap` is transitive, so a summary carries no trap fact.
 
 Summaries are computed bottom-up over the call graph.  Functions of one strongly connected component are
 summarized together, to the smallest summaries that cover every body (4.4).  The scheduler in `driver/` runs the
 components level by level; this directory provides `summarize_component(functions) List(Summary)`.
+`callgraph/`'s `Graph.set` returns a `Change` (`Added | Positions | Structure`): `Positions` leaves the levels as
+they were; `Structure` (what the function calls changed) recomputes the graph in one linear pass, and the next
+question for the levels gives the fresh ones.  The scheduler uses it to decide what to re-summarize.
 A summary has a fingerprint: a caller is analyzed again only when a callee's summary changed, not when its body
 did.
 
