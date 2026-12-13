@@ -261,14 +261,10 @@ pub const Nodes = linear struct {
 
     // The node for `calls`, its runs appended to the pools.
     fn appended(self: &mut Nodes, calls: &Calls) Stop!Node {
-        let sites = Span32 { first: pool_len(&self.sites), len: calls.sites.len.truncate(u32) }
-        self.sites.extend_from_slice(calls.sites)?
-        let taken = Span32 { first: pool_len(&self.taken), len: calls.taken.len.truncate(u32) }
-        self.taken.extend_from_slice(calls.taken)?
-        let made = Span32 { first: pool_len(&self.made), len: calls.made.len.truncate(u32) }
-        self.made.extend_from_slice(calls.made)?
-        let spawns = Span32 { first: pool_len(&self.spawns), len: calls.spawns.len.truncate(u32) }
-        self.spawns.extend_from_slice(calls.spawns)?
+        let sites = appended(Site, &mut self.sites, calls.sites)?
+        let taken = appended(Taken, &mut self.taken, calls.taken)?
+        let made = appended(Made, &mut self.made, calls.made)?
+        let spawns = appended(Started, &mut self.spawns, calls.spawns)?
         Ok(Node {
             name: calls.name,
             order: calls.order,
@@ -297,17 +293,20 @@ pub const Nodes = linear struct {
     fn same_shape(self: &Nodes, id: FnId, calls: &Calls) bool {
         let node = self.node(id)
         if not same_attributes(node, calls) { return false }
-        let sites = self.sites(id)
-        if sites.len != calls.sites.len { return false }
-        for (index, site) in sites.enumerate() {
-            let other = calls.sites.get(index) ?? return false
-            if site.in_unsafe != other.in_unsafe or not same_target(&site.target, &other.target) {
-                return false
-            }
-        }
-        same_taken(self.taken(id), calls.taken) and
-            same_made(self.made(id), calls.made) and
-            same_spawns(self.spawns(id), calls.spawns)
+        same_run(Site, self.sites(id), calls.sites, fn (x: &Site, y: &Site) bool {
+            x.in_unsafe == y.in_unsafe and same_target(&x.target, &y.target)
+        }) and same_run(Taken, self.taken(id), calls.taken, fn (x: &Taken, y: &Taken) bool {
+                x.ty == y.ty and x.function == y.function
+            }) and same_run(Made, self.made(id), calls.made, fn (x: &Made, y: &Made) bool {
+                x.iface == y.iface and x.concrete == y.concrete
+            }) and same_run(Started, self.spawns(id), calls.spawns, fn (
+                x: &Started,
+                y: &Started,
+            ) bool {
+                x.spawn.kind == y.spawn.kind and
+                    x.spawn.stack == y.spawn.stack and
+                    x.spawn.body == y.spawn.body
+            })
     }
 
     // Writes the positions of `calls` over those `id` holds; the shapes are the same.
@@ -318,26 +317,21 @@ pub const Nodes = linear struct {
             kept.name_at = calls.name_at
             kept.decl_at = calls.decl_at
         }
-        for (index, site) in calls.sites.enumerate() {
-            if self.sites.get_mut(node.sites.first as usize + index) is Some(kept) {
-                kept.at = site.at
-            }
-        }
-        for (index, taken) in calls.taken.enumerate() {
-            if self.taken.get_mut(node.taken.first as usize + index) is Some(kept) {
-                kept.at = taken.at
-            }
-        }
-        for (index, made) in calls.made.enumerate() {
-            if self.made.get_mut(node.made.first as usize + index) is Some(kept) {
-                kept.at = made.at
-            }
-        }
-        for (index, started) in calls.spawns.enumerate() {
-            if self.spawns.get_mut(node.spawns.first as usize + index) is Some(kept) {
-                kept.at = started.at
-            }
-        }
+        restamp(Site, &mut self.sites, node.sites, calls.sites, fn (kept: &mut Site, x: &Site) {
+            kept.at = x.at
+        })
+        restamp(Taken, &mut self.taken, node.taken, calls.taken, fn (kept: &mut Taken, x: &Taken) {
+            kept.at = x.at
+        })
+        restamp(Made, &mut self.made, node.made, calls.made, fn (kept: &mut Made, x: &Made) {
+            kept.at = x.at
+        })
+        restamp(Started, &mut self.spawns, node.spawns, calls.spawns, fn (
+            kept: &mut Started,
+            x: &Started,
+        ) {
+            kept.at = x.at
+        })
     }
 
     // Rebuilds the pools with the runs of live nodes only.
@@ -376,9 +370,39 @@ fn run(comptime T: type, pool: &List(T), span: Span32) []T {
 
 // Copies the run `span` of `from` to the end of `to`, and says where it is now.
 fn moved(comptime T: type, from: &List(T), to: &mut List(T), span: Span32) Stop!Span32 {
-    let first = pool_len(T, to)
-    to.extend_from_slice(run(T, from, span))?
-    Ok(Span32 { first, len: span.len })
+    appended(T, to, run(T, from, span))
+}
+
+// Appends `part` to `pool`, and says where it is.
+fn appended(comptime T: type, pool: &mut List(T), part: []T) Stop!Span32 {
+    let first = pool_len(T, pool)
+    pool.extend_from_slice(part)?
+    Ok(Span32 { first, len: part.len.truncate(u32) })
+}
+
+// Writes over each entry of the run `span` of `pool` what `set` takes from the same entry of
+// `fresh`.
+fn restamp(
+    comptime T: type,
+    pool: &mut List(T),
+    span: Span32,
+    fresh: []T,
+    comptime F: fn(&mut T, &T) void,
+    set: F,
+) void {
+    for (index, entry) in fresh.enumerate() {
+        if pool.get_mut(span.first as usize + index) is Some(kept) { set(kept, &entry) }
+    }
+}
+
+// True when `a` and `b` have the same length and `same` holds for each pair of entries.
+fn same_run(comptime T: type, a: []T, b: []T, comptime F: fn(&T, &T) bool, same: F) bool {
+    if a.len != b.len { return false }
+    for (index, x) in a.enumerate() {
+        let y = b.get(index) ?? return false
+        if not same(&x, y) { return false }
+    }
+    true
 }
 
 // Replaces the contents of `pool` by those of `fresh`.
@@ -415,35 +439,4 @@ fn same_target(a: &Target, b: &Target) bool {
         (.View(x, i), .View(y, j)) => x == y and i == j,
         _ => false,
     }
-}
-
-fn same_taken(a: []Taken, b: []Taken) bool {
-    if a.len != b.len { return false }
-    for (index, x) in a.enumerate() {
-        let y = b.get(index) ?? return false
-        if x.ty != y.ty or x.function != y.function { return false }
-    }
-    true
-}
-
-fn same_made(a: []Made, b: []Made) bool {
-    if a.len != b.len { return false }
-    for (index, x) in a.enumerate() {
-        let y = b.get(index) ?? return false
-        if x.iface != y.iface or x.concrete != y.concrete { return false }
-    }
-    true
-}
-
-fn same_spawns(a: []Started, b: []Started) bool {
-    if a.len != b.len { return false }
-    for (index, x) in a.enumerate() {
-        let y = b.get(index) ?? return false
-        if x.spawn.kind != y.spawn.kind or
-            x.spawn.stack != y.spawn.stack or
-            x.spawn.body != y.spawn.body {
-            return false
-        }
-    }
-    true
 }
