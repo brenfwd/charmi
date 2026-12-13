@@ -16,7 +16,6 @@ A probe is a program (`.charmi`) or, where the limit needs the real types, a pat
 |---|---|---|---|---|
 | noescape-vouch | Unsafe code cannot vouch `@noescape` for a safe function's parameter (B0103 when the body hands it to code that keeps it). | noescape-vouch | jobs/job.charmi: `Job.grow_stack_sized`, `image_of` (byte copy through `memcpy`) | The installed compiler has a way for unsafe code to vouch `@noescape`. | |
 | site-by-value | `&Site` for the type-expression walk is refused (B0101, B0102): the borrow checker keeps the site in the diagnostics buffer, so the site is passed by value.  The probe is a patch of the real code. | site-by-value | sema/tyexpr/site.charmi: `Site.syntax` and its by-value uses | `Site` passes by reference and `./x next check` accepts it. | |
-| ctx-beside-struct | A `Ctx` (or what holds one) read out of a struct that also holds a `&mut` keeps that borrow alive; `ctx.bug` through `Lx` keeps its `Emit`. | ctx-beside-struct | backend/native/alloc.charmi: `BlockWalk`; backend/x86_64/isel.charmi: `Lx`; backend/x86_64/lower.charmi: `lower_inst` | `Ctx` is a field of `BlockWalk` and `Lx` and `ctx.bug` is called from them. | |
 | scope-beside-pass | `Pass` holding a `&Scope` fails the linear pre-check (L0006/L0104) of every generic walk that lends a local beside `&mut Pass`, so the `Scope` is a separate parameter. | scope-beside-pass | analysis/borrow/check.charmi: `Pass`, `check_before`, `check_after` | `Scope` is a field of `Pass`. | |
 | dyn-alloc-recursion | The recursion check sees `Allocator` dynamic dispatch as reaching `Store.alloc_bytes` again, so the page allocator's call sits in an `unsafe` block. | dyn-alloc-recursion | base/store.charmi: `Chunks.map_chunk` | The call needs no `unsafe` block. | |
 | noescape-fiber-join | A function that runs its `@noescape` closure on a fiber and joins it keeps nothing, yet the closure's loans pass to the fiber's handle (B0103), so `Job.grow_stack_sized` copies the bytes of `self` and `f` through `memcpy` and vouches for `@noescape` itself. | noescape-fiber-join | jobs/job.charmi: `Job.grow_stack_sized` | A joined fiber keeps nothing. | |
@@ -29,6 +28,8 @@ A probe is a program (`.charmi`) or, where the limit needs the real types, a pat
 | scopes-copy-borrows-check | A copy of a field read through the check's context (`cx.source().scopes`), lent to a callee that keeps it, counts as a borrow of the context (B0002), so the scopes are read again from the module's index and types in a macro expansion's body are unimplemented. | scopes-copy-borrows-check | sema/body/block.charmi: `type_of` | `let scopes = cx.source().scopes`, lent to `type_of_syntax`, then `cx.report_all`, compiles. | |
 
 ## Ruled out
+- `ctx-beside-struct` (`backend.x86_64.isel.Lx`, `backend.native.alloc.BlockWalk` holding no `Ctx`): the cause was
+  `base.ctx.Ctx.bug` without `@noescape self`, fixed in base; a `Ctx` beside a `&mut` in a struct now compiles.
 
 - "the installed compiler" in comments across `charmc2/src` (messages, labels, layouts, spellings probed from it): behaviour
   the new compiler reproduces on purpose, listed in `charmc2/tests/differences.tsv`; not a limit of the installed compiler.
