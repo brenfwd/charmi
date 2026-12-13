@@ -220,9 +220,10 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 - [x] `assign.charmi`: assignment, compound assignment (one evaluation of the place; T0006), `_ = e`, `_` as a value
   (T0106).  The `Assign` node carries the statement's syntax: fixture `assign_span` (origins).  Fixtures
   `assignments`, `assign_rejects`.  Compound assignment on a `distinct` type waits on the operator sets (part 2).
-- [ ] Acceptance: every fixture renders as the installed compiler words each diagnostic (probed); not covered by a
-  fixture: N0102 and the read-only field of another module's linear struct (`FieldInfo.write_vis`), because the
-  queries kit (`sema/queries/kit.charmi`) builds no import graph, so a fixture cannot import another module.
+- [x] Acceptance: fixtures `places`, `place_rejects`, `aggregates`, `aggregate_rejects`, `assignments`,
+  `assign_rejects`, `assign_span`, `other_module` (N0102, `pub mut` fields of another module's linear struct),
+  each diagnostic worded as the installed compiler words it (probed).  The fixtures read imports through the
+  resolve kit's `module_items` (the queries kit builds no import graph).
 
 ## Part 4, body-flow (M1).  Needs: part 1
 
