@@ -16,6 +16,7 @@
 // skipped: up to `UNROLLED_PROBES` pages one after the other, more in a loop counted in `r11`.
 // Nothing is called.  The unwind rows say where the frame address and each saved register are.
 
+import backend.abi.place.align_up
 import backend.lir.function.TrapSite
 import backend.lir.inst.Class
 import backend.native.machine.Frame
@@ -44,11 +45,13 @@ pub const UNROLLED_PROBES: u32 = 8
 const PUSHED: [5]Gpr = [Gpr.Rbx, .R12, .R13, .R14, .R15]
 // The DWARF numbers of the general-purpose registers, by encoding number.
 const DWARF_NUMBERS: [16]u16 = [0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15]
+// The bytes a `push` or `pop` moves the stack pointer by, and those of the return address.
+const WORD: u32 = 8
 // The bytes the call and `push rbp` put between the frame address and `rbp`.
-const FRAME_RECORD: u32 = 16
+const FRAME_RECORD: u32 = 2 * WORD
 
 /// The DWARF number of a general-purpose register.
-pub fn dwarf_reg(reg: Gpr) u16 { DWARF_NUMBERS[reg.num() as usize % 16] }
+pub fn dwarf_reg(reg: Gpr) u16 { DWARF_NUMBERS[reg.num() as usize % DWARF_NUMBERS.len] }
 
 /// Saves `rbp` and makes it the frame pointer, saves the callee-saved registers the body writes,
 /// and makes room for the body; the distance from the frame address down to the stack pointer.
@@ -56,20 +59,20 @@ pub fn prologue(sink: &mut Sink, features: Features, frame: &Frame) Stop!u32 {
     var out = Out { sink, features }
     if features.has(.Ibt) { out.op0(.Endbr64, .B64)? }
     out.op1(.Push, .B64, .Gpr(SysV.FRAME))?
-    out.sink.cfa(.DefCfa(dwarf_reg(SysV.STACK), 16))?
-    out.sink.cfa(.Saved(dwarf_reg(SysV.FRAME), -16))?
+    out.sink.cfa(.DefCfa(dwarf_reg(SysV.STACK), FRAME_RECORD.bit_cast(i32)))?
+    out.sink.cfa(.Saved(dwarf_reg(SysV.FRAME), -FRAME_RECORD.bit_cast(i32)))?
     out.op2(.Mov, .B64, .Gpr(SysV.FRAME), .Gpr(SysV.STACK))?
     out.sink.cfa(.CfaRegister(dwarf_reg(SysV.FRAME)))?
     var saved_bytes: u32 = 0
     for reg in PUSHED {
         if not frame.saved.has(preg_of_gpr(reg)) { continue }
         out.op1(.Push, .B64, .Gpr(reg))?
-        saved_bytes += 8
+        saved_bytes += WORD
         out.sink.cfa(.Saved(dwarf_reg(reg), -(FRAME_RECORD + saved_bytes).bit_cast(i32)))?
     }
-    let below = align16(saved_bytes) - saved_bytes + frame.body_bytes
+    let below = align_up(saved_bytes, SysV.STACK_ALIGN) - saved_bytes + frame.body_bytes
     grow_stack(&mut out, below)?
-    if frame.align > 16 {
+    if frame.align > SysV.STACK_ALIGN {
         out.op2(.And, .B64, .Gpr(SysV.STACK), .Imm(-(frame.align as i64)))?
     }
     Ok(FRAME_RECORD + saved_bytes + below)
@@ -108,7 +111,7 @@ pub fn epilogue(sink: &mut Sink, features: Features, frame: &Frame) Stop!void {
     if count == 0 {
         out.op0(.Leave, .B64)?
     } else {
-        let saved = Mem.at(SysV.FRAME, -8 * count.bit_cast(i32))
+        let saved = Mem.at(SysV.FRAME, -(WORD * count).bit_cast(i32))
         out.op2(.Lea, .B64, .Gpr(SysV.STACK), .Mem(saved))?
         var at: usize = PUSHED.len
         while at > 0 {
@@ -118,7 +121,7 @@ pub fn epilogue(sink: &mut Sink, features: Features, frame: &Frame) Stop!void {
         }
         out.op1(.Pop, .B64, .Gpr(SysV.FRAME))?
     }
-    out.sink.cfa(.DefCfa(dwarf_reg(SysV.STACK), 8))?
+    out.sink.cfa(.DefCfa(dwarf_reg(SysV.STACK), WORD.bit_cast(i32)))?
     out.op0(.Ret, .B64)?
     out.sink.cfa(.Restore)
 }
@@ -129,8 +132,6 @@ fn saved_count(saved: RegSet) u32 {
     for reg in PUSHED { if saved.has(preg_of_gpr(reg)) { count += 1 } }
     count
 }
-
-fn align16(value: u32) u32 { (value + 15) & ~15u32 }
 
 /// The message's address in `rdi`, its length in `esi`, and a call of the trap routine.
 pub fn trap_stub(sink: &mut Sink, features: Features, site: TrapSite) Stop!void {
@@ -175,7 +176,7 @@ fn prologue_of(alloc: Allocator, features: Features, body_bytes: u32) Stop!(List
     var sink = Sink.init(alloc)
     let frame = Frame {
         body_bytes,
-        align: 16,
+        align: SysV.STACK_ALIGN,
         saved: RegSet.empty().with(preg_of_gpr(.Rbx)),
         calls: true,
         conv: .Charmi,

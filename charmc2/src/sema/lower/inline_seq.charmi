@@ -1,0 +1,197 @@
+// sema.lower.inline_seq: the checked built-in methods of arrays and slices.
+//
+// Exports, each imported by name (`import sema.lower.inline_seq.sequence_get`): `sequence_get`,
+// `sequence_slice`, `sequence_take`, `sequence_swap`.
+//
+// The receiver is an array `[N]T`, a slice, or a reference to one (dereferenced first).  Every
+// method tests its indices in blocks of their own, one test per block, so that the range analysis
+// reads each as a fact of the block after it and proves the obligation of the access there; a
+// failed test leads to the `None` (or `false`) block of the method.
+//
+//   get, get_mut   `i < len`: `Some(ref xs[i])` (`Shared`, `Exclusive`), else `None`
+//   slice(a, b)    `a <= b`, then `b <= len`: `Some(xs[a..b])`, else `None`
+//   take(i)        `i < len`: the old `xs[i]` moved out, `None` written back; else `None`
+//   swap(i, j)     `i < len`, `j < len`, `i != j`: the elements exchanged through two temporaries
+//                  under the one borrow; `Some({})`, also when `i == j`; else `None`
+
+import cir.ids.BlockId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Assign
+import cir.inst.BinaryOp
+import cir.inst.BorrowKind
+import cir.inst.Cast
+import cir.inst.Len
+import cir.inst.Operand
+import cir.inst.Ref
+import cir.inst.Slice
+import sema.lower.expr
+import sema.lower.inline
+import sema.lower.inline_kit as kit
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Dst
+import sema.lower.lowerer.Lowerer
+import sema.lower.order.Evaluated
+import sema.tt.ids.NodeId
+import types.key.NONE_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.USIZE
+
+// The receiver: the place of the array or slice and its element type.
+const Sequence = struct {
+    of: PlaceId,
+    element: TypeId,
+}
+
+// The receiver, whose place `kit.arguments` gave as argument 0 of `evaluated`.
+fn sequence(l: &mut Lowerer, args: []NodeId, evaluated: []Evaluated) Deep!Sequence {
+    var of = kit.place_at(l, evaluated, 0)?
+    var ty = inline.receiver_type(l, args)
+    if l.types.key(ty) is .Ref(reference) {
+        of = l.project(of, .Deref)?
+        ty = reference.to
+    }
+    match l.types.key(ty) {
+        .Array(array) => Ok(Sequence { of, element: array.of }),
+        .Slice(slice) => Ok(Sequence { of, element: slice.of }),
+        _ => Err(l.bug("lower: a sequence method on a receiver that is no sequence")),
+    }
+}
+
+// An index read from a local (the place of an element is made from it) and its `usize` value.
+const Index = struct {
+    local: LocalId,
+    value: Operand,
+}
+
+// Index argument `i` of `args`, whose local `kit.arguments` gave in `evaluated`.
+fn index(l: &mut Lowerer, n: NodeId, args: []NodeId, evaluated: []Evaluated, i: usize) Deep!Index {
+    let node = kit.arg(l, args, i)?
+    let local = kit.index_at(l, evaluated, i)?
+    let held = l.place_of(local)?
+    if l.tree.ty(node) == USIZE { return Ok(Index { local, value: .Copy(held) }) }
+    let plain = l.temp_place(USIZE)?
+    _ = l.push(.Cast(Cast { dst: plain, kind: .FromRange, arg: .Copy(held) }), l.span(n)?)?
+    Ok(Index { local, value: .Copy(plain) })
+}
+
+// The length of `of` as an operand.
+fn length(l: &mut Lowerer, n: NodeId, of: PlaceId) Deep!Operand {
+    let at = l.temp_place(USIZE)?
+    _ = l.push(.Len(Len { dst: at, of }), l.span(n)?)?
+    Ok(Operand.Copy(at))
+}
+
+// Ends the open block with the test `lhs op rhs`: false leads to `fail`, true to a new block,
+// which is opened.
+fn require(
+    l: &mut Lowerer,
+    n: NodeId,
+    op: BinaryOp,
+    lhs: Operand,
+    rhs: Operand,
+    fail: BlockId,
+) Deep!void {
+    let ok = l.block()?
+    kit.branch(l, n, kit.compare(l, n, op, lhs, rhs)?, ok, fail)?
+    Ok(l.open(ok)?)
+}
+
+// What follows the method: `fail` writes `None` (a `Some` of the success block was written),
+// both join.  Opens `join`.
+fn finish_option(l: &mut Lowerer, n: NodeId, at: PlaceId, fail: BlockId, join: BlockId) Deep!void {
+    l.goto(join, None)?
+    l.open(fail)?
+    kit.build_case(l, n, at, l.tree.ty(n), NONE_CASE, Operand.Const(l.void_value()?))?
+    l.goto(join, None)?
+    Ok(l.open(join)?)
+}
+
+/// `xs.get(i)` (a `Shared` borrow), `xs.get_mut(i)` (`Exclusive`).
+pub fn sequence_get(
+    l: &mut Lowerer,
+    n: NodeId,
+    args: []NodeId,
+    kind: BorrowKind,
+    dst: Dst,
+) Deep!void {
+    let evaluated = kit.arguments(l, args, &[.Place, .Index])?
+    let s = sequence(l, args, evaluated)?
+    let i = index(l, n, args, evaluated, 1)?
+    let at = expr.dst_place(l, n, dst)?
+    let (fail, join) = (l.block()?, l.block()?)
+    require(l, n, .Lt, i.value, length(l, n, s.of)?, fail)?
+    let element = l.project(s.of, .Index(i.local))?
+    let reference_type = kit.option_payload(l, l.tree.ty(n))?
+    let reference = l.temp_place(reference_type)?
+    _ = l.push(.Ref(Ref { dst: reference, of: element, kind }), l.span(n)?)?
+    let shown = l.read(reference, reference_type)?
+    kit.build_case(l, n, at, l.tree.ty(n), SOME_CASE, shown)?
+    finish_option(l, n, at, fail, join)
+}
+
+/// `xs.slice(a, b)`.
+pub fn sequence_slice(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let evaluated = kit.arguments(l, args, &[.Place])?
+    let s = sequence(l, args, evaluated)?
+    let from = kit.index_operands(l, kit.arg(l, args, 1)?, kit.value_at(l, evaluated, 1)?)?
+    let to = kit.index_operands(l, kit.arg(l, args, 2)?, kit.value_at(l, evaluated, 2)?)?
+    let at = expr.dst_place(l, n, dst)?
+    let (fail, join) = (l.block()?, l.block()?)
+    require(l, n, .Le, from.as_usize, to.as_usize, fail)?
+    require(l, n, .Le, to.as_usize, length(l, n, s.of)?, fail)?
+    let part = l.temp_place(kit.option_payload(l, l.tree.ty(n))?)?
+    let cut = Slice {
+        dst: part,
+        of: s.of,
+        lo: Some(from.written),
+        hi: Some(to.written),
+        kind: .Shared
+    }
+    _ = l.push(.Slice(cut), l.span(n)?)?
+    kit.build_case(l, n, at, l.tree.ty(n), SOME_CASE, .Copy(part))?
+    finish_option(l, n, at, fail, join)
+}
+
+/// `xs.take(i)`.
+pub fn sequence_take(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let evaluated = kit.arguments(l, args, &[.Place, .Index])?
+    let s = sequence(l, args, evaluated)?
+    let i = index(l, n, args, evaluated, 1)?
+    let at = expr.dst_place(l, n, dst)?
+    let (fail, join) = (l.block()?, l.block()?)
+    require(l, n, .Lt, i.value, length(l, n, s.of)?, fail)?
+    let slot = l.project(s.of, .Index(i.local))?
+    let old = l.read(slot, s.element)?
+    _ = l.push(.Assign(Assign { dst: at, src: old }), l.span(n)?)?
+    kit.build_case(l, n, slot, s.element, NONE_CASE, Operand.Const(l.void_value()?))?
+    finish_option(l, n, at, fail, join)
+}
+
+/// `xs.swap(i, j)`.
+pub fn sequence_swap(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let evaluated = kit.arguments(l, args, &[.Place, .Index, .Index])?
+    let s = sequence(l, args, evaluated)?
+    let i = index(l, n, args, evaluated, 1)?
+    let j = index(l, n, args, evaluated, 2)?
+    let at = expr.dst_place(l, n, dst)?
+    let (fail, join, done) = (l.block()?, l.block()?, l.block()?)
+    let len = length(l, n, s.of)?
+    require(l, n, .Lt, i.value, len, fail)?
+    require(l, n, .Lt, j.value, len, fail)?
+    let exchange = l.block()?
+    kit.branch(l, n, kit.compare(l, n, .Eq, i.value, j.value)?, done, exchange)?
+    l.open(exchange)?
+    let (first, second) = (l.project(s.of, .Index(i.local))?, l.project(s.of, .Index(j.local))?)
+    let (held_first, held_second) = (l.temp_place(s.element)?, l.temp_place(s.element)?)
+    let span = l.span(n)?
+    _ = l.push(.Assign(Assign { dst: held_first, src: l.read(first, s.element)? }), span)?
+    _ = l.push(.Assign(Assign { dst: held_second, src: l.read(second, s.element)? }), span)?
+    _ = l.push(.Assign(Assign { dst: first, src: l.read(held_second, s.element)? }), span)?
+    _ = l.push(.Assign(Assign { dst: second, src: l.read(held_first, s.element)? }), span)?
+    l.goto(done, None)?
+    l.open(done)?
+    kit.build_case(l, n, at, l.tree.ty(n), SOME_CASE, Operand.Const(l.void_value()?))?
+    finish_option(l, n, at, fail, join)
+}

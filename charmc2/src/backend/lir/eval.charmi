@@ -77,7 +77,7 @@ pub const Outcome = enum {
 }
 
 /// The addresses below this are not mapped: a null address faults.
-const NULL_PAGE: u64 = 4096
+pub const NULL_PAGE: u64 = 4096
 /// The bytes of the stack.
 const STACK_BYTES: u64 = 1 << 18
 /// The bytes above the entry function's frame: its stack argument area.
@@ -104,7 +104,16 @@ pub const Memory = linear struct {
         Ok(Memory { bytes })
     }
 
-    fn deinit(self: Memory) void {
+    /// A memory that holds `image` from address 0: its first `NULL_PAGE` bytes are not mapped.
+    pub fn of_image(alloc: Allocator, image: []u8) Stop!Memory {
+        var bytes = List(u8).init(alloc)
+        errdefer bytes.deinit()
+        bytes.extend_from_slice(image)?
+        Ok(Memory { bytes })
+    }
+
+    /// Frees the bytes.
+    pub fn deinit(self: Memory) void {
         let Memory { bytes } = self
         bytes.deinit()
     }
@@ -702,15 +711,31 @@ pub const Eval = linear struct {
     }
 
     fn atomic_load(self: &mut Eval, f: &Function, frame: &Frame, i: AtomicLoad) Halt!Flow {
-        let class = f.class_of(i.dst)
-        let value = self.mem.load(aligned(self.get(frame, i.ptr), class)?, class.bytes())?
+        let (_, _, value) = self.atomic_old(f, frame, i.dst, i.ptr)?
         self.define(f, frame, i.dst, value)
+    }
+
+    // Of an atomic operation that defines `dst`: its class, the aligned address in `ptr`, and the
+    // value of the class there.
+    fn atomic_old(self: &Eval, f: &Function, frame: &Frame, dst: VReg, ptr: VReg) Halt!(
+        Class,
+        u64,
+        u64,
+    ) {
+        let class = f.class_of(dst)
+        let addr = aligned(self.get(frame, ptr), class)?
+        Ok((class, addr, self.mem.load(addr, class.bytes())?))
     }
 
     fn atomic_store(self: &mut Eval, f: &Function, frame: &Frame, i: AtomicStore) Halt!Flow {
         let class = f.class_of(i.value)
         let addr = aligned(self.get(frame, i.ptr), class)?
-        self.mem.store(addr, class.bytes(), self.get(frame, i.value))?
+        self.stored(addr, class.bytes(), self.get(frame, i.value))
+    }
+
+    // The `width` low bytes of `value` written at `addr`, and on to the next instruction.
+    fn stored(self: &mut Eval, addr: u64, width: u32, value: u64) Halt!Flow {
+        self.mem.store(addr, width, value)?
         Ok(.Next)
     }
 
@@ -779,23 +804,21 @@ pub const Eval = linear struct {
     }
 
     fn store(self: &mut Eval, f: &Function, frame: &Frame, i: Store) Halt!Flow {
-        let value = self.operand(frame, i.value, i.mem)
-        self.mem.store(self.address(frame, f, i.addr)?, i.mem.bytes(), value)?
-        Ok(.Next)
+        self.stored(
+            self.address(frame, f, i.addr)?,
+            i.mem.bytes(),
+            self.operand(frame, i.value, i.mem),
+        )
     }
 
     fn atomic_rmw(self: &mut Eval, f: &Function, frame: &Frame, i: AtomicRmw) Halt!Flow {
-        let class = f.class_of(i.dst)
-        let addr = aligned(self.get(frame, i.ptr), class)?
-        let old = self.mem.load(addr, class.bytes())?
+        let (class, addr, old) = self.atomic_old(f, frame, i.dst, i.ptr)?
         self.mem.store(addr, class.bytes(), ops.rmw(i.op, class, old, self.get(frame, i.value)))?
         self.define(f, frame, i.dst, old)
     }
 
     fn cmpxchg(self: &mut Eval, f: &Function, frame: &Frame, i: AtomicCmpXchg) Halt!Flow {
-        let class = f.class_of(i.dst)
-        let addr = aligned(self.get(frame, i.ptr), class)?
-        let old = self.mem.load(addr, class.bytes())?
+        let (class, addr, old) = self.atomic_old(f, frame, i.dst, i.ptr)?
         let equal = old == self.get(frame, i.expected)
         if equal { self.mem.store(addr, class.bytes(), self.get(frame, i.replacement))? }
         self.set(frame, i.ok, f.class_of(i.ok), if equal { 1 } else { 0 })

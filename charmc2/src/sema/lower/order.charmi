@@ -1,7 +1,7 @@
 // sema.lower.order: the operands of one instruction, evaluated left to right (B0003).
 //
 // Exports, each imported by name (`import sema.lower.order.operands`): `Role`, `Naming`,
-// `operands`.
+// `operands`, `Form`, `Evaluated`, `arguments`.
 //
 // The operands of a call, an aggregate or an operator run left to right, but an operand that is
 // a `Load` is a `copy p` or `move p` the instruction itself reads, after every later operand ran.
@@ -10,7 +10,13 @@
 //
 // - a `move` whose root local a later operand names is moved into a temporary where it stands;
 // - a `copy` whose root local a later operand changes is `B0003`: the program reads as if the
-//   copy were taken first, and it is not.  The bind-first rewrite is the help.
+//   copy were taken first, and it is not.  The bind-first rewrite is the help.  An operator's
+//   operands are the exception: the copy is taken into a temporary where it stands;
+// - a `copy` or `move` whose place reads another local (an index) that a later operand changes
+//   is taken into a temporary where it stands.
+//
+// The arguments of an inline built-in method (`arguments`) follow the same rules, and a receiver
+// read as a place is taken where it stands when a later argument could change it.
 //
 // A first pass sets, for each operand, the bits of the locals its subtree names and changes
 // (`sema.lower.walk.touches`); a `Load` is then checked against the union of the later ones, and
@@ -18,18 +24,22 @@
 // whose subtree has one node or two.
 
 import base.stop.Stop
+import cir.ids.LocalId as CirLocal
+import cir.ids.PlaceId
 import cir.inst.Assign
 import cir.inst.Operand
 import diag.diagnostic.Builder as DiagBuilder
 import diag.diagnostic.Pos
 import diag.diagnostic.message_of
 import sema.lower.expr
+import sema.lower.inline
 import sema.lower.lowerer.Deep
 import sema.lower.lowerer.Lowerer
 import sema.lower.walk
 import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import types.key.TypeId
+import types.key.VOID
 
 /// What the operands of an instruction are called in `B0003`'s text.
 pub const Role = enum(u8) {
@@ -60,6 +70,23 @@ pub const Naming = struct {
     pub slots: []u32,
 }
 
+/// How an inline built-in method takes one of its arguments (`arguments`).
+pub const Form = enum(u8) {
+    /// The place the argument names, which the method reads where it needs it: a receiver.
+    Place,
+    /// An operand, as `operands` gives it.
+    Value,
+    /// A local holding the index, for the place of an element (`Projection.Index`).
+    Index,
+}
+
+/// An argument evaluated in the form its `Form` asks for.
+pub const Evaluated = enum {
+    Place(PlaceId),
+    Value(Operand),
+    Index(CirLocal),
+}
+
 /// Lowers `nodes` in order and appends one operand each to `out`.
 pub fn operands(
     l: &mut Lowerer,
@@ -68,28 +95,83 @@ pub fn operands(
     out: &mut List(Operand),
 ) Deep!void {
     defer var early = List(bool).init(l.ctx.alloc())
-    plan(l, nodes, naming, &mut early)?
+    plan(l, nodes, naming, &[], &mut early)?
+    for i in 0..nodes.len { out.push(value(l, nodes[i], *(early.get(i) ?? &false))?)? }
+    Ok()
+}
+
+/// Lowers the arguments `nodes` of an inline built-in method in order, each in the form `forms`
+/// gives it (`Value` past its end), and appends them to `out`.  A receiver's place is read when
+/// the method reads it, which is after the later arguments ran, so it is taken where it stands
+/// when a later argument could change what it reads: a `move` the later ones name, a shared
+/// borrow whose place they change.  A `&mut` receiver keeps its place, as a reserved call borrow
+/// does (4.4 "Two-phase call borrows").
+pub fn arguments(
+    l: &mut Lowerer,
+    nodes: []NodeId,
+    forms: []Form,
+    out: &mut List(Evaluated),
+) Deep!void {
+    defer var early = List(bool).init(l.ctx.alloc())
+    let naming = Naming { role: .Argument, ty: VOID, slots: &[] }
+    plan(l, nodes, naming, forms, &mut early)?
     for i in 0..nodes.len {
-        let n = nodes[i]
-        let materialize = *(early.get(i) ?? &false)
-        if not materialize {
-            out.push(expr.operand(l, n)?)?
-            continue
+        let now = *(early.get(i) ?? &false)
+        let evaluated = match form_of(forms, i) {
+            .Place => Evaluated.Place(place_arg(l, nodes[i], now)?),
+            .Value => Evaluated.Value(value(l, nodes[i], now)?),
+            .Index => Evaluated.Index(index_arg(l, nodes[i], now)?),
         }
-        // A `move` whose place a later operand names: taken now.
-        let moved = expr.operand(l, n)?
-        let ty = l.tree.ty(n)
-        let held = l.temp_place(ty)?
-        _ = l.push(.Assign(Assign { dst: held, src: moved }), l.span(n)?)?
-        out.push(.Move(held))?
+        out.push(evaluated)?
     }
     Ok()
 }
 
-// For each operand: whether it is moved where it stands.  Reports B0003 on the way.
-fn plan(l: &mut Lowerer, nodes: []NodeId, naming: Naming, early: &mut List(bool)) Deep!void {
+/// The operand of `n`, with a `Load`'s value taken into a temporary where it stands: what an
+/// instruction reads after code that may change the place runs.
+pub fn taken(l: &mut Lowerer, n: NodeId) Deep!Operand { value(l, n, l.tree.node(n) is .Load(_)) }
+
+fn form_of(forms: []Form, i: usize) Form { *(forms.get(i) ?? &Form.Value) }
+
+// The operand of `n`; when `now`, its value is taken into a temporary where it stands, and the
+// operand reads that.
+fn value(l: &mut Lowerer, n: NodeId, now: bool) Deep!Operand {
+    let operand = expr.operand(l, n)?
+    if not now { return Ok(operand) }
+    let held = l.temp_place(l.tree.ty(n))?
+    _ = l.push(.Assign(Assign { dst: held, src: operand }), l.span(n)?)?
+    Ok(if operand is .Copy(_) { Operand.Copy(held) } else { Operand.Move(held) })
+}
+
+// The place receiver `n` names; when `now`, a borrow is taken, or a value read, where it stands
+// (the place is then the borrowed one through the temporary, or the temporary).
+fn place_arg(l: &mut Lowerer, n: NodeId, now: bool) Deep!PlaceId {
+    if not now { return inline.place_of_operand(l, n) }
+    let held = l.temp_place(l.tree.ty(n))?
+    expr.value_into(l, n, .Place(held))?
+    if l.tree.node(n) is .Borrow(_) { return Ok(l.project(held, .Deref)?) }
+    Ok(held)
+}
+
+// The local index `n` is read from; when `now`, a temporary holding its value where it stands.
+fn index_arg(l: &mut Lowerer, n: NodeId, now: bool) Deep!CirLocal {
+    if not now { return expr.index_local(l, n) }
+    let local = l.temp(l.tree.ty(n))?
+    let at = l.place_of(local)?
+    expr.value_into(l, n, .Place(at))?
+    Ok(local)
+}
+
+// For each operand: whether it is evaluated where it stands.  Reports B0003 on the way.
+fn plan(
+    l: &mut Lowerer,
+    nodes: []NodeId,
+    naming: Naming,
+    forms: []Form,
+    early: &mut List(bool),
+) Deep!void {
     for _ in nodes { early.push(false)? }
-    if nodes.len < 2 or not any_load(l, nodes) { return Ok() }
+    if nodes.len < 2 or not any_read(l, nodes, forms) { return Ok() }
     defer var stack = List(NodeId).init(l.ctx.alloc())
     // The bits named and changed by the operands after each one.
     defer var later = List((u64, u64)).init(l.ctx.alloc())
@@ -104,41 +186,82 @@ fn plan(l: &mut Lowerer, nodes: []NodeId, naming: Naming, early: &mut List(bool)
         names |= named
         changes |= changed
     }
-    check_loads(l, nodes, naming, later.as_slice(), early, &mut stack)
-}
-
-// Marks the moves taken early and reports the copies changed later.
-fn check_loads(
-    l: &mut Lowerer,
-    nodes: []NodeId,
-    naming: Naming,
-    later: [](u64, u64),
-    early: &mut List(bool),
-    stack: &mut List(NodeId),
-) Deep!void {
-    for i in 0..nodes.len {
-        let .Load(load) = l.tree.node(nodes[i]) else { continue }
-        let local = walk.root_local(l.tree, load.place) ?? continue
-        let (named, changed) = *(later.get(i) ?? continue)
-        let b = walk.bit(local)
-        if load.mode == .Move and named & b != 0 {
-            let after = nodes.slice(i + 1, nodes.len) ?? &[]
-            if first_touch(l, after, local, .Names, stack)? is Some(_) {
-                if early.get_mut(i) is Some(flag) { *flag = true }
-            }
-        } else if load.mode == .Copy and changed & b != 0 {
-            let after = nodes.slice(i + 1, nodes.len) ?? &[]
-            if first_touch(l, after, local, .Changes, stack)? is Some(hit) {
-                report(l, naming, i, nodes[i], i + 1 + hit.0, hit.1)?
-            }
-        }
+    for j in 0..nodes.len {
+        let after = nodes.slice(j + 1, nodes.len) ?? &[]
+        let bits = *(later.get(j) ?? continue)
+        let now = check_read(l, naming, form_of(forms, j), j, nodes[j], after, bits, &mut stack)?
+        if early.get_mut(j) is Some(flag) { *flag = now }
     }
     Ok()
 }
 
-fn any_load(l: &Lowerer, nodes: []NodeId) bool {
-    for n in nodes.slice(0, nodes.len - 1) ?? &[] {
-        if l.tree.node(n) is .Load(_) { return true }
+// Whether operand `i`, node `n`, is evaluated where it stands because an operand `after` it
+// changes what it reads; `bits` are the locals those name and change.  A `copy` whose root a
+// later operand changes is B0003, except an operator's, which is copied where it stands (as
+// rustc's `as_operand` does: `x + bump(&mut x)` adds the `x` from before the call).  A local
+// the place reads besides its root (an index) is read where it stands.
+fn check_read(
+    l: &mut Lowerer,
+    naming: Naming,
+    form: Form,
+    i: usize,
+    n: NodeId,
+    after: []NodeId,
+    bits: (u64, u64),
+    stack: &mut List(NodeId),
+) Deep!bool {
+    let (named, changed) = bits
+    if l.tree.node(n) is .Borrow(bw) {
+        if form != .Place or bw.kind != .Shared { return Ok(false) }
+        let local = walk.root_local(l.tree, bw.place) ?? return Ok(false)
+        if changed & walk.bit(local) == 0 { return Ok(false) }
+        return Ok(first_touch(l, after, local, .Changes, stack)? is Some(_))
+    }
+    let .Load(load) = l.tree.node(n) else { return Ok(false) }
+    let local = walk.root_local(l.tree, load.place) ?? return Ok(false)
+    let b = walk.bit(local)
+    if load.mode == .Move and named & b != 0 {
+        if first_touch(l, after, local, .Names, stack)? is Some(_) { return Ok(true) }
+    } else if load.mode == .Copy and changed & b != 0 {
+        if first_touch(l, after, local, .Changes, stack)? is Some(hit) {
+            if naming.role == .Operand { return Ok(true) }
+            report(l, naming, i, n, i + 1 + hit.0, hit.1)?
+            return Ok(false)
+        }
+    }
+    index_changed(l, load.place, local, after, changed, stack)
+}
+
+// True when a local the place `place` (rooted at `root`) reads besides its root is changed by
+// one of `after`.
+fn index_changed(
+    l: &Lowerer,
+    place: NodeId,
+    root: LocalId,
+    after: []NodeId,
+    changed: u64,
+    stack: &mut List(NodeId),
+) Stop!bool {
+    defer var named = List(NodeId).init(l.ctx.alloc())
+    walk.names(l.tree, place, stack, &mut named)?
+    for at in named.as_slice() {
+        let .Local(local) = l.tree.node(at) else { continue }
+        if local == root or changed & walk.bit(local) == 0 { continue }
+        if first_touch(l, after, local, .Changes, stack)? is Some(_) { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// True when an operand before the last is read where an instruction needs it: a `Load`, or a
+// shared borrow taken as a place.
+fn any_read(l: &Lowerer, nodes: []NodeId, forms: []Form) bool {
+    for i in 0..nodes.len - 1 {
+        let n = *(nodes.get(i) ?? break)
+        match l.tree.node(n) {
+            .Load(_) => return true,
+            .Borrow(_) => if form_of(forms, i) == .Place { return true },
+            _ => {},
+        }
     }
     false
 }

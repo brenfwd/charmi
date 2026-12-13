@@ -4,20 +4,23 @@
 // `place_of_operand`.
 //
 // The callee names a row of `sema.builtin.method_rows` whose lowering is `Inline(form)`; the
-// form, and for some forms the row's name, says what is written.  The receiver is the first
-// argument, borrowed or by value as the row takes it.
+// form says what is written.  The receiver is the first argument, borrowed or by value as the
+// row takes it.  The arguments run left to right (`sema.lower.order.arguments`).
 //
-//   OptionIs, ResultIs   `discriminant` of the receiver's place, `eq` the variant tested for
-//                        (`is_some`, `is_ok`: 0; `is_none`, `is_err`: 1)
+//   IsCase(c)            `discriminant` of the receiver's place, `eq` the case `c`
 //   Raw, From            one `distinct` cast
 //   PointerRead          a read of `p.*`: `copy` or `move` by the pointee's type
 //   PointerWrite         `p.* = v`
-//   OptionAsRef          `switch_case` on the option: `Some(ref p#0.0)` (`mut` for `as_mut`), or
-//                        `None`
-//   ResultSide           `switch_case` on the result: `Some(payload)` of the side asked for
-//                        (`ok`, `err`), or `None`; the result is consumed
-//
-// The other forms are not lowered yet (`Stop.Unimplemented`, naming the form).
+//   OptionAsRef(k)       `switch_case` on the option: `Some(ref p#0.0)` (a borrow of kind `k`),
+//                        or `None`
+//   ResultSide(c)        `switch_case` on the result: `Some(payload)` of case `c`, or `None`; the
+//                        result is consumed
+//   Clamp, Declassify, TryFrom                       `sema.lower.inline_num`
+//   OptionMap, OptionOkOr, OptionOkOrElse, OptionConsume,
+//   ResultMap, OrDispose, OrElseBack                 `sema.lower.inline_option`
+//   SequenceGet, SequenceSlice, SequenceTake,
+//   SequenceSwap                                     `sema.lower.inline_seq`
+//   VectorGet, VectorStore, VectorLoad               `sema.lower.inline_vector`
 
 import cir.ids.BlockId
 import cir.ids.PlaceId
@@ -36,12 +39,20 @@ import sema.builtin.index.RowId
 import sema.builtin.method_rows
 import sema.builtin.methods.MethodRow
 import sema.lower.expr
+import sema.lower.inline_kit as kit
+import sema.lower.inline_kit.missing
+import sema.lower.inline_num as num
+import sema.lower.inline_option as option
+import sema.lower.inline_seq as seq
+import sema.lower.inline_vector as vec
 import sema.lower.lowerer.Deep
 import sema.lower.lowerer.Dst
 import sema.lower.lowerer.Lowerer
 import sema.tt.ids.BuiltinId
 import sema.tt.ids.NodeId
+import types.key.ERR_CASE
 import types.key.NONE_CASE
+import types.key.OK_CASE
 import types.key.SOME_CASE
 import types.key.TypeId
 import types.key.U32
@@ -54,10 +65,7 @@ pub fn inline(l: &mut Lowerer, n: NodeId, args: []NodeId, id: BuiltinId, dst: Ds
         return Err(l.bug("lower: an inline call of a row lowered otherwise"))
     }
     match form {
-        .OptionIs | .ResultIs => {
-            let tested: u32 = if row.name == "is_some" or row.name == "is_ok" { 0 } else { 1 }
-            test_variant(l, n, args, tested, dst)
-        },
+        .IsCase(case) => test_variant(l, n, args, case, dst),
         .Raw | .From => {
             let last = if args.len > 0 { args.get(args.len - 1) } else { None }
             let value = expr.operand(l, *(last ?? return Err(missing(l))))?
@@ -71,29 +79,31 @@ pub fn inline(l: &mut Lowerer, n: NodeId, args: []NodeId, id: BuiltinId, dst: Ds
             expr.write(l, n, dst, value)
         },
         .PointerWrite => {
-            let pointee = pointee(l, args)?
-            let value = expr.operand(l, *(args.get(1) ?? return Err(missing(l))))?
+            let evaluated = kit.arguments(l, args, &[.Place, .Value])?
+            let pointee = l.project(kit.place_at(l, evaluated, 0)?, .Deref)?
+            let value = kit.value_at(l, evaluated, 1)?
             _ = l.push(.Assign(Assign { dst: pointee, src: value }), l.span(n)?)?
             Ok()
         },
-        .OptionAsRef => as_ref(l, n, args, row.name == "as_mut", dst),
-        .ResultSide => side(l, n, args, if row.name == "ok" { 0 } else { 1 }, dst),
-        .Clamp |
-            .Declassify |
-            .TryFrom |
-            .OptionMap |
-            .OptionOkOr |
-            .OptionConsume |
-            .ResultMap |
-            .OrDispose |
-            .OrElseBack |
-            .SequenceGet |
-            .SequenceSlice |
-            .SequenceTake |
-            .SequenceSwap |
-            .VectorGet |
-            .VectorStore |
-            .VectorLoad => Err(l.unimplemented("lower: this inline form of a built-in method")),
+        .OptionAsRef(kind) => as_ref(l, n, args, kind, dst),
+        .ResultSide(case) => side(l, n, args, case, dst),
+        .Clamp => num.clamp(l, n, args, dst),
+        .Declassify => num.declassify(l, n, args, dst),
+        .TryFrom => num.try_from(l, n, args, dst),
+        .OptionMap => option.option_map(l, n, args, dst),
+        .OptionOkOr => option.option_ok_or(l, n, args, false, dst),
+        .OptionOkOrElse => option.option_ok_or(l, n, args, true, dst),
+        .OptionConsume => option.option_consume(l, n, args),
+        .ResultMap(case) => option.result_map(l, n, args, case, dst),
+        .OrDispose => option.or_dispose(l, n, args, dst),
+        .OrElseBack => option.or_else_back(l, n, args, dst),
+        .SequenceGet(kind) => seq.sequence_get(l, n, args, kind, dst),
+        .SequenceSlice => seq.sequence_slice(l, n, args, dst),
+        .SequenceTake => seq.sequence_take(l, n, args, dst),
+        .SequenceSwap => seq.sequence_swap(l, n, args, dst),
+        .VectorGet => vec.vector_get(l, n, args, dst),
+        .VectorStore => vec.vector_store(l, n, args, dst),
+        .VectorLoad => vec.vector_load(l, n, args, dst),
     }
 }
 
@@ -119,42 +129,40 @@ fn method_row(l: &Lowerer, id: BuiltinId) Deep!&MethodRow {
     )
 }
 
-fn missing(l: &Lowerer) Deep { l.bug("lower: a built-in method call without its arguments") }
-
 // What the pointer that is the receiver points to.
 fn pointee(l: &mut Lowerer, args: []NodeId) Deep!PlaceId {
-    let receiver = *(args.get(0) ?? return Err(missing(l)))
-    let holder = place_of_operand(l, receiver)?
+    let holder = place_of_operand(l, kit.arg(l, args, 0)?)?
     // A receiver borrowed: the pointer is behind the borrow's place already.
     Ok(l.project(holder, .Deref)?)
 }
 
-// `discriminant(receiver) == tested` into `dst`.
-fn test_variant(l: &mut Lowerer, n: NodeId, args: []NodeId, tested: u32, dst: Dst) Deep!void {
+// `discriminant(receiver) == case` into `dst`.
+fn test_variant(l: &mut Lowerer, n: NodeId, args: []NodeId, case: u32, dst: Dst) Deep!void {
     let of = place_of_operand(l, *(args.get(0) ?? return Err(missing(l))))?
     if dst is .Discard { return Ok() }
     let tag = l.temp_place(U32)?
     let span = l.span(n)?
     _ = l.push(.Discriminant(Discriminant { dst: tag, of }), span)?
     let at = expr.dst_place(l, n, dst)?
-    let want = Operand.Const(l.int_value(U32, tested as u128)?)
+    let want = Operand.Const(l.int_value(U32, case as u128)?)
     _ = l.push(.Binary(Binary { dst: at, op: .Eq, lhs: .Copy(tag), rhs: want }), span)?
     Ok()
 }
 
-// `o.as_ref()`, `o.as_mut()`.
-fn as_ref(l: &mut Lowerer, n: NodeId, args: []NodeId, mutable: bool, dst: Dst) Deep!void {
+// `o.as_ref()` (a `Shared` borrow), `o.as_mut()` (`Exclusive`).
+fn as_ref(l: &mut Lowerer, n: NodeId, args: []NodeId, kind: BorrowKind, dst: Dst) Deep!void {
     let of = place_of_operand(l, *(args.get(0) ?? return Err(missing(l))))?
     let at = expr.dst_place(l, n, dst)?
     let (some, none, join) = (l.block()?, l.block()?, l.block()?)
     switch_option(l, n, of, some, none)?
     l.open(some)?
     let payload = l.project(of, .Payload(SOME_CASE, 0))?
-    let reference = l.temp_place(payload_type(l, n)?)?
-    let kind = if mutable { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    let reference_type = kit.option_payload(l, l.tree.ty(n))?
+    let reference = l.temp_place(reference_type)?
     let span = l.span(n)?
     _ = l.push(.Ref(Ref { dst: reference, of: payload, kind }), span)?
-    let wrap = Aggregate { dst: at, kind: .Case(SOME_CASE), args: l.one(.Copy(reference))? }
+    let shown = l.read(reference, reference_type)?
+    let wrap = Aggregate { dst: at, kind: .Case(SOME_CASE), args: l.one(shown)? }
     _ = l.push(.Aggregate(wrap), span)?
     l.goto(join, None)?
     l.open(none)?
@@ -164,20 +172,20 @@ fn as_ref(l: &mut Lowerer, n: NodeId, args: []NodeId, mutable: bool, dst: Dst) D
     Ok()
 }
 
-// `r.ok()`, `r.err()`: the payload of variant `side` as an option.
+// `r.ok()`, `r.err()`: the payload of case `side` as an option.
 fn side(l: &mut Lowerer, n: NodeId, args: []NodeId, side: u32, dst: Dst) Deep!void {
-    let of = place_of_operand(l, *(args.get(0) ?? return Err(missing(l))))?
+    let of = place_of_operand(l, kit.arg(l, args, 0)?)?
     let at = expr.dst_place(l, n, dst)?
     let (taken, other, join) = (l.block()?, l.block()?, l.block()?)
     let arms = [
         CaseArm { variant: side, target: taken },
-        CaseArm { variant: 1 - side, target: other },
+        CaseArm { variant: other_case(side), target: other },
     ]
     let span = l.span(n)?
     l.end(.SwitchCase(SwitchCase { of, arms: l.keep_arms(&arms)?, default: None }), span)?
     l.open(taken)?
     let payload = l.project(of, .Payload(side, 0))?
-    let value = l.read(payload, payload_type(l, n)?)?
+    let value = l.read(payload, kit.option_payload(l, l.tree.ty(n))?)?
     _ = l.push(
         .Aggregate(Aggregate { dst: at, kind: .Case(SOME_CASE), args: l.one(value)? }),
         span,
@@ -193,8 +201,14 @@ fn side(l: &mut Lowerer, n: NodeId, args: []NodeId, side: u32, dst: Dst) Deep!vo
     Ok()
 }
 
-// `switch_case of { Some => some, None => none }`.
-fn switch_option(l: &mut Lowerer, n: NodeId, of: PlaceId, some: BlockId, none: BlockId) Deep!void {
+// `switch_case of { Some => some, None => none }`; also `Ok` and `Err`, which are cases 0 and 1.
+pub fn switch_option(
+    l: &mut Lowerer,
+    n: NodeId,
+    of: PlaceId,
+    some: BlockId,
+    none: BlockId,
+) Deep!void {
     let arms = [
         CaseArm { variant: SOME_CASE, target: some },
         CaseArm { variant: NONE_CASE, target: none },
@@ -204,7 +218,7 @@ fn switch_option(l: &mut Lowerer, n: NodeId, of: PlaceId, some: BlockId, none: B
 }
 
 // What is left of a consumed receiver of a linear type.
-fn destructure(l: &mut Lowerer, of: PlaceId, ty: TypeId, n: NodeId) Deep!void {
+pub fn destructure(l: &mut Lowerer, of: PlaceId, ty: TypeId, n: NodeId) Deep!void {
     if not l.types.is_linear(l.ctx, ty)? { return Ok() }
     let consume = Intrinsic { dst: None, op: .PatternDestructure, args: l.one(.Move(of))? }
     _ = l.push(.Intrinsic(consume), l.span(n)?)?
@@ -212,7 +226,7 @@ fn destructure(l: &mut Lowerer, of: PlaceId, ty: TypeId, n: NodeId) Deep!void {
 }
 
 // The type of the receiver's place: what a borrowed or read receiver names.
-fn receiver_type(l: &Lowerer, args: []NodeId) TypeId {
+pub fn receiver_type(l: &Lowerer, args: []NodeId) TypeId {
     let receiver = *(args.get(0) ?? return VOID)
     match l.tree.node(receiver) {
         .Borrow(bw) => l.tree.ty(bw.place),
@@ -221,10 +235,5 @@ fn receiver_type(l: &Lowerer, args: []NodeId) TypeId {
     }
 }
 
-// The payload type of the option node `n` gives.
-fn payload_type(l: &Lowerer, n: NodeId) Deep!TypeId {
-    let .Option(payload) = l.types.key(l.tree.ty(n)) else {
-        return Err(l.bug("lower: an option method whose result is no option"))
-    }
-    Ok(payload)
-}
+// The case of a result that is not `case`.
+fn other_case(case: u32) u32 { if case == OK_CASE { ERR_CASE } else { OK_CASE } }

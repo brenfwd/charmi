@@ -1,0 +1,439 @@
+// sema.lower.inline_num: the built-in methods of numbers that are no single operation.
+//
+// Exports, each imported by name (`import sema.lower.inline_num.clamp`): `clamp`, `declassify`,
+// `try_from`.
+//
+//   clamp(lo, hi)   `int.max(x, lo)`, then `int.min(.., hi)`, lane by lane on a vector
+//   declassify(why) one `distinct` cast to the base value; `why` is evaluated, nothing more
+//   T.try_from(x)   `Some(x converted)` when the conversion is exact, else `None`:
+//     integer to integer   the bounds of the target that the source can leave are tested
+//                          (`>=` the least, `<=` the greatest), then `int_widen` (the target holds
+//                          every source value, or a signed source goes to an unsigned target at
+//                          least as wide) or `int_truncate` (the value is in range)
+//     integer to float     a source that every value of the float holds is converted outright;
+//                          else `x == float_to_int(int_to_float(x))` and the float is below the
+//                          power of two past the source's greatest value (the back conversion
+//                          saturates, which that last test excludes)
+//     float to integer     `float.trunc(x) == x` (a whole number; NaN fails) and `x` inside the
+//                          bounds of the target, tested against exact powers of two
+//     float to float       `f32` to `f64` always; `f64` to `f32` when widening the narrowed value
+//                          gives `x` back, or `x` is NaN (which converts as a float)
+//     enum                 a `switch_int` on the value with one arm per variant whose discriminant
+//                          the source type holds
+//     vector               every lane tested as its scalar, then the conversion of the whole
+//   A `distinct` or `Range` target is converted as its base, then cast `distinct`.
+
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.AggregateKind
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.Cast
+import cir.inst.CastKind
+import cir.inst.IntArm
+import cir.inst.Intrinsic
+import cir.inst.Operand
+import cir.inst.SwitchInt
+import sema.lower.expr
+import sema.lower.inline_kit as kit
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Dst
+import sema.lower.lowerer.Lowerer
+import sema.tt.ids.NodeId
+import types.facts.EnumShape
+import types.key.BOOL
+import types.key.FloatKind
+import types.key.IntKind
+import types.key.NONE_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.USIZE
+import types.key.float_type
+
+/// `x.clamp(lo, hi)`.
+pub fn clamp(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    defer var given = List(Operand).init(l.ctx.alloc())
+    kit.evaluate(l, args, &mut given)?
+    let (x, lo, hi) = (
+        operand_at(l, &given, 0)?,
+        operand_at(l, &given, 1)?,
+        operand_at(l, &given, 2)?,
+    )
+    let at = expr.dst_place(l, n, dst)?
+    let above = l.temp_place(l.tree.ty(n))?
+    let span = l.span(n)?
+    let raise = Intrinsic { dst: Some(above), op: .IntMax, args: l.keep_operands(&[x, lo])? }
+    _ = l.push(.Intrinsic(raise), span)?
+    let cap = Intrinsic { dst: Some(at), op: .IntMin, args: l.keep_operands(&[.Copy(above), hi])? }
+    _ = l.push(.Intrinsic(cap), span)?
+    Ok()
+}
+
+fn operand_at(l: &Lowerer, operands: &List(Operand), index: usize) Deep!Operand {
+    Ok(*(operands.get(index) ?? return Err(kit.missing(l))))
+}
+
+/// `x.declassify(why)`.
+pub fn declassify(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    defer var given = List(Operand).init(l.ctx.alloc())
+    kit.evaluate(l, args, &mut given)?
+    let at = expr.dst_place(l, n, dst)?
+    let base = Cast { dst: at, kind: .Distinct, arg: operand_at(l, &given, 0)? }
+    _ = l.push(.Cast(base), l.span(n)?)?
+    Ok()
+}
+
+// ---- bounds of the integer kinds, as the sign-extended bits of a constant
+
+// The bits of the value's magnitude: the width less the sign bit.
+fn magnitude(kind: IntKind) u32 { kind.bits() - (if kind.signed() { 1 } else { 0 }) }
+
+// `2^m - 1` as 128 bits.
+fn ones(m: u32) u128 {
+    if m >= 128 { return u128.MAX }
+    let one: u128 = 1
+    one.shl_wrapping(m as u128).saturating_sub(1)
+}
+
+// The greatest value of `kind`.
+fn high_bits(kind: IntKind) u128 { ones(magnitude(kind)) }
+
+// The least value of `kind`, sign-extended for a signed kind.
+fn low_bits(kind: IntKind) u128 {
+    if kind.signed() { u128.MAX.shl_wrapping((kind.bits() - 1) as u128) } else { 0 }
+}
+
+// The bits of `2^m` in a float of `kind` (`m` up to 128; `2^128` is infinity in an `f32`).
+fn pow2_bits(kind: FloatKind, m: u32) u64 {
+    match kind {
+        .F32 => ((127 + m) as u64) << 23,
+        .F64 => ((1023 + m) as u64) << 52,
+    }
+}
+
+fn sign_bit(kind: FloatKind) u64 {
+    match kind {
+        .F32 => 1 << 31,
+        .F64 => 1 << 63,
+    }
+}
+
+// The width of the significand of a float, hidden bit included.
+fn significand(kind: FloatKind) u32 {
+    match kind {
+        .F32 => 24,
+        .F64 => 53,
+    }
+}
+
+// ---- the tests of an exact conversion
+
+// `a and b` of two optional conditions.
+fn both(l: &mut Lowerer, n: NodeId, a: ?Operand, b: ?Operand, op: BinaryOp) Deep!?Operand {
+    let first = a ?? return Ok(b)
+    let second = b ?? return Ok(Some(first))
+    let at = l.temp_place(BOOL)?
+    let joined = Binary { dst: at, op, lhs: first, rhs: second }
+    _ = l.push(.Binary(joined), l.span(n)?)?
+    Ok(Some(Operand.Copy(at)))
+}
+
+// The condition that integer `v` of kind `s` (type `src`) converts to kind `t`; `None` when
+// every value does.
+fn int_to_int(
+    l: &mut Lowerer,
+    n: NodeId,
+    v: Operand,
+    src: TypeId,
+    s: IntKind,
+    t: IntKind,
+) Deep!?Operand {
+    let low_needed = if t.signed() { s.signed() and t.bits() < s.bits() } else { s.signed() }
+    let high_needed = magnitude(t) < magnitude(s)
+    var low: ?Operand = None
+    var high: ?Operand = None
+    if low_needed {
+        low = Some(kit.compare(l, n, .Ge, v, kit.int_const(l, src, low_bits(t))?)?)
+    }
+    if high_needed {
+        high = Some(kit.compare(l, n, .Le, v, kit.int_const(l, src, high_bits(t))?)?)
+    }
+    both(l, n, low, high, .BitAnd)
+}
+
+fn int_to_float(
+    l: &mut Lowerer,
+    n: NodeId,
+    v: Operand,
+    src: TypeId,
+    s: IntKind,
+    t: FloatKind,
+) Deep!?Operand {
+    if magnitude(s) <= significand(t) { return Ok(None) }
+    let float = float_type(t)
+    let converted = l.temp_place(float)?
+    let back = l.temp_place(src)?
+    let span = l.span(n)?
+    _ = l.push(.Cast(Cast { dst: converted, kind: .IntToFloat, arg: v }), span)?
+    _ = l.push(.Cast(Cast { dst: back, kind: .FloatToInt, arg: .Copy(converted) }), span)?
+    let same = kit.compare(l, n, .Eq, .Copy(back), v)?
+    let limit = kit.float_const(l, float, pow2_bits(t, magnitude(s)))?
+    let below = kit.compare(l, n, .Lt, .Copy(converted), limit)?
+    both(l, n, Some(same), Some(below), .BitAnd)
+}
+
+fn float_to_int(
+    l: &mut Lowerer,
+    n: NodeId,
+    v: Operand,
+    src: TypeId,
+    s: FloatKind,
+    t: IntKind,
+) Deep!?Operand {
+    let whole = l.temp_place(src)?
+    let cut = Intrinsic { dst: Some(whole), op: .FloatTrunc, args: l.keep_operands(&[v])? }
+    _ = l.push(.Intrinsic(cut), l.span(n)?)?
+    let exact = kit.compare(l, n, .Eq, .Copy(whole), v)?
+    let least_bits = if t.signed() { pow2_bits(s, t.bits() - 1) | sign_bit(s) } else { 0 }
+    let least = kit.compare(l, n, .Ge, v, kit.float_const(l, src, least_bits)?)?
+    let limit = kit.float_const(l, src, pow2_bits(s, magnitude(t)))?
+    let below = kit.compare(l, n, .Lt, v, limit)?
+    let bounded = both(l, n, Some(least), Some(below), .BitAnd)?
+    both(l, n, Some(exact), bounded, .BitAnd)
+}
+
+fn float_to_float(
+    l: &mut Lowerer,
+    n: NodeId,
+    v: Operand,
+    s: FloatKind,
+    t: FloatKind,
+) Deep!?Operand {
+    if s == .F32 or t == .F64 { return Ok(None) }
+    let (narrow, wide) = (l.temp_place(float_type(t))?, l.temp_place(float_type(s))?)
+    let span = l.span(n)?
+    _ = l.push(.Cast(Cast { dst: narrow, kind: .FloatNarrow, arg: v }), span)?
+    _ = l.push(.Cast(Cast { dst: wide, kind: .FloatWiden, arg: .Copy(narrow) }), span)?
+    let same = kit.compare(l, n, .Eq, .Copy(wide), v)?
+    let not_a_number = kit.compare(l, n, .Ne, v, v)?
+    both(l, n, Some(same), Some(not_a_number), .BitOr)
+}
+
+// The condition that the scalar `v` of base type `src` converts to the base type `dst`.
+fn scalar_condition(
+    l: &mut Lowerer,
+    n: NodeId,
+    v: Operand,
+    src: TypeId,
+    dst: TypeId,
+) Deep!?Operand {
+    match (l.types.key(src), l.types.key(dst)) {
+        (.Int(s), .Int(t)) => int_to_int(l, n, v, src, s, t),
+        (.Int(s), .Float(t)) => int_to_float(l, n, v, src, s, t),
+        (.Float(s), .Int(t)) => float_to_int(l, n, v, src, s, t),
+        (.Float(s), .Float(t)) => float_to_float(l, n, v, s, t),
+        _ => Err(l.bug("lower: try_from between types that are no numbers")),
+    }
+}
+
+// The condition for every lane of the vector `v` of type `src` (lanes tested as scalars).
+fn vector_condition(
+    l: &mut Lowerer,
+    n: NodeId,
+    v: Operand,
+    src: TypeId,
+    dst: TypeId,
+) Deep!?Operand {
+    let (TypeKey.Vector(from), TypeKey.Vector(to)) = (l.types.key(src), l.types.key(dst)) else {
+        return Err(l.bug("lower: a vector try_from between types that are no vectors"))
+    }
+    let (source, target) = (l.types.base(l.ctx, from.of)?, l.types.base(l.ctx, to.of)?)
+    var all: ?Operand = None
+    for lane in 0..from.lanes as u32 {
+        let held = l.temp_place(from.of)?
+        let index = kit.int_const(l, USIZE, lane as u128)?
+        let read = Intrinsic { dst: Some(held), op: .VecLane, args: l.keep_operands(&[v, index])? }
+        _ = l.push(.Intrinsic(read), l.span(n)?)?
+        let one = scalar_condition(l, n, .Copy(held), source, target)?
+        all = both(l, n, all, one, .BitAnd)?
+    }
+    Ok(all)
+}
+
+// ---- the conversion itself
+
+// The cast between the number types `src` and `dst` (lanes, for vectors).
+fn cast_kind(l: &Lowerer, src: TypeId, dst: TypeId) Deep!CastKind {
+    let (from, to) = match (l.types.key(src), l.types.key(dst)) {
+        (.Vector(a), .Vector(b)) => (l.types.key(a.of), l.types.key(b.of)),
+        (a, b) => (a, b),
+    }
+    match (from, to) {
+        (.Int(s), .Int(t)) => {
+            let holds = if s.signed() == t.signed() {
+                t.bits() >= s.bits()
+            } else if t.signed() {
+                t.bits() > s.bits()
+            } else {
+                t.bits() >= s.bits()
+            }
+            Ok(if holds { CastKind.IntWiden } else { CastKind.IntTruncate })
+        },
+        (.Int(_), .Float(_)) => Ok(CastKind.IntToFloat),
+        (.Float(_), .Int(_)) => Ok(CastKind.FloatToInt),
+        (.Float(s), .Float(t)) => Ok(
+            if s == t {
+                CastKind.BitCast
+            } else if s == .F32 {
+                CastKind.FloatWiden
+            } else {
+                CastKind.FloatNarrow
+            },
+        ),
+        _ => Err(l.bug("lower: try_from between types that are no numbers")),
+    }
+}
+
+// `v` of base type `src` as a value of `target`, whose base is `dst`, in a new temporary.
+fn convert(
+    l: &mut Lowerer,
+    n: NodeId,
+    v: Operand,
+    src: TypeId,
+    dst: TypeId,
+    target: TypeId,
+) Deep!Operand {
+    let span = l.span(n)?
+    let converted = l.temp_place(dst)?
+    if src == dst {
+        _ = l.push(.Assign(Assign { dst: converted, src: v }), span)?
+    } else {
+        let kind = cast_kind(l, src, dst)?
+        _ = l.push(.Cast(Cast { dst: converted, kind, arg: v }), span)?
+    }
+    if target == dst { return Ok(l.read(converted, dst)?) }
+    let wrapped = l.temp_place(target)?
+    _ = l.push(.Cast(Cast { dst: wrapped, kind: .Distinct, arg: .Copy(converted) }), span)?
+    Ok(l.read(wrapped, target)?)
+}
+
+// The value `v` of node `n` as a value of its base type (`Types.base`): a `Range` through
+// `from_range`, a distinct type through `distinct`, one cast for each step.
+fn to_base(l: &mut Lowerer, n: NodeId, v: Operand) Deep!Operand {
+    var value = v
+    var ty = l.tree.ty(n)
+    loop {
+        let (kind, base) = if l.types.key(ty) is .Range(range) {
+            (CastKind.FromRange, range.of)
+        } else if l.types.shape(l.ctx, ty)? is Some(.Distinct(distinct)) {
+            (CastKind.Distinct, distinct.base)
+        } else {
+            return Ok(value)
+        }
+        let held = l.temp_place(base)?
+        _ = l.push(.Cast(Cast { dst: held, kind, arg: value }), l.span(n)?)?
+        value = Operand.Copy(held)
+        ty = base
+    }
+}
+
+/// `T.try_from(x)`: `x` is the last argument.
+pub fn try_from(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let result = l.tree.ty(n)
+    let .Option(target) = l.types.key(result) else {
+        return Err(l.bug("lower: try_from whose result is no option"))
+    }
+    let source_node = kit.arg(l, args, args.len.saturating_sub(1))?
+    let written = expr.operand(l, source_node)?
+    let value = to_base(l, source_node, written)?
+    let at = expr.dst_place(l, n, dst)?
+    let src = l.types.base(l.ctx, l.tree.ty(source_node))?
+    if l.types.shape(l.ctx, target)? is Some(.Enum(found)) {
+        return enum_from(l, n, value, src, &found, target, at, result)
+    }
+    let base = l.types.base(l.ctx, target)?
+    let condition = if l.types.key(src) is .Vector(_) {
+        vector_condition(l, n, value, src, base)?
+    } else {
+        scalar_condition(l, n, value, src, base)?
+    }
+    let Some(test) = condition else {
+        let converted = convert(l, n, value, src, base, target)?
+        return kit.build_case(l, n, at, result, SOME_CASE, converted)
+    }
+    let (ok, fail, join) = (l.block()?, l.block()?, l.block()?)
+    kit.branch(l, n, test, ok, fail)?
+    l.open(ok)?
+    let converted = convert(l, n, value, src, base, target)?
+    kit.build_case(l, n, at, result, SOME_CASE, converted)?
+    l.goto(join, None)?
+    l.open(fail)?
+    kit.build_case(l, n, at, result, NONE_CASE, Operand.Const(l.void_value()?))?
+    l.goto(join, None)?
+    Ok(l.open(join)?)
+}
+
+// Whether the discriminant `bits` of a tag that is `signed` or not fits the integer kind `s`.
+fn fits(bits: u128, tag_signed: bool, s: IntKind) bool {
+    let half: u128 = 1
+    let negative = tag_signed and bits >= half.shl_wrapping(127)
+    if negative { return s.signed() and bits >= low_bits(s) }
+    bits <= high_bits(s)
+}
+
+// The discriminant of case `index` of `found` as bits, and whether its tag is signed.
+fn discriminant(l: &Lowerer, found: &EnumShape, index: usize) Deep!(u128, bool) {
+    let case = found.cases.get(index) ?? return Err(l.bug("lower: a case past the enum"))
+    let number = case.number ?? return Ok((index as u128, false))
+    let .Int(value) = l.types.pool.value_key(number) else {
+        return Err(l.bug("lower: a discriminant that is no integer"))
+    }
+    let signed = if l.types.int_kind(l.ctx, value.ty)? is Some(kind) {
+        kind.signed()
+    } else {
+        false
+    }
+    Ok((value.bits, signed))
+}
+
+// `E.try_from(x)`: a `switch_int` on `x` with an arm for each variant whose discriminant the
+// type of `x` holds.
+fn enum_from(
+    l: &mut Lowerer,
+    n: NodeId,
+    value: Operand,
+    src: TypeId,
+    found: &EnumShape,
+    target: TypeId,
+    at: PlaceId,
+    result: TypeId,
+) Deep!void {
+    let .Int(kind) = l.types.key(src) else {
+        return Err(l.bug("lower: an enum try_from from a value that is no integer"))
+    }
+    defer var arms = List(IntArm).init(l.ctx.alloc())
+    defer var variants = List(u32).init(l.ctx.alloc())
+    for index in 0..found.cases.len {
+        let (bits, signed) = discriminant(l, found, index)?
+        if not fits(bits, signed, kind) { continue }
+        arms.push(IntArm { value: l.int_value(src, bits)?, target: l.block()? })?
+        variants.push(index.truncate(u32))?
+    }
+    let (fail, join) = (l.block()?, l.block()?)
+    let switch = SwitchInt { value, arms: l.keep_int_arms(arms.as_slice())?, default: fail }
+    l.end(.SwitchInt(switch), l.span(n)?)?
+    for i in 0..arms.len() {
+        l.open((*(arms.get(i) ?? continue)).target)?
+        let case = l.temp_place(target)?
+        let which = AggregateKind.Case(*(variants.get(i) ?? continue))
+        _ = l.push(.Aggregate(Aggregate { dst: case, kind: which, args: &[] }), l.span(n)?)?
+        kit.build_case(l, n, at, result, SOME_CASE, .Copy(case))?
+        l.goto(join, None)?
+    }
+    l.open(fail)?
+    kit.build_case(l, n, at, result, NONE_CASE, Operand.Const(l.void_value()?))?
+    l.goto(join, None)?
+    Ok(l.open(join)?)
+}

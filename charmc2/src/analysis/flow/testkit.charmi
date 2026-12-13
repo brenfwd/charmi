@@ -1,0 +1,169 @@
+// analysis.flow.testkit: what the fixture tests of the analysis directories share.
+//
+// Exports (`import analysis.flow.testkit.read`): `EXPECT`, `FN_LINE`, `Text`, `read`,
+// `with_fixture`, `for_each_flow`, `function_path`, `expectations`, `nonempty_lines`,
+// `expect_lines`.  Only tests use it.
+//
+// A fixture is CIR text.  The analyses that report (borrow, linearity, ranges) write what a
+// function must report as `// expect TEXT` lines above its `fn @` line; `expectations` gathers them
+// per function, and `expect_lines` compares them with what the analysis gave, sorted, so that a
+// test does not fix an order the specification leaves open.
+
+import analysis.flow.flow.FnFlow
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.scan.push_u128
+import cir.testkit.types_of
+import cir.types.Types
+import std.mem
+import std.str
+import std.testing
+import types.key.ValueId
+import types.kit.Kit
+import types.text.Printer
+
+/// The prefix of an expectation line.
+pub const EXPECT: []u8 = "// expect "
+/// The start of the line that begins a function of a fixture.
+pub const FN_LINE: []u8 = "fn @"
+
+/// Text built a piece at a time, as the generated fixtures are.
+pub const Text = struct {
+    pub text: &mut List(u8),
+
+    /// Appends `word`.
+    pub fn word(self: &mut Text, word: []u8) Stop!void {
+        self.text.extend_from_slice(word)?
+        Ok()
+    }
+
+    /// Appends `n` in decimal.
+    pub fn num(self: &mut Text, n: u64) Stop!void {
+        push_u128(self.text, n as u128)?
+        Ok()
+    }
+
+    /// Appends `name` followed by `n`, as in `bb3` or `%7`.
+    pub fn named(self: &mut Text, name: []u8, n: u64) Stop!void {
+        self.word(name)?
+        self.num(n)
+    }
+
+    /// Appends the label line of block `block`.
+    pub fn label(self: &mut Text, block: u64) Stop!void {
+        self.named("bb", block)?
+        self.word(":\n")
+    }
+}
+
+/// The CIR program `text`; a refusal fails the test with its reason.
+pub fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
+    match parse(ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => {
+            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
+            Err(error.Refused)
+        },
+    }
+}
+
+/// Reads `text`, builds the flow facts of each of its functions in turn and runs
+/// `body(index, job, function, flow)` on them, in one job that lives as long as the program.
+pub fn for_each_flow(alloc: Allocator, text: []u8, comptime F: type, body: F) !void {
+    comptime assert_free(F)
+    let each = body
+    with_fixture(alloc, text, fn |var each| (
+        kit: &Kit,
+        job: &Ctx,
+        parsed: &Parsed,
+        types: &Types,
+        expected: [][][]u8,
+    ) !void {
+        _ = kit
+        _ = expected
+        for index in 0..parsed.program.function_count() {
+            let function = parsed.program.function(index) ?? continue
+            defer var flow = FnFlow.build(job, function, types)?
+            each(index, job, function, &flow)?
+        }
+        Ok()
+    })
+}
+
+/// Reads `text` and runs `body(kit, ctx, parsed, types, expected)` once, in a job that lives as
+/// long as the program; `expected` holds the `// expect` lines of each function, one group per
+/// function.
+pub fn with_fixture(alloc: Allocator, text: []u8, comptime F: type, body: F) !void {
+    comptime assert_free(F)
+    var run = body
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, text)?
+    let types = types_of(&kit, &parsed.defs)
+    let expected = expectations(ctx.alloc(), text)?
+    testing.expect_eq(expected.len, parsed.program.function_count())?
+    // A job of its own: what it is given beside its context stays borrowed while the context lives.
+    let job = kit.ctx()
+    defer _ = job.finish()
+    run(&kit, &job, &parsed, &types, expected)?
+    Ok()
+}
+/// Writes the function value `name` with `printer` into `out` and returns its path, `t::f`.
+pub fn function_path(printer: &Printer, name: ValueId, out: &mut List(u8)) ![]u8 {
+    printer.write_value(out, name)?
+    let printed = out.as_slice()
+    // The value prints as `fn t::f: fn(..) ..`: the name is between the keyword and the type.
+    let named = printed.slice(0, mem.index_of_slice(u8, printed, ": ") ?? printed.len) ?? printed
+    let keyword = "fn "
+    if not mem.starts_with(named, keyword) { return Ok(named) }
+    Ok(named.slice(keyword.len, named.len) ?? named)
+}
+
+/// The `// expect` lines before each `fn @` line of `text`, per function, without the prefix.
+pub fn expectations(alloc: Allocator, text: []u8) ![][][]u8 {
+    var all = List([][]u8).init(alloc)
+    errdefer all.deinit()
+    defer var group = List([]u8).init(alloc)
+    for line in str.split(text, b'\n') {
+        if mem.starts_with(line, EXPECT) {
+            group.push(line.slice(EXPECT.len, line.len) ?? "")?
+        } else if mem.starts_with(line, FN_LINE) {
+            all.push(mem.replace(List([]u8), &mut group, List([]u8).init(alloc)).leak())?
+        }
+    }
+    Ok(all.leak())
+}
+
+/// Appends the lines of `text` that are not empty.
+pub fn nonempty_lines(text: []u8, out: &mut List([]u8)) !void {
+    for line in str.split(text, b'\n') { if line.len > 0 { out.push(line)? } }
+    Ok()
+}
+
+/// Fails the test unless function `index` gave the lines `wanted`, in any order.
+pub fn expect_lines(alloc: Allocator, index: usize, wanted: [][]u8, found: [][]u8) !void {
+    defer var want = List([]u8).init(alloc)
+    want.extend_from_slice(wanted)?
+    defer var got = List([]u8).init(alloc)
+    got.extend_from_slice(found)?
+    want.sort_with(fn (a, b) { *a < *b })?
+    got.sort_with(fn (a, b) { *a < *b })?
+    testing.expect_eq([]u8, joined(alloc, index, &want)?, joined(alloc, index, &got)?)
+}
+
+// The lines of function `index`, one text.
+fn joined(alloc: Allocator, index: usize, lines: &List([]u8)) ![]u8 {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice("function ")?
+    push_u128(&mut text, index as u128)?
+    text.extend_from_slice(":\n")?
+    for line in lines.as_slice() {
+        text.extend_from_slice(line)?
+        text.push(b'\n')?
+    }
+    Ok(text.leak())
+}

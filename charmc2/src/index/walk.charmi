@@ -26,6 +26,7 @@ import index.entry.EntryId
 import index.entry.EntryKind
 import index.entry.TypeBodyId
 import index.entry.Vis
+import index.entry.next_id
 import index.hygiene.Mark
 import index.hygiene.Marks
 import index.items.add_type_body
@@ -57,6 +58,7 @@ import syntax.view.LetView
 import syntax.view.NamedView
 import syntax.view.PairView
 import syntax.view.ParamView
+import syntax.view.ParamsView
 
 /// Whose body the scopes being opened belong to.
 pub const Owner = enum {
@@ -312,7 +314,7 @@ pub const Walker = struct {
 
     /// Adds an entry and returns its id.
     pub fn add_entry(self: &mut Walker, entry: Entry) Stop!EntryId {
-        let id = EntryId.try_from(self.t.entries.len().truncate(u32)) ?? return Err(.OutOfMemory)
+        let id = next_id(EntryId, self.t.entries.len())?
         self.t.entries.push(entry)?
         self.counts.push(Counts.ZERO)?
         Ok(id)
@@ -409,6 +411,11 @@ pub const Walker = struct {
         OpenTask { kind, first: self.off(self.subtree_first(node)), last: self.off(node), owner }
     }
 
+    /// Pushes the task that opens a scope of `kind` over `node` (`open_over`).
+    pub fn push_open(self: &mut Walker, kind: ScopeKind, node: Node, owner: Owner) Stop!void {
+        self.push(.Open(self.open_over(kind, node, owner)))
+    }
+
     /// The local a name with `mark` refers to here.
     fn lookup(self: &Walker, name: Sym, mark: Mark) ?LocalId {
         var i = self.active.len()
@@ -483,24 +490,45 @@ pub const Walker = struct {
 
     // Every present child of `node`, as expressions.
     fn children(self: &mut Walker, node: Node) Stop!void {
+        self.push_each(self.syn.children(node), fn (n: Node) Task { Task.Expr(n) })
+    }
+
+    // Pushes the task `make(child)` for each node of the list of `node`, so that they are walked
+    // in source order.
+    fn push_list(self: &mut Walker, node: Node, comptime F: fn(Node) Task, make: F) Stop!void {
+        self.push_each(self.syn.list(node), F, make)
+    }
+
+    /// Pushes the task `make(child)` for each of `children`, so that they are walked in source
+    /// order.
+    pub fn push_each(
+        self: &mut Walker,
+        children: Children,
+        comptime F: fn(Node) Task,
+        make: F,
+    ) Stop!void {
         var found = List(Node).init(self.alloc)
         defer found.deinit()
-        var it = self.syn.children(node)
+        var it = children
         while it.next() is Some(child) { found.push(child)? }
-        while found.pop() is Some(child) {
-            self.push(.Expr(child))?
-        }
+        var call = make
+        while found.pop() is Some(child) { self.push(call(child))? }
         Ok()
     }
 
-    // Pushes `Expr` tasks for the list of `node` in source order.
-    fn push_list(self: &mut Walker, node: Node, make: fn(Node) Task) Stop!void {
-        var found = List(Node).init(self.alloc)
-        defer found.deinit()
-        var it = self.syn.list(node)
-        while it.next() is Some(child) { found.push(child)? }
-        while found.pop() is Some(child) {
-            self.push(make(child))?
+    // Pushes the end of a function's scope, then its body, result and parameters, so that they
+    // are walked parameters first.
+    fn push_function_parts(
+        self: &mut Walker,
+        params: ?ParamsView,
+        result: ?Node,
+        body: ?Node,
+    ) Stop!void {
+        self.push(.Close)?
+        self.push_expr(body)?
+        self.push_expr(result)?
+        if params is Some(list) {
+            self.push_list(list.node, fn (n: Node) Task { Task.Param(n) })?
         }
         Ok()
     }
@@ -508,7 +536,7 @@ pub const Walker = struct {
     fn block(self: &mut Walker, node: Node) Stop!void {
         self.push(.Close)?
         self.push_list(node, fn (n: Node) Task { Task.Expr(n) })?
-        self.push(.Open(self.open_over(.Block, node, .Same)))?
+        self.push_open(.Block, node, .Same)?
         Ok()
     }
 
@@ -542,7 +570,7 @@ pub const Walker = struct {
                 from
             }))?
         }
-        self.push(.Open(self.open_over(.Else, view.node, .Same)))?
+        self.push_open(.Else, view.node, .Same)?
         Ok()
     }
 
@@ -602,7 +630,7 @@ pub const Walker = struct {
     fn is_test(self: &mut Walker, node: Node) Stop!void {
         self.push(.Close)?
         self.push(.Cond(node))?
-        self.push(.Open(self.open_over(.Test, node, .Same)))?
+        self.push_open(.Test, node, .Same)?
         Ok()
     }
 
@@ -619,7 +647,7 @@ pub const Walker = struct {
                     first: self.t.locals.len().truncate(u32),
                 }))?
             }
-            self.push(.Open(self.open_over(.Loop, body, .Same)))?
+            self.push_open(.Loop, body, .Same)?
         }
         self.push_expr(view.iterable())?
         Ok()
@@ -653,7 +681,7 @@ pub const Walker = struct {
                 first: self.t.locals.len().truncate(u32),
             }))?
         }
-        self.push(.Open(self.open_over(.Arm, node, .Same)))?
+        self.push_open(.Arm, node, .Same)?
         Ok()
     }
 
@@ -691,51 +719,60 @@ pub const Walker = struct {
             node,
             self.syn.main_token(node),
         )?
-        self.push(.Close)?
-        self.push_expr(view.body())?
-        self.push_expr(view.result())?
-        if view.params() is Some(params) {
-            self.push_list(params.node, fn (n: Node) Task { Task.Param(n) })?
-        }
+        self.push_function_parts(view.params(), view.result(), view.body())?
         let captures = self.syn.child(node, 0)
         if captures is Some(found) { self.push(.CaptureBinds(found))? }
-        self.push(.Open(self.open_over(.Function, node, .Entry(id))))?
+        self.push_open(.Function, node, .Entry(id))?
         if captures is Some(found) { self.push(.CaptureUses(found))? }
         Ok()
     }
 
     fn capture_uses(self: &mut Walker, node: Node) Stop!void {
+        self.each_capture(node, fn (w, capture, view) Stop!void {
+            w.use_name(capture, view.name())
+        })
+    }
+
+    fn capture_binds(self: &mut Walker, node: Node) Stop!void {
+        self.each_capture(node, fn (w, capture, view) Stop!void { w.bind_capture(capture, view) })
+    }
+
+    // Calls `visit` with each capture of the list `node` and its view.
+    fn each_capture(
+        self: &mut Walker,
+        node: Node,
+        comptime F: fn(&mut Walker, Node, NamedView) Stop!void,
+        visit: F,
+    ) Stop!void {
+        var call = visit
         var it = self.syn.list(node)
         while it.next() is Some(capture) {
             let view = NamedView.from(self.syn, capture, .Capture) ?? continue
-            self.use_name(capture, view.name())?
+            call(self, capture, view)?
         }
         Ok()
     }
 
-    fn capture_binds(self: &mut Walker, node: Node) Stop!void {
-        var it = self.syn.list(node)
-        while it.next() is Some(capture) {
-            let view = NamedView.from(self.syn, capture, .Capture) ?? continue
-            let tok = view.name()
-            let name = self.sym(tok)?
-            let binding = self.lookup(name, self.marks.mark_of(tok))
-            let frame = self.frames.last() ?? return Err(.Bug)
-            let at = self.t.locals.len().truncate(u32)
-            self.t.locals.push(Local {
-                name,
-                mark: self.marks.mark_of(tok),
-                kind: .Capture,
-                mutable: view.is_var(),
-                const_candidate: false,
-                node: self.off(capture),
-                from: self.off(capture),
-                scope: ScopeId.try_from(frame.scope - self.item_start.scopes) ?? return Err(.Bug),
-                owner: frame.owner,
-                outer: binding,
-            })?
-            self.active.push(at)?
-        }
+    // A capture: a local of the closure that refers to the outer local of its name.
+    fn bind_capture(self: &mut Walker, capture: Node, view: NamedView) Stop!void {
+        let tok = view.name()
+        let name = self.sym(tok)?
+        let binding = self.lookup(name, self.marks.mark_of(tok))
+        let frame = self.frames.last() ?? return Err(.Bug)
+        let at = self.t.locals.len().truncate(u32)
+        self.t.locals.push(Local {
+            name,
+            mark: self.marks.mark_of(tok),
+            kind: .Capture,
+            mutable: view.is_var(),
+            const_candidate: false,
+            node: self.off(capture),
+            from: self.off(capture),
+            scope: ScopeId.try_from(frame.scope - self.item_start.scopes) ?? return Err(.Bug),
+            owner: frame.owner,
+            outer: binding,
+        })?
+        self.active.push(at)?
         Ok()
     }
 
@@ -777,14 +814,9 @@ pub const Walker = struct {
             Some(found) => .Entry(found),
             None => .Same,
         }
-        self.push(.Close)?
-        self.push_expr(view.body())?
-        self.push_expr(view.result())?
-        if view.params() is Some(params) {
-            self.push_list(params.node, fn (n: Node) Task { Task.Param(n) })?
-        }
+        self.push_function_parts(view.params(), view.result(), view.body())?
         if view.family_set() is Some(set) { self.push(.Expr(set))? }
-        self.push(.Open(self.open_over(.Function, view.node, owner)))?
+        self.push_open(.Function, view.node, owner)?
         Ok()
     }
 
@@ -797,7 +829,7 @@ pub const Walker = struct {
         self.push(.Close)?
         self.push_expr(view.value())?
         self.push_expr(view.ty())?
-        self.push(.Open(self.open_over(.Constant, node, .Entry(id))))?
+        self.push_open(.Constant, node, .Entry(id))?
         let from = self.off(self.subtree_first(node))
         self.bind(BindTask { node, tok, kind: .LocalConst, mutable: false, from })?
         Ok()
@@ -841,19 +873,9 @@ pub const Walker = struct {
     }
 
     fn sub_patterns(self: &mut Walker, at: PatternTask, children: Children) Stop!void {
-        var found = List(Node).init(self.alloc)
-        defer found.deinit()
-        var it = children
-        while it.next() is Some(child) { found.push(child)? }
-        while found.pop() is Some(child) {
-            self.push(.Pattern(PatternTask {
-                node: child,
-                from: at.from,
-                kind: at.kind,
-                first: at.first
-            }))?
-        }
-        Ok()
+        self.push_each(children, fn |at| (n: Node) Task {
+            Task.Pattern(PatternTask { node: n, from: at.from, kind: at.kind, first: at.first })
+        })
     }
 
     // One name of a pattern: a local, the same local again in another `|` alternative, or one of
@@ -886,13 +908,9 @@ pub const Walker = struct {
 
     /// Pushes a `Member` task for each member of the body `node`, and the tag of an enum.
     pub fn push_list_members(self: &mut Walker, node: Node, body: TypeBodyId) Stop!void {
-        var found = List(Node).init(self.alloc)
-        defer found.deinit()
-        var it = self.syn.list(node)
-        while it.next() is Some(child) { found.push(child)? }
-        while found.pop() is Some(child) {
-            self.push(.Member(MemberTask { node: child, body }))?
-        }
+        self.push_list(node, fn |body| (n: Node) Task {
+            Task.Member(MemberTask { node: n, body })
+        })?
         if self.syn.kind(node) == .EnumType { self.push_expr(self.syn.child(node, 0))? }
         Ok()
     }

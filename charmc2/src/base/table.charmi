@@ -18,6 +18,8 @@
 
 import base.id.Run
 import base.id.is_id
+import base.racekit.count_wrong
+import base.racekit.visit
 import base.stop.Stop
 import base.stop.fatal_bug
 import std.collections.Hashable
@@ -27,7 +29,6 @@ import std.math
 import std.sync.Atomic
 import std.sync.Mutex
 import std.testing
-import std.thread
 
 // Slots of the first value segment; each later segment has twice the slots of the one before.
 const FIRST_SLOT_BITS: u32 = 10
@@ -401,11 +402,14 @@ fn unmap_indexes(index: usize) void {
 
 const PairId = distinct(.niche) u32
 
+// Knuth's multiplicative hashing constant: spreads consecutive numbers over the whole `u32`.
+const GOLDEN: u32 = 2654435761
+
 const Pair = struct {
     pub a: u32,
     pub b: u32,
 
-    fn init(n: u32) Pair { Pair { a: n, b: n *% 2654435761 } }
+    fn init(n: u32) Pair { Pair { a: n, b: n *% GOLDEN } }
 
     fn hash(self: &Pair) u64 {
         var h = SipHash13.init(0, 0)
@@ -535,18 +539,13 @@ test "locate: segments double and cover every id" {
     expect segment_slots(SEGMENTS) == 0
 }
 
-const WORKERS: u32 = 8
 const SHARED_KEYS: u32 = 4000
-// Each worker walks the keys with its own stride (coprime with the key count) from its own start,
-// so that every worker meets every key and no two meet them in the same order.
-const STRIDES: [8]u32 = [1, 3, 7, 9, 11, 13, 17, 19]
 
 // One worker of the concurrent test: interns every shared key and counts what is wrong with the
 // ids.
 fn intern_all(table: &Pairs, worker: u32, wrong: &Atomic(u32)) void {
-    let stride = STRIDES.get(worker as usize) ?? &1
     for step in 0u32..SHARED_KEYS {
-        let key = Pair.init((step * *stride + worker * 499) % SHARED_KEYS)
+        let key = Pair.init(visit(worker, step, SHARED_KEYS))
         let id = table.intern(key) else |_| {
             _ = wrong.fetch_add(1, .Relaxed)
             continue
@@ -560,13 +559,10 @@ test "many workers interning overlapping keys: every key gets one id and reads b
     alloc: Allocator,
 ) {
     defer let table = Pairs.init()?
-    defer let wrong = Atomic(u32).init(0)
-    thread.scope(alloc, fn |&table, &wrong| (g) {
-        for worker in 0u32..WORKERS {
-            g.spawn(fn |&table, &wrong, worker| () { intern_all(&table, worker, &wrong) })
-        }
+    let wrong = count_wrong(alloc, fn |&table| (worker: u32, wrong: &Atomic(u32)) {
+        intern_all(&table, worker, wrong)
     })
-    expect wrong.load(.Relaxed) == 0
+    expect wrong == 0
     // One id per key: as many ids as keys, and each id is the one its own value is found under.
     testing.expect_eq(SHARED_KEYS as usize, table.len())?
     for id in table.ids().iter() {
