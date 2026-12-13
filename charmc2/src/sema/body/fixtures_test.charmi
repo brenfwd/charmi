@@ -1,0 +1,162 @@
+// sema.body.fixtures_test: the body fixtures.
+//
+// Every `fixtures/NAME.src` is one or more modules, split as `sema.decl`'s fixtures are (the text
+// before the first line `//! module PATH` is `app.main`).  Every function, every constant that
+// declares no type and every test of each module is checked through `checked`; the rendering is,
+// for each, a line `== PATH` and the dump of its typed tree (`sema.tt.dump`), or `== PATH: no
+// tree` when the check failed, then a blank line and the diagnostics sorted by place, as
+// `sema.decl`'s fixtures write them.  It is compared with `fixtures/NAME.expect`; a mismatch
+// prints the actual rendering.
+//
+// `signature`, `type_of_decl` and `module_items` are `sema.decl`'s, `lookup` and `member`
+// `sema.resolve`'s; `const_value` is `sema.tyexpr`'s stand-in (an integer literal, a name of
+// another constant, or a type).  A compile-time region stops as not implemented.
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.body.job.provide
+import sema.decl.fixtures_test.Dumped
+import sema.decl.fixtures_test.Place
+import sema.decl.fixtures_test.split
+import sema.decl.fixtures_test.write_diagnostics
+import sema.decl.items.module_items
+import sema.decl.sig.signature
+import sema.decl.typedecl.type_of_decl
+import sema.queries.checked.Checked
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.provide_inputs
+import sema.queries.kit.run
+import sema.queries.module_items.ModuleItems
+import sema.queries.module_items.NamedItem
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.resolve.provide.provide as provide_resolve
+import sema.tt.dump.Options
+import sema.tt.dump.dump
+import sema.tyexpr.declared.declared_type
+import sema.tyexpr.stand_in.provide_const_value
+import std.mem
+import std.testing
+import types.kit.Kit
+
+const FIXTURES = @embed_dir("fixtures")
+
+/// The rendering of the fixture `bytes`.
+pub fn render(alloc: Allocator, bytes: []u8) Stop!List(u8) {
+    defer var sources = split(alloc, bytes)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    engine.provide(ModuleItems, module_items)?
+    engine.provide(Signature, signature)?
+    engine.provide(TypeOfDecl, type_of_decl)?
+    provide_resolve(&mut engine)?
+    provide_const_value(&mut engine)?
+    provide(&mut engine)?
+    defer var modules = List(DeclId).init(alloc)
+    for source in sources.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
+    let wanted = modules.as_slice()
+    var dumped = Dumped.init()
+    let into = &mut dumped
+    run(void, alloc, &base, &engine, &host, fn |into, wanted| (db) Stop!void {
+        check_all(db, into, wanted)
+    })?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(dumped.text())?
+    write_diagnostics(alloc, &engine, &parsed.files, dumped.held(), &mut out)?
+    Ok(out)
+}
+
+// Checks the items of `modules` and dumps their trees.
+fn check_all(db: &Db(Host), into: &mut Dumped, modules: []DeclId) Stop!void {
+    defer var text = List(u8).init(db.ctx().alloc())
+    for module in modules {
+        let items = db.get(ModuleItems, DeclKey.from(module))?
+        for named in items.names {
+            if is_checked(db, &named)? { check_one(db, into, &mut text, named.decl)? }
+        }
+        for decl in items.unnamed { check_one(db, into, &mut text, decl)? }
+    }
+    into.keep(text.as_slice())
+}
+
+// Whether the item `named` has code of its own: a function, or a constant that is not a type.
+fn is_checked(db: &Db(Host), named: &NamedItem) Stop!bool {
+    match named.kind {
+        .Fn => Ok(true),
+        .Const => Ok(declared_type(db, named.decl)? is None),
+        _ => Ok(false),
+    }
+}
+
+// Checks `decl`, dumps its tree and records where its diagnostics are placed.
+fn check_one(db: &Db(Host), into: &mut Dumped, text: &mut List(u8), decl: DeclId) Stop!void {
+    let host = db.host()
+    text.extend_from_slice("== ")?
+    host.decls.write_path(decl, host.symbols, text)?
+    if db.get(Checked, .Decl(decl)) is Err(stop) {
+        text.extend_from_slice(": stopped: ")?
+        text.extend_from_slice(stop_name(stop))?
+        text.push(b'\n')?
+        return Ok()
+    }
+    match host.pending.take(.Decl(decl)) {
+        Some(tree) => {
+            let pushed = text.push(b'\n')
+            let dumped = dump(db.ctx(), host.pool, host.decls, &tree, Options {}, text)
+            tree.deinit()
+            pushed?
+            dumped?
+        },
+        None => text.extend_from_slice(": no tree\n")?,
+    }
+    let Some(syntax) = host.items.item(db.job(), decl)? else { return Ok() }
+    let span = syntax.syntax.span(syntax.node)
+    into.place(Place { key: host.decls.fingerprint(decl), file: span.file, base: span.lo })
+}
+
+// The name of `stop`, for a check that stopped.
+fn stop_name(stop: Stop) []u8 {
+    match stop {
+        .OutOfMemory => "out of memory",
+        .Cancelled => "cancelled",
+        .Bug => "internal compiler error",
+        .Unimplemented => "not implemented",
+        .Exhausted => "a limit was reached",
+        .Abandoned => "abandoned",
+    }
+}
+
+test "every body fixture renders as its expectation" (env: &Env) {
+    let alloc = env.allocator()
+    var failed: usize = 0
+    var checked: usize = 0
+    for e in FIXTURES.entries() {
+        if not mem.ends_with(e.path, ".src") { continue }
+        let name = e.path.slice(0, e.path.len - 4) ?? continue
+        defer var want_path = List(u8).init(alloc)
+        want_path.extend_from_slice(name)?
+        want_path.extend_from_slice(".expect")?
+        let want = FIXTURES.get(want_path.as_slice()) ?? ""
+        let got = render(alloc, e.bytes)?
+        defer got.deinit()
+        checked += 1
+        if got.as_slice() != want {
+            failed += 1
+            env.eprintln("=== {}\n{}=== end", name, got.as_slice())
+        }
+    }
+    testing.expect_eq(0usize, failed)?
+    testing.expect(checked >= 1)?
+}

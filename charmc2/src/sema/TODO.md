@@ -115,6 +115,10 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   `Evaluator` (a compile-time region of a body: lowered, run in `interp`, frozen).  `body/` owns `checked`.
 - A template's compile-time type parameter is `types.key.TypeKey.Param`; `member` answers from its bound.
 - A view (`dyn`) is never stored in `Host` or in anything shared: the checker's views live in the job's `Cx`.
+- A check's nominal facts are a job-local `types.facts.Table` it fills through `Cx.ensure_facts` (`body/TODO.md`,
+  Type facts).  Contract item: a generic facts source in `types/` that asks `type_of_decl` itself on a miss, as
+  rustc's `tcx.adt_def` / `type_of` and rust-analyzer's salsa queries do, so that no reader has to ensure first;
+  deferred (2026-12-13).
 
 ## Left by sema/resolve and sema/tyexpr (their TODO.md files are done)
 

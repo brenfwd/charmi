@@ -21,8 +21,10 @@ The one place that may import both the checker and lowering.  The directories be
   `comptime/`'s `Host` through the asking job's `Db`, freeze the result (`comptime/`), report failures (C0001-C0005
   with the compile-time call stack) into the check's buffer.  One `Evaluator` value per check, made by the
   `checked` job and passed down in its `Cx`; never stored in `Host` or anything shared.
-- The `Checker` view `body/` makes and the `Evaluator` are joined in the `checked` job here (`body/` takes the
-  `Evaluator` as a parameter of its job function).
+- The `Checker` view `body/` makes and the `Evaluator` are joined in the `checked` job here: the job function is
+  `sema.body.job.check(db, item, evaluator: dyn &Evaluator) Stop!Check`, which wire's own compute of `checked`
+  calls with its `Evaluator`.  `sema.body.job.provide` registers a compute whose evaluator stops as not implemented
+  ("compile-time regions"), for the tests of `body/` and its siblings; wire never calls it.
 
 ## Invariants
 
