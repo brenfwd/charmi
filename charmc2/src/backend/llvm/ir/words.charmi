@@ -1,0 +1,136 @@
+// backend.llvm.ir.words: tables that give each distinct sequence of words, or of bytes, one id.
+//
+// Exports, each imported by name (`import backend.llvm.ir.words.Words`): `Words`, `Texts`,
+// `Interned`.
+//
+// The tables of a module (types, constants, attribute sets, metadata) write each entry as a
+// short sequence of 32-bit words: a tag and its fields, the ids of other entries among them.
+// Names are byte strings.  Equal sequences are one entry, numbered in the order they were first
+// interned, so the numbers depend only on the order of the calls, never on a hash.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import std.collections.Map
+import std.testing
+import types.kit.Kit
+
+/// Interned word sequences, numbered from 0.
+pub const Words = Interned(u32)
+
+/// Interned byte strings, numbered from 0.
+pub const Texts = Interned(u8)
+
+/// Interned sequences of `T`, numbered from 0 in the order they were first added.
+pub fn Interned(comptime T: type) type {
+    linear struct {
+        items: List(T),
+        // Entry `i` is `items[ends[i - 1]..ends[i]]` (from 0 for the first).
+        ends: List(u32),
+        // The newest entry with a hash, then each one's previous entry with the same hash.
+        newest: Map(u64, u32),
+        previous: List(?u32),
+
+        const Self = @This()
+
+        /// An empty table.
+        pub fn init(alloc: Allocator) Self {
+            Self {
+                items: List(T).init(alloc),
+                ends: List(u32).init(alloc),
+                newest: Map(u64, u32).init(alloc),
+                previous: List(?u32).init(alloc),
+            }
+        }
+
+        /// Frees the table.
+        pub fn deinit(self: Self) void {
+            let Self { items, ends, newest, previous } = self
+            items.deinit()
+            ends.deinit()
+            newest.deinit()
+            previous.deinit()
+        }
+
+        /// The number of entries.
+        pub fn len(self: &Self) u32 { self.previous.len().truncate(u32) }
+
+        /// The items of entry `id`; empty for an id the table did not issue.
+        pub fn get(self: &Self, id: u32) []T {
+            let hi = *(self.ends.get(id as usize) ?? return &[])
+            let lo = if id == 0 { 0 } else { *(self.ends.get(id as usize - 1) ?? return &[]) }
+            self.items.as_slice().slice(lo as usize, hi as usize) ?? &[]
+        }
+
+        /// The id of `key`, added when it is new.
+        pub fn intern(self: &mut Self, ctx: &Ctx, key: []T) Stop!u32 {
+            let h = hash_items(T, key)
+            if self.find_hashed(ctx, key, h)? is Some(id) { return Ok(id) }
+            let id = self.append(key)?
+            let older = self.newest.insert(h, id)?
+            self.previous.push(older)?
+            Ok(id)
+        }
+
+        /// The id of `key`, when the table has it.
+        pub fn find(self: &Self, ctx: &Ctx, key: []T) Stop!?u32 {
+            self.find_hashed(ctx, key, hash_items(T, key))
+        }
+
+        /// Adds `key` as a new entry even when an equal one exists: an entry whose identity is
+        /// its position (a distinct metadata node).  `find` and `intern` never return it.
+        pub fn add_distinct(self: &mut Self, key: []T) Stop!u32 {
+            let id = self.append(key)?
+            self.previous.push(None)?
+            Ok(id)
+        }
+
+        fn append(self: &mut Self, key: []T) Stop!u32 {
+            let id = self.len()
+            self.items.extend_from_slice(key)?
+            self.ends.push(self.items.len().truncate(u32))?
+            Ok(id)
+        }
+
+        fn find_hashed(self: &Self, ctx: &Ctx, key: []T, h: u64) Stop!?u32 {
+            var at: ?u32 = if self.newest.get(&h) is Some(id) { Some(*id) } else { None }
+            while at is Some(id) {
+                if self.get(id) == key { return Ok(Some(id)) }
+                at = *(self.previous.get(id as usize)
+                    ?? return Err(ctx.bug("words: a broken chain")))
+            }
+            Ok(None)
+        }
+    }
+}
+
+// FNV-1a over the items: stable and cheap; equality is checked on every hit.
+fn hash_items(comptime T: type, key: []T) u64 {
+    var h: u64 = 0xcbf2_9ce4_8422_2325
+    for w in key {
+        h = (h ^ w as u64) *% 0x0000_0100_0000_01b3
+    }
+    h ^ key.len as u64
+}
+
+fn three_keys(ctx: &Ctx, alloc: Allocator) Stop!(u32, u32, u32, u32, ?u32) {
+    defer var t = Words.init(alloc)
+    let a = t.intern(ctx, &[1u32, 2])?
+    let b = t.intern(ctx, &[1u32, 2, 3])?
+    let c = t.intern(ctx, &[1u32, 2])?
+    let d = t.add_distinct(&[1u32, 2])?
+    let e = t.find(ctx, &[1u32, 2, 3])?
+    Ok((a, b, c, d, e))
+}
+
+test "equal sequences are one entry, numbered in first-use order" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let got = three_keys(&ctx, alloc)
+    _ = ctx.finish()
+    let (a, b, c, d, e) = got?
+    testing.expect_eq(0u32, a)?
+    testing.expect_eq(1u32, b)?
+    testing.expect_eq(0u32, c)?
+    testing.expect_eq(2u32, d)?
+    testing.expect(e == Some(1u32))?
+}

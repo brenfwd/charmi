@@ -1,0 +1,337 @@
+// backend.llvm.bc.writer: a module of `backend.llvm.ir` as LLVM bitcode.
+//
+// Exports, each imported by name (`import backend.llvm.bc.writer.write`): `write`, `Header`.
+//
+// The file is the magic number, an identification block, the module block and the string
+// table.  The module block holds, in LLVM's order: the version (2: names in the string table,
+// relative operand numbers), the attribute groups and lists, the type table, the triple and data
+// layout, one record per global variable and per function, the module's constants, and one block
+// per function body, in the order of the function records.  It has no value symbol table: the
+// reader gives the bodies to the functions with bodies in record order.  Records are written
+// unabbreviated except the string table's blob; LLVM reads either.
+//
+// The bytes depend only on the module: its tables are numbered by first use, and every walk
+// below is in id order.
+
+import backend.llvm.bc.codes
+import backend.llvm.bc.consts.write_consts
+import backend.llvm.bc.function.write_function
+import backend.llvm.bc.numbering.Numbering
+import backend.llvm.bc.stream.BitWriter
+import backend.llvm.bc.stream.Op
+import backend.llvm.ir.ids.AttrsId
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.id_of
+import backend.llvm.ir.module.Attr
+import backend.llvm.ir.module.Global
+import backend.llvm.ir.module.Linkage
+import backend.llvm.ir.module.Module
+import base.ctx.Ctx
+import base.stop.Stop
+import std.collections.Map
+
+/// What the module block says about the target and the source beside the module's tables.
+pub const Header = struct {
+    /// LLVM's target triple.
+    pub triple: []u8,
+    /// LLVM's data layout string for the triple.
+    pub layout: []u8,
+    /// The name of the source the module was made from.
+    pub source: []u8,
+}
+
+// The identification string: what made the file.  LLVM reads it only for its messages.
+const PRODUCER: []u8 = "charmc"
+// The bitcode epoch LLVM has read since version 4.
+const EPOCH: u64 = 0
+// The module block's version: relative operand numbers and names in the string table.
+const MODULE_VERSION: u64 = 2
+
+// The widths of abbreviation ids in each block.
+const WIDTH_IDENTIFICATION: u32 = 5
+const WIDTH_MODULE: u32 = 3
+const WIDTH_TABLE: u32 = 4
+
+/// The bitcode of `m`.
+pub fn write(ctx: &Ctx, m: &Module, header: &Header) Stop!List(u8) {
+    let alloc = ctx.alloc()
+    var w = BitWriter.init(m.alloc)
+    errdefer w.deinit()
+    for (value, bits) in MAGIC { w.fixed(value, bits)? }
+    identification(ctx, &mut w)?
+    defer var numbers = Numbering.init(ctx, alloc, m)?
+    defer var strtab = List(u8).init(alloc)
+    defer var offsets = List(u32).init(alloc)
+    for i in 0..m.global_count() {
+        offsets.push(strtab.len().truncate(u32))?
+        strtab.extend_from_slice(m.name_of(id_of(GlobalId, i)))?
+    }
+    w.enter(codes.MODULE_BLOCK, WIDTH_MODULE)?
+    w.record(codes.MODULE_VERSION, &[MODULE_VERSION])?
+    attributes(ctx, &mut w, m)?
+    type_table(ctx, &mut w, m)?
+    text_record(ctx, &mut w, codes.MODULE_TRIPLE, header.triple)?
+    text_record(ctx, &mut w, codes.MODULE_DATALAYOUT, header.layout)?
+    text_record(ctx, &mut w, codes.MODULE_SOURCE_FILENAME, header.source)?
+    for g in numbers.variables.as_slice() {
+        variable(ctx, &mut w, m, &numbers, g, offsets.as_slice())?
+    }
+    for g in numbers.functions.as_slice() { function(&mut w, m, g, offsets.as_slice())? }
+    if numbers.consts.order.len() > 0 {
+        write_consts(ctx, &mut w, m, &numbers, &numbers.consts, None)?
+    }
+    for g in numbers.functions.as_slice() {
+        if m.body(g) is Some(body) { write_function(ctx, &mut w, m, &numbers, g, body)? }
+    }
+    w.end(ctx)?
+    string_table(ctx, &mut w, strtab.as_slice())?
+    w.into_bytes(ctx)
+}
+
+// The magic number: `BC` 0xC0DE.
+const MAGIC: [_](u64, u32) = [(0x42, 8), (0x43, 8), (0x0, 4), (0xC, 4), (0xE, 4), (0xD, 4)]
+
+fn identification(ctx: &Ctx, w: &mut BitWriter) Stop!void {
+    w.enter(codes.IDENTIFICATION_BLOCK, WIDTH_IDENTIFICATION)?
+    text_record(ctx, w, codes.IDENTIFICATION_STRING, PRODUCER)?
+    w.record(codes.IDENTIFICATION_EPOCH, &[EPOCH])?
+    w.end(ctx)
+}
+
+// A record whose fields are the bytes of `text`.
+fn text_record(ctx: &Ctx, w: &mut BitWriter, code: u32, text: []u8) Stop!void {
+    if text.len == 0 { return Ok() }
+    defer var fields = List(u64).init_capacity(ctx.alloc(), text.len)?
+    for c in text { fields.push(c as u64)? }
+    w.record(code, fields.as_slice())
+}
+
+fn string_table(ctx: &Ctx, w: &mut BitWriter, strtab: []u8) Stop!void {
+    w.enter(codes.STRTAB_BLOCK, WIDTH_MODULE)?
+    let blob = w.define(&[Op.Literal(codes.STRTAB_BLOB as u64), Op.Blob])?
+    w.abbreviated(ctx, blob, &[codes.STRTAB_BLOB as u64], strtab)?
+    w.end(ctx)
+}
+
+// The attribute groups (each distinct pair of an index and a set) and the attribute lists.
+fn attributes(ctx: &Ctx, w: &mut BitWriter, m: &Module) Stop!void {
+    if m.attr_list_count() == 0 { return Ok() }
+    let alloc = ctx.alloc()
+    // The group of each (index, set) pair, numbered from 1 in the order of first use.
+    defer var groups = Map((u32, u32), u32).init(alloc)
+    defer var order = List((u32, u32)).init(alloc)
+    for list in 0..m.attr_list_count() {
+        let words = m.attr_list(id_of(AttrsId, list))
+        var i: usize = 0
+        while i + 1 < words.len {
+            let pair = (*(words.get(i) ?? &0), *(words.get(i + 1) ?? &0))
+            if groups.get(&pair) is None {
+                _ = groups.insert(pair, order.len().truncate(u32) + 1)?
+                order.push(pair)?
+            }
+            i += 2
+        }
+    }
+    w.enter(codes.PARAMATTR_GROUP_BLOCK, WIDTH_TABLE)?
+    for (n, pair) in order.as_slice().enumerate() { group(ctx, w, m, n.truncate(u32) + 1, pair)? }
+    w.end(ctx)?
+    w.enter(codes.PARAMATTR_BLOCK, WIDTH_TABLE)?
+    for list in 0..m.attr_list_count() {
+        let words = m.attr_list(id_of(AttrsId, list))
+        defer var fields = List(u64).init(alloc)
+        var i: usize = 0
+        while i + 1 < words.len {
+            let pair = (*(words.get(i) ?? &0), *(words.get(i + 1) ?? &0))
+            fields.push(*(groups.get(&pair) ?? &0) as u64)?
+            i += 2
+        }
+        w.record(codes.PARAMATTR_ENTRY, fields.as_slice())?
+    }
+    w.end(ctx)
+}
+
+// One group: its number, its index and its attributes.
+fn group(ctx: &Ctx, w: &mut BitWriter, m: &Module, n: u32, pair: (u32, u32)) Stop!void {
+    let (index, set) = pair
+    defer var fields = List(u64).init(ctx.alloc())
+    fields.push(n as u64)?
+    fields.push(index as u64)?
+    let words = m.attr_set(set)
+    var i: usize = 0
+    while Module.attr_at(words, i) is Some((a, next)) {
+        attr_fields(m, a, &mut fields)?
+        i = next
+    }
+    w.record(codes.PARAMATTR_GROUP_ENTRY, fields.as_slice())
+}
+
+fn attr_fields(m: &Module, a: Attr, fields: &mut List(u64)) Stop!void {
+    match a {
+        .Flag(k) => fields.extend_from_slice(&[codes.ATTR_ENUM, k as u64])?,
+        .Int(k, v) => fields.extend_from_slice(&[codes.ATTR_INT, k as u64, v])?,
+        .Type(k, t) => fields.extend_from_slice(&[codes.ATTR_TYPE, k as u64, t.raw() as u64])?,
+        .Text(key, value) => {
+            let v = m.text_of(value)
+            fields.push(if v.len == 0 { codes.ATTR_STRING } else { codes.ATTR_STRING_VALUE })?
+            for c in m.text_of(key) { fields.push(c as u64)? }
+            fields.push(0)?
+            if v.len > 0 {
+                for c in v { fields.push(c as u64)? }
+                fields.push(0)?
+            }
+        },
+    }
+    Ok()
+}
+
+fn type_table(ctx: &Ctx, w: &mut BitWriter, m: &Module) Stop!void {
+    w.enter(codes.TYPE_BLOCK, WIDTH_TABLE)?
+    w.record(codes.TYPE_NUMENTRY, &[m.type_count() as u64])?
+    defer var fields = List(u64).init(ctx.alloc())
+    for i in 0..m.type_count() {
+        fields.clear()
+        let code = match m.type_view(id_of(Ty, i)) {
+            .Void => codes.TYPE_VOID,
+            .Int(bits) => {
+                fields.push(bits as u64)?
+                codes.TYPE_INTEGER
+            },
+            .Float => codes.TYPE_FLOAT,
+            .Double => codes.TYPE_DOUBLE,
+            .Ptr => {
+                fields.push(0)?
+                codes.TYPE_OPAQUE_POINTER
+            },
+            .Vector(lanes, e) => {
+                fields.extend_from_slice(&[lanes as u64, e.raw() as u64])?
+                codes.TYPE_VECTOR
+            },
+            .Array(len, e) => {
+                fields.extend_from_slice(&[len, e.raw() as u64])?
+                codes.TYPE_ARRAY
+            },
+            .Struct(packed, members) => {
+                fields.push(if packed { 1 } else { 0 })?
+                for f in members { fields.push(f as u64)? }
+                codes.TYPE_STRUCT_ANON
+            },
+            .Func(variadic, result, params) => {
+                fields.push(if variadic { 1 } else { 0 })?
+                fields.push(result.raw() as u64)?
+                for p in params { fields.push(p as u64)? }
+                codes.TYPE_FUNCTION
+            },
+            .Label => codes.TYPE_LABEL,
+            .Metadata => codes.TYPE_METADATA,
+        }
+        w.record(code, fields.as_slice())?
+    }
+    w.end(ctx)
+}
+
+/// LLVM's number of a linkage.
+pub fn linkage_code(l: Linkage) u64 {
+    match l {
+        .External => 0,
+        .Internal => 3,
+        .Private => 9,
+        .AvailableExternally => 12,
+        .LinkOnceOdr => 19,
+    }
+}
+
+// The encoded alignment of a record: the base-2 logarithm plus one, 0 for none.
+fn align_code(align: u32) u64 {
+    if align == 0 { return 0 }
+    var n: u64 = 1
+    var rest = align
+    while rest > 1 {
+        rest /= 2
+        n += 1
+    }
+    n
+}
+
+// The fields every global shares: visibility, then whether the address is significant.
+fn visibility(g: &Global) u64 { if g.hidden { 1 } else { 0 } }
+fn unnamed(g: &Global) u64 { if g.unnamed { 1 } else { 0 } }
+
+// Definitions and hidden symbols are resolved inside the linked executable.
+fn dso_local(g: &Global, defined: bool) u64 { if defined or g.hidden { 1 } else { 0 } }
+
+// The thread-local model of every thread-local variable: local-exec, as a static executable has.
+const TLS_LOCAL_EXEC: u64 = 4
+
+fn variable(
+    ctx: &Ctx,
+    w: &mut BitWriter,
+    m: &Module,
+    numbers: &Numbering,
+    g: GlobalId,
+    offsets: []u32,
+) Stop!void {
+    let info = m.global_info(g)
+    let value_ty = match info.kind {
+        .Variable(t) => t,
+        .Function(_) => return Err(ctx.bug("bitcode: a function among the variables")),
+    }
+    let init = if info.init is Some(c) {
+        (numbers.consts.number(c)
+            ?? return Err(ctx.bug("bitcode: an initializer not numbered"))) as u64 +
+            1
+    } else {
+        0
+    }
+    let fields = [
+        *(offsets.get(g.raw() as usize) ?? &0) as u64,
+        m.name_of(g).len as u64,
+        value_ty.raw() as u64,
+        (if info.constant { 1u64 } else { 0 }) | 2,
+        init,
+        linkage_code(info.linkage),
+        align_code(info.align),
+        0,
+        visibility(&info),
+        if info.thread_local { TLS_LOCAL_EXEC } else { 0 },
+        unnamed(&info),
+        0,
+        0,
+        0,
+        0,
+        dso_local(&info, info.init is Some(_)),
+    ]
+    w.record(codes.MODULE_GLOBALVAR, &fields)
+}
+
+fn function(w: &mut BitWriter, m: &Module, g: GlobalId, offsets: []u32) Stop!void {
+    let info = m.global_info(g)
+    let fn_ty = match info.kind {
+        .Function(t) => t,
+        .Variable(t) => t,
+    }
+    let defined = m.body(g) is Some(_)
+    let attrs = if info.attrs is Some(a) { a.raw() as u64 + 1 } else { 0 }
+    let fields = [
+        *(offsets.get(g.raw() as usize) ?? &0) as u64,
+        m.name_of(g).len as u64,
+        fn_ty.raw() as u64,
+        0,
+        if defined { 0u64 } else { 1 },
+        linkage_code(info.linkage),
+        attrs,
+        align_code(info.align),
+        0,
+        visibility(&info),
+        0,
+        unnamed(&info),
+        0,
+        0,
+        0,
+        0,
+        0,
+        dso_local(&info, defined),
+        0,
+    ]
+    w.record(codes.MODULE_FUNCTION, &fields)
+}
