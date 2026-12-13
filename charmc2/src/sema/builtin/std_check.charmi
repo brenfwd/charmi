@@ -1,0 +1,308 @@
+// sema.builtin.std_check: the completeness tests of the tables, against the standard library.
+//
+// Exports: nothing; this module holds tests only.
+//
+// The tests run from the package directory and read `../std` through `syntax/`.  They fail when
+// `std/` uses a builtin, attribute or intrinsic the tables lack, when an intrinsic declaration
+// does not agree with its row (unsafe or not, the parameters' number, names and compile-time-ness,
+// the result type, no body), when a row of `items` or `prelude` names a declaration `std/` lacks,
+// and when `std.target`'s `match` arms name a variant that `platform` does not have.
+
+import sema.builtin.attributes
+import sema.builtin.builtins
+import sema.builtin.intrinsic_rows
+import sema.builtin.intrinsics.IntrinsicRow
+import sema.builtin.items
+import sema.builtin.platform.TargetArch
+import sema.builtin.platform.TargetOs
+import sema.builtin.prelude.AUTOLOAD
+import sema.builtin.prelude.PRELUDE
+import std.testing
+import syntax.testkit.Paths
+import syntax.testkit.walk
+import syntax.testkit.with_syntax
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.AttrView
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+
+const STD: [_][]u8 = ["../std"]
+
+// Parses the file at `path` and gives its reader to `check`, which returns false for a failure.
+fn with_std_file(
+    env: &Env,
+    path: []u8,
+    comptime F: fn(&Env, []u8, Syntax) bool,
+    check: &mut F,
+) !bool {
+    defer var bytes = env.fs().read_file(env.allocator(), path)?
+    var verdict = true
+    with_syntax(env.allocator(), bytes.as_slice(), fn |&mut verdict, check, env, path| (syn) {
+        verdict = check(env, path, syn)
+    })?
+    Ok(verdict)
+}
+
+// Parses every file below `../std` and gives its reader to `check`; the count of files that
+// `check` reports a failure for is returned.
+fn for_each_std_file(env: &Env, comptime F: fn(&Env, []u8, Syntax) bool, check: F) !usize {
+    var check = check
+    defer var paths = Paths.init(env.allocator())
+    walk(env.fs(), env.allocator(), &STD, &mut paths)?
+    var failed: usize = 0
+    for entry in &paths.entries {
+        if entry.is_dir { continue }
+        if not with_std_file(env, paths.path(entry), &mut check)? { failed += 1 }
+    }
+    Ok(failed)
+}
+
+// The text of a string literal without its quotes.
+fn unquoted(syn: Syntax, node: Node) []u8 {
+    let text = syn.token_text(syn.main_token(node))
+    if text.len < 2 { return "" }
+    text.slice(1, text.len - 1) ?? ""
+}
+
+// The text of a node as written.
+fn written(syn: Syntax, node: Node) []u8 {
+    let span = syn.span(node)
+    syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+}
+
+// The intrinsic name an `@intrinsic("..")` attribute gives.
+fn intrinsic_name(attr: &AttrView) ?[]u8 {
+    var args = attr.args()?
+    let first = args.next()?
+    Some(unquoted(attr.syn, first))
+}
+
+// Compares one declaration with the row of its intrinsic; the first disagreement is returned.
+fn disagreement(syn: Syntax, decl: &Decl, row: &IntrinsicRow) ?[]u8 {
+    let function = FnView.from(syn, decl.core) ?? return Some("is not a function")
+    if function.body() is Some(_) { return Some("has a body") }
+    if function.is_unsafe() != row.needs_unsafe { return Some("`unsafe` differs") }
+    let params = function.params() ?? return Some("has no parameter list")
+    var children = params.iter()
+    var type_param: []u8 = ""
+    var count: usize = 0
+    while children.next() is Some(node) {
+        let param = ParamView.from(syn, node) ?? return Some("has a parameter that is no parameter")
+        let want = row.params.get(count) ?? return Some("has more parameters than the row")
+        if syn.token_text(param.name()) != want.name { return Some("parameter name differs") }
+        if param.is_comptime() != want.compile_time { return Some("`comptime` differs") }
+        let ty = written(syn, param.ty() ?? return Some("parameter without a type"))
+        if not want.shape.matches(ty, type_param) { return Some("parameter type differs") }
+        if want.shape == .Type and type_param.len == 0 { type_param = syn.token_text(param.name()) }
+        count += 1
+    }
+    if count != row.params.len { return Some("has fewer parameters than the row") }
+    let result = written(syn, function.result() ?? return Some("has no result"))
+    if not row.result.matches(result, type_param) { return Some("result type differs") }
+    None
+}
+
+// True when every `@intrinsic` of the file has a row that the declaration agrees with.
+fn intrinsics_agree(env: &Env, path: []u8, syn: Syntax) bool {
+    var ok = true
+    for item in syn.items() {
+        var decl = Decl.from(syn, item.root)
+        var attrs = decl.attrs()
+        while attrs.next() is Some(attr) {
+            if attr.name() != "@intrinsic" { continue }
+            let name = intrinsic_name(&attr) ?? ""
+            match intrinsic_rows.find(name) {
+                Some(found) => {
+                    if disagreement(syn, &decl, intrinsic_rows.row(found)) is Some(why) {
+                        env.eprintln("{}: `{}` {}", path, name, why)
+                        ok = false
+                    }
+                },
+                None => {
+                    env.eprintln("{}: `{}` has no row", path, name)
+                    ok = false
+                },
+            }
+        }
+    }
+    ok
+}
+
+test "every intrinsic std declares has a row its declaration agrees with" (env: &Env) {
+    let failed = for_each_std_file(env, fn (env, path, syn) { intrinsics_agree(env, path, syn) })?
+    testing.expect_eq(0usize, failed)?
+}
+
+// Collects the names of the annotation types a file declares, one per line, into `names`.
+fn annotation_names(env: &Env, path: []u8, syn: Syntax, names: &mut List(u8)) bool {
+    for item in syn.items() {
+        let decl = Decl.from(syn, item.root)
+        var attrs = decl.attrs()
+        while attrs.next() is Some(attr) {
+            if attr.name() != "@annotation" { continue }
+            let constant = ConstView.from(syn, decl.core) ?? continue
+            let name = constant.name() ?? continue
+            if names.extend_from_slice(syn.token_text(name)) is Err(_) { return false }
+            if names.push(b'\n') is Err(_) { return false }
+        }
+    }
+    true
+}
+
+// True when `name` is one of the newline-separated `names`.
+fn has_name(names: []u8, name: []u8) bool {
+    var at: usize = 0
+    while at < names.len {
+        var end = at
+        while end < names.len and names[end] != b'\n' { end += 1 }
+        if (names.slice(at, end) ?? "") == name { return true }
+        at = end + 1
+    }
+    false
+}
+
+// The `@name` tokens of a file: each must be a builtin, an attribute, the first part of a dotted
+// annotation path (`@wire.packet`), or an annotation type std declares.
+fn names_known(env: &Env, path: []u8, syn: Syntax, annotations: &List(u8)) bool {
+    var ok = true
+    for raw in 0..syn.tree.token_count() {
+        let tok = Tok.try_from(raw) ?? break
+        if syn.token_kind(tok) != .Builtin { continue }
+        let text = syn.token_text(tok)
+        let name = text.slice(1, text.len) ?? ""
+        let next = syn.token_after(tok, 1)
+        if syn.token_kind(next) == .Dot and syn.token_end(tok) == syn.tree.token_start(next) {
+            continue
+        }
+        if builtins.find(name) is Some(_) or attributes.find(name) is Some(_) { continue }
+        if has_name(annotations.as_slice(), name) { continue }
+        env.eprintln("{}: `{}` is no builtin, attribute or annotation type of std", path, text)
+        ok = false
+    }
+    ok
+}
+
+test "every builtin and attribute std uses has a row" (env: &Env) {
+    defer var annotations = List(u8).init(env.allocator())
+    // The annotation types are collected over every file first, so a use may precede its type.
+    let collected = for_each_std_file(env, fn |&mut annotations| (env, path, syn) {
+        annotation_names(env, path, syn, &mut annotations)
+    })?
+    testing.expect_eq(0usize, collected)?
+    let failed = for_each_std_file(env, fn |&annotations| (env, path, syn) {
+        names_known(env, path, syn, &annotations)
+    })?
+    testing.expect_eq(0usize, failed)?
+}
+
+// True when the file declares a function or a constant called `name` at module level.
+fn declares(syn: Syntax, name: []u8) bool {
+    for item in syn.items() {
+        let decl = Decl.from(syn, item.root)
+        if ConstView.from(syn, decl.core) is Some(constant) {
+            if constant.name() is Some(tok) { if syn.token_text(tok) == name { return true } }
+        }
+        if FnView.from(syn, decl.core) is Some(function) {
+            if function.name() is Some(tok) { if syn.token_text(tok) == name { return true } }
+        }
+    }
+    false
+}
+
+// True when `fn name` is written anywhere in the file: a method of some type.
+fn has_method(syn: Syntax, name: []u8) bool {
+    for raw in 0..syn.tree.token_count() {
+        let tok = Tok.try_from(raw) ?? break
+        if syn.token_kind(tok) != .KwFn { continue }
+        if syn.token_text(syn.token_after(tok, 1)) == name { return true }
+    }
+    false
+}
+
+// `with_std_file` for a closure written at the call.
+fn visit_std_file(env: &Env, path: []u8, comptime F: fn(&Env, []u8, Syntax) bool, check: F) !bool {
+    var check = check
+    with_std_file(env, path, &mut check)
+}
+
+// `../std/MODULE.charmi`.
+fn module_path(alloc: Allocator, module: []u8) !List(u8) {
+    var path = List(u8).init(alloc)
+    errdefer path.deinit()
+    path.extend_from_slice("../std/")?
+    path.extend_from_slice(module)?
+    path.extend_from_slice(".charmi")?
+    Ok(path)
+}
+
+// True when `std/MODULE.charmi` parses and declares `owner` (when given) and `name`: at module
+// level, or as a method when there is an owner or the item is a method.
+fn declared_in_std(env: &Env, module: []u8, owner: []u8, name: []u8, method: bool) !bool {
+    defer var path = module_path(env.allocator(), module)?
+    visit_std_file(env, path.as_slice(), fn |owner, name, method| (env, path, syn) {
+        if name.len == 0 { return true }
+        if owner.len > 0 and not declares(syn, owner) { return false }
+        if method or owner.len > 0 { return has_method(syn, name) }
+        declares(syn, name)
+    })
+}
+
+test "every item of the table is declared where the table says" (env: &Env) {
+    var missing: usize = 0
+    for r in &items.ROWS {
+        if not declared_in_std(env, r.module, r.owner, r.name, r.kind == .Method)? {
+            env.eprintln("std/{}.charmi: no `{}` `{}`", r.module, r.owner, r.name)
+            missing += 1
+        }
+    }
+    testing.expect_eq(0usize, missing)?
+}
+
+test "every prelude name and every autoloaded module is in std" (env: &Env) {
+    var missing: usize = 0
+    for p in &PRELUDE {
+        if not declared_in_std(env, p.module, "", p.item, false)? {
+            env.eprintln("std/{}.charmi: no `{}`", p.module, p.item)
+            missing += 1
+        }
+    }
+    for a in &AUTOLOAD {
+        if not declared_in_std(env, a.module, "", "", false)? { missing += 1 }
+    }
+    testing.expect_eq(0usize, missing)?
+}
+
+// True when `name` is a variant of `std.target`'s enums.
+fn is_target_variant(name: []u8) bool {
+    comptime for v in TargetArch.variants { if v.name == name { return true } }
+    comptime for v in TargetOs.variants { if v.name == name { return true } }
+    false
+}
+
+// Every `.Variant =>` arm of `std/target.charmi` names a variant of the enums the table knows.
+fn target_arms_known(env: &Env, path: []u8, syn: Syntax) bool {
+    if path != "../std/target.charmi" { return true }
+    var ok = true
+    for raw in 0..syn.tree.token_count() {
+        let tok = Tok.try_from(raw) ?? break
+        if syn.token_kind(tok) != .Ident { continue }
+        if syn.token_kind(syn.token_after(tok, 1)) != .FatArrow or raw == 0 { continue }
+        let before = Tok.try_from(raw - 1) ?? continue
+        if syn.token_kind(before) != .Dot { continue }
+        let name = syn.token_text(tok)
+        if not is_target_variant(name) {
+            env.eprintln("{}: arm `{}` is no variant of TargetArch or TargetOs", path, name)
+            ok = false
+        }
+    }
+    ok
+}
+
+test "std.target's match arms name the variants platform knows" (env: &Env) {
+    let failed = for_each_std_file(env, fn (env, path, syn) { target_arms_known(env, path, syn) })?
+    testing.expect_eq(0usize, failed)?
+}

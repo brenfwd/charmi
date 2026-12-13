@@ -1,0 +1,185 @@
+// sema.builtin.index: lookups of the tables by interned name.
+//
+// Exports (`import sema.builtin.index.Builtins`): `Builtins`.
+//
+// The tables of this directory are data keyed by text.  `Builtins.init` interns every name once,
+// at the start of a session, and records (table, name) pairs in an append-only table, so a lookup
+// afterwards is a hash of two integers: no text is formatted or compared.  The value holds no
+// allocator and is read-only after `init`, so workers share it as `&Builtins`.  Ids that depend
+// on the order symbols arrive in never leave this module: a lookup returns the row's enum.
+
+import base.stop.Stop
+import base.sym.Sym
+import base.symbols.Symbols
+import base.table.AppendTable
+import sema.builtin.attributes
+import sema.builtin.attributes.Attribute
+import sema.builtin.builtins
+import sema.builtin.builtins.Builtin
+import sema.builtin.intrinsic_rows
+import sema.builtin.intrinsics.Intrinsic
+import sema.builtin.method_rows
+import sema.builtin.methods.MethodRow
+import sema.builtin.methods.Receiver
+import sema.builtin.prelude.BUILTIN_TYPES
+import sema.builtin.prelude.PRELUDE
+import sema.builtin.prelude.PreludeRow
+import std.hash.SipHash13
+import std.testing.expect
+
+// The table a name is looked up in.
+const Space = enum(u8) {
+    Builtin,
+    Intrinsic,
+    Attribute,
+    Prelude,
+    BuiltinType,
+    Method,
+    Associated,
+}
+
+// A name in one table.  `part` is the receiver of a method and 0 elsewhere; `row` is the
+// position of the row in its table and is not part of the key.
+const Entry = struct {
+    space: Space,
+    part: u8,
+    name: Sym,
+    row: u16,
+
+    pub fn hash(self: &Entry) u64 { key_hash(self.space, self.part, self.name) }
+
+    pub fn eql(self: &Entry, other: &Entry) bool {
+        self.space == other.space and self.part == other.part and self.name == other.name
+    }
+}
+
+fn key_hash(space: Space, part: u8, name: Sym) u64 {
+    var h = SipHash13.init(0, 0)
+    h.update_u64(((space as u64) << 40) | ((part as u64) << 32) | (name.raw() as u64))
+    h.finish()
+}
+
+const Slot = distinct(.niche) u32
+
+/// Every table of the directory, indexed by interned name.
+pub const Builtins = linear struct {
+    entries: AppendTable(Entry, Slot),
+
+    /// The index, with every name of every table interned in `symbols`.
+    pub fn init(symbols: &Symbols) Stop!Builtins {
+        let index = Builtins { entries: AppendTable(Entry, Slot).init()? }
+        errdefer index.deinit()
+        for i in 0..builtins.ROWS.len { index.add(symbols, .Builtin, 0, builtins.ROWS[i].name, i)? }
+        for i in 0..intrinsic_rows.ROWS.len {
+            index.add(symbols, .Intrinsic, 0, intrinsic_rows.ROWS[i].name, i)?
+        }
+        for i in 0..attributes.ROWS.len {
+            index.add(symbols, .Attribute, 0, attributes.ROWS[i].name, i)?
+        }
+        for i in 0..PRELUDE.len { index.add(symbols, .Prelude, 0, PRELUDE[i].name, i)? }
+        for i in 0..BUILTIN_TYPES.len {
+            index.add(symbols, .BuiltinType, 0, BUILTIN_TYPES[i].name, i)?
+        }
+        for i in 0..method_rows.ROWS.len { index.add_method(symbols, i)? }
+        Ok(index)
+    }
+
+    /// Releases the index.
+    pub fn deinit(self: Builtins) void {
+        let Builtins { entries } = self
+        entries.deinit()
+    }
+
+    fn add(
+        self: &Builtins,
+        symbols: &Symbols,
+        space: Space,
+        part: u8,
+        text: []u8,
+        row: usize,
+    ) Stop!void {
+        let entry = Entry { space, part, name: symbols.intern(text)?, row: row.truncate(u16) }
+        _ = self.entries.intern(entry)?
+    }
+
+    // A method is entered once for each receiver it applies to.
+    fn add_method(self: &Builtins, symbols: &Symbols, row: usize) Stop!void {
+        let method = method_rows.ROWS.get(row) ?? return Ok({})
+        let space = if method.associated { Space.Associated } else { Space.Method }
+        for receiver in method.receivers {
+            self.add(symbols, space, receiver as u8, method.name, row)?
+        }
+    }
+
+    // The row position of a name in a table.
+    fn find(self: &Builtins, space: Space, part: u8, name: Sym) ?usize {
+        let want = Entry { space, part, name, row: 0 }
+        let id = self.entries.find(key_hash(space, part, name), fn |&want| (have) {
+            have.eql(&want)
+        }) ?? return None
+        Some(self.entries.get(id).row as usize)
+    }
+
+    /// The builtin written `@name` (`name` without the `@`).
+    pub fn builtin(self: &Builtins, name: Sym) ?Builtin {
+        Builtin.try_from(self.find(.Builtin, 0, name)?)
+    }
+
+    /// The intrinsic named `ns.name` in `@intrinsic("ns.name")`.
+    pub fn intrinsic(self: &Builtins, name: Sym) ?Intrinsic {
+        Intrinsic.try_from(self.find(.Intrinsic, 0, name)?)
+    }
+
+    /// The compiler attribute written `@name`; `None` for a user annotation.
+    pub fn attribute(self: &Builtins, name: Sym) ?Attribute {
+        Attribute.try_from(self.find(.Attribute, 0, name)?)
+    }
+
+    /// The prelude row for a name written without a qualifier, if it is a prelude name.
+    pub fn prelude(self: &Builtins, name: Sym) ?&PreludeRow {
+        PRELUDE.get(self.find(.Prelude, 0, name)?)
+    }
+
+    /// True for a built-in type name that needs no import (`Vector`, `Span`, ..).
+    pub fn is_builtin_type(self: &Builtins, name: Sym) bool {
+        self.find(.BuiltinType, 0, name) is Some(_)
+    }
+
+    /// The method `name` of `receiver`; with `associated`, the function called on the type.
+    pub fn method(self: &Builtins, receiver: Receiver, associated: bool, name: Sym) ?&MethodRow {
+        let space = if associated { Space.Associated } else { Space.Method }
+        method_rows.ROWS.get(self.find(space, receiver as u8, name)?)
+    }
+}
+
+test "every name of every table is found again as the row it came from" {
+    defer let symbols = Symbols.init()?
+    defer let index = Builtins.init(&symbols)?
+    for i in 0..builtins.ROWS.len {
+        expect index.builtin(symbols.intern(builtins.ROWS[i].name)?) == Builtin.try_from(i)
+    }
+    for i in 0..intrinsic_rows.ROWS.len {
+        expect index.intrinsic(symbols.intern(intrinsic_rows.ROWS[i].name)?) ==
+            Intrinsic.try_from(i)
+    }
+    for i in 0..attributes.ROWS.len {
+        expect index.attribute(symbols.intern(attributes.ROWS[i].name)?) == Attribute.try_from(i)
+    }
+    for p in &PRELUDE { expect index.prelude(symbols.intern(p.name)?) is Some(_) }
+    for t in &BUILTIN_TYPES { expect index.is_builtin_type(symbols.intern(t.name)?) }
+}
+
+test "methods are found by receiver and kind, and a name another table has is not confused" {
+    defer let symbols = Symbols.init()?
+    defer let index = Builtins.init(&symbols)?
+    let checked_add = symbols.intern("checked_add")?
+    let map = symbols.intern("map")?
+    expect index.method(.Int, false, checked_add) is Some(_)
+    expect index.method(.IntVector, false, checked_add) is Some(_)
+    expect index.method(.Float, false, checked_add) is None
+    expect index.method(.Option, false, map) is Some(_)
+    expect index.method(.Option, true, map) is None
+    expect index.builtin(symbols.intern("map")?) is None
+    expect index.builtin(symbols.intern("compile_error")?) == Some(.CompileError)
+    expect index.attribute(symbols.intern("compile_error")?) is None
+}

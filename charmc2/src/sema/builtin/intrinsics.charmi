@@ -1,0 +1,424 @@
+// sema.builtin.intrinsics: the shape of the intrinsic table (the rows are in `intrinsic_rows`).
+//
+// Exports (`import sema.builtin.intrinsics.Intrinsic`): `Intrinsic`, `IntrinsicRow`, `Param`,
+// `Shape`, `Lowering`, `CtRule`, `TypeRule`, `OrderRule`, `OrderProblem`, `Supplied`, `rt`, `ct`,
+// `ROW_COUNT`.
+//
+// An intrinsic is a body-less `std` declaration carrying `@intrinsic("ns.name")` (10.1).  The
+// 97 names std declares are the variants of `Intrinsic`; a declaration may repeat a name (the
+// `f32` forms of `float.*`, the same state in several modules) and every repeat denotes the same
+// operation.  A row carries what a declaration is checked against (`needs_unsafe`, the
+// parameters' names, order and compile-time-ness, the result), the type rule of `T`, the
+// compile-time rule, and the lowering.
+
+import cir.inst.IntrinsicOp
+import diag.codes.Code
+import std.testing.expect
+
+/// The code of a declaration whose parameters or result differ from its row's (10.1), and the
+/// code the diagnostic table has for it, adopted after the old compiler is gone.
+pub const SIGNATURE_MISMATCH: Code = .TypeMismatch
+
+/// See `SIGNATURE_MISMATCH`.
+pub const TABLE_SIGNATURE_MISMATCH: Code = .IntrinsicSignatureMismatch
+
+/// A type as an intrinsic's signature writes it.  `T` is the type the declaration's first
+/// `Type` parameter takes.
+pub const Shape = enum {
+    /// A `comptime` parameter of type `type`.
+    Type,
+    /// A value of type `T`.
+    OfT,
+    /// `*T` and `*mut T`.
+    PtrOfT,
+    PtrMutOfT,
+    /// `[]T` and `[]mut T`.
+    SliceOfT,
+    MutSliceOfT,
+    /// One float type: `f64` or `f32`, the same for every parameter and the result.
+    Float,
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    I32,
+    Usize,
+    Void,
+    Never,
+    /// `[]u8`.
+    Bytes,
+    /// `[]mut u8`.
+    MutBytes,
+    PtrU8,
+    PtrMutU8,
+    PtrUsize,
+    PtrMutUsize,
+    PtrMutI32,
+    /// `Vector(16, u8)`.
+    Vec16U8,
+    /// `anytype`: any compile-time value; legal only in an intrinsic declaration.
+    Any,
+    /// `std.meta`'s `Tokens`, `Token` and `Ast(.Expr)`.
+    Tokens,
+    Token,
+    AstExpr,
+    /// `?void`: the placeholder result of the annotation lookups.
+    OptionVoid,
+    /// `std.target`'s `TargetArch` and `TargetOs`.
+    TargetArch,
+    TargetOs,
+
+    /// True when `text`, a type as written in a declaration without spaces inside it, is this
+    /// shape; `t` is the name of the declaration's type parameter (`T`).
+    pub fn matches(self: &Shape, text: []u8, t: []u8) bool {
+        match *self {
+            .Type => text == "type",
+            .OfT => text == t,
+            .PtrOfT => after(text, "*") == Some(t),
+            .PtrMutOfT => after(text, "*mut ") == Some(t),
+            .SliceOfT => after(text, "[]") == Some(t),
+            .MutSliceOfT => after(text, "[]mut ") == Some(t),
+            .Float => text == "f64" or text == "f32",
+            .Bool => text == "bool",
+            .U8 => text == "u8",
+            .U16 => text == "u16",
+            .U32 => text == "u32",
+            .U64 => text == "u64",
+            .I32 => text == "i32",
+            .Usize => text == "usize",
+            .Void => text == "void",
+            .Never => text == "never",
+            .Bytes => text == "[]u8",
+            .MutBytes => text == "[]mut u8",
+            .PtrU8 => text == "*u8",
+            .PtrMutU8 => text == "*mut u8",
+            .PtrUsize => text == "*usize",
+            .PtrMutUsize => text == "*mut usize",
+            .PtrMutI32 => text == "*mut i32",
+            .Vec16U8 => text == "Vector(16, u8)",
+            .Any => text == "anytype",
+            .Tokens => text == "Tokens",
+            .Token => text == "Token",
+            .AstExpr => text == "Ast(.Expr)",
+            .OptionVoid => text == "?void",
+            .TargetArch => text == "TargetArch",
+            .TargetOs => text == "TargetOs",
+        }
+    }
+}
+
+// The rest of `text` after `prefix`, when it starts with it.
+fn after(text: []u8, prefix: []u8) ?[]u8 {
+    if text.len < prefix.len { return None }
+    if (text.slice(0, prefix.len) ?? "") != prefix { return None }
+    text.slice(prefix.len, text.len)
+}
+
+/// One parameter of a declaration: its name, whether it is `comptime`, its type.
+pub const Param = struct {
+    pub name: []u8,
+    /// True for a `comptime` parameter.
+    pub compile_time: bool,
+    pub shape: Shape,
+}
+
+/// A run-time parameter.
+pub fn rt(name: []u8, shape: Shape) Param { Param { name, compile_time: false, shape } }
+
+/// A `comptime` parameter.
+pub fn ct(name: []u8, shape: Shape) Param { Param { name, compile_time: true, shape } }
+
+/// What a call lowers to.
+pub const Lowering = enum {
+    /// A CIR `Intrinsic` instruction.
+    Op(IntrinsicOp),
+    /// The `Unreachable` terminator.
+    Unreachable,
+    /// A constant the compiler knows (a build or target fact).
+    Const,
+    /// A `Direct` call of the declaration that the compile-time host answers.
+    Host,
+}
+
+/// What the interpreter does with a call (the CT column of 10.1).
+pub const CtRule = enum {
+    /// Evaluated exactly: the same result as at run time.
+    Eval,
+    /// `C0003`: a run-time operation.
+    Refused,
+    /// A constant everywhere, usable in `comptime if`.
+    Const,
+    /// Evaluated at compile time wherever it is written; arguments must be known (`C0003` else).
+    CtOnly,
+    /// Returns its operand.
+    Identity,
+    /// Does nothing.
+    NoOp,
+    /// A value with unspecified contents.
+    UninitValue,
+    /// The constant 0.
+    Zero,
+    /// `C0004` when the operand is false.
+    FailsIfFalse,
+    /// `C0004` when reached.
+    FailsIfReached,
+}
+
+/// The types `T` of an intrinsic may be instantiated with.
+pub const TypeRule = enum {
+    /// No restriction.
+    Any,
+    /// An integer of at most 64 bits, `bool`, or a non-nullable raw pointer.
+    AtomicScalar,
+    /// An integer of at most 64 bits or a raw pointer (not `bool`); for `add`, `sub`, `max`, `min`
+    /// an integer only.
+    AtomicInteger,
+    /// An integer of any width, signed or unsigned; not a secret type for the counts.
+    AnyInteger,
+    /// One float type for every parameter and the result.
+    OneFloat,
+}
+
+/// The ordering arguments an intrinsic takes (0 Relaxed, 1 Acquire, 2 Release, 3 AcqRel,
+/// 4 SeqCst).
+pub const OrderRule = enum {
+    None,
+    /// `order` is not Release or AcqRel.
+    Load,
+    /// `order` is not Acquire or AcqRel.
+    Store,
+    /// Any order from 0 to 4.
+    Exchange,
+    /// `order` is any; `fail` is not Release or AcqRel.
+    Compare,
+    /// Any order; 0 emits nothing.
+    Fence,
+
+    /// What is wrong with these constant orderings, if anything.
+    pub fn problem(self: &OrderRule, order: u8, fail: ?u8) ?OrderProblem {
+        if order > 4 { return Some(.OutOfRange) }
+        if fail is Some(f) and f > 4 { return Some(.OutOfRange) }
+        let bad = match *self {
+            .Load => order == RELEASE or order == ACQ_REL,
+            .Store => order == ACQUIRE or order == ACQ_REL,
+            .Compare => (fail ?? 0) == RELEASE or (fail ?? 0) == ACQ_REL,
+            .None | .Exchange | .Fence => false,
+        }
+        if bad { return Some(.Invalid) }
+        None
+    }
+}
+
+const ACQUIRE: u8 = 1
+const RELEASE: u8 = 2
+const ACQ_REL: u8 = 3
+
+/// What `OrderRule.problem` finds.
+pub const OrderProblem = enum {
+    /// A constant of 5 or more: "`order` is an ordering from 0 to 4".
+    OutOfRange,
+    /// A combination C++ and LLVM do not allow; a compile error at the call.
+    Invalid,
+}
+
+/// How the type of a call is decided when it differs from the declaration's.
+pub const Supplied = enum {
+    /// The declared result.
+    AsDeclared,
+    /// Computed from `T` whatever is declared: `u32` for the counts of `math.*`, `T` otherwise.
+    Computed,
+    /// The type the compile-time argument at this index names.
+    Param(u8),
+    /// `?A` for the type argument at this index.
+    OptionOfParam(u8),
+    /// The enum `E` of the variant row given as the argument at this index.
+    EnumOfRow(u8),
+}
+
+/// Every intrinsic name std declares, in the order of the specification (10.1).
+pub const Intrinsic = enum(u8) {
+    ArchCpuHas,
+    AtomicLoad,
+    AtomicStore,
+    AtomicSwap,
+    AtomicCmpxchg,
+    AtomicCmpxchgWeak,
+    AtomicAdd,
+    AtomicSub,
+    AtomicAnd,
+    AtomicOr,
+    AtomicXor,
+    AtomicMax,
+    AtomicMin,
+    AtomicFence,
+    BenchState,
+    BenchKeepAddr,
+    BuildFeature,
+    BuildPackageName,
+    BuildProgramName,
+    BuildPackageVersion,
+    BuildEmit,
+    BuildOption,
+    BuildProfile,
+    BuildGenWrite,
+    BuildGenRead,
+    BuildGenFetched,
+    CryptoSecureZero,
+    FiberSwitch,
+    FiberTlsSlot,
+    FloatSqrt,
+    FloatFma,
+    FloatFloor,
+    FloatCeil,
+    FloatTrunc,
+    FloatRound,
+    FloatRoundEven,
+    FloatAbs,
+    FloatCopysign,
+    FloatMinimum,
+    FloatMaximum,
+    HeapProcessState,
+    HeapCState,
+    HeapTlsStripe,
+    HeapLeakChecked,
+    HeapCFree,
+    HeapCMaxAlign,
+    HintLikely,
+    HintUnlikely,
+    HintAssume,
+    HintUnreachable,
+    HintPrefetchAt,
+    MathCountOnes,
+    MathLeadingZeros,
+    MathTrailingZeros,
+    MathByteSwap,
+    MathReverseBits,
+    MathValueBarrier,
+    MemLeak,
+    MemUninit,
+    MemCopy,
+    MemSet,
+    MemFromRawParts,
+    MemFromRawPartsMut,
+    MetaLit,
+    MetaIdent,
+    MetaIdentAt,
+    MetaGensym,
+    MetaConcat,
+    MetaFmt,
+    MetaName,
+    MetaAstLit,
+    MetaAstBinary,
+    MetaAstField,
+    MetaAnnotationOfType,
+    MetaAnnotationOfField,
+    MetaBuild,
+    MetaBuildVariant,
+    SysSpawnAddchdir,
+    SysCLayout,
+    SysErrnoLocation,
+    TargetArch,
+    TargetOs,
+    TargetCpu,
+    TargetIsStatic,
+    TargetHasFeature,
+    ThreadSetStackLow,
+    ValgrindRequest,
+    X86Pshufb,
+    X86Crc32cU8,
+    X86Crc32cU16,
+    X86Crc32cU32,
+    X86Crc32cU64,
+    Aarch64Tbl1,
+    Aarch64Crc32B,
+    Aarch64Crc32H,
+    Aarch64Crc32W,
+    Aarch64Crc32X,
+}
+
+/// The number of intrinsic names.
+pub const ROW_COUNT: usize = 97
+
+/// The data of one intrinsic.
+pub const IntrinsicRow = struct {
+    pub intrinsic: Intrinsic,
+    /// The `ns.name` in `@intrinsic("ns.name")`.
+    pub name: []u8,
+    /// True when the declaration must be `unsafe` (the U column), and so must its calls.
+    pub needs_unsafe: bool,
+    /// The parameters in order.
+    pub params: []Param,
+    /// The declared result.
+    pub result: Shape,
+    pub supplied: Supplied = .AsDeclared,
+    pub lowering: Lowering,
+    pub compile_time: CtRule,
+    pub type_rule: TypeRule = .Any,
+    pub order_rule: OrderRule = .None,
+    /// The CPU feature a call requires (`x86.*`, `aarch64.*`), `T1006` without it.
+    pub feature: ?[]u8 = None,
+    /// The code of the one-sentence refusal when evaluated at compile time and `Refused`.
+    pub refused_code: Code = .NotComptimeEvaluable,
+    /// The code the diagnostic table has for the refusal; adopted after the old compiler is gone.
+    pub table_refused_code: ?Code = None,
+    /// Where the specification defines it.
+    pub spec: []u8,
+    /// What it does, in one sentence.
+    pub doc: []u8,
+    /// The edge behaviour 10.1 writes down.
+    pub edge: []u8,
+
+    /// The same row for a `T` restriction.
+    pub fn types(self: IntrinsicRow, rule: TypeRule) IntrinsicRow {
+        var r = self
+        r.type_rule = rule
+        r
+    }
+
+    /// The same row with an ordering rule.
+    pub fn orders(self: IntrinsicRow, rule: OrderRule) IntrinsicRow {
+        var r = self
+        r.order_rule = rule
+        r
+    }
+
+    /// The same row with a call type the compiler supplies.
+    pub fn typed(self: IntrinsicRow, supplied: Supplied) IntrinsicRow {
+        var r = self
+        r.supplied = supplied
+        r
+    }
+
+    /// The same row requiring a CPU feature.
+    pub fn requires(self: IntrinsicRow, feature: []u8) IntrinsicRow {
+        var r = self
+        r.feature = Some(feature)
+        r
+    }
+}
+
+test "a shape accepts the type as a declaration writes it" {
+    expect Shape.OfT.matches("T", "T")
+    expect Shape.PtrMutOfT.matches("*mut T", "T")
+    expect not Shape.PtrOfT.matches("*mut T", "T")
+    expect Shape.PtrOfT.matches("*T", "T")
+    expect Shape.MutSliceOfT.matches("[]mut P", "P")
+    expect Shape.Float.matches("f32", "T")
+    expect not Shape.Bytes.matches("[]mut u8", "T")
+    expect Shape.AstExpr.matches("Ast(.Expr)", "T")
+}
+
+test "an ordering rule accepts what C++ accepts and names what it refuses" {
+    expect OrderRule.Load.problem(0, None) is None
+    expect OrderRule.Load.problem(1, None) is None
+    expect OrderRule.Load.problem(2, None) == Some(.Invalid)
+    expect OrderRule.Load.problem(3, None) == Some(.Invalid)
+    expect OrderRule.Store.problem(1, None) == Some(.Invalid)
+    expect OrderRule.Store.problem(2, None) is None
+    expect OrderRule.Compare.problem(3, Some(2)) == Some(.Invalid)
+    expect OrderRule.Compare.problem(0, Some(4)) is None
+    expect OrderRule.Exchange.problem(5, None) == Some(.OutOfRange)
+    expect OrderRule.Compare.problem(4, Some(5)) == Some(.OutOfRange)
+    expect OrderRule.Fence.problem(0, None) is None
+}
