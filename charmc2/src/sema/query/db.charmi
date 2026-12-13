@@ -66,25 +66,15 @@ import sema.query.past.past_of
 import sema.query.past.past_read
 import sema.query.past.value_bytes
 import sema.query.saved.write_table
-import sema.query.state.ABANDONED
 import sema.query.state.Body
-import sema.query.state.DONE
-import sema.query.state.EMPTY
 import sema.query.state.Frame
-import sema.query.state.GREEN
-import sema.query.state.GROUP_SHIFT
+import sema.query.state.FrameFlags
 import sema.query.state.Kept
-import sema.query.state.LOADABLE
 import sema.query.state.Local
-import sema.query.state.MEMBER
-import sema.query.state.RED
-import sema.query.state.RERUN
-import sema.query.state.ROOT
-import sema.query.state.RUNNING
 import sema.query.state.Record
-import sema.query.state.TAG
+import sema.query.state.RecordFlags
+import sema.query.state.State
 import sema.query.state.Tally
-import sema.query.state.UNKNOWN
 import sema.query.state.dedupe
 import sema.query.state.frame_id
 import sema.query.state.frame_of
@@ -180,7 +170,7 @@ pub fn Db(comptime H: type) type {
             let number = table.key_number(&self.job.ctx, key)?
             let cell = table.cell(number)?
             let node = Node.init(Q.SLOT, number)
-            if cell.state.load(.Acquire) & TAG != DONE { self.demand(node, Want.Value)? }
+            if not State.done(cell.state.load(.Acquire)) { self.demand(node, Want.Value)? }
             self.note(node.number())?
             cell.value.get().ok_or(Stop.Bug)
         }
@@ -274,11 +264,11 @@ pub fn Db(comptime H: type) type {
         /// Whether the asking computation was abandoned: its `get`s fail.
         pub(package) fn abandoned(self: &Self) bool {
             let Some(frame) = self.local.top() else { return false }
-            frame.flags.load(.Relaxed) & ABANDONED != 0
+            frame.flags().abandoned
         }
 
         /// Starts a computation of `node` on this job's stack.
-        pub(package) fn push(self: &Self, node: Node, flags: u32, group: u32) Stop!&Frame {
+        pub(package) fn push(self: &Self, node: Node, flags: FrameFlags, group: u32) Stop!&Frame {
             let limit = self.core().limits.depth
             let reads = self.reads.len().truncate(u32)
             let job = self.job.id().raw()
@@ -389,19 +379,21 @@ pub fn Db(comptime H: type) type {
             let place = self.gen.place(node)?
             loop {
                 let word = place.state.load(.Acquire)
-                let tag = word & TAG
-                if tag == DONE { return Ok() }
+                let state = State.from(word)
+                if state is .Done { return Ok() }
                 if self.abandoned() { return Err(.Stop(.Abandoned)) }
                 self.set_asking(node)
-                if tag == EMPTY {
-                    if want is .Valid and place.record.colour() != UNKNOWN { return Ok() }
-                    if place.state.compare_exchange(word, RUNNING, .AcqRel) is Ok(_) {
-                        if self.produce(node, &place, want)? { return Ok() }
-                    }
-                } else if tag == RUNNING {
-                    self.attend(node, &place, word)?
-                } else {
-                    cycle.attend_member(H, self, node, &place, word)?
+                match state {
+                    .Empty => {
+                        if want is .Valid and place.record.colour() is Some(_) { return Ok() }
+                        let running = State.Running.word()
+                        if place.state.compare_exchange(word, running, .AcqRel) is Ok(_) {
+                            if self.produce(node, &place, want)? { return Ok() }
+                        }
+                    },
+                    .Running => self.attend(node, &place, word)?,
+                    .Member(group) => cycle.attend_member(H, self, node, &place, word, group)?,
+                    .Done => {},
                 }
             }
         }
@@ -410,14 +402,14 @@ pub fn Db(comptime H: type) type {
         // as a member of a cycle this job's asking computation is not on, so the caller looks
         // again.
         fn produce(self: &Self, node: Node, place: &Place, want: Want) Stop!bool {
-            let frame = self.push(node, 0, 0) else |e| {
-                place.state.store(EMPTY, .Release)
+            let frame = self.push(node, FrameFlags.NONE, 0) else |e| {
+                place.state.store(State.Empty.word(), .Release)
                 self.fail(place.record, e)
                 return Err(e)
             }
             place.record.claim.store(frame_id(self.number, self.local.depth() - 1), .Release)
             let outcome = self.settle_on_stack(node, place.record, want)
-            let abandoned = frame.flags.load(.Relaxed) & ABANDONED != 0
+            let abandoned = frame.flags().abandoned
             if abandoned and (outcome is Ok(_) or outcome is Err(Stop.Abandoned)) {
                 return self.unwound(frame, place)
             }
@@ -425,12 +417,15 @@ pub fn Db(comptime H: type) type {
             place.record.claim.store(0, .Release)
             match outcome {
                 Ok(has_value) => {
-                    place.state.store(if has_value { DONE } else { EMPTY }, .Release)
+                    place.state.store(
+                        if has_value { State.Done.word() } else { State.Empty.word() },
+                        .Release,
+                    )
                     self.wake(place.record)
                     Ok(true)
                 },
                 Err(e) => {
-                    place.state.store(EMPTY, .Release)
+                    place.state.store(State.Empty.word(), .Release)
                     let stop = if e is .Abandoned {
                         self.job.ctx.bug("a computation that is on no cycle was abandoned")
                     } else {
@@ -466,7 +461,7 @@ pub fn Db(comptime H: type) type {
         // in its cell afterwards.
         fn settle(self: &Self, node: Node, record: &Record, want: Want) Stop!bool {
             let ops = self.gen.ops_of(node) ?? return Err(.Bug)
-            if record.colour() == UNKNOWN {
+            if record.colour() is None {
                 let Some(known) = past_of(H, self, node, record)? else {
                     self.compute(node, record, ops, None)?
                     return Ok(true)
@@ -491,7 +486,9 @@ pub fn Db(comptime H: type) type {
                 }
                 self.set_asking(read)
                 self.demand(read, .Valid)?
-                if self.gen.place(read)?.record.colour() != GREEN { return Ok(self.unverified()) }
+                if self.gen.place(read)?.record.colour() != Some(.Green) {
+                    return Ok(self.unverified())
+                }
                 if known.replay { self.reads.push(read.number())? }
             }
             Ok(true)
@@ -527,8 +524,8 @@ pub fn Db(comptime H: type) type {
                 reads,
                 diags: carry_diagnostics(H, self, known)?,
                 bytes: known.bytes,
-                flags: if known.loadable { LOADABLE } else { 0 },
-                colour: GREEN,
+                flags: RecordFlags { rerun: false, loadable: known.loadable },
+                colour: .Green,
             }
             if record.body.set(body) is Some(_) {
                 return Err(self.job.ctx.bug("a record was published twice"))
@@ -548,7 +545,7 @@ pub fn Db(comptime H: type) type {
         ) Stop!void {
             let run = ops.compute
             let fingerprint = run(self, node.key())?
-            self.publish(record, self.record_body(fingerprint, was, 0)?)?
+            self.publish(record, self.record_body(fingerprint, was, RecordFlags.NONE)?)?
             Tally.count(&self.local.tally.computed)
             Ok()
         }
@@ -559,7 +556,7 @@ pub fn Db(comptime H: type) type {
             self: &Self,
             fingerprint: Fingerprint,
             was: ?Fingerprint,
-            flags: u8,
+            flags: RecordFlags,
         ) Stop!Body {
             let frame = self.local.top() ?? return Err(.Bug)
             let reads = self.take_reads()?
@@ -569,8 +566,11 @@ pub fn Db(comptime H: type) type {
                 reads,
                 diags,
                 bytes: self.local.charge(frame, self.used()),
-                flags: if self.any_absolute(diags) { flags | RERUN } else { flags },
-                colour: if same_print(was, &fingerprint) { GREEN } else { RED },
+                flags: RecordFlags {
+                    rerun: flags.rerun or self.any_absolute(diags),
+                    loadable: flags.loadable,
+                },
+                colour: if same_print(was, &fingerprint) { .Green } else { .Red },
             })
         }
 
@@ -605,7 +605,7 @@ pub fn Db(comptime H: type) type {
         // have it (any more: a sealed generation has given its table up).
         fn load(self: &Self, node: Node, record: &Record, ops: &Ops(H)) Stop!bool {
             let body = record.body.get() ?? return Err(.Bug)
-            if body.flags & LOADABLE == 0 { return Ok(false) }
+            if not body.flags.loadable { return Ok(false) }
             let Some(bytes) = value_bytes(H, self, record) else { return Ok(false) }
             let read_back = ops.load
             read_back(self, node.key(), bytes)?
@@ -618,14 +618,14 @@ pub fn Db(comptime H: type) type {
         // on the cycle too, and looks again (false) when it is not.
         fn unwound(self: &Self, frame: &Frame, place: &Place) Stop!bool {
             let group = frame.group.load(.Relaxed)
-            let root = frame.flags.load(.Relaxed) & ROOT != 0
+            let root = frame.flags().root
             self.pop()
             place.record.claim.store(0, .Release)
             if root {
                 cycle.close(H, self, group)?
                 return Ok(true)
             }
-            place.state.store(MEMBER | (group as u64) << GROUP_SHIFT, .Release)
+            place.state.store(State.Member(group).word(), .Release)
             self.wake(place.record)
             if self.abandoned() { Err(.Abandoned) } else { Ok(false) }
         }
