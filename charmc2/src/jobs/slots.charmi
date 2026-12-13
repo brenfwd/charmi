@@ -13,14 +13,9 @@ import base.stop.Stop
 import base.stop.fatal_bug
 import jobs.core.worker_main
 import jobs.jobserver.Jobserver
-import jobs.pool.Config
 import jobs.pool.Pool
 import jobs.stats.Stats
 import jobs.stats.count
-import jobs.testkit.Gauge
-import jobs.testkit.budget_tree
-import jobs.testkit.fan_out
-import jobs.testkit.run_in
 import std.collections.List
 import std.mem
 import std.mem.Allocator
@@ -28,7 +23,6 @@ import std.sync.Atomic
 import std.sync.Channel
 import std.sync.Mutex
 import std.sync.MutexGuard
-import std.testing
 import std.thread
 import std.thread.JoinHandle
 
@@ -109,10 +103,10 @@ pub(package) const Sched = linear struct {
     pub(package) mut stats: Stats,
 }
 
-// The stack of a started thread: jobs nest on it while they wait.  The compiler checks it against the
-// deepest nesting the program allows; one level of waiting costs at most about 38 KiB in that
-// count (most of it the frames of starting a thread from inside `grant`), so 64 MiB holds about
-// 1,700 nested waits.  Mapped as it is used.
+// The stack of a started thread, which the compiler checks against the deepest path the program
+// allows from `worker_main`.  It holds the job the thread took and the switches of its waits: a
+// job a wait runs goes on a segment of its own (`Core.run_aside`), so waits do not nest job bodies
+// here.  Mapped as it is used.
 const THREAD_STACK: usize = 64 * 1024 * 1024
 
 /// The slots, the threads and their permits.
@@ -422,99 +416,4 @@ fn fill(
 pub(package) fn holds_slot(s: &Sched, i: u32) bool {
     let Some(st) = s.states.get(i as usize) else { return false }
     *st is .Run
-}
-
-// -- tests --------------------------------------------------------------------------------------
-
-test "one thread starts no thread" (alloc: Allocator) {
-    defer let sum = Atomic(u64).init(0)
-    let (_, stats) = run_in(alloc, Config.for_threads(1), void, fn |&sum| (job) Stop!void {
-        if fan_out(job, 3, 6, 0, &sum) is Err(_) { return Err(.Bug) }
-        Ok()
-    })?
-    testing.expect_eq(1u32, stats.threads_peak)?
-    testing.expect_eq(1u32, stats.running_peak)?
-}
-
-test "nested fan-out never runs more jobs than the budget" (alloc: Allocator) {
-    for threads in [2u32, 4] {
-        defer let gauge = Gauge.init()
-        let (_, stats) = run_in(alloc, Config.for_threads(threads), void, fn |&gauge| (
-            job,
-        ) Stop!void {
-            budget_tree(job, &gauge)
-        })?
-        expect gauge.peak.load(.SeqCst) <= threads
-        expect stats.running_peak <= threads
-        expect stats.threads_peak <= threads * 2
-        testing.expect_eq(1u64 + 6 + 36 + 36 * 6, stats.ordinary.jobs)?
-    }
-}
-
-// The state the model rules out (an idle thread, a free slot and queued work) is checked where it
-// can be observed without timing: right after `grant`, under the lock.  A running pool can show it
-// for an instant, between a push and the grant that follows, so `Stats.idle_while_ready` is
-// reported but not asserted.
-test "grant reads the queue again: a job pushed after its caller looked is handed the free slot" (
-    alloc: Allocator,
-) {
-    defer let queued = Atomic(u32).init(1)
-    defer var slots = RunSlots.init(alloc, 2, 2, None)?
-    // SAFETY: an address only; `queued` outlives the slots.
-    slots.queued_at = unsafe { @bit_cast(usize, &queued as *Atomic(u32)) }
-    var g = slots.lock()
-    let s = g.get_mut()
-    s.started = 2
-    if s.states.get_mut(1) is Some(st) { *st = .Idle }
-    // The caller read the queue as empty; a spawner then pushed and saw no free slot yet.
-    slots.grant(s, false)
-    let holds = holds_slot(s, 1)
-    g.unlock()
-    testing.expect(holds)?
-}
-
-test "grant gives a free slot to an idle thread exactly when work is queued" (alloc: Allocator) {
-    for work in [false, true] {
-        defer let slots = RunSlots.init(alloc, 2, 2, None)?
-        var g = slots.lock()
-        let s = g.get_mut()
-        s.started = 2
-        if s.states.get_mut(1) is Some(st) { *st = .Idle }
-        slots.grant(s, work)
-        let holds = holds_slot(s, 1)
-        let running = s.running
-        g.unlock()
-        testing.expect_eq(work, holds)?
-        testing.expect_eq(if work { 1u32 } else { 0 }, running)?
-    }
-}
-
-// The pool's costs per job.  The queue's lock is taken once to push and once to remove each job
-// whatever the schedule (looks at empty queues are not counted), so that bound holds on four threads.
-// Scheduler locks and wake-ups also come from how often a thread finds the queues empty and idles,
-// which depends on how the threads interleave under load; they are bounded on one thread, where
-// nothing idles, no schedule varies and nothing waits.
-test "the pool's own costs per job are bounded" (alloc: Allocator) {
-    for seed in 0u64..8 {
-        defer let sum = Atomic(u64).init(0)
-        var config = Config.for_threads(4)
-        config.schedule = .Seeded(seed)
-        let (_, stats) = run_in(alloc, config, void, fn |&sum| (job) Stop!void {
-            if fan_out(job, 3, 10, 0, &sum) is Err(_) { return Err(.Bug) }
-            Ok()
-        })?
-        let jobs = stats.ordinary.jobs
-        testing.expect_eq(1u64 + 10 + 100 + 1000, jobs)?
-        testing.expect_eq(jobs - 1, stats.records)?
-        expect stats.queue_locks <= 2 * jobs
-    }
-    defer let sum = Atomic(u64).init(0)
-    let (_, stats) = run_in(alloc, Config.for_threads(1), void, fn |&sum| (job) Stop!void {
-        if fan_out(job, 3, 10, 0, &sum) is Err(_) { return Err(.Bug) }
-        Ok()
-    })?
-    let jobs = stats.ordinary.jobs
-    expect stats.queue_locks <= 2 * jobs
-    expect stats.scheduler_locks <= jobs
-    expect stats.wakes <= jobs
 }

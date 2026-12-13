@@ -1,0 +1,191 @@
+// jobs.jobserver_test: the jobserver exercised with pools and child pools: tokens, budgets, progress.
+
+import base.stop.Stop
+import jobs.job.Job
+import jobs.jobserver.FIFO_NAME
+import jobs.jobserver.Jobserver
+import jobs.pool.Config
+import jobs.pool.Pool
+import jobs.testkit.Gauge
+import jobs.testkit.Session
+import jobs.testkit.churn
+import std.collections.List
+import std.env.Env
+import std.fs.File
+import std.fs.Fs
+import std.fs.OpenOptions
+import std.fs.TempDir
+import std.io.IoError
+import std.mem
+import std.mem.Allocator
+import std.testing
+import std.thread
+
+// One end of the fifo at `path`, as another process holding the pipe would open it.
+fn open_end(fs: &Fs, path: []u8, read: bool) IoError!File {
+    var opts = OpenOptions.init()
+    opts.read = read
+    opts.write = not read
+    opts.nonblocking = true
+    File.open_with(fs, path, opts)
+}
+
+// Reads every token in the pipe; how many there were.
+fn count_tokens(reader: &mut File) u32 {
+    var n: u32 = 0
+    var byte = [0u8]
+    while reader.read(&mut byte) is Ok(1) { n += 1 }
+    n
+}
+
+const CHILD_STACK: usize = 64 * 1024 * 1024
+
+// A scope of `n` jobs that each count themselves on `gauge` while they run.
+fn leaves(job: &Job, gauge: &Gauge, n: u64) Stop!void {
+    job.scope(fn |gauge, n| (s) Stop!void {
+        for k in 0..n {
+            s.spawn(fn |gauge, k| (job) Stop!void {
+                gauge.enter()
+                _ = churn(k, 2000)
+                gauge.leave()
+                job.ctx.check()
+            })?
+        }
+        Ok()
+    })
+}
+
+test "a client takes tokens only for queued work, gives every one back, and never the implicit slot" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let path = dir.join(alloc, "fifo")?
+    defer path.deinit()
+    fs.make_fifo(path.as_slice(), 0o600)?
+    // The pipe of a make that serves 4 slots: 3 tokens.
+    var reader = open_end(fs, path.as_slice(), true)?
+    errdefer reader.close()
+    var writer = open_end(fs, path.as_slice(), false)?
+    errdefer writer.close()
+    _ = writer.write("+++")?
+    var flags = List(u8).init(alloc)
+    defer flags.deinit()
+    flags.extend_from_slice("-j4 --jobserver-auth=fifo:")?
+    flags.extend_from_slice(path.as_slice())?
+    defer let session = Session.init()?
+    let js = Jobserver.join(alloc, fs, flags.as_slice())
+        ?? return Err(testing.fail("no jobserver in MAKEFLAGS"))
+    var pool = session.pool_with(alloc, Config.for_threads(4), Some(js))?
+    let gauge = Gauge.init()
+    let alone = pool.run(u64, fn (job) Stop!u64 { Ok(churn(1, 100)) })
+    let after_alone = pool.stats().tokens_taken
+    let busy = pool.run(void, fn |&gauge| (job) Stop!void { leaves(job, &gauge, 64) })
+    let taken = pool.stats().tokens_taken
+    pool.deinit()
+    let peak = gauge.peak.load(.SeqCst)
+    gauge.deinit()
+    let back = count_tokens(&mut reader)
+    reader.close()?
+    writer.close()?
+    alone?
+    busy?
+    testing.expect_eq(0u64, after_alone)?
+    testing.expect(taken > 0 and peak <= 4)?
+    testing.expect_eq(3u32, back)
+}
+
+// The child pool's `run` on a thread of its own, as a process of its own has one: a pool's caller
+// must not run on a fiber of another scheduler, and a job of the parent pool may.  The closure holds
+// no loan, so it gets the addresses of the pool and the gauge, which outlive the joined thread.
+fn run_child(alloc: Allocator, child: &mut Pool, gauge: &Gauge) Stop!void {
+    // SAFETY: addresses only, read back on the thread joined below.
+    let (pool_at, gauge_at) = unsafe {
+        (@bit_cast(usize, child as *mut Pool), @bit_cast(usize, gauge as *Gauge))
+    }
+    match thread.spawn(alloc, CHILD_STACK, fn |pool_at, gauge_at| () Stop!void {
+        // SAFETY: the pool and the gauge are borrowed by the caller, which joins this thread.
+        let (child, gauge) = unsafe {
+            (&mut *@bit_cast(*mut Pool, pool_at), &*@bit_cast(*Gauge, gauge_at))
+        }
+        child.run(void, fn |gauge| (job: &Job) Stop!void { leaves(job, gauge, 32) })
+    }) {
+        Ok(handle) => handle.join(),
+        Err((_, unrun)) => {
+            // SAFETY: the closure holds two integers.
+            unsafe { mem.leak(@type_of(unrun), unrun) }
+            Err(.OutOfMemory)
+        },
+    }
+}
+
+test "a served pool and a child pool joined to it run no more jobs at once than the budget" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let root = dir.join(alloc, "")?
+    defer root.deinit()
+    defer let session = Session.init()?
+    var flags = List(u8).init(alloc)
+    defer flags.deinit()
+    let js = Jobserver.serve(alloc, fs, root.as_slice(), 4)?
+    let made = js.makeflags(&mut flags)
+    defer var pool = session.pool_with(alloc, Config.for_threads(4), Some(js))?
+    made?
+    let child_js = Jobserver.join(alloc, fs, flags.as_slice())
+    defer var child = session.pool_with(alloc, Config.for_threads(4), child_js)?
+    let gauge = Gauge.init()
+    let ran = pool.run(void, fn |alloc, &gauge, &mut child| (job) Stop!void {
+        job.scope(fn |alloc, &gauge, &mut child| (s) Stop!void {
+            s.spawn(fn |&gauge| (job) Stop!void { leaves(job, &gauge, 32) })?
+            s.spawn(fn |alloc, &gauge, &mut child| (job) Stop!void {
+                // The child process: its own pool and thread, on the slot this job holds.
+                run_child(alloc, &mut child, &gauge)
+            })
+        })
+    })
+    // The budget is checked where it is enforced: `running_peak` is counted at the grant, under the
+    // scheduler lock.  A gauge the jobs update themselves is read outside that lock, so it is not
+    // asserted.
+    let parent_peak = pool.stats().running_peak
+    let child_peak = child.stats().running_peak
+    let child_held = child.stats().tokens_peak
+    gauge.deinit()
+    ran?
+    testing.expect(mem.starts_with(flags.as_slice(), " -j4 --jobserver-auth=fifo:"))?
+    testing.expect(parent_peak <= 4 and child_peak <= 4)?
+    // `tokens_taken` counts reads, and a token is read again after it is given back; the peak held
+    // is what the budget bounds.
+    testing.expect(child_held <= 3)
+}
+
+test "a pool progresses on its implicit slot while a foreign client keeps the only token" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let path = dir.join(alloc, FIFO_NAME)?
+    defer path.deinit()
+    let root = dir.join(alloc, "")?
+    defer root.deinit()
+    defer let session = Session.init()?
+    let js = Jobserver.serve(alloc, fs, root.as_slice(), 2)?
+    defer var pool = session.pool_with(alloc, Config.for_threads(2), Some(js))?
+    var foreign = open_end(fs, path.as_slice(), true)?
+    errdefer foreign.close()
+    var token = [0u8]
+    let took = foreign.read(&mut token)
+    let gauge = Gauge.init()
+    let ran = pool.run(void, fn |&gauge| (job) Stop!void { leaves(job, &gauge, 64) })
+    let stats = pool.stats()
+    gauge.deinit()
+    foreign.close()?
+    ran?
+    testing.expect(took is Ok(1))?
+    testing.expect_eq(0u64, stats.tokens_taken)?
+    testing.expect_eq(1u32, stats.running_peak)
+}
