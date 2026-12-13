@@ -1,0 +1,295 @@
+// index.items: what each top-level item of a file declares.
+//
+// Exports, each imported by name (`import index.items.index_items`): `index_items`,
+// `add_type_body`.
+//
+// A top-level item is one of: the `package` line, an import, a function or constant (under its
+// attributes and visibility), an `extern "c"` block, a `test`, `bench` or `fuzz`, a module-level
+// `comptime` block or macro call (deferred: `sema/decl` evaluates them), a module attribute, or
+// what the parser could not read.  Each is walked once (`index.walk`) for its scopes and the
+// declarations nested in it.
+//
+// Paths.  A function or constant is `Item(name)` under its parent: the module for a top-level
+// one, the type's declaration for a member.  A type body's members go under the declaration that
+// holds the body (`List.push` for `fn List(..) type { return struct { fn push .. } }`); when one
+// declaration holds several type bodies, the members of the first go directly under it and those
+// of the k-th under an entry `Unnamed("type", k)`.  Tests, benches and fuzz blocks are
+// `Unnamed("test" | "bench" | "fuzz", i)` at module level, numbered per word in source order;
+// closures `Unnamed("closure", i)` under the function, closure or constant that holds them; a
+// method family `Unnamed("family", i)` under its type.  A `const` in a block is `Item(name)` under
+// its function, or `Unnamed(name, k)` when the function has several block constants of that name
+// (`index.check` renames them once the item is walked).
+
+import base.decl.Segment
+import base.stop.Stop
+import base.sym.Sym
+import index.entry.BodyKind
+import index.entry.Deferred
+import index.entry.DeferredKind
+import index.entry.EntryId
+import index.entry.EntryKind
+import index.entry.Import
+import index.entry.ImportForm
+import index.entry.Member
+import index.entry.MemberKind
+import index.entry.PackageLine
+import index.entry.PathSeg
+import index.entry.TypeBody
+import index.entry.TypeBodyId
+import index.walk.MemberTask
+import index.walk.Owner
+import index.walk.Walker
+import index.walk.written_vis
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.MemberView
+import syntax.view.PathView
+import syntax.view.TestView
+
+// The numbers of the tests, benches and fuzz blocks seen so far.
+const TestCounts = struct {
+    tests: u32,
+    benches: u32,
+    fuzzes: u32,
+
+    // The next number of `kind`'s word.
+    fn take(self: &mut TestCounts, kind: EntryKind) u32 {
+        let slot = match kind {
+            .Bench => &mut self.benches,
+            .Fuzz => &mut self.fuzzes,
+            _ => &mut self.tests,
+        }
+        *slot += 1
+        *slot - 1
+    }
+}
+
+/// Walks every top-level item of the walker's file.
+pub fn index_items(w: &mut Walker) Stop!void {
+    var tests = TestCounts { tests: 0, benches: 0, fuzzes: 0 }
+    let count = w.syn.items().len
+    for i in 0..count {
+        let item = ItemId.try_from(i.truncate(u32)) ?? return Err(.Bug)
+        w.begin_item(item)
+        top_item(w, item, &mut tests)?
+        w.run(member)?
+        w.end_item()?
+    }
+    Ok()
+}
+
+// Starts the walk of one top-level item.
+fn top_item(w: &mut Walker, item: ItemId, tests: &mut TestCounts) Stop!void {
+    let root = (w.syn.items().get(item.raw() as usize) ?? return Err(.Bug)).root
+    let decl = Decl.from(w.syn, root)
+    match w.syn.kind(decl.core) {
+        .Package => package_line(w, item, decl.core)?,
+        .Import => import_item(w, item, decl.core)?,
+        .Fn => function(w, root, None, None)?,
+        .Const => constant(w, root, None, None)?,
+        .ExternBlock => extern_block(w, &decl)?,
+        .Test | .Bench | .Fuzz => test_block(w, root, tests)?,
+        .Comptime => deferred(w, item, .Comptime, root)?,
+        .Call | .BraceCall => deferred(w, item, .MacroCall, root)?,
+        .Attr => w.attr_args(&decl)?,
+        _ => w.push(.Expr(root))?,
+    }
+    Ok()
+}
+
+fn path_of(w: &mut Walker, view: &PathView) Stop!(u32, u32) {
+    let start = w.t.paths.len().truncate(u32)
+    var segments = view.segments()
+    while segments.next() is Some(tok) {
+        w.t.paths.push(PathSeg { name: w.sym(tok)?, tok: w.tok_off(tok) })?
+    }
+    Ok((start, w.t.paths.len().truncate(u32) - start))
+}
+
+fn package_line(w: &mut Walker, item: ItemId, node: Node) Stop!void {
+    let view = PathView.from(w.syn, node) ?? return Ok()
+    if w.t.package_line is Some(_) { return Ok() }
+    let (path_start, path_len) = path_of(w, &view)?
+    w.t.package_line = Some(PackageLine { item, path_start, path_len })
+    Ok()
+}
+
+fn import_item(w: &mut Walker, item: ItemId, node: Node) Stop!void {
+    let view = PathView.from(w.syn, node) ?? return Ok()
+    let form: ImportForm = if view.is_relative() {
+        .Relative
+    } else if view.is_glob() {
+        .Glob
+    } else {
+        .Path
+    }
+    let (path_start, path_len) = path_of(w, &view)?
+    var alias: ?Sym = None
+    var alias_tok: u32 = 0
+    if view.alias() is Some(tok) {
+        alias = Some(w.sym(tok)?)
+        alias_tok = w.tok_off(tok)
+    }
+    w.t.imports.push(Import { form, item, path_start, path_len, alias, alias_tok })?
+    Ok()
+}
+
+fn deferred(w: &mut Walker, item: ItemId, kind: DeferredKind, root: Node) Stop!void {
+    w.t.deferred.push(Deferred { kind, item })?
+    w.push(.Expr(root))
+}
+
+// A function under `parent` (`None`: the module), a member of `body` when it is one.
+fn function(w: &mut Walker, node: Node, parent: ?EntryId, body: ?TypeBodyId) Stop!void {
+    let decl = Decl.from(w.syn, node)
+    let view = FnView.from(w.syn, decl.core) ?? return Ok()
+    var id: ?EntryId = None
+    if view.is_family() {
+        let index = w.next_count(parent, .Family)
+        let word = w.symbols.intern("family")?
+        let segment = Segment.unnamed(word, index)
+        id = Some(w.new_entry(.Family, segment, parent, body, node, w.syn.main_token(decl.core))?)
+    } else if view.name() is Some(tok) {
+        id = Some(w.new_entry(.Fn, Segment.item(w.sym(tok)?), parent, body, node, tok)?)
+    }
+    w.function(view, id)?
+    w.attr_args(&decl)
+}
+
+// A constant under `parent`, a member of `body` when it is one.
+fn constant(w: &mut Walker, node: Node, parent: ?EntryId, body: ?TypeBodyId) Stop!void {
+    let decl = Decl.from(w.syn, node)
+    let view = ConstView.from(w.syn, decl.core) ?? return Ok()
+    var owner: Owner = .Same
+    if view.name() is Some(tok) {
+        let id = w.new_entry(.Const, Segment.item(w.sym(tok)?), parent, body, node, tok)?
+        owner = .Entry(id)
+    }
+    w.push(.Close)?
+    w.push_expr(view.value())?
+    w.push_expr(view.ty())?
+    w.push(.Open(w.open_over(.Constant, decl.core, owner)))?
+    w.attr_args(&decl)
+}
+
+// The functions of an `extern "c" { .. }` block: module-level entries, made in source order before
+// their walks are pushed.
+fn extern_block(w: &mut Walker, block: &Decl) Stop!void {
+    var members = List(Node).init(w.alloc)
+    defer members.deinit()
+    var ids = List(?EntryId).init(w.alloc)
+    defer ids.deinit()
+    var it = w.syn.list(block.core)
+    while it.next() is Some(node) {
+        members.push(node)?
+        let decl = Decl.from(w.syn, node)
+        var id: ?EntryId = None
+        if FnView.from(w.syn, decl.core) is Some(view) and view.name() is Some(tok) {
+            id = Some(w.new_entry(.ExternFn, Segment.item(w.sym(tok)?), None, None, node, tok)?)
+        }
+        ids.push(id)?
+    }
+    while members.pop() is Some(node) {
+        let id = ids.pop() ?? None
+        let decl = Decl.from(w.syn, node)
+        match FnView.from(w.syn, decl.core) {
+            Some(view) => {
+                w.function(view, id)?
+                w.attr_args(&decl)?
+            },
+            None => w.push(.Expr(node))?,
+        }
+    }
+    w.attr_args(block)
+}
+
+fn test_block(w: &mut Walker, node: Node, tests: &mut TestCounts) Stop!void {
+    let view = TestView.from(w.syn, node) ?? return Ok()
+    let kind: EntryKind = match w.syn.kind(node) {
+        .Bench => .Bench,
+        .Fuzz => .Fuzz,
+        _ => .Test,
+    }
+    let word = w.symbols.intern(kind.word())?
+    let segment = Segment.unnamed(word, tests.take(kind))
+    let id = w.new_entry(kind, segment, None, None, node, view.name())?
+    w.push(.Close)?
+    w.push_expr(view.body())?
+    if view.params() is Some(params) {
+        var found = List(Node).init(w.alloc)
+        defer found.deinit()
+        var it = params.iter()
+        while it.next() is Some(param) { found.push(param)? }
+        while found.pop() is Some(child) {
+            w.push(.Param(child))?
+        }
+    }
+    w.push(.Open(w.open_over(.Function, node, .Entry(id))))?
+    Ok()
+}
+
+/// Records the type body `node`, written inside the walker's current owner, and returns it.
+pub fn add_type_body(w: &mut Walker, node: Node) Stop!TypeBodyId {
+    let kind: BodyKind = match w.syn.kind(node) {
+        .EnumType => .Enum,
+        .UnionType => .Union,
+        .InterfaceType => .Interface,
+        _ => .Struct,
+    }
+    let owner = w.owner()
+    let index = w.next_count(owner, .Body)
+    var holder = owner
+    if index > 0 {
+        let word = w.symbols.intern("type")?
+        let segment = Segment.unnamed(word, index)
+        holder = Some(w.new_entry(.TypeBody, segment, owner, None, node, w.syn.main_token(node))?)
+    }
+    let id = TypeBodyId.try_from(w.t.bodies.len().truncate(u32)) ?? return Err(.OutOfMemory)
+    w.t.bodies.push(TypeBody { kind, item: w.item, node: w.off(node), owner, holder })?
+    Ok(id)
+}
+
+// One declaration of a type body.
+fn member(w: &mut Walker, task: MemberTask) Stop!void {
+    let decl = Decl.from(w.syn, task.node)
+    let holder = (w.t.bodies.get(task.body.raw() as usize) ?? return Err(.Bug)).holder
+    match w.syn.kind(decl.core) {
+        .Fn | .Family => function(w, task.node, holder, Some(task.body))?,
+        .Const => constant(w, task.node, holder, Some(task.body))?,
+        .FieldDecl | .Variant => field_or_variant(w, &decl, task.body)?,
+        _ => w.push(.Expr(task.node))?,
+    }
+    Ok()
+}
+
+fn field_or_variant(w: &mut Walker, decl: &Decl, body: TypeBodyId) Stop!void {
+    let view = MemberView.from(w.syn, decl.core) ?? return Ok()
+    let kind: MemberKind = if w.syn.kind(decl.core) == .Variant { .Variant } else { .Field }
+    let tok = view.name()
+    let mutable = if decl.vis() is Some(vis) { vis.is_mut() } else { false }
+    w.t.members.push(Member {
+        kind,
+        vis: written_vis(decl),
+        mutable,
+        duplicate: false,
+        name: w.sym(tok)?,
+        body,
+        node: w.off(decl.core),
+        name_tok: w.tok_off(tok),
+    })?
+    w.push_expr(view.value())?
+    if view.payload() is Some(payload) {
+        var found = List(Node).init(w.alloc)
+        defer found.deinit()
+        var it = payload
+        while it.next() is Some(ty) { found.push(ty)? }
+        while found.pop() is Some(child) {
+            w.push(.Expr(child))?
+        }
+    }
+    w.push_expr(view.ty())?
+    w.attr_args(decl)
+}
