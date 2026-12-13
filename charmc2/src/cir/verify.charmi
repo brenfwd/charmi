@@ -17,6 +17,17 @@
 //   path;
 // - every instruction carries the obligations the specification requires (`cir.oblige`).
 //
+// Given the target's layouts (`Mode.CodeGeneration`), it also checks the rules that need a size
+// (`Rule.Size`):
+//
+// - a `BitCast` is between types of equal size;
+// - every local has a type with a layout that fits the target: nothing it holds by value is
+//   compile-time-only, an interface or an opaque type (`cir.types.Types.lays_out`), and it is
+//   neither endless nor larger than the target allows.
+//
+// No rule needs an alignment: a place's alignment follows from its type, and the raw-pointer
+// operations that may be unaligned (`vec.load`, `vec.store`) say so.
+//
 // It runs after lowering in debug builds and on every fixture.  It reports; it never fails on a
 // function the builder made, whatever text that function came from.
 
@@ -40,11 +51,14 @@ import cir.oblige
 import cir.parse.parse
 import cir.program.Program
 import cir.types.Types
+import cir.typing
 import std.testing
 import types.facts.Nominals
 import types.key.NEVER
+import types.key.TypeId
 import types.key.TypeKey
 import types.kit.Kit
+import types.layout.Layouts
 
 /// Where a rule is broken.
 pub const Where = enum {
@@ -66,8 +80,17 @@ pub const Violation = struct {
 pub const Mode = enum {
     /// Any use: analysis, compile-time evaluation.
     Any,
-    /// Code generation: a call of a declaration that exists only at compile time is a violation.
-    CodeGeneration,
+    /// Code generation for the target these layouts are of: a call of a declaration that exists
+    /// only at compile time is a violation, and the rules that need a size are checked.
+    CodeGeneration(&Layouts),
+
+    /// The layouts the mode checks sizes with, if any.
+    pub fn layouts(self: &Mode) ?&Layouts {
+        match *self {
+            .Any => None,
+            .CodeGeneration(layouts) => Some(layouts),
+        }
+    }
 }
 
 /// A violation in one function of a program.
@@ -79,11 +102,14 @@ pub const ProgramViolation = struct {
 
 /// The rules `function` breaks, in the order found: the signature, then per block the
 /// instructions and the terminator, then the rules about the whole function.  Empty for a
-/// well-formed function.
-pub fn verify(ctx: &Ctx, function: &Function, types: &Types) Stop!List(Violation) {
+/// well-formed function.  With `layouts`, the target's, the rules that need a size are checked
+/// too.
+pub fn verify(ctx: &Ctx, function: &Function, types: &Types, layouts: ?&Layouts) Stop!List(
+    Violation,
+) {
     var found = List(Violation).init(ctx.alloc())
     errdefer found.deinit()
-    let verifier = Verifier { ctx, types }
+    let verifier = Verifier { ctx, types, layouts }
     verifier.signature(function, &mut found)?
     for block in function.blocks().iter() {
         ctx.check()?
@@ -92,6 +118,7 @@ pub fn verify(ctx: &Ctx, function: &Function, types: &Types) Stop!List(Violation
     verifier.groups(function, &mut found)?
     verifier.reserved(function, &mut found)?
     verifier.storage(function, &mut found)?
+    verifier.local_sizes(function, &mut found)?
     Ok(found)
 }
 
@@ -103,11 +130,11 @@ pub fn verify_program(ctx: &Ctx, program: &Program, types: &Types, mode: Mode) S
     errdefer found.deinit()
     for index in 0..program.function_count() {
         let function = program.function(index) ?? continue
-        defer var broken = verify(ctx, function, types)?
+        defer var broken = verify(ctx, function, types, mode.layouts())?
         for violation in broken.as_slice() {
             found.push(ProgramViolation { function: index, violation })?
         }
-        if mode == .Any { continue }
+        if mode is .Any { continue }
         for id in function.insts().iter() {
             if function.inst(id) is .Call(call) and
                 call.callee is .Direct(target) and
@@ -124,6 +151,8 @@ pub fn verify_program(ctx: &Ctx, program: &Program, types: &Types, mode: Mode) S
 const Verifier = struct {
     ctx: &Ctx,
     types: &Types,
+    // The target's layouts, when the rules that need a size are checked.
+    layouts: ?&Layouts,
 
     fn report(self: &Verifier, out: &mut List(Violation), rule: Rule, at: Where) Stop!void {
         out.push(Violation { rule, at })?
@@ -162,6 +191,8 @@ const Verifier = struct {
             let inst = function.inst(id)
             if check.inst(self.ctx, function, self.types, &inst)? is Some(rule) {
                 self.report(out, rule, Where.Inst(id))?
+            } else if self.resizes(function, &inst)? {
+                self.report(out, .Size, Where.Inst(id))?
             }
             self.obligations(
                 function,
@@ -186,6 +217,42 @@ const Verifier = struct {
             Site.Term(block),
             function.term_obligations(block),
             Where.Term(block),
+        )
+    }
+
+    // With layouts: true for a `BitCast` between types of different sizes, or of a type without
+    // a layout that fits.
+    fn resizes(self: &Verifier, function: &Function, inst: &Inst) Stop!bool {
+        if self.layouts is None { return Ok(false) }
+        let Inst.Cast(cast) = *inst else { return Ok(false) }
+        if cast.kind != .BitCast { return Ok(false) }
+        let from = typing.operand_type(self.ctx, function, self.types, &cast.arg)?
+        let to = typing.place_type(self.ctx, function, self.types, cast.dst)?
+        let from_size = self.size_of(from ?? return Ok(false))? ?? return Ok(true)
+        let to_size = self.size_of(to ?? return Ok(false))? ?? return Ok(true)
+        Ok(from_size != to_size)
+    }
+
+    // With layouts: every local has a type with a layout that fits the target.
+    fn local_sizes(self: &Verifier, function: &Function, out: &mut List(Violation)) Stop!void {
+        if self.layouts is None { return Ok() }
+        for local in function.locals().iter() {
+            if self.size_of(function.local(local).ty)? is None {
+                self.report(out, .Size, Where.Local(local))?
+            }
+        }
+    }
+
+    // The size of `ty` on the target; `None` without layouts, and for a type without a layout
+    // that fits.
+    fn size_of(self: &Verifier, ty: TypeId) Stop!?u64 {
+        let layouts = self.layouts ?? return Ok(None)
+        if not self.types.lays_out(self.ctx, ty)? { return Ok(None) }
+        Ok(
+            match layouts.layout(self.ctx, ty)? {
+                .Fits(layout) => Some(layout.size),
+                .TooLarge(_) | .Endless => None,
+            },
         )
     }
 
