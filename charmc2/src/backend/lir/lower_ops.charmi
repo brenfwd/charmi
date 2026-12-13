@@ -20,6 +20,7 @@ import backend.lir.inst.Operand as LirOperand
 import backend.lir.inst.TrapOp
 import backend.lir.inst.VReg
 import backend.lir.lower.Lower
+import backend.lir.lower_check
 import backend.lir.lower_const.enum_number
 import backend.lir.lower_mem
 import backend.lir.lower_mem.Val
@@ -78,27 +79,9 @@ pub fn operation(l: &mut Lower, ctx: &Ctx, id: CirInst, inst: &Inst) Stop!void {
     }
 }
 
-/// True when the `Overflow` obligation of instruction `id` is left to a trap.  Every other
-/// obligation must be proven.
+/// True when the `Overflow` obligation of instruction `id` is left to a trap.
 pub fn overflow_traps(l: &Lower, ctx: &Ctx, id: CirInst) Stop!bool {
-    var traps = false
-    for obligation in l.f.inst_obligations(id).iter() {
-        match l.proofs.get(obligation) {
-            .Proven => {},
-            .Traps => {
-                if l.f.obligation(obligation).kind != .Overflow {
-                    return Err(
-                        ctx.bug("lir.lower: an obligation other than overflow answered Traps"),
-                    )
-                }
-                traps = true
-            },
-            .Reported => return Err(
-                ctx.bug("lir.lower: a reported obligation reached code generation"),
-            ),
-        }
-    }
-    Ok(traps)
+    lower_check.traps(l, ctx, id, .Overflow)
 }
 
 // `d = &p` or the raw address of `p`.
@@ -121,6 +104,10 @@ fn slice(l: &mut Lower, ctx: &Ctx, v: &Slice) Stop!void {
     let (start, len, stride) = elements_of(l, ctx, v.of, ty)?
     let lo = if v.lo is Some(operand) { Some(int_reg(l, ctx, &operand)?) } else { None }
     let hi = if v.hi is Some(operand) { int_reg(l, ctx, &operand)? } else { len }
+    if lower_check.traps_here(l, ctx, .SliceBounds)? {
+        if lo is Some(from) { lower_check.check(l, ctx, .Slice, .Ugt, from, .Reg(hi))? }
+        lower_check.check(l, ctx, .Slice, .Ugt, hi, .Reg(len))?
+    }
     var first = start
     var count = hi
     if lo is Some(from) {
@@ -280,6 +267,17 @@ fn int_binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary, a: VReg, signed
         let site = l.trap_site(ctx, id, operator)?
         return l.b.trap_arith(op, signed, a, Some(b), site)
     }
+    match v.op {
+        .Div | .Rem => {
+            let divisor = lower_check.reg_of(l, b, class)?
+            lower_check.check_division(l, ctx, id, a, divisor, signed)?
+        },
+        .Shl | .Shr => {
+            let amount = lower_check.reg_of(l, b, class)?
+            lower_check.check_shift(l, ctx, id, amount, class.bits())?
+        },
+        _ => {},
+    }
     l.b.binary(int_op(ctx, v.op, signed)?, a, b)
 }
 
@@ -402,7 +400,19 @@ pub fn cast_kernel(
     let signed = signed_kind(from.int)
     Ok(
         match kind {
-            .IntWiden | .IntTruncate | .BoolToInt => resize(l, a, class, signed)?,
+            .IntWiden | .IntTruncate => {
+                let to_signed = signed_kind(to.int)
+                let result = resize(l, a, class, signed)?
+                if l.inst is Some(id) {
+                    lower_check.check_fit(l, ctx, id, a, result, (signed, to_signed))?
+                }
+                result
+            },
+            .BoolToInt => resize(l, a, class, signed)?,
+            .ToRange => {
+                lower_check.check_range(l, ctx, a, to_ty, signed)?
+                a
+            },
             .EnumToInt => enum_to_int(l, ctx, a, from_ty, class)?,
             .IntToFloat => {
                 let wide = lower_mem.widen(l, a, .I32, signed)?
@@ -414,7 +424,6 @@ pub fn cast_kernel(
             .BitCast => if l.b.class_of(a) == class { a } else { l.b.convert(.Bitcast, class, a)? },
             .FnToPtr |
                 .DropPromise |
-                .ToRange |
                 .FromRange |
                 .Distinct |
                 .RefToRaw |

@@ -1,4 +1,6 @@
-// backend.lir.lower_run: the interpreter's fixtures, run on the lowered code.
+// backend.crossrun.runs: the lowered code run under `backend.lir.eval` against the CIR
+// interpreter.  A directory of tests alone, allowed to import both `backend/lir` and `interp`;
+// nothing imports it.
 //
 // Exports: nothing; the module is its tests.
 //
@@ -8,19 +10,20 @@
 // (the frozen objects, the method tables, the thread-local words, the trap messages), and the
 // function is called by its calling convention: each argument's bytes are written by the pieces
 // of `backend.lir.lower_const` and handed over by the pieces of its call shape; the result is
-// gathered the same way and compared, piece by piece, with the expected value.  A trap of the
-// lowered code is an overflow: it checks no other obligation.
+// gathered the same way and compared, piece by piece, with the expected value.  Every obligation
+// is left to a trap, so the lowered code checks each (`backend.lir.lower_check`); a trap site's
+// message is one byte, its kind, which tells which kind of trap stopped a run.
 //
 // A line is not run, and is counted by why, when:
-// - it expects a trap other than an overflow: every other obligation is proven or reported
-//   before code generation (the `report` lines), and the compile-time quotas are the
-//   interpreter's;
+// - it expects a failure no obligation describes (a dead or uninitialized read, a quota of the
+//   interpreter, ...), which only compile-time evaluation detects;
 // - code generation refuses its function (a call of the host);
 // - an argument or the result holds an address, which the comparison cannot match;
 // - the run calls a function outside the program, which only the interpreter's host provides.
 
 import backend.abi.parts.Part
 import backend.abi.runtime
+import backend.abi.runtime.TrapKind
 import backend.abi.shape.CallShape
 import backend.abi.vtable.TableLayout
 import backend.lir.eval.Eval
@@ -54,6 +57,7 @@ import interp.kit.ProgramHost
 import interp.run.Request
 import interp.run.run as interp_run
 import interp.trap.Quotas
+import interp.trap.Trap
 import std.testing
 import targets.target.Target
 import types.classify
@@ -233,7 +237,7 @@ const Oracle = struct {
 fn size_of(ctx: &Ctx, layouts: &Layouts, ty: TypeId) Stop!u64 {
     match layouts.layout(ctx, ty)? {
         .Fits(layout) => Ok(layout.size),
-        .TooLarge(_) | .Endless => Err(ctx.bug("lower_run: a type without a layout")),
+        .TooLarge(_) | .Endless => Err(ctx.bug("crossrun: a type without a layout")),
     }
 }
 
@@ -397,8 +401,63 @@ fn fill_table(ctx: &Ctx, m: &Machine, eval: &mut Eval, program: &Program, index:
 // What a call gave: the result's bytes at an address, or what stopped it.
 const Gave = enum {
     Returned(u64),
-    Trapped,
+    // The fixtures' name of the trap's kind.
+    Trapped([]u8),
     Undefined(Fault),
+}
+
+// What a line expects.
+const Expect = enum {
+    Value,
+    // A trap, by the fixtures' name of its kind.
+    Trap([]u8),
+}
+
+// The kinds the lowered code checks, by the fixtures' names (`interp.suite`); the first two are
+// both an overflow there.
+const CHECKED: [_](TrapKind, []u8) = [
+    (.Overflow, "overflow"),
+    (.Negation, "overflow"),
+    (.DivisionByZero, "divisor"),
+    (.DivisionOverflow, "division_overflow"),
+    (.Shift, "shift"),
+    (.Index, "index"),
+    (.Slice, "slice_bounds"),
+    (.RangeFit, "range_fit"),
+    (.Length, "len_eq"),
+]
+
+// The name of the trap `wants` expects; empty when it expects a value.
+fn wanted_trap(wants: Expect) []u8 {
+    if wants is .Trap(name) { return name }
+    ""
+}
+
+// The fixtures' name of the kind numbered `number`.
+fn kind_name(number: u64) []u8 {
+    for (kind, name) in &CHECKED { if kind as u64 == number { return name } }
+    "unknown"
+}
+
+// True for a trap name the lowered code checks.
+fn checked_name(text: []u8) bool {
+    for (_, name) in &CHECKED { if name == text { return true } }
+    false
+}
+
+// The fixtures' name of an interpreter's trap the lowered code checks, `None` for another.
+fn oracle_name(trap: &Trap) ?[]u8 {
+    match *trap {
+        .Overflow(_) => Some("overflow"),
+        .DivisorZero(_) => Some("divisor"),
+        .DivisionOverflow(_) => Some("division_overflow"),
+        .ShiftAmount(_) => Some("shift"),
+        .Index(_) => Some("index"),
+        .SliceBounds(_) => Some("slice_bounds"),
+        .LenEq(_) => Some("len_eq"),
+        .RangeFit(_) => Some("range_fit"),
+        _ => None,
+    }
 }
 
 // A function of the program: its number and its value.
@@ -434,7 +493,10 @@ fn call(
     if shape.result_pointer is Some(part) { put(eval, part, out)? }
     match eval.run(ctx, m.functions, f.name, fuel)? {
         .Returned => {},
-        .Trapped => return Ok(.Trapped),
+        .Trapped => {
+            let at = eval.trap_address() ?? return Ok(.Trapped("unknown"))
+            return Ok(.Trapped(kind_name(read_bits(eval, at, 1)?.truncate(u64))))
+        },
         .Undefined(fault) => return Ok(.Undefined(fault)),
     }
     if shape.result_pointer is None {
@@ -507,8 +569,7 @@ fn matches(ctx: &Ctx, m: &Machine, eval: &Eval, out: u64, expected: ValueId) !bo
     Ok(true)
 }
 
-// What `line` expects: `Some(true)` for an overflow, `Some(false)` for the value it puts in
-// `expected`; `None`, counted, when the interpreter answers with a failure the lowered code does
+// What `line` expects: a trap, or the value it puts in `expected`; `None`, counted, when the interpreter answers with a failure the lowered code does
 // not check.  The interpreter answers a `check` line, in its reference mode.
 fn want(
     ctx: &Ctx,
@@ -519,13 +580,15 @@ fn want(
     args: []ValueId,
     expected: &mut List(ValueId),
     tally: &mut Tally,
-) !?bool {
+) !?Expect {
     if line.expected.len > 0 {
-        if *(line.expected.get(0) ?? &0) == b'!' { return Ok(Some(true)) }
+        if *(line.expected.get(0) ?? &0) == b'!' {
+            return Ok(Some(.Trap(line.expected.slice(2, line.expected.len) ?? "")))
+        }
         if not values(ctx, kit, line.expected.slice(2, line.expected.len) ?? "", expected)? {
             return Err(error.Refused)
         }
-        return Ok(Some(false))
+        return Ok(Some(.Value))
     }
     let request = Request {
         entry: callee,
@@ -538,10 +601,10 @@ fn want(
     match interp_run(ctx, m.oracle.types, dyn Host(m.oracle.host), &request)? {
         .Value(done) => {
             expected.push(done.value)?
-            Ok(Some(false))
+            Ok(Some(.Value))
         },
         .Failed(failure) => {
-            if failure.trap is .Overflow(_) { return Ok(Some(true)) }
+            if oracle_name(&failure.trap) is Some(name) { return Ok(Some(.Trap(name))) }
             tally.other_trap += 1
             Ok(None)
         },
@@ -558,7 +621,7 @@ fn report(wrong: &mut List(u8), line: &Line, gave: Gave) !void {
     wrong.extend_from_slice(
         match gave {
             .Returned(_) => " but returned another value\n",
-            .Trapped => " but trapped\n",
+            .Trapped(_) => " but trapped for another reason\n",
             .Undefined(_) => " but did what LIR leaves undefined\n",
         },
     )?
@@ -587,7 +650,8 @@ fn run_line(
     tally: &mut Tally,
     wrong: &mut List(u8),
 ) !void {
-    if *(line.expected.get(0) ?? &0) == b'!' and line.expected != "! overflow" {
+    if *(line.expected.get(0) ?? &0) == b'!' and
+        not checked_name(line.expected.slice(2, line.expected.len) ?? "") {
         tally.other_trap += 1
         return Ok()
     }
@@ -627,15 +691,15 @@ fn run_line(
     }
     defer var expected = List(ValueId).init(ctx.alloc())
     let wanted = want(ctx, kit, m, line, callee, args.as_slice(), &mut expected, tally)?
-    let Some(wants_trap) = wanted else { return Ok() }
+    let Some(wants) = wanted else { return Ok() }
     if any_address(ctx, m.env, expected.as_slice())? {
         tally.address += 1
         return Ok()
     }
     let right = match gave {
         .Undefined(_) => false,
-        .Trapped => wants_trap,
-        .Returned(out) => not wants_trap and
+        .Trapped(name) => wanted_trap(wants) == name,
+        .Returned(out) => wants is .Value and
             matches(ctx, m, eval, out, *(expected.get(0) ?? return Err(error.Refused)))?,
     }
     tally.run += 1
@@ -841,7 +905,7 @@ fn lower_program(
             lowered.push(None)?
             continue
         }
-        defer var proofs = answered(ctx.alloc(), function)?
+        defer var proofs = answered(ctx.alloc(), function, true)?
         defer var defers = Defers.init(ctx.alloc(), function, .Run)?
         let (made, traps, data) = lower(ctx, env, function, &proofs, &defers)?.into_parts()
         defer traps.deinit()
@@ -856,7 +920,9 @@ fn lower_program(
         for row in traps.as_slice() {
             let site = f.trap(row.site) ?? continue
             let message = f.symbol(site.message) ?? continue
-            _ = define_zeros(ctx, eval, message.name, 0)?
+            // One byte, the kind: the run's trap address tells which site stopped it.
+            let addr = define_zeros(ctx, eval, message.name, 1)?
+            eval.mem.store(addr, 1, row.kind as u64)?
         }
         for object in data.as_slice() {
             _ = define_zeros(ctx, eval, object.name, object.size as u64)?
@@ -875,7 +941,7 @@ test "the run lines of the interpreter's fixtures give the same on the lowered c
     defer var shown = List(u8).init(alloc)
     tally.show(&mut shown)?
     let counted =
-        "run 64; not run: other traps 34, refused functions 7, addresses 0, calls outside 2, functions unchecked 0"
+        "run 73; not run: other traps 25, refused functions 7, addresses 0, calls outside 2, functions unchecked 0"
     testing.expect_eq([]u8, counted, shown.as_slice())?
 }
 
@@ -903,7 +969,7 @@ test "every function of every CIR fixture with integer and bool parameters agree
     // code generation refuses; calls of declared functions only the interpreter's host answers;
     // functions whose parameters are not all integers or `bool`, or that read addresses.
     let counted =
-        "run 264; not run: other traps 56, refused functions 96, addresses 0, calls outside 74, functions unchecked 129"
+        "run 282; not run: other traps 38, refused functions 96, addresses 0, calls outside 74, functions unchecked 129"
     testing.expect_eq([]u8, counted, shown.as_slice())?
 }
 

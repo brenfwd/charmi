@@ -18,6 +18,7 @@ import backend.lir.inst.SymbolId
 import backend.lir.inst.VReg
 import backend.lir.lower.Lower
 import backend.lir.lower.round_up
+import backend.lir.lower_check
 import backend.lir.lower_const.Leaf
 import backend.lir.lower_const.leaves
 import backend.lir.lower_rep.Info
@@ -131,7 +132,7 @@ pub fn locate(l: &mut Lower, ctx: &Ctx, place: PlaceId) Stop!Loc {
         .Behind(slot) => Addr.at(.Reg(l.b.load(.I64, .I64, .Zero, Addr.at(.Slot(slot), 0))?), 0),
     }
     var first = true
-    for step in view.path {
+    for (number, step) in view.path.enumerate() {
         // A register local's first step is its dereference, already taken above.
         if first and l.home(view.local) is .Reg {
             first = false
@@ -140,15 +141,23 @@ pub fn locate(l: &mut Lower, ctx: &Ctx, place: PlaceId) Stop!Loc {
             continue
         }
         first = false
-        at = project(l, ctx, at, ty, &step)?
+        at = project(l, ctx, at, ty, &step, (place, number.truncate(u32)))?
         ty = typing.step_type(ctx, l.env.types, ty, &step)?
             ?? return Err(ctx.bug("lir.lower: a projection without a type"))
     }
     Ok(.Mem(at))
 }
 
-// The address of `step` applied to the value of type `ty` at `at`.
-fn project(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId, step: &Projection) Stop!Addr {
+// The address of `step` applied to the value of type `ty` at `at`; `which` is the place and the
+// step's position in its path, whose obligation an index may leave to a trap.
+fn project(
+    l: &mut Lower,
+    ctx: &Ctx,
+    at: Addr,
+    ty: TypeId,
+    step: &Projection,
+    which: (PlaceId, u32),
+) Stop!Addr {
     match *step {
         .Field(index) => plus(l, at, field_offset(l, ctx, ty, index)?),
         .Payload(variant, index) => plus(l, at, payload_offset(l, ctx, ty, variant, index)?),
@@ -157,11 +166,29 @@ fn project(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId, step: &Projection) St
             plus(l, base, stride * index as u64)
         },
         .Index(local) => {
-            let (base, stride) = elements(l, ctx, at, ty)?
             let index = index_reg(l, ctx, local)?
+            let (place, number) = which
+            if lower_check.index_traps(l, ctx, place, number)? {
+                let len = length(l, ctx, at, ty)?
+                lower_check.check(l, ctx, .Index, .Uge, index, .Reg(len))?
+            }
+            let (base, stride) = elements(l, ctx, at, ty)?
             indexed(l, base, index, stride)
         },
         .Deref => Ok(Addr.at(.Reg(l.b.load(.I64, .I64, .Zero, at)?), 0)),
+    }
+}
+
+// The number of elements of the array, slice or vector of type `ty` at `at`, as a `usize`.
+fn length(l: &mut Lower, ctx: &Ctx, at: Addr, ty: TypeId) Stop!VReg {
+    match l.env.types.key(ty) {
+        .Array(array) => l.b.iconst(.I64, array.len.bit_cast(i64)),
+        .Vector(vector) => l.b.iconst(.I64, vector.lanes as i64),
+        .Slice(_) => {
+            let len_at = plus(l, at, field_offset(l, ctx, ty, 1)?)?
+            l.b.load(.I64, .I64, .Zero, len_at)
+        },
+        _ => Err(ctx.bug("lir.lower: the length of what has no elements")),
     }
 }
 
