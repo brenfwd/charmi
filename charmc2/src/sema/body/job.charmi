@@ -165,9 +165,12 @@ import sema.queries.checked.Check
 import sema.queries.checked.Checked
 import sema.queries.error_set.ErrorMember
 import sema.queries.host.Host
+import sema.queries.instance.Instance
 import sema.queries.items.ItemSyntax
 import sema.queries.key.DeclKey
+import sema.queries.key.InstanceKey
 import sema.queries.key.Item
+import sema.queries.signature.Param
 import sema.queries.signature.Signature
 import sema.queries.target.session_target
 import sema.query.db.Db
@@ -181,10 +184,13 @@ import syntax.tree.Node
 import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FnView
+import syntax.view.ParamView
 import syntax.view.TestView
 import types.display.Sites
 import types.key.FnKey
+import types.key.FnRef
 import types.key.FnValue
+import types.key.InstanceId
 import types.key.TypeId
 import types.key.VOID
 import types.key.ValueId
@@ -239,17 +245,36 @@ const Code = enum {
 
 // The check on the job's current stack.
 fn check_here(db: &Db(Host), item: Item, evaluator: dyn &Evaluator) Stop!Check {
-    let .Decl(decl) = item else { return Err(db.ctx().unimplemented("generic instances")) }
     let host = db.host()
+    let decl = match item {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
     let syntax = host.item(db.job(), decl)?
         ?? return Err(db.ctx().unimplemented("items without syntax"))
-    let code = code_of(db, decl, &syntax)?
+    let code = match item {
+        .Decl(_) => code_of(db, decl, &syntax)?,
+        .Instance(instance) => {
+            instance_code(db, instance, &syntax)? ?? return Ok(Check.failed_check())
+        },
+    }
     if code is .Bodiless { return Ok(Check { raised: &[], callees: &[], failed: false }) }
-    check_in(db, Start { decl, syntax, code, evaluator })
+    check_in(db, Start { item, decl, syntax, code, evaluator })
+}
+
+// What an instance's syntax holds: the template's function, with the types of the instance's
+// signature; `None` when that signature failed (its diagnostics are its own).
+fn instance_code(db: &Db(Host), instance: InstanceId, syntax: &ItemSyntax) Stop!?Code {
+    let found = db.get(Instance, InstanceKey.from(instance))?
+    let Some(ty) = found.ty else { return Ok(None) }
+    let Some(result) = found.sig.result else { return Ok(None) }
+    Ok(Some(.Function(Decl.from(syntax.syntax, syntax.node).core, result, ty)))
 }
 
 // What one check of a declaration starts from.
 const Start = struct {
+    /// The code checked: `decl`, or an instance of it.
+    item: Item,
     decl: DeclId,
     syntax: ItemSyntax,
     code: Code,
@@ -260,7 +285,7 @@ const Start = struct {
 // diagnostics reported.  Everything the check borrows comes from `db`, so that what it leaves may
 // be kept in the session.
 fn check_in(db: &Db(Host), start: Start) Stop!Check {
-    let Start { decl, syntax, code, evaluator } = start
+    let Start { item, decl, syntax, code, evaluator } = start
     let host = db.host()
     let module = module_of(host, decl)
         ?? return Err(db.ctx().bug("body: an item outside every module"))
@@ -277,7 +302,7 @@ fn check_in(db: &Db(Host), start: Start) Stop!Check {
     let checker = BodyChecker.init()
     var cx = Cx.init(Parts {
         db,
-        item: .Decl(decl),
+        item,
         key: host.decls.fingerprint(decl),
         syntax,
         scopes: index.scopes(syntax.item),
@@ -298,7 +323,7 @@ fn check_in(db: &Db(Host), start: Start) Stop!Check {
     cx.abandon()
     let Finished { tree, buf, check } = finished?
     if tree is Some(made) {
-        if host.pending.park(.Decl(decl), made) is Err(stop) {
+        if host.pending.park(item, made) is Err(stop) {
             buf.deinit()
             return Err(stop)
         }
@@ -363,9 +388,10 @@ fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     }
     let host = db.host()
     let Some(ty) = fn_type(db.ctx(), host.decls, host.pool, sig)? else {
-        return Err(db.ctx().unimplemented("generic functions"))
+        return Err(db.ctx().unimplemented("the definition-time check of generic functions"))
     }
-    let result = sig.result ?? return Err(db.ctx().unimplemented("generic functions"))
+    let result = sig.result
+        ?? return Err(db.ctx().unimplemented("the definition-time check of generic functions"))
     Ok(.Function(core, result, ty))
 }
 
@@ -396,19 +422,27 @@ fn function_body(
     }
     defer var params = List(Node).init(cx.scratch())
     if view.params() is Some(written) { for param in written.iter() { params.push(param)? } }
-    let params = bind_params(cx, decl, params.as_slice())?
+    let params = bind_params(cx, params.as_slice())?
     let root = body_root(cx, body, result)?
     Ok(Body { name: function_value(cx, decl, ty)?, params, result, root, closure: None })
 }
 
 // Binds each parameter to a local of the tree, of the type its signature gives.
-fn bind_params(@noescape cx: &mut Cx, decl: DeclId, params: []Node) Stop!Run(LocalId) {
+fn bind_params(@noescape cx: &mut Cx, params: []Node) Stop!Run(LocalId) {
     var first: ?LocalId = None
-    for (at, param) in params.enumerate() {
-        let ty = param_type(cx, decl, at)?
+    var count: u32 = 0
+    var comptime_seen: usize = 0
+    for param in params {
         let Some(declared) = cx.declared(param) else {
             return Err(cx.ctx().bug("body: a parameter the index did not declare"))
         }
+        if is_comptime(cx, param)? {
+            let value = instance_argument(cx, comptime_seen)?
+            comptime_seen += 1
+            cx.bind(declared, .Const(value))?
+            continue
+        }
+        let ty = param_type(cx, count as usize)?
         let name = cx.source().scopes.local(declared).name
         let origin = cx.origin(param)
         let local = cx.local(Local {
@@ -420,19 +454,47 @@ fn bind_params(@noescape cx: &mut Cx, decl: DeclId, params: []Node) Stop!Run(Loc
             mutable: false,
         })?
         if first is None { first = Some(local) }
+        count += 1
         cx.bind(declared, .Local(local))?
     }
     let Some(start) = first else { return Ok(Run(LocalId).empty()) }
-    Ok(Run(LocalId).init(start, params.len.truncate(u32)))
+    Ok(Run(LocalId).init(start, count))
+}
+
+// Whether the parameter `param` is a `comptime` one.
+fn is_comptime(cx: &Cx, param: Node) Stop!bool {
+    let syn = cx.source().syntax
+    let view = ParamView.from(syn, Decl.from(syn, param).core)
+        ?? return Err(cx.ctx().bug("body: a parameter without its node"))
+    Ok(view.is_comptime())
+}
+
+// The argument of the checked instance's `n`th compile-time parameter.
+fn instance_argument(cx: &Cx, n: usize) Stop!ValueId {
+    let .Instance(instance) = cx.item() else {
+        return Err(cx.ctx().bug("body: a compile-time parameter outside an instance"))
+    }
+    let args = cx.host().pool.instance_key(instance).args
+    let Some(value) = args.get(n) else {
+        return Err(cx.ctx().bug("body: an instance without an argument for its parameter"))
+    }
+    Ok(*value)
 }
 
 // The type the signature of `decl` gives its parameter `at`.
-fn param_type(cx: &Cx, decl: DeclId, at: usize) Stop!TypeId {
-    let sig = cx.db().get(Signature, DeclKey.from(decl))?
-    let Some(param) = sig.params.get(at) else {
-        return Err(cx.ctx().bug("body: a parameter the signature does not have"))
+fn param_type(cx: &Cx, at: usize) Stop!TypeId {
+    let found: ?TypeId = match cx.item() {
+        .Decl(decl) => written_type(cx.db().get(Signature, DeclKey.from(decl))?.params, at),
+        .Instance(instance) => {
+            written_type(cx.db().get(Instance, InstanceKey.from(instance))?.sig.params, at)
+        },
     }
-    param.ty.ok_or(cx.ctx().unimplemented("generic functions"))
+    found.ok_or(cx.ctx().unimplemented("generic functions"))
+}
+
+// The type of parameter `at` of `params`; `None` when it depends on a compile-time parameter.
+fn written_type(params: []Param, at: usize) ?TypeId {
+    if params.get(at) is Some(param) { param.ty } else { None }
 }
 
 // The body block checked against `result`, as the code of one function.
@@ -447,7 +509,11 @@ fn body_root(@noescape cx: &mut Cx, body: Node, result: TypeId) Stop!NodeId {
 // The function reference `decl` defines, of type `ty`.
 fn function_value(cx: &Cx, decl: DeclId, ty: TypeId) Stop!ValueId {
     let host = cx.host()
-    host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue { ty, target: .Decl(decl) }))
+    let target: FnRef = match cx.item() {
+        .Decl(_) => .Decl(decl),
+        .Instance(instance) => .Instance(instance),
+    }
+    host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue { ty, target }))
 }
 
 // The reference of the nullary function a constant's initializer or a test runs as.
