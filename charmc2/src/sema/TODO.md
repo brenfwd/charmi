@@ -96,7 +96,8 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
 - Equality and ordering of aggregates are calls of derived members; a derived member is a real function whose
   tree is made without syntax.
 - Closures are checked inside the enclosing body job; `body`'s result holds one CIR function per closure.
-- `const_value`'s key is (item, slot): slot 0 a constant's initializer, slot N the N-th default.
+- `const_value`'s key is (item, `Slot`): `Value` (a constant's initializer, an instance's value),
+  `Default(N)`, `Discriminant(N)`, `AttrArg(attr, arg)`, `Expr(node)` (any other compile-time position).
 - The checker's context, and the interface through which `pattern`, `errset` and `closure` call back into the
   checker, live in a directory of their own below them, `sema/ctx` (contract to be written with `body`'s
   design).
