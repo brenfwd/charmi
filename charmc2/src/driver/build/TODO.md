@@ -95,9 +95,10 @@ N0001 on `TargetOs`:
   `std.collections.small::check_inline_and_spill`), 2 "compile-time parameters typed by another parameter"
   (`std.collections::dedup_by`: a call that infers a closure bound), 38 N0001 on members of type functions
   (`std.collections::List.from_slice`: `T` of the type function is not in scope in the signature).
+- `sema/entry`: `main(env: &Env) !void` and T0501 for a non-`pub` `main` or `main() !void` (installed words: note "`main` must be `pub`" / "`main` without parameters must return `i32` or `void`, not `main.Error!void` (take `env: Env` to return `!void`)") are not done: T0501 needs a way to report from outside a query (the report merges only query buffers and the graph buffer), and the `Env` form needs the error text of rule 8 (a `format` method, variant docs: no docs query exists yet).
 - `sema/errset` + `sema/decl` (inferred sets, `!T`): done (`error_set`, the set's shape, `.InferredSet` bodies, `?`/`Err`/tail widening); the `main` of `examples/01_hello.charmi` now checks as far as `println` (method macros).  What is left is in `sema/errset/TODO.md`.
-- `sema/body` loops: 27 "for over arrays, slices and iterators" (`std.bench::config`; `examples/07_arrays_slices.charmi`).
-- `sema/body` calls: 47 "a built-in constructor of this name" (`std.collections::List.sort_by`), 13 "the
+- `sema/body` loops: done for arrays, slices, lists, iterators, `iter()` and `.enumerate()` (`sema/body/foreach.charmi`); left: drains (`next(self: Self)`), patterns beyond names and flat tuples, `for try`, `inline for`.
+- `sema/body` calls: type values written in a body are done (`typevalue.charmi`); 24 "the compile-time-only built-in types" now stop first (`std.collections::List.sort_by`: `Range(..)` constants, `sema/consteval`), 13 "the
   default of an associated constant" (`std.io::OpError.format`), 1 "an associated item named as a value"
   (`std.time.tzif::interval_at`), 10 "type declarations written as values" (`std.sync.cancel::Cancel.cancel`),
   2 "types written as values" (`std.heap.gpa::Gpa.allocator`).

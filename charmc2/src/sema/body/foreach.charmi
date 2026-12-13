@@ -1,0 +1,577 @@
+// sema.body.foreach: `for pattern in iterable { .. }` over arrays, slices, lists and iterators.
+//
+// Exports, each imported by name (`import sema.body.foreach.foreach_value`): `foreach_value`,
+// `iterates_values`.
+//
+// The forms of 05:37-39, each written with the nodes of `sema.tt` (the precedent is rustc's
+// desugaring of `for` over `IntoIterator`, done here on typed nodes instead of syntax):
+//
+//   array, slice      a `ForRange` of a hidden `usize` counter over `0..xs.len`; each round binds
+//                     the pattern to a copy of `xs[counter]` (to `&mut xs[counter]` for `&mut xs`)
+//   a list            the slice its `as_slice()` (`as_mut_slice()` for `&mut`) returns, as above
+//   an iterator       a type with `next(self: &mut Self) ?X`: a hidden `var` holds it (`&mut it`
+//                     borrows the named iterator instead) and `loop { let x = it.next() ?? break;
+//                     .. }` runs the body
+//   `iter()` types    the iterator `v.iter()` (`v.iter_mut()` for `&mut v`) returns, as above
+//   `.enumerate()`    the iterable's own form with a `usize` round number bound beside the item;
+//                     the pattern is `(i, x)`
+//
+// A pattern is a name, `_`, or a tuple of them over a tuple item.  A drain (`next(self: Self)`) and
+// any other pattern are not implemented yet.  A value that fits no form is T0001 with the
+// installed compiler's words.
+
+import base.stop.Stop
+import cir.inst.BinaryOp
+import cir.inst.BorrowKind
+import diag.diagnostic.message_of
+import sema.body.callee.direct_call
+import sema.body.method.receiver_node
+import sema.body.place.borrow_of
+import sema.body.place.load
+import sema.body.place.through_derefs
+import sema.body.words.Report
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.member.MemberKey
+import sema.queries.member.Step
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.AssignOp
+import sema.tt.node.Block
+import sema.tt.node.Break
+import sema.tt.node.Const
+import sema.tt.node.Field
+import sema.tt.node.ForRange
+import sema.tt.node.Index
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Loop
+import sema.tt.node.OrElse
+import sema.tt.node.Use
+import sema.tt.tree.Local
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.view.CallView
+import syntax.view.FieldView
+import syntax.view.ForView
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.F64
+import types.key.I32
+import types.key.IntValue
+import types.key.NEVER
+import types.key.TypeId
+import types.key.USIZE
+import types.key.VOID
+
+// The words of the installed compiler for a value no form iterates.
+const NOT_ITERABLE_HELP =
+    "a `for` loop iterates over an integer range `a..b`, an array `[N]T` (by value), a slice `[]T`, a `List` named by a path (`for x in xs`), `&xs` / `&mut xs` of an array, a value with an `iter()` method (`iter_mut()` for `&mut v`), an iterator (a type with `next(self: &mut Self) ?X`, or `&mut it`), or a drain (`next(self: Self)` returning an enum `Item(X, Self)` / `Done(D)`)"
+
+// What a loop over a sequence or an iterator is made of.
+const Parts = struct {
+    pattern: Node,
+    body: Node,
+    /// The iterated expression, without `&`, `&mut`, parentheses and `.enumerate()`.
+    source: Node,
+    /// `Read`, or the exclusive borrow `&mut xs` takes.
+    access: Access,
+    /// `.enumerate()`: the pattern is `(round, item)`.
+    counted: bool,
+}
+
+// The item and the round number a loop's body sees, as the nodes that produce them.
+const Round = struct {
+    item: NodeId,
+    item_ty: TypeId,
+    /// `Some` where the loop counts: a read of the round number.
+    number: ?NodeId,
+}
+
+// A method of a value's type, called on a place: the call and whether it took `&mut self`.
+const Called = struct {
+    call: NodeId,
+    exclusive: bool,
+}
+
+/// True when `at`, a `for`, iterates something other than a range: this module's loop.
+pub fn iterates_values(cx: &Cx, at: Node) bool {
+    let syn = cx.source().syntax
+    let Some(view) = ForView.from(syn, at) else { return false }
+    if view.is_inline() or view.is_try() { return false }
+    let Some(iterable) = view.iterable() else { return false }
+    syn.kind(unparen(cx, iterable)) != .Range
+}
+
+/// `for pattern in iterable { .. }` over a sequence or an iterator, converted to `want`.
+pub fn foreach_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(parts) = parts_of(cx, at) else { return cx.error_node(at) }
+    let made = each(cx, at, &parts)?
+    cx.convert(made, want)
+}
+
+// The syntax of the loop; `None` for a `for` the parser left incomplete.
+fn parts_of(cx: &Cx, at: Node) ?Parts {
+    let syn = cx.source().syntax
+    let view = ForView.from(syn, at)?
+    let pattern = view.pattern()?
+    let body = view.body()?
+    var source = unparen(cx, view.iterable()?)
+    var counted = false
+    if enumerated(cx, source) is Some(base) {
+        source = unparen(cx, base)
+        counted = true
+    }
+    var access = Access.Read
+    if syn.kind(source) == .RefMut {
+        access = Access.Borrow(BorrowKind.Exclusive)
+        source = unparen(cx, syn.child(source, 0)?)
+    } else if syn.kind(source) == .Ref {
+        source = unparen(cx, syn.child(source, 0)?)
+    }
+    Some(Parts { pattern, body, source, access, counted })
+}
+
+// The `xs` of `xs.enumerate()`.
+fn enumerated(cx: &Cx, at: Node) ?Node {
+    let syn = cx.source().syntax
+    let call = CallView.from(syn, at)?
+    let callee = call.callee()?
+    let field = FieldView.from(syn, callee)?
+    if syn.token_text(field.name()) != "enumerate" { return None }
+    for _ in call.args() { return None }
+    field.base()
+}
+
+// `at` without the parentheses around it.
+fn unparen(cx: &Cx, at: Node) Node {
+    let syn = cx.source().syntax
+    var inner = at
+    while syn.kind(inner) == NodeKind.Paren { inner = syn.child(inner, 0) ?? return inner }
+    inner
+}
+
+// The statements that run the loop, as one block of type `void`.
+fn each(@noescape cx: &mut Cx, at: Node, p: &Parts) Stop!NodeId {
+    let place = cx.place(p.source, p.access)?
+    let ty = cx.tree().ty(place)
+    if ty == ERROR { return cx.error_node(at) }
+    defer var stmts = List(NodeId).init(cx.scratch())
+    let (target, derefs) = peel(cx, ty)
+    let looped = match cx.pool().type_key(target) {
+        .Array(array) => {
+            let holder = anchor(cx, p.source, place, derefs, &mut stmts)?
+            sequence(cx, at, p, holder, array.of, &mut stmts)?
+        },
+        .Slice(slice) => {
+            let holder = anchor(cx, p.source, place, derefs, &mut stmts)?
+            sequence(cx, at, p, holder, slice.of, &mut stmts)?
+        },
+        _ => iterable(cx, at, p, place, &mut stmts)?,
+    }
+    if cx.tree().ty(looped) == ERROR { return Ok(looped) }
+    stmts.push(looped)?
+    cx.node(VOID, at, .Block(Block { stmts: stmts.as_slice(), tail: None, is_unsafe: false }))
+}
+
+// The type under every reference of `ty` and how many references that is.
+fn peel(cx: &Cx, ty: TypeId) (TypeId, u32) {
+    var level = ty
+    var count: u32 = 0
+    while cx.pool().type_key(level) is .Ref(reference) {
+        level = reference.to
+        count += 1
+    }
+    (level, count)
+}
+
+// The array or slice `place` names, dereferenced `derefs` times; a value given storage (`Temp`) is
+// first kept in a hidden local, so the loop reads it once.
+fn anchor(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    derefs: u32,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    var base = place
+    if cx.tree().node(place) is .Temp(value) {
+        let ty = cx.tree().ty(place)
+        let kept = hidden(cx, at, ty, false)?
+        stmts.push(cx.made(VOID, .Let(Let { local: kept, init: value }))?)?
+        base = cx.node(ty, at, .Local(kept))?
+    }
+    through_derefs(cx, at, base, derefs)
+}
+
+// A local the checker makes.
+fn hidden(@noescape cx: &mut Cx, at: Node, ty: TypeId, mutable: bool) Stop!LocalId {
+    let origin = cx.origin(at)
+    cx.local(Local {
+        name: None,
+        ty,
+        syntax: None,
+        source: origin.source,
+        kind: .Hidden,
+        mutable
+    })
+}
+
+// The loop over the elements of the array or slice place `holder`.
+fn sequence(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    holder: NodeId,
+    element: TypeId,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    let counter = hidden(cx, at, USIZE, false)?
+    let label = cx.enter_loop(.For, at, Expect.infer())?
+    defer var round = List(NodeId).init(cx.scratch())
+    let number = read_local(cx, at, counter)?
+    let item = element_item(cx, at, p, holder, number, element)?
+    let bound = bind_round(
+        cx,
+        at,
+        p,
+        Round { item, item_ty: cx.tree().ty(item), number: Some(number) },
+        &mut round,
+    )
+    let body = cx.block(p.body, Expect.init(VOID, Why.rule(.Tail)))
+    _ = cx.leave_loop()?
+    bound?
+    round.push(body?)?
+    let inner = cx.made(VOID, .Block(Block {
+        stmts: round.as_slice(),
+        tail: None,
+        is_unsafe: false
+    }))?
+    let lo = usize_node(cx, at, 0)?
+    let hi = cx.made(USIZE, .Len(holder))?
+    cx.node(VOID, at, .ForRange(ForRange {
+        label,
+        counter,
+        lo,
+        hi,
+        body: inner,
+        inclusive: false
+    }))
+}
+
+// The element `holder[number]` as the item a round binds: a read of it, or `&mut` it.
+fn element_item(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    holder: NodeId,
+    number: NodeId,
+    element: TypeId,
+) Stop!NodeId {
+    let place = cx.node(element, p.source, .Index(Index { base: holder, index: number }))?
+    if p.access is .Borrow(kind) {
+        return borrow_of(cx, p.source, place, kind, true)
+    }
+    load(cx, at, place)
+}
+
+// A read of the hidden local `local`.
+fn read_local(@noescape cx: &mut Cx, at: Node, local: LocalId) Stop!NodeId {
+    let ty = cx.tree().local(local).ty
+    let place = cx.node(ty, at, .Local(local))?
+    cx.node(ty, at, .Load(Load { place, mode: Use.Copy }))
+}
+
+// The `usize` constant `n`.
+fn usize_node(@noescape cx: &mut Cx, at: Node, n: u128) Stop!NodeId {
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: USIZE, bits: n }))?
+    cx.node(USIZE, at, .Const(Const { value, decl: None }))
+}
+
+// The loop over something that is no array or slice: an iterator, a list, a value with `iter()`.
+fn iterable(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    place: NodeId,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    let ty = cx.tree().ty(place)
+    let exclusive = p.access is .Borrow(_)
+    if has_method(cx, ty, "next")? {
+        let cursor = if exclusive {
+            borrow_of(cx, p.source, place, BorrowKind.Exclusive, true)?
+        } else {
+            starting_value(cx, p.source, place)?
+        }
+        return iterator(cx, at, p, cursor, stmts)
+    }
+    let slicer = if exclusive { "as_mut_slice" } else { "as_slice" }
+    if called(cx, p.source, place, slicer)? is Some(found) {
+        let slice = found.call
+        let holder_ty = cx.tree().ty(slice)
+        let .Slice(key) = cx.pool().type_key(holder_ty) else { return not_iterable(cx, at, p, ty) }
+        let kept = hidden(cx, at, holder_ty, false)?
+        stmts.push(cx.made(VOID, .Let(Let { local: kept, init: slice }))?)?
+        let holder = cx.node(holder_ty, at, .Local(kept))?
+        return sequence(cx, at, p, holder, key.of, stmts)
+    }
+    let walker = if exclusive { "iter_mut" } else { "iter" }
+    if called(cx, p.source, place, walker)? is Some(found) {
+        return iterator(cx, at, p, found.call, stmts)
+    }
+    not_iterable(cx, at, p, ty)
+}
+
+// The value a loop over the iterator at `place` starts from: a value given storage is the value
+// itself, any other place is read.
+fn starting_value(@noescape cx: &mut Cx, at: Node, place: NodeId) Stop!NodeId {
+    if cx.tree().node(place) is .Temp(value) { return Ok(value) }
+    load(cx, at, place)
+}
+
+// Whether the type `ty` has a method `name` (through references).
+fn has_method(@noescape cx: &mut Cx, ty: TypeId, name: []u8) Stop!bool {
+    let sym = cx.ctx().symbols.intern(name)?
+    let found = cx.member(MemberKey { ty, name: sym, on_type: false })?
+    Ok(found.found is .Method(_))
+}
+
+// The call `place.name()` of a method taking no arguments; `None` when the type has no such method.
+fn called(@noescape cx: &mut Cx, at: Node, place: NodeId, name: []u8) Stop!?Called {
+    let sym = cx.ctx().symbols.intern(name)?
+    let ty = cx.tree().ty(place)
+    let found = cx.member(MemberKey { ty, name: sym, on_type: false })?
+    let .Method(decl) = found.found else { return Ok(None) }
+    let exclusive = leading_form(found.steps) == Some(Step.BorrowMut)
+    let receiver = receiver_node(cx, at, place, found.steps, name)?
+    if cx.tree().ty(receiver) == ERROR { return Ok(None) }
+    let call = direct_call(cx, at, decl, Some(receiver), &[], Expect.infer())?
+    Ok(Some(Called { call, exclusive }))
+}
+
+// How the method's receiver is taken, after the dereferences.
+fn leading_form(steps: []Step) ?Step {
+    for step in steps { if step != .Deref { return Some(step) } }
+    None
+}
+
+// The loop `loop { let item = cursor.next() ?? break; .. }` over the iterator value `init`.
+fn iterator(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    init: NodeId,
+    stmts: &mut List(NodeId),
+) Stop!NodeId {
+    let ty = cx.tree().ty(init)
+    if ty == ERROR { return Ok(init) }
+    let cursor = hidden(cx, at, ty, true)?
+    stmts.push(cx.made(VOID, .Let(Let { local: cursor, init }))?)?
+    let counter = hidden(cx, at, USIZE, true)?
+    if p.counted {
+        let zero = usize_node(cx, at, 0)?
+        stmts.push(cx.made(VOID, .Let(Let { local: counter, init: zero }))?)?
+    }
+    let label = cx.enter_loop(.For, at, Expect.infer())?
+    defer var round = List(NodeId).init(cx.scratch())
+    let item = next_item(cx, at, p, cursor, label)?
+    if cx.tree().ty(item) == ERROR {
+        _ = cx.leave_loop()?
+        return Ok(item)
+    }
+    var number: ?NodeId = None
+    if p.counted {
+        number = Some(count_round(cx, at, counter, &mut round)?)
+    }
+    let bound = bind_round(
+        cx,
+        at,
+        p,
+        Round { item, item_ty: cx.tree().ty(item), number },
+        &mut round,
+    )
+    let body = cx.block(p.body, Expect.init(VOID, Why.rule(.Tail)))
+    _ = cx.leave_loop()?
+    bound?
+    round.push(body?)?
+    let inner = cx.made(VOID, .Block(Block {
+        stmts: round.as_slice(),
+        tail: None,
+        is_unsafe: false
+    }))?
+    cx.node(VOID, at, .Loop(Loop { label, body: inner }))
+}
+
+// The next item of the iterator in the local `cursor`: `cursor.next() ?? break`.  T0001 for a type
+// whose `next` fits no protocol.
+fn next_item(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    cursor: LocalId,
+    label: LabelId,
+) Stop!NodeId {
+    let ty = cx.tree().local(cursor).ty
+    let place = cx.node(ty, at, .Local(cursor))?
+    let Some(found) = called(cx, p.source, place, "next")? else {
+        return not_iterable(cx, at, p, ty)
+    }
+    if not found.exclusive { return Err(cx.unimplemented("for over a drain")) }
+    let result = cx.tree().ty(found.call)
+    let .Option(item_ty) = cx.pool().type_key(result) else { return not_iterable(cx, at, p, ty) }
+    let leave = cx.made(NEVER, .Break(Break { label, value: None }))?
+    cx.node(item_ty, at, .OrElse(OrElse { operand: found.call, alt: leave }))
+}
+
+// The round number of an iterator loop: a copy of the counter, which then goes up by one.
+fn count_round(
+    @noescape cx: &mut Cx,
+    at: Node,
+    counter: LocalId,
+    round: &mut List(NodeId),
+) Stop!NodeId {
+    let number = hidden(cx, at, USIZE, false)?
+    let current = read_local(cx, at, counter)?
+    round.push(cx.made(VOID, .Let(Let { local: number, init: current }))?)?
+    let place = cx.node(USIZE, at, .Local(counter))?
+    let one = usize_node(cx, at, 1)?
+    round.push(cx.made(VOID, .AssignOp(AssignOp { op: BinaryOp.AddWrap, place, value: one }))?)?
+    read_local(cx, at, number)
+}
+
+// Binds the loop's pattern to the round's nodes, appending the statements to `round`.
+fn bind_round(
+    @noescape cx: &mut Cx,
+    at: Node,
+    p: &Parts,
+    r: Round,
+    round: &mut List(NodeId),
+) Stop!void {
+    if not p.counted { return bind_item(cx, at, p.pattern, r.item_ty, r.item, round) }
+    let syn = cx.source().syntax
+    let (Some(first), Some(second)) = (syn.child(p.pattern, 0), syn.child(p.pattern, 1)) else {
+        return Err(cx.unimplemented("an enumerated `for` whose pattern is no pair"))
+    }
+    if syn.kind(p.pattern) != .Tuple or syn.child(p.pattern, 2) is Some(_) {
+        return Err(cx.unimplemented("an enumerated `for` whose pattern is no pair"))
+    }
+    let number = r.number
+        ?? return Err(cx.ctx().bug("foreach: a counted loop without a round number"))
+    bind_item(cx, at, first, USIZE, number, round)?
+    bind_item(cx, at, second, r.item_ty, r.item, round)
+}
+
+// Binds `pattern` to `value`, a node of type `ty` read once.
+fn bind_item(
+    @noescape cx: &mut Cx,
+    at: Node,
+    pattern: Node,
+    ty: TypeId,
+    value: NodeId,
+    round: &mut List(NodeId),
+) Stop!void {
+    if cx.source().syntax.kind(pattern) == .Tuple {
+        return bind_tuple(cx, at, pattern, ty, value, round)
+    }
+    bind_leaf(cx, pattern, ty, value, round)
+}
+
+// Binds a name pattern, or drops the value for `_`.
+fn bind_leaf(
+    @noescape cx: &mut Cx,
+    pattern: Node,
+    ty: TypeId,
+    value: NodeId,
+    round: &mut List(NodeId),
+) Stop!void {
+    match cx.source().syntax.kind(pattern) {
+        .Name => {
+            let local = named_local(cx, pattern, ty)?
+            round.push(cx.made(VOID, .Let(Let { local, init: value }))?)?
+        },
+        .Underscore => round.push(value)?,
+        _ => return Err(cx.unimplemented("this pattern in a `for` over a sequence or an iterator")),
+    }
+    Ok()
+}
+
+// Binds the names of the tuple pattern `pattern` to the fields of the tuple `value`.
+fn bind_tuple(
+    @noescape cx: &mut Cx,
+    at: Node,
+    pattern: Node,
+    ty: TypeId,
+    value: NodeId,
+    round: &mut List(NodeId),
+) Stop!void {
+    let .Tuple(parts) = cx.pool().type_key(ty) else {
+        return Err(cx.unimplemented("a tuple pattern over an item that is no tuple"))
+    }
+    defer var kids = List(Node).init(cx.scratch())
+    for child in cx.source().syntax.children(pattern) { kids.push(child)? }
+    let whole = hidden(cx, at, ty, false)?
+    round.push(cx.made(VOID, .Let(Let { local: whole, init: value }))?)?
+    var at_field: u32 = 0
+    for child in kids.as_slice() {
+        let field_ty = *(parts.get(at_field as usize)
+            ?? return Err(cx.unimplemented("a tuple pattern of another length")))
+        let base = cx.node(ty, at, .Local(whole))?
+        let place = cx.node(field_ty, at, .Field(Field { base, index: at_field }))?
+        at_field += 1
+        if cx.source().syntax.kind(child) == .Underscore { continue }
+        let read = load(cx, at, place)?
+        bind_leaf(cx, child, field_ty, read, round)?
+    }
+    Ok()
+}
+
+// The local the name pattern `pattern` declares, of type `ty`.
+fn named_local(@noescape cx: &mut Cx, pattern: Node, ty: TypeId) Stop!LocalId {
+    let origin = cx.origin(pattern)
+    let Some(declared) = cx.declared(pattern) else {
+        return Err(cx.ctx().bug("foreach: a name the index did not declare"))
+    }
+    let made = cx.local(Local {
+        name: Some(cx.source().scopes.local(declared).name),
+        ty,
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: .Named,
+        mutable: false
+    })?
+    cx.bind(declared, .Local(made))?
+    Ok(made)
+}
+
+// The type a compile-time number takes where nothing decides: how the diagnostic names it.
+fn with_default_type(ty: TypeId) TypeId {
+    if ty == COMPTIME_INT { return I32 }
+    if ty == COMPTIME_FLOAT { return F64 }
+    ty
+}
+
+// T0001: the iterated value fits no form.
+fn not_iterable(@noescape cx: &mut Cx, at: Node, p: &Parts, ty: TypeId) Stop!NodeId {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, with_default_type(ty))?
+    let message = message_of(
+        alloc,
+        fmt("cannot iterate over a value of type `{}`", shown).to_string(alloc),
+    )
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(p.source),
+        label: "not an array, slice or range",
+        message,
+        help: Some(NOT_ITERABLE_HELP),
+    }
+    report.send(cx)
+    cx.error_node(at)
+}
