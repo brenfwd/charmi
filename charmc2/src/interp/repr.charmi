@@ -1,0 +1,444 @@
+// interp.repr: how the interpreter holds a value of each type.
+//
+// Exports, each imported by name (`import interp.repr.Reprs`): `Reprs`, `Repr`, `Shape`, `Scalar`,
+// `ScalarKind`, `TagShape`, `Env`, `HANDLE_BYTES`.
+//
+// A type the target can hold has exactly the target's layout, asked from the host.  The types
+// that exist only at compile time have none: `type`, `comptime_int`, `comptime_float` and the
+// code types are held as a handle, the `ValueId` of the interned value, in 4 bytes aligned to 4;
+// and a struct, tuple, array, enum, option or error union that holds one by value is laid out
+// here: fields in declaration order with C's padding, an enum as its tag at offset 0 and a
+// payload area at the largest payload alignment, never a niche.  Nothing observes this layout: a
+// value of such a type never reaches run time.
+//
+// A `Repr` is computed once per type and evaluation.  It follows the types a type holds by value
+// (never a pointer), so the depth of the computation is the depth of a type's nesting.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.types.Types
+import interp.host.Host
+import interp.host.Mode
+import interp.trap.Halt
+import std.testing
+import types.key.DynMode
+import types.key.FloatKind
+import types.key.IntKind
+import types.key.TypeId
+import types.key.TypeKey
+import types.layout.Elements
+import types.layout.Layout
+import types.layout.Niche
+import types.layout.Sized
+
+/// The bytes of a handle: a `ValueId`.
+pub const HANDLE_BYTES: u8 = 4
+
+// How deep types may hold types by value.
+const NESTING: u32 = 64
+
+/// What the interpreter works in: the job, the session's types, the host and the mode.
+pub const Env = struct {
+    pub ctx: &Ctx,
+    pub types: Types,
+    pub host: dyn &Host,
+    pub mode: Mode,
+    /// The bytes of a pointer of the target: 4 or 8.
+    pub word: u8,
+}
+
+/// The kinds of one machine value.
+pub const ScalarKind = enum(u8) {
+    /// Not one machine value.
+    None,
+    Bool,
+    Uint,
+    Sint,
+    F32,
+    F64,
+    /// A reference, a raw pointer or a function value.
+    Ptr,
+    /// The `ValueId` of a compile-time-only value.
+    Handle,
+}
+
+/// One machine value: its kind and its bytes (0 for `None`).
+pub const Scalar = struct {
+    pub kind: ScalarKind,
+    pub bytes: u8,
+
+    /// No machine value.
+    pub const NONE: Scalar = Scalar { kind: .None, bytes: 0 }
+
+    /// True for a machine value.
+    pub fn is_some(self: &Scalar) bool { self.kind != .None }
+
+    /// The width in bits.
+    pub fn bits(self: &Scalar) u32 { (self.bytes as u32) * 8 }
+}
+
+/// An enum, option or error union with a stored tag: the tag's bytes at offset 0, every payload
+/// at `payload`.
+pub const TagShape = struct {
+    pub bytes: u8,
+    pub payload: u64,
+}
+
+/// What a value is made of.
+pub const Shape = enum {
+    /// Nothing: no bytes.
+    Zst,
+    /// One machine value: `Repr.scalar`.
+    Scalar,
+    /// A pointer at offset 0 and a `usize` length at offset 8.
+    Slice,
+    /// A view: the data pointer at offset 0, the table's pointer last.
+    View(DynMode),
+    /// The offset of each field, as declared.
+    Fields([]u64),
+    Array(Elements),
+    Tagged(TagShape),
+    /// `?T` of a type with a niche: the payload at offset 0; `None` is the niche's pattern.
+    Niched(Niche),
+    /// A vector: the lane's scalar and the number of lanes; a mask is a `Bool` lane.
+    Vector(Scalar, u32),
+    /// A `@repr(c)` enum: the discriminant, as `Repr.scalar`.
+    Discriminant,
+}
+
+/// How the interpreter holds a value of one type.
+pub const Repr = struct {
+    pub size: u64,
+    pub align: u32,
+    /// The machine value of a `Scalar` or `Discriminant` shape.
+    pub scalar: Scalar,
+    pub shape: Shape,
+    /// What a value counts against the memory limit: its size, or one byte per element for an
+    /// array of zero-sized elements.
+    pub footprint: u64,
+    /// Laid out here: the type holds a handle by value.
+    pub private: bool,
+
+    fn zst() Repr {
+        Repr { size: 0, align: 1, scalar: Scalar.NONE, shape: .Zst, footprint: 0, private: false }
+    }
+
+    fn of_scalar(kind: ScalarKind, bytes: u8) Repr {
+        Repr {
+            size: bytes as u64,
+            align: bytes as u32,
+            scalar: Scalar { kind, bytes },
+            shape: .Scalar,
+            footprint: bytes as u64,
+            private: kind == .Handle,
+        }
+    }
+}
+
+const ReprError = enum {
+    @from(Halt, Stop, AllocError) Halted(Halt),
+    StackExhausted,
+}
+
+/// The representations of the types of one evaluation.  Linear: freed with `deinit`.
+pub const Reprs = linear struct {
+    known: Map(TypeId, Repr),
+
+    /// No representation yet.
+    pub fn init(alloc: Allocator) Reprs { Reprs { known: Map(TypeId, Repr).init(alloc) } }
+
+    /// Frees the table.
+    pub fn deinit(self: Reprs) void {
+        let Reprs { known } = self
+        known.deinit()
+    }
+
+    /// How a value of `ty` is held.
+    pub fn get(self: &mut Reprs, env: &Env, ty: TypeId) Halt!Repr {
+        if self.known.get(&ty) is Some(found) { return Ok(*found) }
+        match self.build(env, ty) {
+            Ok(repr) => Ok(repr),
+            Err(e) => match e {
+                .Halted(halt) => Err(halt),
+                .StackExhausted => Err(.Stopped(env.ctx.bug("interp: a type nested too deep"))),
+            },
+        }
+    }
+
+    @recursive(max_depth = NESTING)
+    fn build(self: &mut Reprs, env: &Env, ty: TypeId) ReprError!Repr {
+        if self.known.get(&ty) is Some(found) { return Ok(*found) }
+        let repr = self.derive(env, ty)?
+        _ = self.known.insert(ty, repr)?
+        Ok(repr)
+    }
+
+    @recursive(max_depth = NESTING)
+    fn derive(self: &mut Reprs, env: &Env, ty: TypeId) ReprError!Repr {
+        let ctx = env.ctx
+        match env.types.key(ty) {
+            .Type | .ComptimeInt | .ComptimeFloat | .Code(_) => Ok(
+                Repr.of_scalar(.Handle, HANDLE_BYTES),
+            ),
+            .Void | .Never => Ok(Repr.zst()),
+            .Range(range) => self.build(env, range.of),
+            .Units(units) => self.build(env, units.number),
+            .Tuple(elems) => {
+                defer var parts = List(Repr).init(ctx.alloc())
+                for elem in elems { parts.push(self.build(env, elem)?)? }
+                self.aggregate(env, ty, parts.as_slice(), false)
+            },
+            .Array(array) => {
+                let elem = self.build(env, array.of)?
+                if not elem.private { return self.from_target(env, ty, Some(elem)) }
+                let size = elem.size.saturating_mul(array.len)
+                let shape = Shape.Array(Elements { stride: elem.size, len: array.len })
+                Ok(Repr {
+                    size,
+                    align: elem.align,
+                    scalar: Scalar.NONE,
+                    shape,
+                    footprint: size,
+                    private: true,
+                })
+            },
+            .Option(of) => {
+                let payload = self.build(env, of)?
+                if not payload.private { return self.from_target(env, ty, None) }
+                Ok(tagged(1, &[payload]))
+            },
+            .ErrorUnion(sides) => {
+                let ok = self.build(env, sides.ok)?
+                let err = self.build(env, sides.err)?
+                if not ok.private and not err.private { return self.from_target(env, ty, None) }
+                Ok(tagged(1, &[ok, err]))
+            },
+            .Nominal(_) => self.nominal(env, ty),
+            .Bool |
+                .Int(_) |
+                .Float(_) |
+                .Ref(_) |
+                .Ptr(_) |
+                .Slice(_) |
+                .Fn(_) |
+                .Vector(_) |
+                .Dyn(_) => self.from_target(env, ty, None),
+            .SelfType => Err(.Halted(.Stopped(ctx.bug("interp: a value of the type `Self`")))),
+        }
+    }
+
+    @recursive(max_depth = NESTING)
+    fn nominal(self: &mut Reprs, env: &Env, ty: TypeId) ReprError!Repr {
+        let ctx = env.ctx
+        let shape = env.types.facts.shape(ctx, ty)?
+        defer var parts = List(Repr).init(ctx.alloc())
+        match shape {
+            .Struct(found) => {
+                for field in found.fields { parts.push(self.build(env, field.ty)?)? }
+                self.aggregate(env, ty, parts.as_slice(), false)
+            },
+            .Union(members) => {
+                for member in members { parts.push(self.build(env, member.ty)?)? }
+                self.aggregate(env, ty, parts.as_slice(), true)
+            },
+            .Closure(found) => {
+                for capture in found.captures {
+                    parts.push(self.build(env, capture.ty)?)?
+                }
+                self.aggregate(env, ty, parts.as_slice(), false)
+            },
+            .Enum(found) => {
+                var private = false
+                for case in found.cases {
+                    let Some(payload) = case.payload else { continue }
+                    let part = self.build(env, payload)?
+                    private = private or part.private
+                    parts.push(part)?
+                }
+                if not private { return self.from_target(env, ty, None) }
+                let tag: u8 = if found.cases.len <= 0x100 {
+                    1
+                } else if found.cases.len <= 0x1_0000 {
+                    2
+                } else {
+                    4
+                }
+                Ok(tagged(tag, parts.as_slice()))
+            },
+            .Distinct(found) => self.build(env, found.base),
+            .ErrorSet(_) => self.from_target(env, ty, None),
+            .Interface(_) | .Opaque => Err(
+                .Halted(.Stopped(ctx.bug("interp: a value of an interface or an opaque type"))),
+            ),
+        }
+    }
+
+    // A struct, tuple, closure or union of `parts`: the target's layout unless one is private.
+    fn aggregate(
+        self: &mut Reprs,
+        env: &Env,
+        ty: TypeId,
+        parts: []Repr,
+        overlaid: bool,
+    ) ReprError!Repr {
+        var private = false
+        for part in parts { private = private or part.private }
+        if not private { return self.from_target(env, ty, None) }
+        var offsets = List(u64).init(env.ctx.alloc())
+        errdefer offsets.deinit()
+        var end: u64 = 0
+        var align: u32 = 1
+        for part in parts {
+            let at = if overlaid { 0 } else { align_up(end, part.align) }
+            offsets.push(at)?
+            end = if overlaid { end.max(part.size) } else { at.saturating_add(part.size) }
+            align = align.max(part.align)
+        }
+        let size = align_up(end, align)
+        // The offsets live as long as the job: a representation never leaves its evaluation.
+        let kept: []u64 = offsets.leak()
+        Ok(Repr {
+            size,
+            align,
+            scalar: Scalar.NONE,
+            shape: if size == 0 { Shape.Zst } else { Shape.Fields(kept) },
+            footprint: size,
+            private: true,
+        })
+    }
+
+    // The representation of a type the target lays out; `elem` is the element of an array.
+    fn from_target(self: &mut Reprs, env: &Env, ty: TypeId, elem: ?Repr) ReprError!Repr {
+        let ctx = env.ctx
+        let sized = env.host.layout(ctx, ty)?
+        let Sized.Fits(layout) = sized else {
+            return Err(.Halted(.Stopped(ctx.bug("interp: a value of a type without a size"))))
+        }
+        let base = env.types.base(ctx, ty)?
+        let key = env.types.key(base)
+        var footprint = layout.size
+        if key is .Array(array) and layout.size == 0 and elem is Some(of) {
+            footprint = array.len.saturating_mul(of.footprint.max(1))
+        }
+        let (scalar, shape) = self.shape_of(env, key, &layout)?
+        Ok(Repr {
+            size: layout.size,
+            align: layout.align,
+            scalar,
+            shape,
+            footprint,
+            private: false
+        })
+    }
+
+    fn shape_of(self: &mut Reprs, env: &Env, key: TypeKey, layout: &Layout) ReprError!(
+        Scalar,
+        Shape,
+    ) {
+        let word = env.word
+        match layout.parts {
+            .Empty => Ok(
+                if key is .Array(array) {
+                    (Scalar.NONE, Shape.Array(Elements { stride: 0, len: array.len }))
+                } else {
+                    (Scalar.NONE, Shape.Zst)
+                },
+            ),
+            .Scalar(_) => {
+                let scalar = match key {
+                    .Bool => Scalar { kind: .Bool, bytes: 1 },
+                    .Int(kind) => int_scalar(kind),
+                    .Float(kind) => float_scalar(kind),
+                    .Ref(_) | .Ptr(_) | .Fn(_) => Scalar { kind: .Ptr, bytes: word },
+                    _ => {
+                        // A `@repr(c)` enum: its discriminant, unsigned.
+                        let scalar = Scalar { kind: .Uint, bytes: layout.size.truncate(u8) }
+                        return Ok((scalar, Shape.Discriminant))
+                    },
+                }
+                Ok((scalar, Shape.Scalar))
+            },
+            .Vector(vector) => {
+                let .Vector(of) = key else {
+                    return Err(
+                        .Halted(.Stopped(env.ctx.bug("interp: a vector layout of another type"))),
+                    )
+                }
+                let lane = match env.types.key(of.of) {
+                    .Bool => Scalar { kind: .Bool, bytes: 1 },
+                    .Int(kind) => int_scalar(kind),
+                    .Float(kind) => float_scalar(kind),
+                    _ => return Err(
+                        .Halted(.Stopped(env.ctx.bug("interp: a vector of no lane type"))),
+                    ),
+                }
+                Ok((Scalar.NONE, Shape.Vector(lane, vector.lanes)))
+            },
+            .Fields(fields) => Ok(
+                match key {
+                    .Slice(_) => (Scalar.NONE, Shape.Slice),
+                    .Dyn(view) => (Scalar.NONE, Shape.View(view.mode)),
+                    _ => (Scalar.NONE, Shape.Fields(fields.offsets)),
+                },
+            ),
+            .Array(elements) => Ok((Scalar.NONE, Shape.Array(elements))),
+            .Tagged(tag) => {
+                let bytes = match env.types.key(tag.tag) {
+                    .Int(kind) => (kind.bits() / 8).truncate(u8),
+                    _ => 1,
+                }
+                Ok((Scalar.NONE, Shape.Tagged(TagShape { bytes, payload: tag.payload })))
+            },
+            .Niched(niche) => Ok((Scalar.NONE, Shape.Niched(niche))),
+        }
+    }
+}
+
+fn align_up(value: u64, align: u32) u64 {
+    let mask = (align as u64) -% 1
+    value.saturating_add(mask) & ~mask
+}
+
+fn int_scalar(kind: IntKind) Scalar {
+    Scalar {
+        kind: if kind.signed() { .Sint } else { .Uint },
+        bytes: (kind.bits() / 8).truncate(u8)
+    }
+}
+
+fn float_scalar(kind: FloatKind) Scalar {
+    match kind {
+        .F32 => Scalar { kind: .F32, bytes: 4 },
+        .F64 => Scalar { kind: .F64, bytes: 8 },
+    }
+}
+
+// A private enum: a tag of `tag` bytes and the payloads `parts`.
+fn tagged(tag: u8, parts: []Repr) Repr {
+    var payload_size: u64 = 0
+    var align: u32 = tag as u32
+    var payload_align: u32 = 1
+    for part in parts {
+        payload_size = payload_size.max(part.size)
+        payload_align = payload_align.max(part.align)
+    }
+    align = align.max(payload_align)
+    let payload = align_up(tag as u64, payload_align)
+    let size = align_up(payload.saturating_add(payload_size), align)
+    Repr {
+        size,
+        align,
+        scalar: Scalar.NONE,
+        shape: .Tagged(TagShape { bytes: tag, payload }),
+        footprint: size,
+        private: true,
+    }
+}
+
+test "a handle is private, a private enum is its tag and its payloads" {
+    let handle = Repr.of_scalar(.Handle, HANDLE_BYTES)
+    expect handle.private and handle.size == 4
+    let option = tagged(1, &[handle])
+    expect option.size == 8 and option.align == 4
+    if option.shape is .Tagged(tag) { testing.expect_eq(4u64, tag.payload)? }
+}
