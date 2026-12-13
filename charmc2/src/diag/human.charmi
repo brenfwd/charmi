@@ -19,11 +19,14 @@
 // The gutter is as wide as the largest line number shown.  Lines are shown with every tab as four
 // spaces, and carets are placed by the columns the text before them takes (`diag.width`).  A
 // primary span is underlined with `^`, any other with `-`; the label text follows after one space.
-// Lines of one file that are not next to each other are separated by `...` when more than one line
-// lies between them, by the line itself when exactly one does.  A label in another file than the
-// primary one starts a new part headed `::: path:line:col`.  A span over several lines is
-// underlined on its first line, up to the end of that line.  Two labels on one line get one row of
-// markers each, the left one first.  No colour.
+// Lines of one file that are not next to each other: up to two lines between them are shown, more
+// are replaced by `...` (probed).  Labels on one line share one row of markers, the rightmost label
+// after its markers and the others hung below (probed with two labels).
+//
+// Choices the installed compiler never exercises, kept here: a label in another file than the
+// primary one starts a new part headed `::: path:line:col`; a span over several lines is underlined
+// on its first line, up to the end of that line; three or more labels on one line hang below
+// right to left, as `rustc` does; warnings after the 50th error are dropped (probed).  No colour.
 
 import base.stop.Stop
 import diag.diagnostic.Placed
@@ -41,6 +44,9 @@ import source.files.Files
 import source.lines.ColUnit
 import source.span.Span
 import std.heap
+
+// Lines between two shown lines that are shown as well; more are replaced by `...`.
+const MAX_SHOWN_GAP: u32 = 2
 
 /// The process exit status of a compile that produced `finished`: 1 with errors, else 0.
 pub fn exit_status(finished: &Finished) u8 { if finished.failed() { 1 } else { 0 } }
@@ -186,27 +192,41 @@ fn render_excerpt(out: &mut List(u8), files: &Files, part: []Mark, gutter: usize
     push_rule(out, gutter)?
     push_byte(out, b'\n')?
     var shown: u32 = 0
-    for m in part {
-        if m.line != shown {
-            render_gap(out, files, shown, m, gutter)?
-            render_line(out, files, m, gutter)?
-            shown = m.line
-        }
-        render_markers(out, &m, gutter)?
+    var at: usize = 0
+    while at < part.len {
+        let first = *(part.get(at) ?? break)
+        let end = line_end(part, at)
+        render_gap(out, files, shown, first, gutter)?
+        render_line(out, files, first, gutter)?
+        render_markers(out, part.slice(at, end) ?? break, gutter)?
+        shown = first.line
+        at = end
     }
     Ok()
 }
 
-// Between the previous shown line and `next`: nothing when adjacent, the line between when there is
-// exactly one, `...` when more.
+// The index after the last mark of `part` that is on the line of `part[at]`.
+fn line_end(part: []Mark, at: usize) usize {
+    let line = (part.get(at) ?? return at).line
+    var end = at + 1
+    while end < part.len {
+        if (part.get(end) ?? return end).line != line { return end }
+        end += 1
+    }
+    end
+}
+
+// Between the previous shown line and `next`: nothing when adjacent, the lines between when there
+// are at most `MAX_SHOWN_GAP`, one `...` row when more.
 fn render_gap(out: &mut List(u8), files: &Files, shown: u32, next: Mark, gutter: usize) Stop!void {
     if shown == 0 or next.line <= shown + 1 { return Ok() }
-    if next.line == shown + 2 {
-        var between = next
-        between.line = shown + 1
-        return render_line(out, files, between, gutter)
+    if next.line - shown - 1 > MAX_SHOWN_GAP { return push(out, "...\n") }
+    var between = next
+    for line in (shown + 1)..next.line {
+        between.line = line
+        render_line(out, files, between, gutter)?
     }
-    push(out, "...\n")
+    Ok()
 }
 
 // `N | text`, the line number right-aligned in the gutter, tabs expanded.
@@ -224,14 +244,69 @@ fn render_line(out: &mut List(u8), files: &Files, m: Mark, gutter: usize) Stop!v
     push_byte(out, b'\n')
 }
 
-// `  | <indent><^^^^ or ----> label`.
-fn render_markers(out: &mut List(u8), m: &Mark, gutter: usize) Stop!void {
+// The rows under one shown line.  All markers share one row, the label of the rightmost after its
+// markers; the labels of the others hang below, each on its own row, the rightmost first, with a
+// `|` above it for every label still to come:
+//
+// ```text
+//   |       ------  ^^ borrow of a mutably borrowed value
+//   |       |
+//   |       mutable borrow of `v` created here
+// ```
+fn render_markers(out: &mut List(u8), marks: []Mark, gutter: usize) Stop!void {
     push_rule(out, gutter)?
     push_byte(out, b' ')?
-    push_repeat(out, b' ', m.indent as usize)?
-    push_repeat(out, if m.primary { b'^' } else { b'-' }, m.width as usize)?
-    if m.text.len > 0 {
+    var column: u32 = 0
+    for m in marks {
+        push_repeat(out, b' ', (m.indent - column) as usize)?
+        push_repeat(out, if m.primary { b'^' } else { b'-' }, m.width as usize)?
+        column = m.indent + m.width
+    }
+    let last = marks.get(marks.len - 1) ?? return Ok()
+    if last.text.len > 0 {
         push_byte(out, b' ')?
+        push(out, last.text)?
+    }
+    push_byte(out, b'\n')?
+    let hung = marks.slice(0, marks.len - 1) ?? return Ok()
+    render_hung(out, hung, gutter)
+}
+
+// The connector row and then one row per labelled mark of `hung`, right to left.
+fn render_hung(out: &mut List(u8), hung: []Mark, gutter: usize) Stop!void {
+    var count = 0usize
+    for m in hung { if m.text.len > 0 { count += 1 } }
+    if count == 0 { return Ok() }
+    render_hung_row(out, hung, hung.len, None, gutter)?
+    var at = hung.len
+    while at > 0 {
+        at -= 1
+        let m = *(hung.get(at) ?? break)
+        if m.text.len == 0 { continue }
+        render_hung_row(out, hung, at, Some(m), gutter)?
+    }
+    Ok()
+}
+
+// A row with a `|` under each labelled mark of `hung[..before]`, then `label`'s text under its own.
+fn render_hung_row(
+    out: &mut List(u8),
+    hung: []Mark,
+    before: usize,
+    label: ?Mark,
+    gutter: usize,
+) Stop!void {
+    push_rule(out, gutter)?
+    push_byte(out, b' ')?
+    var column: u32 = 0
+    for (i, m) in hung.enumerate() {
+        if i >= before or m.text.len == 0 { continue }
+        push_repeat(out, b' ', (m.indent - column) as usize)?
+        push_byte(out, b'|')?
+        column = m.indent + 1
+    }
+    if label is Some(m) {
+        push_repeat(out, b' ', (m.indent - column) as usize)?
         push(out, m.text)?
     }
     push_byte(out, b'\n')
