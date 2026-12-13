@@ -23,7 +23,7 @@ SOURCES = os.path.join(PACKAGE, "src")
 OUT_DIR = os.path.join(ROOT, "build", "next")
 BINARY = os.path.join(OUT_DIR, "charmc")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
-CHECKS = ("layers.py", "clean.py")
+CHECKS = ("layers.py", "clean.py", "foundations.py")
 USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint"
 
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
@@ -85,7 +85,7 @@ def cmd_test(argv: list[str]) -> int:
 
 
 def cmd_lint(argv: list[str]) -> int:
-    """The two tests that need no compiler: layering and clean room."""
+    """The tests that need no compiler: layering, clean room, and `unsafe` only in the foundations."""
     return max(run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) for name in CHECKS)
 
 

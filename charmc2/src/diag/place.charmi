@@ -1,0 +1,142 @@
+// diag.place: makes a built diagnostic absolute and copies it out of the job's memory.
+//
+// Exports, each imported by name (`import diag.place.place`): `place`, `Anchor`.
+//
+// Merging a buffer into the session does two things to each diagnostic: every relative position
+// becomes a position in a file (the declaration's current file and first byte plus the offset),
+// and every slice is copied into the session's memory, so nothing the session holds points into a
+// job's arena.
+
+import base.ctx.Scratch
+import base.stop.Stop
+import base.store.Store
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Edit
+import diag.diagnostic.Fix
+import diag.diagnostic.Label
+import diag.diagnostic.Placed
+import diag.diagnostic.Pos
+import diag.diagnostic.Safety
+import diag.keep.keep_text
+import diag.severity.Severity
+import source.files.FileId
+import source.span.Span
+import std.testing.expect
+
+/// Where a declaration is now: its file and the offset of its first byte.
+pub const Anchor = struct {
+    /// the file holding the declaration
+    pub file: FileId,
+    /// the offset of the declaration's first byte
+    pub start: u32,
+}
+
+/// `d` with absolute positions and its own copy of every text, in `alloc`, with `severity`.
+/// A relative position without an anchor is an internal error (`Bug`).
+pub fn place(
+    alloc: Allocator,
+    @noescape d: &Diagnostic,
+    anchor: ?Anchor,
+    severity: Severity,
+) Stop!Placed {
+    let rule = match d.rule {
+        Some(name) => Some(keep_text(alloc, name)?),
+        None => None,
+    }
+    let help = match d.help {
+        Some(text) => Some(keep_text(alloc, text)?),
+        None => None,
+    }
+    Ok(Placed {
+        code: d.code,
+        severity,
+        rule,
+        message: keep_text(alloc, d.message)?,
+        primary: place_label(alloc, &d.primary, anchor)?,
+        labels: place_labels(alloc, d.labels, anchor)?,
+        notes: place_notes(alloc, d.notes)?,
+        help,
+        fixes: place_fixes(alloc, d.fixes, anchor)?,
+    })
+}
+
+fn span_of(pos: &Pos, anchor: ?Anchor) Stop!Span {
+    match *pos {
+        .Abs(span) => Ok(span),
+        .Rel(offsets) => {
+            let at = anchor ?? return Err(.Bug)
+            let lo = at.start.checked_add(offsets.lo) ?? return Err(.Bug)
+            let hi = at.start.checked_add(offsets.hi) ?? return Err(.Bug)
+            Ok(Span { file: at.file, lo, hi })
+        },
+    }
+}
+
+fn place_label(alloc: Allocator, @noescape label: &Label(Pos), anchor: ?Anchor) Stop!Label(Span) {
+    Ok(Label(Span) { at: span_of(&label.at, anchor)?, text: keep_text(alloc, label.text)? })
+}
+
+fn place_labels(alloc: Allocator, @noescape labels: []Label(Pos), anchor: ?Anchor) Stop![]Label(
+    Span,
+) {
+    var out = List(Label(Span)).init_capacity(alloc, labels.len)?
+    errdefer out.deinit()
+    for label in labels { out.push(place_label(alloc, &label, anchor)?)? }
+    Ok(out.leak())
+}
+
+fn place_notes(alloc: Allocator, @noescape notes: [][]u8) Stop![][]u8 {
+    var out = List([]u8).init_capacity(alloc, notes.len)?
+    errdefer out.deinit()
+    for note in notes { out.push(keep_text(alloc, note)?)? }
+    Ok(out.leak())
+}
+
+fn place_fixes(alloc: Allocator, @noescape fixes: []Fix(Pos), anchor: ?Anchor) Stop![]Fix(Span) {
+    var out = List(Fix(Span)).init_capacity(alloc, fixes.len)?
+    errdefer out.deinit()
+    for fix in fixes { out.push(place_fix(alloc, &fix, anchor)?)? }
+    Ok(out.leak())
+}
+
+fn place_fix(alloc: Allocator, @noescape fix: &Fix(Pos), anchor: ?Anchor) Stop!Fix(Span) {
+    var edits = List(Edit(Span)).init_capacity(alloc, fix.edits.len)?
+    errdefer edits.deinit()
+    for edit in fix.edits {
+        edits.push(Edit(Span) {
+            at: span_of(&edit.at, anchor)?,
+            replacement: keep_text(alloc, edit.replacement)?,
+        })?
+    }
+    let title = keep_text(alloc, fix.title)?
+    Ok(Fix(Span) { title, safety: fix.safety, edits: edits.leak() })
+}
+
+test "placing takes the space of its texts and lists, and no more" (backing: Allocator) {
+    defer var scratch = Scratch.init(backing)?
+    var b = Builder.init(
+        scratch.allocator(),
+        .TypeMismatch,
+        Pos.rel(0, 3),
+        "here",
+        "mismatched types",
+    )
+    b.label(Pos.rel(4, 6), "this")
+    b.label(Pos.rel(7, 9), "that")
+    b.note("first note")
+    b.note("second")
+    b.help("try this")
+    b.fix_replace("Replace it", Safety.MachineApplicable, Pos.rel(0, 3), "abc")
+    let d = b.finish()
+    defer let store = Store.init()
+    let anchor = Anchor { file: FileId.MIN, start: 10 }
+    let placed = place(store.allocator(), &d, Some(anchor), Severity.Error)?
+    expect placed.labels.len == 2 and placed.notes.len == 2 and placed.fixes.len == 1
+    let texts: usize = 4 + 16 + 4 + 4 + 10 + 6 + 8 + 10 + 3
+    let lists = 2 * Label(Span).size + 2 * ([]u8).size + Fix(Span).size + Edit(Span).size
+    // Each of the four lists may start after up to 7 bytes of padding.
+    let padding: usize = 4 * 7
+    let used = store.used()
+    expect used >= texts + lists and used <= texts + lists + padding
+}
