@@ -201,11 +201,20 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 
 ## Part 2, body-ops (M1).  Needs: part 1
 
-- `ops.charmi`: unary and binary operators by operand class (integers, floats, bool, raw pointers, `distinct`
-  operator sets and `.secret`, units), comparisons (T0006), `and`/`or`/`not`, wrapping and saturating operators,
-  `**` repetition, compile-time folding and literal adoption.
-- `cast.charmi`: `as` (03:194, T0402) and the conversions of 3.6 for `distinct` types and units.
-- Acceptance: fixtures per operator class and per `as` row; the reject cases T0006, T0402, T0401, T1101-T1104.
+- [x] `ops.charmi`: unary and binary operators by operand class (integers, floats, bool, raw pointers, `distinct`
+  operator sets and `.secret`, units), comparisons (T0006), `and`/`or`/`not`, wrapping operators (saturation is
+  the `saturating_*` methods, part 5), `**` repetition (`a ** N` of any array; `Repeat` holds the array, lowered
+  by `sema.lower.expr.repeat`), compile-time folding and literal adoption (`ops`, `opsets`, `opdiag`, `fold`,
+  `operand`, `units`; the literal-to-`distinct` row with T1103 in `convert`; unit naming in `answers`).
+- [x] `cast.charmi`: `as` (03:194, T0402) and the conversions of 3.6 for `distinct` types and units.
+- [x] Acceptance: fixtures `ops_ints`, `ops_other` (per operator class), `distinct` (operator sets, units,
+  secrets), `cast` (per `as` row), `repeat`; rejects `ops_rejects` (T0006, T0401, T0001), `distinct_rejects`
+  (T1101-T1104), `cast_rejects` (T0402, T1104, T0401): every diagnostic's code, place, label, message and help
+  equal to the installed compiler's on the same source (2026-12-13).  Not covered, owned elsewhere: a unit with
+  `.scale` (`sema/decl` stops at "the scale of a unit"), products named by an alias or SI symbols
+  (`sema/tyexpr` has no units in types yet), `[x] ** N` (array literals, part 3), the derived `==`'s
+  field-privacy rule (needs `member`, part 5).  The derived `==` blockers (own `eql`, a field or payload that has no
+  equality, unions, fns) are covered by `ops_rejects`.
 
 ## Part 3, body-place (M1).  Needs: part 1
 

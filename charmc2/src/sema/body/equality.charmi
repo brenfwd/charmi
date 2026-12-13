@@ -1,0 +1,250 @@
+// sema.body.equality: where `==` and `!=` are defined, and why not where they are not.
+//
+// Exports, each imported by name (`import sema.body.equality.comparable`): `comparable`,
+// `sequence_element`, `derived_equality`.
+//
+// 3, "Equality": integers, floats, `bool`, raw pointers, `?T`, sequences and tuples of comparable
+// types, and the structs and enums whose every part is comparable (the derived `==`, compared in
+// declaration order).  A type that declares its own `eql`, a linear type, a union and a closure
+// have no derived `==`; T0006 names the part that stops it, as the installed compiler does.  The
+// walk keeps a list of the types still to ask and of those asked, so a type that contains itself
+// is asked once (rustc's structural-match check walks ADT fields the same way).
+
+import base.stop.Stop
+import base.sym.Sym
+import sema.body.convert.push_text
+import sema.body.opdiag.Operation
+import sema.body.opdiag.symbol
+import sema.ctx.cx.Cx
+import std.testing
+import types.key.BOOL
+import types.key.TypeId
+
+/// The element type of a `[]T`, `[N]T` or `&[N]T`.
+pub fn sequence_element(cx: &Cx, ty: TypeId) ?TypeId {
+    let pool = cx.pool()
+    match pool.type_key(ty) {
+        .Slice(slice) => Some(slice.of),
+        .Array(array) => Some(array.of),
+        .Ref(reference) => {
+            if pool.type_key(reference.to) is .Array(array) { Some(array.of) } else { None }
+        },
+        _ => None,
+    }
+}
+
+/// Whether `==` is defined on `ty`: walked over its parts with a list, each type once.
+pub fn comparable(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
+    defer var pending = List(TypeId).init(cx.scratch())
+    defer var seen = List(TypeId).init(cx.scratch())
+    pending.push(ty)?
+    while pending.pop() is Some(next) {
+        if seen.contains(&next) { continue }
+        seen.push(next)?
+        if not parts_comparable(cx, next, &mut pending)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+// Whether `ty` itself may be compared, its parts pushed to `pending` to be asked in turn.
+fn parts_comparable(@noescape cx: &mut Cx, ty: TypeId, pending: &mut List(TypeId)) Stop!bool {
+    let pool = cx.pool()
+    let part = match pool.type_key(ty) {
+        .Bool | .Int(_) | .Float(_) | .Ptr(_) | .Units(_) | .ComptimeInt | .ComptimeFloat => {
+            return Ok(true)
+        },
+        .Option(payload) => payload,
+        .Slice(_) | .Array(_) | .Ref(_) => sequence_element(cx, ty) ?? return Ok(false),
+        .Tuple(elements) => {
+            pending.extend_from_slice(elements)?
+            return Ok(true)
+        },
+        .Nominal(_) => return nominal_comparable(cx, ty, pending),
+        _ => return Ok(false),
+    }
+    pending.push(part)?
+    Ok(true)
+}
+
+// A struct or enum compares by its parts unless it is linear or declares its own `eql`; a
+// `distinct` type always does.
+fn nominal_comparable(@noescape cx: &mut Cx, ty: TypeId, pending: &mut List(TypeId)) Stop!bool {
+    cx.ensure_facts(ty)?
+    if cx.is_linear(ty)? or declares_eql(cx, ty)? { return Ok(false) }
+    match cx.types().facts.shape(cx.ctx(), ty)? {
+        .Struct(shape) => {
+            for field in shape.fields { pending.push(field.ty)? }
+            Ok(true)
+        },
+        .Enum(shape) => {
+            for case in shape.cases { if case.payload is Some(payload) { pending.push(payload)? } }
+            Ok(true)
+        },
+        .Distinct(_) => Ok(true),
+        .Union(_) | .Interface(_) | .ErrorSet(_) | .Closure(_) | .Opaque => Ok(false),
+    }
+}
+
+// True when `ty` declares a method `eql` (its facts' mark): its author decides what equal means.
+fn declares_eql(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
+    cx.ensure_facts(ty)?
+    Ok(cx.types().facts.marks(cx.ctx(), ty)?.own_eql)
+}
+
+// What stops the derived `==` of a struct or enum.
+const Blocker = enum {
+    /// It declares `eql`.
+    OwnEql,
+    /// It is linear or a union.
+    NoDerived,
+    /// A field: its name and type.
+    Field(Sym, TypeId),
+    /// A variant's payload: the variant's name and the payload's type.
+    Payload(Sym, TypeId),
+}
+
+/// `a == b` or `a != b` of two values of the struct, enum or union `ty`: `bool`, or T0006 naming
+/// what stops the derived `==` and `None`.
+pub fn derived_equality(@noescape cx: &mut Cx, o: Operation, ty: TypeId) Stop!?TypeId {
+    let Some(blocker) = blocker_of(cx, ty)? else { return Ok(Some(BOOL)) }
+    report_blocker(cx, o, ty, blocker)?
+    Ok(None)
+}
+
+// The first thing that stops the derived `==` of `ty`, or `None`.
+fn blocker_of(@noescape cx: &mut Cx, ty: TypeId) Stop!?Blocker {
+    cx.ensure_facts(ty)?
+    if declares_eql(cx, ty)? { return Ok(Some(.OwnEql)) }
+    if cx.is_linear(ty)? { return Ok(Some(.NoDerived)) }
+    // The parts are copied out of the facts: asking about each needs the `Cx` again.
+    defer var parts = List((Sym, TypeId)).init(cx.scratch())
+    let in_fields = match cx.types().facts.shape(cx.ctx(), ty)? {
+        .Struct(shape) => {
+            for field in shape.fields { parts.push((field.name, field.ty))? }
+            true
+        },
+        .Enum(shape) => {
+            for case in shape.cases {
+                if case.payload is Some(payload) { parts.push((case.name, payload))? }
+            }
+            false
+        },
+        .Union(_) | .Closure(_) => return Ok(Some(.NoDerived)),
+        .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Opaque => return Ok(None),
+    }
+    for (name, part) in parts.as_slice() {
+        if comparable(cx, part)? { continue }
+        return Ok(
+            Some(if in_fields { Blocker.Field(name, part) } else { Blocker.Payload(name, part) }),
+        )
+    }
+    Ok(None)
+}
+
+// T0006 for `blocker`, at the operator.
+fn report_blocker(@noescape cx: &mut Cx, o: Operation, ty: TypeId, blocker: Blocker) Stop!void {
+    let alloc = cx.scratch()
+    defer var owner = List(u8).init(alloc)
+    cx.write_type(&mut owner, ty)?
+    defer var part = List(u8).init(alloc)
+    defer var name = List(u8).init(alloc)
+    match blocker {
+        .Field(field, part_ty) | .Payload(field, part_ty) => {
+            cx.write_type(&mut part, part_ty)?
+            name.extend_from_slice(cx.host().symbols.text(field))?
+        },
+        .OwnEql | .NoDerived => {},
+    }
+    let words = Words {
+        owner: owner.as_slice(),
+        part: part.as_slice(),
+        name: name.as_slice(),
+        op: symbol(o.op)
+    }
+    defer var message = List(u8).init(alloc)
+    defer var label = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    blocker_words(alloc, blocker, words, &mut message, &mut label, &mut help)?
+    var made = cx.diag_at(
+        .InvalidOperandTypes,
+        cx.token_pos(o.tok),
+        label.as_slice(),
+        message.as_slice(),
+    )?
+    made.help(help.as_slice())
+    cx.report(made.finish())
+    Ok()
+}
+
+// The names a T0006 about the derived `==` writes.
+const Words = struct {
+    pub owner: []u8,
+    pub part: []u8,
+    pub name: []u8,
+    pub op: []u8,
+}
+
+// The message, label and help of T0006 for `blocker`, as the installed compiler words them.
+fn blocker_words(
+    alloc: Allocator,
+    blocker: Blocker,
+    words: Words,
+    message: &mut List(u8),
+    label: &mut List(u8),
+    help: &mut List(u8),
+) Stop!void {
+    let (t, p, n, op) = (words.owner, words.part, words.name, words.op)
+    match blocker {
+        .OwnEql => {
+            let text = fmt("`{}` on `{}` does not call `eql`: `{}` declares its own", op, t, t)
+            push_text(alloc, message, text.to_string(alloc))?
+            push_text(alloc, label, fmt("`{}` declares `eql`", t).to_string(alloc))?
+            help.extend_from_slice(OWN_EQL_HELP)?
+        },
+        .NoDerived => {
+            let text = fmt("`{}` on `{}` cannot be applied to `{}`", op, t, t)
+            push_text(alloc, message, text.to_string(alloc))?
+            label.extend_from_slice("a linear type, a closure or a union has no derived `==`")?
+        },
+        .Field(_, _) => {
+            let text = fmt(
+                "`{}` on `{}` compares field by field, and field `{}: {}` has no `==`",
+                op,
+                t,
+                n,
+                p,
+            )
+            push_text(alloc, message, text.to_string(alloc))?
+        },
+        .Payload(_, _) => {
+            let text = fmt(
+                "`{}` on `{}` compares the payloads, and `{}.{}` carries a `{}`, which has no `==`",
+                op,
+                t,
+                t,
+                n,
+                p,
+            )
+            push_text(alloc, message, text.to_string(alloc))?
+        },
+    }
+    if label.len() == 0 {
+        push_text(alloc, label, fmt("`{}` is not comparable", p).to_string(alloc))?
+    }
+    if help.len() == 0 {
+        let text = fmt(
+            "give `{}` a `fn eql(self: &Self, other: &Self) bool` and call `a.eql(&b)`",
+            t,
+        )
+        push_text(alloc, help, text.to_string(alloc))?
+    }
+    Ok()
+}
+
+// The help of T0006 for `==` on a type with its own `eql`.
+const OWN_EQL_HELP: []u8 =
+    "call it, `a.eql(&b)`: a type with its own `eql` decides what equal means, so `==` stays explicit"
+
+test "a blocker names its part" {
+    testing.expect_eq(4usize, Blocker.variants.len)?
+}

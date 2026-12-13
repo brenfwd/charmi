@@ -1,0 +1,665 @@
+// sema.body.ops: unary and binary operators.
+//
+// Exports, each imported by name (`import sema.body.ops.binary`): `unary`, `binary`.
+//
+// OPERANDS.  Both operands are inferred (site `Operand`), left first: that is their evaluation
+// order and the tree's child order.  A constant number takes its type from the other operand
+// (literal adoption, 2.4): `x + 1` with `x: u8` makes `1` a `u8` (T0401 when it does not fit, the
+// sum still a `u8`); beside a unit in `*` or `/` it takes the unit's base, so `d * 2.0` scales `d`;
+// a constant of the wrong kind (`x + 2` with `x: f64`) or beside a type no constant converts to is
+// T0006.  Two constants fold (`sema.body.fold`) and the result converts as a literal does: to the
+// expected type (T0401 at the expression), or `i32` / `f64` at a binding without a type.  Two
+// sized integer constants fold in their type (T0401 "constant expression overflows").
+//
+// RULES BY CLASS (3, 3.4, 5.2; the classes of `sema.body.operand`).  Integers have every operator;
+// floats `+ - * /` and the comparisons (`%`, wrapping and bit operators are T0006, as the installed
+// compiler has it); `bool` has `==`, `!=`, `&`, `|`, `^`, `and`, `or`, `not`; raw pointers and
+// other comparable types `==` and `!=`; integers, floats and sequences of integers the ordering
+// operators.  Two run-time operands of different types are T0006, except a shift amount (any
+// integer type, 5.2), the comparisons of `[]T`, `[N]T` and `&[N]T` with each other, and the
+// `distinct` rules: a `distinct` type mixed with another type is T1101; outside its operator set
+// T1102 (`.additive`: `+`, `-` of two values, unary `-`, `*` and `/` by the base; `.all`: the
+// base's; the default: comparisons); `*` and `/` of two units make their product
+// (`sema.body.units`); a secret mixes with its public base, and a comparison of it, a secret shift
+// amount, or `/` and `%` of a secret by anything but a constant are T1104.
+//
+// `and` and `or` check both operands as `bool` and make `And` / `Or` (the right one runs only when
+// the left does not decide).  `??` and `|>` belong to `errset/` and `closure/`.  `a ** N` repeats
+// the array `a: [k]T` into a `[k*N]T`; `N` is a constant (`[x] ** N` is the one-element case).
+// There are no saturating operators: saturation is the `saturating_*` methods (3).
+
+import base.stop.Stop
+import cir.inst.BinaryOp
+import cir.inst.UnaryOp
+import sema.body.convert.fold_float
+import sema.body.convert.fold_int
+import sema.body.convert.is_number_constant
+import sema.body.convert.num_of
+import sema.body.convert.syntax_of
+import sema.body.fold.fold_floats
+import sema.body.fold.fold_ints
+import sema.body.fold.int_of
+import sema.body.fold.negate_int
+import sema.body.fold.not_int
+import sema.body.fold.wrap_into
+import sema.body.opdiag.Operation
+import sema.body.opdiag.report_invalid
+import sema.body.opdiag.report_not_applicable
+import sema.body.opdiag.report_overflow
+import sema.body.opdiag.symbol
+import sema.body.operand.classify
+import sema.body.opsets.NOT_FLOAT_HELP
+import sema.body.opsets.NOT_FLOAT_LABEL
+import sema.body.opsets.typed_result
+import sema.body.opsets.unary_allowed
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.tt.ids.NodeId
+import sema.tt.node.Binary
+import sema.tt.node.Both
+import sema.tt.node.Const
+import sema.tt.node.Unary
+import std.testing
+import syntax.token.TokenKind
+import syntax.tree.Node
+import types.key.BOOL
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.FloatValue
+import types.key.I32
+import types.key.IntValue
+import types.key.TypeId
+import types.key.USIZE
+import types.key.ValueKey
+
+// What a binary operator token means.
+const Written = enum {
+    /// One primitive operation.
+    Prim(BinaryOp),
+    And,
+    Or,
+    /// `??`.
+    OrElse,
+    /// `|>`.
+    Pipeline,
+    /// `**`.
+    Repeat,
+}
+
+// The meaning of the token of a `Binary` node.
+fn written_of(kind: TokenKind) ?Written {
+    match kind {
+        .Plus => Some(.Prim(.Add)),
+        .Minus => Some(.Prim(.Sub)),
+        .Star => Some(.Prim(.Mul)),
+        .Slash => Some(.Prim(.Div)),
+        .Percent => Some(.Prim(.Rem)),
+        .PlusPct => Some(.Prim(.AddWrap)),
+        .MinusPct => Some(.Prim(.SubWrap)),
+        .StarPct => Some(.Prim(.MulWrap)),
+        .Amp => Some(.Prim(.BitAnd)),
+        .Pipe => Some(.Prim(.BitOr)),
+        .Caret => Some(.Prim(.BitXor)),
+        .Shl => Some(.Prim(.Shl)),
+        .Shr => Some(.Prim(.Shr)),
+        .EqEq => Some(.Prim(.Eq)),
+        .BangEq => Some(.Prim(.Ne)),
+        .Lt => Some(.Prim(.Lt)),
+        .LtEq => Some(.Prim(.Le)),
+        .Gt => Some(.Prim(.Gt)),
+        .GtEq => Some(.Prim(.Ge)),
+        .KwAnd => Some(.And),
+        .KwOr => Some(.Or),
+        .QuestionQuestion => Some(.OrElse),
+        .PipeGt => Some(.Pipeline),
+        .StarStar => Some(.Repeat),
+        _ => None,
+    }
+}
+
+// An operand as an operator expects it: inferred, at site `Operand`.
+fn operand_of(@noescape cx: &mut Cx, at: Node) Stop!NodeId { cx.value(at, Expect.infer()) }
+
+// The expected type `ty` of an operand.
+fn operand_as(ty: TypeId) Expect { Expect.init(ty, Why.rule(.Operand)) }
+
+/// A binary operator expression.
+pub fn binary(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let tok = syn.main_token(at)
+    let (Some(left), Some(right)) = (syn.child(at, 0), syn.child(at, 1)) else {
+        return cx.error_node(at)
+    }
+    let Some(written) = written_of(syn.token_kind(tok)) else {
+        return Err(cx.ctx().bug("body: a binary operator the checker does not know"))
+    }
+    match written {
+        .Prim(op) => primitive(cx, Operation { at, tok, op }, left, right, want),
+        .And => logic(cx, at, left, right, want, false),
+        .Or => logic(cx, at, left, right, want, true),
+        .OrElse => Err(cx.unimplemented("error propagation")),
+        .Pipeline => Err(cx.unimplemented("closures")),
+        .Repeat => repeat(cx, Operation { at, tok, op: .Mul }, left, right, want),
+    }
+}
+
+// `a op b` for one primitive operation.
+fn primitive(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    left: Node,
+    right: Node,
+    want: Expect,
+) Stop!NodeId {
+    let lhs = operand_of(cx, left)?
+    let rhs = operand_of(cx, right)?
+    let (lt, rt) = (cx.tree().ty(lhs), cx.tree().ty(rhs))
+    if lt == ERROR or rt == ERROR { return cx.error_node(o.at) }
+    let lhs_constant = lt == COMPTIME_INT or lt == COMPTIME_FLOAT
+    let rhs_constant = rt == COMPTIME_INT or rt == COMPTIME_FLOAT
+    if lhs_constant and rhs_constant { return constants(cx, o, lhs, rhs, want) }
+    let Some((lhs, rhs)) = adopt_pair(cx, o, lhs, rhs)? else { return cx.error_node(o.at) }
+    let made = typed(cx, o, (left, right), lhs, rhs)?
+    cx.convert(made, want)
+}
+
+// The operands with a constant one converted to the type the other gives it; `None` when that is
+// T0006 (reported).
+fn adopt_pair(@noescape cx: &mut Cx, o: Operation, lhs: NodeId, rhs: NodeId) Stop!?(
+    NodeId,
+    NodeId,
+) {
+    let (lt, rt) = (cx.tree().ty(lhs), cx.tree().ty(rhs))
+    if is_number_constant(cx, lhs, lt) and not is_number_constant(cx, rhs, rt) {
+        let Some(adopted) = adopt(cx, o, lhs, rt, false)? else { return Ok(None) }
+        return Ok(Some((adopted, rhs)))
+    }
+    if is_number_constant(cx, rhs, rt) and not is_number_constant(cx, lhs, lt) {
+        let Some(adopted) = adopt(cx, o, rhs, lt, true)? else { return Ok(None) }
+        return Ok(Some((lhs, adopted)))
+    }
+    Ok(Some((lhs, rhs)))
+}
+
+// The constant `constant` converted to the type `other` gives it: `other` itself, or the base of
+// a unit in `*` and `/` and of a shift's left operand for its amount.  T0006 for a constant of the
+// wrong kind or beside a type that takes no constant; `None` then.
+fn adopt(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    constant: NodeId,
+    other: TypeId,
+    on_right: bool,
+) Stop!?NodeId {
+    let class = classify(cx, other)?
+    let shift_amount = on_right and (o.op == .Shl or o.op == .Shr)
+    let scaling = o.op == .Mul or o.op == .Div
+    let target = match class {
+        .Int(_) | .Float(_) => Some(other),
+        .Distinct(numbered) => {
+            let to_base = shift_amount or (scaling and numbered.ops == .Additive)
+            Some(if to_base { numbered.base } else { other })
+        },
+        .ComptimeInt | .ComptimeFloat | .Bool | .Ptr | .Other | .Error => None,
+    }
+    let have = cx.tree().ty(constant)
+    let fits_kind = if target is Some(goal) { kind_fits(cx, have, goal)? } else { false }
+    if target is Some(goal) and fits_kind {
+        return Ok(Some(cx.convert(constant, operand_as(goal))?))
+    }
+    report_wrong_constant(cx, o, constant, other, on_right)?
+    Ok(None)
+}
+
+// True when a constant of type `have` (an integer or a float constant, or a char literal's `u32`)
+// is of the kind of number `goal` is.
+fn kind_fits(@noescape cx: &mut Cx, have: TypeId, goal: TypeId) Stop!bool {
+    let goal_class = classify(cx, goal)?
+    let float_goal = match goal_class {
+        .Float(_) => true,
+        .Distinct(numbered) => cx.pool().type_key(numbered.base) is .Float(_),
+        _ => false,
+    }
+    Ok(float_goal == (have == COMPTIME_FLOAT))
+}
+
+// T0006 for the constant `constant` beside an operand of type `other`, with the help that fits.
+fn report_wrong_constant(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    constant: NodeId,
+    other: TypeId,
+    on_right: bool,
+) Stop!void {
+    let have = cx.tree().ty(constant)
+    defer var help = List(u8).init(cx.scratch())
+    wrong_constant_help(cx, o, constant, have, other, &mut help)?
+    let (lhs, rhs) = if on_right { (other, have) } else { (have, other) }
+    report_invalid(cx, o, lhs, rhs, help.as_slice())
+}
+
+// The help of T0006 for a constant beside `other`: write a float literal, or compare an optional
+// with an optional.
+fn wrong_constant_help(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    constant: NodeId,
+    have: TypeId,
+    other: TypeId,
+    out: &mut List(u8),
+) Stop!void {
+    if cx.pool().type_key(other) is .Option(_) and (o.op == .Eq or o.op == .Ne) {
+        return Ok(
+            out.extend_from_slice(
+                "an optional is compared with another optional: write `x == Some(v)`, or `x is Some(v)`",
+            )?,
+        )
+    }
+    if have != COMPTIME_INT { return Ok() }
+    let Some(at) = syntax_of(cx, constant) else { return Ok() }
+    let syn = cx.source().syntax
+    if syn.kind(at) != .IntLit { return Ok() }
+    let class = classify(cx, other)?
+    let .Distinct(numbered) = class else {
+        if class is .Float(_) { return float_literal_help(cx, at, out) }
+        return Ok()
+    }
+    if not (cx.pool().type_key(numbered.base) is .Float(_)) { return Ok() }
+    let alloc = cx.scratch()
+    defer var name = List(u8).init(alloc)
+    cx.write_type(&mut name, other)?
+    defer var base = List(u8).init(alloc)
+    cx.write_type(&mut base, numbered.base)?
+    out.push(b'`')?
+    out.extend_from_slice(name.as_slice())?
+    out.extend_from_slice("` is over `")?
+    out.extend_from_slice(base.as_slice())?
+    out.extend_from_slice("`, and an integer constant is not a float: ")?
+    float_literal_help(cx, at, out)
+}
+
+// "write a float literal: `2.0`" for the integer literal `at`.
+fn float_literal_help(cx: &Cx, at: Node, out: &mut List(u8)) Stop!void {
+    let syn = cx.source().syntax
+    out.extend_from_slice("write a float literal: `")?
+    out.extend_from_slice(syn.token_text(syn.main_token(at)))?
+    Ok(out.extend_from_slice(".0`")?)
+}
+
+// Two run-time operands (a constant among them already converted): the class rules, then the
+// node, folded when both are constants of one sized integer type.
+fn typed(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    operands: (Node, Node),
+    lhs: NodeId,
+    rhs: NodeId,
+) Stop!NodeId {
+    let (lt, rt) = (cx.tree().ty(lhs), cx.tree().ty(rhs))
+    // A constant that failed to convert leaves the other operand's type, so that the expression
+    // is still checked against what is expected of it.
+    if lt == ERROR or rt == ERROR {
+        let kept = if lt == ERROR { rt } else { lt }
+        if kept == ERROR { return cx.error_node(o.at) }
+        let ty = if o.op.is_comparison() { BOOL } else { kept }
+        return cx.node(ty, o.at, .Binary(Binary { op: o.op, lhs, rhs }))
+    }
+    let Some(ty) = typed_result(cx, o, operands, lhs, rhs)? else { return cx.error_node(o.at) }
+    if fold_sized(cx, o, lhs, rhs, ty)? is Some(folded) { return Ok(folded) }
+    cx.node(ty, o.at, .Binary(Binary { op: o.op, lhs, rhs }))
+}
+
+// The constant `a op b` of two constants of one sized integer type, `None` when either is no
+// constant or the operation is left to run time.
+fn fold_sized(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    lhs: NodeId,
+    rhs: NodeId,
+    ty: TypeId,
+) Stop!?NodeId {
+    let (.Const(a), .Const(b)) = (cx.tree().node(lhs), cx.tree().node(rhs)) else { return Ok(None) }
+    let .Int(kind) = cx.pool().type_key(cx.tree().ty(lhs)) else { return Ok(None) }
+    if not (cx.pool().type_key(ty) is .Int(_) or ty == BOOL) { return Ok(None) }
+    let pool = cx.pool()
+    let (Some(x), Some(y)) = (int_of(&num_of(pool, a.value)), int_of(&num_of(pool, b.value))) else {
+        return Ok(None)
+    }
+    match fold_ints(o.op, x, y, Some(kind)) {
+        .Value(v) => {
+            if wrap_into(v, kind) != v {
+                report_overflow(cx, o.at, kind, v)?
+                return Ok(Some(cx.error_node(o.at)?))
+            }
+            Ok(Some(int_node(cx, o.at, ty, v)?))
+        },
+        .Truth(t) => Ok(Some(bool_node(cx, o.at, t)?)),
+        .Runtime | .TooWide => Ok(None),
+    }
+}
+
+// Two constant numbers: folded, then converted as a literal is.
+fn constants(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    lhs: NodeId,
+    rhs: NodeId,
+    want: Expect,
+) Stop!NodeId {
+    let (lt, rt) = (cx.tree().ty(lhs), cx.tree().ty(rhs))
+    if lt != rt {
+        report_invalid(cx, o, lt, rt, "")?
+        return cx.error_node(o.at)
+    }
+    if lt == COMPTIME_FLOAT { return float_constants(cx, o, lhs, rhs, want) }
+    let (Some(a), Some(b)) = (constant_int(cx, lhs), constant_int(cx, rhs)) else {
+        return Err(cx.unimplemented("compile-time integers wider than 128 bits"))
+    }
+    match fold_ints(o.op, a, b, None) {
+        .Value(v) => settle(cx, int_node(cx, o.at, COMPTIME_INT, v)?, want),
+        .Truth(t) => cx.convert(bool_node(cx, o.at, t)?, want),
+        .TooWide => Err(cx.unimplemented("compile-time integers wider than 128 bits")),
+        .Runtime => at_run_time(cx, o, lhs, rhs, want),
+    }
+}
+
+// Two `comptime_float`s: the float operators fold; the others are T0006 as on a float.
+fn float_constants(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    lhs: NodeId,
+    rhs: NodeId,
+    want: Expect,
+) Stop!NodeId {
+    let (Some(a), Some(b)) = (constant_float(cx, lhs), constant_float(cx, rhs)) else {
+        return Err(cx.ctx().bug("body: a float constant that is no constant"))
+    }
+    match fold_floats(o.op, a, b) {
+        Some(.Value(v)) => {
+            let host = cx.host()
+            let key = ValueKey.Float(FloatValue { ty: COMPTIME_FLOAT, bits: v.bit_cast(u64) })
+            let value = host.pool.intern_value(cx.ctx(), host.decls, key)?
+            let made = cx.node(COMPTIME_FLOAT, o.at, .Const(Const { value, decl: None }))?
+            settle(cx, made, want)
+        },
+        Some(.Truth(t)) => cx.convert(bool_node(cx, o.at, t)?, want),
+        None => {
+            report_not_applicable(
+                cx,
+                cx.token_pos(o.tok),
+                symbol(o.op),
+                COMPTIME_FLOAT,
+                NOT_FLOAT_LABEL,
+                NOT_FLOAT_HELP,
+            )?
+            cx.error_node(o.at)
+        },
+    }
+}
+
+// Two integer constants whose operation is not defined at compile time (a zero divisor): both
+// take the expected integer type (`i32` without one) and the operation runs, so that the range
+// analysis reports it.
+fn at_run_time(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    lhs: NodeId,
+    rhs: NodeId,
+    want: Expect,
+) Stop!NodeId {
+    var ty = I32
+    if want.ty is Some(goal) and cx.pool().type_key(goal) is .Int(_) { ty = goal }
+    let a = cx.convert(lhs, operand_as(ty))?
+    let b = cx.convert(rhs, operand_as(ty))?
+    let result = if o.op.is_comparison() { BOOL } else { ty }
+    let made = cx.node(result, o.at, .Binary(Binary { op: o.op, lhs: a, rhs: b }))?
+    cx.convert(made, want)
+}
+
+// The integer a `comptime_int` constant node holds, when it fits `i128`.
+fn constant_int(cx: &Cx, node: NodeId) ?i128 {
+    let .Const(c) = cx.tree().node(node) else { return None }
+    int_of(&num_of(cx.pool(), c.value))
+}
+
+// The number a `comptime_float` constant node holds.
+fn constant_float(cx: &Cx, node: NodeId) ?f64 {
+    let .Const(c) = cx.tree().node(node) else { return None }
+    let .Float(float) = cx.pool().value_key(c.value) else { return None }
+    Some(float.bits.bit_cast(f64))
+}
+
+// A folded integer: a `comptime_int` or a value of a sized integer type `ty`.
+fn int_node(@noescape cx: &mut Cx, at: Node, ty: TypeId, value: i128) Stop!NodeId {
+    let host = cx.host()
+    // `IntValue` keeps a signed value sign-extended; an unsigned one folded here is never negative.
+    let key = ValueKey.Int(IntValue { ty, bits: value.bit_cast(u128) })
+    let made = host.pool.intern_value(cx.ctx(), host.decls, key)?
+    cx.node(ty, at, .Const(Const { value: made, decl: None }))
+}
+
+// A folded `bool`.
+fn bool_node(@noescape cx: &mut Cx, at: Node, truth: bool) Stop!NodeId {
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Bool(truth))?
+    cx.node(BOOL, at, .Const(Const { value, decl: None }))
+}
+
+// A folded constant number converted as a literal is: to the expected type, or to `i32` / `f64`
+// at a binding without a type.
+fn settle(@noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!NodeId {
+    if want.ty is Some(_) or want.why.site != .Let { return cx.convert(node, want) }
+    let Some(at) = syntax_of(cx, node) else {
+        return Err(cx.ctx().bug("body: a folded constant without syntax"))
+    }
+    let .Const(c) = cx.tree().node(node) else { return Ok(node) }
+    let ty = cx.tree().ty(node)
+    if ty == COMPTIME_INT { return fold_int(cx, at, c.value, .I32, None, .Integer) }
+    if ty == COMPTIME_FLOAT {
+        let .Float(float) = cx.pool().value_key(c.value) else { return Ok(node) }
+        return fold_float(cx, at, float.bits.bit_cast(f64), .F64, None)
+    }
+    Ok(node)
+}
+
+// `a and b`, `a or b`: both `bool`; two constants fold.
+fn logic(
+    @noescape cx: &mut Cx,
+    at: Node,
+    left: Node,
+    right: Node,
+    want: Expect,
+    is_or: bool,
+) Stop!NodeId {
+    let lhs = cx.value(left, operand_as(BOOL))?
+    let rhs = cx.value(right, operand_as(BOOL))?
+    if (constant_bool(cx, lhs), constant_bool(cx, rhs)) is (Some(a), Some(b)) {
+        let folded = if is_or { a or b } else { a and b }
+        return cx.convert(bool_node(cx, at, folded)?, want)
+    }
+    let both = Both { lhs, rhs }
+    let made = cx.node(BOOL, at, if is_or { .Or(both) } else { .And(both) })?
+    cx.convert(made, want)
+}
+
+// The truth a constant `bool` node holds.
+fn constant_bool(cx: &Cx, node: NodeId) ?bool {
+    let .Const(c) = cx.tree().node(node) else { return None }
+    let .Bool(truth) = cx.pool().value_key(c.value) else { return None }
+    Some(truth)
+}
+
+/// A prefix operator: `-x`, `not x`, `~x`.
+pub fn unary(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(inner) = syn.child(at, 0) else { return cx.error_node(at) }
+    let op = match syn.kind(at) {
+        .Neg => UnaryOp.Neg,
+        .BitNot => UnaryOp.BitNot,
+        _ => UnaryOp.Not,
+    }
+    if op == .Not {
+        let operand = cx.value(inner, operand_as(BOOL))?
+        if constant_bool(cx, operand) is Some(truth) {
+            return cx.convert(bool_node(cx, at, not truth)?, want)
+        }
+        let made = cx.node(BOOL, at, .Unary(Unary { op, operand }))?
+        return cx.convert(made, want)
+    }
+    let operand = operand_of(cx, inner)?
+    let ty = cx.tree().ty(operand)
+    if ty == ERROR { return cx.error_node(at) }
+    if ty == COMPTIME_INT and op == .BitNot {
+        // `~` of an integer constant is `~` of an `i32`, as the installed compiler has it: an
+        // unbounded constant has no width to complement within.
+        let typed = cx.convert(operand, operand_as(I32))?
+        return unary_typed(cx, at, op, typed, want)
+    }
+    if ty == COMPTIME_INT or ty == COMPTIME_FLOAT {
+        return negate_constant(cx, at, op, operand, want)
+    }
+    unary_typed(cx, at, op, operand, want)
+}
+
+// `-x` or `~x` of a run-time operand, folded when it is a constant of a sized integer type.
+fn unary_typed(
+    @noescape cx: &mut Cx,
+    at: Node,
+    op: UnaryOp,
+    operand: NodeId,
+    want: Expect,
+) Stop!NodeId {
+    let ty = cx.tree().ty(operand)
+    if ty == ERROR { return cx.error_node(at) }
+    if not unary_allowed(cx, at, op, ty)? { return cx.error_node(at) }
+    if fold_sized_unary(cx, at, op, operand, ty)? is Some(folded) {
+        return cx.convert(folded, want)
+    }
+    let made = cx.node(ty, at, .Unary(Unary { op, operand }))?
+    cx.convert(made, want)
+}
+
+// `-c` of a constant number, folded; `~c` of a float constant is refused.
+fn negate_constant(
+    @noescape cx: &mut Cx,
+    at: Node,
+    op: UnaryOp,
+    operand: NodeId,
+    want: Expect,
+) Stop!NodeId {
+    if cx.tree().ty(operand) == COMPTIME_FLOAT {
+        if not unary_allowed(cx, at, op, COMPTIME_FLOAT)? { return cx.error_node(at) }
+        let Some(number) = constant_float(cx, operand) else {
+            return Err(cx.ctx().bug("body: a float constant that is no constant"))
+        }
+        let host = cx.host()
+        let key = ValueKey.Float(FloatValue { ty: COMPTIME_FLOAT, bits: (-number).bit_cast(u64) })
+        let value = host.pool.intern_value(cx.ctx(), host.decls, key)?
+        return settle(cx, cx.node(COMPTIME_FLOAT, at, .Const(Const { value, decl: None }))?, want)
+    }
+    let Some(a) = constant_int(cx, operand) else {
+        return Err(cx.unimplemented("compile-time integers wider than 128 bits"))
+    }
+    let Some(v) = negate_int(a) else {
+        return Err(cx.unimplemented("compile-time integers wider than 128 bits"))
+    }
+    settle(cx, int_node(cx, at, COMPTIME_INT, v)?, want)
+}
+
+// `-c` or `~c` of a constant of a sized integer type: folded in it (T0401 when `-` overflows).
+fn fold_sized_unary(
+    @noescape cx: &mut Cx,
+    at: Node,
+    op: UnaryOp,
+    operand: NodeId,
+    ty: TypeId,
+) Stop!?NodeId {
+    let .Int(kind) = cx.pool().type_key(ty) else { return Ok(None) }
+    let .Const(c) = cx.tree().node(operand) else { return Ok(None) }
+    let Some(a) = int_of(&num_of(cx.pool(), c.value)) else { return Ok(None) }
+    let value = if op == .Neg { negate_int(a) ?? return Ok(None) } else { not_int(a, Some(kind)) }
+    if wrap_into(value, kind) != value {
+        report_overflow(cx, at, kind, value)?
+        return Ok(Some(cx.error_node(at)?))
+    }
+    Ok(Some(int_node(cx, at, ty, value)?))
+}
+
+// `a ** N`: the array `a` repeated `N` times, a constant `usize`.
+fn repeat(@noescape cx: &mut Cx, o: Operation, left: Node, right: Node, want: Expect) Stop!NodeId {
+    let array = operand_of(cx, left)?
+    let count = cx.value(right, operand_as(USIZE))?
+    let ty = cx.tree().ty(array)
+    if ty == ERROR or cx.tree().ty(count) == ERROR { return cx.error_node(o.at) }
+    let .Array(key) = cx.pool().type_key(ty) else {
+        report_not_array(cx, o, ty)?
+        return cx.error_node(o.at)
+    }
+    let .Const(times) = cx.tree().node(count) else {
+        return Err(cx.unimplemented("compile-time regions"))
+    }
+    if not cx.is_copyable(key.of)? {
+        report_not_copyable(cx, o, key.of)?
+        return cx.error_node(o.at)
+    }
+    let n = num_of(cx.pool(), times.value).low.truncate(u64)
+    let Some(len) = key.len.checked_mul(n) else {
+        return Err(cx.unimplemented("an array longer than 2^64 elements"))
+    }
+    let repeated = cx.host().pool.array_of(key.of, len)?
+    let made = cx.node(repeated, o.at, .Repeat(array))?
+    cx.convert(made, want)
+}
+
+// T0006: `**` of a value that is no array.
+fn report_not_array(@noescape cx: &mut Cx, o: Operation, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, ty)?
+    defer var message = List(u8).init(alloc)
+    message.extend_from_slice("`**` repeats an array, found `")?
+    message.extend_from_slice(shown.as_slice())?
+    message.push(b'`')?
+    var made = cx.diag_at(
+        .InvalidOperandTypes,
+        cx.token_pos(o.tok),
+        "not an array",
+        message.as_slice(),
+    )?
+    made.help("write `[x] ** N`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// T0001: `**` of an array whose elements cannot be copied.
+fn report_not_copyable(@noescape cx: &mut Cx, o: Operation, element: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, element)?
+    defer var message = List(u8).init(alloc)
+    message.extend_from_slice("array repetition copies its element, but `")?
+    message.extend_from_slice(shown.as_slice())?
+    message.extend_from_slice("` cannot be copied")?
+    var made = cx.diag_at(
+        .TypeMismatch,
+        cx.token_pos(o.tok),
+        "element is not copyable",
+        message.as_slice(),
+    )?
+    made.help(
+        "repeat only free, copyable values or empty values like `None`; write each linear element out",
+    )
+    cx.report(made.finish())
+    Ok()
+}
+
+test "every operator token has one meaning" {
+    expect written_of(.PlusPct) == Some(Written.Prim(.AddWrap))
+    expect written_of(.StarStar) == Some(Written.Repeat)
+    expect written_of(.KwOr) == Some(Written.Or)
+    expect written_of(.Comma) is None
+    testing.expect_eq(6usize, Written.variants.len)?
+    expect symbol(.Shl) == "<<"
+}

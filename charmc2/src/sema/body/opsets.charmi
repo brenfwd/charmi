@@ -1,0 +1,435 @@
+// sema.body.opsets: which operators each class of type has, and the type an operation gives.
+//
+// Exports, each imported by name (`import sema.body.opsets.typed_result`): `typed_result`,
+// `unary_allowed`, `NOT_FLOAT_LABEL`, `NOT_FLOAT_HELP`.
+//
+// `typed_result` is the table of `sema.body.ops`' module comment for two run-time operands: the
+// result type, or the diagnostic (T0006, T1101, T1102, T1104) and `None`.  The derived `==` of a
+// struct, enum or tuple is decided by its parts (3, "Equality"): every part comparable, and the
+// type not linear.  Not decided here yet: a type with its own `eql` method, and fields private to
+// another module (both make the derived `==` absent); they need `member` answers this table does
+// not ask for.
+
+import base.stop.Stop
+import cir.inst.BinaryOp
+import cir.inst.UnaryOp
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.body.equality.comparable
+import sema.body.equality.derived_equality
+import sema.body.equality.sequence_element
+import sema.body.opdiag.Operation
+import sema.body.opdiag.Secret
+import sema.body.opdiag.report_mismatched
+import sema.body.opdiag.report_mixed
+import sema.body.opdiag.report_not_applicable
+import sema.body.opdiag.report_outside_set
+import sema.body.opdiag.report_secret
+import sema.body.opdiag.symbol
+import sema.body.operand.Class
+import sema.body.operand.Numbered
+import sema.body.operand.base_class
+import sema.body.operand.classify
+import sema.body.operand.is_unit
+import sema.body.units.formula_help
+import sema.body.units.product
+import sema.body.units.same_quantity
+import sema.ctx.cx.Cx
+import sema.tt.ids.NodeId
+import std.testing
+import syntax.tree.Node
+import types.facts.Shape
+import types.key.BOOL
+import types.key.TypeId
+
+/// The label and help of T0006 for an operator floats do not have.
+pub const NOT_FLOAT_LABEL: []u8 = "not a float operator"
+pub const NOT_FLOAT_HELP: []u8 = "floats support `+ - * /` and comparisons (IEEE 754)"
+
+// The words of T0006 for an operator a type does not have.
+const NOT_INTEGERS: []u8 = "expected integer operands"
+const NOT_INTEGER: []u8 = "not an integer"
+const NOT_COMPARABLE: []u8 = "not comparable"
+const COMPARABLE_HELP: []u8 =
+    "integers and floats support all comparisons; `bool`, raw pointers, enums without payloads, `?T`, slices, arrays and tuples of comparable types support `==` and `!=`"
+const REFERENCE_HELP: []u8 =
+    "these are references: compare the values they point to, `*a < *b` (a closure's parameters from `sort_with` are `&T`)"
+const ENUM_ORDER_HELP: []u8 =
+    "enums compare with `==` and `!=` only; order them by their numbers, `a as u8 < b as u8`, or use `match`"
+const STRUCT_ORDER_HELP: []u8 =
+    "compare a field, or give the struct a `fn less(self: &Self, o: &Self) bool` (`collections.Ordered`) and call it: `a.less(&b)`"
+
+/// The type of `lhs op rhs`, two run-time operands written as `operands`; `None` after reporting
+/// why the operation is refused.
+pub fn typed_result(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    operands: (Node, Node),
+    lhs: NodeId,
+    rhs: NodeId,
+) Stop!?TypeId {
+    let (lt, rt) = (cx.tree().ty(lhs), cx.tree().ty(rhs))
+    let lc = classify(cx, lt)?
+    let rc = classify(cx, rt)?
+    if o.op == .Shl or o.op == .Shr { return shift_result(cx, o, lt, rt, lc, rc) }
+    if lc is .Distinct(_) or rc is .Distinct(_) {
+        return distinct_result(cx, o, operands, rhs, (lt, rt), (lc, rc))
+    }
+    if o.op.is_comparison() and sequences_compare(cx, lt, rt) {
+        return same_result(cx, o, lt, lc)
+    }
+    if lt != rt {
+        report_mismatched(cx, o, lt, rt)?
+        return Ok(None)
+    }
+    same_result(cx, o, lt, lc)
+}
+
+// `a << n`, `a >> n`: an integer `a` (or a `distinct` type with the base's operators), an amount
+// of any integer type that is not secret.
+fn shift_result(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    lt: TypeId,
+    rt: TypeId,
+    lc: Class,
+    rc: Class,
+) Stop!?TypeId {
+    if rc is .Distinct(amount) and amount.ops == .Secret {
+        report_secret(cx, cx.token_pos(o.tok), .ShiftAmount, rt)?
+        return Ok(None)
+    }
+    if not (base_class(cx, rc) is .Int(_)) {
+        report_mismatched(cx, o, lt, rt)?
+        return Ok(None)
+    }
+    match lc {
+        .Int(_) => Ok(Some(lt)),
+        .Distinct(numbered) => {
+            let has = numbered.ops == .Secret or numbered.ops == .All
+            if has and base_class(cx, lc) is .Int(_) { return Ok(Some(lt)) }
+            report_outside_set(cx, cx.token_pos(o.tok), symbol(o.op), &numbered, false)?
+            Ok(None)
+        },
+        _ => {
+            let pos = cx.token_pos(o.tok)
+            report_not_applicable(cx, pos, symbol(o.op), lt, NOT_INTEGERS, "")?
+            Ok(None)
+        },
+    }
+}
+
+// Two operands of one type that is no `distinct` type: the operators of its class.
+fn same_result(@noescape cx: &mut Cx, o: Operation, ty: TypeId, class: Class) Stop!?TypeId {
+    let pos = cx.token_pos(o.tok)
+    let word = symbol(o.op)
+    if o.op.is_comparison() { return comparison_result(cx, o, ty, class) }
+    match class {
+        .Int(_) | .ComptimeInt => Ok(Some(ty)),
+        .Float(_) | .ComptimeFloat => {
+            if o.op == .Add or o.op == .Sub or o.op == .Mul or o.op == .Div { return Ok(Some(ty)) }
+            report_not_applicable(cx, pos, word, ty, NOT_FLOAT_LABEL, NOT_FLOAT_HELP)?
+            Ok(None)
+        },
+        .Bool => {
+            if o.op == .BitAnd or o.op == .BitOr or o.op == .BitXor { return Ok(Some(BOOL)) }
+            report_not_applicable(cx, pos, word, ty, NOT_INTEGERS, "")?
+            Ok(None)
+        },
+        .Ptr | .Other | .Distinct(_) => {
+            report_not_applicable(cx, pos, word, ty, NOT_INTEGERS, "")?
+            Ok(None)
+        },
+        .Error => Ok(None),
+    }
+}
+
+// A comparison of two operands of one type (or of sequences that compare with each other).
+fn comparison_result(@noescape cx: &mut Cx, o: Operation, ty: TypeId, class: Class) Stop!?TypeId {
+    let ordered = match class {
+        .Int(_) | .Float(_) | .ComptimeInt | .ComptimeFloat => true,
+        _ => integer_sequence(cx, ty),
+    }
+    let equality = o.op == .Eq or o.op == .Ne
+    if ordered { return Ok(Some(BOOL)) }
+    if equality and cx.pool().type_key(ty) is .Nominal(_) { return derived_equality(cx, o, ty) }
+    if equality and comparable(cx, ty)? { return Ok(Some(BOOL)) }
+    let pos = cx.token_pos(o.tok)
+    let word = symbol(o.op)
+    if cx.pool().type_key(ty) is .Ref(_) {
+        report_not_applicable(cx, pos, word, ty, NOT_COMPARABLE, REFERENCE_HELP)?
+        return Ok(None)
+    }
+    if equality or class is .Bool or class is .Ptr {
+        report_not_applicable(cx, pos, word, ty, NOT_COMPARABLE, COMPARABLE_HELP)?
+        return Ok(None)
+    }
+    cx.ensure_facts(ty)?
+    match nominal_shape(cx, ty)? {
+        Some(.Struct(_)) => report_struct_order(cx, pos, word, ty)?,
+        Some(.Enum(_)) => report_not_applicable(
+            cx,
+            pos,
+            word,
+            ty,
+            NOT_COMPARABLE,
+            ENUM_ORDER_HELP,
+        )?,
+        _ => report_not_applicable(cx, pos, word, ty, NOT_COMPARABLE, COMPARABLE_HELP)?,
+    }
+    Ok(None)
+}
+
+// The facts of a nominal type, `None` for a structural one; ensured first by the caller.
+fn nominal_shape(cx: &Cx, ty: TypeId) Stop!?Shape {
+    if not (cx.pool().type_key(ty) is .Nominal(_)) { return Ok(None) }
+    Ok(Some(cx.types().facts.shape(cx.ctx(), ty)?))
+}
+
+// T0006: an ordering operator on a struct.
+fn report_struct_order(@noescape cx: &mut Cx, at: Pos, word: []u8, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, ty)?
+    let message = message_of(
+        alloc,
+        fmt("`{}` does not compare structs: `{}` is a struct", word, shown.as_slice()).to_string(
+            alloc,
+        ),
+    )
+    var made = cx.diag_at(.InvalidOperandTypes, at, "a struct", message)?
+    made.help(STRUCT_ORDER_HELP)
+    cx.report(made.finish())
+    Ok()
+}
+
+// True for two sequences of one element type: they compare with each other (3, "Equality").
+fn sequences_compare(cx: &Cx, lt: TypeId, rt: TypeId) bool {
+    let (Some(a), Some(b)) = (sequence_element(cx, lt), sequence_element(cx, rt)) else {
+        return false
+    }
+    a == b
+}
+
+// True for a sequence of integers, which has the ordering operators.
+fn integer_sequence(cx: &Cx, ty: TypeId) bool {
+    let Some(element) = sequence_element(cx, ty) else { return false }
+    cx.pool().type_key(element) is .Int(_)
+}
+
+// An operation with a `distinct` operand: secrets, units, the operator sets, the mixes.
+fn distinct_result(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    operands: (Node, Node),
+    rhs: NodeId,
+    types: (TypeId, TypeId),
+    classes: (Class, Class),
+) Stop!?TypeId {
+    let (lt, rt) = types
+    let (lc, rc) = classes
+    let secret = secret_type(lc, lt) ?? secret_type(rc, rt)
+    if secret is Some(secret) {
+        if o.op.is_comparison() {
+            report_secret(cx, cx.token_pos(o.tok), .Compare, secret)?
+            return Ok(None)
+        }
+        let divides = o.op == .Div or o.op == .Rem
+        if divides and not (cx.tree().node(rhs) is .Const(_)) {
+            report_secret(cx, cx.token_pos(o.tok), .Divide, secret)?
+            return Ok(None)
+        }
+    }
+    let scales = o.op == .Mul or o.op == .Div
+    if scales and (is_unit(&lc) or is_unit(&rc)) {
+        return units_result(cx, o, operands, types, classes)
+    }
+    if lt == rt {
+        let .Distinct(numbered) = lc else { return Ok(None) }
+        return set_result(cx, o, &numbered)
+    }
+    if public_beside_secret(lc, rt) { return set_result_of(cx, o, lc) }
+    if public_beside_secret(rc, lt) { return set_result_of(cx, o, rc) }
+    report_mixed_pair(cx, o, operands, types, classes)?
+    Ok(None)
+}
+
+// The secret type `ty` when its class is a secret one.
+fn secret_type(class: Class, ty: TypeId) ?TypeId {
+    if class is .Distinct(numbered) and numbered.ops == .Secret { Some(ty) } else { None }
+}
+
+// True when `secret` is a secret type and `other` its public base: they mix, as a public
+// value enters the secret computation (3, "Secret types").
+fn public_beside_secret(secret: Class, other: TypeId) bool {
+    if secret is .Distinct(numbered) {
+        numbered.ops == .Secret and numbered.base == other
+    } else {
+        false
+    }
+}
+
+fn set_result_of(@noescape cx: &mut Cx, o: Operation, class: Class) Stop!?TypeId {
+    let .Distinct(numbered) = class else { return Ok(None) }
+    set_result(cx, o, &numbered)
+}
+
+// An operator on two values of the `distinct` type `numbered` (or a secret and its base): its
+// operator set (3), T1102 outside it.
+fn set_result(@noescape cx: &mut Cx, o: Operation, numbered: &Numbered) Stop!?TypeId {
+    if o.op.is_comparison() { return Ok(Some(BOOL)) }
+    match numbered.ops {
+        .Comparison => {},
+        .Additive => {
+            let additive = o.op == .Add or o.op == .Sub or o.op == .AddWrap or o.op == .SubWrap
+            if additive { return Ok(Some(numbered.ty)) }
+        },
+        .All | .Secret => {
+            let base = base_class(cx, .Distinct(*numbered))
+            let Some(result) = same_result(cx, o, numbered.base, base)? else { return Ok(None) }
+            return Ok(Some(if result == numbered.base { numbered.ty } else { result }))
+        },
+    }
+    report_outside_set(cx, cx.token_pos(o.tok), symbol(o.op), numbered, true)?
+    Ok(None)
+}
+
+// `*` or `/` with a unit: the product of two units over one base, or a unit scaled by its base
+// (`d * 2.0`, `d / k`; `k / d` is the inverse unit).
+fn units_result(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    operands: (Node, Node),
+    types: (TypeId, TypeId),
+    classes: (Class, Class),
+) Stop!?TypeId {
+    let (lt, rt) = types
+    let sign: i32 = if o.op == .Div { -1 } else { 1 }
+    match classes {
+        (.Distinct(a), .Distinct(b)) => {
+            if is_unit(&.Distinct(a)) and is_unit(&.Distinct(b)) and a.base == b.base {
+                return Ok(Some(product(cx, a.base, Some(a), Some(b), sign)?))
+            }
+        },
+        (.Distinct(unit), _) => if rt == unit.base { return Ok(Some(lt)) },
+        (_, .Distinct(unit)) => {
+            if lt == unit.base {
+                if sign == 1 { return Ok(Some(rt)) }
+                return Ok(Some(product(cx, unit.base, None, Some(unit), -1)?))
+            }
+        },
+        _ => {},
+    }
+    report_mixed_pair(cx, o, operands, types, classes)?
+    Ok(None)
+}
+
+// T1101 for two operands of different types, one of them `distinct`, with the help that fits.
+fn report_mixed_pair(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    operands: (Node, Node),
+    types: (TypeId, TypeId),
+    classes: (Class, Class),
+) Stop!void {
+    defer var help = List(u8).init(cx.scratch())
+    mixed_help(cx, o, types, classes, &mut help)?
+    report_mixed(cx, o, operands, types, help.as_slice())
+}
+
+// The help of T1101: another unit, a conversion between two `distinct` types, in, or out.
+fn mixed_help(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    types: (TypeId, TypeId),
+    classes: (Class, Class),
+    out: &mut List(u8),
+) Stop!void {
+    let alloc = cx.scratch()
+    let (lt, rt) = types
+    defer var lhs = List(u8).init(alloc)
+    cx.write_type(&mut lhs, lt)?
+    defer var rhs = List(u8).init(alloc)
+    cx.write_type(&mut rhs, rt)?
+    let (l, r) = (lhs.as_slice(), rhs.as_slice())
+    let text = match classes {
+        (.Distinct(a), .Distinct(b)) => {
+            if not (is_unit(&.Distinct(a)) and is_unit(&.Distinct(b))) {
+                fmt(
+                    "convert explicitly: `{}.from(x.raw())` if this is intended (an id of another table usually means the wrong table)",
+                    l,
+                ).to_string(alloc)
+            } else {
+                out.extend_from_slice(
+                    message_of(
+                        alloc,
+                        fmt("`{}` needs one unit on both sides; ", symbol(o.op)).to_string(alloc),
+                    ),
+                )?
+                return unit_help(cx, &a, &b, (l, r), out)
+            }
+        },
+        (.Distinct(_), _) => fmt(
+            "convert explicitly: `{}.from(x)`, or take the base value with `.raw()`",
+            l,
+        ).to_string(alloc),
+        _ => fmt("convert explicitly: `x.raw()` takes the base value").to_string(alloc),
+    }
+    Ok(out.extend_from_slice(message_of(alloc, text))?)
+}
+
+// The rest of T1101's help for two different units, spelled `names`.
+fn unit_help(
+    @noescape cx: &mut Cx,
+    a: &Numbered,
+    b: &Numbered,
+    names: ([]u8, []u8),
+    out: &mut List(u8),
+) Stop!void {
+    let alloc = cx.scratch()
+    let (l, r) = names
+    if same_quantity(cx, a, b)? {
+        let text = fmt("same quantity at another scale: convert the `{}` side: `x.to({})`", l, r)
+        return Ok(out.extend_from_slice(message_of(alloc, text.to_string(alloc)))?)
+    }
+    if (a.product or b.product) and a.base == b.base { return formula_help(cx, a, b, out) }
+    let text = fmt(
+        "`{}` and `{}` are different units: check which unit you meant; if one is a multiple of the other, declare it, `.scale = {} / 1000`, and convert with `x.to({})`",
+        l,
+        r,
+        r,
+        r,
+    )
+    Ok(out.extend_from_slice(message_of(alloc, text.to_string(alloc)))?)
+}
+
+/// Whether a prefix `-` or `~` applies to a run-time operand of type `ty` written at `at`; when it
+/// does not, the diagnostic is reported (T0006, T1102).
+pub fn unary_allowed(@noescape cx: &mut Cx, at: Node, op: UnaryOp, ty: TypeId) Stop!bool {
+    let pos = cx.pos(at)
+    let word = if op == .Neg { "-" } else { "~" }
+    let class = classify(cx, ty)?
+    match class {
+        .Int(_) | .ComptimeInt => return Ok(true),
+        .Float(_) | .ComptimeFloat => if op == .Neg { return Ok(true) },
+        .Distinct(numbered) => {
+            let has = match numbered.ops {
+                .Comparison => false,
+                .Additive => op == .Neg,
+                .All | .Secret => op == .Neg or base_class(cx, class) is .Int(_),
+            }
+            if has { return Ok(true) }
+            report_outside_set(cx, pos, word, &numbered, false)?
+            return Ok(false)
+        },
+        .Error => return Ok(false),
+        .Bool | .Ptr | .Other => {},
+    }
+    report_not_applicable(cx, pos, word, ty, NOT_INTEGER, "")?
+    Ok(false)
+}
+
+test "the words of the operator sets" {
+    testing.expect_eq([]u8, "not a float operator", NOT_FLOAT_LABEL)?
+    expect BinaryOp.Lt.is_comparison() and not BinaryOp.Shl.is_comparison()
+}
