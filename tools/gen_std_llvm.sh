@@ -14,6 +14,10 @@
 # LLVMParseIRInContext2 (LLVM 22 only; std.llvm binds the consuming
 # LLVMParseIRInContext, which 21 has too), and the heavy calls, which
 # std/llvm/heavy.charmi declares by hand with their `@stack_hint`.
+# `noescape` below lists the pointer parameters LLVM only reads during the call (it copies what
+# they point to): the generated declaration marks them `@noescape` (spec 4.4), so a safe wrapper
+# that passes a slice's pointer there keeps nothing.  One entry per function:
+# `Function:Param,Param`, separated by spaces.
 # Everything is `pub(package)`: only std/llvm/* sees it.
 set -eu
 cd "$(dirname "$0")/.."
@@ -28,3 +32,21 @@ heavy='LLVMParseIRInContext2?|LLVMVerifyModule|LLVMRunPasses|LLVMTargetMachineEm
     --allow '.*/llvm/Config/(Targets|AsmPrinters|AsmParsers)\.def' \
     --block 'LLVMInitialize(?!X86|AArch64)\w+(TargetInfo|Target|TargetMC|AsmPrinter|AsmParser)' \
     --block "$deprecated" --block "$heavy"
+noescape='LLVMCreateMemoryBufferWithMemoryRangeCopy:InputData,BufferName'
+uv run python - "$out" "$noescape" <<'PY'
+import re, sys
+path, table = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+for entry in table.split():
+    fn, params = entry.split(":")
+    m = re.search(r"\n(\s*)fn %s\((.*?)\n\1\)" % re.escape(fn), text, re.S)
+    if m is None:
+        sys.exit("gen_std_llvm: no declaration of " + fn)
+    body = m.group(2)
+    for p in params.split(","):
+        body, n = re.subn(r"(\s)%s:" % re.escape(p), r"\1@noescape %s:" % p, body, count=1)
+        if n != 1:
+            sys.exit("gen_std_llvm: %s has no parameter %s" % (fn, p))
+    text = text[:m.start(2)] + body + text[m.end(2):]
+open(path, "w", encoding="utf-8").write(text)
+PY

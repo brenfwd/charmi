@@ -1,0 +1,253 @@
+// backend.llvm.ir.absorb: one module merged into another.
+//
+// Exports, each imported by name (`import backend.llvm.ir.absorb.absorb`): `absorb`.
+//
+// Every entry of the absorbed module is asked for again in the other's tables, in the absorbed
+// module's order, so an entry's parts (the element type of an array, the global an address
+// names) are there before it.  Globals are matched by name: a declaration takes the definition
+// either module has, and a global both define (a `linkonce_odr` routine or frozen object, which
+// every object defining it defines the same) keeps the first definition, unless that one is an
+// `available_externally` copy of another object's function, which the definition replaces.
+
+import backend.llvm.ir.body.Remap
+import backend.llvm.ir.ids.AttrsId
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.TextId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.ids.id_of
+import backend.llvm.ir.module.Attr
+import backend.llvm.ir.module.AttrIndex
+import backend.llvm.ir.module.FUNCTION_INDEX
+import backend.llvm.ir.module.GlobalKind
+import backend.llvm.ir.module.Module
+import base.ctx.Ctx
+import base.stop.Stop
+
+// The numbers of the absorbed module's entries in the other module.
+const Maps = linear struct {
+    types: List(Ty),
+    texts: List(TextId),
+    globals: List(GlobalId),
+    consts: List(ConstId),
+    attrs: List(?AttrsId),
+
+    fn init(alloc: Allocator) Maps {
+        Maps {
+            types: List(Ty).init(alloc),
+            texts: List(TextId).init(alloc),
+            globals: List(GlobalId).init(alloc),
+            consts: List(ConstId).init(alloc),
+            attrs: List(?AttrsId).init(alloc),
+        }
+    }
+
+    fn deinit(self: Maps) void {
+        let Maps { types, texts, globals, consts, attrs } = self
+        types.deinit()
+        texts.deinit()
+        globals.deinit()
+        consts.deinit()
+        attrs.deinit()
+    }
+
+    fn ty(self: &Maps, t: Ty) Ty { *(self.types.get(t.raw() as usize) ?? &t) }
+
+    fn ty_word(self: &Maps, w: u32) Ty { self.ty(id_of(Ty, w)) }
+
+    fn value(self: &Maps, v: Value) Value {
+        match v {
+            .Const(c) => .Const(*(self.consts.get(c.raw() as usize) ?? &c)),
+            .Global(g) => .Global(*(self.globals.get(g.raw() as usize) ?? &g)),
+            .Arg(_) | .Inst(_) => v,
+        }
+    }
+
+    fn kind(self: &Maps, k: GlobalKind) GlobalKind {
+        match k {
+            .Function(t) => .Function(self.ty(t)),
+            .Variable(t) => .Variable(self.ty(t)),
+        }
+    }
+}
+
+/// Merges `src` into `dst`, consuming it.
+pub fn absorb(ctx: &Ctx, dst: &mut Module, src: Module) Stop!void {
+    var source = src
+    var maps = Maps.init(ctx.alloc())
+    let merged = merge(ctx, dst, &mut source, &mut maps)
+    maps.deinit()
+    source.deinit()
+    merged
+}
+
+fn merge(ctx: &Ctx, dst: &mut Module, src: &mut Module, maps: &mut Maps) Stop!void {
+    for t in 0..src.type_count() {
+        ctx.check()?
+        maps.types.push(copy_type(ctx, dst, src, maps, id_of(Ty, t))?)?
+    }
+    for t in 0..src.text_count() { maps.texts.push(dst.text(ctx, src.text_of(id_of(TextId, t)))?)? }
+    for g in 0..src.global_count() {
+        let id = id_of(GlobalId, g)
+        maps.globals.push(dst.global(ctx, src.name_of(id), maps.kind(src.global_info(id).kind))?)?
+    }
+    for c in 0..src.const_count() {
+        ctx.check()?
+        maps.consts.push(copy_const(ctx, dst, src, maps, id_of(ConstId, c))?)?
+    }
+    for a in 0..src.attr_list_count() {
+        maps.attrs.push(copy_attrs(ctx, dst, src, maps, id_of(AttrsId, a))?)?
+    }
+    for g in 0..src.global_count() { copy_global(ctx, dst, src, maps, id_of(GlobalId, g))? }
+    Ok()
+}
+
+fn copy_type(ctx: &Ctx, dst: &mut Module, src: &Module, maps: &Maps, t: Ty) Stop!Ty {
+    match src.type_view(t) {
+        .Void => dst.void(ctx),
+        .Int(bits) => dst.int(ctx, bits),
+        .Float => dst.float(ctx),
+        .Double => dst.double(ctx),
+        .Ptr => dst.ptr(ctx),
+        .Label => dst.label(ctx),
+        .Metadata => dst.metadata(ctx),
+        .Vector(lanes, e) => dst.vector(ctx, lanes, maps.ty(e)),
+        .Array(len, e) => dst.array(ctx, len, maps.ty(e)),
+        .Struct(packed, fields) => {
+            defer var mapped = List(Ty).init(ctx.alloc())
+            for f in fields { mapped.push(maps.ty_word(f))? }
+            dst.structure(ctx, packed, mapped.as_slice())
+        },
+        .Func(variadic, ret, params) => {
+            defer var mapped = List(Ty).init(ctx.alloc())
+            for p in params { mapped.push(maps.ty_word(p))? }
+            dst.function(ctx, maps.ty(ret), mapped.as_slice(), variadic)
+        },
+    }
+}
+
+fn copy_const(ctx: &Ctx, dst: &mut Module, src: &Module, maps: &Maps, c: ConstId) Stop!ConstId {
+    match src.const_view(c) {
+        .Int(t, bits) => dst.const_int(ctx, maps.ty(t), bits),
+        .Float(t, bits) => dst.const_float(ctx, maps.ty(t), bits),
+        .Zero(t) => dst.zero(ctx, maps.ty(t)),
+        .Undef(t) => dst.undef(ctx, maps.ty(t)),
+        .Poison(t) => dst.poison(ctx, maps.ty(t)),
+        .Aggregate(t, words) => {
+            defer var elems = List(Value).init(ctx.alloc())
+            var i: usize = 0
+            while i * 2 < words.len {
+                elems.push(maps.value(Module.element(words, i)))?
+                i += 1
+            }
+            dst.aggregate(ctx, maps.ty(t), elems.as_slice())
+        },
+        .Bytes(_, len, words) => {
+            defer var bytes = List(u8).init(ctx.alloc())
+            for i in 0..len as usize {
+                let w = *(words.get(i / 4) ?? &0)
+                bytes.push((w.shr_wrapping(((i % 4) * 8).truncate(u32)) & 0xff).truncate(u8))?
+            }
+            dst.bytes(ctx, bytes.as_slice())
+        },
+        .Offset(g, k) => {
+            let .Int(_, bits) = src.const_view(k) else {
+                return Err(ctx.bug("llvm ir: an address whose offset is no integer"))
+            }
+            let to = *(maps.globals.get(g.raw() as usize)
+                ?? return Err(ctx.bug("llvm ir: an address of no global")))
+            dst.offset(ctx, to, bits.truncate(u64).bit_cast(i64))
+        },
+    }
+}
+
+fn copy_attrs(ctx: &Ctx, dst: &mut Module, src: &Module, maps: &Maps, a: AttrsId) Stop!?AttrsId {
+    let list = src.attr_list(a)
+    defer var attrs = List(Attr).init(ctx.alloc())
+    // The index and the number of attributes of each set, in order.
+    defer var sets = List((AttrIndex, usize)).init(ctx.alloc())
+    var k: usize = 0
+    while k + 1 < list.len {
+        let index = *(list.get(k) ?? &0)
+        let words = src.attr_set(*(list.get(k + 1) ?? &0))
+        var at: usize = 0
+        var count: usize = 0
+        while Module.attr_at(words, at) is Some((attr, next)) {
+            attrs.push(copy_attr(ctx, dst, src, maps, attr)?)?
+            count += 1
+            at = next
+        }
+        sets.push((index_of(index), count))?
+        k += 2
+    }
+    defer var entries = List((AttrIndex, []Attr)).init(ctx.alloc())
+    var first: usize = 0
+    for (index, count) in sets.as_slice() {
+        entries.push((index, attrs.as_slice().slice(first, first + count) ?? &[]))?
+        first += count
+    }
+    dst.attrs(ctx, entries.as_slice())
+}
+
+fn index_of(n: u32) AttrIndex {
+    if n == FUNCTION_INDEX { return .Function }
+    if n == 0 { return .Result }
+    AttrIndex.Param(n - 1)
+}
+
+fn copy_attr(ctx: &Ctx, dst: &mut Module, src: &Module, maps: &Maps, a: Attr) Stop!Attr {
+    match a {
+        .Flag(_) | .Int(_, _) => Ok(a),
+        .Type(kind, t) => Ok(.Type(kind, maps.ty(t))),
+        .Text(key, value) => Ok(
+            .Text(dst.text(ctx, src.text_of(key))?, dst.text(ctx, src.text_of(value))?),
+        ),
+    }
+}
+
+// Gives the global its definition from `src` when `dst` has none.
+fn copy_global(ctx: &Ctx, dst: &mut Module, src: &mut Module, maps: &Maps, g: GlobalId) Stop!void {
+    let to = *(maps.globals.get(g.raw() as usize)
+        ?? return Err(ctx.bug("llvm ir: a global not absorbed")))
+    let from = src.global_info(g)
+    let had = dst.global_info(to)
+    let defines = from.init is Some(_) or src.body(g) is Some(_)
+    // A copy imported from another object gives way to a definition.
+    let imported = had.linkage == .AvailableExternally
+    let defined = (had.init is Some(_) or dst.body(to) is Some(_)) and not imported
+    let attrs = if from.attrs is Some(a) {
+        *(maps.attrs.get(a.raw() as usize) ?? &None)
+    } else {
+        None
+    }
+    if not defines or defined {
+        if had.attrs is None and attrs is Some(_) { dst.global_mut(ctx, to)?.attrs = attrs }
+        return Ok()
+    }
+    let info = dst.global_mut(ctx, to)?
+    info.kind = maps.kind(from.kind)
+    info.linkage = from.linkage
+    info.hidden = from.hidden
+    info.unnamed = from.unnamed
+    info.constant = from.constant
+    info.thread_local = from.thread_local
+    info.align = from.align
+    info.init = if from.init is Some(c) {
+        Some(*(maps.consts.get(c.raw() as usize) ?? &c))
+    } else {
+        None
+    }
+    info.attrs = attrs
+    if dst.take_body(to) is Some(old) { old.deinit() }
+    let Some(body) = src.take_body(g) else { return Ok() }
+    var moved = body
+    let remap = Remap {
+        types: maps.types.as_slice(),
+        consts: maps.consts.as_slice(),
+        globals: maps.globals.as_slice(),
+        attrs: maps.attrs.as_slice(),
+    }
+    moved.remap(&remap)
+    dst.define(ctx, to, moved)
+}

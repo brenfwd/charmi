@@ -1,0 +1,677 @@
+// backend.llvm.suite: the run lines of the interpreter's fixtures, compiled through LLVM, linked
+// statically against LLVM-libc, run, and compared with the outcome each line writes.
+//
+// Exports: nothing; the module is its tests.
+//
+// For each line `// run @f (a, b) = v` the suite adds a function to the fixture's program that
+// calls `@f` with the arguments and stores the result where its one parameter points.  The
+// program is lowered whole, with every obligation answered `Traps` and every deferred group run;
+// a `main` written in LLVM's text calls the line's function, chosen by its first argument, and
+// writes the result's bytes to its standard output.  A value is compared with the encoding of the
+// value the line writes (`lower.consts`), padding left out; a trap with the exit status and the
+// message of its kind.  Both `-O0` and `-O2` builds are run.
+//
+// A line is left to the interpreter when native code cannot reproduce it: limits of compile-time
+// evaluation (`steps=`, `depth=`, `memory=`), the evaluator's own checks of memory and of
+// variants (a native program does not detect them), a result holding an address, and a function
+// that reaches a declaration without a body (a host or `extern` function, a template).
+
+import backend.abi.positions.Positions
+import backend.abi.runtime.TrapKind
+import backend.abi.runtime.trap_message
+import backend.llvm.lower.arith.push_decimal
+import backend.llvm.lower.consts.encode
+import backend.llvm.lower.func.lower_function
+import backend.llvm.lower.names.function_symbol
+import backend.llvm.lower.session.Options
+import backend.llvm.lower.session.Session
+import backend.llvm.lower.shapes.Shapes
+import backend.llvm.lower.trap.TRAP_STATUS
+import backend.llvm.shard.Shard
+import backend.llvm.tools.Tools
+import backend.llvm.tools.find_libc
+import backend.llvm.tools.joined
+import backend.llvm.tools.run
+import base.ctx.Ctx
+import base.stop.Stop
+import base.store.Store
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.program.Program
+import cir.program.Symbol
+import cir.program.needs
+import cir.side.Defers
+import cir.side.Proofs
+import cir.types.Types
+import std.fs.TempDir
+import std.mem
+import std.process.ExitStatus
+import std.str
+import std.testing
+import targets.target.Target
+import types.classify
+import types.facts.Nominals
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.layout.Layouts
+import types.read.Reader
+import types.text.Printer
+
+const INTS: []u8 = @embed_file("../../interp/fixtures/ints.cir")
+const MEMORY: []u8 = @embed_file("../../interp/fixtures/memory.cir")
+const SPIN: []u8 = @embed_file("../../interp/fixtures/spin.cir")
+const VIEWS: []u8 = @embed_file("../../interp/fixtures/views.cir")
+const ENUMS: []u8 = @embed_file("../../interp/fixtures/enums.cir")
+const VECTORS: []u8 = @embed_file("../../interp/fixtures/vectors.cir")
+const TEMPLATES: []u8 = @embed_file("../../interp/fixtures/templates.cir")
+
+// The fixtures' names of the traps a native program stops with, and words of their messages.
+const TRAPS: [_]([]u8, TrapKind) = [
+    ("overflow", .Overflow),
+    ("divisor", .DivisionByZero),
+    ("division_overflow", .DivisionOverflow),
+    ("shift", .Shift),
+    ("index", .Index),
+    ("slice_bounds", .Slice),
+    ("range_fit", .RangeFit),
+]
+
+// The path of the functions the suite adds.
+const HARNESS: []u8 = "charmi_harness::run"
+
+// What a line expects.
+const Expect = enum {
+    Value([]u8),
+    Trap(TrapKind),
+}
+
+// A run line: its number in the fixture, the function, the arguments' text and the outcome.
+const Line = struct {
+    number: usize,
+    function: []u8,
+    args: []u8,
+    expect: Expect,
+}
+
+// The run lines of `text` a native program can check.
+fn lines(text: []u8, out: &mut List(Line)) AllocError!void {
+    var number: usize = 0
+    for raw in str.split(text, b'\n') {
+        number += 1
+        let body = str.trim(raw)
+        if not mem.starts_with(u8, body, "// run @") { continue }
+        let call = body.slice(7, body.len) ?? continue
+        let open = mem.index_of_slice(u8, call, " (") ?? continue
+        let (close, value) = match mem.index_of_slice(u8, call, ") = ") {
+            Some(c) => (c, true),
+            None => (mem.index_of_slice(u8, call, ") ! ") ?? continue, false),
+        }
+        let outcome = call.slice(close + 4, call.len) ?? continue
+        let expect = if value {
+            Expect.Value(outcome)
+        } else {
+            Expect.Trap(trap_named(outcome) ?? continue)
+        }
+        out.push(Line {
+            number,
+            function: call.slice(1, open) ?? continue,
+            args: call.slice(open + 2, close) ?? continue,
+            expect,
+        })?
+    }
+    Ok()
+}
+
+fn trap_named(name: []u8) ?TrapKind {
+    for (n, kind) in TRAPS { if n == name { return Some(kind) } }
+    None
+}
+
+// The function of `program` the text `name` (`@t::f`) names.
+fn function_named(ctx: &Ctx, kit: &Kit, program: &Program, name: []u8) Stop!?ValueId {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, name)
+    let target = reader.read_fn_ref()? ?? return Ok(None)
+    for index in 0..program.function_count() {
+        let f = program.function(index) ?? break
+        if kit.pool.value_key(f.name) is .Fn(found) and found.target == target {
+            return Ok(Some(f.name))
+        }
+    }
+    Ok(None)
+}
+
+// True when every function `name` reaches has a body in `program`.
+fn self_contained(ctx: &Ctx, program: &Program, types: &Types, name: ValueId) Stop!bool {
+    defer var seen = List(ValueId).init(ctx.alloc())
+    defer var work = List(ValueId).init(ctx.alloc())
+    work.push(name)?
+    defer var symbols = List(Symbol).init(ctx.alloc())
+    while work.pop() is Some(f) {
+        if mem.index_of(ValueId, seen.as_slice(), f) is Some(_) { continue }
+        seen.push(f)?
+        let body = program.find(f) ?? return Ok(false)
+        symbols.clear()
+        needs(ctx, body, types, &mut symbols)?
+        for s in symbols.as_slice() { if s is .Function(g) { work.push(g)? } }
+        // A call of a declaration (a template) names the declaration.
+        for i in body.insts().iter() {
+            if body.inst(i) is .Call(c) and c.callee is .Direct(g) { work.push(g)? }
+        }
+    }
+    Ok(true)
+}
+
+// The text of the harness function of line `k`: `fn @charmi_harness::runK (%0: *mut T) ..`.
+fn harness_text(
+    ctx: &Ctx,
+    kit: &Kit,
+    line: &Line,
+    k: usize,
+    result: TypeId,
+    out: &mut List(u8),
+) Stop!void {
+    let printer = Printer.init(ctx, &kit.pool, &kit.decls)
+    defer var ty = List(u8).init(ctx.alloc())
+    printer.write_type(&mut ty, result)?
+    out.extend_from_slice("\nfn @")?
+    out.extend_from_slice(HARNESS)?
+    push_number(out, k)?
+    out.extend_from_slice(" (%0: *mut ")?
+    out.extend_from_slice(ty.as_slice())?
+    out.extend_from_slice(") %1: void {\n    let %2: ")?
+    out.extend_from_slice(ty.as_slice())?
+    out.extend_from_slice("\nbb0:\n    %2 = call @")?
+    out.extend_from_slice(line.function)?
+    out.extend_from_slice(" (")?
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, line.args)
+    var first = true
+    while reader.scan.at < line.args.len {
+        if not first { out.extend_from_slice(", ")? }
+        first = false
+        out.extend_from_slice("const ")?
+        printer.write_value(
+            out,
+            reader.read_value()? ?? return Err(ctx.bug("suite: an argument that is no value")),
+        )?
+        while reader.scan.at < line.args.len and *(line.args.get(reader.scan.at) ?? &0) == b',' or
+            *(line.args.get(reader.scan.at) ?? &0) == b' ' { reader.scan.at += 1 }
+    }
+    out.extend_from_slice(")\n    %0.* = move %2\n    return\n}\n")?
+    Ok()
+}
+
+fn push_number(out: &mut List(u8), n: usize) AllocError!void {
+    push_decimal(out, n as u64)
+}
+
+// A line kept, with the number of its harness function.
+const Kept = struct {
+    line: Line,
+    k: usize,
+}
+
+// The lines of `text` kept, with the text of their harness functions appended to `harness`.
+fn harness(
+    ctx: &Ctx,
+    kit: &Kit,
+    text: []u8,
+    out: &mut List(Kept),
+    harness: &mut List(u8),
+) Stop!void {
+    defer var all = List(Line).init(ctx.alloc())
+    lines(text, &mut all)?
+    defer let parsed = parse(ctx, &kit.pool, &kit.decls, text).ok()
+        ?? return Err(ctx.bug("suite: the fixture does not read"))
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    for line in all.as_slice() {
+        let name = function_named(ctx, kit, &parsed.program, line.function)? ?? continue
+        if not self_contained(ctx, &parsed.program, &types, name)? { continue }
+        let f = parsed.program.find(name) ?? continue
+        let result = f.local(f.result()).ty
+        let k = out.len()
+        harness_text(ctx, kit, &line, k, result, harness)?
+        out.push(Kept { line, k })?
+    }
+    Ok()
+}
+
+// What the native build of a fixture needs: the program's bitcode, the text of `main`, and for
+// each kept line the expected bytes of its result (`starts[i]` to `starts[i] + sizes[i]`), which
+// of them a value defines, and whether the line is left out (a result holding an address).
+const Native = linear struct {
+    bitcode: List(u8),
+    main: List(u8),
+    sizes: List(u64),
+    starts: List(usize),
+    bytes: List(u8),
+    written: List(u8),
+    skip: List(bool),
+
+    fn init(alloc: Allocator) Native {
+        Native {
+            bitcode: List(u8).init(alloc),
+            main: List(u8).init(alloc),
+            sizes: List(u64).init(alloc),
+            starts: List(usize).init(alloc),
+            bytes: List(u8).init(alloc),
+            written: List(u8).init(alloc),
+            skip: List(bool).init(alloc),
+        }
+    }
+
+    fn deinit(self: Native) void {
+        let Native { bitcode, main, sizes, starts, bytes, written, skip } = self
+        bitcode.deinit()
+        main.deinit()
+        sizes.deinit()
+        starts.deinit()
+        bytes.deinit()
+        written.deinit()
+        skip.deinit()
+    }
+}
+
+// Lowers `program` (the fixture and its harness) and writes `main`.
+fn native(
+    ctx: &Ctx,
+    kit: &Kit,
+    s: &Session,
+    program: &Program,
+    kept: []Kept,
+    n: &mut Native,
+) Stop!void {
+    defer var shard = Shard.init(ctx.alloc())
+    for index in 0..program.function_count() {
+        let f = program.function(index) ?? break
+        // A function that reaches a declaration (a template) is left out with its lines.
+        if not self_contained(ctx, program, s.types, f.name)? { continue }
+        defer let proofs = Proofs.init(ctx.alloc(), f, .Traps)?
+        defer let defers = Defers.init(ctx.alloc(), f, .Run)?
+        shard.push(ctx, lower_function(ctx, s, f, &proofs, &defers)?)?
+    }
+    shard.add_program_data(ctx, s, program)?
+    defer let bitcode = shard.write_bitcode(ctx, s, "fixture")?
+    n.bitcode.extend_from_slice(bitcode.as_slice())?
+    main_text(ctx, kit, s, program, kept, n)
+}
+
+// `main(argc, argv)`: runs the harness function numbered `argv[1]` and writes its result.
+fn main_text(
+    ctx: &Ctx,
+    kit: &Kit,
+    s: &Session,
+    program: &Program,
+    kept: []Kept,
+    n: &mut Native,
+) Stop!void {
+    defer var shapes = Shapes.init(ctx.alloc())
+    defer var arms = List(u8).init(ctx.alloc())
+    defer var blocks = List(u8).init(ctx.alloc())
+    var largest: u64 = 1
+    for item in kept {
+        let size = expected(ctx, kit, s, &mut shapes, &item, n)?
+        largest = largest.max(size)
+        let f = harness_function(ctx, kit, program, item.k)?
+            ?? return Err(ctx.bug("suite: a harness function is missing"))
+        defer var symbol = List(u8).init(ctx.alloc())
+        function_symbol(ctx, s, f, &mut symbol)?
+        harness_call(&mut n.main, &mut arms, &mut blocks, symbol.as_slice(), item.k, size)?
+    }
+    n.main.extend_from_slice("declare i32 @atoi(ptr)\ndeclare i64 @write(i32, ptr, i64)\n")?
+    n.main.extend_from_slice("@charmi.stack_low = thread_local global ptr null\n")?
+    n.main.extend_from_slice("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  %buf = alloca [")?
+    push_number(&mut n.main, largest as usize)?
+    n.main.extend_from_slice(" x i8], align 16\n  %at = getelementptr ptr, ptr %argv, i64 1\n")?
+    n.main.extend_from_slice(
+        "  %arg = load ptr, ptr %at\n  %k = call i32 @atoi(ptr %arg)\n  switch i32 %k, label %done [",
+    )?
+    n.main.extend_from_slice(arms.as_slice())?
+    n.main.extend_from_slice(" ]\n")?
+    n.main.extend_from_slice(blocks.as_slice())?
+    n.main.extend_from_slice("done:\n  ret i32 0\n}\n")?
+    Ok()
+}
+
+// The harness function numbered `k`.
+fn harness_function(ctx: &Ctx, kit: &Kit, program: &Program, k: usize) Stop!?ValueId {
+    defer var want = List(u8).init(ctx.alloc())
+    want.extend_from_slice(HARNESS)?
+    push_number(&mut want, k)?
+    defer var name = List(u8).init(ctx.alloc())
+    let printer = Printer.init(ctx, &kit.pool, &kit.decls)
+    for index in 0..program.function_count() {
+        let f = program.function(index) ?? break
+        let .Fn(r) = kit.pool.value_key(f.name) else { continue }
+        name.clear()
+        printer.write_fn_ref(&mut name, r.target)?
+        if name.as_slice() == want.as_slice() { return Ok(Some(f.name)) }
+    }
+    Ok(None)
+}
+
+// The declaration, switch arm and block that run harness function `k`.
+fn harness_call(
+    decls: &mut List(u8),
+    arms: &mut List(u8),
+    blocks: &mut List(u8),
+    symbol: []u8,
+    k: usize,
+    size: u64,
+) AllocError!void {
+    decls.extend_from_slice("declare void ")?
+    quoted(decls, symbol)?
+    decls.extend_from_slice("(ptr)\n")?
+    arms.extend_from_slice(" i32 ")?
+    push_number(arms, k)?
+    arms.extend_from_slice(", label %run")?
+    push_number(arms, k)?
+    blocks.extend_from_slice("run")?
+    push_number(blocks, k)?
+    blocks.extend_from_slice(":\n  call void ")?
+    quoted(blocks, symbol)?
+    blocks.extend_from_slice("(ptr %buf)\n  call i64 @write(i32 1, ptr %buf, i64 ")?
+    push_number(blocks, size as usize)?
+    blocks.extend_from_slice(")\n  br label %done\n")
+}
+
+// `@"symbol"`, with `"` and `\` escaped.
+fn quoted(out: &mut List(u8), symbol: []u8) AllocError!void {
+    out.extend_from_slice("@\"")?
+    for c in symbol {
+        if c == b'"' {
+            out.extend_from_slice("\\22")?
+        } else if c == b'\\' {
+            out.extend_from_slice("\\5C")?
+        } else {
+            out.push(c)?
+        }
+    }
+    out.push(b'"')
+}
+
+// Records the expected bytes of `item`'s result; its size.
+fn expected(
+    ctx: &Ctx,
+    kit: &Kit,
+    s: &Session,
+    shapes: &mut Shapes,
+    item: &Kept,
+    n: &mut Native,
+) Stop!u64 {
+    n.starts.push(n.bytes.len())?
+    let .Value(text) = item.line.expect else {
+        n.sizes.push(0)?
+        n.skip.push(false)?
+        return Ok(0)
+    }
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    let value = reader.read_value()?
+        ?? return Err(ctx.bug("suite: an expected value that does not read"))
+    defer let e = encode(ctx, s, shapes, ctx.alloc(), value)?
+    n.bytes.extend_from_slice(e.bytes.as_slice())?
+    n.written.extend_from_slice(e.written.as_slice())?
+    n.sizes.push(e.bytes.len() as u64)?
+    n.skip.push(e.relocs.len() > 0)?
+    Ok(e.bytes.len() as u64)
+}
+
+// The target the suite builds for.
+const TRIPLE: []u8 = "--target=x86_64-unknown-linux-llvm"
+
+// Compiles the program at `level` and links it statically against LLVM-libc: the program's path.
+fn link(
+    env: &Env,
+    alloc: Allocator,
+    dir: &TempDir,
+    tools: &Tools,
+    libc: []u8,
+    n: &Native,
+    level: []u8,
+) !List(u8) {
+    let bitcode = dir.join(alloc, "program.bc")?
+    defer bitcode.deinit()
+    env.fs().write_file(bitcode.as_slice(), n.bitcode.as_slice())?
+    let main = dir.join(alloc, "main.ll")?
+    defer main.deinit()
+    env.fs().write_file(main.as_slice(), n.main.as_slice())?
+    tool(env, alloc, dir, &[
+        tools.clang.as_slice(),
+        TRIPLE,
+        "-c",
+        level,
+        "program.bc",
+        "-o",
+        "program.o",
+    ])?
+    tool(env, alloc, dir, &[
+        tools.clang.as_slice(),
+        TRIPLE,
+        "-c",
+        "-O0",
+        "main.ll",
+        "-o",
+        "main.o",
+    ])?
+    // The start-up objects, the objects, the libraries, the end object: one string, split.
+    defer let paths = joined(alloc, &[
+        libc,
+        "/crt1.o ",
+        libc,
+        "/crti.o main.o program.o ",
+        libc,
+        "/libm.a ",
+        libc,
+        "/libc.a ",
+        libc,
+        "/libclang_rt.builtins-x86_64.a ",
+        libc,
+        "/crtn.o",
+    ])?
+    defer var argv = List([]u8).init(alloc)
+    argv.extend_from_slice(&[tools.lld.as_slice(), "-static", "-o", "program"])?
+    for part in str.split(paths.as_slice(), b' ') { argv.push(part)? }
+    tool(env, alloc, dir, argv.as_slice())?
+    Ok(dir.join(alloc, "program")?)
+}
+
+// True when LLVM's verifier accepts `bitcode`; else its message is appended to `wrong`.
+fn verified(
+    env: &Env,
+    alloc: Allocator,
+    dir: &TempDir,
+    tools: &Tools,
+    name: []u8,
+    bitcode: []u8,
+    wrong: &mut List(u8),
+) !bool {
+    let path = dir.join(alloc, name)?
+    defer path.deinit()
+    env.fs().write_file(path.as_slice(), bitcode)?
+    let r = run(env, alloc, dir, &[
+        tools.opt.as_slice(),
+        "-passes=verify",
+        "-disable-output",
+        name,
+    ])?
+    defer r.deinit()
+    if r.ok { return Ok(true) }
+    wrong.extend_from_slice(r.stderr.as_slice())?
+    Ok(false)
+}
+
+// Names the functions whose bitcode, written alone, LLVM refuses.
+fn diagnose(
+    env: &Env,
+    alloc: Allocator,
+    dir: &TempDir,
+    tools: &Tools,
+    ctx: &Ctx,
+    s: &Session,
+    program: &Program,
+    wrong: &mut List(u8),
+) !void {
+    for index in 0..program.function_count() {
+        let f = program.function(index) ?? break
+        if not self_contained(ctx, program, s.types, f.name)? { continue }
+        defer let proofs = Proofs.init(ctx.alloc(), f, .Traps)?
+        defer let defers = Defers.init(ctx.alloc(), f, .Run)?
+        defer var shard = Shard.init(ctx.alloc())
+        shard.push(ctx, lower_function(ctx, s, f, &proofs, &defers)?)?
+        defer let bitcode = shard.write_bitcode(ctx, s, "function")?
+        defer var refused = List(u8).init(alloc)
+        if verified(env, alloc, dir, tools, "function.bc", bitcode.as_slice(), &mut refused)? {
+            continue
+        }
+        wrong.extend_from_slice("in ")?
+        function_symbol(ctx, s, f.name, wrong)?
+        wrong.extend_from_slice(": ")?
+        wrong.extend_from_slice(refused.as_slice())?
+    }
+    Ok()
+}
+
+// Runs a tool that must succeed; its errors are the test's failure.
+fn tool(env: &Env, alloc: Allocator, dir: &TempDir, argv: [][]u8) !void {
+    let r = run(env, alloc, dir, argv)?
+    defer r.deinit()
+    if not r.ok { testing.expect_eq([]u8, "", r.stderr.as_slice())? }
+    Ok()
+}
+
+// Runs every kept line with the program at `program`, appending each that differs to `wrong`.
+fn compare(
+    env: &Env,
+    alloc: Allocator,
+    dir: &TempDir,
+    program: []u8,
+    n: &Native,
+    kept: []Kept,
+    level: []u8,
+    wrong: &mut List(u8),
+) !void {
+    for (i, item) in kept.enumerate() {
+        if *(n.skip.get(i) ?? &true) { continue }
+        defer var k = List(u8).init(alloc)
+        push_number(&mut k, item.k)?
+        let r = run(env, alloc, dir, &[program, k.as_slice()])?
+        defer r.deinit()
+        let fine = match item.line.expect {
+            .Value(_) => r.ok and same_value(n, i, r.stdout.as_slice()),
+            .Trap(kind) => r.status == ExitStatus.Exited(TRAP_STATUS.truncate(u8)) and
+                mem.index_of_slice(u8, r.stderr.as_slice(), message_word(kind)) is Some(_),
+        }
+        if fine { continue }
+        wrong.extend_from_slice(level)?
+        wrong.extend_from_slice(" line ")?
+        push_number(wrong, item.line.number)?
+        wrong.extend_from_slice(": stderr `")?
+        wrong.extend_from_slice(r.stderr.as_slice())?
+        wrong.extend_from_slice("`\n")?
+    }
+    Ok()
+}
+
+// The part of a trap's message the line's kind fixes: an overflow of a negation says so in its own
+// words.
+fn message_word(kind: TrapKind) []u8 {
+    if kind == .Overflow { return "overflows" }
+    trap_message(kind)
+}
+
+// True when `got` is the expected result of line `i` in every byte the value defines.
+fn same_value(n: &Native, i: usize, got: []u8) bool {
+    let start = *(n.starts.get(i) ?? &0)
+    let size = *(n.sizes.get(i) ?? &0) as usize
+    if got.len != size { return false }
+    for k in 0..size {
+        if *(n.written.get(start + k) ?? &0) == 0 { continue }
+        if *(n.bytes.get(start + k) ?? &0) != *(got.get(k) ?? &0) { return false }
+    }
+    true
+}
+
+// The kept lines of `text`, and the program of the fixture with their harness functions, whose
+// text is `combined`.
+fn program_of(kit: &Kit, text: []u8, kept: &mut List(Kept), combined: &mut List(u8)) !Parsed {
+    combined.extend_from_slice(text)?
+    let ctx = kit.ctx()
+    if harness(&ctx, kit, text, kept, combined) is Err(e) {
+        _ = ctx.finish()
+        return Err(e)
+    }
+    let read = parse(&ctx, &kit.pool, &kit.decls, combined.as_slice())
+    _ = ctx.finish()
+    Ok(read.ok() ?? return Err(error.Refused))
+}
+
+// Checks the kept lines of `text` at `-O0` and `-O2`: the number of lines checked.
+fn check_fixture(env: &Env, dir: &TempDir, text: []u8) !usize {
+    let alloc = env.allocator()
+    let tools = Tools.find(env, alloc)? ?? return Ok(0)
+    defer tools.deinit()
+    let libc = find_libc(env, alloc)? ?? return Ok(0)
+    defer libc.deinit()
+    defer var kit = Kit.init(alloc)?
+    defer var kept = List(Kept).init(alloc)
+    defer var combined = List(u8).init(alloc)
+    defer let parsed = program_of(&kit, text, &mut kept, &mut combined)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
+    defer let positions = Positions.init(alloc)
+    let options = Options { level: .O0, debug: false }
+    let s = Session {
+        target: &target,
+        types: &types,
+        layouts: &layouts,
+        positions: &positions,
+        options
+    }
+    defer var n = Native.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    native(&ctx, &kit, &s, &parsed.program, kept.as_slice(), &mut n)?
+    defer var wrong = List(u8).init(alloc)
+    if not verified(env, alloc, dir, &tools, "program.bc", n.bitcode.as_slice(), &mut wrong)? {
+        diagnose(env, alloc, dir, &tools, &ctx, &s, &parsed.program, &mut wrong)?
+        testing.expect_eq([]u8, "", wrong.as_slice())?
+    }
+    for level in ["-O0", "-O2"] {
+        defer let program = link(env, alloc, dir, &tools, libc.as_slice(), &n, level)?
+        compare(env, alloc, dir, program.as_slice(), &n, kept.as_slice(), level, &mut wrong)?
+    }
+    testing.expect_eq([]u8, "", wrong.as_slice())?
+    var checked: usize = 0
+    for skipped in n.skip.as_slice() { if not skipped { checked += 1 } }
+    Ok(checked)
+}
+
+test "the integer fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
+    testing.expect_eq(21usize, check_fixture(env, &dir, INTS)?)?
+}
+
+test "the memory fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
+    testing.expect_eq(19usize, check_fixture(env, &dir, MEMORY)?)?
+}
+
+test "the loop fixture runs natively as it runs in the interpreter" (env: &Env, dir: TempDir) {
+    testing.expect_eq(1usize, check_fixture(env, &dir, SPIN)?)?
+}
+
+test "the view fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
+    testing.expect_eq(5usize, check_fixture(env, &dir, VIEWS)?)?
+}
+
+test "the enum fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
+    testing.expect_eq(10usize, check_fixture(env, &dir, ENUMS)?)?
+}
+
+test "the vector fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
+    testing.expect_eq(16usize, check_fixture(env, &dir, VECTORS)?)?
+}
+
+test "the template fixtures run natively as they run in the interpreter" (env: &Env, dir: TempDir) {
+    testing.expect_eq(0usize, check_fixture(env, &dir, TEMPLATES)?)?
+}

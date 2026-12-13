@@ -1,0 +1,264 @@
+// backend.llvm.lower.consts: a frozen compile-time value as the bytes it has in memory.
+//
+// Exports, each imported by name (`import backend.llvm.lower.consts.Encoded`): `Encoded`,
+// `Reloc`, `RelocTarget`, `encode`.
+//
+// The bytes are the value's in the target's layout (`types.layout`), little-endian; padding is
+// zero and marked as not written.  An address inside the value (a reference, a raw pointer, a
+// slice's pointer, a function value) is a relocation: the bytes there are zero and the
+// relocation names the frozen object or function and the offset into it.  The walk keeps its own
+// stack, as nested values may be deep.
+
+import backend.llvm.lower.session.Session
+import backend.llvm.lower.shapes.Shapes
+import base.ctx.Ctx
+import base.stop.Stop
+import types.key.PointerBase
+import types.key.TypeId
+import types.key.ValueId
+import types.layout.Layout
+
+/// What an address in a value points at.
+pub const RelocTarget = enum {
+    /// The frozen object holding this value.
+    Frozen(ValueId),
+    /// The code of this function reference.
+    Function(ValueId),
+}
+
+/// An address at `offset` of the encoded bytes: `target` plus `addend` bytes.
+pub const Reloc = struct {
+    pub offset: u64,
+    pub target: RelocTarget,
+    pub addend: u64,
+}
+
+/// The bytes of a value, which of them the value defines, and its addresses.
+pub const Encoded = linear struct {
+    pub bytes: List(u8),
+    /// One per byte: 1 where the value wrote it, 0 for padding and unused payload bytes.
+    pub written: List(u8),
+    /// In increasing offset order.
+    pub relocs: List(Reloc),
+
+    /// Frees the encoding.
+    pub fn deinit(self: Encoded) void {
+        let Encoded { bytes, written, relocs } = self
+        bytes.deinit()
+        written.deinit()
+        relocs.deinit()
+    }
+
+    fn put(self: &mut Encoded, at: u64, bits: u128, size: u64) void {
+        for i in 0..size {
+            let k = (at + i) as usize
+            if self.bytes.get_mut(k) is Some(b) {
+                *b = (bits.shr_wrapping((i * 8) as u128) & 0xff).truncate(u8)
+            }
+            if self.written.get_mut(k) is Some(w) { *w = 1 }
+        }
+    }
+
+    fn put_bytes(self: &mut Encoded, at: u64, bytes: []u8) void {
+        for (i, x) in bytes.enumerate() {
+            let k = at as usize + i
+            if self.bytes.get_mut(k) is Some(b) { *b = x }
+            if self.written.get_mut(k) is Some(w) { *w = 1 }
+        }
+    }
+}
+
+/// The encoding of `value`.
+pub fn encode(
+    ctx: &Ctx,
+    s: &Session,
+    shapes: &mut Shapes,
+    alloc: Allocator,
+    value: ValueId,
+) Stop!Encoded {
+    let ty = s.types.pool.type_of(value)
+    let l = shapes.layout(ctx, s.layouts, ty)?
+    var e = Encoded {
+        bytes: List(u8).init(alloc),
+        written: List(u8).init(alloc),
+        relocs: List(Reloc).init(alloc)
+    }
+    if fill(ctx, s, shapes, &mut e, value, l.size) is Err(stop) {
+        e.deinit()
+        return Err(stop)
+    }
+    Ok(e)
+}
+
+fn fill(
+    ctx: &Ctx,
+    s: &Session,
+    shapes: &mut Shapes,
+    e: &mut Encoded,
+    value: ValueId,
+    size: u64,
+) Stop!void {
+    e.bytes.resize(size as usize, 0)?
+    e.written.resize(size as usize, 0)?
+    defer var work = List((ValueId, u64)).init(ctx.alloc())
+    work.push((value, 0))?
+    while work.pop() is Some((v, at)) {
+        ctx.check()?
+        let ty = s.types.pool.type_of(v)
+        let l = shapes.layout(ctx, s.layouts, ty)?
+        step(ctx, s, shapes, e, &mut work, v, ty, &l, at)?
+    }
+    // The walk visits parts in no particular order.
+    e.relocs.sort_by_key(fn (r: &Reloc) u64 { r.offset })?
+    Ok()
+}
+
+// Writes the scalars of `v` at `at`, and puts its parts on `work`.
+fn step(
+    ctx: &Ctx,
+    s: &Session,
+    shapes: &mut Shapes,
+    e: &mut Encoded,
+    work: &mut List((ValueId, u64)),
+    v: ValueId,
+    ty: TypeId,
+    l: &Layout,
+    at: u64,
+) Stop!void {
+    let pointer = s.layouts.target.pointer_bytes() as u64
+    match s.types.pool.value_key(v) {
+        .Zst(_) => {},
+        .Bool(b) => e.put(at, if b { 1 } else { 0 }, 1),
+        .Int(i) => e.put(at, i.bits, l.size),
+        .Float(f) => e.put(at, f.bits as u128, l.size),
+        .Bytes(b) => e.put_bytes(at, b.bytes),
+        .Aggregate(a) => parts(ctx, s, e, work, a.elems, l, at)?,
+        .Case(c) => case(ctx, s, shapes, e, work, ty, c.index, c.payload, l, at)?,
+        .Pointer(p) => reloc(e, at, pointer, p.base, p.offset as u64)?,
+        .Slice(sl) => {
+            let .Fields(f) = l.parts else {
+                return Err(ctx.bug("llvm consts: a slice without its two words"))
+            }
+            reloc(e, at + *(f.offsets.get(0) ?? &0), pointer, sl.base, sl.offset as u64)?
+            e.put(at + *(f.offsets.get(1) ?? &8), sl.len as u128, 8)
+        },
+        .Fn(_) => {
+            e.relocs.push(Reloc { offset: at, target: .Function(v), addend: 0 })?
+            e.put(at, 0, pointer)
+        },
+        .Big(_) | .Type(_) => return Err(
+            ctx.bug("llvm consts: a compile-time-only value at run time"),
+        ),
+    }
+    Ok()
+}
+
+// An address of `pointer` bytes at `at`.
+fn reloc(e: &mut Encoded, at: u64, pointer: u64, base: PointerBase, offset: u64) Stop!void {
+    let target = match base {
+        .Frozen(object) => RelocTarget.Frozen(object),
+        .Function(f) => RelocTarget.Function(f),
+    }
+    e.relocs.push(Reloc { offset: at, target, addend: offset })?
+    e.put(at, 0, pointer)
+    Ok()
+}
+
+// The elements of a struct, tuple, closure, array or vector.
+fn parts(
+    ctx: &Ctx,
+    s: &Session,
+    e: &mut Encoded,
+    work: &mut List((ValueId, u64)),
+    elems: []ValueId,
+    l: &Layout,
+    at: u64,
+) Stop!void {
+    match l.parts {
+        .Fields(f) => for (i, x) in elems.enumerate() {
+            work.push((x, at + *(f.offsets.get(i) ?? &0)))?
+        },
+        .Array(a) => for (i, x) in elems.enumerate() { work.push((x, at + i as u64 * a.stride))? },
+        .Vector(v) => {
+            let lane = l.size / (v.lanes as u64).max(1)
+            for (i, x) in elems.enumerate() {
+                if v.lane == .Bool {
+                    mask_lane(s, e, at, i, x)
+                } else {
+                    work.push((x, at + i as u64 * lane))?
+                }
+            }
+        },
+        .Empty => {},
+        .Scalar(_) | .Tagged(_) | .Niched(_) => return Err(
+            ctx.bug("llvm consts: an aggregate value of a scalar layout"),
+        ),
+    }
+    Ok()
+}
+
+// Lane `i` of a mask: one bit.
+fn mask_lane(s: &Session, e: &mut Encoded, at: u64, i: usize, x: ValueId) void {
+    let k = (at + (i / 8) as u64) as usize
+    if e.written.get_mut(k) is Some(w) { *w = 1 }
+    if s.types.pool.value_key(x) is .Bool(true) and e.bytes.get_mut(k) is Some(b) {
+        *b |= 1u8.shl_wrapping((i % 8).truncate(u8))
+    }
+}
+
+fn case(
+    ctx: &Ctx,
+    s: &Session,
+    shapes: &mut Shapes,
+    e: &mut Encoded,
+    work: &mut List((ValueId, u64)),
+    ty: TypeId,
+    index: u32,
+    payload: ?ValueId,
+    l: &Layout,
+    at: u64,
+) Stop!void {
+    match l.parts {
+        .Tagged(t) => {
+            let tag = shapes.layout(ctx, s.layouts, t.tag)?
+            e.put(at, index as u128, tag.size)
+            if payload is Some(p) { work.push((p, at + t.payload))? }
+        },
+        .Niched(n) => match payload {
+            Some(p) => work.push((p, at))?,
+            None => e.put(at + n.offset, n.value, n.bytes as u64),
+        },
+        .Scalar(_) => e.put(at, stored_tag(ctx, s, ty, index)?, l.size),
+        .Empty => {},
+        .Fields(_) | .Array(_) | .Vector(_) => return Err(
+            ctx.bug("llvm consts: a case value of an aggregate layout"),
+        ),
+    }
+    Ok()
+}
+
+/// The integer a payload-free enum stores for variant `index`: its number for a `@repr(c)` enum,
+/// else the index.
+pub fn stored_tag(ctx: &Ctx, s: &Session, ty: TypeId, index: u32) Stop!u128 {
+    let Some(.Enum(shape)) = s.types.shape(ctx, ty)? else { return Ok(index as u128) }
+    if not shape.repr_c { return Ok(index as u128) }
+    case_number(ctx, s, ty, index)
+}
+
+/// The number of variant `index` of the enum `ty` (3.2): the one it declares, else one more than
+/// the number of the variant before it, 0 for the first.
+pub fn case_number(ctx: &Ctx, s: &Session, ty: TypeId, index: u32) Stop!u128 {
+    let Some(.Enum(shape)) = s.types.shape(ctx, ty)? else { return Ok(index as u128) }
+    var next: u128 = 0
+    for (k, c) in shape.cases.enumerate() {
+        if c.number is Some(number) {
+            let .Int(n) = s.types.pool.value_key(number) else {
+                return Err(ctx.bug("llvm consts: a variant number that is no integer"))
+            }
+            next = n.bits
+        }
+        if k == index as usize { return Ok(next) }
+        next +%= 1
+    }
+    Err(ctx.bug("llvm consts: no such variant"))
+}

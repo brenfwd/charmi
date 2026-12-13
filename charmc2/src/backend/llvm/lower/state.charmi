@@ -1,0 +1,417 @@
+// backend.llvm.lower.state: the state of one function's lowering and the operations every part
+// of it shares: values in registers and in memory, loads, stores, copies, intrinsics, and the
+// constants and globals a body names.
+//
+// Exports, each imported by name (`import backend.llvm.lower.state.Lower`): `Lower`, `In`,
+// `Val`, `TrapSite`.
+//
+// Every local of the function has a stack slot (an `alloca` of the entry block, LLVM's `sroa`
+// makes registers of them), or for a parameter passed in memory, the memory it arrives in.  An
+// operation reads its operands into LLVM values, computes, and stores the result into its
+// destination's slot: no LLVM value lives across a CIR block.
+
+import backend.abi.runtime.TrapKind
+import backend.llvm.ir.body.CastOp
+import backend.llvm.ir.builder.Builder
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Label
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.module.Module
+import backend.llvm.lower.consts.Encoded
+import backend.llvm.lower.consts.encode
+import backend.llvm.lower.names.fn_type_of
+import backend.llvm.lower.names.frozen_symbol
+import backend.llvm.lower.names.function_symbol
+import backend.llvm.lower.session.Session
+import backend.llvm.lower.shapes.Form
+import backend.llvm.lower.shapes.Shapes
+import backend.llvm.lower.sig.Sig
+import backend.llvm.lower.sig.signature
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.func.Site
+import cir.ids.InstId
+import cir.side.Defers
+import cir.side.Proofs
+import std.collections.Map
+import std.mem
+import types.key.TypeId
+import types.key.ValueId
+
+/// What one function's lowering reads.
+pub const In = struct {
+    pub s: &Session,
+    pub f: &Function,
+    pub proofs: &Proofs,
+    pub defers: &Defers,
+}
+
+/// A value as the lowering holds it.
+pub const Val = enum {
+    /// Zero-sized: nothing.
+    Empty,
+    /// In an LLVM value of its register type.
+    Reg(Value),
+    /// In memory, at this address.
+    Mem(Value),
+}
+
+/// A check that failed jumps to its site: the block that prints the message and ends the
+/// program.
+pub const TrapSite = struct {
+    pub label: Label,
+    pub kind: TrapKind,
+    /// The instruction or terminator whose span the message names.
+    pub at: Site,
+}
+
+/// The lowering of one function.
+pub const Lower = linear struct {
+    pub(package) mut m: Module,
+    pub(package) mut b: Builder,
+    pub(package) mut shapes: Shapes,
+    /// The slot of each local; `None` for a zero-sized one.
+    pub(package) mut locals: List(?Value),
+    /// The block of each CIR block.
+    pub(package) mut labels: List(Label),
+    pub(package) mut traps: List(TrapSite),
+    /// The function's own signature.
+    pub sig: Sig,
+    /// The function's own symbol.
+    pub symbol: List(u8),
+    /// The CIR instruction or terminator being lowered, for the trap sites its checks make.
+    pub(package) mut at: Site,
+    /// The CIR instructions and terminators lowered.
+    pub(package) mut cir_count: u32,
+    // The globals of the functions and frozen objects named so far, by reference.
+    functions: Map(u32, GlobalId),
+    frozen: Map(u32, GlobalId),
+    // The frozen objects declared and not yet defined.
+    pending: List((ValueId, GlobalId)),
+
+    /// A lowering of a function of signature `sig` into module `m`.
+    pub fn init(ctx: &Ctx, m: Module, shapes: Shapes, sig: Sig, symbol: List(u8)) Stop!Lower {
+        var module = m
+        match Builder.init(ctx, &mut module, sig.fn_ty) {
+            Ok(b) => {
+                let alloc = module.alloc
+                Ok(Lower {
+                    m: module,
+                    b,
+                    shapes,
+                    locals: List(?Value).init(alloc),
+                    labels: List(Label).init(alloc),
+                    traps: List(TrapSite).init(alloc),
+                    sig,
+                    symbol,
+                    at: Site.Inst(InstId.MIN),
+                    cir_count: 0,
+                    functions: Map(u32, GlobalId).init(alloc),
+                    frozen: Map(u32, GlobalId).init(alloc),
+                    pending: List((ValueId, GlobalId)).init(alloc),
+                })
+            },
+            Err(e) => {
+                module.deinit()
+                shapes.deinit()
+                sig.deinit()
+                symbol.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Frees everything but the module, and gives the module and the unfinished builder back.
+    pub fn into_parts(self: Lower) (Module, Builder) {
+        let Lower {
+            m,
+            b,
+            shapes,
+            locals,
+            labels,
+            traps,
+            sig,
+            symbol,
+            at: _,
+            cir_count: _,
+            functions,
+            frozen,
+            pending,
+        } = self
+        shapes.deinit()
+        locals.deinit()
+        labels.deinit()
+        traps.deinit()
+        sig.deinit()
+        symbol.deinit()
+        functions.deinit()
+        frozen.deinit()
+        pending.deinit()
+        (m, b)
+    }
+
+    // Types and constants.
+
+    /// `iN`.
+    pub fn int(self: &mut Lower, ctx: &Ctx, bits: u32) Stop!Ty { self.m.int(ctx, bits) }
+
+    /// The integer constant `bits` of type `ty`.
+    pub fn const_int(self: &mut Lower, ctx: &Ctx, ty: Ty, bits: u128) Stop!Value {
+        Ok(Value.Const(self.m.const_int(ctx, ty, bits)?))
+    }
+
+    /// The `i64` constant `x`.
+    pub fn i64(self: &mut Lower, ctx: &Ctx, x: u64) Stop!Value {
+        let t = self.m.int(ctx, 64)?
+        self.const_int(ctx, t, x as u128)
+    }
+
+    /// The `i1` constant `x`.
+    pub fn i1(self: &mut Lower, ctx: &Ctx, x: bool) Stop!Value {
+        let t = self.m.int(ctx, 1)?
+        self.const_int(ctx, t, if x { 1 } else { 0 })
+    }
+
+    /// How a value of `ty` is held.
+    pub fn form(self: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId) Stop!Form {
+        self.shapes.form(ctx, x.s.layouts, &mut self.m, ty)
+    }
+
+    /// The size and alignment of `ty`.
+    pub fn size_align(self: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId) Stop!(u64, u32) {
+        let l = self.shapes.layout(ctx, x.s.layouts, ty)?
+        Ok((l.size, l.align))
+    }
+
+    // Memory.
+
+    /// A new stack slot of `size` bytes aligned to `align`, in the entry block.
+    pub fn slot(self: &mut Lower, ctx: &Ctx, size: u64, align: u32) Stop!Value {
+        let i8 = self.m.int(ctx, 8)?
+        let t = self.m.array(ctx, size, i8)?
+        self.b.alloca(ctx, &mut self.m, t, align)
+    }
+
+    /// The value of type `ty` at `addr`.
+    pub fn load(self: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId, addr: Value) Stop!Val {
+        let (_, align) = self.size_align(ctx, x, ty)?
+        match self.form(ctx, x, ty)? {
+            .Empty => Ok(.Empty),
+            .Memory => Ok(.Mem(addr)),
+            .Reg(t) => Ok(.Reg(self.load_reg(ctx, t, addr, align)?)),
+        }
+    }
+
+    /// The register value of type `t` at `addr`: a `bool` is a byte in memory.
+    pub fn load_reg(self: &mut Lower, ctx: &Ctx, t: Ty, addr: Value, align: u32) Stop!Value {
+        let i1 = self.m.int(ctx, 1)?
+        if t != i1 { return self.b.load(ctx, t, addr, align, .NotAtomic) }
+        let i8 = self.m.int(ctx, 8)?
+        let byte = self.b.load(ctx, i8, addr, align, .NotAtomic)?
+        self.b.cast(ctx, .Trunc, byte, i1)
+    }
+
+    /// Stores `v`, a value of type `ty`, at `addr`.
+    pub fn store(self: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId, addr: Value, v: Val) Stop!void {
+        let (size, align) = self.size_align(ctx, x, ty)?
+        match v {
+            .Empty => Ok(),
+            .Reg(r) => self.store_reg(ctx, addr, r, align),
+            .Mem(src) => self.copy_bytes(ctx, addr, src, size),
+        }
+    }
+
+    /// Stores the register value `r` at `addr`: a `bool` as a byte.
+    pub fn store_reg(self: &mut Lower, ctx: &Ctx, addr: Value, r: Value, align: u32) Stop!void {
+        let i1 = self.m.int(ctx, 1)?
+        let t = self.b.type_of(ctx, &mut self.m, r)?
+        if t != i1 { return self.b.store(ctx, addr, r, align, .NotAtomic) }
+        let i8 = self.m.int(ctx, 8)?
+        let byte = self.b.cast(ctx, .ZExt, r, i8)?
+        self.b.store(ctx, addr, byte, align, .NotAtomic)
+    }
+
+    /// Copies `size` bytes from `src` to `dst`, which may overlap (an assignment of a part of a
+    /// value to the value).
+    pub fn copy_bytes(self: &mut Lower, ctx: &Ctx, dst: Value, src: Value, size: u64) Stop!void {
+        if size == 0 { return Ok() }
+        let n = self.i64(ctx, size)?
+        let no = self.i1(ctx, false)?
+        self.intrinsic_call(ctx, "llvm.memmove.p0.p0.i64", &[dst, src, n, no])?
+        Ok()
+    }
+
+    /// Fills `size` bytes at `dst` with the byte `byte`.
+    pub fn fill(self: &mut Lower, ctx: &Ctx, dst: Value, byte: Value, size: Value) Stop!void {
+        let no = self.i1(ctx, false)?
+        _ = self.intrinsic_call(ctx, "llvm.memset.p0.i64", &[dst, byte, size, no])?
+        Ok()
+    }
+
+    /// `addr` moved by `offset` bytes.
+    pub fn offset(self: &mut Lower, ctx: &Ctx, addr: Value, offset: u64) Stop!Value {
+        self.b.offset(ctx, &mut self.m, addr, offset, true)
+    }
+
+    /// A call of the LLVM intrinsic `name`, whose type follows from the arguments' types and,
+    /// for a result, the table below.
+    pub fn intrinsic_call(self: &mut Lower, ctx: &Ctx, name: []u8, args: []Value) Stop!Value {
+        defer var params = List(Ty).init(ctx.alloc())
+        for a in args { params.push(self.b.type_of(ctx, &mut self.m, a)?)? }
+        let result = self.intrinsic_result(ctx, name, params.as_slice())?
+        self.call_named(ctx, name, result, params.as_slice(), args)
+    }
+
+    /// A call of the function `name` of the C convention, declared with these types.
+    pub fn call_named(
+        self: &mut Lower,
+        ctx: &Ctx,
+        name: []u8,
+        result: Ty,
+        params: []Ty,
+        args: []Value,
+    ) Stop!Value {
+        let fn_ty = self.m.function(ctx, result, params, false)?
+        let g = self.m.global(ctx, name, .Function(fn_ty))?
+        self.b.call(ctx, &mut self.m, fn_ty, Value.Global(g), args, None)
+    }
+
+    // The result type of an LLVM intrinsic: `void` for the memory ones, the overflow pair for
+    // `with.overflow`, and the first argument's type for the rest.
+    fn intrinsic_result(self: &mut Lower, ctx: &Ctx, name: []u8, params: []Ty) Stop!Ty {
+        if mem.starts_with(u8, name, "llvm.mem") { return self.m.void(ctx) }
+        let first = *(params.get(0) ?? return self.m.void(ctx))
+        if mem.index_of_slice(u8, name, "with.overflow") is Some(_) {
+            let flag = self.flag_type(ctx, first)?
+            return self.m.structure(ctx, false, &[first, flag])
+        }
+        Ok(first)
+    }
+
+    /// The type of a condition on values of type `t`: `i1`, or a mask of a vector's lanes.
+    pub fn flag_type(self: &mut Lower, ctx: &Ctx, t: Ty) Stop!Ty {
+        let i1 = self.m.int(ctx, 1)?
+        match self.m.type_view(t) {
+            .Vector(lanes, _) => self.m.vector(ctx, lanes, i1),
+            _ => Ok(i1),
+        }
+    }
+
+    /// True when any lane of the condition `c` is: `c` itself when it is no mask.
+    pub fn any_lane(self: &mut Lower, ctx: &Ctx, c: Value) Stop!Value {
+        let t = self.b.type_of(ctx, &mut self.m, c)?
+        if not (self.m.type_view(t) is .Vector(_, _)) { return Ok(c) }
+        let i1 = self.m.int(ctx, 1)?
+        self.call_named(ctx, "llvm.vector.reduce.or", i1, &[t], &[c])
+    }
+
+    // Globals.
+
+    /// The global of the function reference `value`, declared with its signature.
+    pub fn function(self: &mut Lower, ctx: &Ctx, s: &Session, value: ValueId) Stop!GlobalId {
+        if self.functions.get(&value.raw()) is Some(g) { return Ok(*g) }
+        defer var name = List(u8).init(ctx.alloc())
+        function_symbol(ctx, s, value, &mut name)?
+        let fn_type = fn_type_of(ctx, s, value)?
+        let sig = signature(ctx, s, &mut self.shapes, &mut self.m, fn_type, &[])?
+        let fn_ty = sig.fn_ty
+        let attrs = sig.call_attrs(ctx, &mut self.m)
+        sig.deinit()
+        let g = self.m.global(ctx, name.as_slice(), .Function(fn_ty))?
+        let info = self.m.global_mut(ctx, g)?
+        if info.attrs is None { info.attrs = attrs? }
+        _ = self.functions.insert(value.raw(), g)?
+        Ok(g)
+    }
+
+    /// The global holding the frozen object `value`: a constant every object that names it
+    /// defines once (`linkonce_odr`).
+    pub fn frozen(self: &mut Lower, ctx: &Ctx, s: &Session, value: ValueId) Stop!GlobalId {
+        if self.frozen.get(&value.raw()) is Some(g) { return Ok(*g) }
+        defer var name = List(u8).init(ctx.alloc())
+        frozen_symbol(ctx, s, value, &mut name)?
+        let ptr = self.m.ptr(ctx)?
+        let g = self.m.global(ctx, name.as_slice(), .Variable(ptr))?
+        _ = self.frozen.insert(value.raw(), g)?
+        self.pending.push((value, g))?
+        Ok(g)
+    }
+
+    /// Defines the frozen objects named so far, and those they point to.
+    pub fn define_frozen(self: &mut Lower, ctx: &Ctx, s: &Session) Stop!void {
+        while self.pending.pop() is Some((value, g)) {
+            let ty = s.types.pool.type_of(value)
+            let align = self.shapes.layout(ctx, s.layouts, ty)?.align
+            defer let e = encode(ctx, s, &mut self.shapes, ctx.alloc(), value)?
+            let init = self.encoded(ctx, s, &e)?
+            let value_ty = self.m.const_type(ctx, init)?
+            let info = self.m.global_mut(ctx, g)?
+            info.kind = .Variable(value_ty)
+            info.linkage = .LinkOnceOdr
+            info.hidden = true
+            info.constant = true
+            info.align = align
+            info.init = Some(init)
+        }
+        Ok()
+    }
+
+    /// The constant of the encoded bytes `e`: one `[N x i8]` without addresses, else a packed
+    /// struct of byte runs and addresses.
+    pub fn encoded(self: &mut Lower, ctx: &Ctx, s: &Session, e: &Encoded) Stop!ConstId {
+        if e.relocs.len() == 0 { return self.m.bytes(ctx, e.bytes.as_slice()) }
+        let pointer = s.layouts.target.pointer_bytes() as u64
+        defer var elems = List(Value).init(ctx.alloc())
+        defer var types = List(Ty).init(ctx.alloc())
+        var at: u64 = 0
+        for r in e.relocs.as_slice() {
+            self.byte_run(ctx, e, at, r.offset, &mut elems, &mut types)?
+            let g = match r.target {
+                .Frozen(v) => self.frozen(ctx, s, v)?,
+                .Function(v) => self.function(ctx, s, v)?,
+            }
+            let k = self.m.offset(ctx, g, r.addend.bit_cast(i64))?
+            elems.push(Value.Const(k))?
+            types.push(self.m.ptr(ctx)?)?
+            at = r.offset + pointer
+        }
+        self.byte_run(ctx, e, at, e.bytes.len() as u64, &mut elems, &mut types)?
+        let t = self.m.structure(ctx, true, types.as_slice())?
+        self.m.aggregate(ctx, t, elems.as_slice())
+    }
+
+    // The bytes `[from, to)` of `e` as one `[N x i8]` element, when there are any.
+    fn byte_run(
+        self: &mut Lower,
+        ctx: &Ctx,
+        e: &Encoded,
+        from: u64,
+        to: u64,
+        elems: &mut List(Value),
+        types: &mut List(Ty),
+    ) Stop!void {
+        if to <= from { return Ok() }
+        let run = e.bytes.as_slice().slice(from as usize, to as usize)
+            ?? return Err(ctx.bug("llvm lower: an address outside its value"))
+        let k = self.m.bytes(ctx, run)?
+        elems.push(Value.Const(k))?
+        types.push(self.m.const_type(ctx, k)?)?
+        Ok()
+    }
+
+    /// A private constant holding the encoded value `value`, for an operand that lives in
+    /// memory: its address.
+    pub fn constant_in_memory(self: &mut Lower, ctx: &Ctx, s: &Session, value: ValueId) Stop!Value {
+        Ok(Value.Global(self.frozen(ctx, s, value)?))
+    }
+
+    /// Converts the register value `v` with `op` to `to`, nothing when it already has that type.
+    pub fn convert(self: &mut Lower, ctx: &Ctx, op: CastOp, v: Value, to: Ty) Stop!Value {
+        let from = self.b.type_of(ctx, &mut self.m, v)?
+        if from == to { return Ok(v) }
+        self.b.cast(ctx, op, v, to)
+    }
+}

@@ -1,0 +1,383 @@
+// backend.llvm.lower.inst: one CIR instruction, but calls, intrinsics and views.
+//
+// Exports, each imported by name (`import backend.llvm.lower.inst.lower_inst`): `lower_inst`,
+// `reg`, `put`, `operand_type`, `slice_words`.
+//
+// An instruction reads its operands, computes, and stores into its destination.  An operand in
+// memory is an address, read when it is stored; so an aggregate built from operands in memory
+// is built in a fresh slot first and then copied, as its destination may be one of them.
+
+import backend.llvm.ir.body.Flags
+import backend.llvm.ir.ids.Label
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.arith
+import backend.llvm.lower.arith.fit_int
+import backend.llvm.lower.calls.call
+import backend.llvm.lower.consts.case_number
+import backend.llvm.lower.enums.discriminant
+import backend.llvm.lower.enums.enum_number
+import backend.llvm.lower.enums.write_case
+import backend.llvm.lower.intrinsics.intrinsic
+import backend.llvm.lower.place.address
+import backend.llvm.lower.place.check
+import backend.llvm.lower.place.operand
+import backend.llvm.lower.place.place_type
+import backend.llvm.lower.place.proof_of
+import backend.llvm.lower.place.slice_parts
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.state.Val
+import backend.llvm.lower.views
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.Cast
+import cir.inst.CastKind
+import cir.inst.Inst
+import cir.inst.Operand
+import cir.inst.Repeat
+import cir.inst.Slice
+import cir.typing.elem_type
+import cir.typing.operand_type as typed_operand
+import types.key.TypeId
+
+// A `Repeat` of more elements than this is a loop.
+const UNROLLED: u64 = 8
+
+/// Lowers `inst`.
+pub fn lower_inst(l: &mut Lower, ctx: &Ctx, x: &In, inst: &Inst) Stop!void {
+    match *inst {
+        .Assign(a) => {
+            let v = operand(l, ctx, x, &a.src)?
+            put(l, ctx, x, a.dst, v)
+        },
+        .Ref(r) => {
+            let (addr, _) = address(l, ctx, x, r.of)?
+            put(l, ctx, x, r.dst, .Reg(addr))
+        },
+        .RawAddr(r) => {
+            let (addr, _) = address(l, ctx, x, r.of)?
+            put(l, ctx, x, r.dst, .Reg(addr))
+        },
+        .Slice(s) => slice(l, ctx, x, &s),
+        .Unary(u) => {
+            let ty = operand_type(ctx, x, &u.arg)?
+            let a = reg(l, ctx, x, &u.arg)?
+            let v = arith.unary(l, ctx, x, u.op, ty, a)?
+            put(l, ctx, x, u.dst, .Reg(v))
+        },
+        .Binary(b) => {
+            let ty = operand_type(ctx, x, &b.lhs)?
+            let lhs = reg(l, ctx, x, &b.lhs)?
+            let rhs = reg(l, ctx, x, &b.rhs)?
+            let v = arith.binary(l, ctx, x, b.op, ty, lhs, rhs)?
+            put(l, ctx, x, b.dst, .Reg(v))
+        },
+        .Cast(c) => cast(l, ctx, x, &c),
+        .Aggregate(a) => aggregate(l, ctx, x, &a),
+        .Repeat(r) => repeat(l, ctx, x, &r),
+        .Len(n) => {
+            let (addr, ty) = address(l, ctx, x, n.of)?
+            let (_, len) = slice_words(l, ctx, x, addr, ty)?
+            put(l, ctx, x, n.dst, .Reg(len))
+        },
+        .Discriminant(d) => {
+            let (addr, ty) = address(l, ctx, x, d.of)?
+            let index = discriminant(l, ctx, x, addr, ty)?
+            put_int(l, ctx, x, d.dst, index)
+        },
+        .Call(c) => call(l, ctx, x, &c),
+        .Intrinsic(i) => intrinsic(l, ctx, x, &i),
+        .MakeView(v) => views.make_view(l, ctx, x, &v),
+        .ViewUpcast(v) => views.upcast(l, ctx, x, &v),
+        .ViewConst(v) => views.view_const(l, ctx, x, &v),
+        .StorageLive(_) | .StorageDead(_) | .Deferred(_) => Ok(),
+    }
+}
+
+/// The type of `op`.
+pub fn operand_type(ctx: &Ctx, x: &In, op: &Operand) Stop!TypeId {
+    Ok(
+        typed_operand(ctx, x.f, x.s.types, op)?
+            ?? return Err(ctx.bug("llvm lower: an operand without a type")),
+    )
+}
+
+/// The value of `op`, which is held in a register.
+pub fn reg(l: &mut Lower, ctx: &Ctx, x: &In, op: &Operand) Stop!Value {
+    match operand(l, ctx, x, op)? {
+        .Reg(v) => Ok(v),
+        .Mem(_) | .Empty => Err(
+            ctx.bug("llvm lower: an operand in memory where a register is read"),
+        ),
+    }
+}
+
+/// Stores `v` into `dst`.
+pub fn put(l: &mut Lower, ctx: &Ctx, x: &In, dst: PlaceId, v: Val) Stop!void {
+    let (addr, ty) = address(l, ctx, x, dst)?
+    l.store(ctx, x, ty, addr, v)
+}
+
+// Stores the integer `v` into `dst`, converted to its width.
+fn put_int(l: &mut Lower, ctx: &Ctx, x: &In, dst: PlaceId, v: Value) Stop!void {
+    let ty = place_type(ctx, x, dst)?
+    let .Reg(t) = l.form(ctx, x, ty)? else {
+        return Err(ctx.bug("llvm lower: an integer in memory"))
+    }
+    let fitted = fit_int(l, ctx, v, t)?
+    put(l, ctx, x, dst, .Reg(fitted))
+}
+
+/// The address of the first element and the length (an `i64`) of the array or slice of type
+/// `ty` at `addr`.
+pub fn slice_words(l: &mut Lower, ctx: &Ctx, x: &In, addr: Value, ty: TypeId) Stop!(Value, Value) {
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    match lay.parts {
+        .Array(a) => Ok((addr, l.i64(ctx, a.len)?)),
+        .Fields(f) => slice_parts(l, ctx, x, addr, f.offsets),
+        _ => Err(ctx.bug("llvm lower: the elements of a type without elements")),
+    }
+}
+
+/// Writes the slice of `data` and `len` into the slice at `addr` of type `ty`.
+pub fn write_slice(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    addr: Value,
+    ty: TypeId,
+    data: Value,
+    len: Value,
+) Stop!void {
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    let .Fields(f) = lay.parts else {
+        return Err(ctx.bug("llvm lower: a slice without its two words"))
+    }
+    let pointer = x.s.layouts.target.pointer_bytes()
+    let at_ptr = l.offset(ctx, addr, *(f.offsets.get(0) ?? &0))?
+    l.b.store(ctx, at_ptr, data, pointer, .NotAtomic)?
+    let at_len = l.offset(ctx, addr, *(f.offsets.get(1) ?? &8))?
+    l.b.store(ctx, at_len, len, 8, .NotAtomic)
+}
+
+// `d = p[lo..hi]`.
+fn slice(l: &mut Lower, ctx: &Ctx, x: &In, s: &Slice) Stop!void {
+    let (addr, ty) = address(l, ctx, x, s.of)?
+    let (data, len) = slice_words(l, ctx, x, addr, ty)?
+    let lo = match s.lo {
+        Some(op) => reg(l, ctx, x, &op)?,
+        None => l.i64(ctx, 0)?,
+    }
+    let hi = match s.hi {
+        Some(op) => reg(l, ctx, x, &op)?,
+        None => len,
+    }
+    if proof_of(l, x, .SliceBounds, None, 0) != .Proven {
+        let ordered = l.b.cmp(ctx, &mut l.m, .Ule, lo, hi)?
+        let inside = l.b.cmp(ctx, &mut l.m, .Ule, hi, len)?
+        let ok = l.b.binary(ctx, &mut l.m, .And, ordered, inside, Flags.NONE)?
+        check(l, ctx, ok, .Slice)?
+    }
+    let elem = elem_type(x.s.types, ty)
+        ?? return Err(ctx.bug("llvm lower: a slice of a type without elements"))
+    let (stride, _) = l.size_align(ctx, x, elem)?
+    let size = l.i64(ctx, stride)?
+    let skip = l.b.binary(ctx, &mut l.m, .Mul, lo, size, Flags.NUW)?
+    let i8 = l.int(ctx, 8)?
+    let first = l.b.gep(ctx, i8, data, &[skip], true)?
+    let count = l.b.binary(ctx, &mut l.m, .Sub, hi, lo, Flags.NUW)?
+    let (dst, dst_ty) = address(l, ctx, x, s.dst)?
+    write_slice(l, ctx, x, dst, dst_ty, first, count)
+}
+
+// `d` = `a` converted.
+fn cast(l: &mut Lower, ctx: &Ctx, x: &In, c: &Cast) Stop!void {
+    let from = operand_type(ctx, x, &c.arg)?
+    let to = place_type(ctx, x, c.dst)?
+    let v = operand(l, ctx, x, &c.arg)?
+    match c.kind {
+        .ArrayToSlice => {
+            let .Reg(array) = v else {
+                return Err(ctx.bug("llvm lower: an array reference in memory"))
+            }
+            let .Ref(r) = x.s.types.key(from) else {
+                return Err(ctx.bug("llvm lower: an array reference that is no reference"))
+            }
+            let pointee = r.to
+            let (_, len) = slice_words(l, ctx, x, array, pointee)?
+            let (dst, _) = address(l, ctx, x, c.dst)?
+            write_slice(l, ctx, x, dst, to, array, len)
+        },
+        .SliceToPtr => {
+            let .Mem(at) = v else { return Err(ctx.bug("llvm lower: a slice in a register")) }
+            let (data, _) = slice_words(l, ctx, x, at, from)?
+            put(l, ctx, x, c.dst, .Reg(data))
+        },
+        .EnumToInt => {
+            let n = match v {
+                .Reg(r) => enum_number(l, ctx, x, from, r)?,
+                .Empty => l.i64(ctx, case_number(ctx, x.s, from, 0)?.truncate(u64))?,
+                // A tagged enum holds the index in its tag.
+                .Mem(at) => {
+                    let index = discriminant(l, ctx, x, at, from)?
+                    enum_number(l, ctx, x, from, index)?
+                },
+            }
+            put_int(l, ctx, x, c.dst, n)
+        },
+        .BitCast => bit_cast(l, ctx, x, c.dst, to, v),
+        .FromRange |
+            .Distinct |
+            .RefToRaw |
+            .PtrToPtr |
+            .MutToShared |
+            .FnToPtr |
+            .DropPromise => put(l, ctx, x, c.dst, v),
+        _ => {
+            let .Reg(a) = v else {
+                return Err(ctx.bug("llvm lower: a conversion of a value in memory"))
+            }
+            let .Reg(t) = l.form(ctx, x, to)? else {
+                return Err(ctx.bug("llvm lower: a conversion to a value in memory"))
+            }
+            let r = arith.cast(l, ctx, x, c.kind, from, to, a, t)?
+            put(l, ctx, x, c.dst, .Reg(r))
+        },
+    }
+}
+
+// The same bits as another type: through memory when one side is held there.
+fn bit_cast(l: &mut Lower, ctx: &Ctx, x: &In, dst: PlaceId, to: TypeId, v: Val) Stop!void {
+    let (addr, _) = address(l, ctx, x, dst)?
+    match (v, l.form(ctx, x, to)?) {
+        (.Reg(a), .Reg(t)) => {
+            let r = arith.cast(l, ctx, x, CastKind.BitCast, to, to, a, t)?
+            l.store(ctx, x, to, addr, .Reg(r))
+        },
+        (.Reg(a), _) => l.store_reg(ctx, addr, a, 1),
+        (.Mem(src), _) => {
+            let (size, _) = l.size_align(ctx, x, to)?
+            l.copy_bytes(ctx, addr, src, size)
+        },
+        (.Empty, _) => Ok(),
+    }
+}
+
+// `d` = a value built from its parts.
+fn aggregate(l: &mut Lower, ctx: &Ctx, x: &In, a: &Aggregate) Stop!void {
+    defer var vals = List(Val).init(ctx.alloc())
+    defer var tys = List(TypeId).init(ctx.alloc())
+    var in_memory = false
+    for op in a.args {
+        tys.push(operand_type(ctx, x, &op)?)?
+        let v = operand(l, ctx, x, &op)?
+        in_memory = in_memory or v is .Mem(_)
+        vals.push(v)?
+    }
+    let (dst, ty) = address(l, ctx, x, a.dst)?
+    let (size, align) = l.size_align(ctx, x, ty)?
+    let at = if in_memory { l.slot(ctx, size, align)? } else { dst }
+    match a.kind {
+        .Case(variant) => write_case(l, ctx, x, at, ty, variant, vals.as_slice(), tys.as_slice())?,
+        .Union(_) => if vals.get(0) is Some(v) { l.store(ctx, x, *(tys.get(0) ?? &ty), at, *v)? },
+        .Struct | .Tuple | .Closure | .Array => write_parts(
+            l,
+            ctx,
+            x,
+            at,
+            ty,
+            vals.as_slice(),
+            tys.as_slice(),
+        )?,
+    }
+    if in_memory { l.copy_bytes(ctx, dst, at, size)? }
+    Ok()
+}
+
+// The fields or elements of a value of type `ty` at `addr`.
+fn write_parts(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    addr: Value,
+    ty: TypeId,
+    vals: []Val,
+    tys: []TypeId,
+) Stop!void {
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    for (i, v) in vals.enumerate() {
+        let offset = match lay.parts {
+            .Fields(f) => *(f.offsets.get(i) ?? return Err(ctx.bug("llvm lower: no such field"))),
+            .Array(e) => i as u64 * e.stride,
+            _ => return Err(ctx.bug("llvm lower: parts of a type without parts")),
+        }
+        let p = l.offset(ctx, addr, offset)?
+        l.store(
+            ctx,
+            x,
+            *(tys.get(i) ?? return Err(ctx.bug("llvm lower: a part without its type"))),
+            p,
+            v,
+        )?
+    }
+    Ok()
+}
+
+// `d = [a] ** N`: stored N times, in a loop past a few.
+fn repeat(l: &mut Lower, ctx: &Ctx, x: &In, r: &Repeat) Stop!void {
+    let elem = operand_type(ctx, x, &r.arg)?
+    let v = operand(l, ctx, x, &r.arg)?
+    let (dst, ty) = address(l, ctx, x, r.dst)?
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    let .Array(e) = lay.parts else {
+        // A zero-sized array.
+        return Ok()
+    }
+    if e.len <= UNROLLED {
+        for i in 0..e.len {
+            let p = l.offset(ctx, dst, i * e.stride)?
+            l.store(ctx, x, elem, p, v)?
+        }
+        return Ok()
+    }
+    repeat_loop(l, ctx, x, dst, elem, v, e.stride, e.len)
+}
+
+// for i in 0..len { dst[i] = v }, the counter in a slot.
+fn repeat_loop(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    dst: Value,
+    elem: TypeId,
+    v: Val,
+    stride: u64,
+    len: u64,
+) Stop!void {
+    let i64 = l.int(ctx, 64)?
+    let counter = l.slot(ctx, 8, 8)?
+    let zero = l.i64(ctx, 0)?
+    l.b.store(ctx, counter, zero, 8, .NotAtomic)?
+    let head: Label = l.b.label()?
+    let body = l.b.label()?
+    let done = l.b.label()?
+    l.b.br(ctx, head)?
+    l.b.begin(ctx, head)?
+    let i = l.b.load(ctx, i64, counter, 8, .NotAtomic)?
+    let end = l.i64(ctx, len)?
+    let more = l.b.cmp(ctx, &mut l.m, .Ult, i, end)?
+    l.b.cond_br(ctx, more, body, done)?
+    l.b.begin(ctx, body)?
+    let size = l.i64(ctx, stride)?
+    let skip = l.b.binary(ctx, &mut l.m, .Mul, i, size, Flags.NUW)?
+    let i8 = l.int(ctx, 8)?
+    let p = l.b.gep(ctx, i8, dst, &[skip], true)?
+    l.store(ctx, x, elem, p, v)?
+    let one = l.i64(ctx, 1)?
+    let next = l.b.binary(ctx, &mut l.m, .Add, i, one, Flags.NUW)?
+    l.b.store(ctx, counter, next, 8, .NotAtomic)?
+    l.b.br(ctx, head)?
+    l.b.begin(ctx, done)
+}

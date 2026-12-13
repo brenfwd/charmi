@@ -1,15 +1,19 @@
 // backend.llvm.ir.body: the instructions of one function and their blocks.
 //
 // Exports, each imported by name (`import backend.llvm.ir.body.Body`): `Body`, `Inst`, `Op`,
-// `BinOp`, `CastOp`, `Pred`, `Ordering`, `RmwOp`, `Flags`, `Block`.
+// `BinOp`, `CastOp`, `Pred`, `Ordering`, `RmwOp`, `Flags`, `Block`, `Remap`.
 //
 // An instruction is one fixed record; its operands are a run of `Value`s and the blocks a
 // terminator names a run of `Label`s.  Blocks are numbered in the order they are begun, which is
-// their order in the function; a branch names a block by its `Label` before that.  Each block is
-// a contiguous range of instructions ending in its terminator.
+// their order in the function; a branch names a block by its `Label` before that.  `order` lists
+// the instructions as they are written, block after block, each block ending in its terminator;
+// every `alloca` is at the start of the entry block, wherever it was made.
 //
 // The enumerations carry LLVM's bitcode numbers, so the writer copies them.
 
+import backend.llvm.ir.ids.AttrsId
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
 import backend.llvm.ir.ids.Label
 import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
@@ -169,6 +173,26 @@ pub const RmwOp = enum(u8) {
     UMin = 10,
 }
 
+/// The numbers of one module's types, constants, globals and attribute lists in another's.
+pub const Remap = struct {
+    pub types: []Ty,
+    pub consts: []ConstId,
+    pub globals: []GlobalId,
+    pub attrs: []?AttrsId,
+
+    /// The type `t` is in the other module.
+    pub fn ty(self: &Remap, t: Ty) Ty { *(self.types.get(t.raw() as usize) ?? &t) }
+
+    /// The value `v` is in the other module: a function's own values keep their numbers.
+    pub fn value(self: &Remap, v: Value) Value {
+        match v {
+            .Const(c) => .Const(*(self.consts.get(c.raw() as usize) ?? &c)),
+            .Global(g) => .Global(*(self.globals.get(g.raw() as usize) ?? &g)),
+            .Arg(_) | .Inst(_) => v,
+        }
+    }
+}
+
 /// One instruction.  24 bytes.
 pub const Inst = struct {
     pub op: Op,
@@ -186,7 +210,8 @@ pub const Inst = struct {
     pub aux: u32,
 }
 
-/// A block: its instructions are `Body.insts[first..end]`, the last its terminator.
+/// A block: its instructions are those numbered `Body.order[first..end]`, the last its
+/// terminator.
 pub const Block = struct {
     pub label: Label,
     pub first: u32,
@@ -199,6 +224,9 @@ pub const Body = linear struct {
     pub operands: List(Value),
     pub targets: List(Label),
     pub blocks: List(Block),
+    /// The numbers of the instructions in the order they are written: block by block, the
+    /// entry block's allocas first.
+    pub order: List(u32),
     // The number of each label's block once it is begun.
     pub numbers: List(?u32),
     /// The source line, column and scope of each instruction, when debug information is made:
@@ -212,6 +240,7 @@ pub const Body = linear struct {
             operands: List(Value).init(alloc),
             targets: List(Label).init(alloc),
             blocks: List(Block).init(alloc),
+            order: List(u32).init(alloc),
             numbers: List(?u32).init(alloc),
             locs: List(?u32).init(alloc),
         }
@@ -219,7 +248,8 @@ pub const Body = linear struct {
 
     /// Frees the body.
     pub fn deinit(self: Body) void {
-        let Body { insts, operands, targets, blocks, numbers, locs } = self
+        let Body { insts, operands, targets, blocks, order, numbers, locs } = self
+        order.deinit()
         insts.deinit()
         operands.deinit()
         targets.deinit()
@@ -249,5 +279,28 @@ pub const Body = linear struct {
     /// The label of block number `n`.
     pub fn label_of(self: &Body, n: u32) Label {
         (self.blocks.get(n as usize) ?? return id_of(Label, 0)).label
+    }
+
+    /// Renumbers the types, constants, globals and attribute lists the body names into another
+    /// module's, as `r` maps them.
+    pub fn remap(self: &mut Body, r: &Remap) void {
+        for i in 0..self.insts.len() {
+            let Some(inst) = self.insts.get_mut(i) else { break }
+            inst.ty = r.ty(inst.ty)
+            // The kinds whose `extra` is a type.
+            if inst.op == .Alloca or inst.op == .Gep or inst.op == .Call {
+                inst.extra = r.ty(id_of(Ty, inst.extra)).raw()
+            }
+            if inst.op == .Call and inst.aux > 0 {
+                inst.aux = if r.attrs.get((inst.aux - 1) as usize) is Some(a) and *a is Some(to) {
+                    to.raw() + 1
+                } else {
+                    0
+                }
+            }
+        }
+        for i in 0..self.operands.len() {
+            if self.operands.get_mut(i) is Some(v) { *v = r.value(*v) }
+        }
     }
 }

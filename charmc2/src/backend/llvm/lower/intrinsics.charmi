@@ -1,0 +1,619 @@
+// backend.llvm.lower.intrinsics: the intrinsic operations of CIR (`cir.inst.IntrinsicOp`) as LLVM
+// instructions and LLVM intrinsics.
+//
+// Exports, each imported by name (`import backend.llvm.lower.intrinsics.intrinsic`): `intrinsic`.
+//
+// An operation on vectors applies lane by lane where LLVM's does.  A floating-point reduction adds
+// or multiplies in lane order (LLVM's `vector.reduce.fadd` without reassociation).  Atomic
+// operations on `bool` act on its byte.  The operations that read or write run-time state the
+// program's start-up code owns (`heap.*`, `fiber.*`, `bench.*`, `sys.*`, the stack limit) are in
+// `lower.runtime`.
+
+import backend.llvm.ir.body.BinOp
+import backend.llvm.ir.body.Flags
+import backend.llvm.ir.body.Ordering
+import backend.llvm.ir.body.RmwOp
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.arith.fit_int
+import backend.llvm.lower.arith.scalar_kind
+import backend.llvm.lower.arith.type_suffix
+import backend.llvm.lower.enums.write_case
+import backend.llvm.lower.inst.operand_type
+import backend.llvm.lower.inst.put
+import backend.llvm.lower.inst.slice_words
+import backend.llvm.lower.inst.write_slice
+import backend.llvm.lower.machine
+import backend.llvm.lower.place.address
+import backend.llvm.lower.place.check
+import backend.llvm.lower.place.operand
+import backend.llvm.lower.place.place_type
+import backend.llvm.lower.place.proof_of
+import backend.llvm.lower.runtime.runtime_op
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.system
+import backend.llvm.lower.vector
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.PlaceId
+import cir.inst.Intrinsic
+import cir.inst.IntrinsicOp
+import cir.typing.elem_type
+import types.key.TypeId
+
+// The LLVM orderings of the orderings 0 to 4 of 10.1: Relaxed, Acquire, Release, AcqRel, SeqCst.
+const ORDERINGS: [5]Ordering = [.Monotonic, .Acquire, .Release, .AcqRel, .SeqCst]
+
+// The variants of an option.
+const SOME: u32 = 0
+const NONE: u32 = 1
+
+/// Lowers the intrinsic operation `i`.
+// fmt-allow: too-long-fn a dispatch over every intrinsic operation
+pub fn intrinsic(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let op = i.op
+    match op {
+        .AtomicLoad |
+            .AtomicStore |
+            .AtomicSwap |
+            .AtomicCmpxchg |
+            .AtomicCmpxchgWeak |
+            .AtomicAdd |
+            .AtomicSub |
+            .AtomicAnd |
+            .AtomicOr |
+            .AtomicXor |
+            .AtomicMax |
+            .AtomicMin |
+            .AtomicFence => atomic(l, ctx, x, i),
+        .FloatSqrt |
+            .FloatFloor |
+            .FloatCeil |
+            .FloatTrunc |
+            .FloatRound |
+            .FloatRoundEven |
+            .FloatAbs |
+            .FloatFma |
+            .FloatCopysign |
+            .FloatMinimum |
+            .FloatMaximum => float_op(l, ctx, x, i),
+        .MathCountOnes |
+            .MathLeadingZeros |
+            .MathTrailingZeros |
+            .MathByteSwap |
+            .MathReverseBits => bits_op(l, ctx, x, i),
+        .IntCheckedAdd |
+            .IntCheckedSub |
+            .IntCheckedMul |
+            .IntCheckedDiv |
+            .IntCheckedRem => checked(l, ctx, x, i),
+        .IntSaturatingAdd |
+            .IntSaturatingSub |
+            .IntSaturatingMul |
+            .IntMin |
+            .IntMax |
+            .IntAddUnchecked |
+            .IntSubUnchecked |
+            .IntMulUnchecked => int_op(l, ctx, x, i),
+        .MemCopy |
+            .MemSet |
+            .MemFromRawParts |
+            .MemFromRawPartsMut |
+            .SliceCopyFrom |
+            .PtrAdd |
+            .PtrSub |
+            .CryptoSecureZero => memory_op(l, ctx, x, i),
+        .HintLikely | .HintUnlikely | .MathValueBarrier => {
+            let v = arg(l, ctx, x, i, 0)?
+            result(l, ctx, x, i, v)
+        },
+        .HintAssume => {
+            let c = arg(l, ctx, x, i, 0)?
+            let void = l.m.void(ctx)?
+            let i1 = l.int(ctx, 1)?
+            _ = l.call_named(ctx, "llvm.assume", void, &[i1], &[c])?
+            Ok()
+        },
+        .HintPrefetchAt => prefetch(l, ctx, x, i),
+        .MemLeak | .MemUninit | .PatternDestructure => Ok(),
+        .VecSplat |
+            .VecFromArray |
+            .VecToArray |
+            .VecLane |
+            .VecWithLane |
+            .VecSelect |
+            .VecAll |
+            .VecAny |
+            .VecCount |
+            .VecToBits |
+            .VecShuffle |
+            .VecReduceAddWrapping |
+            .VecReduceMulWrapping |
+            .VecReduceMin |
+            .VecReduceMax |
+            .VecReduceAnd |
+            .VecReduceOr |
+            .VecReduceXor |
+            .VecReduceAdd |
+            .VecReduceMul |
+            .VecReduceMinimum |
+            .VecReduceMaximum |
+            .VecLoad |
+            .VecStore => vector.vector_op(l, ctx, x, i),
+        .BenchState |
+            .BenchKeepAddr |
+            .FiberSwitch |
+            .FiberTlsSlot |
+            .HeapProcessState |
+            .HeapCState |
+            .HeapTlsStripe |
+            .HeapCFree |
+            .HeapCMaxAlign |
+            .SysSpawnAddchdir |
+            .SysCLayout |
+            .SysErrnoLocation |
+            .ThreadSetStackLow |
+            .ValgrindRequest => system.system_op(l, ctx, x, i),
+        .ArchCpuHas | .X86Pshufb | .X86Crc32c | .Aarch64Tbl1 | .Aarch64Crc32 => machine.machine_op(
+            l,
+            ctx,
+            x,
+            i,
+        ),
+        .RtStackCheck | .RtStackLeave => runtime_op(l, ctx, x, i),
+    }
+}
+
+/// Operand `k` of `i`, in a register.
+pub fn arg(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, k: usize) Stop!Value {
+    let op = i.args.get(k) ?? return Err(ctx.bug("llvm lower: an intrinsic without its operand"))
+    match operand(l, ctx, x, op)? {
+        .Reg(v) => Ok(v),
+        .Mem(_) | .Empty => Err(ctx.bug("llvm lower: an intrinsic operand in memory")),
+    }
+}
+
+/// The type of operand `k` of `i`.
+pub fn arg_type(ctx: &Ctx, x: &In, i: &Intrinsic, k: usize) Stop!TypeId {
+    operand_type(
+        ctx,
+        x,
+        i.args.get(k) ?? return Err(ctx.bug("llvm lower: an intrinsic without its operand")),
+    )
+}
+
+/// The integer constant that operand `k` of `i` is.
+pub fn const_arg(ctx: &Ctx, x: &In, i: &Intrinsic, k: usize) Stop!u128 {
+    let .Const(v) = *(i.args.get(k)
+        ?? return Err(ctx.bug("llvm lower: an intrinsic without its operand"))) else {
+        return Err(ctx.bug("llvm lower: an intrinsic's compile-time operand that is no constant"))
+    }
+    match x.s.types.pool.value_key(v) {
+        .Int(n) => Ok(n.bits),
+        .Bool(b) => Ok(if b { 1 } else { 0 }),
+        _ => Err(ctx.bug("llvm lower: an intrinsic's compile-time operand that is no integer")),
+    }
+}
+
+/// Stores `v` into the destination of `i`, when it has one.
+pub fn result(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, v: Value) Stop!void {
+    let Some(dst) = i.dst else { return Ok() }
+    put(l, ctx, x, dst, .Reg(v))
+}
+
+/// A call of the overloaded LLVM intrinsic `llvm.NAME.SUFFIX` of the type `over`.
+pub fn llvm(l: &mut Lower, ctx: &Ctx, name: []u8, over: Ty, result: Ty, args: []Value) Stop!Value {
+    defer var full = List(u8).init(ctx.alloc())
+    full.extend_from_slice("llvm.")?
+    full.extend_from_slice(name)?
+    full.push(b'.')?
+    type_suffix(l, over, &mut full)?
+    defer var params = List(Ty).init(ctx.alloc())
+    for a in args { params.push(l.b.type_of(ctx, &mut l.m, a)?)? }
+    l.call_named(ctx, full.as_slice(), result, params.as_slice(), args)
+}
+
+// The ordering of the compile-time operand `k`.
+fn ordering(ctx: &Ctx, x: &In, i: &Intrinsic, k: usize) Stop!Ordering {
+    let n = const_arg(ctx, x, i, k)?
+    Ok(
+        *(ORDERINGS.get(n.truncate(usize))
+            ?? return Err(ctx.bug("llvm lower: an ordering outside 0 to 4"))),
+    )
+}
+
+fn atomic(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    if i.op == .AtomicFence {
+        if const_arg(ctx, x, i, 0)? == 0 { return Ok() }
+        return l.b.fence(ctx, ordering(ctx, x, i, 0)?)
+    }
+    let p = arg(l, ctx, x, i, 0)?
+    let ty = if i.op == .AtomicLoad {
+        place_type(
+            ctx,
+            x,
+            i.dst ?? return Err(ctx.bug("llvm lower: a load without its destination")),
+        )?
+    } else {
+        arg_type(ctx, x, i, 1)?
+    }
+    let (size, _) = l.size_align(ctx, x, ty)?
+    let align = size.truncate(u32).max(1)
+    let mem_ty = l.int(ctx, (size * 8).truncate(u32))?
+    let is_pointer = scalar_kind(ctx, x, ty)? is .Pointer
+    let word = if is_pointer { l.m.ptr(ctx)? } else { mem_ty }
+    match i.op {
+        .AtomicLoad => {
+            let v = l.b.load(ctx, word, p, align, ordering(ctx, x, i, 1)?)?
+            result(l, ctx, x, i, from_word(l, ctx, x, ty, v)?)
+        },
+        .AtomicStore => {
+            let v = to_word(l, ctx, x, ty, arg(l, ctx, x, i, 1)?, word)?
+            l.b.store(ctx, p, v, align, ordering(ctx, x, i, 2)?)
+        },
+        .AtomicCmpxchg | .AtomicCmpxchgWeak => {
+            let expected = to_word(l, ctx, x, ty, arg(l, ctx, x, i, 1)?, word)?
+            let new = to_word(l, ctx, x, ty, arg(l, ctx, x, i, 2)?, word)?
+            let orders = (ordering(ctx, x, i, 3)?, ordering(ctx, x, i, 4)?)
+            let pair = l.b.cmpxchg(
+                ctx,
+                &mut l.m,
+                p,
+                expected,
+                new,
+                orders,
+                i.op == .AtomicCmpxchgWeak,
+                align,
+            )?
+            let before = l.b.extract_value(ctx, &mut l.m, pair, 0)?
+            result(l, ctx, x, i, from_word(l, ctx, x, ty, before)?)
+        },
+        _ => {
+            let signed = scalar_kind(ctx, x, ty)? is .Int(_, true)
+            let rmw = rmw_op(i.op, signed)
+            let v = to_word(l, ctx, x, ty, arg(l, ctx, x, i, 1)?, word)?
+            let before = l.b.atomic_rmw(ctx, &mut l.m, rmw, p, v, ordering(ctx, x, i, 2)?, align)?
+            result(l, ctx, x, i, from_word(l, ctx, x, ty, before)?)
+        },
+    }
+}
+
+fn rmw_op(op: IntrinsicOp, signed: bool) RmwOp {
+    match op {
+        .AtomicAdd => .Add,
+        .AtomicSub => .Sub,
+        .AtomicAnd => .And,
+        .AtomicOr => .Or,
+        .AtomicXor => .Xor,
+        .AtomicMax => if signed { .Max } else { .UMax },
+        .AtomicMin => if signed { .Min } else { .UMin },
+        _ => .Xchg,
+    }
+}
+
+// A value of `ty` as the word an atomic operation acts on: a `bool` as its byte.
+fn to_word(l: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId, v: Value, word: Ty) Stop!Value {
+    if scalar_kind(ctx, x, ty)? is .Int(1, _) { return l.b.cast(ctx, .ZExt, v, word) }
+    Ok(v)
+}
+
+// The word an atomic operation gives back as a value of `ty`.
+fn from_word(l: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId, v: Value) Stop!Value {
+    if scalar_kind(ctx, x, ty)? is .Int(1, _) {
+        let i1 = l.int(ctx, 1)?
+        return l.b.cast(ctx, .Trunc, v, i1)
+    }
+    Ok(v)
+}
+
+fn float_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let name = match i.op {
+        .FloatSqrt => "sqrt",
+        .FloatFloor => "floor",
+        .FloatCeil => "ceil",
+        .FloatTrunc => "trunc",
+        .FloatRound => "round",
+        .FloatRoundEven => "roundeven",
+        .FloatAbs => "fabs",
+        .FloatFma => "fma",
+        .FloatCopysign => "copysign",
+        .FloatMinimum => "minimum",
+        _ => "maximum",
+    }
+    defer var args = List(Value).init(ctx.alloc())
+    for k in 0..i.args.len { args.push(arg(l, ctx, x, i, k)?)? }
+    let t = l.b.type_of(
+        ctx,
+        &mut l.m,
+        *(args.get(0) ?? return Err(ctx.bug("llvm lower: a float operation without operands"))),
+    )?
+    let v = llvm(l, ctx, name, t, t, args.as_slice())?
+    result(l, ctx, x, i, v)
+}
+
+fn bits_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let a = arg(l, ctx, x, i, 0)?
+    let t = l.b.type_of(ctx, &mut l.m, a)?
+    let no = l.i1(ctx, false)?
+    let v = match i.op {
+        .MathCountOnes => llvm(l, ctx, "ctpop", t, t, &[a])?,
+        .MathLeadingZeros => llvm(l, ctx, "ctlz", t, t, &[a, no])?,
+        .MathTrailingZeros => llvm(l, ctx, "cttz", t, t, &[a, no])?,
+        .MathByteSwap => if bits_of(l, t) == 8 { a } else { llvm(l, ctx, "bswap", t, t, &[a])? },
+        _ => llvm(l, ctx, "bitreverse", t, t, &[a])?,
+    }
+    let Some(dst) = i.dst else { return Ok() }
+    let .Reg(want) = l.form(ctx, x, place_type(ctx, x, dst)?)? else {
+        return Err(ctx.bug("llvm lower: a count in memory"))
+    }
+    // The counts are `u32` (or the operand's vector type).
+    let fitted = if l.m.type_view(want) is .Int(_) { fit_int(l, ctx, v, want)? } else { v }
+    put(l, ctx, x, dst, .Reg(fitted))
+}
+
+fn bits_of(l: &Lower, t: Ty) u32 { if l.m.type_view(t) is .Int(n) { n } else { 0 } }
+
+// `(T, T) ?T`: `None` where the operation overflows or divides by zero.
+fn checked(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let ty = arg_type(ctx, x, i, 0)?
+    let .Int(bits, signed) = scalar_kind(ctx, x, ty)? else {
+        return Err(ctx.bug("llvm lower: a checked operation on no integer"))
+    }
+    let a = arg(l, ctx, x, i, 0)?
+    let b = arg(l, ctx, x, i, 1)?
+    let t = l.b.type_of(ctx, &mut l.m, a)?
+    let (value, fails) = match i.op {
+        .IntCheckedDiv | .IntCheckedRem => checked_divide(l, ctx, i.op, bits, signed, a, b, t)?,
+        _ => {
+            let base = match (i.op, signed) {
+                (.IntCheckedAdd, true) => "sadd.with.overflow",
+                (.IntCheckedAdd, false) => "uadd.with.overflow",
+                (.IntCheckedSub, true) => "ssub.with.overflow",
+                (.IntCheckedSub, false) => "usub.with.overflow",
+                (_, true) => "smul.with.overflow",
+                (_, false) => "umul.with.overflow",
+            }
+            let flag = l.flag_type(ctx, t)?
+            let pair_ty = l.m.structure(ctx, false, &[t, flag])?
+            let pair = llvm(l, ctx, base, t, pair_ty, &[a, b])?
+            (l.b.extract_value(ctx, &mut l.m, pair, 0)?, l.b.extract_value(ctx, &mut l.m, pair, 1)?)
+        },
+    }
+    let Some(dst) = i.dst else { return Ok() }
+    // A vector's operation fails when any lane's does.
+    let any = l.any_lane(ctx, fails)?
+    write_option(l, ctx, x, dst, ty, value, any)
+}
+
+// The quotient or remainder, made safe to compute, and whether the checked form fails.
+fn checked_divide(
+    l: &mut Lower,
+    ctx: &Ctx,
+    op: IntrinsicOp,
+    bits: u32,
+    signed: bool,
+    a: Value,
+    b: Value,
+    t: Ty,
+) Stop!(Value, Value) {
+    let zero = Value.Const(l.m.zero(ctx, t)?)
+    var fails = l.b.cmp(ctx, &mut l.m, .Eq, b, zero)?
+    if signed {
+        let min = l.const_int(ctx, t, 1u128.shl_wrapping((bits - 1) as u128))?
+        let minus_one = l.const_int(ctx, t, u128.MAX)?
+        let is_min = l.b.cmp(ctx, &mut l.m, .Eq, a, min)?
+        let is_minus_one = l.b.cmp(ctx, &mut l.m, .Eq, b, minus_one)?
+        let both = l.b.binary(ctx, &mut l.m, .And, is_min, is_minus_one, Flags.NONE)?
+        fails = l.b.binary(ctx, &mut l.m, .Or, fails, both, Flags.NONE)?
+    }
+    // A divisor of 1 where the operation fails keeps the division defined.
+    let one = l.const_int(ctx, t, 1)?
+    let safe = l.b.select(ctx, &mut l.m, fails, one, b)?
+    let code = match (op, signed) {
+        (.IntCheckedDiv, true) => BinOp.SDiv,
+        (.IntCheckedDiv, false) => BinOp.UDiv,
+        (_, true) => BinOp.SRem,
+        (_, false) => BinOp.URem,
+    }
+    Ok((l.b.binary(ctx, &mut l.m, code, a, safe, Flags.NONE)?, fails))
+}
+
+// `dst = if fails { None } else { Some(value) }`, for `dst` of type `?T`.
+fn write_option(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    dst: PlaceId,
+    payload: TypeId,
+    value: Value,
+    fails: Value,
+) Stop!void {
+    let (at, ty) = address(l, ctx, x, dst)?
+    let none = l.b.label()?
+    let some = l.b.label()?
+    let join = l.b.label()?
+    l.b.cond_br(ctx, fails, none, some)?
+    l.b.begin(ctx, none)?
+    write_case(l, ctx, x, at, ty, NONE, &[], &[])?
+    l.b.br(ctx, join)?
+    l.b.begin(ctx, some)?
+    write_case(l, ctx, x, at, ty, SOME, &[.Reg(value)], &[payload])?
+    l.b.br(ctx, join)?
+    l.b.begin(ctx, join)
+}
+
+fn int_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let ty = arg_type(ctx, x, i, 0)?
+    let signed = scalar_kind(ctx, x, ty)? is .Int(_, true)
+    let a = arg(l, ctx, x, i, 0)?
+    let b = arg(l, ctx, x, i, 1)?
+    let t = l.b.type_of(ctx, &mut l.m, a)?
+    let wrap = if signed { Flags.NSW } else { Flags.NUW }
+    let v = match i.op {
+        .IntSaturatingAdd => llvm(l, ctx, if signed { "sadd.sat" } else { "uadd.sat" }, t, t, &[
+            a,
+            b,
+        ])?,
+        .IntSaturatingSub => llvm(l, ctx, if signed { "ssub.sat" } else { "usub.sat" }, t, t, &[
+            a,
+            b,
+        ])?,
+        .IntSaturatingMul => saturating_mul(l, ctx, signed, a, b, t)?,
+        .IntMin => llvm(l, ctx, if signed { "smin" } else { "umin" }, t, t, &[a, b])?,
+        .IntMax => llvm(l, ctx, if signed { "smax" } else { "umax" }, t, t, &[a, b])?,
+        .IntAddUnchecked => l.b.binary(ctx, &mut l.m, .Add, a, b, wrap)?,
+        .IntSubUnchecked => l.b.binary(ctx, &mut l.m, .Sub, a, b, wrap)?,
+        _ => l.b.binary(ctx, &mut l.m, .Mul, a, b, wrap)?,
+    }
+    result(l, ctx, x, i, v)
+}
+
+// The product, or the bound it passes: the largest value, or for signed operands of different
+// signs the lowest.
+fn saturating_mul(l: &mut Lower, ctx: &Ctx, signed: bool, a: Value, b: Value, t: Ty) Stop!Value {
+    let flag = l.flag_type(ctx, t)?
+    let pair_ty = l.m.structure(ctx, false, &[t, flag])?
+    let pair = llvm(
+        l,
+        ctx,
+        if signed { "smul.with.overflow" } else { "umul.with.overflow" },
+        t,
+        pair_ty,
+        &[a, b],
+    )?
+    let product = l.b.extract_value(ctx, &mut l.m, pair, 0)?
+    let over = l.b.extract_value(ctx, &mut l.m, pair, 1)?
+    let bits = bits_of(l, t)
+    let all = l.const_int(ctx, t, u128.MAX)?
+    if not signed { return l.b.select(ctx, &mut l.m, over, all, product) }
+    let max = l.const_int(ctx, t, u128.MAX.shr_wrapping((129 - bits) as u128))?
+    let min = l.const_int(ctx, t, 1u128.shl_wrapping((bits - 1) as u128))?
+    let signs = l.b.binary(ctx, &mut l.m, .Xor, a, b, Flags.NONE)?
+    let zero = Value.Const(l.m.zero(ctx, t)?)
+    let negative = l.b.cmp(ctx, &mut l.m, .Slt, signs, zero)?
+    let bound = l.b.select(ctx, &mut l.m, negative, min, max)?
+    l.b.select(ctx, &mut l.m, over, bound, product)
+}
+
+fn memory_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    match i.op {
+        .MemCopy => {
+            let dst = arg(l, ctx, x, i, 0)?
+            let src = arg(l, ctx, x, i, 1)?
+            let n = arg(l, ctx, x, i, 2)?
+            let bytes = scaled(l, ctx, x, arg_type(ctx, x, i, 0)?, n)?
+            let no = l.i1(ctx, false)?
+            _ = l.intrinsic_call(ctx, "llvm.memmove.p0.p0.i64", &[dst, src, bytes, no])?
+            Ok()
+        },
+        .MemSet => {
+            let dst = arg(l, ctx, x, i, 0)?
+            let byte = arg(l, ctx, x, i, 1)?
+            let n = arg(l, ctx, x, i, 2)?
+            l.fill(ctx, dst, byte, n)
+        },
+        .CryptoSecureZero => {
+            let .Mem(at) = operand(
+                l,
+                ctx,
+                x,
+                i.args.get(0) ?? return Err(ctx.bug("llvm lower: no buffer")),
+            )? else { return Err(ctx.bug("llvm lower: a slice in a register")) }
+            let (data, len) = slice_words(l, ctx, x, at, arg_type(ctx, x, i, 0)?)?
+            let i8 = l.int(ctx, 8)?
+            let zero = l.const_int(ctx, i8, 0)?
+            let volatile = l.i1(ctx, true)?
+            _ = l.intrinsic_call(ctx, "llvm.memset.p0.i64", &[data, zero, len, volatile])?
+            Ok()
+        },
+        .MemFromRawParts | .MemFromRawPartsMut => {
+            let p = arg(l, ctx, x, i, 0)?
+            let n = arg(l, ctx, x, i, 1)?
+            let Some(dst) = i.dst else { return Ok() }
+            let (at, ty) = address(l, ctx, x, dst)?
+            write_slice(l, ctx, x, at, ty, p, n)
+        },
+        .SliceCopyFrom => copy_from(l, ctx, x, i),
+        _ => {
+            let p = arg(l, ctx, x, i, 0)?
+            let n = arg(l, ctx, x, i, 1)?
+            let bytes = scaled(l, ctx, x, arg_type(ctx, x, i, 0)?, n)?
+            let moved = if i.op == .PtrSub {
+                let zero = l.i64(ctx, 0)?
+                l.b.binary(ctx, &mut l.m, .Sub, zero, bytes, Flags.NONE)?
+            } else {
+                bytes
+            }
+            let i8 = l.int(ctx, 8)?
+            let v = l.b.gep(ctx, i8, p, &[moved], false)?
+            result(l, ctx, x, i, v)
+        },
+    }
+}
+
+// `n` elements of what the pointer type `ptr_ty` points to, in bytes.
+fn scaled(l: &mut Lower, ctx: &Ctx, x: &In, ptr_ty: TypeId, n: Value) Stop!Value {
+    let to = match x.s.types.key(ptr_ty) {
+        .Ptr(p) => p.to,
+        .Ref(r) => r.to,
+        _ => return Err(ctx.bug("llvm lower: a pointer operation on no pointer")),
+    }
+    let (size, _) = l.size_align(ctx, x, to)?
+    let k = l.i64(ctx, size)?
+    l.b.binary(ctx, &mut l.m, .Mul, n, k, Flags.NONE)
+}
+
+// `dst.copy_from(src)`: the lengths must agree.
+fn copy_from(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let dst_ty = arg_type(ctx, x, i, 0)?
+    let src_ty = arg_type(ctx, x, i, 1)?
+    let .Mem(dst_at) = operand(
+        l,
+        ctx,
+        x,
+        i.args.get(0) ?? return Err(ctx.bug("llvm lower: no slice")),
+    )? else { return Err(ctx.bug("llvm lower: a slice in a register")) }
+    let .Mem(src_at) = operand(
+        l,
+        ctx,
+        x,
+        i.args.get(1) ?? return Err(ctx.bug("llvm lower: no slice")),
+    )? else { return Err(ctx.bug("llvm lower: a slice in a register")) }
+    let (dst, dst_len) = slice_words(l, ctx, x, dst_at, dst_ty)?
+    let (src, src_len) = slice_words(l, ctx, x, src_at, src_ty)?
+    if proof_of(l, x, .LenEq, None, 0) != .Proven {
+        let ok = l.b.cmp(ctx, &mut l.m, .Eq, dst_len, src_len)?
+        check(l, ctx, ok, .Length)?
+    }
+    let elem = elem_type(x.s.types, dst_ty) ?? return Err(ctx.bug("llvm lower: a copy of no slice"))
+    let (size, _) = l.size_align(ctx, x, elem)?
+    let k = l.i64(ctx, size)?
+    let bytes = l.b.binary(ctx, &mut l.m, .Mul, dst_len, k, Flags.NUW)?
+    let no = l.i1(ctx, false)?
+    _ = l.intrinsic_call(ctx, "llvm.memmove.p0.p0.i64", &[dst, src, bytes, no])?
+    Ok()
+}
+
+// `hint.prefetch_at(p, offset, write, locality)`.
+fn prefetch(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let p = arg(l, ctx, x, i, 0)?
+    let offset = arg(l, ctx, x, i, 1)?
+    let i8 = l.int(ctx, 8)?
+    let at = l.b.gep(ctx, i8, p, &[offset], false)?
+    let i32 = l.int(ctx, 32)?
+    let write = l.const_int(ctx, i32, const_arg(ctx, x, i, 2)?)?
+    let locality = l.const_int(ctx, i32, const_arg(ctx, x, i, 3)?.min(3))?
+    // The data cache.
+    let data = l.const_int(ctx, i32, 1)?
+    let void = l.m.void(ctx)?
+    let ptr = l.m.ptr(ctx)?
+    _ = l.call_named(
+        ctx,
+        "llvm.prefetch.p0",
+        void,
+        &[ptr, i32, i32, i32],
+        &[at, write, locality, data],
+    )?
+    Ok()
+}

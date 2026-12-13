@@ -32,6 +32,10 @@ pub const Builder = linear struct {
     operands: List(Value),
     targets: List(Label),
     blocks: List(Block),
+    // The instructions of the blocks, in block order, by number; and the allocas, which all go
+    // to the start of the entry block whenever they are made.
+    order: List(u32),
+    hoisted: List(u32),
     // The number of each label's block once it is begun.
     numbers: List(?u32),
     locs: List(?u32),
@@ -51,6 +55,8 @@ pub const Builder = linear struct {
             operands: List(Value).init(alloc),
             targets: List(Label).init(alloc),
             blocks: List(Block).init(alloc),
+            order: List(u32).init(alloc),
+            hoisted: List(u32).init(alloc),
             numbers: List(?u32).init(alloc),
             locs: List(?u32).init(alloc),
             fn_ty,
@@ -67,14 +73,44 @@ pub const Builder = linear struct {
 
     /// The finished body: every label begun, the last block closed.
     pub fn finish(self: Builder, ctx: &Ctx) Stop!Body {
-        var complete = self.open is None
-        let body = self.into_body()
-        for n in body.numbers.as_slice() {
+        var complete = self.open is None and self.blocks.len() > 0
+        for n in self.numbers.as_slice() {
             if n is None { complete = false }
         }
         if not complete {
-            body.deinit()
+            self.abandon()
             return Err(ctx.bug("llvm ir: a block left open or a label never begun"))
+        }
+        // The allocas go first; every block's range moves past them, and the entry block's
+        // range starts with them.
+        var me = self
+        let h = me.hoisted.len().truncate(u32)
+        for i in 0..me.blocks.len() {
+            if me.blocks.get_mut(i) is Some(b) {
+                if i > 0 { b.first += h }
+                b.end += h
+            }
+        }
+        let grown = me.hoisted.extend_from_slice(me.order.as_slice())
+        let Builder {
+            insts,
+            operands,
+            targets,
+            blocks,
+            order,
+            hoisted,
+            numbers,
+            locs,
+            fn_ty: _,
+            void_ty: _,
+            ptr_ty: _,
+            open: _,
+        } = me
+        order.deinit()
+        let body = Body { insts, operands, targets, blocks, order: hoisted, numbers, locs }
+        if grown is Err(e) {
+            body.deinit()
+            return Err(e)
         }
         Ok(body)
     }
@@ -85,6 +121,8 @@ pub const Builder = linear struct {
             operands,
             targets,
             blocks,
+            order,
+            hoisted,
             numbers,
             locs,
             fn_ty: _,
@@ -92,7 +130,8 @@ pub const Builder = linear struct {
             ptr_ty: _,
             open: _,
         } = self
-        Body { insts, operands, targets, blocks, numbers, locs }
+        hoisted.deinit()
+        Body { insts, operands, targets, blocks, order, numbers, locs }
     }
 
     /// A new label.
@@ -110,7 +149,7 @@ pub const Builder = linear struct {
             ?? return Err(ctx.bug("llvm ir: a label of another body"))
         if *slot is Some(_) { return Err(ctx.bug("llvm ir: a label begun twice")) }
         *slot = Some(n)
-        let at = self.insts.len().truncate(u32)
+        let at = self.order.len().truncate(u32)
         self.blocks.push(Block { label, first: at, end: at })?
         self.open = Some(n)
         Ok()
@@ -151,7 +190,12 @@ pub const Builder = linear struct {
         targets: []Label,
         fields: (u8, u16, u32, u32),
     ) Stop!Value {
-        let block = self.open ?? return Err(ctx.bug("llvm ir: an instruction outside a block"))
+        let hoist = op == .Alloca
+        let block = if hoist {
+            0
+        } else {
+            self.open ?? return Err(ctx.bug("llvm ir: an instruction outside a block"))
+        }
         let (sub, flags, extra, aux) = fields
         let first = self.operands.len().truncate(u32)
         self.operands.extend_from_slice(operands)?
@@ -169,16 +213,19 @@ pub const Builder = linear struct {
             aux,
         })?
         self.locs.push(None)?
-        if is_terminator(op) {
-            let b = self.blocks.get_mut(block as usize)
-                ?? return Err(ctx.bug("llvm ir: lost block"))
-            b.end = n + 1
-            self.open = None
+        if hoist {
+            self.hoisted.push(n)?
+            return Ok(Value.Inst(n))
         }
+        self.order.push(n)?
+        let b = self.blocks.get_mut(block as usize) ?? return Err(ctx.bug("llvm ir: lost block"))
+        b.end = self.order.len().truncate(u32)
+        if is_terminator(op) { self.open = None }
         Ok(Value.Inst(n))
     }
 
     /// Gives the last instruction the source location `loc` (a metadata index).
+    /// An `alloca` has none.
     pub fn locate_last(self: &mut Builder, loc: u32) void {
         if self.locs.last_mut() is Some(slot) { *slot = Some(loc) }
     }

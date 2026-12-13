@@ -11,10 +11,11 @@ are section 8.3 of the specification.
   bitcode of older writers, which keeps a tip-of-tree LLVM pin from breaking the writer.
 - **LLVM is called through its C API for three things only**: reading a bitcode buffer into a module, running
   the optimization pipeline for the profile, and emitting an object (plus the frame sizes it reports).
-  The bindings for exactly those entry points live in this directory.
+  The calls go through `std.llvm` (`run.charmi`); this directory declares no bindings of its own.
 - **Shards**: functions are grouped into modules by stable identity; each module is optimized and emitted on its
-  own worker.  Release profiles write ThinLTO summaries and run the thin link across shards, so that sharding
-  costs no run-time performance; the development LLVM profile uses many small shards and no cross-shard step.
+  own worker.  Optimizing across shards is done by the compiler, not by a link-time step: a release shard
+  imports `available_externally` copies of the functions of other shards it calls (`Shard.push_import`), so
+  sharding costs no inlining; the development LLVM profile uses many small shards and imports nothing.
 - Optimization facts come from the analyses: `nsw`/`nuw`, `inbounds`, `exact` and range metadata are attached
   only where `Proofs` says proven (8.3).  Unproven shifts are masked.  Overflow traps use the
   `with.overflow` intrinsics and a cold call.
@@ -22,10 +23,10 @@ are section 8.3 of the specification.
 ## Contents
 
 - `ir/`: types, constants, instructions, metadata and attributes as flat arrays; a builder.
-- `bc/`: the bitcode writer (abbreviations, the bitstream, the module, type, constant, function, metadata and
-  summary blocks).
+- `bc/`: the bitcode writer (abbreviations, the bitstream, the module, type, constant, function and metadata
+  blocks).
 - `lower/`: CIR function plus tables to `ir`, one function at a time, in parallel.
-- `run/`: the C API bindings, target machine set-up from `targets/`, pipelines per profile, object emission.
+- `run.charmi`: target machine set-up from `targets/`, pipelines per profile, object emission, through `std.llvm`.
 - Debug information as LLVM metadata, equivalent in content to what `dwarf/` writes for the native back end.
 
 ## Invariants

@@ -1,0 +1,262 @@
+// backend.llvm.lower.place: the address of a place, and the checks of the obligations its path
+// and its instruction carry.
+//
+// Exports, each imported by name (`import backend.llvm.lower.place.address`): `address`,
+// `proof_of`, `check`, `operand`, `place_type`.
+//
+// A place is its local's slot moved by each projection: a field or payload by its offset in the
+// layout, an array element by the stride, a slice element through the slice's pointer, a
+// dereference by loading the pointer.  An index whose obligation is proven is used as it is,
+// with an `inbounds` address; any other is compared with the length first, and a failed
+// comparison jumps to a trap site (`check`).
+
+import backend.abi.runtime.TrapKind
+import backend.llvm.ir.body.BinOp
+import backend.llvm.ir.body.Flags
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.consts.stored_tag
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.state.TrapSite
+import backend.llvm.lower.state.Val
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.ObligationKind
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.side.Proof
+import cir.typing.elem_type
+import cir.typing.place_type as typed_place
+import cir.typing.step_type
+import types.key.TypeId
+import types.key.ValueId
+import types.layout.Layout
+
+/// The answer to the obligation of `kind` at the current site, for step `step` of `place`
+/// (`None` for one the operation itself makes); `Proven` when the site has none.
+pub fn proof_of(l: &Lower, x: &In, kind: ObligationKind, place: ?PlaceId, step: u32) Proof {
+    let run = match l.at {
+        .Inst(i) => x.f.inst_obligations(i),
+        .Term(b) => x.f.term_obligations(b),
+    }
+    for id in run.iter() {
+        let o = x.f.obligation(id)
+        if o.kind == kind and o.place == place and (place is None or o.step == step) {
+            return x.proofs.get(id)
+        }
+    }
+    Proof.Proven
+}
+
+/// Continues only where `ok` (an `i1`) holds; elsewhere jumps to a trap site of `kind`.
+pub fn check(l: &mut Lower, ctx: &Ctx, ok: Value, kind: TrapKind) Stop!void {
+    let trap = l.b.label()?
+    let next = l.b.label()?
+    l.b.cond_br(ctx, ok, next, trap)?
+    l.traps.push(TrapSite { label: trap, kind, at: l.at })?
+    l.b.begin(ctx, next)
+}
+
+/// The type of `place`.
+pub fn place_type(ctx: &Ctx, x: &In, place: PlaceId) Stop!TypeId {
+    Ok(
+        typed_place(ctx, x.f, x.s.types, place)?
+            ?? return Err(ctx.bug("llvm lower: a place without a type")),
+    )
+}
+
+/// The value `op` reads.
+pub fn operand(l: &mut Lower, ctx: &Ctx, x: &In, op: &Operand) Stop!Val {
+    match *op {
+        .Copy(p) | .Move(p) => {
+            let (addr, ty) = address(l, ctx, x, p)?
+            l.load(ctx, x, ty, addr)
+        },
+        .Const(v) => constant(l, ctx, x, v),
+    }
+}
+
+/// The value `v`: a register constant, or a constant in memory.
+pub fn constant(l: &mut Lower, ctx: &Ctx, x: &In, v: ValueId) Stop!Val {
+    let ty = x.s.types.type_of(v)
+    match l.form(ctx, x, ty)? {
+        .Empty => Ok(.Empty),
+        .Memory => Ok(.Mem(l.constant_in_memory(ctx, x.s, v)?)),
+        .Reg(t) => Ok(.Reg(register_constant(l, ctx, x, v, t)?)),
+    }
+}
+
+// The constant `v` held in a register of type `t`.
+fn register_constant(l: &mut Lower, ctx: &Ctx, x: &In, value: ValueId, t: Ty) Stop!Value {
+    // An option held in a register (a pointer with its niche) is its payload, or the niche.
+    var v = value
+    while x.s.types.pool.value_key(v) is .Case(c) and c.payload is Some(p) { v = p }
+    match x.s.types.pool.value_key(v) {
+        .Bool(b) => l.i1(ctx, b),
+        .Int(i) => l.const_int(ctx, t, i.bits),
+        .Float(f) => Ok(Value.Const(l.m.const_float(ctx, t, f.bits)?)),
+        .Fn(_) => Ok(Value.Global(l.function(ctx, x.s, v)?)),
+        .Case(c) => payload_free_case(l, ctx, x, x.s.types.type_of(v), c.index, t),
+        .Zst(_) => Ok(Value.Const(l.m.zero(ctx, t)?)),
+        .Pointer(_) | .Aggregate(_) | .Bytes(_) | .Slice(_) => {
+            // An address or a vector: read the frozen copy, which knows its relocations.
+            let at = l.constant_in_memory(ctx, x.s, v)?
+            let ty = x.s.types.type_of(v)
+            let (_, align) = l.size_align(ctx, x, ty)?
+            l.load_reg(ctx, t, at, align)
+        },
+        .Big(_) | .Type(_) => Err(ctx.bug("llvm lower: a compile-time-only value at run time")),
+    }
+}
+
+// The register value of variant `index` without payload: an option's niche pattern, or an enum's
+// stored integer.
+fn payload_free_case(l: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId, index: u32, t: Ty) Stop!Value {
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    let bits = match lay.parts {
+        .Niched(n) => n.value,
+        _ => stored_tag(ctx, x.s, ty, index)?,
+    }
+    if bits == 0 or not (l.m.type_view(t) is .Int(_)) { return Ok(Value.Const(l.m.zero(ctx, t)?)) }
+    l.const_int(ctx, t, bits)
+}
+
+/// The address of `place` and its type.
+pub fn address(l: &mut Lower, ctx: &Ctx, x: &In, place: PlaceId) Stop!(Value, TypeId) {
+    let view = x.f.place(place)
+    var ty = x.f.local(view.local).ty
+    var addr = local_slot(l, ctx, view.local)?
+    for (k, step) in view.path.enumerate() {
+        let next = step_type(ctx, x.s.types, ty, &step)?
+            ?? return Err(ctx.bug("llvm lower: a projection that does not apply"))
+        addr = project(l, ctx, x, addr, ty, step, place, k.truncate(u32))?
+        ty = next
+    }
+    Ok((addr, ty))
+}
+
+/// The slot of `local`: `null` for a zero-sized one, which nothing reads or writes.
+pub fn local_slot(l: &mut Lower, ctx: &Ctx, local: LocalId) Stop!Value {
+    if l.locals.get(local.raw() as usize) is Some(slot) and *slot is Some(v) { return Ok(v) }
+    let ptr = l.m.ptr(ctx)?
+    Ok(Value.Const(l.m.zero(ctx, ptr)?))
+}
+
+// The address step `step` of a place of type `ty` at `addr` makes.
+fn project(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    addr: Value,
+    ty: TypeId,
+    step: Projection,
+    place: PlaceId,
+    k: u32,
+) Stop!Value {
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    match step {
+        .Field(n) => {
+            let .Fields(f) = lay.parts else {
+                return Err(ctx.bug("llvm lower: a field of a type without fields"))
+            }
+            l.offset(
+                ctx,
+                addr,
+                *(f.offsets.get(n as usize) ?? return Err(ctx.bug("llvm lower: no such field"))),
+            )
+        },
+        .Payload(v, n) => {
+            let at = payload_offset(l, ctx, x, ty, &lay, v, n)?
+            l.offset(ctx, addr, at)
+        },
+        .ConstIndex(n) => {
+            let i = l.i64(ctx, n as u64)?
+            element(l, ctx, x, addr, ty, &lay, i, place, k)
+        },
+        .Index(local) => {
+            let slot = local_slot(l, ctx, local)?
+            let i64 = l.int(ctx, 64)?
+            let i = l.b.load(ctx, i64, slot, 8, .NotAtomic)?
+            element(l, ctx, x, addr, ty, &lay, i, place, k)
+        },
+        .Deref => {
+            let ptr = l.m.ptr(ctx)?
+            l.b.load(ctx, ptr, addr, x.s.layouts.target.pointer_bytes(), .NotAtomic)
+        },
+    }
+}
+
+/// The offset of payload value `n` of case `v` in a value of type `ty`.
+pub fn payload_offset(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    ty: TypeId,
+    lay: &Layout,
+    v: u32,
+    n: u32,
+) Stop!u64 {
+    let area = match lay.parts {
+        .Tagged(t) => t.payload,
+        .Niched(_) => 0,
+        _ => return Err(ctx.bug("llvm lower: a payload of a type without cases")),
+    }
+    let payload = x.s.types.payload(ctx, ty, v)? ?? return Err(ctx.bug("llvm lower: no such case"))
+    if not (x.s.types.key(payload) is .Tuple(_)) { return Ok(area) }
+    let inner = l.shapes.layout(ctx, x.s.layouts, payload)?
+    let .Fields(f) = inner.parts else { return Ok(area) }
+    Ok(area + *(f.offsets.get(n as usize) ?? &0))
+}
+
+// The address of element `i` of the array or slice at `addr`, the index checked unless proven.
+fn element(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    addr: Value,
+    ty: TypeId,
+    lay: &Layout,
+    i: Value,
+    place: PlaceId,
+    k: u32,
+) Stop!Value {
+    let proven = proof_of(l, x, .Index, Some(place), k) == .Proven
+    let (base, len, stride) = match lay.parts {
+        .Array(a) => (addr, l.i64(ctx, a.len)?, a.stride),
+        .Fields(f) => {
+            let elem = elem_type(x.s.types, ty)
+                ?? return Err(ctx.bug("llvm lower: an index of no slice"))
+            let el = l.shapes.layout(ctx, x.s.layouts, elem)?
+            let (data, len) = slice_parts(l, ctx, x, addr, f.offsets)?
+            (data, len, el.size)
+        },
+        _ => return Err(ctx.bug("llvm lower: an index of a type without elements")),
+    }
+    if not proven {
+        let ok = l.b.cmp(ctx, &mut l.m, .Ult, i, len)?
+        check(l, ctx, ok, .Index)?
+    }
+    let size = l.i64(ctx, stride)?
+    let flags = if proven { Flags.NUW | Flags.NSW } else { Flags.NONE }
+    let bytes = l.b.binary(ctx, &mut l.m, BinOp.Mul, i, size, flags)?
+    let i8 = l.int(ctx, 8)?
+    l.b.gep(ctx, i8, base, &[bytes], proven)
+}
+
+/// The pointer and the length of the slice at `addr`, whose two words are at `offsets`.
+pub fn slice_parts(l: &mut Lower, ctx: &Ctx, x: &In, addr: Value, offsets: []u64) Stop!(
+    Value,
+    Value,
+) {
+    let pointer = x.s.layouts.target.pointer_bytes()
+    let ptr = l.m.ptr(ctx)?
+    let i64 = l.int(ctx, 64)?
+    let at_ptr = l.offset(ctx, addr, *(offsets.get(0) ?? &0))?
+    let data = l.b.load(ctx, ptr, at_ptr, pointer, .NotAtomic)?
+    let at_len = l.offset(ctx, addr, *(offsets.get(1) ?? &8))?
+    let len = l.b.load(ctx, i64, at_len, 8, .NotAtomic)?
+    Ok((data, len))
+}

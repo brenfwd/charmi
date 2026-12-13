@@ -1,0 +1,121 @@
+// backend.llvm.lower.machine: the intrinsic operations of 10.1 on the CPU: `arch.cpu_has` and the
+// instructions of `x86` and `aarch64`.
+//
+// Exports, each imported by name (`import backend.llvm.lower.machine.machine_op`): `machine_op`.
+//
+// `arch.cpu_has(name)` is a constant when the answer is known when compiling: `false` for a feature
+// of another architecture, `true` for one the build or the function's `@target_features` assumes.
+// Otherwise it tests the feature's bit in the word the start-up code fills
+// (`backend.abi.runtime.CPU_FEATURES`).  The instructions are LLVM's target intrinsics; the
+// function's `target-features` (`lower.func`) let instruction selection use them.
+
+import backend.abi.runtime.CPU_FEATURES
+import backend.abi.runtime.cpu_feature_bit
+import backend.llvm.ir.body.Flags
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.arith.fit_int
+import backend.llvm.lower.intrinsics.arg
+import backend.llvm.lower.intrinsics.result
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.Intrinsic
+import targets.features.Feature
+
+/// Lowers the CPU operation `i`.
+pub fn machine_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    match i.op {
+        .ArchCpuHas => cpu_has(l, ctx, x, i),
+        .X86Pshufb => table(l, ctx, x, i, "llvm.x86.ssse3.pshuf.b.128"),
+        .Aarch64Tbl1 => table(l, ctx, x, i, "llvm.aarch64.neon.tbl1.v16i8"),
+        .X86Crc32c | .Aarch64Crc32 => crc(l, ctx, x, i),
+        _ => Err(ctx.bug("llvm lower: an operation that is not on the CPU")),
+    }
+}
+
+// `x86.pshufb` and `aarch64.tbl1`: a lookup of 16 bytes in 16 bytes.
+fn table(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, name: []u8) Stop!void {
+    let a = arg(l, ctx, x, i, 0)?
+    let b = arg(l, ctx, x, i, 1)?
+    let i8 = l.int(ctx, 8)?
+    let bytes = l.m.vector(ctx, 16, i8)?
+    let v = l.call_named(ctx, name, bytes, &[bytes, bytes], &[a, b])?
+    result(l, ctx, x, i, v)
+}
+
+// `x86.crc32c_*` and `aarch64.crc32*`: the instruction for the width of the data.  x86's 64-bit
+// form keeps its state in a 64-bit register; Arm's takes 8, 16 and 32-bit data in a 32-bit one.
+fn crc(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let state = arg(l, ctx, x, i, 0)?
+    let data = arg(l, ctx, x, i, 1)?
+    let data_ty = l.b.type_of(ctx, &mut l.m, data)?
+    let .Int(bits) = l.m.type_view(data_ty) else {
+        return Err(ctx.bug("llvm lower: a CRC of no integer"))
+    }
+    let i32 = l.int(ctx, 32)?
+    let i64 = l.int(ctx, 64)?
+    let v = if i.op == .X86Crc32c {
+        let name = match bits {
+            8 => "llvm.x86.sse42.crc32.32.8",
+            16 => "llvm.x86.sse42.crc32.32.16",
+            32 => "llvm.x86.sse42.crc32.32.32",
+            _ => "llvm.x86.sse42.crc32.64.64",
+        }
+        let acc = if bits == 64 { i64 } else { i32 }
+        l.call_named(ctx, name, acc, &[acc, data_ty], &[state, data])?
+    } else {
+        let (name, wide) = match bits {
+            8 => ("llvm.aarch64.crc32b", i32),
+            16 => ("llvm.aarch64.crc32h", i32),
+            32 => ("llvm.aarch64.crc32w", i32),
+            _ => ("llvm.aarch64.crc32x", i64),
+        }
+        let word = fit_int(l, ctx, data, wide)?
+        l.call_named(ctx, name, i32, &[i32, wide], &[state, word])?
+    }
+    result(l, ctx, x, i, v)
+}
+
+// `arch.cpu_has(name)`.
+fn cpu_has(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let name = const_text(ctx, x, i, 0)?
+    let target = x.s.target
+    let Some(f) = Feature.from_name(target.arch, name) else {
+        // A feature of another architecture (an unknown name was refused before).
+        let no = l.i1(ctx, false)?
+        return result(l, ctx, x, i, no)
+    }
+    if target.features.has(f) or x.f.attrs.features.has(f) {
+        let yes = l.i1(ctx, true)?
+        return result(l, ctx, x, i, yes)
+    }
+    let i64 = l.int(ctx, 64)?
+    let word = l.m.global(ctx, CPU_FEATURES, .Variable(i64))?
+    let bits = l.b.load(ctx, i64, Value.Global(word), 8, .NotAtomic)?
+    let mask = l.const_int(ctx, i64, cpu_feature_bit(f) as u128)?
+    let set = l.b.binary(ctx, &mut l.m, .And, bits, mask, Flags.NONE)?
+    let zero = l.const_int(ctx, i64, 0)?
+    let has = l.b.cmp(ctx, &mut l.m, .Ne, set, zero)?
+    result(l, ctx, x, i, has)
+}
+
+// The text a compile-time `[]u8` operand `k` of `i` is.
+fn const_text(ctx: &Ctx, x: &In, i: &Intrinsic, k: usize) Stop![]u8 {
+    let pool = &x.s.types.pool
+    let .Const(v) = *(i.args.get(k)
+        ?? return Err(ctx.bug("llvm lower: an intrinsic without its operand"))) else {
+        return Err(ctx.bug("llvm lower: a feature name that is no constant"))
+    }
+    let .Slice(s) = pool.value_key(v) else {
+        return Err(ctx.bug("llvm lower: a feature name that is no slice"))
+    }
+    let .Frozen(base) = s.base else { return Err(ctx.bug("llvm lower: a feature name in code")) }
+    let .Bytes(b) = pool.value_key(base) else {
+        return Err(ctx.bug("llvm lower: a feature name that is no bytes"))
+    }
+    let start = s.offset as usize
+    let text = b.bytes.slice(start, start + s.len as usize)
+        ?? return Err(ctx.bug("llvm lower: a feature name past its bytes"))
+    Ok(text)
+}
