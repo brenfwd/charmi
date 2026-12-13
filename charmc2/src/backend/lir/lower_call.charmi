@@ -37,6 +37,7 @@ import base.stop.Stop
 import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.inst.Call
+import cir.inst.Operand
 import cir.types.Types
 import types.key.CallConv
 import types.key.TypeId
@@ -258,30 +259,8 @@ pub fn call(l: &mut Lower, ctx: &Ctx, c: &Call) Stop!void {
                 l.env.types.type_of(function),
             )
         },
-        .Indirect(target) => {
-            let ty = lower_mem.operand_type(l, ctx, &target)?
-            (LirCallee.Indirect(lower_mem.read_reg(l, ctx, &target)?), ty)
-        },
-        .Method(method) => {
-            let view = c.args.get(0)
-                ?? return Err(ctx.bug("lir.lower: a method call without a view"))
-            let view_ty = lower_mem.operand_type(l, ctx, view)?
-            let at = lower_mem.read_mem(l, ctx, view)?
-            let (referent, function) = lower_view.method_target(l, ctx, at, view_ty, method.slot)?
-            // A linear view's method takes the box itself, by value (3.5); another the referent.
-            receiver = Some(
-                if lower_view.box_bytes(l, ctx, view_ty)? is Some(size) {
-                    Receiver { val: .Mem(at), ty: l.env.types.pool.array_of(U8, size)?, size }
-                } else {
-                    Receiver {
-                        val: .Reg(referent),
-                        ty: l.env.types.pool.ptr_to(U8, true)?,
-                        size: 8
-                    }
-                },
-            )
-            (LirCallee.Indirect(function), method.sig)
-        },
+        .Indirect(target) => indirect_callee(l, ctx, &target, &mut receiver)?,
+        .Method(method) => method_callee(l, ctx, c, method.slot, method.sig, &mut receiver)?,
     }
     let .Fn(key) = l.env.types.key(fn_ty) else {
         return Err(ctx.bug("lir.lower: a callee of no function type"))
@@ -289,12 +268,68 @@ pub fn call(l: &mut Lower, ctx: &Ctx, c: &Call) Stop!void {
     for arg in c.args.slice(key.params.len, c.args.len) ?? &[] {
         extra.push(lower_mem.operand_type(l, ctx, &arg)?)?
     }
-    let shape = if receiver is Some(given) {
+    let shape = if receiver is Some(given) and not given.prepended {
         method_shape(l, ctx, fn_ty, given.ty)?
     } else {
         shape_of(l, ctx, fn_ty, extra.as_slice())?
     }
     finish_call(l, ctx, c, callee, &shape, receiver)
+}
+
+// The callee of a call through `target`: a function value, or a closure (or a reference to one),
+// whose own function is called directly with the closure first.
+fn indirect_callee(l: &mut Lower, ctx: &Ctx, target: &Operand, receiver: &mut ?Receiver) Stop!(
+    LirCallee,
+    TypeId,
+) {
+    let ty = lower_mem.operand_type(l, ctx, target)?
+    let Some(closure) = l.env.types.closure_of(ctx, ty)? else {
+        return Ok((LirCallee.Indirect(lower_mem.read_reg(l, ctx, target)?), ty))
+    }
+    let named = l.env.names.function(closure.function)
+        ?? return Err(ctx.bug("lir.lower: a closure function the names table does not have"))
+    let size = lower_mem.info(l, ctx, ty)?.layout.size
+    *receiver = Some(Receiver { val: lower_mem.read(l, ctx, target)?, ty, size, prepended: true })
+    Ok(
+        (
+            LirCallee.Direct(l.b.symbol(named.name, named.linkage)?),
+            l.env.types.type_of(closure.function),
+        ),
+    )
+}
+
+// The callee of method `slot` of the view that is the call's first argument, of signature `sig`.
+// A linear view's method takes the box itself, by value (3.5); another the referent.
+fn method_callee(
+    l: &mut Lower,
+    ctx: &Ctx,
+    c: &Call,
+    slot: u32,
+    sig: TypeId,
+    receiver: &mut ?Receiver,
+) Stop!(LirCallee, TypeId) {
+    let view = c.args.get(0) ?? return Err(ctx.bug("lir.lower: a method call without a view"))
+    let view_ty = lower_mem.operand_type(l, ctx, view)?
+    let at = lower_mem.read_mem(l, ctx, view)?
+    let (referent, function) = lower_view.method_target(l, ctx, at, view_ty, slot)?
+    *receiver = Some(
+        if lower_view.box_bytes(l, ctx, view_ty)? is Some(size) {
+            Receiver {
+                val: .Mem(at),
+                ty: l.env.types.pool.array_of(U8, size)?,
+                size,
+                prepended: false
+            }
+        } else {
+            Receiver {
+                val: .Reg(referent),
+                ty: l.env.types.pool.ptr_to(U8, true)?,
+                size: 8,
+                prepended: false
+            }
+        },
+    )
+    Ok((LirCallee.Indirect(function), sig))
 }
 
 /// A call of `named`, by the C convention, of the function type `fn_ty` with `args` already in
@@ -368,9 +403,12 @@ fn method_shape(l: &mut Lower, ctx: &Ctx, sig: TypeId, receiver: TypeId) Stop!Ca
 // or the box a linear view owns.
 const Receiver = struct {
     val: Val,
-    // The type the receiver travels as: `*mut u8`, or `[N]u8` for the N bytes of a box.
+    // The type the receiver travels as: `*mut u8`, or `[N]u8` for the N bytes of a box; a
+    // closure's own type.
     ty: TypeId,
     size: u64,
+    // A closure goes before the call's arguments; a view's receiver takes the place of the view.
+    prepended: bool,
 }
 
 // The parts of the arguments, the call, and its results written to the destination.
@@ -384,12 +422,16 @@ fn finish_call(
 ) Stop!void {
     defer var parts = List(PartReg).init(ctx.alloc())
     let memory_result = result_place(l, ctx, c, shape, &mut parts)?
+    var first: usize = 0
+    if receiver is Some(given) {
+        pass(l, ctx, given.val, given.size, 8, shape.param(0), &mut parts)?
+        first = 1
+    }
+    // The parameter of argument `index` is `index + shift`.
+    let shift: usize = if receiver is Some(given) and given.prepended { 1 } else { 0 }
     for (index, arg) in c.args.enumerate() {
-        let pieces = shape.param(index)
-        if index == 0 and receiver is Some(given) {
-            pass(l, ctx, given.val, given.size, 8, pieces, &mut parts)?
-            continue
-        }
+        if index + shift < first { continue }
+        let pieces = shape.param(index + shift)
         let ty = lower_mem.operand_type(l, ctx, &arg)?
         let layout = lower_mem.info(l, ctx, ty)?.layout
         let val = lower_mem.read(l, ctx, &arg)?
@@ -434,7 +476,13 @@ fn result_place(
 fn result_fn_type(l: &mut Lower, ctx: &Ctx, c: &Call) Stop!TypeId {
     match c.callee {
         .Direct(function) => Ok(l.env.types.type_of(function)),
-        .Indirect(target) => lower_mem.operand_type(l, ctx, &target),
+        .Indirect(target) => {
+            let ty = lower_mem.operand_type(l, ctx, &target)?
+            if l.env.types.closure_of(ctx, ty)? is Some(closure) {
+                return Ok(l.env.types.type_of(closure.function))
+            }
+            Ok(ty)
+        },
         .Method(method) => Ok(method.sig),
     }
 }
