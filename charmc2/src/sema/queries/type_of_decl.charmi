@@ -1,0 +1,236 @@
+// sema.queries.type_of_decl: what a nominal type is made of.
+//
+// Exports, each imported by name (`import sema.queries.type_of_decl.TypeOfDecl`): `TypeOfDecl`,
+// `TypeDecl`, `FieldInfo`, `MemberRow`, `MemberKind`.
+//
+// The key is the type: the pool makes a nominal type from its declaration and the arguments of
+// the type function that made it, so `List(u8)` and `List(u32)` are two keys.  The result is its
+// `types.facts.Shape` and `Marks` (what `types` asks through `Nominals`), per field its
+// visibility and whether it has a default (`const_value(item, N)`), its member table (name, kind,
+// declaration, visibility; derived members marked) and its release method.  It reads
+// `item_head`, `lookup`, `const_value` and `type_of_decl` of other types, never a body.
+// `.Value`: a type function runs the interpreter.  The fingerprint is the shape, marks and tables
+// by names and stable hashes.  On a cycle (a field whose type needs this one by value, before
+// `types.layout` could say so): a shape without fields or cases.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import index.entry.Vis
+import sema.queries.cycles.report_cycle
+import sema.queries.host.Host
+import sema.queries.key.TypeKey
+import sema.queries.member.type_exists
+import sema.queries.shape.feed_shape
+import sema.queries.shape.keep_shape
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+import types.facts.Marks
+import types.facts.Repr
+import types.facts.Shape
+import types.facts.StructShape
+import types.key.NominalKey
+import types.key.TypeId
+import types.read.Reader
+import types.read_defs.read_def
+import types.text.Defs
+import types.text.Printer
+
+/// A field's facts beside its shape: the field of the same index.  2 bytes.
+pub const FieldInfo = struct {
+    pub vis: Vis,
+    /// `name: T = value`: the default is `const_value(item, N)` for field N - 1.
+    pub has_default: bool,
+}
+
+/// What a member of a type's namespace is.
+pub const MemberKind = enum(u8) {
+    /// A function whose first parameter is `self`.
+    Method = 0,
+    /// A function without `self`.
+    Function = 1,
+    /// An associated constant.
+    Const = 2,
+    /// An associated type (a constant whose value is a type).
+    Type = 3,
+    /// A method macro.
+    Macro = 4,
+}
+
+/// A member of a type's namespace.
+pub const MemberRow = struct {
+    pub name: Sym,
+    pub kind: MemberKind,
+    pub decl: DeclId,
+    pub vis: Vis,
+    /// Made by the compiler (equality, ordering, hashing of an aggregate): a real function whose
+    /// tree is made without syntax.
+    pub derived: bool,
+}
+
+/// What a nominal type is made of.  The slices are in session memory.
+pub const TypeDecl = struct {
+    pub shape: Shape,
+    pub marks: Marks,
+    /// One per field of a struct or member of a union, in declaration order; empty otherwise.
+    pub fields: []FieldInfo,
+    /// In declaration order, derived members after the written ones.
+    pub members: []MemberRow,
+    /// The method that releases a value of a linear type (`deinit`), when it has one.
+    pub release: ?DeclId,
+
+    /// A struct without fields: what a type on a cycle is.
+    pub fn empty() TypeDecl {
+        TypeDecl {
+            shape: .Struct(StructShape { fields: &[], repr: Repr.Auto }),
+            marks: Marks.PLAIN,
+            fields: &[],
+            members: &[],
+            release: None,
+        }
+    }
+}
+
+/// What a nominal type is made of.
+pub const TypeOfDecl = struct {
+    pub const Key = TypeKey
+    pub const Result = TypeDecl
+    pub const NAME: []u8 = "type_of_decl"
+    pub const SLOT: usize = 8
+    pub const STORE: Store = .Value
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &TypeDecl) Fingerprint {
+        let feed = Feed.init(host)
+        var h = Hasher.init()
+        feed_shape(&feed, &mut h, &result.shape)
+        let marks = result.marks
+        h.update_bool(marks.is_linear)
+        h.update_u8(marks.send as u8)
+        h.update_u8(marks.sync as u8)
+        h.update_bool(marks.interior_mut)
+        h.update_bool(marks.own_eql)
+        h.update_u64(result.fields.len as u64)
+        for field in result.fields {
+            h.update_u8(field.vis as u8)
+            h.update_bool(field.has_default)
+        }
+        h.update_u64(result.members.len as u64)
+        for row in result.members {
+            feed.sym(&mut h, row.name)
+            h.update_u8(row.kind as u8)
+            feed.decl(&mut h, row.decl)
+            h.update_u8(row.vis as u8)
+            h.update_bool(row.derived)
+        }
+        feed.opt_decl(&mut h, result.release)
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &TypeKey, out: &mut List(u8)) Stop!void {
+        Saver.init(host, ctx).ty(out, key.id)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?TypeKey {
+        var loader = Loader.init(host, ctx, bytes)
+        let ty = loader.ty()?
+        loader.finish()?
+        Ok(if type_exists(host, ty) { Some(TypeKey.from(ty)) } else { None })
+    }
+
+    pub fn recover(db: &Db(Host), key: &TypeKey, cycle: &Cycle) Stop!TypeDecl {
+        _ = key
+        report_cycle(db, cycle)?
+        Ok(TypeDecl.empty())
+    }
+
+    /// The type's definition item (`types.text`), then the field and member tables.
+    pub fn save(host: &Host, ctx: &Ctx, result: &TypeDecl, out: &mut List(u8)) Stop!void {
+        let saver = Saver.init(host, ctx)
+        saver.text(out, def_text(host, ctx, result)?)?
+        saver.length(out, result.fields.len)?
+        for field in result.fields {
+            saver.byte(out, field.vis as u8)?
+            saver.flag(out, field.has_default)?
+        }
+        saver.length(out, result.members.len)?
+        for row in result.members {
+            saver.sym(out, row.name)?
+            saver.byte(out, row.kind as u8)?
+            saver.decl(out, row.decl)?
+            saver.byte(out, row.vis as u8)?
+            saver.flag(out, row.derived)?
+        }
+        saver.opt_decl(out, result.release)
+    }
+
+    pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!TypeDecl {
+        var loader = Loader.init(db.host(), ctx, bytes)
+        let (shape, marks) = read_def_text(db, ctx, loader.text()?)?
+        var fields = List(FieldInfo).init(db.keep())
+        errdefer fields.deinit()
+        for _ in 0..loader.length()? {
+            let vis = Vis.try_from(loader.byte()?) ?? return Err(ctx.bug("a saved visibility"))
+            fields.push(FieldInfo { vis, has_default: loader.flag()? })?
+        }
+        var members = List(MemberRow).init(db.keep())
+        errdefer members.deinit()
+        for _ in 0..loader.length()? {
+            let name = loader.sym()?
+            let kind = MemberKind.try_from(loader.byte()?)
+                ?? return Err(ctx.bug("a saved member kind"))
+            let decl = loader.decl()?
+            let vis = Vis.try_from(loader.byte()?) ?? return Err(ctx.bug("a saved visibility"))
+            members.push(MemberRow { name, kind, decl, vis, derived: loader.flag()? })?
+        }
+        let release = loader.opt_decl()?
+        loader.finish()?
+        Ok(TypeDecl { shape, marks, fields: fields.leak(), members: members.leak(), release })
+    }
+}
+
+// The definition item of the type a result describes.  The result does not hold its key, so the
+// item defines a stand-in nominal type of the shape's kind, at a path no program can name.
+fn def_text(host: &Host, ctx: &Ctx, result: &TypeDecl) Stop![]u8 {
+    let ty = stand_in(host, ctx, &result.shape)?
+    var defs = Defs.init(ctx.alloc())
+    defer defs.deinit()
+    defs.define(ty, result.shape, result.marks)?
+    var text = List(u8).init(ctx.alloc())
+    errdefer text.deinit()
+    Printer.init(ctx, host.pool, host.decls).write_def(&mut text, &defs, ty)?
+    Ok(text.leak())
+}
+
+// The shape and marks of a definition item `def_text` wrote, the shape's slices in session
+// memory.
+fn read_def_text(db: &Db(Host), ctx: &Ctx, text: []u8) Stop!(Shape, Marks) {
+    let host = db.host()
+    var defs = Defs.init(ctx.alloc())
+    defer defs.deinit()
+    var reader = Reader.init(ctx, host.pool, host.decls, text)
+    let Some(ty) = read_def(&mut reader, &mut defs)? else {
+        return Err(ctx.bug("a saved definition"))
+    }
+    let shape = keep_shape(db.keep(), &defs.shape(ctx, ty)?)?
+    Ok((shape, defs.marks(ctx, ty)?))
+}
+
+// The stand-in type of `def_text`: `queries.type_of_decl::Saved` of the shape's kind.
+fn stand_in(host: &Host, ctx: &Ctx, shape: &Shape) Stop!TypeId {
+    let Some(decl) = host.decls.parse_path(STAND_IN_PATH, host.symbols)? else {
+        return Err(ctx.bug("the stand-in path"))
+    }
+    let key = NominalKey { kind: shape.kind(), decl, args: &[] }
+    host.pool.intern_type(ctx, host.decls, .Nominal(key))
+}
+
+// The path of the stand-in type: a package name no manifest can declare (it is not an `ident`).
+const STAND_IN_PATH: []u8 = "\"saved type\".queries::Saved"

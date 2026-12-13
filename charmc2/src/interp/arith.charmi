@@ -1,0 +1,332 @@
+// interp.arith: the operators and conversions of scalars, at their declared width.
+//
+// Exports, each imported by name (`import interp.arith.binary`): `binary`, `unary`, `cast`,
+// `compare`, `wrap`, `fits`, `min_of`, `max_of`, `Failed`, `to_f64`, `of_f64`.
+//
+// A scalar travels as 128 bits in one stored form: an unsigned integer, a `bool`, a pointer's
+// address and a float's IEEE bits zero-extended; a signed integer sign-extended.  Every function
+// here takes and gives that form, so two equal values have equal bits.
+//
+//   Add Sub Mul Neg      exact; `Failed.Overflow` when the result does not fit the type
+//   the `Wrap` forms     the low bits of the exact result
+//   Div Rem              truncating division, the remainder has the dividend's sign;
+//                        `Failed.DivisorZero`, and `Failed.DivisionOverflow` for `MIN / -1`
+//   Shl Shr              `Failed.ShiftAmount` unless the amount is in `0..bits`; `Shr` copies the
+//                        sign of a signed operand
+//   ShlMask ShrMask      the amount modulo the width
+//   floats               IEEE 754 binary32 and binary64, round to nearest even; a comparison
+//                        with a NaN is false, except `Ne`
+//   FloatToInt           toward zero, clamped to the type's bounds, NaN gives 0
+//   IntToFloat           the nearest float, ties to even
+
+import cir.inst.BinaryOp
+import cir.inst.UnaryOp
+import interp.repr.Scalar
+import std.math
+import std.testing
+
+/// Why an operation has no result.
+pub const Failed = enum(u8) {
+    Overflow,
+    DivisorZero,
+    DivisionOverflow,
+    ShiftAmount,
+    /// The operator does not apply to the scalar: the verifier rules it out.
+    Kind,
+}
+
+/// The low `bytes * 8` bits of `bits` in the stored form of `scalar`.
+pub fn wrap(scalar: Scalar, bits: u128) u128 {
+    let width = scalar.bits()
+    if width >= 128 { return bits }
+    let low = bits & ((1u128).shl_wrapping(width as u128) -% 1)
+    if scalar.kind != .Sint { return low }
+    // Sign-extend: the bit above the width's sign bit is the sign.
+    let sign = (1u128).shl_wrapping((width as u128) -% 1)
+    (low ^ sign) -% sign
+}
+
+/// True when `bits`, an exact result in the stored form of a 128-bit integer of the scalar's
+/// sign, is a value of `scalar`.
+pub fn fits(scalar: Scalar, bits: u128) bool { wrap(scalar, bits) == bits }
+
+/// The smallest value of the integer `scalar`.
+pub fn min_of(scalar: Scalar) u128 {
+    if scalar.kind != .Sint { return 0 }
+    (u128.MAX).shl_wrapping((scalar.bits() as u128) -% 1)
+}
+
+/// The largest value of the integer `scalar`.
+pub fn max_of(scalar: Scalar) u128 {
+    let width = scalar.bits() as u128
+    if scalar.kind == .Sint { return (1u128).shl_wrapping(width -% 1) -% 1 }
+    if width >= 128 { return u128.MAX }
+    (1u128).shl_wrapping(width) -% 1
+}
+
+fn is_int(scalar: Scalar) bool { scalar.kind == .Uint or scalar.kind == .Sint }
+
+fn is_float(scalar: Scalar) bool { scalar.kind == .F32 or scalar.kind == .F64 }
+
+/// The float `bits` of `scalar` as a binary64 (exact for a binary32).
+pub fn to_f64(scalar: Scalar, bits: u128) f64 {
+    if scalar.kind == .F32 { return bits.truncate(u32).bit_cast(f32) as f64 }
+    bits.truncate(u64).bit_cast(f64)
+}
+
+/// The bits of `value` rounded to the float `scalar`.
+pub fn of_f64(scalar: Scalar, value: f64) u128 {
+    if scalar.kind == .F32 { return f32.round_from(value).bit_cast(u32) as u128 }
+    value.bit_cast(u64) as u128
+}
+
+// The exact sum, difference or product of two integers of `scalar`, when 128 bits hold it.
+fn exact(op: BinaryOp, scalar: Scalar, a: u128, b: u128) ?u128 {
+    if scalar.kind == .Sint {
+        let x = a.bit_cast(i128)
+        let y = b.bit_cast(i128)
+        let result = match op {
+            .Add | .AddWrap => x.checked_add(y)?,
+            .Sub | .SubWrap => x.checked_sub(y)?,
+            _ => x.checked_mul(y)?,
+        }
+        return Some(result.bit_cast(u128))
+    }
+    match op {
+        .Add | .AddWrap => a.checked_add(b),
+        .Sub | .SubWrap => a.checked_sub(b),
+        _ => a.checked_mul(b),
+    }
+}
+
+fn wrapping(op: BinaryOp, scalar: Scalar, a: u128, b: u128) u128 {
+    let result = match op {
+        .AddWrap => a +% b,
+        .SubWrap => a -% b,
+        _ => a *% b,
+    }
+    wrap(scalar, result)
+}
+
+fn divide(op: BinaryOp, scalar: Scalar, a: u128, b: u128) Failed!u128 {
+    if b == 0 { return Err(.DivisorZero) }
+    if scalar.kind == .Sint {
+        let x = a.bit_cast(i128)
+        let y = b.bit_cast(i128)
+        if y == -1 {
+            if a == min_of(scalar) { return Err(.DivisionOverflow) }
+            // `x / -1` and `x % -1` without dividing: the quotient of `i128.MIN` has no value.
+            return Ok(if op == .Div { (0i128 -% x).bit_cast(u128) } else { 0 })
+        }
+        let result = if op == .Div { x.checked_div(y) ?? 0 } else { x.checked_rem(y) ?? 0 }
+        return Ok(result.bit_cast(u128))
+    }
+    Ok(if op == .Div { a.checked_div(b) ?? 0 } else { a.checked_rem(b) ?? 0 })
+}
+
+// `amount` is the shift's right operand in its own stored form, `signed` whether it is signed.
+fn shift(op: BinaryOp, scalar: Scalar, a: u128, amount: u128, masked: bool) Failed!u128 {
+    let width = scalar.bits() as u128
+    var by = amount
+    if masked {
+        by = amount & (width -% 1)
+    } else if amount >= width {
+        // A negative amount is a huge unsigned one in the stored form.
+        return Err(.ShiftAmount)
+    }
+    if op == .Shl or op == .ShlMask { return Ok(wrap(scalar, a.shl_wrapping(by))) }
+    if scalar.kind == .Sint {
+        return Ok(a.bit_cast(i128).shr_wrapping(by.bit_cast(i128)).bit_cast(u128))
+    }
+    Ok(a.shr_wrapping(by))
+}
+
+fn float_binary(op: BinaryOp, scalar: Scalar, a: u128, b: u128) Failed!u128 {
+    if scalar.kind == .F32 {
+        let x = a.truncate(u32).bit_cast(f32)
+        let y = b.truncate(u32).bit_cast(f32)
+        let result = match op {
+            .Add => x + y,
+            .Sub => x - y,
+            .Mul => x * y,
+            .Div => x / y,
+            _ => return Err(.Kind),
+        }
+        return Ok(result.bit_cast(u32) as u128)
+    }
+    let x = a.truncate(u64).bit_cast(f64)
+    let y = b.truncate(u64).bit_cast(f64)
+    let result = match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => x / y,
+        _ => return Err(.Kind),
+    }
+    Ok(result.bit_cast(u64) as u128)
+}
+
+/// `a op b` for two values of `scalar` (a comparison gives 0 or 1).  The right operand of a
+/// shift is given in its own stored form.
+pub fn binary(op: BinaryOp, scalar: Scalar, a: u128, b: u128) Failed!u128 {
+    if op.is_comparison() { return Ok(if compare(op, scalar, a, b) { 1 } else { 0 }) }
+    if is_float(scalar) { return float_binary(op, scalar, a, b) }
+    match op {
+        .BitAnd => return Ok(a & b),
+        .BitOr => return Ok(a | b),
+        .BitXor => return Ok(a ^ b),
+        _ => {},
+    }
+    if not is_int(scalar) { return Err(.Kind) }
+    match op {
+        .Add | .Sub | .Mul => {
+            let result = exact(op, scalar, a, b) ?? return Err(.Overflow)
+            if not fits(scalar, result) { return Err(.Overflow) }
+            Ok(result)
+        },
+        .AddWrap | .SubWrap | .MulWrap => Ok(wrapping(op, scalar, a, b)),
+        .Div | .Rem => divide(op, scalar, a, b),
+        .Shl | .Shr => shift(op, scalar, a, b, false),
+        .ShlMask | .ShrMask => shift(op, scalar, a, b, true),
+        _ => Err(.Kind),
+    }
+}
+
+/// The comparison `a op b` of two values of `scalar`.
+pub fn compare(op: BinaryOp, scalar: Scalar, a: u128, b: u128) bool {
+    if is_float(scalar) {
+        let x = to_f64(scalar, a)
+        let y = to_f64(scalar, b)
+        return match op {
+            .Eq => x == y,
+            .Ne => x != y,
+            .Lt => x < y,
+            .Le => x <= y,
+            .Gt => x > y,
+            _ => x >= y,
+        }
+    }
+    if scalar.kind == .Sint {
+        let x = a.bit_cast(i128)
+        let y = b.bit_cast(i128)
+        return match op {
+            .Eq => x == y,
+            .Ne => x != y,
+            .Lt => x < y,
+            .Le => x <= y,
+            .Gt => x > y,
+            _ => x >= y,
+        }
+    }
+    match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        _ => a >= b,
+    }
+}
+
+/// `op a` for a value of `scalar`.
+pub fn unary(op: UnaryOp, scalar: Scalar, a: u128) Failed!u128 {
+    match op {
+        .Not => Ok(a ^ 1),
+        .BitNot => Ok(if scalar.kind == .Bool { a ^ 1 } else { wrap(scalar, ~a) }),
+        .Neg => {
+            if scalar.kind == .F32 { return Ok(a ^ 0x8000_0000) }
+            if scalar.kind == .F64 { return Ok(a ^ 0x8000_0000_0000_0000) }
+            if not is_int(scalar) { return Err(.Kind) }
+            // Only 0 negates in an unsigned type; only `MIN` does not in a signed one.
+            if scalar.kind == .Uint { return if a == 0 { Ok(0) } else { Err(.Overflow) } }
+            if a == min_of(scalar) { return Err(.Overflow) }
+            Ok((0u128 -% a))
+        },
+    }
+}
+
+/// The integer `bits` of `from` as the nearest float of `to`.
+pub fn int_to_float(from: Scalar, to: Scalar, bits: u128) u128 {
+    if to.kind == .F32 {
+        let value = if from.kind == .Sint {
+            f32.round_from(bits.bit_cast(i128))
+        } else {
+            f32.round_from(bits)
+        }
+        return value.bit_cast(u32) as u128
+    }
+    let value = if from.kind == .Sint {
+        f64.round_from(bits.bit_cast(i128))
+    } else {
+        f64.round_from(bits)
+    }
+    value.bit_cast(u64) as u128
+}
+
+/// The float `bits` of `from` as the integer of `to`: toward zero, clamped, NaN gives 0.
+pub fn float_to_int(from: Scalar, to: Scalar, bits: u128) u128 {
+    let value = to_f64(from, bits)
+    if value != value { return 0 }
+    if to.kind == .Sint {
+        let low = min_of(to).bit_cast(i128)
+        let high = max_of(to).bit_cast(i128)
+        if value <= f64.round_from(low) { return min_of(to) }
+        if value >= f64.round_from(high) { return max_of(to) }
+        return (i128.try_from(math.trunc(value)) ?? 0).bit_cast(u128)
+    }
+    if value <= 0.0 { return 0 }
+    if value >= f64.round_from(max_of(to)) { return max_of(to) }
+    u128.try_from(math.trunc(value)) ?? 0
+}
+
+// The stored form of `-n`.
+fn neg(n: u128) u128 { 0u128 -% n }
+
+test "integers are computed at their width, in the stored form" {
+    let u8s = Scalar { kind: .Uint, bytes: 1 }
+    let i8s = Scalar { kind: .Sint, bytes: 1 }
+    let minus_one = u128.MAX
+    testing.expect_eq(0xFFu128, wrap(u8s, 0x1FF))?
+    testing.expect_eq(minus_one, wrap(i8s, 0xFF))?
+    expect binary(.Add, u8s, 200, 100) is Err(Failed.Overflow)
+    expect binary(.AddWrap, u8s, 200, 100) is Ok(44)
+    expect binary(.Sub, u8s, 1, 2) is Err(Failed.Overflow)
+    expect binary(.Add, i8s, 127, 1) is Err(Failed.Overflow)
+    testing.expect_eq(126u128, binary(.Add, i8s, 127, minus_one).ok() ?? 0)?
+    expect binary(.Mul, i8s, 16, 8) is Err(Failed.Overflow)
+    testing.expect_eq(neg(128), binary(.MulWrap, i8s, 16, 8).ok() ?? 0)?
+    expect binary(.Div, i8s, min_of(i8s), minus_one) is Err(Failed.DivisionOverflow)
+    expect binary(.Div, i8s, 7, 0) is Err(Failed.DivisorZero)
+    testing.expect_eq(neg(3), binary(.Div, i8s, neg(7), 2).ok() ?? 0)?
+    testing.expect_eq(minus_one, binary(.Rem, i8s, neg(7), 2).ok() ?? 0)?
+    expect binary(.Shl, u8s, 1, 8) is Err(Failed.ShiftAmount)
+    expect binary(.Shl, u8s, 0x81, 1) is Ok(2)
+    testing.expect_eq(minus_one, binary(.Shr, i8s, neg(128), 7).ok() ?? 0)?
+    expect binary(.ShlMask, u8s, 1, 9) is Ok(2)
+    expect binary(.Lt, i8s, minus_one, 1) is Ok(1)
+    expect binary(.Lt, u8s, 0xFF, 1) is Ok(0)
+    expect unary(.Neg, i8s, min_of(i8s)) is Err(Failed.Overflow)
+    testing.expect_eq(neg(5), unary(.Neg, i8s, 5).ok() ?? 0)?
+    expect unary(.BitNot, u8s, 0x0F) is Ok(0xF0)
+    let wide = Scalar { kind: .Uint, bytes: 16 }
+    expect binary(.Add, wide, u128.MAX, 1) is Err(Failed.Overflow)
+    testing.expect_eq(neg(2), binary(.MulWrap, wide, u128.MAX, 2).ok() ?? 0)?
+}
+
+test "floats round once to their width; a conversion to an integer clamps" {
+    let f32s = Scalar { kind: .F32, bytes: 4 }
+    let f64s = Scalar { kind: .F64, bytes: 8 }
+    let i8s = Scalar { kind: .Sint, bytes: 1 }
+    let u8s = Scalar { kind: .Uint, bytes: 1 }
+    let third = binary(.Div, f32s, of_f64(f32s, 1.0), of_f64(f32s, 3.0)).ok() ?? 0
+    testing.expect_eq((1.0f32 / 3.0f32).bit_cast(u32) as u128, third)?
+    let nan = binary(.Div, f64s, of_f64(f64s, 0.0), of_f64(f64s, 0.0)).ok() ?? 0
+    expect not compare(.Eq, f64s, nan, nan)
+    expect compare(.Ne, f64s, nan, nan)
+    testing.expect_eq(0u128, float_to_int(f64s, i8s, nan))?
+    testing.expect_eq(127u128, float_to_int(f64s, i8s, of_f64(f64s, 1e9)))?
+    testing.expect_eq(min_of(i8s), float_to_int(f64s, i8s, of_f64(f64s, -1e9)))?
+    testing.expect_eq(neg(2), float_to_int(f64s, i8s, of_f64(f64s, -2.9)))?
+    testing.expect_eq(0u128, float_to_int(f64s, u8s, of_f64(f64s, -2.9)))?
+    testing.expect_eq(of_f64(f64s, -3.0), int_to_float(i8s, f64s, neg(3)))?
+}

@@ -1,0 +1,820 @@
+// analysis.borrow.holds: the forward problem "which holder may hold which loan", and its
+// transfer (the table of the module doc comment of `analysis.borrow.borrow`).
+//
+// Exports, each imported by name (`import analysis.borrow.holds.Holds`): `Holds`, `Setup`.
+//
+// `Holds(E)` is a `flow.solve.Problem(Fact)`.  Besides the fact it keeps one set across the
+// solve: the parameter loans that a raw pointer write or a pointer-to-integer conversion lets
+// escape (4.4 "a parameter whose value is written through a raw pointer ... or turned into one
+// counts as kept and returned").  The set only grows, so replaying a block adds nothing new.
+
+import analysis.borrow.env.BorrowEnv
+import analysis.borrow.fact.Fact
+import analysis.borrow.fact.Holders
+import analysis.borrow.loans.LoanId
+import analysis.borrow.loans.Loans
+import analysis.borrow.loans.Places
+import analysis.borrow.shapes.Shapes
+import analysis.borrow.summary.Summary
+import analysis.borrow.tables.Loanset
+import analysis.borrow.tables.Tables
+import analysis.borrow.tables.normalize
+import base.bitset.BitSet
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.Branch
+import cir.inst.Call
+import cir.inst.Cast
+import cir.inst.Deferred
+import cir.inst.Discriminant
+import cir.inst.Intrinsic
+import cir.inst.Len
+import cir.inst.MakeView
+import cir.inst.Operand
+import cir.inst.RawAddr
+import cir.inst.Ref
+import cir.inst.Repeat
+import cir.inst.Slice
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+import cir.inst.Unary
+import cir.inst.ViewConst
+import cir.inst.ViewUpcast
+import cir.side.Defers
+import cir.types.Types
+import cir.typing
+import types.key.TypeId
+
+/// The per-function tables the problem is built from.
+pub const Setup = linear struct {
+    pub places: Places,
+    pub loans: Loans,
+    pub shapes: Shapes,
+    /// Per place: its type can carry a borrow.
+    pub carrying: BitSet,
+    /// Per place: its type, when its path applies.
+    pub place_types: List(?TypeId),
+    /// Per local: its value holds a counted handle (4.8), whose cell other handles share.
+    pub cells: BitSet,
+    /// Per instruction: it belongs to a deferred group decided `Skip` (4.6), so it never runs.
+    pub skipped: BitSet,
+
+    /// The tables of `function`.
+    pub fn build(ctx: &Ctx, function: &Function, types: &Types, defers: &Defers) Stop!Setup {
+        let places = Places.build(ctx, function, types)?
+        errdefer places.deinit()
+        var shapes = Shapes.init(ctx.alloc())
+        errdefer shapes.deinit()
+        let loans = Loans.build(ctx, function, types, &mut shapes)?
+        errdefer loans.deinit()
+        var carrying = BitSet.init(ctx.alloc(), function.places().len as usize)?
+        errdefer carrying.deinit()
+        var place_types = List(?TypeId).init(ctx.alloc())
+        errdefer place_types.deinit()
+        for place in function.places().iter() {
+            let ty = typing.place_type(ctx, function, types, place)?
+            place_types.push(ty)?
+            if ty is Some(found) and shapes.carries(ctx, types, found)? {
+                _ = carrying.insert(place.raw() as usize)
+            }
+        }
+        var cells = BitSet.init(ctx.alloc(), function.locals().len as usize)?
+        errdefer cells.deinit()
+        for local in function.locals().iter() {
+            if shapes.holds(ctx, types, function.local(local).ty, .Counted)? {
+                _ = cells.insert(local.raw() as usize)
+            }
+        }
+        let skipped = skipped_by(ctx.alloc(), function, defers)?
+        Ok(Setup { places, loans, shapes, carrying, place_types, cells, skipped })
+    }
+
+    /// Frees the tables.
+    pub fn deinit(self: Setup) void {
+        let Setup { places, loans, shapes, carrying, place_types, cells, skipped } = self
+        skipped.deinit()
+        cells.deinit()
+        place_types.deinit()
+        carrying.deinit()
+        shapes.deinit()
+        loans.deinit()
+        places.deinit()
+    }
+
+    /// The type of `place`.
+    pub fn place_type(self: &Setup, place: PlaceId) ?TypeId {
+        *(self.place_types.get(place.raw() as usize) ?? return None)
+    }
+}
+
+// The instructions of the deferred groups decided `Skip`.
+fn skipped_by(alloc: Allocator, function: &Function, defers: &Defers) Stop!BitSet {
+    var skipped = BitSet.init(alloc, function.insts().len as usize)?
+    errdefer skipped.deinit()
+    for block in function.blocks().iter() {
+        var left: u32 = 0
+        for id in function.block_insts(block).iter() {
+            if left > 0 {
+                _ = skipped.insert(id.raw() as usize)
+                left -= 1
+            } else if function.inst(id) is .Deferred(group) and defers.get(id) == .Skip {
+                left = group.len
+            }
+        }
+    }
+    Ok(skipped)
+}
+
+/// The problem of one function.
+pub fn Holds(comptime E: BorrowEnv) type {
+    return linear struct {
+        ctx: &Ctx,
+        types: &Types,
+        env: &E,
+        setup: &Setup,
+        function: &Function,
+        holders: Holders,
+        /// Parameter loans kept and returned through raw pointers.
+        pub escaped: BitSet,
+        // The type questions this problem asks itself.
+        shapes: Shapes,
+        /// Per loan: the first instruction that let it escape.
+        pub escape_at: List(?InstId),
+        // The instruction being transferred.
+        at: ?InstId,
+
+        const Self = @This()
+
+        /// The problem of `function` over the tables of `setup`.
+        pub fn init(
+            ctx: &Ctx,
+            function: &Function,
+            types: &Types,
+            env: &E,
+            setup: &Setup,
+        ) Stop!Self {
+            let escaped = BitSet.init(ctx.alloc(), setup.loans.len())?
+            errdefer escaped.deinit()
+            var escape_at = List(?InstId).init(ctx.alloc())
+            errdefer escape_at.deinit()
+            escape_at.push_n(setup.loans.len(), None)?
+            let holders = Holders.from(function)
+            Ok(Self {
+                ctx,
+                types,
+                env,
+                setup,
+                function,
+                holders,
+                escaped,
+                shapes: Shapes.init(ctx.alloc()),
+                escape_at,
+                at: None,
+            })
+        }
+
+        /// Frees the escape set.
+        pub fn deinit(self: Self) void {
+            let Self {
+                ctx: _,
+                types: _,
+                env: _,
+                setup: _,
+                function: _,
+                holders: _,
+                escaped,
+                shapes,
+                escape_at,
+                at: _,
+            } = self
+            escaped.deinit()
+            shapes.deinit()
+            escape_at.deinit()
+        }
+
+        /// The reading tables.
+        pub fn tables(self: &Self) Tables {
+            Tables {
+                alloc: self.ctx.alloc(),
+                function: self.function,
+                places: &self.setup.places,
+                loans: &self.setup.loans,
+                holders: self.holders,
+                carrying: &self.setup.carrying,
+            }
+        }
+
+        // ---- the lattice
+
+        /// No pair.
+        pub fn bottom(self: &mut Self) Stop!Fact { Ok(Fact.empty(self.ctx.alloc())) }
+
+        /// The entry: each parameter that can carry a borrow holds its `Own` loan.
+        pub fn boundary(self: &mut Self) Stop!Fact {
+            var fact = Fact.empty(self.ctx.alloc())
+            errdefer fact.deinit()
+            for (index, param) in self.function.params().iter().enumerate() {
+                let own = self.setup.loans.own(index) ?? continue
+                fact.set(self.holders.local(param), &[own])?
+            }
+            Ok(fact)
+        }
+
+        /// A copy.
+        pub fn clone(self: &mut Self, fact: &Fact) Stop!Fact { fact.clone(self.ctx.alloc()) }
+
+        /// Frees `fact`.
+        pub fn deinit_fact(self: &mut Self, fact: Fact) void { fact.deinit() }
+
+        /// Union.
+        pub fn join(self: &mut Self, into: &mut Fact, from: &Fact) Stop!bool { into.join(from) }
+
+        /// The lattice is finite: widening is the join.
+        pub fn widen(self: &mut Self, into: &mut Fact, from: &Fact) Stop!bool { into.join(from) }
+
+        /// No edge refines the relation.
+        pub fn edge(self: &mut Self, fact: &mut Fact, from: BlockId, to: BlockId) Stop!void { Ok() }
+
+        // ---- instructions
+
+        /// `d = a`: `d` takes what `a` holds; a whole local moved out holds nothing.
+        pub fn assign(self: &mut Self, fact: &mut Fact, at: InstId, v: &Assign) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.at = Some(at)
+            defer var value = Loanset.init(self.ctx.alloc())
+            self.tables().operand(fact, &v.src, &mut value)?
+            self.moved(fact, &v.src)?
+            self.store(fact, v.dst, value.as_slice())
+        }
+
+        /// `d = &p`: the new loan, and the loans of the references the path goes through.
+        pub fn ref(self: &mut Self, fact: &mut Fact, at: InstId, v: &Ref) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.borrow(fact, at, v.dst, v.of)
+        }
+
+        /// `d = addr p`: the parameter loans of the references the path goes through.
+        pub fn raw_addr(self: &mut Self, fact: &mut Fact, at: InstId, v: &RawAddr) Stop!void {
+            if self.skips(at) { return Ok() }
+            defer var through = Loanset.init(self.ctx.alloc())
+            self.tables().through(fact, v.of, &mut through)?
+            defer var params = Loanset.init(self.ctx.alloc())
+            self.tables().param_loans(through.as_slice(), &mut params)?
+            self.store(fact, v.dst, params.as_slice())
+        }
+
+        /// `d = p[lo..hi]`: as a `Ref`.
+        pub fn slice(self: &mut Self, fact: &mut Fact, at: InstId, v: &Slice) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.borrow(fact, at, v.dst, v.of)
+        }
+
+        /// Numbers hold no borrow.
+        pub fn unary(self: &mut Self, fact: &mut Fact, at: InstId, v: &Unary) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.store(fact, v.dst, &[])
+        }
+
+        /// Numbers hold no borrow.
+        pub fn binary(self: &mut Self, fact: &mut Fact, at: InstId, v: &Binary) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.store(fact, v.dst, &[])
+        }
+
+        /// A conversion: see the table.
+        pub fn cast(self: &mut Self, fact: &mut Fact, at: InstId, v: &Cast) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.at = Some(at)
+            defer var value = Loanset.init(self.ctx.alloc())
+            self.tables().operand(fact, &v.arg, &mut value)?
+            self.moved(fact, &v.arg)?
+            match v.kind {
+                .RefToRaw | .PtrToPtr | .SliceToPtr => {
+                    defer var params = Loanset.init(self.ctx.alloc())
+                    self.tables().param_loans(value.as_slice(), &mut params)?
+                    self.store(fact, v.dst, params.as_slice())
+                },
+                .PtrToInt => {
+                    self.escape(value.as_slice())
+                    self.store(fact, v.dst, &[])
+                },
+                .IntToPtr => self.store(fact, v.dst, &[]),
+                _ => self.store(fact, v.dst, value.as_slice()),
+            }
+        }
+
+        /// A value built from parts holds what they hold.
+        pub fn aggregate(self: &mut Self, fact: &mut Fact, at: InstId, v: &Aggregate) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.at = Some(at)
+            self.gather(fact, v.dst, v.args)
+        }
+
+        /// `[a] ** N` holds what `a` holds.
+        pub fn repeat(self: &mut Self, fact: &mut Fact, at: InstId, v: &Repeat) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.gather(fact, v.dst, &[v.arg])
+        }
+
+        /// A length holds no borrow.
+        pub fn len(self: &mut Self, fact: &mut Fact, at: InstId, v: &Len) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.store(fact, v.dst, &[])
+        }
+
+        /// A variant's number holds no borrow.
+        pub fn discriminant(
+            self: &mut Self,
+            fact: &mut Fact,
+            at: InstId,
+            v: &Discriminant,
+        ) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.store(fact, v.dst, &[])
+        }
+
+        /// A call: the callee's summary, or the type-based rule (`analysis.borrow.calls`).
+        pub fn call(self: &mut Self, fact: &mut Fact, at: InstId, v: &Call) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.at = Some(at)
+            defer var result = Loanset.init(self.ctx.alloc())
+            self.call_flow(fact, v, &mut result)?
+            for arg in v.args { self.moved(fact, &arg)? }
+            if v.dst is Some(dst) { self.store(fact, dst, result.as_slice())? }
+            Ok()
+        }
+
+        /// A view holds what its referent's reference holds.
+        pub fn make_view(self: &mut Self, fact: &mut Fact, at: InstId, v: &MakeView) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.gather(fact, v.dst, &[v.arg])
+        }
+
+        /// The same view, of an embedded interface.
+        pub fn view_upcast(self: &mut Self, fact: &mut Fact, at: InstId, v: &ViewUpcast) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.gather(fact, v.dst, &[v.arg])
+        }
+
+        /// An associated constant holds no borrow of the function.
+        pub fn view_const(self: &mut Self, fact: &mut Fact, at: InstId, v: &ViewConst) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.store(fact, v.dst, &[])
+        }
+
+        /// An intrinsic operation: see the table.
+        pub fn intrinsic(self: &mut Self, fact: &mut Fact, at: InstId, v: &Intrinsic) Stop!void {
+            if self.skips(at) { return Ok() }
+            self.at = Some(at)
+            defer var result = Loanset.init(self.ctx.alloc())
+            self.intrinsic_flow(fact, v, &mut result)?
+            for arg in v.args { self.moved(fact, &arg)? }
+            if v.dst is Some(dst) { self.store(fact, dst, result.as_slice())? }
+            Ok()
+        }
+
+        /// A local's storage begins: it holds nothing.
+        pub fn storage_live(
+            self: &mut Self,
+            fact: &mut Fact,
+            at: InstId,
+            local: LocalId,
+        ) Stop!void {
+            if self.skips(at) { return Ok() }
+            fact.clear(self.holders.local(local))
+        }
+
+        /// A local's storage ends: it holds nothing.
+        pub fn storage_dead(
+            self: &mut Self,
+            fact: &mut Fact,
+            at: InstId,
+            local: LocalId,
+        ) Stop!void {
+            if self.skips(at) { return Ok() }
+            fact.clear(self.holders.local(local))
+        }
+
+        /// The marker of a deferred group changes nothing; its instructions transfer as written.
+        pub fn deferred(self: &mut Self, fact: &mut Fact, at: InstId, v: &Deferred) Stop!void {
+            Ok()
+        }
+
+        // ---- terminators: none moves a loan
+
+        /// Nothing.
+        pub fn goto(self: &mut Self, fact: &mut Fact, block: BlockId, target: BlockId) Stop!void {
+            Ok()
+        }
+
+        /// Nothing.
+        pub fn branch(self: &mut Self, fact: &mut Fact, block: BlockId, v: &Branch) Stop!void {
+            Ok()
+        }
+
+        /// Nothing.
+        pub fn switch_int(
+            self: &mut Self,
+            fact: &mut Fact,
+            block: BlockId,
+            v: &SwitchInt,
+        ) Stop!void {
+            Ok()
+        }
+
+        /// Nothing.
+        pub fn switch_case(
+            self: &mut Self,
+            fact: &mut Fact,
+            block: BlockId,
+            v: &SwitchCase,
+        ) Stop!void {
+            Ok()
+        }
+
+        /// Nothing.
+        pub fn exit(self: &mut Self, fact: &mut Fact, block: BlockId) Stop!void { Ok() }
+
+        /// Nothing.
+        pub fn unreachable(self: &mut Self, fact: &mut Fact, block: BlockId) Stop!void { Ok() }
+
+        // ---- the steps
+
+        /// Gives `loans` to the destination `dst`: a whole local is overwritten, a part of a
+        /// local's own memory adds to the local, a place behind a pointer adds to every holder
+        /// the pointer may point into (and lets parameter loans escape through a raw pointer).
+        pub fn store(self: &mut Self, fact: &mut Fact, dst: PlaceId, loans: []LoanId) Stop!void {
+            let place = self.function.place(dst)
+            let holder = self.holders.local(place.local)
+            if self.setup.places.pointers(dst) == 0 {
+                if place.path.len == 0 { return fact.set(holder, loans) }
+                return fact.add(holder, loans)
+            }
+            if loans.len == 0 { return Ok() }
+            defer var targets = List(u32).init(self.ctx.alloc())
+            let raw = self.tables().place_targets(fact, dst, &mut targets)?
+            for target in targets.as_slice() { fact.add(target, loans)? }
+            if raw { self.escape(loans) }
+            Ok()
+        }
+
+        /// Gives the loans `loans` to the memory behind the loans `through`.
+        pub fn store_through(
+            self: &mut Self,
+            fact: &mut Fact,
+            through: []LoanId,
+            loans: []LoanId,
+        ) Stop!void {
+            if loans.len == 0 { return Ok() }
+            defer var targets = List(u32).init(self.ctx.alloc())
+            let raw = self.tables().targets(fact, through, &mut targets)?
+            for target in targets.as_slice() { fact.add(target, loans)? }
+            if raw { self.escape(loans) }
+            Ok()
+        }
+
+        /// Marks the parameter loans among `loans` kept and returned.
+        pub fn escape(self: &mut Self, loans: []LoanId) void {
+            for loan in loans {
+                if self.setup.loans.param_of(loan) is None { continue }
+                if self.escaped.insert(loan.raw() as usize) {
+                    if self.escape_at.get_mut(loan.raw() as usize) is Some(slot) { *slot = self.at }
+                }
+            }
+        }
+
+        // A `move` of a whole local leaves it holding nothing.
+        fn moved(self: &mut Self, fact: &mut Fact, operand: &Operand) Stop!void {
+            if *operand is .Move(place) {
+                let view = self.function.place(place)
+                if view.path.len == 0 { fact.clear(self.holders.local(view.local))? }
+            }
+            Ok()
+        }
+
+        // `Ref` and `Slice`: the loan of instruction `at` and what the path goes through.
+        fn borrow(
+            self: &mut Self,
+            fact: &mut Fact,
+            at: InstId,
+            dst: PlaceId,
+            of: PlaceId,
+        ) Stop!void {
+            self.at = Some(at)
+            defer var value = Loanset.init(self.ctx.alloc())
+            self.tables().through(fact, of, &mut value)?
+            if self.setup.loans.of_inst(at) is Some(loan) { value.push(loan)? }
+            normalize(&mut value)
+            self.store(fact, dst, value.as_slice())
+        }
+
+        // The destination holds the union of what the operands hold.
+        fn gather(self: &mut Self, fact: &mut Fact, dst: PlaceId, args: []Operand) Stop!void {
+            defer var value = Loanset.init(self.ctx.alloc())
+            for arg in args { self.tables().operand(fact, &arg, &mut value)? }
+            normalize(&mut value)
+            for arg in args { self.moved(fact, &arg)? }
+            self.store(fact, dst, value.as_slice())
+        }
+
+        // ---- calls (4.4 "Calls borrow their arguments for the call only, unless the callee
+        // keeps them")
+
+        // What the result of call `v` holds, and the stores the call makes behind its arguments.
+        fn call_flow(self: &mut Self, fact: &mut Fact, v: &Call, out: &mut Loanset) Stop!void {
+            defer var args = self.arg_sets(fact, v.args)?
+            let env = self.env
+            match v.callee {
+                .Direct(callee) => {
+                    if env.summary(callee) is Some(summary) {
+                        self.apply(fact, v, &args, summary, out)?
+                    } else {
+                        self.type_based(fact, v, &args, Some(self.types.type_of(callee)), out)?
+                    }
+                },
+                .Indirect(target) => self.type_based(
+                    fact,
+                    v,
+                    &args,
+                    self.operand_type(&target),
+                    out,
+                )?,
+                .Method(member) => {
+                    let iface = self.receiver_iface(v)
+                    let found = if iface is Some(ty) { env.member(ty, member.slot) } else { None }
+                    if found is Some(summary) {
+                        self.apply(fact, v, &args, summary, out)?
+                    } else {
+                        self.type_based(fact, v, &args, Some(member.sig), out)?
+                    }
+                },
+            }
+            self.spawned(fact, v, &args)?
+            normalize(out)
+            Ok()
+        }
+
+        // The interface of the view a method call is made through.
+        fn receiver_iface(self: &Self, v: &Call) ?TypeId {
+            let receiver = v.args.get(0) ?? return None
+            let ty = self.operand_type(receiver) ?? return None
+            if self.types.key(ty) is .Dyn(view) { Some(view.iface) } else { None }
+        }
+
+        // The callee's summary at this call.
+        fn apply(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Call,
+            args: &ArgSets,
+            summary: &Summary,
+            out: &mut Loanset,
+        ) Stop!void {
+            for k in 0..args.count() {
+                let flow = summary.param(k)
+                if flow.rule == .ByType or not flow.kept.is_none() {
+                    self.type_based_arg(fact, v, args, k, out)?
+                }
+                if flow.returned.own { out.extend_from_slice(args.own(k))? }
+                if flow.returned.deep { out.extend_from_slice(args.deep(k))? }
+            }
+            for entry in summary.stored.as_slice() {
+                let from = entry.from as usize
+                let into = entry.into as usize
+                if from >= args.count() or into >= args.count() { continue }
+                defer var stored = Loanset.init(self.ctx.alloc())
+                if entry.reach.own { stored.extend_from_slice(args.own(from))? }
+                if entry.reach.deep { stored.extend_from_slice(args.deep(from))? }
+                normalize(&mut stored)
+                self.store_through(fact, args.own(into), stored.as_slice())?
+            }
+            if summary.made_up {
+                out.push(self.setup.loans.made_up())?
+                for k in 0..args.count() { out.extend_from_slice(args.own(k))? }
+            }
+            Ok()
+        }
+
+        // The type-based rule for every argument the callee's type does not promise
+        // `@noescape`.
+        fn type_based(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Call,
+            args: &ArgSets,
+            sig: ?TypeId,
+            out: &mut Loanset,
+        ) Stop!void {
+            for k in 0..args.count() {
+                if self.promised(sig, k) { continue }
+                self.type_based_arg(fact, v, args, k, out)?
+            }
+            Ok()
+        }
+
+        // True when the function type `sig` promises `@noescape` for parameter `k`.
+        fn promised(self: &Self, sig: ?TypeId, k: usize) bool {
+            let ty = sig ?? return false
+            if self.types.key(ty) is .Fn(found) and found.params.get(k) is Some(param) {
+                return param.escape == .Never
+            }
+            false
+        }
+
+        // The type-based rule for argument `k`: the result receives its borrows when its type
+        // fits; so does the memory behind every other exclusive argument whose pointee fits.
+        fn type_based_arg(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Call,
+            args: &ArgSets,
+            k: usize,
+            out: &mut Loanset,
+        ) Stop!void {
+            let both = args.both(k)
+            if both.len == 0 { return Ok() }
+            let arg_ty = self.operand_type(v.args.get(k) ?? return Ok()) ?? return Ok()
+            if v.dst is Some(dst) and self.place_type(dst) is Some(result) {
+                if self.fits(result, arg_ty)? { out.extend_from_slice(both)? }
+            }
+            for j in 0..args.count() {
+                if j == k { continue }
+                let receiver = self.receiving(v.args.get(j) ?? continue)? ?? continue
+                if self.fits(receiver, arg_ty)? { self.store_through(fact, args.own(j), both)? }
+            }
+            Ok()
+        }
+
+        // What an argument lets a callee store into: the pointee of `&mut T` or `[]mut T`, or
+        // a mutable view itself.
+        fn receiving(self: &mut Self, operand: &Operand) Stop!?TypeId {
+            let ty = self.operand_type(operand) ?? return Ok(None)
+            if self.types.key(ty) is .Ref(reference) and not reference.exclusive {
+                let changed = self.shapes.holds(self.ctx, self.types, reference.to, .InteriorMut)?
+                return Ok(if changed { Some(reference.to) } else { None })
+            }
+            Ok(
+                match self.types.key(ty) {
+                    .Ref(reference) => if reference.exclusive { Some(reference.to) } else { None },
+                    .Slice(slice) => if slice.mutable { Some(slice.of) } else { None },
+                    .Dyn(view) => if view.mode != .Shared { Some(ty) } else { None },
+                    _ => None,
+                },
+            )
+        }
+
+        // A call that starts a thread or a fiber (7.4): a scope's spawn keeps the closure's
+        // loans in its receiver; a plain thread keeps them beyond the function.
+        fn spawned(self: &mut Self, fact: &mut Fact, v: &Call, args: &ArgSets) Stop!void {
+            let spawn = v.spawn ?? return Ok()
+            match spawn.kind {
+                .Thread => {
+                    for k in 0..args.count() { fact.add(self.holders.kept(), args.both(k))? }
+                },
+                .Scoped | .Fiber => {
+                    if v.dst is Some(_) { return Ok() }
+                    for k in 1..args.count() {
+                        self.store_through(fact, args.own(0), args.both(k))?
+                    }
+                },
+            }
+            Ok()
+        }
+
+        // What an intrinsic's result holds, and the stores it makes.
+        fn intrinsic_flow(
+            self: &mut Self,
+            fact: &mut Fact,
+            v: &Intrinsic,
+            out: &mut Loanset,
+        ) Stop!void {
+            defer var args = self.arg_sets(fact, v.args)?
+            match v.op {
+                .MemFromRawParts | .MemFromRawPartsMut => {
+                    out.push(self.setup.loans.made_up())?
+                    for k in 0..args.count() { self.tables().param_loans(args.own(k), out)? }
+                },
+                .PtrAdd | .PtrSub => out.extend_from_slice(args.own(0))?,
+                .SliceCopyFrom => self.store_through(fact, args.own(0), args.deep(1))?,
+                .AtomicStore | .AtomicSwap | .AtomicCmpxchg | .AtomicCmpxchgWeak => {
+                    for k in 0..args.count() { self.escape(args.both(k)) }
+                    self.result_by_type(v, &args, out)?
+                },
+                .MemCopy | .MemSet | .MemLeak | .PatternDestructure => {},
+                _ => self.result_by_type(v, &args, out)?,
+            }
+            normalize(out)
+            Ok()
+        }
+
+        // The result of an intrinsic holds the borrows of every argument its type fits.
+        fn result_by_type(self: &Self, v: &Intrinsic, args: &ArgSets, out: &mut Loanset) Stop!void {
+            let dst = v.dst ?? return Ok()
+            let result = self.place_type(dst) ?? return Ok()
+            for k in 0..args.count() {
+                let arg_ty = self.operand_type(v.args.get(k) ?? continue) ?? continue
+                if args.both(k).len > 0 and self.fits(result, arg_ty)? {
+                    out.extend_from_slice(args.both(k))?
+                }
+            }
+            Ok()
+        }
+
+        // The own and deep sets of each operand.
+        fn arg_sets(self: &Self, fact: &Fact, operands: []Operand) Stop!ArgSets {
+            var sets = ArgSets.init(self.ctx.alloc())
+            errdefer sets.deinit()
+            for operand in operands {
+                defer var own = Loanset.init(self.ctx.alloc())
+                self.tables().operand(fact, &operand, &mut own)?
+                defer var deep = Loanset.init(self.ctx.alloc())
+                self.tables().deep(fact, own.as_slice(), &mut deep)?
+                sets.push(own.as_slice(), deep.as_slice())?
+            }
+            Ok(sets)
+        }
+
+        // True for an instruction of a deferred group that does not run at its exit.
+        fn skips(self: &Self, at: InstId) bool { self.setup.skipped.contains(at.raw() as usize) }
+
+        /// The type of `place`.
+        pub fn place_type(self: &Self, place: PlaceId) ?TypeId { self.setup.place_type(place) }
+
+        /// The type of `operand`.
+        pub fn operand_type(self: &Self, operand: &Operand) ?TypeId {
+            match *operand {
+                .Copy(place) | .Move(place) => self.place_type(place),
+                .Const(value) => Some(self.types.type_of(value)),
+            }
+        }
+
+        /// The session's types.
+        pub fn types(self: &Self) &Types { self.types }
+
+        /// The job's context.
+        pub fn ctx(self: &Self) &Ctx { self.ctx }
+
+        /// The environment.
+        pub fn env(self: &Self) &E { self.env }
+
+        /// The function's loans.
+        pub fn loans(self: &Self) &Loans { &self.setup.loans }
+
+        /// The type-based rule through the environment.
+        pub fn fits(self: &Self, holder: TypeId, arg: TypeId) Stop!bool {
+            self.env.fits(self.ctx, self.types, holder, arg)
+        }
+    }
+}
+
+// Per operand of a call: the loans its value holds, then those deep behind it, in one list.
+const ArgSets = linear struct {
+    all: Loanset,
+    // Per operand: where its own loans start, where its deep loans start; then the end.
+    bounds: List(u32),
+
+    fn init(alloc: Allocator) ArgSets {
+        var bounds = List(u32).init(alloc)
+        _ = bounds.push(0)
+        ArgSets { all: Loanset.init(alloc), bounds }
+    }
+
+    fn deinit(self: ArgSets) void {
+        let ArgSets { all, bounds } = self
+        all.deinit()
+        bounds.deinit()
+    }
+
+    fn push(self: &mut ArgSets, own: []LoanId, deep: []LoanId) Stop!void {
+        self.all.extend_from_slice(own)?
+        self.bounds.push(self.all.len().truncate(u32))?
+        self.all.extend_from_slice(deep)?
+        self.bounds.push(self.all.len().truncate(u32))?
+        Ok()
+    }
+
+    fn count(self: &ArgSets) usize { self.bounds.len() / 2 }
+
+    fn range(self: &ArgSets, first: usize, end: usize) []LoanId {
+        let lo = *(self.bounds.get(first) ?? &0) as usize
+        let hi = *(self.bounds.get(end) ?? &0) as usize
+        self.all.as_slice().slice(lo, hi) ?? &[]
+    }
+
+    // The loans argument `k`'s value holds.
+    fn own(self: &ArgSets, k: usize) []LoanId { self.range(2 * k, 2 * k + 1) }
+
+    // The loans held by the memory argument `k` refers to.
+    fn deep(self: &ArgSets, k: usize) []LoanId { self.range(2 * k + 1, 2 * k + 2) }
+
+    // Both.
+    fn both(self: &ArgSets, k: usize) []LoanId { self.range(2 * k, 2 * k + 2) }
+}

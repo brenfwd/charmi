@@ -1,0 +1,523 @@
+// interp.code: a function as the interpreter executes it, and the program of one evaluation.
+//
+// Exports, each imported by name (`import interp.code.Op`): the decoded instruction `Op` and its
+// records; `Arg`, `ArgTag`, `Dst`, `Part`, `PlaceCode`, `Step`, `StepKind`, `IndexSrc`,
+// `TagRead`, `NumberedTag`, `TagWrite`, `MethodCode`, `ViewOp`, `UpcastOp`, `ViewConstOp`, `VecOp`, `VecCode`; `FnCode`, `Slot`,
+// `Link`, `LinkState`, `Arm`, `Val`, `Table`; and `Image`, which holds them all with the
+// evaluation's memory.
+//
+// `interp.decode` turns a `cir.func.Function` into this form once, at its first call.  Nothing in
+// it needs a lookup when it runs: a local is a register number or a frame offset, a place is a
+// root, a constant offset and the steps that need a value (an index, a dereference, a variant
+// test), a scalar constant is its bits, a type is the scalar or the size it has, a jump is a
+// position in `Image.ops`.  The instructions of the groups decided `Skip` and the `Deferred`
+// markers are not there at all.
+
+import base.ctx.Ctx
+import cir.func.Function
+import cir.ids.SpanId
+import cir.inst.BinaryOp
+import cir.inst.CastKind
+import cir.inst.IntrinsicOp
+import cir.inst.UnaryOp
+import cir.program.VTable
+import interp.host.MachineOp
+import interp.memory.Memory
+import interp.repr.Env
+import interp.repr.Reprs
+import interp.repr.Scalar
+import interp.trap.Halt
+import types.key.TypeId
+import types.key.ValueId
+import types.layout.Niche
+
+/// A scalar in flight: its bits in the stored form of `interp.arith`, and its provenance when it
+/// is a pointer.
+pub const Val = struct {
+    pub bits: u128,
+    pub prov: u64,
+}
+
+/// Where an operand comes from.
+pub const ArgTag = enum(u8) {
+    /// Register `at` of the frame.
+    Reg,
+    /// `Image.imms[at]`: a scalar constant.
+    Imm,
+    /// The place `Image.places[at]`.
+    Place,
+    /// The bytes at the address `Image.imms[at].bits`: a constant that is no scalar.
+    Abs,
+}
+
+/// An operand.  `moved`: the source is left unwritten after the read (`move p`).
+pub const Arg = struct {
+    pub tag: ArgTag,
+    pub moved: bool,
+    pub at: u32,
+}
+
+/// Where a result goes: register `at`, or the place `Image.places[at]`.
+pub const Dst = struct {
+    pub reg: bool,
+    pub at: u32,
+}
+
+/// An operand as part of something larger: an argument of a call, a field of an aggregate.
+pub const Part = struct {
+    pub arg: Arg,
+    /// The operand's scalar, `NONE` for an aggregate.
+    pub scalar: Scalar,
+    pub size: u64,
+    /// Where it goes in the aggregate built.
+    pub offset: u64,
+    pub ty: TypeId,
+}
+
+/// Where the index of a projection comes from: a register, a `usize` in the frame, a constant.
+pub const IndexSrc = enum {
+    Reg(u32),
+    Frame(u64),
+    Const(u64),
+}
+
+/// How the variant a value holds is read, at the value's address.
+pub const TagRead = enum {
+    /// A tag of `bytes` bytes at offset 0; `cases` is the number of variants.
+    Tag(u8, u32),
+    /// `?T` with a niche: `None` when the scalar at the niche holds its pattern.
+    Niche(Niche),
+    /// A `@repr(c)` enum: a number of `bytes` bytes at offset 0, which is variant `i`'s when it
+    /// equals `Image.imms[first + i]`, for `i` below `cases`; a number no variant has is the
+    /// first variant's (7.2).
+    Numbered(NumberedTag),
+}
+
+/// The numbers of the variants of a `@repr(c)` enum.
+pub const NumberedTag = struct { pub bytes: u8, pub first: u32, pub cases: u32 }
+
+/// The element of an array (`len` elements, checked) or of the slice stored at the address.
+pub const IndexStep = struct {
+    pub index: IndexSrc,
+    pub stride: u64,
+    pub len: u64,
+}
+
+/// The value at the address must hold `variant`.
+pub const VariantStep = struct {
+    pub read: TagRead,
+    pub variant: u32,
+}
+
+/// The steps of a place that need a value.
+pub const StepKind = enum {
+    /// Continue at what the pointer at the address points to.
+    Deref,
+    Index(IndexStep),
+    SliceIndex(IndexStep),
+    Variant(VariantStep),
+}
+
+/// One step and the constant offset added after it.
+pub const Step = struct {
+    pub kind: StepKind,
+    pub offset: u64,
+}
+
+/// A place: a register (then the first step is a `Deref`) or `offset` bytes into the frame's
+/// block, followed by `len` steps from `Image.steps[first]`.
+pub const PlaceCode = struct {
+    pub reg: bool,
+    /// No step leaves the root local: an access needs no check but those of its steps.
+    pub direct: bool,
+    /// The register's number, or the slot of the memory local the place is rooted in.
+    pub local: u32,
+    pub offset: u64,
+    pub first: u32,
+    pub len: u32,
+}
+
+/// What `Build` writes besides its parts.
+pub const TagWrite = enum {
+    None,
+    /// The tag `value` in `bytes` bytes at offset 0.
+    Tag(u8, u64),
+    /// The niche's pattern: the `None` of a niched option.
+    Niche(Niche),
+}
+
+pub const CopyOp = struct { pub dst: Dst, pub src: Arg, pub scalar: Scalar }
+pub const BytesOp = struct { pub dst: u32, pub src: Arg, pub size: u64 }
+pub const AddrOp = struct { pub dst: Dst, pub of: u32 }
+pub const SliceOp = struct {
+    pub dst: u32,
+    pub of: u32,
+    pub lo: ?Arg,
+    pub hi: ?Arg,
+    pub stride: u64,
+    /// The length when `of` is an array; `None` when it is a slice.
+    pub array: ?u64,
+}
+pub const UnaryCode = struct {
+    pub op: UnaryOp,
+    pub scalar: Scalar,
+    pub dst: Dst,
+    pub arg: Arg,
+    pub ty: TypeId,
+}
+pub const BinaryCode = struct {
+    pub op: BinaryOp,
+    pub scalar: Scalar,
+    /// The right operand's scalar: it differs from the left's only for a shift.
+    pub right: Scalar,
+    pub dst: Dst,
+    pub lhs: Arg,
+    pub rhs: Arg,
+    pub ty: TypeId,
+}
+pub const CastCode = struct {
+    pub kind: CastKind,
+    pub source: Scalar,
+    pub target: Scalar,
+    pub dst: Dst,
+    pub arg: Arg,
+    /// The type converted to.
+    pub ty: TypeId,
+    /// `ToRange`: the bounds, as two entries of `Image.imms`; `ArrayToSlice`: the length.
+    pub aux: u64,
+}
+pub const BuildOp = struct {
+    pub dst: u32,
+    pub size: u64,
+    pub first: u32,
+    pub len: u32,
+    pub tag: TagWrite,
+}
+pub const RepeatOp = struct { pub dst: u32, pub part: Part, pub count: u64 }
+pub const LenOp = struct { pub dst: Dst, pub of: u32, pub array: ?u64 }
+pub const TagOp = struct { pub dst: Dst, pub of: u32, pub read: TagRead, pub scalar: Scalar }
+
+/// What a `Call` calls.
+pub const CalleeCode = enum {
+    /// `Image.links[n]`.
+    Direct(u32),
+    Indirect(Arg),
+    /// A member of the view that is the first argument.
+    Method(MethodCode),
+}
+
+/// Member `slot` of the table the view's word at `table_at` points to.
+pub const MethodCode = struct { pub slot: u32, pub table_at: u64 }
+
+pub const CallOp = struct {
+    pub dst: ?Dst,
+    pub callee: CalleeCode,
+    pub first: u32,
+    pub len: u32,
+    /// The scalar, the size and the type of the result.
+    pub scalar: Scalar,
+    pub size: u64,
+    pub ty: TypeId,
+}
+pub const IntrinsicCode = struct {
+    pub op: IntrinsicOp,
+    pub dst: ?Dst,
+    pub first: u32,
+    pub len: u32,
+    /// The scalar and the type of the result; of the first operand when there is no result.
+    pub scalar: Scalar,
+    pub ty: TypeId,
+}
+/// What a `VecCode` does to each lane.
+pub const VecOp = enum {
+    Unary(UnaryOp),
+    Binary(BinaryOp),
+    Cast(CastKind),
+}
+
+/// An operator or a conversion on vectors (`interp.vector.operate`): `lhs` is a vector, `rhs`
+/// a vector or the scalar amount of a shift; the result, of type `ty`, goes to the place `dst`.
+pub const VecCode = struct {
+    pub op: VecOp,
+    pub dst: u32,
+    pub lhs: Part,
+    pub rhs: Part,
+    pub ty: TypeId,
+}
+
+/// `MakeView`: the data part at offset 0, the pointer to `Image.tables[table]` at `table_at`.
+pub const ViewOp = struct { pub dst: u32, pub part: Part, pub table: u32, pub table_at: u64 }
+/// `ViewUpcast` to a view of `iface` of `size` bytes, whose table pointer is at `table_at`.
+pub const UpcastOp = struct {
+    pub dst: u32,
+    pub arg: Arg,
+    pub size: u64,
+    pub table_at: u64,
+    pub iface: TypeId,
+}
+/// `ViewConst`: constant `slot` of the table of the view `view`, a value of `scalar` and `size`.
+pub const ViewConstOp = struct {
+    pub dst: Dst,
+    pub view: u32,
+    pub table_at: u64,
+    pub slot: u32,
+    pub scalar: Scalar,
+    pub size: u64,
+}
+pub const BranchOp = struct { pub cond: Arg, pub on_true: u32, pub on_false: u32 }
+pub const SwitchOp = struct {
+    pub value: Arg,
+    pub scalar: Scalar,
+    pub first: u32,
+    pub len: u32,
+    pub default: u32,
+}
+pub const CaseOp = struct {
+    pub of: u32,
+    pub read: TagRead,
+    pub first: u32,
+    pub len: u32,
+    pub default: ?u32,
+}
+
+/// A decoded instruction or terminator.
+pub const Op = enum {
+    /// An instruction with no effect here: an assignment of a zero-sized value.
+    Nop,
+    Copy(CopyOp),
+    CopyBytes(BytesOp),
+    /// `Ref` and `RawAddr`: the address of a place.
+    Addr(AddrOp),
+    Slice(SliceOp),
+    Unary(UnaryCode),
+    Binary(BinaryCode),
+    Cast(CastCode),
+    /// `Aggregate`: the parts at their offsets, then the tag.
+    Build(BuildOp),
+    Repeat(RepeatOp),
+    Len(LenOp),
+    Discriminant(TagOp),
+    Call(CallOp),
+    Intrinsic(IntrinsicCode),
+    MakeView(ViewOp),
+    Upcast(UpcastOp),
+    /// `Image.vectors[n]`.
+    Vector(u32),
+    ViewConst(ViewConstOp),
+    /// `StorageLive` and `StorageDead` of the slot `Image.slots[n]`.
+    Live(u32),
+    Dead(u32),
+    /// A union built where the mode refuses one.
+    RefuseUnion,
+    Goto(u32),
+    Branch(BranchOp),
+    SwitchInt(SwitchOp),
+    SwitchCase(CaseOp),
+    Return,
+    Unreachable,
+}
+
+/// An arm of a switch: the value (or the variant) and the position to jump to.
+pub const Arm = struct {
+    pub value: u128,
+    pub target: u32,
+}
+
+/// Where a local lives.
+pub const Slot = struct {
+    /// A register; else a memory local.
+    pub reg: bool,
+    /// The register's number in the frame, or the offset in the frame's block.
+    pub at: u64,
+    /// The memory local's number among the frame's memory locals.
+    pub ordinal: u32,
+    pub scalar: Scalar,
+    pub size: u64,
+    pub footprint: u64,
+    pub ty: TypeId,
+}
+
+/// A decoded function.
+pub const FnCode = struct {
+    pub name: ValueId,
+    pub function: &Function,
+    /// The position of its first instruction.
+    pub entry: u32,
+    /// Its locals' slots: `Image.slots[slots + local]`.
+    pub slots: u32,
+    pub locals: u32,
+    pub params: u32,
+    pub regs: u32,
+    pub memory_locals: u32,
+    /// The size and alignment of the frame's block.
+    pub frame: u64,
+    pub align: u64,
+    /// The bound of `@recursive`.
+    pub recursion: ?u32,
+}
+
+/// What a function reference turned out to be.
+pub const LinkState = enum {
+    Unresolved,
+    /// `Image.fns[n]`.
+    Body(u32),
+    Machine(MachineOp),
+    Answered,
+    Template(u64),
+    Extern,
+}
+
+/// A function reference the program names, resolved at its first call.
+pub const Link = struct {
+    pub name: ValueId,
+    pub state: LinkState,
+}
+
+/// The table of a view, with the object that stands for it.
+pub const Table = struct {
+    pub iface: TypeId,
+    pub concrete: TypeId,
+    pub vtable: VTable,
+    pub addr: u64,
+    pub prov: u64,
+}
+
+/// The program of one evaluation as far as it was decoded, and its memory.  Linear: freed with
+/// `deinit`.
+pub const Image = linear struct {
+    pub mut ops: List(Op),
+    /// The span of each op.
+    pub mut spans: List(?SpanId),
+    pub mut places: List(PlaceCode),
+    pub mut steps: List(Step),
+    pub mut parts: List(Part),
+    pub mut imms: List(Val),
+    pub mut arms: List(Arm),
+    pub mut slots: List(Slot),
+    pub mut fns: List(FnCode),
+    pub mut links: List(Link),
+    pub mut tables: List(Table),
+    pub mut vectors: List(VecCode),
+    link_of: Map(ValueId, u32),
+    // The run-time arguments of each template call site: its first part, and theirs.
+    run_time_of: Map(u32, u32),
+    // The pointer to the object of each function reference and frozen object brought in.
+    pub mut objects: Map(ValueId, Val),
+    pub mut reprs: Reprs,
+    pub mut memory: Memory,
+
+    /// Nothing decoded, an empty memory for pointers of `word` bytes.
+    pub fn init(alloc: Allocator, word: u32) Image {
+        Image {
+            ops: List(Op).init(alloc),
+            spans: List(?SpanId).init(alloc),
+            places: List(PlaceCode).init(alloc),
+            steps: List(Step).init(alloc),
+            parts: List(Part).init(alloc),
+            imms: List(Val).init(alloc),
+            arms: List(Arm).init(alloc),
+            slots: List(Slot).init(alloc),
+            fns: List(FnCode).init(alloc),
+            links: List(Link).init(alloc),
+            tables: List(Table).init(alloc),
+            vectors: List(VecCode).init(alloc),
+            link_of: Map(ValueId, u32).init(alloc),
+            run_time_of: Map(u32, u32).init(alloc),
+            objects: Map(ValueId, Val).init(alloc),
+            reprs: Reprs.init(alloc),
+            memory: Memory.init(alloc, word),
+        }
+    }
+
+    /// Frees the program and the memory.
+    pub fn deinit(self: Image) void {
+        let Image {
+            ops,
+            spans,
+            places,
+            steps,
+            parts,
+            imms,
+            arms,
+            slots,
+            fns,
+            links,
+            tables,
+            vectors,
+            link_of,
+            run_time_of,
+            objects,
+            reprs,
+            memory,
+        } = self
+        ops.deinit()
+        spans.deinit()
+        places.deinit()
+        steps.deinit()
+        parts.deinit()
+        imms.deinit()
+        arms.deinit()
+        slots.deinit()
+        fns.deinit()
+        links.deinit()
+        tables.deinit()
+        vectors.deinit()
+        link_of.deinit()
+        run_time_of.deinit()
+        objects.deinit()
+        reprs.deinit()
+        memory.deinit()
+    }
+
+    /// The link of the function reference `name`, made on first use.
+    pub fn link(self: &mut Image, name: ValueId) AllocError!u32 {
+        if self.link_of.get(&name) is Some(found) { return Ok(*found) }
+        let index = self.links.len().truncate(u32)
+        self.links.push(Link { name, state: .Unresolved })?
+        _ = self.link_of.insert(name, index)?
+        Ok(index)
+    }
+
+    /// The index in `tables` of the table of `concrete` through `iface`, made on first use: an
+    /// object without bytes that a view's table pointer points to.
+    pub fn table(self: &mut Image, ctx: &Ctx, env: Env, iface: TypeId, concrete: TypeId) Halt!u32 {
+        for (index, found) in self.tables.as_slice().enumerate() {
+            if found.iface == iface and found.concrete == concrete {
+                return Ok(index.truncate(u32))
+            }
+        }
+        let Some(vtable) = env.host.vtable(ctx, iface, concrete)? else {
+            return Err(.Stopped(ctx.bug("interp: a view of a type the program has no table for")))
+        }
+        let index = self.tables.len().truncate(u32)
+        let addr = self.memory.alloc_block(0, 1)?
+        let prov = self.memory.new_object(addr, 0, .Table, false, index)?
+        self.tables.push(Table { iface, concrete, vtable, addr, prov })?
+        Ok(index)
+    }
+
+    /// The arguments of the `len` parts from `first` whose bit in `mask` is clear: the
+    /// run-time arguments of a template call, made once per call site.
+    pub fn run_time_parts(self: &mut Image, first: u32, len: u32, mask: u64) AllocError!(u32, u32) {
+        var kept: u32 = 0
+        for index in 0..len {
+            if mask.shr_wrapping(index as u64) & 1 == 0 { kept += 1 }
+        }
+        if self.run_time_of.get(&first) is Some(found) { return Ok((*found, kept)) }
+        let start = self.parts.len().truncate(u32)
+        for index in 0..len {
+            if mask.shr_wrapping(index as u64) & 1 != 0 { continue }
+            let part = *(self.parts.get((first + index) as usize) ?? continue)
+            self.parts.push(part)?
+        }
+        _ = self.run_time_of.insert(first, start)?
+        Ok((start, kept))
+    }
+
+    /// Adds a scalar constant: its index in `imms`.
+    pub fn imm(self: &mut Image, value: Val) AllocError!u32 {
+        let index = self.imms.len().truncate(u32)
+        self.imms.push(value)?
+        Ok(index)
+    }
+}

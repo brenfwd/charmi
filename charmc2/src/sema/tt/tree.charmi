@@ -1,0 +1,1290 @@
+// sema.tt.tree: the typed tree of one body job.
+//
+// Exports, each imported by name (`import sema.tt.tree.Tree`): `Tree`, `Record`, `Local`,
+// `LocalKind`, `Body`, `Source`, `Ref`, `Target`, `Member`.
+//
+// WHAT IT IS
+// ----------
+//
+// The checked form of the code of one declaration: a function, an instance, a constant's
+// initializer, a test block or a derived member, together with the closures written inside it.
+// The checker and its siblings make it through `sema.tt.build.Builder`; `lower/` walks it once
+// and writes CIR; `sema.tt.facts` reads it when the session records facts for tools; then it
+// goes with its arena.  Every decision of the language is in it: lowering reads the tree, the
+// intern pool and the static tables of `sema/builtin`, and asks no query.  There is one tree
+// shape for run-time code, compile-time code, a template and an instance.  A body may have no
+// source item at all (a derived member): every record of it is then without syntax.
+//
+// ARRAYS (all in the job's arena)
+// -------------------------------
+//
+//   nodes      one `Record` per place, value and statement                          `NodeId`
+//   pats       one `Record` per checked pattern                                     `PatId`
+//   decisions  one `Record` per step of a compiled pattern match                    `DecId`
+//   side       typed arrays for what does not fit a record: node lists, aggregate parts, arms,
+//              pattern lists, field patterns, switch arms, and `u32` words for the rest
+//   locals     `Local`, 16 bytes: name, type, kind, mutability, binding site        `LocalId`
+//   bodies     `Body`: the declaration's own code (`MAIN_BODY`) and one per closure literal: the
+//              function it defines, its parameters (a run of locals), result type, root node
+//   sources    `Source`: where syntax comes from.  Source 0 is the declaration's item; every
+//              other is one macro expansion: its call site (a source and a node), the macro's
+//              declaration, and the number the checker knows the expansion's tree by
+//   refs       `Ref`, only when facts are recorded: what a piece of syntax that has no node of
+//              its own refers to (a name in a type expression, a field name in a literal, a
+//              segment of a path)
+//
+// THE RECORD: 20 bytes, alignment 4
+// ---------------------------------
+//
+//   kind    u8        `Kind`, `PatKind` or `DecKind`, by the array
+//   aux     u8        the kind's small field: an operator, a mode, a conversion, flag bits
+//   source  u16       the `SourceId` that `syntax` counts in
+//   ty      TypeId    of a place or value: its type (`ERROR` on an `Error` node); of a statement:
+//                     `void`; of a pattern: the type it matches; of a decision: unused
+//   syntax  ?Syn      the syntax node it came from, as the node's offset in its item (or in its
+//                     expansion); `None` for a record the checker made without syntax
+//   a, b    u32       an id, a number, or an index into a side array, by the kind
+//
+// A record never changes once made.  A node's children exist before it, so a tree is built bottom
+// up and a `NodeId` is never forward; what a node must name before it exists (the loop a `break`
+// leaves) is a `LabelId` or a `LocalId`, issued by the builder first.  ORDER OF EVALUATION is the
+// order in which a kind lists its children below, left to right; lowering never reorders.
+//
+// PLACES, VALUES, STATEMENTS
+// --------------------------
+//
+// The category is part of the kind.  A place names storage and reads nothing; a value is computed
+// once; a statement is a `void` node that stands only in a `Block`'s list.  A place becomes a
+// value only through `Load`, `Borrow`, `RawAddr`, `SliceOf` or `Len`, and a value becomes a place
+// only through `Temp`: so every copy, move, borrow and temporary of the program is one node.
+// The fields are those of the records of `sema.tt.node`.
+//
+// Places
+//   Local      local                        a parameter, variable, pattern binding or hidden local
+//   Capture    number                       the running closure's own field for its N-th capture:
+//                                           what it stores (`T`, or `&T` / `&mut T`, read through
+//                                           `Deref`)
+//   Static     value, decl?                 a frozen object used as storage: a constant aggregate,
+//                                           a string, `&literal` (4.4, constant borrows)
+//   Field      base, index                  a field of a struct, union or tuple, by declaration index
+//   Payload    base, variant, index         payload value N of variant V of an enum, `?T`, `E!T`
+//                                           or error set; made only where V was tested
+//   Index      base, index                  an element of an array or slice
+//   Deref      base, implicit               what the reference or raw pointer held in `base` points to
+//   Temp       value                        a value given storage until the end of the enclosing
+//                                           statement: a receiver, `&f()`, an indexed call result
+//
+// Values
+//   Const      value, decl?                 a literal, a folded compile-time value, a constant, a
+//                                           function reference, a type, `{}`
+//   Load       place, mode                  reads the place: `Copy` (copyable type) or `Move`
+//   Borrow     place, kind, implicit        `&p`, `&mut p`, or a two-phase argument borrow
+//                                           (`Reserved`, 4.4)
+//   RawAddr    place, mutable               the address as `*T` / `*mut T`; no loan
+//   SliceOf    place, lo?, hi?, kind, inclusive
+//                                           `p[lo..hi]`: a borrow of the elements
+//   Len        place                        the element count of an array or slice
+//   Unary      op, operand                  `cir.inst.UnaryOp`
+//   Binary     op, lhs, rhs                 one primitive operation, `cir.inst.BinaryOp`; equality
+//                                           and ordering of aggregates are calls of derived
+//                                           members, never one node
+//   And, Or    lhs, rhs                     short-circuit; under an `If` condition an operand of
+//                                           `And` may be a `Test` that binds
+//   Convert    conv, operand, implicit      a coercion or cast: `Cast(cir.inst.CastKind)`,
+//                                           `ToOption`, `ErrWiden`, `ResultWiden`, `MakeView`,
+//                                           `ViewUpcast`, `Never`, `DropPromise`
+//   Call       callee, args, spawn          `Fn` (a function reference: a declaration, an instance,
+//                                           an `extern` function, a closure's function), `Value`
+//                                           (a node, evaluated first), `View` (an interface member
+//                                           through a view, the first argument), `Op` (an intrinsic
+//                                           of CIR), `Intrinsic`, `Builtin` and `Inline` (rows of
+//                                           `sema/builtin`), and in a template `Bound` and `Duck`.
+//                                           The receiver is the first argument.  Whether a call is
+//                                           in an `unsafe` region is the `Block`s around it
+//   ViewConst  view, slot                   an associated constant read through a view
+//   BoundConst slot                         (template) an associated constant of a parameter's bound
+//   DuckMember base?, name                  (template) a member of an unconstrained parameter's type
+//   Aggregate  kind, parts                  `Struct`, `Tuple`, `Array`, `Case(variant)`, `Union`,
+//                                           `Closure(body)`; each part is (slot, node), in the
+//                                           order evaluated; a field's default is a part
+//   Repeat     element                      `[x] ** N`; N is in the type
+//   Block      stmts, tail?, is_unsafe      a scope
+//   If         cond, then, otherwise?
+//   Test       scrutinee, subject, pat, decision
+//                                           `e is P`: `bool`.  As a condition its bindings are in
+//                                           scope in the later conjuncts and the `then` branch
+//   Match      scrutinee, subject, decision, arms
+//   Loop       label, body                  `loop`; `while` is `Loop` of `If .. else Break` (2)
+//   ForRange   label, counter, lo, hi, body, inclusive
+//                                           the counted loop; the counter's type carries its bounds
+//   Break      label, value?
+//   Continue   label
+//   Return     value?
+//   Try        operand, failure?, exit      `e?`, `try e`: the success payload is the value; else
+//                                           the failure payload is bound to the local `failure`
+//                                           (absent for `None`) and `exit` runs: a `Return` whose
+//                                           value holds the conversion applied, as ordinary nodes
+//   OrElse     operand, alt                 `opt ?? alt`: `alt` only on `None`; `alt` is a `T`, a
+//                                           `?T` (the type says which) or diverges
+//   InComptime                              `@in_comptime()`: `bool`.  Lowered as `false` for the
+//                                           program and, in a second function, as `true` for the
+//                                           interpreter (`Tree.has_in_comptime`)
+//   Unavailable                             (template) the body is not available for a linear
+//                                           parameter: the linear check reads no further
+//   Error                                   what a failed check leaves; its type is `ERROR`
+//
+// Statements
+//   Let        local, init                  binds one local; also every hidden local (a pipeline's
+//                                           topic, an operand kept for release)
+//   LetPat     scrutinee, subject, pat, decision, otherwise?, other?
+//                                           a destructuring `let`, and `let .. else`: `otherwise`
+//                                           diverges; `other` is the local of `else |other|`
+//   Assign     place, value
+//   AssignOp   op, place, value             `p op= v`: the place is evaluated once
+//   Defer      body, on_error               `defer` / `errdefer`: `body` is the resolved call, or a
+//                                           block; it runs at the exits of the enclosing `Block`
+//
+// What has no kind, because the checker writes it with the nodes above: `while`; `for` over
+// arrays, slices and iterators (a `ForRange` or a `Loop` over the protocol's calls); `for try`;
+// pipelines (a `Let` of the topic and the right-hand side); compound `defer let`; `@call`;
+// `select`, `expect`, `measure`, `quote` (calls of the library items they stand for); the
+// release of operands when a later operand leaves early (4.6: hidden `Let`s and `Defer`s in a
+// `Block`); method calls (a `Call` with its receiver borrowed or moved); a built-in method that
+// is one cast or one operator (a `Convert`, a `Binary`); compile-time `if`, `for` and `match`
+// (only what was taken or unrolled is in the tree); a macro call (the checked expansion stands
+// in its place, its nodes naming the expansion's source).
+//
+// PATTERNS AND DECISIONS (`sema.tt.pat`)
+// --------------------------------------
+//
+// Every pattern site (`Match`, `Test`, `LetPat`) keeps both the patterns as written and the
+// decision `pattern/` compiled from them.  The site's SUBJECT is a local of kind `Subject` that
+// stands for the scrutinee, evaluated once: lowering makes it an alias of the scrutinee when
+// that is a place (nothing is read: an `is` test only borrows) and a temporary when it is a
+// value.  Every place a decision tests or binds is an ordinary place node rooted at
+// `Local(subject)`; a leaf's bindings are `Let` nodes over them.
+//
+// TEMPLATES
+// ---------
+//
+// The tree of a generic function checked at its definition (6.2) may hold what no instance's
+// tree holds: a `Call` whose callee is `Bound` or `Duck`, `BoundConst`, `DuckMember` and
+// `Unavailable`; the types of its compile-time parameters and of duck results are opaque linear
+// types that the builder's caller supplies.  `Tree.is_template()` is true when any of those
+// nodes is present.  Such a tree is lowered only for the linear pre-check, never for code: the
+// verification of CIR for code generation refuses an opaque type and a bound or duck callee.
+//
+// WHAT LOWERING READS
+// -------------------
+//
+// Per body: the function it defines, the parameters, the result type, the root.  Per node: its
+// type (the destination's), the operand tag (`Load.mode`), the borrow kind, field, variant and
+// slot numbers, the resolved callee, the conversion; scopes (`Block`, an arm, a loop body) for
+// `StorageDead` and for the `Defer`s that run at each exit; labels for `break` and `continue`;
+// locals with their names and mutability for debuggers; `(source, syntax)` for positions and
+// macro origins.  Obligations are derived by CIR's builder from the operator and the types.  An
+// inferred error set's members are given to lowering with the tree (`ErrWiden` names no member
+// number).
+//
+// WHAT TOOLS READ
+// ---------------
+//
+// Nothing outside `sema/` sees the tree.  `sema.tt.facts.collect` turns a finished tree into
+// `Facts`, flat rows sorted by (source, syntax): the type of every expression and binding (hover,
+// inlay hints of `let` and closure parameters); what each name, field, variant, callee and path
+// segment refers to: a declaration, a local's binding site, a field or variant of a type
+// (definition, references, rename); the implicit steps (auto-borrow, dereference, coercion) and
+// the instance a call made (inlay hints, instances); and each expansion's call site.
+//
+// INVARIANTS
+// ----------
+//
+// A finished tree has no unresolved name and no inference variable; `Tree.lowerable()` is false
+// when any `Error` node or pattern was made, and such a tree is not lowered.  `Record.size == 20`.
+
+import base.decl.DeclId
+import base.id.Run
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.Sym
+import cir.inst.BinaryOp
+import cir.inst.BorrowKind
+import cir.inst.CastKind
+import cir.inst.IntrinsicOp
+import cir.inst.Method
+import cir.inst.UnaryOp
+import sema.builtin.builtins.Builtin
+import sema.builtin.intrinsics.Intrinsic
+import sema.builtin.methods.Form
+import sema.tt.ids.BodyId
+import sema.tt.ids.DecId
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.ids.PatId
+import sema.tt.ids.SourceId
+import sema.tt.ids.Syn
+import sema.tt.node.Agg
+import sema.tt.node.Aggregate
+import sema.tt.node.Arm
+import sema.tt.node.Assign
+import sema.tt.node.AssignOp
+import sema.tt.node.Binary
+import sema.tt.node.Block
+import sema.tt.node.Borrow
+import sema.tt.node.Both
+import sema.tt.node.Break
+import sema.tt.node.Call
+import sema.tt.node.Callee
+import sema.tt.node.Const
+import sema.tt.node.Conv
+import sema.tt.node.Convert
+import sema.tt.node.Defer
+import sema.tt.node.Deref
+import sema.tt.node.DuckMember
+import sema.tt.node.Field
+import sema.tt.node.ForRange
+import sema.tt.node.If
+import sema.tt.node.Index
+import sema.tt.node.Kind
+import sema.tt.node.Let
+import sema.tt.node.LetPat
+import sema.tt.node.Load
+import sema.tt.node.Loop
+import sema.tt.node.Match
+import sema.tt.node.Node
+import sema.tt.node.OrElse
+import sema.tt.node.Part
+import sema.tt.node.Payload
+import sema.tt.node.RawAddr
+import sema.tt.node.SliceOf
+import sema.tt.node.Static
+import sema.tt.node.Test
+import sema.tt.node.Try
+import sema.tt.node.Unary
+import sema.tt.node.Use
+import sema.tt.node.ViewConst
+import sema.tt.pat.Bind
+import sema.tt.pat.BindMode
+import sema.tt.pat.CaseArm
+import sema.tt.pat.CasePat
+import sema.tt.pat.DecKind
+import sema.tt.pat.Decision
+import sema.tt.pat.FieldPat
+import sema.tt.pat.Guard
+import sema.tt.pat.IntArm
+import sema.tt.pat.Leaf
+import sema.tt.pat.Pat
+import sema.tt.pat.PatKind
+import sema.tt.pat.RangePat
+import sema.tt.pat.StructPat
+import sema.tt.pat.Switch
+import sema.tt.pat.SwitchInt
+import sema.tt.pat.ValuePat
+import std.testing
+import types.key.ERROR
+import types.key.TypeId
+import types.key.VOID
+import types.key.ValueId
+
+/// A place, value, statement, pattern or decision as a tree stores it.  20 bytes.
+pub const Record = struct {
+    pub(package) kind: u8,
+    pub(package) aux: u8,
+    pub(package) source: SourceId,
+    pub(package) ty: TypeId,
+    pub(package) syntax: ?Syn,
+    pub(package) a: u32,
+    pub(package) b: u32,
+}
+
+/// What a local is.
+pub const LocalKind = enum(u8) {
+    /// A parameter of a body.
+    Param,
+    /// A name the program binds: `let`, `var`, a name in a pattern, a loop's counter.
+    Named,
+    /// A local the checker made: a pipeline's topic, an operand kept for release, an iterator.
+    Hidden,
+    /// The subject of a pattern site: an alias of a place scrutinee, a temporary for a value.
+    Subject,
+
+    /// The word of the dump.
+    pub fn text(self: &LocalKind) []u8 {
+        match *self {
+            .Param => "param",
+            .Named => "named",
+            .Hidden => "hidden",
+            .Subject => "subject",
+        }
+    }
+}
+
+/// A local of a tree.  16 bytes.
+pub const Local = struct {
+    /// The declaring name; `None` for `_` and for a local the checker made.
+    pub name: ?Sym,
+    pub ty: TypeId,
+    /// Where it is declared: the binding name's node, `None` for a local without syntax.
+    pub syntax: ?Syn,
+    pub source: SourceId,
+    pub kind: LocalKind,
+    /// Declared `var`.
+    pub mutable: bool,
+
+    /// Where it is declared.
+    pub fn origin(self: &Local) Origin { Origin { source: self.source, syntax: self.syntax } }
+}
+
+/// The code of the declaration, or of one closure literal inside it.  24 bytes.
+pub const Body = struct {
+    /// The function reference this body defines.
+    pub name: ValueId,
+    /// Its parameters as the program writes them.  A closure's function has one more before
+    /// them, the closure itself, which `Capture` places read.
+    pub params: Run(LocalId),
+    pub result: TypeId,
+    /// The body's value: usually a `Block`.
+    pub root: NodeId,
+    /// The closure type, for the body of a closure literal.
+    pub closure: ?TypeId,
+}
+
+/// One macro expansion whose code was checked into the tree.  16 bytes.
+pub const Source = struct {
+    /// The macro call: a node of the source the call is written in.
+    pub site: Origin,
+    /// The macro.
+    pub macro_decl: DeclId,
+    /// The number the checker knows the expansion's syntax tree by.
+    pub expansion: u32,
+}
+
+/// A field or a variant of a type, by index.
+pub const Member = struct {
+    pub ty: TypeId,
+    pub index: u32,
+}
+
+/// What a piece of syntax refers to.
+pub const Target = enum {
+    /// A declaration: a function, constant, type, module, macro.
+    Decl(DeclId),
+    /// A local of the tree: go to its binding site.
+    Local(LocalId),
+    Field(Member),
+    Variant(Member),
+    /// A type that has no declaration of its own to go to (a primitive, a structural type).
+    Type(TypeId),
+}
+
+/// What a piece of syntax without a node of its own refers to; kept only when facts are recorded.
+pub const Ref = struct {
+    pub origin: Origin,
+    pub target: Target,
+}
+
+// An absent id in a slot or a word.
+const NONE: u32 = u32.MAX
+
+// Flag bits of `Record.aux`, by kind.
+const IMPLICIT: u8 = 0x80
+const INCLUSIVE: u8 = 0x80
+const FLAG: u8 = 1
+
+// The codes of a conversion that is not a cast, above every `CastKind`.
+const CONV_TO_OPTION: u8 = 0x40
+const CONV_ERR_WIDEN: u8 = 0x41
+const CONV_RESULT_WIDEN: u8 = 0x42
+const CONV_MAKE_VIEW: u8 = 0x43
+const CONV_VIEW_UPCAST: u8 = 0x44
+const CONV_NEVER: u8 = 0x45
+const CONV_DROP_PROMISE: u8 = 0x46
+
+// The codes of a callee.
+const CALLEE_FN: u8 = 0
+const CALLEE_VALUE: u8 = 1
+const CALLEE_VIEW: u8 = 2
+const CALLEE_BOUND: u8 = 3
+const CALLEE_DUCK: u8 = 4
+const CALLEE_OP: u8 = 5
+const CALLEE_INTRINSIC: u8 = 6
+const CALLEE_BUILTIN: u8 = 7
+const CALLEE_INLINE: u8 = 8
+// The flag of a call that starts a thread, beside the callee's code.
+const SPAWN: u8 = 0x80
+
+// The codes of an aggregate kind.
+const AGG_STRUCT: u8 = 0
+const AGG_TUPLE: u8 = 1
+const AGG_ARRAY: u8 = 2
+const AGG_CASE: u8 = 3
+const AGG_UNION: u8 = 4
+const AGG_CLOSURE: u8 = 5
+
+const BAD_ROW: []u8 = "a call of a typed tree names a row the built-in tables do not have"
+
+// What a kind puts in a record besides its type and origin.
+const Slots = struct {
+    aux: u8,
+    a: u32,
+    b: u32,
+}
+
+fn slots(aux: u8, a: u32, b: u32) Slots { Slots { aux, a, b } }
+
+fn count(len: usize) u32 { len.truncate(u32) }
+
+fn id_of(comptime Id: type, raw: u32) Id { Id.try_from(raw) ?? Id.MIN }
+
+fn flag(set: bool, bit: u8) u8 { if set { bit } else { 0 } }
+
+fn raw_node(id: ?NodeId) u32 { if id is Some(node) { node.raw() } else { NONE } }
+
+fn raw_local(id: ?LocalId) u32 { if id is Some(local) { local.raw() } else { NONE } }
+
+fn raw_decl(id: ?DeclId) u32 { if id is Some(decl) { decl.raw() } else { NONE } }
+
+fn raw_dec(id: ?DecId) u32 { if id is Some(dec) { dec.raw() } else { NONE } }
+
+// The record every reader gets for an id the tree does not have.
+const MISSING: Record = Record {
+    kind: 0,
+    aux: 0,
+    source: 0,
+    ty: ERROR,
+    syntax: None,
+    a: NONE,
+    b: NONE,
+}
+
+/// A typed tree.  Linear: it is owned by the job that made it and freed with `deinit` (or with
+/// the arena it is in).
+pub const Tree = linear struct {
+    nodes: List(Record),
+    pats: List(Record),
+    decisions: List(Record),
+    words: List(u32),
+    node_lists: List(NodeId),
+    parts: List(Part),
+    arms: List(Arm),
+    pat_lists: List(PatId),
+    field_pats: List(FieldPat),
+    case_arms: List(CaseArm),
+    int_arms: List(IntArm),
+    locals: List(Local),
+    bodies: List(Body),
+    sources: List(Source),
+    refs: List(Ref),
+    pub(package) mut labels: u32,
+    pub(package) mut errors: u32,
+    pub(package) mut template_nodes: u32,
+    pub(package) mut in_comptime_nodes: u32,
+
+    /// An empty tree whose arrays are in `alloc`.
+    pub(package) fn init(alloc: Allocator) Tree {
+        Tree {
+            nodes: List(Record).init(alloc),
+            pats: List(Record).init(alloc),
+            decisions: List(Record).init(alloc),
+            words: List(u32).init(alloc),
+            node_lists: List(NodeId).init(alloc),
+            parts: List(Part).init(alloc),
+            arms: List(Arm).init(alloc),
+            pat_lists: List(PatId).init(alloc),
+            field_pats: List(FieldPat).init(alloc),
+            case_arms: List(CaseArm).init(alloc),
+            int_arms: List(IntArm).init(alloc),
+            locals: List(Local).init(alloc),
+            bodies: List(Body).init(alloc),
+            sources: List(Source).init(alloc),
+            refs: List(Ref).init(alloc),
+            labels: 0,
+            errors: 0,
+            template_nodes: 0,
+            in_comptime_nodes: 0,
+        }
+    }
+
+    /// Frees the tree.
+    pub fn deinit(self: Tree) void {
+        let Tree {
+            nodes,
+            pats,
+            decisions,
+            words,
+            node_lists,
+            parts,
+            arms,
+            pat_lists,
+            field_pats,
+            case_arms,
+            int_arms,
+            locals,
+            bodies,
+            sources,
+            refs,
+            labels: _,
+            errors: _,
+            template_nodes: _,
+            in_comptime_nodes: _,
+        } = self
+        nodes.deinit()
+        pats.deinit()
+        decisions.deinit()
+        words.deinit()
+        node_lists.deinit()
+        parts.deinit()
+        arms.deinit()
+        pat_lists.deinit()
+        field_pats.deinit()
+        case_arms.deinit()
+        int_arms.deinit()
+        locals.deinit()
+        bodies.deinit()
+        sources.deinit()
+        refs.deinit()
+    }
+
+    // ---- the reader
+
+    /// True when no `Error` node or pattern was made: only such a tree is lowered.
+    pub fn lowerable(self: &Tree) bool { self.errors == 0 }
+
+    /// True when the tree holds what only a template's tree holds (see TEMPLATES above): it is
+    /// lowered for the linear pre-check alone.
+    pub fn is_template(self: &Tree) bool { self.template_nodes > 0 }
+
+    /// True when the tree holds an `InComptime` node: it is lowered a second time for the
+    /// interpreter.
+    pub fn has_in_comptime(self: &Tree) bool { self.in_comptime_nodes > 0 }
+
+    /// Every node, in the order made: children before parents.
+    pub fn node_ids(self: &Tree) Run(NodeId) {
+        Run(NodeId).init(NodeId.MIN, count(self.nodes.len()))
+    }
+
+    /// Every pattern, in the order made.
+    pub fn pat_ids(self: &Tree) Run(PatId) { Run(PatId).init(PatId.MIN, count(self.pats.len())) }
+
+    /// Every decision, in the order made.
+    pub fn decision_ids(self: &Tree) Run(DecId) {
+        Run(DecId).init(DecId.MIN, count(self.decisions.len()))
+    }
+
+    /// Every local, in the order made.
+    pub fn local_ids(self: &Tree) Run(LocalId) {
+        Run(LocalId).init(LocalId.MIN, count(self.locals.len()))
+    }
+
+    /// Every body: `MAIN_BODY`, then the closures in the order their literals were checked.
+    pub fn body_ids(self: &Tree) Run(BodyId) {
+        Run(BodyId).init(BodyId.MIN, count(self.bodies.len()))
+    }
+
+    /// Every source: `OWN_SOURCE`, then the expansions in the order they were entered.
+    pub fn source_count(self: &Tree) usize { self.sources.len() + 1 }
+
+    /// How many loops the tree has: a `LabelId` is below it.
+    pub fn label_count(self: &Tree) u32 { self.labels }
+
+    fn node_rec(self: &Tree, id: NodeId) &Record { self.nodes.get(id.raw() as usize) ?? &MISSING }
+
+    fn pat_rec(self: &Tree, id: PatId) &Record { self.pats.get(id.raw() as usize) ?? &MISSING }
+
+    /// The kind of node `id`.
+    pub fn kind(self: &Tree, id: NodeId) Kind { Kind.try_from(self.node_rec(id).kind) ?? .Error }
+
+    /// The type of the place or value `id`; `void` for a statement.
+    pub fn ty(self: &Tree, id: NodeId) TypeId { self.node_rec(id).ty }
+
+    /// Where node `id` came from.
+    pub fn origin(self: &Tree, id: NodeId) Origin {
+        let rec = self.node_rec(id)
+        Origin { source: rec.source, syntax: rec.syntax }
+    }
+
+    /// Node `id` with its parts.
+    pub fn node(self: &Tree, id: NodeId) Node { self.decode(self.node_rec(id)) }
+
+    /// The kind of pattern `id`.
+    pub fn pat_kind(self: &Tree, id: PatId) PatKind {
+        PatKind.try_from(self.pat_rec(id).kind) ?? .Error
+    }
+
+    /// The type pattern `id` matches.
+    pub fn pat_ty(self: &Tree, id: PatId) TypeId { self.pat_rec(id).ty }
+
+    /// Where pattern `id` came from.
+    pub fn pat_origin(self: &Tree, id: PatId) Origin {
+        let rec = self.pat_rec(id)
+        Origin { source: rec.source, syntax: rec.syntax }
+    }
+
+    /// Pattern `id` with its parts.
+    pub fn pat(self: &Tree, id: PatId) Pat { self.decode_pat(self.pat_rec(id)) }
+
+    /// Decision `id` with its parts.
+    pub fn decision(self: &Tree, id: DecId) Decision {
+        let Some(rec) = self.decisions.get(id.raw() as usize) else { return .Fail }
+        self.decode_decision(rec)
+    }
+
+    /// Local `id`.
+    pub fn local(self: &Tree, id: LocalId) &Local {
+        self.locals.get(id.raw() as usize) ?? &NO_LOCAL
+    }
+
+    /// Body `id`.
+    pub fn body(self: &Tree, id: BodyId) &Body { self.bodies.get(id.raw() as usize) ?? &NO_BODY }
+
+    /// The expansion `id`; `None` for `OWN_SOURCE`, the declaration's own item.
+    pub fn source(self: &Tree, id: SourceId) ?&Source {
+        let number = id.raw() as usize
+        if number == 0 { return None }
+        self.sources.get(number - 1)
+    }
+
+    /// The body of the closure literal whose closure type is `ty`, when the literal is in this
+    /// tree.
+    pub fn closure_body(self: &Tree, ty: TypeId) ?BodyId {
+        for id in self.body_ids().iter() {
+            if self.body(id).closure == Some(ty) { return Some(id) }
+        }
+        None
+    }
+
+    /// What the checker recorded for syntax without a node, in the order recorded; empty unless
+    /// facts are recorded.
+    pub fn refs(self: &Tree) []Ref { self.refs.as_slice() }
+
+    // ---- the side arrays
+
+    fn word(self: &Tree, at: u32) u32 { *(self.words.get(at as usize) ?? &NONE) }
+
+    // Stores `words`; where they start.
+    fn keep(self: &mut Tree, words: []u32) Stop!u32 {
+        let first = count(self.words.len())
+        self.words.extend_from_slice(words)?
+        Ok(first)
+    }
+
+    // Stores a list of nodes and the two words that name it; where the words start.
+    fn keep_nodes(self: &mut Tree, nodes: []NodeId) Stop!u32 {
+        let first = count(self.node_lists.len())
+        self.node_lists.extend_from_slice(nodes)?
+        self.keep(&[first, count(nodes.len)])
+    }
+
+    fn nodes_at(self: &Tree, at: u32) []NodeId {
+        let first = self.word(at) as usize
+        self.node_lists.as_slice().slice(first, first + (self.word(at +% 1) as usize)) ?? &[]
+    }
+
+    fn keep_pats(self: &mut Tree, pats: []PatId) Stop!u32 {
+        let first = count(self.pat_lists.len())
+        self.pat_lists.extend_from_slice(pats)?
+        self.keep(&[first, count(pats.len)])
+    }
+
+    fn pats_at(self: &Tree, at: u32) []PatId {
+        let first = self.word(at) as usize
+        self.pat_lists.as_slice().slice(first, first + (self.word(at +% 1) as usize)) ?? &[]
+    }
+
+    // ---- nodes: from parts to a record
+
+    /// Appends the node `node`.  The builder has checked its parts.
+    pub(package) fn push_node(
+        self: &mut Tree,
+        ty: TypeId,
+        origin: Origin,
+        node: &Node,
+    ) Stop!NodeId {
+        let kind = node.kind()
+        let packed = match kind.category() {
+            .Place => self.encode_place(node)?,
+            .Value => self.encode_value(node)?,
+            .Statement => self.encode_statement(node)?,
+        }
+        let id = NodeId.try_from(count(self.nodes.len())) ?? return Err(.Exhausted)
+        self.nodes.push(Record {
+            kind: kind as u8,
+            aux: packed.aux,
+            source: origin.source,
+            ty,
+            syntax: origin.syntax,
+            a: packed.a,
+            b: packed.b,
+        })?
+        Ok(id)
+    }
+
+    fn encode_place(self: &mut Tree, node: &Node) Stop!Slots {
+        Ok(
+            match *node {
+                .Local(local) => slots(0, local.raw(), NONE),
+                .Capture(number) => slots(0, number, NONE),
+                .Static(v) => slots(0, v.value.raw(), raw_decl(v.decl)),
+                .Field(v) => slots(0, v.base.raw(), v.index),
+                .Payload(v) => slots(0, v.base.raw(), self.keep(&[v.variant, v.index])?),
+                .Index(v) => slots(0, v.base.raw(), v.index.raw()),
+                .Deref(v) => slots(flag(v.implicit, FLAG), v.base.raw(), NONE),
+                .Temp(value) => slots(0, value.raw(), NONE),
+                _ => return Err(.Bug),
+            },
+        )
+    }
+
+    fn encode_value(self: &mut Tree, node: &Node) Stop!Slots {
+        Ok(
+            match *node {
+                .Const(v) => slots(0, v.value.raw(), raw_decl(v.decl)),
+                .Load(v) => slots(v.mode as u8, v.place.raw(), NONE),
+                .Borrow(v) => slots(
+                    (v.kind as u8) | flag(v.implicit, IMPLICIT),
+                    v.place.raw(),
+                    NONE,
+                ),
+                .RawAddr(v) => slots(flag(v.mutable, FLAG), v.place.raw(), NONE),
+                .SliceOf(v) => slots(
+                    (v.kind as u8) | flag(v.inclusive, INCLUSIVE),
+                    v.place.raw(),
+                    self.keep(&[raw_node(v.lo), raw_node(v.hi)])?,
+                ),
+                .Len(place) => slots(0, place.raw(), NONE),
+                .Unary(v) => slots(v.op as u8, v.operand.raw(), NONE),
+                .Binary(v) => slots(v.op as u8, v.lhs.raw(), v.rhs.raw()),
+                .And(v) => slots(0, v.lhs.raw(), v.rhs.raw()),
+                .Or(v) => slots(0, v.lhs.raw(), v.rhs.raw()),
+                .Convert(v) => encode_convert(&v),
+                .Call(v) => self.encode_call(&v)?,
+                .ViewConst(v) => slots(0, v.view.raw(), v.slot),
+                .BoundConst(slot) => slots(0, slot, NONE),
+                .DuckMember(v) => slots(0, raw_node(v.base), v.name.raw()),
+                .Aggregate(v) => self.encode_aggregate(&v)?,
+                .Repeat(element) => slots(0, element.raw(), NONE),
+                _ => self.encode_control(node)?,
+            },
+        )
+    }
+
+    fn encode_control(self: &mut Tree, node: &Node) Stop!Slots {
+        Ok(
+            match *node {
+                .Block(v) => slots(
+                    flag(v.is_unsafe, FLAG),
+                    self.keep_nodes(v.stmts)?,
+                    raw_node(v.tail),
+                ),
+                .If(v) => slots(
+                    0,
+                    v.cond.raw(),
+                    self.keep(&[v.then.raw(), raw_node(v.otherwise)])?,
+                ),
+                .Test(v) => slots(
+                    0,
+                    self.keep(&[
+                        v.scrutinee.raw(),
+                        v.subject.raw(),
+                        v.pat.raw(),
+                        v.decision.raw(),
+                    ])?,
+                    NONE,
+                ),
+                .Match(v) => self.encode_match(&v)?,
+                .Loop(v) => slots(0, v.label.raw(), v.body.raw()),
+                .ForRange(v) => slots(
+                    flag(v.inclusive, INCLUSIVE),
+                    self.keep(&[
+                        v.label.raw(),
+                        v.counter.raw(),
+                        v.lo.raw(),
+                        v.hi.raw(),
+                        v.body.raw(),
+                    ])?,
+                    NONE,
+                ),
+                .Break(v) => slots(0, v.label.raw(), raw_node(v.value)),
+                .Continue(label) => slots(0, label.raw(), NONE),
+                .Return(value) => slots(0, raw_node(value), NONE),
+                .Try(v) => slots(
+                    0,
+                    v.operand.raw(),
+                    self.keep(&[raw_local(v.failure), v.exit.raw()])?,
+                ),
+                .OrElse(v) => slots(0, v.operand.raw(), v.alt.raw()),
+                .InComptime | .Unavailable | .Error => slots(0, NONE, NONE),
+                _ => return Err(.Bug),
+            },
+        )
+    }
+
+    fn encode_statement(self: &mut Tree, node: &Node) Stop!Slots {
+        Ok(
+            match *node {
+                .Let(v) => slots(0, v.local.raw(), v.init.raw()),
+                .LetPat(v) => slots(
+                    0,
+                    self.keep(&[
+                        v.scrutinee.raw(),
+                        v.subject.raw(),
+                        v.pat.raw(),
+                        v.decision.raw(),
+                        raw_node(v.otherwise),
+                        raw_local(v.other),
+                    ])?,
+                    NONE,
+                ),
+                .Assign(v) => slots(0, v.place.raw(), v.value.raw()),
+                .AssignOp(v) => slots(v.op as u8, v.place.raw(), v.value.raw()),
+                .Defer(v) => slots(flag(v.on_error, FLAG), v.body.raw(), NONE),
+                _ => return Err(.Bug),
+            },
+        )
+    }
+
+    fn encode_call(self: &mut Tree, v: &Call) Stop!Slots {
+        let args = self.keep_nodes(v.args)?
+        let (code, callee) = match v.callee {
+            .Fn(target) => (CALLEE_FN, target.raw()),
+            .Value(callee) => (CALLEE_VALUE, callee.raw()),
+            .View(method) => (CALLEE_VIEW, self.keep(&[method.slot, method.sig.raw()])?),
+            .Bound(method) => (CALLEE_BOUND, self.keep(&[method.slot, method.sig.raw()])?),
+            .Duck(name) => (CALLEE_DUCK, name.raw()),
+            .Op(op) => (CALLEE_OP, op as u32),
+            .Intrinsic(row) => (CALLEE_INTRINSIC, row as u32),
+            .Builtin(row) => (CALLEE_BUILTIN, row as u32),
+            .Inline(form) => (CALLEE_INLINE, form as u32),
+        }
+        Ok(slots(code | flag(v.spawn, SPAWN), callee, args))
+    }
+
+    fn encode_aggregate(self: &mut Tree, v: &Aggregate) Stop!Slots {
+        let first = count(self.parts.len())
+        self.parts.extend_from_slice(v.parts)?
+        let run = self.keep(&[first, count(v.parts.len)])?
+        Ok(
+            match v.kind {
+                .Struct => slots(AGG_STRUCT, NONE, run),
+                .Tuple => slots(AGG_TUPLE, NONE, run),
+                .Array => slots(AGG_ARRAY, NONE, run),
+                .Case(variant) => slots(AGG_CASE, variant, run),
+                .Union => slots(AGG_UNION, NONE, run),
+                .Closure(body) => slots(AGG_CLOSURE, body.raw(), run),
+            },
+        )
+    }
+
+    fn encode_match(self: &mut Tree, v: &Match) Stop!Slots {
+        let first = count(self.arms.len())
+        self.arms.extend_from_slice(v.arms)?
+        let at = self.keep(&[
+            v.scrutinee.raw(),
+            v.subject.raw(),
+            v.decision.raw(),
+            first,
+            count(v.arms.len),
+        ])?
+        Ok(slots(0, at, NONE))
+    }
+
+    // ---- nodes: from a record to parts
+
+    fn decode(self: &Tree, rec: &Record) Node {
+        let kind = Kind.try_from(rec.kind) ?? .Error
+        match kind.category() {
+            .Place => self.decode_place(kind, rec),
+            .Value => self.decode_value(kind, rec),
+            .Statement => self.decode_statement(kind, rec),
+        }
+    }
+
+    fn decode_place(self: &Tree, kind: Kind, rec: &Record) Node {
+        let a = id_of(NodeId, rec.a)
+        match kind {
+            .Local => .Local(id_of(LocalId, rec.a)),
+            .Capture => .Capture(rec.a),
+            .Static => .Static(Static {
+                value: id_of(ValueId, rec.a),
+                decl: DeclId.try_from(rec.b)
+            }),
+            .Field => .Field(Field { base: a, index: rec.b }),
+            .Payload => .Payload(Payload {
+                base: a,
+                variant: self.word(rec.b),
+                index: self.word(rec.b +% 1)
+            }),
+            .Index => .Index(Index { base: a, index: id_of(NodeId, rec.b) }),
+            .Deref => .Deref(Deref { base: a, implicit: rec.aux != 0 }),
+            .Temp => .Temp(a),
+            _ => .Error,
+        }
+    }
+
+    fn decode_value(self: &Tree, kind: Kind, rec: &Record) Node {
+        let a = id_of(NodeId, rec.a)
+        let b = id_of(NodeId, rec.b)
+        match kind {
+            .Const => .Const(Const { value: id_of(ValueId, rec.a), decl: DeclId.try_from(rec.b) }),
+            .Load => .Load(Load { place: a, mode: Use.try_from(rec.aux) ?? .Copy }),
+            .Borrow => .Borrow(Borrow {
+                place: a,
+                kind: BorrowKind.try_from(rec.aux & ~IMPLICIT) ?? .Shared,
+                implicit: rec.aux & IMPLICIT != 0,
+            }),
+            .RawAddr => .RawAddr(RawAddr { place: a, mutable: rec.aux != 0 }),
+            .SliceOf => .SliceOf(SliceOf {
+                place: a,
+                lo: NodeId.try_from(self.word(rec.b)),
+                hi: NodeId.try_from(self.word(rec.b +% 1)),
+                kind: BorrowKind.try_from(rec.aux & ~INCLUSIVE) ?? .Shared,
+                inclusive: rec.aux & INCLUSIVE != 0,
+            }),
+            .Len => .Len(a),
+            .Unary => .Unary(Unary { op: UnaryOp.try_from(rec.aux) ?? .Neg, operand: a }),
+            .Binary => .Binary(Binary { op: BinaryOp.try_from(rec.aux) ?? .Add, lhs: a, rhs: b }),
+            .And => .And(Both { lhs: a, rhs: b }),
+            .Or => .Or(Both { lhs: a, rhs: b }),
+            .Convert => .Convert(decode_convert(rec)),
+            .Call => .Call(self.decode_call(rec)),
+            .ViewConst => .ViewConst(ViewConst { view: a, slot: rec.b }),
+            .BoundConst => .BoundConst(rec.a),
+            .DuckMember => .DuckMember(DuckMember {
+                base: NodeId.try_from(rec.a),
+                name: id_of(Sym, rec.b)
+            }),
+            .Aggregate => .Aggregate(self.decode_aggregate(rec)),
+            .Repeat => .Repeat(a),
+            _ => self.decode_control(kind, rec),
+        }
+    }
+
+    fn decode_control(self: &Tree, kind: Kind, rec: &Record) Node {
+        let a = id_of(NodeId, rec.a)
+        let label = id_of(LabelId, rec.a)
+        match kind {
+            .Block => .Block(Block {
+                stmts: self.nodes_at(rec.a),
+                tail: NodeId.try_from(rec.b),
+                is_unsafe: rec.aux != 0,
+            }),
+            .If => .If(If {
+                cond: a,
+                then: id_of(NodeId, self.word(rec.b)),
+                otherwise: NodeId.try_from(self.word(rec.b +% 1)),
+            }),
+            .Test => .Test(Test {
+                scrutinee: id_of(NodeId, self.word(rec.a)),
+                subject: id_of(LocalId, self.word(rec.a +% 1)),
+                pat: id_of(PatId, self.word(rec.a +% 2)),
+                decision: id_of(DecId, self.word(rec.a +% 3)),
+            }),
+            .Match => .Match(self.decode_match(rec)),
+            .Loop => .Loop(Loop { label, body: id_of(NodeId, rec.b) }),
+            .ForRange => .ForRange(ForRange {
+                label: id_of(LabelId, self.word(rec.a)),
+                counter: id_of(LocalId, self.word(rec.a +% 1)),
+                lo: id_of(NodeId, self.word(rec.a +% 2)),
+                hi: id_of(NodeId, self.word(rec.a +% 3)),
+                body: id_of(NodeId, self.word(rec.a +% 4)),
+                inclusive: rec.aux != 0,
+            }),
+            .Break => .Break(Break { label, value: NodeId.try_from(rec.b) }),
+            .Continue => .Continue(label),
+            .Return => .Return(NodeId.try_from(rec.a)),
+            .Try => .Try(Try {
+                operand: a,
+                failure: LocalId.try_from(self.word(rec.b)),
+                exit: id_of(NodeId, self.word(rec.b +% 1)),
+            }),
+            .OrElse => .OrElse(OrElse { operand: a, alt: id_of(NodeId, rec.b) }),
+            .InComptime => .InComptime,
+            .Unavailable => .Unavailable,
+            _ => .Error,
+        }
+    }
+
+    fn decode_statement(self: &Tree, kind: Kind, rec: &Record) Node {
+        let a = id_of(NodeId, rec.a)
+        let b = id_of(NodeId, rec.b)
+        match kind {
+            .Let => .Let(Let { local: id_of(LocalId, rec.a), init: b }),
+            .LetPat => .LetPat(LetPat {
+                scrutinee: id_of(NodeId, self.word(rec.a)),
+                subject: id_of(LocalId, self.word(rec.a +% 1)),
+                pat: id_of(PatId, self.word(rec.a +% 2)),
+                decision: id_of(DecId, self.word(rec.a +% 3)),
+                otherwise: NodeId.try_from(self.word(rec.a +% 4)),
+                other: LocalId.try_from(self.word(rec.a +% 5)),
+            }),
+            .Assign => .Assign(Assign { place: a, value: b }),
+            .AssignOp => .AssignOp(AssignOp {
+                op: BinaryOp.try_from(rec.aux) ?? .Add,
+                place: a,
+                value: b
+            }),
+            .Defer => .Defer(Defer { body: a, on_error: rec.aux != 0 }),
+            _ => .Error,
+        }
+    }
+
+    fn decode_call(self: &Tree, rec: &Record) Call {
+        let method = Method { slot: self.word(rec.a), sig: id_of(TypeId, self.word(rec.a +% 1)) }
+        let row = rec.a.truncate(u8)
+        let callee: Callee = match rec.aux & ~SPAWN {
+            CALLEE_VALUE => .Value(id_of(NodeId, rec.a)),
+            CALLEE_VIEW => .View(method),
+            CALLEE_BOUND => .Bound(method),
+            CALLEE_DUCK => .Duck(id_of(Sym, rec.a)),
+            CALLEE_OP => .Op(IntrinsicOp.try_from(row) ?? .RtStackLeave),
+            CALLEE_INTRINSIC => .Intrinsic(Intrinsic.try_from(row) ?? fatal_bug(BAD_ROW)),
+            CALLEE_BUILTIN => .Builtin(Builtin.try_from(row) ?? fatal_bug(BAD_ROW)),
+            CALLEE_INLINE => .Inline(Form.try_from(row) ?? fatal_bug(BAD_ROW)),
+            _ => .Fn(id_of(ValueId, rec.a)),
+        }
+        Call { callee, args: self.nodes_at(rec.b), spawn: rec.aux & SPAWN != 0 }
+    }
+
+    fn decode_aggregate(self: &Tree, rec: &Record) Aggregate {
+        let first = self.word(rec.b) as usize
+        let parts = self.parts.as_slice().slice(first, first + (self.word(rec.b +% 1) as usize))
+        let kind: Agg = match rec.aux {
+            AGG_TUPLE => .Tuple,
+            AGG_ARRAY => .Array,
+            AGG_CASE => .Case(rec.a),
+            AGG_UNION => .Union,
+            AGG_CLOSURE => .Closure(id_of(BodyId, rec.a)),
+            _ => .Struct,
+        }
+        Aggregate { kind, parts: parts ?? &[] }
+    }
+
+    fn decode_match(self: &Tree, rec: &Record) Match {
+        let first = self.word(rec.a +% 3) as usize
+        let arms = self.arms.as_slice().slice(first, first + (self.word(rec.a +% 4) as usize))
+        Match {
+            scrutinee: id_of(NodeId, self.word(rec.a)),
+            subject: id_of(LocalId, self.word(rec.a +% 1)),
+            decision: id_of(DecId, self.word(rec.a +% 2)),
+            arms: arms ?? &[],
+        }
+    }
+
+    // ---- patterns
+
+    /// Appends the pattern `pat`, which matches values of type `ty`.
+    pub(package) fn push_pat(self: &mut Tree, ty: TypeId, origin: Origin, pat: &Pat) Stop!PatId {
+        let packed = match *pat {
+            .Wild | .Error => slots(0, NONE, NONE),
+            .Bind(v) => slots(v.mode as u8, v.local.raw(), NONE),
+            .Value(v) => slots(0, v.value.raw(), raw_decl(v.decl)),
+            .Bytes(value) => slots(0, value.raw(), NONE),
+            .Range(v) => slots(0, v.lo.raw(), v.hi.raw()),
+            .Case(v) => slots(0, v.variant, self.keep_pats(v.pats)?),
+            .Tuple(pats) => slots(0, self.keep_pats(pats)?, NONE),
+            .Struct(v) => {
+                let first = count(self.field_pats.len())
+                self.field_pats.extend_from_slice(v.fields)?
+                slots(flag(v.has_rest, FLAG), first, count(v.fields.len))
+            },
+            .Or(pats) => slots(0, self.keep_pats(pats)?, NONE),
+            .Deref(inner) => slots(0, inner.raw(), NONE),
+        }
+        let id = PatId.try_from(count(self.pats.len())) ?? return Err(.Exhausted)
+        self.pats.push(Record {
+            kind: pat.kind() as u8,
+            aux: packed.aux,
+            source: origin.source,
+            ty,
+            syntax: origin.syntax,
+            a: packed.a,
+            b: packed.b,
+        })?
+        Ok(id)
+    }
+
+    fn decode_pat(self: &Tree, rec: &Record) Pat {
+        match PatKind.try_from(rec.kind) ?? .Error {
+            .Wild => .Wild,
+            .Bind => .Bind(Bind {
+                local: id_of(LocalId, rec.a),
+                mode: BindMode.try_from(rec.aux) ?? .Copy
+            }),
+            .Value => .Value(ValuePat {
+                value: id_of(ValueId, rec.a),
+                decl: DeclId.try_from(rec.b)
+            }),
+            .Bytes => .Bytes(id_of(ValueId, rec.a)),
+            .Range => .Range(RangePat { lo: id_of(ValueId, rec.a), hi: id_of(ValueId, rec.b) }),
+            .Case => .Case(CasePat { variant: rec.a, pats: self.pats_at(rec.b) }),
+            .Tuple => .Tuple(self.pats_at(rec.a)),
+            .Struct => {
+                let first = rec.a as usize
+                let fields = self.field_pats.as_slice().slice(first, first + (rec.b as usize))
+                Pat.Struct(StructPat { fields: fields ?? &[], has_rest: rec.aux != 0 })
+            },
+            .Or => .Or(self.pats_at(rec.a)),
+            .Deref => .Deref(id_of(PatId, rec.a)),
+            .Error => .Error,
+        }
+    }
+
+    // ---- decisions
+
+    /// Appends the decision `decision`.
+    pub(package) fn push_decision(self: &mut Tree, decision: &Decision) Stop!DecId {
+        let packed = match *decision {
+            .Switch(v) => {
+                let first = count(self.case_arms.len())
+                self.case_arms.extend_from_slice(v.arms)?
+                slots(0, v.place.raw(), self.keep(&[first, count(v.arms.len), raw_dec(v.default)])?)
+            },
+            .SwitchInt(v) => {
+                let first = count(self.int_arms.len())
+                self.int_arms.extend_from_slice(v.arms)?
+                slots(0, v.place.raw(), self.keep(&[first, count(v.arms.len), v.default.raw()])?)
+            },
+            .Guard(v) => slots(0, v.cond.raw(), self.keep(&[v.yes.raw(), v.no.raw()])?),
+            .Leaf(v) => slots(0, v.arm, self.keep_nodes(v.lets)?),
+            .Fail => slots(0, NONE, NONE),
+        }
+        let id = DecId.try_from(count(self.decisions.len())) ?? return Err(.Exhausted)
+        self.decisions.push(Record {
+            kind: decision.kind() as u8,
+            aux: packed.aux,
+            source: 0,
+            ty: VOID,
+            syntax: None,
+            a: packed.a,
+            b: packed.b,
+        })?
+        Ok(id)
+    }
+
+    fn decode_decision(self: &Tree, rec: &Record) Decision {
+        let first = self.word(rec.b) as usize
+        let end = first + (self.word(rec.b +% 1) as usize)
+        match DecKind.try_from(rec.kind) ?? .Fail {
+            .Switch => .Switch(Switch {
+                place: id_of(NodeId, rec.a),
+                arms: self.case_arms.as_slice().slice(first, end) ?? &[],
+                default: DecId.try_from(self.word(rec.b +% 2)),
+            }),
+            .SwitchInt => .SwitchInt(SwitchInt {
+                place: id_of(NodeId, rec.a),
+                arms: self.int_arms.as_slice().slice(first, end) ?? &[],
+                default: id_of(DecId, self.word(rec.b +% 2)),
+            }),
+            .Guard => .Guard(Guard {
+                cond: id_of(NodeId, rec.a),
+                yes: id_of(DecId, self.word(rec.b)),
+                no: id_of(DecId, self.word(rec.b +% 1)),
+            }),
+            .Leaf => .Leaf(Leaf { arm: rec.a, lets: self.nodes_at(rec.b) }),
+            .Fail => .Fail,
+        }
+    }
+
+    // ---- locals, bodies, sources, refs
+
+    /// Appends a local.
+    pub(package) fn push_local(self: &mut Tree, local: Local) Stop!LocalId {
+        let id = LocalId.try_from(count(self.locals.len())) ?? return Err(.Exhausted)
+        self.locals.push(local)?
+        Ok(id)
+    }
+
+    /// Appends a body.
+    pub(package) fn push_body(self: &mut Tree, body: Body) Stop!BodyId {
+        let id = BodyId.try_from(count(self.bodies.len())) ?? return Err(.Exhausted)
+        self.bodies.push(body)?
+        Ok(id)
+    }
+
+    /// Replaces body `id`: the builder reserves `MAIN_BODY` first and fills it last.
+    pub(package) fn set_body(self: &mut Tree, id: BodyId, body: Body) Stop!void {
+        let Some(slot) = self.bodies.get_mut(id.raw() as usize) else { return Err(.Bug) }
+        *slot = body
+        Ok()
+    }
+
+    /// Appends an expansion; its source id.
+    pub(package) fn push_source(self: &mut Tree, source: Source) Stop!SourceId {
+        let number = self.sources.len() + 1
+        if number > (SourceId.MAX.raw() as usize) { return Err(.Exhausted) }
+        self.sources.push(source)?
+        Ok(SourceId.try_from(number.truncate(u16)) ?? SourceId.MAX)
+    }
+
+    /// Appends what a piece of syntax refers to.
+    pub(package) fn push_ref(self: &mut Tree, reference: Ref) Stop!void {
+        self.refs.push(reference)?
+        Ok()
+    }
+}
+
+const NO_LOCAL: Local = Local {
+    name: None,
+    ty: ERROR,
+    syntax: None,
+    source: 0,
+    kind: .Hidden,
+    mutable: false,
+}
+
+const NO_BODY: Body = Body {
+    name: 0,
+    params: Run(LocalId) { first: 0, len: 0 },
+    result: ERROR,
+    root: 0,
+    closure: None,
+}
+
+fn encode_convert(v: &Convert) Slots {
+    let implicit = flag(v.implicit, IMPLICIT)
+    let operand = v.operand.raw()
+    match v.conv {
+        .Cast(kind) => slots((kind as u8) | implicit, operand, NONE),
+        .ToOption => slots(CONV_TO_OPTION | implicit, operand, NONE),
+        .ErrWiden => slots(CONV_ERR_WIDEN | implicit, operand, NONE),
+        .ResultWiden => slots(CONV_RESULT_WIDEN | implicit, operand, NONE),
+        .MakeView(concrete) => slots(CONV_MAKE_VIEW | implicit, operand, concrete.raw()),
+        .ViewUpcast => slots(CONV_VIEW_UPCAST | implicit, operand, NONE),
+        .Never => slots(CONV_NEVER | implicit, operand, NONE),
+        .DropPromise => slots(CONV_DROP_PROMISE | implicit, operand, NONE),
+    }
+}
+
+fn decode_convert(rec: &Record) Convert {
+    let code = rec.aux & ~IMPLICIT
+    let conv: Conv = match code {
+        CONV_TO_OPTION => .ToOption,
+        CONV_ERR_WIDEN => .ErrWiden,
+        CONV_RESULT_WIDEN => .ResultWiden,
+        CONV_MAKE_VIEW => .MakeView(id_of(TypeId, rec.b)),
+        CONV_VIEW_UPCAST => .ViewUpcast,
+        CONV_NEVER => .Never,
+        CONV_DROP_PROMISE => .DropPromise,
+        _ => .Cast(CastKind.try_from(code) ?? .BitCast),
+    }
+    Convert { conv, operand: id_of(NodeId, rec.a), implicit: rec.aux & IMPLICIT != 0 }
+}
+
+test "a record is 20 bytes; a local 16; a body 24; a source 16" {
+    testing.expect_eq(20usize, Record.size)?
+    testing.expect_eq(4usize, Record.align)?
+    testing.expect_eq(16usize, Local.size)?
+    testing.expect_eq(24usize, Body.size)?
+    testing.expect_eq(16usize, Source.size)?
+    testing.expect_eq(8usize, Part.size)?
+    testing.expect_eq(8usize, Arm.size)?
+}
+
+test "every cast kind is below the codes of the other conversions" {
+    var raw: u8 = 0
+    while CastKind.try_from(raw) is Some(_) { raw += 1 }
+    expect raw <= CONV_TO_OPTION
+    expect CONV_DROP_PROMISE < IMPLICIT
+}

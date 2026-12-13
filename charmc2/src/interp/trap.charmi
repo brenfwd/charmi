@@ -1,0 +1,346 @@
+// interp.trap: why an evaluation ended without a value.
+//
+// Exports, each imported by name (`import interp.trap.Trap`): `Trap`, `Failure`, `Site`, `Class`,
+// `Halt`, `Quotas`, and the payload records `Arith`, `ArithOp`, `Bounds`, `SliceRange`, `Lengths`, `Fit`, `Access`,
+// `AccessFault`, `FreeFault`, `ResultFault`, `Limit`.
+//
+// A `Trap` says what happened, with the values that explain it; a `Failure` adds where: the call
+// stack as sites, innermost first.  `Trap.class` sorts the traps into the four things a caller
+// can do with one, and `Trap.code` gives the diagnostic code of each at compile time.
+
+import base.stop.Stop
+import cir.ids.SpanId
+import cir.inst.BinaryOp
+import cir.inst.IntrinsicOp
+import diag.codes.Code
+import diag.diagnostic.Diagnostic
+import std.testing
+import types.key.TypeId
+import types.key.ValueId
+
+/// A position in the program: a function and one span of its span table.
+pub const Site = struct {
+    pub function: ValueId,
+    pub span: ?SpanId,
+}
+
+/// The operator of an integer operation that failed, as the program writes it.
+pub const ArithOp = enum(u8) {
+    Add,
+    Sub,
+    Mul,
+    Neg,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+
+    /// The operator a failure of `op` reports; `None` for those that cannot fail.
+    pub fn from(op: BinaryOp) ?ArithOp {
+        match op {
+            .Add => Some(.Add),
+            .Sub => Some(.Sub),
+            .Mul => Some(.Mul),
+            .Div => Some(.Div),
+            .Rem => Some(.Rem),
+            .Shl => Some(.Shl),
+            .Shr => Some(.Shr),
+            .AddWrap |
+                .SubWrap |
+                .MulWrap |
+                .BitAnd |
+                .BitOr |
+                .BitXor |
+                .ShlMask |
+                .ShrMask |
+                .Eq |
+                .Ne |
+                .Lt |
+                .Le |
+                .Gt |
+                .Ge => None,
+        }
+    }
+
+    /// The operator's symbol.
+    pub fn symbol(self: ArithOp) []u8 {
+        match self {
+            .Add => "+",
+            .Sub => "-",
+            .Mul => "*",
+            .Neg => "-",
+            .Div => "/",
+            .Rem => "%",
+            .Shl => "<<",
+            .Shr => ">>",
+        }
+    }
+}
+
+/// The operands of an integer operation that failed: `bits` are the values as the type holds
+/// them, sign-extended to 128 bits when `signed`.
+pub const Arith = struct {
+    pub op: ArithOp,
+    pub ty: TypeId,
+    pub signed: bool,
+    pub lhs: u128,
+    /// The right operand, in the stored form of its own type (a shift amount's type may differ
+    /// from `ty`); of a negation, 0.
+    pub rhs: u128,
+}
+
+/// An index and the length it had to be below.
+pub const Bounds = struct {
+    pub index: u64,
+    pub len: u64,
+}
+
+/// The bounds of a `Slice` and the length of what it slices.
+pub const SliceRange = struct {
+    pub lo: u64,
+    pub hi: u64,
+    pub len: u64,
+}
+
+/// The two lengths of a `slice.copy_from`.
+pub const Lengths = struct {
+    pub dst: u64,
+    pub src: u64,
+}
+
+/// A value that is outside the type it is converted to.
+pub const Fit = struct {
+    /// The type converted to.
+    pub ty: TypeId,
+    /// Whether `value`, `min` and `max` are sign-extended.
+    pub signed: bool,
+    pub value: u128,
+    /// The least and the greatest value of `ty`.
+    pub min: u128,
+    pub max: u128,
+}
+
+/// What is wrong with an access through a pointer.
+pub const AccessFault = enum(u8) {
+    /// the pointer is null
+    Null,
+    /// the pointer was made from an integer, or from bytes copied one at a time: it names no
+    /// object
+    Wild,
+    /// the object is gone: a local whose scope ended, a freed block
+    Dead,
+    /// the bytes accessed are not all inside the object
+    Outside,
+    /// a write to memory that is read-only: a constant, a string literal
+    ReadOnly,
+    /// a read of bytes that were never written
+    Uninit,
+}
+
+/// An access that failed: `offset` is where the access begins, counted from the object's first
+/// byte (0 when the pointer names no object), `len` its bytes and `size` the object's.
+pub const Access = struct {
+    pub fault: AccessFault,
+    pub write: bool,
+    pub offset: i128,
+    pub len: u64,
+    pub size: u64,
+}
+
+/// What is wrong with a release of heap memory.
+pub const FreeFault = enum(u8) {
+    /// the pointer is not the first byte of a live heap block
+    Start,
+    /// the size or alignment given is not the block's
+    Size,
+}
+
+/// What a result may not be (6.1).
+pub const ResultFault = enum(u8) {
+    /// it holds bytes that were never written
+    Uninit,
+    /// it holds a value its type does not have: a tag no variant has
+    Invalid,
+    /// it points to memory that is gone, or names no object
+    Dangling,
+    /// it holds a raw pointer
+    RawPointer,
+    /// it holds a `&mut` or a non-empty `[]mut` into compile-time memory
+    Mutable,
+    /// it holds a view
+    View,
+    /// its type is linear
+    Linear,
+    /// a reference in it reaches itself
+    Cycle,
+    /// two references in it cover ranges of one object that overlap without nesting
+    Overlap,
+}
+
+/// A limit of the evaluation that was reached.
+pub const Limit = enum(u8) {
+    Steps,
+    Depth,
+    Memory,
+}
+
+/// The limits of one evaluation (6.1).  Each is a count the program determines.
+pub const Quotas = struct {
+    /// Instructions and terminators executed; `None`: no limit.
+    pub steps: ?u64,
+    /// Bytes: the live heap blocks and the memory locals that hold a value.
+    pub memory: u64,
+    /// Frames.
+    pub depth: u32,
+
+    /// The limits of a compile-time evaluation: no step limit, 128 MiB, 1000 frames.
+    pub const STANDARD: Quotas = Quotas { steps: None, memory: 128 << 20, depth: 1000 }
+}
+
+/// What a caller can do with a trap.
+pub const Class = enum(u8) {
+    /// The trap the program makes at run time as well: an `Overflow`.
+    RunTime,
+    /// A failure the analyses must have ruled out, or that only `unsafe` code can make.
+    Fault,
+    /// A limit of the evaluation.
+    Limit,
+    /// Something compile-time code may not do (chapter 6), or a diagnostic of the host.
+    Refused,
+}
+
+/// Why an evaluation stopped.
+pub const Trap = enum {
+    /// `+ - *` or negation whose exact result does not fit the type.
+    Overflow(Arith),
+    DivisorZero(Arith),
+    /// `MIN / -1` or `MIN % -1`.
+    DivisionOverflow(Arith),
+    /// A shift by an amount outside `0..bits`.
+    ShiftAmount(Arith),
+    Index(Bounds),
+    SliceBounds(SliceRange),
+    LenEq(Lengths),
+    RangeFit(Fit),
+    /// A payload projection of a variant the value does not hold: (held, wanted).
+    Variant(u32, u32),
+    /// A tag no variant has, or a `bool` byte other than 0 and 1.
+    Invalid,
+    /// The `Unreachable` terminator was reached.
+    Unreachable,
+    /// `hint.assume(false)`.
+    Assume,
+    /// An indirect call through a pointer that is no function, or one of another type.
+    Callee,
+    Access(Access),
+    Free(FreeFault),
+    /// `@comptime_slice` of memory that is no `@comptime_alloc` block, or that leaves it.
+    SliceLeaves(Bounds),
+    Limit(Limit),
+    /// An intrinsic that exists only at run time (10.1, column CT).
+    RunTimeOnly(IntrinsicOp),
+    /// The address of compile-time memory as a number, or a pointer made from a number.
+    Address,
+    /// A call of an `extern` function.
+    Extern(ValueId),
+    /// A union value built at compile time.
+    Union,
+    Result(ResultFault),
+    /// The host answered a call with a diagnostic of its own (`@compile_error`).
+    Host(Diagnostic),
+
+    /// What a caller can do with the trap.
+    pub fn class(self: &Trap) Class {
+        match *self {
+            .Overflow(_) => .RunTime,
+            .DivisorZero(_) |
+                .DivisionOverflow(_) |
+                .ShiftAmount(_) |
+                .Index(_) |
+                .SliceBounds(_) |
+                .LenEq(_) |
+                .RangeFit(_) |
+                .Variant(_, _) |
+                .Invalid |
+                .Unreachable |
+                .Assume |
+                .Callee |
+                .Access(_) |
+                .Free(_) |
+                .SliceLeaves(_) => .Fault,
+            .Limit(_) => .Limit,
+            .RunTimeOnly(_) | .Address | .Extern(_) | .Union | .Result(_) | .Host(_) => .Refused,
+        }
+    }
+
+    /// The code of the trap's diagnostic at compile time.
+    pub fn code(self: &Trap) Code {
+        match *self {
+            .Limit(_) => .ComptimeQuotaExceeded,
+            .RunTimeOnly(_) | .Address => .NotComptimeEvaluable,
+            .Extern(_) | .Union => .ComptimeSideEffect,
+            .Result(fault) => if fault == .Linear {
+                Code.ComptimeSideEffect
+            } else {
+                Code.ComptimeEvaluationFailed
+            },
+            .Host(diagnostic) => diagnostic.code,
+            .Overflow(_) |
+                .DivisorZero(_) |
+                .DivisionOverflow(_) |
+                .ShiftAmount(_) |
+                .Index(_) |
+                .SliceBounds(_) |
+                .LenEq(_) |
+                .RangeFit(_) |
+                .Variant(_, _) |
+                .Invalid |
+                .Unreachable |
+                .Assume |
+                .Callee |
+                .Access(_) |
+                .Free(_) |
+                .SliceLeaves(_) => .ComptimeEvaluationFailed,
+        }
+    }
+}
+
+/// A failed evaluation: the trap and the call stack, innermost first.  The first site is where
+/// the trap happened; each later one is the call that the frame before it runs in.
+pub const Failure = struct {
+    pub trap: Trap,
+    pub stack: []Site,
+    /// The limits the evaluation ran under, which the diagnostic of a `Limit` names.
+    pub quotas: Quotas,
+    /// The function references the evaluation called, as `Done.reads`.
+    pub reads: []ValueId,
+}
+
+/// Why the machine stopped running: a trap it recorded, or the compiler's own stop.
+pub const Halt = enum {
+    /// The machine recorded a `Trap`.
+    Trapped,
+    @from Stopped(Stop),
+    @from(AllocError) OutOfMemory,
+
+    /// The compiler's stop this halt is; `None` for a trap.
+    pub fn stop(self: &Halt) ?Stop {
+        match *self {
+            .Trapped => None,
+            .Stopped(stop) => Some(stop),
+            .OutOfMemory => Some(.OutOfMemory),
+        }
+    }
+}
+
+test "every trap has a class and a code" {
+    let overflow = Trap.Overflow(Arith { op: .Add, ty: 12, signed: false, lhs: 200, rhs: 100 })
+    expect overflow.class() == .RunTime
+    expect overflow.code().text() == "C0004"
+    expect Trap.Limit(.Depth).code().text() == "C0002"
+    expect Trap.Result(.Linear).code().text() == "C0001"
+    expect Trap.Result(.Cycle).code().text() == "C0004"
+    expect Trap.Address.class() == .Refused
+    testing.expect_eq(Some(Stop.Bug), Halt.Stopped(.Bug).stop())?
+    expect Halt.Trapped.stop() is None
+}

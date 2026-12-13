@@ -1,0 +1,235 @@
+// sema.tt.kit: the trees the tests of this directory share.
+//
+// Exports (`import sema.tt.kit.pick_tree`): `add_tree`, `pick_tree`.  Only tests use it.
+//
+// Each function makes, by hand, the tree the checker would make of a small function, over the
+// pool of a `types.kit.Kit`:
+//
+//     fn add(a: i32, b: i32) i32 {            fn pick(o: ?i32) i32 {
+//         let sum = a + b                         let f = fn |o| () ?i32 { o }
+//         sum                                     f()
+//     }                                           match o { Some(x) => widen!(x), None => 0 }
+//                                             }
+//
+// `widen!` stands for a macro call: its expansion is one conversion, in a source of its own.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.id.Run
+import base.stop.Stop
+import sema.tt.build.Builder
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.OWN_SOURCE
+import sema.tt.ids.Origin
+import sema.tt.ids.SourceId
+import sema.tt.ids.Syn
+import sema.tt.node.Aggregate
+import sema.tt.node.Arm
+import sema.tt.node.Binary
+import sema.tt.node.Block
+import sema.tt.node.Borrow
+import sema.tt.node.Call
+import sema.tt.node.Const
+import sema.tt.node.Convert
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Match
+import sema.tt.node.Part
+import sema.tt.node.Payload
+import sema.tt.pat.Bind
+import sema.tt.pat.CaseArm
+import sema.tt.pat.CasePat
+import sema.tt.pat.Leaf
+import sema.tt.pat.Switch
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import sema.tt.tree.LocalKind
+import sema.tt.tree.Member
+import sema.tt.tree.Source
+import sema.tt.tree.Tree
+import types.key.FnKey
+import types.key.FnValue
+import types.key.I32
+import types.key.I64
+import types.key.IntValue
+import types.key.NONE_CASE
+import types.key.Param
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.VOID
+import types.key.ValueId
+import types.kit.Kit
+
+// The declaration at `path`.
+fn decl_at(kit: &Kit, ctx: &Ctx, path: []u8) Stop!DeclId {
+    Ok(kit.decls.parse_path(path, &kit.symbols)? ?? return Err(ctx.bug("tt.kit: a malformed path")))
+}
+
+// The function reference of the declaration at `path`, of type `fn(params..) result`.
+fn function(kit: &Kit, ctx: &Ctx, path: []u8, params: []Param, result: TypeId) Stop!ValueId {
+    let key = FnKey { params, result, conv: .Charmi, variadic: false }
+    let ty = kit.pool.intern_type(ctx, &kit.decls, .Fn(key))?
+    let target = decl_at(kit, ctx, path)?
+    kit.pool.intern_value(ctx, &kit.decls, .Fn(FnValue { ty, target: .Decl(target) }))
+}
+
+// A local named `name`, declared at node `syntax` of the declaration's item.
+fn named(
+    kit: &Kit,
+    b: &mut Builder,
+    name: []u8,
+    ty: TypeId,
+    kind: LocalKind,
+    syntax: Syn,
+) Stop!LocalId {
+    b.local(Local {
+        name: Some(kit.sym(name)?),
+        ty,
+        syntax: Some(syntax),
+        source: OWN_SOURCE,
+        kind,
+        mutable: false,
+    })
+}
+
+// `load copy` of the local `local`, read at node `syntax`.
+fn read(b: &mut Builder, local: LocalId, ty: TypeId, syntax: Syn) Stop!NodeId {
+    let place = b.node(ty, Origin.own(syntax), .Local(local))?
+    b.node(ty, Origin.own(syntax), .Load(Load { place, mode: .Copy }))
+}
+
+/// The tree of `fn add(a: i32, b: i32) i32 { let sum = a + b  sum }`.
+pub fn add_tree(kit: &Kit, ctx: &Ctx, alloc: Allocator) Stop!Tree {
+    var b = Builder.init(ctx, alloc, false)?
+    errdefer b.abandon()
+    let a = named(kit, &mut b, "a", I32, .Param, 2)?
+    let second = named(kit, &mut b, "b", I32, .Param, 4)?
+    let sum = named(kit, &mut b, "sum", I32, .Named, 7)?
+    let lhs = read(&mut b, a, I32, 8)?
+    let rhs = read(&mut b, second, I32, 9)?
+    let added = b.node(I32, Origin.own(10), .Binary(Binary { op: .Add, lhs, rhs }))?
+    let bound = b.node(VOID, Origin.own(11), .Let(Let { local: sum, init: added }))?
+    let tail = read(&mut b, sum, I32, 12)?
+    let stmts: []NodeId = &[bound]
+    let root = b.node(I32, Origin.own(13), .Block(Block {
+        stmts,
+        tail: Some(tail),
+        is_unsafe: false
+    }))?
+    let both: []Param = &[Param { ty: I32, escape: .May }, Param { ty: I32, escape: .May }]
+    let name = function(kit, ctx, "app.m::add", both, I32)?
+    b.finish(Body { name, params: Run(LocalId).init(a, 2), result: I32, root, closure: None })
+}
+
+// The closure `fn |o| () ?i32 { o }` of `pick`, bound to a local and called: the two statements.
+fn pick_closure(kit: &Kit, ctx: &Ctx, b: &mut Builder, o: LocalId, option: TypeId) Stop![2]NodeId {
+    let closure = kit.nominal(ctx, .Closure, "app.m::pick.closure#0")?
+    let shared = kit.pool.ref_to(closure, false)?
+    let taking: []Param = &[Param { ty: shared, escape: .May }]
+    let name = function(kit, ctx, "app.m::pick.closure#0", taking, option)?
+    let captured = b.node(option, Origin.own(22), .Capture(0))?
+    let root = b.node(option, Origin.own(22), .Load(Load { place: captured, mode: .Copy }))?
+    let body = b.closure_body(Body {
+        name,
+        params: Run(LocalId).empty(),
+        result: option,
+        root,
+        closure: Some(closure),
+    })?
+    let parts: []Part = &[Part { slot: 0, value: read(b, o, option, 20)? }]
+    let literal = b.node(closure, Origin.own(23), .Aggregate(Aggregate {
+        kind: .Closure(body),
+        parts
+    }))?
+    let f = named(kit, b, "f", closure, .Named, 19)?
+    let bound = b.node(VOID, Origin.own(24), .Let(Let { local: f, init: literal }))?
+    let place = b.node(closure, Origin.own(25), .Local(f))?
+    let receiver = b.node(shared, Origin.own(25), .Borrow(Borrow {
+        place,
+        kind: .Shared,
+        implicit: true
+    }))?
+    let args: []NodeId = &[receiver]
+    let called = b.node(option, Origin.own(26), .Call(Call {
+        callee: .Fn(name),
+        args,
+        spawn: false
+    }))?
+    Ok([bound, called])
+}
+
+// The arm body `widen!(x)`: the expansion's one node, a widening of `x`, in a source of its own.
+fn pick_expansion(kit: &Kit, ctx: &Ctx, b: &mut Builder, x: LocalId) Stop!NodeId {
+    let source: SourceId = b.expansion(Source {
+        site: Origin.own(33),
+        macro_decl: decl_at(kit, ctx, "app.m::widen")?,
+        expansion: 0,
+    })?
+    let place = b.node(I32, Origin.at(source, 1), .Local(x))?
+    let operand = b.node(I32, Origin.at(source, 1), .Load(Load { place, mode: .Copy }))?
+    let widened = Convert { conv: .Cast(.IntWiden), operand, implicit: false }
+    b.node(I64, Origin.at(source, 2), .Convert(widened))
+}
+
+// `match o { Some(x) => widen!(x), None => 0 }`.
+fn pick_match(kit: &Kit, ctx: &Ctx, b: &mut Builder, o: LocalId, option: TypeId) Stop!NodeId {
+    let subject = b.local(Local {
+        name: None,
+        ty: option,
+        syntax: None,
+        source: OWN_SOURCE,
+        kind: .Subject,
+        mutable: false,
+    })?
+    let x = named(kit, b, "x", I32, .Named, 31)?
+    let held = b.node(option, Origin.made(), .Local(subject))?
+    let payload = b.node(I32, Origin.made(), .Payload(Payload {
+        base: held,
+        variant: SOME_CASE,
+        index: 0
+    }))?
+    let taken = b.node(I32, Origin.made(), .Load(Load { place: payload, mode: .Copy }))?
+    let lets: []NodeId = &[b.node(VOID, Origin.own(31), .Let(Let { local: x, init: taken }))?]
+    let some = b.decision(.Leaf(Leaf { arm: 0, lets }))?
+    let none = b.decision(.Leaf(Leaf { arm: 1, lets: &[] }))?
+    let cases: []CaseArm = &[
+        CaseArm { variant: SOME_CASE, then: some },
+        CaseArm { variant: NONE_CASE, then: none },
+    ]
+    let decision = b.decision(.Switch(Switch { place: held, arms: cases, default: None }))?
+    let name_pat = b.pat(I32, Origin.own(31), .Bind(Bind { local: x, mode: .Copy }))?
+    let pats = &[name_pat]
+    let some_pat = b.pat(option, Origin.own(30), .Case(CasePat { variant: SOME_CASE, pats }))?
+    let none_pat = b.pat(option, Origin.own(35), .Case(CasePat { variant: NONE_CASE, pats: &[] }))?
+    b.refer(Origin.own(30), .Variant(Member { ty: option, index: SOME_CASE }))?
+    let zero = kit.pool.intern_value(ctx, &kit.decls, .Int(IntValue { ty: I64, bits: 0 }))?
+    let arms: []Arm = &[
+        Arm { pat: some_pat, body: pick_expansion(kit, ctx, b, x)? },
+        Arm {
+            pat: none_pat,
+            body: b.node(I64, Origin.own(36), .Const(Const { value: zero, decl: None }))?
+        },
+    ]
+    let scrutinee = b.node(option, Origin.own(29), .Local(o))?
+    b.node(I64, Origin.own(37), .Match(Match { scrutinee, subject, decision, arms }))
+}
+
+/// The tree of `pick` (see the module comment): a closure, a call of it, a `match` with its
+/// decision and an expansion.  With `record_refs` it keeps one reference, to the variant `Some`.
+pub fn pick_tree(kit: &Kit, ctx: &Ctx, alloc: Allocator, record_refs: bool) Stop!Tree {
+    var b = Builder.init(ctx, alloc, record_refs)?
+    errdefer b.abandon()
+    let option = kit.pool.option_of(I32)?
+    let o = named(kit, &mut b, "o", option, .Param, 2)?
+    let stmts = pick_closure(kit, ctx, &mut b, o, option)?
+    let tail = pick_match(kit, ctx, &mut b, o, option)?
+    let root = b.node(I64, Origin.own(38), .Block(Block {
+        stmts: &stmts,
+        tail: Some(tail),
+        is_unsafe: false
+    }))?
+    let taking: []Param = &[Param { ty: option, escape: .May }]
+    let name = function(kit, ctx, "app.m::pick", taking, I64)?
+    b.finish(Body { name, params: Run(LocalId).init(o, 1), result: I64, root, closure: None })
+}

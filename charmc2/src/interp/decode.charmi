@@ -1,0 +1,907 @@
+// interp.decode: from a `cir.func.Function` to the form the interpreter executes.
+//
+// Exports (`import interp.decode.decode`): `decode`.
+//
+// One function is decoded whole, at its first call: its locals get registers and frame offsets,
+// its places and operands are resolved against the representations of their types, and each
+// instruction that executes under the function's `Defers` becomes one `Op`.  The blocks are laid
+// out in their order, so a jump is patched to a position once every block has one.
+//
+// What an instruction becomes is decided by types alone, never by values:
+//
+//   Assign, and the conversions that keep the bits (`Distinct`, `FromRange`, `RefToRaw`,
+//   `PtrToPtr`, `MutToShared`, `FnToPtr`, `SliceToPtr`, an aggregate `BitCast`)
+//                           `Copy` of a scalar, `CopyBytes` of an aggregate, `Nop` of nothing
+//   Ref, RawAddr            `Addr`
+//   Aggregate               `Build`: one part per operand at its offset, then the tag
+//   the other conversions   `Cast`
+//   a union built in `Mode.CompileTime`    `Refuse(Trap.Union)`
+//
+// A local is a register when CIR marks it `register` and its type is one machine value that is
+// no vector; every other local is a memory local of the frame's block.
+
+import base.ctx.Ctx
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.Call
+import cir.inst.Cast
+import cir.inst.Intrinsic
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.inst.Slice
+import cir.inst.ViewConst
+import cir.side.executed
+import cir.typing
+import interp.code.AddrOp
+import interp.code.Arg
+import interp.code.ArgTag
+import interp.code.Arm
+import interp.code.BinaryCode
+import interp.code.BranchOp
+import interp.code.BuildOp
+import interp.code.BytesOp
+import interp.code.CallOp
+import interp.code.CalleeCode
+import interp.code.CaseOp
+import interp.code.CastCode
+import interp.code.CopyOp
+import interp.code.Dst
+import interp.code.FnCode
+import interp.code.Image
+import interp.code.IndexSrc
+import interp.code.IndexStep
+import interp.code.IntrinsicCode
+import interp.code.LenOp
+import interp.code.MethodCode
+import interp.code.NumberedTag
+import interp.code.Op
+import interp.code.Part
+import interp.code.PlaceCode
+import interp.code.RepeatOp
+import interp.code.SliceOp
+import interp.code.Slot
+import interp.code.Step
+import interp.code.StepKind
+import interp.code.SwitchOp
+import interp.code.TagOp
+import interp.code.TagRead
+import interp.code.TagWrite
+import interp.code.UnaryCode
+import interp.code.UpcastOp
+import interp.code.Val
+import interp.code.VariantStep
+import interp.code.VecCode
+import interp.code.VecOp
+import interp.code.ViewConstOp
+import interp.code.ViewOp
+import interp.constant
+import interp.host.Body
+import interp.repr.Env
+import interp.repr.Repr
+import interp.repr.Scalar
+import interp.repr.case_number
+import interp.repr.case_numbers
+import interp.trap.Halt
+import types.key.DynMode
+import types.key.NONE_CASE
+import types.key.TypeId
+import types.key.VOID
+import types.key.ValueId
+
+// The place that has no index yet.
+const UNSET: u32 = u32.MAX
+// `CastCode.aux` when a conversion has no table.
+const NO_AUX: u64 = u64.MAX
+
+// An operand with what its type is to the interpreter.
+const Operated = struct {
+    arg: Arg,
+    repr: Repr,
+    ty: TypeId,
+}
+
+// The state of decoding one function.
+const Decoder = struct {
+    ctx: &Ctx,
+    env: Env,
+    function: &Function,
+    // The first slot of the function in `Image.slots`.
+    slots: u32,
+    // The index in `Image.places` of each place of the function, `UNSET` until it is needed.
+    place_of: List(u32),
+    // The position of each block's first op.
+    block_at: List(u32),
+}
+
+/// Decodes the function of `body` into `image`: its index in `image.fns`.
+pub fn decode(ctx: &Ctx, env: Env, image: &mut Image, body: Body) Halt!u32 {
+    let function = body.function
+    let alloc = ctx.alloc()
+    var d = Decoder {
+        ctx,
+        env,
+        function,
+        slots: image.slots.len().truncate(u32),
+        place_of: List(u32).init(alloc),
+        block_at: List(u32).init(alloc),
+    }
+    let done = decode_into(ctx, &mut d, image, body)
+    let Decoder { env: _, function: _, slots: _, place_of, block_at } = d
+    place_of.deinit()
+    block_at.deinit()
+    done
+}
+
+fn decode_into(ctx: &Ctx, d: &mut Decoder, image: &mut Image, body: Body) Halt!u32 {
+    let function = d.function
+    var code = lay_out_locals(ctx, d, image)?
+    for _ in function.places().iter() { d.place_of.push(UNSET)? }
+    code.entry = image.ops.len().truncate(u32)
+    for block in function.blocks().iter() {
+        ctx.check()?
+        d.block_at.push(image.ops.len().truncate(u32))?
+        for id in executed(function, block, body.defers) {
+            let op = decode_inst(ctx, d, image, id)?
+            image.ops.push(op)?
+            image.spans.push(function.inst_span(id))?
+        }
+        let op = decode_term(ctx, d, image, block)?
+        image.ops.push(op)?
+        image.spans.push(function.term_span(block))?
+    }
+    patch_jumps(ctx, d, image, code.entry)?
+    let index = image.fns.len().truncate(u32)
+    image.fns.push(code)?
+    Ok(index)
+}
+
+// Gives every local its register or its place in the frame's block.
+fn lay_out_locals(ctx: &Ctx, d: &mut Decoder, image: &mut Image) Halt!FnCode {
+    let function = d.function
+    var regs: u32 = 0
+    var memory_locals: u32 = 0
+    var frame: u64 = 0
+    var align: u64 = 1
+    for local in function.locals().iter() {
+        let info = function.local(local)
+        let repr = image.reprs.get(ctx, d.env, info.ty)?
+        var slot = Slot {
+            reg: info.register and repr.shape is .Scalar,
+            at: regs as u64,
+            ordinal: 0,
+            scalar: repr.scalar,
+            size: repr.size,
+            footprint: repr.footprint,
+            ty: info.ty,
+        }
+        if slot.reg {
+            regs += 1
+        } else {
+            let mask = (repr.align as u64) -% 1
+            slot.at = (frame + mask) & ~mask
+            slot.ordinal = memory_locals
+            frame = slot.at + repr.size
+            align = align.max(repr.align as u64)
+            memory_locals += 1
+        }
+        image.slots.push(slot)?
+    }
+    Ok(FnCode {
+        name: function.name,
+        function,
+        entry: 0,
+        slots: d.slots,
+        locals: function.locals().len,
+        params: function.params().len,
+        regs,
+        memory_locals,
+        frame,
+        align,
+        recursion: match function.attrs.recursion {
+            .Bounded(depth) => Some(depth),
+            .None | .Grow => None,
+        },
+    })
+}
+
+// Replaces the block numbers the terminators were decoded with by positions.
+fn patch_jumps(ctx: &Ctx, d: &Decoder, image: &mut Image, entry: u32) Halt!void {
+    let blocks = d.block_at.as_slice()
+    for at in (entry as usize)..image.ops.len() {
+        let Some(op) = image.ops.get_mut(at) else { continue }
+        match *op {
+            .Goto(block) => { *op = .Goto(position(blocks, block)) },
+            .Branch(v) => {
+                *op = .Branch(BranchOp {
+                    cond: v.cond,
+                    on_true: position(blocks, v.on_true),
+                    on_false: position(blocks, v.on_false),
+                })
+            },
+            .SwitchInt(v) => {
+                patch_arms(&mut image.arms, blocks, v.first, v.len)
+                var patched = v
+                patched.default = position(blocks, v.default)
+                *op = .SwitchInt(patched)
+            },
+            .SwitchCase(v) => {
+                patch_arms(&mut image.arms, blocks, v.first, v.len)
+                var patched = v
+                if v.default is Some(block) { patched.default = Some(position(blocks, block)) }
+                *op = .SwitchCase(patched)
+            },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+fn patch_arms(arms: &mut List(Arm), blocks: []u32, first: u32, len: u32) void {
+    for index in (first as usize)..((first + len) as usize) {
+        if arms.get_mut(index) is Some(arm) { arm.target = position(blocks, arm.target) }
+    }
+}
+
+fn position(blocks: []u32, block: u32) u32 { *(blocks.get(block as usize) ?? &0) }
+
+// ---- types
+
+fn bug(ctx: &Ctx, d: &Decoder, comptime what: []u8) Halt { .Stopped(ctx.bug(what)) }
+
+fn place_type(ctx: &Ctx, d: &Decoder, place: PlaceId) Halt!TypeId {
+    let found = typing.place_type(ctx, d.function, &d.env.types, place)?
+    Ok(found ?? return Err(bug(ctx, d, "interp: a place without a type")))
+}
+
+fn slot_of(ctx: &Ctx, d: &Decoder, image: &Image, local: LocalId) Halt!Slot {
+    let found = image.slots.get((d.slots + local.raw()) as usize)
+    Ok(*(found ?? return Err(bug(ctx, d, "interp: a local without a slot"))))
+}
+
+// ---- places and operands
+
+// The index in `Image.places` of the place `id`, decoded on first use.
+fn place(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: PlaceId) Halt!u32 {
+    let known = *(d.place_of.get(id.raw() as usize) ?? &UNSET)
+    if known != UNSET { return Ok(known) }
+    let made = decode_place(ctx, d, image, id)?
+    if d.place_of.get_mut(id.raw() as usize) is Some(slot) { *slot = made }
+    Ok(made)
+}
+
+fn decode_place(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: PlaceId) Halt!u32 {
+    let source = d.function.place(id)
+    let root = slot_of(ctx, d, image, source.local)?
+    let first = image.steps.len().truncate(u32)
+    var code = PlaceCode {
+        reg: root.reg,
+        direct: true,
+        local: if root.reg { root.at.truncate(u32) } else { d.slots + source.local.raw() },
+        offset: if root.reg { 0 } else { root.at },
+        first,
+        len: 0,
+    }
+    var ty = root.ty
+    for step in source.path {
+        let repr = image.reprs.get(ctx, d.env, ty)?
+        let (kind, offset) = decode_step(ctx, d, image, ty, &repr, &step)?
+        if kind is Some(found) {
+            if found is .Deref or found is .SliceIndex(_) { code.direct = false }
+            image.steps.push(Step { kind: found, offset })?
+            code.len += 1
+        } else if image.steps.len().truncate(u32) > first {
+            if image.steps.last_mut() is Some(last) { last.offset += offset }
+        } else {
+            code.offset += offset
+        }
+        let next = typing.step_type(ctx, &d.env.types, ty, &step)?
+        ty = next ?? return Err(bug(ctx, d, "interp: a projection without a type"))
+    }
+    let index = image.places.len().truncate(u32)
+    image.places.push(code)?
+    Ok(index)
+}
+
+// What one projection of a value of `ty` is: a step that needs a value, or only an offset.
+fn decode_step(
+    ctx: &Ctx,
+    d: &Decoder,
+    image: &mut Image,
+    ty: TypeId,
+    repr: &Repr,
+    step: &Projection,
+) Halt!(?StepKind, u64) {
+    match *step {
+        .Deref => Ok((Some(StepKind.Deref), 0)),
+        .Field(index) => match repr.shape {
+            .Fields(offsets) => Ok((None, *(offsets.get(index as usize) ?? &0))),
+            .Zst => Ok((None, 0)),
+            _ => Err(bug(ctx, d, "interp: a field of a value without fields")),
+        },
+        .ConstIndex(index) => index_step(ctx, d, image, ty, repr, IndexSrc.Const(index as u64)),
+        .Index(local) => {
+            let slot = slot_of(ctx, d, image, local)?
+            let source = if slot.reg {
+                IndexSrc.Reg(slot.at.truncate(u32))
+            } else {
+                IndexSrc.Frame(slot.at)
+            }
+            index_step(ctx, d, image, ty, repr, source)
+        },
+        .Payload(variant, index) => {
+            let read = tag_read(ctx, d, image, ty, repr)?
+            let payload = d.env.types.payload(ctx, ty, variant)?
+            var offset: u64 = 0
+            if payload is Some(inner) and d.env.types.payload_len(ctx, ty, variant)? != Some(1) {
+                if image.reprs.get(ctx, d.env, inner)?.shape is .Fields(offsets) {
+                    offset = *(offsets.get(index as usize) ?? &0)
+                }
+            }
+            if repr.shape is .Tagged(tag) { offset += tag.payload }
+            Ok((Some(StepKind.Variant(VariantStep { read, variant })), offset))
+        },
+    }
+}
+
+fn index_step(
+    ctx: &Ctx,
+    d: &Decoder,
+    image: &mut Image,
+    ty: TypeId,
+    repr: &Repr,
+    index: IndexSrc,
+) Halt!(?StepKind, u64) {
+    match repr.shape {
+        .Array(elements) => {
+            // A constant index of an array is checked by the verifier: only an offset.
+            if index is .Const(n) { return Ok((None, n * elements.stride)) }
+            let step = IndexStep { index, stride: elements.stride, len: elements.len }
+            Ok((Some(StepKind.Index(step)), 0))
+        },
+        .Slice => {
+            let elem = typing.elem_type(&d.env.types, d.env.types.base(ctx, ty)?)
+                ?? return Err(bug(ctx, d, "interp: a slice without an element type"))
+            let stride = image.reprs.get(ctx, d.env, elem)?.size
+            Ok((Some(StepKind.SliceIndex(IndexStep { index, stride, len: 0 })), 0))
+        },
+        _ => Err(bug(ctx, d, "interp: an index into a value without elements")),
+    }
+}
+
+// How the variant of a value of `ty` is read.
+fn tag_read(ctx: &Ctx, d: &Decoder, image: &mut Image, ty: TypeId, repr: &Repr) Halt!TagRead {
+    match repr.shape {
+        .Tagged(tag) => {
+            let cases = d.env.types.case_count(ctx, ty)? ?? 0
+            Ok(TagRead.Tag(tag.bytes, cases))
+        },
+        .Niched(niche) => Ok(TagRead.Niche(niche)),
+        .Discriminant => {
+            let cases = d.env.types.case_count(ctx, ty)? ?? 0
+            let bytes = repr.scalar.bytes
+            defer var numbers = List(u128).init(ctx.alloc())
+            case_numbers(ctx, d.env, ty, bytes, &mut numbers)?
+            let first = image.imms.len().truncate(u32)
+            for number in numbers { _ = image.imm(Val { bits: number, prov: 0 })? }
+            Ok(TagRead.Numbered(NumberedTag { bytes, first, cases }))
+        },
+        _ => Err(bug(ctx, d, "interp: the variant of a value without variants")),
+    }
+}
+
+// Where a result goes.
+fn dst(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: PlaceId) Halt!Dst {
+    let source = d.function.place(id)
+    let root = slot_of(ctx, d, image, source.local)?
+    if root.reg and source.path.len == 0 { return Ok(Dst { reg: true, at: root.at.truncate(u32) }) }
+    Ok(Dst { reg: false, at: place(ctx, d, image, id)? })
+}
+
+fn operand(ctx: &Ctx, d: &mut Decoder, image: &mut Image, source: &Operand) Halt!Operated {
+    match *source {
+        .Copy(id) => from_place(ctx, d, image, id, false),
+        .Move(id) => from_place(ctx, d, image, id, true),
+        .Const(value) => from_const(ctx, d, image, value),
+    }
+}
+
+fn from_place(
+    ctx: &Ctx,
+    d: &mut Decoder,
+    image: &mut Image,
+    id: PlaceId,
+    moved: bool,
+) Halt!Operated {
+    let ty = place_type(ctx, d, id)?
+    let repr = image.reprs.get(ctx, d.env, ty)?
+    let target = dst(ctx, d, image, id)?
+    let tag = if target.reg { ArgTag.Reg } else { ArgTag.Place }
+    Ok(Operated { arg: Arg { tag, moved, at: target.at }, repr, ty })
+}
+
+fn from_const(ctx: &Ctx, d: &mut Decoder, image: &mut Image, value: ValueId) Halt!Operated {
+    let ty = d.env.types.type_of(value)
+    let repr = image.reprs.get(ctx, d.env, ty)?
+    if repr.shape is .Scalar {
+        let found = constant.scalar_of(ctx, d.env, image, value, repr.scalar)?
+        let at = image.imm(found)?
+        return Ok(Operated { arg: Arg { tag: .Imm, moved: false, at }, repr, ty })
+    }
+    // A constant that is no scalar is read from the object that holds it.
+    let object = if repr.size == 0 {
+        Val { bits: 0, prov: 0 }
+    } else {
+        constant.object_of(ctx, d.env, image, value)?
+    }
+    let at = image.imm(object)?
+    Ok(Operated { arg: Arg { tag: .Abs, moved: false, at }, repr, ty })
+}
+
+fn part(found: &Operated, offset: u64) Part {
+    Part {
+        arg: found.arg,
+        scalar: scalar_of(&found.repr),
+        size: found.repr.size,
+        offset,
+        ty: found.ty
+    }
+}
+
+// The machine value of a representation; `NONE` unless it is one scalar.
+fn scalar_of(repr: &Repr) Scalar { if repr.shape is .Scalar { repr.scalar } else { Scalar.NONE } }
+
+// Appends `sources` as parts without offsets: the arguments of a call or an intrinsic.
+fn parts(ctx: &Ctx, d: &mut Decoder, image: &mut Image, sources: []Operand) Halt!(u32, u32) {
+    // The operands are decoded first: decoding one may add parts of its own never, but imms.
+    defer var found = List(Part).init(ctx.alloc())
+    for source in sources { found.push(part(&operand(ctx, d, image, &source)?, 0))? }
+    let first = image.parts.len().truncate(u32)
+    for item in found { image.parts.push(item)? }
+    Ok((first, sources.len.truncate(u32)))
+}
+
+// ---- instructions
+
+// fmt-allow: too-long-fn one arm per instruction
+fn decode_inst(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: InstId) Halt!Op {
+    match d.function.inst(id) {
+        .Assign(v) => {
+            let source = operand(ctx, d, image, &v.src)?
+            copy(ctx, d, image, v.dst, &source)
+        },
+        .Ref(v) => Ok(.Addr(AddrOp {
+            dst: dst(ctx, d, image, v.dst)?,
+            of: place(ctx, d, image, v.of)?
+        })),
+        .RawAddr(v) => Ok(.Addr(AddrOp {
+            dst: dst(ctx, d, image, v.dst)?,
+            of: place(ctx, d, image, v.of)?
+        })),
+        .Slice(v) => decode_slice(ctx, d, image, &v),
+        .Unary(v) => {
+            let arg = operand(ctx, d, image, &v.arg)?
+            if not (arg.repr.shape is .Scalar) {
+                return vector_op(ctx, d, image, .Unary(v.op), v.dst, &arg, None)
+            }
+            let target = dst(ctx, d, image, v.dst)?
+            Ok(.Unary(UnaryCode {
+                op: v.op,
+                scalar: arg.repr.scalar,
+                dst: target,
+                arg: arg.arg,
+                ty: arg.ty
+            }))
+        },
+        .Binary(v) => {
+            let lhs = operand(ctx, d, image, &v.lhs)?
+            let rhs = operand(ctx, d, image, &v.rhs)?
+            if not (lhs.repr.shape is .Scalar) {
+                return vector_op(ctx, d, image, .Binary(v.op), v.dst, &lhs, Some(&rhs))
+            }
+            Ok(.Binary(BinaryCode {
+                op: v.op,
+                scalar: lhs.repr.scalar,
+                right: rhs.repr.scalar,
+                dst: dst(ctx, d, image, v.dst)?,
+                lhs: lhs.arg,
+                rhs: rhs.arg,
+                ty: lhs.ty,
+            }))
+        },
+        .Cast(v) => decode_cast(ctx, d, image, &v),
+        .Aggregate(v) => decode_aggregate(ctx, d, image, &v),
+        .Repeat(v) => {
+            let item = operand(ctx, d, image, &v.arg)?
+            let ty = place_type(ctx, d, v.dst)?
+            let .Array(elements) = image.reprs.get(ctx, d.env, ty)?.shape else {
+                return Err(bug(ctx, d, "interp: a repeat that makes no array"))
+            }
+            Ok(.Repeat(RepeatOp {
+                dst: place(ctx, d, image, v.dst)?,
+                part: part(&item, 0),
+                count: elements.len
+            }))
+        },
+        .Len(v) => {
+            let of = place_type(ctx, d, v.of)?
+            let array = match image.reprs.get(ctx, d.env, of)?.shape {
+                .Array(elements) => Some(elements.len),
+                _ => None,
+            }
+            Ok(.Len(LenOp {
+                dst: dst(ctx, d, image, v.dst)?,
+                of: place(ctx, d, image, v.of)?,
+                array
+            }))
+        },
+        .Discriminant(v) => {
+            let of = place_type(ctx, d, v.of)?
+            let read = tag_read(ctx, d, image, of, &image.reprs.get(ctx, d.env, of)?)?
+            let scalar = image.reprs.get(ctx, d.env, place_type(ctx, d, v.dst)?)?.scalar
+            Ok(.Discriminant(TagOp {
+                dst: dst(ctx, d, image, v.dst)?,
+                of: place(ctx, d, image, v.of)?,
+                read,
+                scalar
+            }))
+        },
+        .Call(v) => decode_call(ctx, d, image, &v),
+        .Intrinsic(v) => decode_intrinsic(ctx, d, image, &v),
+        .MakeView(v) => {
+            let (iface, table_at) = view_type(ctx, d, place_type(ctx, d, v.dst)?)?
+            let arg = operand(ctx, d, image, &v.arg)?
+            Ok(.MakeView(ViewOp {
+                dst: place(ctx, d, image, v.dst)?,
+                part: part(&arg, 0),
+                table: image.table(ctx, d.env, iface, v.concrete)?,
+                table_at,
+            }))
+        },
+        .ViewUpcast(v) => {
+            let (iface, table_at) = view_type(ctx, d, place_type(ctx, d, v.dst)?)?
+            let arg = operand(ctx, d, image, &v.arg)?
+            Ok(.Upcast(UpcastOp {
+                dst: place(ctx, d, image, v.dst)?,
+                arg: arg.arg,
+                size: arg.repr.size,
+                table_at,
+                iface,
+            }))
+        },
+        .ViewConst(v) => decode_view_const(ctx, d, image, &v),
+        .StorageLive(local) => Ok(.Live(d.slots + local.raw())),
+        .StorageDead(local) => Ok(.Dead(d.slots + local.raw())),
+        .Deferred(_) => Err(
+            bug(ctx, d, "interp: a deferred marker among the executed instructions"),
+        ),
+    }
+}
+
+// The interface of the view type `ty` and the offset of its table pointer.
+fn view_type(ctx: &Ctx, d: &Decoder, ty: TypeId) Halt!(TypeId, u64) {
+    let types = d.env.types
+    let .Dyn(view) = types.key(types.base(ctx, ty)?) else {
+        return Err(bug(ctx, d, "interp: a view instruction on a value of no view type"))
+    }
+    Ok((view.iface, table_word(view.mode, d.env.word as u64)))
+}
+
+fn decode_view_const(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &ViewConst) Halt!Op {
+    let (_, table_at) = view_type(ctx, d, place_type(ctx, d, v.view)?)?
+    let repr = image.reprs.get(ctx, d.env, place_type(ctx, d, v.dst)?)?
+    Ok(.ViewConst(ViewConstOp {
+        dst: dst(ctx, d, image, v.dst)?,
+        view: place(ctx, d, image, v.view)?,
+        table_at,
+        slot: v.slot,
+        scalar: scalar_of(&repr),
+        size: repr.size,
+    }))
+}
+
+// The offset of the table pointer in a view of `mode`, for pointers of `word` bytes (10.4): a
+// shared or exclusive view is the data pointer and the table pointer; a linear one is the `Box`
+// (the box pointer and a three-word allocator) and the table pointer.
+fn table_word(mode: DynMode, word: u64) u64 {
+    match mode {
+        .Shared | .Exclusive => word,
+        .Linear => 4 * word,
+    }
+}
+
+// An operator or a conversion on vectors, kept in `Image.vectors`.
+fn vector_op(
+    ctx: &Ctx,
+    d: &mut Decoder,
+    image: &mut Image,
+    op: VecOp,
+    target: PlaceId,
+    lhs: &Operated,
+    rhs: ?&Operated,
+) Halt!Op {
+    let code = VecCode {
+        op,
+        dst: place(ctx, d, image, target)?,
+        lhs: part(lhs, 0),
+        rhs: if rhs is Some(found) { part(found, 0) } else { part(lhs, 0) },
+        ty: place_type(ctx, d, target)?,
+    }
+    let index = image.vectors.len().truncate(u32)
+    image.vectors.push(code)?
+    Ok(.Vector(index))
+}
+
+// `target = source`, by what the value is.
+fn copy(ctx: &Ctx, d: &mut Decoder, image: &mut Image, target: PlaceId, source: &Operated) Halt!Op {
+    if source.repr.size == 0 { return Ok(.Nop) }
+    if source.repr.shape is .Scalar {
+        let to = dst(ctx, d, image, target)?
+        return Ok(.Copy(CopyOp { dst: to, src: source.arg, scalar: source.repr.scalar }))
+    }
+    Ok(.CopyBytes(BytesOp {
+        dst: place(ctx, d, image, target)?,
+        src: source.arg,
+        size: source.repr.size
+    }))
+}
+
+fn decode_slice(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Slice) Halt!Op {
+    let of = place_type(ctx, d, v.of)?
+    let elem = typing.elem_type(&d.env.types, d.env.types.base(ctx, of)?)
+        ?? return Err(bug(ctx, d, "interp: a slice of a value without elements"))
+    let stride = image.reprs.get(ctx, d.env, elem)?.size
+    let array = match image.reprs.get(ctx, d.env, of)?.shape {
+        .Array(elements) => Some(elements.len),
+        _ => None,
+    }
+    var lo: ?Arg = None
+    var hi: ?Arg = None
+    if v.lo is Some(bound) { lo = Some(operand(ctx, d, image, &bound)?.arg) }
+    if v.hi is Some(bound) { hi = Some(operand(ctx, d, image, &bound)?.arg) }
+    Ok(.Slice(SliceOp {
+        dst: place(ctx, d, image, v.dst)?,
+        of: place(ctx, d, image, v.of)?,
+        lo,
+        hi,
+        stride,
+        array,
+    }))
+}
+
+fn decode_cast(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Cast) Halt!Op {
+    let arg = operand(ctx, d, image, &v.arg)?
+    let ty = place_type(ctx, d, v.dst)?
+    let target = image.reprs.get(ctx, d.env, ty)?
+    var aux = NO_AUX
+    match v.kind {
+        .Distinct | .FromRange | .RefToRaw | .PtrToPtr | .MutToShared | .FnToPtr => return copy(
+            ctx,
+            d,
+            image,
+            v.dst,
+            &arg,
+        ),
+        .SliceToPtr => {
+            // The slice's first word is its pointer.
+            let to = dst(ctx, d, image, v.dst)?
+            return Ok(.Copy(CopyOp { dst: to, src: arg.arg, scalar: target.scalar }))
+        },
+        .BitCast => if not (target.shape is .Scalar) { return copy(ctx, d, image, v.dst, &arg) },
+        .IntWiden | .IntTruncate | .IntToFloat | .FloatToInt | .FloatWiden | .FloatNarrow => {
+            if arg.repr.shape is .Vector(_, _) {
+                return vector_op(ctx, d, image, .Cast(v.kind), v.dst, &arg, None)
+            }
+        },
+        .ToRange => { aux = range_bounds(ctx, d, image, ty)? },
+        // A `@repr(c)` enum holds its number already.
+        .EnumToInt => if not (arg.repr.shape is .Discriminant) {
+            aux = enum_numbers(ctx, d, image, arg.ty)?
+        },
+        .ArrayToSlice => { aux = array_len(ctx, d, image, arg.ty)? },
+        .BoolToInt | .PtrToInt | .IntToPtr => {},
+    }
+    // An enum without payloads is read as its tag, a `@repr(c)` enum as its discriminant, a
+    // vector bit cast to a scalar as an unsigned integer of its size.
+    var source = scalar_of(&arg.repr)
+    if v.kind == .BitCast and arg.repr.shape is .Vector(_, _) {
+        source = Scalar { kind: .Uint, bytes: arg.repr.size.truncate(u8) }
+    }
+    if v.kind == .EnumToInt {
+        if arg.repr.shape is .Tagged(tag) { source = Scalar { kind: .Uint, bytes: tag.bytes } }
+        if arg.repr.shape is .Discriminant { source = arg.repr.scalar }
+    }
+    Ok(.Cast(CastCode {
+        kind: v.kind,
+        source,
+        target: target.scalar,
+        dst: dst(ctx, d, image, v.dst)?,
+        arg: arg.arg,
+        ty,
+        aux,
+    }))
+}
+
+// The bounds of the `Range` type `ty` as two imms: the index of the first.
+fn range_bounds(ctx: &Ctx, d: &Decoder, image: &mut Image, ty: TypeId) Halt!u64 {
+    let .Range(range) = d.env.types.key(ty) else { return Ok(NO_AUX) }
+    let lo = int_bits(ctx, d, range.lo) ?? return Ok(NO_AUX)
+    let hi = int_bits(ctx, d, range.hi) ?? return Ok(NO_AUX)
+    let first = image.imm(Val { bits: lo, prov: 0 })?
+    _ = image.imm(Val { bits: hi, prov: 0 })?
+    Ok(first as u64)
+}
+
+// The value of a `comptime_int` that 128 bits hold.
+fn int_bits(ctx: &Ctx, d: &Decoder, value: ValueId) ?u128 {
+    if d.env.types.pool.value_key(value) is .Int(int) { return Some(int.bits) }
+    None
+}
+
+// The discriminants of the variants of the enum `ty` as imms, when it numbers any: the index
+// of the first.
+fn enum_numbers(ctx: &Ctx, d: &Decoder, image: &mut Image, ty: TypeId) Halt!u64 {
+    let Some(.Enum(shape)) = d.env.types.shape(ctx, ty)? else { return Ok(NO_AUX) }
+    var numbered = false
+    for case in shape.cases { numbered = numbered or case.number is Some(_) }
+    if not numbered { return Ok(NO_AUX) }
+    defer var numbers = List(u128).init(ctx.alloc())
+    case_numbers(ctx, d.env, ty, 16, &mut numbers)?
+    let first = image.imms.len() as u64
+    for number in numbers { _ = image.imm(Val { bits: number, prov: 0 })? }
+    Ok(first)
+}
+
+// The length of the array a `&[N]T` of type `ty` points to.
+fn array_len(ctx: &Ctx, d: &Decoder, image: &mut Image, ty: TypeId) Halt!u64 {
+    let .Ref(reference) = d.env.types.key(ty) else {
+        return Err(bug(ctx, d, "interp: an array-to-slice conversion of no reference"))
+    }
+    let .Array(elements) = image.reprs.get(ctx, d.env, reference.to)?.shape else {
+        return Err(bug(ctx, d, "interp: an array-to-slice conversion of no array"))
+    }
+    Ok(elements.len)
+}
+
+fn decode_aggregate(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Aggregate) Halt!Op {
+    let ty = place_type(ctx, d, v.dst)?
+    let repr = image.reprs.get(ctx, d.env, ty)?
+    if v.kind is .Union(_) and d.env.mode == .CompileTime { return Ok(.RefuseUnion) }
+    defer var found = List(Part).init(ctx.alloc())
+    var tag = TagWrite.None
+    var base: u64 = 0
+    // The offsets of the operands: of the fields, the elements, or the payload's values.
+    var offsets: []u64 = &[]
+    var stride: u64 = 0
+    match v.kind {
+        .Struct | .Tuple | .Closure => if repr.shape is .Fields(fields) { offsets = fields },
+        .Array => if repr.shape is .Array(elements) { stride = elements.stride },
+        .Union(_) => {},
+        .Case(variant) => {
+            match repr.shape {
+                .Tagged(shape) => {
+                    tag = .Tag(shape.bytes, variant as u64)
+                    base = shape.payload
+                },
+                .Niched(niche) => if variant == NONE_CASE { tag = .Niche(niche) },
+                .Discriminant => {
+                    let bytes = repr.scalar.bytes
+                    tag = .Tag(bytes, case_number(ctx, d.env, ty, variant, bytes)?.truncate(u64))
+                },
+                .Zst | .Scalar | .Slice | .View(_) | .Fields(_) | .Array(_) | .Vector(_, _) => {
+                    return Err(bug(ctx, d, "interp: a case of a type without variants"))
+                },
+            }
+            let payload = d.env.types.payload(ctx, ty, variant)?
+            if payload is Some(inner) and v.args.len > 1 {
+                if image.reprs.get(ctx, d.env, inner)?.shape is .Fields(fields) { offsets = fields }
+            }
+        },
+    }
+    for (index, source) in v.args.enumerate() {
+        let item = operand(ctx, d, image, &source)?
+        let offset = base + *(offsets.get(index) ?? &0) + (index as u64) * stride
+        found.push(part(&item, offset))?
+    }
+    let first = image.parts.len().truncate(u32)
+    for item in found { image.parts.push(item)? }
+    Ok(.Build(BuildOp {
+        dst: place(ctx, d, image, v.dst)?,
+        size: repr.size,
+        first,
+        len: v.args.len.truncate(u32),
+        tag,
+    }))
+}
+
+fn decode_call(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Call) Halt!Op {
+    let callee = match v.callee {
+        .Direct(name) => CalleeCode.Direct(image.link(name)?),
+        .Indirect(target) => CalleeCode.Indirect(operand(ctx, d, image, &target)?.arg),
+        .Method(method) => {
+            let receiver = v.args.get(0)
+                ?? return Err(bug(ctx, d, "interp: a method call without its view"))
+            let ty = operand(ctx, d, image, receiver)?.ty
+            CalleeCode.Method(MethodCode { slot: method.slot, table_at: view_type(ctx, d, ty)?.1 })
+        },
+    }
+    let (first, len) = parts(ctx, d, image, v.args)?
+    var target: ?Dst = None
+    var scalar = Scalar.NONE
+    var size: u64 = 0
+    var ty = VOID
+    if v.dst is Some(id) {
+        ty = place_type(ctx, d, id)?
+        let repr = image.reprs.get(ctx, d.env, ty)?
+        scalar = scalar_of(&repr)
+        size = repr.size
+        target = Some(dst(ctx, d, image, id)?)
+    }
+    Ok(.Call(CallOp { dst: target, callee, first, len, scalar, size, ty }))
+}
+
+fn decode_intrinsic(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Intrinsic) Halt!Op {
+    let (first, len) = parts(ctx, d, image, v.args)?
+    var target: ?Dst = None
+    var scalar = Scalar.NONE
+    var ty = VOID
+    if v.dst is Some(id) {
+        ty = place_type(ctx, d, id)?
+        scalar = scalar_of(&image.reprs.get(ctx, d.env, ty)?)
+        target = Some(dst(ctx, d, image, id)?)
+    } else if image.parts.get(first as usize) is Some(item) and len > 0 {
+        ty = item.ty
+        scalar = item.scalar
+    }
+    Ok(.Intrinsic(IntrinsicCode { op: v.op, dst: target, first, len, scalar, ty }))
+}
+
+// ---- terminators
+
+fn decode_term(ctx: &Ctx, d: &mut Decoder, image: &mut Image, block: BlockId) Halt!Op {
+    match d.function.terminator(block) {
+        .Goto(target) => Ok(.Goto(target.raw())),
+        .Branch(v) => Ok(.Branch(BranchOp {
+            cond: operand(ctx, d, image, &v.cond)?.arg,
+            on_true: v.on_true.raw(),
+            on_false: v.on_false.raw(),
+        })),
+        .SwitchInt(v) => {
+            let value = operand(ctx, d, image, &v.value)?
+            let first = image.arms.len().truncate(u32)
+            for arm in v.arms {
+                let bits = int_bits(ctx, d, arm.value) ?? 0
+                image.arms.push(Arm { value: bits, target: arm.target.raw() })?
+            }
+            Ok(.SwitchInt(SwitchOp {
+                value: value.arg,
+                scalar: value.repr.scalar,
+                first,
+                len: v.arms.len.truncate(u32),
+                default: v.default.raw(),
+            }))
+        },
+        .SwitchCase(v) => {
+            let of = place_type(ctx, d, v.of)?
+            let read = tag_read(ctx, d, image, of, &image.reprs.get(ctx, d.env, of)?)?
+            let first = image.arms.len().truncate(u32)
+            for arm in v.arms {
+                image.arms.push(Arm { value: arm.variant as u128, target: arm.target.raw() })?
+            }
+            var default: ?u32 = None
+            if v.default is Some(target) { default = Some(target.raw()) }
+            Ok(.SwitchCase(CaseOp {
+                of: place(ctx, d, image, v.of)?,
+                read,
+                first,
+                len: v.arms.len.truncate(u32),
+                default,
+            }))
+        },
+        .Return => Ok(.Return),
+        .Unreachable => Ok(.Unreachable),
+    }
+}

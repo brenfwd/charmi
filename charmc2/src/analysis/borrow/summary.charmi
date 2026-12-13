@@ -1,0 +1,242 @@
+// analysis.borrow.summary: what a call does with its arguments' borrows (4.4).
+//
+// Exports, each imported by name (`import analysis.borrow.summary.Summary`): `Summary`,
+// `ParamFlow`, `Reach`, `Rule`, `Stored`.
+//
+// A summary says, per parameter: which of the argument's borrows the result may hold
+// (`returned`), which may outlive the call where no parameter names them (`kept`: a static, an
+// untracked pointer, an extern function, a thread), and whether callers apply the inferred flow
+// or the type-based rule (`@escapes`, or no body); and, for the function, where a body stores one
+// parameter's borrows behind another (`stored`) and whether its result may be made up from an
+// integer or a raw pointer (`made_up`).  The reach of a flow says which borrows (4.4 "into the
+// referent's own memory, or only at what the referent holds"): `own`, those the argument's value
+// holds; `deep`, those held by the memory it refers to.
+//
+// The text form, for fixtures, lists what is not empty, each item once, separated by "; ":
+//
+//     p0 returns own+deep; p1 kept deep; p0 into p1 own; p2 by type; made up
+//
+// and is "none" for a summary that says nothing.
+
+import base.stop.Stop
+import std.str
+import std.testing
+import std.testing.expect
+
+/// Which borrows of an argument a flow carries.
+pub const Reach = struct {
+    /// Those the argument's value holds.
+    pub own: bool = false,
+    /// Those the memory the argument refers to holds.
+    pub deep: bool = false,
+
+    /// True when the flow carries nothing.
+    pub fn is_none(self: Reach) bool { not self.own and not self.deep }
+
+    /// Both flows.
+    pub fn with(self: Reach, other: Reach) Reach {
+        Reach { own: self.own or other.own, deep: self.deep or other.deep }
+    }
+
+    // The text of a reach that is not empty.
+    fn text(self: Reach) []u8 {
+        if self.own and self.deep { return "own+deep" }
+        if self.own { "own" } else { "deep" }
+    }
+}
+
+/// How callers treat a parameter.
+pub const Rule = enum(u8) {
+    /// By the flow the body was found to have.
+    Inferred,
+    /// By the type-based rule: `@escapes`, or no body to infer from.
+    ByType,
+}
+
+/// What a body does with one parameter.
+pub const ParamFlow = struct {
+    pub returned: Reach = Reach {},
+    pub kept: Reach = Reach {},
+    pub rule: Rule = .Inferred,
+}
+
+/// A body stores borrows of parameter `from` behind parameter `into`.
+pub const Stored = struct {
+    pub from: u32,
+    pub into: u32,
+    pub reach: Reach,
+}
+
+/// The summary of one function.
+pub const Summary = linear struct {
+    pub params: List(ParamFlow),
+    pub stored: List(Stored),
+    /// The result may be a reference made up from an integer or a raw pointer.
+    pub made_up: bool,
+
+    /// The empty summary of a function of `count` parameters.
+    pub fn init(alloc: Allocator, count: usize) Stop!Summary {
+        var params = List(ParamFlow).init(alloc)
+        errdefer params.deinit()
+        for _ in 0..count { params.push(ParamFlow {})? }
+        Ok(Summary { params, stored: List(Stored).init(alloc), made_up: false })
+    }
+
+    /// Frees the lists.
+    pub fn deinit(self: Summary) void {
+        let Summary { params, stored, made_up: _ } = self
+        params.deinit()
+        stored.deinit()
+    }
+
+    /// A copy in `alloc`.
+    pub fn clone(self: &Summary, alloc: Allocator) Stop!Summary {
+        var copy = Summary.init(alloc, 0)?
+        errdefer copy.deinit()
+        copy.params.extend_from_slice(self.params.as_slice())?
+        copy.stored.extend_from_slice(self.stored.as_slice())?
+        copy.made_up = self.made_up
+        Ok(copy)
+    }
+
+    /// The flow of parameter `index`.
+    pub fn param(self: &Summary, index: usize) ParamFlow {
+        *(self.params.get(index) ?? &ParamFlow { rule: .ByType })
+    }
+
+    /// Notes that the result may be made up.
+    pub fn set_made_up(self: &mut Summary) void { self.made_up = true }
+
+    /// Adds `reach` to what the result may hold of parameter `index`.
+    pub fn returns(self: &mut Summary, index: usize, reach: Reach) bool {
+        let flow = self.params.get_mut(index) ?? return false
+        let joined = flow.returned.with(reach)
+        let changed = joined != flow.returned
+        flow.returned = joined
+        changed
+    }
+
+    /// Adds `reach` to what outlives the call of parameter `index`.
+    pub fn keeps(self: &mut Summary, index: usize, reach: Reach) bool {
+        let flow = self.params.get_mut(index) ?? return false
+        let joined = flow.kept.with(reach)
+        let changed = joined != flow.kept
+        flow.kept = joined
+        changed
+    }
+
+    /// Adds a store of `reach` of parameter `from` behind parameter `into`.
+    pub fn stores(self: &mut Summary, from: u32, into: u32, reach: Reach) Stop!bool {
+        for entry in self.stored.iter_mut() {
+            if entry.from == from and entry.into == into {
+                let joined = entry.reach.with(reach)
+                let changed = joined != entry.reach
+                entry.reach = joined
+                return Ok(changed)
+            }
+        }
+        self.stored.push(Stored { from, into, reach })?
+        self.stored.sort_unstable_with(fn (a, b) {
+            a.from < b.from or (a.from == b.from and a.into < b.into)
+        })
+        Ok(true)
+    }
+
+    /// Makes callers apply the type-based rule to parameter `index`, and forgets its flow.
+    pub fn by_type(self: &mut Summary, index: usize) void {
+        if self.params.get_mut(index) is Some(flow) { *flow = ParamFlow { rule: .ByType } }
+    }
+
+    /// Forgets every flow of parameter `index`: its promise pins it to nothing.
+    pub fn pin_nothing(self: &mut Summary, index: usize) void {
+        if self.params.get_mut(index) is Some(flow) { *flow = ParamFlow {} }
+        let from = index.truncate(u32)
+        self.stored.retain(fn |from| (entry: &Stored) bool { entry.from != from })
+    }
+
+    /// Joins `other` into this one; true when this one grew.
+    pub fn join(self: &mut Summary, other: &Summary) Stop!bool {
+        var changed = false
+        for (index, flow) in other.params.enumerate() {
+            if self.params.get(index) is None { self.params.push(ParamFlow {})? }
+            let mine = self.params.get_mut(index) ?? continue
+            let joined = ParamFlow {
+                returned: mine.returned.with(flow.returned),
+                kept: mine.kept.with(flow.kept),
+                rule: if mine.rule == .ByType or flow.rule == .ByType {
+                    .ByType
+                } else {
+                    .Inferred
+                },
+            }
+            if joined != *mine { changed = true }
+            *mine = joined
+        }
+        for entry in other.stored.as_slice() {
+            if self.stores(entry.from, entry.into, entry.reach)? { changed = true }
+        }
+        if other.made_up and not self.made_up {
+            self.made_up = true
+            changed = true
+        }
+        Ok(changed)
+    }
+
+    /// The text form.
+    pub fn write(self: &Summary, out: &mut List(u8)) Stop!void {
+        let start = out.len()
+        for (index, flow) in self.params.enumerate() {
+            if not flow.returned.is_none() {
+                item(out, start, index, " returns ")?
+                out.extend_from_slice(flow.returned.text())?
+            }
+            if not flow.kept.is_none() {
+                item(out, start, index, " kept ")?
+                out.extend_from_slice(flow.kept.text())?
+            }
+            if flow.rule == .ByType { item(out, start, index, " by type")? }
+        }
+        for entry in self.stored.as_slice() {
+            item(out, start, entry.from as usize, " into ")?
+            param_name(out, entry.into as usize)?
+            out.push(b' ')?
+            out.extend_from_slice(entry.reach.text())?
+        }
+        if self.made_up {
+            if out.len() > start { out.extend_from_slice("; ")? }
+            out.extend_from_slice("made up")?
+        }
+        if out.len() == start { out.extend_from_slice("none")? }
+        Ok()
+    }
+}
+
+// Starts an item about parameter `index`, after a separator unless it is the first since
+// `start`.
+fn item(out: &mut List(u8), start: usize, index: usize, words: []u8) Stop!void {
+    if out.len() > start { out.extend_from_slice("; ")? }
+    param_name(out, index)?
+    out.extend_from_slice(words)?
+    Ok()
+}
+
+// `pN`.
+fn param_name(out: &mut List(u8), index: usize) Stop!void {
+    var digits: [20]u8 = [0] ** 20
+    out.push(b'p')?
+    out.extend_from_slice(str.fmt_u64(&mut digits, index as u64))?
+    Ok()
+}
+
+test "a join grows by what the other side adds, and the text lists it" (alloc: Allocator) {
+    defer var a = Summary.init(alloc, 2)?
+    defer var b = Summary.init(alloc, 2)?
+    _ = b.returns(0, Reach { deep: true })
+    _ = b.stores(0, 1, Reach { own: true })?
+    expect a.join(&b)?
+    expect not a.join(&b)?
+    _ = a.keeps(1, Reach { own: true, deep: true })
+    defer var text = List(u8).init(alloc)
+    a.write(&mut text)?
+    testing.expect_eq([]u8, "p0 returns deep; p1 kept own+deep; p0 into p1 own", text.as_slice())?
+}

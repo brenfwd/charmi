@@ -1,0 +1,452 @@
+// interp.report: the diagnostic of a failed evaluation.
+//
+// Exports (`import interp.report.diagnostic`): `diagnostic`.
+//
+// The header says what failed, with the values that explain it; the primary label is at the
+// innermost site, in the source text the host gives for it; every enclosing call of the
+// evaluation is a label "in this call, evaluated at compile time", the nearest `FRAMES` of them,
+// and a note counts the rest.  The code is `Trap.code`.  What names the evaluation itself (the
+// constant, the `comptime` block) is the caller's to add: the interpreter does not know it.
+//
+// The texts of the arithmetic, index, slice and range failures and of the depth limit are the
+// installed compiler's (an index names no type: the trap does not carry it).  The memory limit
+// counts bytes, not the installed compiler's value cells, and says so.  The others say the
+// facts of their trap in the same form.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.scan.push_u128
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import interp.repr.Env
+import interp.trap.Access
+import interp.trap.Arith
+import interp.trap.Failure
+import interp.trap.Fit
+import interp.trap.Limit
+import interp.trap.Quotas
+import interp.trap.SliceRange
+import interp.trap.Trap
+import types.key.TypeId
+import types.text.Printer
+
+/// How many enclosing calls get a label.
+const FRAMES: usize = 10
+
+const IN_CALL: []u8 = "in this call, evaluated at compile time"
+const WRAP_HELP: []u8 =
+    "use the wrapping operators (`+%`, `-%`, `*%`), `checked_*` or `saturating_*` (spec 5.2)"
+const NEG_HELP: []u8 = "use `0 -% x` or `checked_sub` (spec 5.2)"
+const DIV_ZERO_HELP: []u8 =
+    "test the divisor first, or use `checked_div` / `checked_rem` (spec 5.2)"
+const DIV_HELP: []u8 = "use `checked_div` / `checked_rem` (spec 5.2)"
+const SHL_HELP: []u8 = "test the amount, or use `shl_wrapping` (spec 5.2)"
+const SHR_HELP: []u8 = "test the amount, or use `shr_wrapping` (spec 5.2)"
+const INDEX_HELP: []u8 = "test the index first (`if i < xs.len`), or use `xs.get(i)` (spec 5.3)"
+const SLICE_HELP: []u8 = "test the bounds first, or use `xs.slice(a, b)` (spec 5.3)"
+const DEPTH_NOTE: []u8 =
+    "compile-time recursion is bounded by the call depth; a function only compile-time code calls is not part of the run-time call graph, so P0201 does not reject its recursion (spec 5.5, 6.1)"
+const BYTEWISE_HELP: []u8 =
+    "a pointer made from an integer, or copied byte by byte, names no object; copy pointers whole (`mem.copy`, an assignment)"
+
+// The primary label of a trap, a note and its help; the header is written beside it.
+const Text = struct {
+    label: []u8,
+    note: ?[]u8,
+    help: ?[]u8,
+}
+
+/// The diagnostic of `failure`.  Its positions are the host's (`Host.locate`); its text lives
+/// in the job's memory.
+pub fn diagnostic(ctx: &Ctx, env: Env, failure: &Failure) Stop!Diagnostic {
+    if failure.trap is .Host(given) { return Ok(given) }
+    var at = Pos.rel(0, 0)
+    var source: []u8 = ""
+    if failure.stack.get(0) is Some(site) {
+        let located = env.host.locate(ctx, *site)?
+        at = located.at
+        source = located.text
+    }
+    var message = List(u8).init(ctx.alloc())
+    var text = Text { label: "", note: None, help: None }
+    let written = describe(
+        ctx,
+        env,
+        &failure.trap,
+        &failure.quotas,
+        source,
+        &mut message,
+        &mut text,
+    )
+    let Text { label, note, help } = text
+    if written is Err(stop) {
+        message.deinit()
+        return Err(stop)
+    }
+    var builder = Builder.init(ctx.alloc(), failure.trap.code(), at, label, message.as_slice())
+    message.deinit()
+    for (index, site) in failure.stack.enumerate() {
+        if index == 0 { continue }
+        if index > FRAMES { break }
+        let located = match env.host.locate(ctx, site) {
+            Ok(located) => located,
+            Err(stop) => {
+                _ = builder.finish()
+                return Err(stop)
+            },
+        }
+        builder.label(located.at, IN_CALL)
+    }
+    if note is Some(line) { builder.note(line) }
+    if failure.stack.len > FRAMES + 1 {
+        defer var note = List(u8).init(ctx.alloc())
+        _ = note.extend_from_slice("... ")
+        _ = push_u128(&mut note, (failure.stack.len - FRAMES - 1) as u128)
+        _ = note.extend_from_slice(" more frames")
+        builder.note(note.as_slice())
+    }
+    if help is Some(line) { builder.help(line) }
+    Ok(builder.finish())
+}
+
+fn put(out: &mut List(u8), text: []u8) Stop!void { Ok(out.extend_from_slice(text)?) }
+
+// A number of a type: in decimal, with its sign when the type is signed.
+fn put_number(out: &mut List(u8), bits: u128, signed: bool) Stop!void {
+    if signed and bits.bit_cast(i128) < 0 {
+        out.push(b'-')?
+        return Ok(push_u128(out, 0u128 -% bits)?)
+    }
+    Ok(push_u128(out, bits)?)
+}
+
+fn put_type(ctx: &Ctx, env: Env, out: &mut List(u8), ty: TypeId) Stop!void {
+    out.push(b'`')?
+    Printer.init(ctx, env.types.pool, env.types.decls).write_type(out, ty)?
+    Ok(out.push(b'`')?)
+}
+
+// "`SOURCE` " when the host gives the text of the site; else "this operation ".
+fn subject(out: &mut List(u8), source: []u8) Stop!void {
+    if source.len == 0 { return put(out, "this operation ") }
+    out.push(b'`')?
+    put(out, source)?
+    put(out, "` ")
+}
+
+// "A OP B" of a failed operation; "-(A)" of a negation.
+fn operation(out: &mut List(u8), v: &Arith) Stop!void {
+    if v.op == .Neg {
+        put(out, "-(")?
+        put_number(out, v.lhs, v.signed)?
+        return put(out, ")")
+    }
+    put_number(out, v.lhs, v.signed)?
+    put(out, " ")?
+    put(out, v.op.symbol())?
+    put(out, " ")?
+    put_number(out, v.rhs, true)
+}
+
+// "`SOURCE` overflows `TYPE`: A OP B".
+fn overflow(ctx: &Ctx, env: Env, out: &mut List(u8), source: []u8, v: &Arith) Stop!void {
+    subject(out, source)?
+    put(out, "overflows ")?
+    put_type(ctx, env, out, v.ty)?
+    put(out, ": ")?
+    operation(out, v)
+}
+
+// "`SOURCE` shifts `TYPE` by N, outside [0, BITS)".
+fn shift(ctx: &Ctx, env: Env, out: &mut List(u8), source: []u8, v: &Arith) Stop!void {
+    subject(out, source)?
+    put(out, "shifts ")?
+    put_type(ctx, env, out, v.ty)?
+    put(out, " by ")?
+    put_number(out, v.rhs, true)?
+    put(out, ", outside [0, ")?
+    let bits = match env.host.layout(ctx, v.ty)? {
+        .Fits(layout) => layout.size * 8,
+        .TooLarge(_) | .Endless => 0,
+    }
+    push_u128(out, bits as u128)?
+    put(out, ")")
+}
+
+// "slice bounds LO..HI are out of range: the start LO is after the end HI", or "... the end
+// HI is past the length LEN".
+fn slice_bounds(out: &mut List(u8), v: &SliceRange) Stop!void {
+    put(out, "slice bounds ")?
+    push_u128(out, v.lo as u128)?
+    put(out, "..")?
+    push_u128(out, v.hi as u128)?
+    put(out, " are out of range: ")?
+    if v.lo > v.hi {
+        put(out, "the start ")?
+        push_u128(out, v.lo as u128)?
+        put(out, " is after the end ")?
+        return Ok(push_u128(out, v.hi as u128)?)
+    }
+    put(out, "the end ")?
+    push_u128(out, v.hi as u128)?
+    put(out, " is past the length ")?
+    Ok(push_u128(out, v.len as u128)?)
+}
+
+// "`SOURCE` is V, which does not fit in `TYPE`", with the help "`TYPE` holds MIN to MAX".
+fn range_fit(
+    ctx: &Ctx,
+    env: Env,
+    out: &mut List(u8),
+    source: []u8,
+    v: &Fit,
+    text: &mut Text,
+) Stop!void {
+    if source.len > 0 {
+        out.push(b'`')?
+        put(out, source)?
+        put(out, "` is ")?
+    } else {
+        put(out, "the value ")?
+    }
+    put_number(out, v.value, v.signed)?
+    put(out, if source.len > 0 { ", which does not fit in " } else { " does not fit in " })?
+    put_type(ctx, env, out, v.ty)?
+    var help = List(u8).init(ctx.alloc())
+    if holds(ctx, env, &mut help, v) is Err(stop) {
+        help.deinit()
+        return Err(stop)
+    }
+    text.help = Some(help.leak())
+    var label = List(u8).init(ctx.alloc())
+    let wrote = put(&mut label, "out of range for ")
+    if (if wrote is Ok(_) { put_type(ctx, env, &mut label, v.ty) } else { wrote }) is Err(stop) {
+        label.deinit()
+        return Err(stop)
+    }
+    text.label = label.leak()
+    Ok()
+}
+
+// "`TYPE` holds MIN to MAX (spec 3.4)".
+fn holds(ctx: &Ctx, env: Env, line: &mut List(u8), v: &Fit) Stop!void {
+    put_type(ctx, env, line, v.ty)?
+    put(line, " holds ")?
+    put_number(line, v.min, v.signed)?
+    put(line, " to ")?
+    put_number(line, v.max, v.signed)?
+    put(line, " (spec 3.4)")
+}
+
+// The header, label and help of a limit that was reached.
+fn limit(out: &mut List(u8), which: Limit, quotas: &Quotas, text: &mut Text) Stop!void {
+    match which {
+        .Depth => {
+            put(out, "compile-time calls nest deeper than ")?
+            push_u128(out, quotas.depth as u128)?
+            put(out, " frames")?
+            text.label = "too deep"
+            text.note = Some(DEPTH_NOTE)
+            text.help = Some("comptime recursion is bounded by the call depth")
+        },
+        .Memory => {
+            put(out, "compile-time evaluation exceeds the memory bound of ")?
+            push_u128(out, quotas.memory as u128)?
+            put(out, " bytes")?
+            text.label = "needs more memory here"
+            text.help = Some(
+                "frames, temporaries and the comptime heap of one top-level evaluation share that bound",
+            )
+        },
+        .Steps => {
+            put(out, "compile-time evaluation exceeds its limit of ")?
+            push_u128(out, (quotas.steps ?? 0) as u128)?
+            put(out, " steps")?
+            text.label = "still running here"
+        },
+    }
+    Ok()
+}
+
+fn access(out: &mut List(u8), v: &Access, text: &mut Text) Stop!void {
+    let verb = if v.write { "writes" } else { "reads" }
+    match v.fault {
+        .Null => {
+            put(out, "this ")?
+            put(out, if v.write { "write" } else { "read" })?
+            put(out, " goes through a null pointer")?
+            text.label = "null"
+        },
+        .Wild => {
+            put(out, "this pointer names no object")?
+            text.label = "not a pointer into compile-time memory"
+            text.help = Some(BYTEWISE_HELP)
+        },
+        .Dead => {
+            put(
+                out,
+                "this pointer points to memory that is gone: a local of a call that returned, or a freed block",
+            )?
+            text.label = "dangling"
+        },
+        .Outside => {
+            put(out, "this pointer ")?
+            put(out, verb)?
+            put(out, " ")?
+            push_u128(out, v.len as u128)?
+            put(out, " bytes at offset ")?
+            put_number(out, v.offset.bit_cast(u128), true)?
+            put(out, " of an object of ")?
+            push_u128(out, v.size as u128)?
+            put(out, " bytes")?
+            text.label = "out of its object"
+        },
+        .ReadOnly => {
+            put(out, "this writes to read-only memory: a constant or a string literal")?
+            text.label = "read-only"
+        },
+        .Uninit => {
+            put(out, "this reads an uninitialized cell")?
+            text.label = "never written"
+        },
+    }
+    Ok()
+}
+
+// fmt-allow: too-long-fn one arm per trap
+fn describe(
+    ctx: &Ctx,
+    env: Env,
+    trap: &Trap,
+    quotas: &Quotas,
+    source: []u8,
+    out: &mut List(u8),
+    text: &mut Text,
+) Stop!void {
+    match *trap {
+        .Overflow(v) => {
+            overflow(ctx, env, out, source, &v)?
+            text.label = "overflows"
+            text.help = Some(if v.op == .Neg { NEG_HELP } else { WRAP_HELP })
+        },
+        .DivisorZero(_) => {
+            subject(out, source)?
+            put(out, "divides by zero")?
+            text.label = "divisor is zero"
+            text.help = Some(DIV_ZERO_HELP)
+        },
+        .DivisionOverflow(v) => {
+            overflow(ctx, env, out, source, &v)?
+            text.label = "MIN / -1 overflows"
+            text.help = Some(DIV_HELP)
+        },
+        .ShiftAmount(v) => {
+            shift(ctx, env, out, source, &v)?
+            text.label = "shift amount out of range"
+            text.help = Some(if v.op == .Shl { SHL_HELP } else { SHR_HELP })
+        },
+        .Index(v) => {
+            put(out, "index ")?
+            push_u128(out, v.index as u128)?
+            put(out, " is out of bounds (length ")?
+            push_u128(out, v.len as u128)?
+            put(out, ")")?
+            text.label = "index out of bounds"
+            text.help = Some(INDEX_HELP)
+        },
+        .SliceBounds(v) => {
+            slice_bounds(out, &v)?
+            text.label = "slice out of range"
+            text.help = Some(SLICE_HELP)
+        },
+        .LenEq(v) => {
+            put(out, "`copy_from` of ")?
+            push_u128(out, v.src as u128)?
+            put(out, " elements into ")?
+            push_u128(out, v.dst as u128)?
+            text.label = "the lengths differ"
+        },
+        .RangeFit(v) => range_fit(ctx, env, out, source, &v, text)?,
+        .Variant(held, wanted) => {
+            put(out, "the payload of variant ")?
+            push_u128(out, wanted as u128)?
+            put(out, " is read from a value that holds variant ")?
+            push_u128(out, held as u128)?
+            text.label = "another variant"
+        },
+        .Invalid => {
+            put(out, "this reads a value its type does not have")?
+            text.label = "not a value of the type"
+        },
+        .Unreachable => {
+            put(out, "`hint.unreachable` was reached at compile time")?
+            text.label = "reached"
+        },
+        .Assume => {
+            put(out, "`hint.assume` was given `false` at compile time")?
+            text.label = "false"
+        },
+        .Callee => {
+            put(out, "this calls through a pointer that is no function of the called type")?
+            text.label = "not a function"
+        },
+        .Access(v) => access(out, &v, text)?,
+        .Free(_) => {
+            put(out, "this releases memory that is no live block of the compile-time heap")?
+            text.label = "not a live block"
+        },
+        .SliceLeaves(v) => {
+            put(out, "`@comptime_slice` of ")?
+            push_u128(out, v.index as u128)?
+            put(out, " elements leaves its `@comptime_alloc` block, which has ")?
+            push_u128(out, v.len as u128)?
+            put(out, " there")?
+            text.label = "leaves the block"
+        },
+        .Limit(which) => limit(out, which, quotas, text)?,
+        .RunTimeOnly(op) => {
+            put(out, "`")?
+            put(out, op.text())?
+            put(out, "` is a run-time operation; it cannot be evaluated at compile time")?
+            text.label = "run time only"
+        },
+        .Address => {
+            put(out, "the address of compile-time memory cannot be evaluated at compile time")?
+            text.label = "addresses are not known at compile time"
+            text.help = Some(
+                "comptime pointers are handles into comptime memory, not numbers: they convert only to pointers to the same type",
+            )
+        },
+        .Extern(_) => {
+            put(out, "compile-time code cannot call an `extern` function")?
+            text.label = "an `extern` call"
+        },
+        .Union => {
+            put(out, "compile-time code cannot create a value of a union")?
+            text.label = "a union value"
+            text.help = Some(
+                "reading a union member is `unsafe` (spec 7.1), which compile-time code cannot check; build the union at run time",
+            )
+        },
+        .Result(fault) => {
+            put(
+                out,
+                match fault {
+                    .Uninit => "the result of this evaluation holds a value that was never written",
+                    .Invalid => "the result of this evaluation holds a value its type does not have",
+                    .Dangling => "the result of this evaluation points to memory that is gone when the evaluation ends",
+                    .RawPointer => "the result of this evaluation holds a raw pointer, which cannot be used at run time",
+                    .Mutable => "the result of this evaluation holds a `&mut` or `[]mut` into compile-time memory, which is read-only at run time",
+                    .View => "the result of this evaluation holds a `dyn` view, which is gone at run time",
+                    .Linear => "the result of a compile-time evaluation may not be linear",
+                    .Cycle => "the result of this evaluation holds a reference that reaches itself",
+                    .Overlap => "the result of this evaluation holds references to overlapping parts of one object",
+                },
+            )?
+            text.label = "cannot be a constant"
+        },
+        .Host(_) => {},
+    }
+    Ok()
+}

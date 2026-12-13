@@ -1,0 +1,805 @@
+// sema.tt.dump: the text form of a typed tree, for the tests of checking.
+//
+// Exports, each imported by name (`import sema.tt.dump.dump`): `dump`, `Options`.
+//
+// One direction only: nothing reads it back.  A fixture of the checker is source in, this text
+// out.  The text names no id of the session: types and values are in the text form of
+// `types.text`, declarations are paths, and what a tree numbers itself (locals `%N`, loops `LN`,
+// bodies `bN`, decisions `dN`, sources `#N`) is numbered in the order the checker made it, which
+// is a function of the source.
+//
+//     body b0 fn app.m::add: fn(i32, i32) i32
+//       params: %0 %1
+//       block : i32
+//         let %2 : void
+//           binary add : i32
+//             load copy : i32
+//               local %0 : i32
+//             load copy : i32
+//               local %1 : i32
+//         tail: load copy : i32
+//           local %2 : i32
+//     locals
+//       %0 a: i32 param
+//       %1 b: i32 param
+//       %2 sum: i32 named
+//
+// A line is a node: an optional label (the role of the node in its parent, where the position
+// alone would not say it: `tail:`, `else:`, a part's slot), the kind's word, what the kind holds
+// besides its children, ` : ` and the type.  Children follow, two columns in, in the order they
+// are evaluated.  A pattern is written on the line of its site; a site's decision follows its
+// other children as lines `dN kind`, and a decision reached a second time is `goto dN`.  With
+// `Options.origins` every node line ends in ` @N` (the syntax node's offset in its item) or
+// ` @#S.N` for a node of expansion `S`; a node without syntax has none.
+
+import base.ctx.Ctx
+import base.decl.Decls
+import base.stop.Stop
+import cir.inst.BorrowKind
+import cir.scan.push_u128
+import sema.builtin.builtins.row as builtin_row
+import sema.builtin.intrinsic_rows.row as intrinsic_row
+import sema.tt.ids.BodyId
+import sema.tt.ids.DecId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.ids.PatId
+import sema.tt.ids.SourceId
+import sema.tt.kit.add_tree
+import sema.tt.kit.pick_tree
+import sema.tt.node.Aggregate
+import sema.tt.node.Call
+import sema.tt.node.Convert
+import sema.tt.node.Node
+import sema.tt.pat.Pat
+import sema.tt.tree.Tree
+import std.testing
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.pool.Pool
+import types.text.Printer
+
+/// What a dump shows beyond the tree's shape.
+pub const Options = struct {
+    /// The syntax node of every record: for tests of what a node is attributed to.
+    pub origins: bool = false,
+}
+
+const INDENT: []u8 = "  "
+
+// The role of a line in its parent.
+const Label = enum {
+    None,
+    Text([]u8),
+    /// A part of an aggregate: its slot.
+    Slot(u32),
+    /// An arm of a `Switch`: its variant.
+    Variant(u32),
+    /// An arm of a `SwitchInt`: its bounds.
+    Range(ValueId, ValueId),
+    /// An arm of a `Match`: its position and pattern.
+    Arm(u32, PatId),
+}
+
+// What a line shows.
+const What = enum {
+    Node(NodeId),
+    Dec(DecId),
+}
+
+// A line still to write.
+const Work = struct {
+    what: What,
+    depth: u32,
+    label: Label,
+}
+
+// A piece of a pattern still to write.
+const Piece = enum {
+    Pat(PatId),
+    Text([]u8),
+    Number(u32),
+}
+
+/// Appends the text form of `tree` to `out`.
+pub fn dump(
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+    tree: &Tree,
+    options: Options,
+    out: &mut List(u8),
+) Stop!void {
+    let alloc = ctx.alloc()
+    var dumper = Dumper {
+        ctx,
+        decls,
+        words: Printer.init(ctx, pool, decls),
+        options,
+        stack: List(Work).init(alloc),
+        pending: List(Work).init(alloc),
+        pieces: List(Piece).init(alloc),
+        shown: List(bool).init(alloc),
+    }
+    defer dumper.deinit()
+    for _ in 0..tree.decision_ids().len { dumper.shown.push(false)? }
+    for body in tree.body_ids().iter() { dumper.body(tree, body, out)? }
+    dumper.locals(tree, out)?
+    dumper.sources(tree, out)?
+    dumper.refs(tree, out)
+}
+
+fn text(out: &mut List(u8), words: []u8) Stop!void {
+    out.extend_from_slice(words)?
+    Ok()
+}
+
+fn number(out: &mut List(u8), value: u32) Stop!void {
+    push_u128(out, value as u128)?
+    Ok()
+}
+
+// ` WORD` when `set`.
+fn mark(out: &mut List(u8), set: bool, word: []u8) Stop!void {
+    if set {
+        text(out, " ")?
+        text(out, word)?
+    }
+    Ok()
+}
+
+fn local(out: &mut List(u8), id: LocalId) Stop!void {
+    text(out, "%")?
+    number(out, id.raw())
+}
+
+fn borrow_word(kind: BorrowKind) []u8 {
+    match kind {
+        .Shared => "shared",
+        .Exclusive => "mut",
+        .Reserved => "reserved",
+    }
+}
+
+// The state of one dump: the lines still to write and the decisions already written.
+const Dumper = linear struct {
+    ctx: &Ctx,
+    decls: &Decls,
+    words: Printer,
+    options: Options,
+    stack: List(Work),
+    // The children of the line being written, in order, before they go onto the stack.
+    pending: List(Work),
+    pieces: List(Piece),
+    shown: List(bool),
+
+    fn deinit(self: Dumper) void {
+        let Dumper { stack, pending, pieces, shown, .. } = self
+        stack.deinit()
+        pending.deinit()
+        pieces.deinit()
+        shown.deinit()
+    }
+
+    fn ty(self: &Dumper, out: &mut List(u8), ty: TypeId) Stop!void {
+        self.words.write_type(out, ty)
+    }
+
+    fn value(self: &Dumper, out: &mut List(u8), value: ValueId) Stop!void {
+        self.words.write_value(out, value)
+    }
+
+    // ---- sections
+
+    fn body(self: &mut Dumper, tree: &Tree, id: BodyId, out: &mut List(u8)) Stop!void {
+        let body = tree.body(id)
+        text(out, "body b")?
+        number(out, id.raw())?
+        text(out, " ")?
+        self.value(out, body.name)?
+        if body.closure is Some(closure) {
+            text(out, " of ")?
+            self.ty(out, closure)?
+        }
+        text(out, "\n")?
+        text(out, INDENT)?
+        text(out, "params:")?
+        for param in body.params.iter() {
+            text(out, " ")?
+            local(out, param)?
+        }
+        text(out, "\n")?
+        self.stack.push(Work { what: .Node(body.root), depth: 1, label: .None })?
+        while self.stack.pop() is Some(work) {
+            self.ctx.check()?
+            self.line(tree, &work, out)?
+        }
+        Ok()
+    }
+
+    fn locals(self: &Dumper, tree: &Tree, out: &mut List(u8)) Stop!void {
+        text(out, "locals\n")?
+        for id in tree.local_ids().iter() {
+            let it = tree.local(id)
+            text(out, INDENT)?
+            local(out, id)?
+            text(out, " ")?
+            text(out, if it.name is Some(name) { self.ctx.symbols.text(name) } else { "_" })?
+            text(out, ": ")?
+            self.ty(out, it.ty)?
+            text(out, " ")?
+            text(out, it.kind.text())?
+            mark(out, it.mutable, "var")?
+            self.origin(out, it.origin())?
+            text(out, "\n")?
+        }
+        Ok()
+    }
+
+    fn sources(self: &Dumper, tree: &Tree, out: &mut List(u8)) Stop!void {
+        if tree.source_count() == 1 { return Ok() }
+        text(out, "sources\n")?
+        for raw in 1..tree.source_count() {
+            let Some(id) = SourceId.try_from(raw.truncate(u16)) else { continue }
+            let Some(source) = tree.source(id) else { continue }
+            text(out, INDENT)?
+            text(out, "#")?
+            number(out, id.raw() as u32)?
+            text(out, " ")?
+            self.decls.write_path(source.macro_decl, self.ctx.symbols, out)?
+            text(out, " at ")?
+            self.place(out, source.site)?
+            text(out, "\n")?
+        }
+        Ok()
+    }
+
+    fn refs(self: &Dumper, tree: &Tree, out: &mut List(u8)) Stop!void {
+        if tree.refs().len == 0 { return Ok() }
+        text(out, "refs\n")?
+        for reference in tree.refs() {
+            text(out, INDENT)?
+            self.place(out, reference.origin)?
+            text(out, " ->")?
+            match reference.target {
+                .Decl(decl) => {
+                    text(out, " decl ")?
+                    self.decls.write_path(decl, self.ctx.symbols, out)?
+                },
+                .Local(id) => {
+                    text(out, " ")?
+                    local(out, id)?
+                },
+                .Field(member) => self.member(out, " field ", member.ty, member.index)?,
+                .Variant(member) => self.member(out, " variant ", member.ty, member.index)?,
+                .Type(ty) => {
+                    text(out, " type ")?
+                    self.ty(out, ty)?
+                },
+            }
+            text(out, "\n")?
+        }
+        Ok()
+    }
+
+    fn member(self: &Dumper, out: &mut List(u8), word: []u8, ty: TypeId, index: u32) Stop!void {
+        text(out, word)?
+        self.ty(out, ty)?
+        text(out, ".")?
+        number(out, index)
+    }
+
+    // `@N` or `@#S.N`; `@-` for a record without syntax.
+    fn place(self: &Dumper, out: &mut List(u8), origin: Origin) Stop!void {
+        let Some(syntax) = origin.syntax else { return text(out, "@-") }
+        text(out, "@")?
+        if origin.source.raw() != 0 {
+            text(out, "#")?
+            number(out, origin.source.raw() as u32)?
+            text(out, ".")?
+        }
+        number(out, syntax.raw())
+    }
+
+    fn origin(self: &Dumper, out: &mut List(u8), origin: Origin) Stop!void {
+        if self.options.origins and origin.syntax is Some(_) {
+            text(out, " ")?
+            self.place(out, origin)?
+        }
+        Ok()
+    }
+
+    // ---- lines
+
+    fn line(self: &mut Dumper, tree: &Tree, work: &Work, out: &mut List(u8)) Stop!void {
+        for _ in 0..work.depth { text(out, INDENT)? }
+        self.label(tree, work.label, out)?
+        self.pending.clear()
+        match work.what {
+            .Node(id) => {
+                let node = tree.node(id)
+                text(out, node.kind().text())?
+                self.head(tree, &node, out)?
+                text(out, " : ")?
+                self.ty(out, tree.ty(id))?
+                self.origin(out, tree.origin(id))?
+                self.children(&node)?
+            },
+            .Dec(id) => self.decision(tree, id, out)?,
+        }
+        text(out, "\n")?
+        while self.pending.pop() is Some(child) {
+            self.stack.push(Work { what: child.what, depth: work.depth + 1, label: child.label })?
+        }
+        Ok()
+    }
+
+    fn label(self: &mut Dumper, tree: &Tree, label: Label, out: &mut List(u8)) Stop!void {
+        match label {
+            .None => return Ok(),
+            .Text(words) => text(out, words)?,
+            .Slot(slot) => number(out, slot)?,
+            .Variant(variant) => number(out, variant)?,
+            .Range(lo, hi) => {
+                self.value(out, lo)?
+                text(out, "..=")?
+                self.value(out, hi)?
+            },
+            .Arm(position, pat) => {
+                text(out, "arm ")?
+                number(out, position)?
+                text(out, " ")?
+                self.pattern(tree, pat, out)?
+            },
+        }
+        text(out, ": ")
+    }
+
+    fn child(self: &mut Dumper, id: NodeId) Stop!void { self.labelled(.None, id) }
+
+    fn labelled(self: &mut Dumper, label: Label, id: NodeId) Stop!void {
+        self.pending.push(Work { what: .Node(id), depth: 0, label })?
+        Ok()
+    }
+
+    fn optional(self: &mut Dumper, word: []u8, id: ?NodeId) Stop!void {
+        if id is Some(node) { self.labelled(.Text(word), node)? }
+        Ok()
+    }
+
+    fn decide(self: &mut Dumper, label: Label, id: DecId) Stop!void {
+        self.pending.push(Work { what: .Dec(id), depth: 0, label })?
+        Ok()
+    }
+
+    // What a node line shows after the kind's word.
+    fn head(self: &mut Dumper, tree: &Tree, node: &Node, out: &mut List(u8)) Stop!void {
+        match *node {
+            .Local(id) => {
+                text(out, " ")?
+                local(out, id)
+            },
+            .Capture(index) => self.count(out, " ", index),
+            .Static(v) => self.constant(out, v.value),
+            .Field(v) => self.count(out, " .", v.index),
+            .Payload(v) => {
+                self.count(out, " #", v.variant)?
+                self.count(out, ".", v.index)
+            },
+            .Const(v) => self.constant(out, v.value),
+            .Deref(v) => mark(out, v.implicit, "implicit"),
+            .Load(v) => mark(out, true, v.mode.text()),
+            .Borrow(v) => {
+                mark(out, true, borrow_word(v.kind))?
+                mark(out, v.implicit, "implicit")
+            },
+            .RawAddr(v) => mark(out, v.mutable, "mut"),
+            .SliceOf(v) => {
+                mark(out, true, borrow_word(v.kind))?
+                mark(out, v.inclusive, "inclusive")
+            },
+            .Unary(v) => mark(out, true, v.op.text()),
+            .Binary(v) => mark(out, true, v.op.text()),
+            .Convert(v) => self.conversion(&v, out),
+            .Call(v) => self.callee(&v, out),
+            .ViewConst(v) => self.count(out, " ", v.slot),
+            .BoundConst(slot) => self.count(out, " ", slot),
+            .DuckMember(v) => mark(out, true, self.ctx.symbols.text(v.name)),
+            .Aggregate(v) => self.aggregate(&v, out),
+            _ => self.control_head(tree, node, out),
+        }
+    }
+
+    fn control_head(self: &mut Dumper, tree: &Tree, node: &Node, out: &mut List(u8)) Stop!void {
+        match *node {
+            .Block(v) => mark(out, v.is_unsafe, "unsafe"),
+            .Test(v) => self.site(tree, v.subject, Some(v.pat), out),
+            .Match(v) => self.site(tree, v.subject, None, out),
+            .Loop(v) => self.count(out, " L", v.label.raw()),
+            .ForRange(v) => {
+                self.count(out, " L", v.label.raw())?
+                text(out, " ")?
+                local(out, v.counter)?
+                mark(out, v.inclusive, "inclusive")
+            },
+            .Break(v) => self.count(out, " L", v.label.raw()),
+            .Continue(label) => self.count(out, " L", label.raw()),
+            .Try(v) => self.bound_local(out, "", v.failure),
+            .Let(v) => self.bound_local(out, "", Some(v.local)),
+            .LetPat(v) => {
+                self.site(tree, v.subject, Some(v.pat), out)?
+                self.bound_local(out, " other", v.other)
+            },
+            .AssignOp(v) => mark(out, true, v.op.text()),
+            .Defer(v) => mark(out, v.on_error, "on_error"),
+            _ => Ok(),
+        }
+    }
+
+    fn count(self: &Dumper, out: &mut List(u8), before: []u8, value: u32) Stop!void {
+        text(out, before)?
+        number(out, value)
+    }
+
+    fn constant(self: &Dumper, out: &mut List(u8), value: ValueId) Stop!void {
+        text(out, " ")?
+        self.value(out, value)
+    }
+
+    // `WORD %N` for a local that is there.
+    fn bound_local(self: &Dumper, out: &mut List(u8), word: []u8, id: ?LocalId) Stop!void {
+        let Some(bound) = id else { return Ok() }
+        text(out, word)?
+        text(out, " ")?
+        local(out, bound)
+    }
+
+    // ` %SUBJECT` and, for a site with one pattern, ` is PATTERN`.
+    fn site(
+        self: &mut Dumper,
+        tree: &Tree,
+        subject: LocalId,
+        pat: ?PatId,
+        out: &mut List(u8),
+    ) Stop!void {
+        text(out, " ")?
+        local(out, subject)?
+        if pat is Some(written) {
+            text(out, " is ")?
+            self.pattern(tree, written, out)?
+        }
+        Ok()
+    }
+
+    fn conversion(self: &Dumper, v: &Convert, out: &mut List(u8)) Stop!void {
+        text(out, " ")?
+        match v.conv {
+            .Cast(kind) => text(out, kind.text())?,
+            .ToOption => text(out, "to_option")?,
+            .ErrWiden => text(out, "err_widen")?,
+            .ResultWiden => text(out, "result_widen")?,
+            .MakeView(concrete) => {
+                text(out, "make_view ")?
+                self.ty(out, concrete)?
+            },
+            .ViewUpcast => text(out, "view_upcast")?,
+            .Never => text(out, "never")?,
+            .DropPromise => text(out, "drop_promise")?,
+        }
+        mark(out, v.implicit, "implicit")
+    }
+
+    fn callee(self: &Dumper, v: &Call, out: &mut List(u8)) Stop!void {
+        match v.callee {
+            .Fn(target) => {
+                text(out, " ")?
+                self.value(out, target)?
+            },
+            .Value(_) => text(out, " value")?,
+            .View(method) => {
+                self.count(out, " view ", method.slot)?
+                text(out, " ")?
+                self.ty(out, method.sig)?
+            },
+            .Bound(method) => {
+                self.count(out, " bound ", method.slot)?
+                text(out, " ")?
+                self.ty(out, method.sig)?
+            },
+            .Duck(name) => {
+                text(out, " duck ")?
+                text(out, self.ctx.symbols.text(name))?
+            },
+            .Op(op) => {
+                text(out, " op ")?
+                text(out, op.text())?
+            },
+            .Intrinsic(row) => {
+                text(out, " intrinsic ")?
+                text(out, intrinsic_row(row).name)?
+            },
+            .Builtin(row) => {
+                text(out, " builtin ")?
+                text(out, builtin_row(row).name)?
+            },
+            .Inline(form) => self.count(out, " inline ", form as u32)?,
+        }
+        mark(out, v.spawn, "spawn")
+    }
+
+    fn aggregate(self: &Dumper, v: &Aggregate, out: &mut List(u8)) Stop!void {
+        match v.kind {
+            .Struct => text(out, " struct"),
+            .Tuple => text(out, " tuple"),
+            .Array => text(out, " array"),
+            .Case(variant) => self.count(out, " case ", variant),
+            .Union => text(out, " union"),
+            .Closure(body) => self.count(out, " closure b", body.raw()),
+        }
+    }
+
+    // The children of a node line, in the order they are evaluated.
+    fn children(self: &mut Dumper, node: &Node) Stop!void {
+        match *node {
+            .Local(_) | .Capture(_) | .Static(_) | .Const(_) | .BoundConst(_) => Ok(),
+            .Field(v) => self.child(v.base),
+            .Payload(v) => self.child(v.base),
+            .Index(v) => self.pair(v.base, v.index),
+            .Deref(v) => self.child(v.base),
+            .Temp(value) => self.child(value),
+            .Load(v) => self.child(v.place),
+            .Borrow(v) => self.child(v.place),
+            .RawAddr(v) => self.child(v.place),
+            .SliceOf(v) => {
+                self.child(v.place)?
+                self.optional("lo", v.lo)?
+                self.optional("hi", v.hi)
+            },
+            .Len(place) => self.child(place),
+            .Unary(v) => self.child(v.operand),
+            .Binary(v) => self.pair(v.lhs, v.rhs),
+            .And(v) => self.pair(v.lhs, v.rhs),
+            .Or(v) => self.pair(v.lhs, v.rhs),
+            .Convert(v) => self.child(v.operand),
+            .Call(v) => {
+                if v.callee is .Value(callee) { self.labelled(.Text("callee"), callee)? }
+                for arg in v.args { self.child(arg)? }
+                Ok()
+            },
+            .ViewConst(v) => self.child(v.view),
+            .DuckMember(v) => self.optional("of", v.base),
+            .Aggregate(v) => {
+                for part in v.parts { self.labelled(.Slot(part.slot), part.value)? }
+                Ok()
+            },
+            .Repeat(element) => self.child(element),
+            _ => self.control_children(node),
+        }
+    }
+
+    fn pair(self: &mut Dumper, first: NodeId, second: NodeId) Stop!void {
+        self.child(first)?
+        self.child(second)
+    }
+
+    fn control_children(self: &mut Dumper, node: &Node) Stop!void {
+        match *node {
+            .Block(v) => {
+                for stmt in v.stmts { self.child(stmt)? }
+                self.optional("tail", v.tail)
+            },
+            .If(v) => {
+                self.child(v.cond)?
+                self.labelled(.Text("then"), v.then)?
+                self.optional("else", v.otherwise)
+            },
+            .Test(v) => {
+                self.child(v.scrutinee)?
+                self.decide(.None, v.decision)
+            },
+            .Match(v) => {
+                self.child(v.scrutinee)?
+                for (position, arm) in v.arms.enumerate() {
+                    self.labelled(.Arm(position.truncate(u32), arm.pat), arm.body)?
+                }
+                self.decide(.None, v.decision)
+            },
+            .Loop(v) => self.child(v.body),
+            .ForRange(v) => {
+                self.pair(v.lo, v.hi)?
+                self.child(v.body)
+            },
+            .Break(v) => self.optional("value", v.value),
+            .Return(value) => self.optional("value", value),
+            .Try(v) => {
+                self.child(v.operand)?
+                self.labelled(.Text("exit"), v.exit)
+            },
+            .OrElse(v) => self.pair(v.operand, v.alt),
+            .Let(v) => self.child(v.init),
+            .LetPat(v) => {
+                self.child(v.scrutinee)?
+                self.decide(.None, v.decision)?
+                self.optional("else", v.otherwise)
+            },
+            .Assign(v) => self.pair(v.place, v.value),
+            .AssignOp(v) => self.pair(v.place, v.value),
+            .Defer(v) => self.child(v.body),
+            _ => Ok(),
+        }
+    }
+
+    // A decision line and its children; `goto dN` for one already written.
+    fn decision(self: &mut Dumper, tree: &Tree, id: DecId, out: &mut List(u8)) Stop!void {
+        let seen = self.shown.get_mut(id.raw() as usize)
+        if seen is Some(flag) {
+            if *flag {
+                text(out, "goto d")?
+                return number(out, id.raw())
+            }
+            *flag = true
+        }
+        let decision = tree.decision(id)
+        text(out, "d")?
+        number(out, id.raw())?
+        text(out, " ")?
+        text(out, decision.kind().text())?
+        match decision {
+            .Switch(v) => {
+                self.labelled(.Text("on"), v.place)?
+                for arm in v.arms { self.decide(.Variant(arm.variant), arm.then)? }
+                if v.default is Some(default) { self.decide(.Text("else"), default)? }
+            },
+            .SwitchInt(v) => {
+                self.labelled(.Text("on"), v.place)?
+                for arm in v.arms { self.decide(.Range(arm.lo, arm.hi), arm.then)? }
+                self.decide(.Text("else"), v.default)?
+            },
+            .Guard(v) => {
+                self.labelled(.Text("if"), v.cond)?
+                self.decide(.Text("yes"), v.yes)?
+                self.decide(.Text("no"), v.no)?
+            },
+            .Leaf(v) => {
+                self.count(out, " arm ", v.arm)?
+                for binding in v.lets { self.child(binding)? }
+            },
+            .Fail => {},
+        }
+        Ok()
+    }
+
+    // ---- patterns, on one line
+
+    fn pattern(self: &mut Dumper, tree: &Tree, root: PatId, out: &mut List(u8)) Stop!void {
+        self.pieces.clear()
+        self.pieces.push(.Pat(root))?
+        while self.pieces.pop() is Some(piece) {
+            match piece {
+                .Text(words) => text(out, words)?,
+                .Number(value) => number(out, value)?,
+                .Pat(id) => self.pattern_piece(tree, id, out)?,
+            }
+        }
+        Ok()
+    }
+
+    // Writes what pattern `id` begins with and leaves the rest, last first, on `pieces`.
+    fn pattern_piece(self: &mut Dumper, tree: &Tree, id: PatId, out: &mut List(u8)) Stop!void {
+        match tree.pat(id) {
+            .Wild => text(out, "_"),
+            .Bind(v) => {
+                local(out, v.local)?
+                mark(out, true, v.mode.text())
+            },
+            .Value(v) => {
+                text(out, "= ")?
+                self.value(out, v.value)
+            },
+            .Bytes(value) => {
+                text(out, "bytes ")?
+                self.value(out, value)
+            },
+            .Range(v) => {
+                self.value(out, v.lo)?
+                text(out, "..=")?
+                self.value(out, v.hi)
+            },
+            .Case(v) => {
+                self.count(out, "case ", v.variant)?
+                if v.pats.len == 0 { return Ok() }
+                self.list("(", v.pats, ", ", ")")
+            },
+            .Tuple(pats) => self.list("(", pats, ", ", ")"),
+            .Struct(v) => {
+                self.pieces.push(.Text(if v.has_rest { " ..}" } else { "}" }))?
+                var at = v.fields.len
+                while at > 0 {
+                    at -= 1
+                    let Some(field) = v.fields.get(at) else { break }
+                    self.pieces.push(.Pat(field.pat))?
+                    self.pieces.push(.Text(": "))?
+                    self.pieces.push(.Number(field.field))?
+                    self.pieces.push(.Text(if at == 0 { "{." } else { ", ." }))?
+                }
+                if v.fields.len == 0 { text(out, "{")? }
+                Ok()
+            },
+            .Or(pats) => self.list("", pats, " | ", ""),
+            .Deref(inner) => {
+                text(out, "deref ")?
+                self.pieces.push(.Pat(inner))?
+                Ok()
+            },
+            .Error => text(out, "error"),
+        }
+    }
+
+    // Leaves `open`, the patterns separated by `between`, and `close` on `pieces`.
+    fn list(self: &mut Dumper, open: []u8, pats: []PatId, between: []u8, close: []u8) Stop!void {
+        self.pieces.push(.Text(close))?
+        var at = pats.len
+        while at > 0 {
+            at -= 1
+            let Some(pat) = pats.get(at) else { break }
+            self.pieces.push(.Pat(*pat))?
+            self.pieces.push(.Text(if at == 0 { open } else { between }))?
+        }
+        if pats.len == 0 { self.pieces.push(.Text(open))? }
+        Ok()
+    }
+}
+
+const ADD: []u8 = @embed_file("fixtures/dump/add.txt")
+const PICK: []u8 = @embed_file("fixtures/dump/pick.txt")
+const PICK_ORIGINS: []u8 = @embed_file("fixtures/dump/pick_origins.txt")
+
+// The dump of the kit's `add` tree, or of its `pick` tree with references recorded.
+fn dumped(
+    kit: &Kit,
+    ctx: &Ctx,
+    alloc: Allocator,
+    pick: bool,
+    options: Options,
+    out: &mut List(u8),
+) Stop!void {
+    let tree = if pick { pick_tree(kit, ctx, alloc, true)? } else { add_tree(kit, ctx, alloc)? }
+    defer tree.deinit()
+    dump(ctx, &kit.pool, &kit.decls, &tree, options, out)
+}
+
+test "the dump of a straight-line body" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let made = dumped(&kit, &ctx, alloc, false, Options {}, &mut out)
+    _ = ctx.finish()
+    expect made is Ok(_)
+    testing.expect_eq([]u8, ADD, out.as_slice())?
+}
+
+test "the dump of a closure, a match with its decision, an expansion and a reference" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let made = dumped(&kit, &ctx, alloc, true, Options {}, &mut out)
+    _ = ctx.finish()
+    expect made is Ok(_)
+    testing.expect_eq([]u8, PICK, out.as_slice())?
+}
+
+test "with origins every node of syntax ends in its node, an expanded one in its source too" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let made = dumped(&kit, &ctx, alloc, true, Options { origins: true }, &mut out)
+    _ = ctx.finish()
+    expect made is Ok(_)
+    testing.expect_eq([]u8, PICK_ORIGINS, out.as_slice())?
+}

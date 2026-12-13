@@ -46,3 +46,10 @@ Every member computes the same component, so the results agree whatever the entr
 A function's direct error sources and the callees whose sets flow in are part of `checked(function)` (see
 `sema/TODO.md`): the body is checked once, and both `error_set` and `body` read that result.  `error_set`'s
 `recover` walks the strongly connected component over `checked`.
+
+## Decided with the query declarations (this wins over the text above)
+
+The cycle recovery of `error_set` lives in its declaration (`sema/queries/error_set.charmi`), because a stage
+cannot hook into `recover`: it computes the least set over the cycle and reports nothing.  This directory orders
+the members of every set it computes with `error_set.sort_members`, so a set computed here and one recovered
+there are equal byte for byte.

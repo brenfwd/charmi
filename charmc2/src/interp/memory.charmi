@@ -1,0 +1,534 @@
+// interp.memory: the address space of one evaluation.
+//
+// Exports, each imported by name (`import interp.memory.Memory`): `Memory`, `Ptr`, `Object`,
+// `ObjectKind`, `Loaded`, `BASE`.
+//
+// The memory is one arena of bytes with two shadows: a written flag per byte, and the provenance
+// of the pointer stored in each pointer-sized, pointer-aligned word.  An address is an arena
+// offset plus `BASE`, so address 0 is never memory.
+//
+// Blocks.  `alloc_block` hands out a range: its size is rounded up to a power of two from 16 to
+// 4096 bytes, or to a multiple of 4096 above that, and a block is aligned to its rounded size
+// (to 4096 at most, or to the alignment asked when that is larger).  A freed block goes on the
+// free list of its rounded size and is the next one handed out for that size; the lists are
+// threaded through the freed blocks themselves.  So the address of every block is a function of
+// the sequence of allocations and releases the program made, and of nothing else.
+//
+// Objects.  A pointer may reach only an object: a record of a range, whether it may be written
+// and whether it is alive.  A provenance names a record by index and generation; `kill` advances
+// the generation, so a provenance made before never matches again, and the record is reused.
+//
+// Two kinds of access.  `check` validates an access through a pointer and gives the arena
+// offset; the offset functions (`load`, `store`, `move_bytes`, ..) trust their offsets, which come from
+// `check` or from the frame of the running function.
+
+import interp.trap.AccessFault
+import std.math
+import std.mem
+import std.testing
+
+/// The address of the arena's first byte.
+pub const BASE: u64 = 0x1_0000
+
+const MIN_BLOCK: u64 = 16
+const PAGE: u64 = 4096
+// The free lists of the sizes 16, 32, .., 4096.
+const SMALL_CLASSES: usize = 9
+// In a freed block: the next free block's address at offset 0, a large block's size at 8.
+const NEXT_AT: u64 = 0
+const SIZE_AT: u64 = 8
+const INDEX_MASK: u64 = 0xFFFF_FFFF
+
+/// A pointer: an address, and the provenance of the object it was made from (0: none).
+pub const Ptr = struct {
+    pub addr: u64,
+    pub prov: u64,
+
+    /// The null pointer.
+    pub const NULL: Ptr = Ptr { addr: 0, prov: 0 }
+}
+
+/// What an object is.
+pub const ObjectKind = enum(u8) {
+    /// A memory local of a frame.
+    Local,
+    /// A block of the page allocator.
+    Heap,
+    /// A `@comptime_alloc` block.
+    Comptime,
+    /// A frozen value brought in from the pool.
+    Constant,
+    /// The code of a function; `extra` is the interpreter's number for it.
+    Function,
+    /// The table of a view; `extra` is the interpreter's number for it.
+    Table,
+}
+
+/// What a pointer may reach.  24 bytes.
+pub const Object = struct {
+    pub addr: u64,
+    pub size: u64,
+    pub extra: u32,
+    generation: u32,
+    pub kind: ObjectKind,
+    pub alive: bool,
+    pub writable: bool,
+}
+
+/// A scalar read from memory: its bits, the provenance stored with it, and whether every byte
+/// was written.
+pub const Loaded = struct {
+    pub bits: u128,
+    pub prov: u64,
+    pub set: bool,
+}
+
+/// The address space of one evaluation.  Linear: freed with `deinit`.
+pub const Memory = linear struct {
+    bytes: List(u8),
+    init: List(u8),
+    ptrs: List(u64),
+    objects: List(Object),
+    free_objects: List(u32),
+    small_free: [SMALL_CLASSES]u64,
+    large_free: u64,
+    // The first arena offset never handed out.
+    top: u64,
+    // The bytes of a pointer of the target: 4 or 8.
+    word: Range(u64, 4, 9),
+    // The first address a block may not reach: 2^32 for a 4-byte pointer.
+    limit: u64,
+
+    /// An empty address space for a target whose pointers have `word` bytes.
+    pub fn init(alloc: Allocator, word: u32) Memory {
+        Memory {
+            bytes: List(u8).init(alloc),
+            init: List(u8).init(alloc),
+            ptrs: List(u64).init(alloc),
+            objects: List(Object).init(alloc),
+            free_objects: List(u32).init(alloc),
+            small_free: [0u64] ** SMALL_CLASSES,
+            large_free: 0,
+            top: 0,
+            word: if word == 4 { 4 } else { 8 },
+            limit: if word == 4 { 1 << 32 } else { 1 << 47 },
+        }
+    }
+
+    /// Frees the arena.
+    pub fn deinit(self: Memory) void {
+        let Memory {
+            bytes,
+            init,
+            ptrs,
+            objects,
+            free_objects,
+            small_free: _,
+            large_free: _,
+            top: _,
+            word: _,
+            limit: _,
+        } = self
+        bytes.deinit()
+        init.deinit()
+        ptrs.deinit()
+        objects.deinit()
+        free_objects.deinit()
+    }
+
+    /// The bytes of a pointer.
+    pub fn word(self: &Memory) u64 { self.word }
+
+    /// The bytes of the arena in use: the high-water mark of the blocks.
+    pub fn arena_bytes(self: &Memory) u64 { self.top }
+
+    // ---- blocks
+
+    /// A block of at least `size` bytes aligned to `align`, a power of two: its address.  Its
+    /// bytes are unwritten and hold no pointer.  `OutOfMemory` also when the address space of
+    /// the target is used up.
+    pub fn alloc_block(self: &mut Memory, size: u64, align: u64) AllocError!u64 {
+        let rounded = block_size(size, align) ?? return Err(.OutOfMemory)
+        let addr = self.reuse(rounded, align) ?? self.extend(rounded, align)?
+        self.mark(addr - BASE, rounded, false)
+        self.clear_prov(addr - BASE, rounded)
+        Ok(addr)
+    }
+
+    /// Gives back the block at `addr`, which `alloc_block(size, align)` handed out.
+    pub fn free_block(self: &mut Memory, addr: u64, size: u64, align: u64) void {
+        let rounded = block_size(size, align) ?? return
+        let at = addr - BASE
+        if small_class(rounded) is Some(class) {
+            let head = *(self.small_free.get(class) ?? &0)
+            self.put_word(at + NEXT_AT, head)
+            if self.small_free.get_mut(class) is Some(slot) { *slot = addr }
+            return
+        }
+        self.put_word(at + NEXT_AT, self.large_free)
+        self.put_word(at + SIZE_AT, rounded)
+        self.large_free = addr
+    }
+
+    // A free block of exactly `rounded` bytes, aligned to `align`, taken off its list.
+    fn reuse(self: &mut Memory, rounded: u64, align: u64) ?u64 {
+        if small_class(rounded) is Some(class) {
+            let head = *self.small_free.get(class)?
+            if head == 0 { return None }
+            let next = self.get_word(head - BASE + NEXT_AT)
+            if self.small_free.get_mut(class) is Some(slot) { *slot = next }
+            return Some(head)
+        }
+        var before: u64 = 0
+        var at = self.large_free
+        while at != 0 {
+            let next = self.get_word(at - BASE + NEXT_AT)
+            if self.get_word(at - BASE + SIZE_AT) == rounded and at & (align -% 1) == 0 {
+                if before == 0 {
+                    self.large_free = next
+                } else {
+                    self.put_word(before - BASE + NEXT_AT, next)
+                }
+                return Some(at)
+            }
+            before = at
+            at = next
+        }
+        None
+    }
+
+    // A new block of `rounded` bytes at the end of the arena.
+    fn extend(self: &mut Memory, rounded: u64, align: u64) AllocError!u64 {
+        let natural = if rounded < PAGE { rounded } else { PAGE }
+        let step = if align > natural { align } else { natural }
+        // `BASE` is a multiple of every alignment up to 64 KiB; a larger one aligns the address.
+        let start = align_up(self.top + BASE, step) - BASE
+        let end = start.checked_add(rounded) ?? return Err(.OutOfMemory)
+        if end > self.limit - BASE { return Err(.OutOfMemory) }
+        let len = usize.try_from(end) ?? return Err(.OutOfMemory)
+        self.bytes.resize(len, 0)?
+        self.init.resize(len, 0)?
+        self.ptrs.resize(len / (self.word as usize) + 1, 0)?
+        self.top = end
+        Ok(start + BASE)
+    }
+
+    // ---- objects
+
+    /// A new live object over `size` bytes at `addr`: its provenance.
+    pub fn new_object(
+        self: &mut Memory,
+        addr: u64,
+        size: u64,
+        kind: ObjectKind,
+        writable: bool,
+        extra: u32,
+    ) AllocError!u64 {
+        if self.free_objects.pop() is Some(index) {
+            let slot = self.objects.get_mut(index as usize) ?? return Err(.OutOfMemory)
+            let generation = slot.generation
+            *slot = Object { addr, size, extra, generation, kind, alive: true, writable }
+            return Ok(provenance(index, generation))
+        }
+        let index = u32.try_from(self.objects.len()) ?? return Err(.OutOfMemory)
+        self.objects.push(Object { addr, size, extra, generation: 1, kind, alive: true, writable })?
+        Ok(provenance(index, 1))
+    }
+
+    /// The live object `prov` names; `None` when it names none or the object is gone.
+    pub fn object(self: &Memory, prov: u64) ?Object {
+        let index = (prov & INDEX_MASK).checked_sub(1)?
+        let found = self.objects.get(index as usize)?
+        if not found.alive or (found.generation as u64) != prov >> 32 { return None }
+        Some(*found)
+    }
+
+    /// Ends the object `prov` names: no provenance made so far reaches it again.  Its record is
+    /// reused, unless its generations are used up.
+    pub fn kill(self: &mut Memory, prov: u64) void {
+        let Some(index) = (prov & INDEX_MASK).checked_sub(1) else { return }
+        let Some(slot) = self.objects.get_mut(index as usize) else { return }
+        if not slot.alive or (slot.generation as u64) != prov >> 32 { return }
+        slot.alive = false
+        if slot.generation == u32.MAX { return }
+        slot.generation += 1
+        // Losing the record on a failed push only costs its reuse.
+        _ = self.free_objects.push(index.truncate(u32))
+    }
+
+    /// Makes the object `prov` names writable or read-only.
+    pub fn set_writable(self: &mut Memory, prov: u64, writable: bool) void {
+        let Some(index) = (prov & INDEX_MASK).checked_sub(1) else { return }
+        if self.objects.get_mut(index as usize) is Some(slot) { slot.writable = writable }
+    }
+
+    /// Validates an access of `len` bytes through `ptr`: the arena offset of its first byte.  An
+    /// access of no bytes is always valid.
+    pub fn check(self: &Memory, ptr: Ptr, len: u64, write: bool) AccessFault!u64 {
+        if len == 0 { return Ok(ptr.addr.saturating_sub(BASE)) }
+        if ptr.prov == 0 { return Err(if ptr.addr == 0 { .Null } else { .Wild }) }
+        let found = self.object(ptr.prov) ?? return Err(.Dead)
+        if ptr.addr < found.addr { return Err(.Outside) }
+        let end = (ptr.addr - found.addr).checked_add(len) ?? return Err(.Outside)
+        if end > found.size { return Err(.Outside) }
+        if write and not found.writable { return Err(.ReadOnly) }
+        Ok(ptr.addr - BASE)
+    }
+
+    // ---- access by arena offset
+
+    /// The `len` (1 to 16) bytes at `at` as a little-endian number, with the provenance stored
+    /// there when `len` is a pointer's size, and whether all of them were written.
+    pub fn load(self: &Memory, at: u64, len: u64) Loaded {
+        let from = at as usize
+        let Some(bytes) = self.bytes.as_slice().slice(from, from + (len as usize)) else {
+            return Loaded { bits: 0, prov: 0, set: false }
+        }
+        var bits: u128 = 0
+        var shift: u128 = 0
+        for byte in bytes {
+            bits |= (byte as u128).shl_wrapping(shift)
+            shift += 8
+        }
+        let prov = if len == self.word { self.prov_at(at) } else { 0 }
+        Loaded { bits, prov, set: self.is_set(at, len) }
+    }
+
+    /// Writes the low `len` (1 to 16) bytes of `bits` at `at`; a pointer stored whole there
+    /// before is no pointer any more.
+    pub fn store(self: &mut Memory, at: u64, len: u64, bits: u128) void {
+        let from = at as usize
+        let to = from + (len as usize)
+        if self.bytes.as_mut_slice().slice_mut(from, to) is Some(bytes) {
+            var rest = bits
+            for i in 0..bytes.len {
+                bytes[i] = rest.truncate(u8)
+                rest >>= 8
+            }
+        }
+        if self.init.as_mut_slice().slice_mut(from, to) is Some(flags) { mem.set(u8, flags, 1) }
+        self.clear_prov(at, len)
+    }
+
+    /// Writes the pointer `ptr` at `at`.  Its provenance is kept only at a pointer-aligned
+    /// offset.
+    pub fn store_ptr(self: &mut Memory, at: u64, ptr: Ptr) void {
+        self.store(at, self.word, ptr.addr as u128)
+        if at % self.word != 0 { return }
+        if self.ptrs.get_mut((at / self.word) as usize) is Some(slot) { *slot = ptr.prov }
+    }
+
+    /// The provenance of the pointer stored at `at`; 0 when there is none.
+    pub fn prov_at(self: &Memory, at: u64) u64 {
+        if at % self.word != 0 { return 0 }
+        *(self.ptrs.get((at / self.word) as usize) ?? &0)
+    }
+
+    /// True when every one of the `len` bytes at `at` was written.
+    pub fn is_set(self: &Memory, at: u64, len: u64) bool {
+        let from = at as usize
+        let Some(flags) = self.init.as_slice().slice(from, from + (len as usize)) else {
+            return false
+        }
+        for flag in flags { if flag == 0 { return false } }
+        true
+    }
+
+    /// Marks the `len` bytes at `at` written or unwritten.
+    pub fn mark(self: &mut Memory, at: u64, len: u64, set: bool) void {
+        let from = at as usize
+        if self.init.as_mut_slice().slice_mut(from, from + (len as usize)) is Some(flags) {
+            mem.set(u8, flags, if set { 1 } else { 0 })
+        }
+    }
+
+    /// Sets the `len` bytes at `at` to `byte`, written and without pointers.
+    pub fn fill(self: &mut Memory, at: u64, len: u64, byte: u8) void {
+        let from = at as usize
+        if self.bytes.as_mut_slice().slice_mut(from, from + (len as usize)) is Some(bytes) {
+            mem.set(u8, bytes, byte)
+        }
+        self.mark(at, len, true)
+        self.clear_prov(at, len)
+    }
+
+    /// The `len` bytes at `at`.
+    pub fn bytes(self: &Memory, at: u64, len: u64) []u8 {
+        let from = at as usize
+        self.bytes.as_slice().slice(from, from + (len as usize)) ?? &[]
+    }
+
+    /// Writes `data` at `at`, written and without pointers.
+    pub fn write(self: &mut Memory, at: u64, data: []u8) void {
+        let from = at as usize
+        if self.bytes.as_mut_slice().slice_mut(from, from + data.len) is Some(bytes) {
+            _ = mem.copy(u8, bytes, data)
+        }
+        self.mark(at, data.len as u64, true)
+        self.clear_prov(at, data.len as u64)
+    }
+
+    /// Copies `len` bytes from `src` to `dst` with their written flags and the pointers stored
+    /// whole in them; the ranges may overlap.
+    pub fn move_bytes(self: &mut Memory, dst: u64, src: u64, len: u64) void {
+        if len == 0 or dst == src { return }
+        move_within(&mut self.bytes, dst, src, len)
+        move_within(&mut self.init, dst, src, len)
+        self.copy_prov(dst, src, len)
+    }
+
+    // The pointers stored whole in the source range go with it, where source and destination
+    // are aligned alike; every other word the destination touches holds no pointer afterwards.
+    fn copy_prov(self: &mut Memory, dst: u64, src: u64, len: u64) void {
+        let word = self.word
+        if dst % word != src % word {
+            self.clear_prov(dst, len)
+            return
+        }
+        // The first whole word of each range, and how many whole words there are.
+        let lead = (word - src % word) % word
+        if lead > 0 { self.clear_prov(dst, if lead < len { lead } else { len }) }
+        if len < lead + word {
+            self.clear_prov(dst, len)
+            return
+        }
+        let count = (len - lead) / word
+        if count * word + lead < len { self.clear_prov(dst + lead + count * word, 1) }
+        let from = ((src + lead) / word) as usize
+        let to = ((dst + lead) / word) as usize
+        // Backwards when the destination is above the source, so an overlap is read first.
+        for step in 0..(count as usize) {
+            let k = if to > from { (count as usize) - 1 - step } else { step }
+            let prov = *(self.ptrs.get(from + k) ?? &0)
+            if self.ptrs.get_mut(to + k) is Some(slot) { *slot = prov }
+        }
+    }
+
+    /// Forgets the pointers stored in the words the `len` bytes at `at` touch.
+    pub fn clear_prov(self: &mut Memory, at: u64, len: u64) void {
+        if len == 0 { return }
+        let first = (at / self.word) as usize
+        let last = ((at + len - 1) / self.word) as usize
+        if self.ptrs.as_mut_slice().slice_mut(first, last + 1) is Some(words) {
+            mem.set(u64, words, 0)
+        }
+    }
+
+    // The 8 bytes at `at` as a number: a link of a free list.
+    fn get_word(self: &Memory, at: u64) u64 {
+        math.load_le(u64, self.bytes.as_slice(), at as usize) ?? 0
+    }
+
+    fn put_word(self: &mut Memory, at: u64, value: u64) void {
+        _ = math.store_le(u64, self.bytes.as_mut_slice(), at as usize, value)
+    }
+}
+
+// Moves `len` items of `list` from `src` to `dst`; the ranges may overlap.
+fn move_within(list: &mut List(u8), dst: u64, src: u64, len: u64) void {
+    let n = len as usize
+    let (low, high) = if dst < src {
+        (dst as usize, src as usize)
+    } else {
+        (src as usize, dst as usize)
+    }
+    if high - low >= n {
+        // Disjoint: one half holds the source, the other the destination.
+        let Some((head, tail)) = list.split_at_mut(high) else { return }
+        let Some(lower) = head.slice_mut(low, low + n) else { return }
+        let Some(upper) = tail.slice_mut(0, n) else { return }
+        if dst < src { _ = mem.copy(u8, lower, upper) } else { _ = mem.copy(u8, upper, lower) }
+        return
+    }
+    let items = list.as_mut_slice()
+    for step in 0..n {
+        let k = if dst > src { n - 1 - step } else { step }
+        let item = *(items.get((src as usize) + k) ?? &0)
+        if items.get_mut((dst as usize) + k) is Some(slot) { *slot = item }
+    }
+}
+
+// The provenance of object `index` at `generation`.
+fn provenance(index: u32, generation: u32) u64 { (generation as u64) << 32 | ((index as u64) + 1) }
+
+fn align_up(value: u64, align: u64) u64 { (value + align - 1) & ~(align - 1) }
+
+// The size of the block that holds `size` bytes aligned to `align`; `None` when it has none.
+fn block_size(size: u64, align: u64) ?u64 {
+    var need = if size > align { size } else { align }
+    if need < MIN_BLOCK { need = MIN_BLOCK }
+    if need > 1 << 46 { return None }
+    if need <= PAGE { return math.next_power_of_two(u64, need) }
+    Some(align_up(need, PAGE))
+}
+
+// The free list of blocks of `rounded` bytes, for the sizes up to a page.
+fn small_class(rounded: u64) ?usize {
+    if rounded > PAGE { return None }
+    Some((math.trailing_zeros(u64, rounded) as usize).saturating_sub(4))
+}
+
+test "a block is reused by the next allocation of its size, and its bytes come back unwritten" (
+    alloc: Allocator,
+) {
+    defer var memory = Memory.init(alloc, 8)
+    let first = memory.alloc_block(24, 8)?
+    let second = memory.alloc_block(24, 8)?
+    testing.expect_eq(BASE, first)?
+    testing.expect_eq(BASE + 32, second)?
+    memory.store(first - BASE, 8, 0x1122_3344_5566_7788)
+    expect memory.load(first - BASE, 8).set
+    memory.free_block(first, 24, 8)
+    testing.expect_eq(first, memory.alloc_block(30, 8)?)?
+    expect not memory.load(first - BASE, 8).set
+    let large = memory.alloc_block(10_000, 8)?
+    expect large % PAGE == 0
+    memory.free_block(large, 10_000, 8)
+    testing.expect_eq(large, memory.alloc_block(9_000, 16)?)?
+}
+
+test "a pointer reaches only its live object, inside it, and writes only writable memory" (
+    alloc: Allocator,
+) {
+    defer var memory = Memory.init(alloc, 8)
+    let addr = memory.alloc_block(16, 8)?
+    let prov = memory.new_object(addr, 12, .Heap, true, 0)?
+    let constant = memory.new_object(addr, 12, .Constant, false, 0)?
+    expect memory.check(Ptr { addr, prov }, 12, true) is Ok(0)
+    expect memory.check(Ptr { addr: addr + 8, prov }, 8, false) is Err(AccessFault.Outside)
+    expect memory.check(Ptr { addr: addr - 1, prov }, 1, false) is Err(AccessFault.Outside)
+    expect memory.check(Ptr { addr, prov: constant }, 4, true) is Err(AccessFault.ReadOnly)
+    expect memory.check(Ptr { addr, prov: 0 }, 4, false) is Err(AccessFault.Wild)
+    expect memory.check(Ptr.NULL, 4, false) is Err(AccessFault.Null)
+    expect memory.check(Ptr.NULL, 0, false) is Ok(_)
+    memory.kill(prov)
+    expect memory.check(Ptr { addr, prov }, 1, false) is Err(AccessFault.Dead)
+    let again = memory.new_object(addr, 12, .Heap, true, 0)?
+    expect again != prov
+    expect memory.check(Ptr { addr, prov }, 1, false) is Err(AccessFault.Dead)
+    expect memory.check(Ptr { addr, prov: again }, 1, false) is Ok(0)
+}
+
+test "a copy carries written flags and whole pointers; a partial overwrite drops the pointer" (
+    alloc: Allocator,
+) {
+    defer var memory = Memory.init(alloc, 8)
+    let addr = memory.alloc_block(64, 8)?
+    let at = addr - BASE
+    memory.store_ptr(at + 8, Ptr { addr: 0x1234, prov: 77 })
+    memory.store(at + 16, 2, 0xBEEF)
+    memory.move_bytes(at + 32, at + 8, 12)
+    let moved = memory.load(at + 32, 8)
+    testing.expect_eq(0x1234u128, moved.bits)?
+    testing.expect_eq(77u64, moved.prov)?
+    expect moved.set
+    testing.expect_eq(0xBEEFu128, memory.load(at + 40, 2).bits)?
+    expect not memory.load(at + 40, 4).set
+    memory.store(at + 33, 1, 0)
+    testing.expect_eq(0u64, memory.load(at + 32, 8).prov)?
+    // An overlapping copy reads what was there before it writes.
+    memory.fill(at, 4, 7)
+    memory.store(at + 4, 4, 0x0403_0201)
+    memory.move_bytes(at + 2, at, 8)
+    testing.expect_eq(0x0403_0201_0707_0707u128, memory.load(at + 2, 8).bits)?
+}

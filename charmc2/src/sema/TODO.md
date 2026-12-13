@@ -100,3 +100,8 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
 - The checker's context, and the interface through which `pattern`, `errset` and `closure` call back into the
   checker, live in a directory of their own below them, `sema/ctx` (contract to be written with `body`'s
   design).
+- Every stage reaches two session tables through `Host` (`sema/queries`): the table of pending trees
+  (`pending.Pending`: a typed tree the checker leaves for `body`, freed at the generation's end if not taken) and
+  the parsed-tree cache (`items.ItemSource`: the driver provides the trees the index parsed; they stay, bounded
+  and evictable, across generations; a miss is parsed on a sized job stack, since the parser needs more than a
+  job segment).
