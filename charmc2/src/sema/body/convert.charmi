@@ -31,6 +31,11 @@ import sema.body.numbers.float_text
 import sema.body.numbers.range_text
 import sema.body.numbers.wider
 import sema.body.numbers.write_decimal
+import sema.body.operand.Numbered
+import sema.body.operand.base_class
+import sema.body.operand.classify
+import sema.body.operand.is_unit
+import sema.body.units.formula_help
 import sema.ctx.cx.Cx
 import sema.ctx.cx.Found
 import sema.ctx.expect.Expect
@@ -57,6 +62,7 @@ import types.key.TypeId
 import types.key.U32
 import types.key.U8
 import types.key.ValueId
+import types.key.float_type
 import types.key.int_type
 import types.pool.Pool
 
@@ -66,6 +72,8 @@ pub const IntWords = enum {
     Integer,
     /// A character literal: `char literal U+00E9 does not fit in `i8``.
     Char,
+    /// A constant converted by `as`: worded as `Integer`, with the help of a cast.
+    Cast,
 }
 
 /// The checked node `node`, converted to `want` by the coercion table.
@@ -110,10 +118,80 @@ fn row(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: TypeId) Stop!?
         let (value, decl) = constant_of(cx, node)?
         return Ok(Some(fold_float(cx, at, float_of(cx.ctx(), cx.pool(), value)?, kind, decl)?))
     }
+    if is_number_constant(cx, node, have) and classify(cx, target)? is .Distinct(numbered) {
+        if into_distinct(cx, node, have, &numbered)? is Some(made) { return Ok(Some(made)) }
+    }
     if cast_of(cx, have, target)? is Some(kind) {
         return Ok(Some(implicit(cx, target, .Cast(kind), node)?))
     }
     Ok(None)
+}
+
+/// True for a constant that still takes its type from the context: a `comptime_int`, a
+/// `comptime_float` or a character literal.
+pub fn is_number_constant(cx: &Cx, node: NodeId, have: TypeId) bool {
+    have == COMPTIME_INT or have == COMPTIME_FLOAT or is_char_literal(cx, node, have)
+}
+
+// A literal where a `distinct` type or a product of units is expected (3): a constant of its
+// base, T0401 when it does not fit the base, T1103 for the niche.  `None` when the literal is of
+// the other kind of number than the base (an integer literal for a float base).
+fn into_distinct(
+    @noescape cx: &mut Cx,
+    node: NodeId,
+    have: TypeId,
+    numbered: &Numbered,
+) Stop!?NodeId {
+    let Some(at) = syntax_of(cx, node) else {
+        return Err(cx.ctx().bug("body: a constant without syntax"))
+    }
+    let (value, decl) = constant_of(cx, node)?
+    match (base_class(cx, .Distinct(*numbered)), have == COMPTIME_FLOAT) {
+        (.Int(kind), false) => {
+            let words = if have == COMPTIME_INT { IntWords.Integer } else { IntWords.Char }
+            let made = fold_int_into(cx, at, value, kind, numbered.ty, decl, words)?
+            let Some(niche) = numbered.niche else { return Ok(Some(made)) }
+            let .Const(folded) = cx.tree().node(made) else { return Ok(Some(made)) }
+            if folded.value != niche { return Ok(Some(made)) }
+            report_niche(cx, at, niche, numbered.ty)?
+            Ok(Some(cx.error_node(at)?))
+        },
+        (.Float(kind), true) => {
+            let number = float_of(cx.ctx(), cx.pool(), value)?
+            Ok(Some(fold_float_into(cx, at, number, kind, numbered.ty, decl)?))
+        },
+        _ => Ok(None),
+    }
+}
+
+// T1103: the niche of `ty` written where a `ty` is expected.
+fn report_niche(@noescape cx: &mut Cx, at: Node, niche: ValueId, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, ty)?
+    let name = shown.as_slice()
+    defer var number = List(u8).init(alloc)
+    write_decimal(alloc, &mut number, &num_of(cx.pool(), niche))?
+    defer var message = List(u8).init(alloc)
+    push_text(
+        alloc,
+        &mut message,
+        fmt("`{}` is the niche of `{}` (it stands for `None`)", number.as_slice(), name).to_string(
+            alloc,
+        ),
+    )?
+    defer var label = List(u8).init(alloc)
+    push_text(alloc, &mut label, fmt("not a valid `{}`", name).to_string(alloc))?
+    defer var help = List(u8).init(alloc)
+    push_text(
+        alloc,
+        &mut help,
+        fmt("use `None` of a `?{}` for an absent value", name).to_string(alloc),
+    )?
+    var made = cx.diag(.InvalidNiche, at, label.as_slice(), message.as_slice())?
+    made.help(help.as_slice())
+    cx.report(made.finish())
+    Ok()
 }
 
 /// The number a float value holds; a `Bug` for a value that is no float.
@@ -184,8 +262,8 @@ pub fn syntax_of(cx: &Cx, node: NodeId) ?Node {
     top.syntax.node_in_item(top.item, syn.raw())
 }
 
-// True for a node that is a character literal: a `u32` that still takes any integer type.
-fn is_char_literal(cx: &Cx, node: NodeId, have: TypeId) bool {
+/// True for a node that is a character literal: a `u32` that still takes any integer type.
+pub fn is_char_literal(cx: &Cx, node: NodeId, have: TypeId) bool {
     if have != U32 or not (cx.tree().node(node) is .Const(_)) { return false }
     let Some(at) = syntax_of(cx, node) else { return false }
     cx.source().syntax.kind(at) == .CharLit
@@ -240,34 +318,50 @@ pub fn fold_int(
     decl: ?DeclId,
     words: IntWords,
 ) Stop!NodeId {
-    let ty = int_type(kind)
+    fold_int_into(cx, at, value, kind, int_type(kind), decl, words)
+}
+
+/// `fold_int` for a node of type `ty`, an integer type of `kind` or a `distinct` type over it.  A
+/// constant of a `distinct` type holds its base value: the pool's values have base types only.
+pub fn fold_int_into(
+    @noescape cx: &mut Cx,
+    at: Node,
+    value: ValueId,
+    kind: IntKind,
+    ty: TypeId,
+    decl: ?DeclId,
+    words: IntWords,
+) Stop!NodeId {
     let num = num_of(cx.host().pool, value)
     if not fits(&num, kind) {
-        report_int_range(cx, at, value, kind, words)?
+        report_int_range(cx, at, value, kind, ty, words)?
         return cx.error_node(at)
     }
     let bits = num.bits()
     let ctx = cx.ctx()
     let host = cx.host()
-    let folded = host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty, bits }))?
+    let base = int_type(kind)
+    let folded = host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: base, bits }))?
     cx.node(ty, at, .Const(Const { value: folded, decl }))
 }
 
-/// T0401 at `at` for the integer `value`, which does not fit `kind`.
+/// T0401 at `at` for the integer `value`, which does not fit `kind`: the range of `ty`, an
+/// integer type of `kind` or a `distinct` type over it.
 pub fn report_int_range(
     @noescape cx: &mut Cx,
     at: Node,
     value: ValueId,
     kind: IntKind,
+    ty: TypeId,
     words: IntWords,
 ) Stop!void {
     let alloc = cx.scratch()
     let num = num_of(cx.host().pool, value)
     defer var shown = List(u8).init(alloc)
-    cx.write_type(&mut shown, int_type(kind))?
+    cx.write_type(&mut shown, ty)?
     defer var message = List(u8).init(alloc)
     match words {
-        .Integer => {
+        .Integer | .Cast => {
             message.extend_from_slice("integer ")?
             write_decimal(alloc, &mut message, &num)?
         },
@@ -306,6 +400,13 @@ fn int_range_help(
 ) Stop!void {
     let alloc = cx.scratch()
     defer var shown = List(u8).init(alloc)
+    if words == .Cast {
+        return Ok(
+            out.extend_from_slice(
+                "use a value inside the range of the target type, or cast to a wider integer type",
+            )?,
+        )
+    }
     if words == .Char {
         cx.write_type(&mut shown, int_type(kind))?
         let text =
@@ -341,8 +442,20 @@ pub fn fold_float(
     kind: FloatKind,
     decl: ?DeclId,
 ) Stop!NodeId {
+    fold_float_into(cx, at, value, kind, float_type(kind), decl)
+}
+
+/// `fold_float` for a node of type `ty`, a float type of `kind` or a `distinct` type over it.
+pub fn fold_float_into(
+    @noescape cx: &mut Cx,
+    at: Node,
+    value: f64,
+    kind: FloatKind,
+    ty: TypeId,
+    decl: ?DeclId,
+) Stop!NodeId {
     let magnitude = if value < 0.0 { -value } else { value }
-    let (ty, bits) = match kind {
+    let (base, bits) = match kind {
         .F64 => (F64, value.bit_cast(u64)),
         .F32 => {
             if magnitude >= F32_ROUNDS_TO_INFINITY and magnitude == magnitude {
@@ -354,7 +467,7 @@ pub fn fold_float(
     }
     let ctx = cx.ctx()
     let host = cx.host()
-    let made = host.pool.intern_value(ctx, host.decls, .Float(FloatValue { ty, bits }))?
+    let made = host.pool.intern_value(ctx, host.decls, .Float(FloatValue { ty: base, bits }))?
     cx.node(ty, at, .Const(Const { value: made, decl }))
 }
 
@@ -403,6 +516,9 @@ fn help_of(
     target: TypeId,
     out: &mut List(u8),
 ) Stop!void {
+    if distinct_help(cx, have, target, out)? { return Ok() }
+    let target_class = classify(cx, target)?
+    let float_target = base_class(cx, target_class) is .Float(_)
     let pool = cx.pool()
     let alloc = cx.scratch()
     let syn = cx.source().syntax
@@ -412,7 +528,7 @@ fn help_of(
             out.extend_from_slice("an integer is not a condition: compare it, as in `n != 0`")?,
         )
     }
-    if have == COMPTIME_INT and kind == .IntLit and to is .Float(_) {
+    if have == COMPTIME_INT and kind == .IntLit and float_target {
         let text = syn.token_text(syn.main_token(at))
         return push_text(alloc, out, fmt("write a float literal: `{}.0`", text).to_string(alloc))
     }
@@ -446,6 +562,32 @@ fn help_of(
             name,
         ).to_string(alloc),
     )
+}
+
+// The help of a mismatch that involves a `distinct` type, as the installed compiler gives it;
+// false when it gives none of these.
+fn distinct_help(
+    @noescape cx: &mut Cx,
+    have: TypeId,
+    target: TypeId,
+    out: &mut List(u8),
+) Stop!bool {
+    let .Distinct(found) = classify(cx, have)? else { return Ok(false) }
+    if target == BOOL and found.ops == .Secret {
+        out.extend_from_slice(
+            "a secret is not a public value: `x.declassify(\"why it may be public\")` takes it out where a reviewer can find it",
+        )?
+        return Ok(true)
+    }
+    if target == found.base {
+        out.extend_from_slice("convert explicitly: `x.raw()` takes the base value")?
+        return Ok(true)
+    }
+    let .Distinct(wanted) = classify(cx, target)? else { return Ok(false) }
+    if not (found.product or wanted.product) or found.base != wanted.base { return Ok(false) }
+    if not (is_unit(&.Distinct(found)) and is_unit(&.Distinct(wanted))) { return Ok(false) }
+    formula_help(cx, &found, &wanted, out)?
+    Ok(true)
 }
 
 // For a string literal of one character where an integer is expected: write a character.

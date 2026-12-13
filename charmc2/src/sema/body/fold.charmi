@@ -1,0 +1,183 @@
+// sema.body.fold: the arithmetic of compile-time folding.
+//
+// Exports, each imported by name (`import sema.body.fold.Folded`): `Folded`, `int_of`,
+// `fold_ints`, `negate_int`, `not_int`, `wrap_into`, `fold_floats`.
+//
+// An operator whose operands are both constants is computed here, exactly: a `comptime_int` has no
+// bound, so `2 * 200` is 400 whatever type it then converts to (T0401 at the expression when it
+// does not fit); a sized constant computes in its type, where an overflowing `+`, `-`, `*` is
+// T0401 and a wrapping one wraps, as Zig folds `comptime` arithmetic and rustc's const evaluator
+// folds `u8` arithmetic.  What is not defined at compile time (a zero divisor, a shift amount out
+// of range) is not folded: the expression stays a run-time operation, whose obligation the range
+// analysis reports (P0102, P0104).  The integers are held in `i128`; a result that needs more bits
+// is `TooWide`, and the caller stops as not implemented (the literals themselves may be wider:
+// `sema.body.numbers`).
+
+import cir.inst.BinaryOp
+import sema.body.numbers.Num
+import std.testing
+import types.key.IntKind
+
+/// What folding an integer operation gives.
+pub const Folded = enum {
+    /// The exact result (for a sized type: wrapped where the operator wraps).
+    Value(i128),
+    /// The answer of a comparison.
+    Truth(bool),
+    /// Not defined at compile time: computed at run time, where the analysis has its say.
+    Runtime,
+    /// The exact result needs more than 128 bits.
+    TooWide,
+}
+
+// The bits of `i128`.
+const WORD_BITS: u32 = 128
+
+/// The integer `num` holds, when it fits `i128`.
+pub fn int_of(num: &Num) ?i128 {
+    if num.is_wide() { return None }
+    let limit = (1 as u128) << 127
+    if num.negative {
+        if num.low > limit { return None }
+        return Some((0 -% num.low).bit_cast(i128))
+    }
+    if num.low >= limit { return None }
+    Some(num.low.bit_cast(i128))
+}
+
+/// `a op b` for two integers of `kind` (`None`: two `comptime_int`s).
+pub fn fold_ints(op: BinaryOp, a: i128, b: i128, kind: ?IntKind) Folded {
+    match op {
+        .Add => exact(a.checked_add(b)),
+        .Sub => exact(a.checked_sub(b)),
+        .Mul => exact(a.checked_mul(b)),
+        .AddWrap => wrapped(a.checked_add(b), kind),
+        .SubWrap => wrapped(a.checked_sub(b), kind),
+        .MulWrap => wrapped(a.checked_mul(b), kind),
+        .Div => if b == 0 { .Runtime } else { exact(a.checked_div(b)) },
+        .Rem => if b == 0 { .Runtime } else { exact(a.checked_rem(b)) },
+        .BitAnd => .Value(a & b),
+        .BitOr => .Value(a | b),
+        .BitXor => .Value(a ^ b),
+        .Shl | .ShlMask => shift_left(a, b, kind),
+        .Shr | .ShrMask => shift_right(a, b, kind),
+        .Eq => .Truth(a == b),
+        .Ne => .Truth(a != b),
+        .Lt => .Truth(a < b),
+        .Le => .Truth(a <= b),
+        .Gt => .Truth(a > b),
+        .Ge => .Truth(a >= b),
+    }
+}
+
+fn exact(value: ?i128) Folded {
+    match value {
+        Some(v) => .Value(v),
+        None => .TooWide,
+    }
+}
+
+// A wrapping operator: exact for a `comptime_int`, which has no width to wrap at.
+fn wrapped(value: ?i128, kind: ?IntKind) Folded {
+    let Some(v) = value else { return .TooWide }
+    match kind {
+        Some(k) => .Value(wrap_into(v, k)),
+        None => .Value(v),
+    }
+}
+
+// `a << b`: a sized value keeps its low bits; a `comptime_int` is exact.
+fn shift_left(a: i128, b: i128, kind: ?IntKind) Folded {
+    let Some(k) = kind else {
+        if b < 0 or b >= WORD_BITS as i128 {
+            return if a == 0 and b >= 0 { .Value(0) } else { .TooWide }
+        }
+        let amount = b.truncate(u32)
+        let back = a.shl_wrapping(amount) >> amount
+        return if back == a { .Value(a.shl_wrapping(amount)) } else { .TooWide }
+    }
+    if b < 0 or b >= k.bits() as i128 { return .Runtime }
+    Folded.Value(wrap_into(a.shl_wrapping(b.truncate(u32)), k))
+}
+
+// `a >> b`: arithmetic on the exact value (an unsigned one is never negative).
+fn shift_right(a: i128, b: i128, kind: ?IntKind) Folded {
+    let width = match kind {
+        Some(k) => k.bits(),
+        None => WORD_BITS,
+    }
+    if b < 0 { return if kind is Some(_) { .Runtime } else { .TooWide } }
+    if b >= width as i128 {
+        if kind is Some(_) { return .Runtime }
+        return .Value(if a < 0 { -1 } else { 0 })
+    }
+    Folded.Value(a.shr_wrapping(b.truncate(u32)))
+}
+
+/// `-a`; `None` when it does not fit `i128`.
+pub fn negate_int(a: i128) ?i128 { (0 as i128).checked_sub(a) }
+
+/// `~a` for an integer of `kind` (`None`: a `comptime_int`, in two's complement without bound).
+pub fn not_int(a: i128, kind: ?IntKind) i128 {
+    match kind {
+        Some(k) => wrap_into(~a, k),
+        None => ~a,
+    }
+}
+
+/// `value` wrapped into `kind`: its low bits, read with the kind's sign.
+pub fn wrap_into(value: i128, kind: IntKind) i128 {
+    let bits = kind.bits()
+    if bits >= WORD_BITS { return value }
+    let mask = ((1 as u128) << bits) - 1
+    let low = value.bit_cast(u128) & mask
+    if kind.signed() and low >> (bits - 1) == 1 {
+        return low.bit_cast(i128) - ((1 as u128) << bits).bit_cast(i128)
+    }
+    low.bit_cast(i128)
+}
+
+/// What folding a float operation gives: the value, or a comparison's answer.
+pub const FloatFolded = enum {
+    Value(f64),
+    Truth(bool),
+}
+
+/// `a op b` for two `comptime_float`s (binary64): only the operators floats have.
+pub fn fold_floats(op: BinaryOp, a: f64, b: f64) ?FloatFolded {
+    match op {
+        .Add => Some(.Value(a + b)),
+        .Sub => Some(.Value(a - b)),
+        .Mul => Some(.Value(a * b)),
+        .Div => Some(.Value(a / b)),
+        .Eq => Some(.Truth(a == b)),
+        .Ne => Some(.Truth(a != b)),
+        .Lt => Some(.Truth(a < b)),
+        .Le => Some(.Truth(a <= b)),
+        .Gt => Some(.Truth(a > b)),
+        .Ge => Some(.Truth(a >= b)),
+        .AddWrap | .SubWrap | .MulWrap | .Rem | .BitAnd | .BitOr | .BitXor => None,
+        .Shl | .Shr | .ShlMask | .ShrMask => None,
+    }
+}
+
+test "integers fold exactly, sized ones wrap where the operator wraps" {
+    expect fold_ints(.Mul, 2, 200, None) == Folded.Value(400)
+    expect fold_ints(.AddWrap, 255, 1, Some(.U8)) == Folded.Value(0)
+    expect fold_ints(.SubWrap, -128, 1, Some(.I8)) == Folded.Value(127)
+    expect fold_ints(.Div, 7, 0, None) == Folded.Runtime
+    expect fold_ints(.Shl, 1, 40, None) == Folded.Value(1099511627776)
+    expect fold_ints(.Shl, 1, 200, None) == Folded.TooWide
+    expect fold_ints(.Shl, 1, 9, Some(.U8)) == Folded.Runtime
+    expect fold_ints(.Shl, 3, 7, Some(.U8)) == Folded.Value(128)
+    expect fold_ints(.Shr, -8, 1, None) == Folded.Value(-4)
+    expect fold_ints(.Lt, 1, 2, None) == Folded.Truth(true)
+    testing.expect_eq(-6i128, not_int(5, None))?
+    testing.expect_eq(250i128, not_int(5, Some(.U8)))?
+}
+
+test "a literal's number is an i128 when it fits one" {
+    expect int_of(&Num { negative: true, low: (1 as u128) << 127, limbs: &[] }) is Some(_)
+    expect int_of(&Num.small((1 as u128) << 127)) is None
+    expect fold_floats(.Rem, 1.0, 2.0) is None
+}

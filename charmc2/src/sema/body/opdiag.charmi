@@ -1,0 +1,369 @@
+// sema.body.opdiag: the diagnostics of operators, worded as the installed compiler words them.
+//
+// Exports, each imported by name (`import sema.body.opdiag.Operation`): `Operation`, `Secret`,
+// `symbol`, `report_invalid`, `report_mismatched`, `report_not_applicable`, `report_mixed`,
+// `report_outside_set`, `report_secret`, `report_overflow`.
+//
+// A binary operator's diagnostic is placed at its token (`a + b` at the `+`), as rustc places
+// E0369; a unary operator's at the whole expression.  Each report builds its words in lists of
+// its own and hands the `Cx` a finished diagnostic.
+
+import base.stop.Stop
+import cir.inst.BinaryOp
+import diag.codes.Code
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.body.numbers.range_text
+import sema.body.operand.Numbered
+import sema.ctx.cx.Cx
+import std.str.format.FormatError
+import std.testing
+import syntax.token.Tok
+import syntax.tree.Node
+import types.facts.Ops
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.IntKind
+import types.key.TypeId
+import types.key.int_type
+
+/// One written operator: the expression, its token and the operation.
+pub const Operation = struct {
+    /// The whole expression.
+    pub at: Node,
+    /// The operator's token, where its diagnostics are placed.
+    pub tok: Tok,
+    pub op: BinaryOp,
+}
+
+/// What a secret operand may not do (T1104).
+pub const Secret = enum {
+    /// Be compared.
+    Compare,
+    /// Divide, or be divided, by anything but a constant.
+    Divide,
+    /// Be a shift amount.
+    ShiftAmount,
+    /// Leave its type through `as`.
+    Cast,
+}
+
+/// The operator as the program writes it.
+pub fn symbol(op: BinaryOp) []u8 {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .AddWrap => "+%",
+        .SubWrap => "-%",
+        .MulWrap => "*%",
+        .Div => "/",
+        .Rem => "%",
+        .BitAnd => "&",
+        .BitOr => "|",
+        .BitXor => "^",
+        .Shl | .ShlMask => "<<",
+        .Shr | .ShrMask => ">>",
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+    }
+}
+
+// Appends formatted text.
+fn push(alloc: Allocator, out: &mut List(u8), text: FormatError!String) Stop!void {
+    out.extend_from_slice(message_of(alloc, text))?
+    Ok()
+}
+
+// The spelling of `ty` as an operand: a constant by its words, a type in backquotes.  A
+// `comptime_float` is "float constant" beside a run-time operand and `comptime_float` beside
+// another constant.
+fn describe(
+    @noescape cx: &mut Cx,
+    ty: TypeId,
+    beside_constant: bool,
+    out: &mut List(u8),
+) Stop!void {
+    if ty == COMPTIME_INT { return Ok(out.extend_from_slice("integer constant")?) }
+    if ty == COMPTIME_FLOAT and not beside_constant {
+        return Ok(out.extend_from_slice("float constant")?)
+    }
+    out.push(b'`')?
+    cx.write_type(out, ty)?
+    Ok(out.push(b'`')?)
+}
+
+// Reports a diagnostic at the operator's token, with an optional help.
+fn report_at_token(
+    @noescape cx: &mut Cx,
+    code: Code,
+    tok: Tok,
+    label: []u8,
+    message: []u8,
+    help: []u8,
+) Stop!void {
+    var made = cx.diag_at(code, cx.token_pos(tok), label, message)?
+    if help.len > 0 { made.help(help) }
+    cx.report(made.finish())
+    Ok()
+}
+
+/// T0006: an operand that is a constant of the wrong kind, or that no constant converts to
+/// (`x + 2` with `x: f64`, `p + 1` with a raw pointer); `help` may be empty.
+pub fn report_invalid(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    lhs: TypeId,
+    rhs: TypeId,
+    help: []u8,
+) Stop!void {
+    let alloc = cx.scratch()
+    let both = (lhs == COMPTIME_INT or lhs == COMPTIME_FLOAT) and
+        (rhs == COMPTIME_INT or rhs == COMPTIME_FLOAT)
+    defer var message = List(u8).init(alloc)
+    push(
+        alloc,
+        &mut message,
+        fmt("invalid operand types for `{}`: ", symbol(o.op)).to_string(alloc),
+    )?
+    describe(cx, lhs, both, &mut message)?
+    message.extend_from_slice(" and ")?
+    describe(cx, rhs, both, &mut message)?
+    report_at_token(
+        cx,
+        .InvalidOperandTypes,
+        o.tok,
+        "operand types differ",
+        message.as_slice(),
+        help,
+    )
+}
+
+/// T0006: two run-time operands of different types (`a + b` with `u32` and `u64`).
+pub fn report_mismatched(@noescape cx: &mut Cx, o: Operation, lhs: TypeId, rhs: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    defer var message = List(u8).init(alloc)
+    push(
+        alloc,
+        &mut message,
+        fmt("mismatched operand types for `{}`: ", symbol(o.op)).to_string(alloc),
+    )?
+    describe(cx, lhs, false, &mut message)?
+    message.extend_from_slice(" and ")?
+    describe(cx, rhs, false, &mut message)?
+    let pool = cx.pool()
+    let ints = pool.type_key(lhs) is .Int(_) and pool.type_key(rhs) is .Int(_)
+    let help = if ints { "there are no implicit integer conversions; widen with `as`" } else { "" }
+    report_at_token(
+        cx,
+        .InvalidOperandTypes,
+        o.tok,
+        "operand types differ",
+        message.as_slice(),
+        help,
+    )
+}
+
+/// T0006: an operator the type does not have: "operator `<` cannot be applied to `bool`".  A
+/// unary operator is reported at `at`, a binary one at its token.
+pub fn report_not_applicable(
+    @noescape cx: &mut Cx,
+    at: Pos,
+    word: []u8,
+    ty: TypeId,
+    label: []u8,
+    help: []u8,
+) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, ty)?
+    defer var message = List(u8).init(alloc)
+    let text = if word == "-" {
+        fmt("cannot negate a value of type `{}`", shown.as_slice()).to_string(alloc)
+    } else {
+        fmt("operator `{}` cannot be applied to `{}`", word, shown.as_slice()).to_string(alloc)
+    }
+    push(alloc, &mut message, text)?
+    var made = cx.diag_at(.InvalidOperandTypes, at, label, message.as_slice())?
+    if help.len > 0 { made.help(help) }
+    cx.report(made.finish())
+    Ok()
+}
+
+/// T1101: two operands of different types where one is `distinct`, with the help that fits the
+/// pair: a conversion in or out, another unit, or the factor a product of units has too many.
+pub fn report_mixed(
+    @noescape cx: &mut Cx,
+    o: Operation,
+    operands: (Node, Node),
+    types: (TypeId, TypeId),
+    help: []u8,
+) Stop!void {
+    let alloc = cx.scratch()
+    let (left, right) = operands
+    let (lhs, rhs) = types
+    defer var lhs_text = List(u8).init(alloc)
+    cx.write_type(&mut lhs_text, lhs)?
+    defer var rhs_text = List(u8).init(alloc)
+    cx.write_type(&mut rhs_text, rhs)?
+    let message = message_of(
+        alloc,
+        fmt(
+            "`{}` and `{}` are different types",
+            lhs_text.as_slice(),
+            rhs_text.as_slice(),
+        ).to_string(alloc),
+    )
+    let lhs_label = message_of(alloc, fmt("this is `{}`", lhs_text.as_slice()).to_string(alloc))
+    let rhs_label = message_of(alloc, fmt("this is `{}`", rhs_text.as_slice()).to_string(alloc))
+    var made = cx.diag_at(
+        .DistinctTypeMixed,
+        cx.token_pos(o.tok),
+        "the operands' types differ",
+        message,
+    )?
+    made.label(cx.pos(left), lhs_label)
+    made.label(cx.pos(right), rhs_label)
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+/// T1102: `word` is not in the operator set of `numbered`.  `pair` says both operands have the
+/// type (the `.additive` wording names "two values").
+pub fn report_outside_set(
+    @noescape cx: &mut Cx,
+    at: Pos,
+    word: []u8,
+    numbered: &Numbered,
+    pair: bool,
+) Stop!void {
+    let alloc = cx.scratch()
+    defer var name = List(u8).init(alloc)
+    cx.write_type(&mut name, numbered.ty)?
+    defer var base = List(u8).init(alloc)
+    cx.write_type(&mut base, numbered.base)?
+    let (n, b) = (name.as_slice(), base.as_slice())
+    defer var message = List(u8).init(alloc)
+    let wider = match numbered.ops {
+        .Additive => {
+            push(alloc, &mut message, fmt("`{}` has no `{}`", n, word).to_string(alloc))?
+            if pair { push(alloc, &mut message, fmt(" of two `{}` values", n).to_string(alloc))? }
+            push(
+                alloc,
+                &mut message,
+                fmt(
+                    ": it is `distinct(.additive) {}`: `+` and `-` of two values, `*` and `/` by the base",
+                    b,
+                ).to_string(alloc),
+            )?
+            "all"
+        },
+        .Comparison | .All | .Secret => {
+            push(
+                alloc,
+                &mut message,
+                fmt(
+                    "`{}` has no `{}`: it is `distinct {}` with comparison only",
+                    n,
+                    word,
+                    b,
+                ).to_string(alloc),
+            )?
+            "additive"
+        },
+    }
+    defer var help = List(u8).init(alloc)
+    push(
+        alloc,
+        &mut help,
+        fmt(
+            "compute on the base value: `a.raw() {} b.raw()`, or declare it `distinct(.{}) {}`",
+            word,
+            wider,
+            b,
+        ).to_string(alloc),
+    )?
+    var made = cx.diag_at(
+        .OutsideOperatorSet,
+        at,
+        "not in the type's operator set",
+        message.as_slice(),
+    )?
+    made.help(help.as_slice())
+    cx.report(made.finish())
+    Ok()
+}
+
+/// T1104: a secret value of type `ty` where its time would reveal it.
+pub fn report_secret(@noescape cx: &mut Cx, at: Pos, what: Secret, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    defer var name = List(u8).init(alloc)
+    cx.write_type(&mut name, ty)?
+    let (start, label, help) = secret_words(what)
+    let message = message_of(
+        alloc,
+        fmt("{} (`{}` is secret)", start, name.as_slice()).to_string(alloc),
+    )
+    var made = cx.diag_at(.SecretValueRevealed, at, label, message)?
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+// The message's start, the label and the help of each T1104 about an operator.
+fn secret_words(what: Secret) ([]u8, []u8, []u8) {
+    match what {
+        .Compare => (
+            "cannot compare secret values: the comparison's result would steer a branch",
+            "comparison of a secret",
+            "`ct.eq_mask(a, b)` / `ct.lt_mask(a, b)` (std.ct) give a secret mask, all ones when true, in constant time: pick with `ct.select(mask, x, y)`; to branch on an answer that may be public, `ct.eq_mask(a, b).declassify(\"why\") != 0`",
+        ),
+        .Divide => (
+            "cannot divide a secret by a variable: `/` and `%` take time that depends on the operands",
+            "variable-time division",
+            "divide by a constant (`x / 19`, compiled to a multiply and shift), or reduce with multiplies and masks (Barrett or Montgomery reduction)",
+        ),
+        .ShiftAmount => (
+            "cannot shift by a secret amount: the amount would steer the code or its time",
+            "secret shift amount",
+            "shift by each public amount and keep the wanted result with `ct.select(mask, a, b)`",
+        ),
+        .Cast => (
+            "`as`, `try_from` and `round_from` cannot take a value out of a secret type",
+            "converts a secret to a public type",
+            "`x.declassify(\"why it may be public\")` gives the base value where a reviewer can find it; `as` between two secret types (`x as Wide`) keeps it secret",
+        ),
+    }
+}
+
+/// T0401: arithmetic on constants of `kind` whose result `value` does not fit it.
+pub fn report_overflow(@noescape cx: &mut Cx, at: Node, kind: IntKind, value: i128) Stop!void {
+    let alloc = cx.scratch()
+    defer var name = List(u8).init(alloc)
+    cx.write_type(&mut name, int_type(kind))?
+    let message = message_of(
+        alloc,
+        fmt("constant expression overflows `{}`: {}", name.as_slice(), value).to_string(alloc),
+    )
+    defer var label = List(u8).init(alloc)
+    push(alloc, &mut label, fmt("out of range for `{}` (", name.as_slice()).to_string(alloc))?
+    range_text(&mut label, kind)?
+    label.push(b')')?
+    var made = cx.diag(.IntLiteralOutOfRange, at, label.as_slice(), message)?
+    made.help("use a wider type, e.g. `i64`, or wrapping arithmetic: `a +% b`")
+    cx.report(made.finish())
+    Ok()
+}
+
+test "every operator has its written form" {
+    expect symbol(.AddWrap) == "+%" and symbol(.ShlMask) == "<<" and symbol(.Ge) == ">="
+    let (start, _, _) = secret_words(.Divide)
+    testing.expect_eq([]u8, "variable-time division", secret_words(.Divide).1)?
+    expect start.len > 0
+    expect Ops.Secret != Ops.All
+}

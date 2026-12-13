@@ -1,0 +1,481 @@
+// sema.body.cast: `x as T`.
+//
+// Exports, each imported by name (`import sema.body.cast.cast`): `cast`.
+//
+// `as` is not a coercion: it converts only where every value of the source is exact in the
+// target (3.4, 5.2), and each row makes one `Convert` the program wrote (`implicit: false`):
+//
+//   integer to a wider integer that holds every value      `IntWiden`
+//   signed integer to an unsigned one at least as wide     `IntWiden` (`BitCast` at one width);
+//                                                         the range analysis proves `x >= 0`
+//                                                         (P0002)
+//   integer to a float whose mantissa holds every value    `IntToFloat` (24 bits `f32`, 53 `f64`)
+//   `f32` to `f64`                                         `FloatWiden`
+//   `bool` to an integer                                   `BoolToInt`
+//   enum without payloads to an integer                    `EnumToInt`
+//   `&T` to `*T`, `&mut T` to `*mut T` or `*T`             `RefToRaw`
+//   `*mut T` to `*T`                                       `PtrToPtr`
+//   `distinct` type to its base, or on through a row       `Distinct`, then the base's row
+//   secret type to a secret type                           out, `IntWiden` / `IntTruncate`, in
+//   constant number to a number type                       a folded `Const` (T0401)
+//
+// Anything else is T0402 with the function to use (`try_from`, `truncate`, `round_from`,
+// `T.from`); `as` into a `distinct` type is T0402 (`T.from`), out of a secret one T1104.  A
+// `distinct` type keeps its base's representation, so going out of it is a `Distinct` cast to the
+// base made implicitly before the base's row (rustc lowers a newtype's `as` through its field the
+// same way).
+
+import base.stop.Stop
+import base.sym.Sym
+import cir.inst.CastKind
+import sema.body.block.type_of
+import sema.body.convert.IntWords
+import sema.body.convert.float_of
+import sema.body.convert.fold_float
+import sema.body.convert.fold_int
+import sema.body.convert.push_text
+import sema.body.opdiag.report_secret
+import sema.body.operand.Class
+import sema.body.operand.base_class
+import sema.body.operand.classify
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.tt.ids.NodeId
+import sema.tt.node.Convert
+import std.testing
+import syntax.tree.Node
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.FloatKind
+import types.key.IntKind
+import types.key.TypeId
+import types.key.ValueId
+
+/// `x as T`.
+pub fn cast(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let (Some(inner), Some(written)) = (syn.child(at, 0), syn.child(at, 1)) else {
+        return cx.error_node(at)
+    }
+    let operand = cx.value(inner, Expect.infer())?
+    let to = type_of(cx, written)?
+    let have = cx.tree().ty(operand)
+    if have == ERROR or to == ERROR { return cx.error_node(at) }
+    if have == to { return cx.convert(operand, want) }
+    let made = if have == COMPTIME_INT or have == COMPTIME_FLOAT {
+        constant_cast(cx, at, operand, have, to)?
+    } else {
+        typed_cast(cx, at, operand, have, to)?
+    }
+    cx.convert(made, want)
+}
+
+// What a row of the table does, or why no row applies.
+const Row = enum {
+    /// One cast.
+    Cast(CastKind),
+    /// T0402 with the words of `Refusal`.
+    Refused(Refusal),
+}
+
+// The kinds of T0402, each with its words.
+const Refusal = enum {
+    /// An integer to one that does not hold every value.
+    IntNarrows,
+    /// An integer to a float whose mantissa is too short (its bits).
+    IntToFloat(u32),
+    /// A float to an integer.
+    FloatToInt,
+    /// `f64` to `f32`.
+    FloatNarrows,
+    /// An enum with a payload: the name of the first variant that has one.
+    Payload(Sym),
+    /// A reference to a raw pointer of another type or mutability.
+    RefToPtr,
+    /// A raw pointer to another.
+    PtrToPtr,
+    /// Into a `distinct` type.
+    IntoDistinct,
+    /// Any other pair.
+    Other,
+}
+
+// A constant number: folded into an integer or float type; T0402 otherwise.
+fn constant_cast(
+    @noescape cx: &mut Cx,
+    at: Node,
+    operand: NodeId,
+    have: TypeId,
+    to: TypeId,
+) Stop!NodeId {
+    let .Const(c) = cx.tree().node(operand) else {
+        return Err(cx.ctx().bug("body: a compile-time number that is not a constant"))
+    }
+    match (cx.pool().type_key(to), have == COMPTIME_FLOAT) {
+        (.Int(kind), false) => fold_int(cx, at, c.value, kind, None, .Cast),
+        (.Float(kind), true) => fold_float(
+            cx,
+            at,
+            float_of(cx.ctx(), cx.pool(), c.value)?,
+            kind,
+            None,
+        ),
+        (.Float(kind), false) => {
+            let Some(number) = constant_number(cx, c.value) else {
+                return Err(cx.unimplemented("compile-time integers wider than 128 bits"))
+            }
+            fold_float(cx, at, number, kind, None)
+        },
+        _ => refuse(cx, at, have, to, refusal_of(cx, have, to)?),
+    }
+}
+
+// The `comptime_int` `value` as a binary64, rounded to nearest.
+fn constant_number(cx: &Cx, value: ValueId) ?f64 {
+    let .Int(int) = cx.pool().value_key(value) else { return None }
+    Some(f64.round_from(int.bits.bit_cast(i128)))
+}
+
+// The refusal for a constant number that no row converts.
+fn refusal_of(@noescape cx: &mut Cx, have: TypeId, to: TypeId) Stop!Refusal {
+    if classify(cx, to)? is .Distinct(_) { return Ok(.IntoDistinct) }
+    if have == COMPTIME_FLOAT and cx.pool().type_key(to) is .Int(_) { return Ok(.FloatToInt) }
+    Ok(.Other)
+}
+
+// A run-time operand: secrets, `distinct` types, then the base's row.
+fn typed_cast(
+    @noescape cx: &mut Cx,
+    at: Node,
+    operand: NodeId,
+    have: TypeId,
+    to: TypeId,
+) Stop!NodeId {
+    let hc = classify(cx, have)?
+    let tc = classify(cx, to)?
+    if hc is .Distinct(from) and from.ops == .Secret {
+        let .Distinct(into) = tc else { return secret_out(cx, at, have) }
+        if into.ops != .Secret { return secret_out(cx, at, have) }
+        return between_secrets(cx, at, operand, (from.base, into.base), to)
+    }
+    if tc is .Distinct(_) { return refuse(cx, at, have, to, .IntoDistinct) }
+    let .Distinct(from) = hc else {
+        return match row_of(cx, have, to, hc)? {
+            .Cast(kind) => explicit(cx, at, to, kind, operand),
+            .Refused(why) => refuse(cx, at, have, to, why),
+        }
+    }
+    if to == from.base { return explicit(cx, at, to, .Distinct, operand) }
+    match row_of(cx, from.base, to, base_class(cx, hc))? {
+        .Cast(kind) => {
+            let raw = cx.made(from.base, .Convert(Convert {
+                conv: .Cast(.Distinct),
+                operand,
+                implicit: true
+            }))?
+            explicit(cx, at, to, kind, raw)
+        },
+        .Refused(why) => refuse(cx, at, have, to, why),
+    }
+}
+
+// T1104: `as` out of a secret type.
+fn secret_out(@noescape cx: &mut Cx, at: Node, have: TypeId) Stop!NodeId {
+    report_secret(cx, cx.pos(at), .Cast, have)?
+    cx.error_node(at)
+}
+
+// A secret type into another: out to its base, resized, into the other (3, "Secret types").
+fn between_secrets(
+    @noescape cx: &mut Cx,
+    at: Node,
+    operand: NodeId,
+    bases: (TypeId, TypeId),
+    to: TypeId,
+) Stop!NodeId {
+    let (from, into) = bases
+    var value = cx.made(from, .Convert(Convert {
+        conv: .Cast(.Distinct),
+        operand,
+        implicit: true
+    }))?
+    if from != into {
+        let (.Int(a), .Int(b)) = (cx.pool().type_key(from), cx.pool().type_key(into)) else {
+            return Err(cx.ctx().bug("body: a secret type over no integer"))
+        }
+        let kind = if b.bits() >= a.bits() { CastKind.IntWiden } else { CastKind.IntTruncate }
+        value = cx.made(into, .Convert(Convert {
+            conv: .Cast(kind),
+            operand: value,
+            implicit: true
+        }))?
+    }
+    explicit(cx, at, to, .Distinct, value)
+}
+
+// The written cast `kind` of `operand` to `to`.
+fn explicit(
+    @noescape cx: &mut Cx,
+    at: Node,
+    to: TypeId,
+    kind: CastKind,
+    operand: NodeId,
+) Stop!NodeId {
+    cx.node(to, at, .Convert(Convert { conv: .Cast(kind), operand, implicit: false }))
+}
+
+// The row from `have`, of class `class` (no `distinct` type), to `to`.
+fn row_of(@noescape cx: &mut Cx, have: TypeId, to: TypeId, class: Class) Stop!Row {
+    let pool = cx.pool()
+    let target = pool.type_key(to)
+    match (class, target) {
+        (.Int(a), .Int(b)) => Ok(int_row(a, b)),
+        (.Int(a), .Float(f)) => {
+            let mantissa = mantissa_bits(f)
+            if value_bits(a) <= mantissa {
+                Ok(.Cast(.IntToFloat))
+            } else {
+                Ok(.Refused(.IntToFloat(mantissa)))
+            }
+        },
+        (.Float(a), .Float(b)) => {
+            if a == .F32 and b == .F64 {
+                Ok(.Cast(.FloatWiden))
+            } else {
+                Ok(.Refused(.FloatNarrows))
+            }
+        },
+        (.Float(_), .Int(_)) => Ok(.Refused(.FloatToInt)),
+        (.Bool, .Int(_)) => Ok(.Cast(.BoolToInt)),
+        (.Ptr, .Ptr(into)) => {
+            let .Ptr(from) = pool.type_key(have) else { return Ok(.Refused(.Other)) }
+            let fits = from.to == into.to and (from.mutable or not into.mutable)
+            Ok(if fits { .Cast(.PtrToPtr) } else { .Refused(.PtrToPtr) })
+        },
+        (.Other, .Ptr(into)) => ref_row(cx, have, into.to, into.mutable),
+        (.Other, .Int(_)) => enum_row(cx, have),
+        _ => Ok(.Refused(.Other)),
+    }
+}
+
+// An integer to an integer: lossless widening, or a signed one into an unsigned one at least as
+// wide (5.2: the range analysis proves it is not negative).
+fn int_row(from: IntKind, into: IntKind) Row {
+    let keeps = if from.signed() and not into.signed() {
+        into.bits() >= from.bits()
+    } else {
+        value_bits(into) >= value_bits(from)
+    }
+    if not keeps { return .Refused(.IntNarrows) }
+    // One width (`usize` and `u64`, or a sign the analysis proves): the bits are unchanged.
+    if into.bits() == from.bits() { Row.Cast(.BitCast) } else { Row.Cast(.IntWiden) }
+}
+
+// The bits of an integer kind's magnitude: its width, less the sign bit.
+fn value_bits(kind: IntKind) u32 { if kind.signed() { kind.bits() - 1 } else { kind.bits() } }
+
+// The bits of a float's significand, counting the implicit one.
+fn mantissa_bits(kind: FloatKind) u32 {
+    match kind {
+        .F32 => 24,
+        .F64 => 53,
+    }
+}
+
+// A reference to a raw pointer to the same type: `&T as *T`, `&mut T as *mut T` or `*T`.
+fn ref_row(cx: &Cx, have: TypeId, pointee: TypeId, mutable: bool) Stop!Row {
+    let .Ref(from) = cx.pool().type_key(have) else { return Ok(.Refused(.Other)) }
+    let fits = from.to == pointee and (from.exclusive or not mutable)
+    Ok(if fits { .Cast(.RefToRaw) } else { .Refused(.RefToPtr) })
+}
+
+// An enum to an integer: its discriminant, when no variant has a payload.
+fn enum_row(@noescape cx: &mut Cx, have: TypeId) Stop!Row {
+    if not (cx.pool().type_key(have) is .Nominal(_)) { return Ok(.Refused(.Other)) }
+    cx.ensure_facts(have)?
+    let .Enum(shape) = cx.types().facts.shape(cx.ctx(), have)? else { return Ok(.Refused(.Other)) }
+    for case in shape.cases {
+        if case.payload is Some(_) { return Ok(.Refused(.Payload(case.name))) }
+    }
+    Ok(.Cast(.EnumToInt))
+}
+
+// T0402 at the cast; the `Error` node that stands for it.
+fn refuse(@noescape cx: &mut Cx, at: Node, have: TypeId, to: TypeId, why: Refusal) Stop!NodeId {
+    report_refusal(cx, at, have, to, why)?
+    cx.error_node(at)
+}
+
+fn report_refusal(
+    @noescape cx: &mut Cx,
+    at: Node,
+    have: TypeId,
+    to: TypeId,
+    why: Refusal,
+) Stop!void {
+    let alloc = cx.scratch()
+    defer var from_text = List(u8).init(alloc)
+    cx.write_type(&mut from_text, have)?
+    defer var to_text = List(u8).init(alloc)
+    cx.write_type(&mut to_text, to)?
+    defer var variant = List(u8).init(alloc)
+    if why is .Payload(name) { variant.extend_from_slice(cx.host().symbols.text(name))? }
+    defer var message = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    let names = Names {
+        from: from_text.as_slice(),
+        to: to_text.as_slice(),
+        variant: variant.as_slice()
+    }
+    let label = refusal_words(alloc, why, names, &mut message, &mut help)?
+    var made = cx.diag(.InvalidCast, at, label, message.as_slice())?
+    made.help(help.as_slice())
+    cx.report(made.finish())
+    Ok()
+}
+
+// What a T0402 message names: the two types and, for an enum, the variant with a payload.
+const Names = struct {
+    pub from: []u8,
+    pub to: []u8,
+    pub variant: []u8,
+}
+
+// The message and help of a refusal, as the installed compiler words them; the label.
+fn refusal_words(
+    alloc: Allocator,
+    why: Refusal,
+    names: Names,
+    message: &mut List(u8),
+    help: &mut List(u8),
+) Stop![]u8 {
+    refusal_message(alloc, why, names, message)?
+    refusal_help(alloc, why, names.to, help)
+}
+
+fn refusal_message(alloc: Allocator, why: Refusal, names: Names, message: &mut List(u8)) Stop!void {
+    let (a, b) = (names.from, names.to)
+    match why {
+        .IntNarrows | .IntToFloat(_) | .FloatToInt => {
+            push_text(
+                alloc,
+                message,
+                fmt("`{} as {}` may lose information", a, b).to_string(alloc),
+            )?
+        },
+        .FloatNarrows => {
+            push_text(alloc, message, fmt("`{} as {}` may lose precision", a, b).to_string(alloc))?
+        },
+        .Payload(_) => push_text(
+            alloc,
+            message,
+            fmt(
+                "cannot cast `{}` to `{}`: variant `{}` has a payload",
+                a,
+                b,
+                names.variant,
+            ).to_string(alloc),
+        )?,
+        .IntoDistinct => push_text(
+            alloc,
+            message,
+            fmt("`as` cannot convert to the distinct type `{}`", b).to_string(alloc),
+        )?,
+        .RefToPtr | .PtrToPtr | .Other => {
+            push_text(alloc, message, fmt("cannot cast `{}` to `{}`", a, b).to_string(alloc))?
+        },
+    }
+    Ok()
+}
+
+// The help of a refusal into `to`; the label.
+fn refusal_help(alloc: Allocator, why: Refusal, b: []u8, help: &mut List(u8)) Stop![]u8 {
+    match why {
+        .IntNarrows => {
+            push_text(
+                alloc,
+                help,
+                fmt(
+                    "`as` only widens; narrow with `{}.try_from(x)` (a `?{}`) or `x.truncate({})` (wraps) (spec 5.2)",
+                    b,
+                    b,
+                    b,
+                ).to_string(alloc),
+            )?
+            Ok("not a lossless widening")
+        },
+        .IntToFloat(bits) => {
+            push_text(
+                alloc,
+                help,
+                fmt(
+                    "round to the nearest float: `{}.round_from(x)`; `{}` represents every integer of up to {} bits exactly",
+                    b,
+                    b,
+                    bits,
+                ).to_string(alloc),
+            )?
+            Ok("not exact for every value")
+        },
+        .FloatNarrows => {
+            push_text(
+                alloc,
+                help,
+                fmt(
+                    "round to the nearest `{}`: `{}.round_from(x)`; only `f32 as f64` widens",
+                    b,
+                    b,
+                ).to_string(alloc),
+            )?
+            Ok("not a lossless widening")
+        },
+        .IntoDistinct => {
+            push_text(
+                alloc,
+                help,
+                fmt(
+                    "write `{}.from(x)`; a literal needs no conversion: `let n: {} = 3`",
+                    b,
+                    b,
+                ).to_string(alloc),
+            )?
+            Ok("invalid cast")
+        },
+        .FloatToInt | .Payload(_) | .RefToPtr | .PtrToPtr | .Other => fixed(help, why),
+    }
+}
+
+// The help of a refusal that names no type, written into `help`; the label every such refusal
+// has.
+fn fixed(help: &mut List(u8), why: Refusal) Stop![]u8 {
+    let text = match why {
+        .FloatToInt => FLOAT_TO_INT_HELP,
+        .Payload(_) => "only enums whose variants have no payloads convert to their tag value",
+        .RefToPtr => REF_TO_PTR_HELP,
+        .PtrToPtr => "reinterpret pointers with `@bit_cast` inside `unsafe`",
+        .Other | .IntNarrows | .IntToFloat(_) | .FloatNarrows | .IntoDistinct => OTHER_HELP,
+    }
+    help.extend_from_slice(text)?
+    Ok("invalid cast")
+}
+
+const REF_TO_PTR_HELP: []u8 =
+    "a reference converts to a raw pointer to the same type: `&T as *T`, `&mut T as *mut T`"
+const OTHER_HELP: []u8 =
+    "`as` performs lossless numeric conversions and reference-to-pointer casts only"
+
+// The help of T0402 for a float to an integer.
+const FLOAT_TO_INT_HELP: []u8 =
+    "a float does not convert to an integer type with a cast; use `T.try_from(x)` with `T` the integer type (`None` unless the value is exactly representable; `i32.try_from(math.floor(x))` with `import std.math` to round down first)"
+
+test "the integer rows widen only where every value is kept" {
+    expect int_row(.U8, .I16) == Row.Cast(.IntWiden)
+    expect int_row(.U32, .Usize) == Row.Cast(.IntWiden)
+    expect int_row(.U32, .I32) == Row.Refused(.IntNarrows)
+    expect int_row(.I32, .U32) == Row.Cast(.BitCast)
+    expect int_row(.I64, .U32) == Row.Refused(.IntNarrows)
+    testing.expect_eq(31u32, value_bits(.I32))?
+    expect value_bits(.U16) <= mantissa_bits(.F32) and value_bits(.I64) > mantissa_bits(.F64)
+    expect IntWords.Cast != IntWords.Integer
+}
