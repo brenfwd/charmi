@@ -19,7 +19,10 @@
 //      other use is in its register or is reloaded; `RegOrStack` takes the spill slot.
 //    - Temps, then results: the registers of uses that die here are freed first (unless the
 //      results are written early), so a result may take one; a tied result takes the register of
-//      its use when that use dies, or gets a fresh register and a copy of it.
+//      its use when that use dies, or gets a fresh register and a copy of it.  A call's stack
+//      result takes no register: its place in `out` serves as its spill slot, so it is reloaded
+//      on demand like a spilled value, until the next call, which writes `out`: before it, each
+//      such value still to be read is copied to a spill slot of its own.
 //    - A register is taken from the free ones in the allocation order, callee-saved ones first
 //      for a value that lives past a call and last for the others; when none is free, the value
 //      whose next use is furthest is evicted.
@@ -167,6 +170,8 @@ pub(package) const RegAlloc = struct {
     copies: RegSet,
     temps: RegSet,
     drop_after: RegSet,
+    // The values of the block whose memory copy is a call's stack result in `out`.
+    in_out: List(VReg),
     // The spill area: where it starts from the stack pointer, the bytes the block uses, the most
     // any block used.
     spill_base: u32,
@@ -204,6 +209,7 @@ pub(package) const RegAlloc = struct {
             copies: RegSet.empty(),
             temps: RegSet.empty(),
             drop_after: RegSet.empty(),
+            in_out: List(VReg).init(alloc),
             spill_base,
             spill_used: 0,
             spill_top: 0,
@@ -244,6 +250,7 @@ pub(package) const RegAlloc = struct {
             copies: _,
             temps: _,
             drop_after: _,
+            in_out,
             spill_base: _,
             spill_used: _,
             spill_top: _,
@@ -255,6 +262,7 @@ pub(package) const RegAlloc = struct {
         use_ops.deinit()
         def_ops.deinit()
         cons.deinit()
+        in_out.deinit()
     }
 
     /// The callee-saved registers of the function's convention that the body wrote.
@@ -297,6 +305,7 @@ pub(package) const RegAlloc = struct {
         self.holder = RegValues.empty()
         self.free = self.allocatable
         self.spill_used = 0
+        self.in_out.clear()
         for at in 0..run.len as usize {
             let id = run.get(at.truncate(u32)) ?? break
             let inst = walk.f.inst(id)
@@ -380,6 +389,7 @@ pub(package) const RegAlloc = struct {
         inst: &Inst,
     ) Stop!void {
         self.constrain(M, ctx, walk, inst)?
+        if inst is .Call(_) { self.empty_out(M, ctx, walk)? }
         self.evacuate(M, ctx, walk)?
         self.place_uses(M, ctx, walk)?
         self.take_temps(M, ctx, walk)?
@@ -434,7 +444,7 @@ pub(package) const RegAlloc = struct {
                     self.cons.set_use(first + index, part_use(ctx, regs, arg.part, false)?)
                 }
                 for (index, result) in call.results.enumerate() {
-                    self.cons.set_def(index, part_def(ctx, regs, result.part, true)?)
+                    self.cons.set_def(index, result_def(ctx, regs, result.part)?)
                 }
                 self.cons.clobber(self.allocatable.minus(regs.callee_saved))
                 self.calls = true
@@ -684,11 +694,55 @@ pub(package) const RegAlloc = struct {
             }
         }
         for index in defs.first..defs.end {
+            if self.cons.def_at(index - defs.first) is .Out(offset) {
+                self.leave_in_out(ctx, index, offset)?
+            }
+        }
+        for index in defs.first..defs.end {
             if self.cons.def_at(index - defs.first) is .Reg { self.place_def(M, ctx, walk, index)? }
         }
         for index in defs.first..defs.end {
             let def_op = self.def_op(ctx, index)?
             self.value_mut(ctx, def_op.value)?.next_use = def_op.next
+        }
+        Ok()
+    }
+
+    // The result at `index` stays in `out` at `offset`, which is its spill slot until the next
+    // call.
+    fn leave_in_out(self: &mut RegAlloc, ctx: &Ctx, index: usize, offset: u32) Stop!void {
+        let result = self.def_op(ctx, index)?
+        if result.next == NONE { return Ok() }
+        self.value_mut(ctx, result.value)?.spill = Some(offset.bit_cast(i32))
+        self.in_out.push(result.value)?
+        Ok()
+    }
+
+    // Before a call, which writes `out`: a value read from there that is also in a register
+    // loses its copy in `out` (an eviction stores it to a slot of its own), and one that is only
+    // there is copied to a spill slot through a register it borrows.
+    fn empty_out(
+        self: &mut RegAlloc,
+        comptime M: type,
+        ctx: &Ctx,
+        walk: &mut BlockWalk(M),
+    ) Stop!void {
+        for index in 0..self.in_out.len() {
+            let value = entry(VReg, ctx, &self.in_out, index)?
+            let state = self.value_mut(ctx, value)?
+            if state.home is Some(_) { state.spill = None }
+        }
+        while self.in_out.pop() is Some(value) {
+            let state = self.value(ctx, value)?
+            let Some(offset) = state.spill else { continue }
+            self.value_mut(ctx, value)?.spill = None
+            if state.next_use == NONE { continue }
+            let class = walk.f.class_of(value)
+            let reg = self.take(M, ctx, walk, Bank.from(class), self.locked(), false)?
+            self.traffic.reloads += 1
+            walk.m.reload(&mut walk.e.sink, class, reg, offset)?
+            self.written = self.written.with(reg)
+            self.spill_value(M, ctx, walk, value, reg)?
         }
         Ok()
     }
@@ -1030,6 +1084,12 @@ fn part_use(ctx: &Ctx, regs: &ConvRegs, part: Part, results: bool) Stop!Use {
 }
 
 // The constraint of a result part of a call (`results`) or of a parameter part.
+// The constraint of a result part of a call: a stack part stays in `out`.
+fn result_def(ctx: &Ctx, regs: &ConvRegs, part: Part) Stop!Def {
+    if part is .Stack(offset) { return Ok(.Out(offset)) }
+    part_def(ctx, regs, part, true)
+}
+
 fn part_def(ctx: &Ctx, regs: &ConvRegs, part: Part, results: bool) Stop!Def {
     match part_use(ctx, regs, part, results)? {
         .Fixed(r) => Ok(.Fixed(r)),
