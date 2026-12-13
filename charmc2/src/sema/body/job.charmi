@@ -147,6 +147,7 @@ import sema.body.answers.DeclSites
 import sema.body.block.type_of
 import sema.body.dispatch.BodyChecker
 import sema.body.names.fn_type
+import sema.body.template.template_instance
 import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Checker
 import sema.ctx.cx.Cx
@@ -307,7 +308,7 @@ fn check_in(db: &Db(Host), start: Start) Stop!Check {
         syntax,
         scopes: index.scopes(syntax.item),
         module,
-        mode: if code is .Constant(_) { Mode.Const } else { Mode.Code },
+        mode: mode_of(db, item, &code)?,
         checker: dyn Checker(&checker),
         evaluator,
         scratch: db.ctx().alloc(),
@@ -330,6 +331,16 @@ fn check_in(db: &Db(Host), start: Start) Stop!Check {
     }
     db.report(buf)?
     copy_check(db.keep(), &check)
+}
+
+// What kind of code `item` is: a constant's initializer, a generic function's definition check or
+// an ordinary body.
+fn mode_of(db: &Db(Host), item: Item, code: &Code) Stop!Mode {
+    if *code is .Constant(_) { return Ok(Mode.Const) }
+    if item is .Decl(_) and checked_instance(db, item)? is Some(_) {
+        return Ok(Mode.Template(.Bounded))
+    }
+    Ok(Mode.Code)
 }
 
 // `check` copied into `keep`, value by value: the copy borrows nothing of the check.
@@ -388,11 +399,34 @@ fn function_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
     }
     let host = db.host()
     let Some(ty) = fn_type(db.ctx(), host.decls, host.pool, sig)? else {
-        return Err(db.ctx().unimplemented("the definition-time check of generic functions"))
+        return template_code(db, decl, core)
     }
-    let result = sig.result
-        ?? return Err(db.ctx().unimplemented("the definition-time check of generic functions"))
+    let result = sig.result ?? return template_code(db, decl, core)
     Ok(.Function(core, result, ty))
+}
+
+// A generic function's code for its definition-time check (6.2): its signature as the instance
+// of its own bounded parameters gives it.  What `sema.body.template` does not take stops as not
+// implemented.
+fn template_code(db: &Db(Host), decl: DeclId, core: Node) Stop!Code {
+    let Some(instance) = template_instance(db, decl)? else {
+        return Err(db.ctx().unimplemented("the definition-time check of this generic function"))
+    }
+    let found = db.get(Instance, InstanceKey.from(instance))?
+    let ty = found.ty
+        ?? return Err(db.ctx().unimplemented("the definition-time check of a failed signature"))
+    let result = found.sig.result
+        ?? return Err(db.ctx().unimplemented("the definition-time check of a failed signature"))
+    Ok(.Function(core, result, ty))
+}
+
+// The instance whose parameters and arguments the check of `item` binds: the instance itself, or
+// the template's own (`template_instance`).
+fn checked_instance(db: &Db(Host), item: Item) Stop!?InstanceId {
+    match item {
+        .Instance(instance) => Ok(Some(instance)),
+        .Decl(decl) => template_instance(db, decl),
+    }
 }
 
 // Checks the item's code into the tree: its body, with its parameters bound.
@@ -471,7 +505,7 @@ fn is_comptime(cx: &Cx, param: Node) Stop!bool {
 
 // The argument of the checked instance's `n`th compile-time parameter.
 fn instance_argument(cx: &Cx, n: usize) Stop!ValueId {
-    let .Instance(instance) = cx.item() else {
+    let Some(instance) = checked_instance(cx.db(), cx.item())? else {
         return Err(cx.ctx().bug("body: a compile-time parameter outside an instance"))
     }
     let args = cx.host().pool.instance_key(instance).args
@@ -483,10 +517,15 @@ fn instance_argument(cx: &Cx, n: usize) Stop!ValueId {
 
 // The type the signature of `decl` gives its parameter `at`.
 fn param_type(cx: &Cx, at: usize) Stop!TypeId {
-    let found: ?TypeId = match cx.item() {
-        .Decl(decl) => written_type(cx.db().get(Signature, DeclKey.from(decl))?.params, at),
-        .Instance(instance) => {
+    let found: ?TypeId = match checked_instance(cx.db(), cx.item())? {
+        Some(instance) => {
             written_type(cx.db().get(Instance, InstanceKey.from(instance))?.sig.params, at)
+        },
+        None => {
+            let .Decl(decl) = cx.item() else {
+                return Err(cx.ctx().bug("body: an instance that is no instance"))
+            }
+            written_type(cx.db().get(Signature, DeclKey.from(decl))?.params, at)
         },
     }
     found.ok_or(cx.ctx().unimplemented("generic functions"))
