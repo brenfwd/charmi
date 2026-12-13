@@ -50,7 +50,34 @@
 // Determinism: nothing a job sees depends on the thread that runs it: `Job` hides the thread, and
 // a scope reports the error of its first failing job in spawn order, not the first in time.
 // `Schedule.Seeded` picks the next job and the next victim with a seeded generator: with
-// `threads = 1` a seed replays one schedule exactly.
+// `threads = 1` a seed replays one schedule exactly; a scope then also waits for its jobs in a
+// seeded order, so one thread explores many orders.
+//
+// Rules for callers:
+// - A job may borrow only what outlives the `scope` call that spawned it, not the scope body's own
+//   locals: the compiler cannot check this (`@thread_spawn` is reserved to std), so the pool checks
+//   only that a job's closure is `Send`.
+// - A future made by `future_for` is completed or failed by its producer before the producer ends;
+//   a waiter that installs one where the producer can see it re-checks, after installing, whether
+//   the value is already there and completes the future itself if so (the protocol modelled in
+//   specs/tla/jobs, model `lazy`).  A cycle through one thread's own stack is the caller's to
+//   detect before it waits.
+// - `grow_stack` runs `f` on a `SEGMENT` (1 MiB) fiber stack, which the compiler checks against the
+//   deepest path reachable from `f`: every job a wait inside it may help with counts, recursion
+//   through jobs counts once, and a `@recursive(max_depth = N)` function reachable from `f` counts
+//   with its full bound.  A program with such a bound that does not fit does not compile; recurse
+//   through `grow_stack` instead.  A started thread's stack is 64 MiB under the same check.
+// - The caller of `Pool.run` must not itself run on a fiber of another scheduler: `grow_stack`
+//   makes each thread's own scheduler, which takes the thread's scheduler word.
+// - The pool's allocator must be safe to use from several threads.
+//
+// Costs (counted, in `Stats`): one record allocation per spawned job or future; about 2 queue-lock
+// acquisitions, 0.07 scheduler-lock acquisitions and 0.01 wake-ups per job for a fan-out of 1,111
+// jobs on 4 threads; no thread parks while a slot is free and a job is queued (`idle_while_ready`).
+// Measured wall times (benches at the end, 512 jobs of about 0.5 ms; 16 vCPUs of mixed fast and
+// slow cores under a load of 3 to 4; information, not an assertion): 1 thread 270 ms, 4 threads
+// 75 ms (3.7x), 8 threads 45 ms (6.1x), 16 threads 26-28 ms (9.9-10.5x); the CPU time per job
+// rises by 30% at 16 threads, the slow cores' share.
 
 import base.ctx.Ctx
 import base.ctx.Scratch
@@ -66,6 +93,7 @@ import std.mem.Allocator
 import std.sync.Atomic
 import std.sync.Channel
 import std.sync.Mutex
+import std.sync.MutexGuard
 import std.testing
 import std.thread
 import std.thread.JoinHandle
@@ -134,6 +162,17 @@ pub const Stats = struct {
     pub sleeps: u64 = 0,
     /// Waits that found a cycle.
     pub cycles: u64 = 0,
+    /// Times a thread parked without a slot while a slot was free and a job was queued: 0 when no
+    /// thread is ever idle while there is work it could run.
+    pub idle_while_ready: u64 = 0,
+    /// Acquisitions of the scheduler lock.
+    pub scheduler_locks: u64 = 0,
+    /// Acquisitions of a queue's lock.
+    pub queue_locks: u64 = 0,
+    /// Wake-ups sent to parked threads.
+    pub wakes: u64 = 0,
+    /// Job records made (one allocation each).
+    pub records: u64 = 0,
 
     fn of_class(self: &mut Self, class: Class) &mut ClassStats {
         match class {
@@ -393,6 +432,8 @@ const Core = linear struct {
     free_hint: Atomic(u32),
     // Records not yet done: `run` waits for 0.
     live: Atomic(u32),
+    // The pool's own costs, for `Stats`.
+    costs: Costs,
     ceiling: u32,
     schedule: Schedule,
     symbols: usize,
@@ -411,7 +452,28 @@ const Core = linear struct {
     }
 
     fn wake(self: &Self, i: u32) void {
+        Costs.count(&self.costs.wakes)
         if self.permits.get(i as usize) is Some(ch) { _ = ch.sender().try_send(1) }
+    }
+
+    // The scheduler lock, counted.
+    fn lock_sched(self: &Self) MutexGuard(Sched) {
+        Costs.count(&self.costs.scheduler_locks)
+        self.sched.lock()
+    }
+
+    // A queue's lock, counted.
+    fn lock_queue(self: &Self, q: &Mutex(List(usize))) MutexGuard(List(usize)) {
+        Costs.count(&self.costs.queue_locks)
+        q.lock()
+    }
+
+    // `Queued -> Running` for the one claimer that wins, which takes the job off the count of
+    // claimable ones.
+    fn claim(self: &Self, r: usize) bool {
+        if not claim_record(r) { return false }
+        _ = self.queued.fetch_sub(1, .SeqCst)
+        true
     }
 
     fn park(self: &Self, i: u32) void {
@@ -524,7 +586,7 @@ const Core = linear struct {
     // oldest; under `Schedule.Seeded`, one at random.
     fn take_from(self: &Self, q: &Mutex(List(usize)), i: u32, own: bool) ?usize {
         loop {
-            var g = q.lock()
+            var g = self.lock_queue(q)
             let n = g.get().len()
             let at = self.pick(i, n, own) ?? {
                 g.unlock()
@@ -533,8 +595,7 @@ const Core = linear struct {
             let entry = g.get_mut().remove(at)
             g.unlock()
             let r = entry ?? return None
-            _ = self.queued.fetch_sub(1, .SeqCst)
-            if claim(r) { return Some(r) }
+            if self.claim(r) { return Some(r) }
             // SAFETY: the entry's reference, now dropped: someone else claimed the job.
             unsafe { release(r) }
         }
@@ -579,7 +640,7 @@ const Core = linear struct {
     // Gives a heavy permit back and wakes the threads sleeping for one.
     fn give_permit(self: &Self) void {
         _ = self.heavy_running.fetch_sub(1, .SeqCst)
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         self.wake_sleepers(g.get_mut(), 0)
         g.unlock()
     }
@@ -790,7 +851,7 @@ const Core = linear struct {
         let last = self.live.fetch_sub(1, .SeqCst) == 1
         if permit { _ = self.heavy_running.fetch_sub(1, .SeqCst) }
         if rec.sleepers.load(.SeqCst) == 0 and not last and not permit { return }
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         let s = g.get_mut()
         rec.sleepers.store(0, .SeqCst)
         self.wake_sleepers(s, r)
@@ -805,7 +866,7 @@ const Core = linear struct {
         let rec = unsafe { record_at(r) }
         rec.state.store(DONE, .SeqCst)
         if rec.sleepers.load(.SeqCst) == 0 { return }
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         rec.sleepers.store(0, .SeqCst)
         self.wake_sleepers(g.get_mut(), r)
         g.unlock()
@@ -865,6 +926,7 @@ const Core = linear struct {
                 queued: Atomic(u32).init(0),
                 free_hint: Atomic(u32).init(threads - 1),
                 live: Atomic(u32).init(0),
+                costs: Costs.init(),
                 ceiling,
                 schedule: config.schedule,
                 symbols,
@@ -910,7 +972,7 @@ const Core = linear struct {
 
     // Tells the threads to end and joins them.
     fn stop(self: &Self) void {
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         g.get_mut().stopping = true
         g.unlock()
         for i in 0..self.ceiling { self.wake(i) }
@@ -925,7 +987,7 @@ const Core = linear struct {
 
     // Thread 0, the caller of `Pool.run`, takes the implicit slot.
     fn enter(self: &Self) void {
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         let s = g.get_mut()
         if s.states.get_mut(0) is Some(st) { *st = .Run }
         s.running += 1
@@ -934,7 +996,7 @@ const Core = linear struct {
 
     // Thread 0 leaves with the implicit slot.
     fn leave(self: &Self) void {
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         let s = g.get_mut()
         if s.states.get_mut(0) is Some(st) { *st = .Absent }
         s.running -= 1
@@ -943,9 +1005,10 @@ const Core = linear struct {
 
     // The accounting: the scheduler's counters and every thread's job costs.  Between runs.
     fn totals(self: &Self) Stats {
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         var all = g.get().stats
         g.unlock()
+        self.costs.add_to(&mut all)
         for local in self.locals.as_slice() {
             add_class(&mut all.ordinary, &local.stats.ordinary)
             add_class(&mut all.heavy, &local.stats.heavy)
@@ -956,7 +1019,7 @@ const Core = linear struct {
     // Claims the first queued entry of `q`, newest first, that descends from `target`.
     fn take_matching(self: &Self, q: &Mutex(List(usize)), target: usize) ?usize {
         loop {
-            var g = q.lock()
+            var g = self.lock_queue(q)
             var found: ?usize = None
             let entries = g.get().as_slice()
             var k = entries.len
@@ -971,8 +1034,7 @@ const Core = linear struct {
             let entry = if found is Some(at) { g.get_mut().remove(at) } else { None }
             g.unlock()
             let r = entry ?? return None
-            _ = self.queued.fetch_sub(1, .SeqCst)
-            if claim(r) { return Some(r) }
+            if self.claim(r) { return Some(r) }
             // SAFETY: the entry's reference: someone else claimed the job.
             unsafe { release(r) }
         }
@@ -996,7 +1058,7 @@ const Core = linear struct {
             .Ordinary => false,
             .Heavy => self.heavy_permit(i)?,
         }
-        if claim(r) { return Some(permit) }
+        if self.claim(r) { return Some(permit) }
         if permit { self.give_permit() }
         None
     }
@@ -1039,7 +1101,7 @@ const Core = linear struct {
     fn sleep_on(self: &Self, i: u32, target: usize, alloc: Allocator) SleepEnd {
         // SAFETY: the caller holds `target`.
         let rec = unsafe { record_at(target) }
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         let s = g.get_mut()
         if rec.state.load(.SeqCst) == DONE {
             g.unlock()
@@ -1096,7 +1158,7 @@ const Core = linear struct {
     // Parks thread `i` until it holds a slot again.
     fn await_slot(self: &Self, i: u32) void {
         loop {
-            var g = self.sched.lock()
+            var g = self.lock_sched()
             let run = holds_slot(g.get(), i)
             g.unlock()
             if run { return }
@@ -1107,9 +1169,13 @@ const Core = linear struct {
     // Parks worker `i` until it holds a slot (true) or the pool stops (false).
     fn await_run(self: &Self, i: u32) bool {
         loop {
-            var g = self.sched.lock()
-            let run = holds_slot(g.get(), i)
-            let stopping = g.get().stopping
+            var g = self.lock_sched()
+            let s = g.get_mut()
+            let run = holds_slot(s, i)
+            let stopping = s.stopping
+            if not run and not stopping and s.tokens.free > 0 and self.queued.load(.SeqCst) > 0 {
+                s.stats.idle_while_ready += 1
+            }
             g.unlock()
             if run { return true }
             if stopping { return false }
@@ -1124,7 +1190,7 @@ const Core = linear struct {
                 self.run_taken(i, r, permit)
                 continue
             }
-            var g = self.sched.lock()
+            var g = self.lock_sched()
             self.give_slot(g.get_mut(), i, .Idle)
             g.unlock()
             return
@@ -1138,7 +1204,7 @@ const Core = linear struct {
                 self.run_taken(0, r, permit)
                 continue
             }
-            var g = self.sched.lock()
+            var g = self.lock_sched()
             if self.live.load(.SeqCst) == 0 {
                 g.unlock()
                 return
@@ -1151,7 +1217,7 @@ const Core = linear struct {
 
     // Thread `i` sleeps until a heavy permit may be free.
     fn sleep_for_permit(self: &Self, i: u32) void {
-        var g = self.sched.lock()
+        var g = self.lock_sched()
         if self.heavy_running.load(.SeqCst) < self.heavy_limit {
             g.unlock()
             return
@@ -1166,6 +1232,7 @@ const Core = linear struct {
     // Queues the job `r` on thread `i` (heavy jobs on the shared heavy queue) and wakes a thread for
     // it; with no memory for the queue entry, runs it here.
     fn enqueue(self: &Self, i: u32, r: usize) void {
+        Costs.count(&self.costs.records)
         _ = self.live.fetch_add(1, .SeqCst)
         // SAFETY: the caller holds `r`.
         let q = match unsafe { record_at(r) }.class {
@@ -1173,19 +1240,53 @@ const Core = linear struct {
                 ?? fatal_bug("a thread index beyond the pool's ceiling"),
             .Heavy => &self.heavy,
         }
-        var g = q.lock()
+        _ = self.queued.fetch_add(1, .SeqCst)
+        var g = self.lock_queue(q)
         let pushed = g.get_mut().push(r)
         g.unlock()
         if pushed is Err(_) {
             // SAFETY: the entry was not queued: its reference is dropped after the run.
-            if claim(r) { self.run_taken(i, r, false) } else { unsafe { release(r) } }
+            if self.claim(r) { self.run_taken(i, r, false) } else { unsafe { release(r) } }
             return
         }
-        _ = self.queued.fetch_add(1, .SeqCst)
         if self.free_hint.load(.SeqCst) == 0 { return }
-        var s = self.sched.lock()
+        var s = self.lock_sched()
         self.grant(s.get_mut())
         s.unlock()
+    }
+}
+
+// Counted operations of the pool itself.
+const Costs = linear struct {
+    scheduler_locks: Atomic(u64),
+    queue_locks: Atomic(u64),
+    wakes: Atomic(u64),
+    records: Atomic(u64),
+
+    fn init() Costs {
+        Costs {
+            scheduler_locks: Atomic(u64).init(0),
+            queue_locks: Atomic(u64).init(0),
+            wakes: Atomic(u64).init(0),
+            records: Atomic(u64).init(0),
+        }
+    }
+
+    fn count(counter: &Atomic(u64)) void { _ = counter.fetch_add(1, .Relaxed) }
+
+    fn add_to(self: &Self, stats: &mut Stats) void {
+        stats.scheduler_locks = self.scheduler_locks.load(.Relaxed)
+        stats.queue_locks = self.queue_locks.load(.Relaxed)
+        stats.wakes = self.wakes.load(.Relaxed)
+        stats.records = self.records.load(.Relaxed)
+    }
+
+    fn deinit(self: Self) void {
+        let Costs { scheduler_locks, queue_locks, wakes, records } = self
+        scheduler_locks.deinit()
+        queue_locks.deinit()
+        wakes.deinit()
+        records.deinit()
     }
 }
 
@@ -1258,7 +1359,7 @@ fn holds_slot(s: &Sched, i: u32) bool {
 }
 
 // `Queued -> Running`: true for the one claimer that wins.
-fn claim(r: usize) bool {
+fn claim_record(r: usize) bool {
     // SAFETY: the caller holds `r`.
     unsafe { record_at(r) }.state.compare_exchange(QUEUED, RUNNING, .SeqCst) is Ok(_)
 }
@@ -1669,6 +1770,7 @@ unsafe fn destroy(addr: usize) void {
             queued,
             free_hint,
             live,
+            costs,
             ..
         } = p.read()
         let Sched {
@@ -1695,6 +1797,7 @@ unsafe fn destroy(addr: usize) void {
         queued.deinit()
         free_hint.deinit()
         live.deinit()
+        costs.deinit()
         alloc.destroy(Core, p)
     }
 }
@@ -1766,7 +1869,8 @@ pub const Pool = linear struct {
         let c = unsafe { core_at(self.core) }
         let r = Boxed(F, T).create(c.alloc, .Ordinary, 0, 0, 1, f)?
         _ = c.live.fetch_add(1, .SeqCst)
-        _ = claim(r)
+        // The root was never queued: it is not on the count of claimable jobs.
+        _ = claim_record(r)
         c.enter()
         c.run_here(0, r, false)
         c.quiesce()
@@ -2491,5 +2595,28 @@ test "a wait on a grown stack sleeps or helps, and its segments are returned" (a
     let c = unsafe { core_at(pool.core) }
     for local in c.locals.as_slice() {
         if &local.fibers is Some(f) { testing.expect_eq(0usize, f.live())? }
+    }
+}
+
+test "no thread idles while work is ready, and the pool's own costs per job are bounded" (
+    alloc: Allocator,
+) {
+    for seed in 0u64..8 {
+        defer let sum = Atomic(u64).init(0)
+        var config = Config.for_threads(4)
+        config.schedule = .Seeded(seed)
+        let (_, stats) = run_in(alloc, config, void, fn |&sum| (job) Stop!void {
+            if fan_out(job, 3, 10, 0, &sum) is Err(_) { return Err(.Bug) }
+            Ok()
+        })?
+        let jobs = stats.ordinary.jobs
+        testing.expect_eq(1u64 + 10 + 100 + 1000, jobs)?
+        testing.expect_eq(0u64, stats.idle_while_ready)?
+        testing.expect_eq(jobs - 1, stats.records)?
+        // Measured on 16 cores, seed 0: 2,478 queue locks, 76 scheduler locks, 6 wake-ups for 1,111
+        // jobs.  The bounds leave room for schedules where idle threads look for work more often.
+        expect stats.queue_locks <= 8 * jobs
+        expect stats.scheduler_locks <= jobs
+        expect stats.wakes <= jobs
     }
 }
