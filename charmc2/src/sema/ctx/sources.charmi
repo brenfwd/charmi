@@ -1,0 +1,149 @@
+// sema.ctx.sources: the syntax a check reads, and what its local names are bound to.
+//
+// Exports, each imported by name (`import sema.ctx.sources.Sources`): `SourceFrame`, `Sources`.
+//
+// A check reads the item's own syntax and, while it checks a macro call, the syntax the call
+// expanded to.  Each is a frame of the source stack: its tree and item, its scopes (`index`), the
+// `tt` source its records name, and how its positions are reported.  The bindings of the locals of
+// every frame are one flat array: a frame owns the run that starts at `first`, one entry per local
+// of its scopes, empty until the checker binds it.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.stop.fatal_bug
+import diag.diagnostic.Pos
+import index.scope
+import index.scope.ItemScopes
+import sema.ctx.frames.Binding
+import sema.tt.ids.Origin
+import sema.tt.ids.SourceId
+import sema.tt.ids.Syn
+import std.testing
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.tree.Syntax
+
+/// One syntax the check reads: the item's own, or a macro expansion's.
+pub const SourceFrame = struct {
+    /// The tree and the bytes.
+    pub syntax: Syntax,
+    /// The item whose node offsets are this source's positions.
+    pub item: ItemId,
+    /// Its locals, scopes and uses.
+    pub scopes: ItemScopes,
+    /// The source the tree's records name.
+    pub id: SourceId,
+    /// The module whose names it sees: the item's, or the macro's for an expansion.
+    pub module: DeclId,
+    /// The first byte relative positions count from: the declaration's first byte.
+    pub base: u32,
+    /// For an expansion: where its diagnostics are placed in the item (the call), and the macro.
+    pub site: ?Pos,
+    pub macro_decl: ?DeclId,
+    /// The first entry of its bindings in the flat array (set by `Sources.push`).
+    pub(package) first: u32,
+}
+
+/// The stack of sources and the bindings of their locals.
+pub const Sources = linear struct {
+    frames: List(SourceFrame),
+    bindings: List(?Binding),
+
+    /// No source yet; memory from `alloc`.
+    pub fn init(alloc: Allocator) Sources {
+        Sources { frames: List(SourceFrame).init(alloc), bindings: List(?Binding).init(alloc) }
+    }
+
+    /// Frees the stacks.
+    pub fn deinit(self: Sources) void {
+        let Sources { frames, bindings } = self
+        frames.deinit()
+        bindings.deinit()
+    }
+
+    /// Enters `frame`, with none of its locals bound.
+    pub fn push(self: &mut Sources, frame: SourceFrame) Stop!void {
+        var entered = frame
+        entered.first = self.bindings.len().truncate(u32)
+        for _ in 0..frame.scopes.locals.len { self.bindings.push(None)? }
+        Ok(self.frames.push(entered)?)
+    }
+
+    /// Leaves the innermost source and forgets its bindings; the item's own source stays.
+    pub fn pop(self: &mut Sources) ?SourceFrame {
+        if self.frames.len() < 2 { return None }
+        let left = self.frames.pop() ?? return None
+        self.bindings.truncate(left.first as usize)
+        Some(left)
+    }
+
+    /// The innermost source.
+    pub fn top(self: &Sources) &SourceFrame {
+        self.frames.last() ?? fatal_bug("a check reads no source")
+    }
+
+    /// How many sources are entered.
+    pub fn depth(self: &Sources) usize { self.frames.len() }
+
+    /// Where the record of `at` comes from: the innermost source and the node's offset in its item.
+    pub fn origin(self: &Sources, at: Node) Origin {
+        let top = self.top()
+        let offset = top.syntax.offset_in_item(at) ?? return Origin { source: top.id, syntax: None }
+        Origin { source: top.id, syntax: Syn.try_from(offset) }
+    }
+
+    /// Where a diagnostic about `at` is placed: in the item, relative to the declaration; a node of
+    /// an expansion is placed at the call.
+    pub fn pos(self: &Sources, at: Node) Pos {
+        let top = self.top()
+        if top.site is Some(site) { return site }
+        let span = top.syntax.span(at)
+        Pos.rel(span.lo.saturating_sub(top.base), span.hi.saturating_sub(top.base))
+    }
+
+    /// The node of the innermost source at `offset` of its item.
+    pub fn node_at(self: &Sources, offset: u32) ?Node {
+        let top = self.top()
+        top.syntax.node_in_item(top.item, offset)
+    }
+
+    /// The local of the innermost source that the name at `at` refers to; `None` when it is not a
+    /// local (or `at` is no name).
+    pub fn local_of(self: &Sources, at: Node) ?scope.LocalId {
+        let top = self.top()
+        let offset = top.syntax.offset_in_item(at) ?? return None
+        top.scopes.binding(offset) ?? None
+    }
+
+    /// The local of the innermost source that the node at `at` declares: a binding name, a
+    /// parameter, a capture.  A scan of the source's locals.
+    pub fn declared(self: &Sources, at: Node) ?scope.LocalId {
+        let top = self.top()
+        let offset = top.syntax.offset_in_item(at) ?? return None
+        for (index, local) in top.scopes.locals.enumerate() {
+            if local.node == offset { return scope.LocalId.try_from(index.truncate(u32)) }
+        }
+        None
+    }
+
+    /// What the local `local` of the innermost source is bound to; `None` before it is bound.
+    pub fn binding(self: &Sources, local: scope.LocalId) ?Binding {
+        let at = self.top().first as usize + local.raw() as usize
+        *(self.bindings.get(at) ?? &None)
+    }
+
+    /// Binds `local` of the innermost source.
+    pub fn bind(self: &mut Sources, local: scope.LocalId, binding: Binding) Stop!void {
+        let at = self.top().first as usize + local.raw() as usize
+        let slot = self.bindings.get_mut(at) ?? return Err(.Bug)
+        *slot = Some(binding)
+        Ok()
+    }
+}
+
+test "an empty stack keeps its first source and binds nothing" (alloc: Allocator) {
+    var sources = Sources.init(alloc)
+    defer sources.deinit()
+    testing.expect_eq(0usize, sources.depth())?
+    expect sources.pop() is None
+}
