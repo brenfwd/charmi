@@ -55,13 +55,18 @@ import interp.exec.Reg
 import interp.memory.BASE
 import interp.memory.Ptr
 import interp.ops
+import interp.repr.BYTE_BITS
 import interp.repr.Env
+import interp.repr.SLICE_BYTES
 import interp.repr.Scalar
+import interp.repr.USIZE_BYTES
 import interp.trap.Arith
 import interp.trap.ArithOp
 import interp.trap.Halt
 import interp.trap.Lengths
 import interp.vector
+import interp.vector.CHECKED_NO_OPTION
+import interp.vector.give
 import types.key.NONE_CASE
 import types.key.SOME_CASE
 import types.key.TypeId
@@ -183,6 +188,14 @@ const U32: Scalar = Scalar { kind: .Uint, bytes: 4 }
 const USIZE: Scalar = Scalar { kind: .Uint, bytes: 8 }
 const CRC32C: u64 = 0x82F6_3B78
 const CRC32: u64 = 0xEDB8_8320
+// `max_align_t`'s alignment on the C side.
+const C_MAX_ALIGN: u128 = 16
+// The sizes of the per-process states the runtime asks for, and their alignment.
+const BENCH_STATE_BYTES: u64 = 1024
+const HEAP_PROCESS_STATE_BYTES: u64 = 16384
+const HEAP_C_STATE_BYTES: u64 = 4096
+const ERRNO_BYTES: u64 = 4
+const STATE_ALIGN: u64 = 16
 
 fn operand(m: &Machine, v: &IntrinsicCode, index: u32) Part { m.part(v.first + index) }
 
@@ -192,12 +205,6 @@ fn on_vector(m: &Machine, v: &IntrinsicCode) bool { not operand(m, v, 0).scalar.
 fn value(m: &mut Machine, v: &IntrinsicCode, index: u32) Halt!Val {
     let part = operand(m, v, index)
     m.read(part.arg, part.scalar)
-}
-
-// Writes the scalar result `bits`.
-fn give(m: &mut Machine, v: &IntrinsicCode, bits: u128) Halt!void {
-    let Some(dst) = v.dst else { return Ok() }
-    m.write(dst, v.scalar, Reg { bits: arith.wrap(v.scalar, bits), prov: 0, set: true })
 }
 
 // The size of what a pointer or slice of type `ty` points to.
@@ -214,10 +221,10 @@ fn pointee_size(m: &mut Machine, ctx: &Ctx, env: Env, ty: TypeId) Halt!u64 {
 // The pointer and the length of the slice operand `index`.
 fn slice_operand(m: &mut Machine, v: &IntrinsicCode, index: u32) Halt!(Val, u64) {
     let part = operand(m, v, index)
-    let at = m.bytes_of(part.arg, 16)?
+    let at = m.bytes_of(part.arg, SLICE_BYTES)?
     let first = m.image.memory.load(at, m.image.memory.word())
-    let len = m.image.memory.load(at + 8, 8)
-    if not first.set or not len.set { return Err(m.uninit(16)) }
+    let len = m.image.memory.load(at + USIZE_BYTES, USIZE_BYTES)
+    if not first.set or not len.set { return Err(m.uninit(SLICE_BYTES)) }
     Ok((Val { bits: first.bits, prov: first.prov }, len.bits.truncate(u64)))
 }
 
@@ -289,7 +296,7 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
             .SliceCopyFrom |
             .CryptoSecureZero => memory(m, ctx, env, v),
         .ValgrindRequest => give(m, v, 0),
-        .HeapCMaxAlign => give(m, v, 16),
+        .HeapCMaxAlign => give(m, v, C_MAX_ALIGN),
         .X86Crc32c => crc(m, v, CRC32C),
         .Aarch64Crc32 => crc(m, v, CRC32),
         .IntCheckedAdd | .IntCheckedSub | .IntCheckedMul | .IntCheckedDiv | .IntCheckedRem => {
@@ -324,11 +331,11 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
             m.deactivate()
             Ok()
         },
-        .BenchState => state(m, v, 1024),
-        .HeapProcessState => state(m, v, 16384),
-        .HeapCState => state(m, v, 4096),
-        .HeapTlsStripe | .FiberTlsSlot => state(m, v, 8),
-        .SysErrnoLocation => state(m, v, 4),
+        .BenchState => state(m, v, BENCH_STATE_BYTES),
+        .HeapProcessState => state(m, v, HEAP_PROCESS_STATE_BYTES),
+        .HeapCState => state(m, v, HEAP_C_STATE_BYTES),
+        .HeapTlsStripe | .FiberTlsSlot => state(m, v, USIZE_BYTES),
+        .SysErrnoLocation => state(m, v, ERRNO_BYTES),
         .FiberSwitch | .HeapCFree | .SysSpawnAddchdir | .SysCLayout | .ArchCpuHas => Err(
             .Stopped(
                 ctx.unimplemented("an operating-system intrinsic in the reference interpreter"),
@@ -382,7 +389,7 @@ fn state(m: &mut Machine, v: &IntrinsicCode, size: u64) Halt!void {
     while m.states_of.len() <= key { m.states_of.push(Val { bits: 0, prov: 0 })? }
     var found = *(m.states_of.get(key) ?? &Val { bits: 0, prov: 0 })
     if found.prov == 0 {
-        let addr = m.image.memory.alloc_block(size, 16)?
+        let addr = m.image.memory.alloc_block(size, STATE_ALIGN)?
         m.image.memory.fill(addr - BASE, size, 0)
         let prov = m.image.memory.new_object(addr, size, .Heap, true, 0)?
         found = Val { bits: addr as u128, prov }
@@ -449,6 +456,24 @@ fn bits_of(m: &mut Machine, v: &IntrinsicCode) Halt!void {
     give(m, v, ops.bits_op(v.op, scalar, value(m, v, 0)?.bits))
 }
 
+// Copies `count` elements of the type the first operand points to from `src` to `dst`.
+fn copy_elements(
+    m: &mut Machine,
+    ctx: &Ctx,
+    env: Env,
+    v: &IntrinsicCode,
+    dst: Val,
+    src: Val,
+    count: u64,
+) Halt!void {
+    let len = count.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
+    if len == 0 { return Ok() }
+    let from = m.resolve(src.bits.truncate(u64), src.prov, len, false)?
+    let to = m.resolve(dst.bits.truncate(u64), dst.prov, len, true)?
+    m.image.memory.move_bytes(to, from, len)
+    Ok()
+}
+
 fn uninit_value(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
     let Some(dst) = v.dst else { return Ok() }
     if dst.reg { return m.write(dst, v.scalar, Reg { bits: 0, prov: 0, set: false }) }
@@ -464,11 +489,7 @@ fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
             let dst = value(m, v, 0)?
             let src = value(m, v, 1)?
             let n = value(m, v, 2)?.bits.truncate(u64)
-            let len = n.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
-            if len == 0 { return Ok() }
-            let from = m.resolve(src.bits.truncate(u64), src.prov, len, false)?
-            let to = m.resolve(dst.bits.truncate(u64), dst.prov, len, true)?
-            m.image.memory.move_bytes(to, from, len)
+            copy_elements(m, ctx, env, v, dst, src, n)?
         },
         .MemSet => {
             let dst = value(m, v, 0)?
@@ -490,11 +511,7 @@ fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
             if dst_len != src_len {
                 return Err(m.fail(.LenEq(Lengths { dst: dst_len, src: src_len })))
             }
-            let len = dst_len.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
-            if len == 0 { return Ok() }
-            let from = m.resolve(src.bits.truncate(u64), src.prov, len, false)?
-            let to = m.resolve(dst.bits.truncate(u64), dst.prov, len, true)?
-            m.image.memory.move_bytes(to, from, len)
+            copy_elements(m, ctx, env, v, dst, src, dst_len)?
         },
         _ => {
             // `mem.from_raw_parts(p, n)` and its `_mut` form.
@@ -505,9 +522,9 @@ fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
                 _ = m.resolve(p.bits.truncate(u64), p.prov, len, false)?
             }
             let Some(dst) = v.dst else { return Ok() }
-            let at = m.locate(dst.at, 16, true)?
+            let at = m.locate(dst.at, SLICE_BYTES, true)?
             m.image.memory.store_ptr(at, Ptr { addr: p.bits.truncate(u64), prov: p.prov })
-            m.image.memory.store(at + 8, 8, n as u128)
+            m.image.memory.store(at + USIZE_BYTES, USIZE_BYTES, n as u128)
         },
     }
     Ok()
@@ -515,11 +532,11 @@ fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
 
 // One CRC step per byte of the second operand, low byte first, with the reflected polynomial.
 fn crc(m: &mut Machine, v: &IntrinsicCode, polynomial: u64) Halt!void {
-    var state = value(m, v, 0)?.bits.truncate(u64) & 0xFFFF_FFFF
+    var state = value(m, v, 0)?.bits.truncate(u64) & (u32.MAX as u64)
     let data = value(m, v, 1)?.bits
     for byte in 0..(operand(m, v, 1).scalar.bytes as u32) {
-        state ^= data.shr_wrapping((byte * 8) as u128).truncate(u64) & 0xFF
-        for _ in 0..8u32 {
+        state ^= data.shr_wrapping((byte * BYTE_BITS) as u128).truncate(u64) & (u8.MAX as u64)
+        for _ in 0..BYTE_BITS {
             let low = state & 1
             state >>= 1
             if low == 1 { state ^= polynomial }
@@ -535,12 +552,7 @@ fn checked(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
     let b = value(m, v, 1)?.bits
     let result = arith.binary(ops.checked_op(v.op), scalar, a, b).ok()
     let Some(dst) = v.dst else { return Ok() }
-    let repr = m.image.reprs.get(ctx, env, v.ty)?
-    let .Tagged(tag) = repr.shape else {
-        return Err(.Stopped(ctx.bug("interp: a checked operation whose result is no option")))
-    }
-    let at = m.locate(dst.at, repr.size, true)?
-    m.image.memory.mark(at, repr.size, false)
+    let (tag, at) = m.tagged_result(ctx, env, dst.at, v.ty, CHECKED_NO_OPTION)?
     if result is Some(bits) {
         m.image.memory.store(at, tag.bytes as u64, SOME_CASE as u128)
         m.image.memory.store(at + tag.payload, scalar.bytes as u64, bits)

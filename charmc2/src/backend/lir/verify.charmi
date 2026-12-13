@@ -13,6 +13,7 @@
 //
 // The violations come in the order of the blocks and instructions, the function's own first.
 
+import backend.abi.parts.Conv
 import backend.abi.parts.Part
 import backend.lir.builder.Builder
 import backend.lir.caps.Capabilities
@@ -28,6 +29,7 @@ import backend.lir.inst.Class
 import backend.lir.inst.CmpBranch
 import backend.lir.inst.Cond
 import backend.lir.inst.Convert
+import backend.lir.inst.Cpuid
 import backend.lir.inst.Inst
 import backend.lir.inst.InstId
 import backend.lir.inst.Load
@@ -39,6 +41,7 @@ import backend.lir.inst.SlotId
 import backend.lir.inst.Store
 import backend.lir.inst.Switch
 import backend.lir.inst.SymbolId
+import backend.lir.inst.Trampoline
 import backend.lir.inst.TrapArith
 import backend.lir.inst.TrapId
 import backend.lir.inst.Unary
@@ -108,6 +111,8 @@ pub const Rule = enum {
     BadPointerClass,
     /// an instruction of an optional group the target lacks
     NeedsLegalizing,
+    /// a `trampoline` that is not the only instruction of its function (but position markers)
+    TrampolineNotAlone,
 }
 
 /// One thing a function did wrong, and where.
@@ -260,7 +265,36 @@ const Checker = linear struct {
             .CtxSwitch(i) => self.pointers(i.from, Some(i.to), None),
             .Param(i) => self.param(i),
             .StackCheck(i) => self.pointers(i.limit, None, Some(i.dst)),
+            .Trampoline(i) => self.trampoline(i),
+            .Cpuid(i) => self.cpuid(i),
+            .Xgetbv(i) => {
+                self.use_as(i.index, .I32)?
+                self.def_as(i.dst, .I64)
+            },
         }
+    }
+
+    // The entry's whole body: two symbols, and no other instruction in the function but
+    // position markers.
+    fn trampoline(self: &mut Checker, i: Trampoline) Stop!void {
+        self.symbol(i.prepare)?
+        self.symbol(i.start)?
+        var others: u32 = 0
+        for block in self.f.block_ids().iter() {
+            for id in self.f.block(block).iter() {
+                if not (self.f.inst(id) is .Pos(_)) { others += 1 }
+            }
+        }
+        if others != 1 { self.fail(.TrampolineNotAlone)? }
+        Ok()
+    }
+
+    // Every operand and result of `cpuid` is an `i32`.
+    fn cpuid(self: &mut Checker, i: Cpuid) Stop!void {
+        self.use_as(i.leaf, .I32)?
+        self.use_as(i.subleaf, .I32)?
+        for word in i.dst { self.def_as(word, .I32)? }
+        Ok()
     }
 
     // `dst` is the address `addr`.
@@ -717,10 +751,8 @@ fn v(n: u32) VReg { VReg.try_from(n) ?? fatal_bug("backend.lir.verify: no `VReg`
 // before the addition, and adds a block that is wrong twice.  The rules of its first four
 // violations, and how many there were.
 fn rules_of_sum(ctx: &Ctx, name: Sym, broken: bool, caps: Capabilities) Stop!([4]?Rule, usize) {
-    var builder = Builder.init(ctx, name, .Charmi, .I64)
+    let (var builder, entry) = entered(ctx, name, .Charmi)?
     errdefer builder.discard()
-    let entry = builder.block()?
-    builder.begin(entry)?
     let a = builder.param(.I8, .Int(0))?
     let b = builder.param(.I8, .Int(1))?
     if broken { builder.ret(&[PartReg { part: .Int(0), reg: v(2) }])? }
@@ -731,10 +763,28 @@ fn rules_of_sum(ctx: &Ctx, name: Sym, broken: bool, caps: Capabilities) Stop!([4
     let sum = builder.binary(.Add, a, if broken { .Imm(300) } else { .Reg(b) })?
     if broken { builder.jump(entry)? } else { builder.ret(&[PartReg { part: .Int(0), reg: sum }])? }
     defer let f = builder.finish()?
-    defer let found = verify(ctx, &f, caps)?
-    var rules: [4]?Rule = [None] ** 4
+    first_rules(4, ctx, &f, caps)
+}
+
+// A builder of a function `name` of the convention `conv` begun in its entry block, and that
+// block.
+fn entered(ctx: &Ctx, name: Sym, conv: Conv) Stop!(Builder, BlockId) {
+    var builder = Builder.init(ctx, name, conv, .I64)
+    errdefer builder.discard()
+    let entry = builder.block()?
+    builder.begin(entry)?
+    Ok((builder, entry))
+}
+
+// The rules of the first `N` violations of `f`, and how many there are.
+fn first_rules(comptime N: usize, ctx: &Ctx, f: &Function, caps: Capabilities) Stop!(
+    [N]?Rule,
+    usize,
+) {
+    defer let found = verify(ctx, f, caps)?
+    var rules: [N]?Rule = [None] ** N
     for (at, violation) in found.as_slice().enumerate() {
-        if at < 4 { rules[at] = Some(violation.rule) }
+        if at < N { rules[at] = Some(violation.rule) }
     }
     Ok((rules, found.len()))
 }
@@ -773,10 +823,8 @@ test "violations come in the order of the instructions" (alloc: Allocator) {
 // block, and that has a register nothing defines.  Only a builder makes one; the reader of the
 // text form refuses each.  The rules of its violations.
 fn rules_of_strangers(ctx: &Ctx, name: Sym) Stop!([6]?Rule, usize) {
-    var builder = Builder.init(ctx, name, .C, .I64)
+    let (var builder, _) = entered(ctx, name, .C)?
     errdefer builder.discard()
-    let entry = builder.block()?
-    builder.begin(entry)?
     let slot = SlotId.try_from(3) ?? fatal_bug("backend.lir.verify: no `SlotId` has this number")
     builder.store(.I64, Addr.at(.Slot(slot), 0), .Reg(v(9)))?
     let address = builder.addr(
@@ -799,12 +847,7 @@ fn rules_of_strangers(ctx: &Ctx, name: Sym) Stop!([6]?Rule, usize) {
         BlockId.try_from(7) ?? fatal_bug("backend.lir.verify: no `BlockId` has this number"),
     )?
     defer let f = builder.finish()?
-    defer let found = verify(ctx, &f, Capabilities.all())?
-    var rules: [6]?Rule = [None] ** 6
-    for (at, violation) in found.as_slice().enumerate() {
-        if at < 6 { rules[at] = Some(violation.rule) }
-    }
-    Ok((rules, found.len()))
+    first_rules(6, ctx, &f, Capabilities.all())
 }
 
 test "what a function names and does not have is a violation each" (alloc: Allocator) {

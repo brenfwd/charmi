@@ -40,6 +40,7 @@ import cir.inst.Binary
 import cir.inst.Cast
 import cir.inst.Inst
 import cir.inst.Intrinsic
+import cir.inst.ObligationKind
 import cir.inst.Operand
 import cir.inst.Projection
 import cir.inst.Slice
@@ -89,9 +90,11 @@ pub const Prover = struct {
         let inst = self.function.inst(at)
         match ob.kind {
             .Overflow => self.overflow(fact, at, &inst),
-            .DivisorNonZero => self.divisor(fact, at, &inst),
-            .DivisionOverflow => self.division(fact, at, &inst),
-            .ShiftAmount => self.shift(fact, at, &inst),
+            .DivisorNonZero | .DivisionOverflow | .ShiftAmount => if inst is .Binary(v) {
+                self.divide_or_shift(fact, at, ob.kind, &v)
+            } else {
+                Ok(.Proven)
+            },
             .Index => if inst is .Intrinsic(v) {
                 self.lane(fact, at, &v)
             } else {
@@ -152,34 +155,46 @@ pub const Prover = struct {
         }
     }
 
-    fn divisor(self: &mut Prover, fact: &Fact, at: InstId, inst: &Inst) Stop!Proof {
-        let .Binary(v) = *inst else { return Ok(.Proven) }
+    // The obligation `kind` of the division or shift `v`: each reads the right operand's interval.
+    fn divide_or_shift(
+        self: &mut Prover,
+        fact: &Fact,
+        at: InstId,
+        kind: ObligationKind,
+        v: &Binary,
+    ) Stop!Proof {
         let b = self.value(fact, &v.rhs)?.ival
-        if b.is_empty() or not b.contains(Num.ZERO) { return Ok(.Proven) }
-        self.reporter.divisor(self.reporter.at(at, None), div_text(&v), b)
-        Ok(.Reported)
+        let pos = self.reporter.at(at, None)
+        match kind {
+            .DivisorNonZero => Ok(self.divisor(pos, v, b)),
+            .DivisionOverflow => self.division(fact, pos, v, b),
+            .ShiftAmount => self.shift(pos, v, b),
+            .Overflow | .Index | .SliceBounds | .LenEq | .RangeFit => Ok(.Proven),
+        }
     }
 
-    fn division(self: &mut Prover, fact: &Fact, at: InstId, inst: &Inst) Stop!Proof {
-        let .Binary(v) = *inst else { return Ok(.Proven) }
+    fn divisor(self: &mut Prover, pos: Pos, v: &Binary, b: Interval) Proof {
+        if b.is_empty() or not b.contains(Num.ZERO) { return .Proven }
+        self.reporter.divisor(pos, div_text(v), b)
+        Proof.Reported
+    }
+
+    fn division(self: &mut Prover, fact: &Fact, pos: Pos, v: &Binary, b: Interval) Stop!Proof {
         let kind = self.kind_of(&v.lhs)? ?? return Ok(.Proven)
         let a = self.value(fact, &v.lhs)?.ival
-        let b = self.value(fact, &v.rhs)?.ival
         if a.is_empty() or b.is_empty() { return Ok(.Proven) }
         if Interval.of_int(kind).lo.lt(a.lo) or not b.contains(Num.MINUS_ONE) { return Ok(.Proven) }
         // A divisor that may be 0 is reported once, as P0102.
         if b.contains(Num.ZERO) { return Ok(.Reported) }
-        self.reporter.division_overflow(self.reporter.at(at, None), div_text(&v), a, b, kind)
+        self.reporter.division_overflow(pos, div_text(v), a, b, kind)
         Ok(.Reported)
     }
 
-    fn shift(self: &mut Prover, fact: &Fact, at: InstId, inst: &Inst) Stop!Proof {
-        let .Binary(v) = *inst else { return Ok(.Proven) }
+    fn shift(self: &mut Prover, pos: Pos, v: &Binary, b: Interval) Stop!Proof {
         let kind = self.kind_of(&v.lhs)? ?? return Ok(.Proven)
-        let b = self.value(fact, &v.rhs)?.ival
         let amounts = Interval.init(Num.ZERO, Num.from((kind.bits() - 1) as u128))
         if b.within(&amounts) { return Ok(.Proven) }
-        self.reporter.shift(self.reporter.at(at, None), v.op == .Shl, b, kind)
+        self.reporter.shift(pos, v.op == .Shl, b, kind)
         Ok(.Reported)
     }
 
@@ -407,7 +422,7 @@ pub const Prover = struct {
     // ---- names and positions
 
     fn place_pos(self: &Prover, at: ?InstId, place: PlaceId) Pos {
-        let id = at ?? return self.reporter.pos(None)
+        let id = at ?? return self.function.pos(None)
         defer var operands = List(Operand).init(self.ctx.alloc())
         _ = self.function.inst(id).operands(&mut operands)
         for (index, operand) in operands.as_slice().enumerate() {

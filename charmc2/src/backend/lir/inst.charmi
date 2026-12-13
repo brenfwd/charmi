@@ -7,7 +7,8 @@
 // `Ext`, `Cond`, `Order`, `PartReg`, `Linkage`, `Callee`; the operation enums `UnaryOp`,
 // `ConvertOp`, `BinaryOp`, `CarryOp`, `TrapOp`, `FloatUnaryOp`, `FloatBinaryOp`, `RmwOp`; `Inst`,
 // the decoded instruction, and the struct of each of its cases; `Regs`, the registers an
-// instruction defines or uses; the linker names `TRAP_ROUTINE`, `FMA_F64` and `FMA_F32`.
+// instruction defines or uses; the linker names `TRAP_ROUTINE`, `FMA_F64` and `FMA_F32`;
+// `CPUID_WORDS`.
 //
 // 1. The machine
 //
@@ -197,6 +198,22 @@
 //                     instructions of a function are the first instructions of `b0`.
 //   stack_check lim   d = 1 when the lowest address of this activation's frame is below the
 //                     address `lim`, read as unsigned, else 0: the test of bounded recursion.
+//   trampoline @p, @s   the whole body of the function that is a static executable's entry
+//                     (specification 10.1 `start`): it has no frame, and no other instruction.
+//                     The kernel enters it, not a call.  It keeps the stack pointer it was
+//                     entered with and the register the C library's start-up reads its
+//                     finalizer from, calls `@p` by the C convention with that stack pointer as
+//                     its one argument and the stack aligned as the convention wants, restores
+//                     both, and jumps to `@s` (the C library's `_start`), which runs as if it had
+//                     been the entry.  `@p` returns; nothing after the jump is part of the
+//                     function.  The precedent is the naked `_start` of Zig's `start.zig`.
+//
+// Processor identification (x86 only: specification 10.1 `x86.cpuid`, `x86.xgetbv`)
+//   cpuid a, b        `d0, d1, d2, d3 = cpuid leaf, subleaf`: the four words (eax, ebx, ecx,
+//                     edx) the processor answers for `leaf` and `subleaf`.
+//   xgetbv a          d = the extended control register numbered `a` (edx:eax).  Undefined
+//                     unless the processor and the system enable the instruction (`cpuid` leaf 1
+//                     says so in bit 27 of ecx).
 //   pos K             the instructions after it in the block, up to the next `pos`, come from
 //                     the source position K (a number this directory does not interpret, but
 //                     for its order).  A block begins with no position.  It generates no code,
@@ -242,6 +259,8 @@
 //   call                                 an indirect callee: P; see parts
 //   ctx_switch                           from, to: P
 //   stack_check                          d: int; lim: P
+//   cpuid                                d0 d1 d2 d3, leaf, subleaf: i32
+//   xgetbv                               d: i64; a: i32
 //   parts (call, ret, param)             `int K` and `sret`: int; `float K`: float; `stack`: any
 //
 // 5. Calls, parameters and results
@@ -279,7 +298,7 @@
 // constants, addr, tls_addr, move, sext, zext, trunc, sitof, ftosi, fpromote, fdemote, bitcast;
 // add sub mul udiv sdiv urem srem and or xor shl shr sar not neg; fadd fsub fmul fdiv fsqrt fneg
 // fabs; cmp_set, cmp_trap, cmp_branch, select; load, store, copy, fill; the atomics; jump,
-// switch, ret, trap, unreachable; call, ctx_switch, param, stack_check, pos.  What a machine
+// switch, ret, trap, unreachable; call, ctx_switch, param, stack_check, trampoline, pos.  What a machine
 // lacks among these its encoder provides inline, without a call: an immediate or an address
 // form the machine cannot hold goes through a scratch register; x86-64 copies `a` to the result
 // before a two-operand instruction and uses the fixed registers of its division and variable
@@ -352,6 +371,10 @@
 //                     and `and`.
 //   fma (arm, rv)     A call, by the C convention, of the C library's `fma` (`fmaf` at f32):
 //                     `d = call c @fma (float 0 = a, float 1 = b, float 2 = c) -> (float 0)`.
+//   cpuid (x86)       cpuid, xgetbv.  No expansion: only x86's intrinsics make them, which no
+//                     other target compiles (specification 10.1, `T1006`), so the legalizer
+//                     refuses them as a bug, and a machine that declares the group keeps it
+//                     whatever expansions a test asks for.
 //
 // `fixtures/eval/expansions.lir` has each expansion as a function beside the instruction it
 // stands for, with runs that both pass.
@@ -363,7 +386,8 @@
 // outside mapped memory; a `copy` whose ranges overlap in part; an atomic access at an address
 // that is not a multiple of its width; reaching `unreachable`; a `param` part the caller did not
 // pass, or a result part the callee did not return; an indirect call of an address that is not
-// a function's.
+// a function's.  `eval` runs no instruction of the processor's own: it stops at `cpuid`, `xgetbv`
+// and `trampoline` with `Fault.MachineOnly`.
 //
 // Unspecified (some value, no failure): the bytes of a slot before they are written, and of
 // `out` after a call; the sign and payload of a NaN that an arithmetic instruction produces.
@@ -408,18 +432,21 @@ pub const Class = enum(u8) {
     F32 = 4,
     F64 = 5,
 
+    /// The integer classes, narrowest first.
+    pub const INTS: [_]Class = [.I8, .I16, .I32, .I64]
+
     /// The number of bits.
     pub fn bits(self: &Class) u32 {
         match *self {
-            .I8 => 8,
-            .I16 => 16,
-            .I32 | .F32 => 32,
-            .I64 | .F64 => 64,
+            .I8 => u8.BITS,
+            .I16 => u16.BITS,
+            .I32 | .F32 => u32.BITS,
+            .I64 | .F64 => u64.BITS,
         }
     }
 
     /// The number of bytes.
-    pub fn bytes(self: &Class) u32 { self.bits() / 8 }
+    pub fn bytes(self: &Class) u32 { self.bits() / u8.BITS }
 
     /// True for the integer classes.
     pub fn is_int(self: &Class) bool {
@@ -438,13 +465,17 @@ pub const Class = enum(u8) {
     /// The bits a value of the class may have set, in a 64-bit word.
     pub fn mask(self: &Class) u64 {
         match *self {
-            .I8 => 0xFF,
-            .I16 => 0xFFFF,
-            .I32 | .F32 => 0xFFFF_FFFF,
+            .I8 => u8.MAX as u64,
+            .I16 => u16.MAX as u64,
+            .I32 | .F32 => u32.MAX as u64,
             .I64 | .F64 => u64.MAX,
         }
     }
 }
+
+/// An arithmetic right shift of a 64-bit word by this many bits copies its sign bit into every
+/// bit.
+pub const SIGN_SPREAD: i32 = 63
 
 /// A register or an immediate, where an instruction takes either.
 pub const Operand = enum {
@@ -468,25 +499,15 @@ pub const Scale = enum(u8) {
     X4 = 2,
     X8 = 3,
 
-    /// 1, 2, 4 or 8.
-    pub fn factor(self: &Scale) u32 {
-        match *self {
-            .X1 => 1,
-            .X2 => 2,
-            .X4 => 4,
-            .X8 => 8,
-        }
-    }
+    /// 1, 2, 4 or 8: two to the power of the scale's number.
+    pub fn factor(self: &Scale) u32 { 1u32 << (*self as u32) }
 
     /// The scale with that factor.
     pub fn of_factor(factor: u64) ?Scale {
-        match factor {
-            1 => Some(.X1),
-            2 => Some(.X2),
-            4 => Some(.X4),
-            8 => Some(.X8),
-            _ => None,
+        for scale in [Scale.X1, .X2, .X4, .X8] {
+            if scale.factor() as u64 == factor { return Some(scale) }
         }
+        None
     }
 }
 
@@ -618,6 +639,17 @@ pub const Linkage = enum(u8) {
     Program = 0,
     /// In a C library, which may be a shared one.
     Foreign = 1,
+    /// Defined by the linker (`__ehdr_start`, `_DYNAMIC`): reached directly, as `Program`, and
+    /// hidden, so that the reference never goes through a table the dynamic relocations fill.
+    Linker = 2,
+
+    /// True when a target reaches the symbol pc-relative, never through a table of addresses.
+    pub fn is_direct(self: &Linkage) bool {
+        match *self {
+            .Program | .Linker => true,
+            .Foreign => false,
+        }
+    }
 }
 
 /// What a call calls.
@@ -931,6 +963,31 @@ pub const StackCheck = struct {
     pub limit: VReg,
 }
 
+/// The number of words `cpuid` gives: eax, ebx, ecx, edx.
+pub const CPUID_WORDS: usize = 4
+
+/// `dst[0], dst[1], dst[2], dst[3] = cpuid leaf, subleaf`.
+pub const Cpuid = struct {
+    /// eax, ebx, ecx and edx of the answer.
+    pub dst: [CPUID_WORDS]VReg,
+    pub leaf: VReg,
+    pub subleaf: VReg,
+}
+
+/// `dst = xgetbv index`.
+pub const Xgetbv = struct {
+    pub dst: VReg,
+    pub index: VReg,
+}
+
+/// `trampoline @prepare, @start`.
+pub const Trampoline = struct {
+    /// The function called with the entry stack pointer.
+    pub prepare: SymbolId,
+    /// Where the entry continues: the C library's start-up.
+    pub start: SymbolId,
+}
+
 /// One instruction, decoded.  A function stores it as a 16-byte record (`backend.lir.function`);
 /// this is what a reader gets and what a builder is given.  The slices of `Switch`, `Ret` and
 /// `Call` borrow from the function, or from the caller of the builder.
@@ -970,6 +1027,9 @@ pub const Inst = enum {
     CtxSwitch(CtxSwitch),
     Param(Param),
     StackCheck(StackCheck),
+    Trampoline(Trampoline),
+    Cpuid(Cpuid),
+    Xgetbv(Xgetbv),
     /// A source position, not interpreted here.
     Pos(u32),
 
@@ -977,12 +1037,13 @@ pub const Inst = enum {
     pub fn is_terminator(self: &Inst) bool {
         match *self {
             .Jump(_) | .CmpBranch(_) | .Switch(_) | .Ret(_) | .Trap(_) | .Unreachable => true,
+            .Trampoline(_) => true,
             .IConst(_) | .FConst(_) | .AddrOf(_) | .TlsAddr(_) | .Unary(_) | .Convert(_) => false,
             .Binary(_) | .Carry(_) | .TrapArith(_) | .CmpTrap(_) | .FloatUnary(_) => false,
             .FloatBinary(_) | .Fma(_) | .CmpSet(_) | .Select(_) | .Load(_) | .Store(_) => false,
             .Copy(_) | .Fill(_) | .AtomicLoad(_) | .AtomicStore(_) | .AtomicRmw(_) => false,
             .AtomicCmpXchg(_) | .Fence(_) | .Call(_) | .CtxSwitch(_) | .Param(_) => false,
-            .StackCheck(_) | .Pos(_) => false,
+            .StackCheck(_) | .Cpuid(_) | .Xgetbv(_) | .Pos(_) => false,
         }
     }
 
@@ -1010,9 +1071,11 @@ pub const Inst = enum {
             .Call(i) => Regs.of_parts(i.results),
             .Param(i) => Regs.of1(i.dst),
             .StackCheck(i) => Regs.of1(i.dst),
+            .Cpuid(i) => Regs.of2(i.dst[0], i.dst[1]).with(i.dst[2]).with(i.dst[3]),
+            .Xgetbv(i) => Regs.of1(i.dst),
             .CmpTrap(_) | .Store(_) | .Copy(_) | .Fill(_) | .AtomicStore(_) => Regs.none(),
             .Fence(_) | .Jump(_) | .CmpBranch(_) | .Switch(_) | .Ret(_) => Regs.none(),
-            .Trap(_) | .Unreachable | .CtxSwitch(_) | .Pos(_) => Regs.none(),
+            .Trap(_) | .Unreachable | .CtxSwitch(_) | .Trampoline(_) | .Pos(_) => Regs.none(),
         }
     }
 
@@ -1048,8 +1111,10 @@ pub const Inst = enum {
             },
             .CtxSwitch(i) => Regs.of2(i.from, i.to),
             .StackCheck(i) => Regs.of1(i.limit),
+            .Cpuid(i) => Regs.of2(i.leaf, i.subleaf),
+            .Xgetbv(i) => Regs.of1(i.index),
             .IConst(_) | .FConst(_) | .TlsAddr(_) | .Fence(_) | .Jump(_) | .Trap(_) => Regs.none(),
-            .Unreachable | .Param(_) | .Pos(_) => Regs.none(),
+            .Unreachable | .Param(_) | .Trampoline(_) | .Pos(_) => Regs.none(),
         }
     }
 }
@@ -1162,6 +1227,19 @@ test "defs and uses come in the order of the text" {
     var uses = carry.uses()
     expect uses.next() == Some(v(1)) and uses.next() == Some(v(2)) and uses.next() == Some(v(3))
     expect uses.next() is None
+}
+
+test "cpuid defines its four words in order and uses leaf then subleaf; a trampoline ends" {
+    let cpuid = Inst.Cpuid(Cpuid { dst: [v(4), v(5), v(6), v(7)], leaf: v(1), subleaf: v(2) })
+    var defs = cpuid.defs()
+    expect defs.len() == 4 and defs.next() == Some(v(4)) and defs.next() == Some(v(5))
+    expect defs.next() == Some(v(6)) and defs.next() == Some(v(7)) and defs.next() is None
+    var uses = cpuid.uses()
+    expect uses.next() == Some(v(1)) and uses.next() == Some(v(2)) and uses.next() is None
+    let symbol = SymbolId.MIN
+    let entry = Inst.Trampoline(Trampoline { prepare: symbol, start: symbol })
+    expect entry.is_terminator() and entry.defs().len() == 0 and entry.uses().len() == 0
+    expect not cpuid.is_terminator()
 }
 
 test "an immediate is no use; an address gives its base and index; parts follow the callee" {

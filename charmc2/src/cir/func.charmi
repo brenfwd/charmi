@@ -1,8 +1,8 @@
 // cir.func: a function of CIR, its reader and its builder.
 //
-// Exports, each imported by name (`import cir.func.Function`): `Function`, `Builder`, `Refusal`,
+// Exports, each imported by name (`import cir.func.Function`): `Function`, `Builder`,
 // `Local`, `LocalKind`, `Place`, `Span`, `Origin`, `Attrs`, `Recursion`, `Inline`, `Site`,
-// `Obligation`.
+// `Obligation`.  Why the builder refuses something is `cir.refusal.Refusal`.
 //
 // A `Function` is flat arrays: locals, places with their projection runs, blocks, one 16-byte
 // record per instruction, and side arrays for what does not fit three slots (operand runs, calls,
@@ -79,8 +79,10 @@ import cir.inst.UnaryOp
 import cir.inst.ViewConst
 import cir.inst.ViewUpcast
 import cir.oblige
+import cir.refusal.Refusal
 import cir.types.Types
 import cir.typing
+import diag.diagnostic.Pos
 import std.hash.SipHash13
 import std.testing
 import targets.features.Features
@@ -220,55 +222,6 @@ pub const Obligation = struct {
     pub at: Site,
     pub place: ?PlaceId,
     pub step: u32,
-}
-
-/// Why the builder refuses an instruction or a terminator.
-pub const Refusal = enum {
-    /// no block is open
-    NoOpenBlock,
-    /// a place of another function
-    ForeignPlace,
-    /// a local of another function
-    ForeignLocal,
-    /// a block of another function
-    ForeignBlock,
-    /// a `defer` of another function
-    ForeignDefer,
-    /// a span of another function
-    ForeignSpan,
-    /// the wrong number of operands for the intrinsic
-    IntrinsicArity,
-    /// a destination on an intrinsic without a result, or none on one with a result
-    IntrinsicResult,
-    /// a reserved borrow as the kind of a `Slice`
-    ReservedSlice,
-    /// a `Deferred` group inside another, or an empty one
-    DeferredGroup,
-    /// a block that ends inside a `Deferred` group
-    GroupNotClosed,
-    /// a `Deferred` group that does not end in a `Call` without a result
-    GroupTail,
-    /// a variant or field number that does not fit 16 bits, or more than 65535 switch arms
-    TooWide,
-
-    /// The rule that was broken.
-    pub fn text(self: &Refusal) []u8 {
-        match *self {
-            .NoOpenBlock => "no block is open",
-            .ForeignPlace => "a place of another function",
-            .ForeignLocal => "a local of another function",
-            .ForeignBlock => "a block of another function",
-            .ForeignDefer => "a `defer` of another function",
-            .ForeignSpan => "a span of another function",
-            .IntrinsicArity => "the wrong number of operands for the intrinsic",
-            .IntrinsicResult => "a destination that does not fit the intrinsic",
-            .ReservedSlice => "a reserved borrow as the kind of a slice",
-            .DeferredGroup => "a deferred group inside another, or an empty one",
-            .GroupNotClosed => "a block that ends inside a deferred group",
-            .GroupTail => "a deferred group that does not end in a call without a result",
-            .TooWide => "a variant, field or arm count that does not fit 16 bits",
-        }
-    }
 }
 
 // ---- the stored form
@@ -456,7 +409,7 @@ pub const Function = linear struct {
 
     /// Every local: the parameters, the result, then the others in the order declared.
     pub fn locals(self: &Function) Run(LocalId) {
-        Run(LocalId).init(LocalId.MIN, count(self.locals.len()))
+        every(LocalId, self.locals.len())
     }
 
     /// The parameters: the first locals.
@@ -467,12 +420,12 @@ pub const Function = linear struct {
 
     /// The local `id`, which must be one of this function's.
     pub fn local(self: &Function, id: LocalId) &Local {
-        self.locals.get(id.raw() as usize) ?? fatal_bug("cir: a local of another function")
+        row(&self.locals, id, "cir: a local of another function")
     }
 
     /// Every interned place.
     pub fn places(self: &Function) Run(PlaceId) {
-        Run(PlaceId).init(PlaceId.MIN, count(self.places.len()))
+        every(PlaceId, self.places.len())
     }
 
     /// The place `id`, which must be one of this function's.
@@ -501,12 +454,12 @@ pub const Function = linear struct {
 
     /// Every block; the first is the entry.
     pub fn blocks(self: &Function) Run(BlockId) {
-        Run(BlockId).init(BlockId.MIN, count(self.blocks.len()))
+        every(BlockId, self.blocks.len())
     }
 
     /// Every instruction, in the order the blocks were filled.
     pub fn insts(self: &Function) Run(InstId) {
-        Run(InstId).init(InstId.MIN, count(self.insts.len()))
+        every(InstId, self.insts.len())
     }
 
     /// The instructions of `block` in order, `Deferred` groups included whether they run or not.
@@ -517,9 +470,7 @@ pub const Function = linear struct {
 
     /// The instruction `id`, which must be one of this function's.
     pub fn inst(self: &Function, id: InstId) Inst {
-        let rec = self.insts.get(id.raw() as usize)
-            ?? fatal_bug("cir: an instruction of another function")
-        self.decode(rec)
+        self.decode(row(&self.insts, id, "cir: an instruction of another function"))
     }
 
     /// The terminator of `block`.
@@ -558,22 +509,42 @@ pub const Function = linear struct {
 
     /// Every span of the span table.
     pub fn spans(self: &Function) Run(SpanId) {
-        Run(SpanId).init(SpanId.MIN, count(self.spans.len()))
+        every(SpanId, self.spans.len())
     }
 
     /// The span `id`, which must be one of this function's.
     pub fn span(self: &Function, id: SpanId) Span {
-        *(self.spans.get(id.raw() as usize) ?? fatal_bug("cir: a span of another function"))
+        *row(&self.spans, id, "cir: a span of another function")
+    }
+
+    /// Where a diagnostic of the function points for span `span`: relative to the declaration's
+    /// start, or the start itself when there is no span.
+    pub fn pos(self: &Function, span: ?SpanId) Pos {
+        let id = span ?? return Pos.rel(0, 0)
+        let found = self.span(id)
+        Pos.rel(found.lo, found.hi)
+    }
+
+    /// Where a diagnostic of instruction `id` points.
+    pub fn inst_pos(self: &Function, id: InstId) Pos { self.pos(self.inst_span(id)) }
+
+    /// Where a diagnostic of operand `index` of instruction `id` points: the operand's span when
+    /// lowering gave it one, else the instruction's.
+    pub fn operand_pos(self: &Function, id: InstId, index: ?u32) Pos {
+        if index is Some(n) and self.operand_span(id, n) is Some(span) {
+            return self.pos(Some(span))
+        }
+        self.inst_pos(id)
     }
 
     /// Every frame of the origin table.
     pub fn origins(self: &Function) Run(OriginId) {
-        Run(OriginId).init(OriginId.MIN, count(self.origins.len()))
+        every(OriginId, self.origins.len())
     }
 
     /// The expansion frame `id`, which must be one of this function's.
     pub fn origin(self: &Function, id: OriginId) Origin {
-        *(self.origins.get(id.raw() as usize) ?? fatal_bug("cir: an origin of another function"))
+        *row(&self.origins, id, "cir: an origin of another function")
     }
 
     // ---- obligations
@@ -581,13 +552,12 @@ pub const Function = linear struct {
     /// Every obligation: those of the instructions in instruction order, then those of the
     /// terminators in block order.  The index of an obligation is its index in `Proofs`.
     pub fn obligations(self: &Function) Run(ObligationId) {
-        Run(ObligationId).init(ObligationId.MIN, count(self.obligations.len()))
+        every(ObligationId, self.obligations.len())
     }
 
     /// The obligation `id`, which must be one of this function's.
     pub fn obligation(self: &Function, id: ObligationId) Obligation {
-        *(self.obligations.get(id.raw() as usize)
-            ?? fatal_bug("cir: an obligation of another function"))
+        *row(&self.obligations, id, "cir: an obligation of another function")
     }
 
     /// The obligations of instruction `id`: first the operation's, then those of the projections
@@ -616,7 +586,7 @@ pub const Function = linear struct {
     // ---- private
 
     fn block_rec(self: &Function, block: BlockId) &BlockRec {
-        self.blocks.get(block.raw() as usize) ?? fatal_bug("cir: a block of another function")
+        row(&self.blocks, block, "cir: a block of another function")
     }
 
     fn operand_run(self: &Function, first: u32, len: u32) []Operand {
@@ -894,6 +864,19 @@ fn dst_place(rec: &Rec) PlaceId { id_of(PlaceId, rec.a) }
 // The place an instruction reads from, in slot B of its record.
 fn of_place(rec: &Rec) PlaceId { id_of(PlaceId, rec.b) }
 
+// Every id of a table of `len` rows, in order.
+fn every(comptime Id: type, len: usize) Run(Id) { Run(Id).init(Id.MIN, count(len)) }
+
+// Row `id` of `table`; an id that is not one of the table's is the bug `what`.
+fn row(comptime T: type, comptime Id: type, table: &List(T), id: Id, what: []u8) &T {
+    table.get(id.raw() as usize) ?? fatal_bug(what)
+}
+
+// The id of the next row of a table of `len` rows; a table already full is the bug `what`.
+fn next_id(comptime Id: type, ctx: &Ctx, len: usize, comptime what: []u8) Stop!Id {
+    Ok(Id.try_from(count(len)) ?? return Err(ctx.bug(what)))
+}
+
 fn raw_or_none(place: ?PlaceId) u32 {
     if place is Some(id) { return id.raw() }
     NONE
@@ -1114,8 +1097,12 @@ pub const Builder = linear struct {
         if origin is Some(frame) and (frame.raw() as usize) >= self.function.origins.len() {
             return Err(self.ctx.bug("cir builder: a foreign origin"))
         }
-        let id = SpanId.try_from(count(self.function.spans.len()))
-            ?? return Err(self.ctx.bug("cir builder: too many spans"))
+        let id = next_id(
+            SpanId,
+            self.ctx,
+            self.function.spans.len(),
+            "cir builder: too many spans",
+        )?
         self.function.spans.push(Span { lo, hi, origin })?
         Ok(id)
     }
@@ -1125,8 +1112,12 @@ pub const Builder = linear struct {
         if not self.has_span(Some(call_site)) {
             return Err(self.ctx.bug("cir builder: a foreign span"))
         }
-        let id = OriginId.try_from(count(self.function.origins.len()))
-            ?? return Err(self.ctx.bug("cir builder: too many origins"))
+        let id = next_id(
+            OriginId,
+            self.ctx,
+            self.function.origins.len(),
+            "cir builder: too many origins",
+        )?
         self.function.origins.push(Origin { call_site, macro_decl })?
         Ok(id)
     }
@@ -1141,8 +1132,12 @@ pub const Builder = linear struct {
 
     /// A new, empty block.  The first block made is the entry.
     pub fn block(self: &mut Builder) Stop!BlockId {
-        let id = BlockId.try_from(count(self.function.blocks.len()))
-            ?? return Err(self.ctx.bug("cir builder: too many blocks"))
+        let id = next_id(
+            BlockId,
+            self.ctx,
+            self.function.blocks.len(),
+            "cir builder: too many blocks",
+        )?
         self.function.blocks.push(BlockRec { first: 0, len: 0, term: UNREACHABLE, span: None })?
         self.states.push(BlockState.Empty)?
         Ok(id)
@@ -1197,8 +1192,12 @@ pub const Builder = linear struct {
     /// Appends `inst` to the open block.
     pub fn push(self: &mut Builder, inst: Inst, span: ?SpanId) Stop!InstId {
         if self.check(&inst, span) is Some(refusal) { return Err(self.refuse(refusal)) }
-        let id = InstId.try_from(count(self.function.insts.len()))
-            ?? return Err(self.ctx.bug("cir builder: too many instructions"))
+        let id = next_id(
+            InstId,
+            self.ctx,
+            self.function.insts.len(),
+            "cir builder: too many instructions",
+        )?
         let rec = self.function.encode(&inst)?
         self.function.insts.push(rec)?
         self.function.inst_spans.push(span)?
@@ -1238,22 +1237,12 @@ pub const Builder = linear struct {
             .Branch(v) => self.check_places(None, None, [Some(v.cond), None])
                 ?? self.check_blocks(Some(v.on_true), Some(v.on_false)),
             .SwitchInt(v) => {
-                if v.arms.len > (u16.MAX as usize) { return Some(.TooWide) }
-                for arm in v.arms {
-                    if self.check_blocks(Some(arm.target), None) is Some(refusal) {
-                        return Some(refusal)
-                    }
-                }
+                if self.check_arms(v.arms) is Some(refusal) { return Some(refusal) }
                 self.check_places(None, None, [Some(v.value), None])
                     ?? self.check_blocks(Some(v.default), None)
             },
             .SwitchCase(v) => {
-                if v.arms.len > (u16.MAX as usize) { return Some(.TooWide) }
-                for arm in v.arms {
-                    if self.check_blocks(Some(arm.target), None) is Some(refusal) {
-                        return Some(refusal)
-                    }
-                }
+                if self.check_arms(v.arms) is Some(refusal) { return Some(refusal) }
                 self.check_places(None, Some(v.of), [None, None])
                     ?? self.check_blocks(v.default, None)
             },
@@ -1299,16 +1288,24 @@ pub const Builder = linear struct {
     // ---- private
 
     fn add_local(self: &mut Builder, local: Local) Stop!LocalId {
-        let id = LocalId.try_from(count(self.function.locals.len()))
-            ?? return Err(self.ctx.bug("cir builder: too many locals"))
+        let id = next_id(
+            LocalId,
+            self.ctx,
+            self.function.locals.len(),
+            "cir builder: too many locals",
+        )?
         self.function.locals.push(local)?
         self.roots.push(None)?
         Ok(id)
     }
 
     fn add_place(self: &mut Builder, local: LocalId, path: []Projection) Stop!PlaceId {
-        let id = PlaceId.try_from(count(self.function.places.len()))
-            ?? return Err(self.ctx.bug("cir builder: too many places"))
+        let id = next_id(
+            PlaceId,
+            self.ctx,
+            self.function.places.len(),
+            "cir builder: too many places",
+        )?
         let first = count(self.function.path.len())
         for step in path { self.function.path.push(step)? }
         self.function.places.push(PlaceRec { local, first })?
@@ -1380,6 +1377,15 @@ pub const Builder = linear struct {
     fn check_deferred(self: &Builder, v: &Deferred) ?Refusal {
         if v.defer_id.raw() >= self.function.defer_count { return Some(.ForeignDefer) }
         if self.group_left > 0 or v.len == 0 { return Some(.DeferredGroup) }
+        None
+    }
+
+    // What the arms of a switch break: too many arms, or a target of another function.
+    fn check_arms(self: &Builder, comptime Arm: type, arms: []Arm) ?Refusal {
+        if arms.len > (u16.MAX as usize) { return Some(.TooWide) }
+        for arm in arms {
+            if self.check_blocks(Some(arm.target), None) is Some(refusal) { return Some(refusal) }
+        }
         None
     }
 

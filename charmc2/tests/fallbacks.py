@@ -8,8 +8,9 @@ cannot miss.  Outside test code this check flags the two shapes that are always 
 
 - a typed id's minimum as the fallback: `?? Id.MIN`, `?? &BlockId.MIN` (a fabricated id that aliases id 0; the
   primitive integers' `MIN` is a value, not an id, and is not flagged);
-- a lookup by an id's number with a value as the fallback: `xs.get(id.raw() as usize) ?? &0`, `?? &None`,
-  `?? &Kind.Default` (the table issued the id, so the lookup cannot miss).  A fallback that leaves (`return`,
+- a list indexed by an id's number with a value as the fallback: `xs.get(id.raw() as usize) ?? &0`,
+  `?? &None`, `?? &Kind.Default` (the table issued the id, so the lookup cannot miss).  A map keyed by
+  an id's number (`.get(&id.raw())`) is not flagged: it may hold only some ids by design.  A fallback that leaves (`return`,
   `break`, `continue`, `fatal_bug`, `Err(..)`, a block) is not flagged.
 
 Test code is exempt: files named `*_test.charmi`, `test` and `bench` blocks, and `pub(test)` items, which end at
@@ -31,8 +32,9 @@ SRC = os.path.join(os.path.dirname(HERE), "src")
 PRIMITIVES = {f"{s}{b}" for s in "ui" for b in (8, 16, 32, 64, 128)} | {"usize", "isize", "f32", "f64"}
 # `?? Id.MIN` / `?? &Id.MIN`
 ID_MIN = re.compile(r"\?\?\s*&?([A-Za-z_][A-Za-z0-9_]*)\.MIN\b")
-# `.get(... .raw() ...) ?? FALLBACK`: the argument holds an id's number.
-BY_ID = re.compile(r"\.get\(([^()]*(?:\([^()]*\))?[^()]*)\.raw\(\)[^?]*\?\?\s*(.*)$")
+# `.get(... .raw() as usize ...) ?? FALLBACK`: a list indexed by an id's number.  A map keyed by an
+# id's number (`.get(&id.raw())`) may miss by design (a renaming that leaves most ids alone).
+BY_ID = re.compile(r"\.get\(([^()]*(?:\([^()]*\))?[^()]*)\.raw\(\)\s+as\s+usize[^?]*\?\?\s*(.*)$")
 LEAVES = re.compile(r"(return\b|break\b|continue\b|fatal_bug\(|Err\(|\{|[a-z_.]*\.bug\()")
 NOT_CODE = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)\'|//[^\n]*')
 TEST_START = re.compile(r'^(?:test\s+"|bench\s+"|pub\(test\)\s)')
@@ -118,6 +120,7 @@ class Detection(unittest.TestCase):
             "fn c(self: &T, id: FnId) &R { self.rows.get(id.raw() as usize) ?? fatal_bug(\"x\") }\n"
             "fn d(self: &T, id: FnId) ?&R { let r = self.rows.get(id.raw() as usize) ?? return None }\n"
             "fn e(bytes: []u8, i: usize) u8 { *(bytes.get(i + 1) ?? &0) }\n"
+            "fn f(self: &T, old: LocalId) LocalId { *(self.renamed.get(&old.raw()) ?? &old) }\n"
         )
         self.assertEqual(self.check(text), [1, 2])
 

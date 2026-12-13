@@ -1,8 +1,8 @@
 // sema.resolve.kit_test: the sessions the tests of this directory run queries in.
 //
-// Exports (`import sema.resolve.kit_test.Fixture`): `Fixture`, `Ask`, `indexed_items`,
-// `indexed_module`, `indexed_head`, `in_session`, `Words`, `render_diagnostics`, `expect_path`,
-// `Outcome`, `builtin_name`.  Only tests use it.
+// Exports (`import sema.resolve.kit_test.Fixture`): `Fixture`, `Provide`, `Answer`, `indexed_items`,
+// `indexed_module`, `indexed_head`, `in_session`, `expect_fixtures`, `Words`, `render_diagnostics`,
+// `builtin_name`.  Only tests use it.
 //
 // The inputs and `module_items` are other directories' to compute; here they are stand-ins over
 // the index alone (`indexed_items`, `indexed_module`): a module's top-level entries are its
@@ -20,8 +20,9 @@
 //     -- lookup app.main shared
 //
 // `in_session` indexes the modules, provides the stand-ins and the given compute functions, and
-// hands each question to a callback on a job that holds a `Db`; the callback's lines, one per
-// question, are the rendering a test compares with its `.expect` file.
+// hands each question to a callback on a job that holds a `Db`.  The rendering has a line per
+// question (the question, `: `, the callback's answer) and a line per diagnostic below it;
+// `expect_fixtures` compares the rendering of each fixture with its `.expect` file.
 
 import base.decl.DeclId
 import base.decl.Segment
@@ -31,8 +32,6 @@ import base.sym.Sym
 import diag.buf.Buf
 import index.entry.ImportForm
 import index.entry.PathSeg
-import jobs.pool.Config
-import jobs.pool.Pool
 import sema.builtin.index.RowId
 import sema.builtin.method_rows.ROWS
 import sema.builtin.prelude.BUILTIN_TYPES
@@ -44,6 +43,7 @@ import sema.queries.key.DeclKey
 import sema.queries.kit_test.Parsed
 import sema.queries.kit_test.Session
 import sema.queries.kit_test.Source
+import sema.queries.kit_test.run
 import sema.queries.module_index.ModuleIndex
 import sema.queries.module_items.Import
 import sema.queries.module_items.Items
@@ -53,9 +53,9 @@ import sema.query.db.Db
 import sema.query.decl.Limits
 import sema.query.engine.Engine
 import sema.tt.ids.BuiltinId
+import std.embed.Dir
 import std.mem
 import std.testing
-import std.time
 import types.kit.Kit
 
 /// The modules and questions of a fixture text; the slices are the text's.
@@ -110,51 +110,83 @@ fn line_end(text: []u8, at: usize) usize {
     end
 }
 
-/// What a test does with one question: appends its answer to the rendering.
-pub const Ask = fn(db: &Db(Host), line: []u8, @noescape out: &mut List(u8)) Stop!void
+/// What a test registers beside the stand-ins: the compute functions under test.
+pub const Provide = fn(engine: &mut Engine(Host)) Stop!void
 
-/// The rendering of the fixture `text`: the answer of `ask` to each question, in order, with
+/// How a test answers one question: `verb` is its first word and `words` the rest; the answer
+/// goes to `out` and its diagnostics to `buf`.
+pub const Answer = fn(
+    db: &Db(Host),
+    verb: []u8,
+    words: &mut Words,
+    @noescape out: &mut List(u8),
+    buf: &mut Buf,
+) Stop!void
+
+/// The rendering of the fixture `text`: the answer of `answer` to each question, in order, with
 /// `provide` registering the compute functions under test beside the stand-ins.
-pub fn in_session(
-    alloc: Allocator,
-    text: []u8,
-    provide: fn(&mut Engine(Host)) Stop!void,
-    ask: Ask,
-) Stop!List(u8) {
+pub fn in_session(alloc: Allocator, text: []u8, provide: Provide, answer: Answer) Stop!List(u8) {
     defer let fixture = Fixture.parse(alloc, text)?
     defer let base = Kit.init(alloc)?
     defer let parsed = Parsed.init(alloc, &base, fixture.sources.as_slice())?
     defer let session = Session.init(alloc, &base, &parsed)?
     defer let items = session.items(alloc, &base, &parsed)?
     let host = session.host(&base, &parsed, &items)
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(
-        alloc,
-        Config.for_threads(1),
-        &base.symbols,
-        &base.cancelled,
-        &clock,
-        None,
-    )?
     defer var engine = Engine(Host).init(Limits {})?
     engine.provide(ModuleItems, indexed_items)?
     engine.provide(ModuleIndex, indexed_module)?
     engine.provide(ItemHead, indexed_head)?
     provide(&mut engine)?
-    let shared = &engine
-    let host_ref = &host
     let asks = fixture.asks.as_slice()
-    let rendered = pool.run(List(u8), fn |shared, host_ref, asks, alloc, ask| (job) Stop!List(u8) {
-        let db = Db(Host).init(shared, host_ref, job)?
-        defer db.finish()
-        var out = List(u8).init(alloc)
-        errdefer out.deinit()
-        for line in asks { ask(&db, line, &mut out)? }
-        Ok(out)
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let rendering = &mut out
+    run(void, alloc, &base, &engine, &host, fn |asks, rendering, answer| (db) Stop!void {
+        for line in asks { answer_line(db, line, rendering, answer)? }
+        Ok()
     })?
-    defer rendered.deinit()
-    // A copy: the job's list is tied to the session it was rendered in.
-    Ok(List(u8).from_slice(alloc, rendered.as_slice())?)
+    // A copy: the rendering is tied to the session it was rendered in.
+    Ok(List(u8).from_slice(alloc, out.as_slice())?)
+}
+
+// Appends the question `line`, `answer`'s answer to it and its diagnostics.  A question that
+// stops on a bug or an unimplemented part renders as `bug` or `unimplemented`.
+fn answer_line(db: &Db(Host), line: []u8, @noescape out: &mut List(u8), answer: Answer) Stop!void {
+    var words = Words.init(line)
+    let verb = words.next() ?? return Err(.Bug)
+    out.extend_from_slice(line)?
+    out.extend_from_slice(": ")?
+    var buf = Buf.for_file(db.ctx().alloc())
+    let asked = answer(db, verb, &mut words, out, &mut buf)
+    let rendered = render_diagnostics(&buf, out)
+    buf.deinit()
+    match asked {
+        Err(.Bug) => out.extend_from_slice("bug\n")?,
+        Err(.Unimplemented) => out.extend_from_slice("unimplemented\n")?,
+        _ => asked?,
+    }
+    rendered
+}
+
+/// Renders every fixture `NAME.src` of `fixtures` in a session (`in_session` with `provide` and
+/// `answer`) and compares it with `NAME.expect`.  Fails on a difference, printed whole, or when
+/// fewer than `least` fixtures were compared.
+pub fn expect_fixtures(
+    env: &Env,
+    fixtures: Dir,
+    least: usize,
+    provide: Provide,
+    answer: Answer,
+) !void {
+    var outcome = Outcome.init()
+    for e in fixtures.entries() {
+        if not mem.ends_with(e.path, ".src") { continue }
+        let path = expect_path(env.allocator(), e.path)?
+        defer path.deinit()
+        let want = fixtures.get(path.as_slice())
+        outcome.compare(env, e.path, in_session(env.allocator(), e.bytes, provide, answer)?, want)
+    }
+    outcome.expect_passed(least)
 }
 
 /// The stand-in `item_head`: what the index says of the declaration.
@@ -279,14 +311,21 @@ pub const Words = struct {
         self.rest = self.rest.slice(end, self.rest.len) ?? ""
         Some(word)
     }
+
+    /// The declaration the next word's path names (`app.main`, `app.a.Thing`).
+    pub fn decl(self: &mut Words, db: &Db(Host)) Stop!DeclId {
+        let host = db.host()
+        let path = self.next() ?? return Err(.Bug)
+        host.decls.parse_path(path, host.symbols)?.ok_or(Stop.Bug)
+    }
 }
 
 fn is_space(text: []u8, at: usize) bool {
     if text.get(at) is Some(byte) { *byte == b' ' } else { false }
 }
 
-/// The name of the expectation of the fixture `src` (`a.src` -> `a.expect`).
-pub fn expect_path(alloc: Allocator, src: []u8) Stop!List(u8) {
+// The name of the expectation of the fixture `src` (`a.src` -> `a.expect`).
+fn expect_path(alloc: Allocator, src: []u8) Stop!List(u8) {
     var path = List(u8).init(alloc)
     errdefer path.deinit()
     path.extend_from_slice(src.slice(0, src.len - ".src".len) ?? src)?
@@ -294,8 +333,8 @@ pub fn expect_path(alloc: Allocator, src: []u8) Stop!List(u8) {
     Ok(path)
 }
 
-/// How many fixtures a test compared, and how many differed from their expectation.
-pub const Outcome = struct {
+// How many fixtures a test compared, and how many differed from their expectation.
+const Outcome = struct {
     checked: usize,
     failed: usize,
 
