@@ -9,7 +9,7 @@
 // The object holds the fixture's functions compiled by an `X86`, its data (`.data`, or `.tdata`
 // for an object a `tls_addr` names), and functions built here in LIR and compiled by the same
 // machine:
-// - `main` forks one child per run that the processor can show (`Plan`), waits for it, and writes
+// - `main` first forbids core dumps (`prctl`), then forks one child per run that the processor can show (`Plan`), waits for it, and writes
 //   a marker word (`MARKER`) and the child's wait status, 8 bytes each;
 // - `harness.run.K`, which the child of run K calls: it passes the run's arguments, calls the
 //   entry by its convention, and for a run that returns writes a record: the payload's length,
@@ -20,12 +20,13 @@
 // Nothing is buffered: each record is a `write` to standard output.  A child the processor stops
 // (a division by zero, a fault, `ud2`) writes nothing; its wait status says by which signal.
 // The fixture's symbols are local to the object, so no name of the fixture meets one of the C
-// library's; `main` and the C library's `fork`, `waitpid`, `write`, `_exit`, `fma`, `fmaf`,
+// library's; `main` and the C library's `prctl`, `fork`, `waitpid`, `write`, `_exit`, `fma`, `fmaf`,
 // `memcpy` and `memset` are global.
 
 import backend.abi.parts.CallInfo
 import backend.abi.parts.Conv
 import backend.abi.parts.Part
+import backend.abi.place.align_up
 import backend.lir.builder.Builder
 import backend.lir.builder.PartClass
 import backend.lir.fixture.Expected
@@ -42,6 +43,7 @@ import backend.lir.inst.SlotId
 import backend.lir.inst.SymbolId
 import backend.lir.inst.TRAP_ROUTINE
 import backend.lir.inst.VReg
+import backend.lir.lower.push_decimal
 import backend.lir.ops.Fault
 import backend.native.compile.compile
 import backend.obj.builder.ObjectBuilder
@@ -55,9 +57,11 @@ import backend.obj.kinds.SectionKind
 import backend.obj.kinds.SymbolKind
 import backend.obj.write.write_object
 import backend.x86_64.machine.X86
+import backend.x86_64.registers.SysV
 import base.ctx.Ctx
 import base.stop.Stop
 import base.sym.Sym
+import std.math
 import std.mem
 import std.testing
 import std.testing.expect
@@ -71,8 +75,16 @@ pub const TRAP_STATUS: i64 = 101
 pub const RECORD_LIMIT: u32 = 256
 // The file descriptor of standard output.
 const STDOUT: i64 = 1
+// `prctl`'s option that makes a process (and the children it forks) leave no core dump.
+const PR_SET_DUMPABLE: i64 = 4
 // The name of the record buffer.
 const OUT_BUFFER: []u8 = "harness.out"
+// The bytes of a word of the output: a record's length, a result part, the marker, a wait status.
+const WORD: u32 = 8
+// The alignment of the record buffer and of each function's code.
+const SECTION_ALIGN: u64 = 16
+// The blocks `main` has for each live run: the fork, the child's call, the parent's wait.
+const BLOCKS_PER_RUN: u32 = 3
 
 /// What the harness does with a run.
 pub const Plan = enum {
@@ -189,7 +201,7 @@ fn add_data(
         _ = names.insert(data.name, id)?
     }
     let buffer = ctx.symbols.intern(OUT_BUFFER)?
-    let offset = obj.reserve(ctx, .Zero, RECORD_LIMIT as u64, 16)?
+    let offset = obj.reserve(ctx, .Zero, RECORD_LIMIT as u64, SECTION_ALIGN)?
     let id = obj.add_symbol(ctx, SymbolDef {
         name: OUT_BUFFER,
         place: Some(Place { section: .Zero, offset }),
@@ -230,7 +242,7 @@ fn add_function(
 ) Stop!void {
     let code = compile(X86, ctx, f, machine)?
     defer code.deinit()
-    let base = obj.append(ctx, .Code, code.code.as_slice(), 16)?
+    let base = obj.append(ctx, .Code, code.code.as_slice(), SECTION_ALIGN)?
     let id = obj.add_symbol(ctx, SymbolDef {
         name: ctx.symbols.text(f.name),
         place: Some(Place { section: .Code, offset: base }),
@@ -311,15 +323,20 @@ fn fill_run(ctx: &Ctx, b: &mut Builder, fixture: &Fixture, run: &Run, conv: Conv
         results.push(PartClass { part: want.part, class: want.class })?
         stack_bytes = stack_bytes.max(stack_end(want.part))
     }
-    let info = CallInfo { conv, variadic: false, stack_bytes: (stack_bytes + 15) & ~15u32 }
+    let info = CallInfo {
+        conv,
+        variadic: false,
+        stack_bytes: align_up(stack_bytes, SysV.STACK_ALIGN),
+    }
     let regs = b.call(.Direct(entry), info, args.as_slice(), results.as_slice())?
     if run.expected is .Returns(_) {
         var payload: u32 = 0
         for (index, want) in wanted.enumerate() {
             let reg = regs.get(index.truncate(u32)) ?? return Err(ctx.bug("harness: a result"))
-            let at = Addr.at(.Symbol(out), 8 + 8 * index.truncate(i32))
+            // The record's length is its first word, so result `index` is the word after it.
+            let at = Addr.at(.Symbol(out), word_offset(index.truncate(u32) + 1))
             record_result(b, want, reg, at)?
-            payload += 8
+            payload += WORD
         }
         var leaving: ?(SymbolId, u32) = None
         if run.leaving is Some(l) {
@@ -329,7 +346,7 @@ fn fill_run(ctx: &Ctx, b: &mut Builder, fixture: &Fixture, run: &Run, conv: Conv
         }
         let total = b.iconst(.I64, payload as i64)?
         b.store(.I64, Addr.at(.Symbol(out), 0), .Reg(total))?
-        write_bytes(ctx, b, out, 0, 8 + 8 * wanted.len.truncate(u32))?
+        write_bytes(ctx, b, out, 0, WORD * (wanted.len.truncate(u32) + 1))?
         if leaving is Some((object, len)) { write_bytes(ctx, b, object, 0, len)? }
     }
     b.ret(&[])
@@ -360,10 +377,10 @@ fn signed_bits(bits: u64, class: Class) i64 {
     }
 }
 
-// Past the last byte of a stack part, 8 bytes a part.
+// Past the last byte of a stack part, a word a part.
 fn stack_end(part: Part) u32 {
     match part {
-        .Stack(offset) => offset + 8,
+        .Stack(offset) => offset + WORD,
         .Int(_) | .Float(_) | .Sret => 0,
     }
 }
@@ -412,7 +429,7 @@ fn fill_trap(ctx: &Ctx, b: &mut Builder) Stop!void {
     let message = b.param(.I64, .Int(0))?
     let length = b.param(.I64, .Int(1))?
     b.store(.I64, Addr.at(.Symbol(out), 0), .Reg(length))?
-    write_bytes(ctx, b, out, 0, 8)?
+    write_bytes(ctx, b, out, 0, WORD)?
     let fd = b.iconst(.I32, STDOUT)?
     let args = [
         PartReg { part: .Int(0), reg: fd },
@@ -443,21 +460,23 @@ fn main_function(ctx: &Ctx, live: u32) Stop!Function {
 
 fn fill_main(ctx: &Ctx, b: &mut Builder, live: u32) Stop!void {
     let alloc = ctx.alloc()
-    let status = b.slot(4, 4)?
-    let child_pid = b.slot(4, 4)?
+    let int_bytes = Class.I32.bytes()
+    let status = b.slot(int_bytes, int_bytes)?
+    let child_pid = b.slot(int_bytes, int_bytes)?
     defer var blocks = List(BlockId).init(alloc)
-    for _ in 0..live * 3 + 1 { blocks.push(b.block()?)? }
+    for _ in 0..live * BLOCKS_PER_RUN + 1 { blocks.push(b.block()?)? }
     let fork = b.symbol(ctx.symbols.intern("fork")?, .Foreign)?
     let wait = b.symbol(ctx.symbols.intern("waitpid")?, .Foreign)?
     let out = b.symbol(ctx.symbols.intern(OUT_BUFFER)?, .Program)?
     for k in 0..live {
-        let at = (3 * k) as usize
+        let at = (BLOCKS_PER_RUN * k) as usize
         let (start, child, parent) = (
             block_at(&blocks, at),
             block_at(&blocks, at + 1),
             block_at(&blocks, at + 2),
         )
         b.begin(start)?
+        if k == 0 { forbid_core_dumps(ctx, b)? }
         let pid_part = [PartClass { part: .Int(0), class: .I32 }]
         let regs = b.call(.Direct(fork), CallInfo.plain(.C), &[], &pid_part)?
         let pid = regs.get(0) ?? return Err(ctx.bug("harness: fork's result"))
@@ -469,21 +488,38 @@ fn fill_main(ctx: &Ctx, b: &mut Builder, live: u32) Stop!void {
         exit_with(ctx, b, 0)?
         b.begin(parent)?
         wait_for(ctx, b, wait, child_pid, status, out)?
-        b.jump(block_at(&blocks, at + 3))?
+        b.jump(block_at(&blocks, at + BLOCKS_PER_RUN as usize))?
     }
-    b.begin(block_at(&blocks, (3 * live) as usize))?
+    b.begin(block_at(&blocks, (BLOCKS_PER_RUN * live) as usize))?
     let zero = b.iconst(.I32, 0)?
     b.ret(&[PartReg { part: .Int(0), reg: zero }])
 }
 
 fn block_at(blocks: &List(BlockId), at: usize) BlockId { *(blocks.get(at) ?? &BlockId.MIN) }
 
+// `prctl(PR_SET_DUMPABLE, 0)`: a run the processor stops leaves no core dump, so the host's crash
+// handler (a pipe in `core_pattern`, which `RLIMIT_CORE` does not stop) is not started per run.
+fn forbid_core_dumps(ctx: &Ctx, b: &mut Builder) Stop!void {
+    let prctl = b.symbol(ctx.symbols.intern("prctl")?, .Foreign)?
+    let option = b.iconst(.I32, PR_SET_DUMPABLE)?
+    let zero = b.iconst(.I64, 0)?
+    let args = [
+        PartReg { part: .Int(0), reg: option },
+        PartReg { part: .Int(1), reg: zero },
+        PartReg { part: .Int(2), reg: zero },
+        PartReg { part: .Int(3), reg: zero },
+        PartReg { part: .Int(4), reg: zero },
+    ]
+    _ = b.call(.Direct(prctl), CallInfo.plain(.C), &args, &[])?
+    Ok()
+}
+
 // The name of `harness.run.K`.
 fn run_name(ctx: &Ctx, k: u32) Stop!Sym {
     var name = List(u8).init(ctx.alloc())
     defer name.deinit()
     name.extend_from_slice("harness.run.")?
-    push_decimal(&mut name, k)?
+    push_decimal(&mut name, k as u64)?
     ctx.symbols.intern(name.as_slice())
 }
 
@@ -508,26 +544,12 @@ fn wait_for(
     let marker = b.iconst(.I64, -1)?
     b.store(.I64, Addr.at(.Symbol(out), 0), .Reg(marker))?
     let word = b.load(.I64, .I32, .Zero, Addr.at(.Slot(status), 0))?
-    b.store(.I64, Addr.at(.Symbol(out), 8), .Reg(word))?
-    write_bytes(ctx, b, out, 0, 16)
+    b.store(.I64, Addr.at(.Symbol(out), word_offset(1)), .Reg(word))?
+    write_bytes(ctx, b, out, 0, 2 * WORD)
 }
 
-fn push_decimal(out: &mut List(u8), value: u32) Stop!void {
-    var digits: [10]u8 = [0] ** 10
-    var count: usize = 0
-    var left = value
-    while true {
-        digits[count] = b'0' + (left % 10).truncate(u8)
-        count += 1
-        left /= 10
-        if left == 0 or count == 10 { break }
-    }
-    while count > 0 {
-        count -= 1
-        out.push(digits[count])?
-    }
-    Ok()
-}
+// The offset of word `index` of the record buffer.
+fn word_offset(index: u32) i32 { (WORD * index).bit_cast(i32) }
 
 /// One run's records in the output, read by `read_records`.
 pub const Record = struct {
@@ -544,7 +566,7 @@ pub fn read_records(output: []u8, count: usize, into: &mut List(Record)) Stop!bo
         var payload: ?(usize, usize) = None
         while true {
             let word = read_u64(output, at) ?? return Ok(false)
-            at += 8
+            at += WORD as usize
             if word == MARKER { break }
             let len = usize.try_from(word) ?? return Ok(false)
             if at + len > output.len { return Ok(false) }
@@ -552,7 +574,7 @@ pub fn read_records(output: []u8, count: usize, into: &mut List(Record)) Stop!bo
             at += len
         }
         let status = read_u64(output, at) ?? return Ok(false)
-        at += 8
+        at += WORD as usize
         into.push(Record { payload, status: status.truncate(u32) })?
     }
     Ok(at == output.len)
@@ -560,12 +582,9 @@ pub fn read_records(output: []u8, count: usize, into: &mut List(Record)) Stop!bo
 
 /// The little-endian word at `at` of `bytes`.
 pub fn read_u64(bytes: []u8, at: usize) ?u64 {
-    var value: u64 = 0
-    for i in 0usize..8 {
-        let byte = *(bytes.get(at + i) ?? return None)
-        value |= (byte as u64) << (8 * i).truncate(u32)
-    }
-    Some(value)
+    var word = [0u8] ** u64.size
+    for i in 0..u64.size { word[i] = *(bytes.get(at + i) ?? return None) }
+    Some(math.from_le_bytes(u64, word))
 }
 
 test "a run is skipped when no processor shows its fault" {

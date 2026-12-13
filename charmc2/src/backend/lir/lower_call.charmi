@@ -15,6 +15,7 @@
 
 import backend.abi.classify.classify
 import backend.abi.parts.Conv
+import backend.abi.place.POINTER_64
 import backend.abi.shape.CallShape
 import backend.abi.shape.Ext as AbiExt
 import backend.abi.shape.Piece
@@ -33,6 +34,7 @@ import backend.lir.lower_ops
 import backend.lir.lower_rep.float_class
 import backend.lir.lower_view
 import base.ctx.Ctx
+import base.id.Run
 import base.stop.Stop
 import cir.ids.LocalId
 import cir.ids.PlaceId
@@ -40,6 +42,8 @@ import cir.inst.Call
 import cir.inst.Operand
 import cir.types.Types
 import types.key.CallConv
+import types.key.FnKey
+import types.key.Param
 import types.key.TypeId
 import types.key.U8
 import types.layout.Layouts
@@ -217,7 +221,7 @@ fn receive_piece(
 fn piece_class(piece: Piece, float: bool) Class {
     if float or piece.part is .Float(_) { return float_class(piece.bytes as u64) }
     let class = lower_mem.piece_class(piece.bytes)
-    if piece.ext != AbiExt.None and class.bits() < 32 { return .I32 }
+    if piece.ext != AbiExt.None and class.bits() < Class.I32.bits() { return .I32 }
     class
 }
 
@@ -343,12 +347,18 @@ fn method_callee(
             Receiver {
                 val: .Reg(referent),
                 ty: l.env.types.pool.ptr_to(U8, true)?,
-                size: 8,
+                size: POINTER_64 as u64,
                 prepended: false
             }
         },
     )
     Ok((LirCallee.Indirect(function), sig))
+}
+
+/// The type of a C function, not variadic, of `params` and `result`.
+pub fn c_fn_type(l: &mut Lower, ctx: &Ctx, params: []Param, result: TypeId) Stop!TypeId {
+    let key = FnKey { params, result, conv: CallConv.C, variadic: false }
+    l.env.types.pool.intern_type(ctx, l.env.types.decls, .Fn(key))
 }
 
 /// A call of `named`, by the C convention, of the function type `fn_ty` with `args` already in
@@ -359,13 +369,28 @@ pub fn call_named(l: &mut Lower, ctx: &Ctx, named: Named, fn_ty: TypeId, args: [
     for (index, reg) in args.enumerate() {
         for piece in shape.param(index) { parts.push(PartReg { part: piece.part, reg })? }
     }
+    let defined = emit_call(l, ctx, direct(l, named)?, &shape, parts.as_slice())?
+    Ok(defined.get(0))
+}
+
+// The callee that is the symbol of `named`.
+fn direct(l: &mut Lower, named: Named) Stop!LirCallee {
+    Ok(LirCallee.Direct(l.b.symbol(named.name, named.linkage)?))
+}
+
+// The call of `callee` with the argument parts `args`: the registers of its results.
+fn emit_call(
+    l: &mut Lower,
+    ctx: &Ctx,
+    callee: LirCallee,
+    shape: &CallShape,
+    args: []PartReg,
+) Stop!Run(VReg) {
     defer var results = List(PartClass).init(ctx.alloc())
     for piece in shape.result_pieces() {
         results.push(PartClass { part: piece.part, class: piece_class(piece, false) })?
     }
-    let callee = LirCallee.Direct(l.b.symbol(named.name, named.linkage)?)
-    let defined = l.b.call(callee, shape.info(), parts.as_slice(), results.as_slice())?
-    Ok(defined.get(0))
+    l.b.call(callee, shape.info(), args, results.as_slice())
 }
 
 /// A call of `named`, by the convention of the function type `fn_ty`, with the values `args`;
@@ -392,12 +417,7 @@ pub fn call_values(
         let layout = lower_mem.info(l, ctx, param.ty)?.layout
         pass(l, ctx, val, layout.size, layout.align, shape.param(index), &mut parts)?
     }
-    defer var results = List(PartClass).init(ctx.alloc())
-    for piece in shape.result_pieces() {
-        results.push(PartClass { part: piece.part, class: piece_class(piece, false) })?
-    }
-    let callee = LirCallee.Direct(l.b.symbol(named.name, named.linkage)?)
-    let defined = l.b.call(callee, shape.info(), parts.as_slice(), results.as_slice())?
+    let defined = emit_call(l, ctx, direct(l, named)?, &shape, parts.as_slice())?
     store_results(l, to, shape.result_pieces(), defined.first)
 }
 
@@ -443,7 +463,7 @@ fn finish_call(
     let memory_result = result_place(l, ctx, c, shape, &mut parts)?
     var first: usize = 0
     if receiver is Some(given) {
-        pass(l, ctx, given.val, given.size, 8, shape.param(0), &mut parts)?
+        pass(l, ctx, given.val, given.size, POINTER_64, shape.param(0), &mut parts)?
         first = 1
     }
     // The parameter of argument `index` is `index + shift`.
@@ -456,11 +476,7 @@ fn finish_call(
         let val = lower_mem.read(l, ctx, &arg)?
         pass(l, ctx, val, layout.size, layout.align, pieces, &mut parts)?
     }
-    defer var results = List(PartClass).init(ctx.alloc())
-    for piece in shape.result_pieces() {
-        results.push(PartClass { part: piece.part, class: piece_class(piece, false) })?
-    }
-    let defined = l.b.call(callee, shape.info(), parts.as_slice(), results.as_slice())?
+    let defined = emit_call(l, ctx, callee, shape, parts.as_slice())?
     if memory_result is Some((at, ty)) {
         if c.dst is Some(dst) and lower_mem.dest(l, ctx, dst)? is None {
             let class = lower_mem.reg_class(l, ctx, ty)?

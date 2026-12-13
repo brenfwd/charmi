@@ -2,7 +2,7 @@
 //
 // Exports, each imported by name (`import backend.x86_64.encode.encode`): `encode`, `Inst`,
 // `Operand`, `Mem`, `Base`, `Index`, `Disp`, `Encoded`, `Reloc`, `Patch`, `EncodeError`,
-// `MAX_LEN`.
+// `FieldBytes`, `fits_i8`, `MAX_LEN`.
 //
 // An `Inst` is an operation of `backend.x86_64.forms`, an operand size and up to three operands
 // in Intel order.  `encode` finds the first row of the operation that takes the operands and
@@ -28,10 +28,12 @@ import backend.lir.inst.Scale
 import backend.lir.inst.SymbolId
 import backend.obj.kinds.RelocKind
 import backend.x86_64.forms.Kind
+import backend.x86_64.forms.MAX_OPERANDS
 import backend.x86_64.forms.Op
 import backend.x86_64.forms.Row
 import backend.x86_64.forms.Width
 import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.RegField
 import backend.x86_64.registers.Size
 import backend.x86_64.registers.Xmm
 import std.testing.expect
@@ -40,7 +42,99 @@ import targets.features.Features
 
 /// The longest instruction the processor accepts.
 pub const MAX_LEN: usize = 15
-const MAX_OPERANDS: usize = 3
+
+/// The widths of displacement, immediate and branch distance fields, in bytes.
+pub const FieldBytes = struct {
+    /// `disp8`, `imm8`, `rel8`.
+    pub const BYTE: u8 = 1
+    /// `imm16`.
+    pub const WORD: u8 = 2
+    /// `disp32`, `imm32`, `rel32`.
+    pub const DWORD: u8 = 4
+    /// `imm64` (`movabs`).
+    pub const QWORD: u8 = 8
+}
+
+// The legacy prefixes an instruction may start with.
+const Legacy = struct {
+    /// Operand-size override: 16-bit operands, or the mandatory prefix `66`.
+    const OPERAND_SIZE: u8 = 0x66
+    /// `repne`, or the mandatory prefix `f2`.
+    const REPNE: u8 = 0xF2
+    /// `rep`, or the mandatory prefix `f3`.
+    const REP: u8 = 0xF3
+    const LOCK: u8 = 0xF0
+    /// The `fs` segment override.
+    const FS: u8 = 0x64
+}
+
+// The REX prefix: `0100WRXB`.
+const Rex = struct {
+    /// The prefix with no bit set.
+    const BASE: u8 = 0x40
+    /// REX.W: a 64-bit operand size.
+    const W: u8 = 0b1000
+    /// Where REX.R (extends ModRM.reg) and REX.X (extends SIB.index) are; REX.B (extends
+    /// ModRM.rm, SIB.base or an opcode's register) is bit 0.
+    const R_SHIFT: u32 = 2
+    const X_SHIFT: u32 = 1
+}
+
+// The three-byte VEX prefix: `c4`, then `RXB.m-mmmm`, then `W.vvvv.L.pp`, with R, X, B and vvvv
+// inverted.
+const Vex = struct {
+    const THREE_BYTE: u8 = 0xC4
+    /// Where the inverted R, X and B are in the second byte, and their mask before the shift.
+    const RXB_SHIFT: u32 = 5
+    const RXB_MASK: u8 = 0b111
+    /// m-mmmm: the opcode map the prefix stands for.
+    const MAP_0F: u8 = 1
+    const MAP_0F38: u8 = 2
+    /// VEX.W in the third byte.
+    const W: u8 = 0x80
+    /// Where the inverted vvvv is in the third byte, and its mask before the shift.
+    const VVVV_SHIFT: u32 = 3
+    const VVVV_MASK: u8 = 0xF
+    /// pp: the mandatory prefix the field stands for.
+    const PP_NONE: u8 = 0
+    const PP_66: u8 = 1
+    const PP_F3: u8 = 2
+    const PP_F2: u8 = 3
+}
+
+// The opcode escape bytes: `0f` opens the two-byte opcode map, `0f 38` a three-byte one.
+const Escape = struct {
+    const TWO_BYTE: u8 = 0x0F
+    const MAP_38: u8 = 0x38
+}
+
+// The ModRM byte, `mod.reg.rm`, and the SIB byte, `scale.index.base`, which has the same layout.
+const ModRmByte = struct {
+    /// mod: a memory operand without a displacement, with an 8-bit one, with a 32-bit one; a
+    /// register operand.
+    const MOD_DISP0: u8 = 0b00
+    const MOD_DISP8: u8 = 0b01
+    const MOD_DISP32: u8 = 0b10
+    const MOD_REGISTER: u8 = 0b11
+    /// rm 100: a SIB byte follows (also the low bits of `rsp` and `r12` as a base).
+    const RM_SIB: u8 = 0b100
+    /// rm 101 at mod 00: `rip` plus a 32-bit displacement; SIB.base 101 at mod 00: no base, a
+    /// 32-bit displacement.  So `rbp` and `r13` as a base always take a displacement.
+    const NO_BASE: u8 = 0b101
+    /// SIB.index 100: no index.
+    const SIB_NO_INDEX: u8 = 0b100
+    /// Where mod (or scale) and reg (or index) are.
+    const MOD_SHIFT: u32 = 6
+    const REG_SHIFT: u32 = 3
+
+    /// The byte of `mode`, `reg` and `rm` (or of scale, index and base).
+    fn of(mode: u8, reg: u8, rm: u8) u8 {
+        (mode << Self.MOD_SHIFT) | (reg << Self.REG_SHIFT) | rm
+    }
+}
+
+/// True when `value` fits a signed 8-bit field (`disp8`, `imm8`, `rel8`).
+pub fn fits_i8(value: i64) bool { value >= i8.MIN as i64 and value <= i8.MAX as i64 }
 
 /// What an address starts from.
 pub const Base = enum {
@@ -257,12 +351,8 @@ fn kind_takes(kind: Kind, operand: ?Operand, size: Size) bool {
         .Cl => op is .Gpr(.Rcx),
         .One => op is .Imm(1),
         .I => if op is .Imm(v) { normalized(v, size) is Some(_) } else { false },
-        .I8 => if op is .Imm(v) and normalized(v, size) is Some(n) {
-            n >= -128 and n < 128
-        } else {
-            false
-        },
-        .U8 => if op is .Imm(v) { v >= 0 and v < 256 } else { false },
+        .I8 => if op is .Imm(v) and normalized(v, size) is Some(n) { fits_i8(n) } else { false },
+        .U8 => if op is .Imm(v) { v >= 0 and v <= u8.MAX as i64 } else { false },
         .I64 => op is .Imm(_) or op is .Symbol(_, _),
         .X | .V => op is .Xmm(_),
         .Xm => op is .Xmm(_) or op is .Mem(_),
@@ -275,24 +365,22 @@ fn kind_takes(kind: Kind, operand: ?Operand, size: Size) bool {
 // `value` as the signed number the processor sees in an immediate of the instruction's size:
 // `None` when it is outside the size's range (at 64 bits, the sign-extended 32 bits).
 fn normalized(value: i64, size: Size) ?i64 {
-    match size {
-        .B8 => if value >= -0x80 and value < 0x100 {
-            Some(value.truncate(u8).bit_cast(i8) as i64)
-        } else {
-            None
-        },
-        .B16 => if value >= -0x8000 and value < 0x1_0000 {
-            Some(value.truncate(u16).bit_cast(i16) as i64)
-        } else {
-            None
-        },
-        .B32 => if value >= -0x8000_0000 and value < 0x1_0000_0000 {
-            Some(value.truncate(u32).bit_cast(i32) as i64)
-        } else {
-            None
-        },
-        .B64 => if value >= -0x8000_0000 and value < 0x8000_0000 { Some(value) } else { None },
+    // An immediate takes the signed and the unsigned numbers of its width.
+    let (lowest, highest) = match size {
+        .B8 => (i8.MIN as i64, u8.MAX as i64),
+        .B16 => (i16.MIN as i64, u16.MAX as i64),
+        .B32 => (i32.MIN as i64, u32.MAX as i64),
+        .B64 => (i32.MIN as i64, i32.MAX as i64),
     }
+    if value < lowest or value > highest { return None }
+    Some(
+        match size {
+            .B8 => value.truncate(u8).bit_cast(i8) as i64,
+            .B16 => value.truncate(u16).bit_cast(i16) as i64,
+            .B32 => value.truncate(u32).bit_cast(i32) as i64,
+            .B64 => value,
+        },
+    )
 }
 
 // What ModRM.rm holds.
@@ -370,8 +458,8 @@ const Fields = struct {
                 self.rm = .Mem(address)
             },
             .Imm(value) => { self.imm = immediate(kind, value, size, width) },
-            .Rel8(distance) => { self.imm = .Distance(distance as i64, 1) },
-            .Rel32(distance) => { self.imm = .Distance(distance as i64, 4) },
+            .Rel8(distance) => { self.imm = .Distance(distance as i64, FieldBytes.BYTE) },
+            .Rel32(distance) => { self.imm = .Distance(distance as i64, FieldBytes.DWORD) },
             .Symbol(sym, addend) => {
                 self.imm = if kind == .Target { .Call(sym, addend) } else { .Absolute(sym, addend) }
             },
@@ -383,17 +471,17 @@ const Fields = struct {
 // The immediate field of an operand of `kind`.
 fn immediate(kind: Kind, value: i64, size: Size, width: Width) Imm {
     if kind == .One { return .None }
-    let bytes: u8 = if kind == .I8 or kind == .U8 {
-        1
+    let bytes = if kind == .I8 or kind == .U8 {
+        FieldBytes.BYTE
     } else if kind == .I64 {
-        8
+        FieldBytes.QWORD
     } else if width == .Default64 {
-        4
+        FieldBytes.DWORD
     } else {
         match size {
-            .B8 => 1,
-            .B16 => 2,
-            .B32 | .B64 => 4,
+            .B8 => FieldBytes.BYTE,
+            .B16 => FieldBytes.WORD,
+            .B32 | .B64 => FieldBytes.DWORD,
         }
     }
     Imm.Value(value, bytes)
@@ -446,7 +534,7 @@ const Writer = struct {
     // The low `width` bytes of `value`, little-endian.
     fn put_le(self: &mut Writer, value: i64, width: u8) {
         let bits = value.bit_cast(u64)
-        for i in 0u32..(width as u32) { self.put(bits.shr_wrapping(i * 8).truncate(u8)) }
+        for i in 0u32..(width as u32) { self.put(bits.shr_wrapping(i * u8.BITS).truncate(u8)) }
     }
 
     // A field the linker fills: zeros now, the relocation with the addend as written in the
@@ -465,18 +553,18 @@ const Writer = struct {
     // The legacy prefixes in LLVM's order (segment, operand size, lock, mandatory), then REX
     // unless the row is VEX-encoded.
     fn prefixes(self: &mut Writer, inst: &Inst, row: &Row, fields: &Fields) {
-        if fields.rm is .Mem(mem) and mem.fs { self.put(0x64) }
-        if row.width == .BySize and inst.size == .B16 { self.put(0x66) }
-        if inst.lock { self.put(0xf0) }
+        if fields.rm is .Mem(mem) and mem.fs { self.put(Legacy.FS) }
+        if row.width == .BySize and inst.size == .B16 { self.put(Legacy.OPERAND_SIZE) }
+        if inst.lock { self.put(Legacy.LOCK) }
         if row.vex { return self.vex(row, fields) }
         match row.prefix {
             .None => {},
-            .P66 => self.put(0x66),
-            .PF2 => self.put(0xf2),
-            .PF3 => self.put(0xf3),
+            .P66 => self.put(Legacy.OPERAND_SIZE),
+            .PF2 => self.put(Legacy.REPNE),
+            .PF3 => self.put(Legacy.REP),
         }
-        let rex = 0x40 | rex_bits(inst, row, fields)
-        if rex != 0x40 or fields.byte_rex {
+        let rex = Rex.BASE | rex_bits(inst, row, fields)
+        if rex != Rex.BASE or fields.byte_rex {
             self.put(rex)
             self.rex = true
         }
@@ -487,19 +575,19 @@ const Writer = struct {
         let bits = rex_bits_of_fields(fields)
         let map: u8 = match row.map {
             .Base => 0,
-            .M0F => 1,
-            .M0F38 => 2,
+            .M0F => Vex.MAP_0F,
+            .M0F38 => Vex.MAP_0F38,
         }
-        let pp: u8 = match row.prefix {
-            .None => 0,
-            .P66 => 1,
-            .PF3 => 2,
-            .PF2 => 3,
+        let pp = match row.prefix {
+            .None => Vex.PP_NONE,
+            .P66 => Vex.PP_66,
+            .PF3 => Vex.PP_F3,
+            .PF2 => Vex.PP_F2,
         }
-        self.put(0xc4)
-        self.put(((~bits & 0b111) << 5) | map)
-        let w: u8 = if row.width == .W1 { 0x80 } else { 0 }
-        self.put(w | ((~fields.vvvv & 0xf) << 3) | pp)
+        self.put(Vex.THREE_BYTE)
+        self.put(((~bits & Vex.RXB_MASK) << Vex.RXB_SHIFT) | map)
+        let w: u8 = if row.width == .W1 { Vex.W } else { 0 }
+        self.put(w | ((~fields.vvvv & Vex.VVVV_MASK) << Vex.VVVV_SHIFT) | pp)
     }
 
     // The escape bytes and the opcode, with what the operation, a `+r` register and the byte
@@ -508,17 +596,17 @@ const Writer = struct {
         if not row.vex {
             match row.map {
                 .Base => {},
-                .M0F => self.put(0x0f),
+                .M0F => self.put(Escape.TWO_BYTE),
                 .M0F38 => {
-                    self.put(0x0f)
-                    self.put(0x38)
+                    self.put(Escape.TWO_BYTE)
+                    self.put(Escape.MAP_38)
                 },
             }
         }
         var code = row.opcode
         if row.add_op { code +%= inst.op.code().add }
         if inst.size == .B8 and row.width == .BySize { code -%= row.narrow }
-        if row.modrm == .PlusReg { code +%= fields.reg & 7 }
+        if row.modrm == .PlusReg { code +%= RegField.low(fields.reg) }
         self.put(code)
     }
 
@@ -526,7 +614,7 @@ const Writer = struct {
     fn operands(self: &mut Writer, inst: &Inst, row: &Row, fields: &Fields) EncodeError!void {
         let reg = match row.modrm {
             .None | .PlusReg => None,
-            .Reg => Some(fields.reg & 7),
+            .Reg => Some(RegField.low(fields.reg)),
             .Digit(d) => Some(d),
             .OpDigit => Some(inst.op.code().digit),
             .Byte(byte) => {
@@ -536,17 +624,17 @@ const Writer = struct {
         }
         if reg is Some(r) {
             match fields.rm {
-                .None => self.put(0xc0 | (r << 3)),
-                .Reg(n) => self.put(0xc0 | (r << 3) | (n & 7)),
+                .None => self.put(ModRmByte.of(ModRmByte.MOD_REGISTER, r, 0)),
+                .Reg(n) => self.put(ModRmByte.of(ModRmByte.MOD_REGISTER, r, RegField.low(n))),
                 .Mem(mem) => self.address(r, &mem),
             }
         }
         match fields.imm {
             .None => {},
             .Value(value, width) => self.put_le(value, width),
-            .Absolute(sym, addend) => self.put_reloc(.Abs64, sym, addend, 8),
+            .Absolute(sym, addend) => self.put_reloc(.Abs64, sym, addend, FieldBytes.QWORD),
             .Distance(value, width) => self.put_patch(value, width),
-            .Call(sym, addend) => self.put_reloc(.X86Call32, sym, addend, 4),
+            .Call(sym, addend) => self.put_reloc(.X86Call32, sym, addend, FieldBytes.DWORD),
         }
         Ok()
     }
@@ -555,50 +643,55 @@ const Writer = struct {
     fn address(self: &mut Writer, reg: u8, mem: &Mem) {
         let base = match mem.base {
             .Rip => {
-                self.put((reg << 3) | 0b101)
-                return self.displacement(mem, 4)
+                self.put(ModRmByte.of(ModRmByte.MOD_DISP0, reg, ModRmByte.NO_BASE))
+                return self.displacement(mem, FieldBytes.DWORD)
             },
             .Absolute => {
-                self.put((reg << 3) | 0b100)
-                self.put(sib(mem.index, 0b101))
-                return self.displacement(mem, 4)
+                self.put(ModRmByte.of(ModRmByte.MOD_DISP0, reg, ModRmByte.RM_SIB))
+                self.put(sib(mem.index, ModRmByte.NO_BASE))
+                return self.displacement(mem, FieldBytes.DWORD)
             },
             .Reg(base) => base,
         }
         let width: u8 = match mem.disp {
-            .Imm(0) => if base.low() == 0b101 { 1 } else { 0 },
-            .Imm(d) => if d >= -128 and d < 128 { 1 } else { 4 },
-            .Symbol(_, _) | .Got(_) | .TpOff(_, _) => 4,
+            .Imm(0) => if base.low() == ModRmByte.NO_BASE { FieldBytes.BYTE } else { 0 },
+            .Imm(d) => if fits_i8(d as i64) { FieldBytes.BYTE } else { FieldBytes.DWORD },
+            .Symbol(_, _) | .Got(_) | .TpOff(_, _) => FieldBytes.DWORD,
         }
-        let mode: u8 = match width {
-            0 => 0b00,
-            1 => 0b01,
-            _ => 0b10,
+        let mode = match width {
+            0 => ModRmByte.MOD_DISP0,
+            1 => ModRmByte.MOD_DISP8,
+            _ => ModRmByte.MOD_DISP32,
         }
-        if mem.index is Some(_) or base.low() == 0b100 {
-            self.put((mode << 6) | (reg << 3) | 0b100)
+        if mem.index is Some(_) or base.low() == ModRmByte.RM_SIB {
+            self.put(ModRmByte.of(mode, reg, ModRmByte.RM_SIB))
             self.put(sib(mem.index, base.low()))
         } else {
-            self.put((mode << 6) | (reg << 3) | base.low())
+            self.put(ModRmByte.of(mode, reg, base.low()))
         }
         self.displacement(mem, width)
     }
 
-    // The displacement field of `width` bytes (0, 1 or 4).
+    // The displacement field of `width` bytes (none, `disp8` or `disp32`).
     fn displacement(self: &mut Writer, mem: &Mem, width: u8) {
         if width == 0 { return }
         match mem.disp {
             .Imm(d) => if mem.base == .Rip {
-                self.put_patch(d as i64, 4)
+                self.put_patch(d as i64, FieldBytes.DWORD)
             } else {
                 self.put_le(d as i64, width)
             },
-            .Symbol(sym, addend) => self.put_reloc(.Pc32, sym, addend as i64, 4),
+            .Symbol(sym, addend) => self.put_reloc(.Pc32, sym, addend as i64, FieldBytes.DWORD),
             .Got(sym) => {
                 let kind = if self.rex { RelocKind.X86RexGotLoad32 } else { RelocKind.X86GotLoad32 }
-                self.put_reloc(kind, sym, 0, 4)
+                self.put_reloc(kind, sym, 0, FieldBytes.DWORD)
             },
-            .TpOff(sym, addend) => self.put_reloc(.X86TpOff32, sym, addend as i64, 4),
+            .TpOff(sym, addend) => self.put_reloc(
+                .X86TpOff32,
+                sym,
+                addend as i64,
+                FieldBytes.DWORD,
+            ),
         }
     }
 
@@ -622,29 +715,29 @@ const Writer = struct {
     }
 }
 
-// The SIB byte of `index` (none: `rsp`'s number, 0b100) over `base_low`.
+// The SIB byte of `index` (none: `rsp`'s number, which cannot be an index) over `base_low`.
 fn sib(index: ?Index, base_low: u8) u8 {
-    let Some(i) = index else { return 0b100_000 | base_low }
-    ((i.scale as u8) << 6) | (i.reg.low() << 3) | base_low
+    let Some(i) = index else { return ModRmByte.of(0, ModRmByte.SIB_NO_INDEX, base_low) }
+    ModRmByte.of(i.scale as u8, i.reg.low(), base_low)
 }
 
 // REX.W, R, X and B (bits 3 to 0).
 fn rex_bits(inst: &Inst, row: &Row, fields: &Fields) u8 {
     let w = (row.width == .BySize and inst.size == .B64) or row.width == .W1
-    (if w { 0b1000u8 } else { 0 }) | rex_bits_of_fields(fields)
+    (if w { Rex.W } else { 0 }) | rex_bits_of_fields(fields)
 }
 
 // REX.R, X and B (bits 2 to 0) of the registers in the fields.
 fn rex_bits_of_fields(fields: &Fields) u8 {
-    let r = (fields.reg >> 3) & 1
+    let r = RegField.extension(fields.reg)
     match fields.rm {
         // Without ModRM.rm the register of a `+r` opcode is the one REX.B extends.
         .None => r,
-        .Reg(n) => (r << 2) | ((n >> 3) & 1),
+        .Reg(n) => (r << Rex.R_SHIFT) | RegField.extension(n),
         .Mem(address) => {
             let x: u8 = if address.index is Some(index) and index.reg.is_high() { 1 } else { 0 }
             let b: u8 = if address.base is .Reg(base) and base.is_high() { 1 } else { 0 }
-            (r << 2) | (x << 1) | b
+            (r << Rex.R_SHIFT) | (x << Rex.X_SHIFT) | b
         },
     }
 }

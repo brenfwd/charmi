@@ -16,8 +16,12 @@
 //                        `None`
 //   ResultSide           `switch_case` on the result: `Some(payload)` of the side asked for
 //                        (`ok`, `err`), or `None`; the result is consumed
-//
-// The other forms are not lowered yet (`Stop.Unimplemented`, naming the form).
+//   Clamp, Declassify, TryFrom                       `sema.lower.inline_num`
+//   OptionMap, OptionOkOr, OptionConsume, ResultMap,
+//   OrDispose, OrElseBack                            `sema.lower.inline_option`
+//   SequenceGet, SequenceSlice, SequenceTake,
+//   SequenceSwap                                     `sema.lower.inline_seq`
+//   VectorGet, VectorStore, VectorLoad               `sema.lower.inline_vector`
 
 import cir.ids.BlockId
 import cir.ids.PlaceId
@@ -36,6 +40,11 @@ import sema.builtin.index.RowId
 import sema.builtin.method_rows
 import sema.builtin.methods.MethodRow
 import sema.lower.expr
+import sema.lower.inline_kit.missing
+import sema.lower.inline_num as num
+import sema.lower.inline_option as option
+import sema.lower.inline_seq as seq
+import sema.lower.inline_vector as vec
 import sema.lower.lowerer.Deep
 import sema.lower.lowerer.Dst
 import sema.lower.lowerer.Lowerer
@@ -78,22 +87,22 @@ pub fn inline(l: &mut Lowerer, n: NodeId, args: []NodeId, id: BuiltinId, dst: Ds
         },
         .OptionAsRef => as_ref(l, n, args, row.name == "as_mut", dst),
         .ResultSide => side(l, n, args, if row.name == "ok" { 0 } else { 1 }, dst),
-        .Clamp |
-            .Declassify |
-            .TryFrom |
-            .OptionMap |
-            .OptionOkOr |
-            .OptionConsume |
-            .ResultMap |
-            .OrDispose |
-            .OrElseBack |
-            .SequenceGet |
-            .SequenceSlice |
-            .SequenceTake |
-            .SequenceSwap |
-            .VectorGet |
-            .VectorStore |
-            .VectorLoad => Err(l.unimplemented("lower: this inline form of a built-in method")),
+        .Clamp => num.clamp(l, n, args, dst),
+        .Declassify => num.declassify(l, n, args, dst),
+        .TryFrom => num.try_from(l, n, args, dst),
+        .OptionMap => option.option_map(l, n, args, dst),
+        .OptionOkOr => option.option_ok_or(l, n, args, row.name == "ok_or_else", dst),
+        .OptionConsume => option.option_consume(l, n, args),
+        .ResultMap => option.result_map(l, n, args, row.name == "map", dst),
+        .OrDispose => option.or_dispose(l, n, args, dst),
+        .OrElseBack => option.or_else_back(l, n, args, dst),
+        .SequenceGet => seq.sequence_get(l, n, args, row.name == "get_mut", dst),
+        .SequenceSlice => seq.sequence_slice(l, n, args, dst),
+        .SequenceTake => seq.sequence_take(l, n, args, dst),
+        .SequenceSwap => seq.sequence_swap(l, n, args, dst),
+        .VectorGet => vec.vector_get(l, n, args, dst),
+        .VectorStore => vec.vector_store(l, n, args, dst),
+        .VectorLoad => vec.vector_load(l, n, args, dst),
     }
 }
 
@@ -118,8 +127,6 @@ fn method_row(l: &Lowerer, id: BuiltinId) Deep!&MethodRow {
             ?? return Err(l.bug("lower: a built-in id past the method table")),
     )
 }
-
-fn missing(l: &Lowerer) Deep { l.bug("lower: a built-in method call without its arguments") }
 
 // What the pointer that is the receiver points to.
 fn pointee(l: &mut Lowerer, args: []NodeId) Deep!PlaceId {
@@ -150,11 +157,13 @@ fn as_ref(l: &mut Lowerer, n: NodeId, args: []NodeId, mutable: bool, dst: Dst) D
     switch_option(l, n, of, some, none)?
     l.open(some)?
     let payload = l.project(of, .Payload(SOME_CASE, 0))?
-    let reference = l.temp_place(payload_type(l, n)?)?
+    let reference_type = payload_type(l, n)?
+    let reference = l.temp_place(reference_type)?
     let kind = if mutable { BorrowKind.Exclusive } else { BorrowKind.Shared }
     let span = l.span(n)?
     _ = l.push(.Ref(Ref { dst: reference, of: payload, kind }), span)?
-    let wrap = Aggregate { dst: at, kind: .Case(SOME_CASE), args: l.one(.Copy(reference))? }
+    let shown = l.read(reference, reference_type)?
+    let wrap = Aggregate { dst: at, kind: .Case(SOME_CASE), args: l.one(shown)? }
     _ = l.push(.Aggregate(wrap), span)?
     l.goto(join, None)?
     l.open(none)?
@@ -193,8 +202,14 @@ fn side(l: &mut Lowerer, n: NodeId, args: []NodeId, side: u32, dst: Dst) Deep!vo
     Ok()
 }
 
-// `switch_case of { Some => some, None => none }`.
-fn switch_option(l: &mut Lowerer, n: NodeId, of: PlaceId, some: BlockId, none: BlockId) Deep!void {
+// `switch_case of { Some => some, None => none }`; also `Ok` and `Err`, which are cases 0 and 1.
+pub fn switch_option(
+    l: &mut Lowerer,
+    n: NodeId,
+    of: PlaceId,
+    some: BlockId,
+    none: BlockId,
+) Deep!void {
     let arms = [
         CaseArm { variant: SOME_CASE, target: some },
         CaseArm { variant: NONE_CASE, target: none },
@@ -204,7 +219,7 @@ fn switch_option(l: &mut Lowerer, n: NodeId, of: PlaceId, some: BlockId, none: B
 }
 
 // What is left of a consumed receiver of a linear type.
-fn destructure(l: &mut Lowerer, of: PlaceId, ty: TypeId, n: NodeId) Deep!void {
+pub fn destructure(l: &mut Lowerer, of: PlaceId, ty: TypeId, n: NodeId) Deep!void {
     if not l.types.is_linear(l.ctx, ty)? { return Ok() }
     let consume = Intrinsic { dst: None, op: .PatternDestructure, args: l.one(.Move(of))? }
     _ = l.push(.Intrinsic(consume), l.span(n)?)?
@@ -212,7 +227,7 @@ fn destructure(l: &mut Lowerer, of: PlaceId, ty: TypeId, n: NodeId) Deep!void {
 }
 
 // The type of the receiver's place: what a borrowed or read receiver names.
-fn receiver_type(l: &Lowerer, args: []NodeId) TypeId {
+pub fn receiver_type(l: &Lowerer, args: []NodeId) TypeId {
     let receiver = *(args.get(0) ?? return VOID)
     match l.tree.node(receiver) {
         .Borrow(bw) => l.tree.ty(bw.place),
