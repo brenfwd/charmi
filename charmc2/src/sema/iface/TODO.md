@@ -30,3 +30,18 @@ pointer.
 - Fixtures: satisfaction with every member kind, default methods, each failure diagnostic, views of free and
   linear values, calls through views, promises checked against implementations.
 - The reject and run cases of the interface family.
+
+## Status
+
+Done: the `Satisfies` provider and its gaps (`satisfy.charmi`), slots in view order (`slots.charmi`), the T0301
+explanation (`explain.charmi`), implicit views at argument sites and calls through views (T0303, N0004) in
+`sema/body/view.charmi`, bounded generic parameters at call sites, and the template definition check.
+
+Left (each is a named `unimplemented` or a missing case):
+
+- Calls through the bound of a type parameter (`Callee.Bound`) and the T0302 report.
+- Associated constant reads (`ViewConst`, `BoundConst`), calling a constant.
+- Explicit `dyn I(&x)` and `linear dyn I(b)` expressions; `ViewUpcast`.
+- `@satisfies` reported at the declaration; the NotVisible gap.
+- Interface const defaults (blocked in `sema/decl`); duck-typed templates; the inferred-argument label of T0301.
+- Work-count test of `Satisfies` computes.
