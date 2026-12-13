@@ -18,6 +18,7 @@ import cir.func.Attrs
 import cir.func.Builder
 import cir.func.Function
 import cir.func.Inline
+import cir.func.Recursion
 import cir.func.Site
 import cir.ids.BlockId
 import cir.ids.DeferId
@@ -53,6 +54,8 @@ import cir.inst.RawAddr
 import cir.inst.Ref
 import cir.inst.Repeat
 import cir.inst.Slice
+import cir.inst.Spawn
+import cir.inst.SpawnKind
 import cir.inst.SwitchCase
 import cir.inst.SwitchInt
 import cir.inst.Terminator
@@ -349,7 +352,11 @@ fn survey_item(
         let ty = env.ty(scan)?
         if not (env.types.key(ty) is .Fn(_)) { return Err(scan.fail("a function type")) }
         let value = register(env, scan, survey, target, ty)?
-        program.declare(value, host)?
+        var stack_hint: ?u32 = None
+        if scan.eat_word("stack_hint") {
+            stack_hint = Some(parenthesized_u32(scan, "a stack hint")?)
+        }
+        program.declare(value, host, stack_hint)?
         return scan.end_line()
     }
     if scan.eat_word("vtable") {
@@ -494,11 +501,9 @@ fn attributes(ctx: &Ctx, scan: &mut Scan) ParseError!Attrs {
         match word {
             "cold" => { attrs.cold = true },
             "no_trap" => { attrs.no_trap = true },
-            "recursive" => {
-                scan.expect("(", "`(`")?
-                attrs.recursion = Some(scan.number_u32() ?? return Err(scan.fail("a depth")))
-                scan.expect(")", "`)`")?
-            },
+            "unsafe" => { attrs.unsafe_fn = true },
+            "recursive" => { attrs.recursion = recursion(scan)? },
+            "stack_hint" => { attrs.stack_hint = Some(parenthesized_u32(scan, "a stack hint")?) },
             "features" => { attrs.features = features(scan)? },
             "conv" => {
                 scan.expect("(", "`(`")?
@@ -521,6 +526,26 @@ fn attributes(ctx: &Ctx, scan: &mut Scan) ParseError!Attrs {
             },
         }
     }
+}
+
+// After `recursive`: `(N)` or `(grow)`.
+fn recursion(scan: &mut Scan) ParseError!Recursion {
+    scan.expect("(", "`(`")?
+    if scan.eat_word("grow") {
+        scan.expect(")", "`)`")?
+        return Ok(.Grow)
+    }
+    let depth = scan.number_u32() ?? return Err(scan.fail("a depth or `grow`"))
+    scan.expect(")", "`)`")?
+    Ok(.Bounded(depth))
+}
+
+// `(N)`, `what` naming N in a failure.
+fn parenthesized_u32(scan: &mut Scan, comptime what: []u8) ParseError!u32 {
+    scan.expect("(", "`(`")?
+    let number = scan.number_u32() ?? return Err(scan.fail(what))
+    scan.expect(")", "`)`")?
+    Ok(number)
 }
 
 // After `inline`: `(always)` or `(never)`.
@@ -952,7 +977,32 @@ const Body = linear struct {
             callee = Callee.Indirect(target)
         }
         self.operands(&mut args)?
-        self.emit(Inst.Call(Call { dst, callee, args: &args }))
+        let in_unsafe = self.scan.eat_word("unsafe")
+        let spawn = if self.scan.eat_word("spawn") { Some(self.spawn()?) } else { None }
+        self.emit(Inst.Call(Call { dst, callee, args: &args, in_unsafe, spawn }))
+    }
+
+    // After a call's `spawn`: `(kind, stack, @body)`.
+    fn spawn(self: &mut Body) ParseError!Spawn {
+        self.scan.expect("(", "`(`")?
+        self.scan.skip_spaces()
+        let kind = match self.scan.word() ?? "" {
+            "thread" => SpawnKind.Thread,
+            "scoped" => SpawnKind.Scoped,
+            "fiber" => SpawnKind.Fiber,
+            _ => return Err(self.fail("`thread`, `scoped` or `fiber`")),
+        }
+        self.scan.expect(",", "`,`")?
+        self.scan.skip_spaces()
+        var stack: ?u64 = None
+        if not self.scan.eat("_") {
+            let bytes = self.scan.number() ?? return Err(self.fail("a stack size or `_`"))
+            stack = Some(u64.try_from(bytes) ?? return Err(self.fail("a stack size below 2^64")))
+        }
+        self.scan.expect(",", "`,`")?
+        let body = function_ref(&self.env, &mut self.scan, self.survey)?
+        self.scan.expect(")", "`)`")?
+        Ok(Spawn { kind, stack, body })
     }
 
     // `ns.name(operands)`, whose `ns` was read from `before` on.
