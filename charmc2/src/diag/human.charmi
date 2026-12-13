@@ -1,0 +1,259 @@
+// diag.human: the human rendering of a finished list of diagnostics.
+//
+// Exports, each imported by name (`import diag.human.render`): `render`, `render_one`,
+// `render_summary`, `exit_status`.
+//
+// One block per diagnostic, a blank line after each, then the summary line:
+//
+// ```text
+// error[T0001]: mismatched types: expected `i32`, found a string literal (`Str`)
+//  --> src/main.charmi:2:18
+//   |
+// 2 |     let x: i32 = "hi"
+//   |                  ^^^^ expected `i32`
+//   = for more: charmi explain T0001
+//
+// error: aborting due to 1 previous error
+// ```
+//
+// The gutter is as wide as the largest line number shown.  Lines are shown with every tab as four
+// spaces, and carets are placed by the columns the text before them takes (`diag.width`).  A
+// primary span is underlined with `^`, any other with `-`; the label text follows after one space.
+// Lines of one file that are not next to each other are separated by `...` when more than one line
+// lies between them, by the line itself when exactly one does.  A label in another file than the
+// primary one starts a new part headed `::: path:line:col`.  A span over several lines is
+// underlined on its first line, up to the end of that line.  Two labels on one line get one row of
+// markers each, the left one first.  No colour.
+
+import base.stop.Stop
+import diag.diagnostic.Placed
+import diag.emit.digits
+import diag.emit.push
+import diag.emit.push_byte
+import diag.emit.push_number
+import diag.emit.push_repeat
+import diag.explain.has_explanation
+import diag.sink.Finished
+import diag.width.TAB_COLUMNS
+import diag.width.columns
+import source.files.FileId
+import source.files.Files
+import source.lines.ColUnit
+import source.span.Span
+import std.heap
+
+/// The process exit status of a compile that produced `finished`: 1 with errors, else 0.
+pub fn exit_status(finished: &Finished) u8 { if finished.failed() { 1 } else { 0 } }
+
+/// Appends every diagnostic of `finished`, each followed by a blank line, and the summary line.
+pub fn render(out: &mut List(u8), finished: &Finished, files: &Files) Stop!void {
+    for d in finished.as_slice() {
+        render_one(out, &d, files)?
+        push_byte(out, b'\n')?
+    }
+    render_summary(out, finished.error_count(), finished.warning_count())
+}
+
+/// The last line: `error: aborting due to N previous error(s)`, with `; M warning(s) emitted` when
+/// there are warnings too, or `warning: M warning(s) emitted` alone.  Nothing for a clean compile.
+pub fn render_summary(out: &mut List(u8), errors: u32, warnings: u32) Stop!void {
+    if errors > 0 {
+        push(out, "error: aborting due to ")?
+        push_number(out, errors as u64)?
+        push(out, if errors == 1 { " previous error" } else { " previous errors" })?
+        if warnings > 0 {
+            push(out, "; ")?
+            push_warnings(out, warnings)?
+        }
+        push_byte(out, b'\n')?
+    } else if warnings > 0 {
+        push(out, "warning: ")?
+        push_warnings(out, warnings)?
+        push_byte(out, b'\n')?
+    }
+    Ok()
+}
+
+fn push_warnings(out: &mut List(u8), warnings: u32) Stop!void {
+    push_number(out, warnings as u64)?
+    push(out, if warnings == 1 { " warning emitted" } else { " warnings emitted" })
+}
+
+// One underlined span of a diagnostic, placed on its first line.
+const Mark = struct {
+    file: FileId,
+    line: u32,
+    // the byte offset in the file of the span's first byte
+    lo: u32,
+    // the column (1-based, in characters) the location line prints
+    col: u32,
+    // the columns in front of the span in the shown line, and the carets it gets
+    indent: u32,
+    width: u32,
+    primary: bool,
+    text: []u8,
+}
+
+/// Appends one diagnostic: header, parts per file with their excerpts, notes, help and the
+/// pointer to the explanation.  No trailing blank line.
+pub fn render_one(out: &mut List(u8), d: &Placed, files: &Files) Stop!void {
+    push(out, d.severity.text())?
+    push_byte(out, b'[')?
+    push(out, d.code.text())?
+    push(out, "]: ")?
+    push(out, d.message)?
+    push_byte(out, b'\n')?
+    var marks = List(Mark).init(heap.page())
+    defer marks.deinit()
+    marks.push(mark_of(files, &d.primary.at, d.primary.text, true))?
+    for label in d.labels { marks.push(mark_of(files, &label.at, label.text, false))? }
+    let gutter = gutter_width(marks.as_slice())
+    render_parts(out, files, marks.as_slice(), gutter)?
+    render_footer(out, d, gutter)
+}
+
+fn mark_of(files: &Files, span: &Span, text: []u8, primary: bool) Mark {
+    let start = files.line_col(span.file, span.lo, ColUnit.Bytes)
+    let chars = files.line_col(span.file, span.lo, ColUnit.Chars)
+    let line = files.line_text(span.file, start.line)
+    let from = ((start.col - 1) as usize).min(line.len)
+    let upto = covered_end(files, span, start.line, line, from)
+    let width = columns(line.slice(from, upto) ?? "")
+    Mark {
+        file: span.file,
+        line: start.line,
+        lo: span.lo,
+        col: chars.col,
+        indent: columns(line.slice(0, from) ?? ""),
+        width: if width == 0 { 1 } else { width },
+        primary,
+        text,
+    }
+}
+
+// The byte offset in `line` where the underline of `span` ends: at the span's end when that is on
+// the same line, else at the end of the line.
+fn covered_end(files: &Files, span: &Span, line_no: u32, line: []u8, from: usize) usize {
+    if span.hi <= span.lo { return from }
+    let end = files.line_col(span.file, span.hi, ColUnit.Bytes)
+    if end.line == line_no { ((end.col - 1) as usize).min(line.len) } else { line.len }
+}
+
+fn gutter_width(marks: []Mark) usize {
+    var widest: usize = 1
+    for m in marks {
+        let w = digits(m.line)
+        if w > widest { widest = w }
+    }
+    widest
+}
+
+// The parts: the primary's file first, then each other file in order of first mention.
+fn render_parts(out: &mut List(u8), files: &Files, marks: []Mark, gutter: usize) Stop!void {
+    var done = List(FileId).init(heap.page())
+    defer done.deinit()
+    for m in marks {
+        if done.contains(&m.file) { continue }
+        done.push(m.file)?
+        var part = List(Mark).init(heap.page())
+        defer part.deinit()
+        for other in marks {
+            if other.file == m.file { part.push(other)? }
+        }
+        part.sort_with(fn (a, b) { a.lo < b.lo })?
+        let first = if done.len() == 1 { m } else { *(part.first() ?? continue) }
+        push_repeat(out, b' ', gutter)?
+        push(out, if done.len() == 1 { "--> " } else { "::: " })?
+        push(out, files.path(m.file))?
+        push_byte(out, b':')?
+        push_number(out, first.line as u64)?
+        push_byte(out, b':')?
+        push_number(out, first.col as u64)?
+        push_byte(out, b'\n')?
+        render_excerpt(out, files, part.as_slice(), gutter)?
+    }
+    Ok()
+}
+
+// The empty gutter row, which opens and closes an excerpt: `  |`.
+fn push_rule(out: &mut List(u8), gutter: usize) Stop!void {
+    push_repeat(out, b' ', gutter + 1)?
+    push_byte(out, b'|')
+}
+
+// The shown lines of one file, each followed by the rows that underline its spans.
+fn render_excerpt(out: &mut List(u8), files: &Files, part: []Mark, gutter: usize) Stop!void {
+    push_rule(out, gutter)?
+    push_byte(out, b'\n')?
+    var shown: u32 = 0
+    for m in part {
+        if m.line != shown {
+            render_gap(out, files, shown, m, gutter)?
+            render_line(out, files, m, gutter)?
+            shown = m.line
+        }
+        render_markers(out, &m, gutter)?
+    }
+    Ok()
+}
+
+// Between the previous shown line and `next`: nothing when adjacent, the line between when there is
+// exactly one, `...` when more.
+fn render_gap(out: &mut List(u8), files: &Files, shown: u32, next: Mark, gutter: usize) Stop!void {
+    if shown == 0 or next.line <= shown + 1 { return Ok() }
+    if next.line == shown + 2 {
+        var between = next
+        between.line = shown + 1
+        return render_line(out, files, between, gutter)
+    }
+    push(out, "...\n")
+}
+
+// `N | text`, the line number right-aligned in the gutter, tabs expanded.
+fn render_line(out: &mut List(u8), files: &Files, m: Mark, gutter: usize) Stop!void {
+    push_repeat(out, b' ', gutter - digits(m.line))?
+    push_number(out, m.line as u64)?
+    push(out, " | ")?
+    for byte in files.line_text(m.file, m.line) {
+        if byte == b'\t' {
+            push_repeat(out, b' ', TAB_COLUMNS as usize)?
+        } else {
+            push_byte(out, byte)?
+        }
+    }
+    push_byte(out, b'\n')
+}
+
+// `  | <indent><^^^^ or ----> label`.
+fn render_markers(out: &mut List(u8), m: &Mark, gutter: usize) Stop!void {
+    push_rule(out, gutter)?
+    push_byte(out, b' ')?
+    push_repeat(out, b' ', m.indent as usize)?
+    push_repeat(out, if m.primary { b'^' } else { b'-' }, m.width as usize)?
+    if m.text.len > 0 {
+        push_byte(out, b' ')?
+        push(out, m.text)?
+    }
+    push_byte(out, b'\n')
+}
+
+// `  = note: ...`, `  = help: ...` and the pointer to the explanation.
+fn render_footer(out: &mut List(u8), d: &Placed, gutter: usize) Stop!void {
+    for note in d.notes { push_footer(out, gutter, "note: ", note)? }
+    if d.help is Some(help) { push_footer(out, gutter, "help: ", help)? }
+    if has_explanation(d.code) {
+        push_repeat(out, b' ', gutter + 1)?
+        push(out, "= for more: charmi explain ")?
+        push(out, d.code.text())?
+        push_byte(out, b'\n')?
+    }
+    Ok()
+}
+
+fn push_footer(out: &mut List(u8), gutter: usize, label: []u8, text: []u8) Stop!void {
+    push_repeat(out, b' ', gutter + 1)?
+    push(out, "= ")?
+    push(out, label)?
+    push(out, text)?
+    push_byte(out, b'\n')
+}
