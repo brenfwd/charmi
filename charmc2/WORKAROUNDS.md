@@ -1,14 +1,35 @@
-# Installed-compiler workarounds
+# Workarounds for the installed compiler
 
-Code that should compile but does not on the installed compiler carries `// TODO(workaround/<id>): ...`
-on the line above it.  Each id has a row here and a probe, `tests/workarounds/<id>.charmi`: the natural
-form, refused today.  When a probe compiles, the workaround goes and so do its row and probe.
+Code of `charmc2/` (and std code written for it) that takes a less natural form because the installed compiler
+(the bootstrap) refuses or mishandles the natural one.  Each limit has a row here, a marker
+`// TODO(workaround/<id>): <what the code does instead>` at every instance, and, once reproduced, a probe
+`charmc2/tests/workarounds/<id>.charmi`: the natural form, whose first line `// refused: CODE` names the code the
+installed compiler gives today.  `./x next lint` (`charmc2/tests/workarounds.py`) compiles every probe and fails
+when one is accepted ("limit <id> is gone: remove its workarounds"), when a marker names a row that does not exist,
+and when a row has no marker or (status `confirmed`) no probe.  Once charmc2 is installed, delete the rows, the
+markers and the probes together.
 
-| id | where | what the code does instead | the natural form |
-|---|---|---|---|
-| `noescape-fiber-join` | `jobs.Job.grow_stack_sized` | copies the bytes of `self` and `f` through `memcpy` so the fiber holds no loans, and vouches for `@noescape` itself | spawn `f` on the fiber and join it; a joined fiber keeps nothing (B0103 today) |
-| `scoped-allocator-view` | `jobs.Scope.loans` (`std.thread.Loans.hold`) | `Loans.hold` is a fiber-kind spawn, and jobs checks `F.send` itself | the scoped-thread kind, whose closures may share read-only data holding an `Allocator` view (C0005 today) |
-| `closure-loans-reflection` | `jobs.Job.spawn_future`, `jobs.Scope.spawn_class` | moves each closure through `std.thread.run_owned` or `std.thread.Loans.hold` to get the compiler's spawn checks | a comptime question on the closure type (`F.borrows`), or a `&mut` receiver that keeps the closure's loans |
-| `closure-move-capture` | `jobs.job.owned`, `jobs.job.held_by` | copies the bytes of a free closure that is not copyable instead of moving it out | a closure run once moves its capture out (L0106 today) |
-| `stat-uid-offset` | `std.sys.linux.STAT_UID`, `std.sys.macos.STAT_UID` | writes `struct stat`'s `st_uid` offset per C library; tests/unit/test_stat_uid_offset.py checks it against LLVM-libc's headers | a seventh `sys.c_layout` word, read from the target's headers like the other six (no probe: `@intrinsic` is std's only, I0002) |
-| `comptime-if-capture` | `jobs.job.owned`, `jobs.job.held_by` | two closures, one per branch of a `comptime if` outside them | one closure whose body has the `comptime if` (N0001 today: the capture is not found) |
+A probe is a program (`.charmi`) or, where the limit needs the real types, a patch of the real code (`.patch`, with
+`refused: CODE` and `check: FILE` lines before its first `diff`).  A row without a probe fails the lint.
+
+| id | limit of the installed compiler | probe | worked around in | removal condition |
+|---|---|---|---|---|
+| noescape-vouch | Unsafe code cannot vouch `@noescape` for a safe function's parameter (B0103 when the body hands it to code that keeps it). | noescape-vouch | jobs/job.charmi: `Job.grow_stack_sized`; jobs/image.charmi: `image_of` (byte copy through `memcpy`) | The installed compiler has a way for unsafe code to vouch `@noescape`. | |
+| site-by-value | `&Site` for the type-expression walk is refused (B0101, B0102): the borrow checker keeps the site in the diagnostics buffer, so the site is passed by value.  The probe is a patch of the real code. | site-by-value | sema/tyexpr/site.charmi: `Site.syntax` and its by-value uses | `Site` passes by reference and `./x next check` accepts it. | |
+| ctx-beside-struct | A `Ctx` (or what holds one) read out of a struct that also holds a `&mut` keeps that borrow alive; `ctx.bug` through `Lx` keeps its `Emit`. | ctx-beside-struct | backend/native/alloc.charmi: `BlockWalk`; backend/x86_64/isel.charmi: `Lx`; backend/x86_64/lower.charmi: `lower_inst` | `Ctx` is a field of `BlockWalk` and `Lx` and `ctx.bug` is called from them. | |
+| scope-beside-pass | `Pass` holding a `&Scope` fails the linear pre-check (L0006/L0104) of every generic walk that lends a local beside `&mut Pass`, so the `Scope` is a separate parameter. | scope-beside-pass | analysis/borrow/check.charmi: `Pass`, `check_before`, `check_after` | `Scope` is a field of `Pass`. | |
+| dyn-alloc-recursion | The recursion check sees `Allocator` dynamic dispatch as reaching `Store.alloc_bytes` again, so the page allocator's call sits in an `unsafe` block. | dyn-alloc-recursion | base/store.charmi: `Chunks.map_chunk` | The call needs no `unsafe` block. | |
+| noescape-fiber-join | A function that runs its `@noescape` closure on a fiber and joins it keeps nothing, yet the closure's loans pass to the fiber's handle (B0103), so `Job.grow_stack_sized` copies the bytes of `self` and `f` through `memcpy` and vouches for `@noescape` itself. | noescape-fiber-join | jobs/job.charmi: `Job.grow_stack_sized` | A joined fiber keeps nothing. | |
+| scoped-allocator-view | The scoped-thread kind refuses a shared loan of data holding an `Allocator` view (C0005), so `Loans.hold` is a fiber-kind spawn and jobs checks `F.send` itself. | scoped-allocator-view | jobs/scope.charmi: `Scope.loans` (`std.thread.Loans.hold`) | Scoped threads accept shared loans of allocator-view data. | |
+| closure-loans-reflection | No comptime question on a closure type (`F.borrows` is N0004), and a `&mut` receiver does not keep a closure's loans, so closures move through `std.thread.run_owned` or `Loans.hold` to get the compiler's spawn checks. | closure-loans-reflection | jobs/job.charmi: `Job.spawn_future`; jobs/scope.charmi: `Scope.spawn_class` | `F.borrows` exists, or a `&mut` receiver keeps loans. | |
+| closure-move-capture | A free closure that is not copyable cannot move its capture out when run once (L0106), so its bytes are copied. | closure-move-capture | jobs/job.charmi: `owned`, `held_by` | A closure run once moves its capture out. | |
+| stat-uid-offset | `sys.c_layout` gives no offset of `st_uid`, and the installed compiler knows no intrinsic for it (T0001), so std writes the offset down per C library; tests/unit/test_stat_uid_offset.py checks it against LLVM-libc's headers.  The probe is a patch of std. | stat-uid-offset | std/sys/linux.charmi, std/sys/macos.charmi: `STAT_UID` | The installed compiler has `sys.stat_uid_at` (from the target's headers, like `sys.c_layout`). | |
+| comptime-if-capture | A capture is not found inside a `comptime if` of a closure body (N0001), so there are two closures, one per branch. | comptime-if-capture | jobs/job.charmi: `owned`, `held_by` | One closure with the `comptime if` compiles. | |
+
+## Ruled out
+
+- "the installed compiler" in comments across `charmc2/src` (messages, labels, layouts, spellings probed from it): behaviour
+  the new compiler reproduces on purpose, listed in `charmc2/tests/differences.tsv`; not a limit of the installed compiler.
+- `sema/builtin/method_rows.charmi` edges quoting I0002 on integer methods: the table records what the installed compiler says.
+- `types/display.charmi` `Display.write_type`: no workaround found in this tree (only a wrapper over `write`).
+- std/sync (`Tx`, `Rx`, `FirstError`) borrow-checker notes, std/thread attribute docs: older than the rewrite, designs rather than limits.
