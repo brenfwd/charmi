@@ -1,0 +1,299 @@
+// syntax.braces: brace groups, and where a block that is never closed ends.
+//
+// Exports, for the grammar modules of this directory: `raw_group`, `code_group`, `closes_block`,
+// `note_close`, `method_group_continues_head`, `place_of`, `Place`.
+//
+// Groups.  Two kinds of braces are taken as one token and one `RawGroup` node:
+//
+// - `Group`: the raw group of section 6.4 (`raw_group`).  A call argument that starts with `{`,
+//   and the braces directly after a call's `)` that are no struct literal.  Braces nest, `\{`
+//   and `\}` do not, a `//` right after a non-space byte is text, and what is no token of the
+//   language is punctuation.  The file ending inside one is M0002 at its `{`.
+// - `CodeGroup`: braces over ordinary tokens (`code_group`).  The body of a `quote`, the braces
+//   after a name or a method path that are no struct literal, and a method macro's braces in a
+//   head.  What the lexer finds wrong in it is reported at once, and the file ending inside one
+//   is S0002 at its `{`.  In a `quote` body `(` and `[` must balance too, and a `$` starts a
+//   splice (`$name`), a repetition (`$( .. )*`) or is the literal `$$`.
+//
+// Blocks left open.  A `{` that is never closed would swallow the rest of the file, and every
+// later item would be a problem.  So inside braces a line that starts an item in column 1 ends
+// every open block, when the braces of the rest of the file cannot close them all
+// (`closes_block`).  The one problem is S0002 at the `{` to blame: a block whose `}` stands at
+// another indentation than the statement it belongs to, or else the innermost open `{`.
+
+import std.str
+import syntax.lexer.escaped_brace
+import syntax.lexer.scan
+import syntax.lexer.scan_code_group
+import syntax.lexer.scan_group
+import syntax.parser.Halt
+import syntax.parser.Parser
+import syntax.parser.starts_item
+import syntax.token.Tok
+import syntax.token.TokenKind
+import syntax.tree.Node
+
+/// A 1-based line and column (in bytes) of a file.
+pub const Place = struct {
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based column, counted in bytes.
+    pub column: u32,
+}
+
+/// The line and column of byte `offset`.
+pub(package) fn place_of(bytes: []u8, offset: u32) Place {
+    var line: u32 = 1
+    var line_start: u32 = 0
+    for (i, c) in (bytes.slice(0, offset as usize) ?? bytes).enumerate() {
+        if c == b'\n' {
+            line += 1
+            line_start = i.truncate(u32) + 1
+        }
+    }
+    Place { line, column: offset - line_start + 1 }
+}
+
+// The number of bytes between the start of the line of `offset` and `offset`.
+fn indent_of(bytes: []u8, offset: u32) u32 {
+    var at = offset as usize
+    while at > 0 {
+        let before = *(bytes.get(at - 1) ?? break)
+        if before == b'\n' { break }
+        at -= 1
+    }
+    offset - at.truncate(u32)
+}
+
+/// Takes the braces at the cursor as one raw group and makes its node.
+pub(package) fn raw_group(p: &mut Parser) Halt!Node {
+    let start = p.start_of(p.here())
+    p.drop_problems_after(start)
+    let group = scan_group(p.source(), start)
+    let tok = p.take_group(.Group, group.end)?
+    if not group.closed and not p.eof_reported {
+        p.eof_reported = true
+        let help = "close the group with `}`; a brace that is text is written `\\{` or `\\}`"
+        p.problem_at(
+            .UnterminatedBraceGroup,
+            start,
+            start + 1,
+            &["unterminated brace group"],
+            help,
+        )?
+        p.note_last(group.end, group.end, "the file ends here")?
+    }
+    p.leaf(.RawGroup, tok)
+}
+
+// An open bracket inside a code group: where it is, what it is, and the `$` of a repetition.
+const Open = struct {
+    at: u32,
+    kind: TokenKind,
+    dollar: ?u32,
+}
+
+fn closer_of(kind: TokenKind) TokenKind {
+    match kind {
+        .LParen => .RParen,
+        .LBracket => .RBracket,
+        _ => .RBrace,
+    }
+}
+
+fn unclosed_inside(p: &mut Parser, open: Open) Halt!void {
+    let place = place_of(p.source(), open.at)
+    var line: [20]u8 = [0] ** 20
+    var column: [20]u8 = [0] ** 20
+    let text = open.kind.fixed_text() ?? ""
+    let at = str.fmt_u64(&mut line, place.line as u64)
+    let col = str.fmt_u64(&mut column, place.column as u64)
+    p.problem_at(
+        .UnclosedDelimiter,
+        open.at,
+        open.at + 1,
+        &["unclosed `", text, "` opened at ", at, ":", col],
+        "",
+    )
+}
+
+const DOLLAR_HELP: []u8 =
+    "write `$name` for a splice, `$( .. )*` for a repetition, `$$` for a literal `$`"
+
+fn bad_dollar(p: &mut Parser, at: u32) Halt!void {
+    p.problem_at(.UnexpectedToken, at, at + 1, &["`$` starts no splice here"], DOLLAR_HELP)
+}
+
+// Scans the code group whose `{` is at `open`, reporting what is wrong in it; one past its `}`,
+// or the end of the file.  With `quoted` it is the body of a `quote`.
+fn check_code_group(p: &mut Parser, open: u32, quoted: bool) Halt!u32 {
+    let bytes = p.source()
+    var stack = List(Open).init(p.scratch())
+    defer stack.deinit()
+    stack.push(Open { at: open, kind: .LBrace, dollar: None })?
+    var from = open + 1
+    var after_dot = false
+    var dollar: ?u32 = None
+    while true {
+        let lexed = scan(bytes, from, after_dot)
+        if lexed.kind == .Eof { break }
+        if lexed.fault is Some(fault) { p.report_fault(fault)? }
+        from = lexed.end + escaped_brace(bytes, lexed)
+        after_dot = lexed.kind == .Dot
+        let spliced = dollar
+        dollar = None
+        if spliced is Some(mark) and
+            lexed.kind != .Ident and
+            lexed.kind != .LParen and
+            lexed.kind != .Dollar {
+            bad_dollar(p, mark)?
+        }
+        match lexed.kind {
+            .Dollar => if quoted and spliced is None { dollar = Some(lexed.start) },
+            .LBrace => stack.push(Open { at: lexed.start, kind: .LBrace, dollar: None })?,
+            .LParen | .LBracket => if quoted {
+                stack.push(Open { at: lexed.start, kind: lexed.kind, dollar: spliced })?
+            },
+            .RBrace | .RParen | .RBracket => {
+                if not quoted and lexed.kind != .RBrace { continue }
+                if close_bracket(p, &mut stack, lexed.kind, lexed.start, lexed.end)? {
+                    return Ok(lexed.end)
+                }
+            },
+            _ => {},
+        }
+    }
+    if dollar is Some(mark) { bad_dollar(p, mark)? }
+    Ok(bytes.len.truncate(u32))
+}
+
+// Closes the innermost open bracket with the closer of kind `kind` at `[lo, hi)`; true when that
+// ends the group.
+fn close_bracket(
+    p: &mut Parser,
+    stack: &mut List(Open),
+    kind: TokenKind,
+    lo: u32,
+    hi: u32,
+) Halt!bool {
+    let top = *(stack.last() ?? return Ok(true))
+    if closer_of(top.kind) != kind and kind != .RBrace {
+        let text = kind.fixed_text() ?? ""
+        p.problem_at(.UnexpectedToken, lo, hi, &["this `", text, "` closes nothing"], "")?
+        return Ok(false)
+    }
+    while stack.pop() is Some(open) {
+        if open.kind == .LBrace { break }
+        if kind == .RBrace {
+            unclosed_inside(p, open)?
+            continue
+        }
+        if open.dollar is Some(mark) and scan(p.source(), hi, false).kind != .Star {
+            bad_dollar(p, mark)?
+        }
+        break
+    }
+    Ok(stack.is_empty())
+}
+
+/// Takes the braces at the cursor as one group over ordinary tokens and makes its node; with
+/// `quoted` they are the body of a `quote`.
+pub(package) fn code_group(p: &mut Parser, quoted: bool) Halt!Node {
+    let open = p.here()
+    let start = p.start_of(open)
+    p.drop_problems_after(start)
+    _ = check_code_group(p, start, quoted)?
+    let group = scan_code_group(p.source(), start)
+    let tok = p.take_group(.CodeGroup, group.end)?
+    if not group.closed { p.unclosed(tok)? }
+    p.leaf(.RawGroup, tok)
+}
+
+fn continues_head(kind: TokenKind, text: []u8) bool {
+    match kind {
+        .Question | .Dot | .KwAs | .LBrace | .QuestionQuestion | .PipeGt | .KwOr | .KwAnd => true,
+        .EqEq | .BangEq | .Lt | .LtEq | .Gt | .GtEq | .Pipe | .Caret | .Amp | .Shl | .Shr => true,
+        .Plus |
+            .Minus |
+            .PlusPct |
+            .MinusPct |
+            .Star |
+            .Slash |
+            .Percent |
+            .StarPct |
+            .StarStar => true,
+        .Ident => text == "is",
+        _ => false,
+    }
+}
+
+/// True when the braces at the cursor, after a method path in a head, are a macro's argument:
+/// they close, the head goes on after them on that line (`?`, `.`, an operator, `is`, `as`,
+/// `{`), and its body opens on that line.
+pub(package) fn method_group_continues_head(p: &Parser) bool {
+    let bytes = p.source()
+    let group = scan_code_group(bytes, p.start_of(p.here()))
+    if not group.closed { return false }
+    var next = scan(bytes, group.end, false)
+    let text = bytes.slice(next.start as usize, next.end as usize) ?? ""
+    if next.line_start or not continues_head(next.kind, text) { return false }
+    while next.kind != .Eof and not next.line_start {
+        if next.kind == .LBrace { return true }
+        next = scan(bytes, next.end, next.kind == .Dot)
+    }
+    false
+}
+
+// Closing minus opening braces of the ordinary tokens that start in `[lo, hi)`.
+fn net_closes(bytes: []u8, lo: u32, hi: u32) i64 {
+    var net: i64 = 0
+    var from = lo
+    var after_dot = false
+    while true {
+        let lexed = scan(bytes, from, after_dot)
+        if lexed.kind == .Eof or lexed.start >= hi { break }
+        if lexed.kind == .RBrace { net += 1 } else if lexed.kind == .LBrace { net -= 1 }
+        from = lexed.end
+        after_dot = lexed.kind == .Dot
+    }
+    net
+}
+
+// Closing minus opening braces from the current token to the end of the file.  The count is
+// kept, so the whole file is scanned once however often this is asked.
+fn closes_ahead(p: &mut Parser) i64 {
+    let bytes = p.source()
+    let here = p.start_of(p.here())
+    if p.balance_known and here >= p.balance_at {
+        p.balance -= net_closes(bytes, p.balance_at, here)
+    } else {
+        p.balance = net_closes(bytes, here, bytes.len.truncate(u32))
+    }
+    p.balance_at = here
+    p.balance_known = true
+    p.balance
+}
+
+/// True when the open blocks end at the cursor: after a resync, or at an item in column 1 that
+/// the braces of the rest of the file cannot belong to.  The block to blame is reported once.
+pub(package) fn closes_block(p: &mut Parser) Halt!bool {
+    if p.resync { return Ok(true) }
+    if p.open_braces() == 0 or not p.on_new_line() or not starts_item(p.peek()) { return Ok(false) }
+    if indent_of(p.source(), p.start_of(p.here())) != 0 { return Ok(false) }
+    if closes_ahead(p) >= (i64.try_from(p.open_braces()) ?? i64.MAX) { return Ok(false) }
+    let blamed = p.suspect ?? p.innermost_brace()
+    if blamed is Some(open) { p.unclosed(open)? }
+    p.eof_reported = false
+    p.resync = true
+    Ok(true)
+}
+
+/// Remembers the block opened at `open`, in a statement indented by `indent`, as the one to
+/// blame when its `}`, the token taken last, stands at the start of a line at another indentation.
+pub(package) fn note_close(p: &mut Parser, open: Tok, indent: u32, closed_on_new_line: bool) void {
+    if not closed_on_new_line { return }
+    if indent_of(p.source(), p.start_of(p.prev())) != indent { p.suspect = Some(open) }
+}
+
+/// The indentation of the line of the current token.
+pub(package) fn indent_here(p: &Parser) u32 { indent_of(p.source(), p.start_of(p.here())) }

@@ -7,9 +7,15 @@
 // an expression.  `let`, `var`, `const`, `defer`, `errdefer`, `expect` and `measure` start a
 // statement of their own; anything else is an expression, which a following assignment operator
 // turns into an `Assign`.
+//
+// A block that is never closed ends at an item in column 1 (`syntax.braces`).
 
+import syntax.braces.closes_block
+import syntax.braces.indent_here
+import syntax.braces.note_close
 import syntax.decl.const_decl
 import syntax.decl.fn_decl
+import syntax.decl.misplaced_test
 import syntax.expr.expr_body
 import syntax.expr.starts_expr
 import syntax.parser.Halt
@@ -17,6 +23,13 @@ import syntax.parser.Parser
 import syntax.pattern.pattern_body
 import syntax.tree.Node
 import syntax.tree.NodeKind
+
+fn stray_semicolon(p: &mut Parser) Halt!void {
+    let help = "delete the `;`: a statement or item ends at its line break"
+    p.problem_here(.UnexpectedToken, &["Charmi does not use semicolons"], help)?
+    _ = p.bump()?
+    Ok()
+}
 
 /// A block; the cursor must be at its `{`, or the problem is reported and there is no block.
 pub(package) fn block_body(p: &mut Parser) Halt!?Node {
@@ -27,23 +40,23 @@ pub(package) fn block_body(p: &mut Parser) Halt!?Node {
     let open = p.bump()?
     let no_struct = p.no_struct
     let lines_matter = p.lines_matter
+    let indent = p.stmt_indent
     p.no_struct = false
     p.lines_matter = true
     let base = p.base()
-    while not p.at(.RBrace) and not p.at(.Eof) {
+    while not p.at(.RBrace) and not p.at(.Eof) and not closes_block(p)? {
         let before = p.here()
+        p.stmt_indent = indent_here(p)
         let node = p.nested(.Statement)?
         if node is Some(_) { p.push(node)? }
-        if p.at(.Semi) {
-            let help = "a statement ends at its line; remove the `;`"
-            p.problem_here(.UnexpectedToken, &["`;` is not part of the language"], help)?
-            _ = p.bump()?
-        }
+        if p.at(.Semi) { stray_semicolon(p)? }
         if p.here() == before { p.push(p.skip(.Line)?)? }
     }
-    _ = p.expect_close(.RBrace, open)?
+    let closed_on_new_line = p.on_new_line()
+    if p.expect_close(.RBrace, open)? is Some(_) { note_close(p, open, indent, closed_on_new_line) }
     p.no_struct = no_struct
     p.lines_matter = lines_matter
+    p.stmt_indent = indent
     Ok(Some(p.run(.Block, open, base, open)?))
 }
 
@@ -75,18 +88,30 @@ pub(package) fn statement_body(p: &mut Parser) Halt!?Node {
     }
 }
 
-// A statement that starts with a name: `expect`, `measure`, or an expression.
-fn worded(p: &mut Parser) Halt!?Node {
-    if is_expect(p) {
-        let main = p.bump()?
-        let condition = expr_body(p)?
-        return Ok(Some(p.one(.Expect, main, condition)?))
+fn expect_statement(p: &mut Parser) Halt!Node {
+    if not p.in_test {
+        let help =
+            "return the check from a function, `testing.expect(cond)?`, and call it in a test"
+        p.problem_here(
+            .InvalidItemOrStatement,
+            &["`expect` is a statement of `test` blocks"],
+            help,
+        )?
     }
+    let main = p.bump()?
+    let condition = expr_body(p)?
+    p.one(.Expect, main, condition)
+}
+
+// A statement that starts with a name: `expect`, `measure`, a misplaced test, or an expression.
+fn worded(p: &mut Parser) Halt!?Node {
+    if is_expect(p) { return Ok(Some(expect_statement(p)?)) }
     if p.word_at(0, "measure") and p.kind_at(1) == .LBrace and not p.line_start_at(1) {
         let main = p.bump()?
         let block = p.nested(.Block)?
         return Ok(Some(p.one(.Measure, main, block)?))
     }
+    if misplaced_test(p)? is Some(test) { return Ok(Some(test)) }
     expr_statement(p)
 }
 
@@ -97,7 +122,7 @@ fn local_fn(p: &mut Parser) Halt!?Node {
         &["a function cannot be declared inside a block"],
         help,
     )?
-    Ok(Some(fn_decl(p)?))
+    Ok(Some(fn_decl(p, .Module, false)?))
 }
 
 // An expression, or an assignment when an assignment operator follows it.
@@ -155,11 +180,26 @@ fn else_arm(p: &mut Parser) Halt!Node {
 // `defer` or `errdefer` and what it runs: a call, `_ = call`, a block, or a `let` / `var`.
 fn deferred(p: &mut Parser, kind: NodeKind) Halt!Node {
     let main = p.bump()?
+    if p.at(.KwUnsafe) or (p.at(.KwComptime) and p.kind_at(1) == .LBrace) {
+        let help = "put it inside the deferred block: `defer { unsafe { .. } }`"
+        p.problem_here(.UnexpectedToken, &["after `defer` comes a block `{ .. }` or a call"], help)?
+    }
     let what: ?Node = match p.peek() {
         .KwLet => Some(binding(p, .Let)?),
         .KwVar => Some(binding(p, .Var)?),
-        .LBrace => p.nested(.Block)?,
+        .LBrace => deferred_block(p)?,
         _ => expr_statement(p)?,
     }
     p.one(kind, main, what)
+}
+
+// The block of a `defer`; a `.` after it is reported, since the block is no receiver.
+fn deferred_block(p: &mut Parser) Halt!?Node {
+    let block = p.nested(.Block)?
+    if p.at(.Dot) and not p.on_new_line() {
+        let help = "defer the call itself: `defer r.drop()`"
+        p.problem_here(.UnexpectedToken, &["a `.` cannot follow a `defer` block"], help)?
+        _ = p.skip_tokens(.Line)?
+    }
+    Ok(block)
 }

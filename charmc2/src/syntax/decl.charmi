@@ -1,18 +1,33 @@
 // syntax.decl: items and members.
 //
 // Exports, for the grammar modules of this directory: `decl_body`, `param_body`, `package_line`,
-// `params`, `result_type`, `members`, `attr_args`, `const_decl`, `fn_decl`.
+// `params`, `result_type`, `members`, `attr_args`, `dotted_attr_name`, `vis_scope`, `const_decl`,
+// `fn_decl`, `misplaced_test`, `starts_type`.
 //
 // A declaration is what stands at module level or in the braces of a type or an `extern` block:
 // `{attribute} [vis] (fn | const | import | extern | field | variant | ..)`.  An attribute and a
 // visibility each wrap what follows them (`Attr`, `Vis`), so `@a pub fn f` is
 // `Attr(Vis(Fn))`.  At module level anything else is parsed as an expression: a macro call or a
-// `comptime` block.
+// `comptime` block; an attribute with nothing after it there belongs to the module (`@link`).
+//
+// What is checked here, because it is a matter of form:
+//
+// - a function has a body, except in an interface, in an `extern` block, and after an attribute
+//   (an intrinsic);
+// - `mut` follows a `pub` and stands before a field; an interface's members have no visibility,
+//   no attributes and no fields, and are separated by `,` or a new line;
+// - `@doc` takes one string literal and stands before a declaration, never before a macro call;
+// - a `test`, `bench` or `fuzz` is a module-level item without visibility or attributes, named by
+//   a non-empty one-line string; a `fuzz` has parameters, each name once;
+// - the `package` line is the first thing of its file.
 
+import syntax.braces.closes_block
+import syntax.braces.indent_here
 import syntax.list.delimited
 import syntax.parser.Halt
 import syntax.parser.Parser
 import syntax.parser.Where
+import syntax.token.Tok
 import syntax.token.TokenKind
 import syntax.tree.Node
 import syntax.tree.NodeKind
@@ -74,14 +89,123 @@ pub(package) fn dotted_attr_name(p: &mut Parser) Halt!void {
     Ok()
 }
 
+// The kind of the declaration inside its attributes and visibility.
+fn core_kind(p: &Parser, node: Node) NodeKind {
+    var current = node
+    loop {
+        let kind = p.kind_of(current)
+        let inner = if kind == .Attr {
+            p.child_of(current, 1)
+        } else if kind == .Vis {
+            p.child_of(current, 0)
+        } else {
+            None
+        }
+        current = inner ?? return kind
+    }
+}
+
+fn is_test_kind(kind: NodeKind) bool { kind == .Test or kind == .Bench or kind == .Fuzz }
+
+fn is_declaration(kind: NodeKind) bool {
+    match kind {
+        .Fn |
+            .Family |
+            .Const |
+            .Import |
+            .ExternBlock |
+            .FieldDecl |
+            .Variant |
+            .Package |
+            .Error => true,
+        _ => is_test_kind(kind),
+    }
+}
+
+// `@doc` takes one string literal.
+fn check_doc_args(p: &mut Parser, main: Tok, args: ?Node) Halt!void {
+    if args is None {
+        return p.problem(
+            .UnexpectedToken,
+            main,
+            main,
+            &["`@doc` needs its text"],
+            "write `@doc(\"text\")`",
+        )
+    }
+    let list = args ?? return Ok()
+    let only = if p.slots_of(list) == 1 { p.child_of(list, 0) } else { None }
+    let is_text = if only is Some(node) {
+        p.kind_of(node) == .StrLit or p.kind_of(node) == .RawStrLit
+    } else {
+        false
+    }
+    if is_text { return Ok() }
+    let help = "a macro computes it and splices it as a literal: `let d = meta.lit(text)`"
+    p.problem(.UnexpectedToken, main, p.prev(), &["`@doc` takes one string literal"], help)
+}
+
+// What an attribute may not stand before.
+fn check_attr_target(
+    p: &mut Parser,
+    main: Tok,
+    is_doc: bool,
+    place: Where,
+    target: ?Node,
+) Halt!void {
+    if target is None and is_doc {
+        return p.problem(
+            .UnexpectedToken,
+            main,
+            main,
+            &["`@doc` documents the declaration after it, and none follows"],
+            "",
+        )
+    }
+    let found = target ?? return Ok()
+    let kind = core_kind(p, found)
+    if is_test_kind(kind) and not is_doc {
+        return p.problem(
+            .InvalidItemOrStatement,
+            main,
+            main,
+            &["a test takes no attributes"],
+            "remove the attribute",
+        )
+    }
+    if is_doc and place == .Module and not is_declaration(kind) {
+        let help =
+            "write the doc in the macro: `let d = meta.lit(text)`, then `@doc($d)` in its `quote`"
+        return p.problem(
+            .InvalidItemOrStatement,
+            main,
+            main,
+            &["`@doc` cannot document a module-level macro call"],
+            help,
+        )
+    }
+    Ok()
+}
+
 fn attribute(p: &mut Parser, place: Where) Halt!?Node {
     let main = p.bump()?
+    let is_doc = p.text_of(main) == "@doc"
     dotted_attr_name(p)?
     let args = attr_args(p)?
-    let target = p.nested(.Decl(place))?
-    if target is None {
-        p.problem(.UnexpectedToken, main, main, &["an attribute stands before a declaration"], "")?
+    if is_doc { check_doc_args(p, main, args)? }
+    if place == .Interface and not is_doc {
+        p.problem(
+            .UnexpectedToken,
+            main,
+            main,
+            &["an interface's members carry no attributes"],
+            "",
+        )?
     }
+    p.attributed = true
+    let target = p.nested(.Decl(place))?
+    p.attributed = false
+    check_attr_target(p, main, is_doc, place, target)?
     Ok(Some(p.two(.Attr, main, args, target)?))
 }
 
@@ -100,28 +224,86 @@ pub(package) fn vis_scope(p: &mut Parser) Halt!void {
     Ok()
 }
 
-fn visibility(p: &mut Parser, place: Where) Halt!?Node {
+fn visibility(p: &mut Parser, place: Where, attributed: bool) Halt!?Node {
     let main = p.bump()?
     vis_scope(p)?
-    if p.at(.KwMut) { _ = p.bump()? }
+    let widened = p.eat(.KwMut)? is Some(_)
+    if place == .Interface {
+        let message = "an interface's members take the interface's visibility"
+        p.problem(.UnexpectedToken, main, main, &[message], "remove `pub`")?
+    }
+    p.attributed = attributed
     let target = p.nested(.Decl(place))?
+    p.attributed = false
+    let kind: NodeKind = if target is Some(found) { core_kind(p, found) } else { .Error }
+    if widened and kind != .FieldDecl {
+        let help = "a function or a constant is `pub`; `mut` lets other modules change a field"
+        p.problem(
+            .UnexpectedToken,
+            main,
+            main,
+            &["`pub mut` is only for struct and union fields"],
+            help,
+        )?
+    }
+    if is_test_kind(kind) {
+        p.problem(
+            .InvalidItemOrStatement,
+            main,
+            main,
+            &["a test takes no visibility"],
+            "remove `pub`",
+        )?
+    } else if place == .Module and target is Some(_) and not is_declaration(kind) {
+        let help = "the items a macro makes carry their own visibility"
+        let message = "`pub` cannot stand before a module-level macro call"
+        p.problem(.InvalidItemOrStatement, main, main, &[message], help)?
+    }
     Ok(Some(p.one(.Vis, main, target)?))
+}
+
+// A `mut` that does not follow `pub`: reported, then the declaration is parsed as if it were not
+// there.
+fn stray_mut(p: &mut Parser, place: Where) Halt!?Node {
+    if p.kind_at(1) == .KwPub {
+        p.problem_here(.UnexpectedToken, &["write `pub mut`, not `mut pub`"], "")?
+    } else {
+        let help = "write `pub mut` to let other modules change the field, or remove `mut`"
+        let message = "`mut` on a field needs `pub`, `pub(package)` or `pub(test)` before it"
+        p.problem_here(.UnexpectedToken, &[message], help)?
+    }
+    _ = p.bump()?
+    p.nested(.Decl(place))
+}
+
+fn late_package(p: &mut Parser) Halt!?Node {
+    let help = "move it to the top of the file"
+    p.problem_here(
+        .InvalidItemOrStatement,
+        &["the `package` line is the first line of its file"],
+        help,
+    )?
+    Ok(Some(package_line(p)?))
 }
 
 /// A declaration at the cursor, with its attributes and visibility; `None` when there is none.
 pub(package) fn decl_body(p: &mut Parser, place: Where) Halt!?Node {
+    let attributed = p.attributed
+    p.attributed = false
     match p.peek() {
         .Builtin => attribute(p, place),
-        .KwPub => visibility(p, place),
-        .KwFn => Ok(Some(fn_decl(p)?)),
+        .KwPub => visibility(p, place, attributed),
+        .KwMut => stray_mut(p, place),
+        .KwFn => Ok(Some(fn_decl(p, place, attributed)?)),
         .KwUnsafe => if p.kind_at(1) == .KwFn {
-            Ok(Some(fn_decl(p)?))
+            Ok(Some(fn_decl(p, place, attributed)?))
         } else {
             other(p, place)
         },
-        .KwExtern => extern_decl(p, place),
+        .KwExtern => extern_decl(p, place, attributed),
         .KwConst => Ok(Some(const_decl(p)?)),
         .KwImport => Ok(Some(import_decl(p)?)),
+        .KwPackage => if place == .Module { late_package(p) } else { Ok(None) },
         .Ident => named(p, place),
         _ => other(p, place),
     }
@@ -130,43 +312,125 @@ pub(package) fn decl_body(p: &mut Parser, place: Where) Halt!?Node {
 // What is no declaration: an expression at module level, nothing elsewhere.
 fn other(p: &mut Parser, place: Where) Halt!?Node {
     match place {
-        .Module => if starts_module_expr(p.peek()) { p.nested(.Expr) } else { Ok(None) },
+        .Module => if p.at(.KwComptime) { p.nested(.Expr) } else { Ok(None) },
         .Interface => if p.at(.LParen) { p.nested(.Unary) } else { Ok(None) },
         .Struct | .Enum | .Union | .Extern => Ok(None),
     }
 }
 
-fn starts_module_expr(kind: TokenKind) bool { kind == .KwComptime or kind == .Ident }
-
-// A declaration that starts with a name: a field, a variant, a test, an embedded interface.
-fn named(p: &mut Parser, place: Where) Halt!?Node {
-    match place {
-        .Module => {
-            if p.kind_at(1) == .Str and test_kind(p) is Some(kind) {
-                return Ok(Some(test_decl(p, kind)?))
-            }
-            p.nested(.Expr)
-        },
-        .Struct | .Union => Ok(Some(field_decl(p)?)),
-        .Enum => Ok(Some(variant(p)?)),
-        .Interface => p.nested(.Unary),
-        .Extern => Ok(None),
-    }
-}
-
 fn test_kind(p: &Parser) ?NodeKind {
+    if p.kind_at(1) != .Str or p.line_start_at(1) { return None }
     if p.word_at(0, "test") { return Some(.Test) }
     if p.word_at(0, "bench") { return Some(.Bench) }
     if p.word_at(0, "fuzz") { return Some(.Fuzz) }
     None
 }
 
+/// A `test`, `bench` or `fuzz` where none may stand (a block, a type's body): reported and
+/// parsed.  `None` when the cursor is at no test.
+pub(package) fn misplaced_test(p: &mut Parser) Halt!?Node {
+    let kind = test_kind(p) ?? return Ok(None)
+    p.problem_here(
+        .InvalidItemOrStatement,
+        &["a test is a module-level item"],
+        "move it out to module level",
+    )?
+    Ok(Some(test_decl(p, kind)?))
+}
+
+// A declaration that starts with a name: a field, a variant, a test, an embedded interface.
+fn named(p: &mut Parser, place: Where) Halt!?Node {
+    if place == .Module {
+        if test_kind(p) is Some(kind) { return Ok(Some(test_decl(p, kind)?)) }
+        return p.nested(.Expr)
+    }
+    if misplaced_test(p)? is Some(test) { return Ok(Some(test)) }
+    match place {
+        .Module | .Extern => Ok(None),
+        .Struct | .Union => Ok(Some(field_decl(p)?)),
+        .Enum => Ok(Some(variant(p)?)),
+        .Interface => {
+            if p.kind_at(1) != .Colon { return p.nested(.Unary) }
+            p.problem_here(
+                .UnexpectedToken,
+                &["an interface has no fields"],
+                "declare a method that returns the value",
+            )?
+            Ok(Some(field_decl(p)?))
+        },
+    }
+}
+
+// True when the text of a string token is empty or spells a control character.
+fn is_bad_test_name(text: []u8) bool {
+    if text.len <= 2 { return true }
+    for (i, c) in text.enumerate() {
+        if c != b'\\' { continue }
+        let next = *(text.get(i + 1) ?? &b' ')
+        if next == b'n' or next == b'r' or next == b't' or next == b'0' {
+            return true
+        }
+    }
+    false
+}
+
+const FUZZ_HELP: []u8 = "a block without parameters is a `test`"
+
+// A `fuzz` generates its parameters: it has some, each name once.
+fn check_fuzz_params(p: &mut Parser, main: Tok, list: ?Node) Halt!void {
+    let count = if list is Some(params) { p.slots_of(params) } else { 0 }
+    if count == 0 {
+        return p.problem(
+            .InvalidItemOrStatement,
+            main,
+            main,
+            &["a `fuzz` block needs parameters to generate"],
+            FUZZ_HELP,
+        )
+    }
+    let params = list ?? return Ok()
+    for i in 0..count {
+        let param = p.child_of(params, i) ?? continue
+        if p.kind_of(param) != .Param { continue }
+        let name = p.main_of(param)
+        for j in 0..i {
+            let earlier = p.child_of(params, j) ?? continue
+            if p.kind_of(earlier) != .Param or p.text_of(name) != p.text_of(p.main_of(earlier)) {
+                continue
+            }
+            p.problem(
+                .InvalidItemOrStatement,
+                name,
+                name,
+                &["the parameter `", p.text_of(name), "` is given twice"],
+                "",
+            )?
+        }
+    }
+    Ok()
+}
+
 fn test_decl(p: &mut Parser, kind: NodeKind) Halt!Node {
     let main = p.bump()?
-    _ = p.bump()?
+    let name = p.bump()?
+    if is_bad_test_name(p.text_of(name)) {
+        let help = "name it with one non-empty line of text"
+        p.problem(
+            .InvalidItemOrStatement,
+            name,
+            name,
+            &["a test's name is a non-empty one-line string"],
+            help,
+        )?
+    }
     let base = p.base()
-    p.push(if p.at(.LParen) { Some(params(p)?) } else { None })?
+    let list: ?Node = if p.at(.LParen) { Some(params(p)?) } else { None }
+    if kind == .Fuzz { check_fuzz_params(p, main, list)? }
+    p.push(list)?
+    let outer = p.in_test
+    p.in_test = true
     p.push(p.nested(.Block)?)?
+    p.in_test = outer
     p.run(kind, main, base, main)
 }
 
@@ -195,6 +459,14 @@ fn variant(p: &mut Parser) Halt!Node {
     }
     p.push(payload)?
     p.push(if p.eat(.Eq)? is Some(_) { p.nested(.Expr)? } else { None })?
+    if p.at(.Builtin) and not p.on_new_line() {
+        p.problem_here(
+            .UnexpectedToken,
+            &["attributes go before the variant: `@from Io(IoError)`"],
+            "",
+        )?
+        _ = p.skip_tokens(.Element(.RBrace))?
+    }
     p.run(.Variant, main, base, main)
 }
 
@@ -208,9 +480,11 @@ pub(package) fn const_decl(p: &mut Parser) Halt!Node {
     p.run(.Const, main, base, main)
 }
 
-fn extern_decl(p: &mut Parser, place: Where) Halt!?Node {
+fn extern_decl(p: &mut Parser, place: Where, attributed: bool) Halt!?Node {
     if p.kind_at(1) != .Str { return other(p, place) }
-    if p.kind_at(2) == .KwFn or p.kind_at(2) == .KwUnsafe { return Ok(Some(fn_decl(p)?)) }
+    if p.kind_at(2) == .KwFn or p.kind_at(2) == .KwUnsafe {
+        return Ok(Some(fn_decl(p, place, attributed)?))
+    }
     if p.kind_at(2) != .LBrace { return other(p, place) }
     let main = p.bump()?
     _ = p.bump()?
@@ -236,25 +510,37 @@ fn member_text(place: Where) []u8 {
 pub(package) fn members(p: &mut Parser, place: Where) Halt!void {
     let no_struct = p.no_struct
     let lines_matter = p.lines_matter
+    let indent = p.stmt_indent
     p.no_struct = false
     p.lines_matter = true
-    while not p.at(.RBrace) and not p.at(.Eof) {
+    while not p.at(.RBrace) and not p.at(.Eof) and not closes_block(p)? {
         let before = p.here()
+        p.stmt_indent = indent_here(p)
         let node = p.nested(.Decl(place))?
         if node is Some(_) { p.push(node)? }
         if p.here() == before {
             p.unexpected(member_text(place))?
             p.push(p.skip(.Line)?)?
         }
-        _ = p.eat(.Comma)?
+        let separated = p.eat(.Comma)? is Some(_) or p.on_new_line() or p.at(.RBrace)
+        if place == .Interface and not separated and p.here() != before {
+            p.problem_here(
+                .UnexpectedToken,
+                &["an interface's members are separated by `,` or a new line"],
+                "",
+            )?
+        }
     }
     p.no_struct = no_struct
     p.lines_matter = lines_matter
+    p.stmt_indent = indent
     Ok()
 }
 
 /// A function: `[extern "c"] [unsafe] fn NAME (params) [result] [body]`, or a method family.
-pub(package) fn fn_decl(p: &mut Parser) Halt!Node {
+/// Without a body it is a declaration of an interface or an `extern` block, or an intrinsic
+/// (`attributed`).
+pub(package) fn fn_decl(p: &mut Parser, place: Where, attributed: bool) Halt!Node {
     let first = p.here()
     if p.at(.KwExtern) {
         _ = p.bump()?
@@ -277,8 +563,25 @@ pub(package) fn fn_decl(p: &mut Parser) Halt!Node {
         p.push(None)?
     }
     p.push(result_type(p)?)?
-    p.push(if p.at(.LBrace) { p.nested(.Block)? } else { None })?
+    p.push(fn_body(p, main, place != .Interface and place != .Extern and not attributed)?)?
     p.run(kind, main, base, first)
+}
+
+// The body of a function, when a `{` follows; without one a function that needs a body is
+// reported.
+fn fn_body(p: &mut Parser, main: Tok, needed: bool) Halt!?Node {
+    if not p.at(.LBrace) {
+        if needed {
+            let help = "only a method of an interface and a function of an `extern` block have none"
+            p.problem(.UnexpectedToken, main, p.prev(), &["a function needs a body"], help)?
+        }
+        return Ok(None)
+    }
+    let outer = p.in_test
+    p.in_test = false
+    let body = p.nested(.Block)?
+    p.in_test = outer
+    Ok(body)
 }
 
 // `[ NAME in set ]` of a method family; the set expression.
@@ -302,6 +605,7 @@ pub(package) fn starts_type(kind: TokenKind) bool {
             .QuestionQuestion |
             .Star |
             .Amp |
+            .AmpAmp |
             .Bang => true,
         .KwFn |
             .KwStruct |
@@ -329,10 +633,13 @@ pub(package) fn result_type(p: &mut Parser) Halt!?Node {
     }
     let starts = starts_type(p.peek()) or p.at(.Int) or p.at(.KwComptime)
     if p.on_new_line() or not starts { return Ok(None) }
-    let saved = p.no_struct
+    let no_struct = p.no_struct
+    let in_result = p.in_result
     p.no_struct = true
+    p.in_result = true
     let result = p.nested(.Expr)?
-    p.no_struct = saved
+    p.no_struct = no_struct
+    p.in_result = in_result
     Ok(result)
 }
 
@@ -340,7 +647,10 @@ pub(package) fn result_type(p: &mut Parser) Halt!?Node {
 pub(package) fn params(p: &mut Parser) Halt!Node {
     let open = p.bump()?
     let base = p.base()
+    let in_result = p.in_result
+    p.in_result = false
     _ = delimited(p, open, .RParen, .Param)?
+    p.in_result = in_result
     p.run(.Params, open, base, open)
 }
 

@@ -1,20 +1,24 @@
 // syntax.parser: the parser's machinery and `parse`.
 //
-// Exports, each imported by name (`import syntax.parser.parse`): `parse`; and for the grammar
-// modules of this directory `Parser`, `Halt`, `Rule`, `Where`, `Sync`.
+// Exports, each imported by name (`import syntax.parser.parse`): `parse`, `parse_fragment`,
+// `Fragment`; and for the grammar modules of this directory `Parser`, `Halt`, `Rule`, `Where`,
+// `Sync`, `Op`, `Checkpoint`, `starts_item`.
 //
 // The grammar is chapter 2 of the specification, written as free functions over a `Parser` in
 // `syntax.decl` (items and members), `syntax.stmt` (blocks and statements), `syntax.expr`
-// (expressions), `syntax.types` (type forms and units) and `syntax.pattern`.  This module holds
-// what they share: the token cursor, the node builders, error recovery, and the one place where
-// the grammar recurses.
+// (expressions), `syntax.control` (control flow and closures), `syntax.types` (type forms and
+// units) and `syntax.pattern`; `syntax.braces` takes brace groups and finds where an unclosed
+// block ends.  This module holds what they share: the token cursor, the node builders, error
+// recovery, and the one place where the grammar recurses.
 //
-// Tokens are lexed as the cursor needs them, `LOOKAHEAD` tokens ahead.  A raw brace group is
-// taken by `bump_group`, which lexes again from its `{` in the group mode.
+// Tokens are lexed as the cursor needs them, `LOOKAHEAD` tokens ahead.  A brace group is taken
+// by `take_group`, which lexes again from its `{` and makes the braces one token.
 //
-// Recursion.  Every nested construct is parsed through `nested(rule)`, which counts the depth
-// and reports once when `DEPTH_LIMIT` is reached, then skips the construct.  No grammar
-// function calls another's body directly where that would close a cycle.
+// Recursion.  Every nested construct is parsed through `nested(rule)`.  Blocks, expressions,
+// types and patterns count as levels: the parser nests at most `DEPTH_LIMIT` of them, and the
+// token that would start one more is reported (I0102) and ends the parse of the file: the rest
+// becomes one `Error` node.  No grammar function calls another's body directly where that would
+// close a cycle.
 //
 // Problems.  A wrong program is never an error of `parse`: the parser reports a problem, leaves
 // the child slot empty or makes an `Error` node of the tokens it skipped, and goes on.  Inside
@@ -25,14 +29,16 @@ import base.ctx.Ctx
 import base.stop.Stop
 import source.files.FileId
 import source.files.Files
+import std.str
 import std.testing
+import syntax.braces.place_of
 import syntax.decl.decl_body
 import syntax.decl.package_line
 import syntax.decl.param_body
 import syntax.expr.expr_body
 import syntax.expr.unary_body
+import syntax.lexer.Fault
 import syntax.lexer.scan
-import syntax.lexer.scan_group
 import syntax.lexer.token_end
 import syntax.pattern.pattern_body
 import syntax.problem.Code
@@ -50,8 +56,8 @@ import syntax.types.unit_body
 /// Tokens the cursor keeps lexed past the current one.
 pub const LOOKAHEAD: u32 = 3
 
-/// Nested constructs deeper than this are reported and skipped.
-pub const DEPTH_LIMIT: u32 = 200
+/// The parser nests at most this many levels of blocks, expressions, types and patterns.
+pub const DEPTH_LIMIT: u32 = 256
 
 /// Why parsing stopped: never because of the input program.
 pub const Halt = enum {
@@ -91,6 +97,14 @@ pub const Rule = enum {
     Unit,
     /// A parameter with its attributes.
     Param,
+
+    // True for the rules that are a level of nesting.
+    fn is_level(self: Rule) bool {
+        match self {
+            .Expr | .Unary | .Pattern | .Block | .Unit => true,
+            .Statement | .Decl(_) | .Param => false,
+        }
+    }
 }
 
 /// Where a skip of tokens stops.
@@ -111,13 +125,22 @@ pub const Op = struct {
     pub code: u8,
 }
 
+/// Lengths of the parser's state to come back to (`Parser.mark`, `Parser.rewind_to`).
+pub const Checkpoint = struct {
+    mark: Mark,
+    stack: usize,
+    ops: usize,
+    braces: usize,
+}
+
 fn tok_of(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
 
 fn is_open(kind: TokenKind) bool { kind == .LParen or kind == .LBracket or kind == .LBrace }
 
 fn is_close(kind: TokenKind) bool { kind == .RParen or kind == .RBracket or kind == .RBrace }
 
-fn starts_item(kind: TokenKind) bool {
+/// True when a token of this kind starts an item at module level.
+pub(package) fn starts_item(kind: TokenKind) bool {
     match kind {
         .KwFn |
             .KwConst |
@@ -156,13 +179,35 @@ pub const Parser = linear struct {
     pos: u32,
     stack: List(?Node),
     ops: List(Op),
+    braces: List(Tok),
     depth: u32,
-    deep_reported: bool,
+    aborted: bool,
+    seed: ?Node,
     /// True in the head of an `if`, `while`, `match` or `for`: a `{` there opens the body.
     pub(package) mut no_struct: bool,
     /// False inside parentheses and brackets, where line breaks mean nothing.
     pub(package) mut lines_matter: bool,
-    seed: ?Node,
+    /// True in the body of a `test`, `bench` or `fuzz`, where `expect` is a statement.
+    pub(package) mut in_test: bool,
+    /// True while the declaration right after an attribute is parsed.
+    pub(package) mut attributed: bool,
+    /// True in a function's result type, where `impl fn` may stand.
+    pub(package) mut in_result: bool,
+    /// True once an item in column 1 ended the blocks left open: every open block ends silently.
+    pub(package) mut resync: bool,
+    /// True once a delimiter the file ends inside was reported: the others stay silent.
+    pub(package) mut eof_reported: bool,
+    /// The indentation of the line that starts the statement or member being parsed.
+    pub(package) mut stmt_indent: u32,
+    /// A `{` whose `}` stands at another indentation than its statement: the first to blame for
+    /// a block left open.
+    pub(package) mut suspect: ?Tok,
+    /// The offset up to which `balance` is known, when `balance_known`.
+    pub(package) mut balance_at: u32,
+    /// Closing minus opening braces from `balance_at` to the end of the file.
+    pub(package) mut balance: i64,
+    /// False until the braces of the rest of the file were counted once.
+    pub(package) mut balance_known: bool,
 
     fn init(ctx: &Ctx, alloc: Allocator, bytes: []u8, file: FileId) Parser {
         Parser {
@@ -173,11 +218,22 @@ pub const Parser = linear struct {
             pos: 0,
             stack: List(?Node).init(ctx.alloc()),
             ops: List(Op).init(ctx.alloc()),
+            braces: List(Tok).init(ctx.alloc()),
             depth: 0,
-            deep_reported: false,
+            aborted: false,
+            seed: None,
             no_struct: false,
             lines_matter: true,
-            seed: None,
+            in_test: false,
+            attributed: false,
+            in_result: false,
+            resync: false,
+            eof_reported: false,
+            stmt_indent: 0,
+            suspect: None,
+            balance_at: 0,
+            balance: 0,
+            balance_known: false,
         }
     }
 
@@ -190,14 +246,26 @@ pub const Parser = linear struct {
             pos: _,
             stack,
             ops,
+            braces,
             depth: _,
-            deep_reported: _,
+            aborted: _,
+            seed: _,
             no_struct: _,
             lines_matter: _,
-            seed: _,
+            in_test: _,
+            attributed: _,
+            in_result: _,
+            resync: _,
+            eof_reported: _,
+            stmt_indent: _,
+            suspect: _,
+            balance_at: _,
+            balance: _,
+            balance_known: _,
         } = self
         stack.deinit()
         ops.deinit()
+        braces.deinit()
         out
     }
 
@@ -215,17 +283,24 @@ pub const Parser = linear struct {
             let lexed = scan(self.bytes, self.lexed_to, last == .Dot)
             self.out.push_token(lexed.kind, lexed.line_start, lexed.start)?
             self.lexed_to = lexed.end
-            if lexed.fault is Some(fault) {
-                self.out.problems.report(
-                    fault.code,
-                    fault.lo,
-                    fault.hi,
-                    &[fault.message],
-                    fault.help,
-                )?
-            }
+            if lexed.fault is Some(fault) { self.report_fault(fault)? }
         }
         Ok()
+    }
+
+    /// Reports what the lexer found wrong with a token.
+    pub(package) fn report_fault(self: &mut Parser, fault: Fault) Halt!void {
+        let quoted = self.bytes.slice(fault.quoted_lo as usize, fault.quoted_hi as usize) ?? ""
+        if quoted.len == 0 {
+            return self.problem_at(fault.code, fault.lo, fault.hi, &[fault.message], fault.help)
+        }
+        self.problem_at(
+            fault.code,
+            fault.lo,
+            fault.hi,
+            &[fault.message, "`", quoted, "`", fault.tail],
+            fault.help,
+        )
     }
 
     /// The kind of the token `n` after the current one, for `n` up to `LOOKAHEAD`.
@@ -273,14 +348,11 @@ pub const Parser = linear struct {
     }
 
     /// The bytes of the token `n` after the current one.
-    pub(package) fn text_at(self: &Parser, n: u32) []u8 {
-        let tok = tok_of(self.pos + n)
-        let start = self.out.token_start(tok)
-        self.bytes.slice(
-            start as usize,
-            token_end(self.bytes, self.out.token_kind(tok), start) as usize,
-        )
-            ?? ""
+    pub(package) fn text_at(self: &Parser, n: u32) []u8 { self.text_of(tok_of(self.pos + n)) }
+
+    /// The bytes of `tok`.
+    pub(package) fn text_of(self: &Parser, tok: Tok) []u8 {
+        self.bytes.slice(self.start_of(tok) as usize, self.end_of(tok) as usize) ?? ""
     }
 
     /// True when the token `n` after the current one is the name `word`: a contextual keyword.
@@ -291,9 +363,7 @@ pub const Parser = linear struct {
     /// True when the token `n` after the current one starts where the token before it ends.
     pub(package) fn adjacent_at(self: &Parser, n: u32) bool {
         if self.pos + n == 0 { return false }
-        let before = tok_of(self.pos + n - 1)
-        let end = token_end(self.bytes, self.out.token_kind(before), self.out.token_start(before))
-        end == self.out.token_start(tok_of(self.pos + n))
+        self.end_of(tok_of(self.pos + n - 1)) == self.start_of(tok_of(self.pos + n))
     }
 
     /// The offset of the first byte of `tok`.
@@ -304,16 +374,27 @@ pub const Parser = linear struct {
         token_end(self.bytes, self.out.token_kind(tok), self.out.token_start(tok))
     }
 
+    /// The kind of `tok`.
+    pub(package) fn kind_of_token(self: &Parser, tok: Tok) TokenKind { self.out.token_kind(tok) }
+
+    /// The job's scratch memory.
+    pub(package) fn scratch(self: &Parser) Allocator { self.ctx.alloc() }
+
     /// The file's bytes.
     pub(package) fn source(self: &Parser) []u8 { self.bytes }
 
     /// Takes the current token.  `Eof` is never passed.
     pub(package) fn bump(self: &mut Parser) Halt!Tok {
         let tok = self.here()
-        if self.peek() != .Eof {
-            self.pos += 1
-            self.ensure(self.pos + LOOKAHEAD)?
+        let kind = self.peek()
+        if kind == .Eof { return Ok(tok) }
+        if kind == .LBrace {
+            self.braces.push(tok)?
+        } else if kind == .RBrace {
+            _ = self.braces.pop()
         }
+        self.pos += 1
+        self.ensure(self.pos + LOOKAHEAD)?
         Ok(tok)
     }
 
@@ -330,55 +411,67 @@ pub const Parser = linear struct {
         Ok(None)
     }
 
-    /// Takes the closing token of the delimiter opened at `open`; at the end of the file the
-    /// problem is the unclosed delimiter.
+    /// Takes the closing token of the delimiter opened at `open`.  When the file ends first the
+    /// problem is the unclosed delimiter, reported for the innermost one only; after a resync the
+    /// open blocks end without a word.
     pub(package) fn expect_close(self: &mut Parser, kind: TokenKind, open: Tok) Halt!?Tok {
         if self.peek() == kind { return Ok(Some(self.bump()?)) }
-        let text = kind.fixed_text() ?? ""
+        if self.resync { return Ok(None) }
         if self.peek() != .Eof {
-            self.problem_here(
-                .UnexpectedToken,
-                &["expected `", text, "`, found ", self.found()],
-                "",
-            )?
+            self.unexpected_close(kind)?
             return Ok(None)
         }
-        let opener = self.out.token_kind(open).fixed_text() ?? ""
-        self.problem(.UnclosedDelimiter, open, open, &["this `", opener, "` is never closed"], "")?
-        let end = self.bytes.len.truncate(u32)
-        self.out.problems.note_last(end, end, "the file ends here")?
+        self.unclosed(open)?
         Ok(None)
     }
 
-    /// Takes a raw brace group: the current token must be its `{`.  Reports an unterminated one.
-    pub(package) fn bump_group(self: &mut Parser) Halt!Tok {
+    fn unexpected_close(self: &mut Parser, kind: TokenKind) Halt!void {
+        let text = kind.fixed_text() ?? ""
+        let tick: []u8 = "`"
+        self.problem_here(
+            .UnexpectedToken,
+            &["expected `", text, "`, found ", tick, self.found(), tick],
+            "",
+        )
+    }
+
+    /// Reports the delimiter `open` as never closed, unless one was reported already.
+    pub(package) fn unclosed(self: &mut Parser, open: Tok) Halt!void {
+        if self.eof_reported { return Ok() }
+        self.eof_reported = true
+        let lo = self.start_of(open)
+        let place = place_of(self.bytes, lo)
+        var line: [20]u8 = [0] ** 20
+        var column: [20]u8 = [0] ** 20
+        let opener = self.bytes.slice(lo as usize, lo as usize + 1) ?? ""
+        let at = str.fmt_u64(&mut line, place.line as u64)
+        let col = str.fmt_u64(&mut column, place.column as u64)
+        self.problem_at(
+            .UnclosedDelimiter,
+            lo,
+            lo + 1,
+            &["unclosed `", opener, "` opened at ", at, ":", col],
+            "",
+        )
+    }
+
+    /// Makes the braces that start at the current `{` and end at byte `end` one token of `kind`
+    /// (`Group` or `CodeGroup`) and takes it.
+    pub(package) fn take_group(self: &mut Parser, kind: TokenKind, end: u32) Halt!Tok {
         let tok = self.here()
         let start = self.out.token_start(tok)
         let line_start = self.out.line_start(tok)
-        self.drop_problems_after(start)
         let mark = self.out.mark()
         _ = self.out.rewind(mark, self.pos as usize, false)?
-        let group = scan_group(self.bytes, start)
-        self.out.push_token(.Group, line_start, start)?
-        self.lexed_to = group.end
-        if not group.closed {
-            let help = "close the group with `}`; a brace that is text is written `\\{` or `\\}`"
-            self.out.problems.report(
-                .UnterminatedBraceGroup,
-                start,
-                start + 1,
-                &["unterminated brace group"],
-                help,
-            )?
-            self.out.problems.note_last(group.end, group.end, "the file ends here")?
-        }
+        self.out.push_token(kind, line_start, start)?
+        self.lexed_to = end
         self.pos += 1
         self.ensure(self.pos + LOOKAHEAD)?
         Ok(tok)
     }
 
-    // Problems of tokens lexed ahead of a `{` that is taken as a group: its content is not code.
-    fn drop_problems_after(self: &mut Parser, offset: u32) void {
+    /// Forgets the problems of tokens lexed ahead of byte `offset`: what follows is lexed again.
+    pub(package) fn drop_problems_after(self: &mut Parser, offset: u32) void {
         var keep = self.out.problems.len()
         while keep > 0 {
             let last = self.out.problems.as_slice().get(keep - 1) ?? break
@@ -388,33 +481,46 @@ pub const Parser = linear struct {
         self.out.problems.truncate(keep)
     }
 
+    // ---- open braces ----
+
+    /// The number of `{` taken and not closed yet.
+    pub(package) fn open_braces(self: &Parser) usize { self.braces.len() }
+
+    /// The innermost `{` that is open.
+    pub(package) fn innermost_brace(self: &Parser) ?Tok {
+        Some(*(self.braces.last() ?? return None))
+    }
+
     // ---- going back ----
 
     /// The state to come back to with `rewind_to`.
-    pub(package) fn mark(self: &Parser) Mark { self.out.mark() }
+    pub(package) fn mark(self: &Parser) Checkpoint {
+        Checkpoint {
+            mark: self.out.mark(),
+            stack: self.stack.len(),
+            ops: self.ops.len(),
+            braces: self.braces.len()
+        }
+    }
 
     /// The number of problems reported so far.
     pub(package) fn problem_count(self: &Parser) usize { self.out.problems.len() }
 
-    /// Goes back to the token `at` as it was at `mark`: nodes and problems made since are
-    /// forgotten, the problems kept aside.  The index of the first problem kept aside.
-    pub(package) fn rewind_to(
-        self: &mut Parser,
-        mark: Mark,
-        at: Tok,
-        stack_len: usize,
-        ops_len: usize,
-    ) Halt!u32 {
-        let first = self.out.rewind(mark, at.raw() as usize + 1, true)?
-        self.stack.truncate(stack_len)
-        self.ops.truncate(ops_len)
+    /// Goes back to the token `at` as it was at `saved`: nodes made since are forgotten, and the
+    /// problems reported since are kept aside when `keep` says so.  The index of the first
+    /// problem kept aside.
+    pub(package) fn rewind_to(self: &mut Parser, saved: Checkpoint, at: Tok, keep: bool) Halt!u32 {
+        let first = self.out.rewind(saved.mark, at.raw() as usize + 1, keep)?
+        self.stack.truncate(saved.stack)
+        self.ops.truncate(saved.ops)
+        self.braces.truncate(saved.braces)
         self.pos = at.raw()
         self.lexed_to = self.end_of(at)
         self.ensure(self.pos + LOOKAHEAD)?
         Ok(first)
     }
 
-    /// Gives the raw group `node` the problems kept aside from `first` on.
+    /// Gives the group `node` the problems kept aside from `first` on.
     pub(package) fn stash_for(self: &mut Parser, node: Node, first: u32) Halt!void {
         self.out.stash_for(node, first)?
         Ok()
@@ -453,9 +559,32 @@ pub const Parser = linear struct {
 
     /// How the current token reads in a message.
     pub(package) fn found(self: &Parser) []u8 {
-        if self.peek() == .Eof { return "the end of the file" }
+        if self.peek() == .Eof { return "end of file" }
         let text = self.text_at(0)
         text.slice(0, if text.len > 24 { 24 } else { text.len }) ?? text
+    }
+
+    /// Reports a problem at the bytes `[lo, hi)`.  After the parse of the file was given up
+    /// nothing more is reported.
+    pub(package) fn problem_at(
+        self: &mut Parser,
+        code: Code,
+        lo: u32,
+        hi: u32,
+        parts: [][]u8,
+        help: []u8,
+    ) Halt!void {
+        if self.aborted { return Ok() }
+        if self.out.problems.is_last(code, lo) { return Ok() }
+        self.out.problems.report(code, lo, if hi > lo { hi } else { lo }, parts, help)?
+        Ok()
+    }
+
+    /// Gives the problem reported last a note at the bytes `[lo, hi)`.
+    pub(package) fn note_last(self: &mut Parser, lo: u32, hi: u32, text: []u8) Halt!void {
+        if self.aborted { return Ok() }
+        self.out.problems.note_last(lo, hi, text)?
+        Ok()
     }
 
     /// Reports a problem at the tokens `first` to `last`.
@@ -467,10 +596,7 @@ pub const Parser = linear struct {
         parts: [][]u8,
         help: []u8,
     ) Halt!void {
-        let lo = self.start_of(first)
-        let hi = self.end_of(last)
-        self.out.problems.report(code, lo, if hi > lo { hi } else { lo }, parts, help)?
-        Ok()
+        self.problem_at(code, self.start_of(first), self.end_of(last), parts, help)
     }
 
     /// Reports a problem at the current token.
@@ -502,8 +628,17 @@ pub const Parser = linear struct {
     /// The kind of a node made earlier.
     pub(package) fn kind_of(self: &Parser, node: Node) NodeKind { self.out.kind(node) }
 
+    /// The main token of a node made earlier.
+    pub(package) fn main_of(self: &Parser, node: Node) Tok { self.out.main_token(node) }
+
     /// The first token of a node made earlier.
     pub(package) fn first_of(self: &Parser, node: Node) Tok { self.out.first_token(node) }
+
+    /// The child in slot `i` of a node made earlier.
+    pub(package) fn child_of(self: &Parser, node: Node, i: u32) ?Node { self.out.slot(node, i) }
+
+    /// The number of child slots of a node made earlier.
+    pub(package) fn slots_of(self: &Parser, node: Node) u32 { self.out.slot_count(node) }
 
     /// A leaf of one token.
     pub(package) fn leaf(self: &mut Parser, kind: NodeKind, main: Tok) Halt!Node {
@@ -546,6 +681,11 @@ pub const Parser = linear struct {
     /// The child pushed last.
     pub(package) fn top(self: &Parser) ?Node { *(self.stack.last() ?? return None) }
 
+    /// The child at `index` of the stack.
+    pub(package) fn pushed_at(self: &Parser, index: usize) ?Node {
+        *(self.stack.get(index) ?? return None)
+    }
+
     /// Takes the child pushed last.
     pub(package) fn pop(self: &mut Parser) ?Node { self.stack.pop() ?? None }
 
@@ -574,14 +714,13 @@ pub const Parser = linear struct {
             .Element(close) => kind == .Comma or
                 kind == close or
                 kind == .RBrace or
-                (self.on_new_line() and starts_statement_word(kind)),
+                (self.on_new_line() and (taken > 0 or starts_statement_word(kind))),
         }
     }
 
-    /// Skips tokens up to where `sync` says, brackets as wholes, into an `Error` node; `None`
-    /// when there is nothing to skip.
-    pub(package) fn skip(self: &mut Parser, sync: Sync) Halt!?Node {
-        let first = self.here()
+    /// Skips tokens up to where `sync` says, brackets as wholes: they stay tokens of the node
+    /// being parsed.  The number skipped.
+    pub(package) fn skip_tokens(self: &mut Parser, sync: Sync) Halt!u32 {
         var open: u32 = 0
         var taken: u32 = 0
         while self.peek() != .Eof {
@@ -591,7 +730,14 @@ pub const Parser = linear struct {
             _ = self.bump()?
             taken += 1
         }
-        if taken == 0 { return Ok(None) }
+        Ok(taken)
+    }
+
+    /// Skips tokens up to where `sync` says into an `Error` node; `None` when there is nothing
+    /// to skip.
+    pub(package) fn skip(self: &mut Parser, sync: Sync) Halt!?Node {
+        let first = self.here()
+        if self.skip_tokens(sync)? == 0 { return Ok(None) }
         let base = self.base()
         Ok(Some(self.run(.Error, first, base, first)?))
     }
@@ -600,6 +746,7 @@ pub const Parser = linear struct {
 
     /// Parses the nested construct `rule`; `None` when there is none at the cursor.
     pub(package) fn nested(self: &mut Parser, rule: Rule) Halt!?Node {
+        if not rule.is_level() { return nest(self, rule) }
         if self.depth >= DEPTH_LIMIT { return self.too_deep() }
         self.depth += 1
         let result = nest(self, rule)
@@ -607,17 +754,21 @@ pub const Parser = linear struct {
         result
     }
 
+    // The token that would start one level too many: reported, and the rest of the file is
+    // given up as one `Error` node.
     fn too_deep(self: &mut Parser) Halt!?Node {
-        if not self.deep_reported {
-            self.deep_reported = true
-            let help = "move the inner part into a function or a local of its own"
-            self.problem_here(.UnexpectedToken, &["this is nested too deeply to parse"], help)?
-        }
-        self.skip(.Line)
+        let help = "move the inner part into a function or a local of its own"
+        self.problem_here(.ImplementationLimit, &["the parser nests at most 256 levels"], help)?
+        self.aborted = true
+        let first = self.here()
+        while self.peek() != .Eof { _ = self.bump()? }
+        if self.here() == first { return Ok(None) }
+        let base = self.base()
+        Ok(Some(self.run(.Error, first, base, first)?))
     }
 }
 
-@recursive(max_depth = 240)
+@recursive(max_depth = 640)
 fn nest(p: &mut Parser, rule: Rule) Halt!?Node {
     p.ctx.check()?
     match rule {
@@ -632,15 +783,23 @@ fn nest(p: &mut Parser, rule: Rule) Halt!?Node {
     }
 }
 
-// One top-level declaration, recorded as an item that covers every token it took.
-fn item(p: &mut Parser) Halt!void {
-    let first_node = p.node_count()
-    let first = p.here()
-    var root = if p.at(.KwPackage) { Some(package_line(p)?) } else { p.nested(.Decl(.Module))? }
-    if p.here() == first {
-        p.problem_here(.InvalidItemOrStatement, &["expected an item, found ", p.found()], "")?
-        root = p.skip(.Item)?
+// What stands at the cursor at module level: a stray `;`, the file's `package` line, or a
+// declaration.
+fn item_root(p: &mut Parser, first: Tok) Halt!?Node {
+    if p.at(.Semi) {
+        let help = "delete the `;`: a statement or item ends at its line break"
+        p.problem_here(.UnexpectedToken, &["Charmi does not use semicolons"], help)?
+        _ = p.bump()?
+        return Ok(None)
     }
+    if p.at(.KwPackage) and first.raw() == 0 { return Ok(Some(package_line(p)?)) }
+    p.nested(.Decl(.Module))
+}
+
+// Records what was parsed since the token `first` and the node numbered `first_node` as an
+// item.  A root that does not cover every token taken is wrapped in an `Error` node that does.
+fn record_item(p: &mut Parser, first_node: u32, first: Tok, parsed: ?Node) Halt!void {
+    var root = parsed
     let last = p.prev()
     let covers = if root is Some(node) {
         p.first_of(node) == first and p.out.last_token(node) == last
@@ -653,9 +812,29 @@ fn item(p: &mut Parser) Halt!void {
         root = Some(p.run(.Error, first, base, first)?)
     }
     let made = root ?? return Ok()
-    let first_made = Node.try_from(first_node) ?? made
-    p.out.push_item(made, first_made, first, last)?
+    p.out.push_item(made, Node.try_from(first_node) ?? made, first, last)?
     Ok()
+}
+
+// One top-level declaration.
+fn item(p: &mut Parser) Halt!void {
+    let first_node = p.node_count()
+    let first = p.here()
+    p.resync = false
+    p.suspect = None
+    p.stmt_indent = 0
+    p.braces.clear()
+    var root = item_root(p, first)?
+    if p.here() == first {
+        let tick: []u8 = if p.peek() == .Eof { "" } else { "`" }
+        p.problem_here(
+            .InvalidItemOrStatement,
+            &["expected an item, found ", tick, p.found(), tick],
+            "",
+        )?
+        root = p.skip(.Item)?
+    }
+    record_item(p, first_node, first, root)
 }
 
 fn module(p: &mut Parser) Halt!void {
@@ -664,12 +843,38 @@ fn module(p: &mut Parser) Halt!void {
     Ok()
 }
 
-/// Parses `file`: its tokens, its tree and its problems.  The arrays of the result are allocated
-/// from `alloc`; the parser's own memory from the job's scratch arena.  The input never makes
-/// this fail: an error is the job's (out of memory, cancelled).
-pub fn parse(ctx: &Ctx, alloc: Allocator, files: &Files, file: FileId) Stop!Parsed {
-    var parser = Parser.init(ctx, alloc, files.bytes(file), file)
-    let outcome = module(&mut parser)
+/// What a piece of a file is parsed as (`parse_fragment`).
+pub const Fragment = enum {
+    /// A block with its braces: a brace group read as code.
+    Block,
+    /// One expression.
+    Expr,
+    /// One type.
+    Type,
+    /// One pattern.
+    Pattern,
+}
+
+// One construct, then nothing: what follows it is a problem and becomes an `Error` item.
+fn fragment(p: &mut Parser, what: Fragment) Halt!void {
+    p.ensure(LOOKAHEAD)?
+    let first = p.here()
+    let root = match what {
+        .Block => p.nested(.Block)?,
+        .Expr => p.nested(.Expr)?,
+        .Type => p.nested(.Unary)?,
+        .Pattern => p.nested(.Pattern)?,
+    }
+    if p.here() != first { record_item(p, 0, first, root)? }
+    if p.peek() == .Eof { return Ok() }
+    let rest_node = p.node_count()
+    let rest = p.here()
+    if root is Some(_) { p.unexpected("the end of the code")? }
+    let skipped = p.skip(.Item)?
+    record_item(p, rest_node, rest, skipped)
+}
+
+fn finish(ctx: &Ctx, parser: Parser, outcome: Halt!void) Stop!Parsed {
     var parsed = parser.finish()
     match outcome {
         Ok(_) => {
@@ -692,6 +897,34 @@ pub fn parse(ctx: &Ctx, alloc: Allocator, files: &Files, file: FileId) Stop!Pars
             )
         },
     }
+}
+
+/// Parses `file`: its tokens, its tree and its problems.  The arrays of the result are allocated
+/// from `alloc`; the parser's own memory from the job's scratch arena.  The input never makes
+/// this fail: an error is the job's (out of memory, cancelled).
+pub fn parse(ctx: &Ctx, alloc: Allocator, files: &Files, file: FileId) Stop!Parsed {
+    var parser = Parser.init(ctx, alloc, files.bytes(file), file)
+    let outcome = module(&mut parser)
+    finish(ctx, parser, outcome)
+}
+
+/// Parses the bytes `[lo, hi)` of `file` as one `what`: how a later stage reads a brace group as
+/// code once it knows what the group is an argument of.  Offsets and spans of the result are
+/// those of the file; its first token is the first one at or after `lo`.
+pub fn parse_fragment(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &Files,
+    file: FileId,
+    lo: u32,
+    hi: u32,
+    what: Fragment,
+) Stop!Parsed {
+    let bytes = files.bytes(file)
+    var parser = Parser.init(ctx, alloc, bytes.slice(0, hi as usize) ?? bytes, file)
+    parser.lexed_to = lo
+    let outcome = fragment(&mut parser, what)
+    finish(ctx, parser, outcome)
 }
 
 test "a small file parses into items without a problem" (alloc: Allocator) {

@@ -18,6 +18,7 @@ import syntax.list.delimited
 import syntax.parser.Halt
 import syntax.parser.Parser
 import syntax.parser.Where
+import syntax.token.Tok
 import syntax.tree.Node
 import syntax.tree.NodeKind
 
@@ -30,10 +31,7 @@ pub(package) fn type_body(p: &mut Parser) Halt!Node {
         .KwEnum => (.EnumType, .Enum),
         .KwUnion => (.UnionType, .Union),
         .KwInterface => (.InterfaceType, .Interface),
-        _ => {
-            p.unexpected("`struct` or `enum`")?
-            return p.leaf_to_prev(.Error, first)
-        },
+        _ => return misplaced_linear(p, first),
     }
     let main = p.bump()?
     let base = p.base()
@@ -45,6 +43,20 @@ pub(package) fn type_body(p: &mut Parser) Halt!Node {
     p.run(kind, main, base, first)
 }
 
+// `linear` before something that is no struct or enum: reported, and what follows is parsed
+// as its own expression inside an `Error` node.
+fn misplaced_linear(p: &mut Parser, first: Tok) Halt!Node {
+    let help: []u8 = if p.at(.KwPub) { "`pub destructure` goes before `linear`" } else { "" }
+    p.problem_here(
+        .UnexpectedToken,
+        &["expected `struct`, `enum` or `dyn` after `linear`, found `", p.found(), "`"],
+        help,
+    )?
+    let base = p.base()
+    if starts_type(p.peek()) or p.at(.KwPub) { p.push(p.nested(.Unary)?)? }
+    p.run(.Error, first, base, first)
+}
+
 // `(tag)` after `enum`.
 fn enum_tag(p: &mut Parser) Halt!?Node {
     if not p.at(.LParen) { return Ok(None) }
@@ -54,12 +66,103 @@ fn enum_tag(p: &mut Parser) Halt!?Node {
     Ok(tag)
 }
 
-/// `[linear] dyn TYPE`.
+const DYN_HELP: []u8 = "write `dyn I`, `dyn &I`, or the conversion `dyn I(&x)`"
+
+// The interface of a `dyn` and the argument of a conversion: `PATH`, `PATH(arg)`.  What follows
+// (`.method()`, `?`) belongs to the whole `dyn` expression.
+fn dyn_operand(p: &mut Parser, first: Tok) Halt!?Node {
+    if not p.at(.Ident) or p.breaks() {
+        p.problem(.UnexpectedToken, first, p.prev(), &["`dyn` needs an interface"], DYN_HELP)?
+        return Ok(None)
+    }
+    let start = p.here()
+    var path = p.leaf(.Name, p.bump()?)?
+    while p.at(.Dot) and p.kind_at(1) == .Ident {
+        _ = p.bump()?
+        let name = p.bump()?
+        path = p.one(.Field, name, Some(path))?
+    }
+    if not p.at(.LParen) or p.breaks() { return Ok(Some(path)) }
+    let open = p.bump()?
+    let base = p.base()
+    p.push(Some(path))?
+    _ = delimited(p, open, .RParen, .Arg)?
+    let conversion = p.run(.Call, open, base, start)?
+    if p.slots_of(conversion) != 2 {
+        p.problem(
+            .UnexpectedToken,
+            first,
+            p.prev(),
+            &["a `dyn` conversion takes one argument"],
+            DYN_HELP,
+        )?
+    }
+    Ok(Some(conversion))
+}
+
+/// `[linear] dyn [&] INTERFACE`, and the conversion `dyn INTERFACE(value)`.
 pub(package) fn dyn_type(p: &mut Parser) Halt!Node {
     let first = p.bump()?
+    let is_linear = p.kind_of_token(first) == .KwLinear
     if p.at(.KwDyn) { _ = p.bump()? }
-    let target = p.nested(.Unary)?
-    p.one(.Dyn, first, target)
+    if not p.at(.Amp) {
+        let operand = dyn_operand(p, first)?
+        return p.one(.Dyn, first, operand)
+    }
+    let amp = p.bump()?
+    if p.at(.KwMut) {
+        let message = "`dyn &mut I` is written `dyn I`: a `dyn I` is the mutable view"
+        p.problem(.UnexpectedToken, first, p.here(), &[message], DYN_HELP)?
+        _ = p.bump()?
+    } else if is_linear {
+        let message = "a `linear dyn` owns its value: it has no shared form"
+        p.problem(.UnexpectedToken, first, amp, &[message], "write `linear dyn I`")?
+    }
+    let operand = dyn_operand(p, first)?
+    if operand is Some(found) and p.kind_of(found) == .Call {
+        p.problem(
+            .UnexpectedToken,
+            first,
+            p.prev(),
+            &["in a `dyn` conversion the `&` goes on the argument"],
+            DYN_HELP,
+        )?
+    }
+    let shared = p.one(.Ref, amp, operand)?
+    p.one(.Dyn, first, Some(shared))
+}
+
+// An option is given once, and `.secret` stands without another operator set.
+fn check_distinct_options(p: &mut Parser, options: Node) Halt!void {
+    var secret = false
+    var operators = false
+    for i in 0..p.slots_of(options) {
+        let option = p.child_of(options, i) ?? continue
+        if p.kind_of(option) != .DistinctOption { continue }
+        let name = p.text_of(Tok.try_from(p.main_of(option).raw() + 1) ?? continue)
+        if name == "secret" { secret = true }
+        if name == "all" or name == "additive" { operators = true }
+        for j in 0..i {
+            let earlier = p.child_of(options, j) ?? continue
+            if p.kind_of(earlier) != .DistinctOption { continue }
+            if p.text_of(Tok.try_from(p.main_of(earlier).raw() + 1) ?? continue) == name {
+                let at = p.main_of(option)
+                p.problem(.UnexpectedToken, at, at, &["`.", name, "` given twice"], "")?
+            }
+        }
+    }
+    if secret and operators {
+        let at = p.main_of(options)
+        let help = "a secret has no comparison and no `raw()`; drop the other set"
+        p.problem(
+            .UnexpectedToken,
+            at,
+            p.prev(),
+            &["`.secret` does not combine with another operator set"],
+            help,
+        )?
+    }
+    Ok()
 }
 
 /// `distinct [(options)] TYPE`.
@@ -70,7 +173,9 @@ pub(package) fn distinct_type(p: &mut Parser) Halt!Node {
         let open = p.bump()?
         let base = p.base()
         _ = delimited(p, open, .RParen, .DistinctOption)?
-        options = Some(p.run(.DistinctOptions, open, base, open)?)
+        let list = p.run(.DistinctOptions, open, base, open)?
+        check_distinct_options(p, list)?
+        options = Some(list)
     }
     let target = p.nested(.Unary)?
     p.two(.Distinct, main, options, target)
@@ -114,6 +219,20 @@ fn type_follows(p: &Parser, elements: usize) bool {
     starts_type(p.peek()) and not p.word_at(0, "is")
 }
 
+// A type followed by braces is no array literal: `[3]u8{ 1, 2, 3 }`.
+fn check_no_braces(p: &mut Parser, open: Tok, element: ?Node) Halt!void {
+    let found = element ?? return Ok()
+    let kind = p.kind_of(found)
+    if kind != .StructLit and kind != .BraceCall { return Ok() }
+    p.problem(
+        .UnexpectedToken,
+        open,
+        p.prev(),
+        &["an array type cannot be followed by `{ .. }`"],
+        "an array literal is `[1, 2, 3]`",
+    )
+}
+
 /// `[ .. ]`: an array literal, or the slice or array type `[]T`, `[]mut T`, `[N]T`.
 pub(package) fn bracket(p: &mut Parser) Halt!Node {
     let open = p.bump()?
@@ -124,15 +243,23 @@ pub(package) fn bracket(p: &mut Parser) Halt!Node {
     if elements == 0 {
         if p.at(.KwMut) { _ = p.bump()? }
         let element = p.nested(.Unary)?
+        check_no_braces(p, open, element)?
         return p.one(.SliceType, open, element)
     }
-    p.push(p.nested(.Unary)?)?
+    let element = p.nested(.Unary)?
+    check_no_braces(p, open, element)?
+    p.push(element)?
     p.run(.ArrayType, open, base, open)
 }
 
 fn bad_unit(p: &mut Parser) Halt!void {
-    let help = "a unit is made of symbols, `1`, `*`, `/`, `^N` and parentheses: `m/s^2`"
-    p.problem_here(.InvalidUnitSyntax, &["expected a unit, found ", p.found()], help)
+    let help = "write the unit with SI symbols: `f64 in m/s`, `f64 in kg*m/s^2`, `f64 in 1/s`"
+    let tick: []u8 = if p.at(.Eof) { "" } else { "`" }
+    p.problem_here(
+        .UnexpectedToken,
+        &["expected a unit after `in`, found ", tick, p.found(), tick],
+        help,
+    )
 }
 
 // A symbol, `1` or a parenthesized unit, with an optional power.
@@ -155,6 +282,15 @@ fn unit_term(p: &mut Parser) Halt!?Node {
     let main = p.bump()?
     if p.at(.Minus) { _ = p.bump()? }
     if p.at(.Int) { _ = p.bump()? } else { bad_unit(p)? }
+    if p.at(.Caret) {
+        let help = "multiply the powers: `m^6`, or parenthesise a product: `(m/s)^2`"
+        p.problem_here(
+            .UnexpectedToken,
+            &["a unit has one power: `^` cannot follow a power"],
+            help,
+        )?
+        _ = p.skip_tokens(.Element(.RParen))?
+    }
     Ok(Some(p.one(.UnitPow, main, term)?))
 }
 

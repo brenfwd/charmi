@@ -9,12 +9,14 @@
 // `fn (` is a closure when a `{` follows its parameters and result type on the line, and a
 // function type otherwise; in a head it is always a type.  With a capture list it is a closure.
 
+import syntax.braces.closes_block
 import syntax.decl.params
 import syntax.decl.result_type
 import syntax.expr.starts_expr
 import syntax.list.delimited
 import syntax.parser.Halt
 import syntax.parser.Parser
+import syntax.token.Tok
 import syntax.tree.Node
 import syntax.tree.NodeKind
 
@@ -63,7 +65,7 @@ pub(package) fn match_expr(p: &mut Parser) Halt!Node {
         let lines_matter = p.lines_matter
         p.no_struct = false
         p.lines_matter = true
-        while not p.at(.RBrace) and not p.at(.Eof) { arm(p)? }
+        while not p.at(.RBrace) and not p.at(.Eof) and not closes_block(p)? { arm(p)? }
         p.no_struct = no_struct
         p.lines_matter = lines_matter
         _ = p.expect_close(.RBrace, open)?
@@ -119,7 +121,7 @@ pub(package) fn select_expr(p: &mut Parser) Halt!Node {
         let lines_matter = p.lines_matter
         p.no_struct = false
         p.lines_matter = true
-        while not p.at(.RBrace) and not p.at(.Eof) { select_arm(p)? }
+        while not p.at(.RBrace) and not p.at(.Eof) and not closes_block(p)? { select_arm(p)? }
         p.no_struct = no_struct
         p.lines_matter = lines_matter
         _ = p.expect_close(.RBrace, open)?
@@ -127,26 +129,82 @@ pub(package) fn select_expr(p: &mut Parser) Halt!Node {
     p.run(.Select, main, base, main)
 }
 
+// What the operation of a `select` arm waits on.
+const Wait = enum {
+    Receive,
+    Other,
+    Nothing,
+}
+
+fn wait_of(p: &Parser, operation: Node) Wait {
+    if p.kind_of(operation) != .Call { return .Nothing }
+    let callee = p.child_of(operation, 0) ?? return .Nothing
+    let name = p.text_of(p.main_of(callee))
+    match p.kind_of(callee) {
+        .Field => if name == "recv" {
+            .Receive
+        } else if name == "send" or name == "closed" {
+            .Other
+        } else {
+            .Nothing
+        },
+        .Name => if name == "after" or name == "at" { .Other } else { .Nothing },
+        _ => .Nothing,
+    }
+}
+
+const SELECT_HELP: []u8 =
+    "write `let v = rx.recv()`, `tx.send(v)`, `ch.closed()`, `after(duration)`, `at(instant)` or `else`; to test a condition, use `if` in the arm"
+
+// An arm waits on a channel operation or a timer, and only a receive binds a value.
+fn check_select_arm(p: &mut Parser, first: Tok, binds: bool, operation: ?Node) Halt!void {
+    let found = operation ?? return Ok()
+    let wait = wait_of(p, found)
+    if wait == .Nothing {
+        return p.problem(
+            .InvalidSelectArm,
+            first,
+            p.prev(),
+            &["a `select` arm waits on a channel operation or a timer"],
+            SELECT_HELP,
+        )
+    }
+    if binds and wait != .Receive {
+        p.problem(
+            .InvalidSelectArm,
+            first,
+            p.prev(),
+            &["only a receive arm binds a value"],
+            SELECT_HELP,
+        )?
+    }
+    Ok()
+}
+
 // `let PATTERN = operation => body`, `operation => body`, `else => body`.
 fn select_arm(p: &mut Parser) Halt!void {
     let first = p.here()
     let base = p.base()
+    let binds = p.at(.KwLet)
     if p.at(.KwElse) {
         _ = p.bump()?
         p.push(None)?
         p.push(None)?
-    } else if p.at(.KwLet) {
-        _ = p.bump()?
-        p.push(p.nested(.Pattern)?)?
-        _ = p.expect(.Eq, "`=`")?
-        p.push(p.nested(.Expr)?)?
     } else {
-        p.push(None)?
-        p.push(p.nested(.Expr)?)?
+        if binds {
+            _ = p.bump()?
+            p.push(p.nested(.Pattern)?)?
+            _ = p.expect(.Eq, "`=`")?
+        } else {
+            p.push(None)?
+        }
+        let operation = p.nested(.Expr)?
+        check_select_arm(p, first, binds, operation)?
+        p.push(operation)?
     }
     let arrow = p.expect(.FatArrow, "`=>`")?
     p.push(if arrow is Some(_) { p.nested(.Expr)? } else { None })?
-    if p.here() == first { _ = p.skip(.Line)? }
+    if p.here() == first { _ = p.skip_tokens(.Line)? }
     let arm = p.run(.SelectArm, arrow ?? first, base, first)?
     p.push(Some(arm))?
     _ = p.eat(.Comma)?
@@ -184,6 +242,83 @@ fn captures(p: &mut Parser) Halt!?Node {
     Ok(Some(p.run(.Captures, open, base, open)?))
 }
 
+// The parameter inside its attributes.
+fn bare_param(p: &Parser, param: Node) Node {
+    var current = param
+    while p.kind_of(current) == .Attr { current = p.child_of(current, 1) ?? return current }
+    current
+}
+
+// A `fn` type names every parameter or none, each name once.
+fn check_fn_type_names(p: &mut Parser, list: ?Node) Halt!void {
+    let params = list ?? return Ok()
+    var named: u32 = 0
+    var unnamed: u32 = 0
+    for i in 0..p.slots_of(params) {
+        let param = bare_param(p, p.child_of(params, i) ?? continue)
+        let at = p.first_of(param)
+        let is_named = p.kind_of(param) == .Param
+        if is_named != (unnamed == 0) and named + unnamed > 0 and (named == 0 or unnamed == 0) {
+            let help: []u8 = if is_named {
+                "the earlier parameters have no names"
+            } else {
+                "the earlier parameters are named: write this one `name: Type` too"
+            }
+            return p.problem(
+                .UnexpectedToken,
+                at,
+                at,
+                &["name every parameter of a `fn` type, or none"],
+                help,
+            )
+        }
+        if is_named { named += 1 } else { unnamed += 1 }
+        for j in 0..i {
+            let earlier = bare_param(p, p.child_of(params, j) ?? continue)
+            if not is_named or p.kind_of(earlier) != .Param { continue }
+            if p.text_of(p.main_of(param)) == p.text_of(p.main_of(earlier)) {
+                return p.problem(
+                    .UnexpectedToken,
+                    at,
+                    at,
+                    &["two parameters of this `fn` type have the same name"],
+                    "",
+                )
+            }
+        }
+    }
+    Ok()
+}
+
+fn has_named_param(p: &Parser, list: ?Node) bool {
+    let params = list ?? return false
+    for i in 0..p.slots_of(params) {
+        let param = p.child_of(params, i) ?? continue
+        if p.kind_of(bare_param(p, param)) == .Param { return true }
+    }
+    false
+}
+
+// A `fn (..)` with named parameters and a `{` after it that is not its body reads as a type:
+// said where the writer meant a closure.
+fn check_meant_closure(p: &mut Parser, main: Tok, list: ?Node) Halt!void {
+    if not p.at(.LBrace) or not has_named_param(p, list) { return Ok() }
+    if p.on_new_line() {
+        let message = "this `fn (..)` reads as a `fn` type"
+        let help =
+            "a closure's `{` must be on the line of its `)` and result type, and its parameters need their `)`"
+        return p.problem(.UnexpectedToken, main, p.prev(), &[message], help)
+    }
+    let message = "a closure in an `if`, `while` or `match` head must be in parentheses"
+    p.problem(
+        .UnexpectedToken,
+        main,
+        p.prev(),
+        &[message],
+        "put the closure in parentheses, `(fn (x: i32) bool { .. })`",
+    )
+}
+
 /// `fn [|captures|] (params) [result] { body }`, or the function type `[extern "c"] fn(params)
 /// [result]`.
 pub(package) fn closure_or_fn_type(p: &mut Parser) Halt!Node {
@@ -200,6 +335,8 @@ pub(package) fn closure_or_fn_type(p: &mut Parser) Halt!Node {
     let result = result_type(p)?
     let has_body = p.at(.LBrace) and not p.on_new_line() and not p.no_struct
     if captured is None and not has_body {
+        check_meant_closure(p, main, list)?
+        check_fn_type_names(p, list)?
         p.push(list)?
         p.push(result)?
         return p.run(.FnType, main, base, first)
@@ -207,7 +344,10 @@ pub(package) fn closure_or_fn_type(p: &mut Parser) Halt!Node {
     p.push(captured)?
     p.push(list)?
     p.push(result)?
+    let outer = p.in_test
+    p.in_test = false
     p.push(p.nested(.Block)?)?
+    p.in_test = outer
     p.run(.Closure, main, base, first)
 }
 

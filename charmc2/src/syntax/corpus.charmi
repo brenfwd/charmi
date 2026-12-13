@@ -10,13 +10,20 @@ import base.symbols.Symbols
 import source.anchor.Anchors
 import source.files.Files
 import std.fs.Fs
+import std.heap
 import std.sync.Atomic
 import std.testing
 import syntax.parser.parse
+import syntax.parser.parse_fragment
+import syntax.tree.Node
 import syntax.tree.Syntax
+import syntax.verify.verify
 
-// The trees whose files must all parse without a problem.
-const ACCEPTED: [_][]u8 = ["../std", "../pkg", "../examples", "../tests/run"]
+// The trees whose files must all parse without a problem, the rejection cases among them aside.
+const ACCEPTED: [_][]u8 = ["../std", "../pkg", "../examples", "../tests", "../charmc2", "../charmc"]
+
+// The trees that hold rejection cases.
+const REJECTED: [_][]u8 = ["../tests"]
 
 const Entry = struct {
     start: usize,
@@ -147,26 +154,228 @@ fn for_each_file(
     Ok(totals)
 }
 
-// True when the file has no problem; prints the first one otherwise.
-fn no_problem(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
-    let problems = &syn.parsed.problems
-    let first = problems.as_slice().get(0) ?? return true
-    let place = files.line_col(syn.parsed.file, first.lo, .Chars)
-    env.eprintln(
-        "{}:{}:{}: {} {}",
-        path,
-        place.line,
-        place.col,
-        first.code.text(),
-        problems.message(first),
-    )
+// A diagnostic a rejection case expects in its own file: a code at a line.
+const Expectation = struct {
+    code: []u8,
+    line: u32,
+}
+
+fn find(text: []u8, word: []u8) ?usize {
+    if word.len == 0 or text.len < word.len { return None }
+    for start in 0..(text.len - word.len + 1) {
+        if (text.slice(start, start + word.len) ?? "") == word { return Some(start) }
+    }
+    None
+}
+
+fn is_code(text: []u8) bool {
+    if text.len != 5 { return false }
+    for (i, c) in text.enumerate() {
+        let good = if i == 0 { c >= b'A' and c <= b'Z' } else { c >= b'0' and c <= b'9' }
+        if not good { return false }
+    }
+    true
+}
+
+fn number(text: []u8) u32 {
+    var value: u32 = 0
+    for c in text {
+        if c < b'0' or c > b'9' { break }
+        value = value *% 10 +% (c - b'0') as u32
+    }
+    value
+}
+
+// The expectations one line holds: `// expect-error: CODE at line N` (one for another file is
+// skipped) and the trailing marker `// <- CODE, CODE`.  True when the line makes its file a
+// rejection case.
+fn line_expectations(line: []u8, number_of_line: u32, out: &mut List(Expectation)) AllocError!bool {
+    if find(line, "expect-error:") is Some(at) {
+        let rest = line.slice(at + 14, line.len) ?? ""
+        let code = rest.slice(0, 5) ?? ""
+        let place = find(rest, " at line ")
+        if is_code(code) and place is Some(found) and find(rest, " in ") is None {
+            out.push(Expectation { code, line: number(rest.slice(found + 9, rest.len) ?? "") })?
+        }
+        return Ok(true)
+    }
+    let at = find(line, "// <- ") ?? return Ok(false)
+    var rest = line.slice(at + 6, line.len) ?? ""
+    while is_code(rest.slice(0, 5) ?? "") {
+        out.push(Expectation { code: rest.slice(0, 5) ?? "", line: number_of_line })?
+        rest = rest.slice(7, rest.len) ?? ""
+    }
+    Ok(true)
+}
+
+// The expectations of a file; true when it is a rejection case.
+fn expectations(bytes: []u8, out: &mut List(Expectation)) AllocError!bool {
+    var rejects = false
+    var start: usize = 0
+    var line: u32 = 1
+    for (i, c) in bytes.enumerate() {
+        if c != b'\n' { continue }
+        if line_expectations(bytes.slice(start, i) ?? "", line, out)? { rejects = true }
+        start = i + 1
+        line += 1
+    }
+    if line_expectations(bytes.slice(start, bytes.len) ?? "", line, out)? { rejects = true }
+    Ok(rejects)
+}
+
+fn is_rejection(path: []u8, bytes: []u8) bool {
+    if find(path, "/tests/reject/") is Some(_) { return true }
+    var found = List(Expectation).init(std.heap.page())
+    defer found.deinit()
+    match expectations(bytes, &mut found) {
+        Ok(rejects) => rejects,
+        Err(_) => true,
+    }
+}
+
+// True for the codes this directory reports.
+fn is_ours(code: []u8) bool { (code.slice(0, 1) ?? "") == "S" or code == "M0002" }
+
+fn sound(env: &Env, path: []u8, syn: Syntax) bool {
+    let broken = verify(&syn, env.allocator()) ?? return true
+    env.eprintln("{}: {}", path, broken)
     false
 }
 
-test "every file of std, pkg, examples and tests/run parses without a problem" (env: &Env) {
-    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files) {
-        no_problem(env, path, syn, files)
-    })?
+// A fixture of a navigation tool's tests: not Charmi a compiler is given, and no rejection case.
+const NOT_SOURCE: []u8 = "/tests/unit/data/"
+
+// The frozen compiler's tree: a failure in it is printed as a place and a code, never as text.
+const FROZEN: []u8 = "../charmc/"
+
+// A file that is no rejection case has no problem and a sound tree.
+fn accepted(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
+    if is_rejection(path, syn.bytes) or find(path, NOT_SOURCE) is Some(_) { return true }
+    if not sound(env, path, syn) { return false }
+    let problems = &syn.parsed.problems
+    let first = problems.as_slice().get(0) ?? return true
+    let place = files.line_col(syn.parsed.file, first.lo, .Chars)
+    let message = if find(path, FROZEN) is Some(_) { "" } else { problems.message(first) }
+    env.eprintln("{}:{}:{}: {} {}", path, place.line, place.col, first.code.text(), message)
+    false
+}
+
+// A problem as a rejection case names it.
+const Reported = struct {
+    code: []u8,
+    line: u32,
+}
+
+// What the stages after the parser report from this file's groups: the problems of a raw group
+// read as a block (an argument of an ordinary parameter), and the problems kept from a
+// struct-literal reading (braces after a name that is no macro).
+fn later_problems(env: &Env, syn: Syntax, files: &Files, out: &mut List(Reported)) !void {
+    let alloc = env.allocator()
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let file = syn.parsed.file
+    for raw in 0..syn.parsed.node_count() {
+        let node = Node.try_from(raw) ?? break
+        if syn.kind(node) != .RawGroup { continue }
+        for problem in syn.parsed.stashed_problems(node) {
+            out.push(Reported {
+                code: problem.code.text(),
+                line: files.line_col(file, problem.lo, .Chars).line
+            })?
+        }
+        let tok = syn.main_token(node)
+        if syn.token_kind(tok) != .Group { continue }
+        let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+        let result = parse_fragment(
+            &ctx,
+            alloc,
+            files,
+            file,
+            syn.parsed.token_start(tok),
+            syn.token_end(tok),
+            .Block,
+        )
+        _ = ctx.finish()
+        let block = result?
+        defer block.deinit()
+        for problem in block.problems.as_slice() {
+            out.push(Reported {
+                code: problem.code.text(),
+                line: files.line_col(file, problem.lo, .Chars).line
+            })?
+        }
+    }
+}
+
+// Expectations that only a stage with names can meet: a module-level call of a function that is
+// no macro.
+fn needs_names(path: []u8, want: &Expectation) bool {
+    if want.code != "S0101" { return false }
+    (find(path, "c0003_code_container_results") is Some(_) and want.line == 17) or
+        (find(path, "n0001_unknown_macro_item") is Some(_) and want.line == 13)
+}
+
+fn is_reported(list: []Reported, code: []u8, line: u32) bool {
+    for reported in list { if reported.code == code and reported.line == line { return true } }
+    false
+}
+
+// A rejection case has a sound tree, reports every syntax problem it expects in its own file at
+// the expected line (the parser, or a later stage from a group), and the parser reports nothing
+// the case does not expect.
+fn rejected(env: &Env, path: []u8, syn: Syntax, files: &Files) bool {
+    if not is_rejection(path, syn.bytes) { return true }
+    if not sound(env, path, syn) { return false }
+    let alloc = env.allocator()
+    var expected = List(Expectation).init(alloc)
+    defer expected.deinit()
+    var ours = List(Reported).init(alloc)
+    defer ours.deinit()
+    var later = List(Reported).init(alloc)
+    defer later.deinit()
+    if expectations(syn.bytes, &mut expected) is Err(_) { return false }
+    if later_problems(env, syn, files, &mut later) is Err(_) { return false }
+    let file = syn.parsed.file
+    let problems = &syn.parsed.problems
+    for problem in problems.as_slice() {
+        let reported = Reported {
+            code: problem.code.text(),
+            line: files.line_col(file, problem.lo, .Chars).line
+        }
+        if ours.push(reported) is Err(_) { return false }
+    }
+    var good = true
+    for want in &expected {
+        if not is_ours(want.code) or needs_names(path, &want) { continue }
+        if is_reported(ours.as_slice(), want.code, want.line) or
+            is_reported(later.as_slice(), want.code, want.line) {
+            continue
+        }
+        env.eprintln("{}:{}: expected {} is not reported", path, want.line, want.code)
+        good = false
+    }
+    for problem in problems.as_slice() {
+        let place = files.line_col(file, problem.lo, .Chars)
+        var wanted = false
+        for want in &expected {
+            if problem.code.text() == want.code and place.line == want.line { wanted = true }
+        }
+        if wanted { continue }
+        env.eprintln(
+            "{}:{}:{}: unexpected {} {}",
+            path,
+            place.line,
+            place.col,
+            problem.code.text(),
+            problems.message(&problem),
+        )
+        good = false
+    }
+    good
+}
+
+fn report(env: &Env, totals: &Totals) void {
     env.eprintln(
         "{} files, {} bytes, {} tokens, {} nodes, {} bytes of tokens and tree, {} failed",
         totals.files,
@@ -176,6 +385,22 @@ test "every file of std, pkg, examples and tests/run parses without a problem" (
         totals.memory,
         totals.failed,
     )
+}
+
+test "every file that is no rejection case parses without a problem into a sound tree" (env: &Env) {
+    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files) {
+        accepted(env, path, syn, files)
+    })?
+    report(env, &totals)
+    expect totals.files > 3000
+    testing.expect_eq(0usize, totals.failed)?
+}
+
+test "every rejection case gets a sound tree and its expected syntax problems" (env: &Env) {
+    let totals = for_each_file(env, &REJECTED, fn (env, path, syn, files) {
+        rejected(env, path, syn, files)
+    })?
+    report(env, &totals)
     expect totals.files > 1000
     testing.expect_eq(0usize, totals.failed)?
 }

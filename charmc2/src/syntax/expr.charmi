@@ -25,6 +25,9 @@
 // callee is no macro (`Parsed.stashed_problems`).  A call argument that starts with `{` and the
 // body of `quote` are always raw groups.
 
+import syntax.braces.code_group
+import syntax.braces.method_group_continues_head
+import syntax.braces.raw_group
 import syntax.control.closure_or_fn_type
 import syntax.control.for_loop
 import syntax.control.if_chain
@@ -35,8 +38,6 @@ import syntax.control.while_loop
 import syntax.decl.dotted_attr_name
 import syntax.decl.starts_type
 import syntax.decl.vis_scope
-import syntax.lexer.scan
-import syntax.lexer.scan_group
 import syntax.list.delimited
 import syntax.parser.Halt
 import syntax.parser.Parser
@@ -133,6 +134,27 @@ fn starts_pattern(kind: TokenKind) bool {
     }
 }
 
+// The bound after the range operator `main`, when one starts there.  In a head a block is the
+// bound only when the body follows it; a block alone is the body, and the range is open, which
+// no head takes.
+fn range_end(p: &mut Parser, main: Tok) Halt!?Node {
+    if not starts_expr(p.peek()) or p.breaks() { return Ok(None) }
+    if not (p.no_struct and p.at(.LBrace)) { return binary_body(p) }
+    let saved = p.mark()
+    let at = p.here()
+    let bound = binary_body(p)?
+    if p.at(.LBrace) and not p.on_new_line() { return Ok(bound) }
+    _ = p.rewind_to(saved, at, false)?
+    p.problem(
+        .UnexpectedToken,
+        main,
+        main,
+        &["an open range is not supported here"],
+        "write both bounds: `a..b`",
+    )?
+    Ok(None)
+}
+
 /// An expression; `None` when none starts at the cursor (the problem is reported).
 pub(package) fn expr_body(p: &mut Parser) Halt!?Node {
     var low: ?Node = None
@@ -141,12 +163,20 @@ pub(package) fn expr_body(p: &mut Parser) Halt!?Node {
         if low is None { return Ok(None) }
     }
     if not is_range(p.peek()) { return Ok(low) }
+    let inclusive = p.at(.DotDotEq)
     let main = p.bump()?
-    let high = if starts_expr(p.peek()) and not p.breaks() { binary_body(p)? } else { None }
-    let range = p.two(.Range, main, low, high)?
-    if is_range(p.peek()) {
-        p.problem_here(.UnexpectedToken, &["a range cannot be chained"], "")?
+    let high = range_end(p, main)?
+    if inclusive and high is None {
+        p.problem(
+            .UnexpectedToken,
+            main,
+            main,
+            &["`..=` needs its last value"],
+            "write `a..=b`, or `a..` up to the end",
+        )?
     }
+    let range = p.two(.Range, main, low, high)?
+    if is_range(p.peek()) { p.problem_here(.UnexpectedToken, &["a range cannot be chained"], "")? }
     Ok(Some(range))
 }
 
@@ -195,6 +225,19 @@ fn top_is_test(p: &Parser) bool {
     if p.top() is Some(node) { p.kind_of(node) == .Is } else { false }
 }
 
+// The operand after the binary operator `op`.  A `??` with nothing after it is reported at the
+// `??`, which is one token and no double `?`.
+fn right_operand(p: &mut Parser, op: Tok, kind: TokenKind) Halt!?Node {
+    if starts_expr(p.peek()) { return cast_operand(p) }
+    if kind != .QuestionQuestion {
+        p.unexpected("an expression")?
+        return Ok(None)
+    }
+    let help = "`??` is one token: to propagate twice write `(x?)?`"
+    p.problem(.UnexpectedToken, op, op, &["expected an expression after `??`"], help)?
+    Ok(None)
+}
+
 // Everything tighter than a range: operands joined by binary operators and `is`.
 fn binary_body(p: &mut Parser) Halt!?Node {
     let ops = p.ops_len()
@@ -211,8 +254,9 @@ fn binary_body(p: &mut Parser) Halt!?Node {
         foreign_operator(p, kind)?
         let chained = reduce(p, ops, if kind == .QuestionQuestion { power + 1 } else { power })?
         if power == COMPARE and (chained or top_is_test(p)) { chained_comparison(p)? }
-        p.push_op(p.bump()?, power)?
-        p.push(cast_operand(p)?)?
+        let op = p.bump()?
+        p.push_op(op, power)?
+        p.push(right_operand(p, op, kind)?)?
     }
     _ = reduce(p, ops, 1)?
     Ok(p.pop())
@@ -257,7 +301,13 @@ fn prefixes(p: &mut Parser) Halt!void {
                 push_prefix(p, kind, 1)?
                 if kind == .RefMut { _ = p.bump()? }
             },
-            .AmpAmp => push_prefix(p, .Ref, 2)?,
+            .AmpAmp => {
+                let inner: NodeKind = if p.kind_at(1) == .KwMut { .RefMut } else { .Ref }
+                let tok = p.bump()?
+                p.push_op(tok, NodeKind.Ref as u8)?
+                p.push_op(tok, inner as u8)?
+                if inner == .RefMut { _ = p.bump()? }
+            },
             _ => break,
         }
     }
@@ -309,11 +359,7 @@ fn suffix(p: &mut Parser, node: Node, first: Tok) Halt!?Node {
             Ok(Some(p.one(.Propagate, main, Some(node))?))
         },
         .LBrace => braces(p, node, first),
-        .KwIn => {
-            let main = p.bump()?
-            let unit = p.nested(.Unit)?
-            Ok(Some(p.two(.InUnit, main, Some(node), unit)?))
-        },
+        .KwIn => Ok(Some(in_unit(p, node)?)),
         _ => Ok(None),
     }
 }
@@ -355,7 +401,7 @@ fn index(p: &mut Parser, target: Node, first: Tok) Halt!Node {
 fn braces(p: &mut Parser, node: Node, first: Tok) Halt!?Node {
     let kind = p.kind_of(node)
     if p.no_struct {
-        if kind != .Field or not group_continues_head(p) { return Ok(None) }
+        if kind != .Field or not method_group_continues_head(p) { return Ok(None) }
         return Ok(Some(brace_call(p, node)?))
     }
     if kind != .Name and kind != .Field and kind != .Call and kind != .BuiltinCall {
@@ -364,36 +410,57 @@ fn braces(p: &mut Parser, node: Node, first: Tok) Halt!?Node {
     Ok(Some(struct_or_group(p, node, first)?))
 }
 
-fn continues_head(kind: TokenKind, text: []u8) bool {
-    kind == .Question or
-        kind == .Dot or
-        kind == .KwAs or
-        kind == .LBrace or
-        binary_power(kind) > 0 or
-        (kind == .Ident and text == "is")
-}
-
-// True when the braces at the cursor are a macro's argument inside a head: they close, the head
-// goes on after them on that line, and its body opens on that line.
-fn group_continues_head(p: &Parser) bool {
-    let bytes = p.source()
-    let group = scan_group(bytes, p.start_of(p.here()))
-    if not group.closed { return false }
-    var next = scan(bytes, group.end, false)
-    let text = bytes.slice(next.start as usize, next.end as usize) ?? ""
-    if next.line_start or not continues_head(next.kind, text) { return false }
-    while next.kind != .Eof and not next.line_start {
-        if next.kind == .LBrace { return true }
-        next = scan(bytes, next.end, next.kind == .Dot)
-    }
-    false
-}
-
-// The braces at the cursor as one raw group: the argument of the call or path `callee`.
+// The braces at the cursor as one group, the argument of the call or path `callee`: raw after a
+// call's `)`, over ordinary tokens after a name or a method path.
 fn brace_call(p: &mut Parser, callee: Node) Halt!Node {
-    let tok = p.bump_group()?
-    let group = p.leaf(.RawGroup, tok)?
-    p.two(.BraceCall, tok, Some(callee), Some(group))
+    let kind = p.kind_of(callee)
+    let group = if kind == .Call or kind == .BuiltinCall {
+        raw_group(p)?
+    } else {
+        code_group(p, false)?
+    }
+    p.two(.BraceCall, p.main_of(group), Some(callee), Some(group))
+}
+
+fn is_number_type(name: []u8) bool {
+    match name {
+        "i8" |
+            "i16" |
+            "i32" |
+            "i64" |
+            "i128" |
+            "isize" |
+            "u8" |
+            "u16" |
+            "u32" |
+            "u64" |
+            "u128" |
+            "usize" |
+            "f32" |
+            "f64" => true,
+        _ => false,
+    }
+}
+
+// `operand in unit`: a unit value or a unit type.  The operand is a number literal or the name
+// of a primitive number type.
+fn in_unit(p: &mut Parser, operand: Node) Halt!Node {
+    let kind = p.kind_of(operand)
+    let fits = kind == .IntLit or
+        kind == .FloatLit or
+        (kind == .Name and is_number_type(p.text_of(p.main_of(operand))))
+    if not fits {
+        let message =
+            "`in` makes a unit value only of a number literal or type, found it after a value"
+        p.problem_here(
+            .UnexpectedToken,
+            &[message],
+            "attach a unit to a variable with `(f64 in m).from(x)`",
+        )?
+    }
+    let main = p.bump()?
+    let unit = p.nested(.Unit)?
+    p.two(.InUnit, main, Some(operand), unit)
 }
 
 // The field initializers of a struct literal up to its `}`; false at the first thing that is
@@ -413,33 +480,29 @@ fn field_inits(p: &mut Parser) Halt!bool {
     Ok(true)
 }
 
-// The braces after `callee` read as a struct literal; when that reading has a problem, as a raw
+// The braces after `callee` read as a struct literal; when that reading has a problem, as a
 // group that keeps the problems.
 fn struct_or_group(p: &mut Parser, callee: Node, first: Tok) Halt!Node {
-    let mark = p.mark()
+    let saved = p.mark()
     let brace = p.here()
     let stack = p.base()
-    let ops = p.ops_len()
     let problems = p.problem_count()
     let open = p.bump()?
     p.push(Some(callee))?
-    let saved = p.no_struct
+    let no_struct = p.no_struct
     p.no_struct = false
     let shaped = field_inits(p)?
-    p.no_struct = saved
+    p.no_struct = no_struct
     let clean = shaped and not p.problems_within(problems, p.start_of(brace), p.end_of(p.here()))
     if clean {
         _ = p.bump()?
         return p.run(.StructLit, open, stack, first)
     }
-    let kept = p.rewind_to(mark, brace, stack, ops)?
+    let kept = p.rewind_to(saved, brace, true)?
     let call = brace_call(p, callee)?
-    p.stash_for(tree_child(p, call), kept)?
+    if p.child_of(call, 1) is Some(group) { p.stash_for(group, kept)? }
     Ok(call)
 }
-
-// The raw group of the `BraceCall` just made: the node before it.
-fn tree_child(p: &Parser, call: Node) Node { Node.try_from(call.raw() - 1) ?? call }
 
 fn raw_string(p: &mut Parser) Halt!Node {
     let main = p.bump()?
@@ -494,12 +557,25 @@ fn builtin(p: &mut Parser) Halt!Node {
     p.two(.Attr, main, Some(args), target)
 }
 
-// `pub [destructure] TYPE`: the visibility of a type's fields for destructuring.
+// `pub [destructure] TYPE`: who may take the type's values apart.  It stands before a struct or
+// enum type, and before `linear`.
 fn vis_type(p: &mut Parser) Halt!Node {
     let main = p.bump()?
     vis_scope(p)?
     if p.word_at(0, "destructure") { _ = p.bump()? }
-    let target = p.nested(.Unary)?
+    let after_linear: u32 = if p.at(.KwLinear) { 1 } else { 0 }
+    let follows = p.kind_at(after_linear)
+    if follows != .KwStruct and follows != .KwEnum {
+        let help = "write `pub destructure struct { .. }` or `pub destructure linear enum { .. }`"
+        p.problem(
+            .UnexpectedToken,
+            main,
+            p.prev(),
+            &["`pub destructure` stands before a struct or enum type"],
+            help,
+        )?
+    }
+    let target = if starts_expr(p.peek()) and not p.breaks() { p.nested(.Unary)? } else { None }
     p.one(.Vis, main, target)
 }
 
@@ -515,33 +591,57 @@ fn quoted(p: &mut Parser) Halt!Node {
         p.unexpected("`{`")?
         return p.one(.Quote, main, None)
     }
-    let tok = p.bump_group()?
-    let group = p.leaf(.RawGroup, tok)?
+    let group = code_group(p, true)?
     p.one(.Quote, main, Some(group))
+}
+
+// A name that starts with a micro sign is a unit symbol: a name nowhere else.
+fn check_name(p: &mut Parser) Halt!void {
+    let text = p.text_at(0)
+    if *(text.get(0) ?? &b'a') < 0x80 { return Ok() }
+    p.problem_here(
+        .InvalidCharacter,
+        &["invalid character `", text.slice(0, 2) ?? "", "` in source"],
+        "",
+    )
+}
+
+fn impl_type(p: &mut Parser) Halt!Node {
+    if not p.in_result {
+        let message = "`impl fn(..)` is only a function's result type, not a parameter's"
+        p.problem_here(
+            .UnexpectedToken,
+            &[message],
+            "take a closure through a bound: `comptime F: fn(A) R, f: F`",
+        )?
+    }
+    let main = p.bump()?
+    let target = p.nested(.Unary)?
+    p.one(.Impl, main, target)
 }
 
 // A name, or a form that starts with a contextual keyword.
 fn word(p: &mut Parser) Halt!?Node {
     let next = p.kind_at(1)
-    if p.word_at(0, "_") { return Ok(Some(p.leaf(.Underscore, p.bump()?)?)) }
-    if p.word_at(0, "select") and
-        not p.no_struct and
-        (next == .LBrace or (p.word_at(1, "biased") and p.kind_at(2) == .LBrace)) {
-        return Ok(Some(select_expr(p)?))
+    if p.word_at(0, "_") {
+        let tok = p.bump()?
+        return Ok(Some(p.leaf(.Underscore, tok)?))
     }
+    let selects = next == .LBrace or (p.word_at(1, "biased") and p.kind_at(2) == .LBrace)
+    if p.word_at(0, "select") and not p.no_struct and selects { return Ok(Some(select_expr(p)?)) }
     if p.word_at(0, "inline") and next == .KwFor { return Ok(Some(for_loop(p)?)) }
-    if p.word_at(0, "impl") and next == .KwFn {
-        let main = p.bump()?
-        let target = p.nested(.Unary)?
-        return Ok(Some(p.one(.Impl, main, target)?))
-    }
+    let impl_follows = next == .KwFn or
+        (p.in_result and starts_type(next) and not p.line_start_at(1))
+    if p.word_at(0, "impl") and impl_follows { return Ok(Some(impl_type(p)?)) }
     if p.word_at(0, "distinct") and not p.line_start_at(1) {
         let options = next == .LParen and p.kind_at(2) == .Dot
         if options or (next != .LParen and next != .LBracket and starts_type(next)) {
             return Ok(Some(distinct_type(p)?))
         }
     }
-    Ok(Some(p.leaf(.Name, p.bump()?)?))
+    check_name(p)?
+    let tok = p.bump()?
+    Ok(Some(p.leaf(.Name, tok)?))
 }
 
 fn literal(p: &mut Parser, kind: NodeKind) Halt!?Node { Ok(Some(p.leaf(kind, p.bump()?)?)) }
