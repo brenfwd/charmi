@@ -1,0 +1,188 @@
+// sema.body.region: `comptime` blocks and the forms that decide at compile time what is checked.
+//
+// Exports, each imported by name (`import sema.body.region.comptime_value`): `comptime_value`,
+// `run_region`, `Folded`.
+//
+// `comptime { .. }` and `comptime EXPR` are checked into a region (`sema.ctx.cx`, REGIONS): a tree of
+// its own whose one function takes nothing and gives the expression's value.  The region is run
+// by the `Evaluator` while the check goes on and the outer tree gets the frozen value as one `Const`
+// (Zig's comptime blocks are the same: evaluated during semantic analysis, left as a value).  The
+// region's function is named by an instance of the checked declaration whose arguments are the
+// region's offset and the error type, which no real instance has; the name is only the key the
+// interpreter finds the function by.
+//
+// `comptime if` evaluates its condition as a region and checks only the branch it picks (6.1).
+// Inside a region, or in a constant (already compile-time code), nothing can be evaluated early:
+// a condition that folded to a `bool` while it was checked picks the branch; any other condition
+// makes the `if` an ordinary one.
+
+import base.id.Run
+import base.stop.Stop
+import sema.body.block.with_default
+import sema.ctx.cx.Cx
+import sema.ctx.cx.Subject
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Mode
+import sema.ctx.expect.Why
+import sema.ctx.frames.BodyFrame
+import sema.pattern.site.condition
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import sema.tt.tree.Body
+import syntax.tree.Node
+import syntax.view.IfView
+import types.key.BOOL
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.FnKey
+import types.key.FnValue
+import types.key.InstanceKey
+import types.key.IntValue
+import types.key.TypeId
+import types.key.VOID
+import types.key.ValueId
+
+/// `comptime ..` at `at`, converted to `want`: a block, an `if` or an expression evaluated now.
+pub fn comptime_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(inner) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
+    if cx.mode().is_template() { return Err(cx.unimplemented("compile-time code in a template")) }
+    match cx.source().syntax.kind(inner) {
+        .If => comptime_if(cx, at, inner, want),
+        .Match => Err(cx.unimplemented("`comptime match`")),
+        .For => Err(cx.unimplemented("`comptime for`")),
+        _ => block_value(cx, at, inner, want),
+    }
+}
+
+// `comptime { .. }`: one region, its value a constant of the outer tree.
+fn block_value(@noescape cx: &mut Cx, at: Node, inner: Node, want: Expect) Stop!NodeId {
+    // Code that runs at compile time anyway needs no region of its own.
+    if cx.in_region() or cx.mode() == Mode.Const { return cx.value(inner, want) }
+    let Some(found) = run_region(cx, at, inner, want, .Block)? else { return cx.error_node(at) }
+    let made = cx.node(found.ty, at, .Const(Const { value: found.value, decl: None }))?
+    cx.convert(made, want)
+}
+
+/// A region's frozen result and the type it was checked at.
+pub const Folded = struct {
+    pub ty: TypeId,
+    pub value: ValueId,
+}
+
+/// The value of `inner`, checked against `want` into a region and run; `None` when its check or
+/// its evaluation failed (reported).  `at` keys the region: one run per generation of the
+/// compile-time bindings.
+pub fn run_region(
+    @noescape cx: &mut Cx,
+    at: Node,
+    inner: Node,
+    want: Expect,
+    subject: Subject,
+) Stop!?Folded {
+    cx.enter_region(subject)?
+    cx.enter_body(BodyFrame.init(Expect.infer(), .Plain, None))?
+    var root = cx.value(inner, want)?
+    if want.ty is None { root = with_default(cx, root)? }
+    _ = cx.leave_body()?
+    let ty = cx.tree().ty(root)
+    let main = Body {
+        name: region_name(cx, at, ty)?,
+        params: Run(LocalId).empty(),
+        result: ty,
+        root,
+        closure: None,
+    }
+    match cx.leave_region(at, main)? {
+        .Value(value) => Ok(Some(Folded { ty, value })),
+        .Failed => Ok(None),
+    }
+}
+
+// The function reference the region at `at` runs as: nullary, of the result type `ty`.
+fn region_name(cx: &Cx, at: Node, ty: TypeId) Stop!ValueId {
+    let host = cx.host()
+    let offset = cx.source().syntax.offset_in_item(at)
+        ?? return Err(cx.ctx().bug("body: a region outside its item"))
+    let number = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue {
+        ty: COMPTIME_INT,
+        bits: offset as u128
+    }))?
+    let unused = host.pool.intern_value(cx.ctx(), host.decls, .Type(ERROR))?
+    let home = match cx.item() {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
+    let id = host.pool.intern_instance(host.decls, InstanceKey {
+        template: home,
+        args: &[number, unused]
+    })?
+    let signature = host.pool.intern_type(cx.ctx(), host.decls, .Fn(FnKey {
+        params: &[],
+        result: ty,
+        conv: .Charmi,
+        variadic: false
+    }))?
+    host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue {
+        ty: signature,
+        target: .Instance(id)
+    }))
+}
+
+// `comptime if cond { .. } else ..` and its `else if` links: only the taken branch is checked.
+fn comptime_if(@noescape cx: &mut Cx, at: Node, first: Node, want: Expect) Stop!NodeId {
+    var link = first
+    loop {
+        let Some((cond_at, then_at, written_else)) = if_parts(cx, link) else {
+            return cx.error_node(at)
+        }
+        let Some(taken) = decide(cx, cond_at)? else {
+            return if cx.in_region() or cx.mode() == Mode.Const {
+                cx.value(link, want)
+            } else {
+                cx.error_node(at)
+            }
+        }
+        if taken { return cx.value(then_at, want) }
+        let Some(otherwise) = written_else else { return empty(cx, at, want) }
+        if cx.source().syntax.kind(otherwise) != .If { return cx.value(otherwise, want) }
+        link = otherwise
+    }
+}
+
+// The condition, the block and the `else` of the `if` at `at`.
+fn if_parts(cx: &Cx, at: Node) ?(Node, Node, ?Node) {
+    let view = IfView.from(cx.source().syntax, at)?
+    Some((view.condition()?, view.then()?, view.otherwise()))
+}
+
+// The `if` that has no branch to take is `void`.
+fn empty(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let host = cx.host()
+    let unit = host.pool.intern_value(cx.ctx(), host.decls, .Zst(VOID))?
+    let made = cx.node(VOID, at, .Const(Const { value: unit, decl: None }))?
+    cx.convert(made, want)
+}
+
+// Whether the condition at `cond_at` holds, known now; `None` when it failed (reported) or, in code
+// that cannot evaluate it early, is not a constant.
+fn decide(@noescape cx: &mut Cx, cond_at: Node) Stop!?bool {
+    let want = Expect.init(BOOL, Why.rule(.Cond))
+    if cx.in_region() or cx.mode() == Mode.Const {
+        let cond = condition(cx, cond_at)?
+        let .Const(known) = cx.tree().node(cond) else { return Ok(None) }
+        return Ok(bool_of(cx, known.value))
+    }
+    let Some(found) = run_region(cx, cond_at, cond_at, want, .IfCondition)? else {
+        return Ok(None)
+    }
+    Ok(bool_of(cx, found.value))
+}
+
+// The `bool` a frozen value is.
+fn bool_of(cx: &Cx, value: ValueId) ?bool {
+    match cx.host().pool.value_key(value) {
+        .Bool(held) => Some(held),
+        _ => None,
+    }
+}
