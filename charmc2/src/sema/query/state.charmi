@@ -1,0 +1,240 @@
+// sema.query.state: the records behind the engine: one per node, per running computation, per job.
+//
+// Exports: nothing outside `sema/query`.
+//
+// A node's state word (first field of its cell, in the query's own array):
+//
+//     Empty            nothing is computing it.  Its record's colour says whether it is known to be
+//                      valid in this generation without its value being in memory.
+//     Running          one job is validating or computing it; the record's `claim` is the address
+//                      of that job's frame
+//     Member(group)    its computation was abandoned because it is on a cycle; it gets its result
+//                      when the cycle is closed
+//     Done             the value is in the cell and the record is published
+//
+// The record of a node is published by one store of its colour: Green (the fingerprint is the one
+// of the previous generation's record, or of the saved table's) or Red (it is not, or there was no
+// previous record).  Before that store only the job that claimed the node writes the record; after
+// it nobody does.
+
+import base.hash.Fingerprint
+import base.stop.Stop
+import diag.diagnostic.Diagnostic
+import sema.query.decl.Node
+import sema.query.slots.zeroed
+import std.heap
+import std.sync.Atomic
+import std.testing
+
+/// The low bits of a state word.
+pub(package) const TAG: u64 = 3
+pub(package) const EMPTY: u64 = 0
+pub(package) const RUNNING: u64 = 1
+pub(package) const MEMBER: u64 = 2
+pub(package) const DONE: u64 = 3
+/// A `Member` word holds its group's number above this many bits.
+pub(package) const GROUP_SHIFT: u32 = 32
+
+/// The colours of a record.
+pub(package) const UNKNOWN: u8 = 0
+pub(package) const GREEN: u8 = 1
+pub(package) const RED: u8 = 2
+
+/// Record flag: every later session computes the node again instead of verifying it (a member of
+/// a cycle; diagnostics with absolute positions).
+pub(package) const RERUN: u8 = 1
+/// Record flag: the node's value is in the loaded table and has not been read from it yet.
+pub(package) const LOADABLE: u8 = 2
+
+/// What a generation knows of a node besides its value.  56 bytes.
+pub(package) const Record = struct {
+    /// Of the value; valid once the colour is known.
+    pub mut fingerprint: Fingerprint,
+    /// The address of the nodes its computation asked for, each once, in first-ask order.
+    pub mut reads: usize,
+    /// How many.
+    pub mut reads_len: u32,
+    /// The first group of its diagnostics plus one; 0: none.
+    pub mut diags: u32,
+    /// The frame of the job that runs it; 0: nobody.
+    pub claim: Atomic(usize),
+    /// The future its waiters sleep on, plus one; 0: nobody waits.
+    pub future: Atomic(u32),
+    /// With a loaded table: its record there plus one; 0: not looked up; `NO_PAST`: it has none.
+    pub past: Atomic(u32),
+    /// The session memory its computation took.
+    pub mut bytes: u32,
+    /// `UNKNOWN`, `GREEN` or `RED`.
+    pub colour: Atomic(u8),
+    /// `RERUN`, `LOADABLE`.
+    pub mut flags: u8,
+}
+
+/// `Record.past` of a node the loaded table does not have.
+pub(package) const NO_PAST: u32 = u32.MAX
+
+/// Frame flag: the computation is on a cycle; its `get`s fail with `Abandoned`.
+pub(package) const ABANDONED: u32 = 1
+/// Frame flag: the lowest member of its cycle: the cycle is closed when it ends.
+pub(package) const ROOT: u32 = 2
+/// Frame flag: it runs a `recover` function.
+pub(package) const RECOVER: u32 = 4
+
+/// One running computation of a job.  A frame never moves; other jobs reach it through a record's
+/// claim and read its atomic fields.  64 bytes.
+pub(package) const Frame = struct {
+    /// The node it produces.
+    pub node: Atomic(u32),
+    /// The node it is asking for, when that one had to be computed or waited for; 0: none yet.
+    pub asking: Atomic(u32),
+    /// The job that runs it (`JobId.raw()`).
+    pub job: Atomic(u64),
+    /// The address of the `Local` it belongs to: how a job recognises its own frames.
+    pub mut owner: usize,
+    /// Its depth on the job's stack.
+    pub mut index: u32,
+    /// `ABANDONED`, `ROOT`, `RECOVER`.
+    pub mut flags: u32,
+    /// The cycle it is on, when abandoned or recovering.
+    pub mut group: u32,
+    /// Where its reads start on the job's read stack.
+    pub mut reads_start: u32,
+    /// The job's session memory in use when it started.
+    pub mut used_start: u64,
+    /// The bytes already charged to finished computations of the job when it started.
+    pub mut charged_start: u64,
+    /// The first and last group of the diagnostics handed over, plus one; 0: none.
+    pub mut diags_first: u32,
+    pub mut diags_last: u32,
+}
+
+/// The diagnostics of one `Buf` handed to the engine, in session memory.
+pub(package) const Kept = struct {
+    /// The declaration the positions are relative to.
+    pub mut decl: ?Fingerprint,
+    /// The diagnostics, in report order.
+    pub mut items: []Diagnostic,
+    /// The next group of the same result, plus one; 0: the last.
+    pub mut next: u32,
+    /// Whether a position is absolute: such a result is never reused.
+    pub mut absolute: bool,
+}
+
+/// A cycle: the nodes on it, the root first, each asking for the next and the last for the root.
+pub(package) const Group = struct {
+    /// The address of the nodes' numbers, in session memory.
+    pub chain: usize,
+    /// How many.
+    pub len: u32,
+}
+
+/// Frames per chunk of a job's stack, and the chunks a job can have.
+pub(package) const CHUNK_FRAMES: u32 = 256
+pub(package) const CHUNKS: usize = 512
+/// The deepest stack the chunk directory can hold.
+pub(package) const MAX_DEPTH: u32 = 131072
+
+/// What one job counted; added to the generation's totals when the job's `Db` is finished.
+pub(package) const Tally = struct {
+    pub computed: u64 = 0,
+    pub reused: u64 = 0,
+    pub loaded: u64 = 0,
+    pub recovered: u64 = 0,
+    pub waits: u64 = 0,
+}
+
+/// A job's state in the engine: its stack of frames, the reads of the frames, its session arena.
+/// It lives in a block of its own that the core lends to one `Db` at a time.
+pub(package) const Local = struct {
+    /// The generation, the job and the host of the `Db` that holds it, as addresses.
+    pub gen: usize,
+    pub job: usize,
+    pub host: usize,
+    /// The addresses of the frame chunks mapped so far.
+    pub chunks: [CHUNKS]usize,
+    /// Frames in use, and the address of the top one (0: none).
+    pub depth: u32,
+    pub top: usize,
+    /// Frames pushed since the stack segment was last renewed.
+    pub on_segment: u32,
+    /// The read stack: `reads_len` node numbers of `reads_cap` at `reads`.
+    pub reads: usize,
+    pub reads_len: u32,
+    pub reads_cap: u32,
+    /// The address of the job's arena of session memory.
+    pub arena: usize,
+    /// Session bytes charged to finished computations.
+    pub charged: u64,
+    /// The address of `VIEW_BYTES` bytes that hold a copy of the `Db` using this job state.
+    pub view: usize,
+    /// The arena's bytes in use when the current `Db` took the job state.
+    pub used_at_lend: u64,
+    pub tally: Tally,
+}
+
+/// The size of the block a job state keeps for its `Db`'s copy.
+pub(package) const VIEW_BYTES: usize = 64
+
+/// A fresh job state with an empty arena.
+pub(package) fn new_local() Stop!*mut Local {
+    let block = zeroed(Local, 1)?
+    let arena = heap.page().alloc(heap.Arena, 1) else |_| {
+        // SAFETY: the block allocated just above.
+        unsafe { heap.page().free(Local, block, 1) }
+        return Err(.OutOfMemory)
+    }
+    let made = heap.Arena.init(heap.page()) else |_| {
+        // SAFETY: the two blocks allocated just above.
+        unsafe {
+            heap.page().free(heap.Arena, arena, 1)
+            heap.page().free(Local, block, 1)
+        }
+        return Err(.OutOfMemory)
+    }
+    // SAFETY: both blocks are fresh; an address is a pointer's bits.
+    unsafe {
+        arena.write(made)
+        (*block).arena = @bit_cast(usize, arena)
+    }
+    Ok(block)
+}
+
+/// Frees a job state, its stacks and its arena: every result that points into the arena is gone.
+pub(package) fn free_local(local: *mut Local) void {
+    // SAFETY: the core frees a local once, when no `Db` holds it and no generation is left.
+    unsafe {
+        for chunk in (*local).chunks {
+            if chunk != 0 {
+                heap.page().free(Frame, @bit_cast(*mut Frame, chunk), CHUNK_FRAMES as usize)
+            }
+        }
+        if (*local).reads != 0 {
+            heap.page().free(u32, @bit_cast(*mut u32, (*local).reads), (*local).reads_cap as usize)
+        }
+        if (*local).view != 0 {
+            heap.page().free(u8, @bit_cast(*mut u8, (*local).view), VIEW_BYTES)
+        }
+        let arena = @bit_cast(*mut heap.Arena, (*local).arena)
+        arena.read().deinit()
+        heap.page().free(heap.Arena, arena, 1)
+        heap.page().free(Local, local, 1)
+    }
+}
+
+/// The node a frame or a record names, `None` for 0.
+pub(package) fn node_of(number: u32) ?Node { Node.from_number(number) }
+
+test "the sizes the module states" {
+    testing.expect_eq(56usize, Record.size)?
+    testing.expect_eq(64usize, Frame.size)?
+}
+
+test "a job state is made empty and freed" {
+    let local = new_local()?
+    // SAFETY: the block is fresh and this test is its only user.
+    unsafe {
+        testing.expect_eq(0u32, (*local).depth)?
+        expect (*local).arena != 0
+    }
+    free_local(local)
+}

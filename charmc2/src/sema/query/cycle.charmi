@@ -1,0 +1,328 @@
+// sema.query.cycle: queries that ask for themselves.
+//
+// Exports, each imported by name (`import sema.query.cycle.Cycle`): `Cycle`.
+//
+// A cycle is found by the `get` that closes it: the node asked for is running on the asker's own
+// stack, or the job pool says that the waits lead back to the asker.  Every computation on the
+// cycle is then abandoned: its `get` returns `Stop.Abandoned`, which it propagates, frame by frame
+// down to the lowest member on each stack.  A member that has unwound is parked (`Member`); the
+// root, the member whose frame is the last to unwind, closes the cycle: it runs `Q.recover` for
+// every member and publishes them together.  So a member's result is what `recover` returns and
+// nothing else, whichever member was asked for first and whatever the workers' timing.
+//
+// The chain.  A computation's `get`s up to its first one into a cycle do not depend on timing,
+// so the cycle found is the same one from every entry point; `recover` sees it rotated to start
+// at the member with the least stable key.  A query that wants one diagnostic per cycle reports
+// when it is at position 0.
+//
+// `recover` may `get` anything that is not on its cycle (its reads are recorded as the member's);
+// asking for a member, or for something that needs one, is an internal error.  Members are
+// computed again in every later generation: whether a cycle exists is not a function of what
+// `recover` read.
+
+import base.hash.Fingerprint
+import base.stop.Stop
+import base.table.AppendTable
+import sema.query.asker.Asker
+import sema.query.decl.KeyId
+import sema.query.decl.Node
+import sema.query.gen.Gen
+import sema.query.past.past_of
+import sema.query.saved.stable_key
+import sema.query.state.ABANDONED
+import sema.query.state.DONE
+import sema.query.state.EMPTY
+import sema.query.state.Frame
+import sema.query.state.GROUP_SHIFT
+import sema.query.state.Group
+import sema.query.state.MEMBER
+import sema.query.state.RECOVER
+import sema.query.state.RERUN
+import sema.query.state.ROOT
+import sema.query.state.Record
+import std.sync.Atomic
+
+/// A cycle, as the `recover` function of one of its members sees it.
+pub const Cycle = struct {
+    gen: &Gen,
+    links: []u32,
+    at: usize,
+
+    /// How many queries are on the cycle.
+    pub fn len(self: &Cycle) usize { self.links.len }
+
+    /// The place of the member being recovered: link `position()` asks for link `position() + 1`,
+    /// the last for link 0.  Link 0 is the member with the least stable key.
+    pub fn position(self: &Cycle) usize { self.at }
+
+    /// The name of the query of link `i`.
+    pub fn name(self: &Cycle, i: usize) []u8 {
+        let Some(node) = self.node(i) else { return "" }
+        match self.gen.ops_of(node) {
+            Some(ops) => ops.name,
+            None => "",
+        }
+    }
+
+    /// The key of link `i` when it is a `Q`.
+    pub fn key(self: &Cycle, comptime Q: type, i: usize) ?&Q.Key {
+        let node = self.node(i)?
+        if node.slot() != Q.SLOT { return None }
+        let address = self.gen.shared().keys_of(Q.SLOT)
+        if address == 0 { return None }
+        // SAFETY: the address of the key table the core made for the query in this slot.
+        let keys = unsafe { &*@bit_cast(*AppendTable(Q.Key, KeyId), address) }
+        keys.try_get(KeyId.try_from(node.key())?)
+    }
+
+    fn node(self: &Cycle, i: usize) ?Node { Node.from_number(*self.links.get(i)?) }
+}
+
+// The frames of `asker` from `lowest` to the top are on a cycle: marks them abandoned.  A frame
+// that runs a `recover` cannot be on a cycle.
+fn abandon(asker: &Asker, lowest: u32, group: u32, root: bool) Stop!void {
+    for index in lowest..asker.depth() {
+        let frame = asker.frame_at(index)?
+        // SAFETY: a frame of this job's stack.
+        unsafe {
+            if (*frame).flags & RECOVER != 0 {
+                return Err(
+                    asker
+                        .ctx()
+                        .bug("the recovery of a cycle asked for something that needs the cycle"),
+                )
+            }
+        }
+    }
+    for index in lowest..asker.depth() {
+        let frame = asker.frame_at(index)?
+        // SAFETY: a frame of this job's stack.
+        unsafe {
+            (*frame).flags |= if root and index == lowest { ABANDONED | ROOT } else { ABANDONED }
+            (*frame).group = group
+        }
+    }
+    Ok()
+}
+
+// Records the cycle whose nodes are `others` followed by the asker's frames from `lowest` up; its
+// number.
+fn record_group(asker: &Asker, others: []u32, lowest: u32) Stop!u32 {
+    let own = (asker.depth() - lowest) as usize
+    let len = others.len + own
+    let block = asker.keep().alloc(u32, len)?
+    // SAFETY: the block has room for `len` numbers; the frames are this job's.
+    unsafe {
+        for (at, number) in others.enumerate() { block.add(at).write(number) }
+        for offset in 0..own {
+            let frame = asker.frame_at(lowest + offset.truncate(u32))?
+            block.add(others.len + offset).write((*frame).node.load(.Relaxed))
+        }
+        asker.gen().add_group(Group { chain: @bit_cast(usize, block), len: len.truncate(u32) })
+    }
+}
+
+/// The asker's computation asked for the node of its own frame `index`: the frames from there up
+/// are a cycle, whose root is that frame.  Always an error: `Abandoned`.
+pub(package) fn on_stack(asker: &Asker, index: u32) Stop!void {
+    let group = record_group(asker, &[], index)?
+    abandon(asker, index, group, true)?
+    Err(.Abandoned)
+}
+
+/// The pool says that the waits for `target`, which another job runs, lead back to the asker.
+/// Follows what each running node is asking for from `target` round to the asker's stack: that is
+/// the cycle, and `target` its root.  `Abandoned`; or `Ok` when the state of `target` is no longer
+/// `word`, so the report was about a wait that is over.
+pub(package) fn across(asker: &Asker, target: Node, state: &Atomic(u64), word: u64) Stop!void {
+    defer var others = List(u32).init(asker.ctx().alloc())
+    let Some(lowest) = follow(asker, target, &mut others)? else {
+        if state.load(.Acquire) != word { return Ok() }
+        return Err(asker.ctx().bug("the chain of a cycle across jobs could not be followed"))
+    }
+    let group = record_group(asker, others.as_slice(), lowest)?
+    abandon(asker, lowest, group, false)?
+    Err(.Abandoned)
+}
+
+// Collects in `others` the nodes from `target` on, each the one the previous is asking for, up to
+// the first that runs on the asker's own stack: the index of that frame.  `None` when the links
+// do not lead there.
+fn follow(asker: &Asker, target: Node, others: &mut List(u32)) Stop!?u32 {
+    let gen = asker.gen()
+    var number = target.number()
+    // A cycle has at most as many nodes as the deepest stacks of all jobs together; the bound only
+    // ends a walk over links that changed underneath it.
+    for _ in 0..gen.shared().limits.depth {
+        let Some(node) = Node.from_number(number) else { return Ok(None) }
+        let Some(record) = gen.peek_record(node) else { return Ok(None) }
+        // SAFETY: the claim is atomic; a frame is never unmapped while the generation lives, and
+        // the fields read are atomic or written before the claim is stored.
+        unsafe {
+            let address = (*record).claim.load(.Acquire)
+            if address == 0 { return Ok(None) }
+            let frame = @bit_cast(*mut Frame, address)
+            if (*frame).node.load(.Acquire) != number { return Ok(None) }
+            if (*frame).owner == @bit_cast(usize, asker.local) { return Ok(Some((*frame).index)) }
+            others.push(number)?
+            number = (*frame).asking.load(.Acquire)
+        }
+    }
+    Ok(None)
+}
+
+/// `node` is parked as a member of the cycle in `word`.  When the asker's computation is on that
+/// cycle it is abandoned too (`Abandoned`); otherwise the asker waits until the cycle is closed.
+pub(package) fn attend_member(
+    asker: &Asker,
+    node: Node,
+    state: &Atomic(u64),
+    record: *mut Record,
+    word: u64,
+) Stop!void {
+    let gen = asker.gen()
+    let group = (word >> GROUP_SHIFT).truncate(u32)
+    let chain = gen.chain(group)
+    if asker.top() is Some(top) {
+        // SAFETY: a frame of this job's stack.
+        let (flags, own_group, index, number) = unsafe {
+            ((*top).flags, (*top).group, (*top).index, (*top).node.load(.Relaxed))
+        }
+        if flags & RECOVER != 0 and own_group == group {
+            return Err(asker.ctx().bug("the recovery of a cycle asked for a member of the cycle"))
+        }
+        if contains(chain, number) {
+            let lowest = lowest_member(asker, chain, index)?
+            let root = asker.frame_at(lowest)?
+            // SAFETY: a frame of this job's stack.
+            let is_root = unsafe { (*root).node.load(.Relaxed) } == *(chain.get(0) ?? &0)
+            abandon(asker, lowest, group, is_root)?
+            return Err(.Abandoned)
+        }
+    }
+    // Not on the cycle: its root's job closes it and settles the future.
+    asker.sleep_on(node, state, record, word, 0, root_job(gen, chain))
+}
+
+fn contains(chain: []u32, number: u32) bool {
+    for member in chain { if member == number { return true } }
+    false
+}
+
+// The lowest frame, from `top` down, whose node is on `chain`: the cycle's frames on one stack are
+// next to each other.
+fn lowest_member(asker: &Asker, chain: []u32, top: u32) Stop!u32 {
+    var lowest = top
+    while lowest > 0 {
+        let below = asker.frame_at(lowest - 1)?
+        // SAFETY: a frame of this job's stack.
+        if not contains(chain, unsafe { (*below).node.load(.Relaxed) }) { break }
+        lowest -= 1
+    }
+    Ok(lowest)
+}
+
+// The job that runs the root of `chain`: 0 when the root has no frame at the moment.
+fn root_job(gen: &Gen, chain: []u32) u64 {
+    let Some(root) = Node.from_number(*(chain.get(0) ?? &0)) else { return 0 }
+    let Some(record) = gen.peek_record(root) else { return 0 }
+    // SAFETY: as in `follow`.
+    unsafe {
+        let address = (*record).claim.load(.Acquire)
+        if address == 0 { return 0 }
+        (*@bit_cast(*mut Frame, address)).job.load(.Acquire)
+    }
+}
+
+/// The root of cycle `group` has unwound: runs `recover` for every member, then publishes them.
+pub(package) fn close(asker: &Asker, group: u32) Stop!void {
+    let gen = asker.gen()
+    let chain = gen.chain(group)
+    // The root is parked like the others while the recoveries run: asking for it is asking for a
+    // member.
+    if Node.from_number(*(chain.get(0) ?? &0)) is Some(root) {
+        gen.state(root)?.store(MEMBER | (group as u64) << GROUP_SHIFT, .Release)
+    }
+    defer var links = List(u32).init(asker.ctx().alloc())
+    rotate(asker, chain, &mut links)?
+    let recovered = recover_all(asker, group, links.as_slice())
+    for number in chain {
+        let Some(node) = Node.from_number(number) else { continue }
+        let record = gen.record(node)?
+        match recovered {
+            Ok(_) => {
+                gen.state(node)?.store(DONE, .Release)
+                asker.wake(record)
+            },
+            Err(e) => {
+                gen.state(node)?.store(EMPTY, .Release)
+                asker.fail(record, e)
+            },
+        }
+    }
+    recovered
+}
+
+// `chain` into `links`, starting at the member with the least stable key.
+fn rotate(asker: &Asker, chain: []u32, links: &mut List(u32)) Stop!void {
+    var start: usize = 0
+    var least: ?Fingerprint = None
+    defer var bytes = List(u8).init(asker.ctx().alloc())
+    for (at, number) in chain.enumerate() {
+        let node = Node.from_number(number) ?? return Err(.Bug)
+        let ops = asker.gen().ops_of(node) ?? return Err(.Bug)
+        bytes.clear()
+        // The query's name first: two queries may write the same key bytes.
+        bytes.extend_from_slice(ops.name)?
+        bytes.push(0)?
+        ops.save_key(*asker, node.key(), &mut bytes)?
+        let stable = stable_key(bytes.as_slice())
+        if least is Some(have) and not stable.precedes(&have) { continue }
+        least = Some(stable)
+        start = at
+    }
+    for offset in 0..chain.len {
+        if chain.get((start + offset) % chain.len.max(1)) is Some(number) { links.push(*number)? }
+    }
+    Ok()
+}
+
+// Runs `recover` for each member, in the order of `links`, and publishes its record.
+fn recover_all(asker: &Asker, group: u32, links: []u32) Stop!void {
+    let gen = asker.gen()
+    for (at, number) in links.enumerate() {
+        let node = Node.from_number(number) ?? return Err(.Bug)
+        let ops = gen.ops_of(node) ?? return Err(.Bug)
+        let record = gen.record(node)?
+        let frame = asker.push(node, RECOVER, group)?
+        // SAFETY: the record of a parked member is the closing job's; the field is atomic.
+        unsafe { (*record).claim.store(@bit_cast(usize, frame), .Release) }
+        let cycle = Cycle { gen, links, at }
+        let made = recover_one(asker, node, record, frame, &cycle)
+        asker.pop()
+        // SAFETY: as above.
+        unsafe { (*record).claim.store(0, .Release) }
+        made?
+        _ = ops
+    }
+    Ok()
+}
+
+fn recover_one(
+    asker: &Asker,
+    node: Node,
+    record: *mut Record,
+    frame: *mut Frame,
+    cycle: &Cycle,
+) Stop!void {
+    let ops = asker.gen().ops_of(node) ?? return Err(.Bug)
+    let was = match past_of(asker, node, record)? {
+        Some(known) => Some(known.fingerprint),
+        None => None,
+    }
+    let fingerprint = ops.recover(*asker, node.key(), cycle)?
+    asker.publish(record, frame, fingerprint, was, RERUN)?
+    // SAFETY: the job state is this job's.
+    unsafe { (*asker.local).tally.recovered += 1 }
+    Ok()
+}

@@ -1,0 +1,449 @@
+// sema.query.toy: toy queries (arithmetic over a dependency graph) and the unit tests of the engine
+// that use them.  Nothing here is part of the compiler.
+//
+// The host is a `World`: inputs (numbers) and formulas.  `Leaf(i)` is an input, a `Volatile`
+// query; `Calc(n)` evaluates formula `n` over leaves and other formulas (`.Value`); `Twice(n)` is
+// `Calc(n) * 2` (`.Proof`); `Trail(n)` is the list of what formula `n` read, a result that points
+// into session memory.  The world counts how often each compute function ran for each key.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.symbols.Symbols
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import jobs.pool.Config
+import jobs.pool.Pool
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.decl.Store
+import sema.query.engine.Engine
+import sema.query.slots.Slots
+import std.str.fmt
+import std.sync.Atomic
+import std.testing
+import std.time
+import std.time.Clock
+
+/// The key of every toy query: a number.
+pub const Id = struct {
+    pub n: u32,
+
+    pub fn hash(self: &Id) u64 { (self.n as u64 +% 1) *% 0x9E3779B97F4A7C15 }
+
+    pub fn eql(self: &Id, other: &Id) bool { self.n == other.n }
+}
+
+/// What a formula reads.
+pub const Ref = enum {
+    Leaf(u32),
+    Calc(u32),
+}
+
+/// One formula: the sum of what it reads, times `scale`, modulo `modulo` when that is not 0.
+pub const Formula = struct {
+    pub reads: []Ref,
+    pub scale: u64 = 1,
+    pub modulo: u64 = 0,
+    /// Reports a warning when the value is odd.
+    pub warns: bool = false,
+}
+
+/// The value `recover` gives a formula on a cycle.
+pub const ON_CYCLE: u64 = 0xC1C1E
+
+// How many compute counters a world has per query.
+const COUNTED: u32 = 1 << 16
+
+/// The host of the toy queries.
+pub const World = linear struct {
+    pub inputs: List(u64),
+    pub formulas: List(Formula),
+    leaf_runs: Slots(Atomic(u32)),
+    calc_runs: Slots(Atomic(u32)),
+    recoveries: Atomic(u32),
+    /// Set by a test: a `Calc` that sees it set after its first read cancels the session.
+    pub cancel_at: ?u32,
+    pub cancel: &Atomic(bool),
+    pub gets_after_cancel: Atomic(u32),
+
+    pub fn init(alloc: Allocator, cancel: &Atomic(bool)) World {
+        World {
+            inputs: List(u64).init(alloc),
+            formulas: List(Formula).init(alloc),
+            leaf_runs: Slots(Atomic(u32)).init(),
+            calc_runs: Slots(Atomic(u32)).init(),
+            recoveries: Atomic(u32).init(0),
+            cancel_at: None,
+            cancel,
+            gets_after_cancel: Atomic(u32).init(0),
+        }
+    }
+
+    pub fn deinit(self: World) void {
+        let World {
+            inputs,
+            formulas,
+            leaf_runs,
+            calc_runs,
+            recoveries,
+            cancel_at: _,
+            cancel: _,
+            gets_after_cancel,
+        } = self
+        inputs.deinit()
+        formulas.deinit()
+        leaf_runs.deinit()
+        calc_runs.deinit()
+        recoveries.deinit()
+        gets_after_cancel.deinit()
+    }
+
+    fn counted(runs: &Slots(Atomic(u32)), n: u32) u32 {
+        // SAFETY: the slot is an atomic of this world.
+        if runs.peek(n % COUNTED) is Some(slot) { unsafe { (*slot).load(.Relaxed) } } else { 0 }
+    }
+
+    fn count(runs: &Slots(Atomic(u32)), n: u32) Stop!void {
+        let slot = runs.at(n % COUNTED)?
+        // SAFETY: the slot is an atomic of this world.
+        unsafe { _ = (*slot).fetch_add(1, .Relaxed) }
+        Ok()
+    }
+
+    /// How often `Leaf(n)` and `Calc(n)` were computed, and how many recoveries ran.
+    pub fn leaf_runs_of(self: &World, n: u32) u32 { World.counted(&self.leaf_runs, n) }
+    pub fn calc_runs_of(self: &World, n: u32) u32 { World.counted(&self.calc_runs, n) }
+    pub fn recovered(self: &World) u32 { self.recoveries.load(.Relaxed) }
+
+    /// The sum of `calc_runs_of` over every formula.
+    pub fn calc_runs_total(self: &World) u64 {
+        var total: u64 = 0
+        for n in 0..self.formulas.len() { total += self.calc_runs_of(n.truncate(u32)) as u64 }
+        total
+    }
+}
+
+fn number_bytes(n: u64) [8]u8 {
+    var bytes = [0u8] ** 8
+    var rest = n
+    for at in 0usize..8 {
+        bytes[at] = (rest & 0xFF).truncate(u8)
+        rest >>= 8
+    }
+    bytes
+}
+
+fn number_of(bytes: []u8) ?u64 {
+    if bytes.len != 8 { return None }
+    var n: u64 = 0
+    for (at, byte) in bytes.enumerate() { n |= (byte as u64) << (at.truncate(u32) * 8) }
+    Some(n)
+}
+
+fn fingerprint_of(n: u64) Fingerprint {
+    var hasher = Hasher.init()
+    hasher.update_u64(n)
+    hasher.finish()
+}
+
+fn save_id(key: &Id, out: &mut List(u8)) Stop!void {
+    out.extend_from_slice(&number_bytes(key.n as u64))?
+    Ok()
+}
+
+fn load_id(bytes: []u8) ?Id {
+    let n = u32.try_from(number_of(bytes)?)?
+    Some(Id { n })
+}
+
+/// An input of the world.
+pub const Leaf = struct {
+    pub const Key = Id
+    pub const Result = u64
+    pub const NAME: []u8 = "leaf"
+    pub const SLOT: usize = 0
+    pub const STORE: Store = .Volatile
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(world: &World, result: &u64) Fingerprint {
+        _ = world
+        fingerprint_of(*result)
+    }
+    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+        _ = world
+        save_id(key, out)
+    }
+    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+        let Some(id) = load_id(bytes) else { return Ok(None) }
+        // An input that was removed names nothing.
+        Ok(if (id.n as usize) < world.inputs.len() { Some(id) } else { None })
+    }
+    pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop!u64 {
+        _ = db
+        _ = key
+        _ = cycle
+        Err(.Bug)
+    }
+}
+
+pub fn leaf(db: &Db(World), key: &Id) Stop!u64 {
+    let world = db.host()
+    World.count(&world.leaf_runs, key.n)?
+    Ok(*(world.inputs.get(key.n as usize) ?? &0))
+}
+
+/// The value of a formula.
+pub const Calc = struct {
+    pub const Key = Id
+    pub const Result = u64
+    pub const NAME: []u8 = "calc"
+    pub const SLOT: usize = 1
+    pub const STORE: Store = .Value
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(world: &World, result: &u64) Fingerprint {
+        _ = world
+        fingerprint_of(*result)
+    }
+    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+        _ = world
+        save_id(key, out)
+    }
+    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+        let Some(id) = load_id(bytes) else { return Ok(None) }
+        Ok(if (id.n as usize) < world.formulas.len() { Some(id) } else { None })
+    }
+    pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop!u64 {
+        _ = db.host().recoveries.fetch_add(1, .Relaxed)
+        // One diagnostic per cycle, from the member the chain starts at; it names the chain.
+        if cycle.position() == 0 {
+            let alloc = db.ctx().alloc()
+            defer var text = List(u8).init(alloc)
+            text.extend_from_slice("cycle:")?
+            for i in 0..cycle.len() {
+                let Some(link) = cycle.key(Calc, i) else { return Err(.Bug) }
+                text.extend_from_slice(message_of(alloc, fmt(" {}", link.n).to_string(alloc)))?
+            }
+            var buf = Buf.for_decl(alloc, fingerprint_of(key.n as u64))
+            let b = Builder.init(alloc, Code.TypeMismatch, Pos.rel(0, 1), "", text.as_slice())
+            buf.report(b.finish())
+            db.report(buf)?
+        }
+        Ok(ON_CYCLE)
+    }
+    pub fn save(world: &World, result: &u64, out: &mut List(u8)) Stop!void {
+        _ = world
+        out.extend_from_slice(&number_bytes(*result))?
+        Ok()
+    }
+    pub fn load(db: &Db(World), bytes: []u8) Stop!u64 {
+        _ = db
+        number_of(bytes).ok_or(Stop.Bug)
+    }
+}
+
+pub fn calc(db: &Db(World), key: &Id) Stop!u64 {
+    let world = db.host()
+    World.count(&world.calc_runs, key.n)?
+    let Some(formula) = world.formulas.get(key.n as usize) else { return Err(.Bug) }
+    var sum: u64 = 0
+    for (at, read) in formula.reads.enumerate() {
+        if world.cancel.load(.Relaxed) { _ = world.gets_after_cancel.fetch_add(1, .Relaxed) }
+        sum +%= match read {
+            .Leaf(n) => *db.get(Leaf, Id { n })?,
+            .Calc(n) => *db.get(Calc, Id { n })?,
+        }
+        if at == 0 and world.cancel_at == Some(key.n) { world.cancel.store(true, .Relaxed) }
+    }
+    let scaled = sum *% formula.scale
+    let value = if formula.modulo > 0 { scaled % formula.modulo } else { scaled }
+    if formula.warns and value % 2 == 1 {
+        let alloc = db.ctx().alloc()
+        var buf = Buf.for_decl(alloc, fingerprint_of(key.n as u64))
+        let text = message_of(alloc, fmt("formula {} is odd: {}", key.n, value).to_string(alloc))
+        let b = Builder.init(alloc, Code.UnusedErrorResult, Pos.rel(key.n, key.n + 1), "odd", text)
+        buf.report(b.finish())
+        db.report(buf)?
+    }
+    Ok(value)
+}
+
+/// Twice a formula's value: a result whose value is not saved.
+pub const Twice = struct {
+    pub const Key = Id
+    pub const Result = u64
+    pub const NAME: []u8 = "twice"
+    pub const SLOT: usize = 2
+    pub const STORE: Store = .Proof
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(world: &World, result: &u64) Fingerprint {
+        _ = world
+        fingerprint_of(*result)
+    }
+    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+        _ = world
+        save_id(key, out)
+    }
+    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+        _ = world
+        Ok(load_id(bytes))
+    }
+    pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop!u64 {
+        _ = db
+        _ = key
+        _ = cycle
+        Ok(ON_CYCLE)
+    }
+}
+
+pub fn twice(db: &Db(World), key: &Id) Stop!u64 {
+    World.count(&db.host().leaf_runs, key.n + COUNTED / 2)?
+    Ok(*db.get(Calc, *key)? *% 2)
+}
+
+/// What a formula read, as a list in session memory.
+pub const Trail = struct {
+    pub const Key = Id
+    pub const Result = []u64
+    pub const NAME: []u8 = "trail"
+    pub const SLOT: usize = 3
+    pub const STORE: Store = .Proof
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(world: &World, result: &[]u64) Fingerprint {
+        _ = world
+        var hasher = Hasher.init()
+        hasher.update_u64(result.len as u64)
+        for value in *result { hasher.update_u64(value) }
+        hasher.finish()
+    }
+    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+        _ = world
+        save_id(key, out)
+    }
+    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+        _ = world
+        Ok(load_id(bytes))
+    }
+    pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop![]u64 {
+        _ = db
+        _ = key
+        _ = cycle
+        Ok(&[])
+    }
+}
+
+pub fn trail(db: &Db(World), key: &Id) Stop![]u64 {
+    let Some(formula) = db.host().formulas.get(key.n as usize) else { return Err(.Bug) }
+    var values = List(u64).init(db.keep())
+    errdefer values.deinit()
+    for read in formula.reads {
+        values.push(
+            match read {
+                .Leaf(n) => *db.get(Leaf, Id { n })?,
+                .Calc(n) => *db.get(Calc, Id { n })?,
+            },
+        )?
+    }
+    Ok(values.leak())
+}
+
+/// An engine with the four toy queries.
+pub fn toy_engine(limits: Limits) Stop!Engine(World) {
+    var engine = Engine(World).init(limits)?
+    errdefer engine.deinit()
+    engine.provide(Leaf, leaf)?
+    engine.provide(Calc, calc)?
+    engine.provide(Twice, twice)?
+    engine.provide(Trail, trail)?
+    Ok(engine)
+}
+
+/// What a test pool lends its jobs.
+pub const Session = linear struct {
+    pub symbols: Symbols,
+    pub cancel: Atomic(bool),
+    pub clock: Clock,
+
+    pub fn init() Stop!Session {
+        Ok(Session {
+            symbols: Symbols.init()?,
+            cancel: Atomic(bool).init(false),
+            clock: time.manual_clock(),
+        })
+    }
+
+    pub fn pool(self: &Session, alloc: Allocator, threads: u32) Stop!Pool {
+        Pool.init(alloc, Config.for_threads(threads), &self.symbols, &self.cancel, &self.clock)
+    }
+
+    pub fn deinit(self: Session) void {
+        let Session { symbols, cancel, clock } = self
+        symbols.deinit()
+        cancel.deinit()
+        clock.retire()
+    }
+}
+
+/// A world of `n` inputs (input `i` is `i + 1`) and a chain of formulas: formula 0 reads input 0,
+/// formula `k` reads formula `k - 1` and input `k % n`.
+pub fn chain_world(alloc: Allocator, cancel: &Atomic(bool), inputs: u32, formulas: u32) Stop!World {
+    var world = World.init(alloc, cancel)
+    errdefer world.deinit()
+    for i in 0..inputs { world.inputs.push((i as u64) + 1)? }
+    for k in 0..formulas {
+        var reads = List(Ref).init(alloc)
+        errdefer reads.deinit()
+        if k > 0 { reads.push(Ref.Calc(k - 1))? }
+        reads.push(Ref.Leaf(k % inputs.max(1)))?
+        world.formulas.push(Formula { reads: reads.leak() })?
+    }
+    Ok(world)
+}
+
+/// Frees the read lists `chain_world` and the tests leaked into `alloc`.
+pub fn free_reads(alloc: Allocator, world: &World) void {
+    for formula in world.formulas.as_slice() {
+        // SAFETY: each read list is the storage a `List(Ref)` of `alloc` gave up with `leak`.
+        if formula.reads.len > 0 {
+            unsafe { alloc.free(Ref, @bit_cast(*mut Ref, formula.reads.ptr), formula.reads.len) }
+        }
+    }
+}
+
+// The value formula `k` of a `chain_world` has: the sum of the inputs the chain read.
+fn chain_value(world: &World, k: u32) u64 {
+    var sum: u64 = 0
+    let inputs = world.inputs.len().max(1)
+    for at in 0..=k { sum +%= *(world.inputs.get((at as usize) % inputs) ?? &0) }
+    sum
+}
+
+test "a result is computed once, however often it is asked for" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = chain_world(alloc, &session.cancel, 4, 50)?
+    defer free_reads(alloc, &world)
+    defer var engine = toy_engine(Limits {})?
+    let got = pool.run(u64, fn |&engine, &world| (job) Stop!u64 {
+        let db = Db(World).init(&engine, &world, job)?
+        defer db.finish()
+        let first = *db.get(Calc, Id { n: 49 })?
+        let again = *db.get(Calc, Id { n: 49 })?
+        let twice = *db.get(Twice, Id { n: 49 })?
+        if first != again or twice != first *% 2 { return Err(.Bug) }
+        Ok(first)
+    })?
+    testing.expect_eq(chain_value(&world, 49), got)?
+    for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    for i in 0u32..4 { testing.expect_eq(1u32, world.leaf_runs_of(i))? }
+    let stats = engine.stats()
+    testing.expect_eq(55u64, stats.computed)?
+    testing.expect_eq(0u64, stats.reused)?
+}

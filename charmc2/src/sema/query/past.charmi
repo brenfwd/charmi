@@ -1,0 +1,200 @@
+// sema.query.past: a node's record in what came before this generation.
+//
+// Exports: nothing outside `sema/query`.
+//
+// The past is the previous generation of the same engine (records by node number, values and
+// diagnostics shared by reference) or a loaded table (records by position, keys, diagnostics and
+// values as bytes).  One validation serves both (`Asker.verify`); this module is the two readers
+// behind it.
+
+import base.hash.Fingerprint
+import base.stop.Stop
+import sema.query.asker.Asker
+import sema.query.asker.colour_of
+import sema.query.decl.Node
+import sema.query.gen.Gen
+import sema.query.gen.Ops
+import sema.query.gen.Past
+import sema.query.saved.Table
+import sema.query.saved.decode_groups
+import sema.query.saved.stable_key
+import sema.query.saved.table_at
+import sema.query.state.NO_PAST
+import sema.query.state.RERUN
+import sema.query.state.Record
+import sema.query.state.UNKNOWN
+
+/// What the past says of one node.
+pub(package) const PastRecord = struct {
+    /// The fingerprint its result had.
+    pub fingerprint: Fingerprint,
+    /// It is computed again, never verified.
+    pub rerun: bool,
+    /// Its reads: the address of node numbers (a generation) or the first edge (a table).
+    pub reads: usize,
+    pub reads_len: u32,
+    /// The reads are not nodes yet: validation finds each one's node and records it, so the new
+    /// record gets a read list of its own.
+    pub replay: bool,
+    /// The session bytes its computation took.
+    pub bytes: u32,
+    /// Its value can be read back from the table.
+    pub loadable: bool,
+    // Its diagnostics: a link into the core's groups (a generation).
+    diags: u32,
+    // Where it is, and its number there (a table).
+    source: Past,
+    number: u32,
+
+    /// The link of the node's diagnostics in this process: shared with the old generation, or
+    /// decoded from the table.
+    pub fn diagnostics(self: &PastRecord, asker: &Asker) Stop!u32 {
+        match self.source {
+            .None => Ok(0),
+            .Generation(_) => Ok(self.diags),
+            .Table(address) => {
+                let bytes = table_at(address).diagnostics(self.number)
+                if bytes.len == 0 { return Ok(0) }
+                decode_groups(asker, bytes)
+            },
+        }
+    }
+
+    /// Brings the node's value into its cell when the past has it in memory; whether it did.
+    pub fn carry_value(self: &PastRecord, asker: &Asker, node: Node, ops: &Ops) Stop!bool {
+        match self.source {
+            .None => Ok(false),
+            .Table(_) => Ok(false),
+            .Generation(address) => {
+                let slot = node.slot()
+                ops.carry(asker.gen().table_of(slot), old_gen(address).table_of(slot), node.key())
+            },
+        }
+    }
+}
+
+// The generation at `address`, which the asking generation holds as its past.
+fn old_gen(address: usize) &Gen {
+    // SAFETY: a generation holds its past until it is sealed, and nobody asks a generation while
+    // it is being sealed.
+    unsafe { &*@bit_cast(*Gen, address) }
+}
+
+/// The past record of `node`, whose own record in this generation is `record`.
+pub(package) fn past_of(asker: &Asker, node: Node, record: *mut Record) Stop!?PastRecord {
+    match asker.gen().past {
+        .None => Ok(None),
+        .Generation(address) => Ok(in_generation(address, node)),
+        .Table(address) => in_table(asker, address, node, record),
+    }
+}
+
+fn in_generation(address: usize, node: Node) ?PastRecord {
+    let old = old_gen(address).peek_record(node)?
+    if colour_of(old) == UNKNOWN { return None }
+    // SAFETY: a record whose colour is known is published and never written again.
+    unsafe {
+        Some(PastRecord {
+            fingerprint: (*old).fingerprint,
+            rerun: (*old).flags & RERUN != 0,
+            reads: (*old).reads,
+            reads_len: (*old).reads_len,
+            replay: false,
+            bytes: (*old).bytes,
+            loadable: false,
+            diags: (*old).diags,
+            source: Past.Generation(address),
+            number: 0,
+        })
+    }
+}
+
+fn in_table(asker: &Asker, address: usize, node: Node, record: *mut Record) Stop!?PastRecord {
+    let table = table_at(address)
+    let Some(number) = table_record(asker, table, node, record)? else { return Ok(None) }
+    let ops = asker.gen().ops_of(node) ?? return Err(.Bug)
+    let (first, count) = table.reads(number)
+    Ok(Some(PastRecord {
+        fingerprint: table.result(number),
+        rerun: table.rerun(number),
+        reads: first as usize,
+        reads_len: count,
+        replay: true,
+        bytes: table.session_bytes(number),
+        loadable: table.has_value(number) and ops.store is .Value,
+        diags: 0,
+        source: Past.Table(address),
+        number,
+    }))
+}
+
+// The number of `node`'s record in the table: the one validation found for it, or the one its
+// stable key finds.
+fn table_record(asker: &Asker, table: &Table, node: Node, record: *mut Record) Stop!?u32 {
+    // SAFETY: the field is atomic.
+    let known = unsafe { (*record).past.load(.Acquire) }
+    if known == NO_PAST { return Ok(None) }
+    if known != 0 { return Ok(Some(known - 1)) }
+    let ops = asker.gen().ops_of(node) ?? return Err(.Bug)
+    defer var bytes = List(u8).init(asker.ctx().alloc())
+    ops.save_key(*asker, node.key(), &mut bytes)?
+    let found = table.find(node.slot(), &stable_key(bytes.as_slice()))
+    // SAFETY: the field is atomic.
+    unsafe {
+        (*record).past.store(
+            match found {
+                Some(number) => number + 1,
+                None => NO_PAST,
+            },
+            .Release,
+        )
+    }
+    if found is Some(number) { table.set_node(number, Some(node))? }
+    Ok(found)
+}
+
+/// The node of the `at`-th past read of `known`; `None` when its key names nothing any more.
+pub(package) fn past_read(asker: &Asker, known: &PastRecord, at: u32) Stop!?Node {
+    match known.source {
+        .None => Ok(None),
+        .Generation(_) => {
+            // SAFETY: a published record's reads are `reads_len` node numbers in session memory.
+            let number = unsafe { @bit_cast(*u32, known.reads).add(at as usize).read() }
+            Ok(Node.from_number(number))
+        },
+        .Table(address) => {
+            let table = table_at(address)
+            table_read(asker, table, table.edge(known.reads.truncate(u32) + at))
+        },
+    }
+}
+
+// The node of the table's record `number`, reading its key the first time.
+fn table_read(asker: &Asker, table: &Table, number: u32) Stop!?Node {
+    if table.node_of(number) is Some(known) { return Ok(known) }
+    let slot = table.query(number)
+    let gen = asker.gen()
+    let node = match gen.ops_of(Node.init(slot, 0)) {
+        Some(ops) => match ops.find_key(*asker, table.key_bytes(number))? {
+            Some(key) => Some(Node.init(slot, key)),
+            None => None,
+        },
+        None => None,
+    }
+    if node is Some(found) {
+        // The record the node will be validated against: no stable key has to be made for it.
+        // SAFETY: the field is atomic.
+        unsafe { _ = (*gen.record(found)?).past.compare_exchange(0, number + 1, .AcqRel) }
+    }
+    table.set_node(number, node)?
+    Ok(node)
+}
+
+/// The value bytes of a node whose record says it is loadable.
+pub(package) fn value_bytes(asker: &Asker, record: *mut Record) ?[]u8 {
+    let Past.Table(address) = asker.gen().past else { return None }
+    // SAFETY: the field is atomic.
+    let number = unsafe { (*record).past.load(.Acquire) }
+    if number == 0 or number == NO_PAST { return None }
+    Some(table_at(address).value(number - 1))
+}

@@ -1,0 +1,180 @@
+// sema.query.slots: a growing array of slots that never move and start as zero bytes.
+//
+// Exports, each imported by name (`import sema.query.slots.Slots`): `Slots`.
+//
+// Segment `k` holds `FIRST_SLOTS << k` slots and is mapped from the page allocator the first time
+// one of its slots is asked for, so a slot's address is stable, an array costs nothing for the
+// numbers nobody used, and a reader takes no lock: it loads the segment's address.  Two workers
+// that map the same segment race with one compare-and-swap; the loser unmaps its block.
+//
+// A slot is zero bytes until somebody writes it, so `T` must be a type whose all-zero value means
+// "nothing here yet" (an `Atomic` of 0, an empty record).  The array hands out raw pointers: the
+// table that owns it says who may write which field when.
+
+import base.stop.Stop
+import std.heap
+import std.math
+import std.mem
+import std.sync.Atomic
+import std.target
+import std.testing
+import std.thread
+
+// Slots of the first segment; each later segment has twice the slots of the one before.
+const FIRST_SLOT_BITS: u32 = 8
+const FIRST_SLOTS: u64 = 256
+// 256 * (2^25 - 1) slots: more than every `u32` number.
+const SEGMENTS: usize = 25
+
+/// A growing array of `T` indexed by a `u32`.  Linear: `deinit` unmaps it.
+pub fn Slots(comptime T: type) type {
+    comptime if T.size == 0 { @compile_error("Slots(T): `T` must have a size") }
+    return linear struct {
+        /// The address of each segment, 0 while it is not mapped; read and written as atomics.
+        segments: [SEGMENTS]usize,
+
+        const Self = @This()
+
+        /// An empty array: nothing is mapped.
+        pub fn init() Self { Self { segments: [0usize] ** SEGMENTS } }
+
+        /// Frees every segment.  The slots' values are not released: `T` holds nothing to release
+        /// or its owner released it first.
+        pub fn deinit(self: Self) void {
+            let Self { segments } = self
+            for (k, base) in segments.enumerate() {
+                // SAFETY: `mapped` allocated this block with this length; nothing reads it again.
+                if base != 0 {
+                    unsafe { heap.page().free(T, @bit_cast(*mut T, base), slots_of(k)) }
+                }
+            }
+        }
+
+        /// Slot `index`, mapping its segment when this is the first use of it.
+        pub fn at(self: &Self, index: u32) Stop!*mut T {
+            let (k, offset) = locate(index)
+            let base = self.mapped(k)?
+            // SAFETY: `offset` is below the segment's length.
+            Ok(unsafe { @bit_cast(*mut T, base).add(offset) })
+        }
+
+        /// Slot `index` when its segment is mapped: a reader's look that allocates nothing.
+        pub fn peek(self: &Self, index: u32) ?*mut T {
+            let (k, offset) = locate(index)
+            let base = self.segment(k).load(.Acquire)
+            if base == 0 { return None }
+            // SAFETY: `offset` is below the segment's length.
+            Some(unsafe { @bit_cast(*mut T, base).add(offset) })
+        }
+
+        /// The bytes mapped so far.
+        pub fn bytes(self: &Self) usize {
+            var total: usize = 0
+            for k in 0..SEGMENTS {
+                if self.segment(k).load(.Relaxed) != 0 { total += slots_of(k) * T.size }
+            }
+            total
+        }
+
+        fn segment(self: &Self, k: usize) &Atomic(usize) {
+            let word = if k < SEGMENTS { &self.segments[k] } else { &self.segments[SEGMENTS - 1] }
+            // SAFETY: an `Atomic(usize)` is a `usize`; every access to a directory word after
+            // `init` goes through this view.
+            unsafe { &*@bit_cast(*Atomic(usize), word as *usize) }
+        }
+
+        // The address of segment `k`, mapped and zeroed first when nobody has done it.
+        fn mapped(self: &Self, k: usize) Stop!usize {
+            let slot = self.segment(k)
+            let have = slot.load(.Acquire)
+            if have != 0 { return Ok(have) }
+            let block = zeroed(T, slots_of(k))?
+            // SAFETY: a pointer and a `usize` have the same representation.
+            let fresh = unsafe { @bit_cast(usize, block) }
+            match slot.compare_exchange(0, fresh, .AcqRel) {
+                Ok(_) => Ok(fresh),
+                Err(winner) => {
+                    // SAFETY: the block lost the race: nobody else has its address.
+                    unsafe { heap.page().free(T, block, slots_of(k)) }
+                    Ok(winner)
+                },
+            }
+        }
+    }
+}
+
+/// `n` values of `T` from the page allocator, every byte zero.
+pub fn zeroed(comptime T: type, n: usize) Stop!*mut T {
+    let block = heap.page().alloc(T, n)?
+    // Fresh pages from the system are zero; a WebAssembly host hands out recycled memory.
+    comptime if target.is_wasi() {
+        // SAFETY: the block has `n * T.size` writable bytes that nothing else names yet.
+        let bytes = unsafe { mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, block), n * T.size) }
+        mem.set(u8, bytes, 0)
+    }
+    Ok(block)
+}
+
+// The segment of slot `index`, and its place there.
+fn locate(index: u32) (usize, usize) {
+    let shifted = (index as u64) + FIRST_SLOTS
+    let top_bit = 63 - (math.leading_zeros(u64, shifted) as u32)
+    let k = (top_bit - FIRST_SLOT_BITS) as usize
+    (k, (shifted - (slots_of(k) as u64)).truncate(usize))
+}
+
+// The number of slots of segment `k`.
+fn slots_of(k: usize) usize { if k < SEGMENTS { FIRST_SLOTS.truncate(usize) << k } else { 0 } }
+
+const Counter = struct { hits: Atomic(u64), tag: u32 }
+
+test "locate: segments double and cover every number" {
+    testing.expect_eq((0usize, 0usize), locate(0))?
+    testing.expect_eq((0usize, 255usize), locate(255))?
+    testing.expect_eq((1usize, 0usize), locate(256))?
+    testing.expect_eq((1usize, 511usize), locate(767))?
+    testing.expect_eq((2usize, 0usize), locate(768))?
+    let (k, offset) = locate(u32.MAX)
+    expect k < SEGMENTS
+    expect offset < slots_of(k)
+}
+
+test "a slot starts as zero, keeps what is written and never moves" {
+    defer let slots = Slots(Counter).init()
+    expect slots.peek(5) is None
+    let first = slots.at(5)?
+    // SAFETY: the slot is mapped; this test is its only user.
+    unsafe {
+        testing.expect_eq(0u64, (*first).hits.load(.Relaxed))?
+        testing.expect_eq(0u32, (*first).tag)?
+        (*first).tag = 7
+    }
+    for index in 0u32..5000 { _ = slots.at(index * 97)? }
+    let again = slots.at(5)?
+    expect first == again
+    // SAFETY: as above.
+    testing.expect_eq(7u32, unsafe { (*again).tag })?
+    expect slots.peek(5) is Some(_)
+    expect slots.bytes() >= 5000 * Counter.size
+}
+
+test "workers that map the same segments agree on every address" (alloc: Allocator) {
+    defer let slots = Slots(Counter).init()
+    thread.scope(alloc, fn |&slots| (group) {
+        for _ in 0u32..8 {
+            group.spawn(fn |&slots| () {
+                for index in 0u32..20000 {
+                    // SAFETY: the slot is mapped; the counter is atomic.
+                    if slots.at(index) is Ok(slot) {
+                        unsafe { _ = (*slot).hits.fetch_add(1, .Relaxed) }
+                    }
+                }
+            })
+        }
+    })
+    for index in 0u32..20000 {
+        let slot = slots.at(index)?
+        // SAFETY: every worker is joined.
+        testing.expect_eq(8u64, unsafe { (*slot).hits.load(.Relaxed) })?
+    }
+}

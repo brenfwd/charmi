@@ -1,0 +1,140 @@
+// sema.query.decl: what a query declaration is, and the small types every part of the engine uses.
+//
+// Exports, each imported by name (`import sema.query.decl.Store`): `Store`, `Limits`, `Stats`, `Node`,
+// `KeyId`,
+// `MAX_QUERIES`, `MAX_KEYS`, `check_query`.
+//
+// A query is declared once, as a type, anywhere below its users:
+//
+//     pub const Signature = struct {
+//         pub const Key = FnKey            // free, `Send` and `Sync`, with `hash` and `eql`
+//         pub const Result = Sig           // free; what it points to is in session memory
+//         pub const NAME: []u8 = "signature"
+//         pub const SLOT: usize = 3        // its place in the engine, below MAX_QUERIES
+//         pub const STORE: Store = .Proof
+//         pub const VERSION: u32 = 1       // raised when the meaning of a saved result changes
+//
+//         /// Of the value alone: no pool id, no address, nothing that differs between runs.
+//         pub fn fingerprint(host: &Host, result: &Result) Fingerprint
+//         /// The key as bytes that mean the same in every session (a path, a structural key).
+//         pub fn save_key(host: &Host, key: &Key, out: &mut List(u8)) Stop!void
+//         /// The key those bytes name now; `None` when the thing no longer exists.
+//         pub fn load_key(host: &Host, bytes: []u8) Stop!?Key
+//         /// The result of a member of a cycle: its diagnostic and its recovery value.
+//         pub fn recover(db: &Db(Host), key: &Key, cycle: &Cycle) Stop!Result
+//         // `.Value` only:
+//         pub fn save(host: &Host, result: &Result, out: &mut List(u8)) Stop!void
+//         pub fn load(db: &Db(Host), bytes: []u8) Stop!Result
+//     }
+//
+// The function that computes it is not part of the declaration: its owner registers it
+// (`engine.provide(Q, compute)`), so a caller imports the declaration alone.
+
+import std.collections.Hashable
+import std.testing.expect
+
+/// How many queries an engine holds: `SLOT` is below it.
+pub const MAX_QUERIES: usize = 63
+
+// A node's number is its query's slot plus one, above the number of its key: no node is number 0,
+// which is how an atomic word says "no node".
+const KEY_BITS: u32 = 26
+
+/// The number of a key in its query's key table: the same in every generation of an engine.
+pub const KeyId = distinct(.niche) u32
+
+/// How many keys one query may have in a process; one more is `Stop.Exhausted`.
+pub const MAX_KEYS: u32 = 1u32 << KEY_BITS
+
+/// What of a query's results a later session may reuse.
+pub const Store = enum {
+    /// Everything: a later session reads the value back with `load` instead of computing it.
+    Value,
+    /// The proof that it is unchanged (fingerprint, what it read, its diagnostics): users are not
+    /// recomputed and the diagnostics are reported, but the value is computed again when somebody
+    /// asks for it.
+    Proof,
+    /// The fingerprint only: recomputing is cheaper than verifying, so every session that reaches
+    /// it runs it again and compares.  The inputs of a session (a file's index, the settings) are
+    /// such queries: they read the host, and must cost about a content-hash comparison.
+    Volatile,
+}
+
+/// The limits of an engine.
+pub const Limits = struct {
+    /// The deepest nesting of computations.  It is bounded by memory, not by a thread's stack
+    /// (the engine continues on a fresh stack segment every `frames_per_stack` computations); one
+    /// more is `Stop.Exhausted`, a fatal error that names this limit.
+    pub depth: u32 = 100000,
+    /// Computations nested on one stack segment before the engine asks the pool for a fresh one.
+    /// A segment is 1 MiB: 16 leaves each nested computation 64 KiB, the engine's own frames
+    /// (about 1 KiB) included; a compute function that recurses deeper than that between two
+    /// `get`s bounds its own recursion below it.
+    pub frames_per_stack: u32 = 16,
+}
+
+/// The totals of a generation, for tests and statistics.
+pub const Stats = struct {
+    /// Results computed by a compute function.
+    pub computed: u64,
+    /// Results taken from the previous generation or the loaded table without computing.
+    pub reused: u64,
+    /// Values read back from the loaded table.
+    pub loaded: u64,
+    /// Results made by `recover` for the members of cycles.
+    pub recovered: u64,
+    /// Times a job slept or helped until another job's result was there.
+    pub waits: u64,
+}
+
+/// One (query, key) of a process: 4 bytes.  The same in every generation of an engine; never
+/// written to a file.
+pub const Node = struct {
+    raw: u32,
+
+    /// The node of key number `key` of the query in `slot`.
+    pub fn init(slot: usize, key: u32) Node {
+        Node { raw: (slot.truncate(u32) + 1) << KEY_BITS | (key & (MAX_KEYS - 1)) }
+    }
+
+    /// The node whose number is `raw`; `None` for 0, which no node has.
+    pub fn from_number(raw: u32) ?Node { if raw < MAX_KEYS { None } else { Some(Node { raw }) } }
+
+    /// Its number: what a read list holds.
+    pub fn number(self: &Node) u32 { self.raw }
+
+    /// The slot of its query.
+    pub fn slot(self: &Node) usize { ((self.raw >> KEY_BITS) as usize).saturating_sub(1) }
+
+    /// The number of its key in its query's table.
+    pub fn key(self: &Node) u32 { self.raw & (MAX_KEYS - 1) }
+}
+
+/// Refuses, at compile time, a type that is not a query declaration.
+pub fn check_query(comptime Q: type) void {
+    comptime {
+        if Q.SLOT >= MAX_QUERIES { @compile_error("a query's SLOT must be below MAX_QUERIES") }
+        if Q.Key.linear or Q.Result.linear {
+            @compile_error("a query's Key and Result must be free types")
+        }
+        if not (Q.Key.send and Q.Key.sync and Q.Result.send and Q.Result.sync) {
+            @compile_error("workers share keys and results: Key and Result must be Send and Sync")
+        }
+        if not Q.Key.satisfies(Hashable) {
+            @compile_error("a query's Key must declare `hash` and `eql`")
+        }
+    }
+}
+
+test "a node is 4 bytes and gives back its slot and key" {
+    expect Node.size == 4
+    let node = Node.init(MAX_QUERIES - 1, MAX_KEYS - 1)
+    expect node.slot() == MAX_QUERIES - 1
+    expect node.key() == MAX_KEYS - 1
+    expect node.number() == u32.MAX
+    let low = Node.init(0, 5)
+    expect low.slot() == 0 and low.key() == 5
+    expect low.number() != 0
+    expect Node.from_number(low.number()) == Some(low)
+    expect Node.from_number(0) is None
+}
