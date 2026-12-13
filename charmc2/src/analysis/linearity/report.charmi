@@ -1,0 +1,509 @@
+// analysis.linearity.report: the diagnostics of linearity, built from the walk.
+//
+// Exports, each imported by name (`import analysis.linearity.report.Reporter`): `Reporter`,
+// `Options`, `Consumption`.
+//
+// Every message, label and help is the installed compiler's, probed (the module doc comment of
+// `analysis.linearity.linearity` lists the rules and where each is reported).  A value is named as the
+// program writes it (`analysis.linearity.naming`); "consumed here" points at the operand that moved
+// the value when lowering gave it a span, else at its instruction.
+
+import analysis.linearity.env.LinearEnv
+import analysis.linearity.naming.Namer
+import analysis.linearity.naming.Subject
+import analysis.linearity.naming.alternatives
+import analysis.linearity.walk.Group
+import analysis.linearity.walk.Moved
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.func.LocalKind
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.SpanId
+import cir.types.Types
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.LineAt
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import types.key.TypeId
+import types.key.ValueId
+
+/// How the analysis is run.
+pub const Options = struct {
+    /// The linear pre-check of a generic body (6.2): every error is reported as `L0006`.
+    pub precheck: bool = false,
+}
+
+/// Where a linear local was consumed, for tools.
+pub const Consumption = struct {
+    pub local: LocalId,
+    pub at: InstId,
+}
+
+/// Builds and reports the diagnostics of one function.
+pub const Reporter = struct {
+    ctx: &Ctx,
+    function: &Function,
+    namer: Namer,
+    types: &Types,
+    options: Options,
+    out: &mut Buf,
+
+    /// A reporter into `out`.
+    pub fn init(
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        options: Options,
+        out: &mut Buf,
+    ) Reporter {
+        let namer = Namer.init(ctx, function, types)
+        Reporter { ctx, function, namer, types, options, out }
+    }
+
+    /// The position of span `span`, or of the declaration's start when there is none.
+    pub fn pos(self: &Reporter, span: ?SpanId) Pos {
+        let id = span ?? return Pos.rel(0, 0)
+        let found = self.function.span(id)
+        Pos.rel(found.lo, found.hi)
+    }
+
+    /// The position of the operand of `moved`, or of its instruction.
+    pub fn moved_pos(self: &Reporter, moved: &Moved) Pos {
+        let operand = self.function.operand_span(moved.at, moved.operand)
+        self.pos(operand ?? self.function.inst_span(moved.at))
+    }
+
+    /// The offset where a position starts, for a line reference.
+    pub fn line_at(self: &Reporter, pos: &Pos) LineAt {
+        match *pos {
+            .Rel(offsets) => LineAt.Own(offsets.lo),
+            .Abs(span) => LineAt.Abs(span.file, span.lo),
+        }
+    }
+
+    /// A diagnostic of `code` at `at`; the pre-check reports its errors as `L0006`.
+    pub fn start(self: &Reporter, code: Code, at: Pos, label: []u8, message: []u8) Builder {
+        let alloc = self.ctx.alloc()
+        let used = if self.options.precheck and code.default_severity() == .Error {
+            Code.GenericLinearPrecheckFailed
+        } else {
+            code
+        }
+        Builder.init(alloc, used, at, label, message)
+    }
+
+    /// Reports `b`.
+    pub fn emit(self: &mut Reporter, b: Builder) void { self.out.report(b.finish()) }
+
+    /// Adds "`x` created here" at the declaration of the local of `subject`.
+    pub fn created(self: &Reporter, b: &mut Builder, subject: &Subject, name: []u8) void {
+        if self.created_label(subject, name) is Some((at, text)) { b.label(at, text) }
+    }
+
+    // The label "`x` created here" at the declaration of the local of `subject`, when it has one.
+    fn created_label(self: &Reporter, subject: &Subject, name: []u8) ?(Pos, []u8) {
+        let local = self.function.local(subject.local)
+        if local.span is None { return None }
+        let text = message_of(self.alloc(), fmt("`{}` created here", name).to_string(self.alloc()))
+        Some((self.pos(local.span), text))
+    }
+
+    /// The namer of values and calls.
+    pub fn namer_ref(self: &Reporter) &Namer { &self.namer }
+
+    /// The session's types.
+    pub fn types_ref(self: &Reporter) &Types { self.types }
+
+    /// The job's memory.
+    pub fn alloc(self: &Reporter) Allocator { self.ctx.alloc() }
+
+    /// The calls that would consume the value `name` of type of `path`, written for a help.
+    pub fn consumers(
+        self: &Reporter,
+        comptime E: LinearEnv,
+        env: &E,
+        subject: &Subject,
+        name: []u8,
+    ) Stop![][]u8 {
+        let alloc = self.ctx.alloc()
+        var texts = List([]u8).init(alloc)
+        errdefer texts.deinit()
+        let ty = subject.ty ?? return Ok(texts.leak())
+        defer var callees = List(ValueId).init(alloc)
+        env.consumers(ty, &mut callees)?
+        for callee in callees.as_slice() {
+            if callee == self.function.name { continue }
+            let call = env.call_name(callee) ?? continue
+            texts.push(self.namer.consumer(&call, name)?)?
+        }
+        Ok(texts.leak())
+    }
+
+    /// L0001 (or L0004 for a temporary): `path`'s value reaches `at`, where its local goes out
+    /// of scope, live.
+    pub fn leak(
+        self: &mut Reporter,
+        comptime E: LinearEnv,
+        env: &E,
+        subject: &Subject,
+        at: Pos,
+    ) Stop!void {
+        let local = self.function.local(subject.local)
+        if local.kind == LocalKind.Temp or local.name is None { return self.discarded(subject) }
+        let name = self.namer.value(subject)?
+        let calls = self.consumers(E, env, subject, name)?
+        let help = if calls.len > 0 {
+            let listed = alternatives(self.alloc(), calls)?
+            message_of(
+                self.alloc(),
+                fmt(
+                    "consume `{}` with {} (or consume it otherwise: pass it by value, return it, or destructure it) before this point",
+                    name,
+                    listed,
+                ).to_string(self.alloc()),
+            )
+        } else {
+            message_of(
+                self.alloc(),
+                fmt(
+                    "consume `{}` (pass it by value, return it, or destructure it) before this point; or write `defer <a call consuming {}>` right after it is created: it runs at every exit where the value is still live",
+                    name,
+                    name,
+                ).to_string(self.alloc()),
+            )
+        }
+        var b = self.start(
+            .ValueNotReleased,
+            at,
+            message_of(
+                self.alloc(),
+                fmt("`{}` goes out of scope here", name).to_string(self.alloc()),
+            ),
+            message_of(
+                self.alloc(),
+                fmt("linear value `{}` is not consumed on this path", name).to_string(self.alloc()),
+            ),
+        )
+        if self.created_label(subject, name) is Some((at_decl, text)) { b.label(at_decl, text) }
+        b.help(help)
+        self.emit(b)
+        Ok()
+    }
+
+    // L0004: a temporary of a linear type is never consumed.
+    fn discarded(self: &mut Reporter, subject: &Subject) Stop!void {
+        let local = self.function.local(subject.local)
+        let at = self.pos(local.span)
+        let ty = self.namer.type_text(local.ty)?
+        var b = self.start(
+            .LinearValueDiscarded,
+            at,
+            "value discarded here",
+            message_of(
+                self.alloc(),
+                fmt("linear temporary of type `{}` is discarded", ty).to_string(self.alloc()),
+            ),
+        )
+        b.label(at, "temporary created here")
+        b.help("linear values must be consumed: pass, return, or destructure the temporary")
+        self.emit(b)
+        Ok()
+    }
+
+    /// L0101, or L0105 for a closure called again: the value at `path` is used at `at` after
+    /// it was moved at `moved`.
+    pub fn used_after_move(
+        self: &mut Reporter,
+        subject: &Subject,
+        at: Pos,
+        moved: ?Moved,
+        call: bool,
+    ) Stop!void {
+        let name = self.namer.value(subject)?
+        let closure = call and self.is_closure(subject)?
+        var b = if closure {
+            self.start(
+                .LinearClosureMisuse,
+                at,
+                "called again here",
+                message_of(
+                    self.alloc(),
+                    fmt("linear closure `{}` is called after it was consumed", name).to_string(
+                        self.alloc(),
+                    ),
+                ),
+            )
+        } else {
+            self.start(
+                .UseAfterMove,
+                at,
+                "used here after the move",
+                message_of(
+                    self.alloc(),
+                    fmt("linear value `{}` is used after being consumed", name).to_string(
+                        self.alloc(),
+                    ),
+                ),
+            )
+        }
+        self.created(&mut b, subject, name)
+        if moved is Some(site) {
+            let where = self.moved_pos(&site)
+            b.label(
+                where,
+                message_of(self.alloc(), fmt("`{}` consumed here", name).to_string(self.alloc())),
+            )
+            if not closure {
+                let line = b.line(self.line_at(&where))
+                b.help(
+                    message_of(
+                        self.alloc(),
+                        fmt(
+                            "`{}` was consumed on line {}: use it before that point, or pass a borrow `&` of it when the call only reads it",
+                            name,
+                            line,
+                        ).to_string(self.alloc()),
+                    ),
+                )
+            }
+        }
+        if closure {
+            b.help(
+                "a closure that captures a linear value by move is linear: its call consumes it, so it can be called only once (spec 3.3)",
+            )
+        }
+        self.emit(b)
+        Ok()
+    }
+
+    /// True when values of type `ty` are linear.
+    pub fn is_linear(self: &Reporter, ty: TypeId) Stop!bool { self.types.is_linear(self.ctx, ty) }
+
+    fn is_closure(self: &Reporter, subject: &Subject) Stop!bool {
+        let ty = subject.ty ?? return Ok(false)
+        Ok(self.types.shape(self.ctx, ty)? is Some(.Closure(_)))
+    }
+
+    /// L0106: a linear value moved out from behind a reference.
+    pub fn moved_out_of_ref(self: &mut Reporter, subject: &Subject, at: Pos) Stop!void {
+        let name = self.namer.value(subject)?
+        let ty = self.namer.type_text(subject.ty ?? return Ok())?
+        var b = self.start(
+            .CannotMoveOut,
+            at,
+            "moved out of a borrowed place",
+            message_of(
+                self.alloc(),
+                fmt(
+                    "cannot move linear value `{}` (type `{}`) out from behind a reference",
+                    name,
+                    ty,
+                ).to_string(self.alloc()),
+            ),
+        )
+        b.help("a linear value can only be moved out of a local it owns")
+        self.emit(b)
+        Ok()
+    }
+
+    /// L0003: an assignment at `at` overwrites the live value at `path`.
+    pub fn overwrite(self: &mut Reporter, subject: &Subject, at: Pos) Stop!void {
+        let name = self.namer.value(subject)?
+        var b = self.start(
+            .OverwritesUnreleasedValue,
+            at,
+            "old value would be dropped here",
+            message_of(
+                self.alloc(),
+                fmt(
+                    "assignment overwrites linear value `{}`, which has not been consumed",
+                    name,
+                ).to_string(self.alloc()),
+            ),
+        )
+        self.created(&mut b, subject, name)
+        b.help(
+            message_of(
+                self.alloc(),
+                fmt("consume `{}` before assigning a new value", name).to_string(self.alloc()),
+            ),
+        )
+        self.emit(b)
+        Ok()
+    }
+
+    // The help of an L0002 or L0102.
+    fn join_help(
+        self: &Reporter,
+        comptime E: LinearEnv,
+        env: &E,
+        subject: &Subject,
+        name: []u8,
+        looped: bool,
+    ) Stop![]u8 {
+        let alloc = self.alloc()
+        if looped {
+            return Ok(
+                message_of(
+                    alloc,
+                    fmt(
+                        "re-initialize `{}` before the loop repeats, or consume it after the loop",
+                        name,
+                    ).to_string(alloc),
+                ),
+            )
+        }
+        let calls = self.consumers(E, env, subject, name)?
+        if calls.get(0) is Some(first) {
+            return Ok(
+                message_of(
+                    alloc,
+                    fmt(
+                        "consume `{}` on every path, or on none of them (e.g. `{}`)",
+                        name,
+                        first,
+                    ).to_string(alloc),
+                ),
+            )
+        }
+        Ok(
+            message_of(
+                alloc,
+                fmt("consume `{}` on every path, or on none of them", name).to_string(alloc),
+            ),
+        )
+    }
+
+    /// L0002, or L0102 when `looped`: the value at `path` is live on one path into a join and
+    /// consumed on another.
+    pub fn disagree(
+        self: &mut Reporter,
+        comptime E: LinearEnv,
+        env: &E,
+        subject: &Subject,
+        at: Pos,
+        moved: ?Moved,
+        looped: bool,
+    ) Stop!void {
+        let name = self.namer.value(subject)?
+        let help = self.join_help(E, env, subject, name, looped)?
+        var b = if looped {
+            self.start(
+                .LoopConsumesOuterValue,
+                at,
+                "next iteration starts here",
+                message_of(
+                    self.alloc(),
+                    fmt(
+                        "loop consumes linear value `{}`, which is defined outside the loop, without re-initializing it before the next iteration",
+                        name,
+                    ).to_string(self.alloc()),
+                ),
+            )
+        } else {
+            self.start(
+                .BranchesDisagreeOnRelease,
+                at,
+                "paths join here",
+                message_of(
+                    self.alloc(),
+                    fmt(
+                        "linear value `{}` is consumed on some paths but not on others",
+                        name,
+                    ).to_string(self.alloc()),
+                ),
+            )
+        }
+        if self.created_label(subject, name) is Some((at_decl, text)) { b.label(at_decl, text) }
+        if moved is Some(site) {
+            b.label(
+                self.moved_pos(&site),
+                message_of(self.alloc(), fmt("`{}` consumed here", name).to_string(self.alloc())),
+            )
+        }
+        b.help(help)
+        self.emit(b)
+        Ok()
+    }
+
+    /// L0202: at the exit of `group`, `consumed` is consumed and `kept` is not; `by_defer` when
+    /// another deferred call consumed it.
+    pub fn split_defer(
+        self: &mut Reporter,
+        group: &Group,
+        consumed: &Subject,
+        kept: &Subject,
+        moved: ?Moved,
+        by_defer: bool,
+    ) Stop!void {
+        let gone = self.namer.value(consumed)?
+        let left = self.namer.value(kept)?
+        let how = if by_defer { "consumed by another `defer`" } else { "consumed before this exit" }
+        var b = self.start_group(
+            group,
+            message_of(
+                self.alloc(),
+                fmt("`defer` names `{}`, {}, and `{}`, which is not", gone, how, left).to_string(
+                    self.alloc(),
+                ),
+            ),
+        )
+        if moved is Some(site) {
+            b.label(
+                self.moved_pos(&site),
+                message_of(self.alloc(), fmt("`{}` consumed here", gone).to_string(self.alloc())),
+            )
+        }
+        b.help(
+            if by_defer {
+                "the `defer`s of a scope run in reverse order at each exit, so a later `defer` consumed a value this one names; give each value its own `defer`"
+            } else {
+                "a `defer` runs or is skipped as a whole at each exit: consume the remaining values explicitly before this exit, or give each value its own `defer`"
+            },
+        )
+        self.emit(b)
+        Ok()
+    }
+
+    /// L0202: at the exit of `group`, the value `path` is consumed in part (`part` was moved).
+    pub fn partial_defer(
+        self: &mut Reporter,
+        group: &Group,
+        subject: &Subject,
+        part: &Subject,
+        moved: ?Moved,
+    ) Stop!void {
+        let name = self.namer.value(subject)?
+        let piece = self.namer.value(part)?
+        var b = self.start_group(
+            group,
+            message_of(
+                self.alloc(),
+                fmt(
+                    "`defer` names `{}`, which is consumed only in part before this exit",
+                    name,
+                ).to_string(self.alloc()),
+            ),
+        )
+        if moved is Some(site) {
+            b.label(
+                self.moved_pos(&site),
+                message_of(self.alloc(), fmt("`{}` consumed here", piece).to_string(self.alloc())),
+            )
+        }
+        self.emit(b)
+        Ok()
+    }
+
+    // An L0202 at the exit of `group`, with the `defer` labelled.
+    fn start_group(self: &Reporter, group: &Group, message: []u8) Builder {
+        let at = self.pos(self.function.inst_span(group.marker))
+        var b = self.start(.DeferCallPartialRelease, at, "exit here", message)
+        b.label(self.pos(self.function.inst_span(group.call)), "in this `defer`")
+        b
+    }
+}

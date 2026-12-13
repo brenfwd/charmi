@@ -1,0 +1,156 @@
+// analysis.linearity.naming: how the diagnostics of linearity write values, types and calls.
+//
+// Exports, each imported by name (`import analysis.linearity.naming.Namer`): `Namer`, `Subject`,
+// `alternatives`.
+//
+// The namer holds nothing of the function's flow: what it writes is kept in diagnostics, and the
+// compiler counts everything reached through the receiver of such a call as kept with it.
+//
+// A value is written as the program names it: the local's name and the fields on the way
+// (`p.a`), a dereference as `*r`.  A path through a payload or an element is written as the
+// local alone.  A call is written `close(r)` or, for a method, `r.close()`, from `LinearEnv`.
+
+import analysis.flow.paths.PathId
+import analysis.flow.paths.Paths
+import analysis.linearity.env.CallName
+import analysis.linearity.env.LinearEnv
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Operand
+import cir.types.Types
+import cir.typing
+import diag.diagnostic.message_of
+import types.key.TypeId
+import types.key.ValueId
+import types.text.Printer
+
+/// A move path as the messages need it: its local, its place and its type.
+pub const Subject = struct {
+    pub local: LocalId,
+    /// The place the path is of; `None` for a whole local.
+    pub place: ?PlaceId,
+    pub ty: ?TypeId,
+
+    /// The subject of `path`.
+    pub fn from(paths: &Paths, path: PathId) Subject {
+        Subject { local: paths.local(path), place: paths.place(path), ty: paths.ty(path) }
+    }
+}
+
+/// Writes values, types and calls for messages, in the job's memory.
+pub const Namer = struct {
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+
+    /// A namer for the diagnostics of `function`.
+    pub fn init(ctx: &Ctx, function: &Function, types: &Types) Namer {
+        Namer { ctx, function, types }
+    }
+
+    /// The name of the local that holds `path`; `None` for a temporary.
+    pub fn local_name(self: &Namer, local: LocalId) ?[]u8 {
+        let sym = self.function.local(local).name ?? return None
+        Some(self.ctx.symbols.text(sym))
+    }
+
+    /// The value at `path` as the program writes it: `r`, `p.a`, `*r`; `the temporary` for a
+    /// value without a name.
+    pub fn value(self: &Namer, subject: &Subject) Stop![]u8 {
+        let name = self.local_name(subject.local) ?? return Ok("the temporary")
+        var text = List(u8).init(self.ctx.alloc())
+        errdefer text.deinit()
+        var deref = false
+        text.extend_from_slice(name)?
+        if subject.place is Some(place) {
+            var ty = self.function.local(subject.local).ty
+            for step in self.function.place(place).path {
+                match step {
+                    .Field(index) => {
+                        let field = self.types.field_name(self.ctx, ty, index)? ?? break
+                        text.push(b'.')?
+                        text.extend_from_slice(self.ctx.symbols.text(field))?
+                    },
+                    .Deref => { deref = true },
+                    .Payload(_, _) | .ConstIndex(_) | .Index(_) => break,
+                }
+                ty = typing.step_type(self.ctx, self.types, ty, &step)? ?? break
+            }
+        }
+        let written = text.leak()
+        if deref {
+            return Ok(message_of(self.ctx.alloc(), fmt("*{}", written).to_string(self.ctx.alloc())))
+        }
+        Ok(written)
+    }
+
+    /// The text of type `ty`.
+    pub fn type_text(self: &Namer, ty: TypeId) Stop![]u8 {
+        var text = List(u8).init(self.ctx.alloc())
+        errdefer text.deinit()
+        Printer.init(self.ctx, self.types.pool, self.types.decls).write_type(&mut text, ty)?
+        Ok(text.leak())
+    }
+
+    /// A call of `callee` with `args`, as a message writes it; `None` when the environment has
+    /// no name for it.
+    pub fn call(
+        self: &Namer,
+        comptime E: LinearEnv,
+        env: &E,
+        callee: ValueId,
+        args: []Operand,
+    ) Stop!?[]u8 {
+        let name = env.call_name(callee) ?? return Ok(None)
+        var text = List(u8).init(self.ctx.alloc())
+        errdefer text.deinit()
+        var rest = args
+        if name.method {
+            let receiver = args.get(0) ?? return Ok(Some(text.leak()))
+            text.extend_from_slice(self.operand(receiver)?)?
+            text.push(b'.')?
+            rest = args[1..]
+        }
+        text.extend_from_slice(self.ctx.symbols.text(name.name))?
+        text.push(b'(')?
+        for (at, arg) in rest.enumerate() {
+            if at > 0 { text.extend_from_slice(", ")? }
+            text.extend_from_slice(self.operand(&arg)?)?
+        }
+        text.push(b')')?
+        Ok(Some(text.leak()))
+    }
+
+    /// The call of consumer `callee` on the value `value`: `close(r)` or `r.close()`.
+    pub fn consumer(self: &Namer, name: &CallName, value: []u8) Stop![]u8 {
+        let callee = self.ctx.symbols.text(name.name)
+        let alloc = self.ctx.alloc()
+        if name.method {
+            return Ok(message_of(alloc, fmt("{}.{}()", value, callee).to_string(alloc)))
+        }
+        Ok(message_of(alloc, fmt("{}({})", callee, value).to_string(alloc)))
+    }
+
+    fn operand(self: &Namer, operand: &Operand) Stop![]u8 {
+        let place = operand.place() ?? return Ok("..")
+        let local = self.function.place(place).local
+        if self.local_name(local) is None { return Ok("..") }
+        self.value(&Subject { local, place: Some(place), ty: None })
+    }
+}
+
+/// `a`, `a` or `b`, `a`, `b` or `c`: each text in backticks.
+pub fn alternatives(alloc: Allocator, texts: [][]u8) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for (at, text) in texts.enumerate() {
+        if at > 0 { out.extend_from_slice(if at + 1 == texts.len { " or " } else { ", " })? }
+        out.push(b'`')?
+        out.extend_from_slice(text)?
+        out.push(b'`')?
+    }
+    Ok(out.leak())
+}

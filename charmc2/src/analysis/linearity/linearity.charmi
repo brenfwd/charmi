@@ -1,0 +1,231 @@
+// analysis.linearity.linearity: linear values are consumed exactly once (4.1-4.3, 4.5-4.9).
+//
+// Exports, each imported by name (`import analysis.linearity.linearity.check`): `check`, `Linear`.
+// `Options` and `Consumption` are `analysis.linearity.report`'s, `LinearEnv` is `analysis.linearity.env`'s.
+//
+// The directory: `env` (what the analysis asks the program), `tracked` (slots and `None`
+// effects), `fact` (the lattice and the transfer), `walk` (replays, decisions, the search for a
+// move), `check` (the checks of each access and join), `report` (the texts), `defers` (L0203,
+// L0204), `naming` (how values and calls are written).
+//
+// One forward dataflow problem over `analysis/flow`, solved once per function, then one
+// reporting walk over its solution.  The analysis reads operand tags as the truth about
+// consumption (`move p` consumes `p`, wherever the operand appears: a call argument, an aggregate
+// element, a view, `mem.leak`); it never re-derives them from types.
+//
+// What is tracked
+// ---------------
+//
+// Two sets of move paths (`flow.Paths`), each numbered densely in `PathId` order so that a
+// subtree of the tree stays a contiguous range of slots:
+//
+//   tracked   paths that are `owned` and whose type is linear (`Types.is_linear`): every linear
+//             local, and every field, payload or constant-index element the function names
+//             separately ("a field path is tracked only when some instruction moves or assigns
+//             that field separately" falls out: only interned places are paths).
+//   options   paths of type `?T` with `T` linear, owned or not (`%p.*` behind `&mut ?T` too):
+//             the places 4.3 tracks as "known to hold `None`".
+//
+// The fact
+// --------
+//
+// Three bit sets: `may_live` and `may_dead` over tracked slots, `none` over option slots.  The
+// state of a tracked node is the pair (may_live, may_dead):
+//
+//   (0, 0)  no path reaches here (the bottom; an unreachable side of a join, 4.3 "unless one
+//           side is `never`")
+//   (1, 0)  Live
+//   (0, 1)  Moved or Uninit (4.3 does not tell them apart for any rule; a use of an
+//           uninitialized local is sema's definite-initialization error)
+//   (1, 1)  differs between paths: the error of 4.3 / 4.6 ("a `defer` adds no run-time flag"),
+//           reported once where it arises; every later rule is quiet on such a node
+//
+// A node's bits describe the node's own obligation; a struct's state is read as the states of
+// its subtree (4.3 "the state of a struct is the join of its fields' states"): PartiallyMoved
+// is "some node of the subtree is (0, 1) and the root is (1, 0)".
+//
+// Join: union of `may_live` and `may_dead`, intersection of `none` (4.3 "intersected at
+// joins").  Bottom: both unions empty, `none` full.  Boundary (the entry): parameters' subtrees
+// Live, everything else Moved/Uninit, `none` empty.  The lattice has finite height and every
+// transfer below is monotone, so no widening is needed (`widen` is `join`).
+//
+// Transfers
+// ---------
+//
+// `sub(p)` is the tracked slots of `p`'s subtree, `up(p)` the tracked proper ancestors of `p`.
+//
+//   move p (any operand)      sub(p) := Moved                           4.1 rules 1-3
+//   copy p, Len, Discriminant,
+//   ViewConst, SwitchCase,
+//   Ref, Slice, RawAddr       no change (a read; the checks below)      4.4 "borrowing never consumes"
+//   destination d of any      sub(d) := Live; none(q) := 0 for q
+//   instruction               overlapping d, except the `None` rules    4.1 rule 5
+//   Assign/Aggregate of the
+//   `None` case into d: ?T    also none(d) := 1                         4.1 rule 5, 4.3
+//   Repeat(d, const None)     none(d) := 1 (each element)               4.3 `[None] ** N`
+//   Ref/Slice Exclusive or
+//   Reserved of p, RawAddr p  none(q) := 0 for q overlapping p           4.3 "killed on escaping
+//                                                                       `&mut` uses ... never
+//                                                                       through raw pointers"
+//   write of a local %i       none(q) := 0 for every q indexed by %i      4.3 "index changes"
+//   Call of `mem.take`, or
+//   `mem.replace` with a
+//   `None` value (LinearEnv)  none(q) := 1, q the place the `&mut`
+//                             argument borrows (its unique `Ref`)       4.1 rule 5, 4.3
+//   StorageLive l, StorageDead l
+//                             sub(l) := Moved/Uninit
+//   Deferred group (n insts)  the group's instructions transfer as      4.6
+//                             written whatever is decided: a run group
+//                             moves its named values, a skipped one
+//                             finds them Moved already; mixed ones
+//                             become Moved (one L0202, no follow-up)
+//   edge from SwitchCase p
+//   to its `None` arm         none(p) := 1                              4.3 "narrowed on ... branches"
+//   edge from Branch on
+//   `Eq/Ne(Discriminant p,
+//   const k)`, k `None`       none(p) := 1 on the `None` side            4.3 (`is None`, `is_some()`)
+//   everything else           no change
+//
+// A consumption by destructuring (4.1 rule 4) is the moves of the linear parts followed by the
+// consumption of the remaining shell; see the questions at the end.
+//
+// Checks (the reporting walk; the fact is the one before the instruction)
+// -----------------------------------------------------------------------
+//
+//   L0101  `move`, a read or a borrow of p where some node of sub(p) or up(p) is (0, 1);
+//          "used after part consumed" when only nodes strictly inside sub(p) are.  L0105
+//          instead when p is the callee of a call through a closure value (4.2 "a linear
+//          closure called twice").
+//   L0106  `move p` where p is not `owned` (below a `Deref` or a slice element: 4.1 rule 5).
+//   L0003  a destination d of linear type when sub(d) has a Live node and not none(d); always
+//          for a linear d that is not `owned` unless none(d) (4.1 rule 5).
+//   L0001  StorageDead l, or Return (every local but the result), when sub(l) has a Live node:
+//          at the instruction's span, label "created here" at the local's span.
+//   L0004  the same, when l is a `Temp`: the value of an expression was never used (4.2
+//          "discarded with `_` or as an expression statement result"), at the temporary's span.
+//   L0002  at a block with two or more reachable predecessors: a node that is (1, 0) on one
+//          incoming edge and (0, 1) on another; reported at the terminator of the block's
+//          immediate dominator ("paths join here").
+//   L0102  the same at a loop header when the (0, 1) side arrives along a retreating edge:
+//          at the retreating edge's terminator ("next iteration starts here").
+//   L0202  a `Deferred` group whose named values (the tracked places its `Call` takes with
+//          `move` that the group did not itself write) are not all Live and not all Moved, or
+//          one of which is consumed in part: at the `Deferred` marker's span (the exit).
+//   L0203  a hand-written release: a `Call` whose callee and operands are those of a group
+//          that is decided `Skip` at the next exit, followed on the only path to that exit by
+//          nothing but other such releases, plain tail instructions (`Assign`, `Aggregate`,
+//          storage markers, other groups) and `Goto`; at the call.
+//   L0204  a `DeferId` whose every reachable occurrence is `Skip`, unless each value it names
+//          was consumed by a release that L0203 reports: at the group's call span, with a
+//          label at each consumption.
+//
+// A label "consumed here" is found from the solution, not by another analysis: from the point
+// of use, walk back through instructions and predecessors whose fact has the node (0, 1) until
+// the instruction that moved it; the first such instruction in reverse post-order wins, so the
+// label is deterministic.  The help of L0001 and L0002 names the consuming functions
+// `LinearEnv.consumers` gives.
+//
+// Defers (4.6) are a function of the path-insensitive facts
+// -------------------------------------------------------
+//
+// The decision of an occurrence is read from the fact before its `Deferred` marker: Run when
+// every named node is (1, 0), Skip when every one is (0, 1), and L0202 otherwise.  Proof that
+// this is the run-time decision on every path: if the program is accepted, no node reaching the
+// marker is (1, 1), since such a node arises only at a join where it is reported as L0002 or
+// L0102 (transfers map (1, 0) and (0, 1) to pure states, and only a join unions two different
+// pure states).  So on every path to the marker each named value is in the state the fact gives,
+// and the decision is the same on all of them.  The transfers above do not depend on the
+// decision (all of them leave the named values Moved), so the solve needs no fixed point over
+// decisions.
+//
+// Summary
+// -------
+//
+// Linearity adds nothing to a function's `Summary`: what a call does with an argument is its
+// operand tag, and the only callee effects the rules name (`mem.take`, `mem.replace(.., None)`)
+// come from `LinearEnv`.  A function is analyzed once, from its own CIR and nothing else.
+//
+// Cost
+// ----
+//
+// T tracked and O option slots.  Transfers touch a subtree's slot range: O((T + O) / 64) words
+// at most, constant for a leaf.  The solver runs O((d + 2) * (I + E)) transfers and joins
+// (`flow.solve`), so O((d + 2) * (I + E) * (T + O) / 64) word operations; facts take
+// B * (2T + O) bits.  The reporting walk replays each block once; each diagnostic adds one
+// backward walk of O(I + E).
+
+import analysis.flow.flow.FnFlow
+import analysis.flow.solve.solve
+import analysis.linearity.check.Checker
+import analysis.linearity.defers.warn
+import analysis.linearity.env.LinearEnv
+import analysis.linearity.fact.Fact
+import analysis.linearity.fact.LinearProblem
+import analysis.linearity.fact.Problem
+import analysis.linearity.report.Consumption
+import analysis.linearity.report.Options
+import analysis.linearity.report.Reporter
+import analysis.linearity.tracked.Tracked
+import analysis.linearity.walk.Walk
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.side.Defers
+import cir.types.Types
+import diag.buf.Buf
+
+/// What the linearity analysis of one function gives besides its diagnostics.
+pub const Linear = linear struct {
+    /// The decision for every `Deferred` group.
+    pub defers: Defers,
+    /// Where each linear local was consumed, in the order of the walk.
+    pub consumed: List(Consumption),
+
+    /// Frees the results.
+    pub fn deinit(self: Linear) void {
+        let Linear { defers, consumed } = self
+        defers.deinit()
+        consumed.deinit()
+    }
+}
+
+/// Checks that every linear value of `function` is consumed exactly once, reports into `out`,
+/// and decides its deferred calls.
+pub fn check(
+    comptime E: LinearEnv,
+    ctx: &Ctx,
+    function: &Function,
+    flow: &FnFlow,
+    types: &Types,
+    env: &E,
+    options: Options,
+    out: &mut Buf,
+) Stop!Linear {
+    let paths = flow.paths()
+    defer var tracked = Tracked.build(E, ctx, function, paths, types, env)?
+    let client = LinearProblem.init(ctx.alloc(), function, paths, &tracked)
+    var problem = Problem.init(ctx.alloc(), client, function, paths)
+    defer _ = problem.into_client()
+    var solution = solve(Fact, Problem, &mut problem, .Forward, function, flow, ctx)?
+    defer solution.deinit(Problem, &mut problem)
+    let reporter = Reporter.init(ctx, function, types, options, out)
+    var checker = Checker.init(reporter, function.locals().len as usize)?
+    var walk = match Walk.init(ctx, function, flow, &tracked, problem.client(), &solution) {
+        Ok(walk) => walk,
+        Err(e) => {
+            checker.into_consumed().deinit()
+            return Err(e)
+        },
+    }
+    var checked = walk.replay()
+    if checked is Ok(_) { checked = checker.run(E, env, &walk) }
+    let warned = if checked is Ok(_) { warn(E, checker.reporter(), &walk, env) } else { checked }
+    let consumed = checker.into_consumed()
+    let defers = walk.into_defers()
+    if warned is Err(e) {
+        consumed.deinit()
+        defers.deinit()
+        return Err(e)
+    }
+    Ok(Linear { defers, consumed })
+}

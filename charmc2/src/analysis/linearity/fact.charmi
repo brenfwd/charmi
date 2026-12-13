@@ -1,0 +1,237 @@
+// analysis.linearity.fact: the fact of the linearity problem and its transfer.
+//
+// Exports, each imported by name (`import analysis.linearity.fact.Fact`): `Fact`, `State`,
+// `LinearProblem`, `Problem`.
+//
+// The fact and the transfer table are described in `analysis.linearity.linearity`.  `LinearProblem`
+// states the transfer by the accesses of each instruction (`flow.access`); `apply` is the step of
+// one access, shared by the solver and by the reporting walk, which checks each access against
+// the fact before it.
+
+import analysis.flow.access.Access
+import analysis.flow.access.Accesses
+import analysis.flow.paths.PathId
+import analysis.flow.paths.Paths
+import analysis.linearity.tracked.Slots
+import analysis.linearity.tracked.Tracked
+import base.bitset.BitSet
+import base.stop.Stop
+import cir.func.Function
+import cir.func.Site
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.inst.BorrowKind
+
+/// The state of one linear slot.
+pub const State = enum(u8) {
+    /// No path reaches the point.
+    Unreached,
+    /// Holds a value that must still be consumed.
+    Live,
+    /// Moved out, or not yet initialized.
+    Dead,
+    /// Live on some paths and dead on others: already reported where it arose.
+    Mixed,
+}
+
+/// The fact at one point: per linear slot whether it may be live and whether it may be dead, and
+/// per option slot whether it holds `None` on every path.
+pub const Fact = linear struct {
+    pub live: BitSet,
+    pub dead: BitSet,
+    pub none: BitSet,
+
+    /// Frees the sets.
+    pub fn deinit(self: Fact) void {
+        let Fact { live, dead, none } = self
+        live.deinit()
+        dead.deinit()
+        none.deinit()
+    }
+
+    /// A copy.
+    pub fn clone(self: &Fact, alloc: Allocator) Stop!Fact {
+        let live = self.live.clone(alloc)?
+        errdefer live.deinit()
+        let dead = self.dead.clone(alloc)?
+        errdefer dead.deinit()
+        let none = self.none.clone(alloc)?
+        Ok(Fact { live, dead, none })
+    }
+
+    /// A fact over `linears` linear slots and `options` option slots where nothing is reached.
+    pub fn empty(alloc: Allocator, linears: usize, options: usize) Stop!Fact {
+        let live = BitSet.init(alloc, linears)?
+        errdefer live.deinit()
+        let dead = BitSet.init(alloc, linears)?
+        errdefer dead.deinit()
+        var none = BitSet.init(alloc, options)?
+        none.fill()
+        Ok(Fact { live, dead, none })
+    }
+
+    /// Makes this fact equal to `other`.
+    pub fn assign(self: &mut Fact, other: &Fact) void {
+        _ = self.live.assign(&other.live)
+        _ = self.dead.assign(&other.dead)
+        _ = self.none.assign(&other.none)
+    }
+
+    /// The state of linear slot `slot`.
+    pub fn state(self: &Fact, slot: u32) State {
+        let live = self.live.contains(slot as usize)
+        let dead = self.dead.contains(slot as usize)
+        if live and dead { return .Mixed }
+        if live { return .Live }
+        if dead { return .Dead }
+        State.Unreached
+    }
+
+    /// True when some slot of `slots` is in state `wanted`.
+    pub fn any(self: &Fact, slots: Slots, wanted: State) bool {
+        for slot in slots.first..slots.end { if self.state(slot) == wanted { return true } }
+        false
+    }
+
+    /// True when option slot `slot` holds `None` on every path.
+    pub fn is_none(self: &Fact, slot: u32) bool { self.none.contains(slot as usize) }
+
+    fn set(self: &mut Fact, slots: Slots, live: bool) void {
+        for slot in slots.first..slots.end {
+            if live {
+                _ = self.live.insert(slot as usize)
+                _ = self.dead.remove(slot as usize)
+            } else {
+                _ = self.dead.insert(slot as usize)
+                _ = self.live.remove(slot as usize)
+            }
+        }
+    }
+
+    fn clear_none(self: &mut Fact, slots: Slots) void {
+        for slot in slots.first..slots.end { _ = self.none.remove(slot as usize) }
+    }
+}
+
+/// What the analysis knows about the function while it solves and reports.
+pub const LinearProblem = struct {
+    alloc: Allocator,
+    function: &Function,
+    paths: &Paths,
+    tracked: &Tracked,
+
+    /// The problem for `function`, over the slots of `tracked`.
+    pub fn init(
+        alloc: Allocator,
+        function: &Function,
+        paths: &Paths,
+        tracked: &Tracked,
+    ) LinearProblem {
+        LinearProblem { alloc, function, paths, tracked }
+    }
+
+    /// Nothing reaches: no slot live or dead, every option `None` (the unit of the join).
+    pub fn bottom(self: &mut LinearProblem) Stop!Fact {
+        Fact.empty(self.alloc, self.tracked.linear_count(), self.tracked.option_count())
+    }
+
+    /// The entry: the parameters live, every other linear slot dead (not yet initialized), no
+    /// option known `None`.
+    pub fn boundary(self: &mut LinearProblem) Stop!Fact {
+        var fact = self.bottom()?
+        fact.dead.fill()
+        fact.none.clear()
+        for param in self.function.params().iter() {
+            fact.set(self.tracked.linear_of(self.paths, self.paths.root(param)), true)
+        }
+        Ok(fact)
+    }
+
+    /// A copy of `fact`.
+    pub fn clone(self: &mut LinearProblem, fact: &Fact) Stop!Fact { fact.clone(self.alloc) }
+
+    /// Frees `fact`.
+    pub fn deinit_fact(self: &mut LinearProblem, fact: Fact) void { fact.deinit() }
+
+    /// Live or dead on some path: union; `None` on every path: intersection.
+    pub fn join(self: &mut LinearProblem, into: &mut Fact, from: &Fact) Stop!bool {
+        let live = into.live.union_with(&from.live)
+        let dead = into.dead.union_with(&from.dead)
+        let none = into.none.intersect_with(&from.none)
+        Ok(live or dead or none)
+    }
+
+    /// The lattice is finite: widening is the join.
+    pub fn widen(self: &mut LinearProblem, into: &mut Fact, from: &Fact) Stop!bool {
+        self.join(into, from)
+    }
+
+    /// The edge of a test for a case on which an option holds `None`.
+    pub fn edge(self: &mut LinearProblem, fact: &mut Fact, from: BlockId, to: BlockId) Stop!void {
+        let found = self.tracked.none_edge(from) ?? return Ok()
+        if found.to != to { return Ok() }
+        if self.tracked.option_slot(found.option) is Some(slot) {
+            _ = fact.none.insert(slot as usize)
+        }
+        Ok()
+    }
+
+    /// The transfer of one instruction or terminator: each access in order, then the `None`
+    /// the instruction stores.
+    pub fn accesses(
+        self: &mut LinearProblem,
+        fact: &mut Fact,
+        site: Site,
+        list: []Access,
+    ) Stop!void {
+        for access in list { self.apply(fact, &access) }
+        if site is .Inst(id) { self.made_none(fact, id) }
+        Ok()
+    }
+
+    /// The step of one access.
+    pub fn apply(self: &LinearProblem, fact: &mut Fact, access: &Access) void {
+        match *access {
+            .Read(_) => {},
+            .Move(path) => {
+                fact.set(self.tracked.linear_of(self.paths, path), false)
+                self.kill_none(fact, path)
+            },
+            .Write(path) => {
+                fact.set(self.tracked.linear_of(self.paths, path), true)
+                self.kill_none(fact, path)
+                if self.paths.parent(path) is None {
+                    for indexed in self.tracked.indexed_by(self.paths.local(path)) {
+                        self.kill_none(fact, indexed)
+                    }
+                }
+            },
+            .Borrow(path, kind) => if kind != BorrowKind.Shared { self.kill_none(fact, path) },
+            .Address(path, _) => self.kill_none(fact, path),
+            .StorageLive(path) | .StorageDead(path) => {
+                fact.set(self.tracked.linear_of(self.paths, path), false)
+                self.kill_none(fact, path)
+            },
+        }
+    }
+
+    /// The `None` instruction `id` leaves behind it, if any.
+    pub fn made_none(self: &LinearProblem, fact: &mut Fact, id: InstId) void {
+        let path = self.tracked.none_made(id) ?? return
+        let slots = self.tracked.options_of(self.paths, path)
+        for slot in slots.first..slots.end { _ = fact.none.insert(slot as usize) }
+    }
+
+    // Nothing at or below `path`, nor any option holding it, is known `None` any more.
+    fn kill_none(self: &LinearProblem, fact: &mut Fact, path: PathId) void {
+        fact.clear_none(self.tracked.options_of(self.paths, path))
+        var up = self.paths.parent(path)
+        while up is Some(above) {
+            if self.tracked.option_slot(above) is Some(slot) { _ = fact.none.remove(slot as usize) }
+            up = self.paths.parent(above)
+        }
+    }
+}
+
+/// `LinearProblem` as a solver problem.
+pub const Problem = Accesses(Fact, LinearProblem)

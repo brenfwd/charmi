@@ -1,0 +1,361 @@
+// analysis.linearity.check: the second replay of the walk, which checks every access.
+//
+// Exports, each imported by name (`import analysis.linearity.check.Checker`): `Checker`.
+//
+// Each reachable block is replayed from its solved input; each access of each instruction is
+// checked against the fact before it (the table of checks is in `analysis.linearity.linearity`), then
+// applied.  The instructions of a group that does not run are applied unchecked: the values they
+// move are consumed already.  A block with two predecessors or more is checked for values that
+// are live on one incoming edge and consumed on another.
+
+import analysis.flow.access.Access
+import analysis.flow.access.inst_accesses
+import analysis.flow.paths.PathId
+import analysis.flow.paths.Paths
+import analysis.linearity.env.LinearEnv
+import analysis.linearity.fact.Fact
+import analysis.linearity.naming.Subject
+import analysis.linearity.report.Consumption
+import analysis.linearity.report.Reporter
+import analysis.linearity.walk.Group
+import analysis.linearity.walk.Moved
+import analysis.linearity.walk.Walk
+import base.bitset.BitSet
+import base.stop.Stop
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.inst.Callee
+import cir.inst.Inst
+import cir.inst.Operand
+import diag.diagnostic.Pos
+
+/// The checks of one function.
+pub const Checker = linear struct {
+    reporter: Reporter,
+    // The locals already reported used after a move: one report each.
+    used: BitSet,
+    /// Where each linear local was consumed, for tools.
+    pub consumed: List(Consumption),
+
+    /// A checker that reports through `reporter`.
+    pub fn init(reporter: Reporter, locals: usize) Stop!Checker {
+        let alloc = reporter.alloc()
+        Ok(Checker {
+            reporter,
+            used: BitSet.init(alloc, locals)?,
+            consumed: List(Consumption).init(alloc)
+        })
+    }
+
+    /// Frees the checker; the consumptions are handed back.
+    pub fn into_consumed(self: Checker) List(Consumption) {
+        let Checker { reporter: _, used, consumed } = self
+        used.deinit()
+        consumed
+    }
+
+    /// The reporter, for the checks of deferred calls that follow.
+    pub fn reporter(self: &mut Checker) &mut Reporter { &mut self.reporter }
+
+    /// Checks every reachable block, then every join.
+    pub fn run(self: &mut Checker, comptime E: LinearEnv, env: &E, walk: &Walk) Stop!void {
+        let graph = walk.flow.graph()
+        for position in 0..graph.reachable_count() {
+            walk.ctx.check()?
+            let block = graph.rpo(position) ?? continue
+            self.block(E, env, block, walk)?
+        }
+        for position in 0..graph.reachable_count() {
+            let block = graph.rpo(position) ?? continue
+            self.join(E, env, block, walk)?
+        }
+        Ok()
+    }
+
+    fn block(
+        self: &mut Checker,
+        comptime E: LinearEnv,
+        env: &E,
+        block: BlockId,
+        walk: &Walk,
+    ) Stop!void {
+        var fact = walk.solution.input(block).clone(self.reporter.alloc())?
+        defer fact.deinit()
+        defer var list = List(Access).init(self.reporter.alloc())
+        for (index, id) in walk.function.block_insts(block).iter().enumerate() {
+            let inst = walk.function.inst(id)
+            if walk.skipped(id) or inst is .Deferred(_) {
+                if inst is .Deferred(_) { self.group(id, walk)? }
+                walk.step(&mut fact, id)?
+                continue
+            }
+            list.clear()
+            inst_accesses(walk.function, walk.flow.paths(), &inst, &mut list)?
+            let at = Point { block, index: index.truncate(u32), id }
+            for access in list.as_slice() {
+                self.access(E, env, &fact, &access, &at, &inst, walk)?
+                walk.problem.apply(&mut fact, &access)
+            }
+            walk.problem.made_none(&mut fact, id)
+        }
+        if walk.function.terminator(block) is .Return {
+            let at = self.reporter.pos(walk.function.term_span(block))
+            for local in walk.function.locals().iter() {
+                if local == walk.function.result() { continue }
+                self.leak(E, env, &fact, local, at, walk)?
+            }
+        }
+        Ok()
+    }
+
+    // The check of one access, against `fact` before it.
+    fn access(
+        self: &mut Checker,
+        comptime E: LinearEnv,
+        env: &E,
+        fact: &Fact,
+        access: &Access,
+        at: &Point,
+        inst: &Inst,
+        walk: &Walk,
+    ) Stop!void {
+        match *access {
+            .Read(path) | .Borrow(path, _) | .Address(path, _) => self.use_of(
+                fact,
+                path,
+                at,
+                inst,
+                false,
+                walk,
+            ),
+            .Move(path) => {
+                let paths = walk.flow.paths()
+                if not paths.owned(path) and self.is_linear(path, walk)? {
+                    return self.reporter.moved_out_of_ref(
+                        &subject(walk, path),
+                        self.operand_pos(path, at, inst, walk),
+                    )
+                }
+                if paths.parent(path) is None and
+                    not walk.tracked.linear_of(paths, path).is_empty() {
+                    self.consumed.push(Consumption { local: paths.local(path), at: at.id })?
+                }
+                self.use_of(fact, path, at, inst, is_callee(paths, inst, path), walk)
+            },
+            .Write(path) => self.write(fact, path, at, walk),
+            .StorageDead(path) => {
+                let pos = self.reporter.pos(walk.function.inst_span(at.id))
+                self.leak(E, env, fact, walk.flow.paths().local(path), pos, walk)
+            },
+            .StorageLive(_) => Ok(),
+        }
+    }
+
+    // L0101 / L0105: a use of `path` where it, a part of it or what holds it is consumed.
+    fn use_of(
+        self: &mut Checker,
+        fact: &Fact,
+        path: PathId,
+        at: &Point,
+        inst: &Inst,
+        call: bool,
+        walk: &Walk,
+    ) Stop!void {
+        let paths = walk.flow.paths()
+        let slots = walk.tracked.linear_of(paths, path)
+        if fact.any(slots, .Mixed) { return Ok() }
+        var dead: ?u32 = None
+        for slot in slots.first..slots.end {
+            if fact.state(slot) == .Dead and dead is None { dead = Some(slot) }
+        }
+        var up = paths.parent(path)
+        while up is Some(above) {
+            if walk.tracked.linear_slot(above) is Some(slot) {
+                if fact.state(slot) == .Mixed { return Ok() }
+                if fact.state(slot) == .Dead and dead is None { dead = Some(slot) }
+            }
+            up = paths.parent(above)
+        }
+        let slot = dead ?? return Ok()
+        if not self.used.insert(paths.local(path).raw() as usize) { return Ok() }
+        let moved = walk.find_move(slot, at.block, at.index)?
+        self.reporter.used_after_move(
+            &subject(walk, path),
+            self.operand_pos(path, at, inst, walk),
+            moved,
+            call,
+        )
+    }
+
+    // L0003: a write of a linear value over one that is still live.
+    fn write(self: &mut Checker, fact: &Fact, path: PathId, at: &Point, walk: &Walk) Stop!void {
+        let paths = walk.flow.paths()
+        if not self.is_linear(path, walk)? { return Ok() }
+        if walk.tracked.option_slot(path) is Some(slot) and fact.is_none(slot) { return Ok() }
+        let slots = walk.tracked.linear_of(paths, path)
+        if paths.owned(path) {
+            if fact.any(slots, .Mixed) or not fact.any(slots, .Live) { return Ok() }
+        }
+        self.reporter.overwrite(
+            &subject(walk, path),
+            self.reporter.pos(walk.function.inst_span(at.id)),
+        )
+    }
+
+    // L0001 / L0004: `local` goes out of scope at `at` holding a live value.
+    fn leak(
+        self: &mut Checker,
+        comptime E: LinearEnv,
+        env: &E,
+        fact: &Fact,
+        local: LocalId,
+        at: Pos,
+        walk: &Walk,
+    ) Stop!void {
+        let root = walk.flow.paths().root(local)
+        let slots = walk.tracked.linear_of(walk.flow.paths(), root)
+        if fact.any(slots, .Mixed) or not fact.any(slots, .Live) { return Ok() }
+        self.reporter.leak(E, env, &subject(walk, root), at)
+    }
+
+    // L0002 / L0102 at `block`: a value live on one incoming edge and consumed on another.
+    fn join(
+        self: &mut Checker,
+        comptime E: LinearEnv,
+        env: &E,
+        block: BlockId,
+        walk: &Walk,
+    ) Stop!void {
+        let graph = walk.flow.graph()
+        var reached: usize = 0
+        for pred in graph.preds(block) { if walk.out(pred) is Some(_) { reached += 1 } }
+        if reached < 2 { return Ok() }
+        var reported: ?LocalId = None
+        for slot in 0..walk.tracked.linear_count().truncate(u32) {
+            let path = walk.tracked.linear_path(slot)
+            let local = walk.flow.paths().local(path)
+            if reported == Some(local) { continue }
+            let (live, dead) = self.sides(block, slot, walk) ?? continue
+            reported = Some(local)
+            let looped = walk.flow.dominates(block, dead) and not walk.flow.dominates(block, live)
+            let moved = walk.find_move(slot, dead, walk.function.block_insts(dead).len)?
+            let at = if looped {
+                self.reporter.pos(walk.function.term_span(dead))
+            } else {
+                let opener = walk.flow.doms().idom(graph, block) ?? block
+                self.reporter.pos(walk.function.term_span(opener))
+            }
+            self.reporter.disagree(
+                E,
+                env,
+                &subject(walk, walk.flow.paths().root(local)),
+                at,
+                moved,
+                looped,
+            )?
+        }
+        Ok()
+    }
+
+    // A predecessor of `block` where `slot` is live and one where it is consumed, when the two
+    // exist and none is already of both states.
+    fn sides(self: &Checker, block: BlockId, slot: u32, walk: &Walk) ?(BlockId, BlockId) {
+        var live: ?BlockId = None
+        var dead: ?BlockId = None
+        for pred in walk.flow.graph().preds(block) {
+            let fact = walk.out(pred) ?? continue
+            match fact.state(slot) {
+                .Live => if live is None { live = Some(pred) },
+                .Dead => if dead is None { dead = Some(pred) },
+                .Mixed => return None,
+                .Unreached => {},
+            }
+        }
+        Some((live?, dead?))
+    }
+
+    // L0202 for the group the marker `marker` opens, when its verdict is one.
+    fn group(self: &mut Checker, marker: InstId, walk: &Walk) Stop!void {
+        let group = *(walk.group(marker) ?? return Ok())
+        match group.verdict {
+            .Split(consumed, kept) => self.split(&group, consumed, kept, walk),
+            .Partial(path) => self.partial(&group, path, walk),
+            .Run | .Skip | .Quiet => Ok(),
+        }
+    }
+
+    fn split(
+        self: &mut Checker,
+        group: &Group,
+        consumed: PathId,
+        kept: PathId,
+        walk: &Walk,
+    ) Stop!void {
+        let slots = walk.tracked.linear_of(walk.flow.paths(), consumed)
+        let moved = walk.find_move(slots.first, group.block, group.index)?
+        var by_defer = false
+        if moved is Some(site) and walk.in_group(site.at) is Some(_) {
+            by_defer = not walk.skipped(site.at)
+        }
+        self.reporter.split_defer(
+            group,
+            &subject(walk, consumed),
+            &subject(walk, kept),
+            moved,
+            by_defer,
+        )
+    }
+
+    fn partial(self: &mut Checker, group: &Group, path: PathId, walk: &Walk) Stop!void {
+        let slots = walk.tracked.linear_of(walk.flow.paths(), path)
+        var part = path
+        var moved: ?Moved = None
+        for slot in slots.first..slots.end {
+            if walk.find_move(slot, group.block, group.index)? is Some(site) {
+                moved = Some(site)
+                part = walk.tracked.linear_path(slot)
+                break
+            }
+        }
+        self.reporter.partial_defer(group, &subject(walk, path), &subject(walk, part), moved)
+    }
+
+    fn is_linear(self: &Checker, path: PathId, walk: &Walk) Stop!bool {
+        let ty = walk.flow.paths().ty(path) ?? return Ok(false)
+        self.reporter.is_linear(ty)
+    }
+
+    // The position of the operand of `inst` that reads `path`, or of the instruction.
+    fn operand_pos(self: &Checker, path: PathId, at: &Point, inst: &Inst, walk: &Walk) Pos {
+        var operands = List(Operand).init(self.reporter.alloc())
+        defer operands.deinit()
+        if inst.operands(&mut operands) is Ok(_) {
+            for (number, operand) in operands.as_slice().enumerate() {
+                let place = operand.place() ?? continue
+                if walk.flow.paths().of_place(place) != path { continue }
+                let span = walk.function.operand_span(at.id, number.truncate(u32)) ?? break
+                return self.reporter.pos(Some(span))
+            }
+        }
+        self.reporter.pos(walk.function.inst_span(at.id))
+    }
+}
+
+// An instruction and where it is.
+const Point = struct {
+    block: BlockId,
+    index: u32,
+    id: InstId,
+}
+
+// True when `path` is moved as the callee of a call through a function value.
+fn is_callee(paths: &Paths, inst: &Inst, path: PathId) bool {
+    let Inst.Call(v) = *inst else { return false }
+    let Callee.Indirect(target) = v.callee else { return false }
+    let Operand.Move(place) = target else { return false }
+    paths.of_place(place) == path
+}
+
+// What the messages need of `path`.
+fn subject(walk: &Walk, path: PathId) Subject { Subject.from(walk.flow.paths(), path) }
