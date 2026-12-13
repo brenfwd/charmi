@@ -1,0 +1,166 @@
+// backend.crossrun.support: the routines of the compiler's support library that lowered code
+// calls (`backend.abi.runtime`), as host functions of `backend.lir.eval`, so that a run that
+// reaches one is compared with the interpreter instead of being counted as a call outside the
+// program.
+//
+// Exports, each imported by name (`import backend.crossrun.support.define_support`):
+// `define_support`.
+//
+// Each follows the C convention on x86-64 System V, as the lowering calls it: a 128-bit integer
+// travels in two integer parts, the low word first, and comes back in `Int(0)` and `Int(1)`; a
+// float travels in `Float(0)`.  A float converted to a 128-bit integer is rounded toward zero;
+// outside the type the routine's result is not specified and the lowered code clamps it, so the
+// host gives 0 there and a missing clamp shows in the comparison.
+
+import backend.abi.runtime
+import backend.lir.eval.Eval
+import backend.lir.eval.HostFn
+import backend.lir.eval.Memory
+import backend.lir.eval.Parts
+import backend.lir.ops.Fault
+import base.ctx.Ctx
+import base.stop.Stop
+import std.math
+
+/// Defines every support routine in `eval`.
+pub fn define_support(ctx: &Ctx, eval: &mut Eval) Stop!void {
+    let routines: [_]([]u8, HostFn) = [
+        (runtime.DIV_I128, divide_i128),
+        (runtime.DIV_U128, divide_u128),
+        (runtime.REM_I128, remainder_i128),
+        (runtime.REM_U128, remainder_u128),
+        (runtime.I128_TO_FLOAT[0], i128_to_f64),
+        (runtime.I128_TO_FLOAT[1], i128_to_f32),
+        (runtime.U128_TO_FLOAT[0], u128_to_f64),
+        (runtime.U128_TO_FLOAT[1], u128_to_f32),
+        (runtime.FLOAT_TO_I128[0], f64_to_i128),
+        (runtime.FLOAT_TO_I128[1], f32_to_i128),
+        (runtime.FLOAT_TO_U128[0], f64_to_u128),
+        (runtime.FLOAT_TO_U128[1], f32_to_u128),
+    ]
+    for (name, host) in routines { eval.define_host(ctx.symbols.intern(name)?, host)? }
+    Ok()
+}
+
+// The 128-bit integer argument whose low word is in `Int(first)`.
+fn wide_arg(parts: &Parts, first: u8) ?u128 {
+    let low = parts.get(.Int(first))?
+    let high = parts.get(.Int(first + 1))?
+    Some(((high as u128) << 64) | low as u128)
+}
+
+// Returns the 128-bit integer `value`.
+fn return_wide(parts: &mut Parts, value: u128) void {
+    parts.clear()
+    parts.set(.Int(0), value.truncate(u64))
+    parts.set(.Int(1), (value >> 64).truncate(u64))
+}
+
+// Returns the float bits `bits` in the first float part.
+fn return_float(parts: &mut Parts, bits: u64) void {
+    parts.clear()
+    parts.set(.Float(0), bits)
+}
+
+// The two 128-bit arguments of a division routine.
+fn operands(parts: &Parts) ?(u128, u128) { Some((wide_arg(parts, 0)?, wide_arg(parts, 2)?)) }
+
+fn divide_i128(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    let (a, b) = operands(parts) ?? return Some(.MissingPart)
+    let quotient = a.bit_cast(i128).checked_div(b.bit_cast(i128)) ?? return Some(.DivisionByZero)
+    return_wide(parts, quotient.bit_cast(u128))
+    None
+}
+
+fn divide_u128(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    let (a, b) = operands(parts) ?? return Some(.MissingPart)
+    return_wide(parts, a.checked_div(b) ?? return Some(.DivisionByZero))
+    None
+}
+
+fn remainder_i128(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    let (a, b) = operands(parts) ?? return Some(.MissingPart)
+    let rest = a.bit_cast(i128).checked_rem(b.bit_cast(i128)) ?? return Some(.DivisionByZero)
+    return_wide(parts, rest.bit_cast(u128))
+    None
+}
+
+fn remainder_u128(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    let (a, b) = operands(parts) ?? return Some(.MissingPart)
+    return_wide(parts, a.checked_rem(b) ?? return Some(.DivisionByZero))
+    None
+}
+
+fn i128_to_f64(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    let value = wide_arg(parts, 0) ?? return Some(.MissingPart)
+    return_float(parts, f64.round_from(value.bit_cast(i128)).bit_cast(u64))
+    None
+}
+
+fn i128_to_f32(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    let value = wide_arg(parts, 0) ?? return Some(.MissingPart)
+    return_float(parts, f32.round_from(value.bit_cast(i128)).bit_cast(u32) as u64)
+    None
+}
+
+fn u128_to_f64(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    let value = wide_arg(parts, 0) ?? return Some(.MissingPart)
+    return_float(parts, f64.round_from(value).bit_cast(u64))
+    None
+}
+
+fn u128_to_f32(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    let value = wide_arg(parts, 0) ?? return Some(.MissingPart)
+    return_float(parts, f32.round_from(value).bit_cast(u32) as u64)
+    None
+}
+
+// The float argument, as an `f64`: exact for an `f32`.
+fn float_arg(parts: &Parts, narrow: bool) ?f64 {
+    let bits = parts.get(.Float(0))?
+    if narrow { return Some(bits.truncate(u32).bit_cast(f32) as f64) }
+    Some(bits.bit_cast(f64))
+}
+
+// `value` rounded toward zero, as a signed 128-bit integer; 0 outside the type.
+fn to_i128(parts: &mut Parts, narrow: bool) ?Fault {
+    let value = float_arg(parts, narrow) ?? return Some(.MissingPart)
+    let whole = i128.try_from(math.trunc(value)) ?? 0
+    return_wide(parts, whole.bit_cast(u128))
+    None
+}
+
+// `value` rounded toward zero, as an unsigned 128-bit integer; 0 outside the type.
+fn to_u128(parts: &mut Parts, narrow: bool) ?Fault {
+    let value = float_arg(parts, narrow) ?? return Some(.MissingPart)
+    return_wide(parts, u128.try_from(math.trunc(value)) ?? 0)
+    None
+}
+
+fn f64_to_i128(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    to_i128(parts, false)
+}
+
+fn f32_to_i128(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    to_i128(parts, true)
+}
+
+fn f64_to_u128(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    to_u128(parts, false)
+}
+
+fn f32_to_u128(memory: &mut Memory, parts: &mut Parts) ?Fault {
+    _ = memory
+    to_u128(parts, true)
+}

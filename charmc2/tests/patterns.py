@@ -1,0 +1,194 @@
+"""Defect patterns that reviews found in the new compiler's sources, each a rule with no exceptions.
+
+- vacuous-test: a `return Ok()` inside a `test` block ends the test as passed before it checked anything.  A
+  test that cannot run returns `testing.skip(why)`; a value it needs and does not get is a failure,
+  `Err(testing.fail(why))`.
+- typed-variant-names: a `match` whose every arm maps a variant to a string of its own name
+  (`.Abs64 => "Abs64"`).  The names are the enum's own: read them from `E.variants` (`v.name`), so that a
+  renamed or added variant cannot leave the table behind.
+- size-truncate: a size or an alignment narrowed by `.truncate(u8|u16|u32)` (`layout.size.truncate(u32)`,
+  `align.truncate(u8)`): a value past the narrow type is cut silently, a 4096-byte alignment becomes 0.  The
+  checked forms say what happens instead: `u32.try_from(size) ?? return Err(ctx.bug(...))`, or a wider field.
+  The size of a primitive type (`u64.size`) is a constant and is not a finding.
+
+Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
+`charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
+
+Run: `python3 charmc2/tests/patterns.py` (or `./x next lint`).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCES = os.path.join(os.path.dirname(HERE), "src")
+
+TEST_START = re.compile(r'^test\s+"')
+VACUOUS = re.compile(r"\breturn\s+Ok\(\)")
+FUNCTION_LITERAL = re.compile(r"\bfn\b")
+MATCH_START = re.compile(r"\bmatch\b.*\{\s*$")
+NAME_ARM = re.compile(r'^\s*\.(\w+)\s*=>\s*"(\w+)",?\s*$')
+ARM = re.compile(r"^\s*[.\w|( ]+=>")
+SIZE_TRUNCATE = re.compile(r"(?<![\w.])([a-z_]\w*(?:\.[a-z_]\w*)*)\.truncate\(u(?:8|16|32)\)")
+SIZE_NAME = re.compile(r"^(?:size|align|\w+_size|\w+_align)$")
+PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
+
+
+def vacuous_tests(lines: list[str]) -> list[int]:
+    """The line numbers of each `return Ok()` of a top-level `test` block itself: one inside a
+    function literal the test passes along returns from that function, not from the test."""
+    found: list[int] = []
+    inside = False
+    depth = 0
+    closure: int | None = None
+    entered = False
+    for number, line in enumerate(lines, 1):
+        if TEST_START.match(line):
+            inside, depth, closure = True, 0, None
+        elif inside and line == "}":
+            inside = False
+            continue
+        if not inside:
+            continue
+        code = line.split("//", 1)[0]
+        if closure is not None and depth > closure:
+            entered = True
+        elif closure is not None and entered:
+            closure = None
+        in_closure = closure is not None and entered
+        if not in_closure and VACUOUS.search(code) and not FUNCTION_LITERAL.search(code):
+            found.append(number)
+        if closure is None and FUNCTION_LITERAL.search(code) and not TEST_START.match(line):
+            closure, entered = depth, False
+        depth += code.count("{") - code.count("}")
+        if closure is not None and not entered and depth == closure and "{" in code:
+            closure = None  # a function literal on one line
+    return found
+
+
+def typed_variant_names(lines: list[str]) -> list[int]:
+    """The line number of each `match` of two or more arms, every one `.Name => "Name"`."""
+    found: list[int] = []
+    for start, line in enumerate(lines):
+        if not MATCH_START.search(line):
+            continue
+        indent = len(line) - len(line.lstrip())
+        arms = 0
+        own_names = True
+        for body in lines[start + 1 :]:
+            if body.strip() == "}" and len(body) - len(body.lstrip()) == indent:
+                break
+            if not ARM.match(body):
+                continue
+            arms += 1
+            named = NAME_ARM.match(body)
+            if named is None or named.group(1) != named.group(2):
+                own_names = False
+                break
+        if own_names and arms >= 2:
+            found.append(start + 1)
+    return found
+
+
+def size_truncates(lines: list[str]) -> list[int]:
+    """The line numbers that narrow a size or an alignment of a value with `.truncate`."""
+    found: list[int] = []
+    for number, line in enumerate(lines, 1):
+        code = line.split("//", 1)[0]
+        for match in SIZE_TRUNCATE.finditer(code):
+            path = match.group(1).split(".")
+            if SIZE_NAME.match(path[-1]) and path[0] not in PRIMITIVES:
+                found.append(number)
+                break
+    return found
+
+
+RULES = {
+    "vacuous-test": vacuous_tests,
+    "typed-variant-names": typed_variant_names,
+    "size-truncate": size_truncates,
+}
+
+
+def findings(root: str) -> list[str]:
+    """`FILE:LINE: RULE` for every hit below `root`, in path order."""
+    out: list[str] = []
+    for folder, dirs, files in os.walk(root):
+        dirs.sort()
+        for name in sorted(files):
+            if not name.endswith(".charmi"):
+                continue
+            path = os.path.join(folder, name)
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            rel = os.path.relpath(path, root)
+            for rule, check in RULES.items():
+                out += [f"{rel}:{number}: {rule}" for number in check(lines)]
+    return out
+
+
+class RealTree(unittest.TestCase):
+    def test_no_source_has_a_pattern(self) -> None:
+        self.assertEqual(findings(SOURCES), [])
+
+
+class Detection(unittest.TestCase):
+    """Each rule finds its pattern and spares the forms it asks for."""
+
+    def test_vacuous_test(self) -> None:
+        text = [
+            'test "a" {',
+            "    let x = f() ?? return Ok()",
+            "}",
+            'test "b" {',
+            '    let y = g() ?? return Err(testing.fail("no g"))',
+            '    let z = h() ?? return testing.skip("no tool")',
+            "}",
+            'test "c" {',
+            "    let same = each(fn |name| Stop!void {",
+            "        if name == \"\" { return Ok() }",
+            "        Ok()",
+            "    })?",
+            "    defer list.drain_into(fn (f) { f.deinit() })",
+            "    let z = h() ?? return Ok()",
+            "}",
+            "fn k() !void {",
+            "    return Ok()",
+            "}",
+        ]
+        self.assertEqual(vacuous_tests(text), [2, 14])
+
+    def test_typed_variant_names(self) -> None:
+        text = [
+            "    pub fn text(self: &K) []u8 {",
+            "        match *self {",
+            '            .Abs64 => "Abs64",',
+            '            .Pc32 => "Pc32",',
+            "        }",
+            "    }",
+            "    pub fn other(self: &K) []u8 {",
+            "        match *self {",
+            '            .Abs64 => "Abs64",',
+            '            .Pc32 => "pc32",',
+            "        }",
+            "    }",
+        ]
+        self.assertEqual(typed_variant_names(text), [2])
+
+    def test_size_truncate(self) -> None:
+        text = [
+            "    slot_align: align.truncate(u8),",
+            "    let size = aggregate.size.truncate(u32)",
+            "    let word = u64.size.truncate(u32)",
+            "    let low = value.truncate(u32)",
+            "    let size = u32.try_from(aggregate.size) ?? return Err(ctx.bug(\"too large\"))",
+            "    // `layout.size.truncate(u32)` in a comment",
+        ]
+        self.assertEqual(size_truncates(text), [1, 2])
+
+
+if __name__ == "__main__":
+    unittest.main()
