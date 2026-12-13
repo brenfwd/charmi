@@ -1,0 +1,709 @@
+// sema.resolve.report: the diagnostics of names, each with the help that fits.
+//
+// Exports, each imported by name (`import sema.resolve.report.report_unfound`): `Wanted`,
+// `Scene`, `MemberUse`, `report_unfound`, `report_access`, `report_stuck`, `report_not_a_type`,
+// `report_no_member`.
+//
+// Every caller that meets a name without a meaning, a name it may not use, a path that stops or
+// a member that is not there reports it here, so the words and the helps are the same wherever
+// the name is written and no caller builds a suggestion of its own.  The wording is the installed
+// compiler's (probed):
+//
+//   N0001  cannot find value `x` in this scope / cannot find type `T` in this scope, "not found";
+//          cannot find `Nope` in module `a`, "not found in this module".  The help, the first
+//          that applies: `std` is a package; the module's own name; the names other languages
+//          use (`HashMap`, `Vec`, `Option`, `Result`); a member or field of the enclosing type
+//          (`Self.make`, `self.n`); the nearest spelling in scope (`near`); a `std` item or
+//          module the program did not import; for a type, the general hint.
+//   N0101  `h` is private to module `a`, "private item", with a label at the definition.
+//   N0103  `t` is test-only (`pub(test)`) and cannot be used outside test code.
+//   N0204  `x` is ambiguous: it is supplied by `import a.*` (fn `x` of module `a`) and by ..,
+//          with a label at each definition and the single-item import as the help.
+//   N0005  expected a type, found constant `N` / function `f`; N0007 .. found module `a`.
+//   N0003  no field `xx` on type `T`; N0004 no method named `y` on type `T`, no associated
+//          function named `f` in `T`, no associated item named `z` in `T`, with the nearest
+//          member as the help (the reflection members for an associated item).
+//
+// The help data is gathered only here, when a diagnostic is made: it reads `module_items` of the
+// module, of its glob imports and, for the `std` help, of the standard library's modules.
+
+import base.decl.DeclId
+import base.decl.SegmentKind
+import base.stop.Stop
+import base.sym.Sym
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import index.resolved.ModuleId
+import sema.builtin.method_rows.ROWS
+import sema.builtin.prelude.PRELUDE
+import sema.queries.host.Host
+import sema.queries.item_head.ItemHead
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
+import sema.queries.lookup.Meaning
+import sema.queries.member.Member
+import sema.queries.member.MemberKey
+import sema.queries.module_items.ModuleItems
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.resolve.near.Nearest
+import sema.resolve.path.Stuck
+import sema.resolve.visible.Access
+import sema.resolve.visible.module_of
+import std.str.fmt
+import types.facts.Shape
+import types.key.TypeId
+
+/// What a name was asked for.
+pub const Wanted = enum(u8) {
+    Value,
+    Type,
+}
+
+/// Where a name was written, for the help of its diagnostic.
+pub const Scene = struct {
+    /// The module of the use.
+    pub module: DeclId,
+    pub wanted: Wanted,
+    /// The locals visible at the use, for the nearest spelling.
+    pub locals: []Sym,
+    /// The type whose body holds the use (`Self`), if one does.
+    pub self_type: ?TypeId,
+}
+
+/// How a member was asked for, for the words of N0003 and N0004.
+pub const MemberUse = enum(u8) {
+    /// `x.name` read.
+    Field,
+    /// `x.name(..)`.
+    Method,
+    /// `T.name(..)`.
+    AssociatedCall,
+    /// `T.name` read.
+    Associated,
+}
+
+/// Reports the name `name` that `lookup` found no meaning for (`meaning` is its `None`).
+pub fn report_unfound(
+    db: &Db(Host),
+    out: &mut Buf,
+    at: Pos,
+    scene: &Scene,
+    name: Sym,
+    meaning: &Meaning,
+) Stop!void {
+    let .None(why, candidates) = *meaning else { return Ok() }
+    match why {
+        .Missing => missing(db, out, at, scene, name),
+        .NotVisible => match candidates.get(0) {
+            Some(decl) => report_access(db, out, at, *decl, .Private),
+            None => missing(db, out, at, scene, name),
+        },
+        .Ambiguous => ambiguous(db, out, at, name, candidates),
+    }
+}
+
+// N0001 for a name nothing in scope has.
+//
+// The functions of the help ask the session, so they run on the stack of the query that reads
+// the name: each keeps the questions in a small frame and writes its text in a function of its
+// own that asks nothing.
+fn missing(db: &Db(Host), out: &mut Buf, at: Pos, scene: &Scene, name: Sym) Stop!void {
+    let help = missing_help(db, scene, name)?
+    write_missing(db, out, at, scene.wanted, name, help)
+}
+
+fn write_missing(
+    db: &Db(Host),
+    out: &mut Buf,
+    at: Pos,
+    wanted: Wanted,
+    name: Sym,
+    help: ?[]u8,
+) Stop!void {
+    let alloc = db.ctx().alloc()
+    let what = if wanted == .Type { "type" } else { "value" }
+    let message = message_of(
+        alloc,
+        fmt("cannot find {} `{}` in this scope", what, db.host().symbols.text(name)).to_string(
+            alloc,
+        ),
+    )
+    var b = Builder.init(alloc, Code.UnknownName, at, "not found", message)
+    if help is Some(text) { b.help(text) }
+    out.report(b.finish())
+    Ok()
+}
+
+// The help of N0001, the first that applies.
+fn missing_help(db: &Db(Host), scene: &Scene, name: Sym) Stop!?[]u8 {
+    let host = db.host()
+    let text = host.symbols.text(name)
+    if text == "std" { return Ok(Some(STD_HELP)) }
+    if host.symbols.text(host.decls.segment(scene.module).name) == text {
+        return Ok(Some(this_module_help(db, text)))
+    }
+    if foreign_name(text) is Some(ours) { return Ok(Some(ours)) }
+    if enclosing_help(db, scene, name)? is Some(help) { return Ok(Some(help)) }
+    if nearest_in_scope(db, scene, name)? is Some(near) { return Ok(Some(did_you_mean(db, near))) }
+    if std_help(db, scene.wanted, name)? is Some(help) { return Ok(Some(help)) }
+    Ok(if scene.wanted == .Type { Some(TYPE_HELP) } else { None })
+}
+
+fn this_module_help(db: &Db(Host), text: []u8) []u8 {
+    let alloc = db.ctx().alloc()
+    message_of(
+        alloc,
+        fmt(
+            "`{}` is this module: name its items without the path (`{}.item` is `item`)",
+            text,
+            text,
+        ).to_string(alloc),
+    )
+}
+
+/// `did you mean `NAME`?`
+fn did_you_mean(db: &Db(Host), near: Sym) []u8 {
+    let alloc = db.ctx().alloc()
+    message_of(alloc, fmt("did you mean `{}`?", db.host().symbols.text(near)).to_string(alloc))
+}
+
+const STD_HELP: []u8 =
+    "`std` is a package, not a value: import the module (`import std.collections`, then `collections.List`) or the item (`import std.collections.List`, then `List`) (spec 7.6)"
+
+const TYPE_HELP: []u8 = "check the spelling, or import it with `import std.NAME`"
+
+// The Charmi name of a name other languages use.
+fn foreign_name(text: []u8) ?[]u8 {
+    for row in &FOREIGN { if row.0 == text { return Some(row.1) } }
+    None
+}
+
+const FOREIGN: [_]([]u8, []u8) = [
+    ("HashMap", "Charmi calls this `Map` (in the prelude, no import needed)"),
+    ("BTreeMap", "Charmi calls this `Map` (in the prelude, no import needed)"),
+    ("Vec", "Charmi calls this `List` (in the prelude, no import needed)"),
+    ("ArrayList", "Charmi calls this `List` (in the prelude, no import needed)"),
+    ("HashSet", "Charmi calls this `Set` (in the prelude, no import needed)"),
+    ("BTreeSet", "Charmi calls this `Set` (in the prelude, no import needed)"),
+    ("Option", "Charmi calls this `?T`, written with a question mark: `?i32`"),
+    ("Result", "Charmi calls this `E!T`, written with an exclamation mark: `E!i32`"),
+]
+
+// A member or field of the enclosing type that the name means.
+fn enclosing_help(db: &Db(Host), scene: &Scene, name: Sym) Stop!?[]u8 {
+    let Some(ty) = scene.self_type else { return Ok(None) }
+    let on_type = db.get(Member, MemberKey { ty, name, on_type: true })?
+    if not (on_type.found is .None(_)) { return Ok(Some(enclosing_text(db, name, true))) }
+    let on_value = db.get(Member, MemberKey { ty, name, on_type: false })?
+    if on_value.found is .Field(_) { return Ok(Some(enclosing_text(db, name, false))) }
+    Ok(None)
+}
+
+// The help for a member (`member`) or a field of the enclosing type named without its receiver.
+fn enclosing_text(db: &Db(Host), name: Sym, member: bool) []u8 {
+    let alloc = db.ctx().alloc()
+    let text = db.host().symbols.text(name)
+    let help = if member {
+        fmt(
+            "`{}` is a member of the enclosing type, and members are not in scope unqualified: write `Self.{}`",
+            text,
+            text,
+        ).to_string(alloc)
+    } else {
+        fmt("`{}` is a field of the enclosing type: write `self.{}`", text, text).to_string(alloc)
+    }
+    message_of(alloc, help)
+}
+
+// The nearest spelling among the locals, the module's items, its imports and the prelude.
+fn nearest_in_scope(db: &Db(Host), scene: &Scene, name: Sym) Stop!?Sym {
+    let host = db.host()
+    var near = Nearest.init(host.symbols.text(name))
+    near.offer_all(host.symbols, scene.locals)
+    let items = db.get(ModuleItems, DeclKey.from(scene.module))?
+    for named in items.names { near.offer(named.name, host.symbols.text(named.name)) }
+    for each in items.imports {
+        match each.binds {
+            Some(bound) => near.offer(bound, host.symbols.text(bound)),
+            None => {
+                let glob = db.get(ModuleItems, DeclKey.from(each.target))?
+                for named in glob.names {
+                    if named.vis != .Private {
+                        near.offer(named.name, host.symbols.text(named.name))
+                    }
+                }
+            },
+        }
+    }
+    for row in &PRELUDE { near.offer(host.symbols.intern(row.name)?, row.name) }
+    Ok(near.found())
+}
+
+// The import of a `std` item or module of the name, when exactly one has it.
+fn std_help(db: &Db(Host), wanted: Wanted, name: Sym) Stop!?[]u8 {
+    let host = db.host()
+    var modules = List(ModuleId).init(db.ctx().alloc())
+    defer modules.deinit()
+    host.graph.sorted(&mut modules)?
+    var found: ?DeclId = None
+    var count: usize = 0
+    for id in modules.as_slice() {
+        let module = host.graph.module(id).decl
+        if not in_std(host, module) { continue }
+        if host.decls.segment(module).name == name { return Ok(Some(std_module_help(db, module)?)) }
+        let items = db.get(ModuleItems, DeclKey.from(module))?
+        for named in items.names {
+            if named.name == name and named.vis == .Pub {
+                found = Some(named.decl)
+                count += 1
+            }
+        }
+    }
+    let Some(decl) = found else { return Ok(None) }
+    if count != 1 { return Ok(None) }
+    Ok(Some(std_item_help(db, wanted, name, decl)?))
+}
+
+fn std_item_help(db: &Db(Host), wanted: Wanted, name: Sym, decl: DeclId) Stop![]u8 {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    write_import(host, alloc, decl, &mut path)?
+    let a_type = if wanted == .Type { "a type " } else { "" }
+    Ok(
+        message_of(
+            alloc,
+            fmt(
+                "`{}` is {}defined in the standard library: add `import {}` (spec 7.6)",
+                host.symbols.text(name),
+                a_type,
+                path.as_slice(),
+            ).to_string(alloc),
+        ),
+    )
+}
+
+fn std_module_help(db: &Db(Host), module: DeclId) Stop![]u8 {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    write_import(host, alloc, module, &mut path)?
+    Ok(
+        message_of(
+            alloc,
+            fmt(
+                "`{}` is a standard-library module: add `import {}` (spec 7.6)",
+                host.symbols.text(host.decls.segment(module).name),
+                path.as_slice(),
+            ).to_string(alloc),
+        ),
+    )
+}
+
+// Whether a module belongs to the standard library.
+fn in_std(host: &Host, module: DeclId) bool {
+    var at = module
+    while host.decls.parent(at) is Some(up) { at = up }
+    host.symbols.text(host.decls.segment(at).name) == "std"
+}
+
+// The path an `import` writes for a declaration: its package, modules and names, dotted.
+fn write_import(host: &Host, alloc: Allocator, decl: DeclId, out: &mut List(u8)) Stop!void {
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    host.decls.write_path(decl, host.symbols, &mut path)?
+    var colon = false
+    for byte in path.as_slice() {
+        if byte == b':' {
+            if not colon { out.push(b'.')? }
+            colon = not colon
+        } else {
+            out.push(byte)?
+        }
+    }
+    Ok()
+}
+
+// N0204: two glob imports bring different declarations of the name.
+fn ambiguous(db: &Db(Host), out: &mut Buf, at: Pos, name: Sym, candidates: []DeclId) Stop!void {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    let text = host.symbols.text(name)
+    var sources = List(u8).init(alloc)
+    defer sources.deinit()
+    for (i, decl) in candidates.enumerate() {
+        if i > 0 {
+            sources.extend_from_slice(if i + 1 == candidates.len { " and " } else { ", " })?
+        }
+        sources.extend_from_slice("by `import ")?
+        write_module(host, alloc, module_of(host, decl), &mut sources)?
+        sources.extend_from_slice(".*` (")?
+        describe(db, decl, &mut sources)?
+        sources.push(b')')?
+    }
+    let message = message_of(
+        alloc,
+        fmt("`{}` is ambiguous: it is supplied {}", text, sources.as_slice()).to_string(alloc),
+    )
+    var labels = List(Defined).init(alloc)
+    defer labels.deinit()
+    for decl in candidates { if definition(db, decl)? is Some(found) { labels.push(found)? } }
+    var help: ?[]u8 = None
+    if candidates.get(0) is Some(first) {
+        var example = List(u8).init(alloc)
+        defer example.deinit()
+        write_module(host, alloc, module_of(host, *first), &mut example)?
+        example.push(b'.')?
+        example.extend_from_slice(text)?
+        var what = List(u8).init(alloc)
+        defer what.deinit()
+        describe(db, *first, &mut what)?
+        help = Some(
+            message_of(
+                alloc,
+                fmt(
+                    "import the one you mean by name, e.g. `import {}` for the {} (a single-item import shadows on-demand ones)",
+                    example.as_slice(),
+                    what.as_slice(),
+                ).to_string(alloc),
+            ),
+        )
+    }
+    var b = Builder.init(alloc, Code.AmbiguousImport, at, "ambiguous name", message)
+    for found in labels.as_slice() { b.label(found.at, found.text) }
+    if help is Some(text) { b.help(text) }
+    out.report(b.finish())
+    Ok()
+}
+
+// `fn `x` of module `a``: what a declaration is and where.
+fn describe(db: &Db(Host), decl: DeclId, out: &mut List(u8)) Stop!void {
+    let host = db.host()
+    out.extend_from_slice(kind_word(db, decl)?)?
+    out.extend_from_slice(" `")?
+    out.extend_from_slice(host.symbols.text(host.decls.segment(decl).name))?
+    out.extend_from_slice("` of module `")?
+    write_module(host, db.ctx().alloc(), module_of(host, decl), out)?
+    out.push(b'`')?
+    Ok()
+}
+
+// The word for what a declaration is: `fn`, `const`, `module`.
+fn kind_word(db: &Db(Host), decl: DeclId) Stop![]u8 {
+    if db.host().decls.segment(decl).kind == SegmentKind.Module { return Ok("module") }
+    let head = db.get(ItemHead, DeclKey.from(decl))?
+    Ok(
+        match head.kind {
+            Some(.Fn) | Some(.ExternFn) | Some(.Family) => "fn",
+            Some(.Const) | Some(.LocalConst) => "const",
+            _ => "item",
+        },
+    )
+}
+
+// A module as the program names it: its path without the program's own package.
+fn write_module(host: &Host, alloc: Allocator, module: DeclId, out: &mut List(u8)) Stop!void {
+    if host.graph.find(module) is Some(id) {
+        out.extend_from_slice(host.graph.written(id))?
+        return Ok()
+    }
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    write_import(host, alloc, module, &mut path)?
+    let text = path.as_slice()
+    var start: usize = 0
+    for (i, byte) in text.enumerate() {
+        if byte == b'.' {
+            start = i + 1
+            break
+        }
+    }
+    out.extend_from_slice(text.slice(start, text.len) ?? text)?
+    Ok()
+}
+
+// The secondary label at the name of a declaration's definition.
+const Defined = struct {
+    at: Pos,
+    text: []u8,
+}
+
+// The label at `decl`'s name, when it has syntax.
+fn definition(db: &Db(Host), decl: DeclId) Stop!?Defined {
+    let alloc = db.ctx().alloc()
+    let Some(at) = name_pos(db, decl)? else { return Ok(None) }
+    let text = db.host().symbols.text(db.host().decls.segment(decl).name)
+    Ok(Some(Defined {
+        at,
+        text: message_of(alloc, fmt("`{}` defined here", text).to_string(alloc))
+    }))
+}
+
+// The place of a declaration's name: the first token of its node that spells it.
+fn name_pos(db: &Db(Host), decl: DeclId) Stop!?Pos {
+    let host = db.host()
+    let Some(found) = host.item(db.job(), decl)? else { return Ok(None) }
+    let syn = found.syntax
+    let name = host.symbols.text(host.decls.segment(decl).name)
+    for tok in syn.tokens(found.node) {
+        if syn.token_text(tok) == name { return Ok(Some(Pos.Abs(syn.token_span(tok)))) }
+    }
+    Ok(Some(Pos.Abs(syn.token_span(syn.main_token(found.node)))))
+}
+
+/// Reports a use of the declaration `decl` that `visible` refused (`access` is not `Allowed`).
+pub fn report_access(
+    db: &Db(Host),
+    out: &mut Buf,
+    at: Pos,
+    decl: DeclId,
+    access: Access,
+) Stop!void {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    let text = host.symbols.text(host.decls.segment(decl).name)
+    let module = module_of(host, decl)
+    var where = List(u8).init(alloc)
+    defer where.deinit()
+    write_module(host, alloc, module, &mut where)?
+    let label = definition(db, decl)?
+    let file = if host.decl_map.find(decl) is Some(found) {
+        host.files.path(found.file)
+    } else {
+        where.as_slice()
+    }
+    var b = match access {
+        .Allowed => return Ok(),
+        .Private => private(alloc, at, text, where.as_slice(), file),
+        .TestOnly => {
+            let message = message_of(
+                alloc,
+                fmt(
+                    "`{}` is test-only (`pub(test)`) and cannot be used outside test code",
+                    text,
+                ).to_string(alloc),
+            )
+            var b = Builder.init(alloc, Code.TestOnly, at, "test-only item", message)
+            b.help(
+                message_of(
+                    alloc,
+                    fmt(
+                        "use it inside a `test` block, a `*_test.charmi` file, a `tests/` module or a `pub(test)` declaration, or change `pub(test)` to `pub` in `{}`",
+                        where.as_slice(),
+                    ).to_string(alloc),
+                ),
+            )
+            b
+        },
+    }
+    if label is Some(found) { b.label(found.at, found.text) }
+    out.report(b.finish())
+    Ok()
+}
+
+// The builder of N0101 for `text` of `module`, declared in `file`.
+fn private(alloc: Allocator, at: Pos, text: []u8, module: []u8, file: []u8) Builder {
+    let message = message_of(
+        alloc,
+        fmt("`{}` is private to module `{}`", text, module).to_string(alloc),
+    )
+    var b = Builder.init(alloc, Code.PrivateItem, at, "private item", message)
+    b.help(
+        message_of(
+            alloc,
+            fmt(
+                "declare it `pub` (or `pub(package)`) in `{}` to use it from other modules",
+                file,
+            ).to_string(alloc),
+        ),
+    )
+    b
+}
+
+/// Reports a path that stopped at segment `stuck_at` of `names`, written at `at`.
+pub fn report_stuck(
+    db: &Db(Host),
+    out: &mut Buf,
+    at: Pos,
+    scene: &Scene,
+    names: []Sym,
+    stuck_at: u32,
+    stuck: &Stuck,
+) Stop!void {
+    let Some(name) = names.get(stuck_at as usize) else { return Ok() }
+    match *stuck {
+        .Unfound(meaning) => report_unfound(db, out, at, scene, *name, &meaning),
+        .Private(decl) => report_access(db, out, at, decl, .Private),
+        .NotInModule(module) => not_in_module(db, out, at, *name, module),
+        .NotANamespace | .NoMember(_) => Err(db.ctx().unimplemented("a path through a value")),
+    }
+}
+
+// N0001 for a name a module does not declare.  Apart from `report_stuck`, whose frame is on the
+// stack of every query that reads a path.
+fn not_in_module(db: &Db(Host), out: &mut Buf, at: Pos, name: Sym, module: DeclId) Stop!void {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    var where = List(u8).init(alloc)
+    defer where.deinit()
+    write_module(host, alloc, module, &mut where)?
+    let message = message_of(
+        alloc,
+        fmt("cannot find `{}` in module `{}`", host.symbols.text(name), where.as_slice()).to_string(
+            alloc,
+        ),
+    )
+    var b = Builder.init(alloc, Code.UnknownName, at, "not found in this module", message)
+    b.help("check the spelling, and that the module declares it as `pub`")
+    out.report(b.finish())
+    Ok()
+}
+
+/// Reports a name in a type position whose meaning is no type: N0005, or N0007 for a module.
+/// `written` is the name as the source writes it (`a.f`).
+pub fn report_not_a_type(
+    db: &Db(Host),
+    out: &mut Buf,
+    at: Pos,
+    meaning: &Meaning,
+    written: []u8,
+) Stop!void {
+    let alloc = db.ctx().alloc()
+    var b = match *meaning {
+        .Module(_) => {
+            let message = message_of(
+                alloc,
+                fmt("expected a type, found module `{}`", written).to_string(alloc),
+            )
+            var b = Builder.init(alloc, Code.ModuleNotAValue, at, "a module", message)
+            b.help(
+                message_of(
+                    alloc,
+                    fmt("name an item of the module: `{}.Name`", written).to_string(alloc),
+                ),
+            )
+            b
+        },
+        .Decl(decl) => {
+            let word = kind_word(db, decl)?
+            let what = if word == "fn" {
+                "function"
+            } else if word == "const" {
+                "constant"
+            } else {
+                word
+            }
+            let message = message_of(
+                alloc,
+                fmt("expected a type, found {} `{}`", what, written).to_string(alloc),
+            )
+            var b = Builder.init(alloc, Code.ExpectedType, at, "not a type", message)
+            b.help(if word == "fn" { FN_NOT_TYPE } else { CONST_NOT_TYPE })
+            b
+        },
+        .Builtin(_) | .None(_, _) => {
+            let message = message_of(
+                alloc,
+                fmt("expected a type, found `{}`", written).to_string(alloc),
+            )
+            Builder.init(alloc, Code.ExpectedType, at, "not a type", message)
+        },
+    }
+    _ = &mut b
+    out.report(b.finish())
+    Ok()
+}
+
+const FN_NOT_TYPE: []u8 = "name a type instead; a function is a value, not a type"
+
+const CONST_NOT_TYPE: []u8 =
+    "name a type instead; write the constant's value as a type with `const T = i32`"
+
+/// Reports `key.name`, which `member` did not find on `key.ty` (spelled `receiver`).
+pub fn report_no_member(
+    db: &Db(Host),
+    out: &mut Buf,
+    at: Pos,
+    key: &MemberKey,
+    receiver: []u8,
+    used: MemberUse,
+) Stop!void {
+    let alloc = db.ctx().alloc()
+    let text = db.host().symbols.text(key.name)
+    let near = nearest_member(db, key)?
+    let header = match used {
+        .Field => fmt("no field `{}` on type `{}`", text, receiver).to_string(alloc),
+        .Method => fmt("no method named `{}` on type `{}`", text, receiver).to_string(alloc),
+        .AssociatedCall => fmt(
+            "no associated function named `{}` in `{}`",
+            text,
+            receiver,
+        ).to_string(alloc),
+        .Associated => fmt("no associated item named `{}` in `{}`", text, receiver).to_string(
+            alloc,
+        ),
+    }
+    let code = if used == .Field { Code.UnknownField } else { Code.UnknownMember }
+    let label: []u8 = match used {
+        .Field => "unknown field",
+        .Method => "method not found",
+        .AssociatedCall | .Associated => "not found",
+    }
+    var b = Builder.init(alloc, code, at, label, message_of(alloc, header))
+    if near is Some(near) {
+        b.help(
+            message_of(
+                alloc,
+                fmt("did you mean `{}`?", db.host().symbols.text(near)).to_string(alloc),
+            ),
+        )
+    } else if used == .AssociatedCall {
+        b.help(
+            "check the name against the type's `fn` declarations; call an associated function as `Type.name(...)`",
+        )
+    } else if used == .Associated {
+        b.help(REFLECTION_HELP)
+    }
+    out.report(b.finish())
+    Ok()
+}
+
+const REFLECTION_HELP: []u8 =
+    "besides its associated items, a type has the reflection members `linear`, `view`, `size`, `align`, `name`, `kind_of`, `fields`, `variants`, `decls`, `has`, `child`, `MIN`, `MAX`, `BITS`, `signed`, `copyable`, `INF`, `NAN`, `EPSILON`, `MIN_POSITIVE`, `lanes`, `send`, `sync`, `result`, `niche`, `private_fields`, `unit`, `params` (spec 3.2)"
+
+// The nearest name the receiver's type has: its fields or variants, its members, the built-in
+// methods.
+fn nearest_member(db: &Db(Host), key: &MemberKey) Stop!?Sym {
+    let host = db.host()
+    var near = Nearest.init(host.symbols.text(key.name))
+    if host.pool.type_key(key.ty) is .Nominal(_) {
+        let decl = db.get(TypeOfDecl, TypeKey.from(key.ty))?
+        offer_shape(host, &mut near, &decl.shape)
+        for row in decl.members { near.offer(row.name, host.symbols.text(row.name)) }
+    }
+    for row in &ROWS {
+        if row.associated == key.on_type { near.offer(host.symbols.intern(row.name)?, row.name) }
+    }
+    let Some(found) = near.found() else { return Ok(None) }
+    let resolved = db.get(Member, MemberKey { ty: key.ty, name: found, on_type: key.on_type })?
+    Ok(if resolved.found is .None(_) { None } else { Some(found) })
+}
+
+fn offer_shape(host: &Host, near: &mut Nearest, shape: &Shape) void {
+    match *shape {
+        .Struct(s) => for field in s.fields {
+            near.offer(field.name, host.symbols.text(field.name))
+        },
+        .Union(fields) => for field in fields {
+            near.offer(field.name, host.symbols.text(field.name))
+        },
+        .Enum(e) => for case in e.cases { near.offer(case.name, host.symbols.text(case.name)) },
+        .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Closure(_) | .Opaque => {},
+    }
+}

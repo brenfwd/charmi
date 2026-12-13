@@ -1,0 +1,124 @@
+// backend.x86_64.lower_float: the code of LIR's float instructions and conversions on x86-64,
+// with the scalar SSE2 instructions (and `vfmadd231` when the CPU has `fma`).
+//
+// Exports, each imported by name (`import backend.x86_64.lower_float.fconst`): `fconst`,
+// `float_unary`, `float_binary`, `fma`, `convert`.
+//
+// `fneg` and `fabs` are bit operations with a mask built in the scratch registers, so they keep
+// every other bit, of a NaN too.  Saturating and unsigned conversions, `fmin` and `fmax` are
+// expanded before they get here (`backend.x86_64.machine.baseline_caps`).
+
+import backend.lir.inst.Class
+import backend.lir.inst.Convert
+import backend.lir.inst.FConst
+import backend.lir.inst.FloatBinary
+import backend.lir.inst.FloatUnary
+import backend.lir.inst.Fma
+import backend.x86_64.forms.Op
+import backend.x86_64.isel.Lx
+import backend.x86_64.isel.size_of
+import backend.x86_64.lower_int.int_convert
+import backend.x86_64.out.FSCRATCH
+import backend.x86_64.out.SCRATCH
+import base.stop.Stop
+
+// The sign bit of each float class.
+const SIGN_F32: i64 = 0x8000_0000
+const SIGN_F64: i64 = -0x8000_0000_0000_0000
+
+/// `d = fconst BITS`: zero by `xorps`, any other value through the scratch register.
+pub fn fconst(lx: &mut Lx, i: FConst) Stop!void {
+    let class = lx.class(i.dst)
+    let d = lx.fdef(0)
+    var out = lx.out()
+    let bits = if class == .F32 { i.bits & 0xFFFF_FFFF } else { i.bits }
+    if bits == 0 { return out.op2(.Xorps, .B64, .Xmm(d), .Xmm(d)) }
+    out.load_const(SCRATCH, bits.bit_cast(i64))?
+    out.op2(.Movd, size_of(class), .Xmm(d), .Gpr(SCRATCH))
+}
+
+/// `fneg`, `fabs` and `fsqrt`.
+pub fn float_unary(lx: &mut Lx, i: FloatUnary) Stop!void {
+    let class = lx.class(i.dst)
+    let d = lx.fdef(0)
+    let single = class == .F32
+    let sign = if single { SIGN_F32 } else { SIGN_F64 }
+    match i.op {
+        .Fsqrt => {
+            let a = lx.freg(0)
+            lx.out().op2(if single { .Sqrtss } else { .Sqrtsd }, .B64, .Xmm(d), .Xmm(a))
+        },
+        .Fneg => with_mask(lx, class, sign, if single { .Xorps } else { .Xorpd }),
+        .Fabs => with_mask(lx, class, ~sign, if single { .Andps } else { .Andpd }),
+    }
+}
+
+// `op d, mask`, the mask a constant of `class`'s width built in the float scratch register.
+fn with_mask(lx: &mut Lx, class: Class, mask: i64, op: Op) Stop!void {
+    let d = lx.fdef(0)
+    var out = lx.out()
+    let bits = if class == .F32 { mask & 0xFFFF_FFFF } else { mask }
+    out.load_const(SCRATCH, bits)?
+    out.op2(.Movd, size_of(class), .Xmm(FSCRATCH), .Gpr(SCRATCH))?
+    out.op2(op, .B64, .Xmm(d), .Xmm(FSCRATCH))
+}
+
+/// `fadd`, `fsub`, `fmul`, `fdiv` on the result, which holds the first operand.
+pub fn float_binary(lx: &mut Lx, i: FloatBinary) Stop!void {
+    let single = lx.class(i.dst) == .F32
+    let (d, b) = (lx.fdef(0), lx.freg(1))
+    let op: Op = match i.op {
+        .Fadd => if single { .Addss } else { .Addsd },
+        .Fsub => if single { .Subss } else { .Subsd },
+        .Fmul => if single { .Mulss } else { .Mulsd },
+        .Fdiv => if single { .Divss } else { .Divsd },
+        .Fmin | .Fmax => return Err(.Bug),
+    }
+    lx.out().op2(op, .B64, .Xmm(d), .Xmm(b))
+}
+
+/// `d = fma a, b, c` as `vfmadd231 d, a, b` on the result, which holds `c`.
+pub fn fma(lx: &mut Lx, i: Fma) Stop!void {
+    let single = lx.class(i.dst) == .F32
+    let (d, a, b) = (lx.fdef(0), lx.freg(0), lx.freg(1))
+    let op: Op = if single { .Vfmadd231ss } else { .Vfmadd231sd }
+    lx.out().op3(op, .B64, .Xmm(d), .Xmm(a), .Xmm(b))
+}
+
+/// The conversions; those between integers are `backend.x86_64.lower_int.int_convert`.
+pub fn convert(lx: &mut Lx, i: Convert) Stop!void {
+    let (from, to) = (lx.class(i.a), lx.class(i.dst))
+    match i.op {
+        .Sext | .Zext | .Trunc => int_convert(lx, i),
+        .Sitof => {
+            let (d, a) = (lx.fdef(0), lx.reg(0))
+            var out = lx.out()
+            out.op2(.Xorps, .B64, .Xmm(d), .Xmm(d))?
+            let op: Op = if to == .F32 { .Cvtsi2ss } else { .Cvtsi2sd }
+            out.op2(op, size_of(from), .Xmm(d), .Gpr(a))
+        },
+        .Ftosi => {
+            let (d, a) = (lx.def(0), lx.freg(0))
+            let op: Op = if from == .F32 { .Cvttss2si } else { .Cvttsd2si }
+            lx.out().op2(op, size_of(to), .Gpr(d), .Xmm(a))
+        },
+        .Fpromote => {
+            let (d, a) = (lx.fdef(0), lx.freg(0))
+            lx.out().op2(.Cvtss2sd, .B64, .Xmm(d), .Xmm(a))
+        },
+        .Fdemote => {
+            let (d, a) = (lx.fdef(0), lx.freg(0))
+            lx.out().op2(.Cvtsd2ss, .B64, .Xmm(d), .Xmm(a))
+        },
+        .Bitcast => if to.is_float() {
+            let (d, a) = (lx.fdef(0), lx.reg(0))
+            lx.out().op2(.Movd, size_of(to), .Xmm(d), .Gpr(a))
+        } else {
+            let (d, a) = (lx.def(0), lx.freg(0))
+            lx.out().op2(.Movd, size_of(to), .Gpr(d), .Xmm(a))
+        },
+        .Uitof | .Ftoui | .FtosiSat | .FtouiSat => {
+            Err(.Bug)
+        },
+    }
+}

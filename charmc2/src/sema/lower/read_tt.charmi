@@ -1,0 +1,789 @@
+// sema.lower.read_tt: reads the text of `sema.tt.dump` back into a typed tree.  Only tests use it.
+//
+// Exports (`import sema.lower.read_tt.read_tree`): `read_tree`, `ReadError` and `Refusal`, which are
+// those of `sema.lower.read_tt_node`.
+//
+// The inverse of `sema.tt.dump`, whose module comment is the format: sections `body bN ..`,
+// `locals`, `sources`, `refs`; a node is a line (an optional label, the kind's word, what the
+// kind holds, ` : ` and the type, with `Options.origins` ` @N` or ` @#S.N`) and its children are the
+// lines two columns in.  A fixture of lowering is such a text, so it names no id of the session.
+//
+// Lines come parent first and the builder wants a child before its parent, so the text is first
+// split into an indentation tree and then built from its last line to its first: every line of a
+// subtree follows its own, so it is built before it.  What the text numbers is made in that order:
+// locals (`%N`) and sources (`#N`) first, loops (`LN`) when named, decisions (`dN`) in order of
+// their numbers (a decision may be written inside a later one's subtree, which a nested `match`
+// does), closure bodies (`bN`) from `b1` up and the declaration's own body last.
+//
+// What the dump does not show is made up: the `decl` of a `Static`, `Const` or value pattern is
+// `None`, a pattern has the type of its site's subject (a name: its local's) and no origin, a source
+// has expansion number 0, and `Cast(DropPromise)` reads as `Conv.DropPromise` (the same word).
+// A text outside the grammar, with an odd indentation, with two decisions of one number or a gap in
+// them, with a decision numbered below one of its children, or with a closure literal naming a body
+// numbered above its own, is refused with its line (`Refusal`).  The lines of the nodes and the
+// decisions are made in `sema.lower.read_tt_node`.
+
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import base.sym.Sym
+import cir.scan.Scan
+import sema.lower.read_tt_node.Child
+import sema.lower.read_tt_node.Cur
+import sema.lower.read_tt_node.Env
+import sema.lower.read_tt_node.Made
+import sema.lower.read_tt_node.NONE
+import sema.lower.read_tt_node.ReadError as NodeReadError
+import sema.lower.read_tt_node.Refusal as NodeRefusal
+import sema.lower.read_tt_node.Role
+import sema.lower.read_tt_node.Work
+import sema.lower.read_tt_node.from_word
+import sema.lower.read_tt_node.maybe_origin
+import sema.lower.read_tt_node.origin_here
+import sema.tt.build.Builder
+import sema.tt.dump.Options
+import sema.tt.dump.dump
+import sema.tt.ids.DecId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.node.Arm
+import sema.tt.node.Const
+import sema.tt.node.Conv
+import sema.tt.node.Field
+import sema.tt.node.Kind
+import sema.tt.node.Static
+import sema.tt.pat.DecKind
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import sema.tt.tree.LocalKind
+import sema.tt.tree.Member
+import sema.tt.tree.Source
+import sema.tt.tree.Target
+import sema.tt.tree.Tree
+import std.ascii
+import std.mem
+import std.testing
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+
+/// Why a dump was not read into a tree: `Stop` (the compiler's environment, or a tree the builder
+/// refuses), `Refused` with its `Refusal` (a text outside the grammar) or `StackExhausted`.
+pub const ReadError = NodeReadError
+
+/// Where and why a text was refused: its line, the byte of the line and the reason.
+pub const Refusal = NodeRefusal
+
+// What a line is: a node, a decision or a repeated decision.
+const Form = enum { Record, Step, Jump }
+
+// One line of the text, with the lines it is the parent of.
+const Line = struct {
+    // Its number in the text, from 1.
+    no: u32,
+    depth: u32,
+    // After the indentation.
+    text: []u8,
+    parent: u32,
+    first: u32,
+    last: u32,
+    next: u32,
+    // The index after its subtree's last line.
+    end: u32,
+    role: Role,
+    // Where the node's own text begins, after the label.
+    head: usize,
+    form: Form,
+    // The number of a decision a `Step` or a `Jump` names.
+    number: u32,
+}
+
+// A decision line: its number and where it is.
+const StepAt = struct {
+    number: u32,
+    line: u32,
+}
+
+fn refusal_at(line: &Line, what: []u8) ReadError {
+    ReadError.Refused(Refusal { line: line.no, at: line.head, what })
+}
+
+fn whole(what: []u8) ReadError {
+    ReadError.Refused(Refusal { line: 0, at: 0, what })
+}
+
+// `word:` at the position, the position then after the colon.
+fn text_role(cur: &mut Cur) Role {
+    let start = cur.scan.at
+    var end = start
+    while cur.scan.text.get(end) is Some(byte) and (ascii.is_lower(*byte) or *byte == b'_') {
+        end += 1
+    }
+    if end > start and cur.scan.text.get(end) is Some(colon) and *colon == b':' {
+        cur.scan.at = end + 1
+        return Role.Text(cur.scan.text.slice(start, end) ?? "")
+    }
+    Role.Bare
+}
+
+// The state of one reading: the lines of the text and what each of them made.
+const Reading = linear struct {
+    env: Env,
+    lines: List(Line),
+    made: List(Made),
+    // The lines of depth 0: the sections.
+    tops: List(u32),
+    // The `body` lines.
+    bodies: List(u32),
+    locals_at: u32,
+    sources_at: u32,
+    refs_at: u32,
+    // The decision lines, by number.
+    steps: List(u32),
+    found: List(StepAt),
+
+    fn init(ctx: &Ctx, kit: &Kit) Reading {
+        let alloc = ctx.alloc()
+        Reading {
+            env: Env.init(ctx, kit),
+            lines: List(Line).init(alloc),
+            made: List(Made).init(alloc),
+            tops: List(u32).init(alloc),
+            bodies: List(u32).init(alloc),
+            locals_at: NONE,
+            sources_at: NONE,
+            refs_at: NONE,
+            steps: List(u32).init(alloc),
+            found: List(StepAt).init(alloc),
+        }
+    }
+
+    fn deinit(self: Reading) void {
+        let Reading { env, lines, made, tops, bodies, steps, found, .. } = self
+        env.deinit()
+        lines.deinit()
+        made.deinit()
+        tops.deinit()
+        bodies.deinit()
+        steps.deinit()
+        found.deinit()
+    }
+
+    // Collects the built children of line `at` into `work`.
+    fn begin(self: &Reading, work: &mut Work, at: u32) ReadError!void {
+        let line = self.line(at)?
+        work.kids.start(line.no, line.head)
+        var child = line.first
+        while child != NONE {
+            let next = self.line(child)?
+            let made = self.made_at(child)
+            if made is .Pending {
+                return Err(refusal_at(&next, "a child that is built after its parent"))
+            }
+            work.kids.kids.push(Child { made, role: next.role })?
+            child = next.next
+        }
+        Ok()
+    }
+
+    fn bug(self: &Reading, comptime what: []u8) ReadError { ReadError.Stop(self.env.ctx.bug(what)) }
+
+    fn line(self: &Reading, at: u32) ReadError!Line {
+        Ok(
+            *(self.lines.get(at as usize)
+                ?? return Err(self.bug("read_tt: a line it does not have"))),
+        )
+    }
+
+    fn made_at(self: &Reading, at: u32) Made {
+        if self.made.get(at as usize) is Some(made) { *made } else { Made.Pending }
+    }
+
+    fn place(self: &mut Reading, at: u32, made: Made) void {
+        if self.made.get_mut(at as usize) is Some(slot) { *slot = made }
+    }
+
+    fn cursor(self: &Reading, line: &Line, at: usize) Cur {
+        var scan = Scan.init(line.text)
+        scan.at = at
+        Cur { scan, line: line.no }
+    }
+
+    // Splits `text` into lines with their parents and children.
+    fn split(self: &mut Reading, text: []u8) ReadError!void {
+        defer var open = List(u32).init(self.env.ctx.alloc())
+        var at: usize = 0
+        var number: u32 = 0
+        while at < text.len {
+            self.env.ctx.check()?
+            let rest = text.slice(at, text.len) ?? ""
+            let stop = mem.index_of(u8, rest, b'\n') ?? rest.len
+            at += stop + 1
+            number += 1
+            self.add_line(&mut open, number, rest.slice(0, stop) ?? "")?
+        }
+        while open.pop() is Some(closed) { self.close(closed) }
+        self.made.resize(self.lines.len(), Made.Pending)?
+        Ok()
+    }
+
+    // Sets where the subtree of line `at` ends: at the lines so far.
+    fn close(self: &mut Reading, at: u32) void {
+        let end = self.lines.len().truncate(u32)
+        if self.lines.get_mut(at as usize) is Some(line) { line.end = end }
+    }
+
+    fn add_line(self: &mut Reading, open: &mut List(u32), number: u32, row: []u8) ReadError!void {
+        var spaces: usize = 0
+        while row.get(spaces) is Some(byte) and *byte == b' ' { spaces += 1 }
+        let text = row.slice(spaces, row.len) ?? ""
+        if text.len == 0 { return Ok() }
+        let at = Refusal { line: number, at: 0, what: "an indentation of two spaces a level" }
+        if spaces % 2 != 0 { return Err(ReadError.Refused(at)) }
+        let depth = (spaces / 2).truncate(u32)
+        while open.last() is Some(top) {
+            let above = *top
+            if self.line(above)?.depth < depth { break }
+            self.close(above)
+            _ = open.pop()
+        }
+        let parent = if open.last() is Some(top) { *top } else { NONE }
+        if (depth == 0) != (parent == NONE) { return Err(ReadError.Refused(at)) }
+        let index = self.lines.len().truncate(u32)
+        self.lines.push(Line {
+            no: number,
+            depth,
+            text,
+            parent,
+            first: NONE,
+            last: NONE,
+            next: NONE,
+            end: index,
+            role: Role.Bare,
+            head: 0,
+            form: Form.Record,
+            number: 0,
+        })?
+        open.push(index)?
+        self.link(parent, index)?
+        if parent == NONE { self.tops.push(index)? }
+        Ok()
+    }
+
+    // Makes line `index` the last child of `parent`.
+    fn link(self: &mut Reading, parent: u32, index: u32) ReadError!void {
+        if parent == NONE { return Ok() }
+        let before = self.line(parent)?.last
+        if self.lines.get_mut(parent as usize) is Some(line) {
+            if line.first == NONE { line.first = index }
+            line.last = index
+        }
+        if before != NONE and self.lines.get_mut(before as usize) is Some(line) {
+            line.next = index
+        }
+        Ok()
+    }
+
+    // Sorts the lines of depth 0 into the bodies and the other sections.
+    fn sections(self: &mut Reading) ReadError!void {
+        var at: usize = 0
+        while at < self.tops.len() {
+            let top = *(self.tops.get(at) ?? break)
+            at += 1
+            let line = self.line(top)?
+            var cur = self.cursor(&line, 0)
+            if cur.scan.eat_word("body") {
+                self.bodies.push(top)?
+            } else if cur.scan.eat_word("locals") {
+                self.locals_at = top
+            } else if cur.scan.eat_word("sources") {
+                self.sources_at = top
+            } else if cur.scan.eat_word("refs") {
+                self.refs_at = top
+            } else {
+                return Err(cur.fail("`body`, `locals`, `sources` or `refs`"))
+            }
+        }
+        if self.bodies.len() == 0 { return Err(whole("a body")) }
+        Ok()
+    }
+
+    // The expansions, `#1`, `#2`, .. in order.
+    fn read_sources(self: &mut Reading, b: &mut Builder) ReadError!void {
+        if self.sources_at == NONE { return Ok() }
+        var child = self.line(self.sources_at)?.first
+        var expected: u32 = 1
+        while child != NONE {
+            self.env.ctx.check()?
+            let line = self.line(child)?
+            var cur = self.cursor(&line, 0)
+            cur.expect("#", "`#` and a source number")?
+            if cur.number("a source number")? != expected {
+                return Err(cur.fail("sources numbered 1, 2, .. in order"))
+            }
+            let path = cur.until(" at ", "`at` and the macro's call site")?
+            let macro_decl = self.env.decl_of(&cur, path)?
+            let site = origin_here(&mut cur)?
+            cur.done()?
+            _ = b.expansion(Source { site, macro_decl, expansion: 0 })?
+            expected += 1
+            child = line.next
+        }
+        Ok()
+    }
+
+    // The locals, `%0`, `%1`, .. in order.
+    fn read_locals(self: &mut Reading, b: &mut Builder) ReadError!void {
+        if self.locals_at == NONE { return Ok() }
+        var child = self.line(self.locals_at)?.first
+        while child != NONE {
+            self.env.ctx.check()?
+            let line = self.line(child)?
+            var cur = self.cursor(&line, 0)
+            let local = self.local_line(&mut cur, self.env.local_tys.len().truncate(u32))?
+            self.env.local_tys.push(local.ty)?
+            _ = b.local(local)?
+            child = line.next
+        }
+        Ok()
+    }
+
+    // `%N NAME: TYPE KIND[ var][ @ORIGIN]`.
+    fn local_line(self: &Reading, cur: &mut Cur, expected: u32) ReadError!Local {
+        cur.expect("%", "`%` and a local number")?
+        if cur.number("a local number")? != expected {
+            return Err(cur.fail("locals numbered 0, 1, .. in order"))
+        }
+        let name = cur.until(":", "`:` after the name")?
+        let ty = self.env.ty(cur)?
+        let word = cur.word("the kind of a local")?
+        let kind = from_word(LocalKind, word) ?? return Err(cur.fail("the kind of a local"))
+        let mutable = cur.scan.eat_word("var")
+        let origin = maybe_origin(cur)? ?? Origin.made()
+        cur.done()?
+        let sym: ?Sym = if name == "_" { None } else { Some(self.env.kit.sym(name)?) }
+        Ok(Local { name: sym, ty, syntax: origin.syntax, source: origin.source, kind, mutable })
+    }
+
+    // Reads the label, the form and the decision number of every line of every body.
+    fn label_pass(self: &mut Reading, b: &mut Builder) ReadError!void {
+        var at: usize = 0
+        while at < self.bodies.len() {
+            let header = *(self.bodies.get(at) ?? break)
+            at += 1
+            for index in (header + 2)..self.line(header)?.end { self.label_line(b, index)? }
+        }
+        self.index_steps()
+    }
+
+    fn label_line(self: &mut Reading, b: &mut Builder, index: u32) ReadError!void {
+        self.env.ctx.check()?
+        let line = self.line(index)?
+        var cur = self.cursor(&line, 0)
+        let role = self.role(b, &mut cur, line.parent)?
+        cur.scan.skip_spaces()
+        let head = cur.scan.at
+        let (form, number) = self.form(&mut cur)?
+        if form == Form.Step { self.found.push(StepAt { number, line: index })? }
+        if self.lines.get_mut(index as usize) is Some(stored) {
+            stored.role = role
+            stored.head = head
+            stored.form = form
+            stored.number = number
+        }
+        Ok()
+    }
+
+    // `dN KIND` is a decision, `goto dN` a decision written again, anything else a node.
+    fn form(self: &Reading, cur: &mut Cur) ReadError!(Form, u32) {
+        var probe = *cur
+        if probe.scan.eat_word("goto") {
+            probe.expect("d", "`d` and a decision number")?
+            return Ok((Form.Jump, probe.number("a decision number")?))
+        }
+        let at = cur.scan.at
+        if cur.scan.text.get(at) is Some(first) and
+            *first == b'd' and
+            cur.scan.text.get(at + 1) is Some(next) and
+            ascii.is_digit(*next) {
+            probe.expect("d", "`d` and a decision number")?
+            return Ok((Form.Step, probe.number("a decision number")?))
+        }
+        Ok((Form.Record, 0))
+    }
+
+    fn role(self: &Reading, b: &mut Builder, cur: &mut Cur, parent: u32) ReadError!Role {
+        let first = cur.scan.peek() ?? return Err(cur.fail("a line"))
+        if cur.scan.starts_with("arm ") { return self.arm_role(b, cur, parent) }
+        if ascii.is_lower(first) { return Ok(text_role(cur)) }
+        if ascii.is_digit(first) or first == b'-' { return self.numbered_role(cur) }
+        Ok(Role.Bare)
+    }
+
+    // `arm N PATTERN:`.
+    fn arm_role(self: &Reading, b: &mut Builder, cur: &mut Cur, parent: u32) ReadError!Role {
+        _ = cur.scan.eat_word("arm")
+        let position = cur.number("an arm's position")?
+        let ty = self.subject_ty(parent)?
+        let pat = self.env.pattern(b, cur, ty)?
+        cur.expect(":", "`:` after the pattern")?
+        Ok(Role.Arm(position, pat))
+    }
+
+    // `N:` or `LO..=HI:`.
+    fn numbered_role(self: &Reading, cur: &mut Cur) ReadError!Role {
+        let start = cur.scan.at
+        var end = start
+        while cur.scan.text.get(end) is Some(byte) and ascii.is_digit(*byte) { end += 1 }
+        if end > start and cur.scan.text.get(end) is Some(colon) and *colon == b':' {
+            let number = cur.number("a slot or a variant")?
+            cur.scan.at += 1
+            return Ok(Role.Num(number))
+        }
+        let lo = self.env.value(cur)?
+        cur.expect("..=", "`..=` and the upper bound")?
+        let hi = self.env.value(cur)?
+        cur.expect(":", "`:` after the bounds")?
+        Ok(Role.Range(lo, hi))
+    }
+
+    // The type of the subject of the site on line `at`: `KIND %S ..`.
+    fn subject_ty(self: &Reading, at: u32) ReadError!TypeId {
+        let line = self.line(at)?
+        var cur = self.cursor(&line, line.head)
+        _ = cur.word("a node kind")?
+        let local = self.env.local_ref(&mut cur)?
+        Ok(*(self.env.local_tys.get(local.raw() as usize) ?? return Err(cur.fail("a local"))))
+    }
+
+    // Puts the decision lines in the order of their numbers.
+    fn index_steps(self: &mut Reading) ReadError!void {
+        let count = self.found.len()
+        self.steps.resize(count, NONE)?
+        var at: usize = 0
+        while at < count {
+            let step = *(self.found.get(at) ?? break)
+            at += 1
+            let line = self.line(step.line)?
+            let slot = self.steps.get_mut(step.number as usize)
+                ?? return Err(refusal_at(&line, "decisions numbered 0, 1, .. without a gap"))
+            if *slot != NONE { return Err(refusal_at(&line, "a decision number used twice")) }
+            *slot = step.line
+        }
+        Ok()
+    }
+
+    // Makes the decisions in the order of their numbers.
+    fn read_steps(self: &mut Reading, b: &mut Builder, work: &mut Work) ReadError!void {
+        var number: usize = 0
+        while number < self.steps.len() {
+            self.make_step(b, work, number.truncate(u32))?
+            number += 1
+        }
+        Ok()
+    }
+
+    fn make_step(self: &mut Reading, b: &mut Builder, work: &mut Work, number: u32) ReadError!void {
+        let at = *(self.steps.get(number as usize)
+            ?? return Err(self.bug("read_tt: a decision it does not have")))
+        let line = self.line(at)?
+        self.build_range(b, work, at + 1, line.end)?
+        self.begin(work, at)?
+        var cur = self.cursor(&line, line.head)
+        cur.expect("d", "`d` and a decision number")?
+        _ = cur.number("a decision number")?
+        let word = cur.word("the kind of a decision")?
+        let kind = from_word(DecKind, word) ?? return Err(cur.fail("the kind of a decision"))
+        let decision = work.kids.decision_of(&mut work.spare, kind, &mut cur)?
+        cur.done()?
+        work.kids.end()?
+        let id = b.decision(decision)?
+        self.place(at, Made.Decided(id))
+        Ok()
+    }
+
+    // Builds the lines `lo..hi` from the last: a line's subtree follows it.
+    fn build_range(
+        self: &mut Reading,
+        b: &mut Builder,
+        work: &mut Work,
+        lo: u32,
+        hi: u32,
+    ) ReadError!void {
+        var index = hi
+        while index > lo {
+            index -= 1
+            self.env.ctx.check()?
+            self.build_line(b, work, index)?
+        }
+        Ok()
+    }
+
+    fn build_line(self: &mut Reading, b: &mut Builder, work: &mut Work, index: u32) ReadError!void {
+        let line = self.line(index)?
+        if not (self.made_at(index) is .Pending) { return Ok() }
+        match line.form {
+            .Record => self.build_node(b, work, index, &line),
+            .Jump => self.build_jump(b, index, &line),
+            .Step => Err(refusal_at(&line, "a decision numbered above the decision it is in")),
+        }
+    }
+
+    // `goto dN`: the decision `N`, made before.
+    fn build_jump(self: &mut Reading, b: &mut Builder, index: u32, line: &Line) ReadError!void {
+        let id = DecId.try_from(line.number) ?? return Err(refusal_at(line, "a decision number"))
+        if not b.tree().decision_ids().contains(id) {
+            return Err(refusal_at(line, "a decision made before this line"))
+        }
+        self.place(index, Made.Decided(id))
+        Ok()
+    }
+
+    // The node of line `index`: its kind, its head, ` : TYPE` and its origin, over its children.
+    fn build_node(
+        self: &mut Reading,
+        b: &mut Builder,
+        work: &mut Work,
+        index: u32,
+        line: &Line,
+    ) ReadError!void {
+        var cur = self.cursor(line, line.head)
+        let word = cur.word("a node kind")?
+        let kind = from_word(Kind, word) ?? return Err(cur.fail("a node kind"))
+        self.begin(work, index)?
+        let node = work.kids.node_of(&mut work.spare, &self.env, b, kind, &mut cur)?
+        cur.expect(":", "` : ` and the type")?
+        let ty = self.env.ty(&mut cur)?
+        let origin = maybe_origin(&mut cur)? ?? Origin.made()
+        cur.done()?
+        work.kids.end()?
+        let id = b.node(ty, origin, node)?
+        self.place(index, Made.Placed(id))
+        Ok()
+    }
+
+    // Everything, with the declaration's own body as the result.
+    fn read(self: &mut Reading, b: &mut Builder, work: &mut Work, text: []u8) ReadError!Body {
+        self.split(text)?
+        self.sections()?
+        self.read_sources(b)?
+        self.read_locals(b)?
+        self.label_pass(b)?
+        self.read_steps(b, work)?
+        var index: u32 = 1
+        while (index as usize) < self.bodies.len() {
+            let body = self.read_body(b, work, index)?
+            if body.closure is None { return Err(whole("a closure body that says `of` its type")) }
+            _ = b.closure_body(body)?
+            index += 1
+        }
+        let main = self.read_body(b, work, 0)?
+        self.read_refs(b)?
+        Ok(main)
+    }
+
+    // `body bN VALUE[ of TYPE]`, its `params:` line and its root.
+    fn read_body(self: &mut Reading, b: &mut Builder, work: &mut Work, index: u32) ReadError!Body {
+        let at = *(self.bodies.get(index as usize)
+            ?? return Err(self.bug("read_tt: a body it does not have")))
+        let header = self.line(at)?
+        var cur = self.cursor(&header, 0)
+        cur.expect("body", "`body`")?
+        cur.expect("b", "`b` and the number of the body")?
+        if cur.number("the number of the body")? != index {
+            return Err(cur.fail("bodies numbered b0, b1, .. in order"))
+        }
+        let name = self.env.value(&mut cur)?
+        let closure: ?TypeId = if cur.scan.eat_word("of") {
+            Some(self.env.ty(&mut cur)?)
+        } else {
+            None
+        }
+        cur.done()?
+        let params_line = self.line(header.first)?
+        let shaped = header.first != NONE and params_line.first == NONE and params_line.next != NONE
+        if not shaped or self.line(params_line.next)?.next != NONE {
+            return Err(refusal_at(&header, "`params:` and one root node under a body"))
+        }
+        let params = self.params(&params_line)?
+        self.build_range(b, work, at + 2, header.end)?
+        let .Placed(root) = self.made_at(params_line.next) else {
+            return Err(refusal_at(&header, "a body whose root is a node"))
+        }
+        Ok(Body { name, params, result: self.result_of(b, name, root), root, closure })
+    }
+
+    // The result of the function the body defines: the one its type says.
+    fn result_of(self: &Reading, b: &Builder, name: ValueId, root: NodeId) TypeId {
+        let key = self.env.kit.pool.type_key(self.env.kit.pool.type_of(name))
+        if key is .Fn(function) { function.result } else { b.tree().ty(root) }
+    }
+
+    // `params: %A %B ..`: consecutive locals.
+    fn params(self: &Reading, line: &Line) ReadError!Run(LocalId) {
+        var cur = self.cursor(line, 0)
+        cur.expect("params:", "`params:`")?
+        var first: ?LocalId = None
+        var count: u32 = 0
+        while cur.next_byte() is Some(byte) and byte == b'%' {
+            let id = self.env.local_ref(&mut cur)?
+            if first is Some(start) and id.raw() != start.raw() + count {
+                return Err(cur.fail("parameters that are consecutive locals"))
+            }
+            if first is None { first = Some(id) }
+            count += 1
+        }
+        cur.done()?
+        Ok(
+            if first is Some(start) {
+                Run(LocalId).init(start, count)
+            } else {
+                Run(LocalId).empty()
+            },
+        )
+    }
+
+    // The references: `@ORIGIN -> TARGET`.
+    fn read_refs(self: &mut Reading, b: &mut Builder) ReadError!void {
+        if self.refs_at == NONE { return Ok() }
+        var child = self.line(self.refs_at)?.first
+        while child != NONE {
+            let line = self.line(child)?
+            var cur = self.cursor(&line, 0)
+            let origin = origin_here(&mut cur)?
+            cur.expect("->", "`->` and what is referred to")?
+            let target = self.target(&mut cur)?
+            cur.done()?
+            b.refer(origin, target)?
+            child = line.next
+        }
+        Ok()
+    }
+
+    fn target(self: &Reading, cur: &mut Cur) ReadError!Target {
+        if cur.next_byte() is Some(byte) and byte == b'%' {
+            return Ok(Target.Local(self.env.local_ref(cur)?))
+        }
+        let word = cur.word("what a reference names")?
+        match word {
+            "decl" => {
+                let path = cur.token("a declaration path")?
+                Ok(Target.Decl(self.env.decl_of(cur, path)?))
+            },
+            "field" => Ok(Target.Field(self.member(cur)?)),
+            "variant" => Ok(Target.Variant(self.member(cur)?)),
+            "type" => Ok(Target.Type(self.env.ty(cur)?)),
+            _ => Err(cur.fail("`decl`, `field`, `variant`, `type` or a local")),
+        }
+    }
+
+    // `TYPE.INDEX`: the index follows the type's last `.`.
+    fn member(self: &Reading, cur: &mut Cur) ReadError!Member {
+        cur.scan.skip_spaces()
+        let rest = cur.scan.text.slice(cur.scan.at, cur.scan.text.len) ?? ""
+        let dot = mem.last_index_of(u8, rest, b'.')
+            ?? return Err(cur.fail("a type, `.` and an index"))
+        var inner = Cur { scan: Scan.init(rest.slice(0, dot) ?? ""), line: cur.line }
+        let ty = self.env.ty(&mut inner)?
+        inner.done()?
+        cur.scan.at += dot + 1
+        Ok(Member { ty, index: cur.number("an index")? })
+    }
+}
+
+/// The typed tree whose dump is `text`: sections `body`, `locals`, `sources` and `refs` of
+/// `sema.tt.dump`, with origins when the text has them.  The types, values and declarations of the
+/// text are interned into `kit` (definitions of nominal types are read into it first, by
+/// `types.read_defs`); the tree lives in `alloc`.
+pub fn read_tree(ctx: &Ctx, kit: &Kit, alloc: Allocator, text: []u8) ReadError!Tree {
+    var b = Builder.init(ctx, alloc, true)?
+    var reading = Reading.init(ctx, kit)
+    var work = Work.init(ctx)
+    let read = reading.read(&mut b, &mut work, text)
+    work.deinit()
+    reading.deinit()
+    match read {
+        Ok(main) => Ok(b.finish(main)?),
+        Err(error) => {
+            b.abandon()
+            Err(error)
+        },
+    }
+}
+
+const ADD: []u8 = @embed_file("../tt/fixtures/dump/add.txt")
+const PICK: []u8 = @embed_file("../tt/fixtures/dump/pick.txt")
+const PICK_ORIGINS: []u8 = @embed_file("../tt/fixtures/dump/pick_origins.txt")
+
+// Reads `text` and dumps the tree back with `options` into `out`.
+fn replayed(
+    kit: &Kit,
+    ctx: &Ctx,
+    alloc: Allocator,
+    text: []u8,
+    options: Options,
+    out: &mut List(u8),
+) ReadError!void {
+    let tree = read_tree(ctx, kit, alloc, text)?
+    defer tree.deinit()
+    dump(ctx, &kit.pool, &kit.decls, &tree, options, out)?
+    Ok()
+}
+
+// The dump of the tree that `text` reads as is `text`.
+fn expect_round_trip(alloc: Allocator, text: []u8, options: Options) !void {
+    defer var kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let made = replayed(&kit, &ctx, alloc, text, options, &mut out)
+    _ = ctx.finish()
+    if made is Err(.Refused(refusal)) {
+        return Err(testing.failf("line {} at {}: {}", refusal.line, refusal.at, refusal.what))
+    }
+    if not (made is Ok(_)) { return Err(testing.fail("the tree was not made")) }
+    testing.expect_eq([]u8, text, out.as_slice())?
+}
+
+test "the dump of a straight-line body reads back and dumps as itself" (alloc: Allocator) {
+    expect_round_trip(alloc, ADD, Options {})?
+}
+
+test "a closure, a match with its decision, an expansion and a reference read back" (
+    alloc: Allocator,
+) {
+    expect_round_trip(alloc, PICK, Options {})?
+}
+
+test "with origins, every node of syntax and every expanded one reads back in its place" (
+    alloc: Allocator,
+) {
+    expect_round_trip(alloc, PICK_ORIGINS, Options { origins: true })?
+}
+
+const KINDS: []u8 = @embed_file("fixtures/read_tt/kinds.txt")
+
+test "every kind of node, pattern, decision, conversion and callee that the kit trees lack" (
+    alloc: Allocator,
+) {
+    expect_round_trip(alloc, KINDS, Options {})?
+}
+
+// The line at which `text` is refused.
+fn refused_line(alloc: Allocator, text: []u8) Stop!u32 {
+    defer var kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let made = replayed(&kit, &ctx, alloc, text, Options {}, &mut out)
+    _ = ctx.finish()
+    if made is Err(.Refused(refusal)) { Ok(refusal.line) } else { Ok(0) }
+}
+
+test "a text outside the grammar is refused with its line" (alloc: Allocator) {
+    let header = "body b0 fn app.m::f: fn() void\n  params:\n"
+    defer var text = List(u8).init(alloc)
+    text.extend_from_slice(header)?
+    text.extend_from_slice("  block : void\n    bogus : void\n")?
+    testing.expect_eq(4u32, refused_line(alloc, text.as_slice())?)?
+    testing.expect_eq(0u32, refused_line(alloc, "locals\n")?)?
+}
