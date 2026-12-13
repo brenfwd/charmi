@@ -1,0 +1,1266 @@
+// analysis.ranges.terms: the values of one function the range analysis keeps facts about.
+//
+// Exports, each imported by name (`import analysis.ranges.terms.Terms`): `Terms`, `TermId`,
+// `Kind`, `Effect`, `Relation`, `Constant`, `Canon`, `Cut`.
+//
+// Canonical places
+// ----------------
+//
+// A term is a canonical place: a local and steps (`summary.Step`).  A place is made canonical by
+// replacing a leading dereference of an *alias* by the place the alias refers to, and by cutting
+// it at the first step that does not name one fixed location:
+//
+//   - an alias is a local other than a parameter, written exactly once in the function, by
+//     `Ref(l, p, _)` (then `l.*` is `p`), or by `Assign(l, e)` or `Cast(l, MutToShared, e)` of a
+//     reference local `e` (then `l.*` is `e.*`); when its source dereferences a local, that local
+//     is a parameter never written or a local written once.  While `l` lives, the place it
+//     refers to changes only through `l` (4.4), so the two names are one term: a fact learned
+//     through the borrow `xs.as_slice()` takes of `xs` is a fact about `xs`;
+//   - the place is cut before an index by a local and before a constant index into a slice (an
+//     element of a slice is not one fixed location: 5.3 "the container must be named"); it is
+//     not tracked past the dereference of a raw pointer, whose target the analysis never knows.
+//
+// The locals the analysis does not track at all: those whose address `RawAddr` takes and, in a
+// function that turns a reference into a raw pointer (`ref_to_raw`, `slice_to_ptr`), every local
+// it borrows mutably: a write through a raw pointer is invisible to it.
+//
+// The tree
+// --------
+//
+// The terms are the canonical places of every place the function interns, every prefix of them,
+// the length of every slice among them (`Step.Len`), and the places the summaries of its calls
+// name.  They are numbered in pre-order of (local, steps), `Len` first among a place's children,
+// so the terms at or below a place are a run of ids, and so are the elements of an array.  A
+// term is `Int` (its type's base is an integer type; it carries that type's interval: `[lo, hi -
+// 1]` for `Range(T, lo, hi)`), `Bool`, `Len` (`[0, isize.MAX]`, 5.2) or `Other` (an aggregate or
+// a reference: its facts live in the terms below it).
+//
+// What an instruction changes
+// ---------------------------
+//
+// Writing a place forgets the terms at or below its canonical place; writing an element of an
+// array or slice through an index forgets the elements of the array (never the length).  Beside
+// its destination, an instruction may change other terms (`Effect`, forgotten after it):
+//
+//   Ref mut, reserved  the place borrowed, at the borrow; except when the borrow is an alias
+//                      whose every use is an argument of a call: then the call forgets what the
+//                      callee's summary says it may write (5.3)
+//   Slice mut          the elements of the place
+//   MakeView mut       what the reference refers to
+//   Call, Intrinsic    per argument moved: for a `&mut`, what the callee's summary says it may
+//                      write below the referent (everything without a summary); for any other
+//                      value, its own terms
+//
+// and may relate its destination to a term (`Relation`): a call's result per the callee's
+// summary, the length of an array, the length `ArrayToSlice` makes, a `Discriminant`'s cases.
+
+import analysis.ranges.num.Interval
+import analysis.ranges.num.Num
+import analysis.ranges.summary.Callees
+import analysis.ranges.summary.ParamPath
+import analysis.ranges.summary.RangeSummary
+import analysis.ranges.summary.Step
+import analysis.ranges.summary.Writes
+import base.bitset.BitSet
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import base.stop.fatal_bug
+import cir.func.Function
+import cir.func.LocalKind
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Call
+import cir.inst.Inst
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.types.Types
+import cir.typing.operand_type
+import cir.typing.place_type
+import cir.typing.step_type
+import std.mem.Order
+import types.key.IntKind
+import types.key.TypeId
+import types.key.USIZE
+import types.key.ValueId
+
+/// A term: one node of the term tree of a function.
+pub const TermId = distinct(.niche) u32
+
+/// What the analysis keeps about a term.
+pub const Kind = enum(u8) {
+    /// An aggregate or a reference: nothing of its own.
+    Other,
+    /// An integer: an interval and differences.
+    Int,
+    /// A `bool`: what holds when it is true and when it is false.
+    Bool,
+    /// The length of the slice above it: an interval and differences.
+    Len,
+}
+
+/// How a place's canonical form ends.
+pub const Cut = enum(u8) {
+    /// Every step names one fixed location.
+    Whole,
+    /// Cut before an element of an array or slice chosen at run time.
+    Element,
+    /// Cut before the dereference of a raw pointer, or the local is not tracked.
+    Untracked,
+}
+
+/// A canonical place: its local, and how its steps (written to the caller's list) end.
+pub const Canon = struct {
+    pub local: LocalId,
+    pub cut: Cut,
+}
+
+/// How an instruction's destination relates to the terms.
+pub const Relation = enum {
+    None,
+    /// The destination equals the term.
+    Equal(TermId),
+    /// The length of the destination, a slice, equals the term.
+    LenEqual(TermId),
+    /// The `Some` payload of the destination is below the term, a length.
+    Below(TermId),
+    /// The destination lies in the interval.
+    Within(Interval),
+    /// The length of the destination, a slice, lies in the interval.
+    LenWithin(Interval),
+}
+
+/// What an instruction does besides writing its destination.
+pub const Effect = struct {
+    pub at: InstId,
+    pub relation: Relation,
+    // The runs of terms it may change, in `Terms.runs`.
+    first: u32,
+    count: u32,
+}
+
+/// A constant operand as the analysis reads it.
+pub const Constant = enum {
+    Int(Num),
+    Bool(bool),
+    Other,
+}
+
+// One term.
+const Node = struct {
+    local: LocalId,
+    // The steps, in `Terms.steps`.
+    first: u32,
+    len: u32,
+    parent: ?TermId,
+    // One past the last id of the subtree.
+    end: u32,
+    ty: ?TypeId,
+    kind: Kind,
+    int: ?IntKind,
+    // The interval of the term's type.
+    range: Interval,
+}
+
+// What a place is to the analysis.
+const PlaceInfo = struct {
+    exact: ?TermId,
+    forget: Run(TermId),
+}
+
+// The place a local's dereference is, in `Terms.alias_steps`.
+const Alias = struct {
+    local: LocalId,
+    first: u32,
+    len: u32,
+}
+
+// What one scan of the function learns about its locals.
+const LocalInfo = struct {
+    writes: u32,
+    // Mentions other than a write and other than a bare argument of a call.
+    other_uses: u32,
+    raw: bool,
+    borrowed_mut: bool,
+}
+
+// How many aliases one canonical place may go through.
+const ALIAS_DEPTH: usize = 8
+const DEREF_PATH: [1]Projection = [Projection.Deref]
+
+/// The terms of one function.
+pub const Terms = linear struct {
+    nodes: List(Node),
+    steps: List(Step),
+    places: List(PlaceInfo),
+    roots: List(?TermId),
+    effects: List(Effect),
+    runs: List(Run(TermId)),
+    consts: List((ValueId, Constant)),
+    thresholds: List(Num),
+    aliases: List(?Alias),
+    alias_steps: List(Projection),
+    untracked: BitSet,
+
+    /// The terms of `function`, whose calls are summarized by `callees`.
+    pub fn build(
+        comptime C: Callees,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        callees: &C,
+    ) Stop!Terms {
+        let alloc = ctx.alloc()
+        var terms = Terms {
+            nodes: List(Node).init(alloc),
+            steps: List(Step).init(alloc),
+            places: List(PlaceInfo).init(alloc),
+            roots: List(?TermId).init(alloc),
+            effects: List(Effect).init(alloc),
+            runs: List(Run(TermId)).init(alloc),
+            consts: List((ValueId, Constant)).init(alloc),
+            thresholds: List(Num).init(alloc),
+            aliases: List(?Alias).init(alloc),
+            alias_steps: List(Projection).init(alloc),
+            untracked: BitSet.init(alloc, function.locals().len as usize)?,
+        }
+        errdefer terms.deinit()
+        defer var info = scan_locals(ctx, function)?
+        terms.mark_untracked(function, &info)
+        terms.find_aliases(ctx, function, types, &info)?
+        terms.make_tree(C, ctx, function, types, callees)?
+        terms.fill_places(ctx, function, types)?
+        terms.fill_effects(C, ctx, function, types, callees, &info)?
+        terms.fill_constants(ctx, function, types)?
+        Ok(terms)
+    }
+
+    /// Frees the tables.
+    pub fn deinit(self: Terms) void {
+        let Terms {
+            nodes,
+            steps,
+            places,
+            roots,
+            effects,
+            runs,
+            consts,
+            thresholds,
+            aliases,
+            alias_steps,
+            untracked,
+        } = self
+        nodes.deinit()
+        steps.deinit()
+        places.deinit()
+        roots.deinit()
+        effects.deinit()
+        runs.deinit()
+        consts.deinit()
+        thresholds.deinit()
+        aliases.deinit()
+        alias_steps.deinit()
+        untracked.deinit()
+    }
+
+    // ---- reading
+
+    /// The number of terms.
+    pub fn len(self: &Terms) usize { self.nodes.len() }
+
+    /// The kind of term `t`.
+    pub fn kind(self: &Terms, t: TermId) Kind { self.node(t).kind }
+
+    /// The interval of term `t`'s type; for a `Len`, `[0, isize.MAX]`.
+    pub fn range(self: &Terms, t: TermId) Interval { self.node(t).range }
+
+    /// The integer type of an `Int` term.
+    pub fn int_kind(self: &Terms, t: TermId) ?IntKind { self.node(t).int }
+
+    /// The type of term `t`'s place.
+    pub fn ty(self: &Terms, t: TermId) ?TypeId { self.node(t).ty }
+
+    /// The local term `t` is a place of.
+    pub fn local(self: &Terms, t: TermId) LocalId { self.node(t).local }
+
+    /// The steps of term `t` after its local.
+    pub fn steps_of(self: &Terms, t: TermId) []Step {
+        let n = self.node(t)
+        self.steps.as_slice().slice(n.first as usize, (n.first + n.len) as usize) ?? &[]
+    }
+
+    /// The term one step up.
+    pub fn parent(self: &Terms, t: TermId) ?TermId { self.node(t).parent }
+
+    /// Term `t` and every term below it.
+    pub fn subtree(self: &Terms, t: TermId) Run(TermId) {
+        Run(TermId).init(t, self.node(t).end - t.raw())
+    }
+
+    /// The term one `step` below `t`.
+    pub fn child(self: &Terms, t: TermId, step: Step) ?TermId {
+        var at = t.raw() + 1
+        let end = self.node(t).end
+        while at < end {
+            let id = TermId.try_from(at) ?? return None
+            let n = self.node(id)
+            let last = *(self.steps.get((n.first + n.len - 1) as usize) ?? return None)
+            if last == step { return Some(id) }
+            at = n.end
+        }
+        None
+    }
+
+    /// The length of the slice term `t`.
+    pub fn len_of(self: &Terms, t: TermId) ?TermId { self.child(t, Step.Len) }
+
+    /// The term of the whole place `place`, when it is one fixed location of a tracked local.
+    pub fn exact(self: &Terms, place: PlaceId) ?TermId { self.place_info(place).exact }
+
+    /// The terms a write of `place` changes.
+    pub fn forget_of(self: &Terms, place: PlaceId) Run(TermId) { self.place_info(place).forget }
+
+    /// The term of the bare local `local`.
+    pub fn root(self: &Terms, local: LocalId) ?TermId {
+        *(self.roots.get(local.raw() as usize) ?? &None)
+    }
+
+    /// What instruction `at` does besides writing its destination.
+    pub fn effect(self: &Terms, at: InstId) ?Effect {
+        let found = self.effects.binary_search_by(fn |at| (e) {
+            order_of(e.at.raw() as u64, at.raw() as u64)
+        })
+        if found is .Found(index) { return Some(*(self.effects.get(index) ?? return None)) }
+        None
+    }
+
+    /// The runs of terms an effect changes.
+    pub fn effect_runs(self: &Terms, e: &Effect) []Run(TermId) {
+        self.runs.as_slice().slice(e.first as usize, (e.first + e.count) as usize) ?? &[]
+    }
+
+    /// The constant `value` as the analysis reads it.
+    pub fn constant(self: &Terms, value: ValueId) Constant {
+        let found = self.consts.binary_search_by(fn |value| (c) {
+            order_of(c.0.raw() as u64, value.raw() as u64)
+        })
+        if found is .Found(index) { return (*(self.consts.get(index) ?? return .Other)).1 }
+        Constant.Other
+    }
+
+    /// The constants the function compares or switches on, each with its neighbours, ascending:
+    /// where widening stops.
+    pub fn thresholds(self: &Terms) []Num { self.thresholds.as_slice() }
+
+    /// The term of the canonical place `local` + `steps`.
+    pub fn lookup(self: &Terms, local: LocalId, steps: []Step) ?TermId {
+        var lo: usize = 0
+        var hi = self.nodes.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let id = TermId.try_from(mid.truncate(u32)) ?? return None
+            match self.compare_key(id, local, steps) {
+                .Less => {
+                    lo = mid + 1
+                },
+                .Greater => {
+                    hi = mid
+                },
+                .Equal => return Some(id),
+            }
+        }
+        None
+    }
+
+    /// Writes into `out` the canonical steps of `local` followed by `path`, and says how they end.
+    pub fn canonical(
+        self: &Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        local: LocalId,
+        path: []Projection,
+        out: &mut List(Step),
+    ) Stop!Canon {
+        out.clear()
+        defer var work = List(Projection).init(ctx.alloc())
+        work.extend_from_slice(path)?
+        var at = local
+        for _ in 0..ALIAS_DEPTH {
+            if not starts_with_deref(work.as_slice()) { break }
+            let alias = self.alias_of(at) ?? break
+            defer var next = List(Projection).init(ctx.alloc())
+            next.extend_from_slice(self.alias_path(&alias))?
+            next.extend_from_slice(work.as_slice().slice(1, work.len()) ?? &[])?
+            work.clear()
+            work.extend_from_slice(next.as_slice())?
+            at = alias.local
+        }
+        if self.untracked.contains(at.raw() as usize) {
+            return Ok(Canon { local: at, cut: .Untracked })
+        }
+        var ty: ?TypeId = Some(function.local(at).ty)
+        for step in work.as_slice() {
+            let here = ty ?? return Ok(Canon { local: at, cut: .Untracked })
+            let canonical_step = match step {
+                .Field(n) => Step.Field(n),
+                .Payload(variant, n) => Step.Payload(variant, n),
+                .ConstIndex(n) => {
+                    if not (types.key(here) is .Array(_)) {
+                        return Ok(Canon { local: at, cut: .Element })
+                    }
+                    Step.Elem(n)
+                },
+                .Index(_) => return Ok(Canon { local: at, cut: .Element }),
+                .Deref => {
+                    if types.key(here) is .Ptr(_) {
+                        return Ok(Canon { local: at, cut: .Untracked })
+                    }
+                    Step.Deref
+                },
+            }
+            out.push(canonical_step)?
+            ty = step_type(ctx, types, here, &step)?
+        }
+        Ok(Canon { local: at, cut: .Whole })
+    }
+
+    fn node(self: &Terms, t: TermId) &Node {
+        self.nodes.get(t.raw() as usize) ?? fatal_bug("ranges: a term of another function")
+    }
+
+    fn place_info(self: &Terms, place: PlaceId) &PlaceInfo {
+        self.places.get(place.raw() as usize) ?? fatal_bug("ranges: a place of another function")
+    }
+
+    fn alias_of(self: &Terms, local: LocalId) ?Alias {
+        *(self.aliases.get(local.raw() as usize) ?? &None)
+    }
+
+    fn alias_path(self: &Terms, alias: &Alias) []Projection {
+        self.alias_steps.as_slice().slice(alias.first as usize, (alias.first + alias.len) as usize)
+            ?? &[]
+    }
+
+    // The order of term `t` against the key `local` + `steps`.
+    fn compare_key(self: &Terms, t: TermId, local: LocalId, steps: []Step) Order {
+        let n = self.node(t)
+        if n.local != local { return order_of(n.local.raw() as u64, local.raw() as u64) }
+        compare_steps(self.steps_of(t), steps)
+    }
+
+    // ---- building
+
+    // Locals whose address is taken, and, where a reference becomes a raw pointer, locals
+    // borrowed mutably.
+    fn mark_untracked(self: &mut Terms, function: &Function, info: &List(LocalInfo)) {
+        var raw_casts = false
+        for id in function.insts().iter() {
+            if function.inst(id) is .Cast(v) and (v.kind == .RefToRaw or v.kind == .SliceToPtr) {
+                raw_casts = true
+            }
+        }
+        for (index, local) in info.as_slice().enumerate() {
+            if local.raw or (raw_casts and local.borrowed_mut) { _ = self.untracked.insert(index) }
+        }
+    }
+
+    // The aliases of the function (the module's doc comment).
+    fn find_aliases(
+        self: &mut Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        info: &List(LocalInfo),
+    ) Stop!void {
+        for _ in function.locals().iter() { self.aliases.push(None)? }
+        for id in function.insts().iter() {
+            let inst = function.inst(id)
+            let dst = inst.dst() ?? continue
+            let view = function.place(dst)
+            if view.path.len != 0 or not is_stable(function, info, view.local, false) { continue }
+            let source = alias_source(ctx, function, types, &inst)? ?? continue
+            let (local, path) = source
+            if path_derefs(path) and not is_stable(function, info, local, true) { continue }
+            let first = self.alias_steps.len().truncate(u32)
+            self.alias_steps.extend_from_slice(path)?
+            let alias = Alias { local, first, len: path.len.truncate(u32) }
+            if self.aliases.get_mut(view.local.raw() as usize) is Some(slot) { *slot = Some(alias) }
+        }
+        Ok()
+    }
+
+    // Collects every key, sorts them and numbers the tree.
+    fn make_tree(
+        self: &mut Terms,
+        comptime C: Callees,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        callees: &C,
+    ) Stop!void {
+        var keys = Keys.init(ctx.alloc())
+        defer keys.deinit()
+        defer var scratch = List(Step).init(ctx.alloc())
+        for place in function.places().iter() {
+            let view = function.place(place)
+            let canon = self.canonical(ctx, function, types, view.local, view.path, &mut scratch)?
+            if canon.cut != .Untracked { keys.add_with_prefixes(canon.local, scratch.as_slice())? }
+        }
+        for local in function.locals().iter() {
+            if not self.untracked.contains(local.raw() as usize) { keys.add(local, &[])? }
+        }
+        for id in function.insts().iter() {
+            if function.inst(id) is .Call(call) {
+                self.add_call_keys(C, ctx, function, types, callees, &call, &mut keys)?
+            }
+        }
+        keys.sort()?
+        self.number(ctx, function, types, &keys)
+    }
+
+    // Adds the places a call's summary names, and their prefixes.
+    fn add_call_keys(
+        self: &Terms,
+        comptime C: Callees,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        callees: &C,
+        call: &Call,
+        keys: &mut Keys,
+    ) Stop!void {
+        let summary = summary_of(C, callees, call)
+        defer var scratch = List(Step).init(ctx.alloc())
+        let named: ?ParamPath = match summary.result {
+            .Field(p) => Some(p),
+            .LenOf(p) => Some(p),
+            .Below(index) => Some(ParamPath { index, path: &[] }),
+            .Unknown => None,
+        }
+        let p = named ?? return Ok()
+        let canon = self.param_place(ctx, function, types, call, &p, &mut scratch)? ?? return Ok()
+        keys.add_with_prefixes(canon, scratch.as_slice())
+    }
+
+    // The canonical place of `p` at `call`: the argument's place followed by `p.path`, when it is
+    // one fixed location.
+    fn param_place(
+        self: &Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        call: &Call,
+        p: &ParamPath,
+        out: &mut List(Step),
+    ) Stop!?LocalId {
+        let arg = call.args.get(p.index as usize) ?? return Ok(None)
+        let place = arg.place() ?? return Ok(None)
+        let view = function.place(place)
+        defer var path = List(Projection).init(ctx.alloc())
+        path.extend_from_slice(view.path)?
+        for step in p.path { path.push(projection_of(step) ?? return Ok(None))? }
+        let canon = self.canonical(ctx, function, types, view.local, path.as_slice(), out)?
+        Ok(if canon.cut == .Whole { Some(canon.local) } else { None })
+    }
+
+    // Gives the sorted keys their ids, parents, subtree ends, types and kinds.
+    fn number(
+        self: &mut Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        keys: &Keys,
+    ) Stop!void {
+        defer var open = List(TermId).init(ctx.alloc())
+        for (local, steps) in keys.iter() {
+            ctx.check()?
+            if self.nodes.last() is Some(last) {
+                if last.local == local and
+                    compare_steps(self.steps_of_node(last), steps) == .Equal {
+                    continue
+                }
+            }
+            while open.last() is Some(top) {
+                let n = self.node(*top)
+                if n.local == local and is_prefix(self.steps_of_node(n), steps) { break }
+                self.close(*top)
+                _ = open.pop()
+            }
+            let parent = if open.last() is Some(top) { Some(*top) } else { None }
+            let id = self.push_node(ctx, function, types, local, steps, parent)?
+            open.push(id)?
+        }
+        while open.pop() is Some(done) { self.close(done) }
+        self.fill_roots(function)
+    }
+
+    // The term of each local's bare place.
+    fn fill_roots(self: &mut Terms, function: &Function) Stop!void {
+        for _ in function.locals().iter() { self.roots.push(None)? }
+        for (index, n) in self.nodes.as_slice().enumerate() {
+            if n.len != 0 { continue }
+            let id = TermId.try_from(index.truncate(u32)) ?? continue
+            if self.roots.get_mut(n.local.raw() as usize) is Some(slot) { *slot = Some(id) }
+        }
+        Ok()
+    }
+
+    fn steps_of_node(self: &Terms, n: &Node) []Step {
+        self.steps.as_slice().slice(n.first as usize, (n.first + n.len) as usize) ?? &[]
+    }
+
+    fn push_node(
+        self: &mut Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        local: LocalId,
+        steps: []Step,
+        parent: ?TermId,
+    ) Stop!TermId {
+        let id = TermId.try_from(self.nodes.len().truncate(u32))
+            ?? return Err(ctx.bug("ranges: too many terms"))
+        let ty = self.type_below(ctx, function, types, local, parent, steps)?
+        let first = self.steps.len().truncate(u32)
+        self.steps.extend_from_slice(steps)?
+        var kind = Kind.Other
+        var int: ?IntKind = None
+        var range = Interval.EMPTY
+        if last_step(steps) is Some(.Len) {
+            kind = .Len
+            range = Interval.len()
+        } else if ty is Some(known) {
+            if type_interval(ctx, types, known)? is Some((found, bounds)) {
+                kind = .Int
+                int = Some(found)
+                range = bounds
+            } else if types.key(types.base(ctx, known)?) is .Bool {
+                kind = .Bool
+            }
+        }
+        let len = steps.len.truncate(u32)
+        self.nodes.push(Node {
+            local,
+            first,
+            len,
+            parent,
+            end: id.raw() + 1,
+            ty,
+            kind,
+            int,
+            range
+        })?
+        Ok(id)
+    }
+
+    // The type of the place `local` + `steps`, from its parent's.
+    fn type_below(
+        self: &Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        local: LocalId,
+        parent: ?TermId,
+        steps: []Step,
+    ) Stop!?TypeId {
+        let last = last_step(steps) ?? return Ok(Some(function.local(local).ty))
+        if last is .Len { return Ok(Some(USIZE)) }
+        let above = parent ?? return Ok(None)
+        let base = self.node(above).ty ?? return Ok(None)
+        let step = projection_of(last) ?? return Ok(None)
+        step_type(ctx, types, base, &step)
+    }
+
+    fn close(self: &mut Terms, t: TermId) {
+        let end = self.nodes.len().truncate(u32)
+        if self.nodes.get_mut(t.raw() as usize) is Some(n) { n.end = end }
+    }
+
+    // The exact term and the forgetting run of every place.
+    fn fill_places(self: &mut Terms, ctx: &Ctx, function: &Function, types: &Types) Stop!void {
+        defer var scratch = List(Step).init(ctx.alloc())
+        for place in function.places().iter() {
+            let view = function.place(place)
+            let canon = self.canonical(ctx, function, types, view.local, view.path, &mut scratch)?
+            var info = PlaceInfo { exact: None, forget: Run(TermId).empty() }
+            if canon.cut != .Untracked {
+                if self.lookup(canon.local, scratch.as_slice()) is Some(found) {
+                    if canon.cut == .Whole {
+                        info = PlaceInfo { exact: Some(found), forget: self.subtree(found) }
+                    } else {
+                        info.forget = self.elements(found)
+                    }
+                }
+            }
+            self.places.push(info)?
+        }
+        Ok()
+    }
+
+    // What each instruction does besides writing its destination.
+    fn fill_effects(
+        self: &mut Terms,
+        comptime C: Callees,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        callees: &C,
+        info: &List(LocalInfo),
+    ) Stop!void {
+        for id in function.insts().iter() {
+            ctx.check()?
+            let first = self.runs.len().truncate(u32)
+            let inst = function.inst(id)
+            let relation = match inst {
+                .Call(v) => self.call_effect(C, ctx, function, types, callees, &v)?,
+                .Intrinsic(v) => {
+                    for arg in v.args {
+                        self.argument_forgets(ctx, function, types, &arg, Writes.All)?
+                    }
+                    Relation.None
+                },
+                _ => self.plain_effect(ctx, function, types, info, &inst)?,
+            }
+            let count = self.runs.len().truncate(u32) - first
+            if count == 0 and relation is .None { continue }
+            self.effects.push(Effect { at: id, relation, first, count })?
+        }
+        Ok()
+    }
+
+    // The effect of an instruction other than a call.
+    fn plain_effect(
+        self: &mut Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        info: &List(LocalInfo),
+        inst: &Inst,
+    ) Stop!Relation {
+        match *inst {
+            .Ref(v) => {
+                if v.kind != .Shared and not self.is_deferred(function, info, v.dst) {
+                    self.runs.push(self.forget_of(v.of))?
+                }
+            },
+            .Slice(v) => {
+                if v.kind != .Shared {
+                    let run = if self.exact(v.of) is Some(t) {
+                        self.elements(t)
+                    } else {
+                        self.forget_of(v.of)
+                    }
+                    self.runs.push(run)?
+                }
+            },
+            .MakeView(v) => {
+                if v.mode == .Exclusive {
+                    self.argument_forgets(ctx, function, types, &v.arg, Writes.All)?
+                }
+            },
+            .Cast(v) => {
+                if v.kind == .ArrayToSlice {
+                    let ty = operand_type(ctx, function, types, &v.arg)? ?? return Ok(.None)
+                    let .Ref(reference) = types.key(ty) else { return Ok(.None) }
+                    let .Array(array) = types.key(reference.to) else { return Ok(.None) }
+                    return Ok(.LenWithin(Interval.single(Num.from(array.len as u128))))
+                }
+            },
+            .Len(v) => return self.len_relation(ctx, function, types, v.of),
+            .Discriminant(v) => {
+                let ty = place_type(ctx, function, types, v.of)? ?? return Ok(.None)
+                let cases = types.case_count(ctx, ty)? ?? return Ok(.None)
+                if cases == 0 { return Ok(.None) }
+                return Ok(.Within(Interval.init(Num.ZERO, Num.from((cases - 1) as u128))))
+            },
+            // The other instructions change only their destination.
+            _ => {},
+        }
+        Ok(.None)
+    }
+
+    // `Len(d, p)`: the array's length, or the slice's length term.
+    fn len_relation(
+        self: &Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        of: PlaceId,
+    ) Stop!Relation {
+        let ty = place_type(ctx, function, types, of)? ?? return Ok(.None)
+        if types.key(ty) is .Array(array) {
+            return Ok(.Within(Interval.single(Num.from(array.len as u128))))
+        }
+        let t = self.exact(of) ?? return Ok(.None)
+        let len = self.len_of(t) ?? return Ok(.None)
+        Ok(.Equal(len))
+    }
+
+    // True when the mutable borrow made into `dst` is an alias used only as call arguments.
+    fn is_deferred(self: &Terms, function: &Function, info: &List(LocalInfo), dst: PlaceId) bool {
+        let view = function.place(dst)
+        if view.path.len != 0 or self.alias_of(view.local) is None { return false }
+        let entry = info.get(view.local.raw() as usize) ?? return false
+        entry.other_uses == 0
+    }
+
+    // A call: what its arguments may change, and its result's relation.
+    fn call_effect(
+        self: &mut Terms,
+        comptime C: Callees,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        callees: &C,
+        call: &Call,
+    ) Stop!Relation {
+        let summary = summary_of(C, callees, call)
+        for (index, arg) in call.args.enumerate() {
+            self.argument_forgets(ctx, function, types, &arg, summary.writes_of(index))?
+        }
+        defer var scratch = List(Step).init(ctx.alloc())
+        let named: ?ParamPath = match summary.result {
+            .Field(p) => Some(p),
+            .LenOf(p) => Some(p),
+            .Below(index) => Some(ParamPath { index, path: &[] }),
+            .Unknown => None,
+        }
+        let p = named ?? return Ok(.None)
+        let local = self.param_place(ctx, function, types, call, &p, &mut scratch)?
+            ?? return Ok(.None)
+        let t = self.lookup(local, scratch.as_slice()) ?? return Ok(.None)
+        Ok(
+            match summary.result {
+                .Field(_) => Relation.Equal(t),
+                .LenOf(_) => Relation.LenEqual(t),
+                .Below(_) => if self.len_of(t) is Some(len) {
+                    Relation.Below(len)
+                } else {
+                    Relation.None
+                },
+                .Unknown => Relation.None,
+            },
+        )
+    }
+
+    // What passing `arg` may change: below a moved `&mut`, what `writes` names; any other moved
+    // value, its own terms.
+    fn argument_forgets(
+        self: &mut Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        arg: &Operand,
+        writes: Writes,
+    ) Stop!void {
+        let .Move(place) = *arg else { return Ok() }
+        let ty = place_type(ctx, function, types, place)? ?? return Ok()
+        if not is_mut_ref(types, ty) {
+            self.runs.push(self.forget_of(place))?
+            return Ok()
+        }
+        let view = function.place(place)
+        defer var path = List(Projection).init(ctx.alloc())
+        match writes {
+            .Nothing => {},
+            .All => {
+                path.extend_from_slice(view.path)?
+                path.push(Projection.Deref)?
+                self.forget_canonical(ctx, function, types, view.local, path.as_slice())?
+            },
+            .Paths(paths) => for written in paths {
+                path.clear()
+                path.extend_from_slice(view.path)?
+                for step in written { path.push(projection_of(step) ?? break)? }
+                self.forget_canonical(ctx, function, types, view.local, path.as_slice())?
+            },
+        }
+        Ok()
+    }
+
+    // Forgets what a write of the place `local` + `path` changes.
+    fn forget_canonical(
+        self: &mut Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        local: LocalId,
+        path: []Projection,
+    ) Stop!void {
+        defer var scratch = List(Step).init(ctx.alloc())
+        let canon = self.canonical(ctx, function, types, local, path, &mut scratch)?
+        if canon.cut == .Untracked { return Ok() }
+        let t = self.lookup(canon.local, scratch.as_slice()) ?? return Ok()
+        let run = if canon.cut == .Whole { self.subtree(t) } else { self.elements(t) }
+        self.runs.push(run)?
+        Ok()
+    }
+
+    // The constants of the operands, and the thresholds of widening.
+    fn fill_constants(self: &mut Terms, ctx: &Ctx, function: &Function, types: &Types) Stop!void {
+        defer var operands = List(Operand).init(ctx.alloc())
+        for id in function.insts().iter() {
+            let inst = function.inst(id)
+            operands.clear()
+            inst.operands(&mut operands)?
+            let compares = is_comparison(&inst)
+            for operand in operands.as_slice() {
+                self.add_constant(ctx, types, &operand, compares)?
+            }
+        }
+        for block in function.blocks().iter() {
+            let term = function.terminator(block)
+            if term.operand() is Some(operand) { self.add_constant(ctx, types, &operand, false)? }
+            if term is .SwitchInt(switch) {
+                for arm in switch.arms {
+                    self.add_constant(ctx, types, &Operand.Const(arm.value), true)?
+                }
+            }
+        }
+        self.consts.sort_with(fn (a, b) { a.0.raw() < b.0.raw() })?
+        self.thresholds.sort_with(fn (a, b) { a.lt(*b) })?
+        dedup_nums(&mut self.thresholds)
+        Ok()
+    }
+
+    // Records a constant operand; one that is compared is a threshold, with its neighbours.
+    fn add_constant(
+        self: &mut Terms,
+        ctx: &Ctx,
+        types: &Types,
+        operand: &Operand,
+        compared: bool,
+    ) Stop!void {
+        let .Const(value) = *operand else { return Ok() }
+        if self.constant(value) is .Other {
+            let read = read_constant(ctx, types, value)?
+            self.consts.push((value, read))?
+            self.consts.sort_with(fn (a, b) { a.0.raw() < b.0.raw() })?
+        }
+        if compared and self.constant(value) is .Int(k) {
+            self.thresholds.push(k.sub(Num.ONE))?
+            self.thresholds.push(k)?
+            self.thresholds.push(k.add(Num.ONE))?
+        }
+        Ok()
+    }
+
+    /// The elements of the array term `t`: its `Elem` children and what lies below them.
+    pub fn elements(self: &Terms, t: TermId) Run(TermId) {
+        var first: ?u32 = None
+        var end = t.raw() + 1
+        var at = t.raw() + 1
+        while at < self.node(t).end {
+            let id = TermId.try_from(at) ?? break
+            let n = self.node(id)
+            if last_step(self.steps_of_node(n)) is Some(.Elem(_)) {
+                if first is None { first = Some(at) }
+                end = n.end
+            }
+            at = n.end
+        }
+        let start = first ?? return Run(TermId).empty()
+        Run(TermId).init(TermId.try_from(start) ?? return Run(TermId).empty(), end - start)
+    }
+}
+
+// The value of a constant.
+fn read_constant(ctx: &Ctx, types: &Types, value: ValueId) Stop!Constant {
+    match types.pool.value_key(value) {
+        .Int(int) => {
+            let signed = if type_interval(ctx, types, int.ty)? is Some((kind, _)) {
+                kind.signed()
+            } else {
+                true
+            }
+            Ok(.Int(Num.of_bits(int.bits, signed)))
+        },
+        .Bool(truth) => Ok(.Bool(truth)),
+        // The analysis reads integers and truth values only.
+        _ => Ok(.Other),
+    }
+}
+
+// Removes repeated numbers from a sorted list.
+fn dedup_nums(nums: &mut List(Num)) {
+    var kept: usize = 0
+    for index in 0..nums.len() {
+        let n = *(nums.get(index) ?? break)
+        if kept > 0 and (nums.get(kept - 1) ?? break).eq(n) { continue }
+        if nums.get_mut(kept) is Some(slot) { *slot = n }
+        kept += 1
+    }
+    nums.truncate(kept)
+}
+
+// ---- the scan of locals
+
+fn scan_locals(ctx: &Ctx, function: &Function) Stop!List(LocalInfo) {
+    var info = List(LocalInfo).init(ctx.alloc())
+    errdefer info.deinit()
+    for _ in function.locals().iter() {
+        info.push(LocalInfo { writes: 0, other_uses: 0, raw: false, borrowed_mut: false })?
+    }
+    defer var places = List(PlaceId).init(ctx.alloc())
+    for id in function.insts().iter() {
+        let inst = function.inst(id)
+        places.clear()
+        inst.places(&mut places)?
+        for (index, place) in places.as_slice().enumerate() {
+            let local = function.place(place).local
+            let entry = info.get_mut(local.raw() as usize) ?? continue
+            if index == 0 and inst.dst() == Some(place) {
+                entry.writes += 1
+            } else if not is_bare_argument(function, &inst, place) {
+                entry.other_uses += 1
+            }
+        }
+        note_borrow(function, &inst, &mut info)
+    }
+    for block in function.blocks().iter() {
+        places.clear()
+        function.terminator(block).places(&mut places)?
+        for place in places.as_slice() {
+            let local = function.place(place).local
+            if info.get_mut(local.raw() as usize) is Some(entry) { entry.other_uses += 1 }
+        }
+    }
+    Ok(info)
+}
+
+// Records the raw and the mutable borrows `inst` takes.
+fn note_borrow(function: &Function, inst: &Inst, info: &mut List(LocalInfo)) {
+    let (of, raw, mutable) = match *inst {
+        .RawAddr(v) => (v.of, true, true),
+        .Ref(v) => (v.of, false, v.kind != .Shared),
+        .Slice(v) => (v.of, false, v.kind != .Shared),
+        // No other instruction borrows.
+        _ => return,
+    }
+    let entry = info.get_mut(function.place(of).local.raw() as usize) ?? return
+    if raw { entry.raw = true }
+    if mutable {
+        entry.borrowed_mut = true
+        entry.writes += 1
+    }
+}
+
+// True when `place` is a bare local passed as an argument of the call `inst`.
+fn is_bare_argument(function: &Function, inst: &Inst, place: PlaceId) bool {
+    let .Call(call) = *inst else { return false }
+    if function.place(place).path.len != 0 { return false }
+    for arg in call.args { if arg.place() == Some(place) { return true } }
+    false
+}
+
+// True when `local` keeps one value for the whole function: a local written exactly once, or,
+// as the `source` of an alias, a parameter never written.
+fn is_stable(function: &Function, info: &List(LocalInfo), local: LocalId, source: bool) bool {
+    let entry = info.get(local.raw() as usize) ?? return false
+    let is_param = function.local(local).kind == LocalKind.Param
+    if is_param { return source and entry.writes == 0 }
+    entry.writes == 1
+}
+
+// The place `inst` makes its destination refer to, when it makes an alias.
+fn alias_source(ctx: &Ctx, function: &Function, types: &Types, inst: &Inst) Stop!?(
+    LocalId,
+    []Projection,
+) {
+    match *inst {
+        .Ref(v) => {
+            let view = function.place(v.of)
+            Ok(Some((view.local, view.path)))
+        },
+        .Cast(v) => if v.kind == .MutToShared {
+            reference_source(ctx, function, types, &v.arg)
+        } else {
+            Ok(None)
+        },
+        .Assign(v) => reference_source(ctx, function, types, &v.src),
+        // Nothing else makes a reference to a place.
+        _ => Ok(None),
+    }
+}
+
+// `e.*` for an operand that copies or moves the bare reference local `e`.
+fn reference_source(ctx: &Ctx, function: &Function, types: &Types, operand: &Operand) Stop!?(
+    LocalId,
+    []Projection,
+) {
+    let place = operand.place() ?? return Ok(None)
+    let view = function.place(place)
+    if view.path.len != 0 { return Ok(None) }
+    let ty = place_type(ctx, function, types, place)? ?? return Ok(None)
+    if not (types.key(ty) is .Ref(_)) { return Ok(None) }
+    Ok(Some((view.local, &DEREF_PATH)))
+}
+
+fn starts_with_deref(path: []Projection) bool {
+    if path.get(0) is Some(first) { return *first is .Deref }
+    false
+}
+
+fn last_step(steps: []Step) ?Step {
+    if steps.len == 0 { return None }
+    Some(*(steps.get(steps.len - 1) ?? return None))
+}
+
+fn is_mut_ref(types: &Types, ty: TypeId) bool {
+    if types.key(ty) is .Ref(reference) { return reference.exclusive }
+    false
+}
+
+fn is_comparison(inst: &Inst) bool {
+    if *inst is .Binary(b) { return b.op.is_comparison() }
+    false
+}
+
+fn path_derefs(path: []Projection) bool {
+    for step in path { if step is .Deref { return true } }
+    false
+}
+
+// ---- keys
+
+// The places collected for the tree: (local, steps), steps in one arena.
+const Keys = linear struct {
+    entries: List((LocalId, u32, u32)),
+    steps: List(Step),
+
+    fn init(alloc: Allocator) Keys {
+        Keys { entries: List((LocalId, u32, u32)).init(alloc), steps: List(Step).init(alloc) }
+    }
+
+    fn deinit(self: Keys) void {
+        let Keys { entries, steps } = self
+        entries.deinit()
+        steps.deinit()
+    }
+
+    fn add(self: &mut Keys, local: LocalId, steps: []Step) Stop!void {
+        let first = self.steps.len().truncate(u32)
+        self.steps.extend_from_slice(steps)?
+        self.entries.push((local, first, steps.len.truncate(u32)))?
+        Ok()
+    }
+
+    // Adds `steps` and every prefix of it; a slice gets its length too.
+    fn add_with_prefixes(self: &mut Keys, local: LocalId, steps: []Step) Stop!void {
+        for n in 0..=steps.len { self.add(local, steps.slice(0, n) ?? &[])? }
+        Ok()
+    }
+
+    fn sort(self: &mut Keys) Stop!void {
+        let arena = &self.steps
+        self.entries.sort_with(fn |arena| (a, b) { key_less(arena, a, b) })?
+        Ok()
+    }
+
+    fn iter(self: &Keys) KeyIter { KeyIter { keys: self, at: 0 } }
+}
+
+// The keys in order: `for (local, steps) in keys.iter()`.
+const KeyIter = struct {
+    keys: &Keys,
+    at: usize,
+
+    fn next(self: &mut KeyIter) ?(LocalId, []Step) {
+        let (local, first, len) = *(self.keys.entries.get(self.at) ?? return None)
+        self.at += 1
+        Some(
+            (
+                local,
+                self.keys.steps.as_slice().slice(first as usize, (first + len) as usize) ?? &[],
+            ),
+        )
+    }
+}
+
+fn key_less(arena: &List(Step), a: &(LocalId, u32, u32), b: &(LocalId, u32, u32)) bool {
+    if a.0 != b.0 { return a.0.raw() < b.0.raw() }
+    let all = arena.as_slice()
+    let x = all.slice(a.1 as usize, (a.1 + a.2) as usize) ?? &[]
+    let y = all.slice(b.1 as usize, (b.1 + b.2) as usize) ?? &[]
+    compare_steps(x, y) == .Less
+}
+
+// The order of two step lists: a prefix comes first.
+fn compare_steps(x: []Step, y: []Step) Order {
+    for index in 0..x.len.min(y.len) {
+        let a = *(x.get(index) ?? return .Equal)
+        let b = *(y.get(index) ?? return .Equal)
+        if a.less(b) { return .Less }
+        if b.less(a) { return .Greater }
+    }
+    order_of(x.len as u64, y.len as u64)
+}
+
+fn order_of(a: u64, b: u64) Order {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    Order.Equal
+}
+
+fn is_prefix(shorter: []Step, longer: []Step) bool {
+    if shorter.len > longer.len { return false }
+    compare_steps(shorter, longer.slice(0, shorter.len) ?? &[]) == .Equal
+}
+
+/// The projection a step of a summary or term stands for; `None` for `Len`.
+pub fn projection_of(step: Step) ?Projection {
+    match step {
+        .Len => None,
+        .Field(n) => Some(Projection.Field(n)),
+        .Payload(variant, n) => Some(Projection.Payload(variant, n)),
+        .Elem(n) => Some(Projection.ConstIndex(n)),
+        .Deref => Some(Projection.Deref),
+    }
+}
+
+// ---- types
+
+/// The integer kind and the interval of `ty` when its base is an integer type: the type's bounds,
+/// cut to `[lo, hi - 1]` by each `Range(T, lo, hi)` around it.
+pub fn type_interval(ctx: &Ctx, types: &Types, ty: TypeId) Stop!?(IntKind, Interval) {
+    var at = ty
+    var bounds = Interval.init(Num.NEG_INF, Num.POS_INF)
+    for _ in 0..64 {
+        match types.key(at) {
+            .Range(range) => {
+                let lo = bound_value(types, range.lo)
+                let hi = bound_value(types, range.hi).sub(Num.ONE)
+                bounds = bounds.meet(&Interval.init(lo, hi))
+                at = range.of
+            },
+            .Int(kind) => return Ok(Some((kind, bounds.meet(&Interval.of_int(kind))))),
+            .Nominal(_) => {
+                let .Distinct(distinct) = types.facts.shape(ctx, at)? else { return Ok(None) }
+                at = distinct.base
+            },
+            // No other type holds an integer.
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+// A bound of a `Range` type: a `comptime_int`.
+fn bound_value(types: &Types, value: ValueId) Num {
+    match types.pool.value_key(value) {
+        .Int(int) => Num.of_bits(int.bits, true),
+        .Big(big) => if big.negative { Num.NEG_INF } else { Num.POS_INF },
+        // A bound is always an integer.
+        _ => Num.ZERO,
+    }
+}
+
+/// The summary of the callee of `call`: what `callees` has for a direct call, else unknown.
+pub fn summary_of(comptime C: Callees, callees: &C, call: &Call) RangeSummary {
+    if call.callee is .Direct(f) {
+        if callees.summary(f) is Some(found) { return found }
+    }
+    RangeSummary.unknown()
+}

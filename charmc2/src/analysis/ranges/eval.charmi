@@ -1,0 +1,211 @@
+// analysis.ranges.eval: the interval of an operation's result from the intervals of its operands.
+//
+// Exports, each imported by name (`import analysis.ranges.eval.binary`): `binary`, `exact`,
+// `negate`, `bit_not`, `min`, `max`, `saturate`, `wrap`.
+//
+// Each function gives an interval holding every value the result can have when the operation
+// completes (5.2 "`%` by a positive constant, `&` with a mask, min, max, clamp"): `+ - *` and
+// negation give the exact result, which the caller cuts to the type (a result outside it trapped);
+// a wrapping operation gives the exact result when it fits the type and the type's interval when
+// it may wrap.  An operand that is EMPTY makes the result EMPTY.
+
+import analysis.ranges.num.Interval
+import analysis.ranges.num.Num
+import cir.inst.BinaryOp
+import std.testing.expect
+import types.key.IntKind
+
+/// The exact result of `a op b` for `Add Sub Mul` (and their wrapping forms); the type's interval
+/// for an operator without an exact rule here.
+pub fn exact(op: BinaryOp, a: Interval, b: Interval, kind: IntKind) Interval {
+    if a.is_empty() or b.is_empty() { return Interval.EMPTY }
+    match op {
+        .Add | .AddWrap => Interval.init(a.lo.add(b.lo), a.hi.add(b.hi)),
+        .Sub | .SubWrap => Interval.init(a.lo.sub(b.hi), a.hi.sub(b.lo)),
+        .Mul | .MulWrap => product(a, b),
+        // The other operators are not sums or products.
+        _ => Interval.of_int(kind),
+    }
+}
+
+/// The values `a op b` can have, `op` an arithmetic or bitwise operator on integers of `kind`.
+pub fn binary(op: BinaryOp, a: Interval, b: Interval, kind: IntKind) Interval {
+    if a.is_empty() or b.is_empty() { return Interval.EMPTY }
+    let full = Interval.of_int(kind)
+    match op {
+        .Add | .Sub | .Mul => exact(op, a, b, kind),
+        .AddWrap | .SubWrap | .MulWrap => wrap(exact(op, a, b, kind), kind),
+        .Div => quotient(a, b),
+        .Rem => remainder(a, b),
+        .Shl => wrap(shift_left(a, b, kind), kind),
+        .Shr => shift_right(a, b, kind),
+        .ShlMask => wrap(shift_left(a, b.meet(&amounts(kind)), kind), kind),
+        .ShrMask => shift_right(a, b.meet(&amounts(kind)), kind),
+        .BitAnd => bit_and(a, b, full),
+        .BitOr | .BitXor => bit_or(op, a, b, full),
+        // Comparisons make a `bool`, not an integer.
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => full,
+    }
+}
+
+/// `-a`.
+pub fn negate(a: Interval) Interval {
+    if a.is_empty() { return Interval.EMPTY }
+    Interval.init(a.hi.negated(), a.lo.negated())
+}
+
+/// `~a` for integers of `kind`.
+pub fn bit_not(a: Interval, kind: IntKind) Interval {
+    if a.is_empty() { return Interval.EMPTY }
+    if kind.signed() {
+        return Interval.init(a.hi.negated().sub(Num.ONE), a.lo.negated().sub(Num.ONE))
+    }
+    let top = Interval.of_int(kind).hi
+    Interval.init(top.sub(a.hi), top.sub(a.lo))
+}
+
+/// `min(a, b)`.
+pub fn min(a: Interval, b: Interval) Interval {
+    if a.is_empty() or b.is_empty() { return Interval.EMPTY }
+    Interval.init(a.lo.min(b.lo), a.hi.min(b.hi))
+}
+
+/// `max(a, b)`.
+pub fn max(a: Interval, b: Interval) Interval {
+    if a.is_empty() or b.is_empty() { return Interval.EMPTY }
+    Interval.init(a.lo.max(b.lo), a.hi.max(b.hi))
+}
+
+/// The exact result clamped to the type: a saturating operation.
+pub fn saturate(result: Interval, kind: IntKind) Interval {
+    if result.is_empty() { return Interval.EMPTY }
+    let full = Interval.of_int(kind)
+    Interval.init(result.lo.max(full.lo).min(full.hi), result.hi.min(full.hi).max(full.lo))
+}
+
+/// The exact result when it fits the type, else the type's interval: a wrapping operation.
+pub fn wrap(result: Interval, kind: IntKind) Interval {
+    let full = Interval.of_int(kind)
+    if result.within(&full) { result } else { full }
+}
+
+fn product(a: Interval, b: Interval) Interval {
+    let p1 = a.lo.mul(b.lo)
+    let p2 = a.lo.mul(b.hi)
+    let p3 = a.hi.mul(b.lo)
+    let p4 = a.hi.mul(b.hi)
+    Interval.init(p1.min(p2).min(p3.min(p4)), p1.max(p2).max(p3.max(p4)))
+}
+
+// `a / b` rounded toward 0, over the divisors other than 0 (dividing by 0 does not complete).
+fn quotient(a: Interval, b: Interval) Interval {
+    var result = Interval.EMPTY
+    let negative = b.meet(&Interval.init(Num.NEG_INF, Num.MINUS_ONE))
+    let positive = b.meet(&Interval.init(Num.ONE, Num.POS_INF))
+    for part in [negative, positive] {
+        if part.is_empty() { continue }
+        let q1 = a.lo.div(part.lo)
+        let q2 = a.lo.div(part.hi)
+        let q3 = a.hi.div(part.lo)
+        let q4 = a.hi.div(part.hi)
+        let lo = q1.min(q2).min(q3.min(q4))
+        let hi = q1.max(q2).max(q3.max(q4))
+        result = result.hull(&Interval.init(lo, hi))
+    }
+    result
+}
+
+// `a % b`: the sign of the dividend, a magnitude below the divisor's and at most the dividend's.
+fn remainder(a: Interval, b: Interval) Interval {
+    let largest = b.lo.negated().max(b.hi)
+    if largest.is_zero() { return Interval.EMPTY }
+    let below = largest.sub(Num.ONE)
+    let nonzero_divisor = not b.contains(Num.ZERO)
+    // A non-negative dividend below every divisor is its own remainder.
+    if nonzero_divisor and not a.lo.is_neg() and a.hi.lt(b.lo.negated().min(b.hi).max(b.lo)) {
+        if not b.lo.is_neg() { return a }
+    }
+    let hi = if a.hi.is_neg() { Num.ZERO } else { a.hi.min(below) }
+    let lo = if a.lo.is_neg() { a.lo.max(below.negated()) } else { Num.ZERO }
+    Interval.init(lo, hi)
+}
+
+// The amounts a shift of `kind` accepts: `[0, bits)`.
+fn amounts(kind: IntKind) Interval { Interval.init(Num.ZERO, Num.from((kind.bits() - 1) as u128)) }
+
+// `a << k` exactly, over the amounts `k` the shift accepts.
+fn shift_left(a: Interval, k: Interval, kind: IntKind) Interval {
+    let valid = k.meet(&amounts(kind))
+    if valid.is_empty() { return Interval.EMPTY }
+    let low = power(valid.lo)
+    let high = power(valid.hi)
+    product(a, Interval.init(low, high))
+}
+
+// `a >> k` (arithmetic for a signed `a`), over the amounts `k` the shift accepts.
+fn shift_right(a: Interval, k: Interval, kind: IntKind) Interval {
+    let valid = k.meet(&amounts(kind))
+    if valid.is_empty() { return Interval.EMPTY }
+    let least = amount(valid.lo)
+    let most = amount(valid.hi)
+    let lo = a.lo.shr(if a.lo.is_neg() { least } else { most })
+    let hi = a.hi.shr(if a.hi.is_neg() { most } else { least })
+    Interval.init(lo, hi)
+}
+
+fn amount(n: Num) u32 { (n.to_u64() ?? 0).min(128).truncate(u32) }
+
+fn power(n: Num) Num { Num.pow2(amount(n)) }
+
+// `a & b`: below a non-negative operand (a mask), else the type's interval.
+fn bit_and(a: Interval, b: Interval, full: Interval) Interval {
+    let a_mask = not a.lo.is_neg()
+    let b_mask = not b.lo.is_neg()
+    if a_mask and b_mask { return Interval.init(Num.ZERO, a.hi.min(b.hi)) }
+    if a_mask { return Interval.init(Num.ZERO, a.hi) }
+    if b_mask { return Interval.init(Num.ZERO, b.hi) }
+    full
+}
+
+// `a | b`, `a ^ b` of non-negative operands: below the next power of two; else the type's.
+fn bit_or(op: BinaryOp, a: Interval, b: Interval, full: Interval) Interval {
+    if a.lo.is_neg() or b.lo.is_neg() { return full }
+    let bits = a.hi.bit_len().max(b.hi.bit_len())
+    let top = Num.pow2(bits).sub(Num.ONE)
+    let lo = if op == .BitOr { a.lo.max(b.lo) } else { Num.ZERO }
+    Interval.init(lo, top).meet(&full)
+}
+
+fn at(lo: i64, hi: i64) Interval { Interval.init(num(lo), num(hi)) }
+
+fn num(v: i64) Num { if v < 0 { Num.signed((-v) as u128, true) } else { Num.from(v as u128) } }
+
+test "sums, differences and products of intervals" {
+    expect exact(.Add, at(0, 9), at(1, 1), .U8).eq(&at(1, 10))
+    expect exact(.Sub, at(0, 9), at(1, 1), .U8).eq(&at(-1, 8))
+    expect exact(.Mul, at(-2, 3), at(-5, 4), .I8).eq(&at(-15, 12))
+    expect binary(.AddWrap, at(250, 255), at(10, 10), .U8).eq(&at(0, 255))
+    expect binary(.AddWrap, at(0, 10), at(10, 10), .U8).eq(&at(10, 20))
+}
+
+test "division, remainder and shifts" {
+    expect binary(.Div, at(-7, 7), at(2, 2), .I32).eq(&at(-3, 3))
+    expect binary(.Div, at(10, 20), at(-2, 5), .I32).eq(&at(-20, 20))
+    expect binary(.Rem, at(0, 1000), at(10, 10), .U32).eq(&at(0, 9))
+    expect binary(.Rem, at(0, 5), at(10, 10), .U32).eq(&at(0, 5))
+    expect binary(.Rem, at(-50, 50), at(8, 8), .I32).eq(&at(-7, 7))
+    expect binary(.Shl, at(1, 3), at(2, 2), .U8).eq(&at(4, 12))
+    expect binary(.Shl, at(1, 255), at(4, 4), .U8).eq(&at(0, 255))
+    expect binary(.Shr, at(-8, 8), at(1, 2), .I8).eq(&at(-4, 4))
+}
+
+test "masks, min, max, negation and saturation" {
+    expect binary(.BitAnd, at(-100, 100), at(15, 15), .I32).eq(&at(0, 15))
+    expect binary(.BitOr, at(0, 5), at(8, 8), .U8).eq(&at(8, 15))
+    expect min(at(0, 9), at(3, 20)).eq(&at(0, 9))
+    expect max(at(0, 9), at(3, 20)).eq(&at(3, 20))
+    expect negate(at(-128, 127)).eq(&at(-127, 128))
+    expect bit_not(at(0, 10), .U8).eq(&at(245, 255))
+    expect bit_not(at(-1, 3), .I8).eq(&at(-4, 0))
+    expect saturate(at(200, 300), .U8).eq(&at(200, 255))
+}
