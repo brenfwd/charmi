@@ -29,13 +29,22 @@
 // building (`claim`), so the token's own `tok` leaves them out.
 
 import base.bitset.BitSet
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.symbols.Symbols
+import diag.buf.Buf
 import fmt.doc.Break
 import fmt.doc.Doc
 import fmt.doc.DocId
 import fmt.doc.Mark
 import fmt.doc.text_width
+import source.anchor.Anchors
+import source.files.Files
+import std.sync.Atomic
+import std.testing
 import syntax.lexer.Comment
 import syntax.lexer.Comments
+import syntax.parser.parse
 import syntax.token.Tok
 import syntax.token.TokenKind
 import syntax.tree.Node
@@ -165,7 +174,7 @@ pub const Builder = linear struct {
         self.reserve_tables(count as usize, tokens as usize)?
         var seen: u32 = 0
         for raw in 0..tokens {
-            self.tok_ends.push(self.syn.token_end(tok_at(raw)))?
+            self.tok_ends.push(self.find_end(raw, tokens))?
             if self.gap_holds_comment(tok_at(raw)) { seen += 1 }
             self.commented.push(seen)?
         }
@@ -176,14 +185,42 @@ pub const Builder = linear struct {
         // Children come before their parent, so a node's children are complete when it is met.
         for raw in 0..count {
             let node = Node.try_from(raw) ?? break
-            let last = self.syn.tree.last_token(node).raw()
-            self.firsts.push(self.syn.tree.first_token(node).raw())?
+            let last = self.find_last(node)
+            self.firsts.push(self.find_first(node))?
             self.lasts.push(last)?
             _ = self.ends.insert(last as usize)
             self.piece_starts.push(self.piece_store.len().truncate(u32))?
             self.link_pieces(node)?
         }
         self.piece_starts.push(self.piece_store.len().truncate(u32))
+    }
+
+    // The first token of `node`: the lesser of its main token and its first child's first, for a
+    // node with fixed slots, as the tree finds it; children's are known already.
+    fn find_first(self: &Builder, node: Node) u32 {
+        let main = self.syn.main_token(node).raw()
+        match self.kind(node).layout() {
+            .One | .Two => {
+                let kid = self.syn.child(node, 0) ?? self.syn.child(node, 1) ?? return main
+                let first = self.first(kid).raw()
+                if first < main { first } else { main }
+            },
+            .Leaf | .Run(_) => self.syn.tree.first_token(node).raw(),
+        }
+    }
+
+    // The last token of `node`: for two fixed slots, the greater of its main token and the last
+    // child's last, as the tree finds it; the tree stores it for the other layouts.
+    fn find_last(self: &Builder, node: Node) u32 {
+        let main = self.syn.main_token(node).raw()
+        match self.kind(node).layout() {
+            .Two => {
+                let kid = self.syn.child(node, 1) ?? self.syn.child(node, 0) ?? return main
+                let last = self.last(kid).raw()
+                if last > main { last } else { main }
+            },
+            .Leaf | .One | .Run(_) => self.syn.tree.last_token(node).raw(),
+        }
     }
 
     fn reserve_tables(self: &mut Builder, nodes: usize, tokens: usize) AllocError!void {
@@ -222,11 +259,31 @@ pub const Builder = linear struct {
         Ok()
     }
 
+    // One past the last byte of token `raw` of `count`.  A name or a number holds neither
+    // spacing nor a `/`, so its end is where the spacing before the next token starts, unless a
+    // comment stands between them; the lexer finds the end of any other token.
+    fn find_end(self: &Builder, raw: u32, count: u32) u32 {
+        let tok = tok_at(raw)
+        let simple = self.tkind(tok) is .Ident | .Int | .Float | .Index | .Builtin
+        if not simple or raw + 1 >= count { return self.syn.token_end(tok) }
+        let bytes = self.syn.bytes
+        let start = self.syn.tree.token_start(tok) as usize
+        var end = self.syn.tree.token_start(tok_at(raw + 1)) as usize
+        while end > start and is_spacing(*(bytes.get(end - 1) ?? &0)) { end -= 1 }
+        for b in bytes.slice(start, end) ?? "" {
+            if is_spacing(b) or b == b'/' { return self.syn.token_end(tok) }
+        }
+        if end == start { self.syn.token_end(tok) } else { end.truncate(u32) }
+    }
+
     // True when the gap before `tok` holds a comment: all it may hold besides spacing is
     // comments, and a byte order mark before the first token.
     fn gap_holds_comment(self: &Builder, tok: Tok) bool {
-        let hi = self.syn.tree.token_start(tok) as usize
-        let gap = self.syn.bytes.slice(self.gap_start(tok) as usize, hi) ?? ""
+        let lo = self.gap_start(tok)
+        let hi = self.syn.tree.token_start(tok)
+        // A comment is at least `//`.
+        if hi < lo + 2 { return false }
+        let gap = self.syn.bytes.slice(lo as usize, hi as usize) ?? ""
         for b in gap {
             if b == b'/' { return true }
         }
@@ -372,6 +429,7 @@ pub const Builder = linear struct {
 
     /// True when the gap before `tok` holds an own-line comment.
     pub fn has_own_line_comment(self: &Builder, tok: Tok) bool {
+        if not self.has_comment(tok) { return false }
         var comments = self.gap(tok)
         while comments.next() is Some(comment) {
             if not self.is_trailing(tok, comment) { return true }
@@ -382,6 +440,7 @@ pub const Builder = linear struct {
     /// True when a comment trails `tok`: it stands after `tok` on its line.
     pub fn has_trailing(self: &Builder, tok: Tok) bool {
         let next = tok_at(tok.raw() + 1)
+        if not self.has_comment(next) { return false }
         var comments = self.gap(next)
         if comments.next() is Some(comment) { return self.is_trailing(next, comment) }
         false
@@ -391,6 +450,7 @@ pub const Builder = linear struct {
     /// `tok` when it has no comment.
     pub fn blank_before(self: &Builder, tok: Tok) bool {
         let lo = self.gap_start(tok)
+        if not self.has_comment(tok) { return self.breaks(lo, self.syn.tree.token_start(tok)) >= 2 }
         var comments = self.gap(tok)
         while comments.next() is Some(comment) {
             if not self.is_trailing(tok, comment) {
@@ -460,6 +520,7 @@ pub const Builder = linear struct {
     /// The own-line comments before `tok`, one per line, with no empty line between them or
     /// after them: the comments above `package` and above the first element of a list.
     pub fn tight_leading(self: &mut Builder, tok: Tok) AllocError!void {
+        if not self.has_comment(tok) { return Ok() }
         var comments = self.gap(tok)
         var any = false
         while comments.next() is Some(comment) {
@@ -521,6 +582,7 @@ pub const Builder = linear struct {
     /// The number of own-line comments before `tok` that an empty line separates from it: those
     /// up to the last empty line.
     pub fn detached_count(self: &Builder, tok: Tok) u32 {
+        if not self.has_comment(tok) { return 0 }
         var comments = self.gap(tok)
         var index: u32 = 0
         var detached: u32 = 0
@@ -666,6 +728,8 @@ pub const Builder = linear struct {
     }
 }
 
+fn is_spacing(b: u8) bool { b == b' ' or b == b'\t' or b == b'\r' or b == b'\n' }
+
 /// The token numbered `raw`.
 pub fn tok_at(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
 
@@ -685,5 +749,42 @@ pub fn spaced(left: TokenKind, right: TokenKind) bool {
     match right {
         .RParen | .RBracket | .Comma | .Colon | .Dot | .DotDot | .DotDotEq | .Question => false,
         _ => true,
+    }
+}
+
+test "token ends and node spans found once agree with the lexer and the tree" (alloc: Allocator) {
+    let source: []u8 =
+        \\x// c
+        \\let a = 1e-5 + b/c +µs
+        \\@f(t.0)  // d
+        \\  y
+        \\pub fn g(comptime T: type, v: []T) !?T {
+        \\    let p = S { a: 1, b: [x, y] }
+        \\    if v.len > 0 and not q { return v[0]? } else if r is .A(z) { h(|| z) }
+        \\    match w { .A => 1, .B(n) => n + 2, _ => -x.y.z(1)?.w }
+        \\    for (i, e) in v.enumerate() { defer e.deinit() }
+        \\    &mut x as u8
+        \\}
+        \\
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let file = files.add("ends.charmi", source)?
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let result = parse(&ctx, alloc, &files, file, &mut diagnostics)
+    diagnostics.deinit()
+    _ = ctx.finish()
+    defer let tree = result?
+    let syn = Syntax.from(&tree, &files)
+    defer var b = Builder.init(alloc, syn)?
+    for raw in 0..tree.token_count() {
+        testing.expect_eq(syn.token_end(tok_at(raw)), b.end_of(tok_at(raw)))?
+    }
+    for raw in 0..tree.node_count() {
+        let node = Node.try_from(raw) ?? break
+        testing.expect_eq(tree.first_token(node), b.first(node))?
+        testing.expect_eq(tree.last_token(node), b.last(node))?
     }
 }
