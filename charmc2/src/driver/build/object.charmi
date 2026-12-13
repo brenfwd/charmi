@@ -18,6 +18,7 @@
 import backend.abi.positions.Positions
 import backend.lir.function.Function as LirFunction
 import backend.lir.inst.TRAP_ROUTINE
+import backend.lir.lower.Data
 import backend.lir.lower.Env
 import backend.lir.lower.Named
 import backend.lir.lower.Names
@@ -38,6 +39,7 @@ import backend.obj.builder.SymbolDef
 import backend.obj.builder.SymbolId as ObjSymbol
 import backend.obj.kinds.RelocKind
 import backend.obj.kinds.SectionKind
+import backend.obj.kinds.SymbolKind
 import backend.obj.kinds.Visibility
 import backend.obj.write.write_object
 import backend.x86_64.machine.X86
@@ -138,10 +140,12 @@ fn add_functions(
     let machine = X86.init(Features.empty())
     var sites: usize = 0
     for function in functions {
-        let (made, rows) = lowered_function(ctx, env, function)?
+        let (made, rows, data) = lowered_function(ctx, env, function)?
         var lir = made
         defer rows.deinit()
+        defer data.deinit()
         defer lir.deinit()
+        define_data(ctx, obj, symbols, data.as_slice())?
         define_messages(ctx, obj, symbols, &mut lir, rows.as_slice())?
         add_function(ctx, obj, symbols, pending, &machine, &lir)?
         sites += rows.len()
@@ -239,17 +243,44 @@ fn frozen_name(ctx: &Ctx, mangler: &Mangler, value: ValueId) Stop!Sym {
 
 // `function` as LIR with its trap sites: the obligations the range analysis proves have none, and
 // the linearity analysis decides every deferred group.
-fn lowered_function(ctx: &Ctx, env: &Env, function: &Function) Stop!(LirFunction, List(TrapRow)) {
+fn lowered_function(ctx: &Ctx, env: &Env, function: &Function) Stop!(
+    LirFunction,
+    List(TrapRow),
+    List(Data),
+) {
     defer let facts = analyzed(ctx, function, env.types)?
     let made = lower(ctx, env, function, &facts.proofs, &facts.defers)?
-    let (lir, traps, data) = made.into_parts()
-    defer data.deinit()
-    if data.len() > 0 {
-        lir.deinit()
-        traps.deinit()
-        return Err(ctx.unimplemented("data objects of lowered functions"))
+    Ok(made.into_parts())
+}
+
+// Defines the zero-filled objects a function's lowering made, each once: a process state in
+// `.bss`, a thread state in `.tbss`.  A shared one (the program's `rt` state) is weak and hidden,
+// so objects that name it agree on one.
+fn define_data(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    symbols: &mut Map(Sym, ObjSymbol),
+    data: []Data,
+) Stop!void {
+    for each in data {
+        if symbols.get(&each.name) is Some(_) { continue }
+        let (section, kind) = match each.storage {
+            .Thread => (SectionKind.ThreadZero, SymbolKind.ThreadLocal),
+            .Process => (SectionKind.Zero, SymbolKind.Object),
+        }
+        let size = each.size as u64
+        let offset = obj.reserve(ctx, section, size, size)?
+        let id = obj.add_symbol(ctx, SymbolDef {
+            name: ctx.symbols.text(each.name),
+            place: Some(Place { section, offset }),
+            size,
+            binding: if each.shared { .Weak } else { .Local },
+            kind,
+            visibility: if each.shared { .Hidden } else { .Default },
+        })?
+        _ = symbols.insert(each.name, id)?
     }
-    Ok((lir, traps))
+    Ok()
 }
 
 // A relocation waiting for every symbol to exist.

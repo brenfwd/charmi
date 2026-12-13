@@ -15,6 +15,9 @@ import base.decl.DeclId
 import base.stop.Stop
 import diag.codes.Code as DiagCode
 import diag.diagnostic.Builder
+import sema.body.generic_call.frozen_slice
+import sema.builtin.intrinsic_rows.row as intrinsic_row
+import sema.builtin.intrinsics.Intrinsic
 import sema.builtin.intrinsics.IntrinsicRow
 import sema.builtin.intrinsics.Shape
 import sema.ctx.cx.Cx
@@ -22,12 +25,15 @@ import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
 import sema.tt.ids.NodeId
 import sema.tt.node.Call
+import sema.tt.node.Const
 import syntax.tree.Node
+import types.key.ERROR
 import types.key.FnKey
 import types.key.FnValue
 import types.key.Param
 import types.key.TypeId
 import types.key.U8
+import types.key.USIZE
 
 /// The call `at` of the host-answered intrinsic `decl` of `row`, converted to `want`.
 pub fn host_call(
@@ -39,14 +45,7 @@ pub fn host_call(
     want: Expect,
 ) Stop!NodeId {
     if args.len != row.params.len {
-        let made = Builder.init(
-            cx.scratch(),
-            DiagCode.WrongArgumentCount,
-            cx.pos(at),
-            "wrong number of arguments",
-            "an intrinsic takes the arguments its declaration lists",
-        )
-        cx.report(made.finish())
+        report_arity(cx, at)?
         return cx.error_node(at)
     }
     defer var nodes = List(NodeId).init(cx.scratch())
@@ -62,6 +61,59 @@ pub fn host_call(
         ?? return Err(cx.unimplemented("a compile-time intrinsic with this result"))
     let made = call_host(cx, at, decl, nodes.as_slice(), result)?
     cx.convert(made, want)
+}
+
+/// The call `at` of the operation `intrinsic` whose declaration has compile-time parameters (so
+/// its signature gives no function type): the arguments are typed by the row, a compile-time
+/// text is folded to its constant, and the callee is the intrinsic itself.
+pub fn op_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    intrinsic: Intrinsic,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let row = intrinsic_row(intrinsic)
+    if args.len != row.params.len {
+        report_arity(cx, at)?
+        return cx.error_node(at)
+    }
+    defer var nodes = List(NodeId).init(cx.scratch())
+    for (i, arg) in args.enumerate() {
+        let shape = row.params[i].shape
+        let ty = shape_type(cx, shape)?
+            ?? return Err(cx.unimplemented("an intrinsic call with this parameter"))
+        var node = cx.value(arg, Expect.init(ty, Why.rule(.Arg)))?
+        if cx.tree().ty(node) == ERROR { return cx.error_node(at) }
+        if row.params[i].compile_time {
+            // The operation reads the value itself, not a run-time copy of it.
+            let value = frozen_slice(cx, node)?
+                ?? return Err(cx.unimplemented("a compile-time intrinsic argument that is no text"))
+            node = cx.node(ty, arg, .Const(Const { value, decl: None }))?
+        }
+        nodes.push(node)?
+    }
+    let result = shape_type(cx, row.result)?
+        ?? return Err(cx.unimplemented("an intrinsic call with this result"))
+    let made = cx.node(result, at, .Call(Call {
+        callee: .Intrinsic(intrinsic),
+        args: nodes.as_slice(),
+        spawn: None
+    }))?
+    cx.convert(made, want)
+}
+
+// C0008-style count error: the call has other arguments than the declaration lists.
+fn report_arity(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let made = Builder.init(
+        cx.scratch(),
+        DiagCode.WrongArgumentCount,
+        cx.pos(at),
+        "wrong number of arguments",
+        "an intrinsic takes the arguments its declaration lists",
+    )
+    cx.report(made.finish())
+    Ok()
 }
 
 /// The call of the host-answered `decl` with the checked `args`, of type `result`: its function
@@ -94,6 +146,7 @@ fn shape_type(@noescape cx: &Cx, shape: Shape) Stop!?TypeId {
         .Bytes => Ok(Some(host.pool.slice_of(U8, false)?)),
         .Tokens | .Token => Ok(Some(host.pool.intern_type(ctx, host.decls, .Code(.Tokens))?)),
         .AstExpr => Ok(Some(host.pool.intern_type(ctx, host.decls, .Code(.Expr))?)),
+        .Usize => Ok(Some(USIZE)),
         _ => Ok(None),
     }
 }
