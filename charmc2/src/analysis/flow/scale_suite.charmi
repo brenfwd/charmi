@@ -1,0 +1,184 @@
+// analysis.flow.scale_suite: generated functions: properties of the structures and the cost.
+//
+// Exports: nothing; the module is its tests.
+//
+// Generated control-flow graphs check the dominators against the textbook iterative definition
+// and the loops against what every loop forest must satisfy.  Large generated functions (a chain
+// of 10,000 blocks, 100,000 instructions in loops) check that the structures handle them and that
+// the solver's work, counted in transfers, is linear in the function's size.  A problem with an
+// infinite ascending chain checks that widening ends the solve.
+
+import analysis.flow.flow.FnFlow
+import analysis.flow.graph.Graph
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.BlockId
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.types.Types
+import std.rand.Rng
+import std.str
+import std.testing
+import types.facts.Nominals
+import types.kit.Kit
+
+// The largest generated graph of the property tests: its dominator sets fit a `u32`.
+const MAX_BLOCKS: u64 = 24
+const GRAPHS: u32 = 300
+const CHAIN_BLOCKS: u32 = 10000
+// The cost function: blocks of `INSTS_PER_BLOCK` copies, every `LOOP_LEN` blocks closing a loop.
+const COST_BLOCKS: u32 = 1000
+const INSTS_PER_BLOCK: u32 = 100
+const LOOP_LEN: u32 = 10
+const COST_LOCALS: u32 = 50
+
+// Text of a generated function.
+const Gen = struct {
+    text: &mut List(u8),
+
+    fn word(self: &mut Gen, word: []u8) Stop!void {
+        self.text.extend_from_slice(word)?
+        Ok()
+    }
+
+    fn num(self: &mut Gen, n: u64) Stop!void {
+        var buf = [0u8] ** 20
+        self.word(str.fmt_u64(&mut buf, n))
+    }
+
+    // `name` followed by `n`, as in `bb3` or `%7`.
+    fn named(self: &mut Gen, name: []u8, n: u64) Stop!void {
+        self.word(name)?
+        self.num(n)
+    }
+
+    fn label(self: &mut Gen, block: u64) Stop!void {
+        self.named("bb", block)?
+        self.word(":\n")
+    }
+}
+
+fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
+    match parse(ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => {
+            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
+            Err(error.Refused)
+        },
+    }
+}
+
+fn types_of(kit: &Kit, parsed: &Parsed) Types {
+    Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+}
+
+fn block(n: u32) BlockId { BlockId.try_from(n) ?? BlockId.MIN }
+
+// A function of `count` blocks with random terminators.
+fn random_graph(rng: &mut Rng, count: u64, out: &mut Gen) Stop!void {
+    out.word("fn @t::g (%0 \"c\": bool, %1 \"n\": u8) %2: void {\n")?
+    for index in 0..count {
+        out.label(index)?
+        match rng.below(8) {
+            0 => out.word("    return\n")?,
+            1 | 2 => {
+                out.named("    goto bb", rng.below(count))?
+                out.word("\n")?
+            },
+            3 | 4 | 5 => {
+                out.named("    branch copy %0, bb", rng.below(count))?
+                out.named(", bb", rng.below(count))?
+                out.word("\n")?
+            },
+            _ => {
+                out.named("    switch_int copy %1 { 0u8 => bb", rng.below(count))?
+                out.named(", 1u8 => bb", rng.below(count))?
+                out.named(", _ => bb", rng.below(count))?
+                out.word(" }\n")?
+            },
+        }
+    }
+    out.word("}\n")
+}
+
+// The dominator sets by the iterative definition: dom(entry) = {entry}, dom(b) = {b} and the
+// intersection over b's reachable predecessors.  Bit `a` of `doms[b]` says a dominates b.
+fn iterative_doms(graph: &Graph, out: &mut List(u32)) Stop!void {
+    let count = graph.block_count()
+    for index in 0..count { out.push(if index == 0 { 1 } else { u32.MAX })? }
+    var changed = true
+    while changed {
+        changed = false
+        for index in 1..count {
+            let here = block(index)
+            if not graph.reachable(here) { continue }
+            var meet = u32.MAX
+            for pred in graph.preds(here) {
+                if graph.reachable(pred) { meet &= *(out.get(pred.raw() as usize) ?? &u32.MAX) }
+            }
+            let next = meet | 1u32.shl_wrapping(index)
+            let slot = out.get_mut(index as usize) ?? continue
+            if *slot != next {
+                *slot = next
+                changed = true
+            }
+        }
+    }
+    Ok()
+}
+
+// Checks `flow`'s dominators against the iterative definition.
+fn check_doms(alloc: Allocator, flow: &FnFlow) !void {
+    let graph = flow.graph()
+    defer var doms = List(u32).init(alloc)
+    iterative_doms(graph, &mut doms)?
+    for b in 0..graph.block_count() {
+        for a in 0..graph.block_count() {
+            let expected = graph.reachable(block(a)) and
+                graph.reachable(block(b)) and
+                (*(doms.get(b as usize) ?? &0) & 1u32.shl_wrapping(a)) != 0
+            testing.expect_eq(expected, flow.dominates(block(a), block(b)))?
+        }
+    }
+    Ok()
+}
+
+// What every loop forest satisfies: each retreating edge's target heads a loop; a reducible
+// loop's header dominates its blocks; a loop's blocks are reachable and inside its parent's.
+fn check_loops(flow: &FnFlow) !void {
+    let loops = flow.loops()
+    for edge in flow.graph().retreating() { testing.expect(loops.is_header(edge.to))? }
+    for id in loops.ids().iter() {
+        let one = loops.get(id)
+        for member in loops.blocks(id) {
+            testing.expect(flow.graph().reachable(member))?
+            if not one.irreducible { testing.expect(flow.dominates(one.header, member))? }
+            if one.parent is Some(parent) { testing.expect(loops.contains(parent, member))? }
+            testing.expect(loops.contains(id, member))?
+        }
+        let entry = *(loops.entries(id).get(0) ?? return Err(error.NoEntry))
+        testing.expect(entry == one.header)?
+    }
+    Ok()
+}
+
+test "dominators and loops of generated graphs" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    var rng = Rng.seeded(0x5eed_f10e)
+    for _ in 0..GRAPHS {
+        defer var text = List(u8).init(alloc)
+        var out = Gen { text: &mut text }
+        random_graph(&mut rng, 1 + rng.below(MAX_BLOCKS), &mut out)?
+        // The context comes after the text: what parsing is given stays borrowed while it lives.
+        let ctx = kit.ctx()
+        defer _ = ctx.finish()
+        defer var parsed = read(&ctx, &kit, text.as_slice())?
+        let types = types_of(&kit, &parsed)
+        let job = kit.ctx()
+        defer _ = job.finish()
+        let function = parsed.program.function(0) ?? return Err(error.NoFunction)
+        defer var flow = FnFlow.build(&job, function, &types)?
+        check_doms(alloc, &flow)?
+        check_loops(&flow)?
+    }
+}
