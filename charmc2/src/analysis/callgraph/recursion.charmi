@@ -61,24 +61,20 @@ const Part = linear struct {
     members: []FnId,
     first: List(u32),
     targets: List(u32),
+    // Parallel to `targets`: each call, and the local index of its caller.
     edges: List(Edge),
+    sources: List(u32),
 
     fn deinit(self: Part) void {
-        let Part { members: _, first, targets, edges } = self
+        let Part { members: _, first, targets, edges, sources } = self
         first.deinit()
         targets.deinit()
         edges.deinit()
+        sources.deinit()
     }
 
     fn dense(self: &Part) Dense {
         Dense { first: self.first.as_slice(), targets: self.targets.as_slice() }
-    }
-
-    fn local_of(self: &Part, id: FnId) ?u32 {
-        for (index, member) in self.members.enumerate() {
-            if member == id { return Some(index.truncate(u32)) }
-        }
-        None
     }
 }
 
@@ -95,13 +91,19 @@ fn check_component(
     defer var component = List(u32).init(ctx.alloc())
     let count = strongly_connected(ctx, &dense, &mut component)?
     defer var reported = List(bool).init(ctx.alloc())
-    for _ in 0..count { reported.push(false)? }
+    defer var sizes = List(u32).init(ctx.alloc())
+    for _ in 0..count {
+        reported.push(false)?
+        sizes.push(0)?
+    }
+    for sub in component.as_slice() { if sizes.get_mut(sub as usize) is Some(size) { *size += 1 } }
     for start in 0..dense.node_count() {
         let sub = *(component.get(start as usize) ?? continue)
         let seen = reported.get_mut(sub as usize) ?? continue
         if *seen { continue }
         *seen = true
-        if not is_cycle(&dense, component.as_slice(), start, sub) { continue }
+        let size = *(sizes.get(sub as usize) ?? &0)
+        if size < 2 and not calls_itself(&dense, start) { continue }
         defer var cycle = shortest_cycle(ctx, &part, component.as_slice(), start)?
         report(ctx, nodes, cycle.as_slice(), names, out)?
     }
@@ -117,17 +119,18 @@ fn restricted(ctx: &Ctx, nodes: &Nodes, reach: &Reach, comps: &Components, comp:
         first: List(u32).init(alloc),
         targets: List(u32).init(alloc),
         edges: List(Edge).init(alloc),
+        sources: List(u32).init(alloc),
     }
     errdefer part.deinit()
-    for member in part.members {
+    for (local, member) in part.members.enumerate() {
         part.first.push(part.targets.len().truncate(u32))?
         if allows_recursion(nodes, member) { continue }
         for edge in reach.edges(member) {
             if nodes.site(edge.site).in_unsafe or allows_recursion(nodes, edge.to) { continue }
             if comps.component_of(edge.to) != Some(comp) { continue }
-            let to = part.local_of(edge.to) ?? continue
-            part.targets.push(to)?
+            part.targets.push(comps.position_of(edge.to))?
             part.edges.push(edge)?
+            part.sources.push(local.truncate(u32))?
         }
     }
     part.first.push(part.targets.len().truncate(u32))?
@@ -137,13 +140,6 @@ fn restricted(ctx: &Ctx, nodes: &Nodes, reach: &Reach, comps: &Components, comp:
 fn allows_recursion(nodes: &Nodes, id: FnId) bool {
     let node = nodes.node(id)
     node.unsafe_fn or not (node.recursion is .None)
-}
-
-fn is_cycle(dense: &Dense, component: []u32, start: u32, sub: u32) bool {
-    if calls_itself(dense, start) { return true }
-    var size: u32 = 0
-    for number in component { if number == sub { size += 1 } }
-    size > 1
 }
 
 // The edges of the shortest way from `start` back to it inside its part, in order; ties go to
@@ -193,20 +189,11 @@ fn path_to(ctx: &Ctx, part: &Part, parent: []?u32, closing: u32) Stop!List(Edge)
         let edge = *(part.edges.get(position as usize)
             ?? return Err(ctx.bug("callgraph: an edge out of range")))
         path.push(edge)?
-        let from = part.local_of(source_of(part, position)) ?? break
+        let from = *(part.sources.get(position as usize) ?? break)
         at = *(parent.get(from as usize) ?? &None)
     }
     path.reverse()
     Ok(path)
-}
-
-// The member whose call is the edge at `position` of `part`.
-fn source_of(part: &Part, position: u32) FnId {
-    var member: usize = 0
-    while *(part.first.get(member + 1) ?? &0) <= position and member + 1 < part.members.len {
-        member += 1
-    }
-    *(part.members.get(member) ?? &FnId.MIN)
 }
 
 fn report(ctx: &Ctx, nodes: &Nodes, cycle: []Edge, names: dyn &Names, out: &mut Buf) Stop!void {

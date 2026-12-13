@@ -208,13 +208,13 @@ fn compute(ctx: &Ctx, inputs: &Inputs, depths: &mut Depths) Stop!void {
 fn component(ctx: &Ctx, inputs: &Inputs, depths: &mut Depths, comp: CompId) Stop!void {
     let members = inputs.comps.members(comp)
     defer var order = List(FnId).init(ctx.alloc())
-    defer var back = List(Edge).init(ctx.alloc())
+    defer var back = BackEdges.init(ctx.alloc())
     search(ctx, inputs, comp, &mut order, &mut back)?
     // `order` is a post-order: every function after the functions it calls inside the component.
     for id in order.as_slice() {
-        let own = own_depth(inputs, depths, comp, back.as_slice(), id)
+        let own = own_depth(inputs, depths, comp, &back, id)
         set_depth(depths, id, own.0, own.1)
-        if inputs.comps.is_cyclic(comp) { way_to_head(inputs, depths, comp, back.as_slice(), id) }
+        if inputs.comps.is_cyclic(comp) { way_to_head(inputs, depths, comp, &back, id) }
     }
     if not inputs.comps.is_cyclic(comp) { return Ok() }
     let recursion = recursion_of(inputs, depths, comp) ?? return Ok()
@@ -252,7 +252,7 @@ fn search(
     inputs: &Inputs,
     comp: CompId,
     order: &mut List(FnId),
-    back: &mut List(Edge),
+    back: &mut BackEdges,
 ) Stop!void {
     let members = inputs.comps.members(comp)
     defer var state = List(Visit).init(ctx.alloc())
@@ -273,10 +273,10 @@ fn search(
             }
             top.1 = next + 1
             if not counts_inside(inputs, comp, edge) { continue }
-            let target = position_of(members, edge.to) ?? continue
+            let target = inputs.comps.position_of(edge.to) as usize
             match *(state.get(target) ?? &Visit.Done) {
                 .New => enter(&mut state, &mut open, target)?,
-                .Open => back.push(*edge)?,
+                .Open => back.add(edge)?,
                 .Done => {},
             }
         }
@@ -296,21 +296,35 @@ fn counts_inside(inputs: &Inputs, comp: CompId, edge: &Edge) bool {
         not (inputs.comps.is_cyclic(comp) and is_head(inputs.nodes, edge.to))
 }
 
-fn is_back(back: []Edge, edge: &Edge) bool {
-    for other in back { if other.site == edge.site and other.to == edge.to { return true } }
-    false
+// The calls a search found going back to an open function, by (site, callee).
+const BackEdges = linear struct {
+    keys: Map(u64, bool),
+
+    fn init(alloc: Allocator) BackEdges { BackEdges { keys: Map(u64, bool).init(alloc) } }
+
+    fn deinit(self: BackEdges) void {
+        let BackEdges { keys } = self
+        keys.deinit()
+    }
+
+    fn add(self: &mut BackEdges, edge: &Edge) Stop!void {
+        _ = self.keys.insert(edge_key(edge), true)?
+        Ok()
+    }
+
+    fn has(self: &BackEdges, edge: &Edge) bool { self.keys.contains(&edge_key(edge)) }
 }
 
-fn position_of(members: []FnId, id: FnId) ?usize {
-    for (index, member) in members.enumerate() { if member == id { return Some(index) } }
-    None
-}
+fn edge_key(edge: &Edge) u64 { ((edge.site as u64) << 32) | edge.to.raw() as u64 }
 
 fn is_head(nodes: &Nodes, id: FnId) bool { nodes.node(id).recursion is .Bounded(_) }
 
 // The depth of `id` without recursing: its own size and its deepest call that does not enter a
 // head or go back.
-fn own_depth(inputs: &Inputs, depths: &Depths, comp: CompId, back: []Edge, id: FnId) (u64, Choice) {
+fn own_depth(inputs: &Inputs, depths: &Depths, comp: CompId, back: &BackEdges, id: FnId) (
+    u64,
+    Choice,
+) {
     let node = inputs.nodes.node(id)
     let own = match node.kind {
         .Defined => *(inputs.frames.get(id.raw() as usize) ?? &0),
@@ -325,7 +339,7 @@ fn own_depth(inputs: &Inputs, depths: &Depths, comp: CompId, back: []Edge, id: F
     var choice = Choice.End
     for edge in inputs.reach.edges(id) {
         let same = inputs.comps.component_of(edge.to) == Some(comp)
-        if same and (not counts_inside(inputs, comp, &edge) or is_back(back, &edge)) { continue }
+        if same and (not counts_inside(inputs, comp, &edge) or back.has(&edge)) { continue }
         var below = depths.of(edge.to)
         if inputs.nodes.node(edge.to).kind is .Extern(_) {
             below = saturating_add(below, callback_of(inputs, depths, id))
@@ -339,7 +353,13 @@ fn own_depth(inputs: &Inputs, depths: &Depths, comp: CompId, back: []Edge, id: F
 }
 
 // The depth of the way from `id` to a call of a head, inside a component with cycles.
-fn way_to_head(inputs: &Inputs, depths: &mut Depths, comp: CompId, back: []Edge, id: FnId) void {
+fn way_to_head(
+    inputs: &Inputs,
+    depths: &mut Depths,
+    comp: CompId,
+    back: &BackEdges,
+    id: FnId,
+) void {
     let frame = *(inputs.frames.get(id.raw() as usize) ?? &0)
     var best: ?u64 = None
     var next: ?Edge = None
@@ -352,7 +372,7 @@ fn way_to_head(inputs: &Inputs, depths: &mut Depths, comp: CompId, back: []Edge,
             }
             continue
         }
-        if is_back(back, &edge) { continue }
+        if back.has(&edge) { continue }
         let further = *(depths.to_head.get(edge.to.raw() as usize) ?? &None) ?? continue
         if best is None or further > (best ?? 0) {
             best = Some(further)
