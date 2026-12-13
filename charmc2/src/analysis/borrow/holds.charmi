@@ -28,6 +28,7 @@ import cir.ids.InstId
 import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.inst.Aggregate
+import cir.side.Defers
 import cir.inst.Assign
 import cir.inst.Binary
 import cir.inst.Branch
@@ -63,9 +64,11 @@ pub const Setup = linear struct {
     pub place_types: List(?TypeId),
     /// Per local: its value holds a counted handle (4.8), whose cell other handles share.
     pub cells: BitSet,
+    /// Per instruction: it belongs to a deferred group decided `Skip` (4.6), so it never runs.
+    pub skipped: BitSet,
 
     /// The tables of `function`.
-    pub fn build(ctx: &Ctx, function: &Function, types: &Types) Stop!Setup {
+    pub fn build(ctx: &Ctx, function: &Function, types: &Types, defers: &Defers) Stop!Setup {
         let places = Places.build(ctx, function, types)?
         errdefer places.deinit()
         var shapes = Shapes.init(ctx.alloc())
@@ -90,12 +93,14 @@ pub const Setup = linear struct {
                 _ = cells.insert(local.raw() as usize)
             }
         }
-        Ok(Setup { places, loans, shapes, carrying, place_types, cells })
+        let skipped = skipped_by(ctx.alloc(), function, defers)?
+        Ok(Setup { places, loans, shapes, carrying, place_types, cells, skipped })
     }
 
     /// Frees the tables.
     pub fn deinit(self: Setup) void {
-        let Setup { places, loans, shapes, carrying, place_types, cells } = self
+        let Setup { places, loans, shapes, carrying, place_types, cells, skipped } = self
+        skipped.deinit()
         cells.deinit()
         place_types.deinit()
         carrying.deinit()
@@ -108,6 +113,24 @@ pub const Setup = linear struct {
     pub fn place_type(self: &Setup, place: PlaceId) ?TypeId {
         *(self.place_types.get(place.raw() as usize) ?? return None)
     }
+}
+
+// The instructions of the deferred groups decided `Skip`.
+fn skipped_by(alloc: Allocator, function: &Function, defers: &Defers) Stop!BitSet {
+    var skipped = BitSet.init(alloc, function.insts().len as usize)?
+    errdefer skipped.deinit()
+    for block in function.blocks().iter() {
+        var left: u32 = 0
+        for id in function.block_insts(block).iter() {
+            if left > 0 {
+                _ = skipped.insert(id.raw() as usize)
+                left -= 1
+            } else if function.inst(id) is .Deferred(group) and defers.get(id) == .Skip {
+                left = group.len
+            }
+        }
+    }
+    Ok(skipped)
 }
 
 /// The problem of one function.
@@ -224,6 +247,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
 
         /// `d = a`: `d` takes what `a` holds; a whole local moved out holds nothing.
         pub fn assign(self: &mut Self, fact: &mut Fact, at: InstId, v: &Assign) Stop!void {
+            if self.skips(at) { return Ok() }
             self.at = Some(at)
             defer var value = Loanset.init(self.ctx.alloc())
             self.tables().operand(fact, &v.src, &mut value)?
@@ -233,11 +257,13 @@ pub fn Holds(comptime E: BorrowEnv) type {
 
         /// `d = &p`: the new loan, and the loans of the references the path goes through.
         pub fn ref(self: &mut Self, fact: &mut Fact, at: InstId, v: &Ref) Stop!void {
+            if self.skips(at) { return Ok() }
             self.borrow(fact, at, v.dst, v.of)
         }
 
         /// `d = addr p`: the parameter loans of the references the path goes through.
         pub fn raw_addr(self: &mut Self, fact: &mut Fact, at: InstId, v: &RawAddr) Stop!void {
+            if self.skips(at) { return Ok() }
             defer var through = Loanset.init(self.ctx.alloc())
             self.tables().through(fact, v.of, &mut through)?
             defer var params = Loanset.init(self.ctx.alloc())
@@ -247,21 +273,25 @@ pub fn Holds(comptime E: BorrowEnv) type {
 
         /// `d = p[lo..hi]`: as a `Ref`.
         pub fn slice(self: &mut Self, fact: &mut Fact, at: InstId, v: &Slice) Stop!void {
+            if self.skips(at) { return Ok() }
             self.borrow(fact, at, v.dst, v.of)
         }
 
         /// Numbers hold no borrow.
         pub fn unary(self: &mut Self, fact: &mut Fact, at: InstId, v: &Unary) Stop!void {
+            if self.skips(at) { return Ok() }
             self.store(fact, v.dst, &[])
         }
 
         /// Numbers hold no borrow.
         pub fn binary(self: &mut Self, fact: &mut Fact, at: InstId, v: &Binary) Stop!void {
+            if self.skips(at) { return Ok() }
             self.store(fact, v.dst, &[])
         }
 
         /// A conversion: see the table.
         pub fn cast(self: &mut Self, fact: &mut Fact, at: InstId, v: &Cast) Stop!void {
+            if self.skips(at) { return Ok() }
             self.at = Some(at)
             defer var value = Loanset.init(self.ctx.alloc())
             self.tables().operand(fact, &v.arg, &mut value)?
@@ -283,17 +313,20 @@ pub fn Holds(comptime E: BorrowEnv) type {
 
         /// A value built from parts holds what they hold.
         pub fn aggregate(self: &mut Self, fact: &mut Fact, at: InstId, v: &Aggregate) Stop!void {
+            if self.skips(at) { return Ok() }
             self.at = Some(at)
             self.gather(fact, v.dst, v.args)
         }
 
         /// `[a] ** N` holds what `a` holds.
         pub fn repeat(self: &mut Self, fact: &mut Fact, at: InstId, v: &Repeat) Stop!void {
+            if self.skips(at) { return Ok() }
             self.gather(fact, v.dst, &[v.arg])
         }
 
         /// A length holds no borrow.
         pub fn len(self: &mut Self, fact: &mut Fact, at: InstId, v: &Len) Stop!void {
+            if self.skips(at) { return Ok() }
             self.store(fact, v.dst, &[])
         }
 
@@ -304,11 +337,13 @@ pub fn Holds(comptime E: BorrowEnv) type {
             at: InstId,
             v: &Discriminant,
         ) Stop!void {
+            if self.skips(at) { return Ok() }
             self.store(fact, v.dst, &[])
         }
 
         /// A call: the callee's summary, or the type-based rule (`analysis.borrow.calls`).
         pub fn call(self: &mut Self, fact: &mut Fact, at: InstId, v: &Call) Stop!void {
+            if self.skips(at) { return Ok() }
             self.at = Some(at)
             defer var result = Loanset.init(self.ctx.alloc())
             self.call_flow(fact, v, &mut result)?
@@ -319,21 +354,25 @@ pub fn Holds(comptime E: BorrowEnv) type {
 
         /// A view holds what its referent's reference holds.
         pub fn make_view(self: &mut Self, fact: &mut Fact, at: InstId, v: &MakeView) Stop!void {
+            if self.skips(at) { return Ok() }
             self.gather(fact, v.dst, &[v.arg])
         }
 
         /// The same view, of an embedded interface.
         pub fn view_upcast(self: &mut Self, fact: &mut Fact, at: InstId, v: &ViewUpcast) Stop!void {
+            if self.skips(at) { return Ok() }
             self.gather(fact, v.dst, &[v.arg])
         }
 
         /// An associated constant holds no borrow of the function.
         pub fn view_const(self: &mut Self, fact: &mut Fact, at: InstId, v: &ViewConst) Stop!void {
+            if self.skips(at) { return Ok() }
             self.store(fact, v.dst, &[])
         }
 
         /// An intrinsic operation: see the table.
         pub fn intrinsic(self: &mut Self, fact: &mut Fact, at: InstId, v: &Intrinsic) Stop!void {
+            if self.skips(at) { return Ok() }
             self.at = Some(at)
             defer var result = Loanset.init(self.ctx.alloc())
             self.intrinsic_flow(fact, v, &mut result)?
@@ -349,6 +388,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
             at: InstId,
             local: LocalId,
         ) Stop!void {
+            if self.skips(at) { return Ok() }
             fact.clear(self.holders.local(local))
         }
 
@@ -359,6 +399,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
             at: InstId,
             local: LocalId,
         ) Stop!void {
+            if self.skips(at) { return Ok() }
             fact.clear(self.holders.local(local))
         }
 
@@ -698,6 +739,9 @@ pub fn Holds(comptime E: BorrowEnv) type {
             }
             Ok(sets)
         }
+
+        // True for an instruction of a deferred group that does not run at its exit.
+        fn skips(self: &Self, at: InstId) bool { self.setup.skipped.contains(at.raw() as usize) }
 
         /// The type of `place`.
         pub fn place_type(self: &Self, place: PlaceId) ?TypeId { self.setup.place_type(place) }

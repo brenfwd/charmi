@@ -27,6 +27,8 @@ import analysis.flow.flow.FnFlow
 import base.ctx.Ctx
 import base.stop.Stop
 import cir.func.Function
+import cir.ids.InstId
+import cir.side.Defers
 import cir.parse.Parsed
 import cir.parse.parse
 import cir.types.Types
@@ -35,6 +37,7 @@ import diag.diagnostic.message_of
 import std.mem
 import std.str
 import std.testing
+import std.testing.expect
 import types.facts.Nominals
 import types.key.TypeId
 import types.key.ValueId
@@ -161,6 +164,21 @@ fn push_summary(list: &mut List(Summary), summary: Summary) !void {
         return Err(e)
     }
     Ok()
+}
+
+// The decisions of function `index`: every group runs except those a `// skip N` line before the
+// function names by the number of its `Deferred` instruction.
+fn defers_of(job: &Ctx, function: &Function, text: []u8, index: usize) !Defers {
+    var defers = Defers.init(job.alloc(), function, .Run)?
+    errdefer defers.deinit()
+    var seen: usize = 0
+    for line in str.split(text, b'\n') {
+        if begins(line, "fn @") { seen += 1 }
+        if seen != index or not begins(line, "// skip ") { continue }
+        let number = parse_u32(after_word(line, 2)) ?? continue
+        defers.set(InstId.try_from(number) ?? continue, .Skip)
+    }
+    Ok(defers)
 }
 
 fn begins(line: []u8, prefix: []u8) bool { line.slice(0, prefix.len) == Some(prefix) }
@@ -294,6 +312,7 @@ fn summarize(kit: &Kit, parsed: &Parsed, types: &Types, env: &mut FixtureEnv) !b
         {
             defer var flow = FnFlow.build(&job, function, types)?
             defer var buf = Buf.for_file(job.alloc())
+            defer var defers = defers_of(&job, function, env.text, index)?
             defer var checked = check_function(
                 FixtureEnv,
                 &job,
@@ -301,6 +320,7 @@ fn summarize(kit: &Kit, parsed: &Parsed, types: &Types, env: &mut FixtureEnv) !b
                 &flow,
                 types,
                 env,
+                &defers,
                 &mut buf,
             )?
             _ = fresh.join(&checked.summary)?
@@ -320,12 +340,14 @@ fn analyzed(
     function: &Function,
     types: &Types,
     env: &FixtureEnv,
+    index: usize,
     with_summary: bool,
     out: &mut List(u8),
 ) !void {
     defer var flow = FnFlow.build(job, function, types)?
     defer var buf = Buf.for_file(job.alloc())
-    defer var checked = check_function(FixtureEnv, job, function, &flow, types, env, &mut buf)?
+    defer var defers = defers_of(job, function, env.text, index)?
+    defer var checked = check_function(FixtureEnv, job, function, &flow, types, env, &defers, &mut buf)?
     for d in buf.as_slice() {
         var lo: u32 = 0
         var hi: u32 = 0
@@ -380,7 +402,7 @@ fn compare(
     let job = kit.ctx()
     defer _ = job.finish()
     defer var report = List(u8).init(job.alloc())
-    analyzed(&job, function, types, env, with_summary, &mut report)?
+    analyzed(&job, function, types, env, index, with_summary, &mut report)?
     defer var found = List([]u8).init(job.alloc())
     for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { found.push(line)? } }
     defer var sorted = List([]u8).init(job.alloc())
@@ -425,4 +447,214 @@ test "calls, summaries and promises of 4.4, function by function" (alloc: Alloca
 test "a call through a view: the implementations the program has, or the modular rule" (alloc: Allocator) {
     run_fixture(alloc, VIEWS)?
     run_fixture(alloc, MODULAR)?
+}
+
+// ---- generated cross-checks (the contract's acceptance)
+
+// The number of diagnostics each function of `text` reports, after the functions are
+// summarized together.
+fn diagnostic_counts(alloc: Allocator, text: []u8, out: &mut List(usize)) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, text)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    defer var env = env_of(&ctx, &kit, &parsed, text)?
+    while summarize(&kit, &parsed, &types, &mut env)? {}
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+        let job = kit.ctx()
+        defer _ = job.finish()
+        defer var report = List(u8).init(job.alloc())
+        analyzed(&job, function, &types, &env, index, false, &mut report)?
+        var lines: usize = 0
+        for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { lines += 1 } }
+        out.push(lines)?
+    }
+}
+
+// A straight-line function: `x` borrowed by `r` (`mut`: exclusively), `fill` instructions of
+// which the one at `last` is the last use of `r`, and an access of `x` that conflicts with the
+// loan (a read and a write) inserted before the instruction at `at`.
+fn crossed(alloc: Allocator, mutable: bool, fill: usize, last: usize, at: usize) !List(u8) {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    let kind = if mutable { "mut " } else { "" }
+    text.extend_from_slice("fn @g::f () %0: i64 {\n    var %1 \"x\": i64 @1..2\n    let %2 \"r\": &")?
+    text.extend_from_slice(kind)?
+    text.extend_from_slice("i64 @3..4\n    var %3 \"y\": i64 @5..6\nbb0:\n    %1 = const 1i64\n    %2 = ref ")?
+    text.extend_from_slice(kind)?
+    text.extend_from_slice("%1 @10..11\n")?
+    for k in 0..fill + 1 {
+        if k == at { text.extend_from_slice("    %1 = copy %1 @20..21\n")? }
+        if k == fill { break }
+        let line = if k == last { "    %3 = copy %2.*\n" } else { "    %3 = const 0i64\n" }
+        text.extend_from_slice(line)?
+    }
+    text.extend_from_slice("    %0 = copy %3\n    return\n}\n")?
+    Ok(text)
+}
+
+test "a conflicting access between a borrow and its last use is refused, after it accepted" (
+    alloc: Allocator,
+) {
+    let fill: usize = 6
+    for mutable in [false, true] {
+        for last in 0..fill {
+            for at in 0..fill + 1 {
+                defer var text = crossed(alloc, mutable, fill, last, at)?
+                defer var counts = List(usize).init(alloc)
+                diagnostic_counts(alloc, text.as_slice(), &mut counts)?
+                let wanted: usize = if at <= last { 1 } else { 0 }
+                testing.expect_eq(Some(&wanted), counts.get(0))?
+            }
+        }
+    }
+}
+
+// The accepted functions of `text` with `%B = copy %B` inserted right after each `ref` or
+// `ref mut` of a whole local `%B` whose holder is used later in the block: each variant must be
+// refused.
+fn refuse_after_each_borrow(alloc: Allocator, text: []u8) !usize {
+    defer var lines = List([]u8).init(alloc)
+    for line in str.split(text, b'\n') { lines.push(line)? }
+    var checked: usize = 0
+    for (at, line) in lines.as_slice().enumerate() {
+        let borrowed = plain_borrow(line) ?? continue
+        if not accepted_function(lines.as_slice(), at) { continue }
+        if not used_later(lines.as_slice(), at, holder_of_line(line)) { continue }
+        defer var variant = List(u8).init(alloc)
+        for (k, other) in lines.as_slice().enumerate() {
+            variant.extend_from_slice(other)?
+            variant.push(b'\n')?
+            if k == at {
+                for part in ["    ", borrowed, " = copy ", borrowed, "\n"] { variant.extend_from_slice(part)? }
+            }
+        }
+        defer var counts = List(usize).init(alloc)
+        diagnostic_counts(alloc, variant.as_slice(), &mut counts)?
+        var total: usize = 0
+        for n in counts.as_slice() { total += n }
+        var before: usize = 0
+        defer var base = List(usize).init(alloc)
+        diagnostic_counts(alloc, text, &mut base)?
+        for n in base.as_slice() { before += n }
+        testing.expect(total > before)?
+        checked += 1
+    }
+    Ok(checked)
+}
+
+// `%B` when `line` is `%A = ref %B ..` or `%A = ref mut %B ..` of a whole local.
+fn plain_borrow(line: []u8) ?[]u8 {
+    let rest = line.slice(4, line.len) ?? return None
+    let eq = mem.index_of_slice(u8, rest, " = ref ") ?? return None
+    var tail = rest.slice(eq + 7, rest.len) ?? return None
+    if begins(tail, "mut ") { tail = tail.slice(4, tail.len) ?? return None }
+    if begins(tail, "reserved ") or not begins(tail, "%") { return None }
+    let word = before_space(tail)
+    if mem.index_of_slice(u8, word, ".") is Some(_) or mem.index_of_slice(u8, word, "[") is Some(_) {
+        return None
+    }
+    Some(word)
+}
+
+// `%A` of a line `    %A = ..`.
+fn holder_of_line(line: []u8) []u8 { before_space(line.slice(4, line.len) ?? "") }
+
+// True when some later line of the same block mentions `holder`.
+fn used_later(lines: [][]u8, at: usize, holder: []u8) bool {
+    for line in lines.slice(at + 1, lines.len) ?? &[] {
+        if begins(line, "bb") or begins(line, "}") { return false }
+        var rest = line
+        while mem.index_of_slice(u8, rest, holder) is Some(found) {
+            let after = rest.get(found + holder.len)
+            let digit = if after is Some(c) { *c >= b'0' and *c <= b'9' } else { false }
+            if not digit { return true }
+            rest = rest.slice(found + holder.len, rest.len) ?? ""
+        }
+    }
+    false
+}
+
+// True when the function around line `at` has no `// expect` line other than its summary.
+fn accepted_function(lines: [][]u8, at: usize) bool {
+    var k = at
+    while k > 0 {
+        k -= 1
+        let line = *(lines.get(k) ?? return false)
+        if begins(line, "fn @") {
+            var j = k
+            while j > 0 {
+                j -= 1
+                let above = *(lines.get(j) ?? return true)
+                if not begins(above, "//") { return true }
+                if begins(above, EXPECT) and not begins(above, "// expect summary") { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+test "every accepted fixture is refused with a conflicting access right after a borrow" (alloc: Allocator) {
+    var checked: usize = 0
+    checked += refuse_after_each_borrow(alloc, RULES)?
+    checked += refuse_after_each_borrow(alloc, CALLS)?
+    expect checked >= 5
+}
+
+// ---- scale
+
+// A function of `loans` borrows of `loans` locals, about ten instructions per loan; with `held`
+// every borrow stays in use to the end (the most loans in use at once), else each ends a few
+// instructions after it starts.
+fn many_loans(alloc: Allocator, loans: usize, held: bool) !List(u8) {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice("fn @g::many () %0: i64 {\n")?
+    for i in 0..loans {
+        local_line(&mut text, "    var %", 1 + 2 * i, ": i64\n")?
+        local_line(&mut text, "    let %", 2 + 2 * i, ": &i64\n")?
+    }
+    text.extend_from_slice("bb0:\n    %0 = const 0i64\n")?
+    for i in 0..loans {
+        let x = 1 + 2 * i
+        let r = 2 + 2 * i
+        local_line(&mut text, "    %", x, " = const 1i64\n")?
+        local_line(&mut text, "    %", r, " = ref %")?
+        number(&mut text, x)?
+        text.extend_from_slice("\n")?
+        for _ in 0..7 { text.extend_from_slice("    %0 = add copy %0, const 1i64\n")? }
+        if not held {
+            local_line(&mut text, "    %0 = add copy %0, copy %", r, ".*\n")?
+        }
+    }
+    if held {
+        for i in 0..loans { local_line(&mut text, "    %0 = add copy %0, copy %", 2 + 2 * i, ".*\n")? }
+    }
+    text.extend_from_slice("    return\n}\n")?
+    Ok(text)
+}
+
+fn local_line(text: &mut List(u8), before: []u8, n: usize, after: []u8) !void {
+    text.extend_from_slice(before)?
+    number(text, n)?
+    text.extend_from_slice(after)?
+}
+
+fn number(text: &mut List(u8), n: usize) !void {
+    var digits: [20]u8 = [0] ** 20
+    text.extend_from_slice(str.fmt_u64(&mut digits, n as u64))?
+}
+
+// Measured 2026-12-13 on the development host (`./x next test`, debug build): the two functions
+// together, read, summarized and checked, take about 6 s.
+test "1,000 loans over 10,000 instructions, ending soon and all held to the end" (alloc: Allocator) {
+    for held in [false, true] {
+        defer var text = many_loans(alloc, 1000, held)?
+        defer var counts = List(usize).init(alloc)
+        diagnostic_counts(alloc, text.as_slice(), &mut counts)?
+        testing.expect_eq(Some(&0usize), counts.get(0))?
+    }
 }
