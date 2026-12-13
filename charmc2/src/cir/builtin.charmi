@@ -1,0 +1,407 @@
+// cir.builtin: the operand and result types of the intrinsic operations.
+//
+// Exports (`import cir.builtin`): `fits`.
+//
+// The rules are the "Intrinsic operations" tables of `cir.inst`: for the operations std declares,
+// the signatures of 10.1; for the built-in methods, those of chapters 3, 5 and 7.  The builder has
+// already checked the number of operands and whether there is a destination.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.inst.Intrinsic
+import cir.inst.IntrinsicOp
+import cir.pool.Types
+import cir.typing
+import types.key.BOOL
+import types.key.I32
+import types.key.NEVER
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.U32
+import types.key.U8
+import types.key.USIZE
+
+// What a signature looks at: the types of the operands, which of them are constants, and the
+// destination's type.
+const Sig = struct {
+    ctx: &Ctx,
+    types: &Types,
+    args: []TypeId,
+    // For each operand, whether it is a constant.
+    constants: []bool,
+    dst: ?TypeId,
+
+    // The type of operand `index`; `never`, which is no operand's type, when there is none.
+    fn arg(self: &Sig, index: usize) TypeId {
+        if self.args.get(index) is Some(ty) { return *ty }
+        NEVER
+    }
+
+    // Operand `index` is a constant: a compile-time argument of the declaration.
+    fn is_constant(self: &Sig, index: usize) bool {
+        if self.constants.get(index) is Some(constant) { return *constant }
+        false
+    }
+
+    // Operand `index` is a constant of type `ty`.
+    fn constant(self: &Sig, index: usize, ty: TypeId) bool {
+        self.is_constant(index) and self.arg(index) == ty
+    }
+
+    // What the raw pointer type `ty` points to; `None` when it is no pointer, or not a `*mut`
+    // where one is needed.
+    fn pointee(self: &Sig, ty: TypeId, mutable: bool) ?TypeId {
+        if self.types.key(ty) is .Ptr(pointer) and (pointer.mutable or not mutable) {
+            return Some(pointer.to)
+        }
+        None
+    }
+
+    // Operand `index` is a `*T` (a `*mut T` when `mutable`) to `to`.
+    fn points_to(self: &Sig, index: usize, to: TypeId, mutable: bool) bool {
+        self.pointee(self.arg(index), mutable) == Some(to)
+    }
+
+    // The destination is a raw pointer to `to` of that mutability.
+    fn gives_pointer(self: &Sig, to: TypeId, mutable: bool) bool {
+        if self.types.key(self.dst ?? return false) is .Ptr(pointer) {
+            return pointer.to == to and pointer.mutable == mutable
+        }
+        false
+    }
+
+    fn gives(self: &Sig, ty: TypeId) bool { self.dst == Some(ty) }
+
+    // The lane type of a vector type, the type itself otherwise.
+    fn lane(self: &Sig, ty: TypeId) TypeId {
+        if self.types.key(ty) is .Vector(vector) { return vector.of }
+        ty
+    }
+
+    fn is_int(self: &Sig, ty: TypeId) Stop!bool {
+        Ok(self.types.int_kind(self.ctx, self.lane(ty))? is Some(_))
+    }
+
+    fn is_float(self: &Sig, ty: TypeId) bool { self.types.key(self.lane(ty)) is .Float(_) }
+
+    // The first `count` operands have one type, which the predicate of the group accepts.
+    fn same(self: &Sig, count: usize) bool {
+        for index in 0..count { if self.arg(index) != self.arg(0) { return false } }
+        true
+    }
+
+    // The slice type of elements `of`.
+    fn is_slice(self: &Sig, ty: TypeId, of: TypeId, mutable: bool) bool {
+        if self.types.key(ty) is .Slice(slice) {
+            return slice.of == of and slice.mutable == mutable
+        }
+        false
+    }
+
+    // The atomic operations: a `*mut T`, values of type T, then constant orderings.
+    fn atomic(self: &Sig, op: IntrinsicOp) bool {
+        let target = self.pointee(self.arg(0), true)
+        match op {
+            .AtomicLoad => target is Some(_) and self.dst == target and self.constant(1, U8),
+            .AtomicStore => target == Some(self.arg(1)) and self.constant(2, U8),
+            .AtomicCmpxchg | .AtomicCmpxchgWeak => {
+                target == Some(self.arg(1)) and
+                    self.arg(1) == self.arg(2) and
+                    self.dst == target and
+                    self.constant(3, U8) and
+                    self.constant(4, U8)
+            },
+            .AtomicFence => self.constant(0, U8),
+            // `swap` and the read-modify-write operations.
+            _ => target == Some(self.arg(1)) and self.dst == target and self.constant(2, U8),
+        }
+    }
+
+    // The operations that give the address of run-time state or of a target fact.
+    fn address(self: &Sig, op: IntrinsicOp) bool {
+        match op {
+            .BenchState | .HeapProcessState | .HeapCState => self.gives_pointer(U8, true),
+            .FiberTlsSlot | .HeapTlsStripe => self.gives_pointer(USIZE, true),
+            .SysCLayout => self.gives_pointer(USIZE, false),
+            .SysErrnoLocation => self.gives_pointer(I32, true),
+            // No other operation is of this group.
+            _ => false,
+        }
+    }
+
+    // The memory operations of 10.1 and the pointer steps of 7.1.
+    fn memory(self: &Sig, op: IntrinsicOp) bool {
+        match op {
+            .MemLeak | .MemUninit => true,
+            .MemCopy => {
+                let target = self.pointee(self.arg(0), true) ?? return false
+                self.points_to(1, target, false) and self.arg(2) == USIZE
+            },
+            .MemSet => self.points_to(0, U8, true) and self.arg(1) == U8 and self.arg(2) == USIZE,
+            .MemFromRawParts | .MemFromRawPartsMut => {
+                let mutable = op == .MemFromRawPartsMut
+                let target = self.pointee(self.arg(0), mutable) ?? return false
+                self.arg(1) == USIZE and self.is_slice(self.dst ?? return false, target, mutable)
+            },
+            .PtrAdd | .PtrSub => self.pointee(self.arg(0), false) is Some(_) and
+                self.arg(1) == USIZE and
+                self.gives(self.arg(0)),
+            .SliceCopyFrom => {
+                let TypeKey.Slice(target) = self.types.key(self.arg(0)) else {
+                    return false
+                }
+                target.mutable and
+                    typing.elem_type(self.types, self.arg(1)) == Some(target.of) and
+                    self.types.key(self.arg(1)) is .Slice(_)
+            },
+            .CryptoSecureZero => self.is_slice(self.arg(0), U8, true),
+            .HeapCFree => self.points_to(0, U8, true) and self.arg(1) == USIZE,
+            .FiberSwitch => self.points_to(0, U8, true) and self.points_to(1, U8, true),
+            .BenchKeepAddr => self.points_to(0, U8, true),
+            .SysSpawnAddchdir => self.points_to(0, U8, true) and
+                self.points_to(1, U8, false) and
+                self.gives(I32),
+            // No other operation is of this group.
+            _ => false,
+        }
+    }
+
+    // The integer operations: the bit operations of 10.1 and the built-in methods of 3.
+    fn integer(self: &Sig, op: IntrinsicOp) Stop!bool {
+        if not self.is_int(self.arg(0))? { return Ok(false) }
+        Ok(
+            match op {
+                .MathCountOnes | .MathLeadingZeros | .MathTrailingZeros => {
+                    self.gives(
+                        if self.lane(self.arg(0)) == self.arg(0) { U32 } else { self.arg(0) },
+                    )
+                },
+                .MathByteSwap | .MathReverseBits | .MathValueBarrier => self.gives(self.arg(0)),
+                .IntCheckedAdd |
+                    .IntCheckedSub |
+                    .IntCheckedMul |
+                    .IntCheckedDiv |
+                    .IntCheckedRem => {
+                    let TypeKey.Option(payload) = self.types.key(
+                        self.dst ?? return Ok(false),
+                    ) else { return Ok(false) }
+                    self.same(2) and payload == self.arg(0)
+                },
+                .X86Crc32c | .Aarch64Crc32 => self.is_int(self.arg(1))? and self.gives(self.arg(0)),
+                // The saturating, `min`, `max` and unchecked operations: (T, T) T.
+                _ => self.same(2) and self.gives(self.arg(0)),
+            },
+        )
+    }
+
+    // The vector operations of 3.6.
+    fn vector(self: &Sig, op: IntrinsicOp) Stop!bool {
+        Ok(
+            match op {
+                .VecSplat => self.gives_vector_of(self.arg(0)),
+                .VecFromArray => {
+                    let TypeKey.Array(array) = self.types.key(self.arg(0)) else {
+                        return Ok(false)
+                    }
+                    self.gives_vector_of(array.of) and
+                        self.lanes(self.dst ?? return Ok(false)) == Some(array.len)
+                },
+                .VecToArray => {
+                    let TypeKey.Array(array) = self.types.key(self.dst ?? return Ok(false)) else {
+                        return Ok(false)
+                    }
+                    self.lanes(self.arg(0)) == Some(array.len) and
+                        self.lane(self.arg(0)) == array.of
+                },
+                .VecLane => self.is_vector(self.arg(0)) and
+                    self.arg(1) == USIZE and
+                    self.gives(self.lane(self.arg(0))),
+                .VecWithLane => {
+                    self.is_vector(self.arg(0)) and
+                        self.arg(1) == USIZE and
+                        self.arg(2) == self.lane(self.arg(0)) and
+                        self.gives(self.arg(0))
+                },
+                .VecSelect => {
+                    self.is_mask(self.arg(0)) and
+                        self.lanes(self.arg(0)) == self.lanes(self.arg(1)) and
+                        self.arg(1) == self.arg(2) and
+                        self.gives(self.arg(1))
+                },
+                .VecAll | .VecAny => self.is_mask(self.arg(0)) and self.gives(BOOL),
+                .VecCount => self.is_mask(self.arg(0)) and
+                    self.types.base(self.ctx, self.dst ?? return Ok(false))? == U32,
+                .VecToBits => self.is_mask(self.arg(0)) and
+                    self.holds_bits(self.dst ?? return Ok(false), self.arg(0)),
+                .VecShuffle => {
+                    self.is_vector(self.arg(0)) and
+                        self.arg(0) == self.arg(1) and
+                        self.is_constant(2) and
+                        self.is_vector(self.dst ?? return Ok(false)) and
+                        self.lane(self.dst ?? return Ok(false)) == self.lane(self.arg(0))
+                },
+                .VecLoad => self.gives_vector_of(
+                    self.pointee(self.arg(0), false) ?? return Ok(false),
+                ),
+                .VecStore => self.is_vector(self.arg(1)) and
+                    self.points_to(0, self.lane(self.arg(1)), true),
+                .X86Pshufb | .Aarch64Tbl1 => self.is_vector(self.arg(0)) and
+                    self.same(2) and
+                    self.gives(self.arg(0)),
+                // The reductions: (V) T.
+                _ => self.is_vector(self.arg(0)) and self.gives(self.lane(self.arg(0))),
+            },
+        )
+    }
+
+    fn is_vector(self: &Sig, ty: TypeId) bool { self.types.key(ty) is .Vector(_) }
+
+    fn is_mask(self: &Sig, ty: TypeId) bool { self.is_vector(ty) and self.lane(ty) == BOOL }
+
+    fn lanes(self: &Sig, ty: TypeId) ?u64 {
+        if self.types.key(ty) is .Vector(vector) { return Some(vector.lanes as u64) }
+        None
+    }
+
+    fn gives_vector_of(self: &Sig, of: TypeId) bool {
+        let dst = self.dst ?? return false
+        self.is_vector(dst) and self.lane(dst) == of
+    }
+
+    // `ty` is an unsigned integer type with a bit for every lane of the mask `mask`.
+    fn holds_bits(self: &Sig, ty: TypeId, mask: TypeId) bool {
+        let TypeKey.Int(kind) = self.types.key(ty) else { return false }
+        not kind.signed() and (kind.bits() as u64) >= (self.lanes(mask) ?? return false)
+    }
+}
+
+/// True when the operands and the destination of `v` have the types its operation takes.
+// fmt-allow: too-long-fn one arm for each group of operations, and every operation is named
+pub fn fits(ctx: &Ctx, function: &Function, types: &Types, v: &Intrinsic) Stop!bool {
+    defer var args = List(TypeId).init(ctx.alloc())
+    defer var constants = List(bool).init(ctx.alloc())
+    for operand in v.args {
+        args.push(typing.operand_type(ctx, function, types, &operand)? ?? return Ok(false))?
+        constants.push(operand is .Const(_))?
+    }
+    var dst: ?TypeId = None
+    if v.dst is Some(place) {
+        dst = Some(typing.place_type(ctx, function, types, place)? ?? return Ok(false))
+    }
+    let sig = Sig { ctx, types, args: &args, constants: &constants, dst }
+    match v.op {
+        .AtomicLoad |
+            .AtomicStore |
+            .AtomicSwap |
+            .AtomicCmpxchg |
+            .AtomicCmpxchgWeak |
+            .AtomicAdd |
+            .AtomicSub |
+            .AtomicAnd |
+            .AtomicOr |
+            .AtomicXor |
+            .AtomicMax |
+            .AtomicMin |
+            .AtomicFence => Ok(sig.atomic(v.op)),
+        .BenchState |
+            .HeapProcessState |
+            .HeapCState |
+            .FiberTlsSlot |
+            .HeapTlsStripe |
+            .SysCLayout |
+            .SysErrnoLocation => Ok(sig.address(v.op)),
+        .MemLeak |
+            .MemUninit |
+            .MemCopy |
+            .MemSet |
+            .MemFromRawParts |
+            .MemFromRawPartsMut |
+            .PtrAdd |
+            .PtrSub |
+            .SliceCopyFrom |
+            .CryptoSecureZero |
+            .HeapCFree |
+            .FiberSwitch |
+            .BenchKeepAddr |
+            .SysSpawnAddchdir => {
+            Ok(sig.memory(v.op))
+        },
+        .FloatSqrt |
+            .FloatFloor |
+            .FloatCeil |
+            .FloatTrunc |
+            .FloatRound |
+            .FloatRoundEven |
+            .FloatAbs => {
+            Ok(sig.is_float(sig.arg(0)) and sig.gives(sig.arg(0)))
+        },
+        .FloatCopysign | .FloatMinimum | .FloatMaximum => Ok(
+            sig.is_float(sig.arg(0)) and sig.same(2) and sig.gives(sig.arg(0)),
+        ),
+        .FloatFma => Ok(sig.is_float(sig.arg(0)) and sig.same(3) and sig.gives(sig.arg(0))),
+        .MathCountOnes |
+            .MathLeadingZeros |
+            .MathTrailingZeros |
+            .MathByteSwap |
+            .MathReverseBits |
+            .MathValueBarrier |
+            .IntCheckedAdd |
+            .IntCheckedSub |
+            .IntCheckedMul |
+            .IntCheckedDiv |
+            .IntCheckedRem |
+            .IntSaturatingAdd |
+            .IntSaturatingSub |
+            .IntSaturatingMul |
+            .IntMin |
+            .IntMax |
+            .IntAddUnchecked |
+            .IntSubUnchecked |
+            .IntMulUnchecked |
+            .X86Crc32c |
+            .Aarch64Crc32 => sig.integer(v.op),
+        .VecSplat |
+            .VecFromArray |
+            .VecToArray |
+            .VecLane |
+            .VecWithLane |
+            .VecSelect |
+            .VecAll |
+            .VecAny |
+            .VecCount |
+            .VecToBits |
+            .VecShuffle |
+            .VecReduceAddWrapping |
+            .VecReduceMulWrapping |
+            .VecReduceMin |
+            .VecReduceMax |
+            .VecReduceAnd |
+            .VecReduceOr |
+            .VecReduceXor |
+            .VecReduceAdd |
+            .VecReduceMul |
+            .VecReduceMinimum |
+            .VecReduceMaximum |
+            .VecLoad |
+            .VecStore |
+            .X86Pshufb |
+            .Aarch64Tbl1 => sig.vector(v.op),
+        .HintLikely | .HintUnlikely => Ok(sig.arg(0) == BOOL and sig.gives(BOOL)),
+        .HintAssume => Ok(sig.arg(0) == BOOL),
+        .HintPrefetchAt => {
+            Ok(
+                sig.points_to(0, U8, false) and
+                    sig.arg(1) == USIZE and
+                    sig.constant(2, BOOL) and
+                    sig.constant(3, U32),
+            )
+        },
+        .HeapCMaxAlign => Ok(sig.gives(USIZE)),
+        .ThreadSetStackLow => Ok(sig.arg(0) == USIZE),
+        .ValgrindRequest => Ok(sig.arg(0) == USIZE and sig.same(6) and sig.gives(USIZE)),
+        .ArchCpuHas => Ok(sig.is_constant(0) and sig.gives(BOOL)),
+        .RtStackCheck => Ok(sig.gives(BOOL)),
+        .RtStackLeave => Ok(true),
+    }
+}
