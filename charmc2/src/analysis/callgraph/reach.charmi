@@ -1,0 +1,441 @@
+// analysis.callgraph.reach: what the program's roots reach, and the call edges among what they
+// reach.
+//
+// Exports, each imported by name (`import analysis.callgraph.reach.Reach`): `Reach`, `Edge`, `Via`.
+//
+// Reaching is one worklist pass to a fixed point (5.5, third bullet: a call through a function
+// value may call every function taken as a value of that type in code reachable at run time).
+// Visiting a function reaches:
+//
+//   - the target of each direct call;
+//   - for a call through a `fn` value of type T, every function taken as a T by a reached
+//     function, now or when one is reached later;
+//   - for a call of member N of interface I through a view, member N of every function table of
+//     I whose view is made by a reached function, now or later;
+//   - the function each of its spawns starts.
+//
+// Each function type and each interface is a group with a chain of what it may call; marking a
+// group called reaches its chain and every later addition.  The pass is linear in the size of
+// the graph.  The worklist starts from the roots in `Order` and visits sites in instruction order,
+// so the chains, and the edges, are in an order that depends only on the program.
+//
+// The edges of a reached function are its sites' targets, in site order; those of a call through
+// a value or a view in chain order.  A spawn is not an edge: the started function runs on its own
+// stack, and P0202 checks it as an entry.  A call to a function the graph does not have (a
+// declaration nobody set) is no edge.
+
+import analysis.callgraph.calls.Site
+import analysis.callgraph.calls.Target
+import analysis.callgraph.nodes.FnId
+import analysis.callgraph.nodes.Nodes
+import base.ctx.Ctx
+import base.stop.Stop
+import types.key.TypeId
+import types.key.ValueId
+
+/// How an edge's call reaches its target.
+pub const Via = enum {
+    /// A direct call.
+    Direct,
+    /// Through a function value: the index of the `Taken` in the graph's pool.
+    Taken(u32),
+    /// Through a view: the index of the `Made` view whose table holds the target.
+    Table(u32),
+}
+
+/// A call edge.  12 bytes.
+pub const Edge = struct {
+    pub to: FnId,
+    /// The index of the call in the graph's site pool.
+    pub site: u32,
+    pub via: Via,
+}
+
+// What a function type's group may call: the functions taken as that type.
+const ValueGroup = struct {
+    called: bool,
+    first: ?u32,
+    last: ?u32,
+}
+
+// What an interface's group may call: its tables in use, and the slots called through it.
+const ViewGroup = struct {
+    first_table: ?u32,
+    last_table: ?u32,
+    first_slot: ?u32,
+}
+
+// One link of a chain: a taken function (`item` a `Taken` index), a table in use (`item` a
+// `Made` index, `extra` the table) or a called slot (`item` the slot).
+const Link = struct {
+    item: u32,
+    extra: u32,
+    next: ?u32,
+}
+
+/// The reached functions, their order and their edges.  Linear: freed with `deinit`.
+pub const Reach = linear struct {
+    // Per id: its position among the live functions sorted by `Order`.
+    rank: List(u32),
+    by_rank: List(FnId),
+    // Per id: reached from the roots.
+    reached: List(bool),
+    // Per id: its first edge; one more entry closes the last run.
+    edge_first: List(u32),
+    edges: List(Edge),
+
+    /// Nothing reached.
+    pub fn init(alloc: Allocator) Stop!Reach {
+        Ok(Reach {
+            rank: List(u32).init(alloc),
+            by_rank: List(FnId).init(alloc),
+            reached: List(bool).init(alloc),
+            edge_first: List(u32).init(alloc),
+            edges: List(Edge).init(alloc),
+        })
+    }
+
+    /// Frees everything.
+    pub fn deinit(self: Reach) void {
+        let Reach { rank, by_rank, reached, edge_first, edges } = self
+        rank.deinit()
+        by_rank.deinit()
+        reached.deinit()
+        edge_first.deinit()
+        edges.deinit()
+    }
+
+    /// True when `id` is reached from the roots.
+    pub fn is_reached(self: &Reach, id: FnId) bool {
+        *(self.reached.get(id.raw() as usize) ?? &false)
+    }
+
+    /// The live functions in `Order`, reached or not.
+    pub fn in_order(self: &Reach) []FnId { self.by_rank.as_slice() }
+
+    /// The position of `id` in `Order` among the live functions.
+    pub fn rank(self: &Reach, id: FnId) u32 { *(self.rank.get(id.raw() as usize) ?? &0) }
+
+    /// The edges of `id`, in the order of its calls; none when it is not reached.
+    pub fn edges(self: &Reach, id: FnId) []Edge {
+        let index = id.raw() as usize
+        let first = *(self.edge_first.get(index) ?? return &[]) as usize
+        let end = *(self.edge_first.get(index + 1) ?? return &[]) as usize
+        self.edges.as_slice().slice(first, end) ?? &[]
+    }
+
+    /// Recomputes everything from `nodes`, starting from `roots`, or from every function when
+    /// `roots` is `None`.  A root the graph does not have is ignored.
+    pub fn rebuild(self: &mut Reach, ctx: &Ctx, nodes: &Nodes, roots: ?[]ValueId) Stop!void {
+        self.order(ctx, nodes)?
+        self.reached.clear()
+        for _ in 0..nodes.id_count() { self.reached.push(false)? }
+        defer var walk = Walk.init(ctx)
+        defer var pending = List(FnId).init(ctx.alloc())
+        match roots {
+            Some(names) => {
+                defer var ids = List(FnId).init(ctx.alloc())
+                for name in names { if nodes.find(name) is Some(id) { ids.push(id)? } }
+                ids.sort_unstable_with(fn |&self| (a: &FnId, b: &FnId) bool {
+                    self.rank(*a) < self.rank(*b)
+                })
+                for id in ids.as_slice() { self.reach(&mut pending, id)? }
+            },
+            None => {
+                for position in 0..self.by_rank.len() {
+                    let id = *(self.by_rank.get(position) ?? continue)
+                    self.reach(&mut pending, id)?
+                }
+            },
+        }
+        while pending.pop() is Some(id) {
+            ctx.check()?
+            self.visit(ctx, nodes, &mut walk, &mut pending, id)?
+        }
+        self.link(ctx, nodes, &walk)
+    }
+
+    // Numbers the live functions in `Order`.
+    fn order(self: &mut Reach, ctx: &Ctx, nodes: &Nodes) Stop!void {
+        self.by_rank.clear()
+        self.rank.clear()
+        for id in nodes.ids().iter() {
+            self.rank.push(0)?
+            if nodes.node(id).live { self.by_rank.push(id)? }
+        }
+        self.by_rank.sort_unstable_with(fn |nodes| (a: &FnId, b: &FnId) bool {
+            nodes.node(*a).order.precedes(&nodes.node(*b).order)
+        })
+        for (position, id) in self.by_rank.as_slice().enumerate() {
+            ctx.check()?
+            *(self.rank.get_mut(id.raw() as usize)
+                ?? return Err(ctx.bug("callgraph: a rank out of range"))) = position.truncate(u32)
+        }
+        Ok()
+    }
+
+    // Marks `id` reached and queues it, once.
+    fn reach(self: &mut Reach, pending: &mut List(FnId), id: FnId) Stop!void {
+        let reached = self.reached.get_mut(id.raw() as usize) ?? return Ok()
+        if *reached { return Ok() }
+        *reached = true
+        pending.push(id)?
+        Ok()
+    }
+
+    // Reaches what the reached function `id` may call.
+    fn visit(
+        self: &mut Reach,
+        ctx: &Ctx,
+        nodes: &Nodes,
+        walk: &mut Walk,
+        pending: &mut List(FnId),
+        id: FnId,
+    ) Stop!void {
+        for site in nodes.sites(id) { self.call(nodes, walk, pending, &site.target)? }
+        let first_taken = nodes.first_taken(id)
+        for (index, taken) in nodes.taken(id).enumerate() {
+            let target = nodes.find(taken.function) ?? continue
+            let at = first_taken + index.truncate(u32)
+            if walk.add_taken(taken.ty, at, target.raw())? { self.reach(pending, target)? }
+        }
+        let first_made = nodes.first_made(id)
+        for (index, made) in nodes.made(id).enumerate() {
+            let at = first_made + index.truncate(u32)
+            let table = walk.table_of(nodes, made.iface, made.concrete)? ?? continue
+            for slot in walk.add_table(made.iface, at, table)? {
+                let method = nodes.table(table).methods.get(slot as usize) ?? continue
+                if nodes.find(*method) is Some(target) { self.reach(pending, target)? }
+            }
+        }
+        for started in nodes.spawns(id) {
+            if nodes.find(started.spawn.body) is Some(body) { self.reach(pending, body)? }
+        }
+        ctx.check()
+    }
+
+    // Reaches what one call may call.
+    fn call(
+        self: &mut Reach,
+        nodes: &Nodes,
+        walk: &mut Walk,
+        pending: &mut List(FnId),
+        target: &Target,
+    ) Stop!void {
+        match *target {
+            .Direct(name) => if nodes.find(name) is Some(callee) { self.reach(pending, callee)? },
+            .Value(ty) => {
+                for function in walk.call_value(ty)? {
+                    self.reach(pending, FnId.try_from(function) ?? continue)?
+                }
+            },
+            .View(iface, slot) => {
+                for table in walk.call_slot(iface, slot)? {
+                    let method = nodes.table(table).methods.get(slot as usize) ?? continue
+                    if nodes.find(*method) is Some(callee) { self.reach(pending, callee)? }
+                }
+            },
+        }
+        Ok()
+    }
+
+    // Writes the edges of every reached function.
+    fn link(self: &mut Reach, ctx: &Ctx, nodes: &Nodes, walk: &Walk) Stop!void {
+        self.edge_first.clear()
+        self.edges.clear()
+        for id in nodes.ids().iter() {
+            ctx.check()?
+            self.edge_first.push(self.edges.len().truncate(u32))?
+            if not self.is_reached(id) { continue }
+            let first = nodes.first_site(id)
+            for (index, site) in nodes.sites(id).enumerate() {
+                self.site_edges(nodes, walk, first + index.truncate(u32), &site)?
+            }
+        }
+        self.edge_first.push(self.edges.len().truncate(u32))?
+        Ok()
+    }
+
+    fn site_edges(self: &mut Reach, nodes: &Nodes, walk: &Walk, index: u32, site: &Site) Stop!void {
+        match site.target {
+            .Direct(name) => {
+                let to = nodes.find(name) ?? return Ok()
+                self.edges.push(Edge { to, site: index, via: .Direct })?
+            },
+            .Value(ty) => {
+                var link = walk.value_chain(ty)
+                while walk.link(link) is Some(entry) {
+                    link = entry.next
+                    let to = FnId.try_from(entry.extra) ?? continue
+                    self.edges.push(Edge { to, site: index, via: .Taken(entry.item) })?
+                }
+            },
+            .View(iface, slot) => {
+                var link = walk.table_chain(iface)
+                while walk.link(link) is Some(entry) {
+                    link = entry.next
+                    let method = nodes.table(entry.extra).methods.get(slot as usize) ?? continue
+                    let to = nodes.find(*method) ?? continue
+                    self.edges.push(Edge { to, site: index, via: .Table(entry.item) })?
+                }
+            },
+        }
+        Ok()
+    }
+}
+
+// The state of one reaching pass: the groups, their chains and the worklist.
+const Walk = linear struct {
+    values: Map(TypeId, ValueGroup),
+    views: Map(TypeId, ViewGroup),
+    links: List(Link),
+    // (iface, concrete) to the program's table, built on first use.
+    tables: Map(u64, u32),
+    tables_ready: bool,
+    // What the chains already hold, as (group, item) pairs, so each function, table and slot is
+    // linked once.
+    seen_taken: Map(u64, bool),
+    seen_tables: Map(u64, bool),
+    seen_slots: Map(u64, bool),
+    // The answer of `call_value` and `call_slot` and `add_table`: what a change newly reaches.
+    newly: List(u32),
+
+    fn init(ctx: &Ctx) Walk {
+        let alloc = ctx.alloc()
+        Walk {
+            values: Map(TypeId, ValueGroup).init(alloc),
+            views: Map(TypeId, ViewGroup).init(alloc),
+            links: List(Link).init(alloc),
+            tables: Map(u64, u32).init(alloc),
+            tables_ready: false,
+            seen_taken: Map(u64, bool).init(alloc),
+            seen_tables: Map(u64, bool).init(alloc),
+            seen_slots: Map(u64, bool).init(alloc),
+            newly: List(u32).init(alloc),
+        }
+    }
+
+    fn deinit(self: Walk) void {
+        let Walk {
+            values,
+            views,
+            links,
+            tables,
+            tables_ready: _,
+            seen_taken,
+            seen_tables,
+            seen_slots,
+            newly,
+        } = self
+        values.deinit()
+        views.deinit()
+        links.deinit()
+        tables.deinit()
+        seen_taken.deinit()
+        seen_tables.deinit()
+        seen_slots.deinit()
+        newly.deinit()
+    }
+
+    fn link(self: &Walk, at: ?u32) ?Link {
+        *(self.links.get((at ?? return None) as usize) ?? return None)
+    }
+
+    fn value_chain(self: &Walk, ty: TypeId) ?u32 { (self.values.get(&ty) ?? return None).first }
+
+    fn table_chain(self: &Walk, iface: TypeId) ?u32 {
+        (self.views.get(&iface) ?? return None).first_table
+    }
+
+    // Appends a link after `last`, and says where it is.
+    fn append(self: &mut Walk, last: ?u32, item: u32, extra: u32) Stop!u32 {
+        let at = self.links.len().truncate(u32)
+        self.links.push(Link { item, extra, next: None })?
+        if last is Some(previous) {
+            if self.links.get_mut(previous as usize) is Some(before) { before.next = Some(at) }
+        }
+        Ok(at)
+    }
+
+    // Links the function `function`, taken as a `ty` at `taken`; true when calls through `ty`
+    // already happen, so the function is reached now.
+    fn add_taken(self: &mut Walk, ty: TypeId, taken: u32, function: u32) Stop!bool {
+        if not first_time(&mut self.seen_taken, ty.raw(), function)? { return Ok(false) }
+        let group = *self.values.entry(ty, ValueGroup { called: false, first: None, last: None })?
+        let at = self.append(group.last, taken, function)?
+        let kept = self.values.get_mut(&ty) ?? return Ok(false)
+        if kept.first is None { kept.first = Some(at) }
+        kept.last = Some(at)
+        Ok(kept.called)
+    }
+
+    // Marks calls through `ty` as happening; the functions this newly reaches.
+    fn call_value(self: &mut Walk, ty: TypeId) Stop![]u32 {
+        self.newly.clear()
+        let group = self.values.entry(ty, ValueGroup { called: false, first: None, last: None })?
+        if group.called { return Ok(&[]) }
+        group.called = true
+        var link = group.first
+        while self.link(link) is Some(entry) {
+            self.newly.push(entry.extra)?
+            link = entry.next
+        }
+        Ok(self.newly.as_slice())
+    }
+
+    // The program's table of (iface, concrete).
+    fn table_of(self: &mut Walk, nodes: &Nodes, iface: TypeId, concrete: TypeId) Stop!?u32 {
+        if not self.tables_ready {
+            for index in 0..nodes.table_count() {
+                let table = nodes.table(index)
+                _ = self.tables.insert(pair_key(table.iface, table.concrete), index)?
+            }
+            self.tables_ready = true
+        }
+        Ok(*(self.tables.get(&pair_key(iface, concrete)) ?? return Ok(None)))
+    }
+
+    // Links `table`, in use through the view `made`; the slots already called through its
+    // interface, whose methods are reached now.
+    fn add_table(self: &mut Walk, iface: TypeId, made: u32, table: u32) Stop![]u32 {
+        self.newly.clear()
+        if not first_time(&mut self.seen_tables, iface.raw(), table)? { return Ok(&[]) }
+        let group = *self.views.entry(iface, empty_view())?
+        let at = self.append(group.last_table, made, table)?
+        let kept = self.views.get_mut(&iface) ?? return Ok(&[])
+        if kept.first_table is None { kept.first_table = Some(at) }
+        kept.last_table = Some(at)
+        var link = kept.first_slot
+        while self.link(link) is Some(entry) {
+            self.newly.push(entry.item)?
+            link = entry.next
+        }
+        Ok(self.newly.as_slice())
+    }
+
+    // Marks member `slot` of `iface` as called; the tables whose method this newly reaches.
+    fn call_slot(self: &mut Walk, iface: TypeId, slot: u32) Stop![]u32 {
+        self.newly.clear()
+        if not first_time(&mut self.seen_slots, iface.raw(), slot)? { return Ok(&[]) }
+        let group = *self.views.entry(iface, empty_view())?
+        let at = self.append(None, slot, 0)?
+        if self.links.get_mut(at as usize) is Some(added) { added.next = group.first_slot }
+        if self.views.get_mut(&iface) is Some(kept) { kept.first_slot = Some(at) }
+        var link = group.first_table
+        while self.link(link) is Some(entry) {
+            self.newly.push(entry.extra)?
+            link = entry.next
+        }
+        Ok(self.newly.as_slice())
+    }
+}
+
+fn empty_view() ViewGroup { ViewGroup { first_table: None, last_table: None, first_slot: None } }
+
+fn pair_key(a: TypeId, b: TypeId) u64 { ((a.raw() as u64) << 32) | b.raw() as u64 }
+
+// True the first time `item` joins the chain of `group`.
+fn first_time(seen: &mut Map(u64, bool), group: u32, item: u32) Stop!bool {
+    let key = ((group as u64) << 32) | item as u64
+    Ok(seen.insert(key, true)? is None)
+}

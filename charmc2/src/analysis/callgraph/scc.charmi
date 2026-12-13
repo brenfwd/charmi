@@ -1,0 +1,417 @@
+// analysis.callgraph.scc: strongly connected components, and the components of the call graph
+// with their levels.
+//
+// Exports, each imported by name (`import analysis.callgraph.scc.Components`): `Components`,
+// `CompId`, `Dense`, `strongly_connected`, `calls_itself`.
+//
+// `strongly_connected` is Tarjan's algorithm over a graph of dense indices, with an explicit stack
+// (no graph is too deep for it).  It numbers the components in the order Tarjan completes them,
+// which puts every component after the components it reaches: callees first.  It is used twice:
+// for the components of the reached call graph, and inside one component for the cycles left once
+// `unsafe` and `@recursive` are taken out (`recursion`).
+//
+// `Components` are those of the reached functions.  A component's members are in `Order`.  Its
+// level is 0 when its members call no function outside it, else one more than the highest level
+// it calls: the components of one level call none of each other, so `analysis/` summarizes a
+// level's components in parallel once the levels below are done.  `levels` lists the components
+// by level, each level in the `Order` of their first members.
+
+import analysis.callgraph.nodes.FnId
+import analysis.callgraph.nodes.Nodes
+import analysis.callgraph.reach.Reach
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+
+/// A component of the call graph.
+pub const CompId = distinct(.niche) u32
+
+/// A graph over the indices `0..count`: the successors of `i` are `targets[first[i]..first[i+1]]`.
+pub const Dense = struct {
+    pub first: []u32,
+    pub targets: []u32,
+
+    /// The number of indices.
+    pub fn node_count(self: &Dense) u32 {
+        if self.first.len == 0 { 0 } else { (self.first.len - 1).truncate(u32) }
+    }
+
+    /// The successors of `index`.
+    pub fn succs(self: &Dense, index: u32) []u32 {
+        let start = *(self.first.get(index as usize) ?? return &[]) as usize
+        let end = *(self.first.get(index as usize + 1) ?? return &[]) as usize
+        self.targets.slice(start, end) ?? &[]
+    }
+}
+
+// One open call of the search: an index and the position of its next successor.
+const Frame = struct {
+    index: u32,
+    next: u32,
+}
+
+// Tarjan's search: per index its number, its low link and whether it is on the stack.
+const Search = linear struct {
+    number: List(?u32),
+    low: List(u32),
+    on_stack: List(bool),
+    stack: List(u32),
+    calls: List(Frame),
+    next_number: u32,
+    done: u32,
+
+    fn init(alloc: Allocator, count: u32) Stop!Search {
+        var search = Search {
+            number: List(?u32).init(alloc),
+            low: List(u32).init(alloc),
+            on_stack: List(bool).init(alloc),
+            stack: List(u32).init(alloc),
+            calls: List(Frame).init(alloc),
+            next_number: 0,
+            done: 0,
+        }
+        errdefer search.deinit()
+        for _ in 0..count {
+            search.number.push(None)?
+            search.low.push(0)?
+            search.on_stack.push(false)?
+        }
+        Ok(search)
+    }
+
+    fn deinit(self: Search) void {
+        let Search { number, low, on_stack, stack, calls, next_number: _, done: _ } = self
+        number.deinit()
+        low.deinit()
+        on_stack.deinit()
+        stack.deinit()
+        calls.deinit()
+    }
+
+    fn is_new(self: &Search, index: u32) bool {
+        *(self.number.get(index as usize) ?? &None) is None
+    }
+
+    // Gives `index` its number, puts it on the stack and opens its call.
+    fn open(self: &mut Search, index: u32) Stop!void {
+        let at = index as usize
+        if self.number.get_mut(at) is Some(slot) { *slot = Some(self.next_number) }
+        if self.low.get_mut(at) is Some(slot) { *slot = self.next_number }
+        if self.on_stack.get_mut(at) is Some(slot) { *slot = true }
+        self.next_number += 1
+        self.stack.push(index)?
+        self.calls.push(Frame { index, next: 0 })?
+        Ok()
+    }
+
+    fn lower(self: &mut Search, index: u32, to: u32) void {
+        if self.low.get_mut(index as usize) is Some(slot) and to < *slot { *slot = to }
+    }
+
+    // One step of the open call on top: follow its next edge, or close it.  False when no call
+    // is open.
+    fn step(self: &mut Search, graph: &Dense, component: &mut List(u32)) Stop!bool {
+        let frame = *(self.calls.last() ?? return Ok(false))
+        if graph.succs(frame.index).get(frame.next as usize) is Some(target) {
+            if self.calls.last_mut() is Some(top) { top.next += 1 }
+            let target = *target
+            if self.is_new(target) {
+                self.open(target)?
+                return Ok(true)
+            }
+            if *(self.on_stack.get(target as usize) ?? &false) {
+                let seen = *(self.number.get(target as usize) ?? &None) ?? 0
+                self.lower(frame.index, seen)
+            }
+            return Ok(true)
+        }
+        _ = self.calls.pop()
+        let reached = *(self.low.get(frame.index as usize) ?? &0)
+        if self.calls.last() is Some(parent) { self.lower(parent.index, reached) }
+        let own = *(self.number.get(frame.index as usize) ?? &None) ?? 0
+        if reached == own { self.close(component, frame.index) }
+        Ok(true)
+    }
+
+    // Pops the component whose root is `root` and numbers it.
+    fn close(self: &mut Search, component: &mut List(u32), root: u32) void {
+        while self.stack.pop() is Some(member) {
+            if self.on_stack.get_mut(member as usize) is Some(slot) { *slot = false }
+            if component.get_mut(member as usize) is Some(slot) { *slot = self.done }
+            if member == root { break }
+        }
+        self.done += 1
+    }
+}
+
+/// Writes, per index of `graph`, the number of its component; components are numbered from 0 in
+/// the order completed (callees first).  Returns the number of components.  Indices are entered
+/// in increasing order.
+pub fn strongly_connected(ctx: &Ctx, graph: &Dense, component: &mut List(u32)) Stop!u32 {
+    let count = graph.node_count()
+    defer var search = Search.init(ctx.alloc(), count)?
+    component.clear()
+    for _ in 0..count { component.push(0)? }
+    for root in 0..count {
+        ctx.check()?
+        if not search.is_new(root) { continue }
+        search.open(root)?
+        while search.step(graph, component)? {}
+    }
+    Ok(search.done)
+}
+
+/// True when `index` calls itself in `graph`.
+pub fn calls_itself(graph: &Dense, index: u32) bool {
+    for target in graph.succs(index) { if target == index { return true } }
+    false
+}
+
+/// The components of the reached call graph and their levels.  Linear: freed with `deinit`.
+pub const Components = linear struct {
+    alloc: Allocator,
+    // Per id: its component, when reached.
+    comp_of: List(?CompId),
+    // Per component: its first member; one more entry closes the last run.
+    first: List(u32),
+    members: List(FnId),
+    // Parallel to `members`: each member's dense index (its position in `Order` among the
+    // reached functions).
+    dense: List(u32),
+    // Per component: true when it has a cycle (two members, or one that calls itself).
+    cyclic: List(bool),
+    level: List(u32),
+    // The components by level; per level its first position, one more entry closing the last.
+    by_level: List(CompId),
+    level_first: List(u32),
+
+    /// No component.
+    pub fn init(alloc: Allocator) Components {
+        Components {
+            alloc,
+            dense: List(u32).init(alloc),
+            comp_of: List(?CompId).init(alloc),
+            first: List(u32).init(alloc),
+            members: List(FnId).init(alloc),
+            cyclic: List(bool).init(alloc),
+            level: List(u32).init(alloc),
+            by_level: List(CompId).init(alloc),
+            level_first: List(u32).init(alloc),
+        }
+    }
+
+    /// Frees everything.
+    pub fn deinit(self: Components) void {
+        let Components {
+            alloc: _,
+            comp_of,
+            first,
+            members,
+            dense,
+            cyclic,
+            level,
+            by_level,
+            level_first,
+        } = self
+        comp_of.deinit()
+        first.deinit()
+        members.deinit()
+        dense.deinit()
+        cyclic.deinit()
+        level.deinit()
+        by_level.deinit()
+        level_first.deinit()
+    }
+
+    /// The number of components.
+    pub fn comp_count(self: &Components) u32 { self.cyclic.len().truncate(u32) }
+
+    /// The components, callees before callers.
+    pub fn comps(self: &Components) Run(CompId) { Run(CompId).init(CompId.MIN, self.comp_count()) }
+
+    /// The members of `comp`, in `Order`.
+    pub fn members(self: &Components, comp: CompId) []FnId {
+        let start = *(self.first.get(comp.raw() as usize) ?? return &[]) as usize
+        let end = *(self.first.get(comp.raw() as usize + 1) ?? return &[]) as usize
+        self.members.as_slice().slice(start, end) ?? &[]
+    }
+
+    /// The component of `id`; `None` when it is not reached.
+    pub fn component_of(self: &Components, id: FnId) ?CompId {
+        *(self.comp_of.get(id.raw() as usize) ?? &None)
+    }
+
+    /// True when `comp` holds a cycle.
+    pub fn is_cyclic(self: &Components, comp: CompId) bool {
+        *(self.cyclic.get(comp.raw() as usize) ?? &false)
+    }
+
+    /// The level of `comp`.
+    pub fn level(self: &Components, comp: CompId) u32 {
+        *(self.level.get(comp.raw() as usize) ?? &0)
+    }
+
+    /// The number of levels.
+    pub fn level_count(self: &Components) u32 {
+        if self.level_first.len() == 0 { 0 } else { (self.level_first.len() - 1).truncate(u32) }
+    }
+
+    /// The components of level `level`, in the `Order` of their first members.
+    pub fn at_level(self: &Components, level: u32) []CompId {
+        let start = *(self.level_first.get(level as usize) ?? return &[]) as usize
+        let end = *(self.level_first.get(level as usize + 1) ?? return &[]) as usize
+        self.by_level.as_slice().slice(start, end) ?? &[]
+    }
+
+    /// Recomputes the components of what `reach` reached.
+    pub fn rebuild(self: &mut Components, ctx: &Ctx, nodes: &Nodes, reach: &Reach) Stop!void {
+        let alloc = ctx.alloc()
+        // Dense indices: the reached functions in `Order`.
+        defer var dense_of = List(?u32).init(alloc)
+        defer var ids = List(FnId).init(alloc)
+        for _ in 0..nodes.id_count() { dense_of.push(None)? }
+        for id in reach.in_order() {
+            if not reach.is_reached(id) { continue }
+            if dense_of.get_mut(id.raw() as usize) is Some(slot) {
+                *slot = Some(ids.len().truncate(u32))
+            }
+            ids.push(id)?
+        }
+        defer var first = List(u32).init(alloc)
+        defer var targets = List(u32).init(alloc)
+        for id in ids.as_slice() {
+            first.push(targets.len().truncate(u32))?
+            for edge in reach.edges(id) {
+                if *(dense_of.get(edge.to.raw() as usize) ?? &None) is Some(to) {
+                    targets.push(to)?
+                }
+            }
+        }
+        first.push(targets.len().truncate(u32))?
+        let graph = Dense { first: first.as_slice(), targets: targets.as_slice() }
+        defer var component = List(u32).init(alloc)
+        let count = strongly_connected(ctx, &graph, &mut component)?
+        self.group(nodes, ids.as_slice(), component.as_slice(), count)?
+        self.mark_cycles(&graph, component.as_slice())?
+        self.number_levels(ctx, &graph, component.as_slice())
+    }
+
+    // Lists the members of each component; dense index `i` is `ids[i]`, in `Order`, so each run
+    // comes out in `Order`.
+    fn group(
+        self: &mut Components,
+        nodes: &Nodes,
+        ids: []FnId,
+        component: []u32,
+        count: u32,
+    ) Stop!void {
+        self.comp_of.clear()
+        self.first.clear()
+        self.members.clear()
+        self.dense.clear()
+        for _ in 0..nodes.id_count() { self.comp_of.push(None)? }
+        for _ in 0..count + 1 { self.first.push(0)? }
+        for comp in component {
+            if self.first.get_mut(comp as usize + 1) is Some(slot) { *slot += 1 }
+        }
+        for index in 1..self.first.len() {
+            let before = *(self.first.get(index - 1) ?? &0)
+            if self.first.get_mut(index) is Some(slot) { *slot += before }
+        }
+        defer var fill = List(u32).init(self.alloc)
+        for _ in 0..count { fill.push(0)? }
+        for _ in ids {
+            self.members.push(FnId.MIN)?
+            self.dense.push(0)?
+        }
+        for (dense, id) in ids.enumerate() {
+            let comp = *(component.get(dense) ?? continue)
+            let start = *(self.first.get(comp as usize) ?? continue)
+            let offset = fill.get_mut(comp as usize) ?? continue
+            let at = (start + *offset) as usize
+            if self.members.get_mut(at) is Some(slot) { *slot = id }
+            if self.dense.get_mut(at) is Some(slot) { *slot = dense.truncate(u32) }
+            *offset += 1
+            if self.comp_of.get_mut(id.raw() as usize) is Some(slot) {
+                *slot = CompId.try_from(comp)
+            }
+        }
+        Ok()
+    }
+
+    fn mark_cycles(self: &mut Components, graph: &Dense, component: []u32) Stop!void {
+        self.cyclic.clear()
+        for comp in 0..self.first.len() - 1 {
+            let start = *(self.first.get(comp) ?? &0)
+            let end = *(self.first.get(comp + 1) ?? &0)
+            self.cyclic.push(end - start > 1)?
+        }
+        for index in 0..graph.node_count() {
+            if not calls_itself(graph, index) { continue }
+            let comp = *(component.get(index as usize) ?? continue)
+            if self.cyclic.get_mut(comp as usize) is Some(slot) { *slot = true }
+        }
+        Ok()
+    }
+
+    // Levels, in completion order (callees first), then the components grouped by level.
+    fn number_levels(self: &mut Components, ctx: &Ctx, graph: &Dense, component: []u32) Stop!void {
+        let count = self.comp_count()
+        self.level.clear()
+        for _ in 0..count { self.level.push(0)? }
+        for comp in 0..count {
+            ctx.check()?
+            var level: u32 = 0
+            for member in self.dense_run(comp) {
+                for target in graph.succs(member) {
+                    let callee = *(component.get(target as usize) ?? continue)
+                    if callee == comp { continue }
+                    let above = *(self.level.get(callee as usize) ?? &0) + 1
+                    if above > level { level = above }
+                }
+            }
+            if self.level.get_mut(comp as usize) is Some(slot) { *slot = level }
+        }
+        self.sort_by_level(count)
+    }
+
+    // The dense indices of the members of component number `comp`.
+    fn dense_run(self: &Components, comp: u32) []u32 {
+        let start = *(self.first.get(comp as usize) ?? return &[]) as usize
+        let end = *(self.first.get(comp as usize + 1) ?? return &[]) as usize
+        self.dense.as_slice().slice(start, end) ?? &[]
+    }
+
+    // Lists the components by level, each level in the order of its first members.
+    fn sort_by_level(self: &mut Components, count: u32) Stop!void {
+        defer var keyed = List(LevelKey).init(self.alloc)
+        for comp in 0..count {
+            let id = CompId.try_from(comp) ?? continue
+            let first = *(self.dense_run(comp).get(0) ?? &0)
+            keyed.push(LevelKey { level: self.level(id), first, comp: id })?
+        }
+        keyed.sort_unstable_with(fn (a: &LevelKey, b: &LevelKey) bool {
+            if a.level != b.level { a.level < b.level } else { a.first < b.first }
+        })
+        self.by_level.clear()
+        self.level_first.clear()
+        self.level_first.push(0)?
+        var level: u32 = 0
+        for (position, key) in keyed.as_slice().enumerate() {
+            while key.level > level {
+                self.level_first.push(position.truncate(u32))?
+                level += 1
+            }
+            self.by_level.push(key.comp)?
+        }
+        if count > 0 { self.level_first.push(count)? }
+        Ok()
+    }
+}
+
+// The sort key of a component in `levels`.
+const LevelKey = struct {
+    level: u32,
+    first: u32,
+    comp: CompId,
+}

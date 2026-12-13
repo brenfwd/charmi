@@ -1,0 +1,443 @@
+// analysis.callgraph.nodes: the functions of the graph, as their `Calls` said, and the program's
+// function tables.
+//
+// Exports, each imported by name (`import analysis.callgraph.nodes.Nodes`): `Nodes`, `Node`,
+// `FnId`, `Change`, `Table`.
+//
+// Every function gets a `FnId` when it is first set, and keeps it until it is removed; ids are not
+// reused, so what was computed about an id stays meaningful.  No result depends on the order ids
+// were given in: everything that is reported or ordered is ordered by `Order`.
+//
+// A node's sites, taken values, views and spawns are runs of four pools.  Setting a function again
+// with the same shape (the same targets, values, views, spawns and attributes: only positions
+// moved, the common body edit) writes the new positions over the old run in place: `Positions`,
+// and every computed edge, which names a site by its index in the pool, stays valid.  Any other
+// change appends new runs and is a `Structure` change; the old runs become garbage, and once the
+// garbage outweighs the live entries the pools are rebuilt (also a `Structure` change).
+
+import analysis.callgraph.calls.Calls
+import analysis.callgraph.calls.Kind
+import analysis.callgraph.calls.Made
+import analysis.callgraph.calls.Order
+import analysis.callgraph.calls.Site
+import analysis.callgraph.calls.Started
+import analysis.callgraph.calls.Taken
+import analysis.callgraph.calls.Target
+import base.id.Run
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.Sym
+import cir.func.Recursion
+import cir.program.VTable
+import source.span.Span
+import types.key.TypeId
+import types.key.ValueId
+
+/// A function of the graph.
+pub const FnId = distinct(.niche) u32
+
+/// What setting a function changed.
+pub const Change = enum {
+    /// The function is new.
+    Added,
+    /// Only positions moved: reachability, components and levels are what they were.
+    Positions,
+    /// What the function calls, or an attribute the checks read, changed.
+    Structure,
+}
+
+// A run of one of the pools.
+const Span32 = struct {
+    first: u32,
+    len: u32,
+}
+
+/// A function as the graph keeps it.
+pub const Node = struct {
+    pub name: ValueId,
+    pub order: Order,
+    pub name_at: Span,
+    pub decl_at: Span,
+    pub kind: Kind,
+    pub unsafe_fn: bool,
+    pub recursion: Recursion,
+    pub c_entry: bool,
+    pub unavailable: ?Sym,
+    /// False once removed.
+    pub live: bool,
+    sites: Span32,
+    taken: Span32,
+    made: Span32,
+    spawns: Span32,
+}
+
+/// A function table: the methods of `concrete` seen as `iface`.
+pub const Table = struct {
+    pub iface: TypeId,
+    pub concrete: TypeId,
+    pub methods: []ValueId,
+}
+
+const TableRec = struct {
+    iface: TypeId,
+    concrete: TypeId,
+    methods: Span32,
+}
+
+/// The functions of the graph and the program's function tables.  Linear: freed with `deinit`.
+pub const Nodes = linear struct {
+    alloc: Allocator,
+    nodes: List(Node),
+    by_name: Map(ValueId, FnId),
+    sites: List(Site),
+    taken: List(Taken),
+    made: List(Made),
+    spawns: List(Started),
+    // Pool entries no live node refers to.
+    garbage: usize,
+    tables: List(TableRec),
+    methods: List(ValueId),
+
+    /// No function and no table.
+    pub fn init(alloc: Allocator) Nodes {
+        Nodes {
+            alloc,
+            nodes: List(Node).init(alloc),
+            by_name: Map(ValueId, FnId).init(alloc),
+            sites: List(Site).init(alloc),
+            taken: List(Taken).init(alloc),
+            made: List(Made).init(alloc),
+            spawns: List(Started).init(alloc),
+            garbage: 0,
+            tables: List(TableRec).init(alloc),
+            methods: List(ValueId).init(alloc),
+        }
+    }
+
+    /// Frees everything.
+    pub fn deinit(self: Nodes) void {
+        let Nodes {
+            alloc: _,
+            nodes,
+            by_name,
+            sites,
+            taken,
+            made,
+            spawns,
+            garbage: _,
+            tables,
+            methods,
+        } = self
+        nodes.deinit()
+        by_name.deinit()
+        sites.deinit()
+        taken.deinit()
+        made.deinit()
+        spawns.deinit()
+        tables.deinit()
+        methods.deinit()
+    }
+
+    /// The number of ids given so far, removed functions included.
+    pub fn id_count(self: &Nodes) u32 { self.nodes.len().truncate(u32) }
+
+    /// Every id given so far, removed functions included.
+    pub fn ids(self: &Nodes) Run(FnId) { Run(FnId).init(FnId.MIN, self.id_count()) }
+
+    /// The function `id`.
+    pub fn node(self: &Nodes, id: FnId) &Node {
+        self.nodes.get(id.raw() as usize)
+            ?? fatal_bug("callgraph: a function id this graph did not give")
+    }
+
+    /// The live function named `name`.
+    pub fn find(self: &Nodes, name: ValueId) ?FnId { *(self.by_name.get(&name) ?? return None) }
+
+    /// The calls of `id`, in instruction order.
+    pub fn sites(self: &Nodes, id: FnId) []Site { run(&self.sites, self.node(id).sites) }
+
+    /// The index in the site pool of the first call of `id`; site `k` of it is `first + k`.
+    pub fn first_site(self: &Nodes, id: FnId) u32 { self.node(id).sites.first }
+
+    /// The call at `index` of the site pool.
+    pub fn site(self: &Nodes, index: u32) &Site {
+        self.sites.get(index as usize)
+            ?? fatal_bug("callgraph: a site index this graph did not give")
+    }
+
+    /// The function values `id` makes.
+    pub fn taken(self: &Nodes, id: FnId) []Taken { run(&self.taken, self.node(id).taken) }
+
+    /// The index in the taken pool of the first value `id` makes.
+    pub fn first_taken(self: &Nodes, id: FnId) u32 { self.node(id).taken.first }
+
+    /// The function value at `index` of the taken pool.
+    pub fn taken_at(self: &Nodes, index: u32) &Taken {
+        self.taken.get(index as usize)
+            ?? fatal_bug("callgraph: a taken index this graph did not give")
+    }
+
+    /// The views `id` makes.
+    pub fn made(self: &Nodes, id: FnId) []Made { run(&self.made, self.node(id).made) }
+
+    /// The index in the view pool of the first view `id` makes.
+    pub fn first_made(self: &Nodes, id: FnId) u32 { self.node(id).made.first }
+
+    /// The view at `index` of the view pool.
+    pub fn made_at(self: &Nodes, index: u32) &Made {
+        self.made.get(index as usize)
+            ?? fatal_bug("callgraph: a view index this graph did not give")
+    }
+
+    /// The threads and fibers `id` starts.
+    pub fn spawns(self: &Nodes, id: FnId) []Started { run(&self.spawns, self.node(id).spawns) }
+
+    /// The number of function tables.
+    pub fn table_count(self: &Nodes) u32 { self.tables.len().truncate(u32) }
+
+    /// The function table at `index`.
+    pub fn table(self: &Nodes, index: u32) Table {
+        let rec = self.tables.get(index as usize)
+            ?? fatal_bug("callgraph: a table index out of range")
+        Table { iface: rec.iface, concrete: rec.concrete, methods: run(&self.methods, rec.methods) }
+    }
+
+    /// Replaces the program's function tables.  Always a structural change.
+    pub fn set_tables(self: &mut Nodes, tables: []VTable) Stop!void {
+        self.tables.clear()
+        self.methods.clear()
+        for table in tables {
+            let methods = Span32 {
+                first: pool_len(&self.methods),
+                len: table.methods.len.truncate(u32)
+            }
+            self.methods.extend_from_slice(table.methods)?
+            self.tables.push(TableRec { iface: table.iface, concrete: table.concrete, methods })?
+        }
+        Ok()
+    }
+
+    /// Adds the function `calls` describes, or replaces what an earlier call said about it.
+    pub fn set(self: &mut Nodes, calls: &Calls) Stop!Change {
+        let Some(id) = self.find(calls.name) else {
+            let id = FnId.try_from(self.id_count()) ?? return Err(.Exhausted)
+            let node = self.appended(calls)?
+            self.nodes.push(node)?
+            _ = self.by_name.insert(calls.name, id)?
+            return Ok(.Added)
+        }
+        if self.same_shape(id, calls) {
+            self.move_positions(id, calls)
+            return Ok(.Positions)
+        }
+        self.garbage += self.size_of(id)
+        let node = self.appended(calls)?
+        *(self.nodes.get_mut(id.raw() as usize) ?? return Err(.Bug)) = node
+        if self.garbage >
+            self.sites.len() +
+                self.taken.len() +
+                self.made.len() +
+                self.spawns.len() -
+                self.garbage {
+            self.compact()?
+        }
+        Ok(.Structure)
+    }
+
+    /// Removes the function named `name`; false when there is none.
+    pub fn remove(self: &mut Nodes, name: ValueId) bool {
+        let Some((_, id)) = self.by_name.remove(&name) else { return false }
+        self.garbage += self.size_of(id)
+        let node = self.nodes.get_mut(id.raw() as usize) ?? return false
+        node.live = false
+        true
+    }
+
+    // The node for `calls`, its runs appended to the pools.
+    fn appended(self: &mut Nodes, calls: &Calls) Stop!Node {
+        let sites = Span32 { first: pool_len(&self.sites), len: calls.sites.len.truncate(u32) }
+        self.sites.extend_from_slice(calls.sites)?
+        let taken = Span32 { first: pool_len(&self.taken), len: calls.taken.len.truncate(u32) }
+        self.taken.extend_from_slice(calls.taken)?
+        let made = Span32 { first: pool_len(&self.made), len: calls.made.len.truncate(u32) }
+        self.made.extend_from_slice(calls.made)?
+        let spawns = Span32 { first: pool_len(&self.spawns), len: calls.spawns.len.truncate(u32) }
+        self.spawns.extend_from_slice(calls.spawns)?
+        Ok(Node {
+            name: calls.name,
+            order: calls.order,
+            name_at: calls.name_at,
+            decl_at: calls.decl_at,
+            kind: calls.kind,
+            unsafe_fn: calls.unsafe_fn,
+            recursion: calls.recursion,
+            c_entry: calls.c_entry,
+            unavailable: calls.unavailable,
+            live: true,
+            sites,
+            taken,
+            made,
+            spawns,
+        })
+    }
+
+    // The pool entries `id` holds.
+    fn size_of(self: &Nodes, id: FnId) usize {
+        let node = self.node(id)
+        (node.sites.len + node.taken.len + node.made.len + node.spawns.len) as usize
+    }
+
+    // True when `calls` differs from what `id` holds in positions only.
+    fn same_shape(self: &Nodes, id: FnId, calls: &Calls) bool {
+        let node = self.node(id)
+        if not same_attributes(node, calls) { return false }
+        let sites = self.sites(id)
+        if sites.len != calls.sites.len { return false }
+        for (index, site) in sites.enumerate() {
+            let other = calls.sites.get(index) ?? return false
+            if site.in_unsafe != other.in_unsafe or not same_target(&site.target, &other.target) {
+                return false
+            }
+        }
+        same_taken(self.taken(id), calls.taken) and
+            same_made(self.made(id), calls.made) and
+            same_spawns(self.spawns(id), calls.spawns)
+    }
+
+    // Writes the positions of `calls` over those `id` holds; the shapes are the same.
+    fn move_positions(self: &mut Nodes, id: FnId, calls: &Calls) void {
+        let node = *self.node(id)
+        if self.nodes.get_mut(id.raw() as usize) is Some(kept) {
+            kept.order = calls.order
+            kept.name_at = calls.name_at
+            kept.decl_at = calls.decl_at
+        }
+        for (index, site) in calls.sites.enumerate() {
+            if self.sites.get_mut(node.sites.first as usize + index) is Some(kept) {
+                kept.at = site.at
+            }
+        }
+        for (index, taken) in calls.taken.enumerate() {
+            if self.taken.get_mut(node.taken.first as usize + index) is Some(kept) {
+                kept.at = taken.at
+            }
+        }
+        for (index, made) in calls.made.enumerate() {
+            if self.made.get_mut(node.made.first as usize + index) is Some(kept) {
+                kept.at = made.at
+            }
+        }
+        for (index, started) in calls.spawns.enumerate() {
+            if self.spawns.get_mut(node.spawns.first as usize + index) is Some(kept) {
+                kept.at = started.at
+            }
+        }
+    }
+
+    // Rebuilds the pools with the runs of live nodes only.
+    fn compact(self: &mut Nodes) Stop!void {
+        var sites = List(Site).init(self.alloc)
+        errdefer sites.deinit()
+        var taken = List(Taken).init(self.alloc)
+        errdefer taken.deinit()
+        var made = List(Made).init(self.alloc)
+        errdefer made.deinit()
+        var spawns = List(Started).init(self.alloc)
+        errdefer spawns.deinit()
+        for index in 0..self.nodes.len() {
+            let node = self.nodes.get_mut(index) ?? continue
+            if not node.live { continue }
+            node.sites = moved(&self.sites, &mut sites, node.sites)?
+            node.taken = moved(&self.taken, &mut taken, node.taken)?
+            node.made = moved(&self.made, &mut made, node.made)?
+            node.spawns = moved(&self.spawns, &mut spawns, node.spawns)?
+        }
+        swap_pool(&mut self.sites, sites)
+        swap_pool(&mut self.taken, taken)
+        swap_pool(&mut self.made, made)
+        swap_pool(&mut self.spawns, spawns)
+        self.garbage = 0
+        Ok()
+    }
+}
+
+fn pool_len(comptime T: type, pool: &List(T)) u32 { pool.len().truncate(u32) }
+
+fn run(comptime T: type, pool: &List(T), span: Span32) []T {
+    let first = span.first as usize
+    pool.as_slice().slice(first, first + span.len as usize) ?? &[]
+}
+
+// Copies the run `span` of `from` to the end of `to`, and says where it is now.
+fn moved(comptime T: type, from: &List(T), to: &mut List(T), span: Span32) Stop!Span32 {
+    let first = pool_len(T, to)
+    to.extend_from_slice(run(T, from, span))?
+    Ok(Span32 { first, len: span.len })
+}
+
+// Replaces the contents of `pool` by those of `fresh`.
+fn swap_pool(comptime T: type, pool: &mut List(T), fresh: List(T)) void {
+    pool.clear()
+    _ = pool.extend_from_slice(fresh.as_slice())
+    fresh.deinit()
+}
+
+fn same_attributes(node: &Node, calls: &Calls) bool {
+    let same_kind = match (node.kind, calls.kind) {
+        (.Defined, .Defined) => true,
+        (.Host, .Host) => true,
+        (.Extern(a), .Extern(b)) => a == b,
+        _ => false,
+    }
+    let same_recursion = match (node.recursion, calls.recursion) {
+        (.None, .None) => true,
+        (.Grow, .Grow) => true,
+        (.Bounded(a), .Bounded(b)) => a == b,
+        _ => false,
+    }
+    same_kind and
+        same_recursion and
+        node.unsafe_fn == calls.unsafe_fn and
+        node.c_entry == calls.c_entry and
+        node.unavailable == calls.unavailable
+}
+
+fn same_target(a: &Target, b: &Target) bool {
+    match (*a, *b) {
+        (.Direct(x), .Direct(y)) => x == y,
+        (.Value(x), .Value(y)) => x == y,
+        (.View(x, i), .View(y, j)) => x == y and i == j,
+        _ => false,
+    }
+}
+
+fn same_taken(a: []Taken, b: []Taken) bool {
+    if a.len != b.len { return false }
+    for (index, x) in a.enumerate() {
+        let y = b.get(index) ?? return false
+        if x.ty != y.ty or x.function != y.function { return false }
+    }
+    true
+}
+
+fn same_made(a: []Made, b: []Made) bool {
+    if a.len != b.len { return false }
+    for (index, x) in a.enumerate() {
+        let y = b.get(index) ?? return false
+        if x.iface != y.iface or x.concrete != y.concrete { return false }
+    }
+    true
+}
+
+fn same_spawns(a: []Started, b: []Started) bool {
+    if a.len != b.len { return false }
+    for (index, x) in a.enumerate() {
+        let y = b.get(index) ?? return false
+        if x.spawn.kind != y.spawn.kind or
+            x.spawn.stack != y.spawn.stack or
+            x.spawn.body != y.spawn.body {
+            return false
+        }
+    }
+    true
+}
