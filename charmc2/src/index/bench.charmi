@@ -1,0 +1,131 @@
+// index.bench: the throughput of parsing and indexing the standard library.
+//
+// Exports: nothing; this module holds benchmarks only.
+//
+// `charmi bench src/index/bench.charmi`, from the package directory.  "parse and index std" is one
+// pass over every file of `std/` on one core; "parse and index std, 16 threads" is the same pass
+// with one job per file on a pool of 16 threads.  Each file is copied first (see `parse_and_index`).  Each prints what it measures over once.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.stop.Stop
+import base.symbols.Symbols
+import diag.buf.Buf
+import index.file.index_file
+import jobs.job.Job
+import jobs.pool.Config
+import jobs.pool.Pool
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import std.bench
+import std.sync.Atomic
+import std.time
+import syntax.parser.parse
+import syntax.testkit.Paths
+import syntax.testkit.walk
+import syntax.tree.Syntax
+
+const STD: [_][]u8 = ["../std"]
+const THREADS: u32 = 16
+
+// Adds every file of the standard library to `files`.
+fn load(env: &Env, files: &mut Files) !void {
+    let alloc = env.allocator()
+    defer var paths = Paths.init(alloc)
+    walk(env.fs(), alloc, &STD, &mut paths)?
+    var lines: usize = 0
+    for entry in &paths.entries {
+        if entry.is_dir { continue }
+        let file = files.add_owned(
+            paths.path(entry),
+            env.fs().read_file(alloc, paths.path(entry))?,
+        )?
+        for c in files.bytes(file) { if c == b'\n' { lines += 1 } }
+    }
+    env.eprintln("std: {} files, {} lines", files.len(), lines)
+    Ok()
+}
+
+// Parses and indexes a copy of one file of `all`, with a symbol table, scratch and file table of
+// its own; the number of entries of its index.  (A shared table would make the index borrow the
+// caller's memory: `index_file` does not promise its tree back.)
+fn parse_and_index(alloc: Allocator, all: &Files, file: FileId) Stop!usize {
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let own = files.add(all.path(file), all.bytes(file))?
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let parse_ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var parse_problems = Buf.for_file(scratch.allocator())
+    let parsed = parse(&parse_ctx, alloc, &files, own, &mut parse_problems)
+    parse_problems.deinit()
+    _ = parse_ctx.finish()
+    defer let tree = parsed?
+    let syn = Syntax.from(&tree, &files)
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var problems = Buf.for_file(scratch.allocator())
+    let indexed = index_file(&ctx, alloc, syn, &mut problems)
+    problems.deinit()
+    _ = ctx.finish()
+    let index = indexed?
+    let entries = index.entries().len
+    index.deinit()
+    Ok(entries)
+}
+
+bench "parse and index std" (env: &Env) {
+    let alloc = env.allocator()
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    load(env, &mut files)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    measure {
+        var entries: usize = 0
+        for file in files.ids().iter() {
+            defer var scratch = Scratch.init(alloc)?
+            let parse_ctx = Ctx.init(&scratch, &symbols, &cancelled)
+            var parse_problems = Buf.for_file(scratch.allocator())
+            let parsed = parse(&parse_ctx, alloc, &files, file, &mut parse_problems)
+            parse_problems.deinit()
+            _ = parse_ctx.finish()
+            defer let tree = parsed?
+            let syn = Syntax.from(&tree, &files)
+            let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+            var problems = Buf.for_file(scratch.allocator())
+            let indexed = index_file(&ctx, alloc, syn, &mut problems)
+            problems.deinit()
+            _ = ctx.finish()
+            defer let index = indexed?
+            entries += index.entries().len
+        }
+        _ = bench.keep(entries)
+    }
+}
+
+bench "parse and index std, 16 threads" (env: &Env) {
+    let alloc = env.allocator()
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    load(env, &mut files)?
+    defer let symbols = Symbols.init()?
+    defer let cancel = Atomic(bool).init(false)
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(alloc, Config.for_threads(THREADS), &symbols, &cancel, &clock, None)?
+    defer let total = Atomic(u64).init(0)
+    let all = &files
+    measure {
+        pool.run(void, fn |all, &total, alloc| (job: &Job) Stop!void {
+            job.scope(fn |all, &total, alloc| (s) Stop!void {
+                for file in all.ids().iter() {
+                    s.spawn(fn |all, &total, alloc, file| (job: &Job) Stop!void {
+                        let entries = parse_and_index(alloc, all, file)?
+                        _ = total.fetch_add(entries as u64, .Relaxed)
+                        Ok()
+                    })?
+                }
+                Ok()
+            })
+        })?
+        _ = bench.keep(total.load(.Relaxed))
+    }
+}

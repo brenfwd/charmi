@@ -1,0 +1,332 @@
+// index.dump: the text form of a file's index, for the fixtures and `charmi debug`.
+//
+// Exports, each imported by name (`import index.dump.dump_index`): `dump_index`.
+//
+// One line per record, positions as `line:column` of the file (1-based, bytes):
+//
+//     package geo.shapes
+//     import std.io
+//     import std.mem.*
+//     import std.str as text
+//     deferred comptime 20:1
+//     decl ORIGIN const pub 8:20
+//     decl S.m fn 12:8
+//     decl test#0 test 22:6
+//     body struct S 10:11
+//       field x pub mut 11:9
+//     scopes of sqrt
+//       scope 0 function 4:1
+//       scope 1 block 4:20 in 0
+//       local x param 4:9 scope 0
+//       local y let 5:9 scope 1 outer x@4:9 const?
+//       use 5:13 x -> x@4:9
+//       use 5:17 print -> -
+//
+// A declaration is written by its path below the module; a local by its name and where it is
+// declared.  `const?` marks a pattern name that may turn out to be a constant; `mut` a mutable
+// local or a `pub mut` field.  An item without locals or uses has no `scopes of` block.
+
+import base.decl.SegmentKind
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.symbols.Symbols
+import index.entry.EntryId
+import index.entry.EntryKind
+import index.entry.PathSeg
+import index.entry.Vis
+import index.file.FileIndex
+import index.scope.ItemScopes
+import index.scope.Local
+import index.scope.LocalId
+import index.scope.ScopeKind
+import std.str
+import syntax.token.Tok
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.tree.Syntax
+
+// What the writer reads.
+const Writer = struct {
+    index: &FileIndex,
+    syn: Syntax,
+    symbols: &Symbols,
+    alloc: Allocator,
+    out: &mut List(u8),
+
+    fn put(self: &mut Writer, text: []u8) Stop!void {
+        self.out.extend_from_slice(text)?
+        Ok()
+    }
+
+    // ` L:C` of a byte offset.
+    fn at(self: &mut Writer, offset: u32) Stop!void {
+        var line: u32 = 1
+        var col: u32 = 1
+        for (i, byte) in self.syn.bytes.enumerate() {
+            if i >= offset as usize { break }
+            if byte == b'\n' {
+                line += 1
+                col = 1
+            } else {
+                col += 1
+            }
+        }
+        self.number(line)?
+        self.put(":")?
+        self.number(col)
+    }
+
+    fn number(self: &mut Writer, n: u32) Stop!void {
+        var digits: [20]u8 = [0] ** 20
+        self.put(str.fmt_u64(&mut digits, n as u64))
+    }
+
+    // The node at `offset` of `item`.
+    fn node(self: &mut Writer, item: ItemId, offset: u32) Node {
+        self.syn.node_in_item(item, offset) ?? fatal_bug("a node of another item")
+    }
+
+    // ` L:C` of the main token of a node of `item`.
+    fn at_node(self: &mut Writer, item: ItemId, offset: u32) Stop!void {
+        let node = self.node(item, offset)
+        let tok = self.syn.main_token(node)
+        self.at(self.syn.tree.token_start(tok))
+    }
+
+    // ` L:C` of a token of `item`.
+    fn at_tok(self: &mut Writer, item: ItemId, offset: u32) Stop!void {
+        let base = (self.syn.items().get(item.raw() as usize) ?? return Ok()).first_tok
+        let tok = Tok.try_from(base.raw() + offset) ?? base
+        self.at(self.syn.tree.token_start(tok))
+    }
+
+    // The path of an entry below the module.
+    fn path(self: &mut Writer, id: EntryId) Stop!void {
+        var chain = List(EntryId).init(self.alloc)
+        defer chain.deinit()
+        var at: ?EntryId = Some(id)
+        while at is Some(found) {
+            chain.push(found)?
+            at = self.index.entry(found).parent
+        }
+        var first = true
+        while chain.pop() is Some(found) {
+            if not first { self.put(".")? }
+            first = false
+            let segment = self.index.entry(found).segment
+            self.put(self.symbols.text(segment.name))?
+            if segment.kind == SegmentKind.Unnamed {
+                self.put("#")?
+                self.number(segment.index)?
+            }
+        }
+        Ok()
+    }
+}
+
+fn kind_word(kind: EntryKind) []u8 {
+    match kind {
+        .Fn => "fn",
+        .Const => "const",
+        .Family => "family",
+        .ExternFn => "extern fn",
+        .Test => "test",
+        .Bench => "bench",
+        .Fuzz => "fuzz",
+        .Closure => "closure",
+        .LocalConst => "local const",
+        .TypeBody => "type body",
+    }
+}
+
+fn vis_word(vis: Vis) []u8 {
+    match vis {
+        .Private => "",
+        .Pub => " pub",
+        .Package => " pub(package)",
+        .Test => " pub(test)",
+    }
+}
+
+/// Appends the text form of `index` (whose syntax is `syn`) to `out`.
+pub fn dump_index(
+    alloc: Allocator,
+    index: &FileIndex,
+    syn: Syntax,
+    symbols: &Symbols,
+    out: &mut List(u8),
+) Stop!void {
+    var w = Writer { index, syn, symbols, alloc, out }
+    header(&mut w)?
+    for (i, entry) in index.entries().enumerate() {
+        let id = EntryId.try_from(i.truncate(u32)) ?? return Err(.Bug)
+        w.put("decl ")?
+        w.path(id)?
+        w.put(" ")?
+        w.put(kind_word(entry.kind))?
+        w.put(vis_word(entry.vis))?
+        if entry.duplicate { w.put(" duplicate")? }
+        w.put(" ")?
+        w.at_tok(entry.item, entry.name_tok)?
+        w.put("\n")?
+    }
+    bodies(&mut w)?
+    for i in 0..syn.items().len {
+        let item = ItemId.try_from(i.truncate(u32)) ?? return Err(.Bug)
+        item_scopes(&mut w, item)?
+    }
+    Ok()
+}
+
+fn header(w: &mut Writer) Stop!void {
+    if w.index.package_line() is Some(_) {
+        w.put("package ")?
+        dotted(w, w.index.package_path())?
+        w.put("\n")?
+    }
+    for found in w.index.imports() {
+        w.put("import ")?
+        if found.form == .Relative { w.put("relative ")? }
+        dotted(w, w.index.import_path(&found))?
+        if found.form == .Glob { w.put(".*")? }
+        if found.alias is Some(alias) {
+            w.put(" as ")?
+            w.put(w.symbols.text(alias))?
+        }
+        w.put("\n")?
+    }
+    for found in w.index.deferred() {
+        w.put(if found.kind == .Comptime { "deferred comptime " } else { "deferred macro " })?
+        let item = w.syn.items().get(found.item.raw() as usize) ?? return Err(.Bug)
+        w.at(w.syn.tree.token_start(item.first_tok))?
+        w.put("\n")?
+    }
+    Ok()
+}
+
+fn dotted(w: &mut Writer, path: []PathSeg) Stop!void {
+    for (i, seg) in path.enumerate() {
+        if i > 0 { w.put(".")? }
+        w.put(w.symbols.text(seg.name))?
+    }
+    Ok()
+}
+
+fn bodies(w: &mut Writer) Stop!void {
+    for (i, body) in w.index.bodies().enumerate() {
+        w.put("body ")?
+        w.put(
+            match body.kind {
+                .Struct => "struct",
+                .Enum => "enum",
+                .Union => "union",
+                .Interface => "interface",
+            },
+        )?
+        w.put(" ")?
+        match body.holder {
+            Some(id) => w.path(id)?,
+            None => w.put("(module)")?,
+        }
+        w.put(" ")?
+        w.at_node(body.item, body.node)?
+        w.put("\n")?
+        for found in w.index.members() {
+            if found.body.raw() as usize != i { continue }
+            w.put(if found.kind == .Field { "  field " } else { "  variant " })?
+            w.put(w.symbols.text(found.name))?
+            w.put(vis_word(found.vis))?
+            if found.mutable { w.put(" mut")? }
+            if found.duplicate { w.put(" duplicate")? }
+            w.put(" ")?
+            w.at_tok(body.item, found.name_tok)?
+            w.put("\n")?
+        }
+    }
+    Ok()
+}
+
+// `name@L:C` of a local.
+fn local_name(w: &mut Writer, item: ItemId, scopes: &ItemScopes, id: LocalId) Stop!void {
+    let found = scopes.local(id)
+    w.put(w.symbols.text(found.name))?
+    w.put("@")?
+    w.at_node(item, found.node)
+}
+
+fn local_word(found: &Local) []u8 {
+    match found.kind {
+        .Param => "param",
+        .ComptimeParam => "comptime param",
+        .Let => "let",
+        .Var => "var",
+        .Pattern => "pattern",
+        .Capture => "capture",
+        .ElseCapture => "else capture",
+        .LocalConst => "const",
+    }
+}
+
+fn item_scopes(w: &mut Writer, item: ItemId) Stop!void {
+    let scopes = w.index.scopes(item)
+    if scopes.locals.len == 0 and scopes.uses.len == 0 { return Ok() }
+    let found = w.syn.items().get(item.raw() as usize) ?? return Ok()
+    w.put("scopes of item ")?
+    w.at(w.syn.tree.token_start(found.first_tok))?
+    w.put("\n")?
+    for (i, scope) in scopes.scopes.enumerate() {
+        w.put("  scope ")?
+        w.number(i.truncate(u32))?
+        w.put(" ")?
+        w.put(scope_word(scope.kind))?
+        w.put(" ")?
+        let root = w.node(item, scope.last)
+        w.at(w.syn.tree.token_start(w.syn.tree.first_token(root)))?
+        if scope.parent is Some(parent) {
+            w.put(" in ")?
+            w.number(parent.raw())?
+        }
+        w.put("\n")?
+    }
+    for found in scopes.locals {
+        w.put("  local ")?
+        w.put(w.symbols.text(found.name))?
+        w.put(" ")?
+        w.put(local_word(&found))?
+        if found.mutable { w.put(" mut")? }
+        w.put(" ")?
+        w.at_node(item, found.node)?
+        w.put(" scope ")?
+        w.number(found.scope.raw())?
+        if found.outer is Some(outer) {
+            w.put(" outer ")?
+            local_name(w, item, &scopes, outer)?
+        }
+        if found.const_candidate { w.put(" const?")? }
+        w.put("\n")?
+    }
+    for found in scopes.uses {
+        w.put("  use ")?
+        w.at_node(item, found.node)?
+        w.put(" -> ")?
+        match found.binding {
+            Some(id) => local_name(w, item, &scopes, id)?,
+            None => w.put("-")?,
+        }
+        w.put("\n")?
+    }
+    Ok()
+}
+
+fn scope_word(kind: ScopeKind) []u8 {
+    match kind {
+        .Function => "function",
+        .Constant => "constant",
+        .Block => "block",
+        .Arm => "arm",
+        .Condition => "condition",
+        .Test => "test",
+        .Loop => "loop",
+        .Else => "else",
+    }
+}

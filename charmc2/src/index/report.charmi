@@ -1,0 +1,289 @@
+// index.report: the diagnostics of the module graph, with the texts the installed compiler writes.
+//
+// Exports, each imported by name (`import index.report.not_found`): `Pending`, `not_found`,
+// `relative_import`, `is_package`, `not_regular`, `shadowed`, `case_clash`, `package_mismatch`,
+// `conflicting_import`, `search_path`.
+//
+// Each function builds one diagnostic in `alloc`.  The texts were observed on the installed
+// compiler, except where a doc comment says "not producible": there the text is this
+// directory's choice.
+
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import index.lookup.RootSpec
+import source.span.Span
+
+/// A diagnostic of the graph waiting for `finish`, which orders them by the importing module and
+/// the import, and keeps one of those that share a `once` key.
+pub const Pending = struct {
+    /// The module whose import it is at.
+    pub module: u32,
+    /// The import's order in its file; the `package` line and declarations count as 0.
+    pub at_import: u32,
+    /// When set, only the first of the diagnostics with this key is reported.
+    pub once: ?u64,
+    /// The diagnostic.
+    pub diagnostic: Diagnostic,
+}
+
+/// The search path of a view, as the N0201 messages write it: "`src`, `dep/src` (package `dep`)
+/// and `std` (standard library, `std.*`)".  A dependency's own roots, unmounted in its own view,
+/// are named by `viewer`.
+pub fn search_path(alloc: Allocator, roots: []RootSpec, viewer: []u8) Stop!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for (i, root) in roots.enumerate() {
+        if i > 0 { out.extend_from_slice(if i + 1 == roots.len { " and " } else { ", " })? }
+        out.push(b'`')?
+        out.extend_from_slice(root.dir)?
+        out.push(b'`')?
+        match root.kind {
+            .Dependency => {
+                out.extend_from_slice(" (package `")?
+                out.extend_from_slice(if root.mount.len > 0 { root.mount } else { viewer })?
+                out.extend_from_slice("`)")?
+            },
+            .Std => out.extend_from_slice(" (standard library, `std.*`)")?,
+            .Own | .Tests | .SearchPath | .Extra => {},
+        }
+    }
+    Ok(out)
+}
+
+/// N0201: a module found on no root.  `help` is chosen by the caller.
+pub fn not_found(
+    alloc: Allocator,
+    at: Span,
+    written: []u8,
+    roots: []u8,
+    help: []u8,
+    note: ?[]u8,
+) Diagnostic {
+    let message = message_of(
+        alloc,
+        fmt("cannot find module `{}` on the search path ({})", written, roots).to_string(alloc),
+    )
+    var b = Builder.init(alloc, Code.ModuleNotFound, Pos.Abs(at), "module not found", message)
+    if note is Some(line) { b.note(line) }
+    b.help(help)
+    b.finish()
+}
+
+/// N0201: `import ./a` or `import ../a`.  `spelled` is the path as written, `help` the caller's.
+pub fn relative_import(
+    alloc: Allocator,
+    at: Span,
+    spelled: []u8,
+    help: []u8,
+    note: ?[]u8,
+) Diagnostic {
+    let message = message_of(
+        alloc,
+        fmt("relative imports were removed: `import {}`", spelled).to_string(alloc),
+    )
+    var b = Builder.init(alloc, Code.ModuleNotFound, Pos.Abs(at), "relative import", message)
+    if note is Some(line) { b.note(line) }
+    b.help(help)
+    b.finish()
+}
+
+/// N0201: a package directory where a module was asked for.  `has_mod` when the directory holds
+/// a `mod.charmi` (once the name of a directory's module).
+pub fn is_package(
+    alloc: Allocator,
+    at: Span,
+    written: []u8,
+    dir: []u8,
+    has_mod: bool,
+    note: ?[]u8,
+) Diagnostic {
+    let message = message_of(
+        alloc,
+        fmt("`{}` is a package (the directory `{}`), not a module", written, dir).to_string(alloc),
+    )
+    var b = Builder.init(alloc, Code.ModuleNotFound, Pos.Abs(at), "a package", message)
+    if note is Some(line) { b.note(line) }
+    let help = if has_mod {
+        message_of(
+            alloc,
+            fmt(
+                "`mod.charmi` no longer names its directory: move `{}/mod.charmi` to `{}.charmi` to make it module `{}` (spec 7.6)",
+                dir,
+                dir,
+                written,
+            ).to_string(alloc),
+        )
+    } else {
+        message_of(
+            alloc,
+            fmt(
+                "import one of its modules (`import {}.name`) or all of them (`import {}.*`)",
+                written,
+                written,
+            ).to_string(alloc),
+        )
+    }
+    b.help(help)
+    b.finish()
+}
+
+/// N0201: the module's name is in its directory but is not a file that can be read.
+pub fn not_regular(alloc: Allocator, at: Span, written: []u8, file: []u8, note: ?[]u8) Diagnostic {
+    let message = message_of(
+        alloc,
+        fmt("cannot find module `{}`: `{}` is not a regular file", written, file).to_string(alloc),
+    )
+    var b = Builder.init(alloc, Code.ModuleNotFound, Pos.Abs(at), "not a module file", message)
+    if note is Some(line) { b.note(line) }
+    b.help("a module is a file `name.charmi`; a directory is a package")
+    b.finish()
+}
+
+/// N0205: a module that an earlier root holds too.
+pub fn shadowed(
+    alloc: Allocator,
+    at: Span,
+    written: []u8,
+    hidden: []u8,
+    winner: []u8,
+    first_root: []u8,
+    later_root: []u8,
+) Diagnostic {
+    let message = message_of(
+        alloc,
+        fmt("module `{}` in `{}` is shadowed by `{}`", written, hidden, winner).to_string(alloc),
+    )
+    var b = Builder.init(alloc, Code.ShadowedModule, Pos.Abs(at), "resolved to the first", message)
+    b.note(
+        message_of(
+            alloc,
+            fmt(
+                "the first source root containing a module wins: `{}` comes before `{}` on the search path, and `{}` is not compiled",
+                first_root,
+                later_root,
+                hidden,
+            ).to_string(alloc),
+        ),
+    )
+    b.help("rename one of the modules, or remove the root that should not provide it")
+    b.finish()
+}
+
+/// N0206: two names of one directory that differ only in case.  `first_is_module` when `first` is
+/// a module file.  The text for two directories is not producible on the installed compiler (it
+/// reports the module-and-directory case); this one names both as paths.
+pub fn case_clash(
+    alloc: Allocator,
+    at: Span,
+    first: []u8,
+    second: []u8,
+    first_is_module: bool,
+) Diagnostic {
+    let message = if first_is_module {
+        message_of(
+            alloc,
+            fmt("module file `{}` and `{}` differ only in case", first, second).to_string(alloc),
+        )
+    } else {
+        message_of(alloc, fmt("`{}` and `{}` differ only in case", first, second).to_string(alloc))
+    }
+    var b = Builder.init(
+        alloc,
+        Code.CaseOnlyNameDifference,
+        Pos.Abs(at),
+        "case-only clash",
+        message,
+    )
+    b.note(
+        "a case-insensitive file system (macOS, Windows) cannot hold both, so the package cannot be checked out there",
+    )
+    b.help("rename one of them")
+    b.finish()
+}
+
+const DIRECTLY_UNDER_ROOT_HELP: []u8 =
+    "remove the `package` line: files directly under a source root have no package (spec 7.6)"
+
+/// N0202: a `package` line that does not name the file's directory below its root.  `dir` is the
+/// package the file is in (dotted), empty for a file directly under its root `root`.
+pub fn package_mismatch(
+    alloc: Allocator,
+    at: Span,
+    written: []u8,
+    file: []u8,
+    dir: []u8,
+    root: []u8,
+) Diagnostic {
+    let (message, help) = if dir.len == 0 {
+        (
+            message_of(
+                alloc,
+                fmt(
+                    "`package {}` does not match the directory of `{}`: it is directly under the source root `{}`",
+                    written,
+                    file,
+                    root,
+                ).to_string(alloc),
+            ),
+            DIRECTLY_UNDER_ROOT_HELP,
+        )
+    } else {
+        (
+            message_of(
+                alloc,
+                fmt(
+                    "`package {}` does not match the directory of `{}`: it is in package `{}`",
+                    written,
+                    file,
+                    dir,
+                ).to_string(alloc),
+            ),
+            message_of(
+                alloc,
+                fmt(
+                    "write `package {}`, or move the file to the directory of package `{}` (spec 7.6)",
+                    dir,
+                    written,
+                ).to_string(alloc),
+            ),
+        )
+    }
+    var b = Builder.init(alloc, Code.PackagePathMismatch, Pos.Abs(at), "wrong package", message)
+    b.help(help)
+    b.finish()
+}
+
+/// N0203: an import that binds `name`, which an earlier import (or, with `declaration`, a
+/// module-level declaration at `other`) binds to something else.
+pub fn conflicting_import(
+    alloc: Allocator,
+    at: Span,
+    other: Span,
+    name: []u8,
+    declaration: bool,
+) Diagnostic {
+    let message = if declaration {
+        message_of(
+            alloc,
+            fmt("the import of `{}` conflicts with the declaration of `{}`", name, name).to_string(
+                alloc,
+            ),
+        )
+    } else {
+        message_of(
+            alloc,
+            fmt("the import of `{}` conflicts with another import of `{}`", name, name).to_string(
+                alloc,
+            ),
+        )
+    }
+    let here = message_of(alloc, fmt("`{}` imported here", name).to_string(alloc))
+    var b = Builder.init(alloc, Code.ConflictingImport, Pos.Abs(at), here, message)
+    b.label(Pos.Abs(other), message_of(alloc, fmt("`{}` also bound here", name).to_string(alloc)))
+    b.help("use `as` to import it under another name")
+    b.finish()
+}
