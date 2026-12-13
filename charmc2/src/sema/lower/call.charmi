@@ -1,0 +1,275 @@
+// sema.lower.call: calls, aggregates, and the placeholders of a template's pre-check.
+//
+// Exports, each imported by name (`import sema.lower.call.call`): `call`, `aggregate`,
+// `placeholder`, `call_dst`.
+//
+// A call's operands are lowered left to right (`sema.lower.order`): the callee value first for
+// a `Value` callee, then the arguments, the receiver being the first.  What each callee becomes:
+//
+//   Fn        `call @f (..)`; when the first argument is a closure whose function is `f`, an
+//             indirect call through the closure: `call move %c (..)` or `call copy %r (..)`
+//             with `%r` the closure's reference
+//   Value     `call copy %f (..)`
+//   View      `call view.slot (..)`, the view first
+//   Op        the intrinsic instruction
+//   Intrinsic as the row of `sema.builtin.intrinsics` says: its instruction, or `unreachable`
+//             after the arguments (a row folded to a constant or answered by the host never
+//             reaches lowering)
+//   Builtin   `@tag_of` is a `discriminant` (every other runtime builtin was written out by the
+//             checker; a compile-time one never reaches lowering)
+//   Inline    `sema.lower.inline`
+//   Bound, Duck
+//             (template) an indirect call through a constant function value whose type is made
+//             from the operands' types; the pre-check reads only the operands' linearity
+//
+// The result goes into the destination; a discarded result of a type that is not linear has no
+// destination, and a call whose result is `never` ends its block.  A spawning call names its
+// stack size when the argument is a constant, and the closure body it starts.
+
+import cir.ids.PlaceId
+import cir.inst.Aggregate as CirAggregate
+import cir.inst.AggregateKind
+import cir.inst.Call as CirCall
+import cir.inst.Callee as CirCallee
+import cir.inst.Cast
+import cir.inst.Discriminant
+import cir.inst.Intrinsic as CirIntrinsic
+import cir.inst.IntrinsicOp
+import cir.inst.Operand
+import cir.inst.Spawn as CirSpawn
+import cir.inst.Terminator
+import sema.builtin.intrinsic_rows
+import sema.lower.expr
+import sema.lower.inline
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Dst
+import sema.lower.lowerer.Lowerer
+import sema.lower.order
+import sema.lower.order.Naming
+import sema.tt.ids.NodeId
+import sema.tt.node.Aggregate
+import sema.tt.node.Call
+import sema.tt.node.Spawn
+import types.key.FnKey
+import types.key.FnValue
+import types.key.NEVER
+import types.key.Param
+import types.key.U32
+import types.key.VOID
+import types.key.ValueId
+
+/// `callee(args..)` into `dst`.
+pub fn call(l: &mut Lowerer, n: NodeId, c: Call, dst: Dst) Deep!void {
+    match c.callee {
+        .Fn(function) => {
+            if closure_call(l, function, c.args)? {
+                return indirect(l, n, c, c.args, dst)
+            }
+            direct(l, n, c, .Direct(function), dst)
+        },
+        .Value(callee) => {
+            defer var nodes = List(NodeId).init(l.ctx.alloc())
+            nodes.push(callee)?
+            for arg in c.args { nodes.push(arg)? }
+            indirect(l, n, c, nodes.as_slice(), dst)
+        },
+        .View(method) => direct(l, n, c, .Method(method), dst),
+        .Op(op) => intrinsic(l, n, c.args, op, dst),
+        .Intrinsic(which) => match intrinsic_rows.row(which).lowering {
+            .Op(op) => intrinsic(l, n, c.args, op, dst),
+            .Unreachable => {
+                defer var args = List(Operand).init(l.ctx.alloc())
+                order.operands(l, c.args, argument_naming(), &mut args)?
+                Ok(l.end(Terminator.Unreachable, l.span(n)?)?)
+            },
+            .Const => Err(l.bug("lower: an intrinsic the checker folds to a constant")),
+            .Host => Err(l.bug("lower: an intrinsic the host answers is a `Fn` callee")),
+        },
+        .Builtin(builtin) => {
+            if builtin == .TagOf { return tag_of(l, n, c.args, dst) }
+            if builtin.row().comptime_only {
+                return Err(l.bug("lower: a compile-time builtin reached lowering"))
+            }
+            Err(l.unimplemented("lower: this runtime builtin as a call"))
+        },
+        .Inline(row) => inline.inline(l, n, c.args, row, dst),
+        .Bound(_) | .Duck(_) => placeholder(l, n, c.args, dst),
+    }
+}
+
+/// The value of `Aggregate` node `n` into `dst`.
+pub fn aggregate(l: &mut Lowerer, n: NodeId, a: Aggregate, dst: Dst) Deep!void {
+    let alloc = l.ctx.alloc()
+    defer var nodes = List(NodeId).init(alloc)
+    defer var slots = List(u32).init(alloc)
+    for part in a.parts {
+        nodes.push(part.value)?
+        slots.push(part.slot)?
+    }
+    let role = match a.kind {
+        .Struct | .Union => order.Role.Field,
+        .Tuple | .Array => order.Role.Element,
+        .Case(_) => order.Role.Argument,
+        .Closure(_) => order.Role.Capture,
+    }
+    let naming = Naming { role, ty: l.tree.ty(n), slots: slots.as_slice() }
+    defer var evaluated = List(Operand).init(alloc)
+    order.operands(l, nodes.as_slice(), naming, &mut evaluated)?
+    // The operands in slot order, as CIR lists them.
+    defer var args = List(Operand).init(alloc)
+    for _ in a.parts { args.push(.Const(l.void_value()?))? }
+    for i in 0..a.parts.len {
+        let slot = a.parts[i].slot as usize
+        let value = *(evaluated.get(i) ?? continue)
+        let position: usize = if a.kind is .Union { 0 } else { slot }
+        if args.get_mut(position) is Some(at) { *at = value }
+    }
+    let kind = match a.kind {
+        .Struct => AggregateKind.Struct,
+        .Tuple => AggregateKind.Tuple,
+        .Array => AggregateKind.Array,
+        .Case(variant) => AggregateKind.Case(variant),
+        .Union => AggregateKind.Union(if a.parts.get(0) is Some(part) { part.slot } else { 0 }),
+        .Closure(_) => AggregateKind.Closure,
+    }
+    if dst is .Discard and not l.types.is_linear(l.ctx, l.tree.ty(n))? { return Ok() }
+    let at = expr.dst_place(l, n, dst)?
+    let inst = CirAggregate { dst: at, kind, args: l.keep_operands(args.as_slice())? }
+    let id = l.push(.Aggregate(inst), l.span(n)?)?
+    for i in 0..a.parts.len {
+        let index: u32 = if a.kind is .Union { 0 } else { a.parts[i].slot }
+        l.operand_span(id, index, a.parts[i].value)?
+    }
+    Ok()
+}
+
+/// (Template) a member of a parameter's type, called with `bases` as its operands: an indirect
+/// call through a constant function value of the operands' types, which no code ever runs.
+pub fn placeholder(l: &mut Lowerer, n: NodeId, bases: []NodeId, dst: Dst) Deep!void {
+    let alloc = l.ctx.alloc()
+    defer var params = List(Param).init(alloc)
+    for base in bases { params.push(Param { ty: l.tree.ty(base), escape: .May })? }
+    let key = FnKey {
+        params: params.as_slice(),
+        result: l.tree.ty(n),
+        conv: .Charmi,
+        variadic: false
+    }
+    let fn_type = l.types.pool.intern_type(l.ctx, l.types.decls, .Fn(key))?
+    let own = l.tree.body(l.body).name
+    let .Fn(template) = l.types.pool.value_key(own) else {
+        return Err(l.bug("lower: a body whose name is no function"))
+    }
+    let value = FnValue { ty: fn_type, target: template.target }
+    let target = l.types.pool.intern_value(l.ctx, l.types.decls, .Fn(value))?
+    defer var args = List(Operand).init(alloc)
+    order.operands(l, bases, argument_naming(), &mut args)?
+    let kept = l.keep_operands(args.as_slice())?
+    emit(l, n, .Indirect(.Const(target)), kept, bases, None, dst)
+}
+
+/// Where a call's result goes: `None` for a discarded result that need not be consumed, and
+/// always inside a deferred group, whose call has no destination.
+pub fn call_dst(l: &mut Lowerer, n: NodeId, dst: Dst) Deep!?PlaceId {
+    if l.group is Some(_) { return Ok(None) }
+    let ty = l.tree.ty(n)
+    if dst is .Discard and (ty == VOID or ty == NEVER or not l.types.is_linear(l.ctx, ty)?) {
+        return Ok(None)
+    }
+    Ok(Some(expr.dst_place(l, n, dst)?))
+}
+
+fn argument_naming() Naming { Naming { role: .Argument, ty: VOID, slots: &[] } }
+
+// True when `function` is the function of the closure that is the first argument.
+fn closure_call(l: &Lowerer, function: ValueId, args: []NodeId) Deep!bool {
+    let first = args.get(0) ?? return Ok(false)
+    let closure = l.types.closure_of(l.ctx, l.tree.ty(*first))? ?? return Ok(false)
+    Ok(closure.function == function)
+}
+
+// A call whose callee is the first of `nodes`, the arguments the rest.
+fn indirect(l: &mut Lowerer, n: NodeId, c: Call, nodes: []NodeId, dst: Dst) Deep!void {
+    defer var operands = List(Operand).init(l.ctx.alloc())
+    order.operands(l, nodes, argument_naming(), &mut operands)?
+    let all = l.keep_operands(operands.as_slice())?
+    let callee = all.get(0) ?? return Err(l.bug("lower: an indirect call without a callee"))
+    let args = all.slice(1, all.len) ?? &[]
+    emit(l, n, .Indirect(*callee), args, nodes, c.spawn, dst)
+}
+
+fn direct(l: &mut Lowerer, n: NodeId, c: Call, callee: CirCallee, dst: Dst) Deep!void {
+    defer var operands = List(Operand).init(l.ctx.alloc())
+    order.operands(l, c.args, argument_naming(), &mut operands)?
+    let kept = l.keep_operands(operands.as_slice())?
+    emit(l, n, callee, kept, c.args, c.spawn, dst)
+}
+
+// The call instruction; `nodes` are the operands' nodes in the order of `Inst.operands`.
+fn emit(
+    l: &mut Lowerer,
+    n: NodeId,
+    callee: CirCallee,
+    args: []Operand,
+    nodes: []NodeId,
+    spawn: ?Spawn,
+    dst: Dst,
+) Deep!void {
+    let spawned = if spawn is Some(s) { Some(spawn_of(l, s, nodes, callee)?) } else { None }
+    let at = call_dst(l, n, dst)?
+    let span = if l.group is Some(group) { Some(group) } else { l.span(n)? }
+    let inst = CirCall { dst: at, callee, args, in_unsafe: l.unsafe_depth > 0, spawn: spawned }
+    let id = l.push(.Call(inst), span)?
+    for i in 0..nodes.len { l.operand_span(id, i.truncate(u32), nodes[i])? }
+    if l.tree.ty(n) == NEVER { l.end(Terminator.Unreachable, span)? }
+    Ok()
+}
+
+// The stack size and the closure body a spawning call names.
+fn spawn_of(l: &mut Lowerer, s: Spawn, nodes: []NodeId, callee: CirCallee) Deep!CirSpawn {
+    // `nodes` holds the callee first for an indirect call; the argument numbers count from the
+    // first argument.
+    let skip: usize = if callee is .Indirect(_) { 1 } else { 0 }
+    var stack: ?u64 = None
+    if nodes.get(skip + s.stack as usize) is Some(arg) and l.tree.node(*arg) is .Const(c) {
+        if l.types.pool.value_key(c.value) is .Int(value) { stack = Some(value.bits.truncate(u64)) }
+    }
+    let closure = nodes.get(skip + s.closure as usize)
+        ?? return Err(l.bug("lower: a spawn whose closure is not an argument"))
+    var ty = l.tree.ty(*closure)
+    if l.types.key(ty) is .Ref(reference) { ty = reference.to }
+    let body = l.tree.closure_body(ty)
+        ?? return Err(l.unimplemented("lower: a spawn of a closure made elsewhere"))
+    Ok(CirSpawn { kind: s.kind, stack, body: l.tree.body(body).name })
+}
+
+fn intrinsic(l: &mut Lowerer, n: NodeId, nodes: []NodeId, op: IntrinsicOp, dst: Dst) Deep!void {
+    defer var args = List(Operand).init(l.ctx.alloc())
+    order.operands(l, nodes, argument_naming(), &mut args)?
+    let at = call_dst(l, n, dst)?
+    let span = l.span(n)?
+    let id = l.push(
+        .Intrinsic(CirIntrinsic { dst: at, op, args: l.keep_operands(args.as_slice())? }),
+        span,
+    )?
+    for i in 0..nodes.len { l.operand_span(id, i.truncate(u32), nodes[i])? }
+    if l.tree.ty(n) == NEVER { l.end(Terminator.Unreachable, span)? }
+    Ok()
+}
+
+// `@tag_of(v)`: the variant's index, read from the place `v` names or from a temporary.
+fn tag_of(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let arg = *(args.get(0) ?? return Err(l.bug("lower: `@tag_of` without its argument")))
+    let of = inline.place_of_operand(l, arg)?
+    if dst is .Discard { return Ok() }
+    let at = expr.dst_place(l, n, dst)?
+    if l.tree.ty(n) == U32 {
+        _ = l.push(.Discriminant(Discriminant { dst: at, of }), l.span(n)?)?
+        return Ok()
+    }
+    let tag = l.temp_place(U32)?
+    _ = l.push(.Discriminant(Discriminant { dst: tag, of }), l.span(n)?)?
+    let widen = Cast { dst: at, kind: .IntWiden, arg: .Copy(tag) }
+    _ = l.push(.Cast(widen), l.span(n)?)?
+    Ok()
+}

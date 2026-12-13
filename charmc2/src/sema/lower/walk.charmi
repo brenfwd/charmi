@@ -1,0 +1,208 @@
+// sema.lower.walk: the children of a node, and the locals a subtree names or changes.
+//
+// Exports, each imported by name (`import sema.lower.walk.children`): `children`, `root_local`,
+// `Touch`, `touches`, `find_touch`.
+//
+// Lowering walks a tree by its kinds; this module walks it blindly, for the questions the order
+// of evaluation asks about whole operands (`sema.lower.order`): which locals an operand names,
+// and which it changes.  A node CHANGES a local when it borrows a place rooted at it mutably
+// (`&mut`, a reserved argument borrow, a mutable raw address or slice) or assigns to one.  The
+// walk is iterative: an operand may be as deep as any tree.  A decision's places and leaf
+// bindings are rooted at its site's subject, which is never an operand's local: they are not
+// walked.
+
+import base.stop.Stop
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.tree.Tree
+
+/// What `touches` and `find_touch` look for.
+pub const Touch = enum(u8) {
+    /// Any `Local` node of the local.
+    Names,
+    /// A borrow, raw address or assignment that can change it.
+    Changes,
+}
+
+/// Appends the children of node `n` to `out`, in the order they are evaluated.
+// fmt-allow: too-long-fn one arm per node kind
+pub fn children(tree: &Tree, n: NodeId, out: &mut List(NodeId)) Stop!void {
+    match tree.node(n) {
+        .Local(_) |
+            .Capture(_) |
+            .Static(_) |
+            .Const(_) |
+            .BoundConst(_) |
+            .Continue(_) |
+            .InComptime |
+            .Unavailable |
+            .Error => {},
+        .Field(v) => out.push(v.base)?,
+        .Payload(v) => out.push(v.base)?,
+        .Index(v) => {
+            out.push(v.base)?
+            out.push(v.index)?
+        },
+        .Deref(v) => out.push(v.base)?,
+        .Temp(v) => out.push(v)?,
+        .Load(v) => out.push(v.place)?,
+        .Borrow(v) => out.push(v.place)?,
+        .RawAddr(v) => out.push(v.place)?,
+        .SliceOf(v) => {
+            out.push(v.place)?
+            push_some(out, v.lo)?
+            push_some(out, v.hi)?
+        },
+        .Len(v) => out.push(v)?,
+        .Unary(v) => out.push(v.operand)?,
+        .Binary(v) => {
+            out.push(v.lhs)?
+            out.push(v.rhs)?
+        },
+        .And(v) | .Or(v) => {
+            out.push(v.lhs)?
+            out.push(v.rhs)?
+        },
+        .Convert(v) => out.push(v.operand)?,
+        .Call(v) => {
+            if v.callee is .Value(callee) { out.push(callee)? }
+            for arg in v.args { out.push(arg)? }
+        },
+        .ViewConst(v) => out.push(v.view)?,
+        .DuckMember(v) => push_some(out, v.base)?,
+        .Aggregate(v) => for part in v.parts { out.push(part.value)? },
+        .Repeat(v) => out.push(v)?,
+        .Block(v) => {
+            for stmt in v.stmts { out.push(stmt)? }
+            push_some(out, v.tail)?
+        },
+        .If(v) => {
+            out.push(v.cond)?
+            out.push(v.then)?
+            push_some(out, v.otherwise)?
+        },
+        .Test(v) => out.push(v.scrutinee)?,
+        .Match(v) => {
+            out.push(v.scrutinee)?
+            for arm in v.arms { out.push(arm.body)? }
+        },
+        .Loop(v) => out.push(v.body)?,
+        .ForRange(v) => {
+            out.push(v.lo)?
+            out.push(v.hi)?
+            out.push(v.body)?
+        },
+        .Break(v) => push_some(out, v.value)?,
+        .Return(v) => push_some(out, v)?,
+        .Try(v) => {
+            out.push(v.operand)?
+            out.push(v.exit)?
+        },
+        .OrElse(v) => {
+            out.push(v.operand)?
+            out.push(v.alt)?
+        },
+        .Let(v) => out.push(v.init)?,
+        .LetPat(v) => {
+            out.push(v.scrutinee)?
+            push_some(out, v.otherwise)?
+        },
+        .Assign(v) => {
+            out.push(v.place)?
+            out.push(v.value)?
+        },
+        .AssignOp(v) => {
+            out.push(v.place)?
+            out.push(v.value)?
+        },
+        .Defer(v) => out.push(v.body)?,
+    }
+    Ok()
+}
+
+/// The local place `n` is rooted at, through fields, payloads, elements and dereferences;
+/// `None` for a place rooted at a capture, a constant object or a temporary.
+pub fn root_local(tree: &Tree, n: NodeId) ?LocalId {
+    var at = n
+    loop {
+        match tree.node(at) {
+            .Local(id) => return Some(id),
+            .Field(v) => { at = v.base },
+            .Payload(v) => { at = v.base },
+            .Index(v) => { at = v.base },
+            .Deref(v) => { at = v.base },
+            _ => return None,
+        }
+    }
+}
+
+/// The bits of the locals the subtree of `n` names (`Names`) or changes (`Changes`): local `x`
+/// is bit `x mod 64`, so a bit set may be another local's; `find_touch` says for sure.
+pub fn touches(tree: &Tree, n: NodeId, stack: &mut List(NodeId)) Stop!(u64, u64) {
+    var names: u64 = 0
+    var changes: u64 = 0
+    stack.clear()
+    stack.push(n)?
+    while stack.pop() is Some(at) {
+        match tree.node(at) {
+            .Local(id) => { names |= bit(id) },
+            _ => if changed(tree, at) is Some(id) { changes |= bit(id) },
+        }
+        children(tree, at, stack)?
+    }
+    Ok((names, changes))
+}
+
+/// The first node, in the order of evaluation, of the subtree of `n` that touches `local` as
+/// `touch` says.
+pub fn find_touch(
+    tree: &Tree,
+    n: NodeId,
+    local: LocalId,
+    touch: Touch,
+    stack: &mut List(NodeId),
+) Stop!?NodeId {
+    stack.clear()
+    stack.push(n)?
+    while stack.pop() is Some(at) {
+        let hit = match touch {
+            .Names => match tree.node(at) {
+                .Local(id) => id == local,
+                _ => false,
+            },
+            .Changes => changed(tree, at) == Some(local),
+        }
+        if hit { return Ok(Some(at)) }
+        // The children go on the stack last first, so the first is taken next.
+        var low = stack.len()
+        children(tree, at, stack)?
+        var high = stack.len()
+        while high > low + 1 {
+            high -= 1
+            _ = stack.swap(low, high)
+            low += 1
+        }
+    }
+    Ok(None)
+}
+
+/// The bit of `local` in a mask of `touches`.
+pub fn bit(local: LocalId) u64 { 1u64 << (local.raw() % 64) }
+
+// The local node `n` changes, when it is a mutable borrow, a mutable raw address or slice, or an
+// assignment of a place rooted at a local.
+fn changed(tree: &Tree, n: NodeId) ?LocalId {
+    match tree.node(n) {
+        .Borrow(v) => if v.kind != .Shared { root_local(tree, v.place) } else { None },
+        .RawAddr(v) => if v.mutable { root_local(tree, v.place) } else { None },
+        .SliceOf(v) => if v.kind != .Shared { root_local(tree, v.place) } else { None },
+        .Assign(v) => root_local(tree, v.place),
+        .AssignOp(v) => root_local(tree, v.place),
+        _ => None,
+    }
+}
+
+fn push_some(out: &mut List(NodeId), n: ?NodeId) Stop!void {
+    if n is Some(id) { out.push(id)? }
+    Ok()
+}
