@@ -1,0 +1,78 @@
+// driver.session.roots: asking the roots of a check, in parallel.
+//
+// Exports, each imported by name (`import driver.session.roots.run_roots`): `run_roots`.
+//
+// One job per root, each with its own `Db` (a compute function never hands its `get`s to jobs it
+// spawns, so a root's job is where its reads are recorded).  A root asks its item's `body`, which
+// reads `checked` and `error_set` and lowers; whatever else the program needs is asked from there.
+// A job that stops for real cancels the session at once (see `driver.session.session`); the run
+// fails with the first real stop in root order, so the outcome does not depend on which job
+// stopped first in time.
+
+import base.stop.Stop
+import driver.session.base.Base
+import jobs.job.Job
+import jobs.pool.Pool
+import sema.queries.body.Body
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.query.db.Db
+import sema.query.engine.Engine
+import std.sync.Mutex
+
+// The first real stop of a run, by root.
+const FirstStop = struct {
+    at: usize,
+    stop: Stop,
+}
+
+/// Asks every root's `body` on `pool`, one job each.  Fails with the first real stop in root
+/// order, else `Cancelled` when the session was cancelled.
+pub fn run_roots(
+    pool: &mut Pool,
+    @noescape engine: &Engine(Host),
+    @noescape host: &Host,
+    @noescape base: &Base,
+    roots: []Item,
+) Stop!void {
+    let first = Mutex(?FirstStop).init(None)
+    // The jobs share the flag, not the base (whose scratch memory is the session thread's).
+    let cancel = &base.cancel
+    let ran = pool.run(void, fn |engine, host, cancel, roots, &first| (job: &Job) Stop!void {
+        job.scope(fn |engine, host, cancel, roots, &first| (s) Stop!void {
+            for (at, root) in roots.enumerate() {
+                s.spawn(fn |engine, host, cancel, at, root, &first| (job: &Job) Stop!void {
+                    let asked = ask(engine, host, job, root)
+                    if asked is Err(stop) {
+                        if stop != .Cancelled and stop != .Abandoned {
+                            cancel.store(true, .Release)
+                            note(&first, at, stop)
+                        }
+                    }
+                    asked
+                })?
+            }
+            Ok()
+        })
+    })
+    let found = first.into_inner()
+    if found is Some(real) { return Err(real.stop) }
+    ran
+}
+
+// Asks `root`'s body.
+fn ask(engine: &Engine(Host), host: &Host, job: &Job, root: Item) Stop!void {
+    let db = Db(Host).init(engine, host, job)?
+    defer db.finish()
+    _ = db.get(Body, root)?
+    Ok()
+}
+
+// Keeps `stop` of root `at` when no earlier root stopped for real.
+fn note(first: &Mutex(?FirstStop), at: usize, stop: Stop) void {
+    var held = first.lock()
+    defer held.unlock()
+    let slot = held.get_mut()
+    let earlier = if *slot is Some(kept) { kept.at < at } else { false }
+    if not earlier { *slot = Some(FirstStop { at, stop }) }
+}

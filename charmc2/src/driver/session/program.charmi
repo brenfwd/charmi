@@ -1,0 +1,381 @@
+// driver.session.program: the program's files, indexes and module graph, kept across revisions.
+//
+// Exports, each imported by name (`import driver.session.program.Program`): `Program`.
+//
+// LOADING.  The graph says which modules are wanted; the program loads them wave by wave:
+//
+//   1. read each wanted module's file through the loader (on the session's thread: the loader is
+//      the caller's `dyn` view, so the input log sees every question in one order), add it to
+//      the file table;
+//   2. parse and index the wave's files in parallel (`driver.session.parse`);
+//   3. in the wave's order: give each file to the graph (`provide`, or `update` for an edit),
+//      declare its entries' paths, add them to the `DeclMap`, hand the index to `Modules` and the
+//      tree to the `ItemSource`, and keep the file's problems.
+//
+// until no module is wanted.  The graph's diagnostics are made when a report asks
+// (`graph_problems`).  Module ids
+// follow the order of the waves, which the starts decide: nothing depends on the thread count.
+//
+// AN EDIT.  `edit(paths)` brings the program to the state a fresh load of the same files has:
+//   - a directory listing changed (`ModuleGraph.relist`): the graph starts again from its starts,
+//     and every module it reaches is read, parsed and indexed anew (a file whose bytes did not
+//     change keeps its `FileId`);
+//   - else each changed path that is a loaded module's file and whose bytes changed becomes a new
+//     revision of the file (`Files.revise`), is parsed and indexed again and given to
+//     `ModuleGraph.update`; modules its imports now reach are loaded by the wave loop.
+// A module that the graph no longer reaches loses its entries in the `DeclMap`.  The trees of the
+// files no module is loaded from any more are evicted from the `ItemSource`; every other tree
+// stays.  Nothing here runs between the start and the end of a run of queries: the session calls
+// `edit` with `&mut`, between generations of the engine.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import driver.session.base.Base
+import driver.session.inputs.Inputs
+import driver.session.inputs.package_id
+import driver.session.parse.Batch
+import driver.session.parse.Made
+import driver.session.parse.free_made
+import driver.session.parse.parse_all
+import driver.session.sources.Source
+import driver.session.sources.Sources
+import index.decls.DeclMap
+import index.graph.ModuleGraph
+import index.modules.Modules
+import index.resolved.ModuleId
+import jobs.pool.Pool
+import sema.queries.host.Host
+import sema.queries.items.ItemSource
+import sema.queries.pending.Pending
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import source.loader.Loader
+import source.loader.content_key
+import std.mem
+import syntax.tree.Syntax
+
+/// How a file reaches the graph.
+const Feed = enum {
+    /// A module the graph handed out (`take_wanted`).
+    Provide,
+    /// A new revision of a loaded module's file.
+    Update,
+}
+
+/// The program's files, indexes and module graph.
+pub const Program = linear struct {
+    alloc: Allocator,
+    base: &Base,
+    inputs: &Inputs,
+    pub files: Files,
+    pub modules: Modules,
+    pub decl_map: DeclMap,
+    pub graph: ModuleGraph,
+    pub items: ItemSource,
+    pub sources: Sources,
+    /// Files whose trees may be evicted at the end of the edit.
+    retired: List(FileId),
+    /// The files of the wave being loaded.
+    batch: Batch,
+    /// Their modules, in the same order.
+    owners: List(ModuleId),
+
+    /// An empty program of `inputs`; nothing is read before `load`.
+    pub fn init(alloc: Allocator, base: &Base, inputs: &Inputs) Program {
+        Program {
+            alloc,
+            base,
+            inputs,
+            files: Files.init(alloc, Anchors.init(alloc)),
+            modules: Modules.init(alloc),
+            decl_map: DeclMap.init(alloc),
+            graph: ModuleGraph.init(
+                alloc,
+                base.messages.allocator(),
+                &base.decls,
+                &base.symbols,
+                inputs.packages,
+            ),
+            items: ItemSource.init(alloc),
+            sources: Sources.init(alloc),
+            retired: List(FileId).init(alloc),
+            batch: Batch.init(alloc),
+            owners: List(ModuleId).init(alloc),
+        }
+    }
+
+    /// Frees the program.
+    pub fn deinit(self: Program) void {
+        let Program {
+            alloc: _,
+            base: _,
+            inputs: _,
+            files,
+            modules,
+            decl_map,
+            graph,
+            items,
+            sources,
+            retired,
+            batch,
+            owners,
+        } = self
+        owners.deinit()
+        batch.deinit()
+        retired.deinit()
+        sources.deinit()
+        items.deinit()
+        graph.deinit()
+        decl_map.deinit()
+        modules.deinit()
+        files.deinit()
+    }
+
+    /// The host the queries of a run read, over this program and `pending`.
+    pub fn host(self: &Program, pending: &Pending) Host {
+        Host {
+            pool: &self.base.types,
+            decls: &self.base.decls,
+            symbols: &self.base.symbols,
+            files: &self.files,
+            modules: &self.modules,
+            decl_map: &self.decl_map,
+            graph: &self.graph,
+            settings: self.inputs.settings,
+            items: &self.items,
+            pending,
+            testing: self.inputs.testing,
+            facts: self.inputs.facts,
+        }
+    }
+
+    /// Loads the program from its starts: every module they reach, transitively.
+    pub fn load(self: &mut Program, @noescape pool: &mut Pool, loader: dyn &Loader) Stop!void {
+        let inputs = self.inputs
+        for start in inputs.files {
+            let pkg = package_id(start.pkg)?
+            if self.graph.add_file(pkg, start.path)? is None {
+                return Err(.Unimplemented)
+            }
+        }
+        for start in inputs.modules {
+            let pkg = package_id(start.pkg)?
+            _ = self.graph.add_module(pkg, start.path, loader)?
+        }
+        self.waves(pool, loader)
+    }
+
+    /// Brings the program to the state a fresh load of the files now behind `loader` has, after
+    /// the files `paths` changed (or were added or removed).
+    pub fn edit(
+        self: &mut Program,
+        @noescape pool: &mut Pool,
+        loader: dyn &Loader,
+        paths: [][]u8,
+    ) Stop!void {
+        if self.graph.relist(loader)? {
+            self.waves(pool, loader)?
+        } else {
+            self.revise(pool, loader, paths)?
+            self.waves(pool, loader)?
+        }
+        self.sweep()
+    }
+
+    // Loads the wanted modules, wave by wave, until none is wanted.
+    fn waves(self: &mut Program, @noescape pool: &mut Pool, loader: dyn &Loader) Stop!void {
+        var wave = List(ModuleId).init(self.alloc)
+        defer wave.deinit()
+        while self.graph.take_wanted(&mut wave)? > 0 {
+            for id in wave.as_slice() {
+                if self.base.cancelled() { return Err(.Cancelled) }
+                if self.read(id, loader)? is Some(file) { self.add_to_batch(id, file)? }
+            }
+            self.run_batch(pool, loader, .Provide)?
+        }
+        Ok()
+    }
+
+    // Adds the file of module `id` to the wave's batch.
+    fn add_to_batch(self: &mut Program, id: ModuleId, file: FileId) Stop!void {
+        self.owners.push(id)?
+        if self.batch.add(file) is Err(stop) {
+            _ = self.owners.pop()
+            return Err(stop)
+        }
+        Ok()
+    }
+
+    // Parses and indexes the batch, then gives its files to the graph as `feed` says.
+    fn run_batch(
+        self: &mut Program,
+        @noescape pool: &mut Pool,
+        loader: dyn &Loader,
+        feed: Feed,
+    ) Stop!void {
+        let ran = parse_all(
+            pool,
+            self.alloc,
+            self.base.messages.allocator(),
+            &self.files,
+            &self.batch,
+        )
+        let made = self.batch.take()
+        var owners = mem.replace(List(ModuleId), &mut self.owners, List(ModuleId).init(self.alloc))
+        defer owners.deinit()
+        let made = made?
+        if ran is Err(stop) {
+            free_made(made)
+            return Err(stop)
+        }
+        self.feed_all(owners.as_slice(), made, loader, feed)
+    }
+
+    // Reads the file of module `id` into the file table; `None` when it cannot be read (the
+    // graph is told).  A module loaded before keeps its file when the bytes are the same, and
+    // gets a new revision of it otherwise.
+    fn read(self: &mut Program, id: ModuleId, loader: dyn &Loader) Stop!?FileId {
+        let decl = self.graph.module(id).decl
+        let path = self.graph.file_path(id)
+        let bytes = match loader.read(self.alloc, path) {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                self.graph.unreadable(id, why)
+                return Ok(None)
+            },
+        }
+        defer bytes.deinit()
+        let Some(source) = self.sources.get(decl) else {
+            return Ok(Some(self.files.add(path, bytes.as_slice())?))
+        }
+        let old = source.file
+        if self.files.content_key(old).eql(&content_key(bytes.as_slice())) { return Ok(Some(old)) }
+        Ok(Some(self.files.revise(old, bytes.as_slice())?))
+    }
+
+    // Gives each file of `made` to the graph as `feed` says; `owners` are their modules, in the
+    // same order.
+    fn feed_all(
+        self: &mut Program,
+        owners: []ModuleId,
+        made: List(Made),
+        loader: dyn &Loader,
+        feed: Feed,
+    ) Stop!void {
+        var failed: ?Stop = None
+        var at: usize = 0
+        let rest = for one in made.drain() {
+            let owner = owners.get(at)
+            at += 1
+            match (failed, owner) {
+                (None, Some(id)) => {
+                    if self.feed(*id, one, loader, feed) is Err(stop) { failed = Some(stop) }
+                },
+                _ => {
+                    one.deinit()
+                    if failed is None { failed = Some(.Bug) }
+                },
+            }
+        }
+        rest.free_empty()
+        if failed is Some(stop) { return Err(stop) }
+        Ok()
+    }
+
+    // Gives the file of module `id` to the graph, then its entries to the tables.
+    fn feed(
+        self: &mut Program,
+        id: ModuleId,
+        made: Made,
+        loader: dyn &Loader,
+        feed: Feed,
+    ) Stop!void {
+        let (tree, index, problems) = made.into_parts()
+        errdefer tree.deinit()
+        errdefer index.deinit()
+        errdefer problems.deinit()
+        let file = tree.file
+        let decl = self.graph.module(id).decl
+        self.retire(decl)
+        let syn = Syntax.from(&tree, &self.files)
+        match feed {
+            .Provide => self.graph.provide(id, file, &index, syn, loader)?,
+            .Update => {
+                _ = self.graph.update(id, file, &index, syn, loader)?
+            },
+        }
+        let ids = index.declare(self.alloc, &self.base.decls, &self.base.symbols, decl)?
+        errdefer ids.deinit()
+        self.decl_map.add_file(&index, &ids)?
+        let names = index.names_fingerprint(syn, &self.base.symbols)
+        self.graph.record(id, index, names, &mut self.modules)?
+        self.items.provide(file, tree)?
+        self.sources.put(decl, Source { module: id, file, ids, problems })
+    }
+
+    // Forgets what the session kept of the file `module` was loaded from.
+    fn retire(self: &mut Program, module: DeclId) void {
+        let Some(source) = self.sources.take(module) else { return }
+        self.decl_map.remove_file(source.file, &source.ids)
+        // A full list only keeps a tree longer than needed.
+        _ = self.retired.push(source.file)
+        source.deinit()
+    }
+
+    // New revisions of the loaded files among `paths` whose bytes changed, given to the graph.
+    fn revise(
+        self: &mut Program,
+        @noescape pool: &mut Pool,
+        loader: dyn &Loader,
+        paths: [][]u8,
+    ) Stop!void {
+        var loaded = List(DeclId).init(self.alloc)
+        defer loaded.deinit()
+        self.sources.modules(&mut loaded)?
+        for decl in loaded.as_slice() {
+            let Some(source) = self.sources.get(decl) else { continue }
+            let id = source.module
+            let old = source.file
+            if not contains(paths, self.graph.file_path(id)) { continue }
+            let Some(file) = self.read(id, loader)? else { continue }
+            if file == old { continue }
+            self.add_to_batch(id, file)?
+        }
+        self.run_batch(pool, loader, .Update)
+    }
+
+    // Retires every module the graph no longer reaches, and evicts the trees of files no module
+    // is loaded from.
+    fn sweep(self: &mut Program) Stop!void {
+        var loaded = List(DeclId).init(self.alloc)
+        defer loaded.deinit()
+        self.sources.modules(&mut loaded)?
+        for decl in loaded.as_slice() {
+            let reached = match self.graph.find(decl) {
+                Some(id) => self.graph.module(id).state == .Loaded,
+                None => false,
+            }
+            if not reached { self.retire(decl) }
+        }
+        var gone = List(FileId).init(self.alloc)
+        defer gone.deinit()
+        for file in self.retired.as_slice() {
+            if not self.sources.holds_file(file) { gone.push(file)? }
+        }
+        self.retired.clear()
+        self.items.evict(gone.as_slice())
+    }
+
+    /// The module graph's diagnostics for this revision, into `out` (`ModuleGraph.finish`).
+    pub fn graph_problems(self: &mut Program, out: &mut Buf) Stop!void { self.graph.finish(out) }
+}
+
+// Whether `paths` holds `path`.
+fn contains(paths: [][]u8, path: []u8) bool {
+    for each in paths {
+        if each == path { return true }
+    }
+    false
+}

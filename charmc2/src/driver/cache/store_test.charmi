@@ -1,0 +1,124 @@
+// driver.cache.store_test: the local store against a real directory: entries round-trip, a
+// damaged or misfiled entry is a miss and is replaced, the limit removes the oldest entries.
+
+import base.hash.Fingerprint
+import driver.cache.cache.Kind
+import driver.cache.cache.NullCache
+import driver.cache.store.Store
+import std.fs.TempDir
+import std.testing
+
+// The key whose first byte is `n` and the rest zero: keys sort, and so do their paths, by `n`.
+fn key_of(n: u8) Fingerprint {
+    var bytes = [0u8] ** 16
+    bytes[0] = n
+    Fingerprint.from_bytes(&bytes)
+}
+
+// Whether `store` has no entry `kind`/`key`.
+fn misses(env: &Env, store: &Store, kind: Kind, key: Fingerprint) bool {
+    match store.get(env.allocator(), kind, key) {
+        Some(found) => {
+            found.deinit()
+            false
+        },
+        None => true,
+    }
+}
+
+// The store in `dir`, with `limit`.
+fn store_in(env: &Env, dir: &TempDir, limit: u64) !Store {
+    let path = dir.join(env.allocator(), "cache")?
+    defer path.deinit()
+    Ok(Store.init(env.fs(), env.allocator(), path.as_slice(), limit, 1)?)
+}
+
+// The file of the entry `kind`/`key` below `dir`.
+fn entry_file(env: &Env, dir: &TempDir, kind: Kind, key: Fingerprint) !List(u8) {
+    let hex = key.to_hex()
+    var path = dir.join(env.allocator(), "cache")?
+    errdefer path.deinit()
+    for part in [kind.dir(), hex.slice(0, 2) ?? "", &hex] {
+        path.push(b'/')?
+        path.extend_from_slice(part)?
+    }
+    Ok(path)
+}
+
+// Whether `store` gives back exactly `want` for `kind`/`key`.
+fn holds(env: &Env, store: &Store, kind: Kind, key: Fingerprint, want: []u8) bool {
+    let Some(got) = store.get(env.allocator(), kind, key) else { return false }
+    defer got.deinit()
+    got.as_slice() == want
+}
+
+test "an entry comes back as it was stored, under its kind and key only" (env: &Env, dir: TempDir) {
+    defer let store = store_in(env, &dir, 0)?
+    store.put(.Queries, key_of(200), "the table")
+    testing.expect(holds(env, &store, .Queries, key_of(200), "the table"))?
+    testing.expect(misses(env, &store, .Queries, key_of(201)))?
+    testing.expect(misses(env, &store, .Function, key_of(200)))?
+    store.put(.Queries, key_of(200), "a newer table")
+    testing.expect(holds(env, &store, .Queries, key_of(200), "a newer table"))?
+    testing.expect_eq(1u64, store.usage(.Queries).files)?
+}
+
+test "truncated, bit-flipped and misfiled entries are misses, removed, then replaced" (
+    env: &Env,
+    dir: TempDir,
+) {
+    defer let store = store_in(env, &dir, 0)?
+    let fs = env.fs()
+    defer let path = entry_file(env, &dir, .Queries, key_of(200))?
+    // Truncated.
+    store.put(.Queries, key_of(200), "0123456789")
+    let whole = fs.read_file(env.allocator(), path.as_slice())?
+    defer whole.deinit()
+    fs.write_file(path.as_slice(), whole.as_slice().slice(0, whole.len() - 3) ?? "")?
+    testing.expect(misses(env, &store, .Queries, key_of(200)))?
+    testing.expect(not fs.exists(path.as_slice()))?
+    // A flipped bit in the payload.
+    var flipped = List(u8).from_slice(env.allocator(), whole.as_slice())?
+    defer flipped.deinit()
+    let flip = flipped.pop() ?? 0
+    flipped.push(flip ^ 4)?
+    fs.write_file(path.as_slice(), flipped.as_slice())?
+    testing.expect(misses(env, &store, .Queries, key_of(200)))?
+    // Another key's entry copied to this key's place.
+    store.put(.Queries, key_of(201), "0123456789")
+    defer let other = entry_file(env, &dir, .Queries, key_of(201))?
+    let moved = fs.read_file(env.allocator(), other.as_slice())?
+    defer moved.deinit()
+    fs.write_file(path.as_slice(), moved.as_slice())?
+    testing.expect(misses(env, &store, .Queries, key_of(200)))?
+    // Stored again, it is whole.
+    store.put(.Queries, key_of(200), "0123456789")
+    testing.expect(holds(env, &store, .Queries, key_of(200), "0123456789"))?
+}
+
+test "over its limit, the store keeps the newest entries down to three quarters" (
+    env: &Env,
+    dir: TempDir,
+) {
+    // Each entry is 56 bytes of header and 100 of payload; the limit holds four.
+    defer let store = store_in(env, &dir, 4 * 156)?
+    let payload = [b'x'] ** 100
+    // Written in key order: entries with equal times are ordered by path, which is key order too.
+    for n in 0u8..6 { store.put(.Code, key_of(n), &payload) }
+    store.trim()
+    testing.expect_eq(3u64, store.usage(.Code).files)?
+    for n in 0u8..6 { testing.expect_eq(n < 3, misses(env, &store, .Code, key_of(n)))? }
+}
+
+test "the null cache keeps nothing" (alloc: Allocator) {
+    let cache = NullCache.init()
+    cache.put(.Build, key_of(200), "anything")
+    let missed = match cache.get(alloc, .Build, key_of(200)) {
+        Some(bytes) => {
+            bytes.deinit()
+            false
+        },
+        None => true,
+    }
+    testing.expect(missed)?
+}

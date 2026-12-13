@@ -1,0 +1,220 @@
+// driver.session.parse: parsing and indexing a batch of files in parallel.
+//
+// Exports, each imported by name (`import driver.session.parse.Made`): `Made`, `Batch`,
+// `parse_all`, `free_made`.
+//
+// One job per file on the session's pool, each parse on a stack segment sized for the parser
+// (`syntax.parser.PARSE_STACK`).  Every job reads the one file table and interns into the one
+// symbol table; what it makes (the tree, the index and the file's problems) is allocated from the
+// session's allocator, outlives the job, and is published into the batch's slot from inside the
+// fiber that made it (a tree is not a value a fiber may return).  The batch comes back in the
+// order it was given, so nothing after it depends on which job finished first.
+
+import base.ctx.Ctx
+import base.once.Once
+import base.stop.Stop
+import diag.buf.Buf
+import index.file.FileIndex
+import index.file.index_file
+import jobs.job.Job
+import jobs.pool.Pool
+import source.files.FileId
+import source.files.Files
+import std.mem
+import syntax.parser.PARSE_STACK
+import syntax.parser.parse
+import syntax.tree.Syntax
+import syntax.tree.Tree
+
+/// What a job made of one file: its tree, its index and the problems both reported.
+pub const Made = linear struct {
+    pub tree: Tree,
+    pub index: FileIndex,
+    /// The parse's and the index's diagnostics, for the file.
+    pub problems: Buf,
+
+    /// The tree, the index and the problems, for their new owners.
+    pub fn into_parts(self: Made) (Tree, FileIndex, Buf) {
+        let Made { tree, index, problems } = self
+        (tree, index, problems)
+    }
+
+    /// Frees the three.
+    pub fn deinit(self: Made) void {
+        let Made { tree, index, problems } = self
+        problems.deinit()
+        index.deinit()
+        tree.deinit()
+    }
+}
+
+/// The files of one wave and, once `parse_all` ran, what was made of each.  Owned by the
+/// program: what jobs write into outlives the pool's run.
+pub const Batch = linear struct {
+    alloc: Allocator,
+    files: List(FileId),
+    slots: List(Once(Made)),
+
+    /// An empty batch.
+    pub fn init(alloc: Allocator) Batch {
+        Batch { alloc, files: List(FileId).init(alloc), slots: List(Once(Made)).init(alloc) }
+    }
+
+    /// Frees the batch and what it holds.
+    pub fn deinit(self: Batch) void {
+        let Batch { alloc: _, files, slots } = self
+        files.deinit()
+        free_slots(slots)
+    }
+
+    /// Adds `file` to the batch.
+    pub fn add(self: &mut Batch, file: FileId) Stop!void {
+        self.files.push(file)?
+        if self.slots.try_push(Once(Made).init()) is Err((_, lost)) {
+            if lost.into_inner() is Some(made) { made.deinit() }
+            _ = self.files.pop()
+            return Err(.OutOfMemory)
+        }
+        Ok()
+    }
+
+    /// The number of files.
+    pub fn len(self: &Batch) usize { self.files.len() }
+
+    /// What was made of each file, in the order they were added; the batch is empty after.
+    pub fn take(self: &mut Batch) Stop!List(Made) {
+        self.files.clear()
+        let alloc = self.alloc
+        let slots = mem.replace(List(Once(Made)), &mut self.slots, List(Once(Made)).init(alloc))
+        collect(alloc, slots)
+    }
+}
+
+/// Parses and indexes every file of `batch` on `pool`, one job each, into the batch's slots;
+/// trees and indexes are allocated from `alloc`, the problems from `messages`.
+pub fn parse_all(
+    @noescape pool: &mut Pool,
+    alloc: Allocator,
+    messages: Allocator,
+    files: &Files,
+    batch: &Batch,
+) Stop!void {
+    pool.run(void, fn |batch, files, alloc, messages| (job: &Job) Stop!void {
+        job.scope(fn |batch, files, alloc, messages| (s) Stop!void {
+            for (at, file) in batch.files.as_slice().enumerate() {
+                s.spawn(fn |batch, files, alloc, messages, at, file| (job: &Job) Stop!void {
+                    job.grow_stack_sized(PARSE_STACK, void, fn |
+                        batch,
+                        files,
+                        alloc,
+                        messages,
+                        at,
+                        file,
+                    | (job) Stop!void {
+                        let made = parse_one(&job.ctx, alloc, messages, files, file)?
+                        publish(&batch.slots, at, made)
+                    })
+                })?
+            }
+            Ok()
+        })
+    })
+}
+
+// Parses and indexes `file`: the tree and the index in `alloc`; the problems, found in the
+// job's memory, which ends with the job, are copied into `messages`.
+fn parse_one(
+    ctx: &Ctx,
+    alloc: Allocator,
+    messages: Allocator,
+    @noescape files: &Files,
+    file: FileId,
+) Stop!Made {
+    var found = Buf.for_source(ctx.alloc(), file)
+    let made = parse_into(ctx, alloc, files, file, &mut found)
+    let problems = found.kept(messages)
+    found.deinit()
+    let (tree, index) = match made {
+        Ok(both) => both,
+        Err(stop) => {
+            if problems is Ok(kept) { kept.deinit() }
+            return Err(stop)
+        },
+    }
+    match problems {
+        Ok(problems) => Ok(Made { tree, index, problems }),
+        Err(_) => {
+            tree.deinit()
+            index.deinit()
+            Err(.OutOfMemory)
+        },
+    }
+}
+
+// The tree and the index of `file`, with what they find reported into `found`.
+fn parse_into(
+    ctx: &Ctx,
+    alloc: Allocator,
+    @noescape files: &Files,
+    file: FileId,
+    found: &mut Buf,
+) Stop!(Tree, FileIndex) {
+    let tree = parse(ctx, alloc, files, file, found)?
+    errdefer tree.deinit()
+    let index = index_file(ctx, alloc, Syntax.from(&tree, files), found)?
+    Ok((tree, index))
+}
+
+// Puts `made` into slot `at` of the batch.
+fn publish(slots: &List(Once(Made)), at: usize, made: Made) Stop!void {
+    let Some(slot) = slots.get(at) else {
+        made.deinit()
+        return Err(.Bug)
+    }
+    if slot.set(made) is Some(lost) {
+        lost.deinit()
+        return Err(.Bug)
+    }
+    Ok()
+}
+
+// The results of a finished batch, in its order; every slot must be filled.
+fn collect(alloc: Allocator, slots: List(Once(Made))) Stop!List(Made) {
+    var out = List(Made).init(alloc)
+    var failed: ?Stop = None
+    let rest = for slot in slots.drain() {
+        match slot.into_inner() {
+            Some(made) => {
+                if failed is Some(_) {
+                    made.deinit()
+                } else if out.try_push(made) is Err((_, lost)) {
+                    lost.deinit()
+                    failed = Some(.OutOfMemory)
+                }
+            },
+            None => {
+                failed = Some(.Bug)
+            },
+        }
+    }
+    rest.free_empty()
+    if failed is Some(stop) {
+        free_made(out)
+        return Err(stop)
+    }
+    Ok(out)
+}
+
+// Frees the slots of a batch and what they hold.
+fn free_slots(slots: List(Once(Made))) void {
+    let rest = for slot in slots.drain() {
+        if slot.into_inner() is Some(made) { made.deinit() }
+    }
+    rest.free_empty()
+}
+
+/// Frees a batch's results.
+pub fn free_made(made: List(Made)) void {
+    let rest = for each in made.drain() { each.deinit() }
+    rest.free_empty()
+}

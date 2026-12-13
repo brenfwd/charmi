@@ -1,0 +1,394 @@
+// driver.cache.store: the local cache, a directory of entries.
+//
+// Exports, each imported by name (`import driver.cache.store.Store`): `Store`, `Probe`, `Usage`,
+// `DEFAULT_LIMIT`.
+//
+// LAYOUT.  `DIR/<kind>/<k0k1>/<key hex>`: one file per entry, below a directory per kind
+// (`Kind.dir`) and a fan-out by the key's first byte.  An entry file is
+//
+//     magic      8 bytes  "CHCACHE" and the format version
+//     kind       1 byte, then 7 bytes of zero
+//     key        16 bytes
+//     length     u64, little-endian: the payload's size
+//     checksum   16 bytes: `base.hash` of the payload
+//     payload    `length` bytes
+//
+// so an entry is verified against everything that names it: a truncated, bit-flipped or foreign
+// file, or one filed under another key (copied by hand), is a miss; it is removed and the next
+// `put` writes it again (spec 8.7).  The checksum is an integrity check against damage, not
+// against an attacker: the cache directory is trusted like the compiler.
+//
+// WRITES go to `<entry>.<nonce>.tmp` and are renamed over the entry, so a reader sees a whole old
+// entry, a whole new one, or none; two processes that store the same key race harmlessly (the
+// nonce, which the driver makes from its clock, keeps their temporary files apart).
+//
+// THE LIMIT.  After a command stored something, `trim` removes the least recently written
+// entries, oldest first, until the total is at most three quarters of the limit (spec 8.7:
+// 10 GiB unless `CHARMI_CACHE_MAX` says otherwise; 0 is no limit).  Entries are not refreshed on
+// a hit: their age is their last write (std has no call that sets a file's time).
+//
+// The directory is created with mode 0700.  Spec 8.7 also refuses a directory another user owns;
+// std's `Metadata` does not give the owner, so that check is not made here (see the report of
+// this directory).
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import driver.cache.cache.Cache
+import driver.cache.cache.Key
+import driver.cache.cache.Kind
+import std.fs.Fs
+import std.mem
+import std.sync.Atomic
+
+/// The default size limit: 10 GiB.
+pub const DEFAULT_LIMIT: u64 = 10 * 1024 * 1024 * 1024
+
+const MAGIC: [8]u8 = [b'C', b'H', b'C', b'A', b'C', b'H', b'E', 1]
+const AT_KIND: usize = 8
+const AT_KEY: usize = 16
+const AT_LENGTH: usize = 32
+const AT_CHECKSUM: usize = 40
+const HEADER: usize = 56
+const PRIVATE: u32 = 0o700
+
+/// What `probe` found for an entry: what `--explain-cache` prints.
+pub const Probe = enum {
+    /// The entry is there and whole.
+    Hit,
+    /// There is no entry.
+    Missing,
+    /// There is a file, but it is not a whole entry of this kind and key.
+    Damaged,
+}
+
+/// The files and bytes of one kind of entry.
+pub const Usage = struct {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// A cache directory.
+pub const Store = @satisfies(Cache) linear struct {
+    fs: &Fs,
+    alloc: Allocator,
+    dir: List(u8),
+    limit: u64,
+    nonce: u64,
+    // Whether this process stored an entry, so that `trim` runs.
+    stored: Atomic(bool),
+
+    /// The cache in `dir` (created on the first `put`), holding at most `limit` bytes (0: no
+    /// limit).  `nonce` names this process's temporary files.
+    pub fn init(fs: &Fs, alloc: Allocator, dir: []u8, limit: u64, nonce: u64) AllocError!Store {
+        let kept = List(u8).from_slice(alloc, dir)?
+        Ok(Store { fs, alloc, dir: kept, limit, nonce, stored: Atomic(bool).init(false) })
+    }
+
+    /// Frees the store; the directory stays.
+    pub fn deinit(self: Store) void {
+        let Store { fs: _, alloc: _, dir, limit: _, nonce: _, stored } = self
+        stored.deinit()
+        dir.deinit()
+    }
+
+    /// The entry of `kind` and `key`, verified; `None` for a miss.  A damaged entry is removed.
+    pub fn get(self: &Store, alloc: Allocator, kind: Kind, key: Key) ?List(u8) {
+        let path = self.entry_path(kind, key).ok()?
+        defer path.deinit()
+        let Ok(bytes) = self.fs.read_file(alloc, path.as_slice()) else { return None }
+        let found = payload_of(bytes.as_slice(), kind, key)
+        if found is Some((start, len)) {
+            let payload = List(u8).from_slice(
+                alloc,
+                bytes.as_slice().slice(start, start + len) ?? &[],
+            )
+            bytes.deinit()
+            return payload.ok()
+        }
+        bytes.deinit()
+        _ = self.fs.remove_file(path.as_slice())
+        None
+    }
+
+    /// Stores `bytes` under `kind` and `key`: written whole to a temporary file, then renamed.
+    /// A failure leaves no entry, and the next compile misses.
+    pub fn put(self: &Store, kind: Kind, key: Key, @noescape bytes: []u8) void {
+        _ = self.write_entry(kind, key, bytes)
+    }
+
+    /// Whether the entry of `kind` and `key` is there and whole; nothing is changed.
+    pub fn probe(self: &Store, kind: Kind, key: Key) Probe {
+        let Ok(path) = self.entry_path(kind, key) else { return .Missing }
+        defer path.deinit()
+        let Ok(bytes) = self.fs.read_file(self.alloc, path.as_slice()) else { return .Missing }
+        defer bytes.deinit()
+        if payload_of(bytes.as_slice(), kind, key) is Some(_) { .Hit } else { .Damaged }
+    }
+
+    /// The entries of `kind`: how many and their bytes.
+    pub fn usage(self: &Store, kind: Kind) Usage {
+        var usage = Usage { files: 0, bytes: 0 }
+        var entries = List(Aged).init(self.alloc)
+        _ = self.list_kind(kind, &mut entries)
+        for found in entries.as_slice() {
+            usage.files += 1
+            usage.bytes += found.bytes
+        }
+        free_aged(entries)
+        usage
+    }
+
+    /// Removes every entry of every kind.
+    pub fn clear(self: &Store) void {
+        for kind in Kind.values() {
+            var entries = List(Aged).init(self.alloc)
+            _ = self.list_kind(kind, &mut entries)
+            for found in entries.as_slice() { _ = self.fs.remove_file(found.path.as_slice()) }
+            free_aged(entries)
+        }
+    }
+
+    /// After a command: when it stored something and the cache is over its limit, removes the
+    /// oldest entries until it is at three quarters of it.
+    pub fn trim(self: &Store) void {
+        if not self.stored.load(.Relaxed) or self.limit == 0 { return }
+        var entries = List(Aged).init(self.alloc)
+        for kind in Kind.values() { _ = self.list_kind(kind, &mut entries) }
+        var total: u64 = 0
+        for found in entries.as_slice() { total += found.bytes }
+        if total > self.limit {
+            entries.sort_unstable_with(fn (a: &Aged, b: &Aged) bool { a.precedes(b) })
+            let goal = self.limit / 4 * 3
+            for found in entries.as_slice() {
+                if total <= goal { break }
+                if self.fs.remove_file(found.path.as_slice()) is Ok(_) { total -= found.bytes }
+            }
+        }
+        free_aged(entries)
+    }
+
+    // Writes the entry through a temporary file.
+    fn write_entry(self: &Store, kind: Kind, key: Key, payload: []u8) ?void {
+        let path = self.entry_path(kind, key).ok()?
+        defer path.deinit()
+        let dir = parent_of(path.as_slice())
+        if self.fs.create_dir_all(dir) is Err(_) { return None }
+        _ = self.fs.set_permissions(self.dir.as_slice(), PRIVATE)
+        var tmp = List(u8).from_slice(self.alloc, path.as_slice()).ok()?
+        defer tmp.deinit()
+        tmp.extend_from_slice(".").ok()?
+        tmp.extend_from_slice(&hex_u64(self.nonce)).ok()?
+        tmp.extend_from_slice(".tmp").ok()?
+        var bytes = List(u8).init(self.alloc)
+        defer bytes.deinit()
+        encode(kind, key, payload, &mut bytes).ok()?
+        if self.fs.write_file(tmp.as_slice(), bytes.as_slice()) is Err(_) {
+            _ = self.fs.remove_file(tmp.as_slice())
+            return None
+        }
+        if self.fs.rename(tmp.as_slice(), path.as_slice()) is Err(_) {
+            _ = self.fs.remove_file(tmp.as_slice())
+            return None
+        }
+        self.stored.store(true, .Relaxed)
+        Some({})
+    }
+
+    // `DIR/<kind>/<k0k1>/<key hex>`.
+    fn entry_path(self: &Store, kind: Kind, key: Key) AllocError!List(u8) {
+        let hex = key.to_hex()
+        var path = List(u8).from_slice(self.alloc, self.dir.as_slice())?
+        errdefer path.deinit()
+        for part in [kind.dir(), hex.slice(0, 2) ?? "", &hex] {
+            path.push(b'/')?
+            path.extend_from_slice(part)?
+        }
+        Ok(path)
+    }
+
+    // Appends every entry of `kind`, with its size and age, to `out`.
+    fn list_kind(self: &Store, kind: Kind, out: &mut List(Aged)) AllocError!void {
+        var dir = List(u8).from_slice(self.alloc, self.dir.as_slice())?
+        defer dir.deinit()
+        dir.push(b'/')?
+        dir.extend_from_slice(kind.dir())?
+        var fans = List(List(u8)).init(self.alloc)
+        defer free_names(fans)
+        names_in(self.fs, self.alloc, dir.as_slice(), &mut fans)?
+        for fan in fans.as_slice() {
+            var sub = List(u8).from_slice(self.alloc, dir.as_slice())?
+            defer sub.deinit()
+            sub.push(b'/')?
+            sub.extend_from_slice(fan.as_slice())?
+            var files = List(List(u8)).init(self.alloc)
+            defer free_names(files)
+            names_in(self.fs, self.alloc, sub.as_slice(), &mut files)?
+            for name in files.as_slice() {
+                add_aged(self.fs, self.alloc, sub.as_slice(), name.as_slice(), out)?
+            }
+        }
+        Ok()
+    }
+}
+
+// An entry file found by a listing: its path, size and age.
+const Aged = linear struct {
+    path: List(u8),
+    bytes: u64,
+    secs: i64,
+    nanos: u32,
+
+    // Older first; equal ages by path, so the order is the same on every run.
+    fn precedes(self: &Aged, other: &Aged) bool {
+        if self.secs != other.secs { return self.secs < other.secs }
+        if self.nanos != other.nanos { return self.nanos < other.nanos }
+        bytes_before(self.path.as_slice(), other.path.as_slice())
+    }
+
+    fn deinit(self: Aged) void {
+        let Aged { path, bytes: _, secs: _, nanos: _ } = self
+        path.deinit()
+    }
+}
+
+// Whether `a` sorts before `b`, byte by byte.
+fn bytes_before(a: []u8, b: []u8) bool {
+    for (i, x) in a.enumerate() {
+        let y = *(b.get(i) ?? return false)
+        if x != y { return x < y }
+    }
+    a.len < b.len
+}
+
+fn free_aged(entries: List(Aged)) void {
+    let rest = for one in entries.drain() { one.deinit() }
+    rest.free_empty()
+}
+
+fn free_names(names: List(List(u8))) void {
+    let rest = for one in names.drain() { one.deinit() }
+    rest.free_empty()
+}
+
+// The names in the directory `dir`, appended to `out`; none when it cannot be read.
+fn names_in(fs: &Fs, alloc: Allocator, dir: []u8, out: &mut List(List(u8))) AllocError!void {
+    let Ok(listing) = fs.read_dir(dir) else { return Ok() }
+    var open = listing
+    while open.next() is Ok(Some(entry)) {
+        let name = entry.name()
+        if name == "." or name == ".." { continue }
+        let copy = match List(u8).from_slice(alloc, name) {
+            Ok(copy) => copy,
+            Err(e) => {
+                _ = open.close()
+                return Err(e)
+            },
+        }
+        if out.try_push(copy) is Err((e, lost)) {
+            lost.deinit()
+            _ = open.close()
+            return Err(e)
+        }
+    }
+    _ = open.close()
+    Ok()
+}
+
+// Appends the entry file `dir/name`, when it is one, to `out`.
+fn add_aged(
+    fs: &Fs,
+    alloc: Allocator,
+    dir: []u8,
+    name: []u8,
+    out: &mut List(Aged),
+) AllocError!void {
+    if mem.ends_with(name, ".tmp") { return Ok() }
+    var path = List(u8).from_slice(alloc, dir)?
+    errdefer path.deinit()
+    path.push(b'/')?
+    path.extend_from_slice(name)?
+    let Ok(meta) = fs.stat(path.as_slice()) else {
+        path.deinit()
+        return Ok()
+    }
+    let age = meta.modified()
+    let aged = Aged { path, bytes: meta.size(), secs: age.unix_secs(), nanos: age.subsec_nanos() }
+    if out.try_push(aged) is Err((e, lost)) {
+        lost.deinit()
+        return Err(e)
+    }
+    Ok()
+}
+
+// The directory part of `path`.
+fn parent_of(path: []u8) []u8 {
+    let at = mem.last_index_of(u8, path, b'/') ?? return "."
+    path.slice(0, at) ?? "."
+}
+
+// 16 lower-case hexadecimal digits of `n`.
+fn hex_u64(n: u64) [16]u8 {
+    let digits: []u8 = "0123456789abcdef"
+    var out = [b'0'] ** 16
+    var rest = n
+    var at: usize = 16
+    while at > 0 {
+        at -= 1
+        out[at] = digits[(rest & 15) as usize]
+        rest >>= 4
+    }
+    out
+}
+
+// The header and payload of an entry, appended to `out`.
+fn encode(kind: Kind, key: Key, payload: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice(&MAGIC)?
+    out.push(kind as u8)?
+    out.extend_from_slice(&([0u8] ** 7))?
+    out.extend_from_slice(&key.to_bytes())?
+    out.extend_from_slice(&le_u64(payload.len as u64))?
+    out.extend_from_slice(&checksum(payload).to_bytes())?
+    out.extend_from_slice(payload)
+}
+
+// Where the payload of `bytes` is, when they are a whole entry of `kind` and `key`.
+fn payload_of(bytes: []u8, kind: Kind, key: Key) ?(usize, usize) {
+    let head = bytes.slice(0, HEADER)?
+    if head.slice(0, AT_KIND)? != &MAGIC { return None }
+    if *head.get(AT_KIND)? != kind as u8 { return None }
+    let stored_key = Fingerprint.from_bytes(&fixed16(head.slice(AT_KEY, AT_LENGTH)?)?)
+    if not stored_key.eql(&key) { return None }
+    let len = read_le_u64(head.slice(AT_LENGTH, AT_CHECKSUM)?)
+    if (bytes.len - HEADER) as u64 != len { return None }
+    let payload = bytes.slice(HEADER, bytes.len)?
+    let stored = Fingerprint.from_bytes(&fixed16(head.slice(AT_CHECKSUM, HEADER)?)?)
+    if not stored.eql(&checksum(payload)) { return None }
+    Some((HEADER, payload.len))
+}
+
+// The checksum of a payload.
+fn checksum(payload: []u8) Fingerprint {
+    var h = Hasher.init()
+    h.update_bytes(payload)
+    h.finish()
+}
+
+// The 16 bytes of `bytes`, which must be that long.
+fn fixed16(bytes: []u8) ?[16]u8 {
+    if bytes.len != 16 { return None }
+    var out = [0u8] ** 16
+    for (i, b) in bytes.enumerate() { out[i] = b }
+    Some(out)
+}
+
+fn le_u64(n: u64) [8]u8 {
+    var out = [0u8] ** 8
+    for i in 0usize..8 { out[i] = (n >> (8 * i as u64)).truncate(u8) }
+    out
+}
+
+fn read_le_u64(bytes: []u8) u64 {
+    var n: u64 = 0
+    for b in bytes.slice(0, 8) ?? bytes { n = (n >> 8) | ((b as u64) << 56) }
+    n
+}
