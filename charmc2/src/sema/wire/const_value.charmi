@@ -13,9 +13,11 @@ import base.decl.DeclId
 import base.stop.Stop
 import diag.diagnostic.Pos
 import diag.diagnostic.message_of
+import sema.body.job.check_expression
 import sema.consteval.eval.Subject
 import sema.consteval.eval.evaluate_reported
 import sema.consteval.eval.result_type
+import sema.ctx.cx.Evaluator
 import sema.queries.body.Body
 import sema.queries.const_value.ConstKey
 import sema.queries.const_value.ConstValue
@@ -26,7 +28,16 @@ import sema.query.db.Db
 import sema.query.engine.Engine
 import sema.tyexpr.declared.const_value_node
 import sema.tyexpr.declared.written_type
+import sema.wire.regions.Regions
 import std.str.fmt
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.BodyView
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.MemberView
+import syntax.view.ParamView
 import types.key.ERROR
 import types.key.TYPE
 
@@ -39,7 +50,10 @@ fn none() Constant { Constant { ty: ERROR, value: None } }
 fn const_value(db: &Db(Host), key: &ConstKey) Stop!Constant {
     match key.slot {
         .Value => value_of(db, key.item),
-        _ => Err(db.ctx().unimplemented("compile-time positions other than a constant's value")),
+        .Expr(offset) => expression_value(db, key.item, offset, None),
+        .Default(n) => default_value(db, key.item, n),
+        .Discriminant(n) => discriminant_value(db, key.item, n),
+        .AttrArg(_, _) => Err(db.ctx().unimplemented("attribute arguments")),
     }
 }
 
@@ -65,6 +79,83 @@ fn value_of(db: &Db(Host), item: Item) Stop!Constant {
         return Ok(none())
     }
     Ok(Constant { ty: result_type(db, entry.name)?, value: Some(value) })
+}
+
+// The value of the expression at `offset` of `item`, converted to the type written at `typed`.
+fn expression_value(db: &Db(Host), item: Item, offset: u32, typed: ?u32) Stop!Constant {
+    let regions = Regions.init(db)
+    let done = check_expression(db, item, offset, typed, dyn Evaluator(&regions))?
+    Ok(Constant { ty: done.ty, value: done.value })
+}
+
+// The default of parameter or field number `n` of the declaration `item`.
+fn default_value(db: &Db(Host), item: Item, n: u32) Stop!Constant {
+    let .Decl(decl) = item else {
+        return Err(db.ctx().bug("const_value: the default of an instance"))
+    }
+    let found = db.host().item(db.job(), decl)?
+        ?? return Err(db.ctx().bug("const_value: a default of an item without syntax"))
+    let syn = found.syntax
+    let core = Decl.from(syn, found.node).core
+    let (value, typed) = default_of(syn, core, n)
+        ?? return Err(db.ctx().bug("const_value: a default the declaration does not have"))
+    let typed_at = if typed is Some(node) { Some(offset_of(db, syn, node)?) } else { None }
+    expression_value(db, item, offset_of(db, syn, value)?, typed_at)
+}
+
+// The offset of `node` from its item's first node.
+fn offset_of(db: &Db(Host), syn: Syntax, node: Node) Stop!u32 {
+    Ok(syn.offset_in_item(node) ?? return Err(db.ctx().bug("const_value: a node outside its item")))
+}
+
+// The discriminant of variant number `n` of the enum `item`.
+fn discriminant_value(db: &Db(Host), item: Item, n: u32) Stop!Constant {
+    let .Decl(decl) = item else {
+        return Err(db.ctx().bug("const_value: the variants of an instance"))
+    }
+    let Some((found, body)) = const_value_node(db, decl)? else {
+        return Err(db.ctx().bug("const_value: the variants of a declaration that is no constant"))
+    }
+    let syn = found.syntax
+    let value = variant_discriminant(syn, Decl.from(syn, body).core, n)
+        ?? return Err(db.ctx().bug("const_value: no discriminant written for this variant"))
+    expression_value(db, item, offset_of(db, syn, value)?, None)
+}
+
+// The discriminant written for variant number `n` of the enum body `core`.
+fn variant_discriminant(syn: Syntax, core: Node, n: u32) ?Node {
+    let view = BodyView.from(syn, core)?
+    var seen: u32 = 0
+    for each in view.members() {
+        if seen == n { return (MemberView.from(syn, each)?).value() }
+        seen += 1
+    }
+    None
+}
+
+// The default and the written type of parameter `n` of a function, or of field `n` of a struct.
+fn default_of(syn: Syntax, core: Node, n: u32) ?(Node, ?Node) {
+    if FnView.from(syn, core) is Some(view) {
+        var seen: u32 = 0
+        for each in (view.params()?).iter() {
+            if seen == n {
+                let param = ParamView.from(syn, each)?
+                return Some((param.default()?, param.ty()))
+            }
+            seen += 1
+        }
+        return None
+    }
+    let constant = ConstView.from(syn, core)?
+    let members = (BodyView.from(syn, constant.value()?)?).members()
+    var seen: u32 = 0
+    for each in members {
+        let field = MemberView.from(syn, each) ?? continue
+        let ty = field.ty() ?? continue
+        if seen == n { return Some((field.value()?, Some(ty))) }
+        seen += 1
+    }
+    None
 }
 
 // The label of a failed evaluation of `item`: the constant, at its initializer.  An instance of a type

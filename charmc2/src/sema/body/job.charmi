@@ -147,6 +147,7 @@ import sema.body.answers.DeclSites
 import sema.body.block.type_of
 import sema.body.dispatch.BodyChecker
 import sema.body.names.fn_type
+import sema.body.region.run_region
 import sema.body.template.template_instance
 import sema.ctx.cx.CHECK_STACK
 import sema.ctx.cx.Checker
@@ -157,6 +158,7 @@ import sema.ctx.cx.Evaluator
 import sema.ctx.cx.Finished
 import sema.ctx.cx.Parts
 import sema.ctx.cx.Spelling
+import sema.ctx.cx.Subject
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Mode
 import sema.ctx.expect.Why
@@ -181,13 +183,16 @@ import sema.tt.ids.NodeId
 import sema.tt.tree.Body
 import sema.tt.tree.Local
 import sema.tt.tree.Tree
+import syntax.token.tok_at
 import syntax.tree.Node
 import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FnView
 import syntax.view.ParamView
 import syntax.view.TestView
+import targets.target.Target as Machine
 import types.display.Sites
+import types.key.ERROR
 import types.key.FnKey
 import types.key.FnRef
 import types.key.FnValue
@@ -288,34 +293,8 @@ const Start = struct {
 fn check_in(db: &Db(Host), start: Start) Stop!Check {
     let Start { item, decl, syntax, code, evaluator } = start
     let host = db.host()
-    let module = module_of(host, decl)
-        ?? return Err(db.ctx().bug("body: an item outside every module"))
-    let index = host.modules.index_of(module)
-        ?? return Err(db.ctx().bug("body: a module without its index"))
-    let sites = DeclSites.init(db)
-    let target = session_target(db)?
-    let spelling = Spelling {
-        target: &target,
-        layouts: host.layouts,
-        sites: dyn Sites(&sites),
-        root: package_of(host, module),
-    }
-    let checker = BodyChecker.init()
-    var cx = Cx.init(Parts {
-        db,
-        item,
-        key: host.decls.fingerprint(decl),
-        syntax,
-        scopes: index.scopes(syntax.item),
-        module,
-        mode: mode_of(db, item, &code)?,
-        checker: dyn Checker(&checker),
-        evaluator,
-        scratch: db.ctx().alloc(),
-        tree: host.backing,
-        facts: host.facts,
-        spelling,
-    })?
+    let setting = Setting.init(db)?
+    var cx = new_cx(db, &setting, item, decl, syntax, mode_of(db, item, &code)?, evaluator)?
     let main = walk(&mut cx, decl, code) else |stop| {
         cx.abandon()
         return Err(stop)
@@ -331,6 +310,183 @@ fn check_in(db: &Db(Host), start: Start) Stop!Check {
     }
     db.report(buf)?
     copy_check(db.keep(), &check)
+}
+
+/// What checking one compile-time expression of an item came to.
+pub const Expression = struct {
+    pub ty: TypeId,
+    /// `None` when its check or its evaluation failed (reported).
+    pub value: ?ValueId,
+}
+
+/// The expression at `offset` of the item `item` (an offset from its first node), checked as
+/// compile-time code and evaluated: an array length, a compile-time argument or a default.  `typed`
+/// is the offset of a written type the value is converted to, when there is one (a parameter's or a
+/// field's).  The item's compile-time parameters are bound as they are for its own check, its
+/// run-time parameters are run-time values to the expression (C0003).  The check is not kept:
+/// what it reports and what it freezes are all it leaves.
+pub fn check_expression(
+    db: &Db(Host),
+    item: Item,
+    offset: u32,
+    typed: ?u32,
+    evaluator: dyn &Evaluator,
+) Stop!Expression {
+    var result: ?Expression = None
+    db
+        .job()
+        .grow_stack_sized(CHECK_STACK, void, fn |db, item, offset, typed, evaluator, &mut result| (
+            job,
+        ) Stop!void {
+            _ = job
+            result = Some(expression_here(db, item, offset, typed, evaluator)?)
+            Ok()
+        })?
+    let Some(done) = result else {
+        return Err(db.ctx().bug("body: an expression check left no result"))
+    }
+    Ok(done)
+}
+
+// `check_expression` on the job's current stack.
+fn expression_here(
+    db: &Db(Host),
+    item: Item,
+    offset: u32,
+    typed: ?u32,
+    evaluator: dyn &Evaluator,
+) Stop!Expression {
+    let host = db.host()
+    let decl = home_decl(host, item)
+    let syntax = host.item(db.job(), decl)?
+        ?? return Err(db.ctx().unimplemented("items without syntax"))
+    let at = syntax.syntax.node_in_item(syntax.item, offset)
+        ?? return Err(db.ctx().bug("body: an expression outside its item"))
+    let core = Decl.from(syntax.syntax, syntax.node).core
+    let setting = Setting.init(db)?
+    var cx = new_cx(db, &setting, item, decl, syntax, Mode.Const, evaluator)?
+    let outcome = expression_in(&mut cx, core, at, typed)
+    let idle = idle_body(&mut cx) else |stop| {
+        cx.abandon()
+        return Err(stop)
+    }
+    let finished = cx.finish(Ends.from(db), idle)
+    cx.abandon()
+    let Finished { tree, buf, check: _ } = finished?
+    if tree is Some(made) { made.deinit() }
+    db.report(buf)?
+    outcome
+}
+
+// The declaration an item's code is written in.
+fn home_decl(host: &Host, item: Item) DeclId {
+    match item {
+        .Decl(decl) => decl,
+        .Instance(instance) => host.pool.instance_key(instance).template,
+    }
+}
+
+// The expression `at` checked into a region and run, its function's parameters bound first.
+fn expression_in(@noescape cx: &mut Cx, core: Node, at: Node, typed: ?u32) Stop!Expression {
+    bind_item_params(cx, core)?
+    let expect = match typed {
+        Some(offset) => {
+            let written = cx.source().syntax.node_in_item(cx.source().item, offset)
+                ?? return Err(cx.ctx().bug("body: a written type outside its item"))
+            Expect.init(type_of(cx, written)?, Why.rule(.Default))
+        },
+        None => Expect.infer(),
+    }
+    let found = run_region(cx, at, at, expect, subject_of(cx, at))?
+    match found {
+        Some(done) => Ok(Expression { ty: done.ty, value: Some(done.value) }),
+        None => Ok(Expression { ty: ERROR, value: None }),
+    }
+}
+
+// What an expression of an item is for, read off the token before it.
+fn subject_of(cx: &Cx, at: Node) Subject {
+    let syn = cx.source().syntax
+    let first = syn.tree.first_token(at).raw()
+    if first == 0 { return .Expression }
+    match syn.token_kind(tok_at(first - 1)) {
+        .LBracket => .ArrayLength,
+        .StarStar => .RepeatCount,
+        _ => .Expression,
+    }
+}
+
+// Binds the parameters of the function `core` is, when it is one whose compile-time parameters
+// have their arguments (an instance, or a function without any).
+fn bind_item_params(@noescape cx: &mut Cx, core: Node) Stop!void {
+    let syn = cx.source().syntax
+    let Some(view) = FnView.from(syn, core) else { return Ok() }
+    defer var params = List(Node).init(cx.scratch())
+    if view.params() is Some(written) { for param in written.iter() { params.push(param)? } }
+    if cx.item() is .Decl(_) {
+        for param in params.as_slice() { if is_comptime(cx, param)? { return Ok() } }
+    }
+    _ = bind_params(cx, params.as_slice())?
+    Ok()
+}
+
+// A body for a check whose tree is dropped: one node that does nothing.
+fn idle_body(@noescape cx: &mut Cx) Stop!Body {
+    let root = cx.made(VOID, .InComptime)?
+    Ok(Body { name: ValueId.MIN, params: Run(LocalId).empty(), result: VOID, root, closure: None })
+}
+
+// What a `Cx` points at for the length of a check: the views of its `Spelling` and its checker.
+const Setting = struct {
+    sites: DeclSites,
+    target: Machine,
+    checker: BodyChecker,
+
+    fn init(db: &Db(Host)) Stop!Setting {
+        Ok(Setting {
+            sites: DeclSites.init(db),
+            target: session_target(db)?,
+            checker: BodyChecker.init()
+        })
+    }
+}
+
+// The check of `item`, whose code is written in `decl` (syntax `syntax`), in `mode`.
+fn new_cx(
+    db: &Db(Host),
+    setting: &Setting,
+    item: Item,
+    decl: DeclId,
+    syntax: ItemSyntax,
+    mode: Mode,
+    evaluator: dyn &Evaluator,
+) Stop!Cx {
+    let host = db.host()
+    let module = module_of(host, decl)
+        ?? return Err(db.ctx().bug("body: an item outside every module"))
+    let index = host.modules.index_of(module)
+        ?? return Err(db.ctx().bug("body: a module without its index"))
+    let spelling = Spelling {
+        target: &setting.target,
+        layouts: host.layouts,
+        sites: dyn Sites(&setting.sites),
+        root: package_of(host, module),
+    }
+    Cx.init(Parts {
+        db,
+        item,
+        key: host.decls.fingerprint(decl),
+        syntax,
+        scopes: index.scopes(syntax.item),
+        module,
+        mode,
+        checker: dyn Checker(&setting.checker),
+        evaluator,
+        scratch: db.ctx().alloc(),
+        tree: host.backing,
+        facts: host.facts,
+        spelling,
+    })
 }
 
 // What kind of code `item` is: a constant's initializer, a generic function's definition check or
