@@ -1,0 +1,1364 @@
+// cir.pool: the seam between CIR and the intern pool of types and values.
+//
+// Exports, each imported by name (`import cir.pool.Pool`): `TypeId`, `ValueId`, `DeclId`, `Pool`,
+// `Shape`, `IntShape`, `Pointer`, `ArrayShape`, `ResultShape`, `FnShape`, `RangeShape`,
+// `ViewShape`, `ViewKind`, `NominalKind`, `Field`, `Variant`, `Member`, `Value`, `FnRef`,
+// `FnKind`, `OPTION_SOME`, `OPTION_NONE`, `RESULT_OK`, `RESULT_ERR`.
+//
+// Everything this directory asks about a type or a compile-time value goes through this module:
+// the ids, the shape of a type, the facts of a nominal type (fields, variants, members), the
+// copyable and linear classes, the type of a value, and the text of types, values and nominal
+// definitions that CIR text embeds.  `types/` owns all of that; until its modules exist this
+// module holds a small pool of its own with the same questions, so that CIR can be built,
+// verified and read from fixtures.  When `types/` is there, the ids and the queries become its
+// own and the text functions become `types.text`'s; no other module of this directory changes
+// its imports.
+//
+// The stand-in's text: types as the language writes them; `type NAME = struct { a: T, .. }`,
+// `linear struct`, `enum { A, B(T, U) }`, `linear enum`, `union { .. }`, `closure { a: T, .. }`,
+// `linear closure`, `interface { fn m: fn(..) R, const C: T }`, `distinct T`, `opaque`; values
+// `5u32`, `-1i8`, `true`, `{}`, `"bytes"` and `@path.of.function`.
+
+import base.stop.Stop
+import base.sym.Sym
+import base.symbols.Symbols
+import base.text.push_escaped
+import base.text.push_unescaped
+import cir.scan.ParseError
+import cir.scan.Scan
+import cir.scan.push_u128
+import std.testing
+
+/// An interned type.
+pub const TypeId = distinct(.niche) u32
+
+/// An interned compile-time value.
+pub const ValueId = distinct(.niche) u32
+
+/// A declaration of the program.
+pub const DeclId = distinct(.niche) u32
+
+/// The variant numbers of `?T`.
+pub const OPTION_SOME: u32 = 0
+pub const OPTION_NONE: u32 = 1
+
+/// The variant numbers of `E!T`.
+pub const RESULT_OK: u32 = 0
+pub const RESULT_ERR: u32 = 1
+
+const BUILTIN_VARIANTS: u32 = 2
+const POINTER_BITS: u16 = 64
+const QUOTE: u8 = b'"'
+const BACKSLASH: u8 = b'\\'
+
+/// An integer type: its width and whether it is signed.  `usize` and `isize` are their own types.
+pub const IntShape = struct {
+    pub bits: u16,
+    pub signed: bool,
+    pub size: bool,
+}
+
+/// What a reference, raw pointer or slice points to, and whether it may write.
+pub const Pointer = struct {
+    pub to: TypeId,
+    pub mutable: bool,
+}
+
+/// An array's or a vector's element type and count.
+pub const ArrayShape = struct {
+    pub elem: TypeId,
+    pub len: u64,
+}
+
+/// The two sides of `E!T`.
+pub const ResultShape = struct {
+    pub ok: TypeId,
+    pub err: TypeId,
+}
+
+/// A function type apart from its parameters (`Pool.elems`).
+pub const FnShape = struct {
+    pub result: TypeId,
+    /// Takes more arguments after its parameters (a C variadic function).
+    pub variadic: bool,
+    /// Has the C calling convention.
+    pub c: bool,
+}
+
+/// `Range(base, lo, hi)`.
+pub const RangeShape = struct {
+    pub base: TypeId,
+    pub lo: i128,
+    pub hi: i128,
+}
+
+/// Which view of a value a `dyn` type is.
+pub const ViewKind = enum(u8) {
+    /// `dyn &I`, made from a `&T`
+    Shared,
+    /// `dyn I`, made from a `&mut T`
+    Exclusive,
+    /// `linear dyn I`, made from a `Box(T)`
+    Linear,
+}
+
+/// A view type: its interface and kind.
+pub const ViewShape = struct {
+    pub iface: TypeId,
+    pub kind: ViewKind,
+}
+
+/// The kinds of nominal types.
+pub const NominalKind = enum(u8) {
+    Struct,
+    Union,
+    Enum,
+    Closure,
+    Interface,
+    Opaque,
+}
+
+/// The shape of a type, as far as the rules of CIR look.
+pub const Shape = enum {
+    Int(IntShape),
+    /// A float of that many bits.
+    Float(u16),
+    Bool,
+    Void,
+    Never,
+    Ref(Pointer),
+    Raw(Pointer),
+    Slice(Pointer),
+    Array(ArrayShape),
+    /// Its elements are `Pool.elems`.
+    Tuple,
+    Option(TypeId),
+    Result(ResultShape),
+    /// Its parameters are `Pool.elems`.
+    Fn(FnShape),
+    Vector(ArrayShape),
+    Range(RangeShape),
+    /// A `distinct` type over that base.
+    Distinct(TypeId),
+    View(ViewShape),
+    Nominal(NominalKind),
+}
+
+/// A field of a struct or union, or a capture of a closure.
+pub const Field = struct {
+    pub name: Sym,
+    pub ty: TypeId,
+}
+
+/// A variant of an enum; its payload types are `Pool.payload`.
+pub const Variant = struct {
+    pub name: Sym,
+    first: u32,
+    len: u32,
+}
+
+/// A member of an interface: a method with its function type, or a constant with its type.
+pub const Member = struct {
+    pub name: Sym,
+    pub ty: TypeId,
+    pub constant: bool,
+}
+
+/// What a function reference names.
+pub const FnKind = enum(u8) {
+    /// A function with a body in the program.
+    Defined,
+    /// A function another object defines (`extern`).
+    Extern,
+    /// A body-less declaration the compile-time interpreter answers; never emitted.
+    Host,
+}
+
+/// A function reference.
+pub const FnRef = struct {
+    pub name: Sym,
+    pub kind: FnKind,
+}
+
+/// Where a byte string lives in the pool.
+pub const BytesRef = struct {
+    first: u32,
+    len: u32,
+}
+
+/// A compile-time value.
+pub const Value = enum {
+    /// An integer, as the low bits of its two's complement form.
+    Int(u128),
+    Bool(bool),
+    Unit,
+    /// A constant `[]u8`.
+    Bytes(BytesRef),
+    Fn(FnRef),
+}
+
+const TypeRec = struct {
+    shape: Shape,
+    name: ?Sym,
+    is_linear: bool,
+    is_copyable: bool,
+    // The run of `parts` (tuple, function, option, result), `fields`, `variants` or `members`.
+    first: u32,
+    len: u32,
+}
+
+const ValueRec = struct {
+    ty: TypeId,
+    value: Value,
+}
+
+const PRIMITIVES: [_]([]u8, Shape) = [
+    ("bool", Shape.Bool),
+    ("void", Shape.Void),
+    ("never", Shape.Never),
+    ("f32", Shape.Float(32)),
+    ("f64", Shape.Float(64)),
+    ("usize", Shape.Int(IntShape { bits: POINTER_BITS, signed: false, size: true })),
+    ("isize", Shape.Int(IntShape { bits: POINTER_BITS, signed: true, size: true })),
+    ("u8", Shape.Int(IntShape { bits: 8, signed: false, size: false })),
+    ("u16", Shape.Int(IntShape { bits: 16, signed: false, size: false })),
+    ("u32", Shape.Int(IntShape { bits: 32, signed: false, size: false })),
+    ("u64", Shape.Int(IntShape { bits: 64, signed: false, size: false })),
+    ("u128", Shape.Int(IntShape { bits: 128, signed: false, size: false })),
+    ("i8", Shape.Int(IntShape { bits: 8, signed: true, size: false })),
+    ("i16", Shape.Int(IntShape { bits: 16, signed: true, size: false })),
+    ("i32", Shape.Int(IntShape { bits: 32, signed: true, size: false })),
+    ("i64", Shape.Int(IntShape { bits: 64, signed: true, size: false })),
+    ("i128", Shape.Int(IntShape { bits: 128, signed: true, size: false })),
+]
+
+// A prefix of a type, kept while the type under it is read.
+const Wrap = enum {
+    Option,
+    Ref(bool),
+    Raw(bool),
+    Slice(bool),
+    Array(u64),
+
+    // The type this prefix makes of `to`.
+    fn shape(self: &Wrap, to: TypeId) Shape {
+        match *self {
+            .Option => Shape.Option(to),
+            .Ref(mutable) => Shape.Ref(Pointer { to, mutable }),
+            .Raw(mutable) => Shape.Raw(Pointer { to, mutable }),
+            .Slice(mutable) => Shape.Slice(Pointer { to, mutable }),
+            .Array(len) => Shape.Array(ArrayShape { elem: to, len }),
+        }
+    }
+}
+
+// A step of writing a type without recursion.
+const Piece = enum {
+    Type(TypeId),
+    Text([]u8),
+    Number(u128),
+    Signed(i128),
+    Name(Sym),
+}
+
+/// The types and values of a session, for this directory.
+pub const Pool = linear struct {
+    types: List(TypeRec),
+    parts: List(TypeId),
+    fields: List(Field),
+    variants: List(Variant),
+    members: List(Member),
+    values: List(ValueRec),
+    bytes: List(u8),
+
+    /// An empty pool.
+    pub fn init(alloc: Allocator) Pool {
+        Pool {
+            types: List(TypeRec).init(alloc),
+            parts: List(TypeId).init(alloc),
+            fields: List(Field).init(alloc),
+            variants: List(Variant).init(alloc),
+            members: List(Member).init(alloc),
+            values: List(ValueRec).init(alloc),
+            bytes: List(u8).init(alloc),
+        }
+    }
+
+    /// Frees the pool.
+    pub fn deinit(self: Pool) void {
+        let Pool { types, parts, fields, variants, members, values, bytes } = self
+        types.deinit()
+        parts.deinit()
+        fields.deinit()
+        variants.deinit()
+        members.deinit()
+        values.deinit()
+        bytes.deinit()
+    }
+
+    // ---- questions about types
+
+    /// The shape of `ty`.
+    pub fn shape(self: &Pool, ty: TypeId) Shape {
+        let rec = self.types.get(ty.raw() as usize) ?? return Shape.Never
+        rec.shape
+    }
+
+    /// `ty` without the `Range` and `distinct` layers around it: the type whose rules it takes.
+    pub fn base(self: &Pool, ty: TypeId) TypeId {
+        var at = ty
+        loop {
+            if self.shape(at) is .Range(range) {
+                at = range.base
+            } else if self.shape(at) is .Distinct(under) {
+                at = under
+            } else {
+                return at
+            }
+        }
+    }
+
+    /// The elements of a tuple or the parameters of a function type; empty for other types.
+    pub fn elems(self: &Pool, ty: TypeId) []TypeId {
+        let rec = self.types.get(ty.raw() as usize) ?? return &[]
+        self.structural_parts(rec)
+    }
+
+    /// The fields of a struct or union or the captures of a closure, in declaration order.
+    pub fn fields(self: &Pool, ty: TypeId) []Field {
+        let rec = self.types.get(ty.raw() as usize) ?? return &[]
+        if rec.shape is .Nominal(kind) and (kind == .Struct or kind == .Union or kind == .Closure) {
+            return run(Field, &self.fields, rec.first, rec.len)
+        }
+        &[]
+    }
+
+    /// The number of variants of an enum, `?T` (2) or `E!T` (2); 0 for other types.
+    pub fn variant_count(self: &Pool, ty: TypeId) u32 {
+        let rec = self.types.get(ty.raw() as usize) ?? return 0
+        if rec.shape is .Option(_) or rec.shape is .Result(_) { return BUILTIN_VARIANTS }
+        if rec.shape == Shape.Nominal(.Enum) { return rec.len }
+        0
+    }
+
+    /// The payload types of variant `variant` of an enum, `?T` or `E!T`; `None` when `ty` has no
+    /// such variant.
+    pub fn payload(self: &Pool, ty: TypeId, variant: u32) ?[]TypeId {
+        let rec = self.types.get(ty.raw() as usize) ?? return None
+        if rec.shape is .Option(_) {
+            if variant == OPTION_SOME { return Some(run(TypeId, &self.parts, rec.first, 1)) }
+            if variant == OPTION_NONE { return Some(&[]) }
+            return None
+        }
+        if rec.shape is .Result(_) {
+            if variant >= BUILTIN_VARIANTS { return None }
+            return Some(run(TypeId, &self.parts, rec.first + variant, 1))
+        }
+        if rec.shape != Shape.Nominal(.Enum) { return None }
+        let entry = run(Variant, &self.variants, rec.first, rec.len).get(variant as usize)
+            ?? return None
+        Some(run(TypeId, &self.parts, entry.first, entry.len))
+    }
+
+    /// The members of an interface, in declaration order.
+    pub fn members(self: &Pool, ty: TypeId) []Member {
+        let rec = self.types.get(ty.raw() as usize) ?? return &[]
+        if rec.shape is .Nominal(kind) and kind == .Interface {
+            return run(Member, &self.members, rec.first, rec.len)
+        }
+        &[]
+    }
+
+    /// True when a value of `ty` must be consumed exactly once (3, 4).
+    pub fn is_linear(self: &Pool, ty: TypeId) bool {
+        let rec = self.types.get(ty.raw() as usize) ?? return false
+        rec.is_linear
+    }
+
+    /// True when a value of `ty` is copied by a use: a free type that holds no `&mut`, no
+    /// `[]mut` and no mutable view (3, 4.5).
+    pub fn is_copyable(self: &Pool, ty: TypeId) bool {
+        let rec = self.types.get(ty.raw() as usize) ?? return false
+        rec.is_copyable
+    }
+
+    // ---- questions about values
+
+    /// The type of `value`.
+    pub fn type_of(self: &Pool, value: ValueId) ?TypeId {
+        let rec = self.values.get(value.raw() as usize) ?? return None
+        Some(rec.ty)
+    }
+
+    /// What `value` is.
+    pub fn value(self: &Pool, value: ValueId) ?Value {
+        let rec = self.values.get(value.raw() as usize) ?? return None
+        Some(rec.value)
+    }
+
+    /// The function `value` refers to, when it is a function reference.
+    pub fn fn_ref(self: &Pool, value: ValueId) ?FnRef {
+        if self.value(value) is Some(.Fn(reference)) { return Some(reference) }
+        None
+    }
+
+    /// The bytes of a byte string value.
+    pub fn bytes_of(self: &Pool, at: BytesRef) []u8 { run(u8, &self.bytes, at.first, at.len) }
+
+    // ---- interning
+
+    /// The type of that shape and those parts (tuple elements or function parameters).
+    pub fn intern(self: &mut Pool, shape: Shape, parts: []TypeId) Stop!TypeId {
+        for (index, rec) in self.types.as_slice().enumerate() {
+            if rec.name is None and rec.shape == shape and self.structural_parts(&rec) == parts {
+                return Ok(TypeId.try_from(index.truncate(u32)) ?? return Err(.Bug))
+            }
+        }
+        var rec = TypeRec {
+            shape,
+            name: None,
+            is_linear: false,
+            is_copyable: true,
+            first: self.parts.len().truncate(u32),
+            len: parts.len.truncate(u32),
+        }
+        self.classify(&mut rec, parts)
+        if shape is .Option(payload) {
+            self.parts.push(payload)?
+        } else if shape is .Result(sides) {
+            self.parts.push(sides.ok)?
+            self.parts.push(sides.err)?
+        } else {
+            self.parts.extend_from_slice(parts)?
+        }
+        self.add_type(rec)
+    }
+
+    /// The nominal type `name`, made when it does not exist yet; `None` when the name is taken by
+    /// a type of another shape.  Its facts are given by the `define_*` functions.
+    pub fn nominal(self: &mut Pool, name: Sym, shape: Shape, is_linear: bool) Stop!?TypeId {
+        if self.named(name) is Some(have) {
+            if self.shape(have) == shape { return Ok(Some(have)) }
+            return Ok(None)
+        }
+        let is_copyable = not is_linear
+        Ok(Some(self.add_type(TypeRec {
+                    shape,
+                    name: Some(name),
+                    is_linear,
+                    is_copyable,
+                    first: 0,
+                    len: 0
+                })?))
+    }
+
+    /// The type named `name`.
+    pub fn named(self: &Pool, name: Sym) ?TypeId {
+        for (index, rec) in self.types.as_slice().enumerate() {
+            if rec.name == Some(name) { return TypeId.try_from(index.truncate(u32)) }
+        }
+        None
+    }
+
+    /// Gives a struct, union or closure its fields.
+    pub fn define_fields(self: &mut Pool, ty: TypeId, fields: []Field) Stop!void {
+        let first = self.fields.len().truncate(u32)
+        self.fields.extend_from_slice(fields)?
+        var is_linear = false
+        var is_copyable = true
+        for field in fields {
+            is_linear = is_linear or self.is_linear(field.ty)
+            is_copyable = is_copyable and self.is_copyable(field.ty)
+        }
+        self.complete(ty, first, fields.len.truncate(u32), is_linear, is_copyable)
+    }
+
+    /// Adds a variant to an enum under definition; variants are numbered in the order added.
+    pub fn add_variant(self: &mut Pool, ty: TypeId, name: Sym, payload: []TypeId) Stop!void {
+        let first = self.parts.len().truncate(u32)
+        self.parts.extend_from_slice(payload)?
+        let at = self.variants.len().truncate(u32)
+        self.variants.push(Variant { name, first, len: payload.len.truncate(u32) })?
+        var is_linear = false
+        var is_copyable = true
+        for part in payload {
+            is_linear = is_linear or self.is_linear(part)
+            is_copyable = is_copyable and self.is_copyable(part)
+        }
+        let rec = self.types.get_mut(ty.raw() as usize) ?? return Err(.Bug)
+        if rec.len == 0 { rec.first = at }
+        rec.len += 1
+        rec.is_linear = rec.is_linear or is_linear
+        rec.is_copyable = rec.is_copyable and is_copyable and not rec.is_linear
+    }
+
+    /// Gives an interface its members.
+    pub fn define_members(self: &mut Pool, ty: TypeId, members: []Member) Stop!void {
+        let first = self.members.len().truncate(u32)
+        self.members.extend_from_slice(members)?
+        self.complete(ty, first, members.len.truncate(u32), false, true)
+    }
+
+    /// The integer value `bits` (the low bits of its two's complement form) of type `ty`.
+    pub fn int_value(self: &mut Pool, ty: TypeId, bits: u128) Stop!ValueId {
+        self.add_value(ty, Value.Int(bits))
+    }
+
+    /// `true` or `false`.
+    pub fn bool_value(self: &mut Pool, value: bool) Stop!ValueId {
+        let ty = self.intern(Shape.Bool, &[])?
+        self.add_value(ty, Value.Bool(value))
+    }
+
+    /// The value of `void`.
+    pub fn unit_value(self: &mut Pool) Stop!ValueId {
+        let ty = self.intern(Shape.Void, &[])?
+        self.add_value(ty, Value.Unit)
+    }
+
+    /// The constant `[]u8` holding `bytes`.
+    pub fn bytes_value(self: &mut Pool, bytes: []u8) Stop!ValueId {
+        let byte = self.intern(Shape.Int(IntShape { bits: 8, signed: false, size: false }), &[])?
+        let ty = self.intern(Shape.Slice(Pointer { to: byte, mutable: false }), &[])?
+        for (index, rec) in self.values.as_slice().enumerate() {
+            if rec.value is .Bytes(at) and self.bytes_of(at) == bytes {
+                return Ok(ValueId.try_from(index.truncate(u32)) ?? return Err(.Bug))
+            }
+        }
+        let first = self.bytes.len().truncate(u32)
+        self.bytes.extend_from_slice(bytes)?
+        self.push_value(ty, Value.Bytes(BytesRef { first, len: bytes.len.truncate(u32) }))
+    }
+
+    /// The reference to function `name`, of function type `ty`.  A name has one reference: when
+    /// it exists the existing one is returned, whatever `ty` and `kind` say.
+    pub fn fn_value(self: &mut Pool, name: Sym, ty: TypeId, kind: FnKind) Stop!ValueId {
+        if self.fn_named(name) is Some(have) { return Ok(have) }
+        self.push_value(ty, Value.Fn(FnRef { name, kind }))
+    }
+
+    /// The reference to the function named `name`.
+    pub fn fn_named(self: &Pool, name: Sym) ?ValueId {
+        for (index, rec) in self.values.as_slice().enumerate() {
+            if rec.value is .Fn(reference) and reference.name == name {
+                return ValueId.try_from(index.truncate(u32))
+            }
+        }
+        None
+    }
+
+    // ---- text
+
+    /// Appends `ty` as the language writes it.
+    pub fn write_type(self: &Pool, symbols: &Symbols, ty: TypeId, out: &mut List(u8)) Stop!void {
+        defer var todo = List(Piece).init(out.alloc)
+        todo.push(Piece.Type(ty))?
+        loop {
+            let piece = todo.pop() ?? break
+            match piece {
+                .Type(part) => self.expand(part, &mut todo)?,
+                .Text(text) => out.extend_from_slice(text)?,
+                .Number(number) => push_u128(out, number)?,
+                .Signed(number) => {
+                    if number < 0 { out.push(b'-')? }
+                    push_u128(out, magnitude(number))?
+                },
+                .Name(name) => out.extend_from_slice(symbols.text(name))?,
+            }
+        }
+    }
+
+    /// Reads a type.
+    @recursive(max_depth = 64)
+    pub fn parse_type(self: &mut Pool, symbols: &Symbols, scan: &mut Scan) ParseError!TypeId {
+        let first = self.parse_prefix(symbols, scan)?
+        if not scan.eat("!") { return Ok(first) }
+        let ok = self.parse_type(symbols, scan)?
+        Ok(self.intern(Shape.Result(ResultShape { ok, err: first }), &[])?)
+    }
+
+    /// Appends `value` as its literal.
+    pub fn write_value(
+        self: &Pool,
+        symbols: &Symbols,
+        value: ValueId,
+        out: &mut List(u8),
+    ) Stop!void {
+        let rec = self.values.get(value.raw() as usize) ?? return Err(.Bug)
+        match rec.value {
+            .Int(bits) => {
+                let shape = self.int_shape(rec.ty) ?? return Err(.Bug)
+                let negative = shape.signed and sign_bit(bits, shape.bits)
+                if negative { out.push(b'-')? }
+                push_u128(out, if negative { negated(bits, shape.bits) } else { bits })?
+                self.write_type(symbols, rec.ty, out)?
+            },
+            .Bool(flag) => out.extend_from_slice(if flag { "true" } else { "false" })?,
+            .Unit => out.extend_from_slice("{}")?,
+            .Bytes(at) => {
+                out.push(QUOTE)?
+                push_escaped(out, self.bytes_of(at))?
+                out.push(QUOTE)?
+            },
+            .Fn(reference) => {
+                out.push(b'@')?
+                out.extend_from_slice(symbols.text(reference.name))?
+            },
+        }
+    }
+
+    /// Reads a value: an integer with its type, `true`, `false`, `{}`, a string or the `@name`
+    /// of a function that was declared.
+    pub fn parse_value(self: &mut Pool, symbols: &Symbols, scan: &mut Scan) ParseError!ValueId {
+        scan.skip_spaces()
+        if scan.eat("@") {
+            let name = parse_path(symbols, scan)?
+            return Ok(self.fn_named(name) ?? return Err(scan.fail("a declared function")))
+        }
+        if scan.eat("{") {
+            scan.expect("}", "`}`")?
+            return Ok(self.unit_value()?)
+        }
+        if scan.eat_word("true") { return Ok(self.bool_value(true)?) }
+        if scan.eat_word("false") { return Ok(self.bool_value(false)?) }
+        if scan.peek() is Some(byte) and byte == QUOTE { return self.parse_bytes(scan) }
+        self.parse_int(symbols, scan)
+    }
+
+    /// Appends the definition of the nominal type `ty`: `type NAME = ..`, one line.
+    pub fn write_def(self: &Pool, symbols: &Symbols, ty: TypeId, out: &mut List(u8)) Stop!void {
+        let rec = self.types.get(ty.raw() as usize) ?? return Err(.Bug)
+        let name = rec.name ?? return Err(.Bug)
+        out.extend_from_slice("type ")?
+        out.extend_from_slice(symbols.text(name))?
+        out.extend_from_slice(" = ")?
+        if rec.shape is .Distinct(under) {
+            out.extend_from_slice("distinct ")?
+            return self.write_type(symbols, under, out)
+        }
+        if rec.shape is .Nominal(kind) {
+            return self.write_nominal(symbols, ty, kind, rec.is_linear, out)
+        }
+        Err(.Bug)
+    }
+
+    /// Reads a definition after its `type` keyword and defines the type.
+    pub fn parse_def(self: &mut Pool, symbols: &Symbols, scan: &mut Scan) ParseError!TypeId {
+        let name = parse_path(symbols, scan)?
+        scan.expect("=", "`=`")?
+        if scan.eat_word("distinct") {
+            let under = self.parse_type(symbols, scan)?
+            let made = self.nominal(name, Shape.Distinct(under), false)?
+            return Ok(made ?? return Err(scan.fail("a new type name")))
+        }
+        let is_linear = scan.eat_word("linear")
+        let word = scan.word() ?? return Err(scan.fail("a kind of type"))
+        let kind = nominal_kind(word) ?? return Err(scan.fail("a kind of type"))
+        if self.named(name) is Some(_) { return Err(scan.fail("a new type name")) }
+        let ty = self.nominal(name, Shape.Nominal(kind), is_linear)?
+            ?? return Err(scan.fail("a new type name"))
+        match kind {
+            .Struct | .Union | .Closure => self.parse_fields(symbols, scan, ty)?,
+            .Enum => self.parse_variants(symbols, scan, ty)?,
+            .Interface => self.parse_members(symbols, scan, ty)?,
+            .Opaque => {},
+        }
+        Ok(ty)
+    }
+
+    /// The named types in the order they were made: what a text must define before its functions.
+    pub fn named_types(self: &Pool, out: &mut List(TypeId)) Stop!void {
+        for (index, rec) in self.types.as_slice().enumerate() {
+            if rec.name is Some(_) {
+                out.push(TypeId.try_from(index.truncate(u32)) ?? return Err(.Bug))?
+            }
+        }
+    }
+
+    /// The name of field `index` of a struct, union or closure.
+    pub fn field_name(self: &Pool, ty: TypeId, index: u32) ?Sym {
+        let field = self.fields(ty).get(index as usize) ?? return None
+        Some(field.name)
+    }
+
+    /// The index of the field named `name`.
+    pub fn field_named(self: &Pool, ty: TypeId, name: Sym) ?u32 {
+        for (index, field) in self.fields(ty).enumerate() {
+            if field.name == name { return Some(index.truncate(u32)) }
+        }
+        None
+    }
+
+    /// The integer shape of `ty` when its base is an integer type.
+    pub fn int_shape(self: &Pool, ty: TypeId) ?IntShape {
+        if self.shape(self.base(ty)) is .Int(shape) { return Some(shape) }
+        None
+    }
+
+    // ---- private
+
+    fn add_type(self: &mut Pool, rec: TypeRec) Stop!TypeId {
+        let id = TypeId.try_from(self.types.len().truncate(u32)) ?? return Err(.Bug)
+        self.types.push(rec)?
+        Ok(id)
+    }
+
+    // The value `(ty, value)`, interned.
+    fn add_value(self: &mut Pool, ty: TypeId, value: Value) Stop!ValueId {
+        for (index, rec) in self.values.as_slice().enumerate() {
+            if rec.ty == ty and rec.value == value {
+                return Ok(ValueId.try_from(index.truncate(u32)) ?? return Err(.Bug))
+            }
+        }
+        self.push_value(ty, value)
+    }
+
+    fn push_value(self: &mut Pool, ty: TypeId, value: Value) Stop!ValueId {
+        let id = ValueId.try_from(self.values.len().truncate(u32)) ?? return Err(.Bug)
+        self.values.push(ValueRec { ty, value })?
+        Ok(id)
+    }
+
+    // The parts a structural type was interned with.
+    fn structural_parts(self: &Pool, rec: &TypeRec) []TypeId {
+        if rec.shape is .Tuple or rec.shape is .Fn(_) {
+            return run(TypeId, &self.parts, rec.first, rec.len)
+        }
+        &[]
+    }
+
+    // Sets the classes of a structural type from its components.
+    fn classify(self: &Pool, rec: &mut TypeRec, parts: []TypeId) void {
+        match rec.shape {
+            .Ref(pointer) | .Slice(pointer) => { rec.is_copyable = not pointer.mutable },
+            .Array(array) => self.inherit(rec, array.elem),
+            .Option(payload) => self.inherit(rec, payload),
+            .Result(sides) => {
+                self.inherit(rec, sides.ok)
+                self.inherit(rec, sides.err)
+            },
+            .Tuple => for part in parts { self.inherit(rec, part) },
+            .View(view) => {
+                rec.is_linear = view.kind == .Linear
+                rec.is_copyable = view.kind == .Shared
+            },
+            // The other shapes are free and copyable whatever they point to or name.
+            _ => {},
+        }
+    }
+
+    // A component of type `part` makes `rec` linear or not copyable when it is.
+    fn inherit(self: &Pool, rec: &mut TypeRec, part: TypeId) void {
+        rec.is_linear = rec.is_linear or self.is_linear(part)
+        rec.is_copyable = rec.is_copyable and self.is_copyable(part)
+    }
+
+    // Records the facts run of a nominal type and what its components make it.
+    fn complete(
+        self: &mut Pool,
+        ty: TypeId,
+        first: u32,
+        len: u32,
+        is_linear: bool,
+        is_copyable: bool,
+    ) Stop!void {
+        let rec = self.types.get_mut(ty.raw() as usize) ?? return Err(.Bug)
+        rec.first = first
+        rec.len = len
+        rec.is_linear = rec.is_linear or is_linear
+        rec.is_copyable = is_copyable and not rec.is_linear
+    }
+
+    // Replaces a type by the pieces that spell it, last piece first.
+    fn expand(self: &Pool, ty: TypeId, todo: &mut List(Piece)) Stop!void {
+        let rec = self.types.get(ty.raw() as usize) ?? return Err(.Bug)
+        if rec.name is Some(name) { return Ok(todo.push(Piece.Name(name))?) }
+        match rec.shape {
+            .Int(_) | .Float(_) | .Bool | .Void | .Never => todo.push(
+                Piece.Text(primitive_name(rec.shape)),
+            )?,
+            .Ref(pointer) => push_pointer(todo, "&", pointer)?,
+            .Raw(pointer) => push_pointer(todo, "*", pointer)?,
+            .Slice(pointer) => push_pointer(todo, "[]", pointer)?,
+            .Array(array) => {
+                todo.push(Piece.Type(array.elem))?
+                todo.push(Piece.Text("]"))?
+                todo.push(Piece.Number(array.len as u128))?
+                todo.push(Piece.Text("["))?
+            },
+            .Tuple => {
+                todo.push(Piece.Text(")"))?
+                push_list(todo, run(TypeId, &self.parts, rec.first, rec.len))?
+                todo.push(Piece.Text("("))?
+            },
+            .Option(payload) => {
+                todo.push(Piece.Type(payload))?
+                todo.push(Piece.Text("?"))?
+            },
+            .Result(sides) => {
+                todo.push(Piece.Type(sides.ok))?
+                todo.push(Piece.Text("!"))?
+                todo.push(Piece.Type(sides.err))?
+            },
+            .Fn(function) => {
+                todo.push(Piece.Type(function.result))?
+                todo.push(Piece.Text(if function.variadic { ", ...) " } else { ") " }))?
+                push_list(todo, run(TypeId, &self.parts, rec.first, rec.len))?
+                todo.push(Piece.Text(if function.c { "extern \"c\" fn(" } else { "fn(" }))?
+            },
+            .Vector(vector) => {
+                todo.push(Piece.Text(")"))?
+                todo.push(Piece.Type(vector.elem))?
+                todo.push(Piece.Text(", "))?
+                todo.push(Piece.Number(vector.len as u128))?
+                todo.push(Piece.Text("Vector("))?
+            },
+            .Range(range) => {
+                todo.push(Piece.Text(")"))?
+                todo.push(Piece.Signed(range.hi))?
+                todo.push(Piece.Text(", "))?
+                todo.push(Piece.Signed(range.lo))?
+                todo.push(Piece.Text(", "))?
+                todo.push(Piece.Type(range.base))?
+                todo.push(Piece.Text("Range("))?
+            },
+            .View(view) => {
+                todo.push(Piece.Type(view.iface))?
+                todo.push(Piece.Text(view_prefix(view.kind)))?
+            },
+            .Distinct(_) | .Nominal(_) => return Err(.Bug),
+        }
+    }
+
+    // A type that is not `E!T`: prefixes, then a tuple or a type that starts with a word.
+    fn parse_prefix(self: &mut Pool, symbols: &Symbols, scan: &mut Scan) ParseError!TypeId {
+        defer var wraps = List(Wrap).init(self.parts.alloc)
+        loop {
+            if scan.eat("?") {
+                wraps.push(Wrap.Option)?
+            } else if scan.eat("&") {
+                wraps.push(Wrap.Ref(scan.eat_word("mut")))?
+            } else if scan.eat("*") {
+                wraps.push(Wrap.Raw(scan.eat_word("mut")))?
+            } else if scan.eat("[") {
+                if scan.eat("]") {
+                    wraps.push(Wrap.Slice(scan.eat_word("mut")))?
+                } else {
+                    wraps.push(Wrap.Array(parse_u64(scan)?))?
+                    scan.expect("]", "`]`")?
+                }
+            } else {
+                break
+            }
+        }
+        var ty = self.parse_atom(symbols, scan)?
+        loop {
+            let wrap = wraps.pop() ?? break
+            ty = self.intern(wrap.shape(ty), &[])?
+        }
+        Ok(ty)
+    }
+
+    // A tuple or a type that starts with a word.
+    fn parse_atom(self: &mut Pool, symbols: &Symbols, scan: &mut Scan) ParseError!TypeId {
+        if not scan.eat("(") { return self.parse_named(symbols, scan) }
+        defer var parts = List(TypeId).init(self.parts.alloc)
+        _ = self.parse_list(symbols, scan, &mut parts)?
+        Ok(self.intern(Shape.Tuple, &parts)?)
+    }
+
+    // After `(`: types separated by commas up to `)`; true when the list ended in `...`.
+    fn parse_list(
+        self: &mut Pool,
+        symbols: &Symbols,
+        scan: &mut Scan,
+        out: &mut List(TypeId),
+    ) ParseError!bool {
+        if scan.eat(")") { return Ok(false) }
+        loop {
+            if scan.eat("...") {
+                scan.expect(")", "`)`")?
+                return Ok(true)
+            }
+            out.push(self.parse_type(symbols, scan)?)?
+            if scan.eat(")") { return Ok(false) }
+            scan.expect(",", "`,` or `)`")?
+        }
+    }
+
+    // A type that starts with a word.
+    fn parse_named(self: &mut Pool, symbols: &Symbols, scan: &mut Scan) ParseError!TypeId {
+        if scan.eat_word("fn") { return self.parse_fn(symbols, scan, false) }
+        if scan.eat_word("extern") {
+            scan.expect("\"c\"", "`\"c\"`")?
+            if not scan.eat_word("fn") { return Err(scan.fail("`fn`")) }
+            return self.parse_fn(symbols, scan, true)
+        }
+        if scan.eat_word("dyn") {
+            let kind = if scan.eat("&") { ViewKind.Shared } else { ViewKind.Exclusive }
+            return self.parse_view(symbols, scan, kind)
+        }
+        if scan.eat_word("linear") {
+            if not scan.eat_word("dyn") { return Err(scan.fail("`dyn`")) }
+            return self.parse_view(symbols, scan, .Linear)
+        }
+        if scan.eat_word("Vector") {
+            scan.expect("(", "`(`")?
+            let len = parse_u64(scan)?
+            scan.expect(",", "`,`")?
+            let elem = self.parse_type(symbols, scan)?
+            scan.expect(")", "`)`")?
+            return Ok(self.intern(Shape.Vector(ArrayShape { elem, len }), &[])?)
+        }
+        if scan.eat_word("Range") { return self.parse_range(symbols, scan) }
+        let start = scan.at
+        let name = parse_path(symbols, scan)?
+        for (text, shape) in &PRIMITIVES {
+            if symbols.text(name) == text { return Ok(self.intern(shape, &[])?) }
+        }
+        if self.named(name) is Some(ty) { return Ok(ty) }
+        scan.at = start
+        Err(scan.fail("a type"))
+    }
+
+    // After `fn`: `(parameters) result`.
+    fn parse_fn(self: &mut Pool, symbols: &Symbols, scan: &mut Scan, c: bool) ParseError!TypeId {
+        scan.expect("(", "`(`")?
+        defer var parts = List(TypeId).init(self.parts.alloc)
+        let variadic = self.parse_list(symbols, scan, &mut parts)?
+        let result = self.parse_type(symbols, scan)?
+        Ok(self.intern(Shape.Fn(FnShape { result, variadic, c }), &parts)?)
+    }
+
+    // After `dyn`, `dyn &` or `linear dyn`: the interface.
+    fn parse_view(
+        self: &mut Pool,
+        symbols: &Symbols,
+        scan: &mut Scan,
+        kind: ViewKind,
+    ) ParseError!TypeId {
+        let name = parse_path(symbols, scan)?
+        let iface = self.named(name) ?? return Err(scan.fail("an interface"))
+        if self.shape(iface) != Shape.Nominal(.Interface) {
+            return Err(scan.fail("an interface"))
+        }
+        Ok(self.intern(Shape.View(ViewShape { iface, kind }), &[])?)
+    }
+
+    // After `Range`: `(base, lo, hi)`.
+    fn parse_range(self: &mut Pool, symbols: &Symbols, scan: &mut Scan) ParseError!TypeId {
+        scan.expect("(", "`(`")?
+        let base = self.parse_type(symbols, scan)?
+        scan.expect(",", "`,`")?
+        let lo = parse_i128(scan)?
+        scan.expect(",", "`,`")?
+        let hi = parse_i128(scan)?
+        scan.expect(")", "`)`")?
+        Ok(self.intern(Shape.Range(RangeShape { base, lo, hi }), &[])?)
+    }
+
+    // A string literal.
+    fn parse_bytes(self: &mut Pool, scan: &mut Scan) ParseError!ValueId {
+        scan.at += 1
+        let start = scan.at
+        loop {
+            let byte = scan.peek() ?? return Err(scan.fail("the closing quote"))
+            if byte == QUOTE { break }
+            scan.at += if byte == BACKSLASH { 2 } else { 1 }
+        }
+        let spelled = scan.text.slice(start, scan.at) ?? return Err(scan.fail("the closing quote"))
+        scan.at += 1
+        defer var bytes = List(u8).init(self.bytes.alloc)
+        if push_unescaped(&mut bytes, spelled) is Err(_) {
+            scan.at = start
+            return Err(scan.fail("a string"))
+        }
+        Ok(self.bytes_value(&bytes)?)
+    }
+
+    // An integer literal with its type: `5u32`, `-1i8`.
+    fn parse_int(self: &mut Pool, symbols: &Symbols, scan: &mut Scan) ParseError!ValueId {
+        let negative = scan.eat("-")
+        let digits = scan.number() ?? return Err(scan.fail("a value"))
+        let ty = self.parse_named(symbols, scan)?
+        let shape = self.int_shape(ty) ?? return Err(scan.fail("an integer type"))
+        let bits = int_bits(digits, negative, shape)
+            ?? return Err(scan.fail("a value of that type"))
+        Ok(self.int_value(ty, bits)?)
+    }
+
+    fn write_nominal(
+        self: &Pool,
+        symbols: &Symbols,
+        ty: TypeId,
+        kind: NominalKind,
+        is_linear: bool,
+        out: &mut List(u8),
+    ) Stop!void {
+        let declared_linear = is_linear and not self.components_linear(ty)
+        if declared_linear { out.extend_from_slice("linear ")? }
+        out.extend_from_slice(nominal_word(kind))?
+        if kind == .Opaque { return Ok() }
+        out.extend_from_slice(" {")?
+        var count: usize = 0
+        for field in self.fields(ty) {
+            self.write_separator(&mut count, out)?
+            out.extend_from_slice(symbols.text(field.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(symbols, field.ty, out)?
+        }
+        for index in 0..self.variant_count(ty) {
+            self.write_separator(&mut count, out)?
+            self.write_variant(symbols, ty, index, out)?
+        }
+        for member in self.members(ty) {
+            self.write_separator(&mut count, out)?
+            out.extend_from_slice(if member.constant { "const " } else { "fn " })?
+            out.extend_from_slice(symbols.text(member.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(symbols, member.ty, out)?
+        }
+        out.extend_from_slice(if count == 0 { "}" } else { " }" })?
+    }
+
+    fn write_separator(self: &Pool, count: &mut usize, out: &mut List(u8)) Stop!void {
+        out.extend_from_slice(if *count == 0 { " " } else { ", " })?
+        *count += 1
+    }
+
+    fn write_variant(
+        self: &Pool,
+        symbols: &Symbols,
+        ty: TypeId,
+        index: u32,
+        out: &mut List(u8),
+    ) Stop!void {
+        let name = self.variant_name(ty, index) ?? return Err(.Bug)
+        out.extend_from_slice(symbols.text(name))?
+        let payload = self.payload(ty, index) ?? return Err(.Bug)
+        if payload.len == 0 { return Ok() }
+        out.push(b'(')?
+        for (at, part) in payload.enumerate() {
+            if at > 0 { out.extend_from_slice(", ")? }
+            self.write_type(symbols, part, out)?
+        }
+        out.push(b')')?
+    }
+
+    /// The name of variant `index` of a nominal enum.
+    pub fn variant_name(self: &Pool, ty: TypeId, index: u32) ?Sym {
+        let rec = self.types.get(ty.raw() as usize) ?? return None
+        if rec.shape != Shape.Nominal(.Enum) { return None }
+        let entry = run(Variant, &self.variants, rec.first, rec.len).get(index as usize)
+            ?? return None
+        Some(entry.name)
+    }
+
+    // True when a component of the nominal type `ty` is linear, so that the type is linear
+    // without being declared so.
+    fn components_linear(self: &Pool, ty: TypeId) bool {
+        for field in self.fields(ty) { if self.is_linear(field.ty) { return true } }
+        for index in 0..self.variant_count(ty) {
+            for part in self.payload(ty, index) ?? &[] { if self.is_linear(part) { return true } }
+        }
+        false
+    }
+
+    // `{ name: T, .. }`.
+    fn parse_fields(
+        self: &mut Pool,
+        symbols: &Symbols,
+        scan: &mut Scan,
+        ty: TypeId,
+    ) ParseError!void {
+        defer var fields = List(Field).init(self.fields.alloc)
+        scan.expect("{", "`{`")?
+        loop {
+            scan.skip_lines()
+            if scan.eat("}") { break }
+            let word = scan.word() ?? return Err(scan.fail("a field name or `}`"))
+            let name = symbols.intern(word)?
+            scan.expect(":", "`:`")?
+            fields.push(Field { name, ty: self.parse_type(symbols, scan)? })?
+            scan.skip_lines()
+            if not scan.eat(",") {
+                scan.expect("}", "`,` or `}`")?
+                break
+            }
+        }
+        Ok(self.define_fields(ty, &fields)?)
+    }
+
+    // `{ A, B(T, U), .. }`.
+    fn parse_variants(
+        self: &mut Pool,
+        symbols: &Symbols,
+        scan: &mut Scan,
+        ty: TypeId,
+    ) ParseError!void {
+        scan.expect("{", "`{`")?
+        loop {
+            scan.skip_lines()
+            if scan.eat("}") { return Ok() }
+            let word = scan.word() ?? return Err(scan.fail("a variant name or `}`"))
+            let name = symbols.intern(word)?
+            defer var payload = List(TypeId).init(self.parts.alloc)
+            if scan.eat("(") { _ = self.parse_list(symbols, scan, &mut payload)? }
+            self.add_variant(ty, name, &payload)?
+            scan.skip_lines()
+            if not scan.eat(",") { return scan.expect("}", "`,` or `}`") }
+        }
+    }
+
+    // `{ fn name: fn(..) R, const NAME: T, .. }`.
+    fn parse_members(
+        self: &mut Pool,
+        symbols: &Symbols,
+        scan: &mut Scan,
+        ty: TypeId,
+    ) ParseError!void {
+        defer var members = List(Member).init(self.members.alloc)
+        scan.expect("{", "`{`")?
+        loop {
+            scan.skip_lines()
+            if scan.eat("}") { break }
+            let constant = scan.eat_word("const")
+            if not constant and not scan.eat_word("fn") {
+                return Err(scan.fail("`fn`, `const` or `}`"))
+            }
+            let word = scan.word() ?? return Err(scan.fail("a member name"))
+            let name = symbols.intern(word)?
+            scan.expect(":", "`:`")?
+            members.push(Member { name, ty: self.parse_type(symbols, scan)?, constant })?
+            scan.skip_lines()
+            if not scan.eat(",") {
+                scan.expect("}", "`,` or `}`")?
+                break
+            }
+        }
+        Ok(self.define_members(ty, &members)?)
+    }
+}
+
+// The `len` items of `list` from `first` on; empty when the run is not inside the list.
+fn run(comptime T: type, list: &List(T), first: u32, len: u32) []T {
+    let start = first as usize
+    list.as_slice().slice(start, start + (len as usize)) ?? &[]
+}
+
+fn push_pointer(todo: &mut List(Piece), sigil: []u8, pointer: Pointer) Stop!void {
+    todo.push(Piece.Type(pointer.to))?
+    if pointer.mutable { todo.push(Piece.Text("mut "))? }
+    todo.push(Piece.Text(sigil))?
+}
+
+// The types of `parts` separated by commas, pushed last first.
+fn push_list(todo: &mut List(Piece), parts: []TypeId) Stop!void {
+    var index = parts.len
+    while index > 0 {
+        index -= 1
+        if parts.get(index) is Some(part) { todo.push(Piece.Type(*part))? }
+        if index > 0 { todo.push(Piece.Text(", "))? }
+    }
+}
+
+fn primitive_name(shape: Shape) []u8 {
+    for (text, candidate) in &PRIMITIVES { if candidate == shape { return text } }
+    "never"
+}
+
+fn view_prefix(kind: ViewKind) []u8 {
+    match kind {
+        .Shared => "dyn &",
+        .Exclusive => "dyn ",
+        .Linear => "linear dyn ",
+    }
+}
+
+fn nominal_word(kind: NominalKind) []u8 {
+    match kind {
+        .Struct => "struct",
+        .Union => "union",
+        .Enum => "enum",
+        .Closure => "closure",
+        .Interface => "interface",
+        .Opaque => "opaque",
+    }
+}
+
+fn nominal_kind(word: []u8) ?NominalKind {
+    comptime for variant in NominalKind.variants {
+        if word == nominal_word(@field(NominalKind, variant.name)) {
+            return Some(@field(NominalKind, variant.name))
+        }
+    }
+    None
+}
+
+/// Reads a name: words joined by `.`, interned as one symbol.
+pub fn parse_path(symbols: &Symbols, scan: &mut Scan) ParseError!Sym {
+    scan.skip_spaces()
+    let start = scan.at
+    loop {
+        _ = scan.word() ?? return Err(scan.fail("a name"))
+        if scan.peek() != Some(b'.') { break }
+        let after = scan.text.get(scan.at + 1) ?? break
+        if *after == b'*' { break }
+        scan.at += 1
+    }
+    let text = scan.text.slice(start, scan.at) ?? return Err(scan.fail("a name"))
+    Ok(symbols.intern(text)?)
+}
+
+fn parse_u64(scan: &mut Scan) ParseError!u64 {
+    let number = scan.number() ?? return Err(scan.fail("a number"))
+    Ok(u64.try_from(number) ?? return Err(scan.fail("a number that fits 64 bits")))
+}
+
+fn parse_i128(scan: &mut Scan) ParseError!i128 {
+    let negative = scan.eat("-")
+    let number = scan.number() ?? return Err(scan.fail("a number"))
+    let value = i128.try_from(number) ?? return Err(scan.fail("a number that fits 128 bits"))
+    Ok(if negative { 0 - value } else { value })
+}
+
+// The size of a signed number, also of `i128.MIN`.
+fn magnitude(number: i128) u128 {
+    if number >= 0 { return number.bit_cast(u128) }
+    0u128 -% number.bit_cast(u128)
+}
+
+fn mask(bits: u16) u128 {
+    if bits >= 128 { return u128.MAX }
+    (1u128 << (bits as u32)) - 1
+}
+
+fn sign_bit(value: u128, bits: u16) bool {
+    if bits == 0 or bits > 128 { return false }
+    (value >> ((bits - 1) as u32)) & 1 == 1
+}
+
+// The magnitude of a negative number given by its two's complement bits.
+fn negated(value: u128, bits: u16) u128 { (0u128 -% value) & mask(bits) }
+
+// The bits of the literal `digits` (negated when `negative`) as a value of `shape`; `None` when
+// it is out of the type's range.
+fn int_bits(digits: u128, negative: bool, shape: IntShape) ?u128 {
+    let all = mask(shape.bits)
+    if not shape.signed {
+        if negative or digits > all { return None }
+        return Some(digits)
+    }
+    let half = (all >> 1) + 1
+    if negative {
+        if digits > half { return None }
+        return Some((0u128 -% digits) & all)
+    }
+    if digits >= half { return None }
+    Some(digits)
+}
+
+test "equal structural types are one type; unequal ones are not" (alloc: Allocator) {
+    defer var pool = Pool.init(alloc)
+    defer var symbols = Symbols.init()?
+    var first = Scan.init("&mut [4](u8, ?*i32)")
+    var second = Scan.init("&mut [4](u8, ?*i32)")
+    var third = Scan.init("&[4](u8, ?*i32)")
+    let a = pool.parse_type(&symbols, &mut first)?
+    let b = pool.parse_type(&symbols, &mut second)?
+    let c = pool.parse_type(&symbols, &mut third)?
+    expect a == b
+    expect a != c
+    expect not pool.is_copyable(a)
+    expect pool.is_copyable(c)
+}
+
+fn round_trips(pool: &mut Pool, symbols: &Symbols, alloc: Allocator, text: []u8) ParseError!bool {
+    var scan = Scan.init(text)
+    let ty = pool.parse_type(symbols, &mut scan)?
+    defer var out = List(u8).init(alloc)
+    pool.write_type(symbols, ty, &mut out)?
+    Ok(scan.at_end() and out.as_slice() == text)
+}
+
+test "types are written as they are read" (alloc: Allocator) {
+    defer var pool = Pool.init(alloc)
+    defer var symbols = Symbols.init()?
+    var defs = Scan.init("Sink = interface { fn put: fn(dyn Sink, []u8) void, const WIDE: bool }")
+    _ = pool.parse_def(&symbols, &mut defs)?
+    let samples: [_][]u8 = [
+        "u8",
+        "isize",
+        "?&mut f64",
+        "[]mut u16",
+        "*mut [3]bool",
+        "(u8, (), never)",
+        "u8!void",
+        "fn(u8, &i32) ?usize",
+        "extern \"c\" fn(*u8, ...) i32",
+        "Vector(4, f32)",
+        "Range(i32, -5, 10)",
+        "dyn &Sink",
+        "linear dyn Sink",
+    ]
+    for sample in samples { expect round_trips(&mut pool, &symbols, alloc, sample)? }
+}
+
+test "a definition gives a nominal type its facts and classes" (alloc: Allocator) {
+    defer var pool = Pool.init(alloc)
+    defer var symbols = Symbols.init()?
+    let texts: [_][]u8 = [
+        "Fd = linear struct { raw: i32 }",
+        "Pair = struct { fd: Fd, n: u8 }",
+        "Shape = enum { Dot, Rect(u32, u32) }",
+        "Meters = distinct f64",
+        "Handle = opaque",
+    ]
+    defer var out = List(u8).init(alloc)
+    for text in texts {
+        var scan = Scan.init(text)
+        let ty = pool.parse_def(&symbols, &mut scan)?
+        out.clear()
+        pool.write_def(&symbols, ty, &mut out)?
+        testing.expect_eq([]u8, text, out.as_slice().slice(5, out.len()) ?? "")?
+    }
+    let pair = pool.named(symbols.intern("Pair")?) ?? return Err(error.Missing)
+    let shape = pool.named(symbols.intern("Shape")?) ?? return Err(error.Missing)
+    expect pool.is_linear(pair) and not pool.is_copyable(pair)
+    expect pool.is_copyable(shape)
+    testing.expect_eq(2u32, pool.variant_count(shape))?
+    testing.expect_eq(2usize, (pool.payload(shape, 1) ?? &[]).len)?
+    testing.expect_eq(Some(1u32), pool.field_named(pair, symbols.intern("n")?))?
+}
+
+test "values are interned and written as they are read" (alloc: Allocator) {
+    defer var pool = Pool.init(alloc)
+    defer var symbols = Symbols.init()?
+    var fn_type = Scan.init("fn(u8) u8")
+    let ty = pool.parse_type(&symbols, &mut fn_type)?
+    _ = pool.fn_value(symbols.intern("std.mem.copy")?, ty, .Extern)?
+    let samples: [_][]u8 = [
+        "5u32",
+        "-1i8",
+        "-128i8",
+        "255u8",
+        "true",
+        "{}",
+        "\"a\\n\\\"b\"",
+        "@std.mem.copy",
+    ]
+    defer var out = List(u8).init(alloc)
+    for sample in samples {
+        var scan = Scan.init(sample)
+        let value = pool.parse_value(&symbols, &mut scan)?
+        var again = Scan.init(sample)
+        expect value == pool.parse_value(&symbols, &mut again)?
+        out.clear()
+        pool.write_value(&symbols, value, &mut out)?
+        testing.expect_eq([]u8, sample, &out)?
+    }
+    var too_big = Scan.init("256u8")
+    expect pool.parse_value(&symbols, &mut too_big) is Err(_)
+    var unknown = Scan.init("@nowhere")
+    expect pool.parse_value(&symbols, &mut unknown) is Err(_)
+}
