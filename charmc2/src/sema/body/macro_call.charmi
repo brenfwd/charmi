@@ -1,0 +1,223 @@
+// sema.body.macro_call: a call whose callee is a macro (6.5).
+//
+// Exports, each imported by name (`import sema.body.macro_call.macro_call`): `macro_call`.
+//
+// A macro call is an ordinary call `m(args..)` whose callee has `Signature.is_macro` (the spec has
+// no `m!(..)`).  The checker turns the arguments into code values (their text, with the hygiene
+// mark of each token from the source they are written in), asks the `expansion` query for the
+// call's text (`sema.macro.expand`), reads that text as an expression, or, when it is not one, as the
+// inside of a block, and checks the result as a new source of the function: its diagnostics are
+// placed at the call (`Cx.enter_expansion`).  A name in the text means what its mark says: a
+// name of the macro's `quote` is looked up in the macro's module and bound to no local of the call,
+// a name an argument brought means what it meant at the call (`Cx.binding`, `Cx.module_of`).
+//
+// Not here yet: `m { .. }` and `x.m { .. }` calls, method macros, macros of types, patterns and
+// items (`sema/macro/TODO.md`).
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.codes.Code as DiagCode
+import diag.diagnostic.Builder
+import index.hygiene.Marks
+import sema.ctx.cx.Cx
+import sema.ctx.cx.Expansion as Entered
+import sema.ctx.expect.Expect
+import sema.macro.args.Arg
+import sema.macro.args.Args
+import sema.macro.args.Wanted
+import sema.macro.args.intern
+import sema.macro.code.Code
+import sema.macro.code.CodeBuilder
+import sema.macro.expand.own_mark
+import sema.macro.fragment.Opened
+import sema.macro.fragment.read_expansion
+import sema.macro.shape.Form
+import sema.macro.shape.Shape
+import sema.macro.shape.Take
+import sema.macro.shape.shape_of
+import sema.queries.expansion.CallKey
+import sema.queries.expansion.Expanded
+import sema.queries.expansion.Expansion
+import sema.tt.ids.NodeId
+import syntax.token.Tok
+import syntax.tree.ItemId
+import syntax.tree.Node
+
+/// The most expansions inside one another (spec 06-comptime: M0003).
+pub const MAX_DEPTH: usize = 128
+
+/// The call `at` of the macro `decl`, converted to `want`.
+pub fn macro_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    if cx.expansion_depth() >= MAX_DEPTH {
+        report(
+            cx,
+            at,
+            .MacroDepthExceeded,
+            "macro expansion is nested too deeply",
+            "expansions may nest 128 deep",
+        )
+        return cx.error_node(at)
+    }
+    let host = cx.host()
+    let alloc = cx.scratch()
+    let found = host.item(cx.db().job(), decl)?
+        ?? return Err(cx.unimplemented("a macro that no file writes"))
+    let shape = shape_of(host.symbols, alloc, &found)?
+        ?? return Err(cx.ctx().bug("body: a macro that is no function"))
+    if not has_arity(cx, at, &shape, args.len) { return cx.error_node(at) }
+    defer var items = List(Arg).init(alloc)
+    for (i, node) in args.enumerate() {
+        let form = match take_of(&shape, i) {
+            .Code(form) | .Rest(form) => form,
+            .Items => return Err(cx.unimplemented("a macro argument that is a list of code")),
+            .Literal => return Err(cx.unimplemented("a macro argument that is a literal")),
+        }
+        items.push(.Code(code_of(cx, alloc, node, form)?))?
+    }
+    let tried = expand_call(cx, at, decl, items.as_slice(), .Expr, want)?
+    match tried {
+        .Done(made) => Ok(made),
+        .NotSyntax => {
+            let second = expand_call(cx, at, decl, items.as_slice(), .Stmts, want)?
+            match second {
+                .Done(made) => Ok(made),
+                .NotSyntax => {
+                    report(
+                        cx,
+                        at,
+                        .MacroArgumentParse,
+                        "the expansion is not valid code",
+                        "this macro call expands to text that is no expression or statements",
+                    )
+                    cx.error_node(at)
+                },
+            }
+        },
+    }
+}
+
+// The result of one try: the checked expansion, or text that is not code of the wanted form.
+const Tried = enum {
+    Done(NodeId),
+    NotSyntax,
+}
+
+// The macro's parameter that takes argument `i`: the variadic one takes every argument after it.
+fn take_of(shape: &Shape, i: usize) Take {
+    let at = if i < shape.params.len { i } else { shape.params.len -% 1 }
+    let param = shape.params.get(at) ?? return Take.Literal
+    param.take
+}
+
+// Whether the call has the arguments the macro takes; reports when not.
+fn has_arity(@noescape cx: &mut Cx, at: Node, shape: &Shape, count: usize) bool {
+    let fixed = if shape.is_variadic() { shape.params.len - 1 } else { shape.params.len }
+    if shape.is_variadic() {
+        if count >= fixed { return true }
+        report(
+            cx,
+            at,
+            .InvalidVariadicMacro,
+            "too few arguments for a variadic macro",
+            "the fixed parameters take an argument each",
+        )
+        return false
+    }
+    if count == fixed { return true }
+    report(
+        cx,
+        at,
+        .WrongArgumentCount,
+        "wrong number of arguments for the macro",
+        "the macro takes a different number of arguments",
+    )
+    false
+}
+
+// The code of the argument `node`: its text, a mark for each token.  A gap between tokens has the
+// mark of the token before it.
+fn code_of(cx: &Cx, alloc: Allocator, node: Node, form: Form) Stop!Code {
+    let syn = cx.source().syntax
+    var b = CodeBuilder.init(alloc)
+    errdefer b.deinit()
+    let first = syn.tree.first_token(node).raw()
+    let last = syn.tree.last_token(node).raw()
+    for n in first..last + 1 {
+        let tok = Tok.try_from(n) ?? return Err(cx.ctx().bug("body: a token that is not"))
+        let start = syn.tree.token_start(tok)
+        let end = if n < last {
+            syn.tree.token_start(Tok.try_from(n + 1) ?? return Err(cx.ctx().bug("body: no token")))
+        } else {
+            syn.token_end(tok)
+        }
+        let bytes = syn.bytes.slice(start as usize, end as usize) ?? ""
+        b.push_text(bytes, cx.mark_of(tok)?, true, start)?
+    }
+    Ok(b.finish(form == .Expr))
+}
+
+// The expansion of the call read as `wanted`, checked in place of the call.
+fn expand_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    items: []Arg,
+    wanted: Wanted,
+    want: Expect,
+) Stop!Tried {
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let key = CallKey {
+        macro: .Decl(decl),
+        args: intern(host, ctx, &Args { wanted, items })?,
+    }
+    let expanded = *cx.db().get(Expansion, key)?
+    if expanded.failed { return Ok(Tried.Done(cx.error_node(at)?)) }
+    let read = read_expansion(cx.db().job(), cx.scratch(), &expanded, wanted)?
+        ?? return Ok(Tried.NotSyntax)
+    let made = check_opened(cx, at, decl, &key, &expanded, read, wanted, want)?
+    Ok(Tried.Done(made))
+}
+
+// Enters the expansion's source, checks its root, and leaves.
+fn check_opened(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    key: &CallKey,
+    expanded: &Expanded,
+    opened: &Opened,
+    wanted: Wanted,
+    want: Expect,
+) Stop!NodeId {
+    let syntax = opened.syntax()
+    let item = ItemId.try_from(0) ?? return Err(cx.ctx().bug("body: an expansion with no item"))
+    let top = syntax.tree.items().get(0)
+        ?? return Err(cx.ctx().bug("body: an expansion with no root"))
+    let root = top.root
+    let module = cx.host().decls.parent(decl) ?? decl
+    let entered = Entered {
+        syntax,
+        item,
+        scopes: opened.scopes(),
+        call: at,
+        macro_decl: decl,
+        marks: Marks.of_tokens(expanded.marks),
+        own: own_mark(key),
+        module,
+        number: cx.tree().source_count().truncate(u32),
+    }
+    cx.check_expansion(entered, root, wanted == .Stmts, want)
+}
+
+// A diagnostic `code` at the call.
+fn report(@noescape cx: &mut Cx, at: Node, code: DiagCode, label: []u8, message: []u8) void {
+    let made = Builder.init(cx.scratch(), code, cx.pos(at), label, message)
+    cx.report(made.finish())
+}

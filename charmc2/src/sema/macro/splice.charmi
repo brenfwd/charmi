@@ -1,0 +1,150 @@
+// sema.macro.splice: how a value becomes the text of code (6.4 "splicing").
+//
+// Exports, each imported by name (`import sema.macro.splice.push_val`): `push_val`, `push_literal`,
+// `is_atomic`.
+//
+// A code value is spliced as its text.  An expression that is more than one operand is put in
+// parentheses so that `$x * 2` is the product of `x`, whatever `x` was written as (the way
+// `macro_rules!`'s `$e:expr` keeps its tree); a `[]u8`, an integer and a bool are spliced as the
+// literal that writes them (`meta.lit`).
+
+import base.stop.Stop
+import index.hygiene.Mark
+import sema.macro.code.Code
+import sema.macro.code.CodeBuilder
+import sema.macro.env.Env
+import sema.macro.value.Val
+import std.testing.expect
+import syntax.lexer.scan
+import syntax.token.TokenKind
+
+/// Appends the splice of `val`; the parentheses and literals are written by `own`.  False for a
+/// slice of code, which only a repetition splices.
+pub fn push_val(b: &mut CodeBuilder, own: Mark, env: &Env, val: Val) Stop!bool {
+    match val {
+        .Code(id) => {
+            let code = env.code(id)?
+            let wrap = code.expr and not is_atomic(code.text)
+            if wrap { b.push_text("(", own, false, 0)? }
+            b.push_code(&code)?
+            if wrap { b.push_text(")", own, false, 0)? }
+            Ok(true)
+        },
+        .Str(_) | .Int(_) | .Bool(_) => {
+            push_literal(b, own, env, val)?
+            Ok(true)
+        },
+        .Items(_) => Ok(false),
+    }
+}
+
+/// Appends the literal of `val` (a string, an integer or a bool), written by `own`.
+pub fn push_literal(b: &mut CodeBuilder, own: Mark, env: &Env, val: Val) Stop!void {
+    var text = List(u8).init(b.alloc)
+    defer text.deinit()
+    match val {
+        .Str(id) => {
+            text.push(b'"')?
+            for c in env.text(id)? { push_escaped(&mut text, c)? }
+            text.push(b'"')?
+        },
+        .Int(n) => push_decimal(&mut text, n)?,
+        .Bool(yes) => text.extend_from_slice(if yes { "true" } else { "false" })?,
+        .Code(id) => text.extend_from_slice(env.code(id)?.text)?,
+        .Items(_) => {},
+    }
+    b.push_text(text.as_slice(), own, false, 0)
+}
+
+// The decimal digits of `n`.
+fn push_decimal(out: &mut List(u8), n: i64) Stop!void {
+    if n < 0 { out.push(b'-')? }
+    var rest: u64 = if n < 0 { (0 - (n + 1)) as u64 + 1 } else { n as u64 }
+    let start = out.len()
+    loop {
+        out.push(b'0' + (rest % 10).truncate(u8))?
+        rest /= 10
+        if rest == 0 { break }
+    }
+    var lo = start
+    var hi = out.len() - 1
+    while lo < hi {
+        let low = *(out.get(lo) ?? return Err(.Bug))
+        let high = *(out.get(hi) ?? return Err(.Bug))
+        *(out.get_mut(lo) ?? return Err(.Bug)) = high
+        *(out.get_mut(hi) ?? return Err(.Bug)) = low
+        lo += 1
+        hi -= 1
+    }
+    Ok()
+}
+
+fn push_escaped(out: &mut List(u8), c: u8) Stop!void {
+    match c {
+        b'"' => out.extend_from_slice("\\\""),
+        b'\\' => out.extend_from_slice("\\\\"),
+        b'\n' => out.extend_from_slice("\\n"),
+        b'\t' => out.extend_from_slice("\\t"),
+        0 => out.extend_from_slice("\\0"),
+        _ => out.push(c),
+    }
+}
+
+/// True when `text` reads as one operand: a name, a literal or a path, call or index chain of
+/// them.  Anything with an operator, a keyword or a prefix at its top level is not.
+pub fn is_atomic(text: []u8) bool {
+    var from: u32 = 0
+    var depth: u32 = 0
+    var after_dot = false
+    while true {
+        let lexed = scan(text, from, after_dot)
+        if lexed.kind == .Eof { return true }
+        from = lexed.end
+        after_dot = lexed.kind == .Dot
+        match lexed.kind {
+            .LParen | .LBracket | .LBrace => {
+                depth += 1
+            },
+            .RParen | .RBracket | .RBrace => {
+                if depth == 0 { return false }
+                depth -= 1
+            },
+            _ => {
+                if depth == 0 and not operand_part(lexed.kind) { return false }
+            },
+        }
+    }
+    true
+}
+
+// A token that may stand at the top level of one operand.
+fn operand_part(kind: TokenKind) bool {
+    match kind {
+        .Ident |
+            .Int |
+            .Float |
+            .Index |
+            .Str |
+            .HexStr |
+            .Char |
+            .ByteChar |
+            .Group |
+            .CodeGroup |
+            .KwTrue |
+            .KwFalse |
+            .KwNull |
+            .Dot |
+            .Question => true,
+        _ => false,
+    }
+}
+
+test "an operand is atomic, an operation is not" {
+    expect is_atomic("x")
+    expect is_atomic("a.b(c + d)[1]?")
+    expect is_atomic("\"text\"")
+    expect not is_atomic("a + b")
+    expect not is_atomic("-x")
+    expect not is_atomic("not x")
+    expect not is_atomic("x as u8")
+}

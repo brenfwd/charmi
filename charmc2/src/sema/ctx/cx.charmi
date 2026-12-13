@@ -44,6 +44,9 @@ import diag.diagnostic
 import diag.diagnostic.Diagnostic
 import diag.diagnostic.LineAt
 import diag.diagnostic.message_of
+import index.hygiene.Mark
+import index.hygiene.Marks as TokenMarks
+import index.hygiene.USER
 import index.scope
 import index.scope.ItemScopes
 import sema.ctx.expect.Access
@@ -241,6 +244,9 @@ pub const Expansion = struct {
     /// The call, a node of the current source.
     pub call: Node,
     pub macro_decl: DeclId,
+    /// The hygiene marks of the fragment's tokens, and the one the macro's own `quote`s have.
+    pub marks: TokenMarks,
+    pub own: Mark,
     /// The macro's module, where the names of its `quote`s are looked up.
     pub module: DeclId,
     /// The number the checker knows the expansion's tree by.
@@ -360,9 +366,12 @@ pub const Cx = linear struct {
             scopes: parts.scopes,
             id: OWN_SOURCE,
             module: parts.module,
+            marks: TokenMarks.user(),
+            own: USER,
             base: parts.syntax.syntax.span(parts.syntax.node).lo,
             site: None,
             macro_decl: None,
+            call_offset: 0,
             first: 0,
         }
         if sources.push(frame) is Err(stop) {
@@ -676,8 +685,21 @@ pub const Cx = linear struct {
     /// `Failed` for a local the checker has not bound (a use the index bound to a local that the
     /// check never reached).  `None` when the name is no local: `lookup` it.
     pub fn binding(self: &Cx, at: Node) ?Binding {
-        let local = self.sources.local_of(at) ?? return None
-        Some(self.sources.binding(local) ?? .Failed)
+        if self.sources.local_of(at) is Some(local) {
+            return Some(self.sources.binding(local) ?? .Failed)
+        }
+        self.outer_name_binding(at)
+    }
+
+    // What an expansion's name `at` means in the source the expansion was called from: a name the
+    // call's arguments brought in carries that source's mark.  `None` outside an expansion.
+    fn outer_name_binding(self: &Cx, at: Node) ?Binding {
+        let top = self.sources.top()
+        if top.site is None or top.syntax.kind(at) != .Name { return None }
+        let tok = top.syntax.main_token(at)
+        let Ok(mark) = self.sources.mark_of(tok) else { return None }
+        let Ok(name) = self.ctx().symbols.intern(top.syntax.token_text(tok)) else { return None }
+        self.sources.outer_binding(at, name, mark)
     }
 
     /// Binds the local `local` of the current source.  A compile-time binding starts a new
@@ -699,6 +721,21 @@ pub const Cx = linear struct {
 
     /// The module whose names the current source sees.
     pub fn module(self: &Cx) DeclId { self.sources.top().module }
+
+    /// The module whose names the token `tok` of the current source means (`Sources.module_of`).
+    pub fn module_of(self: &Cx, tok: Tok) Stop!DeclId { self.sources.module_of(tok) }
+
+    /// What the name `name` written with `mark` at the node `at` means as a local of the current
+    /// source or of the sources its expansions were called from (`Sources.outer_binding`).
+    pub fn outer_binding(self: &Cx, at: Node, name: Sym, mark: Mark) ?Binding {
+        self.sources.outer_binding(at, name, mark)
+    }
+
+    /// How many expansions deep the check is.
+    pub fn expansion_depth(self: &Cx) usize { self.sources.depth() - 1 }
+
+    /// The hygiene mark of the token `tok` of the current source.
+    pub fn mark_of(self: &Cx, tok: Tok) Stop!Mark { self.sources.mark_of(tok) }
 
     /// What a name that is not a local means in `scope_decl` (the `lookup` query, asked once per
     /// check and name).
@@ -736,17 +773,37 @@ pub const Cx = linear struct {
             scopes: expansion.scopes,
             id,
             module: expansion.module,
+            marks: expansion.marks,
+            own: expansion.own,
             base: 0,
             site: Some(pos),
             macro_decl: Some(expansion.macro_decl),
+            call_offset: self.sources.top().syntax.offset_in_item(expansion.call) ?? 0,
             first: 0,
         }
         self.sources.push(frame)?
         Ok(id)
     }
 
+    /// Checks the node `root` of `expansion` in place of the call: as a block when `as_block`, else
+    /// as an expression, converted to `want`.
+    pub fn check_expansion(
+        @noescape self: &mut Cx,
+        expansion: Expansion,
+        root: Node,
+        as_block: bool,
+        want: Expect,
+    ) Stop!NodeId {
+        self.enter_expansion(expansion)?
+        let made = if as_block { self.block(root, want) } else { self.value(root, want) }
+        let left = self.leave_expansion()
+        let node = made?
+        left?
+        Ok(node)
+    }
+
     /// Leaves the innermost expansion.
-    pub fn leave_expansion(self: &mut Cx) Stop!void {
+    pub fn leave_expansion(@noescape self: &mut Cx) Stop!void {
         if self.sources.pop() is None { return Err(self.ctx().bug("ctx: no expansion to leave")) }
         Ok()
     }

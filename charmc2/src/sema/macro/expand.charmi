@@ -1,0 +1,114 @@
+// sema.macro.expand: the `expansion` query's compute (6.4).
+//
+// Exports, each imported by name (`import sema.macro.expand.expansion`): `expansion`.
+//
+// The key is a macro and the arguments of one call (`sema.macro.args`).  The compute reads the
+// macro's syntax, binds the parameters, runs the body (`sema.macro.eval`) and gives the text it
+// returned with a hygiene mark and an origin for each token the parser reads in it.  A macro that
+// reaches `@compile_error` gives a failed, empty expansion and a C0005 at that call in the
+// macro's own source; the call that asked has nothing more to report.
+//
+// Hygiene.  The bytes a `quote` wrote carry one mark of this expansion, `own`; each `gensym` a
+// further mark of its own, `own + n`; bytes of the arguments keep the marks they had in the
+// call's source.  The mark is a hash of the key, so equal calls get equal marks, whatever the
+// schedule, and two expansions nest without taking each other's names (a collision needs equal
+// 15-bit hashes of two keys that meet in one scope).  Precedent: rustc's `SyntaxContext` is a
+// fresh number per expansion; a hash of the key is the same without a counter that would make the
+// result depend on the order expansions ran in.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import index.hygiene.Mark
+import sema.macro.args.Wanted
+import sema.macro.args.from_value
+import sema.macro.code.Code as CodeValue
+import sema.macro.code.CodeBuilder
+import sema.macro.eval.Eval
+import sema.macro.fragment.read_marks
+import sema.macro.shape.shape_of
+import sema.queries.expansion.CallKey
+import sema.queries.expansion.Expanded
+import sema.queries.expansion.Origin
+import sema.queries.host.Host
+import sema.queries.items.ItemSyntax
+import sema.queries.shape.kept
+import sema.query.db.Db
+
+// The bits of a key's hash a mark keeps; the rest of the mark counts a run's `gensym`s.
+const HASH_BITS: u32 = 15
+const COUNTER_BITS: u32 = 16
+// Set in every mark of an expansion: no expansion's mark is the user's.
+const EXPANDED: u32 = 0x8000_0000
+
+/// The expansion of the call `key`.
+pub fn expansion(db: &Db(Host), key: &CallKey) Stop!Expanded {
+    let host = db.host()
+    let ctx = db.ctx()
+    let alloc = ctx.alloc()
+    let .Decl(decl) = key.macro else { return Err(ctx.unimplemented("a macro that is generic")) }
+    let args = from_value(host, ctx, alloc, key.args)?
+    let found = host.item(db.job(), decl)?
+        ?? return Err(ctx.unimplemented("a macro that no file writes"))
+    let shape = shape_of(host.symbols, alloc, &found)?
+        ?? return Err(ctx.bug("macro: a macro that is no function"))
+    let own = own_mark(key)
+    var run = Eval.init(db, alloc, shape, host.decls.parent(decl) ?? decl, own)
+    defer run.deinit()
+    let made = run.call(args.items)
+    match made {
+        Ok(code) => finish(db, &code, args.wanted, own),
+        Err(.Failed) => {
+            report_failure(db, decl, &run, &found)?
+            Ok(failed_expansion())
+        },
+        Err(.OutOfMemory) => Err(.OutOfMemory),
+        Err(.StackExhausted) => Err(ctx.exhausted("macro nested too deeply")),
+        Err(.Stopped(stop)) => Err(stop),
+    }
+}
+
+// The mark of the `quote`s of the expansion of `key`.
+pub fn own_mark(key: &CallKey) Mark {
+    let h = key.hash()
+    let bits = ((h >> 32) ^ h).truncate(u32) & ((1u32 << HASH_BITS) - 1)
+    Mark.from(EXPANDED | (bits << COUNTER_BITS))
+}
+
+// An expansion that failed: empty.
+fn failed_expansion() Expanded { Expanded { text: "", marks: &[], origins: &[], failed: true } }
+
+// The expansion of `code`: the text the call is parsed as, with the marks of its tokens.
+fn finish(db: &Db(Host), code: &CodeValue, wanted: Wanted, own: Mark) Stop!Expanded {
+    let ctx = db.ctx()
+    let alloc = ctx.alloc()
+    var b = CodeBuilder.init(alloc)
+    errdefer b.deinit()
+    if wanted == .Stmts { b.push_text("{", own, false, 0)? }
+    b.push_code(code)?
+    if wanted == .Stmts { b.push_text("}", own, false, 0)? }
+    let whole = b.finish(false)
+    var problems = Buf.for_file(alloc)
+    defer problems.deinit()
+    let read = read_marks(db.job(), alloc, &whole, own, wanted, &mut problems)?
+    let keep = db.keep()
+    Ok(Expanded {
+        text: kept(u8, keep, whole.text)?,
+        marks: kept(Mark, keep, read.marks)?,
+        origins: kept(Origin, keep, read.origins)?,
+        failed: false,
+    })
+}
+
+// C0005 at the `@compile_error` the macro reached.
+fn report_failure(db: &Db(Host), decl: DeclId, run: &Eval, found: &ItemSyntax) Stop!void {
+    let failure = run.failure ?? return Err(db.ctx().bug("macro: a failed run without a failure"))
+    let alloc = db.ctx().alloc()
+    var buf = Buf.for_decl(alloc, db.host().decls.fingerprint(decl))
+    let at = Pos.rel(failure.at, failure.at + 1)
+    let made = Builder.init(alloc, .UserCompileError, at, "in this expansion", failure.message)
+    buf.report(made.finish())
+    db.report(buf)
+}

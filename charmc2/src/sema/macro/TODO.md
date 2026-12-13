@@ -40,3 +40,35 @@ check the result in place of the call.
 - The standard library's macros (`println`, `fmt` and the others the std inventory lists) expand and check;
   their format-string diagnostics match the corpus.
 - The reject and run cases of the macro family.
+
+## Status (piece 5)
+
+Done: the `expansion` query (`expand`), run by its own small evaluator (`eval`) over code, string,
+integer, bool and list values (`value`, `env`); `quote` with `$x`, `$( .. )*`, `$$` (`template`);
+parenthesising of a non-operand splice (`splice`); hygiene by marks on the text (`code` runs,
+`fragment.token_marks`); a macro call `m(args..)` in `sema/body/macro_call` (arity, M0003 depth,
+Expr then Stmts reading, `Cx.check_expansion`); caller names in arguments resolve at the call
+(`Cx.binding`, `Cx.module_of`); `@compile_error` is C0005 at the macro.
+
+## Left
+
+- **The interpreter route.**  `interp` has no code values (`types.key.ValueKey` has no code kind, `lower`
+  has no `quote`, `consteval` evaluates part of the language), so `eval` runs a macro's syntax itself.  It
+  supports `quote`, `let`, `return`, `if` / `comptime if`, `args.len`, indexing and slicing of the variadic
+  tail, `meta.ident|gensym|lit`, calls of other macro functions, `@compile_error`, and integer, string and
+  bool operators; anything else is `unimplemented`.  The std macros (`fmt`, `println`, `writer_call`) need
+  `for`, `comptime if` on types and `format.width_names`: they wait for code values in `interp`; then
+  `eval` and `value` go away and `expand` calls the interpreter.
+- `@compile_error_at` and C0005 at the caller's tokens: `Expanded` carries one `failed` flag, no error list.
+- M0001 for a brace argument parsed as `Ast(K)`, M0002 and M0005; brace calls `m { .. }` and `x.m { .. }`
+  (M0007), method macros (`comptime self: Ast(.Expr)`), `Take.Literal` and `Take.Items` arguments.
+- Item, type and pattern positions; item-level expansions into `module_items` (`sema/decl`).
+- A repetition inside a repetition (`template.emit_inner`); `meta` node constructors.
+- A syntax error in an expansion is M0001 at the call (the spec names no code for it).
+- `unsafe` in an expansion attributed to the macro for the audit; generic macros.
+- Stack: `Eval` depth limits (`CALL_DEPTH`, `EXPRESSION_DEPTH`) are small because the compute runs
+  inside `Db.descend` (P0202 on the 1 MiB job stack); an interpreter on its own segment lifts them.
+- The tree of an expansion lives in the check's scratch arena (`Opened.into_arena`, one `unsafe`): a
+  checker's source frame outlives the call that made it.
+- A macro's own body is not type-checked: `sema.body.job` skips a function with `is_macro` (the checker
+  has no `quote`, code types or `meta`); with code values in `interp` it is checked and run like any function.

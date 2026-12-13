@@ -1,0 +1,134 @@
+// sema.macro.args: the arguments of a macro call as one frozen value, and the values a macro computes.
+//
+// Exports, each imported by name (`import sema.macro.args.Args`): `Arg`, `Wanted`, `Args`, `intern`,
+// `from_value`.
+//
+// The `expansion` query is keyed by the macro and one `ValueId` (`sema.queries.expansion.CallKey`).
+// Here that value is the bytes of the call's arguments, as `Saver` writes them: what the call
+// wants (`Wanted`), then each argument.  A code argument is its text with its runs (hygiene mark,
+// origin), so two calls with equal arguments, marks included, share one expansion, and a position
+// in the caller's file is in no key (an expansion that moved is the same expansion).  The bytes
+// are interned as an array of `u8`, the one form of frozen data the pool already holds, which is
+// what keeps this directory off any value kind `types` has not been asked for.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import index.hygiene.Mark
+import sema.macro.code.Code
+import sema.macro.code.Seg
+import sema.queries.host.Host
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import types.key.BytesValue
+import types.key.U8
+import types.key.ValueId
+
+/// What a call is expanded into: how the text is read.
+pub const Wanted = enum(u8) {
+    /// One expression.
+    Expr = 0,
+    /// Statements: the text is read as the inside of a block.
+    Stmts = 1,
+}
+
+/// An argument of a call.
+pub const Arg = enum {
+    /// A code argument; the text borrows the bytes of the key's value.
+    Code(Code),
+    Int(i64),
+    Bool(bool),
+    /// A `[]u8` literal.
+    Str([]u8),
+}
+
+/// The arguments of a call, flat as written, and what the call wants.
+pub const Args = struct {
+    pub wanted: Wanted,
+    pub items: []Arg,
+}
+
+const CODE: u8 = 0
+const INT: u8 = 1
+const BOOL: u8 = 2
+const STR: u8 = 3
+
+/// The arguments as one value of the pool.  A `Val.Items` is never an argument.
+pub fn intern(host: &Host, ctx: &Ctx, args: &Args) Stop!ValueId {
+    var out = List(u8).init(ctx.alloc())
+    defer out.deinit()
+    let saver = Saver.init(host, ctx)
+    saver.byte(&mut out, args.wanted as u8)?
+    saver.length(&mut out, args.items.len)?
+    for item in args.items { save_arg(&saver, &mut out, &item)? }
+    let array = host.pool.array_of(U8, out.len() as u64)?
+    host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue { ty: array, bytes: out.as_slice() }))
+}
+
+fn save_arg(saver: &Saver, out: &mut List(u8), arg: &Arg) Stop!void {
+    match *arg {
+        .Code(code) => {
+            saver.byte(out, CODE)?
+            saver.flag(out, code.expr)?
+            saver.text(out, code.text)?
+            saver.length(out, code.segs.len)?
+            for seg in code.segs {
+                saver.number(out, seg.len)?
+                saver.number(out, seg.mark.raw())?
+                saver.flag(out, seg.from_call)?
+                saver.number(out, seg.at)?
+            }
+        },
+        .Int(n) => {
+            saver.byte(out, INT)?
+            saver.wide(out, n.truncate(u64))?
+        },
+        .Bool(yes) => {
+            saver.byte(out, BOOL)?
+            saver.flag(out, yes)?
+        },
+        .Str(bytes) => {
+            saver.byte(out, STR)?
+            saver.text(out, bytes)?
+        },
+    }
+    Ok()
+}
+
+/// The arguments `value` holds (`intern`), in `alloc`; the texts borrow the pool's bytes.
+pub fn from_value(host: &Host, ctx: &Ctx, alloc: Allocator, value: ValueId) Stop!Args {
+    let key = host.pool.value_key(value)
+    let .Bytes(bytes) = key else { return Err(ctx.bug("macro: call arguments that are no bytes")) }
+    var loader = Loader.init(host, ctx, bytes.bytes)
+    let wanted = match loader.byte()? {
+        0 => Wanted.Expr,
+        1 => Wanted.Stmts,
+        _ => return Err(ctx.bug("macro: an unknown expansion kind")),
+    }
+    var items = List(Arg).init(alloc)
+    errdefer items.deinit()
+    for _ in 0..loader.length()? { items.push(load_arg(&mut loader, alloc)?)? }
+    loader.finish()?
+    Ok(Args { wanted, items: items.leak() })
+}
+
+fn load_arg(loader: &mut Loader, alloc: Allocator) Stop!Arg {
+    match loader.byte()? {
+        CODE => {
+            let expr = loader.flag()?
+            let text = loader.text()?
+            var segs = List(Seg).init(alloc)
+            errdefer segs.deinit()
+            for _ in 0..loader.length()? {
+                let len = loader.number()?
+                let mark = Mark.from(loader.number()?)
+                let from_call = loader.flag()?
+                segs.push(Seg { len, mark, from_call, at: loader.number()? })?
+            }
+            Ok(.Code(Code { text, segs: segs.leak(), expr }))
+        },
+        INT => Ok(.Int(loader.wide()?.truncate(i64))),
+        BOOL => Ok(.Bool(loader.flag()?)),
+        STR => Ok(.Str(loader.text()?)),
+        _ => Err(Stop.Bug),
+    }
+}
