@@ -1,0 +1,718 @@
+// analysis.ranges.transfer: the range analysis as a dataflow problem of `analysis.flow.solve`.
+//
+// Exports (`import analysis.ranges.transfer.RangeProblem`): `RangeProblem`.
+//
+// The transfer of each instruction kind is the table of `analysis.ranges.ranges`.  Every transfer
+// reads its operands first, then forgets what the instruction writes (its destination and its
+// `Effect`), then records what it knows of the destination: so `i = i + 1` keeps, shifted by one,
+// the differences the old `i` had (5.2 "loop counters"; "`i < xs.len` proves `xs[i]`" in the next
+// round of a loop).  A transfer of an unreached fact does nothing.
+
+import analysis.ranges.eval
+import analysis.ranges.fact.Diff
+import analysis.ranges.fact.Fact
+import analysis.ranges.fact.Side
+import analysis.ranges.fact.Test
+import analysis.ranges.num.Interval
+import analysis.ranges.num.Num
+import analysis.ranges.refine
+import analysis.ranges.refine.negated
+import analysis.ranges.refine.side_of
+import analysis.ranges.summary.Step
+import analysis.ranges.terms.TermId
+import analysis.ranges.terms.Terms
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.AggregateKind
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.Branch
+import cir.inst.Call
+import cir.inst.Cast
+import cir.inst.Deferred
+import cir.inst.Discriminant
+import cir.inst.Intrinsic
+import cir.inst.IntrinsicOp
+import cir.inst.Len
+import cir.inst.MakeView
+import cir.inst.Operand
+import cir.inst.RawAddr
+import cir.inst.Ref
+import cir.inst.Repeat
+import cir.inst.Slice
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+import cir.inst.Unary
+import cir.inst.ViewConst
+import cir.inst.ViewUpcast
+import types.key.IntKind
+
+/// The range analysis of one function as a forward problem over `Fact`.
+pub const RangeProblem = struct {
+    alloc: Allocator,
+    function: &Function,
+    terms: &Terms,
+
+    /// The problem of `function`, whose terms are `terms`.
+    pub fn init(alloc: Allocator, function: &Function, terms: &Terms) RangeProblem {
+        RangeProblem { alloc, function, terms }
+    }
+
+    // ---- the lattice
+
+    /// The `Problem` member: nothing reached.
+    pub fn bottom(self: &mut RangeProblem) Stop!Fact { Ok(Fact.unreached(self.alloc)) }
+
+    /// The `Problem` member: the entry knows the types of the parameters.
+    pub fn boundary(self: &mut RangeProblem) Stop!Fact { Ok(Fact.entry(self.alloc)) }
+
+    /// The `Problem` member.
+    pub fn clone(self: &mut RangeProblem, fact: &Fact) Stop!Fact { fact.clone() }
+
+    /// The `Problem` member.
+    pub fn deinit_fact(self: &mut RangeProblem, fact: Fact) void { fact.deinit() }
+
+    /// The `Problem` member.
+    pub fn join(self: &mut RangeProblem, into: &mut Fact, from: &Fact) Stop!bool {
+        into.join(self.terms, from)
+    }
+
+    /// The `Problem` member.
+    pub fn widen(self: &mut RangeProblem, into: &mut Fact, from: &Fact) Stop!bool {
+        into.widen(self.terms, from)
+    }
+
+    /// The `Problem` member: what the branch's condition says on the edge.
+    pub fn edge(self: &mut RangeProblem, fact: &mut Fact, from: BlockId, to: BlockId) Stop!void {
+        refine.edge(fact, self.terms, self.function, from, to)
+    }
+
+    // ---- instructions
+
+    /// The `Problem` member: I1, I6.
+    pub fn assign(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Assign) Stop!void {
+        if not fact.reached { return Ok() }
+        let src = v.src.place()
+        if src is Some(place) and
+            self.terms.exact(place) is Some(s) and
+            self.terms.exact(v.dst) == Some(s) {
+            return Ok()
+        }
+        self.write(fact, at, v.dst)
+        let d = self.terms.exact(v.dst) ?? return Ok()
+        self.copy_into(fact, d, &v.src)
+    }
+
+    /// The `Problem` member: a mutable borrow forgets what it may change (I11).
+    pub fn ref(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Ref) Stop!void {
+        self.write(fact, at, v.dst)
+        Ok()
+    }
+
+    /// The `Problem` member.
+    pub fn raw_addr(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &RawAddr) Stop!void {
+        self.write(fact, at, v.dst)
+        Ok()
+    }
+
+    /// The `Problem` member: the new slice's length is `hi - lo` (I9).
+    pub fn slice(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Slice) Stop!void {
+        if not fact.reached { return Ok() }
+        let base = self.base_len(fact, v.of)
+        let lo = if v.lo is Some(op) {
+            side_of(self.terms, &op)
+        } else {
+            Some(Side.Value(Num.ZERO))
+        }
+        let hi = if v.hi is Some(op) { side_of(self.terms, &op) } else { base }
+        let lo_ival = self.side_interval(fact, lo)
+        let hi_ival = self.side_interval(fact, hi)
+        let width = self.side_diff(fact, hi, lo)
+        let least = self.side_diff(fact, lo, hi).negated()
+        self.write(fact, at, v.dst)
+        let d = self.terms.exact(v.dst) ?? return Ok()
+        let len = self.terms.len_of(d) ?? return Ok()
+        let exact = Interval.init(hi_ival.lo.sub(lo_ival.hi), hi_ival.hi.sub(lo_ival.lo))
+        fact.set_interval(self.terms, len, exact.meet(&Interval.init(least, width)))?
+        if hi is Some(.Term(h)) {
+            fact.add_diff(self.terms, len, h, lo_ival.lo.negated())?
+            fact.add_diff(self.terms, h, len, lo_ival.hi)?
+        }
+        Ok()
+    }
+
+    /// The `Problem` member: negation and `~` by their arithmetic, `not` swaps (I8, I10).
+    pub fn unary(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Unary) Stop!void {
+        if not fact.reached { return Ok() }
+        let arg = self.operand_interval(fact, &v.arg)
+        let arg_cond = if self.operand_term(&v.arg) is Some(t) { fact.cond(t) } else { None }
+        let constant = if v.arg is .Const(value) { self.terms.constant(value) } else { .Other }
+        self.write(fact, at, v.dst)
+        let d = self.terms.exact(v.dst) ?? return Ok()
+        match v.op {
+            .Not => {
+                if arg_cond is Some(c) { fact.set_cond(d, c.on_false, c.on_true)? }
+                if constant is .Bool(b) { self.constant_bool(fact, d, not b)? }
+            },
+            .Neg => fact.set_interval(self.terms, d, eval.negate(arg ?? return Ok()))?,
+            .BitNot => {
+                let kind = self.terms.int_kind(d) ?? return Ok()
+                fact.set_interval(self.terms, d, eval.bit_not(arg ?? return Ok(), kind))?
+            },
+        }
+        Ok()
+    }
+
+    /// The `Problem` member: arithmetic (I7, I8) and comparisons (I10).
+    pub fn binary(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Binary) Stop!void {
+        if not fact.reached { return Ok() }
+        if v.op.is_comparison() { return self.comparison(fact, at, v) }
+        let a = self.operand_interval(fact, &v.lhs)
+        let b = self.operand_interval(fact, &v.rhs)
+        defer var carried = List(Diff).init(self.alloc)
+        let lhs = self.operand_term(&v.lhs)
+        let rhs = self.operand_term(&v.rhs)
+        if lhs is Some(t) { fact.diffs_of(t, &mut carried)? }
+        if rhs is Some(t) and v.op != .Sub and v.op != .SubWrap { fact.diffs_of(t, &mut carried)? }
+        let lhs_minus_rhs = if lhs is Some(x) and rhs is Some(y) {
+            Some((fact.diff_bound(self.terms, x, y), fact.diff_bound(self.terms, y, x)))
+        } else {
+            None
+        }
+        self.write(fact, at, v.dst)
+        let d = self.terms.exact(v.dst) ?? return Ok()
+        let kind = self.terms.int_kind(d) ?? return Ok()
+        let full = Interval.of_int(kind)
+        let ia = a ?? full
+        let ib = b ?? full
+        let result = eval.binary(v.op, ia, ib, kind)
+        fact.set_interval(self.terms, d, result)?
+        if not is_sum(v.op, ia, ib, kind) or v.op == .Mul or v.op == .MulWrap { return Ok() }
+        if v.op == .Sub or v.op == .SubWrap {
+            if lhs_minus_rhs is Some((up, down)) {
+                fact.narrow(self.terms, d, Interval.init(down.negated(), up))?
+            }
+            return self.carry(
+                fact,
+                d,
+                lhs,
+                Interval.init(ib.hi.negated(), ib.lo.negated()),
+                &carried,
+            )
+        }
+        self.carry(fact, d, lhs, ib, &carried)?
+        self.carry(fact, d, rhs, ia, &carried)
+    }
+
+    // `d = x + o` with `o` in `shift`: `d - x` lies in `shift`, and every difference `x` had holds
+    // for `d` moved by `shift` (Q1: a sum is related to its operands).
+    fn carry(
+        self: &RangeProblem,
+        fact: &mut Fact,
+        d: TermId,
+        x: ?TermId,
+        shift: Interval,
+        carried: &List(Diff),
+    ) Stop!void {
+        let from = x ?? return Ok()
+        if shift.lo.is_inf() or shift.hi.is_inf() or shift.is_empty() { return Ok() }
+        for diff in carried.as_slice() {
+            if diff.x == from and diff.y != d {
+                fact.add_diff(self.terms, d, diff.y, diff.c.add(shift.hi))?
+            }
+            if diff.y == from and diff.x != d {
+                fact.add_diff(self.terms, diff.x, d, diff.c.sub(shift.lo))?
+            }
+        }
+        if from == d { return Ok() }
+        fact.add_diff(self.terms, d, from, shift.hi)?
+        fact.add_diff(self.terms, from, d, shift.lo.negated())
+    }
+
+    // A comparison: the `bool` remembers it for both of its values (I10).
+    fn comparison(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Binary) Stop!void {
+        let lhs = side_of(self.terms, &v.lhs)
+        let rhs = side_of(self.terms, &v.rhs)
+        self.write(fact, at, v.dst)
+        let d = self.terms.exact(v.dst) ?? return Ok()
+        let l = lhs ?? return Ok()
+        let r = rhs ?? return Ok()
+        if l is .Term(t) and self.terms.exact(v.dst) == Some(t) { return Ok() }
+        if r is .Term(t) and self.terms.exact(v.dst) == Some(t) { return Ok() }
+        fact.set_cond(d, Test.Cmp(v.op, l, r), Test.Cmp(negated(v.op), l, r))
+    }
+
+    /// The `Problem` member: conversions keep the value they convert (I6, I8).
+    pub fn cast(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Cast) Stop!void {
+        if not fact.reached { return Ok() }
+        let arg = self.operand_interval(fact, &v.arg)
+        let s = self.operand_term(&v.arg)
+        let whole = if v.arg.place() is Some(place) { self.terms.exact(place) } else { None }
+        let constant = if v.arg is .Const(value) { self.terms.constant(value) } else { .Other }
+        self.write(fact, at, v.dst)
+        self.apply_effect(fact, at)?
+        let d = self.terms.exact(v.dst) ?? return Ok()
+        match v.kind {
+            .IntWiden | .ToRange | .FromRange | .Distinct | .IntTruncate | .BitCast => {
+                let ival = arg ?? return Ok()
+                let fits = ival.within(&self.terms.range(d))
+                if not fits and (v.kind == .IntTruncate or v.kind == .BitCast) { return Ok() }
+                fact.set_interval(self.terms, d, ival)?
+                if s is Some(from) { self.same_value(fact, d, from)? }
+            },
+            .BoolToInt => {
+                var ival = Interval.init(Num.ZERO, Num.ONE)
+                if constant is .Bool(b) {
+                    ival = Interval.single(if b { Num.ONE } else { Num.ZERO })
+                }
+                fact.set_interval(self.terms, d, ival)?
+            },
+            .MutToShared => if whole is Some(from) { self.copy_term(fact, d, from)? },
+            // The other conversions tell nothing about an integer.
+            _ => {},
+        }
+        Ok()
+    }
+
+    /// The `Problem` member: each operand is written to the part it fills; the payloads of the
+    /// variants not built are EMPTY.
+    pub fn aggregate(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        at: InstId,
+        v: &Aggregate,
+    ) Stop!void {
+        if not fact.reached { return Ok() }
+        defer var parts = List((TermId, Operand)).init(self.alloc)
+        let d = self.terms.exact(v.dst)
+        if d is Some(whole) {
+            for (index, arg) in v.args.enumerate() {
+                let step = part_step(v.kind, index.truncate(u32)) ?? continue
+                if self.terms.child(whole, step) is Some(part) { parts.push((part, arg))? }
+            }
+        }
+        defer var values = List((TermId, ?Interval, ?TermId)).init(self.alloc)
+        for (part, arg) in parts.as_slice() {
+            values.push((part, self.operand_interval(fact, &arg), self.operand_term(&arg)))?
+        }
+        self.write(fact, at, v.dst)
+        for (part, ival, from) in values.as_slice() {
+            if ival is Some(known) { fact.set_interval(self.terms, part, known)? }
+            if from is Some(s) { self.same_value(fact, part, s)? }
+        }
+        let whole = d ?? return Ok()
+        if v.kind is .Case(built) { self.empty_payloads(fact, whole, built)? }
+        Ok()
+    }
+
+    /// The `Problem` member.
+    pub fn repeat(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Repeat) Stop!void {
+        self.write(fact, at, v.dst)
+        Ok()
+    }
+
+    /// The `Problem` member: I3.
+    pub fn len(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Len) Stop!void {
+        if not fact.reached { return Ok() }
+        self.write(fact, at, v.dst)
+        self.apply_effect(fact, at)
+    }
+
+    /// The `Problem` member: the index of a variant.
+    pub fn discriminant(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        at: InstId,
+        v: &Discriminant,
+    ) Stop!void {
+        if not fact.reached { return Ok() }
+        self.write(fact, at, v.dst)
+        self.apply_effect(fact, at)
+    }
+
+    /// The `Problem` member: I11, I12.
+    pub fn call(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Call) Stop!void {
+        if not fact.reached { return Ok() }
+        if v.dst is Some(dst) { self.write(fact, at, dst) } else { self.forget_effect(fact, at) }
+        self.apply_effect(fact, at)
+    }
+
+    /// The `Problem` member.
+    pub fn make_view(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &MakeView) Stop!void {
+        self.write(fact, at, v.dst)
+        Ok()
+    }
+
+    /// The `Problem` member.
+    pub fn view_upcast(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        at: InstId,
+        v: &ViewUpcast,
+    ) Stop!void {
+        self.write(fact, at, v.dst)
+        Ok()
+    }
+
+    /// The `Problem` member.
+    pub fn view_const(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        at: InstId,
+        v: &ViewConst,
+    ) Stop!void {
+        self.write(fact, at, v.dst)
+        Ok()
+    }
+
+    /// The `Problem` member: the integer operations by their arithmetic (I8).
+    pub fn intrinsic(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        at: InstId,
+        v: &Intrinsic,
+    ) Stop!void {
+        if not fact.reached { return Ok() }
+        let a = if v.args.get(0) is Some(op) { self.operand_interval(fact, op) } else { None }
+        let b = if v.args.get(1) is Some(op) { self.operand_interval(fact, op) } else { None }
+        let x = if v.args.get(0) is Some(op) { self.operand_term(op) } else { None }
+        let y = if v.args.get(1) is Some(op) { self.operand_term(op) } else { None }
+        if v.dst is Some(dst) { self.write(fact, at, dst) } else { self.forget_effect(fact, at) }
+        let dst = v.dst ?? return Ok()
+        let d = self.terms.exact(dst) ?? return Ok()
+        match v.op {
+            .IntMin | .IntMax => self.min_max(fact, d, v.op == .IntMin, a, b, x, y),
+            .IntCheckedAdd | .IntCheckedSub | .IntCheckedMul | .IntCheckedDiv | .IntCheckedRem => {
+                let payload = self.terms.child(d, Step.Payload(0, 0)) ?? return Ok()
+                let kind = self.terms.int_kind(payload) ?? return Ok()
+                let op = checked_op(v.op)
+                fact.set_interval(
+                    self.terms,
+                    payload,
+                    eval.binary(op, a ?? return Ok(), b ?? return Ok(), kind),
+                )
+            },
+            .IntSaturatingAdd |
+                .IntSaturatingSub |
+                .IntSaturatingMul |
+                .IntAddUnchecked |
+                .IntSubUnchecked |
+                .IntMulUnchecked => {
+                let kind = self.terms.int_kind(d) ?? return Ok()
+                let exact = eval.exact(checked_op(v.op), a ?? return Ok(), b ?? return Ok(), kind)
+                fact.set_interval(self.terms, d, eval.saturate(exact, kind))
+            },
+            .MathCountOnes | .MathLeadingZeros | .MathTrailingZeros => {
+                let kind = if x is Some(t) { self.terms.int_kind(t) } else { None }
+                let bits = (kind ?? return Ok()).bits()
+                fact.set_interval(self.terms, d, Interval.init(Num.ZERO, Num.from(bits as u128)))
+            },
+            .MemFromRawParts | .MemFromRawPartsMut => {
+                let len = self.terms.len_of(d) ?? return Ok()
+                fact.set_interval(self.terms, len, b ?? return Ok())?
+                if y is Some(count) { self.same_value(fact, len, count)? }
+                Ok()
+            },
+            // The other operations give their type's interval.
+            _ => Ok(),
+        }
+    }
+
+    // `min(a, b)` is at most both, `max(a, b)` at least both (5.3 "the shorter of two lengths
+    // bounds both").
+    fn min_max(
+        self: &RangeProblem,
+        fact: &mut Fact,
+        d: TermId,
+        is_min: bool,
+        a: ?Interval,
+        b: ?Interval,
+        x: ?TermId,
+        y: ?TermId,
+    ) Stop!void {
+        let full = self.terms.range(d)
+        let ia = a ?? full
+        let ib = b ?? full
+        fact.set_interval(self.terms, d, if is_min { eval.min(ia, ib) } else { eval.max(ia, ib) })?
+        for operand in [x, y] {
+            let t = operand ?? continue
+            if t == d { continue }
+            if is_min {
+                fact.add_diff(self.terms, d, t, Num.ZERO)?
+            } else {
+                fact.add_diff(self.terms, t, d, Num.ZERO)?
+            }
+        }
+        Ok()
+    }
+
+    /// The `Problem` member.
+    pub fn storage_live(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        at: InstId,
+        local: LocalId,
+    ) Stop!void {
+        self.forget_local(fact, local)
+        Ok()
+    }
+
+    /// The `Problem` member: the local's terms die (I11).
+    pub fn storage_dead(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        at: InstId,
+        local: LocalId,
+    ) Stop!void {
+        self.forget_local(fact, local)
+        Ok()
+    }
+
+    /// The `Problem` member: the group's instructions follow as themselves.
+    pub fn deferred(self: &mut RangeProblem, fact: &mut Fact, at: InstId, v: &Deferred) Stop!void {
+        Ok()
+    }
+
+    // ---- terminators: their conditions act on the edges
+
+    /// The `Problem` member.
+    pub fn goto(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        block: BlockId,
+        target: BlockId,
+    ) Stop!void { Ok() }
+
+    /// The `Problem` member.
+    pub fn branch(self: &mut RangeProblem, fact: &mut Fact, block: BlockId, v: &Branch) Stop!void {
+        Ok()
+    }
+
+    /// The `Problem` member.
+    pub fn switch_int(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        block: BlockId,
+        v: &SwitchInt,
+    ) Stop!void {
+        Ok()
+    }
+
+    /// The `Problem` member.
+    pub fn switch_case(
+        self: &mut RangeProblem,
+        fact: &mut Fact,
+        block: BlockId,
+        v: &SwitchCase,
+    ) Stop!void {
+        Ok()
+    }
+
+    /// The `Problem` member.
+    pub fn exit(self: &mut RangeProblem, fact: &mut Fact, block: BlockId) Stop!void { Ok() }
+
+    /// The `Problem` member.
+    pub fn unreachable(self: &mut RangeProblem, fact: &mut Fact, block: BlockId) Stop!void { Ok() }
+
+    // ---- helpers
+
+    // Forgets what instruction `at` writes: its destination and its effect's runs.
+    fn write(self: &RangeProblem, fact: &mut Fact, at: InstId, dst: PlaceId) {
+        fact.forget(self.terms.forget_of(dst))
+        self.forget_effect(fact, at)
+    }
+
+    fn forget_effect(self: &RangeProblem, fact: &mut Fact, at: InstId) {
+        let e = self.terms.effect(at) ?? return
+        for run in self.terms.effect_runs(&e) { fact.forget(run) }
+    }
+
+    fn forget_local(self: &RangeProblem, fact: &mut Fact, local: LocalId) {
+        if self.terms.root(local) is Some(t) { fact.forget(self.terms.subtree(t)) }
+    }
+
+    // Records the relation of instruction `at`'s destination.
+    fn apply_effect(self: &RangeProblem, fact: &mut Fact, at: InstId) Stop!void {
+        let e = self.terms.effect(at) ?? return Ok()
+        let d = self.destination(at) ?? return Ok()
+        match e.relation {
+            .None => {},
+            .Equal(t) => self.copy_term(fact, d, t)?,
+            .LenEqual(t) => if self.terms.len_of(d) is Some(len) { self.copy_term(fact, len, t)? },
+            .Below(len) => {
+                let payload = self.terms.child(d, Step.Payload(0, 0)) ?? return Ok()
+                fact.add_diff(self.terms, payload, len, Num.MINUS_ONE)?
+            },
+            .Within(ival) => fact.set_interval(self.terms, d, ival)?,
+            .LenWithin(ival) => if self.terms.len_of(d) is Some(len) {
+                fact.set_interval(self.terms, len, ival)?
+            },
+        }
+        Ok()
+    }
+
+    fn destination(self: &RangeProblem, at: InstId) ?TermId {
+        let dst = self.function.inst(at).dst() ?? return None
+        self.terms.exact(dst)
+    }
+
+    // `d` takes the value of `operand`.
+    fn copy_into(self: &RangeProblem, fact: &mut Fact, d: TermId, operand: &Operand) Stop!void {
+        match *operand {
+            .Const(value) => match self.terms.constant(value) {
+                .Int(n) => fact.set_interval(self.terms, d, Interval.single(n)),
+                .Bool(b) => self.constant_bool(fact, d, b),
+                .Other => Ok(),
+            },
+            .Copy(place) | .Move(place) => {
+                let s = self.terms.exact(place) ?? return Ok()
+                self.copy_term(fact, d, s)
+            },
+        }
+    }
+
+    // A constant `bool`: its other value is never taken (I10).
+    fn constant_bool(self: &RangeProblem, fact: &mut Fact, d: TermId, value: bool) Stop!void {
+        if value {
+            fact.set_cond(d, Test.Nothing, Test.Never)
+        } else {
+            fact.set_cond(d, Test.Never, Test.Nothing)
+        }
+    }
+
+    // `d` takes the value of the term `s`, every tracked part of it too (I6).
+    fn copy_term(self: &RangeProblem, fact: &mut Fact, d: TermId, s: TermId) Stop!void {
+        if d == s { return Ok() }
+        defer var key = List(Step).init(self.alloc)
+        let base = self.terms.steps_of(s).len
+        for u in self.terms.subtree(s).iter() {
+            if self.terms.kind(u) == .Other { continue }
+            key.clear()
+            key.extend_from_slice(self.terms.steps_of(d))?
+            key.extend_from_slice(
+                self.terms.steps_of(u).slice(base, self.terms.steps_of(u).len) ?? continue,
+            )?
+            let target = self.terms.lookup(self.terms.local(d), key.as_slice()) ?? continue
+            self.same_value(fact, target, u)?
+        }
+        Ok()
+    }
+
+    // `d` equals the term `s`: its interval, its differences, or its tests.
+    fn same_value(self: &RangeProblem, fact: &mut Fact, d: TermId, s: TermId) Stop!void {
+        if d == s { return Ok() }
+        let kind = self.terms.kind(d)
+        if kind == .Bool {
+            if fact.cond(s) is Some(c) { fact.set_cond(d, c.on_true, c.on_false)? }
+            return Ok()
+        }
+        if kind == .Other or self.terms.kind(s) == .Other or self.terms.kind(s) == .Bool {
+            return Ok()
+        }
+        fact.set_interval(self.terms, d, fact.interval(self.terms, s))?
+        fact.add_diff(self.terms, d, s, Num.ZERO)?
+        fact.add_diff(self.terms, s, d, Num.ZERO)
+    }
+
+    // The payload terms of every variant but `built` hold nothing.
+    fn empty_payloads(self: &RangeProblem, fact: &mut Fact, whole: TermId, built: u32) Stop!void {
+        for u in self.terms.subtree(whole).iter() {
+            if u == whole or self.terms.kind(u) == .Other or self.terms.kind(u) == .Bool {
+                continue
+            }
+            let steps = self.terms.steps_of(u)
+            let first = steps.get(self.terms.steps_of(whole).len) ?? continue
+            if *first is .Payload(variant, _) and variant != built {
+                fact.set_interval(self.terms, u, Interval.EMPTY)?
+            }
+        }
+        Ok()
+    }
+
+    // The interval of an integer operand; `None` when the analysis does not know its type.
+    fn operand_interval(self: &RangeProblem, fact: &Fact, operand: &Operand) ?Interval {
+        match *operand {
+            .Const(value) => match self.terms.constant(value) {
+                .Int(n) => Some(Interval.single(n)),
+                .Bool(b) => Some(Interval.single(if b { Num.ONE } else { Num.ZERO })),
+                .Other => None,
+            },
+            .Copy(place) | .Move(place) => {
+                let t = self.operand_term(operand) ?? return None
+                Some(fact.interval(self.terms, t))
+            },
+        }
+    }
+
+    // The integer or length term an operand reads.
+    fn operand_term(self: &RangeProblem, operand: &Operand) ?TermId {
+        let place = operand.place() ?? return None
+        let t = self.terms.exact(place) ?? return None
+        let kind = self.terms.kind(t)
+        if kind == .Int or kind == .Len { Some(t) } else { None }
+    }
+
+    fn side_interval(self: &RangeProblem, fact: &Fact, side: ?Side) Interval {
+        match side ?? return Interval.len() {
+            .Term(t) => fact.interval(self.terms, t),
+            .Value(n) => Interval.single(n),
+        }
+    }
+
+    // The best bound of `a - b` for two sides.
+    fn side_diff(self: &RangeProblem, fact: &Fact, a: ?Side, b: ?Side) Num {
+        let x = a ?? return Num.POS_INF
+        let y = b ?? return Num.POS_INF
+        match (x, y) {
+            (.Term(s), .Term(t)) => fact.diff_bound(self.terms, s, t),
+            _ => self.side_interval(fact, a).hi.sub(self.side_interval(fact, b).lo),
+        }
+    }
+
+    // The length of the array or slice place `of`, as a side.
+    fn base_len(self: &RangeProblem, fact: &Fact, of: PlaceId) ?Side {
+        let t = self.terms.exact(of) ?? return None
+        if self.terms.len_of(t) is Some(len) { return Some(Side.Term(len)) }
+        None
+    }
+}
+
+// The step of an aggregate's part `index`.
+fn part_step(kind: AggregateKind, index: u32) ?Step {
+    match kind {
+        .Struct | .Tuple | .Closure => Some(Step.Field(index)),
+        .Array => Some(Step.Elem(index)),
+        .Case(variant) => Some(Step.Payload(variant, index)),
+        // A union's parts overlap: none is tracked apart.
+        .Union(_) => None,
+    }
+}
+
+// True when `op` is a sum or a product whose exact result is the result: overflow-checked, or
+// wrapping where the exact result fits.
+fn is_sum(op: BinaryOp, a: Interval, b: Interval, kind: IntKind) bool {
+    match op {
+        .Add | .Sub | .Mul => true,
+        .AddWrap | .SubWrap | .MulWrap => eval.exact(op, a, b, kind).within(&Interval.of_int(kind)),
+        // Other operators do not shift their operands.
+        _ => false,
+    }
+}
+
+// The operator a checked, saturating or unchecked operation computes.
+fn checked_op(op: IntrinsicOp) BinaryOp {
+    match op {
+        .IntCheckedAdd | .IntSaturatingAdd | .IntAddUnchecked => .Add,
+        .IntCheckedSub | .IntSaturatingSub | .IntSubUnchecked => .Sub,
+        .IntCheckedDiv => .Div,
+        .IntCheckedRem => .Rem,
+        // The rest multiply.
+        _ => .Mul,
+    }
+}
