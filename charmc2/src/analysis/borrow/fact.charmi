@@ -1,0 +1,194 @@
+// analysis.borrow.fact: the relation "holder may hold loan" at one point.
+//
+// Exports, each imported by name (`import analysis.borrow.fact.Fact`): `Fact`, `Holders`.
+//
+// A holder is a local, `Behind(i)` (the memory parameter i refers to), or `Kept` (everywhere a
+// borrow outlives the call that no parameter names: a thread, an untracked pointer).  Holders are
+// numbered: the locals by their ids, then `Behind(i)` per parameter, then `Kept`.  The fact is a
+// sorted list of (holder, loan) pairs, each packed in a `u64` with the holder in the high half,
+// so the loans of one holder are one run.  The lattice is the subsets ordered by inclusion; join
+// is union.
+
+import analysis.borrow.loans.LoanId
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.LocalId
+import std.mem
+
+/// The numbering of holders of one function.
+pub const Holders = struct {
+    pub locals: u32,
+    pub params: u32,
+
+    /// The holders of `function`.
+    pub fn from(function: &Function) Holders {
+        Holders { locals: function.locals().len, params: function.params().len }
+    }
+
+    /// The holder that is local `local`.
+    pub fn local(self: Holders, local: LocalId) u32 { local.raw() }
+
+    /// The holder that is the memory parameter `index` refers to.
+    pub fn behind(self: Holders, index: u32) u32 { self.locals + index }
+
+    /// The holder of what outlives the function where no parameter names it.
+    pub fn kept(self: Holders) u32 { self.locals + self.params }
+
+    /// The local a holder is, when it is one.
+    pub fn as_local(self: Holders, holder: u32) ?LocalId {
+        if holder < self.locals { LocalId.try_from(holder) } else { None }
+    }
+
+    /// The parameter whose memory a holder is, when it is a `Behind`.
+    pub fn as_behind(self: Holders, holder: u32) ?u32 {
+        if holder >= self.locals and holder < self.locals + self.params {
+            Some(holder - self.locals)
+        } else {
+            None
+        }
+    }
+
+    /// True for a holder that is in use until the function returns: a `Behind` or `Kept`.
+    pub fn outlives(self: Holders, holder: u32) bool { holder >= self.locals }
+}
+
+/// The pairs at one point.
+pub const Fact = linear struct {
+    pairs: List(u64),
+
+    /// No pair.
+    pub fn empty(alloc: Allocator) Fact { Fact { pairs: List(u64).init(alloc) } }
+
+    /// Frees the list.
+    pub fn deinit(self: Fact) void {
+        let Fact { pairs } = self
+        pairs.deinit()
+    }
+
+    /// A copy in `alloc`.
+    pub fn clone(self: &Fact, alloc: Allocator) Stop!Fact {
+        Ok(Fact { pairs: List(u64).from_slice(alloc, self.pairs.as_slice())? })
+    }
+
+    /// Every pair, in order.
+    pub fn as_slice(self: &Fact) []u64 { self.pairs.as_slice() }
+
+    /// The loans `holder` may hold, appended to `out` in increasing order.
+    pub fn held(self: &Fact, holder: u32, out: &mut List(LoanId)) Stop!void {
+        let (first, end) = self.run(holder)
+        for at in first..end { out.push(loan_of(*(self.pairs.get(at) ?? continue)))? }
+        Ok()
+    }
+
+    /// True when `holder` may hold `loan`.
+    pub fn holds(self: &Fact, holder: u32, loan: LoanId) bool {
+        let pair = pack(holder, loan)
+        let at = lower_bound(self.pairs.as_slice(), pair)
+        if self.pairs.get(at) is Some(found) { *found == pair } else { false }
+    }
+
+    /// True when `holder` holds nothing.
+    pub fn holds_nothing(self: &Fact, holder: u32) bool {
+        let (first, end) = self.run(holder)
+        first == end
+    }
+
+    /// Makes `holder` hold exactly `loans` (sorted, without repeats).  The run of `holder` is
+    /// replaced in place: the pairs after it move only when its length changes.
+    pub fn set(self: &mut Fact, holder: u32, loans: []LoanId) Stop!void {
+        let (first, end) = self.run(holder)
+        let old = end - first
+        if loans.len > old {
+            let grow = loans.len - old
+            self.pairs.push_n(grow, 0)?
+            let slots = self.pairs.as_mut_slice()
+            var k = slots.len
+            while k > end + grow {
+                k -= 1
+                put(slots, k, *(slots.get(k - grow) ?? break))
+            }
+        } else if loans.len < old {
+            let shrink = old - loans.len
+            let slots = self.pairs.as_mut_slice()
+            for k in end..slots.len { put(slots, k - shrink, *(slots.get(k) ?? break)) }
+            self.pairs.truncate(self.pairs.len() - shrink)
+        }
+        let slots = self.pairs.as_mut_slice()
+        for (k, loan) in loans.enumerate() { put(slots, first + k, pack(holder, loan)) }
+        Ok()
+    }
+
+    /// Adds `loans` to what `holder` may hold.
+    pub fn add(self: &mut Fact, holder: u32, loans: []LoanId) Stop!void {
+        for loan in loans {
+            let pair = pack(holder, loan)
+            let at = lower_bound(self.pairs.as_slice(), pair)
+            if self.pairs.get(at) is Some(found) and *found == pair { continue }
+            if self.pairs.insert(at, pair) is Err(_) { return Err(.OutOfMemory) }
+        }
+        Ok()
+    }
+
+    /// Makes `holder` hold nothing.
+    pub fn clear(self: &mut Fact, holder: u32) Stop!void { self.set(holder, &[]) }
+
+    /// Adds the pairs of `other`; true when this fact grew.
+    pub fn join(self: &mut Fact, other: &Fact) Stop!bool {
+        let mine = self.pairs.as_slice()
+        let theirs = other.pairs.as_slice()
+        var merged = self.pairs.init_like()
+        errdefer merged.deinit()
+        var i: usize = 0
+        var j: usize = 0
+        while i < mine.len and j < theirs.len {
+            let a = *(mine.get(i) ?? break)
+            let b = *(theirs.get(j) ?? break)
+            merged.push(if a <= b { a } else { b })?
+            if a <= b { i += 1 }
+            if b <= a { j += 1 }
+        }
+        merged.extend_from_slice(mine.slice(i, mine.len) ?? &[])?
+        merged.extend_from_slice(theirs.slice(j, theirs.len) ?? &[])?
+        let grew = merged.len() > mine.len
+        mem.replace(List(u64), &mut self.pairs, merged).deinit()
+        Ok(grew)
+    }
+
+    /// Makes this fact equal to `other`.
+    pub fn assign(self: &mut Fact, other: &Fact) Stop!void {
+        self.pairs.clear()
+        self.pairs.extend_from_slice(other.pairs.as_slice())?
+        Ok()
+    }
+
+    // The positions of the pairs of `holder`: `[first, end)`.
+    fn run(self: &Fact, holder: u32) (usize, usize) {
+        let pairs = self.pairs.as_slice()
+        let first = lower_bound(pairs, (holder as u64) << 32)
+        let end = lower_bound(pairs, (holder as u64 + 1) << 32)
+        (first, end)
+    }
+}
+
+/// The holder of a pair.
+pub fn holder_of(pair: u64) u32 { (pair >> 32).truncate(u32) }
+
+/// The loan of a pair.
+pub fn loan_of(pair: u64) LoanId { LoanId.try_from(pair.truncate(u32)) ?? LoanId.MIN }
+
+fn put(slots: []mut u64, at: usize, pair: u64) void {
+    if slots.get_mut(at) is Some(slot) { *slot = pair }
+}
+
+fn pack(holder: u32, loan: LoanId) u64 { (holder as u64) << 32 | loan.raw() as u64 }
+
+// The first position whose pair is not below `key`.
+fn lower_bound(pairs: []u64, key: u64) usize {
+    var lo: usize = 0
+    var hi = pairs.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if *(pairs.get(mid) ?? break) < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

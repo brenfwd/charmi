@@ -1,7 +1,7 @@
 # sema/errset/: errors, options and early exits
 
-Layer 5.  Depends on: layers 0-4, `sema/query`, `sema/tt`, `sema/body`.  Milestone 1 (declared sets, `?`, `??`),
-3 (inferred sets, conversions).  Specification: the error chapters (3 and 5.1) and section 4.6-4.7; inventory
+Layer 5.  Depends on: layers 0-4, `sema/ctx`, `sema/query`, `sema/queries`, `sema/tt`.  Milestone 1 (declared sets,
+`?`, `??`: part 1, in parallel with `body/`'s parts 2-4), 3 (inferred sets, conversions: part 2).  Specification: the error chapters (3 and 5.1) and section 4.6-4.7; inventory
 section 6.
 
 ## Owns
@@ -19,6 +19,15 @@ section 6.
 - What `main` and test blocks may return, and what the program does with it (the exit status and message), as
   typed-tree nodes that `entry/` uses.
 - The warning for an unused error-union result and the rule for what an `E!void` body may end with.
+
+## Surface for `body/`
+
+Each takes `cx: &mut sema.ctx.cx.Cx` and checks sub-expressions back through `cx.value` / `cx.block`:
+`propagate(cx, at, operand) NodeId` (`?`, `try`: the `Try` node with its exit), `or_else(cx, at, want) NodeId`
+(`??` with each right-hand form), `construct(cx, at, want) NodeId` (`Ok`, `Err`, `Some`, `None`, `Ok()`, `error.Name`),
+`coerce_error(cx, node, want) ?NodeId` (the error rows of `body/`'s coercion table; `None` when no row applies),
+`end_of_body(cx, block, want) NodeId` (the `E!void` rule).  Every error the item's own code raises goes to
+`cx.raise`, every callee whose inferred set flows in to `cx.flows_from`: that is `checked`'s result.
 
 ## Notes
 
@@ -46,3 +55,10 @@ Every member computes the same component, so the results agree whatever the entr
 A function's direct error sources and the callees whose sets flow in are part of `checked(function)` (see
 `sema/TODO.md`): the body is checked once, and both `error_set` and `body` read that result.  `error_set`'s
 `recover` walks the strongly connected component over `checked`.
+
+## Decided with the query declarations (this wins over the text above)
+
+The cycle recovery of `error_set` lives in its declaration (`sema/queries/error_set.charmi`), because a stage
+cannot hook into `recover`: it computes the least set over the cycle and reports nothing.  This directory orders
+the members of every set it computes with `error_set.sort_members`, so a set computed here and one recovered
+there are equal byte for byte.

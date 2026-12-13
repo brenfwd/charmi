@@ -1,0 +1,394 @@
+// analysis.borrow.loans: the loans of one function, and how places overlap.
+//
+// Exports, each imported by name (`import analysis.borrow.loans.Loans`): `Loans`, `LoanId`,
+// `Loan`, `Source`, `Places`, `Step`.
+//
+// Loans are numbered per function: one per `Ref` and `Slice` instruction in instruction order,
+// then two per parameter that can carry a borrow (`Own(i)`, `Deep(i)`), then `MadeUp`.  The
+// module doc comment of `analysis.borrow.borrow` says what each stands for.
+//
+// A place's steps are classified once (`Places`): a step stays in the local's own memory (a field,
+// a payload, an element of an array, or the pointee of a raw pointer that an `OWNS_POINTEE` type
+// holds, 7.4), or goes through a pointer (a reference, a raw pointer, a slice's elements).  Two
+// places overlap when they are of one local and one path is a prefix of the other, steps compared
+// one by one: different fields, payload values of one variant, or constant indexes are disjoint;
+// an index by a local stands for any index (4.4 "Borrows are of place paths").
+
+import analysis.borrow.shapes.Shapes
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.BorrowKind
+import cir.inst.Projection
+import cir.types.Types
+import cir.typing
+import types.key.TypeId
+
+/// A loan of one function.
+pub const LoanId = distinct(.niche) u32
+
+/// Where a loan comes from.
+pub const Source = enum {
+    /// The `Ref` or `Slice` instruction that makes it.
+    Borrow(InstId),
+    /// The borrows the value of parameter N holds.
+    Own(u32),
+    /// The borrows held by the memory parameter N refers to, at any depth.
+    Deep(u32),
+    /// A reference made up from an integer or a raw pointer.
+    MadeUp,
+}
+
+/// One loan.
+pub const Loan = struct {
+    pub source: Source,
+    /// The borrowed place; `None` for a parameter's or a made-up loan.
+    pub place: ?PlaceId,
+    pub kind: BorrowKind,
+    /// A slice of a place whose type is a slice: the loan is of the elements it refers to.
+    pub through: bool,
+}
+
+/// How one step of a place reaches its memory.
+pub const Step = enum(u8) {
+    /// A field, a payload, an element of an array, or what an owning handle points to.
+    Own,
+    /// What a reference points to.
+    Ref,
+    /// What a raw pointer points to.
+    Raw,
+    /// An element of a slice.
+    Elem,
+}
+
+/// The steps of every place of a function.
+pub const Places = linear struct {
+    starts: List(u32),
+    steps: List(Step),
+
+    /// Classifies the steps of every place of `function`.
+    pub fn build(ctx: &Ctx, function: &Function, types: &Types) Stop!Places {
+        var places = Places {
+            starts: List(u32).init(ctx.alloc()),
+            steps: List(Step).init(ctx.alloc())
+        }
+        errdefer places.deinit()
+        for place in function.places().iter() {
+            places.starts.push(places.steps.len().truncate(u32))?
+            let view = function.place(place)
+            var ty: ?TypeId = Some(function.local(view.local).ty)
+            var owner: ?TypeId = None
+            for step in view.path {
+                let before = ty ?? break
+                places.steps.push(classify(ctx, types, owner, before, &step)?)?
+                owner = Some(before)
+                ty = typing.step_type(ctx, types, before, &step)?
+            }
+        }
+        places.starts.push(places.steps.len().truncate(u32))?
+        Ok(places)
+    }
+
+    /// Frees the tables.
+    pub fn deinit(self: Places) void {
+        let Places { starts, steps } = self
+        starts.deinit()
+        steps.deinit()
+    }
+
+    /// The steps of `place`, one per projection.
+    pub fn steps(self: &Places, place: PlaceId) []Step {
+        let at = place.raw() as usize
+        let first = *(self.starts.get(at) ?? &0) as usize
+        let end = *(self.starts.get(at + 1) ?? &0) as usize
+        self.steps.as_slice().slice(first, end) ?? &[]
+    }
+
+    /// The index of the first step of `place` that goes through a pointer.
+    pub fn first_pointer(self: &Places, place: PlaceId) ?usize {
+        for (index, step) in self.steps(place).enumerate() {
+            if step != .Own { return Some(index) }
+        }
+        None
+    }
+
+    /// True when `place` is memory of its local's own.
+    pub fn is_own(self: &Places, place: PlaceId) bool { self.first_pointer(place) is None }
+
+    /// How many steps of `place` go through a pointer.
+    pub fn pointers(self: &Places, place: PlaceId) usize {
+        var count: usize = 0
+        for step in self.steps(place) { if step != .Own { count += 1 } }
+        count
+    }
+
+    /// True when some step of `place` goes through a raw pointer.
+    pub fn through_raw(self: &Places, place: PlaceId) bool {
+        for step in self.steps(place) { if step == .Raw { return true } }
+        false
+    }
+
+    /// True when a loan of `loan` (with `through`) reaches memory that a write of the whole of
+    /// `written` replaces: they overlap and no step of the loan's place past `written` goes
+    /// through a pointer.
+    pub fn write_touches(
+        self: &Places,
+        function: &Function,
+        written: PlaceId,
+        loan: PlaceId,
+        through: bool,
+    ) bool {
+        if not overlap(function, written, loan) { return false }
+        let depth = function.place(written).path.len
+        if through and function.place(loan).path.len >= depth { return false }
+        for (index, step) in self.steps(loan).enumerate() {
+            if index >= depth and step != .Own { return false }
+        }
+        true
+    }
+}
+
+// How `step` reaches its memory from a place of type `ty`, inside a value of type `owner`.
+fn classify(ctx: &Ctx, types: &Types, owner: ?TypeId, ty: TypeId, step: &Projection) Stop!Step {
+    match *step {
+        .Field(_) | .Payload(_, _) => Ok(.Own),
+        .ConstIndex(_) | .Index(_) => Ok(if types.key(ty) is .Slice(_) { .Elem } else { .Own }),
+        .Deref => {
+            if types.key(ty) is .Ref(_) { return Ok(.Ref) }
+            let holder = owner ?? return Ok(.Raw)
+            if types.key(holder) is .Nominal(_) and types.facts.marks(ctx, holder)?.owns_pointee {
+                return Ok(.Own)
+            }
+            Ok(.Raw)
+        },
+    }
+}
+
+/// True when `a` and `b` may be the same memory or one contains the other.  A `through` loan of
+/// a place overlaps what its place overlaps: what lies past the place's end is behind it.
+pub fn overlap(function: &Function, a: PlaceId, b: PlaceId) bool {
+    let left = function.place(a)
+    let right = function.place(b)
+    if left.local != right.local { return false }
+    let shared = if left.path.len < right.path.len { left.path.len } else { right.path.len }
+    for index in 0..shared {
+        let x = *(left.path.get(index) ?? return true)
+        let y = *(right.path.get(index) ?? return true)
+        if disjoint(&x, &y) { return false }
+    }
+    true
+}
+
+// True when two steps from one place never reach the same memory.
+fn disjoint(x: &Projection, y: &Projection) bool {
+    match (*x, *y) {
+        (.Field(i), .Field(j)) => i != j,
+        (.Payload(v, i), .Payload(w, j)) => v == w and i != j,
+        (.ConstIndex(i), .ConstIndex(j)) => i != j,
+        _ => false,
+    }
+}
+
+/// The loans of one function.
+pub const Loans = linear struct {
+    list: List(Loan),
+    by_inst: Map(InstId, LoanId),
+    // Per parameter: its `Own` loan (its `Deep` loan is the next one), or none.
+    params: List(?LoanId),
+    made_up: LoanId,
+    // The borrows of each local's places, in increasing order: those of local `l` are
+    // `of_locals[local_first[l]..local_first[l + 1]]`.
+    local_first: List(u32),
+    of_locals: List(LoanId),
+    // Per loan: the local its place is of, or `NO_LOCAL`.
+    local_of: List(u32),
+
+    /// Numbers the loans of `function`.
+    pub fn build(ctx: &Ctx, function: &Function, types: &Types, shapes: &mut Shapes) Stop!Loans {
+        var loans = Loans {
+            list: List(Loan).init(ctx.alloc()),
+            by_inst: Map(InstId, LoanId).init(ctx.alloc()),
+            params: List(?LoanId).init(ctx.alloc()),
+            made_up: LoanId.MIN,
+            local_first: List(u32).init(ctx.alloc()),
+            of_locals: List(LoanId).init(ctx.alloc()),
+            local_of: List(u32).init(ctx.alloc()),
+        }
+        errdefer loans.deinit()
+        for id in function.insts().iter() { loans.add_borrow(ctx, function, types, id)? }
+        for (index, param) in function.params().iter().enumerate() {
+            let ty = function.local(param).ty
+            if not shapes.carries(ctx, types, ty)? {
+                loans.params.push(None)?
+                continue
+            }
+            let own = loans.add(Loan {
+                source: .Own(index.truncate(u32)),
+                place: None,
+                kind: .Shared,
+                through: false
+            })?
+            _ = loans.add(Loan {
+                source: .Deep(index.truncate(u32)),
+                place: None,
+                kind: .Shared,
+                through: false
+            })?
+            loans.params.push(Some(own))?
+        }
+        loans.made_up = loans.add(Loan {
+            source: .MadeUp,
+            place: None,
+            kind: .Shared,
+            through: false
+        })?
+        loans.index_locals(function)?
+        Ok(loans)
+    }
+
+    /// Frees the tables.
+    pub fn deinit(self: Loans) void {
+        let Loans { list, by_inst, params, made_up: _, local_first, of_locals, local_of } = self
+        list.deinit()
+        by_inst.deinit()
+        params.deinit()
+        local_first.deinit()
+        of_locals.deinit()
+        local_of.deinit()
+    }
+
+    /// The borrows of places of `local`, in increasing order: the only loans an access of one of
+    /// its places can overlap.
+    pub fn of_local(self: &Loans, local: LocalId) []LoanId {
+        let at = local.raw() as usize
+        let first = *(self.local_first.get(at) ?? return &[]) as usize
+        let end = *(self.local_first.get(at + 1) ?? return &[]) as usize
+        self.of_locals.as_slice().slice(first, end) ?? &[]
+    }
+
+    /// The local whose place `id` borrows, when it borrows one.
+    pub fn local_of(self: &Loans, id: LoanId) ?LocalId {
+        let raw = *(self.local_of.get(id.raw() as usize) ?? return None)
+        if raw == NO_LOCAL { None } else { LocalId.try_from(raw) }
+    }
+
+    /// The number of loans.
+    pub fn len(self: &Loans) usize { self.list.len() }
+
+    /// The loan `id`.
+    pub fn get(self: &Loans, id: LoanId) Loan {
+        *(self.list.get(id.raw() as usize)
+            ?? self.list.get(self.made_up.raw() as usize)
+            ?? &MADE_UP)
+    }
+
+    /// The loan made by the `Ref` or `Slice` instruction `id`.
+    pub fn of_inst(self: &Loans, id: InstId) ?LoanId {
+        let found = self.by_inst.get(&id) ?? return None
+        Some(*found)
+    }
+
+    /// The `Own` loan of parameter `index`, when it can carry a borrow.
+    pub fn own(self: &Loans, index: usize) ?LoanId { *(self.params.get(index) ?? return None) }
+
+    /// The `Deep` loan of parameter `index`, when it can carry a borrow.
+    pub fn deep(self: &Loans, index: usize) ?LoanId {
+        let own = self.own(index) ?? return None
+        LoanId.try_from(own.raw() + 1)
+    }
+
+    /// The made-up loan.
+    pub fn made_up(self: &Loans) LoanId { self.made_up }
+
+    /// The parameter a pseudo-loan stands for.
+    pub fn param_of(self: &Loans, id: LoanId) ?u32 {
+        match self.get(id).source {
+            .Own(index) | .Deep(index) => Some(index),
+            .Borrow(_) | .MadeUp => None,
+        }
+    }
+
+    /// True for a loan of memory of the function's own frame: a borrow of a place that goes
+    /// through no pointer.
+    pub fn is_frame(self: &Loans, places: &Places, id: LoanId) bool {
+        let loan = self.get(id)
+        let place = loan.place ?? return false
+        not loan.through and places.is_own(place)
+    }
+
+    fn add_borrow(
+        self: &mut Loans,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        id: InstId,
+    ) Stop!void {
+        let loan = match function.inst(id) {
+            .Ref(v) => Loan {
+                source: .Borrow(id),
+                place: Some(v.of),
+                kind: v.kind,
+                through: false
+            },
+            .Slice(v) => {
+                let ty = typing.place_type(ctx, function, types, v.of)?
+                let through = if ty is Some(found) { types.key(found) is .Slice(_) } else { false }
+                Loan { source: .Borrow(id), place: Some(v.of), kind: v.kind, through }
+            },
+            _ => return Ok(),
+        }
+        let loan_id = self.add(loan)?
+        _ = self.by_inst.insert(id, loan_id)?
+        Ok()
+    }
+
+    // Groups the borrows by the local of their place (a counting sort, so each group stays in
+    // increasing order).
+    fn index_locals(self: &mut Loans, function: &Function) Stop!void {
+        let locals = function.locals().len as usize
+        self.local_first.push_n(locals + 1, 0)?
+        for loan in self.list.as_slice() {
+            let local = loan_local(function, &loan)
+            self.local_of.push(if local is Some(found) { found.raw() } else { NO_LOCAL })?
+            if local is Some(found) {
+                if self.local_first.get_mut(found.raw() as usize + 1) is Some(n) { *n += 1 }
+            }
+        }
+        for at in 0..locals {
+            let before = *(self.local_first.get(at) ?? break)
+            if self.local_first.get_mut(at + 1) is Some(n) { *n += before }
+        }
+        self.of_locals.push_n(self.list.len(), LoanId.MIN)?
+        defer var next = self.local_first.init_like()
+        next.extend_from_slice(self.local_first.as_slice())?
+        for (index, raw) in self.local_of.as_slice().enumerate() {
+            if raw == NO_LOCAL { continue }
+            let slot = next.get_mut(raw as usize) ?? continue
+            if self.of_locals.get_mut(*slot as usize) is Some(entry) {
+                *entry = LoanId.try_from(index.truncate(u32)) ?? LoanId.MIN
+            }
+            *slot += 1
+        }
+        Ok()
+    }
+
+    fn add(self: &mut Loans, loan: Loan) Stop!LoanId {
+        let id = LoanId.try_from(self.list.len().truncate(u32)) ?? return Err(.Exhausted)
+        self.list.push(loan)?
+        Ok(id)
+    }
+}
+
+// `local_of` of a loan without a place.
+const NO_LOCAL: u32 = 0xFFFF_FFFF
+
+const MADE_UP: Loan = Loan { source: .MadeUp, place: None, kind: .Shared, through: false }
+
+/// The local a loan's place is of.
+pub fn loan_local(function: &Function, loan: &Loan) ?LocalId {
+    let place = loan.place ?? return None
+    Some(function.place(place).local)
+}

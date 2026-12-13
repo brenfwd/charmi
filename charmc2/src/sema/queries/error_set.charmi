@@ -1,0 +1,183 @@
+// sema.queries.error_set: the members of a function's inferred error set (5.1).
+//
+// Exports, each imported by name (`import sema.queries.error_set.ErrorSet`): `ErrorSet`,
+// `Raised`, `ErrorMember`, `sort_members`.
+//
+// For a function whose result is `!T`: the union of what its own code raises (`checked`'s
+// sources) and of the inferred sets of the callees whose sets flow into it (`checked`'s callees).
+// A member is keyed by its source enum and variant name; the same variant reached twice is one
+// member.  Members are in the order `sort_members` gives (source by stable hash, then variant
+// name): the order of the set's variants, so it is the same in every session.  It reads
+// `checked`, never `body`, so a body is checked once.  `.Value`: small, and a loaded set spares a
+// check.  The fingerprint is the members by source and variant name and payload.
+//
+// Functions whose sets depend on each other share one fixpoint: such a cycle is not an error.
+// Every member of it gets the least set of the component: the union of the members' own sources
+// and of the sets of the callees outside the cycle (which `recover` may ask: they are not on it).
+
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import sema.queries.checked.Checked
+import sema.queries.cycles.item_decl
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+import std.mem
+import types.key.TypeId
+
+/// One member of an error set.  12 bytes.
+pub const ErrorMember = struct {
+    /// The error enum the variant is declared in.
+    pub source: TypeId,
+    pub variant: Sym,
+    /// The variant's payload; a tuple type for several.
+    pub payload: ?TypeId,
+}
+
+/// The members of an inferred set, in session memory.
+pub const Raised = struct {
+    pub members: []ErrorMember,
+}
+
+/// The inferred error set of a function.
+pub const ErrorSet = struct {
+    pub const Key = Item
+    pub const Result = Raised
+    pub const NAME: []u8 = "error_set"
+    pub const SLOT: usize = 11
+    pub const STORE: Store = .Value
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &Raised) Fingerprint {
+        var h = Hasher.init()
+        feed_members(&Feed.init(host), &mut h, result.members)
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &Item, out: &mut List(u8)) Stop!void {
+        Saver.init(host, ctx).item(out, *key)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?Item {
+        load_item_key(host, ctx, bytes)
+    }
+
+    pub fn recover(db: &Db(Host), key: &Item, cycle: &Cycle) Stop!Raised {
+        _ = key
+        defer var gathered = List(ErrorMember).init(db.ctx().alloc())
+        for i in 0..cycle.len() {
+            let Some(member) = cycle.key(ErrorSet, i) else { continue }
+            let check = db.get(Checked, *member)?
+            gathered.extend_from_slice(check.raised)?
+            for callee in check.callees {
+                if on_cycle(cycle, callee) { continue }
+                gathered.extend_from_slice(db.get(ErrorSet, callee)?.members)?
+            }
+        }
+        Ok(Raised { members: sort_members(db.host(), db.keep(), gathered.as_slice())? })
+    }
+
+    pub fn save(host: &Host, ctx: &Ctx, result: &Raised, out: &mut List(u8)) Stop!void {
+        save_members(&Saver.init(host, ctx), out, result.members)
+    }
+
+    pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!Raised {
+        var loader = Loader.init(db.host(), ctx, bytes)
+        let members = load_members(&mut loader, db.keep())?
+        loader.finish()?
+        Ok(Raised { members })
+    }
+}
+
+/// The item a saved key names, when its declaration still exists: the `load_key` of every query
+/// keyed by an `Item`.
+pub fn load_item_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?Item {
+    var loader = Loader.init(host, ctx, bytes)
+    let item = loader.item()?
+    loader.finish()?
+    Ok(if host.exists(item_decl(host, item)) { Some(item) } else { None })
+}
+
+// A member with what it is sorted by.
+const Keyed = struct {
+    source: Fingerprint,
+    name: []u8,
+    member: ErrorMember,
+
+    fn before(a: &Keyed, b: &Keyed) bool {
+        if not a.source.eql(&b.source) { return a.source.precedes(&b.source) }
+        mem.compare(u8, a.name, b.name) == .Less
+    }
+}
+
+/// `members` in the order of a set, each (source, variant) once; in `alloc`.
+pub fn sort_members(host: &Host, alloc: Allocator, members: []ErrorMember) Stop![]ErrorMember {
+    var keyed = List(Keyed).init(alloc)
+    defer keyed.deinit()
+    for member in members {
+        let source = host.pool.stable_hash(TypeId, member.source)
+        keyed.push(Keyed { source, name: host.symbols.text(member.variant), member })?
+    }
+    keyed.sort_with(fn (a, b) { Keyed.before(a, b) })?
+    var sorted = List(ErrorMember).init(alloc)
+    errdefer sorted.deinit()
+    for entry in keyed.as_slice() {
+        let same = if sorted.last() is Some(held) {
+            held.source == entry.member.source and held.variant == entry.member.variant
+        } else {
+            false
+        }
+        if not same { sorted.push(entry.member)? }
+    }
+    Ok(sorted.leak())
+}
+
+// Whether `item` is the key of an `error_set` link of `cycle`.
+fn on_cycle(cycle: &Cycle, item: Item) bool {
+    for i in 0..cycle.len() {
+        if cycle.key(ErrorSet, i) is Some(member) and member.eql(&item) { return true }
+    }
+    false
+}
+
+/// Puts members into a fingerprint.
+pub fn feed_members(feed: &Feed, h: &mut Hasher, members: []ErrorMember) void {
+    h.update_u64(members.len as u64)
+    for member in members {
+        feed.ty(h, member.source)
+        feed.sym(h, member.variant)
+        feed.opt_ty(h, member.payload)
+    }
+}
+
+/// Writes members.
+pub fn save_members(saver: &Saver, out: &mut List(u8), members: []ErrorMember) Stop!void {
+    saver.length(out, members.len)?
+    for member in members {
+        saver.ty(out, member.source)?
+        saver.sym(out, member.variant)?
+        saver.opt_ty(out, member.payload)?
+    }
+    Ok()
+}
+
+/// Reads members `save_members` wrote; in `keep`.
+pub fn load_members(loader: &mut Loader, keep: Allocator) Stop![]ErrorMember {
+    var members = List(ErrorMember).init(keep)
+    errdefer members.deinit()
+    for _ in 0..loader.length()? {
+        let source = loader.ty()?
+        let variant = loader.sym()?
+        let payload = loader.opt_ty()?
+        members.push(ErrorMember { source, variant, payload })?
+    }
+    Ok(members.leak())
+}

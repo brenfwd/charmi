@@ -1,0 +1,536 @@
+// sema.tt.facts: what tools read of a checked body, after its tree is gone.
+//
+// Exports, each imported by name (`import sema.tt.facts.Facts`): `Facts`, `collect`, `TypeFact`,
+// `Binding`, `RefFact`, `Refers`, `Step`, `StepKind`, `InstanceFact`, `ExpansionFact`.
+//
+// `collect` walks a finished tree once and makes flat tables, each sorted by where its rows are
+// in the source: `(source, syntax)`, the syntax node's offset in the declaration's item or in an
+// expansion.  The tables are plain data in the memory the caller gives (the session's, when they
+// go into the result of the `body` query); a tool finds the row of a node by binary search
+// (`type_at`, `refers_at`) or reads a range.  Nothing here names a local or a node of the tree:
+// a local is the place it is bound at.
+//
+//   types       the type of every expression and pattern that has syntax: what the program
+//               wrote, before any implicit borrow, dereference or coercion          hover
+//   bindings    every local with a binding site: its name, type and whether it is `var`
+//                                                                   inlay hints of `let`
+//   refers      what a name, a field, a variant, a callee or a path segment refers to: a
+//               declaration, a binding, a field or variant of a type, a type
+//                                                       definition, references, rename
+//   steps       the implicit steps at an expression, innermost first: an auto-borrow, a
+//               dereference, a coercion                                      inlay hints
+//   instances   the generic instance each call made                 instances of a generic
+//   expansions  each macro expansion checked into the body: its call site and its macro
+//
+// A row exists only for syntax: records the checker made without syntax have none.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import base.symbols.Symbols
+import cir.inst.BorrowKind
+import sema.tt.ids.Origin
+import sema.tt.ids.SourceId
+import sema.tt.kit.pick_tree
+import sema.tt.node.Conv
+import sema.tt.node.Node
+import sema.tt.pat.Pat
+import sema.tt.tree.LocalKind
+import sema.tt.tree.Member
+import sema.tt.tree.Target
+import sema.tt.tree.Tree
+import std.testing.expect
+import types.key.I32
+import types.key.I64
+import types.key.InstanceId
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.pool.Pool
+
+/// The type of an expression or pattern.
+pub const TypeFact = struct {
+    pub origin: Origin,
+    pub ty: TypeId,
+}
+
+/// A local at its binding site.
+pub const Binding = struct {
+    pub origin: Origin,
+    /// `None` for `_`.
+    pub name: ?Sym,
+    pub ty: TypeId,
+    pub kind: LocalKind,
+    /// Declared `var`.
+    pub mutable: bool,
+}
+
+/// What a piece of syntax refers to.
+pub const Refers = enum {
+    /// A declaration: a function, constant, type, module, macro.
+    Decl(DeclId),
+    /// A local, by its binding site.
+    Binding(Origin),
+    Field(Member),
+    Variant(Member),
+    /// A type without a declaration to go to.
+    Type(TypeId),
+}
+
+/// A reference from a piece of syntax.
+pub const RefFact = struct {
+    pub origin: Origin,
+    pub to: Refers,
+}
+
+/// An implicit step.
+pub const StepKind = enum {
+    /// An auto-borrowed receiver, a reborrow, a two-phase argument borrow.
+    Borrow(BorrowKind),
+    /// A field or method reached through a reference.
+    Deref,
+    /// A coercion.
+    Convert(Conv),
+}
+
+/// An implicit step at an expression.
+pub const Step = struct {
+    pub origin: Origin,
+    pub kind: StepKind,
+}
+
+/// The instance a call made of a generic function.
+pub const InstanceFact = struct {
+    pub origin: Origin,
+    pub instance: InstanceId,
+}
+
+/// A macro expansion checked into the body.
+pub const ExpansionFact = struct {
+    /// The macro call.
+    pub site: Origin,
+    /// The source the expansion's rows name.
+    pub source: SourceId,
+    pub macro_decl: DeclId,
+}
+
+// Where a row is, as one number that orders rows.
+fn place(origin: Origin) u64 {
+    let syntax: u64 = if origin.syntax is Some(node) { node.raw() as u64 } else { 0 }
+    ((origin.source.raw() as u64) << 32) | syntax
+}
+
+// The first row of `rows`, sorted by place, at or after `origin`.
+fn lower_bound(comptime Row: type, rows: []Row, origin: Origin) usize {
+    let wanted = place(origin)
+    var lo: usize = 0
+    var hi = rows.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let Some(row) = rows.get(mid) else { break }
+        if place(row.origin) < wanted { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// The rows of `rows` at `origin`.
+fn rows_at(comptime Row: type, rows: []Row, origin: Origin) []Row {
+    let first = lower_bound(Row, rows, origin)
+    var end = first
+    while rows.get(end) is Some(row) and place(row.origin) == place(origin) { end += 1 }
+    rows.slice(first, end) ?? &[]
+}
+
+/// The facts of one checked body.  Plain data: the slices are in the memory `collect` was given.
+pub const Facts = struct {
+    pub types: []TypeFact,
+    pub bindings: []Binding,
+    pub refers: []RefFact,
+    pub steps: []Step,
+    pub instances: []InstanceFact,
+    pub expansions: []ExpansionFact,
+
+    /// No facts: what a body job records when the session asks for none.
+    pub fn none() Facts {
+        Facts {
+            types: &[],
+            bindings: &[],
+            refers: &[],
+            steps: &[],
+            instances: &[],
+            expansions: &[]
+        }
+    }
+
+    /// The type of the expression or pattern at `origin`.
+    pub fn type_at(self: &Facts, origin: Origin) ?TypeId {
+        let row = rows_at(TypeFact, self.types, origin).get(0)?
+        Some(row.ty)
+    }
+
+    /// The local bound at `origin`.
+    pub fn binding_at(self: &Facts, origin: Origin) ?&Binding {
+        rows_at(Binding, self.bindings, origin).get(0)
+    }
+
+    /// What the syntax at `origin` refers to.
+    pub fn refers_at(self: &Facts, origin: Origin) ?Refers {
+        let row = rows_at(RefFact, self.refers, origin).get(0)?
+        Some(row.to)
+    }
+
+    /// The implicit steps at `origin`, innermost first.
+    pub fn steps_at(self: &Facts, origin: Origin) []Step { rows_at(Step, self.steps, origin) }
+
+    /// The instance the call at `origin` made.
+    pub fn instance_at(self: &Facts, origin: Origin) ?InstanceId {
+        let row = rows_at(InstanceFact, self.instances, origin).get(0)?
+        Some(row.instance)
+    }
+
+    /// Of the facts alone: types, values and declarations by their stable hashes, names by
+    /// their texts, places as they are (a fact is about a place).
+    pub fn fingerprint(self: &Facts, pool: &Pool, decls: &Decls, symbols: &Symbols) Fingerprint {
+        var h = Hasher.init()
+        let feed = Feed { pool, decls, symbols }
+        h.update_u64(self.types.len as u64)
+        for row in self.types {
+            h.update_u64(place(row.origin))
+            feed.ty(&mut h, row.ty)
+        }
+        h.update_u64(self.bindings.len as u64)
+        for row in self.bindings {
+            h.update_u64(place(row.origin))
+            h.update_bytes(if row.name is Some(name) { symbols.text(name) } else { "" })
+            feed.ty(&mut h, row.ty)
+            h.update_u8(row.kind as u8)
+            h.update_bool(row.mutable)
+        }
+        h.update_u64(self.refers.len as u64)
+        for row in self.refers {
+            h.update_u64(place(row.origin))
+            feed.refers(&mut h, row.to)
+        }
+        feed.rest(&mut h, self)
+        h.finish()
+    }
+}
+
+// What a fingerprint reads ids through.
+const Feed = struct {
+    pool: &Pool,
+    decls: &Decls,
+    symbols: &Symbols,
+
+    fn ty(self: &Feed, h: &mut Hasher, ty: TypeId) void {
+        h.update_fingerprint(self.pool.stable_hash(TypeId, ty))
+    }
+
+    fn member(self: &Feed, h: &mut Hasher, tag: u8, member: Member) void {
+        h.update_u8(tag)
+        self.ty(h, member.ty)
+        h.update_u32(member.index)
+    }
+
+    fn refers(self: &Feed, h: &mut Hasher, to: Refers) void {
+        match to {
+            .Decl(decl) => {
+                h.update_u8(0)
+                h.update_fingerprint(self.decls.fingerprint(decl))
+            },
+            .Binding(origin) => {
+                h.update_u8(1)
+                h.update_u64(place(origin))
+            },
+            .Field(member) => self.member(h, 2, member),
+            .Variant(member) => self.member(h, 3, member),
+            .Type(ty) => {
+                h.update_u8(4)
+                self.ty(h, ty)
+            },
+        }
+    }
+
+    // The steps, instances and expansions of `facts`.
+    fn rest(self: &Feed, h: &mut Hasher, facts: &Facts) void {
+        h.update_u64(facts.steps.len as u64)
+        for row in facts.steps {
+            h.update_u64(place(row.origin))
+            match row.kind {
+                .Borrow(kind) => h.update_u32(kind as u32),
+                .Deref => h.update_u32(0x100),
+                .Convert(conv) => self.conv(h, conv),
+            }
+        }
+        h.update_u64(facts.instances.len as u64)
+        for row in facts.instances {
+            h.update_u64(place(row.origin))
+            h.update_fingerprint(self.pool.stable_hash(InstanceId, row.instance))
+        }
+        h.update_u64(facts.expansions.len as u64)
+        for row in facts.expansions {
+            h.update_u64(place(row.site))
+            h.update_u32(row.source.raw() as u32)
+            h.update_fingerprint(self.decls.fingerprint(row.macro_decl))
+        }
+    }
+
+    fn conv(self: &Feed, h: &mut Hasher, conv: Conv) void {
+        match conv {
+            .Cast(kind) => h.update_u32(0x200 + (kind as u32)),
+            .ToOption => h.update_u32(0x300),
+            .ErrWiden => h.update_u32(0x301),
+            .ResultWiden => h.update_u32(0x302),
+            .MakeView(concrete) => {
+                h.update_u32(0x303)
+                self.ty(h, concrete)
+            },
+            .ViewUpcast => h.update_u32(0x304),
+            .Never => h.update_u32(0x305),
+            .DropPromise => h.update_u32(0x306),
+        }
+    }
+}
+
+// The tables being filled.
+const Tables = linear struct {
+    types: List(TypeFact),
+    bindings: List(Binding),
+    refers: List(RefFact),
+    steps: List(Step),
+    instances: List(InstanceFact),
+
+    fn init(alloc: Allocator) Tables {
+        Tables {
+            types: List(TypeFact).init(alloc),
+            bindings: List(Binding).init(alloc),
+            refers: List(RefFact).init(alloc),
+            steps: List(Step).init(alloc),
+            instances: List(InstanceFact).init(alloc),
+        }
+    }
+
+    fn deinit(self: Tables) void {
+        let Tables { types, bindings, refers, steps, instances } = self
+        types.deinit()
+        bindings.deinit()
+        refers.deinit()
+        steps.deinit()
+        instances.deinit()
+    }
+
+    fn refer(self: &mut Tables, origin: Origin, to: Refers) Stop!void {
+        self.refers.push(RefFact { origin, to })?
+        Ok()
+    }
+
+    // The rows of the node `node` of `tree`, whose origin has syntax.
+    fn node(
+        self: &mut Tables,
+        pool: &Pool,
+        tree: &Tree,
+        origin: Origin,
+        ty: TypeId,
+        node: &Node,
+    ) Stop!void {
+        let implicit: ?StepKind = match *node {
+            .Borrow(v) => if v.implicit { Some(.Borrow(v.kind)) } else { None },
+            .Deref(v) => if v.implicit { Some(.Deref) } else { None },
+            .Convert(v) => if v.implicit { Some(.Convert(v.conv)) } else { None },
+            _ => None,
+        }
+        if implicit is Some(kind) {
+            self.steps.push(Step { origin, kind })?
+            return Ok()
+        }
+        if node.kind().category() != .Statement { self.types.push(TypeFact { origin, ty })? }
+        match *node {
+            .Local(id) => {
+                let bound = tree.local(id).origin()
+                if bound.syntax is Some(_) { self.refer(origin, .Binding(bound))? }
+            },
+            .Static(v) => if v.decl is Some(decl) { self.refer(origin, .Decl(decl))? },
+            .Const(v) => if v.decl is Some(decl) { self.refer(origin, .Decl(decl))? },
+            .Field(v) => self.refer(origin, .Field(Member {
+                ty: tree.ty(v.base),
+                index: v.index
+            }))?,
+            .Aggregate(v) => if v.kind is .Case(variant) {
+                self.refer(origin, .Variant(Member { ty, index: variant }))?
+            },
+            .Call(v) => if v.callee is .Fn(target) { self.callee(pool, origin, target)? },
+            _ => {},
+        }
+        Ok()
+    }
+
+    // The declaration a called function reference names, and the instance when it is one.
+    fn callee(self: &mut Tables, pool: &Pool, origin: Origin, target: ValueId) Stop!void {
+        let .Fn(function) = pool.value_key(target) else { return Ok() }
+        match function.target {
+            .Decl(decl) => self.refer(origin, .Decl(decl)),
+            .Instance(instance) => {
+                self.instances.push(InstanceFact { origin, instance })?
+                self.refer(origin, .Decl(pool.instance_key(instance).template))
+            },
+        }
+    }
+
+    // The rows of the pattern `pat`, whose origin has syntax.
+    fn pat(self: &mut Tables, origin: Origin, ty: TypeId, pat: &Pat) Stop!void {
+        self.types.push(TypeFact { origin, ty })?
+        match *pat {
+            .Value(v) => if v.decl is Some(decl) { self.refer(origin, .Decl(decl))? },
+            .Case(v) => self.refer(origin, .Variant(Member { ty, index: v.variant }))?,
+            _ => {},
+        }
+        Ok()
+    }
+}
+
+// `rows` sorted by place, in `keep`; of the rows at one place only the last made stays when
+// `single`.
+fn settled(comptime Row: type, rows: &mut List(Row), keep: Allocator, single: bool) Stop![]Row {
+    rows.sort_with(fn (a, b) { place(a.origin) < place(b.origin) })?
+    var kept = List(Row).init(keep)
+    errdefer kept.deinit()
+    for (at, row) in rows.as_slice().enumerate() {
+        let repeated = if rows.get(at + 1) is Some(next) {
+            place(next.origin) == place(row.origin)
+        } else {
+            false
+        }
+        if not (single and repeated) { kept.push(row)? }
+    }
+    Ok(kept.leak())
+}
+
+/// The facts of the finished tree `tree`, in `keep`.
+pub fn collect(ctx: &Ctx, pool: &Pool, tree: &Tree, keep: Allocator) Stop!Facts {
+    var tables = Tables.init(ctx.alloc())
+    defer tables.deinit()
+    for id in tree.node_ids().iter() {
+        let origin = tree.origin(id)
+        if origin.syntax is None { continue }
+        tables.node(pool, tree, origin, tree.ty(id), &tree.node(id))?
+    }
+    for id in tree.pat_ids().iter() {
+        let origin = tree.pat_origin(id)
+        if origin.syntax is None { continue }
+        tables.pat(origin, tree.pat_ty(id), &tree.pat(id))?
+    }
+    for id in tree.local_ids().iter() {
+        let it = tree.local(id)
+        if it.syntax is None { continue }
+        tables.bindings.push(Binding {
+            origin: it.origin(),
+            name: it.name,
+            ty: it.ty,
+            kind: it.kind,
+            mutable: it.mutable,
+        })?
+    }
+    for written in tree.refs() { tables.refer(written.origin, refers_of(tree, written.target))? }
+    Ok(Facts {
+        types: settled(TypeFact, &mut tables.types, keep, true)?,
+        bindings: settled(Binding, &mut tables.bindings, keep, true)?,
+        refers: settled(RefFact, &mut tables.refers, keep, true)?,
+        steps: settled(Step, &mut tables.steps, keep, false)?,
+        instances: settled(InstanceFact, &mut tables.instances, keep, true)?,
+        expansions: expansions(tree, keep)?,
+    })
+}
+
+// What the checker recorded, with a local as its binding site.
+fn refers_of(tree: &Tree, target: Target) Refers {
+    match target {
+        .Decl(decl) => .Decl(decl),
+        .Local(id) => .Binding(tree.local(id).origin()),
+        .Field(member) => .Field(member),
+        .Variant(member) => .Variant(member),
+        .Type(ty) => .Type(ty),
+    }
+}
+
+// The expansions of `tree`, in the order entered.
+fn expansions(tree: &Tree, keep: Allocator) Stop![]ExpansionFact {
+    var rows = List(ExpansionFact).init(keep)
+    errdefer rows.deinit()
+    for raw in 1..tree.source_count() {
+        let Some(source) = SourceId.try_from(raw.truncate(u16)) else { continue }
+        let Some(expansion) = tree.source(source) else { continue }
+        rows.push(ExpansionFact { site: expansion.site, source, macro_decl: expansion.macro_decl })?
+    }
+    Ok(rows.leak())
+}
+
+// The facts of the kit's `pick` tree: what the tests below ask of them.
+fn pick_facts(kit: &Kit, ctx: &Ctx, alloc: Allocator) Stop!bool {
+    let tree = pick_tree(kit, ctx, alloc, true)?
+    defer tree.deinit()
+    let facts = collect(ctx, &kit.pool, &tree, ctx.alloc())?
+    let option = kit.pool.option_of(I32)?
+    // The call `f()`: its type is the callee's result; its receiver was borrowed for it.
+    let call = facts.type_at(Origin.own(26)) == Some(option)
+    let receiver = facts.steps_at(Origin.own(25))
+    let borrowed = receiver.len == 1 and
+        (receiver.get(0) ?? return Ok(false)).kind == StepKind.Borrow(.Shared)
+    // The receiver `f` itself: the closure's type, not the borrow's; it refers to its `let`.
+    let name = facts.type_at(Origin.own(25)) != Some(option) and
+        facts.refers_at(Origin.own(25)) == Some(Refers.Binding(Origin.own(19)))
+    let bound = facts.binding_at(Origin.own(31)) ?? return Ok(false)
+    let binding = bound.ty == I32 and bound.kind == .Named and not bound.mutable
+    // The pattern `Some(x)`: the reference the checker recorded for the variant.
+    let variant = facts.refers_at(Origin.own(30)) ==
+        Some(Refers.Variant(Member { ty: option, index: SOME_CASE }))
+    // The expansion: its call site, and the type of a node inside it.
+    let expanded = facts.expansions.len == 1 and
+        (facts.expansions.get(0) ?? return Ok(false)).site == Origin.own(33) and
+        facts.type_at(Origin.at(1, 2)) == Some(I64)
+    let absent = facts.type_at(Origin.own(999)) is None and facts.refers_at(Origin.made()) is None
+    Ok(call and borrowed and name and binding and variant and expanded and absent)
+}
+
+test "the facts of a body answer by place: types, bindings, references, steps, expansions" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let said = pick_facts(&kit, &ctx, alloc)
+    let reason = ctx.finish()
+    expect reason is None
+    expect said is Ok(true)
+}
+
+// The fingerprint of the facts of the kit's `pick` tree.
+fn pick_fingerprint(kit: &Kit, ctx: &Ctx, alloc: Allocator) Stop!Fingerprint {
+    let tree = pick_tree(kit, ctx, alloc, true)?
+    defer tree.deinit()
+    let facts = collect(ctx, &kit.pool, &tree, ctx.alloc())?
+    Ok(facts.fingerprint(&kit.pool, &kit.decls, &kit.symbols))
+}
+
+// That fingerprint in a session of its own; a `warm` session interned other things first and
+// so has other ids for the same types.
+fn session_fingerprint(alloc: Allocator, warm: bool) Stop!Fingerprint {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let before = if warm { kit.nominal(&ctx, .Struct, "other.m::Earlier") } else { Ok(I32) }
+    let print = pick_fingerprint(&kit, &ctx, alloc)
+    _ = ctx.finish()
+    _ = before?
+    print
+}
+
+test "the fingerprint of facts is the same in a session with other ids" (alloc: Allocator) {
+    let cold = session_fingerprint(alloc, false)?
+    let warm = session_fingerprint(alloc, true)?
+    expect cold.eql(&warm)
+    let none = Facts.none()
+    expect none.types.len == 0 and none.type_at(Origin.own(1)) is None
+}

@@ -1,0 +1,832 @@
+// sema.tt.build: the only way to make a typed tree.
+//
+// Exports, each imported by name (`import sema.tt.build.Builder`): `Builder`.
+//
+// One `Builder` per body job, passed as `&mut Builder` to every directory that checks a part of
+// the body (`body/`, `pattern/`, `errset/`, `closure/`): each appends records with `node`, `pat`
+// and `decision` and gets the id back.  Records are made bottom up: a child exists before the
+// record that names it.  What must be named before it exists is issued first: a local
+// (`local`), a loop (`label`).  The declaration's own body is given last, to `finish`; a
+// closure's when its literal has been checked (`closure_body`).
+//
+// The builder refuses what breaks the tree's shape, as an internal error (`Stop.Bug` with its
+// reason in the job's context), so that a mistake is found where it is made and not in lowering:
+// an id the tree does not have, a place where a value must stand or a value where a place must,
+// a statement outside a `Block`'s list, a statement whose type is not `void`, an `Error` whose
+// type is not `ERROR`, a leaf binding that is not a `Let`.  It does not check types: that is the
+// checker's own work.
+//
+// It counts what the tree's predicates answer: `Error` records (`Tree.lowerable`), template-only
+// nodes (`Tree.is_template`), `InComptime` nodes (`Tree.has_in_comptime`).
+
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import base.sym.MAIN
+import cir.inst.BorrowKind
+import cir.inst.Method
+import sema.tt.ids.BodyId
+import sema.tt.ids.BuiltinId
+import sema.tt.ids.DecId
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId
+import sema.tt.ids.MAIN_BODY
+import sema.tt.ids.NodeId
+import sema.tt.ids.OWN_SOURCE
+import sema.tt.ids.Origin
+import sema.tt.ids.PatId
+import sema.tt.ids.SourceId
+import sema.tt.node.Aggregate
+import sema.tt.node.Arm
+import sema.tt.node.Assign
+import sema.tt.node.AssignOp
+import sema.tt.node.Binary
+import sema.tt.node.Block
+import sema.tt.node.Borrow
+import sema.tt.node.Both
+import sema.tt.node.Break
+import sema.tt.node.Call
+import sema.tt.node.Category
+import sema.tt.node.Const
+import sema.tt.node.Convert
+import sema.tt.node.Defer
+import sema.tt.node.Deref
+import sema.tt.node.Field
+import sema.tt.node.ForRange
+import sema.tt.node.If
+import sema.tt.node.Index
+import sema.tt.node.Let
+import sema.tt.node.LetPat
+import sema.tt.node.Load
+import sema.tt.node.Loop
+import sema.tt.node.Match
+import sema.tt.node.Node
+import sema.tt.node.OrElse
+import sema.tt.node.Part
+import sema.tt.node.Payload
+import sema.tt.node.RawAddr
+import sema.tt.node.SliceOf
+import sema.tt.node.Spawn
+import sema.tt.node.Static
+import sema.tt.node.Test
+import sema.tt.node.Try
+import sema.tt.node.Unary
+import sema.tt.node.ViewConst
+import sema.tt.pat.Bind
+import sema.tt.pat.CaseArm
+import sema.tt.pat.CasePat
+import sema.tt.pat.Decision
+import sema.tt.pat.FieldPat
+import sema.tt.pat.Guard
+import sema.tt.pat.IntArm
+import sema.tt.pat.Leaf
+import sema.tt.pat.Pat
+import sema.tt.pat.RangePat
+import sema.tt.pat.StructPat
+import sema.tt.pat.Switch
+import sema.tt.pat.SwitchInt
+import sema.tt.pat.ValuePat
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import sema.tt.tree.LocalKind
+import sema.tt.tree.Ref
+import sema.tt.tree.Source
+import sema.tt.tree.Target
+import sema.tt.tree.Tree
+import std.testing
+import types.key.BOOL
+import types.key.ERROR
+import types.key.I32
+import types.key.NEVER
+import types.key.TypeId
+import types.key.U8
+import types.key.VOID
+import types.kit.Kit
+
+/// Makes one tree.  Linear: it ends in `finish` or `abandon`.
+pub const Builder = linear struct {
+    ctx: &Ctx,
+    made: Tree,
+    record_refs: bool,
+
+    /// A builder whose tree lives in `alloc`: the job's arena, or an arena of its own when the
+    /// tree outlives the check.  With `record_refs`, `refer` keeps what it is told, for the
+    /// facts of tools.
+    pub fn init(ctx: &Ctx, alloc: Allocator, record_refs: bool) Stop!Builder {
+        var made = Tree.init(alloc)
+        let reserved = made.push_body(Body {
+            name: 0,
+            params: Run(LocalId).empty(),
+            result: ERROR,
+            root: 0,
+            closure: None,
+        })
+        if reserved is Err(stop) {
+            made.deinit()
+            return Err(stop)
+        }
+        Ok(Builder { ctx, made, record_refs })
+    }
+
+    /// Gives up the tree.
+    pub fn abandon(self: Builder) void {
+        let Builder { ctx: _, made, record_refs: _ } = self
+        made.deinit()
+    }
+
+    /// The finished tree, with `main` as the declaration's own body.
+    pub fn finish(self: Builder, main: Body) Stop!Tree {
+        let Builder { ctx, made, record_refs: _ } = self
+        var tree = made
+        let checked = check_body(ctx, &tree, &main)
+        let stored = if checked is Ok(_) { tree.set_body(MAIN_BODY, main) } else { checked }
+        if stored is Err(stop) {
+            tree.deinit()
+            return Err(stop)
+        }
+        Ok(tree)
+    }
+
+    /// The tree so far, for a checker that reads back what it made (the type of an operand, the
+    /// kind of a place).
+    pub fn tree(self: &Builder) &Tree { &self.made }
+
+    /// Whether `refer` keeps what it is told.
+    pub fn records_refs(self: &Builder) bool { self.record_refs }
+
+    // ---- what is issued before it is used
+
+    /// A new local.
+    pub fn local(self: &mut Builder, local: Local) Stop!LocalId { self.made.push_local(local) }
+
+    /// A new loop: the label its `Loop` or `ForRange` and its `Break`s and `Continue`s name.
+    pub fn label(self: &mut Builder) Stop!LabelId {
+        let id = LabelId.try_from(self.made.labels) ?? return Err(self.ctx.exhausted("tt labels"))
+        self.made.labels += 1
+        Ok(id)
+    }
+
+    /// Enters a macro expansion: the source its records name.
+    pub fn expansion(self: &mut Builder, source: Source) Stop!SourceId {
+        if (source.site.source.raw() as usize) >= self.made.source_count() {
+            return Err(self.ctx.bug("tt: an expansion's call site is in a source the tree lacks"))
+        }
+        self.made.push_source(source)
+    }
+
+    /// The body of a closure literal, once its code is checked: the id its `Aggregate` names.
+    pub fn closure_body(self: &mut Builder, body: Body) Stop!BodyId {
+        if body.closure is None {
+            return Err(self.ctx.bug("tt: a closure's body without its closure type"))
+        }
+        check_body(self.ctx, &self.made, &body)?
+        self.made.push_body(body)
+    }
+
+    /// Records what the syntax at `origin`, which has no node of its own, refers to.  Nothing is
+    /// kept unless facts are recorded.
+    pub fn refer(self: &mut Builder, origin: Origin, target: Target) Stop!void {
+        if not self.record_refs { return Ok() }
+        self.made.push_ref(Ref { origin, target })
+    }
+
+    // ---- records
+
+    /// Appends a place, value or statement of type `ty` (a statement's is `void`).
+    pub fn node(self: &mut Builder, ty: TypeId, origin: Origin, node: Node) Stop!NodeId {
+        let kind = node.kind()
+        self.check_origin(origin)?
+        match kind.category() {
+            .Place => self.check_place(&node)?,
+            .Value => self.check_value(&node)?,
+            .Statement => {
+                if ty != VOID {
+                    return Err(self.ctx.bug("tt: a statement whose type is not `void`"))
+                }
+                self.check_statement(&node)?
+            },
+        }
+        if kind == .Error {
+            if ty != ERROR {
+                return Err(self.ctx.bug("tt: an `Error` node whose type is not `ERROR`"))
+            }
+            self.made.errors += 1
+        }
+        if kind.template_only() or is_template_call(&node) { self.made.template_nodes += 1 }
+        if kind == .InComptime { self.made.in_comptime_nodes += 1 }
+        self.made.push_node(ty, origin, &node)
+    }
+
+    /// Appends the node a failed check leaves: an `Error` of type `ERROR`.
+    pub fn error(self: &mut Builder, origin: Origin) Stop!NodeId {
+        self.node(ERROR, origin, .Error)
+    }
+
+    /// Appends a checked pattern that matches values of type `ty`.
+    pub fn pat(self: &mut Builder, ty: TypeId, origin: Origin, pat: Pat) Stop!PatId {
+        self.check_origin(origin)?
+        match pat {
+            .Wild | .Value(_) | .Bytes(_) | .Range(_) => {},
+            .Bind(v) => self.has_local(v.local)?,
+            .Case(v) => self.has_pats(v.pats)?,
+            .Tuple(pats) => self.has_pats(pats)?,
+            .Struct(v) => for field in v.fields { self.has_pat(field.pat)? },
+            .Or(pats) => self.has_pats(pats)?,
+            .Deref(inner) => self.has_pat(inner)?,
+            .Error => { self.made.errors += 1 },
+        }
+        self.made.push_pat(ty, origin, &pat)
+    }
+
+    /// Appends one step of a compiled pattern match.
+    pub fn decision(self: &mut Builder, decision: Decision) Stop!DecId {
+        match decision {
+            .Switch(v) => {
+                self.is(v.place, .Place)?
+                for arm in v.arms { self.has_dec(arm.then)? }
+                if v.default is Some(default) { self.has_dec(default)? }
+            },
+            .SwitchInt(v) => {
+                self.is(v.place, .Place)?
+                for arm in v.arms { self.has_dec(arm.then)? }
+                self.has_dec(v.default)?
+            },
+            .Guard(v) => {
+                self.is(v.cond, .Value)?
+                self.has_dec(v.yes)?
+                self.has_dec(v.no)?
+            },
+            .Leaf(v) => for binding in v.lets {
+                if self.made.kind(binding) != .Let or not self.has(binding) {
+                    return Err(self.ctx.bug("tt: a leaf binding that is not a `Let`"))
+                }
+            },
+            .Fail => {},
+        }
+        self.made.push_decision(&decision)
+    }
+
+    // ---- the shape rules
+
+    fn has(self: &Builder, id: NodeId) bool { self.made.node_ids().contains(id) }
+
+    // `id` is a node of the tree and of `category`.
+    fn is(self: &Builder, id: NodeId, category: Category) Stop!void {
+        if not self.has(id) { return Err(self.ctx.bug("tt: a node the tree does not have")) }
+        if self.made.kind(id).category() != category {
+            return Err(
+                match category {
+                    .Place => self.ctx.bug("tt: a value or statement where a place must stand"),
+                    .Value => self.ctx.bug("tt: a place or statement where a value must stand"),
+                    .Statement => self.ctx.bug("tt: a place or value where a statement must stand"),
+                },
+            )
+        }
+        Ok()
+    }
+
+    fn is_opt(self: &Builder, id: ?NodeId, category: Category) Stop!void {
+        if id is Some(node) { self.is(node, category)? }
+        Ok()
+    }
+
+    // `id` is a place or a value: what a scrutinee may be.
+    fn operand(self: &Builder, id: NodeId) Stop!void {
+        if not self.has(id) { return Err(self.ctx.bug("tt: a node the tree does not have")) }
+        if self.made.kind(id).category() == .Statement {
+            return Err(self.ctx.bug("tt: a statement where a place or value must stand"))
+        }
+        Ok()
+    }
+
+    fn has_local(self: &Builder, id: LocalId) Stop!void {
+        if self.made.local_ids().contains(id) { return Ok() }
+        Err(self.ctx.bug("tt: a local the tree does not have"))
+    }
+
+    fn has_label(self: &Builder, id: LabelId) Stop!void {
+        if id.raw() < self.made.labels { return Ok() }
+        Err(self.ctx.bug("tt: a label the builder did not issue"))
+    }
+
+    fn has_pat(self: &Builder, id: PatId) Stop!void {
+        if self.made.pat_ids().contains(id) { return Ok() }
+        Err(self.ctx.bug("tt: a pattern the tree does not have"))
+    }
+
+    fn has_pats(self: &Builder, ids: []PatId) Stop!void {
+        for id in ids { self.has_pat(id)? }
+        Ok()
+    }
+
+    fn has_dec(self: &Builder, id: DecId) Stop!void {
+        if self.made.decision_ids().contains(id) { return Ok() }
+        Err(self.ctx.bug("tt: a decision the tree does not have"))
+    }
+
+    fn check_origin(self: &Builder, origin: Origin) Stop!void {
+        if (origin.source.raw() as usize) < self.made.source_count() { return Ok() }
+        Err(self.ctx.bug("tt: a record in a source the tree does not have"))
+    }
+
+    // A pattern site: its scrutinee, subject, pattern and decision.
+    fn site(
+        self: &Builder,
+        scrutinee: NodeId,
+        subject: LocalId,
+        pat: ?PatId,
+        decision: DecId,
+    ) Stop!void {
+        self.operand(scrutinee)?
+        self.has_local(subject)?
+        if pat is Some(written) { self.has_pat(written)? }
+        self.has_dec(decision)
+    }
+
+    fn check_place(self: &Builder, node: &Node) Stop!void {
+        match *node {
+            .Local(local) => self.has_local(local),
+            .Capture(_) | .Static(_) => Ok(),
+            .Field(v) => self.is(v.base, .Place),
+            .Payload(v) => self.is(v.base, .Place),
+            .Index(v) => {
+                self.is(v.base, .Place)?
+                self.is(v.index, .Value)
+            },
+            .Deref(v) => self.is(v.base, .Place),
+            .Temp(value) => self.is(value, .Value),
+            _ => Err(self.ctx.bug("tt: a node that is not a place")),
+        }
+    }
+
+    fn check_value(self: &Builder, node: &Node) Stop!void {
+        match *node {
+            .Const(_) | .BoundConst(_) | .InComptime | .Unavailable | .Error => Ok(),
+            .Load(v) => self.is(v.place, .Place),
+            .Borrow(v) => self.is(v.place, .Place),
+            .RawAddr(v) => self.is(v.place, .Place),
+            .SliceOf(v) => {
+                if v.kind == BorrowKind.Reserved {
+                    return Err(self.ctx.bug("tt: a reserved borrow as the kind of a slice"))
+                }
+                self.is(v.place, .Place)?
+                self.is_opt(v.lo, .Value)?
+                self.is_opt(v.hi, .Value)
+            },
+            .Len(place) => self.is(place, .Place),
+            .Unary(v) => self.is(v.operand, .Value),
+            .Binary(v) => self.both(v.lhs, v.rhs),
+            .And(v) => self.both(v.lhs, v.rhs),
+            .Or(v) => self.both(v.lhs, v.rhs),
+            .Convert(v) => self.is(v.operand, .Value),
+            .Call(v) => self.check_call(&v),
+            .ViewConst(v) => self.is(v.view, .Place),
+            .DuckMember(v) => self.is_opt(v.base, .Value),
+            .Aggregate(v) => self.check_aggregate(&v),
+            .Repeat(element) => self.is(element, .Value),
+            _ => self.check_control(node),
+        }
+    }
+
+    fn both(self: &Builder, lhs: NodeId, rhs: NodeId) Stop!void {
+        self.is(lhs, .Value)?
+        self.is(rhs, .Value)
+    }
+
+    fn check_call(self: &Builder, v: &Call) Stop!void {
+        if v.callee is .Value(callee) { self.is(callee, .Value)? }
+        for arg in v.args { self.is(arg, .Value)? }
+        if v.spawn is Some(spawn) and
+            (spawn.stack as usize >= v.args.len or spawn.closure as usize >= v.args.len) {
+            return Err(self.ctx.bug("tt: a spawn names an argument the call does not have"))
+        }
+        Ok()
+    }
+
+    fn check_aggregate(self: &Builder, v: &Aggregate) Stop!void {
+        for part in v.parts { self.is(part.value, .Value)? }
+        match v.kind {
+            .Closure(body) => {
+                if self.made.body_ids().contains(body) and body != MAIN_BODY { return Ok() }
+                Err(self.ctx.bug("tt: a closure whose body the tree does not have"))
+            },
+            .Union => {
+                if v.parts.len == 1 { return Ok() }
+                Err(self.ctx.bug("tt: a union built from other than one part"))
+            },
+            .Struct | .Tuple | .Array | .Case(_) => Ok(),
+        }
+    }
+
+    fn check_control(self: &Builder, node: &Node) Stop!void {
+        match *node {
+            .Block(v) => {
+                for stmt in v.stmts {
+                    if not self.has(stmt) or self.made.kind(stmt).category() == .Place {
+                        return Err(
+                            self.ctx.bug("tt: a block's statement that is a place or missing"),
+                        )
+                    }
+                }
+                self.is_opt(v.tail, .Value)
+            },
+            .If(v) => {
+                self.both(v.cond, v.then)?
+                self.is_opt(v.otherwise, .Value)
+            },
+            .Test(v) => self.site(v.scrutinee, v.subject, Some(v.pat), v.decision),
+            .Match(v) => self.check_match(&v),
+            .Loop(v) => {
+                self.has_label(v.label)?
+                self.is(v.body, .Value)
+            },
+            .ForRange(v) => {
+                self.has_label(v.label)?
+                self.has_local(v.counter)?
+                self.both(v.lo, v.hi)?
+                self.is(v.body, .Value)
+            },
+            .Break(v) => {
+                self.has_label(v.label)?
+                self.is_opt(v.value, .Value)
+            },
+            .Continue(label) => self.has_label(label),
+            .Return(value) => self.is_opt(value, .Value),
+            .Try(v) => {
+                if v.failure is Some(local) { self.has_local(local)? }
+                self.both(v.operand, v.exit)
+            },
+            .OrElse(v) => self.both(v.operand, v.alt),
+            _ => Err(self.ctx.bug("tt: a node that is not a value")),
+        }
+    }
+
+    fn check_match(self: &Builder, v: &Match) Stop!void {
+        self.site(v.scrutinee, v.subject, None, v.decision)?
+        for arm in v.arms {
+            self.has_pat(arm.pat)?
+            self.is(arm.body, .Value)?
+        }
+        Ok()
+    }
+
+    fn check_statement(self: &Builder, node: &Node) Stop!void {
+        match *node {
+            .Let(v) => {
+                self.has_local(v.local)?
+                self.is(v.init, .Value)
+            },
+            .LetPat(v) => self.check_let_pat(&v),
+            .Assign(v) => {
+                self.is(v.place, .Place)?
+                self.is(v.value, .Value)
+            },
+            .AssignOp(v) => {
+                self.is(v.place, .Place)?
+                self.is(v.value, .Value)
+            },
+            .Defer(v) => self.is(v.body, .Value),
+            _ => Err(self.ctx.bug("tt: a node that is not a statement")),
+        }
+    }
+
+    fn check_let_pat(self: &Builder, v: &LetPat) Stop!void {
+        self.site(v.scrutinee, v.subject, Some(v.pat), v.decision)?
+        self.is_opt(v.otherwise, .Value)?
+        if v.other is Some(other) {
+            self.has_local(other)?
+            if v.otherwise is None {
+                return Err(self.ctx.bug("tt: `else |other|` without an `else` block"))
+            }
+        }
+        Ok()
+    }
+}
+
+// True for a call whose callee only a template's tree holds.
+fn is_template_call(node: &Node) bool {
+    if *node is .Call(call) { call.callee.template_only() } else { false }
+}
+
+// A body's parameters are locals of `tree` and its root is a value of it.
+fn check_body(ctx: &Ctx, tree: &Tree, body: &Body) Stop!void {
+    let locals = tree.local_ids()
+    if body.params.len > 0 {
+        let last = body.params.get(body.params.len - 1) ?? body.params.first
+        if not locals.contains(body.params.first) or not locals.contains(last) {
+            return Err(ctx.bug("tt: a body's parameters are not locals of the tree"))
+        }
+    }
+    if not tree.node_ids().contains(body.root) or tree.kind(body.root).category() != .Value {
+        return Err(ctx.bug("tt: a body's root is not a value of the tree"))
+    }
+    Ok()
+}
+
+// A named local of type `i32`.
+fn int_local(b: &mut Builder, kind: LocalKind) Stop!LocalId {
+    b.local(Local { name: None, ty: I32, syntax: Some(1), source: OWN_SOURCE, kind, mutable: true })
+}
+
+// Appends `node` and reads it back: its id when the tree gives back what it was given.
+fn kept(b: &mut Builder, ty: TypeId, node: Node) Stop!NodeId {
+    let origin = Origin.own(7)
+    let id = b.node(ty, origin, node)?
+    let tree = b.tree()
+    if tree.node(id) != node or
+        tree.ty(id) != ty or
+        tree.origin(id) != origin or
+        tree.kind(id) != node.kind() {
+        return Err(.Bug)
+    }
+    Ok(id)
+}
+
+// One node of every place kind; a place of type `i32`.
+fn every_place(b: &mut Builder, x: LocalId) Stop!NodeId {
+    let place = kept(b, I32, .Local(x))?
+    let value = kept(b, I32, .Load(Load { place, mode: .Copy }))?
+    _ = kept(b, I32, .Capture(2))?
+    _ = kept(b, I32, .Static(Static { value: 9, decl: Some(4) }))?
+    _ = kept(b, I32, .Static(Static { value: 9, decl: None }))?
+    _ = kept(b, I32, .Field(Field { base: place, index: 3 }))?
+    _ = kept(b, I32, .Payload(Payload { base: place, variant: 1, index: 2 }))?
+    _ = kept(b, I32, .Index(Index { base: place, index: value }))?
+    _ = kept(b, I32, .Deref(Deref { base: place, implicit: true }))?
+    kept(b, I32, .Temp(value))
+}
+
+// One node of every value kind without control flow; a value of type `i32`.
+fn every_value(b: &mut Builder, place: NodeId) Stop!NodeId {
+    let value = kept(b, I32, .Load(Load { place, mode: .Move }))?
+    _ = kept(b, I32, .Const(Const { value: 5, decl: None }))?
+    _ = kept(b, I32, .Borrow(Borrow { place, kind: .Reserved, implicit: true }))?
+    _ = kept(b, I32, .Borrow(Borrow { place, kind: .Exclusive, implicit: false }))?
+    _ = kept(b, I32, .RawAddr(RawAddr { place, mutable: true }))?
+    _ = kept(b, I32, .SliceOf(SliceOf {
+        place,
+        lo: None,
+        hi: Some(value),
+        kind: .Exclusive,
+        inclusive: true
+    }))?
+    _ = kept(b, I32, .Len(place))?
+    _ = kept(b, I32, .Unary(Unary { op: .BitNot, operand: value }))?
+    _ = kept(b, I32, .Binary(Binary { op: .ShrMask, lhs: value, rhs: value }))?
+    _ = kept(b, BOOL, .And(Both { lhs: value, rhs: value }))?
+    _ = kept(b, BOOL, .Or(Both { lhs: value, rhs: value }))?
+    _ = kept(b, I32, .Convert(Convert { conv: .Cast(.FnToPtr), operand: value, implicit: true }))?
+    _ = kept(b, I32, .Convert(Convert { conv: .MakeView(U8), operand: value, implicit: false }))?
+    _ = kept(b, I32, .Convert(Convert { conv: .DropPromise, operand: value, implicit: true }))?
+    _ = kept(b, I32, .ViewConst(ViewConst { view: place, slot: 6 }))?
+    _ = kept(b, I32, .Repeat(value))?
+    _ = kept(b, BOOL, .InComptime)?
+    every_call(b, value)
+}
+
+// One call per callee and one aggregate per kind; a value of type `i32`.
+fn every_call(b: &mut Builder, value: NodeId) Stop!NodeId {
+    let method = Method { slot: 3, sig: U8 }
+    let args: []NodeId = &[value, value]
+    _ = kept(b, I32, .Call(Call { callee: .Fn(8), args, spawn: None }))?
+    _ = kept(b, I32, .Call(Call { callee: .Value(value), args: &[], spawn: None }))?
+    _ = kept(b, I32, .Call(Call { callee: .View(method), args, spawn: None }))?
+    _ = kept(b, I32, .Call(Call { callee: .Op(.VecShuffle), args, spawn: None }))?
+    _ = kept(b, I32, .Call(Call {
+        callee: .Intrinsic(.MemCopy),
+        args,
+        spawn: Some(Spawn { kind: .Scoped, stack: 0, closure: 0 })
+    }))?
+    _ = kept(b, I32, .Call(Call { callee: .Builtin(.TagOf), args, spawn: None }))?
+    _ = kept(b, I32, .Call(Call { callee: .Inline(BuiltinId.MIN), args, spawn: None }))?
+    let parts: []Part = &[Part { slot: 1, value }, Part { slot: 0, value }]
+    _ = kept(b, I32, .Aggregate(Aggregate { kind: .Struct, parts }))?
+    _ = kept(b, I32, .Aggregate(Aggregate { kind: .Tuple, parts }))?
+    _ = kept(b, I32, .Aggregate(Aggregate { kind: .Array, parts: &[] }))?
+    _ = kept(b, I32, .Aggregate(Aggregate { kind: .Case(4), parts }))?
+    _ = kept(b, I32, .Aggregate(Aggregate { kind: .Union, parts: &[Part { slot: 2, value }] }))?
+    let body = b.closure_body(Body {
+        name: 3,
+        params: Run(LocalId).empty(),
+        result: I32,
+        root: value,
+        closure: Some(U8),
+    })?
+    kept(b, I32, .Aggregate(Aggregate { kind: .Closure(body), parts }))
+}
+
+// One pattern and one decision of every kind; a decision.
+fn every_pattern(b: &mut Builder, x: LocalId, place: NodeId, value: NodeId) Stop!DecId {
+    let origin = Origin.own(11)
+    let wild = b.pat(I32, origin, .Wild)?
+    let bind = b.pat(I32, origin, .Bind(Bind { local: x, mode: .RefMut }))?
+    let pats: []PatId = &[wild, bind]
+    let fields: []FieldPat = &[FieldPat { field: 2, pat: wild }]
+    let written: [_]Pat = [
+        .Value(ValuePat { value: 5, decl: Some(2) }),
+        .Bytes(6),
+        .Range(RangePat { lo: 1, hi: 9 }),
+        .Case(CasePat { variant: 1, pats }),
+        .Tuple(pats),
+        .Struct(StructPat { fields, has_rest: true }),
+        .Or(pats),
+        .Deref(bind),
+    ]
+    for pat in written {
+        let id = b.pat(U8, origin, pat)?
+        let tree = b.tree()
+        if tree.pat(id) != pat or tree.pat_ty(id) != U8 or tree.pat_origin(id) != origin {
+            return Err(.Bug)
+        }
+    }
+    let binding = b.node(VOID, Origin.made(), .Let(Let { local: x, init: value }))?
+    let lets: []NodeId = &[binding]
+    let leaf = b.decision(.Leaf(Leaf { arm: 1, lets }))?
+    let fail = b.decision(.Fail)?
+    let guard = b.decision(.Guard(Guard { cond: value, yes: leaf, no: fail }))?
+    let case_arms: []CaseArm = &[
+        CaseArm { variant: 0, then: leaf },
+        CaseArm { variant: 2, then: guard },
+    ]
+    let switch = b.decision(.Switch(Switch { place, arms: case_arms, default: Some(fail) }))?
+    let int_arms: []IntArm = &[IntArm { lo: 1, hi: 4, then: switch }]
+    let ints = Decision.SwitchInt(SwitchInt { place, arms: int_arms, default: fail })
+    let top = b.decision(ints)?
+    let tree = b.tree()
+    if tree.decision(top) != ints or
+        tree.decision(leaf) != Decision.Leaf(Leaf { arm: 1, lets }) or
+        tree.decision(fail) != Decision.Fail {
+        return Err(.Bug)
+    }
+    Ok(top)
+}
+
+// One node of every control and statement kind; the block that holds them.
+fn every_control(b: &mut Builder, x: LocalId, place: NodeId, value: NodeId) Stop!NodeId {
+    let subject = int_local(b, .Subject)?
+    let decision = every_pattern(b, x, place, value)?
+    let pat = b.pat(I32, Origin.made(), .Wild)?
+    let label = b.label()?
+    let test = kept(b, BOOL, .Test(Test { scrutinee: place, subject, pat, decision }))?
+    let arms: []Arm = &[Arm { pat, body: value }, Arm { pat, body: test }]
+    let stmts: []NodeId = &[
+        kept(b, VOID, .Let(Let { local: x, init: value }))?,
+        kept(b, VOID, .LetPat(LetPat {
+            scrutinee: value,
+            subject,
+            pat,
+            decision,
+            otherwise: Some(value),
+            other: Some(x),
+        }))?,
+        kept(b, VOID, .Assign(Assign { place, value }))?,
+        kept(b, VOID, .AssignOp(AssignOp { op: .MulWrap, place, value }))?,
+        kept(b, VOID, .Defer(Defer { body: value, on_error: true }))?,
+        kept(b, I32, .If(If { cond: test, then: value, otherwise: None }))?,
+        kept(b, I32, .Match(Match { scrutinee: place, subject, decision, arms }))?,
+        kept(b, I32, .Loop(Loop { label, body: value }))?,
+        kept(b, VOID, .ForRange(ForRange {
+            label,
+            counter: x,
+            lo: value,
+            hi: value,
+            body: value,
+            inclusive: true
+        }))?,
+        kept(b, NEVER, .Break(Break { label, value: Some(value) }))?,
+        kept(b, NEVER, .Continue(label))?,
+        kept(b, NEVER, .Return(None))?,
+        kept(b, I32, .Try(Try { operand: value, failure: Some(x), exit: value }))?,
+        kept(b, I32, .OrElse(OrElse { operand: value, alt: value }))?,
+    ]
+    kept(b, I32, .Block(Block { stmts, tail: Some(value), is_unsafe: true }))
+}
+
+// A tree with one record of every kind that an instance's tree may hold.
+fn sample(b: &mut Builder) Stop!NodeId {
+    let x = int_local(b, .Named)?
+    let place = every_place(b, x)?
+    let value = every_value(b, place)?
+    every_control(b, x, place, value)
+}
+
+// Builds the sample and finishes it; whether the finished tree says what was built.
+fn finished_sample(ctx: &Ctx, alloc: Allocator) Stop!bool {
+    var b = Builder.init(ctx, alloc, false)?
+    errdefer b.abandon()
+    let root = sample(&mut b)?
+    let main = Body { name: 1, params: Run(LocalId).init(0, 1), result: I32, root, closure: None }
+    let tree = b.finish(main)?
+    defer tree.deinit()
+    let marked = tree.lowerable() and not tree.is_template() and tree.has_in_comptime()
+    let bodies = *tree.body(MAIN_BODY) == main and
+        tree.body_ids().len == 2 and
+        tree.closure_body(U8) == Some(1) and
+        tree.closure_body(I32) is None
+    let locals = tree.local(0).kind == .Named and tree.local(1).kind == .Subject
+    Ok(marked and bodies and locals and tree.label_count() == 1)
+}
+
+test "the tree gives back every node, pattern and decision as it was given" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let said = finished_sample(&ctx, alloc)
+    let reason = ctx.finish()
+    expect reason is None
+    expect said is Ok(true)
+}
+
+// What the tree says after an `Error` node, a template-only node and an expansion were made.
+fn marks(b: &mut Builder) Stop!(bool, bool, bool) {
+    let before = (b.tree().lowerable(), b.tree().is_template())
+    let failed = b.error(Origin.made())?
+    let source = b.expansion(Source { site: Origin.own(4), macro_decl: 2, expansion: 0 })?
+    _ = b.node(I32, Origin.at(source, 1), .BoundConst(3))?
+    _ = b.node(I32, Origin.made(), .Call(Call {
+        callee: .Duck(MAIN),
+        args: &[failed],
+        spawn: Some(Spawn { kind: .Thread, stack: 0, closure: 0 })
+    }))?
+    _ = b.pat(ERROR, Origin.made(), .Error)?
+    b.refer(Origin.own(2), .Type(I32))?
+    let tree = b.tree()
+    let counted = tree.errors == 2 and tree.template_nodes == 2 and tree.ty(failed) == ERROR
+    let expanded = tree.source(source) is Some(_) and tree.source(OWN_SOURCE) is None
+    Ok((before.0 and not before.1 and counted and expanded, tree.lowerable(), tree.is_template()))
+}
+
+// What `marks` says, and how many references a builder that records them kept.
+fn marked(ctx: &Ctx, alloc: Allocator) Stop!((bool, bool, bool), usize) {
+    var b = Builder.init(ctx, alloc, true)?
+    defer b.abandon()
+    let seen = marks(&mut b)?
+    Ok((seen, b.tree().refs().len))
+}
+
+test "an error makes the tree not lowerable; a bound or duck member makes it a template" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let seen = marked(&ctx, alloc)
+    _ = ctx.finish()
+    expect seen is Ok(((true, false, true), 1usize))
+}
+
+// The reason the builder gives for refusing `node`.
+fn refusal(kit: &Kit, alloc: Allocator, ty: TypeId, origin: Origin, which: u32) ?[]u8 {
+    let ctx = kit.ctx()
+    let made = refused(&ctx, alloc, ty, origin, which)
+    let reason = ctx.finish()
+    if made is Ok(_) { return None }
+    Some((reason?).what)
+}
+
+// Makes a place, a value and a statement, then the node number `which` that breaks a rule.
+fn refused(ctx: &Ctx, alloc: Allocator, ty: TypeId, origin: Origin, which: u32) Stop!void {
+    var b = Builder.init(ctx, alloc, false)?
+    defer b.abandon()
+    let x = int_local(&mut b, .Named)?
+    let place = b.node(I32, Origin.made(), .Local(x))?
+    let value = b.node(I32, Origin.made(), .Load(Load { place, mode: .Copy }))?
+    let stmt = b.node(VOID, Origin.made(), .Let(Let { local: x, init: value }))?
+    let node: Node = match which {
+        0 => .Unary(Unary { op: .Neg, operand: place }),
+        1 => .Load(Load { place: value, mode: .Copy }),
+        2 => .Temp(stmt),
+        3 => .Let(Let { local: x, init: value }),
+        4 => .Error,
+        5 => .Continue(0),
+        6 => .Local(9),
+        7 => .Block(Block { stmts: &[place], tail: None, is_unsafe: false }),
+        8 => .Deref(Deref { base: 77, implicit: false }),
+        9 => .Aggregate(Aggregate { kind: .Closure(MAIN_BODY), parts: &[] }),
+        _ => .Const(Const { value: 1, decl: None }),
+    }
+    _ = b.node(ty, origin, node)?
+    if which == 11 { _ = b.decision(.Leaf(Leaf { arm: 0, lets: &[value] }))? }
+    Ok()
+}
+
+test "the builder refuses what breaks the shape of a tree, and says why" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let made = Origin.made()
+    let cases: [_](u32, TypeId, Origin, ?[]u8) = [
+        (0, I32, made, Some("tt: a place or statement where a value must stand")),
+        (1, I32, made, Some("tt: a value or statement where a place must stand")),
+        (2, I32, made, Some("tt: a place or statement where a value must stand")),
+        (3, I32, made, Some("tt: a statement whose type is not `void`")),
+        (4, I32, made, Some("tt: an `Error` node whose type is not `ERROR`")),
+        (5, NEVER, made, Some("tt: a label the builder did not issue")),
+        (6, I32, made, Some("tt: a local the tree does not have")),
+        (7, VOID, made, Some("tt: a block's statement that is a place or missing")),
+        (8, I32, made, Some("tt: a node the tree does not have")),
+        (9, I32, made, Some("tt: a closure whose body the tree does not have")),
+        (10, I32, Origin.at(3, 1), Some("tt: a record in a source the tree does not have")),
+        (11, I32, made, Some("tt: a leaf binding that is not a `Let`")),
+        (12, I32, made, None),
+    ]
+    for (which, ty, origin, reason) in cases {
+        testing.expect_eq(reason, refusal(&kit, alloc, ty, origin, which))?
+    }
+}

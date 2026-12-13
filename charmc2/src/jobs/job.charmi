@@ -193,16 +193,34 @@ pub const Job = linear struct {
     /// loop waits on the caller's stack) or help (the helped job runs on a segment of its own).
     /// Segments are fibers of a per-thread scheduler, which keeps freed ones for reuse.
     pub fn grow_stack(self: &Self, comptime T: type, comptime F: fn(&Job) Stop!T, f: F) Stop!T {
+        self.grow_stack_sized(SEGMENT, T, f)
+    }
+
+    /// Runs `f` like `grow_stack`, on a fresh segment of at least `bytes` bytes: for one call
+    /// whose deepest path needs more than a `SEGMENT` (a parse: `syntax.parser.PARSE_STACK`).  The
+    /// size is rounded up to a power of two, so that few sizes exist and the thread's scheduler
+    /// reuses freed segments of each (it keeps up to 64 per size, for 8 sizes).  Ends with
+    /// `OutOfMemory`, `f` unrun, when no segment can be had.
+    pub fn grow_stack_sized(
+        self: &Self,
+        comptime bytes: usize,
+        comptime T: type,
+        comptime F: fn(&Job) Stop!T,
+        f: F,
+    ) Stop!T {
         let Some(fibers) = self.pool().fibers(self.thread) else {
             // SAFETY: `f` never runs; it holds only what the job lends it.
             unsafe { mem.leak(F, f) }
             return Err(.OutOfMemory)
         }
         let job = self
-        match fibers.spawn(SEGMENT, fn |job, f| () Stop!T {
-            var call = f
-            call(job)
-        }) {
+        match fibers.spawn(
+            comptime size_class(bytes),
+            fn |job, f| () Stop!T {
+                var call = f
+                call(job)
+            },
+        ) {
             Ok(h) => h.join(),
             Err((_, unrun)) => {
                 // SAFETY: as above.
@@ -230,6 +248,14 @@ pub const Job = linear struct {
             c.sleep_for_permit(self.thread)
         }
     }
+}
+
+// The segment size `Job.grow_stack_sized` gives for `bytes`: the least power of two that holds
+// it, and never less than a `SEGMENT`.
+fn size_class(bytes: usize) usize {
+    var size = SEGMENT
+    while size < bytes { size *= 2 }
+    size
 }
 
 /// The jobs of one `Job.scope` call (`s` in `job.scope(fn |..| (s) { s.spawn(..)? .. })`).
@@ -500,4 +526,33 @@ test "a heavy job's own slot and heavy children run under its permit" (alloc: Al
         }
     })?
     testing.expect_eq(42u32, n)?
+}
+
+// The bytes of `wide_frame`'s array: more than a `SEGMENT` holds (a debug build keeps a second
+// copy of the initializer, so its frame is about twice this).
+const WIDE: usize = 1280 * 1024
+
+// Fills an array of `WIDE` bytes in its own frame and sums them.
+fn wide_frame() u64 {
+    let bytes: [WIDE]u8 = [1] ** WIDE
+    var sum: u64 = 0
+    for b in bytes { sum += b as u64 }
+    sum
+}
+
+test "a call whose frame is bigger than a segment runs on a sized one" (alloc: Allocator) {
+    let (sum, _) = run_in(alloc, Config.for_threads(2), u64, fn (job) Stop!u64 {
+        job.grow_stack_sized(3 * SEGMENT, u64, fn (job) Stop!u64 {
+            _ = job
+            Ok(wide_frame())
+        })
+    })?
+    testing.expect_eq(WIDE as u64, sum)?
+}
+
+test "sized segments come in powers of two from one segment up" {
+    testing.expect_eq(SEGMENT, size_class(0))?
+    testing.expect_eq(SEGMENT, size_class(SEGMENT))?
+    testing.expect_eq(2 * SEGMENT, size_class(SEGMENT + 1))?
+    testing.expect_eq(4 * SEGMENT, size_class(3 * SEGMENT))?
 }

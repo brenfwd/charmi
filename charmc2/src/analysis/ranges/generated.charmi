@@ -1,0 +1,507 @@
+// analysis.ranges.generated: the tests over generated CIR.
+//
+// Exports: nothing; the module is its tests.
+//
+// Soundness: `PROGRAMS` functions over `u8` or `i8` are made by a fixed pseudo-random sequence:
+// straight-line arithmetic, a branch on a comparison, a counted loop that changes the other
+// locals, and a tail.  Each is analyzed, then run by a small evaluator (below; the interpreter is
+// not written yet) on every value of its first parameter and the `SAMPLES` of its second.  An
+// obligation the analysis answered `Proven` must never fail on a run.
+//
+// Stability: one function whose obligations are all proven keeps them proven when unrelated
+// instructions are added before and after each of the instructions its proofs rest on.
+
+import analysis.flow.flow.FnFlow
+import analysis.ranges.ranges.check
+import analysis.ranges.suite.read
+import analysis.ranges.summary.NoCallees
+import cir.func.Function
+import cir.ids.InstId
+import cir.ids.ObligationId
+import cir.ids.PlaceId
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.ObligationKind
+import cir.inst.Operand
+import cir.side.Proof
+import cir.side.Proofs
+import cir.types.Types
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import std.testing
+import types.facts.Nominals
+import types.kit.Kit
+
+// The generated functions; even ones are over `u8`, odd ones over `i8`.
+const PROGRAMS: usize = 48
+// The values of the second parameter a function is run with, beside every first parameter.
+const SAMPLES: [_]i64 = [-128, -127, -2, -1, 0, 1, 2, 3, 7, 8, 9, 100, 127, 128, 254, 255]
+// The constants a generated instruction may read, wrapped into the function's type.
+const CONSTANTS: [_]i64 = [0, 1, 2, 3, 7, 8, 9, 100, 127, -1, -128, 200, 255]
+// The operators of generated arithmetic.
+const ARITHMETIC: [_][]u8 = [
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "rem",
+    "shl",
+    "shr",
+    "bit_and",
+    "bit_or",
+    "add_wrap",
+    "sub_wrap",
+]
+const COMPARISONS: [_][]u8 = ["lt", "le", "gt", "ge", "eq", "ne"]
+// The locals an operand reads: the parameters, the loop counter and the three variables.
+const READ: [_]u32 = [0, 1, 3, 4, 5, 6]
+// The locals generated arithmetic writes: never the loop counter.
+const WRITTEN: [_]u32 = [4, 5, 6]
+// The locals of a generated function: two parameters, the result, the counter, three
+// variables and two truth values.
+const LOCALS: usize = 9
+// The most blocks one run executes; a run that needs more is dropped.
+const FUEL: usize = 200
+const BITS: i64 = 8
+
+/// A small integer type: `u8` or `i8`.
+const Small = struct {
+    signed: bool,
+
+    fn name(self: Small) []u8 { if self.signed { "i8" } else { "u8" } }
+    fn min(self: Small) i64 { if self.signed { -128 } else { 0 } }
+    fn max(self: Small) i64 { if self.signed { 127 } else { 255 } }
+    fn holds(self: Small, v: i64) bool { self.min() <= v and v <= self.max() }
+
+    // `v` in the type, wrapping as two's complement does.
+    fn wrap(self: Small, v: i64) i64 {
+        let low = v & 0xff
+        if self.signed and low >= 0x80 { low - 0x100 } else { low }
+    }
+}
+
+fn small_of(index: usize) Small { Small { signed: index % 2 == 1 } }
+
+/// A fixed pseudo-random sequence (a 64-bit linear congruential generator).
+const Dice = struct {
+    state: u64,
+
+    // A number in `[0, n)`.
+    fn roll(self: &mut Dice, n: usize) usize {
+        self.state = self.state *% 6364136223846793005 +% 1442695040888963407
+        ((self.state >> 33) % (n as u64).max(1)).truncate(usize)
+    }
+
+    // One of `items`.
+    fn pick(self: &mut Dice, comptime T: type, comptime N: usize, items: &[N]T) T {
+        items[self.roll(N) % N]
+    }
+}
+
+// --- Making the functions --------------------------------------------------------------------
+
+const Writer = struct {
+    out: &mut List(u8),
+
+    fn put(self: &mut Writer, text: []u8) !void { self.out.extend_from_slice(text) }
+
+    fn operand(self: &mut Writer, dice: &mut Dice, int: Small) !void {
+        if dice.roll(3) == 0 {
+            let c = int.wrap(dice.pick(i64, CONSTANTS.len, &CONSTANTS))
+            return self.put(
+                message_of(
+                    self.out.alloc,
+                    fmt("const {}{}", c, int.name()).to_string(self.out.alloc),
+                ),
+            )
+        }
+        self.put(
+            message_of(
+                self.out.alloc,
+                fmt("copy %{}", dice.pick(u32, READ.len, &READ)).to_string(self.out.alloc),
+            ),
+        )
+    }
+
+    fn arithmetic(self: &mut Writer, dice: &mut Dice, int: Small, count: usize) !void {
+        for _ in 0..count {
+            let dst = dice.pick(u32, WRITTEN.len, &WRITTEN)
+            let op = dice.pick([]u8, ARITHMETIC.len, &ARITHMETIC)
+            self.put(
+                message_of(self.out.alloc, fmt("    %{} = {} ", dst, op).to_string(self.out.alloc)),
+            )?
+            self.operand(dice, int)?
+            self.put(", ")?
+            self.operand(dice, int)?
+            self.put("\n")?
+        }
+        Ok()
+    }
+
+    fn comparison(self: &mut Writer, dice: &mut Dice, int: Small, dst: u32) !void {
+        let op = dice.pick([]u8, COMPARISONS.len, &COMPARISONS)
+        let lhs = dice.pick(u32, READ.len, &READ)
+        self.put(
+            message_of(
+                self.out.alloc,
+                fmt("    %{} = {} copy %{}, ", dst, op, lhs).to_string(self.out.alloc),
+            ),
+        )?
+        self.operand(dice, int)?
+        self.put("\n")
+    }
+
+    // Function `index`: see the module comment for its shape.
+    fn function(self: &mut Writer, dice: &mut Dice, index: usize) !void {
+        let int = small_of(index)
+        let t = int.name()
+        let alloc = self.out.alloc
+        self.put(
+            message_of(
+                alloc,
+                fmt(
+                    "fn @t::g{} (%0 \"a\": {}, %1 \"b\": {}) %2: {} {{\n",
+                    index,
+                    t,
+                    t,
+                    t,
+                ).to_string(alloc),
+            ),
+        )?
+        for local in 3..7 {
+            self.put(message_of(alloc, fmt("    var %{}: {}\n", local, t).to_string(alloc)))?
+        }
+        self.put("    var %7: bool\n    var %8: bool\nbb0:\n")?
+        self.put(
+            message_of(
+                alloc,
+                fmt("    %3 = const 0{}\n    %4 = const 1{}\n", t, t).to_string(alloc),
+            ),
+        )?
+        self.put("    %5 = copy %0\n    %6 = copy %1\n")?
+        self.arithmetic(dice, int, 1 + dice.roll(3))?
+        self.comparison(dice, int, 7)?
+        self.put("    branch copy %7, bb1, bb2\nbb1:\n")?
+        self.arithmetic(dice, int, dice.roll(3))?
+        self.put("    goto bb3\nbb2:\n")?
+        self.arithmetic(dice, int, dice.roll(3))?
+        self.put("    goto bb3\nbb3:\n")?
+        self.put(
+            message_of(
+                alloc,
+                fmt("    %8 = lt copy %3, const {}{}\n", dice.roll(6), t).to_string(alloc),
+            ),
+        )?
+        self.put("    branch copy %8, bb4, bb5\nbb4:\n")?
+        self.arithmetic(dice, int, 1 + dice.roll(2))?
+        self.put(
+            message_of(
+                alloc,
+                fmt("    %3 = add copy %3, const 1{}\n    goto bb3\nbb5:\n", t).to_string(alloc),
+            ),
+        )?
+        self.arithmetic(dice, int, dice.roll(3))?
+        self.put(
+            message_of(
+                alloc,
+                fmt(
+                    "    %2 = copy %{}\n    return\n}}\n\n",
+                    dice.pick(u32, WRITTEN.len, &WRITTEN),
+                ).to_string(alloc),
+            ),
+        )
+    }
+}
+
+fn generated(alloc: Allocator) ![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var writer = Writer { out: &mut out }
+    var dice = Dice { state: 0x5eed }
+    for index in 0..PROGRAMS { writer.function(&mut dice, index)? }
+    Ok(out.leak())
+}
+
+// --- Running them ----------------------------------------------------------------------------
+
+// What one instruction did.
+const Step = enum {
+    Next,
+    // An obligation failed that the analysis did not prove: the program stops.
+    Trapped,
+    // An obligation failed that the analysis proved.
+    Unsound(ObligationId),
+}
+
+const Machine = struct {
+    types: &Types,
+    function: &Function,
+    proofs: &Proofs,
+    int: Small,
+    values: [LOCALS]i64,
+
+    fn value(self: &Machine, operand: &Operand) i64 {
+        match *operand {
+            .Copy(place) | .Move(place) => self.read(place),
+            .Const(v) => match self.types.pool.value_key(v) {
+                .Int(int) => self.int.wrap(int.bits.truncate(u8) as i64),
+                .Bool(truth) => if truth { 1 } else { 0 },
+                // The generator writes no other constant.
+                _ => 0,
+            },
+        }
+    }
+
+    fn read(self: &Machine, place: PlaceId) i64 {
+        *(self.values.get(self.function.place(place).local.raw() as usize) ?? return 0)
+    }
+
+    fn write(self: &mut Machine, place: PlaceId, v: i64) {
+        let local = self.function.place(place).local.raw() as usize
+        if self.values.get_mut(local) is Some(slot) { *slot = v }
+    }
+
+    fn step(self: &mut Machine, at: InstId) Step {
+        match self.function.inst(at) {
+            .Assign(v) => {
+                self.write(v.dst, self.value(&v.src))
+                Step.Next
+            },
+            .Binary(v) => self.binary(at, &v),
+            // The generator writes no other instruction.
+            _ => .Trapped,
+        }
+    }
+
+    fn binary(self: &mut Machine, at: InstId, v: &Binary) Step {
+        let x = self.value(&v.lhs)
+        let y = self.value(&v.rhs)
+        for id in self.function.inst_obligations(at).iter() {
+            if fails(self.function.obligation(id).kind, v.op, self.int, x, y) {
+                return if self.proofs.get(id) == .Proven { .Unsound(id) } else { .Trapped }
+            }
+        }
+        self.write(v.dst, result(v.op, self.int, x, y))
+        Step.Next
+    }
+
+    // Runs the function on `a` and `b`: the obligation that failed though proven, if one did.
+    fn run(self: &mut Machine, a: i64, b: i64) ?ObligationId {
+        self.values = [0i64] ** LOCALS
+        if self.values.get_mut(0) is Some(slot) { *slot = a }
+        if self.values.get_mut(1) is Some(slot) { *slot = b }
+        var block = self.function.blocks().get(0) ?? return None
+        for _ in 0..FUEL {
+            for at in self.function.block_insts(block).iter() {
+                match self.step(at) {
+                    .Next => {},
+                    .Trapped => return None,
+                    .Unsound(id) => return Some(id),
+                }
+            }
+            block = match self.function.terminator(block) {
+                .Goto(target) => target,
+                .Branch(v) => if self.value(&v.cond) != 0 { v.on_true } else { v.on_false },
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+// True when an obligation of kind `kind` of `x op y` fails.
+fn fails(kind: ObligationKind, op: BinaryOp, int: Small, x: i64, y: i64) bool {
+    match kind {
+        .Overflow => match op {
+            .Add => not int.holds(x + y),
+            .Sub => not int.holds(x - y),
+            .Mul => not int.holds(x * y),
+            _ => false,
+        },
+        .DivisorNonZero => y == 0,
+        .DivisionOverflow => int.signed and x == int.min() and y == -1,
+        .ShiftAmount => y < 0 or y >= BITS,
+        // A generated function has no other obligation.
+        _ => false,
+    }
+}
+
+// `x op y` in the type, once its obligations hold.
+fn result(op: BinaryOp, int: Small, x: i64, y: i64) i64 {
+    let amount = y.clamp(0, BITS - 1)
+    let exact = match op {
+        .Add | .AddWrap => x + y,
+        .Sub | .SubWrap => x - y,
+        .Mul | .MulWrap => x * y,
+        .Div => x.checked_div(y) ?? 0,
+        .Rem => x.checked_rem(y) ?? 0,
+        .BitAnd => x & y,
+        .BitOr => x | y,
+        .BitXor => x ^ y,
+        .Shl | .ShlMask => x.shl_wrapping(amount.truncate(u32)),
+        .Shr | .ShrMask => x >> amount,
+        .Eq => truth(x == y),
+        .Ne => truth(x != y),
+        .Lt => truth(x < y),
+        .Le => truth(x <= y),
+        .Gt => truth(x > y),
+        .Ge => truth(x >= y),
+    }
+    if op.is_comparison() { exact } else { int.wrap(exact) }
+}
+
+fn truth(b: bool) i64 { if b { 1 } else { 0 } }
+
+// Analyzes generated function `index` and runs it on the domain; the number of runs that
+// passed a proven obligation.
+fn sound(kit: &Kit, function: &Function, types: &Types, index: usize) !usize {
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var flow = FnFlow.build(&job, function, types)?
+    defer var buf = Buf.for_file(job.alloc())
+    let (proofs, _) = check(
+        NoCallees,
+        &job,
+        function,
+        &flow,
+        types,
+        &NoCallees.init(),
+        job.alloc(),
+        &mut buf,
+    )?.into_parts()
+    defer proofs.deinit()
+    let int = small_of(index)
+    var proven: usize = 0
+    for id in function.obligations().iter() { if proofs.get(id) == .Proven { proven += 1 } }
+    var machine = Machine { types, function, proofs: &proofs, int, values: [0i64] ** LOCALS }
+    for a in int.min()..=int.max() {
+        for b in SAMPLES {
+            if machine.run(a, int.wrap(b)) is Some(id) {
+                let kind = function.obligation(id).kind.text()
+                let what = message_of(
+                    job.alloc(),
+                    fmt("g{}({}, {}): a proven `{}` failed", index, a, int.wrap(b), kind).to_string(
+                        job.alloc(),
+                    ),
+                )
+                testing.expect_eq([]u8, "no proven obligation fails", what)?
+            }
+        }
+    }
+    Ok(proven)
+}
+
+test "soundness: no obligation proven in a generated function fails on any input of the domain" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let text = generated(ctx.alloc())?
+    defer var parsed = read(&ctx, &kit, text)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    testing.expect_eq(PROGRAMS, parsed.program.function_count())?
+    var proven: usize = 0
+    for index in 0..PROGRAMS {
+        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+        proven += sound(&kit, function, &types, index)?
+    }
+    // The test means something only when the analysis proves some obligations.
+    testing.expect(proven > PROGRAMS)?
+}
+
+// --- Stability -------------------------------------------------------------------------------
+
+// Instructions that change nothing the proofs of `STABLE` rest on; `pad(n)` writes the first n,
+// round robin.
+const PADDING: [_][]u8 = [
+    "    %13 = add_wrap copy %4, const 7u32\n",
+    "    %14 = mul_wrap copy %4, copy %4\n",
+    "    %15 = div copy %4, const 3u32\n",
+    "    %16 = lt copy %4, const 9u32\n",
+    "    %13 = bit_xor copy %14, copy %15\n",
+]
+
+// The pieces of the function between which padding goes: an index under `i < xs.len` and a
+// difference under `a < b`.
+const STABLE: [_][]u8 = [
+    "fn @t::stable (%0 \"xs\": []u8, %1 \"i\": usize, %2 \"a\": u32, %3 \"b\": u32, %4 \"z\": u32) %5: u32 {\n    let %6: usize\n    let %7: bool\n    let %8: bool\n    let %9: u32\n    let %10: u32\n    var %11: u32\n    var %12: u32\n    var %13: u32\n    var %14: u32\n    var %15: u32\n    var %16: bool\nbb0:\n",
+    "    %6 = len %0\n",
+    "    %7 = lt copy %1, copy %6\n",
+    "    branch copy %7, bb1, bb3\nbb1:\n",
+    "    %8 = lt copy %2, copy %3\n",
+    "    branch copy %8, bb2, bb3\nbb2:\n",
+    "    %9 = sub copy %3, copy %2\n",
+    "    %10 = int_widen copy %0[%1]\n",
+    "    %5 = add_wrap copy %9, copy %10\n    return\nbb3:\n    %5 = const 0u32\n    return\n}\n",
+]
+
+fn padded(alloc: Allocator, n: usize) ![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var next: usize = 0
+    for (index, piece) in STABLE.enumerate() {
+        if index > 0 {
+            for _ in 0..n {
+                out.extend_from_slice(PADDING[next % PADDING.len])?
+                next += 1
+            }
+        }
+        out.extend_from_slice(piece)?
+    }
+    Ok(out.leak())
+}
+
+// The number of obligations of the function padded with `n` instructions, all proven.
+fn all_proven(alloc: Allocator, n: usize) !usize {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, padded(ctx.alloc(), n)?)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    let function = parsed.program.function(0) ?? return Err(error.NoFunction)
+    proven_count(&kit, function, &types)
+}
+
+fn proven_count(kit: &Kit, function: &Function, types: &Types) !usize {
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var flow = FnFlow.build(&job, function, types)?
+    defer var buf = Buf.for_file(job.alloc())
+    let (proofs, _) = check(
+        NoCallees,
+        &job,
+        function,
+        &flow,
+        types,
+        &NoCallees.init(),
+        job.alloc(),
+        &mut buf,
+    )?.into_parts()
+    defer proofs.deinit()
+    var count: usize = 0
+    for id in function.obligations().iter() {
+        testing.expect_eq([]u8, "proven", proof_word(proofs.get(id)))?
+        count += 1
+    }
+    Ok(count)
+}
+
+fn proof_word(p: Proof) []u8 {
+    match p {
+        .Proven => "proven",
+        .Traps => "traps",
+        .Reported => "reported",
+    }
+}
+
+test "stability: unrelated instructions before and after leave the proofs proven" (
+    alloc: Allocator,
+) {
+    // Without padding: the `sub` and the index.
+    testing.expect_eq(2usize, all_proven(alloc, 0)?)?
+    for n in 1usize..=6 {
+        // Each padding instruction among the 8 places adds at most one obligation (the `div`).
+        testing.expect(all_proven(alloc, n)? >= 2)?
+    }
+}

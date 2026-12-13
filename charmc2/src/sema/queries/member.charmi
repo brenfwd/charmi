@@ -1,0 +1,186 @@
+// sema.queries.member: the one member lookup, `x.name` and `T.name`.
+//
+// Exports, each imported by name (`import sema.queries.member.Member`): `Member`, `MemberKey`,
+// `Resolved`, `Found`, `Step`, `Absent`.
+//
+// For a receiver type (or the type itself, `on_type`) and a name: a field, a variant, a method or associated function, an
+// associated constant or type, an interface member through a view, a built-in method or
+// reflection member (a row of `sema/builtin`) or a method macro; with its visibility and the
+// dereference and borrow steps taken from the receiver to it (4.4, auto-reference); or why there
+// is none.  The key's type is the receiver's after the steps the caller already took: the
+// lookup itself takes dereferences through `&T` and `*T` until it finds the name.  It reads
+// `type_of_decl` (fields, variants, the member table), `satisfies` and `signature` (the form of a
+// method's receiver, for the steps).  `.Proof`: cheap to make again from loaded values.  The
+// fingerprint is the kind, path or number, type, visibility and steps.  On a cycle: no member.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import index.entry.Vis
+import sema.queries.cycles.report_cycle
+import sema.queries.cycles.type_decl
+import sema.queries.host.Host
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+import sema.tt.ids.BuiltinId
+import types.key.TypeId
+
+/// A name asked of a type.  12 bytes.
+pub const MemberKey = struct {
+    pub ty: TypeId,
+    pub name: Sym,
+    /// The receiver is the type itself (`T.name`), not a value of it (`x.name`): associated
+    /// functions and reflection members answer, and a field does not.
+    pub on_type: bool,
+
+    pub fn hash(self: &MemberKey) u64 {
+        ((self.ty.raw() as u64) << 32 | self.name.raw() as u64) ^
+            if self.on_type { ON_TYPE_BIT } else { 0 }
+    }
+
+    pub fn eql(self: &MemberKey, other: &MemberKey) bool {
+        self.ty == other.ty and self.name == other.name and self.on_type == other.on_type
+    }
+}
+
+// The bit a type-receiver key sets in its hash.
+const ON_TYPE_BIT: u64 = 1 << 63
+
+/// One step from the receiver to the member's owner.
+pub const Step = enum(u8) {
+    /// Through a reference or pointer: `(*x).name`.
+    Deref = 0,
+    /// `(&x).name`: a method takes `&Self`.
+    Borrow = 1,
+    /// `(&mut x).name`: a method takes `&mut Self`.
+    BorrowMut = 2,
+}
+
+/// Why a type has no member of a name.
+pub const Absent = enum(u8) {
+    /// Nothing of that name.
+    Missing = 0,
+    /// A member of that name exists and is not visible where it is asked (the caller checks the
+    /// visibility it returns; this is for a member only a `pub(test)` session sees).
+    NotVisible = 1,
+    /// The receiver's type is still unknown (an error, an unconstrained parameter).
+    Unknown = 2,
+}
+
+/// What a member is.
+pub const Found = enum {
+    /// A field of a struct, union or tuple, by declaration index.
+    Field(u32),
+    /// A variant of an enum or error set, by index.
+    Variant(u32),
+    /// A method or associated function.
+    Method(DeclId),
+    /// An associated constant or type.
+    Assoc(DeclId),
+    /// A member of the interface behind a view, by its slot in the view's order.
+    Slot(u32),
+    /// A built-in method or reflection member.
+    Builtin(BuiltinId),
+    /// A method macro.
+    Macro(DeclId),
+    /// No member.
+    None(Absent),
+}
+
+/// The member a name selects.
+pub const Resolved = struct {
+    pub found: Found,
+    /// The member's type: a field's, a variant's payload, a method's `fn` type; `None` when it
+    /// depends on the call (a built-in, a macro) or there is no member.
+    pub ty: ?TypeId,
+    pub vis: Vis,
+    /// The steps from the receiver, in order; in session memory.
+    pub steps: []Step,
+
+    /// No member, for `why`.
+    pub fn none(why: Absent) Resolved {
+        Resolved { found: .None(why), ty: None, vis: .Private, steps: &[] }
+    }
+}
+
+/// The member of a type a name selects.
+pub const Member = struct {
+    pub const Key = MemberKey
+    pub const Result = Resolved
+    pub const NAME: []u8 = "member"
+    pub const SLOT: usize = 6
+    pub const STORE: Store = .Proof
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &Resolved) Fingerprint {
+        let feed = Feed.init(host)
+        var h = Hasher.init()
+        match result.found {
+            .Field(at) => tagged(&mut h, 0, at),
+            .Variant(at) => tagged(&mut h, 1, at),
+            .Method(decl) => {
+                h.update_u8(2)
+                feed.decl(&mut h, decl)
+            },
+            .Assoc(decl) => {
+                h.update_u8(3)
+                feed.decl(&mut h, decl)
+            },
+            .Slot(at) => tagged(&mut h, 4, at),
+            .Builtin(row) => tagged(&mut h, 5, row.raw()),
+            .Macro(decl) => {
+                h.update_u8(6)
+                feed.decl(&mut h, decl)
+            },
+            .None(why) => tagged(&mut h, 7, why as u32),
+        }
+        feed.opt_ty(&mut h, result.ty)
+        h.update_u8(result.vis as u8)
+        h.update_u64(result.steps.len as u64)
+        for step in result.steps { h.update_u8(step as u8) }
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &MemberKey, out: &mut List(u8)) Stop!void {
+        let saver = Saver.init(host, ctx)
+        saver.ty(out, key.ty)?
+        saver.sym(out, key.name)?
+        saver.flag(out, key.on_type)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?MemberKey {
+        var loader = Loader.init(host, ctx, bytes)
+        let ty = loader.ty()?
+        let name = loader.sym()?
+        let on_type = loader.flag()?
+        loader.finish()?
+        Ok(if type_exists(host, ty) { Some(MemberKey { ty, name, on_type }) } else { None })
+    }
+
+    pub fn recover(db: &Db(Host), key: &MemberKey, cycle: &Cycle) Stop!Resolved {
+        _ = key
+        report_cycle(db, cycle)?
+        Ok(Resolved.none(.Unknown))
+    }
+}
+
+/// Whether the declaration of a type still exists; true for a structural type.  The `load_key` test
+/// of every query keyed by a type.
+pub fn type_exists(host: &Host, ty: TypeId) bool {
+    match type_decl(host, ty) {
+        Some(decl) => host.exists(decl),
+        None => true,
+    }
+}
+
+fn tagged(h: &mut Hasher, tag: u8, n: u32) void {
+    h.update_u8(tag)
+    h.update_u32(n)
+}

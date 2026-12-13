@@ -1,0 +1,764 @@
+// analysis.borrow.suite: the fixture tests of this directory.
+//
+// Exports: nothing; the module is its tests.
+//
+// Each fixture is CIR text whose functions are preceded by `// expect` lines: one per diagnostic
+// (`// expect CODE @lo..hi message`) and, when the test fixes it, the summary
+// (`// expect summary TEXT`, the text form of `analysis.borrow.summary`).  The functions of a
+// fixture are first summarized together to a fixed point, as one call-graph component, then each
+// is analyzed once more and what it reports is compared with its expectations (sorted, so that
+// the test does not fix an order the specification leaves open).
+//
+// The environment of a fixture: a function the text defines has the summary its analysis found;
+// a `declare fn` has none (the type-based rule).  A call through a view takes the join of the
+// summaries of the functions the text's `vtable` items give for that member, or the type-based
+// rule when the fixture says `// modular`.  Directives:
+//
+//     // noescape @t::f N [VIA]     parameter N of `f` is promised `@noescape` (by VIA, e.g.
+//                                   "implements `Sink.put`", when given)
+//     // escapes @t::f N            parameter N of `f` is declared `@escapes`
+//     // name @t::f TEXT            messages name `f` as TEXT (else the last part of its path)
+
+import analysis.borrow.borrow.check_function
+import analysis.borrow.env.Promise
+import analysis.borrow.shapes
+import analysis.borrow.summary.Summary
+import analysis.flow.flow.FnFlow
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.InstId
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.side.Defers
+import cir.types.Types
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import std.mem
+import std.str
+import std.testing
+import std.testing.expect
+import types.facts.Nominals
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.text.Printer
+
+const RULES: []u8 = @embed_file("fixtures/rules.cir")
+const CALLS: []u8 = @embed_file("fixtures/calls.cir")
+const VIEWS: []u8 = @embed_file("fixtures/views.cir")
+const MODULAR: []u8 = @embed_file("fixtures/modular.cir")
+
+const EXPECT: []u8 = "// expect "
+const SUMMARY: []u8 = "summary "
+
+// The summary of one member of an interface, as a call through a view sees it.
+const Member = struct {
+    iface: TypeId,
+    slot: u32,
+    index: usize,
+}
+
+/// The environment of a fixture.
+const FixtureEnv = linear struct {
+    text: []u8,
+    // The directive lines (`// escapes`, `// noescape`, `// name`), read once.
+    directives: List([]u8),
+    // Per function, in order: where the text of its `fn` line starts.
+    fn_lines: List(usize),
+    functions: List(ValueId),
+    names: List([]u8),
+    summaries: List(Summary),
+    members: List(Member),
+    member_summaries: List(Summary),
+    modular: bool,
+
+    /// The `BorrowEnv` member `summary`.
+    pub fn summary(self: &FixtureEnv, callee: ValueId) ?&Summary {
+        let at = self.functions.position(fn |callee| (f: &ValueId) bool { *f == callee })
+            ?? return None
+        self.summaries.get(at)
+    }
+
+    /// The `BorrowEnv` member `member`.
+    pub fn member(self: &FixtureEnv, iface: TypeId, slot: u32) ?&Summary {
+        if self.modular { return None }
+        for entry in self.members.as_slice() {
+            if entry.iface == iface and entry.slot == slot {
+                return self.member_summaries.get(entry.index)
+            }
+        }
+        None
+    }
+
+    /// The `BorrowEnv` member `fits`.
+    pub fn fits(
+        self: &FixtureEnv,
+        ctx: &Ctx,
+        types: &Types,
+        holder: TypeId,
+        arg: TypeId,
+    ) Stop!bool {
+        shapes.fits(ctx, types, ctx.alloc(), holder, arg)
+    }
+
+    /// The `BorrowEnv` member `promises`: the `noescape` and `escapes` directives.
+    pub fn promises(self: &FixtureEnv, function: ValueId, out: &mut List(Promise)) Stop!void {
+        let name = self.full_name(function) ?? return Ok()
+        for line in self.directives.as_slice() {
+            let escapes = begins(line, "// escapes ")
+            if not escapes and not begins(line, "// noescape ") { continue }
+            let rest = after_word(line, 2)
+            if not begins(rest, name) or not begins(rest.slice(name.len, rest.len) ?? "", " ") {
+                continue
+            }
+            let tail = rest.slice(name.len + 1, rest.len) ?? continue
+            let digits = before_space(tail)
+            let param = parse_u32(digits) ?? continue
+            let via_text = tail.slice(digits.len + 1, tail.len) ?? ""
+            let via: ?[]u8 = if via_text.len > 0 { Some(via_text) } else { None }
+            out.push(Promise { param, escapes, via })?
+        }
+        Ok()
+    }
+
+    /// The `BorrowEnv` member `fn_name`.
+    pub fn fn_name(self: &FixtureEnv, function: ValueId) []u8 {
+        let full = self.full_name(function) ?? return "?"
+        for line in self.directives.as_slice() {
+            if not begins(line, "// name ") { continue }
+            let rest = after_word(line, 2)
+            if begins(rest, full) and begins(rest.slice(full.len, rest.len) ?? "", " ") {
+                return rest.slice(full.len + 1, rest.len) ?? full
+            }
+        }
+        let last = mem.last_index_of_slice(u8, full, "::") ?? return full
+        full.slice(last + 2, full.len) ?? full
+    }
+
+    // The text from the `fn` line of function `index - 1` (the start for the first) to that of
+    // function `index`: the body before it and the comments above it.
+    fn before_function(self: &FixtureEnv, index: usize) []u8 {
+        let first = if index == 0 { 0 } else { *(self.fn_lines.get(index - 1) ?? &0) }
+        let end = *(self.fn_lines.get(index) ?? &self.text.len)
+        self.text.slice(first, end) ?? ""
+    }
+
+    // `@t::f` for a function of the text.
+    fn full_name(self: &FixtureEnv, function: ValueId) ?[]u8 {
+        let at = self.functions.position(fn |function| (f: &ValueId) bool { *f == function })
+            ?? return None
+        Some(*(self.names.get(at) ?? return None))
+    }
+
+    fn deinit(self: FixtureEnv) void {
+        let FixtureEnv {
+            text: _,
+            directives,
+            fn_lines,
+            functions,
+            names,
+            summaries,
+            members,
+            member_summaries,
+            modular: _,
+        } = self
+        directives.deinit()
+        fn_lines.deinit()
+        functions.deinit()
+        names.deinit()
+        summaries.drain_into(fn (s: Summary) void { s.deinit() })
+        members.deinit()
+        member_summaries.drain_into(fn (s: Summary) void { s.deinit() })
+    }
+}
+
+// Appends `summary`, or frees it when the list cannot grow.
+fn push_summary(list: &mut List(Summary), summary: Summary) !void {
+    if list.try_push(summary) is Err((e, back)) {
+        back.deinit()
+        return Err(e)
+    }
+    Ok()
+}
+
+// The decisions of function `index`: every group runs except those a `// skip N` line before the
+// function names by the number of its `Deferred` instruction.
+fn defers_of(job: &Ctx, function: &Function, env: &FixtureEnv, index: usize) !Defers {
+    var defers = Defers.init(job.alloc(), function, .Run)?
+    errdefer defers.deinit()
+    for line in str.split(env.before_function(index), b'\n') {
+        if not begins(line, "// skip ") { continue }
+        let number = parse_u32(after_word(line, 2)) ?? continue
+        defers.set(InstId.try_from(number) ?? continue, .Skip)
+    }
+    Ok(defers)
+}
+
+fn begins(line: []u8, prefix: []u8) bool { line.slice(0, prefix.len) == Some(prefix) }
+
+// What follows the first `words` space-separated words of `line`.
+fn after_word(line: []u8, words: usize) []u8 {
+    var rest = line
+    for _ in 0..words {
+        let space = mem.index_of_slice(u8, rest, " ") ?? return ""
+        rest = rest.slice(space + 1, rest.len) ?? ""
+    }
+    rest
+}
+
+fn before_space(text: []u8) []u8 {
+    let space = mem.index_of_slice(u8, text, " ") ?? return text
+    text.slice(0, space) ?? text
+}
+
+fn parse_u32(text: []u8) ?u32 {
+    if text.len == 0 { return None }
+    var n: u32 = 0
+    for c in text {
+        if c < b'0' or c > b'9' { return None }
+        n = n *% 10 +% (c - b'0') as u32
+    }
+    Some(n)
+}
+
+// The environment of `text`, whose program is `parsed`: every defined function with an empty
+// summary.
+fn env_of(ctx: &Ctx, kit: &Kit, parsed: &Parsed, text: []u8) !FixtureEnv {
+    var env = FixtureEnv {
+        text,
+        directives: List([]u8).init(ctx.alloc()),
+        fn_lines: List(usize).init(ctx.alloc()),
+        functions: List(ValueId).init(ctx.alloc()),
+        names: List([]u8).init(ctx.alloc()),
+        summaries: List(Summary).init(ctx.alloc()),
+        members: List(Member).init(ctx.alloc()),
+        member_summaries: List(Summary).init(ctx.alloc()),
+        modular: mem.index_of_slice(u8, text, "\n// modular\n") is Some(_),
+    }
+    errdefer env.deinit()
+    var offset: usize = 0
+    for line in str.split(text, b'\n') {
+        if begins(line, "fn @") { env.fn_lines.push(offset)? }
+        for directive in ["// escapes ", "// noescape ", "// name "] {
+            if begins(line, directive) { env.directives.push(line)? }
+        }
+        offset += line.len + 1
+    }
+    let printer = Printer.init(ctx, &kit.pool, &kit.decls)
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? continue
+        defer var written = List(u8).init(ctx.alloc())
+        printer.write_value(&mut written, function.name)?
+        let printed = written.as_slice()
+        // The value prints as `fn t::f: fn(..) ..`: the name is between the keyword and the type.
+        let named = printed.slice(0, mem.index_of_slice(u8, printed, ": ") ?? printed.len)
+            ?? printed
+        let full = if begins(named, "fn ") { named.slice(3, named.len) ?? named } else { named }
+        env.functions.push(function.name)?
+        env.names.push(message_of(ctx.alloc(), fmt("@{}", full).to_string(ctx.alloc())))?
+        push_summary(
+            &mut env.summaries,
+            Summary.init(ctx.alloc(), function.params().len as usize)?,
+        )?
+    }
+    for index in 0..parsed.program.vtable_count() {
+        let table = parsed.program.vtable(index) ?? continue
+        for (slot, method) in table.methods.enumerate() {
+            add_member(&mut env, ctx, table.iface, slot.truncate(u32), method)?
+        }
+    }
+    Ok(env)
+}
+
+// Records that `method` implements member `slot` of `iface`.
+fn add_member(env: &mut FixtureEnv, ctx: &Ctx, iface: TypeId, slot: u32, method: ValueId) !void {
+    for entry in env.members.as_slice() {
+        if entry.iface == iface and entry.slot == slot { return Ok() }
+    }
+    env.members.push(Member { iface, slot, index: env.member_summaries.len() })?
+    push_summary(&mut env.member_summaries, Summary.init(ctx.alloc(), 0)?)?
+    _ = method
+    Ok()
+}
+
+// The joins of the implementations of each member, from the current summaries.
+fn join_members(env: &mut FixtureEnv, ctx: &Ctx, parsed: &Parsed) !bool {
+    var changed = false
+    for index in 0..parsed.program.vtable_count() {
+        let table = parsed.program.vtable(index) ?? continue
+        for (slot, method) in table.methods.enumerate() {
+            let at = env.functions.position(fn |method| (f: &ValueId) bool { *f == method })
+                ?? continue
+            let found = env.summaries.get(at) ?? continue
+            var copy = found.clone(ctx.alloc())?
+            defer copy.deinit()
+            for entry in env.members.as_slice() {
+                if entry.iface != table.iface or entry.slot != slot.truncate(u32) { continue }
+                let joined = env.member_summaries.get_mut(entry.index) ?? continue
+                if joined.join(&copy)? { changed = true }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+// The `// expect` lines before each `fn` line of `text`, per function, without the prefix.
+fn expectations(alloc: Allocator, text: []u8) ![][][]u8 {
+    var all = List([][]u8).init(alloc)
+    errdefer all.deinit()
+    defer var pending = List([]u8).init(alloc)
+    for line in str.split(text, b'\n') {
+        if begins(line, EXPECT) {
+            pending.push(line.slice(EXPECT.len, line.len) ?? "")?
+        } else if begins(line, "fn @") {
+            var group = List([]u8).init(alloc)
+            errdefer group.deinit()
+            group.extend_from_slice(pending.as_slice())?
+            pending.clear()
+            all.push(group.leak())?
+        }
+    }
+    Ok(all.leak())
+}
+
+// Analyzes every function once in a job of its own and stores its summary in `env`; true when
+// some summary grew.
+fn summarize(kit: &Kit, parsed: &Parsed, types: &Types, env: &mut FixtureEnv) !bool {
+    var changed = false
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? continue
+        let job = kit.ctx()
+        defer _ = job.finish()
+        // The summary is copied out before `env` changes: the result of a call is taken to hold
+        // what its reference arguments hold.
+        defer var fresh = Summary.init(job.alloc(), 0)?
+        {
+            defer var flow = FnFlow.build(&job, function, types)?
+            defer var buf = Buf.for_file(job.alloc())
+            defer var defers = defers_of(&job, function, env, index)?
+            defer var checked = check_function(
+                FixtureEnv,
+                &job,
+                function,
+                &flow,
+                types,
+                env,
+                &defers,
+                &mut buf,
+            )?
+            _ = fresh.join(&checked.summary)?
+        }
+        let mine = env.summaries.get_mut(index) ?? continue
+        if mine.join(&fresh)? { changed = true }
+    }
+    let job = kit.ctx()
+    defer _ = job.finish()
+    if join_members(env, &job, parsed)? { changed = true }
+    Ok(changed)
+}
+
+// What the analysis of `function` reports, in the form of the `// expect` lines.
+fn analyzed(
+    job: &Ctx,
+    function: &Function,
+    types: &Types,
+    env: &FixtureEnv,
+    index: usize,
+    with_summary: bool,
+    out: &mut List(u8),
+) !void {
+    defer var flow = FnFlow.build(job, function, types)?
+    defer var buf = Buf.for_file(job.alloc())
+    defer var defers = defers_of(job, function, env, index)?
+    defer var checked = check_function(
+        FixtureEnv,
+        job,
+        function,
+        &flow,
+        types,
+        env,
+        &defers,
+        &mut buf,
+    )?
+    for d in buf.as_slice() {
+        var lo: u32 = 0
+        var hi: u32 = 0
+        if d.primary is Some(primary) and primary.at is .Rel(offsets) {
+            lo = offsets.lo
+            hi = offsets.hi
+        }
+        let line = fmt("{} @{}..{} {}\n", d.code.text(), lo, hi, d.message)
+        out.extend_from_slice(message_of(job.alloc(), line.to_string(job.alloc())))?
+    }
+    if with_summary {
+        out.extend_from_slice(SUMMARY)?
+        checked.summary.write(out)?
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+// Runs every function of the fixture `text` and compares with its expectations.
+fn run_fixture(alloc: Allocator, text: []u8) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, text)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    defer var env = env_of(&ctx, &kit, &parsed, text)?
+    var rounds: usize = 0
+    while summarize(&kit, &parsed, &types, &mut env)? {
+        rounds += 1
+        if rounds > 64 { return Err(error.NoFixedPoint) }
+    }
+    let expected = expectations(ctx.alloc(), text)?
+    testing.expect_eq(expected.len, parsed.program.function_count())?
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+        let wanted = *(expected.get(index) ?? return Err(error.NoFunction))
+        compare(&kit, function, &types, &env, index, wanted)?
+    }
+}
+
+// Analyzes function `index` in a job of its own and compares what it reports with `wanted`.
+fn compare(
+    kit: &Kit,
+    function: &Function,
+    types: &Types,
+    env: &FixtureEnv,
+    index: usize,
+    wanted: [][]u8,
+) !void {
+    var with_summary = false
+    for line in wanted { if begins(line, SUMMARY) { with_summary = true } }
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var report = List(u8).init(job.alloc())
+    analyzed(&job, function, types, env, index, with_summary, &mut report)?
+    defer var found = List([]u8).init(job.alloc())
+    for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { found.push(line)? } }
+    defer var sorted = List([]u8).init(job.alloc())
+    sorted.extend_from_slice(wanted)?
+    found.sort_with(fn (a, b) { *a < *b })?
+    sorted.sort_with(fn (a, b) { *a < *b })?
+    testing.expect_eq(
+        []u8,
+        joined(job.alloc(), index, &sorted)?,
+        joined(job.alloc(), index, &found)?,
+    )?
+}
+
+// The lines of function `index`, one text.
+fn joined(alloc: Allocator, index: usize, lines: &List([]u8)) ![]u8 {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(message_of(alloc, fmt("function {}:\n", index).to_string(alloc)))?
+    for line in lines.as_slice() {
+        text.extend_from_slice(line)?
+        text.push(b'\n')?
+    }
+    Ok(text.leak())
+}
+
+fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
+    match parse(ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => {
+            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
+            Err(error.Refused)
+        },
+    }
+}
+
+test "the rules of 4.4, function by function" (alloc: Allocator) { run_fixture(alloc, RULES)? }
+
+test "calls, summaries and promises of 4.4, function by function" (alloc: Allocator) {
+    run_fixture(alloc, CALLS)?
+}
+
+test "a call through a view: the implementations the program has, or the modular rule" (
+    alloc: Allocator,
+) {
+    run_fixture(alloc, VIEWS)?
+    run_fixture(alloc, MODULAR)?
+}
+
+// ---- generated cross-checks (the contract's acceptance)
+
+// The number of diagnostics each function of `text` reports, after the functions are
+// summarized together.
+fn diagnostic_counts(alloc: Allocator, text: []u8, out: &mut List(usize)) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, text)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    defer var env = env_of(&ctx, &kit, &parsed, text)?
+    while summarize(&kit, &parsed, &types, &mut env)? {}
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+        let job = kit.ctx()
+        defer _ = job.finish()
+        defer var report = List(u8).init(job.alloc())
+        analyzed(&job, function, &types, &env, index, false, &mut report)?
+        var lines: usize = 0
+        for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { lines += 1 } }
+        out.push(lines)?
+    }
+}
+
+// A straight-line function: `x` borrowed by `r` (`mut`: exclusively), `fill` instructions of
+// which the one at `last` is the last use of `r`, and an access of `x` that conflicts with the
+// loan (a read and a write) inserted before the instruction at `at`.
+fn crossed(alloc: Allocator, mutable: bool, fill: usize, last: usize, at: usize) !List(u8) {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    let kind = if mutable { "mut " } else { "" }
+    text.extend_from_slice(
+        "fn @g::f () %0: i64 {\n    var %1 \"x\": i64 @1..2\n    let %2 \"r\": &",
+    )?
+    text.extend_from_slice(kind)?
+    text.extend_from_slice(
+        "i64 @3..4\n    var %3 \"y\": i64 @5..6\nbb0:\n    %1 = const 1i64\n    %2 = ref ",
+    )?
+    text.extend_from_slice(kind)?
+    text.extend_from_slice("%1 @10..11\n")?
+    for k in 0..fill + 1 {
+        if k == at { text.extend_from_slice("    %1 = copy %1 @20..21\n")? }
+        if k == fill { break }
+        let line = if k == last { "    %3 = copy %2.*\n" } else { "    %3 = const 0i64\n" }
+        text.extend_from_slice(line)?
+    }
+    text.extend_from_slice("    %0 = copy %3\n    return\n}\n")?
+    Ok(text)
+}
+
+test "a conflicting access between a borrow and its last use is refused, after it accepted" (
+    alloc: Allocator,
+) {
+    let fill: usize = 6
+    for mutable in [false, true] {
+        for last in 0..fill {
+            for at in 0..fill + 1 {
+                defer var text = crossed(alloc, mutable, fill, last, at)?
+                defer var counts = List(usize).init(alloc)
+                diagnostic_counts(alloc, text.as_slice(), &mut counts)?
+                let wanted: usize = if at <= last { 1 } else { 0 }
+                testing.expect_eq(Some(&wanted), counts.get(0))?
+            }
+        }
+    }
+}
+
+// The accepted functions of `text` with `%B = copy %B` inserted right after each `ref` or
+// `ref mut` of a whole local `%B` whose holder is used later in the block: each variant must be
+// refused.
+fn refuse_after_each_borrow(alloc: Allocator, text: []u8) !usize {
+    defer var lines = List([]u8).init(alloc)
+    for line in str.split(text, b'\n') { lines.push(line)? }
+    var checked: usize = 0
+    for (at, line) in lines.as_slice().enumerate() {
+        let borrowed = plain_borrow(line) ?? continue
+        if not accepted_function(lines.as_slice(), at) { continue }
+        if not used_later(lines.as_slice(), at, holder_of_line(line)) { continue }
+        defer var variant = List(u8).init(alloc)
+        for (k, other) in lines.as_slice().enumerate() {
+            variant.extend_from_slice(other)?
+            variant.push(b'\n')?
+            if k == at {
+                for part in ["    ", borrowed, " = copy ", borrowed, "\n"] {
+                    variant.extend_from_slice(part)?
+                }
+            }
+        }
+        defer var counts = List(usize).init(alloc)
+        diagnostic_counts(alloc, variant.as_slice(), &mut counts)?
+        var total: usize = 0
+        for n in counts.as_slice() { total += n }
+        var before: usize = 0
+        defer var base = List(usize).init(alloc)
+        diagnostic_counts(alloc, text, &mut base)?
+        for n in base.as_slice() { before += n }
+        testing.expect(total > before)?
+        checked += 1
+    }
+    Ok(checked)
+}
+
+// `%B` when `line` is `%A = ref %B ..` or `%A = ref mut %B ..` of a whole local.
+fn plain_borrow(line: []u8) ?[]u8 {
+    let rest = line.slice(4, line.len) ?? return None
+    let eq = mem.index_of_slice(u8, rest, " = ref ") ?? return None
+    var tail = rest.slice(eq + 7, rest.len) ?? return None
+    if begins(tail, "mut ") { tail = tail.slice(4, tail.len) ?? return None }
+    if begins(tail, "reserved ") or not begins(tail, "%") { return None }
+    let word = before_space(tail)
+    if mem.index_of_slice(u8, word, ".") is Some(_) or
+        mem.index_of_slice(u8, word, "[") is Some(_) {
+        return None
+    }
+    Some(word)
+}
+
+// `%A` of a line `    %A = ..`.
+fn holder_of_line(line: []u8) []u8 { before_space(line.slice(4, line.len) ?? "") }
+
+// True when some later line of the same block mentions `holder`.
+fn used_later(lines: [][]u8, at: usize, holder: []u8) bool {
+    for line in lines.slice(at + 1, lines.len) ?? &[] {
+        if begins(line, "bb") or begins(line, "}") { return false }
+        var rest = line
+        while mem.index_of_slice(u8, rest, holder) is Some(found) {
+            let after = rest.get(found + holder.len)
+            let digit = if after is Some(c) { *c >= b'0' and *c <= b'9' } else { false }
+            if not digit { return true }
+            rest = rest.slice(found + holder.len, rest.len) ?? ""
+        }
+    }
+    false
+}
+
+// True when the function around line `at` has no `// expect` line other than its summary.
+fn accepted_function(lines: [][]u8, at: usize) bool {
+    var k = at
+    while k > 0 {
+        k -= 1
+        let line = *(lines.get(k) ?? return false)
+        if begins(line, "fn @") {
+            var j = k
+            while j > 0 {
+                j -= 1
+                let above = *(lines.get(j) ?? return true)
+                if not begins(above, "//") { return true }
+                if begins(above, EXPECT) and not begins(above, "// expect summary") { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+test "every accepted fixture is refused with a conflicting access right after a borrow" (
+    alloc: Allocator,
+) {
+    var checked: usize = 0
+    checked += refuse_after_each_borrow(alloc, RULES)?
+    checked += refuse_after_each_borrow(alloc, CALLS)?
+    expect checked >= 5
+}
+
+// ---- scale
+
+// A function of `loans` borrows of `loans` locals, about ten instructions per loan; with `held`
+// every borrow stays in use to the end (the most loans in use at once), else each ends a few
+// instructions after it starts.
+fn many_loans(alloc: Allocator, loans: usize, held: bool) !List(u8) {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice("fn @g::many () %0: i64 {\n")?
+    for i in 0..loans {
+        local_line(&mut text, "    var %", 1 + 2 * i, ": i64\n")?
+        local_line(&mut text, "    let %", 2 + 2 * i, ": &i64\n")?
+    }
+    text.extend_from_slice("bb0:\n    %0 = const 0i64\n")?
+    for i in 0..loans {
+        let x = 1 + 2 * i
+        let r = 2 + 2 * i
+        local_line(&mut text, "    %", x, " = const 1i64\n")?
+        local_line(&mut text, "    %", r, " = ref %")?
+        number(&mut text, x)?
+        text.extend_from_slice("\n")?
+        for _ in 0..7 { text.extend_from_slice("    %0 = add copy %0, const 1i64\n")? }
+        if not held {
+            local_line(&mut text, "    %0 = add copy %0, copy %", r, ".*\n")?
+        }
+    }
+    if held {
+        for i in 0..loans {
+            local_line(&mut text, "    %0 = add copy %0, copy %", 2 + 2 * i, ".*\n")?
+        }
+    }
+    text.extend_from_slice("    return\n}\n")?
+    Ok(text)
+}
+
+fn local_line(text: &mut List(u8), before: []u8, n: usize, after: []u8) !void {
+    text.extend_from_slice(before)?
+    number(text, n)?
+    text.extend_from_slice(after)?
+}
+
+fn number(text: &mut List(u8), n: usize) !void {
+    var digits: [20]u8 = [0] ** 20
+    text.extend_from_slice(str.fmt_u64(&mut digits, n as u64))?
+}
+
+// Measured on the development host (`charmc test --json`), the two functions together, read,
+// summarized and checked: about 0.25 s in a debug build, 45 ms in a release build (2026-12-13).
+test "1,000 loans over 10,000 instructions, ending soon and all held to the end" (
+    alloc: Allocator,
+) {
+    for held in [false, true] {
+        defer var text = many_loans(alloc, 1000, held)?
+        defer var counts = List(usize).init(alloc)
+        diagnostic_counts(alloc, text.as_slice(), &mut counts)?
+        testing.expect_eq(Some(&0usize), counts.get(0))?
+    }
+}
+
+// `text` with its functions written `copies` times: the types and declarations before the first
+// function stay once, and each later copy renames the functions it defines (`fn @t::f` becomes
+// `fn @t::c2_f`); calls keep reaching the first copy.
+fn repeated(alloc: Allocator, text: []u8, copies: usize) !List(u8) {
+    defer var lines = List([]u8).init(alloc)
+    for line in str.split(text, b'\n') { lines.push(line)? }
+    let all = lines.as_slice()
+    var first: usize = 0
+    while first < all.len and not begins(line_at(all, first), "fn @") { first += 1 }
+    // The comments above the first function belong to it.
+    while first > 0 and begins(line_at(all, first - 1), "//") { first -= 1 }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for line in all.slice(0, first) ?? &[] { push_line(&mut out, line)? }
+    for copy in 0..copies {
+        for line in all.slice(first, all.len) ?? &[] {
+            if copy > 0 and begins(line, "fn @t::") {
+                out.extend_from_slice("fn @t::c")?
+                number(&mut out, copy)?
+                out.push(b'_')?
+                push_line(&mut out, line.slice(7, line.len) ?? "")?
+            } else {
+                push_line(&mut out, line)?
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn line_at(lines: [][]u8, at: usize) []u8 { *(lines.get(at) ?? &"") }
+
+fn push_line(out: &mut List(u8), line: []u8) !void {
+    out.extend_from_slice(line)?
+    out.push(b'\n')?
+}
+
+// About 10,000 lines of the rules fixture's functions, each repeated: every copy reports what
+// the first does.  Measured on the development host (`charmc test --json`), read, summarized and
+// checked: about 0.2 s in a debug build, 40 ms in a release build (2026-12-13).
+test "10,000 lines of fixture functions report what one copy reports" (alloc: Allocator) {
+    defer var one = List(usize).init(alloc)
+    diagnostic_counts(alloc, RULES, &mut one)?
+    var lines: usize = 1
+    for _ in str.split(RULES, b'\n') { lines += 1 }
+    let copies = 10_000 / lines + 1
+    defer var text = repeated(alloc, RULES, copies)?
+    defer var counts = List(usize).init(alloc)
+    diagnostic_counts(alloc, text.as_slice(), &mut counts)?
+    let functions = one.len()
+    if functions == 0 { return Err(error.NoFunction) }
+    testing.expect_eq(functions * copies, counts.len())?
+    for (index, n) in counts.as_slice().enumerate() {
+        testing.expect_eq(one.get(index % functions), Some(&n))?
+    }
+}

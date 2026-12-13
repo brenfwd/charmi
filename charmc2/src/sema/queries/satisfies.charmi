@@ -1,0 +1,143 @@
+// sema.queries.satisfies: whether a type satisfies an interface (3.5).
+//
+// Exports, each imported by name (`import sema.queries.satisfies.Satisfies`): `Satisfies`,
+// `Pair`, `Conformance`, `Filler`, `Unmet`.
+//
+// Yes, with what fills each member of the interface in view order (its embedded interfaces'
+// members first, as `types.facts.InterfaceShape` lists them): a method or function of the type,
+// the interface's default method, or a constant; or the first member that is missing or does not
+// fit, and why.  The view order is what a virtual table is laid out by.  It reads `type_of_decl`
+// of both types, `member`, `signature` and `satisfies` of the embedded interfaces.  `.Proof`: made
+// again from loaded values with a few lookups.  The fingerprint is the answer, the fillers' paths
+// and values, the failing member and its reason.  On a cycle (an interface whose member types
+// need the answer): no, at no member.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import sema.queries.cycles.report_cycle
+import sema.queries.host.Host
+import sema.queries.key.Item
+import sema.queries.member.type_exists
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+import types.key.TypeId
+import types.key.ValueId
+
+/// A type and an interface.  8 bytes.
+pub const Pair = struct {
+    pub ty: TypeId,
+    pub iface: TypeId,
+
+    pub fn hash(self: &Pair) u64 { (self.ty.raw() as u64) << 32 | self.iface.raw() as u64 }
+
+    pub fn eql(self: &Pair, other: &Pair) bool { self.ty == other.ty and self.iface == other.iface }
+}
+
+/// What fills one member of an interface.
+pub const Filler = enum {
+    /// A method or function of the type: a declaration, or an instance of a generic one.
+    Fn(Item),
+    /// The interface's default method.
+    Default(DeclId),
+    /// The value of an associated constant.
+    Const(ValueId),
+}
+
+/// Why a member is not filled.
+pub const Unmet = enum(u8) {
+    /// The type has no member of that name.
+    Missing = 0,
+    /// It has one, of another signature or kind.
+    Mismatch = 1,
+    /// It has one that is not visible where the interface is.
+    NotVisible = 2,
+    /// The answer is unknown: an error type, or a cycle.
+    Unknown = 3,
+}
+
+/// The answer.
+pub const Conformance = enum {
+    /// One filler per member in view order; in session memory.
+    Yes([]Filler),
+    /// The first member that is not filled (`None` for no member in particular), and why.
+    No(?Sym, Unmet),
+}
+
+/// Whether a type satisfies an interface.
+pub const Satisfies = struct {
+    pub const Key = Pair
+    pub const Result = Conformance
+    pub const NAME: []u8 = "satisfies"
+    pub const SLOT: usize = 10
+    pub const STORE: Store = .Proof
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &Conformance) Fingerprint {
+        let feed = Feed.init(host)
+        var h = Hasher.init()
+        match *result {
+            .Yes(fillers) => {
+                h.update_u8(0)
+                h.update_u64(fillers.len as u64)
+                for filler in fillers { feed_filler(&feed, &mut h, filler) }
+            },
+            .No(member, why) => {
+                h.update_u8(1)
+                feed.opt_sym(&mut h, member)
+                h.update_u8(why as u8)
+            },
+        }
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &Pair, out: &mut List(u8)) Stop!void {
+        let saver = Saver.init(host, ctx)
+        saver.ty(out, key.ty)?
+        saver.ty(out, key.iface)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?Pair {
+        var loader = Loader.init(host, ctx, bytes)
+        let ty = loader.ty()?
+        let iface = loader.ty()?
+        loader.finish()?
+        Ok(
+            if type_exists(host, ty) and type_exists(host, iface) {
+                Some(Pair { ty, iface })
+            } else {
+                None
+            },
+        )
+    }
+
+    pub fn recover(db: &Db(Host), key: &Pair, cycle: &Cycle) Stop!Conformance {
+        _ = key
+        report_cycle(db, cycle)?
+        Ok(.No(None, .Unknown))
+    }
+}
+
+fn feed_filler(feed: &Feed, h: &mut Hasher, filler: Filler) void {
+    match filler {
+        .Fn(item) => {
+            h.update_u8(0)
+            feed.item(h, item)
+        },
+        .Default(decl) => {
+            h.update_u8(1)
+            feed.decl(h, decl)
+        },
+        .Const(value) => {
+            h.update_u8(2)
+            feed.value(h, value)
+        },
+    }
+}

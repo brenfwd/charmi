@@ -1,0 +1,671 @@
+// sema.tt.node: the node kinds of a typed tree and what each one holds.
+//
+// Exports, each imported by name (`import sema.tt.node.Node`): `Kind`, `Category`, `Node`, and
+// the record of each kind that has parts: `Static`, `Field`, `Payload`, `Index`, `Deref`, `Const`, `Load`,
+// `Use`, `Borrow`, `RawAddr`, `SliceOf`, `Unary`, `Binary`, `Both`, `Convert`, `Conv`, `Call`,
+// `Callee`, `Spawn`, `ViewConst`, `DuckMember`, `Aggregate`, `Agg`, `Part`, `Block`, `If`, `Test`, `Match`, `Arm`,
+// `Loop`, `ForRange`, `Break`, `Try`, `OrElse`, `Let`, `LetPat`, `Assign`, `AssignOp`, `Defer`.
+//
+// A `Node` is what the `Builder` takes and what `Tree.node` gives back: the kind with its parts,
+// decoded.  How a tree stores it is private to `sema.tt.tree`, whose module comment is the
+// reference for what every kind means; the comments here say what each field is.  A slice in a
+// record is borrowed: from the caller when the node is made, from the tree when it is read.
+//
+// `match` a `Node` (or a `Kind`) without a catch-all arm: a new kind must be met everywhere.
+
+import base.decl.DeclId
+import base.sym.MAIN
+import base.sym.Sym
+import cir.inst.BinaryOp
+import cir.inst.BorrowKind
+import cir.inst.CastKind
+import cir.inst.IntrinsicOp
+import cir.inst.Method
+import cir.inst.SpawnKind
+import cir.inst.UnaryOp
+import sema.builtin.builtins.Builtin
+import sema.builtin.intrinsics.Intrinsic
+import sema.tt.ids.BodyId
+import sema.tt.ids.BuiltinId
+import sema.tt.ids.DecId
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.PatId
+import std.testing
+import types.key.TypeId
+import types.key.ValueId
+
+/// What a node is in an evaluation: storage, a computed value, or an effect.
+pub const Category = enum(u8) {
+    /// Names storage; evaluating it reads and moves nothing.
+    Place,
+    /// Computed once, into the destination its user gives it.
+    Value,
+    /// A `void` effect that stands only in a `Block`'s list.
+    Statement,
+}
+
+/// The kind of a node.  One byte.
+pub const Kind = enum(u8) {
+    Local,
+    Capture,
+    Static,
+    Field,
+    Payload,
+    Index,
+    Deref,
+    Temp,
+
+    Const,
+    Load,
+    Borrow,
+    RawAddr,
+    SliceOf,
+    Len,
+    Unary,
+    Binary,
+    And,
+    Or,
+    Convert,
+    Call,
+    ViewConst,
+    BoundConst,
+    DuckMember,
+    Aggregate,
+    Repeat,
+    Block,
+    If,
+    Test,
+    Match,
+    Loop,
+    ForRange,
+    Break,
+    Continue,
+    Return,
+    Try,
+    OrElse,
+    InComptime,
+    Unavailable,
+    Error,
+
+    Let,
+    LetPat,
+    Assign,
+    AssignOp,
+    Defer,
+
+    /// Whether the kind is a place, a value or a statement.
+    pub fn category(self: &Kind) Category {
+        match *self {
+            .Local | .Capture | .Static | .Field | .Payload | .Index | .Deref | .Temp => .Place,
+            .Const | .Load | .Borrow | .RawAddr | .SliceOf | .Len | .Unary | .Binary => .Value,
+            .And | .Or | .Convert | .Call | .ViewConst | .BoundConst | .DuckMember => .Value,
+            .Aggregate | .Repeat | .Block | .If | .Test | .Match | .Loop | .ForRange => .Value,
+            .Break | .Continue | .Return | .Try | .OrElse | .InComptime => .Value,
+            .Unavailable | .Error => .Value,
+            .Let | .LetPat | .Assign | .AssignOp | .Defer => .Statement,
+        }
+    }
+
+    /// True for a kind that only a template's tree holds (6.2): a member of a compile-time
+    /// parameter's bound, a duck-typed member of an unconstrained one, the mark of a body that
+    /// is not available for linear types.  A `Call` is one too when its callee is `Bound` or
+    /// `Duck`.
+    pub fn template_only(self: &Kind) bool {
+        *self == .BoundConst or *self == .DuckMember or *self == .Unavailable
+    }
+
+    /// The word of the dump.
+    pub fn text(self: &Kind) []u8 {
+        match *self {
+            .Local => "local",
+            .Capture => "capture",
+            .Static => "static",
+            .Field => "field",
+            .Payload => "payload",
+            .Index => "index",
+            .Deref => "deref",
+            .Temp => "temp",
+            .Const => "const",
+            .Load => "load",
+            .Borrow => "borrow",
+            .RawAddr => "raw_addr",
+            .SliceOf => "slice_of",
+            .Len => "len",
+            .Unary => "unary",
+            .Binary => "binary",
+            .And => "and",
+            .Or => "or",
+            .Convert => "convert",
+            .Call => "call",
+            .ViewConst => "view_const",
+            .BoundConst => "bound_const",
+            .DuckMember => "duck_member",
+            .Aggregate => "aggregate",
+            .Repeat => "repeat",
+            .Block => "block",
+            .If => "if",
+            .Test => "test",
+            .Match => "match",
+            .Loop => "loop",
+            .ForRange => "for_range",
+            .Break => "break",
+            .Continue => "continue",
+            .Return => "return",
+            .Try => "try",
+            .OrElse => "or_else",
+            .InComptime => "in_comptime",
+            .Unavailable => "unavailable",
+            .Error => "error",
+            .Let => "let",
+            .LetPat => "let_pat",
+            .Assign => "assign",
+            .AssignOp => "assign_op",
+            .Defer => "defer",
+        }
+    }
+}
+
+/// A frozen object used as storage.
+pub const Static = struct {
+    /// The object.
+    pub value: ValueId,
+    /// The constant the program named, for tools.
+    pub decl: ?DeclId,
+}
+
+/// A field of a struct, union or tuple.
+pub const Field = struct {
+    pub base: NodeId,
+    /// The field's index in declaration order.
+    pub index: u32,
+}
+
+/// One payload value of a variant; made only where the variant was tested.
+pub const Payload = struct {
+    pub base: NodeId,
+    /// The variant's index (`SOME_CASE`, `OK_CASE`, .. for the built-in ones).
+    pub variant: u32,
+    /// Which of the variant's payload values.
+    pub index: u32,
+}
+
+/// An element of an array or slice.
+pub const Index = struct {
+    pub base: NodeId,
+    /// A value of type `usize` or a `Range` of it.
+    pub index: NodeId,
+}
+
+/// What a reference or raw pointer points to.
+pub const Deref = struct {
+    /// The place that holds the reference or pointer.
+    pub base: NodeId,
+    /// The program did not write the `*`: a field or method reached through a reference.
+    pub implicit: bool,
+}
+
+/// A compile-time value.
+pub const Const = struct {
+    pub value: ValueId,
+    /// The declaration the program named (a constant, a function, a variant), for tools.
+    pub decl: ?DeclId,
+}
+
+/// How a `Load` uses its place: the tag of the CIR operand.
+pub const Use = enum(u8) {
+    /// The type is copyable.
+    Copy,
+    /// The place is left moved-out.
+    Move,
+
+    /// The word of the dump.
+    pub fn text(self: &Use) []u8 {
+        match *self {
+            .Copy => "copy",
+            .Move => "move",
+        }
+    }
+}
+
+/// A read of a place.
+pub const Load = struct {
+    pub place: NodeId,
+    pub mode: Use,
+}
+
+/// `&p`, `&mut p`, or the two-phase borrow of a call argument (`Reserved`, 4.4).
+pub const Borrow = struct {
+    pub place: NodeId,
+    pub kind: BorrowKind,
+    /// The program did not write it: an auto-borrowed receiver, a reborrow.
+    pub implicit: bool,
+}
+
+/// The address of a place as a raw pointer.
+pub const RawAddr = struct {
+    pub place: NodeId,
+    pub mutable: bool,
+}
+
+/// `p[lo..hi]`: a borrow of the elements.
+pub const SliceOf = struct {
+    pub place: NodeId,
+    /// Absent: from the first element.
+    pub lo: ?NodeId,
+    /// Absent: to the last element.
+    pub hi: ?NodeId,
+    /// `Shared` or `Exclusive`.
+    pub kind: BorrowKind,
+    /// `..=`: `hi` is the last element taken.
+    pub inclusive: bool,
+}
+
+/// `op a`.
+pub const Unary = struct {
+    pub op: UnaryOp,
+    pub operand: NodeId,
+}
+
+/// `a op b`, one primitive operation.
+pub const Binary = struct {
+    pub op: BinaryOp,
+    pub lhs: NodeId,
+    pub rhs: NodeId,
+}
+
+/// The operands of `and`, `or`: `rhs` is evaluated only when `lhs` does not decide.
+pub const Both = struct {
+    pub lhs: NodeId,
+    pub rhs: NodeId,
+}
+
+/// What a `Convert` does.
+pub const Conv = enum {
+    /// One cast of CIR.
+    Cast(CastKind),
+    /// `T` to `?T`.
+    ToOption,
+    /// An error value (of an error enum or an inferred set) to the inferred set that is the
+    /// node's type: each error becomes the member with its source enum and variant name.
+    ErrWiden,
+    /// A whole `E2!T` to `S!T` with `S` an inferred set: `ErrWiden` of the error side.
+    ResultWiden,
+    /// A reference to a `dyn` view of it; the type behind the view.
+    MakeView(TypeId),
+    /// A view to the view of an embedded interface.
+    ViewUpcast,
+    /// A `never` value where any type is expected: the operand does not return.
+    Never,
+    /// A function value to the same type without a `@noescape` promise.
+    DropPromise,
+}
+
+/// A coercion or cast.
+pub const Convert = struct {
+    pub conv: Conv,
+    pub operand: NodeId,
+    /// A coercion the program did not write.
+    pub implicit: bool,
+}
+
+/// What a `Call` calls.
+pub const Callee = enum {
+    /// A function reference: a declaration, an instance, an `extern` function, a closure's
+    /// function (the closure is then the first argument).
+    Fn(ValueId),
+    /// A function value, evaluated before the arguments.
+    Value(NodeId),
+    /// A member of an interface through a view, which is the first argument.
+    View(Method),
+    /// A member of the interface that bounds the receiver's type, a compile-time parameter:
+    /// only in a template's tree.
+    Bound(Method),
+    /// A method, known by name alone, of an unconstrained compile-time parameter's type:
+    /// only in a template's tree, where only the linearity of its operands is checked.
+    Duck(Sym),
+    /// One intrinsic operation of CIR: a built-in method whose row says so.
+    Op(IntrinsicOp),
+    /// A declaration of the standard library that names an intrinsic (10.1): lowered as its
+    /// row in `sema.builtin.intrinsics` says.
+    Intrinsic(Intrinsic),
+    /// A `@name(..)` builtin that is still a call after checking.
+    Builtin(Builtin),
+    /// A built-in method that lowering writes out: its row of the method table
+    /// (`sema.builtin.index.RowId.raw()`), whose form says how.
+    Inline(BuiltinId),
+
+    /// True for a callee that only a template's tree holds.
+    pub fn template_only(self: &Callee) bool {
+        match *self {
+            .Bound(_) | .Duck(_) => true,
+            .Fn(_) | .Value(_) | .View(_) | .Op(_) | .Intrinsic(_) | .Builtin(_) | .Inline(_) => {
+                false
+            },
+        }
+    }
+}
+
+/// How a call starts a thread or fiber with a closure among its arguments (a `@thread_spawn`
+/// function, 7.4): the closure's loans last as that function's contract says.
+pub const Spawn = struct {
+    pub kind: SpawnKind,
+    /// The argument that is the new stack's size; lowering reads it when it is a `Const`.
+    pub stack: u32,
+    /// The argument that is the closure; its body, when its literal is in this tree, is
+    /// `Tree.closure_body` of the argument's type.
+    pub closure: u32,
+}
+
+/// `callee(args..)`; a method's receiver is the first argument.  A closure's call is a `Fn`
+/// callee (the closure's function) with the closure as the first argument: loaded for a call by
+/// value, borrowed for one by reference.
+pub const Call = struct {
+    pub callee: Callee,
+    pub args: []NodeId,
+    /// The call starts a thread or fiber.
+    pub spawn: ?Spawn,
+}
+
+/// An associated constant read through a view.
+pub const ViewConst = struct {
+    /// The view, a place.
+    pub view: NodeId,
+    /// The constant's number in the interface.
+    pub slot: u32,
+}
+
+/// A member, known by name alone, of an unconstrained compile-time parameter's type (6.2).
+pub const DuckMember = struct {
+    /// The value or borrow the member is read from; absent for a member of the type itself.
+    pub base: ?NodeId,
+    pub name: Sym,
+}
+
+/// What an `Aggregate` builds.
+pub const Agg = enum {
+    Struct,
+    Tuple,
+    Array,
+    /// The variant of an enum, `?T` or `E!T` with this index.
+    Case(u32),
+    /// A union; its one part names the field.
+    Union,
+    /// A closure value, one part per capture; the body the literal has.
+    Closure(BodyId),
+}
+
+/// One operand of an `Aggregate`.  8 bytes.
+pub const Part = struct {
+    /// Where it goes: the field's declaration index, the element's or payload value's
+    /// position, the capture's number.
+    pub slot: u32,
+    pub value: NodeId,
+}
+
+/// A value built from its parts, which are listed in the order they are evaluated.
+pub const Aggregate = struct {
+    pub kind: Agg,
+    pub parts: []Part,
+}
+
+/// `{ stmts.. tail }`: a scope.
+pub const Block = struct {
+    pub stmts: []NodeId,
+    /// The block's value; without one the block is `void` (or `never`).
+    pub tail: ?NodeId,
+    /// An `unsafe` region.
+    pub is_unsafe: bool,
+}
+
+/// `if cond { then } else { otherwise }`.
+pub const If = struct {
+    /// A `bool` value; `Test`s in it (alone or under `And`) bind for `then`.
+    pub cond: NodeId,
+    pub then: NodeId,
+    pub otherwise: ?NodeId,
+}
+
+/// `scrutinee is pat`.
+pub const Test = struct {
+    /// A place (it is only borrowed) or a value.
+    pub scrutinee: NodeId,
+    /// The local that stands for the scrutinee in `decision`.
+    pub subject: LocalId,
+    pub pat: PatId,
+    pub decision: DecId,
+}
+
+/// One arm of a `Match`.  8 bytes.
+pub const Arm = struct {
+    pub pat: PatId,
+    pub body: NodeId,
+}
+
+/// `match scrutinee { arms.. }`.
+pub const Match = struct {
+    pub scrutinee: NodeId,
+    pub subject: LocalId,
+    /// Its leaves name the arms by position.
+    pub decision: DecId,
+    pub arms: []Arm,
+}
+
+/// `loop { body }`.
+pub const Loop = struct {
+    pub label: LabelId,
+    pub body: NodeId,
+}
+
+/// The counted loop `for counter in lo..hi { body }`.
+pub const ForRange = struct {
+    pub label: LabelId,
+    /// Its type carries the bounds the body may rely on.
+    pub counter: LocalId,
+    pub lo: NodeId,
+    pub hi: NodeId,
+    pub body: NodeId,
+    /// `..=`: `hi` is the last value.
+    pub inclusive: bool,
+}
+
+/// `break` out of the loop `label`, with the loop's value when it has one.
+pub const Break = struct {
+    pub label: LabelId,
+    pub value: ?NodeId,
+}
+
+/// `operand?`.
+pub const Try = struct {
+    /// An `E!T` or `?T` value.
+    pub operand: NodeId,
+    /// The local that holds the failure payload in `exit`; absent for `None`.
+    pub failure: ?LocalId,
+    /// What runs on failure: it leaves the function.
+    pub exit: NodeId,
+}
+
+/// `operand ?? alt`.
+pub const OrElse = struct {
+    /// A `?T` value.
+    pub operand: NodeId,
+    /// Evaluated only on `None`: a `T`, a `?T` or a value of type `never`.
+    pub alt: NodeId,
+}
+
+/// Binds one local.
+pub const Let = struct {
+    pub local: LocalId,
+    pub init: NodeId,
+}
+
+/// A destructuring `let`, with `otherwise` a `let .. else`.
+pub const LetPat = struct {
+    pub scrutinee: NodeId,
+    pub subject: LocalId,
+    pub pat: PatId,
+    pub decision: DecId,
+    /// The `else` block; it does not come back.
+    pub otherwise: ?NodeId,
+    /// The local of `else |other|`: the value that did not match.
+    pub other: ?LocalId,
+}
+
+/// `place = value`.
+pub const Assign = struct {
+    pub place: NodeId,
+    pub value: NodeId,
+}
+
+/// `place op= value`; the place is evaluated once.
+pub const AssignOp = struct {
+    pub op: BinaryOp,
+    pub place: NodeId,
+    pub value: NodeId,
+}
+
+/// `defer body` / `errdefer body`.
+pub const Defer = struct {
+    /// The resolved call, or a block.
+    pub body: NodeId,
+    /// `errdefer`: only at the error exits.
+    pub on_error: bool,
+}
+
+/// A node: its kind and its parts.
+pub const Node = enum {
+    Local(LocalId),
+    /// The number of the capture in the running closure.
+    Capture(u32),
+    Static(Static),
+    Field(Field),
+    Payload(Payload),
+    Index(Index),
+    Deref(Deref),
+    /// The value given storage.
+    Temp(NodeId),
+
+    Const(Const),
+    Load(Load),
+    Borrow(Borrow),
+    RawAddr(RawAddr),
+    SliceOf(SliceOf),
+    /// The array or slice, a place.
+    Len(NodeId),
+    Unary(Unary),
+    Binary(Binary),
+    And(Both),
+    Or(Both),
+    Convert(Convert),
+    Call(Call),
+    ViewConst(ViewConst),
+    /// The associated constant with this number of the interface that bounds the node's
+    /// compile-time parameter: only in a template's tree.
+    BoundConst(u32),
+    /// Only in a template's tree; its type is an opaque linear type of its own.
+    DuckMember(DuckMember),
+    Aggregate(Aggregate),
+    /// The element of `[x] ** N`.
+    Repeat(NodeId),
+    Block(Block),
+    If(If),
+    Test(Test),
+    Match(Match),
+    Loop(Loop),
+    ForRange(ForRange),
+    Break(Break),
+    Continue(LabelId),
+    Return(?NodeId),
+    Try(Try),
+    OrElse(OrElse),
+    /// `@in_comptime()`: `false` in the program, `true` in the interpreter's copy.
+    InComptime,
+    /// `comptime if T.linear { @compile_error(..) }` in a template: the body is not available
+    /// for a linear `T`, and the linear check of the template reads no further.
+    Unavailable,
+    Error,
+
+    Let(Let),
+    LetPat(LetPat),
+    Assign(Assign),
+    AssignOp(AssignOp),
+    Defer(Defer),
+
+    /// The kind of the node.
+    pub fn kind(self: &Node) Kind {
+        match *self {
+            .Local(_) => .Local,
+            .Capture(_) => .Capture,
+            .Static(_) => .Static,
+            .Field(_) => .Field,
+            .Payload(_) => .Payload,
+            .Index(_) => .Index,
+            .Deref(_) => .Deref,
+            .Temp(_) => .Temp,
+            .Const(_) => .Const,
+            .Load(_) => .Load,
+            .Borrow(_) => .Borrow,
+            .RawAddr(_) => .RawAddr,
+            .SliceOf(_) => .SliceOf,
+            .Len(_) => .Len,
+            .Unary(_) => .Unary,
+            .Binary(_) => .Binary,
+            .And(_) => .And,
+            .Or(_) => .Or,
+            .Convert(_) => .Convert,
+            .Call(_) => .Call,
+            .ViewConst(_) => .ViewConst,
+            .BoundConst(_) => .BoundConst,
+            .DuckMember(_) => .DuckMember,
+            .Aggregate(_) => .Aggregate,
+            .Repeat(_) => .Repeat,
+            .Block(_) => .Block,
+            .If(_) => .If,
+            .Test(_) => .Test,
+            .Match(_) => .Match,
+            .Loop(_) => .Loop,
+            .ForRange(_) => .ForRange,
+            .Break(_) => .Break,
+            .Continue(_) => .Continue,
+            .Return(_) => .Return,
+            .Try(_) => .Try,
+            .OrElse(_) => .OrElse,
+            .InComptime => .InComptime,
+            .Unavailable => .Unavailable,
+            .Error => .Error,
+            .Let(_) => .Let,
+            .LetPat(_) => .LetPat,
+            .Assign(_) => .Assign,
+            .AssignOp(_) => .AssignOp,
+            .Defer(_) => .Defer,
+        }
+    }
+}
+
+test "a kind is one byte and has one category and one word" {
+    testing.expect_eq(1usize, Kind.size)?
+    expect Kind.Local.category() == .Place and Kind.Temp.category() == .Place
+    expect Kind.Const.category() == .Value and Kind.Error.category() == .Value
+    expect Kind.Let.category() == .Statement and Kind.Defer.category() == .Statement
+    var first: u8 = 0
+    while Kind.try_from(first) is Some(kind) {
+        var second = first + 1
+        while Kind.try_from(second) is Some(other) {
+            expect kind.text() != other.text()
+            second += 1
+        }
+        first += 1
+    }
+    testing.expect_eq(Kind.variants.len, first as usize)?
+    expect Kind.DuckMember.template_only() and not Kind.Call.template_only()
+    expect Callee.Duck(MAIN).template_only() and not Callee.Fn(0).template_only()
+}
+
+test "a node knows its kind" {
+    let load = Node.Load(Load { place: 3, mode: .Move })
+    expect load.kind() == .Load
+    expect Node.InComptime.kind() == .InComptime
+    expect Node.Return(None).kind() == .Return
+    expect Use.Move.text() == "move"
+}

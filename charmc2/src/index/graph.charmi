@@ -1,7 +1,7 @@
 // index.graph: which file each import names, from the source roots and the files' indexes.
 //
-// Exports, each imported by name (`import index.graph.ModuleGraph`): `ModuleGraph`, `ModuleId`,
-// `PackageId`, `PackageInput`, `Module`, `ModuleState`, `Target`, `ItemRef`, `Resolved`.
+// Exports, each imported by name (`import index.graph.ModuleGraph`): `ModuleGraph`,
+// `PackageInput`, `Module`, `ModuleState`; what imports name is `index.resolved`.
 //
 // The graph is built in waves, so that the driver reads, parses and indexes the files of a wave in
 // parallel and the graph itself asks the outside world one kind of question only:
@@ -17,16 +17,24 @@
 // `provide` resolves the module's imports at once and makes the modules they reach wanted.  The
 // loader is asked `list` only, each directory once (`index.lookup`); whether a module exists is a
 // name in its directory's listing.  So the input log of a graph is its listings and the reads of
-// its files, and a change the replay finds in a listing (a file added, removed or renamed) is
-// what makes the driver build the graph again; a changed file whose `imports_fingerprint` is the
-// same leaves the graph as it is (`ModuleGraph.update`).
+// its files.
+//
+// Edits.  The graph lives on between builds.  After files changed, the driver first calls
+// `relist`: when a listing changed (a file added, removed or renamed), the graph starts again
+// from its `add_file` and `add_module` calls and every module it reaches is wanted anew.  Else it
+// gives each edited file to `update`: a file whose `imports_fingerprint` is unchanged leaves what
+// every import names as it is (only positions and module-level names are taken); another is
+// provided again, and a module no import reaches any more becomes `Unreached`.  Then the wave
+// loop and `finish` run as in a first build, and the graph equals a fresh build of the same files.
 //
 // Packages.  Every package of the build is a `PackageInput`: its name (the first segment of its
 // modules' paths, `std` for the standard library) and its view, the roots its modules' imports
 // are looked up in, in the specification's order (7.6).  A module belongs to the package whose
 // root holds it: the importing package for its own, `[source] path`, `-I` and `tests/` roots; the
 // dependency for a dependency's root (found by its mount); `std` for the standard library.  Its
-// own imports are looked up in its own package's view.
+// own imports are looked up in its own package's view.  A module's name (`written`) follows the
+// mount of the root that holds it.  Which modules a program loads without importing them is the
+// caller's (`add_module`).
 //
 // Lookup of `import s1. .. .sn` in a view: for each root in order, strip the root's mount (its
 // name, or the reverse-DNS identifier) from the path; the longest prefix of what is left that
@@ -58,12 +66,17 @@ import base.stop.fatal_bug
 import base.sym.Sym
 import base.symbols.Symbols
 import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Label
+import diag.diagnostic.Pos
+import index.entry.Import
 import index.entry.PathSeg
 import index.file.FileIndex
 import index.lookup.Found
 import index.lookup.Listings
 import index.lookup.RootSpec
 import index.lookup.join
+import index.lookup.pieces
 import index.modules.Modules
 import index.report.Pending
 import index.report.case_clash
@@ -72,25 +85,26 @@ import index.report.is_package
 import index.report.not_found
 import index.report.not_regular
 import index.report.package_mismatch
+import index.report.pair_key
+import index.report.path_key
+import index.report.relative_help
 import index.report.relative_import
 import index.report.search_path
 import index.report.shadowed
+import index.resolved.GlobRun
+import index.resolved.ItemRef
+import index.resolved.ModuleId
+import index.resolved.PackageId
+import index.resolved.Resolved
+import index.resolved.Target
 import project.roots.RootKind
 import source.files.FileId
 import source.loader.LoadError
 import source.loader.Loader
-import source.loader.normalize
 import source.span.Span
-import std.hash.SipHash13
 import std.mem
 import syntax.token.Tok
 import syntax.tree.Syntax
-
-/// A module of the graph: its order of arrival.  4 bytes.
-pub const ModuleId = distinct(.niche) u32
-
-/// A package of the graph's input: its index in the list given to `init`.  4 bytes.
-pub const PackageId = distinct(.niche) u32
 
 /// One package of the build, as the graph needs it.  The slices are the caller's.
 pub const PackageInput = struct {
@@ -114,6 +128,22 @@ pub const ModuleState = enum(u8) {
     Loaded,
     /// Its file could not be read.
     Unreadable,
+    /// No import reaches it any more since an edit (`ModuleGraph.update`); an import that names
+    /// it again makes it `Wanted`.  It is in no listing, order or diagnostic of the graph.
+    Unreached,
+}
+
+// How a build starts: a file of a package, or a module a program loads without importing it.
+const StartKind = enum {
+    File,
+    Module,
+}
+
+// One `add_file` or `add_module` call, kept so that `relist` can build the graph again.
+const Start = struct {
+    pkg: PackageId,
+    kind: StartKind,
+    text: Text,
 }
 
 // A run of a pool.
@@ -142,59 +172,8 @@ pub const Module = struct {
     file_path: Text,
     imports: Text,
     names: Text,
-}
-
-/// One item of a module, named by an import.
-pub const ItemRef = struct {
-    /// The module.
-    pub module: ModuleId,
-    /// The item's name.
-    pub name: Sym,
-}
-
-/// A run of `ModuleGraph.glob_modules`.
-pub const GlobRun = struct {
-    /// The first module of the run.
-    pub start: u32,
-    /// The number of modules.
-    pub len: u32,
-}
-
-/// What an import names.
-pub const Target = enum {
-    /// A module: `import a.b`.
-    Module(ModuleId),
-    /// One item of a module: `import a.b.Item`.  Whether the module declares it is `sema`'s.
-    Item(ItemRef),
-    /// Every `pub` item of a module: `import a.b.*`.
-    ModuleGlob(ModuleId),
-    /// Every module of a package directory: `import a.*`.
-    PackageGlob(GlobRun),
-    /// Nothing (reported).
-    Unresolved,
-
-    // True when both name the same thing; never for an unresolved one.
-    fn same(self: &Target, other: &Target) bool {
-        match (*self, *other) {
-            (.Module(a), .Module(b)) => a == b,
-            (.Item(a), .Item(b)) => a.module == b.module and a.name == b.name,
-            (.ModuleGlob(a), .ModuleGlob(b)) => a == b,
-            (.PackageGlob(a), .PackageGlob(b)) => a.start == b.start and a.len == b.len,
-            _ => false,
-        }
-    }
-}
-
-/// An import of a module and what it names.
-pub const Resolved = struct {
-    /// What it names.
-    pub target: Target,
-    /// The import's whole span.
-    pub span: Span,
-    /// The span of the name it binds (the alias, else its last name).
-    pub bound_span: Span,
-    /// The name it binds; `None` for a glob and a relative import.
-    pub bound: ?Sym,
+    // The `imports_fingerprint` of the file it was provided with.
+    read: ?Fingerprint,
 }
 
 // A module-level declaration name of a module, for N0203.
@@ -234,6 +213,9 @@ pub const ModuleGraph = linear struct {
     declared: List(Declared),
     pending: List(Pending),
     listings: Listings,
+    starts: List(Start),
+    start_text: List(u8),
+    roots: List(ModuleId),
 
     /// An empty graph over `packages` (the root package first).  Its diagnostics are built in
     /// `messages`, the memory of the buffer `finish` fills (an arena: they are never freed one by
@@ -260,6 +242,9 @@ pub const ModuleGraph = linear struct {
             declared: List(Declared).init(alloc),
             pending: List(Pending).init(alloc),
             listings: Listings.init(alloc),
+            starts: List(Start).init(alloc),
+            start_text: List(u8).init(alloc),
+            roots: List(ModuleId).init(alloc),
         }
     }
 
@@ -280,6 +265,9 @@ pub const ModuleGraph = linear struct {
             declared,
             pending,
             listings,
+            starts,
+            start_text,
+            roots,
         } = self
         modules.deinit()
         by_decl.deinit()
@@ -290,6 +278,9 @@ pub const ModuleGraph = linear struct {
         declared.deinit()
         pending.deinit()
         listings.deinit()
+        starts.deinit()
+        start_text.deinit()
+        roots.deinit()
     }
 
     /// The number of modules.
@@ -409,7 +400,11 @@ pub const ModuleGraph = linear struct {
         for name in path {
             decl = self.decls.intern(self.symbols, Some(decl), Segment.module(name))?
         }
-        if self.find(decl) is Some(id) { return Ok(id) }
+        if self.find(decl) is Some(id) {
+            let known = self.modules.get_mut(id.raw() as usize) ?? return Err(.Bug)
+            if known.state == .Unreached { known.state = .Wanted }
+            return Ok(id)
+        }
         let id = ModuleId.try_from(self.modules.len().truncate(u32)) ?? return Err(.OutOfMemory)
         let start = self.syms.len().truncate(u32)
         self.syms.extend_from_slice(path)?
@@ -447,6 +442,7 @@ pub const ModuleGraph = linear struct {
             file_path,
             imports: Text.EMPTY,
             names: Text.EMPTY,
+            read: None,
         })?
         _ = self.by_decl.insert(decl.raw(), id.raw())?
         Ok(id)
@@ -475,6 +471,27 @@ pub const ModuleGraph = linear struct {
     /// package): the first root of the package's view that holds it names it.  `None` when the
     /// file is under none of them.
     pub fn add_file(self: &mut ModuleGraph, pkg: PackageId, file: []u8) Stop!?ModuleId {
+        let found = self.file_module(pkg, file)? ?? return Ok(None)
+        self.remember(pkg, .File, file, found)?
+        Ok(Some(found))
+    }
+
+    // Keeps a start of the build and its module.
+    fn remember(
+        self: &mut ModuleGraph,
+        pkg: PackageId,
+        kind: StartKind,
+        text: []u8,
+        module: ModuleId,
+    ) Stop!void {
+        let start = self.start_text.len().truncate(u32)
+        self.start_text.extend_from_slice(text)?
+        self.starts.push(Start { pkg, kind, text: Text { start, len: text.len.truncate(u32) } })?
+        self.roots.push(module)?
+        Ok()
+    }
+
+    fn file_module(self: &mut ModuleGraph, pkg: PackageId, file: []u8) Stop!?ModuleId {
         for root in self.package_input(pkg).roots {
             if root.dir.len == 0 or not mem.starts_with(file, root.dir) { continue }
             let rest = file.slice(root.dir.len, file.len) ?? continue
@@ -489,9 +506,22 @@ pub const ModuleGraph = linear struct {
         Ok(None)
     }
 
-    /// Adds the module that `written` (`std.meta`) names in `package`'s view: a module every
-    /// program loads.  `None` when it names none (the caller reports it).
+    /// Adds the module that `written` (`std.meta`) names in `package`'s view: a module a program
+    /// loads without importing it.  Which ones those are is the caller's (`std.meta`; `std.env`
+    /// when `main` takes an `Env`), not the index's.  `None` when it names none (the caller
+    /// reports it).
     pub fn add_module(
+        self: &mut ModuleGraph,
+        pkg: PackageId,
+        written: []u8,
+        loader: dyn &Loader,
+    ) Stop!?ModuleId {
+        let found = self.named_module(pkg, written, loader)? ?? return Ok(None)
+        self.remember(pkg, .Module, written, found)?
+        Ok(Some(found))
+    }
+
+    fn named_module(
         self: &mut ModuleGraph,
         pkg: PackageId,
         written: []u8,
@@ -677,33 +707,39 @@ pub const ModuleGraph = linear struct {
         @noescape syn: Syntax,
         loader: dyn &Loader,
     ) Stop!void {
+        self.pending.retain(fn |id| (found: &Pending) bool { found.module != id.raw() })
         let start = self.resolved.len().truncate(u32)
         for (i, found) in index.imports().enumerate() {
-            let item = syn.items().get(found.item.raw() as usize) ?? return Err(.Bug)
-            let span = syn.span(item.root)
+            let (span, bound_span, bound) = import_site(index, syn, &found)?
             let path = index.import_path(&found)
             let site = Site { module: id, order: i.truncate(u32), span }
-            var bound: ?Sym = found.alias
-            var bound_tok = found.alias_tok
-            if found.alias is None and found.form == .Path {
-                if path.get(path.len - 1) is Some(last) {
-                    bound = Some(last.name)
-                    bound_tok = last.tok
-                }
-            }
-            let bound_span = syn.token_span(
-                Tok.try_from(item.first_tok.raw() + bound_tok) ?? item.first_tok,
-            )
             let target = match found.form {
                 .Relative => {
-                    self.relative(site, path, found.parents, loader)?
+                    self.relative(site, path, found.parents)?
                     Target.Unresolved
                 },
                 .Path | .Glob => self.resolve(site, path, found.form == .Glob, loader)?,
             }
             self.resolved.push(Resolved { target, span, bound_span, bound })?
         }
-        let names_start = self.declared.len().truncate(u32)
+        let names = self.record_names(index, syn)?
+        self.check_package_line(id, index, syn)?
+        let module = self.modules.get_mut(id.raw() as usize) ?? return Err(.Bug)
+        module.imports = Text { start, len: self.resolved.len().truncate(u32) - start }
+        module.names = names
+        module.file = Some(file)
+        module.state = .Loaded
+        module.read = Some(index.imports_fingerprint(self.symbols))
+        Ok()
+    }
+
+    // The module-level functions and constants of a file, for N0203.
+    fn record_names(
+        self: &mut ModuleGraph,
+        @noescape index: &FileIndex,
+        @noescape syn: Syntax,
+    ) Stop!Text {
+        let start = self.declared.len().truncate(u32)
         for entry in index.entries() {
             let top_level = entry.parent is None and not entry.duplicate
             if not top_level or
@@ -716,18 +752,169 @@ pub const ModuleGraph = linear struct {
             )
             self.declared.push(Declared { name: entry.segment.name, span })?
         }
-        if index.package_line() is Some(line) {
-            let item = syn.items().get(line.item.raw() as usize) ?? return Err(.Bug)
-            self.package_line(id, index, syn.span(item.root))?
+        Ok(Text { start, len: self.declared.len().truncate(u32) - start })
+    }
+
+    // N0202 for the `package` line of the file of `id`, when it has one that does not fit.
+    fn check_package_line(
+        self: &mut ModuleGraph,
+        id: ModuleId,
+        @noescape index: &FileIndex,
+        @noescape syn: Syntax,
+    ) Stop!void {
+        let line = index.package_line() ?? return Ok()
+        let item = syn.items().get(line.item.raw() as usize) ?? return Err(.Bug)
+        self.package_line(id, index, syn.span(item.root))
+    }
+
+    /// Takes a new version of the file of a loaded module (an edit), with its index and syntax,
+    /// and returns whether its imports were resolved again.  When its `imports_fingerprint` is
+    /// the one the graph read, what its imports name cannot have changed: the graph takes only
+    /// the new positions and module-level names, and no module is wanted or dropped.  Otherwise
+    /// it is provided again: the modules its imports now reach are wanted (`take_wanted`), and
+    /// those no import reaches any more become `Unreached`.  A file added, removed or renamed is
+    /// `relist`'s.  Call it when no module is `Loading`.
+    pub fn update(
+        self: &mut ModuleGraph,
+        id: ModuleId,
+        file: FileId,
+        @noescape index: &FileIndex,
+        @noescape syn: Syntax,
+        loader: dyn &Loader,
+    ) Stop!bool {
+        let read = index.imports_fingerprint(self.symbols)
+        let module = self.module(id)
+        let same = module.state == .Loaded and
+            (if module.read is Some(before) { before.eql(&read) } else { false })
+        if same {
+            self.refresh(id, file, index, syn)?
+            return Ok(false)
         }
+        self.provide(id, file, index, syn, loader)?
+        self.sweep()?
+        Ok(true)
+    }
+
+    // The positions and module-level names of a new version of a module's file whose imports
+    // are those the graph read.
+    fn refresh(
+        self: &mut ModuleGraph,
+        id: ModuleId,
+        file: FileId,
+        @noescape index: &FileIndex,
+        @noescape syn: Syntax,
+    ) Stop!void {
+        let run = self.module(id).imports
+        for (i, found) in index.imports().enumerate() {
+            let (span, bound_span, _) = import_site(index, syn, &found)?
+            let order = i.truncate(u32)
+            let slot = self.resolved.get_mut((run.start + order) as usize) ?? return Err(.Bug)
+            slot.span = span
+            slot.bound_span = bound_span
+            self.move_pending(id, order, span)
+        }
+        self.pending.retain(fn |id| (found: &Pending) bool {
+            found.module != id.raw() or found.diagnostic.code != Code.PackagePathMismatch
+        })
+        self.check_package_line(id, index, syn)?
+        let names = self.record_names(index, syn)?
         let module = self.modules.get_mut(id.raw() as usize) ?? return Err(.Bug)
-        module.imports = Text { start, len: self.resolved.len().truncate(u32) - start }
-        module.names = Text {
-            start: names_start,
-            len: self.declared.len().truncate(u32) - names_start
-        }
+        module.names = names
         module.file = Some(file)
-        module.state = .Loaded
+        Ok()
+    }
+
+    // Puts the diagnostics of import `order` of module `id` at `span`, its new place.
+    fn move_pending(self: &mut ModuleGraph, id: ModuleId, order: u32, span: Span) void {
+        for i in 0..self.pending.len() {
+            let pending = self.pending.get_mut(i) ?? break
+            let here = pending.module == id.raw() and pending.at_import == order
+            if not here or pending.diagnostic.code == Code.PackagePathMismatch { continue }
+            if pending.diagnostic.primary is Some(label) {
+                pending.diagnostic.primary = Some(Label(Pos) {
+                    at: Pos.Abs(span),
+                    text: label.text
+                })
+            }
+        }
+    }
+
+    // Marks `Unreached` the modules that neither a start of the build nor an import of a loaded
+    // module reaches, and `Wanted` an unreached one that is reached again.
+    fn sweep(self: &mut ModuleGraph) Stop!void {
+        var reached = List(bool).init(self.alloc)
+        defer reached.deinit()
+        reached.push_n(self.modules.len(), false)?
+        var work = List(ModuleId).from_slice(self.alloc, self.roots.as_slice())?
+        defer work.deinit()
+        while work.pop() is Some(id) {
+            let seen = reached.get_mut(id.raw() as usize) ?? return Err(.Bug)
+            if *seen { continue }
+            *seen = true
+            if self.module(id).state != .Loaded { continue }
+            for found in self.imports_of(id) { self.push_targets(&found.target, &mut work)? }
+        }
+        for (i, module) in self.modules.iter_mut().enumerate() {
+            let now = *(reached.get(i) ?? &false)
+            if not now {
+                module.state = .Unreached
+            } else if module.state == .Unreached {
+                module.state = .Wanted
+            }
+        }
+        Ok()
+    }
+
+    // Appends the modules `target` names to `out`.
+    fn push_targets(self: &ModuleGraph, target: &Target, out: &mut List(ModuleId)) Stop!void {
+        match *target {
+            .Module(m) | .ModuleGlob(m) => out.push(m)?,
+            .Item(item) => out.push(item.module)?,
+            .PackageGlob(run) => out.extend_from_slice(self.glob_modules(run))?,
+            .Unresolved => {},
+        }
+        Ok()
+    }
+
+    /// Asks `loader` again for every directory the graph has listed, and returns whether one
+    /// changed (a file added, removed or renamed, a directory made or deleted).  Then the graph
+    /// is built again from its starts (`add_file`, `add_module`): every module it reaches is
+    /// wanted and is provided anew, as in a fresh build.
+    pub fn relist(self: &mut ModuleGraph, loader: dyn &Loader) Stop!bool {
+        if not self.listings.changed(loader)? { return Ok(false) }
+        self.restart(loader)?
+        Ok(true)
+    }
+
+    // Empties the graph but its starts, and adds their modules again.
+    fn restart(self: &mut ModuleGraph, loader: dyn &Loader) Stop!void {
+        self.modules.clear()
+        self.by_decl.clear()
+        self.text.clear()
+        self.syms.clear()
+        self.resolved.clear()
+        self.globs.clear()
+        self.declared.clear()
+        self.pending.clear()
+        self.roots.clear()
+        mem.replace(Listings, &mut self.listings, Listings.init(self.alloc)).deinit()
+        var text = List(u8).init(self.alloc)
+        defer text.deinit()
+        for i in 0..self.starts.len() {
+            let start = *(self.starts.get(i) ?? break)
+            text.clear()
+            text.extend_from_slice(
+                self.start_text
+                    .as_slice()
+                    .slice(start.text.start as usize, (start.text.start + start.text.len) as usize)
+                    ?? "",
+            )?
+            let found = match start.kind {
+                .File => self.file_module(start.pkg, text.as_slice())?,
+                .Module => self.named_module(start.pkg, text.as_slice(), loader)?,
+            }
+            if found is Some(id) { self.roots.push(id)? }
+        }
         Ok()
     }
 
@@ -1034,58 +1221,9 @@ pub const ModuleGraph = linear struct {
         false
     }
 
-    // The help of a relative import that would be the file `file`: its absolute path, when a
-    // root of the view holds it, else the search path.
-    fn relative_help(
-        self: &ModuleGraph,
-        module: ModuleId,
-        file: []u8,
-        help: &mut List(u8),
-    ) Stop!void {
-        let view = self.view(module)?
-        defer view.deinit()
-        let roots = view.as_slice()
-        var absolute: ?[]u8 = None
-        for root in roots {
-            let rest = file.slice(root.dir.len, file.len) ?? continue
-            if mem.starts_with(file, root.dir) and mem.starts_with(rest, "/") {
-                absolute = rest.slice(1, rest.len - 7)
-            }
-            if absolute is Some(_) { break }
-        }
-        match absolute {
-            Some(rest) => {
-                help.extend_from_slice("write `import ")?
-                for byte in rest { help.push(if byte == b'/' { b'.' } else { byte })? }
-                help.extend_from_slice("`: imports are absolute module paths (spec 7.6)")?
-            },
-            None => {
-                let roots_text = search_path(
-                    self.alloc,
-                    roots,
-                    self.package_input(self.module(module).owner).name,
-                )?
-                defer roots_text.deinit()
-                help.extend_from_slice("imports are absolute module paths on the search path (")?
-                help.extend_from_slice(roots_text.as_slice())?
-                help.extend_from_slice("); `")?
-                help.extend_from_slice(file)?
-                help.extend_from_slice("` is not under any of them (spec 7.6)")?
-            },
-        }
-        Ok()
-    }
-
     // N0201 for `import ./a` and `import ../a`: the help names the absolute path when the file it
     // would be is below a root of the view.
-    fn relative(
-        self: &mut ModuleGraph,
-        site: Site,
-        path: []PathSeg,
-        parents: u32,
-        loader: dyn &Loader,
-    ) Stop!void {
-        _ = loader
+    fn relative(self: &mut ModuleGraph, site: Site, path: []PathSeg, parents: u32) Stop!void {
         var spelled = List(u8).init(self.alloc)
         defer spelled.deinit()
         if parents == 0 { spelled.extend_from_slice("./")? }
@@ -1094,20 +1232,13 @@ pub const ModuleGraph = linear struct {
             if i > 0 { spelled.push(b'/')? }
             spelled.extend_from_slice(self.symbols.text(seg.name))?
         }
-        let importer = self.file_path(site.module)
-        let dir = match mem.last_index_of(u8, importer, b'/') {
-            Some(at) => importer.slice(0, at) ?? "",
-            None => ".",
-        }
-        var joined = List(u8).init(self.alloc)
-        defer joined.deinit()
-        join(&mut joined, dir, spelled.as_slice())?
-        joined.extend_from_slice(".charmi")?
-        let file = normalize(self.alloc, joined.as_slice())?
-        defer file.deinit()
+        let view = self.view(site.module)?
+        defer view.deinit()
+        let viewer = self.package_input(self.module(site.module).owner).name
         var help = List(u8).init(self.alloc)
         defer help.deinit()
-        self.relative_help(site.module, file.as_slice(), &mut help)?
+        let importer = self.file_path(site.module)
+        relative_help(self.alloc, importer, spelled.as_slice(), view.as_slice(), viewer, &mut help)?
         let d = relative_import(
             self.messages,
             site.span,
@@ -1127,7 +1258,8 @@ pub const ModuleGraph = linear struct {
     /// The modules in the graph's order: by package name, then by module path.
     pub fn sorted(self: &ModuleGraph, out: &mut List(ModuleId)) Stop!void {
         out.clear()
-        for i in 0..self.modules.len() {
+        for (i, module) in self.modules.as_slice().enumerate() {
+            if module.state == .Unreached { continue }
             out.push(ModuleId.try_from(i.truncate(u32)) ?? return Err(.Bug))?
         }
         out.sort_unstable_with_ctx(ModuleGraph, self, module_before)
@@ -1158,44 +1290,49 @@ pub const ModuleGraph = linear struct {
 
     /// Ends the build: N0201 for unreadable modules and N0203 for conflicting imports, then every
     /// diagnostic of the graph into `out`, ordered by module and import, each `once` key once.
+    /// It may be called again after `update` or `relist`.
     pub fn finish(self: &mut ModuleGraph, out: &mut Buf) Stop!void {
         var order = List(ModuleId).init(self.alloc)
         defer order.deinit()
         self.sorted(&mut order)?
-        var rank = List(u32).init(self.alloc)
+        var rank = List(?u32).init(self.alloc)
         defer rank.deinit()
-        rank.push_n(self.modules.len(), 0)?
+        rank.push_n(self.modules.len(), None)?
         for (i, id) in order.as_slice().enumerate() {
-            if rank.get_mut(id.raw() as usize) is Some(slot) { *slot = i.truncate(u32) }
+            if rank.get_mut(id.raw() as usize) is Some(slot) { *slot = Some(i.truncate(u32)) }
+        }
+        let ranks = rank.as_slice()
+        var found = List(Pending).init(self.alloc)
+        defer found.deinit()
+        for pending in self.pending.as_slice() {
+            if ranks.get(pending.module as usize) is Some(slot) and *slot is Some(_) {
+                found.push(pending)?
+            }
         }
         for id in order.as_slice() {
-            self.unreadable_uses(id)?
-            self.conflicts(id)?
+            self.unreadable_uses(id, &mut found)?
+            self.conflicts(id, &mut found)?
         }
-        var pending = mem.replace(List(Pending), &mut self.pending, List(Pending).init(self.alloc))
-        let ranks = rank.as_slice()
-        // Last first, so that popping reports them in order.
-        let sorted = pending.sort_with(fn |ranks| (a: &Pending, b: &Pending) bool {
-            let ra = *(ranks.get(a.module as usize) ?? &0)
-            let rb = *(ranks.get(b.module as usize) ?? &0)
+        // Last first, so that reading from the end reports them in order.
+        found.sort_with(fn |ranks| (a: &Pending, b: &Pending) bool {
+            let ra = rank_of(ranks, a.module)
+            let rb = rank_of(ranks, b.module)
             ra > rb or (ra == rb and a.at_import > b.at_import)
-        })
+        })?
         var seen = Map(u64, bool).init(self.alloc)
         defer seen.deinit()
-        while pending.pop() is Some(found) {
-            if found.once is Some(key) {
+        while found.pop() is Some(pending) {
+            if pending.once is Some(key) {
                 if seen.contains(&key) { continue }
                 _ = seen.insert(key, true)
             }
-            out.report(found.diagnostic)
+            out.report(pending.diagnostic)
         }
-        pending.deinit()
-        sorted?
         Ok()
     }
 
     // N0201 at each import of `id` that names a module whose file could not be read.
-    fn unreadable_uses(self: &mut ModuleGraph, id: ModuleId) Stop!void {
+    fn unreadable_uses(self: &ModuleGraph, id: ModuleId, out: &mut List(Pending)) Stop!void {
         let run = self.module(id).imports
         for i in 0..run.len {
             let found = *(self.resolved.get((run.start + i) as usize) ?? break)
@@ -1212,7 +1349,7 @@ pub const ModuleGraph = linear struct {
                 self.file_path(target),
                 self.note_of(id),
             )
-            self.pending.push(Pending {
+            out.push(Pending {
                 module: id.raw(),
                 at_import: i,
                 once: Some(path_key(self.written(target))),
@@ -1224,7 +1361,7 @@ pub const ModuleGraph = linear struct {
 
     // N0203 for the imports of `id` that bind a name to something an earlier import or a
     // module-level declaration binds it to.
-    fn conflicts(self: &mut ModuleGraph, id: ModuleId) Stop!void {
+    fn conflicts(self: &ModuleGraph, id: ModuleId, out: &mut List(Pending)) Stop!void {
         let run = self.module(id).imports
         let names = self.module(id).names
         var first = Map(u32, u32).init(self.alloc)
@@ -1241,7 +1378,7 @@ pub const ModuleGraph = linear struct {
             let name = self.symbols.text(bound)
             if declared is Some(at) {
                 let d = conflicting_import(self.messages, found.span, at, name, true)
-                self.pending.push(Pending {
+                out.push(Pending {
                     module: id.raw(),
                     at_import: i,
                     once: None,
@@ -1254,7 +1391,7 @@ pub const ModuleGraph = linear struct {
                     let other = *(self.resolved.get((run.start + *earlier) as usize) ?? break)
                     if other.target.same(&found.target) { continue }
                     let d = conflicting_import(self.messages, found.span, other.span, name, false)
-                    self.pending.push(Pending {
+                    out.push(Pending {
                         module: id.raw(),
                         at_import: i,
                         once: None,
@@ -1314,21 +1451,33 @@ pub const ModuleGraph = linear struct {
     }
 }
 
-// The key of an unordered pair of paths, for reporting a clash once.
-fn pair_key(a: []u8, b: []u8) u64 {
-    var h = SipHash13.init(1, 2)
-    let (lo, hi) = if mem.compare(u8, a, b) == .Less { (a, b) } else { (b, a) }
-    h.update(lo)
-    h.update(&[0])
-    h.update(hi)
-    h.finish()
+// The rank of a module in `ranks` (one that has none ranks first; `finish` never sorts one).
+fn rank_of(ranks: []?u32, module: u32) u32 {
+    let slot = ranks.get(module as usize) ?? return 0
+    *slot ?? 0
 }
 
-// The key of a module path, for reporting a shadowed module once.
-fn path_key(path: []u8) u64 {
-    var h = SipHash13.init(3, 4)
-    h.update(path)
-    h.finish()
+// The span of an import, the span of the name it binds and that name (the alias, else the last
+// name of a plain path; `None` for a glob and a relative import).
+fn import_site(@noescape index: &FileIndex, @noescape syn: Syntax, found: &Import) Stop!(
+    Span,
+    Span,
+    ?Sym,
+) {
+    let item = syn.items().get(found.item.raw() as usize) ?? return Err(.Bug)
+    var bound: ?Sym = found.alias
+    var bound_tok = found.alias_tok
+    if found.alias is None and found.form == .Path {
+        let path = index.import_path(found)
+        if path.get(path.len - 1) is Some(last) {
+            bound = Some(last.name)
+            bound_tok = last.tok
+        }
+    }
+    let bound_span = syn.token_span(
+        Tok.try_from(item.first_tok.raw() + bound_tok) ?? item.first_tok,
+    )
+    Ok((syn.span(item.root), bound_span, bound))
 }
 
 // True when `names` holds `name`.
@@ -1340,28 +1489,3 @@ fn contains(names: [][]u8, name: []u8) bool {
 }
 
 fn module_before(graph: &ModuleGraph, a: &ModuleId, b: &ModuleId) bool { graph.before(*a, *b) }
-
-// The pieces of `text` between the bytes `sep`, in order; the empty text gives none.
-fn pieces(text: []u8, sep: u8) Pieces { Pieces { rest: text, sep, done: text.len == 0 } }
-
-// The iterator of `pieces`.
-const Pieces = struct {
-    rest: []u8,
-    sep: u8,
-    done: bool,
-
-    fn next(self: &mut Pieces) ?[]u8 {
-        if self.done { return None }
-        match mem.index_of(u8, self.rest, self.sep) {
-            Some(at) => {
-                let piece = self.rest.slice(0, at) ?? ""
-                self.rest = self.rest.slice(at + 1, self.rest.len) ?? ""
-                Some(piece)
-            },
-            None => {
-                self.done = true
-                Some(self.rest)
-            },
-        }
-    }
-}

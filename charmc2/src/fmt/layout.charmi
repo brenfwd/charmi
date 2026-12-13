@@ -1,0 +1,527 @@
+// fmt.layout: a document laid out against the line width.
+//
+// Exports, each imported by name (`import fmt.layout.layout`): `layout`.
+//
+// The printer walks the document with an explicit stack of (indentation, mode, part), the mode
+// being whether the innermost enclosing group is flat or broken.  A group met in broken mode is
+// printed flat when it fits: when its flat width, followed by the parts after it up to the first
+// line that breaks, fits in the width minus the column.  "The parts after it" are the rest of
+// the stack, each in its own mode; a group among them that is not hard counts as broken when its
+// parent is, so the measure stops at its first line.  The measure gives up as soon as the
+// remaining width is spent, so it reads at most a line's worth of parts, and a flat part that
+// spans no lines counts as its flat width without being read: layout is linear in the size of
+// the document but for `Choice`, which measures its first alternative.  A flat part that spans
+// no lines is printed by a loop of its own (`flat_run`) that has nothing to decide.
+//
+// Width is counted in code points.  A trailing comment does not count: it is kept until the line
+// ends and then printed at the column it had in the source when that is at least two columns
+// past the code and inside the width, else two spaces after the code.  The code's end counts the
+// spaces already printed, so `} ` before a comment that forced `else` to the next line puts the
+// comment three columns after the brace.  Trailing spaces are never printed.
+
+import fmt.doc.Break
+import fmt.doc.Doc
+import fmt.doc.DocId
+import fmt.doc.INDENT
+import fmt.doc.Pair
+import fmt.doc.Part
+import fmt.doc.Trailing
+import fmt.doc.Verbatim
+import fmt.doc.text_width
+import std.testing
+
+const Mode = enum { Flat, Broken }
+
+// The room the printer's stacks start with.
+const STACK: usize = 256
+
+// Indentation is written from this, a run at a time.
+const SPACES: []u8 = "                                                                "
+
+const Cmd = struct {
+    indent: u32,
+    mode: Mode,
+    doc: DocId,
+    // True inside the chosen first alternative of a `Hug`: what follows a group there is
+    // measured flat, as the alternative itself was.
+    hugged: bool = false,
+    // True while measuring what follows the part being decided.
+    rest: bool = false,
+
+    // This command for another part.
+    fn with_doc(self: Cmd, doc: DocId) Cmd {
+        var cmd = self
+        cmd.doc = doc
+        cmd
+    }
+}
+
+const Printer = linear struct {
+    doc: &Doc,
+    out: &mut List(u8),
+    width: u32,
+    column: u32,
+    // True when the current line holds more than its indentation.
+    started: bool,
+    // The length of `out` up to the end of the last text that is not only spaces: trimming the
+    // end of a line stops there, so a raw string line keeps its trailing spaces.
+    kept: usize,
+    cmds: List(Cmd),
+    measure: List(Cmd),
+    // The parts left to print of a flat part (`flat_run`).
+    flat: List(DocId),
+    pending: List(Trailing),
+
+    fn deinit(self: Printer) void {
+        let Printer {
+            doc: _,
+            out: _,
+            width: _,
+            column: _,
+            started: _,
+            kept: _,
+            cmds,
+            measure,
+            flat,
+            pending,
+        } = self
+        cmds.deinit()
+        measure.deinit()
+        flat.deinit()
+        pending.deinit()
+    }
+
+    fn put(self: &mut Printer, bytes: []u8) AllocError!void {
+        self.put_sized(bytes, text_width(bytes))
+    }
+
+    // `put` of bytes whose width is known.
+    fn put_sized(self: &mut Printer, bytes: []u8, width: u32) AllocError!void {
+        self.out.extend_from_slice(bytes)?
+        self.column += width
+        // A text that is not only spaces is kept whole, its trailing spaces too.
+        if bytes.len > 0 and (bytes[0] != b' ' or not is_spaces(bytes)) {
+            self.started = true
+            self.kept = self.out.len()
+        }
+        Ok()
+    }
+
+    // Text of the document: after a trailing comment it starts a new line, without its leading
+    // spaces, since nothing may follow the comment.
+    fn text(self: &mut Printer, indent: u32, bytes: []u8) AllocError!void {
+        if self.pending.is_empty() { return self.put(bytes) }
+        var lead: usize = 0
+        while lead < bytes.len and *(bytes.get(lead) ?? &0) == b' ' { lead += 1 }
+        if lead == bytes.len { return self.put(bytes) }
+        self.newline(indent)?
+        self.put(bytes.slice(lead, bytes.len) ?? bytes)
+    }
+
+    fn spaces(self: &mut Printer, n: u32) AllocError!void {
+        var left = n as usize
+        while left > 0 {
+            let chunk = if left < SPACES.len { left } else { SPACES.len }
+            self.out.extend_from_slice(SPACES.slice(0, chunk) ?? "")?
+            left -= chunk
+        }
+        self.column += n
+        Ok()
+    }
+
+    // Drops the spaces at the end of the output's last line.
+    fn trim(self: &mut Printer) void {
+        while self.out.len() > self.kept and self.out.last() is Some(last) and *last == b' ' {
+            _ = self.out.pop()
+            if self.column > 0 { self.column -= 1 }
+        }
+    }
+
+    // Prints the comments kept for the end of this line.
+    fn flush_comments(self: &mut Printer) AllocError!void {
+        var i: usize = 0
+        while i < self.pending.len() {
+            let comment = *(self.pending.get(i) ?? break)
+            i += 1
+            let fits = comment.column + text_width(comment.text) <= self.width
+            let at = if comment.column >= self.column + 2 and fits {
+                comment.column
+            } else {
+                self.column + 2
+            }
+            self.trim()
+            self.spaces(at - self.column)?
+            self.put(comment.text)?
+        }
+        self.pending.clear()
+        Ok()
+    }
+
+    fn newline(self: &mut Printer, indent: u32) AllocError!void {
+        self.flush_comments()?
+        self.trim()
+        self.out.push(b'\n')?
+        self.column = 0
+        self.started = false
+        self.spaces(indent)
+    }
+
+    // A newline unless the line holds only indentation, which is then made `indent`.
+    fn fresh(self: &mut Printer, indent: u32) AllocError!void {
+        if self.started or not self.pending.is_empty() { return self.newline(indent) }
+        self.trim()
+        self.spaces(indent)
+    }
+
+    fn blank_line(self: &mut Printer, indent: u32) AllocError!void {
+        self.flush_comments()?
+        self.trim()
+        self.out.push(b'\n')?
+        self.column = 0
+        self.newline(indent)
+    }
+
+    fn line(self: &mut Printer, cmd: Cmd, kind: Break) AllocError!void {
+        match kind {
+            .Hard => self.newline(cmd.indent),
+            .Blank => self.blank_line(cmd.indent),
+            .Fresh => self.fresh(cmd.indent),
+            .Soft | .Space => match cmd.mode {
+                .Broken => self.newline(cmd.indent),
+                .Flat => if kind == .Space { self.spaces(1) } else { Ok() },
+            },
+        }
+    }
+
+    fn verbatim(self: &mut Printer, indent: u32, lines: Verbatim) AllocError!void {
+        var start: usize = 0
+        var first = true
+        while start <= lines.text.len {
+            var end = start
+            while end < lines.text.len and *(lines.text.get(end) ?? &0) != b'\n' { end += 1 }
+            let row = lines.text.slice(start, end) ?? ""
+            if first {
+                self.put(row)?
+            } else {
+                self.out.push(b'\n')?
+                self.column = 0
+                self.shifted(indent, lines.anchor, row)?
+            }
+            first = false
+            start = end + 1
+        }
+        Ok()
+    }
+
+    // A later line of a `Verbatim`, moved by the indentation it is printed at minus its anchor.
+    fn shifted(self: &mut Printer, indent: u32, anchor: ?u32, row: []u8) AllocError!void {
+        let base = anchor ?? return self.put(row)
+        var lead: u32 = 0
+        while lead < row.len.truncate(u32) and *(row.get(lead as usize) ?? &0) == b' ' { lead += 1 }
+        if lead as usize == row.len { return Ok() }
+        let moved = if lead + indent >= base { lead + indent - base } else { 0 }
+        self.spaces(moved)?
+        self.put(row.slice(lead as usize, row.len) ?? "")
+    }
+
+    // The next command of a measure: from the measure's own stack, then from the printer's
+    // stack below `rest`.
+    fn next_measured(self: &mut Printer, rest: &mut usize) ?Cmd {
+        if self.measure.pop() is Some(top) { return Some(top) }
+        if *rest == 0 { return None }
+        *rest -= 1
+        var cmd = *(self.cmds.get(*rest)?)
+        cmd.rest = true
+        Some(cmd)
+    }
+
+    // True when `next`, then the commands left on the stack, fit before the first broken line.
+    // In `next` a group is measured in the mode it is given; after it, flat.
+    fn fits(self: &mut Printer, next: Cmd) AllocError!bool {
+        var left: i64 = self.width as i64 - self.column as i64
+        var rest = self.cmds.len()
+        self.measure.clear()
+        self.measure.push(next)?
+        while left >= 0 {
+            let cmd = self.next_measured(&mut rest) ?? return Ok(true)
+            // A flat part on one line takes its flat width, known since it was made.
+            if cmd.mode == .Flat and not self.doc.spans_lines(cmd.doc) {
+                left -= self.doc.width(cmd.doc) as i64
+                continue
+            }
+            let part = self.doc.part(cmd.doc)
+            if open(self.doc, cmd, part, &mut self.measure)? { continue }
+            match part {
+                .Group(child) => {
+                    var inner = cmd.with_doc(child)
+                    if self.doc.is_hard(cmd.doc) { inner.mode = .Broken }
+                    self.measure.push(inner)?
+                },
+                .Choice(pair) | .Hug(pair) | .Either(pair) => self.measure.push(
+                    measured(cmd, pair),
+                )?,
+                _ => if self.measure_leaf(cmd, &mut left) is Some(answer) { return Ok(answer) },
+            }
+        }
+        Ok(false)
+    }
+
+    // Takes the room of a text, a comment, verbatim lines or a line break from `left`;
+    // `Some(answer)` when the measure ends there.
+    fn measure_leaf(self: &Printer, cmd: Cmd, left: &mut i64) ?bool {
+        match self.doc.part(cmd.doc) {
+            .Text(_) | .Comment(_) => { *left -= self.doc.width(cmd.doc) as i64 },
+            .Lines(_) => {
+                *left -= self.doc.width(cmd.doc) as i64
+                if self.doc.is_hard(cmd.doc) { return Some(*left >= 0) }
+            },
+            .Line(kind) => {
+                if kind != .Soft and kind != .Space or cmd.mode == .Broken { return Some(true) }
+                if kind == .Space { *left -= 1 }
+            },
+            _ => {},
+        }
+        None
+    }
+
+    fn group(self: &mut Printer, cmd: Cmd, child: DocId) AllocError!void {
+        let flat = Cmd { indent: cmd.indent, mode: .Flat, doc: child, hugged: cmd.hugged }
+        let hard = self.doc.is_hard(cmd.doc)
+        if cmd.mode == .Flat and not hard { return self.cmds.push(flat) }
+        if not hard and self.fits(flat)? { return self.cmds.push(flat) }
+        self.cmds.push(Cmd { indent: cmd.indent, mode: .Broken, doc: child, hugged: cmd.hugged })
+    }
+
+    fn either(self: &mut Printer, cmd: Cmd, a: DocId, b: DocId) AllocError!void {
+        let flat = Cmd { indent: cmd.indent, mode: .Flat, doc: a, hugged: cmd.hugged }
+        let doc = if cmd.mode == .Flat or self.fits(flat)? { a } else { b }
+        self.cmds.push(Cmd { indent: cmd.indent, mode: cmd.mode, doc, hugged: cmd.hugged })
+    }
+
+    fn choice(self: &mut Printer, cmd: Cmd, a: DocId, b: DocId, hug: bool) AllocError!void {
+        let hugged = cmd.hugged or hug
+        if cmd.mode == .Flat {
+            return self.cmds.push(Cmd { indent: cmd.indent, mode: .Flat, doc: a, hugged })
+        }
+        let first = Cmd { indent: cmd.indent, mode: .Broken, doc: a, hugged }
+        if self.fits(first)? { return self.cmds.push(first) }
+        self.cmds.push(Cmd { indent: cmd.indent, mode: .Broken, doc: b, hugged: cmd.hugged })
+    }
+
+    // Prints `root`, a part that is flat and spans no lines, with nothing left to decide: no
+    // line in it breaks, and it holds no comment.
+    fn flat_run(self: &mut Printer, root: DocId) AllocError!void {
+        self.flat.clear()
+        self.flat.push(root)?
+        while self.flat.pop() is Some(id) {
+            let (part, width) = self.doc.sized(id)
+            match part {
+                .Text(bytes) => self.put_sized(bytes, width)?,
+                .Lines(n) => self.put_sized(self.doc.lines_at(n).text, width)?,
+                .Line(kind) => if kind == .Space { self.spaces(1)? },
+                .Group(child) | .Indent(child) | .Flat(child) => self.flat.push(child)?,
+                .IfBroken(pair) => self.flat.push(pair.b)?,
+                .Choice(pair) | .Hug(pair) | .Either(pair) => self.flat.push(pair.a)?,
+                .Concat(span) => {
+                    var i = span.len
+                    while i > 0 {
+                        i -= 1
+                        self.flat.push(self.doc.run_at(span.first + i))?
+                    }
+                },
+                .Comment(n) => self.pending.push(self.doc.comment_at(n))?,
+            }
+        }
+        Ok()
+    }
+
+    fn step(self: &mut Printer, cmd: Cmd) AllocError!void {
+        // After a trailing comment the next text starts a line at the command's indentation,
+        // which only the general walk tracks.
+        if cmd.mode == .Flat and self.pending.is_empty() and not self.doc.spans_lines(cmd.doc) {
+            return self.flat_run(cmd.doc)
+        }
+        let part = self.doc.part(cmd.doc)
+        if open(self.doc, cmd, part, &mut self.cmds)? { return Ok() }
+        match part {
+            .Text(bytes) => {
+                if self.pending.is_empty() { return self.put_sized(bytes, self.doc.width(cmd.doc)) }
+                self.text(cmd.indent, bytes)
+            },
+            .Lines(n) => self.verbatim(cmd.indent, self.doc.lines_at(n)),
+            .Line(kind) => self.line(cmd, kind),
+            .Comment(n) => self.pending.push(self.doc.comment_at(n)),
+            .Group(child) => self.group(cmd, child),
+            .Choice(pair) => self.choice(cmd, pair.a, pair.b, false),
+            .Hug(pair) => self.choice(cmd, pair.a, pair.b, true),
+            .Either(pair) => self.either(cmd, pair.a, pair.b),
+            .Indent(_) | .Concat(_) | .IfBroken(_) | .Flat(_) => Ok(),
+        }
+    }
+}
+
+fn is_spaces(bytes: []u8) bool {
+    for b in bytes {
+        if b != b' ' { return false }
+    }
+    true
+}
+
+// The alternative of a choice a measure follows: the first one flat in a flat part, and after
+// the part being decided inside a hug; else the second.
+fn measured(cmd: Cmd, pair: Pair) Cmd {
+    let flat = cmd.mode == .Flat or cmd.rest and cmd.hugged
+    var inner = cmd.with_doc(if flat { pair.a } else { pair.b })
+    if flat { inner.mode = .Flat }
+    inner
+}
+
+// Pushes the children of `part` (of `cmd`) onto `into`, the first child on top, when it is an
+// `Indent`, a `Concat`, an `IfBroken` or a `Flat`; false for a part of another kind.
+fn open(doc: &Doc, cmd: Cmd, part: Part, into: &mut List(Cmd)) AllocError!bool {
+    match part {
+        .Indent(child) => {
+            var inner = cmd.with_doc(child)
+            inner.indent += INDENT
+            into.push(inner)?
+        },
+        .Concat(span) => {
+            var i = span.len
+            while i > 0 {
+                i -= 1
+                into.push(cmd.with_doc(doc.run_at(span.first + i)))?
+            }
+        },
+        .IfBroken(pair) => into.push(
+            cmd.with_doc(if cmd.mode == .Broken { pair.a } else { pair.b }),
+        )?,
+        .Flat(child) => {
+            var inner = cmd.with_doc(child)
+            inner.mode = .Flat
+            into.push(inner)?
+        },
+        .Text(_) |
+            .Line(_) |
+            .Group(_) |
+            .Comment(_) |
+            .Lines(_) |
+            .Choice(_) |
+            .Hug(_) |
+            .Either(_) => {
+            return Ok(false)
+        },
+    }
+    Ok(true)
+}
+
+/// Appends `root` laid out against `width` columns to `out`; temporary memory comes from
+/// `alloc`.
+pub fn layout(
+    alloc: Allocator,
+    doc: &Doc,
+    root: DocId,
+    width: u32,
+    out: &mut List(u8),
+) AllocError!void {
+    var printer = Printer {
+        doc,
+        out,
+        width,
+        column: 0,
+        started: false,
+        kept: 0,
+        cmds: List(Cmd).init(alloc),
+        measure: List(Cmd).init(alloc),
+        flat: List(DocId).init(alloc),
+        pending: List(Trailing).init(alloc),
+    }
+    let result = run(&mut printer, root)
+    printer.deinit()
+    result
+}
+
+fn run(printer: &mut Printer, root: DocId) AllocError!void {
+    printer.cmds.reserve(STACK)?
+    printer.measure.reserve(STACK)?
+    printer.flat.reserve(STACK)?
+    printer.cmds.push(Cmd { indent: 0, mode: .Broken, doc: root })?
+    while printer.cmds.pop() is Some(cmd) { printer.step(cmd)? }
+    printer.flush_comments()?
+    printer.trim()
+    Ok()
+}
+
+// Lays out `root` at `width` and compares with `want`.
+fn expect_layout(alloc: Allocator, doc: &Doc, root: DocId, width: u32, want: []u8) !void {
+    defer var out = List(u8).init(alloc)
+    layout(alloc, doc, root, width, &mut out)?
+    if out.as_slice() != want { return Err(testing.fail(out.as_slice())) }
+}
+
+// `f(` args `)` as a list group: `Soft`, args joined by `,` `Space`, a broken trailing comma.
+fn call(doc: &mut Doc, name: []u8, args: []DocId) AllocError!DocId {
+    let inner = doc.mark()
+    doc.push_line(.Soft)?
+    for (i, arg) in args.enumerate() {
+        if i > 0 {
+            doc.push_text(",")?
+            doc.push_line(.Space)?
+        }
+        doc.push(arg)?
+    }
+    let comma = doc.text(",")?
+    let none = doc.empty()
+    let trailing = doc.if_broken(comma, none)?
+    doc.push(trailing)?
+    let body = doc.concat_from(inner)?
+    let indented = doc.indent(body)?
+    let outer = doc.mark()
+    doc.push_text(name)?
+    doc.push_text("(")?
+    doc.push(indented)?
+    doc.push_line(.Soft)?
+    doc.push_text(")")?
+    let all = doc.concat_from(outer)?
+    doc.group(all)
+}
+
+test "a group is flat when it fits, broken with a trailing comma when not" (alloc: Allocator) {
+    defer var doc = Doc.init(alloc)?
+    let a = doc.text("alpha")?
+    let b = doc.text("beta")?
+    let g = call(&mut doc, "f", &[a, b])?
+    expect_layout(alloc, &doc, g, 20, "f(alpha, beta)")?
+    expect_layout(alloc, &doc, g, 13, "f(\n    alpha,\n    beta,\n)")?
+}
+
+test "the text after a group counts toward its fit" (alloc: Allocator) {
+    defer var doc = Doc.init(alloc)?
+    let a = doc.text("alpha")?
+    let g = call(&mut doc, "f", &[a])?
+    let brace = doc.text(" {")?
+    let all = doc.concat(&[g, brace])?
+    expect_layout(alloc, &doc, all, 10, "f(alpha) {")?
+    expect_layout(alloc, &doc, all, 9, "f(\n    alpha,\n) {")?
+}
+
+test "a trailing comment keeps its column when it can, else two spaces" (alloc: Allocator) {
+    defer var doc = Doc.init(alloc)?
+    let a = doc.text("g(a)")?
+    let far = doc.comment("// c", 10)?
+    let hard = doc.line(.Hard)?
+    let b = doc.text("g(b)")?
+    let near = doc.comment("// d", 5)?
+    let all = doc.concat(&[a, far, hard, b, near])?
+    expect_layout(alloc, &doc, all, 100, "g(a)      // c\ng(b)  // d")?
+}
+
+test "verbatim lines move with the indentation" (alloc: Allocator) {
+    defer var doc = Doc.init(alloc)?
+    let head = doc.text("x = ")?
+    let raw = doc.lines("{\n      a\n    }", Some(0))?
+    let body = doc.concat(&[head, raw])?
+    let hard = doc.line(.Hard)?
+    let inner = doc.concat(&[hard, body])?
+    let deeper = doc.indent(inner)?
+    expect_layout(alloc, &doc, deeper, 100, "\n    x = {\n          a\n        }")?
+}

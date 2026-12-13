@@ -1,0 +1,206 @@
+// sema.queries.signature: what a function's head says.
+//
+// Exports, each imported by name (`import sema.queries.signature.Signature`): `Signature`,
+// `FnSig`, `Param`, `ResultForm`, `save_sig`, `load_sig`, `feed_sig`.
+//
+// A function's parameters (name, type, compile-time, the `@noescape` promise, whether it has a
+// default), its result (with the marks for an inferred error set and an `impl fn` result), its
+// calling convention and whether it is a macro, `extern`, `unsafe`, or has a body.  What depends
+// on a compile-time parameter is `None` here and resolved by `instance`.  Other attributes are
+// read through `attributes`, a plain function over `item_head`.  It reads `item_head`, `lookup`,
+// `member`, `type_of_decl` and `const_value` (types written with constants), never a body: an
+// edit inside the function leaves it green, and its callers with it.  `.Value`: a type in the
+// head may run the interpreter.  The fingerprint is all of it by names and stable hashes.  On a
+// cycle (a parameter's type that needs this signature): every type is `ERROR`.
+
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.sym.Sym
+import sema.queries.cycles.report_cycle
+import sema.queries.host.Host
+import sema.queries.item_head.load_decl_key
+import sema.queries.key.DeclKey
+import sema.queries.stable.Feed
+import sema.queries.stable.Loader
+import sema.queries.stable.Saver
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Store
+import types.key.CallConv
+import types.key.ERROR
+import types.key.Escape
+import types.key.TypeId
+
+/// A parameter of a function.
+pub const Param = struct {
+    /// `None` for `_`.
+    pub name: ?Sym,
+    /// `None` when it depends on a compile-time parameter.
+    pub ty: ?TypeId,
+    pub is_comptime: bool,
+    /// The `@noescape` promise.
+    pub escape: Escape,
+    /// It has a default: `const_value(item, .Default(N))` for parameter N.
+    pub has_default: bool,
+}
+
+/// The form of a function's result.
+pub const ResultForm = enum(u8) {
+    /// `T`, or `E!T` with a named set.
+    Plain = 0,
+    /// `!T`: the error set is inferred from the body (`error_set`).
+    InferredSet = 1,
+    /// `impl fn(..) R`: the body's closure type.
+    Impl = 2,
+}
+
+/// What a function's head says.  The slices are in session memory.
+pub const FnSig = struct {
+    pub params: []Param,
+    /// `None` when it depends on a compile-time parameter or on the body (`impl`).
+    pub result: ?TypeId,
+    pub form: ResultForm,
+    pub conv: CallConv,
+    /// A C function that takes further arguments (`...`).
+    pub variadic: bool,
+    pub is_macro: bool,
+    pub is_extern: bool,
+    pub is_unsafe: bool,
+    pub has_body: bool,
+
+    /// The signature of a function whose head failed: every parameter's type is `ERROR`.
+    pub fn failed(params: []Param) FnSig {
+        FnSig {
+            params,
+            result: Some(ERROR),
+            form: .Plain,
+            conv: .Charmi,
+            variadic: false,
+            is_macro: false,
+            is_extern: false,
+            is_unsafe: false,
+            has_body: true,
+        }
+    }
+}
+
+/// The head of a function.
+pub const Signature = struct {
+    pub const Key = DeclKey
+    pub const Result = FnSig
+    pub const NAME: []u8 = "signature"
+    pub const SLOT: usize = 7
+    pub const STORE: Store = .Value
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(host: &Host, result: &FnSig) Fingerprint {
+        var h = Hasher.init()
+        feed_sig(&Feed.init(host), &mut h, result)
+        h.finish()
+    }
+
+    pub fn save_key(host: &Host, ctx: &Ctx, key: &DeclKey, out: &mut List(u8)) Stop!void {
+        Saver.init(host, ctx).decl(out, key.id)
+    }
+
+    pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?DeclKey {
+        load_decl_key(host, ctx, bytes)
+    }
+
+    pub fn recover(db: &Db(Host), key: &DeclKey, cycle: &Cycle) Stop!FnSig {
+        _ = key
+        report_cycle(db, cycle)?
+        Ok(FnSig.failed(&[]))
+    }
+
+    pub fn save(host: &Host, ctx: &Ctx, result: &FnSig, out: &mut List(u8)) Stop!void {
+        save_sig(&Saver.init(host, ctx), out, result)
+    }
+
+    pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!FnSig {
+        var loader = Loader.init(db.host(), ctx, bytes)
+        let sig = load_sig(&mut loader, db.keep())?
+        loader.finish()?
+        Ok(sig)
+    }
+}
+
+// The bits of a signature's flags, in the order `save_sig` packs them.
+const VARIADIC: u8 = 1
+const MACRO: u8 = 2
+const EXTERN: u8 = 4
+const UNSAFE: u8 = 8
+const HAS_BODY: u8 = 16
+
+fn flags_of(sig: &FnSig) u8 {
+    var bits: u8 = 0
+    if sig.variadic { bits |= VARIADIC }
+    if sig.is_macro { bits |= MACRO }
+    if sig.is_extern { bits |= EXTERN }
+    if sig.is_unsafe { bits |= UNSAFE }
+    if sig.has_body { bits |= HAS_BODY }
+    bits
+}
+
+/// Puts a signature into a fingerprint.
+pub fn feed_sig(feed: &Feed, h: &mut Hasher, sig: &FnSig) void {
+    h.update_u64(sig.params.len as u64)
+    for param in sig.params {
+        feed.opt_sym(h, param.name)
+        feed.opt_ty(h, param.ty)
+        h.update_bool(param.is_comptime)
+        h.update_u8(param.escape as u8)
+        h.update_bool(param.has_default)
+    }
+    feed.opt_ty(h, sig.result)
+    h.update_u8(sig.form as u8)
+    h.update_u8(sig.conv as u8)
+    h.update_u8(flags_of(sig))
+}
+
+/// Writes a signature.
+pub fn save_sig(saver: &Saver, out: &mut List(u8), sig: &FnSig) Stop!void {
+    saver.length(out, sig.params.len)?
+    for param in sig.params {
+        saver.opt_sym(out, param.name)?
+        saver.opt_ty(out, param.ty)?
+        saver.flag(out, param.is_comptime)?
+        saver.byte(out, param.escape as u8)?
+        saver.flag(out, param.has_default)?
+    }
+    saver.opt_ty(out, sig.result)?
+    saver.byte(out, sig.form as u8)?
+    saver.byte(out, sig.conv as u8)?
+    saver.byte(out, flags_of(sig))
+}
+
+/// Reads a signature `save_sig` wrote; its slices in `keep`.
+pub fn load_sig(loader: &mut Loader, keep: Allocator) Stop!FnSig {
+    var params = List(Param).init(keep)
+    errdefer params.deinit()
+    for _ in 0..loader.length()? {
+        let name = loader.opt_sym()?
+        let ty = loader.opt_ty()?
+        let is_comptime = loader.flag()?
+        let escape = Escape.try_from(loader.byte()? as u32) ?? return Err(.Bug)
+        let has_default = loader.flag()?
+        params.push(Param { name, ty, is_comptime, escape, has_default })?
+    }
+    let result = loader.opt_ty()?
+    let form = ResultForm.try_from(loader.byte()?) ?? return Err(.Bug)
+    let conv = CallConv.try_from(loader.byte()?) ?? return Err(.Bug)
+    let bits = loader.byte()?
+    Ok(FnSig {
+        params: params.leak(),
+        result,
+        form,
+        conv,
+        variadic: bits & VARIADIC != 0,
+        is_macro: bits & MACRO != 0,
+        is_extern: bits & EXTERN != 0,
+        is_unsafe: bits & UNSAFE != 0,
+        has_body: bits & HAS_BODY != 0,
+    })
+}

@@ -1,6 +1,14 @@
 # sema/closure/: closures and function values
 
-Layer 5.  Depends on: layers 0-4, `sema/tt`, `sema/body`.  Milestone 3.
+Layer 5.  Depends on: layers 0-4, `sema/ctx`, `sema/tt`, `sema/queries`.  Milestone 3.  It is below `body/`: it
+checks a closure's body back through `cx.block` inside a body frame of its own (`cx.enter_body` / `leave_body`)
+and records captures in that frame.
+
+## Surface for `body/`
+
+`closure(cx, at, want) NodeId` (a literal: the `Aggregate(Closure)` with its body made by `cx.closure_body`),
+`call_value(cx, at, callee, want) NodeId`, `coerce_fn(cx, node, want) ?NodeId` (the function rows of `body/`'s
+coercion table), `pipeline(cx, at, want) NodeId` (`|>`), each taking `cx: &mut sema.ctx.cx.Cx`.
 Specification: section 3.10 and the closure rules of chapter 4; inventory sections 3.10 and 5.7.
 
 ## Owns

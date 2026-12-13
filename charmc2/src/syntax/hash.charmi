@@ -9,6 +9,11 @@
 // hash, and an edit inside one item changes only that item's.  A brace group is hashed by the
 // tokens inside it, so the layout inside a macro's argument does not count either.
 //
+// Nor do the tokens the formatter may add or drop without changing what the item says: a comma
+// right before a closing `)`, `]` or `}`, a comma right after a `}` (between match arms), a
+// comma directly inside the braces of an `interface` or an `extern` block (between members),
+// and empty captures `||` after `fn`.
+//
 // `head_hash` and `body_hash` split one declaration (a function, a constant, a test, a closure, a
 // type body; top-level or nested) by the same rules.  The body is the block of a function, test or
 // closure, or the initializer of a constant whose value is not a type body; the head is the rest
@@ -26,6 +31,7 @@ import std.testing
 import syntax.lexer.GroupTokens
 import syntax.testkit.with_syntax
 import syntax.token.Tok
+import syntax.token.TokenKind
 import syntax.tree.Item
 import syntax.tree.ItemId
 import syntax.tree.Node
@@ -53,6 +59,53 @@ fn hash_group(syn: &Syntax, tok: Tok, raw: bool, hasher: &mut Hasher) void {
     }
 }
 
+// Where a walk over an item's tokens is: the bracket depth, and the depth of the outermost
+// `interface` or `extern` body it is in.
+const Nesting = struct {
+    depth: u32 = 0,
+    body: ?u32 = None,
+    // True after `interface` or `extern` (and its ABI string) until the `{` of the body.
+    opening: bool = false,
+
+    // Steps over `kind`; true when it is a comma directly in a member body.
+    fn step(self: &mut Nesting, kind: TokenKind) bool {
+        let member_comma = kind == .Comma and self.body == Some(self.depth)
+        match kind {
+            .KwInterface | .KwExtern => { self.opening = true },
+            .LBrace => {
+                self.depth += 1
+                if self.opening and self.body == None { self.body = Some(self.depth) }
+                self.opening = false
+            },
+            .LParen | .LBracket => {
+                self.depth += 1
+                self.opening = false
+            },
+            .RParen | .RBracket | .RBrace => {
+                if self.body == Some(self.depth) { self.body = None }
+                if self.depth > 0 { self.depth -= 1 }
+            },
+            .Str => {},
+            _ => { self.opening = false },
+        }
+        member_comma
+    }
+}
+
+// True for a token the formatter may add or drop (see the module comment) other than a member
+// comma; `has_prev` says a token of the item comes before it.
+fn is_layout(syn: &Syntax, tok: Tok, has_prev: bool) bool {
+    let prev = if has_prev { syn.token_kind(tok_of(tok.raw() - 1)) } else { .Eof }
+    match syn.token_kind(tok) {
+        .Comma => {
+            let next = syn.token_kind(tok_of(tok.raw() + 1))
+            next is .RParen | .RBracket | .RBrace or prev == .RBrace
+        },
+        .PipePipe => prev == .KwFn,
+        _ => false,
+    }
+}
+
 // One token: its kind and its text, or a group's tokens.
 fn hash_token(syn: &Syntax, tok: Tok, hasher: &mut Hasher) void {
     let kind = syn.token_kind(tok)
@@ -68,8 +121,12 @@ fn hash_token(syn: &Syntax, tok: Tok, hasher: &mut Hasher) void {
 pub fn item_hash(syn: Syntax, item: ItemId) Fingerprint {
     var hasher = Hasher.init()
     let found = item_of(&syn, item) ?? return hasher.finish()
+    var nesting = Nesting {}
     for raw in found.first_tok.raw()..found.last_tok.raw() + 1 {
-        hash_token(&syn, tok_of(raw), &mut hasher)
+        let tok = tok_of(raw)
+        let member_comma = nesting.step(syn.token_kind(tok))
+        if member_comma or is_layout(&syn, tok, raw > found.first_tok.raw()) { continue }
+        hash_token(&syn, tok, &mut hasher)
     }
     hasher.finish()
 }
@@ -216,30 +273,6 @@ fn hashes(alloc: Allocator, source: []u8, out: &mut [2]Fingerprint) !void {
     })
 }
 
-test "layout and comments change no item hash; a doc comment changes the doc hash only" (
-    alloc: Allocator,
-) {
-    let zero = Hasher.init().finish()
-    var plain: [_]Fingerprint = [zero, zero]
-    var spread: [_]Fingerprint = [zero, zero]
-    var documented: [_]Fingerprint = [zero, zero]
-    var changed: [_]Fingerprint = [zero, zero]
-    hashes(alloc, "fn f(a: i32) i32 { g({ a + 1 }) + t { x y } }", &mut plain)?
-    hashes(
-        alloc,
-        "// note\nfn f(\n    a: i32  // the input\n) i32 {\n    g({ a  +  1 })\n        + t {\n  x  y }\n}\n",
-        &mut spread,
-    )?
-    hashes(alloc, "/// Adds.\nfn f(a: i32) i32 { g({ a + 1 }) + t { x y } }", &mut documented)?
-    hashes(alloc, "fn f(a: i32) i32 { g({ a + 2 }) + t { x y } }", &mut changed)?
-    expect not plain[0].eql(&zero)
-    expect plain[0].eql(&spread[0])
-    expect plain[1].eql(&spread[1])
-    expect plain[0].eql(&documented[0])
-    expect not plain[1].eql(&documented[1])
-    expect not plain[0].eql(&changed[0])
-}
-
 // The head and body hashes of every declaration of `source` whose name or keyword starts at a
 // line's first column, in order, after the first top-level item.
 fn split_hashes(alloc: Allocator, source: []u8, out: &mut List(Fingerprint)) !void {
@@ -291,4 +324,42 @@ test "an edit in one method's body changes that body hash only" (alloc: Allocato
     expect not same_at(&one, &three, 0)
     expect not same_at(&one, &three, 3)
     expect same_at(&one, &three, 4)
+}
+
+test "layout, comments and the commas the formatter adds change no item hash; a doc comment changes the doc hash only" (
+    alloc: Allocator,
+) {
+    let zero = Hasher.init().finish()
+    var plain: [_]Fingerprint = [zero, zero]
+    var spread: [_]Fingerprint = [zero, zero]
+    var documented: [_]Fingerprint = [zero, zero]
+    var changed: [_]Fingerprint = [zero, zero]
+    hashes(alloc, "fn f(a: i32) i32 { g({ a + 1 }) + t { x y } }", &mut plain)?
+    hashes(
+        alloc,
+        "// note\nfn f(\n    a: i32  // the input\n) i32 {\n    g({ a  +  1 })\n        + t {\n  x  y }\n}\n",
+        &mut spread,
+    )?
+    hashes(alloc, "/// Adds.\nfn f(a: i32) i32 { g({ a + 1 }) + t { x y } }", &mut documented)?
+    hashes(alloc, "fn f(a: i32) i32 { g({ a + 2 }) + t { x y } }", &mut changed)?
+    var commas: [_]Fingerprint = [zero, zero]
+    var bare: [_]Fingerprint = [zero, zero]
+    hashes(
+        alloc,
+        "fn f(a: i32,) i32 { match a { 0 => {}, _ => h(fn || () {}, [1, 2,]) } }",
+        &mut commas,
+    )?
+    hashes(alloc, "fn f(a: i32) i32 { match a { 0 => {} _ => h(fn () {}, [1, 2]) } }", &mut bare)?
+    var iface: [_]Fingerprint = [zero, zero]
+    var iface_bare: [_]Fingerprint = [zero, zero]
+    hashes(alloc, "const I = interface { fn a(self: &Self) u8, Reader, }", &mut iface)?
+    hashes(alloc, "const I = interface { fn a(self: &Self) u8 Reader }", &mut iface_bare)?
+    expect not plain[0].eql(&zero)
+    expect plain[0].eql(&spread[0])
+    expect plain[1].eql(&spread[1])
+    expect plain[0].eql(&documented[0])
+    expect not plain[1].eql(&documented[1])
+    expect not plain[0].eql(&changed[0])
+    expect commas[0].eql(&bare[0])
+    expect iface[0].eql(&iface_bare[0])
 }
