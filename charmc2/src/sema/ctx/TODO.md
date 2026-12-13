@@ -45,18 +45,20 @@ anything shared (a `dyn` is neither `Send` nor `Sync`).
 
 ## Memory (decided)
 
-- Check-temporary state is a `base.ctx.Scratch` made per check over the backing allocator `Host` exposes, freed
-  when the check returns.  This directory's work adds that allocator to `Host` (`sema/queries`).
-- The tree is built in an arena `Pending` lends per check (`Pending.arena()`); `park(item, tree, arena)` takes the
-  arena with the tree, and `take` or the end of the generation frees it.  This directory's work makes that change to
-  `sema.queries.pending` with its tests; `abandon` and a failed `finish` free the arena.
+- `Cx` takes two allocators and owns neither: `scratch` (a `base.ctx.Scratch` the job makes per check and frees
+  when the check returns: frames, bindings, memos, temporary lists) and `tree` (where the tree is built).  Both
+  come from `Host.backing`, the session's thread-safe general allocator (`Send` and `Sync`), which `body/`'s first
+  part adds to `Host` (it needs the test kit, which builds the `Host`).
+- The tree is linear and owns its lists: `park(item, tree)` keeps it, `take` or the end of the generation frees
+  it.  `Pending`'s surface does not change and no arena travels with a tree (an arena and the values built in it
+  cannot move together without `unsafe`).
 - The `Job` comes from `Db.job()` (`sema/query`).
 
 ## Surface (module `sema.ctx.cx` unless named)
 
 - `Cx`: linear; one per check of one item.  `Cx.init(parts: Parts) Stop!Cx` with `Parts` = the `&Db(Host)`, the
-  item, its `ItemSyntax` and `ItemScopes`, `Mode`, the `dyn &Checker`, the `dyn &Evaluator`; the scratch and the
-  tree's arena are taken from `Host` and `Pending` by `init`.  `finish(self, main: tt.Body) Stop!Finished`
+  item and its stable key, its syntax and scopes, `Mode`, the `dyn &Checker`, the `dyn &Evaluator`, the scratch
+  and tree allocators, whether facts are recorded.  `finish(self, main: tt.Body) Stop!Finished`
   (`Finished { tree: ?Tree, buf: Buf, check: Check }`: `tree` is `None` when the check failed) and `abandon`.
 - `Expect { ty: ?TypeId, why: Why }`, `Expect.infer()`, `Expect.of(ty, why)`; `Why { site: Site, from: From }`;
   `From = Here(Origin) | Decl(Fingerprint, u32) | Nowhere`; `Site` (`Let`, `Assign`, `Arg`, `Return`, `Tail`,
@@ -77,7 +79,7 @@ anything shared (a `dyn` is neither `Send` nor `Sync`).
 - Errors: `raise(ErrorMember)`, `flows_from(Item)` (what `checked` returns).
 - Diagnostics: `report(Diagnostic)`, `diag(code, at, message) diag.Builder`, `pos(at) Pos` (an expansion's
   position maps to its call site), `mismatch(at, have, want) NodeId`, `unimplemented(what) Stop`, `failed()`.
-- Types: `pool()`, `display(ty)` (text in the arena), `copyable(ty)`, `linear(ty)`, `is_error(ty)`.
+- Types: `pool()`, `display(ty)` (text in the scratch), `copyable(ty)`, `linear(ty)`, `is_error(ty)`.
 - `Checker` (interface: `value`, `place`, `block`, `convert`, each taking `&mut Cx`), `Evaluator` (interface:
   `eval(cx, tree, ty) Stop!Evaluated`), `Evaluated` (`Value(ValueId) | Failed`), `CHECK_STACK`.
 
@@ -85,7 +87,7 @@ anything shared (a `dyn` is neither `Send` nor `Sync`).
 
 - Every recursion of checking passes through `Cx.value`, `place` or `block`; their guard (`descend`) is the one
   `@recursive` function of the checker and continues on a fresh job stack segment when its bound is reached.
-- Nothing transient outlives the check: frames, bindings and memos are in the arena; the tree in the tree's
+- Nothing transient outlives the check: frames, bindings and memos are in the scratch; the tree in the tree's
   allocator; the `Check`'s slices in `db.keep()`.
 - `ERROR` is silent: `convert` with `ERROR` on either side reports nothing; `mismatch` is the only T0001.
 - A label is placed only in this item (relative `Pos`); a type that came from another declaration is named in a

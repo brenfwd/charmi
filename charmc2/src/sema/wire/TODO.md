@@ -15,7 +15,7 @@ The one place that may import both the checker and lowering.  The directories be
   take the parked tree from `Pending` (or, when it is gone, run the check again and keep none of its diagnostics);
   lower it (`lower/`) to the item's CIR functions (its own, then one per closure; for a tree with `@in_comptime()`
   the interpreter's second set); hash each (`cir.hash.fingerprint`); collect the facts for tools when the session
-  records them (`sema.tt.facts`); free the tree and its arena.  A template's tree (`Tree.is_template()`) is lowered
+  records them (`sema.tt.facts`); free the tree.  A template's tree (`Tree.is_template()`) is lowered
   for the linear pre-check only and handed to `analysis/linearity` (L0006 at the definition); it gives no code.
 - The `Evaluator` (`sema.ctx.cx.Evaluator`): lower a compile-time region's tree, run it in `interp` with
   `comptime/`'s `Host` through the asking job's `Db`, freeze the result (`comptime/`), report failures (C0001-C0005
