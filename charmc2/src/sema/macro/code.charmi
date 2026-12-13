@@ -38,6 +38,45 @@ pub const Code = struct {
     /// The empty `Tokens`.
     pub fn empty() Code { Code { text: "", segs: &[], expr: false } }
 
+    /// The code as the bytes a frozen code value holds (`types.key.ValueKey.Code`): the length of
+    /// the text, the text, then each run as four little-endian words (`len`, `mark`, `from_call`,
+    /// `at`).  Whether it is an expression is the code type's, not the bytes'.
+    pub fn encode(self: &Code, alloc: Allocator) Stop![]u8 {
+        var out = List(u8).init(alloc)
+        errdefer out.deinit()
+        push_word(&mut out, self.text.len.truncate(u32))?
+        out.extend_from_slice(self.text)?
+        for seg in self.segs {
+            push_word(&mut out, seg.len)?
+            push_word(&mut out, seg.mark.raw())?
+            push_word(&mut out, if seg.from_call { 1 } else { 0 })?
+            push_word(&mut out, seg.at)?
+        }
+        Ok(out.leak())
+    }
+
+    /// The code that `encode` wrote, in `alloc`; `None` for bytes it did not write.
+    pub fn decode(bytes: []u8, expr: bool, alloc: Allocator) Stop!?Code {
+        let Some(text_len) = word_at(bytes, 0) else { return Ok(None) }
+        let text_end = WORD + text_len as usize
+        let Some(text) = bytes.slice(WORD, text_end) else { return Ok(None) }
+        var b = CodeBuilder.init(alloc)
+        errdefer b.deinit()
+        var at = text_end
+        var start: usize = 0
+        while at < bytes.len {
+            let Some(seg) = read_seg(bytes, at) else { return decoded_none(b) }
+            let Some(piece) = text.slice(start, start + seg.len as usize) else {
+                return decoded_none(b)
+            }
+            b.push_text(piece, seg.mark, seg.from_call, seg.at)?
+            start += seg.len as usize
+            at += SEG_BYTES
+        }
+        if start != text.len { return decoded_none(b) }
+        Ok(Some(b.finish(expr)))
+    }
+
     /// The run that holds byte `offset` of the text, with the offset of the run's first byte.
     pub fn seg_at(self: &Code, offset: u32) ?(Seg, u32) {
         var start: u32 = 0
@@ -47,6 +86,46 @@ pub const Code = struct {
         }
         None
     }
+}
+
+// The bytes of a word of the encoding, and of one run.
+const WORD: usize = 4
+const SEG_BYTES: usize = 16
+
+// A decode that found bytes `encode` did not write: the builder is released.
+fn decoded_none(b: CodeBuilder) Stop!?Code {
+    b.deinit()
+    Ok(None)
+}
+
+fn push_word(out: &mut List(u8), word: u32) Stop!void {
+    out.extend_from_slice(&[
+        word.truncate(u8),
+        (word >> 8).truncate(u8),
+        (word >> 16).truncate(u8),
+        (word >> 24).truncate(u8),
+    ])?
+    Ok()
+}
+
+// The run encoded at byte `at`.
+fn read_seg(bytes: []u8, at: usize) ?Seg {
+    Some(Seg {
+        len: word_at(bytes, at)?,
+        mark: Mark.from(word_at(bytes, at + WORD)?),
+        from_call: word_at(bytes, at + 2 * WORD)? != 0,
+        at: word_at(bytes, at + 3 * WORD)?,
+    })
+}
+
+// The little-endian word at byte `at`.
+fn word_at(bytes: []u8, at: usize) ?u32 {
+    let part = bytes.slice(at, at + WORD)?
+    let low = *part.get(0)? as u32
+    let b1 = *part.get(1)? as u32
+    let b2 = *part.get(2)? as u32
+    let high = *part.get(3)? as u32
+    Some(low | (b1 << 8) | (b2 << 16) | (high << 24))
 }
 
 /// Builds a `Code` from pieces.
@@ -122,4 +201,26 @@ test "adjacent bytes of one context are one run; a code value keeps its runs" (a
     let (seg, start) = code.seg_at(4) ?? return Err(.Bug)
     expect seg.from_call and start == 4
     expect code.seg_at(5) is None
+}
+
+test "a code value survives its encoding, runs included; foreign bytes decode to nothing" (
+    alloc: Allocator,
+) {
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    let a = arena.allocator()
+    var b = CodeBuilder.init(a)
+    errdefer b.deinit()
+    b.push_text("x + ", Mark.from(7), false, 3)?
+    b.push_text("y", Mark.from(0), true, 9)?
+    let code = b.finish(true)
+    let bytes = code.encode(a)?
+    let back = Code.decode(bytes, true, a)? ?? return Err(.Bug)
+    expect back.text == "x + y"
+    expect back.expr
+    expect back.segs.len == 2
+    let (seg, start) = back.seg_at(4) ?? return Err(.Bug)
+    expect seg.from_call and seg.at == 9 and start == 4
+    expect Code.decode("abc", false, a)? is None
+    expect Code.decode(bytes.slice(0, bytes.len - 1) ?? "", false, a)? is None
 }
