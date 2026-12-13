@@ -65,7 +65,7 @@ syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end te
   (`meta.HOST_FUNCTIONS`, the one table to change); they have `loop {}` bodies only so the installed
   compiler accepts `std/meta.charmi`.  Option (b): a `FnRef.Host(op)` variant of `types.key` (about 16
   files: entry, mangle, text, display, pool, cir.parse, driver) would drop the path and the stub bodies.
-- Std macros (`fmt`, `println`, `writer_call`; `examples/01_hello`) stop at "builtins that take or give
+- Std macros (`fmt`, `println`, `writer_call`; the hello example) stop at "builtins that take or give
   types and spans as values": `@compile_error_at`, `@caller_span`, `@type_of`, `Ast.to_text()`, `.span` and a
   `Span` type need host-answered compile-time builtins and methods (comptime lane, `consteval/host.charmi`;
   a conditional `@compile_error` in a macro body is still reported at check, so std's `check_print_args`
