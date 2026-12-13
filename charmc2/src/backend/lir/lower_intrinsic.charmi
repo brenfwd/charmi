@@ -37,11 +37,9 @@ import cir.ids.PlaceId
 import cir.inst.Intrinsic
 import cir.inst.IntrinsicOp
 import cir.inst.Operand
-import types.key.CallConv
 import types.key.Escape
 import types.key.F32
 import types.key.F64
-import types.key.FnKey
 import types.key.Param
 
 /// Lowers `d = op(a..)`.
@@ -252,6 +250,11 @@ fn uninit(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
 
 // -- atomics ------------------------------------------------------------------------------
 
+// The arguments of a compare-exchange after the pointer, the expected value and the replacement:
+// the orderings of success and of failure.
+const CMPXCHG_SUCCESS: usize = 3
+const CMPXCHG_FAILURE: usize = 4
+
 fn atomic(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
     if v.op == .AtomicFence {
         let fence = order(l, ctx, v, 0)?
@@ -271,7 +274,10 @@ fn atomic(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
         .AtomicCmpxchg | .AtomicCmpxchgWeak => {
             let expected = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
             let replacement = lower_mem.read_reg(l, ctx, arg(ctx, v, 2)?)?
-            let (success, failure) = cmpxchg_orders(order(l, ctx, v, 3)?, order(l, ctx, v, 4)?)
+            let (success, failure) = cmpxchg_orders(
+                order(l, ctx, v, CMPXCHG_SUCCESS)?,
+                order(l, ctx, v, CMPXCHG_FAILURE)?,
+            )
             let weak = v.op == .AtomicCmpxchgWeak
             let (before, _) = l.b.atomic_cmpxchg(
                 weak,
@@ -348,7 +354,8 @@ pub fn float_kernel(l: &mut Lower, ctx: &Ctx, op: IntrinsicOp, args: []VReg) Sto
 fn copysign(l: &mut Lower, a: VReg, b: VReg) Stop!VReg {
     let class = l.b.class_of(a)
     let int = if class == .F32 { Class.I32 } else { Class.I64 }
-    let sign_bit = if class == .F32 { 1i64 << 31 } else { i64.MIN }
+    // The sign bit: one above the highest positive value.
+    let sign_bit = ((int.mask() >> 1) + 1).bit_cast(i64)
     let a_bits = l.b.convert(.Bitcast, int, a)?
     let b_bits = l.b.convert(.Bitcast, int, b)?
     let sign = l.b.iconst(int, sign_bit)?
@@ -372,8 +379,7 @@ fn libm(l: &mut Lower, ctx: &Ctx, op: IntrinsicOp, a: VReg, class: Class) Stop!V
     let name = ctx.symbols.intern(names[if narrow { 1 } else { 0 }])?
     let float_ty = if narrow { F32 } else { F64 }
     let params = [Param { ty: float_ty, escape: Escape.May }]
-    let key = FnKey { params: &params, result: float_ty, conv: CallConv.C, variadic: false }
-    let fn_ty = l.env.types.pool.intern_type(ctx, l.env.types.decls, .Fn(key))?
+    let fn_ty = lower_call.c_fn_type(l, ctx, &params, float_ty)?
     let named = Named { name, linkage: .Foreign }
     let result = lower_call.call_named(l, ctx, named, fn_ty, &[a])?
         ?? return Err(ctx.bug("lir.lower: a C call without a result"))
@@ -401,16 +407,19 @@ pub fn bits_kernel(l: &mut Lower, op: IntrinsicOp, a: VReg, out_class: Class) St
     }
 }
 
+// The steps that reverse the bits of each byte: a shift and the mask of the bits it moves, to
+// swap the halves of each byte, then the pairs, then the single bits.
+const BIT_SWAPS: [_](i32, u64) = [
+    (4, 0x0F0F_0F0F_0F0F_0F0F),
+    (2, 0x3333_3333_3333_3333),
+    (1, 0x5555_5555_5555_5555),
+]
+
 // The bits of `a` in reverse order: its bytes reversed, then the bits of each byte.
 fn reverse_bits(l: &mut Lower, a: VReg) Stop!VReg {
     let class = l.b.class_of(a)
     var x = if class == .I8 { a } else { l.b.unary(.Bswap, a)? }
-    // Swap halves of each byte, then pairs, then single bits.
-    for (shift, mask) in [
-        (4, 0x0F0F_0F0F_0F0F_0F0Fu64),
-        (2, 0x3333_3333_3333_3333u64),
-        (1, 0x5555_5555_5555_5555u64),
-    ] {
+    for (shift, mask) in BIT_SWAPS {
         let m = l.b.iconst(class, mask.bit_cast(i64))?
         let low = l.b.binary(.And, x, .Reg(m))?
         let low_up = l.b.binary(.Shl, low, .Imm(shift))?
@@ -439,9 +448,7 @@ fn memory(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
             l.b.block_fill(to, byte, .Reg(len))
         },
         .CryptoSecureZero => {
-            let ty = lower_mem.operand_type(l, ctx, arg(ctx, v, 0)?)?
-            let at = lower_mem.read_mem(l, ctx, arg(ctx, v, 0)?)?
-            let (start, len) = lower_ops.slice_words(l, ctx, at, ty)?
+            let (start, len) = slice_arg(l, ctx, v, 0)?
             l.b.block_fill(start, .Imm(0), .Reg(len))
         },
         .MemFromRawParts | .MemFromRawPartsMut => {
@@ -464,11 +471,8 @@ fn memory(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
 // `dst.copy_from(src)`: the elements of `src` into `dst`, of equal lengths.
 fn copy_from(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
     let to_ty = lower_mem.operand_type(l, ctx, arg(ctx, v, 0)?)?
-    let to_at = lower_mem.read_mem(l, ctx, arg(ctx, v, 0)?)?
-    let (to, count) = lower_ops.slice_words(l, ctx, to_at, to_ty)?
-    let from_ty = lower_mem.operand_type(l, ctx, arg(ctx, v, 1)?)?
-    let from_at = lower_mem.read_mem(l, ctx, arg(ctx, v, 1)?)?
-    let (from, from_count) = lower_ops.slice_words(l, ctx, from_at, from_ty)?
+    let (to, count) = slice_arg(l, ctx, v, 0)?
+    let (from, from_count) = slice_arg(l, ctx, v, 1)?
     if lower_check.traps_here(l, ctx, .LenEq)? {
         lower_check.check(l, ctx, .Length, .Ne, count, .Reg(from_count))?
     }
@@ -478,6 +482,13 @@ fn copy_from(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
     }
     let len = scaled(l, count, stride)?
     l.b.block_copy(to, from, .Reg(len))
+}
+
+// The start and the length of the slice that is argument `index`.
+fn slice_arg(l: &mut Lower, ctx: &Ctx, v: &Intrinsic, index: usize) Stop!(VReg, VReg) {
+    let ty = lower_mem.operand_type(l, ctx, arg(ctx, v, index)?)?
+    let at = lower_mem.read_mem(l, ctx, arg(ctx, v, index)?)?
+    lower_ops.slice_words(l, ctx, at, ty)
 }
 
 // The size of what the pointer `operand` points to.
@@ -532,7 +543,7 @@ fn stack_leave(l: &mut Lower, ctx: &Ctx) Stop!void {
     l.b.store(.I32, Addr.at(.Reg(counter), 0), .Reg(next))
 }
 
-// The address of the function's activation counter, defined with the function.
+// The address of the function's activation counter, an `i32` defined with the function.
 fn depth_counter(l: &mut Lower, ctx: &Ctx) Stop!VReg {
     defer var name = List(u8).init(ctx.alloc())
     name.extend_from_slice(runtime.DEPTH_PREFIX)?
@@ -540,7 +551,7 @@ fn depth_counter(l: &mut Lower, ctx: &Ctx) Stop!VReg {
     let sym = ctx.symbols.intern(name.as_slice())?
     var known = false
     for data in l.data.as_slice() { known = known or data.name == sym }
-    if not known { l.data.push(Data { name: sym, size: 4 })? }
+    if not known { l.data.push(Data { name: sym, size: Class.I32.bytes() })? }
     let symbol = l.b.symbol(sym, .Program)?
     l.b.tls_addr(symbol, 0)
 }

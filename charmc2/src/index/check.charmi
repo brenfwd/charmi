@@ -34,6 +34,7 @@ import index.entry.Entry
 import index.entry.EntryId
 import index.entry.EntryKind
 import index.entry.Import
+import index.entry.Member
 import index.entry.builtin_type_name
 import index.tables.Tables
 import source.span.Span
@@ -162,71 +163,52 @@ const Checker = struct {
 
     // Two named entries of one parent.
     fn duplicate_entries(self: &Checker, t: &mut Tables, out: &mut Buf) Stop!void {
-        var first = Map(u64, u32).init(self.alloc)
-        defer first.deinit()
-        for i in 0..t.entries.len() {
-            let entry = *(t.entries.get(i) ?? break)
+        defer let pairs = mark_duplicates(Entry, u64, self.alloc, &mut t.entries, fn (
+            _,
+            entry,
+        ) ?u64 {
             let named = is_named(entry.kind) and entry.kind != .LocalConst
-            if not named or entry.segment.name == UNDERSCORE { continue }
-            let key = name_key(entry.parent, entry.segment.name)
-            match first.get(&key) {
-                Some(earlier) => {
-                    let before = *(t.entries.get(*earlier as usize) ?? break)
-                    let name = self.symbols.text(entry.segment.name)
-                    self.redefined(self.entry_at(*earlier as usize), self.entry_at(i), name, out)
-                    if t.entries.get_mut(i) is Some(changed) { changed.duplicate = true }
-                },
-                None => { _ = first.insert(key, i.truncate(u32))? },
-            }
+            if not named or entry.segment.name == UNDERSCORE { return None }
+            Some(name_key(entry.parent, entry.segment.name))
+        })?
+        for (earlier, later) in pairs.as_slice() {
+            let name = self.symbols.text((t.entries.get(later) ?? break).segment.name)
+            self.redefined(self.entry_at(earlier), self.entry_at(later), name, out)
         }
         Ok()
     }
 
     // Two fields, or two variants, of one name in one body.
     fn duplicate_members(self: &Checker, t: &mut Tables, out: &mut Buf) Stop!void {
-        var first = Map(u64, u32).init(self.alloc)
-        defer first.deinit()
-        for i in 0..t.members.len() {
-            let found = *(t.members.get(i) ?? break)
-            if found.name == UNDERSCORE { continue }
-            let key = ((found.body.raw() as u64) << 32) | (found.name.raw() as u64)
-            match first.get(&key) {
-                Some(earlier) => {
-                    let before = *(t.members.get(*earlier as usize) ?? break)
-                    let name = self.symbols.text(found.name)
-                    self.redefined(self.member_at(*earlier as usize), self.member_at(i), name, out)
-                    if t.members.get_mut(i) is Some(changed) { changed.duplicate = true }
-                },
-                None => { _ = first.insert(key, i.truncate(u32))? },
-            }
+        defer let pairs = mark_duplicates(Member, u64, self.alloc, &mut t.members, fn (
+            _,
+            found,
+        ) ?u64 {
+            if found.name == UNDERSCORE { return None }
+            Some(((found.body.raw() as u64) << 32) | (found.name.raw() as u64))
+        })?
+        for (earlier, later) in pairs.as_slice() {
+            let name = self.symbols.text((t.members.get(later) ?? break).name)
+            self.redefined(self.member_at(earlier), self.member_at(later), name, out)
         }
         Ok()
     }
 
     // Two tests, benches or fuzz blocks of one name.
     fn duplicate_tests(self: &Checker, t: &mut Tables, out: &mut Buf) Stop!void {
-        var first = Map(u32, u32).init(self.alloc)
-        defer first.deinit()
-        for i in 0..t.entries.len() {
-            let entry = *(t.entries.get(i) ?? break)
-            if entry.kind != .Test and entry.kind != .Bench and entry.kind != .Fuzz { continue }
-            let sym = *(self.test_names.get(i) ?? break)
-            let key = sym.raw()
-            match first.get(&key) {
-                Some(earlier) => {
-                    let before = *(t.entries.get(*earlier as usize) ?? break)
-                    self.same_test(
-                        &before,
-                        *earlier as usize,
-                        &entry,
-                        i,
-                        self.symbols.text(sym),
-                        out,
-                    )
-                    if t.entries.get_mut(i) is Some(changed) { changed.duplicate = true }
-                },
-                None => { _ = first.insert(key, i.truncate(u32))? },
-            }
+        let names = self.test_names
+        defer let pairs = mark_duplicates(Entry, u32, self.alloc, &mut t.entries, fn |names| (
+            i,
+            entry,
+        ) ?u32 {
+            if entry.kind != .Test and entry.kind != .Bench and entry.kind != .Fuzz { return None }
+            Some((names.get(i)?).raw())
+        })?
+        for (earlier, later) in pairs.as_slice() {
+            let before = *(t.entries.get(earlier) ?? break)
+            let entry = *(t.entries.get(later) ?? break)
+            let sym = *(self.test_names.get(later) ?? break)
+            self.same_test(&before, earlier, &entry, later, self.symbols.text(sym), out)
         }
         Ok()
     }
@@ -399,6 +381,35 @@ fn rename_local_consts(alloc: Allocator, t: &mut Tables) Stop!void {
 }
 
 // The key of a name below a parent.
+// The pairs (first, later) of `items` that share a key, in the order of the later ones, each of
+// which is marked `duplicate`.  `key_of(i, item)` is the key of item `i`, `None` for an item that
+// takes part in no pair.
+fn mark_duplicates(
+    comptime T: type,
+    comptime K: type,
+    alloc: Allocator,
+    items: &mut List(T),
+    comptime F: fn(usize, &T) ?K,
+    key_of: F,
+) AllocError!List((usize, usize)) {
+    var first = Map(K, u32).init(alloc)
+    defer first.deinit()
+    var pairs = List((usize, usize)).init(alloc)
+    errdefer pairs.deinit()
+    var call = key_of
+    for i in 0..items.len() {
+        let item = items.get_mut(i) ?? break
+        let key = call(i, item) ?? continue
+        if first.get(&key) is Some(earlier) {
+            pairs.push((*earlier as usize, i))?
+            item.duplicate = true
+        } else {
+            _ = first.insert(key, i.truncate(u32))?
+        }
+    }
+    Ok(pairs)
+}
+
 fn name_key(parent: ?EntryId, name: Sym) u64 {
     let above: u64 = if parent is Some(id) { (id.raw() as u64) + 1 } else { 0 }
     above << 32 | (name.raw() as u64)

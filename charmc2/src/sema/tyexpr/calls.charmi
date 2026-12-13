@@ -27,14 +27,15 @@ import sema.queries.lookup.Named
 import sema.queries.signature.Signature
 import sema.resolve.path.path
 import sema.resolve.visible.UseSite
+import sema.tyexpr.names.path_names
 import sema.tyexpr.site.Deep
 import sema.tyexpr.site.Out
 import sema.tyexpr.site.Typed
 import sema.tyexpr.walk.Walk
 import std.str.fmt
+import std.str.parse
 import syntax.tree.Node
 import syntax.view.CallView
-import syntax.view.FieldView
 import types.key.COMPTIME_INT
 import types.key.ERROR
 import types.key.InstanceKey
@@ -85,17 +86,12 @@ fn is_builtin_name(w: &Walk, out: &mut Out, name: Node) Deep!bool {
 
 // The function a callee names (`F`, `m.F`), when a name or a path names one.
 fn callee_decl(w: &Walk, out: &mut Out, callee: Node) Deep!?DeclId {
-    let syn = w.syn()
-    var names = List(Sym).init(w.db.ctx().alloc())
+    let alloc = w.db.ctx().alloc()
+    var names = List(Sym).init(alloc)
     defer names.deinit()
-    var at = callee
-    while FieldView.from(syn, at) is Some(field) {
-        names.push(w.db.host().symbols.intern(syn.token_text(field.name()))?)?
-        at = field.base() ?? return Ok(None)
-    }
-    if syn.kind(at) != .Name { return Ok(None) }
-    names.push(w.db.host().symbols.intern(syn.token_text(syn.main_token(at)))?)?
-    names.reverse()
+    var nodes = List(Node).init(alloc)
+    defer nodes.deinit()
+    if path_names(w, callee, &mut names, &mut nodes)? != .Named { return Ok(None) }
     let site = UseSite { module: w.site.module, test: false }
     Ok(
         match path(w.db, &site, names.as_slice())? {
@@ -161,20 +157,42 @@ pub const VectorProblem = enum {
 
 /// The first rule of 3.6 that `Vector(n, of)` breaks, if it breaks one.
 pub fn vector_problem(w: &Walk, out: &mut Out, n: u64, of: TypeId) ?VectorProblem {
-    if n < 2 or n > 64 or (n & (n - 1)) != 0 { return Some(.Lanes) }
+    if n < 2 or n > MAX_LANES or (n & (n - 1)) != 0 { return Some(.Lanes) }
     let bits: u64 = match w.db.host().pool.type_key(of) {
-        .Int(kind) => if kind.bits() > 64 { return Some(.Lane) } else { kind.bits() as u64 },
-        .Float(kind) => if kind == .F32 { 32 } else { 64 },
+        .Int(kind) => if kind.bits() > MAX_LANE_BITS {
+            return Some(.Lane)
+        } else {
+            kind.bits() as u64
+        },
+        .Float(kind) => if kind == .F32 { F32_BITS } else { F64_BITS },
         .Bool => 1,
         _ => return Some(.Lane),
     }
-    if n * bits > 512 { return Some(.Size) }
+    if n * bits > MAX_VECTOR_BITS { return Some(.Size) }
     None
 }
 
+/// The most lanes a vector has (3.6).
+const MAX_LANES: u64 = 64
+
+/// The widest integer lane of a vector, in bits (3.6).
+const MAX_LANE_BITS: u32 = u64.BITS
+
+/// The widest vector, in bits (3.6).
+const MAX_VECTOR_BITS: u64 = 512
+
+/// The width of an `f32` lane, in bits.
+const F32_BITS: u64 = 32
+
+/// The width of an `f64` lane, in bits.
+const F64_BITS: u64 = 64
+
+/// The arguments of `Range(T, lo, hi)`.
+const RANGE_ARGS: usize = 3
+
 // `Range(T, lo, hi)`.
 fn range(w: &Walk, out: &mut Out, node: Node, args: []Node) Deep!Typed {
-    if args.len != 3 { return wrong_count(w, out, node, "Range", 3, args.len) }
+    if args.len != RANGE_ARGS { return wrong_count(w, out, node, "Range", RANGE_ARGS, args.len) }
     let base = w.ty(out, args[0])?
     let lo = bound_of(w, out, args[1])?
     let hi = bound_of(w, out, args[2])?
@@ -248,12 +266,13 @@ const INFER_HELP: []u8 =
 
 // A length that is no literal: its compile-time value.
 fn evaluated_length(w: &Walk, out: &mut Out, node: Node) Deep!Length {
-    if w.site.generics.len > 0 and w.site.uses is None { return Ok(.Generic) }
-    let Some(offset) = w.syn().offset_in_item(node) else { return Ok(.Failed) }
-    let constant = w.db.get(ConstValue, ConstKey { item: w.site.env, slot: .Expr(offset) })?
-    let Some(value) = constant.value else { return Ok(.Failed) }
+    let value = match w.constant(node)? {
+        .Value(value) => value,
+        .Generic => return Ok(.Generic),
+        .Failed => return Ok(.Failed),
+    }
     match w.db.host().pool.value_key(value) {
-        .Int(int) => if int.bits >> 63 == 0 {
+        .Int(int) => if int.bits <= i64.MAX as u128 {
             Ok(.Known(int.bits.truncate(u64)))
         } else {
             not_constant(w, out, node)
@@ -282,17 +301,17 @@ fn not_constant(w: &Walk, out: &mut Out, node: Node) Deep!Length {
 /// The value of an integer literal: decimal, `0x`, `0o` or `0b`, with `_` between digits and an
 /// integer type after them; `None` past 64 bits or for a malformed one (the lexer reported).
 pub fn int_literal(text: []u8) ?u64 {
-    var radix: u64 = 10
+    var radix: u32 = DECIMAL
     var at: usize = 0
     if text.len > 2 and text.get(0) is Some(zero) and *zero == b'0' {
         let Some(mark) = text.get(1) else { return None }
         radix = match *mark {
-            b'x' => 16,
-            b'o' => 8,
-            b'b' => 2,
-            _ => 10,
+            b'x' => HEX,
+            b'o' => OCTAL,
+            b'b' => BINARY,
+            _ => DECIMAL,
         }
-        if radix != 10 { at = 2 }
+        if radix != DECIMAL { at = 2 }
     }
     var n: u64 = 0
     var any = false
@@ -300,20 +319,19 @@ pub fn int_literal(text: []u8) ?u64 {
         let Some(byte) = text.get(at) else { break }
         at += 1
         if *byte == b'_' { continue }
-        let Some(digit) = digit_value(*byte) else { break }
+        let Some(digit) = parse.digit_value(*byte as u32, HEX) else { break }
         if digit >= radix { return None }
-        n = (n.checked_mul(radix)?).checked_add(digit)?
+        n = (n.checked_mul(radix as u64)?).checked_add(digit as u64)?
         any = true
     }
     if any { Some(n) } else { None }
 }
 
-fn digit_value(byte: u8) ?u64 {
-    if byte >= b'0' and byte <= b'9' { return Some((byte - b'0') as u64) }
-    if byte >= b'a' and byte <= b'f' { return Some((byte - b'a') as u64 + 10) }
-    if byte >= b'A' and byte <= b'F' { return Some((byte - b'A') as u64 + 10) }
-    None
-}
+// The radixes an integer literal is written in: no prefix, `0x`, `0o`, `0b`.
+const DECIMAL: u32 = 10
+const HEX: u32 = 16
+const OCTAL: u32 = 8
+const BINARY: u32 = 2
 
 // A call of the type function `template`: the instance's value.
 fn instance(w: &Walk, out: &mut Out, node: Node, template: DeclId, args: []Node) Deep!Typed {

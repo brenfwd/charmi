@@ -17,8 +17,11 @@ import project.kit.Kit
 import project.manifest.*
 import project.problems.Problems
 import project.problems.Range
+import project.version.keep_in
+import project.version.text_in
 import std.io
 import std.mem
+import std.testing.TestError
 import std.toml.Text
 
 /// What the command line asks for; every field is absent or empty when the flag was not given.
@@ -154,8 +157,7 @@ pub const Settings = linear struct {
 
     /// The bytes of a text of the settings.
     pub fn bytes(self: &Settings, t: Text) []u8 {
-        let a = t.start as usize
-        self.pool.as_slice().slice(a, a + (t.len as usize)) ?? ""
+        text_in(self.pool.as_slice(), t)
     }
 
     /// The root package's features that are on, in the manifest's order.
@@ -277,9 +279,7 @@ pub const Settings = linear struct {
     }
 
     fn keep(self: &mut Settings, s: []u8) Stop!Text {
-        let start = u32.try_from(self.pool.len()) ?? return Err(Stop.OutOfMemory)
-        self.pool.extend_from_slice(s)?
-        Ok(Text { start, len: s.len.truncate(u32) })
+        Ok(keep_in(&mut self.pool, s)?)
     }
 }
 
@@ -724,70 +724,92 @@ const NO_OVERRIDES: Overrides = Overrides {
 
 const MANIFEST: []u8 = @embed_file("fixtures/settings.toml")
 
-test "the profile, features and options resolve" (alloc: Allocator) {
+// Parses `MANIFEST` and gives the manifest and an empty problem list to `check`.
+fn with_manifest(
+    alloc: Allocator,
+    comptime F: fn(&Manifest, &mut Problems) TestError!void,
+    check: F,
+) !void {
     var kit = Kit.init(alloc)?
     defer kit.deinit()
     let parsed = kit.parse("charmi.toml", MANIFEST, .Root)?
     defer parsed.deinit()
-    let m = &parsed.manifest
     var problems = Problems.init(alloc)
     defer problems.deinit()
-    let plain = resolve(alloc, m, &NO_OVERRIDES, &mut problems)?
-    defer plain.deinit()
-    testing.expect(plain.opt_level == .O0 and not plain.debug and plain.main_stack == 16777216)?
-    testing.expect(plain.feature_on("a") and plain.feature_on("b") and not plain.feature_on("c"))?
-    testing.expect_eq(1usize, plain.dependencies_on().len)?
+    var checker = check
+    checker(&parsed.manifest, &mut problems)
+}
+
+// No overrides but a profile, features and options, as the command line gives them.
+fn overriding(profile: ?[]u8, features: [][]u8, options: [][]u8) Overrides {
     var o = NO_OVERRIDES
-    o.profile = Some("fast")
-    let fast = resolve(alloc, m, &o, &mut problems)?
-    defer fast.deinit()
-    testing.expect(fast.opt_level == .O3 and fast.debug and fast.leak_check == .On)?
-    testing.expect(not fast.fingerprint()?.eql(&plain.fingerprint()?))?
-    testing.expect_eq(0usize, problems.list.len())?
+    o.profile = profile
+    o.features = features
+    o.options = options
+    o
+}
+
+// Whether `a` and `b` have one fingerprint; a stop fails the test.
+fn same_fingerprint(a: &Settings, b: &Settings) TestError!bool {
+    let first = testing.expect_ok(Fingerprint, Stop, a.fingerprint())?
+    Ok(first.eql(&testing.expect_ok(Fingerprint, Stop, b.fingerprint())?))
+}
+
+// `resolve`, whose stop fails the test.
+fn resolved(
+    alloc: Allocator,
+    m: &Manifest,
+    o: &Overrides,
+    problems: &mut Problems,
+) TestError!Settings {
+    testing.expect_ok(Settings, Stop, resolve(alloc, m, o, problems))
+}
+
+test "the profile, features and options resolve" (alloc: Allocator) {
+    with_manifest(alloc, fn |alloc| (m, problems) {
+        let plain = resolved(alloc, m, &NO_OVERRIDES, problems)?
+        defer plain.deinit()
+        testing.expect(plain.opt_level == .O0 and not plain.debug and plain.main_stack == 16777216)?
+        testing.expect(
+            plain.feature_on("a") and plain.feature_on("b") and not plain.feature_on("c"),
+        )?
+        testing.expect_eq(1usize, plain.dependencies_on().len)?
+        let o = overriding(Some("fast"), &[], &[])
+        let fast = resolved(alloc, m, &o, problems)?
+        defer fast.deinit()
+        testing.expect(fast.opt_level == .O3 and fast.debug and fast.leak_check == .On)?
+        testing.expect(not same_fingerprint(&fast, &plain)?)?
+        testing.expect_eq(0usize, problems.list.len())?
+    })
 }
 
 test "flags override, and the fingerprint ignores names and order" (alloc: Allocator) {
-    var kit = Kit.init(alloc)?
-    defer kit.deinit()
-    let parsed = kit.parse("charmi.toml", MANIFEST, .Root)?
-    defer parsed.deinit()
-    var problems = Problems.init(alloc)
-    defer problems.deinit()
-    var a = NO_OVERRIDES
-    a.release = true
-    a.features = &["c", "a"]
-    a.options = &["players=5", "verbose=true"]
-    var b = NO_OVERRIDES
-    b.profile = Some("release")
-    b.features = &["a", "c"]
-    b.options = &["verbose=true", "players=5"]
-    let x = resolve(alloc, &parsed.manifest, &a, &mut problems)?
-    defer x.deinit()
-    let y = resolve(alloc, &parsed.manifest, &b, &mut problems)?
-    defer y.deinit()
-    testing.expect(x.fingerprint()?.eql(&y.fingerprint()?))?
-    testing.expect(x.opt_level == .O2 and x.feature_on("c"))?
-    b.options = &["players=6", "verbose=true"]
-    let z = resolve(alloc, &parsed.manifest, &b, &mut problems)?
-    defer z.deinit()
-    testing.expect(not x.fingerprint()?.eql(&z.fingerprint()?))?
-    testing.expect_eq(0usize, problems.list.len())?
+    with_manifest(alloc, fn |alloc| (m, problems) {
+        var a = overriding(None, &["c", "a"], &["players=5", "verbose=true"])
+        a.release = true
+        var b = overriding(Some("release"), &["a", "c"], &["verbose=true", "players=5"])
+        let x = resolved(alloc, m, &a, problems)?
+        defer x.deinit()
+        let y = resolved(alloc, m, &b, problems)?
+        defer y.deinit()
+        testing.expect(same_fingerprint(&x, &y)?)?
+        testing.expect(x.opt_level == .O2 and x.feature_on("c"))?
+        b.options = &["players=6", "verbose=true"]
+        let z = resolved(alloc, m, &b, problems)?
+        defer z.deinit()
+        testing.expect(not same_fingerprint(&x, &z)?)?
+        testing.expect_eq(0usize, problems.list.len())?
+    })
 }
 
 test "a bad feature, option and profile are reported" (alloc: Allocator) {
-    var kit = Kit.init(alloc)?
-    defer kit.deinit()
-    let parsed = kit.parse("charmi.toml", MANIFEST, .Root)?
-    defer parsed.deinit()
-    var problems = Problems.init(alloc)
-    defer problems.deinit()
-    var o = NO_OVERRIDES
-    o.features = &["nope"]
-    o.options = &["players=many", "missing=1", "novalue", "verbose=maybe"]
-    o.profile = Some("ghost")
-    let s = resolve(alloc, &parsed.manifest, &o, &mut problems)?
-    defer s.deinit()
-    testing.expect_eq(1usize, problems.count_of("K0002"))?
-    testing.expect_eq(4usize, problems.count_of("K0003"))?
-    testing.expect_eq(1usize, problems.count_of("K0001"))?
+    with_manifest(alloc, fn |alloc| (m, problems) {
+        let wrong_options: [][]u8 = &["players=many", "missing=1", "novalue", "verbose=maybe"]
+        let o = overriding(Some("ghost"), &["nope"], wrong_options)
+        let s = resolved(alloc, m, &o, problems)?
+        defer s.deinit()
+        testing.expect_eq(1usize, problems.count_of("K0002"))?
+        testing.expect_eq(4usize, problems.count_of("K0003"))?
+        testing.expect_eq(1usize, problems.count_of("K0001"))?
+    })
 }
