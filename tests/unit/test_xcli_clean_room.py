@@ -157,6 +157,41 @@ class CleanRoomTest(unittest.TestCase):
             xmain(["outline", "charmc/src/old.charmx"])
         self.assertNotIn("old.charmi", err.getvalue().replace("old.charmx", ""))
 
+    def test_every_lookup_shows_only_the_allowed_definition(self):
+        self.enter()
+        for argv in (("find", "secret_helper"), ("sym", "secret_helper"), ("uses", "secret_helper"),
+                     ("grep", "secret_helper"), ("grep", "-e", "secret_helper", "--at"),
+                     ("map",), ("changed", "HEAD"), ("doc", "secret_helper")):
+            code, out = self.run_x(*argv)
+            self.assert_no_old_lines(out)
+        for argv in (("find", "secret_helper"), ("sym", "secret_helper"), ("uses", "secret_helper")):
+            out = self.run_x(*argv)[1]
+            self.assertIn("charmc2/src/new.charmi", out, argv)
+            self.assertIn("std/lib.charmi", out, argv)
+
+    def test_sig_hover_def_and_sub_refuse_forbidden_paths(self):
+        self.enter()
+        for argv in (("sig", "secret_helper", "charmc/src"), ("find", "secret_helper", "charmc/src"),
+                     ("hover", "charmc/src/old.charmi:2"), ("def", "charmc/src/old.charmi:2"),
+                     ("sub", "charmc/src/old.charmi", "old", "new"), ("doc", "docs/internals")):
+            code, out = self.run_x(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(out.replace("-- definition\n", "").replace("1 forbidden paths skipped (clean room)", "").replace(NOTE, "").strip(), "", argv)  # a heading or the note may come first
+        self.assertEqual(self.run_x("sig", "secret_helper")[0] in (0, 1), True)
+        self.assert_no_old_lines(self.run_x("sig", "secret_helper")[1])
+
+    def test_a_missing_name_suggests_no_forbidden_file(self):
+        self.enter()
+        for argv in (("outline", "charmc/src"), ("doc", "desing"), ("at", "old.charmi:2")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    xmain(list(argv))
+                except SystemExit as stop:
+                    self.assertNotEqual(stop.code, 0)
+            self.assertNotIn("charmc/src/old.charmi", err.getvalue(), argv)
+            self.assertNotIn("design.md", err.getvalue().replace("desing", ""), argv)
+
     def test_marker_parsing(self):
         self.write(clean_room.MARKER, "# c\n\n./charmc/src/\n  docs/internals  \n")
         self.assertEqual(clean_room.forbidden(self.root), ["charmc/src", "docs/internals"])

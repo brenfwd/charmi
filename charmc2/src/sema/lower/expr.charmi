@@ -36,8 +36,9 @@
 //                        `sema.lower.call` (the template's placeholders)
 //
 // Statements: `Let` gives the local storage (`live`), declares it in the scope and lowers the
-// initializer into it; `LetPat` is a pattern site; `Assign` lowers the value into the place;
-// `AssignOp` is `p = op copy p, v`; `Defer` arms its call in the scope (`sema.lower.exit`).
+// initializer into it; `LetPat` is a pattern site; `Assign` lowers the value, then the place
+// (`assign`); `AssignOp` is `p = op copy p, v`, `v` first; `Defer` arms its call in the scope
+// (`sema.lower.exit`).
 
 import cir.ids.LocalId
 import cir.ids.PlaceId
@@ -59,11 +60,16 @@ import sema.lower.lowerer.Deep
 import sema.lower.lowerer.Dst
 import sema.lower.lowerer.Lowerer
 import sema.lower.lowerer.NESTING
+import sema.lower.order
+import sema.lower.order.Naming
 import sema.lower.pattern
 import sema.lower.scope.Entry
 import sema.lower.scope.Pending
+import sema.tt.ids.LocalId as TtLocal
 import sema.tt.ids.NodeId
+import sema.tt.node.Assign as TtAssign
 import sema.tt.node.AssignOp
+import sema.tt.node.Binary as TtBinary
 import sema.tt.node.Borrow
 import sema.tt.node.Index
 import sema.tt.node.Let
@@ -71,6 +77,7 @@ import sema.tt.node.Load
 import sema.tt.node.SliceOf
 import types.key.PointerValue
 import types.key.USIZE
+import types.key.VOID
 import types.key.ValueId
 
 /// The place node `n` names.
@@ -149,14 +156,7 @@ pub fn value_into(l: &mut Lowerer, n: NodeId, dst: Dst) Deep!void {
             let at = l.push(.Unary(Unary { dst: d, op: u.op, arg }), l.span(n)?)?
             Ok(l.operand_span(at, 0, u.operand)?)
         },
-        .Binary(v) => {
-            let lhs = operand(l, v.lhs)?
-            let rhs = operand(l, v.rhs)?
-            let d = dst_place(l, n, dst)?
-            let at = l.push(.Binary(Binary { dst: d, op: v.op, lhs, rhs }), l.span(n)?)?
-            l.operand_span(at, 0, v.lhs)?
-            Ok(l.operand_span(at, 1, v.rhs)?)
-        },
+        .Binary(v) => binary(l, n, v, dst),
         .And(both) => control.and_or(l, n, both, true, dst),
         .Or(both) => control.and_or(l, n, both, false, dst),
         .Convert(c) => convert.convert(l, n, c, dst),
@@ -210,10 +210,7 @@ pub fn statement(l: &mut Lowerer, n: NodeId) Deep!void {
     match l.tree.node(n) {
         .Let(v) => let_local(l, v),
         .LetPat(v) => pattern.let_pattern(l, n, v),
-        .Assign(v) => {
-            let at = place(l, v.place)?
-            value_into(l, v.value, .Place(at))
-        },
+        .Assign(v) => assign(l, n, v),
         .AssignOp(v) => assign_op(l, n, v),
         .Defer(v) => {
             let id = l.b.new_defer()?
@@ -230,7 +227,7 @@ pub fn dst_place(l: &mut Lowerer, n: NodeId, dst: Dst) Deep!PlaceId {
     match dst {
         .Place(at) => Ok(at),
         .Discard => {
-            let local = l.b.local(l.tree.ty(n), None, true, l.span(n)?)?
+            let local = l.fresh_local(l.tree.ty(n), l.span(n)?)?
             Ok(l.place_of(local)?)
         },
     }
@@ -289,9 +286,88 @@ fn let_local(l: &mut Lowerer, v: Let) Deep!void {
     lowered
 }
 
-fn assign_op(l: &mut Lowerer, n: NodeId, v: AssignOp) Deep!void {
+// `lhs op rhs` into `dst`: the operands in order (`sema.lower.order`), the left one copied where
+// it stands when the right one changes it.
+fn binary(l: &mut Lowerer, n: NodeId, v: TtBinary, dst: Dst) Deep!void {
+    defer var both = List(Operand).init(l.ctx.alloc())
+    let naming = Naming { role: .Operand, ty: VOID, slots: &[] }
+    order.operands(l, &[v.lhs, v.rhs], naming, &mut both)?
+    let lhs = *(both.get(0) ?? return Err(l.bug("lower: an operator without its operands")))
+    let rhs = *(both.get(1) ?? return Err(l.bug("lower: an operator without its operands")))
+    let d = dst_place(l, n, dst)?
+    let at = l.push(.Binary(Binary { dst: d, op: v.op, lhs, rhs }), l.span(n)?)?
+    l.operand_span(at, 0, v.lhs)?
+    Ok(l.operand_span(at, 1, v.rhs)?)
+}
+
+// `place = value`.  The value runs before the place, as rustc lowers an assignment
+// (`as_local_rvalue`, then `as_place`).  It is written straight into the place when that cannot
+// be seen: the place is computed only when written (`lazy_place`) and the value is one instruction
+// that reads its operands before it writes (`writes_once`).  Anything else, an `and`, a block, a
+// branch or a loop, writes its destination before it has finished running, and code after that
+// write could read the target (`ok = true and ok`, a `defer` at the block's end, a reference to
+// it): such a value goes into a temporary, moved into the place afterwards.
+fn assign(l: &mut Lowerer, n: NodeId, v: TtAssign) Deep!void {
+    if lazy_place(l, v.place) and writes_once(l, v.value) {
+        let at = place(l, v.place)?
+        return value_into(l, v.value, .Place(at))
+    }
+    let ty = l.tree.ty(v.value)
+    let held = l.temp_place(ty)?
+    value_into(l, v.value, .Place(held))?
     let at = place(l, v.place)?
-    let rhs = operand(l, v.value)?
+    _ = l.push(.Assign(Assign { dst: at, src: l.read(held, ty)? }), l.span(n)?)?
+    Ok()
+}
+
+// True when the place node `n` computes nothing before it is used: every index is a constant or
+// a plain local, nothing is a temporary or a constant object's address (`index_place`,
+// `temp_place`, `static_place`).
+fn lazy_place(l: &Lowerer, n: NodeId) bool {
+    var at = n
+    loop {
+        match l.tree.node(at) {
+            .Local(_) | .Capture(_) => return true,
+            .Field(f) => { at = f.base },
+            .Payload(p) => { at = p.base },
+            .Deref(d) => { at = d.base },
+            .Index(i) => {
+                if not const_index(l, i.index) and plain_local(l, i.index) is None { return false }
+                at = i.base
+            },
+            _ => return false,
+        }
+    }
+}
+
+// True when value node `n` is lowered to one instruction (and the temporaries of its operands)
+// that writes its destination after it read every operand.
+fn writes_once(l: &Lowerer, n: NodeId) bool {
+    match l.tree.node(n) {
+        .Const(_) |
+            .InComptime |
+            .Load(_) |
+            .Borrow(_) |
+            .RawAddr(_) |
+            .SliceOf(_) |
+            .Len(_) |
+            .Unary(_) |
+            .Binary(_) |
+            .Repeat(_) |
+            .ViewConst(_) |
+            .Aggregate(_) => true,
+        // An inline built-in method branches and may write its destination in pieces.
+        .Call(c) => not (c.callee is .Inline(_)),
+        _ => false,
+    }
+}
+
+// `place op= value`: as `place = place op value`, with the value running first.  When the place
+// computes something (an index), a value that is a read is taken before that runs.
+fn assign_op(l: &mut Lowerer, n: NodeId, v: AssignOp) Deep!void {
+    let lazy = lazy_place(l, v.place)
+    let rhs = if lazy { operand(l, v.value)? } else { order.taken(l, v.value)? }
+    let at = place(l, v.place)?
     let span = l.span(n)?
     let id = l.push(.Binary(Binary { dst: at, op: v.op, lhs: .Copy(at), rhs }), span)?
     Ok(l.operand_span(id, 1, v.value)?)
@@ -322,7 +398,7 @@ fn static_place(l: &mut Lowerer, n: NodeId, value: ValueId) Deep!PlaceId {
 fn index_place(l: &mut Lowerer, i: Index) Deep!PlaceId {
     let base = place(l, i.base)?
     if l.tree.node(i.index) is .Const(c) and l.types.pool.value_key(c.value) is .Int(value) {
-        if value.bits < (u32.MAX as u128) {
+        if value.bits < CONST_INDEX_END {
             return Ok(l.project(base, .ConstIndex(value.bits.truncate(u32)))?)
         }
     }
@@ -330,11 +406,28 @@ fn index_place(l: &mut Lowerer, i: Index) Deep!PlaceId {
     Ok(l.project(base, .Index(local))?)
 }
 
+// The constant indices a `ConstIndex` projection holds are below this.
+const CONST_INDEX_END: u128 = u32.MAX as u128
+
+// True when index node `n` is a constant a `ConstIndex` projection holds.
+fn const_index(l: &Lowerer, n: NodeId) bool {
+    if l.tree.node(n) is .Const(c) and l.types.pool.value_key(c.value) is .Int(value) {
+        return value.bits < CONST_INDEX_END
+    }
+    false
+}
+
+// The tree local index node `n` reads when it is a plain read of a local that is no alias.
+fn plain_local(l: &Lowerer, n: NodeId) ?TtLocal {
+    if l.tree.node(n) is .Load(ld) and l.tree.node(ld.place) is .Local(id) {
+        if l.alias(id) is None { return Some(id) }
+    }
+    None
+}
+
 // The local an index is read from: the local itself for a plain read of one, else a temporary.
 pub fn index_local(l: &mut Lowerer, index: NodeId) Deep!LocalId {
-    if l.tree.node(index) is .Load(ld) and l.tree.node(ld.place) is .Local(id) {
-        if l.alias(id) is None { return Ok(l.local(id)?) }
-    }
+    if plain_local(l, index) is Some(id) { return Ok(l.local(id)?) }
     let local = l.temp(l.tree.ty(index))?
     let at = l.place_of(local)?
     value_into(l, index, .Place(at))?
@@ -344,7 +437,7 @@ pub fn index_local(l: &mut Lowerer, index: NodeId) Deep!LocalId {
 // `Temp`: the value given storage until the end of its statement, or of its block when it is
 // part of a `let`'s initializer.
 fn temp_place(l: &mut Lowerer, n: NodeId, value: NodeId) Deep!PlaceId {
-    let local = l.b.local(l.tree.ty(n), None, true, l.span(n)?)?
+    let local = l.fresh_local(l.tree.ty(n), l.span(n)?)?
     _ = l.push(.StorageLive(local), None)?
     if l.in_let > 0 { l.scopes.declare(Entry.Local(local))? } else { l.temps.push(local)? }
     let at = l.place_of(local)?

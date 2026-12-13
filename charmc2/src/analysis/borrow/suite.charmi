@@ -28,16 +28,17 @@ import analysis.flow.testkit.EXPECT
 import analysis.flow.testkit.FN_LINE
 import analysis.flow.testkit.expect_lines
 import analysis.flow.testkit.expectations
+import analysis.flow.testkit.function_at
 import analysis.flow.testkit.function_path
 import analysis.flow.testkit.nonempty_lines
 import analysis.flow.testkit.read
+import analysis.flow.testkit.with_fixture
 import base.ctx.Ctx
 import base.stop.Stop
 import cir.func.Function
 import cir.ids.InstId
 import cir.parse.Parsed
 import cir.side.Defers
-import cir.testkit.types_of
 import cir.types.Types
 import diag.buf.Buf
 import diag.diagnostic.message_of
@@ -395,34 +396,51 @@ const Check = enum {
 // Reads `text`, summarizes its functions together to a fixed point, then analyzes each once
 // more in a job of its own and does `check` with what it reports.
 pub(test) fn run(alloc: Allocator, text: []u8, check: Check) !void {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, text)?
-    let types = types_of(&kit, &parsed.defs)
-    defer var env = env_of(&ctx, &kit, &parsed, text)?
+    // TODO(workaround/closure-enum-mut-capture): one closure per check; the natural form is one closure
+    // that captures `var check` and matches `&mut check` (spec 3.3, 4.4: it keeps nothing of `kit`).
+    match check {
+        .Expectations => with_fixture(alloc, text, fn |text| (
+            kit: &Kit,
+            ctx: &Ctx,
+            parsed: &Parsed,
+            types: &Types,
+            expected: [][][]u8,
+        ) !void {
+            defer var env = summarized(ctx, kit, parsed, types, text)?
+            for (index, wanted) in expected.enumerate() {
+                let function = function_at(parsed, index)?
+                compare(kit, function, types, &env, index, wanted)?
+            }
+            Ok()
+        }),
+        .Counts(out) => with_fixture(alloc, text, fn |text, var out| (
+            kit: &Kit,
+            ctx: &Ctx,
+            parsed: &Parsed,
+            types: &Types,
+            expected: [][][]u8,
+        ) !void {
+            _ = expected
+            defer var env = summarized(ctx, kit, parsed, types, text)?
+            for index in 0..parsed.program.function_count() {
+                let function = function_at(parsed, index)?
+                out.push(diagnostic_count(kit, function, types, &env, index)?)?
+            }
+            Ok()
+        }),
+    }
+}
+
+// The fixture's environment once its functions are summarized together to a fixed point.
+fn summarized(ctx: &Ctx, kit: &Kit, parsed: &Parsed, types: &Types, text: []u8) !FixtureEnv {
+    var env = env_of(ctx, kit, parsed, text)?
+    errdefer env.deinit()
     var rounds: usize = 0
-    while summarize(&kit, &parsed, &types, &mut env)? {
+    while summarize(kit, parsed, types, &mut env)? {
         rounds += 1
         if rounds > MAX_ROUNDS { return Err(error.NoFixedPoint) }
     }
-    match check {
-        .Expectations => {
-            let expected = expectations(ctx.alloc(), text)?
-            testing.expect_eq(expected.len, parsed.program.function_count())?
-            for (index, wanted) in expected.enumerate() {
-                let function = parsed.program.function(index) ?? return Err(error.NoFunction)
-                compare(&kit, function, &types, &env, index, wanted)?
-            }
-        },
-        .Counts(out) => {
-            for index in 0..parsed.program.function_count() {
-                let function = parsed.program.function(index) ?? return Err(error.NoFunction)
-                out.push(diagnostic_count(&kit, function, &types, &env, index)?)?
-            }
-        },
-    }
-    Ok()
+    Ok(env)
 }
 
 // Runs every function of the fixture `text` and compares with its expectations.
@@ -495,9 +513,7 @@ fn diagnostic_count(
 // A straight-line function: `x` borrowed by `r` (`mut`: exclusively), `fill` instructions of
 // which the one at `last` is the last use of `r`, and an access of `x` that conflicts with the
 // loan (a read and a write) inserted before the instruction at `at`.
-pub(test) fn crossed(alloc: Allocator, mutable: bool, fill: usize, last: usize, at: usize) !List(
-    u8,
-) {
+fn crossed(alloc: Allocator, mutable: bool, fill: usize, last: usize, at: usize) !List(u8) {
     var text = List(u8).init(alloc)
     errdefer text.deinit()
     let kind = if mutable { "mut " } else { "" }

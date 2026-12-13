@@ -20,6 +20,24 @@ it does, that is a design question.
 - Atomics with exclusive load and store (and the single-instruction forms when the feature is enabled), the fiber
   context switch, the stack check and probe.
 - Prologue and epilogue with the frame record.
+- The start-up (specification 10.1 `start`, `rt`; LIR's `trampoline` and `linker` symbols):
+  - `trampoline @prepare, @start` is the whole function, with no prologue (`native.compile`
+    already emits none for it).  The kernel enters with `sp` at `argc` and the C start-up's
+    finalizer in `x0`: `mov x29, #0; mov x30, #0` (end the frame chain), `mov x19, sp`,
+    `mov x20, x0` (callee-saved, so `prepare` keeps them), `mov x0, sp`, `and sp` to 16 through
+    `x16` (`mov x16, sp; and x16, x16, #-16; mov sp, x16`), `bl prepare`, `mov x0, x20`,
+    `mov sp, x19`, `b start` (`_start`, LLVM-libc's).  `bl`/`b` take `R_AARCH64_CALL26` and
+    `R_AARCH64_JUMP26`.
+  - An `addr` of a `linker` symbol (`__ehdr_start`, `_DYNAMIC`) is `adrp` + `add :lo12:` with no
+    GOT (`R_AARCH64_ADR_PREL_PG_HI21`, `R_AARCH64_ADD_ABS_LO12_NC`), valid before relocation; the
+    object references the symbol hidden (`harness.program_object` on x86-64 shows how).
+  - The shared state words (`lir.lower.Data` with `shared`: `charmi.cpu_features` in `.bss`,
+    `charmi.stack_low` in `.tbss`) are defined weak and hidden in every object that names them.
+  - No `cpuid` group: arm64 does not declare `CpuId`.  The start-up reads the features with
+    LLVM-libc's `getauxval(AT_HWCAP)` and `getauxval(AT_HWCAP2)`, ordinary C calls, so the
+    back end has nothing to add for them.
+  - Acceptance as x86-64's `start_test`: the probes linked static-pie with C that applies the
+    relocations, run on an arm64 host.
 
 ## Acceptance
 

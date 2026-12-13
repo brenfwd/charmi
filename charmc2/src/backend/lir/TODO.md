@@ -61,7 +61,8 @@ Atomics: load, store, read-modify-write (exchange and fetch-and-op), compare-exc
 an ordering; fence.
 Control: jump, `cmp_branch`, jump table switch, return, trap (at a site), unreachable.
 Calls: direct, indirect, and the context switch that fibers need.
-Stack: the bounded-recursion check.  (The stack probe for large frames is `backend/native`'s: it knows the frame.)
+Stack: the bounded-recursion check.
+Start-up (specification 10.1 `start`, `x86`): the entry `trampoline`; `cpuid` and `xgetbv` (group `cpuid`, x86 only).  (The stack probe for large frames is `backend/native`'s: it knows the frame.)
 Debug: a source position marker.
 
 Each instruction is one 16-byte record in a flat array, with side runs for call parts, branch targets and
@@ -90,14 +91,16 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   which the target directories' tests give functions, data and runs.
 - Done: `lower(ctx, env, function, proofs, defers) Stop!Lowered`: `Env` is the types, the layouts and the
   driver-filled `Names` table (function symbols and linkage, frozen objects, method tables), read-only;
-  `Lowered` is the function, its trap sites (span and `backend.abi.runtime.TrapKind`) and the thread-local words
-  it needs.
+  `Lowered` is the function, its trap sites (span and `backend.abi.runtime.TrapKind`) and the data objects it
+  names (`Data`: a thread-local or process word, its own or a shared state word, specification 10.1 `rt`).
 - Open: an `Env` cannot be captured by a pool job yet: a job closure capturing `&cir.types.Types` is refused
   (C0005 "a job's closure must be Send"; its `facts` is a `dyn Nominals` view), while `&Layouts`, `&Names` and
   `&Program` are accepted.  `Types` (or the `Nominals` view) needs to be `Send`/`Sync` before a driver lowers in
   parallel jobs.
+- Done: the start-up intrinsics (`rt.*`, `start.*`, `x86.cpuid`, `x86.xgetbv`), as LIR's `trampoline`,
+  `cpuid`, `xgetbv`, `linker` symbols and shared `Data` (`Lowered.data`).
 - Unimplemented until the runtime contract names the symbols: the intrinsics `bench.*`, `fiber.tls_slot`,
-  `heap.*`, `sys.*`, `valgrind.*`, `arch.cpu_has`, `x86.*`, `aarch64.*`; a trapping 128-bit product; a 128-bit
+  `heap.*`, `sys.*`, `valgrind.*`, `arch.cpu_has`, the other `x86.*`, `aarch64.*`; a trapping 128-bit product; a 128-bit
   division or shift whose obligation a fixture leaves to a trap.
 
 ## Invariants

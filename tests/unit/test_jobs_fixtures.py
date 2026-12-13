@@ -1,9 +1,10 @@
-"""charmc2/src/jobs/fixtures/borrows: what a job may borrow is checked at compile time.
+"""charmc2/src/jobs/fixtures/checks: what jobs refuses, at compile time or by stopping the process.
 
-Each fixture is a module of the `jobs` directory, copied with `base` and `jobs` into a scratch package and
-compiled with `charmc test --no-run`: `// expect-error: CODE` wants that error, `// expect: ok` a clean build.
-A scope's job may borrow what outlives the `scope` call but not a local of its body (B0101); a future's job
-owns what it captures (C0005)."""
+Each fixture is a module of the `jobs` directory, copied with `base` and `jobs` into a scratch package.
+`// expect-error: CODE` wants that error from `charmc test --no-run`, `// expect: ok` a clean build, and
+`// expect-fatal: TEXT` a test run that fails with TEXT.  A scope's job may borrow what outlives the
+`scope` call but not a local of its body (B0101); a future's job owns what it captures (C0005); a scope
+whose job waits for the scope stops the process."""
 
 from __future__ import annotations
 
@@ -16,9 +17,9 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PACKAGE = os.path.join(ROOT, "charmc2")
-FIXTURES = os.path.join(PACKAGE, "src", "jobs", "fixtures", "borrows")
+FIXTURES = os.path.join(PACKAGE, "src", "jobs", "fixtures", "checks")
 CHARMC = os.environ.get("CHARMC", "/home/bforward/source/cp-next/build/bin/charmc")
-EXPECT = re.compile(r"^// expect(?:-error)?: (\S+)$", re.MULTILINE)
+EXPECT = re.compile(r"^// expect(-error|-fatal)?: (.+)$", re.MULTILINE)
 # The directories the fixtures compile against: `jobs` and what it imports (charmc2/tests/layers.tsv).
 DIRS = ("base", "jobs")
 
@@ -35,7 +36,7 @@ def scratch_package(into: str) -> None:
 
 
 @unittest.skipUnless(os.access(CHARMC, os.X_OK), "no charmc to compile the fixtures")
-class JobBorrowTests(unittest.TestCase):
+class JobCheckTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.dir = tempfile.mkdtemp(prefix="charmi-job-borrows-")
@@ -45,12 +46,13 @@ class JobBorrowTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.dir)
 
-    def compile(self, fixture: str) -> subprocess.CompletedProcess[str]:
-        module = os.path.join("src", "jobs", "borrow_" + fixture.removesuffix(".charmi.in") + ".charmi")
+    def compile(self, fixture: str, run: bool) -> subprocess.CompletedProcess[str]:
+        module = os.path.join("src", "jobs", "check_" + fixture.removesuffix(".charmi.in") + ".charmi")
         shutil.copy(os.path.join(FIXTURES, fixture), os.path.join(self.dir, module))
         try:
             env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
-            return subprocess.run([CHARMC, "test", "--no-run", module], cwd=self.dir, env=env,
+            mode = ["--timeout", "120"] if run else ["--no-run"]
+            return subprocess.run([CHARMC, "test", *mode, module], cwd=self.dir, env=env,
                                   capture_output=True, text=True, timeout=600)
         finally:
             os.unlink(os.path.join(self.dir, module))
@@ -63,13 +65,17 @@ class JobBorrowTests(unittest.TestCase):
                 with open(os.path.join(FIXTURES, fixture)) as f:
                     want = EXPECT.search(f.read())
                 self.assertIsNotNone(want, "no `// expect` line")
-                r = self.compile(fixture)
+                kind, what = want.group(1), want.group(2)
+                r = self.compile(fixture, run=kind == "-fatal")
                 out = r.stdout + r.stderr
-                if want.group(1) == "ok":
-                    self.assertEqual(r.returncode, 0, out)
+                if kind is None:
+                    self.assertEqual((what, r.returncode), ("ok", 0), out)
+                elif kind == "-error":
+                    self.assertNotEqual(r.returncode, 0, out)
+                    self.assertIn("error[" + what + "]", out)
                 else:
                     self.assertNotEqual(r.returncode, 0, out)
-                    self.assertIn("error[" + want.group(1) + "]", out)
+                    self.assertIn(what, out)
 
 
 if __name__ == "__main__":

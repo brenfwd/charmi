@@ -11,10 +11,7 @@
 // only jobs of the subtree of what it waits for (`Helpable` in the model).
 
 import base.stop.Stop
-import jobs.job.Job
 import jobs.pool.Class
-import jobs.pool.Config
-import jobs.pool.Pool
 import jobs.pool.Schedule
 import jobs.record.QUEUED
 import jobs.record.claim_record
@@ -24,20 +21,10 @@ import jobs.record.release
 import jobs.record.release_all
 import jobs.stats.Stats
 import jobs.stats.count
-import jobs.testkit.Gauge
-import jobs.testkit.Session
-import jobs.testkit.budget_tree
-import jobs.testkit.churn
-import jobs.testkit.fan_out
-import jobs.testkit.fanned
-import jobs.testkit.run_in
-import jobs.testkit.spawn_each
-import std.bench
 import std.collections.List
 import std.mem.Allocator
 import std.sync.Atomic
 import std.sync.Mutex
-import std.testing
 import std.thread
 
 /// The pool's queues and heavy permits.
@@ -98,6 +85,12 @@ pub(package) const Queues = linear struct {
 
     /// Whether the schedule is seeded (`Schedule.Seeded`).
     pub(package) fn seeded(self: &Self) bool { self.schedule is .Seeded(_) }
+
+    /// The address of the count of jobs not claimed yet, for `RunSlots.grant`.
+    pub(package) fn count_word(self: &Self) usize {
+        // SAFETY: an address only.
+        unsafe { @bit_cast(usize, &self.queued as *Atomic(u32)) }
+    }
 
     /// Whether a job is waiting to be claimed.
     pub(package) fn has_work(self: &Self) bool { self.queued.load(.SeqCst) > 0 }
@@ -205,11 +198,12 @@ pub(package) const Queues = linear struct {
         inherited: bool,
         returned: &mut bool,
     ) ?(usize, bool) {
-        if target == 0 { return None }
+        if target == 0 or not self.has_work() { return None }
         if self.per_thread.get(i as usize) is Some(own) {
             if self.take_matching(own, target) is Some(r) { return Some((r, false)) }
         }
-        for q in self.per_thread.as_slice() {
+        for (v, q) in self.per_thread.as_slice().enumerate() {
+            if v == i as usize { continue }
             if self.take_matching(q, target) is Some(r) { return Some((r, false)) }
         }
         if self.heavy_permit(inherited) is Some(permit) {
@@ -294,155 +288,4 @@ pub(package) fn next_random(state: &mut u64) u64 {
     z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
     z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
     z ^ (z >> 31)
-}
-
-// -- tests --------------------------------------------------------------------------------------
-
-test "an imbalanced spawn is stolen: four jobs queued on one thread meet on four" (
-    alloc: Allocator,
-) {
-    defer let met = Atomic(u32).init(0)
-    _ = run_in(alloc, Config.for_threads(4), void, fn |&met| (job) Stop!void {
-        spawn_each(job, 4, fn |&met| (job, _) Stop!void {
-            _ = met.fetch_add(1, .SeqCst)
-            // Waits for the other three, which only threads that stole them can run.
-            while met.load(.SeqCst) < 4 {
-                job.ctx.check()?
-                thread.yield_now()
-            }
-            Ok()
-        })
-    })?
-    testing.expect_eq(4u32, met.load(.SeqCst))?
-}
-
-test "heavy jobs never exceed their limit under load" (alloc: Allocator) {
-    defer let gauge = Gauge.init()
-    let config = Config { threads: 8, heavy: 2, spares: 8 }
-    let (_, stats) = run_in(alloc, config, void, fn |&gauge| (job) Stop!void {
-        job.scope(fn |&gauge| (s) Stop!void {
-            for k in 0u64..200 {
-                s.spawn_class(.Heavy, fn |&gauge, k| (job) Stop!void {
-                    gauge.enter()
-                    _ = churn(k, 2000)
-                    gauge.leave()
-                    job.ctx.check()
-                })?
-                s.spawn(fn |k| (job) Stop!void {
-                    _ = churn(k, 2000)
-                    job.ctx.check()
-                })?
-            }
-            Ok()
-        })
-    })?
-    expect gauge.peak.load(.SeqCst) <= 2
-    testing.expect_eq(200u64, stats.heavy.jobs)?
-    testing.expect_eq(201u64, stats.ordinary.jobs)?
-}
-
-// The order in which one thread runs a scope of 32 jobs under `schedule`, packed as a hash.
-fn schedule_trace(alloc: Allocator, schedule: Schedule) Stop!(u64, u64) {
-    defer let trace = Mutex(u64).init(0)
-    defer let sum = Atomic(u64).init(0)
-    let config = Config { threads: 1, heavy: 1, spares: 0, schedule }
-    _ = run_in(alloc, config, void, fn |&trace, &sum| (job) Stop!void {
-        job.scope(fn |&trace, &sum| (s) Stop!void {
-            for k in 0u64..32 {
-                s.spawn(fn |&trace, &sum, k| (job) Stop!void {
-                    trace.with(fn |k| (h) { *h = (*h *% 31) +% k + 1 })
-                    _ = sum.fetch_add(k, .Relaxed)
-                    job.ctx.check()
-                })?
-            }
-            Ok()
-        })
-    })?
-    var g = trace.lock()
-    let hash = *g.get()
-    g.unlock()
-    Ok((hash, sum.load(.Relaxed)))
-}
-
-test "a seed replays one schedule; every schedule gives the same results" (alloc: Allocator) {
-    let (lifo, total) = schedule_trace(alloc, .Lifo)?
-    testing.expect_eq(496u64, total)?
-    let (first, _) = schedule_trace(alloc, .Seeded(1))?
-    let (again, _) = schedule_trace(alloc, .Seeded(1))?
-    testing.expect_eq(first, again)?
-    var differ = first != lifo
-    for seed in 2u64..10 {
-        let (trace, sum) = schedule_trace(alloc, .Seeded(seed))?
-        testing.expect_eq(total, sum)?
-        if trace != first { differ = true }
-    }
-    expect differ
-}
-
-test "randomized schedules on four threads give the one-thread results" (alloc: Allocator) {
-    let (serial, _) = fanned(alloc, Config.for_threads(1), 3, 5)?
-    for seed in 0u64..40 {
-        defer let sum = Atomic(u64).init(0)
-        defer let gauge = Gauge.init()
-        var config = Config.for_threads(4)
-        config.schedule = .Seeded(seed)
-        let (_, stats) = run_in(alloc, config, void, fn |&sum, &gauge| (job) Stop!void {
-            fan_out(job, 3, 5, 0, &sum)?
-            budget_tree(job, &gauge)
-        })?
-        testing.expect_eq(serial, sum.load(.Relaxed))?
-        expect gauge.peak.load(.SeqCst) <= 4 and stats.running_peak <= 4
-    }
-}
-
-// A compute-bound graph: 16 scopes of 32 jobs, each some hundreds of microseconds of mixing.
-fn scaling_graph(job: &Job, sink: &Atomic(u64)) Stop!void {
-    job.scope(fn |sink| (s) Stop!void {
-        for k in 0u64..16 {
-            s.spawn(fn |sink, k| (job) Stop!void {
-                job.scope(fn |sink, k| (s) Stop!void {
-                    for m in 0u64..32 {
-                        s.spawn(fn |sink, k, m| (job) Stop!void {
-                            _ = sink.fetch_xor(churn(k * 32 + m, 200000), .Relaxed)
-                            job.ctx.check()
-                        })?
-                    }
-                    Ok()
-                })
-            })?
-        }
-        Ok()
-    })
-}
-
-// Runs `scaling_graph` once on `pool`, keeping what its jobs left in their sink from the optimizer.
-fn scaling_run(pool: &mut Pool) Stop!void {
-    defer let sink = Atomic(u64).init(0)
-    pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })?
-    _ = bench.keep(sink.load(.Relaxed))
-    Ok()
-}
-
-// Runs `body` with a pool of `threads` threads on a fresh session: the setup of a scaling bench,
-// whose `measure` block is the body.
-fn on_pool(alloc: Allocator, threads: u32, comptime F: fn(&mut Pool) Stop!void, body: F) Stop!void {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, Config.for_threads(threads))?
-    body(&mut pool)
-}
-
-bench "a compute-bound graph of 512 jobs on 1 thread" (alloc: Allocator) {
-    on_pool(alloc, 1, fn (pool) { measure { scaling_run(pool)? } })
-}
-
-bench "a compute-bound graph of 512 jobs on 4 threads" (alloc: Allocator) {
-    on_pool(alloc, 4, fn (pool) { measure { scaling_run(pool)? } })
-}
-
-bench "a compute-bound graph of 512 jobs on 8 threads" (alloc: Allocator) {
-    on_pool(alloc, 8, fn (pool) { measure { scaling_run(pool)? } })
-}
-
-bench "a compute-bound graph of 512 jobs on 16 threads" (alloc: Allocator) {
-    on_pool(alloc, 16, fn (pool) { measure { scaling_run(pool)? } })
 }

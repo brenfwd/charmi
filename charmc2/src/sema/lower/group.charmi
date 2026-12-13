@@ -1,0 +1,230 @@
+// sema.lower.group: what a `defer <call>` group is made of, so that it is lowered once and
+// written again at every later exit with temporaries of its own.
+//
+// Exports, each imported by name (`import sema.lower.group.Renaming`): `Fresh`, `Recipe`,
+// `Source`, `Renaming`.
+//
+// While a group is captured (`Lowerer.begin_group`), the lowerer records each temporary it makes
+// (`Fresh`) and how each place it makes was made (`Recipe`).  At a later exit the temporaries are
+// made again, the recipes replayed over them in order, and each captured instruction written with
+// its places and locals renamed (`Renaming`): the group's instructions are copied, not lowered
+// again from the tree.  Places and locals the group did not make (the values the call names) keep
+// their ids.
+
+import base.stop.Stop
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.inst.Aggregate
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.Call
+import cir.inst.Callee
+import cir.inst.Cast
+import cir.inst.Discriminant
+import cir.inst.Inst
+import cir.inst.Intrinsic
+import cir.inst.Len
+import cir.inst.MakeView
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.inst.RawAddr
+import cir.inst.Ref
+import cir.inst.Repeat
+import cir.inst.Slice
+import cir.inst.Unary
+import cir.inst.ViewConst
+import cir.inst.ViewUpcast
+import types.key.TypeId
+
+/// A temporary made while a group was captured.
+pub const Fresh = struct {
+    pub local: LocalId,
+    pub ty: TypeId,
+    pub span: ?SpanId,
+}
+
+/// How a place made while a group was captured was made.
+pub const Source = enum {
+    /// The place of a local.
+    Local(LocalId),
+    /// A place followed by one step.
+    Project(PlaceId, Projection),
+}
+
+/// A place made while a group was captured, and how.
+pub const Recipe = struct {
+    pub made: PlaceId,
+    pub from: Source,
+}
+
+/// The new ids of a group's temporaries and places at one exit.
+pub const Renaming = linear struct {
+    locals: Map(u32, LocalId),
+    places: Map(u32, PlaceId),
+    alloc: Allocator,
+
+    /// No renaming yet.  `alloc` holds the operand lists of the renamed instructions, which live
+    /// as long as the job.
+    pub fn init(alloc: Allocator) Renaming {
+        Renaming {
+            locals: Map(u32, LocalId).init(alloc),
+            places: Map(u32, PlaceId).init(alloc),
+            alloc
+        }
+    }
+
+    /// Frees the maps.
+    pub fn deinit(self: Renaming) void {
+        let Renaming { locals, places, alloc: _ } = self
+        locals.deinit()
+        places.deinit()
+    }
+
+    /// Local `old` is `new` at this exit.
+    pub fn add_local(self: &mut Renaming, old: LocalId, new: LocalId) Stop!void {
+        _ = self.locals.insert(old.raw(), new)?
+        Ok()
+    }
+
+    /// Place `old` is `new` at this exit.
+    pub fn add_place(self: &mut Renaming, old: PlaceId, new: PlaceId) Stop!void {
+        _ = self.places.insert(old.raw(), new)?
+        Ok()
+    }
+
+    /// The local `old` is at this exit.
+    pub fn local(self: &Renaming, old: LocalId) LocalId { *(self.locals.get(&old.raw()) ?? &old) }
+
+    /// The place `old` is at this exit.
+    pub fn place(self: &Renaming, old: PlaceId) PlaceId { *(self.places.get(&old.raw()) ?? &old) }
+
+    /// Projection `step` at this exit: an index reads its renamed local.
+    pub fn step(self: &Renaming, step: Projection) Projection {
+        if step is .Index(local) { return Projection.Index(self.local(local)) }
+        step
+    }
+
+    /// Instruction `inst` of the group at this exit.
+    // fmt-allow: too-long-fn one arm per instruction kind
+    pub fn inst(self: &Renaming, inst: Inst) Stop!Inst {
+        Ok(
+            match inst {
+                .Assign(v) => Inst.Assign(Assign {
+                    dst: self.place(v.dst),
+                    src: self.operand(v.src)
+                }),
+                .Ref(v) => Inst.Ref(Ref {
+                    dst: self.place(v.dst),
+                    of: self.place(v.of),
+                    kind: v.kind
+                }),
+                .RawAddr(v) => Inst.RawAddr(RawAddr {
+                    dst: self.place(v.dst),
+                    of: self.place(v.of),
+                    mutable: v.mutable
+                }),
+                .Slice(v) => Inst.Slice(Slice {
+                    dst: self.place(v.dst),
+                    of: self.place(v.of),
+                    lo: self.maybe(v.lo),
+                    hi: self.maybe(v.hi),
+                    kind: v.kind
+                }),
+                .Unary(v) => Inst.Unary(Unary {
+                    dst: self.place(v.dst),
+                    op: v.op,
+                    arg: self.operand(v.arg)
+                }),
+                .Binary(v) => Inst.Binary(Binary {
+                    dst: self.place(v.dst),
+                    op: v.op,
+                    lhs: self.operand(v.lhs),
+                    rhs: self.operand(v.rhs)
+                }),
+                .Cast(v) => Inst.Cast(Cast {
+                    dst: self.place(v.dst),
+                    kind: v.kind,
+                    arg: self.operand(v.arg)
+                }),
+                .Aggregate(v) => Inst.Aggregate(Aggregate {
+                    dst: self.place(v.dst),
+                    kind: v.kind,
+                    args: self.operands(v.args)?
+                }),
+                .Repeat(v) => Inst.Repeat(Repeat {
+                    dst: self.place(v.dst),
+                    arg: self.operand(v.arg)
+                }),
+                .Len(v) => Inst.Len(Len { dst: self.place(v.dst), of: self.place(v.of) }),
+                .Discriminant(v) => Inst.Discriminant(Discriminant {
+                    dst: self.place(v.dst),
+                    of: self.place(v.of)
+                }),
+                .Call(v) => Inst.Call(Call {
+                    dst: self.maybe_place(v.dst),
+                    callee: self.callee(v.callee),
+                    args: self.operands(v.args)?,
+                    in_unsafe: v.in_unsafe,
+                    spawn: v.spawn
+                }),
+                .MakeView(v) => Inst.MakeView(MakeView {
+                    dst: self.place(v.dst),
+                    mode: v.mode,
+                    arg: self.operand(v.arg),
+                    concrete: v.concrete
+                }),
+                .ViewUpcast(v) => Inst.ViewUpcast(ViewUpcast {
+                    dst: self.place(v.dst),
+                    arg: self.operand(v.arg)
+                }),
+                .ViewConst(v) => Inst.ViewConst(ViewConst {
+                    dst: self.place(v.dst),
+                    view: self.place(v.view),
+                    slot: v.slot
+                }),
+                .Intrinsic(v) => Inst.Intrinsic(Intrinsic {
+                    dst: self.maybe_place(v.dst),
+                    op: v.op,
+                    args: self.operands(v.args)?
+                }),
+                .StorageLive(local) => Inst.StorageLive(self.local(local)),
+                .StorageDead(local) => Inst.StorageDead(self.local(local)),
+                .Deferred(v) => Inst.Deferred(v),
+            },
+        )
+    }
+
+    fn operand(self: &Renaming, operand: Operand) Operand {
+        match operand {
+            .Copy(place) => Operand.Copy(self.place(place)),
+            .Move(place) => Operand.Move(self.place(place)),
+            .Const(value) => Operand.Const(value),
+        }
+    }
+
+    fn maybe(self: &Renaming, operand: ?Operand) ?Operand {
+        if operand is Some(o) { Some(self.operand(o)) } else { None }
+    }
+
+    fn maybe_place(self: &Renaming, place: ?PlaceId) ?PlaceId {
+        if place is Some(p) { Some(self.place(p)) } else { None }
+    }
+
+    fn callee(self: &Renaming, callee: Callee) Callee {
+        if callee is .Indirect(target) { return Callee.Indirect(self.operand(target)) }
+        callee
+    }
+
+    // `operands` renamed, in a list that lives as long as the job.
+    fn operands(self: &Renaming, operands: []Operand) Stop![]Operand {
+        var out = List(Operand).init(self.alloc)
+        for operand in operands {
+            if out.push(self.operand(operand)) is Err(_) {
+                out.deinit()
+                return Err(Stop.OutOfMemory)
+            }
+        }
+        Ok(out.leak())
+    }
+}

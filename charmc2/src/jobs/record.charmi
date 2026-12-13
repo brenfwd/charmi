@@ -19,6 +19,7 @@ import jobs.job.Job
 import jobs.pool.Class
 import std.mem
 import std.mem.Allocator
+import std.meta
 import std.sync.Atomic
 
 // A record's `state`.
@@ -43,6 +44,9 @@ pub(package) const Record = linear struct {
     // A future with no job behind it (`Job.future_for`): its waiters help with the subtree of its
     // producer (its parent, 0 when the producer had ended), and its thread is the producer's.
     pub(package) mut cell: bool,
+    // The job's closure owns linear values: it is called even when the job is cancelled before it
+    // starts (its context then cancelled), so that it releases them.
+    pub(package) mut owns: bool,
     // Written by the owner before `DONE`, read after it.
     pub(package) mut outcome: ?Stop,
     pub(package) mut reason: ?StopReason,
@@ -135,7 +139,6 @@ pub(package) fn Boxed(comptime F: type, comptime T: type) type {
     linear struct {
         head: Record,
         f: F,
-        ran: bool,
         result: ?T,
         alloc: Allocator,
 
@@ -164,6 +167,7 @@ pub(package) fn Boxed(comptime F: type, comptime T: type) type {
                 tag,
                 parent,
                 cell: false,
+                owns: F.linear,
                 outcome: None,
                 reason: None,
                 inherited: None,
@@ -172,7 +176,7 @@ pub(package) fn Boxed(comptime F: type, comptime T: type) type {
             }
             // SAFETY: `p` is a fresh block for one box; `parent` is live and held by the caller.
             unsafe {
-                p.write(Self { head, f, ran: false, result: None, alloc })
+                p.write(Self { head, f, result: None, alloc })
                 if parent != 0 { retain(parent) }
                 Ok(@bit_cast(usize, p))
             }
@@ -183,7 +187,6 @@ pub(package) fn Boxed(comptime F: type, comptime T: type) type {
             // SAFETY: `addr` is this box, claimed by the calling thread; the closure is read once.
             unsafe {
                 let p = @bit_cast(*mut Self, addr)
-                (*p).ran = true
                 var call = (&mut (*p).f as *mut F).read()
                 match call(job) {
                     Ok(v) => (&mut (*p).result as *mut ?T).write(Some(v)),
@@ -192,15 +195,15 @@ pub(package) fn Boxed(comptime F: type, comptime T: type) type {
             }
         }
 
-        // Frees the box: the closure if it never ran, the result if no one took it.
+        // Frees the box and the result.  A closure that ran was moved out.  One that owns linear
+        // values is called even when its job is cancelled (`Record.owns`); it stays unrun only
+        // when no stack segment could be had for it (`Core.refuse`), and what it holds is lost.
         fn drop(addr: usize) void {
             // SAFETY: the last reference is gone; nothing reads the box again.
             unsafe {
                 let p = @bit_cast(*mut Self, addr)
-                let Self { head, f, ran, result, alloc } = p.read()
-                // A closure that ran was moved out; one that never ran holds only borrows.
+                let Self { head, f, result, alloc } = p.read()
                 mem.leak(F, f)
-                _ = ran
                 free_box(Self, T, p, head, result, alloc)
             }
         }
@@ -236,6 +239,7 @@ pub(package) fn Cell(comptime T: type) type {
                 tag,
                 parent,
                 cell: true,
+                owns: false,
                 outcome: None,
                 reason: None,
                 inherited: None,
@@ -293,7 +297,7 @@ unsafe fn free_box(
 ) void {
     // SAFETY: the caller's guarantee.
     unsafe {
-        mem.leak(?T, result)
+        meta.release_value(?T, result)
         mem.leak(Record, head)
         alloc.destroy(B, p)
     }
