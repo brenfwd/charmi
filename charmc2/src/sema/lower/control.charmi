@@ -1,0 +1,273 @@
+// sema.lower.control: blocks, branches, loops and the exits of `break`, `continue`, `return`.
+//
+// Exports, each imported by name (`import sema.lower.control.block`): `block`, `if_else`,
+// `branch_on`, `and_or`, `loop_value`, `for_range`, `break_to`, `continue_to`, `return_from`.
+//
+//   Block      a scope: each statement in turn (its temporaries end with it), the tail into
+//              the destination (`const void{}` for a `void` block that has a place to fill),
+//              then the scope's exit at the closing brace
+//   If         the condition branches straight to the arms: an `And` or `Or` is a chain of
+//              branches, a `Test` is its decision, anything else one `branch`; the bindings of
+//              the tests are in a scope that the `then` arm ends
+//   And, Or    as a value: the left side into the destination, then the right one only where
+//              it decides
+//   Loop       a header block the body ends back at; `break` leaves the scopes opened since the
+//              loop began and goes to the block after it, `continue` to the header
+//   ForRange   a hidden counter of the base type steps from `lo`; the body's counter is a copy
+//              (a `to_range` when its type is a `Range`, whose `range_fit` the analysis proves
+//              from the test before it).  Exclusive: `n < hi` before each turn, `n + 1` after.
+//              Inclusive: `lo <= hi` once, then `n == hi` ends the loop before `n + 1`, which
+//              therefore cannot overflow
+//   Return     the value into the result local, every scope's exit (an error exit when the value
+//              is an `Err` or `None` case), then `return`
+
+import cir.ids.BlockId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.Branch
+import cir.inst.Cast
+import cir.inst.CastKind
+import cir.inst.Operand
+import cir.inst.Terminator
+import sema.lower.exit
+import sema.lower.expr
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Dst
+import sema.lower.lowerer.Frame
+import sema.lower.lowerer.Lowerer
+import sema.lower.lowerer.NESTING
+import sema.lower.pattern
+import sema.lower.scope.Exit
+import sema.tt.ids.LabelId
+import sema.tt.ids.NodeId
+import sema.tt.node.Block
+import sema.tt.node.Both
+import sema.tt.node.Break
+import sema.tt.node.ForRange
+import sema.tt.node.If
+import sema.tt.node.Loop
+import types.key.BOOL
+import types.key.TypeId
+import types.key.VOID
+
+/// `{ stmts.. tail }` into `dst`.
+pub fn block(l: &mut Lowerer, n: NodeId, b: Block, dst: Dst) Deep!void {
+    if b.is_unsafe { l.unsafe_depth += 1 }
+    l.scopes.open()?
+    for stmt in b.stmts {
+        if not l.live() { break }
+        let mark = l.temps.len()
+        expr.statement(l, stmt)?
+        exit.end_temps(l, mark)?
+    }
+    if b.tail is Some(tail) {
+        let mark = l.temps.len()
+        expr.value_into(l, tail, dst)?
+        exit.end_temps(l, mark)?
+    } else if dst is .Place(at) and l.tree.ty(n) == VOID {
+        let src = Operand.Const(l.void_value()?)
+        _ = l.push(.Assign(Assign { dst: at, src }), None)?
+    }
+    exit.close_scope(l, l.end_span(n)?)?
+    if b.is_unsafe { l.unsafe_depth -= 1 }
+    Ok()
+}
+
+/// `if cond { then } else { otherwise }` into `dst`.
+pub fn if_else(l: &mut Lowerer, n: NodeId, v: If, dst: Dst) Deep!void {
+    let then = l.block()?
+    // Without an `else` that writes something, a false condition goes straight on.
+    let fills = dst is .Place(_) and l.tree.ty(n) == VOID
+    let has_else = v.otherwise is Some(_) or fills
+    let otherwise = if has_else { Some(l.block()?) } else { None }
+    let join = l.block()?
+    // The scope of what the condition's tests bind; the `then` arm ends it.
+    l.scopes.open()?
+    branch_on(l, v.cond, then, otherwise ?? join)?
+    l.open(then)?
+    expr.value_into(l, v.then, dst)?
+    exit.close_scope(l, None)?
+    l.goto(join, None)?
+    if otherwise is Some(block) {
+        l.open(block)?
+        if v.otherwise is Some(other) {
+            expr.value_into(l, other, dst)?
+        } else if dst is .Place(at) {
+            let src = Operand.Const(l.void_value()?)
+            _ = l.push(.Assign(Assign { dst: at, src }), None)?
+        }
+        l.goto(join, None)?
+    }
+    l.open(join)?
+    Ok()
+}
+
+/// Goes to `yes` when the `bool` condition `cond` holds and to `no` otherwise; a `Test` in it
+/// binds its names on the way to `yes`.
+@recursive(max_depth = NESTING)
+pub fn branch_on(l: &mut Lowerer, cond: NodeId, yes: BlockId, no: BlockId) Deep!void {
+    match l.tree.node(cond) {
+        .And(both) => {
+            let rest = l.block()?
+            branch_on(l, both.lhs, rest, no)?
+            l.open(rest)?
+            branch_on(l, both.rhs, yes, no)
+        },
+        .Or(both) => {
+            let rest = l.block()?
+            branch_on(l, both.lhs, yes, rest)?
+            l.open(rest)?
+            branch_on(l, both.rhs, yes, no)
+        },
+        .Test(t) => pattern.test_branch(l, cond, t, yes, no),
+        _ => {
+            let value = expr.operand(l, cond)?
+            let span = l.span(cond)?
+            Ok(l.end(.Branch(Branch { cond: value, on_true: yes, on_false: no }), span)?)
+        },
+    }
+}
+
+/// `lhs and rhs` (`is_and`) or `lhs or rhs` as a value into `dst`.
+pub fn and_or(l: &mut Lowerer, n: NodeId, both: Both, is_and: bool, dst: Dst) Deep!void {
+    let at = expr.dst_place(l, n, dst)?
+    expr.value_into(l, both.lhs, .Place(at))?
+    let rest = l.block()?
+    let join = l.block()?
+    let (yes, no) = if is_and { (rest, join) } else { (join, rest) }
+    l.end(.Branch(Branch { cond: .Copy(at), on_true: yes, on_false: no }), l.span(n)?)?
+    l.open(rest)?
+    expr.value_into(l, both.rhs, .Place(at))?
+    l.open(join)?
+    Ok()
+}
+
+/// `loop { body }`: its value is what a `break` gives.
+pub fn loop_value(l: &mut Lowerer, n: NodeId, v: Loop, dst: Dst) Deep!void {
+    let header = l.block()?
+    let after = l.block()?
+    l.open(header)?
+    let depth = l.scopes.depth()
+    l.enter_loop(v.label, Frame { next: header, exit: after, depth, dst })?
+    expr.value_into(l, v.body, .Discard)?
+    l.goto(header, l.end_span(n)?)?
+    l.open(after)?
+    Ok()
+}
+
+/// `for counter in lo..hi { body }` (`..=` when inclusive).
+pub fn for_range(l: &mut Lowerer, n: NodeId, v: ForRange) Deep!void {
+    let counter_ty = l.tree.local(v.counter).ty
+    let base = l.types.base(l.ctx, counter_ty)?
+    let count = l.temp_place(base)?
+    let last = l.temp_place(base)?
+    expr.value_into(l, v.lo, .Place(count))?
+    expr.value_into(l, v.hi, .Place(last))?
+    let body = l.block()?
+    let step = l.block()?
+    let after = l.block()?
+    let span = l.span(n)?
+    let first = if v.inclusive { BinaryOp.Le } else { BinaryOp.Lt }
+    compare(l, first, count, last, body, after, span)?
+    l.open(body)?
+    let depth = l.scopes.depth()
+    l.enter_loop(v.label, Frame { next: step, exit: after, depth, dst: .Discard })?
+    turn(l, v, count, counter_ty, base)?
+    l.goto(step, l.end_span(v.body)?)?
+    l.open(step)?
+    if v.inclusive {
+        let more = l.block()?
+        compare(l, .Eq, count, last, after, more, span)?
+        l.open(more)?
+        increment(l, count, base, span)?
+        l.goto(body, span)?
+    } else {
+        increment(l, count, base, span)?
+        let check = l.block()?
+        l.goto(check, span)?
+        l.open(check)?
+        compare(l, .Lt, count, last, body, after, span)?
+    }
+    l.open(after)?
+    Ok()
+}
+
+/// `break` out of the loop `label`, with its value.
+pub fn break_to(l: &mut Lowerer, n: NodeId, v: Break) Deep!void {
+    let frame = l.frame(v.label) ?? return Err(l.bug("lower: a break out of no loop"))
+    if v.value is Some(value) { expr.value_into(l, value, frame.dst)? }
+    let span = l.span(n)?
+    exit.leave(l, frame.depth, .Plain, span)?
+    Ok(l.goto(frame.exit, span)?)
+}
+
+/// `continue` the loop `label`.
+pub fn continue_to(l: &mut Lowerer, n: NodeId, label: LabelId) Deep!void {
+    let frame = l.frame(label) ?? return Err(l.bug("lower: a continue of no loop"))
+    let span = l.span(n)?
+    exit.leave(l, frame.depth, .Plain, span)?
+    Ok(l.goto(frame.next, span)?)
+}
+
+/// `return value`: the value into the result, every scope's exit, `return`.
+pub fn return_from(l: &mut Lowerer, n: NodeId, value: ?NodeId) Deep!void {
+    let result = l.place_of(l.result)?
+    if value is Some(v) {
+        expr.value_into(l, v, .Place(result))?
+    } else {
+        let src = Operand.Const(l.void_value()?)
+        _ = l.push(.Assign(Assign { dst: result, src }), l.span(n)?)?
+    }
+    let kind = if exit.is_error_exit(l, value) { Exit.Error } else { Exit.Plain }
+    let span = l.span(n)?
+    exit.leave(l, 0, kind, span)?
+    exit.end_closure(l, span)?
+    Ok(l.end(Terminator.Return, span)?)
+}
+
+// One turn of a counted loop's body: the counter's scope, its value, the body.
+fn turn(l: &mut Lowerer, v: ForRange, count: PlaceId, ty: TypeId, base: TypeId) Deep!void {
+    l.scopes.open()?
+    let counter = l.local(v.counter)?
+    _ = l.push(.StorageLive(counter), None)?
+    l.scopes.declare(.Local(counter))?
+    let at = l.place_of(counter)?
+    let span = l.span_at(l.tree.local(v.counter).origin())?
+    if ty == base {
+        _ = l.push(.Assign(Assign { dst: at, src: .Copy(count) }), span)?
+    } else {
+        let kind = if l.types.key(ty) is .Range(_) {
+            CastKind.ToRange
+        } else {
+            CastKind.Distinct
+        }
+        _ = l.push(.Cast(Cast { dst: at, kind, arg: .Copy(count) }), span)?
+    }
+    expr.value_into(l, v.body, .Discard)?
+    exit.close_scope(l, l.end_span(v.body)?)
+}
+
+// `c = op copy a, copy b; branch copy c, yes, no`.
+fn compare(
+    l: &mut Lowerer,
+    op: BinaryOp,
+    a: PlaceId,
+    b: PlaceId,
+    yes: BlockId,
+    no: BlockId,
+    span: ?SpanId,
+) Deep!void {
+    let c = l.temp_place(BOOL)?
+    _ = l.push(.Binary(Binary { dst: c, op, lhs: .Copy(a), rhs: .Copy(b) }), span)?
+    Ok(l.end(.Branch(Branch { cond: .Copy(c), on_true: yes, on_false: no }), span)?)
+}
+
+// `n = add copy n, const 1`.
+fn increment(l: &mut Lowerer, count: PlaceId, base: TypeId, span: ?SpanId) Deep!void {
+    let one = Operand.Const(l.int_value(base, 1)?)
+    _ = l.push(.Binary(Binary { dst: count, op: .Add, lhs: .Copy(count), rhs: one }), span)?
+    Ok()
+}

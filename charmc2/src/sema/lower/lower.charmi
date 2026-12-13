@@ -1,0 +1,140 @@
+// sema.lower.lower: a typed tree to CIR functions, one per body.
+//
+// Exports, each imported by name (`import sema.lower.lower.lower`): `lower`.
+//
+// The tree's own body (`MAIN_BODY`) becomes the function its `Body.name` names, with the
+// attributes `Input.attrs`; each closure literal's body becomes its closure's function, whose
+// first parameter is the closure (by reference or by value, as the function's type says) and
+// whose captures are fields of it.  When the tree reads `@in_comptime()`, every body is lowered a
+// second time for the interpreter (`Lowered.interpreted`), where it is `true`.
+//
+// A body is its parameters, the result local, and the root lowered into the result; the root's
+// scope ends at its closing brace and the function returns there.  `sema.lower.expr` documents
+// what each node becomes.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Attrs
+import cir.func.Function
+import cir.inst.Terminator
+import cir.types.Types
+import diag.diagnostic.Diagnostic
+import sema.lower.exit
+import sema.lower.expr
+import sema.lower.input.Input
+import sema.lower.input.Lowered
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Lowerer
+import sema.tt.ids.BodyId
+import sema.tt.ids.MAIN_BODY
+import sema.tt.tree.Tree
+import types.key.TypeId
+
+/// The CIR functions of `tree`, which must be `lowerable`.
+pub fn lower(ctx: &Ctx, tree: &Tree, types: &Types, input: &Input) Stop!Lowered {
+    if not tree.lowerable() { return Err(ctx.bug("lower: a tree with errors")) }
+    var lowered = Lowered.init(ctx.alloc())
+    match lower_all(ctx, tree, types, input, &mut lowered) {
+        Ok(_) => Ok(lowered),
+        Err(stop) => {
+            lowered.deinit()
+            Err(stop)
+        },
+    }
+}
+
+fn lower_all(ctx: &Ctx, tree: &Tree, types: &Types, input: &Input, out: &mut Lowered) Stop!void {
+    for body in tree.body_ids().iter() {
+        let function = lower_body(ctx, tree, types, input, body, false, &mut out.diagnostics)?
+        keep(&mut out.functions, function)?
+    }
+    if not tree.has_in_comptime() { return Ok() }
+    // The interpreter's copy finds nothing to report that the program's did not.
+    defer var again = List(Diagnostic).init(ctx.alloc())
+    for body in tree.body_ids().iter() {
+        keep(&mut out.interpreted, lower_body(ctx, tree, types, input, body, true, &mut again)?)?
+    }
+    Ok()
+}
+
+// Appends `function`; a function that cannot be stored is freed.
+fn keep(list: &mut List(Function), function: Function) Stop!void {
+    match list.try_push(function) {
+        Ok(_) => Ok(),
+        Err((_, back)) => {
+            back.deinit()
+            Err(Stop.OutOfMemory)
+        },
+    }
+}
+
+fn lower_body(
+    ctx: &Ctx,
+    tree: &Tree,
+    types: &Types,
+    input: &Input,
+    body: BodyId,
+    in_comptime: bool,
+    diagnostics: &mut List(Diagnostic),
+) Stop!Function {
+    let attrs = if body == MAIN_BODY { input.attrs } else { Attrs.plain() }
+    var l = Lowerer.init(ctx, tree, types, input, body, attrs)
+    l.in_comptime = in_comptime
+    match walk(&mut l) {
+        Ok(_) => l.finish(diagnostics),
+        Err(.StackExhausted) => {
+            l.abandon()
+            Err(ctx.exhausted("lower: a tree nested deeper than lowering goes"))
+        },
+        Err(.Stop(stop)) => {
+            l.abandon()
+            Err(stop)
+        },
+        Err(.OutOfMemory) => {
+            l.abandon()
+            Err(Stop.OutOfMemory)
+        },
+    }
+}
+
+// The parameters, the result, the root.
+fn walk(l: &mut Lowerer) Deep!void {
+    let body = *l.tree.body(l.body)
+    if body.closure is Some(closure_ty) { closure_param(l, closure_ty)? }
+    for param in body.params.iter() {
+        let declared = *l.tree.local(param)
+        let span = l.span_at(declared.origin())?
+        let local = l.b.param(declared.ty, declared.name, declared.mutable, span)?
+        l.bind(param, local)?
+    }
+    l.result = l.b.result(body.result)?
+    let entry = l.block()?
+    l.open(entry)?
+    let result = l.place_of(l.result)?
+    expr.value_into(l, body.root, .Place(result))?
+    let end = l.end_span(body.root)?
+    exit.leave(l, 0, .Plain, end)?
+    exit.end_closure(l, end)?
+    Ok(l.end(Terminator.Return, end)?)
+}
+
+// The closure, the first parameter of a closure's function: typed as the function takes it.
+fn closure_param(l: &mut Lowerer, closure_ty: TypeId) Deep!void {
+    let shape = l.types.closure_of(l.ctx, closure_ty)?
+        ?? return Err(l.bug("lower: a closure body of no closure type"))
+    let .Fn(function) = l.types.pool.value_key(shape.function) else {
+        return Err(l.bug("lower: a closure whose function is no function value"))
+    }
+    let .Fn(signature) = l.types.key(function.ty) else {
+        return Err(l.bug("lower: a closure function of no function type"))
+    }
+    let first = signature.params.get(0)
+        ?? return Err(l.bug("lower: a closure function without the closure"))
+    let local = l.b.param(first.ty, None, false, None)?
+    let whole = l.place_of(local)?
+    let by_reference = l.types.key(first.ty) is .Ref(_)
+    let held = if by_reference { l.project(whole, .Deref)? } else { whole }
+    l.closure = Some(held)
+    if not by_reference and l.types.is_linear(l.ctx, first.ty)? { l.owned_closure = Some(whole) }
+    Ok()
+}

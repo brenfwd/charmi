@@ -1,0 +1,555 @@
+// backend.lir.lower_call: calls, parameters and returns lowered by the calling conventions.
+//
+// Exports, each imported by name (`import backend.lir.lower_call.call`): `call`,
+// `receive_params`, `ret`, `returns_in_memory`, `call_named`, `call_shape`; for the lowering and
+// its tests alone.
+//
+// `backend.abi.classify` describes a call as pieces; this module moves each piece with ordinary
+// instructions.  A register piece of an integer the convention extends travels in an `i32`
+// register, extended as the piece says.  A piece in the stack argument area is a `stack OFF`
+// part for a value held in a register, else bytes copied to `[out + OFF]` just before the call.
+// A piece that carries a copy is a fresh slot holding the value, whose address travels.  A result
+// returned in memory is written where the call's destination is (a fresh slot when it has none),
+// whose address travels in the shape's result-pointer part; the callee keeps that address in a
+// slot, and on System V gives it back as integer result 0.
+
+import backend.abi.classify.classify
+import backend.abi.parts.Conv
+import backend.abi.shape.CallShape
+import backend.abi.shape.Ext as AbiExt
+import backend.abi.shape.Piece
+import backend.abi.shape.Signature
+import backend.lir.builder.PartClass
+import backend.lir.inst.Addr
+import backend.lir.inst.Callee as LirCallee
+import backend.lir.inst.Class
+import backend.lir.inst.PartReg
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower.Named
+import backend.lir.lower_mem
+import backend.lir.lower_mem.Val
+import backend.lir.lower_ops
+import backend.lir.lower_rep.float_class
+import backend.lir.lower_view
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Call
+import cir.inst.Operand
+import cir.types.Types
+import types.key.CallConv
+import types.key.TypeId
+import types.key.U8
+import types.layout.Layouts
+
+/// True when the function being lowered returns its result in memory.
+pub fn returns_in_memory(l: &mut Lower, ctx: &Ctx) Stop!bool {
+    Ok(own_shape(l, ctx)?.result_pointer is Some(_))
+}
+
+// The shape of the function being lowered, as its callers call it.
+fn own_shape(l: &mut Lower, ctx: &Ctx) Stop!CallShape {
+    shape_of(l, ctx, l.env.types.type_of(l.f.name), &[])
+}
+
+// The shape of a call of the function type `fn_ty` with `extra` variadic argument types.
+fn shape_of(l: &mut Lower, ctx: &Ctx, fn_ty: TypeId, extra: []TypeId) Stop!CallShape {
+    if extra.len == 0 and l.shapes.get(&fn_ty) is Some(known) { return Ok(*known) }
+    let shape = call_shape(ctx, l.env.types, l.env.layouts, fn_ty, extra)?
+    if extra.len == 0 { _ = l.shapes.insert(fn_ty, shape)? }
+    Ok(shape)
+}
+
+/// The shape of a call of the function type `fn_ty` with `extra` variadic argument types, by the
+/// target of `layouts`.
+pub fn call_shape(
+    ctx: &Ctx,
+    types: &Types,
+    layouts: &Layouts,
+    fn_ty: TypeId,
+    extra: []TypeId,
+) Stop!CallShape {
+    let .Fn(key) = types.key(fn_ty) else {
+        return Err(ctx.bug("lir.lower: a call of no function type"))
+    }
+    defer var params = List(TypeId).init(ctx.alloc())
+    for param in key.params { params.push(param.ty)? }
+    for ty in extra { params.push(ty)? }
+    let signature = Signature {
+        params: params.as_slice(),
+        result: key.result,
+        conv: if key.conv == CallConv.C { Conv.C } else { Conv.Charmi },
+        fixed: if key.variadic { Some(key.params.len.truncate(u32)) } else { None },
+    }
+    classify(ctx, layouts, &signature)
+}
+
+// -- the callee's side --------------------------------------------------------------------
+
+/// The `param` instructions of the entry block: each parameter into its home.
+pub fn receive_params(l: &mut Lower, ctx: &Ctx) Stop!void {
+    let shape = own_shape(l, ctx)?
+    // Every `param` first, in the order of the pieces; then each is stored where it lives.
+    var result_pointer: ?VReg = None
+    if shape.result_pointer is Some(part) { result_pointer = Some(l.b.param(.I64, part)?) }
+    defer var arrived = List(?VReg).init(ctx.alloc())
+    for index in 0..l.f.params().len as usize {
+        for piece in shape.param(index) { arrived.push(arrive(l, piece)?)? }
+    }
+    if result_pointer is Some(pointer) and l.home(l.f.result()) is .Behind(slot) {
+        l.b.store(.I64, Addr.at(.Slot(slot), 0), .Reg(pointer))?
+    }
+    var next: usize = 0
+    for (index, local) in l.f.params().iter().enumerate() {
+        let pieces = shape.param(index)
+        let mine = arrived.as_slice().slice(next, next + pieces.len) ?? &[]
+        next += pieces.len
+        place_param(l, ctx, local, pieces, mine)?
+    }
+    Ok()
+}
+
+// The register a piece arrives in, `None` for a piece in the stack area.
+fn arrive(l: &mut Lower, piece: Piece) Stop!?VReg {
+    if piece.part is .Stack(_) { return Ok(None) }
+    let class = if piece.copy { Class.I64 } else { piece_class(piece, false) }
+    Ok(Some(l.b.param(class, piece.part)?))
+}
+
+// Stores the pieces of parameter `local`, which arrived in `arrived`, where it lives.
+fn place_param(
+    l: &mut Lower,
+    ctx: &Ctx,
+    local: LocalId,
+    pieces: []Piece,
+    arrived: []?VReg,
+) Stop!void {
+    match l.home(local) {
+        .Nowhere => Ok(),
+        .Reg => {
+            let piece = pieces.get(0)
+                ?? return Err(ctx.bug("lir.lower: a register parameter without a piece"))
+            let class = lower_mem.reg_class(l, ctx, l.f.local(local).ty)?
+            let value = receive_scalar(l, *piece, class, *(arrived.get(0) ?? &None))?
+            l.set_value(local, value)
+            Ok()
+        },
+        .Slot(slot) => {
+            let size = lower_mem.info(l, ctx, l.f.local(local).ty)?.layout.size
+            for (k, piece) in pieces.enumerate() {
+                receive_piece(l, Addr.at(.Slot(slot), 0), piece, size, *(arrived.get(k) ?? &None))?
+            }
+            Ok()
+        },
+        .Behind(_) => Err(ctx.bug("lir.lower: a parameter behind a pointer")),
+    }
+}
+
+// A whole parameter held in a register of `class`, from its one piece.
+fn receive_scalar(l: &mut Lower, piece: Piece, class: Class, arrived: ?VReg) Stop!VReg {
+    let value = match piece.part {
+        .Stack(offset) => l.b.load(
+            class,
+            class,
+            .Zero,
+            Addr.at(.In, lower_mem.small(offset as u64)),
+        )?,
+        .Int(_) | .Float(_) | .Sret => arrived ?? l.b.iconst(class, 0)?,
+    }
+    lower_ops.resize(l, value, class, false)
+}
+
+// One piece of a parameter held in memory at `home`, of `size` bytes.
+fn receive_piece(l: &mut Lower, home: Addr, piece: Piece, size: u64, arrived: ?VReg) Stop!void {
+    let at = lower_mem.plus(l, home, piece.offset as u64)?
+    if piece.copy {
+        let copy = match piece.part {
+            .Stack(offset) => l.b.load(
+                .I64,
+                .I64,
+                .Zero,
+                Addr.at(.In, lower_mem.small(offset as u64)),
+            )?,
+            .Int(_) | .Float(_) | .Sret => arrived ?? l.b.iconst(.I64, 0)?,
+        }
+        return lower_mem.copy_mem(l, home, Addr.at(.Reg(copy), 0), size)
+    }
+    match piece.part {
+        .Stack(offset) => lower_mem.copy_mem(
+            l,
+            at,
+            Addr.at(.In, lower_mem.small(offset as u64)),
+            piece.bytes as u64,
+        ),
+        .Float(_) => {
+            let value = arrived ?? return Ok()
+            l.b.store(l.b.class_of(value), at, .Reg(value))
+        },
+        .Int(_) | .Sret => {
+            let value = arrived ?? return Ok()
+            lower_mem.store_piece(l, at, piece.bytes, value)
+        },
+    }
+}
+
+// The class of the register a piece travels in.
+fn piece_class(piece: Piece, float: bool) Class {
+    if float or piece.part is .Float(_) { return float_class(piece.bytes as u64) }
+    let class = lower_mem.piece_class(piece.bytes)
+    if piece.ext != AbiExt.None and class.bits() < 32 { return .I32 }
+    class
+}
+
+/// `ret` with the result's pieces.
+pub fn ret(l: &mut Lower, ctx: &Ctx) Stop!void {
+    let shape = own_shape(l, ctx)?
+    let result = l.f.result()
+    if shape.result_pointer is Some(_) {
+        let .Behind(slot) = l.home(result) else {
+            return Err(ctx.bug("lir.lower: a result in memory"))
+        }
+        if l.env.layouts.target.c_abi() != .SysV64 { return l.b.ret(&[]) }
+        let pointer = l.b.load(.I64, .I64, .Zero, Addr.at(.Slot(slot), 0))?
+        return l.b.ret(&[PartReg { part: .Int(0), reg: pointer }])
+    }
+    let value = lower_mem.read_local(l, ctx, result)?
+    defer var parts = List(PartReg).init(ctx.alloc())
+    for piece in shape.result_pieces() {
+        parts.push(PartReg { part: piece.part, reg: piece_value(l, &value, piece)? })?
+    }
+    l.b.ret(parts.as_slice())
+}
+
+// The register that carries `piece` of `value`.
+fn piece_value(l: &mut Lower, value: &Val, piece: Piece) Stop!VReg {
+    let float = piece.part is .Float(_)
+    match *value {
+        .Reg(reg) => {
+            let class = piece_class(piece, l.b.class_of(reg).is_float())
+            if l.b.class_of(reg).is_float() { return Ok(reg) }
+            lower_ops.resize(l, reg, class, piece.ext == AbiExt.Sign)
+        },
+        .Mem(at) => {
+            let from = lower_mem.plus(l, at, piece.offset as u64)?
+            if float {
+                let class = float_class(piece.bytes as u64)
+                return l.b.load(class, class, .Zero, from)
+            }
+            let raw = lower_mem.load_piece(l, from, piece.bytes)?
+            lower_ops.resize(l, raw, piece_class(piece, false), piece.ext == AbiExt.Sign)
+        },
+        .Nothing => l.b.iconst(.I64, 0),
+    }
+}
+
+// -- the caller's side --------------------------------------------------------------------
+
+/// `d = callee(a..)`.
+pub fn call(l: &mut Lower, ctx: &Ctx, c: &Call) Stop!void {
+    defer var extra = List(TypeId).init(ctx.alloc())
+    var receiver: ?Receiver = None
+    let (callee, fn_ty) = match c.callee {
+        .Direct(function) => {
+            let named = l.env.names.function(function)
+                ?? return Err(ctx.bug("lir.lower: a callee the names table does not have"))
+            (
+                LirCallee.Direct(l.b.symbol(named.name, named.linkage)?),
+                l.env.types.type_of(function),
+            )
+        },
+        .Indirect(target) => indirect_callee(l, ctx, &target, &mut receiver)?,
+        .Method(method) => method_callee(l, ctx, c, method.slot, method.sig, &mut receiver)?,
+    }
+    let .Fn(key) = l.env.types.key(fn_ty) else {
+        return Err(ctx.bug("lir.lower: a callee of no function type"))
+    }
+    for arg in c.args.slice(key.params.len, c.args.len) ?? &[] {
+        extra.push(lower_mem.operand_type(l, ctx, &arg)?)?
+    }
+    let shape = if receiver is Some(given) and not given.prepended {
+        method_shape(l, ctx, fn_ty, given.ty)?
+    } else {
+        shape_of(l, ctx, fn_ty, extra.as_slice())?
+    }
+    finish_call(l, ctx, c, callee, &shape, receiver)
+}
+
+// The callee of a call through `target`: a function value, or a closure (or a reference to one),
+// whose own function is called directly with the closure first.
+fn indirect_callee(l: &mut Lower, ctx: &Ctx, target: &Operand, receiver: &mut ?Receiver) Stop!(
+    LirCallee,
+    TypeId,
+) {
+    let ty = lower_mem.operand_type(l, ctx, target)?
+    let Some(closure) = l.env.types.closure_of(ctx, ty)? else {
+        return Ok((LirCallee.Indirect(lower_mem.read_reg(l, ctx, target)?), ty))
+    }
+    let named = l.env.names.function(closure.function)
+        ?? return Err(ctx.bug("lir.lower: a closure function the names table does not have"))
+    let size = lower_mem.info(l, ctx, ty)?.layout.size
+    *receiver = Some(Receiver { val: lower_mem.read(l, ctx, target)?, ty, size, prepended: true })
+    Ok(
+        (
+            LirCallee.Direct(l.b.symbol(named.name, named.linkage)?),
+            l.env.types.type_of(closure.function),
+        ),
+    )
+}
+
+// The callee of method `slot` of the view that is the call's first argument, of signature `sig`.
+// A linear view's method takes the box itself, by value (3.5); another the referent.
+fn method_callee(
+    l: &mut Lower,
+    ctx: &Ctx,
+    c: &Call,
+    slot: u32,
+    sig: TypeId,
+    receiver: &mut ?Receiver,
+) Stop!(LirCallee, TypeId) {
+    let view = c.args.get(0) ?? return Err(ctx.bug("lir.lower: a method call without a view"))
+    let view_ty = lower_mem.operand_type(l, ctx, view)?
+    let at = lower_mem.read_mem(l, ctx, view)?
+    let (referent, function) = lower_view.method_target(l, ctx, at, view_ty, slot)?
+    *receiver = Some(
+        if lower_view.box_bytes(l, ctx, view_ty)? is Some(size) {
+            Receiver {
+                val: .Mem(at),
+                ty: l.env.types.pool.array_of(U8, size)?,
+                size,
+                prepended: false
+            }
+        } else {
+            Receiver {
+                val: .Reg(referent),
+                ty: l.env.types.pool.ptr_to(U8, true)?,
+                size: 8,
+                prepended: false
+            }
+        },
+    )
+    Ok((LirCallee.Indirect(function), sig))
+}
+
+/// A call of `named`, by the C convention, of the function type `fn_ty` with `args` already in
+/// registers, its result written to `dst`.  For the intrinsics that call the C library.
+pub fn call_named(l: &mut Lower, ctx: &Ctx, named: Named, fn_ty: TypeId, args: []VReg) Stop!?VReg {
+    let shape = shape_of(l, ctx, fn_ty, &[])?
+    defer var parts = List(PartReg).init(ctx.alloc())
+    for (index, reg) in args.enumerate() {
+        for piece in shape.param(index) { parts.push(PartReg { part: piece.part, reg })? }
+    }
+    defer var results = List(PartClass).init(ctx.alloc())
+    for piece in shape.result_pieces() {
+        results.push(PartClass { part: piece.part, class: piece_class(piece, false) })?
+    }
+    let callee = LirCallee.Direct(l.b.symbol(named.name, named.linkage)?)
+    let defined = l.b.call(callee, shape.info(), parts.as_slice(), results.as_slice())?
+    Ok(defined.get(0))
+}
+
+/// A call of `named`, by the convention of the function type `fn_ty`, with the values `args`;
+/// its result is written at `to`.  For the operations the support library provides.
+pub fn call_values(
+    l: &mut Lower,
+    ctx: &Ctx,
+    named: Named,
+    fn_ty: TypeId,
+    args: []Val,
+    to: Addr,
+) Stop!void {
+    let shape = shape_of(l, ctx, fn_ty, &[])?
+    let .Fn(key) = l.env.types.key(fn_ty) else {
+        return Err(ctx.bug("lir.lower: a call of no function type"))
+    }
+    defer var parts = List(PartReg).init(ctx.alloc())
+    if shape.result_pointer is Some(part) {
+        parts.push(PartReg { part, reg: lower_mem.addr_reg(l, to)? })?
+    }
+    for (index, val) in args.enumerate() {
+        let param = key.params.get(index)
+            ?? return Err(ctx.bug("lir.lower: an argument past the parameters"))
+        let layout = lower_mem.info(l, ctx, param.ty)?.layout
+        pass(l, ctx, val, layout.size, layout.align, shape.param(index), &mut parts)?
+    }
+    defer var results = List(PartClass).init(ctx.alloc())
+    for piece in shape.result_pieces() {
+        results.push(PartClass { part: piece.part, class: piece_class(piece, false) })?
+    }
+    let callee = LirCallee.Direct(l.b.symbol(named.name, named.linkage)?)
+    let defined = l.b.call(callee, shape.info(), parts.as_slice(), results.as_slice())?
+    store_results(l, to, shape.result_pieces(), defined.first)
+}
+
+// The shape of a method call: the view's place taken by the referent's address.
+fn method_shape(l: &mut Lower, ctx: &Ctx, sig: TypeId, receiver: TypeId) Stop!CallShape {
+    let .Fn(key) = l.env.types.key(sig) else {
+        return Err(ctx.bug("lir.lower: a method of no function type"))
+    }
+    defer var params = List(TypeId).init(ctx.alloc())
+    params.push(receiver)?
+    for param in key.params.slice(1, key.params.len) ?? &[] { params.push(param.ty)? }
+    let signature = Signature {
+        params: params.as_slice(),
+        result: key.result,
+        conv: .Charmi,
+        fixed: None
+    }
+    classify(ctx, l.env.layouts, &signature)
+}
+
+// What a method called through a view receives in place of the view: the referent's address,
+// or the box a linear view owns.
+const Receiver = struct {
+    val: Val,
+    // The type the receiver travels as: `*mut u8`, or `[N]u8` for the N bytes of a box; a
+    // closure's own type.
+    ty: TypeId,
+    size: u64,
+    // A closure goes before the call's arguments; a view's receiver takes the place of the view.
+    prepended: bool,
+}
+
+// The parts of the arguments, the call, and its results written to the destination.
+fn finish_call(
+    l: &mut Lower,
+    ctx: &Ctx,
+    c: &Call,
+    callee: LirCallee,
+    shape: &CallShape,
+    receiver: ?Receiver,
+) Stop!void {
+    defer var parts = List(PartReg).init(ctx.alloc())
+    let memory_result = result_place(l, ctx, c, shape, &mut parts)?
+    var first: usize = 0
+    if receiver is Some(given) {
+        pass(l, ctx, given.val, given.size, 8, shape.param(0), &mut parts)?
+        first = 1
+    }
+    // The parameter of argument `index` is `index + shift`.
+    let shift: usize = if receiver is Some(given) and given.prepended { 1 } else { 0 }
+    for (index, arg) in c.args.enumerate() {
+        if index + shift < first { continue }
+        let pieces = shape.param(index + shift)
+        let ty = lower_mem.operand_type(l, ctx, &arg)?
+        let layout = lower_mem.info(l, ctx, ty)?.layout
+        let val = lower_mem.read(l, ctx, &arg)?
+        pass(l, ctx, val, layout.size, layout.align, pieces, &mut parts)?
+    }
+    defer var results = List(PartClass).init(ctx.alloc())
+    for piece in shape.result_pieces() {
+        results.push(PartClass { part: piece.part, class: piece_class(piece, false) })?
+    }
+    let defined = l.b.call(callee, shape.info(), parts.as_slice(), results.as_slice())?
+    if memory_result is Some((at, ty)) {
+        if c.dst is Some(dst) and lower_mem.dest(l, ctx, dst)? is None {
+            let class = lower_mem.reg_class(l, ctx, ty)?
+            return lower_mem.write(l, ctx, dst, .Reg(l.b.load(class, class, .Zero, at)?))
+        }
+        return Ok()
+    }
+    let dst = c.dst ?? return Ok()
+    receive_results(l, ctx, dst, shape.result_pieces(), defined.first, defined.len)
+}
+
+// Where a result returned in memory goes, its address added to `parts`.
+fn result_place(
+    l: &mut Lower,
+    ctx: &Ctx,
+    c: &Call,
+    shape: &CallShape,
+    parts: &mut List(PartReg),
+) Stop!?(Addr, TypeId) {
+    let part = shape.result_pointer ?? return Ok(None)
+    let .Fn(key) = l.env.types.key(result_fn_type(l, ctx, c)?) else { return Ok(None) }
+    let at = if c.dst is Some(dst) {
+        lower_mem.dest(l, ctx, dst)? ?? lower_mem.temp(l, ctx, key.result)?
+    } else {
+        lower_mem.temp(l, ctx, key.result)?
+    }
+    parts.push(PartReg { part, reg: lower_mem.addr_reg(l, at)? })?
+    Ok(Some((at, key.result)))
+}
+
+// The function type of a call's callee.
+fn result_fn_type(l: &mut Lower, ctx: &Ctx, c: &Call) Stop!TypeId {
+    match c.callee {
+        .Direct(function) => Ok(l.env.types.type_of(function)),
+        .Indirect(target) => {
+            let ty = lower_mem.operand_type(l, ctx, &target)?
+            if l.env.types.closure_of(ctx, ty)? is Some(closure) {
+                return Ok(l.env.types.type_of(closure.function))
+            }
+            Ok(ty)
+        },
+        .Method(method) => Ok(method.sig),
+    }
+}
+
+// The parts of one argument.
+fn pass(
+    l: &mut Lower,
+    ctx: &Ctx,
+    val: Val,
+    size: u64,
+    align: u32,
+    pieces: []Piece,
+    parts: &mut List(PartReg),
+) Stop!void {
+    for piece in pieces {
+        if piece.copy {
+            let copy = lower_mem.temp_bytes(l, size, align)?
+            lower_mem.store_val(l, ctx, copy, val, size)?
+            let address = lower_mem.addr_reg(l, copy)?
+            parts.push(PartReg { part: piece.part, reg: address })?
+            continue
+        }
+        if piece.part is .Stack(offset) and val is .Mem(at) {
+            let from = lower_mem.plus(l, at, piece.offset as u64)?
+            lower_mem.copy_mem(
+                l,
+                Addr.at(.Out, lower_mem.small(offset as u64)),
+                from,
+                piece.bytes as u64,
+            )?
+            continue
+        }
+        parts.push(PartReg { part: piece.part, reg: piece_value(l, &val, piece)? })?
+    }
+    Ok()
+}
+
+// Writes the result registers `first..first+count` to `dst`.
+fn receive_results(
+    l: &mut Lower,
+    ctx: &Ctx,
+    dst: PlaceId,
+    pieces: []Piece,
+    first: VReg,
+    count: u32,
+) Stop!void {
+    let ty = lower_mem.place_type(l, ctx, dst)?
+    let found = lower_mem.info(l, ctx, ty)?
+    if found.rep is .Reg(class) {
+        if count == 0 { return Err(ctx.bug("lir.lower: a register result without a piece")) }
+        let value = lower_ops.resize(l, first, class, false)?
+        return lower_mem.write(l, ctx, dst, .Reg(value))
+    }
+    let at = lower_mem.dest(l, ctx, dst)? ?? return Ok()
+    store_results(l, at, pieces, first)
+}
+
+// Stores the result registers from `first` on, one per piece, at `at`.
+fn store_results(l: &mut Lower, at: Addr, pieces: []Piece, first: VReg) Stop!void {
+    for (index, piece) in pieces.enumerate() {
+        let reg = VReg.try_from(first.raw() + index.truncate(u32)) ?? first
+        let to = lower_mem.plus(l, at, piece.offset as u64)?
+        if piece.part is .Float(_) {
+            l.b.store(l.b.class_of(reg), to, .Reg(reg))?
+        } else {
+            lower_mem.store_piece(l, to, piece.bytes, reg)?
+        }
+    }
+    Ok()
+}

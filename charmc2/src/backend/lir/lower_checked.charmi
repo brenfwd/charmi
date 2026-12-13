@@ -1,0 +1,213 @@
+// backend.lir.lower_checked: the integer methods that report or absorb an overflow
+// (`checked_*`, `saturating_*`), `min`, `max` and the unchecked operations, lowered.
+//
+// Exports, each imported by name (`import backend.lir.lower_checked.int_op`): `int_op`,
+// `int_kernel`, `write_tag`; for the lowering alone.
+//
+// No branch: an operation computes its wrapped result and a flag (an `i8`, 1 on overflow) by
+// comparisons, and the flag chooses with `select`.  A checked result is an option whose tag is
+// the flag itself (`None` is case 1).  A division whose divisor is invalid divides by 1 instead,
+// so the undefined division is never executed, and its result is not used.
+
+import backend.lir.inst.Addr
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.Class
+import backend.lir.inst.Cond
+import backend.lir.inst.ConvertOp
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower_intrinsic
+import backend.lir.lower_mem
+import backend.lir.lower_ops
+import backend.lir.lower_rep.signed_kind
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.PlaceId
+import cir.inst.Intrinsic
+import cir.inst.IntrinsicOp
+import types.key.SOME_CASE
+
+// The arithmetic an overflow is computed for.
+const Arith = enum { Add, Sub, Mul }
+
+/// Lowers an integer method of CIR's second intrinsic table.
+pub fn int_op(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let a_operand = lower_intrinsic.arg(ctx, v, 0)?
+    let a = lower_mem.read_reg(l, ctx, a_operand)?
+    let b = lower_mem.read_reg(l, ctx, lower_intrinsic.arg(ctx, v, 1)?)?
+    let ty = lower_mem.operand_type(l, ctx, a_operand)?
+    let signed = signed_kind(lower_mem.info(l, ctx, ty)?.int)
+    let out = lower_intrinsic.dst(ctx, v)?
+    let (result, flag) = int_kernel(l, v.op, a, b, signed)?
+    if flag is Some(overflowed) { return checked(l, ctx, out, (result, overflowed)) }
+    lower_mem.write(l, ctx, out, .Reg(result))
+}
+
+/// The result of the integer method `op` on `a` and `b`, and, for a checked one, the flag that
+/// is 1 when it has no result.  For a scalar or for one lane of a vector.
+pub fn int_kernel(l: &mut Lower, op: IntrinsicOp, a: VReg, b: VReg, signed: bool) Stop!(
+    VReg,
+    ?VReg,
+) {
+    let (result, flag) = match op {
+        .IntCheckedAdd => overflow(l, .Add, a, b, signed)?,
+        .IntCheckedSub => overflow(l, .Sub, a, b, signed)?,
+        .IntCheckedMul => overflow(l, .Mul, a, b, signed)?,
+        .IntCheckedDiv | .IntCheckedRem => division(l, op, a, b, signed)?,
+        .IntSaturatingAdd => return Ok((saturated(l, a, b, .Add, signed)?, None)),
+        .IntSaturatingSub => return Ok((saturated(l, a, b, .Sub, signed)?, None)),
+        .IntSaturatingMul => return Ok((saturated(l, a, b, .Mul, signed)?, None)),
+        .IntMin | .IntMax => {
+            let cond = if signed { Cond.Slt } else { Cond.Ult }
+            let (then, otherwise) = if op == .IntMin { (a, b) } else { (b, a) }
+            return Ok((l.b.select(cond, a, .Reg(b), then, otherwise)?, None))
+        },
+        _ => {
+            let lir = match op {
+                .IntAddUnchecked => BinaryOp.Add,
+                .IntSubUnchecked => BinaryOp.Sub,
+                _ => BinaryOp.Mul,
+            }
+            return Ok((l.b.binary(lir, a, .Reg(b))?, None))
+        },
+    }
+    Ok((result, Some(flag)))
+}
+
+/// The wrapped result of `a op b` and a flag that is 1 when the exact result does not fit.
+fn overflow(l: &mut Lower, arith: Arith, a: VReg, b: VReg, signed: bool) Stop!(VReg, VReg) {
+    match arith {
+        .Add => {
+            let sum = l.b.binary(.Add, a, .Reg(b))?
+            if not signed { return Ok((sum, l.b.cmp_set(.I8, .Ult, sum, .Reg(a))?)) }
+            // Both operands' signs differ from the sum's.
+            let from_a = l.b.binary(.Xor, sum, .Reg(a))?
+            let from_b = l.b.binary(.Xor, sum, .Reg(b))?
+            let both = l.b.binary(.And, from_a, .Reg(from_b))?
+            Ok((sum, l.b.cmp_set(.I8, .Slt, both, .Imm(0))?))
+        },
+        .Sub => {
+            let difference = l.b.binary(.Sub, a, .Reg(b))?
+            if not signed { return Ok((difference, l.b.cmp_set(.I8, .Ult, a, .Reg(b))?)) }
+            // The operands' signs differ, and the difference's differs from `a`'s.
+            let operands = l.b.binary(.Xor, a, .Reg(b))?
+            let result = l.b.binary(.Xor, a, .Reg(difference))?
+            let both = l.b.binary(.And, operands, .Reg(result))?
+            Ok((difference, l.b.cmp_set(.I8, .Slt, both, .Imm(0))?))
+        },
+        .Mul => product(l, a, b, signed),
+    }
+}
+
+// The wrapped product and its overflow flag.
+fn product(l: &mut Lower, a: VReg, b: VReg, signed: bool) Stop!(VReg, VReg) {
+    let class = l.b.class_of(a)
+    if class != .I64 {
+        // Exact at 64 bits: the product overflows when it differs from its own low bits extended.
+        let ext = if signed { ConvertOp.Sext } else { ConvertOp.Zext }
+        let wide_a = l.b.convert(ext, .I64, a)?
+        let wide_b = l.b.convert(ext, .I64, b)?
+        let exact = l.b.binary(.Mul, wide_a, .Reg(wide_b))?
+        let low = l.b.convert(.Trunc, class, exact)?
+        let back = l.b.convert(ext, .I64, low)?
+        return Ok((low, l.b.cmp_set(.I8, .Ne, exact, .Reg(back))?))
+    }
+    let low = l.b.binary(.Mul, a, .Reg(b))?
+    let high = l.b.binary(.Umulh, a, .Reg(b))?
+    if not signed { return Ok((low, l.b.cmp_set(.I8, .Ne, high, .Imm(0))?)) }
+    // The signed high half: the unsigned one less `b` where `a` is negative and `a` where `b` is.
+    let a_sign = l.b.binary(.Sar, a, .Imm(63))?
+    let b_sign = l.b.binary(.Sar, b, .Imm(63))?
+    let a_part = l.b.binary(.And, a_sign, .Reg(b))?
+    let b_part = l.b.binary(.And, b_sign, .Reg(a))?
+    let less_a = l.b.binary(.Sub, high, .Reg(a_part))?
+    let signed_high = l.b.binary(.Sub, less_a, .Reg(b_part))?
+    let low_sign = l.b.binary(.Sar, low, .Imm(63))?
+    Ok((low, l.b.cmp_set(.I8, .Ne, signed_high, .Reg(low_sign))?))
+}
+
+// The quotient or remainder and a flag that is 1 for a divisor of 0 or, signed, `MIN / -1`.
+fn division(l: &mut Lower, op: IntrinsicOp, a: VReg, b: VReg, signed: bool) Stop!(VReg, VReg) {
+    let class = l.b.class_of(a)
+    var invalid = l.b.cmp_set(.I8, .Eq, b, .Imm(0))?
+    if signed {
+        let lowest = l.b.iconst(class, lowest_of(class))?
+        let at_lowest = l.b.cmp_set(.I8, .Eq, a, .Reg(lowest))?
+        let by_minus_one = l.b.cmp_set(.I8, .Eq, b, .Imm(-1))?
+        let both = l.b.binary(.And, at_lowest, .Reg(by_minus_one))?
+        invalid = l.b.binary(.Or, invalid, .Reg(both))?
+    }
+    let one = l.b.iconst(class, 1)?
+    let divisor = l.b.select(.Ne, invalid, .Imm(0), one, b)?
+    let lir_op = match (op == .IntCheckedDiv, signed) {
+        (true, true) => BinaryOp.Sdiv,
+        (true, false) => BinaryOp.Udiv,
+        (false, true) => BinaryOp.Srem,
+        (false, false) => BinaryOp.Urem,
+    }
+    Ok((l.b.binary(lir_op, a, .Reg(divisor))?, invalid))
+}
+
+// The lowest value of the signed integers of `class`.
+fn lowest_of(class: Class) i64 {
+    match class {
+        .I8 => i8.MIN as i64,
+        .I16 => i16.MIN as i64,
+        .I32 => i32.MIN as i64,
+        .I64 | .F32 | .F64 => i64.MIN,
+    }
+}
+
+// The highest value of the integers of `class`, signed or not, as the bits of the class.
+fn highest_of(class: Class, signed: bool) i64 {
+    if signed { return -(lowest_of(class) + 1) }
+    match class {
+        .I8 => u8.MAX as i64,
+        .I16 => u16.MAX as i64,
+        .I32 => u32.MAX as i64,
+        .I64 | .F32 | .F64 => -1,
+    }
+}
+
+// Writes `Some(result)`, or `None` when `flag` is set, to the option `out`.
+fn checked(l: &mut Lower, ctx: &Ctx, out: PlaceId, computed: (VReg, VReg)) Stop!void {
+    let (result, flag) = computed
+    let payload = write_tag(l, ctx, out, flag)?
+    l.b.store(l.b.class_of(result), payload, .Reg(result))
+}
+
+/// Writes the tag of the option `out`: `None` when `flag` is 1, else `Some`.  The address of its
+/// payload, which the caller writes for `Some`.
+pub fn write_tag(l: &mut Lower, ctx: &Ctx, out: PlaceId, flag: VReg) Stop!Addr {
+    let ty = lower_mem.place_type(l, ctx, out)?
+    let layout = lower_mem.info(l, ctx, ty)?.layout
+    let .Tagged(tagged) = layout.parts else {
+        return Err(ctx.bug("lir.lower: a checked result without a tag"))
+    }
+    let at = lower_mem.dest(l, ctx, out)?
+        ?? return Err(ctx.bug("lir.lower: an option in a register"))
+    let tag_class = lower_mem.reg_class(l, ctx, tagged.tag)?
+    // The tag is the case's number: `Some` is 0, `None` is 1.
+    l.b.store(tag_class, at, .Reg(lower_ops.resize(l, flag, tag_class, false)?))?
+    lower_mem.plus(l, at, lower_mem.payload_offset(l, ctx, ty, SOME_CASE, 0)?)
+}
+
+// `a op b`, or the bound it went past.
+fn saturated(l: &mut Lower, a: VReg, b: VReg, arith: Arith, signed: bool) Stop!VReg {
+    let class = l.b.class_of(a)
+    let (result, flag) = overflow(l, arith, a, b, signed)?
+    let highest = l.b.iconst(class, highest_of(class, signed))?
+    let bound = if not signed {
+        if arith == .Sub { l.b.iconst(class, 0)? } else { highest }
+    } else {
+        // Past the bottom when the true result is negative: `a` negative for a sum or a
+        // difference, the operands' signs differing for a product.
+        let lowest = l.b.iconst(class, lowest_of(class))?
+        let sign_of = match arith {
+            .Add | .Sub => a,
+            .Mul => l.b.binary(.Xor, a, .Reg(b))?,
+        }
+        l.b.select(.Slt, sign_of, .Imm(0), lowest, highest)?
+    }
+    l.b.select(.Ne, flag, .Imm(0), bound, result)
+}

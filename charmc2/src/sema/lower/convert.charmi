@@ -1,0 +1,218 @@
+// sema.lower.convert: coercions and casts (`Convert`).
+//
+// Exports, each imported by name (`import sema.lower.convert.convert`): `convert`.
+//
+//   Cast(kind)     `d = kind v`
+//   DropPromise    `d = drop_promise v`
+//   ToOption       `d = case 0(v)`
+//   MakeView(T)    `d = make_view MODE v as T`, the mode the view type's
+//   ViewUpcast     `d = view_upcast v`
+//   Never          the operand, which does not come back: `unreachable` after it
+//   ErrWiden       a `switch_case` on the error, one arm per variant of its type: `d = case
+//                  M(payload..)` with `M` the member of the inferred set that is the node's type
+//                  whose source and variant name are the arm's
+//   ResultWiden    a `switch_case` on the result: `Ok` moves across, `Err` is widened as above
+//
+// The members of an inferred set are `Input.sets`; an error enum's variants are its shape's.
+
+import cir.ids.BlockId
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.CaseArm
+import cir.inst.Cast
+import cir.inst.CastKind
+import cir.inst.MakeView
+import cir.inst.Operand
+import cir.inst.SwitchCase
+import cir.inst.Terminator
+import cir.inst.ViewUpcast
+import sema.lower.expr
+import sema.lower.inline
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Dst
+import sema.lower.lowerer.Lowerer
+import sema.queries.error_set.ErrorMember
+import sema.tt.ids.NodeId
+import sema.tt.node.Convert
+import types.key.DynMode
+import types.key.ERR_CASE
+import types.key.OK_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+
+/// The value of `Convert` node `n` into `dst`.
+pub fn convert(l: &mut Lowerer, n: NodeId, c: Convert, dst: Dst) Deep!void {
+    match c.conv {
+        .Cast(kind) => cast(l, n, c.operand, kind, dst),
+        .DropPromise => cast(l, n, c.operand, .DropPromise, dst),
+        .ToOption => {
+            let value = expr.operand(l, c.operand)?
+            if dst is .Discard and not l.types.is_linear(l.ctx, l.tree.ty(n))? { return Ok() }
+            let at = expr.dst_place(l, n, dst)?
+            let args = l.one(value)?
+            _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(SOME_CASE), args }), l.span(n)?)?
+            Ok()
+        },
+        .MakeView(concrete) => {
+            let arg = expr.operand(l, c.operand)?
+            let mode = view_mode(l, l.tree.ty(n))?
+            let at = expr.dst_place(l, n, dst)?
+            _ = l.push(.MakeView(MakeView { dst: at, mode, arg, concrete }), l.span(n)?)?
+            Ok()
+        },
+        .ViewUpcast => {
+            let arg = expr.operand(l, c.operand)?
+            let at = expr.dst_place(l, n, dst)?
+            _ = l.push(.ViewUpcast(ViewUpcast { dst: at, arg }), l.span(n)?)?
+            Ok()
+        },
+        .Never => {
+            expr.value_into(l, c.operand, .Discard)?
+            Ok(l.end(Terminator.Unreachable, l.span(n)?)?)
+        },
+        .ErrWiden => {
+            let from = inline.place_of_operand(l, c.operand)?
+            let at = expr.dst_place(l, n, dst)?
+            widen(l, n, from, l.tree.ty(c.operand), at, l.tree.ty(n))
+        },
+        .ResultWiden => result_widen(l, n, c.operand, dst),
+    }
+}
+
+fn cast(l: &mut Lowerer, n: NodeId, operand: NodeId, kind: CastKind, dst: Dst) Deep!void {
+    let arg = expr.operand(l, operand)?
+    if dst is .Discard and not l.types.is_linear(l.ctx, l.tree.ty(n))? { return Ok() }
+    let at = expr.dst_place(l, n, dst)?
+    let id = l.push(.Cast(Cast { dst: at, kind, arg }), l.span(n)?)?
+    Ok(l.operand_span(id, 0, operand)?)
+}
+
+// The mode of the view type `ty`, or of the view a reference type holds.
+fn view_mode(l: &Lowerer, ty: TypeId) Deep!DynMode {
+    if l.types.key(ty) is .Dyn(view) { return Ok(view.mode) }
+    if l.types.key(ty) is .Ref(reference) and l.types.key(reference.to) is .Dyn(view) {
+        return Ok(view.mode)
+    }
+    Err(l.bug("lower: a view made into a type that is no view"))
+}
+
+// `E2!T` to `S!T`: `Ok` moves across, `Err` is widened.
+fn result_widen(l: &mut Lowerer, n: NodeId, operand: NodeId, dst: Dst) Deep!void {
+    let from = inline.place_of_operand(l, operand)?
+    let at = expr.dst_place(l, n, dst)?
+    let from_ty = l.tree.ty(operand)
+    let to_ty = l.tree.ty(n)
+    let .ErrorUnion(from_union) = l.types.key(from_ty) else { return Err(not_result(l)) }
+    let .ErrorUnion(to_union) = l.types.key(to_ty) else { return Err(not_result(l)) }
+    let (ok, err, join) = (l.block()?, l.block()?, l.block()?)
+    let span = l.span(n)?
+    let arms = [
+        CaseArm { variant: OK_CASE, target: ok },
+        CaseArm { variant: ERR_CASE, target: err },
+    ]
+    l.end(.SwitchCase(SwitchCase { of: from, arms: l.keep_arms(&arms)?, default: None }), span)?
+    l.open(ok)?
+    let value = l.project(from, .Payload(OK_CASE, 0))?
+    let moved = l.read(value, from_union.ok)?
+    _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(OK_CASE), args: l.one(moved)? }), span)?
+    l.goto(join, None)?
+    l.open(err)?
+    let error = l.project(from, .Payload(ERR_CASE, 0))?
+    let widened = l.temp_place(to_union.err)?
+    widen(l, n, error, from_union.err, widened, to_union.err)?
+    let wrapped = l.one(l.read(widened, to_union.err)?)?
+    _ = l.push(.Aggregate(Aggregate { dst: at, kind: .Case(ERR_CASE), args: wrapped }), span)?
+    l.goto(join, None)?
+    l.open(join)?
+    Ok()
+}
+
+fn not_result(l: &Lowerer) Deep { l.bug("lower: a result widened from or into no result") }
+
+// The error in `from` (of type `from_ty`) as the member of the inferred set `to_ty`, into `at`.
+fn widen(
+    l: &mut Lowerer,
+    n: NodeId,
+    from: PlaceId,
+    from_ty: TypeId,
+    at: PlaceId,
+    to_ty: TypeId,
+) Deep!void {
+    let target = members_of(l, to_ty)
+        ?? return Err(l.bug("lower: an inferred set not given to lowering"))
+    defer var sources = List(ErrorMember).init(l.ctx.alloc())
+    variants_of(l, from_ty, &mut sources)?
+    let join = l.block()?
+    defer var arms = List(CaseArm).init(l.ctx.alloc())
+    defer var blocks = List(BlockId).init(l.ctx.alloc())
+    for i in 0..sources.len() {
+        let block = l.block()?
+        blocks.push(block)?
+        arms.push(CaseArm { variant: i.truncate(u32), target: block })?
+    }
+    let span = l.span(n)?
+    l.end(
+        .SwitchCase(SwitchCase { of: from, arms: l.keep_arms(arms.as_slice())?, default: None }),
+        span,
+    )?
+    for i in 0..sources.len() {
+        let source = *(sources.get(i) ?? continue)
+        l.open(*(blocks.get(i) ?? continue))?
+        let member = member_index(target, source)
+            ?? return Err(l.bug("lower: an error the inferred set lacks"))
+        defer var args = List(Operand).init(l.ctx.alloc())
+        if source.payload is Some(payload_ty) {
+            let payload = l.project(from, .Payload(i.truncate(u32), 0))?
+            args.push(l.read(payload, payload_ty)?)?
+        }
+        _ = l.push(.Aggregate(Aggregate {
+                dst: at,
+                kind: .Case(member),
+                args: l.keep_operands(args.as_slice())?
+            }), span)?
+        l.goto(join, None)?
+    }
+    l.open(join)?
+    Ok()
+}
+
+// The members of inferred set `ty`, when lowering was given them.
+fn members_of(l: &Lowerer, ty: TypeId) ?[]ErrorMember {
+    for set in l.input.sets { if set.set == ty { return Some(set.members) } }
+    None
+}
+
+// The variants of the error type `ty`, as members: an inferred set's members, or the variants of
+// an error set or enum with the type as their source.
+fn variants_of(l: &Lowerer, ty: TypeId, out: &mut List(ErrorMember)) Deep!void {
+    if members_of(l, ty) is Some(members) {
+        for member in members { out.push(member)? }
+        return Ok()
+    }
+    match l.types.shape(l.ctx, ty)? {
+        Some(.Enum(shape)) => {
+            for case in shape.cases {
+                out.push(ErrorMember { source: ty, variant: case.name, payload: case.payload })?
+            }
+        },
+        Some(.ErrorSet(names)) => {
+            for name in names {
+                out.push(ErrorMember { source: ty, variant: name, payload: None })?
+            }
+        },
+        _ => return Err(not_error(l)),
+    }
+    Ok()
+}
+
+fn not_error(l: &Lowerer) Deep { l.bug("lower: an error widened from a type that is no error") }
+
+fn member_index(members: []ErrorMember, wanted: ErrorMember) ?u32 {
+    for i in 0..members.len {
+        let member = members[i]
+        if member.source == wanted.source and member.variant == wanted.variant {
+            return Some(i.truncate(u32))
+        }
+    }
+    None
+}

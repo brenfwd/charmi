@@ -1,0 +1,218 @@
+// sema.lower.order: the operands of one instruction, evaluated left to right (B0003).
+//
+// Exports, each imported by name (`import sema.lower.order.operands`): `Role`, `Naming`,
+// `operands`.
+//
+// The operands of a call, an aggregate or an operator run left to right, but an operand that is
+// a `Load` is a `copy p` or `move p` the instruction itself reads, after every later operand ran.
+// So a later operand that changes `p` would be seen by the copy, and one that names `p` would
+// see it moved before it ran.  Lowering keeps the order the program wrote:
+//
+// - a `move` whose root local a later operand names is moved into a temporary where it stands;
+// - a `copy` whose root local a later operand changes is `B0003`: the program reads as if the
+//   copy were taken first, and it is not.  The bind-first rewrite is the help.
+//
+// A first pass sets, for each operand, the bits of the locals its subtree names and changes
+// (`sema.lower.walk.touches`); a `Load` is then checked against the union of the later ones, and
+// only a bit that is set is searched for in earnest.  Most operands are a `Load` or a `Const`,
+// whose subtree has one node or two.
+
+import base.stop.Stop
+import cir.inst.Assign
+import cir.inst.Operand
+import diag.diagnostic.Builder as DiagBuilder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.lower.expr
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Lowerer
+import sema.lower.walk
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import types.key.TypeId
+
+/// What the operands of an instruction are called in `B0003`'s text.
+pub const Role = enum(u8) {
+    Argument,
+    Field,
+    Element,
+    Operand,
+    Capture,
+
+    /// The word for one operand.
+    pub fn word(self: &Role) []u8 {
+        match *self {
+            .Argument => "argument",
+            .Field => "field",
+            .Element => "element",
+            .Operand => "operand",
+            .Capture => "capture",
+        }
+    }
+}
+
+/// How `B0003` names operand `i`: its role, and for a field the struct and the field numbers.
+pub const Naming = struct {
+    pub role: Role,
+    /// The struct the operands are fields of (`Field`).
+    pub ty: TypeId,
+    /// The field number of each operand (`Field`), else empty: operand `i` is number `i`.
+    pub slots: []u32,
+}
+
+/// Lowers `nodes` in order and appends one operand each to `out`.
+pub fn operands(
+    l: &mut Lowerer,
+    nodes: []NodeId,
+    naming: Naming,
+    out: &mut List(Operand),
+) Deep!void {
+    defer var early = List(bool).init(l.ctx.alloc())
+    plan(l, nodes, naming, &mut early)?
+    for i in 0..nodes.len {
+        let n = nodes[i]
+        let materialize = *(early.get(i) ?? &false)
+        if not materialize {
+            out.push(expr.operand(l, n)?)?
+            continue
+        }
+        // A `move` whose place a later operand names: taken now.
+        let moved = expr.operand(l, n)?
+        let ty = l.tree.ty(n)
+        let held = l.temp_place(ty)?
+        _ = l.push(.Assign(Assign { dst: held, src: moved }), l.span(n)?)?
+        out.push(.Move(held))?
+    }
+    Ok()
+}
+
+// For each operand: whether it is moved where it stands.  Reports B0003 on the way.
+fn plan(l: &mut Lowerer, nodes: []NodeId, naming: Naming, early: &mut List(bool)) Deep!void {
+    for _ in nodes { early.push(false)? }
+    if nodes.len < 2 or not any_load(l, nodes) { return Ok() }
+    defer var stack = List(NodeId).init(l.ctx.alloc())
+    // The bits named and changed by the operands after each one.
+    defer var later = List((u64, u64)).init(l.ctx.alloc())
+    for _ in nodes { later.push((0, 0))? }
+    var names: u64 = 0
+    var changes: u64 = 0
+    var i = nodes.len
+    while i > 0 {
+        i -= 1
+        if later.get_mut(i) is Some(slot) { *slot = (names, changes) }
+        let (named, changed) = walk.touches(l.tree, nodes[i], &mut stack)?
+        names |= named
+        changes |= changed
+    }
+    check_loads(l, nodes, naming, later.as_slice(), early, &mut stack)
+}
+
+// Marks the moves taken early and reports the copies changed later.
+fn check_loads(
+    l: &mut Lowerer,
+    nodes: []NodeId,
+    naming: Naming,
+    later: [](u64, u64),
+    early: &mut List(bool),
+    stack: &mut List(NodeId),
+) Deep!void {
+    for i in 0..nodes.len {
+        let .Load(load) = l.tree.node(nodes[i]) else { continue }
+        let local = walk.root_local(l.tree, load.place) ?? continue
+        let (named, changed) = *(later.get(i) ?? continue)
+        let b = walk.bit(local)
+        if load.mode == .Move and named & b != 0 {
+            let after = nodes.slice(i + 1, nodes.len) ?? &[]
+            if first_touch(l, after, local, .Names, stack)? is Some(_) {
+                if early.get_mut(i) is Some(flag) { *flag = true }
+            }
+        } else if load.mode == .Copy and changed & b != 0 {
+            let after = nodes.slice(i + 1, nodes.len) ?? &[]
+            if first_touch(l, after, local, .Changes, stack)? is Some(hit) {
+                report(l, naming, i, nodes[i], i + 1 + hit.0, hit.1)?
+            }
+        }
+    }
+    Ok()
+}
+
+fn any_load(l: &Lowerer, nodes: []NodeId) bool {
+    for n in nodes.slice(0, nodes.len - 1) ?? &[] {
+        if l.tree.node(n) is .Load(_) { return true }
+    }
+    false
+}
+
+// The first of `nodes` whose subtree touches `local`: its position and the node that does.
+fn first_touch(
+    l: &Lowerer,
+    nodes: []NodeId,
+    local: LocalId,
+    touch: walk.Touch,
+    stack: &mut List(NodeId),
+) Stop!?(usize, NodeId) {
+    for j in 0..nodes.len {
+        if walk.find_touch(l.tree, nodes[j], local, touch, stack)? is Some(hit) {
+            return Ok(Some((j, hit)))
+        }
+    }
+    Ok(None)
+}
+
+// B0003 for operand `i` (`copy`) and the node `changer` of operand `j`.
+fn report(
+    l: &mut Lowerer,
+    naming: Naming,
+    i: usize,
+    copy: NodeId,
+    j: usize,
+    changer: NodeId,
+) Stop!void {
+    let alloc = l.ctx.alloc()
+    let first = name(l, naming, i)?
+    let then = name(l, naming, j)?
+    let message = message_of(
+        alloc,
+        fmt(
+            "{} copies a value that {} then mutates: the copy does not see the change",
+            first,
+            then,
+        ).to_string(alloc),
+    )
+    var b = DiagBuilder.init(
+        alloc,
+        .CopyMutatedLater,
+        position(l, copy),
+        "copied here, before the later operand runs",
+        message,
+    )
+    b.label(position(l, changer), "mutated here, after the copy")
+    b.help(
+        "operands run left to right; bind the mutating operand to a name first (`let ok = ...`), then use both",
+    )
+    l.diagnostics.push(b.finish())?
+    Ok()
+}
+
+// `argument 0`, `element 1`, `field `a``.
+fn name(l: &Lowerer, naming: Naming, i: usize) Stop![]u8 {
+    let alloc = l.ctx.alloc()
+    if naming.role == .Field {
+        let slot = *(naming.slots.get(i) ?? &(i.truncate(u32)))
+        if l.types.shape(l.ctx, naming.ty)? is Some(.Struct(shape)) {
+            if shape.fields.get(slot as usize) is Some(field) {
+                let text = l.ctx.symbols.text(field.name)
+                return Ok(message_of(alloc, fmt("field `{}`", text).to_string(alloc)))
+            }
+        }
+    }
+    Ok(message_of(alloc, fmt("{} {}", naming.role.word(), i).to_string(alloc)))
+}
+
+// The position of node `n` in its declaration: its span relative to the declaration's first byte.
+fn position(l: &Lowerer, n: NodeId) Pos {
+    let origin = l.tree.origin(n)
+    let syn = origin.syntax ?? return Pos.rel(0, 0)
+    let (lo, hi) = l.offsets(origin.source, syn.raw())
+    Pos.rel(lo, hi)
+}

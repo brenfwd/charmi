@@ -1,0 +1,1045 @@
+// sema.lower.read_tt_node: the lines of a typed-tree dump as nodes, decisions and patterns.
+// Only `sema.lower.read_tt`, the reader of the dump, uses it; its module comment is the format.
+//
+// `Env` reads what a line holds that is not its children: types, values, declarations, locals,
+// loops and patterns.  `Work` is what one line is made from: its built children (`Kids`, which
+// assemble a `Node` or a `Decision` from them by the line's kind) and the slices the record
+// borrows while the builder copies it (`Spare`).  They are separate so that the record, which
+// borrows `Spare`, can be checked against `Kids` after it is made.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import cir.inst.BinaryOp
+import cir.inst.BorrowKind
+import cir.inst.CastKind
+import cir.inst.IntrinsicOp
+import cir.inst.Method
+import cir.inst.SpawnKind
+import cir.inst.UnaryOp
+import cir.scan.Scan
+import sema.builtin.builtins.find as find_builtin
+import sema.builtin.intrinsic_rows.find as find_intrinsic
+import sema.tt.build.Builder
+import sema.tt.dump.dump
+import sema.tt.ids.BodyId
+import sema.tt.ids.BuiltinId
+import sema.tt.ids.DecId
+import sema.tt.ids.LabelId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.ids.PatId
+import sema.tt.ids.SourceId
+import sema.tt.ids.Syn
+import sema.tt.node.Agg
+import sema.tt.node.Aggregate
+import sema.tt.node.Arm
+import sema.tt.node.Assign
+import sema.tt.node.AssignOp
+import sema.tt.node.Binary
+import sema.tt.node.Block
+import sema.tt.node.Borrow
+import sema.tt.node.Both
+import sema.tt.node.Break
+import sema.tt.node.Call
+import sema.tt.node.Callee
+import sema.tt.node.Const
+import sema.tt.node.Conv
+import sema.tt.node.Convert
+import sema.tt.node.Defer
+import sema.tt.node.Deref
+import sema.tt.node.DuckMember
+import sema.tt.node.Field
+import sema.tt.node.ForRange
+import sema.tt.node.If
+import sema.tt.node.Index
+import sema.tt.node.Kind
+import sema.tt.node.Let
+import sema.tt.node.LetPat
+import sema.tt.node.Load
+import sema.tt.node.Loop
+import sema.tt.node.Match
+import sema.tt.node.Node
+import sema.tt.node.OrElse
+import sema.tt.node.Part
+import sema.tt.node.Payload
+import sema.tt.node.RawAddr
+import sema.tt.node.SliceOf
+import sema.tt.node.Spawn
+import sema.tt.node.Static
+import sema.tt.node.Test
+import sema.tt.node.Try
+import sema.tt.node.Unary
+import sema.tt.node.Use
+import sema.tt.node.ViewConst
+import sema.tt.pat.Bind
+import sema.tt.pat.BindMode
+import sema.tt.pat.CaseArm
+import sema.tt.pat.CasePat
+import sema.tt.pat.DecKind
+import sema.tt.pat.Decision
+import sema.tt.pat.FieldPat
+import sema.tt.pat.Guard
+import sema.tt.pat.IntArm
+import sema.tt.pat.Leaf
+import sema.tt.pat.Pat
+import sema.tt.pat.RangePat
+import sema.tt.pat.StructPat
+import sema.tt.pat.Switch
+import sema.tt.pat.SwitchInt
+import sema.tt.pat.ValuePat
+import sema.tt.tree.Local
+import std.mem
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.read.Reader
+
+/// Where and why a text was refused.
+pub const Refusal = struct {
+    /// The line of the text, counting from 1.
+    pub line: u32,
+    /// The byte of the line's text, after its indentation, at which reading stopped.
+    pub at: usize,
+    /// What the grammar wanted there.
+    pub what: []u8,
+}
+
+/// Why a dump was not read into a tree.
+pub const ReadError = enum {
+    /// The compiler's own environment, or a tree the builder refuses for its shape.
+    @from(Stop, AllocError) Stop(Stop),
+    /// A text outside the grammar of the dump.
+    Refused(Refusal),
+    /// Patterns nested deeper than the reader follows.
+    StackExhausted,
+}
+
+// How deep the reader follows a pattern inside a pattern.
+pub(package) const PATTERN_DEPTH: u32 = 64
+
+// An absent line.
+pub(package) const NONE: u32 = u32.MAX
+
+// The most loops a text may number.
+pub(package) const MAX_LABELS: u32 = 65536
+
+// The role of a line in its parent: what its label says.
+pub(package) const Role = enum {
+    Bare,
+    // `tail:`, `else:`, `on:` and the other words.
+    Text([]u8),
+    // A part's slot or a switch arm's variant.
+    Num(u32),
+    // A `switch_int` arm's bounds.
+    Range(ValueId, ValueId),
+    // A `match` arm's position and pattern.
+    Arm(u32, PatId),
+}
+
+// What a line made.
+pub(package) const Made = enum {
+    Pending,
+    Placed(NodeId),
+    Decided(DecId),
+}
+
+// A built child of the line being built.
+pub(package) const Child = struct {
+    pub(package) made: Made,
+    pub(package) role: Role,
+}
+
+// The text of one line and the position in it.
+pub(package) const Cur = struct {
+    pub(package) scan: Scan,
+    pub(package) line: u32,
+
+    pub(package) fn fail(self: &Cur, what: []u8) ReadError {
+        ReadError.Refused(Refusal { line: self.line, at: self.scan.at, what })
+    }
+
+    pub(package) fn expect(self: &mut Cur, lit: []u8, what: []u8) ReadError!void {
+        if self.scan.eat(lit) { return Ok() }
+        Err(self.fail(what))
+    }
+
+    pub(package) fn number(self: &mut Cur, what: []u8) ReadError!u32 {
+        Ok(self.scan.number_u32() ?? return Err(self.fail(what)))
+    }
+
+    pub(package) fn word(self: &mut Cur, what: []u8) ReadError![]u8 {
+        Ok(self.scan.word() ?? return Err(self.fail(what)))
+    }
+
+    // The bytes up to the next space.
+    pub(package) fn token(self: &mut Cur, what: []u8) ReadError![]u8 {
+        self.scan.skip_spaces()
+        let start = self.scan.at
+        while self.scan.peek() is Some(byte) and byte != b' ' { self.scan.at += 1 }
+        if self.scan.at == start { return Err(self.fail(what)) }
+        Ok(self.scan.text.slice(start, self.scan.at) ?? "")
+    }
+
+    // The bytes up to `sep`, which is skipped too.
+    pub(package) fn until(self: &mut Cur, sep: []u8, what: []u8) ReadError![]u8 {
+        self.scan.skip_spaces()
+        let rest = self.scan.text.slice(self.scan.at, self.scan.text.len) ?? ""
+        let stop = mem.index_of_slice(u8, rest, sep) ?? return Err(self.fail(what))
+        self.scan.at += stop + sep.len
+        Ok(rest.slice(0, stop) ?? "")
+    }
+
+    // Nothing but spaces follows.
+    pub(package) fn done(self: &mut Cur) ReadError!void {
+        self.scan.skip_spaces()
+        if self.scan.at_end() { return Ok() }
+        Err(self.fail("the end of the line"))
+    }
+
+    // The byte at the position, after spaces.
+    pub(package) fn next_byte(self: &mut Cur) ?u8 {
+        self.scan.skip_spaces()
+        self.scan.peek()
+    }
+}
+
+// The text with the word of each of the variants of `E` that has one.
+pub(package) fn from_word(comptime E: type, word: []u8) ?E {
+    var raw: u8 = 0
+    while E.try_from(raw) is Some(found) {
+        if found.text() == word { return Some(found) }
+        raw += 1
+    }
+    None
+}
+
+// How a kind of borrow is written in a dump.
+pub(package) fn borrow_kind(word: []u8) ?BorrowKind {
+    match word {
+        "shared" => Some(BorrowKind.Shared),
+        "mut" => Some(BorrowKind.Exclusive),
+        "reserved" => Some(BorrowKind.Reserved),
+        _ => None,
+    }
+}
+
+pub(package) fn spawn_kind(word: []u8) ?SpawnKind {
+    match word {
+        "thread" => Some(SpawnKind.Thread),
+        "scoped" => Some(SpawnKind.Scoped),
+        "fiber" => Some(SpawnKind.Fiber),
+        _ => None,
+    }
+}
+
+// ` @N`, ` @#S.N` or ` @-` when the line goes on with one.
+pub(package) fn maybe_origin(cur: &mut Cur) ReadError!?Origin {
+    if not cur.scan.eat("@") { return Ok(None) }
+    if cur.scan.eat("-") { return Ok(Some(Origin.made())) }
+    if not cur.scan.eat("#") {
+        let syntax = cur.number("a syntax node")?
+        return Ok(Some(Origin.own(syn_of(cur, syntax)?)))
+    }
+    let number = cur.number("an expansion number")?
+    let source = u16.try_from(number) ?? return Err(cur.fail("an expansion number"))
+    cur.expect(".", "`.` and a syntax node")?
+    let syntax = cur.number("a syntax node")?
+    let id = SourceId.try_from(source) ?? return Err(cur.fail("an expansion number"))
+    Ok(Some(Origin.at(id, syn_of(cur, syntax)?)))
+}
+
+pub(package) fn syn_of(cur: &Cur, number: u32) ReadError!Syn {
+    Ok(Syn.try_from(number) ?? return Err(cur.fail("a syntax node")))
+}
+
+// The origin the line must go on with.
+pub(package) fn origin_here(cur: &mut Cur) ReadError!Origin {
+    Ok(maybe_origin(cur)? ?? return Err(cur.fail("`@` and a syntax node")))
+}
+
+// A reason the reader gave, or `what`.
+pub(package) fn refused(cur: &mut Cur, reader: &Reader, what: []u8) ReadError {
+    if reader.failure() is Some(failure) {
+        cur.scan.at = failure.at
+        return ReadError.Refused(Refusal { line: cur.line, at: failure.at, what: failure.what })
+    }
+    cur.fail(what)
+}
+
+// What a line is read with: the session's types and the locals of the tree.
+pub(package) const Env = linear struct {
+    pub(package) ctx: &Ctx,
+    pub(package) kit: &Kit,
+    // The type of each local, by number.
+    pub(package) mut local_tys: List(TypeId),
+
+    pub(package) fn init(ctx: &Ctx, kit: &Kit) Env {
+        Env { ctx, kit, local_tys: List(TypeId).init(ctx.alloc()) }
+    }
+
+    pub(package) fn deinit(self: Env) void {
+        let Env { local_tys, .. } = self
+        local_tys.deinit()
+    }
+
+    pub(package) fn bug(self: &Env, comptime what: []u8) ReadError {
+        ReadError.Stop(self.ctx.bug(what))
+    }
+
+    pub(package) fn reader(self: &Env, cur: &mut Cur) Reader {
+        cur.scan.skip_spaces()
+        var reader = Reader.init(self.ctx, &self.kit.pool, &self.kit.decls, cur.scan.text)
+        reader.scan.at = cur.scan.at
+        reader
+    }
+
+    pub(package) fn ty(self: &Env, cur: &mut Cur) ReadError!TypeId {
+        var reader = self.reader(cur)
+        let found = reader.read_type()? ?? return Err(refused(cur, &reader, "a type"))
+        cur.scan.at = reader.scan.at
+        Ok(found)
+    }
+
+    pub(package) fn value(self: &Env, cur: &mut Cur) ReadError!ValueId {
+        var reader = self.reader(cur)
+        let found = reader.read_value()? ?? return Err(refused(cur, &reader, "a value"))
+        cur.scan.at = reader.scan.at
+        Ok(found)
+    }
+
+    pub(package) fn decl_of(self: &Env, cur: &Cur, path: []u8) ReadError!DeclId {
+        let found = self.kit.decls.parse_path(path, &self.kit.symbols)?
+        Ok(found ?? return Err(cur.fail("a declaration path")))
+    }
+
+    pub(package) fn name_of(self: &Env, cur: &mut Cur) ReadError!Sym {
+        let text = cur.token("a name")?
+        Ok(self.kit.sym(text)?)
+    }
+
+    // `%N`, a local of the `locals` section.
+    pub(package) fn local_ref(self: &Env, cur: &mut Cur) ReadError!LocalId {
+        cur.expect("%", "`%` and a local number")?
+        let number = cur.number("a local number")?
+        if number as usize >= self.local_tys.len() {
+            return Err(cur.fail("a local of the `locals` section"))
+        }
+        Ok(LocalId.try_from(number) ?? return Err(cur.fail("a local number")))
+    }
+
+    // `L` and the number of a loop; the builder issues the labels up to it.
+    pub(package) fn label_ref(self: &Env, b: &mut Builder, cur: &mut Cur) ReadError!LabelId {
+        cur.expect("L", "`L` and a loop number")?
+        let number = cur.number("a loop number")?
+        if number > MAX_LABELS { return Err(cur.fail("a loop number below 65536")) }
+        while b.tree().label_count() <= number { _ = b.label()? }
+        Ok(LabelId.try_from(number) ?? return Err(cur.fail("a loop number")))
+    }
+
+    pub(package) fn conv(self: &Env, cur: &mut Cur) ReadError!Conv {
+        let word = cur.word("a conversion")?
+        match word {
+            "to_option" => Ok(Conv.ToOption),
+            "err_widen" => Ok(Conv.ErrWiden),
+            "result_widen" => Ok(Conv.ResultWiden),
+            "make_view" => Ok(Conv.MakeView(self.ty(cur)?)),
+            "view_upcast" => Ok(Conv.ViewUpcast),
+            "never" => Ok(Conv.Never),
+            "drop_promise" => Ok(Conv.DropPromise),
+            _ => Ok(Conv.Cast(CastKind.from_text(word) ?? return Err(cur.fail("a conversion")))),
+        }
+    }
+
+    // `SLOT TYPE`.
+    pub(package) fn method(self: &Env, cur: &mut Cur) ReadError!Method {
+        let slot = cur.number("a member's slot")?
+        Ok(Method { slot, sig: self.ty(cur)? })
+    }
+
+    // ` %SUBJECT is PATTERN`.
+    pub(package) fn site(self: &Env, b: &mut Builder, cur: &mut Cur) ReadError!(LocalId, PatId) {
+        let subject = self.local_ref(cur)?
+        if not cur.scan.eat_word("is") { return Err(cur.fail("`is` and a pattern")) }
+        let ty = *(self.local_tys.get(subject.raw() as usize) ?? return Err(cur.fail("a local")))
+        Ok((subject, self.pattern(b, cur, ty)?))
+    }
+
+    // A pattern, with `|` between alternatives.  `ty` is the type of its site's subject.
+    @recursive(max_depth = PATTERN_DEPTH)
+    pub(package) fn pattern(
+        self: &Env,
+        b: &mut Builder,
+        cur: &mut Cur,
+        ty: TypeId,
+    ) ReadError!PatId {
+        let first = self.primary(b, cur, ty)?
+        if not cur.scan.eat("|") { return Ok(first) }
+        defer var alternatives = List(PatId).init(self.ctx.alloc())
+        alternatives.push(first)?
+        loop {
+            alternatives.push(self.primary(b, cur, ty)?)?
+            if not cur.scan.eat("|") { break }
+        }
+        self.pat_of(b, ty, Pat.Or(alternatives.as_slice()))
+    }
+
+    pub(package) fn pat_of(self: &Env, b: &mut Builder, ty: TypeId, pat: Pat) ReadError!PatId {
+        Ok(b.pat(ty, Origin.made(), pat)?)
+    }
+
+    @recursive(max_depth = PATTERN_DEPTH)
+    pub(package) fn primary(
+        self: &Env,
+        b: &mut Builder,
+        cur: &mut Cur,
+        ty: TypeId,
+    ) ReadError!PatId {
+        if cur.scan.eat_word("_") { return self.pat_of(b, ty, Pat.Wild) }
+        if cur.scan.eat_word("error") { return self.pat_of(b, ty, Pat.Error) }
+        if cur.scan.eat_word("bytes") {
+            let bytes = self.value(cur)?
+            return self.pat_of(b, ty, Pat.Bytes(bytes))
+        }
+        if cur.scan.eat_word("case") { return self.case_pat(b, cur, ty) }
+        if cur.scan.eat_word("deref") {
+            let inner = self.primary(b, cur, ty)?
+            return self.pat_of(b, ty, Pat.Deref(inner))
+        }
+        if cur.scan.eat("%") { return self.bind_pat(b, cur) }
+        if cur.scan.eat("=") {
+            let value = self.value(cur)?
+            return self.pat_of(b, ty, Pat.Value(ValuePat { value, decl: None }))
+        }
+        if cur.scan.eat("(") { return self.tuple_pat(b, cur, ty) }
+        if cur.scan.eat("{") { return self.struct_pat(b, cur, ty) }
+        let lo = self.value(cur)?
+        cur.expect("..=", "a pattern")?
+        let hi = self.value(cur)?
+        self.pat_of(b, ty, Pat.Range(RangePat { lo, hi }))
+    }
+
+    // After `%`: `N MODE`.
+    pub(package) fn bind_pat(self: &Env, b: &mut Builder, cur: &mut Cur) ReadError!PatId {
+        cur.scan.at -= 1
+        let local = self.local_ref(cur)?
+        let word = cur.word("how the name binds")?
+        let mode = from_word(BindMode, word) ?? return Err(cur.fail("how the name binds"))
+        let ty = *(self.local_tys.get(local.raw() as usize) ?? return Err(cur.fail("a local")))
+        self.pat_of(b, ty, Pat.Bind(Bind { local, mode }))
+    }
+
+    // After `case`: `N` and, in parentheses, the payload patterns.
+    @recursive(max_depth = PATTERN_DEPTH)
+    pub(package) fn case_pat(
+        self: &Env,
+        b: &mut Builder,
+        cur: &mut Cur,
+        ty: TypeId,
+    ) ReadError!PatId {
+        let variant = cur.number("a variant")?
+        defer var pats = List(PatId).init(self.ctx.alloc())
+        if cur.scan.starts_with("(") {
+            cur.scan.at += 1
+            self.elements(b, cur, ty, &mut pats)?
+        }
+        self.pat_of(b, ty, Pat.Case(CasePat { variant, pats: pats.as_slice() }))
+    }
+
+    @recursive(max_depth = PATTERN_DEPTH)
+    pub(package) fn tuple_pat(
+        self: &Env,
+        b: &mut Builder,
+        cur: &mut Cur,
+        ty: TypeId,
+    ) ReadError!PatId {
+        defer var pats = List(PatId).init(self.ctx.alloc())
+        self.elements(b, cur, ty, &mut pats)?
+        self.pat_of(b, ty, Pat.Tuple(pats.as_slice()))
+    }
+
+    // Patterns separated by `,` up to the `)` that closes them.
+    @recursive(max_depth = PATTERN_DEPTH)
+    pub(package) fn elements(
+        self: &Env,
+        b: &mut Builder,
+        cur: &mut Cur,
+        ty: TypeId,
+        pats: &mut List(PatId),
+    ) ReadError!void {
+        if cur.scan.eat(")") { return Ok() }
+        loop {
+            pats.push(self.pattern(b, cur, ty)?)?
+            if cur.scan.eat(",") { continue }
+            cur.expect(")", "`,` or `)`")?
+            return Ok()
+        }
+    }
+
+    // After `{`: `.F: PATTERN` fields, then `}` or ` ..}`.
+    @recursive(max_depth = PATTERN_DEPTH)
+    pub(package) fn struct_pat(
+        self: &Env,
+        b: &mut Builder,
+        cur: &mut Cur,
+        ty: TypeId,
+    ) ReadError!PatId {
+        defer var fields = List(FieldPat).init(self.ctx.alloc())
+        var has_rest = false
+        loop {
+            if cur.scan.eat("}") { break }
+            if cur.scan.eat("..") {
+                cur.expect("}", "`}`")?
+                has_rest = true
+                break
+            }
+            cur.expect(".", "`.` and a field")?
+            let field = cur.number("a field")?
+            cur.expect(":", "`:` and a pattern")?
+            fields.push(FieldPat { field, pat: self.pattern(b, cur, ty)? })?
+            _ = cur.scan.eat(",")
+        }
+        self.pat_of(b, ty, Pat.Struct(StructPat { fields: fields.as_slice(), has_rest }))
+    }
+}
+
+// The built children of the line being made, and how many of them its kind used.
+pub(package) const Kids = linear struct {
+    pub(package) mut kids: List(Child),
+    used: usize,
+    // Where the line is, for a refusal.
+    line: u32,
+    head: usize,
+
+    pub(package) fn init(ctx: &Ctx) Kids {
+        Kids { kids: List(Child).init(ctx.alloc()), used: 0, line: 0, head: 0 }
+    }
+
+    pub(package) fn deinit(self: Kids) void {
+        let Kids { kids, .. } = self
+        kids.deinit()
+    }
+
+    // Begins a line: its text is on line `line` of the text, its node's text at `head`.
+    pub(package) fn start(self: &mut Kids, line: u32, head: usize) void {
+        self.kids.clear()
+        self.used = 0
+        self.line = line
+        self.head = head
+    }
+
+    // Every child was used by the kind of the line.
+    pub(package) fn end(self: &Kids) ReadError!void {
+        if self.used == self.kids.len() { return Ok() }
+        Err(self.missing("a line with the children its kind has"))
+    }
+
+    // A refusal at the line.
+    fn missing(self: &Kids, what: []u8) ReadError {
+        ReadError.Refused(Refusal { line: self.line, at: self.head, what })
+    }
+
+    // The `which`-th child without a label.
+    fn plain(self: &mut Kids, which: usize) ReadError!NodeId {
+        var seen: usize = 0
+        var at: usize = 0
+        while at < self.kids.len() {
+            let child = *(self.kids.get(at) ?? break)
+            at += 1
+            if child.role is .Bare and child.made is .Placed(id) {
+                if seen == which {
+                    self.used += 1
+                    return Ok(id)
+                }
+                seen += 1
+            }
+        }
+        Err(self.missing("a child node"))
+    }
+
+    // Every child without a label, in `ids`.
+    fn all_plain(self: &mut Kids, out: &mut List(NodeId)) ReadError!void {
+        var at: usize = 0
+        while at < self.kids.len() {
+            let child = *(self.kids.get(at) ?? break)
+            at += 1
+            if child.role is .Bare and child.made is .Placed(id) {
+                out.push(id)?
+                self.used += 1
+            }
+        }
+        Ok()
+    }
+
+    // The child labelled `word:`.
+    fn tag(self: &mut Kids, word: []u8) ?Made {
+        var at: usize = 0
+        while at < self.kids.len() {
+            let child = *(self.kids.get(at) ?? break)
+            at += 1
+            if child.role is .Text(found) and found == word {
+                self.used += 1
+                return Some(child.made)
+            }
+        }
+        None
+    }
+
+    fn tag_node(self: &mut Kids, word: []u8) ?NodeId {
+        if self.tag(word) is Some(.Placed(id)) { Some(id) } else { None }
+    }
+
+    fn tag_step(self: &mut Kids, word: []u8) ?DecId {
+        if self.tag(word) is Some(.Decided(id)) { Some(id) } else { None }
+    }
+
+    fn required(self: &mut Kids, word: []u8) ReadError!NodeId {
+        Ok(self.tag_node(word) ?? return Err(self.missing("a labelled child")))
+    }
+
+    // The decision child of a site.
+    fn decision_child(self: &mut Kids) ReadError!DecId {
+        var at: usize = 0
+        while at < self.kids.len() {
+            let child = *(self.kids.get(at) ?? break)
+            at += 1
+            if child.role is .Bare and child.made is .Decided(id) {
+                self.used += 1
+                return Ok(id)
+            }
+        }
+        Err(self.missing("a decision child"))
+    }
+
+    pub(package) fn decision_of(
+        self: &mut Kids,
+        spare: &mut Spare,
+        kind: DecKind,
+        cur: &mut Cur,
+    ) ReadError!Decision {
+        match kind {
+            .Switch => self.switch(spare),
+            .SwitchInt => self.switch_int(spare),
+            .Guard => self.guard(),
+            .Leaf => self.leaf(spare, cur),
+            .Fail => Ok(Decision.Fail),
+        }
+    }
+
+    fn switch(self: &mut Kids, spare: &mut Spare) ReadError!Decision {
+        let place = self.required("on")?
+        spare.case_arms.clear()
+        var at: usize = 0
+        while at < self.kids.len() {
+            let child = *(self.kids.get(at) ?? break)
+            at += 1
+            if child.role is .Num(variant) and child.made is .Decided(then) {
+                spare.case_arms.push(CaseArm { variant, then })?
+                self.used += 1
+            }
+        }
+        let default = self.tag_step("else")
+        Ok(Decision.Switch(Switch { place, arms: spare.case_arms.as_slice(), default }))
+    }
+
+    fn switch_int(self: &mut Kids, spare: &mut Spare) ReadError!Decision {
+        let place = self.required("on")?
+        spare.int_arms.clear()
+        var at: usize = 0
+        while at < self.kids.len() {
+            let child = *(self.kids.get(at) ?? break)
+            at += 1
+            if child.role is .Range(lo, hi) and child.made is .Decided(then) {
+                spare.int_arms.push(IntArm { lo, hi, then })?
+                self.used += 1
+            }
+        }
+        let default = self.tag_step("else") ?? return Err(self.missing("an `else:` decision"))
+        Ok(Decision.SwitchInt(SwitchInt { place, arms: spare.int_arms.as_slice(), default }))
+    }
+
+    fn guard(self: &mut Kids) ReadError!Decision {
+        let cond = self.required("if")?
+        let yes = self.tag_step("yes") ?? return Err(self.missing("a `yes:` decision"))
+        let no = self.tag_step("no") ?? return Err(self.missing("a `no:` decision"))
+        Ok(Decision.Guard(Guard { cond, yes, no }))
+    }
+
+    // `leaf arm N`: the lets are the children.
+    fn leaf(self: &mut Kids, spare: &mut Spare, cur: &mut Cur) ReadError!Decision {
+        if not cur.scan.eat_word("arm") { return Err(cur.fail("`arm` and its position")) }
+        let arm = cur.number("an arm's position")?
+        spare.ids.clear()
+        self.all_plain(&mut spare.ids)?
+        Ok(Decision.Leaf(Leaf { arm, lets: spare.ids.as_slice() }))
+    }
+
+    pub(package) fn node_of(
+        self: &mut Kids,
+        spare: &mut Spare,
+        rd: &Env,
+        b: &mut Builder,
+        kind: Kind,
+        cur: &mut Cur,
+    ) ReadError!Node {
+        match kind {
+            .Local => Ok(Node.Local(rd.local_ref(cur)?)),
+            .Capture => Ok(Node.Capture(cur.number("a capture number")?)),
+            .Static => Ok(Node.Static(Static { value: rd.value(cur)?, decl: None })),
+            .Field => self.field(cur),
+            .Payload => self.payload(cur),
+            .Index => Ok(Node.Index(Index { base: self.plain(0)?, index: self.plain(1)? })),
+            .Deref => self.deref(cur),
+            .Temp => Ok(Node.Temp(self.plain(0)?)),
+            .Const => Ok(Node.Const(Const { value: rd.value(cur)?, decl: None })),
+            .Load => self.load(cur),
+            .Borrow => self.borrow(cur),
+            .RawAddr => self.raw_addr(cur),
+            .SliceOf => self.slice_of(cur),
+            .Len => Ok(Node.Len(self.plain(0)?)),
+            .Unary => self.unary(cur),
+            .Binary => self.binary(cur),
+            .And => Ok(Node.And(self.both()?)),
+            .Or => Ok(Node.Or(self.both()?)),
+            .Convert => self.convert(rd, cur),
+            .Call => self.call(spare, rd, cur),
+            .ViewConst => self.view_const(cur),
+            .BoundConst => Ok(Node.BoundConst(cur.number("a slot")?)),
+            .DuckMember => self.duck_member(rd, cur),
+            .Aggregate => self.aggregate(spare, cur),
+            .Repeat => Ok(Node.Repeat(self.plain(0)?)),
+            .Block => self.block(spare, cur),
+            .If => self.if_node(),
+            .Test => self.test_node(rd, b, cur),
+            .Match => self.match_node(spare, rd, cur),
+            .Loop => self.loop_node(rd, b, cur),
+            .ForRange => self.for_range(rd, b, cur),
+            .Break => self.break_node(rd, b, cur),
+            .Continue => Ok(Node.Continue(rd.label_ref(b, cur)?)),
+            .Return => Ok(Node.Return(self.tag_node("value"))),
+            .Try => self.try_node(rd, cur),
+            .OrElse => Ok(Node.OrElse(OrElse { operand: self.plain(0)?, alt: self.plain(1)? })),
+            .InComptime => Ok(Node.InComptime),
+            .Unavailable => Ok(Node.Unavailable),
+            .Error => Ok(Node.Error),
+            .Let => self.let_node(rd, cur),
+            .LetPat => self.let_pat(rd, b, cur),
+            .Assign => Ok(Node.Assign(Assign { place: self.plain(0)?, value: self.plain(1)? })),
+            .AssignOp => self.assign_op(cur),
+            .Defer => self.defer_node(cur),
+        }
+    }
+
+    fn both(self: &mut Kids) ReadError!Both {
+        Ok(Both { lhs: self.plain(0)?, rhs: self.plain(1)? })
+    }
+
+    // ` .N`.
+    fn field(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        cur.expect(".", "`.` and a field")?
+        let index = cur.number("a field")?
+        Ok(Node.Field(Field { base: self.plain(0)?, index }))
+    }
+
+    // ` #V.I`.
+    fn payload(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        cur.expect("#", "`#` and a variant")?
+        let variant = cur.number("a variant")?
+        cur.expect(".", "`.` and a payload value")?
+        let index = cur.number("a payload value")?
+        Ok(Node.Payload(Payload { base: self.plain(0)?, variant, index }))
+    }
+
+    fn deref(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let implicit = cur.scan.eat_word("implicit")
+        Ok(Node.Deref(Deref { base: self.plain(0)?, implicit }))
+    }
+
+    fn load(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let word = cur.word("`copy` or `move`")?
+        let mode = from_word(Use, word) ?? return Err(cur.fail("`copy` or `move`"))
+        Ok(Node.Load(Load { place: self.plain(0)?, mode }))
+    }
+
+    fn borrow(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let kind = borrow_word(cur)?
+        let implicit = cur.scan.eat_word("implicit")
+        Ok(Node.Borrow(Borrow { place: self.plain(0)?, kind, implicit }))
+    }
+
+    fn raw_addr(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let mutable = cur.scan.eat_word("mut")
+        Ok(Node.RawAddr(RawAddr { place: self.plain(0)?, mutable }))
+    }
+
+    fn slice_of(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let kind = borrow_word(cur)?
+        let inclusive = cur.scan.eat_word("inclusive")
+        let place = self.plain(0)?
+        let lo = self.tag_node("lo")
+        Ok(Node.SliceOf(SliceOf { place, lo, hi: self.tag_node("hi"), kind, inclusive }))
+    }
+
+    fn unary(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let word = cur.word("an operator")?
+        let op = UnaryOp.from_text(word) ?? return Err(cur.fail("a unary operator"))
+        Ok(Node.Unary(Unary { op, operand: self.plain(0)? }))
+    }
+
+    fn binary(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let op = binary_op(cur)?
+        Ok(Node.Binary(Binary { op, lhs: self.plain(0)?, rhs: self.plain(1)? }))
+    }
+
+    fn assign_op(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let op = binary_op(cur)?
+        Ok(Node.AssignOp(AssignOp { op, place: self.plain(0)?, value: self.plain(1)? }))
+    }
+
+    fn convert(self: &mut Kids, rd: &Env, cur: &mut Cur) ReadError!Node {
+        let conv = rd.conv(cur)?
+        let implicit = cur.scan.eat_word("implicit")
+        Ok(Node.Convert(Convert { conv, operand: self.plain(0)?, implicit }))
+    }
+
+    fn call(self: &mut Kids, spare: &mut Spare, rd: &Env, cur: &mut Cur) ReadError!Node {
+        let callee = self.callee(rd, cur)?
+        let spawn = spawn_of(cur)?
+        spare.ids.clear()
+        self.all_plain(&mut spare.ids)?
+        Ok(Node.Call(Call { callee, args: spare.ids.as_slice(), spawn }))
+    }
+
+    // What the call names: a function, `value`, `view`, `bound`, `duck`, `op`, `intrinsic`,
+    // `builtin` or `inline`.
+    fn callee(self: &mut Kids, rd: &Env, cur: &mut Cur) ReadError!Callee {
+        if cur.scan.eat_word("value") { return Ok(Callee.Value(self.required("callee")?)) }
+        if cur.scan.eat_word("view") { return Ok(Callee.View(rd.method(cur)?)) }
+        if cur.scan.eat_word("bound") { return Ok(Callee.Bound(rd.method(cur)?)) }
+        if cur.scan.eat_word("duck") { return Ok(Callee.Duck(rd.name_of(cur)?)) }
+        if cur.scan.eat_word("op") {
+            let word = cur.token("an operation")?
+            let op = IntrinsicOp.from_text(word) ?? return Err(cur.fail("an intrinsic operation"))
+            return Ok(Callee.Op(op))
+        }
+        if cur.scan.eat_word("intrinsic") {
+            let word = cur.token("an intrinsic")?
+            return Ok(
+                Callee.Intrinsic(find_intrinsic(word) ?? return Err(cur.fail("an intrinsic"))),
+            )
+        }
+        if cur.scan.eat_word("builtin") {
+            let word = cur.token("a builtin")?
+            return Ok(Callee.Builtin(find_builtin(word) ?? return Err(cur.fail("a builtin"))))
+        }
+        if cur.scan.eat_word("inline") {
+            let row = BuiltinId.try_from(cur.number("a method row")?)
+            return Ok(Callee.Inline(row ?? return Err(cur.fail("a method row"))))
+        }
+        Ok(Callee.Fn(rd.value(cur)?))
+    }
+
+    fn view_const(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let slot = cur.number("a slot")?
+        Ok(Node.ViewConst(ViewConst { view: self.plain(0)?, slot }))
+    }
+
+    fn duck_member(self: &mut Kids, rd: &Env, cur: &mut Cur) ReadError!Node {
+        let name = rd.name_of(cur)?
+        Ok(Node.DuckMember(DuckMember { base: self.tag_node("of"), name }))
+    }
+
+    fn aggregate(self: &mut Kids, spare: &mut Spare, cur: &mut Cur) ReadError!Node {
+        let kind = agg_kind(cur)?
+        spare.parts.clear()
+        var at: usize = 0
+        while at < self.kids.len() {
+            let child = *(self.kids.get(at) ?? break)
+            at += 1
+            if child.role is .Num(slot) and child.made is .Placed(value) {
+                spare.parts.push(Part { slot, value })?
+                self.used += 1
+            }
+        }
+        Ok(Node.Aggregate(Aggregate { kind, parts: spare.parts.as_slice() }))
+    }
+
+    fn block(self: &mut Kids, spare: &mut Spare, cur: &mut Cur) ReadError!Node {
+        let is_unsafe = cur.scan.eat_word("unsafe")
+        spare.ids.clear()
+        self.all_plain(&mut spare.ids)?
+        let tail = self.tag_node("tail")
+        Ok(Node.Block(Block { stmts: spare.ids.as_slice(), tail, is_unsafe }))
+    }
+
+    fn if_node(self: &mut Kids) ReadError!Node {
+        let cond = self.plain(0)?
+        let then = self.required("then")?
+        Ok(Node.If(If { cond, then, otherwise: self.tag_node("else") }))
+    }
+
+    fn test_node(self: &mut Kids, rd: &Env, b: &mut Builder, cur: &mut Cur) ReadError!Node {
+        let (subject, pat) = rd.site(b, cur)?
+        let scrutinee = self.plain(0)?
+        Ok(Node.Test(Test { scrutinee, subject, pat, decision: self.decision_child()? }))
+    }
+
+    fn match_node(self: &mut Kids, spare: &mut Spare, rd: &Env, cur: &mut Cur) ReadError!Node {
+        let subject = rd.local_ref(cur)?
+        let scrutinee = self.plain(0)?
+        let decision = self.decision_child()?
+        spare.arms.clear()
+        var at: usize = 0
+        while at < self.kids.len() {
+            let child = *(self.kids.get(at) ?? break)
+            at += 1
+            if child.role is .Arm(position, pat) and child.made is .Placed(body) {
+                if position as usize != spare.arms.len() {
+                    return Err(self.missing("arms numbered 0, 1, .. in order"))
+                }
+                spare.arms.push(Arm { pat, body })?
+                self.used += 1
+            }
+        }
+        Ok(Node.Match(Match { scrutinee, subject, decision, arms: spare.arms.as_slice() }))
+    }
+
+    fn loop_node(self: &mut Kids, rd: &Env, b: &mut Builder, cur: &mut Cur) ReadError!Node {
+        let label = rd.label_ref(b, cur)?
+        Ok(Node.Loop(Loop { label, body: self.plain(0)? }))
+    }
+
+    // ` LN %COUNTER[ inclusive]`.
+    fn for_range(self: &mut Kids, rd: &Env, b: &mut Builder, cur: &mut Cur) ReadError!Node {
+        let label = rd.label_ref(b, cur)?
+        let counter = rd.local_ref(cur)?
+        let inclusive = cur.scan.eat_word("inclusive")
+        let lo = self.plain(0)?
+        let hi = self.plain(1)?
+        Ok(Node.ForRange(ForRange { label, counter, lo, hi, body: self.plain(2)?, inclusive }))
+    }
+
+    fn break_node(self: &mut Kids, rd: &Env, b: &mut Builder, cur: &mut Cur) ReadError!Node {
+        let label = rd.label_ref(b, cur)?
+        Ok(Node.Break(Break { label, value: self.tag_node("value") }))
+    }
+
+    // `try[ %FAILURE]`.
+    fn try_node(self: &mut Kids, rd: &Env, cur: &mut Cur) ReadError!Node {
+        let failure: ?LocalId = if cur.next_byte() is Some(byte) and byte == b'%' {
+            Some(rd.local_ref(cur)?)
+        } else {
+            None
+        }
+        let operand = self.plain(0)?
+        Ok(Node.Try(Try { operand, failure, exit: self.required("exit")? }))
+    }
+
+    fn let_node(self: &mut Kids, rd: &Env, cur: &mut Cur) ReadError!Node {
+        let local = rd.local_ref(cur)?
+        Ok(Node.Let(Let { local, init: self.plain(0)? }))
+    }
+
+    // ` %SUBJECT is PATTERN[ other %N]`.
+    fn let_pat(self: &mut Kids, rd: &Env, b: &mut Builder, cur: &mut Cur) ReadError!Node {
+        let (subject, pat) = rd.site(b, cur)?
+        let other: ?LocalId = if cur.scan.eat_word("other") {
+            Some(rd.local_ref(cur)?)
+        } else {
+            None
+        }
+        let scrutinee = self.plain(0)?
+        let decision = self.decision_child()?
+        let otherwise = self.tag_node("else")
+        Ok(Node.LetPat(LetPat { scrutinee, subject, pat, decision, otherwise, other }))
+    }
+
+    fn defer_node(self: &mut Kids, cur: &mut Cur) ReadError!Node {
+        let on_error = cur.scan.eat_word("on_error")
+        Ok(Node.Defer(Defer { body: self.plain(0)?, on_error }))
+    }
+}
+
+// The slices a record borrows while the builder copies it.
+pub(package) const Spare = linear struct {
+    ids: List(NodeId),
+    parts: List(Part),
+    arms: List(Arm),
+    case_arms: List(CaseArm),
+    int_arms: List(IntArm),
+
+    pub(package) fn init(ctx: &Ctx) Spare {
+        let alloc = ctx.alloc()
+        Spare {
+            ids: List(NodeId).init(alloc),
+            parts: List(Part).init(alloc),
+            arms: List(Arm).init(alloc),
+            case_arms: List(CaseArm).init(alloc),
+            int_arms: List(IntArm).init(alloc),
+        }
+    }
+
+    pub(package) fn deinit(self: Spare) void {
+        let Spare { ids, parts, arms, case_arms, int_arms } = self
+        ids.deinit()
+        parts.deinit()
+        arms.deinit()
+        case_arms.deinit()
+        int_arms.deinit()
+    }
+}
+
+// Everything the making of one line needs besides the line.
+pub(package) const Work = linear struct {
+    pub(package) mut kids: Kids,
+    pub(package) mut spare: Spare,
+
+    pub(package) fn init(ctx: &Ctx) Work { Work { kids: Kids.init(ctx), spare: Spare.init(ctx) } }
+
+    pub(package) fn deinit(self: Work) void {
+        let Work { kids, spare } = self
+        kids.deinit()
+        spare.deinit()
+    }
+}
+
+pub(package) fn binary_op(cur: &mut Cur) ReadError!BinaryOp {
+    let word = cur.word("an operator")?
+    Ok(BinaryOp.from_text(word) ?? return Err(cur.fail("a binary operator")))
+}
+
+pub(package) fn borrow_word(cur: &mut Cur) ReadError!BorrowKind {
+    let word = cur.word("`shared`, `mut` or `reserved`")?
+    Ok(borrow_kind(word) ?? return Err(cur.fail("`shared`, `mut` or `reserved`")))
+}
+
+// The kind of an aggregate: `struct`, `tuple`, `array`, `case N`, `union` or `closure bN`.
+pub(package) fn agg_kind(cur: &mut Cur) ReadError!Agg {
+    let word = cur.word("the kind of an aggregate")?
+    match word {
+        "struct" => Ok(Agg.Struct),
+        "tuple" => Ok(Agg.Tuple),
+        "array" => Ok(Agg.Array),
+        "union" => Ok(Agg.Union),
+        "case" => Ok(Agg.Case(cur.number("a variant")?)),
+        "closure" => {
+            cur.expect("b", "`b` and the number of the body")?
+            let body = BodyId.try_from(cur.number("the number of the body")?)
+            Ok(Agg.Closure(body ?? return Err(cur.fail("the number of the body"))))
+        },
+        _ => Err(cur.fail("the kind of an aggregate")),
+    }
+}
+
+// ` spawn KIND stack N closure M` after a call's callee.
+pub(package) fn spawn_of(cur: &mut Cur) ReadError!?Spawn {
+    if not cur.scan.eat_word("spawn") { return Ok(None) }
+    let word = cur.word("`thread`, `scoped` or `fiber`")?
+    let kind = spawn_kind(word) ?? return Err(cur.fail("`thread`, `scoped` or `fiber`"))
+    if not cur.scan.eat_word("stack") { return Err(cur.fail("`stack` and an argument")) }
+    let stack = cur.number("an argument")?
+    if not cur.scan.eat_word("closure") { return Err(cur.fail("`closure` and an argument")) }
+    Ok(Some(Spawn { kind, stack, closure: cur.number("an argument")? }))
+}

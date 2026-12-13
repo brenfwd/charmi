@@ -21,7 +21,7 @@ and keeps it true); every part implements its part of it and changes nothing els
 `instance` for an instance), make a `Cx` (`Mode.Const` for a constant or a default, `Mode.Template` when the item
 is a generic declaration, otherwise `Mode.Code`), bind the parameters (a compile-time parameter of an instance
 binds `Const` of its argument; of a template, its `TypeKey.Param`), check the body block against the result
-`Expect` (site `Tail`), `finish`: park the tree with its arena in `Pending` unless the check failed, hand the
+`Expect` (site `Tail`), `finish`: park the tree in `Pending` unless the check failed, hand the
 buffer to `db.report`, return the `Check`.  An instance of a template whose definition check failed reports
 nothing of its own: it reads `checked(template)` and returns failed.  The check runs on a job stack segment of
 `CHECK_STACK` (`Job.grow_stack_sized`).
@@ -142,7 +142,8 @@ orders them by position.  The type family always carries both types and `want.wh
 yet is `cx.unimplemented(what)`.
 
 **Memory.**  Frames, bindings, memos and temporary lists are in the check's `Scratch`, freed when the check
-returns.  The tree is in the arena `Pending` lent for this check, which `park` takes back with the tree.  The
+returns.  The tree is built over `Host.backing` and owns its lists; `park` keeps it.  Part 1 adds `Host.backing` (the
+session's thread-safe general allocator) to `sema/queries`' `Host` and its test kit.  The
 `Check`'s slices are in `db.keep()`.
 
 **What an edit invalidates.**  An edit inside a body changes only `item_body(f)`: `checked(f)` runs again (one

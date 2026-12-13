@@ -1,0 +1,304 @@
+// backend.x86_64.lower_memory: addresses, loads and stores, block copies and fills, atomics, the
+// stack check and the parameters that arrive on the stack, on x86-64.
+//
+// Exports, each imported by name (`import backend.x86_64.lower_memory.load`): `address`,
+// `addr_of`, `tls_addr`, `load`, `store`, `copy`, `fill`, `atomic_load`, `atomic_store`,
+// `atomic_rmw`, `atomic_cmpxchg`, `fence`, `stack_check`, `param`, `load_class`, `store_class`,
+// `IN_OFFSET`.
+//
+// Addresses.  A slot is reached from `rsp`, `out` is `rsp` itself, `in` is `rbp + 16` (above the
+// saved `rbp` and the return address).  A symbol of the program is reached `rip`-relative; a
+// `foreign` one through its global offset table entry, loaded into the scratch register, which
+// position-independent code needs for a symbol that may be in a shared library.  A thread-local
+// symbol is reached by local exec: the thread pointer (`fs:0`) plus the symbol's offset, which
+// the linker writes.
+//
+// Atomics.  x86-64 orders memory strongly enough that every load is an acquire load and every
+// store a release store: only a sequentially consistent store (an `xchg`) and fence (`mfence`)
+// cost anything.  A read-modify-write is `xchg`, `lock xadd`, or a `lock cmpxchg` loop.
+
+import backend.lir.inst.Addr
+import backend.lir.inst.AddrOf
+import backend.lir.inst.AtomicCmpXchg
+import backend.lir.inst.AtomicLoad
+import backend.lir.inst.AtomicRmw
+import backend.lir.inst.AtomicStore
+import backend.lir.inst.Class
+import backend.lir.inst.Copy
+import backend.lir.inst.Fill
+import backend.lir.inst.Load
+import backend.lir.inst.Order
+import backend.lir.inst.Param
+import backend.lir.inst.Store
+import backend.lir.inst.TlsAddr
+import backend.x86_64.constrain.INLINE_BYTES
+import backend.x86_64.encode.Mem
+import backend.x86_64.encode.Operand as X
+import backend.x86_64.forms.Cc
+import backend.x86_64.isel.Lx
+import backend.x86_64.isel.set_if
+import backend.x86_64.isel.size_of
+import backend.x86_64.isel.wide
+import backend.x86_64.out.Out
+import backend.x86_64.out.SCRATCH
+import backend.x86_64.registers.Fixed
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.Size
+import backend.x86_64.registers.SysV
+import base.stop.Stop
+
+/// The distance from `rbp` to `in`: the saved `rbp` and the return address.
+pub const IN_OFFSET: i32 = 16
+// The byte of a fill repeated in each byte of a word.
+const BYTE_REPEAT: u64 = 0x0101_0101_0101_0101
+
+/// The memory operand of `addr`, whose registers are the uses from `first` on; the number of
+/// uses it took.  A `foreign` symbol's address is loaded into the scratch register first.
+pub fn address(lx: &mut Lx, addr: Addr, first: usize) Stop!(Mem, usize) {
+    var used: usize = 0
+    let (base, disp) = match addr.base {
+        .Reg(_) => {
+            used = 1
+            (lx.reg(first), addr.disp)
+        },
+        .Slot(slot) => (SysV.STACK, lx.e.slot_offset(slot) +% addr.disp),
+        .In => return Ok((Mem.at(SysV.FRAME, IN_OFFSET +% addr.disp), 0)),
+        .Out => return Ok((Mem.at(SysV.STACK, addr.disp), 0)),
+        .Symbol(symbol) => {
+            let linkage = (lx.f.symbol(symbol) ?? return Err(.Bug)).linkage
+            if linkage == .Program { return Ok((Mem.symbol(symbol, addr.disp), 0)) }
+            lx.out().op2(.Mov, .B64, .Gpr(SCRATCH), .Mem(Mem.got(symbol)))?
+            return Ok((Mem.at(SCRATCH, addr.disp), 0))
+        },
+    }
+    match addr.index {
+        Some(index) => {
+            let reg = lx.reg(first + used)
+            Ok((Mem.indexed(base, reg, index.scale, disp), used + 1))
+        },
+        None => Ok((Mem.at(base, disp), used)),
+    }
+}
+
+/// `d = addr [A]`.
+pub fn addr_of(lx: &mut Lx, i: AddrOf) Stop!void {
+    let (mem, _) = address(lx, i.addr, 0)?
+    let d = lx.def(0)
+    lx.out().op2(.Lea, .B64, .Gpr(d), .Mem(mem))
+}
+
+/// `d = tls_addr @s + K`: the thread pointer, then the variable's offset from it.
+pub fn tls_addr(lx: &mut Lx, i: TlsAddr) Stop!void {
+    let d = lx.def(0)
+    var out = lx.out()
+    let thread_pointer = Mem { base: .Absolute, disp: .Imm(0), fs: true }
+    out.op2(.Mov, .B64, .Gpr(d), .Mem(thread_pointer))?
+    let variable = Mem { base: .Reg(d), disp: .TpOff(i.symbol, i.addend) }
+    out.op2(.Lea, .B64, .Gpr(d), .Mem(variable))
+}
+
+/// `d = load M [A]`.
+pub fn load(lx: &mut Lx, i: Load) Stop!void {
+    let (mem, _) = address(lx, i.addr, 0)?
+    let class = lx.class(i.dst)
+    if class.is_float() {
+        let d = lx.fdef(0)
+        return lx.out().op2(if class == .F32 { .Movss } else { .Movsd }, .B64, .Xmm(d), .Mem(mem))
+    }
+    let d = lx.def(0)
+    load_int(&mut lx.out(), i.mem, i.ext == .Sign, class == .I64, d, mem)
+}
+
+/// Loads an integer of `mem` bytes into `d`, extended as `signed` says (to 64 bits when `long`).
+pub fn load_int(out: &mut Out, mem: Class, signed: bool, long: bool, d: Gpr, at: Mem) Stop!void {
+    let to = if long and signed { Size.B64 } else { Size.B32 }
+    match mem {
+        .I8 => out.op2(if signed { .Movsx8 } else { .Movzx8 }, to, .Gpr(d), .Mem(at)),
+        .I16 => out.op2(if signed { .Movsx16 } else { .Movzx16 }, to, .Gpr(d), .Mem(at)),
+        .I32 | .F32 => if signed and long {
+            out.op2(.Movsxd, .B64, .Gpr(d), .Mem(at))
+        } else {
+            out.op2(.Mov, .B32, .Gpr(d), .Mem(at))
+        },
+        .I64 | .F64 => out.op2(.Mov, .B64, .Gpr(d), .Mem(at)),
+    }
+}
+
+/// `store M [A], v`.
+pub fn store(lx: &mut Lx, i: Store) Stop!void {
+    let (mem, used) = address(lx, i.addr, 0)?
+    if i.mem.is_float() {
+        let v = lx.freg(used)
+        return lx.out().op2(if i.mem == .F32 { .Movss } else { .Movsd }, .B64, .Mem(mem), .Xmm(v))
+    }
+    let value = lx.operand(used, i.value)
+    lx.out().op2(.Mov, size_of(i.mem), .Mem(mem), value)
+}
+
+/// The load of a value of `class` from `at` into the register `reg` of its bank (a `PReg` read
+/// as `gpr` or `xmm`), every bit of the class.
+pub fn load_class(out: &mut Out, class: Class, reg: X, at: Mem) Stop!void {
+    match class {
+        .F32 => out.op2(.Movss, .B64, reg, .Mem(at)),
+        .F64 => out.op2(.Movsd, .B64, reg, .Mem(at)),
+        .I8 | .I16 | .I32 | .I64 => out.op2(.Mov, wide(class), reg, .Mem(at)),
+    }
+}
+
+/// The store of a value of `class` in `reg` (general or SSE) to `at`.
+pub fn store_class(out: &mut Out, class: Class, at: Mem, reg: X) Stop!void {
+    match class {
+        .F32 => out.op2(.Movss, .B64, .Mem(at), reg),
+        .F64 => out.op2(.Movsd, .B64, .Mem(at), reg),
+        .I8 | .I16 | .I32 | .I64 => out.op2(.Mov, size_of(class), .Mem(at), reg),
+    }
+}
+
+/// `copy d, s, len`: moves of the widest width for a short constant length, else `rep movsb`.
+pub fn copy(lx: &mut Lx, i: Copy) Stop!void {
+    if i.len is .Imm(n) and n >= 0 and n <= INLINE_BYTES {
+        let (dst, src) = (lx.reg(0), lx.reg(1))
+        var out = lx.out()
+        var at: i32 = 0
+        while at < n {
+            let size = chunk(n - at)
+            out.op2(.Mov, size, .Gpr(SCRATCH), .Mem(Mem.at(src, at)))?
+            out.op2(.Mov, size, .Mem(Mem.at(dst, at)), .Gpr(SCRATCH))?
+            at += size.bytes().bit_cast(i32)
+        }
+        return Ok()
+    }
+    let len = lx.operand(2, i.len)
+    var out = lx.out()
+    if len is .Imm(n) { out.load_const(Fixed.STRING_COUNT, n)? }
+    out.op0(.RepMovs, .B8)
+}
+
+/// `fill d, byte, len`: stores of the byte repeated for a short constant length and byte, else
+/// `rep stosb`.
+pub fn fill(lx: &mut Lx, i: Fill) Stop!void {
+    if i.len is .Imm(n) and n >= 0 and n <= INLINE_BYTES and i.byte is .Imm(byte) {
+        let dst = lx.reg(0)
+        var out = lx.out()
+        let pattern = (byte.bit_cast(u32) & 0xFF) as u64 * BYTE_REPEAT
+        out.load_const(SCRATCH, pattern.bit_cast(i64))?
+        var at: i32 = 0
+        while at < n {
+            let size = chunk(n - at)
+            out.op2(.Mov, size, .Mem(Mem.at(dst, at)), .Gpr(SCRATCH))?
+            at += size.bytes().bit_cast(i32)
+        }
+        return Ok()
+    }
+    let byte = lx.operand(1, i.byte)
+    let len_use: usize = if i.byte is .Reg(_) { 2 } else { 1 }
+    let len = lx.operand(len_use, i.len)
+    var out = lx.out()
+    if byte is .Imm(value) { out.load_const(Fixed.ACCUMULATOR, value & 0xFF)? }
+    if len is .Imm(n) { out.load_const(Fixed.STRING_COUNT, n)? }
+    out.op0(.RepStos, .B8)
+}
+
+// The widest move of at most `left` bytes.
+fn chunk(left: i32) Size {
+    if left >= 8 { return .B64 }
+    if left >= 4 { return .B32 }
+    if left >= 2 { return .B16 }
+    Size.B8
+}
+
+/// `d = atomic_load p, O`: a plain load.
+pub fn atomic_load(lx: &mut Lx, i: AtomicLoad) Stop!void {
+    let (d, p) = (lx.def(0), lx.reg(0))
+    let class = lx.class(i.dst)
+    load_int(&mut lx.out(), class, false, class == .I64, d, Mem.at(p, 0))
+}
+
+/// `atomic_store p, v, O`: a plain store, or `xchg` when sequentially consistent.
+pub fn atomic_store(lx: &mut Lx, i: AtomicStore) Stop!void {
+    let (p, v) = (lx.reg(0), lx.reg(1))
+    let size = size_of(lx.class(i.value))
+    var out = lx.out()
+    if i.order != .SeqCst { return out.op2(.Mov, size, .Mem(Mem.at(p, 0)), .Gpr(v)) }
+    out.op2(.Mov, .B64, .Gpr(SCRATCH), .Gpr(v))?
+    out.op2(.Xchg, size, .Mem(Mem.at(p, 0)), .Gpr(SCRATCH))
+}
+
+/// `d = atomic_rmw OP p, v, O`.  The result is written early, so it is in no use's register.
+pub fn atomic_rmw(lx: &mut Lx, i: AtomicRmw) Stop!void {
+    let (d, p, v) = (lx.def(0), lx.reg(0), lx.reg(1))
+    let class = lx.class(i.dst)
+    let size = size_of(class)
+    let cell = Mem.at(p, 0)
+    var out = lx.out()
+    match i.op {
+        .Xchg => {
+            out.op2(.Mov, .B64, .Gpr(d), .Gpr(v))?
+            return out.op2(.Xchg, size, .Mem(cell), .Gpr(d))
+        },
+        .Add | .Sub => {
+            out.op2(.Mov, .B64, .Gpr(d), .Gpr(v))?
+            if i.op == .Sub { out.op1(.Neg, size, .Gpr(d))? }
+            return out.locked(.Xadd, size, .Mem(cell), .Gpr(d))
+        },
+        .And | .Or | .Xor | .Smin | .Smax | .Umin | .Umax => {},
+    }
+    out.op2(.Mov, size, .Gpr(Fixed.ACCUMULATOR), .Mem(cell))?
+    let again = out.sink.label()?
+    out.sink.bind(again)
+    out.op2(.Mov, .B64, .Gpr(SCRATCH), .Gpr(Fixed.ACCUMULATOR))?
+    match i.op {
+        .And => out.op2(.And, size, .Gpr(SCRATCH), .Gpr(v))?,
+        .Or => out.op2(.Or, size, .Gpr(SCRATCH), .Gpr(v))?,
+        .Xor => out.op2(.Xor, size, .Gpr(SCRATCH), .Gpr(v))?,
+        .Smin => keep_if(&mut out, size, wide(class), .G, v)?,
+        .Smax => keep_if(&mut out, size, wide(class), .L, v)?,
+        .Umin => keep_if(&mut out, size, wide(class), .A, v)?,
+        .Umax => keep_if(&mut out, size, wide(class), .B, v)?,
+        .Xchg | .Add | .Sub => {},
+    }
+    out.locked(.Cmpxchg, size, .Mem(cell), .Gpr(SCRATCH))?
+    out.jump(.Jcc(.Ne), again)
+}
+
+// The scratch register becomes `v` when it compares as `cc` with it.
+fn keep_if(out: &mut Out, size: Size, move_size: Size, cc: Cc, v: Gpr) Stop!void {
+    out.op2(.Cmp, size, .Gpr(SCRATCH), .Gpr(v))?
+    out.op2(.Cmovcc(cc), move_size, .Gpr(SCRATCH), .Gpr(v))
+}
+
+/// `d, ok = atomic_cmpxchg p, e, n, O, F`: `lock cmpxchg`, whose old value is in `rax`, and ZF.
+pub fn atomic_cmpxchg(lx: &mut Lx, i: AtomicCmpXchg) Stop!void {
+    let (p, n, ok) = (lx.reg(0), lx.reg(2), lx.def(1))
+    let size = size_of(lx.class(i.dst))
+    var out = lx.out()
+    out.locked(.Cmpxchg, size, .Mem(Mem.at(p, 0)), .Gpr(n))?
+    set_if(&mut out, .Cc(.E), ok)
+}
+
+/// `fence O`: `mfence` for a sequentially consistent one; the others need no instruction.
+pub fn fence(lx: &mut Lx, order: Order) Stop!void {
+    if order == .SeqCst { return lx.out().op0(.Mfence, .B64) }
+    Ok()
+}
+
+/// `d = stack_check lim`: the stack pointer below the limit.
+pub fn stack_check(lx: &mut Lx) Stop!void {
+    let (d, limit) = (lx.def(0), lx.reg(0))
+    var out = lx.out()
+    out.op2(.Cmp, .B64, .Gpr(SysV.STACK), .Gpr(limit))?
+    set_if(&mut out, .Cc(.B), d)
+}
+
+/// `d = param PART`: a register part is where the convention put it; a stack part is read from
+/// `in`.
+pub fn param(lx: &mut Lx, i: Param) Stop!void {
+    let offset = match i.part {
+        .Stack(offset) => offset,
+        .Int(_) | .Float(_) | .Sret => return Ok(),
+    }
+    let class = lx.class(i.dst)
+    let at = Mem.at(SysV.FRAME, IN_OFFSET +% offset.bit_cast(i32))
+    let reg = if class.is_float() { X.Xmm(lx.fdef(0)) } else { X.Gpr(lx.def(0)) }
+    load_class(&mut lx.out(), class, reg, at)
+}

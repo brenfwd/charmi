@@ -1,0 +1,181 @@
+// backend.x86_64.constrain: what the register allocator must respect for each LIR instruction on
+// x86-64, beside the defaults and the conventions `backend.native` fills in.
+//
+// Exports, each imported by name (`import backend.x86_64.constrain.constrain_inst`):
+// `constrain_inst`, `INLINE_BYTES`.
+//
+// - Two-operand arithmetic (`add d, b` computes `d = d + b`) ties its result to its first use.
+// - Division and remainder take the dividend in `rax`, write `rdx` before they read the divisor
+//   (`cqo`, or clearing it), and leave the quotient in `rax` and the remainder in `rdx`; `umulh`
+//   and a checked unsigned `i64` multiplication use `mul`, which writes `rdx:rax`.
+// - A shift or rotate by a register takes the amount in `rcx` (`cl`).
+// - A `copy` or `fill` longer than `INLINE_BYTES`, or of a length in a register, is `rep movsb`
+//   or `rep stosb`, with the destination in `rdi`, the source in `rsi` (or the byte in `al`) and
+//   the length in `rcx`.
+// - An atomic read-modify-write that is not an exchange or an addition is a `cmpxchg` loop, whose
+//   old value is in `rax`; `atomic_cmpxchg` compares with `rax`.
+// - `select`, and the atomics that write their result before reading every operand, write their
+//   results early.
+// - `switch` wants one extra integer register for the address of its table.
+// - A call's stack results are loaded into caller-saved registers no register result uses.
+
+import backend.lir.function.Function
+import backend.lir.inst.Binary
+import backend.lir.inst.Inst
+import backend.lir.inst.Operand
+import backend.lir.inst.PartReg
+import backend.lir.inst.TrapArith
+import backend.native.machine.Constraints
+import backend.native.machine.Def
+import backend.native.machine.PReg
+import backend.native.machine.RegSet
+import backend.native.machine.Use
+import backend.x86_64.out.preg_of_gpr
+import backend.x86_64.out.preg_of_xmm
+import backend.x86_64.registers.Fixed
+import backend.x86_64.registers.Gpr
+import backend.x86_64.registers.Xmm
+import targets.features.Features
+
+/// The longest `copy` or `fill` of a constant length written as moves rather than a string
+/// instruction.
+pub const INLINE_BYTES: i32 = 64
+
+// The registers a call's stack results are loaded into: caller-saved, and no register result's.
+const STACK_RESULT_INTS: [6]PReg = [gp(Gpr.Rsi), gp(.Rdi), gp(.R8), gp(.R9), gp(.R10), gp(.Rcx)]
+const STACK_RESULT_FLOATS: [6]PReg = [
+    fp(Xmm.Xmm2),
+    fp(.Xmm3),
+    fp(.Xmm4),
+    fp(.Xmm5),
+    fp(.Xmm6),
+    fp(.Xmm7),
+]
+
+fn gp(reg: Gpr) PReg { preg_of_gpr(reg) }
+
+fn fp(reg: Xmm) PReg { preg_of_xmm(reg) }
+
+/// Tightens the default constraints `c` of `inst` of `f`.
+pub fn constrain_inst(features: Features, f: &Function, inst: &Inst, c: &mut Constraints) void {
+    _ = features
+    match *inst {
+        .Binary(i) => binary(i, c),
+        .Carry(_) => c.set_def(0, .Tied(0)),
+        .TrapArith(i) => trap_arith(f, i, c),
+        .Unary(i) => match i.op {
+            .Not | .Neg | .Bswap => c.set_def(0, .Tied(0)),
+            .Move | .Clz | .Ctz | .Popcnt => {},
+        },
+        .FloatUnary(i) => match i.op {
+            .Fneg | .Fabs => c.set_def(0, .Tied(0)),
+            .Fsqrt => {},
+        },
+        .FloatBinary(_) => c.set_def(0, .Tied(0)),
+        .Fma(_) => c.set_def(0, .Tied(2)),
+        .Select(_) => c.results_early(),
+        .Copy(i) => if not is_inline(i.len) {
+            c.set_use(0, fixed(Fixed.STRING_DST))
+            c.set_use(1, fixed(Fixed.STRING_SRC))
+            c.set_use(2, fixed(Fixed.STRING_COUNT))
+            c.clobber(regs3(Fixed.STRING_DST, Fixed.STRING_SRC, Fixed.STRING_COUNT))
+        },
+        .Fill(i) => if not (is_inline(i.len) and i.byte is .Imm(_)) {
+            c.set_use(0, fixed(Fixed.STRING_DST))
+            var next: usize = 1
+            if i.byte is .Reg(_) {
+                c.set_use(next, fixed(Fixed.ACCUMULATOR))
+                next += 1
+            }
+            c.set_use(next, fixed(Fixed.STRING_COUNT))
+            c.clobber(regs3(Fixed.STRING_DST, Fixed.STRING_COUNT, Fixed.ACCUMULATOR))
+        },
+        .AtomicRmw(i) => match i.op {
+            .Xchg | .Add | .Sub => c.results_early(),
+            .And | .Or | .Xor | .Smin | .Smax | .Umin | .Umax => {
+                c.set_def(0, fixed_def(Fixed.ACCUMULATOR))
+                c.write_early(one(Fixed.ACCUMULATOR))
+                c.clobber(one(Fixed.ACCUMULATOR))
+            },
+        },
+        .AtomicCmpXchg(_) => {
+            c.set_use(1, fixed(Fixed.ACCUMULATOR))
+            c.set_def(0, fixed_def(Fixed.ACCUMULATOR))
+            c.clobber(one(Fixed.ACCUMULATOR))
+        },
+        .Switch(_) => c.want_temps(.Int, 1),
+        .Call(i) => stack_results(f, i.results, c),
+        _ => {},
+    }
+}
+
+// Division takes fixed registers; shifts their amount in `cl`; the rest is two-operand.
+fn binary(i: Binary, c: &mut Constraints) void {
+    match i.op {
+        .Udiv | .Sdiv | .Urem | .Srem => {
+            c.set_use(0, fixed(Fixed.ACCUMULATOR))
+            let remainder = i.op == .Urem or i.op == .Srem
+            c.set_def(0, fixed_def(if remainder { Fixed.HIGH } else { Fixed.ACCUMULATOR }))
+            c.clobber(regs2(Fixed.ACCUMULATOR, Fixed.HIGH))
+            c.write_early(one(Fixed.HIGH))
+        },
+        .Umulh => {
+            c.set_use(0, fixed(Fixed.ACCUMULATOR))
+            c.set_def(0, fixed_def(Fixed.HIGH))
+            c.clobber(regs2(Fixed.ACCUMULATOR, Fixed.HIGH))
+        },
+        .Shl | .Shr | .Sar | .Rotl | .Rotr => {
+            if i.b is .Reg(_) { c.set_use(1, fixed(Fixed.SHIFT)) }
+            c.set_def(0, .Tied(0))
+        },
+        .Add | .Sub | .Mul | .And | .Or | .Xor => c.set_def(0, .Tied(0)),
+    }
+}
+
+// Every checked form works on its first operand in place; an unsigned `i64` multiplication is
+// `mul`, with the product in `rdx:rax`.
+fn trap_arith(f: &Function, i: TrapArith, c: &mut Constraints) void {
+    if i.op == .Mul and not i.signed and f.class_of(i.dst) == .I64 {
+        c.set_use(0, fixed(Fixed.ACCUMULATOR))
+        c.set_def(0, fixed_def(Fixed.ACCUMULATOR))
+        c.clobber(regs2(Fixed.ACCUMULATOR, Fixed.HIGH))
+        return
+    }
+    c.set_def(0, .Tied(0))
+}
+
+// A call's stack results arrive in registers the call clobbers anyway, which the register
+// results do not use: a call may have more stack results than there are callee-saved registers.
+fn stack_results(f: &Function, results: []PartReg, c: &mut Constraints) {
+    var ints: usize = 0
+    var floats: usize = 0
+    for (k, result) in results.enumerate() {
+        if not (result.part is .Stack(_)) { continue }
+        let reg = if f.class_of(result.reg).is_float() {
+            floats += 1
+            STACK_RESULT_FLOATS.get(floats - 1)
+        } else {
+            ints += 1
+            STACK_RESULT_INTS.get(ints - 1)
+        }
+        if reg is Some(r) { c.set_def(k, .Fixed(*r)) }
+    }
+}
+
+// True when a `copy` or `fill` of `len` bytes is written as moves.
+fn is_inline(len: Operand) bool {
+    match len {
+        .Imm(n) => n >= 0 and n <= INLINE_BYTES,
+        .Reg(_) => false,
+    }
+}
+
+fn fixed(reg: Gpr) Use { .Fixed(preg_of_gpr(reg)) }
+
+fn fixed_def(reg: Gpr) Def { .Fixed(preg_of_gpr(reg)) }
+
+fn one(reg: Gpr) RegSet { RegSet.empty().with(preg_of_gpr(reg)) }
+
+fn regs2(a: Gpr, b: Gpr) RegSet { one(a).with(preg_of_gpr(b)) }
+
+fn regs3(a: Gpr, b: Gpr, c: Gpr) RegSet { regs2(a, b).with(preg_of_gpr(c)) }

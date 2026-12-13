@@ -1,0 +1,544 @@
+// backend.lir.lower_intrinsic: the `Intrinsic` instructions of CIR lowered.
+//
+// Exports, each imported by name (`import backend.lir.lower_intrinsic.intrinsic`): `intrinsic`;
+// for the lowering alone.
+//
+// Most are one LIR instruction or a short straight-line sequence; `float.floor`, `ceil`,
+// `trunc`, `round` and `round_even` call the C library (`backend.abi.runtime`).  The checked and
+// saturating integer operations compute the overflow without branching (`lower_checked`); the
+// vector ones are `lower_vec`'s.  Bounded recursion counts activations in a thread-local word of
+// the function and compares the frame with the thread's stack limit (5.5).
+//
+// Not lowered yet (`ctx.unimplemented`), until the run-time contract names their symbols:
+// `heap.*`, `fiber.tls_slot`, `sys.*`, `valgrind.request`, `arch.cpu_has`, `bench.*`,
+// `x86.*` and `aarch64.*`.
+
+import backend.abi.runtime
+import backend.lir.inst.Addr
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.Class
+import backend.lir.inst.Order
+import backend.lir.inst.RmwOp
+import backend.lir.inst.VReg
+import backend.lir.lower.Data
+import backend.lir.lower.Lower
+import backend.lir.lower.Named
+import backend.lir.lower_call
+import backend.lir.lower_check
+import backend.lir.lower_checked
+import backend.lir.lower_mem
+import backend.lir.lower_ops
+import backend.lir.lower_rep.signed_kind
+import backend.lir.lower_vec
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.InstId as CirInst
+import cir.ids.PlaceId
+import cir.inst.Intrinsic
+import cir.inst.IntrinsicOp
+import cir.inst.Operand
+import types.key.CallConv
+import types.key.Escape
+import types.key.F32
+import types.key.F64
+import types.key.FnKey
+import types.key.Param
+
+/// Lowers `d = op(a..)`.
+pub fn intrinsic(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Intrinsic) Stop!void {
+    if lifts(v.op) and v.args.get(0) is Some(first) {
+        let ty = lower_mem.operand_type(l, ctx, first)?
+        if l.env.types.key(ty) is .Vector(_) { return lower_vec.lift(l, ctx, v) }
+    }
+    match v.op {
+        .AtomicLoad |
+            .AtomicStore |
+            .AtomicSwap |
+            .AtomicCmpxchg |
+            .AtomicCmpxchgWeak |
+            .AtomicAdd |
+            .AtomicSub |
+            .AtomicAnd |
+            .AtomicOr |
+            .AtomicXor |
+            .AtomicMax |
+            .AtomicMin |
+            .AtomicFence => atomic(l, ctx, v),
+        .FloatSqrt |
+            .FloatFma |
+            .FloatFloor |
+            .FloatCeil |
+            .FloatTrunc |
+            .FloatRound |
+            .FloatRoundEven |
+            .FloatAbs |
+            .FloatCopysign |
+            .FloatMinimum |
+            .FloatMaximum => float(l, ctx, v),
+        .MathCountOnes |
+            .MathLeadingZeros |
+            .MathTrailingZeros |
+            .MathByteSwap |
+            .MathReverseBits |
+            .MathValueBarrier |
+            .HintLikely |
+            .HintUnlikely => bits(l, ctx, v),
+        .IntCheckedAdd |
+            .IntCheckedSub |
+            .IntCheckedMul |
+            .IntCheckedDiv |
+            .IntCheckedRem |
+            .IntSaturatingAdd |
+            .IntSaturatingSub |
+            .IntSaturatingMul |
+            .IntMin |
+            .IntMax |
+            .IntAddUnchecked |
+            .IntSubUnchecked |
+            .IntMulUnchecked => lower_checked.int_op(l, ctx, v),
+        .MemCopy |
+            .MemSet |
+            .MemFromRawParts |
+            .MemFromRawPartsMut |
+            .CryptoSecureZero |
+            .PtrAdd |
+            .PtrSub |
+            .SliceCopyFrom => memory(l, ctx, v),
+        .VecSplat |
+            .VecFromArray |
+            .VecToArray |
+            .VecLane |
+            .VecWithLane |
+            .VecSelect |
+            .VecAll |
+            .VecAny |
+            .VecCount |
+            .VecToBits |
+            .VecShuffle |
+            .VecReduceAddWrapping |
+            .VecReduceMulWrapping |
+            .VecReduceMin |
+            .VecReduceMax |
+            .VecReduceAnd |
+            .VecReduceOr |
+            .VecReduceXor |
+            .VecReduceAdd |
+            .VecReduceMul |
+            .VecReduceMinimum |
+            .VecReduceMaximum |
+            .VecLoad |
+            .VecStore => lower_vec.vector(l, ctx, v),
+        .RtStackCheck => stack_check(l, ctx, v),
+        .RtStackLeave => stack_leave(l, ctx),
+        .ThreadSetStackLow => {
+            let limit = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+            let at = stack_low(l, ctx)?
+            l.b.store(.I64, Addr.at(.Reg(at), 0), .Reg(limit))
+        },
+        .FiberSwitch => {
+            let from = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+            let to = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+            l.b.ctx_switch(from, to)
+        },
+        // Nothing to do at run time: a hint the native back end does not use, a value given up,
+        // a pattern's last consumption.
+        .HintAssume | .HintPrefetchAt | .MemLeak | .PatternDestructure => Ok(),
+        .MemUninit => uninit(l, ctx, v),
+        .BenchState |
+            .BenchKeepAddr |
+            .FiberTlsSlot |
+            .HeapProcessState |
+            .HeapCState |
+            .HeapTlsStripe |
+            .HeapCFree |
+            .HeapCMaxAlign |
+            .SysSpawnAddchdir |
+            .SysCLayout |
+            .SysErrnoLocation |
+            .ValgrindRequest |
+            .ArchCpuHas |
+            .X86Pshufb |
+            .X86Crc32c |
+            .Aarch64Tbl1 |
+            .Aarch64Crc32 => Err(
+            ctx.unimplemented("lir.lower: an intrinsic whose run-time symbol is not named yet"),
+        ),
+    }
+}
+
+// True for the scalar methods that apply lane by lane to vectors.
+fn lifts(op: IntrinsicOp) bool {
+    match op {
+        .FloatSqrt |
+            .FloatFma |
+            .FloatFloor |
+            .FloatCeil |
+            .FloatTrunc |
+            .FloatRound |
+            .FloatRoundEven |
+            .FloatAbs |
+            .FloatCopysign |
+            .FloatMinimum |
+            .FloatMaximum |
+            .MathCountOnes |
+            .MathLeadingZeros |
+            .MathTrailingZeros |
+            .MathByteSwap |
+            .MathReverseBits |
+            .IntCheckedAdd |
+            .IntCheckedSub |
+            .IntCheckedMul |
+            .IntCheckedDiv |
+            .IntCheckedRem |
+            .IntSaturatingAdd |
+            .IntSaturatingSub |
+            .IntSaturatingMul |
+            .IntMin |
+            .IntMax |
+            .IntAddUnchecked |
+            .IntSubUnchecked |
+            .IntMulUnchecked => true,
+        _ => false,
+    }
+}
+
+/// Operand `index` of `v`.
+pub fn arg(ctx: &Ctx, v: &Intrinsic, index: usize) Stop!&Operand {
+    let operand = v.args.get(index)
+        ?? return Err(ctx.bug("lir.lower: an intrinsic without an operand it takes"))
+    Ok(operand)
+}
+
+/// The destination of `v`.
+pub fn dst(ctx: &Ctx, v: &Intrinsic) Stop!PlaceId {
+    let place = v.dst
+        ?? return Err(ctx.bug("lir.lower: an intrinsic without the destination it needs"))
+    Ok(place)
+}
+
+// The constant `u8` operand `index` of `v`.
+fn const_u8(l: &Lower, ctx: &Ctx, v: &Intrinsic, index: usize) Stop!u8 {
+    if *arg(ctx, v, index)? is .Const(value) and l.env.types.pool.value_key(value) is .Int(number) {
+        return Ok(number.bits.truncate(u8))
+    }
+    Err(ctx.bug("lir.lower: an intrinsic's compile-time operand is not a constant"))
+}
+
+// An ordering operand.
+fn order(l: &Lower, ctx: &Ctx, v: &Intrinsic, index: usize) Stop!Order {
+    let found = Order.try_from(const_u8(l, ctx, v, index)?)
+        ?? return Err(ctx.bug("lir.lower: an ordering out of range"))
+    Ok(found)
+}
+
+// `mem.uninit()`: bytes in memory are left as they are; a register local gets some value.
+fn uninit(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let out = dst(ctx, v)?
+    if lower_mem.locate(l, ctx, out)? is .Reg(_) {
+        let class = lower_mem.reg_class(l, ctx, lower_mem.place_type(l, ctx, out)?)?
+        let some = if class.is_float() { l.b.fconst(class, 0)? } else { l.b.iconst(class, 0)? }
+        return lower_mem.write(l, ctx, out, .Reg(some))
+    }
+    Ok()
+}
+
+// -- atomics ------------------------------------------------------------------------------
+
+fn atomic(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    if v.op == .AtomicFence {
+        let fence = order(l, ctx, v, 0)?
+        if fence == .Relaxed { return Ok() }
+        return l.b.fence(fence)
+    }
+    let ptr = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+    if v.op == .AtomicStore {
+        let value = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+        return l.b.atomic_store(ptr, value, order(l, ctx, v, 2)?)
+    }
+    let result = match v.op {
+        .AtomicLoad => {
+            let class = lower_mem.reg_class(l, ctx, lower_mem.place_type(l, ctx, dst(ctx, v)?)?)?
+            l.b.atomic_load(class, ptr, order(l, ctx, v, 1)?)?
+        },
+        .AtomicCmpxchg | .AtomicCmpxchgWeak => {
+            let expected = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+            let replacement = lower_mem.read_reg(l, ctx, arg(ctx, v, 2)?)?
+            let (success, failure) = cmpxchg_orders(order(l, ctx, v, 3)?, order(l, ctx, v, 4)?)
+            let weak = v.op == .AtomicCmpxchgWeak
+            let (before, _) = l.b.atomic_cmpxchg(
+                weak,
+                ptr,
+                expected,
+                replacement,
+                success,
+                failure,
+            )?
+            before
+        },
+        _ => {
+            let value = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+            let ty = lower_mem.operand_type(l, ctx, arg(ctx, v, 1)?)?
+            let signed = signed_kind(lower_mem.info(l, ctx, ty)?.int)
+            l.b.atomic_rmw(rmw_op(v.op, signed), ptr, value, order(l, ctx, v, 2)?)?
+        },
+    }
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(result))
+}
+
+// The orderings of a compare-exchange as LIR takes them: a failure ordering that is a load's,
+// and a success ordering at least as strong (the language accepts a stronger failure).
+fn cmpxchg_orders(success: Order, failure: Order) (Order, Order) {
+    let failure_load = match failure {
+        .Release => Order.Relaxed,
+        .AcqRel => Order.Acquire,
+        .Relaxed | .Acquire | .SeqCst => failure,
+    }
+    if success.allows_failure(failure_load) { return (success, failure_load) }
+    (Order.SeqCst, failure_load)
+}
+
+// The read-modify-write of an atomic operation.
+fn rmw_op(op: IntrinsicOp, signed: bool) RmwOp {
+    match op {
+        .AtomicAdd => .Add,
+        .AtomicSub => .Sub,
+        .AtomicAnd => .And,
+        .AtomicOr => .Or,
+        .AtomicXor => .Xor,
+        .AtomicMax => if signed { .Smax } else { .Umax },
+        .AtomicMin => if signed { .Smin } else { .Umin },
+        _ => .Xchg,
+    }
+}
+
+// -- floats -------------------------------------------------------------------------------
+
+fn float(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    defer var args = List(VReg).init(ctx.alloc())
+    for operand in v.args { args.push(lower_mem.read_reg(l, ctx, &operand)?)? }
+    let result = float_kernel(l, ctx, v.op, args.as_slice())?
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(result))
+}
+
+/// The float method `op` of the registers `args`: of a scalar, or of one lane of a vector.
+pub fn float_kernel(l: &mut Lower, ctx: &Ctx, op: IntrinsicOp, args: []VReg) Stop!VReg {
+    let a = *(args.get(0) ?? return Err(ctx.bug("lir.lower: a float method without an operand")))
+    let b = *(args.get(1) ?? &a)
+    let c = *(args.get(2) ?? &a)
+    match op {
+        .FloatSqrt => l.b.float_unary(.Fsqrt, a),
+        .FloatAbs => l.b.float_unary(.Fabs, a),
+        .FloatFma => l.b.fma(a, b, c),
+        .FloatMinimum => l.b.float_binary(.Fmin, a, b),
+        .FloatMaximum => l.b.float_binary(.Fmax, a, b),
+        .FloatCopysign => copysign(l, a, b),
+        _ => libm(l, ctx, op, a, l.b.class_of(a)),
+    }
+}
+
+// The magnitude of `a` with the sign of `b`.
+fn copysign(l: &mut Lower, a: VReg, b: VReg) Stop!VReg {
+    let class = l.b.class_of(a)
+    let int = if class == .F32 { Class.I32 } else { Class.I64 }
+    let sign_bit = if class == .F32 { 1i64 << 31 } else { i64.MIN }
+    let a_bits = l.b.convert(.Bitcast, int, a)?
+    let b_bits = l.b.convert(.Bitcast, int, b)?
+    let sign = l.b.iconst(int, sign_bit)?
+    let magnitude_mask = l.b.unary(.Not, sign)?
+    let magnitude = l.b.binary(.And, a_bits, .Reg(magnitude_mask))?
+    let b_sign = l.b.binary(.And, b_bits, .Reg(sign))?
+    let joined = l.b.binary(.Or, magnitude, .Reg(b_sign))?
+    l.b.convert(.Bitcast, class, joined)
+}
+
+// A rounding function of the C library.
+fn libm(l: &mut Lower, ctx: &Ctx, op: IntrinsicOp, a: VReg, class: Class) Stop!VReg {
+    let names = match op {
+        .FloatFloor => &runtime.FLOOR,
+        .FloatCeil => &runtime.CEIL,
+        .FloatTrunc => &runtime.TRUNC,
+        .FloatRound => &runtime.ROUND,
+        _ => &runtime.ROUND_EVEN,
+    }
+    let narrow = class == .F32
+    let name = ctx.symbols.intern(names[if narrow { 1 } else { 0 }])?
+    let float_ty = if narrow { F32 } else { F64 }
+    let params = [Param { ty: float_ty, escape: Escape.May }]
+    let key = FnKey { params: &params, result: float_ty, conv: CallConv.C, variadic: false }
+    let fn_ty = l.env.types.pool.intern_type(ctx, l.env.types.decls, .Fn(key))?
+    let named = Named { name, linkage: .Foreign }
+    let result = lower_call.call_named(l, ctx, named, fn_ty, &[a])?
+        ?? return Err(ctx.bug("lir.lower: a C call without a result"))
+    Ok(result)
+}
+
+// -- bits ---------------------------------------------------------------------------------
+
+fn bits(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let a = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+    let out = dst(ctx, v)?
+    let out_class = lower_mem.reg_class(l, ctx, lower_mem.place_type(l, ctx, out)?)?
+    lower_mem.write(l, ctx, out, .Reg(bits_kernel(l, v.op, a, out_class)?))
+}
+
+/// The bit method or hint `op` of `a`, its result of `out_class`: of a scalar, or of one lane.
+pub fn bits_kernel(l: &mut Lower, op: IntrinsicOp, a: VReg, out_class: Class) Stop!VReg {
+    match op {
+        .MathCountOnes => lower_ops.resize(l, l.b.unary(.Popcnt, a)?, out_class, false),
+        .MathLeadingZeros => lower_ops.resize(l, l.b.unary(.Clz, a)?, out_class, false),
+        .MathTrailingZeros => lower_ops.resize(l, l.b.unary(.Ctz, a)?, out_class, false),
+        .MathByteSwap => if l.b.class_of(a) == .I8 { Ok(a) } else { l.b.unary(.Bswap, a) },
+        .MathReverseBits => reverse_bits(l, a),
+        _ => Ok(a),
+    }
+}
+
+// The bits of `a` in reverse order: its bytes reversed, then the bits of each byte.
+fn reverse_bits(l: &mut Lower, a: VReg) Stop!VReg {
+    let class = l.b.class_of(a)
+    var x = if class == .I8 { a } else { l.b.unary(.Bswap, a)? }
+    // Swap halves of each byte, then pairs, then single bits.
+    for (shift, mask) in [
+        (4, 0x0F0F_0F0F_0F0F_0F0Fu64),
+        (2, 0x3333_3333_3333_3333u64),
+        (1, 0x5555_5555_5555_5555u64),
+    ] {
+        let m = l.b.iconst(class, mask.bit_cast(i64))?
+        let low = l.b.binary(.And, x, .Reg(m))?
+        let low_up = l.b.binary(.Shl, low, .Imm(shift))?
+        let high = l.b.binary(.Shr, x, .Imm(shift))?
+        let high_down = l.b.binary(.And, high, .Reg(m))?
+        x = l.b.binary(.Or, low_up, .Reg(high_down))?
+    }
+    Ok(x)
+}
+
+// -- memory -------------------------------------------------------------------------------
+
+fn memory(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    match v.op {
+        .MemCopy => {
+            let to = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+            let from = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+            let count = lower_mem.read_reg(l, ctx, arg(ctx, v, 2)?)?
+            let len = scaled(l, count, pointee_size(l, ctx, arg(ctx, v, 0)?)?)?
+            l.b.block_copy(to, from, .Reg(len))
+        },
+        .MemSet => {
+            let to = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+            let byte = lower_ops.int_operand(l, ctx, arg(ctx, v, 1)?, .I8)?
+            let len = lower_mem.read_reg(l, ctx, arg(ctx, v, 2)?)?
+            l.b.block_fill(to, byte, .Reg(len))
+        },
+        .CryptoSecureZero => {
+            let ty = lower_mem.operand_type(l, ctx, arg(ctx, v, 0)?)?
+            let at = lower_mem.read_mem(l, ctx, arg(ctx, v, 0)?)?
+            let (start, len) = lower_ops.slice_words(l, ctx, at, ty)?
+            l.b.block_fill(start, .Imm(0), .Reg(len))
+        },
+        .MemFromRawParts | .MemFromRawPartsMut => {
+            let start = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+            let len = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+            lower_ops.write_slice(l, ctx, dst(ctx, v)?, start, len)
+        },
+        .PtrAdd | .PtrSub => {
+            let start = lower_mem.read_reg(l, ctx, arg(ctx, v, 0)?)?
+            let count = lower_mem.read_reg(l, ctx, arg(ctx, v, 1)?)?
+            let bytes = scaled(l, count, pointee_size(l, ctx, arg(ctx, v, 0)?)?)?
+            let op = if v.op == .PtrAdd { BinaryOp.Add } else { BinaryOp.Sub }
+            let moved = l.b.binary(op, start, .Reg(bytes))?
+            lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(moved))
+        },
+        _ => copy_from(l, ctx, v),
+    }
+}
+
+// `dst.copy_from(src)`: the elements of `src` into `dst`, of equal lengths.
+fn copy_from(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    let to_ty = lower_mem.operand_type(l, ctx, arg(ctx, v, 0)?)?
+    let to_at = lower_mem.read_mem(l, ctx, arg(ctx, v, 0)?)?
+    let (to, count) = lower_ops.slice_words(l, ctx, to_at, to_ty)?
+    let from_ty = lower_mem.operand_type(l, ctx, arg(ctx, v, 1)?)?
+    let from_at = lower_mem.read_mem(l, ctx, arg(ctx, v, 1)?)?
+    let (from, from_count) = lower_ops.slice_words(l, ctx, from_at, from_ty)?
+    if lower_check.traps_here(l, ctx, .LenEq)? {
+        lower_check.check(l, ctx, .Length, .Ne, count, .Reg(from_count))?
+    }
+    let stride = match l.env.types.key(to_ty) {
+        .Slice(slice) => lower_mem.info(l, ctx, slice.of)?.layout.size,
+        _ => return Err(ctx.bug("lir.lower: copy_from into what is not a slice")),
+    }
+    let len = scaled(l, count, stride)?
+    l.b.block_copy(to, from, .Reg(len))
+}
+
+// The size of what the pointer `operand` points to.
+fn pointee_size(l: &mut Lower, ctx: &Ctx, operand: &Operand) Stop!u64 {
+    let ty = lower_mem.operand_type(l, ctx, operand)?
+    let to = match l.env.types.key(ty) {
+        .Ptr(pointer) => pointer.to,
+        .Ref(reference) => reference.to,
+        _ => return Err(ctx.bug("lir.lower: an element count for what is not a pointer")),
+    }
+    Ok(lower_mem.info(l, ctx, to)?.layout.size)
+}
+
+// `count * size` in a 64-bit register.
+fn scaled(l: &mut Lower, count: VReg, size: u64) Stop!VReg {
+    let wide = lower_mem.widen(l, count, .I64, false)?
+    if size == 1 { return Ok(wide) }
+    let factor = lower_mem.imm_or_reg(l, .I64, size.bit_cast(i64))?
+    l.b.binary(.Mul, wide, factor)
+}
+
+// -- bounded recursion --------------------------------------------------------------------
+
+// `rt.stack_check()`: true, and one more activation counted, when the count is below the bound
+// and the frame is above the thread's stack limit.
+fn stack_check(l: &mut Lower, ctx: &Ctx, v: &Intrinsic) Stop!void {
+    // Without a declared bound only the stack limit refuses.
+    let bound = match l.f.attrs.recursion {
+        .Bounded(depth) => depth,
+        .None | .Grow => u32.MAX,
+    }
+    let counter = depth_counter(l, ctx)?
+    let count = l.b.load(.I32, .I32, .Zero, Addr.at(.Reg(counter), 0))?
+    let limit_at = stack_low(l, ctx)?
+    let limit = l.b.load(.I64, .I64, .Zero, Addr.at(.Reg(limit_at), 0))?
+    let below = l.b.stack_check(.I8, limit)?
+    let bound_value = lower_mem.imm_or_reg(l, .I32, lower_mem.cut(bound as i64, .I32))?
+    let deep = l.b.cmp_set(.I8, .Uge, count, bound_value)?
+    let refused = l.b.binary(.Or, below, .Reg(deep))?
+    let ok = l.b.binary(.Xor, refused, .Imm(1))?
+    let step = l.b.convert(.Zext, .I32, ok)?
+    let next = l.b.binary(.Add, count, .Reg(step))?
+    l.b.store(.I32, Addr.at(.Reg(counter), 0), .Reg(next))?
+    lower_mem.write(l, ctx, dst(ctx, v)?, .Reg(ok))
+}
+
+// `rt.stack_leave()`: one activation fewer.
+fn stack_leave(l: &mut Lower, ctx: &Ctx) Stop!void {
+    let counter = depth_counter(l, ctx)?
+    let count = l.b.load(.I32, .I32, .Zero, Addr.at(.Reg(counter), 0))?
+    let next = l.b.binary(.Sub, count, .Imm(1))?
+    l.b.store(.I32, Addr.at(.Reg(counter), 0), .Reg(next))
+}
+
+// The address of the function's activation counter, defined with the function.
+fn depth_counter(l: &mut Lower, ctx: &Ctx) Stop!VReg {
+    defer var name = List(u8).init(ctx.alloc())
+    name.extend_from_slice(runtime.DEPTH_PREFIX)?
+    name.extend_from_slice(ctx.symbols.text(l.symbol))?
+    let sym = ctx.symbols.intern(name.as_slice())?
+    var known = false
+    for data in l.data.as_slice() { known = known or data.name == sym }
+    if not known { l.data.push(Data { name: sym, size: 4 })? }
+    let symbol = l.b.symbol(sym, .Program)?
+    l.b.tls_addr(symbol, 0)
+}
+
+// The address of the thread's stack limit.
+fn stack_low(l: &mut Lower, ctx: &Ctx) Stop!VReg {
+    let symbol = l.b.symbol(ctx.symbols.intern(runtime.STACK_LOW)?, .Program)?
+    l.b.tls_addr(symbol, 0)
+}
