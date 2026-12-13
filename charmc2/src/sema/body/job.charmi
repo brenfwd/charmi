@@ -440,7 +440,7 @@ fn bind_item_params(@noescape cx: &mut Cx, core: Node) Stop!void {
     if cx.item() is .Decl(_) {
         for param in params.as_slice() { if is_comptime(cx, param)? { return Ok() } }
     }
-    _ = bind_params(cx, params.as_slice(), false, false)?
+    _ = bind_params(cx, params.as_slice(), false, false, 0)?
     Ok()
 }
 
@@ -643,21 +643,59 @@ fn function_body(
     defer var params = List(Node).init(cx.scratch())
     if view.params() is Some(written) { for param in written.iter() { params.push(param)? } }
     let sig = cx.db().get(Signature, DeclKey.from(decl))?
-    let params = bind_params(cx, params.as_slice(), sig.is_macro, true)?
+    let outer = bind_enclosing_params(cx, decl)?
+    let params = bind_params(cx, params.as_slice(), sig.is_macro, true, outer)?
     let root = body_root(cx, body, result, result_form(cx, result))?
     Ok(Body { name: function_value(cx, decl, ty)?, params, result, root, closure: None })
+}
+
+// Binds the compile-time parameters of the type functions whose body holds `decl` to their
+// arguments, the first arguments of the instance; the number of arguments taken.
+fn bind_enclosing_params(@noescape cx: &mut Cx, decl: DeclId) Stop!usize {
+    let host = cx.host()
+    defer var outer = List(DeclId).init(cx.scratch())
+    var at = host.decls.parent(decl)
+    while at is Some(up) {
+        if host.decl_map.kind(up) == Some(.Fn) { outer.push(up)? }
+        at = host.decls.parent(up)
+    }
+    outer.reverse()
+    defer var nodes = List(Node).init(cx.scratch())
+    for function in outer.as_slice() {
+        let found = host.item(cx.db().job(), function)?
+            ?? return Err(cx.ctx().bug("body: a type function without syntax"))
+        let syn = cx.source().syntax
+        let Some(view) = FnView.from(syn, Decl.from(syn, found.node).core) else { continue }
+        let Some(list) = view.params() else { continue }
+        for param in list.iter() { nodes.push(param)? }
+    }
+    var taken: usize = 0
+    for param in nodes.as_slice() {
+        if not is_comptime(cx, param)? { continue }
+        let named = Decl.from(cx.source().syntax, param).core
+        let declared = cx.declared(named)
+            ?? return Err(cx.ctx().bug("body: a parameter the index did not declare"))
+        let value = instance_argument(cx, taken)?
+        cx.bind(declared, .Const(value))?
+        taken += 1
+    }
+    Ok(taken)
 }
 
 // Binds each parameter to a local of the tree, of the type its signature gives.  `typed` is false for
 // a compile-time expression check, which may be part of the signature itself (`[N]u8` in a
 // parameter's type): its run-time parameters are only there to be rejected (C0003), their types are
 // never read, and asking `signature` for them would be a cycle.
-fn bind_params(@noescape cx: &mut Cx, params: []Node, is_macro: bool, typed: bool) Stop!Run(
-    LocalId,
-) {
+fn bind_params(
+    @noescape cx: &mut Cx,
+    params: []Node,
+    is_macro: bool,
+    typed: bool,
+    first_argument: usize,
+) Stop!Run(LocalId) {
     var first: ?LocalId = None
     var count: u32 = 0
-    var comptime_seen: usize = 0
+    var comptime_seen = first_argument
     for param in params {
         // The index binds the `Param` itself, inside any attribute (`@noescape`) around it.
         let named = Decl.from(cx.source().syntax, param).core

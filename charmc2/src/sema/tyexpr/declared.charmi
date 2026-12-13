@@ -30,9 +30,13 @@ import syntax.tree.NodeKind
 import syntax.tree.Syntax
 import syntax.view.ConstView
 import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
 import types.key.NominalKey
 import types.key.NominalKind
+import types.key.SELF
 import types.key.TypeId
+import types.key.ValueId
 
 /// The type `decl` stands for; `None` when it is no type.
 pub fn declared_type(db: &Db(Host), decl: DeclId) Stop!?TypeId {
@@ -65,6 +69,11 @@ pub fn const_value_node(db: &Db(Host), decl: DeclId) Stop!?(ItemSyntax, Node) {
     Ok(Some((found, value)))
 }
 
+// Whether two nodes are the same type body, with or without the attributes written before it.
+fn same_body(syn: Syntax, a: Node, b: Node) bool {
+    Decl.from(syn, a).core == Decl.from(syn, b).core
+}
+
 // The nominal kind of a type body node.
 fn body_kind(syn: Syntax, node: Node) ?NominalKind {
     match syn.kind(node) {
@@ -75,6 +84,66 @@ fn body_kind(syn: Syntax, node: Node) ?NominalKind {
         .Distinct => Some(.Distinct),
         _ => None,
     }
+}
+
+/// The type the type function `function` makes for `args`, when its result is a type body written
+/// in it (`fn List(comptime T: type) type { struct { .. } }`); `None` when it has no such body.
+/// `module` is the module that declares it; `body_node` limits the answer to the type body written
+/// at that node (a function may hold several).
+pub fn applied_type(
+    db: &Db(Host),
+    module: DeclId,
+    function: DeclId,
+    args: []ValueId,
+    body_node: ?Node,
+) Stop!?TypeId {
+    let host = db.host()
+    let Some(found) = host.item(db.job(), function)? else { return Ok(None) }
+    let Some(index) = host.modules.index_of(module) else { return Ok(None) }
+    for body in index.bodies() {
+        let Some(entry) = body.holder else { continue }
+        if body.item != found.item or entry_decl(db, module, index, entry)? != function { continue }
+        let Some(node) = found.syntax.node_in_item(body.item, body.node) else { continue }
+        if body_node is Some(wanted) and not same_body(found.syntax, wanted, node) { continue }
+        let Some(kind) = body_kind(found.syntax, node) else { continue }
+        let key = NominalKey { kind, decl: function, args }
+        return Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Nominal(key))?))
+    }
+    Ok(None)
+}
+
+/// What `Self` is in the member `member` (declared in `module`) of a type: the type itself, `SELF`
+/// in an interface, and in a type function's body the type function applied to the leading
+/// arguments `args` (its own parameters' arguments).  `None` for a function that is no member.
+pub fn member_self(db: &Db(Host), module: DeclId, member: DeclId, args: []ValueId) Stop!?TypeId {
+    let host = db.host()
+    let Some(owner) = host.decls.parent(member) else { return Ok(None) }
+    if owner == module { return Ok(None) }
+    if declared_type(db, owner)? is Some(ty) {
+        if host.pool.type_key(ty) is .Nominal(key) and key.kind == .Interface {
+            return Ok(Some(SELF))
+        }
+        return Ok(Some(ty))
+    }
+    let count = comptime_count(db, owner)?
+    if args.len < count { return Ok(None) }
+    applied_type(db, module, owner, args[0..count], None)
+}
+
+// How many compile-time parameters the function `decl` has.
+fn comptime_count(db: &Db(Host), decl: DeclId) Stop!usize {
+    let Some(found) = db.host().item(db.job(), decl)? else { return Ok(0) }
+    let syn = found.syntax
+    let Some(view) = FnView.from(syn, Decl.from(syn, found.node).core) else { return Ok(0) }
+    let Some(list) = view.params() else { return Ok(0) }
+    var count: usize = 0
+    var each = list.iter()
+    while each.next() is Some(node) {
+        if ParamView.from(syn, Decl.from(syn, node).core) is Some(param) and param.is_comptime() {
+            count += 1
+        }
+    }
+    Ok(count)
 }
 
 /// The type of a type body written in a type position other than a constant's value: the
