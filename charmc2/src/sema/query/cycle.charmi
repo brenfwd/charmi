@@ -31,16 +31,11 @@ import sema.query.gen.KeyTable
 import sema.query.gen.Place
 import sema.query.past.past_of
 import sema.query.saved.stable_key
-import sema.query.state.ABANDONED
-import sema.query.state.Body
-import sema.query.state.DONE
-import sema.query.state.EMPTY
-import sema.query.state.GROUP_SHIFT
-import sema.query.state.MEMBER
-import sema.query.state.RECOVER
-import sema.query.state.RERUN
-import sema.query.state.ROOT
-import sema.query.state.Record
+import sema.query.state.FrameFlags
+import sema.query.state.NodeRecord
+import sema.query.state.RecordBody
+import sema.query.state.RecordFlags
+import sema.query.state.State
 import sema.query.state.Tally
 import sema.query.state.frame_id
 import sema.query.state.frame_of
@@ -78,7 +73,7 @@ fn abandon(comptime H: type, db: &Db(H), lowest: u32, group: u32, root: bool) St
     let local = db.state()
     for index in lowest..local.depth() {
         let frame = local.frame(index) ?? return Err(.Bug)
-        if frame.flags.load(.Relaxed) & RECOVER != 0 {
+        if frame.flags().recover {
             return Err(
                 db.ctx().bug("the recovery of a cycle asked for something that needs the cycle"),
             )
@@ -86,8 +81,7 @@ fn abandon(comptime H: type, db: &Db(H), lowest: u32, group: u32, root: bool) St
     }
     for index in lowest..local.depth() {
         let frame = local.frame(index) ?? return Err(.Bug)
-        let flags = if root and index == lowest { ABANDONED | ROOT } else { ABANDONED }
-        frame.flags.store(frame.flags.load(.Relaxed) | flags, .Relaxed)
+        frame.mark(FrameFlags { abandoned: true, root: root and index == lowest, recover: false })
         frame.group.store(group, .Relaxed)
     }
     Ok()
@@ -169,13 +163,13 @@ pub(package) fn attend_member(
     node: Node,
     place: &Place,
     word: u64,
+    group: u32,
 ) Stop!void {
     let gen = db.generation()
     let local = db.state()
-    let group = (word >> GROUP_SHIFT).truncate(u32)
     let chain = gen.chain(group)
     if local.top() is Some(top) {
-        if top.flags.load(.Relaxed) & RECOVER != 0 and top.group.load(.Relaxed) == group {
+        if top.flags().recover and top.group.load(.Relaxed) == group {
             return Err(db.ctx().bug("the recovery of a cycle asked for a member of the cycle"))
         }
         if contains(chain, top.node.load(.Relaxed)) {
@@ -222,8 +216,8 @@ fn root_job(comptime H: type, db: &Db(H), chain: []u32) u64 {
 
 // The record a recovery made for a member, to be published with the others.
 const Recovered = struct {
-    record: &Record,
-    body: Body,
+    record: &NodeRecord,
+    body: RecordBody,
 }
 
 /// The root of cycle `group` has unwound: runs `recover` for every member, then publishes them
@@ -234,7 +228,7 @@ pub(package) fn close(comptime H: type, db: &Db(H), group: u32) Stop!void {
     // The root is parked like the others while the recoveries run: asking for it is asking for a
     // member.
     if Node.from_number(*(chain.get(0) ?? &0)) is Some(root) {
-        gen.place(root)?.state.store(MEMBER | (group as u64) << GROUP_SHIFT, .Release)
+        gen.place(root)?.state.store(State.Member(group).word(), .Release)
     }
     let alloc = db.ctx().alloc()
     defer var links = List(u32).init(alloc)
@@ -249,11 +243,11 @@ pub(package) fn close(comptime H: type, db: &Db(H), group: u32) Stop!void {
         let place = gen.place(node)?
         match recovered {
             Ok(_) => {
-                place.state.store(DONE, .Release)
+                place.state.store(State.Done.word(), .Release)
                 db.wake(place.record)
             },
             Err(e) => {
-                place.state.store(EMPTY, .Release)
+                place.state.store(State.Empty.word(), .Release)
                 db.fail(place.record, e)
             },
         }
@@ -313,7 +307,7 @@ fn recover_all(comptime H: type, db: &Db(H), group: u32, links: []u32, names: []
     for (at, number) in links.enumerate() {
         let node = Node.from_number(number) ?? return Err(.Bug)
         let record = gen.place(node)?.record
-        _ = db.push(node, RECOVER, group)?
+        _ = db.push(node, FrameFlags.RECOVERING, group)?
         record.claim.store(frame_of_top(H, db), .Release)
         let cycle = Cycle { keys: &db.core().keys, names, links, at }
         let body = recover_one(H, db, node, record, &cycle)
@@ -329,7 +323,13 @@ fn frame_of_top(comptime H: type, db: &Db(H)) u64 {
     frame_id(db.state_number(), db.state().depth().saturating_sub(1))
 }
 
-fn recover_one(comptime H: type, db: &Db(H), node: Node, record: &Record, cycle: &Cycle) Stop!Body {
+fn recover_one(
+    comptime H: type,
+    db: &Db(H),
+    node: Node,
+    record: &NodeRecord,
+    cycle: &Cycle,
+) Stop!RecordBody {
     let ops = db.generation().ops_of(node) ?? return Err(.Bug)
     let was = match past_of(H, db, node, record)? {
         Some(known) => Some(known.fingerprint),
@@ -337,7 +337,7 @@ fn recover_one(comptime H: type, db: &Db(H), node: Node, record: &Record, cycle:
     }
     let recover = ops.recover
     let fingerprint = recover(db, node.key(), cycle)?
-    let body = db.record_body(fingerprint, was, RERUN)?
+    let body = db.record_body(fingerprint, was, RecordFlags { rerun: true, loadable: false })?
     Tally.count(&db.state().tally.recovered)
     Ok(body)
 }
