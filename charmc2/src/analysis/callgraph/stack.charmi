@@ -33,7 +33,9 @@
 //
 // An entry over its stack is P0202 at the entry's name (at the closure for a spawn), with the
 // deepest path as labels and notes: each function's frame, each call, the recursion, the extern
-// and the allowances.  The numbers and texts are those of the installed compiler (observed).
+// and the allowances.  The texts, and the allowances the specification names no number for
+// (`Limits.c_entry_allowance`, `Limits.thread_entry`), are the installed compiler's, as its P0202
+// notes for tests/reject/p0202_c_entry_stack and p0202_thread_stack print them.
 
 import analysis.callgraph.graph.Graph
 import analysis.callgraph.names.Line
@@ -68,13 +70,15 @@ pub const Limits = struct {
     pub main_stack_default: bool = true,
     /// What a C caller must leave a C entry (10.3.7 rule 5).
     pub c_entry_stack: u64 = 64 * 1024,
-    /// The frames of a C entry's own way in.
+    /// The frames of a C entry's own way in: 512 bytes in the installed compiler's P0202 note
+    /// (10.3.7 names no number).
     pub c_entry_allowance: u64 = 512,
     /// What an `extern` function without `@stack_hint` is assumed to use (5.5).
     pub extern_default: u64 = 64 * 1024,
     /// The red zone and the C library's helpers, on every stack.
     pub reserve: u64 = 4096,
-    /// A thread's trampoline and the frame holding its closure and result (10.3.7 rule 3).
+    /// A thread's trampoline and the frame holding its closure and result (10.3.7 rule 3): 1184
+    /// bytes in the installed compiler's P0202 note for a thread or fiber entry.
     pub thread_entry: u64 = 1184,
     /// The part of a fiber's stack its record takes (`FIBER_RESERVE`).
     pub fiber_reserve: u64 = 16 * 1024,
@@ -86,6 +90,9 @@ const Choice = enum {
     End,
     /// Into this call.
     Call(Edge),
+    /// Into this call, which goes back inside a cycle: from its target the path is the one that
+    /// does not go back (`Depths.acyclic_choice`).
+    Back(Edge),
     /// Into the recursion of its component, after the calls up to a head.
     Recurse,
 }
@@ -105,6 +112,8 @@ const Recursing = struct {
 const Depths = linear struct {
     depth: List(u64),
     choice: List(Choice),
+    // Per id, in a component with calls going back: the choice of the pass that skips them.
+    acyclic_choice: List(Choice),
     // Per id, inside a component with recursion: the depth of the way to a call of a head, and
     // its next call.
     to_head: List(?u64),
@@ -118,6 +127,7 @@ const Depths = linear struct {
         Depths {
             depth: List(u64).init(alloc),
             choice: List(Choice).init(alloc),
+            acyclic_choice: List(Choice).init(alloc),
             to_head: List(?u64).init(alloc),
             head_next: List(?Edge).init(alloc),
             recursion: List(?Recursing).init(alloc),
@@ -126,9 +136,11 @@ const Depths = linear struct {
     }
 
     fn deinit(self: Depths) void {
-        let Depths { depth, choice, to_head, head_next, recursion, first_pass } = self
+        let Depths { depth, choice, acyclic_choice, to_head, head_next, recursion, first_pass } =
+            self
         depth.deinit()
         choice.deinit()
+        acyclic_choice.deinit()
         to_head.deinit()
         head_next.deinit()
         recursion.deinit()
@@ -187,12 +199,14 @@ pub fn check_stack(
 fn compute(ctx: &Ctx, inputs: &Inputs, depths: &mut Depths) Stop!void {
     depths.depth.clear()
     depths.choice.clear()
+    depths.acyclic_choice.clear()
     depths.to_head.clear()
     depths.head_next.clear()
     depths.recursion.clear()
     for _ in 0..inputs.nodes.id_count() {
         depths.depth.push(0)?
         depths.choice.push(.End)?
+        depths.acyclic_choice.push(.End)?
         depths.to_head.push(None)?
         depths.head_next.push(None)?
         depths.recursion.push(None)?
@@ -212,9 +226,25 @@ fn component(ctx: &Ctx, inputs: &Inputs, depths: &mut Depths, comp: CompId) Stop
     search(ctx, inputs, comp, &mut order, &mut back)?
     // `order` is a post-order: every function after the functions it calls inside the component.
     for id in order.as_slice() {
-        let own = own_depth(inputs, depths, comp, &back, id)
+        let own = own_depth(inputs, depths, comp, &back, None, id)
         set_depth(depths, id, own.0, own.1)
-        if inputs.comps.is_cyclic(comp) { way_to_head(inputs, depths, comp, &back, id) }
+    }
+    if not back.is_empty() {
+        // A call going back counts its target's depth without that call, once: the cycle is
+        // walked one more time, with what its functions call outside it.
+        defer var acyclic = List(u64).init(ctx.alloc())
+        for id in members {
+            acyclic.push(depths.of(id))?
+            let first = *(depths.choice.get(id.raw() as usize) ?? &Choice.End)
+            if depths.acyclic_choice.get_mut(id.raw() as usize) is Some(slot) { *slot = first }
+        }
+        for id in order.as_slice() {
+            let own = own_depth(inputs, depths, comp, &back, Some(&acyclic), id)
+            set_depth(depths, id, own.0, own.1)
+        }
+    }
+    if inputs.comps.is_cyclic(comp) {
+        for id in order.as_slice() { way_to_head(inputs, depths, comp, &back, id) }
     }
     if not inputs.comps.is_cyclic(comp) { return Ok() }
     let recursion = recursion_of(inputs, depths, comp) ?? return Ok()
@@ -236,8 +266,6 @@ fn set_depth(depths: &mut Depths, id: FnId, depth: u64, choice: Choice) void {
     if depths.choice.get_mut(id.raw() as usize) is Some(slot) { *slot = choice }
 }
 
-// A depth-first search of the component's members in `Order`: their post-order, and the calls
-// that go back to a function whose search is open (one per cycle that no head breaks).
 // How far the search of a component has got with a member.
 const Visit = enum(u8) {
     New,
@@ -313,6 +341,8 @@ const BackEdges = linear struct {
     }
 
     fn has(self: &BackEdges, edge: &Edge) bool { self.keys.contains(&edge_key(edge)) }
+
+    fn is_empty(self: &BackEdges) bool { self.keys.len() == 0 }
 }
 
 fn edge_key(edge: &Edge) u64 { ((edge.site as u64) << 32) | edge.to.raw() as u64 }
@@ -320,11 +350,16 @@ fn edge_key(edge: &Edge) u64 { ((edge.site as u64) << 32) | edge.to.raw() as u64
 fn is_head(nodes: &Nodes, id: FnId) bool { nodes.node(id).recursion is .Bounded(_) }
 
 // The depth of `id` without recursing: its own size and its deepest call that does not enter a
-// head or go back.
-fn own_depth(inputs: &Inputs, depths: &Depths, comp: CompId, back: &BackEdges, id: FnId) (
-    u64,
-    Choice,
-) {
+// head.  A call going back counts the target's depth in `acyclic` (by position in the component),
+// when given, else nothing.
+fn own_depth(
+    inputs: &Inputs,
+    depths: &Depths,
+    comp: CompId,
+    back: &BackEdges,
+    acyclic: ?&List(u64),
+    id: FnId,
+) (u64, Choice) {
     let node = inputs.nodes.node(id)
     let own = match node.kind {
         .Defined => *(inputs.frames.get(id.raw() as usize) ?? &0),
@@ -339,14 +374,19 @@ fn own_depth(inputs: &Inputs, depths: &Depths, comp: CompId, back: &BackEdges, i
     var choice = Choice.End
     for edge in inputs.reach.edges(id) {
         let same = inputs.comps.component_of(edge.to) == Some(comp)
-        if same and (not counts_inside(inputs, comp, &edge) or back.has(&edge)) { continue }
+        if same and not counts_inside(inputs, comp, &edge) { continue }
         var below = depths.of(edge.to)
+        let goes_back = same and back.has(&edge)
+        if goes_back {
+            let first = acyclic ?? continue
+            below = *(first.get(inputs.comps.position_of(edge.to) as usize) ?? continue)
+        }
         if inputs.nodes.node(edge.to).kind is .Extern(_) {
             below = saturating_add(below, callback_of(inputs, depths, id))
         }
         if below > deepest {
             deepest = below
-            choice = .Call(edge)
+            choice = if goes_back { .Back(edge) } else { .Call(edge) }
         }
     }
     (saturating_add(own, deepest), choice)
@@ -593,21 +633,33 @@ const Reporter = struct {
         var at: ?FnId = Some(id)
         var caller = id
         var steps: u32 = 0
+        // After a call that goes back, the path is the one that does not go back.
+        var acyclic = false
         while at is Some(current) {
             self.ctx.check()?
             steps += 1
             if steps > self.inputs.nodes.id_count() + 1 { break }
-            at = self.step(current, caller, &mut line, builder)?
+            let choice = self.choice_of(current, acyclic)
+            at = self.step(current, caller, choice, &mut line, builder)?
+            acyclic = acyclic or choice is .Back(_)
             caller = current
         }
         Ok()
     }
 
-    // The notes of one function on the path; the next function, if any.
+    // How the deepest path goes on from `id`; with `acyclic`, the path that does not go back.
+    fn choice_of(self: &Reporter, id: FnId, acyclic: bool) Choice {
+        let choices = if acyclic { &self.depths.acyclic_choice } else { &self.depths.choice }
+        *(choices.get(id.raw() as usize) ?? &Choice.End)
+    }
+
+    // The notes of one function on the path, which goes on by `choice`; the next function, if
+    // any.
     fn step(
         self: &Reporter,
         id: FnId,
         caller: FnId,
+        choice: Choice,
         line: &mut Line,
         builder: &mut Builder,
     ) Stop!?FnId {
@@ -622,7 +674,6 @@ const Reporter = struct {
             .Host => return Ok(None),
             .Defined => {},
         }
-        let choice = *(self.depths.choice.get(id.raw() as usize) ?? &Choice.End)
         if choice is .Recurse and is_head(self.inputs.nodes, id) {
             return self.recursion_notes(id, line, builder)
         }
@@ -634,7 +685,7 @@ const Reporter = struct {
         builder.note(line.as_slice())
         match choice {
             .End => Ok(None),
-            .Call(edge) => self.call_note(id, &edge, line, builder),
+            .Call(edge) | .Back(edge) => self.call_note(id, &edge, line, builder),
             .Recurse => {
                 let edge = *(self.depths.head_next.get(id.raw() as usize) ?? &None)
                     ?? return Ok(None)
