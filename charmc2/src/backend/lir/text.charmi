@@ -1,0 +1,756 @@
+// backend.lir.text: the text form of LIR.
+//
+// Exports, each imported by name (`import backend.lir.text.Printer`): `Printer` (writes the
+// form).  `backend.lir.read.Reader` reads it; the tables of names below are for it alone.
+//
+// The form round-trips exactly: what `Printer` writes, `Reader` reads back as an equal function,
+// and printing that gives the same bytes.  It names no id of a session: a symbol is written by
+// its name and a type as `types.text` writes it.  The fixtures of this directory and of the
+// target directories are written in it.
+//
+//     function = "fn " symbol " " conv " ptr " class " {" NL { "  " decl NL } { block } "}" NL
+//     conv     = "c" | "charmi"
+//     class    = "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+//     decl     = ( "program " | "foreign " ) symbol         the symbols, in the order of their ids
+//              | "slot " slot " " size " align " align      the slots, from s0 on
+//              | "var " slot " " string " " from ".." to " : " type
+//                                                           a variable that lives in a slot: its
+//                                                           name, the positions of its scope, its
+//                                                           type (to the end of the line)
+//              | "trap " site " " symbol " " length         the trap sites, from t0 on
+//     block    = label ":" NL { "  " inst NL }              the blocks, from b0 on
+//     inst     = [ def { ", " def } " = " ] operation
+//     def      = reg ":" class
+//     symbol   = "@" name | "@" string                      a name is [A-Za-z_][A-Za-z0-9_.$]*;
+//                                                           any other is quoted, `base.text` escapes
+//     reg, slot, site, label = "v" N | "s" N | "t" N | "b" N
+//     operand  = reg | [ "-" ] digits                       where an immediate is allowed
+//     addr     = "[" base [ " + " reg "*" scale ] [ ( " + " | " - " ) digits ] "]"
+//     base     = reg | slot | symbol | "in" | "out"
+//     part     = "int " K | "float " K | "stack " OFF | "sret"
+//
+// Every register of a function is defined exactly once in the text, as `vN:class`, and the
+// numbers are dense from `v0`.  Numbers are decimal; `fconst` takes the bits of the float in
+// hexadecimal.  A `//` comment runs to the end of its line; the printer writes none.  The
+// operations, with `d` standing for the definitions before the `=`:
+//
+//     d = iconst K                       d = fconst 0xBITS
+//     d = addr ADDR                      d = tls_addr SYMBOL [ + K | - K ]
+//     d = OP a                           move not neg clz ctz popcnt bswap; sext zext trunc sitof
+//                                        uitof ftosi ftoui ftosi_sat ftoui_sat fpromote fdemote
+//                                        bitcast; fneg fabs fsqrt
+//     d = OP a, b                        add sub mul umulh udiv sdiv urem srem and or xor shl shr
+//                                        sar rotl rotr (b an operand); fadd fsub fmul fdiv fmin fmax
+//     d, c = add_carry a, b, cin         d, c = sub_borrow a, b, bin
+//     d = OP a, b, SITE                  sadd_trap ssub_trap smul_trap uadd_trap usub_trap umul_trap
+//     d = OP a, SITE                     sneg_trap uneg_trap
+//     cmp_trap COND a, b, SITE
+//     d = fma a, b, c
+//     d = cmp_set COND a, b              d = select COND a, b, x, y
+//     d = load [ MEM ] ADDR              MEM, for a memory class narrower than d: s8 u8 s16 u16
+//                                        s32 u32
+//     store CLASS ADDR, value            copy d, s, len            fill d, byte, len
+//     d = atomic_load p, ORDER           atomic_store p, v, ORDER
+//     d = atomic_rmw OP p, v, ORDER      xchg add sub and or xor smin smax umin umax
+//     d, ok = atomic_cmpxchg [ weak ] p, e, n, ORDER, ORDER
+//     fence ORDER                        relaxed acquire release acq_rel seq_cst
+//     jump LABEL                         cmp_branch COND a, b, LABEL, LABEL
+//     switch v, LABEL, [LABEL, ..]       the default, then the table
+//     ret [ (PART = reg, ..) ]           trap SITE                 unreachable
+//     [ d, .. = ] call CONV ( SYMBOL | reg ) (PART = reg, ..) [ -> (PART, ..) ] [ stack N ]
+//                                        [ variadic ]: one definition per result part
+//     ctx_switch from, to                d = param PART            d = stack_check limit
+//     pos K
+//
+// COND is eq ne slt sle sgt sge ult ule ugt uge feq fne flt fle fgt fge.  A complete function
+// (`fixtures/text/example.lir`): the sum of `scale(x)` over a slice of `u32`, checked.
+//
+//     fn @app.total charmi ptr i64 {
+//       program @app.total.overflow
+//       program @app.scale
+//       slot s0 16 align 8
+//       slot s1 8 align 8
+//       slot s2 8 align 8
+//       var s0 "xs" 1..9 : []u32
+//       var s1 "sum" 2..9 : u64
+//       var s2 "i" 3..8 : usize
+//       trap t0 @app.total.overflow 41
+//     b0:
+//       v0:i64 = param int 0
+//       v1:i64 = param int 1
+//       pos 1
+//       store i64 [s0], v0
+//       store i64 [s0 + 8], v1
+//       pos 2
+//       store i64 [s1], 0
+//       pos 3
+//       store i64 [s2], 0
+//       jump b1
+//     b1:
+//       v2:i64 = load [s2]
+//       v3:i64 = load [s0 + 8]
+//       cmp_branch ult v2, v3, b2, b3
+//     b2:
+//       pos 4
+//       v4:i64 = load [s0]
+//       v5:i64 = load [s2]
+//       v6:i64 = load u32 [v4 + v5*4]
+//       v7:i64, v8:f64 = call charmi @app.scale (int 0 = v6) -> (int 0, float 0)
+//       v9:i64 = load [s1]
+//       v10:i64 = uadd_trap v9, v7, t0
+//       store i64 [s1], v10
+//       pos 3
+//       v11:i64 = add v5, 1
+//       store i64 [s2], v11
+//       jump b1
+//     b3:
+//       pos 8
+//       v12:i64 = load [s1]
+//       ret (int 0 = v12)
+//     }
+
+import backend.abi.parts.Conv
+import backend.abi.parts.Part
+import backend.lir.function.Function
+import backend.lir.inst.Addr
+import backend.lir.inst.AtomicCmpXchg
+import backend.lir.inst.AtomicRmw
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.BlockId
+import backend.lir.inst.Call
+import backend.lir.inst.CarryOp
+import backend.lir.inst.Class
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.CmpTrap
+import backend.lir.inst.Cond
+import backend.lir.inst.ConvertOp
+import backend.lir.inst.FloatBinaryOp
+import backend.lir.inst.FloatUnaryOp
+import backend.lir.inst.Inst
+import backend.lir.inst.Load
+import backend.lir.inst.Operand
+import backend.lir.inst.Order
+import backend.lir.inst.PartReg
+import backend.lir.inst.RmwOp
+import backend.lir.inst.Select
+import backend.lir.inst.Store
+import backend.lir.inst.Switch
+import backend.lir.inst.SymbolId
+import backend.lir.inst.TlsAddr
+import backend.lir.inst.TrapArith
+import backend.lir.inst.TrapId
+import backend.lir.inst.TrapOp
+import backend.lir.inst.UnaryOp
+import backend.lir.inst.VReg
+import base.ctx.Ctx
+import base.decl.Decls
+import base.stop.Stop
+import base.sym.Sym
+import base.text.push_escaped
+import std.str
+import types.pool.Pool
+import types.text.Printer as TypePrinter
+
+/// The names of the classes.
+pub(package) const CLASSES: [_](Class, []u8) = [
+    (Class.I8, "i8"),
+    (.I16, "i16"),
+    (.I32, "i32"),
+    (.I64, "i64"),
+    (.F32, "f32"),
+    (.F64, "f64"),
+]
+
+/// The names of the conventions.
+pub(package) const CONVS: [_](Conv, []u8) = [(Conv.C, "c"), (.Charmi, "charmi")]
+
+/// The names of the conditions.
+pub(package) const CONDS: [_](Cond, []u8) = [
+    (Cond.Eq, "eq"),
+    (.Ne, "ne"),
+    (.Slt, "slt"),
+    (.Sle, "sle"),
+    (.Sgt, "sgt"),
+    (.Sge, "sge"),
+    (.Ult, "ult"),
+    (.Ule, "ule"),
+    (.Ugt, "ugt"),
+    (.Uge, "uge"),
+    (.Feq, "feq"),
+    (.Fne, "fne"),
+    (.Flt, "flt"),
+    (.Fle, "fle"),
+    (.Fgt, "fgt"),
+    (.Fge, "fge"),
+]
+
+/// The names of the orderings.
+pub(package) const ORDERS: [_](Order, []u8) = [
+    (Order.Relaxed, "relaxed"),
+    (.Acquire, "acquire"),
+    (.Release, "release"),
+    (.AcqRel, "acq_rel"),
+    (.SeqCst, "seq_cst"),
+]
+
+/// The names of the `Unary` operations.
+pub(package) const UNARY_OPS: [_](UnaryOp, []u8) = [
+    (UnaryOp.Move, "move"),
+    (.Not, "not"),
+    (.Neg, "neg"),
+    (.Clz, "clz"),
+    (.Ctz, "ctz"),
+    (.Popcnt, "popcnt"),
+    (.Bswap, "bswap"),
+]
+
+/// The names of the `Convert` operations.
+pub(package) const CONVERT_OPS: [_](ConvertOp, []u8) = [
+    (ConvertOp.Sext, "sext"),
+    (.Zext, "zext"),
+    (.Trunc, "trunc"),
+    (.Sitof, "sitof"),
+    (.Uitof, "uitof"),
+    (.Ftosi, "ftosi"),
+    (.Ftoui, "ftoui"),
+    (.FtosiSat, "ftosi_sat"),
+    (.FtouiSat, "ftoui_sat"),
+    (.Fpromote, "fpromote"),
+    (.Fdemote, "fdemote"),
+    (.Bitcast, "bitcast"),
+]
+
+/// The names of the `Binary` operations.
+pub(package) const BINARY_OPS: [_](BinaryOp, []u8) = [
+    (BinaryOp.Add, "add"),
+    (.Sub, "sub"),
+    (.Mul, "mul"),
+    (.Umulh, "umulh"),
+    (.Udiv, "udiv"),
+    (.Sdiv, "sdiv"),
+    (.Urem, "urem"),
+    (.Srem, "srem"),
+    (.And, "and"),
+    (.Or, "or"),
+    (.Xor, "xor"),
+    (.Shl, "shl"),
+    (.Shr, "shr"),
+    (.Sar, "sar"),
+    (.Rotl, "rotl"),
+    (.Rotr, "rotr"),
+]
+
+/// The names of the `Carry` operations.
+pub(package) const CARRY_OPS: [_](CarryOp, []u8) = [
+    (CarryOp.AddCarry, "add_carry"),
+    (.SubBorrow, "sub_borrow"),
+]
+
+/// The names of the checked operations, without the `s` or `u` before them.
+pub(package) const TRAP_OPS: [_](TrapOp, []u8) = [
+    (TrapOp.Add, "add_trap"),
+    (.Sub, "sub_trap"),
+    (.Mul, "mul_trap"),
+    (.Neg, "neg_trap"),
+]
+
+/// The names of the `FloatUnary` operations.
+pub(package) const FLOAT_UNARY_OPS: [_](FloatUnaryOp, []u8) = [
+    (FloatUnaryOp.Fneg, "fneg"),
+    (.Fabs, "fabs"),
+    (.Fsqrt, "fsqrt"),
+]
+
+/// The names of the `FloatBinary` operations.
+pub(package) const FLOAT_BINARY_OPS: [_](FloatBinaryOp, []u8) = [
+    (FloatBinaryOp.Fadd, "fadd"),
+    (.Fsub, "fsub"),
+    (.Fmul, "fmul"),
+    (.Fdiv, "fdiv"),
+    (.Fmin, "fmin"),
+    (.Fmax, "fmax"),
+]
+
+/// The names of the `AtomicRmw` operations.
+pub(package) const RMW_OPS: [_](RmwOp, []u8) = [
+    (RmwOp.Xchg, "xchg"),
+    (.Add, "add"),
+    (.Sub, "sub"),
+    (.And, "and"),
+    (.Or, "or"),
+    (.Xor, "xor"),
+    (.Smin, "smin"),
+    (.Smax, "smax"),
+    (.Umin, "umin"),
+    (.Umax, "umax"),
+]
+
+/// The name `table` gives `op`; empty when it has none.
+pub(package) fn name_in(comptime E: type, table: [](E, []u8), op: E) []u8 {
+    for (candidate, name) in table { if candidate == op { return name } }
+    ""
+}
+
+/// The operation `table` names `word`.
+pub(package) fn named_in(comptime E: type, table: [](E, []u8), word: []u8) ?E {
+    for (candidate, name) in table { if name == word { return Some(candidate) } }
+    None
+}
+
+/// True when `name` is written after `@` without quotes: `[A-Za-z_][A-Za-z0-9_.$]*`.
+pub(package) fn is_bare_name(name: []u8) bool {
+    let first = *(name.get(0) ?? return false)
+    if is_digit(first) or first == b'.' or first == b'$' { return false }
+    for byte in name { if not is_name_byte(byte) { return false } }
+    true
+}
+
+/// True for a byte of a bare name or of a word of the form.
+pub(package) fn is_name_byte(byte: u8) bool {
+    let letter = (byte >= b'a' and byte <= b'z') or (byte >= b'A' and byte <= b'Z')
+    letter or is_digit(byte) or byte == b'_' or byte == b'.' or byte == b'$'
+}
+
+/// True for a decimal digit.
+pub(package) fn is_digit(byte: u8) bool { byte >= b'0' and byte <= b'9' }
+
+/// Writes the text form.  It borrows the session's pool and declarations to write the types of
+/// slot variables, and the job's symbols for names.
+pub const Printer = struct {
+    ctx: &Ctx,
+    types: TypePrinter,
+
+    /// A printer of functions of this session.
+    pub fn init(ctx: &Ctx, pool: &Pool, decls: &Decls) Printer {
+        Printer { ctx, types: TypePrinter.init(ctx, pool, decls) }
+    }
+
+    /// Appends the text of `f` to `out`: its header, its declarations, its blocks, and the
+    /// closing brace on a line of its own.
+    pub fn write_function(self: &Printer, out: &mut List(u8), f: &Function) Stop!void {
+        out.extend_from_slice("fn ")?
+        self.name(out, f.name)?
+        push_words(out, " ", name_in(&CONVS, f.conv), " ptr ")?
+        push_words(out, name_in(&CLASSES, f.pointer), " {\n", "")?
+        self.decls(out, f)?
+        for block in f.block_ids().iter() {
+            self.ctx.check()?
+            push_id(out, b'b', block.raw())?
+            out.extend_from_slice(":\n")?
+            for id in f.block(block).iter() {
+                out.extend_from_slice("  ")?
+                self.inst(out, f, f.inst(id))?
+                out.push(b'\n')?
+            }
+        }
+        out.extend_from_slice("}\n")?
+        Ok()
+    }
+
+    fn decls(self: &Printer, out: &mut List(u8), f: &Function) Stop!void {
+        for id in f.symbol_ids().iter() {
+            let symbol = f.symbol(id) ?? continue
+            out.extend_from_slice(
+                if symbol.linkage == .Program { "  program " } else { "  foreign " },
+            )?
+            self.name(out, symbol.name)?
+            out.push(b'\n')?
+        }
+        for id in f.slot_ids().iter() {
+            let slot = f.slot(id) ?? continue
+            out.extend_from_slice("  slot ")?
+            push_id(out, b's', id.raw())?
+            push_spaced(out, slot.size as u64)?
+            out.extend_from_slice(" align")?
+            push_spaced(out, slot.align as u64)?
+            out.push(b'\n')?
+        }
+        for variable in f.slot_vars() {
+            out.extend_from_slice("  var ")?
+            push_id(out, b's', variable.slot.raw())?
+            out.extend_from_slice(" \"")?
+            push_escaped(out, self.ctx.symbols.text(variable.name))?
+            out.push(b'"')?
+            push_spaced(out, variable.scope_from as u64)?
+            out.extend_from_slice("..")?
+            push_number(out, variable.scope_to as u64)?
+            out.extend_from_slice(" : ")?
+            self.types.write_type(out, variable.ty)?
+            out.push(b'\n')?
+        }
+        for id in f.trap_ids().iter() {
+            let site = f.trap(id) ?? continue
+            out.extend_from_slice("  trap ")?
+            push_id(out, b't', id.raw())?
+            out.push(b' ')?
+            self.symbol(out, f, site.message)?
+            push_spaced(out, site.length as u64)?
+            out.push(b'\n')?
+        }
+        Ok()
+    }
+
+    // `@name`, quoted when the name is not a bare one.
+    fn name(self: &Printer, out: &mut List(u8), name: Sym) Stop!void {
+        let text = self.ctx.symbols.text(name)
+        out.push(b'@')?
+        if is_bare_name(text) {
+            out.extend_from_slice(text)?
+            return Ok()
+        }
+        out.push(b'"')?
+        push_escaped(out, text)?
+        out.push(b'"')?
+        Ok()
+    }
+
+    fn symbol(self: &Printer, out: &mut List(u8), f: &Function, id: SymbolId) Stop!void {
+        if f.symbol(id) is Some(symbol) { return self.name(out, symbol.name) }
+        // A symbol the function does not have is not written by a builder's function; the text
+        // keeps the number so that the reader refuses it.
+        out.push(b'@')?
+        push_id(out, b'?', id.raw())
+    }
+
+    fn inst(self: &Printer, out: &mut List(u8), f: &Function, inst: Inst) Stop!void {
+        self.defs(out, f, &inst)?
+        match inst {
+            .IConst(i) => push_signed(out, "iconst ", i.value),
+            .FConst(i) => push_hex(out, "fconst 0x", i.bits),
+            .AddrOf(i) => self.addr(out, f, "addr ", i.addr),
+            .TlsAddr(i) => self.tls_addr(out, f, i),
+            .Unary(i) => push_regs(out, name_in(&UNARY_OPS, i.op), &[i.a]),
+            .Convert(i) => push_regs(out, name_in(&CONVERT_OPS, i.op), &[i.a]),
+            .Binary(i) => push_reg_operand(out, name_in(&BINARY_OPS, i.op), "", i.a, i.b),
+            .Carry(i) => push_regs(out, name_in(&CARRY_OPS, i.op), &[i.a, i.b, i.carry_in]),
+            .TrapArith(i) => push_trap_arith(out, i),
+            .CmpTrap(i) => push_cmp_trap(out, i),
+            .FloatUnary(i) => push_regs(out, name_in(&FLOAT_UNARY_OPS, i.op), &[i.a]),
+            .FloatBinary(i) => push_regs(out, name_in(&FLOAT_BINARY_OPS, i.op), &[i.a, i.b]),
+            .Fma(i) => push_regs(out, "fma", &[i.a, i.b, i.c]),
+            .CmpSet(i) => push_reg_operand(out, "cmp_set", name_in(&CONDS, i.cond), i.a, i.b),
+            .Select(i) => push_select(out, i),
+            .Load(i) => self.load(out, f, i),
+            .Store(i) => self.store(out, f, i),
+            .Copy(i) => push_block_op(out, "copy", i.dst, .Reg(i.src), i.len),
+            .Fill(i) => push_block_op(out, "fill", i.dst, i.byte, i.len),
+            .AtomicLoad(i) => push_atomic(out, "atomic_load", &[i.ptr], i.order),
+            .AtomicStore(i) => push_atomic(out, "atomic_store", &[i.ptr, i.value], i.order),
+            .AtomicRmw(i) => push_rmw(out, i),
+            .AtomicCmpXchg(i) => push_cmpxchg(out, i),
+            .Fence(order) => push_words(out, "fence ", name_in(&ORDERS, order), ""),
+            .Jump(to) => push_labels(out, "jump ", &[to]),
+            .CmpBranch(i) => push_cmp_branch(out, i),
+            .Switch(i) => push_switch(out, i),
+            .Ret(parts) => push_ret(out, parts),
+            .Trap(site) => push_site(out, "trap ", site),
+            .Unreachable => push_words(out, "unreachable", "", ""),
+            .Call(i) => self.call(out, f, i),
+            .CtxSwitch(i) => push_regs(out, "ctx_switch", &[i.from, i.to]),
+            .Param(i) => push_part(out, "param ", i.part),
+            .StackCheck(i) => push_regs(out, "stack_check", &[i.limit]),
+            .Pos(at) => push_pos(out, at),
+        }
+    }
+
+    fn tls_addr(self: &Printer, out: &mut List(u8), f: &Function, i: TlsAddr) Stop!void {
+        out.extend_from_slice("tls_addr ")?
+        self.symbol(out, f, i.symbol)?
+        push_offset(out, i.addend)
+    }
+
+    fn store(self: &Printer, out: &mut List(u8), f: &Function, i: Store) Stop!void {
+        push_words(out, "store ", name_in(&CLASSES, i.mem), " ")?
+        self.addr(out, f, "", i.addr)?
+        out.extend_from_slice(", ")?
+        push_operand(out, i.value)
+    }
+
+    // `vN:class, vM:class = ` for the registers `inst` defines.
+    fn defs(self: &Printer, out: &mut List(u8), f: &Function, inst: &Inst) Stop!void {
+        var first = true
+        for reg in inst.defs() {
+            if not first { out.extend_from_slice(", ")? }
+            first = false
+            push_id(out, b'v', reg.raw())?
+            push_words(out, ":", name_in(&CLASSES, f.class_of(reg)), "")?
+        }
+        if not first { out.extend_from_slice(" = ")? }
+        Ok()
+    }
+
+    // `word[base + index*scale + disp]`.
+    fn addr(self: &Printer, out: &mut List(u8), f: &Function, word: []u8, addr: Addr) Stop!void {
+        out.extend_from_slice(word)?
+        out.push(b'[')?
+        match addr.base {
+            .Reg(reg) => push_id(out, b'v', reg.raw())?,
+            .Slot(slot) => push_id(out, b's', slot.raw())?,
+            .Symbol(symbol) => self.symbol(out, f, symbol)?,
+            .In => out.extend_from_slice("in")?,
+            .Out => out.extend_from_slice("out")?,
+        }
+        if addr.index is Some(index) {
+            out.extend_from_slice(" + ")?
+            push_id(out, b'v', index.reg.raw())?
+            out.push(b'*')?
+            push_number(out, index.scale.factor() as u64)?
+        }
+        push_offset(out, addr.disp)?
+        out.push(b']')?
+        Ok()
+    }
+
+    // `load [addr]`, or `load s16 [addr]` when the memory class is narrower than the register.
+    fn load(self: &Printer, out: &mut List(u8), f: &Function, i: Load) Stop!void {
+        out.extend_from_slice("load ")?
+        if i.mem != f.class_of(i.dst) or i.ext == .Sign {
+            out.push(if i.ext == .Sign { b's' } else { b'u' })?
+            // A float memory class under an integer register is no valid load; `f` marks it so
+            // that the text of any function reads back.
+            if i.mem.is_float() { out.push(b'f')? }
+            push_number(out, i.mem.bits() as u64)?
+            out.push(b' ')?
+        }
+        self.addr(out, f, "", i.addr)
+    }
+
+    fn call(self: &Printer, out: &mut List(u8), f: &Function, i: Call) Stop!void {
+        push_words(out, "call ", name_in(&CONVS, i.info.conv), " ")?
+        match i.callee {
+            .Direct(symbol) => self.symbol(out, f, symbol)?,
+            .Indirect(reg) => push_id(out, b'v', reg.raw())?,
+        }
+        out.push(b' ')?
+        push_parts(out, i.args, true)?
+        if i.results.len != 0 {
+            out.extend_from_slice(" -> ")?
+            push_parts(out, i.results, false)?
+        }
+        if i.info.stack_bytes != 0 {
+            out.extend_from_slice(" stack")?
+            push_spaced(out, i.info.stack_bytes as u64)?
+        }
+        if i.info.variadic { out.extend_from_slice(" variadic")? }
+        Ok()
+    }
+}
+
+fn push_words(out: &mut List(u8), first: []u8, second: []u8, third: []u8) Stop!void {
+    out.extend_from_slice(first)?
+    out.extend_from_slice(second)?
+    out.extend_from_slice(third)?
+    Ok()
+}
+
+fn push_number(out: &mut List(u8), number: u64) Stop!void {
+    var digits: [20]u8 = [0] ** 20
+    out.extend_from_slice(str.fmt_u64(&mut digits, number))?
+    Ok()
+}
+
+// A space and `number`.
+fn push_spaced(out: &mut List(u8), number: u64) Stop!void {
+    out.push(b' ')?
+    push_number(out, number)
+}
+
+// `letter` and `number`: `v12`, `b3`.
+fn push_id(out: &mut List(u8), letter: u8, number: u32) Stop!void {
+    out.push(letter)?
+    push_number(out, number as u64)
+}
+
+fn push_signed(out: &mut List(u8), word: []u8, value: i64) Stop!void {
+    out.extend_from_slice(word)?
+    if value >= 0 { return push_number(out, value.bit_cast(u64)) }
+    out.push(b'-')?
+    push_number(out, 0u64 -% value.bit_cast(u64))
+}
+
+fn push_hex(out: &mut List(u8), word: []u8, bits: u64) Stop!void {
+    var digits: [str.INT_BUF]u8 = [0] ** str.INT_BUF
+    out.extend_from_slice(word)?
+    out.extend_from_slice(str.fmt_int(u64, &mut digits, bits, 16, false))?
+    Ok()
+}
+
+// ` + K` or ` - K`; nothing for 0.
+fn push_offset(out: &mut List(u8), offset: i32) Stop!void {
+    if offset == 0 { return Ok() }
+    out.extend_from_slice(if offset < 0 { " - " } else { " + " })?
+    push_number(
+        out,
+        if offset < 0 {
+            0u64 -% (offset as i64).bit_cast(u64)
+        } else {
+            (offset as i64).bit_cast(u64)
+        },
+    )
+}
+
+fn push_operand(out: &mut List(u8), operand: Operand) Stop!void {
+    match operand {
+        .Reg(reg) => push_id(out, b'v', reg.raw()),
+        .Imm(value) => push_signed(out, "", value as i64),
+    }
+}
+
+// `word vA, vB, ..`.
+fn push_regs(out: &mut List(u8), word: []u8, regs: []VReg) Stop!void {
+    out.extend_from_slice(word)?
+    for (place, reg) in regs.enumerate() {
+        out.extend_from_slice(if place == 0 { " " } else { ", " })?
+        push_id(out, b'v', reg.raw())?
+    }
+    Ok()
+}
+
+// `, vA, vB`.
+fn push_more_regs(out: &mut List(u8), regs: []VReg) Stop!void {
+    for reg in regs {
+        out.extend_from_slice(", ")?
+        push_id(out, b'v', reg.raw())?
+    }
+    Ok()
+}
+
+// `word [qualifier ]vA, b`.
+fn push_reg_operand(
+    out: &mut List(u8),
+    word: []u8,
+    qualifier: []u8,
+    a: VReg,
+    b: Operand,
+) Stop!void {
+    out.extend_from_slice(word)?
+    if qualifier.len != 0 { push_words(out, " ", qualifier, "")? }
+    out.push(b' ')?
+    push_id(out, b'v', a.raw())?
+    out.extend_from_slice(", ")?
+    push_operand(out, b)
+}
+
+fn push_trap_arith(out: &mut List(u8), i: TrapArith) Stop!void {
+    out.push(if i.signed { b's' } else { b'u' })?
+    push_regs(out, name_in(&TRAP_OPS, i.op), &[i.a])?
+    if i.b is Some(b) {
+        out.extend_from_slice(", ")?
+        push_operand(out, b)?
+    }
+    push_site(out, ", ", i.site)
+}
+
+fn push_cmpxchg(out: &mut List(u8), i: AtomicCmpXchg) Stop!void {
+    out.extend_from_slice(if i.weak { "atomic_cmpxchg weak" } else { "atomic_cmpxchg" })?
+    push_regs(out, "", &[i.ptr, i.expected, i.replacement])?
+    push_words(out, ", ", name_in(&ORDERS, i.success), ", ")?
+    out.extend_from_slice(name_in(&ORDERS, i.failure))?
+    Ok()
+}
+
+// `first bA, bB, ..`.
+fn push_labels(out: &mut List(u8), first: []u8, labels: []BlockId) Stop!void {
+    out.extend_from_slice(first)?
+    for (place, label) in labels.enumerate() {
+        if place != 0 { out.extend_from_slice(", ")? }
+        push_id(out, b'b', label.raw())?
+    }
+    Ok()
+}
+
+// `word` and the part: `int K`, `float K`, `stack OFF`, `sret`.
+fn push_part(out: &mut List(u8), word: []u8, part: Part) Stop!void {
+    out.extend_from_slice(word)?
+    match part {
+        .Int(k) => push_counted(out, "int", k as u64),
+        .Float(k) => push_counted(out, "float", k as u64),
+        .Stack(offset) => push_counted(out, "stack", offset as u64),
+        .Sret => push_words(out, "sret", "", ""),
+    }
+}
+
+// `word N`.
+fn push_counted(out: &mut List(u8), word: []u8, number: u64) Stop!void {
+    out.extend_from_slice(word)?
+    push_spaced(out, number)
+}
+
+fn push_cmp_trap(out: &mut List(u8), i: CmpTrap) Stop!void {
+    push_reg_operand(out, "cmp_trap", name_in(&CONDS, i.cond), i.a, i.b)?
+    push_site(out, ", ", i.site)
+}
+
+fn push_select(out: &mut List(u8), i: Select) Stop!void {
+    push_reg_operand(out, "select", name_in(&CONDS, i.cond), i.a, i.b)?
+    push_more_regs(out, &[i.then, i.otherwise])
+}
+
+// `copy d, s, len` and `fill d, byte, len`.
+fn push_block_op(
+    out: &mut List(u8),
+    word: []u8,
+    dst: VReg,
+    second: Operand,
+    len: Operand,
+) Stop!void {
+    push_reg_operand(out, word, "", dst, second)?
+    out.extend_from_slice(", ")?
+    push_operand(out, len)
+}
+
+fn push_atomic(out: &mut List(u8), word: []u8, regs: []VReg, order: Order) Stop!void {
+    push_regs(out, word, regs)?
+    push_words(out, ", ", name_in(&ORDERS, order), "")
+}
+
+fn push_rmw(out: &mut List(u8), i: AtomicRmw) Stop!void {
+    push_words(out, "atomic_rmw ", name_in(&RMW_OPS, i.op), "")?
+    push_atomic(out, "", &[i.ptr, i.value], i.order)
+}
+
+fn push_cmp_branch(out: &mut List(u8), i: CmpBranch) Stop!void {
+    push_reg_operand(out, "cmp_branch", name_in(&CONDS, i.cond), i.a, i.b)?
+    push_labels(out, ", ", &[i.then, i.otherwise])
+}
+
+fn push_switch(out: &mut List(u8), i: Switch) Stop!void {
+    push_regs(out, "switch", &[i.value])?
+    push_labels(out, ", ", &[i.default])?
+    push_labels(out, ", [", i.targets)?
+    out.push(b']')?
+    Ok()
+}
+
+fn push_ret(out: &mut List(u8), parts: []PartReg) Stop!void {
+    out.extend_from_slice("ret")?
+    if parts.len == 0 { return Ok() }
+    out.push(b' ')?
+    push_parts(out, parts, true)
+}
+
+fn push_site(out: &mut List(u8), word: []u8, site: TrapId) Stop!void {
+    out.extend_from_slice(word)?
+    push_id(out, b't', site.raw())
+}
+
+fn push_pos(out: &mut List(u8), at: u32) Stop!void {
+    out.extend_from_slice("pos")?
+    push_spaced(out, at as u64)
+}
+
+// `(part = vN, ..)`, or `(part, ..)` for the results of a call, whose registers are written
+// before the `=` of the instruction.
+fn push_parts(out: &mut List(u8), parts: []PartReg, with_regs: bool) Stop!void {
+    out.push(b'(')?
+    for (place, part) in parts.enumerate() {
+        if place != 0 { out.extend_from_slice(", ")? }
+        push_part(out, "", part.part)?
+        if with_regs {
+            out.extend_from_slice(" = ")?
+            push_id(out, b'v', part.reg.raw())?
+        }
+    }
+    out.push(b')')?
+    Ok()
+}

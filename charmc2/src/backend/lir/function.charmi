@@ -1,0 +1,598 @@
+// backend.lir.function: a function of LIR as it is stored, and the views that read it.
+//
+// Exports, each imported by name (`import backend.lir.function.Function`): `Function`, `Slot`,
+// `SlotVar`, `Symbol`, `TrapSite`.  `Record` and `Op` are the stored form, for
+// `backend.lir.builder` alone.
+//
+// A function is flat arrays: one 16-byte `Record` per instruction, in block order; the registers'
+// classes; the blocks as runs of instructions; the slots and the variables that live in them; the
+// symbols; the trap sites; and three side arrays for
+// what does not fit a record: `parts` (the parts of calls and returns), `targets` (the blocks of
+// branches and switch tables) and `extra` (the operands past the third).  Nobody decodes a record
+// but `Function.inst`, which gives the instruction as an `Inst`; a function is made by a
+// `Builder`.
+
+import backend.abi.parts.CallInfo
+import backend.abi.parts.Conv
+import backend.abi.parts.Part
+import backend.lir.inst.Addr
+import backend.lir.inst.AddrOf
+import backend.lir.inst.AtomicCmpXchg
+import backend.lir.inst.AtomicLoad
+import backend.lir.inst.AtomicRmw
+import backend.lir.inst.AtomicStore
+import backend.lir.inst.Base
+import backend.lir.inst.Binary
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.BlockId
+import backend.lir.inst.Call
+import backend.lir.inst.Callee
+import backend.lir.inst.Carry
+import backend.lir.inst.CarryOp
+import backend.lir.inst.Class
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.CmpSet
+import backend.lir.inst.CmpTrap
+import backend.lir.inst.Cond
+import backend.lir.inst.Convert
+import backend.lir.inst.ConvertOp
+import backend.lir.inst.Copy
+import backend.lir.inst.CtxSwitch
+import backend.lir.inst.Ext
+import backend.lir.inst.FConst
+import backend.lir.inst.Fill
+import backend.lir.inst.FloatBinary
+import backend.lir.inst.FloatBinaryOp
+import backend.lir.inst.FloatUnary
+import backend.lir.inst.FloatUnaryOp
+import backend.lir.inst.Fma
+import backend.lir.inst.IConst
+import backend.lir.inst.Index
+import backend.lir.inst.Inst
+import backend.lir.inst.InstId
+import backend.lir.inst.Linkage
+import backend.lir.inst.Load
+import backend.lir.inst.Operand
+import backend.lir.inst.Order
+import backend.lir.inst.Param
+import backend.lir.inst.PartReg
+import backend.lir.inst.RmwOp
+import backend.lir.inst.Scale
+import backend.lir.inst.Select
+import backend.lir.inst.SlotId
+import backend.lir.inst.StackCheck
+import backend.lir.inst.Store
+import backend.lir.inst.Switch
+import backend.lir.inst.SymbolId
+import backend.lir.inst.TlsAddr
+import backend.lir.inst.TrapArith
+import backend.lir.inst.TrapId
+import backend.lir.inst.TrapOp
+import backend.lir.inst.Unary
+import backend.lir.inst.UnaryOp
+import backend.lir.inst.VReg
+import base.id.Run
+import base.sym.Sym
+import std.testing.expect
+import types.key.TypeId
+
+/// A stack slot.  8 bytes.
+pub const Slot = struct {
+    /// Bytes.
+    pub size: u32,
+    /// Bytes; a power of two.
+    pub align: u32,
+}
+
+/// The variable of the program that lives in a slot, for the debugger.  20 bytes.
+pub const SlotVar = struct {
+    pub slot: SlotId,
+    pub name: Sym,
+    pub ty: TypeId,
+    /// The variable is in scope in the instructions whose source position (the number of the
+    /// `pos` before them) is `scope_from` or more and less than `scope_to`.
+    pub scope_from: u32,
+    pub scope_to: u32,
+}
+
+/// A symbol a function names.  8 bytes.
+pub const Symbol = struct {
+    pub name: Sym,
+    pub linkage: Linkage,
+}
+
+/// A trap site: what the program prints when it stops there.  8 bytes.
+pub const TrapSite = struct {
+    /// The symbol of the message's bytes, a `Program` symbol.
+    pub message: SymbolId,
+    /// The number of bytes.
+    pub length: u32,
+}
+
+/// The shape of a stored instruction: which case of `Inst` a record decodes to.
+pub(package) const Op = enum(u8) {
+    IConst,
+    FConst,
+    AddrOf,
+    TlsAddr,
+    Unary,
+    Convert,
+    Binary,
+    Carry,
+    TrapArith,
+    CmpTrap,
+    FloatUnary,
+    FloatBinary,
+    Fma,
+    CmpSet,
+    Select,
+    Load,
+    Store,
+    Copy,
+    Fill,
+    AtomicLoad,
+    AtomicStore,
+    AtomicRmw,
+    AtomicCmpXchg,
+    Fence,
+    Jump,
+    CmpBranch,
+    Switch,
+    Ret,
+    Trap,
+    Unreachable,
+    Call,
+    CtxSwitch,
+    Param,
+    StackCheck,
+    Pos,
+}
+
+/// One stored instruction.  16 bytes.  What `flags`, `aux`, `aux2` and the three slots hold
+/// depends on `op`; `Builder.encode` writes them and `Function.inst` reads them, and the two are
+/// kept side by side in meaning by the round-trip test of the builder.
+pub(package) const Record = struct {
+    pub(package) op: Op,
+    pub(package) flags: u8,
+    pub(package) aux: u8,
+    pub(package) aux2: u8,
+    pub(package) a: u32,
+    pub(package) b: u32,
+    pub(package) c: u32,
+}
+
+/// `flags`: the second source operand is an immediate.  Of `Call`: the callee is a register.  Of
+/// `AtomicCmpXchg`: the exchange is weak.
+pub(package) const FLAG_IMM: u8 = 0x01
+/// `flags` of `Fill`: the length is an immediate.  Of `TrapArith`: the operation is signed.  Of
+/// `Call`: the call is variadic.
+pub(package) const FLAG_SECOND: u8 = 0x02
+/// `flags` of an instruction with an address: the kind of base in the low three bits.
+pub(package) const ADDR_BASE_MASK: u8 = 0x07
+/// `flags` of an instruction with an address: slot `c` is the index in `extra` of the index
+/// register and the displacement, instead of the displacement.
+pub(package) const ADDR_INDEXED: u8 = 0x08
+/// `flags` of an instruction with an address: the scale, two bits from this one.
+pub(package) const ADDR_SCALE_SHIFT: u8 = 4
+/// `flags` of `Load`: sign extension.  Of `Store`: the value is an immediate.
+pub(package) const ADDR_OPTION: u8 = 0x40
+
+/// The numbers of the base kinds in `flags`.
+pub(package) const BASE_REG: u8 = 0
+pub(package) const BASE_SLOT: u8 = 1
+pub(package) const BASE_SYMBOL: u8 = 2
+pub(package) const BASE_IN: u8 = 3
+pub(package) const BASE_OUT: u8 = 4
+
+/// The numbers of the part kinds, in slot `b` of a `Param`.
+pub(package) const PART_INT: u32 = 0
+pub(package) const PART_FLOAT: u32 = 1
+pub(package) const PART_STACK: u32 = 2
+pub(package) const PART_SRET: u32 = 3
+
+/// One function of LIR: read-only once its `Builder` has finished it.
+pub const Function = linear struct {
+    /// The symbol the function defines.
+    pub name: Sym,
+    /// The convention by which it is called.
+    pub conv: Conv,
+    /// The class of addresses.
+    pub pointer: Class,
+    /// The bytes of the `out` area: the largest `stack_bytes` of its calls.
+    pub out_bytes: u32,
+    pub(package) records: List(Record),
+    pub(package) classes: List(Class),
+    pub(package) blocks: List(Run(InstId)),
+    pub(package) slots: List(Slot),
+    pub(package) vars: List(SlotVar),
+    pub(package) symbols: List(Symbol),
+    pub(package) traps: List(TrapSite),
+    pub(package) parts: List(PartReg),
+    pub(package) targets: List(BlockId),
+    pub(package) extra: List(u32),
+
+    /// A list of functions frees them with itself.
+    pub const DISPOSABLE: bool = true
+
+    /// Frees the function.
+    pub fn deinit(self: Function) void {
+        let Function {
+            name: _,
+            conv: _,
+            pointer: _,
+            out_bytes: _,
+            records,
+            classes,
+            blocks,
+            slots,
+            vars,
+            symbols,
+            traps,
+            parts,
+            targets,
+            extra,
+        } = self
+        records.deinit()
+        classes.deinit()
+        blocks.deinit()
+        slots.deinit()
+        vars.deinit()
+        symbols.deinit()
+        traps.deinit()
+        parts.deinit()
+        targets.deinit()
+        extra.deinit()
+    }
+
+    /// The blocks, in layout order: `for b in f.block_ids().iter() { .. }`.
+    pub fn block_ids(self: &Function) Run(BlockId) {
+        Run(BlockId).init(BlockId.MIN, self.blocks.len().truncate(u32))
+    }
+
+    /// The instructions of `block`, the terminator last; empty for a block of another function.
+    pub fn block(self: &Function, block: BlockId) Run(InstId) {
+        *(self.blocks.get(block.raw() as usize) ?? &Run(InstId).empty())
+    }
+
+    /// The number of instructions.
+    pub fn inst_count(self: &Function) u32 { self.records.len().truncate(u32) }
+
+    /// The number of virtual registers: they are `v0` to one less.
+    pub fn vreg_count(self: &Function) u32 { self.classes.len().truncate(u32) }
+
+    /// The class of `reg`; `I64` for a register of another function.
+    pub fn class_of(self: &Function, reg: VReg) Class {
+        *(self.classes.get(reg.raw() as usize) ?? &Class.I64)
+    }
+
+    /// The slots: `for s in f.slot_ids().iter() { .. }`.
+    pub fn slot_ids(self: &Function) Run(SlotId) {
+        Run(SlotId).init(SlotId.MIN, self.slots.len().truncate(u32))
+    }
+
+    /// The slot `slot`, `None` for a slot of another function.
+    pub fn slot(self: &Function, slot: SlotId) ?Slot {
+        Some(*(self.slots.get(slot.raw() as usize)?))
+    }
+
+    /// The variables that live in slots, in the order they were described.
+    pub fn slot_vars(self: &Function) []SlotVar { self.vars.as_slice() }
+
+    /// The trap sites: `for t in f.trap_ids().iter() { .. }`.
+    pub fn trap_ids(self: &Function) Run(TrapId) {
+        Run(TrapId).init(TrapId.MIN, self.traps.len().truncate(u32))
+    }
+
+    /// The trap site `site`, `None` for a site of another function.
+    pub fn trap(self: &Function, site: TrapId) ?TrapSite {
+        Some(*(self.traps.get(site.raw() as usize)?))
+    }
+
+    /// The symbols the function names: `for y in f.symbol_ids().iter() { .. }`.
+    pub fn symbol_ids(self: &Function) Run(SymbolId) {
+        Run(SymbolId).init(SymbolId.MIN, self.symbols.len().truncate(u32))
+    }
+
+    /// The symbol `symbol`, `None` for a symbol of another function.
+    pub fn symbol(self: &Function, symbol: SymbolId) ?Symbol {
+        Some(*(self.symbols.get(symbol.raw() as usize)?))
+    }
+
+    /// The instruction `id`, decoded; `Unreachable` for an instruction of another function.
+    pub fn inst(self: &Function, id: InstId) Inst {
+        let r = self.records.get(id.raw() as usize) ?? return .Unreachable
+        match r.op {
+            .IConst => .IConst(IConst { dst: vreg(r.a), value: wide(r.b, r.c).bit_cast(i64) }),
+            .FConst => .FConst(FConst { dst: vreg(r.a), bits: wide(r.b, r.c) }),
+            .AddrOf => .AddrOf(AddrOf { dst: vreg(r.a), addr: self.addr(r) }),
+            .TlsAddr => .TlsAddr(tls_addr(r)),
+            .Unary => .Unary(Unary { op: unary_op(r.aux), dst: vreg(r.a), a: vreg(r.b) }),
+            .Convert => .Convert(Convert { op: convert_op(r.aux), dst: vreg(r.a), a: vreg(r.b) }),
+            .Binary => .Binary(binary(r)),
+            .Carry => .Carry(self.carry(r)),
+            .TrapArith => .TrapArith(self.trap_arith(r)),
+            .CmpTrap => .CmpTrap(cmp_trap(r)),
+            .FloatUnary => .FloatUnary(float_unary(r)),
+            .FloatBinary => .FloatBinary(float_binary(r)),
+            .Fma => .Fma(self.fma(r)),
+            .CmpSet => .CmpSet(cmp_set(r)),
+            .Select => .Select(self.select(r)),
+            .Load => .Load(self.load(r)),
+            .Store => .Store(self.store(r)),
+            .Copy => .Copy(Copy { dst: vreg(r.a), src: vreg(r.b), len: second(r) }),
+            .Fill => .Fill(fill(r)),
+            .AtomicLoad => .AtomicLoad(atomic_load(r)),
+            .AtomicStore => .AtomicStore(atomic_store(r)),
+            .AtomicRmw => .AtomicRmw(atomic_rmw(r)),
+            .AtomicCmpXchg => .AtomicCmpXchg(self.cmpxchg(r)),
+            .Fence => .Fence(order(r.aux)),
+            .Jump => .Jump(block_id(r.a)),
+            .CmpBranch => .CmpBranch(self.cmp_branch(r)),
+            .Switch => .Switch(self.switch_table(r)),
+            .Ret => .Ret(self.part_run(r.b, r.c)),
+            .Trap => .Trap(trap_id(r.a)),
+            .Unreachable => .Unreachable,
+            .Call => .Call(self.call(r)),
+            .CtxSwitch => .CtxSwitch(CtxSwitch { from: vreg(r.a), to: vreg(r.b) }),
+            .Param => .Param(Param { dst: vreg(r.a), part: unpack_part(r.b, r.c) }),
+            .StackCheck => .StackCheck(StackCheck { dst: vreg(r.a), limit: vreg(r.b) }),
+            .Pos => .Pos(r.a),
+        }
+    }
+
+    fn fma(self: &Function, r: &Record) Fma {
+        Fma { dst: vreg(r.a), a: vreg(r.b), b: vreg(self.word(r.c, 0)), c: vreg(self.word(r.c, 1)) }
+    }
+
+    // The word `offset` places after `at` in `extra`.
+    fn word(self: &Function, at: u32, offset: u32) u32 {
+        *(self.extra.get((at as usize) + (offset as usize)) ?? &0)
+    }
+
+    // The `len` parts from `start` on.
+    fn part_run(self: &Function, start: u32, len: u32) []PartReg {
+        self.parts.as_slice().slice(start as usize, (start as usize) + (len as usize)) ?? &[]
+    }
+
+    // The `len` branch targets from `start` on.
+    fn target_run(self: &Function, start: u32, len: u32) []BlockId {
+        self.targets.as_slice().slice(start as usize, (start as usize) + (len as usize)) ?? &[]
+    }
+
+    // The branch target at `at`.
+    fn target(self: &Function, at: u32) BlockId {
+        *(self.targets.get(at as usize) ?? &BlockId.MIN)
+    }
+
+    // The address of a `Load`, `Store` or `AddrOf` record: base in `flags` and slot `b`, and in
+    // slot `c` the displacement or the place of the index and displacement in `extra`.
+    fn addr(self: &Function, r: &Record) Addr {
+        let base: Base = match r.flags & ADDR_BASE_MASK {
+            BASE_SLOT => .Slot(slot_id(r.b)),
+            BASE_SYMBOL => .Symbol(symbol_id(r.b)),
+            BASE_IN => .In,
+            BASE_OUT => .Out,
+            _ => .Reg(vreg(r.b)),
+        }
+        if r.flags & ADDR_INDEXED == 0 {
+            return Addr { base, index: None, disp: r.c.bit_cast(i32) }
+        }
+        let scale = Scale.try_from((r.flags >> ADDR_SCALE_SHIFT) & 3) ?? .X1
+        Addr {
+            base,
+            index: Some(Index { reg: vreg(self.word(r.c, 0)), scale }),
+            disp: self.word(r.c, 1).bit_cast(i32),
+        }
+    }
+
+    fn load(self: &Function, r: &Record) Load {
+        let ext: Ext = if r.flags & ADDR_OPTION == 0 { .Zero } else { .Sign }
+        Load { dst: vreg(r.a), mem: class(r.aux), ext, addr: self.addr(r) }
+    }
+
+    fn store(self: &Function, r: &Record) Store {
+        let value = operand(r.flags & ADDR_OPTION != 0, r.a)
+        Store { mem: class(r.aux), addr: self.addr(r), value }
+    }
+
+    // A checked operation: `extra` at slot `c` holds the second operand and the site.
+    fn trap_arith(self: &Function, r: &Record) TrapArith {
+        let op = TrapOp.try_from(r.aux2) ?? .Add
+        let b: ?Operand = if op == .Neg {
+            None
+        } else {
+            Some(operand(r.flags & FLAG_IMM != 0, self.word(r.c, 0)))
+        }
+        TrapArith {
+            op,
+            signed: r.flags & FLAG_SECOND != 0,
+            dst: vreg(r.a),
+            a: vreg(r.b),
+            b,
+            site: trap_id(self.word(r.c, 1)),
+        }
+    }
+
+    fn carry(self: &Function, r: &Record) Carry {
+        Carry {
+            op: CarryOp.try_from(r.aux) ?? .AddCarry,
+            dst: vreg(r.a),
+            carry_out: vreg(self.word(r.c, 2)),
+            a: vreg(r.b),
+            b: vreg(self.word(r.c, 0)),
+            carry_in: vreg(self.word(r.c, 1)),
+        }
+    }
+
+    fn select(self: &Function, r: &Record) Select {
+        Select {
+            cond: cond(r.aux),
+            dst: vreg(r.a),
+            a: vreg(r.b),
+            b: operand(r.flags & FLAG_IMM != 0, self.word(r.c, 0)),
+            then: vreg(self.word(r.c, 1)),
+            otherwise: vreg(self.word(r.c, 2)),
+        }
+    }
+
+    fn cmpxchg(self: &Function, r: &Record) AtomicCmpXchg {
+        AtomicCmpXchg {
+            weak: r.flags & FLAG_IMM != 0,
+            dst: vreg(r.a),
+            ok: vreg(self.word(r.c, 2)),
+            ptr: vreg(r.b),
+            expected: vreg(self.word(r.c, 0)),
+            replacement: vreg(self.word(r.c, 1)),
+            success: order(r.aux),
+            failure: order(r.aux2),
+        }
+    }
+
+    fn cmp_branch(self: &Function, r: &Record) CmpBranch {
+        CmpBranch {
+            cond: cond(r.aux),
+            a: vreg(r.a),
+            b: operand(r.flags & FLAG_IMM != 0, r.b),
+            then: self.target(r.c),
+            otherwise: self.target(r.c.saturating_add(1)),
+        }
+    }
+
+    fn switch_table(self: &Function, r: &Record) Switch {
+        Switch {
+            value: vreg(r.a),
+            default: self.target(r.b),
+            targets: self.target_run(r.b.saturating_add(1), r.c),
+        }
+    }
+
+    fn call(self: &Function, r: &Record) Call {
+        let args = self.word(r.c, 0)
+        let results = self.word(r.c, 1)
+        let callee: Callee = if r.flags & FLAG_IMM == 0 {
+            .Direct(symbol_id(r.a))
+        } else {
+            .Indirect(vreg(r.a))
+        }
+        let info = CallInfo {
+            conv: Conv.try_from(r.aux) ?? .C,
+            variadic: r.flags & FLAG_SECOND != 0,
+            stack_bytes: self.word(r.c, 2),
+        }
+        Call {
+            callee,
+            info,
+            args: self.part_run(r.b, args),
+            results: self.part_run(r.b.saturating_add(args), results),
+        }
+    }
+}
+
+// The decoders of one slot or byte.  A record is only ever written by `Builder.encode`, so the
+// fallback of each is never taken; it is there because a decoder is a total function.
+
+fn vreg(raw: u32) VReg { VReg.try_from(raw) ?? VReg.MIN }
+
+fn block_id(raw: u32) BlockId { BlockId.try_from(raw) ?? BlockId.MIN }
+
+fn slot_id(raw: u32) SlotId { SlotId.try_from(raw) ?? SlotId.MIN }
+
+fn symbol_id(raw: u32) SymbolId { SymbolId.try_from(raw) ?? SymbolId.MIN }
+
+fn trap_id(raw: u32) TrapId { TrapId.try_from(raw) ?? TrapId.MIN }
+
+fn wide(low: u32, high: u32) u64 { (low as u64) | ((high as u64) << 32) }
+
+fn operand(imm: bool, raw: u32) Operand {
+    if imm { .Imm(raw.bit_cast(i32)) } else { .Reg(vreg(raw)) }
+}
+
+// The operand in slot `c`, a register or an immediate by `FLAG_IMM`.
+fn second(r: &Record) Operand { operand(r.flags & FLAG_IMM != 0, r.c) }
+
+fn class(raw: u8) Class { Class.try_from(raw) ?? .I64 }
+
+fn cond(raw: u8) Cond { Cond.try_from(raw) ?? .Eq }
+
+fn order(raw: u8) Order { Order.try_from(raw) ?? .SeqCst }
+
+fn unary_op(raw: u8) UnaryOp { UnaryOp.try_from(raw) ?? .Move }
+
+fn convert_op(raw: u8) ConvertOp { ConvertOp.try_from(raw) ?? .Bitcast }
+
+fn binary_op(raw: u8) BinaryOp { BinaryOp.try_from(raw) ?? .Add }
+
+fn float_unary_op(raw: u8) FloatUnaryOp { FloatUnaryOp.try_from(raw) ?? .Fneg }
+
+fn float_binary_op(raw: u8) FloatBinaryOp { FloatBinaryOp.try_from(raw) ?? .Fadd }
+
+fn rmw_op(raw: u8) RmwOp { RmwOp.try_from(raw) ?? .Xchg }
+
+fn tls_addr(r: &Record) TlsAddr {
+    TlsAddr { dst: vreg(r.a), symbol: symbol_id(r.b), addend: r.c.bit_cast(i32) }
+}
+
+fn binary(r: &Record) Binary {
+    Binary { op: binary_op(r.aux), dst: vreg(r.a), a: vreg(r.b), b: second(r) }
+}
+
+fn cmp_trap(r: &Record) CmpTrap {
+    let b = operand(r.flags & FLAG_IMM != 0, r.b)
+    CmpTrap { cond: cond(r.aux), a: vreg(r.a), b, site: trap_id(r.c) }
+}
+
+fn float_unary(r: &Record) FloatUnary {
+    FloatUnary { op: float_unary_op(r.aux), dst: vreg(r.a), a: vreg(r.b) }
+}
+
+fn float_binary(r: &Record) FloatBinary {
+    FloatBinary { op: float_binary_op(r.aux), dst: vreg(r.a), a: vreg(r.b), b: vreg(r.c) }
+}
+
+fn cmp_set(r: &Record) CmpSet {
+    CmpSet { cond: cond(r.aux), dst: vreg(r.a), a: vreg(r.b), b: second(r) }
+}
+
+fn atomic_load(r: &Record) AtomicLoad {
+    AtomicLoad { dst: vreg(r.a), ptr: vreg(r.b), order: order(r.aux) }
+}
+
+fn atomic_store(r: &Record) AtomicStore {
+    AtomicStore { ptr: vreg(r.b), value: vreg(r.a), order: order(r.aux) }
+}
+
+fn atomic_rmw(r: &Record) AtomicRmw {
+    let op = rmw_op(r.aux2)
+    AtomicRmw { op, dst: vreg(r.a), ptr: vreg(r.b), value: vreg(r.c), order: order(r.aux) }
+}
+
+fn fill(r: &Record) Fill {
+    Fill {
+        dst: vreg(r.a),
+        byte: operand(r.flags & FLAG_IMM != 0, r.b),
+        len: operand(r.flags & FLAG_SECOND != 0, r.c),
+    }
+}
+
+/// The part that a kind number and a value stand for (slots `b` and `c` of a `Param`).
+pub(package) fn unpack_part(kind: u32, value: u32) Part {
+    match kind {
+        PART_INT => .Int(value.truncate(u8)),
+        PART_FLOAT => .Float(value.truncate(u8)),
+        PART_STACK => .Stack(value),
+        _ => .Sret,
+    }
+}
+
+test "a record is 16 bytes; a slot and a symbol are 8" {
+    expect Record.size == 16
+    expect Slot.size == 8 and Symbol.size == 8 and TrapSite.size == 8 and SlotVar.size == 20
+    expect Run(InstId).size == 8
+}
+
+test "a part survives its kind number and value" {
+    expect unpack_part(PART_INT, 3) == Part.Int(3)
+    expect unpack_part(PART_FLOAT, 7) == Part.Float(7)
+    expect unpack_part(PART_STACK, 4096) == Part.Stack(4096)
+    expect unpack_part(PART_SRET, 0) == Part.Sret
+}

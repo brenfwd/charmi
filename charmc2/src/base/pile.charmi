@@ -1,0 +1,260 @@
+// base.pile: a stack of plain values with one writer at a time.
+//
+// Exports, each imported by name (`import base.pile.Pile`): `Pile`, `Hold`.
+//
+// The memory of a `Pile` belongs to a shared table (a job state that is lent to one job after
+// another), so it is kept between writers and its type can sit in a `Slots`.  Whoever writes takes
+// the pile's `Hold`: there is at most one, it cannot leave its thread, and through it `push` is a
+// bounds test and a store, with no atomic and no lock.  That is what the query engine records each
+// read with.
+//
+// The hold changes the pile through `&self` (the job passes one `&Db` down its whole stack).  That
+// is sound because the hold is the only one, stays on one thread, and never hands out a reference
+// into the buffer except to the closure of `lend_from`, during which `push` and `truncate` are
+// refused.
+
+import base.stop.Stop
+import base.store.is_plain
+import std.heap
+import std.mem
+import std.sync.Atomic
+import std.testing
+import std.thread
+
+// The first capacity of a pile.
+const FIRST_ITEMS: usize = 1024
+
+/// The memory of a stack of `T`, empty until its first writer pushes.  Zero bytes are an empty
+/// pile.  Linear: `deinit` frees the memory.
+pub fn Pile(comptime T: type) type {
+    comptime if not is_plain(T) or T.size == 0 {
+        @compile_error("Pile(T): `T` must be plain data with a size (see base.store.is_plain)")
+    }
+    return linear struct {
+        // Whether a `Hold` exists.
+        held: Atomic(bool),
+        // Whether the hold has lent the buffer to a closure.
+        lent: bool,
+        // The address of the buffer, how many items it has room for and how many are in use: the
+        // hold's to read and write.
+        block: usize,
+        room: usize,
+        used: usize,
+
+        const Self = @This()
+
+        /// All-zero bytes are an empty pile that nobody holds (`base.slots.is_zeroable`).
+        pub const ZERO_IS_EMPTY: bool = true
+
+        /// An empty pile.
+        pub fn init() Self {
+            Self { held: Atomic(bool).init(false), lent: false, block: 0, room: 0, used: 0 }
+        }
+
+        /// Frees the buffer.
+        pub fn deinit(self: Self) void {
+            let Self { held, lent: _, block, room, used: _ } = self
+            held.deinit()
+            // SAFETY: the buffer `Hold.grow` allocated with this length; the pile is consumed.
+            if block != 0 { unsafe { heap.page().free(T, @bit_cast(*mut T, block), room) } }
+        }
+
+        /// The right to write the pile, emptied; `None` while somebody else has it.
+        pub fn hold(self: &Self) ?Hold(T) {
+            if self.held.compare_exchange(false, true, .AcqRel) is Err(_) { return None }
+            // SAFETY: the exchange made this the only hold: nobody else reads or writes the fields
+            // below until `release`; a pointer to a shared field is made writable for that one
+            // writer.
+            let fields = unsafe { @bit_cast(*mut Self, self as *Self) }
+            // SAFETY: as above.
+            unsafe {
+                (*fields).used = 0
+                (*fields).lent = false
+            }
+            Some(Hold(T) { pile: self, fields })
+        }
+    }
+}
+
+/// The one writer of a `Pile(T)`.  It cannot be sent to or shared with another thread.  Linear:
+/// `release` gives the pile back.
+pub fn Hold(comptime T: type) type {
+    return linear struct {
+        pile: &Pile(T),
+        // The same pile, writable: a raw pointer also keeps the hold on its thread.
+        fields: *mut Pile(T),
+
+        const Self = @This()
+
+        /// Gives the pile back: another writer may take it.
+        pub fn release(self: Self) void {
+            let Self { pile, fields: _ } = self
+            pile.held.store(false, .Release)
+        }
+
+        /// How many items are on the pile.
+        pub fn len(self: &Self) usize {
+            // SAFETY: the hold is the only user of the pile's fields, on one thread.
+            unsafe { (*self.fields).used }
+        }
+
+        /// The top item.
+        pub fn last(self: &Self) ?T {
+            comptime assert_free(T)
+            // SAFETY: as in `len`; the items below `used` were written by `push`.
+            unsafe {
+                let used = (*self.fields).used
+                if used == 0 { return None }
+                Some(@bit_cast(*T, (*self.fields).block).add(used - 1).read())
+            }
+        }
+
+        /// Puts `item` on top.  `Bug` while the buffer is lent.
+        pub fn push(self: &Self, item: T) Stop!void {
+            comptime assert_free(T)
+            // SAFETY: as in `len`; `grow` makes room for one more item before the write.
+            unsafe {
+                if (*self.fields).lent { return Err(.Bug) }
+                if (*self.fields).used == (*self.fields).room { self.grow()? }
+                @bit_cast(*mut T, (*self.fields).block).add((*self.fields).used).write(item)
+                (*self.fields).used += 1
+            }
+            Ok()
+        }
+
+        /// Drops the items from `len` on; nothing when the pile is shorter, or lent.
+        pub fn truncate(self: &Self, len: usize) void {
+            // SAFETY: as in `len`.
+            unsafe {
+                if not (*self.fields).lent and len < (*self.fields).used {
+                    (*self.fields).used = len
+                }
+            }
+        }
+
+        /// Lends the items from `start` on to `f`, which may reorder and overwrite them, and
+        /// returns what `f` returns.  While `f` runs the pile cannot grow or shrink.
+        pub fn lend_from(self: &Self, start: usize, comptime F: fn([]mut T) _, f: F) F.result {
+            var call = f
+            // SAFETY: as in `len`.  The slice covers written items only, and nothing moves or
+            // frees the buffer while `lent` is set, which `push`, `truncate` and a second
+            // `lend_from` respect.
+            let tail = unsafe {
+                let used = (*self.fields).used
+                let from = if (*self.fields).lent { used } else { start.min(used) }
+                (*self.fields).lent = true
+                mem.from_raw_parts_mut(
+                    T,
+                    @bit_cast(*mut T, (*self.fields).block).add(from),
+                    used - from,
+                )
+            }
+            let result = call(tail)
+            // SAFETY: as in `len`.
+            unsafe { (*self.fields).lent = false }
+            result
+        }
+
+        // Makes the buffer twice as large (or `FIRST_ITEMS`), keeping its items.
+        fn grow(self: &Self) Stop!void {
+            // SAFETY: as in `len`; the old buffer has `room` items of which `used` are written,
+            // the new one has room for all of them, and nothing else names either.
+            unsafe {
+                let room = (*self.fields).room
+                let wider = if room == 0 {
+                    FIRST_ITEMS
+                } else {
+                    room.checked_mul(2) ?? return Err(.OutOfMemory)
+                }
+                let fresh = heap.page().alloc(T, wider)?
+                let old = @bit_cast(*mut T, (*self.fields).block)
+                for at in 0..(*self.fields).used { fresh.add(at).write(old.add(at).read()) }
+                if room != 0 { heap.page().free(T, old, room) }
+                (*self.fields).block = @bit_cast(usize, fresh)
+                (*self.fields).room = wider
+            }
+            Ok()
+        }
+    }
+}
+
+test "a pile is held by one writer at a time and starts empty for each" {
+    defer let pile = Pile(u32).init()
+    let Some(first) = pile.hold() else { return Err(testing.fail("a free pile was not lent")) }
+    let second = pile.hold()
+    let refused = second is None
+    if second is Some(other) { other.release() }
+    let pushed = first.push(7)
+    let (len, last) = (first.len(), first.last())
+    first.release()
+    expect refused and pushed is Ok(_)
+    expect len == 1 and last == Some(7)
+    let Some(again) = pile.hold() else { return Err(testing.fail("a released pile was not lent")) }
+    let empty = again.len() == 0 and again.last() is None
+    again.release()
+    expect empty
+}
+
+// Pushes `count` numbers, keeps the first `keep`, and sums what the lent tail from `from` holds.
+fn exercise(hold: &Hold(u64), count: u64, keep: usize, from: usize) Stop!u64 {
+    for n in 0..count { hold.push(n)? }
+    hold.truncate(keep)
+    let sum = hold.lend_from(from, fn (tail) {
+        var sum: u64 = 0
+        for item in tail { sum += item }
+        if tail.len > 0 { tail[0] = 1000 }
+        sum
+    })
+    Ok(sum)
+}
+
+test "items keep their order through growth; a lent tail can be rewritten" {
+    defer let pile = Pile(u64).init()
+    let Some(hold) = pile.hold() else { return Err(testing.fail("a free pile was not lent")) }
+    let sum = exercise(&hold, 5000, 4000, 3990)
+    let rewritten = hold.lend_from(3990, fn (tail) { if tail.len > 0 { tail[0] } else { 0 } })
+    let (len, last) = (hold.len(), hold.last())
+    // While the tail is lent the pile neither grows nor shrinks.
+    let during = hold.lend_from(0, fn |&hold| (tail) {
+        hold.truncate(0)
+        (hold.push(1) is Err(Stop.Bug), tail.len, hold.len())
+    })
+    hold.release()
+    // 3990 + .. + 3999.
+    expect sum is Ok(39945)
+    expect rewritten == 1000
+    expect len == 4000 and last == Some(3999)
+    expect during.0 and during.1 == 4000 and during.2 == 4000
+}
+
+test "writers on many threads take turns" (alloc: Allocator) {
+    defer let pile = Pile(u32).init()
+    defer let turns = Atomic(u32).init(0)
+    defer let clashes = Atomic(u32).init(0)
+    thread.scope(alloc, fn |&pile, &turns, &clashes| (group) {
+        for worker in 0u32..8 {
+            group.spawn(fn |&pile, &turns, &clashes, worker| () {
+                var done: u32 = 0
+                while done < 200 {
+                    let Some(hold) = pile.hold() else {
+                        thread.yield_now()
+                        continue
+                    }
+                    for n in 0u32..50 { _ = hold.push(worker * 1000 + n) }
+                    // Only this writer's items are there.
+                    let mine = hold.lend_from(0, fn |worker| (items) {
+                        var ok = items.len == 50
+                        for item in items { ok = ok and item / 1000 == worker }
+                        ok
+                    })
+                    hold.release()
+                    if not mine { _ = clashes.fetch_add(1, .Relaxed) }
+                    _ = turns.fetch_add(1, .Relaxed)
+                    done += 1
+                }
+            })
+        }
+    })
+    testing.expect_eq(1600u32, turns.load(.Relaxed))?
+    testing.expect_eq(0u32, clashes.load(.Relaxed))?
+}

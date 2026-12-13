@@ -21,12 +21,12 @@
 //                memory, each with its declaration key; `Engine.diagnostics` hands every valid
 //                result's diagnostics out once, whether the result was computed or reused
 //   colour       Green: the fingerprint is the one of the node's past record; Red: it is not
-// Everything but the key and the value is a 56-byte record.
+// Everything but the key and the value is a 72-byte record, published once as a whole.
 //
 // READ PATH (`get` of a Done node): hash the key, one lock-free probe of the key table, one atomic
 // load of the state word, one number pushed on the asking computation's read stack, one relaxed
 // load of the cancel flag.  No lock, no allocation, no fingerprint.  Measured (`sema.query.bench`,
-// one core, release profile): 7 ns from a job, 10 ns inside a computation, where the read is
+// one core, release profile): 8 ns from a job, 10 ns inside a computation, where the read is
 // recorded and the read list reduced to its distinct nodes at the end.
 //
 // REUSE.  A generation has a past: the previous generation (`next`) or a loaded table (`load`,
@@ -48,27 +48,27 @@
 //     users stay Green), else Red.
 //
 // GENERATIONS.  What never changes in a process is shared by every generation: the key tables,
-// the session arenas, the kept diagnostics (`sema.query.gen`: the core).  A generation has only
+// the session memory, the kept diagnostics (`sema.query.gen`: the core).  A generation has only
 // its cells and records, zero pages until touched.  `next` seals the engine it is called on (it
 // stops reading its own past, which is then freed when nobody else holds it; what it has stays
 // valid for its readers) and returns the successor, whose past it is.  A no-change revision costs,
-// per reached node: one record read, a colour per read, a 56-byte record and a value copy; plus
-// the `Volatile` runs.  Values of recomputed nodes stay behind in the shared arenas; `wasteful`
-// says when they outweigh the live ones, and `next_compact` then moves the engine to a fresh core
-// through the bytes of `Db.save` (`.Value` results come back through their codec, `.Proof` values
-// are computed again when asked for), which bounds memory at about twice the live results plus
-// one table.
+// per reached node: one record read, a colour per read, one record and a value copy; plus
+// the `Volatile` runs.  Values of recomputed nodes stay behind in the shared session memory;
+// `wasteful` says when they outweigh the live ones, and `next_compact` then moves the engine to a
+// fresh core through the bytes of `Db.save` (`.Value` results come back through their codec,
+// `.Proof` values are computed again when asked for), which bounds memory at about twice the live
+// results plus one table.
 //
 // The jobs of a generation run in one pool, which must outlive the engine: the futures its waiters
 // slept on are released with the generation.
 
+import base.counted.Counted
 import base.ctx.Ctx
 import base.hash.Fingerprint
+import base.once.Once
+import base.slots.Slots
 import base.stop.Stop
-import base.table.AppendTable
 import diag.buf.Buf
-import sema.query.asker.Asker
-import sema.query.asker.colour_of
 import sema.query.cycle.Cycle
 import sema.query.db.Db
 import sema.query.decl.KeyId
@@ -81,72 +81,59 @@ import sema.query.decl.Store
 import sema.query.decl.check_query
 import sema.query.gen.Core
 import sema.query.gen.Gen
+import sema.query.gen.KeyTable
 import sema.query.gen.Ops
 import sema.query.gen.Past
-import sema.query.gen.hold_core
-import sema.query.gen.hold_gen
-import sema.query.gen.release_gen
-import sema.query.gen.release_past
+import sema.query.gen.Place
+import sema.query.gen.drop_gen
 import sema.query.saved.Table as SavedTable
-import sema.query.saved.box_table
 import sema.query.saved.schema_of
-import sema.query.slots.Slots
 import sema.query.state.DONE
 import sema.query.state.Record
 import sema.query.state.TAG
-import sema.query.state.UNKNOWN
 import std.heap
+import std.mem
 import std.sync.Atomic
 
 /// One generation of query results over a host of type `H`.  Linear: `deinit` drops it; its
 /// memory is freed when no later generation needs it.
 pub fn Engine(comptime H: type) type {
     return linear struct {
-        // The address of the generation, which this engine holds once.  An address, not a pointer,
-        // so that workers can share `&Engine`: what they reach through it is atomic, or written
-        // once before it is published.
-        gen: usize,
+        gen: Counted(Gen(H)),
+        // What this generation validates against.  The engine owns it; its `Db`s borrow it.
+        past: Past(H),
 
         const Self = @This()
 
         /// An engine with no query and no past.
         pub fn init(limits: Limits) Stop!Self {
-            let core = Core.init(limits)?
-            Ok(Self { gen: address_of(Gen.init(core, Past.None)?) })
+            let core = shared_core(Core.init(limits))?
+            Ok(Self { gen: shared_gen(H, Gen(H).init(core))?, past: Past(H).None })
         }
 
         /// Drops this generation.
         pub fn deinit(self: Self) void {
-            let Self { gen } = self
-            release_gen(gen_at(gen))
+            let Self { gen, past } = self
+            past.deinit()
+            drop_gen(H, gen)
         }
 
-        /// The generation, for a `Db`.
-        pub(package) fn generation(self: &Self) &Gen {
-            // SAFETY: the engine holds its generation.
-            unsafe { &*gen_at(self.gen) }
-        }
+        /// The generation and its past, for a `Db`.
+        pub(package) fn generation(self: &Self) &Gen(H) { self.gen.get() }
+        pub(package) fn past_ref(self: &Self) &Past(H) { &self.past }
 
-        /// Registers query `Q` with the function that computes it.  Before the first `Db`, `load`
-        /// or `next`; a slot is given once.
+        /// Registers query `Q` with the function that computes it.  Before the first `load` or
+        /// `next`; a slot is given once.
         pub fn provide(
             self: &mut Self,
             comptime Q: type,
             compute: fn(&Db(H), &Q.Key) Stop!Q.Result,
         ) Stop!void {
             comptime check_query(Q)
-            // SAFETY: `&mut self` and a generation nobody else holds: no `Db` reads it.
-            unsafe {
-                let gen = gen_at(self.gen)
-                if (*gen).table_of(Q.SLOT) != 0 or not ((*gen).past is .None) or not (*gen).sole() {
-                    return Err(.Bug)
-                }
-                let keys = Table(H, Q).new_keys()?
-                (*(*gen).core).set_keys(Q.SLOT, keys, Table(H, Q).drop_keys)
-                let (table, records) = Table(H, Q).init(keys, compute)?
-                (*gen).set_query(Q.SLOT, table, records, Table(H, Q).ops())
-            }
-            Ok()
+            let gen = self.gen.get()
+            let fresh = &self.past is .None and self.gen.handle_count() == 1 and gen.alone()
+            if not fresh or gen.tables.holds(Q.SLOT) { return Err(.Bug) }
+            Table(H, Q).install(gen, compute)
         }
 
         /// The generation of the next revision: it shares this engine's keys and session memory
@@ -154,54 +141,43 @@ pub fn Engine(comptime H: type) type {
         /// engine is sealed: it keeps what it has, and computes without a past from now on.
         pub fn next(self: &mut Self) Stop!Self {
             self.seal()
-            // SAFETY: the engine holds its generation and that one its core; the new generation
-            // takes a hold on each.
-            unsafe {
-                let old = gen_at(self.gen)
-                hold_core((*old).core)
-                hold_gen(old)
-                let fresh = Gen.init((*old).core, Past.Generation(@bit_cast(usize, old)))?
-                let made = Self { gen: address_of(fresh) }
-                errdefer made.deinit()
-                for slot in 0..MAX_QUERIES {
-                    let Some(ops) = (*old).ops[slot] else { continue }
-                    let (table, records) = ops.clone(
-                        (*old).table_of(slot),
-                        (*(*old).core).keys_of(slot),
-                    )?
-                    (*fresh).set_query(slot, table, records, ops)
-                }
-                Ok(made)
-            }
+            let old = self.gen.get()
+            let fresh = adopted(H, old, old.core_handle())?
+            Ok(Self { gen: shared_gen(H, fresh)?, past: Past(H).Generation(self.gen.clone()) })
         }
 
         // Stops reading the past and gives it up.
         fn seal(self: &mut Self) void {
-            // SAFETY: `&mut self`: no `Db` of this engine exists, so nobody reads the past.
-            unsafe {
-                let gen = gen_at(self.gen)
-                let past = (*gen).past
-                (*gen).past = Past.None
-                release_past(past)
-            }
+            mem.replace(Past(H), &mut self.past, Past(H).None).deinit()
         }
 
-        /// Makes the table in `bytes` (written by `Db.save`) this engine's past; the bytes are the
-        /// engine's from here on.  False, and everything is computed, when they are not a table
+        /// Makes the table in `bytes` (written by `Db.save`) this engine's past; the engine keeps a
+        /// copy and frees `bytes`.  False, and everything is computed, when they are not a table
         /// for the queries this engine has.  After the last `provide`, before the first `Db`.
         pub fn load(self: &mut Self, bytes: List(u8)) Stop!bool {
-            // SAFETY: `&mut self`: no `Db` of this engine exists.
-            unsafe {
-                let gen = gen_at(self.gen)
-                if not ((*gen).past is .None) {
-                    bytes.deinit()
-                    return Err(.Bug)
-                }
-                let Some(table) = SavedTable.open(bytes, schema_of(&*gen)) else {
-                    return Ok(false)
-                }
-                (*gen).past = Past.Table(box_table(table)?)
+            if not (&self.past is .None) {
+                bytes.deinit()
+                return Err(.Bug)
             }
+            // A copy in the engine's own memory: the engine then borrows nothing of the caller's.
+            var own = List(u8).init(heap.page())
+            let copied = own.extend_from_slice(bytes.as_slice())
+            bytes.deinit()
+            if copied is Err(_) {
+                own.deinit()
+                return Err(.OutOfMemory)
+            }
+            let Some(table) = SavedTable.open(own, schema_of(H, self.gen.get())) else {
+                return Ok(false)
+            }
+            let handle = match Counted(SavedTable).init(table) {
+                Ok(handle) => handle,
+                Err((_, back)) => {
+                    back.deinit()
+                    return Err(.OutOfMemory)
+                },
+            }
+            mem.replace(Past(H), &mut self.past, Past(H).Table(handle)).deinit()
             Ok(true)
         }
 
@@ -210,45 +186,24 @@ pub fn Engine(comptime H: type) type {
         /// this engine shares is freed when its last generation is dropped.
         pub fn next_compact(self: &mut Self, bytes: List(u8)) Stop!Self {
             self.seal()
-            // SAFETY: the engine holds its generation; the fresh one is nobody else's yet.
-            unsafe {
-                let old = gen_at(self.gen)
-                let core = Core.init((*(*old).core).limits) else |e| {
-                    bytes.deinit()
-                    return Err(e)
-                }
-                let fresh = Gen.init(core, Past.None) else |e| {
-                    bytes.deinit()
-                    return Err(e)
-                }
-                var made = Self { gen: address_of(fresh) }
-                errdefer made.deinit()
-                for slot in 0..MAX_QUERIES {
-                    let Some(ops) = (*old).ops[slot] else { continue }
-                    let keys = ops.new_keys() else |e| {
-                        bytes.deinit()
-                        return Err(e)
-                    }
-                    (*core).set_keys(slot, keys, ops.drop_keys)
-                    let cloned = ops.clone((*old).table_of(slot), keys) else |e| {
-                        bytes.deinit()
-                        return Err(e)
-                    }
-                    let (table, records) = cloned
-                    (*fresh).set_query(slot, table, records, ops)
-                }
-                _ = made.load(bytes)?
-                Ok(made)
+            let old = self.gen.get()
+            let made = compacted(H, old) else |e| {
+                bytes.deinit()
+                return Err(e)
             }
+            var engine = Self { gen: made, past: Past(H).None }
+            errdefer engine.deinit()
+            _ = engine.load(bytes)?
+            Ok(engine)
         }
 
         /// What the finished jobs of this generation counted.
-        pub fn stats(self: &Self) Stats { self.generation().stats() }
+        pub fn stats(self: &Self) Stats { self.gen.get().stats() }
 
         /// Whether the session memory the generations share holds more than twice what this
         /// generation's results need: time for `next_compact`.
         pub fn wasteful(self: &Self) bool {
-            let gen = self.generation()
+            let gen = self.gen.get()
             let held = gen.shared().held.load(.Relaxed)
             held > gen.shared().limits.waste_floor and held > gen.live.load(.Relaxed) * 2
         }
@@ -263,16 +218,16 @@ pub fn Engine(comptime H: type) type {
             comptime F: fn(Buf) Stop!void,
             each: F,
         ) Stop!void {
-            let gen = self.generation()
+            let gen = self.gen.get()
             let core = gen.shared()
             var call = each
             for slot in 0..MAX_QUERIES {
-                let Some(ops) = gen.ops_of(Node.init(slot, 0)) else { continue }
-                for key in 0..ops.key_count(core.keys_of(slot)) {
+                let Some(ops) = gen.ops_in(slot) else { continue }
+                let key_count = ops.key_count
+                for key in 0..key_count(core) {
                     let Some(record) = gen.peek_record(Node.init(slot, key)) else { continue }
-                    if colour_of(record) == UNKNOWN { continue }
-                    // SAFETY: a published record is never written again.
-                    var link = unsafe { (*record).diags }
+                    let Some(body) = record.body.get() else { continue }
+                    var link = body.diags
                     while core.kept_at(link) is Some(group) {
                         var buf = match group.decl {
                             Some(decl) => Buf.for_decl(alloc, decl),
@@ -289,78 +244,112 @@ pub fn Engine(comptime H: type) type {
     }
 }
 
-// The generation at `address`.
-fn gen_at(address: usize) *mut Gen {
-    // SAFETY: a `usize` and a pointer have the same representation.
-    unsafe { @bit_cast(*mut Gen, address) }
+// `core` behind a counted handle; freed when there is no memory for the handle.
+fn shared_core(core: Core) Stop!Counted(Core) {
+    match Counted(Core).init(core) {
+        Ok(handle) => Ok(handle),
+        Err((_, back)) => {
+            back.deinit()
+            Err(.OutOfMemory)
+        },
+    }
 }
 
-fn address_of(gen: *mut Gen) usize {
-    // SAFETY: a pointer and a `usize` have the same representation.
-    unsafe { @bit_cast(usize, gen) }
+// `gen` behind a counted handle; freed when there is no memory for the handle.
+fn shared_gen(comptime H: type, gen: Gen(H)) Stop!Counted(Gen(H)) {
+    match Counted(Gen(H)).init(gen) {
+        Ok(handle) => Ok(handle),
+        Err((_, back)) => {
+            back.deinit()
+            Err(.OutOfMemory)
+        },
+    }
+}
+
+// A generation over `core` with the queries of `old`.
+fn adopted(comptime H: type, old: &Gen(H), core: Counted(Core)) Stop!Gen(H) {
+    let fresh = Gen(H).init(core)
+    errdefer fresh.deinit()
+    for slot in 0..MAX_QUERIES {
+        let Some(ops) = old.ops_in(slot) else { continue }
+        let adopt = ops.adopt
+        adopt(&fresh, old)?
+    }
+    Ok(fresh)
+}
+
+// A generation with the queries of `old` on a core of its own.
+fn compacted(comptime H: type, old: &Gen(H)) Stop!Counted(Gen(H)) {
+    let core = shared_core(Core.init(old.shared().limits))?
+    shared_gen(H, adopted(H, old, core)?)
+}
+
+// A copy of a value of a free type.
+fn copy_of(comptime T: type, value: &T) T {
+    comptime assert_free(T)
+    *value
 }
 
 /// A node's state word and, once the word says Done, its value.
 pub(package) fn Cell(comptime R: type) type {
     return struct {
         pub state: Atomic(u64),
-        pub mut value: R,
+        pub value: Once(R),
     }
 }
 
-/// What one generation has of query `Q`: its records, its cells, the compute function; and the
-/// key table every generation shares.
+/// What one generation has of query `Q`: its cells, its records, the compute function.  The key
+/// table is the core's: every generation shares it.
 pub(package) fn Table(comptime H: type, comptime Q: type) type {
     return linear struct {
-        records: Slots(Record),
+        keys: KeyTable(Q.Key),
         cells: Slots(Cell(Q.Result)),
-        keys: usize,
+        records: Slots(Record),
         compute: fn(&Db(H), &Q.Key) Stop!Q.Result,
 
         const Self = @This()
-        const Keys = AppendTable(Q.Key, KeyId)
 
-        /// A table block over the key table at `keys`: its address and that of its records.
-        pub fn init(keys: usize, compute: fn(&Db(H), &Q.Key) Stop!Q.Result) Stop!(usize, usize) {
-            let block = heap.page().alloc(Self, 1)?
-            // SAFETY: the block is fresh and has room for one table; an address is a pointer's
-            // bits.
-            unsafe {
-                block.write(Self {
-                    records: Slots(Record).init(),
-                    cells: Slots(Cell(Q.Result)).init(),
-                    keys,
-                    compute,
-                })
-                Ok((@bit_cast(usize, block), @bit_cast(usize, &(*block).records as *Slots(Record))))
+        /// Frees the cells and the records.
+        pub fn deinit(self: Self) void {
+            let Self { keys, cells, records, compute: _ } = self
+            keys.deinit()
+            cells.deinit()
+            records.deinit()
+        }
+
+        /// Gives `gen` its table of `Q`, its core the key table if it has none yet, and registers
+        /// the query's typed code.
+        pub fn install(gen: &Gen(H), compute: fn(&Db(H), &Q.Key) Stop!Q.Result) Stop!void {
+            let core = gen.shared()
+            if not core.keys.holds(Q.SLOT) {
+                if core.keys.put(KeyTable(Q.Key), Q.SLOT, KeyTable(Q.Key).init()?) is Some(unused) {
+                    unused.deinit()
+                    return Err(.OutOfMemory)
+                }
             }
+            let keys = core.keys.get(KeyTable(Q.Key), Q.SLOT) ?? return Err(.Bug)
+            let table = Self {
+                keys: keys.share(),
+                cells: Slots(Cell(Q.Result)).init(),
+                records: Slots(Record).init(),
+                compute,
+            }
+            if gen.tables.put(Self, Q.SLOT, table) is Some(unused) {
+                unused.deinit()
+                return Err(.OutOfMemory)
+            }
+            if not gen.set_ops(Q.SLOT, Self.ops())? { return Err(.Bug) }
+            Ok()
         }
 
-        /// The table of `Q` in `gen`.  A slot that holds another query's table is an internal
-        /// error: two declarations share a `SLOT`.
-        pub fn from(gen: &Gen) Stop!&Self {
-            let address = gen.table_of(Q.SLOT)
-            let Some(ops) = gen.ops_of(Node.init(Q.SLOT, 0)) else { return Err(.Bug) }
-            if address == 0 or ops.name.ptr != Q.NAME.ptr { return Err(.Bug) }
-            Ok(Self.at(address))
-        }
-
-        fn at(address: usize) &Self {
-            // SAFETY: the address of a block `init` made for this query, which its generation
-            // keeps until it ends.
-            unsafe { &*@bit_cast(*Self, address) }
-        }
-
-        fn key_table(self: &Self) &Self.Keys {
-            // SAFETY: the address of the key table `new_keys` made for this query; the core keeps
-            // it as long as any generation.
-            unsafe { &*@bit_cast(*Self.Keys, self.keys) }
-        }
+        /// The table of `Q` in `gen`.  A slot that holds no table, or another query's, is an
+        /// internal error: `Q` was not provided, or two declarations share a `SLOT`.
+        pub fn from(gen: &Gen(H)) Stop!&Self { gen.tables.get(Self, Q.SLOT).ok_or(Stop.Bug) }
 
         /// The number of `key`, interning it when it is new.
         pub fn key_number(self: &Self, ctx: &Ctx, key: Q.Key) Stop!u32 {
             let hash = key.hash()
-            let keys = self.key_table()
+            let keys = self.keys.get()
             if keys.find(hash, fn |&key| (have) { have.eql(&key) }) is Some(id) {
                 return Ok(id.raw())
             }
@@ -369,22 +358,23 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
             Ok(id.raw())
         }
 
-        /// The key whose number is `number`.
-        pub fn key(self: &Self, number: u32) Stop!&Q.Key {
+        // The key whose number is `number`.
+        fn key(self: &Self, number: u32) Stop!&Q.Key {
             let id = KeyId.try_from(number) ?? return Err(.Bug)
-            self.key_table().try_get(id).ok_or(Stop.Bug)
+            self.keys.get().try_get(id).ok_or(Stop.Bug)
         }
 
         /// The cell of key `number`.
-        pub fn cell(self: &Self, number: u32) Stop!*mut Cell(Q.Result) { self.cells.at(number) }
+        pub fn cell(self: &Self, number: u32) Stop!&Cell(Q.Result) { self.cells.at(number) }
 
-        /// The query's typed code.
-        pub fn ops() Ops {
-            Ops {
+        // The query's typed code.
+        fn ops() Ops(H) {
+            Ops(H) {
                 name: Q.NAME,
                 store: Q.STORE,
                 version: Q.VERSION,
-                state: Self.state,
+                place: Self.place,
+                peek: Self.peek,
                 compute: Self.run,
                 recover: Self.recover,
                 carry: Self.carry,
@@ -393,149 +383,94 @@ pub(package) fn Table(comptime H: type, comptime Q: type) type {
                 save: Self.save,
                 find_key: Self.find_key,
                 key_count: Self.key_count,
-                clone: Self.clone,
-                new_keys: Self.new_keys,
-                drop: Self.drop,
-                drop_keys: Self.drop_keys,
+                adopt: Self.adopt,
             }
         }
 
-        fn state(table: usize, number: u32) Stop!usize {
-            let cell = Self.at(table).cell(number)?
-            // SAFETY: the cell is mapped; an address is a pointer's bits.
-            Ok(unsafe { @bit_cast(usize, &(*cell).state as *Atomic(u64)) })
+        fn place(gen: &Gen(H), number: u32) Stop!Place {
+            let me = Self.from(gen)?
+            Ok(Place { state: &me.cells.at(number)?.state, record: me.records.at(number)? })
         }
 
-        fn host_of(asker: &Asker) &H {
-            // SAFETY: the address of the host the job's `Db(H)` was made with, which the `Db`
-            // borrows.
-            unsafe { &*@bit_cast(*H, asker.host()) }
+        fn peek(gen: &Gen(H), number: u32) ?&Record {
+            let me = gen.tables.get(Self, Q.SLOT)?
+            me.records.peek(number)
         }
 
-        // Writes `value` into the cell of key `number`; its fingerprint.
-        fn store(self: &Self, asker: &Asker, number: u32, value: Q.Result) Stop!Fingerprint {
-            let fingerprint = Q.fingerprint(Self.host_of(asker), &value)
-            let cell = self.cell(number)?
-            // SAFETY: the job holds the node's claim, so it is the cell's only writer, and nobody
-            // reads the value before the state says Done.
-            unsafe { (&mut (*cell).value as *mut Q.Result).write(value) }
+        // Puts `value` into the cell of key `number`; its fingerprint.  The first value a cell
+        // gets stays: by the first invariant a later one is equal.
+        fn store(self: &Self, db: &Db(H), number: u32, value: Q.Result) Stop!Fingerprint {
+            let fingerprint = Q.fingerprint(db.host(), &value)
+            _ = self.cells.at(number)?.value.set(value)
             Ok(fingerprint)
         }
 
-        fn run(asker: Asker, number: u32) Stop!Fingerprint {
-            let me = Self.at(asker.gen().table_of(Q.SLOT))
-            let db = Db(H).view(&asker)
+        fn run(db: &Db(H), number: u32) Stop!Fingerprint {
+            let me = Self.from(db.generation())?
             let compute = me.compute
-            let key = me.key(number)
-            // SAFETY: compute -> get -> compute recurses as deep as the job's frame stack, which
-            // `Limits.depth` bounds; the native stack is renewed every `frames_per_stack` frames.
-            let made = if key is Ok(known) { unsafe { compute(db, known) } } else { Err(Stop.Bug) }
-            me.store(&asker, number, made?)
+            let value = compute(db, me.key(number)?)?
+            // A computation on a cycle has no result, whatever it returned.
+            if db.abandoned() { return Err(.Abandoned) }
+            me.store(db, number, value)
         }
 
-        fn recover(asker: Asker, number: u32, cycle: &Cycle) Stop!Fingerprint {
-            let me = Self.at(asker.gen().table_of(Q.SLOT))
-            let db = Db(H).view(&asker)
-            let key = me.key(number)
-            // SAFETY: as in `run`.
-            let made = if key is Ok(known) {
-                unsafe { Q.recover(db, known, cycle) }
-            } else {
-                Err(Stop.Bug)
-            }
-            me.store(&asker, number, made?)
+        fn recover(db: &Db(H), number: u32, cycle: &Cycle) Stop!Fingerprint {
+            let me = Self.from(db.generation())?
+            let value = Q.recover(db, me.key(number)?, cycle)?
+            me.store(db, number, value)
         }
 
-        fn carry(table: usize, old: usize, number: u32) Stop!bool {
-            comptime assert_free(Q.Result)
-            let Some(from) = Self.at(old).cells.peek(number) else { return Ok(false) }
-            // SAFETY: a Done cell's value is written and never changes; the new cell is the
-            // claiming job's.
-            unsafe {
-                if (*from).state.load(.Acquire) & TAG != DONE { return Ok(false) }
-                let to = Self.at(table).cell(number)?
-                (&mut (*to).value as *mut Q.Result).write((*from).value)
-            }
+        fn carry(gen: &Gen(H), old: &Gen(H), number: u32) Stop!bool {
+            let Some(from) = Self.from(old)?.cells.peek(number) else { return Ok(false) }
+            if from.state.load(.Acquire) & TAG != DONE { return Ok(false) }
+            let Some(value) = from.value.get() else { return Ok(false) }
+            _ = Self.from(gen)?.cells.at(number)?.value.set(copy_of(Q.Result, value))
             Ok(true)
         }
 
-        fn load(asker: Asker, number: u32, bytes: []u8) Stop!void {
+        fn load(db: &Db(H), number: u32, bytes: []u8) Stop!void {
             comptime if Q.STORE == Store.Value {
-                let me = Self.at(asker.gen().table_of(Q.SLOT))
-                let db = Db(H).view(&asker)
-                let made = Q.load(db, asker.ctx(), bytes)
-                _ = me.store(&asker, number, made?)?
+                let me = Self.from(db.generation())?
+                let value = Q.load(db, db.ctx(), bytes)?
+                _ = me.store(db, number, value)?
                 return Ok()
             }
             Err(.Bug)
         }
 
-        fn save_key(asker: Asker, number: u32, out: &mut List(u8)) Stop!void {
-            let me = Self.at(asker.gen().table_of(Q.SLOT))
-            Q.save_key(Self.host_of(&asker), asker.ctx(), me.key(number)?, out)
+        fn save_key(db: &Db(H), number: u32) Stop!List(u8) {
+            var out = List(u8).init(db.ctx().alloc())
+            errdefer out.deinit()
+            Q.save_key(db.host(), db.ctx(), Self.from(db.generation())?.key(number)?, &mut out)?
+            Ok(out)
         }
 
-        fn save(asker: Asker, number: u32, out: &mut List(u8)) Stop!bool {
+        fn save(db: &Db(H), number: u32) Stop!?List(u8) {
             comptime if Q.STORE == Store.Value {
-                let me = Self.at(asker.gen().table_of(Q.SLOT))
-                let cell = me.cell(number)?
-                // SAFETY: the caller saw the cell Done: its value is written and never changes.
-                Q.save(Self.host_of(&asker), asker.ctx(), unsafe { &(*cell).value }, out)?
-                return Ok(true)
+                let me = Self.from(db.generation())?
+                let value = me.cells.at(number)?.value.get() ?? return Err(.Bug)
+                var out = List(u8).init(db.ctx().alloc())
+                errdefer out.deinit()
+                Q.save(db.host(), db.ctx(), value, &mut out)?
+                return Ok(Some(out))
             }
-            Ok(false)
+            Ok(None)
         }
 
-        fn find_key(asker: Asker, bytes: []u8) Stop!?u32 {
-            let me = Self.at(asker.gen().table_of(Q.SLOT))
-            let Some(key) = Q.load_key(Self.host_of(&asker), asker.ctx(), bytes)? else {
-                return Ok(None)
-            }
-            Ok(Some(me.key_number(asker.ctx(), key)?))
+        fn find_key(db: &Db(H), bytes: []u8) Stop!?u32 {
+            let Some(key) = Q.load_key(db.host(), db.ctx(), bytes)? else { return Ok(None) }
+            Ok(Some(Self.from(db.generation())?.key_number(db.ctx(), key)?))
         }
 
-        fn key_count(keys: usize) u32 {
-            if keys == 0 { return 0 }
-            // SAFETY: the address of this query's key table.
-            unsafe { (*@bit_cast(*Self.Keys, keys)).len().truncate(u32) }
-        }
-
-        fn clone(old: usize, keys: usize) Stop!(usize, usize) {
-            Self.init(keys, Self.at(old).compute)
-        }
-
-        fn new_keys() Stop!usize {
-            let block = heap.page().alloc(Self.Keys, 1)?
-            let table = Self.Keys.init() else |e| {
-                // SAFETY: the block allocated just above.
-                unsafe { heap.page().free(Self.Keys, block, 1) }
-                return Err(e)
-            }
-            // SAFETY: the block is fresh and has room for one key table.
-            unsafe {
-                block.write(table)
-                Ok(@bit_cast(usize, block))
+        fn key_count(core: &Core) u32 {
+            match core.keys.get(KeyTable(Q.Key), Q.SLOT) {
+                Some(keys) => keys.get().len().truncate(u32),
+                None => 0,
             }
         }
 
-        fn drop(table: usize) void {
-            // SAFETY: the address of a block `init` made, read once by the generation that ends.
-            unsafe {
-                let block = @bit_cast(*mut Self, table)
-                let Self { records, cells, keys: _, compute: _ } = block.read()
-                records.deinit()
-                cells.deinit()
-                heap.page().free(Self, block, 1)
-            }
-        }
-
-        fn drop_keys(keys: usize) void {
-            // SAFETY: the address of a block `new_keys` made, read once by the core that ends.
-            unsafe {
-                let block = @bit_cast(*mut Self.Keys, keys)
-                block.read().deinit()
-                heap.page().free(Self.Keys, block, 1)
-            }
+        fn adopt(gen: &Gen(H), old: &Gen(H)) Stop!void {
+            Self.install(gen, Self.from(old)?.compute)
         }
     }
 }
