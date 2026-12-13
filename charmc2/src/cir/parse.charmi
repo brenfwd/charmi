@@ -2,17 +2,16 @@
 //
 // Exports (`import cir.parse.parse`): `parse`.
 //
-// A text is read twice.  The first reading defines the types, registers every function the text
-// declares or defines (so a function may call one written after it) and notes where the function
-// bodies and virtual tables are; the second reads those.  A function goes through the `Builder`
-// like any other, so what `parse` returns obeys the builder's rules; what the builder would
-// refuse is reported as a `SyntaxError` at the line, as is an obligation annotation that differs
-// from what the instruction carries.  Arbitrary bytes are refused, never trusted: no input makes
-// `parse` fail in another way than `ParseError`.
+// A text is read twice.  The first reading takes the definitions (`types.read`), registers every
+// function the text declares or defines (so a function may call one written after it) and notes
+// where the function bodies and virtual tables are; the second reads those.  A function goes
+// through the `Builder` like any other, so what `parse` returns obeys the builder's rules; what
+// the builder would refuse is reported as a `SyntaxError` at the line, as is an obligation
+// annotation that differs from what the instruction carries.  Arbitrary bytes are refused, never
+// trusted: no input makes `parse` fail in another way than `ParseError`.
 
 import base.ctx.Ctx
 import base.decl.DeclId
-import base.decl.Decls
 import base.sym.Sym
 import cir.func.Attrs
 import cir.func.Builder
@@ -60,10 +59,7 @@ import cir.inst.Unary
 import cir.inst.UnaryOp
 import cir.inst.ViewConst
 import cir.inst.ViewUpcast
-import cir.pool.Defs
 import cir.pool.Types
-import cir.pool.parse_decl
-import cir.pool.parse_def
 import cir.program.Program
 import cir.scan.ParseError
 import cir.scan.Scan
@@ -75,6 +71,7 @@ import cir.text.MODE_WORDS
 import cir.typing
 import std.testing
 import targets.features.Features
+import types.facts.Nominals
 import types.key.DynMode
 import types.key.Escape
 import types.key.FnKey
@@ -86,11 +83,71 @@ import types.key.TypeKey
 import types.key.ValueId
 import types.key.ValueKey
 import types.kit.Kit
-import types.pool.Pool
+import types.read.Reader
+import types.text.Defs
 
-// A function the text names: its declaration and its function reference.
+// What reading needs: the job and the session's types.  The types, values and function
+// references of a text are read by `types.read` at the scanner's position.
+const Env = struct {
+    ctx: &Ctx,
+    types: Types,
+
+    // A reader of `types.read` at the scanner's position, after spaces.
+    fn reader(self: &Env, scan: &mut Scan) Reader {
+        scan.skip_spaces()
+        var reader = Reader.init(self.ctx, self.types.pool, self.types.decls, scan.text)
+        reader.at = scan.at
+        reader
+    }
+
+    fn ty(self: &Env, scan: &mut Scan) ParseError!TypeId {
+        var reader = self.reader(scan)
+        let found = reader.read_type()? ?? return Err(refusal(scan, &reader))
+        scan.at = reader.at
+        Ok(found)
+    }
+
+    fn value(self: &Env, scan: &mut Scan) ParseError!ValueId {
+        var reader = self.reader(scan)
+        let found = reader.read_value()? ?? return Err(refusal(scan, &reader))
+        scan.at = reader.at
+        Ok(found)
+    }
+
+    // After `@`: the function a reference names.
+    fn target(self: &Env, scan: &mut Scan) ParseError!FnRef {
+        scan.expect("@", "`@` and a function")?
+        var reader = self.reader(scan)
+        let found = reader.read_fn_ref()? ?? return Err(refusal(scan, &reader))
+        scan.at = reader.at
+        Ok(found)
+    }
+
+    // The path of a declaration.
+    fn path(self: &Env, scan: &mut Scan) ParseError!DeclId {
+        scan.skip_spaces()
+        let rest = scan.text.slice(scan.at, scan.text.len)
+            ?? return Err(scan.fail("a declaration path"))
+        let found = self.types.decls.scan_path(rest, self.ctx.symbols)?
+        let (decl, taken) = found ?? return Err(scan.fail("a declaration path"))
+        scan.at += taken
+        Ok(decl)
+    }
+}
+
+// Moves the scanner to where `reader` stopped: after what it read, or, when it refused the text,
+// where it did; the error of that refusal.
+fn refusal(scan: &mut Scan, reader: &Reader) ParseError {
+    if reader.failure() is Some(failure) {
+        scan.at = failure.at
+        return ParseError.Syntax(SyntaxError.init(failure.at, failure.what))
+    }
+    scan.fail("a type, a value or a function")
+}
+
+// A function the text names and its function reference.
 const Known = struct {
-    decl: DeclId,
+    target: FnRef,
     value: ValueId,
 }
 
@@ -116,8 +173,10 @@ const Survey = linear struct {
         bodies.deinit()
     }
 
-    fn find(self: &Survey, decl: DeclId) ?ValueId {
-        for entry in self.known.as_slice() { if entry.decl == decl { return Some(entry.value) } }
+    fn find(self: &Survey, target: FnRef) ?ValueId {
+        for entry in self.known.as_slice() {
+            if entry.target == target { return Some(entry.value) }
+        }
         None
     }
 }
@@ -139,16 +198,10 @@ const LocalDecl = struct {
 
 // A function's first line.
 const Header = struct {
-    decl: DeclId,
+    target: FnRef,
     params: usize,
     result: TypeId,
     attrs: Attrs,
-}
-
-// An `origin` line.
-const OriginDecl = struct {
-    span: SpanText,
-    macro_decl: DeclId,
 }
 
 // An obligation annotation, to compare with what the finished function carries.
@@ -216,34 +269,35 @@ const KEYWORDS: [_](Keyword, []u8) = [
     (.Unreachable, "unreachable"),
 ]
 
-/// Reads a program.  Its `type` items are defined in `defs`, its host declarations recorded
-/// there; the functions are allocated from the job's memory.
-pub fn parse(
-    ctx: &Ctx,
-    pool: &Pool,
-    decls: &Decls,
-    defs: &mut Defs,
-    text: []u8,
-) ParseError!Program {
+/// Reads a program.  Its definitions are added to `defs`, which then answers for its nominal
+/// types (`dyn Nominals(&defs)`); the functions are allocated from the job's memory.
+pub fn parse(ctx: &Ctx, types: &Types, defs: &mut Defs, text: []u8) ParseError!Program {
+    var scan = Scan.init(text)
+    var reader = Reader.init(ctx, types.pool, types.decls, text)
+    if reader.read_defs(defs)? is None { return Err(refusal(&mut scan, &reader)) }
+    scan.at = reader.at
+    let shared: &Defs = defs
+    let env = Env {
+        ctx,
+        types: Types { pool: types.pool, decls: types.decls, facts: dyn Nominals(shared) }
+    }
     var program = Program.init(ctx.alloc())
     errdefer program.deinit()
     defer var survey = Survey.init(ctx.alloc())
-    var scan = Scan.init(text)
     loop {
         scan.skip_lines()
         if scan.at_end() { break }
         ctx.check()?
-        survey_item(ctx, pool, decls, defs, &mut scan, &mut program, &mut survey)?
+        survey_item(&env, &mut scan, &mut program, &mut survey)?
     }
-    let types = Types { pool, decls, defs }
     for at in survey.tables.as_slice() {
         scan.at = at
-        vtable(ctx, &types, &mut scan, &survey, &mut program)?
+        vtable(&env, &mut scan, &survey, &mut program)?
     }
     for at in survey.bodies.as_slice() {
         ctx.check()?
         scan.at = at
-        program.add_function(function(ctx, &types, &mut scan, &survey)?)?
+        program.add_function(function(&env, &mut scan, &survey)?)?
     }
     Ok(program)
 }
@@ -251,74 +305,66 @@ pub fn parse(
 // ---- the first reading
 
 fn survey_item(
-    ctx: &Ctx,
-    pool: &Pool,
-    decls: &Decls,
-    defs: &mut Defs,
+    env: &Env,
     scan: &mut Scan,
     program: &mut Program,
     survey: &mut Survey,
 ) ParseError!void {
-    if scan.eat_word("type") {
-        _ = parse_def(pool, decls, defs, ctx, scan)?
-        return scan.end_line()
-    }
     if scan.eat_word("declare") {
         let host = scan.eat_word("host")
         if not scan.eat_word("fn") { return Err(scan.fail("`fn`")) }
-        let decl = fn_ref(decls, ctx, scan)?
+        let target = env.target(scan)?
         scan.expect(":", "`:`")?
-        let ty = Types { pool, decls, defs }.parse_type(ctx, scan)?
-        if not (pool.type_key(ty) is .Fn(_)) { return Err(scan.fail("a function type")) }
-        let value = register(ctx, pool, decls, scan, survey, decl, ty)?
-        program.declare(value)?
-        if host { defs.mark_host(value)? }
+        let ty = env.ty(scan)?
+        if not (env.types.key(ty) is .Fn(_)) { return Err(scan.fail("a function type")) }
+        let value = register(env, scan, survey, target, ty)?
+        program.declare(value, host)?
         return scan.end_line()
     }
     if scan.eat_word("vtable") {
         survey.tables.push(scan.at)?
         return skip_braces(scan)
     }
-    if not scan.eat_word("fn") { return Err(scan.fail("`type`, `declare`, `vtable` or `fn`")) }
+    if not scan.eat_word("fn") { return Err(scan.fail("`declare`, `vtable` or `fn`")) }
     survey.bodies.push(scan.at)?
-    let types = Types { pool, decls, defs }
-    defer var locals = List(LocalDecl).init(ctx.alloc())
-    let head = header(ctx, &types, scan, &mut locals)?
-    defer var params = List(Param).init(ctx.alloc())
+    defer var locals = List(LocalDecl).init(env.ctx.alloc())
+    let head = header(env, scan, &mut locals)?
+    defer var params = List(Param).init(env.ctx.alloc())
     for local in locals.as_slice().slice(0, head.params) ?? &[] {
         params.push(Param { ty: local.ty, escape: Escape.May })?
     }
     let key = FnKey { params: &params, result: head.result, conv: head.attrs.conv }
-    let ty = pool.intern_type(ctx, decls, TypeKey.Fn(key))?
-    _ = register(ctx, pool, decls, scan, survey, head.decl, ty)?
+    let ty = env.types.pool.intern_type(env.ctx, env.types.decls, TypeKey.Fn(key))?
+    _ = register(env, scan, survey, head.target, ty)?
     skip_body(scan)
 }
 
-// Makes the function reference of `decl` with type `ty` and records it; a name is given once.
+// Makes the function reference of `target` with type `ty` and records it; a name is given once.
 fn register(
-    ctx: &Ctx,
-    pool: &Pool,
-    decls: &Decls,
+    env: &Env,
     scan: &mut Scan,
     survey: &mut Survey,
-    decl: DeclId,
+    target: FnRef,
     ty: TypeId,
 ) ParseError!ValueId {
-    if survey.find(decl) is Some(_) {
+    if survey.find(target) is Some(_) {
         return Err(scan.fail("a function that is not declared or defined yet"))
     }
-    let value = pool.intern_value(ctx, decls, ValueKey.Fn(FnValue {
-        ty,
-        target: FnRef.Decl(decl)
-    }))?
-    survey.known.push(Known { decl, value })?
+    let key = ValueKey.Fn(FnValue { ty, target })
+    let value = env.types.pool.intern_value(env.ctx, env.types.decls, key)?
+    survey.known.push(Known { target, value })?
     Ok(value)
 }
 
-// `@path`.
-fn fn_ref(decls: &Decls, ctx: &Ctx, scan: &mut Scan) ParseError!DeclId {
-    scan.expect("@", "`@` and a function's path")?
-    parse_decl(decls, ctx, scan)
+// `@target`: the reference to a function the text declares or defines.
+fn function_ref(env: &Env, scan: &mut Scan, survey: &Survey) ParseError!ValueId {
+    scan.skip_spaces()
+    let start = scan.at
+    let target = env.target(scan)?
+    Ok(
+        survey.find(target)
+            ?? return Err(fail_at(scan, start, "a function the text declares or defines")),
+    )
 }
 
 // Skips an item's `{ .. }`, strings inside it included, and the rest of its last line.
@@ -353,28 +399,23 @@ fn skip_body(scan: &mut Scan) ParseError!void {
 
 // ---- headers and locals
 
-// After `fn`: `@path(params) %N: T attrs {`.  The parameters are appended to `locals`.
-fn header(
-    ctx: &Ctx,
-    types: &Types,
-    scan: &mut Scan,
-    locals: &mut List(LocalDecl),
-) ParseError!Header {
-    let decl = fn_ref(types.decls, ctx, scan)?
+// After `fn`: `@target (params) %N: T attrs {`.  The parameters are appended to `locals`.
+fn header(env: &Env, scan: &mut Scan, locals: &mut List(LocalDecl)) ParseError!Header {
+    let target = env.target(scan)?
     scan.expect("(", "`(`")?
     while not scan.eat(")") {
         if locals.len() > 0 { scan.expect(",", "`,` or `)`")? }
         let mutable = scan.eat_word("var")
-        locals.push(local_decl(ctx, types, scan, locals.len(), mutable)?)?
+        locals.push(local_decl(env, scan, locals.len(), mutable)?)?
     }
     let params = locals.len()
     local_number(scan, params)?
     scan.expect(":", "`:`")?
-    let result = types.parse_type(ctx, scan)?
-    let attrs = attributes(ctx, scan)?
+    let result = env.ty(scan)?
+    let attrs = attributes(env.ctx, scan)?
     scan.expect("{", "`{`")?
     scan.end_line()?
-    Ok(Header { decl, params, result, attrs })
+    Ok(Header { target, params, result, attrs })
 }
 
 // `%N`, where N must be `expected`: locals are numbered in the order written.
@@ -385,23 +426,17 @@ fn local_number(scan: &mut Scan, expected: usize) ParseError!void {
 }
 
 // `%N "name": T @span`.
-fn local_decl(
-    ctx: &Ctx,
-    types: &Types,
-    scan: &mut Scan,
-    expected: usize,
-    mutable: bool,
-) ParseError!LocalDecl {
+fn local_decl(env: &Env, scan: &mut Scan, expected: usize, mutable: bool) ParseError!LocalDecl {
     local_number(scan, expected)?
     scan.skip_spaces()
     var name: ?Sym = None
     if scan.peek() == Some(b'"') {
-        defer var bytes = List(u8).init(ctx.alloc())
+        defer var bytes = List(u8).init(env.ctx.alloc())
         parse_string(scan, &mut bytes)?
-        name = Some(ctx.symbols.intern(&bytes)?)
+        name = Some(env.ctx.symbols.intern(&bytes)?)
     }
     scan.expect(":", "`:`")?
-    let ty = types.parse_type(ctx, scan)?
+    let ty = env.ty(scan)?
     Ok(LocalDecl { ty, name, mutable, span: span_text(scan)? })
 }
 
@@ -487,19 +522,13 @@ fn features(scan: &mut Scan) ParseError!Features {
 // ---- virtual tables
 
 // After `vtable`: `I for T { @m, ..; v, .. }`.
-fn vtable(
-    ctx: &Ctx,
-    types: &Types,
-    scan: &mut Scan,
-    survey: &Survey,
-    program: &mut Program,
-) ParseError!void {
-    let iface = types.parse_type(ctx, scan)?
+fn vtable(env: &Env, scan: &mut Scan, survey: &Survey, program: &mut Program) ParseError!void {
+    let iface = env.ty(scan)?
     if not scan.eat_word("for") { return Err(scan.fail("`for`")) }
-    let concrete = types.parse_type(ctx, scan)?
+    let concrete = env.ty(scan)?
     scan.expect("{", "`{`")?
-    defer var methods = List(ValueId).init(ctx.alloc())
-    defer var consts = List(ValueId).init(ctx.alloc())
+    defer var methods = List(ValueId).init(env.ctx.alloc())
+    defer var consts = List(ValueId).init(env.ctx.alloc())
     var in_consts = false
     loop {
         scan.skip_lines()
@@ -508,8 +537,11 @@ fn vtable(
             in_consts = true
             continue
         }
-        let value = constant(ctx, types, scan, survey)?
-        if in_consts { consts.push(value)? } else { methods.push(value)? }
+        if in_consts {
+            consts.push(env.value(scan)?)?
+        } else {
+            methods.push(function_ref(env, scan, survey)?)?
+        }
         scan.skip_lines()
         _ = scan.eat(",")
     }
@@ -517,28 +549,15 @@ fn vtable(
     scan.end_line()
 }
 
-// A constant: `@path` of a function the text names, or a value.
-fn constant(ctx: &Ctx, types: &Types, scan: &mut Scan, survey: &Survey) ParseError!ValueId {
-    scan.skip_spaces()
-    if scan.peek() != Some(b'@') { return types.parse_value(ctx, scan) }
-    let decl = fn_ref(types.decls, ctx, scan)?
-    Ok(survey.find(decl) ?? return Err(scan.fail("a function the text declares or defines")))
-}
-
 // ---- function bodies
 
 // After `fn`: the whole function.
-fn function(ctx: &Ctx, types: &Types, scan: &mut Scan, survey: &Survey) ParseError!Function {
-    defer var locals = List(LocalDecl).init(ctx.alloc())
-    let head = header(ctx, types, scan, &mut locals)?
-    let name = survey.find(head.decl) ?? return Err(scan.fail("a surveyed function"))
-    var body = Body.init(
-        ctx,
-        *types,
-        survey,
-        Scan { text: scan.text, at: scan.at },
-        Builder.init(ctx, name, head.attrs),
-    )
+fn function(env: &Env, scan: &mut Scan, survey: &Survey) ParseError!Function {
+    defer var locals = List(LocalDecl).init(env.ctx.alloc())
+    let head = header(env, scan, &mut locals)?
+    let name = survey.find(head.target) ?? return Err(scan.fail("a surveyed function"))
+    let builder = Builder.init(env.ctx, name, head.attrs)
+    var body = Body.init(*env, survey, Scan { text: scan.text, at: scan.at }, builder)
     errdefer body.abandon()
     body.declarations(&head, &mut locals)?
     body.blocks()?
@@ -547,8 +566,7 @@ fn function(ctx: &Ctx, types: &Types, scan: &mut Scan, survey: &Survey) ParseErr
 
 // Reading one function's body: the scanner, the builder and what the lines so far declared.
 const Body = linear struct {
-    ctx: &Ctx,
-    types: Types,
+    env: Env,
     survey: &Survey,
     scan: Scan,
     builder: Builder,
@@ -563,11 +581,10 @@ const Body = linear struct {
     // Where the line being read starts, for errors about the whole line.
     line_start: usize,
 
-    fn init(ctx: &Ctx, types: Types, survey: &Survey, scan: Scan, builder: Builder) Body {
-        let alloc = ctx.alloc()
+    fn init(env: Env, survey: &Survey, scan: Scan, builder: Builder) Body {
+        let alloc = env.ctx.alloc()
         Body {
-            ctx,
-            types,
+            env,
             survey,
             scan,
             builder,
@@ -595,19 +612,18 @@ const Body = linear struct {
 
     // The finished function, when its obligation annotations say what it carries.
     fn finish(self: Body) ParseError!Function {
-        let Body { types, scan, builder, local_types, spans, notes, kinds, .. } = self
+        let Body { env, builder, local_types, spans, notes, kinds, .. } = self
         local_types.deinit()
         spans.deinit()
         defer notes.deinit()
         defer kinds.deinit()
-        let made = builder.finish(&types)?
+        let made = builder.finish(&env.types)?
         if mismatch(&made, &notes, &kinds) is Some(at) {
             made.deinit()
             return Err(
                 ParseError.Syntax(SyntaxError.init(at, "the obligations this instruction carries")),
             )
         }
-        _ = scan
         Ok(made)
     }
 
@@ -624,9 +640,7 @@ const Body = linear struct {
             self.scan.skip_lines()
             let mutable = self.scan.eat_word("var")
             if not mutable and not self.scan.eat_word("let") { break }
-            locals.push(
-                local_decl(self.ctx, &self.types, &mut self.scan, locals.len() + 1, mutable)?,
-            )?
+            locals.push(local_decl(&self.env, &mut self.scan, locals.len() + 1, mutable)?)?
             self.scan.end_line()?
         }
         loop {
@@ -660,7 +674,7 @@ const Body = linear struct {
         self.scan.expect("=", "`=`")?
         let written = span_text(&mut self.scan)? ?? return Err(self.fail("a span"))
         let call_site = self.span(Some(written))? ?? return Err(self.fail("a span"))
-        let macro_decl = parse_decl(self.types.decls, self.ctx, &mut self.scan)?
+        let macro_decl = self.env.path(&mut self.scan)?
         _ = self.builder.origin(call_site, macro_decl)?
         self.origins += 1
         self.scan.end_line()
@@ -688,7 +702,7 @@ const Body = linear struct {
         loop {
             self.scan.skip_lines()
             if self.scan.eat("}") { break }
-            self.ctx.check()?
+            self.env.ctx.check()?
             let block = self.label()?
             if block.raw() != self.blocks_defined {
                 return Err(self.fail("the next block's label"))
@@ -742,13 +756,14 @@ const Body = linear struct {
 
     // What follows `%d =`, or a line without a destination.
     fn operation(self: &mut Body, dst: ?PlaceId) ParseError!bool {
+        self.scan.skip_spaces()
         let before = self.scan.at
         let word = self.scan.word() ?? return self.assign(dst)
-        if keyword_of(word) is Some(keyword) { return self.keyword(keyword, dst) }
-        if word == "copy" or word == "move" or word == "true" or word == "false" {
+        if word == "copy" or word == "move" or word == "const" {
             self.scan.at = before
             return self.assign(dst)
         }
+        if keyword_of(word) is Some(keyword) { return self.keyword(keyword, dst) }
         if self.scan.peek() == Some(b'.') { return self.intrinsic(dst, before) }
         let target = dst ?? return Err(self.fail("an instruction"))
         if UnaryOp.from_text(word) is Some(op) {
@@ -761,7 +776,8 @@ const Body = linear struct {
             let rhs = self.operand()?
             return self.emit(Inst.Binary(Binary { dst: target, op, lhs, rhs }))
         }
-        let kind = CastKind.from_text(word) ?? return Err(self.fail("an instruction"))
+        let kind = CastKind.from_text(word)
+            ?? return Err(fail_at(&mut self.scan, before, "an instruction"))
         let arg = self.operand()?
         self.emit(Inst.Cast(Cast { dst: target, kind, arg }))
     }
@@ -856,7 +872,7 @@ const Body = linear struct {
         if keyword == .View {
             let word = self.scan.word() ?? return Err(self.fail("`shared`, `mut` or `linear`"))
             let mode = mode_of(word) ?? return Err(self.fail("`shared`, `mut` or `linear`"))
-            let concrete = self.types.parse_type(self.ctx, &mut self.scan)?
+            let concrete = self.env.ty(&mut self.scan)?
             let arg = self.operand()?
             return self.emit(Inst.MakeView(MakeView { dst, mode, arg, concrete }))
         }
@@ -878,14 +894,14 @@ const Body = linear struct {
                 self.scan.number_u32() ?? return Err(self.fail("a field's number")),
             ),
         }
-        defer var args = List(Operand).init(self.ctx.alloc())
+        defer var args = List(Operand).init(self.env.ctx.alloc())
         self.operands(&mut args)?
         self.emit(Inst.Aggregate(Aggregate { dst, kind, args: &args }))
     }
 
     // After `call`: the callee and the arguments.
     fn call(self: &mut Body, dst: ?PlaceId) ParseError!bool {
-        defer var args = List(Operand).init(self.ctx.alloc())
+        defer var args = List(Operand).init(self.env.ctx.alloc())
         self.scan.skip_spaces()
         var callee: Callee = Callee.Direct(ValueId.MIN)
         if self.scan.eat_word("method") {
@@ -893,10 +909,10 @@ const Body = linear struct {
             self.scan.expect(":", "`:`")?
             callee = Callee.Method(Method {
                 slot,
-                sig: self.types.parse_type(self.ctx, &mut self.scan)?
+                sig: self.env.ty(&mut self.scan)?
             })
         } else if self.scan.peek() == Some(b'@') {
-            callee = Callee.Direct(constant(self.ctx, &self.types, &mut self.scan, self.survey)?)
+            callee = Callee.Direct(function_ref(&self.env, &mut self.scan, self.survey)?)
         } else {
             let target = self.operand()?
             if target is .Const(_) {
@@ -916,7 +932,7 @@ const Body = linear struct {
             ?? return Err(self.fail("an intrinsic's name"))
         let op = IntrinsicOp.from_text(name)
             ?? return Err(fail_at(&mut self.scan, before, "an intrinsic operation"))
-        defer var args = List(Operand).init(self.ctx.alloc())
+        defer var args = List(Operand).init(self.env.ctx.alloc())
         self.operands(&mut args)?
         self.emit(Inst.Intrinsic(Intrinsic { dst, op, args: &args }))
     }
@@ -960,10 +976,10 @@ const Body = linear struct {
     fn switch_int(self: &mut Body) ParseError!bool {
         let value = self.operand()?
         self.scan.expect("{", "`{`")?
-        defer var arms = List(IntArm).init(self.ctx.alloc())
+        defer var arms = List(IntArm).init(self.env.ctx.alloc())
         loop {
             if self.scan.eat("_") { break }
-            let arm = constant(self.ctx, &self.types, &mut self.scan, self.survey)?
+            let arm = self.env.value(&mut self.scan)?
             self.scan.expect("=>", "`=>`")?
             arms.push(IntArm { value: arm, target: self.label()? })?
             self.scan.expect(",", "`,`")?
@@ -978,7 +994,7 @@ const Body = linear struct {
     fn switch_case(self: &mut Body) ParseError!bool {
         let of = self.place()?
         self.scan.expect("{", "`{`")?
-        defer var arms = List(CaseArm).init(self.ctx.alloc())
+        defer var arms = List(CaseArm).init(self.env.ctx.alloc())
         var default: ?BlockId = None
         loop {
             if self.scan.eat("}") { break }
@@ -1009,7 +1025,12 @@ const Body = linear struct {
     fn operand(self: &mut Body) ParseError!Operand {
         if self.scan.eat_word("copy") { return Ok(Operand.Copy(self.place()?)) }
         if self.scan.eat_word("move") { return Ok(Operand.Move(self.place()?)) }
-        Ok(Operand.Const(constant(self.ctx, &self.types, &mut self.scan, self.survey)?))
+        if self.scan.eat_word("const") { return Ok(Operand.Const(self.env.value(&mut self.scan)?)) }
+        self.scan.skip_spaces()
+        if self.scan.peek() != Some(b'@') {
+            return Err(self.fail("`copy`, `move`, `const` or `@`"))
+        }
+        Ok(Operand.Const(function_ref(&self.env, &mut self.scan, self.survey)?))
     }
 
     // `%N`.
@@ -1035,7 +1056,7 @@ const Body = linear struct {
             let step = self.projection(ty)? ?? break
             id = self.builder.project(id, step)?
             ty = if ty is Some(before) {
-                typing.step_type(&self.types, before, &step)
+                typing.step_type(self.env.ctx, &self.env.types, before, &step)?
             } else {
                 None
             }
@@ -1053,11 +1074,9 @@ const Body = linear struct {
             self.scan.at += 1
             if self.scan.number_u32() is Some(index) { return Ok(Some(Projection.Field(index))) }
             let word = self.scan.word() ?? return Err(self.fail("a field"))
-            let name = self.ctx.symbols.intern(word)?
-            let index = self.types.field_named(
-                ty ?? return Err(self.fail("a field's number")),
-                name,
-            )
+            let name = self.env.ctx.symbols.intern(word)?
+            let prefix = ty ?? return Err(self.fail("a field's number"))
+            let index = self.env.types.field_named(self.env.ctx, prefix, name)?
             return Ok(
                 Some(
                     Projection.Field(index ?? return Err(self.fail("a field of the place's type"))),
@@ -1161,12 +1180,31 @@ fn fail_at(scan: &mut Scan, at: usize, what: []u8) ParseError {
     scan.fail(what)
 }
 
+// Parses `text`, or fails the test showing where and why it was refused.
+fn must_parse(ctx: &Ctx, types: &Types, defs: &mut Defs, text: []u8) !Program {
+    match parse(ctx, types, defs, text) {
+        Ok(program) => Ok(program),
+        Err(e) => match e {
+            .Syntax(syntax) => {
+                testing.expect_eq([]u8, "no refusal", syntax.what())?
+                testing.expect_eq(text.len, syntax.at)?
+                Err(error.Refused)
+            },
+            .Stopped(_) => Err(error.Stopped),
+            .StackExhausted => Err(error.TooDeep),
+        },
+    }
+}
+
 test "a small program is read" (alloc: Allocator) {
     defer var kit = Kit.init(alloc)?
     defer var defs = Defs.init(alloc)
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    let text = "fn @app::id(%0: u32) %1: u32 {\nbb0:\n    %1 = copy %0\n    return\n}\n"
-    defer var program = parse(&ctx, &kit.pool, &kit.decls, &mut defs, text)?
+    let empty = Defs.init(alloc)
+    defer empty.deinit()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&empty) }
+    let text = "fn @app::id (%0: u32) %1: u32 {\nbb0:\n    %1 = copy %0\n    return\n}\n"
+    defer var program = must_parse(&ctx, &types, &mut defs, text)?
     testing.expect_eq(1usize, program.function_count())?
 }
