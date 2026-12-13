@@ -54,3 +54,15 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
 - Each flag in the inventory has a test or an entry in a table of flags with the reason it has none.
 - Cross-building the corpus's portable subset for each target and running it where an emulator or host is
   available.
+
+## Not implemented yet in the object path (each stops the build as not implemented, naming it)
+
+- Generic instances and `dyn` views are built: instances are reached, lowered and named as functions; method tables
+  are defined from `Satisfies` fillers (`compile.add_table`), with the tables of embedded interfaces.
+- Method tables: an interface default method as a filler, and an associated constant (the evaluator's `const_value`
+  is not wired: `sema.wire` owns it).
+- Analyses (`driver.build.analyze`): per function, with no callee summaries (`NoCallees`) and no consumer names; the
+  diagnostics of a function the analyses reject stop the build instead of being rendered.  The scheduler over the
+  call graph (summaries bottom-up) and the rendering belong to the build's later stage.
+- Data objects of lowered functions, function values in frozen objects, `for` over arrays, slices and iterators and
+  generic types written as type functions (`sema/body`, the evaluator).
