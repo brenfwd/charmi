@@ -1,0 +1,194 @@
+// driver.session.bench: a session over the standard library, with the stand-in `body`
+// (`driver.session.kit`): how long a cold session takes to load and check it, a warm revision
+// with no edit (printed: the benchmark itself times the cold session and ten revisions), and a
+// cold session that starts from a saved query table.
+//
+// Exports: nothing; this module holds benchmarks only.
+//
+// `charmi bench src/driver/session/bench.charmi`, from the package directory.  Every function of
+// `std/` is a root; the stand-in `body` reads the function's two inputs and hashes them, so the
+// numbers are the session's own cost (reading, parsing, indexing, the module graph, the engine
+// and the report), not the semantic stages'.  A cold session is a new session on the pool and
+// base (symbol and path tables) of the earlier ones, as in a long-lived process.  The table bench
+// saves its table in its first iteration: every later one starts from it.
+
+import base.hash.Fingerprint
+import base.stop.Stop
+import driver.cache.cache.Cache
+import driver.cache.cache.NullCache
+import driver.cache.table.TableKey
+import driver.session.base.Base
+import driver.session.inputs.Inputs
+import driver.session.inputs.Start
+import driver.session.kit.Fixture
+import driver.session.kit.MemCache
+import driver.session.kit.TOY
+import driver.session.session.Options
+import driver.session.session.Session
+import index.graph.PackageInput
+import index.lookup.RootSpec
+import jobs.pool.Config
+import jobs.pool.Pool
+import sema.queries.key.Item
+import source.fsloader.FsLoader
+import std.bench
+import std.time
+import syntax.testkit.Paths
+import syntax.testkit.walk
+
+// The benchmarks run in `charmc2/`.
+const STD_DIR: [_][]u8 = ["../std"]
+const STD_ROOTS: [1]RootSpec = [RootSpec { kind: .Std, dir: "../std", mount: "std", id: "" }]
+const STD_PACKAGE: [1]PackageInput = [
+    PackageInput { name: "std", roots: &STD_ROOTS, note: None, dev_dependencies: &[] },
+]
+const THREADS: u32 = 16
+
+// Every file of `std/` as a start; the paths live in `paths`.
+fn std_starts(env: &Env, paths: &mut Paths, out: &mut List(Start)) !void {
+    walk(env.fs(), env.allocator(), &STD_DIR, paths)?
+    for entry in &paths.entries {
+        if entry.is_dir { continue }
+        out.push(Start { pkg: 0, path: paths.path(entry) })?
+    }
+    env.eprintln("std: {} files", out.len())
+    Ok()
+}
+
+// The table key of the benchmark.
+fn table_of(inputs: &Inputs) Stop!TableKey {
+    Ok(TableKey {
+        compiler: Fingerprint.from_bytes(&([1u8] ** 16)),
+        settings: inputs.settings.fingerprint()?,
+        root: "std"
+    })
+}
+
+// A session over std: opened, every function checked; the number of roots.
+fn open_and_check(
+    env: &Env,
+    base: &Base,
+    inputs: &Inputs,
+    pool: &mut Pool,
+    loader: &FsLoader,
+    cache: dyn &Cache,
+) Stop!usize {
+    let alloc = env.allocator()
+    let options = Options { wiring: TOY, table: Some(table_of(inputs)?) }
+    var session = Session.open(alloc, base, inputs, options, pool, loader, cache)?
+    defer session.deinit()
+    let checked = check_all(&mut session, pool, alloc)
+    session.save(pool, cache)?
+    checked
+}
+
+// The revisions the warm benchmark makes, each with no edit and a check.
+const WARM_ROUNDS: u32 = 10
+
+// A session over std, checked, then `rounds` revisions with no edit, each checked; prints the
+// time of one warm revision.  The number of roots.
+fn warm_rounds(
+    env: &Env,
+    base: &Base,
+    inputs: &Inputs,
+    pool: &mut Pool,
+    loader: &FsLoader,
+    rounds: u32,
+) Stop!usize {
+    let alloc = env.allocator()
+    let cache = NullCache.init()
+    var session = Session.open(alloc, base, inputs, Options { wiring: TOY }, pool, loader, &cache)?
+    defer session.deinit()
+    let roots = check_all(&mut session, pool, alloc)?
+    let started = env.clock().now()
+    for _ in 0..rounds {
+        session.update(pool, loader, &[])?
+        _ = check_all(&mut session, pool, alloc)?
+    }
+    let warm = started.elapsed(env.clock())
+    env.eprintln(
+        "one warm revision with no edit, checked: {} us",
+        warm.as_micros() / (rounds as u64).max(1),
+    )
+    Ok(roots)
+}
+
+// Checks every function of `session`; the number of roots.
+fn check_all(@noescape session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!usize {
+    var roots = List(Item).init(alloc)
+    defer roots.deinit()
+    session.functions(&mut roots)?
+    defer let report = session.check(pool, roots.as_slice())?
+    Ok(roots.len())
+}
+
+bench "a cold session loads and checks std, 16 threads" (env: &Env) {
+    let alloc = env.allocator()
+    defer var paths = Paths.init(alloc)
+    defer var starts = List(Start).init(alloc)
+    std_starts(env, &mut paths, &mut starts)?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs_of(&STD_PACKAGE, starts.as_slice())
+    let loader = FsLoader.init(env.fs())
+    let cache = NullCache.init()
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(THREADS),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    measure {
+        _ = bench.keep(open_and_check(env, &base, &inputs, &mut pool, &loader, &cache)?)
+    }
+}
+
+bench "a session of std, then 10 warm revisions with no edit, 16 threads" (env: &Env) {
+    let alloc = env.allocator()
+    defer var paths = Paths.init(alloc)
+    defer var starts = List(Start).init(alloc)
+    std_starts(env, &mut paths, &mut starts)?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs_of(&STD_PACKAGE, starts.as_slice())
+    let loader = FsLoader.init(env.fs())
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(THREADS),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    measure {
+        _ = bench.keep(warm_rounds(env, &base, &inputs, &mut pool, &loader, WARM_ROUNDS)?)
+    }
+}
+
+bench "a cold session of std from a saved query table, 16 threads" (env: &Env) {
+    let alloc = env.allocator()
+    defer var paths = Paths.init(alloc)
+    defer var starts = List(Start).init(alloc)
+    std_starts(env, &mut paths, &mut starts)?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs_of(&STD_PACKAGE, starts.as_slice())
+    let loader = FsLoader.init(env.fs())
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(THREADS),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    defer let cache = MemCache.init(alloc)
+    measure {
+        _ = bench.keep(open_and_check(env, &base, &inputs, &mut pool, &loader, &cache)?)
+    }
+}

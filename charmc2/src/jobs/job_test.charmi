@@ -6,14 +6,17 @@ import jobs.job.Job
 import jobs.job.size_class
 import jobs.locals.SEGMENT
 import jobs.pool.Config
+import jobs.pool.Pool
 import jobs.testkit.Gauge
 import jobs.testkit.Session
 import jobs.testkit.churn
 import jobs.testkit.fanned
 import jobs.testkit.run_in
 import jobs.testkit.spawn_each
+import std.collections.List
 import std.mem.Allocator
 import std.sync.Atomic
+import std.sync.Mutex
 import std.testing
 import std.thread
 
@@ -256,4 +259,71 @@ test "a job cancelled before it starts still releases what it owns" (alloc: Allo
         Ok()
     })
     _ = r
+}
+
+// What a long-lived owner of a pool keeps: results its jobs write, read and changed between runs.
+const Ledger = linear struct {
+    entries: Mutex(List(u64)),
+
+    // One run on the caller's pool: a scope of `count` jobs, each adding its number.
+    fn fill(self: &mut Ledger, pool: &mut Pool, count: u64) Stop!void {
+        let entries = &self.entries
+        pool.run(void, fn |entries, count| (job: &Job) Stop!void {
+            job.scope(fn |entries, count| (s) Stop!void {
+                for n in 0..count {
+                    s.spawn(fn |entries, n| (job: &Job) Stop!void {
+                        _ = job
+                        var held = entries.lock()
+                        defer held.unlock()
+                        held.get_mut().push(n)?
+                        Ok()
+                    })?
+                }
+                Ok()
+            })
+        })
+    }
+
+    // Takes what the jobs wrote out: the owner changes its data between runs.
+    fn drain_sum(self: &mut Ledger) u64 {
+        var sum: u64 = 0
+        let list = self.entries.get_mut()
+        for n in list.as_slice() { sum += n }
+        list.clear()
+        sum
+    }
+}
+
+// Two runs on one pool the caller passes in, with the owner's data changed in between.
+fn two_rounds(pool: &mut Pool, ledger: &mut Ledger) Stop!(u64, u64) {
+    ledger.fill(pool, 10)?
+    let first = ledger.drain_sum()
+    ledger.fill(pool, 5)?
+    Ok((first, ledger.drain_sum()))
+}
+
+test "jobs write into data the pool's owner keeps, which it changes between runs" (
+    alloc: Allocator,
+) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    var ledger = Ledger { entries: Mutex(List(u64)).init(List(u64).init(alloc)) }
+    let sums = two_rounds(&mut pool, &mut ledger)
+    let Ledger { entries } = ledger
+    entries.into_inner().deinit()
+    testing.expect_eq((45u64, 10u64), sums?)?
+}
+
+test "a thread runs on two pools in turn while both are alive" (alloc: Allocator) {
+    defer let first_session = Session.init()?
+    defer var first = first_session.pool(alloc, Config.for_threads(2))?
+    defer let second_session = Session.init()?
+    defer var second = second_session.pool(alloc, Config.for_threads(2))?
+    defer var ledger = Ledger { entries: Mutex(List(u64)).init(List(u64).init(alloc)) }
+    ledger.fill(&mut first, 3)?
+    testing.expect_eq(3u64, ledger.drain_sum())?
+    ledger.fill(&mut second, 4)?
+    testing.expect_eq(6u64, ledger.drain_sum())?
+    ledger.fill(&mut first, 5)?
+    testing.expect_eq(10u64, ledger.drain_sum())?
 }

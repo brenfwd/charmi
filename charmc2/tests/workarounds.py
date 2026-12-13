@@ -23,7 +23,8 @@ PACKAGE = os.path.dirname(HERE)
 ROOT = os.path.dirname(PACKAGE)
 TABLE = os.path.join(PACKAGE, "WORKAROUNDS.md")
 PROBES = os.path.join(HERE, "workarounds")
-MARKED_TREES = (os.path.join(PACKAGE, "src"), os.path.join(ROOT, "std"))
+STD = os.path.join(ROOT, "std")
+MARKED_TREES = (os.path.join(PACKAGE, "src"), STD)
 
 MARKER = re.compile(r"//\s*TODO\(workaround(?:/([a-z0-9-]*))?\)")
 ROW = re.compile(r"^\|\s*([a-z0-9]+(?:-[a-z0-9]+)*)\s*\|(.*)\|$")
@@ -80,20 +81,23 @@ def probe_file(ident: str) -> str:
 
 
 def patched_copy(patch: str, into: str) -> str:
-    """Applies `patch` to a copy of charmc2 below `into`; the path of the file the patch's `check:` line names."""
+    """Applies `patch` to a copy of charmc2 and std below `into` (a patch may change either); the path of the file
+    the patch's `check:` line names.  The copy's std is the one the check compiles against."""
     with open(patch, encoding="utf-8") as f:
         text = f.read()
     shutil.copytree(PACKAGE, os.path.join(into, "charmc2"), ignore=shutil.ignore_patterns("tests"))
+    shutil.copytree(STD, os.path.join(into, "std"))
     subprocess.run(["git", "apply", patch], cwd=into, check=True)
     return os.path.join(into, CHECKED.search(text).group(1))
 
 
-def refusal(probe: str) -> tuple[int, str]:
-    """Exit status and output of the installed compiler checking `probe`, run through `./x run`."""
-    env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+def refusal(probe: str, stdlib: str = "") -> tuple[int, str]:
+    """Exit status and output of the installed compiler checking `probe` against `stdlib` (the checkout's std
+    unless given), run through `./x run`."""
+    env = {**os.environ, "CHARMI_STDLIB": stdlib or STD}
     if probe.endswith(".patch"):
         with tempfile.TemporaryDirectory() as tmp:
-            return refusal(patched_copy(probe, tmp))
+            return refusal(patched_copy(probe, tmp), os.path.join(tmp, "std"))
     argv = [os.path.join(ROOT, "x"), "run", "--", compiler(), "check", probe]
     done = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
     return done.returncode, done.stdout + done.stderr
@@ -128,6 +132,32 @@ class Workarounds(unittest.TestCase):
             code, output = refusal(probe)
             self.assertNotEqual(code, 0, f"limit {ident} is gone: remove its workarounds (see WORKAROUNDS.md)")
             self.assertIn(m.group(1), output, f"limit {ident}: the installed compiler no longer says {m.group(1)}")
+
+
+class PatchedCopy(unittest.TestCase):
+    def test_a_patch_of_std_changes_the_copy_only(self) -> None:
+        name = os.path.join("std", "os.charmi")
+        with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+            first = f.readline()
+            second = f.readline()
+        # The second line is context: a hunk without any is taken to end the file.
+        patch_text = (
+            "check: std/os.charmi\n\n"
+            f"--- a/std/os.charmi\n+++ b/std/os.charmi\n@@ -1,2 +1,2 @@\n-{first}+// patched\n {second}"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            patch = os.path.join(tmp, "probe.patch")
+            with open(patch, "w", encoding="utf-8") as f:
+                f.write(patch_text)
+            into = os.path.join(tmp, "copy")
+            os.mkdir(into)
+            checked = patched_copy(patch, into)
+            self.assertEqual(os.path.join(into, name), checked)
+            with open(checked, encoding="utf-8") as f:
+                self.assertEqual("// patched\n", f.readline())
+            self.assertTrue(os.path.isdir(os.path.join(into, "charmc2", "src")))
+        with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+            self.assertEqual(first, f.readline())
 
 
 if __name__ == "__main__":

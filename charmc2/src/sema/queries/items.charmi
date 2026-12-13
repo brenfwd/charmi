@@ -23,7 +23,9 @@
 // the next eviction) and both read the winner's.
 //
 // It is a concrete type, not an interface: the host is shared by the workers, and a `dyn` view
-// is neither `Send` nor `Sync` (7.4).
+// is neither `Send` nor `Sync` (7.4).  It borrows nothing: the files and the declaration map are
+// passed to `item` (through `Host.item`), so the driver may change them between generations while
+// the trees stay.
 
 import base.decl.DeclId
 import base.once.Once
@@ -65,8 +67,6 @@ const Held = linear struct {
 /// The syntax of the session's declarations, by `DeclId`.
 pub const ItemSource = linear struct {
     alloc: Allocator,
-    files: &Files,
-    decl_map: &DeclMap,
     /// Every tree made, by the order it was made in.
     trees: Slots(Once(Held)),
     /// The place of each file: one more than the number of its tree in `trees`, 0 for none.
@@ -76,12 +76,10 @@ pub const ItemSource = linear struct {
     held: Atomic(u32),
     parses: Atomic(u32),
 
-    /// A source over `files` with no tree yet; trees parsed on demand are made in `alloc`.
-    pub fn init(alloc: Allocator, files: &Files, decl_map: &DeclMap) ItemSource {
+    /// A source with no tree yet; trees parsed on demand are made in `alloc`.
+    pub fn init(alloc: Allocator) ItemSource {
         ItemSource {
             alloc,
-            files,
-            decl_map,
             trees: Slots(Once(Held)).init(),
             places: Slots(Atomic(u32)).init(),
             made: Atomic(u32).init(0),
@@ -92,7 +90,7 @@ pub const ItemSource = linear struct {
 
     /// Frees every tree.
     pub fn deinit(self: ItemSource) void {
-        let ItemSource { alloc: _, files: _, decl_map: _, trees, places, made, held, parses } = self
+        let ItemSource { alloc: _, trees, places, made, held, parses } = self
         free_trees(trees, made.load(.Acquire))
         places.deinit()
         made.deinit()
@@ -106,12 +104,18 @@ pub const ItemSource = linear struct {
         self.publish(file, tree)
     }
 
-    /// The syntax of `decl`; `None` for a declaration that no file writes (a package, a module, an
-    /// item a macro made).  Problems of syntax are not reported again: the file's parse reported
-    /// them.
-    pub fn item(self: &ItemSource, job: &Job, decl: DeclId) Stop!?ItemSyntax {
-        let Some(found) = self.decl_map.find(decl) else { return Ok(None) }
-        let syntax = Syntax.from(self.tree_of(job, found.file)?, self.files)
+    /// The syntax of `decl`, which `decl_map` places in `files`; `None` for a declaration that no
+    /// file writes (a package, a module, an item a macro made).  Problems of syntax are not
+    /// reported again: the file's parse reported them.  Stages call `Host.item`.
+    pub fn item(
+        self: &ItemSource,
+        job: &Job,
+        files: &Files,
+        decl_map: &DeclMap,
+        decl: DeclId,
+    ) Stop!?ItemSyntax {
+        let Some(found) = decl_map.find(decl) else { return Ok(None) }
+        let syntax = Syntax.from(self.tree_of(job, files, found.file)?, files)
         let Some(node) = syntax.node_in_item(found.item, found.node) else {
             return Err(job.ctx.bug("sema.queries.items: a declaration's node is not in its item"))
         }
@@ -119,9 +123,9 @@ pub const ItemSource = linear struct {
     }
 
     /// The syntax of `file`: what a stage reads of a top-level item that declares nothing (an
-    /// import, a module attribute).
-    pub fn file_syntax(self: &ItemSource, job: &Job, file: FileId) Stop!Syntax {
-        Ok(Syntax.from(self.tree_of(job, file)?, self.files))
+    /// import, a module attribute).  Stages call `Host.file_syntax`.
+    pub fn file_syntax(self: &ItemSource, job: &Job, files: &Files, file: FileId) Stop!Syntax {
+        Ok(Syntax.from(self.tree_of(job, files, file)?, files))
     }
 
     /// How many trees are held.
@@ -169,10 +173,10 @@ pub const ItemSource = linear struct {
 
     // The tree of `file`, parsed on demand when none is held.  The tree is published inside the
     // fiber that made it: a `Tree` is not a value a fiber may return.
-    fn tree_of(self: &ItemSource, job: &Job, file: FileId) Stop!&Tree {
+    fn tree_of(self: &ItemSource, job: &Job, files: &Files, file: FileId) Stop!&Tree {
         if self.held_tree(file) is Some(tree) { return Ok(tree) }
-        job.grow_stack_sized(PARSE_STACK, void, fn |self, file| (job) Stop!void {
-            let tree = self.parse_file(job, file)?
+        job.grow_stack_sized(PARSE_STACK, void, fn |self, files, file| (job) Stop!void {
+            let tree = self.parse_file(job, files, file)?
             self.publish(file, tree)
         })?
         let Some(tree) = self.held_tree(file) else {
@@ -192,11 +196,11 @@ pub const ItemSource = linear struct {
     }
 
     // The parse of `file`; its problems were reported by the parse that indexed the file.
-    fn parse_file(self: &ItemSource, job: &Job, file: FileId) Stop!Tree {
+    fn parse_file(self: &ItemSource, job: &Job, files: &Files, file: FileId) Stop!Tree {
         _ = self.parses.fetch_add(1, .Relaxed)
         var problems = Buf.for_file(job.ctx.alloc())
         defer problems.deinit()
-        parse(&job.ctx, self.alloc, self.files, file, &mut problems)
+        parse(&job.ctx, self.alloc, files, file, &mut problems)
     }
 
     // Stores `tree`, the parse of `file`, and names it from the file's place unless a tree is named
