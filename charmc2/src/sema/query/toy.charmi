@@ -2,7 +2,8 @@
 // that use them.  Nothing here is part of the compiler.
 //
 // The host is a `World`: inputs (numbers) and formulas.  `Leaf(i)` is an input, a `Volatile`
-// query; `Calc(n)` evaluates formula `n` over leaves and other formulas (`.Value`); `Twice(n)` is
+// query; `Rule(n)` is the fingerprint of formula `n`, also `Volatile`: the formulas are inputs too;
+// `Calc(n)` evaluates formula `n` over leaves and other formulas (`.Value`); `Twice(n)` is
 // `Calc(n) * 2` (`.Proof`); `Trail(n)` is the list of what formula `n` read, a result that points
 // into session memory.  The world counts how often each compute function ran for each key.
 
@@ -23,6 +24,7 @@ import sema.query.decl.Limits
 import sema.query.decl.Store
 import sema.query.engine.Engine
 import sema.query.slots.Slots
+import std.mem
 import std.str.fmt
 import std.sync.Atomic
 import std.testing
@@ -250,6 +252,9 @@ pub const Calc = struct {
 pub fn calc(db: &Db(World), key: &Id) Stop!u64 {
     let world = db.host()
     World.count(&world.calc_runs, key.n)?
+    // The formula is an input: reading its rule first makes a change of it a change of what this
+    // result read.
+    _ = db.get(Rule, *key)?
     let Some(formula) = world.formulas.get(key.n as usize) else { return Err(.Bug) }
     var sum: u64 = 0
     for (at, read) in formula.reads.enumerate() {
@@ -271,6 +276,57 @@ pub fn calc(db: &Db(World), key: &Id) Stop!u64 {
         db.report(buf)?
     }
     Ok(value)
+}
+
+/// The fingerprint of a formula: how a change of the formula reaches the results made from it.
+pub const Rule = struct {
+    pub const Key = Id
+    pub const Result = Fingerprint
+    pub const NAME: []u8 = "rule"
+    pub const SLOT: usize = 4
+    pub const STORE: Store = .Volatile
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(world: &World, result: &Fingerprint) Fingerprint {
+        _ = world
+        *result
+    }
+    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+        _ = world
+        save_id(key, out)
+    }
+    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+        let Some(id) = load_id(bytes) else { return Ok(None) }
+        Ok(if (id.n as usize) < world.formulas.len() { Some(id) } else { None })
+    }
+    pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop!Fingerprint {
+        _ = db
+        _ = key
+        _ = cycle
+        Err(.Bug)
+    }
+}
+
+pub fn rule(db: &Db(World), key: &Id) Stop!Fingerprint {
+    let Some(formula) = db.host().formulas.get(key.n as usize) else { return Err(.Bug) }
+    var hasher = Hasher.init()
+    hasher.update_u64(formula.scale)
+    hasher.update_u64(formula.modulo)
+    hasher.update_bool(formula.warns)
+    hasher.update_u64(formula.reads.len as u64)
+    for read in formula.reads {
+        match read {
+            .Leaf(n) => {
+                hasher.update_u8(0)
+                hasher.update_u32(n)
+            },
+            .Calc(n) => {
+                hasher.update_u8(1)
+                hasher.update_u32(n)
+            },
+        }
+    }
+    Ok(hasher.finish())
 }
 
 /// Twice a formula's value: a result whose value is not saved.
@@ -362,6 +418,7 @@ pub fn toy_engine(limits: Limits) Stop!Engine(World) {
     engine.provide(Calc, calc)?
     engine.provide(Twice, twice)?
     engine.provide(Trail, trail)?
+    engine.provide(Rule, rule)?
     Ok(engine)
 }
 
@@ -444,6 +501,337 @@ test "a result is computed once, however often it is asked for" (alloc: Allocato
     for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
     for i in 0u32..4 { testing.expect_eq(1u32, world.leaf_runs_of(i))? }
     let stats = engine.stats()
-    testing.expect_eq(55u64, stats.computed)?
+    testing.expect_eq(105u64, stats.computed)?
     testing.expect_eq(0u64, stats.reused)?
+}
+
+// Appends a formula that reads `reads`.
+fn add_formula(alloc: Allocator, world: &mut World, reads: []Ref) Stop!void {
+    var own = List(Ref).init(alloc)
+    errdefer own.deinit()
+    own.extend_from_slice(reads)?
+    world.formulas.push(Formula { reads: own.leak() })?
+    Ok()
+}
+
+// The value of formula `n`, asked by a job of `pool`.
+fn value_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!u64 {
+    pool.run(u64, fn |engine, world, n| (job) Stop!u64 {
+        let db = Db(World).init(engine, world, job)?
+        defer db.finish()
+        Ok(*db.get(Calc, Id { n })?)
+    })
+}
+
+// The messages of every diagnostic the valid results of `engine` hold, in the engine's order.
+fn messages(alloc: Allocator, engine: &Engine(World)) Stop!List([]u8) {
+    var found = List([]u8).init(alloc)
+    errdefer found.deinit()
+    engine.diagnostics(alloc, fn |&mut found| (buf) Stop!void {
+        defer buf.deinit()
+        for d in buf.as_slice() { found.push(d.message)? }
+        Ok()
+    })?
+    Ok(found)
+}
+
+fn has_message(found: [][]u8, wanted: []u8) bool {
+    for message in found { if message == wanted { return true } }
+    false
+}
+
+test "the reads of a result are recorded once each, in the order of the first ask" (
+    alloc: Allocator,
+) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = World.init(alloc, &session.cancel)
+    defer free_reads(alloc, &world)
+    for input in [10u64, 20, 30] { world.inputs.push(input)? }
+    add_formula(alloc, &mut world, &[Ref.Leaf(0), Ref.Leaf(1), Ref.Leaf(0)])?
+    add_formula(alloc, &mut world, &[Ref.Calc(0), Ref.Leaf(2), Ref.Calc(0), Ref.Leaf(1)])?
+    defer var engine = toy_engine(Limits {})?
+    pool.run(void, fn |&engine, &world| (job) Stop!void {
+        let db = Db(World).init(&engine, &world, job)?
+        defer db.finish()
+        if *db.get(Calc, Id { n: 1 })? != 130 { return Err(.Bug) }
+        let outer = db.reads_of(Calc, Id { n: 1 })?
+        let expected = [
+            db.number_of(Rule, Id { n: 1 })?,
+            db.number_of(Calc, Id { n: 0 })?,
+            db.number_of(Leaf, Id { n: 2 })?,
+            db.number_of(Leaf, Id { n: 1 })?,
+        ]
+        if outer != &expected { return Err(.Bug) }
+        let inner = db.reads_of(Calc, Id { n: 0 })?
+        let leaves = [
+            db.number_of(Rule, Id { n: 0 })?,
+            db.number_of(Leaf, Id { n: 0 })?,
+            db.number_of(Leaf, Id { n: 1 })?,
+        ]
+        if inner != &leaves { return Err(.Bug) }
+        // An input reads nothing.
+        if db.reads_of(Leaf, Id { n: 2 })?.len != 0 { return Err(.Bug) }
+        Ok()
+    })?
+}
+
+// Formulas 0 -> 1 -> 2 -> 0 (2 also reads an input), 3 reads 1 and an input, 4 reads itself,
+// 5 reads an input.
+fn cycle_world(alloc: Allocator, cancel: &Atomic(bool)) Stop!World {
+    var world = World.init(alloc, cancel)
+    errdefer world.deinit()
+    world.inputs.push(7)?
+    add_formula(alloc, &mut world, &[Ref.Calc(1)])?
+    add_formula(alloc, &mut world, &[Ref.Calc(2)])?
+    add_formula(alloc, &mut world, &[Ref.Calc(0), Ref.Leaf(0)])?
+    add_formula(alloc, &mut world, &[Ref.Calc(1), Ref.Leaf(0)])?
+    add_formula(alloc, &mut world, &[Ref.Calc(4)])?
+    add_formula(alloc, &mut world, &[Ref.Leaf(0)])?
+    Ok(world)
+}
+
+test "every member of a cycle gets its recovery, whichever is asked first, and the chain is the same" (
+    alloc: Allocator,
+) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var first_message = List(u8).init(alloc)
+    for entry in 0u32..4 {
+        defer var world = cycle_world(alloc, &session.cancel)?
+        defer free_reads(alloc, &world)
+        defer var engine = toy_engine(Limits {})?
+        let asked = value_of(&mut pool, &engine, &world, entry)?
+        testing.expect_eq(if entry == 3 { ON_CYCLE + 7 } else { ON_CYCLE }, asked)?
+        for member in 0u32..3 {
+            testing.expect_eq(ON_CYCLE, value_of(&mut pool, &engine, &world, member)?)?
+        }
+        testing.expect_eq(ON_CYCLE + 7, value_of(&mut pool, &engine, &world, 3)?)?
+        testing.expect_eq(7u64, value_of(&mut pool, &engine, &world, 5)?)?
+        testing.expect_eq(3u32, world.recovered())?
+        // Each member's own computation ran once and was abandoned.
+        for member in 0u32..3 { testing.expect_eq(1u32, world.calc_runs_of(member))? }
+        testing.expect_eq(3u64, engine.stats().recovered)?
+        defer let found = messages(alloc, &engine)?
+        testing.expect_eq(1usize, found.len())?
+        let message = *(found.get(0) ?? &"")
+        expect message == "cycle: 0 1 2" or message == "cycle: 1 2 0" or message == "cycle: 2 0 1"
+        if entry == 0 { first_message.extend_from_slice(message)? }
+        testing.expect_eq([]u8, first_message.as_slice(), message)?
+    }
+}
+
+test "a query that asks for itself is a cycle of one" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = cycle_world(alloc, &session.cancel)?
+    defer free_reads(alloc, &world)
+    defer var engine = toy_engine(Limits {})?
+    testing.expect_eq(ON_CYCLE, value_of(&mut pool, &engine, &world, 4)?)?
+    testing.expect_eq(1u32, world.recovered())?
+    defer let found = messages(alloc, &engine)?
+    testing.expect_eq(1usize, found.len())?
+    testing.expect_eq([]u8, "cycle: 4", *(found.get(0) ?? &""))?
+}
+
+test "diagnostics are stored with their result and handed out once" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = chain_world(alloc, &session.cancel, 2, 6)?
+    defer free_reads(alloc, &world)
+    for formula in world.formulas.iter_mut() { formula.warns = true }
+    defer var engine = toy_engine(Limits {})?
+    // Values 1, 3, 4, 6, 7, 9: four odd ones.
+    testing.expect_eq(9u64, value_of(&mut pool, &engine, &world, 5)?)?
+    testing.expect_eq(9u64, value_of(&mut pool, &engine, &world, 5)?)?
+    defer let found = messages(alloc, &engine)?
+    testing.expect_eq(4usize, found.len())?
+    for expected in [
+        "formula 0 is odd: 1",
+        "formula 1 is odd: 3",
+        "formula 4 is odd: 7",
+        "formula 5 is odd: 9",
+    ] {
+        expect has_message(found.as_slice(), expected)
+    }
+}
+
+test "a result that points into session memory outlives the job that made it" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = chain_world(alloc, &session.cancel, 3, 4)?
+    defer free_reads(alloc, &world)
+    defer var engine = toy_engine(Limits {})?
+    pool.run(void, fn |&engine, &world| (job) Stop!void {
+        let db = Db(World).init(&engine, &world, job)?
+        defer db.finish()
+        _ = db.get(Trail, Id { n: 3 })?
+        Ok()
+    })?
+    // Another job, with a scratch arena of its own, reads the stored list.
+    let sum = pool.run(u64, fn |&engine, &world| (job) Stop!u64 {
+        let db = Db(World).init(&engine, &world, job)?
+        defer db.finish()
+        let values = *db.get(Trail, Id { n: 3 })?
+        var sum: u64 = 0
+        for value in values { sum += value }
+        Ok(sum + (values.len as u64) * 1000)
+    })?
+    // Formula 3 reads formula 2 (1 + 2 + 3) and input 0 (1).
+    testing.expect_eq(2007u64, sum)?
+}
+
+// The value of `Twice(n)`, asked by a job of `pool`.
+fn twice_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!u64 {
+    pool.run(u64, fn |engine, world, n| (job) Stop!u64 {
+        let db = Db(World).init(engine, world, job)?
+        defer db.finish()
+        Ok(*db.get(Twice, Id { n })?)
+    })
+}
+
+// Makes formula `n` valid without asking for its value.
+fn ensure_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!void {
+    pool.run(void, fn |engine, world, n| (job) Stop!void {
+        let db = Db(World).init(engine, world, job)?
+        defer db.finish()
+        db.ensure(Calc, Id { n })
+    })
+}
+
+// The table of what is valid in `engine`.
+fn saved_of(alloc: Allocator, pool: &mut Pool, engine: &Engine(World), world: &World) Stop!List(
+    u8,
+) {
+    pool.run(List(u8), fn |engine, world, alloc| (job) Stop!List(u8) {
+        let db = Db(World).init(engine, world, job)?
+        defer db.finish()
+        var bytes = List(u8).init(alloc)
+        errdefer bytes.deinit()
+        db.save(&mut bytes)?
+        Ok(bytes)
+    })
+}
+
+// Two inputs; formula 0 is input 0 modulo 10, formula 1 reads formula 0 and input 1, formula 2
+// reads formula 1.
+fn cutoff_world(alloc: Allocator, cancel: &Atomic(bool)) Stop!World {
+    var world = World.init(alloc, cancel)
+    errdefer world.deinit()
+    world.inputs.push(3)?
+    world.inputs.push(100)?
+    add_formula(alloc, &mut world, &[Ref.Leaf(0)])?
+    add_formula(alloc, &mut world, &[Ref.Calc(0), Ref.Leaf(1)])?
+    add_formula(alloc, &mut world, &[Ref.Calc(1)])?
+    if world.formulas.get_mut(0) is Some(first) { first.modulo = 10 }
+    Ok(world)
+}
+
+fn set_input(world: &mut World, at: usize, value: u64) void {
+    if world.inputs.get_mut(at) is Some(input) { *input = value }
+}
+
+test "the next generation of an unchanged program runs its inputs and nothing else" (
+    alloc: Allocator,
+) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = chain_world(alloc, &session.cancel, 4, 50)?
+    defer free_reads(alloc, &world)
+    defer var first = toy_engine(Limits {})?
+    let before = value_of(&mut pool, &first, &world, 49)?
+    testing.expect_eq(2u64 *% before, twice_of(&mut pool, &first, &world, 49)?)?
+    defer var second = first.next()?
+    testing.expect_eq(before, value_of(&mut pool, &second, &world, 49)?)?
+    testing.expect_eq(2u64 *% before, twice_of(&mut pool, &second, &world, 49)?)?
+    let stats = second.stats()
+    // 4 leaves and 50 rules ran again; the 50 formulas and the doubling were reused by reference.
+    testing.expect_eq(54u64, stats.computed)?
+    testing.expect_eq(51u64, stats.reused)?
+    for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    for i in 0u32..4 { testing.expect_eq(2u32, world.leaf_runs_of(i))? }
+    // The sealed generation still answers.
+    testing.expect_eq(before, value_of(&mut pool, &first, &world, 49)?)?
+}
+
+test "an input that changes recomputes its readers; an equal result stops the wave" (
+    alloc: Allocator,
+) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = cutoff_world(alloc, &session.cancel)?
+    defer free_reads(alloc, &world)
+    defer var first = toy_engine(Limits {})?
+    testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
+    // 3 -> 13: formula 0 is computed again and is 3 again, so formulas 1 and 2 are not.
+    set_input(&mut world, 0, 13)
+    defer var second = first.next()?
+    testing.expect_eq(103u64, value_of(&mut pool, &second, &world, 2)?)?
+    testing.expect_eq(2u32, world.calc_runs_of(0))?
+    testing.expect_eq(1u32, world.calc_runs_of(1))?
+    testing.expect_eq(1u32, world.calc_runs_of(2))?
+    // 13 -> 14: everything above it changes.
+    set_input(&mut world, 0, 14)
+    defer var third = second.next()?
+    testing.expect_eq(104u64, value_of(&mut pool, &third, &world, 2)?)?
+    testing.expect_eq(3u32, world.calc_runs_of(0))?
+    testing.expect_eq(2u32, world.calc_runs_of(1))?
+    testing.expect_eq(2u32, world.calc_runs_of(2))?
+    // The other input: formula 0 is not touched.
+    set_input(&mut world, 1, 200)
+    defer var fourth = third.next()?
+    testing.expect_eq(204u64, value_of(&mut pool, &fourth, &world, 2)?)?
+    testing.expect_eq(3u32, world.calc_runs_of(0))?
+    testing.expect_eq(3u32, world.calc_runs_of(1))?
+    // The generations before still hold what they computed.
+    testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
+    testing.expect_eq(104u64, value_of(&mut pool, &third, &world, 2)?)?
+}
+
+test "a formula that changes what it reads is computed again, and what it no longer reads is not asked" (
+    alloc: Allocator,
+) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = cutoff_world(alloc, &session.cancel)?
+    defer free_reads(alloc, &world)
+    defer var first = toy_engine(Limits {})?
+    testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
+    // Formula 1 now reads only input 1.
+    if world.formulas.get_mut(1) is Some(formula) {
+        formula.reads = formula.reads.slice(1, 2) ?? &[]
+    }
+    set_input(&mut world, 0, 4)
+    defer var second = first.next()?
+    testing.expect_eq(100u64, value_of(&mut pool, &second, &world, 2)?)?
+    // Formula 0 changed too, but nothing that was asked for reads it any more.
+    testing.expect_eq(1u32, world.calc_runs_of(0))?
+    testing.expect_eq(2u32, world.calc_runs_of(1))?
+    testing.expect_eq(2u32, world.calc_runs_of(2))?
+    if world.formulas.get_mut(1) is Some(formula) {
+        // Give the whole list back to `free_reads`.
+        // SAFETY: the list was cut by one at its front: the block starts one element before.
+        formula.reads = unsafe { mem.from_raw_parts(Ref, formula.reads.ptr.sub(1), 2) }
+    }
+}
+
+test "validating does not bring a value into memory; asking for it later does" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = chain_world(alloc, &session.cancel, 2, 10)?
+    defer free_reads(alloc, &world)
+    defer var first = toy_engine(Limits {})?
+    let before = twice_of(&mut pool, &first, &world, 9)?
+    defer let bytes_first = saved_of(alloc, &mut pool, &first, &world)?
+    // A new session over the saved table: `Twice` keeps no value, `Calc` does.
+    defer var second = toy_engine(Limits {})?
+    expect second.load(saved_of(alloc, &mut pool, &first, &world)?)?
+    ensure_of(&mut pool, &second, &world, 9)?
+    testing.expect_eq(0u64, second.stats().loaded)?
+    testing.expect_eq(1u32, world.calc_runs_of(9))?
+    testing.expect_eq(before, twice_of(&mut pool, &second, &world, 9)?)?
+    // `Twice(9)` was computed again for its value, from `Calc(9)` read back from the table.
+    testing.expect_eq(1u64, second.stats().loaded)?
+    for k in 0u32..10 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    expect bytes_first.len() > 0
 }
