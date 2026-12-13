@@ -37,10 +37,9 @@ import cir.inst.Terminator
 import cir.inst.Unary
 import cir.inst.ViewConst
 import cir.inst.ViewUpcast
+import cir.types.Members
 import cir.types.Types
 import cir.typing
-import types.facts.AssocConst
-import types.facts.Method
 import types.key.BOOL
 import types.key.DynKey
 import types.key.F32
@@ -143,20 +142,26 @@ const Class = enum {
 
 /// The lists `inst` and `term` fill for each instruction, kept from one call to the next so a
 /// walk over a function allocates them once.
-pub const Scratch = struct {
+pub const Scratch = linear struct {
     places: List(PlaceId),
     operands: List(Operand),
+    members: Members,
 
     /// Empty lists that allocate from `alloc`.
     pub fn init(alloc: Allocator) Scratch {
-        Scratch { places: List(PlaceId).init(alloc), operands: List(Operand).init(alloc) }
+        Scratch {
+            places: List(PlaceId).init(alloc),
+            operands: List(Operand).init(alloc),
+            members: Members.init(alloc),
+        }
     }
 
     /// Frees the lists.
     pub fn deinit(self: Scratch) void {
-        let Scratch { places, operands } = self
+        let Scratch { places, operands, members } = self
         places.deinit()
         operands.deinit()
+        members.deinit()
     }
 }
 
@@ -238,7 +243,7 @@ const Rules = struct {
         if inst.dst() is Some(dst) and not self.writable(function, dst)? {
             return Ok(Some(.NotWritable))
         }
-        self.kind(function, inst)
+        self.kind(function, inst, scratch)
     }
 
     fn term_rule(
@@ -355,7 +360,7 @@ const Rules = struct {
         Ok(true)
     }
 
-    fn kind(self: &Rules, function: &Function, inst: &Inst) Stop!?Rule {
+    fn kind(self: &Rules, function: &Function, inst: &Inst, scratch: &mut Scratch) Stop!?Rule {
         match *inst {
             .Assign(v) => Ok(verdict(self.assign(function, &v)?)),
             .Ref(v) => self.reference(function, &v),
@@ -368,10 +373,10 @@ const Rules = struct {
             .Repeat(v) => self.repeat(function, &v),
             .Len(v) => Ok(verdict(self.len(function, &v)?)),
             .Discriminant(v) => Ok(verdict(self.discriminant(function, &v)?)),
-            .Call(v) => self.call(function, &v),
+            .Call(v) => self.call(function, &v, &mut scratch.members),
             .MakeView(v) => Ok(verdict(self.make_view(function, &v)?)),
             .ViewUpcast(v) => Ok(verdict(self.upcast(function, &v)?)),
-            .ViewConst(v) => self.view_const(function, &v),
+            .ViewConst(v) => self.view_const(function, &v, &mut scratch.members),
             .Intrinsic(v) => Ok(verdict(builtin.fits(self.ctx, function, self.types, &v)?)),
             .StorageLive(_) | .StorageDead(_) | .Deferred(_) => Ok(None),
         }
@@ -710,7 +715,7 @@ const Rules = struct {
         )
     }
 
-    fn call(self: &Rules, function: &Function, v: &Call) Stop!?Rule {
+    fn call(self: &Rules, function: &Function, v: &Call, members: &mut Members) Stop!?Rule {
         let signature = match self.signature(function, &v.callee)? {
             .Typed(ty) => ty,
             .Broken(rule) => return Ok(Some(rule)),
@@ -719,7 +724,7 @@ const Rules = struct {
             return Ok(Some(.Callee))
         }
         let TypeKey.Fn(key) = self.types.key(signature) else { return Ok(Some(.Callee)) }
-        if v.callee is .Method(method) and not self.is_member(&key, method.slot)? {
+        if v.callee is .Method(method) and not self.is_member(&key, method.slot, members)? {
             return Ok(Some(.Callee))
         }
         let fixed = key.params.len
@@ -781,13 +786,11 @@ const Rules = struct {
 
     // The receiver of a method called through a view is the view, and `slot` numbers a method
     // of the view's interface.
-    fn is_member(self: &Rules, key: &FnKey, slot: u32) Stop!bool {
+    fn is_member(self: &Rules, key: &FnKey, slot: u32, members: &mut Members) Stop!bool {
         let receiver = key.params.get(0) ?? return Ok(false)
         let view = self.view_of(receiver.ty) ?? return Ok(false)
-        defer var methods = List(Method).init(self.ctx.alloc())
-        defer var consts = List(AssocConst).init(self.ctx.alloc())
-        self.types.members(self.ctx, view.iface, &mut methods, &mut consts)?
-        Ok((slot as usize) < methods.len())
+        self.types.members(self.ctx, view.iface, members)?
+        Ok((slot as usize) < members.methods().len)
     }
 
     // The destination has the result's type; it is absent for `never`, and may be absent for a
@@ -837,13 +840,16 @@ const Rules = struct {
         Ok(from.mode == to.mode and self.types.embeds(self.ctx, from.iface, to.iface)?)
     }
 
-    fn view_const(self: &Rules, function: &Function, v: &ViewConst) Stop!?Rule {
+    fn view_const(
+        self: &Rules,
+        function: &Function,
+        v: &ViewConst,
+        members: &mut Members,
+    ) Stop!?Rule {
         let view = self.place(function, v.view)? ?? return Ok(Some(.PlaceType))
         let key = self.view_of(view) ?? return Ok(Some(.Type))
-        defer var methods = List(Method).init(self.ctx.alloc())
-        defer var consts = List(AssocConst).init(self.ctx.alloc())
-        self.types.members(self.ctx, key.iface, &mut methods, &mut consts)?
-        let constant = consts.get(v.slot as usize) ?? return Ok(Some(.Arity))
+        self.types.members(self.ctx, key.iface, members)?
+        let constant = members.consts().get(v.slot as usize) ?? return Ok(Some(.Arity))
         // A constant of type `Self` has the type behind the view, which the view hides.
         Ok(verdict(constant.ty == SELF or self.place(function, v.dst)? == Some(constant.ty)))
     }
