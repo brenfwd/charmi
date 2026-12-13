@@ -458,7 +458,12 @@ const Core = linear struct {
         match thread.spawn(self.alloc, THREAD_STACK, fn |core, i| () { worker_main(core, i) }) {
             Ok(h) => {
                 var hs = self.handles.lock()
-                if hs.get_mut().try_push(h) is Err((_, h)) { h.join() }
+                // `fill` reserved room for a handle per thread up to the ceiling.
+                if hs.get_mut().try_push(h) is Err((_, h)) {
+                    // SAFETY: the process ends at once; the thread is never joined.
+                    unsafe { mem.leak(JoinHandle(void), h) }
+                    fatal_bug("no room for a thread handle reserved by the pool")
+                }
                 hs.unlock()
                 s.started += 1
                 s.stats.threads_peak = s.stats.threads_peak.max(s.started)
@@ -591,7 +596,13 @@ const Core = linear struct {
             // SAFETY: the claimer writes the outcome.
             unsafe { (*record_mut(r)).outcome = Some(.Cancelled) }
         } else {
+            // SAFETY: thread `i` is the caller.
+            let local = unsafe { self.local(i) }
+            let heavy = rec.class is .Heavy
+            // A heavy job lends its permit to the heavy jobs and slots above it on this stack.
+            if heavy { unsafe { (*local).heavy_frames += 1 } }
             self.run_body(i, r)
+            if heavy { unsafe { (*local).heavy_frames -= 1 } }
         }
         self.finish(r, permit)
     }
@@ -1170,7 +1181,10 @@ const ID_THREAD_MASK: u64 = 0xfff
 const ID_DEPTH_BITS: u64 = 16
 const ID_DEPTH_MASK: u64 = 0xffff
 
-// The stack of a started thread: jobs nest on it while they wait.
+// The stack of a started thread: jobs nest on it while they wait.  The compiler checks it against the
+// deepest nesting the program allows; one level of waiting costs at most about 38 KiB in that
+// count (most of it the frames of starting a thread from inside `grant`), so 64 MiB holds about
+// 1,700 nested waits.  Mapped as it is used.
 const THREAD_STACK: usize = 64 * 1024 * 1024
 
 // SAFETY: `addr` is the live core of a pool
@@ -1976,7 +1990,7 @@ test "a scope reports its first failed job in spawn order, with its reason" (all
 }
 
 // Waits for a chain of `depth` futures, each spawned by the one before.
-@recursive(max_depth = 2000)
+@recursive(max_depth = 1000)
 fn chain_of(job: &Job, depth: u32) Fanned!u32 {
     if depth == 0 { return Ok(0) }
     let Ok(f) = job.spawn_future(u32, .Ordinary, depth as u64, fn |depth| (job) Stop!u32 {
@@ -1992,12 +2006,12 @@ fn chain_of(job: &Job, depth: u32) Fanned!u32 {
     }
 }
 
-test "a wait on a chain of 1,000 futures runs them inline" (alloc: Allocator) {
+test "a wait on a chain of 999 futures runs them inline" (alloc: Allocator) {
     for threads in [1u32, 4] {
         let (depth, _) = run_in(alloc, Config.for_threads(threads), u32, fn (job) Stop!u32 {
-            chain_of(job, 1000).ok().ok_or(Stop.Bug)
+            chain_of(job, 999).ok().ok_or(Stop.Bug)
         })?
-        testing.expect_eq(1000u32, depth)?
+        testing.expect_eq(999u32, depth)?
     }
 }
 
@@ -2172,4 +2186,123 @@ test "nested fan-out never runs more jobs than the budget" (alloc: Allocator) {
         expect stats.threads_peak <= threads * 2
         testing.expect_eq(1u64 + 6 + 36 + 36 * 6, stats.ordinary.jobs)?
     }
+}
+
+// The order in which one thread runs a scope of 32 jobs under `schedule`, packed as a hash.
+fn schedule_trace(alloc: Allocator, schedule: Schedule) Stop!(u64, u64) {
+    defer let trace = Mutex(u64).init(0)
+    defer let sum = Atomic(u64).init(0)
+    let config = Config { threads: 1, heavy: 1, spares: 0, schedule }
+    _ = run_in(alloc, config, void, fn |&trace, &sum| (job) Stop!void {
+        job.scope(fn |&trace, &sum| (s) Stop!void {
+            for k in 0u64..32 {
+                s.spawn(fn |&trace, &sum, k| (job) Stop!void {
+                    trace.with(fn |k| (h) { *h = (*h *% 31) +% k + 1 })
+                    _ = sum.fetch_add(k, .Relaxed)
+                    job.ctx.check()
+                })?
+            }
+            Ok()
+        })
+    })?
+    var g = trace.lock()
+    let hash = *g.get()
+    g.unlock()
+    Ok((hash, sum.load(.Relaxed)))
+}
+
+test "a seed replays one schedule; every schedule gives the same results" (alloc: Allocator) {
+    let (lifo, total) = schedule_trace(alloc, .Lifo)?
+    testing.expect_eq(496u64, total)?
+    let (first, _) = schedule_trace(alloc, .Seeded(1))?
+    let (again, _) = schedule_trace(alloc, .Seeded(1))?
+    testing.expect_eq(first, again)?
+    var differ = first != lifo
+    for seed in 2u64..10 {
+        let (trace, sum) = schedule_trace(alloc, .Seeded(seed))?
+        testing.expect_eq(total, sum)?
+        if trace != first { differ = true }
+    }
+    expect differ
+}
+
+test "randomized schedules on four threads give the one-thread results" (alloc: Allocator) {
+    defer let serial = Atomic(u64).init(0)
+    _ = run_in(alloc, Config.for_threads(1), void, fn |&serial| (job) Stop!void {
+        if fan_out(job, 3, 5, 0, &serial) is Err(_) { return Err(.Bug) }
+        Ok()
+    })?
+    for seed in 0u64..40 {
+        defer let sum = Atomic(u64).init(0)
+        defer let gauge = Gauge.init()
+        var config = Config.for_threads(4)
+        config.schedule = .Seeded(seed)
+        let (_, stats) = run_in(alloc, config, void, fn |&sum, &gauge| (job) Stop!void {
+            if fan_out(job, 3, 5, 0, &sum) is Err(_) { return Err(.Bug) }
+            budget_tree(job, &gauge)
+        })?
+        testing.expect_eq(serial.load(.Relaxed), sum.load(.Relaxed))?
+        expect gauge.peak.load(.SeqCst) <= 4 and stats.running_peak <= 4
+    }
+}
+
+test "each job gets its thread's arena reset, and its size is counted" (alloc: Allocator) {
+    defer let dirty = Atomic(u32).init(0)
+    let (_, stats) = run_in(alloc, Config.for_threads(2), void, fn |&dirty| (job) Stop!void {
+        job.scope(fn |&dirty| (s) Stop!void {
+            for _ in 0..100 {
+                s.spawn(fn |&dirty| (job) Stop!void {
+                    if job.ctx.scratch.used() != 0 { _ = dirty.fetch_add(1, .SeqCst) }
+                    _ = job.ctx.alloc().alloc(u64, 128)?
+                    Ok()
+                })?
+            }
+            Ok()
+        })
+    })?
+    testing.expect_eq(0u32, dirty.load(.SeqCst))?
+    expect stats.ordinary.peak_arena >= 1024
+}
+
+test "heavy slots for child processes respect the heavy limit" (alloc: Allocator) {
+    defer let gauge = Gauge.init()
+    let config = Config { threads: 6, heavy: 2, spares: 6 }
+    _ = run_in(alloc, config, void, fn |&gauge| (job) Stop!void {
+        job.scope(fn |&gauge| (s) Stop!void {
+            for k in 0u64..60 {
+                s.spawn(fn |&gauge, k| (job) Stop!void {
+                    let slot = job.acquire(.Heavy)?
+                    gauge.enter()
+                    _ = churn(k, 2000)
+                    gauge.leave()
+                    slot.deinit()
+                    Ok()
+                })?
+            }
+            Ok()
+        })
+    })?
+    expect gauge.peak.load(.SeqCst) <= 2
+}
+
+test "a heavy job's own slot and heavy children run under its permit" (alloc: Allocator) {
+    let config = Config { threads: 1, heavy: 1, spares: 0 }
+    let (n, _) = run_in(alloc, config, u32, fn (job) Stop!u32 {
+        defer let outer = job.spawn_future(u32, .Heavy, 1, fn (job) Stop!u32 {
+            let slot = job.acquire(.Heavy)?
+            slot.deinit()
+            defer let inner = job.spawn_future(u32, .Heavy, 2, fn (job) Stop!u32 { Ok(41) })?
+            match job.wait(u32, &inner) {
+                .Done(v) => Ok(*v + 1),
+                .Cycle(_) => Err(.Bug),
+                .Stopped(e) => Err(e),
+            }
+        })?
+        match job.wait(u32, &outer) {
+            .Done(v) => Ok(*v),
+            .Cycle(_) => Err(.Bug),
+            .Stopped(e) => Err(e),
+        }
+    })?
+    testing.expect_eq(42u32, n)?
 }
