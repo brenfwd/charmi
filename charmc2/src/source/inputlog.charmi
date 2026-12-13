@@ -500,9 +500,8 @@ fn sample_package(alloc: Allocator, root: []u8) AllocError!MemLoader {
     let paths = ["/src/main.charmi", "/src/util.charmi", "/charmi.toml"]
     let texts = ["main", "util", "[package]"]
     for i in 0..paths.len {
-        var path = List(u8).from_slice(alloc, root)?
+        let path = join(alloc, root, paths[i])?
         defer path.deinit()
-        path.extend_from_slice(paths[i])?
         files.put(path.as_slice(), texts[i])?
     }
     Ok(files)
@@ -561,6 +560,34 @@ fn first_change(
     log.replay(alloc, dyn Loader(files), anchors)
 }
 
+// The sample package at `root`, its anchors, and the log of one compile of it.
+const Recorded = linear struct {
+    files: MemLoader,
+    anchors: Anchors,
+    log: InputLog,
+
+    fn init(alloc: Allocator, root: []u8) LoadError!Recorded {
+        var files = sample_package(alloc, root)?
+        errdefer files.deinit()
+        let anchors = anchors_at(alloc, root)?
+        errdefer anchors.deinit()
+        let log = record(alloc, &files, &anchors, root)?
+        Ok(Recorded { files, anchors, log })
+    }
+
+    fn deinit(self: Recorded) void {
+        let Recorded { files, anchors, log } = self
+        log.deinit()
+        anchors.deinit()
+        files.deinit()
+    }
+
+    // The first change a replay of the log against the files and anchors now finds.
+    fn first_change(self: &Recorded, alloc: Allocator) Stop!?Change {
+        first_change(alloc, &self.log, &self.files, &self.anchors)
+    }
+}
+
 fn is_change(found: ?Change, index: usize, kind: ChangeKind) bool {
     match found {
         Some(change) => change.index == index and change.kind == kind,
@@ -569,62 +596,43 @@ fn is_change(found: ?Change, index: usize, kind: ChangeKind) bool {
 }
 
 test "every question is recorded in order" (alloc: Allocator) {
-    var files = sample_package(alloc, "/a/pkg")?
-    defer files.deinit()
-    let anchors = anchors_at(alloc, "/a/pkg")?
-    defer anchors.deinit()
-    let log = record(alloc, &files, &anchors, "/a/pkg")?
-    defer log.deinit()
-    testing.expect_eq(usize, 4, log.len())?
-    testing.expect(log.is_complete() and log.is_portable())?
-    let deps = log.read_paths(alloc, &anchors)?
+    defer var sample = Recorded.init(alloc, "/a/pkg")?
+    testing.expect_eq(usize, 4, sample.log.len())?
+    testing.expect(sample.log.is_complete() and sample.log.is_portable())?
+    let deps = sample.log.read_paths(alloc, &sample.anchors)?
     defer deps.deinit()
     testing.expect_eq(usize, 1, deps.len())?
     testing.expect_eq([]u8, "/a/pkg/src/main.charmi", deps.get(0) ?? "")?
 }
 
 test "a replay against an unchanged tree reports no difference" (alloc: Allocator) {
-    var files = sample_package(alloc, "/a/pkg")?
-    defer files.deinit()
-    let anchors = anchors_at(alloc, "/a/pkg")?
-    defer anchors.deinit()
-    let log = record(alloc, &files, &anchors, "/a/pkg")?
-    defer log.deinit()
-    testing.expect(first_change(alloc, &log, &files, &anchors)? is None)?
+    defer var sample = Recorded.init(alloc, "/a/pkg")?
+    testing.expect(sample.first_change(alloc)? is None)?
 }
 
 test "each kind of change is reported at its question" (alloc: Allocator) {
-    var files = sample_package(alloc, "/a/pkg")?
-    defer files.deinit()
-    let anchors = anchors_at(alloc, "/a/pkg")?
-    defer anchors.deinit()
-    let log = record(alloc, &files, &anchors, "/a/pkg")?
-    defer log.deinit()
+    defer var sample = Recorded.init(alloc, "/a/pkg")?
     // a new file in the listed directory
-    files.put("/a/pkg/src/new.charmi", "")?
-    testing.expect(is_change(first_change(alloc, &log, &files, &anchors)?, 2, .Content))?
+    sample.files.put("/a/pkg/src/new.charmi", "")?
+    testing.expect(is_change(sample.first_change(alloc)?, 2, .Content))?
     // a new file earlier in a search path: reported before the listing
-    files.put("/a/pkg/vendor/util.charmi", "")?
-    testing.expect(is_change(first_change(alloc, &log, &files, &anchors)?, 1, .Appeared))?
+    sample.files.put("/a/pkg/vendor/util.charmi", "")?
+    testing.expect(is_change(sample.first_change(alloc)?, 1, .Appeared))?
     // new content: reported before everything after it
-    files.put("/a/pkg/src/main.charmi", "changed")?
-    testing.expect(is_change(first_change(alloc, &log, &files, &anchors)?, 0, .Content))?
+    sample.files.put("/a/pkg/src/main.charmi", "changed")?
+    testing.expect(is_change(sample.first_change(alloc)?, 0, .Content))?
     // deletion
-    testing.expect(files.remove("/a/pkg/src/main.charmi"))?
-    testing.expect(is_change(first_change(alloc, &log, &files, &anchors)?, 0, .Deleted))?
+    testing.expect(sample.files.remove("/a/pkg/src/main.charmi"))?
+    testing.expect(is_change(sample.first_change(alloc)?, 0, .Deleted))?
 }
 
 test "a path that did not exist and a listing that fails" (alloc: Allocator) {
-    var files = sample_package(alloc, "/a/pkg")?
-    defer files.deinit()
-    let anchors = anchors_at(alloc, "/a/pkg")?
-    defer anchors.deinit()
+    defer var sample = Recorded.init(alloc, "/a/pkg")?
     var empty = MemLoader.init(alloc)
     defer empty.deinit()
-    let log = record(alloc, &files, &anchors, "/a/pkg")?
-    defer log.deinit()
     // everything under the package is gone: the first read fails
-    testing.expect(is_change(first_change(alloc, &log, &empty, &anchors)?, 0, .Deleted))?
+    let found = first_change(alloc, &sample.log, &empty, &sample.anchors)?
+    testing.expect(is_change(found, 0, .Deleted))?
 }
 
 test "the same package in two directories gives equal logs and keys" (alloc: Allocator) {
@@ -651,13 +659,10 @@ test "the same package in two directories gives equal logs and keys" (alloc: All
 }
 
 test "an anchor without a root is a change" (alloc: Allocator) {
-    var files = sample_package(alloc, "/a/pkg")?
-    defer files.deinit()
-    let anchors = anchors_at(alloc, "/a/pkg")?
-    defer anchors.deinit()
-    let log = record(alloc, &files, &anchors, "/a/pkg")?
-    defer log.deinit()
+    defer var sample = Recorded.init(alloc, "/a/pkg")?
     let none = Anchors.init(alloc)
     defer none.deinit()
-    testing.expect(is_change(first_change(alloc, &log, &files, &none)?, 0, .NoAnchor))?
+    testing.expect(
+        is_change(first_change(alloc, &sample.log, &sample.files, &none)?, 0, .NoAnchor),
+    )?
 }
