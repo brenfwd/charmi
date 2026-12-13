@@ -24,13 +24,20 @@ import analysis.borrow.env.Promise
 import analysis.borrow.shapes
 import analysis.borrow.summary.Summary
 import analysis.flow.flow.FnFlow
+import analysis.flow.testkit.EXPECT
+import analysis.flow.testkit.FN_LINE
+import analysis.flow.testkit.expect_lines
+import analysis.flow.testkit.expectations
+import analysis.flow.testkit.function_path
+import analysis.flow.testkit.nonempty_lines
+import analysis.flow.testkit.read
 import base.ctx.Ctx
 import base.stop.Stop
 import cir.func.Function
 import cir.ids.InstId
 import cir.parse.Parsed
-import cir.parse.parse
 import cir.side.Defers
+import cir.testkit.types_of
 import cir.types.Types
 import diag.buf.Buf
 import diag.diagnostic.message_of
@@ -50,8 +57,9 @@ const MODULAR: []u8 = @embed_file("fixtures/modular.cir")
 // What sema.lower makes of the source-level forms of `RULES` functions (`sema/lower/fixtures`).
 const LOWERED: []u8 = @embed_file("../../sema/lower/fixtures/analysis/borrow.cir")
 
-const EXPECT: []u8 = "// expect "
 const SUMMARY: []u8 = "summary "
+// More rounds than any fixture needs to summarize its functions to a fixed point.
+const MAX_ROUNDS: usize = 64
 
 // The summary of one member of an interface, as a call through a view sees it.
 const Member = struct {
@@ -107,10 +115,11 @@ const FixtureEnv = linear struct {
     pub fn promises(self: &FixtureEnv, function: ValueId, out: &mut List(Promise)) Stop!void {
         let name = self.full_name(function) ?? return Ok()
         for line in self.directives.as_slice() {
-            let escapes = begins(line, "// escapes ")
-            if not escapes and not begins(line, "// noescape ") { continue }
+            let escapes = mem.starts_with(line, "// escapes ")
+            if not escapes and not mem.starts_with(line, "// noescape ") { continue }
             let rest = after_word(line, 2)
-            if not begins(rest, name) or not begins(rest.slice(name.len, rest.len) ?? "", " ") {
+            if not mem.starts_with(rest, name) or
+                not mem.starts_with(rest.slice(name.len, rest.len) ?? "", " ") {
                 continue
             }
             let tail = rest.slice(name.len + 1, rest.len) ?? continue
@@ -127,9 +136,10 @@ const FixtureEnv = linear struct {
     pub fn fn_name(self: &FixtureEnv, function: ValueId) []u8 {
         let full = self.full_name(function) ?? return "?"
         for line in self.directives.as_slice() {
-            if not begins(line, "// name ") { continue }
+            if not mem.starts_with(line, "// name ") { continue }
             let rest = after_word(line, 2)
-            if begins(rest, full) and begins(rest.slice(full.len, rest.len) ?? "", " ") {
+            if mem.starts_with(rest, full) and
+                mem.starts_with(rest.slice(full.len, rest.len) ?? "", " ") {
                 return rest.slice(full.len + 1, rest.len) ?? full
             }
         }
@@ -189,14 +199,12 @@ fn defers_of(job: &Ctx, function: &Function, env: &FixtureEnv, index: usize) !De
     var defers = Defers.init(job.alloc(), function, .Run)?
     errdefer defers.deinit()
     for line in str.split(env.before_function(index), b'\n') {
-        if not begins(line, "// skip ") { continue }
+        if not mem.starts_with(line, "// skip ") { continue }
         let number = parse_u32(after_word(line, 2)) ?? continue
         defers.set(InstId.try_from(number) ?? continue, .Skip)
     }
     Ok(defers)
 }
-
-fn begins(line: []u8, prefix: []u8) bool { line.slice(0, prefix.len) == Some(prefix) }
 
 // What follows the first `words` space-separated words of `line`.
 fn after_word(line: []u8, words: usize) []u8 {
@@ -240,9 +248,9 @@ fn env_of(ctx: &Ctx, kit: &Kit, parsed: &Parsed, text: []u8) !FixtureEnv {
     errdefer env.deinit()
     var offset: usize = 0
     for line in str.split(text, b'\n') {
-        if begins(line, "fn @") { env.fn_lines.push(offset)? }
+        if mem.starts_with(line, FN_LINE) { env.fn_lines.push(offset)? }
         for directive in ["// escapes ", "// noescape ", "// name "] {
-            if begins(line, directive) { env.directives.push(line)? }
+            if mem.starts_with(line, directive) { env.directives.push(line)? }
         }
         offset += line.len + 1
     }
@@ -250,12 +258,7 @@ fn env_of(ctx: &Ctx, kit: &Kit, parsed: &Parsed, text: []u8) !FixtureEnv {
     for index in 0..parsed.program.function_count() {
         let function = parsed.program.function(index) ?? continue
         defer var written = List(u8).init(ctx.alloc())
-        printer.write_value(&mut written, function.name)?
-        let printed = written.as_slice()
-        // The value prints as `fn t::f: fn(..) ..`: the name is between the keyword and the type.
-        let named = printed.slice(0, mem.index_of_slice(u8, printed, ": ") ?? printed.len)
-            ?? printed
-        let full = if begins(named, "fn ") { named.slice(3, named.len) ?? named } else { named }
+        let full = function_path(&printer, function.name, &mut written)?
         env.functions.push(function.name)?
         env.names.push(message_of(ctx.alloc(), fmt("@{}", full).to_string(ctx.alloc())))?
         push_summary(
@@ -302,25 +305,6 @@ fn join_members(env: &mut FixtureEnv, ctx: &Ctx, parsed: &Parsed) !bool {
         }
     }
     Ok(changed)
-}
-
-// The `// expect` lines before each `fn` line of `text`, per function, without the prefix.
-fn expectations(alloc: Allocator, text: []u8) ![][][]u8 {
-    var all = List([][]u8).init(alloc)
-    errdefer all.deinit()
-    defer var pending = List([]u8).init(alloc)
-    for line in str.split(text, b'\n') {
-        if begins(line, EXPECT) {
-            pending.push(line.slice(EXPECT.len, line.len) ?? "")?
-        } else if begins(line, "fn @") {
-            var group = List([]u8).init(alloc)
-            errdefer group.deinit()
-            group.extend_from_slice(pending.as_slice())?
-            pending.clear()
-            all.push(group.leak())?
-        }
-    }
-    Ok(all.leak())
 }
 
 // Analyzes every function once in a job of its own and stores its summary in `env`; true when
@@ -400,30 +384,52 @@ fn analyzed(
     Ok()
 }
 
-// Runs every function of the fixture `text` and compares with its expectations.
-fn run_fixture(alloc: Allocator, text: []u8) !void {
+// What `run` does with the functions of a fixture once they are summarized.
+const Check = enum {
+    // Compares what each function reports with its `// expect` lines.
+    Expectations,
+    // Appends the number of diagnostics each function reports.
+    Counts(&mut List(usize)),
+}
+
+// Reads `text`, summarizes its functions together to a fixed point, then analyzes each once
+// more in a job of its own and does `check` with what it reports.
+pub(test) fn run(alloc: Allocator, text: []u8, check: Check) !void {
     defer var kit = Kit.init(alloc)?
     let ctx = kit.ctx()
     defer _ = ctx.finish()
     defer var parsed = read(&ctx, &kit, text)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    let types = types_of(&kit, &parsed.defs)
     defer var env = env_of(&ctx, &kit, &parsed, text)?
     var rounds: usize = 0
     while summarize(&kit, &parsed, &types, &mut env)? {
         rounds += 1
-        if rounds > 64 { return Err(error.NoFixedPoint) }
+        if rounds > MAX_ROUNDS { return Err(error.NoFixedPoint) }
     }
-    let expected = expectations(ctx.alloc(), text)?
-    testing.expect_eq(expected.len, parsed.program.function_count())?
-    for index in 0..parsed.program.function_count() {
-        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
-        let wanted = *(expected.get(index) ?? return Err(error.NoFunction))
-        compare(&kit, function, &types, &env, index, wanted)?
+    match check {
+        .Expectations => {
+            let expected = expectations(ctx.alloc(), text)?
+            testing.expect_eq(expected.len, parsed.program.function_count())?
+            for (index, wanted) in expected.enumerate() {
+                let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+                compare(&kit, function, &types, &env, index, wanted)?
+            }
+        },
+        .Counts(out) => {
+            for index in 0..parsed.program.function_count() {
+                let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+                out.push(diagnostic_count(&kit, function, &types, &env, index)?)?
+            }
+        },
     }
+    Ok()
 }
 
+// Runs every function of the fixture `text` and compares with its expectations.
+pub(test) fn run_fixture(alloc: Allocator, text: []u8) !void { run(alloc, text, .Expectations) }
+
 // Analyzes function `index` in a job of its own and compares what it reports with `wanted`.
-fn compare(
+pub(test) fn compare(
     kit: &Kit,
     function: &Function,
     types: &Types,
@@ -432,44 +438,14 @@ fn compare(
     wanted: [][]u8,
 ) !void {
     var with_summary = false
-    for line in wanted { if begins(line, SUMMARY) { with_summary = true } }
+    for line in wanted { if mem.starts_with(line, SUMMARY) { with_summary = true } }
     let job = kit.ctx()
     defer _ = job.finish()
     defer var report = List(u8).init(job.alloc())
     analyzed(&job, function, types, env, index, with_summary, &mut report)?
     defer var found = List([]u8).init(job.alloc())
-    for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { found.push(line)? } }
-    defer var sorted = List([]u8).init(job.alloc())
-    sorted.extend_from_slice(wanted)?
-    found.sort_with(fn (a, b) { *a < *b })?
-    sorted.sort_with(fn (a, b) { *a < *b })?
-    testing.expect_eq(
-        []u8,
-        joined(job.alloc(), index, &sorted)?,
-        joined(job.alloc(), index, &found)?,
-    )?
-}
-
-// The lines of function `index`, one text.
-fn joined(alloc: Allocator, index: usize, lines: &List([]u8)) ![]u8 {
-    var text = List(u8).init(alloc)
-    errdefer text.deinit()
-    text.extend_from_slice(message_of(alloc, fmt("function {}:\n", index).to_string(alloc)))?
-    for line in lines.as_slice() {
-        text.extend_from_slice(line)?
-        text.push(b'\n')?
-    }
-    Ok(text.leak())
-}
-
-fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
-    match parse(ctx, &kit.pool, &kit.decls, text) {
-        Ok(parsed) => Ok(parsed),
-        Err(e) => {
-            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
-            Err(error.Refused)
-        },
-    }
+    nonempty_lines(report.as_slice(), &mut found)?
+    expect_lines(job.alloc(), index, wanted, found.as_slice())
 }
 
 test "the rules of 4.4, function by function" (alloc: Allocator) { run_fixture(alloc, RULES)? }
@@ -495,30 +471,33 @@ test "a call through a view: the implementations the program has, or the modular
 
 // The number of diagnostics each function of `text` reports, after the functions are
 // summarized together.
-fn diagnostic_counts(alloc: Allocator, text: []u8, out: &mut List(usize)) !void {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, text)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
-    defer var env = env_of(&ctx, &kit, &parsed, text)?
-    while summarize(&kit, &parsed, &types, &mut env)? {}
-    for index in 0..parsed.program.function_count() {
-        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
-        let job = kit.ctx()
-        defer _ = job.finish()
-        defer var report = List(u8).init(job.alloc())
-        analyzed(&job, function, &types, &env, index, false, &mut report)?
-        var lines: usize = 0
-        for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { lines += 1 } }
-        out.push(lines)?
-    }
+pub(test) fn diagnostic_counts(alloc: Allocator, text: []u8, out: &mut List(usize)) !void {
+    run(alloc, text, .Counts(out))
+}
+
+// The number of diagnostics function `index` reports, analyzed in a job of its own.
+fn diagnostic_count(
+    kit: &Kit,
+    function: &Function,
+    types: &Types,
+    env: &FixtureEnv,
+    index: usize,
+) !usize {
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var report = List(u8).init(job.alloc())
+    analyzed(&job, function, types, env, index, false, &mut report)?
+    defer var lines = List([]u8).init(job.alloc())
+    nonempty_lines(report.as_slice(), &mut lines)?
+    Ok(lines.len())
 }
 
 // A straight-line function: `x` borrowed by `r` (`mut`: exclusively), `fill` instructions of
 // which the one at `last` is the last use of `r`, and an access of `x` that conflicts with the
 // loan (a read and a write) inserted before the instruction at `at`.
-fn crossed(alloc: Allocator, mutable: bool, fill: usize, last: usize, at: usize) !List(u8) {
+pub(test) fn crossed(alloc: Allocator, mutable: bool, fill: usize, last: usize, at: usize) !List(
+    u8,
+) {
     var text = List(u8).init(alloc)
     errdefer text.deinit()
     let kind = if mutable { "mut " } else { "" }
@@ -561,7 +540,7 @@ test "a conflicting access between a borrow and its last use is refused, after i
 // The accepted functions of `text` with `%B = copy %B` inserted right after each `ref` or
 // `ref mut` of a whole local `%B` whose holder is used later in the block: each variant must be
 // refused.
-fn refuse_after_each_borrow(alloc: Allocator, text: []u8) !usize {
+pub(test) fn refuse_after_each_borrow(alloc: Allocator, text: []u8) !usize {
     defer var lines = List([]u8).init(alloc)
     for line in str.split(text, b'\n') { lines.push(line)? }
     var checked: usize = 0
@@ -598,8 +577,8 @@ fn plain_borrow(line: []u8) ?[]u8 {
     let rest = line.slice(4, line.len) ?? return None
     let eq = mem.index_of_slice(u8, rest, " = ref ") ?? return None
     var tail = rest.slice(eq + 7, rest.len) ?? return None
-    if begins(tail, "mut ") { tail = tail.slice(4, tail.len) ?? return None }
-    if begins(tail, "reserved ") or not begins(tail, "%") { return None }
+    if mem.starts_with(tail, "mut ") { tail = tail.slice(4, tail.len) ?? return None }
+    if mem.starts_with(tail, "reserved ") or not mem.starts_with(tail, "%") { return None }
     let word = before_space(tail)
     if mem.index_of_slice(u8, word, ".") is Some(_) or
         mem.index_of_slice(u8, word, "[") is Some(_) {
@@ -614,7 +593,7 @@ fn holder_of_line(line: []u8) []u8 { before_space(line.slice(4, line.len) ?? "")
 // True when some later line of the same block mentions `holder`.
 fn used_later(lines: [][]u8, at: usize, holder: []u8) bool {
     for line in lines.slice(at + 1, lines.len) ?? &[] {
-        if begins(line, "bb") or begins(line, "}") { return false }
+        if mem.starts_with(line, "bb") or mem.starts_with(line, "}") { return false }
         var rest = line
         while mem.index_of_slice(u8, rest, holder) is Some(found) {
             let after = rest.get(found + holder.len)
@@ -632,13 +611,16 @@ fn accepted_function(lines: [][]u8, at: usize) bool {
     while k > 0 {
         k -= 1
         let line = *(lines.get(k) ?? return false)
-        if begins(line, "fn @") {
+        if mem.starts_with(line, FN_LINE) {
             var j = k
             while j > 0 {
                 j -= 1
                 let above = *(lines.get(j) ?? return true)
-                if not begins(above, "//") { return true }
-                if begins(above, EXPECT) and not begins(above, "// expect summary") { return false }
+                if not mem.starts_with(above, "//") { return true }
+                if mem.starts_with(above, EXPECT) and
+                    not mem.starts_with(above, "// expect summary") {
+                    return false
+                }
             }
             return true
         }
@@ -721,15 +703,15 @@ fn repeated(alloc: Allocator, text: []u8, copies: usize) !List(u8) {
     for line in str.split(text, b'\n') { lines.push(line)? }
     let all = lines.as_slice()
     var first: usize = 0
-    while first < all.len and not begins(line_at(all, first), "fn @") { first += 1 }
+    while first < all.len and not mem.starts_with(line_at(all, first), FN_LINE) { first += 1 }
     // The comments above the first function belong to it.
-    while first > 0 and begins(line_at(all, first - 1), "//") { first -= 1 }
+    while first > 0 and mem.starts_with(line_at(all, first - 1), "//") { first -= 1 }
     var out = List(u8).init(alloc)
     errdefer out.deinit()
     for line in all.slice(0, first) ?? &[] { push_line(&mut out, line)? }
     for copy in 0..copies {
         for line in all.slice(first, all.len) ?? &[] {
-            if copy > 0 and begins(line, "fn @t::") {
+            if copy > 0 and mem.starts_with(line, "fn @t::") {
                 out.extend_from_slice("fn @t::c")?
                 number(&mut out, copy)?
                 out.push(b'_')?

@@ -12,9 +12,10 @@
 // instructions are added before and after each of the instructions its proofs rest on.
 
 import analysis.flow.flow.FnFlow
+import analysis.flow.testkit.read
 import analysis.ranges.ranges.check
-import analysis.ranges.suite.read
 import analysis.ranges.summary.NoCallees
+import base.ctx.Ctx
 import cir.func.Function
 import cir.ids.InstId
 import cir.ids.ObligationId
@@ -25,9 +26,11 @@ import cir.inst.ObligationKind
 import cir.inst.Operand
 import cir.side.Proof
 import cir.side.Proofs
+import cir.testkit.types_of
 import cir.types.Types
 import diag.buf.Buf
 import diag.diagnostic.message_of
+import std.rand.Rng
 import std.testing
 import types.kit.Kit
 
@@ -62,34 +65,45 @@ const LOCALS: usize = 9
 // The most blocks one run executes; a run that needs more is dropped.
 const FUEL: usize = 200
 const BITS: i64 = 8
+// The seed of the generated functions.
+const SEED: u64 = 0x5eed
+// One operand in this many is a constant.
+const CONSTANT_ONE_IN: usize = 3
+// The locals of a generated function: `%0` and `%1` are the parameters, `%2` the result,
+// `%FIRST_SCRATCH` up to `%TEST_LOCAL` the integers it computes, `%TEST_LOCAL` and the next the
+// `bool`s it branches on.
+const FIRST_SCRATCH: u32 = 3
+const TEST_LOCAL: u32 = 7
+// The most arithmetic steps in a straight run, and in the loop's body.
+const MAX_STEPS: usize = 3
+const LOOP_STEPS: usize = 2
+// The loop runs while its counter is below a number under this.
+const MAX_TRIPS: usize = 6
 
 /// A small integer type: `u8` or `i8`.
 const Small = struct {
     signed: bool,
 
     fn name(self: Small) []u8 { if self.signed { "i8" } else { "u8" } }
-    fn min(self: Small) i64 { if self.signed { -128 } else { 0 } }
-    fn max(self: Small) i64 { if self.signed { 127 } else { 255 } }
+    fn min(self: Small) i64 { if self.signed { i8.MIN as i64 } else { 0 } }
+    fn max(self: Small) i64 { if self.signed { i8.MAX as i64 } else { u8.MAX as i64 } }
     fn holds(self: Small, v: i64) bool { self.min() <= v and v <= self.max() }
 
     // `v` in the type, wrapping as two's complement does.
     fn wrap(self: Small, v: i64) i64 {
-        let low = v & 0xff
-        if self.signed and low >= 0x80 { low - 0x100 } else { low }
+        let low = v & (u8.MAX as i64)
+        if self.signed and low > i8.MAX as i64 { low - (u8.MAX as i64 + 1) } else { low }
     }
 }
 
 fn small_of(index: usize) Small { Small { signed: index % 2 == 1 } }
 
-/// A fixed pseudo-random sequence (a 64-bit linear congruential generator).
+/// A fixed pseudo-random sequence.
 const Dice = struct {
-    state: u64,
+    rng: Rng,
 
     // A number in `[0, n)`.
-    fn roll(self: &mut Dice, n: usize) usize {
-        self.state = self.state *% 6364136223846793005 +% 1442695040888963407
-        ((self.state >> 33) % (n as u64).max(1)).truncate(usize)
-    }
+    fn roll(self: &mut Dice, n: usize) usize { self.rng.below((n as u64).max(1)).truncate(usize) }
 
     // One of `items`.
     fn pick(self: &mut Dice, comptime T: type, comptime N: usize, items: &[N]T) T {
@@ -105,7 +119,7 @@ const Writer = struct {
     fn put(self: &mut Writer, text: []u8) !void { self.out.extend_from_slice(text) }
 
     fn operand(self: &mut Writer, dice: &mut Dice, int: Small) !void {
-        if dice.roll(3) == 0 {
+        if dice.roll(CONSTANT_ONE_IN) == 0 {
             let c = int.wrap(dice.pick(i64, CONSTANTS.len, &CONSTANTS))
             return self.put(
                 message_of(
@@ -167,7 +181,7 @@ const Writer = struct {
                 ).to_string(alloc),
             ),
         )?
-        for local in 3..7 {
+        for local in FIRST_SCRATCH..TEST_LOCAL {
             self.put(message_of(alloc, fmt("    var %{}: {}\n", local, t).to_string(alloc)))?
         }
         self.put("    var %7: bool\n    var %8: bool\nbb0:\n")?
@@ -178,28 +192,28 @@ const Writer = struct {
             ),
         )?
         self.put("    %5 = copy %0\n    %6 = copy %1\n")?
-        self.arithmetic(dice, int, 1 + dice.roll(3))?
-        self.comparison(dice, int, 7)?
+        self.arithmetic(dice, int, 1 + dice.roll(MAX_STEPS))?
+        self.comparison(dice, int, TEST_LOCAL)?
         self.put("    branch copy %7, bb1, bb2\nbb1:\n")?
-        self.arithmetic(dice, int, dice.roll(3))?
+        self.arithmetic(dice, int, dice.roll(MAX_STEPS))?
         self.put("    goto bb3\nbb2:\n")?
-        self.arithmetic(dice, int, dice.roll(3))?
+        self.arithmetic(dice, int, dice.roll(MAX_STEPS))?
         self.put("    goto bb3\nbb3:\n")?
         self.put(
             message_of(
                 alloc,
-                fmt("    %8 = lt copy %3, const {}{}\n", dice.roll(6), t).to_string(alloc),
+                fmt("    %8 = lt copy %3, const {}{}\n", dice.roll(MAX_TRIPS), t).to_string(alloc),
             ),
         )?
         self.put("    branch copy %8, bb4, bb5\nbb4:\n")?
-        self.arithmetic(dice, int, 1 + dice.roll(2))?
+        self.arithmetic(dice, int, 1 + dice.roll(LOOP_STEPS))?
         self.put(
             message_of(
                 alloc,
                 fmt("    %3 = add copy %3, const 1{}\n    goto bb3\nbb5:\n", t).to_string(alloc),
             ),
         )?
-        self.arithmetic(dice, int, dice.roll(3))?
+        self.arithmetic(dice, int, dice.roll(MAX_STEPS))?
         self.put(
             message_of(
                 alloc,
@@ -216,7 +230,7 @@ fn generated(alloc: Allocator) ![]u8 {
     var out = List(u8).init(alloc)
     errdefer out.deinit()
     var writer = Writer { out: &mut out }
-    var dice = Dice { state: 0x5eed }
+    var dice = Dice { rng: Rng.seeded(SEED) }
     for index in 0..PROGRAMS { writer.function(&mut dice, index)? }
     Ok(out.leak())
 }
@@ -351,24 +365,30 @@ fn result(op: BinaryOp, int: Small, x: i64, y: i64) i64 {
 
 fn truth(b: bool) i64 { if b { 1 } else { 0 } }
 
-// Analyzes generated function `index` and runs it on the domain; the number of runs that
-// passed a proven obligation.
-fn sound(kit: &Kit, function: &Function, types: &Types, index: usize) !usize {
-    let job = kit.ctx()
-    defer _ = job.finish()
-    defer var flow = FnFlow.build(&job, function, types)?
+// The answer to each obligation of `function`, analyzed in `job` with no summaries of callees.
+fn proofs_of(job: &Ctx, function: &Function, types: &Types) !Proofs {
+    defer var flow = FnFlow.build(job, function, types)?
     defer var buf = Buf.for_file(job.alloc())
-    let (proofs, _) = check(
+    let checked = check(
         NoCallees,
-        &job,
+        job,
         function,
         &flow,
         types,
         &NoCallees.init(),
         job.alloc(),
         &mut buf,
-    )?.into_parts()
-    defer proofs.deinit()
+    )?
+    let (proofs, _) = checked.into_parts()
+    Ok(proofs)
+}
+
+// Analyzes generated function `index` and runs it on the domain; the number of runs that
+// passed a proven obligation.
+fn sound(kit: &Kit, function: &Function, types: &Types, index: usize) !usize {
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var proofs = proofs_of(&job, function, types)?
     let int = small_of(index)
     var proven: usize = 0
     for id in function.obligations().iter() { if proofs.get(id) == .Proven { proven += 1 } }
@@ -398,7 +418,7 @@ test "soundness: no obligation proven in a generated function fails on any input
     defer _ = ctx.finish()
     let text = generated(ctx.alloc())?
     defer var parsed = read(&ctx, &kit, text)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    let types = types_of(&kit, &parsed.defs)
     testing.expect_eq(PROGRAMS, parsed.program.function_count())?
     var proven: usize = 0
     for index in 0..PROGRAMS {
@@ -457,7 +477,7 @@ fn all_proven(alloc: Allocator, n: usize) !usize {
     let ctx = kit.ctx()
     defer _ = ctx.finish()
     defer var parsed = read(&ctx, &kit, padded(ctx.alloc(), n)?)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    let types = types_of(&kit, &parsed.defs)
     let function = parsed.program.function(0) ?? return Err(error.NoFunction)
     proven_count(&kit, function, &types)
 }
@@ -465,19 +485,7 @@ fn all_proven(alloc: Allocator, n: usize) !usize {
 fn proven_count(kit: &Kit, function: &Function, types: &Types) !usize {
     let job = kit.ctx()
     defer _ = job.finish()
-    defer var flow = FnFlow.build(&job, function, types)?
-    defer var buf = Buf.for_file(job.alloc())
-    let (proofs, _) = check(
-        NoCallees,
-        &job,
-        function,
-        &flow,
-        types,
-        &NoCallees.init(),
-        job.alloc(),
-        &mut buf,
-    )?.into_parts()
-    defer proofs.deinit()
+    defer var proofs = proofs_of(&job, function, types)?
     var count: usize = 0
     for id in function.obligations().iter() {
         testing.expect_eq([]u8, "proven", proof_word(proofs.get(id)))?

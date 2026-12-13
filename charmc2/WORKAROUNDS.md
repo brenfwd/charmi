@@ -1,18 +1,15 @@
-# Workarounds for the installed compiler
+# Installed-compiler workarounds
 
-Code of `charmc2/` (and std code written for it) that takes a less natural form because the installed compiler
-(the bootstrap) refuses or mishandles the natural one.  Each limit has a row here, a marker
-`// TODO(workaround/<id>): <what the code does instead>` at every instance, and, once reproduced, a probe
-`charmc2/tests/workarounds/<id>.charmi`: the natural form, whose first line `// refused: CODE` names the code the
-installed compiler gives today.  `./x next lint` (`charmc2/tests/workarounds.py`) compiles every probe and fails
-when one is accepted ("limit <id> is gone: remove its workarounds"), when a marker names a row that does not exist,
-and when a row has no marker or (status `confirmed`) no probe.  Once charmc2 is installed, delete the rows, the
-markers and the probes together.
+Code that should compile but does not on the installed compiler carries `// TODO(workaround/<id>): ...`
+on the line above it.  Each id has a row here and a probe, `tests/workarounds/<id>.charmi`: the natural
+form, refused today.  When a probe compiles, the workaround goes and so do its row and probe.
 
-A probe is a program (`.charmi`) or, where the limit needs the real types, a patch of the real code (`.patch`, with
-`refused: CODE` and `check: FILE` lines before its first `diff`).  A row without a probe fails the lint.
-
-| id | limit of the installed compiler | probe | worked around in | removal condition |
-|---|---|---|---|---|
-| test-type-in-generic | A type of a `*_test.charmi` module given to a generic of a production module as a `comptime` argument: the generic's body gets N0103 for each member it reads through the parameter (`Q.Key`), though the instance is made from test code.  Needs two modules, so no one-file probe: `q/engine.charmi` with `pub fn key_bytes(comptime Q: type) usize { Q.Key.size }`, and `q/toy_test.charmi` with a `Toy` holding `pub const Key = u64` and a test calling `key_bytes(Toy)`. | - | sema/query/toy.charmi: not named `toy_test.charmi`, `expect_calc_runs` and `expect_odd_warnings` are `pub(test)` | `toy.charmi` is `toy_test.charmi` and `./x next check` accepts it. |
-| test-type-satisfies | A private type of a `*_test.charmi` module does not satisfy a production interface through a nested generic (T0301 "is private to its module"); a one-module probe and a two-module probe with one generic did not reproduce it. | - | analysis/ranges/suite.charmi: not named `suite_test.charmi`, `read` is `pub(test)` | `suite.charmi` is `suite_test.charmi` and `./x next check` accepts it. |
+| id | where | what the code does instead | the natural form |
+|---|---|---|---|
+| `noescape-fiber-join` | `jobs.Job.grow_stack_sized` | copies the bytes of `self` and `f` through `memcpy` so the fiber holds no loans, and vouches for `@noescape` itself | spawn `f` on the fiber and join it; a joined fiber keeps nothing (B0103 today) |
+| `scoped-allocator-view` | `jobs.Scope.loans` (`std.thread.Loans.hold`) | `Loans.hold` is a fiber-kind spawn, and jobs checks `F.send` itself | the scoped-thread kind, whose closures may share read-only data holding an `Allocator` view (C0005 today) |
+| `closure-loans-reflection` | `jobs.Job.spawn_future`, `jobs.Scope.spawn_class` | moves each closure through `std.thread.run_owned` or `std.thread.Loans.hold` to get the compiler's spawn checks | a comptime question on the closure type (`F.borrows`), or a `&mut` receiver that keeps the closure's loans |
+| `closure-move-capture` | `jobs.job.owned`, `jobs.job.held_by` | copies the bytes of a free closure that is not copyable instead of moving it out | a closure run once moves its capture out (L0106 today) |
+| `comptime-if-capture` | `jobs.job.owned`, `jobs.job.held_by` | two closures, one per branch of a `comptime if` outside them | one closure whose body has the `comptime if` (N0001 today: the capture is not found) |
+| `test-type-in-generic` | `sema/query/toy.charmi` (`expect_calc_runs`, `expect_odd_warnings`) | the module keeps a production name and its assertions are `pub(test)` | `toy_test.charmi`: a type of a `*_test` module given to a production generic as a `comptime` argument; today the generic's body gets N0103 on each member it reads (`Q.Key`).  Needs a production module and a `_test` module, so no one-file probe: `q/engine.charmi` with `pub fn key_bytes(comptime Q: type) usize { Q.Key.size }` and `q/toy_test.charmi` whose test calls `key_bytes(Toy)` |
+| `test-type-satisfies` | `analysis/ranges/suite.charmi` (`read`, `run_fixture`) | the module keeps a production name and its helpers are `pub(test)` | `suite_test.charmi`; today a type of it fails a production interface through a nested generic (T0301 "is private to its module").  Also met renaming `analysis/borrow/suite.charmi` (`FixtureEnv` against `BorrowEnv`); a one-module probe and a two-module probe with one generic do not reproduce it, so no probe yet |

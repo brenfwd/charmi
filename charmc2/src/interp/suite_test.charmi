@@ -18,8 +18,11 @@ import base.ctx.Ctx
 import base.stop.Stop
 import base.store.Store
 import cir.parse.parse
-import cir.program.Program
 import cir.side.Defers
+import cir.testkit.function_index
+import cir.testkit.index_from
+import cir.testkit.types_of
+import cir.testkit.values
 import cir.types.Types
 import interp.host.Host
 import interp.host.Mode
@@ -32,13 +35,13 @@ import interp.trap.Quotas
 import interp.trap.Trap
 import std.bench
 import std.heap
+import std.mem
 import std.testing
 import targets.target.Target
 import types.classify
 import types.key.ValueId
 import types.kit.Kit
 import types.layout.Layouts
-import types.read.Reader
 import types.text.Printer
 
 const INTS: []u8 = @embed_file("fixtures/ints.cir")
@@ -114,15 +117,6 @@ const Directive = struct {
     expected: []u8,
 }
 
-fn index_of(text: []u8, part: []u8, from: usize) ?usize {
-    var at = from
-    while at + part.len <= text.len {
-        if (text.slice(at, at + part.len) ?? return None) == part { return Some(at) }
-        at += 1
-    }
-    None
-}
-
 fn trimmed(text: []u8) []u8 {
     var lo: usize = 0
     var hi = text.len
@@ -143,9 +137,9 @@ fn number(text: []u8) u64 {
 fn limits(text: []u8, quotas: &mut Quotas) []u8 {
     var rest = trimmed(text)
     loop {
-        let end = index_of(rest, " ", 0) ?? return rest
+        let end = mem.index_of_slice(u8, rest, " ") ?? return rest
         let word = rest.slice(0, end) ?? return rest
-        let eq = index_of(word, "=", 0) ?? return rest
+        let eq = mem.index_of_slice(u8, word, "=") ?? return rest
         let value = number(word.slice(eq + 1, word.len) ?? return rest)
         let key = word.slice(0, eq) ?? return rest
         if key == "steps" {
@@ -184,9 +178,9 @@ fn directive(line: []u8) ?Directive {
     }
     var quotas = Quotas.STANDARD
     let call = limits(body, &mut quotas)
-    let open = index_of(call, " (", 0)?
-    var close = index_of(call, ") = ", open)
-    if close is None { close = index_of(call, ") ! ", open) }
+    let open = mem.index_of_slice(u8, call, " (")?
+    var close = index_from(call, ") = ", open)
+    if close is None { close = index_from(call, ") ! ", open) }
     let end = close?
     Some(Directive {
         mode,
@@ -197,34 +191,6 @@ fn directive(line: []u8) ?Directive {
         args: call.slice(open + 2, end)?,
         expected: trimmed(call.slice(end + 2, call.len)?),
     })
-}
-
-// The function of `program` that `text` names.
-fn function_named(ctx: &Ctx, kit: &Kit, program: &Program, text: []u8) Stop!?ValueId {
-    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
-    let target = reader.read_fn_ref()? ?? return Ok(None)
-    for index in 0..program.function_count() {
-        let function = program.function(index) ?? break
-        if kit.pool.value_key(function.name) is .Fn(found) and found.target == target {
-            return Ok(Some(function.name))
-        }
-    }
-    Ok(None)
-}
-
-// The values `text` lists, separated by commas.
-fn values(ctx: &Ctx, kit: &Kit, text: []u8, out: &mut List(ValueId)) Stop!bool {
-    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
-    loop {
-        while reader.scan.at < text.len and *(text.get(reader.scan.at) ?? &0) == b' ' {
-            reader.scan.at += 1
-        }
-        if reader.scan.at >= text.len { return Ok(true) }
-        out.push(reader.read_value()? ?? return Ok(false))?
-        if reader.scan.at < text.len and *(text.get(reader.scan.at) ?? &0) == b',' {
-            reader.scan.at += 1
-        }
-    }
 }
 
 // Appends `line: `.
@@ -250,10 +216,16 @@ fn outcome_text(
     d: &Directive,
     out: &mut List(u8),
 ) Stop!void {
-    let Some(entry) = function_named(ctx, kit, host.program, d.function)? else {
+    let found = function_index(ctx, kit, host.program, d.function)?
+    let Some(function) = if found is Some(index) {
+        host.program.function(index)
+    } else {
+        None
+    } else {
         out.extend_from_slice("no such function")?
         return Ok()
     }
+    let entry = function.name
     defer var args = List(ValueId).init(ctx.alloc())
     if not values(ctx, kit, d.args, &mut args)? {
         out.extend_from_slice("arguments that are no values")?
@@ -314,7 +286,7 @@ fn run_lines(
     var line: usize = 0
     var start: usize = 0
     while start < text.len {
-        let end = index_of(text, "\n", start) ?? text.len
+        let end = index_from(text, "\n", start) ?? text.len
         line += 1
         if directive(text.slice(start, end) ?? "") is Some(d) {
             // Both texts begin with the line's number, so a difference names its line.
@@ -339,7 +311,7 @@ fn run_lines(
 
 // Runs every directive of the fixture `text`: the number run.  A line whose outcome is not the
 // one written fails the test, showing the line's number and both texts.
-fn check(alloc: Allocator, text: []u8) !usize {
+fn check(alloc: Allocator, text: []u8, lines: usize) !void {
     defer var kit = Kit.init(alloc)?
     // The job that runs the fixture ends before what the host borrows does, so reading the
     // text is a job of its own.
@@ -365,7 +337,7 @@ fn check(alloc: Allocator, text: []u8) !usize {
     }
     let target = Target.init(.X86_64Linux)
     defer let store = Store.init()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    let types = types_of(&kit, &parsed.defs)
     var defers = List(Defers).init(alloc)
     defer defers.drain_into(fn (decisions) { decisions.deinit() })
     for index in 0..parsed.program.function_count() {
@@ -387,42 +359,42 @@ fn check(alloc: Allocator, text: []u8) !usize {
     defer var wrong = List(u8).init(alloc)
     let count = run_lines(&ctx, &kit, types, &host, &target, text, &mut wrong)?
     testing.expect_eq([]u8, "", wrong.as_slice())?
-    Ok(count)
+    testing.expect_eq(lines, count)
 }
 
 test "integers, branches, loops and calls run to the results written" (alloc: Allocator) {
-    testing.expect_eq(31usize, check(alloc, INTS)?)?
+    check(alloc, INTS, 31)?
 }
 
 test "aggregates, pointers, the heap, results and host calls run to the results written" (
     alloc: Allocator,
 ) {
-    testing.expect_eq(50usize, check(alloc, MEMORY)?)?
+    check(alloc, MEMORY, 50)?
 }
 
 test "views call their methods, upcast and read their constants" (alloc: Allocator) {
-    testing.expect_eq(6usize, check(alloc, VIEWS)?)?
+    check(alloc, VIEWS, 6)?
 }
 
 test "enums that number their variants store and convert their discriminants" (alloc: Allocator) {
-    testing.expect_eq(10usize, check(alloc, ENUMS)?)?
+    check(alloc, ENUMS, 10)?
 }
 
 test "vectors compute lane by lane" (alloc: Allocator) {
-    testing.expect_eq(17usize, check(alloc, VECTORS)?)?
+    check(alloc, VECTORS, 17)?
 }
 
 test "a generic call runs the instance the host gives for its compile-time arguments" (
     alloc: Allocator,
 ) {
-    testing.expect_eq(4usize, check(alloc, TEMPLATES)?)?
+    check(alloc, TEMPLATES, 4)?
 }
 
 test "the counting loop of the speed measurement gives its sum" (alloc: Allocator) {
-    testing.expect_eq(1usize, check(alloc, SPIN)?)?
+    check(alloc, SPIN, 1)?
 }
 
 // Five million ops on registers, with reading and decoding the fixture.
 bench "five million steps of a counting loop" {
-    measure { _ = bench.keep(check(heap.page(), SPIN)?) }
+    measure { check(heap.page(), SPIN, 1)? }
 }

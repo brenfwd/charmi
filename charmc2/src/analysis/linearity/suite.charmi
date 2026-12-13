@@ -11,6 +11,11 @@
 // `std.mem.take` on its first argument.
 
 import analysis.flow.flow.FnFlow
+import analysis.flow.testkit.expect_lines
+import analysis.flow.testkit.expectations
+import analysis.flow.testkit.function_path
+import analysis.flow.testkit.nonempty_lines
+import analysis.flow.testkit.read
 import analysis.linearity.env.CallName
 import analysis.linearity.env.NoneAfter
 import analysis.linearity.linearity.check
@@ -21,8 +26,8 @@ import base.sym.Sym
 import cir.func.Function
 import cir.inst.Operand
 import cir.parse.Parsed
-import cir.parse.parse
 import cir.side.Decision
+import cir.testkit.types_of
 import cir.types.Types
 import diag.buf.Buf
 import diag.diagnostic.message_of
@@ -84,12 +89,7 @@ fn env_of(ctx: &Ctx, kit: &Kit, parsed: &Parsed, text: []u8) !FixtureEnv {
     let printer = Printer.init(ctx, &kit.pool, &kit.decls)
     for entry in parsed.program.declared() {
         defer var written = List(u8).init(ctx.alloc())
-        printer.write_value(&mut written, entry.name)?
-        let printed = written.as_slice()
-        // The value prints as `fn t::f: fn(..) ..`: the name is between the keyword and the type.
-        let named = printed.slice(0, mem.index_of_slice(u8, printed, ": ") ?? printed.len)
-            ?? printed
-        let full = if begins(named, "fn ") { named.slice(3, named.len) ?? named } else { named }
+        let full = function_path(&printer, entry.name, &mut written)?
         let last = mem.last_index_of_slice(u8, full, "::") ?? 0
         let name = ctx.symbols.intern(full.slice(last + 2, full.len) ?? full)?
         var first: ?TypeId = None
@@ -105,12 +105,12 @@ fn env_of(ctx: &Ctx, kit: &Kit, parsed: &Parsed, text: []u8) !FixtureEnv {
 
 // True when `text` has the line `prefix` followed by the function `name` (written `@name`).
 fn directive(text: []u8, prefix: []u8, name: []u8) bool {
-    let bare = if begins(name, "@") { name.slice(1, name.len) ?? name } else { name }
+    let bare = if mem.starts_with(name, "@") { name.slice(1, name.len) ?? name } else { name }
     for line in str.split(text, b'\n') {
-        if not begins(line, prefix) { continue }
+        if not mem.starts_with(line, prefix) { continue }
         let rest = line.slice(prefix.len, line.len) ?? continue
         if rest.len == bare.len + 1 and
-            begins(rest, "@") and
+            mem.starts_with(rest, "@") and
             rest.slice(1, rest.len) == Some(bare) {
             return true
         }
@@ -118,31 +118,8 @@ fn directive(text: []u8, prefix: []u8, name: []u8) bool {
     false
 }
 
-const EXPECT: []u8 = "// expect "
 // The expectation that runs the function under the linear pre-check.
 const PRECHECK: []u8 = "precheck"
-
-fn begins(line: []u8, prefix: []u8) bool { line.slice(0, prefix.len) == Some(prefix) }
-
-// The `// expect` lines before each `fn` line of `text`, per function, without the prefix.
-fn expectations(alloc: Allocator, text: []u8) ![][][]u8 {
-    var all = List([][]u8).init(alloc)
-    errdefer all.deinit()
-    var first: usize = 0
-    defer var pending = List([]u8).init(alloc)
-    for line in str.split(text, b'\n') {
-        if begins(line, EXPECT) {
-            pending.push(line.slice(EXPECT.len, line.len) ?? "")?
-        } else if begins(line, "fn @") {
-            var group = List([]u8).init(alloc)
-            errdefer group.deinit()
-            for at in first..pending.len() { group.push(*(pending.get(at) ?? continue))? }
-            first = pending.len()
-            all.push(group.leak())?
-        }
-    }
-    Ok(all.leak())
-}
 
 // What the analysis of `function` reports, in the form of the `// expect` lines.
 fn analyzed(
@@ -182,12 +159,12 @@ fn analyzed(
 }
 
 // Runs every function of the fixture `text` and compares with its expectations.
-fn run_fixture(alloc: Allocator, text: []u8) !void {
+pub(test) fn run_fixture(alloc: Allocator, text: []u8) !void {
     defer var kit = Kit.init(alloc)?
     let ctx = kit.ctx()
     defer _ = ctx.finish()
     defer var parsed = read(&ctx, &kit, text)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
+    let types = types_of(&kit, &parsed.defs)
     let env = env_of(&ctx, &kit, &parsed, text)?
     let expected = expectations(ctx.alloc(), text)?
     testing.expect_eq(expected.len, parsed.program.function_count())?
@@ -199,7 +176,7 @@ fn run_fixture(alloc: Allocator, text: []u8) !void {
 }
 
 // Analyzes function `index` in a job of its own and compares what it reports with `wanted`.
-fn compare(
+pub(test) fn compare(
     kit: &Kit,
     function: &Function,
     types: &Types,
@@ -218,38 +195,10 @@ fn compare(
         analyzed(&job, function, &flow, types, env, options, &mut buf, &mut report)?
     }
     defer var found = List([]u8).init(job.alloc())
-    for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { found.push(line)? } }
-    defer var sorted = List([]u8).init(job.alloc())
-    for line in wanted { if line != PRECHECK { sorted.push(line)? } }
-    found.sort_with(fn (a, b) { *a < *b })?
-    sorted.sort_with(fn (a, b) { *a < *b })?
-    testing.expect_eq(
-        []u8,
-        joined(job.alloc(), index, &sorted)?,
-        joined(job.alloc(), index, &found)?,
-    )?
-}
-
-// The lines of function `index`, one text.
-fn joined(alloc: Allocator, index: usize, lines: &List([]u8)) ![]u8 {
-    var text = List(u8).init(alloc)
-    errdefer text.deinit()
-    text.extend_from_slice(message_of(alloc, fmt("function {}:\n", index).to_string(alloc)))?
-    for line in lines.as_slice() {
-        text.extend_from_slice(line)?
-        text.push(b'\n')?
-    }
-    Ok(text.leak())
-}
-
-fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
-    match parse(ctx, &kit.pool, &kit.decls, text) {
-        Ok(parsed) => Ok(parsed),
-        Err(e) => {
-            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
-            Err(error.Refused)
-        },
-    }
+    nonempty_lines(report.as_slice(), &mut found)?
+    defer var expected = List([]u8).init(job.alloc())
+    for line in wanted { if line != PRECHECK { expected.push(line)? } }
+    expect_lines(job.alloc(), index, expected.as_slice(), found.as_slice())
 }
 
 test "the rules of 4.1-4.3, function by function" (alloc: Allocator) { run_fixture(alloc, RULES)? }

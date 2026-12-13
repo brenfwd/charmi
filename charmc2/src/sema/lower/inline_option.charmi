@@ -1,0 +1,221 @@
+// sema.lower.inline_option: the built-in methods of `?T`, `E!T` and the hand-back `(E, B)!T`
+// that call a function.
+//
+// Exports, each imported by name (`import sema.lower.inline_option.option_map`): `option_map`,
+// `option_ok_or`, `option_consume`, `result_map`, `or_dispose`, `or_else_back`.
+//
+// Each is a `switch_case` on the receiver's place with one block per case and a join; the
+// receiver is consumed, so a linear one is `destructure`d in every block after its payload moved.
+// The function argument is evaluated before the switch (a closure moved is moved in the one
+// block that calls it), as the other arguments are.
+//
+//   map            `Some(x)` -> `Some(f(x))`; `None` -> `None`.  On a result `map` changes the `Ok`
+//                  payload, `map_err` the `Err` payload, the other side is passed through
+//   ok_or(e)       `Some(x)` -> `Ok(x)`; `None` -> `Err(e)`, `e` evaluated before the switch
+//   ok_or_else(f)  as `ok_or`, `f()` called in the `None` block
+//   consume(f)     `Some(x)` -> `f(x)`; `None` -> nothing
+//   or_dispose     `Err((e, b))` -> the call of the deinit callee on `b` (the second argument; a
+//                  free `b` has none and is dropped), then `Err(e)`
+//   or_else_back   `Err((e, b))` -> `f(b)`, then `Err(e)`
+
+import cir.ids.BlockId
+import cir.ids.PlaceId
+import cir.inst.Callee
+import cir.inst.Operand
+import sema.lower.expr
+import sema.lower.inline
+import sema.lower.inline_kit as kit
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Dst
+import sema.lower.lowerer.Lowerer
+import sema.tt.ids.NodeId
+import types.key.ERR_CASE
+import types.key.NONE_CASE
+import types.key.OK_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.VOID
+
+// The receiver of a method that consumes it: its place, its type and the place of the result.
+const BlockPair = struct {
+    first: BlockId,
+    second: BlockId,
+}
+
+const Receiver = struct {
+    of: PlaceId,
+    ty: TypeId,
+}
+
+fn receiver(l: &mut Lowerer, args: []NodeId) Deep!Receiver {
+    let node = kit.arg(l, args, 0)?
+    Ok(Receiver { of: inline.place_of_operand(l, node)?, ty: inline.receiver_type(l, args) })
+}
+
+fn option_payload(l: &Lowerer, ty: TypeId) Deep!TypeId {
+    let .Option(payload) = l.types.key(ty) else {
+        return Err(l.bug("lower: an option method whose type is no option"))
+    }
+    Ok(payload)
+}
+
+fn result_sides(l: &Lowerer, ty: TypeId) Deep!(TypeId, TypeId) {
+    let .ErrorUnion(sides) = l.types.key(ty) else {
+        return Err(l.bug("lower: a result method whose type is no result"))
+    }
+    Ok((sides.ok, sides.err))
+}
+
+// The two blocks of a two-case switch and the join: the first case's, the second's and the join.
+fn two_blocks(l: &mut Lowerer, n: NodeId, r: Receiver) Deep!(BlockPair, BlockId) {
+    let (first, second, join) = (l.block()?, l.block()?, l.block()?)
+    inline.switch_option(l, n, r.of, first, second)?
+    Ok((BlockPair { first, second }, join))
+}
+
+/// `o.map(f)`.
+pub fn option_map(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let r = receiver(l, args)?
+    let f = expr.operand(l, kit.arg(l, args, 1)?)?
+    let at = expr.dst_place(l, n, dst)?
+    let result = l.tree.ty(n)
+    let (blocks, join) = two_blocks(l, n, r)?
+    l.open(blocks.first)?
+    let x = kit.payload_value(l, n, r.of, r.ty, SOME_CASE)?
+    let mapped = kit.call_value(l, n, .Indirect(f), l.one(x)?, option_payload(l, result)?)?
+    kit.build_case(l, n, at, result, SOME_CASE, mapped)?
+    inline.destructure(l, r.of, r.ty, n)?
+    l.goto(join, None)?
+    l.open(blocks.second)?
+    inline.destructure(l, r.of, r.ty, n)?
+    kit.build_case(l, n, at, result, NONE_CASE, Operand.Const(l.void_value()?))?
+    l.goto(join, None)?
+    l.open(join)?
+    Ok()
+}
+
+/// `o.ok_or(e)`, `o.ok_or_else(f)`.
+pub fn option_ok_or(l: &mut Lowerer, n: NodeId, args: []NodeId, lazy: bool, dst: Dst) Deep!void {
+    let r = receiver(l, args)?
+    let other = expr.operand(l, kit.arg(l, args, 1)?)?
+    let at = expr.dst_place(l, n, dst)?
+    let result = l.tree.ty(n)
+    let (blocks, join) = two_blocks(l, n, r)?
+    l.open(blocks.first)?
+    let x = kit.payload_value(l, n, r.of, r.ty, SOME_CASE)?
+    kit.build_case(l, n, at, result, OK_CASE, x)?
+    inline.destructure(l, r.of, r.ty, n)?
+    l.goto(join, None)?
+    l.open(blocks.second)?
+    inline.destructure(l, r.of, r.ty, n)?
+    let error = if lazy {
+        kit.call_value(l, n, .Indirect(other), &[], result_sides(l, result)?.1)?
+    } else {
+        other
+    }
+    kit.build_case(l, n, at, result, ERR_CASE, error)?
+    l.goto(join, None)?
+    l.open(join)?
+    Ok()
+}
+
+/// `o.consume(f)`.
+pub fn option_consume(l: &mut Lowerer, n: NodeId, args: []NodeId) Deep!void {
+    let r = receiver(l, args)?
+    let f = expr.operand(l, kit.arg(l, args, 1)?)?
+    let (blocks, join) = two_blocks(l, n, r)?
+    l.open(blocks.first)?
+    let x = kit.payload_value(l, n, r.of, r.ty, SOME_CASE)?
+    _ = kit.call_value(l, n, .Indirect(f), l.one(x)?, VOID)?
+    inline.destructure(l, r.of, r.ty, n)?
+    l.goto(join, None)?
+    l.open(blocks.second)?
+    inline.destructure(l, r.of, r.ty, n)?
+    l.goto(join, None)?
+    l.open(join)?
+    Ok()
+}
+
+/// `r.map(f)` (`on_ok`) or `r.map_err(f)`.
+pub fn result_map(l: &mut Lowerer, n: NodeId, args: []NodeId, on_ok: bool, dst: Dst) Deep!void {
+    let r = receiver(l, args)?
+    let f = expr.operand(l, kit.arg(l, args, 1)?)?
+    let at = expr.dst_place(l, n, dst)?
+    let result = l.tree.ty(n)
+    let (ok_type, err_type) = result_sides(l, result)?
+    let (blocks, join) = two_blocks(l, n, r)?
+    let cases = [OK_CASE, ERR_CASE]
+    let targets = [blocks.first, blocks.second]
+    for side in 0..2 {
+        l.open(targets[side])?
+        var value = kit.payload_value(l, n, r.of, r.ty, cases[side])?
+        if (side == 0) == on_ok {
+            let mapped_type = if side == 0 { ok_type } else { err_type }
+            value = kit.call_value(l, n, .Indirect(f), l.one(value)?, mapped_type)?
+        }
+        kit.build_case(l, n, at, result, cases[side], value)?
+        inline.destructure(l, r.of, r.ty, n)?
+        l.goto(join, None)?
+    }
+    l.open(join)?
+    Ok()
+}
+
+/// `r.or_dispose()`: `args` are the receiver and, for a linear hand-back part, its deinit.
+pub fn or_dispose(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    hand_back(l, n, args, None, dst)
+}
+
+/// `r.or_else_back(f)`.
+pub fn or_else_back(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    hand_back(l, n, args, Some(kit.arg(l, args, 1)?), dst)
+}
+
+// The result of a hand-back with the part taken back handed to `back`: the function node of
+// `or_else_back`, else the deinit callee among `args` or, for a free part, nothing.
+fn hand_back(l: &mut Lowerer, n: NodeId, args: []NodeId, function: ?NodeId, dst: Dst) Deep!void {
+    let r = receiver(l, args)?
+    let back = function ?? if args.get(1) is Some(deinit) { Some(*deinit) } else { None }
+    let callee = if back is Some(node) { Some(callee_of(l, node)?) } else { None }
+    let at = expr.dst_place(l, n, dst)?
+    let result = l.tree.ty(n)
+    let (blocks, join) = two_blocks(l, n, r)?
+    l.open(blocks.first)?
+    let x = kit.payload_value(l, n, r.of, r.ty, OK_CASE)?
+    kit.build_case(l, n, at, result, OK_CASE, x)?
+    inline.destructure(l, r.of, r.ty, n)?
+    l.goto(join, None)?
+    l.open(blocks.second)?
+    let error = err_part(l, r, 0)?
+    let held = err_part(l, r, 1)?
+    if callee is Some(function) {
+        _ = kit.call_value(l, n, function, l.one(held)?, VOID)?
+    } else if l.types.is_linear(l.ctx, err_type(l, r, 1)?)? {
+        return Err(l.bug("lower: or_dispose of a linear part without its deinit"))
+    }
+    kit.build_case(l, n, at, result, ERR_CASE, error)?
+    inline.destructure(l, r.of, r.ty, n)?
+    l.goto(join, None)?
+    l.open(join)?
+    Ok()
+}
+
+// The type of part `index` of the hand-back's `Err` payload.
+fn err_type(l: &Lowerer, r: Receiver, index: u32) Deep!TypeId {
+    Ok(l.types.payload_type(l.ctx, r.ty, ERR_CASE, index)? ?? return Err(kit.missing(l)))
+}
+
+// Part `index` of the hand-back's `Err` payload `(E, B)`, read.
+fn err_part(l: &mut Lowerer, r: Receiver, index: u32) Deep!Operand {
+    let ty = err_type(l, r, index)?
+    let held = l.project(r.of, .Payload(ERR_CASE, index))?
+    Ok(l.read(held, ty)?)
+}
+
+// What calls `node`: the function it is when constant, else the function value it gives.
+fn callee_of(l: &mut Lowerer, node: NodeId) Deep!Callee {
+    if l.tree.node(node) is .Const(c) and l.types.pool.value_key(c.value) is .Fn(_) {
+        return Ok(Callee.Direct(c.value))
+    }
+    Ok(Callee.Indirect(expr.operand(l, node)?))
+}

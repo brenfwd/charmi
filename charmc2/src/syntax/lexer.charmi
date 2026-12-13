@@ -21,6 +21,9 @@
 // - A UTF-8 byte order mark at the start of the file is skipped like spacing.
 
 import diag.codes.Code
+import std.mem
+import std.str.parse
+import std.str.utf8
 import std.testing
 import syntax.token.TokenKind
 import syntax.token.keyword
@@ -81,12 +84,15 @@ fn is_hex(c: u8) bool { is_digit(c) or (c >= b'a' and c <= b'f') or (c >= b'A' a
 
 fn is_space(c: u8) bool { c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' }
 
-fn is_continuation(c: u8) bool { c >= 0x80 and c <= 0xBF }
-
 fn narrow(i: usize) u32 { i.truncate(u32) }
 
 fn token(kind: TokenKind, start: usize, end: usize) Lexed {
     Lexed { kind, start: narrow(start), end: narrow(end), line_start: false, fault: None }
+}
+
+// A token of a kind whose text is always the same, at `start`.
+fn fixed(kind: TokenKind, start: usize) Lexed {
+    token(kind, start, start + (kind.fixed_text() ?? "").len)
 }
 
 fn faulty(kind: TokenKind, start: usize, end: usize, fault: Fault) Lexed {
@@ -121,24 +127,13 @@ fn fault_quoting(code: Code, lo: usize, hi: usize, message: []u8, tail: []u8) Fa
     }
 }
 
-// True when `second` may follow the lead byte `lead` of a three- or four-byte sequence: the
-// ranges that exclude overlong forms, surrogates and code points past U+10FFFF.
-fn is_second_byte(lead: u8, second: u8) bool {
-    let low: u8 = if lead == 0xE0 { 0xA0 } else if lead == 0xF0 { 0x90 } else { 0x80 }
-    let high: u8 = if lead == 0xED { 0x9F } else if lead == 0xF4 { 0x8F } else { 0xBF }
-    second >= low and second <= high
-}
+/// The first byte that is not ASCII: it and every byte above it belong to a longer UTF-8 sequence.
+pub(package) const FIRST_NON_ASCII: u8 = 0x80
 
-// The length of the UTF-8 sequence at `i`; 0 when the bytes there are not one.
+// The length of the UTF-8 sequence at `i`; 0 when the bytes there are not one (an overlong form,
+// a surrogate, a code point past U+10FFFF, or a sequence cut short).
 fn utf8_len(bytes: []u8, i: usize) usize {
-    let lead = at(bytes, i)
-    let second = at(bytes, i + 1)
-    if lead < 0x80 { return 1 }
-    if lead < 0xC2 or lead > 0xF4 { return 0 }
-    if lead <= 0xDF { return if is_continuation(second) { 2 } else { 0 } }
-    if not is_second_byte(lead, second) or not is_continuation(at(bytes, i + 2)) { return 0 }
-    if lead <= 0xEF { return 3 }
-    if is_continuation(at(bytes, i + 3)) { 4 } else { 0 }
+    if utf8.decode(bytes, i) is Some((_, len)) { len } else { 0 }
 }
 
 fn bad_utf8(i: usize) Fault { fault_at(.InvalidCharacter, i, i + 1, "invalid UTF-8", "") }
@@ -153,8 +148,8 @@ const LineRest = struct {
 // The byte order mark, U+FEFF in UTF-8.
 const BOM: []u8 = "\u{FEFF}"
 
-// The length of the byte order mark `bytes` starts with: 3, or 0 when it has none.
-fn bom_len(bytes: []u8) usize { if bytes.slice(0, 3) == Some(BOM) { 3 } else { 0 } }
+// The length of the byte order mark `bytes` starts with: 3 bytes, or 0 when it has none.
+fn bom_len(bytes: []u8) usize { if bytes.slice(0, BOM.len) == Some(BOM) { BOM.len } else { 0 } }
 
 fn line_rest(bytes: []u8, from: usize) LineRest {
     var i = from
@@ -162,7 +157,7 @@ fn line_rest(bytes: []u8, from: usize) LineRest {
     while i < bytes.len {
         let c = bytes[i]
         if c == b'\n' { break }
-        if c < 0x80 {
+        if c < FIRST_NON_ASCII {
             i += 1
         } else {
             let n = utf8_len(bytes, i)
@@ -219,7 +214,7 @@ fn scan_token(bytes: []u8, start: usize, after_dot: bool) Lexed {
     let c = bytes[start]
     if is_ident_start(c) { return word(bytes, start) }
     if is_digit(c) { return number(bytes, start, after_dot) }
-    if c >= 0x80 { return non_ascii(bytes, start) }
+    if c >= FIRST_NON_ASCII { return non_ascii(bytes, start) }
     match c {
         b'"' => string(bytes, start),
         b'\'' => char_literal(bytes, start, start + 1, false),
@@ -262,11 +257,16 @@ fn backslash(bytes: []u8, start: usize) Lexed {
     lexed
 }
 
+// The signs that start a unit symbol: the micro sign U+00B5 and the Greek small mu U+03BC.
+const MICRO_SIGNS: [2][]u8 = ["\u{B5}", "\u{3BC}"]
+
 fn non_ascii(bytes: []u8, start: usize) Lexed {
-    let lead = at(bytes, start)
-    let second = at(bytes, start + 1)
-    let is_micro = (lead == 0xC2 and second == 0xB5) or (lead == 0xCE and second == 0xBC)
-    if is_micro { return token(.Ident, start, ident_end(bytes, start + 2)) }
+    let rest = bytes.slice(start, bytes.len) ?? ""
+    for micro in &MICRO_SIGNS {
+        if mem.starts_with(rest, micro) {
+            return token(.Ident, start, ident_end(bytes, start + micro.len))
+        }
+    }
     let n = utf8_len(bytes, start)
     if n == 0 { return faulty(.Invalid, start, start + 1, bad_utf8(start)) }
     faulty(
@@ -306,45 +306,54 @@ fn escape_at(bytes: []u8, i: usize, wide: bool) Escape {
     }
 }
 
-fn hex_value(c: u8) u32 {
-    if is_digit(c) { return (c - b'0') as u32 }
-    if c >= b'a' and c <= b'f' { return (c - b'a') as u32 + 10 }
-    if c >= b'A' and c <= b'F' { return (c - b'A') as u32 + 10 }
-    0
-}
+const HEX_RADIX: u32 = 16
+
+// The value of the hexadecimal digit `c`; 0 for another byte.
+fn hex_value(c: u8) u32 { parse.digit_value(c as u32, HEX_RADIX) ?? 0 }
+
+// An escape `\xHH`: its length, and where its high digit is.
+const HEX_ESCAPE_LEN: usize = 4
+const HEX_HIGH_AT: usize = 2
 
 fn hex_escape(bytes: []u8, i: usize, wide: bool) Escape {
-    let high = at(bytes, i + 2)
-    let low = at(bytes, i + 3)
+    let high = at(bytes, i + HEX_HIGH_AT)
+    let low = at(bytes, i + HEX_HIGH_AT + 1)
     if not (is_hex(high) and is_hex(low)) {
-        return bad_escape(i, i + 2, "`\\x` takes two hexadecimal digits", ESCAPE_HELP)
+        return bad_escape(i, i + HEX_HIGH_AT, "`\\x` takes two hexadecimal digits", ESCAPE_HELP)
     }
-    if hex_value(high) > 7 and not wide {
+    let value = hex_value(high) * HEX_RADIX + hex_value(low)
+    if value >= (FIRST_NON_ASCII as u32) and not wide {
         return bad_escape(
             i,
-            i + 4,
+            i + HEX_ESCAPE_LEN,
             "`\\x` above `\\x7f` is not one character",
             "write it as `\\u{..}`",
         )
     }
-    Escape { end: i + 4, fault: None }
+    Escape { end: i + HEX_ESCAPE_LEN, fault: None }
 }
+
+// What opens an escape `\u{XXXX}`, and the most digits it takes.
+const UNICODE_OPEN: []u8 = "\\u{"
+const MAX_SCALAR_DIGITS: usize = 6
 
 fn unicode_escape(bytes: []u8, i: usize) Escape {
     if at(bytes, i + 2) != b'{' {
         return bad_escape(i, i + 2, "`\\u` is written `\\u{XXXX}`", ESCAPE_HELP)
     }
-    var j = i + 3
+    let first = i + UNICODE_OPEN.len
+    var j = first
     var value: u32 = 0
-    while j < bytes.len and is_hex(bytes[j]) and j < i + 9 {
-        value = value * 16 + hex_value(bytes[j])
+    while j < bytes.len and is_hex(bytes[j]) and j < first + MAX_SCALAR_DIGITS {
+        value = value * HEX_RADIX + hex_value(bytes[j])
         j += 1
     }
-    if j == i + 3 or at(bytes, j) != b'}' {
+    if j == first or at(bytes, j) != b'}' {
         return bad_escape(i, j, "`\\u{..}` takes one to six hexadecimal digits", ESCAPE_HELP)
     }
-    let is_scalar = value <= 0x10FFFF and not (value >= 0xD800 and value <= 0xDFFF)
-    if not is_scalar { return bad_escape(i, j + 1, "`\\u{..}` is not a Unicode scalar value", "") }
+    if not utf8.is_scalar(value) {
+        return bad_escape(i, j + 1, "`\\u{..}` is not a Unicode scalar value", "")
+    }
     Escape { end: j + 1, fault: None }
 }
 
@@ -363,7 +372,7 @@ fn string(bytes: []u8, start: usize) Lexed {
             let escape = escape_at(bytes, i, false)
             if fault is None { fault = escape.fault }
             i = escape.end
-        } else if c < 0x80 {
+        } else if c < FIRST_NON_ASCII {
             i += 1
         } else {
             let n = utf8_len(bytes, i)
@@ -597,7 +606,7 @@ fn arithmetic(
     let second = at(bytes, start + 1)
     if second == b'=' { return token(assign, start, start + 2) }
     if second != b'%' { return token(plain, start, start + 1) }
-    if at(bytes, start + 2) == b'=' { return token(wrapping_assign, start, start + 3) }
+    if at(bytes, start + 2) == b'=' { return fixed(wrapping_assign, start) }
     token(wrapping, start, start + 2)
 }
 
@@ -613,15 +622,15 @@ fn shift(
     let second = at(bytes, start + 1)
     if second == b'=' { return token(or_equal, start, start + 2) }
     if second != c { return token(plain, start, start + 1) }
-    if at(bytes, start + 2) == b'=' { return token(assign, start, start + 3) }
+    if at(bytes, start + 2) == b'=' { return fixed(assign, start) }
     token(shifted, start, start + 2)
 }
 
 fn dots(bytes: []u8, start: usize) Lexed {
     if at(bytes, start + 1) != b'.' { return token(.Dot, start, start + 1) }
     let third = at(bytes, start + 2)
-    if third == b'.' { return token(.Ellipsis, start, start + 3) }
-    if third == b'=' { return token(.DotDotEq, start, start + 3) }
+    if third == b'.' { return fixed(.Ellipsis, start) }
+    if third == b'=' { return fixed(.DotDotEq, start) }
     token(.DotDot, start, start + 2)
 }
 
@@ -892,6 +901,10 @@ pub const Comment = struct {
     pub is_doc: bool,
 }
 
+// A doc comment starts with three slashes; four or more make a plain comment (a rule).
+const DOC_START: []u8 = "///"
+const RULE_START: []u8 = "////"
+
 /// The comments in a gap between tokens, in order.
 pub const Comments = struct {
     bytes: []u8,
@@ -912,16 +925,20 @@ pub const Comments = struct {
         var hi = line_rest(self.bytes, lo).end
         if hi > lo and at(self.bytes, hi - 1) == b'\r' { hi -= 1 }
         self.at = if hi > lo { hi } else { lo + 1 }
-        let is_doc = at(self.bytes, lo + 2) == b'/' and at(self.bytes, lo + 3) != b'/'
+        let text = self.bytes.slice(lo, hi) ?? ""
+        let is_doc = mem.starts_with(text, DOC_START) and not mem.starts_with(text, RULE_START)
         Some(Comment { lo: narrow(lo), hi: narrow(hi), is_doc })
     }
 }
 
-// The kinds of the tokens of `source`, `Eof` excluded; stops after 64.
+// The most tokens the test helpers scan.
+const MAX_TEST_TOKENS: usize = 64
+
+// The kinds of the tokens of `source`, `Eof` excluded; stops after `MAX_TEST_TOKENS`.
 fn kinds_of(source: []u8, out: &mut List(TokenKind)) AllocError!void {
     var from: u32 = 0
     var after_dot = false
-    for _ in 0..64 {
+    for _ in 0..MAX_TEST_TOKENS {
         let lexed = scan(source, from, after_dot)
         if lexed.kind == .Eof { break }
         out.push(lexed.kind)?
@@ -943,7 +960,7 @@ fn expect_kinds(alloc: Allocator, source: []u8, want: []TokenKind) !void {
 
 fn fault_code(source: []u8) ?Code {
     var from: u32 = 0
-    for _ in 0..64 {
+    for _ in 0..MAX_TEST_TOKENS {
         let lexed = scan(source, from, false)
         if lexed.fault is Some(fault) { return Some(fault.code) }
         if lexed.kind == .Eof { break }
