@@ -1,0 +1,112 @@
+// std.llvm.lld: lld, LLVM's linker, run in this process (spec 8.1 step 9).
+//
+// One call, `link`, over the C function of std/llvm/lld.cpp, which wraps `lld::lldMain` (lld has
+// no C interface of its own; Zig's zig_llvm.cpp and rustc's rustc_llvm wrap it the same way).
+// The program must link the static LLVM entry's lld archives and that file's object: the words
+// `tools/llvm_config.py --link static` prints have both.  lld keeps global state while it links,
+// so calls from several threads run one after the other.
+
+import std.collections.List
+import std.llvm.heavy
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+
+/// Which of lld's linkers runs.
+pub const Flavor = enum {
+    /// `ld.lld`: ELF executables and libraries.
+    Elf,
+    /// `ld64.lld`: Mach-O.
+    MachO,
+    /// `wasm-ld`: WebAssembly modules.
+    Wasm,
+}
+
+/// Why lld did not run.
+pub const LldError = enum {
+    /// An argument holds a NUL byte, which no C argument can.
+    BadArgument,
+    /// An earlier link in this process crashed inside lld, whose state is then lost: a new
+    /// process must link.
+    CannotRunAgain,
+    /// Out of memory, in Charmi or in the copy of lld's output.
+    @from(AllocError) OutOfMemory,
+}
+
+// The results of `charmi_std_lld_link` (std/llvm/lld.cpp).
+const LINKED: i32 = 0
+const FAILED: i32 = 1
+const CANNOT_RUN_AGAIN: i32 = 2
+
+extern "c" {
+    // lld's deepest work without link-time optimization (symbol resolution, relocation
+    // scanning, writing) stays far below LLVM's code generation, whose measured peak
+    // std.llvm.heavy's 2 MiB covers.
+    @stack_hint(2097152)
+    fn charmi_std_lld_link(
+        flavor: i32,
+        args: *u8,
+        args_len: usize,
+        out: *mut ?*mut u8,
+        out_len: *mut usize,
+        err: *mut ?*mut u8,
+        err_len: *mut usize,
+    ) i32
+}
+
+/// Links with lld's `flavor` linker and the arguments `args` (without the program name), as the
+/// command `ld.lld ARGS..` (`ld64.lld`, `wasm-ld`) would.  What lld prints is appended to `out`
+/// and `err`; `alloc` holds the arguments while lld runs.  True when the output was written;
+/// false when lld reported an error (in `err`).
+pub fn link(
+    alloc: Allocator,
+    flavor: Flavor,
+    args: [][]u8,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) LldError!bool {
+    var packed = List(u8).init(alloc)
+    defer packed.deinit()
+    for arg in args {
+        if mem.index_of(u8, arg, 0) is Some(_) { return Err(.BadArgument) }
+        packed.extend_from_slice(arg)?
+        packed.push(0)?
+    }
+    var out_ptr: ?*mut u8 = None
+    var err_ptr: ?*mut u8 = None
+    var out_len: usize = 0
+    var err_len: usize = 0
+    // SAFETY: `packed` is live for the call and every argument in it ends with a NUL; lld writes
+    // the four results, two buffers of the C library's malloc and their lengths.
+    let status = unsafe {
+        charmi_std_lld_link(
+            flavor as i32,
+            packed.as_slice().ptr,
+            packed.len(),
+            &mut out_ptr as *mut ?*mut u8,
+            &mut out_len as *mut usize,
+            &mut err_ptr as *mut ?*mut u8,
+            &mut err_len as *mut usize,
+        )
+    }
+    let kept_out = take(out_ptr, out_len, out)
+    let kept_err = take(err_ptr, err_len, err)
+    kept_out?
+    kept_err?
+    match status {
+        LINKED => Ok(true),
+        FAILED => Ok(false),
+        CANNOT_RUN_AGAIN => Err(.CannotRunAgain),
+        _ => Err(.BadArgument),
+    }
+}
+
+// Appends the `len` bytes at `p`, a buffer of the C library's malloc, to `to` and frees it.
+fn take(p: ?*mut u8, len: usize, to: &mut List(u8)) AllocError!void {
+    let Some(buffer) = p else { return Ok() }
+    // SAFETY: lld's shim allocated `len` bytes at `buffer` and gave them to the caller.
+    let kept = to.extend_from_slice(unsafe { mem.from_raw_parts(u8, buffer as *u8, len) })
+    // SAFETY: as above; nothing reads the buffer after this.
+    unsafe { heavy.free(buffer) }
+    kept
+}

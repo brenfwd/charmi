@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 
-from xcli.build import find_fast_charmc
+from xcli.build import find_fast_charmc, llvm_link_words
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "charmc2")
@@ -52,7 +52,8 @@ def cmd_check(argv: list[str]) -> int:
     A test build of one file checks only that file's program, so it can miss errors the package shows.
     `test` does not build `bench` blocks, so `bench --list` (which builds them without running) runs beside it."""
     charmc = find_fast_charmc()
-    steps = [[charmc, "test", "--no-run", *argv], [charmc, "bench", "--list", *argv]]
+    llvm = llvm_link_words()
+    steps = [[charmc, "test", "--no-run", *llvm, *argv], [charmc, "bench", "--list", *llvm, *argv]]
     jobs = [subprocess.Popen(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True) for step in steps]
     status = 0
@@ -65,7 +66,7 @@ def cmd_check(argv: list[str]) -> int:
 
 def cmd_build(argv: list[str]) -> int:
     os.makedirs(OUT_DIR, exist_ok=True)
-    return run([find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *argv], cwd=PACKAGE)
+    return run([find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words(), *argv], cwd=PACKAGE)
 
 
 def source_dir(arg: str) -> str:
@@ -96,13 +97,15 @@ def read_text(path: str) -> str:
 
 def cmd_test(argv: list[str]) -> int:
     charmc = find_fast_charmc()
+    # backend/llvm calls LLVM through std.llvm, which links it statically (tools/llvm_config.py).
+    llvm = llvm_link_words()
     if not argv:
-        return run([charmc, "test"], cwd=PACKAGE)
+        return run([charmc, "test", *llvm], cwd=PACKAGE)
     files = [f for d in argv for f in test_files(source_dir(d))]
     if not files:
         print("0 tests (no `test` block in " + ", ".join(argv) + ")")
         return 0
-    return run([charmc, "test", *files], cwd=PACKAGE)
+    return run([charmc, "test", *llvm, *files], cwd=PACKAGE)
 
 
 def cmd_fmt(argv: list[str]) -> int:
