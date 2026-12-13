@@ -1,8 +1,8 @@
 // types.display: the spelling of types and compile-time values that diagnostics show.
 //
 // Exports, each imported by name (`import types.display.Display`): `Display` (writes the
-// spelling), `Sites` (the callback that says where a closure was written) with `Site`, and
-// `SiteTable`, an answerer filled by hand.
+// spelling), `Sites` (the callback that answers what the spelling needs to know about
+// declarations) with `Site` and `ProductName`, and `SiteTable`, an answerer filled by hand.
 //
 // The spelling is what a person reads in a message; it is not a text form (it does not read
 // back, and two types may share it).  It is the language's own notation:
@@ -22,6 +22,10 @@
 // - A type declared in a function is written without the function (`Row`, not `load.Row`).
 // - A unit of measure is its name without its modules (`Meters`), unless another type of the
 //   program has the same last name.
+// - A product of units is the alias that names it (`Newtons`, `Speed`), or the symbols it was
+//   written with in the module the message is about (`f64 in m/s`), or its factors in the order
+//   their units are declared: `Meters*Kilograms/Seconds^2`, `1/Seconds`,
+//   `Meters/(Seconds*Kilograms)`.
 // - A value, as an argument of an instance, is written without its type: `2`, `-0.5`, `true`,
 //   `"text"` (a `[]u8`; bytes outside ASCII as they are), `[1, 2]`, `(1, true)`,
 //   `Point { x: 1, y: -2 }`, `Some(3)`, `Lit(-3)`, `&Point { x: 1, y: 2 }`, a type, a
@@ -50,6 +54,7 @@ import types.facts.Nominals
 import types.key.AggregateValue
 import types.key.CaseValue
 import types.key.F32
+import types.key.Factor
 import types.key.FloatValue
 import types.key.FnKey
 import types.key.FnRef
@@ -61,6 +66,7 @@ import types.key.SOME_CASE
 import types.key.SliceValue
 import types.key.TypeId
 import types.key.U8
+import types.key.UnitsKey
 import types.key.ValueId
 import types.kit.Kit
 import types.layout.Layouts
@@ -70,6 +76,7 @@ import types.read_defs.read_defs
 import types.text.Defs
 import types.text.code_word
 import types.text.int_word
+import types.text.power_size
 import types.text.push_limbs
 import types.text.push_number
 import types.text.view_word
@@ -84,6 +91,17 @@ pub const Site = struct {
     pub column: u32,
 }
 
+/// How a product of units is named in a message.
+pub const ProductName = enum {
+    /// By the `const` alias that names it: one of the module the message is about, else one
+    /// declared beside its base units.
+    Alias(DeclId),
+    /// As the module the message is about wrote it with SI symbols: the text (`f64 in m/s`).
+    Written([]u8),
+    /// By its factors: nothing names it.
+    Factors,
+}
+
 /// The callback that answers what display asks about declarations beyond their paths.
 pub const Sites = interface {
     /// The place of the closure expression that `closure` declares.  A declaration the answerer
@@ -96,6 +114,14 @@ pub const Sites = interface {
     /// True when no other type of the program has the last name of the unit of measure `unit`:
     /// it is then written without its modules.
     fn has_unique_name(self: &Self, ctx: &Ctx, unit: DeclId) Stop!bool
+
+    /// How the product of units `product` is named in a message about the module `home` (3,
+    /// "Unit types", "SI symbols").
+    fn product_name(self: &Self, ctx: &Ctx, product: TypeId, home: ?DeclId) Stop!ProductName
+
+    /// The place of the unit `unit` among the units of the program in the order they are
+    /// declared: the factors of a product are written in rising order.
+    fn unit_rank(self: &Self, ctx: &Ctx, unit: DeclId) Stop!u64
 }
 
 /// Answers held in memory: `put` each closure, function and shared name, then pass `&table`
@@ -104,22 +130,29 @@ pub const SiteTable = linear struct {
     sites: Map(DeclId, Site),
     functions: Set(DeclId),
     shared_names: Set(DeclId),
+    products: Map(TypeId, ProductName),
+    ranks: Map(DeclId, u64),
 
-    /// An empty table: no closure, no function, every name unique.
+    /// An empty table: no closure, no function, every name unique, no product named, every
+    /// unit of rank 0.
     pub fn init(alloc: Allocator) SiteTable {
         SiteTable {
             sites: Map(DeclId, Site).init(alloc),
             functions: Set(DeclId).init(alloc),
             shared_names: Set(DeclId).init(alloc),
+            products: Map(TypeId, ProductName).init(alloc),
+            ranks: Map(DeclId, u64).init(alloc),
         }
     }
 
     /// Frees the table.  The file names are the caller's.
     pub fn deinit(self: SiteTable) void {
-        let SiteTable { sites, functions, shared_names } = self
+        let SiteTable { sites, functions, shared_names, products, ranks } = self
         sites.deinit()
         functions.deinit()
         shared_names.deinit()
+        products.deinit()
+        ranks.deinit()
     }
 
     /// Records that `closure` was written at `site`.
@@ -140,6 +173,18 @@ pub const SiteTable = linear struct {
         Ok()
     }
 
+    /// Records how the product of units `product` is named, in every module.
+    pub fn put_product(self: &mut SiteTable, product: TypeId, name: ProductName) Stop!void {
+        _ = self.products.insert(product, name)?
+        Ok()
+    }
+
+    /// Records the place of `unit` among the declared units.
+    pub fn put_rank(self: &mut SiteTable, unit: DeclId, rank: u64) Stop!void {
+        _ = self.ranks.insert(unit, rank)?
+        Ok()
+    }
+
     /// The site `put` recorded for `closure`; a `Bug` for a closure never recorded.
     pub fn closure_site(self: &SiteTable, ctx: &Ctx, closure: DeclId) Stop!Site {
         Ok(
@@ -152,6 +197,24 @@ pub const SiteTable = linear struct {
     pub fn is_function(self: &SiteTable, ctx: &Ctx, decl: DeclId) Stop!bool {
         ctx.check()?
         Ok(self.functions.contains(&decl))
+    }
+
+    /// What `put_product` recorded for `product`, whatever `home` is; `Factors` otherwise.
+    pub fn product_name(
+        self: &SiteTable,
+        ctx: &Ctx,
+        product: TypeId,
+        home: ?DeclId,
+    ) Stop!ProductName {
+        ctx.check()?
+        _ = home
+        Ok(if self.products.get(&product) is Some(name) { *name } else { .Factors })
+    }
+
+    /// What `put_rank` recorded for `unit`; 0 otherwise.
+    pub fn unit_rank(self: &SiteTable, ctx: &Ctx, unit: DeclId) Stop!u64 {
+        ctx.check()?
+        Ok(*(self.ranks.get(&unit) ?? &0))
     }
 
     /// False when `put_shared_name` recorded `unit`.
@@ -376,6 +439,29 @@ pub const Display = struct {
                 .Type(view.iface),
             ])?,
             .Nominal(nominal) => self.plan_nominal(plan, ty, &nominal)?,
+            .Units(units) => self.plan_units(plan, ty, &units)?,
+        }
+        Ok()
+    }
+
+    // A product of units: by the name the sites give it, or by its factors.
+    fn plan_units(self: &Display, plan: &mut List(Piece), ty: TypeId, units: &UnitsKey) Stop!void {
+        match self.sites.product_name(self.ctx, ty, self.home)? {
+            .Alias(decl) => plan.push(.Path(decl, .OfUnit))?,
+            .Written(text) => plan.push(.Text(text))?,
+            .Factors => {
+                defer var ranked = List(Ranked).init(self.ctx.alloc())
+                for factor in units.factors {
+                    let .Nominal(unit) = self.pool.type_key(factor.unit) else {
+                        return Err(self.ctx.bug("types.display: a unit that is no nominal type"))
+                    }
+                    let rank = self.sites.unit_rank(self.ctx, unit.decl)?
+                    ranked.push(Ranked { rank, factor })?
+                }
+                // A stable sort: units of one rank stay in the order of the key.
+                ranked.sort_with(fn (a, b) { a.rank < b.rank })?
+                plan_factors(plan, ranked.as_slice())?
+            },
         }
         Ok()
     }
@@ -783,6 +869,47 @@ fn plan_range(plan: &mut List(Piece), range: &RangeKey) AllocError!void {
     ])
 }
 
+// A factor of a product and the place of its unit among the declared units.
+const Ranked = struct {
+    rank: u64,
+    factor: Factor,
+}
+
+// `A*B^2/(C*D)`: the factors of positive power, then after `/` those of negative power, in
+// parentheses when they are several; `1` when no power is positive.
+fn plan_factors(plan: &mut List(Piece), ranked: []Ranked) AllocError!void {
+    var above: usize = 0
+    var below: usize = 0
+    for entry in ranked {
+        if entry.factor.power < 0 { below += 1 } else { above += 1 }
+    }
+    if above == 0 { plan.push(.Text("1"))? }
+    plan_side(plan, ranked, false, "")?
+    if below == 0 { return Ok() }
+    plan.push(.Text(if below > 1 { "/(" } else { "/" }))?
+    plan_side(plan, ranked, true, if below > 1 { ")" } else { "" })
+}
+
+// The factors of `ranked` whose power is negative (`is_below`) or positive, joined by `*`, each
+// with the size of its power when that is not 1; then `close`.
+fn plan_side(
+    plan: &mut List(Piece),
+    ranked: []Ranked,
+    is_below: bool,
+    close: []u8,
+) AllocError!void {
+    var written: usize = 0
+    for entry in ranked {
+        if (entry.factor.power < 0) != is_below { continue }
+        if written > 0 { plan.push(.Text("*"))? }
+        written += 1
+        plan.push(.Type(entry.factor.unit))?
+        let size = power_size(entry.factor.power)
+        if size != 1 { plan.extend_from_slice(&[.Text("^"), .Number(size)])? }
+    }
+    plan.push(.Text(close))
+}
+
 fn plan_tuple_type(plan: &mut List(Piece), elems: []TypeId) AllocError!void {
     plan.push(.Text("("))?
     for (index, elem) in elems.enumerate() {
@@ -846,13 +973,24 @@ fn parse_site(text: []u8) ?([]u8, Site) {
     Some((text.slice(0, equals)?, site))
 }
 
-// The spelling of the type that `text` spells in the text form, in `out`.
-fn spell(kit: &Kit, display: &Display, ctx: &Ctx, text: []u8, out: &mut List(u8)) Stop!void {
+// `PATH = NUMBER`: the text of a unit's path and its rank.
+fn parse_rank(text: []u8) ?([]u8, u64) {
+    let equals = mem.find_bytes(text, " = ")?
+    Some((text.slice(0, equals)?, str.parse_uint(text.slice(equals + 3, text.len)?, 10)?))
+}
+
+// The type that all of `text` spells in the text form.
+fn type_of(kit: &Kit, ctx: &Ctx, text: []u8) Stop!TypeId {
     var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
     let ty = reader.read_type()? ?? return Err(ctx.bug("a fixture's type was refused"))
     if reader.scan.at != text.len { return Err(ctx.bug("a fixture's type has text after it")) }
+    Ok(ty)
+}
+
+// The spelling of the type that `text` spells in the text form, in `out`.
+fn spell(kit: &Kit, display: &Display, ctx: &Ctx, text: []u8, out: &mut List(u8)) Stop!void {
     out.clear()
-    display.write_type(out, ty)
+    display.write_type(out, type_of(kit, ctx, text)?)
 }
 
 // Spells every shape of the fixture and collects in `wrong` those not spelled as it says.
@@ -878,6 +1016,21 @@ fn check_shapes(
             sites.put_function(path_of(kit, ctx, rest)?)?
         } else if mem.starts_with(u8, line, "same ") {
             sites.put_shared_name(path_of(kit, ctx, rest)?)?
+        } else if mem.starts_with(u8, line, "rank ") {
+            let (unit, rank) = parse_rank(rest)
+                ?? return Err(ctx.bug("a fixture's rank is not `PATH = NUMBER`"))
+            sites.put_rank(path_of(kit, ctx, unit)?, rank)?
+        } else if mem.starts_with(u8, line, "name ") {
+            let equals = mem.find_bytes(rest, " = ")
+                ?? return Err(ctx.bug("a fixture's name is not `TYPE = NAME`"))
+            let product = type_of(kit, ctx, rest.slice(0, equals) ?? "")?
+            let name = rest.slice(equals + 3, rest.len) ?? ""
+            let named: ProductName = if mem.find_bytes(name, " in ") is Some(_) {
+                .Written(name)
+            } else {
+                .Alias(path_of(kit, ctx, name)?)
+            }
+            sites.put_product(product, named)?
         } else if mem.starts_with(u8, line, "site ") {
             let (closure, site) = parse_site(rest)
                 ?? return Err(ctx.bug("a fixture's site is not `PATH = FILE:LINE:COLUMN`"))

@@ -65,6 +65,7 @@ import types.key.DynKey
 import types.key.ErrorUnionKey
 import types.key.F32
 import types.key.F64
+import types.key.Factor
 import types.key.FloatValue
 import types.key.FnKey
 import types.key.FnRef
@@ -95,6 +96,7 @@ import types.key.U128
 import types.key.U64
 import types.key.U8
 import types.key.USIZE
+import types.key.UnitsKey
 import types.key.VOID
 import types.key.ValueId
 import types.key.ValueKey
@@ -161,13 +163,60 @@ pub const Pool = linear struct {
     /// The id of the type `key`, interned when it is new.  A key that is no type (an empty tuple, a
     /// vector of 3 lanes, a range of a float, a view of a struct) is a `Bug`.
     pub fn intern_type(self: &Pool, ctx: &Ctx, decls: &Decls, key: TypeKey) Stop!TypeId {
+        if key is .Units(units) { return self.intern_units(ctx, decls, &units) }
         self.check_type(ctx, &key)?
-        let entry = self.settle(&encode_type(&key))?
+        self.intern_checked(decls, &key)
+    }
+
+    // The id of the product of units `written`, or of the type it comes to: the factors of one
+    // unit are multiplied together, a unit to the power 0 is left out, what is left is put in
+    // the order of the units' stable hashes; no factor left is the number type, one of power 1
+    // is that unit.
+    fn intern_units(self: &Pool, ctx: &Ctx, decls: &Decls, written: &UnitsKey) Stop!TypeId {
+        let number = self.type_key(written.number)
+        if not (number is .Int(_) or number is .Float(_)) {
+            return Err(ctx.bug("a product of units over a type that is no number"))
+        }
+        defer var merged = List(Factor).init(ctx.alloc())
+        for factor in written.factors {
+            if not self.is_distinct(factor.unit) {
+                return Err(ctx.bug("a factor of a product of units that is no distinct type"))
+            }
+            let Some(at) = merged.position(fn |factor| (have: &Factor) bool {
+                have.unit == factor.unit
+            }) else {
+                merged.push(factor)?
+                continue
+            }
+            let have = merged.get_mut(at) ?? continue
+            have.power = have.power.checked_add(factor.power)
+                ?? return Err(ctx.bug("a power of a unit that does not fit 32 bits"))
+        }
+        defer var factors = List(Factor).init(ctx.alloc())
+        for factor in merged.as_slice() {
+            if factor.power != 0 { factors.push(factor)? }
+        }
+        factors.sort_with(fn |self| (a, b) {
+            self.stable_hash(a.unit).precedes(&self.stable_hash(b.unit))
+        })?
+        let kept = factors.as_slice()
+        if kept.len == 0 { return Ok(written.number) }
+        if kept.len == 1 and kept[0].power == 1 { return Ok(kept[0].unit) }
+        self.intern_checked(decls, &.Units(UnitsKey { number: written.number, factors: kept }))
+    }
+
+    fn is_distinct(self: &Pool, ty: TypeId) bool {
+        if self.type_key(ty) is .Nominal(nominal) { nominal.kind == .Distinct } else { false }
+    }
+
+    // Interns a key that is a type in its one stored form.
+    fn intern_checked(self: &Pool, decls: &Decls, key: &TypeKey) Stop!TypeId {
+        let entry = self.settle(&encode_type(key))?
         let hash = entry.hash()
         if self.types.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
             return Ok(id)
         }
-        self.keep(TypeId, &self.types, entry, hash, self.hash_type(Some(decls), &key))
+        self.keep(TypeId, &self.types, entry, hash, self.hash_type(Some(decls), key))
     }
 
     /// What the type `id` is.  Its runs are the pool's and live as long as it.
@@ -348,6 +397,7 @@ pub const Pool = linear struct {
                 .Values(items) => .Values(self.store.keep(ValueId, items)?),
                 .Bytes(bytes) => .Bytes(self.store.keep_bytes(bytes)?),
                 .Words(words) => .Words(self.store.keep(u64, words)?),
+                .Factors(items) => .Factors(self.store.keep(Factor, items)?),
             },
         )
     }
@@ -398,7 +448,7 @@ pub const Pool = linear struct {
                 .Array(_) |
                 .Option(_) |
                 .ErrorUnion(_) => {},
-            .Fn(_) | .Nominal(_) => {},
+            .Fn(_) | .Nominal(_) | .Units(_) => {},
         }
         Ok()
     }
@@ -482,7 +532,7 @@ pub const Pool = linear struct {
                 self.feed_type(&mut h, array.of)
                 h.update_u64(array.len)
             },
-            .Tuple(_) | .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) => {
+            .Tuple(_) | .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) | .Units(_) => {
                 self.feed_composite(&mut h, decls, key)
             },
             .Option(of) => self.feed_type(&mut h, of),
@@ -528,6 +578,14 @@ pub const Pool = linear struct {
                 h.update_u8(nominal.kind as u8)
                 h.update_fingerprint(paths.fingerprint(nominal.decl))
                 self.feed_values(h, nominal.args)
+            },
+            .Units(units) => {
+                self.feed_type(h, units.number)
+                h.update_u64(units.factors.len as u64)
+                for factor in units.factors {
+                    self.feed_type(h, factor.unit)
+                    h.update_u32(factor.power.bit_cast(u32))
+                }
             },
             .Bool |
                 .Void |
@@ -1174,4 +1232,75 @@ test "many workers interning overlapping keys yield the entries one worker yield
     for id in shared.pool.types.ids().iter() {
         expect seen.contains(&shared.pool.stable_hash(id).hash())
     }
+}
+
+// A unit of measure of the tests: the distinct type that the path `path` declares.
+fn unit(kit: &Kit, ctx: &Ctx, path: []u8) Stop!TypeId {
+    let decl = kit.decls.parse_path(path, &kit.symbols)? ?? return Err(.Bug)
+    kit.pool.intern_type(ctx, &kit.decls, .Nominal(NominalKey { kind: .Distinct, decl, args: &[] }))
+}
+
+fn product(kit: &Kit, ctx: &Ctx, number: TypeId, factors: []Factor) Stop!TypeId {
+    kit.pool.intern_type(ctx, &kit.decls, .Units(UnitsKey { number, factors }))
+}
+
+// Whether a product of units is one type however its factors are written, and comes to the
+// number type or to a unit when that is all that is left.
+fn products_are_canonical(kit: &Kit, ctx: &Ctx) Stop!bool {
+    let meters = unit(kit, ctx, "std.units::Meters")?
+    let seconds = unit(kit, ctx, "std.units::Seconds")?
+    let per = Factor { unit: seconds, power: -1 }
+    let speed = product(kit, ctx, F64, &[Factor { unit: meters, power: 1 }, per])?
+    let turned = product(kit, ctx, F64, &[per, Factor { unit: meters, power: 1 }])?
+    let merged = product(kit, ctx, F64, &[
+        Factor { unit: meters, power: 2 },
+        per,
+        Factor { unit: meters, power: -1 },
+    ])?
+    let cancelled = product(kit, ctx, F64, &[
+        Factor { unit: meters, power: 1 },
+        Factor { unit: meters, power: -1 },
+    ])?
+    let alone = product(kit, ctx, F64, &[
+        Factor { unit: seconds, power: 0 },
+        Factor { unit: meters, power: 1 },
+    ])?
+    let area = product(kit, ctx, F64, &[Factor { unit: meters, power: 2 }])?
+    let .Units(read) = kit.pool.type_key(speed) else { return Ok(false) }
+    let .Units(square) = kit.pool.type_key(area) else { return Ok(false) }
+    Ok(
+        speed == turned and
+            speed == merged and
+            cancelled == F64 and
+            alone == meters and
+            area != meters and
+            square.factors == &[Factor { unit: meters, power: 2 }] and
+            product(kit, ctx, I64, &[Factor { unit: meters, power: 1 }, per])? != speed and
+            read.number == F64 and
+            read.factors.len == 2 and
+            kit.pool
+                .stable_hash(read.factors[0].unit)
+                .precedes(&kit.pool.stable_hash(read.factors[1].unit)),
+    )
+}
+
+test "a product of units is one type however it is written; nothing left is the number, one unit is that unit" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let canonical = products_are_canonical(&kit, &ctx)
+    expect ctx.finish() is None
+    expect canonical?
+}
+
+test "a product of units over no number, or of a factor that is no distinct type, is a bug" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let per_byte = [Factor { unit: U8, power: -1 }]
+    expect refused_type(&kit, .Units(UnitsKey { number: BOOL, factors: &[] })) ==
+        Some("a product of units over a type that is no number")
+    expect refused_type(&kit, .Units(UnitsKey { number: F64, factors: &per_byte })) ==
+        Some("a factor of a product of units that is no distinct type")
 }
