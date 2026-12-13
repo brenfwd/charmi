@@ -1,0 +1,356 @@
+// backend.abi.place: what the conventions share while they assign the pieces of one call.
+//
+// Exports, each imported by name (`import backend.abi.place.Builder`): `Builder`, `Call`,
+// `Extras`, `Kind`, `scalar_ext`, `eightbyte_kind`, `eightbyte_bytes`, `chunk_bytes`,
+// `round8`, `align_up`, `vector_bytes`.
+//
+// A convention module reads a `Call` (the class of every argument and of the result) and puts
+// pieces into a `Builder`: the result's first (a result in memory may take integer argument 0),
+// then each argument's, closing one run per argument.  The builder hands out registers in order
+// and slots of the stack area at their alignment.
+
+import backend.abi.parts.Conv
+import backend.abi.parts.Part
+import backend.abi.shape.Buffer
+import backend.abi.shape.CallShape
+import backend.abi.shape.Ext
+import backend.abi.shape.Piece
+import backend.abi.shape.Run
+import base.ctx.Ctx
+import base.stop.Stop
+import base.store.Store
+import targets.target.CAbi
+import targets.target.Target
+import types.abi.AbiClass
+import types.abi.Aggregate
+import types.abi.Scalar
+import types.layout.VectorParts
+
+/// The classes of a call's values, and what else a convention reads.
+pub const Call = struct {
+    /// The class of each argument.
+    pub params: []AbiClass,
+    pub result: AbiClass,
+    /// How many arguments are named, for a call of a variadic C function.
+    pub fixed: ?u32,
+    pub target: &Target,
+
+    /// Whether the argument `index` is one of the variadic arguments.
+    pub fn is_variadic(self: &Call, index: usize) bool {
+        if self.fixed is Some(named) { index >= (named as usize) } else { false }
+    }
+}
+
+/// What a convention decides beside the pieces.
+pub const Extras = struct {
+    pub result_pointer: ?Part,
+    pub float_registers: ?u8,
+    pub buffer: ?Buffer,
+
+    pub const NONE: Extras = Extras { result_pointer: None, float_registers: None, buffer: None }
+}
+
+/// The register kind an eightbyte of an aggregate travels in.
+pub const Kind = enum { Int, Float }
+
+/// The pieces of one call while they are assigned.
+pub const Builder = struct {
+    ctx: &Ctx,
+    params: List(Piece),
+    result: List(Piece),
+    runs: List(Run),
+    /// The next free integer and float argument registers.
+    pub ints: u32,
+    pub floats: u32,
+    /// How many of each the convention has; `u32.MAX` where they do not run out (wasm32).
+    pub int_limit: u32,
+    pub float_limit: u32,
+    /// wasm32: integer and float parts share one numbering, the parameter's index.
+    shared: bool,
+    result_ints: u32,
+    result_floats: u32,
+    /// The next free byte of the stack area (or of wasm32's variadic buffer), and the largest
+    /// slot alignment in it.
+    pub stack: u32,
+    pub stack_align: u32,
+    run_start: u32,
+
+    /// A builder with `int_limit` integer and `float_limit` float argument registers.
+    pub fn init(ctx: &Ctx, int_limit: u32, float_limit: u32, shared: bool) Builder {
+        Builder {
+            ctx,
+            params: List(Piece).init(ctx.alloc()),
+            result: List(Piece).init(ctx.alloc()),
+            runs: List(Run).init(ctx.alloc()),
+            ints: 0,
+            floats: 0,
+            int_limit,
+            float_limit,
+            shared,
+            result_ints: 0,
+            result_floats: 0,
+            stack: 0,
+            stack_align: 1,
+            run_start: 0,
+        }
+    }
+
+    /// Frees the lists; the shape `finish` made holds copies.
+    pub fn deinit(self: Builder) void {
+        let Builder { params, result, runs, .. } = self
+        params.deinit()
+        result.deinit()
+        runs.deinit()
+    }
+
+    /// The next integer register is an even one (AAPCS64's rule for 16-byte values).
+    pub fn align_pair(self: &mut Builder) void { self.ints += self.ints % 2 }
+
+    /// No integer register is free any more (AAPCS64: NGRN = 8).
+    pub fn give_up_ints(self: &mut Builder) void { self.ints = self.int_limit }
+
+    /// No float register is free any more (AAPCS64: NSRN = 8).
+    pub fn give_up_floats(self: &mut Builder) void { self.floats = self.float_limit }
+
+    /// Takes the next integer register for a part of its own; its number.
+    pub fn take_int(self: &mut Builder) Stop!u8 {
+        let k = self.ints
+        self.ints += 1
+        self.number(k)
+    }
+
+    /// Whether `count` more integer registers are free.
+    pub fn has_ints(self: &Builder, count: u32) bool {
+        self.ints.saturating_add(count) <= self.int_limit
+    }
+
+    /// Whether `count` more float registers are free.
+    pub fn has_floats(self: &Builder, count: u32) bool {
+        self.floats.saturating_add(count) <= self.float_limit
+    }
+
+    /// The bytes `offset..offset + bytes` of the argument in the next integer register.
+    pub fn int(self: &mut Builder, offset: u32, bytes: u32, ext: Ext) Stop!void {
+        let k = self.ints
+        self.ints += 1
+        self.push(Part.Int(self.number(k)?), offset, bytes, ext)
+    }
+
+    /// The bytes `offset..offset + bytes` of the argument in the next float register.
+    pub fn float(self: &mut Builder, offset: u32, bytes: u32) Stop!void {
+        let k = if self.shared { self.ints } else { self.floats }
+        if self.shared { self.ints += 1 } else { self.floats += 1 }
+        self.push(Part.Float(self.number(k)?), offset, bytes, .None)
+    }
+
+    /// The bytes `offset..offset + bytes` of the argument in the next stack slot of `size`
+    /// bytes aligned to `align`.
+    pub fn slot(
+        self: &mut Builder,
+        offset: u32,
+        bytes: u32,
+        ext: Ext,
+        size: u32,
+        align: u32,
+    ) Stop!void {
+        let at = self.take_slot(size, align)
+        self.params.push(Piece {
+            part: .Stack(at),
+            offset,
+            bytes,
+            slot_size: size,
+            slot_align: align.truncate(u8),
+            ext,
+            copy: false,
+        })?
+        Ok()
+    }
+
+    /// The address of a copy of the argument (of `size` bytes) in the next integer register,
+    /// or, when none is free, in a stack slot of `pointer` bytes.
+    pub fn by_copy(self: &mut Builder, size: u32, pointer: u32) Stop!void {
+        if not self.has_ints(1) { return self.by_copy_on_stack(size, pointer) }
+        let k = self.take_int()?
+        self.push_copy(Part.Int(k), size, 0)
+    }
+
+    /// The address of a copy of the argument in the stack slot `pointer` bytes wide.
+    pub fn by_copy_on_stack(self: &mut Builder, size: u32, pointer: u32) Stop!void {
+        let at = self.take_slot(pointer, pointer)
+        self.push_copy(Part.Stack(at), size, pointer)
+    }
+
+    fn push_copy(self: &mut Builder, part: Part, size: u32, slot_size: u32) Stop!void {
+        self.params.push(Piece {
+            part,
+            offset: 0,
+            bytes: size,
+            slot_size,
+            slot_align: slot_size.truncate(u8),
+            ext: .None,
+            copy: true,
+        })?
+        Ok()
+    }
+
+    /// The bytes `offset..offset + bytes` of the result in the next integer result register.
+    pub fn result_int(self: &mut Builder, offset: u32, bytes: u32, ext: Ext) Stop!void {
+        let k = self.result_ints
+        self.result_ints += 1
+        self.push_result(Part.Int(self.number(k)?), offset, bytes, ext)
+    }
+
+    /// The bytes `offset..offset + bytes` of the result in the next float result register.
+    pub fn result_float(self: &mut Builder, offset: u32, bytes: u32) Stop!void {
+        let k = if self.shared { self.result_ints } else { self.result_floats }
+        if self.shared { self.result_ints += 1 } else { self.result_floats += 1 }
+        self.push_result(Part.Float(self.number(k)?), offset, bytes, .None)
+    }
+
+    /// The result travels in memory: its address in integer argument 0, which it takes.
+    pub fn result_in_memory(self: &mut Builder) Stop!Part {
+        self.result.clear()
+        let k = self.ints
+        self.ints += 1
+        Ok(Part.Int(self.number(k)?))
+    }
+
+    /// Ends the pieces of one argument.
+    pub fn close(self: &mut Builder) Stop!void {
+        let end = self.params.len().truncate(u32)
+        self.runs.push(Run { start: self.run_start, len: end - self.run_start })?
+        self.run_start = end
+        Ok()
+    }
+
+    /// The shape, its slices kept in `store`.
+    pub fn finish(
+        self: &Builder,
+        store: &Store,
+        conv: Conv,
+        variadic: bool,
+        extras: Extras,
+    ) Stop!CallShape {
+        defer var pieces = List(Piece).init(self.ctx.alloc())
+        pieces.extend_from_slice(self.params.as_slice())?
+        pieces.extend_from_slice(self.result.as_slice())?
+        let start = self.params.len().truncate(u32)
+        let in_buffer = extras.buffer is Some(_)
+        Ok(CallShape {
+            conv,
+            pieces: store.keep(Piece, pieces.as_slice())?,
+            params: store.keep(Run, self.runs.as_slice())?,
+            result: Run { start, len: self.result.len().truncate(u32) },
+            result_pointer: extras.result_pointer,
+            stack_bytes: if in_buffer { 0 } else { self.stack },
+            variadic,
+            float_registers: extras.float_registers,
+            buffer: extras.buffer,
+        })
+    }
+
+    // The offset of a new slot of `size` bytes aligned to `align`.
+    fn take_slot(self: &mut Builder, size: u32, align: u32) u32 {
+        let at = align_up(self.stack, align)
+        self.stack = at + size
+        self.stack_align = self.stack_align.max(align)
+        at
+    }
+
+    fn push(self: &mut Builder, part: Part, offset: u32, bytes: u32, ext: Ext) Stop!void {
+        self.params.push(Piece {
+            part,
+            offset,
+            bytes,
+            slot_size: 0,
+            slot_align: 0,
+            ext,
+            copy: false
+        })?
+        Ok()
+    }
+
+    fn push_result(self: &mut Builder, part: Part, offset: u32, bytes: u32, ext: Ext) Stop!void {
+        self.result.push(Piece {
+            part,
+            offset,
+            bytes,
+            slot_size: 0,
+            slot_align: 0,
+            ext,
+            copy: false
+        })?
+        Ok()
+    }
+
+    // A register number as a part holds it.
+    fn number(self: &Builder, k: u32) Stop!u8 {
+        let number = u8.try_from(k)
+            ?? return Err(self.ctx.unimplemented("abi: a call of more than 255 parameters"))
+        Ok(number)
+    }
+}
+
+/// How the C convention of `abi` extends the integer `scalar` (System V 3.2.3, Apple's arm64
+/// document, the WebAssembly C ABI; AAPCS64 leaves the upper bits unspecified).
+pub fn scalar_ext(abi: CAbi, scalar: Scalar) Ext {
+    let extends = match abi {
+        .SysV64 | .AppleArm64 | .WasmC => true,
+        .Aapcs64 => false,
+    }
+    if not extends { return .None }
+    match scalar {
+        .Bool => .Zero,
+        .Int(.I8) | .Int(.I16) => .Sign,
+        .Int(.U8) | .Int(.U16) => .Zero,
+        .Int(_) | .Float(_) | .Pointer => .None,
+    }
+}
+
+/// The kind of register the eightbyte `index` of `aggregate` travels in under Charmi's rule:
+/// a float register when every leaf in it is a float that lies wholly inside it.
+pub fn eightbyte_kind(aggregate: &Aggregate, index: u32) Kind {
+    let start = index * 8
+    let leaves = aggregate.leaves ?? return .Int
+    var any = false
+    for leaf in leaves {
+        if leaf.offset >= start + 8 or leaf.offset + leaf.bytes <= start { continue }
+        let inside = leaf.offset >= start and leaf.offset + leaf.bytes <= start + 8
+        if not inside or not (leaf.kind is .Scalar(.Float(_))) { return .Int }
+        any = true
+    }
+    if any { .Float } else { .Int }
+}
+
+/// The bytes the eightbyte `index` of `aggregate` carries under System V as clang passes it: the
+/// size of a leaf that is alone at its start, else the rest of the aggregate, at most 8.
+pub fn eightbyte_bytes(aggregate: &Aggregate, index: u32) u32 {
+    let start = index * 8
+    let rest = chunk_bytes(aggregate.size, index)
+    let leaves = aggregate.leaves ?? return rest
+    var count: u32 = 0
+    var alone: u32 = 0
+    for leaf in leaves {
+        if leaf.offset >= start + 8 or leaf.offset + leaf.bytes <= start { continue }
+        count += 1
+        if leaf.offset == start { alone = leaf.bytes.min(8) }
+    }
+    if count == 1 and alone > 0 { alone } else { rest }
+}
+
+/// The bytes of a value of `size` bytes from `index * 8` on, at most 8.
+pub fn chunk_bytes(size: u64, index: u32) u32 {
+    let rest = size - (index as u64) * 8
+    rest.min(8).truncate(u32)
+}
+
+/// `size` rounded up to a multiple of 8.
+pub fn round8(size: u64) u32 { align_up(size.truncate(u32), 8) }
+
+/// `value` rounded up to a multiple of `align`, a power of two.
+pub fn align_up(value: u32, align: u32) u32 { (value + align - 1) & ~(align - 1) }
+
+/// The size of a vector.
+pub fn vector_bytes(target: &Target, vector: VectorParts) u32 {
+    if target.vector_layout(vector.lane, vector.lanes) is Some(layout) { layout.size } else { 0 }
+}

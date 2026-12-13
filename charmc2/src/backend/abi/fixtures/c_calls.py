@@ -117,6 +117,7 @@ class Defs:
 
     def c_type(self, ty: str, param: bool) -> str:
         """The C spelling of a type of the text form."""
+        ty = re.sub(r"^(union|enum) ", "", ty)
         if ty.startswith("?"):
             return self.c_type(ty[1:], param)
         if ty.startswith("*"):
@@ -148,6 +149,7 @@ class Defs:
         return found if found and 1 <= found[1] <= 4 else None
 
     def _floats(self, ty: str) -> tuple[str, int] | None:
+        ty = re.sub(r"^(union|enum) ", "", ty)
         count = re.match(r"^\[(\d+)\](.*)$", ty)
         if count:
             inner = self._floats(count.group(2))
@@ -686,6 +688,10 @@ def extensions(ir: str, name: str) -> tuple[dict[int, str], str]:
     if not body:
         raise SystemExit(f"c_calls: no IR for call_{name}")
     loads = dict(re.findall(rf"(%\w+) = load \w+, ptr @{name}_a(\d+)", body.group(1)))
+    # A `bool` is loaded as a byte and narrowed: follow the value through its conversions.
+    for found in re.finditer(r"(%\w+) = (?:trunc|zext|sext|icmp ne|and)(?: nuw| nsw)* \w+ (%\w+)", body.group(1)):
+        if found.group(2) in loads:
+            loads[found.group(1)] = loads[found.group(2)]
     found = re.search(rf"call ([^@]*)@{name}\((.*)\)", body.group(1))
     if not found:
         return {}, ""
@@ -708,6 +714,7 @@ class Facts:
             self.sizes[found.group(1)] = (int(found.group(2)), int(found.group(3)))
 
     def size_align(self, ty: str) -> tuple[int, int]:
+        ty = re.sub(r"^(union|enum) ", "", ty)
         if ty.startswith("c::"):
             return self.sizes[ty[3:]]
         if ty.startswith(("*", "?", 'extern "c"')):
@@ -721,6 +728,7 @@ class Facts:
 
     def slot(self, ty: str, variadic: bool, pointer: bool) -> tuple[int, int]:
         """The size and alignment of the stack slot of a part, by the platform documents' rule."""
+        ty = re.sub(r"^(union|enum) ", "", ty)
         size, align = (self.pointer, self.pointer) if pointer else self.size_align(ty)
         round8 = (size + 7) // 8 * 8
         hfa = None if pointer else self.defs.float_members(ty)

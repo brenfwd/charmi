@@ -1,0 +1,81 @@
+// backend.abi.classify: where every part of a call travels.
+//
+// Exports, each imported by name (`import backend.abi.classify.classify`): `classify`.
+//
+// The conventions are in their modules: `backend.abi.sysv` (System V x86-64),
+// `backend.abi.aapcs` (AAPCS64 and Apple arm64), `backend.abi.wasm` (the WebAssembly C ABI)
+// for the C convention, `backend.abi.own` for Charmi's.  Each is a pure function of the types
+// of the call and the target.
+
+import backend.abi.aapcs.AAPCS_FLOATS
+import backend.abi.aapcs.AAPCS_INTS
+import backend.abi.aapcs.aapcs
+import backend.abi.own.own
+import backend.abi.place.Builder
+import backend.abi.place.Call
+import backend.abi.shape.CallShape
+import backend.abi.shape.Signature
+import backend.abi.sysv.SYSV_FLOATS
+import backend.abi.sysv.SYSV_INTS
+import backend.abi.sysv.sysv
+import backend.abi.wasm.wasm
+import base.ctx.Ctx
+import base.stop.Stop
+import targets.target.CAbi
+import types.abi.AbiClass
+import types.abi.abi_class
+import types.layout.Layouts
+
+/// Classifies a call of `signature` on the target of `layouts`; the slices of the shape are kept
+/// in `layouts.store`.  A variadic argument that C's default promotions would have widened is a
+/// `Bug` (`sema` promotes them), as is a variadic call by Charmi's convention.
+pub fn classify(ctx: &Ctx, layouts: &Layouts, signature: &Signature) Stop!CallShape {
+    defer var params = List(AbiClass).init(ctx.alloc())
+    for (index, ty) in signature.params.enumerate() {
+        ctx.check()?
+        let class = abi_class(layouts, ctx, ty)?
+        if is_variadic(signature, index) and not promoted(class) {
+            return Err(ctx.bug("abi: a variadic argument C's default promotions widen"))
+        }
+        params.push(class)?
+    }
+    let call = Call {
+        params: params.as_slice(),
+        result: abi_class(layouts, ctx, signature.result)?,
+        fixed: signature.fixed,
+        target: layouts.target,
+    }
+    let abi = layouts.target.c_abi()
+    defer var b = builder(ctx, abi)
+    let extras = match signature.conv {
+        .C => match abi {
+            .SysV64 => sysv(ctx, &mut b, &call)?,
+            .Aapcs64 | .AppleArm64 => aapcs(ctx, &mut b, &call, abi)?,
+            .WasmC => wasm(ctx, &mut b, &call)?,
+        },
+        .Charmi => own(ctx, &mut b, &call, abi)?,
+    }
+    b.finish(layouts.store, signature.conv, signature.fixed is Some(_), extras)
+}
+
+// A builder with the argument registers of `abi`.
+fn builder(ctx: &Ctx, abi: CAbi) Builder {
+    match abi {
+        .SysV64 => Builder.init(ctx, SYSV_INTS, SYSV_FLOATS, false),
+        .Aapcs64 | .AppleArm64 => Builder.init(ctx, AAPCS_INTS, AAPCS_FLOATS, false),
+        .WasmC => Builder.init(ctx, u32.MAX, u32.MAX, true),
+    }
+}
+
+fn is_variadic(signature: &Signature, index: usize) bool {
+    if signature.fixed is Some(named) { index >= (named as usize) } else { false }
+}
+
+// Whether a variadic argument is of a type C's default argument promotions leave alone.
+fn promoted(class: AbiClass) bool {
+    match class {
+        .Scalar(.Bool) | .Scalar(.Float(.F32)) => false,
+        .Scalar(.Int(kind)) => kind.bits() >= 32,
+        .Scalar(_) | .Zero | .Vector(_) | .Aggregate(_) => true,
+    }
+}
