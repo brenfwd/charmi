@@ -38,6 +38,15 @@ compiler included; each lands only with every existing finding in the repository
   Help: extract the shared part.  `tools/` has the first version (`./x next lint`); this one replaces it.
 Add both to the documentation's rule tables with this lane.
 
+Two more of the same terms, from a review of the back ends (2026-12-13); `charmc2/tests/patterns.py` has the
+first version (`./x next lint`), which this replaces:
+- `vacuous-test` (syntactic): a `return Ok()` inside a `test` block, which ends the test as passed before it
+  checked anything.  Help: `return testing.skip(why)` for a test that cannot run here, `Err(testing.fail(why))`
+  for a value the test needs and did not get.
+- `typed-variant-names` (syntactic): a `match` of two or more arms whose every arm maps a variant to a string of
+  its own name (`.Abs64 => "Abs64"`).  Help: read the name from `E.variants` (`v.name` of the row whose `v.tag`
+  is the value's `@tag_of`).  Fix: that loop.
+
 ## Acceptance
 
 - The built-in lint suite (`tests/fmt_builtin` and the lint cases the test inventory lists) passes: findings and

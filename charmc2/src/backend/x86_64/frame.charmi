@@ -9,7 +9,10 @@
 // body writes, padding to 16 bytes, and the body's bytes (`Frame.body_bytes`: `out`, the slots,
 // the spill slots).  `in` is at `rbp + 16`.  When a slot needs more than 16 bytes of alignment the
 // stack pointer is rounded down to it; the epilogue finds the saved registers from `rbp`, so it
-// does not need to know by how much.
+// does not need to know by how much.  The rounding takes up to `align - 16` bytes more (the stack
+// pointer is 16-aligned before it), which the frame size counts, as LLVM's `X86FrameLowering`
+// counts the realignment in the stack size it reports; the slots stay at fixed offsets from the
+// stack pointer, not from the frame address.
 //
 // A body larger than a page is entered one page at a time, each page touched (`or qword [rsp],
 // 0`) as the stack pointer reaches it, so that the guard page below a thread's stack is never
@@ -46,6 +49,9 @@ const PUSHED: [5]Gpr = [Gpr.Rbx, .R12, .R13, .R14, .R15]
 const DWARF_NUMBERS: [16]u16 = [0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15]
 // The bytes the call and `push rbp` put between the frame address and `rbp`.
 const FRAME_RECORD: u32 = 16
+// The alignment of the stack pointer at a call and, after the prologue's pushes and padding, in
+// the body (System V AMD64 3.2.2).
+const STACK_ALIGN: u32 = 16
 
 /// The DWARF number of a general-purpose register.
 pub fn dwarf_reg(reg: Gpr) u16 { DWARF_NUMBERS[reg.num() as usize % 16] }
@@ -69,10 +75,13 @@ pub fn prologue(sink: &mut Sink, features: Features, frame: &Frame) Stop!u32 {
     }
     let below = align16(saved_bytes) - saved_bytes + frame.body_bytes
     grow_stack(&mut out, below)?
-    if frame.align > 16 {
+    // The most the rounding below moves the 16-aligned stack pointer.
+    var realigned: u32 = 0
+    if frame.align > STACK_ALIGN {
         out.op2(.And, .B64, .Gpr(SysV.STACK), .Imm(-(frame.align as i64)))?
+        realigned = frame.align - STACK_ALIGN
     }
-    Ok(FRAME_RECORD + saved_bytes + below)
+    Ok(FRAME_RECORD + saved_bytes + below + realigned)
 }
 
 // Moves the stack pointer down by `bytes`, touching each page it enters.
@@ -172,10 +181,18 @@ pub fn reload(sink: &mut Sink, features: Features, class: Class, dst: PReg, offs
 
 // The bytes of the prologue of a body of `body_bytes` for `features`, and the frame size.
 fn prologue_of(alloc: Allocator, features: Features, body_bytes: u32) Stop!(List(u8), u32) {
+    prologue_aligned(alloc, features, body_bytes, STACK_ALIGN)
+}
+
+// `prologue_of` for a body whose slots need `align` bytes of alignment.
+fn prologue_aligned(alloc: Allocator, features: Features, body_bytes: u32, align: u32) Stop!(
+    List(u8),
+    u32,
+) {
     var sink = Sink.init(alloc)
     let frame = Frame {
         body_bytes,
-        align: 16,
+        align,
         saved: RegSet.empty().with(preg_of_gpr(.Rbx)),
         calls: true,
         conv: .Charmi,
@@ -219,4 +236,14 @@ test "a large frame is probed page by page, in a loop past the unrolled count" (
     expect probes(small.as_slice()) == 3 and probes(large.as_slice()) == 1
     expect probes(none.as_slice()) == 0
     expect small_size == 16 + 8 + 8 + 3 * PAGE + 64 and large_size == 16 + 8 + 8 + 40 * PAGE
+}
+
+test "a realigned frame counts the bytes the rounding may take" (alloc: Allocator) {
+    let (plain, plain_size) = prologue_of(alloc, Features.empty(), 64)?
+    defer plain.deinit()
+    let (realigned, realigned_size) = prologue_aligned(alloc, Features.empty(), 64, 64)?
+    defer realigned.deinit()
+    // `and rsp, -64` moves a 16-aligned stack pointer down by up to 48 bytes.
+    expect realigned_size == plain_size + 48
+    expect realigned.len() > plain.len()
 }

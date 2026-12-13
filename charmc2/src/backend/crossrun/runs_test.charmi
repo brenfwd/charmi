@@ -1,4 +1,4 @@
-// backend.crossrun.runs: the lowered code run under `backend.lir.eval` against the CIR
+// backend.crossrun.runs_test: the lowered code run under `backend.lir.eval` against the CIR
 // interpreter.  A directory of tests alone, allowed to import both `backend/lir` and `interp`;
 // nothing imports it.
 //
@@ -6,7 +6,7 @@
 //
 // Each `run` and `reference` line of `interp/fixtures` (the format is `interp.suite`'s) names a
 // function, its arguments and what calling it gives.  The program is lowered as
-// `backend.lir.lower_suite` lowers it, linked into one `backend.lir.eval` machine with its data
+// `backend.lir.lower_suite_test` lowers it, linked into one `backend.lir.eval` machine with its data
 // (the frozen objects, the method tables, the thread-local words, the trap messages), and the
 // function is called by its calling convention: each argument's bytes are written by the pieces
 // of `backend.lir.lower_const` and handed over by the pieces of its call shape; the result is
@@ -26,6 +26,7 @@ import backend.abi.runtime
 import backend.abi.runtime.TrapKind
 import backend.abi.shape.CallShape
 import backend.abi.vtable.TableLayout
+import backend.crossrun.support.define_support
 import backend.lir.eval.Eval
 import backend.lir.function.Function
 import backend.lir.lower.Env
@@ -35,11 +36,11 @@ import backend.lir.lower.push_decimal
 import backend.lir.lower_call.call_shape
 import backend.lir.lower_const.Leaf
 import backend.lir.lower_const.leaves
-import backend.lir.lower_gen
-import backend.lir.lower_gen.Rng
-import backend.lir.lower_suite
-import backend.lir.lower_suite.answered
-import backend.lir.lower_suite.name_program
+import backend.lir.lower_gen_test
+import backend.lir.lower_gen_test.Rng
+import backend.lir.lower_suite_test
+import backend.lir.lower_suite_test.answered
+import backend.lir.lower_suite_test.name_program
 import backend.lir.ops.Fault
 import base.ctx.Ctx
 import base.stop.Stop
@@ -94,6 +95,7 @@ const FIXTURES: [_]([]u8, []u8) = [
     ("vectors", @embed_file("../../interp/fixtures/vectors.cir")),
     ("templates", @embed_file("../../interp/fixtures/templates.cir")),
     ("spin", @embed_file("../../interp/fixtures/spin.cir")),
+    ("conversions", @embed_file("../lir/fixtures/lower/conversions.cir")),
 ]
 
 // The lines run and those not run, by why.
@@ -506,7 +508,7 @@ fn call(
                     eval.arg_area() + offset as u64,
                     piece.bytes as u64,
                 )?.truncate(u64),
-                _ => eval.parts.get(piece.part) ?? 0,
+                _ => eval.parts.get(piece.part) ?? return Ok(.Undefined(.MissingResult)),
             }
             write_bits(eval, out + piece.offset as u64, value as u128, piece.bytes as u64)?
         }
@@ -707,6 +709,9 @@ fn run_line(
 }
 
 // Lowers the fixture `text`, links it, and runs its lines, counting them in `tally`.
+// The bytes of a text that does not read shown from where reading stopped.
+const SHOWN_BYTES: usize = 200
+
 fn run_fixture(
     alloc: Allocator,
     text: []u8,
@@ -717,10 +722,25 @@ fn run_fixture(
     defer var kit = Kit.init(alloc)?
     let reading = kit.ctx()
     let read = parse(&reading, &kit.pool, &kit.decls, text)
-    _ = reading.finish()
+    let stopped = reading.finish()
     defer var parsed = match read {
         Ok(parsed) => parsed,
-        Err(_) => return Err(error.Refused),
+        Err(e) => {
+            wrong.extend_from_slice("the program does not read: ")?
+            match e {
+                .Syntax(syntax) => {
+                    wrong.extend_from_slice(syntax.what())?
+                    wrong.extend_from_slice(" expected at: ")?
+                    let rest = text.slice(syntax.at, text.len) ?? ""
+                    wrong.extend_from_slice(rest.slice(0, rest.len.min(SHOWN_BYTES)) ?? rest)?
+                },
+                .Stopped(_) => wrong.extend_from_slice(
+                    if stopped is Some(why) { why.what } else { "stopped" },
+                )?,
+                .StackExhausted => wrong.extend_from_slice("nested too deeply")?,
+            }
+            return Err(error.Refused)
+        },
     }
     let target = Target.init(.X86_64Linux)
     defer let store = Store.init()
@@ -745,6 +765,7 @@ fn run_fixture(
     name_program(&ctx, &kit, &parsed.program, &types, &mut names, &mut frozen)?
     let env = Env { types: &types, layouts: &layouts, names: &names }
     defer var eval = Eval.init(alloc)?
+    define_support(&ctx, &mut eval)?
     defer var lowered = List(?u32).init(alloc)
     lower_program(&ctx, &env, &parsed.program, &mut eval, &mut functions, &mut lowered)?
     eval.link(functions.as_slice())?
@@ -940,7 +961,7 @@ test "the run lines of the interpreter's fixtures give the same on the lowered c
     defer var shown = List(u8).init(alloc)
     tally.show(&mut shown)?
     let counted =
-        "run 73; not run: other traps 25, refused functions 7, addresses 0, calls outside 2, functions unchecked 0"
+        "run 108; not run: other traps 25, refused functions 7, addresses 0, calls outside 2, functions unchecked 0"
     testing.expect_eq([]u8, counted, shown.as_slice())?
 }
 
@@ -949,7 +970,7 @@ test "every function of every CIR fixture with integer and bool parameters agree
 ) {
     var tally = Tally.ZERO
     defer var wrong = List(u8).init(alloc)
-    for (name, text) in &lower_suite.FIXTURES {
+    for (name, text) in &lower_suite_test.FIXTURES {
         defer var checks = List(u8).init(alloc)
         checks_of(alloc, text, &mut tally, &mut checks)?
         let before = wrong.len()
@@ -968,17 +989,19 @@ test "every function of every CIR fixture with integer and bool parameters agree
     // code generation refuses; calls of declared functions only the interpreter's host answers;
     // functions whose parameters are not all integers or `bool`, or that read addresses.
     let counted =
-        "run 282; not run: other traps 38, refused functions 96, addresses 0, calls outside 74, functions unchecked 129"
+        "run 331; not run: other traps 38, refused functions 96, addresses 0, calls outside 74, functions unchecked 135"
     testing.expect_eq([]u8, counted, shown.as_slice())?
 }
 
 test "generated programs give on the lowered code what the interpreter gives" (alloc: Allocator) {
     var rng = Rng { state: 0x9E37_79B9_7F4A_7C15 }
     defer var text = List(u8).init(alloc)
-    lower_gen.program(&mut rng, GENERATED_FUNCTIONS, GENERATED_CHECKS, &mut text)?
+    lower_gen_test.program(&mut rng, .Everything, GENERATED_FUNCTIONS, GENERATED_CHECKS, &mut text)?
     var tally = Tally.ZERO
     defer var wrong = List(u8).init(alloc)
-    run_fixture(alloc, text.as_slice(), text.as_slice(), &mut tally, &mut wrong)?
+    if run_fixture(alloc, text.as_slice(), text.as_slice(), &mut tally, &mut wrong) is Err(_) {
+        wrong.extend_from_slice("\nstopped")?
+    }
     testing.expect_eq([]u8, "", wrong.as_slice())?
     defer var shown = List(u8).init(alloc)
     tally.show(&mut shown)?
