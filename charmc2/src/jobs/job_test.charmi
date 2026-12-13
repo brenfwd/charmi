@@ -2,28 +2,24 @@
 
 import base.stop.Stop
 import base.stop.fatal_bug
-import base.symbols.Symbols
 import jobs.job.Job
 import jobs.job.size_class
 import jobs.locals.SEGMENT
 import jobs.pool.Config
-import jobs.pool.Pool
 import jobs.testkit.Gauge
 import jobs.testkit.Session
 import jobs.testkit.churn
-import jobs.testkit.fan_out
+import jobs.testkit.fanned
 import jobs.testkit.run_in
+import jobs.testkit.spawn_each
 import std.mem.Allocator
 import std.sync.Atomic
 import std.testing
 import std.thread
-import std.time
 
 test "a scope's jobs all run" (alloc: Allocator) {
-    defer let symbols = Symbols.init()?
-    defer let cancel = Atomic(bool).init(false)
-    defer let clock = time.manual_clock()
-    defer var pool = Pool.init(alloc, Config.for_threads(4), &symbols, &cancel, &clock, None)?
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
     defer let total = Atomic(u64).init(0)
     let r = pool.run(u64, fn |&total| (job) Stop!u64 {
         job.scope(fn |&total| (s) Stop!void {
@@ -43,60 +39,55 @@ test "a scope's jobs all run" (alloc: Allocator) {
 
 test "nested scopes run every leaf once" (alloc: Allocator) {
     for threads in [1u32, 4] {
-        defer let sum = Atomic(u64).init(0)
-        let (_, stats) = run_in(alloc, Config.for_threads(threads), void, fn |&sum| (
-            job,
-        ) Stop!void {
-            if fan_out(job, 3, 4, 0, &sum) is Err(_) { return Err(.Bug) }
-            Ok()
-        })?
+        let (sum, stats) = fanned(alloc, Config.for_threads(threads), 3, 4)?
         // 64 leaves, paths 000..333 in decimal: each place holds each digit 0..3 sixteen times.
-        testing.expect_eq(6u64 * 16 * 111, sum.load(.Relaxed))?
+        testing.expect_eq(6u64 * 16 * 111, sum)?
         testing.expect_eq(1 + 4 + 16 + 64, stats.ordinary.jobs)?
     }
 }
 
-test "cancelling with 10,000 jobs queued starts none of the rest" (alloc: Allocator) {
+// Jobs a cancelling test spawns in one scope.
+const CANCEL_JOBS: u64 = 10000
+
+// Runs `CANCEL_JOBS` jobs in one scope on `threads` threads, the `k`th calling `each(k, ran,
+// cancel)` and then checking its context; the run's outcome and how many jobs counted themselves
+// in `ran`.
+fn cancelled_run(
+    alloc: Allocator,
+    threads: u32,
+    comptime F: fn(u64, &Atomic(u32), &Atomic(bool)) void,
+    each: F,
+) Stop!(Stop!void, u32) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, Config.for_threads(1))?
+    defer var pool = session.pool(alloc, Config.for_threads(threads))?
     defer let ran = Atomic(u32).init(0)
     let cancel = &session.cancel
-    let r = pool.run(void, fn |&ran, cancel| (job) Stop!void {
-        job.scope(fn |&ran, cancel| (s) Stop!void {
-            for k in 0u32..10000 {
-                s.spawn(fn |&ran, cancel, k| (job) Stop!void {
-                    _ = ran.fetch_add(1, .SeqCst)
-                    // On one thread the scope's end runs its jobs in spawn order: the tenth cancels.
-                    if k == 9 { cancel.store(true, .SeqCst) }
-                    job.ctx.check()
-                })?
-            }
-            Ok()
+    let r = pool.run(void, fn |&ran, cancel, each| (job) Stop!void {
+        spawn_each(job, CANCEL_JOBS, fn |&ran, cancel, each| (job, k) Stop!void {
+            each(k, &ran, cancel)
+            job.ctx.check()
         })
     })
+    Ok((r, ran.load(.SeqCst)))
+}
+
+test "cancelling with 10,000 jobs queued starts none of the rest" (alloc: Allocator) {
+    let (r, ran) = cancelled_run(alloc, 1, fn (k, ran, cancel) void {
+        _ = ran.fetch_add(1, .SeqCst)
+        // On one thread the scope's end runs its jobs in spawn order: the tenth cancels.
+        if k == 9 { cancel.store(true, .SeqCst) }
+    })?
     expect r is Err(Stop.Cancelled)
-    testing.expect_eq(10u32, ran.load(.SeqCst))?
+    testing.expect_eq(10u32, ran)?
 }
 
 test "cancelling a parallel run stops the scope with Cancelled" (alloc: Allocator) {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, Config.for_threads(4))?
-    defer let ran = Atomic(u32).init(0)
-    let cancel = &session.cancel
-    let r = pool.run(void, fn |&ran, cancel| (job) Stop!void {
-        job.scope(fn |&ran, cancel| (s) Stop!void {
-            for k in 0u32..10000 {
-                s.spawn(fn |&ran, cancel, k| (job) Stop!void {
-                    if ran.fetch_add(1, .SeqCst) == 100 { cancel.store(true, .SeqCst) }
-                    _ = churn(k as u64, 100)
-                    job.ctx.check()
-                })?
-            }
-            Ok()
-        })
-    })
+    let (r, ran) = cancelled_run(alloc, 4, fn (k, ran, cancel) void {
+        if ran.fetch_add(1, .SeqCst) == 100 { cancel.store(true, .SeqCst) }
+        _ = churn(k, 100)
+    })?
     expect r is Err(Stop.Cancelled)
-    expect ran.load(.SeqCst) < 10000
+    expect (ran as u64) < CANCEL_JOBS
 }
 
 test "a scope reports its first failed job in spawn order, with its reason" (alloc: Allocator) {
@@ -186,7 +177,11 @@ test "a call whose frame is bigger than a segment runs on a sized one" (alloc: A
     testing.expect_eq(WIDE as u64, sum)?
 }
 
-// Adds 41 to a local through a closure run on a grown stack, then uses the local again.
+// What the closure on a grown stack adds to the local it borrows.
+const ADDED_ON_SEGMENT: u64 = 41
+
+// Adds `ADDED_ON_SEGMENT` to a local through a closure run on a grown stack, then uses the local
+// again.
 fn borrowed_on_segment(job: &Job) Stop!u64 {
     var count: u64 = 1
     let seen = add_on_segment(job, &mut count)?
@@ -194,11 +189,11 @@ fn borrowed_on_segment(job: &Job) Stop!u64 {
     Ok(count)
 }
 
-// Adds 41 to `*counter` on a grown stack; keeps neither the job nor the counter.
+// Adds `ADDED_ON_SEGMENT` to `*counter` on a grown stack; keeps neither the job nor the counter.
 fn add_on_segment(@noescape job: &Job, @noescape counter: &mut u64) Stop!u64 {
     job.grow_stack(u64, fn |counter| (job) Stop!u64 {
         _ = job
-        *counter += 41
+        *counter += ADDED_ON_SEGMENT
         Ok(*counter)
     })
 }

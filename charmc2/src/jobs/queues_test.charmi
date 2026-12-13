@@ -3,13 +3,16 @@
 import base.stop.Stop
 import jobs.job.Job
 import jobs.pool.Config
+import jobs.pool.Pool
 import jobs.pool.Schedule
 import jobs.testkit.Gauge
 import jobs.testkit.Session
 import jobs.testkit.budget_tree
 import jobs.testkit.churn
 import jobs.testkit.fan_out
+import jobs.testkit.fanned
 import jobs.testkit.run_in
+import jobs.testkit.spawn_each
 import std.bench
 import std.mem.Allocator
 import std.sync.Atomic
@@ -22,17 +25,12 @@ test "an imbalanced spawn is stolen: four jobs queued on one thread meet on four
 ) {
     defer let met = Atomic(u32).init(0)
     _ = run_in(alloc, Config.for_threads(4), void, fn |&met| (job) Stop!void {
-        job.scope(fn |&met| (s) Stop!void {
-            for _ in 0..4 {
-                s.spawn(fn |&met| (job) Stop!void {
-                    _ = met.fetch_add(1, .SeqCst)
-                    // Waits for the other three, which only threads that stole them can run.
-                    while met.load(.SeqCst) < 4 {
-                        job.ctx.check()?
-                        thread.yield_now()
-                    }
-                    Ok()
-                })?
+        spawn_each(job, 4, fn |&met| (job, _) Stop!void {
+            _ = met.fetch_add(1, .SeqCst)
+            // Waits for the other three, which only threads that stole them can run.
+            while met.load(.SeqCst) < 4 {
+                job.ctx.check()?
+                thread.yield_now()
             }
             Ok()
         })
@@ -104,21 +102,17 @@ test "a seed replays one schedule; every schedule gives the same results" (alloc
 }
 
 test "randomized schedules on four threads give the one-thread results" (alloc: Allocator) {
-    defer let serial = Atomic(u64).init(0)
-    _ = run_in(alloc, Config.for_threads(1), void, fn |&serial| (job) Stop!void {
-        if fan_out(job, 3, 5, 0, &serial) is Err(_) { return Err(.Bug) }
-        Ok()
-    })?
+    let (serial, _) = fanned(alloc, Config.for_threads(1), 3, 5)?
     for seed in 0u64..40 {
         defer let sum = Atomic(u64).init(0)
         defer let gauge = Gauge.init()
         var config = Config.for_threads(4)
         config.schedule = .Seeded(seed)
         let (_, stats) = run_in(alloc, config, void, fn |&sum, &gauge| (job) Stop!void {
-            if fan_out(job, 3, 5, 0, &sum) is Err(_) { return Err(.Bug) }
+            fan_out(job, 3, 5, 0, &sum)?
             budget_tree(job, &gauge)
         })?
-        testing.expect_eq(serial.load(.Relaxed), sum.load(.Relaxed))?
+        testing.expect_eq(serial, sum.load(.Relaxed))?
         expect gauge.peak.load(.SeqCst) <= 4 and stats.running_peak <= 4
     }
 }
@@ -143,34 +137,34 @@ fn scaling_graph(job: &Job, sink: &Atomic(u64)) Stop!void {
     })
 }
 
-bench "a compute-bound graph of 512 jobs on 1 thread" (alloc: Allocator) {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, Config.for_threads(1))?
+// Runs `scaling_graph` once on `pool`, keeping what its jobs left in their sink from the optimizer.
+fn scaling_run(pool: &mut Pool) Stop!void {
     defer let sink = Atomic(u64).init(0)
-    measure { pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })? }
+    pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })?
     _ = bench.keep(sink.load(.Relaxed))
+    Ok()
+}
+
+// Runs `body` with a pool of `threads` threads on a fresh session: the setup of a scaling bench,
+// whose `measure` block is the body.
+fn on_pool(alloc: Allocator, threads: u32, comptime F: fn(&mut Pool) Stop!void, body: F) Stop!void {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(threads))?
+    body(&mut pool)
+}
+
+bench "a compute-bound graph of 512 jobs on 1 thread" (alloc: Allocator) {
+    on_pool(alloc, 1, fn (pool) { measure { scaling_run(pool)? } })
 }
 
 bench "a compute-bound graph of 512 jobs on 4 threads" (alloc: Allocator) {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, Config.for_threads(4))?
-    defer let sink = Atomic(u64).init(0)
-    measure { pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })? }
-    _ = bench.keep(sink.load(.Relaxed))
+    on_pool(alloc, 4, fn (pool) { measure { scaling_run(pool)? } })
 }
 
 bench "a compute-bound graph of 512 jobs on 8 threads" (alloc: Allocator) {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, Config.for_threads(8))?
-    defer let sink = Atomic(u64).init(0)
-    measure { pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })? }
-    _ = bench.keep(sink.load(.Relaxed))
+    on_pool(alloc, 8, fn (pool) { measure { scaling_run(pool)? } })
 }
 
 bench "a compute-bound graph of 512 jobs on 16 threads" (alloc: Allocator) {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, Config.for_threads(16))?
-    defer let sink = Atomic(u64).init(0)
-    measure { pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })? }
-    _ = bench.keep(sink.load(.Relaxed))
+    on_pool(alloc, 16, fn (pool) { measure { scaling_run(pool)? } })
 }
