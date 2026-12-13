@@ -58,45 +58,46 @@ pub const Reservation = struct {
 /// The reservations of one function, per loan.
 pub const Reservations = linear struct {
     by_loan: List(?Reservation),
+    // Per instruction: a call that activates some reservation (its `call` or `outer`).
+    activating: BitSet,
 
     /// Finds the reserving temporary and the calls of every `ref reserved` of `function`.
     pub fn build(alloc: Allocator, function: &Function, loans: &Loans) Stop!Reservations {
         var by_loan = List(?Reservation).init(alloc)
         errdefer by_loan.deinit()
+        var activating = BitSet.init(alloc, function.insts().len as usize)?
+        errdefer activating.deinit()
+        defer var takers = Takers.of(alloc, function)?
         for _ in 0..loans.len() { by_loan.push(None)? }
         for id in function.insts().iter() {
-            let inst = function.inst(id)
-            if not (inst is .Ref(_)) { continue }
-            let v = if inst is .Ref(found) { found } else { continue }
+            let v = if function.inst(id) is .Ref(found) { found } else { continue }
             if v.kind != .Reserved { continue }
             let loan = loans.of_inst(id) ?? continue
             let temp = whole_local(function, v.dst) ?? continue
-            let call = taker(function, temp)
-            var result: ?LocalId = None
-            var outer: ?InstId = None
-            if call is Some(at) and function.inst(at) is .Call(c) and c.dst is Some(dst) {
-                if whole_local(function, dst) is Some(local) and
-                    function.local(local).kind == .Temp {
-                    outer = taker(function, local)
-                    if outer is Some(_) { result = Some(local) }
-                }
+            let reservation = takers.reservation(function, temp)
+            for at in [reservation.call, reservation.outer] {
+                if at is Some(found) { _ = activating.insert(found.raw() as usize) }
             }
-            if by_loan.get_mut(loan.raw() as usize) is Some(slot) {
-                *slot = Some(Reservation { temp, call, result, outer })
-            }
+            if by_loan.get_mut(loan.raw() as usize) is Some(slot) { *slot = Some(reservation) }
         }
-        Ok(Reservations { by_loan })
+        Ok(Reservations { by_loan, activating })
     }
 
     /// Frees the table.
     pub fn deinit(self: Reservations) void {
-        let Reservations { by_loan } = self
+        let Reservations { by_loan, activating } = self
         by_loan.deinit()
+        activating.deinit()
     }
 
     /// The reservation of `loan`, when it is a two-phase borrow.
     pub fn reservation(self: &Reservations, loan: LoanId) ?Reservation {
         *(self.by_loan.get(loan.raw() as usize) ?? return None)
+    }
+
+    /// True when call `id` activates some two-phase borrow.
+    pub fn activates(self: &Reservations, id: InstId) bool {
+        self.activating.contains(id.raw() as usize)
     }
 }
 
@@ -106,21 +107,56 @@ fn whole_local(function: &Function, place: PlaceId) ?LocalId {
     if view.path.len == 0 { Some(view.local) } else { None }
 }
 
-// The one call that takes the whole of `local` with `move`.
-fn taker(function: &Function, local: LocalId) ?InstId {
-    var found: ?InstId = None
-    for id in function.insts().iter() {
-        let inst = function.inst(id)
-        let args = if inst is .Call(c) { c.args } else { continue }
-        for arg in args {
-            if arg is .Move(place) and whole_local(function, place) == Some(local) {
-                if found is Some(_) { return None }
-                found = Some(id)
+// Per local: the one call that takes the whole of it with `move`, found in one pass.
+const Takers = linear struct {
+    // Per local: `NO_TAKER`, `MANY_TAKERS`, or the taking call's id + 1.
+    slots: List(u32),
+
+    fn of(alloc: Allocator, function: &Function) Stop!Takers {
+        var takers = Takers { slots: List(u32).init(alloc) }
+        errdefer takers.deinit()
+        takers.slots.push_n(function.locals().len as usize, NO_TAKER)?
+        for id in function.insts().iter() {
+            let args = if function.inst(id) is .Call(c) { c.args } else { continue }
+            for arg in args {
+                let place = if arg is .Move(found) { found } else { continue }
+                let local = whole_local(function, place) ?? continue
+                let slot = takers.slots.get_mut(local.raw() as usize) ?? continue
+                *slot = if *slot == NO_TAKER { id.raw() + 1 } else { MANY_TAKERS }
             }
         }
+        Ok(takers)
     }
-    found
+
+    fn deinit(self: Takers) void {
+        let Takers { slots } = self
+        slots.deinit()
+    }
+
+    // The one call that takes the whole of `local` with `move`.
+    fn taker(self: &Takers, local: LocalId) ?InstId {
+        let slot = *(self.slots.get(local.raw() as usize) ?? return None)
+        if slot == NO_TAKER or slot == MANY_TAKERS { return None }
+        InstId.try_from(slot - 1)
+    }
+
+    // The reservation of a borrow written to the temporary `temp`.
+    fn reservation(self: &Takers, function: &Function, temp: LocalId) Reservation {
+        let call = self.taker(temp)
+        var result: ?LocalId = None
+        var outer: ?InstId = None
+        if call is Some(at) and function.inst(at) is .Call(c) and c.dst is Some(dst) {
+            if whole_local(function, dst) is Some(local) and function.local(local).kind == .Temp {
+                outer = self.taker(local)
+                if outer is Some(_) { result = Some(local) }
+            }
+        }
+        Reservation { temp, call, result, outer }
+    }
 }
+
+const NO_TAKER: u32 = 0
+const MANY_TAKERS: u32 = 0xFFFF_FFFF
 
 /// The loans in use at one point.
 pub const Alive = linear struct {

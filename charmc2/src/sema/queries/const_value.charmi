@@ -1,11 +1,14 @@
 // sema.queries.const_value: the frozen value of a constant, a default or a type function call.
 //
 // Exports, each imported by name (`import sema.queries.const_value.ConstValue`): `ConstValue`,
-// `ConstKey`, `Constant`, `INITIALIZER`.
+// `ConstKey`, `Slot`, `Constant`.
 //
-// Slot 0 of a declaration is a constant's initializer; slot N is the default of its parameter or
-// field N - 1.  For an instance called with compile-time arguments only (`List(u8)`), slot 0 is
-// the call's value: that is how type functions are memoized.  The result is the value's type and
+// A key names one compile-time position of an item (`Slot`): a constant's initializer (`Value`),
+// the default of a parameter or field, a variant's discriminant, an argument of an attribute, or
+// any other expression the language evaluates at compile time (`Expr`: an array length, a type
+// argument, a type written as an expression), by its node's offset in the item, which an edit
+// above the item does not move.  For an instance called with compile-time arguments only
+// (`List(u8)`), `Value` is the call's value: that is how type functions are memoized.  The result is the value's type and
 // its frozen value.  It reads `item_head`, `checked` and `body` of the initializer and of every
 // function the evaluation runs (through the interpreter), and whatever those ask.  `.Value`:
 // evaluation can be long, the result is two ids.  The fingerprint is the stable hashes of type and
@@ -30,20 +33,77 @@ import types.key.ERROR
 import types.key.TypeId
 import types.key.ValueId
 
-/// The slot of a constant's initializer, and of an instance's own value.
-pub const INITIALIZER: u32 = 0
+/// Which compile-time position of an item a key names.
+pub const Slot = enum {
+    /// A constant's initializer, or an instance's own value.
+    Value,
+    /// The default of the parameter or field of this index.
+    Default(u32),
+    /// The discriminant of the variant of this index (`Add = 1`).
+    Discriminant(u32),
+    /// Argument `arg` of the item's attribute `attr`, both counted in source order.
+    AttrArg(u32, u32),
+    /// The expression at this node of the item: its offset from the item's first node.
+    Expr(u32),
 
-/// A value an item defines.  12 bytes.
+    pub fn eql(self: &Slot, other: &Slot) bool { self.parts() == other.parts() }
+
+    // The slot as a tag and two numbers (0 where there is no payload): its hash and saved form.
+    fn parts(self: &Slot) (u8, u32, u32) {
+        match *self {
+            .Value => (0, 0, 0),
+            .Default(at) => (1, at, 0),
+            .Discriminant(at) => (2, at, 0),
+            .AttrArg(attr, arg) => (3, attr, arg),
+            .Expr(node) => (4, node, 0),
+        }
+    }
+
+    // The slot of `parts`; `None` for an unknown tag.
+    fn of_parts(tag: u8, first: u32, second: u32) ?Slot {
+        match tag {
+            0 => Some(.Value),
+            1 => Some(.Default(first)),
+            2 => Some(.Discriminant(first)),
+            3 => Some(.AttrArg(first, second)),
+            4 => Some(.Expr(first)),
+            _ => None,
+        }
+    }
+}
+
+/// A value an item defines.  8 to 20 bytes of key.
 pub const ConstKey = struct {
     pub item: Item,
-    /// `INITIALIZER`, or N for the default of parameter or field N - 1.
-    pub slot: u32,
+    pub slot: Slot,
 
-    pub fn hash(self: &ConstKey) u64 { self.item.hash() ^ (self.slot as u64) }
+    /// The initializer of `item`.
+    pub fn value_of(item: Item) ConstKey { ConstKey { item, slot: .Value } }
+
+    pub fn hash(self: &ConstKey) u64 {
+        let (tag, first, second) = self.slot.parts()
+        self.item.hash() ^ ((tag as u64) << 56) ^ ((first as u64) << 24) ^ (second as u64)
+    }
 
     pub fn eql(self: &ConstKey, other: &ConstKey) bool {
-        self.item.eql(&other.item) and self.slot == other.slot
+        self.item.eql(&other.item) and self.slot.eql(&other.slot)
     }
+
+    // Writes the slot after the item.
+    fn save_slot(self: &ConstKey, saver: &Saver, out: &mut List(u8)) Stop!void {
+        let (tag, first, second) = self.slot.parts()
+        saver.byte(out, tag)?
+        saver.number(out, first)?
+        saver.number(out, second)
+    }
+}
+
+// Reads the slot `ConstKey.save_slot` wrote.
+fn load_slot(loader: &mut Loader, ctx: &Ctx) Stop!Slot {
+    let tag = loader.byte()?
+    let first = loader.number()?
+    let second = loader.number()?
+    Slot.of_parts(tag, first, second).ok_or(ctx.bug("a saved slot"))
 }
 
 /// A frozen value and its type.
@@ -73,13 +133,13 @@ pub const ConstValue = struct {
     pub fn save_key(host: &Host, ctx: &Ctx, key: &ConstKey, out: &mut List(u8)) Stop!void {
         let saver = Saver.init(host, ctx)
         saver.item(out, key.item)?
-        saver.number(out, key.slot)
+        key.save_slot(&saver, out)
     }
 
     pub fn load_key(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?ConstKey {
         var loader = Loader.init(host, ctx, bytes)
         let item = loader.item()?
-        let slot = loader.number()?
+        let slot = load_slot(&mut loader, ctx)?
         loader.finish()?
         Ok(if host.exists(item_decl(host, item)) { Some(ConstKey { item, slot }) } else { None })
     }

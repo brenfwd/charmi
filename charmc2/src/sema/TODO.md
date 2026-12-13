@@ -22,7 +22,7 @@ engine (`query/`) memoizes it, detects cycles, records what it read, and fingerp
 | `error_set` | function | the set its body can produce (inferred sets) | `errset/` |
 | `instance` | (template, arguments) | the instance's identity and signature | `generic/` |
 | `expansion` | macro call site | the syntax the call expands to, with its hygiene context | `macro/` |
-| `body` | function or instance | its CIR function, diagnostics and facts for tools | `body/` → `lower/` |
+| `body` | function or instance | its CIR function, diagnostics and facts for tools | `wire/` (`body/`'s tree, `lower/`) |
 
 **Body jobs** are how the `body` query is computed: bind local names, check into the typed tree (`tt/`), lower to
 CIR (`lower/`).  One job owns one arena and one `diag.Buf`; it reads other declarations only through queries.
@@ -49,9 +49,10 @@ A body job never writes to shared state.
 ## Context types
 
 - `Db`: the session's query engine plus the intern pool, the module graph, the settings.  Shared, read-mostly.
-- `BodyCtx`: one job's state: the function being checked, its scopes, the expected result type, loop and
-  label stacks, captures of the closure being checked, whether the code runs at compile time, the typed-tree
-  arena, the diagnostics buffer.  Exclusive to the job; created and dropped by `body/`.
+- `Cx` (`sema/ctx`): one check's state: the function being checked, its scopes, the expected result type, loop
+  and label stacks, captures of the closure being checked, the mode, the typed-tree builder, the diagnostics
+  buffer, and the views through which the siblings call back into the checker and regions are evaluated.
+  Exclusive to the job; created and ended by `body/`.
 
 ## Acceptance for the directory
 
@@ -96,7 +97,8 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
 - Equality and ordering of aggregates are calls of derived members; a derived member is a real function whose
   tree is made without syntax.
 - Closures are checked inside the enclosing body job; `body`'s result holds one CIR function per closure.
-- `const_value`'s key is (item, slot): slot 0 a constant's initializer, slot N the N-th default.
+- `const_value`'s key is (item, `Slot`): `Value` (a constant's initializer, an instance's value),
+  `Default(N)`, `Discriminant(N)`, `AttrArg(attr, arg)`, `Expr(node)` (any other compile-time position).
 - The checker's context, and the interface through which `pattern`, `errset` and `closure` call back into the
   checker, live in a directory of their own below them, `sema/ctx` (contract to be written with `body`'s
   design).
@@ -105,3 +107,11 @@ compiler's own sources on 16 cores: elaboration under 1.5 s.
   the parsed-tree cache (`items.ItemSource`: the driver provides the trees the index parsed; they stay, bounded
   and evictable, across generations; a miss is parsed on a sized job stack, since the parser needs more than a
   job segment).
+
+## Decided with the body checker's design (this wins over the text above)
+
+- `sema/ctx` holds the checker's context and the `Checker` / `Evaluator` interfaces; `sema/wire` is the top of
+  `sema/`: it registers every compute function, computes `body` (the parked tree, lowered) and implements the
+  `Evaluator` (a compile-time region of a body: lowered, run in `interp`, frozen).  `body/` owns `checked`.
+- A template's compile-time type parameter is `types.key.TypeKey.Param`; `member` answers from its bound.
+- A view (`dyn`) is never stored in `Host` or in anything shared: the checker's views live in the job's `Cx`.

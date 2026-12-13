@@ -1,52 +1,239 @@
 # sema/body/: checking a function body
 
-Layer 5.  Depends on: layers 0-4, the other `sema/` directories.  Milestone 1 (core), extended through 3.
-Specification: chapters 2-3 (expressions, statements, types, coercions), 5.1-5.2 (arithmetic), 7 (unsafe);
-inventory sections 3, 5 and 6.
+Layer 5.  Depends on: layers 0-4, `sema/ctx`, `sema/tt`, `sema/query`, `sema/queries`, `sema/builtin`, `sema/resolve`,
+`sema/tyexpr`, `sema/decl`, and the siblings it calls at the syntax kinds they own: `sema/pattern`, `sema/errset`,
+`sema/closure`, `sema/generic`, `sema/iface`, `sema/comptime`, `sema/macro`.  Milestone 1 (parts 1-5), extended
+through 3 (part 6).  Specification: chapters 2-3 (expressions, statements, types, coercions), 5.1-5.2
+(arithmetic), 7 (unsafe); inventory sections 3, 5 and 6.
 
-Owns the `body` query and the body job.  Given a function (or instance, closure body, constant initializer,
-test block), it produces the typed tree and hands it to `lower/`.
+Owns the `checked` query: the one check of an item's code (a function, an instance, a constant's initializer or a
+default, a test block, a derived member) into a typed tree, which it parks in `Pending` for `body`.  The `body`
+query itself (take the tree, lower it) is `sema/wire`'s, which may import `lower/`.  The job's state and the door
+the siblings call back through are `sema/ctx`'s.
 
-## Checking is bidirectional
+The directory is several parts (below).  Each part deletes its own section when its acceptance passes; the last
+one deletes this file.  The design is the module comment of `sema.body.job` (part 1 writes it from the text below
+and keeps it true); every part implements its part of it and changes nothing else's.
 
-Each expression is checked either against an **expected type** (`check(node, expected)`) or without one
-(`infer(node)`).  Expected types flow down: into literals (integer and float literals take the expected type;
-the defaults of chapter 3 apply where there is none), into aggregate literals, closure literals, enum case
-shorthands, the arms of `if` and `match`, call arguments from parameter types.  There are no global inference
-variables: a `let` without a type takes the type of its initializer; where the specification lets a later use
-decide (it lists the cases), the decision is local to the statement list.  The complete list of such rules is in
-the inventory; implement them as a table in the module documentation first.
+## Design (the module comment of `sema.body.job`)
 
-## Parts (one module each; each exhaustive over the syntax node kinds it accepts)
+**The job.**  `checked(item)`: take the item's syntax (`ItemSource`) and scopes, its signature (`signature`, or
+`instance` for an instance), make a `Cx` (`Mode.Const` for a constant or a default, `Mode.Template` when the item
+is a generic declaration, otherwise `Mode.Code`), bind the parameters (a compile-time parameter of an instance
+binds `Const` of its argument; of a template, its `TypeKey.Param`), check the body block against the result
+`Expect` (site `Tail`), `finish`: park the tree with its arena in `Pending` unless the check failed, hand the
+buffer to `db.report`, return the `Check`.  An instance of a template whose definition check failed reports
+nothing of its own: it reads `checked(template)` and returns failed.  The check runs on a job stack segment of
+`CHECK_STACK` (`Job.grow_stack_sized`).
 
-- **Expressions**: literals, names (through `index/` and `resolve/`), field and index access, operators
-  (arithmetic kinds and their obligations, comparisons, logic, the wrapping and saturating operators), casts and
-  conversions, ranges, aggregate literals, blocks and their value, `unsafe` blocks.
-- **Calls**: argument checking against a signature, evaluation order, compile-time arguments (the call becomes
-  an `instance`), named and default arguments where the language has them, calls of function values and
-  closures, method calls through the `member` query, macro calls through `expansion`, calls of intrinsics and
-  built-in methods through `builtin/`'s tables.
-- **Coercions**: the complete table of the inventory (from, to, when), applied at the fixed set of coercion
-  sites; each coercion is an explicit typed-tree node.
-- **Statements**: `let` and `var` with patterns, assignment and compound assignment to places, expression
-  statements and what may be discarded, `defer` forms (their resolved calls; the block form's rule), loops and
-  labels, `return`, `break` and `continue` with values.
-- **Places**: what is assignable, what is borrowable, mutability, moving out of a place.
-- **Control flow typing**: `never`, the type of branches, unreachable code after a diverging expression.
+**Inference: bidirectional and local.**  `value(at, want)` dispatches on the syntax kind: one function per kind,
+exhaustive over `syntax.tree.NodeKind`, the same in every mode.  Kinds that use the expected type: integer, float
+and char literals; `&[]`, `&[..]`, array and tuple literals; struct literals' fields; `.V` and `.V(..)`;
+`Ok`/`Err`/`Some`/`None`/`Ok()`; closures; `if`, `match`, blocks and `loop` (into their arms, tails and `break`
+values); `null`; a variant named as a function value.  Every other kind is inferred, then `convert(node, want)`.
+There are no inference variables.  An unsuffixed literal infers as `comptime_int` / `comptime_float` (a folded
+`Const`); it gets a run-time type at a conversion (the expected type), at an operator from the other operand, or at
+a binding without a type (`i32` / `f64`).  Arithmetic on two compile-time numbers folds, then converts (T0401 when
+the folded value does not fit, at the expression).
 
-Patterns, error sets, closures, generics, interfaces, compile-time regions and macros are sibling directories
-that this one calls at the node kinds they own.
+Where the specification lets something later decide a type, the decision is local to one construct and taken by
+a fixed second pass over its parts.  Checking order is free: evaluation order is a node's child order, never the
+order nodes were made.
 
-## Invariants
+| construct | rule | spec |
+|---|---|---|
+| `for i in a..b`, literal bounds | `usize` if the body indexes with `i`, else `i32`; read off the syntax before checking | 05:36 |
+| closure without a result type | its tail or first `return`; `!T` when the body uses `?` | 03:188 |
+| `match` arms that are only `Ok`/`Err`/`None`, no expected type | the first arm's type from the first later arm that has one; all constructors: `E!T` from the `Ok` and `Err` arms | 03:198 |
+| `if`/`else` or `match` arms, no expected type | `&[N]T` and `&[M]T` join to `[]T` (the only join) | 03:198 |
+| array literal, no expected type | elements join as above; `.V` takes its enum from the siblings | 03:198 |
+| `&[]` with no expected type | T0002 | 03:198 |
+| `impl fn` result | the first `return` or the tail's closure type | 03:190 |
 
-- One function checks a given node kind, in every mode (see `sema/TODO.md`).
-- Evaluation order is fixed here, once, as the specification states it, and recorded in the typed tree's
-  structure so that lowering cannot reorder.
-- Every diagnostic of the type family carries the two types and the place the expected type came from.
+**Coercions.**  One function, `convert(node, want)`: equal types give the node; `ERROR` on either side gives the
+node and reports nothing; otherwise the first row of this table whose sites hold `want.why.site` makes one
+`Convert` node (`implicit`), or the owner named does; no row: `cx.mismatch` (T0001).
 
-## Acceptance
+| from | to | sites | node, owner |
+|---|---|---|---|
+| `comptime_int`, char literal | integer type holding the value | all | folded `Const` (T0401) |
+| `comptime_float` | `f32`, `f64` | all | folded `Const` |
+| literal | `distinct` / secret type | all | `Const` (T1103) |
+| `never` | any | all | `Never` |
+| `&[N]T` | `[]T` | all | `Cast` |
+| string literal, `@embed_file` | `Str` | all | `Const` (T0403) |
+| `&mut T` | `&T` | all | `Cast` |
+| `dyn I` | `dyn &I` | all | `ViewUpcast` |
+| `Range(T, a, b)` | `T`, a wider range | all | `Cast` |
+| `T` | `?T` | all | `ToOption` |
+| `&List(T)`, `&mut List(T)`, `&String` | `[]T`, `[]mut T`, `[]u8` | all | a `Call` of `as_slice`, `as_mut_slice`, `as_bytes` |
+| `&"lit"` | `&[]u8`, `&Str` | all | `Static` |
+| error enum, inferred set, `E!T` | the function's own inferred set | in a `!T` function | `ErrWiden`, `ResultWiden`: errset |
+| `E2!T`, `Err(e2)` | `E!T` lifting `E2` | `Tail`, `Return`, `Arm`, `Arg` | errset |
+| `?T` under `?` | in `E!U` with `@from(None)` | at the `?` | errset |
+| end of an `E!void` body | `Ok()` | `Tail` of an `E!void` body | errset |
+| closure, named function | `fn` type (with promise) | all | closure |
+| `fn` type with a promise | the same without | all | `DropPromise` |
+| `&x`, `&mut x` | `dyn I`, `dyn &I`, `?dyn I` | `Arg` only | `MakeView`: iface |
+| `EnumLiteral` | enum | all, compile-time code only | `Const` |
+| variant, `Some`, `Ok`, `Err` named | `fn` type | all | `Const` of the derived function |
 
-- Fixtures: source in, typed-tree dump and diagnostics out, per expression and statement form and per row of
-  the coercion table and the literal-typing rules.
-- The run and reject cases of the type family that need no standard library (M1); then all of them (M3).
-- Speed: at least 300,000 lines of bodies per second per core, measured on the compiler's own sources.
+`as` is not a coercion: `cast(node, to)` is the table of 03:194 (lossless only), T0402 otherwise.
+
+**Places.**  `place(at, access)`: a local, field, index, dereference, a payload where tested, a static; mutability
+from the binding and the path (`let`, a field of another module's linear struct, through `&T`); a value asked as a
+place becomes `Temp`.  A place used as a value is a `Load` whose `Use` is `Copy` for a copyable type and `Move`
+otherwise; a move the language forbids (L0106; a linear `a[i]`, I0002) is reported here; whether a value is used
+after a move is `analysis/linearity`'s.
+
+**Calls.**  The callee first: a function (`signature`), a generic (`generic/` infers the compile-time arguments
+from the run-time arguments' inferred types and `want`; the call names an instance), a function value or closure
+(`closure/`), a builtin (`sema/builtin` rows), a macro (`macro/`'s expansion, checked in place).  Arguments are
+checked in source order against the parameters (site `Arg`).  Evaluation order: the receiver, then the arguments
+left to right; for an indirect call the callee value or view first.  A `&mut` argument is `Borrow(Reserved)`
+(two-phase, 4.4).  A linear operand evaluated before one that may leave early gets a hidden `Let` and a release
+`Defer` (4.6).
+
+**Method resolution.**  `x.name(args)`: when `x` names a type, `member(T, name)` gives an associated item (a plain
+call, also `T.m(x, ..)`).  Otherwise `x` is checked as a place (a value gets a `Temp`) and `member(type of x, name)`
+answers in the language's order (`resolve/`'s contract) with its steps.  The checker applies them as nodes: an
+implicit `Deref` per `Deref` step, then the method's receiver form: `&Self` an implicit `Borrow(Shared)`, `&mut
+Self` `Borrow(Reserved)` (T0602 on an immutable place), `Self` a `Load`; a linear receiver moves only when it is a
+whole local (3.1).  `x.len` without a call, on a type whose `len` is a method and no field, is the call (09:17).  A
+`Slot` on a `Dyn` receiver is a `View` callee; on a `Param` receiver a `Bound` callee (`BoundConst` for a
+constant); `None(Unknown)` on an unbounded `Param` is `Duck` / `DuckMember`.  A `Builtin` is checked against its
+row and becomes the row's `Op`, `Inline`, `Convert` or `Binary`; a `Macro` is expanded with the receiver as code;
+`None(..)` is N0004 with the data `member` returned for the help.
+
+**Statements and control flow.**  A block is a scope; a statement's value must be discardable (T0905, T0908
+warnings; linear L0004; a variant alone T0108).  `let`/`var` with a type check the initializer against it,
+without one infer it and default its literal.  Patterns (`let` patterns, `let .. else`, `is`, `match`) go to
+`pattern/`.  `defer`/`errdefer` forms and their rules (T0803, T0806, L0201, L0205) are checked here; what runs
+at each exit is lowering's, from the scopes.  `if` without `else` is `void` (T0801); a diverging expression has
+type `never`; the statements after it are still checked.  `while` is `Loop` of `If`; `for` is `ForRange`, or
+`Loop` over the iteration protocol's calls (T0811); `break v` only in `loop` (T0812).
+
+**Templates (6.2).**  The definition check is the same walk in `Mode.Template`: each `comptime T: I` or `comptime
+T: type` is its `TypeKey.Param` (bounded or not).  Reported in this mode: T0302, and every rule whose answer does
+not involve a duck-typed value; a construct whose operand is duck-typed is checked only for what linearity needs.
+`comptime if T.linear { @compile_error(..) }` is `Unavailable` and ends the walk for the linear case.  The tree
+goes to `analysis/linearity` only (L0006), through `sema/wire`.
+
+**How the siblings plug in.**  This directory calls `pattern/`, `errset/` and `closure/` at the syntax kinds
+they own, passing `&mut Cx`.  They build their nodes with `cx`, bind locals with `cx.bind`, and check
+sub-expressions with `cx.value`, `cx.block` and `cx.place`, which come back here.  `generic/`, `iface/`,
+`macro/`, `comptime/`, `resolve/`, `tyexpr/` and `decl/` are reached through their queries and plain functions:
+none of them needs `Cx`.
+
+| syntax | owner | entry |
+|---|---|---|
+| `Is`, `match` arms, `let` patterns | `pattern/` | `check_pattern`, `exhaustive`, `compile` |
+| `Propagate`, `Try`, `??`, `Ok`/`Err`/`Some`/`None` | `errset/` | `propagate`, `or_else`, `construct`, `coerce_error` |
+| closure literal, call of a function value, `\|>` | `closure/` | `closure`, `call_value`, `coerce_fn`, `pipeline` |
+| compile-time region | `sema/ctx` regions and the `Evaluator` | `enter_region`, `leave_region` |
+| macro call | `macro/` (`expansion`), then this checker on the fragment | |
+| type written in a body | `tyexpr/` when a type by syntax, else a region | |
+
+**Diagnostics and recovery.**  A failed sub-expression is an `Error` node of type `ERROR`.  A rule that meets
+`ERROR` reports nothing and gives `ERROR`.  A local whose initializer failed has the type `ERROR`.  A failed query
+result (`FnSig.failed`, `InstanceSig.failed`, `Absent.Unknown`, a `Meaning.None` its owner reported) is used
+silently.  Statements recover one by one.  Each diagnostic is reported where the walk finds it; the session
+orders them by position.  The type family always carries both types and `want.why`.  A construct not implemented
+yet is `cx.unimplemented(what)`.
+
+**Memory.**  Frames, bindings, memos and temporary lists are in the check's `Scratch`, freed when the check
+returns.  The tree is in the arena `Pending` lent for this check, which `park` takes back with the tree.  The
+`Check`'s slices are in `db.keep()`.
+
+**What an edit invalidates.**  An edit inside a body changes only `item_body(f)`: `checked(f)` runs again (one
+check), `error_set(f)` too when `f` infers its set (its users stay green when the set is equal), and `body(f)`
+lowers the new tree.  Callers stay green: they read `signature` and `error_set`, never `checked` or `body`.  An
+edit to a head changes `item_head(f)`: `signature(f)`, then the `checked` of each caller that read it.  Positions
+are relative to the item, so every other diagnostic stays valid.
+
+**Speed.**  300,000 lines a second per core: 10,000 lines in 33 ms, about 120,000 nodes (2.4 MB of records).  The
+rough split: syntax walk and records 12 ms; queries (memo hits, warm engine) 10 ms; conversions and type helpers
+6 ms; scopes and bindings 5 ms.  Nothing is allocated outside the scratch arena and the tree; no text is formatted
+unless a diagnostic is reported.  `body.bench` measures it on the compiler's own sources at M1 and M3.
+
+## Invariants (every part)
+
+- One function checks a given node kind, in every mode.
+- Evaluation order is fixed here, once, as the specification states it, and recorded in the tree's child order.
+- Every diagnostic of the type family carries the two types and where the expected type came from.
+- A part adds its kinds to the dispatch and its rows to the coercion table; it changes no other part's function.
+
+## Fixtures (every part)
+
+`fixtures/NAME.charmi` with the expected typed-tree dump (`sema.tt.dump`) and diagnostics in a header, checked
+in-process by `fixture_check` (part 1), one per expression or statement form, per row of the coercion table and
+per literal-typing rule.  A fixture may declare the items it uses in the same file (no standard library at M1).
+
+## Part 1, body-core (M1).  Needs: `sema/ctx`, `resolve` (`lookup`), `tyexpr`, `decl` (`signature`)
+
+- `job.charmi`: the design comment, `checked`'s compute function and its registration (`provide(engine)`).
+- `dispatch.charmi`: the `Checker` implementation; `value`/`place`/`block` exhaustive over `NodeKind`, every kind
+  of a later part routed to `cx.unimplemented("KIND")`.
+- Blocks and scopes, `let`/`var` without patterns, names (locals through `cx.binding`; items through `lookup`:
+  constants, functions as values), literals (integer, float, char, byte, bool, string, `null`) with their
+  defaults, `return`, expression statements and what may be discarded, `unsafe` blocks, `convert` with the rows
+  for literals, `never`, `&[N]T`, `&mut T`, `T` to `?T` and `Range`.
+- `fixture_check.charmi`, `bench.charmi`.
+- Acceptance: fixtures for each form above; the run and reject cases of the type family that need only these
+  forms; `body.bench` measured and recorded.
+
+## Part 2, body-ops (M1).  Needs: part 1
+
+- `ops.charmi`: unary and binary operators by operand class (integers, floats, bool, raw pointers, `distinct`
+  operator sets and `.secret`, units), comparisons (T0006), `and`/`or`/`not`, wrapping and saturating operators,
+  `**` repetition, compile-time folding and literal adoption.
+- `cast.charmi`: `as` (03:194, T0402) and the conversions of 3.6 for `distinct` types and units.
+- Acceptance: fixtures per operator class and per `as` row; the reject cases T0006, T0402, T0401, T1101-T1104.
+
+## Part 3, body-place (M1).  Needs: part 1
+
+- `place.charmi`: places and `Access` (T0601, T0602, L0106, I0002 for a linear `a[i]`), field and tuple access,
+  index and slice (T0012), deref, `&`/`&mut`, raw addresses, `Len`.
+- `literal.charmi`: struct literals (T0404, N0102, defaults as parts), tuple and array literals with their joins,
+  `[x] ** N`, `&[]`, enum cases, `.V` shorthands.
+- `assign.charmi`: assignment, compound assignment (one evaluation of the place), `_ = e`.
+- Acceptance: fixtures per place, literal and assignment form; the reject cases of those codes.
+
+## Part 4, body-flow (M1).  Needs: part 1
+
+- `flow.charmi`: `if`/`else` (T0801, arm types, the joins), `loop`, `while` (T0805), `for` over ranges with the
+  counter rule (05:36), `break`/`continue` with values (T0802, T0812), `never` typing.
+- `defer.charmi`: `defer`/`errdefer` forms and `defer let` (T0803, T0806, L0201, L0205).
+- Acceptance: fixtures per form and per defer rule; the reject cases of those codes.
+
+## Part 5, body-call (M1).  Needs: parts 1 and 3, `sema/builtin`
+
+- `call.charmi`: direct calls, argument checking (T0101, T0109), evaluation order, `Reserved` borrows, the
+  release of operands evaluated before an early exit (4.6), `unsafe` functions and F0001, `extern` calls.
+- `method.charmi`: method calls through `member` and its steps, associated calls, `x.len` as a call.
+- `builtins.charmi`: built-in methods and intrinsics from `sema/builtin`'s rows, and the `@builtin` calls of
+  13.1 that need no other directory.  A compile-time builtin the interpreter's `Host` recognizes
+  (`@comptime_alloc`, `@comptime_free`, `@comptime_slice`, `@compile_error`, ..) and a `Host` intrinsic row are
+  written as `Callee.Fn` of the function reference the host names (10.2, 10.3.4 rule 5), never
+  `Callee.Builtin`; a `Const` intrinsic row folds to a `Const` node here.
+- Acceptance: fixtures per call form, receiver form and builtin row; the reject cases of those codes.
+
+## Part 6, body-std (M3).  Needs: parts 1-5, `generic`, `iface`, `closure`, `comptime`, `macro`
+
+- Generic calls (instances), template mode, compile-time regions through the `Evaluator`, `comptime if/for/match`
+  (the taken branch checked, names resolved in the others), `for` over iterators and the other protocols (T0811),
+  the `List`/`String`/`Str` coercions, `expect`, `select` and `measure` as calls of their library items, macro
+  call sites.
+- Acceptance: all run and reject cases of the type family; the standard library checks.
+
+## Order
+
+Part 1 first (it lands the dispatch every other part fills in).  Then parts 2, 3 and 4 in parallel, beside
+`pattern/` and `errset/` (M1 part); part 5 after part 3.  Part 6 at M3, after `generic`, `iface`, `closure`,
+`comptime` and `macro`.
+
+## Acceptance for the directory
+
+- Every part's acceptance; the run and reject cases of the type family that need no standard library (M1), then
+  all of them (M3).
+- Speed: at least 300,000 lines of bodies a second per core on the compiler's own sources.
