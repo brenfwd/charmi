@@ -28,16 +28,27 @@ Left, in order (each is a named stop today):
    earlier SIGSEGV was `jobs`: a job box with a 16-aligned result (`u128`) put the record after the result; the
    boxes are `@repr(c)` now (`jobs/wide_test`).  A Bug with no `Err` came from `.ok_or(ctx.bug(..))`, which
    records its reason when evaluated (lint `eager-ok-or`).  A test engine registers `LayoutOf` for the host.
-2. `const_value` compute (wire): slot `Value` of a constant = `body(item)` run by `evaluate`; the other slots
-   (`Default`, `Discriminant`, `AttrArg`, `Expr`) need a `body.job` entry that checks one expression node of an item
-   in `Mode.Const`; type-valued constants go through `tyexpr`.
-3. `body/dispatch.charmi` `.Comptime`: region = `cx.enter_region`, check, `cx.leave_region(at, Body{name})`; the
-   region function's name is `FnRef.Instance` of `InstanceKey { template: item decl, args: [Int(offset), Type(ERROR)] }`.
-   Then `comptime if/for/match` (taken branch only), `[N]T` with comptime `N`, `a ** N`.
-4. Host: `answer` (`@compile_error` C0005, reflection), `instance` (deferred comptime calls), machine ops, `vtable`.
-5. B0003 of a region's lowering is dropped (its diagnostics borrow the tree); deferred groups run unconditionally
-   (`Reach` doc); closures at compile time need `type_of_decl` of a closure.
-6. `@thread_spawn` C0005/B0101 notes and T0109 (stack size), parameters typed by another parameter.
+2. Done: `sema/wire/const_value` (registered in `wire/register`): slots `Value`, `Expr` (array lengths, `**` counts),
+   `Default` (parameter and field defaults) and `Discriminant` (`decl/enums` asks it for a non-literal number), through
+   `body.job.check_expression` (`Mode.Const`).  `AttrArg` is a named stop.  Fixtures: `sema/wire/fixtures/*.src`.
+   `cover_pool` skips a type whose `type_of_decl` this job is computing (`Db.is_computing`): an enum's own
+   discriminant evaluation would otherwise cycle through the pool's types.
+3. Done: `.Comptime` blocks and `comptime if` (`body/region.charmi`), `[N]T` with a computed `N`, `a ** N`, C0003 for a
+   run-time local in a region, the C0004 evaluation labels (`evaluate_reported`).  Left: `comptime match`,
+   `comptime for` / `inline for` (need types and arrays as values), template-mode regions, `return` inside a
+   `comptime` block, the label "evaluating the comptime argument `n`", a `**` count that only a region's code
+   computes, the N0001 note for the untaken branch (names resolve, bodies do not check).
+4. Host (`host.charmi`): `answer` (`@compile_error` C0005, reflection), `instance`, `vtable`, machine ops.  Blocked on
+   the checker: a `@builtin(..)` call is `unimplemented("calls")` (`body/dispatch` `.BuiltinCall`), so no source reaches
+   `answer` yet.  Types as values (`name_value` of a type-valued constant, builtin type names) are the other half of
+   `comptime if T == u8` and type-function bodies.
+5. B0003 of a region's lowering is dropped in `Regions.evaluate_tree` (probe `sema/wire/fixtures/lowering.src`: the
+   one in the region is still reported once, by the item's own lowering); deferred groups run unconditionally
+   (`Reach` doc); closures at compile time need `type_of_decl` of a closure.  The borrow analyses (B0001) are not run
+   on a region's tree.
+6. `@thread_spawn` C0005/B0101 notes and T0109 (stack size) wait on builtin calls; parameters typed by another
+   parameter wait on generic functions (`body/job.charmi` `param_type`).  An enum discriminant that calls a function
+   evaluates here; the installed compiler rejects it (T0505 "not a constant integer").
 
 ## Owns
 
