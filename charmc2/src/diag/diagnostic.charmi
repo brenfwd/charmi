@@ -1,0 +1,223 @@
+// diag.diagnostic: a diagnostic as a value, and the builder that makes one.
+//
+// Exports, each imported by name (`import diag.diagnostic.Diagnostic`): `Diagnostic`, `Placed`,
+// `Diag`, `Label`, `Edit`, `Fix`, `Safety`, `Pos`, `Offsets`, `Builder`, `message_of`.
+//
+// A diagnostic is built where the problem is found, with positions that may be relative to the
+// declaration being checked (`Pos.Rel`), so that a cached diagnostic of an unchanged function
+// stays valid when lines are added above it.  Merging it into the session (`diag.sink`) turns every
+// position into an absolute span: a `Placed`.  All text and slices of a `Diagnostic` live in the
+// memory of the job that built it, and in the sink's memory once placed.
+
+import diag.codes.Code
+import diag.keep.keep_text
+import diag.severity.Severity
+import source.span.Span
+import std.str.format.FormatError
+
+/// A range of bytes counted from the first byte of the declaration being checked.
+pub const Offsets = struct {
+    /// first byte
+    pub lo: u32,
+    /// one past the last byte
+    pub hi: u32,
+}
+
+/// Where a label or an edit is.
+pub const Pos = enum {
+    /// in a file, at absolute offsets
+    Abs(Span),
+    /// inside the buffer's declaration, relative to its first byte
+    Rel(Offsets),
+
+    /// A relative position: `lo..hi` counted from the declaration's first byte.
+    pub fn rel(lo: u32, hi: u32) Pos { Pos.Rel(Offsets { lo, hi }) }
+}
+
+/// How sure an applied fix is to keep the program's meaning.
+pub const Safety = enum {
+    /// applying it is always right; `charmi code fix` applies it unasked
+    MachineApplicable,
+    /// it probably is what the author meant; a person looks first
+    MaybeIncorrect,
+
+    /// The name the JSON form uses.
+    pub fn text(self: &Safety) []u8 {
+        match *self {
+            .MachineApplicable => "MachineApplicable",
+            .MaybeIncorrect => "MaybeIncorrect",
+        }
+    }
+}
+
+/// A span of the program with a short remark under it; the remark may be empty.
+pub fn Label(comptime P: type) type {
+    return struct {
+        /// where
+        pub at: P,
+        /// the remark printed after the carets
+        pub text: []u8,
+    }
+}
+
+/// One replacement of bytes by text.
+pub fn Edit(comptime P: type) type {
+    return struct {
+        /// the bytes replaced; `lo == hi` inserts
+        pub at: P,
+        /// what takes their place
+        pub replacement: []u8,
+    }
+}
+
+/// A change that removes the problem, as edits.
+pub fn Fix(comptime P: type) type {
+    return struct {
+        /// what applying it does, as a sentence
+        pub title: []u8,
+        /// how sure it is
+        pub safety: Safety,
+        /// the edits, all or none
+        pub edits: []Edit(P),
+    }
+}
+
+/// A diagnostic whose positions are of type `P`: `Pos` while it is being built, `Span` once placed.
+pub fn Diag(comptime P: type) type {
+    return struct {
+        /// what went wrong
+        pub code: Code,
+        /// the severity the table gives the code; lint levels change it at merge
+        pub severity: Severity,
+        /// the lint rule that found it, when a rule (not the code) is what a level is set on
+        pub rule: ?[]u8,
+        /// the header text
+        pub message: []u8,
+        /// the span the header points at
+        pub primary: Label(P),
+        /// further spans, each with its own remark
+        pub labels: []Label(P),
+        /// lines that start with `note:`
+        pub notes: [][]u8,
+        /// a line that starts with `help:`
+        pub help: ?[]u8,
+        /// ways to remove the problem
+        pub fixes: []Fix(P),
+    }
+}
+
+/// A diagnostic as it is built.
+pub const Diagnostic = Diag(Pos)
+
+/// A diagnostic in the session, every position absolute.
+pub const Placed = Diag(Span)
+
+/// Where the text of a message could not be built.
+const MESSAGE_LOST: []u8 = "(message could not be built)"
+
+/// The text of a formatted message, copied into `alloc`.  Building a diagnostic never fails the
+/// compile: when formatting or copying runs out of memory the message is shortened to a fixed
+/// phrase.
+pub fn message_of(alloc: Allocator, built: FormatError!String) []u8 {
+    match built {
+        Ok(text) => {
+            let copy = keep_text(alloc, text.as_str().as_bytes())
+            text.deinit()
+            match copy {
+                Ok(bytes) => bytes,
+                Err(_) => MESSAGE_LOST,
+            }
+        },
+        Err(_) => MESSAGE_LOST,
+    }
+}
+
+// A copy of `text` in `alloc`, or the empty text when there is no memory.
+fn kept(alloc: Allocator, @noescape text: []u8) []u8 {
+    match keep_text(alloc, text) {
+        Ok(copy) => copy,
+        Err(_) => "",
+    }
+}
+
+/// Builds a `Diagnostic` in a job's memory.  Out of memory while adding a part drops that part
+/// and never fails; the diagnostic still reports.  Every text given is copied.
+pub const Builder = linear struct {
+    alloc: Allocator,
+    code: Code,
+    message: []u8,
+    primary: Label(Pos),
+    rule: ?[]u8,
+    help: ?[]u8,
+    labels: List(Label(Pos)),
+    notes: List([]u8),
+    fixes: List(Fix(Pos)),
+
+    /// A diagnostic with `message` as its header and `text` under `at`.  `alloc` is the job's
+    /// memory.
+    pub fn init(alloc: Allocator, code: Code, at: Pos, text: []u8, message: []u8) Builder {
+        Builder {
+            alloc,
+            code,
+            message: kept(alloc, message),
+            primary: Label(Pos) { at, text: kept(alloc, text) },
+            rule: None,
+            help: None,
+            labels: List(Label(Pos)).init(alloc),
+            notes: List([]u8).init(alloc),
+            fixes: List(Fix(Pos)).init(alloc),
+        }
+    }
+
+    /// Adds a further span with its remark.
+    pub fn label(self: &mut Builder, at: Pos, text: []u8) void {
+        _ = self.labels.push(Label(Pos) { at, text: kept(self.alloc, text) })
+    }
+
+    /// Adds a `note:` line.
+    pub fn note(self: &mut Builder, text: []u8) void {
+        _ = self.notes.push(kept(self.alloc, text))
+    }
+
+    /// Sets the `help:` line.
+    pub fn help(self: &mut Builder, text: []u8) void { self.help = Some(kept(self.alloc, text)) }
+
+    /// Names the lint rule that found it: levels set on the rule apply to this diagnostic.
+    pub fn rule(self: &mut Builder, name: []u8) void { self.rule = Some(kept(self.alloc, name)) }
+
+    /// Adds a fix of the given edits.
+    pub fn fix(self: &mut Builder, title: []u8, safety: Safety, edits: []Edit(Pos)) void {
+        var own = List(Edit(Pos)).init(self.alloc)
+        for edit in edits {
+            _ = own.push(Edit(Pos) { at: edit.at, replacement: kept(self.alloc, edit.replacement) })
+        }
+        _ = self.fixes.push(Fix(Pos) { title: kept(self.alloc, title), safety, edits: own.leak() })
+    }
+
+    /// Adds a fix that replaces the bytes at `at` by `replacement`.
+    pub fn fix_replace(
+        self: &mut Builder,
+        title: []u8,
+        safety: Safety,
+        at: Pos,
+        replacement: []u8,
+    ) void {
+        self.fix(title, safety, &[Edit(Pos) { at, replacement }])
+    }
+
+    /// The finished diagnostic; its slices are in the builder's memory.
+    pub fn finish(self: Builder) Diagnostic {
+        let Builder { alloc: _, code, message, primary, rule, help, labels, notes, fixes } = self
+        Diagnostic {
+            code,
+            severity: code.default_severity(),
+            rule,
+            message,
+            primary,
+            labels: labels.leak(),
+            notes: notes.leak(),
+            help,
+            fixes: fixes.leak(),
+        }
+    }
+}

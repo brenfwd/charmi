@@ -1,0 +1,561 @@
+// base.decl: the identity of a declaration, shared by every stage that names one.
+//
+// Exports, each imported by name (`import base.decl.Decls`): `DeclId`, `SegmentKind`, `Segment`,
+// `Decls`.
+//
+// A declaration is identified by its path: the package, the modules below it, then the chain of
+// nested items.  A path is a chain of parent links, one `Segment` per link, and a `DeclId` names
+// the last segment of one path.  The table says nothing about what a declaration is (its kind of
+// item, its syntax, its visibility): the stage that indexes the sources fills the table and keeps
+// those facts.
+//
+// A `DeclId` is a number of this session.  What outlives the session (a cache key, a symbol name,
+// an ordering) is made of `Decls.fingerprint`, which depends on the texts and indexes of the path
+// alone, or of the path's text.
+//
+// The text form of a path, read by `scan_path` and written by `write_path`:
+//
+//     path    = segment { "." segment } [ "::" segment { "." segment } ]
+//     segment = name [ "#" digits ]
+//     name    = ident | '"' escaped '"'
+//     ident   = ( letter | "_" ) { letter | digit | "_" }
+//
+// The first segment is the package and the others before `::` are modules; the segments after
+// `::` are items, of which those written `name#index` are unnamed.  `escaped` is the spelling of
+// `base.text.push_escaped`, used for a name that is not an `ident` (a package id with dots).
+// `digits` is decimal without a sign or a leading zero.  Examples:
+//
+//     std                          the package
+//     std.collections              a module
+//     std.collections::List        an item
+//     std.collections::List.push   an item nested in an item
+//     app.main::test#3             the fourth unnamed `test` of a module
+//     app.main::run.closure#0      the first closure of the function `run`
+//     "dev.charmi.web".router::Route
+//
+// A path never contains `(`, `)`, `,`, a space or a single `:`, so it can stand inside a larger
+// text form (a type, a symbol name) without a delimiter.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.Sym
+import base.symbols.Symbols
+import base.table.AppendTable
+import base.text.push_escaped
+import base.text.push_unescaped
+import std.hash.SipHash13
+import std.heap
+import std.str
+import std.sync.Atomic
+import std.testing
+import std.thread
+
+/// A declaration of this session: 4 bytes; `?DeclId` is also 4 bytes.  Never part of anything that
+/// outlives the session: use `Decls.fingerprint` or the path's text.
+pub const DeclId = distinct(.niche) u32
+
+/// What a segment of a path names.
+pub const SegmentKind = enum {
+    /// A package: the first segment of every path.
+    Package,
+    /// A module of a package or of a module.
+    Module,
+    /// A named item: a function, a type, a constant, a field-less nested name.
+    Item,
+    /// An item without a name of its own (a test, a closure), numbered among its siblings.
+    Unnamed,
+}
+
+/// One link of a path.  12 bytes.
+pub const Segment = struct {
+    /// What the segment names.
+    pub kind: SegmentKind,
+    /// The name; for an unnamed item the word for its kind (`test`, `closure`).
+    pub name: Sym,
+    /// For an unnamed item its order among the parent's unnamed items of that word; 0 otherwise.
+    pub index: u32,
+
+    /// The segment of a package.
+    pub fn root(name: Sym) Segment { Segment { kind: .Package, name, index: 0 } }
+
+    /// The segment of a module.
+    pub fn module(name: Sym) Segment { Segment { kind: .Module, name, index: 0 } }
+
+    /// The segment of a named item.
+    pub fn item(name: Sym) Segment { Segment { kind: .Item, name, index: 0 } }
+
+    /// The segment of the `index`-th unnamed item of the kind that `word` spells.
+    pub fn unnamed(word: Sym, index: u32) Segment { Segment { kind: .Unnamed, name: word, index } }
+
+    // True for the segments written after `::`.
+    fn is_item(self: &Segment) bool { self.kind == .Item or self.kind == .Unnamed }
+}
+
+// A path: its last segment, the path above it, and the stable hash of the whole.  32 bytes.
+const Node = struct {
+    parent: ?DeclId,
+    segment: Segment,
+    fingerprint: Fingerprint,
+}
+
+const QUOTE: u8 = b'"'
+const BACKSLASH: u8 = b'\\'
+const INDEX_MARK: u8 = b'#'
+const SEPARATOR: u8 = b'.'
+const ITEMS_MARK = "::"
+const DECIMAL: u32 = 10
+
+/// The session's declarations: every path any stage has named, each stored once.
+///
+/// Safe to share between workers (`&Decls`); reading and interning a path that is already there
+/// take no lock.  Append-only: an id stays valid for the table's life.  The number of an id depends
+/// on the order of arrival, which differs from run to run.
+pub const Decls = linear struct {
+    table: AppendTable(Node, DeclId),
+
+    /// An empty table.
+    pub fn init() Stop!Decls { Ok(Decls { table: AppendTable(Node, DeclId).init()? }) }
+
+    /// Unmaps the table.
+    pub fn deinit(self: Decls) void {
+        let Decls { table } = self
+        table.deinit()
+    }
+
+    /// The number of paths.
+    pub fn len(self: &Decls) usize { self.table.len() }
+
+    /// The bytes of memory mapped for the table, for the session's budget.
+    pub fn bytes(self: &Decls) usize { self.table.bytes() }
+
+    /// The id of the path `parent` followed by `segment`, interned when it is new.  A package has
+    /// no parent and everything else has one; a module is below a package or a module; only an
+    /// unnamed item has an index.  A chain that breaks these rules is a fatal invariant (the
+    /// process ends).  `symbols` gives the name's text for the fingerprint.
+    pub fn intern(self: &Decls, symbols: &Symbols, parent: ?DeclId, segment: Segment) Stop!DeclId {
+        let above = self.fingerprint_above(parent, &segment)
+        self.table.intern_with(
+            key_hash(parent, &segment),
+            fn |parent, segment| (have) { have.parent == parent and have.segment == segment },
+            fn |symbols, above, parent, segment| () Stop!Node {
+                Ok(Node {
+                    parent,
+                    segment,
+                    fingerprint: path_fingerprint(symbols, above, &segment)
+                })
+            },
+        )
+    }
+
+    /// The path above `id`; `None` for a package.
+    pub fn parent(self: &Decls, id: DeclId) ?DeclId { self.table.get(id).parent }
+
+    /// The last segment of `id`.
+    pub fn segment(self: &Decls, id: DeclId) Segment { self.table.get(id).segment }
+
+    /// The stable hash of the whole path: of the kinds, the texts of the names and the indexes,
+    /// from the package down.  Equal in every session for the same path, whatever the ids.
+    pub fn fingerprint(self: &Decls, id: DeclId) Fingerprint { self.table.get(id).fingerprint }
+
+    /// The number of segments of `id`.
+    pub fn depth(self: &Decls, id: DeclId) usize {
+        var count: usize = 1
+        var at = id
+        while self.parent(at) is Some(above) {
+            at = above
+            count += 1
+        }
+        count
+    }
+
+    /// Appends the text form of `id` to `out` (the grammar is at the top of this module).
+    pub fn write_path(
+        self: &Decls,
+        id: DeclId,
+        symbols: &Symbols,
+        out: &mut List(u8),
+    ) AllocError!void {
+        let depth = self.depth(id)
+        var in_items = false
+        for level in 0..depth {
+            let segment = self.segment(self.ancestor(id, depth - 1 - level))
+            if level > 0 {
+                if segment.is_item() and not in_items {
+                    out.extend_from_slice(ITEMS_MARK)?
+                } else {
+                    out.push(SEPARATOR)?
+                }
+            }
+            in_items = in_items or segment.is_item()
+            write_segment(out, symbols, &segment)?
+        }
+    }
+
+    /// The id of the path that all of `text` spells, interning what is new; `None` when `text` is
+    /// not a path.
+    pub fn parse_path(self: &Decls, text: []u8, symbols: &Symbols) Stop!?DeclId {
+        let (id, taken) = self.scan_path(text, symbols)? ?? return Ok(None)
+        Ok(if taken == text.len { Some(id) } else { None })
+    }
+
+    /// The id of the longest path that `text` begins with and the number of bytes it takes,
+    /// interning what is new; `None` when `text` does not begin with a path.  For a text form that
+    /// holds paths: the byte after a path is never one a path could continue with.
+    pub fn scan_path(self: &Decls, text: []u8, symbols: &Symbols) Stop!?(DeclId, usize) {
+        var scanner = Scanner { text, at: 0 }
+        var in_items = false
+        var last: ?DeclId = None
+        var end: usize = 0
+        loop {
+            let kind: SegmentKind = if last is None {
+                .Package
+            } else if in_items {
+                .Item
+            } else {
+                .Module
+            }
+            let segment = scanner.segment(symbols, kind)? ?? break
+            if segment.kind == .Unnamed and not in_items { break }
+            last = Some(self.intern(symbols, last, segment)?)
+            end = scanner.at
+            if scanner.take(ITEMS_MARK) {
+                if in_items { break }
+                in_items = true
+            } else if not scanner.take(".") {
+                break
+            }
+        }
+        let id = last ?? return Ok(None)
+        Ok(Some((id, end)))
+    }
+
+    // The ancestor of `id` that is `up` links above it.
+    fn ancestor(self: &Decls, id: DeclId, up: usize) DeclId {
+        var at = id
+        for _ in 0..up { at = self.parent(at) ?? at }
+        at
+    }
+
+    // The fingerprint of `parent`, after checking that `segment` may follow it.
+    fn fingerprint_above(self: &Decls, parent: ?DeclId, segment: &Segment) ?Fingerprint {
+        if segment.kind != .Unnamed and segment.index != 0 {
+            fatal_bug("a named segment of a declaration path has an index")
+        }
+        let Some(id) = parent else {
+            if segment.kind != .Package {
+                fatal_bug("a declaration path does not begin with a package")
+            }
+            return None
+        }
+        let above = self.table.get(id)
+        let fits = match segment.kind {
+            .Package => false,
+            .Module => not above.segment.is_item(),
+            .Item | .Unnamed => true,
+        }
+        if not fits { fatal_bug("a package or a module is below an item in a declaration path") }
+        Some(above.fingerprint)
+    }
+}
+
+// The hash under which the table finds a path: of its parent's id and its segment.
+fn key_hash(parent: ?DeclId, segment: &Segment) u64 {
+    let above = if parent is Some(id) { (id.raw() as u64) + 1 } else { 0 }
+    var h = SipHash13.init(0, 0)
+    h.update_u64(above << 32 | (segment.name.raw() as u64))
+    h.update_u64((segment.index as u64) << 8 | (segment.kind as u8 as u64))
+    h.finish()
+}
+
+// The stable hash of a path from the one of the path above it.
+fn path_fingerprint(symbols: &Symbols, above: ?Fingerprint, segment: &Segment) Fingerprint {
+    var h = Hasher.init()
+    if above is Some(fingerprint) {
+        h.update_bool(true)
+        h.update_fingerprint(fingerprint)
+    } else {
+        h.update_bool(false)
+    }
+    h.update_u8(segment.kind as u8)
+    h.update_sym(symbols, segment.name)
+    h.update_u32(segment.index)
+    h.finish()
+}
+
+// True when `text` can be written without quotes.
+fn is_ident(text: []u8) bool {
+    let first = *(text.get(0) ?? return false)
+    if is_digit(first) { return false }
+    for byte in text {
+        if not is_ident_byte(byte) { return false }
+    }
+    true
+}
+
+fn is_digit(byte: u8) bool { byte >= b'0' and byte <= b'9' }
+
+fn is_ident_byte(byte: u8) bool {
+    is_digit(byte) or
+        byte == b'_' or
+        (byte >= b'a' and byte <= b'z') or
+        (byte >= b'A' and byte <= b'Z')
+}
+
+// Appends one segment: its name, quoted when it must be, and `#index` for an unnamed item.
+fn write_segment(out: &mut List(u8), symbols: &Symbols, segment: &Segment) AllocError!void {
+    let name = symbols.text(segment.name)
+    if is_ident(name) {
+        out.extend_from_slice(name)?
+    } else {
+        out.push(QUOTE)?
+        push_escaped(out, name)?
+        out.push(QUOTE)?
+    }
+    if segment.kind == .Unnamed {
+        out.push(INDEX_MARK)?
+        var digits: [20]u8 = [0] ** 20
+        out.extend_from_slice(str.fmt_u64(&mut digits, segment.index as u64))?
+    }
+}
+
+// A position in the text of a path.
+const Scanner = struct {
+    text: []u8,
+    at: usize,
+
+    // Steps over `mark` when the text continues with it.
+    fn take(self: &mut Scanner, mark: []u8) bool {
+        let next = self.text.slice(self.at, self.at + mark.len) ?? return false
+        if next != mark { return false }
+        self.at += mark.len
+        true
+    }
+
+    // The segment at the position, of kind `kind` or unnamed when it has an index; `None` when
+    // there is none.
+    fn segment(self: &mut Scanner, symbols: &Symbols, kind: SegmentKind) Stop!?Segment {
+        let name = self.name(symbols)? ?? return Ok(None)
+        if not self.take("#") { return Ok(Some(Segment { kind, name, index: 0 })) }
+        let index = self.index() ?? return Ok(None)
+        Ok(Some(Segment.unnamed(name, index)))
+    }
+
+    // The name at the position, interned; `None` when the text has none here.
+    fn name(self: &mut Scanner, symbols: &Symbols) Stop!?Sym {
+        if self.take("\"") { return self.quoted(symbols) }
+        let start = self.at
+        while self.text.get(self.at) is Some(byte) and is_ident_byte(*byte) { self.at += 1 }
+        let ident = self.text.slice(start, self.at) ?? return Ok(None)
+        if not is_ident(ident) { return Ok(None) }
+        Ok(Some(symbols.intern(ident)?))
+    }
+
+    // The rest of a quoted name, the closing quote included.  Only this case needs memory of its
+    // own for the bytes the escapes spell.
+    fn quoted(self: &mut Scanner, symbols: &Symbols) Stop!?Sym {
+        let start = self.at
+        while self.text.get(self.at) is Some(byte) and *byte != QUOTE {
+            self.at += if *byte == BACKSLASH { 2 } else { 1 }
+        }
+        let spelled = self.text.slice(start, self.at) ?? return Ok(None)
+        if not self.take("\"") { return Ok(None) }
+        defer var name = List(u8).init(heap.page())
+        match push_unescaped(&mut name, spelled) {
+            Ok(_) => Ok(Some(symbols.intern(name.as_slice())?)),
+            Err(.OutOfMemory) => Err(.OutOfMemory),
+            Err(.InvalidEscape) => Ok(None),
+        }
+    }
+
+    // Reads a decimal index without a leading zero that fits 32 bits.
+    fn index(self: &mut Scanner) ?u32 {
+        let start = self.at
+        var value: u32 = 0
+        while self.text.get(self.at) is Some(byte) and is_digit(*byte) {
+            let shifted = value.checked_mul(DECIMAL)?
+            value = shifted.checked_add((*byte - b'0') as u32)?
+            self.at += 1
+        }
+        let count = self.at - start
+        if count == 0 { return None }
+        if count > 1 and self.text.get(start) is Some(first) and *first == b'0' { return None }
+        Some(value)
+    }
+}
+
+test "an id and its option are 4 bytes, a segment 12 and a stored path 32" {
+    testing.expect_eq(4usize, DeclId.size)?
+    testing.expect_eq(4usize, (?DeclId).size)?
+    testing.expect_eq(12usize, Segment.size)?
+    testing.expect_eq(32usize, Node.size)?
+}
+
+// The path `std.collections::List.push` and the ids of its four prefixes.
+fn sample(decls: &Decls, symbols: &Symbols) Stop![4]DeclId {
+    let root = decls.intern(symbols, None, Segment.root(symbols.intern("std")?))?
+    let module = decls.intern(symbols, Some(root), Segment.module(symbols.intern("collections")?))?
+    let list = decls.intern(symbols, Some(module), Segment.item(symbols.intern("List")?))?
+    let push = decls.intern(symbols, Some(list), Segment.item(symbols.intern("push")?))?
+    Ok([root, module, list, push])
+}
+
+test "a path gets one id; its parent and segment read back" {
+    defer let symbols = Symbols.init()?
+    defer let decls = Decls.init()?
+    let first = sample(&decls, &symbols)?
+    let again = sample(&decls, &symbols)?
+    expect first == again
+    testing.expect_eq(4usize, decls.len())?
+    let root = first[0]
+    let module = first[1]
+    let list = first[2]
+    let push = first[3]
+    expect decls.parent(root) is None
+    expect decls.parent(push) == Some(list)
+    expect decls.parent(list) == Some(module)
+    expect decls.segment(list) == Segment.item(symbols.intern("List")?)
+    testing.expect_eq(4usize, decls.depth(push))?
+    // The same name as another kind, or below another parent, is another path.
+    let as_module = decls.intern(&symbols, Some(module), Segment.module(symbols.intern("List")?))?
+    expect as_module != list
+    let test_word = symbols.intern("test")?
+    let zeroth = decls.intern(&symbols, Some(module), Segment.unnamed(test_word, 0))?
+    let third = decls.intern(&symbols, Some(module), Segment.unnamed(test_word, 3))?
+    expect zeroth != third
+}
+
+// The text of `id`.
+fn text_of(decls: &Decls, symbols: &Symbols, id: DeclId, out: &mut List(u8)) AllocError![]u8 {
+    out.clear()
+    decls.write_path(id, symbols, out)?
+    Ok(out.as_slice())
+}
+
+const ROUND_TRIPS: [8][]u8 = [
+    "std",
+    "std.collections",
+    "std.collections::List",
+    "std.collections::List.push",
+    "app.main::test#3",
+    "app.main::run.closure#0.closure#12",
+    "\"dev.charmi.web\".router::Route",
+    "app::\"a \\\"b\\\"\\n\"",
+]
+
+test "the text of a path reads back as the same id and writes the same text" (alloc: Allocator) {
+    defer let symbols = Symbols.init()?
+    defer let decls = Decls.init()?
+    defer var out = List(u8).init(alloc)
+    for text in ROUND_TRIPS {
+        let id = decls.parse_path(text, &symbols)? ?? return Err(.Bug)
+        testing.expect_eq([]u8, text, text_of(&decls, &symbols, id, &mut out)?)?
+        expect decls.parse_path(text, &symbols)? == Some(id)
+    }
+    let sampled = sample(&decls, &symbols)?
+    let list = sampled[2]
+    let push = sampled[3]
+    expect decls.parse_path("std.collections::List", &symbols)? == Some(list)
+    expect decls.parse_path("std.collections::List.push", &symbols)? == Some(push)
+    // A module and an item of one name are told apart by where `::` stands.
+    expect decls.parse_path("std.collections.List", &symbols)? != Some(list)
+}
+
+const NOT_PATHS: [12][]u8 = [
+    "",
+    ".",
+    "std.",
+    "std..x",
+    "::x",
+    "std::",
+    "std::a::b",
+    "9lives",
+    "std.test#0",
+    "app::test#",
+    "app::test#01",
+    "app::test#4294967296",
+]
+
+test "what is not a path is refused, and a path ends where its text does" {
+    defer let symbols = Symbols.init()?
+    defer let decls = Decls.init()?
+    for text in NOT_PATHS { expect decls.parse_path(text, &symbols)? is None }
+    expect decls.parse_path("app::\"open", &symbols)? is None
+    expect decls.parse_path("app::\"\\q\"", &symbols)? is None
+    let (list, taken) = decls.scan_path("std.collections::List(u8)", &symbols)? ?? return Err(.Bug)
+    testing.expect_eq(21usize, taken)?
+    expect decls.parse_path("std.collections::List", &symbols)? == Some(list)
+    let (root, short) = decls.scan_path("std, u8", &symbols)? ?? return Err(.Bug)
+    testing.expect_eq(3usize, short)?
+    expect decls.parent(root) is None
+    // A separator that nothing follows is not part of the path.
+    let (_, before_dot) = decls.scan_path("std.collections.", &symbols)? ?? return Err(.Bug)
+    testing.expect_eq(15usize, before_dot)?
+}
+
+test "the fingerprint depends on the texts and the kinds, not on the ids" {
+    defer let one = Symbols.init()?
+    defer let two = Symbols.init()?
+    defer let here = Decls.init()?
+    defer let there = Decls.init()?
+    _ = two.intern("filler")?
+    _ = there.parse_path("other.package::Thing", &two)?
+    let a = here.parse_path("std.collections::List.push", &one)? ?? return Err(.Bug)
+    let b = there.parse_path("std.collections::List.push", &two)? ?? return Err(.Bug)
+    expect a != b
+    expect here.fingerprint(a).eql(&there.fingerprint(b))
+    let module = here.parse_path("std.collections.List", &one)? ?? return Err(.Bug)
+    let item = here.parse_path("std.collections::List", &one)? ?? return Err(.Bug)
+    let unnamed = here.parse_path("std.collections::List#0", &one)? ?? return Err(.Bug)
+    let next = here.parse_path("std.collections::List#1", &one)? ?? return Err(.Bug)
+    expect not here.fingerprint(module).eql(&here.fingerprint(item))
+    expect not here.fingerprint(item).eql(&here.fingerprint(unnamed))
+    expect not here.fingerprint(unnamed).eql(&here.fingerprint(next))
+    // Pinned: a path's fingerprint is part of cache keys and symbol names.
+    testing.expect_eq([]u8, "2e2fc55a5ab8b786152018909b0df24e", &here.fingerprint(a).to_hex())?
+}
+
+const WORKERS: u32 = 8
+const SHARED_ITEMS: u32 = 2000
+const STRIDES: [8]u32 = [1, 3, 7, 9, 11, 13, 17, 19]
+
+// One worker of the concurrent test: interns every shared item below `module`, each in its own
+// order, and counts what is wrong with the ids.
+fn intern_items(
+    decls: &Decls,
+    symbols: &Symbols,
+    module: DeclId,
+    worker: u32,
+    wrong: &Atomic(u32),
+) void {
+    let stride = STRIDES.get(worker as usize) ?? &1
+    let Ok(word) = symbols.intern("closure") else { return }
+    for step in 0u32..SHARED_ITEMS {
+        let segment = Segment.unnamed(word, (step * *stride + worker * 499) % SHARED_ITEMS)
+        let id = decls.intern(symbols, Some(module), segment) else |_| {
+            _ = wrong.fetch_add(1, .Relaxed)
+            continue
+        }
+        if decls.segment(id) != segment or decls.parent(id) != Some(module) {
+            _ = wrong.fetch_add(1, .Relaxed)
+        }
+    }
+}
+
+test "many workers interning overlapping paths: one id per path" (alloc: Allocator) {
+    defer let symbols = Symbols.init()?
+    defer let decls = Decls.init()?
+    let module = decls.parse_path("app.main", &symbols)? ?? return Err(.Bug)
+    defer let wrong = Atomic(u32).init(0)
+    thread.scope(alloc, fn |&decls, &symbols, &wrong, module| (g) {
+        for worker in 0u32..WORKERS {
+            g.spawn(fn |&decls, &symbols, &wrong, module, worker| () {
+                intern_items(&decls, &symbols, module, worker, &wrong)
+            })
+        }
+    })
+    expect wrong.load(.Relaxed) == 0
+    // The package, the module and one id per item.
+    testing.expect_eq((SHARED_ITEMS as usize) + 2, decls.len())?
+}
