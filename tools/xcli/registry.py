@@ -41,7 +41,7 @@ COMMANDS = (
             "build",
             needs_slice=True),
     Command("next", "next check | build | test [DIR...] | corpus [-k PAT] | lint",
-            "The new compiler, charmc2/ (build/next/charmc): check and build it, run the `test` blocks of source directories,\n"
+            "The new compiler, charmc2/ (build/next/charmc): check every module of it (a test build that runs nothing), build it, run the `test` blocks of source directories,\n"
             "run the corpus with it (pass, fail and not-yet-supported counts, changes since the last run), lint (layers, clean room)",
             INNER, "next", needs_slice=True),
     Command("golden", "golden [--fast] [-k PAT] [--dump DIR] [--update]",
