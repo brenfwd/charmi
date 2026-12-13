@@ -1,0 +1,324 @@
+// analysis.flow.graph: the shape of a function's control flow.
+//
+// Exports (`import analysis.flow.graph.Graph`): `Graph`, `Edge`.
+//
+// The successors of a block are the blocks its terminator names, each once, in the order first
+// named; the predecessors of a block are the blocks that name it, in block order.  Both are flat
+// arrays with a start index per block.
+//
+// One depth-first search from the entry, successors in order, gives the reachable blocks their
+// pre-order and post-order numbers and finds the retreating edges (those to a block whose search
+// is still open: every cycle has one).  The reverse post-order is the forward solver's visiting
+// order; the targets of retreating edges are its widening points.  Unreachable blocks have no
+// number.  The search is a loop over an explicit stack, so no graph is too deep for it.
+
+import base.bitset.BitSet
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+
+/// An edge of the control-flow graph.
+pub const Edge = struct {
+    pub from: BlockId,
+    pub to: BlockId,
+}
+
+// How far the search has got with a block.
+const Visit = enum(u8) {
+    New,
+    Open,
+    Done,
+}
+
+/// The successors, predecessors and depth-first orders of one function's blocks.
+pub const Graph = linear struct {
+    block_count: u32,
+    succ_first: List(u32),
+    succs: List(BlockId),
+    pred_first: List(u32),
+    preds: List(BlockId),
+    // The reachable blocks in pre-order, and in post-order.
+    pre: List(BlockId),
+    post: List(BlockId),
+    // Per block: its pre-order and post-order numbers, when reachable.
+    pre_number: List(?u32),
+    post_number: List(?u32),
+    // Per pre-order number: the largest pre-order number among its search-tree descendants.
+    last_descendant: List(u32),
+    // Per pre-order number: the pre-order number of its search-tree parent (the entry's is 0).
+    tree_parent: List(u32),
+    retreating: List(Edge),
+    widen: BitSet,
+
+    /// The graph of `function`'s blocks.
+    pub fn build(ctx: &Ctx, function: &Function) Stop!Graph {
+        let alloc = ctx.alloc()
+        let count = function.blocks().len
+        var graph = Graph {
+            block_count: count,
+            succ_first: List(u32).init(alloc),
+            succs: List(BlockId).init(alloc),
+            pred_first: List(u32).init(alloc),
+            preds: List(BlockId).init(alloc),
+            pre: List(BlockId).init(alloc),
+            post: List(BlockId).init(alloc),
+            pre_number: List(?u32).init(alloc),
+            post_number: List(?u32).init(alloc),
+            last_descendant: List(u32).init(alloc),
+            tree_parent: List(u32).init(alloc),
+            retreating: List(Edge).init(alloc),
+            widen: BitSet.init(alloc, count as usize)?,
+        }
+        errdefer graph.deinit()
+        graph.link(ctx, function)?
+        graph.search(ctx)?
+        Ok(graph)
+    }
+
+    /// Frees the graph.
+    pub fn deinit(self: Graph) void {
+        let Graph {
+            block_count: _,
+            succ_first,
+            succs,
+            pred_first,
+            preds,
+            pre,
+            post,
+            pre_number,
+            post_number,
+            last_descendant,
+            tree_parent,
+            retreating,
+            widen,
+        } = self
+        succ_first.deinit()
+        succs.deinit()
+        pred_first.deinit()
+        preds.deinit()
+        pre.deinit()
+        post.deinit()
+        pre_number.deinit()
+        post_number.deinit()
+        last_descendant.deinit()
+        tree_parent.deinit()
+        retreating.deinit()
+        widen.deinit()
+    }
+
+    /// The number of blocks, reachable or not.
+    pub fn block_count(self: &Graph) u32 { self.block_count }
+
+    /// The blocks control may go to from `block`, each once, in the order its terminator names them.
+    pub fn succs(self: &Graph, block: BlockId) []BlockId {
+        run_of(&self.succ_first, &self.succs, block)
+    }
+
+    /// The blocks whose terminator names `block`, each once, in block order.
+    pub fn preds(self: &Graph, block: BlockId) []BlockId {
+        run_of(&self.pred_first, &self.preds, block)
+    }
+
+    /// True when control can reach `block` from the entry.
+    pub fn reachable(self: &Graph, block: BlockId) bool { self.pre_index(block) is Some(_) }
+
+    /// The reachable blocks in depth-first pre-order.
+    pub fn preorder(self: &Graph) []BlockId { self.pre.as_slice() }
+
+    /// The reachable blocks in depth-first post-order: the backward solver's order.
+    pub fn postorder(self: &Graph) []BlockId { self.post.as_slice() }
+
+    /// The number of reachable blocks.
+    pub fn reachable_count(self: &Graph) u32 { count(self.pre.len()) }
+
+    /// The block at reverse post-order position `index`: the forward solver's order.
+    pub fn rpo(self: &Graph, index: u32) ?BlockId {
+        let count = self.post.len()
+        if (index as usize) >= count { return None }
+        Some(*(self.post.get(count - 1 - index as usize) ?? return None))
+    }
+
+    /// The pre-order number of `block`, `None` when it is unreachable.
+    pub fn pre_index(self: &Graph, block: BlockId) ?u32 {
+        *(self.pre_number.get(block.raw() as usize) ?? return None)
+    }
+
+    /// The position of `block` in post-order, `None` when it is unreachable.
+    pub fn post_index(self: &Graph, block: BlockId) ?u32 {
+        *(self.post_number.get(block.raw() as usize) ?? return None)
+    }
+
+    /// The position of `block` in reverse post-order, `None` when it is unreachable.
+    pub fn rpo_index(self: &Graph, block: BlockId) ?u32 {
+        let post = self.post_index(block) ?? return None
+        Some(self.reachable_count() - 1 - post)
+    }
+
+    /// The edges to a block whose search was still open: every cycle has one, in search order.
+    pub fn retreating(self: &Graph) []Edge { self.retreating.as_slice() }
+
+    /// True when `block` is the target of a retreating edge: where a solver widens.
+    pub fn is_widening_point(self: &Graph, block: BlockId) bool {
+        self.widen.contains(block.raw() as usize)
+    }
+
+    /// True when the search tree has `ancestor` above `descendant` or equal to it, both given by
+    /// pre-order number.
+    pub fn tree_contains(self: &Graph, ancestor: u32, descendant: u32) bool {
+        let last = *(self.last_descendant.get(ancestor as usize) ?? return false)
+        ancestor <= descendant and descendant <= last
+    }
+
+    /// The pre-order number of the search-tree parent of pre-order number `number`; the entry's
+    /// parent is itself.
+    pub fn tree_parent(self: &Graph, number: u32) u32 {
+        *(self.tree_parent.get(number as usize) ?? return 0)
+    }
+
+    /// The reachable block with pre-order number `number`.
+    pub fn at_pre(self: &Graph, number: u32) ?BlockId {
+        Some(*(self.pre.get(number as usize) ?? return None))
+    }
+
+    // Fills the successor and predecessor arrays.
+    fn link(self: &mut Graph, ctx: &Ctx, function: &Function) Stop!void {
+        let alloc = ctx.alloc()
+        defer var named = List(BlockId).init(alloc)
+        defer var counts = List(u32).init(alloc)
+        // Per block: the last block whose terminator named it, so a target named twice counts once.
+        defer var named_by = List(?BlockId).init(alloc)
+        for _ in 0..self.block_count {
+            counts.push(0)?
+            named_by.push(None)?
+        }
+        for block in function.blocks().iter() {
+            ctx.check()?
+            named.clear()
+            function.terminator(block).targets(&mut named)?
+            self.succ_first.push(count(self.succs.len()))?
+            for target in named.as_slice() {
+                let seen = named_by.get_mut(target.raw() as usize)
+                    ?? return Err(ctx.bug("flow: a target outside the function"))
+                if *seen == Some(block) { continue }
+                *seen = Some(block)
+                self.succs.push(target)?
+                if counts.get_mut(target.raw() as usize) is Some(n) { *n += 1 }
+            }
+        }
+        self.succ_first.push(count(self.succs.len()))?
+        self.fill_preds(ctx, &counts)
+    }
+
+    // Fills the predecessor arrays from the successors, given each block's number of predecessors.
+    fn fill_preds(self: &mut Graph, ctx: &Ctx, counts: &List(u32)) Stop!void {
+        var total: u32 = 0
+        for n in counts.as_slice() {
+            self.pred_first.push(total)?
+            total += n
+        }
+        self.pred_first.push(total)?
+        defer var cursor = List(u32).init(ctx.alloc())
+        for first in self.pred_first.as_slice() { cursor.push(first)? }
+        for _ in 0..total { self.preds.push(BlockId.MIN)? }
+        for index in 0..self.block_count {
+            let block = BlockId.try_from(index) ?? return Err(ctx.bug("flow: too many blocks"))
+            for target in run_of(&self.succ_first, &self.succs, block) {
+                let at = cursor.get_mut(target.raw() as usize)
+                    ?? return Err(ctx.bug("flow: a lost edge"))
+                if self.preds.get_mut(*at as usize) is Some(slot) { *slot = block }
+                *at += 1
+            }
+        }
+        Ok()
+    }
+
+    // The depth-first search from the entry.
+    fn search(self: &mut Graph, ctx: &Ctx) Stop!void {
+        let alloc = ctx.alloc()
+        defer var visit = List(Visit).init(alloc)
+        for _ in 0..self.block_count {
+            visit.push(.New)?
+            self.pre_number.push(None)?
+            self.post_number.push(None)?
+        }
+        let entry = BlockId.try_from(0) ?? return Ok()
+        if self.block_count == 0 { return Ok() }
+        // Each open block and the index of the next successor to look at.
+        defer var stack = List((BlockId, u32)).init(alloc)
+        self.open(&mut visit, entry, 0)?
+        stack.push((entry, 0))?
+        while stack.last() is Some(top) {
+            let (block, next) = *top
+            let successors = self.succs(block)
+            if successors.get(next as usize) is Some(target) {
+                if stack.last_mut() is Some(slot) { slot.1 = next + 1 }
+                self.step(ctx, &mut visit, &mut stack, block, *target)?
+            } else {
+                _ = stack.pop()
+                self.close(&mut visit, block)?
+            }
+        }
+        Ok()
+    }
+
+    // Follows the edge `from -> to` during the search.
+    fn step(
+        self: &mut Graph,
+        ctx: &Ctx,
+        visit: &mut List(Visit),
+        stack: &mut List((BlockId, u32)),
+        from: BlockId,
+        to: BlockId,
+    ) Stop!void {
+        let state = *(visit.get(to.raw() as usize) ?? return Err(ctx.bug("flow: a lost block")))
+        match state {
+            .New => {
+                ctx.check()?
+                let parent = self.pre_index(from) ?? 0
+                self.open(visit, to, parent)?
+                stack.push((to, 0))?
+            },
+            .Open => {
+                self.retreating.push(Edge { from, to })?
+                _ = self.widen.insert(to.raw() as usize)
+            },
+            .Done => {},
+        }
+        Ok()
+    }
+
+    fn open(self: &mut Graph, visit: &mut List(Visit), block: BlockId, parent: u32) Stop!void {
+        let number = count(self.pre.len())
+        self.pre.push(block)?
+        self.last_descendant.push(number)?
+        self.tree_parent.push(parent)?
+        if self.pre_number.get_mut(block.raw() as usize) is Some(slot) { *slot = Some(number) }
+        if visit.get_mut(block.raw() as usize) is Some(slot) { *slot = .Open }
+        Ok()
+    }
+
+    fn close(self: &mut Graph, visit: &mut List(Visit), block: BlockId) Stop!void {
+        let number = count(self.post.len())
+        self.post.push(block)?
+        if self.post_number.get_mut(block.raw() as usize) is Some(slot) { *slot = Some(number) }
+        if visit.get_mut(block.raw() as usize) is Some(slot) { *slot = .Done }
+        // Every block numbered after this one in pre-order so far is its descendant.
+        let last = count(self.pre.len()) - 1
+        if self.pre_index(block) is Some(own) {
+            if self.last_descendant.get_mut(own as usize) is Some(slot) { *slot = last }
+        }
+        Ok()
+    }
+}
+
+// The run `[first[block], first[block + 1])` of `items`.
+fn run_of(first: &List(u32), items: &List(BlockId), block: BlockId) []BlockId {
+    let index = block.raw() as usize
+    let lo = *(first.get(index) ?? return &[]) as usize
+    let hi = *(first.get(index + 1) ?? return &[]) as usize
+    items.as_slice().slice(lo, hi) ?? &[]
+}
+
+// A length as a 32-bit number: a function has fewer than 2^32 blocks.
+fn count(len: usize) u32 { len.truncate(u32) }
