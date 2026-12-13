@@ -8,8 +8,9 @@
 // line that breaks, fits in the width minus the column.  "The parts after it" are the rest of
 // the stack, each in its own mode; a group among them that is not hard counts as broken when its
 // parent is, so the measure stops at its first line.  The measure gives up as soon as the
-// remaining width is spent, so it reads at most a line's worth of parts: layout is linear in the
-// size of the document but for `Choice`, which measures its first alternative.
+// remaining width is spent, so it reads at most a line's worth of parts, and a flat part that
+// spans no lines counts as its flat width without being read: layout is linear in the size of
+// the document but for `Choice`, which measures its first alternative.
 //
 // Width is counted in code points.  A trailing comment does not count: it is kept until the line
 // ends and then printed at the column it had in the source when that is at least two columns
@@ -59,6 +60,8 @@ const Printer = linear struct {
     kept: usize,
     cmds: List(Cmd),
     measure: List(Cmd),
+    // The parts left to print of a flat part (`flat_run`).
+    flat: List(DocId),
     pending: List(Trailing),
 
     fn deinit(self: Printer) void {
@@ -71,21 +74,22 @@ const Printer = linear struct {
             kept: _,
             cmds,
             measure,
+            flat,
             pending,
         } = self
         cmds.deinit()
         measure.deinit()
+        flat.deinit()
         pending.deinit()
     }
 
     fn put(self: &mut Printer, bytes: []u8) AllocError!void {
         self.out.extend_from_slice(bytes)?
         self.column += text_width(bytes)
-        for b in bytes {
-            if b != b' ' {
-                self.started = true
-                self.kept = self.out.len()
-            }
+        // A text that is not only spaces is kept whole, its trailing spaces too.
+        if bytes.len > 0 and (bytes[0] != b' ' or not is_spaces(bytes)) {
+            self.started = true
+            self.kept = self.out.len()
         }
         Ok()
     }
@@ -222,6 +226,11 @@ const Printer = linear struct {
         self.measure.push(next)?
         while left >= 0 {
             let cmd = self.next_measured(&mut rest) ?? return Ok(true)
+            // A flat part on one line takes its flat width, known since it was made.
+            if cmd.mode == .Flat and not self.doc.spans_lines(cmd.doc) {
+                left -= self.doc.width(cmd.doc) as i64
+                continue
+            }
             if open(self.doc, cmd, &mut self.measure)? { continue }
             match self.doc.part(cmd.doc) {
                 .Group(child) => {
@@ -280,7 +289,38 @@ const Printer = linear struct {
         self.cmds.push(Cmd { indent: cmd.indent, mode: .Broken, doc: b, hugged: cmd.hugged })
     }
 
+    // Prints `root`, a part that is flat and spans no lines, with nothing left to decide: no
+    // line in it breaks, and it holds no comment.
+    fn flat_run(self: &mut Printer, root: DocId) AllocError!void {
+        self.flat.clear()
+        self.flat.push(root)?
+        while self.flat.pop() is Some(id) {
+            match self.doc.part(id) {
+                .Text(bytes) => self.put(bytes)?,
+                .Lines(lines) => self.put(lines.text)?,
+                .Line(kind) => if kind == .Space { self.spaces(1)? },
+                .Group(child) | .Indent(child) | .Flat(child) => self.flat.push(child)?,
+                .IfBroken(pair) => self.flat.push(pair.b)?,
+                .Choice(pair) | .Hug(pair) | .Either(pair) => self.flat.push(pair.a)?,
+                .Concat(span) => {
+                    var i = span.len
+                    while i > 0 {
+                        i -= 1
+                        self.flat.push(self.doc.run_at(span.first + i))?
+                    }
+                },
+                .Comment(comment) => self.pending.push(comment)?,
+            }
+        }
+        Ok()
+    }
+
     fn step(self: &mut Printer, cmd: Cmd) AllocError!void {
+        // After a trailing comment the next text starts a line at the command's indentation,
+        // which only the general walk tracks.
+        if cmd.mode == .Flat and self.pending.is_empty() and not self.doc.spans_lines(cmd.doc) {
+            return self.flat_run(cmd.doc)
+        }
         if open(self.doc, cmd, &mut self.cmds)? { return Ok() }
         match self.doc.part(cmd.doc) {
             .Text(bytes) => self.text(cmd.indent, bytes),
@@ -294,6 +334,13 @@ const Printer = linear struct {
             .Indent(_) | .Concat(_) | .IfBroken(_) | .Flat(_) => Ok(),
         }
     }
+}
+
+fn is_spaces(bytes: []u8) bool {
+    for b in bytes {
+        if b != b' ' { return false }
+    }
+    true
 }
 
 // The alternative of a choice a measure follows: the first one flat in a flat part, and after
@@ -361,6 +408,7 @@ pub fn layout(
         kept: 0,
         cmds: List(Cmd).init(alloc),
         measure: List(Cmd).init(alloc),
+        flat: List(DocId).init(alloc),
         pending: List(Trailing).init(alloc),
     }
     let result = run(&mut printer, root)

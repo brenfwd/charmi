@@ -133,41 +133,69 @@ const WIDE: u32 = 1 << 30
 
 fn add_width(a: u32, b: u32) u32 { if a + b > WIDE { WIDE } else { a + b } }
 
+// What the layout asks of every part, computed when it is made.
+const Info = struct {
+    // The width printed flat.
+    width: u32,
+    // It holds a hard line or a trailing comment, so its groups cannot be flat.
+    hard: bool,
+    // It holds a hard line anywhere (see `Doc.spans_lines`).
+    multi: bool,
+}
+
+// The parts every document starts with, at these ids.  A part never changes once made, so one
+// copy serves every use of the empty part, a space, a comma and each kind of line.
+const EMPTY: u32 = 0
+const SPACE: u32 = 1
+const COMMA: u32 = 2
+const SOFT: u32 = 3
+const SPACE_LINE: u32 = 4
+const HARD: u32 = 5
+const BLANK: u32 = 6
+const FRESH: u32 = 7
+
 /// The parts of one document.  Linear: `deinit` frees it.
 pub const Doc = linear struct {
     parts: List(Part),
-    widths: List(u32),
-    hards: List(bool),
-    multis: List(bool),
+    infos: List(Info),
     runs: List(DocId),
     stack: List(DocId),
     empty_id: DocId,
 
-    /// A document with no parts but the empty one; its arrays come from `alloc`.
+    /// A document with no parts but the shared ones; its arrays come from `alloc`.
     pub fn init(alloc: Allocator) AllocError!Doc {
         var doc = Doc {
             parts: List(Part).init(alloc),
-            widths: List(u32).init(alloc),
-            hards: List(bool).init(alloc),
-            multis: List(bool).init(alloc),
+            infos: List(Info).init(alloc),
             runs: List(DocId).init(alloc),
             stack: List(DocId).init(alloc),
-            empty_id: DocId.from(0),
+            empty_id: DocId.from(EMPTY),
         }
-        if doc.add(.Concat(Span { first: 0, len: 0 }), 0, false) is Err(e) {
+        if doc.add_shared() is Err(e) {
             doc.deinit()
             return Err(e)
         }
         Ok(doc)
     }
 
+    // Makes the shared parts, in the order of their ids.
+    fn add_shared(self: &mut Doc) AllocError!void {
+        _ = self.add(.Concat(Span { first: 0, len: 0 }), 0, false)?
+        _ = self.add(.Text(" "), 1, false)?
+        _ = self.add(.Text(","), 1, false)?
+        _ = self.add(.Line(.Soft), 0, false)?
+        _ = self.add(.Line(.Space), 1, false)?
+        _ = self.add(.Line(.Hard), WIDE, true)?
+        _ = self.add(.Line(.Blank), WIDE, true)?
+        _ = self.add(.Line(.Fresh), WIDE, true)?
+        Ok()
+    }
+
     /// Frees the arrays.
     pub fn deinit(self: Doc) void {
-        let Doc { parts, widths, hards, multis, runs, stack, empty_id: _ } = self
+        let Doc { parts, infos, runs, stack, empty_id: _ } = self
         parts.deinit()
-        widths.deinit()
-        hards.deinit()
-        multis.deinit()
+        infos.deinit()
         runs.deinit()
         stack.deinit()
     }
@@ -175,19 +203,19 @@ pub const Doc = linear struct {
     /// Makes room for `n` more parts and run entries.
     pub fn reserve(self: &mut Doc, n: usize) AllocError!void {
         self.parts.reserve(n)?
-        self.widths.reserve(n)?
-        self.hards.reserve(n)?
-        self.multis.reserve(n)?
+        self.infos.reserve(n)?
         self.runs.reserve(n)
     }
 
     fn add(self: &mut Doc, part: Part, width: u32, hard: bool) AllocError!DocId {
-        let id = DocId.try_from(self.parts.len().truncate(u32)) ?? return Err(.OutOfMemory)
         let multi = hard or self.holds_multi(part)
+        self.add_info(part, Info { width, hard, multi })
+    }
+
+    fn add_info(self: &mut Doc, part: Part, info: Info) AllocError!DocId {
+        let id = DocId.try_from(self.parts.len().truncate(u32)) ?? return Err(.OutOfMemory)
         self.parts.push(part)?
-        self.widths.push(width)?
-        self.hards.push(hard)?
-        self.multis.push(multi)?
+        self.infos.push(info)?
         Ok(id)
     }
 
@@ -216,15 +244,17 @@ pub const Doc = linear struct {
     }
 
     /// The width of `id` printed flat.
-    pub fn width(self: &Doc, id: DocId) u32 { *(self.widths.get(id.raw() as usize) ?? &0) }
+    pub fn width(self: &Doc, id: DocId) u32 { self.info(id).width }
 
     /// True when `id` holds a hard line or a trailing comment, so its groups cannot be flat.
-    pub fn is_hard(self: &Doc, id: DocId) bool { *(self.hards.get(id.raw() as usize) ?? &false) }
+    pub fn is_hard(self: &Doc, id: DocId) bool { self.info(id).hard }
 
     /// True when `id` holds a hard line anywhere, also where it does not make the groups around
     /// it hard (in a hug or a loose group).
-    pub fn spans_lines(self: &Doc, id: DocId) bool {
-        *(self.multis.get(id.raw() as usize) ?? &false)
+    pub fn spans_lines(self: &Doc, id: DocId) bool { self.info(id).multi }
+
+    fn info(self: &Doc, id: DocId) Info {
+        *(self.infos.get(id.raw() as usize) ?? &Info { width: 0, hard: false, multi: false })
     }
 
     /// The entry `i` of the run store.
@@ -234,24 +264,23 @@ pub const Doc = linear struct {
     pub fn empty(self: &Doc) DocId { self.empty_id }
 
     /// True when `id` prints nothing.
-    pub fn is_empty(self: &Doc, id: DocId) bool {
-        match self.part(id) {
-            .Concat(span) => span.len == 0,
-            _ => false,
-        }
-    }
+    pub fn is_empty(self: &Doc, id: DocId) bool { id == self.empty_id }
 
     /// Bytes printed as they are; `bytes` must hold no line break.
     pub fn text(self: &mut Doc, bytes: []u8) AllocError!DocId {
+        if bytes == " " { return Ok(DocId.from(SPACE)) }
+        if bytes == "," { return Ok(DocId.from(COMMA)) }
         self.add(.Text(bytes), text_width(bytes), false)
     }
 
     /// A place where the line may break.
     pub fn line(self: &mut Doc, kind: Break) AllocError!DocId {
         match kind {
-            .Soft => self.add(.Line(kind), 0, false),
-            .Space => self.add(.Line(kind), 1, false),
-            .Hard | .Blank | .Fresh => self.add(.Line(kind), WIDE, true),
+            .Soft => Ok(DocId.from(SOFT)),
+            .Space => Ok(DocId.from(SPACE_LINE)),
+            .Hard => Ok(DocId.from(HARD)),
+            .Blank => Ok(DocId.from(BLANK)),
+            .Fresh => Ok(DocId.from(FRESH)),
         }
     }
 
@@ -347,16 +376,17 @@ pub const Doc = linear struct {
             return Ok(only)
         }
         let first = self.runs.len().truncate(u32)
-        var width: u32 = 0
-        var hard = false
+        var sum = Info { width: 0, hard: false, multi: false }
         for i in mark.at..self.stack.len() {
             let id = *(self.stack.get(i) ?? &self.empty_id)
-            width = add_width(width, self.width(id))
-            hard = hard or self.is_hard(id)
+            let info = self.info(id)
+            sum.width = add_width(sum.width, info.width)
+            sum.hard = sum.hard or info.hard
+            sum.multi = sum.multi or info.multi
             self.runs.push(id)?
         }
         self.stack.truncate(mark.at)
-        self.add(.Concat(Span { first, len: count.truncate(u32) }), width, hard)
+        self.add_info(.Concat(Span { first, len: count.truncate(u32) }), sum)
     }
 }
 

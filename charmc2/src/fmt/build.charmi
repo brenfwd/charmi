@@ -35,6 +35,7 @@ import fmt.doc.DocId
 import fmt.doc.Mark
 import fmt.doc.text_width
 import syntax.lexer.Comment
+import syntax.lexer.Comments
 import syntax.token.Tok
 import syntax.token.TokenKind
 import syntax.tree.Node
@@ -70,6 +71,10 @@ pub const Builder = linear struct {
     tok_ends: List(u32),
     // Per token: how many gaps up to and including the one before it hold a comment.
     commented: List(u32),
+    // The pieces of every node, in node order: those of node `n` are
+    // `piece_store[piece_starts[n] .. piece_starts[n + 1]]`.
+    piece_store: Pieces,
+    piece_starts: List(u32),
     // Tokens whose trailing comment a list writes.
     after_taken: BitSet,
     // Tokens whose leading comments a list writes.
@@ -106,6 +111,8 @@ pub const Builder = linear struct {
             lasts: List(u32).init(alloc),
             tok_ends: List(u32).init(alloc),
             commented: List(u32).init(alloc),
+            piece_store: Pieces.init(alloc),
+            piece_starts: List(u32).init(alloc),
             after_taken,
             before_taken,
             ends,
@@ -129,12 +136,16 @@ pub const Builder = linear struct {
             lasts,
             tok_ends,
             commented,
+            piece_store,
+            piece_starts,
             after_taken,
             before_taken,
             ends,
         } = self
         ends.deinit()
         commented.deinit()
+        piece_store.deinit()
+        piece_starts.deinit()
         doc.deinit()
         docs.deinit()
         parents.deinit()
@@ -145,42 +156,81 @@ pub const Builder = linear struct {
         before_taken.deinit()
     }
 
-    // Records every node's parent; gives every node the empty document for now.
+    // Looks up once what the layouts ask of every token and node: token ends, which gaps hold a
+    // comment, each node's first and last token, parent and pieces.  Every node has the empty
+    // document for now.
     fn link(self: &mut Builder) AllocError!void {
         let count = self.syn.tree.node_count()
-        let tokens = self.syn.tree.token_count() as usize
-        self.parents.reserve(count as usize)?
-        self.docs.reserve(count as usize)?
-        self.firsts.reserve(count as usize)?
-        self.lasts.reserve(count as usize)?
+        let tokens = self.syn.tree.token_count()
+        self.reserve_tables(count as usize, tokens as usize)?
+        var seen: u32 = 0
+        for raw in 0..tokens {
+            self.tok_ends.push(self.syn.token_end(tok_at(raw)))?
+            if self.gap_holds_comment(tok_at(raw)) { seen += 1 }
+            self.commented.push(seen)?
+        }
+        for _ in 0..count {
+            self.parents.push(u32.MAX)?
+            self.docs.push(self.doc.empty())?
+        }
+        // Children come before their parent, so a node's children are complete when it is met.
+        for raw in 0..count {
+            let node = Node.try_from(raw) ?? break
+            let last = self.syn.tree.last_token(node).raw()
+            self.firsts.push(self.syn.tree.first_token(node).raw())?
+            self.lasts.push(last)?
+            _ = self.ends.insert(last as usize)
+            self.piece_starts.push(self.piece_store.len().truncate(u32))?
+            self.link_pieces(node)?
+        }
+        self.piece_starts.push(self.piece_store.len().truncate(u32))
+    }
+
+    fn reserve_tables(self: &mut Builder, nodes: usize, tokens: usize) AllocError!void {
+        self.parents.reserve(nodes)?
+        self.docs.reserve(nodes)?
+        self.firsts.reserve(nodes)?
+        self.lasts.reserve(nodes)?
+        self.piece_starts.reserve(nodes + 1)?
+        self.piece_store.reserve(nodes + tokens)?
         self.tok_ends.reserve(tokens)?
         self.commented.reserve(tokens)?
         // About four parts of the document per token.
-        self.doc.reserve(4 * tokens)?
-        for raw in 0..count {
-            self.parents.push(u32.MAX)?
-            self.docs.push(self.doc.empty())?
-            let node = Node.try_from(raw) ?? break
-            self.firsts.push(self.syn.tree.first_token(node).raw())?
-            self.lasts.push(self.syn.tree.last_token(node).raw())?
-        }
-        for raw in 0..self.syn.tree.token_count() {
-            self.tok_ends.push(self.syn.token_end(tok_at(raw)))?
-        }
-        for raw in 0..count {
-            let node = Node.try_from(raw) ?? break
-            _ = self.ends.insert(self.last(node).raw() as usize)
-            var kids = self.syn.children(node)
-            while kids.next() is Some(kid) {
-                if self.parents.get_mut(kid.raw() as usize) is Some(slot) { *slot = raw }
+        self.doc.reserve(4 * tokens)
+    }
+
+    // Appends the pieces of `node` to the piece table and records it as its children's parent.
+    fn link_pieces(self: &mut Builder, node: Node) AllocError!void {
+        var at = self.first(node).raw()
+        let end = self.last(node).raw()
+        var kids = self.syn.children(node)
+        while kids.next() is Some(kid) {
+            if self.parents.get_mut(kid.raw() as usize) is Some(slot) { *slot = node.raw() }
+            let lo = self.first(kid).raw()
+            while at < lo {
+                self.piece_store.push(.Tok(tok_at(at)))?
+                at += 1
             }
+            self.piece_store.push(.Kid(kid))?
+            let hi = self.last(kid).raw() + 1
+            if hi > at { at = hi }
         }
-        var seen: u32 = 0
-        for raw in 0..self.syn.tree.token_count() {
-            if self.has_comment(tok_at(raw)) { seen += 1 }
-            self.commented.push(seen)?
+        while at <= end {
+            self.piece_store.push(.Tok(tok_at(at)))?
+            at += 1
         }
         Ok()
+    }
+
+    // True when the gap before `tok` holds a comment: all it may hold besides spacing is
+    // comments, and a byte order mark before the first token.
+    fn gap_holds_comment(self: &Builder, tok: Tok) bool {
+        let hi = self.syn.tree.token_start(tok) as usize
+        let gap = self.syn.bytes.slice(self.gap_start(tok) as usize, hi) ?? ""
+        for b in gap {
+            if b == b'/' { return true }
+        }
+        false
     }
 
     /// True when a comment stands between two tokens of `node`.
@@ -270,24 +320,17 @@ pub const Builder = linear struct {
     pub fn pieces(self: &Builder, node: Node) AllocError!Pieces {
         var out = Pieces.init(self.alloc)
         errdefer out.deinit()
-        var at = self.first(node).raw()
-        let end = self.last(node).raw()
-        var kids = self.syn.children(node)
-        while kids.next() is Some(kid) {
-            let lo = self.first(kid).raw()
-            while at < lo {
-                out.push(.Tok(tok_at(at)))?
-                at += 1
-            }
-            out.push(.Kid(kid))?
-            let hi = self.last(kid).raw() + 1
-            if hi > at { at = hi }
-        }
-        while at <= end {
-            out.push(.Tok(tok_at(at)))?
-            at += 1
-        }
+        self.pieces_into(node, &mut out)?
         Ok(out)
+    }
+
+    /// Replaces the contents of `out` with the pieces of `node`: a list reused from node to node.
+    pub fn pieces_into(self: &Builder, node: Node, out: &mut Pieces) AllocError!void {
+        out.clear()
+        let at = node.raw() as usize
+        let lo = *(self.piece_starts.get(at) ?? return Ok())
+        let hi = *(self.piece_starts.get(at + 1) ?? return Ok())
+        out.extend_from_slice(self.piece_store.as_slice().slice(lo as usize, hi as usize) ?? &[])
     }
 
     // ---- the bytes between tokens ----
@@ -295,6 +338,11 @@ pub const Builder = linear struct {
     /// The offset where the gap before `tok` starts: the end of the token before it.
     pub fn gap_start(self: &Builder, tok: Tok) u32 {
         if tok.raw() == 0 { 0 } else { self.end_of(tok_at(tok.raw() - 1)) }
+    }
+
+    /// The comments between the token before `tok` and `tok`, from the token ends `link` found.
+    pub fn gap(self: &Builder, tok: Tok) Comments {
+        Comments.init(self.syn.bytes, self.gap_start(tok), self.syn.tree.token_start(tok))
     }
 
     /// The number of line breaks in `bytes[lo .. hi)`.
@@ -312,13 +360,9 @@ pub const Builder = linear struct {
     /// True when the gap before `tok` holds a comment.
     pub fn has_comment(self: &Builder, tok: Tok) bool {
         let raw = tok.raw() as usize
-        // `commented` is filled once by `link`; before that, the gap is scanned.
-        if self.commented.get(raw) is Some(upto) {
-            let before = if raw == 0 { 0 } else { *(self.commented.get(raw - 1) ?? &0) }
-            return *upto > before
-        }
-        var comments = self.syn.trivia(tok)
-        comments.next() is Some(_)
+        let upto = *(self.commented.get(raw) ?? return self.gap_holds_comment(tok))
+        let before = if raw == 0 { 0 } else { *(self.commented.get(raw - 1) ?? &0) }
+        upto > before
     }
 
     /// True when `comment`, in the gap before `tok`, is on the line of the token before.
@@ -328,7 +372,7 @@ pub const Builder = linear struct {
 
     /// True when the gap before `tok` holds an own-line comment.
     pub fn has_own_line_comment(self: &Builder, tok: Tok) bool {
-        var comments = self.syn.trivia(tok)
+        var comments = self.gap(tok)
         while comments.next() is Some(comment) {
             if not self.is_trailing(tok, comment) { return true }
         }
@@ -338,7 +382,7 @@ pub const Builder = linear struct {
     /// True when a comment trails `tok`: it stands after `tok` on its line.
     pub fn has_trailing(self: &Builder, tok: Tok) bool {
         let next = tok_at(tok.raw() + 1)
-        var comments = self.syn.trivia(next)
+        var comments = self.gap(next)
         if comments.next() is Some(comment) { return self.is_trailing(next, comment) }
         false
     }
@@ -347,7 +391,7 @@ pub const Builder = linear struct {
     /// `tok` when it has no comment.
     pub fn blank_before(self: &Builder, tok: Tok) bool {
         let lo = self.gap_start(tok)
-        var comments = self.syn.trivia(tok)
+        var comments = self.gap(tok)
         while comments.next() is Some(comment) {
             if not self.is_trailing(tok, comment) {
                 return self.breaks(self.end_of_trailing(tok, lo), comment.lo) >= 2
@@ -358,7 +402,7 @@ pub const Builder = linear struct {
 
     // Where the gap before `tok` continues after the comment trailing the token before.
     fn end_of_trailing(self: &Builder, tok: Tok, lo: u32) u32 {
-        var comments = self.syn.trivia(tok)
+        var comments = self.gap(tok)
         if comments.next() is Some(comment) and self.is_trailing(tok, comment) {
             comment.hi
         } else {
@@ -416,7 +460,7 @@ pub const Builder = linear struct {
     /// The own-line comments before `tok`, one per line, with no empty line between them or
     /// after them: the comments above `package` and above the first element of a list.
     pub fn tight_leading(self: &mut Builder, tok: Tok) AllocError!void {
-        var comments = self.syn.trivia(tok)
+        var comments = self.gap(tok)
         var any = false
         while comments.next() is Some(comment) {
             if self.is_trailing(tok, comment) { continue }
@@ -437,7 +481,7 @@ pub const Builder = linear struct {
         end_line: bool,
     ) AllocError!void {
         if not self.has_comment(tok) { return Ok() }
-        var comments = self.syn.trivia(tok)
+        var comments = self.gap(tok)
         var last: ?u32 = None
         var index: u32 = 0
         while comments.next() is Some(comment) {
@@ -464,7 +508,7 @@ pub const Builder = linear struct {
 
     // Where own-line comment number `n` before `tok` starts; the token's start when there is none.
     fn next_comment_start(self: &Builder, tok: Tok, n: u32) u32 {
-        var comments = self.syn.trivia(tok)
+        var comments = self.gap(tok)
         var index: u32 = 0
         while comments.next() is Some(comment) {
             if self.is_trailing(tok, comment) { continue }
@@ -477,7 +521,7 @@ pub const Builder = linear struct {
     /// The number of own-line comments before `tok` that an empty line separates from it: those
     /// up to the last empty line.
     pub fn detached_count(self: &Builder, tok: Tok) u32 {
-        var comments = self.syn.trivia(tok)
+        var comments = self.gap(tok)
         var index: u32 = 0
         var detached: u32 = 0
         var last: ?u32 = None
@@ -502,7 +546,7 @@ pub const Builder = linear struct {
     pub fn trailing(self: &mut Builder, tok: Tok) AllocError!void {
         let next = tok_at(tok.raw() + 1)
         if not self.has_comment(next) { return Ok() }
-        var comments = self.syn.trivia(next)
+        var comments = self.gap(next)
         let comment = comments.next() ?? return Ok()
         if not self.is_trailing(next, comment) { return Ok() }
         let part = self.doc.comment(self.comment_text(comment), self.column_of(comment.lo))?
