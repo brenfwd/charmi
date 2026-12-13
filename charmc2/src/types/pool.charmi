@@ -4,9 +4,10 @@
 //
 // Two structurally equal keys get the same id, from any worker, and an entry never changes after
 // it is made.  An entry is one 16-byte record (a tag, a small field, a 32-bit field and a 64-bit
-// field).  A key with a run (the elements of a tuple, the parameters of a function type, the
-// arguments of a nominal type, the bytes of a string) names the run by an id: runs are interned
-// too, so equal runs are kept once, in the pool's store, behind a 24-byte record.  Beside each
+// field: `types.entry`).  A key with a run (the elements of a tuple, the parameters of a
+// function type, the arguments of a nominal type, the bytes of a string) names the run by an
+// id: runs are interned too, so equal runs are kept once, in the pool's store, behind a 24-byte
+// record.  Beside each
 // entry the pool keeps the entry's stable hash, 16 bytes, computed once when the entry is made.
 //
 // An id is a number of this session and differs from run to run.  Whatever is observable
@@ -25,26 +26,46 @@ import base.store.Store
 import base.symbols.Symbols
 import base.table.AppendTable
 import std.collections.Set
-import std.hash.SipHash13
 import std.heap
 import std.sync.Atomic
 import std.testing
 import std.thread
+import types.entry.BASE_FROZEN
+import types.entry.BASE_FUNCTION
+import types.entry.Entry
+import types.entry.HASH_OF_INSTANCE
+import types.entry.HASH_OF_TYPE
+import types.entry.HASH_OF_VALUE
+import types.entry.INSTANCE_TAG
+import types.entry.Raw
+import types.entry.Run
+import types.entry.RunId
+import types.entry.Runs
+import types.entry.Slot
+import types.entry.TARGET_DECL
+import types.entry.TARGET_INSTANCE
+import types.entry.ValueTag
+import types.entry.decode_type
+import types.entry.decode_value
+import types.entry.encode_type
+import types.entry.encode_value
+import types.entry.high_of
+import types.entry.id_of
+import types.entry.pair
+import types.entry.type_tag
+import types.entry.values_run
 import types.key.AggregateValue
 import types.key.ArrayKey
 import types.key.BOOL
 import types.key.BigValue
 import types.key.BytesValue
 import types.key.COMPTIME_INT
-import types.key.CallConv
 import types.key.CaseValue
-import types.key.CodeKind
 import types.key.DynKey
-import types.key.DynMode
 import types.key.ErrorUnionKey
 import types.key.F32
 import types.key.F64
-import types.key.FloatKind
+import types.key.Factor
 import types.key.FloatValue
 import types.key.FnKey
 import types.key.FnRef
@@ -57,7 +78,6 @@ import types.key.InstanceKey
 import types.key.IntKind
 import types.key.IntValue
 import types.key.NominalKey
-import types.key.NominalKind
 import types.key.PRIMITIVES
 import types.key.Param
 import types.key.PointerBase
@@ -76,158 +96,12 @@ import types.key.U128
 import types.key.U64
 import types.key.U8
 import types.key.USIZE
+import types.key.UnitsKey
 import types.key.VOID
 import types.key.ValueId
 import types.key.ValueKey
 import types.key.VectorKey
 import types.kit.Kit
-
-// The record of one entry.  16 bytes.  What `small`, `a` and `b` hold depends on `tag`; when the
-// key has a run, the low half of `b` is the run's id.
-const Entry = struct {
-    tag: u8,
-    small: u8,
-    a: u32,
-    b: u64,
-
-    // The table's hash of the entry.  Of this session only: it reads ids.
-    fn hash(self: &Entry) u64 {
-        var h = SipHash13.init(0, 0)
-        h.update_u64((self.tag as u64) << 40 | (self.small as u64) << 32 | (self.a as u64))
-        h.update_u64(self.b)
-        h.finish()
-    }
-}
-
-// What a table stores per id: the entry and its stable hash.  32 bytes.
-const Slot = struct {
-    entry: Entry,
-    fingerprint: Fingerprint,
-}
-
-// The id of an interned run.
-const RunId = distinct(.niche) u32
-
-// The children of a key.  In a key on its way into the pool the items are the caller's; in the
-// table of runs they are a copy in the pool's store.  24 bytes.
-const Run = enum {
-    Types([]TypeId),
-    Params([]Param),
-    Values([]ValueId),
-    Bytes([]u8),
-    Words([]u64),
-
-    // The table's hash of the run.  Of this session only: it reads ids.
-    fn hash(self: &Run) u64 {
-        var h = SipHash13.init(0, 0)
-        match *self {
-            .Types(items) => for item in items { h.update_u64(item.raw() as u64) },
-            .Params(items) => for item in items {
-                h.update_u64(pair(item.ty.raw(), item.escape as u32))
-            },
-            .Values(items) => for item in items { h.update_u64(item.raw() as u64) },
-            .Bytes(bytes) => h.update(bytes),
-            .Words(words) => for word in words { h.update_u64(word) },
-        }
-        h.finish()
-    }
-}
-
-// A key on its way into a table: the entry it will be and, when the key has one, its run, whose
-// id becomes the low half of the entry's `b`.
-const Raw = struct {
-    entry: Entry,
-    run: ?Run,
-
-    fn plain(tag: u8, small: u8, a: u32, b: u64) Raw {
-        Raw { entry: Entry { tag, small, a, b }, run: None }
-    }
-
-    fn with_run(tag: u8, small: u8, a: u32, run: Run) Raw {
-        Raw { entry: Entry { tag, small, a, b: 0 }, run: Some(run) }
-    }
-
-    // An entry that names a run and, in the high half of `b`, holds `beside`.
-    fn with_run_beside(tag: u8, small: u8, a: u32, beside: u32, run: Run) Raw {
-        Raw { entry: Entry { tag, small, a, b: pair(0, beside) }, run: Some(run) }
-    }
-}
-
-// The tags of type entries.
-const TypeTag = enum(u8) {
-    Bool = 0,
-    Void = 1,
-    Never = 2,
-    Type = 3,
-    ComptimeInt = 4,
-    ComptimeFloat = 5,
-    Int = 6,
-    Float = 7,
-    Code = 8,
-    Ref = 9,
-    Ptr = 10,
-    Slice = 11,
-    Array = 12,
-    Tuple = 13,
-    Option = 14,
-    ErrorUnion = 15,
-    Fn = 16,
-    Vector = 17,
-    Range = 18,
-    Dyn = 19,
-    Nominal = 20,
-    SelfType = 21,
-}
-
-// The tags of value entries.  An integer has two: one that keeps a value of the range of `i64` in
-// the entry, one with a block of two words.
-const ValueTag = enum(u8) {
-    Zst = 0,
-    Bool = 1,
-    IntSmall = 2,
-    IntWide = 3,
-    Big = 4,
-    Float = 5,
-    Bytes = 6,
-    Aggregate = 7,
-    Case = 8,
-    Type = 9,
-    Fn = 10,
-    Pointer = 11,
-    Slice = 12,
-}
-
-const INSTANCE_TAG: u8 = 0
-
-const RUN_OF_ANOTHER_KIND: []u8 = "an entry of the intern pool names a run of another kind"
-
-// The first byte fed to a stable hash says which table the entry is of.
-const HASH_OF_TYPE: u8 = 1
-const HASH_OF_VALUE: u8 = 2
-const HASH_OF_INSTANCE: u8 = 3
-
-// `small` of a `Fn`, `Pointer` or `Slice` value: what `b` names.
-const TARGET_DECL: u8 = 0
-const TARGET_INSTANCE: u8 = 1
-const BASE_FROZEN: u8 = 0
-const BASE_FUNCTION: u8 = 1
-
-const HIGH_HALF: u32 = 32
-const LOW_HALF: u64 = 0xFFFF_FFFF
-
-// Two 32-bit fields in the 64-bit field of an entry.
-fn pair(low: u32, high: u32) u64 { (high as u64) << HIGH_HALF | (low as u64) }
-
-fn low_of(word: u64) u32 { (word & LOW_HALF).truncate(u32) }
-
-fn high_of(word: u64) u32 { (word >> HIGH_HALF).truncate(u32) }
-
-// The id a field of an entry holds.
-fn id_of(comptime Id: type, raw: u32) Id {
-    Id.try_from(raw) ?? fatal_bug("an entry of the intern pool holds the niche of an id")
-}
-
-fn flag(on: bool) u8 { if on { 1 } else { 0 } }
 
 /// The intern pool: every type, every frozen compile-time value and every instance key of a
 /// session, each stored once.
@@ -240,7 +114,7 @@ pub const Pool = linear struct {
     types: AppendTable(Slot, TypeId),
     values: AppendTable(Slot, ValueId),
     instances: AppendTable(Slot, InstanceId),
-    runs: AppendTable(Run, RunId),
+    runs: Runs,
     store: Store,
 
     /// The pool with the primitive types in it.
@@ -251,7 +125,7 @@ pub const Pool = linear struct {
         errdefer values.deinit()
         let instances = AppendTable(Slot, InstanceId).init()?
         errdefer instances.deinit()
-        let runs = AppendTable(Run, RunId).init()?
+        let runs = Runs.init()?
         let pool = Pool { types, values, instances, runs, store: Store.init() }
         errdefer pool.deinit()
         for key in PRIMITIVES { _ = pool.intern_plain(key)? }
@@ -289,18 +163,65 @@ pub const Pool = linear struct {
     /// The id of the type `key`, interned when it is new.  A key that is no type (an empty tuple, a
     /// vector of 3 lanes, a range of a float, a view of a struct) is a `Bug`.
     pub fn intern_type(self: &Pool, ctx: &Ctx, decls: &Decls, key: TypeKey) Stop!TypeId {
+        if key is .Units(units) { return self.intern_units(ctx, decls, &units) }
         self.check_type(ctx, &key)?
-        let entry = self.settle(&encode_type(&key))?
+        self.intern_checked(decls, &key)
+    }
+
+    // The id of the product of units `written`, or of the type it comes to: the factors of one
+    // unit are multiplied together, a unit to the power 0 is left out, what is left is put in
+    // the order of the units' stable hashes; no factor left is the number type, one of power 1
+    // is that unit.
+    fn intern_units(self: &Pool, ctx: &Ctx, decls: &Decls, written: &UnitsKey) Stop!TypeId {
+        let number = self.type_key(written.number)
+        if not (number is .Int(_) or number is .Float(_)) {
+            return Err(ctx.bug("a product of units over a type that is no number"))
+        }
+        defer var merged = List(Factor).init(ctx.alloc())
+        for factor in written.factors {
+            if not self.is_distinct(factor.unit) {
+                return Err(ctx.bug("a factor of a product of units that is no distinct type"))
+            }
+            let Some(at) = merged.position(fn |factor| (have: &Factor) bool {
+                have.unit == factor.unit
+            }) else {
+                merged.push(factor)?
+                continue
+            }
+            let have = merged.get_mut(at) ?? continue
+            have.power = have.power.checked_add(factor.power)
+                ?? return Err(ctx.bug("a power of a unit that does not fit 32 bits"))
+        }
+        defer var factors = List(Factor).init(ctx.alloc())
+        for factor in merged.as_slice() {
+            if factor.power != 0 { factors.push(factor)? }
+        }
+        factors.sort_with(fn |self| (a, b) {
+            self.stable_hash(a.unit).precedes(&self.stable_hash(b.unit))
+        })?
+        let kept = factors.as_slice()
+        if kept.len == 0 { return Ok(written.number) }
+        if kept.len == 1 and kept[0].power == 1 { return Ok(kept[0].unit) }
+        self.intern_checked(decls, &.Units(UnitsKey { number: written.number, factors: kept }))
+    }
+
+    fn is_distinct(self: &Pool, ty: TypeId) bool {
+        if self.type_key(ty) is .Nominal(nominal) { nominal.kind == .Distinct } else { false }
+    }
+
+    // Interns a key that is a type in its one stored form.
+    fn intern_checked(self: &Pool, decls: &Decls, key: &TypeKey) Stop!TypeId {
+        let entry = self.settle(&encode_type(key))?
         let hash = entry.hash()
         if self.types.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
             return Ok(id)
         }
-        self.keep(TypeId, &self.types, entry, hash, self.hash_type(Some(decls), &key))
+        self.keep(TypeId, &self.types, entry, hash, self.hash_type(Some(decls), key))
     }
 
     /// What the type `id` is.  Its runs are the pool's and live as long as it.
     pub fn type_key(self: &Pool, id: TypeId) TypeKey {
-        decode_type(self, &self.types.get(id).entry)
+        decode_type(&self.runs, &self.types.get(id).entry)
     }
 
     /// The id of the value `key`, interned when it is new.  A key that is not in its one stored
@@ -338,7 +259,7 @@ pub const Pool = linear struct {
 
     /// What the value `id` is.  Its runs are the pool's and live as long as it.
     pub fn value_key(self: &Pool, id: ValueId) ValueKey {
-        decode_value(self, &self.values.get(id).entry)
+        decode_value(&self.runs, &self.values.get(id).entry)
     }
 
     /// The type of the value `id`.
@@ -377,7 +298,7 @@ pub const Pool = linear struct {
     /// The template and the arguments of the instance `id`.
     pub fn instance_key(self: &Pool, id: InstanceId) InstanceKey {
         let entry = &self.instances.get(id).entry
-        InstanceKey { template: id_of(DeclId, entry.a), args: self.values_run(entry.b) }
+        InstanceKey { template: id_of(DeclId, entry.a), args: values_run(&self.runs, entry.b) }
     }
 
     /// The stable hash of a `TypeId`, a `ValueId` or an `InstanceId`: computed from structure and
@@ -476,36 +397,9 @@ pub const Pool = linear struct {
                 .Values(items) => .Values(self.store.keep(ValueId, items)?),
                 .Bytes(bytes) => .Bytes(self.store.keep_bytes(bytes)?),
                 .Words(words) => .Words(self.store.keep(u64, words)?),
+                .Factors(items) => .Factors(self.store.keep(Factor, items)?),
             },
         )
-    }
-
-    // The run an entry names in its `b`.
-    fn run(self: &Pool, b: u64) Run { *self.runs.get(id_of(RunId, low_of(b))) }
-
-    fn types_run(self: &Pool, b: u64) []TypeId {
-        let .Types(items) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
-        items
-    }
-
-    fn params_run(self: &Pool, b: u64) []Param {
-        let .Params(items) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
-        items
-    }
-
-    fn values_run(self: &Pool, b: u64) []ValueId {
-        let .Values(items) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
-        items
-    }
-
-    fn bytes_run(self: &Pool, b: u64) []u8 {
-        let .Bytes(bytes) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
-        bytes
-    }
-
-    fn words_run(self: &Pool, b: u64) []u64 {
-        let .Words(words) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
-        words
     }
 
     // `Err` with its reason unless `key` is a type.
@@ -554,7 +448,7 @@ pub const Pool = linear struct {
                 .Array(_) |
                 .Option(_) |
                 .ErrorUnion(_) => {},
-            .Fn(_) | .Nominal(_) => {},
+            .Fn(_) | .Nominal(_) | .Units(_) => {},
         }
         Ok()
     }
@@ -638,7 +532,7 @@ pub const Pool = linear struct {
                 self.feed_type(&mut h, array.of)
                 h.update_u64(array.len)
             },
-            .Tuple(_) | .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) => {
+            .Tuple(_) | .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) | .Units(_) => {
                 self.feed_composite(&mut h, decls, key)
             },
             .Option(of) => self.feed_type(&mut h, of),
@@ -684,6 +578,14 @@ pub const Pool = linear struct {
                 h.update_u8(nominal.kind as u8)
                 h.update_fingerprint(paths.fingerprint(nominal.decl))
                 self.feed_values(h, nominal.args)
+            },
+            .Units(units) => {
+                self.feed_type(h, units.number)
+                h.update_u64(units.factors.len as u64)
+                for factor in units.factors {
+                    self.feed_type(h, factor.unit)
+                    h.update_u32(factor.power.bit_cast(u32))
+                }
             },
             .Bool |
                 .Void |
@@ -825,261 +727,6 @@ fn without_empty_forms(key: ValueKey) ValueKey {
     }
 }
 
-// The tag of the entry of `key`.
-fn type_tag(key: &TypeKey) TypeTag {
-    match *key {
-        .Bool => .Bool,
-        .Void => .Void,
-        .Never => .Never,
-        .Type => .Type,
-        .ComptimeInt => .ComptimeInt,
-        .ComptimeFloat => .ComptimeFloat,
-        .Int(_) => .Int,
-        .Float(_) => .Float,
-        .Code(_) => .Code,
-        .Ref(_) => .Ref,
-        .Ptr(_) => .Ptr,
-        .Slice(_) => .Slice,
-        .Array(_) => .Array,
-        .Tuple(_) => .Tuple,
-        .Option(_) => .Option,
-        .ErrorUnion(_) => .ErrorUnion,
-        .Fn(_) => .Fn,
-        .Vector(_) => .Vector,
-        .Range(_) => .Range,
-        .Dyn(_) => .Dyn,
-        .Nominal(_) => .Nominal,
-        .SelfType => .SelfType,
-    }
-}
-
-// The entry of the type `key`; its run is still the key's.
-fn encode_type(key: &TypeKey) Raw {
-    let tag = type_tag(key) as u8
-    match *key {
-        .Bool | .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat | .SelfType => {
-            Raw.plain(tag, 0, 0, 0)
-        },
-        .Int(kind) => Raw.plain(tag, kind as u8, 0, 0),
-        .Float(kind) => Raw.plain(tag, kind as u8, 0, 0),
-        .Code(kind) => Raw.plain(tag, kind as u8, 0, 0),
-        .Ref(reference) => Raw.plain(tag, flag(reference.exclusive), reference.to.raw(), 0),
-        .Ptr(pointer) => Raw.plain(tag, flag(pointer.mutable), pointer.to.raw(), 0),
-        .Slice(slice) => Raw.plain(tag, flag(slice.mutable), slice.of.raw(), 0),
-        .Array(array) => Raw.plain(tag, 0, array.of.raw(), array.len),
-        .Tuple(elems) => Raw.with_run(tag, 0, 0, .Types(elems)),
-        .Option(of) => Raw.plain(tag, 0, of.raw(), 0),
-        .ErrorUnion(result) => Raw.plain(tag, 0, result.err.raw(), result.ok.raw() as u64),
-        .Fn(function) => Raw.with_run(
-            tag,
-            function.conv as u8,
-            function.result.raw(),
-            .Params(function.params),
-        ),
-        .Vector(vector) => Raw.plain(tag, vector.lanes, vector.of.raw(), 0),
-        .Range(range) => Raw.plain(tag, 0, range.of.raw(), pair(range.lo.raw(), range.hi.raw())),
-        .Dyn(view) => Raw.plain(tag, view.mode as u8, view.iface.raw(), 0),
-        .Nominal(nominal) => Raw.with_run(
-            tag,
-            nominal.kind as u8,
-            nominal.decl.raw(),
-            .Values(nominal.args),
-        ),
-    }
-}
-
-// A small field of an entry as the enum it was stored from.
-fn kind_of(comptime Kind: type, small: u8) Kind {
-    Kind.try_from(small) ?? fatal_bug("an entry of the intern pool holds an unknown kind")
-}
-
-// The key of a type entry of `pool`: the inverse of `encode_type`.
-fn decode_type(pool: &Pool, entry: &Entry) TypeKey {
-    let a = entry.a
-    match kind_of(TypeTag, entry.tag) {
-        .Bool => .Bool,
-        .Void => .Void,
-        .Never => .Never,
-        .Type => .Type,
-        .ComptimeInt => .ComptimeInt,
-        .ComptimeFloat => .ComptimeFloat,
-        .Int => .Int(kind_of(IntKind, entry.small)),
-        .Float => .Float(kind_of(FloatKind, entry.small)),
-        .Code => .Code(kind_of(CodeKind, entry.small)),
-        .Ref => .Ref(RefKey { to: id_of(TypeId, a), exclusive: entry.small != 0 }),
-        .Ptr => .Ptr(PtrKey { to: id_of(TypeId, a), mutable: entry.small != 0 }),
-        .Slice => .Slice(SliceKey { of: id_of(TypeId, a), mutable: entry.small != 0 }),
-        .Array => .Array(ArrayKey { of: id_of(TypeId, a), len: entry.b }),
-        .Tuple => .Tuple(pool.types_run(entry.b)),
-        .Option => .Option(id_of(TypeId, a)),
-        .ErrorUnion => .ErrorUnion(ErrorUnionKey {
-            err: id_of(TypeId, a),
-            ok: id_of(TypeId, low_of(entry.b))
-        }),
-        .Fn => .Fn(FnKey {
-            params: pool.params_run(entry.b),
-            result: id_of(TypeId, a),
-            conv: kind_of(CallConv, entry.small),
-        }),
-        .Vector => .Vector(VectorKey { lanes: entry.small, of: id_of(TypeId, a) }),
-        .Range => .Range(RangeKey {
-            of: id_of(TypeId, a),
-            lo: id_of(ValueId, low_of(entry.b)),
-            hi: id_of(ValueId, high_of(entry.b)),
-        }),
-        .Dyn => .Dyn(DynKey { iface: id_of(TypeId, a), mode: kind_of(DynMode, entry.small) }),
-        .Nominal => .Nominal(NominalKey {
-            kind: kind_of(NominalKind, entry.small),
-            decl: id_of(DeclId, a),
-            args: pool.values_run(entry.b),
-        }),
-        .SelfType => .SelfType,
-    }
-}
-
-// What an entry stores of a base: which kind it is, and the value that names it.
-fn base_parts(base: PointerBase) (u8, ValueId) {
-    match base {
-        .Frozen(object) => (BASE_FROZEN, object),
-        .Function(function) => (BASE_FUNCTION, function),
-    }
-}
-
-// The base an entry stores as `small` and `object`: the inverse of `base_parts`.
-fn base_of(small: u8, object: ValueId) PointerBase {
-    if small == BASE_FROZEN { .Frozen(object) } else { .Function(object) }
-}
-
-// The entry of the value `key`; its run is still the key's, or `wide` for an integer outside the
-// range of `i64`.
-fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
-    match *key {
-        .Zst(ty) => Raw.plain(ValueTag.Zst as u8, 0, ty.raw(), 0),
-        .Bool(on) => Raw.plain(ValueTag.Bool as u8, flag(on), 0, 0),
-        .Int(int) => {
-            if i64.try_from(int.bits.bit_cast(i128)) is Some(small) {
-                return Raw.plain(ValueTag.IntSmall as u8, 0, int.ty.raw(), small.bit_cast(u64))
-            }
-            *wide = [int.bits.truncate(u64), (int.bits >> 64).truncate(u64)]
-            Raw.with_run(ValueTag.IntWide as u8, 0, int.ty.raw(), .Words(wide))
-        },
-        .Big(big) => Raw.with_run(ValueTag.Big as u8, flag(big.negative), 0, .Words(big.limbs)),
-        .Float(float) => Raw.plain(ValueTag.Float as u8, 0, float.ty.raw(), float.bits),
-        .Bytes(bytes) => Raw.with_run(ValueTag.Bytes as u8, 0, bytes.ty.raw(), .Bytes(bytes.bytes)),
-        .Aggregate(aggregate) => Raw.with_run(
-            ValueTag.Aggregate as u8,
-            0,
-            aggregate.ty.raw(),
-            .Values(aggregate.elems),
-        ),
-        .Case(case) => {
-            // The payload's number plus one, so that 0 says there is none.
-            let payload = if case.payload is Some(id) { id.raw() +% 1 } else { 0 }
-            Raw.plain(ValueTag.Case as u8, 0, case.ty.raw(), pair(case.index, payload))
-        },
-        .Type(ty) => Raw.plain(ValueTag.Type as u8, 0, ty.raw(), 0),
-        .Fn(function) => encode_fn(function),
-        .Pointer(pointer) => {
-            let (small, object) = base_parts(pointer.base)
-            Raw.plain(
-                ValueTag.Pointer as u8,
-                small,
-                pointer.ty.raw(),
-                pair(object.raw(), pointer.offset),
-            )
-        },
-        .Slice(slice) => {
-            *wide = [slice.offset as u64, slice.len]
-            let (small, object) = base_parts(slice.base)
-            Raw.with_run_beside(
-                ValueTag.Slice as u8,
-                small,
-                slice.ty.raw(),
-                object.raw(),
-                .Words(wide),
-            )
-        },
-    }
-}
-
-// The two words of the run of `entry`: a wide integer's halves, a slice's offset and length.
-fn two_words(pool: &Pool, entry: &Entry) (u64, u64) {
-    let words = pool.words_run(entry.b)
-    let first = *(words.get(0) ?? fatal_bug("an entry of the intern pool lacks a word of its run"))
-    let second = *(words.get(1) ?? fatal_bug("an entry of the intern pool lacks a word of its run"))
-    (first, second)
-}
-
-// The entry of a function value.
-fn encode_fn(function: FnValue) Raw {
-    let (small, named) = match function.target {
-        .Decl(decl) => (TARGET_DECL, decl.raw()),
-        .Instance(instance) => (TARGET_INSTANCE, instance.raw()),
-    }
-    Raw.plain(ValueTag.Fn as u8, small, function.ty.raw(), named as u64)
-}
-
-// The key of a value entry of `pool`: the inverse of `encode_value`.
-fn decode_value(pool: &Pool, entry: &Entry) ValueKey {
-    let ty = entry.a
-    match kind_of(ValueTag, entry.tag) {
-        .Zst => .Zst(id_of(TypeId, ty)),
-        .Bool => .Bool(entry.small != 0),
-        .IntSmall => .Int(IntValue {
-            ty: id_of(TypeId, ty),
-            bits: (entry.b.bit_cast(i64) as i128).bit_cast(u128),
-        }),
-        .IntWide => {
-            let (low, high) = two_words(pool, entry)
-            ValueKey.Int(IntValue {
-                ty: id_of(TypeId, ty),
-                bits: (high as u128) << 64 | (low as u128)
-            })
-        },
-        .Big => .Big(BigValue {
-            negative: entry.small != 0,
-            limbs: pool.words_run(entry.b)
-        }),
-        .Float => .Float(FloatValue { ty: id_of(TypeId, ty), bits: entry.b }),
-        .Bytes => .Bytes(BytesValue { ty: id_of(TypeId, ty), bytes: pool.bytes_run(entry.b) }),
-        .Aggregate => .Aggregate(AggregateValue {
-            ty: id_of(TypeId, ty),
-            elems: pool.values_run(entry.b),
-        }),
-        .Case => {
-            let payload = high_of(entry.b)
-            ValueKey.Case(CaseValue {
-                ty: id_of(TypeId, ty),
-                index: low_of(entry.b),
-                payload: if payload == 0 { None } else { Some(id_of(ValueId, payload - 1)) },
-            })
-        },
-        .Type => .Type(id_of(TypeId, ty)),
-        .Fn => {
-            let target: FnRef = if entry.small == TARGET_DECL {
-                FnRef.Decl(id_of(DeclId, low_of(entry.b)))
-            } else {
-                FnRef.Instance(id_of(InstanceId, low_of(entry.b)))
-            }
-            ValueKey.Fn(FnValue { ty: id_of(TypeId, ty), target })
-        },
-        .Pointer => .Pointer(PointerValue {
-            ty: id_of(TypeId, ty),
-            base: base_of(entry.small, id_of(ValueId, low_of(entry.b))),
-            offset: high_of(entry.b),
-        }),
-        .Slice => {
-            let (offset, len) = two_words(pool, entry)
-            ValueKey.Slice(SliceValue {
-                ty: id_of(TypeId, ty),
-                base: base_of(entry.small, id_of(ValueId, high_of(entry.b))),
-                offset: offset.truncate(u32),
-                len,
-            })
-        },
-    }
-}
-
 // True when `bits` is a value of the integer type of `kind` in the form `IntValue` describes.
 fn int_fits(kind: IntKind, bits: u128) bool {
     let value = bits.bit_cast(i128)
@@ -1108,12 +755,6 @@ fn big_is_canonical(negative: bool, limbs: []u64) bool {
     if last < TOP_BIT { return false }
     if not negative { return true }
     last > TOP_BIT or limbs[0] != 0
-}
-
-test "an entry is 16 bytes; with its stable hash a table keeps 32 per id" {
-    testing.expect_eq(16usize, Entry.size)?
-    testing.expect_eq(32usize, Slot.size)?
-    testing.expect_eq(24usize, Run.size)?
 }
 
 // The number of runs after interning two tuple types and an instance whose runs are all
@@ -1591,4 +1232,75 @@ test "many workers interning overlapping keys yield the entries one worker yield
     for id in shared.pool.types.ids().iter() {
         expect seen.contains(&shared.pool.stable_hash(id).hash())
     }
+}
+
+// A unit of measure of the tests: the distinct type that the path `path` declares.
+fn unit(kit: &Kit, ctx: &Ctx, path: []u8) Stop!TypeId {
+    let decl = kit.decls.parse_path(path, &kit.symbols)? ?? return Err(.Bug)
+    kit.pool.intern_type(ctx, &kit.decls, .Nominal(NominalKey { kind: .Distinct, decl, args: &[] }))
+}
+
+fn product(kit: &Kit, ctx: &Ctx, number: TypeId, factors: []Factor) Stop!TypeId {
+    kit.pool.intern_type(ctx, &kit.decls, .Units(UnitsKey { number, factors }))
+}
+
+// Whether a product of units is one type however its factors are written, and comes to the
+// number type or to a unit when that is all that is left.
+fn products_are_canonical(kit: &Kit, ctx: &Ctx) Stop!bool {
+    let meters = unit(kit, ctx, "std.units::Meters")?
+    let seconds = unit(kit, ctx, "std.units::Seconds")?
+    let per = Factor { unit: seconds, power: -1 }
+    let speed = product(kit, ctx, F64, &[Factor { unit: meters, power: 1 }, per])?
+    let turned = product(kit, ctx, F64, &[per, Factor { unit: meters, power: 1 }])?
+    let merged = product(kit, ctx, F64, &[
+        Factor { unit: meters, power: 2 },
+        per,
+        Factor { unit: meters, power: -1 },
+    ])?
+    let cancelled = product(kit, ctx, F64, &[
+        Factor { unit: meters, power: 1 },
+        Factor { unit: meters, power: -1 },
+    ])?
+    let alone = product(kit, ctx, F64, &[
+        Factor { unit: seconds, power: 0 },
+        Factor { unit: meters, power: 1 },
+    ])?
+    let area = product(kit, ctx, F64, &[Factor { unit: meters, power: 2 }])?
+    let .Units(read) = kit.pool.type_key(speed) else { return Ok(false) }
+    let .Units(square) = kit.pool.type_key(area) else { return Ok(false) }
+    Ok(
+        speed == turned and
+            speed == merged and
+            cancelled == F64 and
+            alone == meters and
+            area != meters and
+            square.factors == &[Factor { unit: meters, power: 2 }] and
+            product(kit, ctx, I64, &[Factor { unit: meters, power: 1 }, per])? != speed and
+            read.number == F64 and
+            read.factors.len == 2 and
+            kit.pool
+                .stable_hash(read.factors[0].unit)
+                .precedes(&kit.pool.stable_hash(read.factors[1].unit)),
+    )
+}
+
+test "a product of units is one type however it is written; nothing left is the number, one unit is that unit" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let canonical = products_are_canonical(&kit, &ctx)
+    expect ctx.finish() is None
+    expect canonical?
+}
+
+test "a product of units over no number, or of a factor that is no distinct type, is a bug" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let per_byte = [Factor { unit: U8, power: -1 }]
+    expect refused_type(&kit, .Units(UnitsKey { number: BOOL, factors: &[] })) ==
+        Some("a product of units over a type that is no number")
+    expect refused_type(&kit, .Units(UnitsKey { number: F64, factors: &per_byte })) ==
+        Some("a factor of a product of units that is no distinct type")
 }

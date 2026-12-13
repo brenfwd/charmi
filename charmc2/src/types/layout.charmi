@@ -1,9 +1,9 @@
 // types.layout: where the bytes of a type are on a target.
 //
-// Exports, each imported by name (`import types.layout.Layouts`): `Layouts` (`layout`,
-// `abi_class`); the answer of `layout`, `Sized`, and `Layout` with `Parts` (`Fields`, `Elements`,
-// `Tagged`, `VectorParts`) and `Niche`; the answer of `abi_class`, `AbiClass`, with `Scalar`,
-// `Aggregate`, `Leaf`, `LeafKind`, `FloatMembers` and `Eightbyte`; `MAX_BYTES`, `LEAF_BYTES`.
+// Exports, each imported by name (`import types.layout.Layouts`): `Layouts` (`layout`); its
+// answer `Sized`, and `Layout` with `Parts` (`Fields`, `Elements`, `Tagged`, `VectorParts`) and
+// `Niche`; `MAX_BYTES`.  `types.abi` reads the class a calling convention needs off a layout;
+// the records of a layout in the making (`Draft`, `Work`, `Shape`, `Part`) are for it alone.
 //
 // The rules are section 10.4 of the specification and, for `@repr`, 10.2; where a program can
 // observe a choice the specification leaves open (the order of a struct's fields, through
@@ -27,38 +27,32 @@ import base.ctx.Ctx
 import base.stop.Stop
 import base.store.Store
 import base.sym.Sym
-import std.mem
-import std.str
-import std.str.parse
 import std.testing
 import targets.prim.Prim
 import targets.prim.SizeAlign
 import targets.target.Target
+import types.abi.LEAF_BYTES
+import types.abi.Scalar
 import types.classify.Types
 import types.facts.DistinctShape
 import types.facts.EnumShape
 import types.facts.InterfaceShape
 import types.facts.Marks
-import types.facts.Repr
 import types.facts.Table
 import types.key.ArrayKey
 import types.key.BOOL
 import types.key.COMPTIME_INT
-import types.key.DynKey
-import types.key.DynMode
 import types.key.ErrorUnionKey
 import types.key.F32
 import types.key.F64
+import types.key.Factor
 import types.key.FloatKind
-import types.key.FnKey
 import types.key.I128
 import types.key.I16
 import types.key.I32
 import types.key.I64
 import types.key.I8
-import types.key.ISIZE
 import types.key.IntKind
-import types.key.IntValue
 import types.key.NEVER
 import types.key.NominalKind
 import types.key.RangeKey
@@ -71,11 +65,21 @@ import types.key.U16
 import types.key.U32
 import types.key.U64
 import types.key.U8
-import types.key.USIZE
+import types.key.UnitsKey
 import types.key.VOID
-import types.key.ValueId
 import types.key.VectorKey
 import types.kit.Kit
+import types.layout_kit.Definer
+import types.layout_kit.Want
+import types.layout_kit.all_targets
+import types.layout_kit.c_function
+import types.layout_kit.cell
+import types.layout_kit.define_shapes
+import types.layout_kit.int
+import types.layout_kit.lays_out
+import types.layout_kit.number
+import types.layout_kit.vector
+import types.layout_kit.view
 
 /// The largest size a type may have: its size in bits fits 64 bits.
 pub const MAX_BYTES: u64 = (1 << 61) - 1
@@ -160,142 +164,15 @@ pub const Sized = enum {
     Endless,
 }
 
-/// A value a machine register holds.
-pub const Scalar = enum {
-    Bool,
-    /// An integer, a `Range` or `distinct` type over one, a `@repr(c)` enum, an enum without
-    /// payloads (its tag).
-    Int(IntKind),
-    Float(FloatKind),
-    /// A reference, a raw pointer, a function value, and `?T` of one of them.
-    Pointer,
-
-    /// The size in bytes where pointers are `pointer_bytes` long; it is also the alignment.
-    pub fn bytes(self: &Scalar, pointer_bytes: u32) u32 {
-        match *self {
-            .Bool => 1,
-            .Int(kind) => kind.bits() / 8,
-            .Float(.F32) => 4,
-            .Float(.F64) => 8,
-            .Pointer => pointer_bytes,
-        }
-    }
-}
-
-/// What a leaf of an aggregate is.
-pub const LeafKind = enum {
-    Scalar(Scalar),
-    Vector(VectorParts),
-    /// A stored tag and its payload area: an enum with payloads, an option or a result.  Bytes
-    /// without one scalar meaning; no C type has them.
-    Tagged,
-}
-
-/// One part of an aggregate that holds no smaller parts.  12 bytes and more.
-pub const Leaf = struct {
-    /// Bytes from the start of the aggregate.
-    pub offset: u32,
-    /// The bytes it covers.
-    pub bytes: u32,
-    pub kind: LeafKind,
-}
-
-/// A homogeneous floating-point aggregate (AAPCS64 5.9.5.1): one to four members of one float
-/// type and nothing else.
-pub const FloatMembers = struct {
-    pub kind: FloatKind,
-    pub count: u32,
-}
-
-/// The class of one eightbyte of a small aggregate (System V AMD64 ABI 3.2.3).
-pub const Eightbyte = enum {
-    /// No part of the aggregate lies in it.
-    Unused,
-    /// Only floats lie in it.
-    Sse,
-    /// An integer, a pointer or anything else lies in it.
-    Integer,
-}
-
-/// The largest aggregate whose leaves `abi_class` lists: no convention passes a larger one in
-/// registers.
-pub const LEAF_BYTES: u64 = 64
-
-/// A value of several parts: a struct, tuple, union, closure or array, a slice, a view, an enum
-/// with payloads.
-pub const Aggregate = struct {
-    pub size: u64,
-    pub align: u32,
-    /// Its leaves by offset (leaves at one offset in the order of their declarations), flattened
-    /// through nested aggregates and arrays; zero-sized parts have none.  `None` for an aggregate
-    /// larger than `LEAF_BYTES`.
-    pub leaves: ?[]Leaf,
-    /// Whether a union is among its parts: leaves may then overlap.
-    pub has_union: bool,
-
-    /// Its float members when it is a homogeneous floating-point aggregate (AAPCS64 5.9.5.1; a
-    /// union counts the members its size holds).
-    pub fn float_members(self: &Aggregate) ?FloatMembers {
-        let leaves = self.leaves?
-        let .Scalar(.Float(kind)) = (leaves.get(0)?).kind else { return None }
-        for leaf in leaves { if leaf.kind != LeafKind.Scalar(.Float(kind)) { return None } }
-        let bytes: u64 = match kind {
-            .F32 => 4,
-            .F64 => 8,
-        }
-        if self.size % bytes != 0 or self.size / bytes > 4 { return None }
-        Some(FloatMembers { kind, count: (self.size / bytes).truncate(u32) })
-    }
-
-    /// The classes of its two eightbytes when the System V AMD64 convention passes it in
-    /// registers (ABI 3.2.3): at most 16 bytes and every scalar at its alignment.  `None` for an
-    /// aggregate of class MEMORY.
-    pub fn eightbytes(self: &Aggregate) ?[2]Eightbyte {
-        let leaves = self.leaves?
-        if self.size > 16 { return None }
-        var classes = [Eightbyte.Unused, Eightbyte.Unused]
-        for leaf in leaves {
-            let is_float = leaf.kind is .Scalar(.Float(_))
-            // A scalar's size is its alignment, a power of two.
-            if leaf.kind is .Scalar(_) and leaf.offset & (leaf.bytes - 1) != 0 { return None }
-            for (index, class) in (&mut classes).enumerate() {
-                let start = index.truncate(u32) * 8
-                if leaf.offset >= start + 8 or leaf.offset + leaf.bytes <= start { continue }
-                *class = if is_float and *class != Eightbyte.Integer { .Sse } else { .Integer }
-            }
-        }
-        Some(classes)
-    }
-
-    /// The scalar that is all of it: a struct, tuple or array of one scalar and nothing else,
-    /// which the WebAssembly C ABI passes as that scalar.
-    pub fn single(self: &Aggregate) ?Scalar {
-        let leaves = self.leaves?
-        if leaves.len != 1 or self.has_union { return None }
-        let leaf = leaves.get(0)?
-        let .Scalar(scalar) = leaf.kind else { return None }
-        if (leaf.bytes as u64) == self.size { Some(scalar) } else { None }
-    }
-}
-
-/// What the calling conventions need to know of a type (`backend/abi` decides the registers).
-pub const AbiClass = enum {
-    /// Zero-sized: nothing is passed.
-    Zero,
-    Scalar(Scalar),
-    Vector(VectorParts),
-    Aggregate(Aggregate),
-}
-
 // What a type contributes to the type that holds it.
-const Measure = struct {
-    size: u128,
-    align: u32,
-    niche: ?Niche,
+pub(package) const Measure = struct {
+    pub(package) size: u128,
+    pub(package) align: u32,
+    pub(package) niche: ?Niche,
 }
 
 // The parts of a type whose layout is being computed: `Parts` before its slices are kept.
-const Shape = enum {
+pub(package) const Shape = enum {
     Empty,
     Scalar(Prim),
     Vector(VectorParts),
@@ -309,40 +186,40 @@ const Shape = enum {
 }
 
 // A layout whose size may still be too large.
-const Draft = struct {
-    size: u128,
-    align: u32,
-    niche: ?Niche,
-    shape: Shape,
+pub(package) const Draft = struct {
+    pub(package) size: u128,
+    pub(package) align: u32,
+    pub(package) niche: ?Niche,
+    pub(package) shape: Shape,
 
-    const EMPTY: Draft = Draft { size: 0, align: 1, niche: None, shape: .Empty }
+    pub(package) const EMPTY: Draft = Draft { size: 0, align: 1, niche: None, shape: .Empty }
 
-    fn measure(self: &Draft) Measure {
+    pub(package) fn measure(self: &Draft) Measure {
         Measure { size: self.size, align: self.align, niche: self.niche }
     }
 
     // The size and alignment of a draft that is a scalar.
-    fn size_align(self: &Draft) SizeAlign {
+    pub(package) fn size_align(self: &Draft) SizeAlign {
         SizeAlign { size: self.size.truncate(u32), align: self.align }
     }
 }
 
 // The state of one layout computation.
-const Work = struct {
+pub(package) const Work = struct {
     // The types measured so far.
-    done: Map(TypeId, Measure),
+    pub(package) done: Map(TypeId, Measure),
     // The types that waited for a part at least once.
-    expanded: Set(TypeId),
+    pub(package) expanded: Set(TypeId),
     // The parts the type being drafted needs and `done` lacks.
-    missing: List(TypeId),
+    pub(package) missing: List(TypeId),
     // The measures of the fields being placed, in declaration order.
-    parts: List(Measure),
+    pub(package) parts: List(Measure),
     // The offsets of the fields of the type being drafted, in declaration order.
-    offsets: List(u128),
+    pub(package) offsets: List(u128),
     // Their declaration indexes in memory order.
-    order: List(u32),
+    pub(package) order: List(u32),
 
-    fn init(alloc: Allocator) Work {
+    pub(package) fn init(alloc: Allocator) Work {
         Work {
             done: Map(TypeId, Measure).init(alloc),
             expanded: Set(TypeId).init(alloc),
@@ -354,7 +231,7 @@ const Work = struct {
     }
 
     // Forgets the fields of the type drafted before.
-    fn restart(self: &mut Work) void {
+    pub(package) fn restart(self: &mut Work) void {
         self.missing.clear()
         self.parts.clear()
         self.offsets.clear()
@@ -362,7 +239,7 @@ const Work = struct {
     }
 
     // Places `parts` one after the other in declaration order: with C's padding, or `packed`.
-    fn place_in_order(self: &mut Work, packed: bool) Stop!Draft {
+    pub(package) fn place_in_order(self: &mut Work, packed: bool) Stop!Draft {
         var end: u128 = 0
         var align: u32 = 1
         for (index, part) in self.parts.as_slice().enumerate() {
@@ -377,7 +254,7 @@ const Work = struct {
     }
 
     // Places `parts` by alignment, largest first, and in declaration order within one alignment.
-    fn place_by_alignment(self: &mut Work, largest: u32) Stop!Draft {
+    pub(package) fn place_by_alignment(self: &mut Work, largest: u32) Stop!Draft {
         for _ in self.parts { self.offsets.push(0)? }
         var end: u128 = 0
         var align: u32 = 1
@@ -396,7 +273,7 @@ const Work = struct {
     }
 
     // Places every one of `parts` at offset 0: a union.
-    fn place_overlaid(self: &mut Work) Stop!Draft {
+    pub(package) fn place_overlaid(self: &mut Work) Stop!Draft {
         var size: u128 = 0
         var align: u32 = 1
         for (index, part) in self.parts.as_slice().enumerate() {
@@ -409,7 +286,7 @@ const Work = struct {
     }
 
     // An enum whose tag is `tag` and whose payloads are `parts`.
-    fn tagged(self: &Work, tag: TypeId, tag_size: SizeAlign) Draft {
+    pub(package) fn tagged(self: &Work, tag: TypeId, tag_size: SizeAlign) Draft {
         var payload_size: u128 = 0
         var payload_align: u32 = 1
         for part in self.parts {
@@ -428,33 +305,18 @@ const Work = struct {
 }
 
 // A part of an aggregate that is being flattened: a type at an offset.
-const Part = struct {
-    ty: TypeId,
-    offset: u32,
+pub(package) const Part = struct {
+    pub(package) ty: TypeId,
+    pub(package) offset: u32,
 }
 
 // The offset of the field `index`, which lies in an aggregate of at most `LEAF_BYTES` bytes.
-fn offset_at(offsets: []u128, index: usize) u32 {
+pub(package) fn offset_at(offsets: []u128, index: usize) u32 {
     if offsets.get(index) is Some(offset) { offset.truncate(u32) } else { 0 }
 }
 
-// Puts `leaf` after the leaves at lower or equal offsets.
-fn insert_leaf(leaves: &mut List(Leaf), leaf: Leaf) Stop!void {
-    var at = leaves.len()
-    for (index, other) in leaves.as_slice().enumerate() {
-        if other.offset > leaf.offset {
-            at = index
-            break
-        }
-    }
-    match leaves.insert(at, leaf) {
-        Ok(_) => Ok(),
-        Err(_) => Err(.OutOfMemory),
-    }
-}
-
 // `size` rounded up to a multiple of `align`, a power of two.
-fn align_up(size: u128, align: u32) u128 {
+pub(package) fn align_up(size: u128, align: u32) u128 {
     let mask = (align as u128) - 1
     size.saturating_add(mask) & ~mask
 }
@@ -485,13 +347,13 @@ fn number_prim(key: TypeKey) ?Prim {
         .Float(kind) => Some(float_prim(kind)),
         .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => None,
         .Ref(_) | .Ptr(_) | .Slice(_) | .Array(_) | .Tuple(_) | .Option(_) | .ErrorUnion(_) => None,
-        .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) => None,
+        .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) | .Units(_) => None,
     }
 }
 
 // The tag of an enum of `cases` variants that declares none: the smallest unsigned integer that
 // numbers them (3, "Enums").
-fn tag_for(cases: usize) TypeId {
+pub(package) fn tag_for(cases: usize) TypeId {
     if cases <= 0x100 {
         U8
     } else if cases <= 0x1_0000 {
@@ -529,223 +391,6 @@ pub const Layouts = struct {
         }))
     }
 
-    /// What the C convention and the back ends need to know of `ty` (7.2, 10.4 "Calling
-    /// conventions"): nothing for a zero-sized type; the scalar of a type that is one machine
-    /// value (`?*T`, `?&T` and `?extern "c" fn` are the pointer, a `distinct` type and a
-    /// `@repr(c)` enum their integer); the lanes of a vector; else the aggregate with its leaves.
-    /// A type without a layout, one that is too large and one that never ends are a `Bug`: ask
-    /// `layout` first.
-    pub fn abi_class(self: &Layouts, ctx: &Ctx, ty: TypeId) Stop!AbiClass {
-        defer var work = Work.init(ctx.alloc())
-        let draft = self.settle(ctx, &mut work, ty)?
-            ?? return Err(ctx.bug("abi_class: a type that holds itself by value"))
-        if draft.size > (MAX_BYTES as u128) {
-            return Err(ctx.bug("abi_class: a type that is too large"))
-        }
-        if draft.size == 0 { return Ok(.Zero) }
-        if self.one_value(ctx, ty, &draft)? is Some(kind) {
-            return Ok(
-                match kind {
-                    .Scalar(scalar) => .Scalar(scalar),
-                    .Vector(vector) => .Vector(vector),
-                    .Tagged => .Aggregate(self.aggregate(ctx, &mut work, ty, &draft)?),
-                },
-            )
-        }
-        Ok(.Aggregate(self.aggregate(ctx, &mut work, ty, &draft)?))
-    }
-
-    // The aggregate `ty`, whose draft is `draft`, with its leaves when it is small.
-    fn aggregate(
-        self: &Layouts,
-        ctx: &Ctx,
-        work: &mut Work,
-        ty: TypeId,
-        draft: &Draft,
-    ) Stop!Aggregate {
-        let size = draft.size.truncate(u64)
-        if size > LEAF_BYTES {
-            return Ok(Aggregate { size, align: draft.align, leaves: None, has_union: false })
-        }
-        defer var leaves = List(Leaf).init(ctx.alloc())
-        let has_union = self.flatten(ctx, work, ty, &mut leaves)?
-        Ok(Aggregate {
-            size,
-            align: draft.align,
-            leaves: Some(self.store.keep(Leaf, leaves.as_slice())?),
-            has_union,
-        })
-    }
-
-    // What `ty` is when it is one machine value, a vector or a tag with its payload; `None` for
-    // a type with parts to look into.
-    fn one_value(self: &Layouts, ctx: &Ctx, ty: TypeId, draft: &Draft) Stop!?LeafKind {
-        Ok(
-            Some(
-                match draft.shape {
-                    .Scalar(_) | .Niched(_) => .Scalar(self.scalar_of(ctx, ty)?),
-                    .Vector(vector) => .Vector(vector),
-                    .Tagged(tag, payload) => {
-                        // An enum without payloads is its tag.
-                        if draft.size == payload {
-                            LeafKind.Scalar(self.scalar_of(ctx, tag)?)
-                        } else {
-                            .Tagged
-                        }
-                    },
-                    .Empty | .Fields | .Array(_, _) => return Ok(None),
-                },
-            ),
-        )
-    }
-
-    // The scalar a type with the layout of one machine value is.
-    fn scalar_of(self: &Layouts, ctx: &Ctx, ty: TypeId) Stop!Scalar {
-        var at = ty
-        loop {
-            at = match self.types.pool.type_key(at) {
-                .Bool => return Ok(.Bool),
-                .Int(kind) => return Ok(.Int(kind)),
-                .Float(kind) => return Ok(.Float(kind)),
-                .Ref(_) | .Ptr(_) | .Fn(_) => return Ok(.Pointer),
-                .Range(range) => range.of,
-                .Option(of) => of,
-                .Nominal(_) => match self.types.facts.shape(ctx, at)? {
-                    .Distinct(shape) => shape.base,
-                    .Enum(shape) => shape.tag ?? tag_for(shape.cases.len),
-                    .ErrorSet(names) => tag_for(names.len),
-                    .Struct(_) | .Union(_) | .Closure(_) | .Interface(_) | .Opaque => {
-                        return Err(ctx.bug("abi_class: a scalar layout for a type with fields"))
-                    },
-                },
-                .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => {
-                    return Err(ctx.bug("abi_class: a scalar layout for a type without a value"))
-                },
-                .Slice(_) | .Array(_) | .Tuple(_) | .ErrorUnion(_) | .Vector(_) | .Dyn(_) => {
-                    return Err(ctx.bug("abi_class: a scalar layout for a type with parts"))
-                },
-            }
-        }
-    }
-
-    // Lists the leaves of the aggregate `ty` in `leaves`, by offset; whether a union is among
-    // its parts.  Nested aggregates and arrays are looked into; zero-sized parts are left out.
-    fn flatten(
-        self: &Layouts,
-        ctx: &Ctx,
-        work: &mut Work,
-        ty: TypeId,
-        leaves: &mut List(Leaf),
-    ) Stop!bool {
-        defer var todo = List(Part).init(ctx.alloc())
-        todo.push(Part { ty, offset: 0 })?
-        var has_union = false
-        while todo.pop() is Some(part) {
-            ctx.check()?
-            let draft = self.settle(ctx, work, part.ty)?
-                ?? return Err(ctx.bug("abi_class: a part that holds itself by value"))
-            if draft.size == 0 { continue }
-            if self.one_value(ctx, part.ty, &draft)? is Some(kind) {
-                insert_leaf(leaves, Leaf {
-                    offset: part.offset,
-                    bytes: draft.size.truncate(u32),
-                    kind
-                })?
-                continue
-            }
-            if self.push_parts(ctx, work, part, &draft, &mut todo, leaves)? { has_union = true }
-        }
-        Ok(has_union)
-    }
-
-    // The parts of the aggregate `part`, each at its offset, join `todo`; the words of a slice
-    // or a view go to `leaves` at once.  Whether `part` is a union.
-    fn push_parts(
-        self: &Layouts,
-        ctx: &Ctx,
-        work: &Work,
-        part: Part,
-        draft: &Draft,
-        todo: &mut List(Part),
-        leaves: &mut List(Leaf),
-    ) Stop!bool {
-        let offsets = work.offsets.as_slice()
-        var is_union = false
-        match self.types.pool.type_key(part.ty) {
-            .Array(array) => {
-                let .Array(stride, len) = draft.shape else {
-                    return Err(ctx.bug("abi_class: an array"))
-                }
-                for index in 0..len {
-                    let offset = part.offset + (stride.truncate(u32) * index.truncate(u32))
-                    todo.push(Part { ty: array.of, offset })?
-                }
-            },
-            .Tuple(elems) => for (index, elem) in elems.enumerate() {
-                todo.push(Part { ty: elem, offset: part.offset + offset_at(offsets, index) })?
-            },
-            .Slice(_) => {
-                insert_leaf(leaves, self.word(part.offset, .Pointer))?
-                let length = part.offset + offset_at(offsets, 1)
-                insert_leaf(leaves, self.word(length, .Int(.Usize)))?
-            },
-            .Dyn(_) => self.view_leaves(part.offset, offsets, leaves)?,
-            .Nominal(_) => match self.types.facts.shape(ctx, part.ty)? {
-                .Struct(shape) => for (index, field) in shape.fields.enumerate() {
-                    todo.push(Part {
-                        ty: field.ty,
-                        offset: part.offset + offset_at(offsets, index)
-                    })?
-                },
-                .Closure(shape) => for (index, capture) in shape.captures.enumerate() {
-                    todo.push(Part {
-                        ty: capture.ty,
-                        offset: part.offset + offset_at(offsets, index)
-                    })?
-                },
-                .Union(members) => {
-                    is_union = true
-                    for member in members {
-                        todo.push(Part { ty: member.ty, offset: part.offset })?
-                    }
-                },
-                .Enum(_) | .ErrorSet(_) | .Distinct(_) | .Interface(_) | .Opaque => {
-                    return Err(ctx.bug("abi_class: fields of a type that has none"))
-                },
-            },
-            .Void | .Never | .Bool | .Int(_) | .Float(_) | .Ref(_) | .Ptr(_) | .Fn(_) => {
-                return Err(ctx.bug("abi_class: fields of a type that has none"))
-            },
-            .Vector(_) | .Option(_) | .ErrorUnion(_) | .Range(_) => {
-                return Err(ctx.bug("abi_class: fields of a type that has none"))
-            },
-            .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => {
-                return Err(ctx.bug("abi_class: fields of a type that has none"))
-            },
-        }
-        Ok(is_union)
-    }
-
-    // A leaf of `scalar` at `offset`.
-    fn word(self: &Layouts, offset: u32, scalar: Scalar) Leaf {
-        Leaf { offset, bytes: scalar.bytes(self.target.pointer_bytes()), kind: .Scalar(scalar) }
-    }
-
-    // The words of a view at `base`: pointers, and for `linear dyn` the allocator between them,
-    // which is a view (two pointers) and a depth byte (10.4, "std's own types").
-    fn view_leaves(self: &Layouts, base: u32, offsets: []u128, leaves: &mut List(Leaf)) Stop!void {
-        let pointer = self.target.pointer_bytes()
-        for index in 0..offsets.len {
-            insert_leaf(leaves, self.word(base + offset_at(offsets, index), .Pointer))?
-        }
-        if offsets.len == 3 {
-            let allocator = base + offset_at(offsets, 1)
-            insert_leaf(leaves, self.word(allocator + pointer, .Pointer))?
-            insert_leaf(leaves, self.word(allocator + 2 * pointer, .Int(.U8)))?
-        }
-        Ok()
-    }
-
     // The parts of a draft that fits, its slices kept.
     fn keep_parts(self: &Layouts, ctx: &Ctx, work: &Work, shape: Shape) Stop!Parts {
         Ok(
@@ -769,7 +414,7 @@ pub const Layouts = struct {
     }
 
     // The draft of `ty`, with its fields in `work`; `None` when `ty` holds itself by value.
-    fn settle(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!?Draft {
+    pub(package) fn settle(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!?Draft {
         defer var stack = List(TypeId).init(ctx.alloc())
         stack.push(ty)?
         loop {
@@ -831,6 +476,7 @@ pub const Layouts = struct {
             .Option(of) => self.option(ctx, work, of),
             .ErrorUnion(result) => self.result(ctx, work, result),
             .Range(range) => self.same_as(ctx, range.of),
+            .Units(units) => self.same_as(ctx, units.number),
             .Nominal(_) => self.nominal(ctx, work, ty),
             .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => {
                 Err(ctx.bug("layout: a compile-time-only type has no layout"))
@@ -868,6 +514,7 @@ pub const Layouts = struct {
                         .Option(_) |
                         .ErrorUnion(_) |
                         .Range(_) |
+                        .Units(_) |
                         .Nominal(_) => {
                         return Ok(None)
                     },
@@ -912,6 +559,7 @@ pub const Layouts = struct {
             .Void | .Never | .Bool | .Int(_) | .Float(_) | .Ref(_) | .Ptr(_) | .Fn(_) => &[],
             .Vector(_) | .Array(_) | .Tuple(_) | .Option(_) | .ErrorUnion(_) | .Range(_) => &[],
             .Nominal(_) | .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => &[],
+            .Units(_) => &[],
         }
         for (index, offset) in offsets.enumerate() {
             work.offsets.push(offset)?
@@ -1049,257 +697,6 @@ pub const Layouts = struct {
     }
 }
 
-// ---- tests ----
-
-// The four targets, in the order of the columns of fixtures/c_layout.tsv.  A test makes them
-// before its pool and store: a `Layouts` borrows its target for as long as those live.
-fn all_targets() [4]Target {
-    [
-        Target.init(.X86_64Linux),
-        Target.init(.Aarch64Linux),
-        Target.init(.Aarch64Macos),
-        Target.init(.Wasm32Wasi),
-    ]
-}
-
-// A row of fixtures/c_layout.tsv: a name, a shape, the C declaration and a layout per target.
-const C_LAYOUTS: []u8 = @embed_file("fixtures/c_layout.tsv")
-const FIRST_LAYOUT_CELL: usize = 3
-
-// A size, an alignment and the offsets of the fields in declaration order.
-const Want = struct {
-    size: u64,
-    align: u32,
-    offsets: []u64,
-}
-
-// The offsets of the fields of `layout`, none for a type without fields.
-fn field_offsets(layout: &Layout) []u64 {
-    match layout.parts {
-        .Fields(fields) => fields.offsets,
-        .Empty | .Scalar(_) | .Vector(_) | .Array(_) | .Tagged(_) | .Niched(_) => &[],
-    }
-}
-
-// Whether `ty` is laid out as `want` by `layouts`.
-fn lays_out(layouts: &Layouts, ctx: &Ctx, ty: TypeId, want: &Want) Stop!bool {
-    let .Fits(layout) = layouts.layout(ctx, ty)? else { return Ok(false) }
-    Ok(
-        layout.size == want.size and
-            layout.align == want.align and
-            field_offsets(&layout) == want.offsets,
-    )
-}
-
-// A line of the fixture that holds no row.
-fn is_comment(line: []u8) bool { line.len == 0 or mem.starts_with(line, "#") }
-
-fn number(text: []u8) ?u64 { u64.try_from(parse.parse_int(text, 10)?) }
-
-// The type a primitive name of the fixture stands for.
-fn primitive(kit: &Kit, name: []u8) Stop!?TypeId {
-    Ok(
-        Some(
-            match name {
-                "bool" => BOOL,
-                "i8" => I8,
-                "u8" => U8,
-                "i16" => I16,
-                "u16" => U16,
-                "i32" => I32,
-                "u32" => U32,
-                "i64" => I64,
-                "u64" => U64,
-                "i128" => I128,
-                "u128" => U128,
-                "usize" => USIZE,
-                "isize" => ISIZE,
-                "f32" => F32,
-                "f64" => F64,
-                "ptr" => kit.pool.ptr_to(VOID, false)?,
-                _ => return Ok(None),
-            },
-        ),
-    )
-}
-
-// What the tests of the C table build: the rows by name, each a type of `table`.
-const CTypes = struct {
-    kit: &Kit,
-    ctx: &Ctx,
-    table: &mut Table,
-    rows: &mut Map([]u8, TypeId),
-
-    // A field of a shape: a primitive or an earlier row, after an optional `[N]`.
-    fn field(self: &CTypes, text: []u8) Stop!TypeId {
-        var len: ?u64 = None
-        var name = text
-        if text.get(0) is Some(first) and *first == b'[' {
-            let close = mem.index_of(text, b']')
-                ?? return Err(self.ctx.bug("c_layout.tsv: `[` without `]`"))
-            len = Some(
-                number(text.slice(1, close) ?? "")
-                    ?? return Err(self.ctx.bug("c_layout.tsv: a length")),
-            )
-            name = text.slice(close + 1, text.len) ?? ""
-        }
-        let element = primitive(self.kit, name)?
-            ?? *(self.rows.get(&name)
-                ?? return Err(self.ctx.bug("c_layout.tsv: an unknown field type")))
-        if len is Some(count) { self.kit.pool.array_of(element, count) } else { Ok(element) }
-    }
-
-    // The nominal type `c.layout::NAME` of `kind`.
-    fn declare(self: &CTypes, kind: NominalKind, name: []u8) Stop!TypeId {
-        defer var path = List(u8).init(self.ctx.alloc())
-        path.extend_from_slice("c.layout::")?
-        path.extend_from_slice(name)?
-        self.kit.nominal(self.ctx, kind, path.as_slice())
-    }
-
-    // The type of the row `name` with the shape `shape`.
-    fn define(self: &mut CTypes, name: []u8, shape: []u8) Stop!TypeId {
-        let ty = self.shaped(name, shape)?
-        _ = self.rows.insert(name, ty)?
-        Ok(ty)
-    }
-
-    fn shaped(self: &mut CTypes, name: []u8, shape: []u8) Stop!TypeId {
-        if primitive(self.kit, shape)? is Some(ty) { return Ok(ty) }
-        let open = mem.index_of(shape, b'{')
-            ?? mem.index_of(shape, b'(')
-            ?? return Err(
-                self.ctx.bug("c_layout.tsv: a shape that is neither a primitive nor braced"),
-            )
-        let kind = shape.slice(0, open) ?? ""
-        let inside = shape.slice(open + 1, shape.len - 1) ?? ""
-        if kind == "enum" {
-            let ty = self.declare(.Enum, name)?
-            let tag = primitive(self.kit, inside)?
-                ?? return Err(self.ctx.bug("c_layout.tsv: a tag type"))
-            let shape = EnumShape { cases: &[], tag: Some(tag), repr_c: true }
-            self.table.define(ty, .Enum(shape), Marks.PLAIN)?
-            return Ok(ty)
-        }
-        defer var fields = List(TypeId).init(self.ctx.alloc())
-        for text in str.split(inside, b',') { if text.len > 0 { fields.push(self.field(text)?)? } }
-        match kind {
-            "struct" | "packed" => {
-                let ty = self.declare(.Struct, name)?
-                let repr: Repr = if kind == "packed" { .Packed } else { .C }
-                self.kit.define_struct(
-                    self.ctx,
-                    self.table,
-                    ty,
-                    fields.as_slice(),
-                    repr,
-                    Marks.PLAIN,
-                )?
-                Ok(ty)
-            },
-            "union" => {
-                let ty = self.declare(.Union, name)?
-                self.kit.define_union(self.ctx, self.table, ty, fields.as_slice())?
-                Ok(ty)
-            },
-            _ => Err(self.ctx.bug("c_layout.tsv: an unknown kind of shape")),
-        }
-    }
-}
-
-// A layout cell: `SIZE ALIGN OFFSETS`, the offsets comma-separated or `-`.
-fn cell(ctx: &Ctx, text: []u8, offsets: &mut List(u64)) Stop!(u64, u32) {
-    var words = str.split(text, b' ')
-    let size = number(words.next() ?? "") ?? return Err(ctx.bug("c_layout.tsv: a size"))
-    let align = number(words.next() ?? "") ?? return Err(ctx.bug("c_layout.tsv: an alignment"))
-    let list = words.next() ?? "-"
-    offsets.clear()
-    if list != "-" {
-        for item in str.split(list, b',') {
-            offsets.push(number(item) ?? return Err(ctx.bug("c_layout.tsv: an offset")))?
-        }
-    }
-    Ok((size, align.truncate(u32)))
-}
-
-// Defines the type of every row of the C table; the types in the order of the rows.
-fn define_c_rows(kit: &Kit, ctx: &Ctx, table: &mut Table, types: &mut List(TypeId)) Stop!void {
-    defer var rows = Map([]u8, TypeId).init(ctx.alloc())
-    var builder = CTypes { kit, ctx, table, rows: &mut rows }
-    for line in str.split(C_LAYOUTS, b'\n') {
-        if is_comment(line) { continue }
-        var cells = str.split(line, b'\t')
-        let name = cells.next() ?? ""
-        let shape = cells.next() ?? return Err(ctx.bug("c_layout.tsv: a row without a shape"))
-        types.push(builder.define(name, shape)?)?
-    }
-    Ok()
-}
-
-// Checks every row of the C table on every target; the name of the first row that differs and
-// the number of rows checked.
-fn first_wrong_c_row(
-    kit: &Kit,
-    ctx: &Ctx,
-    table: &mut Table,
-    store: &Store,
-    targets: &[4]Target,
-) Stop!([]u8, usize) {
-    defer var types = List(TypeId).init(ctx.alloc())
-    define_c_rows(kit, ctx, table, &mut types)?
-    var checked: usize = 0
-    for line in str.split(C_LAYOUTS, b'\n') {
-        if is_comment(line) { continue }
-        var cells = str.split(line, b'\t')
-        let name = cells.next() ?? ""
-        let ty = *(types.get(checked) ?? return Err(ctx.bug("c_layout.tsv: the rows changed")))
-        if not c_row_agrees(kit, ctx, table, store, targets, line, ty)? {
-            return Ok((name, checked))
-        }
-        checked += 1
-    }
-    Ok(("", checked))
-}
-
-// Whether `ty` has, on each target, the layout its row `line` gives.
-fn c_row_agrees(
-    kit: &Kit,
-    ctx: &Ctx,
-    table: &Table,
-    store: &Store,
-    targets: &[4]Target,
-    line: []u8,
-    ty: TypeId,
-) Stop!bool {
-    defer var offsets = List(u64).init(ctx.alloc())
-    defer var cells = List([]u8).init(ctx.alloc())
-    for text in str.split(line, b'\t') { cells.push(text)? }
-    for column in 0..targets.len {
-        let target = &targets[column]
-        let text = *(cells.get(FIRST_LAYOUT_CELL + column)
-            ?? return Err(ctx.bug("c_layout.tsv: a row lacks a target")))
-        let (size, align) = cell(ctx, text, &mut offsets)?
-        let want = Want { size, align, offsets: offsets.as_slice() }
-        let layouts = Layouts.init(Types.init(&kit.pool, table), target, store)
-        if not lays_out(&layouts, ctx, ty, &want)? { return Ok(false) }
-    }
-    Ok(true)
-}
-
-test "every `@repr(c)` shape of the C table has C's layout on every target" (alloc: Allocator) {
-    let targets = all_targets()
-    defer let store = Store.init()
-    defer let kit = Kit.init(alloc)?
-    defer var table = Table.init(alloc)
-    let ctx = kit.ctx()
-    let wrong = first_wrong_c_row(&kit, &ctx, &mut table, &store, &targets)
-    let reason = ctx.finish()
-    if reason is Some(why) { return Err(testing.fail(why.what)) }
-    let (name, checked) = wrong?
-    expect name == ""
-    testing.expect_eq(41usize, checked)?
-}
-
 // A type and its layout where pointers are 8 bytes (`wide`: the three 64-bit targets) and where
 // they are 4 (`narrow`: wasm32).  The numbers are the installed compiler's, read through
 // `T.size`, `T.align` and `f.offset` on x86-64, arm64 and wasm32; section 10.4 states the rules.
@@ -1309,122 +706,6 @@ const Row = struct {
     ty: TypeId,
     wide: []u8,
     narrow: []u8,
-}
-
-// The integer `bits` of the type `ty`.
-fn int(kit: &Kit, ctx: &Ctx, ty: TypeId, bits: u128) Stop!ValueId {
-    kit.pool.intern_value(ctx, &kit.decls, .Int(IntValue { ty, bits }))
-}
-
-fn vector(kit: &Kit, ctx: &Ctx, lanes: u8, of: TypeId) Stop!TypeId {
-    kit.pool.intern_type(ctx, &kit.decls, .Vector(VectorKey { lanes, of }))
-}
-
-// A view of the interface `l.t::I`.
-fn view(kit: &Kit, ctx: &Ctx, mode: DynMode) Stop!TypeId {
-    let iface = kit.nominal(ctx, .Interface, "l.t::I")?
-    kit.pool.intern_type(ctx, &kit.decls, .Dyn(DynKey { iface, mode }))
-}
-
-// `extern "c" fn() void`.
-fn c_function(kit: &Kit, ctx: &Ctx) Stop!TypeId {
-    let key = FnKey { params: &[], result: VOID, conv: .C }
-    kit.pool.intern_type(ctx, &kit.decls, .Fn(key))
-}
-
-// Defines the nominal types of the table below.  A row names its type by the path it is
-// declared at, so the rows are built without the table.
-const Definer = struct {
-    kit: &Kit,
-    ctx: &Ctx,
-    table: &mut Table,
-
-    // A struct without `@repr` at `path`, with fields of `types`.
-    fn structure(self: &mut Definer, path: []u8, types: []TypeId) Stop!TypeId {
-        let ty = self.kit.nominal(self.ctx, .Struct, path)?
-        self.kit.define_struct(self.ctx, self.table, ty, types, .Auto, Marks.PLAIN)?
-        Ok(ty)
-    }
-
-    // An enum at `path` with one variant per payload and the declared tag type `tag`.
-    fn enumeration(self: &mut Definer, path: []u8, payloads: []?TypeId, tag: ?TypeId) Stop!TypeId {
-        let ty = self.kit.nominal(self.ctx, .Enum, path)?
-        self.kit.define_enum(self.ctx, self.table, ty, payloads, tag)?
-        Ok(ty)
-    }
-
-    // A closure type at `path` that stores `stored`.
-    fn closure(self: &mut Definer, path: []u8, stored: []TypeId) Stop!void {
-        let ty = self.kit.nominal(self.ctx, .Closure, path)?
-        self.kit.define_closure(self.ctx, self.table, ty, stored)
-    }
-
-    // A `distinct` type at `path` over `base`; `niche` is the value no value of it has.
-    fn distinct(self: &mut Definer, path: []u8, base: TypeId, niche: ?u128) Stop!void {
-        let ty = self.kit.nominal(self.ctx, .Distinct, path)?
-        var value: ?ValueId = None
-        if niche is Some(bits) { value = Some(int(self.kit, self.ctx, base, bits)?) }
-        let shape = DistinctShape { base, ops: .Comparison, niche: value, scale: None }
-        self.table.define(ty, .Distinct(shape), Marks.PLAIN)
-    }
-
-    fn structs(self: &mut Definer) Stop!void {
-        let kit = self.kit
-        let pool = &kit.pool
-        let empty = self.structure("l.t::Empty", &[])?
-        _ = self.structure("l.t::S1", &[U8, U64, U16, U32, U8])?
-        _ = self.structure("l.t::S2", &[U8, U8, U32, U8, U16, U64, U16])?
-        _ = self.structure("l.t::S3", &[U16, U8, U16, U8])?
-        _ = self.structure("l.t::S4", &[U8, empty, U32, pool.array_of(U64, 0)?, U8])?
-        let slice = pool.slice_of(U8, false)?
-        _ = self.structure("l.t::S5", &[
-            BOOL,
-            U128,
-            F32,
-            slice,
-            pool.ref_to(U32, false)?,
-            pool.option_of(U8)?,
-        ])?
-        _ = self.structure("l.t::S6", &[U8, vector(kit, self.ctx, 4, F32)?, U64])?
-        let pair = kit.tuple(self.ctx, &[U8, U32])?
-        _ = self.structure("l.t::S7", &[pool.array_of(U8, 3)?, U16, pair, U8])?
-        _ = self.structure("l.t::S9", &[VOID, U8, VOID])?
-        let packed = kit.nominal(self.ctx, .Struct, "l.t::P2")?
-        kit.define_struct(self.ctx, self.table, packed, &[U8, U32, U64, U16], .Packed, Marks.PLAIN)?
-        _ = self.structure("l.t::HoldsP", &[U64, packed, U8])?
-        let overlay = kit.nominal(self.ctx, .Union, "l.t::U1")?
-        kit.define_union(self.ctx, self.table, overlay, &[U8, U64, pool.array_of(U16, 3)?])?
-        let owning = view(kit, self.ctx, .Linear)?
-        _ = self.structure("l.t::HoldsLin", &[U8, owning])?
-        let shared = view(kit, self.ctx, .Shared)?
-        _ = self.structure("l.t::HoldsDyn", &[U8, shared, view(kit, self.ctx, .Exclusive)?])?
-        self.closure("l.t::main.closure#0", &[])?
-        self.closure("l.t::main.closure#1", &[U8, U64, U8])?
-        self.closure("l.t::main.closure#2", &[U8, pool.ref_to(U64, false)?])
-    }
-
-    fn enums(self: &mut Definer) Stop!void {
-        let kit = self.kit
-        let empty = kit.nominal(self.ctx, .Struct, "l.t::Empty")?
-        _ = self.enumeration("l.t::E1", &[None, Some(U64), Some(U8)], None)?
-        let wide = kit.tuple(self.ctx, &[U8, U64])?
-        _ = self.enumeration("l.t::E2", &[Some(wide), Some(U16)], None)?
-        let bytes = kit.tuple(self.ctx, &[U8, U8, U8])?
-        _ = self.enumeration("l.t::E3", &[Some(U8), Some(bytes)], None)?
-        _ = self.enumeration("l.t::E4", &[None, None], Some(U32))?
-        _ = self.enumeration("l.t::E5", &[None, Some(U8)], Some(U16))?
-        _ = self.enumeration("l.t::E6", &[Some(U128)], None)?
-        _ = self.enumeration("l.t::E8", &[Some(empty), None], None)?
-        _ = self.enumeration("l.t::E9", &[Some(kit.pool.slice_of(U8, false)?), Some(U8)], None)?
-        let padded = kit.tuple(self.ctx, &[U8, U64, U8])?
-        _ = self.enumeration("l.t::E10", &[Some(padded)], None)?
-        _ = self.enumeration("l.t::Big", &[None, None], Some(U64))?
-        let failure = kit.nominal(self.ctx, .ErrorSet, "l.t::Failure")?
-        self.table.define(failure, .ErrorSet(&[kit.sym("NotFound")?]), Marks.PLAIN)?
-        self.distinct("l.t::Id", U32, Some(0xFFFF_FFFF))?
-        self.distinct("l.t::Id8", U8, Some(0))?
-        self.distinct("l.t::D", U16, None)
-    }
 }
 
 // Collects the rows of the table.
@@ -1585,12 +866,6 @@ fn build_rows(kit: &Kit, ctx: &Ctx, rows: &mut List(Row)) Stop!void {
     enum_rows(&mut shapes)?
     option_rows(&mut shapes)?
     word_rows(&mut shapes)
-}
-
-fn define_shapes(kit: &Kit, ctx: &Ctx, table: &mut Table) Stop!void {
-    var definer = Definer { kit, ctx, table }
-    definer.structs()?
-    definer.enums()
 }
 
 // The name of the first row whose layout differs on some target, or that classification and
@@ -1877,283 +1152,35 @@ test "a type without a layout is a bug with its reason" (alloc: Allocator) {
         Some("layout: an opaque type has no layout")
 }
 
-// The `@repr(c)` struct `abi.t::NAME` with fields of `types`.
-fn c_struct(kit: &Kit, ctx: &Ctx, table: &mut Table, path: []u8, types: []TypeId) Stop!TypeId {
-    let ty = kit.nominal(ctx, .Struct, path)?
-    kit.define_struct(ctx, table, ty, types, .C, Marks.PLAIN)?
-    Ok(ty)
+// Whether a product of units over `f64`, and its option, are laid out as `f64` and `?f64` are.
+fn product_is_its_number(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!bool {
+    let meters = kit.nominal(ctx, .Distinct, "l.t::Meters")?
+    let seconds = kit.nominal(ctx, .Distinct, "l.t::Seconds")?
+    let speed = kit.pool.intern_type(ctx, &kit.decls, .Units(UnitsKey {
+        number: F64,
+        factors: &[Factor { unit: meters, power: 1 }, Factor { unit: seconds, power: -1 }],
+    }))?
+    let number = Want { size: 8, align: 8, offsets: &[] }
+    let optional = Want { size: 16, align: 8, offsets: &[] }
+    Ok(
+        lays_out(layouts, ctx, speed, &number)? and
+            lays_out(layouts, ctx, kit.pool.option_of(speed)?, &optional)? and
+            layouts.layout(ctx, speed)? == layouts.layout(ctx, F64)?,
+    )
 }
 
-// The C types the classification tests name by path: the examples of the platform documents.
-fn define_abi_types(kit: &Kit, ctx: &Ctx, table: &mut Table) Stop!void {
-    let pool = &kit.pool
-    _ = c_struct(kit, ctx, table, "abi.t::Empty", &[])?
-    // System V AMD64 ABI 3.2.3: `struct { int a, b; double d; }` and its neighbours.
-    _ = c_struct(kit, ctx, table, "abi.t::IntIntDouble", &[I32, I32, F64])?
-    let doubles = c_struct(kit, ctx, table, "abi.t::Doubles", &[F64, F64])?
-    _ = c_struct(kit, ctx, table, "abi.t::FloatFloatDouble", &[F32, F32, F64])?
-    _ = c_struct(kit, ctx, table, "abi.t::ByteFloat", &[U8, F32])?
-    _ = c_struct(kit, ctx, table, "abi.t::LongDouble", &[I64, F64])?
-    _ = c_struct(kit, ctx, table, "abi.t::Wide", &[I128])?
-    _ = c_struct(kit, ctx, table, "abi.t::ThreeWords", &[U64, U64, U8])?
-    let unaligned = kit.nominal(ctx, .Struct, "abi.t::Unaligned")?
-    kit.define_struct(ctx, table, unaligned, &[U8, U64], .Packed, Marks.PLAIN)?
-    let number = kit.nominal(ctx, .Union, "abi.t::Number")?
-    kit.define_union(ctx, table, number, &[F64, I64])?
-    let float = c_struct(kit, ctx, table, "abi.t::Float", &[F32])?
-    // AAPCS64 5.9.5.1: homogeneous floating-point aggregates.
-    _ = c_struct(kit, ctx, table, "abi.t::FourFloats", &[F32, F32, F32, F32])?
-    _ = c_struct(kit, ctx, table, "abi.t::FiveFloats", &[F32, F32, F32, F32, F32])?
-    _ = c_struct(kit, ctx, table, "abi.t::FloatArray", &[pool.array_of(F32, 3)?])?
-    let double = c_struct(kit, ctx, table, "abi.t::Double", &[F64])?
-    _ = c_struct(kit, ctx, table, "abi.t::Nested", &[double, F64])?
-    let float_union = kit.nominal(ctx, .Union, "abi.t::FloatUnion")?
-    kit.define_union(ctx, table, float_union, &[F32, pool.array_of(F32, 2)?])?
-    _ = c_struct(kit, ctx, table, "abi.t::FloatInt", &[F32, U32])?
-    // The WebAssembly C ABI: a struct of one scalar is that scalar.
-    _ = c_struct(kit, ctx, table, "abi.t::Int", &[I32])?
-    _ = c_struct(kit, ctx, table, "abi.t::Wrapped", &[double])?
-    _ = c_struct(kit, ctx, table, "abi.t::TwoInts", &[I32, I32])?
-    let int_union = kit.nominal(ctx, .Union, "abi.t::IntUnion")?
-    kit.define_union(ctx, table, int_union, &[I32])?
-    _ = c_struct(kit, ctx, table, "abi.t::OneElement", &[pool.array_of(U64, 1)?])?
-    _ = c_struct(kit, ctx, table, "abi.t::Large", &[pool.array_of(U8, 65)?])?
-    _ = c_struct(kit, ctx, table, "abi.t::Pair", &[doubles, float])?
-    let color = kit.nominal(ctx, .Enum, "abi.t::Color")?
-    table.define(color, .Enum(EnumShape { cases: &[], tag: Some(U8), repr_c: true }), Marks.PLAIN)?
-    let itself = kit.nominal(ctx, .Struct, "abi.t::Itself")?
-    kit.define_struct(ctx, table, itself, &[itself], .C, Marks.PLAIN)?
-    var definer = Definer { kit, ctx, table }
-    definer.distinct("abi.t::Id", U32, Some(0xFFFF_FFFF))?
-    _ = definer.enumeration("abi.t::Plain", &[None, None], Some(U32))?
-    Ok()
-}
-
-// The aggregate class of the struct or union `abi.t::NAME`.
-fn aggregate_of(
-    kit: &Kit,
-    ctx: &Ctx,
-    layouts: &Layouts,
-    kind: NominalKind,
-    path: []u8,
-) Stop!Aggregate {
-    match layouts.abi_class(ctx, kit.nominal(ctx, kind, path)?)? {
-        .Aggregate(aggregate) => Ok(aggregate),
-        .Zero | .Scalar(_) | .Vector(_) => Err(
-            ctx.bug("a test type that should be an aggregate is not"),
-        ),
-    }
-}
-
-// The number of the first type that is not the scalar it should be; 0 when all are.
-fn first_wrong_scalar(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
-    let pool = &kit.pool
-    let id = kit.nominal(ctx, .Distinct, "abi.t::Id")?
-    let range = RangeKey {
-        of: U32,
-        lo: int(kit, ctx, COMPTIME_INT, 0)?,
-        hi: int(kit, ctx, COMPTIME_INT, 9)?,
-    }
-    let scalars = [
-        (BOOL, Scalar.Bool),
-        (USIZE, Scalar.Int(.Usize)),
-        (I8, Scalar.Int(.I8)),
-        (F32, Scalar.Float(.F32)),
-        (pool.ref_to(U8, false)?, Scalar.Pointer),
-        (pool.option_of(pool.ptr_to(U8, false)?)?, Scalar.Pointer),
-        (pool.option_of(c_function(kit, ctx)?)?, Scalar.Pointer),
-        (kit.function(ctx)?, Scalar.Pointer),
-        (id, Scalar.Int(.U32)),
-        (pool.option_of(id)?, Scalar.Int(.U32)),
-        (pool.intern_type(ctx, &kit.decls, .Range(range))?, Scalar.Int(.U32)),
-        (kit.nominal(ctx, .Enum, "abi.t::Color")?, Scalar.Int(.U8)),
-        (kit.nominal(ctx, .Enum, "abi.t::Plain")?, Scalar.Int(.U32)),
-    ]
-    for (index, (ty, scalar)) in scalars.enumerate() {
-        if layouts.abi_class(ctx, ty)? != AbiClass.Scalar(scalar) {
-            return Ok(index.truncate(u32) + 1)
-        }
-    }
-    let nothing = [VOID, kit.nominal(ctx, .Struct, "abi.t::Empty")?, pool.array_of(U32, 0)?]
-    for ty in nothing { if layouts.abi_class(ctx, ty)? != AbiClass.Zero { return Ok(20) } }
-    let lanes = VectorParts { lane: .F32, lanes: 4 }
-    if layouts.abi_class(ctx, vector(kit, ctx, 4, F32)?)? != AbiClass.Vector(lanes) {
-        return Ok(21)
-    }
-    Ok(0)
-}
-
-// The number of the first struct or union whose System V eightbytes are not the document's; 0
-// when all are.
-fn first_wrong_eightbytes(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
-    let integer = Eightbyte.Integer
-    let sse = Eightbyte.Sse
-    let unused = Eightbyte.Unused
-    let expected: [_]([]u8, ?[2]Eightbyte) = [
-        ("abi.t::IntIntDouble", Some([integer, sse])),
-        ("abi.t::Doubles", Some([sse, sse])),
-        ("abi.t::FloatFloatDouble", Some([sse, sse])),
-        ("abi.t::ByteFloat", Some([integer, unused])),
-        ("abi.t::LongDouble", Some([integer, sse])),
-        ("abi.t::Wide", Some([integer, integer])),
-        ("abi.t::Float", Some([sse, unused])),
-        // Larger than two eightbytes, and a field off its alignment: class MEMORY.
-        ("abi.t::ThreeWords", None),
-        ("abi.t::Unaligned", None),
-        ("abi.t::Pair", None),
-        ("abi.t::Large", None),
-    ]
-    for (index, (path, classes)) in expected.enumerate() {
-        let aggregate = aggregate_of(kit, ctx, layouts, .Struct, path)?
-        if aggregate.eightbytes() != classes { return Ok(index.truncate(u32) + 1) }
-    }
-    let number = aggregate_of(kit, ctx, layouts, .Union, "abi.t::Number")?
-    if number.eightbytes() != Some([integer, unused]) or not number.has_union { return Ok(20) }
-    Ok(0)
-}
-
-// The number of the first aggregate whose float members or single scalar are not what AAPCS64
-// and the WebAssembly C ABI say; 0 when all are.
-fn first_wrong_members(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
-    let floats: [_]([]u8, ?FloatMembers) = [
-        ("abi.t::FourFloats", Some(FloatMembers { kind: .F32, count: 4 })),
-        ("abi.t::FiveFloats", None),
-        ("abi.t::FloatArray", Some(FloatMembers { kind: .F32, count: 3 })),
-        ("abi.t::Nested", Some(FloatMembers { kind: .F64, count: 2 })),
-        ("abi.t::Doubles", Some(FloatMembers { kind: .F64, count: 2 })),
-        ("abi.t::Float", Some(FloatMembers { kind: .F32, count: 1 })),
-        ("abi.t::FloatInt", None),
-        ("abi.t::FloatFloatDouble", None),
-        ("abi.t::Large", None),
-    ]
-    for (index, (path, members)) in floats.enumerate() {
-        let aggregate = aggregate_of(kit, ctx, layouts, .Struct, path)?
-        if aggregate.float_members() != members { return Ok(index.truncate(u32) + 1) }
-    }
-    let float_union = aggregate_of(kit, ctx, layouts, .Union, "abi.t::FloatUnion")?
-    if float_union.float_members() != Some(FloatMembers { kind: .F32, count: 2 }) { return Ok(20) }
-    let singles: [_]([]u8, ?Scalar) = [
-        ("abi.t::Int", Some(.Int(.I32))),
-        ("abi.t::Wrapped", Some(.Float(.F64))),
-        ("abi.t::OneElement", Some(.Int(.U64))),
-        ("abi.t::Float", Some(.Float(.F32))),
-        ("abi.t::TwoInts", None),
-        ("abi.t::Large", None),
-    ]
-    for (index, (path, scalar)) in singles.enumerate() {
-        let aggregate = aggregate_of(kit, ctx, layouts, .Struct, path)?
-        if aggregate.single() != scalar { return Ok(index.truncate(u32) + 30) }
-    }
-    if aggregate_of(kit, ctx, layouts, .Union, "abi.t::IntUnion")?.single() is Some(_) {
-        return Ok(40)
-    }
-    Ok(0)
-}
-
-// The leaves of `ty`, none for a type that is no small aggregate.
-fn leaves_of(layouts: &Layouts, ctx: &Ctx, ty: TypeId) Stop![]Leaf {
-    match layouts.abi_class(ctx, ty)? {
-        .Aggregate(aggregate) => Ok(aggregate.leaves ?? &[]),
-        .Zero | .Scalar(_) | .Vector(_) => Ok(&[]),
-    }
-}
-
-// The number of the first aggregate whose leaves are not the expected ones on a target whose
-// pointers are `word` bytes; 0 when all are.
-fn first_wrong_leaves(kit: &Kit, ctx: &Ctx, layouts: &Layouts, word: u32) Stop!u32 {
-    let pool = &kit.pool
-    let pointer = LeafKind.Scalar(.Pointer)
-    let slice = leaves_of(layouts, ctx, pool.slice_of(U8, false)?)?
-    let length = Leaf { offset: 8, bytes: 8, kind: .Scalar(.Int(.Usize)) }
-    if slice != &[Leaf { offset: 0, bytes: word, kind: pointer }, length] { return Ok(1) }
-    let option = leaves_of(layouts, ctx, pool.option_of(U32)?)?
-    if option != &[Leaf { offset: 0, bytes: 8, kind: .Tagged }] { return Ok(2) }
-    let owning = leaves_of(layouts, ctx, view(kit, ctx, .Linear)?)?
-    let expected = [
-        Leaf { offset: 0, bytes: word, kind: pointer },
-        Leaf { offset: word, bytes: word, kind: pointer },
-        Leaf { offset: 2 * word, bytes: word, kind: pointer },
-        Leaf { offset: 3 * word, bytes: 1, kind: .Scalar(.Int(.U8)) },
-        Leaf { offset: 4 * word, bytes: word, kind: pointer },
-    ]
-    if owning != &expected { return Ok(3) }
-    let pair = leaves_of(layouts, ctx, kit.nominal(ctx, .Struct, "abi.t::Pair")?)?
-    let double = LeafKind.Scalar(.Float(.F64))
-    let nested = [
-        Leaf { offset: 0, bytes: 8, kind: double },
-        Leaf { offset: 8, bytes: 8, kind: double },
-        Leaf { offset: 16, bytes: 4, kind: .Scalar(.Float(.F32)) },
-    ]
-    if pair != &nested { return Ok(4) }
-    if leaves_of(layouts, ctx, kit.nominal(ctx, .Struct, "abi.t::Large")?)?.len != 0 {
-        return Ok(5)
-    }
-    let tuple = leaves_of(layouts, ctx, kit.tuple(ctx, &[U8, pool.array_of(U16, 2)?])?)?
-    let short = LeafKind.Scalar(.Int(.U16))
-    let elements = [
-        Leaf { offset: 0, bytes: 1, kind: .Scalar(.Int(.U8)) },
-        Leaf { offset: 2, bytes: 2, kind: short },
-        Leaf { offset: 4, bytes: 2, kind: short },
-    ]
-    if tuple != &elements { return Ok(6) }
-    Ok(0)
-}
-
-// Every check of `abi_class`: scalars, eightbytes, members, and the leaves on x86-64 and wasm32.
-fn wrong_classes(
-    kit: &Kit,
-    ctx: &Ctx,
-    table: &mut Table,
-    store: &Store,
-    targets: &[4]Target,
-) Stop![5]u32 {
-    define_abi_types(kit, ctx, table)?
-    let types = Types.init(&kit.pool, table)
-    let wide = Layouts.init(types, &targets[0], store)
-    let narrow = Layouts.init(types, &targets[3], store)
-    Ok([
-        first_wrong_scalar(kit, ctx, &wide)?,
-        first_wrong_eightbytes(kit, ctx, &wide)?,
-        first_wrong_members(kit, ctx, &wide)?,
-        first_wrong_leaves(kit, ctx, &wide, 8)?,
-        first_wrong_leaves(kit, ctx, &narrow, 4)?,
-    ])
-}
-
-test "abi_class: scalars, the System V eightbytes, homogeneous float aggregates, single-scalar structs and the leaves of an aggregate" (
-    alloc: Allocator,
-) {
-    let targets = all_targets()
-    defer let store = Store.init()
-    defer let kit = Kit.init(alloc)?
-    defer var table = Table.init(alloc)
-    let ctx = kit.ctx()
-    let wrong = wrong_classes(&kit, &ctx, &mut table, &store, &targets)
-    let reason = ctx.finish()
-    if reason is Some(why) { return Err(testing.fail(why.what)) }
-    expect wrong? == [0u32, 0, 0, 0, 0]
-}
-
-// The reason `abi_class` gives for refusing `abi.t::Itself`, a struct that holds itself.
-fn class_refusal(kit: &Kit, table: &mut Table, store: &Store, target: &Target) Stop!?[]u8 {
-    let ctx = kit.ctx()
-    let defined = define_abi_types(kit, &ctx, table)
-    let itself = kit.nominal(&ctx, .Struct, "abi.t::Itself")
+fn product_on(kit: &Kit, ctx: &Ctx, table: &Table, store: &Store, target: &Target) Stop!bool {
     let layouts = Layouts.init(Types.init(&kit.pool, table), target, store)
-    var refused = false
-    if itself is Ok(ty) { refused = layouts.abi_class(&ctx, ty) is Err(.Bug) }
-    let reason = ctx.finish()
-    defined?
-    Ok(if refused and reason is Some(why) { Some(why.what) } else { None })
+    product_is_its_number(kit, ctx, &layouts)
 }
 
-test "abi_class of a type that holds itself by value is a bug: `layout` reports such a type" (
-    alloc: Allocator,
-) {
+test "a product of units is laid out as the number it is over" (alloc: Allocator) {
     let target = Target.init(.X86_64Linux)
     defer let store = Store.init()
     defer let kit = Kit.init(alloc)?
     defer var table = Table.init(alloc)
-    let expected: ?[]u8 = Some("abi_class: a type that holds itself by value")
-    expect class_refusal(&kit, &mut table, &store, &target)? == expected
+    let ctx = kit.ctx()
+    let same = product_on(&kit, &ctx, &table, &store, &target)
+    expect ctx.finish() is None
+    expect same?
 }

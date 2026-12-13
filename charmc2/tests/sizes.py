@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "src")
 LIMIT = 1500
 GENERATED_MARK = "generated from"
-PENDING = ("types/layout.charmi", "types/pool.charmi")
+PENDING = ()
 
 
 def line_count_and_first(path: str) -> tuple[int, str]:
