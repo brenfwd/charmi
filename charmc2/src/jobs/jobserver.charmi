@@ -1,0 +1,303 @@
+// jobs.jobserver: running slots shared with other processes through a GNU make compatible jobserver.
+//
+// Exports (re-exported by `jobs.pool`): `Jobserver`.
+//
+// The protocol is make's (4.4, `--jobserver-auth=fifo:PATH` in `MAKEFLAGS`): a named pipe holds
+// one byte per free slot beyond each process's implicit one.  A process that wants another slot
+// reads a byte (without waiting: a read with nothing in the pipe is `WouldBlock`), runs one more
+// job, and writes the same byte back when it ends.  The implicit slot is never written to the pipe.
+// The server makes the pipe with `budget - 1` bytes and passes its `makeflags` to its children; a
+// client joins the pipe its `MAKEFLAGS` names.  A pool is a client of the jobserver it is given,
+// served or joined: `Slots` reads a byte only when a job is queued and no slot of its own is free,
+// and gives each back as soon as the slot is free again (`specs/tla/jobs`, `SlotBudget`: the pipe
+// is the model's `free` shared between processes).
+
+import base.stop.Stop
+import jobs.job.Job
+import jobs.pool.Config
+import jobs.testkit.Gauge
+import jobs.testkit.Session
+import jobs.testkit.churn
+import std.collections.List
+import std.env.Env
+import std.fs.File
+import std.fs.Fs
+import std.fs.OpenOptions
+import std.fs.TempDir
+import std.io.IoError
+import std.mem
+import std.mem.Allocator
+import std.str
+import std.testing
+
+// What `MAKEFLAGS` names a fifo jobserver with.
+const AUTH: []u8 = "--jobserver-auth=fifo:"
+
+// The byte a server fills its pipe with.
+const TOKEN: u8 = b'+'
+
+// The fifo's name in the server's directory.
+const FIFO_NAME: []u8 = "jobserver"
+
+/// A jobserver pipe, served by this process or joined from `MAKEFLAGS`.
+///
+///     defer let js = Jobserver.serve(alloc, env.fs(), dir, 8)?
+///     var flags = List(u8).init(alloc)
+///     js.makeflags(&mut flags)?     // " -j8 --jobserver-auth=fifo:DIR/jobserver" for a child's MAKEFLAGS
+///     let pool = Pool.init(alloc, Config.for_threads(8), &symbols, &cancel, &clock, Some(js))?
+pub const Jobserver = linear struct {
+    fs: &Fs,
+    path: List(u8),
+    // Non-blocking: a read with no token in the pipe is `WouldBlock`.
+    reader: File,
+    writer: File,
+    // The slots of the whole tree, for `-j` (0: joined, unknown).
+    budget: u32,
+    // Bytes read and not written back yet, so each goes back as it came.
+    held: List(u8),
+    // Whether this process made the fifo, and removes it at the end.
+    served: bool,
+
+    /// Makes a fifo jobserver for `budget` slots in `dir` (a directory of this process's own):
+    /// `budget - 1` tokens, the caller's implicit slot being the last.
+    pub fn serve(alloc: Allocator, fs: &Fs, dir: []u8, budget: u32) !Jobserver {
+        var path = List(u8).init(alloc)
+        errdefer path.deinit()
+        path.extend_from_slice(dir)?
+        path.push(b'/')?
+        path.extend_from_slice(FIFO_NAME)?
+        fs.make_fifo(path.as_slice(), 0o600)?
+        var js = open(alloc, fs, path, budget, true) else |e| {
+            return Err(e)
+        }
+        for _ in 1..budget.max(1) {
+            if js.writer.write(&[TOKEN]) is Err(e) {
+                js.deinit()
+                return Err(e)
+            }
+        }
+        Ok(js)
+    }
+
+    /// Joins the fifo jobserver that `makeflags` (a `MAKEFLAGS` value) names, the last one if it
+    /// names several; None if it names none or the pipe cannot be opened (the caller then runs on
+    /// its implicit slot and its own budget).
+    pub fn join(alloc: Allocator, fs: &Fs, makeflags: []u8) ?Jobserver {
+        let at = mem.last_index_of_slice(makeflags, AUTH)?
+        let start = at + AUTH.len
+        if start > makeflags.len { return None }
+        let rest = makeflags[start..]
+        let end = mem.index_of(rest, b' ') ?? rest.len
+        var path = List(u8).init(alloc)
+        if path.extend_from_slice(rest[..end]) is Err(_) {
+            path.deinit()
+            return None
+        }
+        open(alloc, fs, path, 0, false).ok()
+    }
+
+    /// Appends what a child's `MAKEFLAGS` needs to join: ` -jN` (when served) and the auth option.
+    pub fn makeflags(self: &Self, buf: &mut List(u8)) mem.AllocError!void {
+        if self.budget > 0 {
+            var digits = [0u8] ** 20
+            buf.extend_from_slice(" -j")?
+            buf.extend_from_slice(str.fmt_u64(&mut digits, self.budget as u64))?
+        }
+        buf.extend_from_slice(" ")?
+        buf.extend_from_slice(AUTH)?
+        buf.extend_from_slice(self.path.as_slice())
+    }
+
+    /// Takes a token if one is in the pipe, without waiting.
+    pub(package) fn try_take(self: &mut Self) bool {
+        if self.held.reserve(1) is Err(_) { return false }
+        var byte = [0u8]
+        if not (self.reader.read(&mut byte) is Ok(1)) { return false }
+        _ = self.held.try_push(byte[0])
+        true
+    }
+
+    /// Writes back the last token taken; false if none is held or the write failed.
+    pub(package) fn give_back(self: &mut Self) bool {
+        let byte = self.held.pop() ?? return false
+        self.writer.write(&[byte]) is Ok(1)
+    }
+
+    /// Tokens taken and not given back.
+    pub(package) fn holding(self: &Self) u32 { u32.try_from(self.held.len()) ?? u32.MAX }
+
+    /// Gives back the tokens still held, closes the pipe and, when served, removes it.
+    pub fn deinit(self: Self) void {
+        var me = self
+        while me.give_back() {}
+        let Jobserver { fs, path, reader, writer, budget: _, held, served } = me
+        _ = reader.close()
+        _ = writer.close()
+        if served { _ = fs.remove_file(path.as_slice()) }
+        path.deinit()
+        held.deinit()
+    }
+}
+
+// Opens both ends of the fifo at `path`: the read end first and non-blocking, so the write end
+// finds a reader.
+fn open(alloc: Allocator, fs: &Fs, path: List(u8), budget: u32, served: bool) IoError!Jobserver {
+    var ro = OpenOptions.init()
+    ro.read = true
+    ro.nonblocking = true
+    let reader = File.open_with(fs, path.as_slice(), ro) else |e| {
+        if served { _ = fs.remove_file(path.as_slice()) }
+        path.deinit()
+        return Err(e)
+    }
+    var wo = OpenOptions.init()
+    wo.write = true
+    wo.nonblocking = true
+    let writer = File.open_with(fs, path.as_slice(), wo) else |e| {
+        _ = reader.close()
+        if served { _ = fs.remove_file(path.as_slice()) }
+        path.deinit()
+        return Err(e)
+    }
+    let held = List(u8).init(alloc)
+    Ok(Jobserver { fs, path, reader, writer, budget, held, served })
+}
+
+// -- tests --------------------------------------------------------------------------------------
+
+// One end of the fifo at `path`, as another process holding the pipe would open it.
+fn open_end(fs: &Fs, path: []u8, read: bool) IoError!File {
+    var opts = OpenOptions.init()
+    opts.read = read
+    opts.write = not read
+    opts.nonblocking = true
+    File.open_with(fs, path, opts)
+}
+
+// Reads every token in the pipe; how many there were.
+fn count_tokens(reader: &mut File) u32 {
+    var n: u32 = 0
+    var byte = [0u8]
+    while reader.read(&mut byte) is Ok(1) { n += 1 }
+    n
+}
+
+// A scope of `n` jobs that each count themselves on `gauge` while they run.
+fn leaves(job: &Job, gauge: &Gauge, n: u64) Stop!void {
+    job.scope(fn |gauge, n| (s) Stop!void {
+        for k in 0..n {
+            s.spawn(fn |gauge, k| (job) Stop!void {
+                gauge.enter()
+                _ = churn(k, 2000)
+                gauge.leave()
+                job.ctx.check()
+            })?
+        }
+        Ok()
+    })
+}
+
+test "a client takes tokens only for queued work, gives every one back, and never the implicit slot" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let path = dir.join(alloc, "fifo")?
+    defer path.deinit()
+    fs.make_fifo(path.as_slice(), 0o600)?
+    // The pipe of a make that serves 4 slots: 3 tokens.
+    var reader = open_end(fs, path.as_slice(), true)?
+    errdefer reader.close()
+    var writer = open_end(fs, path.as_slice(), false)?
+    errdefer writer.close()
+    _ = writer.write("+++")?
+    var flags = List(u8).init(alloc)
+    defer flags.deinit()
+    flags.extend_from_slice("-j4 --jobserver-auth=fifo:")?
+    flags.extend_from_slice(path.as_slice())?
+    defer let session = Session.init()?
+    let js = Jobserver.join(alloc, fs, flags.as_slice())
+        ?? return Err(testing.fail("no jobserver in MAKEFLAGS"))
+    var pool = session.pool_with(alloc, Config.for_threads(4), Some(js))?
+    let gauge = Gauge.init()
+    let alone = pool.run(u64, fn (job) Stop!u64 { Ok(churn(1, 100)) })
+    let after_alone = pool.stats().tokens_taken
+    let busy = pool.run(void, fn |&gauge| (job) Stop!void { leaves(job, &gauge, 64) })
+    let taken = pool.stats().tokens_taken
+    pool.deinit()
+    let peak = gauge.peak.load(.SeqCst)
+    gauge.deinit()
+    let back = count_tokens(&mut reader)
+    reader.close()?
+    writer.close()?
+    alone?
+    busy?
+    testing.expect_eq(0u64, after_alone)?
+    testing.expect(taken > 0 and peak <= 4)?
+    testing.expect_eq(3u32, back)
+}
+
+test "a served pool and a child pool joined to it run no more jobs at once than the budget" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let root = dir.join(alloc, "")?
+    defer root.deinit()
+    defer let session = Session.init()?
+    var flags = List(u8).init(alloc)
+    defer flags.deinit()
+    let js = Jobserver.serve(alloc, fs, root.as_slice(), 4)?
+    let made = js.makeflags(&mut flags)
+    defer var pool = session.pool_with(alloc, Config.for_threads(4), Some(js))?
+    made?
+    let child_js = Jobserver.join(alloc, fs, flags.as_slice())
+    defer var child = session.pool_with(alloc, Config.for_threads(4), child_js)?
+    let gauge = Gauge.init()
+    let ran = pool.run(void, fn |&gauge, &mut child| (job) Stop!void {
+        job.scope(fn |&gauge, &mut child| (s) Stop!void {
+            s.spawn(fn |&gauge| (job) Stop!void { leaves(job, &gauge, 32) })?
+            s.spawn(fn |&gauge, &mut child| (job) Stop!void {
+                // The child process: its own pool, on the slot this job holds.
+                child.run(void, fn |&gauge| (job) Stop!void { leaves(job, &gauge, 32) })
+            })
+        })
+    })
+    let peak = gauge.peak.load(.SeqCst)
+    let child_taken = child.stats().tokens_taken
+    gauge.deinit()
+    ran?
+    testing.expect(mem.starts_with(flags.as_slice(), " -j4 --jobserver-auth=fifo:"))?
+    testing.expect(peak >= 1 and peak <= 4)?
+    testing.expect(child_taken <= 3)
+}
+
+test "a pool progresses on its implicit slot while a foreign client keeps the only token" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let path = dir.join(alloc, FIFO_NAME)?
+    defer path.deinit()
+    let root = dir.join(alloc, "")?
+    defer root.deinit()
+    defer let session = Session.init()?
+    let js = Jobserver.serve(alloc, fs, root.as_slice(), 2)?
+    defer var pool = session.pool_with(alloc, Config.for_threads(2), Some(js))?
+    var foreign = open_end(fs, path.as_slice(), true)?
+    errdefer foreign.close()
+    var token = [0u8]
+    let took = foreign.read(&mut token)
+    let gauge = Gauge.init()
+    let ran = pool.run(void, fn |&gauge| (job) Stop!void { leaves(job, &gauge, 64) })
+    let stats = pool.stats()
+    gauge.deinit()
+    foreign.close()?
+    ran?
+    testing.expect(took is Ok(1))?
+    testing.expect_eq(0u64, stats.tokens_taken)?
+    testing.expect_eq(1u32, stats.running_peak)
+}

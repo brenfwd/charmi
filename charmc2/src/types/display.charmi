@@ -1,0 +1,971 @@
+// types.display: the spelling of types and compile-time values that diagnostics show.
+//
+// Exports, each imported by name (`import types.display.Display`): `Display` (writes the
+// spelling), `Sites` (the callback that says where a closure was written) with `Site`, and
+// `SiteTable`, an answerer filled by hand.
+//
+// The spelling is what a person reads in a message; it is not a text form (it does not read
+// back, and two types may share it).  It is the language's own notation:
+//
+// - Structural types are written as the specification writes them: `&mut T`, `[]mut T`,
+//   `[N]T`, `?T`, `(A, B)`, `(A,)`, `fn(A, @noescape B) R`, `extern "c" fn(A) R`,
+//   `Vector(4, f32)`, `Range(u8, 0, 10)`, `dyn &I`, `dyn I`, `linear dyn I`.
+// - An error union is `E!T`, in parentheses where it is the operand of a prefix or a side of
+//   another error union (`?(E!T)`, `E!(F!T)`), bare in a list (`fn(E!T) E!T`, `(E!T, u8)`).
+// - A nominal type is written by its names: the items alone for a type of the module the
+//   message is about (`Point`, `Outer.Inner`), the modules before them for any other
+//   (`std.io.Writer`, `base.decl.Decls`).  The package is written except for the program's own,
+//   as an `import` names a module.  An instance is its call: `Stack(u32, 2)`.
+// - An inferred error set is its name and its errors: `load.Error { NotFound, Denied }`.
+// - A closure is the place of its expression: `{closure@main.charmi:57:21}`; what is declared
+//   in it follows (`{closure@main.charmi:57:21}.Error { Short }`).
+// - A type declared in a function is written without the function (`Row`, not `load.Row`).
+// - A unit of measure is its name without its modules (`Meters`), unless another type of the
+//   program has the same last name.
+// - A value, as an argument of an instance, is written without its type: `2`, `-0.5`, `true`,
+//   `"text"` (a `[]u8`; bytes outside ASCII as they are), `[1, 2]`, `(1, true)`,
+//   `Point { x: 1, y: -2 }`, `Some(3)`, `Lit(-3)`, `&Point { x: 1, y: 2 }`, a type, a
+//   function's name.  A slice is the elements it holds: a `[]u8` as a string, any other as
+//   `[a, b]`.
+// - A value is kept short: an array or a slice shows its first 8 elements (`[1, .., 8, ...]`); a
+//   struct whose spelling is longer than 48 bytes is `Name { .. }`, any other value that long
+//   is its first 45 bytes and `...`.  A type is never cut.
+//
+// These are the spellings of the compiler this one replaces, shape by shape
+// (`fixtures/display/shapes.txt`); a float is written as the standard library's `{}` writes it
+// (`1e300`).
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.stop.Stop
+import base.store.Store
+import base.sym.Sym
+import std.mem
+import std.str
+import std.testing
+import targets.target.Target
+import types.classify.Types
+import types.facts.Nominals
+import types.key.AggregateValue
+import types.key.CaseValue
+import types.key.F32
+import types.key.FloatValue
+import types.key.FnKey
+import types.key.FnRef
+import types.key.IntValue
+import types.key.NominalKey
+import types.key.OK_CASE
+import types.key.RangeKey
+import types.key.SOME_CASE
+import types.key.SliceValue
+import types.key.TypeId
+import types.key.U8
+import types.key.ValueId
+import types.kit.Kit
+import types.layout.Layouts
+import types.pool.Pool
+import types.read.Reader
+import types.read_defs.read_defs
+import types.text.Defs
+import types.text.code_word
+import types.text.int_word
+import types.text.push_limbs
+import types.text.push_number
+import types.text.view_word
+
+/// Where a closure expression was written.
+pub const Site = struct {
+    /// The file's name, without its directories.
+    pub file: []u8,
+    /// The line, from 1.
+    pub line: u32,
+    /// The column, from 1.
+    pub column: u32,
+}
+
+/// The callback that answers what display asks about declarations beyond their paths.
+pub const Sites = interface {
+    /// The place of the closure expression that `closure` declares.  A declaration the answerer
+    /// does not know is a `Bug`.
+    fn closure_site(self: &Self, ctx: &Ctx, closure: DeclId) Stop!Site
+
+    /// True when `decl` is a function: a type declared in it is written without it.
+    fn is_function(self: &Self, ctx: &Ctx, decl: DeclId) Stop!bool
+
+    /// True when no other type of the program has the last name of the unit of measure `unit`:
+    /// it is then written without its modules.
+    fn has_unique_name(self: &Self, ctx: &Ctx, unit: DeclId) Stop!bool
+}
+
+/// Answers held in memory: `put` each closure, function and shared name, then pass `&table`
+/// wherever a `dyn &Sites` is taken.  The tests of this directory answer through it.
+pub const SiteTable = linear struct {
+    sites: Map(DeclId, Site),
+    functions: Set(DeclId),
+    shared_names: Set(DeclId),
+
+    /// An empty table: no closure, no function, every name unique.
+    pub fn init(alloc: Allocator) SiteTable {
+        SiteTable {
+            sites: Map(DeclId, Site).init(alloc),
+            functions: Set(DeclId).init(alloc),
+            shared_names: Set(DeclId).init(alloc),
+        }
+    }
+
+    /// Frees the table.  The file names are the caller's.
+    pub fn deinit(self: SiteTable) void {
+        let SiteTable { sites, functions, shared_names } = self
+        sites.deinit()
+        functions.deinit()
+        shared_names.deinit()
+    }
+
+    /// Records that `closure` was written at `site`.
+    pub fn put(self: &mut SiteTable, closure: DeclId, site: Site) Stop!void {
+        _ = self.sites.insert(closure, site)?
+        Ok()
+    }
+
+    /// Records that `decl` is a function.
+    pub fn put_function(self: &mut SiteTable, decl: DeclId) Stop!void {
+        _ = self.functions.insert(decl)?
+        Ok()
+    }
+
+    /// Records that another type has the last name of `unit`.
+    pub fn put_shared_name(self: &mut SiteTable, unit: DeclId) Stop!void {
+        _ = self.shared_names.insert(unit)?
+        Ok()
+    }
+
+    /// The site `put` recorded for `closure`; a `Bug` for a closure never recorded.
+    pub fn closure_site(self: &SiteTable, ctx: &Ctx, closure: DeclId) Stop!Site {
+        Ok(
+            *(self.sites.get(&closure)
+                ?? return Err(ctx.bug("display.SiteTable: a closure without a site"))),
+        )
+    }
+
+    /// True when `put_function` recorded `decl`.
+    pub fn is_function(self: &SiteTable, ctx: &Ctx, decl: DeclId) Stop!bool {
+        ctx.check()?
+        Ok(self.functions.contains(&decl))
+    }
+
+    /// False when `put_shared_name` recorded `unit`.
+    pub fn has_unique_name(self: &SiteTable, ctx: &Ctx, unit: DeclId) Stop!bool {
+        ctx.check()?
+        Ok(not self.shared_names.contains(&unit))
+    }
+}
+
+// Places in the chain of a declaration, counted from the declaration.
+const Around = struct {
+    closure: ?usize,
+    function: ?usize,
+    module: usize,
+}
+
+// How much of a declaration's path is written.
+const Names = enum {
+    // Every item; from the innermost closure on when it is declared in one.
+    All,
+    // A type: without the function or closure it is declared in.
+    OfType,
+    // A unit of measure: a type, without its modules while its last name is unique.
+    OfUnit,
+}
+
+// The longest spelling of a value that is not cut, and what is kept of a longer one before
+// `...`.
+const VALUE_LIMIT: usize = 48
+const VALUE_KEPT: usize = 45
+// The elements of an array or a slice that are written before `...`.
+const ELEMENTS_SHOWN: usize = 8
+const OUTSIDE = "types.display: a slice outside the frozen object it points into"
+
+// A part of a spelling still to be written; see `types.text` for why writing goes by pieces.
+const Piece = enum {
+    Text([]u8),
+    Number(u64),
+    Name(Sym),
+    // A declaration by its names, as seen from the home module.
+    Path(DeclId, Names),
+    // The end of a struct's name inside its value: the place is remembered.
+    NameEnd,
+    // The end of the value begun last: it is cut when it is too long, a struct to its name.
+    End(bool),
+    Type(TypeId),
+    // A type where an error union is written in parentheses.
+    Operand(TypeId),
+    Value(ValueId),
+    Target(FnRef),
+}
+
+const HEX_DIGITS = "0123456789abcdef"
+const FIRST_PRINTABLE: u8 = b' '
+const LAST_ASCII: u8 = 0x7f
+
+// Appends `bytes` between quotes: printable ASCII and the bytes of other characters as they
+// are, `\"`, `\\`, `\n` and `\t` for those four, `\xNN` for the other control bytes.
+fn push_chars(out: &mut List(u8), bytes: []u8) AllocError!void {
+    out.push(b'"')?
+    for byte in bytes {
+        match byte {
+            b'"' => out.extend_from_slice("\\\"")?,
+            b'\\' => out.extend_from_slice("\\\\")?,
+            b'\n' => out.extend_from_slice("\\n")?,
+            b'\t' => out.extend_from_slice("\\t")?,
+            _ => if byte >= FIRST_PRINTABLE and byte != LAST_ASCII {
+                out.push(byte)?
+            } else {
+                let high = *(HEX_DIGITS.get((byte >> 4) as usize) ?? &b'0')
+                let low = *(HEX_DIGITS.get((byte & 0x0f) as usize) ?? &b'0')
+                out.extend_from_slice(&[b'\\', b'x', high, low])?
+            },
+        }
+    }
+    out.push(b'"')
+}
+
+/// Writes the spelling diagnostics show, as seen from one module of one program.  It reads the
+/// pool, the declarations and the two callbacks and keeps nothing; its scratch memory is the
+/// job's.
+pub const Display = struct {
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+    facts: dyn &Nominals,
+    layouts: &Layouts,
+    sites: dyn &Sites,
+    root: DeclId,
+    home: ?DeclId,
+
+    /// A writer of spellings for a message about the module `home` (`None`: no module is
+    /// written short) of the program whose own package is `root`.  The pool and the nominal
+    /// facts are those of `layouts`, which says where the elements of a slice value are.
+    pub fn init(
+        ctx: &Ctx,
+        decls: &Decls,
+        layouts: &Layouts,
+        sites: dyn &Sites,
+        root: DeclId,
+        home: ?DeclId,
+    ) Display {
+        Display {
+            ctx,
+            pool: layouts.types.pool,
+            decls,
+            facts: layouts.types.facts,
+            layouts,
+            sites,
+            root,
+            home,
+        }
+    }
+
+    /// Appends the spelling of the type `ty` to `out`.
+    pub fn write_type(self: &Display, out: &mut List(u8), ty: TypeId) Stop!void {
+        self.write(out, .Type(ty))
+    }
+
+    /// Appends the spelling of the value `value` to `out`.
+    pub fn write_value(self: &Display, out: &mut List(u8), value: ValueId) Stop!void {
+        self.write(out, .Value(value))
+    }
+
+    /// Appends the spelling of the function `target` to `out`: its names, and for an instance
+    /// its arguments.
+    pub fn write_fn_ref(self: &Display, out: &mut List(u8), target: FnRef) Stop!void {
+        self.write(out, .Target(target))
+    }
+
+    // Writes `first` and the pieces it is made of, in order.
+    fn write(self: &Display, out: &mut List(u8), first: Piece) Stop!void {
+        defer var todo = List(Piece).init(self.ctx.alloc())
+        defer var plan = List(Piece).init(self.ctx.alloc())
+        // Where the values being written began, innermost last.
+        defer var marks = List(usize).init(self.ctx.alloc())
+        todo.push(first)?
+        while todo.pop() is Some(piece) {
+            self.ctx.check()?
+            self.step(out, &mut plan, &mut marks, piece)?
+            // The pieces of `piece` come before what was waiting: the first on top.
+            while plan.pop() is Some(next) { todo.push(next)? }
+        }
+        Ok()
+    }
+
+    // Writes a piece that is text, or plans the pieces of one that is made of others.
+    fn step(
+        self: &Display,
+        out: &mut List(u8),
+        plan: &mut List(Piece),
+        marks: &mut List(usize),
+        piece: Piece,
+    ) Stop!void {
+        match piece {
+            .Text(text) => out.extend_from_slice(text)?,
+            .Number(number) => push_number(out, number)?,
+            .Name(name) => out.extend_from_slice(self.ctx.symbols.text(name))?,
+            .Path(decl, names) => self.write_path(out, decl, names)?,
+            .NameEnd => marks.push(out.len())?,
+            .End(is_struct) => end_value(out, marks, is_struct)?,
+            .Type(ty) => self.plan_type(plan, ty)?,
+            .Operand(ty) => if self.pool.type_key(ty) is .ErrorUnion(_) {
+                plan.extend_from_slice(&[.Text("("), .Type(ty), .Text(")")])?
+            } else {
+                plan.push(.Type(ty))?
+            },
+            .Value(value) => self.plan_value(out, plan, marks, value)?,
+            .Target(target) => self.plan_target(plan, target)?,
+        }
+        Ok()
+    }
+
+    fn plan_type(self: &Display, plan: &mut List(Piece), ty: TypeId) Stop!void {
+        match self.pool.type_key(ty) {
+            .Bool => plan.push(.Text("bool"))?,
+            .Void => plan.push(.Text("void"))?,
+            .Never => plan.push(.Text("never"))?,
+            .Type => plan.push(.Text("type"))?,
+            .ComptimeInt => plan.push(.Text("comptime_int"))?,
+            .ComptimeFloat => plan.push(.Text("comptime_float"))?,
+            .SelfType => plan.push(.Text("Self"))?,
+            .Int(kind) => plan.push(.Text(int_word(kind)))?,
+            .Float(kind) => plan.push(.Text(if kind == .F32 { "f32" } else { "f64" }))?,
+            .Code(kind) => plan.push(.Text(code_word(kind)))?,
+            .Ref(reference) => plan.extend_from_slice(&[
+                .Text(if reference.exclusive { "&mut " } else { "&" }),
+                .Operand(reference.to),
+            ])?,
+            .Ptr(pointer) => plan.extend_from_slice(&[
+                .Text(if pointer.mutable { "*mut " } else { "*" }),
+                .Operand(pointer.to),
+            ])?,
+            .Slice(slice) => plan.extend_from_slice(&[
+                .Text(if slice.mutable { "[]mut " } else { "[]" }),
+                .Operand(slice.of),
+            ])?,
+            .Array(array) => plan.extend_from_slice(&[
+                .Text("["),
+                .Number(array.len),
+                .Text("]"),
+                .Operand(array.of),
+            ])?,
+            .Option(of) => plan.extend_from_slice(&[.Text("?"), .Operand(of)])?,
+            .ErrorUnion(union_) => plan.extend_from_slice(&[
+                .Operand(union_.err),
+                .Text("!"),
+                .Operand(union_.ok),
+            ])?,
+            .Tuple(elems) => plan_tuple_type(plan, elems)?,
+            .Fn(function) => plan_fn(plan, &function)?,
+            .Vector(vector) => plan.extend_from_slice(&[
+                .Text("Vector("),
+                .Number(vector.lanes as u64),
+                .Text(", "),
+                .Type(vector.of),
+                .Text(")"),
+            ])?,
+            .Range(range) => plan_range(plan, &range)?,
+            .Dyn(view) => plan.extend_from_slice(&[
+                .Text(view_word(view.mode)),
+                .Type(view.iface),
+            ])?,
+            .Nominal(nominal) => self.plan_nominal(plan, ty, &nominal)?,
+        }
+        Ok()
+    }
+
+    // A nominal type: its names, its arguments, and for an error set its errors.
+    fn plan_nominal(
+        self: &Display,
+        plan: &mut List(Piece),
+        ty: TypeId,
+        nominal: &NominalKey,
+    ) Stop!void {
+        let names: Names = match nominal.kind {
+            .Closure | .ErrorSet => .All,
+            .Distinct => if self.is_unit(ty)? { .OfUnit } else { .OfType },
+            .Struct | .Enum | .Union | .Interface | .Opaque => .OfType,
+        }
+        plan.push(.Path(nominal.decl, names))?
+        if nominal.args.len > 0 { plan_values(plan, "(", nominal.args, ")")? }
+        if nominal.kind != .ErrorSet { return Ok() }
+        let .ErrorSet(names) = self.facts.shape(self.ctx, ty)? else {
+            return Err(self.ctx.bug("types.display: an error set whose shape is another kind's"))
+        }
+        plan.push(.Text(if names.len == 0 { " {" } else { " { " }))?
+        for (index, name) in names.enumerate() {
+            if index > 0 { plan.push(.Text(", "))? }
+            plan.push(.Name(name))?
+        }
+        plan.push(.Text(if names.len == 0 { "}" } else { " }" }))?
+        Ok()
+    }
+
+    // True when the distinct type `ty` is a unit of measure.
+    fn is_unit(self: &Display, ty: TypeId) Stop!bool {
+        let .Distinct(shape) = self.facts.shape(self.ctx, ty)? else {
+            return Err(self.ctx.bug("types.display: a distinct type whose shape is another kind's"))
+        }
+        Ok(shape.ops == .Additive)
+    }
+
+    fn plan_target(self: &Display, plan: &mut List(Piece), target: FnRef) Stop!void {
+        match target {
+            .Decl(decl) => plan.push(.Path(decl, .All))?,
+            .Instance(instance) => {
+                let key = self.pool.instance_key(instance)
+                plan.push(.Path(key.template, .All))?
+                plan_values(plan, "(", key.args, ")")?
+            },
+        }
+        Ok()
+    }
+
+    // True when `decl` is a closure expression.
+    fn is_closure(self: &Display, decl: DeclId) bool {
+        let segment = self.decls.segment(decl)
+        segment.kind == .Unnamed and self.ctx.symbols.text(segment.name) == "closure"
+    }
+
+    // Appends the name of each declaration of `links` (innermost first) from the outermost on,
+    // with a `.` before each but the first when `is_first`.
+    fn write_names(
+        self: &Display,
+        out: &mut List(u8),
+        links: []DeclId,
+        is_first: bool,
+    ) AllocError!void {
+        var index = links.len
+        while index > 0 {
+            index -= 1
+            let link = links.get(index) ?? break
+            if not is_first or index + 1 < links.len { out.push(b'.')? }
+            let segment = self.decls.segment(*link)
+            out.extend_from_slice(self.ctx.symbols.text(segment.name))?
+            if segment.kind == .Unnamed {
+                out.push(b'#')?
+                push_number(out, segment.index as u64)?
+            }
+        }
+    }
+
+    // Appends the names of `decl`, as `names` says, after its modules when it is not in the home
+    // module.
+    fn write_path(self: &Display, out: &mut List(u8), decl: DeclId, names: Names) Stop!void {
+        defer var chain = List(DeclId).init(self.ctx.alloc())
+        var next: ?DeclId = Some(decl)
+        while next is Some(link) {
+            chain.push(link)?
+            next = self.decls.parent(link)
+        }
+        let links = chain.as_slice()
+        let around = self.scan_chain(links, names != .All)?
+        if names == .All and around.closure is Some(index) {
+            return self.write_from_closure(out, links, index)
+        }
+        let has_modules = names != .OfUnit or not self.sites.has_unique_name(self.ctx, decl)?
+        let modules: []DeclId = if has_modules {
+            self.modules_written(links.slice(around.module, links.len) ?? &[])
+        } else {
+            &[]
+        }
+        self.write_names(out, modules, true)?
+        let items = links.slice(0, around.function ?? around.module) ?? &[]
+        Ok(self.write_names(out, items, modules.len == 0)?)
+    }
+
+    // Where, in the chain `links` of a declaration (innermost first), its module is, and before
+    // it the innermost closure and, when `wants_function`, the innermost function or closure
+    // around the declaration.
+    fn scan_chain(self: &Display, links: []DeclId, wants_function: bool) Stop!Around {
+        var around = Around { closure: None, function: None, module: links.len }
+        for (index, link) in links.enumerate() {
+            let kind = self.decls.segment(link).kind
+            if kind == .Module or kind == .Package {
+                around.module = index
+                break
+            }
+            let is_closure = self.is_closure(link)
+            if around.closure is None and is_closure { around.closure = Some(index) }
+            if not wants_function or index == 0 or around.function is Some(_) { continue }
+            if is_closure or self.sites.is_function(self.ctx, link)? {
+                around.function = Some(index)
+            }
+        }
+        Ok(around)
+    }
+
+    // `{closure@FILE:LINE:COLUMN}` for the closure `links[index]`, then the names declared in
+    // it.
+    fn write_from_closure(
+        self: &Display,
+        out: &mut List(u8),
+        links: []DeclId,
+        index: usize,
+    ) Stop!void {
+        let closure = *(links.get(index) ?? return Err(self.ctx.bug("types.display: no closure")))
+        let site = self.sites.closure_site(self.ctx, closure)?
+        out.extend_from_slice("{closure@")?
+        out.extend_from_slice(site.file)?
+        out.push(b':')?
+        push_number(out, site.line as u64)?
+        out.push(b':')?
+        push_number(out, site.column as u64)?
+        out.push(b'}')?
+        Ok(self.write_names(out, links.slice(0, index) ?? &[], false)?)
+    }
+
+    // Of the modules of a path (innermost first, the package last), those that are written:
+    // none for the home module, all but the package for the program's own package.
+    fn modules_written(self: &Display, modules: []DeclId) []DeclId {
+        let innermost = *(modules.get(0) ?? return modules)
+        if Some(innermost) == self.home { return &[] }
+        let inner = modules.slice(0, modules.len -% 1) ?? modules
+        let outermost = *(modules.get(inner.len) ?? return modules)
+        if outermost == self.root { inner } else { modules }
+    }
+
+    // A value: a type as it is; any other between the mark of where it begins and the piece
+    // that cuts it short.
+    fn plan_value(
+        self: &Display,
+        out: &mut List(u8),
+        plan: &mut List(Piece),
+        marks: &mut List(usize),
+        value: ValueId,
+    ) Stop!void {
+        let key = self.pool.value_key(value)
+        if key is .Type(ty) { return Ok(plan.push(.Type(ty))?) }
+        marks.push(out.len())?
+        var is_struct = false
+        match key {
+            .Zst(ty) => self.plan_empty(plan, ty)?,
+            .Bool(truth) => plan.push(.Text(if truth { "true" } else { "false" }))?,
+            .Int(int) => self.write_int(out, &int)?,
+            .Big(big) => {
+                if big.negative { out.push(b'-')? }
+                push_limbs(out, self.ctx.alloc(), big.limbs)?
+            },
+            .Float(float) => write_float(out, &float)?,
+            .Bytes(bytes) => push_numbers(out, bytes.bytes)?,
+            .Aggregate(aggregate) => { is_struct = self.plan_aggregate(plan, &aggregate)? },
+            .Case(case) => self.plan_case(plan, &case)?,
+            .Type(ty) => plan.push(.Type(ty))?,
+            .Fn(function) => plan.push(.Target(function.target))?,
+            .Pointer(pointer) => plan.extend_from_slice(&[
+                .Text(if pointer.base is .Frozen(_) { "&" } else { "" }),
+                .Value(
+                    match pointer.base {
+                        .Frozen(object) => object,
+                        .Function(function) => function,
+                    },
+                ),
+            ])?,
+            .Slice(slice) => self.plan_slice(out, plan, &slice)?,
+        }
+        plan.push(.End(is_struct))?
+        Ok()
+    }
+
+    // The value of a type without parts: `{}`, `[]`, `Name {}` for a struct, a closure as its
+    // type.
+    fn plan_empty(self: &Display, plan: &mut List(Piece), ty: TypeId) Stop!void {
+        let key = self.pool.type_key(ty)
+        if key is .Nominal(nominal) {
+            plan.push(.Type(ty))?
+            if nominal.kind != .Closure { plan.push(.Text(" {}"))? }
+        } else if key is .Array(_) {
+            plan.push(.Text("[]"))?
+        } else {
+            plan.push(.Text("{}"))?
+        }
+        Ok()
+    }
+
+    // In decimal, without the type.
+    fn write_int(self: &Display, out: &mut List(u8), int: &IntValue) Stop!void {
+        var buf: [str.INT_BUF]u8 = [0] ** str.INT_BUF
+        let is_unsigned = if self.pool.type_key(int.ty) is .Int(kind) {
+            not kind.signed()
+        } else {
+            false
+        }
+        if is_unsigned {
+            out.extend_from_slice(str.fmt_int(u128, &mut buf, int.bits, 10, false))?
+        } else {
+            out.extend_from_slice(str.fmt_int(i128, &mut buf, int.bits.bit_cast(i128), 10, false))?
+        }
+        Ok()
+    }
+
+    // A tuple as `(a, b)`, an array or a vector as `[a, b]`, a struct as `Name { f: a }`, a
+    // closure as its type.  True for a struct with fields, whose name is marked.
+    fn plan_aggregate(
+        self: &Display,
+        plan: &mut List(Piece),
+        aggregate: &AggregateValue,
+    ) Stop!bool {
+        let key = self.pool.type_key(aggregate.ty)
+        if key is .Array(_) or key is .Vector(_) {
+            plan_elements(plan, aggregate.elems)?
+            return Ok(false)
+        }
+        let .Nominal(nominal) = key else {
+            let close = if aggregate.elems.len == 1 { ",)" } else { ")" }
+            plan_values(plan, "(", aggregate.elems, close)?
+            return Ok(false)
+        }
+        plan.push(.Type(aggregate.ty))?
+        if nominal.kind != .Struct { return Ok(false) }
+        let .Struct(shape) = self.facts.shape(self.ctx, aggregate.ty)? else {
+            return Err(self.ctx.bug("types.display: a struct whose shape is another kind's"))
+        }
+        if shape.fields.len != aggregate.elems.len {
+            return Err(self.ctx.bug("types.display: a struct value with another number of fields"))
+        }
+        plan.push(.NameEnd)?
+        for (index, field) in shape.fields.enumerate() {
+            let elem = *(aggregate.elems.get(index) ?? break)
+            plan.extend_from_slice(&[
+                .Text(if index == 0 { " { " } else { ", " }),
+                .Name(field.name),
+                .Text(": "),
+                .Value(elem),
+            ])?
+        }
+        plan.push(.Text(" }"))?
+        Ok(true)
+    }
+
+    // `Some(v)`, `None`, `Ok(v)`, `Err(e)`, or the name of a variant or an error with its
+    // payload.
+    fn plan_case(self: &Display, plan: &mut List(Piece), case: &CaseValue) Stop!void {
+        let key = self.pool.type_key(case.ty)
+        if key is .Option(_) {
+            plan.push(.Text(if case.index == SOME_CASE { "Some" } else { "None" }))?
+        } else if key is .ErrorUnion(_) {
+            plan.push(.Text(if case.index == OK_CASE { "Ok" } else { "Err" }))?
+        } else {
+            plan.push(.Name(self.case_name(case)?))?
+        }
+        if case.payload is Some(payload) {
+            plan.extend_from_slice(&[.Text("("), .Value(payload), .Text(")")])?
+        }
+        Ok()
+    }
+
+    // The name of the variant or the error that `case` is.
+    fn case_name(self: &Display, case: &CaseValue) Stop!Sym {
+        let index = case.index as usize
+        let name: ?Sym = match self.facts.shape(self.ctx, case.ty)? {
+            .Enum(shape) => if shape.cases.get(index) is Some(variant) {
+                Some(variant.name)
+            } else {
+                None
+            },
+            .ErrorSet(names) => if names.get(index) is Some(error_name) {
+                Some(*error_name)
+            } else {
+                None
+            },
+            .Struct(_) | .Union(_) | .Interface(_) | .Distinct(_) | .Closure(_) | .Opaque => None,
+        }
+        Ok(name ?? return Err(self.ctx.bug("types.display: a case its type does not have")))
+    }
+
+    // The elements of a slice: a `[]u8` as a string, any other as `[a, b]`.
+    fn plan_slice(
+        self: &Display,
+        out: &mut List(u8),
+        plan: &mut List(Piece),
+        slice: &SliceValue,
+    ) Stop!void {
+        let .Slice(of) = self.pool.type_key(slice.ty) else {
+            return Err(self.ctx.bug("types.display: a slice value of a type that is no slice"))
+        }
+        let .Frozen(object) = slice.base else {
+            return Err(self.ctx.bug("types.display: a slice into the code of a function"))
+        }
+        let first = self.element_index(of.of, slice.offset)?
+        let end = first + (usize.try_from(slice.len) ?? return Err(self.ctx.bug(OUTSIDE)))
+        match self.pool.value_key(object) {
+            .Bytes(bytes) => {
+                let chars = bytes.bytes.slice(first, end) ?? return Err(self.ctx.bug(OUTSIDE))
+                if of.of == U8 { push_chars(out, chars)? } else { push_numbers(out, chars)? }
+            },
+            .Aggregate(aggregate) => {
+                let elems = aggregate.elems.slice(first, end) ?? return Err(self.ctx.bug(OUTSIDE))
+                plan_elements(plan, elems)?
+            },
+            .Zst(_) => {
+                if end > 0 { return Err(self.ctx.bug(OUTSIDE)) }
+                plan.push(.Text(if of.of == U8 { "\"\"" } else { "[]" }))?
+            },
+            .Bool(_) | .Int(_) | .Big(_) | .Float(_) | .Case(_) | .Type(_) | .Fn(_) => {
+                return Err(self.ctx.bug(OUTSIDE))
+            },
+            .Pointer(_) | .Slice(_) => return Err(self.ctx.bug(OUTSIDE)),
+        }
+        Ok()
+    }
+
+    // The index of the element of type `of` that begins `offset` bytes into an array.
+    fn element_index(self: &Display, of: TypeId, offset: u32) Stop!usize {
+        if offset == 0 { return Ok(0) }
+        let .Fits(layout) = self.layouts.layout(self.ctx, of)? else {
+            return Err(self.ctx.bug("types.display: a slice of elements without a size"))
+        }
+        let index = (offset as u64).checked_div(layout.size)
+            ?? return Err(self.ctx.bug("types.display: an offset into elements without a size"))
+        Ok(index.truncate(usize))
+    }
+}
+
+// `[1, 2]`: the first numbers of `bytes`, and `...` for the others.
+fn push_numbers(out: &mut List(u8), bytes: []u8) AllocError!void {
+    out.push(b'[')?
+    for (index, byte) in bytes.enumerate() {
+        if index > 0 { out.extend_from_slice(", ")? }
+        if index == ELEMENTS_SHOWN { break }
+        push_number(out, byte as u64)?
+    }
+    out.extend_from_slice(if bytes.len > ELEMENTS_SHOWN { "...]" } else { "]" })
+}
+
+// `[a, b]`: the first of `elems`, and `...` for the others.
+fn plan_elements(plan: &mut List(Piece), elems: []ValueId) AllocError!void {
+    let shown = elems.slice(0, ELEMENTS_SHOWN) ?? elems
+    plan_values(plan, "[", shown, if shown.len < elems.len { ", ...]" } else { "]" })
+}
+
+// Ends the value whose start is the last mark (after the mark of its name, for a struct):
+// one longer than the limit is cut to its start and `...`, a struct to its name and `{ .. }`.
+fn end_value(out: &mut List(u8), marks: &mut List(usize), is_struct: bool) AllocError!void {
+    let name_end = if is_struct { marks.pop() } else { None }
+    let start = marks.pop() ?? return Ok()
+    if out.len() - start <= VALUE_LIMIT { return Ok() }
+    if name_end is Some(end) {
+        out.truncate(end)
+        return out.extend_from_slice(" { .. }")
+    }
+    var kept = start + VALUE_KEPT
+    // A character of several bytes is kept whole or not at all.
+    while kept > start and out.get(kept) is Some(byte) and *byte & 0xc0 == 0x80 { kept -= 1 }
+    out.truncate(kept)
+    out.extend_from_slice("...")
+}
+
+// The shortest decimal that reads back as the float.
+fn write_float(out: &mut List(u8), float: &FloatValue) AllocError!void {
+    var buf: [str.F64_BUF]u8 = [0] ** str.F64_BUF
+    if float.ty == F32 {
+        out.extend_from_slice(str.fmt_f32(&mut buf, float.bits.truncate(u32).bit_cast(f32)))
+    } else {
+        out.extend_from_slice(str.fmt_f64(&mut buf, float.bits.bit_cast(f64)))
+    }
+}
+
+fn plan_range(plan: &mut List(Piece), range: &RangeKey) AllocError!void {
+    plan.extend_from_slice(&[
+        .Text("Range("),
+        .Type(range.of),
+        .Text(", "),
+        .Value(range.lo),
+        .Text(", "),
+        .Value(range.hi),
+        .Text(")"),
+    ])
+}
+
+fn plan_tuple_type(plan: &mut List(Piece), elems: []TypeId) AllocError!void {
+    plan.push(.Text("("))?
+    for (index, elem) in elems.enumerate() {
+        if index > 0 { plan.push(.Text(", "))? }
+        plan.push(.Type(elem))?
+    }
+    plan.push(.Text(if elems.len == 1 { ",)" } else { ")" }))
+}
+
+fn plan_fn(plan: &mut List(Piece), function: &FnKey) AllocError!void {
+    plan.push(.Text(if function.conv == .C { "extern \"c\" fn(" } else { "fn(" }))?
+    for (index, param) in function.params.enumerate() {
+        if index > 0 { plan.push(.Text(", "))? }
+        if param.escape == .Never { plan.push(.Text("@noescape "))? }
+        plan.push(.Type(param.ty))?
+    }
+    plan.extend_from_slice(&[.Text(") "), .Type(function.result)])
+}
+
+// `values` between `open` and `close`, separated by `, `.
+fn plan_values(plan: &mut List(Piece), open: []u8, values: []ValueId, close: []u8) AllocError!void {
+    plan.push(.Text(open))?
+    for (index, value) in values.enumerate() {
+        if index > 0 { plan.push(.Text(", "))? }
+        plan.push(.Value(value))?
+    }
+    plan.push(.Text(close))
+}
+
+const DEFS: []u8 = @embed_file("fixtures/display/defs.txt")
+const SHAPES: []u8 = @embed_file("fixtures/display/shapes.txt")
+
+// What the layouts of a test are made of.
+const Facts = struct {
+    defs: &Defs,
+    target: &Target,
+    store: &Store,
+}
+
+// The declaration that all of `text` is the path of.
+fn path_of(kit: &Kit, ctx: &Ctx, text: []u8) Stop!DeclId {
+    Ok(
+        kit.decls.parse_path(text, &kit.symbols)?
+            ?? return Err(ctx.bug("a fixture's path is no path")),
+    )
+}
+
+// `PATH = FILE:LINE:COLUMN`: the text of the closure's path and where it was written.
+fn parse_site(text: []u8) ?([]u8, Site) {
+    let equals = mem.find_bytes(text, " = ")?
+    let place = text.slice(equals + 3, text.len)?
+    let before_column = mem.last_index_of(u8, place, b':')?
+    let before_line = mem.last_index_of(u8, place.slice(0, before_column)?, b':')?
+    let line = str.parse_uint(place.slice(before_line + 1, before_column)?, 10)?
+    let column = str.parse_uint(place.slice(before_column + 1, place.len)?, 10)?
+    let site = Site {
+        file: place.slice(0, before_line)?,
+        line: line.truncate(u32),
+        column: column.truncate(u32),
+    }
+    Some((text.slice(0, equals)?, site))
+}
+
+// The spelling of the type that `text` spells in the text form, in `out`.
+fn spell(kit: &Kit, display: &Display, ctx: &Ctx, text: []u8, out: &mut List(u8)) Stop!void {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    let ty = reader.read_type()? ?? return Err(ctx.bug("a fixture's type was refused"))
+    if reader.scan.at != text.len { return Err(ctx.bug("a fixture's type has text after it")) }
+    out.clear()
+    display.write_type(out, ty)
+}
+
+// Spells every shape of the fixture and collects in `wrong` those not spelled as it says.
+fn check_shapes(
+    kit: &Kit,
+    ctx: &Ctx,
+    facts: &Facts,
+    sites: &mut SiteTable,
+    wrong: &mut List(u8),
+) Stop!void {
+    let layouts = Layouts.init(Types.init(&kit.pool, facts.defs), facts.target, facts.store)
+    defer var out = List(u8).init(ctx.alloc())
+    var root = path_of(kit, ctx, "app")?
+    var home: ?DeclId = None
+    for line in str.lines(SHAPES) {
+        if line.len == 0 or mem.starts_with(u8, line, "//") { continue }
+        let rest = line.slice(5, line.len) ?? ""
+        if mem.starts_with(u8, line, "root ") {
+            root = path_of(kit, ctx, rest)?
+        } else if mem.starts_with(u8, line, "home ") {
+            home = Some(path_of(kit, ctx, rest)?)
+        } else if mem.starts_with(u8, line, "func ") {
+            sites.put_function(path_of(kit, ctx, rest)?)?
+        } else if mem.starts_with(u8, line, "same ") {
+            sites.put_shared_name(path_of(kit, ctx, rest)?)?
+        } else if mem.starts_with(u8, line, "site ") {
+            let (closure, site) = parse_site(rest)
+                ?? return Err(ctx.bug("a fixture's site is not `PATH = FILE:LINE:COLUMN`"))
+            sites.put(path_of(kit, ctx, closure)?, site)?
+        } else {
+            let arrow = mem.find_bytes(line, " => ")
+                ?? return Err(ctx.bug("a fixture's line has no ` => `"))
+            let display = Display.init(ctx, &kit.decls, &layouts, sites, root, home)
+            spell(kit, &display, ctx, line.slice(0, arrow) ?? "", &mut out)?
+            if out.as_slice() == (line.slice(arrow + 4, line.len) ?? "") { continue }
+            wrong.push(b'\n')?
+            wrong.extend_from_slice(line.slice(0, arrow + 4) ?? "")?
+            wrong.extend_from_slice(out.as_slice())?
+        }
+    }
+    Ok()
+}
+
+test "every shape of the fixture is spelled as the fixture says" (alloc: Allocator) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    defer var sites = SiteTable.init(alloc)
+    defer var wrong = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    var reader = Reader.init(&ctx, &kit.pool, &kit.decls, DEFS)
+    let defined = read_defs(&mut reader, &mut defs)
+    let facts = Facts { defs: &defs, target: &target, store: &store }
+    let checked = check_shapes(&kit, &ctx, &facts, &mut sites, &mut wrong)
+    let reason = ctx.finish()
+    if reason is Some(why) { return Err(testing.failf("stopped: {}", why.what)) }
+    expect defined? is Some(_)
+    checked?
+    testing.expect_eq([]u8, "", &wrong)?
+}
+
+// The spelling of a value made by hand, in `out`.
+fn spell_bytes_and_test_type(kit: &Kit, ctx: &Ctx, facts: &Facts, out: &mut List(u8)) Stop!void {
+    defer var sites = SiteTable.init(ctx.alloc())
+    let layouts = Layouts.init(Types.init(&kit.pool, facts.defs), facts.target, facts.store)
+    let root = path_of(kit, ctx, "app")?
+    let display = Display.init(ctx, &kit.decls, &layouts, &sites, root, None)
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, "[3]u8\"abc\" app.main::test#3.Local")
+    let bytes = reader.read_value()? ?? return Err(ctx.bug("a test's value was refused"))
+    reader.scan.at += 1
+    let local = reader.read_type()? ?? return Err(ctx.bug("a test's type was refused"))
+    display.write_value(out, bytes)?
+    out.push(b' ')?
+    display.write_type(out, local)
+}
+
+test "an array of bytes is its numbers; an item of a test is written after the test's number" (
+    alloc: Allocator,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    defer var out = List(u8).init(alloc)
+    let facts = Facts { defs: &defs, target: &target, store: &store }
+    let ctx = kit.ctx()
+    let spelled = spell_bytes_and_test_type(&kit, &ctx, &facts, &mut out)
+    expect ctx.finish() is None
+    spelled?
+    testing.expect_eq([]u8, "[97, 98, 99] main.test#3.Local", &out)?
+}
+
+// Spells a closure's type against sites that do not know it.
+fn spell_unknown_closure(kit: &Kit, ctx: &Ctx, facts: &Facts, out: &mut List(u8)) Stop!void {
+    defer var sites = SiteTable.init(ctx.alloc())
+    let layouts = Layouts.init(Types.init(&kit.pool, facts.defs), facts.target, facts.store)
+    let root = path_of(kit, ctx, "app")?
+    let display = Display.init(ctx, &kit.decls, &layouts, &sites, root, None)
+    spell(kit, &display, ctx, "closure app.main::run.closure#0", out)
+}
+
+test "a closure whose site nobody knows is a bug with its reason" (alloc: Allocator) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    defer var out = List(u8).init(alloc)
+    let facts = Facts { defs: &defs, target: &target, store: &store }
+    let ctx = kit.ctx()
+    let spelled = spell_unknown_closure(&kit, &ctx, &facts, &mut out)
+    let reason = ctx.finish()
+    expect spelled is Err(.Bug)
+    let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
+    expect why.what == "display.SiteTable: a closure without a site"
+}

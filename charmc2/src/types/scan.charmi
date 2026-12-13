@@ -1,0 +1,219 @@
+// types.scan: a position in a text of the text form and the steps a reader takes there.
+//
+// Exports, each imported by name (`import types.scan.Scanner`): `Scanner`, `Failure` (where and
+// why a text was refused), and for the readers of this directory `Fail`.
+//
+// The scanner knows no grammar: it steps over marks, words, numbers, strings and the free space
+// of lists, and keeps the first reason a text was refused for.
+
+import base.stop.Stop
+import base.text.push_unescaped
+import std.mem
+import std.str
+import std.testing
+import types.text.after_digits
+import types.text.is_byte_at
+import types.text.word_at
+
+/// Where a text was refused and why.
+pub const Failure = struct {
+    /// The byte of the text at which reading stopped.
+    pub at: usize,
+    /// What the grammar wanted there.
+    pub what: []u8,
+}
+
+/// Why a reading function gave up: the compiler's own environment, or a text outside the
+/// grammar, whose place and reason the scanner keeps.
+pub(package) const Fail = enum {
+    @from(AllocError) OutOfMemory,
+    @from Stop(Stop),
+    Syntax,
+    StackExhausted,
+}
+
+/// A text and a position in it.  A parser of a larger form that holds types and values shares
+/// the position with their reader: it may read and move `at` between calls.
+pub const Scanner = struct {
+    /// The text being read.
+    pub text: []u8,
+    /// The position of the next byte to read.
+    pub at: usize,
+    failed: ?Failure,
+
+    /// A scanner at the start of `text`.
+    pub fn init(text: []u8) Scanner { Scanner { text, at: 0, failed: None } }
+
+    /// Why the text was refused, once a reading function gave `None`.
+    pub fn failure(self: &Scanner) ?Failure { self.failed }
+
+    /// Replaces the reason kept for a refusal at `at` by a more exact one.
+    pub(package) fn refine(self: &mut Scanner, at: usize, vague: []u8, exact: []u8) void {
+        if self.failed is Some(failure) and failure.at == at and failure.what == vague {
+            self.failed = Some(Failure { at, what: exact })
+        }
+    }
+
+    // The result of a reading function as the callers of this module see it.
+    pub(package) fn settle(self: &mut Scanner, comptime T: type, read: Fail!T) Stop!?T {
+        match read {
+            Ok(value) => Ok(Some(value)),
+            Err(.OutOfMemory) => Err(.OutOfMemory),
+            Err(.Stop(stop)) => Err(stop),
+            Err(.Syntax) => Ok(None),
+            Err(.StackExhausted) => {
+                _ = self.fail("a type or a value nested too deeply")
+                Ok(None)
+            },
+        }
+    }
+
+    // Records why the text is refused at the position, unless a reason is already kept.
+    pub(package) fn fail(self: &mut Scanner, what: []u8) Fail { self.fail_at(self.at, what) }
+
+    pub(package) fn fail_at(self: &mut Scanner, at: usize, what: []u8) Fail {
+        if self.failed is None { self.failed = Some(Failure { at, what }) }
+        Fail.Syntax
+    }
+
+    pub(package) fn rest(self: &Scanner) []u8 { self.text.slice(self.at, self.text.len) ?? "" }
+
+    // Steps over `mark` when the text continues with it.
+    pub(package) fn take(self: &mut Scanner, mark: []u8) bool {
+        if not mem.starts_with(u8, self.rest(), mark) { return false }
+        self.at += mark.len
+        true
+    }
+
+    // Steps over the word at the position when it is `word`.
+    pub(package) fn take_word(self: &mut Scanner, word: []u8) bool {
+        if word_at(self.text, self.at) != word { return false }
+        self.at += word.len
+        true
+    }
+
+    pub(package) fn expect(self: &mut Scanner, mark: []u8, what: []u8) Fail!void {
+        if self.take(mark) { Ok() } else { Err(self.fail(what)) }
+    }
+
+    // `mark` between the tokens of an item, with free space around it.
+    pub(package) fn expect_token(self: &mut Scanner, mark: []u8, what: []u8) Fail!void {
+        self.skip()
+        self.expect(mark, what)?
+        self.skip()
+        Ok()
+    }
+
+    // At the start of a list: true when the list has no element, its `close` taken.
+    pub(package) fn opens_empty(self: &mut Scanner, close: []u8) bool {
+        self.skip()
+        self.take(close)
+    }
+
+    // After an element of a list: true when the list ends here, its `close` taken.
+    pub(package) fn ends_list(self: &mut Scanner, close: []u8) Fail!bool {
+        self.skip()
+        if self.take(",") {
+            self.skip()
+            return Ok(self.take(close))
+        }
+        if self.take(close) { return Ok(true) }
+        Err(self.fail("expected `,` or the end of the list"))
+    }
+
+    // A decimal number that fits 64 bits.
+    pub(package) fn number(self: &mut Scanner) Fail!u64 {
+        let end = after_digits(self.text, self.at)
+        let digits = self.text.slice(self.at, end) ?? ""
+        if digits.len == 0 { return Err(self.fail("expected a number")) }
+        let value = str.parse_uint(digits, 10)
+            ?? return Err(self.fail("a number that does not fit 64 bits"))
+        self.at = end
+        Ok(value)
+    }
+
+    // The bytes of the string at the position, quotes included in the text.
+    pub(package) fn string(self: &mut Scanner, bytes: &mut List(u8)) Fail!void {
+        let open = self.at
+        var end = open + 1
+        while self.text.get(end) is Some(byte) and *byte != b'"' {
+            end += if *byte == b'\\' { 2 } else { 1 }
+        }
+        let spelled = self.text.slice(open + 1, end) ?? ""
+        if not is_byte_at(self.text, end, b'"') {
+            return Err(self.fail("a string without its closing quote"))
+        }
+        match push_unescaped(bytes, spelled) {
+            Ok(_) => {},
+            Err(.OutOfMemory) => return Err(.OutOfMemory),
+            Err(.InvalidEscape) => {
+                return Err(self.fail("a string with an escape that does not exist"))
+            },
+        }
+        self.at = end + 1
+        Ok()
+    }
+
+    /// Skips spaces, tabs, line breaks and `//` comments.
+    pub(package) fn skip(self: &mut Scanner) void {
+        loop {
+            if self.text.get(self.at) is Some(byte) and
+                (*byte == b' ' or *byte == b'\t' or *byte == b'\n' or *byte == b'\r') {
+                self.at += 1
+            } else if mem.starts_with(u8, self.rest(), "//") {
+                while self.text.get(self.at) is Some(byte) and *byte != b'\n' { self.at += 1 }
+            } else {
+                return
+            }
+        }
+    }
+}
+
+test "a mark and a word are taken only where the text continues with them" {
+    var scan = Scanner.init("fn(u8) linear")
+    expect not scan.take("(") and scan.at == 0
+    expect scan.take_word("fn") and scan.at == 2
+    expect scan.take("(") and not scan.take_word("u") and scan.take_word("u8")
+    expect scan.take(") ") and not scan.take_word("line") and scan.take_word("linear")
+    expect not scan.take("") or scan.at == scan.text.len
+    expect scan.failure() is None
+}
+
+test "space, line breaks and comments are skipped; a list ends at its close, after a comma or not" {
+    var scan = Scanner.init("  // a comment\n\t a , b ,\n ] c ]x ]")
+    scan.skip()
+    expect scan.take("a")
+    expect scan.ends_list("]") is Ok(false)
+    expect scan.take("b")
+    expect scan.ends_list("]") is Ok(true)
+    expect not scan.opens_empty("]") and scan.take("c")
+    expect scan.ends_list("]") is Ok(true)
+    expect scan.take("x")
+    expect scan.opens_empty("]")
+    var broken = Scanner.init("a b")
+    expect broken.take("a")
+    expect broken.ends_list("]") is Err(.Syntax)
+    let Some(failure) = broken.failure() else { return Err(testing.fail("no reason was kept")) }
+    testing.expect_eq(2usize, failure.at)?
+}
+
+test "a number fits 64 bits; a string reads its escapes; the first reason is the one kept" (
+    alloc: Allocator,
+) {
+    var scan = Scanner.init("18446744073709551615 18446744073709551616 \"a\\\"b\\n\" \"open")
+    expect scan.number() is Ok(18446744073709551615)
+    expect scan.take(" ")
+    expect scan.number() is Err(.Syntax)
+    scan.at += "18446744073709551616 ".len
+    defer var bytes = List(u8).init(alloc)
+    expect scan.string(&mut bytes) is Ok(_)
+    testing.expect_eq([]u8, "a\"b\n", &bytes)?
+    expect scan.take(" ")
+    expect scan.string(&mut bytes) is Err(.Syntax)
+    let Some(failure) = scan.failure() else { return Err(testing.fail("no reason was kept")) }
+    testing.expect_eq([]u8, "a number that does not fit 64 bits", failure.what)?
+    testing.expect_eq("18446744073709551615 ".len, failure.at)?
+    expect scan.settle(u8, Err(.StackExhausted)) is Ok(None)
+    expect scan.settle(u8, Err(.Stop(.Cancelled))) is Err(.Cancelled)
+    expect scan.settle(u8, Ok(7)) is Ok(Some(7))
+}

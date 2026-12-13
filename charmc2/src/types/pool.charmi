@@ -68,6 +68,7 @@ import types.key.RefKey
 import types.key.SELF
 import types.key.SOME_CASE
 import types.key.SliceKey
+import types.key.SliceValue
 import types.key.TYPE
 import types.key.TypeId
 import types.key.TypeKey
@@ -82,7 +83,7 @@ import types.key.VectorKey
 import types.kit.Kit
 
 // The record of one entry.  16 bytes.  What `small`, `a` and `b` hold depends on `tag`; when the
-// key has a run, `b` is the run's id.
+// key has a run, the low half of `b` is the run's id.
 const Entry = struct {
     tag: u8,
     small: u8,
@@ -133,7 +134,7 @@ const Run = enum {
 }
 
 // A key on its way into a table: the entry it will be and, when the key has one, its run, whose
-// id becomes the entry's `b`.
+// id becomes the low half of the entry's `b`.
 const Raw = struct {
     entry: Entry,
     run: ?Run,
@@ -144,6 +145,11 @@ const Raw = struct {
 
     fn with_run(tag: u8, small: u8, a: u32, run: Run) Raw {
         Raw { entry: Entry { tag, small, a, b: 0 }, run: Some(run) }
+    }
+
+    // An entry that names a run and, in the high half of `b`, holds `beside`.
+    fn with_run_beside(tag: u8, small: u8, a: u32, beside: u32, run: Run) Raw {
+        Raw { entry: Entry { tag, small, a, b: pair(0, beside) }, run: Some(run) }
     }
 }
 
@@ -188,6 +194,7 @@ const ValueTag = enum(u8) {
     Type = 9,
     Fn = 10,
     Pointer = 11,
+    Slice = 12,
 }
 
 const INSTANCE_TAG: u8 = 0
@@ -199,7 +206,7 @@ const HASH_OF_TYPE: u8 = 1
 const HASH_OF_VALUE: u8 = 2
 const HASH_OF_INSTANCE: u8 = 3
 
-// `small` of a `Fn` or `Pointer` value: what `b` names.
+// `small` of a `Fn`, `Pointer` or `Slice` value: what `b` names.
 const TARGET_DECL: u8 = 0
 const TARGET_INSTANCE: u8 = 1
 const BASE_FROZEN: u8 = 0
@@ -298,18 +305,35 @@ pub const Pool = linear struct {
 
     /// The id of the value `key`, interned when it is new.  A key that is not in its one stored
     /// form (an integer outside its type, a `Big` that fits `i128`) is a `Bug`.  An aggregate
-    /// without elements and a byte string without bytes are the `Zst` of their type: the id
-    /// reads back as `Zst`.
+    /// without elements and a byte string without bytes are the `Zst` of their type, and a slice
+    /// without elements is the one empty slice of its type: the id reads back as that form.
     pub fn intern_value(self: &Pool, ctx: &Ctx, decls: &Decls, written: ValueKey) Stop!ValueId {
         let key = without_empty_forms(written)
         self.check_value(ctx, &key)?
+        if key is .Slice(slice) and slice.len == 0 {
+            return self.intern_stored(decls, &.Slice(self.empty_slice(decls, slice.ty)?))
+        }
+        self.intern_stored(decls, &key)
+    }
+
+    // The one slice of the slice type `ty` that has no elements: the start of the frozen `[0]T`.
+    fn empty_slice(self: &Pool, decls: &Decls, ty: TypeId) Stop!SliceValue {
+        let .Slice(slice) = self.type_key(ty) else {
+            fatal_bug("a slice value of a type that is no slice")
+        }
+        let nothing = self.intern_stored(decls, &.Zst(self.array_of(slice.of, 0)?))?
+        Ok(SliceValue { ty, base: .Frozen(nothing), offset: 0, len: 0 })
+    }
+
+    // The id of a value key that is checked and in its one stored form.
+    fn intern_stored(self: &Pool, decls: &Decls, key: &ValueKey) Stop!ValueId {
         var wide = [0u64, 0]
-        let entry = self.settle(&encode_value(&key, &mut wide))?
+        let entry = self.settle(&encode_value(key, &mut wide))?
         let hash = entry.hash()
         if self.values.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
             return Ok(id)
         }
-        self.keep(ValueId, &self.values, entry, hash, self.hash_value(decls, &key))
+        self.keep(ValueId, &self.values, entry, hash, self.hash_value(decls, key))
     }
 
     /// What the value `id` is.  Its runs are the pool's and live as long as it.
@@ -331,6 +355,7 @@ pub const Pool = linear struct {
             .Type(_) => TYPE,
             .Fn(function) => function.ty,
             .Pointer(pointer) => pointer.ty,
+            .Slice(slice) => slice.ty,
         }
     }
 
@@ -429,7 +454,7 @@ pub const Pool = linear struct {
     // The entry of `raw`, with the id of its run in `b` when it has one.
     fn settle(self: &Pool, raw: &Raw) Stop!Entry {
         var entry = raw.entry
-        if raw.run is Some(run) { entry.b = self.run_id(run)?.raw() as u64 }
+        if raw.run is Some(run) { entry.b = pair(self.run_id(run)?.raw(), high_of(entry.b)) }
         Ok(entry)
     }
 
@@ -540,7 +565,7 @@ pub const Pool = linear struct {
             .Int(int) => int.ty == COMPTIME_INT,
             .Big(_) => true,
             .Zst(_) | .Bool(_) | .Float(_) | .Bytes(_) | .Aggregate(_) | .Case(_) => false,
-            .Type(_) | .Fn(_) | .Pointer(_) => false,
+            .Type(_) | .Fn(_) | .Pointer(_) | .Slice(_) => false,
         }
     }
 
@@ -573,6 +598,14 @@ pub const Pool = linear struct {
                     _ => false,
                 }
                 if not is_cased { return Err(ctx.bug("a case value of a type without that case")) }
+            },
+            .Slice(slice) => {
+                if not (self.type_key(slice.ty) is .Slice(_)) {
+                    return Err(ctx.bug("a slice value of a type that is no slice"))
+                }
+                if slice.base is .Function(_) {
+                    return Err(ctx.bug("a slice value into the code of a function"))
+                }
             },
             .Zst(_) | .Bool(_) | .Bytes(_) | .Aggregate(_) | .Type(_) | .Fn(_) | .Pointer(_) => {},
         }
@@ -724,6 +757,12 @@ pub const Pool = linear struct {
                 self.feed_base(&mut h, pointer.base)
                 h.update_u32(pointer.offset)
             },
+            .Slice(slice) => {
+                self.feed_tagged(&mut h, .Slice, slice.ty)
+                self.feed_base(&mut h, slice.base)
+                h.update_u32(slice.offset)
+                h.update_u64(slice.len)
+            },
         }
         h.finish()
     }
@@ -775,13 +814,14 @@ pub const Pool = linear struct {
 }
 
 // `key`, or the `Zst` of its type when `key` is an aggregate or a byte string without parts: a
-// type without parts has one value, so it has one key.
+// type without parts has one value, so it has one key.  (The empty slice needs the pool:
+// `Pool.empty_slice`.)
 fn without_empty_forms(key: ValueKey) ValueKey {
     match key {
         .Aggregate(aggregate) => if aggregate.elems.len == 0 { .Zst(aggregate.ty) } else { key },
         .Bytes(text) => if text.bytes.len == 0 { .Zst(text.ty) } else { key },
         .Zst(_) | .Bool(_) | .Int(_) | .Big(_) | .Float(_) | .Case(_) | .Type(_) | .Fn(_) => key,
-        .Pointer(_) => key,
+        .Pointer(_) | .Slice(_) => key,
     }
 }
 
@@ -897,6 +937,19 @@ fn decode_type(pool: &Pool, entry: &Entry) TypeKey {
     }
 }
 
+// What an entry stores of a base: which kind it is, and the value that names it.
+fn base_parts(base: PointerBase) (u8, ValueId) {
+    match base {
+        .Frozen(object) => (BASE_FROZEN, object),
+        .Function(function) => (BASE_FUNCTION, function),
+    }
+}
+
+// The base an entry stores as `small` and `object`: the inverse of `base_parts`.
+fn base_of(small: u8, object: ValueId) PointerBase {
+    if small == BASE_FROZEN { .Frozen(object) } else { .Function(object) }
+}
+
 // The entry of the value `key`; its run is still the key's, or `wide` for an integer outside the
 // range of `i64`.
 fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
@@ -925,35 +978,45 @@ fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
             Raw.plain(ValueTag.Case as u8, 0, case.ty.raw(), pair(case.index, payload))
         },
         .Type(ty) => Raw.plain(ValueTag.Type as u8, 0, ty.raw(), 0),
-        .Fn(function) => match function.target {
-            .Decl(decl) => Raw.plain(
-                ValueTag.Fn as u8,
-                TARGET_DECL,
-                function.ty.raw(),
-                decl.raw() as u64,
-            ),
-            .Instance(instance) => Raw.plain(
-                ValueTag.Fn as u8,
-                TARGET_INSTANCE,
-                function.ty.raw(),
-                instance.raw() as u64,
-            ),
-        },
-        .Pointer(pointer) => match pointer.base {
-            .Frozen(object) => Raw.plain(
+        .Fn(function) => encode_fn(function),
+        .Pointer(pointer) => {
+            let (small, object) = base_parts(pointer.base)
+            Raw.plain(
                 ValueTag.Pointer as u8,
-                BASE_FROZEN,
+                small,
                 pointer.ty.raw(),
                 pair(object.raw(), pointer.offset),
-            ),
-            .Function(function) => Raw.plain(
-                ValueTag.Pointer as u8,
-                BASE_FUNCTION,
-                pointer.ty.raw(),
-                pair(function.raw(), pointer.offset),
-            ),
+            )
+        },
+        .Slice(slice) => {
+            *wide = [slice.offset as u64, slice.len]
+            let (small, object) = base_parts(slice.base)
+            Raw.with_run_beside(
+                ValueTag.Slice as u8,
+                small,
+                slice.ty.raw(),
+                object.raw(),
+                .Words(wide),
+            )
         },
     }
+}
+
+// The two words of the run of `entry`: a wide integer's halves, a slice's offset and length.
+fn two_words(pool: &Pool, entry: &Entry) (u64, u64) {
+    let words = pool.words_run(entry.b)
+    let first = *(words.get(0) ?? fatal_bug("an entry of the intern pool lacks a word of its run"))
+    let second = *(words.get(1) ?? fatal_bug("an entry of the intern pool lacks a word of its run"))
+    (first, second)
+}
+
+// The entry of a function value.
+fn encode_fn(function: FnValue) Raw {
+    let (small, named) = match function.target {
+        .Decl(decl) => (TARGET_DECL, decl.raw()),
+        .Instance(instance) => (TARGET_INSTANCE, instance.raw()),
+    }
+    Raw.plain(ValueTag.Fn as u8, small, function.ty.raw(), named as u64)
 }
 
 // The key of a value entry of `pool`: the inverse of `encode_value`.
@@ -967,10 +1030,7 @@ fn decode_value(pool: &Pool, entry: &Entry) ValueKey {
             bits: (entry.b.bit_cast(i64) as i128).bit_cast(u128),
         }),
         .IntWide => {
-            let words = pool.words_run(entry.b)
-            let low = *(words.get(0) ?? fatal_bug("a wide integer of the intern pool lacks a word"))
-            let high = *(words.get(1)
-                ?? fatal_bug("a wide integer of the intern pool lacks a word"))
+            let (low, high) = two_words(pool, entry)
             ValueKey.Int(IntValue {
                 ty: id_of(TypeId, ty),
                 bits: (high as u128) << 64 | (low as u128)
@@ -1003,14 +1063,19 @@ fn decode_value(pool: &Pool, entry: &Entry) ValueKey {
             }
             ValueKey.Fn(FnValue { ty: id_of(TypeId, ty), target })
         },
-        .Pointer => {
-            let object = id_of(ValueId, low_of(entry.b))
-            let base: PointerBase = if entry.small == BASE_FROZEN {
-                PointerBase.Frozen(object)
-            } else {
-                PointerBase.Function(object)
-            }
-            ValueKey.Pointer(PointerValue { ty: id_of(TypeId, ty), base, offset: high_of(entry.b) })
+        .Pointer => .Pointer(PointerValue {
+            ty: id_of(TypeId, ty),
+            base: base_of(entry.small, id_of(ValueId, low_of(entry.b))),
+            offset: high_of(entry.b),
+        }),
+        .Slice => {
+            let (offset, len) = two_words(pool, entry)
+            ValueKey.Slice(SliceValue {
+                ty: id_of(TypeId, ty),
+                base: base_of(entry.small, id_of(ValueId, high_of(entry.b))),
+                offset: offset.truncate(u32),
+                len,
+            })
         },
     }
 }
@@ -1324,6 +1389,105 @@ test "a type without parts has one value: empty aggregates and byte strings are 
     testing.expect_eq(1usize, kit.pool.value_count())?
     expect kit.pool.value_key(ids[1]) is .Zst(_)
     expect kit.pool.type_of(ids[2]) == kit.pool.array_of(U8, 0)?
+}
+
+// Slices of the string "abcdef": two spellings of its middle, another part, and three empty
+// slices at different places.  The ids, then the string's id.
+fn sample_slices(kit: &Kit, ctx: &Ctx) Stop![7]ValueId {
+    let pool = &kit.pool
+    let decls = &kit.decls
+    let ty = pool.slice_of(U8, false)?
+    let text = pool.intern_value(ctx, decls, .Bytes(BytesValue {
+        ty: pool.array_of(U8, 6)?,
+        bytes: "abcdef"
+    }))?
+    let other = pool.intern_value(ctx, decls, .Bytes(BytesValue {
+        ty: pool.array_of(U8, 2)?,
+        bytes: "ab"
+    }))?
+    Ok([pool.intern_value(ctx, decls, .Slice(SliceValue {
+            ty,
+            base: .Frozen(text),
+            offset: 2,
+            len: 3
+        }))?, pool.intern_value(ctx, decls, .Slice(SliceValue {
+            ty,
+            base: .Frozen(text),
+            offset: 2,
+            len: 3
+        }))?, pool.intern_value(ctx, decls, .Slice(SliceValue {
+            ty,
+            base: .Frozen(text),
+            offset: 2,
+            len: 4
+        }))?, pool.intern_value(ctx, decls, .Slice(SliceValue {
+            ty,
+            base: .Frozen(text),
+            offset: 2,
+            len: 0
+        }))?, pool.intern_value(ctx, decls, .Slice(SliceValue {
+            ty,
+            base: .Frozen(text),
+            offset: 6,
+            len: 0
+        }))?, pool.intern_value(ctx, decls, .Slice(SliceValue {
+            ty,
+            base: .Frozen(other),
+            offset: 0,
+            len: 0
+        }))?, text])
+}
+
+test "slices: one id per slice, and one empty slice per type whatever it was cut from" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer let again = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let first = sample_slices(&kit, &ctx)
+    _ = ctx.finish()
+    let other_ctx = again.ctx()
+    // The second pool has another value first, so its ids differ.
+    _ = again.pool.intern_value(&other_ctx, &again.decls, .Bool(true))
+    let second = sample_slices(&again, &other_ctx)
+    _ = other_ctx.finish()
+    let ids = first?
+    let pool = &kit.pool
+    expect ids[0] == ids[1] and ids[0] != ids[2] and ids[0] != ids[3]
+    expect ids[3] == ids[4] and ids[3] == ids[5]
+    let ty = pool.slice_of(U8, false)?
+    expect pool.type_of(ids[0]) == ty and pool.type_of(ids[3]) == ty
+    expect pool.value_key(ids[2]) ==
+        ValueKey.Slice(SliceValue { ty, base: .Frozen(ids[6]), offset: 2, len: 4 })
+    let .Slice(empty) = pool.value_key(ids[3]) else { return Err(testing.fail("a slice")) }
+    let .Frozen(nothing) = empty.base else { return Err(testing.fail("a frozen base")) }
+    expect empty.offset == 0 and empty.len == 0
+    expect pool.value_key(nothing) == ValueKey.Zst(pool.array_of(U8, 0)?)
+    let others = second?
+    expect others[0] != ids[0]
+    for (index, id) in ids.enumerate() {
+        expect pool.stable_hash(id).eql(&again.pool.stable_hash(others[index]))
+    }
+    expect not pool.stable_hash(ids[0]).eql(&pool.stable_hash(ids[2]))
+    expect not pool.stable_hash(ids[0]).eql(&pool.stable_hash(ids[3]))
+}
+
+test "a slice value of a type that is no slice, or into a function, is a bug" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let unit = kit.pool.intern_value(&ctx, &kit.decls, .Zst(VOID))
+    _ = ctx.finish()
+    let wrong_type = SliceValue { ty: U8, base: .Frozen(unit?), offset: 0, len: 1 }
+    expect refused_value(&kit, .Slice(wrong_type)) ==
+        Some("a slice value of a type that is no slice")
+    let into_code = SliceValue {
+        ty: kit.pool.slice_of(U8, false)?,
+        base: .Function(unit?),
+        offset: 0,
+        len: 1
+    }
+    expect refused_value(&kit, .Slice(into_code)) ==
+        Some("a slice value into the code of a function")
 }
 
 // Interns `key` and gives the reason the job stopped for.

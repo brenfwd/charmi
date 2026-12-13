@@ -1,0 +1,158 @@
+// project.census_test: every `charmi.toml` of the repository parses.
+//
+// The walk starts at the repository root (the directory the tests run in) and visits `examples`, `pkg` and
+// `tests`; a file that reports a problem is listed by path.
+
+import project.kit.Kit
+import project.kit.offset_of
+import std.mem
+import std.str
+
+const ROOTS: [3][]u8 = ["examples", "pkg", "tests"]
+
+// Directories not worth entering.
+fn skipped(name: []u8, reject: bool) bool {
+    if reject and name == "reject" { return true }
+    name == "target" or name == "build" or name == ".git" or name == "node_modules"
+}
+
+// Appends the paths of every `charmi.toml` below `start` to `found`; `reject` leaves out the reject corpus.
+fn collect(env: &Env, start: []u8, reject: bool, found: &mut List(String)) !void {
+    let alloc = env.allocator()
+    var pending = List(String).init(alloc)
+    defer pending.deinit()
+    pending.push(string_of(alloc, start)?)?
+    while pending.pop() is Some(dir) {
+        defer dir.deinit()
+        var d = env.fs().read_dir(dir.as_bytes()).ok() ?? continue
+        errdefer d.close()
+        loop {
+            let e = d.next()? ?? break
+            let path = fmt("{}/{}", dir.as_bytes(), e.name()).to_string(alloc)?
+            if e.kind() == .Dir and not skipped(e.name(), reject) {
+                pending.push(path)?
+            } else if e.kind() == .File and e.name() == "charmi.toml" {
+                found.push(path)?
+            } else {
+                path.deinit()
+            }
+        }
+        d.close()?
+    }
+}
+
+fn string_of(alloc: Allocator, bytes: []u8) !String { String.from(alloc, Str.from_utf8(bytes)?) }
+
+// The number of problems `path` reports; the file's problems are printed.
+fn problems_of(env: &Env, path: []u8) !usize {
+    let alloc = env.allocator()
+    defer var text = List(u8).init(alloc)
+    _ = env.fs().read_into(path, &mut text)?
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let parsed = kit.parse(path, text.as_slice(), .Root)?
+    defer parsed.deinit()
+    for d in parsed.problems() { env.eprintln("{}: {} {}", path, d.code.text(), d.message) }
+    Ok(parsed.problems().len)
+}
+
+const PREFIXES: [5][]u8 = ["", "../", "../../", "../../../", "../../../../"]
+
+// The path prefix (`../..`) from the working directory to the repository root: the first where `tools/TRUNK` is.
+fn repo_prefix(env: &Env) ?[]u8 {
+    for p in &PREFIXES {
+        let marker = fmt("{}tools/TRUNK", p).to_string(env.allocator()).ok() ?? return None
+        defer marker.deinit()
+        if env.fs().exists(marker.as_bytes()) { return Some(p) }
+    }
+    None
+}
+
+test "every charmi.toml of the repository parses without a problem" (env: &Env) {
+    let alloc = env.allocator()
+    let prefix = repo_prefix(env)
+        ?? return Err(testing.fail("the repository root is not above the working directory"))
+    defer var found = List(String).init(alloc)
+    for root in &ROOTS {
+        let start = fmt("{}{}", prefix, root).to_string(alloc)?
+        defer start.deinit()
+        collect(env, start.as_bytes(), true, &mut found)?
+    }
+    // the repository has more than a hundred manifests: a walk that finds none is broken
+    testing.expect(found.len() > 100)?
+    var bad: usize = 0
+    while found.pop() is Some(path) {
+        defer path.deinit()
+        if problems_of(env, path.as_bytes())? > 0 { bad += 1 }
+    }
+    testing.expect_eq(0usize, bad)?
+}
+
+// The expected `(line, code)` of a reject case: its `# <- CODE` marker.
+fn marker(text: []u8) ?(usize, []u8) {
+    var line: usize = 1
+    for l in str.split(text, b'\n') {
+        if find_arrow(l) is Some(at) {
+            let code = l.slice(at + 5, l.len) ?? return None
+            return Some((line, str.trim(code)))
+        }
+        line += 1
+    }
+    None
+}
+
+fn find_arrow(l: []u8) ?usize {
+    for (i, _) in l.enumerate() {
+        if mem.starts_with(l.slice(i, l.len) ?? "", "# <- ") { return Some(i) }
+    }
+    None
+}
+
+// Whether parsing `path` reports `code` on `line`.
+fn reports(env: &Env, path: []u8, line: usize, code: []u8) !bool {
+    let alloc = env.allocator()
+    defer var text = List(u8).init(alloc)
+    _ = env.fs().read_into(path, &mut text)?
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let parsed = kit.parse(path, text.as_slice(), .Root)?
+    defer parsed.deinit()
+    for d in parsed.problems() {
+        if d.code.text() == code and line_of(text.as_slice(), offset_of(&d) as usize) == line {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn line_of(text: []u8, offset: usize) usize {
+    var line: usize = 1
+    for (i, c) in text.enumerate() {
+        if i >= offset { break }
+        if c == b'\n' { line += 1 }
+    }
+    line
+}
+
+test "every manifest reject case reports its code on its line" (env: &Env) {
+    let alloc = env.allocator()
+    let prefix = repo_prefix(env)
+        ?? return Err(testing.fail("the repository root is not above the working directory"))
+    defer var found = List(String).init(alloc)
+    let start = fmt("{}tests/reject", prefix).to_string(alloc)?
+    defer start.deinit()
+    collect(env, start.as_bytes(), false, &mut found)?
+    testing.expect(found.len() > 20)?
+    var wrong: usize = 0
+    while found.pop() is Some(path) {
+        defer path.deinit()
+        defer var text = List(u8).init(alloc)
+        _ = env.fs().read_into(path.as_bytes(), &mut text)?
+        let (line, code) = marker(text.as_slice()) ?? continue
+        if not reports(env, path.as_bytes(), line, code)? {
+            wrong += 1
+            env.eprintln("{}: no {} on line {}", path.as_bytes(), code, line)
+        }
+    }
+    testing.expect_eq(0usize, wrong)?
+}

@@ -54,12 +54,21 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
 - `gen_write` and `gen_read` outside a generator, and `c_layout` of a type that does not fit the target, are
   compile errors (today: nothing, a run-time stop, and zeros).
 - `charmi help build` says the leak check applies to every form of `main` that takes the environment.
+- The too-large-type diagnostic names the limit the compiler has (sizes of 2^61 bytes and up are refused, on
+  every target), not `isize.MAX`.
 
 ## After the flip (changes of behaviour that wait until the old compiler is gone, because the corpus must pass
 on both until then)
 
 - Report `;`, `&&` and `||` with the foreign-syntax code and a help that names the Charmi form, instead of the
   unexpected-token code.
+
+- `docs/tooling.md`'s examples of symbol names take the shape `types.mangle` writes (the package is always
+  written; no braces around a closure's segment).
+- Candidates for better spellings of types and values in messages are listed at the top of
+  `charmc2/src/types/fixtures/display/shapes.txt` (the inferred error set written out in full everywhere, a
+  two-value payload shown as a tuple, byte arrays against byte slices, private fields shown, enum arguments
+  without their type).
 
 ## Acceptance for the package as a whole (milestone 8)
 

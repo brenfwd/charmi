@@ -34,8 +34,13 @@ STATUS_70 = re.compile(r"(?:exit|status)[^\n]*\b70\b")
 PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
 
 
+def own_std_env() -> dict[str, str]:
+    """The environment in which the installed compiler reads this checkout's `std/`, not its own copy."""
+    return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+
+
 def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> int:
-    return subprocess.run(argv, cwd=cwd, env=env, check=False).returncode
+    return subprocess.run(argv, cwd=cwd, env=env or own_std_env(), check=False).returncode
 
 
 def cmd_check(argv: list[str]) -> int:
@@ -166,7 +171,7 @@ def cmd_corpus(argv: list[str]) -> int:
     forwarded, rest = parse_corpus_args(argv)
     if rest:
         sys.exit(f"x next corpus: unexpected {rest[0]!r}\n{USAGE}")
-    env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+    env = own_std_env()
     if os.access(BINARY, os.X_OK):
         results = classify(runner_lines(["--compiler", shlex.quote(BINARY), *forwarded], env))
     else:
