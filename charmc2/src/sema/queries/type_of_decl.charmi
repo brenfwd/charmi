@@ -6,12 +6,12 @@
 // The key is the type: the pool makes a nominal type from its declaration and the arguments of
 // the type function that made it, so `List(u8)` and `List(u32)` are two keys.  The result is its
 // `types.facts.Shape` and `Marks` (what `types` asks through `Nominals`), per field its
-// visibility and whether it has a default (`const_value(item, N)`), its member table (name, kind,
-// declaration, visibility; derived members marked) and its release method.  It reads
-// `item_head`, `lookup`, `const_value` and `type_of_decl` of other types, never a body.
-// `.Value`: a type function runs the interpreter.  The fingerprint is the shape, marks and tables
-// by names and stable hashes.  On a cycle (a field whose type needs this one by value, before
-// `types.layout` could say so): a shape without fields or cases.
+// visibility and whether it has a default (`const_value(item, .Default(i))`), its member table
+// (name, kind, declaration, visibility; derived members marked), its release method and who may
+// destructure it.  It reads `item_head`, `lookup`, `const_value` and `type_of_decl` of the types
+// it holds by value, never a body.  `.Value`: a type function runs the interpreter.  The
+// fingerprint is the shape, marks and tables by names and stable hashes.  On a cycle (a type
+// that holds itself by value, T0502): a shape without fields or cases.
 
 import base.ctx.Ctx
 import base.decl.DeclId
@@ -23,6 +23,9 @@ import index.entry.Vis
 import sema.queries.cycles.report_cycle
 import sema.queries.host.Host
 import sema.queries.key.TypeKey
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.Source
 import sema.queries.member.type_exists
 import sema.queries.shape.feed_shape
 import sema.queries.shape.keep_shape
@@ -32,12 +35,14 @@ import sema.queries.stable.Saver
 import sema.query.cycle.Cycle
 import sema.query.db.Db
 import sema.query.decl.Store
+import std.testing
 import types.facts.Marks
 import types.facts.Repr
 import types.facts.Shape
 import types.facts.StructShape
 import types.key.NominalKey
 import types.key.TypeId
+import types.kit.Kit
 import types.read.Reader
 import types.read_defs.read_def
 import types.text.Defs
@@ -46,7 +51,7 @@ import types.text.Printer
 /// A field's facts beside its shape: the field of the same index.  2 bytes.
 pub const FieldInfo = struct {
     pub vis: Vis,
-    /// `name: T = value`: the default is `const_value(item, N)` for field N - 1.
+    /// `name: T = value`: the default is `const_value(item, .Default(i))` for field `i`.
     pub has_default: bool,
 }
 
@@ -85,6 +90,9 @@ pub const TypeDecl = struct {
     pub members: []MemberRow,
     /// The method that releases a value of a linear type (`deinit`), when it has one.
     pub release: ?DeclId,
+    /// Who may destructure a value of a linear type outside a pattern of its own module, as
+    /// written (`pub destructure`, `pub(package) destructure`, ..); `Private` when not written.
+    pub destructure: Vis,
 
     /// A struct without fields: what a type on a cycle is.
     pub fn empty() TypeDecl {
@@ -94,6 +102,7 @@ pub const TypeDecl = struct {
             fields: &[],
             members: &[],
             release: None,
+            destructure: .Private,
         }
     }
 }
@@ -116,6 +125,8 @@ pub const TypeOfDecl = struct {
         h.update_u8(marks.send as u8)
         h.update_u8(marks.sync as u8)
         h.update_bool(marks.interior_mut)
+        h.update_bool(marks.owns_pointee)
+        h.update_bool(marks.counted)
         h.update_bool(marks.own_eql)
         h.update_u64(result.fields.len as u64)
         for field in result.fields {
@@ -131,6 +142,7 @@ pub const TypeOfDecl = struct {
             h.update_bool(row.derived)
         }
         feed.opt_decl(&mut h, result.release)
+        h.update_u8(result.destructure as u8)
         h.finish()
     }
 
@@ -168,7 +180,8 @@ pub const TypeOfDecl = struct {
             saver.byte(out, row.vis as u8)?
             saver.flag(out, row.derived)?
         }
-        saver.opt_decl(out, result.release)
+        saver.opt_decl(out, result.release)?
+        saver.byte(out, result.destructure as u8)
     }
 
     pub fn load(db: &Db(Host), ctx: &Ctx, bytes: []u8) Stop!TypeDecl {
@@ -191,8 +204,16 @@ pub const TypeOfDecl = struct {
             members.push(MemberRow { name, kind, decl, vis, derived: loader.flag()? })?
         }
         let release = loader.opt_decl()?
+        let destructure = Vis.try_from(loader.byte()?) ?? return Err(ctx.bug("a saved visibility"))
         loader.finish()?
-        Ok(TypeDecl { shape, marks, fields: fields.leak(), members: members.leak(), release })
+        Ok(TypeDecl {
+            shape,
+            marks,
+            fields: fields.leak(),
+            members: members.leak(),
+            release,
+            destructure,
+        })
     }
 }
 
@@ -234,3 +255,26 @@ fn stand_in(host: &Host, ctx: &Ctx, shape: &Shape) Stop!TypeId {
 
 // The path of the stand-in type: a package name no manifest can declare (it is not an `ident`).
 const STAND_IN_PATH: []u8 = "\"saved type\".queries::Saved"
+
+test "the fingerprint changes when any mark does" (alloc: Allocator) {
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.main", text: "" }])?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    let plain = TypeDecl.empty()
+    let print = TypeOfDecl.fingerprint(&host, &plain)
+    var marks = [Marks.PLAIN] ** 7
+    marks[0].is_linear = true
+    marks[1].send = .No
+    marks[2].sync = .Yes
+    marks[3].interior_mut = true
+    marks[4].owns_pointee = true
+    marks[5].counted = true
+    marks[6].own_eql = true
+    for each in marks {
+        var changed = TypeDecl.empty()
+        changed.marks = each
+        testing.expect(not TypeOfDecl.fingerprint(&host, &changed).eql(&print))?
+    }
+}
