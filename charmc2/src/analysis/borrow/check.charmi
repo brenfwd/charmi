@@ -22,6 +22,7 @@ import analysis.borrow.fact.Fact
 import analysis.borrow.fact.Holders
 import analysis.borrow.fact.loan_of
 import analysis.borrow.holds.Setup
+import analysis.borrow.loans.Borrowed
 import analysis.borrow.loans.Loan
 import analysis.borrow.loans.LoanId
 import analysis.borrow.loans.overlap
@@ -251,15 +252,12 @@ fn cell_stores(
         after.held(holders.local(local), &mut held)?
         for loan in held.as_slice() {
             if before.holds(holders.local(local), loan) { continue }
-            if not scope.setup.loans.is_frame(&scope.setup.places, loan) { continue }
-            let found = scope.setup.loans.get(loan)
-            let place = found.place ?? continue
-            let made = loan_inst(&found) ?? continue
+            let borrowed = scope.setup.loans.frame_borrow(&scope.setup.places, loan) ?? continue
             reporter.cell_store(
                 local,
                 reporter.inst_pos(id),
-                scope.function.place(place).local,
-                made,
+                scope.function.place(borrowed.place).local,
+                borrowed.inst,
             )
             break
         }
@@ -364,15 +362,20 @@ fn access_at(
         let state = alive.state(id)
         if state == .Free or found.conflicted.contains(index) { continue }
         let loan = loans.get(id)
-        let borrowed = loan.place ?? continue
-        if not overlap(scope.function, place, borrowed) { continue }
+        let borrowed = loan.borrowed() ?? continue
+        if not overlap(scope.function, place, borrowed.place) { continue }
         if what == .Assign and
-            not scope.setup.places.write_touches(scope.function, place, borrowed, loan.through) {
+            not scope.setup.places.write_touches(
+                scope.function,
+                place,
+                borrowed.place,
+                loan.through,
+            ) {
             continue
         }
         if not conflicts(what, state) { continue }
         _ = found.conflicted.insert(index)
-        report_conflict(scope, reporter, pos, place, what, id, &loan, state, alive)?
+        report_conflict(scope, reporter, pos, place, what, id, &loan, borrowed, state, alive)?
         return Ok()
     }
     Ok()
@@ -396,15 +399,15 @@ fn report_conflict(
     what: Access,
     id: LoanId,
     loan: &Loan,
+    borrowed: Borrowed,
     state: State,
     alive: &Alive,
 ) Stop!void {
-    let borrowed = loan.place ?? return Ok()
-    let made = loan_inst(loan) ?? return Ok()
+    let made = borrowed.inst
     if what == .Move {
         let ty = scope.setup.place_type(place)
         if ty is Some(found) and scope.types.is_linear(scope.ctx, found)? {
-            reporter.consumed(place, pos, borrowed, made)
+            reporter.consumed(place, pos, borrowed.place, made)
             return Ok()
         }
     }
@@ -415,17 +418,12 @@ fn report_conflict(
         exclusive,
         place,
         pos,
-        borrowed,
+        borrowed.place,
         made,
         loan_mut,
         scope.holding(alive, id),
     )
     Ok()
-}
-
-// The instruction that made a loan.
-fn loan_inst(loan: &Loan) ?InstId {
-    if loan.source is .Borrow(at) { Some(at) } else { None }
 }
 
 // A call activates the two-phase borrows among its arguments: each, as a fresh `&mut`,
@@ -476,24 +474,24 @@ fn activation_conflict(
 ) Stop!void {
     let mine = scope.setup.loans.get(loan)
     let theirs = scope.setup.loans.get(other)
-    let place = mine.place ?? return Ok()
-    let borrowed = theirs.place ?? return Ok()
-    if not overlap(scope.function, place, borrowed) { return Ok() }
+    // Only a borrow has a place to overlap: a parameter's and the made-up loan never conflict.
+    let activated = mine.borrowed() ?? return Ok()
+    let borrowed = theirs.borrowed() ?? return Ok()
+    let place = activated.place
+    if not overlap(scope.function, place, borrowed.place) { return Ok() }
     let pair = (loan.raw() as u64) << 32 | other.raw() as u64
     if found.activations.contains(&pair) { return Ok() }
     found.activations.push(pair)?
     _ = found.conflicted.insert(loan.raw() as usize)
     _ = found.conflicted.insert(other.raw() as usize)
-    let at = loan_inst(&mine) ?? return Ok()
-    let made = loan_inst(&theirs) ?? return Ok()
     let exclusive = state != .Shared
     reporter.conflict(
         .BorrowMut,
         exclusive,
         place,
-        reporter.inst_pos(at),
-        borrowed,
-        made,
+        reporter.inst_pos(activated.inst),
+        borrowed.place,
+        borrowed.inst,
         theirs.kind != .Shared,
         scope.holding(alive, other),
     )
@@ -513,10 +511,10 @@ fn ended(
     if found.outlived.contains(local.raw() as usize) { return }
     let loans = &scope.setup.loans
     for id in loans.of_local(local) {
-        if not alive.in_use(id) or not loans.is_frame(&scope.setup.places, id) { continue }
-        let loan = loans.get(id)
+        if not alive.in_use(id) { continue }
+        let borrowed = loans.frame_borrow(&scope.setup.places, id) ?? continue
         if not alive.held_outside(id) and not alive.held_inside(id) { continue }
-        let made = loan_inst(&loan) ?? continue
+        let made = borrowed.inst
         _ = found.outlived.insert(local.raw() as usize)
         reporter.outlived(local, pos, made, alive.held_outside(id))
         return
@@ -542,12 +540,12 @@ fn self_reference(
     let places = &scope.setup.places
     for loan in value.as_slice() {
         let found = scope.setup.loans.get(loan)
-        let place = found.place ?? continue
+        let borrowed = found.borrowed() ?? continue
+        let place = borrowed.place
         if found.through or scope.function.place(place).local != target.local { continue }
         if places.pointers(place) != places.pointers(dst) { continue }
         if not same_base(scope, place, dst) { continue }
-        let made = loan_inst(&found) ?? continue
-        reporter.self_reference(place, made, reporter.inst_pos(id), target.local)
+        reporter.self_reference(place, borrowed.inst, reporter.inst_pos(id), target.local)
         return Ok()
     }
     Ok()
@@ -654,16 +652,15 @@ pub fn check_return(
 fn frame_loan(scope: &Scope, set: []LoanId, skip: ?&BitSet) ?(LocalId, InstId) {
     let loans = &scope.setup.loans
     for loan in set {
-        if not loans.is_frame(&scope.setup.places, loan) { continue }
-        let found = loans.get(loan)
-        let local = scope.function.place(found.place ?? continue).local
+        let borrowed = loans.frame_borrow(&scope.setup.places, loan) ?? continue
+        let local = scope.function.place(borrowed.place).local
         if skip is Some(reported) {
             if reported.contains(local.raw() as usize) or
                 scope.has_dead.contains(local.raw() as usize) {
                 continue
             }
         }
-        return Some((local, loan_inst(&found) ?? continue))
+        return Some((local, borrowed.inst))
     }
     None
 }
