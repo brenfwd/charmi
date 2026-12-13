@@ -118,14 +118,21 @@ def exempt_ranges(tokens: list[ct.Token]) -> list[tuple[int, int]]:
 
 
 def declaration_end(tokens: list[ct.Token], i: int) -> int:
-    """The index after a declaration starting at `i`: its braced body, or its line."""
-    line = tokens[i].line
-    for j in range(i, len(tokens)):
-        if tokens[j].text == "{":
+    """The index after a declaration starting at `i`: its braced body, or its last line (a line break inside
+    brackets, as in a signature split over lines, does not end it)."""
+    j = i
+    n = len(tokens)
+    while j < n:
+        t = tokens[j].text
+        if t == "{":
             return closing(tokens, j) + 1
-        if tokens[j].line != line and tokens[j - 1].text not in ct.CONTINUES:
+        if t in OPEN:
+            j = closing(tokens, j) + 1
+            continue
+        j += 1
+        if j < n and tokens[j].line != tokens[j - 1].line and tokens[j - 1].text not in ct.CONTINUES:
             return j
-    return len(tokens)
+    return n
 
 
 def discriminants(tokens: list[ct.Token], i: int) -> list[tuple[int, int]]:

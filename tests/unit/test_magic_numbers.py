@@ -63,6 +63,10 @@ class Exempt(unittest.TestCase):
         text = 'test "t" {\n    expect f(5) == 25\n}\npub(test) fn g() u32 { 7 }\nfn h() u32 { 9 }\n'
         self.assertEqual(numbers(text), ["9"])
 
+    def test_a_test_function_with_a_split_signature(self) -> None:
+        text = "pub(test) fn g(\n    a: u32,\n    b: u32,\n) u32 {\n    a * 7\n}\nfn h() u32 { 9 }\n"
+        self.assertEqual(numbers(text), ["9"])
+
     def test_test_files(self) -> None:
         for rel in ("x/a_test.charmi", "x/suite.charmi", "x/build_suite.charmi", "x/testkit.charmi"):
             self.assertEqual(numbers("fn f() u32 { 7 }\n", rel), [], rel)
