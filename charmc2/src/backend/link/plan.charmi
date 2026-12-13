@@ -1,0 +1,441 @@
+// backend.link.plan: the exact link of a program, decided from its objects, its libraries and its
+// target, before anything runs.
+//
+// Exports, each imported by name (`import backend.link.plan.plan`): `plan`, `Plan`, `Request`,
+// `Vendored`, `Path`, `Root`, `Roots`, `Word`, `Role`, `Kind`, `ENTRY`, `WASM_STACK_SLACK`.
+//
+// A plan is the linker's command as words, in the order the linker reads them, each with the role
+// it plays (an option, a file, a library) so that the same plan renders for lld in process and for
+// a C compiler driver (`backend.link.args`).  `plan` is a pure function of its `Request`: the same
+// request gives the same words, and nothing on the system is consulted, so a plan is compared as
+// text in tests and printed by `--verbose`.  Paths are relative to named roots (`{libc}`,
+// `{build}`, ...), as Go's `go build -x` prints `$WORK`; the driver's `Roots` (`backend.link.args`)
+// gives the directories when the plan runs, and nothing outside the plan's paths is read.
+//
+// The links (specification 8.3, 10.3.1), each as lld is driven by clang's GNU and Darwin
+// toolchains and by the installed compiler (observed from its link commands):
+//
+//   static-pie   x86-64 and AArch64 Linux, the default: `ld.lld -static -pie --no-dynamic-linker
+//                -z text -z pack-relative-relocs -e charmi.entry --gc-sections
+//                --no-dependent-libraries`, then LLVM-libc's `crt1.o crti.o`, the program's
+//                objects, the start-up module's object, the `--link-arg` words, the libraries,
+//                `libc.a libm.a libclang_rt.builtins-ARCH.a crtn.o`.  The entry is the start-up
+//                module's `charmi.entry` (10.1 `start`), which applies the `RELATIVE` relocations
+//                before LLVM-libc's `_start` runs.
+//   static-exec  `--no-pie`: the same with `-static` alone; the entry is `_start` (nothing to
+//                relocate).
+//   macho-exec   arm64 macOS: `ld64.lld -arch arm64 -platform_version macos MIN MIN -syslibroot
+//                {sdk} -dead_strip`, the objects, `-lSystem` and the compiler-rt builtins
+//                (`{rt}/libclang_rt.osx.a`); the entry is the C `main` (LC_MAIN).
+//   wasm-command wasm32-wasi: `wasm-ld -m wasm32 --gc-sections -z stack-size=N` with N the main
+//                stack plus `WASM_STACK_SLACK`, LLVM-libc's `crt1.o` (whose `_start` calls
+//                `__main_argc_argv`), the objects, `libc.a libm.a libclang_rt.builtins-wasm32.a`.
+//
+// Without debug information (`Request.debug` false) an ELF link adds `--strip-debug`; a release
+// build's objects carry bitcode and native code together, so it adds `--fat-lto-objects`.
+// `@link` names are taken in the order given (the driver's module order), duplicates dropped:
+// the C library's own parts (`c m pthread rt util`) link nothing more, a vendored library
+// (`Request.vendored`) is its archives, `dl` is refused (F0202: a static executable has no
+// dynamic loader), any other name is `-lNAME`, which the linker takes from static archives only.
+
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import targets.arch.Arch
+import targets.target.Target
+
+/// The entry symbol of a static position-independent executable: the start-up module's
+/// trampoline (specification 10.1 `start`).
+pub const ENTRY: []u8 = "charmi.entry"
+
+/// What a WebAssembly module's stack has above the main stack (`-z stack-size`): the start-up's
+/// own frames and the C library's (the installed compiler links 8 MiB + 128 KiB for 8 MiB).
+pub const WASM_STACK_SLACK: u64 = 131072
+
+// The parts of the C library an `@link` may name, which link nothing more (specification 7.2).
+const LIBC_PARTS: [5][]u8 = ["c", "m", "pthread", "rt", "util"]
+// The library a static executable cannot have: the dynamic loader's.
+const DL: []u8 = "dl"
+
+/// The directory a path of a plan is relative to; the driver's `Roots` names each.
+pub const Root = enum {
+    /// The C library's `lib` directory: LLVM-libc for the target.
+    Libc,
+    /// The compiler-rt directory of a Darwin link (`libclang_rt.osx.a`).
+    Rt,
+    /// The macOS SDK (`-syslibroot`).
+    Sdk,
+    /// The build's directory: the program's objects and the output.
+    Build,
+    /// The directory of the vendored libraries' entries.
+    Deps,
+
+    /// The placeholder the plan's text writes for the root.
+    pub fn text(self: &Root) []u8 {
+        match *self {
+            .Libc => "{libc}",
+            .Rt => "{rt}",
+            .Sdk => "{sdk}",
+            .Build => "{build}",
+            .Deps => "{deps}",
+        }
+    }
+}
+
+/// The directories of the roots, which the driver knows when the plan runs.
+pub const Roots = struct {
+    pub libc: []u8,
+    pub rt: []u8,
+    pub sdk: []u8,
+    pub build: []u8,
+    pub deps: []u8,
+
+    /// The directory of `root`.
+    pub fn dir(self: &Roots, root: Root) []u8 {
+        match root {
+            .Libc => self.libc,
+            .Rt => self.rt,
+            .Sdk => self.sdk,
+            .Build => self.build,
+            .Deps => self.deps,
+        }
+    }
+}
+
+/// A file: a path relative to a root.
+pub const Path = struct {
+    pub root: Root,
+    pub rel: []u8,
+}
+
+/// A vendored library (`third_party/deps.toml`) the program may name with `@link`.
+pub const Vendored = struct {
+    /// The name `@link` gives (`crypto`, `sqlite3`).
+    pub name: []u8,
+    /// Its static archives, in link order.
+    pub archives: []Path,
+}
+
+/// What the driver knows about one link.
+pub const Request = struct {
+    pub target: Target,
+    /// Position independent (static-pie) on Linux; `--no-pie` makes it false.  Ignored elsewhere.
+    pub pie: bool,
+    /// The objects keep their debug information.
+    pub debug: bool,
+    /// The objects are fat LTO objects (a release build).
+    pub lto: bool,
+    /// `--main-stack` in bytes: the WebAssembly module's stack.
+    pub main_stack: u64,
+    /// The program's objects, in the back end's order.
+    pub objects: []Path,
+    /// The start-up module's object (specification 10.3.1 rule 11).
+    pub runtime: ?Path,
+    /// The `@link` names, in module order.
+    pub links: [][]u8,
+    /// The vendored libraries the build has.
+    pub vendored: []Vendored,
+    /// The `--link-arg` and `[build] link_args` words, as given.
+    pub link_args: [][]u8,
+    /// The executable to write.
+    pub output: Path,
+}
+
+/// The executable a plan makes.
+pub const Kind = enum {
+    StaticPie,
+    StaticExec,
+    MachOExec,
+    WasmCommand,
+
+    /// The kind's name in the plan's text.
+    pub fn text(self: &Kind) []u8 {
+        match *self {
+            .StaticPie => "static-pie",
+            .StaticExec => "static-exec",
+            .MachOExec => "macho-exec",
+            .WasmCommand => "wasm-command",
+        }
+    }
+
+    /// The program name of the lld that links it.
+    pub fn linker(self: &Kind) []u8 {
+        match *self {
+            .StaticPie | .StaticExec => "ld.lld",
+            .MachOExec => "ld64.lld",
+            .WasmCommand => "wasm-ld",
+        }
+    }
+}
+
+/// The part a word plays in the command.
+pub const Role = enum {
+    /// An option this directory chooses (`-static`, `--gc-sections`, `-o`).
+    Option,
+    /// The argument of the option before it (`text` after `-z`, the output after `-o`).
+    Value,
+    /// An object or archive.
+    File,
+    /// A library searched for: `-lNAME`.
+    Library,
+    /// A directory libraries are searched in: `-LDIR`.
+    SearchDir,
+    /// A word of `--link-arg`, passed as given.
+    UserArg,
+}
+
+/// One word of the command: text, or a path when `root` is set.
+pub const Word = struct {
+    pub role: Role,
+    pub root: ?Root,
+    // The word's text (the path below the root) in `Plan.bytes`.
+    start: u32,
+    end: u32,
+}
+
+/// The link: its kind, entry and words.  Linear: `deinit` frees it.
+pub const Plan = linear struct {
+    pub target: Target,
+    pub kind: Kind,
+    /// The entry symbol; `None` for the linker's default.
+    pub entry: ?[]u8,
+    bytes: List(u8),
+    words: List(Word),
+
+    /// Frees the words.
+    pub fn deinit(self: Plan) void {
+        let Plan { target: _, kind: _, entry: _, bytes, words } = self
+        bytes.deinit()
+        words.deinit()
+    }
+
+    /// The words, in order.
+    pub fn words(self: &Plan) []Word { self.words.as_slice() }
+
+    /// The text of `word` (below its root, for a path).
+    pub fn text_of(self: &Plan, word: &Word) []u8 {
+        self.bytes.as_slice().slice(word.start as usize, word.end as usize) ?? ""
+    }
+
+    // Appends a word of `role`.
+    fn add(self: &mut Plan, role: Role, root: ?Root, text: []u8) Stop!void {
+        let start = u32.try_from(self.bytes.len()) ?? return Err(.Exhausted)
+        self.bytes.extend_from_slice(text)?
+        let end = u32.try_from(self.bytes.len()) ?? return Err(.Exhausted)
+        self.words.push(Word { role, root, start, end })?
+    }
+
+    fn option(self: &mut Plan, text: []u8) Stop!void { self.add(.Option, None, text) }
+
+    fn option_with(self: &mut Plan, text: []u8, value: []u8) Stop!void {
+        self.add(.Option, None, text)?
+        self.add(.Value, None, value)
+    }
+
+    fn file(self: &mut Plan, root: Root, rel: []u8) Stop!void { self.add(.File, Some(root), rel) }
+
+    fn path(self: &mut Plan, p: &Path) Stop!void { self.file(p.root, p.rel) }
+
+    /// Appends `word` as the linker reads it: `-lNAME`, `-LDIR`, a path under its root's
+    /// directory (`roots`) or, without `roots`, under the root's placeholder (`{libc}/crt1.o`).
+    pub fn render(self: &Plan, word: &Word, roots: ?&Roots, out: &mut List(u8)) Stop!void {
+        match word.role {
+            .Library => out.extend_from_slice("-l")?,
+            .SearchDir => out.extend_from_slice("-L")?,
+            .Option | .Value | .File | .UserArg => {},
+        }
+        if word.root is Some(root) {
+            out.extend_from_slice(if roots is Some(r) { r.dir(root) } else { root.text() })?
+            if word.end > word.start { out.push(b'/')? }
+        }
+        Ok(out.extend_from_slice(self.text_of(word))?)
+    }
+
+    /// The text form: `link TRIPLE KIND`, `entry SYMBOL` (or `default`), then the linker's
+    /// program name and its arguments, one per line, an option's value indented under it.
+    pub fn text(self: &Plan, alloc: Allocator) Stop!List(u8) {
+        var out = List(u8).init(alloc)
+        errdefer out.deinit()
+        let head = fmt(
+            "link {} {}\nentry {}\n{}\n",
+            self.target.triple(),
+            self.kind.text(),
+            self.entry ?? "default",
+            self.kind.linker(),
+        )
+        head.append_to_bytes(&mut out).ok() ?? return Err(.OutOfMemory)
+        for w in self.words.as_slice() {
+            out.extend_from_slice(if w.role == .Value { "    " } else { "  " })?
+            self.render(&w, None, &mut out)?
+            out.push(b'\n')?
+        }
+        Ok(out)
+    }
+}
+
+/// The plan of `req`, allocated in `alloc`; `None` when the request is refused, with the
+/// diagnostic in `buf`.
+pub fn plan(alloc: Allocator, req: &Request, buf: &mut Buf) Stop!?Plan {
+    if refused_link(alloc, req, buf) { return Ok(None) }
+    let kind = kind_of(req)
+    var p = Plan {
+        target: req.target,
+        kind,
+        entry: if kind == .StaticPie { Some(ENTRY) } else { None },
+        bytes: List(u8).init(alloc),
+        words: List(Word).init(alloc),
+    }
+    errdefer p.deinit()
+    match kind {
+        .StaticPie | .StaticExec => elf_words(&mut p, req)?,
+        .MachOExec => macho_words(&mut p, alloc, req)?,
+        .WasmCommand => wasm_words(&mut p, alloc, req)?,
+    }
+    Ok(Some(p))
+}
+
+// The kind of executable the request's target and options make.
+fn kind_of(req: &Request) Kind {
+    match req.target.platform {
+        .X86_64Linux | .Aarch64Linux => if req.pie { .StaticPie } else { .StaticExec },
+        .Aarch64Macos => .MachOExec,
+        .Wasm32Wasi => .WasmCommand,
+    }
+}
+
+// True, with the diagnostic reported, when an `@link` names a library no static link can have.
+fn refused_link(alloc: Allocator, req: &Request, buf: &mut Buf) bool {
+    if req.target.platform == .Aarch64Macos { return false }
+    for name in req.links {
+        if name != DL { continue }
+        var b = Builder.bare(
+            alloc,
+            Code.StaticUnavailable,
+            "`@link(\"dl\")` is not available in static builds",
+        )
+        b.note("`dlopen` needs a dynamic loader, which static executables do not have")
+        b.help(
+            "every Linux build is static: link the code in from source or a static library, or do without it",
+        )
+        buf.report(b.finish())
+        return true
+    }
+    false
+}
+
+// An ELF executable against LLVM-libc.
+fn elf_words(p: &mut Plan, req: &Request) Stop!void {
+    p.option("-static")?
+    if p.kind == .StaticPie {
+        p.option("-pie")?
+        p.option("--no-dynamic-linker")?
+        p.option_with("-z", "text")?
+        p.option_with("-z", "pack-relative-relocs")?
+        p.option_with("-e", ENTRY)?
+    }
+    p.option("--gc-sections")?
+    p.option("--no-dependent-libraries")?
+    if req.lto { p.option("--fat-lto-objects")? }
+    if not req.debug { p.option("--strip-debug")? }
+    output(p, req)?
+    p.file(.Libc, "crt1.o")?
+    p.file(.Libc, "crti.o")?
+    program_words(p, req)?
+    p.add(.SearchDir, Some(.Libc), "")?
+    library_words(p, req)?
+    p.file(.Libc, "libc.a")?
+    p.file(.Libc, "libm.a")?
+    p.file(.Libc, builtins_of(req.target.arch))?
+    p.file(.Libc, "crtn.o")
+}
+
+// The compiler-rt archive LLVM-libc's entry has for `arch`.
+fn builtins_of(arch: Arch) []u8 {
+    match arch {
+        .X86_64 => "libclang_rt.builtins-x86_64.a",
+        .Aarch64 => "libclang_rt.builtins-aarch64.a",
+        .Wasm32 => "libclang_rt.builtins-wasm32.a",
+    }
+}
+
+// A Mach-O executable against libSystem.
+fn macho_words(p: &mut Plan, alloc: Allocator, req: &Request) Stop!void {
+    p.option_with("-arch", "arm64")?
+    let v = req.target.min_os_version() ?? return Err(.Bug)
+    var version = List(u8).init(alloc)
+    defer version.deinit()
+    fmt("{}.{}", v.major, v.minor).append_to_bytes(&mut version).ok() ?? return Err(.OutOfMemory)
+    p.option_with("-platform_version", "macos")?
+    p.add(.Value, None, version.as_slice())?
+    p.add(.Value, None, version.as_slice())?
+    p.add(.Option, None, "-syslibroot")?
+    p.add(.Value, Some(.Sdk), "")?
+    p.option("-dead_strip")?
+    if req.lto { p.option("--fat-lto-objects")? }
+    output(p, req)?
+    program_words(p, req)?
+    library_words(p, req)?
+    p.add(.Library, None, "System")?
+    p.file(.Rt, "libclang_rt.osx.a")
+}
+
+// A WebAssembly command module against LLVM-libc for wasm32.
+fn wasm_words(p: &mut Plan, alloc: Allocator, req: &Request) Stop!void {
+    p.option_with("-m", "wasm32")?
+    p.option("--gc-sections")?
+    var size = List(u8).init(alloc)
+    defer size.deinit()
+    let stack = req.main_stack + WASM_STACK_SLACK
+    fmt("stack-size={}", stack).append_to_bytes(&mut size).ok() ?? return Err(.OutOfMemory)
+    p.option_with("-z", size.as_slice())?
+    output(p, req)?
+    p.file(.Libc, "crt1.o")?
+    program_words(p, req)?
+    library_words(p, req)?
+    p.file(.Libc, "libc.a")?
+    p.file(.Libc, "libm.a")?
+    p.file(.Libc, builtins_of(req.target.arch))
+}
+
+// `-o` and the executable.
+fn output(p: &mut Plan, req: &Request) Stop!void {
+    p.option("-o")?
+    p.add(.Value, Some(req.output.root), req.output.rel)
+}
+
+// The program's objects, the start-up module's object and the `--link-arg` words.
+fn program_words(p: &mut Plan, req: &Request) Stop!void {
+    for o in req.objects { p.path(&o)? }
+    if req.runtime is Some(r) { p.path(&r)? }
+    for arg in req.link_args { p.add(.UserArg, None, arg)? }
+}
+
+// The libraries the `@link` names stand for, each once, in the order first named.
+fn library_words(p: &mut Plan, req: &Request) Stop!void {
+    for (i, name) in req.links.enumerate() {
+        if is_libc_part(name) or named_before(req.links, i) { continue }
+        if vendored_of(req, name) is Some(v) {
+            for a in v.archives { p.path(&a)? }
+        } else {
+            p.add(.Library, None, name)?
+        }
+    }
+}
+
+fn is_libc_part(name: []u8) bool {
+    for part in LIBC_PARTS { if part == name { return true } }
+    false
+}
+
+// True when the name at `index` is also at an earlier index.
+fn named_before(names: [][]u8, index: usize) bool {
+    let name = names.get(index) ?? return false
+    for earlier in names.slice(0, index) ?? &[] { if earlier == *name { return true } }
+    false
+}
+
+fn vendored_of(req: &Request, name: []u8) ?&Vendored {
+    for (i, v) in req.vendored.enumerate() { if v.name == name { return req.vendored.get(i) } }
+    None
+}
