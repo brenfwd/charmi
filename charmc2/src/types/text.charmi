@@ -106,6 +106,7 @@ import types.facts.Ops
 import types.facts.Shape
 import types.facts.StructShape
 import types.facts.Table
+import types.key.ArrayKey
 import types.key.BOOL
 import types.key.BigValue
 import types.key.COMPTIME_FLOAT
@@ -123,7 +124,6 @@ import types.key.I128
 import types.key.IntKind
 import types.key.IntValue
 import types.key.NEVER
-import types.key.NominalKey
 import types.key.NominalKind
 import types.key.OK_CASE
 import types.key.Param
@@ -133,6 +133,7 @@ import types.key.SELF
 import types.key.SOME_CASE
 import types.key.TYPE
 import types.key.TypeId
+import types.key.TypeKey
 import types.key.U128
 import types.key.U8
 import types.key.UnitsKey
@@ -305,6 +306,98 @@ pub(package) fn view_word(mode: DynMode) []u8 {
         .Exclusive => "dyn ",
         .Linear => "linear dyn ",
     }
+}
+
+// The one word that spells the type `key` (`bool`, `u8`, `f64`, `Ast(.Expr)`, `Self`); None for a
+// type made of others, named by a path, or failed.
+pub(package) fn primitive_word(key: &TypeKey) ?[]u8 {
+    match key {
+        .Bool => Some("bool"),
+        .Void => Some("void"),
+        .Never => Some("never"),
+        .Type => Some("type"),
+        .ComptimeInt => Some("comptime_int"),
+        .ComptimeFloat => Some("comptime_float"),
+        .SelfType => Some("Self"),
+        .Int(kind) => Some(int_word(*kind)),
+        .Float(kind) => Some(if *kind == .F32 { "f32" } else { "f64" }),
+        .Code(kind) => Some(code_word(*kind)),
+        .Error | .Param(_) | .Ref(_) | .Ptr(_) | .Slice(_) | .Array(_) | .Option(_) => None,
+        .ErrorUnion(_) | .Tuple(_) | .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) => None,
+        .Nominal(_) | .Units(_) => None,
+    }
+}
+
+// `Some` or `None` for a case of an option, `Ok` or `Err` for one of an error union; None for a
+// case of any other type.
+pub(package) fn wrapper_case_word(key: &TypeKey, index: u32) ?[]u8 {
+    if key is .Option(_) { return Some(if index == SOME_CASE { "Some" } else { "None" }) }
+    if key is .ErrorUnion(_) { return Some(if index == OK_CASE { "Ok" } else { "Err" }) }
+    None
+}
+
+// Plans the type `key` when the text form and a message spell it alike: a primitive, a
+// reference, a pointer, a slice, an array, an option, a tuple, a function type, a vector or a
+// range.  False for any other type: the caller plans it.  `P` is the caller's piece type, with
+// the variants `Text([]u8)`, `Number(u64)`, `Type(TypeId)`, `Operand(TypeId)`, `Value(ValueId)`.
+pub(package) fn plan_structural(
+    comptime P: type,
+    plan: &mut List(P),
+    key: &TypeKey,
+) AllocError!bool {
+    if primitive_word(key) is Some(word) {
+        plan.push(P.Text(word))?
+        return Ok(true)
+    }
+    match key {
+        .Ref(reference) => plan_prefix(
+            P,
+            plan,
+            if reference.exclusive { "&mut " } else { "&" },
+            reference.to,
+        )?,
+        .Ptr(pointer) => plan_prefix(
+            P,
+            plan,
+            if pointer.mutable { "*mut " } else { "*" },
+            pointer.to,
+        )?,
+        .Slice(slice) => plan_prefix(
+            P,
+            plan,
+            if slice.mutable { "[]mut " } else { "[]" },
+            slice.of,
+        )?,
+        .Option(of) => plan_prefix(P, plan, "?", *of)?,
+        .Array(array) => plan_array(P, plan, array)?,
+        .Tuple(elems) => plan_tuple(P, plan, *elems)?,
+        .Fn(function) => plan_fn(P, plan, function)?,
+        .Vector(vector) => plan_vector(P, plan, vector)?,
+        .Range(range) => plan_range(P, plan, range)?,
+        .Bool | .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat | .SelfType => return Ok(
+            false,
+        ),
+        .Int(_) | .Float(_) | .Code(_) | .Error | .Param(_) | .ErrorUnion(_) | .Dyn(_) => return Ok(
+            false,
+        ),
+        .Nominal(_) | .Units(_) => return Ok(false),
+    }
+    Ok(true)
+}
+
+// `[N]T`.
+fn plan_array(comptime P: type, plan: &mut List(P), array: &ArrayKey) AllocError!void {
+    plan.extend_from_slice(&[P.Text("["), P.Number(array.len), P.Text("]"), P.Operand(array.of)])
+}
+
+// `prefix` and then `operand`, which is in parentheses when it is an error union.
+fn plan_prefix(
+    comptime P: type,
+    plan: &mut List(P),
+    prefix: []u8,
+    operand: TypeId,
+) AllocError!void {
+    plan.extend_from_slice(&[P.Text(prefix), P.Operand(operand)])
 }
 
 fn ops_word(ops: Ops) ?[]u8 {
@@ -636,47 +729,16 @@ pub const Printer = struct {
     }
 
     fn plan_type(self: &Printer, plan: &mut List(Piece), ty: TypeId) Stop!void {
-        match self.pool.type_key(ty) {
-            .Bool => plan.push(.Text("bool"))?,
-            .Void => plan.push(.Text("void"))?,
-            .Never => plan.push(.Text("never"))?,
-            .Type => plan.push(.Text("type"))?,
-            .ComptimeInt => plan.push(.Text("comptime_int"))?,
-            .ComptimeFloat => plan.push(.Text("comptime_float"))?,
-            .SelfType => plan.push(.Text("Self"))?,
+        let key = self.pool.type_key(ty)
+        if plan_structural(Piece, plan, &key)? { return Ok() }
+        match key {
             .Error => plan.push(.Text("ERROR"))?,
             .Param(param) => plan_param(plan, &param)?,
-            .Int(kind) => plan.push(.Text(int_word(kind)))?,
-            .Float(kind) => plan.push(.Text(if kind == .F32 { "f32" } else { "f64" }))?,
-            .Code(kind) => plan.push(.Text(code_word(kind)))?,
-            .Ref(reference) => plan.extend_from_slice(&[
-                .Text(if reference.exclusive { "&mut " } else { "&" }),
-                .Operand(reference.to),
-            ])?,
-            .Ptr(pointer) => plan.extend_from_slice(&[
-                .Text(if pointer.mutable { "*mut " } else { "*" }),
-                .Operand(pointer.to),
-            ])?,
-            .Slice(slice) => plan.extend_from_slice(&[
-                .Text(if slice.mutable { "[]mut " } else { "[]" }),
-                .Operand(slice.of),
-            ])?,
-            .Array(array) => plan.extend_from_slice(&[
-                .Text("["),
-                .Number(array.len),
-                .Text("]"),
-                .Operand(array.of),
-            ])?,
-            .Option(of) => plan.extend_from_slice(&[.Text("?"), .Operand(of)])?,
             .ErrorUnion(union_) => plan.extend_from_slice(&[
                 .ErrSide(union_.err),
                 .Text("!"),
                 .Type(union_.ok),
             ])?,
-            .Tuple(elems) => plan_tuple(plan, elems)?,
-            .Fn(function) => plan_fn(plan, &function)?,
-            .Vector(vector) => plan_vector(plan, &vector)?,
-            .Range(range) => plan_range(plan, &range)?,
             .Dyn(view) => plan.extend_from_slice(&[
                 .Text(view_word(view.mode)),
                 .Bare(view.iface),
@@ -688,6 +750,8 @@ pub const Printer = struct {
                 }
                 plan.push(.Bare(ty))?
             },
+            // The others are planned by `plan_structural`.
+            _ => {},
         }
         Ok()
     }
@@ -706,7 +770,7 @@ pub const Printer = struct {
             )
         }
         plan.push(.Path(nominal.decl))?
-        if nominal.args.len > 0 { plan_values(plan, "(", nominal.args, ")")? }
+        if nominal.args.len > 0 { plan_values(Piece, plan, "(", nominal.args, ")")? }
         Ok()
     }
 
@@ -716,7 +780,7 @@ pub const Printer = struct {
             .Instance(instance) => {
                 let key = self.pool.instance_key(instance)
                 plan.push(.Path(key.template))?
-                plan_values(plan, "(", key.args, ")")?
+                plan_values(Piece, plan, "(", key.args, ")")?
             },
         }
         Ok()
@@ -740,7 +804,7 @@ pub const Printer = struct {
             .Bytes(bytes) => plan.extend_from_slice(&[.Type(bytes.ty), .Quoted(bytes.bytes)])?,
             .Aggregate(aggregate) => {
                 plan.push(.Type(aggregate.ty))?
-                plan_values(plan, "{", aggregate.elems, "}")?
+                plan_values(Piece, plan, "{", aggregate.elems, "}")?
             },
             .Case(case) => self.plan_case(plan, &case)?,
             .Type(ty) => plan.push(.Type(ty))?,
@@ -785,18 +849,11 @@ pub const Printer = struct {
 
     fn plan_case(self: &Printer, plan: &mut List(Piece), case: &CaseValue) Stop!void {
         plan.extend_from_slice(&[.Type(case.ty), .Text("::")])?
-        let key = self.pool.type_key(case.ty)
-        if key is .Option(_) {
-            plan.push(.Text(if case.index == SOME_CASE { "Some" } else { "None" }))?
-        } else if key is .ErrorUnion(_) {
-            plan.push(.Text(if case.index == OK_CASE { "Ok" } else { "Err" }))?
-        } else {
-            plan.push(.Number(case.index as u64))?
+        match wrapper_case_word(&self.pool.type_key(case.ty), case.index) {
+            Some(word) => plan.push(.Text(word))?,
+            None => plan.push(.Number(case.index as u64))?,
         }
-        if case.payload is Some(payload) {
-            plan.extend_from_slice(&[.Text("("), .Value(payload), .Text(")")])?
-        }
-        Ok()
+        plan_payload(Piece, plan, case)
     }
 
     fn write_int(self: &Printer, out: &mut List(u8), int: &IntValue) Stop!void {
@@ -1041,24 +1098,37 @@ fn write_attrs(out: &mut List(u8), marks: &Marks) AllocError!void {
     Ok()
 }
 
-fn plan_tuple(plan: &mut List(Piece), elems: []TypeId) AllocError!void {
-    plan.push(.Text("("))?
+// `(A, B)`; `(A,)` for one element.
+fn plan_tuple(comptime P: type, plan: &mut List(P), elems: []TypeId) AllocError!void {
+    plan.push(P.Text("("))?
     for (index, elem) in elems.enumerate() {
-        if index > 0 { plan.push(.Text(", "))? }
-        plan.push(.Type(elem))?
+        if index > 0 { plan.push(P.Text(", "))? }
+        plan.push(P.Type(elem))?
     }
-    plan.push(.Text(if elems.len == 1 { ",)" } else { ")" }))
+    plan.push(P.Text(if elems.len == 1 { ",)" } else { ")" }))
 }
 
 // `Vector(lanes, T)`.
-fn plan_vector(plan: &mut List(Piece), vector: &VectorKey) AllocError!void {
+fn plan_vector(comptime P: type, plan: &mut List(P), vector: &VectorKey) AllocError!void {
     plan.extend_from_slice(&[
-        .Text("Vector("),
-        .Number(vector.lanes as u64),
-        .Text(", "),
-        .Type(vector.of),
-        .Text(")"),
+        P.Text("Vector("),
+        P.Number(vector.lanes as u64),
+        P.Text(", "),
+        P.Type(vector.of),
+        P.Text(")"),
     ])
+}
+
+// The payload of a case in parentheses, when it has one.
+pub(package) fn plan_payload(
+    comptime P: type,
+    plan: &mut List(P),
+    case: &CaseValue,
+) AllocError!void {
+    let Some(payload) = case.payload else { return Ok() }
+    plan.push(P.Text("("))?
+    plan.push(P.Value(payload))?
+    plan.push(P.Text(")"))
 }
 
 // A template's type parameter: `$T#index@template`, and `(bound)` when it has one.
@@ -1075,15 +1145,16 @@ fn plan_param(plan: &mut List(Piece), param: &ParamKey) AllocError!void {
     Ok()
 }
 
-fn plan_range(plan: &mut List(Piece), range: &RangeKey) AllocError!void {
+// `Range(T, lo, hi)`.
+fn plan_range(comptime P: type, plan: &mut List(P), range: &RangeKey) AllocError!void {
     plan.extend_from_slice(&[
-        .Text("Range("),
-        .Type(range.of),
-        .Text(", "),
-        .Value(range.lo),
-        .Text(", "),
-        .Value(range.hi),
-        .Text(")"),
+        P.Text("Range("),
+        P.Type(range.of),
+        P.Text(", "),
+        P.Value(range.lo),
+        P.Text(", "),
+        P.Value(range.hi),
+        P.Text(")"),
     ])
 }
 
@@ -1105,27 +1176,34 @@ fn plan_units(plan: &mut List(Piece), units: &UnitsKey) AllocError!void {
     plan.push(.Text(")"))
 }
 
-fn plan_fn(plan: &mut List(Piece), function: &FnKey) AllocError!void {
-    plan.push(.Text(if function.conv == .C { "extern \"c\" fn(" } else { "fn(" }))?
+// `fn(A, @noescape B) R`, `extern "c" fn(A, ...) R`.
+fn plan_fn(comptime P: type, plan: &mut List(P), function: &FnKey) AllocError!void {
+    plan.push(P.Text(if function.conv == .C { "extern \"c\" fn(" } else { "fn(" }))?
     for (index, param) in function.params.enumerate() {
-        if index > 0 { plan.push(.Text(", "))? }
-        if param.escape == .Never { plan.push(.Text("@noescape "))? }
-        plan.push(.Type(param.ty))?
+        if index > 0 { plan.push(P.Text(", "))? }
+        if param.escape == .Never { plan.push(P.Text("@noescape "))? }
+        plan.push(P.Type(param.ty))?
     }
     if function.variadic {
-        plan.push(.Text(if function.params.len > 0 { ", ..." } else { "..." }))?
+        plan.push(P.Text(if function.params.len > 0 { ", ..." } else { "..." }))?
     }
-    plan.extend_from_slice(&[.Text(") "), .Type(function.result)])
+    plan.extend_from_slice(&[P.Text(") "), P.Type(function.result)])
 }
 
 // `values` between `open` and `close`, separated by `, `.
-fn plan_values(plan: &mut List(Piece), open: []u8, values: []ValueId, close: []u8) AllocError!void {
-    plan.push(.Text(open))?
+pub(package) fn plan_values(
+    comptime P: type,
+    plan: &mut List(P),
+    open: []u8,
+    values: []ValueId,
+    close: []u8,
+) AllocError!void {
+    plan.push(P.Text(open))?
     for (index, value) in values.enumerate() {
-        if index > 0 { plan.push(.Text(", "))? }
-        plan.push(.Value(value))?
+        if index > 0 { plan.push(P.Text(", "))? }
+        plan.push(P.Value(value))?
     }
-    plan.push(.Text(close))
+    plan.push(P.Text(close))
 }
 
 // The stored bits of the float that `decimal` spells.
@@ -1149,12 +1227,6 @@ fn value_text(kit: &Kit, ctx: &Ctx, key: ValueKey, out: &mut List(u8)) Stop![]u8
     Ok(out.as_slice())
 }
 
-// The nominal type of `kind` that the path `path` declares, without arguments.
-fn nominal_of(kit: &Kit, ctx: &Ctx, kind: NominalKind, path: []u8) Stop!TypeId {
-    let decl = kit.decls.parse_path(path, &kit.symbols)? ?? return Err(ctx.bug("no path"))
-    kit.pool.intern_type(ctx, &kit.decls, .Nominal(NominalKey { kind, decl, args: &[] }))
-}
-
 const DEEP: usize = 10000
 
 fn deep_option_text(kit: &Kit, ctx: &Ctx, out: &mut List(u8)) Stop![]u8 {
@@ -1176,10 +1248,10 @@ test "a type nested ten thousand deep is written whole" (alloc: Allocator) {
 
 // Whether a struct, and a type of another sort, are each written as `expected`.
 fn sorts_written(kit: &Kit, ctx: &Ctx, out: &mut List(u8)) Stop!bool {
-    let plain = nominal_of(kit, ctx, .Struct, "app::T")?
-    let shadowing = nominal_of(kit, ctx, .Struct, "u8.m::T")?
-    let quoted = nominal_of(kit, ctx, .Struct, "\"u8\\n\"::T")?
-    let sorted = nominal_of(kit, ctx, .Enum, "app::T")?
+    let plain = kit.nominal(ctx, .Struct, "app::T")?
+    let shadowing = kit.nominal(ctx, .Struct, "u8.m::T")?
+    let quoted = kit.nominal(ctx, .Struct, "\"u8\\n\"::T")?
+    let sorted = kit.nominal(ctx, .Enum, "app::T")?
     Ok(
         type_text(kit, ctx, plain, out)? == "app::T" and
             type_text(kit, ctx, shadowing, out)? == "struct u8.m::T" and
@@ -1277,8 +1349,8 @@ test "integers of every size are written in decimal; a float by its bits when de
 
 // Defines two types and the first again; whether the order and the later facts are kept.
 fn defs_keep_order(kit: &Kit, ctx: &Ctx, defs: &mut Defs) Stop!bool {
-    let first = nominal_of(kit, ctx, .Struct, "app::First")?
-    let second = nominal_of(kit, ctx, .Opaque, "app::Second")?
+    let first = kit.nominal(ctx, .Struct, "app::First")?
+    let second = kit.nominal(ctx, .Opaque, "app::Second")?
     var linear_marks = Marks.PLAIN
     linear_marks.is_linear = true
     defs.define(first, .Struct(StructShape { fields: &[], repr: .C }), Marks.PLAIN)?
@@ -1316,7 +1388,7 @@ test "the definitions keep the order they were made in and answer through the vi
 // Writes the item of an interface whose one method has `sig` for its signature.
 fn write_method_of(kit: &Kit, ctx: &Ctx, sig: TypeId, out: &mut List(u8)) Stop!void {
     defer var defs = Defs.init(ctx.alloc())
-    let iface = nominal_of(kit, ctx, .Interface, "app::Shape")?
+    let iface = kit.nominal(ctx, .Interface, "app::Shape")?
     let name = ctx.symbols.intern("area")?
     defs.define(iface, .Interface(InterfaceShape {
             embeds: &[],

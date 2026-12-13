@@ -14,7 +14,9 @@ import std.mem
 import std.str
 import std.testing
 import types.facts.Case
+import types.grow.GROWN_ROUNDS
 import types.grow.Grower
+import types.grow.expect_grown
 import types.key.AggregateValue
 import types.key.BigValue
 import types.key.BytesValue
@@ -310,11 +312,16 @@ pub const Reader = struct {
         Ok(self.pool.intern_type(self.ctx, self.decls, .Code(kind))?)
     }
 
-    fn vector(self: &mut Reader) Fail!TypeId {
-        self.scan.at += "Vector".len
+    // Takes `word` and the `(` after it; the position of what follows, after free space.
+    fn open_call(self: &mut Reader, word: []u8) Fail!usize {
+        self.scan.at += word.len
         self.scan.expect("(", "expected `(`")?
         self.scan.skip()
-        let at = self.scan.at
+        Ok(self.scan.at)
+    }
+
+    fn vector(self: &mut Reader) Fail!TypeId {
+        let at = self.open_call("Vector")?
         let lanes = self.scan.number()?
         if lanes < 2 or lanes > MAX_LANES or lanes & (lanes - 1) != 0 {
             return Err(self.scan.fail_at(at, "a vector has 2, 4, 8, 16, 32 or 64 lanes"))
@@ -327,10 +334,7 @@ pub const Reader = struct {
     }
 
     fn range(self: &mut Reader) Fail!TypeId {
-        self.scan.at += "Range".len
-        self.scan.expect("(", "expected `(`")?
-        self.scan.skip()
-        let at = self.scan.at
+        let at = self.open_call("Range")?
         let of = self.any_type()?
         if not (self.pool.type_key(of) is .Int(_)) {
             return Err(self.scan.fail_at(at, "a range is of an integer type"))
@@ -345,10 +349,7 @@ pub const Reader = struct {
 
     // `Units(N, A, B^-2)`: the product of the units over the number type.
     fn units(self: &mut Reader) Fail!TypeId {
-        self.scan.at += "Units".len
-        self.scan.expect("(", "expected `(`")?
-        self.scan.skip()
-        let at = self.scan.at
+        let at = self.open_call("Units")?
         let number = self.any_type()?
         let key = self.pool.type_key(number)
         if not (key is .Int(_) or key is .Float(_)) {
@@ -559,15 +560,21 @@ pub const Reader = struct {
         )
     }
 
-    // After `@frozen(` or `@code(`: the base and the offset of a pointer of type `ty`.
-    fn pointer(self: &mut Reader, ty: TypeId, is_frozen: bool) Fail!ValueId {
-        self.scan.skip()
+    // The object a pointer or a slice points into and the bytes from its start: `object, offset`.
+    fn object_and_offset(self: &mut Reader) Fail!(ValueId, u32) {
         let object = self.any_value()?
         self.scan.expect_token(",", "expected `,`")?
         let at = self.scan.at
         let number = self.scan.number()?
         let offset = u32.try_from(number)
             ?? return Err(self.scan.fail_at(at, "an offset that does not fit 32 bits"))
+        Ok((object, offset))
+    }
+
+    // After `@frozen(` or `@code(`: the base and the offset of a pointer of type `ty`.
+    fn pointer(self: &mut Reader, ty: TypeId, is_frozen: bool) Fail!ValueId {
+        self.scan.skip()
+        let (object, offset) = self.object_and_offset()?
         self.scan.close(")", "expected `)`")?
         let base: PointerBase = if is_frozen { .Frozen(object) } else { .Function(object) }
         let key = PointerValue { ty, base, offset }
@@ -582,12 +589,7 @@ pub const Reader = struct {
         }
         self.scan.at += "@slice(".len
         self.scan.skip()
-        let object = self.any_value()?
-        self.scan.expect_token(",", "expected `,`")?
-        let at = self.scan.at
-        let number = self.scan.number()?
-        let offset = u32.try_from(number)
-            ?? return Err(self.scan.fail_at(at, "an offset that does not fit 32 bits"))
+        let (object, offset) = self.object_and_offset()?
         self.scan.expect_token(",", "expected `,`")?
         let len = self.scan.number()?
         self.scan.close(")", "expected `)`")?
@@ -786,6 +788,27 @@ pub(test) const Reject = struct {
     pub what: []u8,
 }
 
+/// Appends `reject` to `wrong` unless it was refused where and why it says: `refused` is the
+/// refusal, None when its text was read.
+pub(test) fn note_reject(
+    wrong: &mut List(u8),
+    reject: &Reject,
+    refused: ?Failure,
+) str.FormatError!void {
+    let failure = refused ?? Failure { at: reject.text.len, what: "nothing: it was read" }
+    if failure.at == reject.at and failure.what == reject.what { return Ok() }
+    fmt("\n|{}| {}: {}", reject.text, failure.at, failure.what).append_to_bytes(wrong)
+}
+
+/// The type that all of `text` spells in the text form, interned in `kit`'s pool: what the
+/// fixtures of tests hold.  A `Bug` when the text spells no type or has text after it.
+pub fn type_of_text(kit: &Kit, ctx: &Ctx, text: []u8) Stop!TypeId {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    let ty = reader.read_type()? ?? return Err(ctx.bug("a fixture's type was refused"))
+    if reader.scan.at != text.len { return Err(ctx.bug("a fixture's type has text after it")) }
+    Ok(ty)
+}
+
 /// The reject that `line` holds; `None` for a comment, an empty line and anything else.
 pub(test) fn parse_reject(line: []u8) ?Reject {
     if is_comment(line) { return None }
@@ -818,9 +841,7 @@ test "a type, a value or a function outside the grammar is refused with its plac
         let ctx = kit.ctx()
         let refused = reprint(&kit, &ctx, form, reject.text, &mut out)
         expect ctx.finish() is None
-        let failure = refused? ?? Failure { at: reject.text.len, what: "nothing: it was read" }
-        if failure.at == reject.at and failure.what == reject.what { continue }
-        fmt("\n|{}| {}: {}", reject.text, failure.at, failure.what).append_to_bytes(&mut wrong)?
+        note_reject(&mut wrong, &reject, refused?)?
     }
     testing.expect_eq([]u8, "", &wrong)?
 }
@@ -871,13 +892,13 @@ test "a text nested deeper than the reader follows is refused, and one at the li
     expect read? is Some(_)
 }
 
-const GROWN: usize = 2000
-
-// Grows `GROWN` types and as many values; false, with the text in `out`, at the first that does
-// not read back as the id it was written from.
-fn grown_read_back(kit: &Kit, ctx: &Ctx, grower: &mut Grower, out: &mut List(u8)) Stop!bool {
+// A grown type and a grown value; false, with the text in `out`, when one does not read back as
+// the id it was written from.
+// Grows `GROWN_ROUNDS` types and as many values; false, with the text in `out`, at the first
+// that does not read back as the id it was written from.
+fn texts_read_back(kit: &Kit, ctx: &Ctx, grower: &mut Grower, out: &mut List(u8)) Stop!bool {
     let printer = Printer.init(ctx, &kit.pool, &kit.decls)
-    for _ in 0..GROWN {
+    for _ in 0..GROWN_ROUNDS {
         let ty = grower.grow_type()?
         out.clear()
         printer.write_type(out, ty)?
@@ -895,19 +916,7 @@ fn grown_read_back(kit: &Kit, ctx: &Ctx, grower: &mut Grower, out: &mut List(u8)
 test "generated types and values, each kind inside the others, read back as the ids they were written from" (
     alloc: Allocator,
 ) {
-    defer let kit = Kit.init(alloc)?
-    defer var out = List(u8).init(alloc)
-    let ctx = kit.ctx()
-    var grower = Grower.init(&kit, &ctx, alloc, 0x7465_7874).ok() ?? {
-        _ = ctx.finish()
-        return Err(testing.fail("no grower"))
-    }
-    let same = grown_read_back(&kit, &ctx, &mut grower, &mut out)
-    grower.deinit()
-    let reason = ctx.finish()
-    if reason is Some(why) { return Err(testing.failf("stopped: {}", why.what)) }
-    if not same? {
-        return Err(testing.failf("not read back as it was written: {}", out.as_slice()))
-    }
-    expect kit.pool.type_count() > GROWN / 2
+    let what = "not read back as it was written"
+    let types = expect_grown(alloc, 0x7465_7874, texts_read_back, what)?
+    expect types > GROWN_ROUNDS / 2
 }
