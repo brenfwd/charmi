@@ -191,8 +191,15 @@ pub const Job = linear struct {
     /// computations call it every so many frames, so their depth is bounded by memory, not by one
     /// stack.  A `wait` inside `f` may sleep (the segment's fiber parks; the thread's scheduler
     /// loop waits on the caller's stack) or help (the helped job runs on a segment of its own).
-    /// Segments are fibers of a per-thread scheduler, which keeps freed ones for reuse.
-    pub fn grow_stack(self: &Self, comptime T: type, comptime F: fn(&Job) Stop!T, f: F) Stop!T {
+    /// Segments are fibers of a per-thread scheduler, which keeps freed ones for reuse.  `f` is run
+    /// and gone before the call returns, so what it borrows is borrowed for the call only: it may
+    /// capture `&mut` locals of the caller.
+    pub fn grow_stack(
+        self: &Self,
+        comptime T: type,
+        comptime F: fn(&Job) Stop!T,
+        @noescape f: F,
+    ) Stop!T {
         self.grow_stack_sized(SEGMENT, T, f)
     }
 
@@ -206,24 +213,41 @@ pub const Job = linear struct {
         comptime bytes: usize,
         comptime T: type,
         comptime F: fn(&Job) Stop!T,
-        f: F,
+        @noescape f: F,
     ) Stop!T {
         let Some(fibers) = self.pool().fibers(self.thread) else {
             // SAFETY: `f` never runs; it holds only what the job lends it.
             unsafe { mem.leak(F, f) }
             return Err(.OutOfMemory)
         }
+        comptime if F.align > WORD { @compile_error("grow_stack: a closure aligned past 8 bytes") }
+        // The fiber gets a copy of `f`'s bytes, not `f`, so that the borrow checker does not
+        // hand `f`'s loans to it (a fiber keeps what it captures): `memcpy` promises to keep
+        // nothing of `f`.  The promise of `@noescape f` holds all the same: the fiber is joined
+        // before this call returns, so `f` and its loans are gone by then.
+        var image: [(F.size + WORD - 1) / WORD]u64 = [0] ** ((F.size + WORD - 1) / WORD)
+        // SAFETY: `image` is big and aligned enough for an `F`; once `f` is forgotten, its bytes
+        // in `image` are the one `F`, which the fiber reads back once.
+        unsafe {
+            _ = memcpy(
+                @bit_cast(*mut u8, &mut image as *mut @type_of(image)),
+                bytes_of(F, &f),
+                F.size,
+            )
+            mem.leak(F, f)
+        }
         let job = self
         match fibers.spawn(
             comptime size_class(bytes),
-            fn |job, f| () Stop!T {
-                var call = f
+            fn |job, image| () Stop!T {
+                // SAFETY: the bytes of the one `F` (see above), read once.
+                var call = unsafe { @bit_cast(*F, &image as *@type_of(image)).read() }
                 call(job)
             },
         ) {
             Ok(h) => h.join(),
             Err((_, unrun)) => {
-                // SAFETY: as above.
+                // SAFETY: the fiber never ran; `f` holds only what the job lends it.
                 unsafe { mem.leak(@type_of(unrun), unrun) }
                 Err(.OutOfMemory)
             },
@@ -249,6 +273,17 @@ pub const Job = linear struct {
         }
     }
 }
+
+extern "c" {
+    // LLVM-libc's: copies `n` bytes from `src` to `dst` and keeps neither.
+    fn memcpy(dst: *mut u8, @noescape src: *u8, n: usize) *mut u8
+}
+
+// The alignment `Job.grow_stack_sized` keeps a closure's bytes at.
+const WORD: usize = 8
+
+// The first byte of `*value`.
+unsafe fn bytes_of(comptime T: type, value: &T) *u8 { @bit_cast(*u8, value as *T) }
 
 // The segment size `Job.grow_stack_sized` gives for `bytes`: the least power of two that holds
 // it, and never less than a `SEGMENT`.
@@ -548,6 +583,24 @@ test "a call whose frame is bigger than a segment runs on a sized one" (alloc: A
         })
     })?
     testing.expect_eq(WIDE as u64, sum)?
+}
+
+// Adds 41 to a local through a closure run on a grown stack, then uses the local again.
+fn borrowed_on_segment(job: &Job) Stop!u64 {
+    var count: u64 = 1
+    let counter = &mut count
+    let seen = job.grow_stack(u64, fn |counter| (job) Stop!u64 {
+        _ = job
+        *counter += 41
+        Ok(*counter)
+    })?
+    count += seen
+    Ok(count)
+}
+
+test "a closure that borrows a caller's local mutably runs on a grown stack" (alloc: Allocator) {
+    let (total, _) = run_in(alloc, Config.for_threads(1), u64, borrowed_on_segment)?
+    testing.expect_eq(84u64, total)?
 }
 
 test "sized segments come in powers of two from one segment up" {
