@@ -12,6 +12,7 @@
 
 import base.ctx.Ctx
 import base.decl.DeclId
+import base.decl.Decls
 import base.sym.Sym
 import cir.func.Attrs
 import cir.func.Builder
@@ -83,6 +84,7 @@ import types.key.TypeKey
 import types.key.ValueId
 import types.key.ValueKey
 import types.kit.Kit
+import types.pool.Pool
 import types.read.Reader
 import types.text.Defs
 
@@ -103,14 +105,14 @@ const Env = struct {
     fn ty(self: &Env, scan: &mut Scan) ParseError!TypeId {
         var reader = self.reader(scan)
         let found = reader.read_type()? ?? return Err(refusal(scan, &reader))
-        scan.at = reader.at
+        scan.at = end_of(scan.text, scan.at, reader.at)
         Ok(found)
     }
 
     fn value(self: &Env, scan: &mut Scan) ParseError!ValueId {
         var reader = self.reader(scan)
         let found = reader.read_value()? ?? return Err(refusal(scan, &reader))
-        scan.at = reader.at
+        scan.at = end_of(scan.text, scan.at, reader.at)
         Ok(found)
     }
 
@@ -119,7 +121,7 @@ const Env = struct {
         scan.expect("@", "`@` and a function")?
         var reader = self.reader(scan)
         let found = reader.read_fn_ref()? ?? return Err(refusal(scan, &reader))
-        scan.at = reader.at
+        scan.at = end_of(scan.text, scan.at, reader.at)
         Ok(found)
     }
 
@@ -133,6 +135,18 @@ const Env = struct {
         scan.at += taken
         Ok(decl)
     }
+}
+
+// Where what a reader read from `start` ends, given where the reader stopped: the reader may stop
+// after the spaces and line breaks that follow, which here end a line.
+fn end_of(text: []u8, start: usize, stopped: usize) usize {
+    var end = stopped
+    while end > start {
+        let before = *(text.get(end - 1) ?? break)
+        if before != b' ' and before != b'\t' and before != b'\n' and before != b'\r' { break }
+        end -= 1
+    }
+    end
 }
 
 // Moves the scanner to where `reader` stopped: after what it read, or, when it refused the text,
@@ -269,18 +283,46 @@ const KEYWORDS: [_](Keyword, []u8) = [
     (.Unreachable, "unreachable"),
 ]
 
-/// Reads a program.  Its definitions are added to `defs`, which then answers for its nominal
-/// types (`dyn Nominals(&defs)`); the functions are allocated from the job's memory.
-pub fn parse(ctx: &Ctx, types: &Types, defs: &mut Defs, text: []u8) ParseError!Program {
-    var scan = Scan.init(text)
-    var reader = Reader.init(ctx, types.pool, types.decls, text)
-    if reader.read_defs(defs)? is None { return Err(refusal(&mut scan, &reader)) }
-    scan.at = reader.at
-    let shared: &Defs = defs
-    let env = Env {
-        ctx,
-        types: Types { pool: types.pool, decls: types.decls, facts: dyn Nominals(shared) }
+/// A program read from text, and the definitions of its nominal types.
+pub const Parsed = linear struct {
+    pub program: Program,
+    /// The definitions the text began with; they answer for the program's nominal types
+    /// (`dyn Nominals(&parsed.defs)`).
+    pub defs: Defs,
+
+    /// Frees the program and the definitions.
+    pub fn deinit(self: Parsed) void {
+        let Parsed { program, defs } = self
+        program.deinit()
+        defs.deinit()
     }
+}
+
+/// Reads a program and the definitions it begins with.  The types, values and declarations are
+/// interned in `pool` and `decls`; the functions are allocated from the job's memory.
+pub fn parse(ctx: &Ctx, pool: &Pool, decls: &Decls, text: []u8) ParseError!Parsed {
+    var defs = Defs.init(ctx.alloc())
+    errdefer defs.deinit()
+    var reader = Reader.init(ctx, pool, decls, text)
+    if reader.read_defs(&mut defs)? is None {
+        var scan = Scan.init(text)
+        return Err(refusal(&mut scan, &reader))
+    }
+    let program = items(ctx, pool, decls, &defs, text, reader.at)?
+    Ok(Parsed { program, defs })
+}
+
+// The items of `text` from offset `from` on, after its definitions.
+fn items(
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+    defs: &Defs,
+    text: []u8,
+    from: usize,
+) ParseError!Program {
+    let env = Env { ctx, types: Types { pool, decls, facts: dyn Nominals(defs) } }
+    var scan = Scan { text, at: from }
     var program = Program.init(ctx.alloc())
     errdefer program.deinit()
     defer var survey = Survey.init(ctx.alloc())
@@ -763,8 +805,8 @@ const Body = linear struct {
             self.scan.at = before
             return self.assign(dst)
         }
-        if keyword_of(word) is Some(keyword) { return self.keyword(keyword, dst) }
         if self.scan.peek() == Some(b'.') { return self.intrinsic(dst, before) }
+        if keyword_of(word) is Some(keyword) { return self.keyword(keyword, dst) }
         let target = dst ?? return Err(self.fail("an instruction"))
         if UnaryOp.from_text(word) is Some(op) {
             let arg = self.operand()?
@@ -1180,31 +1222,11 @@ fn fail_at(scan: &mut Scan, at: usize, what: []u8) ParseError {
     scan.fail(what)
 }
 
-// Parses `text`, or fails the test showing where and why it was refused.
-fn must_parse(ctx: &Ctx, types: &Types, defs: &mut Defs, text: []u8) !Program {
-    match parse(ctx, types, defs, text) {
-        Ok(program) => Ok(program),
-        Err(e) => match e {
-            .Syntax(syntax) => {
-                testing.expect_eq([]u8, "no refusal", syntax.what())?
-                testing.expect_eq(text.len, syntax.at)?
-                Err(error.Refused)
-            },
-            .Stopped(_) => Err(error.Stopped),
-            .StackExhausted => Err(error.TooDeep),
-        },
-    }
-}
-
 test "a small program is read" (alloc: Allocator) {
     defer var kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    let empty = Defs.init(alloc)
-    defer empty.deinit()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&empty) }
     let text = "fn @app::id (%0: u32) %1: u32 {\nbb0:\n    %1 = copy %0\n    return\n}\n"
-    defer var program = must_parse(&ctx, &types, &mut defs, text)?
-    testing.expect_eq(1usize, program.function_count())?
+    defer var parsed = parse(&ctx, &kit.pool, &kit.decls, text)?
+    testing.expect_eq(1usize, parsed.program.function_count())?
 }
