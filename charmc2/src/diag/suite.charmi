@@ -5,6 +5,7 @@ import base.ctx.Scratch
 import base.hash.Fingerprint
 import base.stop.Stop
 import diag.buf.Buf
+import diag.codec
 import diag.codes.COUNT
 import diag.codes.Code
 import diag.diagnostic.Builder
@@ -544,4 +545,101 @@ test "two labels on one line share a row; the left label hangs below" (alloc: Al
         " --> src/main.charmi:3:13\n  |\n3 |     let y = x + z\n  |     -----   ^^^^^ a\n  |     |\n  |     b\n"
     expect mem.starts_with(u8, text.as_slice(), "error[S0001]: m\n")
     expect mem.index_of_slice(u8, text.as_slice(), expected) is Some(_)
+}
+
+// `pos` as a position relative to the first byte of its file.
+fn relative_pos(pos: Pos) Pos {
+    match pos {
+        .Abs(span) => Pos.rel(span.lo, span.hi),
+        .Rel(offsets) => Pos.Rel(offsets),
+    }
+}
+
+// `d` with every position made relative: the form the diagnostics of a declaration have.
+fn relative(alloc: Allocator, d: &Diagnostic) Stop!Diagnostic {
+    var labels = List(@type_of(d.primary)).init(alloc)
+    errdefer labels.deinit()
+    for label in d.labels {
+        labels.push(@type_of(d.primary) { at: relative_pos(label.at), text: label.text })?
+    }
+    var b = Builder.init(alloc, d.code, relative_pos(d.primary.at), d.primary.text, d.message)
+    for label in labels.as_slice() { b.label(label.at, label.text) }
+    labels.deinit()
+    for note in d.notes { b.note(note) }
+    if d.help is Some(help) { b.help(help) }
+    if d.rule is Some(rule) { b.rule(rule) }
+    for fix in d.fixes {
+        for edit in fix.edits {
+            b.fix_replace(fix.title, fix.safety, relative_pos(edit.at), edit.replacement)
+        }
+    }
+    Ok(b.finish())
+}
+
+fn same_pos(a: Pos, b: Pos) bool {
+    if a is .Rel(x) and b is .Rel(y) { x.lo == y.lo and x.hi == y.hi } else { false }
+}
+
+fn same_text(a: ?[]u8, b: ?[]u8) bool {
+    if a is Some(x) and b is Some(y) { return x == y }
+    a is None and b is None
+}
+
+// Whether two diagnostics with relative positions are equal, part by part.
+fn same_diagnostic(a: &Diagnostic, b: &Diagnostic) bool {
+    if a.code != b.code or a.severity != b.severity or a.message != b.message { return false }
+    if not same_text(a.rule, b.rule) or not same_text(a.help, b.help) { return false }
+    if not same_pos(a.primary.at, b.primary.at) or a.primary.text != b.primary.text { return false }
+    if a.labels.len != b.labels.len or a.notes.len != b.notes.len or a.fixes.len != b.fixes.len {
+        return false
+    }
+    for (at, label) in a.labels.enumerate() {
+        let Some(other) = b.labels.get(at) else { return false }
+        if not same_pos(label.at, other.at) or label.text != other.text { return false }
+    }
+    for (at, note) in a.notes.enumerate() { if note != *(b.notes.get(at) ?? &"") { return false } }
+    for (at, fix) in a.fixes.enumerate() {
+        let Some(other) = b.fixes.get(at) else { return false }
+        if fix.title != other.title or
+            fix.safety != other.safety or
+            fix.edits.len != other.edits.len {
+            return false
+        }
+        for (k, edit) in fix.edits.enumerate() {
+            let Some(same) = other.edits.get(k) else { return false }
+            if not same_pos(edit.at, same.at) or edit.replacement != same.replacement {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "the byte form round-trips every case of the fixture made relative; an absolute position has none" (
+    backing: Allocator,
+) {
+    defer var scratch = Scratch.init(backing)?
+    let alloc = scratch.allocator()
+    defer let project = Project.init(backing)?
+    let ids = project.ids()
+    defer var bytes = List(u8).init(backing)
+    for which in 0..CASES {
+        let absolute = case_diagnostic(alloc, &ids, which)
+        expect codec.is_absolute(&absolute)
+        expect not codec.encode(&absolute, &mut bytes)?
+        testing.expect_eq(0usize, bytes.len())?
+        let original = relative(alloc, &absolute)?
+        expect codec.encode(&original, &mut bytes)?
+        let Some(back) = codec.decode(bytes.as_slice(), alloc)? else {
+            return Err(testing.fail("an encoding was not read back"))
+        }
+        expect same_diagnostic(&original, &back)
+        // What is cut short, has bytes after its end or is of another version is no encoding.
+        expect codec.decode(bytes.as_slice().slice(0, bytes.len() - 1) ?? "", alloc)? is None
+        bytes.push(0)?
+        expect codec.decode(bytes.as_slice(), alloc)? is None
+        if bytes.get_mut(0) is Some(version) { *version = codec.VERSION + 1 }
+        expect codec.decode(bytes.as_slice().slice(0, bytes.len() - 1) ?? "", alloc)? is None
+        bytes.clear()
+    }
 }

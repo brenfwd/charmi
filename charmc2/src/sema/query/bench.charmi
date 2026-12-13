@@ -1,0 +1,132 @@
+// sema.query.bench: what a `get` of a stored result costs.  Nothing here is part of the compiler.
+//
+// Run with `charmi bench src/sema/query/bench.charmi` (the release profile).  Each iteration is one
+// job that makes 1,000,000 `get`s of 1,000 stored results; the time per `get` is the iteration's
+// time divided by 1,000,000.
+//
+// Measured (one core of a 16-vCPU x86-64 machine, release profile; the contract's budget is 50 ns):
+//
+//     a job's own gets (nothing recorded)                 see the report of the last run in
+//     gets inside a computation (each recorded as a read) `charmc2/src/sema/query/README` numbers below
+//
+// The numbers are in the doc comment of `sema.query.engine` ("READ PATH").
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.decl.Store
+import sema.query.engine.Engine
+import sema.query.toy.Calc
+import sema.query.toy.Id
+import sema.query.toy.Leaf
+import sema.query.toy.Rule
+import sema.query.toy.Session
+import sema.query.toy.World
+import sema.query.toy.calc
+import sema.query.toy.chain_world
+import sema.query.toy.free_reads
+import sema.query.toy.leaf
+import sema.query.toy.rule
+import std.bench
+import std.heap
+
+const KEYS: u32 = 1000
+const ROUNDS: u32 = 1000
+
+// The sum of 1,000,000 `get`s of the first 1,000 formulas.
+fn sweep_sum(db: &Db(World)) Stop!u64 {
+    var sum: u64 = 0
+    for _ in 0..ROUNDS {
+        for n in 0..KEYS { sum +%= *db.get(Calc, Id { n })? }
+    }
+    Ok(sum)
+}
+
+/// A computation that is nothing but `get`s of stored results.
+pub const Sweep = struct {
+    pub const Key = Id
+    pub const Result = u64
+    pub const NAME: []u8 = "sweep"
+    pub const SLOT: usize = 5
+    pub const STORE: Store = .Volatile
+    pub const VERSION: u32 = 1
+
+    pub fn fingerprint(world: &World, result: &u64) Fingerprint {
+        _ = world
+        var hasher = Hasher.init()
+        hasher.update_u64(*result)
+        hasher.finish()
+    }
+    pub fn save_key(world: &World, key: &Id, out: &mut List(u8)) Stop!void {
+        _ = world
+        out.push((key.n & 0xFF).truncate(u8))?
+        Ok()
+    }
+    pub fn load_key(world: &World, bytes: []u8) Stop!?Id {
+        _ = world
+        _ = bytes
+        Ok(None)
+    }
+    pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop!u64 {
+        _ = db
+        _ = key
+        _ = cycle
+        Err(.Bug)
+    }
+}
+
+fn sweep(db: &Db(World), key: &Id) Stop!u64 {
+    _ = key
+    sweep_sum(db)
+}
+
+fn bench_engine() Stop!Engine(World) {
+    var engine = Engine(World).init(Limits {})?
+    errdefer engine.deinit()
+    engine.provide(Leaf, leaf)?
+    engine.provide(Calc, calc)?
+    engine.provide(Rule, rule)?
+    engine.provide(Sweep, sweep)?
+    Ok(engine)
+}
+
+bench "1,000,000 gets of stored results from a job (nothing recorded)" {
+    let alloc = heap.page()
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = chain_world(alloc, &session.cancel, 4, KEYS)?
+    defer free_reads(alloc, &world)
+    defer var engine = bench_engine()?
+    measure {
+        let sum = pool.run(u64, fn |&engine, &world| (job) Stop!u64 {
+            let db = Db(World).init(&engine, &world, job)?
+            defer db.finish()
+            sweep_sum(&db)
+        })?
+        _ = bench.keep(sum)
+    }
+}
+
+bench "1,000,000 gets of stored results inside a computation (each recorded as a read)" {
+    let alloc = heap.page()
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = chain_world(alloc, &session.cancel, 4, KEYS)?
+    defer free_reads(alloc, &world)
+    defer var engine = bench_engine()?
+    var round: u32 = 0
+    measure {
+        // A new key each time: the computation runs, its million reads are recorded and, at its
+        // end, reduced to the thousand distinct ones.
+        round += 1
+        let sum = pool.run(u64, fn |&engine, &world, round| (job) Stop!u64 {
+            let db = Db(World).init(&engine, &world, job)?
+            defer db.finish()
+            Ok(*db.get(Sweep, Id { n: round })?)
+        })?
+        _ = bench.keep(sum)
+    }
+}
