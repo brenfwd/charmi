@@ -1,0 +1,220 @@
+// driver.build.object: the functions of a program as one relocatable object, by the native back
+// end (x86-64 Linux).
+//
+// Exports, each imported by name (`import driver.build.object.program_object`): `program_object`.
+//
+// CIR to LIR (`backend.lir.lower`), LIR to machine code (`backend.native.compile`), the code and
+// its relocations into an ELF object (`backend.obj`).  The analyses (`analysis/`) are not wired
+// yet: every obligation is answered `Traps` and every deferred group `Run`, which is sound (the
+// code checks at run time) and slower.  A function with a trap site stops as not implemented,
+// because the messages of trap sites (10.3.3) are not written here yet.  A callee the program
+// has no code for is a C function, named by its declaration's last segment.
+
+import backend.lir.function.Function as LirFunction
+import backend.lir.inst.TRAP_ROUTINE
+import backend.lir.lower.Env
+import backend.lir.lower.Named
+import backend.lir.lower.Names
+import backend.lir.lower.lower
+import backend.native.compile.compile
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.Place
+import backend.obj.builder.RelocAt
+import backend.obj.builder.SymbolDef
+import backend.obj.builder.SymbolId as ObjSymbol
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.Visibility
+import backend.obj.write.write_object
+import backend.x86_64.machine.X86
+import base.ctx.Ctx
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.store.Store
+import base.sym.Sym
+import cir.func.Function
+import cir.side.Decision
+import cir.side.Defers
+import cir.side.Proof
+import cir.side.Proofs
+import cir.types.Types
+import sema.queries.host.Host
+import targets.features.Features
+import targets.target.Target
+import types.classify.Types as ClassifyTypes
+import types.key.FnRef
+import types.key.ValueId
+import types.layout.Layouts
+import types.mangle.Mangler
+
+// The alignment of the code section's functions.
+const CODE_ALIGN: u64 = 16
+
+/// The ELF object of `functions`, each a global symbol, for x86-64 Linux.  `types` is what the
+/// functions were lowered against; `store` holds what the layouts keep.
+pub fn program_object(
+    ctx: &Ctx,
+    host: &Host,
+    types: &Types,
+    store: &Store,
+    functions: []&Function,
+) Stop!List(u8) {
+    let alloc = ctx.alloc()
+    defer var names = Names.init(alloc)
+    name_functions(ctx, host, functions, &mut names)?
+    let target = Target.init(.X86_64Linux)
+    let layouts = Layouts.init(ClassifyTypes.init(types.pool, types.facts), &target, store)
+    let env = Env { types, layouts: &layouts, names: &names }
+    let machine = X86.init(Features.empty())
+    var obj = ObjectBuilder.init(alloc)
+    defer obj.deinit()
+    var symbols = Map(Sym, ObjSymbol).init(alloc)
+    defer symbols.deinit()
+    var pending = List(Pending).init(alloc)
+    defer pending.deinit()
+    for function in functions {
+        let lowered = lowered_function(ctx, &env, function)?
+        add_function(ctx, &mut obj, &mut symbols, &mut pending, &machine, &lowered)?
+    }
+    resolve(ctx, &mut obj, &mut symbols, pending.as_slice())?
+    write_object(ctx, alloc, &obj, &target)
+}
+
+// Names every function of the program and every function it calls.
+fn name_functions(ctx: &Ctx, host: &Host, functions: []&Function, names: &mut Names) Stop!void {
+    let mangler = Mangler.init(ctx, host.pool, host.decls)
+    for function in functions {
+        if function.attrs.export_name is Some(symbol) {
+            names.add_function(function.name, Named { name: symbol, linkage: .Program })?
+            continue
+        }
+        let FnRef.Decl(decl) = fn_target(host, function.name) else {
+            return Err(ctx.unimplemented("the native back end for a generic instance"))
+        }
+        var text = List(u8).init(ctx.alloc())
+        defer text.deinit()
+        mangler.write_fn(&mut text, .Decl(decl))?
+        let symbol = ctx.symbols.intern(text.as_slice())?
+        names.add_function(function.name, Named { name: symbol, linkage: .Program })?
+    }
+    for function in functions { name_callees(ctx, host, function, names)? }
+    Ok()
+}
+
+// The target a function reference value names.
+fn fn_target(host: &Host, value: ValueId) FnRef {
+    match host.pool.value_key(value) {
+        .Fn(named) => named.target,
+        _ => fatal_bug("object: a function reference that is not one"),
+    }
+}
+
+// Names the callees of `function` that have no code: C functions.
+fn name_callees(ctx: &Ctx, host: &Host, function: &Function, names: &mut Names) Stop!void {
+    for id in function.insts().iter() {
+        let .Call(call) = function.inst(id) else { continue }
+        let .Direct(callee) = call.callee else { continue }
+        if names.function(callee) is Some(_) { continue }
+        let FnRef.Decl(decl) = fn_target(host, callee) else {
+            return Err(ctx.unimplemented("the native back end for a generic instance"))
+        }
+        let symbol = host.decls.segment(decl).name
+        names.add_function(callee, Named { name: symbol, linkage: .Foreign })?
+    }
+    Ok()
+}
+
+// `function` as LIR; every obligation traps and every deferred group runs (see the module's
+// comment).
+fn lowered_function(ctx: &Ctx, env: &Env, function: &Function) Stop!LirFunction {
+    defer let proofs = Proofs.init(ctx.alloc(), function, Proof.Traps)?
+    defer let defers = Defers.init(ctx.alloc(), function, Decision.Run)?
+    let made = lower(ctx, env, function, &proofs, &defers)?
+    let (lir, traps, data) = made.into_parts()
+    defer traps.deinit()
+    defer data.deinit()
+    if traps.len() > 0 {
+        lir.deinit()
+        return Err(ctx.unimplemented("trap messages in the native back end"))
+    }
+    if data.len() > 0 {
+        lir.deinit()
+        return Err(ctx.unimplemented("data objects of lowered functions"))
+    }
+    Ok(lir)
+}
+
+// A relocation waiting for every symbol to exist.
+const Pending = struct {
+    at: u64,
+    kind: RelocKind,
+    name: Sym,
+    addend: i64,
+    // The target is the linker's: referenced hidden.
+    hidden: bool,
+}
+
+// Compiles `lir`, appends its code with a global symbol, and keeps its relocations for `resolve`.
+fn add_function(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    symbols: &mut Map(Sym, ObjSymbol),
+    pending: &mut List(Pending),
+    machine: &X86,
+    lir: &LirFunction,
+) Stop!void {
+    let code = compile(X86, ctx, lir, machine)?
+    defer code.deinit()
+    let base = obj.append(ctx, .Code, code.code.as_slice(), CODE_ALIGN)?
+    let id = obj.add_symbol(ctx, SymbolDef {
+        name: ctx.symbols.text(lir.name),
+        place: Some(Place { section: .Code, offset: base }),
+        size: code.code.len() as u64,
+        binding: .Global,
+        kind: .Function,
+    })?
+    _ = symbols.insert(lir.name, id)?
+    for r in code.relocs.as_slice() {
+        let (name, hidden) = match r.to {
+            .Symbol(symbol) => {
+                let named = code.symbols.get(symbol.raw() as usize)
+                    ?? return Err(ctx.bug("object: a relocation to a symbol the function lacks"))
+                (named.name, named.linkage == .Linker)
+            },
+            .TrapRoutine => (ctx.symbols.intern(TRAP_ROUTINE)?, false),
+        }
+        let at = base + r.offset as u64
+        pending.push(Pending { at, kind: r.kind, name, addend: r.addend, hidden })?
+    }
+    Ok()
+}
+
+// Records every relocation; a name the object does not define becomes an undefined global
+// symbol, for the C library.
+fn resolve(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    symbols: &mut Map(Sym, ObjSymbol),
+    pending: []Pending,
+) Stop!void {
+    for p in pending {
+        let id = match symbols.get(&p.name) {
+            Some(id) => *id,
+            None => {
+                let visibility: Visibility = if p.hidden { .Hidden } else { .Default }
+                let id = obj.add_symbol(ctx, SymbolDef {
+                    name: ctx.symbols.text(p.name),
+                    visibility
+                })?
+                _ = symbols.insert(p.name, id)?
+                id
+            },
+        }
+        obj.add_reloc(ctx, .Code, RelocAt {
+            offset: p.at,
+            kind: p.kind,
+            to: .Symbol(id),
+            addend: p.addend
+        })?
+    }
+    Ok()
+}
