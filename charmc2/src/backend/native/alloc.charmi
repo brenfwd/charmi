@@ -19,7 +19,10 @@
 //      other use is in its register or is reloaded; `RegOrStack` takes the spill slot.
 //    - Temps, then results: the registers of uses that die here are freed first (unless the
 //      results are written early), so a result may take one; a tied result takes the register of
-//      its use when that use dies, or gets a fresh register and a copy of it.
+//      its use when that use dies, or gets a fresh register and a copy of it.  A call's stack
+//      result takes no register: its place in `out` serves as its spill slot, so it is reloaded
+//      on demand like a spilled value, until the next call, which writes `out`: before it, each
+//      such value still to be read is copied to a spill slot of its own.
 //    - A register is taken from the free ones in the allocation order, callee-saved ones first
 //      for a value that lives past a call and last for the others; when none is free, the value
 //      whose next use is furthest is evicted.
@@ -95,6 +98,8 @@ pub(package) const RegAlloc = struct {
     copies: RegSet,
     temps: RegSet,
     drop_after: RegSet,
+    // The values of the block whose memory copy is a call's stack result in `out`.
+    in_out: List(VReg),
     // The spill area: where it starts from the stack pointer, the bytes the block uses, the most
     // any block used.
     spill_base: u32,
@@ -140,6 +145,7 @@ pub(package) const RegAlloc = struct {
             copies: RegSet.empty(),
             temps: RegSet.empty(),
             drop_after: RegSet.empty(),
+            in_out: List(VReg).init(alloc),
             spill_base,
             spill_used: 0,
             spill_top: 0,
@@ -191,6 +197,7 @@ pub(package) const RegAlloc = struct {
             copies: _,
             temps: _,
             drop_after: _,
+            in_out,
             spill_base: _,
             spill_used: _,
             spill_top: _,
@@ -210,6 +217,7 @@ pub(package) const RegAlloc = struct {
         def_regs.deinit()
         def_next.deinit()
         cons.deinit()
+        in_out.deinit()
     }
 
     /// The callee-saved registers of the function's convention that the body wrote.
@@ -230,6 +238,7 @@ pub(package) const RegAlloc = struct {
         self.holder = [None] ** 64
         self.free = self.banks[0].join(self.banks[1])
         self.spill_used = 0
+        self.in_out.clear()
         for at in 0..run.len as usize {
             let id = run.get(at.truncate(u32)) ?? break
             let inst = f.inst(id)
@@ -320,6 +329,7 @@ pub(package) const RegAlloc = struct {
         let (ub, ue) = self.use_range(at)
         let (db, de) = self.def_range(at)
         self.constrain(M, m, ctx, f, inst, ue - ub, de - db)?
+        if inst is .Call(_) { self.empty_out(M, m, ctx, e, f)? }
         self.evacuate(M, m, ctx, e, f, at, ub, ue)?
         self.place_uses(M, m, ctx, e, f, at, ub, ue)?
         self.take_temps(M, m, ctx, e, f)?
@@ -373,7 +383,7 @@ pub(package) const RegAlloc = struct {
                     self.cons.set_use(first + k, part_use(ctx, regs, arg.part, false)?)
                 }
                 for (k, result) in call.results.enumerate() {
-                    self.cons.set_def(k, part_def(ctx, regs, result.part, true)?)
+                    self.cons.set_def(k, result_def(ctx, regs, result.part)?)
                 }
                 self.cons.clobber(allocatable.minus(regs.callee_saved))
                 self.calls = true
@@ -450,6 +460,34 @@ pub(package) const RegAlloc = struct {
             regs = regs.without(r)
             self.wanted[r.raw() as usize & 63] = None
         }
+    }
+
+    // Before a call, which writes `out`: a value read from there that is also in a register
+    // loses its copy in `out` (an eviction stores it to a slot of its own), and one that is only
+    // there is copied to a spill slot through a register it borrows.
+    fn empty_out(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+    ) Stop!void {
+        for i in 0..self.in_out.len() {
+            let v = *(self.in_out.get(i) ?? continue)
+            if self.home_of(v) is Some(_) { self.set_spill(v, None) }
+        }
+        while self.in_out.pop() is Some(v) {
+            let Some(offset) = self.spill_of(v) else { continue }
+            self.set_spill(v, None)
+            if get_u32(&self.next_use, ix(v)) == NONE { continue }
+            let class = f.class_of(v)
+            let r = self.take(M, m, ctx, e, f, Bank.from(class), self.locked(), false)?
+            m.reload(&mut e.sink, class, r, offset)?
+            self.written = self.written.with(r)
+            self.spill_value(M, m, e, f, v, r)?
+        }
+        Ok()
     }
 
     // Moves `w` out of `r` to a free register, or, when none is free and the instruction does
@@ -645,6 +683,9 @@ pub(package) const RegAlloc = struct {
             }
         }
         for j in db..de {
+            if self.cons.def_at(j - db) is .Out(offset) { self.leave_in_out(j, offset)? }
+        }
+        for j in db..de {
             if not (self.cons.def_at(j - db) is .Reg) { continue }
             let d = self.def_value(j)
             var avoid = self.busy.join(self.locked())
@@ -694,6 +735,15 @@ pub(package) const RegAlloc = struct {
         m.move(&mut e.sink, class, r, source)?
         set_loc(&mut e.uses, k, .Reg(r))
         self.claim(e, j - self.def_start(at), d, r)
+        Ok()
+    }
+
+    // Result `j` stays in `out` at `offset`, which is its spill slot until the next call.
+    fn leave_in_out(self: &mut RegAlloc, j: usize, offset: u32) Stop!void {
+        if *(self.def_next.get(j) ?? &NONE) == NONE { return Ok() }
+        let d = self.def_value(j)
+        self.set_spill(d, Some(offset.bit_cast(i32)))
+        self.in_out.push(d)?
         Ok()
     }
 
@@ -797,7 +847,7 @@ pub(package) const RegAlloc = struct {
         let offset = (self.spill_base + self.spill_used).truncate(i32)
         self.spill_used += SPILL_BYTES
         if self.spill_used > self.spill_top { self.spill_top = self.spill_used }
-        if self.spill.get_mut(ix(w)) is Some(at) { *at = Some(offset) }
+        self.set_spill(w, Some(offset))
         m.spill(&mut e.sink, f.class_of(w), offset, r)
     }
 
@@ -876,6 +926,10 @@ pub(package) const RegAlloc = struct {
     }
 
     fn spill_of(self: &RegAlloc, v: VReg) ?i32 { *(self.spill.get(ix(v)) ?? &None) }
+
+    fn set_spill(self: &mut RegAlloc, v: VReg, offset: ?i32) {
+        if self.spill.get_mut(ix(v)) is Some(at) { *at = offset }
+    }
 }
 
 // True for the instructions after which no caller-saved register keeps its value.
@@ -901,6 +955,12 @@ fn part_use(ctx: &Ctx, regs: &ConvRegs, part: Part, results: bool) Stop!Use {
     }
     let r = found ?? return Err(ctx.bug("native: a part the convention has no register for"))
     Ok(.Fixed(*r))
+}
+
+// The constraint of a result part of a call: a stack part stays in `out`.
+fn result_def(ctx: &Ctx, regs: &ConvRegs, part: Part) Stop!Def {
+    if part is .Stack(offset) { return Ok(.Out(offset)) }
+    part_def(ctx, regs, part, true)
 }
 
 // The constraint of a result part of a call (`results`) or of a parameter part.
