@@ -15,13 +15,8 @@
 
 import base.ctx.Ctx
 import base.stop.Stop
-import base.sym.Sym
-import types.facts.Capture
-import types.facts.Case
-import types.facts.ClosureShape
 import types.facts.Declared
 import types.facts.DistinctShape
-import types.facts.EnumShape
 import types.facts.Field
 import types.facts.Marks
 import types.facts.Nominals
@@ -31,7 +26,6 @@ import types.key.BOOL
 import types.key.DynKey
 import types.key.DynMode
 import types.key.F32
-import types.key.FnKey
 import types.key.NEVER
 import types.key.SELF
 import types.key.TYPE
@@ -283,8 +277,6 @@ const Sample = struct {
     ctx: &Ctx,
     table: &mut Table,
     rows: &mut List(Row),
-    // The name every field, case and capture has: no question depends on names.
-    part: Sym,
 
     fn row(self: &mut Sample, name: []u8, ty: TypeId, want: []u8) Stop!void {
         self.rows.push(Row { name, ty, want })?
@@ -293,16 +285,10 @@ const Sample = struct {
 
     // Gives the struct `ty` its fields.
     fn fields(self: &mut Sample, ty: TypeId, types: []TypeId, marks: Marks) Stop!void {
-        defer var fields = List(Field).init(self.ctx.alloc())
-        for field in types { fields.push(Field { name: self.part, ty: field })? }
-        self.table.define(
-            ty,
-            .Struct(StructShape { fields: fields.as_slice(), repr: .Auto }),
-            marks,
-        )
+        self.kit.define_struct(self.ctx, self.table, ty, types, .Auto, marks)
     }
 
-    // A struct with fields of `types`, declared at `app.t::NAME`.
+    // A struct with fields of `types`, declared at `path`.
     fn structure(self: &mut Sample, path: []u8, types: []TypeId, marks: Marks) Stop!TypeId {
         let ty = self.kit.nominal(self.ctx, .Struct, path)?
         self.fields(ty, types, marks)?
@@ -319,36 +305,21 @@ const Sample = struct {
     // An enum with one case per entry of `payloads`.
     fn enumeration(self: &mut Sample, path: []u8, payloads: []?TypeId) Stop!TypeId {
         let ty = self.kit.nominal(self.ctx, .Enum, path)?
-        defer var cases = List(Case).init(self.ctx.alloc())
-        for payload in payloads { cases.push(Case { name: self.part, payload, number: None })? }
-        let shape = EnumShape { cases: cases.as_slice(), tag: None, repr_c: false }
-        self.table.define(ty, .Enum(shape), Marks.PLAIN)?
+        self.kit.define_enum(self.ctx, self.table, ty, payloads, None)?
         Ok(ty)
     }
 
     // The type of a closure that stores `stored`, and its row.
     fn closure(self: &mut Sample, path: []u8, stored: []TypeId, want: []u8) Stop!TypeId {
         let ty = self.kit.nominal(self.ctx, .Closure, path)?
-        defer var captures = List(Capture).init(self.ctx.alloc())
-        for capture in stored {
-            captures.push(Capture { name: self.part, ty: capture, mode: .Move })?
-        }
-        let call = self.function()?
-        let shape = ClosureShape { captures: captures.as_slice(), call }
-        self.table.define(ty, .Closure(shape), Marks.PLAIN)?
+        self.kit.define_closure(self.ctx, self.table, ty, stored)?
         self.row(path, ty, want)?
         Ok(ty)
     }
 
-    // `fn() void`.
-    fn function(self: &Sample) Stop!TypeId {
-        let key = FnKey { params: &[], result: VOID, conv: .Charmi }
-        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Fn(key))
-    }
+    fn function(self: &Sample) Stop!TypeId { self.kit.function(self.ctx) }
 
-    fn tuple(self: &Sample, elems: []TypeId) Stop!TypeId {
-        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Tuple(elems))
-    }
+    fn tuple(self: &Sample, elems: []TypeId) Stop!TypeId { self.kit.tuple(self.ctx, elems) }
 
     // A view of the interface `app.t::NAME`.
     fn view(self: &mut Sample, path: []u8, mode: DynMode) Stop!TypeId {
@@ -419,7 +390,7 @@ fn nominal_rows(s: &mut Sample) Stop!void {
     s.row("(View, u8)", s.tuple(&[view, U8])?, "--csy-")?
     s.row("?Empty", pool.option_of(empty)?, "--csy-")?
     let failure = s.kit.nominal(s.ctx, .ErrorSet, "app.t::Failure")?
-    s.table.define(failure, .ErrorSet(&[s.part]), Marks.PLAIN)?
+    s.table.define(failure, .ErrorSet(&[s.kit.sym("NotFound")?]), Marks.PLAIN)?
     s.row("Failure", failure, "--csy-")?
     s.row("Failure!Lin", pool.error_union(failure, owned)?, "l--sy-")?
     s.row("Failure!void", pool.error_union(failure, VOID)?, "--csy-")?
@@ -442,14 +413,10 @@ fn thread_rows(s: &mut Sample) Stop!void {
     _ = s.plain("app.t::PtrS", &[raw], "--c---")?
     _ = s.plain("app.t::PtrMutS", &[pool.ptr_to(U8, true)?], "--c---")?
     let bits = s.kit.nominal(s.ctx, .Union, "app.t::Bits")?
-    s.table.define(
-        bits,
-        .Union(&[Field { name: s.part, ty: U32 }, Field { name: s.part, ty: raw }]),
-        Marks.PLAIN,
-    )?
+    s.kit.define_union(s.ctx, s.table, bits, &[U32, raw])?
     s.row("Bits", bits, "--c---")?
     let nowhere = s.kit.nominal(s.ctx, .Union, "app.t::Nowhere")?
-    s.table.define(nowhere, .Union(&[Field { name: s.part, ty: VOID }]), Marks.PLAIN)?
+    s.kit.define_union(s.ctx, s.table, nowhere, &[VOID])?
     s.row("Nowhere", nowhere, "--csyz")?
     let not_send = s.structure("app.t::NotSend", &[U32], marks(false, .No, .No))?
     let not_sync = s.structure("app.t::NotSync", &[U32], marks(false, .Computed, .No))?
@@ -517,7 +484,7 @@ fn closure_and_cycle_rows(s: &mut Sample) Stop!void {
 }
 
 fn build_rows(kit: &Kit, ctx: &Ctx, table: &mut Table, rows: &mut List(Row)) Stop!void {
-    var sample = Sample { kit, ctx, table, rows, part: kit.sym("part")? }
+    var sample = Sample { kit, ctx, table, rows }
     structural_rows(&mut sample)?
     nominal_rows(&mut sample)?
     thread_rows(&mut sample)?

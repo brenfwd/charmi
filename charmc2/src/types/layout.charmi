@@ -1,0 +1,1507 @@
+// types.layout: where the bytes of a type are on a target.
+//
+// Exports, each imported by name (`import types.layout.Layouts`): `Layouts` (`layout`), its
+// answer `Sized` and `Layout` with `Parts` (`Fields`, `Elements`, `Tagged`, `VectorParts`) and
+// `Niche`; `MAX_BYTES`.
+//
+// The rules are section 10.4 of the specification and, for `@repr`, 10.2; where a program can
+// observe a choice the specification leaves open (the order of a struct's fields, through
+// `f.offset`), the choice is the installed compiler's:
+//
+// - a struct without `@repr` and a closure place their fields by alignment, largest first, fields
+//   of one alignment in declaration order;
+// - a tuple, a `@repr(c)` struct and the payload of a variant with several values place theirs in
+//   declaration order with C's padding; `@repr(c, packed)` leaves the padding out;
+// - an enum is its tag at offset 0 and a payload area at the largest payload alignment; `?T` and
+//   `E!T` are such enums with a `u8` tag, except that `?T` of a type with a niche is the payload
+//   alone;
+// - only references, raw pointers, `extern "c" fn` values (the null pointer) and `distinct` types
+//   that declare one have a niche; an aggregate that holds one of them has none.
+//
+// A layout is computed from the layouts of the parts a type holds by value, without recursion:
+// the parts still unknown are put on a work stack and the type is tried again.  A type that
+// holds itself by value never comes off that stack and is answered `Endless`.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.store.Store
+import base.sym.Sym
+import std.mem
+import std.str
+import std.str.parse
+import std.testing
+import targets.prim.Prim
+import targets.prim.SizeAlign
+import targets.target.Target
+import types.classify.Types
+import types.facts.DistinctShape
+import types.facts.EnumShape
+import types.facts.InterfaceShape
+import types.facts.Marks
+import types.facts.Repr
+import types.facts.Table
+import types.key.ArrayKey
+import types.key.BOOL
+import types.key.COMPTIME_INT
+import types.key.DynKey
+import types.key.DynMode
+import types.key.ErrorUnionKey
+import types.key.F32
+import types.key.F64
+import types.key.FloatKind
+import types.key.FnKey
+import types.key.I128
+import types.key.I16
+import types.key.I32
+import types.key.I64
+import types.key.I8
+import types.key.ISIZE
+import types.key.IntKind
+import types.key.IntValue
+import types.key.NEVER
+import types.key.NominalKind
+import types.key.RangeKey
+import types.key.SELF
+import types.key.TYPE
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.U128
+import types.key.U16
+import types.key.U32
+import types.key.U64
+import types.key.U8
+import types.key.USIZE
+import types.key.VOID
+import types.key.ValueId
+import types.key.VectorKey
+import types.kit.Kit
+
+/// The largest size a type may have: its size in bits fits 64 bits.
+pub const MAX_BYTES: u64 = (1 << 61) - 1
+
+/// A bit pattern that no value of a type has, which an enclosing `?T` uses for `None` (3,
+/// "Niches"; 10.4).
+pub const Niche = struct {
+    /// Where the scalar that has the pattern is, in bytes from the start of the type.
+    pub offset: u64,
+    /// The scalar's size in bytes.
+    pub bytes: u32,
+    /// The pattern, zero-extended: 0 for a pointer, the declared value for a `distinct` type.
+    pub value: u128,
+}
+
+/// The lanes of a vector.
+pub const VectorParts = struct {
+    pub lane: Prim,
+    pub lanes: u32,
+}
+
+/// The fields of a struct, tuple, closure or union, and the words of the built-in aggregates: a
+/// slice is its pointer and its length; `dyn I` and `dyn &I` are the value's pointer and the
+/// method table's; `linear dyn I` is the box's pointer, the allocator that owns the box and the
+/// table's pointer.
+pub const Fields = struct {
+    /// The offset of each field, indexed as the fields are declared.
+    pub offsets: []u64,
+    /// The declaration indexes of the fields in memory order: lowest offset first, and fields
+    /// at one offset (zero-sized ones, the members of a union) in the order they were placed.
+    pub order: []u32,
+}
+
+/// The elements of an array: element `i` is at `i * stride`.
+pub const Elements = struct {
+    pub stride: u64,
+    pub len: u64,
+}
+
+/// An enum, an option or a result that stores a tag: the tag at offset 0, every payload at
+/// `payload`.  The tag holds the variant's index (10.4): `Some` and `Ok` are 0, `None` and `Err`
+/// 1.
+pub const Tagged = struct {
+    /// The tag's type: an unsigned integer.
+    pub tag: TypeId,
+    /// The offset of the payload area.
+    pub payload: u64,
+}
+
+/// What a laid-out type is made of.
+pub const Parts = enum {
+    /// Nothing: `void`, `never`.
+    Empty,
+    /// One machine value: `bool`, an integer, a float, a pointer; a `Range`, a `distinct` type
+    /// and a `@repr(c)` enum are their integer.
+    Scalar(Prim),
+    Vector(VectorParts),
+    Fields(Fields),
+    Array(Elements),
+    Tagged(Tagged),
+    /// `?T` of a type with a niche: the payload at offset 0, and `None` is the niche's pattern.
+    Niched(Niche),
+}
+
+/// The layout of a type on a target.
+pub const Layout = struct {
+    /// Bytes, a multiple of `align`.
+    pub size: u64,
+    /// Bytes, a power of two.
+    pub align: u32,
+    /// The pattern an enclosing option may use for `None`.
+    pub niche: ?Niche,
+    pub parts: Parts,
+}
+
+/// The answer of `Layouts.layout`.  The two failures are the program's: the caller reports them.
+pub const Sized = enum {
+    Fits(Layout),
+    /// The type is larger than `MAX_BYTES`: its size in bytes, `u128.MAX` when that does not fit.
+    TooLarge(u128),
+    /// The type holds itself by value.
+    Endless,
+}
+
+// What a type contributes to the type that holds it.
+const Measure = struct {
+    size: u128,
+    align: u32,
+    niche: ?Niche,
+}
+
+// The parts of a type whose layout is being computed: `Parts` before its slices are kept.
+const Shape = enum {
+    Empty,
+    Scalar(Prim),
+    Vector(VectorParts),
+    // The offsets and the order are in `Work`.
+    Fields,
+    // The stride and the length.
+    Array(u128, u64),
+    // The tag's type and the payload's offset.
+    Tagged(TypeId, u128),
+    Niched(Niche),
+}
+
+// A layout whose size may still be too large.
+const Draft = struct {
+    size: u128,
+    align: u32,
+    niche: ?Niche,
+    shape: Shape,
+
+    const EMPTY: Draft = Draft { size: 0, align: 1, niche: None, shape: .Empty }
+
+    fn measure(self: &Draft) Measure {
+        Measure { size: self.size, align: self.align, niche: self.niche }
+    }
+
+    // The size and alignment of a draft that is a scalar.
+    fn size_align(self: &Draft) SizeAlign {
+        SizeAlign { size: self.size.truncate(u32), align: self.align }
+    }
+}
+
+// The state of one layout computation.
+const Work = struct {
+    // The types measured so far.
+    done: Map(TypeId, Measure),
+    // The types that waited for a part at least once.
+    expanded: Set(TypeId),
+    // The parts the type being drafted needs and `done` lacks.
+    missing: List(TypeId),
+    // The measures of the fields being placed, in declaration order.
+    parts: List(Measure),
+    // The offsets of the fields of the type being drafted, in declaration order.
+    offsets: List(u128),
+    // Their declaration indexes in memory order.
+    order: List(u32),
+
+    fn init(alloc: Allocator) Work {
+        Work {
+            done: Map(TypeId, Measure).init(alloc),
+            expanded: Set(TypeId).init(alloc),
+            missing: List(TypeId).init(alloc),
+            parts: List(Measure).init(alloc),
+            offsets: List(u128).init(alloc),
+            order: List(u32).init(alloc),
+        }
+    }
+
+    // Forgets the fields of the type drafted before.
+    fn restart(self: &mut Work) void {
+        self.missing.clear()
+        self.parts.clear()
+        self.offsets.clear()
+        self.order.clear()
+    }
+
+    // Places `parts` one after the other in declaration order: with C's padding, or `packed`.
+    fn place_in_order(self: &mut Work, packed: bool) Stop!Draft {
+        var end: u128 = 0
+        var align: u32 = 1
+        for (index, part) in self.parts.as_slice().enumerate() {
+            let part_align = if packed { 1 } else { part.align }
+            let at = align_up(end, part_align)
+            self.offsets.push(at)?
+            self.order.push(index.truncate(u32))?
+            end = at.saturating_add(part.size)
+            align = align.max(part_align)
+        }
+        Ok(Draft { size: align_up(end, align), align, niche: None, shape: .Fields })
+    }
+
+    // Places `parts` by alignment, largest first, and in declaration order within one alignment.
+    fn place_by_alignment(self: &mut Work, largest: u32) Stop!Draft {
+        for _ in self.parts { self.offsets.push(0)? }
+        var end: u128 = 0
+        var align: u32 = 1
+        var class = largest
+        while class >= 1 {
+            for (index, part) in self.parts.as_slice().enumerate() {
+                if part.align != class { continue }
+                if self.offsets.get_mut(index) is Some(offset) { *offset = end }
+                self.order.push(index.truncate(u32))?
+                end = end.saturating_add(part.size)
+                align = align.max(class)
+            }
+            class /= 2
+        }
+        Ok(Draft { size: align_up(end, align), align, niche: None, shape: .Fields })
+    }
+
+    // Places every one of `parts` at offset 0: a union.
+    fn place_overlaid(self: &mut Work) Stop!Draft {
+        var size: u128 = 0
+        var align: u32 = 1
+        for (index, part) in self.parts.as_slice().enumerate() {
+            self.offsets.push(0)?
+            self.order.push(index.truncate(u32))?
+            size = size.max(part.size)
+            align = align.max(part.align)
+        }
+        Ok(Draft { size: align_up(size, align), align, niche: None, shape: .Fields })
+    }
+
+    // An enum whose tag is `tag` and whose payloads are `parts`.
+    fn tagged(self: &Work, tag: TypeId, tag_size: SizeAlign) Draft {
+        var payload_size: u128 = 0
+        var payload_align: u32 = 1
+        for part in self.parts {
+            payload_size = payload_size.max(part.size)
+            payload_align = payload_align.max(part.align)
+        }
+        let payload = align_up(tag_size.size as u128, payload_align)
+        let align = tag_size.align.max(payload_align)
+        Draft {
+            size: align_up(payload.saturating_add(payload_size), align),
+            align,
+            niche: None,
+            shape: .Tagged(tag, payload),
+        }
+    }
+}
+
+// `size` rounded up to a multiple of `align`, a power of two.
+fn align_up(size: u128, align: u32) u128 {
+    let mask = (align as u128) - 1
+    size.saturating_add(mask) & ~mask
+}
+
+fn int_prim(kind: IntKind) Prim {
+    match kind {
+        .I8 | .U8 => .I8,
+        .I16 | .U16 => .I16,
+        .I32 | .U32 => .I32,
+        .I64 | .U64 => .I64,
+        .I128 | .U128 => .I128,
+        .Isize | .Usize => .Usize,
+    }
+}
+
+fn float_prim(kind: FloatKind) Prim {
+    match kind {
+        .F32 => .F32,
+        .F64 => .F64,
+    }
+}
+
+// The primitive of `bool`, an integer or a float; `None` for every other type.
+fn number_prim(key: TypeKey) ?Prim {
+    match key {
+        .Bool => Some(.Bool),
+        .Int(kind) => Some(int_prim(kind)),
+        .Float(kind) => Some(float_prim(kind)),
+        .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => None,
+        .Ref(_) | .Ptr(_) | .Slice(_) | .Array(_) | .Tuple(_) | .Option(_) | .ErrorUnion(_) => None,
+        .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) => None,
+    }
+}
+
+// The tag of an enum of `cases` variants that declares none: the smallest unsigned integer that
+// numbers them (3, "Enums").
+fn tag_for(cases: usize) TypeId {
+    if cases <= 0x100 {
+        U8
+    } else if cases <= 0x1_0000 {
+        U16
+    } else {
+        U32
+    }
+}
+
+/// The layouts of a session's types on one target.  Nothing is kept between two questions except
+/// the slices of the answers, which live in `store`: the caller keeps the answers (they are query
+/// results in `sema/`).
+pub const Layouts = struct {
+    pub types: Types,
+    pub target: &Target,
+    pub store: &Store,
+
+    /// The layouts of `types` on `target`; the slices of an answer are kept in `store`.
+    pub fn init(types: Types, target: &Target, store: &Store) Layouts {
+        Layouts { types, target, store }
+    }
+
+    /// The layout of `ty`: size, alignment, the offsets of its fields or the place of its tag,
+    /// and its niche (10.4; 10.2 "`@repr`"; 3, "Enums" and "Niches").  A type without a
+    /// layout (a compile-time-only type, an interface, an opaque type, `Self`) is a `Bug`.
+    pub fn layout(self: &Layouts, ctx: &Ctx, ty: TypeId) Stop!Sized {
+        defer var work = Work.init(ctx.alloc())
+        let Some(draft) = self.settle(ctx, &mut work, ty)? else { return Ok(.Endless) }
+        if draft.size > (MAX_BYTES as u128) { return Ok(.TooLarge(draft.size)) }
+        Ok(.Fits(Layout {
+            size: draft.size.truncate(u64),
+            align: draft.align,
+            niche: draft.niche,
+            parts: self.keep_parts(ctx, &work, draft.shape)?,
+        }))
+    }
+
+    // The parts of a draft that fits, its slices kept.
+    fn keep_parts(self: &Layouts, ctx: &Ctx, work: &Work, shape: Shape) Stop!Parts {
+        Ok(
+            match shape {
+                .Empty => .Empty,
+                .Scalar(prim) => .Scalar(prim),
+                .Vector(vector) => .Vector(vector),
+                .Fields => {
+                    defer var offsets = List(u64).init(ctx.alloc())
+                    for offset in work.offsets { offsets.push(offset.truncate(u64))? }
+                    Parts.Fields(Fields {
+                        offsets: self.store.keep(u64, offsets.as_slice())?,
+                        order: self.store.keep(u32, work.order.as_slice())?,
+                    })
+                },
+                .Array(stride, len) => .Array(Elements { stride: stride.truncate(u64), len }),
+                .Tagged(tag, payload) => .Tagged(Tagged { tag, payload: payload.truncate(u64) }),
+                .Niched(niche) => .Niched(niche),
+            },
+        )
+    }
+
+    // The draft of `ty`, with its fields in `work`; `None` when `ty` holds itself by value.
+    fn settle(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!?Draft {
+        defer var stack = List(TypeId).init(ctx.alloc())
+        stack.push(ty)?
+        loop {
+            ctx.check()?
+            let top = *(stack.last() ?? return Err(ctx.bug("layout: the work stack ran out")))
+            if stack.len() > 1 and work.done.contains(&top) {
+                _ = stack.pop()
+                continue
+            }
+            work.restart()
+            let draft = self.draft(ctx, work, top)?
+            if work.missing.is_empty() {
+                _ = work.done.insert(top, draft.measure())?
+                if stack.len() == 1 { return Ok(Some(draft)) }
+                _ = stack.pop()
+                continue
+            }
+            _ = work.expanded.insert(top)?
+            for part in work.missing {
+                if work.expanded.contains(&part) { return Ok(None) }
+                stack.push(part)?
+            }
+        }
+    }
+
+    // What `ty` contributes to a type that holds it; when that is not known yet, `ty` joins
+    // `work.missing` and the answer is a placeholder.
+    fn known(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!Measure {
+        if self.leaf(ctx, self.types.pool.type_key(ty))? is Some(draft) {
+            return Ok(draft.measure())
+        }
+        if work.done.get(&ty) is Some(measure) { return Ok(*measure) }
+        work.missing.push(ty)?
+        Ok(Draft.EMPTY.measure())
+    }
+
+    // Measures the parts `types` into `work.parts`.
+    fn measure_parts(self: &Layouts, ctx: &Ctx, work: &mut Work, types: []TypeId) Stop!void {
+        for ty in types {
+            let part = self.known(ctx, work, ty)?
+            work.parts.push(part)?
+        }
+        Ok()
+    }
+
+    // The draft of `ty` from what `work.done` knows of its parts.
+    fn draft(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!Draft {
+        let key = self.types.pool.type_key(ty)
+        if self.leaf(ctx, key)? is Some(draft) {
+            self.place_words(work, key)?
+            return Ok(draft)
+        }
+        match key {
+            .Array(array) => self.array(ctx, work, array),
+            .Tuple(elems) => {
+                self.measure_parts(ctx, work, elems)?
+                work.place_in_order(false)
+            },
+            .Option(of) => self.option(ctx, work, of),
+            .ErrorUnion(result) => self.result(ctx, work, result),
+            .Range(range) => self.same_as(ctx, range.of),
+            .Nominal(_) => self.nominal(ctx, work, ty),
+            .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => {
+                Err(ctx.bug("layout: a compile-time-only type has no layout"))
+            },
+            .Void | .Never | .Bool | .Int(_) | .Float(_) | .Ref(_) | .Ptr(_) | .Slice(_) => {
+                Err(ctx.bug("layout: a type without parts was not laid out as one"))
+            },
+            .Fn(_) | .Vector(_) | .Dyn(_) => {
+                Err(ctx.bug("layout: a type without parts was not laid out as one"))
+            },
+        }
+    }
+
+    // The layout of a type whose key says everything: one that holds no other type by value.
+    // `None` for the others.  The words of a slice or a view are placed by `place_words`.
+    fn leaf(self: &Layouts, ctx: &Ctx, key: TypeKey) Stop!?Draft {
+        Ok(
+            Some(
+                match key {
+                    .Void | .Never => Draft.EMPTY,
+                    .Bool => self.scalar(.Bool),
+                    .Int(kind) => self.scalar(int_prim(kind)),
+                    .Float(kind) => self.scalar(float_prim(kind)),
+                    .Ref(_) | .Ptr(_) => self.pointer(true),
+                    .Fn(function) => self.pointer(function.conv == .C),
+                    .Vector(vector) => self.vector(ctx, vector)?,
+                    .Slice(_) => self.words(1, self.target.usize_bytes()),
+                    .Dyn(view) => match view.mode {
+                        .Shared | .Exclusive => self.words(2, 0),
+                        // The allocator is a view and a depth byte: three words (10.4, "std's own types").
+                        .Linear => self.words(5, 0),
+                    },
+                    .Array(_) |
+                        .Tuple(_) |
+                        .Option(_) |
+                        .ErrorUnion(_) |
+                        .Range(_) |
+                        .Nominal(_) => {
+                        return Ok(None)
+                    },
+                    .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => return Ok(None),
+                },
+            ),
+        )
+    }
+
+    fn scalar(self: &Layouts, prim: Prim) Draft {
+        let size = self.target.prim_layout(prim)
+        Draft { size: size.size as u128, align: size.align, niche: None, shape: .Scalar(prim) }
+    }
+
+    // A pointer; the null pointer is its niche when `nullable_in_option`.
+    fn pointer(self: &Layouts, nullable_in_option: bool) Draft {
+        var draft = self.scalar(.Ptr)
+        if nullable_in_option {
+            draft.niche = Some(Niche { offset: 0, bytes: self.target.pointer_bytes(), value: 0 })
+        }
+        draft
+    }
+
+    // `pointers` pointers and then, when `integer` is not 0, an integer of that many bytes at
+    // its alignment.
+    fn words(self: &Layouts, pointers: u32, integer: u32) Draft {
+        let word = self.target.pointer_bytes()
+        let align = word.max(integer)
+        let end = align_up((pointers * word) as u128, align).saturating_add(integer as u128)
+        Draft { size: align_up(end, align), align, niche: None, shape: .Fields }
+    }
+
+    // The offsets of the words of a slice or a view; nothing for another leaf.
+    fn place_words(self: &Layouts, work: &mut Work, key: TypeKey) Stop!void {
+        let word = self.target.pointer_bytes() as u128
+        let offsets: []u128 = match key {
+            .Slice(_) => &[0, align_up(word, self.target.usize_bytes())],
+            .Dyn(view) => match view.mode {
+                .Shared | .Exclusive => &[0, word],
+                .Linear => &[0, word, 4 * word],
+            },
+            .Void | .Never | .Bool | .Int(_) | .Float(_) | .Ref(_) | .Ptr(_) | .Fn(_) => &[],
+            .Vector(_) | .Array(_) | .Tuple(_) | .Option(_) | .ErrorUnion(_) | .Range(_) => &[],
+            .Nominal(_) | .Type | .ComptimeInt | .ComptimeFloat | .Code(_) | .SelfType => &[],
+        }
+        for (index, offset) in offsets.enumerate() {
+            work.offsets.push(offset)?
+            work.order.push(index.truncate(u32))?
+        }
+        Ok()
+    }
+
+    fn vector(self: &Layouts, ctx: &Ctx, vector: VectorKey) Stop!Draft {
+        let lane = number_prim(self.types.pool.type_key(vector.of))
+            ?? return Err(ctx.bug("layout: a vector of a type that is no lane"))
+        let lanes = vector.lanes as u32
+        let size = self.target.vector_layout(lane, lanes)
+            ?? return Err(ctx.bug("layout: a vector shape the target has no layout for"))
+        Ok(Draft {
+            size: size.size as u128,
+            align: size.align,
+            niche: None,
+            shape: .Vector(VectorParts { lane, lanes }),
+        })
+    }
+
+    fn array(self: &Layouts, ctx: &Ctx, work: &mut Work, array: ArrayKey) Stop!Draft {
+        let element = self.known(ctx, work, array.of)?
+        Ok(Draft {
+            size: element.size.saturating_mul(array.len as u128),
+            align: element.align,
+            niche: None,
+            shape: .Array(element.size, array.len),
+        })
+    }
+
+    // `?T`: the payload alone when it has a niche, else `{ Some(T), None }` behind a `u8`.
+    fn option(self: &Layouts, ctx: &Ctx, work: &mut Work, of: TypeId) Stop!Draft {
+        let payload = self.known(ctx, work, of)?
+        if payload.niche is Some(niche) {
+            return Ok(Draft {
+                size: payload.size,
+                align: payload.align,
+                niche: None,
+                shape: .Niched(niche)
+            })
+        }
+        work.parts.push(payload)?
+        Ok(work.tagged(U8, self.target.prim_layout(.I8)))
+    }
+
+    // `E!T`: `{ Ok(T), Err(E) }` behind a `u8`.
+    fn result(self: &Layouts, ctx: &Ctx, work: &mut Work, result: ErrorUnionKey) Stop!Draft {
+        self.measure_parts(ctx, work, &[result.ok, result.err])?
+        Ok(work.tagged(U8, self.target.prim_layout(.I8)))
+    }
+
+    // The layout of the integer or float `base`, for a type that has its representation.
+    fn same_as(self: &Layouts, ctx: &Ctx, base: TypeId) Stop!Draft {
+        let prim = number_prim(self.types.pool.type_key(base))
+            ?? return Err(
+                ctx.bug("layout: a representation that is neither an integer nor a float"),
+            )
+        Ok(self.scalar(prim))
+    }
+
+    fn nominal(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!Draft {
+        match self.types.facts.shape(ctx, ty)? {
+            .Struct(shape) => {
+                for field in shape.fields {
+                    let part = self.known(ctx, work, field.ty)?
+                    work.parts.push(part)?
+                }
+                match shape.repr {
+                    .Auto => work.place_by_alignment(self.target.max_align()),
+                    .C => work.place_in_order(false),
+                    .Packed => work.place_in_order(true),
+                }
+            },
+            .Closure(shape) => {
+                for capture in shape.captures {
+                    let part = self.known(ctx, work, capture.ty)?
+                    work.parts.push(part)?
+                }
+                work.place_by_alignment(self.target.max_align())
+            },
+            .Union(members) => {
+                for member in members {
+                    let part = self.known(ctx, work, member.ty)?
+                    work.parts.push(part)?
+                }
+                work.place_overlaid()
+            },
+            .Enum(shape) => self.enumeration(ctx, work, shape),
+            .ErrorSet(names) => {
+                let tag = tag_for(names.len)
+                Ok(work.tagged(tag, self.same_as(ctx, tag)?.size_align()))
+            },
+            .Distinct(shape) => self.distinct(ctx, shape),
+            .Interface(_) => Err(ctx.bug("layout: an interface has no layout; its views have")),
+            .Opaque => Err(ctx.bug("layout: an opaque type has no layout")),
+        }
+    }
+
+    fn enumeration(self: &Layouts, ctx: &Ctx, work: &mut Work, shape: EnumShape) Stop!Draft {
+        let tag = shape.tag ?? tag_for(shape.cases.len)
+        let tag_draft = self.same_as(ctx, tag)?
+        if shape.repr_c {
+            // The discriminant as the declared integer and nothing else (7.2).
+            if shape.tag is None {
+                return Err(ctx.bug("layout: a `@repr(c)` enum without `enum(T)`"))
+            }
+            return Ok(tag_draft)
+        }
+        for case in shape.cases {
+            if case.payload is Some(payload) {
+                let part = self.known(ctx, work, payload)?
+                work.parts.push(part)?
+            }
+        }
+        Ok(work.tagged(tag, tag_draft.size_align()))
+    }
+
+    fn distinct(self: &Layouts, ctx: &Ctx, shape: DistinctShape) Stop!Draft {
+        var draft = self.same_as(ctx, shape.base)?
+        let Some(niche) = shape.niche else { return Ok(draft) }
+        let .Int(value) = self.types.pool.value_key(niche) else {
+            return Err(ctx.bug("layout: a niche that is not an integer value"))
+        }
+        let bytes = draft.size.truncate(u32)
+        // The value is sign-extended to 128 bits: keep the bits the type stores.
+        let stored = if bytes >= 16 {
+            value.bits
+        } else {
+            value.bits & ~u128.MAX.shl_wrapping(bytes * 8)
+        }
+        draft.niche = Some(Niche { offset: 0, bytes, value: stored })
+        Ok(draft)
+    }
+}
+
+// ---- tests ----
+
+// The four targets, in the order of the columns of fixtures/c_layout.tsv.  A test makes them
+// before its pool and store: a `Layouts` borrows its target for as long as those live.
+fn all_targets() [4]Target {
+    [
+        Target.init(.X86_64Linux),
+        Target.init(.Aarch64Linux),
+        Target.init(.Aarch64Macos),
+        Target.init(.Wasm32Wasi),
+    ]
+}
+
+// A row of fixtures/c_layout.tsv: a name, a shape, the C declaration and a layout per target.
+const C_LAYOUTS: []u8 = @embed_file("fixtures/c_layout.tsv")
+const FIRST_LAYOUT_CELL: usize = 3
+
+// A size, an alignment and the offsets of the fields in declaration order.
+const Want = struct {
+    size: u64,
+    align: u32,
+    offsets: []u64,
+}
+
+// The offsets of the fields of `layout`, none for a type without fields.
+fn field_offsets(layout: &Layout) []u64 {
+    match layout.parts {
+        .Fields(fields) => fields.offsets,
+        .Empty | .Scalar(_) | .Vector(_) | .Array(_) | .Tagged(_) | .Niched(_) => &[],
+    }
+}
+
+// Whether `ty` is laid out as `want` by `layouts`.
+fn lays_out(layouts: &Layouts, ctx: &Ctx, ty: TypeId, want: &Want) Stop!bool {
+    let .Fits(layout) = layouts.layout(ctx, ty)? else { return Ok(false) }
+    Ok(
+        layout.size == want.size and
+            layout.align == want.align and
+            field_offsets(&layout) == want.offsets,
+    )
+}
+
+// A line of the fixture that holds no row.
+fn is_comment(line: []u8) bool { line.len == 0 or mem.starts_with(line, "#") }
+
+fn number(text: []u8) ?u64 { u64.try_from(parse.parse_int(text, 10)?) }
+
+// The type a primitive name of the fixture stands for.
+fn primitive(kit: &Kit, name: []u8) Stop!?TypeId {
+    Ok(
+        Some(
+            match name {
+                "bool" => BOOL,
+                "i8" => I8,
+                "u8" => U8,
+                "i16" => I16,
+                "u16" => U16,
+                "i32" => I32,
+                "u32" => U32,
+                "i64" => I64,
+                "u64" => U64,
+                "i128" => I128,
+                "u128" => U128,
+                "usize" => USIZE,
+                "isize" => ISIZE,
+                "f32" => F32,
+                "f64" => F64,
+                "ptr" => kit.pool.ptr_to(VOID, false)?,
+                _ => return Ok(None),
+            },
+        ),
+    )
+}
+
+// What the tests of the C table build: the rows by name, each a type of `table`.
+const CTypes = struct {
+    kit: &Kit,
+    ctx: &Ctx,
+    table: &mut Table,
+    rows: &mut Map([]u8, TypeId),
+
+    // A field of a shape: a primitive or an earlier row, after an optional `[N]`.
+    fn field(self: &CTypes, text: []u8) Stop!TypeId {
+        var len: ?u64 = None
+        var name = text
+        if text.get(0) is Some(first) and *first == b'[' {
+            let close = mem.index_of(text, b']')
+                ?? return Err(self.ctx.bug("c_layout.tsv: `[` without `]`"))
+            len = Some(
+                number(text.slice(1, close) ?? "")
+                    ?? return Err(self.ctx.bug("c_layout.tsv: a length")),
+            )
+            name = text.slice(close + 1, text.len) ?? ""
+        }
+        let element = primitive(self.kit, name)?
+            ?? *(self.rows.get(&name)
+                ?? return Err(self.ctx.bug("c_layout.tsv: an unknown field type")))
+        if len is Some(count) { self.kit.pool.array_of(element, count) } else { Ok(element) }
+    }
+
+    // The nominal type `c.layout::NAME` of `kind`.
+    fn declare(self: &CTypes, kind: NominalKind, name: []u8) Stop!TypeId {
+        defer var path = List(u8).init(self.ctx.alloc())
+        path.extend_from_slice("c.layout::")?
+        path.extend_from_slice(name)?
+        self.kit.nominal(self.ctx, kind, path.as_slice())
+    }
+
+    // The type of the row `name` with the shape `shape`.
+    fn define(self: &mut CTypes, name: []u8, shape: []u8) Stop!TypeId {
+        let ty = self.shaped(name, shape)?
+        _ = self.rows.insert(name, ty)?
+        Ok(ty)
+    }
+
+    fn shaped(self: &mut CTypes, name: []u8, shape: []u8) Stop!TypeId {
+        if primitive(self.kit, shape)? is Some(ty) { return Ok(ty) }
+        let open = mem.index_of(shape, b'{')
+            ?? mem.index_of(shape, b'(')
+            ?? return Err(
+                self.ctx.bug("c_layout.tsv: a shape that is neither a primitive nor braced"),
+            )
+        let kind = shape.slice(0, open) ?? ""
+        let inside = shape.slice(open + 1, shape.len - 1) ?? ""
+        if kind == "enum" {
+            let ty = self.declare(.Enum, name)?
+            let tag = primitive(self.kit, inside)?
+                ?? return Err(self.ctx.bug("c_layout.tsv: a tag type"))
+            let shape = EnumShape { cases: &[], tag: Some(tag), repr_c: true }
+            self.table.define(ty, .Enum(shape), Marks.PLAIN)?
+            return Ok(ty)
+        }
+        defer var fields = List(TypeId).init(self.ctx.alloc())
+        for text in str.split(inside, b',') { if text.len > 0 { fields.push(self.field(text)?)? } }
+        match kind {
+            "struct" | "packed" => {
+                let ty = self.declare(.Struct, name)?
+                let repr: Repr = if kind == "packed" { .Packed } else { .C }
+                self.kit.define_struct(
+                    self.ctx,
+                    self.table,
+                    ty,
+                    fields.as_slice(),
+                    repr,
+                    Marks.PLAIN,
+                )?
+                Ok(ty)
+            },
+            "union" => {
+                let ty = self.declare(.Union, name)?
+                self.kit.define_union(self.ctx, self.table, ty, fields.as_slice())?
+                Ok(ty)
+            },
+            _ => Err(self.ctx.bug("c_layout.tsv: an unknown kind of shape")),
+        }
+    }
+}
+
+// A layout cell: `SIZE ALIGN OFFSETS`, the offsets comma-separated or `-`.
+fn cell(ctx: &Ctx, text: []u8, offsets: &mut List(u64)) Stop!(u64, u32) {
+    var words = str.split(text, b' ')
+    let size = number(words.next() ?? "") ?? return Err(ctx.bug("c_layout.tsv: a size"))
+    let align = number(words.next() ?? "") ?? return Err(ctx.bug("c_layout.tsv: an alignment"))
+    let list = words.next() ?? "-"
+    offsets.clear()
+    if list != "-" {
+        for item in str.split(list, b',') {
+            offsets.push(number(item) ?? return Err(ctx.bug("c_layout.tsv: an offset")))?
+        }
+    }
+    Ok((size, align.truncate(u32)))
+}
+
+// Defines the type of every row of the C table; the types in the order of the rows.
+fn define_c_rows(kit: &Kit, ctx: &Ctx, table: &mut Table, types: &mut List(TypeId)) Stop!void {
+    defer var rows = Map([]u8, TypeId).init(ctx.alloc())
+    var builder = CTypes { kit, ctx, table, rows: &mut rows }
+    for line in str.split(C_LAYOUTS, b'\n') {
+        if is_comment(line) { continue }
+        var cells = str.split(line, b'\t')
+        let name = cells.next() ?? ""
+        let shape = cells.next() ?? return Err(ctx.bug("c_layout.tsv: a row without a shape"))
+        types.push(builder.define(name, shape)?)?
+    }
+    Ok()
+}
+
+// Checks every row of the C table on every target; the name of the first row that differs and
+// the number of rows checked.
+fn first_wrong_c_row(
+    kit: &Kit,
+    ctx: &Ctx,
+    table: &mut Table,
+    store: &Store,
+    targets: &[4]Target,
+) Stop!([]u8, usize) {
+    defer var types = List(TypeId).init(ctx.alloc())
+    define_c_rows(kit, ctx, table, &mut types)?
+    var checked: usize = 0
+    for line in str.split(C_LAYOUTS, b'\n') {
+        if is_comment(line) { continue }
+        var cells = str.split(line, b'\t')
+        let name = cells.next() ?? ""
+        let ty = *(types.get(checked) ?? return Err(ctx.bug("c_layout.tsv: the rows changed")))
+        if not c_row_agrees(kit, ctx, table, store, targets, line, ty)? {
+            return Ok((name, checked))
+        }
+        checked += 1
+    }
+    Ok(("", checked))
+}
+
+// Whether `ty` has, on each target, the layout its row `line` gives.
+fn c_row_agrees(
+    kit: &Kit,
+    ctx: &Ctx,
+    table: &Table,
+    store: &Store,
+    targets: &[4]Target,
+    line: []u8,
+    ty: TypeId,
+) Stop!bool {
+    defer var offsets = List(u64).init(ctx.alloc())
+    defer var cells = List([]u8).init(ctx.alloc())
+    for text in str.split(line, b'\t') { cells.push(text)? }
+    for column in 0..targets.len {
+        let target = &targets[column]
+        let text = *(cells.get(FIRST_LAYOUT_CELL + column)
+            ?? return Err(ctx.bug("c_layout.tsv: a row lacks a target")))
+        let (size, align) = cell(ctx, text, &mut offsets)?
+        let want = Want { size, align, offsets: offsets.as_slice() }
+        let layouts = Layouts.init(Types.init(&kit.pool, table), target, store)
+        if not lays_out(&layouts, ctx, ty, &want)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+test "every `@repr(c)` shape of the C table has C's layout on every target" (alloc: Allocator) {
+    let targets = all_targets()
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let ctx = kit.ctx()
+    let wrong = first_wrong_c_row(&kit, &ctx, &mut table, &store, &targets)
+    let reason = ctx.finish()
+    if reason is Some(why) { return Err(testing.fail(why.what)) }
+    let (name, checked) = wrong?
+    expect name == ""
+    testing.expect_eq(41usize, checked)?
+}
+
+// A type and its layout where pointers are 8 bytes (`wide`: the three 64-bit targets) and where
+// they are 4 (`narrow`: wasm32).  The numbers are the installed compiler's, read through
+// `T.size`, `T.align` and `f.offset` on x86-64, arm64 and wasm32; section 10.4 states the rules.
+// A layout is written as a cell of the C table is: `SIZE ALIGN OFFSETS`.
+const Row = struct {
+    name: []u8,
+    ty: TypeId,
+    wide: []u8,
+    narrow: []u8,
+}
+
+// The integer `bits` of the type `ty`.
+fn int(kit: &Kit, ctx: &Ctx, ty: TypeId, bits: u128) Stop!ValueId {
+    kit.pool.intern_value(ctx, &kit.decls, .Int(IntValue { ty, bits }))
+}
+
+fn vector(kit: &Kit, ctx: &Ctx, lanes: u8, of: TypeId) Stop!TypeId {
+    kit.pool.intern_type(ctx, &kit.decls, .Vector(VectorKey { lanes, of }))
+}
+
+// A view of the interface `l.t::I`.
+fn view(kit: &Kit, ctx: &Ctx, mode: DynMode) Stop!TypeId {
+    let iface = kit.nominal(ctx, .Interface, "l.t::I")?
+    kit.pool.intern_type(ctx, &kit.decls, .Dyn(DynKey { iface, mode }))
+}
+
+// `extern "c" fn() void`.
+fn c_function(kit: &Kit, ctx: &Ctx) Stop!TypeId {
+    let key = FnKey { params: &[], result: VOID, conv: .C }
+    kit.pool.intern_type(ctx, &kit.decls, .Fn(key))
+}
+
+// Defines the nominal types of the table below.  A row names its type by the path it is
+// declared at, so the rows are built without the table.
+const Definer = struct {
+    kit: &Kit,
+    ctx: &Ctx,
+    table: &mut Table,
+
+    // A struct without `@repr` at `path`, with fields of `types`.
+    fn structure(self: &mut Definer, path: []u8, types: []TypeId) Stop!TypeId {
+        let ty = self.kit.nominal(self.ctx, .Struct, path)?
+        self.kit.define_struct(self.ctx, self.table, ty, types, .Auto, Marks.PLAIN)?
+        Ok(ty)
+    }
+
+    // An enum at `path` with one variant per payload and the declared tag type `tag`.
+    fn enumeration(self: &mut Definer, path: []u8, payloads: []?TypeId, tag: ?TypeId) Stop!TypeId {
+        let ty = self.kit.nominal(self.ctx, .Enum, path)?
+        self.kit.define_enum(self.ctx, self.table, ty, payloads, tag)?
+        Ok(ty)
+    }
+
+    // A closure type at `path` that stores `stored`.
+    fn closure(self: &mut Definer, path: []u8, stored: []TypeId) Stop!void {
+        let ty = self.kit.nominal(self.ctx, .Closure, path)?
+        self.kit.define_closure(self.ctx, self.table, ty, stored)
+    }
+
+    // A `distinct` type at `path` over `base`; `niche` is the value no value of it has.
+    fn distinct(self: &mut Definer, path: []u8, base: TypeId, niche: ?u128) Stop!void {
+        let ty = self.kit.nominal(self.ctx, .Distinct, path)?
+        var value: ?ValueId = None
+        if niche is Some(bits) { value = Some(int(self.kit, self.ctx, base, bits)?) }
+        let shape = DistinctShape { base, ops: .Comparison, niche: value, scale: None }
+        self.table.define(ty, .Distinct(shape), Marks.PLAIN)
+    }
+
+    fn structs(self: &mut Definer) Stop!void {
+        let kit = self.kit
+        let pool = &kit.pool
+        let empty = self.structure("l.t::Empty", &[])?
+        _ = self.structure("l.t::S1", &[U8, U64, U16, U32, U8])?
+        _ = self.structure("l.t::S2", &[U8, U8, U32, U8, U16, U64, U16])?
+        _ = self.structure("l.t::S3", &[U16, U8, U16, U8])?
+        _ = self.structure("l.t::S4", &[U8, empty, U32, pool.array_of(U64, 0)?, U8])?
+        let slice = pool.slice_of(U8, false)?
+        _ = self.structure("l.t::S5", &[
+            BOOL,
+            U128,
+            F32,
+            slice,
+            pool.ref_to(U32, false)?,
+            pool.option_of(U8)?,
+        ])?
+        _ = self.structure("l.t::S6", &[U8, vector(kit, self.ctx, 4, F32)?, U64])?
+        let pair = kit.tuple(self.ctx, &[U8, U32])?
+        _ = self.structure("l.t::S7", &[pool.array_of(U8, 3)?, U16, pair, U8])?
+        _ = self.structure("l.t::S9", &[VOID, U8, VOID])?
+        let packed = kit.nominal(self.ctx, .Struct, "l.t::P2")?
+        kit.define_struct(self.ctx, self.table, packed, &[U8, U32, U64, U16], .Packed, Marks.PLAIN)?
+        _ = self.structure("l.t::HoldsP", &[U64, packed, U8])?
+        let overlay = kit.nominal(self.ctx, .Union, "l.t::U1")?
+        kit.define_union(self.ctx, self.table, overlay, &[U8, U64, pool.array_of(U16, 3)?])?
+        let owning = view(kit, self.ctx, .Linear)?
+        _ = self.structure("l.t::HoldsLin", &[U8, owning])?
+        let shared = view(kit, self.ctx, .Shared)?
+        _ = self.structure("l.t::HoldsDyn", &[U8, shared, view(kit, self.ctx, .Exclusive)?])?
+        self.closure("l.t::main.closure#0", &[])?
+        self.closure("l.t::main.closure#1", &[U8, U64, U8])?
+        self.closure("l.t::main.closure#2", &[U8, pool.ref_to(U64, false)?])
+    }
+
+    fn enums(self: &mut Definer) Stop!void {
+        let kit = self.kit
+        let empty = kit.nominal(self.ctx, .Struct, "l.t::Empty")?
+        _ = self.enumeration("l.t::E1", &[None, Some(U64), Some(U8)], None)?
+        let wide = kit.tuple(self.ctx, &[U8, U64])?
+        _ = self.enumeration("l.t::E2", &[Some(wide), Some(U16)], None)?
+        let bytes = kit.tuple(self.ctx, &[U8, U8, U8])?
+        _ = self.enumeration("l.t::E3", &[Some(U8), Some(bytes)], None)?
+        _ = self.enumeration("l.t::E4", &[None, None], Some(U32))?
+        _ = self.enumeration("l.t::E5", &[None, Some(U8)], Some(U16))?
+        _ = self.enumeration("l.t::E6", &[Some(U128)], None)?
+        _ = self.enumeration("l.t::E8", &[Some(empty), None], None)?
+        _ = self.enumeration("l.t::E9", &[Some(kit.pool.slice_of(U8, false)?), Some(U8)], None)?
+        let padded = kit.tuple(self.ctx, &[U8, U64, U8])?
+        _ = self.enumeration("l.t::E10", &[Some(padded)], None)?
+        _ = self.enumeration("l.t::Big", &[None, None], Some(U64))?
+        let failure = kit.nominal(self.ctx, .ErrorSet, "l.t::Failure")?
+        self.table.define(failure, .ErrorSet(&[kit.sym("NotFound")?]), Marks.PLAIN)?
+        self.distinct("l.t::Id", U32, Some(0xFFFF_FFFF))?
+        self.distinct("l.t::Id8", U8, Some(0))?
+        self.distinct("l.t::D", U16, None)
+    }
+}
+
+// Collects the rows of the table.
+const Shapes = struct {
+    kit: &Kit,
+    ctx: &Ctx,
+    rows: &mut List(Row),
+
+    // A type whose layout depends on the pointer size.
+    fn row(self: &mut Shapes, name: []u8, ty: TypeId, wide: []u8, narrow: []u8) Stop!void {
+        self.rows.push(Row { name, ty, wide, narrow })?
+        Ok()
+    }
+
+    // A type with one layout on every target and no fields.
+    fn same(self: &mut Shapes, name: []u8, ty: TypeId, layout: []u8) Stop!void {
+        self.row(name, ty, layout, layout)
+    }
+
+    // The type `Definer` declared at `l.t::NAME`, with one layout on every target.
+    fn named(self: &mut Shapes, kind: NominalKind, path: []u8, layout: []u8) Stop!TypeId {
+        let ty = self.kit.nominal(self.ctx, kind, path)?
+        self.row(path, ty, layout, layout)?
+        Ok(ty)
+    }
+}
+
+// Structs without `@repr`: fields by alignment, largest first; a union; closures.
+fn struct_rows(s: &mut Shapes) Stop!void {
+    let pool = &s.kit.pool
+    _ = s.named(.Struct, "l.t::Empty", "0 1 -")?
+    _ = s.named(.Struct, "l.t::S1", "16 8 14,0,12,8,15")?
+    _ = s.named(.Struct, "l.t::S2", "24 8 16,17,8,18,12,0,14")?
+    let small = s.named(.Struct, "l.t::S3", "6 2 0,4,2,5")?
+    s.same("[3]S3", pool.array_of(small, 3)?, "18 2 -")?
+    _ = s.named(.Struct, "l.t::S4", "8 8 4,5,0,0,5")?
+    let pointers = s.kit.nominal(s.ctx, .Struct, "l.t::S5")?
+    s.row("S5", pointers, "48 16 44,0,40,16,32,45", "48 16 40,0,32,16,36,41")?
+    _ = s.named(.Struct, "l.t::S6", "32 16 24,0,16")?
+    _ = s.named(.Struct, "l.t::S7", "16 4 10,8,0,13")?
+    _ = s.named(.Struct, "l.t::S9", "1 1 0,0,1")?
+    _ = s.named(.Struct, "l.t::P2", "15 1 0,1,5,13")?
+    _ = s.named(.Struct, "l.t::HoldsP", "24 8 0,8,23")?
+    _ = s.named(.Union, "l.t::U1", "8 8 0,0,0")?
+    let holds_owning = s.kit.nominal(s.ctx, .Struct, "l.t::HoldsLin")?
+    s.row("HoldsLin", holds_owning, "48 8 40,0", "24 4 20,0")?
+    let holds_views = s.kit.nominal(s.ctx, .Struct, "l.t::HoldsDyn")?
+    s.row("HoldsDyn", holds_views, "40 8 32,0,16", "20 4 16,0,8")?
+    _ = s.named(.Closure, "l.t::main.closure#0", "0 1 -")?
+    _ = s.named(.Closure, "l.t::main.closure#1", "16 8 8,0,9")?
+    let by_ref = s.kit.nominal(s.ctx, .Closure, "l.t::main.closure#2")?
+    s.row("a closure over u8, &u64", by_ref, "16 8 8,0", "8 4 4,0")
+}
+
+// Tuples in declaration order, arrays, vectors, and the types with the representation of another.
+fn plain_rows(s: &mut Shapes) Stop!void {
+    let kit = s.kit
+    let pool = &kit.pool
+    s.same("void", VOID, "0 1 -")?
+    s.same("never", NEVER, "0 1 -")?
+    let five = "32 8 0,8,16,20,24"
+    s.row("(u8, u64, u16, u32, u8)", kit.tuple(s.ctx, &[U8, U64, U16, U32, U8])?, five, five)?
+    let four = "8 2 0,2,4,6"
+    s.row("(u16, u8, u16, u8)", kit.tuple(s.ctx, &[U16, U8, U16, U8])?, four, four)?
+    s.same("[2](u8, u32)", pool.array_of(kit.tuple(s.ctx, &[U8, U32])?, 2)?, "16 4 -")?
+    s.same("[0]u32", pool.array_of(U32, 0)?, "0 4 -")?
+    s.same("Vector(8, bool)", vector(kit, s.ctx, 8, BOOL)?, "1 1 -")?
+    s.same("Vector(16, bool)", vector(kit, s.ctx, 16, BOOL)?, "2 2 -")?
+    s.same("Vector(2, u64)", vector(kit, s.ctx, 2, U64)?, "16 16 -")?
+    s.same("Vector(64, u8)", vector(kit, s.ctx, 64, U8)?, "64 64 -")?
+    let range = RangeKey {
+        of: U32,
+        lo: int(kit, s.ctx, COMPTIME_INT, 0)?,
+        hi: int(kit, s.ctx, COMPTIME_INT, 9)?,
+    }
+    let digit = pool.intern_type(s.ctx, &kit.decls, .Range(range))?
+    s.same("Range(u32, 0, 9)", digit, "4 4 -")?
+    s.same("?Range(u32, 0, 9)", pool.option_of(digit)?, "8 4 -")?
+    let id = s.named(.Distinct, "l.t::Id", "4 4 -")?
+    s.same("?Id", pool.option_of(id)?, "4 4 -")?
+    s.same("??Id", pool.option_of(pool.option_of(id)?)?, "8 4 -")?
+    s.same("?Id8", pool.option_of(kit.nominal(s.ctx, .Distinct, "l.t::Id8")?)?, "1 1 -")?
+    s.same("?D", pool.option_of(kit.nominal(s.ctx, .Distinct, "l.t::D")?)?, "4 2 -")
+}
+
+// Enums: the tag, then the payload area at the largest payload alignment; results.
+fn enum_rows(s: &mut Shapes) Stop!void {
+    let kit = s.kit
+    let pool = &kit.pool
+    let first = s.named(.Enum, "l.t::E1", "16 8 -")?
+    _ = s.named(.Enum, "l.t::E2", "24 8 -")?
+    _ = s.named(.Enum, "l.t::E3", "4 1 -")?
+    let declared = s.named(.Enum, "l.t::E4", "4 4 -")?
+    let short = s.named(.Enum, "l.t::E5", "4 2 -")?
+    _ = s.named(.Enum, "l.t::E6", "32 16 -")?
+    _ = s.named(.Enum, "l.t::E8", "1 1 -")?
+    _ = s.named(.Enum, "l.t::E9", "24 8 -")?
+    _ = s.named(.Enum, "l.t::E10", "32 8 -")?
+    let big = s.named(.Enum, "l.t::Big", "8 8 -")?
+    s.same("?enum(u64) { A, B }", pool.option_of(big)?, "16 8 -")?
+    s.same("?enum { A, B(u64), C(u8) }", pool.option_of(first)?, "24 8 -")?
+    let failure = s.named(.ErrorSet, "l.t::Failure", "1 1 -")?
+    s.same("Failure!void", pool.error_union(failure, VOID)?, "2 1 -")?
+    s.same("E4!u8", pool.error_union(declared, U8)?, "8 4 -")?
+    s.same("E4!u64", pool.error_union(declared, U64)?, "16 8 -")?
+    s.same("E1!u8", pool.error_union(first, U8)?, "24 8 -")?
+    s.same("E5!void", pool.error_union(short, VOID)?, "6 2 -")?
+    let handed_back = kit.tuple(s.ctx, &[declared, U64])?
+    s.same("(E4, u64)!u8", pool.error_union(handed_back, U8)?, "24 8 -")?
+    let by_ref = pool.error_union(declared, pool.ref_to(U8, false)?)?
+    s.row("E4!&u8", by_ref, "16 8 -", "8 4 -")
+}
+
+// Options: a `u8` tag before the payload, except over a type with a niche.
+fn option_rows(s: &mut Shapes) Stop!void {
+    let kit = s.kit
+    let pool = &kit.pool
+    s.same("?u64", pool.option_of(U64)?, "16 8 -")?
+    s.same("?u8", pool.option_of(U8)?, "2 1 -")?
+    s.same("?void", pool.option_of(VOID)?, "1 1 -")?
+    s.same("?bool", pool.option_of(BOOL)?, "2 1 -")?
+    s.same("?u128", pool.option_of(U128)?, "32 16 -")?
+    s.same("?(u8, u8)", pool.option_of(kit.tuple(s.ctx, &[U8, U8])?)?, "3 1 -")?
+    s.same("?[3]u8", pool.option_of(pool.array_of(U8, 3)?)?, "4 1 -")?
+    let twice = pool.option_of(pool.option_of(U8)?)?
+    s.same("??u8", twice, "3 1 -")?
+    s.same("???u8", pool.option_of(twice)?, "4 1 -")?
+    s.same("?[]u8", pool.option_of(pool.slice_of(U8, false)?)?, "24 8 -")?
+    let word = "8 8 -"
+    let half = "4 4 -"
+    let two_words = "16 8 -"
+    let shared = pool.option_of(pool.ref_to(U8, false)?)?
+    s.row("?&u8", shared, word, half)?
+    s.row("?&mut u8", pool.option_of(pool.ref_to(U8, true)?)?, word, half)?
+    s.row("?*mut u8", pool.option_of(pool.ptr_to(U8, true)?)?, word, half)?
+    s.row("?extern \"c\" fn() void", pool.option_of(c_function(kit, s.ctx)?)?, word, half)?
+    s.row("fn() void", kit.function(s.ctx)?, word, half)?
+    s.row("?fn() void", pool.option_of(kit.function(s.ctx)?)?, two_words, "8 4 -")?
+    s.row("??&u8", pool.option_of(shared)?, two_words, "8 4 -")
+}
+
+// Slices and views.
+fn word_rows(s: &mut Shapes) Stop!void {
+    let kit = s.kit
+    let pair = "16 8 0,8"
+    let narrow_pair = "8 4 0,4"
+    s.row("[]u8", kit.pool.slice_of(U8, false)?, pair, pair)?
+    s.row("[]mut u8", kit.pool.slice_of(U8, true)?, pair, pair)?
+    s.row("dyn &I", view(kit, s.ctx, .Shared)?, pair, narrow_pair)?
+    s.row("dyn I", view(kit, s.ctx, .Exclusive)?, pair, narrow_pair)?
+    s.row("linear dyn I", view(kit, s.ctx, .Linear)?, "40 8 0,8,32", "20 4 0,4,16")
+}
+
+fn build_rows(kit: &Kit, ctx: &Ctx, rows: &mut List(Row)) Stop!void {
+    var shapes = Shapes { kit, ctx, rows }
+    struct_rows(&mut shapes)?
+    plain_rows(&mut shapes)?
+    enum_rows(&mut shapes)?
+    option_rows(&mut shapes)?
+    word_rows(&mut shapes)
+}
+
+fn define_shapes(kit: &Kit, ctx: &Ctx, table: &mut Table) Stop!void {
+    var definer = Definer { kit, ctx, table }
+    definer.structs()?
+    definer.enums()
+}
+
+// The name of the first row whose layout differs on some target, or that classification and
+// layout disagree on being zero-sized; "" when none.  `checked` counts the rows that agree.
+fn first_wrong_row(
+    kit: &Kit,
+    ctx: &Ctx,
+    table: &mut Table,
+    store: &Store,
+    targets: &[4]Target,
+    checked: &mut usize,
+) Stop![]u8 {
+    define_shapes(kit, ctx, table)?
+    defer var rows = List(Row).init(ctx.alloc())
+    build_rows(kit, ctx, &mut rows)?
+    defer var offsets = List(u64).init(ctx.alloc())
+    let types = Types.init(&kit.pool, table)
+    for row in rows {
+        var zero_sized = false
+        for column in 0..targets.len {
+            let target = &targets[column]
+            let layouts = Layouts.init(types, target, store)
+            let text = if target.pointer_bytes() == 8 { row.wide } else { row.narrow }
+            let (size, align) = cell(ctx, text, &mut offsets)?
+            let expected = Want { size, align, offsets: offsets.as_slice() }
+            if not lays_out(&layouts, ctx, row.ty, &expected)? { return Ok(row.name) }
+            zero_sized = size == 0
+        }
+        if types.is_zero_sized(ctx, row.ty)? != zero_sized { return Ok(row.name) }
+        *checked += 1
+    }
+    Ok("")
+}
+
+test "the shapes of 10.4 have the installed compiler's sizes, alignments and field offsets" (
+    alloc: Allocator,
+) {
+    let targets = all_targets()
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let ctx = kit.ctx()
+    var checked: usize = 0
+    let wrong = first_wrong_row(&kit, &ctx, &mut table, &store, &targets, &mut checked)
+    let reason = ctx.finish()
+    if reason is Some(why) { return Err(testing.fail(why.what)) }
+    expect wrong? == ""
+    testing.expect_eq(77usize, checked)?
+}
+
+// The layout of a type that fits; a `Bug` for one that does not.
+fn fitting(layouts: &Layouts, ctx: &Ctx, ty: TypeId) Stop!Layout {
+    match layouts.layout(ctx, ty)? {
+        .Fits(layout) => Ok(layout),
+        .TooLarge(_) | .Endless => Err(ctx.bug("a test type that should fit does not")),
+    }
+}
+
+// The number of the first statement about niches that does not hold on `layouts`, whose pointers
+// are `word` bytes; 0 when all hold.
+fn first_wrong_niche(kit: &Kit, ctx: &Ctx, layouts: &Layouts, word: u32) Stop!u32 {
+    let pool = &kit.pool
+    let no_address = Niche { offset: 0, bytes: word, value: 0 }
+    let shared = pool.ref_to(U8, false)?
+    let reference = fitting(layouts, ctx, shared)?
+    if reference.niche != Some(no_address) or reference.parts != Parts.Scalar(.Ptr) { return Ok(1) }
+    let option = fitting(layouts, ctx, pool.option_of(shared)?)?
+    if option.parts != Parts.Niched(no_address) or option.niche is Some(_) { return Ok(2) }
+    if option.size != (word as u64) { return Ok(3) }
+    let twice = fitting(layouts, ctx, pool.option_of(pool.option_of(shared)?)?)?
+    if twice.parts != Parts.Tagged(Tagged { tag: U8, payload: word as u64 }) { return Ok(4) }
+    if fitting(layouts, ctx, pool.ptr_to(U8, true)?)?.niche != Some(no_address) { return Ok(5) }
+    if fitting(layouts, ctx, c_function(kit, ctx)?)?.niche != Some(no_address) { return Ok(6) }
+    if fitting(layouts, ctx, kit.function(ctx)?)?.niche is Some(_) { return Ok(7) }
+    let id = kit.nominal(ctx, .Distinct, "l.t::Id")?
+    let last = Niche { offset: 0, bytes: 4, value: 0xFFFF_FFFF }
+    if fitting(layouts, ctx, id)?.niche != Some(last) { return Ok(8) }
+    if fitting(layouts, ctx, pool.option_of(id)?)?.parts != Parts.Niched(last) { return Ok(9) }
+    let minus_one = Niche { offset: 0, bytes: 2, value: 0xFFFF }
+    let signed = kit.nominal(ctx, .Distinct, "l.t::Signed")?
+    if fitting(layouts, ctx, signed)?.niche != Some(minus_one) { return Ok(10) }
+    // An aggregate that holds a reference has no niche of its own.
+    let holder = kit.nominal(ctx, .Struct, "l.t::HoldsRef")?
+    if fitting(layouts, ctx, holder)?.niche is Some(_) { return Ok(11) }
+    if fitting(layouts, ctx, pool.option_of(holder)?)?.size != 2 * (word as u64) { return Ok(12) }
+    if fitting(layouts, ctx, pool.slice_of(U8, false)?)?.niche is Some(_) { return Ok(13) }
+    Ok(0)
+}
+
+fn define_niche_types(kit: &Kit, ctx: &Ctx, table: &mut Table) Stop!void {
+    var definer = Definer { kit, ctx, table }
+    definer.distinct("l.t::Id", U32, Some(0xFFFF_FFFF))?
+    definer.distinct("l.t::Signed", I16, Some(u128.MAX))?
+    _ = definer.structure("l.t::HoldsRef", &[kit.pool.ref_to(U8, false)?])?
+    Ok()
+}
+
+// `first_wrong_niche` on x86-64 and on wasm32.
+fn wrong_niches(kit: &Kit, ctx: &Ctx, table: &mut Table, store: &Store, targets: &[4]Target) Stop!(
+    u32,
+    u32,
+) {
+    define_niche_types(kit, ctx, table)?
+    let types = Types.init(&kit.pool, table)
+    let wide = Layouts.init(types, &targets[0], store)
+    let narrow = Layouts.init(types, &targets[3], store)
+    Ok((first_wrong_niche(kit, ctx, &wide, 8)?, first_wrong_niche(kit, ctx, &narrow, 4)?))
+}
+
+test "niches: `?T` of a reference, a raw pointer, a C function and a niche type is the payload; nested options and aggregates store a tag" (
+    alloc: Allocator,
+) {
+    let targets = all_targets()
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let ctx = kit.ctx()
+    let wrong = wrong_niches(&kit, &ctx, &mut table, &store, &targets)
+    let reason = ctx.finish()
+    if reason is Some(why) { return Err(testing.fail(why.what)) }
+    expect wrong? == (0u32, 0u32)
+}
+
+// The number of the first statement about the parts of a layout that does not hold; 0 when all
+// hold.
+fn first_wrong_part(kit: &Kit, ctx: &Ctx, layouts: &Layouts) Stop!u32 {
+    let pool = &kit.pool
+    let holes = fitting(layouts, ctx, kit.nominal(ctx, .Struct, "l.t::S4")?)?
+    let .Fields(fields) = holes.parts else { return Ok(1) }
+    // `[0]u64` and `u32` share offset 0, then `u8`, the empty struct and the last `u8`.
+    if fields.order != &[3u32, 2, 0, 1, 4] or fields.offsets != &[4u64, 5, 0, 0, 5] { return Ok(2) }
+    let tuple = fitting(layouts, ctx, kit.tuple(ctx, &[U8, U32])?)?
+    let .Fields(elems) = tuple.parts else { return Ok(3) }
+    if elems.order != &[0u32, 1] or elems.offsets != &[0u64, 4] { return Ok(4) }
+    let small = kit.nominal(ctx, .Struct, "l.t::S3")?
+    let array = fitting(layouts, ctx, pool.array_of(small, 3)?)?
+    if array.parts != Parts.Array(Elements { stride: 6, len: 3 }) { return Ok(5) }
+    let lanes = fitting(layouts, ctx, vector(kit, ctx, 4, F32)?)?
+    if lanes.parts != Parts.Vector(VectorParts { lane: .F32, lanes: 4 }) { return Ok(6) }
+    let first = fitting(layouts, ctx, kit.nominal(ctx, .Enum, "l.t::E1")?)?
+    if first.parts != Parts.Tagged(Tagged { tag: U8, payload: 8 }) { return Ok(7) }
+    let short = fitting(layouts, ctx, kit.nominal(ctx, .Enum, "l.t::E5")?)?
+    if short.parts != Parts.Tagged(Tagged { tag: U16, payload: 2 }) { return Ok(8) }
+    let many = fitting(layouts, ctx, kit.nominal(ctx, .ErrorSet, "l.t::Many")?)?
+    if many.parts != Parts.Tagged(Tagged { tag: U16, payload: 2 }) or many.size != 2 {
+        return Ok(9)
+    }
+    let unit = fitting(layouts, ctx, VOID)?
+    if unit.parts != Parts.Empty or unit.size != 0 or unit.align != 1 { return Ok(10) }
+    let digit = fitting(layouts, ctx, kit.nominal(ctx, .Distinct, "l.t::D")?)?
+    if digit.parts != Parts.Scalar(.I16) { return Ok(11) }
+    let overlay = fitting(layouts, ctx, kit.nominal(ctx, .Union, "l.t::U1")?)?
+    let .Fields(members) = overlay.parts else { return Ok(12) }
+    if members.order != &[0u32, 1, 2] { return Ok(13) }
+    Ok(0)
+}
+
+fn wrong_parts(kit: &Kit, ctx: &Ctx, table: &mut Table, store: &Store, target: &Target) Stop!u32 {
+    define_shapes(kit, ctx, table)?
+    let many = kit.nominal(ctx, .ErrorSet, "l.t::Many")?
+    defer var names = List(Sym).init(ctx.alloc())
+    for _ in 0..257 { names.push(kit.sym("Name")?)? }
+    table.define(many, .ErrorSet(names.as_slice()), Marks.PLAIN)?
+    let layouts = Layouts.init(Types.init(&kit.pool, table), target, store)
+    first_wrong_part(kit, ctx, &layouts)
+}
+
+test "the parts of a layout: the memory order of fields, strides, tags and the scalar behind a distinct type" (
+    alloc: Allocator,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let ctx = kit.ctx()
+    let wrong = wrong_parts(&kit, &ctx, &mut table, &store, &target)
+    let reason = ctx.finish()
+    if reason is Some(why) { return Err(testing.fail(why.what)) }
+    testing.expect_eq(0u32, wrong?)?
+}
+
+// The answers for types that are too large or never end, as numbers: 0 fits, 1 too large with
+// the size `1 << 61`, 2 too large with a size that does not fit 128 bits, 3 endless.
+fn outcome(layouts: &Layouts, ctx: &Ctx, ty: TypeId) Stop!u32 {
+    Ok(
+        match layouts.layout(ctx, ty)? {
+            .Fits(_) => 0,
+            .TooLarge(size) => if size == (1u128 << 61) {
+                1
+            } else if size == u128.MAX {
+                2
+            } else {
+                4
+            },
+            .Endless => 3,
+        },
+    )
+}
+
+fn outcomes(kit: &Kit, ctx: &Ctx, table: &mut Table, store: &Store, target: &Target) Stop![9]u32 {
+    let pool = &kit.pool
+    let largest = pool.array_of(U8, MAX_BYTES)?
+    let too_large = pool.array_of(U8, MAX_BYTES + 1)?
+    let huge = pool.array_of(pool.array_of(pool.array_of(U64, 1 << 63)?, 1 << 63)?, 1 << 63)?
+    var definer = Definer { kit, ctx, table }
+    let holder = definer.structure("l.t::HoldsLarge", &[U8, too_large])?
+    let itself = kit.nominal(ctx, .Struct, "l.t::Itself")?
+    kit.define_struct(ctx, definer.table, itself, &[U8, itself], .Auto, Marks.PLAIN)?
+    let optional = kit.nominal(ctx, .Struct, "l.t::Optional")?
+    let inside = pool.option_of(kit.tuple(ctx, &[optional, U8])?)?
+    kit.define_struct(ctx, definer.table, optional, &[inside], .C, Marks.PLAIN)?
+    let first = kit.nominal(ctx, .Struct, "l.t::First")?
+    let second = kit.nominal(ctx, .Enum, "l.t::Second")?
+    kit.define_struct(ctx, definer.table, first, &[second], .Auto, Marks.PLAIN)?
+    kit.define_enum(ctx, definer.table, second, &[None, Some(pool.array_of(first, 2)?)], None)?
+    let node = kit.nominal(ctx, .Struct, "l.t::Node")?
+    let next = pool.option_of(pool.ref_to(node, false)?)?
+    kit.define_struct(
+        ctx,
+        definer.table,
+        node,
+        &[U32, next, pool.slice_of(node, false)?],
+        .Auto,
+        Marks.PLAIN,
+    )?
+    let layouts = Layouts.init(Types.init(&kit.pool, definer.table), target, store)
+    Ok([
+        outcome(&layouts, ctx, largest)?,
+        outcome(&layouts, ctx, too_large)?,
+        outcome(&layouts, ctx, huge)?,
+        outcome(&layouts, ctx, holder)?,
+        outcome(&layouts, ctx, itself)?,
+        outcome(&layouts, ctx, optional)?,
+        outcome(&layouts, ctx, first)?,
+        outcome(&layouts, ctx, second)?,
+        outcome(&layouts, ctx, node)?,
+    ])
+}
+
+test "a type larger than 2^61 - 1 bytes is too large, one that holds itself by value is endless, one that points to itself fits" (
+    alloc: Allocator,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let ctx = kit.ctx()
+    let answers = outcomes(&kit, &ctx, &mut table, &store, &target)
+    let reason = ctx.finish()
+    if reason is Some(why) { return Err(testing.fail(why.what)) }
+    expect answers? == [0u32, 1, 2, 4, 3, 3, 3, 3, 0]
+}
+
+// The reason `layout` gives for refusing `ty`.
+fn refusal(kit: &Kit, table: &Table, store: &Store, target: &Target, ty: TypeId) ?[]u8 {
+    let ctx = kit.ctx()
+    let layouts = Layouts.init(Types.init(&kit.pool, table), target, store)
+    let refused = layouts.layout(&ctx, ty) is Err(.Bug)
+    let reason = ctx.finish()?
+    if refused { Some(reason.what) } else { None }
+}
+
+test "a type without a layout is a bug with its reason" (alloc: Allocator) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let ctx = kit.ctx()
+    let iface = kit.nominal(&ctx, .Interface, "l.t::I")
+    let opaque = kit.nominal(&ctx, .Opaque, "l.t::T")
+    _ = ctx.finish()
+    table.define(
+        iface?,
+        .Interface(InterfaceShape { embeds: &[], consts: &[], methods: &[] }),
+        Marks.PLAIN,
+    )?
+    table.define(opaque?, .Opaque, Marks.PLAIN)?
+    let no_layout: ?[]u8 = Some("layout: a compile-time-only type has no layout")
+    expect refusal(&kit, &table, &store, &target, TYPE) == no_layout
+    expect refusal(&kit, &table, &store, &target, SELF) == no_layout
+    expect refusal(&kit, &table, &store, &target, iface?) ==
+        Some("layout: an interface has no layout; its views have")
+    expect refusal(&kit, &table, &store, &target, opaque?) ==
+        Some("layout: an opaque type has no layout")
+}
