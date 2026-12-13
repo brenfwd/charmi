@@ -1,0 +1,1117 @@
+// backend.lir.builder: the only way to make a function of LIR.
+//
+// Exports, each imported by name (`import backend.lir.builder.Builder`): `Builder`, `PartClass`.
+//
+// A builder declares slots, symbols and trap sites, creates blocks, and appends instructions to
+// the block it has begun.  `emit` takes any instruction as an `Inst`; the methods named after the
+// instructions make the result register themselves and return it.  A block is created before it
+// is begun, so a branch can name a block that comes later; `finish` numbers the blocks in the
+// order they were begun, which is their layout order.
+//
+// The builder checks what costs nothing: an instruction outside a block, a block begun twice or
+// never.  Everything else is `backend.lir.verify`'s.
+
+import backend.abi.parts.CallInfo
+import backend.abi.parts.Conv
+import backend.abi.parts.Part
+import backend.lir.function.ADDR_INDEXED
+import backend.lir.function.ADDR_OPTION
+import backend.lir.function.ADDR_SCALE_SHIFT
+import backend.lir.function.BASE_IN
+import backend.lir.function.BASE_OUT
+import backend.lir.function.BASE_REG
+import backend.lir.function.BASE_SLOT
+import backend.lir.function.BASE_SYMBOL
+import backend.lir.function.FLAG_IMM
+import backend.lir.function.FLAG_SECOND
+import backend.lir.function.Function
+import backend.lir.function.Op
+import backend.lir.function.PART_FLOAT
+import backend.lir.function.PART_INT
+import backend.lir.function.PART_SRET
+import backend.lir.function.PART_STACK
+import backend.lir.function.Record
+import backend.lir.function.Slot
+import backend.lir.function.SlotVar
+import backend.lir.function.Symbol
+import backend.lir.function.TrapSite
+import backend.lir.inst.Addr
+import backend.lir.inst.AddrOf
+import backend.lir.inst.AtomicCmpXchg
+import backend.lir.inst.AtomicLoad
+import backend.lir.inst.AtomicRmw
+import backend.lir.inst.AtomicStore
+import backend.lir.inst.Binary
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.BlockId
+import backend.lir.inst.Call
+import backend.lir.inst.Callee
+import backend.lir.inst.Carry
+import backend.lir.inst.CarryOp
+import backend.lir.inst.Class
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.CmpSet
+import backend.lir.inst.CmpTrap
+import backend.lir.inst.Cond
+import backend.lir.inst.Convert
+import backend.lir.inst.ConvertOp
+import backend.lir.inst.Copy
+import backend.lir.inst.CtxSwitch
+import backend.lir.inst.Ext
+import backend.lir.inst.FConst
+import backend.lir.inst.Fill
+import backend.lir.inst.FloatBinary
+import backend.lir.inst.FloatBinaryOp
+import backend.lir.inst.FloatUnary
+import backend.lir.inst.FloatUnaryOp
+import backend.lir.inst.Fma
+import backend.lir.inst.IConst
+import backend.lir.inst.Index
+import backend.lir.inst.Inst
+import backend.lir.inst.InstId
+import backend.lir.inst.Linkage
+import backend.lir.inst.Load
+import backend.lir.inst.Operand
+import backend.lir.inst.Order
+import backend.lir.inst.Param
+import backend.lir.inst.PartReg
+import backend.lir.inst.RmwOp
+import backend.lir.inst.Select
+import backend.lir.inst.SlotId
+import backend.lir.inst.StackCheck
+import backend.lir.inst.Store
+import backend.lir.inst.Switch
+import backend.lir.inst.SymbolId
+import backend.lir.inst.TlsAddr
+import backend.lir.inst.TrapArith
+import backend.lir.inst.TrapId
+import backend.lir.inst.TrapOp
+import backend.lir.inst.Unary
+import backend.lir.inst.UnaryOp
+import backend.lir.inst.VReg
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import base.sym.Sym
+import std.testing
+import types.kit.Kit
+
+/// A result part of a call and the class of the register the call defines for it.
+pub const PartClass = struct {
+    pub part: Part,
+    pub class: Class,
+}
+
+// The three places of a record that an address fills.
+const AddrSlots = struct {
+    flags: u8,
+    b: u32,
+    c: u32,
+}
+
+/// A function of LIR being made.  Linear: it ends with `finish` or `discard`.
+pub const Builder = linear struct {
+    ctx: &Ctx,
+    alloc: Allocator,
+    name: Sym,
+    conv: Conv,
+    pointer: Class,
+    out_bytes: u32,
+    records: List(Record),
+    classes: List(Class),
+    slots: List(Slot),
+    vars: List(SlotVar),
+    symbols: List(Symbol),
+    symbol_of: Map(Sym, SymbolId),
+    traps: List(TrapSite),
+    parts: List(PartReg),
+    targets: List(BlockId),
+    extra: List(u32),
+    // Per block, in the order of creation: `None` until it is begun, its instructions once it
+    // has ended.
+    runs: List(?Run(InstId)),
+    // The blocks in the order they were begun.
+    order: List(BlockId),
+    // The block being filled and the index of its first record.
+    open: ?BlockId,
+    open_from: u32,
+
+    /// A builder of the function `name`, called by `conv`, with addresses of class `pointer`.
+    /// It allocates from the job's arena.
+    pub fn init(ctx: &Ctx, name: Sym, conv: Conv, pointer: Class) Builder {
+        let alloc = ctx.alloc()
+        Builder {
+            ctx,
+            alloc,
+            name,
+            conv,
+            pointer,
+            out_bytes: 0,
+            records: List(Record).init(alloc),
+            classes: List(Class).init(alloc),
+            slots: List(Slot).init(alloc),
+            vars: List(SlotVar).init(alloc),
+            symbols: List(Symbol).init(alloc),
+            symbol_of: Map(Sym, SymbolId).init(alloc),
+            traps: List(TrapSite).init(alloc),
+            parts: List(PartReg).init(alloc),
+            targets: List(BlockId).init(alloc),
+            extra: List(u32).init(alloc),
+            runs: List(?Run(InstId)).init(alloc),
+            order: List(BlockId).init(alloc),
+            open: None,
+            open_from: 0,
+        }
+    }
+
+    /// Gives up the function.
+    pub fn discard(self: Builder) void {
+        let Builder {
+            ctx: _,
+            alloc: _,
+            name: _,
+            conv: _,
+            pointer: _,
+            out_bytes: _,
+            records,
+            classes,
+            slots,
+            vars,
+            symbols,
+            symbol_of,
+            traps,
+            parts,
+            targets,
+            extra,
+            runs,
+            order,
+            open: _,
+            open_from: _,
+        } = self
+        records.deinit()
+        classes.deinit()
+        slots.deinit()
+        vars.deinit()
+        symbols.deinit()
+        symbol_of.deinit()
+        traps.deinit()
+        parts.deinit()
+        targets.deinit()
+        extra.deinit()
+        runs.deinit()
+        order.deinit()
+    }
+
+    /// A new stack slot of `size` bytes aligned to `align`.
+    pub fn slot(self: &mut Builder, size: u32, align: u32) Stop!SlotId {
+        let id = SlotId.try_from(self.slots.len().truncate(u32))
+            ?? return Err(self.ctx.bug("lir.Builder: too many slots"))
+        self.slots.push(Slot { size, align })?
+        Ok(id)
+    }
+
+    /// Records that a variable of the program lives in a slot.
+    pub fn slot_var(self: &mut Builder, variable: SlotVar) Stop!void {
+        self.vars.push(variable)?
+        Ok()
+    }
+
+    /// The entry of the symbol table for `name`, made at its first use.  One name has one
+    /// linkage.
+    pub fn symbol(self: &mut Builder, name: Sym, linkage: Linkage) Stop!SymbolId {
+        if self.symbol_of.get(&name) is Some(have) {
+            let known = self.symbols.get(have.raw() as usize)
+            if known is Some(symbol) and symbol.linkage == linkage { return Ok(*have) }
+            return Err(self.ctx.bug("lir.Builder: one symbol with two linkages"))
+        }
+        let id = SymbolId.try_from(self.symbols.len().truncate(u32))
+            ?? return Err(self.ctx.bug("lir.Builder: too many symbols"))
+        self.symbols.push(Symbol { name, linkage })?
+        _ = self.symbol_of.insert(name, id)?
+        Ok(id)
+    }
+
+    /// A new trap site whose message is the `length` bytes of the symbol `message`.
+    pub fn trap_site(self: &mut Builder, message: SymbolId, length: u32) Stop!TrapId {
+        let id = TrapId.try_from(self.traps.len().truncate(u32))
+            ?? return Err(self.ctx.bug("lir.Builder: too many trap sites"))
+        self.traps.push(TrapSite { message, length })?
+        Ok(id)
+    }
+
+    /// A new block, to be begun later.  The first block begun is the entry.
+    pub fn block(self: &mut Builder) Stop!BlockId {
+        let id = BlockId.try_from(self.runs.len().truncate(u32))
+            ?? return Err(self.ctx.bug("lir.Builder: too many blocks"))
+        self.runs.push(None)?
+        Ok(id)
+    }
+
+    /// Begins `block`: the instructions emitted from here on are its, up to its terminator.
+    pub fn begin(self: &mut Builder, block: BlockId) Stop!void {
+        if self.open is Some(_) {
+            return Err(self.ctx.bug("lir.Builder: a block begun before the last one ended"))
+        }
+        let state = self.runs.get_mut(block.raw() as usize)
+            ?? return Err(self.ctx.bug("lir.Builder: a block of another builder"))
+        if *state is Some(_) { return Err(self.ctx.bug("lir.Builder: a block begun twice")) }
+        *state = Some(Run(InstId).empty())
+        self.order.push(block)?
+        self.open = Some(block)
+        self.open_from = self.records.len().truncate(u32)
+        Ok()
+    }
+
+    /// A new register of `class`, to be defined by an instruction given to `emit`.
+    pub fn fresh(self: &mut Builder, class: Class) Stop!VReg {
+        let id = VReg.try_from(self.classes.len().truncate(u32))
+            ?? return Err(self.ctx.bug("lir.Builder: too many registers"))
+        self.classes.push(class)?
+        Ok(id)
+    }
+
+    /// The class of `reg`; `I64` for a register this builder did not make.
+    pub fn class_of(self: &Builder, reg: VReg) Class {
+        *(self.classes.get(reg.raw() as usize) ?? &Class.I64)
+    }
+
+    /// Appends `inst` to the block begun.  A terminator ends the block.
+    pub fn emit(self: &mut Builder, inst: Inst) Stop!void {
+        let block = self.open
+            ?? return Err(self.ctx.bug("lir.Builder: an instruction outside a block"))
+        if self.records.len() >= MAX_RECORDS {
+            return Err(self.ctx.bug("lir.Builder: too many instructions"))
+        }
+        let record = self.encode(inst)?
+        self.records.push(record)?
+        if not inst.is_terminator() { return Ok() }
+        let first = InstId.try_from(self.open_from) ?? InstId.MIN
+        let len = self.records.len().truncate(u32) - self.open_from
+        if self.runs.get_mut(block.raw() as usize) is Some(run) {
+            *run = Some(Run(InstId).init(first, len))
+        }
+        self.open = None
+        Ok()
+    }
+
+    /// The finished function, its blocks numbered in the order they were begun.
+    pub fn finish(self: Builder) Stop!Function {
+        if self.open is Some(_) or self.order.len() != self.runs.len() {
+            let stop = self.ctx.bug("lir.Builder: finished with a block not begun or not ended")
+            self.discard()
+            return Err(stop)
+        }
+        var built = self
+        let blocks = built.layout() else |stop| {
+            built.discard()
+            return Err(stop)
+        }
+        let Builder {
+            ctx: _,
+            alloc: _,
+            name,
+            conv,
+            pointer,
+            out_bytes,
+            records,
+            classes,
+            slots,
+            vars,
+            symbols,
+            symbol_of,
+            traps,
+            parts,
+            targets,
+            extra,
+            runs,
+            order,
+            open: _,
+            open_from: _,
+        } = built
+        symbol_of.deinit()
+        runs.deinit()
+        order.deinit()
+        Ok(Function {
+            name,
+            conv,
+            pointer,
+            out_bytes,
+            records,
+            classes,
+            blocks,
+            slots,
+            vars,
+            symbols,
+            traps,
+            parts,
+            targets,
+            extra,
+        })
+    }
+
+    // The blocks' runs in layout order.  When the blocks were not begun in the order they were
+    // created, every block named by a branch is renamed to its place in the layout.
+    fn layout(self: &mut Builder) Stop!List(Run(InstId)) {
+        var blocks = List(Run(InstId)).init(self.alloc)
+        errdefer blocks.deinit()
+        var in_order = true
+        for (place, block) in self.order.as_slice().enumerate() {
+            in_order = in_order and block.raw() as usize == place
+            let run = *(self.runs.get(block.raw() as usize) ?? &None)
+            blocks.push(run ?? Run(InstId).empty())?
+        }
+        if in_order { return Ok(blocks) }
+        defer var place_of = List(BlockId).init(self.alloc)
+        for _ in self.order.as_slice() { place_of.push(BlockId.MIN)? }
+        for (place, block) in self.order.as_slice().enumerate() {
+            if place_of.get_mut(block.raw() as usize) is Some(slot) {
+                *slot = BlockId.try_from(place.truncate(u32)) ?? BlockId.MIN
+            }
+        }
+        for target in &mut self.targets {
+            *target = *(place_of.get(target.raw() as usize) ?? &BlockId.MIN)
+        }
+        for record in &mut self.records {
+            if record.op == .Jump {
+                record.a = (*(place_of.get(record.a as usize) ?? &BlockId.MIN)).raw()
+            }
+        }
+        Ok(blocks)
+    }
+
+    // -- one method per instruction ---------------------------------------------------------
+
+    /// `d = iconst value`.
+    pub fn iconst(self: &mut Builder, class: Class, value: i64) Stop!VReg {
+        let dst = self.fresh(class)?
+        self.emit(.IConst(IConst { dst, value }))?
+        Ok(dst)
+    }
+
+    /// `d = fconst bits`.
+    pub fn fconst(self: &mut Builder, class: Class, bits: u64) Stop!VReg {
+        let dst = self.fresh(class)?
+        self.emit(.FConst(FConst { dst, bits }))?
+        Ok(dst)
+    }
+
+    /// `d = addr [addr]`.
+    pub fn addr(self: &mut Builder, addr: Addr) Stop!VReg {
+        let dst = self.fresh(self.pointer)?
+        self.emit(.AddrOf(AddrOf { dst, addr }))?
+        Ok(dst)
+    }
+
+    /// `d = tls_addr @symbol + addend`.
+    pub fn tls_addr(self: &mut Builder, symbol: SymbolId, addend: i32) Stop!VReg {
+        let dst = self.fresh(self.pointer)?
+        self.emit(.TlsAddr(TlsAddr { dst, symbol, addend }))?
+        Ok(dst)
+    }
+
+    /// `d = op a`, of `a`'s class.
+    pub fn unary(self: &mut Builder, op: UnaryOp, a: VReg) Stop!VReg {
+        let dst = self.fresh(self.class_of(a))?
+        self.emit(.Unary(Unary { op, dst, a }))?
+        Ok(dst)
+    }
+
+    /// `d = op a`, a conversion to `class`.
+    pub fn convert(self: &mut Builder, op: ConvertOp, class: Class, a: VReg) Stop!VReg {
+        let dst = self.fresh(class)?
+        self.emit(.Convert(Convert { op, dst, a }))?
+        Ok(dst)
+    }
+
+    /// `d = op a, b`, of `a`'s class.
+    pub fn binary(self: &mut Builder, op: BinaryOp, a: VReg, b: Operand) Stop!VReg {
+        let dst = self.fresh(self.class_of(a))?
+        self.emit(.Binary(Binary { op, dst, a, b }))?
+        Ok(dst)
+    }
+
+    /// `d, c = op a, b, carry_in`: the result and the carry out.
+    pub fn carry(self: &mut Builder, op: CarryOp, a: VReg, b: VReg, carry_in: VReg) Stop!(
+        VReg,
+        VReg,
+    ) {
+        let dst = self.fresh(self.class_of(a))?
+        let carry_out = self.fresh(.I8)?
+        self.emit(.Carry(Carry { op, dst, carry_out, a, b, carry_in }))?
+        Ok((dst, carry_out))
+    }
+
+    /// `d = op a, b, site`: a checked operation; `b` is `None` for `Neg`.
+    pub fn trap_arith(
+        self: &mut Builder,
+        op: TrapOp,
+        signed: bool,
+        a: VReg,
+        b: ?Operand,
+        site: TrapId,
+    ) Stop!VReg {
+        let dst = self.fresh(self.class_of(a))?
+        self.emit(.TrapArith(TrapArith { op, signed, dst, a, b, site }))?
+        Ok(dst)
+    }
+
+    /// `cmp_trap cond a, b, site`.
+    pub fn cmp_trap(self: &mut Builder, cond: Cond, a: VReg, b: Operand, site: TrapId) Stop!void {
+        self.emit(.CmpTrap(CmpTrap { cond, a, b, site }))
+    }
+
+    /// `d = op a`, of `a`'s class.
+    pub fn float_unary(self: &mut Builder, op: FloatUnaryOp, a: VReg) Stop!VReg {
+        let dst = self.fresh(self.class_of(a))?
+        self.emit(.FloatUnary(FloatUnary { op, dst, a }))?
+        Ok(dst)
+    }
+
+    /// `d = op a, b`, of `a`'s class.
+    pub fn float_binary(self: &mut Builder, op: FloatBinaryOp, a: VReg, b: VReg) Stop!VReg {
+        let dst = self.fresh(self.class_of(a))?
+        self.emit(.FloatBinary(FloatBinary { op, dst, a, b }))?
+        Ok(dst)
+    }
+
+    /// `d = fma a, b, c`.
+    pub fn fma(self: &mut Builder, a: VReg, b: VReg, c: VReg) Stop!VReg {
+        let dst = self.fresh(self.class_of(a))?
+        self.emit(.Fma(Fma { dst, a, b, c }))?
+        Ok(dst)
+    }
+
+    /// `d = cmp_set cond a, b`, a register of `class`.
+    pub fn cmp_set(self: &mut Builder, class: Class, cond: Cond, a: VReg, b: Operand) Stop!VReg {
+        let dst = self.fresh(class)?
+        self.emit(.CmpSet(CmpSet { cond, dst, a, b }))?
+        Ok(dst)
+    }
+
+    /// `d = select cond a, b, then, otherwise`, of `then`'s class.
+    pub fn select(
+        self: &mut Builder,
+        cond: Cond,
+        a: VReg,
+        b: Operand,
+        then: VReg,
+        otherwise: VReg,
+    ) Stop!VReg {
+        let dst = self.fresh(self.class_of(then))?
+        self.emit(.Select(Select { cond, dst, a, b, then, otherwise }))?
+        Ok(dst)
+    }
+
+    /// `d = load mem [addr]`, a register of `class`.
+    pub fn load(self: &mut Builder, class: Class, mem: Class, ext: Ext, addr: Addr) Stop!VReg {
+        let dst = self.fresh(class)?
+        self.emit(.Load(Load { dst, mem, ext, addr }))?
+        Ok(dst)
+    }
+
+    /// `store mem [addr], value`.
+    pub fn store(self: &mut Builder, mem: Class, addr: Addr, value: Operand) Stop!void {
+        self.emit(.Store(Store { mem, addr, value }))
+    }
+
+    /// `copy dst, src, len`.
+    pub fn block_copy(self: &mut Builder, dst: VReg, src: VReg, len: Operand) Stop!void {
+        self.emit(.Copy(Copy { dst, src, len }))
+    }
+
+    /// `fill dst, byte, len`.
+    pub fn block_fill(self: &mut Builder, dst: VReg, byte: Operand, len: Operand) Stop!void {
+        self.emit(.Fill(Fill { dst, byte, len }))
+    }
+
+    /// `d = atomic_load ptr, order`, a register of `class`.
+    pub fn atomic_load(self: &mut Builder, class: Class, ptr: VReg, order: Order) Stop!VReg {
+        let dst = self.fresh(class)?
+        self.emit(.AtomicLoad(AtomicLoad { dst, ptr, order }))?
+        Ok(dst)
+    }
+
+    /// `atomic_store ptr, value, order`.
+    pub fn atomic_store(self: &mut Builder, ptr: VReg, value: VReg, order: Order) Stop!void {
+        self.emit(.AtomicStore(AtomicStore { ptr, value, order }))
+    }
+
+    /// `d = atomic_rmw op ptr, value, order`: the value before.
+    pub fn atomic_rmw(
+        self: &mut Builder,
+        op: RmwOp,
+        ptr: VReg,
+        value: VReg,
+        order: Order,
+    ) Stop!VReg {
+        let dst = self.fresh(self.class_of(value))?
+        self.emit(.AtomicRmw(AtomicRmw { op, dst, ptr, value, order }))?
+        Ok(dst)
+    }
+
+    /// `d, ok = atomic_cmpxchg ..`: the value before and whether `replacement` was written.
+    pub fn atomic_cmpxchg(
+        self: &mut Builder,
+        weak: bool,
+        ptr: VReg,
+        expected: VReg,
+        replacement: VReg,
+        success: Order,
+        failure: Order,
+    ) Stop!(VReg, VReg) {
+        let dst = self.fresh(self.class_of(expected))?
+        let ok = self.fresh(.I8)?
+        self.emit(.AtomicCmpXchg(AtomicCmpXchg {
+            weak,
+            dst,
+            ok,
+            ptr,
+            expected,
+            replacement,
+            success,
+            failure
+        }))?
+        Ok((dst, ok))
+    }
+
+    /// `fence order`.
+    pub fn fence(self: &mut Builder, order: Order) Stop!void { self.emit(.Fence(order)) }
+
+    /// `jump to`.
+    pub fn jump(self: &mut Builder, to: BlockId) Stop!void { self.emit(.Jump(to)) }
+
+    /// `cmp_branch cond a, b, then, otherwise`.
+    pub fn cmp_branch(
+        self: &mut Builder,
+        cond: Cond,
+        a: VReg,
+        b: Operand,
+        then: BlockId,
+        otherwise: BlockId,
+    ) Stop!void {
+        self.emit(.CmpBranch(CmpBranch { cond, a, b, then, otherwise }))
+    }
+
+    /// `switch value, default, [targets]`.
+    pub fn switch_to(
+        self: &mut Builder,
+        value: VReg,
+        default: BlockId,
+        targets: []BlockId,
+    ) Stop!void {
+        self.emit(.Switch(Switch { value, default, targets }))
+    }
+
+    /// `ret (parts)`.
+    pub fn ret(self: &mut Builder, parts: []PartReg) Stop!void { self.emit(.Ret(parts)) }
+
+    /// `trap site`.
+    pub fn trap(self: &mut Builder, site: TrapId) Stop!void { self.emit(.Trap(site)) }
+
+    /// `unreachable`.
+    pub fn unreachable(self: &mut Builder) Stop!void { self.emit(.Unreachable) }
+
+    /// `results = call ..`: the registers of the result parts, in the order of `results`.
+    pub fn call(
+        self: &mut Builder,
+        callee: Callee,
+        info: CallInfo,
+        args: []PartReg,
+        results: []PartClass,
+    ) Stop!Run(VReg) {
+        defer var defined = List(PartReg).init(self.alloc)
+        for result in results {
+            let reg = self.fresh(result.class)?
+            defined.push(PartReg { part: result.part, reg })?
+        }
+        let first = if defined.first() is Some(part) { part.reg } else { VReg.MIN }
+        self.emit(.Call(Call { callee, info, args, results: defined.as_slice() }))?
+        Ok(Run(VReg).init(first, results.len.truncate(u32)))
+    }
+
+    /// `ctx_switch from, to`.
+    pub fn ctx_switch(self: &mut Builder, from: VReg, to: VReg) Stop!void {
+        self.emit(.CtxSwitch(CtxSwitch { from, to }))
+    }
+
+    /// `d = param part`, a register of `class`.
+    pub fn param(self: &mut Builder, class: Class, part: Part) Stop!VReg {
+        let dst = self.fresh(class)?
+        self.emit(.Param(Param { dst, part }))?
+        Ok(dst)
+    }
+
+    /// `d = stack_check limit`, a register of `class`.
+    pub fn stack_check(self: &mut Builder, class: Class, limit: VReg) Stop!VReg {
+        let dst = self.fresh(class)?
+        self.emit(.StackCheck(StackCheck { dst, limit }))?
+        Ok(dst)
+    }
+
+    /// `pos at`.
+    pub fn pos(self: &mut Builder, at: u32) Stop!void { self.emit(.Pos(at)) }
+
+    // -- the stored form --------------------------------------------------------------------
+
+    // The record of `inst`: the inverse of `Function.inst`.  What does not fit the record goes
+    // to the side arrays.
+    fn encode(self: &mut Builder, inst: Inst) Stop!Record {
+        match inst {
+            .IConst(i) => Ok(wide(.IConst, i.dst, i.value.bit_cast(u64))),
+            .FConst(i) => Ok(wide(.FConst, i.dst, i.bits)),
+            .AddrOf(i) => self.encode_addr_of(i),
+            .TlsAddr(i) => Ok(encode_tls_addr(i)),
+            .Unary(i) => Ok(plain(.Unary, i.op as u8, i.dst.raw(), i.a.raw(), 0)),
+            .Convert(i) => Ok(plain(.Convert, i.op as u8, i.dst.raw(), i.a.raw(), 0)),
+            .Binary(i) => Ok(with_operand(.Binary, i.op as u8, i.dst.raw(), i.a.raw(), i.b)),
+            .Carry(i) => self.encode_carry(i),
+            .TrapArith(i) => self.encode_trap_arith(i),
+            .CmpTrap(i) => Ok(encode_cmp_trap(i)),
+            .FloatUnary(i) => Ok(plain(.FloatUnary, i.op as u8, i.dst.raw(), i.a.raw(), 0)),
+            .FloatBinary(i) => Ok(encode_float_binary(i)),
+            .Fma(i) => self.encode_fma(i),
+            .CmpSet(i) => Ok(with_operand(.CmpSet, i.cond as u8, i.dst.raw(), i.a.raw(), i.b)),
+            .Select(i) => self.encode_select(i),
+            .Load(i) => self.encode_load(i),
+            .Store(i) => self.encode_store(i),
+            .Copy(i) => Ok(with_operand(.Copy, 0, i.dst.raw(), i.src.raw(), i.len)),
+            .Fill(i) => Ok(encode_fill(i)),
+            .AtomicLoad(i) => Ok(plain(.AtomicLoad, i.order as u8, i.dst.raw(), i.ptr.raw(), 0)),
+            .AtomicStore(i) => Ok(encode_atomic_store(i)),
+            .AtomicRmw(i) => Ok(encode_rmw(i)),
+            .AtomicCmpXchg(i) => self.encode_cmpxchg(i),
+            .Fence(order) => Ok(plain(.Fence, order as u8, 0, 0, 0)),
+            .Jump(to) => Ok(plain(.Jump, 0, to.raw(), 0, 0)),
+            .CmpBranch(i) => self.encode_cmp_branch(i),
+            .Switch(i) => self.encode_switch(i),
+            .Ret(parts) => self.encode_ret(parts),
+            .Trap(site) => Ok(plain(.Trap, 0, site.raw(), 0, 0)),
+            .Unreachable => Ok(plain(.Unreachable, 0, 0, 0, 0)),
+            .Call(i) => self.encode_call(i),
+            .CtxSwitch(i) => Ok(plain(.CtxSwitch, 0, i.from.raw(), i.to.raw(), 0)),
+            .Param(i) => Ok(encode_param(i)),
+            .StackCheck(i) => Ok(plain(.StackCheck, 0, i.dst.raw(), i.limit.raw(), 0)),
+            .Pos(at) => Ok(plain(.Pos, 0, at, 0, 0)),
+        }
+    }
+
+    fn encode_addr_of(self: &mut Builder, i: AddrOf) Stop!Record {
+        let at = self.encode_addr(i.addr)?
+        Ok(record(.AddrOf, at.flags, 0, i.dst.raw(), at.b, at.c))
+    }
+
+    fn encode_carry(self: &mut Builder, i: Carry) Stop!Record {
+        let at = self.push_extra(i.b.raw(), i.carry_in.raw(), i.carry_out.raw())?
+        Ok(plain(.Carry, i.op as u8, i.dst.raw(), i.a.raw(), at))
+    }
+
+    fn encode_fma(self: &mut Builder, i: Fma) Stop!Record {
+        let at = self.push_extra(i.b.raw(), i.c.raw(), 0)?
+        Ok(plain(.Fma, 0, i.dst.raw(), i.a.raw(), at))
+    }
+
+    fn encode_select(self: &mut Builder, i: Select) Stop!Record {
+        let at = self.push_extra(raw_of(i.b), i.then.raw(), i.otherwise.raw())?
+        Ok(record(.Select, imm_flag(i.b), i.cond as u8, i.dst.raw(), i.a.raw(), at))
+    }
+
+    fn encode_cmpxchg(self: &mut Builder, i: AtomicCmpXchg) Stop!Record {
+        let at = self.push_extra(i.expected.raw(), i.replacement.raw(), i.ok.raw())?
+        let flags = if i.weak { FLAG_IMM } else { 0 }
+        var r = record(.AtomicCmpXchg, flags, i.success as u8, i.dst.raw(), i.ptr.raw(), at)
+        r.aux2 = i.failure as u8
+        Ok(r)
+    }
+
+    fn encode_cmp_branch(self: &mut Builder, i: CmpBranch) Stop!Record {
+        let at = self.targets.len().truncate(u32)
+        self.targets.push(i.then)?
+        self.targets.push(i.otherwise)?
+        Ok(record(.CmpBranch, imm_flag(i.b), i.cond as u8, i.a.raw(), raw_of(i.b), at))
+    }
+
+    fn encode_switch(self: &mut Builder, i: Switch) Stop!Record {
+        let at = self.targets.len().truncate(u32)
+        self.targets.push(i.default)?
+        self.targets.extend_from_slice(i.targets)?
+        Ok(plain(.Switch, 0, i.value.raw(), at, i.targets.len.truncate(u32)))
+    }
+
+    fn encode_ret(self: &mut Builder, parts: []PartReg) Stop!Record {
+        let at = self.parts.len().truncate(u32)
+        self.parts.extend_from_slice(parts)?
+        Ok(plain(.Ret, 0, 0, at, parts.len.truncate(u32)))
+    }
+
+    fn encode_trap_arith(self: &mut Builder, i: TrapArith) Stop!Record {
+        let b = i.b ?? .Imm(0)
+        let at = self.push_extra(raw_of(b), i.site.raw(), 0)?
+        let flags = imm_flag(b) | (if i.signed { FLAG_SECOND } else { 0 })
+        var r = record(.TrapArith, flags, 0, i.dst.raw(), i.a.raw(), at)
+        r.aux2 = i.op as u8
+        Ok(r)
+    }
+
+    fn encode_load(self: &mut Builder, i: Load) Stop!Record {
+        let at = self.encode_addr(i.addr)?
+        let flags = at.flags | (if i.ext == .Sign { ADDR_OPTION } else { 0 })
+        Ok(record(.Load, flags, i.mem as u8, i.dst.raw(), at.b, at.c))
+    }
+
+    fn encode_store(self: &mut Builder, i: Store) Stop!Record {
+        let at = self.encode_addr(i.addr)?
+        let flags = at.flags | (if i.value is .Imm(_) { ADDR_OPTION } else { 0 })
+        Ok(record(.Store, flags, i.mem as u8, raw_of(i.value), at.b, at.c))
+    }
+
+    fn encode_call(self: &mut Builder, i: Call) Stop!Record {
+        let parts = self.parts.len().truncate(u32)
+        self.parts.extend_from_slice(i.args)?
+        self.parts.extend_from_slice(i.results)?
+        let at = self.push_extra(
+            i.args.len.truncate(u32),
+            i.results.len.truncate(u32),
+            i.info.stack_bytes,
+        )?
+        if i.info.stack_bytes > self.out_bytes { self.out_bytes = i.info.stack_bytes }
+        let variadic = if i.info.variadic { FLAG_SECOND } else { 0 }
+        match i.callee {
+            .Direct(symbol) => Ok(
+                record(.Call, variadic, i.info.conv as u8, symbol.raw(), parts, at),
+            ),
+            .Indirect(reg) => Ok(
+                record(.Call, variadic | FLAG_IMM, i.info.conv as u8, reg.raw(), parts, at),
+            ),
+        }
+    }
+
+    // The base of `addr` in the flags and slot `b`; in slot `c` its displacement, or the place
+    // in `extra` of its index register and displacement.
+    fn encode_addr(self: &mut Builder, addr: Addr) Stop!AddrSlots {
+        let (kind, b) = match addr.base {
+            .Reg(reg) => (BASE_REG, reg.raw()),
+            .Slot(slot) => (BASE_SLOT, slot.raw()),
+            .Symbol(symbol) => (BASE_SYMBOL, symbol.raw()),
+            .In => (BASE_IN, 0u32),
+            .Out => (BASE_OUT, 0u32),
+        }
+        let disp = addr.disp.bit_cast(u32)
+        let index = addr.index ?? return Ok(AddrSlots { flags: kind, b, c: disp })
+        let at = self.push_extra(index.reg.raw(), disp, 0)?
+        let flags = kind | ADDR_INDEXED | ((index.scale as u8) << ADDR_SCALE_SHIFT)
+        Ok(AddrSlots { flags, b, c: at })
+    }
+
+    // Appends three words to `extra`; the index of the first.
+    fn push_extra(self: &mut Builder, first: u32, second: u32, third: u32) Stop!u32 {
+        let at = self.extra.len().truncate(u32)
+        self.extra.extend_from_slice(&[first, second, third])?
+        Ok(at)
+    }
+}
+
+// More instructions than this do not fit the 32-bit indexes of the side arrays.
+const MAX_RECORDS: usize = 0x1000_0000
+
+fn record(op: Op, flags: u8, aux: u8, a: u32, b: u32, c: u32) Record {
+    Record { op, flags, aux, aux2: 0, a, b, c }
+}
+
+// A record whose slots `b` and `c` hold the 64 bits of `value`.
+fn wide(op: Op, dst: VReg, value: u64) Record {
+    record(op, 0, 0, dst.raw(), value.truncate(u32), (value >> 32).truncate(u32))
+}
+
+// A record without flags.
+fn plain(op: Op, aux: u8, a: u32, b: u32, c: u32) Record { record(op, 0, aux, a, b, c) }
+
+// A record whose slot `c` is a register or an immediate.
+fn with_operand(op: Op, aux: u8, a: u32, b: u32, c: Operand) Record {
+    record(op, imm_flag(c), aux, a, b, raw_of(c))
+}
+
+fn encode_tls_addr(i: TlsAddr) Record {
+    plain(.TlsAddr, 0, i.dst.raw(), i.symbol.raw(), i.addend.bit_cast(u32))
+}
+
+fn encode_cmp_trap(i: CmpTrap) Record {
+    record(.CmpTrap, imm_flag(i.b), i.cond as u8, i.a.raw(), raw_of(i.b), i.site.raw())
+}
+
+fn encode_float_binary(i: FloatBinary) Record {
+    plain(.FloatBinary, i.op as u8, i.dst.raw(), i.a.raw(), i.b.raw())
+}
+
+fn encode_fill(i: Fill) Record {
+    let flags = imm_flag(i.byte) | (if i.len is .Imm(_) { FLAG_SECOND } else { 0 })
+    record(.Fill, flags, 0, i.dst.raw(), raw_of(i.byte), raw_of(i.len))
+}
+
+fn encode_atomic_store(i: AtomicStore) Record {
+    plain(.AtomicStore, i.order as u8, i.value.raw(), i.ptr.raw(), 0)
+}
+
+fn encode_rmw(i: AtomicRmw) Record {
+    var r = plain(.AtomicRmw, i.order as u8, i.dst.raw(), i.ptr.raw(), i.value.raw())
+    r.aux2 = i.op as u8
+    r
+}
+
+fn encode_param(i: Param) Record {
+    let (kind, value) = pack_part(i.part)
+    plain(.Param, 0, i.dst.raw(), kind, value)
+}
+
+fn raw_of(operand: Operand) u32 {
+    match operand {
+        .Reg(reg) => reg.raw(),
+        .Imm(value) => value.bit_cast(u32),
+    }
+}
+
+fn imm_flag(operand: Operand) u8 {
+    match operand {
+        .Reg(_) => 0,
+        .Imm(_) => FLAG_IMM,
+    }
+}
+
+// The kind number and the value of `part`: the inverse of `function.unpack_part`.
+fn pack_part(part: Part) (u32, u32) {
+    match part {
+        .Int(k) => (PART_INT, k as u32),
+        .Float(k) => (PART_FLOAT, k as u32),
+        .Stack(offset) => (PART_STACK, offset),
+        .Sret => (PART_SRET, 0u32),
+    }
+}
+
+fn v(n: u32) VReg { VReg.try_from(n) ?? VReg.MIN }
+
+fn b(n: u32) BlockId { BlockId.try_from(n) ?? BlockId.MIN }
+
+fn t(n: u32) TrapId { TrapId.try_from(n) ?? TrapId.MIN }
+
+fn y(n: u32) SymbolId { SymbolId.try_from(n) ?? SymbolId.MIN }
+
+const SAMPLE_PARTS: [3]PartReg = [
+    PartReg { part: .Int(0), reg: v(1) },
+    PartReg { part: .Float(1), reg: v(2) },
+    PartReg { part: .Stack(24), reg: v(3) },
+]
+const SAMPLE_RESULTS: [2]PartReg = [
+    PartReg { part: .Sret, reg: v(8) },
+    PartReg { part: .Float(0), reg: v(9) },
+]
+const SAMPLE_TARGETS: [3]BlockId = [b(4), b(2), b(4)]
+const INDEXED: Addr = Addr {
+    base: .Reg(v(1)),
+    index: Some(Index { reg: v(2), scale: .X8 }),
+    disp: -16
+}
+
+// One instruction of every case, and of every way a case stores its operands.
+// fmt-allow: too-long-fn a table
+fn samples() [48]Inst {
+    let slot1 = SlotId.try_from(1) ?? SlotId.MIN
+    let call_info = CallInfo { conv: .Charmi, variadic: true, stack_bytes: 32 }
+    [
+        Inst.Param(Param { dst: v(0), part: .Int(3) }),
+        .Param(Param { dst: v(1), part: .Float(200) }),
+        .Param(Param { dst: v(2), part: .Stack(4096) }),
+        .Param(Param { dst: v(3), part: .Sret }),
+        .Pos(77),
+        .IConst(IConst { dst: v(4), value: i64.MIN }),
+        .IConst(IConst { dst: v(5), value: 0x1_0000_0001 }),
+        .FConst(FConst { dst: v(6), bits: 0xFFF8_0000_0000_0001 }),
+        .AddrOf(AddrOf { dst: v(7), addr: INDEXED }),
+        .AddrOf(AddrOf { dst: v(7), addr: Addr.at(.Slot(slot1), 8) }),
+        .AddrOf(AddrOf { dst: v(7), addr: Addr.at(.Symbol(y(1)), -1) }),
+        .AddrOf(AddrOf { dst: v(7), addr: Addr.at(.In, 16) }),
+        .AddrOf(AddrOf { dst: v(7), addr: Addr.at(.Out, 0) }),
+        .TlsAddr(TlsAddr { dst: v(8), symbol: y(1), addend: -8 }),
+        .Unary(Unary { op: .Bswap, dst: v(9), a: v(4) }),
+        .Convert(Convert { op: .FtouiSat, dst: v(10), a: v(6) }),
+        .Binary(Binary { op: .Rotr, dst: v(11), a: v(4), b: .Reg(v(5)) }),
+        .Binary(Binary { op: .Sub, dst: v(11), a: v(4), b: .Imm(-5) }),
+        .Carry(Carry {
+            op: .SubBorrow,
+            dst: v(12),
+            carry_out: v(13),
+            a: v(4),
+            b: v(5),
+            carry_in: v(3)
+        }),
+        .TrapArith(TrapArith {
+            op: .Mul,
+            signed: true,
+            dst: v(14),
+            a: v(4),
+            b: Some(.Imm(3)),
+            site: t(1)
+        }),
+        .TrapArith(TrapArith {
+            op: .Add,
+            signed: false,
+            dst: v(14),
+            a: v(4),
+            b: Some(.Reg(v(5))),
+            site: t(0)
+        }),
+        .TrapArith(TrapArith { op: .Neg, signed: true, dst: v(14), a: v(4), b: None, site: t(1) }),
+        .CmpTrap(CmpTrap { cond: .Ugt, a: v(4), b: .Imm(255), site: t(1) }),
+        .FloatUnary(FloatUnary { op: .Fsqrt, dst: v(15), a: v(6) }),
+        .FloatBinary(FloatBinary { op: .Fmax, dst: v(16), a: v(6), b: v(15) }),
+        .Fma(Fma { dst: v(17), a: v(6), b: v(15), c: v(16) }),
+        .CmpSet(CmpSet { cond: .Fge, dst: v(18), a: v(6), b: .Reg(v(15)) }),
+        .Select(Select {
+            cond: .Sle,
+            dst: v(19),
+            a: v(4),
+            b: .Imm(-1),
+            then: v(6),
+            otherwise: v(15)
+        }),
+        .Load(Load { dst: v(20), mem: .I16, ext: .Sign, addr: INDEXED }),
+        .Load(Load { dst: v(20), mem: .F32, ext: .Zero, addr: Addr.at(.Slot(slot1), 4) }),
+        .Store(Store { mem: .I8, addr: INDEXED, value: .Imm(-1) }),
+        .Store(Store { mem: .F64, addr: Addr.at(.Out, 8), value: .Reg(v(6)) }),
+        .Copy(Copy { dst: v(7), src: v(8), len: .Imm(24) }),
+        .Fill(Fill { dst: v(7), byte: .Imm(0), len: .Reg(v(4)) }),
+        .Fill(Fill { dst: v(7), byte: .Reg(v(3)), len: .Imm(4096) }),
+        .AtomicLoad(AtomicLoad { dst: v(21), ptr: v(7), order: .Acquire }),
+        .AtomicStore(AtomicStore { ptr: v(7), value: v(4), order: .Release }),
+        .AtomicRmw(AtomicRmw { op: .Umax, dst: v(22), ptr: v(7), value: v(4), order: .AcqRel }),
+        .AtomicCmpXchg(AtomicCmpXchg {
+            weak: true,
+            dst: v(23),
+            ok: v(24),
+            ptr: v(7),
+            expected: v(4),
+            replacement: v(5),
+            success: .SeqCst,
+            failure: .Acquire,
+        }),
+        .Fence(.SeqCst),
+        .Call(Call {
+            callee: .Direct(y(0)),
+            info: call_info,
+            args: &SAMPLE_PARTS,
+            results: &SAMPLE_RESULTS
+        }),
+        .Call(Call { callee: .Indirect(v(7)), info: CallInfo.plain(.C), args: &[], results: &[] }),
+        .CtxSwitch(CtxSwitch { from: v(7), to: v(8) }),
+        .StackCheck(StackCheck { dst: v(25), limit: v(7) }),
+        .CmpBranch(CmpBranch { cond: .Ult, a: v(4), b: .Imm(10), then: b(1), otherwise: b(2) }),
+        .Switch(Switch { value: v(4), default: b(3), targets: &SAMPLE_TARGETS }),
+        .Ret(&SAMPLE_PARTS),
+        .Trap(t(1)),
+    ]
+}
+
+// Emits the samples, a block ending at each terminator and one more for `jump` and
+// `unreachable`; the number of samples that do not read back as they were emitted.
+fn misread(ctx: &Ctx, name: Sym) Stop!usize {
+    var builder = Builder.init(ctx, name, .Charmi, .I64)
+    errdefer builder.discard()
+    for _ in 0..30 { _ = builder.fresh(.I64)? }
+    _ = builder.symbol(name, .Program)?
+    let insts = samples()
+    var open = false
+    for inst in &insts {
+        if not open {
+            let block = builder.block()?
+            builder.begin(block)?
+            open = true
+        }
+        builder.emit(inst)?
+        open = not inst.is_terminator()
+    }
+    let last = builder.block()?
+    builder.begin(last)?
+    builder.unreachable()?
+    defer let f = builder.finish()?
+    var wrong: usize = 0
+    var at: usize = 0
+    for block in f.block_ids().iter() {
+        for id in f.block(block).iter() {
+            if insts.get(at) is Some(want) and f.inst(id) != *want { wrong += 1 }
+            at += 1
+        }
+    }
+    if at != insts.len + 1 or f.block_ids().len != 5 or f.out_bytes != 32 { wrong += 1 }
+    Ok(wrong)
+}
+
+test "every instruction reads back as it was emitted" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let name = kit.sym("app.f")?
+    let ctx = kit.ctx()
+    let wrong = misread(&ctx, name)
+    _ = ctx.finish()
+    expect wrong is Ok(0)
+}
+
+// Three blocks begun in the order 0, 2, 1, each naming the others; what the second block of the
+// layout branches to (then, otherwise), and where the first jumps.
+fn renumbered(ctx: &Ctx, name: Sym) Stop!(BlockId, BlockId, BlockId) {
+    var builder = Builder.init(ctx, name, .C, .I64)
+    errdefer builder.discard()
+    let entry = builder.block()?
+    let late = builder.block()?
+    let early = builder.block()?
+    builder.begin(entry)?
+    builder.jump(early)?
+    builder.begin(early)?
+    let x = builder.iconst(.I32, 1)?
+    builder.cmp_branch(.Eq, x, .Imm(0), late, early)?
+    builder.begin(late)?
+    builder.ret(&[])?
+    defer let f = builder.finish()?
+    let first = f.block(b(0)).get(0) ?? return Err(ctx.bug("test: no entry"))
+    let second = f.block(b(1)).get(1) ?? return Err(ctx.bug("test: no second block"))
+    let Inst.Jump(to) = f.inst(first) else { return Err(ctx.bug("test: not a jump")) }
+    let Inst.CmpBranch(taken) = f.inst(second) else { return Err(ctx.bug("test: not a branch")) }
+    Ok((taken.then, taken.otherwise, to))
+}
+
+test "blocks are numbered in the order they were begun, and branches follow" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let name = kit.sym("app.g")?
+    let ctx = kit.ctx()
+    let read = renumbered(&ctx, name)
+    _ = ctx.finish()
+    expect read? == (b(2), b(1), b(1))
+}
+
+// What the builder says to an instruction outside a block, a block begun twice, and a function
+// finished with a block still open.
+fn misuse(ctx: &Ctx, name: Sym) Stop!(bool, bool, bool) {
+    var builder = Builder.init(ctx, name, .C, .I64)
+    let outside = builder.unreachable() is Err(_)
+    let block = builder.block() else |stop| {
+        builder.discard()
+        return Err(stop)
+    }
+    let begun = builder.begin(block) is Ok(_)
+    let twice = builder.begin(block) is Err(_)
+    let unfinished = builder.finish()
+    match unfinished {
+        Ok(f) => {
+            f.deinit()
+            Ok((outside and begun, twice, false))
+        },
+        Err(_) => Ok((outside and begun, twice, true)),
+    }
+}
+
+test "the builder refuses what costs nothing to check" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let name = kit.sym("app.h")?
+    let ctx = kit.ctx()
+    let refused = misuse(&ctx, name)
+    let reason = ctx.finish()
+    expect refused is Ok((true, true, true))
+    let Some(why) = reason else { return Err(testing.fail("no reason was kept")) }
+    expect why.stop == Stop.Bug
+}

@@ -121,6 +121,18 @@ pub const Place = struct {
     pub path: []Projection,
 }
 
+// The span of one operand of one instruction.  12 bytes.
+const OperandSpan = struct {
+    inst: InstId,
+    index: u32,
+    span: SpanId,
+
+    fn key(self: &OperandSpan) u64 { span_key(self.inst, self.index) }
+}
+
+// The order of operand spans: by instruction, then by operand.
+fn span_key(inst: InstId, index: u32) u64 { (inst.raw() as u64) << 32 | index as u64 }
+
 /// A source range: byte offsets from the first byte of the function's declaration.  12 bytes.
 pub const Span = struct {
     pub lo: u32,
@@ -170,6 +182,9 @@ pub const Attrs = struct {
     /// The symbol of `@export`.
     pub export_name: ?Sym,
     pub inlining: Inline,
+    /// `@result_below(s)` (10.2): the index of the slice parameter `s`.  The result is a `?usize`
+    /// whose `Some` payload is promised to be below that argument's length (5.3).
+    pub result_below: ?u32,
 
     /// True for a function C may call: an item-level `extern "c" fn` with a body, or an
     /// `@export` (5.5: its stack is what a C caller leaves).
@@ -187,6 +202,7 @@ pub const Attrs = struct {
             conv: .Charmi,
             export_name: None,
             inlining: .Auto,
+            result_below: None,
         }
     }
 }
@@ -355,6 +371,8 @@ pub const Function = linear struct {
     blocks: List(BlockRec),
     insts: List(Rec),
     inst_spans: List(?SpanId),
+    // The spans of operands that have syntax of their own, ordered by (instruction, index).
+    operand_spans: List(OperandSpan),
     operands: List(Operand),
     calls: List(CallRec),
     int_arms: List(IntArm),
@@ -379,6 +397,7 @@ pub const Function = linear struct {
             blocks: List(BlockRec).init(alloc),
             insts: List(Rec).init(alloc),
             inst_spans: List(?SpanId).init(alloc),
+            operand_spans: List(OperandSpan).init(alloc),
             operands: List(Operand).init(alloc),
             calls: List(CallRec).init(alloc),
             int_arms: List(IntArm).init(alloc),
@@ -404,6 +423,7 @@ pub const Function = linear struct {
             blocks,
             insts,
             inst_spans,
+            operand_spans,
             operands,
             calls,
             int_arms,
@@ -420,6 +440,7 @@ pub const Function = linear struct {
         blocks.deinit()
         insts.deinit()
         inst_spans.deinit()
+        operand_spans.deinit()
         operands.deinit()
         calls.deinit()
         int_arms.deinit()
@@ -515,6 +536,21 @@ pub const Function = linear struct {
     pub fn inst_span(self: &Function, id: InstId) ?SpanId {
         let span = self.inst_spans.get(id.raw() as usize) ?? return None
         *span
+    }
+
+    /// The span of operand `index` of instruction `id`, numbered as `Inst.operands` lists them,
+    /// when lowering gave it one (an operand with syntax of its own: an argument, a field value).
+    pub fn operand_span(self: &Function, id: InstId, index: u32) ?SpanId {
+        let spans = self.operand_spans.as_slice()
+        var lo: usize = 0
+        var hi = spans.len
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let entry = spans.get(mid) ?? return None
+            if entry.key() < span_key(id, index) { lo = mid + 1 } else { hi = mid }
+        }
+        let found = spans.get(lo) ?? return None
+        if found.key() == span_key(id, index) { Some(found.span) } else { None }
     }
 
     /// The span of the terminator of `block`.
@@ -1154,6 +1190,27 @@ pub const Builder = linear struct {
         Ok(id)
     }
 
+    /// Gives operand `index` of instruction `id` (numbered as `Inst.operands` lists them) the
+    /// span `span`.  Operands are given spans in increasing (instruction, index) order.
+    pub fn operand_span(self: &mut Builder, id: InstId, index: u32, span: SpanId) Stop!void {
+        if not self.has_span(Some(span)) { return Err(self.ctx.bug("cir builder: a foreign span")) }
+        if id.raw() as usize >= self.function.insts.len() {
+            return Err(self.ctx.bug("cir builder: an operand span of a foreign instruction"))
+        }
+        var operands = List(Operand).init(self.ctx.alloc())
+        defer operands.deinit()
+        self.function.inst(id).operands(&mut operands)?
+        if index as usize >= operands.len() {
+            return Err(self.ctx.bug("cir builder: an operand span past the last operand"))
+        }
+        let entry = OperandSpan { inst: id, index, span }
+        if self.function.operand_spans.last() is Some(previous) and previous.key() >= entry.key() {
+            return Err(self.ctx.bug("cir builder: operand spans out of order"))
+        }
+        self.function.operand_spans.push(entry)?
+        Ok()
+    }
+
     /// What `end(term, span)` would refuse, if anything.
     pub fn check_end(self: &Builder, term: &Terminator, span: ?SpanId) ?Refusal {
         if self.open is None { return Some(.NoOpenBlock) }
@@ -1403,10 +1460,11 @@ fn mark_registers(function: &mut Function, types: &Types, ctx: &Ctx) Stop!void {
     }
 }
 
-test "an instruction record is 16 bytes, a place 8, a local 16, a span 12" {
+test "an instruction record is 16 bytes, a place 8, a local 16, a span 12, an operand's 12" {
     testing.expect_eq(16usize, Rec.size)?
     testing.expect_eq(8usize, PlaceRec.size)?
     testing.expect_eq(16usize, Local.size)?
     testing.expect_eq(12usize, Span.size)?
+    testing.expect_eq(12usize, OperandSpan.size)?
     expect Projection.size <= 12
 }

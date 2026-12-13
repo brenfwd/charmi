@@ -1,0 +1,111 @@
+// index.decls: from a declaration's path to what the index knows of it.
+//
+// Exports, each imported by name (`import index.decls.DeclMap`): `DeclMap`, `DeclRef`.
+//
+// `sema`'s input queries start from a `DeclId`: its kind, its head and body fingerprints, and
+// where its syntax is.  `DeclMap` answers each with one hash-map probe and no other memory read
+// (the record is copied in when the file is declared), so the cost of a lookup is that of
+// `Map.get` on a `u32` key: tens of nanoseconds, the same for every file size.
+//
+// The session adds a file's entries once `FileIndex.declare` has made their paths, and removes them
+// before it adds the next revision of the file.  An entry that repeats an earlier name (N0002) has
+// the earlier one's path and does not replace it.  Not thread-safe for writing: the session
+// writes between revisions and every worker reads (`&DeclMap`).
+
+import base.decl.DeclId
+import base.hash.Fingerprint
+import base.stop.Stop
+import index.entry.EntryId
+import index.entry.EntryKind
+import index.file.DeclTable
+import index.file.FileIndex
+import source.files.FileId
+import syntax.tree.ItemId
+
+/// What the index knows of one declaration.
+pub const DeclRef = struct {
+    /// The file that declares it.
+    pub file: FileId,
+    /// Its entry in the file's index.
+    pub entry: EntryId,
+    /// What it is.
+    pub kind: EntryKind,
+    /// The top-level item that holds it.
+    pub item: ItemId,
+    /// Its outermost node, as an offset in the item (`Syntax.node_in_item`).
+    pub node: u32,
+    /// The fingerprint of its head (`syntax.hash.head_hash`).
+    pub head: Fingerprint,
+    /// The fingerprint of its body block or initializer, when it has one.
+    pub body: ?Fingerprint,
+}
+
+/// Every declared entry of the session's files, by path.
+pub const DeclMap = linear struct {
+    map: Map(u32, DeclRef),
+
+    /// An empty map.
+    pub fn init(alloc: Allocator) DeclMap { DeclMap { map: Map(u32, DeclRef).init(alloc) } }
+
+    /// Frees the map.
+    pub fn deinit(self: DeclMap) void {
+        let DeclMap { map } = self
+        map.deinit()
+    }
+
+    /// The number of declarations.
+    pub fn len(self: &DeclMap) usize { self.map.len() }
+
+    /// Adds the entries of `index`, whose paths are `ids`.
+    pub fn add_file(self: &mut DeclMap, index: &FileIndex, ids: &DeclTable) Stop!void {
+        for (i, entry) in index.entries().enumerate() {
+            if entry.duplicate { continue }
+            let id = EntryId.try_from(i.truncate(u32)) ?? return Err(.Bug)
+            let found = DeclRef {
+                file: index.file,
+                entry: id,
+                kind: entry.kind,
+                item: entry.item,
+                node: entry.outer,
+                head: index.head_hash(id),
+                body: index.body_hash(id),
+            }
+            _ = self.map.insert(ids.decl_of(id).raw(), found)?
+        }
+        Ok()
+    }
+
+    /// Removes the entries of a file whose paths were `ids`, when they still name that file.
+    pub fn remove_file(self: &mut DeclMap, file: FileId, ids: &DeclTable) void {
+        for id in ids.as_slice() {
+            let key = id.raw()
+            let still = if self.map.get(&key) is Some(found) { found.file == file } else { false }
+            if still { _ = self.map.remove(&key) }
+        }
+    }
+
+    /// What the index knows of `decl`; `None` for a path no file declares (a package, a module,
+    /// an item a macro or a compile-time block makes).
+    pub fn find(self: &DeclMap, decl: DeclId) ?DeclRef {
+        let found = self.map.get(&decl.raw())?
+        Some(*found)
+    }
+
+    /// The kind of `decl`.
+    pub fn kind(self: &DeclMap, decl: DeclId) ?EntryKind {
+        let found = self.find(decl)?
+        Some(found.kind)
+    }
+
+    /// The head fingerprint of `decl`.
+    pub fn head_hash(self: &DeclMap, decl: DeclId) ?Fingerprint {
+        let found = self.find(decl)?
+        Some(found.head)
+    }
+
+    /// The body fingerprint of `decl`; `None` also for a declaration without a body.
+    pub fn body_hash(self: &DeclMap, decl: DeclId) ?Fingerprint {
+        let found = self.find(decl)?
+        found.body
+    }
+}

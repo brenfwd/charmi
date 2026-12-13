@@ -44,7 +44,13 @@ def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> 
 
 
 def cmd_check(argv: list[str]) -> int:
-    return run([find_fast_charmc(), "check", *argv], cwd=PACKAGE)
+    """Every module of the package, its `test` blocks included, through the front end and the CIR checks.
+
+    `charmc check` covers only what `main` reaches (nothing, while `main` is a stub), and `check --tests` stops
+    before the CIR checks (linearity, borrows).  A test build of the whole package checks every module, and its
+    calls through `dyn` views see every implementation the package has; `--no-run` stops before running.
+    A test build of one file checks only that file's program, so it can miss errors the package shows."""
+    return run([find_fast_charmc(), "test", "--no-run", *argv], cwd=PACKAGE)
 
 
 def cmd_build(argv: list[str]) -> int:

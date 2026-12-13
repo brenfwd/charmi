@@ -1,0 +1,391 @@
+// analysis.linearity.walk: the reporting walk over the solution of the linearity problem.
+//
+// Exports, each imported by name (`import analysis.linearity.walk.Walk`): `Walk`, `Group`,
+// `Verdict`, `Moved`.
+//
+// The walk replays every reachable block from its solved input twice, in reverse post-order.  The
+// first replay decides each `Deferred` group from the fact before its marker and keeps the fact at
+// the end of each block; the second checks every access against the fact before it and reports.
+// The facts at the ends of blocks are what the merges are checked with and what a "consumed
+// here" label is found in: from a point, back through the instructions of its block and then
+// through the predecessors where the value is dead, to the instruction that moved it.
+
+import analysis.flow.access.Access
+import analysis.flow.access.inst_accesses
+import analysis.flow.access.term_accesses
+import analysis.flow.flow.FnFlow
+import analysis.flow.paths.PathId
+import analysis.flow.solution.Solution
+import analysis.linearity.fact.Fact
+import analysis.linearity.fact.LinearProblem
+import analysis.linearity.tracked.Tracked
+import base.bitset.BitSet
+import base.ctx.Ctx
+import base.stop.Stop
+import base.stop.fatal_bug
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.inst.Deferred
+import cir.inst.Inst
+import cir.inst.Operand
+import cir.side.Decision
+import cir.side.Defers
+
+/// What the fact before a `Deferred` marker says about the values its call names (4.6).
+pub const Verdict = enum {
+    /// All live: the group runs.
+    Run,
+    /// All consumed: the group is skipped.
+    Skip,
+    /// The first is consumed and the second is not (L0202).
+    Split(PathId, PathId),
+    /// This one is consumed in part (L0202).
+    Partial(PathId),
+    /// Some value differs between paths: an error already reported; skipped.
+    Quiet,
+}
+
+/// One occurrence of a deferred call: its marker and the values its call names.
+pub const Group = struct {
+    pub marker: InstId,
+    pub block: BlockId,
+    /// The position of the marker in its block.
+    pub index: u32,
+    pub call: InstId,
+    /// The values the group names: `walk.named_of(&group)`.
+    pub named: Names,
+    pub verdict: Verdict,
+}
+
+/// A range of `Walk.names`.
+pub const Names = struct {
+    pub first: u32,
+    pub end: u32,
+
+    /// True when the group names no value.
+    pub fn is_empty(self: &Names) bool { self.first == self.end }
+}
+
+/// Where a value was moved: the instruction and the number of the operand that moved it.
+pub const Moved = struct {
+    pub at: InstId,
+    pub operand: u32,
+}
+
+/// The state of the walk over one function.
+pub const Walk = linear struct {
+    pub ctx: &Ctx,
+    pub function: &Function,
+    pub flow: &FnFlow,
+    pub tracked: &Tracked,
+    pub problem: &LinearProblem,
+    pub solution: &Solution(Fact),
+    /// The fact at the end of each block (nothing reached for an unreachable one).
+    pub outs: List(Fact),
+    /// The occurrences of deferred calls, in the order the first replay met them.
+    pub groups: List(Group),
+    /// The values the groups name, a range per group.
+    pub names: List(PathId),
+    /// Per instruction: the marker of the group it belongs to.
+    pub group_of: List(?InstId),
+    /// The decision for each group.
+    pub defers: Defers,
+
+    /// A walk over `function`, whose problem `problem` has the solution `solution`.
+    pub fn init(
+        ctx: &Ctx,
+        function: &Function,
+        flow: &FnFlow,
+        tracked: &Tracked,
+        problem: &LinearProblem,
+        solution: &Solution(Fact),
+    ) Stop!Walk {
+        let alloc = ctx.alloc()
+        var group_of = List(?InstId).init(alloc)
+        errdefer group_of.deinit()
+        for _ in function.insts().iter() { group_of.push(None)? }
+        let defers = Defers.init(alloc, function, .Run)?
+        errdefer defers.deinit()
+        var outs = List(Fact).init(alloc)
+        errdefer free_facts(outs)
+        for _ in function.blocks().iter() {
+            let empty = Fact.empty(alloc, tracked.linear_count(), tracked.option_count())?
+            if outs.try_push(empty) is Err((e, back)) {
+                back.deinit()
+                return Err(e)
+            }
+        }
+        Ok(Walk {
+            ctx,
+            function,
+            flow,
+            tracked,
+            problem,
+            solution,
+            outs,
+            groups: List(Group).init(alloc),
+            names: List(PathId).init(alloc),
+            group_of,
+            defers,
+        })
+    }
+
+    /// Frees the walk; the decisions are handed back.
+    pub fn into_defers(self: Walk) Defers {
+        let Walk { outs, groups, names, group_of, defers, .. } = self
+        free_facts(outs)
+        groups.deinit()
+        names.deinit()
+        group_of.deinit()
+        defers
+    }
+
+    /// The first replay: the decision of every group and the fact at the end of every block.
+    pub fn replay(self: &mut Walk) Stop!void {
+        let graph = self.flow.graph()
+        for position in 0..graph.reachable_count() {
+            self.ctx.check()?
+            let block = graph.rpo(position) ?? continue
+            var fact = self.solution.input(block).clone(self.ctx.alloc())?
+            errdefer fact.deinit()
+            for (index, id) in self.function.block_insts(block).iter().enumerate() {
+                if self.function.inst(id) is .Deferred(group) {
+                    self.open_group(&fact, block, index.truncate(u32), id, &group)?
+                }
+                self.step(&mut fact, id)?
+            }
+            self.step_term(&mut fact, block)?
+            if self.outs.get_mut(block.raw() as usize) is Some(slot) { slot.assign(&fact) }
+            fact.deinit()
+        }
+        Ok()
+    }
+
+    /// Applies the transfer of instruction `id` to `fact`.
+    pub fn step(self: &Walk, fact: &mut Fact, id: InstId) Stop!void {
+        defer var list = List(Access).init(self.ctx.alloc())
+        inst_accesses(self.function, self.flow.paths(), &self.function.inst(id), &mut list)?
+        for access in list.as_slice() { self.problem.apply(fact, &access) }
+        self.problem.made_none(fact, id)
+        Ok()
+    }
+
+    /// Applies the transfer of the terminator of `block` to `fact`.
+    pub fn step_term(self: &Walk, fact: &mut Fact, block: BlockId) Stop!void {
+        defer var list = List(Access).init(self.ctx.alloc())
+        term_accesses(
+            self.function,
+            self.flow.paths(),
+            &self.function.terminator(block),
+            &mut list,
+        )?
+        for access in list.as_slice() { self.problem.apply(fact, &access) }
+        Ok()
+    }
+
+    /// The fact at the end of `block`; `None` for an unreachable block.
+    pub fn out(self: &Walk, block: BlockId) ?&Fact {
+        if not self.flow.graph().reachable(block) { return None }
+        self.outs.get(block.raw() as usize)
+    }
+
+    /// The marker of the group instruction `id` belongs to.
+    pub fn in_group(self: &Walk, id: InstId) ?InstId {
+        *(self.group_of.get(id.raw() as usize) ?? return None)
+    }
+
+    /// True when instruction `id` belongs to a group that does not run.
+    pub fn skipped(self: &Walk, id: InstId) bool {
+        let marker = self.in_group(id) ?? return false
+        self.defers.get(marker) == Decision.Skip
+    }
+
+    /// The group whose marker is `marker`.
+    pub fn group(self: &Walk, marker: InstId) ?&Group {
+        for at in 0..self.groups.len() {
+            let group = self.groups.get(at) ?? break
+            if group.marker == marker { return Some(group) }
+        }
+        None
+    }
+
+    /// Where the value of linear slot `slot` was moved on the way to instruction number `index`
+    /// of `block` (the terminator when `index` is the number of instructions): the move met first
+    /// going back, through the predecessors where it is dead, nearest first.
+    pub fn find_move(self: &Walk, slot: u32, block: BlockId, index: u32) Stop!?Moved {
+        let alloc = self.ctx.alloc()
+        var seen = BitSet.init(alloc, self.function.blocks().len as usize)?
+        defer seen.deinit()
+        defer var work = List((BlockId, u32)).init(alloc)
+        work.push((block, index))?
+        _ = seen.insert(block.raw() as usize)
+        var next: usize = 0
+        while next < work.len() {
+            let (at, upto) = *(work.get(next) ?? break)
+            next += 1
+            match self.move_in(slot, at, upto)? {
+                .Found(moved) => return Ok(Some(moved)),
+                .Stopped => continue,
+                .Before => {},
+            }
+            for pred in self.flow.graph().preds(at) {
+                let fact = self.out(pred) ?? continue
+                let state = fact.state(slot)
+                if state != .Dead and state != .Mixed { continue }
+                if seen.insert(pred.raw() as usize) {
+                    work.push((pred, self.function.block_insts(pred).len))?
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    // What the instructions of `block` before number `upto` say about the move of `slot`.
+    fn move_in(self: &Walk, slot: u32, block: BlockId, upto: u32) Stop!Search {
+        let insts = self.function.block_insts(block)
+        var at = upto.min(insts.len)
+        defer var operands = List(Operand).init(self.ctx.alloc())
+        while at > 0 {
+            at -= 1
+            let id = insts.get(at) ?? break
+            if self.skipped(id) { continue }
+            let inst = self.function.inst(id)
+            operands.clear()
+            inst.operands(&mut operands)?
+            for (number, operand) in operands.as_slice().enumerate() {
+                let Operand.Move(place) = operand else { continue }
+                if self.covers(self.flow.paths().of_place(place), slot) {
+                    return Ok(.Found(Moved { at: id, operand: number.truncate(u32) }))
+                }
+            }
+            if inst.dst() is Some(dst) and self.covers(self.flow.paths().of_place(dst), slot) {
+                return Ok(.Stopped)
+            }
+            if storage_local(&inst) is Some(local) and
+                self.covers(self.flow.paths().root(local), slot) {
+                return Ok(.Stopped)
+            }
+        }
+        Ok(.Before)
+    }
+
+    // True when the subtree of `path` holds linear slot `slot`.
+    fn covers(self: &Walk, path: PathId, slot: u32) bool {
+        let slots = self.tracked.linear_of(self.flow.paths(), path)
+        slot >= slots.first and slot < slots.end
+    }
+
+    // Records the group the marker `id` opens and decides it from `fact`.
+    fn open_group(
+        self: &mut Walk,
+        fact: &Fact,
+        block: BlockId,
+        index: u32,
+        id: InstId,
+        group: &Deferred,
+    ) Stop!void {
+        let call = InstId.try_from(id.raw() + group.len)
+            ?? fatal_bug("linear: a group past the end")
+        for member in id.raw() + 1..=call.raw() {
+            if self.group_of.get_mut(member as usize) is Some(slot) { *slot = Some(id) }
+        }
+        let named = self.named(id, call)?
+        let verdict = self.verdict(fact, self.named_of_range(named))
+        self.defers.set(id, if verdict == .Run { Decision.Run } else { Decision.Skip })
+        self.groups.push(Group { marker: id, block, index, call, named, verdict })?
+        Ok()
+    }
+
+    // The linear values the call of a group takes with `move` that the group itself did not
+    // write: the values the statement names.
+    fn named(self: &mut Walk, marker: InstId, call: InstId) Stop!Names {
+        let first = self.names.len().truncate(u32)
+        let Inst.Call(v) = self.function.inst(call) else { return Ok(Names { first, end: first }) }
+        for arg in v.args {
+            let Operand.Move(place) = arg else { continue }
+            let path = self.flow.paths().of_place(place)
+            if self.tracked.linear_of(self.flow.paths(), path).is_empty() { continue }
+            if not self.written_in(marker, call, path) { self.names.push(path)? }
+        }
+        Ok(Names { first, end: self.names.len().truncate(u32) })
+    }
+
+    /// The values `group` names.
+    pub fn named_of(self: &Walk, group: &Group) []PathId { self.named_of_range(group.named) }
+
+    fn named_of_range(self: &Walk, names: Names) []PathId {
+        self.names.as_slice().slice(names.first as usize, names.end as usize) ?? &[]
+    }
+
+    // True when an instruction between `marker` and `call` writes the local of `path`.
+    fn written_in(self: &Walk, marker: InstId, call: InstId, path: PathId) bool {
+        let local = self.flow.paths().local(path)
+        for raw in marker.raw() + 1..call.raw() {
+            let id = InstId.try_from(raw) ?? continue
+            let dst = self.function.inst(id).dst() ?? continue
+            if self.function.place(dst).local == local { return true }
+        }
+        false
+    }
+
+    // The verdict on the values `named` from the fact before their group (4.6).
+    fn verdict(self: &Walk, fact: &Fact, named: []PathId) Verdict {
+        var live: ?PathId = None
+        var dead: ?PathId = None
+        for path in named {
+            let slots = self.tracked.linear_of(self.flow.paths(), path)
+            if fact.any(slots, .Mixed) { return .Quiet }
+            let some_live = fact.any(slots, .Live)
+            let some_dead = fact.any(slots, .Dead)
+            if some_live and some_dead { return .Partial(path) }
+            if some_live and live is None { live = Some(path) }
+            if some_dead and dead is None { dead = Some(path) }
+        }
+        match (dead, live) {
+            (Some(consumed), Some(kept)) => .Split(consumed, kept),
+            (Some(_), None) => .Skip,
+            (None, _) => .Run,
+        }
+    }
+}
+
+// The outcome of searching one block for a move.
+const Search = enum {
+    Found(Moved),
+    // Something on the way wrote or created the value: no move on this path.
+    Stopped,
+    // Nothing in the block: go on in the predecessors.
+    Before,
+}
+
+// Frees the facts of `facts` and the list.
+fn free_facts(facts: List(Fact)) void {
+    let rest = for fact in facts.drain() { fact.deinit() }
+    rest.free_empty()
+}
+
+// The local whose storage `inst` begins or ends.
+fn storage_local(inst: &Inst) ?LocalId {
+    match *inst {
+        .StorageLive(local) | .StorageDead(local) => Some(local),
+        .Assign(_) |
+            .Ref(_) |
+            .RawAddr(_) |
+            .Slice(_) |
+            .Unary(_) |
+            .Binary(_) |
+            .Cast(_) |
+            .Aggregate(_) |
+            .Repeat(_) |
+            .Len(_) |
+            .Discriminant(_) |
+            .Call(_) |
+            .MakeView(_) |
+            .ViewUpcast(_) |
+            .ViewConst(_) |
+            .Intrinsic(_) |
+            .Deferred(_) => None,
+    }
+}

@@ -1,0 +1,426 @@
+// index.graph_test: the module graph fixtures.
+//
+// Every `fixtures/graph/NAME.graph` describes a build: its packages, their roots and the files
+// (held in a `MemLoader`).  The graph is built the way a driver builds it, wave by wave; its
+// rendering (each module in the graph's order with what its imports name, a blank line, then the
+// diagnostics) is compared with `fixtures/graph/NAME.expect`.  A mismatch prints the actual
+// rendering between marker lines.
+//
+// A fixture is lines:
+//
+//     package NAME                  a package; the lines up to the next one are its
+//     root KIND DIR [MOUNT [ID]]    a root of its view, in order (KIND: own tests path extra dep std)
+//     dev NAME                      a `[dev-dependencies]` entry
+//     note TEXT                     the note of its diagnostics
+//     entry FILE                    a file the build starts from, of this package
+//     load MODULE                   a module every program of this package loads (`std.meta`)
+//     file PATH                     a file; the lines up to the next `file` line are its bytes
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.decl.Decls
+import base.stop.Stop
+import base.symbols.Symbols
+import diag.buf.Buf
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import index.file.index_file
+import index.graph.ModuleGraph
+import index.graph.ModuleId
+import index.graph.PackageId
+import index.graph.PackageInput
+import index.graph.Target
+import index.lookup.RootSpec
+import project.roots.RootKind
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import source.loader.LoadError
+import source.loader.Loader
+import source.memloader.MemLoader
+import std.mem
+import std.str
+import std.sync.Atomic
+import std.testing
+import syntax.parser.parse
+import syntax.tree.Syntax
+
+const FIXTURES = @embed_dir("fixtures/graph")
+
+// One package of a fixture: runs of `Spec.roots` and `Spec.devs`.
+const PackageRows = struct {
+    name: []u8,
+    roots: (usize, usize),
+    devs: (usize, usize),
+    note: ?[]u8,
+}
+
+// What a fixture says, borrowing its text.
+const Spec = linear struct {
+    packages: List(PackageRows),
+    roots: List(RootSpec),
+    devs: List([]u8),
+    entries: List((u32, []u8)),
+    loads: List((u32, []u8)),
+    files: MemLoader,
+
+    fn init(alloc: Allocator) Spec {
+        Spec {
+            packages: List(PackageRows).init(alloc),
+            roots: List(RootSpec).init(alloc),
+            devs: List([]u8).init(alloc),
+            entries: List((u32, []u8)).init(alloc),
+            loads: List((u32, []u8)).init(alloc),
+            files: MemLoader.init(alloc),
+        }
+    }
+
+    fn deinit(self: Spec) void {
+        let Spec { packages, roots, devs, entries, loads, files } = self
+        packages.deinit()
+        roots.deinit()
+        devs.deinit()
+        entries.deinit()
+        loads.deinit()
+        files.deinit()
+    }
+
+    // The package being described.
+    fn current(self: &mut Spec) Stop!&mut PackageRows {
+        let rows = self.packages.last_mut() ?? return Err(.Bug)
+        Ok(rows)
+    }
+
+    fn package_id(self: &Spec) u32 { self.packages.len().truncate(u32) - 1 }
+}
+
+fn root_kind(word: []u8) ?RootKind {
+    if word == "own" { return Some(.Own) }
+    if word == "tests" { return Some(.Tests) }
+    if word == "path" { return Some(.SearchPath) }
+    if word == "extra" { return Some(.Extra) }
+    if word == "dep" { return Some(.Dependency) }
+    if word == "std" { return Some(.Std) }
+    None
+}
+
+// The text after `word ` when `line` starts with it.
+fn after(line: []u8, word: []u8) ?[]u8 {
+    if not mem.starts_with(line, word) { return None }
+    let rest = line.slice(word.len, line.len)?
+    if not mem.starts_with(rest, " ") { return None }
+    rest.slice(1, rest.len)
+}
+
+// The first word of `text` and the rest after one space.
+fn word_of(text: []u8) ([]u8, []u8) {
+    match mem.index_of(u8, text, b' ') {
+        Some(at) => (text.slice(0, at) ?? text, text.slice(at + 1, text.len) ?? ""),
+        None => (text, ""),
+    }
+}
+
+fn read_spec(alloc: Allocator, text: []u8, spec: &mut Spec) Stop!void {
+    var rest = text
+    var file: ?[]u8 = None
+    var body = List(u8).init(alloc)
+    defer body.deinit()
+    loop {
+        if rest.len == 0 { break }
+        let end = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let line = rest.slice(0, end) ?? ""
+        rest = rest.slice(if end < rest.len { end + 1 } else { end }, rest.len) ?? ""
+        if after(line, "file") is Some(path) {
+            if file is Some(previous) { spec.files.put(previous, body.as_slice())? }
+            file = Some(path)
+            body.clear()
+            continue
+        }
+        if file is Some(_) {
+            body.extend_from_slice(line)?
+            body.push(b'\n')?
+            continue
+        }
+        read_line(line, spec)?
+    }
+    if file is Some(last) { spec.files.put(last, body.as_slice())? }
+    Ok()
+}
+
+fn read_line(line: []u8, spec: &mut Spec) Stop!void {
+    if line.len == 0 or mem.starts_with(line, "#") { return Ok() }
+    if after(line, "package") is Some(name) {
+        let at = spec.roots.len()
+        let devs = spec.devs.len()
+        spec.packages.push(PackageRows { name, roots: (at, at), devs: (devs, devs), note: None })?
+    } else if after(line, "root") is Some(rest) {
+        let (kind_word, more) = word_of(rest)
+        let (dir, more2) = word_of(more)
+        let (mount, id) = word_of(more2)
+        let kind = root_kind(kind_word) ?? return Err(.Bug)
+        spec.roots.push(RootSpec { kind, dir, mount, id })?
+        let n = spec.roots.len()
+        let rows = spec.current()?
+        rows.roots.1 = n
+    } else if after(line, "dev") is Some(name) {
+        spec.devs.push(name)?
+        let n = spec.devs.len()
+        let rows = spec.current()?
+        rows.devs.1 = n
+    } else if after(line, "note") is Some(text) {
+        let rows = spec.current()?
+        rows.note = Some(text)
+    } else if after(line, "entry") is Some(path) {
+        spec.entries.push((spec.package_id(), path))?
+    } else if after(line, "load") is Some(module) {
+        spec.loads.push((spec.package_id(), module))?
+    } else {
+        return Err(.Bug)
+    }
+    Ok()
+}
+
+/// The rendering of the graph a fixture describes.
+pub fn render(alloc: Allocator, text: []u8) Stop!List(u8) {
+    defer var spec = Spec.init(alloc)
+    read_spec(alloc, text, &mut spec)?
+    var inputs = List(PackageInput).init(alloc)
+    defer inputs.deinit()
+    for rows in spec.packages.as_slice() {
+        inputs.push(PackageInput {
+            name: rows.name,
+            roots: spec.roots.as_slice().slice(rows.roots.0, rows.roots.1) ?? &[],
+            note: rows.note,
+            dev_dependencies: spec.devs.as_slice().slice(rows.devs.0, rows.devs.1) ?? &[],
+        })?
+    }
+    render_build(
+        alloc,
+        inputs.as_slice(),
+        spec.entries.as_slice(),
+        spec.loads.as_slice(),
+        &spec.files,
+        true,
+    )
+}
+
+/// Builds the graph of the packages `inputs` from the files `entries` and the modules `loads`
+/// (each with the index of its package), reading through `loader`, and renders it: each module
+/// in the graph's order (with what its imports name when `with_imports`), a blank line, then the
+/// diagnostics.
+pub fn render_build(
+    alloc: Allocator,
+    inputs: []PackageInput,
+    entries: [](u32, []u8),
+    loads: [](u32, []u8),
+    loader: dyn &Loader,
+    with_imports: bool,
+) Stop!List(u8) {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let decls = Decls.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    defer var graph = ModuleGraph.init(alloc, scratch.allocator(), &decls, &symbols, inputs)
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for (pkg, path) in entries {
+        let id = PackageId.try_from(pkg) ?? return Err(.Bug)
+        if graph.add_file(id, path)? is None { return Err(.Bug) }
+    }
+    for (pkg, module) in loads {
+        let id = PackageId.try_from(pkg) ?? return Err(.Bug)
+        if graph.add_module(id, module, loader)? is None { return Err(.Bug) }
+    }
+    var wave = List(ModuleId).init(alloc)
+    defer wave.deinit()
+    while graph.take_wanted(&mut wave)? > 0 {
+        for id in wave.as_slice() {
+            let file = load(alloc, &mut graph, id, loader, &mut files)? ?? continue
+            let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+            var parse_problems = Buf.for_file(scratch.allocator())
+            let parsed = parse(&ctx, alloc, &files, file, &mut parse_problems)
+            parse_problems.deinit()
+            _ = ctx.finish()
+            defer let tree = parsed?
+            let syn = Syntax.from(&tree, &files)
+            let index_ctx = Ctx.init(&scratch, &symbols, &cancelled)
+            var index_problems = Buf.for_file(scratch.allocator())
+            let indexed = index_file(&index_ctx, alloc, syn, &mut index_problems)
+            index_problems.deinit()
+            _ = index_ctx.finish()
+            defer let index = indexed?
+            graph.provide(id, file, &index, syn, loader)?
+        }
+    }
+    var problems = Buf.for_file(alloc)
+    let finished = graph.finish(&mut problems)
+    var rendered: Stop!void = finished
+    if rendered is Ok(_) { rendered = dump_graph(alloc, &graph, &symbols, with_imports, &mut out) }
+    if rendered is Ok(_) { rendered = out.push(b'\n') }
+    for d in problems.as_slice() {
+        if rendered is Ok(_) { rendered = render_problem(&files, &d, &mut out) }
+    }
+    problems.deinit()
+    rendered?
+    Ok(out)
+}
+
+// Reads the file of module `id` into `files`; `None` (and the graph told) when it cannot be read.
+fn load(
+    alloc: Allocator,
+    graph: &mut ModuleGraph,
+    id: ModuleId,
+    loader: dyn &Loader,
+    files: &mut Files,
+) Stop!?FileId {
+    let path = List(u8).from_slice(alloc, graph.file_path(id))?
+    defer path.deinit()
+    let bytes = match loader.read(alloc, path.as_slice()) {
+        Ok(found) => found,
+        Err(LoadError.OutOfMemory) => return Err(.OutOfMemory),
+        Err(why) => {
+            graph.unreadable(id, why)
+            return Ok(None)
+        },
+    }
+    defer bytes.deinit()
+    Ok(Some(files.add(path.as_slice(), bytes.as_slice())?))
+}
+
+fn dump_graph(
+    alloc: Allocator,
+    graph: &ModuleGraph,
+    symbols: &Symbols,
+    with_imports: bool,
+    out: &mut List(u8),
+) Stop!void {
+    var order = List(ModuleId).init(alloc)
+    defer order.deinit()
+    graph.sorted(&mut order)?
+    for id in order.as_slice() {
+        let module = graph.module(id)
+        out.extend_from_slice("module ")?
+        out.extend_from_slice(graph.written(id))?
+        out.extend_from_slice(" [")?
+        out.extend_from_slice(graph.package_input(module.owner).name)?
+        out.extend_from_slice("] ")?
+        out.extend_from_slice(graph.file_path(id))?
+        out.extend_from_slice(
+            match module.state {
+                .Loaded => "\n",
+                .Unreadable => " unreadable\n",
+                .Wanted | .Loading => " not loaded\n",
+            },
+        )?
+        if not with_imports { continue }
+        for found in graph.imports_of(id) {
+            out.extend_from_slice("  ")?
+            out.extend_from_slice(if found.bound is Some(name) { symbols.text(name) } else { "*" })?
+            out.extend_from_slice(" -> ")?
+            dump_target(graph, symbols, &found.target, out)?
+            out.push(b'\n')?
+        }
+    }
+    Ok()
+}
+
+fn dump_target(
+    graph: &ModuleGraph,
+    symbols: &Symbols,
+    target: &Target,
+    out: &mut List(u8),
+) Stop!void {
+    match *target {
+        .Module(m) => {
+            out.extend_from_slice("module ")?
+            out.extend_from_slice(graph.written(m))?
+        },
+        .Item(item) => {
+            out.extend_from_slice("item ")?
+            out.extend_from_slice(graph.written(item.module))?
+            out.push(b'.')?
+            out.extend_from_slice(symbols.text(item.name))?
+        },
+        .ModuleGlob(m) => {
+            out.extend_from_slice("glob ")?
+            out.extend_from_slice(graph.written(m))?
+        },
+        .PackageGlob(run) => {
+            out.extend_from_slice("modules")?
+            for m in graph.glob_modules(run) {
+                out.push(b' ')?
+                out.extend_from_slice(graph.written(m))?
+            }
+        },
+        .Unresolved => out.extend_from_slice("unresolved")?,
+    }
+    Ok()
+}
+
+fn render_problem(files: &Files, d: &Diagnostic, out: &mut List(u8)) Stop!void {
+    out.extend_from_slice(if d.severity == .Error { "error " } else { "warning " })?
+    out.extend_from_slice(d.code.text())?
+    out.push(b' ')?
+    position(files, &d.primary.at, out)?
+    out.push(b' ')?
+    out.extend_from_slice(d.message)?
+    out.push(b'\n')?
+    out.extend_from_slice("  primary ")?
+    out.extend_from_slice(d.primary.text)?
+    out.push(b'\n')?
+    for label in d.labels {
+        out.extend_from_slice("  label ")?
+        position(files, &label.at, out)?
+        out.push(b' ')?
+        out.extend_from_slice(label.text)?
+        out.push(b'\n')?
+    }
+    for note in d.notes {
+        out.extend_from_slice("  note: ")?
+        out.extend_from_slice(note)?
+        out.push(b'\n')?
+    }
+    if d.help is Some(help) {
+        out.extend_from_slice("  help: ")?
+        out.extend_from_slice(help)?
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+fn position(files: &Files, at: &Pos, out: &mut List(u8)) Stop!void {
+    let span = match *at {
+        .Abs(span) => span,
+        .Rel(_) => return Err(.Bug),
+    }
+    let where = files.line_col(span.file, span.lo, .Bytes)
+    out.extend_from_slice(files.path(span.file))?
+    var digits: [20]u8 = [0] ** 20
+    out.push(b':')?
+    out.extend_from_slice(str.fmt_u64(&mut digits, where.line as u64))?
+    out.push(b':')?
+    out.extend_from_slice(str.fmt_u64(&mut digits, where.col as u64))?
+    Ok()
+}
+
+test "every graph fixture renders as its expectation" (env: &Env) {
+    let alloc = env.allocator()
+    var failed: usize = 0
+    for e in FIXTURES.entries() {
+        if not mem.ends_with(e.path, ".graph") { continue }
+        let name = e.path.slice(0, e.path.len - 6) ?? continue
+        var want_path = List(u8).init(alloc)
+        defer want_path.deinit()
+        want_path.extend_from_slice(name)?
+        want_path.extend_from_slice(".expect")?
+        let want = FIXTURES.get(want_path.as_slice()) ?? ""
+        let got = render(alloc, e.bytes)?
+        defer got.deinit()
+        if got.as_slice() != want {
+            failed += 1
+            env.eprintln("=== {}\n{}=== end", name, got.as_slice())
+        }
+    }
+    testing.expect_eq(0usize, failed)?
+}

@@ -1,0 +1,263 @@
+// index.lookup: finding a module's file below the source roots, one directory listing at a time.
+//
+// Exports, each imported by name (`import index.lookup.Listings`): `RootSpec`, `root_specs`,
+// `Listings`, `ListingId`, `Found`, `charmi_name`, `join`.
+//
+// The module graph asks the outside world one kind of question: the names in a directory
+// (`Loader.list`), each directory once per graph (`Listings` keeps the answers, and the input log
+// records them).  Whether `a/b.charmi` exists is the question whether `b.charmi` is in the
+// listing of `a`; reading the file is the driver's, once the graph has asked for it.  A directory
+// is a name without the `.charmi` suffix whose own listing succeeds.
+
+import base.stop.Stop
+import project.roots.RootKind
+import project.roots.SourceRoots
+import source.loader.Loader
+import std.hash.SipHash13
+import std.mem
+import std.testing.expect
+
+/// A source root as the graph reads it; the slices are the caller's.
+pub const RootSpec = struct {
+    /// What kind of root it is.
+    pub kind: RootKind,
+    /// The directory.
+    pub dir: []u8,
+    /// The name its modules are mounted below: a dependency's name or `std`; empty when unprefixed.
+    pub mount: []u8,
+    /// The dotted reverse-DNS identifier it is also mounted below; empty when none.
+    pub id: []u8,
+}
+
+/// The roots of `roots`, in lookup order, appended to `out`; they borrow `roots`.
+pub fn root_specs(roots: &SourceRoots, out: &mut List(RootSpec)) Stop!void {
+    for r in roots.list() {
+        out.push(RootSpec {
+            kind: r.kind,
+            dir: roots.bytes(r.dir),
+            mount: roots.bytes(r.mount),
+            id: roots.bytes(r.id),
+        })?
+    }
+    Ok()
+}
+
+/// `name.charmi`: the file name of a module named `name`.
+pub fn charmi_name(name: []u8, out: &mut List(u8)) Stop!void {
+    out.clear()
+    out.extend_from_slice(name)?
+    out.extend_from_slice(".charmi")?
+    Ok()
+}
+
+/// A directory listing of one graph.  4 bytes.
+pub const ListingId = distinct(.niche) u32
+
+// One answer: the directory, and its names in byte order (or none when it could not be listed).
+const Listing = struct {
+    dir_start: u32,
+    dir_len: u32,
+    names_start: u32,
+    names_len: u32,
+    listed: bool,
+}
+
+/// What a directory holds under one name.
+pub const Found = enum {
+    /// Nothing.
+    Nothing,
+    /// The file `name.charmi`.
+    Module,
+    /// The directory `name`.
+    Directory,
+    /// Both the file `name.charmi` and the directory `name`.
+    Both,
+}
+
+/// The directory listings asked so far.
+pub const Listings = linear struct {
+    text: List(u8),
+    names: List(u32),
+    listings: List(Listing),
+    by_hash: Map(u64, u32),
+    alloc: Allocator,
+
+    /// No listings yet.
+    pub fn init(alloc: Allocator) Listings {
+        Listings {
+            alloc,
+            text: List(u8).init(alloc),
+            names: List(u32).init(alloc),
+            listings: List(Listing).init(alloc),
+            by_hash: Map(u64, u32).init(alloc),
+        }
+    }
+
+    /// Frees them.
+    pub fn deinit(self: Listings) void {
+        let Listings { text, names, listings, by_hash, alloc: _ } = self
+        text.deinit()
+        names.deinit()
+        listings.deinit()
+        by_hash.deinit()
+    }
+
+    /// The number of directories listed.
+    pub fn len(self: &Listings) usize { self.listings.len() }
+
+    fn slice(self: &Listings, start: u32, len: u32) []u8 {
+        self.text.as_slice().slice(start as usize, (start + len) as usize) ?? ""
+    }
+
+    /// The directory of a listing.
+    pub fn dir(self: &Listings, id: ListingId) []u8 {
+        let found = self.listings.get(id.raw() as usize) ?? return ""
+        self.slice(found.dir_start, found.dir_len)
+    }
+
+    /// False when the directory could not be listed (it does not exist, or is a file).
+    pub fn listed(self: &Listings, id: ListingId) bool {
+        if self.listings.get(id.raw() as usize) is Some(found) { found.listed } else { false }
+    }
+
+    /// The number of names in a listing.
+    pub fn count(self: &Listings, id: ListingId) u32 {
+        if self.listings.get(id.raw() as usize) is Some(found) { found.names_len } else { 0 }
+    }
+
+    /// The `i`-th name of a listing, in byte order.
+    pub fn name(self: &Listings, id: ListingId, i: u32) []u8 {
+        let found = self.listings.get(id.raw() as usize) ?? return ""
+        if i >= found.names_len { return "" }
+        let at = (found.names_start + 2 * i) as usize
+        let start = *(self.names.get(at) ?? &0)
+        let len = *(self.names.get(at + 1) ?? &0)
+        self.slice(start, len)
+    }
+
+    /// True when `name` is in the listing.
+    pub fn has(self: &Listings, id: ListingId, name: []u8) bool {
+        var lo: u32 = 0
+        var hi = self.count(id)
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            match mem.compare(u8, self.name(id, mid), name) {
+                .Equal => return true,
+                .Less => { lo = mid + 1 },
+                .Greater => { hi = mid },
+            }
+        }
+        false
+    }
+
+    /// The listing of `dir`, asked of `loader` the first time.
+    pub fn listing(self: &mut Listings, loader: dyn &Loader, dir: []u8) Stop!ListingId {
+        let hash = path_hash(dir)
+        if self.by_hash.get(&hash) is Some(at) {
+            let id = ListingId.try_from(*at) ?? return Err(.Bug)
+            if self.dir(id) == dir { return Ok(id) }
+        }
+        let id = ListingId.try_from(self.listings.len().truncate(u32)) ?? return Err(.OutOfMemory)
+        let dir_start = self.text.len().truncate(u32)
+        self.text.extend_from_slice(dir)?
+        let names_start = self.names.len().truncate(u32)
+        var listed = true
+        var names_len: u32 = 0
+        match loader.list(self.alloc, dir) {
+            Ok(found) => {
+                defer found.deinit()
+                for i in 0..found.len() {
+                    let one = found.get(i) ?? ""
+                    self.names.push(self.text.len().truncate(u32))?
+                    self.names.push(one.len.truncate(u32))?
+                    self.text.extend_from_slice(one)?
+                    names_len += 1
+                }
+            },
+            Err(.OutOfMemory) => return Err(.OutOfMemory),
+            Err(_) => { listed = false },
+        }
+        self.listings.push(Listing {
+            dir_start,
+            dir_len: dir.len.truncate(u32),
+            names_start,
+            names_len,
+            listed
+        })?
+        _ = self.by_hash.insert(hash, id.raw())?
+        Ok(id)
+    }
+
+    /// What `dir` holds under `name`: the module file, the directory, both or nothing.
+    pub fn lookup(self: &mut Listings, loader: dyn &Loader, dir: []u8, name: []u8) Stop!Found {
+        let listing = self.listing(loader, dir)?
+        if not self.listed(listing) { return Ok(.Nothing) }
+        var file = List(u8).init(self.alloc)
+        defer file.deinit()
+        charmi_name(name, &mut file)?
+        let module = self.has(listing, file.as_slice())
+        var directory = false
+        if self.has(listing, name) {
+            var below = List(u8).init(self.alloc)
+            defer below.deinit()
+            join(&mut below, dir, name)?
+            let inner = self.listing(loader, below.as_slice())?
+            directory = self.listed(inner)
+        }
+        Ok(
+            match (module, directory) {
+                (true, true) => .Both,
+                (true, false) => .Module,
+                (false, true) => .Directory,
+                (false, false) => .Nothing,
+            },
+        )
+    }
+
+    /// A name of the listing of `dir` that differs from `name` (or `name.charmi`) only in case,
+    /// besides those themselves; `None` when there is none.
+    pub fn case_twin(self: &mut Listings, loader: dyn &Loader, dir: []u8, name: []u8) Stop!?[]u8 {
+        let listing = self.listing(loader, dir)?
+        for i in 0..self.count(listing) {
+            let other = self.name(listing, i)
+            let stem = if mem.ends_with(other, ".charmi") {
+                other.slice(0, other.len - 7) ?? other
+            } else {
+                other
+            }
+            if stem != name and same_ignoring_case(stem, name) { return Ok(Some(other)) }
+        }
+        Ok(None)
+    }
+}
+
+/// Appends `dir/name` to `out`.
+pub fn join(out: &mut List(u8), dir: []u8, name: []u8) Stop!void {
+    out.extend_from_slice(dir)?
+    if dir.len > 0 and not mem.ends_with(dir, "/") { out.push(b'/')? }
+    out.extend_from_slice(name)?
+    Ok()
+}
+
+fn lower(byte: u8) u8 { if byte >= b'A' and byte <= b'Z' { byte + 32 } else { byte } }
+
+fn same_ignoring_case(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for (i, byte) in a.enumerate() {
+        let other = b.get(i) ?? return false
+        if lower(byte) != lower(*other) { return false }
+    }
+    true
+}
+
+fn path_hash(path: []u8) u64 {
+    var h = SipHash13.init(0, 0)
+    h.update(path)
+    h.finish()
+}
+
+test "names compare without case" {
+    expect same_ignoring_case("Net", "net")
+    expect not same_ignoring_case("Net", "nets")
+    expect lower(b'Q') == b'q'
+}

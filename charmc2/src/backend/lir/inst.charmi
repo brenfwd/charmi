@@ -1,0 +1,1187 @@
+// backend.lir.inst: the instruction set of LIR, the portable assembly language of the native back
+// end.  This comment is its definition; the text form of every instruction is in
+// `backend.lir.text`.
+//
+// Exports, each imported by name (`import backend.lir.inst.Inst`): the ids `VReg`, `BlockId`,
+// `SlotId`, `SymbolId`, `TrapId`, `InstId`; `Class`, `Operand`, `Scale`, `Index`, `Base`, `Addr`,
+// `Ext`, `Cond`, `Order`, `PartReg`, `Linkage`, `Callee`; the operation enums `UnaryOp`,
+// `ConvertOp`, `BinaryOp`, `CarryOp`, `TrapOp`, `FloatUnaryOp`, `FloatBinaryOp`, `RmwOp`; `Inst`,
+// the decoded instruction, and the struct of each of its cases; `Regs`, the registers an
+// instruction defines or uses; the linker names `TRAP_ROUTINE`, `FMA_F64` and `FMA_F32`.
+//
+// 1. The machine
+//
+// A function has a name, a calling convention, a pointer class `P` (`i64` on every target so
+// far), stack slots, a table of the symbols it names, a table of trap sites, and basic blocks of
+// instructions.
+//
+// - Virtual registers `v0, v1, ..` are unlimited.  Each has a class: `i8`, `i16`, `i32`, `i64`,
+//   `f32` or `f64`.  An integer register of class `iN` holds exactly N bits and has no sign: the
+//   instruction says whether it reads them as signed.  Whatever a machine register holds above
+//   bit N is not part of the value, and no result may depend on it.  A float register holds the
+//   bits of an IEEE 754 binary32 or binary64 number.  A 128-bit integer is two `i64` registers.
+// - The block-local rule: a virtual register is defined by exactly one instruction and used only
+//   by later instructions of the same block.  What lives across blocks is in a stack slot.  So
+//   there are no merge points for registers and no liveness across blocks.
+// - Stack slots `s0, s1, ..` have a size and an alignment (a power of two).  A slot exists for
+//   the whole activation, overlaps no other slot, and holds unspecified bytes at entry.  A named
+//   variable of the program always lives in a slot; the slot may carry its description for the
+//   debugger (name, type, the source positions in which it is in scope), which changes nothing
+//   the program does.
+// - Memory is bytes at addresses of class `P`, in the target's byte order (little-endian on every
+//   target so far).  No load or store needs an aligned address; the atomic instructions do.
+// - The stack argument areas: `in` is the memory in which the caller passed this activation's
+//   stack arguments, `out` the memory in which this activation passes stack arguments to the
+//   functions it calls.  Offsets into both are the ones the calling convention assigns.  What
+//   `out` holds after a call returns is unspecified, except the stack results of that call.
+// - Blocks `b0, b1, ..` are laid out in that order.  `b0` is the entry and no instruction
+//   branches to it.  A block is zero or more instructions and then exactly one terminator.
+// - A trap site `t0, t1, ..` is a message: a symbol of the program (read-only bytes the lowering
+//   made: everything the program prints when it stops there) and their number.  LIR knows
+//   nothing of what a message says.
+// - There are no flags, no instruction names a machine register, and every instruction names its
+//   result apart from its operands (three-address form).
+//
+// 2. Operands
+//
+// - A register.
+// - An immediate, where section 3 writes `b|imm`, `len|imm` and so on: a 32-bit signed number.
+//   For an operation of N bits it stands for its low N bits, and is between -2^(N-1) and 2^N - 1.
+// - An address: `[base + index * scale + disp]`.  The base is a register of class `P`, a slot,
+//   a symbol, `in` or `out`; the index is optional, a register of class `P` with a scale of 1, 2,
+//   4 or 8, and may only follow a register or slot base; `disp` is a 32-bit signed number.  The
+//   sum is taken modulo 2^P.
+//
+// 3. The instructions
+//
+// N is the number of bits of the instruction's class, which is the class of its result `d`
+// unless said otherwise.  Integer results are taken modulo 2^N.  Section 4 has the classes each
+// instruction accepts.
+//
+// Constants and addresses
+//   iconst K          d = K, a 64-bit constant, between -2^(N-1) and 2^N - 1, cut to N bits.
+//   fconst BITS       d = the float whose bits are BITS.
+//   addr [A]          d = the address A; nothing is read.  With a symbol base it is the
+//                     symbol's address, with a slot base the slot's.
+//   tls_addr @s + K   d = the address, for the running thread, of the thread-local variable
+//                     `@s`, plus K.
+//
+// Moves and conversions (`d = op a`)
+//   move              d = a; every bit is kept.
+//   sext, zext        an integer `a` of fewer bits, sign- or zero-extended to N bits.
+//   trunc             the low N bits of an integer `a` of more bits.
+//   sitof, uitof      an integer read as signed or unsigned, converted to a float, rounded to
+//                     nearest, ties to even.
+//   ftosi, ftoui      a float rounded toward zero to a signed or unsigned integer.  The rounded
+//                     value fits the N bits of `d`; a value that does not, and a NaN, is
+//                     undefined (section 7).  For a conversion the program proved.
+//   ftosi_sat, ftoui_sat   the same for every float: a value below the lowest value of the N
+//                     bits of `d` gives that value (-2^(N-1), or 0 unsigned), one above the
+//                     highest gives that one (2^(N-1) - 1, or 2^N - 1), a NaN gives 0.  It
+//                     never traps.
+//   fpromote          `f32` to `f64`, exact.
+//   fdemote           `f64` to `f32`, rounded to nearest, ties to even (so possibly infinite).
+//   bitcast           the same bits in the other kind: `i32` and `f32`, `i64` and `f64`.
+//
+// Integers (`d = op a, b|imm`, or `d = op a`)
+//   add, sub, mul     the sum, difference and product modulo 2^N.
+//   umulh             the high 64 bits of the 128-bit unsigned product.
+//   udiv, urem        unsigned quotient and remainder.  `b` = 0 is undefined.
+//   sdiv, srem        signed quotient rounded toward zero, and the remainder with the sign of
+//                     `a`.  `b` = 0, and the lowest value divided by -1, are undefined.
+//   and, or, xor      bit by bit.
+//   shl, shr, sar     `a` shifted left, right with zeros, right with copies of the sign bit.
+//   rotl, rotr        `a` rotated left or right.
+//                     The amount of a shift or rotate is `b` modulo N: only its low log2(N) bits
+//                     are read, so `b` may have any integer class.
+//   not, neg          every bit flipped; 0 - a modulo 2^N.
+//   clz, ctz          the number of leading or trailing zero bits; N when `a` is 0.
+//   popcnt            the number of one bits.
+//   bswap             the bytes in reverse order.
+//   add_carry         `d, c = add_carry a, b, cin`: d = a + b + (cin & 1) modulo 2^N, and c = 1
+//                     when that sum is 2^N or more, else 0.
+//   sub_borrow        `d, c = sub_borrow a, b, bin`: d = a - b - (bin & 1) modulo 2^N, and c = 1
+//                     when b + (bin & 1) is more than a, both read as unsigned, else 0.
+//                     A wide addition starts with `add` and `cmp_set ult` for its low words and
+//                     continues with `add_carry`; a carry that is not needed is not used.
+//
+// Checked integers (`d = op a, b|imm, SITE`; `d = op a, SITE`)
+//   sadd_trap, ssub_trap, smul_trap      as add, sub, mul when the exact signed result fits N
+//   uadd_trap, usub_trap, umul_trap      bits (for the `u` forms: the exact unsigned result);
+//   sneg_trap, uneg_trap                 otherwise the program traps at SITE (as `trap` does)
+//                                        and `d` is never defined.  `sneg_trap` traps on the
+//                                        lowest value, `uneg_trap` on every `a` but 0.
+//   cmp_trap C a, b|imm, SITE            traps at SITE when the condition C holds of `a` and
+//                                        `b`; otherwise does nothing.  It ends no block.
+//
+// Floats (`d = op a, b`; `d = op a`; `d = fma a, b, c`)
+//   fadd, fsub, fmul, fdiv   IEEE 754, rounded to nearest, ties to even, one rounding each.
+//   fsqrt                    the correctly rounded square root; NaN for a negative `a`.
+//   fma                      a * b + c rounded once.
+//   fmin, fmax               IEEE 754-2019 minimum and maximum: NaN when either operand is one,
+//                            and -0 is below +0.
+//   fneg, fabs               the sign bit flipped or cleared; every other bit is kept, of a NaN
+//                            too.
+//   When the result of fadd, fsub, fmul, fdiv, fsqrt, fma, fmin, fmax, fpromote or fdemote is a
+//   NaN, it is a quiet NaN whose sign and payload are unspecified (machines differ).  move,
+//   select, bitcast, load, store, fneg and fabs keep every bit.
+//
+// Comparisons.  A condition is one of
+//   eq ne                  integers: equal, not equal
+//   slt sle sgt sge        integers read as signed
+//   ult ule ugt uge        integers read as unsigned
+//   feq flt fle fgt fge    floats: false when either operand is a NaN
+//   fne                    floats: true when either operand is a NaN, or they differ
+//   (-0 equals +0.)  The second operand of an integer comparison may be an immediate.
+//   cmp_set C a, b|imm        d = 1 when C holds, else 0.
+//   select C a, b|imm, x, y   d = x when C holds, else y.
+//   cmp_trap (above), cmp_branch (below).
+//
+// Memory
+//   load M [A]        reads the bytes of class M at the address A.  A narrower integer M is
+//                     extended to `d` as the instruction says: `load u8`, `load s8`, ..
+//   store M [A], v|imm   writes the low bits of `v`, as many as M has, at the address A.
+//   copy d, s, len|imm   copies `len` bytes from the address in `s` to the address in `d`.  The
+//                     two ranges are the same range or do not overlap; anything else is
+//                     undefined.
+//   fill d, byte|imm, len|imm   sets `len` bytes at the address in `d` to `byte`.
+//
+// Atomics.  `p` holds an address that is a multiple of the width; anything else is undefined.
+// An ordering is `relaxed`, `acquire`, `release`, `acq_rel` or `seq_cst`, with the meaning C11
+// gives them; a target may implement an ordering by a stronger one.
+//   atomic_load p, O                 d = the value at `p`.  O: relaxed, acquire, seq_cst.
+//   atomic_store p, v, O             writes `v`.  O: relaxed, release, seq_cst.
+//   atomic_rmw OP p, v, O            d = the value at `p` before; the value after is OP of it
+//                                    and `v`: xchg (v itself), add, sub, and, or, xor, smin,
+//                                    smax, umin, umax.  Any O.
+//   atomic_cmpxchg [weak] p, e, n, O, F   `d, ok = ..`: d = the value at `p` before.  When it
+//                                    equals `e`, `n` is written and ok = 1; else nothing is
+//                                    written and ok = 0.  `weak` may also fail, with ok = 0,
+//                                    when the values were equal.  O is the ordering of a
+//                                    success, F of a failure: relaxed, acquire or seq_cst, and
+//                                    no stronger than O.
+//   fence O                          O: acquire, release, acq_rel, seq_cst.
+//
+// Control (each ends its block)
+//   jump b
+//   cmp_branch C a, b|imm, then, else   to `then` when C holds, else to `else`.
+//   switch v, default, [b0, b1, ..]     to the block at index `v` (read as unsigned) of the
+//                                       table, or to `default` when there is none.
+//   ret (parts)       returns to the caller with the result parts given (section 5).
+//   trap SITE         stops the program: the bytes of the site's message are written to the
+//                     standard error stream, once, and the process exits with status 101.  An
+//                     encoder reaches this by an out-of-line stub per site that passes the
+//                     message's address and length as the first two integer arguments of the C
+//                     convention to the routine named `TRAP_ROUTINE`, which the back end emits
+//                     once per program.  No `pos` marker has a part in it.
+//   unreachable       control never gets here; getting here is undefined.
+//
+// Calls
+//   call CONV @f|v (args) -> (results)   section 5.  A callee that never returns is followed by
+//                     `unreachable`.
+//   ctx_switch from, to   the context switch of fibers (specification 10.1 `fiber` and 10.3.8).
+//                     `from` and `to` are addresses of contexts: words of class P at offsets 0
+//                     (the stack pointer), P/8 (fresh), 2P/8 (run), 3P/8 (arg).  It saves what
+//                     a call of the C convention preserves on the running stack and the stack
+//                     pointer in `from`'s first word.  Then, when `to`'s fresh word is not 0: it
+//                     stores 0 there and calls `run(arg)` by the C convention on the stack
+//                     pointer in `to`'s first word, with a zero return address and frame pointer
+//                     (`run` never returns).  Otherwise it restores what the `ctx_switch` that
+//                     wrote `to` saved, and that one completes.  To the block it is in, it is a
+//                     call: registers keep their values across it.  It touches no thread-local;
+//                     the limits of bounded recursion are saved and restored around it by
+//                     ordinary instructions.
+//
+// Entry, stack and positions
+//   param PART        d = the parameter part PART of this activation (section 5).  The `param`
+//                     instructions of a function are the first instructions of `b0`.
+//   stack_check lim   d = 1 when the lowest address of this activation's frame is below the
+//                     address `lim`, read as unsigned, else 0: the test of bounded recursion.
+//   pos K             the instructions after it in the block, up to the next `pos`, come from
+//                     the source position K (a number this directory does not interpret, but
+//                     for its order).  A block begins with no position.  It generates no code,
+//                     and removing every `pos` changes nothing a program does.
+//
+// 4. Classes
+//
+// `int` is i8 i16 i32 i64, `float` is f32 f64, P is the pointer class.  An operand not named has
+// the class of `d`.
+//
+//   iconst                               d: int
+//   fconst                               d: float
+//   addr, tls_addr                       d: P
+//   move                                 d: any
+//   sext, zext                           d: i16 i32 i64; a: an integer of fewer bits
+//   trunc                                d: i8 i16 i32; a: an integer of more bits
+//   sitof, uitof                         d: float; a: i32 i64
+//   ftosi, ftoui, ftosi_sat, ftoui_sat   d: i32 i64; a: float
+//   fpromote                             d: f64; a: f32
+//   fdemote                              d: f32; a: f64
+//   bitcast                              d: i32 and a: f32, f32 and i32, i64 and f64, f64 and i64
+//   add sub mul udiv sdiv urem srem and or xor not neg clz ctz popcnt   d: int
+//   shl shr sar rotl rotr                d: int; b: any integer class
+//   umulh                                d: i64
+//   bswap                                d: i16 i32 i64
+//   add_carry, sub_borrow                d: i32 i64; c, cin: i8
+//   the checked forms                    d: int
+//   fadd fsub fmul fdiv fmin fmax fsqrt fneg fabs fma   d: float
+//   cmp_set                              d: int; a: int for an integer condition, float for a
+//                                        float condition; b: the class of `a`
+//   cmp_trap, cmp_branch                 a and b as for cmp_set
+//   select                               d: any; x, y: the class of `d`; a and b as for cmp_set
+//   load                                 d: any; M: `d`'s class, or an integer class of fewer
+//                                        bits than an integer `d`
+//   store                                M: any; v: M's class, or an integer class of more bits
+//                                        than an integer M; an immediate only for an integer M
+//   copy                                 d, s: P; len: P, or an immediate of 0 or more
+//   fill                                 d: P; byte: i8; len: as for copy
+//   atomic_load, atomic_rmw              d: int; p: P; v: the class of `d`
+//   atomic_store                         v: int; p: P
+//   atomic_cmpxchg                       d: int; ok: i8; p: P; e, n: the class of `d`
+//   switch                               v: int
+//   call                                 an indirect callee: P; see parts
+//   ctx_switch                           from, to: P
+//   stack_check                          d: int; lim: P
+//   parts (call, ret, param)             `int K` and `sret`: int; `float K`: float; `stack`: any
+//
+// 5. Calls, parameters and results
+//
+// A value crosses a call in parts (`backend.abi.parts`), computed by `backend/abi` from the
+// signature: `int K`, `float K`, `stack OFF` and `sret`.  No part names a machine register.  A
+// register part carries exactly the bits of its register's class: a convention that wants a
+// narrow argument extended is given a register of the wider class.
+//
+// - `call` lists `(part = register)` for each argument part and `(part)` for each result part,
+//   whose registers it defines.  `stack OFF = v` stores `v` at `[out + OFF]` as the call is
+//   made; a result part `stack OFF` is loaded from `[out + OFF]` when it returns.  An aggregate
+//   passed in memory is written to `[out + OFF]` by earlier instructions of the block, and no
+//   call may stand between them and the call that takes it.  `stack N` after the lists is the
+//   number of bytes of `out` the call uses.  `variadic` marks a call of a C function with a
+//   variable argument list.
+// - `param PART` in the callee reads what the caller put there: a register part, or
+//   `[in + OFF]` for `stack OFF`.  The callee's `in` is the caller's `out`.
+// - `ret` lists `(part = register)` for each result part; `stack OFF = v` stores at
+//   `[in + OFF]`.  A result returned in memory is stored through the address the callee
+//   received (its `sret` or `int` parameter) by ordinary instructions.
+// - A call preserves every virtual register of its block.
+//
+// 6. Required and optional instructions
+//
+// An encoder never calls a routine the function does not name: every call is an instruction,
+// so that the register allocator sees what it clobbers.  Each target declares the optional
+// groups it encodes (`backend.lir.caps.Capabilities`); one legalizer, shared by the targets
+// (`backend/native`), rewrites the instructions of the groups a target lacks into the
+// expansions below, which are straight-line code: no new block, so the block-local rule holds.
+// `verify` with a target's capabilities checks that none is left.  The lowering produces any
+// instruction, and `eval` runs all of them.
+//
+// Required of every target, in every class section 4 allows unless a group below takes it:
+// constants, addr, tls_addr, move, sext, zext, trunc, sitof, ftosi, fpromote, fdemote, bitcast;
+// add sub mul udiv sdiv urem srem and or xor shl shr sar not neg; fadd fsub fmul fdiv fsqrt fneg
+// fabs; cmp_set, cmp_trap, cmp_branch, select; load, store, copy, fill; the atomics; jump,
+// switch, ret, trap, unreachable; call, ctx_switch, param, stack_check, pos.  What a machine
+// lacks among these its encoder provides inline, without a call: an immediate or an address
+// form the machine cannot hold goes through a scratch register; x86-64 copies `a` to the result
+// before a two-operand instruction and uses the fixed registers of its division and variable
+// shifts; `select` of floats is a branch where there is no conditional move; `fneg` and `fabs`
+// are bit operations; `copy` and `fill` are moves of the widest width for a short constant
+// length and a loop or a string instruction otherwise (the lowering calls `memcpy` by a `call`
+// where that is better); atomics are locked instructions or exclusive-access loops; `switch` is
+// a bounds comparison and a jump through a table; a symbol is reached pc-relative, or through a
+// table of addresses when it is `foreign`.
+//
+// The optional groups, in the order the legalizer applies them (an expansion uses required
+// instructions and groups later in the list).  "x86" is the x86-64 baseline, "arm" AArch64,
+// "rv" RISC-V 64 GC, "wasm" WebAssembly; a build's CPU features may add a group.
+//
+//   narrow (x86)      Integer arithmetic at i8 and i16: the integer and checked instructions of
+//                     those classes, and comparisons of them.  Expansion: at i32, between
+//                     `zext` (or `sext`, where the operation reads a sign: sdiv, srem, sar, the
+//                     signed conditions and checked forms) of the operands and `trunc` of the
+//                     result.  A shift or rotate amount is extended too, then reduced with
+//                     `and b, N - 1`; a rotate is two shifts of the zero-extended value (the
+//                     second by N less the amount) and an `or`; `clz` is
+//                     `clz` at i32 less 32 - N; `ctz` is `ctz` at i32 of `a or 2^N`; `bswap` at
+//                     i16 is `bswap` at i32 and `shr 16`.  An immediate becomes its N bits
+//                     extended the same way.  A checked form computes at i32, where nothing
+//                     overflows, then `cmp_trap ne` of the result against its own low N bits
+//                     sign-extended (signed) or `cmp_trap ugt` against 2^N - 1 (unsigned).
+//   checked (x86, arm)   The checked forms at i32 and i64.
+//                     uadd: d = add a, b; cmp_trap ult d, a.
+//                     usub: cmp_trap ult a, b; d = sub a, b.
+//                     sadd: d = add a, b; cmp_trap ne (cmp_set slt b, 0), (cmp_set slt d, a).
+//                     ssub: d = sub a, b; cmp_trap ne (cmp_set sgt b, 0), (cmp_set slt d, a).
+//                     sneg: cmp_trap eq a, lowest; d = neg a.   uneg: cmp_trap ne a, 0; d = a.
+//                     umul, smul at i32: the product of the operands extended to i64, then
+//                     `cmp_trap ne` of its high half (`shr 32`) against 0, or `cmp_trap ne` of
+//                     it against its low 32 bits sign-extended; d = trunc.
+//                     umul at i64: cmp_trap ne (umulh a, b), 0; d = mul a, b.
+//                     smul at i64: d = mul a, b; the signed high half is umulh a, b
+//                     - (a sar 63 and b) - (b sar 63 and a); cmp_trap ne of it and d sar 63.
+//   saturate (arm, wasm)   ftosi_sat, ftoui_sat.  With lo and hi the bounds as floats (hi =
+//                     2^(N-1) or 2^N, exact) and top the largest float below hi:
+//                     x0 = select fne x, x, 0.0, x;  x1 = select flt x0, lo, lo, x0;
+//                     x2 = select fge x1, hi, top, x1;  r = ftosi x2 (ftoui);
+//                     d = select fge x0, hi, highest, r.
+//   unsigned (arm, rv, wasm)   uitof, ftoui.
+//                     uitof of i32: sitof of its zext to i64.
+//                     uitof of i64: h = (a shr 1) or (a and 1); s = select slt a, 0, h, a;
+//                     f = sitof s; d = select slt a, 0, (fadd f, f), f.
+//                     ftoui to i32: trunc of ftosi to i64.
+//                     ftoui to i64: y = select fge x, 2^63, (fsub x, 2^63), x; t = ftosi y;
+//                     d = select fge x, 2^63, (xor t, lowest), t.
+//   count (x86, arm, wasm)   clz, ctz.  ctz a = popcnt ((a and (neg a)) - 1).  clz a = popcnt
+//                     (not s), where s is `a` with every bit below its highest one set: s = a
+//                     or (a shr 1), then or-ing in s shr 2, 4, 8, 16 and, at i64, 32.
+//   popcnt (arm, wasm)   a1 = a - ((a shr 1) and 0x55..); a2 = (a1 and 0x33..) + ((a1 shr 2)
+//                     and 0x33..); a3 = (a2 + (a2 shr 4)) and 0x0f..; d = (a3 mul 0x01..) shr
+//                     (N - 8).
+//   rotate (x86, arm, wasm)   rotl a, b = (a shl b) or (a shr (neg b)); rotr likewise, the
+//                     shifts exchanged.  (Amounts are modulo N, so b = 0 gives a or a.)
+//   bswap (x86, arm)  Shifts and masks: the bytes of each pair exchanged, then the pairs of
+//                     each four, then, at i64, the halves.
+//   umulh (x86, arm, rv)   From the four products of the 32-bit halves al, ah, bl, bh:
+//                     m = (al*bl shr 32) + (al*bh and 2^32-1) + (ah*bl and 2^32-1);
+//                     d = ah*bh + (al*bh shr 32) + (ah*bl shr 32) + (m shr 32).
+//   carry (x86, arm)  With k = (zext cin) and 1, and the comparisons made at the class of d:
+//                     add_carry: s = add a, b; d = add s, k; c = trunc ((cmp_set ult s, a) or
+//                     (cmp_set ult d, s)).  sub_borrow: s = sub a, b; d = sub s, k; c = trunc
+//                     ((cmp_set ult a, b) or (cmp_set ult s, k)).
+//   minmax (arm, wasm)   fmin: l = select flt a, b, a, b; e = select feq a, b, (bitcast of
+//                     the `or` of both bit patterns), l; d = select fne a, a, a, e.  fmax: fgt
+//                     and `and`.
+//   fma (arm, rv)     A call, by the C convention, of the C library's `fma` (`fmaf` at f32):
+//                     `d = call c @fma (float 0 = a, float 1 = b, float 2 = c) -> (float 0)`.
+//
+// `fixtures/eval/expansions.lir` has each expansion as a function beside the instruction it
+// stands for, with runs that both pass.
+//
+// 7. Undefined and unspecified
+//
+// Undefined (the lowering never produces it; `eval` stops and says which): a division by 0 or of
+// the lowest value by -1; `ftosi` or `ftoui` of a NaN or of a value that does not fit; an access
+// outside mapped memory; a `copy` whose ranges overlap in part; an atomic access at an address
+// that is not a multiple of its width; reaching `unreachable`; a `param` part the caller did not
+// pass, or a result part the callee did not return; an indirect call of an address that is not
+// a function's.
+//
+// Unspecified (some value, no failure): the bytes of a slot before they are written, and of
+// `out` after a call; the sign and payload of a NaN that an arithmetic instruction produces.
+//
+// Everything else has exactly one result on every target.
+
+import backend.abi.parts.CallInfo
+import backend.abi.parts.Part
+import std.testing.expect
+
+/// The linker name of the routine a trap stub calls with the address and the length of the
+/// site's message, by the C convention: it writes the message to the standard error stream and
+/// exits with status 101.  The back end emits it once per program.
+pub const TRAP_ROUTINE: []u8 = "charmi.trap"
+
+/// The C library function that the legalizer calls for an `fma` of class `f64`.
+pub const FMA_F64: []u8 = "fma"
+
+/// The C library function that the legalizer calls for an `fma` of class `f32`.
+pub const FMA_F32: []u8 = "fmaf"
+
+/// A virtual register of one function.  4 bytes.
+pub const VReg = distinct(.niche) u32
+/// A basic block of one function, numbered in layout order.  4 bytes.
+pub const BlockId = distinct(.niche) u32
+/// A stack slot of one function.  4 bytes.
+pub const SlotId = distinct(.niche) u32
+/// An entry of a function's symbol table.  4 bytes.
+pub const SymbolId = distinct(.niche) u32
+/// A trap site of one function.  4 bytes.
+pub const TrapId = distinct(.niche) u32
+/// An instruction of one function: its index in the function's flat array.  4 bytes.
+pub const InstId = distinct(.niche) u32
+
+/// The class of a virtual register, and the width of a memory access.
+pub const Class = enum(u8) {
+    I8 = 0,
+    I16 = 1,
+    I32 = 2,
+    I64 = 3,
+    F32 = 4,
+    F64 = 5,
+
+    /// The number of bits.
+    pub fn bits(self: &Class) u32 {
+        match *self {
+            .I8 => 8,
+            .I16 => 16,
+            .I32 | .F32 => 32,
+            .I64 | .F64 => 64,
+        }
+    }
+
+    /// The number of bytes.
+    pub fn bytes(self: &Class) u32 { self.bits() / 8 }
+
+    /// True for the integer classes.
+    pub fn is_int(self: &Class) bool {
+        match *self {
+            .I8 | .I16 | .I32 | .I64 => true,
+            .F32 | .F64 => false,
+        }
+    }
+
+    /// True for the float classes.
+    pub fn is_float(self: &Class) bool { not self.is_int() }
+
+    /// True for `i8` and `i16`.
+    pub fn is_narrow(self: &Class) bool { *self == .I8 or *self == .I16 }
+
+    /// The bits a value of the class may have set, in a 64-bit word.
+    pub fn mask(self: &Class) u64 {
+        match *self {
+            .I8 => 0xFF,
+            .I16 => 0xFFFF,
+            .I32 | .F32 => 0xFFFF_FFFF,
+            .I64 | .F64 => u64.MAX,
+        }
+    }
+}
+
+/// A register or an immediate, where an instruction takes either.
+pub const Operand = enum {
+    Reg(VReg),
+    /// Stands for its low bits, as many as the operation has.
+    Imm(i32),
+
+    /// The register, when it is one.
+    pub fn reg(self: &Operand) ?VReg {
+        match *self {
+            .Reg(v) => Some(v),
+            .Imm(_) => None,
+        }
+    }
+}
+
+/// The factor of an address's index.
+pub const Scale = enum(u8) {
+    X1 = 0,
+    X2 = 1,
+    X4 = 2,
+    X8 = 3,
+
+    /// 1, 2, 4 or 8.
+    pub fn factor(self: &Scale) u32 {
+        match *self {
+            .X1 => 1,
+            .X2 => 2,
+            .X4 => 4,
+            .X8 => 8,
+        }
+    }
+
+    /// The scale with that factor.
+    pub fn of_factor(factor: u64) ?Scale {
+        match factor {
+            1 => Some(.X1),
+            2 => Some(.X2),
+            4 => Some(.X4),
+            8 => Some(.X8),
+            _ => None,
+        }
+    }
+}
+
+/// The scaled index of an address.
+pub const Index = struct {
+    /// A register of the pointer class.
+    pub reg: VReg,
+    pub scale: Scale,
+}
+
+/// What an address starts from.
+pub const Base = enum {
+    /// A register of the pointer class.
+    Reg(VReg),
+    Slot(SlotId),
+    Symbol(SymbolId),
+    /// The area of this activation's incoming stack arguments.
+    In,
+    /// The area of the stack arguments of the calls this activation makes.
+    Out,
+}
+
+/// An address: `base + index.reg * index.scale + disp`, modulo the pointer width.
+pub const Addr = struct {
+    pub base: Base,
+    /// Only with a `Reg` or `Slot` base.
+    pub index: ?Index,
+    pub disp: i32,
+
+    /// `base + disp`.
+    pub fn at(base: Base, disp: i32) Addr { Addr { base, index: None, disp } }
+}
+
+/// How a load fills the bits above a narrower memory class.
+pub const Ext = enum(u8) { Zero = 0, Sign = 1 }
+
+/// A comparison (section 3).
+pub const Cond = enum(u8) {
+    Eq = 0,
+    Ne = 1,
+    Slt = 2,
+    Sle = 3,
+    Sgt = 4,
+    Sge = 5,
+    Ult = 6,
+    Ule = 7,
+    Ugt = 8,
+    Uge = 9,
+    Feq = 10,
+    Fne = 11,
+    Flt = 12,
+    Fle = 13,
+    Fgt = 14,
+    Fge = 15,
+
+    /// True for the conditions on floats.
+    pub fn is_float(self: &Cond) bool {
+        match *self {
+            .Eq | .Ne | .Slt | .Sle | .Sgt | .Sge | .Ult | .Ule | .Ugt | .Uge => false,
+            .Feq | .Fne | .Flt | .Fle | .Fgt | .Fge => true,
+        }
+    }
+
+    /// True for the integer conditions that read their operands as signed.
+    pub fn is_signed(self: &Cond) bool {
+        match *self {
+            .Slt | .Sle | .Sgt | .Sge => true,
+            .Eq |
+                .Ne |
+                .Ult |
+                .Ule |
+                .Ugt |
+                .Uge |
+                .Feq |
+                .Fne |
+                .Flt |
+                .Fle |
+                .Fgt |
+                .Fge => false,
+        }
+    }
+}
+
+/// A memory ordering of an atomic instruction, weakest first.
+pub const Order = enum(u8) {
+    Relaxed = 0,
+    Acquire = 1,
+    Release = 2,
+    AcqRel = 3,
+    SeqCst = 4,
+
+    /// True for the orderings a load, and the failure of a compare-exchange, may have.
+    pub fn for_load(self: &Order) bool {
+        match *self {
+            .Relaxed | .Acquire | .SeqCst => true,
+            .Release | .AcqRel => false,
+        }
+    }
+
+    /// True for the orderings a store may have.
+    pub fn for_store(self: &Order) bool {
+        match *self {
+            .Relaxed | .Release | .SeqCst => true,
+            .Acquire | .AcqRel => false,
+        }
+    }
+
+    /// True when `failure` may be the failure ordering of a compare-exchange that succeeds with
+    /// `self`: a load ordering, and no stronger.
+    pub fn allows_failure(self: &Order, failure: Order) bool {
+        match failure {
+            .Relaxed => true,
+            .Acquire => *self != .Relaxed and *self != .Release,
+            .SeqCst => *self == .SeqCst,
+            .Release | .AcqRel => false,
+        }
+    }
+}
+
+/// A part and the register that travels in it.  12 bytes.
+pub const PartReg = struct {
+    pub part: Part,
+    pub reg: VReg,
+}
+
+/// Where a symbol is defined, which decides how a target may reach it.
+pub const Linkage = enum(u8) {
+    /// In the program being compiled: always reachable directly.
+    Program = 0,
+    /// In a C library, which may be a shared one.
+    Foreign = 1,
+}
+
+/// What a call calls.
+pub const Callee = enum {
+    Direct(SymbolId),
+    /// The address of a function, in a register of the pointer class.
+    Indirect(VReg),
+}
+
+/// The operations of `Unary`: integers only, but `Move`.
+pub const UnaryOp = enum(u8) { Move = 0, Not = 1, Neg = 2, Clz = 3, Ctz = 4, Popcnt = 5, Bswap = 6 }
+
+/// The operations of `Convert`.
+pub const ConvertOp = enum(u8) {
+    Sext = 0,
+    Zext = 1,
+    Trunc = 2,
+    Sitof = 3,
+    Uitof = 4,
+    Ftosi = 5,
+    Ftoui = 6,
+    FtosiSat = 7,
+    FtouiSat = 8,
+    Fpromote = 9,
+    Fdemote = 10,
+    Bitcast = 11,
+}
+
+/// The operations of `Binary`.
+pub const BinaryOp = enum(u8) {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Umulh = 3,
+    Udiv = 4,
+    Sdiv = 5,
+    Urem = 6,
+    Srem = 7,
+    And = 8,
+    Or = 9,
+    Xor = 10,
+    Shl = 11,
+    Shr = 12,
+    Sar = 13,
+    Rotl = 14,
+    Rotr = 15,
+
+    /// True for the shifts and rotates, whose second operand is an amount of any integer class.
+    pub fn is_shift(self: &BinaryOp) bool {
+        match *self {
+            .Shl | .Shr | .Sar | .Rotl | .Rotr => true,
+            .Add | .Sub | .Mul | .Umulh | .Udiv | .Sdiv | .Urem | .Srem => false,
+            .And | .Or | .Xor => false,
+        }
+    }
+}
+
+/// The operations of `Carry`.
+pub const CarryOp = enum(u8) { AddCarry = 0, SubBorrow = 1 }
+
+/// The operations of `TrapArith`.
+pub const TrapOp = enum(u8) { Add = 0, Sub = 1, Mul = 2, Neg = 3 }
+
+/// The operations of `FloatUnary`.
+pub const FloatUnaryOp = enum(u8) { Fneg = 0, Fabs = 1, Fsqrt = 2 }
+
+/// The operations of `FloatBinary`.
+pub const FloatBinaryOp = enum(u8) { Fadd = 0, Fsub = 1, Fmul = 2, Fdiv = 3, Fmin = 4, Fmax = 5 }
+
+/// The operations of `AtomicRmw`.
+pub const RmwOp = enum(u8) {
+    Xchg = 0,
+    Add = 1,
+    Sub = 2,
+    And = 3,
+    Or = 4,
+    Xor = 5,
+    Smin = 6,
+    Smax = 7,
+    Umin = 8,
+    Umax = 9,
+}
+
+/// `dst = iconst value`.
+pub const IConst = struct {
+    pub dst: VReg,
+    /// Cut to the bits of `dst`'s class.
+    pub value: i64,
+}
+
+/// `dst = fconst bits`.
+pub const FConst = struct {
+    pub dst: VReg,
+    /// The bits of the float; the low 32 for an `f32`.
+    pub bits: u64,
+}
+
+/// `dst = addr [addr]`.
+pub const AddrOf = struct {
+    pub dst: VReg,
+    pub addr: Addr,
+}
+
+/// `dst = tls_addr @symbol + addend`.
+pub const TlsAddr = struct {
+    pub dst: VReg,
+    pub symbol: SymbolId,
+    pub addend: i32,
+}
+
+/// `dst = op a`.
+pub const Unary = struct {
+    pub op: UnaryOp,
+    pub dst: VReg,
+    pub a: VReg,
+}
+
+/// `dst = op a`, where `a` has another class.
+pub const Convert = struct {
+    pub op: ConvertOp,
+    pub dst: VReg,
+    pub a: VReg,
+}
+
+/// `dst = op a, b`.
+pub const Binary = struct {
+    pub op: BinaryOp,
+    pub dst: VReg,
+    pub a: VReg,
+    pub b: Operand,
+}
+
+/// `dst, carry_out = op a, b, carry_in`.
+pub const Carry = struct {
+    pub op: CarryOp,
+    pub dst: VReg,
+    pub carry_out: VReg,
+    pub a: VReg,
+    pub b: VReg,
+    pub carry_in: VReg,
+}
+
+/// `dst = op a, b, site`: a checked operation.  `b` is `None` for `Neg`, a value otherwise.
+pub const TrapArith = struct {
+    pub op: TrapOp,
+    pub signed: bool,
+    pub dst: VReg,
+    pub a: VReg,
+    pub b: ?Operand,
+    pub site: TrapId,
+}
+
+/// `cmp_trap cond a, b, site`.
+pub const CmpTrap = struct {
+    pub cond: Cond,
+    pub a: VReg,
+    pub b: Operand,
+    pub site: TrapId,
+}
+
+/// `dst = op a`.
+pub const FloatUnary = struct {
+    pub op: FloatUnaryOp,
+    pub dst: VReg,
+    pub a: VReg,
+}
+
+/// `dst = op a, b`.
+pub const FloatBinary = struct {
+    pub op: FloatBinaryOp,
+    pub dst: VReg,
+    pub a: VReg,
+    pub b: VReg,
+}
+
+/// `dst = fma a, b, c`.
+pub const Fma = struct {
+    pub dst: VReg,
+    pub a: VReg,
+    pub b: VReg,
+    pub c: VReg,
+}
+
+/// `dst = cmp_set cond a, b`.
+pub const CmpSet = struct {
+    pub cond: Cond,
+    pub dst: VReg,
+    pub a: VReg,
+    pub b: Operand,
+}
+
+/// `dst = select cond a, b, then, otherwise`.
+pub const Select = struct {
+    pub cond: Cond,
+    pub dst: VReg,
+    pub a: VReg,
+    pub b: Operand,
+    pub then: VReg,
+    pub otherwise: VReg,
+}
+
+/// `dst = load mem [addr]`.
+pub const Load = struct {
+    pub dst: VReg,
+    /// The class read from memory.
+    pub mem: Class,
+    /// How a narrower `mem` is extended; `Zero` when nothing is.
+    pub ext: Ext,
+    pub addr: Addr,
+}
+
+/// `store mem [addr], value`.
+pub const Store = struct {
+    /// The class written to memory.
+    pub mem: Class,
+    pub addr: Addr,
+    pub value: Operand,
+}
+
+/// `copy dst, src, len`.
+pub const Copy = struct {
+    pub dst: VReg,
+    pub src: VReg,
+    pub len: Operand,
+}
+
+/// `fill dst, byte, len`.
+pub const Fill = struct {
+    pub dst: VReg,
+    pub byte: Operand,
+    pub len: Operand,
+}
+
+/// `dst = atomic_load ptr, order`.
+pub const AtomicLoad = struct {
+    pub dst: VReg,
+    pub ptr: VReg,
+    pub order: Order,
+}
+
+/// `atomic_store ptr, value, order`.
+pub const AtomicStore = struct {
+    pub ptr: VReg,
+    pub value: VReg,
+    pub order: Order,
+}
+
+/// `dst = atomic_rmw op ptr, value, order`.
+pub const AtomicRmw = struct {
+    pub op: RmwOp,
+    pub dst: VReg,
+    pub ptr: VReg,
+    pub value: VReg,
+    pub order: Order,
+}
+
+/// `dst, ok = atomic_cmpxchg ptr, expected, replacement, success, failure`.
+pub const AtomicCmpXchg = struct {
+    pub weak: bool,
+    pub dst: VReg,
+    pub ok: VReg,
+    pub ptr: VReg,
+    pub expected: VReg,
+    pub replacement: VReg,
+    pub success: Order,
+    pub failure: Order,
+}
+
+/// `cmp_branch cond a, b, then, otherwise`.
+pub const CmpBranch = struct {
+    pub cond: Cond,
+    pub a: VReg,
+    pub b: Operand,
+    pub then: BlockId,
+    pub otherwise: BlockId,
+}
+
+/// `switch value, default, [targets]`.
+pub const Switch = struct {
+    pub value: VReg,
+    pub default: BlockId,
+    /// The block of each index from 0.
+    pub targets: []BlockId,
+}
+
+/// `results = call conv callee (args) -> (results)`.
+pub const Call = struct {
+    pub callee: Callee,
+    /// The convention, whether the call is variadic, the bytes of `out` it uses.
+    pub info: CallInfo,
+    pub args: []PartReg,
+    /// The registers the call defines.
+    pub results: []PartReg,
+}
+
+/// `ctx_switch from, to`.
+pub const CtxSwitch = struct {
+    pub from: VReg,
+    pub to: VReg,
+}
+
+/// `dst = param part`.
+pub const Param = struct {
+    pub dst: VReg,
+    pub part: Part,
+}
+
+/// `dst = stack_check limit`.
+pub const StackCheck = struct {
+    pub dst: VReg,
+    pub limit: VReg,
+}
+
+/// One instruction, decoded.  A function stores it as a 16-byte record (`backend.lir.function`);
+/// this is what a reader gets and what a builder is given.  The slices of `Switch`, `Ret` and
+/// `Call` borrow from the function, or from the caller of the builder.
+pub const Inst = enum {
+    IConst(IConst),
+    FConst(FConst),
+    AddrOf(AddrOf),
+    TlsAddr(TlsAddr),
+    Unary(Unary),
+    Convert(Convert),
+    Binary(Binary),
+    Carry(Carry),
+    TrapArith(TrapArith),
+    CmpTrap(CmpTrap),
+    FloatUnary(FloatUnary),
+    FloatBinary(FloatBinary),
+    Fma(Fma),
+    CmpSet(CmpSet),
+    Select(Select),
+    Load(Load),
+    Store(Store),
+    Copy(Copy),
+    Fill(Fill),
+    AtomicLoad(AtomicLoad),
+    AtomicStore(AtomicStore),
+    AtomicRmw(AtomicRmw),
+    AtomicCmpXchg(AtomicCmpXchg),
+    Fence(Order),
+    Jump(BlockId),
+    CmpBranch(CmpBranch),
+    Switch(Switch),
+    /// The result parts.
+    Ret([]PartReg),
+    Trap(TrapId),
+    Unreachable,
+    Call(Call),
+    CtxSwitch(CtxSwitch),
+    Param(Param),
+    StackCheck(StackCheck),
+    /// A source position, not interpreted here.
+    Pos(u32),
+
+    /// True for the instructions that end a block.
+    pub fn is_terminator(self: &Inst) bool {
+        match *self {
+            .Jump(_) | .CmpBranch(_) | .Switch(_) | .Ret(_) | .Trap(_) | .Unreachable => true,
+            .IConst(_) | .FConst(_) | .AddrOf(_) | .TlsAddr(_) | .Unary(_) | .Convert(_) => false,
+            .Binary(_) | .Carry(_) | .TrapArith(_) | .CmpTrap(_) | .FloatUnary(_) => false,
+            .FloatBinary(_) | .Fma(_) | .CmpSet(_) | .Select(_) | .Load(_) | .Store(_) => false,
+            .Copy(_) | .Fill(_) | .AtomicLoad(_) | .AtomicStore(_) | .AtomicRmw(_) => false,
+            .AtomicCmpXchg(_) | .Fence(_) | .Call(_) | .CtxSwitch(_) | .Param(_) => false,
+            .StackCheck(_) | .Pos(_) => false,
+        }
+    }
+
+    /// The registers the instruction defines, in the order its text writes them.
+    pub fn defs(self: &Inst) Regs {
+        match *self {
+            .IConst(i) => Regs.of1(i.dst),
+            .FConst(i) => Regs.of1(i.dst),
+            .AddrOf(i) => Regs.of1(i.dst),
+            .TlsAddr(i) => Regs.of1(i.dst),
+            .Unary(i) => Regs.of1(i.dst),
+            .Convert(i) => Regs.of1(i.dst),
+            .Binary(i) => Regs.of1(i.dst),
+            .Carry(i) => Regs.of2(i.dst, i.carry_out),
+            .TrapArith(i) => Regs.of1(i.dst),
+            .FloatUnary(i) => Regs.of1(i.dst),
+            .FloatBinary(i) => Regs.of1(i.dst),
+            .Fma(i) => Regs.of1(i.dst),
+            .CmpSet(i) => Regs.of1(i.dst),
+            .Select(i) => Regs.of1(i.dst),
+            .Load(i) => Regs.of1(i.dst),
+            .AtomicLoad(i) => Regs.of1(i.dst),
+            .AtomicRmw(i) => Regs.of1(i.dst),
+            .AtomicCmpXchg(i) => Regs.of2(i.dst, i.ok),
+            .Call(i) => Regs.of_parts(i.results),
+            .Param(i) => Regs.of1(i.dst),
+            .StackCheck(i) => Regs.of1(i.dst),
+            .CmpTrap(_) | .Store(_) | .Copy(_) | .Fill(_) | .AtomicStore(_) => Regs.none(),
+            .Fence(_) | .Jump(_) | .CmpBranch(_) | .Switch(_) | .Ret(_) => Regs.none(),
+            .Trap(_) | .Unreachable | .CtxSwitch(_) | .Pos(_) => Regs.none(),
+        }
+    }
+
+    /// The registers the instruction reads, in the order its text writes them.
+    pub fn uses(self: &Inst) Regs {
+        match *self {
+            .Unary(i) => Regs.of1(i.a),
+            .Convert(i) => Regs.of1(i.a),
+            .Binary(i) => Regs.of1(i.a).with_operand(i.b),
+            .Carry(i) => Regs.of2(i.a, i.b).with(i.carry_in),
+            .TrapArith(i) => Regs.of1(i.a).with_operand(i.b ?? .Imm(0)),
+            .CmpTrap(i) => Regs.of1(i.a).with_operand(i.b),
+            .FloatUnary(i) => Regs.of1(i.a),
+            .FloatBinary(i) => Regs.of2(i.a, i.b),
+            .Fma(i) => Regs.of2(i.a, i.b).with(i.c),
+            .CmpSet(i) => Regs.of1(i.a).with_operand(i.b),
+            .Select(i) => Regs.of1(i.a).with_operand(i.b).with(i.then).with(i.otherwise),
+            .AddrOf(i) => Regs.none().with_addr(i.addr),
+            .Load(i) => Regs.none().with_addr(i.addr),
+            .Store(i) => Regs.none().with_addr(i.addr).with_operand(i.value),
+            .Copy(i) => Regs.of2(i.dst, i.src).with_operand(i.len),
+            .Fill(i) => Regs.of1(i.dst).with_operand(i.byte).with_operand(i.len),
+            .AtomicLoad(i) => Regs.of1(i.ptr),
+            .AtomicStore(i) => Regs.of2(i.ptr, i.value),
+            .AtomicRmw(i) => Regs.of2(i.ptr, i.value),
+            .AtomicCmpXchg(i) => Regs.of2(i.ptr, i.expected).with(i.replacement),
+            .CmpBranch(i) => Regs.of1(i.a).with_operand(i.b),
+            .Switch(i) => Regs.of1(i.value),
+            .Ret(parts) => Regs.of_parts(parts),
+            .Call(i) => match i.callee {
+                .Direct(_) => Regs.of_parts(i.args),
+                .Indirect(callee) => Regs.of_parts(i.args).with(callee),
+            },
+            .CtxSwitch(i) => Regs.of2(i.from, i.to),
+            .StackCheck(i) => Regs.of1(i.limit),
+            .IConst(_) | .FConst(_) | .TlsAddr(_) | .Fence(_) | .Jump(_) | .Trap(_) => Regs.none(),
+            .Unreachable | .Param(_) | .Pos(_) => Regs.none(),
+        }
+    }
+}
+
+/// The most registers an instruction names beside those of its parts.
+const MAX_FIXED_REGS: usize = 5
+
+/// The registers an instruction defines, or the ones it uses: an iterator
+/// (`for v in inst.uses() { .. }`).  The registers named by the instruction itself come first,
+/// then those of its parts.
+pub const Regs = struct {
+    fixed: [MAX_FIXED_REGS]?VReg,
+    count: usize,
+    parts: []PartReg,
+    at: usize,
+
+    fn none() Regs { Regs.of_parts(&[]) }
+
+    fn of1(a: VReg) Regs { Regs.none().with(a) }
+
+    fn of2(a: VReg, b: VReg) Regs { Regs.none().with(a).with(b) }
+
+    fn of_parts(parts: []PartReg) Regs {
+        Regs { fixed: [None] ** MAX_FIXED_REGS, count: 0, parts, at: 0 }
+    }
+
+    fn with(self: Regs, reg: VReg) Regs {
+        var next = self
+        if next.count < MAX_FIXED_REGS {
+            next.fixed[next.count] = Some(reg)
+            next.count += 1
+        }
+        next
+    }
+
+    fn with_operand(self: Regs, operand: Operand) Regs {
+        match operand {
+            .Reg(reg) => self.with(reg),
+            .Imm(_) => self,
+        }
+    }
+
+    fn with_addr(self: Regs, addr: Addr) Regs {
+        let based = match addr.base {
+            .Reg(reg) => self.with(reg),
+            .Slot(_) | .Symbol(_) | .In | .Out => self,
+        }
+        if addr.index is Some(index) { based.with(index.reg) } else { based }
+    }
+
+    /// The number of registers left.
+    pub fn len(self: &Regs) usize { (self.count + self.parts.len).saturating_sub(self.at) }
+
+    /// The next register, `None` after the last.
+    pub fn next(self: &mut Regs) ?VReg {
+        let at = self.at
+        if at < self.count {
+            self.at = at + 1
+            return *(self.fixed.get(at)?)
+        }
+        let part = self.parts.get(at - self.count)?
+        self.at = at + 1
+        Some(part.reg)
+    }
+}
+
+test "the ids and their options are 4 bytes; a class is one" {
+    expect VReg.size == 4 and (?VReg).size == 4
+    expect BlockId.size == 4 and SlotId.size == 4 and SymbolId.size == 4 and InstId.size == 4
+    expect TrapId.size == 4
+    expect Class.size == 1 and Cond.size == 1 and Order.size == 1
+    expect PartReg.size == 12
+}
+
+test "a class knows its width and kind" {
+    expect Class.I8.bits() == 8 and Class.I16.bytes() == 2 and Class.F32.bits() == 32
+    expect Class.I64.is_int() and Class.F64.is_float() and not Class.F32.is_int()
+    expect Class.I16.mask() == 0xFFFF and Class.F64.mask() == u64.MAX
+    expect Class.I16.is_narrow() and not Class.I32.is_narrow()
+    expect Class.try_from(5u8) == Some(Class.F64) and Class.try_from(6u8) is None
+}
+
+test "the orderings a failure may have are the load orderings no stronger than the success" {
+    expect Order.SeqCst.allows_failure(.SeqCst) and Order.SeqCst.allows_failure(.Acquire)
+    expect Order.AcqRel.allows_failure(.Acquire) and not Order.AcqRel.allows_failure(.SeqCst)
+    expect Order.Release.allows_failure(.Relaxed) and not Order.Release.allows_failure(.Acquire)
+    expect not Order.SeqCst.allows_failure(.Release) and not Order.Relaxed.allows_failure(.Acquire)
+    expect Order.Acquire.for_load() and not Order.Acquire.for_store()
+}
+
+test "a scale has a factor" {
+    expect Scale.X8.factor() == 8 and Scale.of_factor(4) == Some(Scale.X4)
+    expect Scale.of_factor(3) is None
+}
+
+fn v(n: u32) VReg { VReg.try_from(n) ?? VReg.MIN }
+
+test "defs and uses come in the order of the text" {
+    let carry = Inst.Carry(Carry {
+        op: .AddCarry,
+        dst: v(5),
+        carry_out: v(6),
+        a: v(1),
+        b: v(2),
+        carry_in: v(3)
+    })
+    var defs = carry.defs()
+    expect defs.len() == 2
+    expect defs.next() == Some(v(5)) and defs.next() == Some(v(6)) and defs.next() is None
+    var uses = carry.uses()
+    expect uses.next() == Some(v(1)) and uses.next() == Some(v(2)) and uses.next() == Some(v(3))
+    expect uses.next() is None
+}
+
+test "an immediate is no use; an address gives its base and index; parts follow the callee" {
+    let store = Inst.Store(Store {
+        mem: .I32,
+        addr: Addr { base: .Reg(v(1)), index: Some(Index { reg: v(2), scale: .X4 }), disp: 8 },
+        value: .Imm(7),
+    })
+    var uses = store.uses()
+    expect uses.next() == Some(v(1)) and uses.next() == Some(v(2)) and uses.next() is None
+    expect store.defs().len() == 0
+    let args = [PartReg { part: .Int(0), reg: v(4) }]
+    let results = [PartReg { part: .Int(0), reg: v(9) }]
+    let call = Inst.Call(Call {
+        callee: .Indirect(v(3)),
+        info: CallInfo.plain(.C),
+        args: &args,
+        results: &results
+    })
+    var read = call.uses()
+    expect read.next() == Some(v(3)) and read.next() == Some(v(4)) and read.next() is None
+    var made = call.defs()
+    expect made.next() == Some(v(9)) and made.next() is None
+}

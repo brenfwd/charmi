@@ -1,0 +1,836 @@
+// analysis.callgraph.stack: P0202, the stack bound of every entry (5.5, 10.3.1, 10.3.7).
+//
+// Exports, each imported by name (`import analysis.callgraph.stack.check_stack`): `check_stack`,
+// `Frame`, `Limits`.
+//
+// Runs after code generation, with the frame size of every function (5.5, fourth bullet).  The
+// depth of a function is the most stack a call of it may use, its own frame included:
+//
+//   - a function in no cycle: its frame plus the deepest of its callees;
+//   - an `extern` function: its `@stack_hint`, else `Limits.extern_default` (5.5, last bullet);
+//     a call of it also counts the deepest C entry the caller takes the address of, which C may
+//     call back (`qsort` calling the comparison it is handed), with that entry's depth as a first
+//     pass without call-backs measures it, so a call-back that calls back is counted once;
+//   - a component with cycles: inside it, calls into its `@recursive(max_depth = N)` functions
+//     (its heads) are taken out, and so is one call of each other cycle (the back edges of a
+//     search in `Order`: recursion that `unsafe` allows is the author's to bound, and counts
+//     once).  What is left has no cycle.  One activation of the recursion is the deepest way
+//     from a head to a call of a head (W); the recursion is the sum of the heads' N activations
+//     of W, plus the larger of the heads' frames (the call the prologue refuses, 5.5 second
+//     bullet: "N activations plus one rejected call") and the deepest call leaving the component
+//     (made from the innermost activation).  A function of the component is as deep as the
+//     larger of its way out without recursing and its way to a head plus the recursion.
+//
+// An entry is checked against the stack it runs on, plus a reserve (`Limits.reserve`) for the
+// red zone and the C library:
+//
+//   main and test entries   the main stack (`--main-stack`, default 8 MiB; 10.3.1 rule 3)
+//   C entries               the 64 KiB a C caller must leave (10.3.7 rule 5), plus the entry's
+//                           own allowance
+//   threads                 the spawn's `STACK`, less the trampoline and the frame holding the
+//                           closure (10.3.7 rule 3)
+//   fibers                  as threads, less the fiber's record (16 KiB, `FIBER_RESERVE`)
+//
+// An entry over its stack is P0202 at the entry's name (at the closure for a spawn), with the
+// deepest path as labels and notes: each function's frame, each call, the recursion, the extern
+// and the allowances.  The numbers and texts are those of the installed compiler (observed).
+
+import analysis.callgraph.graph.Graph
+import analysis.callgraph.names.Line
+import analysis.callgraph.names.Names
+import analysis.callgraph.nodes.FnId
+import analysis.callgraph.nodes.Nodes
+import analysis.callgraph.reach.Edge
+import analysis.callgraph.reach.Reach
+import analysis.callgraph.scc.CompId
+import analysis.callgraph.scc.Components
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.SpawnKind
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import source.span.Span
+import types.key.ValueId
+
+/// The frame size of one function, from the back end.
+pub const Frame = struct {
+    pub function: ValueId,
+    pub bytes: u32,
+}
+
+/// The stacks entries are given and the allowances counted on them.
+pub const Limits = struct {
+    /// The main thread's stack (`--main-stack`, `[package] main-stack`).
+    pub main_stack: u64 = 8 * 1024 * 1024,
+    /// True when `main_stack` is the default, not a size the build asked for.
+    pub main_stack_default: bool = true,
+    /// What a C caller must leave a C entry (10.3.7 rule 5).
+    pub c_entry_stack: u64 = 64 * 1024,
+    /// The frames of a C entry's own way in.
+    pub c_entry_allowance: u64 = 512,
+    /// What an `extern` function without `@stack_hint` is assumed to use (5.5).
+    pub extern_default: u64 = 64 * 1024,
+    /// The red zone and the C library's helpers, on every stack.
+    pub reserve: u64 = 4096,
+    /// A thread's trampoline and the frame holding its closure and result (10.3.7 rule 3).
+    pub thread_entry: u64 = 1184,
+    /// The part of a fiber's stack its record takes (`FIBER_RESERVE`).
+    pub fiber_reserve: u64 = 16 * 1024,
+}
+
+// How the deepest path goes on from a function.
+const Choice = enum {
+    /// It calls nothing deeper.
+    End,
+    /// Into this call.
+    Call(Edge),
+    /// Into the recursion of its component, after the calls up to a head.
+    Recurse,
+}
+
+// The recursion of one component.
+const Recursing = struct {
+    head: FnId,
+    bound: u64,
+    activation: u64,
+    rejected: u64,
+    total: u64,
+    // The deepest call leaving the component, when it is deeper than the refused call.
+    exit: ?Edge,
+}
+
+// The depths of every reached function, and how each deepest path goes on.
+const Depths = linear struct {
+    depth: List(u64),
+    choice: List(Choice),
+    // Per id, inside a component with recursion: the depth of the way to a call of a head, and
+    // its next call.
+    to_head: List(?u64),
+    head_next: List(?Edge),
+    recursion: List(?Recursing),
+    // The depths of the first pass, which counts no call-back: what a C entry handed to C adds
+    // to the extern call it is handed to.
+    first_pass: List(u64),
+
+    fn init(alloc: Allocator) Depths {
+        Depths {
+            depth: List(u64).init(alloc),
+            choice: List(Choice).init(alloc),
+            to_head: List(?u64).init(alloc),
+            head_next: List(?Edge).init(alloc),
+            recursion: List(?Recursing).init(alloc),
+            first_pass: List(u64).init(alloc),
+        }
+    }
+
+    fn deinit(self: Depths) void {
+        let Depths { depth, choice, to_head, head_next, recursion, first_pass } = self
+        depth.deinit()
+        choice.deinit()
+        to_head.deinit()
+        head_next.deinit()
+        recursion.deinit()
+        first_pass.deinit()
+    }
+
+    fn of(self: &Depths, id: FnId) u64 { *(self.depth.get(id.raw() as usize) ?? &0) }
+}
+
+// What the computation reads.
+const Inputs = struct {
+    nodes: &Nodes,
+    reach: &Reach,
+    comps: &Components,
+    frames: &List(u64),
+    limits: &Limits,
+}
+
+/// Reports every entry whose deepest path does not fit its stack.  `entries` run on the main
+/// stack (`main`, test entries); C entries and spawns are found in the graph.
+pub fn check_stack(
+    ctx: &Ctx,
+    graph: &mut Graph,
+    frames: []Frame,
+    limits: &Limits,
+    entries: []ValueId,
+    names: dyn &Names,
+    out: &mut Buf,
+) Stop!void {
+    graph.refresh(ctx)?
+    defer var sizes = List(u64).init(ctx.alloc())
+    let nodes = graph.nodes()
+    for _ in 0..nodes.id_count() { sizes.push(0)? }
+    for frame in frames {
+        let id = nodes.find(frame.function) ?? continue
+        if sizes.get_mut(id.raw() as usize) is Some(slot) { *slot = frame.bytes as u64 }
+    }
+    let inputs = Inputs {
+        nodes,
+        reach: graph.reach(),
+        comps: graph.comps(),
+        frames: &sizes,
+        limits
+    }
+    defer var depths = Depths.init(ctx.alloc())
+    compute(ctx, &inputs, &mut depths)?
+    depths.first_pass.extend_from_slice(depths.depth.as_slice())?
+    compute(ctx, &inputs, &mut depths)?
+    let report = Reporter { ctx, inputs: &inputs, depths: &depths, names }
+    report.main_entries(entries, out)?
+    report.c_entries(out)?
+    report.spawns(out)
+}
+
+// The depth of every reached function, components callees first.
+fn compute(ctx: &Ctx, inputs: &Inputs, depths: &mut Depths) Stop!void {
+    depths.depth.clear()
+    depths.choice.clear()
+    depths.to_head.clear()
+    depths.head_next.clear()
+    depths.recursion.clear()
+    for _ in 0..inputs.nodes.id_count() {
+        depths.depth.push(0)?
+        depths.choice.push(.End)?
+        depths.to_head.push(None)?
+        depths.head_next.push(None)?
+        depths.recursion.push(None)?
+    }
+    for comp in inputs.comps.comps().iter() {
+        ctx.check()?
+        component(ctx, inputs, depths, comp)?
+    }
+    Ok()
+}
+
+// The depths of one component's members (the components it calls are done).
+fn component(ctx: &Ctx, inputs: &Inputs, depths: &mut Depths, comp: CompId) Stop!void {
+    let members = inputs.comps.members(comp)
+    defer var order = List(FnId).init(ctx.alloc())
+    defer var back = BackEdges.init(ctx.alloc())
+    search(ctx, inputs, comp, &mut order, &mut back)?
+    // `order` is a post-order: every function after the functions it calls inside the component.
+    for id in order.as_slice() {
+        let own = own_depth(inputs, depths, comp, &back, id)
+        set_depth(depths, id, own.0, own.1)
+        if inputs.comps.is_cyclic(comp) { way_to_head(inputs, depths, comp, &back, id) }
+    }
+    if not inputs.comps.is_cyclic(comp) { return Ok() }
+    let recursion = recursion_of(inputs, depths, comp) ?? return Ok()
+    for id in members {
+        let way = *(depths.to_head.get(id.raw() as usize) ?? &None) ?? continue
+        let through = if is_head(inputs.nodes, id) {
+            recursion.total
+        } else {
+            saturating_add(way, recursion.total)
+        }
+        if through > depths.of(id) { set_depth(depths, id, through, .Recurse) }
+        if depths.recursion.get_mut(id.raw() as usize) is Some(slot) { *slot = Some(recursion) }
+    }
+    Ok()
+}
+
+fn set_depth(depths: &mut Depths, id: FnId, depth: u64, choice: Choice) void {
+    if depths.depth.get_mut(id.raw() as usize) is Some(slot) { *slot = depth }
+    if depths.choice.get_mut(id.raw() as usize) is Some(slot) { *slot = choice }
+}
+
+// A depth-first search of the component's members in `Order`: their post-order, and the calls
+// that go back to a function whose search is open (one per cycle that no head breaks).
+// How far the search of a component has got with a member.
+const Visit = enum(u8) {
+    New,
+    Open,
+    Done,
+}
+
+// A depth-first search of the component's members in `Order`: their post-order, and the calls
+// that go back to a function whose search is open (one per cycle that no head breaks).
+fn search(
+    ctx: &Ctx,
+    inputs: &Inputs,
+    comp: CompId,
+    order: &mut List(FnId),
+    back: &mut BackEdges,
+) Stop!void {
+    let members = inputs.comps.members(comp)
+    defer var state = List(Visit).init(ctx.alloc())
+    for _ in members { state.push(.New)? }
+    // The open calls: a member and the position of its next edge.
+    defer var open = List((usize, usize)).init(ctx.alloc())
+    for (root, _) in members.enumerate() {
+        if *(state.get(root) ?? &Visit.Done) != .New { continue }
+        enter(&mut state, &mut open, root)?
+        while open.last_mut() is Some(top) {
+            let (member, next) = *top
+            let id = *(members.get(member) ?? &FnId.MIN)
+            let Some(edge) = inputs.reach.edges(id).get(next) else {
+                _ = open.pop()
+                if state.get_mut(member) is Some(slot) { *slot = .Done }
+                order.push(id)?
+                continue
+            }
+            top.1 = next + 1
+            if not counts_inside(inputs, comp, edge) { continue }
+            let target = inputs.comps.position_of(edge.to) as usize
+            match *(state.get(target) ?? &Visit.Done) {
+                .New => enter(&mut state, &mut open, target)?,
+                .Open => back.add(edge)?,
+                .Done => {},
+            }
+        }
+    }
+    Ok()
+}
+
+fn enter(state: &mut List(Visit), open: &mut List((usize, usize)), member: usize) Stop!void {
+    if state.get_mut(member) is Some(slot) { *slot = .Open }
+    open.push((member, 0))?
+    Ok()
+}
+
+// True for a call that stays in `comp` and does not enter one of its heads.
+fn counts_inside(inputs: &Inputs, comp: CompId, edge: &Edge) bool {
+    inputs.comps.component_of(edge.to) == Some(comp) and
+        not (inputs.comps.is_cyclic(comp) and is_head(inputs.nodes, edge.to))
+}
+
+// The calls a search found going back to an open function, by (site, callee).
+const BackEdges = linear struct {
+    keys: Map(u64, bool),
+
+    fn init(alloc: Allocator) BackEdges { BackEdges { keys: Map(u64, bool).init(alloc) } }
+
+    fn deinit(self: BackEdges) void {
+        let BackEdges { keys } = self
+        keys.deinit()
+    }
+
+    fn add(self: &mut BackEdges, edge: &Edge) Stop!void {
+        _ = self.keys.insert(edge_key(edge), true)?
+        Ok()
+    }
+
+    fn has(self: &BackEdges, edge: &Edge) bool { self.keys.contains(&edge_key(edge)) }
+}
+
+fn edge_key(edge: &Edge) u64 { ((edge.site as u64) << 32) | edge.to.raw() as u64 }
+
+fn is_head(nodes: &Nodes, id: FnId) bool { nodes.node(id).recursion is .Bounded(_) }
+
+// The depth of `id` without recursing: its own size and its deepest call that does not enter a
+// head or go back.
+fn own_depth(inputs: &Inputs, depths: &Depths, comp: CompId, back: &BackEdges, id: FnId) (
+    u64,
+    Choice,
+) {
+    let node = inputs.nodes.node(id)
+    let own = match node.kind {
+        .Defined => *(inputs.frames.get(id.raw() as usize) ?? &0),
+        .Extern(hint) => if hint is Some(bytes) {
+            bytes as u64
+        } else {
+            inputs.limits.extern_default
+        },
+        .Host => 0,
+    }
+    var deepest: u64 = 0
+    var choice = Choice.End
+    for edge in inputs.reach.edges(id) {
+        let same = inputs.comps.component_of(edge.to) == Some(comp)
+        if same and (not counts_inside(inputs, comp, &edge) or back.has(&edge)) { continue }
+        var below = depths.of(edge.to)
+        if inputs.nodes.node(edge.to).kind is .Extern(_) {
+            below = saturating_add(below, callback_of(inputs, depths, id))
+        }
+        if below > deepest {
+            deepest = below
+            choice = .Call(edge)
+        }
+    }
+    (saturating_add(own, deepest), choice)
+}
+
+// The depth of the way from `id` to a call of a head, inside a component with cycles.
+fn way_to_head(
+    inputs: &Inputs,
+    depths: &mut Depths,
+    comp: CompId,
+    back: &BackEdges,
+    id: FnId,
+) void {
+    let frame = *(inputs.frames.get(id.raw() as usize) ?? &0)
+    var best: ?u64 = None
+    var next: ?Edge = None
+    for edge in inputs.reach.edges(id) {
+        if inputs.comps.component_of(edge.to) != Some(comp) { continue }
+        if is_head(inputs.nodes, edge.to) {
+            if best is None {
+                best = Some(0)
+                next = Some(edge)
+            }
+            continue
+        }
+        if back.has(&edge) { continue }
+        let further = *(depths.to_head.get(edge.to.raw() as usize) ?? &None) ?? continue
+        if best is None or further > (best ?? 0) {
+            best = Some(further)
+            next = Some(edge)
+        }
+    }
+    let Some(way) = best else { return }
+    if depths.to_head.get_mut(id.raw() as usize) is Some(slot) {
+        *slot = Some(saturating_add(frame, way))
+    }
+    if depths.head_next.get_mut(id.raw() as usize) is Some(slot) { *slot = next }
+}
+
+// The recursion of a component with heads.
+fn recursion_of(inputs: &Inputs, depths: &Depths, comp: CompId) ?Recursing {
+    var head: ?FnId = None
+    var bound: u64 = 0
+    var activation: u64 = 0
+    var rejected: u64 = 0
+    for id in inputs.comps.members(comp) {
+        let node = inputs.nodes.node(id)
+        let depth = match node.recursion {
+            .Bounded(depth) => depth,
+            .None | .Grow => continue,
+        }
+        bound = saturating_add(bound, depth as u64)
+        rejected = max(rejected, *(inputs.frames.get(id.raw() as usize) ?? &0))
+        let way = *(depths.to_head.get(id.raw() as usize) ?? &None) ?? 0
+        if head is None or way > activation {
+            head = Some(id)
+            activation = way
+        }
+    }
+    let first = head ?? return None
+    var exit: ?Edge = None
+    var deepest_exit: u64 = 0
+    for id in inputs.comps.members(comp) {
+        for edge in inputs.reach.edges(id) {
+            if inputs.comps.component_of(edge.to) == Some(comp) { continue }
+            if depths.of(edge.to) > deepest_exit {
+                deepest_exit = depths.of(edge.to)
+                exit = Some(edge)
+            }
+        }
+    }
+    let tail = max(rejected, deepest_exit)
+    let total = saturating_add(saturating_mul(bound, activation), tail)
+    Some(Recursing {
+        head: first,
+        bound,
+        activation,
+        rejected,
+        total,
+        exit: if deepest_exit > rejected { exit } else { None },
+    })
+}
+
+// What an extern call made by `caller` may add by calling back: the deepest C entry `caller`
+// takes the address of (the comparison it hands `qsort`), as the first pass measured it.
+fn callback_of(inputs: &Inputs, depths: &Depths, caller: FnId) u64 {
+    var deepest: u64 = 0
+    for taken in inputs.nodes.taken(caller) {
+        let target = inputs.nodes.find(taken.function) ?? continue
+        let node = inputs.nodes.node(target)
+        if not node.c_entry or not (node.kind is .Defined) { continue }
+        deepest = max(deepest, *(depths.first_pass.get(target.raw() as usize) ?? &0))
+    }
+    deepest
+}
+
+fn max(a: u64, b: u64) u64 { if a > b { a } else { b } }
+
+fn saturating_add(a: u64, b: u64) u64 { a.checked_add(b) ?? u64.MAX }
+
+fn saturating_mul(a: u64, b: u64) u64 { a.checked_mul(b) ?? u64.MAX }
+
+// The kinds of entry, by the stack they run on.
+const Entry = enum {
+    Main,
+    CEntry,
+    Spawned(SpawnKind, u64),
+}
+
+// Writes the P0202 diagnostics.
+const Reporter = struct {
+    ctx: &Ctx,
+    inputs: &Inputs,
+    depths: &Depths,
+    names: dyn &Names,
+
+    fn main_entries(self: &Reporter, entries: []ValueId, out: &mut Buf) Stop!void {
+        defer var ids = List(FnId).init(self.ctx.alloc())
+        for name in entries { if self.inputs.nodes.find(name) is Some(id) { ids.push(id)? } }
+        ids.sort_unstable_with(fn |&self| (a: &FnId, b: &FnId) bool {
+            self.inputs.reach.rank(*a) < self.inputs.reach.rank(*b)
+        })
+        for id in ids.as_slice() {
+            let at = self.inputs.nodes.node(id).name_at
+            self.entry(id, .Main, at, out)?
+        }
+        Ok()
+    }
+
+    fn c_entries(self: &Reporter, out: &mut Buf) Stop!void {
+        for id in self.inputs.reach.in_order() {
+            let node = self.inputs.nodes.node(id)
+            if not self.inputs.reach.is_reached(id) or
+                not node.c_entry or
+                not (node.kind is .Defined) {
+                continue
+            }
+            self.entry(id, .CEntry, node.name_at, out)?
+        }
+        Ok()
+    }
+
+    fn spawns(self: &Reporter, out: &mut Buf) Stop!void {
+        for id in self.inputs.reach.in_order() {
+            if not self.inputs.reach.is_reached(id) { continue }
+            for started in self.inputs.nodes.spawns(id) {
+                let stack = started.spawn.stack ?? continue
+                let body = self.inputs.nodes.find(started.spawn.body) ?? continue
+                self.entry(body, .Spawned(started.spawn.kind, stack), started.at, out)?
+            }
+        }
+        Ok()
+    }
+
+    // The allowance an entry adds to its deepest path, and the stack it has.
+    fn budget(self: &Reporter, kind: Entry) (u64, u64) {
+        let limits = self.inputs.limits
+        match kind {
+            .Main => (limits.reserve, limits.main_stack),
+            .CEntry => (limits.reserve + limits.c_entry_allowance, limits.c_entry_stack),
+            .Spawned(.Fiber, stack) => (
+                limits.reserve + limits.thread_entry,
+                if stack > limits.fiber_reserve { stack - limits.fiber_reserve } else { 0 },
+            ),
+            .Spawned(_, stack) => (limits.reserve + limits.thread_entry, stack),
+        }
+    }
+
+    fn entry(self: &Reporter, id: FnId, kind: Entry, at: Span, out: &mut Buf) Stop!void {
+        let (allowance, stack) = self.budget(kind)
+        let need = saturating_add(self.depths.of(id), allowance)
+        if need <= stack { return Ok() }
+        defer var header = Line.init(self.ctx, self.names)
+        self.header(&mut header, id, kind, need, stack)?
+        let start = match kind {
+            .Spawned(.Fiber, _) => "the fiber's closure starts here",
+            .Spawned(_, _) => "the thread's closure starts here",
+            _ => "the deepest call path starts here",
+        }
+        var builder = Builder.init(
+            self.ctx.alloc(),
+            Code.StackBoundExceeded,
+            Pos.Abs(at),
+            start,
+            header.as_slice(),
+        )
+        let filled = self.path(id, &mut builder)
+        let closing = if filled is Ok(_) {
+            self.closing(kind, need, stack, &mut builder)
+        } else {
+            filled
+        }
+        let diagnostic = builder.finish()
+        closing?
+        out.report(diagnostic)
+        Ok()
+    }
+
+    fn header(
+        self: &Reporter,
+        line: &mut Line,
+        id: FnId,
+        kind: Entry,
+        need: u64,
+        stack: u64,
+    ) Stop!void {
+        let name = self.inputs.nodes.node(id).name
+        match kind {
+            .Main => {
+                line.word("the stack of ")?
+                line.function(name)?
+            },
+            .CEntry => {
+                line.word("the stack of the C entry ")?
+                line.function(name)?
+            },
+            .Spawned(.Fiber, _) => line.word("the stack of this fiber")?,
+            .Spawned(_, _) => line.word("the stack of this thread")?,
+        }
+        line.word(" may need ")?
+        line.bytes(need)?
+        line.word(", more than ")?
+        match kind {
+            .Main => {
+                line.word("the main thread's ")?
+                line.bytes(stack)
+            },
+            .CEntry => {
+                line.word("the ")?
+                line.bytes(stack)?
+                line.word(" a C caller must leave")
+            },
+            .Spawned(_, _) => {
+                line.word("the ")?
+                line.bytes(stack)?
+                line.word(" it is given")
+            },
+        }
+    }
+
+    // The labels and notes of the deepest path from `id`.
+    fn path(self: &Reporter, id: FnId, builder: &mut Builder) Stop!void {
+        defer var line = Line.init(self.ctx, self.names)
+        var at: ?FnId = Some(id)
+        var caller = id
+        var steps: u32 = 0
+        while at is Some(current) {
+            self.ctx.check()?
+            steps += 1
+            if steps > self.inputs.nodes.id_count() + 1 { break }
+            at = self.step(current, caller, &mut line, builder)?
+            caller = current
+        }
+        Ok()
+    }
+
+    // The notes of one function on the path; the next function, if any.
+    fn step(
+        self: &Reporter,
+        id: FnId,
+        caller: FnId,
+        line: &mut Line,
+        builder: &mut Builder,
+    ) Stop!?FnId {
+        let node = self.inputs.nodes.node(id)
+        line.clear()
+        match node.kind {
+            .Extern(hint) => {
+                self.extern_note(id, hint, caller, line)?
+                builder.note(line.as_slice())
+                return Ok(None)
+            },
+            .Host => return Ok(None),
+            .Defined => {},
+        }
+        let choice = *(self.depths.choice.get(id.raw() as usize) ?? &Choice.End)
+        if choice is .Recurse and is_head(self.inputs.nodes, id) {
+            return self.recursion_notes(id, line, builder)
+        }
+        line.function(node.name)?
+        line.word(" (")?
+        line.place(node.decl_at)?
+        line.word("): a frame of ")?
+        line.bytes(*(self.inputs.frames.get(id.raw() as usize) ?? &0))?
+        builder.note(line.as_slice())
+        match choice {
+            .End => Ok(None),
+            .Call(edge) => self.call_note(id, &edge, line, builder),
+            .Recurse => {
+                let edge = *(self.depths.head_next.get(id.raw() as usize) ?? &None)
+                    ?? return Ok(None)
+                self.call_note(id, &edge, line, builder)
+            },
+        }
+    }
+
+    fn call_note(
+        self: &Reporter,
+        caller: FnId,
+        edge: &Edge,
+        line: &mut Line,
+        builder: &mut Builder,
+    ) Stop!?FnId {
+        let nodes = self.inputs.nodes
+        let at = nodes.site(edge.site).at
+        line.clear()
+        line.word("calls ")?
+        line.function(nodes.node(edge.to).name)?
+        builder.label(Pos.Abs(at), line.as_slice())
+        line.clear()
+        line.function(nodes.node(caller).name)?
+        line.word(" calls ")?
+        line.function(nodes.node(edge.to).name)?
+        line.word(" at ")?
+        line.place(at)?
+        builder.note(line.as_slice())
+        Ok(Some(edge.to))
+    }
+
+    fn extern_note(self: &Reporter, id: FnId, hint: ?u32, caller: FnId, line: &mut Line) Stop!void {
+        line.word("extern ")?
+        line.function(self.inputs.nodes.node(id).name)?
+        line.word(": ")?
+        match hint {
+            Some(bytes) => {
+                line.bytes(bytes as u64)?
+                line.word(" (its `@stack_hint`)")?
+            },
+            None => {
+                line.word("assumed ")?
+                line.bytes(self.inputs.limits.extern_default)?
+                line.word(" (declare `@stack_hint(N)` on it if it needs less)")?
+            },
+        }
+        let callback = callback_of(self.inputs, self.depths, caller)
+        if callback > 0 {
+            line.word(", plus ")?
+            line.bytes(callback)?
+            line.word(" for the C entry it is handed and may call back")?
+        }
+        Ok()
+    }
+
+    // The notes of the recursion whose head is `id`; the function after it, if the deepest call
+    // leaving the component is deeper than the refused call.
+    fn recursion_notes(
+        self: &Reporter,
+        id: FnId,
+        line: &mut Line,
+        builder: &mut Builder,
+    ) Stop!?FnId {
+        let nodes = self.inputs.nodes
+        let recursion = *(self.depths.recursion.get(id.raw() as usize) ?? &None) ?? return Ok(None)
+        let head = nodes.node(recursion.head)
+        line.function(head.name)?
+        line.word(" (")?
+        line.place(head.decl_at)?
+        line.word(") recurses: ")?
+        line.bytes(
+            recursion.total -
+                (if recursion.exit is Some(edge) { self.depths.of(edge.to) } else { 0 }),
+        )?
+        line.word(" for the recursion")?
+        builder.note(line.as_slice())
+        line.clear()
+        line.function(head.name)?
+        line.word(" is `@recursive(max_depth = ")?
+        line.num(recursion.bound)?
+        line.word(")`: up to ")?
+        line.num(recursion.bound)?
+        line.word(" activations of at most ")?
+        line.bytes(recursion.activation)?
+        line.word(" each (")?
+        self.activation_path(recursion.head, line)?
+        line.word("), plus one call its prologue rejects (")?
+        line.bytes(recursion.rejected)?
+        line.word(")")?
+        builder.note(line.as_slice())
+        let exit = recursion.exit ?? return Ok(None)
+        let caller = self.caller_of(&exit) ?? return Ok(None)
+        self.call_note(caller, &exit, line, builder)
+    }
+
+    // `` `down` -> `across` ``: the functions of one activation.
+    fn activation_path(self: &Reporter, head: FnId, line: &mut Line) Stop!void {
+        let nodes = self.inputs.nodes
+        line.function(nodes.node(head).name)?
+        var at = *(self.depths.head_next.get(head.raw() as usize) ?? &None)
+        var steps: u32 = 0
+        while at is Some(edge) and steps <= nodes.id_count() {
+            steps += 1
+            if is_head(nodes, edge.to) { break }
+            line.word(" -> ")?
+            line.function(nodes.node(edge.to).name)?
+            at = *(self.depths.head_next.get(edge.to.raw() as usize) ?? &None)
+        }
+        Ok()
+    }
+
+    // The function whose call `edge` is.
+    fn caller_of(self: &Reporter, edge: &Edge) ?FnId {
+        let nodes = self.inputs.nodes
+        for id in self.inputs.reach.in_order() {
+            let first = nodes.first_site(id)
+            if edge.site >= first and edge.site < first + nodes.sites(id).len.truncate(u32) {
+                return Some(id)
+            }
+        }
+        None
+    }
+
+    // The last note: the allowances, the total and the stack.
+    fn closing(
+        self: &Reporter,
+        kind: Entry,
+        need: u64,
+        stack: u64,
+        builder: &mut Builder,
+    ) Stop!void {
+        let limits = self.inputs.limits
+        defer var line = Line.init(self.ctx, self.names)
+        line.word("plus ")?
+        match kind {
+            .Main => {},
+            .CEntry => {
+                line.bytes(limits.c_entry_allowance)?
+                line.word(" for the C entry's own frames and ")?
+            },
+            .Spawned(spawned, _) => {
+                line.bytes(limits.thread_entry)?
+                line.word(
+                    if spawned is .Fiber {
+                        " for the fiber's entry"
+                    } else {
+                        " for the thread's entry"
+                    },
+                )?
+                line.word(
+                    " (its trampoline and the frame holding the closure and its result) and ",
+                )?
+            },
+        }
+        line.bytes(limits.reserve)?
+        line.word(" for the red zone and C library helpers: ")?
+        line.bytes(need)?
+        line.word(" in all, more than ")?
+        self.limit(kind, stack, &mut line)?
+        builder.note(line.as_slice())
+        Ok()
+    }
+
+    // `the N bytes ...`: the stack an entry has, and where it comes from.
+    fn limit(self: &Reporter, kind: Entry, stack: u64, line: &mut Line) Stop!void {
+        let limits = self.inputs.limits
+        match kind {
+            .Main => {
+                line.word("the ")?
+                line.bytes(stack)?
+                if limits.main_stack_default {
+                    line.word(
+                        " of the main thread's default stack (`--main-stack SIZE` changes it)",
+                    )?
+                } else {
+                    line.word(" of the main thread's stack (`--main-stack`)")?
+                }
+            },
+            .CEntry => {
+                line.word("the ")?
+                line.bytes(stack)?
+                line.word(" a C caller must leave")?
+            },
+            .Spawned(.Fiber, given) => {
+                line.word("the ")?
+                line.bytes(stack)?
+                line.word(" a fiber of ")?
+                line.bytes(given)?
+                line.word(" leaves beside its record")?
+            },
+            .Spawned(_, _) => {
+                line.word("the ")?
+                line.bytes(stack)?
+                line.word(" given to the spawn")?
+            },
+        }
+        Ok()
+    }
+}
