@@ -673,6 +673,27 @@ test "a buffer counts its errors and lost reports; a dropped buffer frees" (back
     expect buf.error_count() == 1
 }
 
+test "a diagnostic a buffer lost to out-of-memory fails the compile" (backing: Allocator) {
+    defer var scratch = Scratch.init(backing)?
+    defer let p = Project.init(backing)?
+    let ids = p.ids()
+    let sink = Sink.init(Levels.init())?
+    errdefer sink.deinit()
+    // Too small for the buffer's list: every report is lost.
+    var bytes: [TOO_SMALL_FOR_A_LIST]u8 = [0u8] ** TOO_SMALL_FOR_A_LIST
+    let fixed = heap.FixedBuffer.init(&mut bytes)
+    var buf = Buf.for_file(fixed.allocator())
+    buf.report(case_diagnostic(scratch.allocator(), &ids, 5))
+    let (held, lost) = (buf.len(), buf.lost_count())
+    sink.merge(buf, nowhere())?
+    expect held == 0 and lost == 1
+    defer let finished = sink.finish(&p.files, &p.rank())?
+    expect finished.lost_count() == 1 and finished.error_count() == 0 and finished.failed()
+}
+
+// The bytes of an allocator that cannot hold a list's first block.
+const TOO_SMALL_FOR_A_LIST: usize = 32
+
 // The human text of one diagnostic with a primary at `first` and a label at `second`.
 fn two_line_text(alloc: Allocator, p: &Project, first: []u8, second: []u8) !List(u8) {
     defer var scratch = Scratch.init(alloc)?
@@ -705,6 +726,21 @@ test "two labels on one line share a row; the left label hangs below" (alloc: Al
         " --> src/main.charmi:3:13\n  |\n3 |     let y = x + z\n  |     -----   ^^^^^ a\n  |     |\n  |     b\n"
     expect mem.starts_with(u8, text.as_slice(), "error[S0001]: m\n")
     expect mem.index_of_slice(u8, text.as_slice(), expected) is Some(_)
+}
+
+test "labels that start together or overlap on one line are drawn once each" (alloc: Allocator) {
+    defer let p = Project.init(alloc)?
+    defer let same = two_line_text(alloc, &p, "x + z", "x + ")?
+    let shared =
+        "3 |     let y = x + z\n  |             ^^^^^ b\n  |             |\n  |             a\n"
+    testing.expect_msg(mem.index_of_slice(u8, same.as_slice(), shared) is Some(_), same.as_slice())?
+    defer let inside = two_line_text(alloc, &p, "+ z", "y = x + z")?
+    let overlapped =
+        "3 |     let y = x + z\n  |         ------^^^ a\n  |         |\n  |         b\n"
+    testing.expect_msg(
+        mem.index_of_slice(u8, inside.as_slice(), overlapped) is Some(_),
+        inside.as_slice(),
+    )?
 }
 
 // `pos` as a position relative to the first byte of its file.
@@ -871,6 +907,30 @@ test "diagnostics without a position come first, by buffer and report order, wha
         machine.render_short(&mut out, &finished, &p.files)?
         let want =
             "<unknown>:0:0: error[K0001]: z main\n<unknown>:0:0: error[K0001]: y main\n<unknown>:0:0: error[K0001]: b other\n<unknown>:0:0: error[K0001]: a other\n<unknown>:0:0: error[K0001]: unnamed\nsrc/main.charmi:1:1: error[S0001]: unexpected `fn`\n"
+        testing.expect_eq([]u8, want, out.as_slice())?
+    }
+}
+
+test "a diagnostic without a position that two buffers hold is reported once, where its first buffer puts it" (
+    backing: Allocator,
+) {
+    defer let p = Project.init(backing)?
+    for flip in [false, true] {
+        defer var scratch = Scratch.init(backing)?
+        let alloc = scratch.allocator()
+        let sink = Sink.init(Levels.init())?
+        errdefer sink.deinit()
+        let late = bare_buf(alloc, Some(p.other), &["b other", "twice"])
+        let early = bare_buf(alloc, Some(p.main), &["twice", "z main"])
+        let (first, second) = if flip { (late, early) } else { (early, late) }
+        let merged = sink.merge(first, nowhere())
+        sink.merge(second, nowhere())?
+        merged?
+        defer let finished = sink.finish(&p.files, &p.rank())?
+        defer var out = List(u8).init(backing)
+        machine.render_short(&mut out, &finished, &p.files)?
+        let want =
+            "<unknown>:0:0: error[K0001]: twice\n<unknown>:0:0: error[K0001]: z main\n<unknown>:0:0: error[K0001]: b other\n"
         testing.expect_eq([]u8, want, out.as_slice())?
     }
 }

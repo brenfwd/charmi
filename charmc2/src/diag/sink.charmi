@@ -5,8 +5,10 @@
 //
 // Jobs build `Buf`s and hand them to `Sink.merge` from any worker, in any order.  `finish` puts
 // what was merged in the reporting order (`diag.order`) and applies the error limit; an exact
-// duplicate is kept once (the diagnostics are interned).  The result is the same for every thread
-// count and every merge order.
+// duplicate is kept once.  The result is the same for every thread count and every merge order:
+// located diagnostics are interned as they come, and those without a position (ordered by the
+// buffer they came from) are each kept with their buffer and made one in `finish`, the copy that
+// comes first in reporting order staying.
 //
 // Lint levels apply at merge.  A level is set on a rule's name (a lint rule's findings share one
 // code and are told apart by rule) or, for diagnostics without a rule, on a code: `Allow` drops
@@ -17,6 +19,7 @@
 // the merged text lives in, so `&Sink` may be shared by workers.
 
 import base.hash.Fingerprint
+import base.hash.Hasher
 import base.stop.Stop
 import base.store.Store
 import base.table.AppendTable
@@ -34,8 +37,10 @@ import diag.place.place
 import diag.severity.Severity
 import source.files.FileId
 import source.files.Files
+import std.collections.Set
 import std.hash.SipHash13
 import std.heap
+import std.sync.Atomic
 
 /// A compile reports at most this many errors, whatever stage finds them.
 pub const ERROR_LIMIT: usize = 50
@@ -186,12 +191,28 @@ fn severity_under(levels: &LevelTable, d: &Diagnostic) ?Severity {
 // A diagnostic in the table, with the hash that makes two equal ones one.
 const Entry = struct {
     diagnostic: Placed,
+    // The hash of the diagnostic alone.
+    same: Fingerprint,
+    // The table's key: `same`, and for a diagnostic without a position also where it came from,
+    // so that which copy stays does not depend on the order buffers come in.
     key: Fingerprint,
     origin: Origin,
     seq: u32,
 
     fn of(diagnostic: Placed, origin: Origin, seq: u32) Entry {
-        Entry { diagnostic, key: digest(&diagnostic, None), origin, seq }
+        let same = digest(&diagnostic, None)
+        if diagnostic.primary is Some(_) {
+            return Entry { diagnostic, same, key: same, origin, seq }
+        }
+        var h = Hasher.init()
+        h.update_fingerprint(same)
+        match origin {
+            .File(file) => h.update_u32(file.raw()),
+            .Decl(key) => h.update_fingerprint(key),
+            .Unknown => h.update_bool(false),
+        }
+        h.update_u32(seq)
+        Entry { diagnostic, same, key: h.finish(), origin, seq }
     }
 
     /// The hash of the diagnostic.
@@ -206,6 +227,8 @@ const DiagId = distinct(.niche) u32
 /// The session's collection of diagnostics.  Linear: ended by `finish` or `deinit`.
 pub const Sink = linear struct {
     items: AppendTable(Entry, DiagId),
+    // How many diagnostics the merged buffers lost to out-of-memory.
+    lost: Atomic(u32),
     // Where the merged diagnostics and the rule names of the levels live.
     store: Store,
     levels: LevelTable,
@@ -216,7 +239,7 @@ pub const Sink = linear struct {
         let items = AppendTable(Entry, DiagId).init()?
         errdefer items.deinit()
         let table = LevelTable.init()?
-        let sink = Sink { items, store: Store.init(), levels: table }
+        let sink = Sink { items, lost: Atomic(u32).init(0), store: Store.init(), levels: table }
         errdefer sink.deinit()
         sink.take_levels(&levels)?
         levels.deinit()
@@ -246,8 +269,9 @@ pub const Sink = linear struct {
 
     /// Frees the sink and everything merged into it.
     pub fn deinit(self: Sink) void {
-        let Sink { items, store, levels } = self
+        let Sink { items, lost, store, levels } = self
         items.deinit()
+        lost.deinit()
         store.deinit()
         levels.deinit()
     }
@@ -263,6 +287,7 @@ pub const Sink = linear struct {
             None => None,
         }
         let result = self.merge_into(self.store.allocator(), buf.as_slice(), anchor, decls, origin)
+        _ = self.lost.fetch_add(buf.lost_count(), .Relaxed)
         buf.deinit()
         result
     }
@@ -286,8 +311,10 @@ pub const Sink = linear struct {
     /// Ends collection: the diagnostics in reporting order, cut after the `ERROR_LIMIT`th error.
     /// `rank` lists the files in module-graph order.
     pub fn finish(self: Sink, @noescape files: &Files, @noescape rank: []FileId) Stop!Finished {
-        let Sink { items, store, levels } = self
+        let Sink { items, lost, store, levels } = self
         levels.deinit()
+        let lost_count = lost.load(.Relaxed)
+        lost.deinit()
         var found = List(Placed).init(heap.page())
         let order = Order.init(files, rank)
         let gathered = gather(&items, &order, &mut found)
@@ -298,11 +325,12 @@ pub const Sink = linear struct {
             return Err(e)
         }
         let (errors, warnings) = limit(&mut found)
-        Ok(Finished { store, items: found, errors, warnings })
+        Ok(Finished { store, items: found, errors, warnings, lost: lost_count })
     }
 }
 
-// Copies every diagnostic of `items` into `found`, in reporting order.
+// Copies every diagnostic of `items` into `found`, in reporting order, a diagnostic without a
+// position once (its first copy).
 fn gather(items: &AppendTable(Entry, DiagId), order: &Order, found: &mut List(Placed)) Stop!void {
     var ids = List(DiagId).init(heap.page())
     defer ids.deinit()
@@ -310,7 +338,12 @@ fn gather(items: &AppendTable(Entry, DiagId), order: &Order, found: &mut List(Pl
     ids.sort_with(fn |order, items| (a, b) {
         order.ranked_precedes(&ranked_of(items, *a), &ranked_of(items, *b))
     })?
-    for id in ids.as_slice() { found.push(items.get(id).diagnostic)? }
+    defer var seen = Set(Fingerprint).init(heap.page())
+    for id in ids.as_slice() {
+        let e = items.get(id)
+        if e.diagnostic.primary is None and not seen.insert(e.same)? { continue }
+        found.push(e.diagnostic)?
+    }
     Ok()
 }
 
@@ -356,6 +389,7 @@ pub const Finished = linear struct {
     items: List(Placed),
     errors: u32,
     warnings: u32,
+    lost: u32,
 
     /// The diagnostics, in reporting order.
     pub fn as_slice(self: &Finished) []Placed { self.items.as_slice() }
@@ -366,12 +400,15 @@ pub const Finished = linear struct {
     /// The number of warnings among them.
     pub fn warning_count(self: &Finished) u32 { self.warnings }
 
-    /// Whether the compile failed: it has an error.
-    pub fn failed(self: &Finished) bool { self.errors > 0 }
+    /// How many diagnostics were lost to out-of-memory; any of them may have been an error.
+    pub fn lost_count(self: &Finished) u32 { self.lost }
+
+    /// Whether the compile failed: it has an error, or lost a diagnostic that may have been one.
+    pub fn failed(self: &Finished) bool { self.errors > 0 or self.lost > 0 }
 
     /// Frees the diagnostics.
     pub fn deinit(self: Finished) void {
-        let Finished { store, items, errors: _, warnings: _ } = self
+        let Finished { store, items, errors: _, warnings: _, lost: _ } = self
         items.deinit()
         store.deinit()
     }
