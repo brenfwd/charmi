@@ -29,6 +29,7 @@ import cir.inst.BorrowKind
 import diag.buf.Buf
 import diag.diagnostic.message_of
 import sema.body.access.require_mutable_for
+import sema.body.block.type_of
 import sema.body.builtins.builtin_method
 import sema.body.callee.check_loosely
 import sema.body.callee.direct_call
@@ -47,6 +48,7 @@ import sema.body.place.through_derefs
 import sema.body.view.report_not_in_view
 import sema.body.view.view_call
 import sema.body.words.Report
+import sema.body.words.pointee_level
 import sema.body.words.token_pos
 import sema.body.words.type_text
 import sema.ctx.cx.Cx
@@ -93,6 +95,9 @@ pub fn method_call(
     }
     let name_tok = view.name()
     let Some(base_at) = view.base() else { return cx.error_node(at) }
+    if is_type_function_call(cx, base_at)? {
+        return type_member_call(cx, at, callee, base_at, name_tok, args, want)
+    }
     let base = cx.place(base_at, .Read)?
     let base_ty = cx.tree().ty(base)
     if base_ty == ERROR {
@@ -137,6 +142,54 @@ pub fn method_call(
     }
 }
 
+// Whether `base` is a call of a type function, `Box(u8)`: a type written as a base, not a value.
+fn is_type_function_call(@noescape cx: &mut Cx, base: Node) Stop!bool {
+    let syn = cx.source().syntax
+    if syn.kind(base) != .Call { return Ok(false) }
+    let Some(head) = syn.child(base, 0) else { return Ok(false) }
+    if syn.kind(head) != .Name or cx.binding(head) is Some(_) { return Ok(false) }
+    let name = token_symbol(cx, syn.main_token(head))?
+    let .Decl(decl) = cx.lookup(cx.module(), name)? else { return Ok(false) }
+    if cx.host().decl_map.kind(decl) != Some(.Fn) { return Ok(false) }
+    Ok(cx.db().get(Signature, DeclKey.from(decl))?.result == Some(TYPE))
+}
+
+// `T(args..).name(args..)`, `T` a type function: a function of the type it makes, called with that
+// type as its owner.
+fn type_member_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    base_at: Node,
+    name_tok: Tok,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let held = type_of(cx, base_at)?
+    if held == ERROR {
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
+    let name = token_symbol(cx, name_tok)?
+    let found = cx.member(MemberKey { ty: held, name, on_type: true })?
+    match found.found {
+        .Method(decl) => direct_call(cx, at, decl, None, Some(held), args, want),
+        .None(.Unknown) => {
+            check_loosely(cx, args)?
+            cx.error_node(at)
+        },
+        .None(_) => {
+            // `report_missing` reads the call's names, not its checked base.
+            let base = cx.error_node(base_at)?
+            let call = Invocation { at, callee, base_at, base, name: name_tok, args }
+            report_missing(cx, &call, held, name)?
+            check_loosely(cx, args)?
+            cx.error_node(at)
+        },
+        _ => Err(cx.unimplemented("associated items, variants and macros of a type value")),
+    }
+}
+
 // A method written in a type's body, called on the receiver.
 fn declared_method(
     @noescape cx: &mut Cx,
@@ -157,7 +210,7 @@ fn declared_method(
         check_loosely(cx, call.args)?
         return Ok(receiver)
     }
-    direct_call(cx, call.at, decl, Some(receiver), call.args, want)
+    direct_call(cx, call.at, decl, Some(receiver), None, call.args, want)
 }
 
 // Whether the first of `params` is `self`.
@@ -213,7 +266,7 @@ pub fn len_call(
     }
     let receiver = receiver_node(cx, base_at, base, found.steps, "len")?
     if cx.tree().ty(receiver) == ERROR { return Ok(receiver) }
-    direct_call(cx, at, decl, Some(receiver), &[], Expect.infer())
+    direct_call(cx, at, decl, Some(receiver), None, &[], Expect.infer())
 }
 
 // T0103: `decl` is called with method syntax but has no `self`.
@@ -412,17 +465,4 @@ const FLOAT_METHODS_HELP: []u8 =
 // The declaration being checked.
 fn cx_decl(@noescape cx: &mut Cx) Stop!DeclId {
     Ok(code_decl(cx))
-}
-
-// The type behind every reference and pointer of `ty`: the type a diagnostic names.
-fn pointee_level(cx: &Cx, ty: TypeId) TypeId {
-    var level = ty
-    loop {
-        match cx.pool().type_key(level) {
-            .Ref(r) => { level = r.to },
-            .Ptr(p) => { level = p.to },
-            _ => break,
-        }
-    }
-    level
 }
