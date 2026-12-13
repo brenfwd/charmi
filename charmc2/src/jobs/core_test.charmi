@@ -1,0 +1,153 @@
+// jobs.core_test: the wait protocol of `jobs.core` exercised through jobs on a running pool:
+// chains of futures, sleeping and helping waiters, ended and failed producers, cycles.
+
+import base.stop.Stop
+import jobs.job.Job
+import jobs.job.JobId
+import jobs.pool.Config
+import jobs.testkit.Fanned
+import jobs.testkit.Session
+import jobs.testkit.churn
+import jobs.testkit.run_in
+import std.mem.Allocator
+import std.testing
+
+// Waits for a chain of `depth` futures, each spawned by the one before.
+fn chain_of(job: &Job, depth: u32) Fanned!u32 {
+    if depth == 0 { return Ok(0) }
+    let Ok(f) = job.spawn_future(u32, .Ordinary, depth as u64, fn |depth| (job) Stop!u32 {
+        let below = chain_of(job, depth - 1).ok() ?? return Err(.Bug)
+        Ok(below + 1)
+    }) else {
+        return Err(.Failed)
+    }
+    defer f.deinit()
+    match job.wait(u32, &f) {
+        .Done(v) => Ok(*v),
+        .Cycle(_) | .Stopped(_) => Err(.Failed),
+    }
+}
+
+test "a wait on a chain of 999 futures runs them inline" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        let (depth, _) = run_in(alloc, Config.for_threads(threads), u32, fn (job) Stop!u32 {
+            chain_of(job, 999).ok().ok_or(Stop.Bug)
+        })?
+        testing.expect_eq(999u32, depth)?
+    }
+}
+
+test "a waiter of a running job's future sleeps or helps, and gets the value" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        let (got, _) = run_in(alloc, Config.for_threads(threads), u64, fn (job) Stop!u64 {
+            defer let mine = job.future_for(u64, job.id(), 7)?
+            let held = mine.clone()
+            defer let asker = job.spawn_future(u64, .Ordinary, 8, fn |held| (job) Stop!u64 {
+                let got: Stop!u64 = match job.wait(u64, &held) {
+                    .Done(v) => Ok(*v + 1),
+                    .Cycle(_) => Err(.Bug),
+                    .Stopped(e) => Err(e),
+                }
+                held.deinit()
+                got
+            })?
+            mine.complete(churn(1, 1000) % 1000)
+            mine.complete(5)
+            match job.wait(u64, &asker) {
+                .Done(v) => Ok(*v),
+                .Cycle(_) => Err(.Bug),
+                .Stopped(e) => Err(e),
+            }
+        })?
+        testing.expect_eq(churn(1, 1000) % 1000 + 1, got)?
+    }
+}
+
+test "a future for an ended job still completes, and a failed one reports its stop" (
+    alloc: Allocator,
+) {
+    let (codes, _) = run_in(alloc, Config.for_threads(2), u32, fn (job) Stop!u32 {
+        defer let ended = job.spawn_future(u64, .Ordinary, 1, fn (job) Stop!u64 {
+            Ok(job.id().raw())
+        })?
+        let stale = match job.wait(u64, &ended) {
+            .Done(v) => JobId.from(*v),
+            .Cycle(_) | .Stopped(_) => return Err(.Bug),
+        }
+        defer let late = job.future_for(void, stale, 2)?
+        late.complete({})
+        defer let failed = job.future_for(u32, stale, 3)?
+        failed.fail(.Unimplemented)
+        let a: u32 = if job.wait(void, &late) is .Done(_) { 1 } else { 0 }
+        let b: u32 = if job.wait(u32, &failed) is .Stopped(Stop.Unimplemented) { 10 } else { 0 }
+        Ok(a + b)
+    })?
+    testing.expect_eq(11u32, codes)?
+}
+
+// The tags of a cycle as decimal digits, in chain order.
+fn chain_code(chain: []u64) u64 {
+    var code: u64 = 0
+    for t in chain { code = code * 10 + t }
+    code
+}
+
+test "a wait that leads back to the waiter is a cycle with the tags of its chain" (
+    alloc: Allocator,
+) {
+    for threads in [1u32, 4] {
+        let (code, stats) = run_in(alloc, Config.for_threads(threads), u64, fn (job) Stop!u64 {
+            defer let mine = job.future_for(u64, job.id(), 7)?
+            // `x` waits for the value this job completes only after `x` is done.
+            let held = mine.clone()
+            defer let x = job.spawn_future(u64, .Ordinary, 8, fn |held| (job) Stop!u64 {
+                let code: Stop!u64 = match job.wait(u64, &held) {
+                    .Cycle(chain) => Ok(chain_code(chain)),
+                    .Done(_) => Ok(0),
+                    .Stopped(e) => Err(e),
+                }
+                held.deinit()
+                code
+            })?
+            // Whichever of the two closes the cycle sees it: this job when `x` already sleeps.
+            let mine_code = match job.wait(u64, &x) {
+                .Done(v) => *v,
+                .Cycle(chain) => chain_code(chain),
+                .Stopped(e) => return Err(e),
+            }
+            // When this job saw the cycle, `x` still sleeps on its own hold of `mine`.
+            mine.complete(0)
+            Ok(mine_code)
+        })?
+        // From the future (7) to the job on the waiter's thread: `x` (8) when this job's thread
+        // sleeps on it; nothing more when `x` runs above this job; 87 when this job saw it.
+        expect code == 7 or code == 78 or code == 87
+        testing.expect_eq(1u64, stats.cycles)?
+    }
+}
+
+test "two jobs that wait for each other on two threads find the cycle" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    // Each side counts the cycle it sees: `q` in its result, this job in its own.
+    let cycles = pool.run(u32, fn (job) Stop!u32 {
+        defer let mine = job.future_for(u32, job.id(), 1)?
+        let held = mine.clone()
+        defer let q = job.spawn_future(u32, .Ordinary, 2, fn |held| (job) Stop!u32 {
+            let seen: Stop!u32 = match job.wait(u32, &held) {
+                .Cycle(_) => Ok(1),
+                .Done(_) => Ok(0),
+                .Stopped(e) => Err(e),
+            }
+            held.deinit()
+            seen
+        })?
+        let mine_saw: u32 = if job.wait(u32, &q) is .Cycle(_) { 1 } else { 0 }
+        mine.complete(5)
+        match job.wait(u32, &q) {
+            .Done(q_saw) => Ok(mine_saw + *q_saw),
+            .Cycle(_) | .Stopped(_) => Err(.Bug),
+        }
+    })?
+    testing.expect_eq(1u32, cycles)?
+}

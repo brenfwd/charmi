@@ -1,0 +1,97 @@
+// jobs.locals_test: what each thread keeps for its jobs, exercised on a running pool: arenas
+// reset between jobs, stacks grown 100,000 calls deep, waits on grown stacks.
+
+import base.stop.Stop
+import jobs.core.core_at
+import jobs.job.Job
+import jobs.pool.Config
+import jobs.testkit.Fanned
+import jobs.testkit.Session
+import jobs.testkit.churn
+import jobs.testkit.run_in
+import std.mem.Allocator
+import std.sync.Atomic
+import std.testing
+
+test "each job gets its thread's arena reset, and its size is counted" (alloc: Allocator) {
+    defer let dirty = Atomic(u32).init(0)
+    let (_, stats) = run_in(alloc, Config.for_threads(2), void, fn |&dirty| (job) Stop!void {
+        job.scope(fn |&dirty| (s) Stop!void {
+            for _ in 0..100 {
+                s.spawn(fn |&dirty| (job) Stop!void {
+                    if job.ctx.scratch.used() != 0 { _ = dirty.fetch_add(1, .SeqCst) }
+                    _ = job.ctx.alloc().alloc(u64, 128)?
+                    Ok()
+                })?
+            }
+            Ok()
+        })
+    })?
+    testing.expect_eq(0u32, dirty.load(.SeqCst))?
+    expect stats.ordinary.peak_arena >= 1024
+}
+
+// How many plain frames `nest` runs on one segment before it grows the stack.
+const NEST_PER_SEGMENT: u32 = 50
+
+// Nests `n` calls deep: `NEST_PER_SEGMENT` plain recursive calls on each stack segment, then a
+// fresh segment for the next ones; the depth reached.
+@recursive(max_depth = 64)
+fn nest(job: &Job, n: u32, left: u32) Fanned!u32 {
+    if n == 0 { return Ok(0) }
+    if left == 0 {
+        let deeper = job.grow_stack(u32, fn |n| (job) Stop!u32 {
+            nest(job, n, NEST_PER_SEGMENT).ok().ok_or(Stop.Bug)
+        })
+        return deeper.ok().ok_or(Fanned.Failed)
+    }
+    Ok(nest(job, n - 1, left - 1)? + 1)
+}
+
+test "nesting 100,000 deep through grown stacks completes" (alloc: Allocator) {
+    let (depth, _) = run_in(alloc, Config.for_threads(2), u32, fn (job) Stop!u32 {
+        nest(job, 100000, NEST_PER_SEGMENT).ok().ok_or(Stop.Bug)
+    })?
+    testing.expect_eq(100000u32, depth)?
+}
+
+test "a wait on a grown stack sleeps or helps, and its segments are returned" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    for round in 0u64..200 {
+        let got = pool.run(u64, fn |round| (job) Stop!u64 {
+            job.grow_stack(u64, fn |round| (job) Stop!u64 {
+                defer let mine = job.future_for(u64, job.id(), 1)?
+                let held = mine.clone()
+                defer let helper = job.spawn_future(u64, .Ordinary, 2, fn |held| (job) Stop!u64 {
+                    let got: Stop!u64 = match job.wait(u64, &held) {
+                        .Done(v) => Ok(*v * 2),
+                        .Cycle(_) => Err(.Bug),
+                        .Stopped(e) => Err(e),
+                    }
+                    held.deinit()
+                    got
+                })?
+                // Parts this job's waiters may help with, from the segment.
+                job.scope(fn |round| (s) Stop!void {
+                    for k in 0u64..8 {
+                        s.spawn(fn |round, k| (job) Stop!void {
+                            _ = churn(round + k, 500)
+                            job.ctx.check()
+                        })?
+                    }
+                    Ok()
+                })?
+                mine.complete(round)
+                match job.wait(u64, &helper) {
+                    .Done(v) => Ok(*v),
+                    .Cycle(_) => Err(.Bug),
+                    .Stopped(e) => Err(e),
+                }
+            })
+        })?
+        testing.expect_eq(round * 2, got)?
+    }
+    // SAFETY: between runs no thread touches its local data.
+    testing.expect(unsafe { core_at(pool.core) }.locals.fibers_idle())?
+}

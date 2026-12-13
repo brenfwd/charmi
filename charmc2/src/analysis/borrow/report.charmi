@@ -1,7 +1,7 @@
 // analysis.borrow.report: the diagnostics of the borrow analysis.
 //
 // Exports, each imported by name (`import analysis.borrow.report.Reporter`): `Reporter`,
-// `Access`, `Holding`.
+// `Access`, `Holding`, `Conflict`.
 //
 // Every message, label, note and help is the installed compiler's, probed.  A place is written as
 // the program names it: the local and its fields (`s.n`); a dereference inside the path as the
@@ -12,12 +12,14 @@
 // The reporter holds the context, the function and the types, never the flow: what it writes
 // is kept in `out`, and the walk, which holds the flow, is handed to each report instead.
 
+import analysis.borrow.loans.Borrowed
 import base.ctx.Ctx
 import cir.func.Function
 import cir.ids.InstId
 import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.ids.SpanId
+import cir.inst.BorrowKind
 import cir.types.Types
 import cir.typing
 import diag.buf.Buf
@@ -49,6 +51,29 @@ pub const Holding = struct {
     pub holder: ?(LocalId, u32),
     /// A holder outlives the function (the borrow was stored behind a parameter or kept).
     pub outside: bool,
+}
+
+/// An access that meets a loan in use, as `Reporter.conflict` reports it.
+pub const Conflict = struct {
+    pub access: Access,
+    /// The place accessed, and where.
+    pub place: PlaceId,
+    pub at: Pos,
+    /// The loan is exclusive or read-reserved there (`B0001`), not shared (`B0002`).
+    pub exclusive: bool,
+    /// The borrow that made the loan, and its kind.
+    pub loan: Borrowed,
+    pub loan_kind: BorrowKind,
+    /// Who holds the loan.
+    pub holding: Holding,
+}
+
+// The code, the verb of the message, the primary label and the help of a conflict.
+const ConflictText = struct {
+    code: Code,
+    verb: []u8,
+    label: []u8,
+    help: []u8,
 }
 
 /// Builds the diagnostics of one function.
@@ -163,38 +188,29 @@ pub const Reporter = struct {
     /// The job's memory.
     pub fn alloc(self: &Reporter) Allocator { self.ctx.alloc() }
 
-    /// A conflict of `access` to `place` at `at` with a loan made by `loan_at` of `loan_place`.
-    pub fn conflict(
-        self: &mut Reporter,
-        access: Access,
-        exclusive: bool,
-        place: PlaceId,
-        at: Pos,
-        loan_place: PlaceId,
-        loan_at: InstId,
-        loan_mut: bool,
-        holding: Holding,
-    ) void {
-        let name = self.place_name(place)
-        let (code, verb, label, help) = conflict_texts(access, exclusive)
-        let tail = if exclusive and access != .Move {
+    /// The conflict `conflict`: `B0001` or `B0002`.
+    pub fn conflict(self: &mut Reporter, conflict: &Conflict) void {
+        let at = conflict.at
+        let name = self.place_name(conflict.place)
+        let text = conflict_text(conflict.access, conflict.exclusive)
+        let tail = if conflict.exclusive and conflict.access != .Move {
             "` while it is mutably borrowed"
         } else {
             "` while it is borrowed"
         }
-        let header = self.concat(&[verb, " `", name, tail])
+        let header = self.concat(&[text.verb, " `", name, tail])
         let alloc = self.alloc()
-        var b = Builder.init(alloc, code, at, label, header)
-        let borrowed = self.place_name(loan_place)
-        let loan_label = if loan_mut {
+        var b = Builder.init(alloc, text.code, at, text.label, header)
+        let borrowed = self.place_name(conflict.loan.place)
+        let loan_label = if conflict.loan_kind != .Shared {
             self.text(fmt("mutable borrow of `{}` created here", borrowed).to_string(self.alloc()))
         } else {
             self.text(fmt("borrow of `{}` created here", borrowed).to_string(self.alloc()))
         }
-        b.label(self.inst_pos(loan_at), loan_label)
+        b.label(self.inst_pos(conflict.loan.inst), loan_label)
         b.note("the borrow is used later")
         let offset = if at is .Rel(offsets) { offsets.lo } else { 0 }
-        let full = self.with_holder(&mut b, help, holding, offset)
+        let full = self.with_holder(&mut b, text.help, conflict.holding, offset)
         b.help(full)
         self.emit(b)
     }
@@ -438,43 +454,43 @@ pub const Reporter = struct {
     }
 }
 
-// The code, the verb of the message, the primary label and the help of a conflict.
-fn conflict_texts(access: Access, exclusive: bool) (Code, []u8, []u8, []u8) {
+// The texts of a conflict of `access` with a loan that is exclusive or not.
+fn conflict_text(access: Access, exclusive: bool) ConflictText {
     let code = if exclusive { Code.UseWhileMutBorrowed } else { Code.ConflictWhileBorrowed }
     match access {
-        .Read => (
+        .Read => ConflictText {
             code,
-            "cannot use",
-            "use of borrowed value",
-            "finish using the earlier mutable borrow before reading, or copy the value out first",
-        ),
-        .Borrow => (
+            verb: "cannot use",
+            label: "use of borrowed value",
+            help: "finish using the earlier mutable borrow before reading, or copy the value out first",
+        },
+        .Borrow => ConflictText {
             code,
-            "cannot borrow",
-            "borrow of a mutably borrowed value",
-            "finish using the earlier mutable borrow before borrowing again, or share one borrow",
-        ),
-        .BorrowMut => (
+            verb: "cannot borrow",
+            label: "borrow of a mutably borrowed value",
+            help: "finish using the earlier mutable borrow before borrowing again, or share one borrow",
+        },
+        .BorrowMut => ConflictText {
             code,
-            "cannot mutably borrow",
-            "mutable borrow while the earlier borrow is still in use",
-            "end the earlier borrow (its last use) before borrowing mutably again, or pass the same `&mut` along",
-        ),
-        .Assign => (
+            verb: "cannot mutably borrow",
+            label: "mutable borrow while the earlier borrow is still in use",
+            help: "end the earlier borrow (its last use) before borrowing mutably again, or pass the same `&mut` along",
+        },
+        .Assign => ConflictText {
             code,
-            "cannot assign to",
-            "assignment to borrowed value",
-            if exclusive {
+            verb: "cannot assign to",
+            label: "assignment to borrowed value",
+            help: if exclusive {
                 "assign after the earlier borrow's last use, or write through that borrow"
             } else {
                 "assign after the earlier borrow's last use"
             },
-        ),
-        .Move => (
-            Code.ConflictWhileBorrowed,
-            "cannot move",
-            "move out of borrowed value",
-            "end the earlier borrow (its last use) before moving the value",
-        ),
+        },
+        .Move => ConflictText {
+            code: Code.ConflictWhileBorrowed,
+            verb: "cannot move",
+            label: "move out of borrowed value",
+            help: "end the earlier borrow (its last use) before moving the value",
+        },
     }
 }

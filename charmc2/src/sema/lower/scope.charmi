@@ -1,0 +1,120 @@
+// sema.lower.scope: the scopes being lowered, and what runs when control leaves them.
+//
+// Exports, each imported by name (`import sema.lower.scope.Scopes`): `Scopes`, `Entry`,
+// `Pending`, `Exit`.
+//
+// A scope is a block, a loop body, a `match` arm, the branch an `is` test binds for, or one
+// statement (for its `Temp` nodes).  Its entries are what it declared, in order: a local that has
+// storage until the scope ends, and a `defer` or `errdefer` armed from that point on.  Leaving
+// scopes (`Exit`: the normal end, `return`, `break`, `continue`, a propagating `?`) runs the
+// entries of every scope left, innermost scope first and each scope's entries last to first:
+// a `defer` runs its call, a local ends its storage (4.6: "innermost scope first and in reverse
+// order of declaration", the deads interleaved where the locals were declared).
+//
+// The entries are one stack; a scope is the index of its first entry.  Leaving does not pop: the
+// code after a `return` in a branch still has the scopes it is in.
+
+import base.stop.Stop
+import cir.ids.DeferId
+import cir.ids.LocalId
+import sema.tt.ids.NodeId
+
+/// What a scope declared.
+pub const Entry = enum {
+    /// A local whose storage ends with the scope.
+    Local(LocalId),
+    /// A `defer` (`on_error` false) or `errdefer`: the statement's body and its id in CIR.
+    Defer(Pending),
+}
+
+/// An armed `defer` or `errdefer`.
+pub const Pending = struct {
+    pub id: DeferId,
+    /// The resolved call, or a block of free code.
+    pub body: NodeId,
+    pub on_error: bool,
+    /// The `defer` statement: the group's call has its span.
+    pub statement: NodeId,
+}
+
+/// Which exits a scope is left by, for `errdefer`.
+pub const Exit = enum(u8) {
+    /// The normal end, `break`, `continue`, a `return` of a value that is no error.
+    Plain,
+    /// A `?` that propagates, `return Err(..)`, `return None` in a `?T` function.
+    Error,
+}
+
+/// The stack of scopes.
+pub const Scopes = linear struct {
+    entries: List(Entry),
+    // The index in `entries` of each open scope's first entry.
+    starts: List(u32),
+
+    /// No scope open.
+    pub fn init(alloc: Allocator) Scopes {
+        Scopes { entries: List(Entry).init(alloc), starts: List(u32).init(alloc) }
+    }
+
+    /// Frees the stack.
+    pub fn deinit(self: Scopes) void {
+        let Scopes { entries, starts } = self
+        entries.deinit()
+        starts.deinit()
+    }
+
+    /// The number of open scopes: what `leave` and `close` are given to name a scope.
+    pub fn depth(self: &Scopes) u32 { self.starts.len().truncate(u32) }
+
+    /// Opens a scope.
+    pub fn open(self: &mut Scopes) Stop!void {
+        self.starts.push(self.entries.len().truncate(u32))?
+        Ok()
+    }
+
+    /// Adds an entry to the innermost scope.  A local the scope holds already is not added
+    /// again: the leaves of an `|` pattern bind the same names on different paths.
+    pub fn declare(self: &mut Scopes, entry: Entry) Stop!void {
+        if entry is .Local(local) {
+            let start = *(self.starts.last() ?? &0) as usize
+            for held in self.entries.as_slice().slice(start, self.entries.len()) ?? &[] {
+                if held is .Local(other) and other == local { return Ok() }
+            }
+        }
+        self.entries.push(entry)?
+        Ok()
+    }
+
+    /// The entries the scopes above `depth` hold, innermost last: an exit to `depth` runs them
+    /// from the last back.
+    pub fn above(self: &Scopes, depth: u32) []Entry {
+        let first = if self.starts.get(depth as usize) is Some(start) {
+            *start as usize
+        } else {
+            self.entries.len()
+        }
+        self.entries.as_slice().slice(first, self.entries.len()) ?? &[]
+    }
+
+    /// Closes the innermost scope, forgetting its entries (their code was already written).
+    pub fn discard(self: &mut Scopes) void {
+        let start = self.starts.pop() ?? return
+        self.entries.truncate(start as usize)
+    }
+
+    /// Closes the innermost scope and gives back the locals it declared, in order: the bindings
+    /// of a decision's leaf, which the arm's scope adopts.
+    pub fn take_locals(self: &mut Scopes, out: &mut List(LocalId)) Stop!void {
+        let start = self.starts.pop() ?? return Ok()
+        for entry in self.entries.as_slice().slice(start as usize, self.entries.len()) ?? &[] {
+            if entry is .Local(local) and not has(out, local) { out.push(local)? }
+        }
+        self.entries.truncate(start as usize)
+        Ok()
+    }
+}
+
+fn has(list: &List(LocalId), local: LocalId) bool {
+    for item in list.as_slice() { if item == local { return true } }
+    false
+}

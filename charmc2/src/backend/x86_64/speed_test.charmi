@@ -1,0 +1,146 @@
+// backend.x86_64.speed_test: how fast LIR becomes x86-64 machine code and an ELF object, and
+// that the same function gives the same bytes.
+//
+// Exports nothing.  The sample is `backend.native.speed.sample`: 100,016 instructions of the
+// shape a debug build makes (reloads, chains of arithmetic, a call every fourth block, stores, a
+// branch).  The machine is the x86-64 baseline, which legalizes nothing in it.
+//
+// Measured with `charmc bench src/backend/x86_64/speed_test.charmi` in `charmc2/` (one core of 16
+// vCPUs under a load average of 18 to 20; information, not an assertion):
+// - compile only (allocation, encoding, the prologue and the fix-ups, a fresh job arena included):
+//   38.7 ms a compile of the 100,016 instructions (mean; minimum 37.3 ms), 2.6 million
+//   instructions a second.  The toy machine's bench (`backend.native.speed`) took 42.1 ms a
+//   compile in the same minute, so x86-64 costs no more than the shared allocator does;
+// - end to end to the bytes of an ELF object (the code appended to an object builder, a symbol for
+//   each relocation target, the object written): 39.8 ms (minimum 25.0 ms), 2.5 million
+//   instructions a second.
+
+import backend.lir.function.Function
+import backend.lir.inst.TRAP_ROUTINE
+import backend.native.compile.MachFunction
+import backend.native.compile.compile
+import backend.native.speed.sample
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.Place
+import backend.obj.builder.RelocAt
+import backend.obj.builder.SymbolDef
+import backend.obj.builder.SymbolId as ObjSymbol
+import backend.obj.testctx.TestCtx
+import backend.obj.write.write_object
+import backend.x86_64.machine.X86
+import base.ctx.Ctx
+import base.stop.Stop
+import std.bench
+import std.testing.expect
+import targets.features.Features
+import targets.target.Target
+
+// The blocks of the bench's sample: 100,016 instructions.
+const SAMPLE_BLOCKS: u32 = 6061
+
+// The ELF object of `code`, the machine code of a function named `name`, whose symbols have at
+// most 26 entries.
+fn object_of(ctx: &Ctx, name: []u8, code: &MachFunction) Stop!List(u8) {
+    let alloc = ctx.alloc()
+    defer var b = ObjectBuilder.init(alloc)
+    let at = b.append(ctx, .Code, code.code.as_slice(), 16)?
+    _ = b.add_symbol(ctx, SymbolDef {
+        name,
+        place: Some(Place { section: .Code, offset: at }),
+        size: code.code.len() as u64,
+        kind: .Function,
+    })?
+    // The object's symbol of each of the function's symbols, by their number (the bench's job
+    // has no names of the function), the trap routine's last.
+    var symbols = List(ObjSymbol).init(alloc)
+    defer symbols.deinit()
+    for index in 0..code.symbols.len() {
+        var name = List(u8).init(alloc)
+        defer name.deinit()
+        name.extend_from_slice("symbol.")?
+        name.push(b'a' + (index % 26).truncate(u8))?
+        symbols.push(b.add_symbol(ctx, SymbolDef { name: name.as_slice() })?)?
+    }
+    let trap = b.add_symbol(ctx, SymbolDef { name: TRAP_ROUTINE })?
+    for r in code.relocs.as_slice() {
+        let symbol = match r.to {
+            .Symbol(id) => *(symbols.get(id.raw() as usize) ?? &trap),
+            .TrapRoutine => trap,
+        }
+        b.add_reloc(ctx, .Code, RelocAt {
+            offset: at + r.offset as u64,
+            kind: r.kind,
+            to: .Symbol(symbol),
+            addend: r.addend,
+        })?
+    }
+    write_object(ctx, alloc, &b, &Target.init(.X86_64Linux))
+}
+
+// The sample compiled twice, and written as an object twice: whether the bytes are the same.
+fn twice(ctx: &Ctx) Stop!bool {
+    let f = sample(ctx, 64)?
+    defer f.deinit()
+    let machine = X86.init(Features.empty())
+    let first = compile(X86, ctx, &f, &machine)?
+    defer first.deinit()
+    let second = compile(X86, ctx, &f, &machine)?
+    defer second.deinit()
+    defer let one = object_of(ctx, "sample", &first)?
+    defer let two = object_of(ctx, "sample", &second)?
+    Ok(first.code.as_slice() == second.code.as_slice() and one.as_slice() == two.as_slice())
+}
+
+test "the same function gives the same code and the same object" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let made = twice(&ctx)
+    expect TestCtx.result(bool, ctx, made)?
+}
+
+bench "100,000 LIR instructions to x86-64 code" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let outer = kit.ctx()
+    let made = sample(&outer, SAMPLE_BLOCKS)
+    let f = TestCtx.result(Function, outer, made)?
+    defer f.deinit()
+    let machine = X86.init(Features.empty())
+    var bytes: usize = 0
+    measure {
+        defer var inner = TestCtx.init(alloc)?
+        let ctx = inner.ctx()
+        let compiled = compile(X86, &ctx, &f, &machine)
+        _ = ctx.finish()
+        if compiled is Ok(code) {
+            bytes += code.code.len()
+            code.deinit()
+        }
+    }
+    _ = bench.keep(bytes)
+}
+
+bench "100,000 LIR instructions to an x86-64 ELF object" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let outer = kit.ctx()
+    let made = sample(&outer, SAMPLE_BLOCKS)
+    let f = TestCtx.result(Function, outer, made)?
+    defer f.deinit()
+    let machine = X86.init(Features.empty())
+    var bytes: usize = 0
+    measure {
+        defer var inner = TestCtx.init(alloc)?
+        let ctx = inner.ctx()
+        bytes += end_to_end(&ctx, &f, &machine) ?? 0
+        _ = ctx.finish()
+    }
+    _ = bench.keep(bytes)
+}
+
+// The size of the object of `f`, `None` when the compile stops.
+fn end_to_end(ctx: &Ctx, f: &Function, machine: &X86) ?usize {
+    let code = compile(X86, ctx, f, machine).ok()?
+    defer code.deinit()
+    let object = object_of(ctx, "sample", &code).ok()?
+    defer object.deinit()
+    Some(object.len())
+}

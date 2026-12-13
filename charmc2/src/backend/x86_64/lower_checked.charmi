@@ -1,0 +1,102 @@
+// backend.x86_64.lower_checked: the checked integer forms of LIR on x86-64, by the flags and a
+// branch to the trap site's stub.
+//
+// Exports, each imported by name (`import backend.x86_64.lower_checked.trap_arith`):
+// `trap_arith`.
+//
+// Addition, subtraction and negation are made at the class's own size, where OF says a signed
+// result does not fit and CF an unsigned one (`neg` sets CF for every operand but 0, which is
+// exactly when `uneg` traps).  Signed multiplication is `imul` with OF, but at 8 bits, which has
+// no two-operand `imul`: there the extended operands are multiplied at 32 bits and the product
+// compared with its own low byte sign-extended.  Unsigned multiplication is `mul` with CF at 64
+// bits, a 64-bit product of the zero-extended operands at 32 bits whose high half must be 0, and
+// a 32-bit product at 8 and 16 bits that must not exceed the class's largest value.
+
+import backend.lir.inst.Class
+import backend.lir.inst.TrapArith
+import backend.native.sink.Label
+import backend.x86_64.encode.Operand as X
+import backend.x86_64.forms.Cc
+import backend.x86_64.isel.Lx
+import backend.x86_64.isel.size_of
+import backend.x86_64.lower_int.extend
+import backend.x86_64.lower_int.narrow_imm
+import backend.x86_64.out.Out
+import backend.x86_64.out.SCRATCH
+import backend.x86_64.registers.Gpr
+import base.stop.Stop
+
+/// `d = op a, b, SITE`: the operation, then a jump to the stub when it did not fit.
+pub fn trap_arith(lx: &mut Lx, i: TrapArith) Stop!void {
+    let label = lx.e.trap_label(i.site)?
+    let class = lx.class(i.dst)
+    let size = size_of(class)
+    let d = lx.def(0)
+    let b = match i.b {
+        Some(operand) => lx.operand(1, operand),
+        None => X.Imm(0),
+    }
+    let overflow: Cc = if i.signed { .O } else { .B }
+    var out = lx.out()
+    match i.op {
+        .Add => out.op2(.Add, size, .Gpr(d), b)?,
+        .Sub => out.op2(.Sub, size, .Gpr(d), b)?,
+        .Neg => out.op1(.Neg, size, .Gpr(d))?,
+        .Mul => return multiply(&mut out, class, i.signed, d, b, label),
+    }
+    out.jump(.Jcc(overflow), label)
+}
+
+// The checked multiplications, each with its own test.
+fn multiply(out: &mut Out, class: Class, signed: bool, d: Gpr, b: X, label: Label) Stop!void {
+    if signed and class != .I8 {
+        if b is .Imm(_) {
+            out.op3(.Imul, size_of(class), .Gpr(d), .Gpr(d), b)?
+        } else {
+            out.op2(.Imul, size_of(class), .Gpr(d), b)?
+        }
+        return out.jump(.Jcc(.O), label)
+    }
+    if signed {
+        operand_extended(out, class, true, b)?
+        extend(out, class, true, d, d)?
+        out.op2(.Imul, .B32, .Gpr(d), .Gpr(SCRATCH))?
+        out.op2(.Movsx8, .B32, .Gpr(SCRATCH), .Gpr(d))?
+        out.op2(.Cmp, .B32, .Gpr(SCRATCH), .Gpr(d))?
+        return out.jump(.Jcc(.Ne), label)
+    }
+    match class {
+        .I64 => {
+            let by = if b is .Gpr(_) {
+                b
+            } else {
+                operand_extended(out, class, false, b)?
+                X.Gpr(SCRATCH)
+            }
+            out.op1(.Mul, .B64, by)?
+            out.jump(.Jcc(.B), label)
+        },
+        .I32 => {
+            operand_extended(out, class, false, b)?
+            extend(out, class, false, d, d)?
+            out.op2(.Imul, .B64, .Gpr(d), .Gpr(SCRATCH))?
+            out.op2(.Mov, .B64, .Gpr(SCRATCH), .Gpr(d))?
+            out.op2(.Shr, .B64, .Gpr(SCRATCH), .Imm(32))?
+            out.jump(.Jcc(.Ne), label)
+        },
+        .I8 | .I16 | .F32 | .F64 => {
+            operand_extended(out, class, false, b)?
+            extend(out, class, false, d, d)?
+            out.op2(.Imul, .B32, .Gpr(d), .Gpr(SCRATCH))?
+            out.op2(.Cmp, .B32, .Gpr(d), .Imm(class.mask().bit_cast(i64)))?
+            out.jump(.Jcc(.A), label)
+        },
+    }
+}
+
+// The second operand of `class`, extended as `signed` says, in the scratch register.
+fn operand_extended(out: &mut Out, class: Class, signed: bool, b: X) Stop!void {
+    if b is .Gpr(reg) { return extend(out, class, signed, SCRATCH, reg) }
+    if b is .Imm(value) { return out.load_const(SCRATCH, narrow_imm(value, class, signed)) }
+    Err(.Bug)
+}
