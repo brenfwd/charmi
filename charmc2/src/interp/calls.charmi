@@ -19,7 +19,9 @@
 //       resize_bytes(..)         false: a block never changes its size in place
 //       remap_bytes(p, old, new, align)    `Ok` of a new block with the first `min(old, new)`
 //                                bytes of the old one, which is released
-//   Template    not implemented yet
+//   Template    the arguments of the compile-time parameters are frozen, `Host.instance` gives
+//               the instance, which is called with the other arguments as a `Direct` callee
+//               would be
 
 import base.ctx.Ctx
 import interp.code.CallOp
@@ -46,38 +48,74 @@ const USIZE_BYTES: u64 = 8
 
 /// Performs the call `v` of the function behind link `link`, which has no body.
 pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp, link: u32) Halt!void {
-    let Some(found) = m.image.links.get(link as usize) else {
-        return Err(.Stopped(ctx.bug("interp: a call of an unknown function")))
+    var call = *v
+    var target = link
+    // The instance of a template may itself be a function without a body.
+    loop {
+        let Some(found) = m.image.links.get(target as usize) else {
+            return Err(.Stopped(ctx.bug("interp: a call of an unknown function")))
+        }
+        let name = found.name
+        match found.state {
+            .Answered => return answered(m, ctx, env, &call, name),
+            .Extern => {
+                if env.mode == .CompileTime { return Err(m.fail(.Extern(name))) }
+                return answered(m, ctx, env, &call, name)
+            },
+            .Machine(op) => return machine_op(m, ctx, env, &call, op),
+            .Template(mask) => {
+                let (instance, rest) = template(m, ctx, env, &call, name, mask)?
+                let Some(other) = m.call_link(ctx, env, instance, &rest)? else { return Ok() }
+                call = rest
+                target = other
+            },
+            .Unresolved | .Body(_) => return Err(
+                .Stopped(ctx.bug("interp: a call that was not resolved")),
+            ),
+        }
     }
-    let name = found.name
-    match found.state {
-        .Answered => answered(m, ctx, env, v, name),
-        .Extern => {
-            if env.mode == .CompileTime { return Err(m.fail(.Extern(name))) }
-            answered(m, ctx, env, v, name)
-        },
-        .Machine(op) => machine_op(m, ctx, env, v, op),
-        .Template(_) => Err(.Stopped(ctx.unimplemented("a generic call made when it runs"))),
-        .Unresolved | .Body(_) => Err(.Stopped(ctx.bug("interp: a call that was not resolved"))),
+}
+
+// The frozen value of the argument `part`; an argument that cannot be a value fails as a
+// result would.
+fn frozen(m: &mut Machine, ctx: &Ctx, env: Env, part: &Part) Halt!ValueId {
+    var reg: ?Reg = None
+    var at: u64 = 0
+    if part.scalar.is_some() {
+        reg = Some(m.read_any(part.arg, part.scalar)?)
+    } else {
+        at = m.bytes_of(part.arg, part.size)?
     }
+    match freeze(ctx, env, &mut m.image, part.ty, reg, at)? {
+        .Value(value) => Ok(value),
+        .Refused(fault) => Err(m.fail(.Result(fault))),
+    }
+}
+
+// The link of the instance of the template `name` for the compile-time arguments of `v`, and
+// the call of it with the other arguments.
+fn template(m: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp, name: ValueId, mask: u64) Halt!(
+    u32,
+    CallOp,
+) {
+    defer var given = List(ValueId).init(ctx.alloc())
+    for index in 0..v.len {
+        if mask.shr_wrapping(index as u64) & 1 == 0 { continue }
+        given.push(frozen(m, ctx, env, &m.part(v.first + index))?)?
+    }
+    let instance = env.host.instance(ctx, name, given.as_slice())?
+    let link = m.image.link(instance)?
+    let (first, len) = m.image.run_time_parts(v.first, v.len, mask)?
+    var rest = *v
+    rest.callee = .Direct(link)
+    rest.first = first
+    rest.len = len
+    Ok((link, rest))
 }
 
 fn answered(m: &mut Machine, ctx: &Ctx, env: Env, v: &CallOp, name: ValueId) Halt!void {
     defer var args = List(ValueId).init(ctx.alloc())
-    for index in 0..v.len {
-        let part = m.part(v.first + index)
-        var reg: ?Reg = None
-        var at: u64 = 0
-        if part.scalar.is_some() {
-            reg = Some(m.read_any(part.arg, part.scalar)?)
-        } else {
-            at = m.bytes_of(part.arg, part.size)?
-        }
-        match freeze(ctx, env, &mut m.image, part.ty, reg, at)? {
-            .Value(value) => args.push(value)?,
-            .Refused(fault) => return Err(m.fail(.Result(fault))),
-        }
-    }
+    for index in 0..v.len { args.push(frozen(m, ctx, env, &m.part(v.first + index))?)? }
     defer var stack = List(Site).init(ctx.alloc())
     m.stack(&mut stack)?
     let value = match env.host.answer(ctx, name, args.as_slice(), stack.as_slice())? {
