@@ -11,10 +11,11 @@ are section 8.3 of the specification.
   bitcode of older writers, which keeps a tip-of-tree LLVM pin from breaking the writer.
 - **LLVM is called through its C API for three things only**: reading a bitcode buffer into a module, running
   the optimization pipeline for the profile, and emitting an object (plus the frame sizes it reports).
-  The bindings for exactly those entry points live in this directory.
+  The calls go through `std.llvm` (`run.charmi`); this directory declares no bindings of its own.
 - **Shards**: functions are grouped into modules by stable identity; each module is optimized and emitted on its
-  own worker.  Release profiles write ThinLTO summaries and run the thin link across shards, so that sharding
-  costs no run-time performance; the development LLVM profile uses many small shards and no cross-shard step.
+  own worker.  Optimizing across shards is done by the compiler, not by a link-time step: a release shard
+  imports `available_externally` copies of the functions of other shards it calls (`Shard.push_import`), so
+  sharding costs no inlining; the development LLVM profile uses many small shards and imports nothing.
 - Optimization facts come from the analyses: `nsw`/`nuw`, `inbounds`, `exact` and range metadata are attached
   only where `Proofs` says proven (8.3).  Unproven shifts are masked.  Overflow traps use the
   `with.overflow` intrinsics and a cold call.
@@ -22,10 +23,10 @@ are section 8.3 of the specification.
 ## Contents
 
 - `ir/`: types, constants, instructions, metadata and attributes as flat arrays; a builder.
-- `bc/`: the bitcode writer (abbreviations, the bitstream, the module, type, constant, function, metadata and
-  summary blocks).
+- `bc/`: the bitcode writer (abbreviations, the bitstream, the module, type, constant, function and metadata
+  blocks).
 - `lower/`: CIR function plus tables to `ir`, one function at a time, in parallel.
-- `run/`: the C API bindings, target machine set-up from `targets/`, pipelines per profile, object emission.
+- `run.charmi`: target machine set-up from `targets/`, pipelines per profile, object emission, through `std.llvm`.
 - Debug information as LLVM metadata, equivalent in content to what `dwarf/` writes for the native back end.
 
 ## The start-up intrinsics (specification 10.1 `rt`, `start`, `x86.cpuid`, `x86.xgetbv`)
@@ -71,3 +72,21 @@ the LLVM lowering gives the same program:
   table CPU's feature set and for every feature's implications and fails on any difference, on every target.
 - A function built with a target feature given on the command line (`--target-features=+crc32`) selects the
   instructions that feature gives (the installed compiler fails in instruction selection there).
+
+## Next: debug information
+
+Not written yet: a session with `Options.debug` (`-g`) stops in `lower_function` with `Unimplemented`
+("llvm: debug information (-g)"), so no build silently gets an object without DWARF.  The item that removes that
+stop delivers, per spec 8.3 ("Debug info (DWARF 5) with `-g` ... `DICompileUnit`, line tables, local variables"):
+
+- `ir/`: a metadata table (strings, nodes, distinct nodes for `DICompileUnit`/`DISubprogram`) interned like the
+  other tables, remapped by `absorb`; an instruction's `!dbg` location kept beside it in `Body`.
+- `bc/`: the METADATA_KIND, METADATA (with its own abbreviations: `DILocation` is the hot record) and
+  METADATA_ATTACHMENT blocks, `FUNC_CODE_DEBUG_LOC` / `DEBUG_LOC_AGAIN` after each located instruction, and the
+  module flags `Dwarf Version` = 5 and `Debug Info Version` = 3.
+- `lower/`: a `DICompileUnit` per shard, a `DISubprogram` per function (linkage name = its symbol), a location
+  for each instruction from `cir` spans through `backend.abi.positions`, `DILocalVariable` + `#dbg_declare` for
+  each named local's slot, and types as `dwarf/` describes them for the native back end (the same content).
+- Acceptance: `llvm-dwarfdump --verify` passes on the objects of the run corpus built with `-g` at `-O0` and `-O2`;
+  a breakpoint by file:line resolves in a test program; `-g` builds stay byte-identical across thread counts;
+  the bitcode-size and read benches (`speed.charmi`) are re-measured with `-g`.

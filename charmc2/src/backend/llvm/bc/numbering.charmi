@@ -1,0 +1,161 @@
+// backend.llvm.bc.numbering: the numbers bitcode gives a module's values.
+//
+// Exports, each imported by name (`import backend.llvm.bc.numbering.Numbering`): `Numbering`,
+// `Consts`.
+//
+// Bitcode numbers values in one sequence per function: the module's global variables, then its
+// functions, then the constants of the module's constant block; a function continues it with its
+// arguments, the constants of its own constant block and the results of its instructions.  A
+// constant is written after the constants it is made of, so a block never refers forward.  The
+// module's block holds the constants of the variables' initializers; a function's block holds the
+// other constants its instructions use.
+
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.id_of
+import backend.llvm.ir.module.Module
+import base.ctx.Ctx
+import base.stop.Stop
+
+/// The constants of one constant block, in the order they are written, and their numbers.
+pub const Consts = linear struct {
+    /// The constants in writing order.
+    pub order: List(ConstId),
+    // The number of each constant of the module in this block, or `None`.
+    numbers: List(?u32),
+    // The number the next constant gets.
+    next: u32,
+
+    /// An empty block whose first constant gets number `first`.
+    pub fn init(alloc: Allocator, m: &Module, first: u32) Stop!Consts {
+        var numbers = List(?u32).init(alloc)
+        errdefer numbers.deinit()
+        numbers.resize(m.const_count() as usize, None)?
+        Ok(Consts { order: List(ConstId).init(alloc), numbers, next: first })
+    }
+
+    /// Frees the block.
+    pub fn deinit(self: Consts) void {
+        let Consts { order, numbers, next: _ } = self
+        order.deinit()
+        numbers.deinit()
+    }
+
+    /// The number of constant `c` in this block, when it is in it.
+    pub fn number(self: &Consts, c: ConstId) ?u32 { *(self.numbers.get(c.raw() as usize) ?? &None) }
+
+    /// The number after the block's last constant.
+    pub fn end(self: &Consts) u32 { self.next }
+
+    /// Adds `c` and the constants it is made of, those not in `outer` or this block already.
+    pub fn include(
+        self: &mut Consts,
+        ctx: &Ctx,
+        m: &Module,
+        outer: ?&Consts,
+        c: ConstId,
+    ) Stop!void {
+        // A walk of the constants `c` is made of, elements before the constant.
+        defer var stack = List((ConstId, bool)).init(ctx.alloc())
+        stack.push((c, false))?
+        while stack.pop() is Some((k, expanded)) {
+            if self.number(k) is Some(_) { continue }
+            if outer is Some(o) and o.number(k) is Some(_) { continue }
+            if expanded {
+                self.place(k)
+                self.order.push(k)?
+                continue
+            }
+            stack.push((k, true))?
+            push_parts(ctx, m, k, &mut stack)?
+        }
+        Ok()
+    }
+
+    fn place(self: &mut Consts, k: ConstId) void {
+        if self.numbers.get_mut(k.raw() as usize) is Some(slot) {
+            *slot = Some(self.next)
+            self.next += 1
+        }
+    }
+}
+
+// Pushes the constants `k` is made of, last first, so that they are written in order.
+fn push_parts(ctx: &Ctx, m: &Module, k: ConstId, stack: &mut List((ConstId, bool))) Stop!void {
+    match m.const_view(ctx, k)? {
+        .Aggregate(_, words) => {
+            var i = words.len / 2
+            while i > 0 {
+                i -= 1
+                if Module.element(words, i) is .Const(e) { stack.push((e, false))? }
+            }
+        },
+        .Offset(_, index) => stack.push((index, false))?,
+        .Int(_, _) |
+            .Float(_, _) |
+            .Zero(_) |
+            .Undef(_) |
+            .Poison(_) |
+            .Bytes(_, _, _) |
+            .InlineAsm(_, _, _) => {},
+    }
+    Ok()
+}
+
+/// The numbers of the module's values: its globals and the constants of its constant block.
+pub const Numbering = linear struct {
+    /// The variables, then the functions, in the order of their records.
+    pub variables: List(GlobalId),
+    pub functions: List(GlobalId),
+    // The number of each global.
+    globals: List(u32),
+    /// The module's constant block.
+    pub consts: Consts,
+
+    /// The numbers of `m`'s values.
+    pub fn init(ctx: &Ctx, alloc: Allocator, m: &Module) Stop!Numbering {
+        var variables = List(GlobalId).init(alloc)
+        errdefer variables.deinit()
+        var functions = List(GlobalId).init(alloc)
+        errdefer functions.deinit()
+        for i in 0..m.global_count() {
+            let g = id_of(GlobalId, i)
+            match m.global_info(ctx, g)?.kind {
+                .Variable(_) => variables.push(g)?,
+                .Function(_) => functions.push(g)?,
+            }
+        }
+        var globals = List(u32).init(alloc)
+        errdefer globals.deinit()
+        globals.resize(m.global_count() as usize, 0)?
+        var n: u32 = 0
+        for g in variables.as_slice() { set(&mut globals, g, &mut n) }
+        for g in functions.as_slice() { set(&mut globals, g, &mut n) }
+        var consts = Consts.init(alloc, m, n)?
+        errdefer consts.deinit()
+        for g in variables.as_slice() {
+            if m.global_info(ctx, g)?.init is Some(c) { consts.include(ctx, m, None, c)? }
+        }
+        Ok(Numbering { variables, functions, globals, consts })
+    }
+
+    /// Frees the numbering.
+    pub fn deinit(self: Numbering) void {
+        let Numbering { variables, functions, globals, consts } = self
+        variables.deinit()
+        functions.deinit()
+        globals.deinit()
+        consts.deinit()
+    }
+
+    /// The number of global `g`.
+    pub fn global(self: &Numbering, g: GlobalId) u32 { *(self.globals.get(g.raw() as usize) ?? &0) }
+
+    /// The number of the first value after the module's: a function's first argument.
+    pub fn module_values(self: &Numbering) u32 { self.consts.end() }
+}
+
+fn set(globals: &mut List(u32), g: GlobalId, n: &mut u32) void {
+    if globals.get_mut(g.raw() as usize) is Some(slot) { *slot = *n }
+    *n += 1
+}

@@ -1,0 +1,796 @@
+// backend.llvm.ir.module: a module of LLVM IR as flat tables: types, constants, strings,
+// attributes, globals and the bodies of the defined functions.
+//
+// Exports, each imported by name (`import backend.llvm.ir.module.Module`): `Module`, `TypeView`,
+// `ConstView`, `Global`, `GlobalKind`, `Linkage`, `Attr`, `AttrIndex`, `FUNCTION_INDEX`,
+// `push_decimal`.
+//
+// Every table interns its entries (`backend.llvm.ir.words`), so a module never holds two equal
+// types, constants, strings or attribute lists, and an entry is numbered by the order it was
+// first asked for.  A global is known by its name: asking for a name twice gives one global.
+//
+// One function is lowered into a module of its own on whatever worker runs it; a shard is the
+// modules of its functions absorbed one after the other in the order of their symbols
+// (`backend.llvm.ir.absorb`), which remaps every id of the absorbed module into the shard's
+// tables.  The same inputs in the same order give the same tables, whatever ran where.
+
+import backend.llvm.ir.body.Body
+import backend.llvm.ir.ids.AttrsId
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.TextId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.ids.id_of
+import backend.llvm.ir.words.Texts
+import backend.llvm.ir.words.Words
+import base.ctx.Ctx
+import base.stop.Stop
+import std.collections.Map
+import std.str.num
+import std.testing
+import types.kit.Kit
+
+// The tags of the type table's entries.
+const T_VOID: u32 = 0
+const T_INT: u32 = 1
+const T_FLOAT: u32 = 2
+const T_DOUBLE: u32 = 3
+const T_PTR: u32 = 4
+const T_VECTOR: u32 = 5
+const T_ARRAY: u32 = 6
+const T_STRUCT: u32 = 7
+const T_FUNC: u32 = 8
+const T_LABEL: u32 = 9
+const T_METADATA: u32 = 10
+
+/// A type, as the table holds it.  The slices are the table's: field and parameter types as
+/// raw `Ty` numbers.
+pub const TypeView = enum {
+    Void,
+    Int(u32),
+    Float,
+    Double,
+    /// `ptr` in address space 0.
+    Ptr,
+    /// `<lanes x elem>`.
+    Vector(u32, Ty),
+    /// `[len x elem]`.
+    Array(u64, Ty),
+    /// A literal struct: packed or not, and its fields.
+    Struct(bool, []u32),
+    /// A function type: variadic or not, the result and the parameters.
+    Func(bool, Ty, []u32),
+    Label,
+    Metadata,
+}
+
+// The tags of the constant table's entries.
+const C_INT: u32 = 0
+const C_FLOAT: u32 = 1
+const C_ZERO: u32 = 2
+const C_UNDEF: u32 = 3
+const C_POISON: u32 = 4
+const C_AGGREGATE: u32 = 5
+const C_BYTES: u32 = 6
+const C_OFFSET: u32 = 7
+const C_ASM: u32 = 8
+
+// How a value is written in a constant's words: its kind, then its number.
+const V_CONST: u32 = 0
+const V_GLOBAL: u32 = 1
+
+/// A constant, as the table holds it.
+pub const ConstView = enum {
+    /// An integer of the type: the bits of its value, zero-extended above the type's width.
+    Int(Ty, u128),
+    /// A float or double: its bits (a `float` in the low half).
+    Float(Ty, u64),
+    /// `zeroinitializer`, `null`, `0` or `0.0`.
+    Zero(Ty),
+    Undef(Ty),
+    Poison(Ty),
+    /// A struct, array or vector of the type: one value per element, two words each; read
+    /// element `i` with `Module.element`.
+    Aggregate(Ty, []u32),
+    /// An `[N x i8]` of the type: N bytes, four to a word, the first in the low byte.
+    Bytes(Ty, u32, []u32),
+    /// `getelementptr i8, ptr G, i64 K`: an address inside a global, K an `i64` constant.
+    Offset(GlobalId, ConstId),
+    /// `asm sideeffect "TEXT", "CONSTRAINTS"` of the function type: inline assembly, the callee
+    /// of a call.  Having side effects, it is neither removed nor moved by the optimizer.
+    InlineAsm(Ty, TextId, TextId),
+}
+
+/// How the linker sees a global.
+pub const Linkage = enum(u8) {
+    External,
+    /// Not visible outside the object; LLVM may rename or remove it.
+    Private,
+    Internal,
+    /// One copy is kept of every object's equal definition.
+    LinkOnceOdr,
+    /// A copy that the optimizer may read; another object defines it.
+    AvailableExternally,
+}
+
+/// What a global is.
+pub const GlobalKind = enum {
+    /// A function of this type; its body, when it has one, is `Module.body`.
+    Function(Ty),
+    /// A variable of this value type; `Module.initializer` gives its value when it has one.
+    Variable(Ty),
+}
+
+/// A global of the module.
+pub const Global = struct {
+    pub kind: GlobalKind,
+    pub linkage: Linkage,
+    /// Hidden visibility: not exported from a linked shared object.
+    pub hidden: bool,
+    /// The address is not significant (`unnamed_addr`): equal constants may be merged.
+    pub unnamed: bool,
+    /// A variable that is never written.
+    pub constant: bool,
+    /// A variable with one copy per thread.
+    pub thread_local: bool,
+    /// Bytes; 0 for the type's own alignment.
+    pub align: u32,
+    /// The initializer of a defined variable.
+    pub init: ?ConstId,
+    /// The attributes of a function.
+    pub attrs: ?AttrsId,
+
+    /// A declaration of kind `kind` with external linkage and nothing else set.
+    pub fn declared(kind: GlobalKind) Global {
+        Global {
+            kind,
+            linkage: .External,
+            hidden: false,
+            unnamed: false,
+            constant: false,
+            thread_local: false,
+            align: 0,
+            init: None,
+            attrs: None,
+        }
+    }
+}
+
+/// One attribute.  The kinds are LLVM's bitcode numbers (`backend.llvm.ir.attr`).
+pub const Attr = enum {
+    /// An attribute without a value (`nounwind`).
+    Flag(u32),
+    /// An attribute with an integer (`align 8`, `uwtable(async)`).
+    Int(u32, u64),
+    /// An attribute that names a type (`byval(T)`, `sret(T)`).
+    Type(u32, Ty),
+    /// A string attribute and its value, empty for none (`"frame-pointer"="all"`).
+    Text(TextId, TextId),
+}
+
+// The tags of an attribute in an attribute set's words.
+const A_FLAG: u32 = 0
+const A_INT: u32 = 1
+const A_TYPE: u32 = 2
+const A_TEXT: u32 = 3
+
+/// Where a set of attributes applies, as LLVM numbers it: the function, its result, or a
+/// parameter (`Param(0)` the first).
+pub const AttrIndex = enum {
+    Function,
+    Result,
+    Param(u32),
+
+    /// LLVM's number of the index.
+    pub fn number(self: AttrIndex) u32 {
+        match self {
+            .Function => FUNCTION_INDEX,
+            .Result => 0,
+            .Param(i) => i + 1,
+        }
+    }
+}
+
+/// LLVM's number of the function's own attribute set.
+pub const FUNCTION_INDEX: u32 = 0xffff_ffff
+
+/// A module being built or written.
+pub const Module = linear struct {
+    pub alloc: Allocator,
+    types: Words,
+    consts: Words,
+    strings: Texts,
+    attr_sets: Words,
+    attr_lists: Words,
+    // The names of the globals: a global's id is its name's.
+    names: Texts,
+    globals: List(Global),
+    // The body of each defined function, by its global's number.
+    bodies: Map(u32, Body),
+
+    /// An empty module.
+    pub fn init(alloc: Allocator) Module {
+        Module {
+            alloc,
+            types: Words.init(alloc),
+            consts: Words.init(alloc),
+            strings: Texts.init(alloc),
+            attr_sets: Words.init(alloc),
+            attr_lists: Words.init(alloc),
+            names: Texts.init(alloc),
+            globals: List(Global).init(alloc),
+            bodies: Map(u32, Body).init(alloc),
+        }
+    }
+
+    /// Frees the module.
+    pub fn deinit(self: Module) void {
+        let Module {
+            alloc: _,
+            types,
+            consts,
+            strings,
+            attr_sets,
+            attr_lists,
+            names,
+            globals,
+            bodies,
+        } = self
+        types.deinit()
+        consts.deinit()
+        strings.deinit()
+        attr_sets.deinit()
+        attr_lists.deinit()
+        names.deinit()
+        globals.deinit()
+        bodies.drain_into(fn (_, b) { b.deinit() })
+    }
+
+    // Types.
+
+    fn ty(self: &mut Module, ctx: &Ctx, words: []u32) Stop!Ty {
+        Ok(id_of(Ty, self.types.intern(ctx, words)?))
+    }
+
+    /// `void`.
+    pub fn void(self: &mut Module, ctx: &Ctx) Stop!Ty { self.ty(ctx, &[T_VOID]) }
+    /// `iN`.
+    pub fn int(self: &mut Module, ctx: &Ctx, bits: u32) Stop!Ty { self.ty(ctx, &[T_INT, bits]) }
+    /// `float`.
+    pub fn float(self: &mut Module, ctx: &Ctx) Stop!Ty { self.ty(ctx, &[T_FLOAT]) }
+    /// `double`.
+    pub fn double(self: &mut Module, ctx: &Ctx) Stop!Ty { self.ty(ctx, &[T_DOUBLE]) }
+    /// `ptr`.
+    pub fn ptr(self: &mut Module, ctx: &Ctx) Stop!Ty { self.ty(ctx, &[T_PTR]) }
+    /// `label`.
+    pub fn label(self: &mut Module, ctx: &Ctx) Stop!Ty { self.ty(ctx, &[T_LABEL]) }
+    /// `metadata`.
+    pub fn metadata(self: &mut Module, ctx: &Ctx) Stop!Ty { self.ty(ctx, &[T_METADATA]) }
+
+    /// `<lanes x elem>`.
+    pub fn vector(self: &mut Module, ctx: &Ctx, lanes: u32, elem: Ty) Stop!Ty {
+        self.ty(ctx, &[T_VECTOR, lanes, elem.raw()])
+    }
+
+    /// `[len x elem]`.
+    pub fn array(self: &mut Module, ctx: &Ctx, len: u64, elem: Ty) Stop!Ty {
+        self.ty(ctx, &[
+            T_ARRAY,
+            (len & 0xffff_ffff).truncate(u32),
+            (len >> 32).truncate(u32),
+            elem.raw(),
+        ])
+    }
+
+    /// A literal struct of `fields`.
+    pub fn structure(self: &mut Module, ctx: &Ctx, packed: bool, fields: []Ty) Stop!Ty {
+        defer var words = List(u32).init(self.alloc)
+        words.push(T_STRUCT)?
+        words.push(if packed { 1 } else { 0 })?
+        for f in fields { words.push(f.raw())? }
+        self.ty(ctx, words.as_slice())
+    }
+
+    /// The function type `result (params..)`, with `...` when `variadic`.
+    pub fn function(
+        self: &mut Module,
+        ctx: &Ctx,
+        result: Ty,
+        params: []Ty,
+        variadic: bool,
+    ) Stop!Ty {
+        defer var words = List(u32).init(self.alloc)
+        words.push(T_FUNC)?
+        words.push(if variadic { 1 } else { 0 })?
+        words.push(result.raw())?
+        for p in params { words.push(p.raw())? }
+        self.ty(ctx, words.as_slice())
+    }
+
+    /// `iN`, when the module has it.
+    pub fn find_int(self: &Module, ctx: &Ctx, bits: u32) Stop!?Ty {
+        self.find_type(ctx, &[T_INT, bits])
+    }
+
+    /// `ptr`, when the module has it.
+    pub fn find_ptr(self: &Module, ctx: &Ctx) Stop!?Ty { self.find_type(ctx, &[T_PTR]) }
+
+    fn find_type(self: &Module, ctx: &Ctx, words: []u32) Stop!?Ty {
+        if self.types.find(ctx, words)? is Some(raw) { return Ok(Some(id_of(Ty, raw))) }
+        Ok(None)
+    }
+
+    /// The number of types.
+    pub fn type_count(self: &Module) u32 { self.types.len() }
+
+    /// The width of integer type `t`, or of the lanes of the integer vector `t`.
+    pub fn int_bits(self: &Module, ctx: &Ctx, t: Ty) Stop!u32 {
+        let lane = if self.type_view(ctx, t)? is .Vector(_, e) { e } else { t }
+        match self.type_view(ctx, lane)? {
+            .Int(n) => Ok(n),
+            _ => Err(ctx.bug("llvm ir: the width of a type that is no integer")),
+        }
+    }
+
+    /// Appends LLVM's name of `t` in the name of an intrinsic overloaded on it: `i32`, `f64`,
+    /// `p0`, `v4i32`.  Only scalars and vectors of scalars name an overload.
+    pub fn type_suffix(self: &Module, ctx: &Ctx, t: Ty, out: &mut List(u8)) Stop!void {
+        if self.type_view(ctx, t)? is .Vector(lanes, e) {
+            out.push(b'v')?
+            push_decimal(out, lanes as u64)?
+            return self.scalar_suffix(ctx, e, out)
+        }
+        self.scalar_suffix(ctx, t, out)
+    }
+
+    fn scalar_suffix(self: &Module, ctx: &Ctx, t: Ty, out: &mut List(u8)) Stop!void {
+        match self.type_view(ctx, t)? {
+            .Int(bits) => {
+                out.push(b'i')?
+                push_decimal(out, bits as u64)?
+            },
+            .Float => out.extend_from_slice("f32")?,
+            .Double => out.extend_from_slice("f64")?,
+            .Ptr => out.extend_from_slice("p0")?,
+            .Void |
+                .Vector(_, _) |
+                .Array(_, _) |
+                .Struct(_, _) |
+                .Func(_, _, _) |
+                .Label |
+                .Metadata => return Err(
+                ctx.bug("llvm ir: an intrinsic overloaded on a type that names none"),
+            ),
+        }
+        Ok()
+    }
+
+    /// Type `t` as the table holds it.
+    pub fn type_view(self: &Module, ctx: &Ctx, t: Ty) Stop!TypeView {
+        if t.raw() >= self.types.len() { return Err(ctx.bug("llvm ir: a type of another module")) }
+        let w = self.types.get(t.raw())
+        Ok(
+            match word(w, 0) {
+                T_VOID => .Void,
+                T_INT => .Int(word(w, 1)),
+                T_FLOAT => .Float,
+                T_DOUBLE => .Double,
+                T_PTR => .Ptr,
+                T_VECTOR => .Vector(word(w, 1), id_of(Ty, word(w, 2))),
+                T_ARRAY => .Array(
+                    (word(w, 1) as u64) | ((word(w, 2) as u64) << 32),
+                    id_of(Ty, word(w, 3)),
+                ),
+                T_STRUCT => .Struct(word(w, 1) != 0, w.slice(2, w.len) ?? &[]),
+                T_FUNC => .Func(word(w, 1) != 0, id_of(Ty, word(w, 2)), w.slice(3, w.len) ?? &[]),
+                T_LABEL => .Label,
+                T_METADATA => .Metadata,
+                _ => return Err(ctx.bug("llvm ir: a type entry with an unknown tag")),
+            },
+        )
+    }
+
+    // Constants.
+
+    fn constant(self: &mut Module, ctx: &Ctx, words: []u32) Stop!ConstId {
+        Ok(id_of(ConstId, self.consts.intern(ctx, words)?))
+    }
+
+    /// The integer `bits` of type `t` (only the type's width is kept).
+    pub fn const_int(self: &mut Module, ctx: &Ctx, t: Ty, bits: u128) Stop!ConstId {
+        let width = match self.type_view(ctx, t)? {
+            .Int(w) => w,
+            _ => return Err(ctx.bug("llvm ir: an integer constant of another type")),
+        }
+        let v = if width >= 128 { bits } else { bits & ((1u128.shl_wrapping(width as u128)) - 1) }
+        var words = [C_INT, t.raw(), 0u32, 0, 0, 0]
+        for i in 0usize..4 {
+            words[i + 2] = (v.shr_wrapping((i * 32) as u128) & 0xffff_ffff).truncate(u32)
+        }
+        self.constant(ctx, &words)
+    }
+
+    /// The float or double whose bits are `bits`.
+    pub fn const_float(self: &mut Module, ctx: &Ctx, t: Ty, bits: u64) Stop!ConstId {
+        self.constant(ctx, &[
+            C_FLOAT,
+            t.raw(),
+            (bits & 0xffff_ffff).truncate(u32),
+            (bits >> 32).truncate(u32),
+        ])
+    }
+
+    /// The zero value of `t`.
+    pub fn zero(self: &mut Module, ctx: &Ctx, t: Ty) Stop!ConstId {
+        self.constant(ctx, &[C_ZERO, t.raw()])
+    }
+    /// `undef` of `t`.
+    pub fn undef(self: &mut Module, ctx: &Ctx, t: Ty) Stop!ConstId {
+        self.constant(ctx, &[C_UNDEF, t.raw()])
+    }
+    /// `poison` of `t`.
+    pub fn poison(self: &mut Module, ctx: &Ctx, t: Ty) Stop!ConstId {
+        self.constant(ctx, &[C_POISON, t.raw()])
+    }
+
+    /// The struct, array or vector of type `t` with these elements (constants or globals).
+    pub fn aggregate(self: &mut Module, ctx: &Ctx, t: Ty, elems: []Value) Stop!ConstId {
+        defer var words = List(u32).init(self.alloc)
+        words.push(C_AGGREGATE)?
+        words.push(t.raw())?
+        for e in elems {
+            match e {
+                .Const(c) => {
+                    words.push(V_CONST)?
+                    words.push(c.raw())?
+                },
+                .Global(g) => {
+                    words.push(V_GLOBAL)?
+                    words.push(g.raw())?
+                },
+                .Arg(_) | .Inst(_) => return Err(
+                    ctx.bug("llvm ir: a constant made of a function's value"),
+                ),
+            }
+        }
+        self.constant(ctx, words.as_slice())
+    }
+
+    /// The `[N x i8]` holding `bytes`.
+    pub fn bytes(self: &mut Module, ctx: &Ctx, bytes: []u8) Stop!ConstId {
+        let i8 = self.int(ctx, 8)?
+        let t = self.array(ctx, bytes.len as u64, i8)?
+        defer var words = List(u32).init(self.alloc)
+        words.push(C_BYTES)?
+        words.push(t.raw())?
+        words.push(bytes.len.truncate(u32))?
+        var word: u32 = 0
+        for (i, b) in bytes.enumerate() {
+            word |= (b as u32).shl_wrapping(((i % 4) * 8).truncate(u32))
+            if i % 4 == 3 {
+                words.push(word)?
+                word = 0
+            }
+        }
+        if bytes.len % 4 != 0 { words.push(word)? }
+        self.constant(ctx, words.as_slice())
+    }
+
+    /// The address `offset` bytes into global `g`.
+    pub fn offset(self: &mut Module, ctx: &Ctx, g: GlobalId, offset: i64) Stop!ConstId {
+        // The writer names `i8` and `ptr` in the address's record.
+        _ = self.int(ctx, 8)?
+        _ = self.ptr(ctx)?
+        let i64 = self.int(ctx, 64)?
+        let k = self.const_int(ctx, i64, offset.bit_cast(u64) as u128)?
+        self.constant(ctx, &[C_OFFSET, g.raw(), k.raw()])
+    }
+
+    /// The inline assembly `text` with `constraints` (LLVM's syntax), called with type `fn_ty`.
+    pub fn inline_asm(
+        self: &mut Module,
+        ctx: &Ctx,
+        fn_ty: Ty,
+        text: []u8,
+        constraints: []u8,
+    ) Stop!ConstId {
+        // The writer names `ptr`, the type of an inline assembly value, in its record.
+        _ = self.ptr(ctx)?
+        let a = self.text(ctx, text)?
+        let k = self.text(ctx, constraints)?
+        self.constant(ctx, &[C_ASM, fn_ty.raw(), a.raw(), k.raw()])
+    }
+
+    /// The number of constants.
+    pub fn const_count(self: &Module) u32 { self.consts.len() }
+
+    /// Constant `c` as the table holds it.
+    pub fn const_view(self: &Module, ctx: &Ctx, c: ConstId) Stop!ConstView {
+        if c.raw() >= self.consts.len() {
+            return Err(ctx.bug("llvm ir: a constant of another module"))
+        }
+        let w = self.consts.get(c.raw())
+        let t = id_of(Ty, word(w, 1))
+        Ok(
+            match word(w, 0) {
+                C_INT => .Int(
+                    t,
+                    (word(w, 2) as u128) |
+                        ((word(w, 3) as u128) << 32) |
+                        ((word(w, 4) as u128) << 64) |
+                        ((word(w, 5) as u128) << 96),
+                ),
+                C_FLOAT => .Float(t, (word(w, 2) as u64) | ((word(w, 3) as u64) << 32)),
+                C_ZERO => .Zero(t),
+                C_UNDEF => .Undef(t),
+                C_POISON => .Poison(t),
+                C_AGGREGATE => .Aggregate(t, w.slice(2, w.len) ?? &[]),
+                C_BYTES => .Bytes(t, word(w, 2), w.slice(3, w.len) ?? &[]),
+                C_OFFSET => .Offset(id_of(GlobalId, word(w, 1)), id_of(ConstId, word(w, 2))),
+                C_ASM => .InlineAsm(t, id_of(TextId, word(w, 2)), id_of(TextId, word(w, 3))),
+                _ => return Err(ctx.bug("llvm ir: a constant entry with an unknown tag")),
+            },
+        )
+    }
+
+    /// The type of constant `c`.
+    pub fn const_type(self: &mut Module, ctx: &Ctx, c: ConstId) Stop!Ty {
+        match self.const_view(ctx, c)? {
+            .Int(t, _) |
+                .Float(t, _) |
+                .Zero(t) |
+                .Undef(t) |
+                .Poison(t) |
+                .Aggregate(t, _) |
+                .Bytes(t, _, _) => Ok(t),
+            .Offset(_, _) | .InlineAsm(_, _, _) => self.ptr(ctx),
+        }
+    }
+
+    // Strings.
+
+    /// The string `text`.
+    pub fn text(self: &mut Module, ctx: &Ctx, text: []u8) Stop!TextId {
+        Ok(id_of(TextId, self.strings.intern(ctx, text)?))
+    }
+
+    /// The bytes of string `t`.
+    pub fn text_of(self: &Module, t: TextId) []u8 { self.strings.get(t.raw()) }
+
+    /// The number of strings.
+    pub fn text_count(self: &Module) u32 { self.strings.len() }
+
+    // Attributes.
+
+    /// The attribute list that gives each index its set: the attributes of `entries` with the
+    /// same index are one set.  Indexes appear in the order LLVM sorts them: the function, the
+    /// result, then the parameters.
+    pub fn attrs(self: &mut Module, ctx: &Ctx, entries: [](AttrIndex, []Attr)) Stop!?AttrsId {
+        defer var list = List(u32).init(self.alloc)
+        for index in [FUNCTION_INDEX, 0] { self.add_set(ctx, entries, index, &mut list)? }
+        var params: u32 = 0
+        for (index, _) in entries {
+            if index is .Param(i) { params = params.max(i + 1) }
+        }
+        for i in 0..params { self.add_set(ctx, entries, i + 1, &mut list)? }
+        if list.len() == 0 { return Ok(None) }
+        Ok(Some(id_of(AttrsId, self.attr_lists.intern(ctx, list.as_slice())?)))
+    }
+
+    // Appends (index, set) for the attributes `entries` give `index`, when there are any.
+    fn add_set(
+        self: &mut Module,
+        ctx: &Ctx,
+        entries: [](AttrIndex, []Attr),
+        index: u32,
+        list: &mut List(u32),
+    ) Stop!void {
+        defer var words = List(u32).init(self.alloc)
+        for (at, attrs) in entries {
+            if at.number() != index { continue }
+            for a in attrs { push_attr(&mut words, a)? }
+        }
+        if words.len() == 0 { return Ok() }
+        let set = self.attr_sets.intern(ctx, words.as_slice())?
+        list.push(index)?
+        list.push(set)?
+        Ok()
+    }
+
+    /// The (index, set) pairs of attribute list `a`, two words each.
+    pub fn attr_list(self: &Module, a: AttrsId) []u32 { self.attr_lists.get(a.raw()) }
+
+    /// The number of attribute lists.
+    pub fn attr_list_count(self: &Module) u32 { self.attr_lists.len() }
+
+    /// The words of attribute set `set`: read them with `Module.attr_at`.
+    pub fn attr_set(self: &Module, set: u32) []u32 { self.attr_sets.get(set) }
+
+    /// The number of attribute sets.
+    pub fn attr_set_count(self: &Module) u32 { self.attr_sets.len() }
+
+    // Globals.
+
+    /// The global named `name`, made with `kind` (a declaration) when the module has none.  A
+    /// name is one symbol: asking for a function as a variable or the other way round, or for a
+    /// function with another type, is the compiler's bug (an intrinsic's declaration of one type
+    /// called with another is what LLVM's verifier refuses).  A variable's value type may differ:
+    /// a reference to a variable is a `ptr`, and its definition's type replaces a declaration's
+    /// (`backend.llvm.ir.absorb`).
+    pub fn global(self: &mut Module, ctx: &Ctx, name: []u8, kind: GlobalKind) Stop!GlobalId {
+        let raw = self.names.intern(ctx, name)?
+        let g = id_of(GlobalId, raw)
+        if raw as usize == self.globals.len() {
+            self.globals.push(Global.declared(kind))?
+            return Ok(g)
+        }
+        let same = match (self.global_info(ctx, g)?.kind, kind) {
+            (.Function(had), .Function(asked)) => had == asked,
+            (.Variable(_), .Variable(_)) => true,
+            (.Function(_), .Variable(_)) | (.Variable(_), .Function(_)) => false,
+        }
+        if not same { return Err(ctx.bug("llvm ir: a global asked for with another kind or type")) }
+        Ok(g)
+    }
+
+    /// The global named `name`, when the module has one.
+    pub fn find_global(self: &Module, ctx: &Ctx, name: []u8) Stop!?GlobalId {
+        if self.names.find(ctx, name)? is Some(raw) { return Ok(Some(id_of(GlobalId, raw))) }
+        Ok(None)
+    }
+
+    /// Global `g`.
+    pub fn global_info(self: &Module, ctx: &Ctx, g: GlobalId) Stop!Global {
+        Ok(
+            *(self.globals.get(g.raw() as usize)
+                ?? return Err(ctx.bug("llvm ir: a global of another module"))),
+        )
+    }
+
+    /// Global `g`, to change it.
+    pub fn global_mut(self: &mut Module, ctx: &Ctx, g: GlobalId) Stop!&mut Global {
+        Ok(
+            self.globals.get_mut(g.raw() as usize)
+                ?? return Err(ctx.bug("llvm ir: a global of another module")),
+        )
+    }
+
+    /// The name of global `g`.
+    pub fn name_of(self: &Module, g: GlobalId) []u8 { self.names.get(g.raw()) }
+
+    /// The number of globals.
+    pub fn global_count(self: &Module) u32 { self.globals.len().truncate(u32) }
+
+    /// The body of function `g`, when the module defines it.
+    pub fn body(self: &Module, g: GlobalId) ?&Body { self.bodies.get(&g.raw()) }
+
+    /// Takes the body of function `g` out of the module, leaving `g` a declaration.
+    pub fn take_body(self: &mut Module, g: GlobalId) ?Body {
+        let (_, body) = self.bodies.remove(&g.raw())?
+        Some(body)
+    }
+
+    /// Makes `body` the definition of function `g`.
+    pub fn define(self: &mut Module, ctx: &Ctx, g: GlobalId, body: Body) Stop!void {
+        match self.bodies.try_insert(g.raw(), body) {
+            Ok(None) => Ok(),
+            Ok(Some((_, old))) => {
+                old.deinit()
+                Err(ctx.bug("llvm ir: a function defined twice"))
+            },
+            Err((_, _, lost)) => {
+                lost.deinit()
+                Err(.OutOfMemory)
+            },
+        }
+    }
+
+    /// Element `i` of the words of an aggregate constant.
+    pub fn element(words: []u32, i: usize) Value {
+        let kind = *(words.get(i * 2) ?? &V_CONST)
+        let n = *(words.get(i * 2 + 1) ?? &0)
+        if kind == V_GLOBAL {
+            Value.Global(id_of(GlobalId, n))
+        } else {
+            Value.Const(id_of(ConstId, n))
+        }
+    }
+
+    /// Attribute `i` of an attribute set's words, and the index of the next one.
+    pub fn attr_at(words: []u32, i: usize) ?(Attr, usize) {
+        let tag = *(words.get(i)?)
+        let a = *(words.get(i + 1)?)
+        let b = *(words.get(i + 2) ?? &0)
+        match tag {
+            A_FLAG => Some((Attr.Flag(a), i + 2)),
+            A_INT => Some(
+                (Attr.Int(a, (b as u64) | ((*(words.get(i + 3) ?? &0) as u64) << 32)), i + 4),
+            ),
+            A_TYPE => Some((Attr.Type(a, id_of(Ty, b)), i + 3)),
+            _ => Some((Attr.Text(id_of(TextId, a), id_of(TextId, b)), i + 3)),
+        }
+    }
+}
+
+/// Appends `n` in decimal.
+pub fn push_decimal(out: &mut List(u8), n: u64) AllocError!void {
+    var digits: [20]u8 = [0u8] ** 20
+    out.extend_from_slice(num.fmt_u64(&mut digits, n))
+}
+
+// Word `i` of `w`, 0 past its end.
+fn word(w: []u32, i: usize) u32 { *(w.get(i) ?? &0) }
+
+fn push_attr(words: &mut List(u32), a: Attr) Stop!void {
+    match a {
+        .Flag(k) => words.extend_from_slice(&[A_FLAG, k])?,
+        .Int(k, v) => words.extend_from_slice(&[
+            A_INT,
+            k,
+            (v & 0xffff_ffff).truncate(u32),
+            (v >> 32).truncate(u32),
+        ])?,
+        .Type(k, t) => words.extend_from_slice(&[A_TYPE, k, t.raw()])?,
+        .Text(key, value) => words.extend_from_slice(&[A_TEXT, key.raw(), value.raw()])?,
+    }
+    Ok()
+}
+
+// Asks for the name `f` as a function of two types and as a variable, and for `v` as variables
+// of two types: the function of another type and the variable named `f` fail.
+fn same_name_other_kinds(ctx: &Ctx, m: &mut Module) Stop!(bool, bool, bool) {
+    let i32 = m.int(ctx, 32)?
+    let i64 = m.int(ctx, 64)?
+    let narrow = m.function(ctx, i32, &[i32], false)?
+    let wide = m.function(ctx, i64, &[i64], false)?
+    let first = m.global(ctx, "f", .Function(narrow))?
+    let again = m.global(ctx, "f", .Function(narrow))?
+    let retyped = m.global(ctx, "f", .Function(wide))
+    let variable = m.global(ctx, "f", .Variable(i32))
+    let declared = m.global(ctx, "v", .Variable(i32))?
+    let defined = m.global(ctx, "v", .Variable(i64))?
+    Ok((first == again and declared == defined, retyped is Err(.Bug), variable is Err(.Bug)))
+}
+
+test "a global's name asked for with another kind or function type is the compiler's bug" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var m = Module.init(alloc)
+    let got = same_name_other_kinds(&ctx, &mut m)
+    m.deinit()
+    let reason = ctx.finish() ?? return Err(testing.fail("no bug was recorded"))
+    let (stands, retyped, variable) = got?
+    testing.expect(stands and retyped and variable)?
+    testing.expect_eq([]u8, "llvm ir: a global asked for with another kind or type", reason.what)?
+}
+
+// The type and constant tables refuse an id from beyond their end (another module's).
+fn foreign_ids(ctx: &Ctx, m: &mut Module) Stop!(bool, bool, bool) {
+    let i8 = m.int(ctx, 8)?
+    let k = m.const_int(ctx, i8, 1)?
+    let far_ty = id_of(Ty, i8.raw() + 100)
+    let far_const = id_of(ConstId, k.raw() + 100)
+    Ok(
+        (
+            m.type_view(ctx, far_ty) is Err(.Bug),
+            m.const_view(ctx, far_const) is Err(.Bug),
+            m.global_info(ctx, id_of(GlobalId, 7)) is Err(.Bug),
+        ),
+    )
+}
+
+test "an id of another module is the compiler's bug, not a void type or an address" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var m = Module.init(alloc)
+    let got = foreign_ids(&ctx, &mut m)
+    m.deinit()
+    _ = ctx.finish()
+    let (ty, constant, global) = got?
+    testing.expect(ty and constant and global)?
+}

@@ -1,0 +1,437 @@
+// backend.llvm.bc.function: the block of one function body.
+//
+// Exports, each imported by name (`import backend.llvm.bc.function.write_function`):
+// `write_function`.
+//
+// The block declares the number of basic blocks, holds the constants the body uses that the
+// module's block does not, and then one record per instruction in block order.  An operand is
+// written as the distance back from the instruction's own number (relative ids); an operand
+// defined later (a forward reference) is followed by its type where LLVM's reader asks for one.
+
+import backend.llvm.bc.abbrevs.Abbrevs
+import backend.llvm.bc.codes
+import backend.llvm.bc.consts.value_number
+import backend.llvm.bc.consts.write_consts
+import backend.llvm.bc.numbering.Consts
+import backend.llvm.bc.numbering.Numbering
+import backend.llvm.bc.stream.BitWriter
+import backend.llvm.ir.body.Body
+import backend.llvm.ir.body.Inst
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.ids.id_of
+import backend.llvm.ir.module.Module
+import base.ctx.Ctx
+import base.stop.Stop
+
+// The width of abbreviation ids in a function's blocks: the 15 of `Abbrevs` and the 4 fixed ids.
+const WIDTH_FUNCTION: u32 = 5
+
+// What every record of one body needs: the module, the numbers, and the body's own values.
+const Scope = struct {
+    m: &Module,
+    numbers: &Numbering,
+    consts: &Consts,
+    body: &Body,
+    // The number of each instruction's result.
+    values: []?u32,
+    // The number of the function's first argument.
+    first_arg: u32,
+    // The types of the function's parameters, as raw `Ty` numbers.
+    params: []u32,
+}
+
+/// Writes the block of `body`, the definition of function `g`.
+pub fn write_function(
+    ctx: &Ctx,
+    w: &mut BitWriter,
+    m: &Module,
+    numbers: &Numbering,
+    abbrevs: &Abbrevs,
+    g: GlobalId,
+    body: &Body,
+) Stop!void {
+    let alloc = ctx.alloc()
+    let first_arg = numbers.module_values()
+    let params: []u32 = match m.global_info(ctx, g)?.kind {
+        .Function(t) => match m.type_view(ctx, t)? {
+            .Func(_, _, params) => params,
+            _ => return Err(ctx.bug("bitcode: a function whose type is no function type")),
+        },
+        .Variable(_) => return Err(ctx.bug("bitcode: a body of a variable")),
+    }
+    let args = params.len.truncate(u32)
+    defer var consts = Consts.init(alloc, m, first_arg + args)?
+    for v in body.operands.as_slice() {
+        if v is .Const(c) and numbers.consts.number(c) is None {
+            consts.include(ctx, m, Some(&numbers.consts), c)?
+        }
+    }
+    defer var values = List(?u32).init(alloc)
+    values.resize(body.insts.len(), None)?
+    var next = consts.end()
+    for i in body.order.as_slice() {
+        let inst = body.insts.get(i as usize)
+            ?? return Err(ctx.bug("bitcode: an order of another body"))
+        if produces_value(ctx, m, inst)? and values.get_mut(i as usize) is Some(slot) {
+            *slot = Some(next)
+            next += 1
+        }
+    }
+    w.enter(ctx, codes.FUNCTION_BLOCK, WIDTH_FUNCTION)?
+    w.record(codes.FUNC_DECLAREBLOCKS, &[body.blocks.len() as u64])?
+    if consts.order.len() > 0 {
+        write_consts(ctx, w, m, numbers, abbrevs, &consts, Some(&consts))?
+    }
+    let scope = Scope {
+        m,
+        numbers,
+        consts: &consts,
+        body,
+        values: values.as_slice(),
+        first_arg,
+        params
+    }
+    defer var fields = List(u64).init(alloc)
+    var number = consts.end()
+    for i in body.order.as_slice() {
+        let inst = body.insts.get(i as usize)
+            ?? return Err(ctx.bug("bitcode: an order of another body"))
+        fields.clear()
+        let code = inst_record(ctx, &scope, inst, number, &mut fields)?
+        w.emit(ctx, abbrevs.instruction(code, fields.len()), code, fields.as_slice())?
+        if produces_value(ctx, m, inst)? { number += 1 }
+    }
+    w.end(ctx)
+}
+
+// True when the instruction has a result: its type is not `void`.
+fn produces_value(ctx: &Ctx, m: &Module, inst: &Inst) Stop!bool {
+    Ok(not (m.type_view(ctx, inst.ty)? is .Void))
+}
+
+// The number of operand `v` of the body.
+fn number_of(ctx: &Ctx, s: &Scope, v: Value) Stop!u32 {
+    match v {
+        .Arg(i) => Ok(s.first_arg + i),
+        .Inst(i) => Ok(
+            *(s.values.get(i as usize) ?? &None)
+                ?? return Err(ctx.bug("bitcode: an operand without a value")),
+        ),
+        .Const(_) | .Global(_) => value_number(ctx, s.numbers, Some(s.consts), v),
+    }
+}
+
+// Appends `v` relative to the instruction numbered `at`.
+fn push_value(ctx: &Ctx, s: &Scope, v: Value, at: u32, fields: &mut List(u64)) Stop!void {
+    let n = number_of(ctx, s, v)?
+    fields.push((at -% n) as u64)?
+    Ok()
+}
+
+// Appends `v` relative to `at`, and its type when it is defined at or after `at`.
+fn push_typed(ctx: &Ctx, s: &Scope, v: Value, at: u32, fields: &mut List(u64)) Stop!void {
+    let n = number_of(ctx, s, v)?
+    fields.push((at -% n) as u64)?
+    if n >= at {
+        let ty = match v {
+            .Inst(i) => (s.body.insts.get(i as usize)
+                ?? return Err(ctx.bug("bitcode: no such instruction"))).ty,
+            .Arg(_) | .Const(_) | .Global(_) => return Err(
+                ctx.bug("bitcode: a forward reference that is no instruction"),
+            ),
+        }
+        fields.push(ty.raw() as u64)?
+    }
+    Ok()
+}
+
+// Operand `k` of `ops`.
+fn nth(ctx: &Ctx, ops: []Value, k: usize) Stop!Value {
+    Ok(*(ops.get(k) ?? return Err(ctx.bug("bitcode: an instruction without its operand"))))
+}
+
+// The encoded alignment of an access: the base-2 logarithm plus one.
+fn align(log2: u8) u64 { log2 as u64 + 1 }
+
+fn inst_record(ctx: &Ctx, s: &Scope, inst: &Inst, at: u32, fields: &mut List(u64)) Stop!u32 {
+    let ops = s.body.operands_of(inst)
+    match inst.op {
+        .Alloca | .Load | .Store | .Gep => memory_record(ctx, s, inst, ops, at, fields),
+        .Binary | .FNeg | .Cmp | .Cast | .Select | .Freeze => value_record(
+            ctx,
+            s,
+            inst,
+            ops,
+            at,
+            fields,
+        ),
+        .Call => call_record(ctx, s, inst, ops, at, fields),
+        .ExtractElement | .InsertElement | .Shuffle | .ExtractValue | .InsertValue => {
+            part_record(ctx, s, inst, ops, at, fields)
+        },
+        .AtomicRmw | .CmpXchg | .Fence => atomic_record(ctx, s, inst, ops, at, fields),
+        .Ret | .Br | .CondBr | .Switch | .Unreachable => exit_record(ctx, s, inst, ops, at, fields),
+    }
+}
+
+// `alloca`, `load`, `store` and `getelementptr`.
+fn memory_record(
+    ctx: &Ctx,
+    s: &Scope,
+    inst: &Inst,
+    ops: []Value,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!u32 {
+    match inst.op {
+        .Alloca => {
+            let count = number_of(ctx, s, nth(ctx, ops, 0)?)?
+            let i32 = s.m.find_int(ctx, 32)? ?? return Err(ctx.bug("bitcode: no i32 for an alloca"))
+            // The alignment, and bit 6: the type given is the allocated type, not a pointer.
+            fields.extend_from_slice(&[
+                inst.extra as u64,
+                i32.raw() as u64,
+                count as u64,
+                align(inst.sub) | (1 << 6),
+            ])?
+            Ok(codes.INST_ALLOCA)
+        },
+        .Load => {
+            push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+            fields.extend_from_slice(&[inst.ty.raw() as u64, align(inst.sub), 0])?
+            if inst.flags == 0 { return Ok(codes.INST_LOAD) }
+            fields.extend_from_slice(&[inst.flags as u64, codes.SYNC_SCOPE_SYSTEM])?
+            Ok(codes.INST_LOADATOMIC)
+        },
+        .Store => {
+            push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+            push_typed(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            fields.extend_from_slice(&[align(inst.sub), 0])?
+            if inst.flags == 0 { return Ok(codes.INST_STORE) }
+            fields.extend_from_slice(&[inst.flags as u64, codes.SYNC_SCOPE_SYSTEM])?
+            Ok(codes.INST_STOREATOMIC)
+        },
+        _ => {
+            fields.extend_from_slice(&[inst.flags as u64, inst.extra as u64])?
+            for v in ops { push_typed(ctx, s, v, at, fields)? }
+            Ok(codes.INST_GEP)
+        },
+    }
+}
+
+// The operations on values: arithmetic, comparisons, conversions, `select` and `freeze`.
+fn value_record(
+    ctx: &Ctx,
+    s: &Scope,
+    inst: &Inst,
+    ops: []Value,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!u32 {
+    push_typed(ctx, s, nth(ctx, ops, if inst.op == .Select { 1 } else { 0 })?, at, fields)?
+    match inst.op {
+        .Binary => {
+            push_value(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            fields.push(inst.sub as u64)?
+            if inst.flags != 0 { fields.push(inst.flags as u64)? }
+            Ok(codes.INST_BINOP)
+        },
+        .FNeg => {
+            fields.push(0)?
+            Ok(codes.INST_UNOP)
+        },
+        .Cmp => {
+            push_value(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            fields.push(inst.sub as u64)?
+            Ok(codes.INST_CMP2)
+        },
+        .Cast => {
+            fields.extend_from_slice(&[inst.ty.raw() as u64, inst.sub as u64])?
+            Ok(codes.INST_CAST)
+        },
+        .Select => {
+            push_value(ctx, s, nth(ctx, ops, 2)?, at, fields)?
+            push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+            Ok(codes.INST_VSELECT)
+        },
+        _ => Ok(codes.INST_FREEZE),
+    }
+}
+
+// The lanes of vectors and the fields of aggregate values.
+fn part_record(
+    ctx: &Ctx,
+    s: &Scope,
+    inst: &Inst,
+    ops: []Value,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!u32 {
+    push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+    match inst.op {
+        .ExtractElement => {
+            push_typed(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            Ok(codes.INST_EXTRACTELT)
+        },
+        .InsertElement => {
+            push_value(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            push_typed(ctx, s, nth(ctx, ops, 2)?, at, fields)?
+            Ok(codes.INST_INSERTELT)
+        },
+        .Shuffle => {
+            push_value(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            push_value(ctx, s, nth(ctx, ops, 2)?, at, fields)?
+            Ok(codes.INST_SHUFFLEVEC)
+        },
+        .ExtractValue => {
+            fields.push(inst.extra as u64)?
+            Ok(codes.INST_EXTRACTVAL)
+        },
+        _ => {
+            push_typed(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            fields.push(inst.extra as u64)?
+            Ok(codes.INST_INSERTVAL)
+        },
+    }
+}
+
+fn atomic_record(
+    ctx: &Ctx,
+    s: &Scope,
+    inst: &Inst,
+    ops: []Value,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!u32 {
+    match inst.op {
+        .AtomicRmw => {
+            push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+            push_typed(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            fields.extend_from_slice(&[
+                inst.sub as u64,
+                0,
+                inst.flags as u64,
+                codes.SYNC_SCOPE_SYSTEM,
+                inst.aux as u64 + 1,
+            ])?
+            Ok(codes.INST_ATOMICRMW)
+        },
+        .CmpXchg => {
+            push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+            push_typed(ctx, s, nth(ctx, ops, 1)?, at, fields)?
+            push_value(ctx, s, nth(ctx, ops, 2)?, at, fields)?
+            let failure = (inst.aux & 0xff) as u64
+            let weak = if inst.aux & 0x100 != 0 { 1u64 } else { 0 }
+            fields.extend_from_slice(&[
+                0,
+                inst.flags as u64,
+                codes.SYNC_SCOPE_SYSTEM,
+                failure,
+                weak,
+                align(inst.sub),
+            ])?
+            Ok(codes.INST_CMPXCHG)
+        },
+        _ => {
+            fields.extend_from_slice(&[inst.flags as u64, codes.SYNC_SCOPE_SYSTEM])?
+            Ok(codes.INST_FENCE)
+        },
+    }
+}
+
+// The terminators.
+fn exit_record(
+    ctx: &Ctx,
+    s: &Scope,
+    inst: &Inst,
+    ops: []Value,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!u32 {
+    match inst.op {
+        .Ret => {
+            if ops.len > 0 { push_typed(ctx, s, nth(ctx, ops, 0)?, at, fields)? }
+            Ok(codes.INST_RET)
+        },
+        .Br => {
+            fields.push(s.body.target(inst, 0) as u64)?
+            Ok(codes.INST_BR)
+        },
+        .CondBr => {
+            fields.extend_from_slice(&[
+                s.body.target(inst, 0) as u64,
+                s.body.target(inst, 1) as u64,
+            ])?
+            push_value(ctx, s, nth(ctx, ops, 0)?, at, fields)?
+            Ok(codes.INST_BR)
+        },
+        .Switch => switch_record(ctx, s, inst, ops, at, fields),
+        _ => Ok(codes.INST_UNREACHABLE),
+    }
+}
+
+fn call_record(
+    ctx: &Ctx,
+    s: &Scope,
+    inst: &Inst,
+    ops: []Value,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!u32 {
+    let fn_ty = id_of(Ty, inst.extra)
+    let (fixed, _) = match s.m.type_view(ctx, fn_ty)? {
+        .Func(variadic, _, params) => (params.len, variadic),
+        _ => return Err(ctx.bug("bitcode: a call of a type that is no function")),
+    }
+    // The attribute list, then the calling convention (C) with the explicit-type flag.
+    fields.extend_from_slice(&[inst.aux as u64, codes.CALL_EXPLICIT_TYPE, inst.extra as u64])?
+    let callee = *(ops.get(0) ?? return Err(ctx.bug("bitcode: a call without a callee")))
+    push_typed(ctx, s, callee, at, fields)?
+    for k in 1..ops.len {
+        let v = nth(ctx, ops, k)?
+        if k - 1 < fixed {
+            push_value(ctx, s, v, at, fields)?
+        } else {
+            push_typed(ctx, s, v, at, fields)?
+        }
+    }
+    Ok(codes.INST_CALL)
+}
+
+fn switch_record(
+    ctx: &Ctx,
+    s: &Scope,
+    inst: &Inst,
+    ops: []Value,
+    at: u32,
+    fields: &mut List(u64),
+) Stop!u32 {
+    let scrutinee = *(ops.get(0) ?? return Err(ctx.bug("bitcode: a switch without its value")))
+    let ty = match scrutinee {
+        .Inst(i) => (s.body.insts.get(i as usize)
+            ?? return Err(ctx.bug("bitcode: no such instruction"))).ty,
+        .Const(c) => match s.m.const_view(ctx, c)? {
+            .Int(t, _) => t,
+            _ => return Err(ctx.bug("bitcode: a switch on a constant that is no integer")),
+        },
+        .Arg(i) => id_of(
+            Ty,
+            *(s.params.get(i as usize) ?? return Err(ctx.bug("bitcode: no such argument"))),
+        ),
+        .Global(_) => return Err(ctx.bug("bitcode: a switch on an address")),
+    }
+    fields.push(ty.raw() as u64)?
+    push_value(ctx, s, scrutinee, at, fields)?
+    fields.push(s.body.target(inst, 0) as u64)?
+    var k: u32 = 1
+    while (k as usize) < ops.len {
+        let case = nth(ctx, ops, k as usize)?
+        // A case value is the absolute number of its constant.
+        fields.push(number_of(ctx, s, case)? as u64)?
+        fields.push(s.body.target(inst, k) as u64)?
+        k += 1
+    }
+    Ok(codes.INST_SWITCH)
+}

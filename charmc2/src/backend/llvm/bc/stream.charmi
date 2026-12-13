@@ -1,0 +1,603 @@
+// backend.llvm.bc.stream: LLVM's bitstream container: fixed and variable-width fields, nested
+// blocks with their lengths, abbreviations, records and blobs.
+//
+// Exports, each imported by name (`import backend.llvm.bc.stream.BitWriter`): `BitWriter`,
+// `Op`, `AbbrevId`, `UNABBREVIATED`.
+//
+// The format is LLVM's "LLVM Bitcode File Format" document.  Bits are written least significant
+// first into 32-bit little-endian words.  A block begins with its id, the width of the
+// abbreviation ids inside it and a word that `end` fills with the block's length in words; an
+// abbreviation defined inside a block is visible until that block ends.  An abbreviation
+// defined in the BLOCKINFO block (`define_for`) is visible in every later block of its id, with
+// the first ids, before the block's own: LLVM's writer defines the abbreviations of its constant
+// and function blocks so, once per file instead of once per block.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import std.testing
+import types.kit.Kit
+
+/// The abbreviation id of a record written field by field.
+pub const UNABBREVIATED: u32 = 3
+
+// The id of a block's first abbreviation.
+const FIRST_ABBREV: u32 = 4
+
+// The BLOCKINFO block: its id, the width of its abbreviation ids, and its SETBID record.
+const BLOCKINFO_BLOCK: u32 = 0
+const BLOCKINFO_WIDTH: u32 = 2
+const BLOCKINFO_SETBID: u32 = 1
+
+// The fixed abbreviation ids of the format.
+const END_BLOCK: u64 = 0
+const ENTER_SUBBLOCK: u64 = 1
+const DEFINE_ABBREV: u64 = 2
+
+// The widths of the fields of the format's own records.
+const BLOCK_ID_VBR: u32 = 8
+const ABBREV_WIDTH_VBR: u32 = 4
+const RECORD_VBR: u32 = 6
+const ABBREV_COUNT_VBR: u32 = 5
+const LITERAL_VBR: u32 = 8
+const ENCODING_BITS: u32 = 3
+const ENCODING_VALUE_VBR: u32 = 5
+
+// The numbers of the operand encodings in an abbreviation's definition.
+const ENC_FIXED: u64 = 1
+const ENC_VBR: u64 = 2
+const ENC_ARRAY: u64 = 3
+const ENC_CHAR6: u64 = 4
+const ENC_BLOB: u64 = 5
+
+/// One operand of an abbreviation.  An `Array` is followed by the operand of its elements and is
+/// the next to last operand; a `Blob` is the last.
+pub const Op = enum {
+    /// A value every record of the abbreviation has; not written.
+    Literal(u64),
+    /// A field of this many bits.
+    Fixed(u8),
+    /// A variable-width field in chunks of this many bits.
+    Vbr(u8),
+    /// The rest of the record's fields, after their count.
+    Array,
+    /// A character of `[a-zA-Z0-9._]` in 6 bits.
+    Char6,
+    /// The record's bytes, after their count, aligned to 32 bits on both sides.
+    Blob,
+}
+
+/// The id a record names its abbreviation by: 4 and up, in the order the block defined them.
+pub const AbbrevId = distinct u32
+
+// A block that is open: what `end` restores and where its length goes.
+const Open = struct {
+    width: u32,
+    length_at: usize,
+    abbrevs: usize,
+    ops: usize,
+}
+
+// An abbreviation: its operands are `ops[start..start + len]`.
+const Abbrev = struct {
+    start: u32,
+    len: u32,
+}
+
+// An abbreviation the BLOCKINFO block gave every block `block`: its operands are
+// `info_ops[start..start + len]`.
+const InfoAbbrev = struct {
+    block: u32,
+    start: u32,
+    len: u32,
+}
+
+/// A bitstream being written.  Finish it with `into_bytes` after every block has ended.
+pub const BitWriter = linear struct {
+    bytes: List(u8),
+    // Bits not yet in `bytes`, the first in the lowest bit; always fewer than 32.
+    pending: u64,
+    pending_bits: u32,
+    // The width of abbreviation ids in the innermost open block (2 outside every block).
+    width: u32,
+    open: List(Open),
+    abbrevs: List(Abbrev),
+    ops: List(Op),
+    info: List(InfoAbbrev),
+    info_ops: List(Op),
+    // The block the BLOCKINFO block's definitions are for, after its last SETBID.
+    info_block: ?u32,
+
+    /// An empty stream.
+    pub fn init(alloc: Allocator) BitWriter {
+        BitWriter {
+            bytes: List(u8).init(alloc),
+            pending: 0,
+            pending_bits: 0,
+            width: 2,
+            open: List(Open).init(alloc),
+            abbrevs: List(Abbrev).init(alloc),
+            ops: List(Op).init(alloc),
+            info: List(InfoAbbrev).init(alloc),
+            info_ops: List(Op).init(alloc),
+            info_block: None,
+        }
+    }
+
+    /// The bytes written; the stream must end on a 32-bit boundary outside every block.
+    pub fn into_bytes(self: BitWriter, ctx: &Ctx) Stop!List(u8) {
+        let BitWriter {
+            bytes,
+            pending: _,
+            pending_bits,
+            width: _,
+            open,
+            abbrevs,
+            ops,
+            info,
+            info_ops,
+            info_block: _,
+        } = self
+        let unfinished = open.len() > 0 or pending_bits > 0
+        open.deinit()
+        abbrevs.deinit()
+        ops.deinit()
+        info.deinit()
+        info_ops.deinit()
+        if unfinished {
+            bytes.deinit()
+            return Err(ctx.bug("bitstream: a block left open or a partial word"))
+        }
+        Ok(bytes)
+    }
+
+    /// Frees the stream without finishing it.
+    pub fn deinit(self: BitWriter) void {
+        let BitWriter {
+            bytes,
+            pending: _,
+            pending_bits: _,
+            width: _,
+            open,
+            abbrevs,
+            ops,
+            info,
+            info_ops,
+            info_block: _,
+        } = self
+        bytes.deinit()
+        open.deinit()
+        abbrevs.deinit()
+        ops.deinit()
+        info.deinit()
+        info_ops.deinit()
+    }
+
+    /// The number of bits written so far.
+    pub fn bit_position(self: &BitWriter) u64 {
+        (self.bytes.len() as u64) * 8 + self.pending_bits as u64
+    }
+
+    /// Writes the low `bits` bits of `value` (at most 32).
+    pub fn fixed(self: &mut BitWriter, value: u64, bits: u32) Stop!void {
+        if bits == 0 { return Ok() }
+        let masked = if bits >= 32 {
+            value & 0xffff_ffff
+        } else {
+            value & (1u64.shl_wrapping(bits as u64) - 1)
+        }
+        self.pending |= masked.shl_wrapping(self.pending_bits as u64)
+        self.pending_bits += bits
+        if self.pending_bits >= 32 {
+            self.bytes.push_le(u32, (self.pending & 0xffff_ffff).truncate(u32))?
+            self.pending >>= 32
+            self.pending_bits -= 32
+        }
+        Ok()
+    }
+
+    /// Writes `value` (up to 64 bits) in fields of `bits` bits.
+    pub fn fixed64(self: &mut BitWriter, value: u64, bits: u32) Stop!void {
+        if bits <= 32 { return self.fixed(value, bits) }
+        self.fixed(value & 0xffff_ffff, 32)?
+        self.fixed(value >> 32, bits - 32)
+    }
+
+    /// Writes `value` in chunks of `width - 1` bits, each but the last with its top bit set.
+    pub fn vbr(self: &mut BitWriter, value: u64, width: u32) Stop!void {
+        let chunk = width - 1
+        let high = 1u64.shl_wrapping(chunk as u64)
+        var rest = value
+        while rest >= high {
+            self.fixed((rest & (high - 1)) | high, width)?
+            rest = rest.shr_wrapping(chunk as u64)
+        }
+        self.fixed(rest, width)
+    }
+
+    /// Pads with zero bits to the next 32-bit boundary.
+    pub fn align32(self: &mut BitWriter) Stop!void {
+        if self.pending_bits > 0 { self.fixed(0, 32 - self.pending_bits)? }
+        Ok()
+    }
+
+    /// Opens block `id` whose abbreviation ids are `width` bits wide.
+    pub fn enter(self: &mut BitWriter, ctx: &Ctx, id: u32, width: u32) Stop!void {
+        self.fixed(ENTER_SUBBLOCK, self.width)?
+        self.vbr(id as u64, BLOCK_ID_VBR)?
+        self.vbr(width as u64, ABBREV_WIDTH_VBR)?
+        self.align32()?
+        let length_at = self.bytes.len()
+        self.fixed(0, 32)?
+        self.open.push(Open {
+            width: self.width,
+            length_at,
+            abbrevs: self.abbrevs.len(),
+            ops: self.ops.len(),
+        })?
+        self.width = width
+        // The BLOCKINFO block's abbreviations for this block come first.
+        for a in self.info.as_slice() {
+            if a.block != id { continue }
+            let start = self.ops.len().truncate(u32)
+            let ops = self.info_ops.as_slice().slice(a.start as usize, (a.start + a.len) as usize)
+                ?? return Err(ctx.bug("bitstream: a lost blockinfo abbreviation"))
+            self.ops.extend_from_slice(ops)?
+            self.abbrevs.push(Abbrev { start, len: a.len })?
+        }
+        Ok()
+    }
+
+    /// Opens the BLOCKINFO block, where `define_for` defines abbreviations for later blocks.
+    pub fn enter_blockinfo(self: &mut BitWriter, ctx: &Ctx) Stop!void {
+        self.enter(ctx, BLOCKINFO_BLOCK, BLOCKINFO_WIDTH)?
+        self.info_block = None
+        Ok()
+    }
+
+    /// Defines, in the open BLOCKINFO block, an abbreviation every block `block` opened later
+    /// has; its id in those blocks.
+    pub fn define_for(self: &mut BitWriter, block: u32, ops: []Op) Stop!AbbrevId {
+        if self.info_block != Some(block) {
+            self.record(BLOCKINFO_SETBID, &[block as u64])?
+            self.info_block = Some(block)
+        }
+        self.write_definition(ops)?
+        var earlier: u32 = 0
+        for a in self.info.as_slice() { if a.block == block { earlier += 1 } }
+        let start = self.info_ops.len().truncate(u32)
+        self.info_ops.extend_from_slice(ops)?
+        self.info.push(InfoAbbrev { block, start, len: ops.len.truncate(u32) })?
+        Ok(AbbrevId.from(FIRST_ABBREV + earlier))
+    }
+
+    /// Writes `value` (32 bits) over the 32 zero bits written at bit `at`: a field whose value
+    /// is known only later, such as the offset of a block written after it.
+    pub fn backpatch32(self: &mut BitWriter, ctx: &Ctx, at: u64, value: u32) Stop!void {
+        if at + 32 > (self.bytes.len() as u64) * 8 {
+            return Err(ctx.bug("bitstream: a backpatch past the written words"))
+        }
+        for k in 0u64..32 {
+            if value.shr_wrapping(k.truncate(u32)) & 1 == 0 { continue }
+            let bit = at + k
+            let byte = self.bytes.get_mut(bit.truncate(usize) / 8)
+                ?? return Err(ctx.bug("bitstream: lost backpatch"))
+            *byte |= 1u8.shl_wrapping((bit % 8).truncate(u8))
+        }
+        Ok()
+    }
+
+    /// Ends the innermost block and writes its length.
+    pub fn end(self: &mut BitWriter, ctx: &Ctx) Stop!void {
+        self.fixed(END_BLOCK, self.width)?
+        self.align32()?
+        let block = self.open.pop() ?? return Err(ctx.bug("bitstream: end outside a block"))
+        let words = (self.bytes.len() - block.length_at - 4) / 4
+        let patch = words.truncate(u32)
+        for i in 0usize..4 {
+            let byte = self.bytes.get_mut(block.length_at + i)
+                ?? return Err(ctx.bug("bitstream: lost length"))
+            *byte = (patch.shr_wrapping((i * 8).truncate(u32)) & 0xff).truncate(u8)
+        }
+        self.width = block.width
+        self.abbrevs.truncate(block.abbrevs)
+        self.ops.truncate(block.ops)
+        Ok()
+    }
+
+    /// Defines an abbreviation in the innermost block and returns its id.
+    pub fn define(self: &mut BitWriter, ops: []Op) Stop!AbbrevId {
+        self.write_definition(ops)?
+        let start = self.ops.len().truncate(u32)
+        self.ops.extend_from_slice(ops)?
+        let id = AbbrevId.from(
+            FIRST_ABBREV + (self.abbrevs.len() - self.first_abbrev()).truncate(u32),
+        )
+        self.abbrevs.push(Abbrev { start, len: ops.len.truncate(u32) })?
+        Ok(id)
+    }
+
+    // Where the innermost block's abbreviations begin in `abbrevs`: ids count from there.
+    fn first_abbrev(self: &BitWriter) usize {
+        if self.open.last() is Some(block) { block.abbrevs } else { 0 }
+    }
+
+    fn write_definition(self: &mut BitWriter, ops: []Op) Stop!void {
+        self.fixed(DEFINE_ABBREV, self.width)?
+        self.vbr(ops.len as u64, ABBREV_COUNT_VBR)?
+        for op in ops { self.define_op(op)? }
+        Ok()
+    }
+
+    fn define_op(self: &mut BitWriter, op: Op) Stop!void {
+        match op {
+            .Literal(v) => {
+                self.fixed(1, 1)?
+                self.vbr(v, LITERAL_VBR)
+            },
+            .Fixed(w) => self.encoding(ENC_FIXED, Some(w as u64)),
+            .Vbr(w) => self.encoding(ENC_VBR, Some(w as u64)),
+            .Array => self.encoding(ENC_ARRAY, None),
+            .Char6 => self.encoding(ENC_CHAR6, None),
+            .Blob => self.encoding(ENC_BLOB, None),
+        }
+    }
+
+    fn encoding(self: &mut BitWriter, which: u64, value: ?u64) Stop!void {
+        self.fixed(0, 1)?
+        self.fixed(which, ENCODING_BITS)?
+        if value is Some(v) { self.vbr(v, ENCODING_VALUE_VBR)? }
+        Ok()
+    }
+
+    /// Writes record `code` with `fields`, unabbreviated.
+    pub fn record(self: &mut BitWriter, code: u32, fields: []u64) Stop!void {
+        self.fixed(UNABBREVIATED as u64, self.width)?
+        self.vbr(code as u64, RECORD_VBR)?
+        self.vbr(fields.len as u64, RECORD_VBR)?
+        for f in fields { self.vbr(f, RECORD_VBR)? }
+        Ok()
+    }
+
+    // Fails unless id `id` fits the innermost block's abbreviation width.
+    fn fits_width(self: &BitWriter, ctx: &Ctx, id: u32) Stop!void {
+        if id >= 1u32.shl_wrapping(self.width) {
+            return Err(ctx.bug("bitstream: more abbreviations than the block's width numbers"))
+        }
+        Ok()
+    }
+
+    /// Writes record `code` with `fields` by abbreviation `id`, or unabbreviated when `id` is
+    /// `None`.
+    pub fn emit(
+        self: &mut BitWriter,
+        ctx: &Ctx,
+        id: ?AbbrevId,
+        code: u32,
+        fields: []u64,
+    ) Stop!void {
+        match id {
+            Some(a) => self.abbreviated(ctx, a, code, fields, &[]),
+            None => self.record(code, fields),
+        }
+    }
+
+    /// Writes record `code` with `fields` by abbreviation `id`, whose first operand is the
+    /// literal `code`; `blob` is the bytes of a `Blob` operand.  Every field must have its
+    /// operand: a field the abbreviation has no room for, or a value too wide for its `Fixed`
+    /// operand, is the compiler's bug.
+    pub fn abbreviated(
+        self: &mut BitWriter,
+        ctx: &Ctx,
+        id: AbbrevId,
+        code: u32,
+        fields: []u64,
+        blob: []u8,
+    ) Stop!void {
+        let index = self.first_abbrev() + (id.raw() - FIRST_ABBREV) as usize
+        let abbrev = *(self.abbrevs.get(index)
+            ?? return Err(ctx.bug("bitstream: unknown abbreviation")))
+        self.fits_width(ctx, id.raw())?
+        if self.op_at(ctx, abbrev.start)? != Op.Literal(code as u64) {
+            return Err(ctx.bug("bitstream: an abbreviation of another record"))
+        }
+        self.fixed(id.raw() as u64, self.width)?
+        var at: usize = 0
+        var k: u32 = 1
+        while k < abbrev.len {
+            let op = self.op_at(ctx, abbrev.start + k)?
+            match op {
+                .Array => {
+                    let elem = self.op_at(ctx, abbrev.start + k + 1)?
+                    self.vbr((fields.len - at) as u64, RECORD_VBR)?
+                    for f in fields.slice(at, fields.len) ?? &[] { self.scalar(ctx, elem, f)? }
+                    at = fields.len
+                    k += 2
+                },
+                .Blob => {
+                    self.blob(blob)?
+                    k += 1
+                },
+                .Literal(_) | .Fixed(_) | .Vbr(_) | .Char6 => {
+                    let f = *(fields.get(at)
+                        ?? return Err(ctx.bug("bitstream: a record shorter than its abbreviation")))
+                    self.scalar(ctx, op, f)?
+                    at += 1
+                    k += 1
+                },
+            }
+        }
+        if at < fields.len {
+            return Err(ctx.bug("bitstream: a record longer than its abbreviation"))
+        }
+        Ok()
+    }
+
+    fn op_at(self: &BitWriter, ctx: &Ctx, at: u32) Stop!Op {
+        Ok(
+            *(self.ops.get(at as usize)
+                ?? return Err(ctx.bug("bitstream: an array without its element"))),
+        )
+    }
+
+    fn scalar(self: &mut BitWriter, ctx: &Ctx, op: Op, value: u64) Stop!void {
+        match op {
+            .Literal(v) => if v != value {
+                return Err(ctx.bug("bitstream: a literal operand differs"))
+            },
+            .Fixed(w) => {
+                if w < 64 and value.shr_wrapping(w as u64) != 0 {
+                    return Err(ctx.bug("bitstream: a value wider than its fixed field"))
+                }
+                self.fixed64(value, w as u32)?
+            },
+            .Vbr(w) => self.vbr(value, w as u32)?,
+            .Char6 => self.fixed(
+                char6(value.truncate(u8)) ?? return Err(ctx.bug("bitstream: not a char6")),
+                6,
+            )?,
+            .Array | .Blob => return Err(ctx.bug("bitstream: a nested array or blob")),
+        }
+        Ok()
+    }
+
+    fn blob(self: &mut BitWriter, bytes: []u8) Stop!void {
+        self.vbr(bytes.len as u64, RECORD_VBR)?
+        self.align32()?
+        self.bytes.extend_from_slice(bytes)?
+        while self.bytes.len() % 4 != 0 { self.bytes.push(0)? }
+        Ok()
+    }
+}
+
+/// The 6-bit code of a character of `[a-zA-Z0-9._]`.
+fn char6(c: u8) ?u64 {
+    if c >= b'a' and c <= b'z' { return Some((c - b'a') as u64) }
+    if c >= b'A' and c <= b'Z' { return Some((c - b'A') as u64 + 26) }
+    if c >= b'0' and c <= b'9' { return Some((c - b'0') as u64 + 52) }
+    if c == b'.' { return Some(62) }
+    if c == b'_' { return Some(63) }
+    None
+}
+
+/// True when every byte of `text` has a 6-bit code.
+pub fn is_char6(text: []u8) bool {
+    for c in text {
+        if char6(c) is None { return false }
+    }
+    true
+}
+
+// The four bytes every bitcode file begins with.
+fn magic(ctx: &Ctx, alloc: Allocator) Stop!List(u8) {
+    var w = BitWriter.init(alloc)
+    errdefer w.deinit()
+    const MAGIC: [_](u64, u32) = [(0x42, 8), (0x43, 8), (0x0, 4), (0xC, 4), (0xE, 4), (0xD, 4)]
+    for (value, bits) in MAGIC {
+        w.fixed(value, bits)?
+    }
+    w.into_bytes(ctx)
+}
+
+test "the magic number is written least significant bit first" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let written = magic(&ctx, alloc)
+    _ = ctx.finish()
+    defer let bytes = written?
+    testing.expect_eq([]u8, &[0x42u8, 0x43, 0xC0, 0xDE], bytes.as_slice())?
+}
+
+// The value of the `bits` bits at bit `at` of `bytes`, least significant first.
+fn bits_at(bytes: []u8, at: u64, bits: u64) u64 {
+    var v: u64 = 0
+    for k in 0..bits {
+        let b = at + k
+        let byte = *(bytes.get(b.truncate(usize) / 8) ?? &0)
+        if byte.shr_wrapping((b % 8).truncate(u8)) & 1 != 0 { v |= 1u64.shl_wrapping(k) }
+    }
+    v
+}
+
+// A BLOCKINFO abbreviation for block 9, a block 9 with one of its own and a block 10 inside it
+// with one of its own: the ids each gets, and whether every record by them was accepted.
+fn numbered_blocks(ctx: &Ctx, w: &mut BitWriter) Stop!(u32, u32, u32) {
+    w.enter_blockinfo(ctx)?
+    let shared = w.define_for(9, &[Op.Literal(5), Op.Vbr(6)])?
+    w.end(ctx)?
+    w.enter(ctx, 9, 4)?
+    let own = w.define(&[Op.Literal(6), Op.Fixed(3)])?
+    w.enter(ctx, 10, 4)?
+    let inner = w.define(&[Op.Literal(7), Op.Array, Op.Vbr(6)])?
+    w.abbreviated(ctx, inner, 7, &[1, 2, 3], &[])?
+    w.end(ctx)?
+    w.abbreviated(ctx, own, 6, &[7], &[])?
+    w.abbreviated(ctx, shared, 5, &[40], &[])?
+    w.end(ctx)?
+    Ok((shared.raw(), own.raw(), inner.raw()))
+}
+
+test "a BLOCKINFO abbreviation comes first in every later block of its id; ids are per block" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var w = BitWriter.init(alloc)
+    let ids = numbered_blocks(&ctx, &mut w)
+    let bytes = w.into_bytes(&ctx)
+    _ = ctx.finish()
+    defer let written = bytes?
+    let (shared, own, inner) = ids?
+    testing.expect_eq(4u32, shared)?
+    testing.expect_eq(5u32, own)?
+    testing.expect_eq(4u32, inner)?
+    testing.expect(written.len() > 0)?
+}
+
+// Records an abbreviation cannot write: a value wider than its fixed field, a field it has no
+// room for, a record of another code.
+fn misfits(ctx: &Ctx, w: &mut BitWriter) Stop!(bool, bool, bool) {
+    w.enter(ctx, 9, 4)?
+    let three_bits = w.define(&[Op.Literal(6), Op.Fixed(3)])?
+    let wide = w.abbreviated(ctx, three_bits, 6, &[8], &[])
+    let long = w.abbreviated(ctx, three_bits, 6, &[1, 2], &[])
+    let other = w.abbreviated(ctx, three_bits, 7, &[1], &[])
+    Ok((wide is Err(.Bug), long is Err(.Bug), other is Err(.Bug)))
+}
+
+test "a record its abbreviation cannot hold is the compiler's bug, not a truncated field" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var w = BitWriter.init(alloc)
+    let got = misfits(&ctx, &mut w)
+    w.deinit()
+    _ = ctx.finish()
+    let (wide, long, other) = got?
+    testing.expect(wide and long and other)?
+}
+
+// Writes 3 bits, a 32-bit placeholder and 29 more, then patches the placeholder: its position.
+fn patched(ctx: &Ctx, w: &mut BitWriter) Stop!u64 {
+    w.fixed(0b101, 3)?
+    let at = w.bit_position()
+    w.fixed(0, 32)?
+    w.fixed(0, 29)?
+    w.backpatch32(ctx, at, 0xdead_beef)?
+    Ok(at)
+}
+
+test "backpatch32 writes a word at a bit that is not on a byte" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var w = BitWriter.init(alloc)
+    let at = patched(&ctx, &mut w)
+    let bytes = w.into_bytes(&ctx)
+    _ = ctx.finish()
+    defer let written = bytes?
+    let p = at?
+    testing.expect_eq(3u64, p)?
+    testing.expect_eq(0b101u64, bits_at(written.as_slice(), 0, 3))?
+    testing.expect_eq(0xdead_beefu64, bits_at(written.as_slice(), p, 32))?
+    testing.expect_eq(0u64, bits_at(written.as_slice(), p + 32, 29))?
+}
