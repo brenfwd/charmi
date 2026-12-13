@@ -42,3 +42,35 @@ returns a type.  Both are instantiated by compile-time evaluation and memoized b
 - Fixtures: argument inference, defaults, memoization (the same instance from two call sites; `List(u8)` twice
   is one type), definition-time diagnostics, instance diagnostics with their instantiation notes.
 - The reject and run cases of the generic family; the standard library's generic-heavy modules compile.
+
+## State (piece 1 of body part 6)
+
+Done, with fixtures `sema/body/fixtures/generics` and `generic_rejects` (oracle: the installed compiler) and the
+work-count test `sema/body/generic_test.charmi`:
+
+- `instance.charmi`: the `instance` query (signature with the arguments in place; compile-time parameters are not
+  parameters of the instance, so its `fn` type is the run-time ones).  The instance's body is `checked(.Instance(id))`
+  (`body/job.charmi`), one check per instance, memoized by the instance id.
+- `infer.charmi`: `infer_types`, the omitted comptime type arguments read from the run-time arguments' types (spec
+  6.1 "Comptime type arguments from arguments": `T`, `&T`, `&mut T`, `[]T`, `&[N]T`, `*T`, `?T`, `[N]T`, tuples;
+  several sources agree, untyped literals follow typed sources).  `body/generic_call.charmi` reports T0004 and T0101.
+- Layer table: `sema/generic` imports `sema/tyexpr` (the signature of an instance is a type expression read at the
+  instance's site).
+
+Left, each named `unimplemented` or a TODO (the owners are the later pieces):
+
+- Definition-time checks (`Mode.Template`, the linearity pre-check L0006, interface bounds T0302): `checked` of a
+  template stops as not implemented (`iface` piece).
+- Parameters bounded by an interface, parameters typed by another parameter (`x: T` with `comptime x: T`), array
+  lengths that are compile-time parameters (`[N]u8` needs `const_value(instance, .Expr)`, `comptime`), type functions
+  whose body is more than one type literal (`comptime`), generic methods, inferred error sets and `impl fn` results
+  of instances, type constructors as inference sources (`xs: &mut List(T)`).
+- The instance diagnostics carry no "in the instance `f(T = u8)`, first instantiated at ..." notes yet.  Design
+  decided by the design owner: the origin is a deterministic function of the call sites, e.g. the minimum
+  (file, offset) among the sites that request the instance, computed at report time from the recorded reverse edges,
+  never stored by whichever job ran first (a write-once table is order dependent and breaks determinism and reuse).
+  The fixtures `generic_rejects` (`instance_error`) therefore lack the note the installed compiler prints.
+- C0003's second label (the comptime parameter's declaration, in the template's source) is omitted: it is a position
+  in another item.
+- How many of the standard library's instances merge (`cir.merge_key`) is measured when the driver can build std
+  (milestone 3).
