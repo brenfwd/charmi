@@ -1,0 +1,129 @@
+// sema.body.builtin_enums: `@tag_of(&e)` and `@payload_of(&e, i)`, the reflection of an enum value.
+//
+// Exports, each imported by name (`import sema.body.builtin_enums.tag_of`): `tag_of`, `payload_of`.
+//
+// The first argument is a reference to an enum value (T0001 otherwise, with the installed
+// compiler's words); the variant index of `@payload_of` is a comptime integer: a literal here (a
+// run-time local is C0003, any other expression waits for compile-time values).  The call's node
+// is a `Call` of `Callee.Builtin`; `@payload_of` is typed `?&P` for the payload `P` of the variant.
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.body.builtin_node.builtin_node
+import sema.body.builtin_node.nth
+import sema.body.runtime.report_runtime_value
+import sema.body.words.Report
+import sema.body.words.type_text
+import sema.builtin.builtins.BuiltinRow
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.tt.ids.NodeId
+import std.str.fmt
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.TypeId
+import types.key.USIZE
+
+// The checked reference `arg` and the enum it points to; `None` after T0001.
+fn enum_reference(@noescape cx: &mut Cx, arg: Node, row: &BuiltinRow) Stop!?(NodeId, TypeId) {
+    let node = cx.value(arg, Expect.infer())?
+    let ty = cx.tree().ty(node)
+    if ty == ERROR { return Ok(None) }
+    if cx.pool().type_key(ty) is .Ref(reference) {
+        if cx.pool().type_key(reference.to) is .Nominal(nominal) and nominal.kind == .Enum {
+            return Ok(Some((node, reference.to)))
+        }
+    }
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: "not `&E` of an enum with variants",
+        message: message_of(
+            alloc,
+            fmt("`@{}` takes a reference to an enum value, found `{}`", row.name, shown).to_string(
+                alloc,
+            ),
+        ),
+        help: Some(message_of(alloc, fmt("write `@{}(&x)`", row.name).to_string(alloc)))
+    }
+    report.send(cx)
+    Ok(None)
+}
+
+/// `@tag_of(&e)`: the variant number of `e`.
+pub fn tag_of(@noescape cx: &mut Cx, at: Node, row: &BuiltinRow, args: []Node) Stop!NodeId {
+    let Some((reference, _)) = enum_reference(cx, nth(cx, args, 0)?, row)? else {
+        return cx.error_node(at)
+    }
+    builtin_node(cx, at, USIZE, .TagOf, &[reference])
+}
+
+/// `@payload_of(&e, i)`: `Some` of a reference to the payload when `e` is variant `i`.
+pub fn payload_of(@noescape cx: &mut Cx, at: Node, row: &BuiltinRow, args: []Node) Stop!NodeId {
+    let Some((reference, ty)) = enum_reference(cx, nth(cx, args, 0)?, row)? else {
+        return cx.error_node(at)
+    }
+    let number = nth(cx, args, 1)?
+    let Some(index) = variant_index(cx, number)? else { return cx.error_node(at) }
+    let Some(payload) = payload_type(cx, ty, index)? else {
+        report_no_payload(cx, number, ty, index)?
+        return cx.error_node(at)
+    }
+    let tag = cx.value(number, Expect.init(USIZE, Why.rule(.Arg)))?
+    let held = cx.pool().ref_to(payload, false)?
+    let result = cx.pool().option_of(held)?
+    builtin_node(cx, at, result, .PayloadOf, &[reference, tag])
+}
+
+// The variant number the literal `arg` is; `None` after a diagnostic.
+fn variant_index(@noescape cx: &mut Cx, arg: Node) Stop!?usize {
+    let syn = cx.source().syntax
+    if syn.kind(arg) == .IntLit {
+        var index: usize = 0
+        for digit in syn.token_text(syn.main_token(arg)) {
+            if digit < b'0' or digit > b'9' {
+                return Err(cx.unimplemented("a variant number written in another base"))
+            }
+            index = index * 10 + (digit - b'0') as usize
+        }
+        return Ok(Some(index))
+    }
+    if cx.local_of(arg) is Some(_) {
+        report_runtime_value(cx, arg)?
+        return Ok(None)
+    }
+    Err(cx.unimplemented("a computed variant number"))
+}
+
+// The payload type of variant `index` of the enum `ty`, if it has one.
+fn payload_type(@noescape cx: &mut Cx, ty: TypeId, index: usize) Stop!?TypeId {
+    cx.ensure_facts(ty)?
+    let decl = cx.db().get(TypeOfDecl, QueryType.from(ty))?
+    let .Enum(shape) = decl.shape else { return Ok(None) }
+    let Some(case) = shape.cases.get(index) else { return Ok(None) }
+    Ok(case.payload)
+}
+
+fn report_no_payload(@noescape cx: &mut Cx, arg: Node, ty: TypeId, index: usize) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: "no such variant with a payload",
+        message: message_of(
+            alloc,
+            fmt("`@payload_of`: `{}` has no variant {} with a payload", shown, index).to_string(
+                alloc
+            ),
+        ),
+        help: Some("test `v.has_payload` over `T.variants` first")
+    }
+    report.send(cx)
+    Ok()
+}

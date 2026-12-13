@@ -1,0 +1,234 @@
+// sema.body.builtin_memory: `@bit_cast(T, x)` and the compile-time heap `@comptime_alloc`,
+// `@comptime_free`, `@comptime_slice`.
+//
+// Exports, each imported by name (`import sema.body.builtin_memory.bit_cast`): `bit_cast`,
+// `comptime_alloc`, `comptime_free`, `comptime_slice`.
+//
+// `@bit_cast` is `unsafe` (F0001) and reinterprets plain data (10.2): integers and floats, `distinct`
+// types over them, raw pointers, `extern "c" fn` pointers and options of them, and arrays of those.
+// Another type is T0402 ("not plain data"), and so are sizes that differ (a pointer and `usize` /
+// `isize` always agree).  The node is a `Convert` of kind `BitCast`.  An untyped constant operand
+// waits for a rule of the number types.  The heap builtins are `Call`s of `Callee.Builtin`; the
+// interpreter runs them.
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.body.block.type_of
+import sema.body.builtin_node.builtin_node
+import sema.body.builtin_node.nth
+import sema.body.builtin_words.report_unsafe
+import sema.body.words.Report
+import sema.body.words.type_text
+import sema.builtin.builtins.BuiltinRow
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.layout_of.LayoutOf
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.tt.ids.NodeId
+import sema.tt.node.Convert
+import std.str.fmt
+import syntax.tree.Node
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.CallConv
+import types.key.ERROR
+import types.key.TypeId
+import types.key.USIZE
+import types.key.VOID
+
+/// `@bit_cast(T, x)`.
+pub fn bit_cast(@noescape cx: &mut Cx, at: Node, row: &BuiltinRow, args: []Node) Stop!NodeId {
+    let target = type_of(cx, nth(cx, args, 0)?)?
+    let value = cx.value(nth(cx, args, 1)?, Expect.infer())?
+    let source = cx.tree().ty(value)
+    let permitted = report_unsafe(cx, at, row)?
+    if target == ERROR or source == ERROR or not permitted { return cx.error_node(at) }
+    if source == COMPTIME_INT or source == COMPTIME_FLOAT {
+        return Err(cx.unimplemented("`@bit_cast` of an untyped constant"))
+    }
+    if not castable(cx, at, source, target)? { return cx.error_node(at) }
+    let conv = Convert { conv: .Cast(.BitCast), operand: value, implicit: false }
+    cx.node(target, at, .Convert(conv))
+}
+
+// Whether `source` and `target` are plain data of one size; T0402 when not.
+fn castable(@noescape cx: &mut Cx, at: Node, source: TypeId, target: TypeId) Stop!bool {
+    for ty in [source, target] {
+        if not plain_data(cx, ty)? {
+            report_not_plain(cx, at, source, target, ty)?
+            return Ok(false)
+        }
+    }
+    if is_address(cx, source) and is_address_sized(cx, target) { return Ok(true) }
+    if is_address(cx, target) and is_address_sized(cx, source) { return Ok(true) }
+    let from = size_of(cx, source)?
+    let to = size_of(cx, target)?
+    if from == to { return Ok(true) }
+    report_sizes(cx, at, source, target, from, to)?
+    Ok(false)
+}
+
+// Plain data (10.2): integers, floats, raw pointers, C function pointers and an option of one,
+// `distinct` types over numbers, and arrays of those.
+fn plain_data(@noescape cx: &mut Cx, ty: TypeId) Stop!bool {
+    var element = ty
+    while cx.pool().type_key(element) is .Array(array) { element = array.of }
+    match cx.pool().type_key(element) {
+        .Int(_) | .Float(_) | .Ptr(_) => Ok(true),
+        .Fn(_) => Ok(is_c_function(cx, element)),
+        .Option(inner) => Ok(is_c_function(cx, inner)),
+        .Nominal(nominal) => {
+            if nominal.kind != .Distinct { return Ok(false) }
+            cx.ensure_facts(element)?
+            let decl = cx.db().get(TypeOfDecl, QueryType.from(element))?
+            let .Distinct(shape) = decl.shape else { return Ok(false) }
+            let base = cx.pool().type_key(shape.base)
+            Ok(base is .Int(_) or base is .Float(_))
+        },
+        _ => Ok(false),
+    }
+}
+
+// Whether `ty` is an `extern "c" fn` type.
+fn is_c_function(cx: &Cx, ty: TypeId) bool {
+    match cx.pool().type_key(ty) {
+        .Fn(function) => function.conv == CallConv.C,
+        _ => false,
+    }
+}
+
+fn is_address(cx: &Cx, ty: TypeId) bool { cx.pool().type_key(ty) is .Ptr(_) }
+
+fn is_address_sized(cx: &Cx, ty: TypeId) bool {
+    match cx.pool().type_key(ty) {
+        .Int(kind) => kind == .Usize or kind == .Isize,
+        _ => false,
+    }
+}
+
+// The size in bytes of a type of plain data.
+fn size_of(@noescape cx: &mut Cx, ty: TypeId) Stop!u64 {
+    match cx.db().get(LayoutOf, QueryType.from(ty))? {
+        .Fits(layout) => Ok(layout.size),
+        _ => Err(cx.ctx().bug("body: a plain-data type without a layout")),
+    }
+}
+
+fn report_not_plain(
+    @noescape cx: &mut Cx,
+    at: Node,
+    source: TypeId,
+    target: TypeId,
+    bad: TypeId,
+) Stop!void {
+    let alloc = cx.scratch()
+    let from = type_text(cx, alloc, source)?
+    let to = type_text(cx, alloc, target)?
+    let culprit = type_text(cx, alloc, bad)?
+    let report = Report {
+        code: .InvalidCast,
+        at: cx.pos(at),
+        label: message_of(alloc, fmt("`{}` is not plain data", culprit).to_string(alloc)),
+        message: message_of(
+            alloc,
+            fmt("`@bit_cast` cannot convert `{}` to `{}`", from, to).to_string(alloc),
+        ),
+        help: Some(
+            "`@bit_cast` works on integers, floats, raw pointers, C function pointers and arrays of them",
+        )
+    }
+    report.send(cx)
+    Ok()
+}
+
+fn report_sizes(
+    @noescape cx: &mut Cx,
+    at: Node,
+    source: TypeId,
+    target: TypeId,
+    from: u64,
+    to: u64,
+) Stop!void {
+    let alloc = cx.scratch()
+    let source_text = type_text(cx, alloc, source)?
+    let target_text = type_text(cx, alloc, target)?
+    let report = Report {
+        code: .InvalidCast,
+        at: cx.pos(at),
+        label: "sizes differ",
+        message: message_of(
+            alloc,
+            fmt(
+                "`@bit_cast` from `{}` ({} bytes) to `{}` ({} bytes): the sizes differ",
+                source_text,
+                from,
+                target_text,
+                to,
+            ).to_string(alloc),
+        ),
+        help: Some(
+            "`@bit_cast` needs equal sizes: widen an integer first with `x as T`, or pick a target of the same size",
+        )
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// `@comptime_alloc(T, n)`: a `*mut T` to `n` unwritten `T`s.
+pub fn comptime_alloc(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
+    let element = type_of(cx, nth(cx, args, 0)?)?
+    let count = cx.value(nth(cx, args, 1)?, Expect.init(USIZE, Why.rule(.Arg)))?
+    if element == ERROR { return cx.error_node(at) }
+    let result = cx.pool().ptr_to(element, true)?
+    builtin_node(cx, at, result, .ComptimeAlloc, &[count])
+}
+
+/// `@comptime_free(p)`: releases the block `p` is the start of.
+pub fn comptime_free(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
+    let Some((block, _)) = block_pointer(cx, nth(cx, args, 0)?, "comptime_free")? else {
+        return cx.error_node(at)
+    }
+    builtin_node(cx, at, VOID, .ComptimeFree, &[block])
+}
+
+/// `@comptime_slice(p, n)`: the `[]T` over the first `n` elements of a block.
+pub fn comptime_slice(@noescape cx: &mut Cx, at: Node, args: []Node) Stop!NodeId {
+    let Some((block, element)) = block_pointer(cx, nth(cx, args, 0)?, "comptime_slice")? else {
+        return cx.error_node(at)
+    }
+    let count = cx.value(nth(cx, args, 1)?, Expect.init(USIZE, Why.rule(.Arg)))?
+    let result = cx.pool().slice_of(element, false)?
+    builtin_node(cx, at, result, .ComptimeSlice, &[block, count])
+}
+
+// The pointer `arg` of a heap builtin and its element type; T0001 unless it is a `*mut T`.
+fn block_pointer(@noescape cx: &mut Cx, arg: Node, name: []u8) Stop!?(NodeId, TypeId) {
+    let node = cx.value(arg, Expect.infer())?
+    let ty = cx.tree().ty(node)
+    if ty == ERROR { return Ok(None) }
+    if cx.pool().type_key(ty) is .Ptr(pointer) and pointer.mutable {
+        return Ok(Some((node, pointer.to)))
+    }
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = Report {
+        code: .TypeMismatch,
+        at: cx.pos(arg),
+        label: "expected `*mut T`",
+        message: message_of(
+            alloc,
+            fmt(
+                "`@{}` takes a raw pointer from `@comptime_alloc`, found `{}`",
+                name,
+                shown
+            ).to_string(alloc),
+        ),
+        help: Some(
+            "pass the pointer that `@comptime_alloc` returned: `let p = @comptime_alloc(u8, 4)`",
+        )
+    }
+    report.send(cx)
+    Ok(None)
+}

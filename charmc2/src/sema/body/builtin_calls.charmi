@@ -1,0 +1,242 @@
+// sema.body.builtin_calls: the `@name(..)` builtin calls of 6.1 and 10.2.
+//
+// Exports, each imported by name (`import sema.body.builtin_calls.builtin_value`): `builtin_value`,
+// `builtin_place`.
+//
+// `sema.builtin.builtins` has one row per builtin (arity, argument kinds, typing); this file checks
+// a call against its row and builds the node lowering reads.  The order is the installed
+// compiler's: an unknown name (N0001), a removed one (N0001), the count (T0101), compile-time-only
+// builtins in run-time code (C0003), then the builtin's own rules.
+//
+//   @in_comptime()           `true` in a constant or a region, else a `Call` of `Callee.Builtin`
+//                            (the program has `false`, the interpreter `true`: 6.1)
+//   @compile_error(m)        C0005 where it is checked (also in a branch a plain `if` leaves out, as the
+//   @compile_warning(m)      installed compiler does); in a generic's definition check, a `Call`
+//                            (its instance reports).  The warning is C0006 and the call a `void` one
+//   @field(x, "n")           the field `n` of `x`: a place, as `x.n` (N0003, T0007, C0003)
+//   @tag_of(&e)              the variant number of `e`: a `usize` `Call`
+//   @payload_of(&e, i)       `?&P` for the payload `P` of variant `i`, a `Call` (T0001)
+//   @bit_cast(T, x)          `unsafe`; a `Convert` of kind `BitCast` between plain data of one size (T0402)
+//   @comptime_alloc(T, n)    a `Call` typed `*mut T`, `@comptime_free(p)` a `void` one,
+//   @comptime_slice(p, n)    and a `[]T` one; compile-time code only
+//
+// Not here, each a named stop: `@This`, `@type_of`, `@call`, `@caller_span`, `@compile_error_at`
+// (they need types and spans as values), `@embed_file`, `@embed_dir` and `assert_free` (named
+// arguments, files).
+
+import base.stop.Stop
+import sema.body.builtin_enums.payload_of
+import sema.body.builtin_enums.tag_of
+import sema.body.builtin_memory.bit_cast
+import sema.body.builtin_memory.comptime_alloc
+import sema.body.builtin_memory.comptime_free
+import sema.body.builtin_memory.comptime_slice
+import sema.body.builtin_node.builtin_node
+import sema.body.builtin_node.nth
+import sema.body.builtin_words.report_arity
+import sema.body.builtin_words.report_removed
+import sema.body.builtin_words.report_runtime_only
+import sema.body.builtin_words.report_unknown
+import sema.body.callee.check_loosely
+import sema.body.place.FieldName
+import sema.body.place.Projected
+import sema.body.place.load
+import sema.body.place.named_field
+import sema.body.place.temp
+import sema.body.runtime.report_runtime_value
+import sema.body.scalars.plain_string
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.builtin.builtins.ArgKind
+import sema.builtin.builtins.Builtin
+import sema.builtin.builtins.BuiltinRow
+import sema.builtin.builtins.VARIADIC
+import sema.builtin.builtins.find
+import sema.builtin.builtins.row as row_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import syntax.tree.Node
+import syntax.view.CallView
+import types.key.BOOL
+import types.key.NEVER
+import types.key.VOID
+
+// A call that passed the checks every builtin shares.
+const Opened = struct {
+    row: &BuiltinRow,
+}
+
+/// The builtin call `at`, converted to `want`.
+pub fn builtin_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    defer var args = List(Node).init(cx.scratch())
+    let Some(opened) = open(cx, at, &mut args)? else { return cx.error_node(at) }
+    let made = match opened.row.builtin {
+        .Field => {
+            match field_of(cx, at, args.as_slice(), .Read)? {
+                .Place(place) => load(cx, at, place)?,
+                .Value(value) => value,
+            }
+        },
+        _ => other_value(cx, at, opened.row, args.as_slice())?,
+    }
+    cx.convert(made, want)
+}
+
+/// The builtin call `at` as a place: `@field(x, "n")` is the place `x.n`; any other builtin is a
+/// value given storage.
+pub fn builtin_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
+    defer var args = List(Node).init(cx.scratch())
+    let Some(opened) = open(cx, at, &mut args)? else { return cx.error_node(at) }
+    if opened.row.builtin != .Field {
+        let value = other_value(cx, at, opened.row, args.as_slice())?
+        return temp(cx, at, value)
+    }
+    match field_of(cx, at, args.as_slice(), access)? {
+        .Place(place) => Ok(place),
+        .Value(value) => temp(cx, at, value),
+    }
+}
+
+// The builtin's name, its row, and the shared checks; `None` after the diagnostic.
+fn open(@noescape cx: &mut Cx, at: Node, args: &mut List(Node)) Stop!?Opened {
+    let syn = cx.source().syntax
+    let Some(view) = CallView.from(syn, at) else { return Ok(None) }
+    for each in view.args() { args.push(each)? }
+    let spelled = syn.token_text(syn.main_token(at))
+    let name = copied(cx.scratch(), spelled.slice(1, spelled.len) ?? "")
+    let Some(builtin) = find(name) else {
+        report_unknown(cx, at, name)
+        check_loosely(cx, args.as_slice())?
+        return Ok(None)
+    }
+    let row = row_of(builtin)
+    if row.status == .Removed {
+        report_removed(cx, at, row)
+        check_loosely(cx, args.as_slice())?
+        return Ok(None)
+    }
+    if builtin == .EmbedFile or builtin == .EmbedDir or builtin == .AssertFree {
+        return Err(cx.unimplemented("embedded files and assert_free"))
+    }
+    if args.len() < row.min_args as usize or
+        (row.max_args != VARIADIC and args.len() > row.max_args as usize) {
+        report_arity(cx, at, builtin, args.len())
+        check_untyped(cx, row, args.as_slice())?
+        return Ok(None)
+    }
+    if row.comptime_only and not is_message(builtin) and not compile_time(cx) {
+        report_runtime_only(cx, at, row)
+        check_untyped(cx, row, args.as_slice())?
+        return Ok(None)
+    }
+    Ok(Some(Opened { row }))
+}
+
+// The arguments of a call that failed, checked as values for their own diagnostics; those the row
+// takes as types are not values and are left alone.
+fn check_untyped(@noescape cx: &mut Cx, row: &BuiltinRow, args: []Node) Stop!void {
+    for (i, arg) in args.enumerate() {
+        let kind = row.args.get(i) ?? row.args.get(row.args.len.saturating_sub(1))
+        if kind is Some(found) and *found == ArgKind.Type { continue }
+        _ = cx.value(arg, Expect.infer())?
+    }
+    Ok()
+}
+
+// `@compile_error` and `@compile_warning`: allowed in run-time code, where they are reported.
+fn is_message(builtin: Builtin) bool { builtin == .CompileError or builtin == .CompileWarning }
+
+// Whether the code being checked runs at compile time: a region or constant, or a generic's
+// definition check (its instances decide).
+fn compile_time(cx: &Cx) bool { cx.in_region() or not (cx.mode() is .Code) }
+
+// A builtin that is not `@field`.
+fn other_value(@noescape cx: &mut Cx, at: Node, row: &BuiltinRow, args: []Node) Stop!NodeId {
+    match row.builtin {
+        .InComptime => in_comptime(cx, at),
+        .CompileError | .CompileWarning => message(cx, at, row, args),
+        .TagOf => tag_of(cx, at, row, args),
+        .PayloadOf => payload_of(cx, at, row, args),
+        .BitCast => bit_cast(cx, at, row, args),
+        .ComptimeAlloc => comptime_alloc(cx, at, args),
+        .ComptimeFree => comptime_free(cx, at, args),
+        .ComptimeSlice => comptime_slice(cx, at, args),
+        .This | .TypeOf | .Call | .CallerSpan | .CompileErrorAt => {
+            check_loosely(cx, args)?
+            Err(cx.unimplemented("builtins that take or give types and spans as values"))
+        },
+        .Field | .EmbedFile | .EmbedDir | .AssertFree | .SetEvalQuota => {
+            Err(cx.ctx().bug("body: a builtin call that `open` did not route"))
+        },
+    }
+}
+
+fn in_comptime(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    if cx.in_region() or cx.mode() is .Const {
+        let host = cx.host()
+        let value = host.pool.intern_value(cx.ctx(), host.decls, .Bool(true))?
+        return cx.node(BOOL, at, .Const(Const { value, decl: None }))
+    }
+    builtin_node(cx, at, BOOL, .InComptime, &[])
+}
+
+// `@compile_error("m")` and `@compile_warning("m")`.
+fn message(@noescape cx: &mut Cx, at: Node, row: &BuiltinRow, args: []Node) Stop!NodeId {
+    let arg = nth(cx, args, 0)?
+    if cx.source().syntax.kind(arg) != .StrLit {
+        return Err(cx.unimplemented("a computed compile-time message"))
+    }
+    defer var bytes = List(u8).init(cx.scratch())
+    if not plain_string(cx, arg, &mut bytes)? { return cx.error_node(at) }
+    let text = cx.value(arg, Expect.infer())?
+    let is_error = row.builtin == .CompileError
+    if not cx.mode().is_template() {
+        let report = if is_error {
+            Report {
+                code: .UserCompileError,
+                at: cx.pos(at),
+                label: "`@compile_error` evaluated here",
+                message: copied(cx.scratch(), bytes.as_slice()),
+                help: Some(
+                    "the message comes from a `@compile_error` in the code being checked: change the code it names, or the arguments of the call that reached it"
+                )
+            }
+        } else {
+            Report {
+                code: .UserCompileWarning,
+                at: cx.pos(at),
+                label: "`@compile_warning` evaluated here",
+                message: copied(cx.scratch(), bytes.as_slice()),
+                help: Some(
+                    "fix what the warning describes, or remove the `@compile_warning` call once it no longer applies"
+                )
+            }
+        }
+        report.send(cx)
+        if is_error { return cx.error_node(at) }
+    }
+    let ty = if is_error { NEVER } else { VOID }
+    builtin_node(cx, at, ty, row.builtin, &[text])
+}
+
+// `@field(x, "name")`: the field `x.name`.
+fn field_of(@noescape cx: &mut Cx, at: Node, args: []Node, access: Access) Stop!Projected {
+    let named = nth(cx, args, 1)?
+    let base = nth(cx, args, 0)?
+    let tok = cx.source().syntax.main_token(named)
+    if cx.source().syntax.kind(named) != .StrLit {
+        if cx.local_of(named) is Some(_) {
+            report_runtime_value(cx, named)?
+            return Ok(.Value(cx.error_node(at)?))
+        }
+        return Err(cx.unimplemented("a computed field name"))
+    }
+    defer var bytes = List(u8).init(cx.scratch())
+    if not plain_string(cx, named, &mut bytes)? { return Ok(.Value(cx.error_node(at)?)) }
+    let text = copied(cx.scratch(), bytes.as_slice())
+    let sym = cx.ctx().symbols.intern(text)?
+    named_field(cx, at, base, FieldName { tok, text, sym }, access)
+}
