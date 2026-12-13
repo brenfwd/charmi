@@ -70,50 +70,123 @@ fn two_blocks(l: &mut Lowerer, n: NodeId, r: Receiver) Deep!(BlockPair, BlockId)
     Ok((BlockPair { first, second }, join))
 }
 
+// Opens `block`, the arm of case `case` of the receiver `r`, and gives the payload of the case.
+fn open_arm(l: &mut Lowerer, n: NodeId, r: Receiver, block: BlockId, case: u32) Deep!Operand {
+    l.open(block)?
+    kit.payload_value(l, n, r.of, r.ty, case)
+}
+
+// Opens `block`, the arm of a case without a payload to use: the receiver is destructured.
+fn open_empty(l: &mut Lowerer, n: NodeId, r: Receiver, block: BlockId) Deep!void {
+    l.open(block)?
+    inline.destructure(l, r.of, r.ty, n)
+}
+
+// Ends an arm that read its payload: the receiver is destructured and control goes to `join`.
+fn leave(l: &mut Lowerer, n: NodeId, r: Receiver, join: BlockId) Deep!void {
+    inline.destructure(l, r.of, r.ty, n)?
+    Ok(l.goto(join, None)?)
+}
+
+// Ends the last arm and opens `join`.
+fn finish(l: &mut Lowerer, join: BlockId) Deep!void {
+    l.goto(join, None)?
+    Ok(l.open(join)?)
+}
+
+// A function value applied to a payload, and the type of its result.
+const Apply = struct {
+    callee: Callee,
+    result: TypeId,
+}
+
+// One arm of a method that writes a case of its result: where, and which cases.
+const Arm = struct {
+    block: BlockId,
+    join: BlockId,
+    at: PlaceId,
+    result: TypeId,
+    from: u32,
+    to: u32,
+}
+
+// A two-case method in progress: the receiver, the evaluated arguments, the result and its type,
+// and the blocks of the two cases and the join.
+const Method = struct {
+    r: Receiver,
+    evaluated: []Evaluated,
+    at: PlaceId,
+    result: TypeId,
+    first: BlockId,
+    second: BlockId,
+    join: BlockId,
+
+    // The arm in `block` that carries case `from` of the receiver to case `to` of the result.
+    fn arm(self: &Method, block: BlockId, from: u32, to: u32) Arm {
+        Arm { block, join: self.join, at: self.at, result: self.result, from, to }
+    }
+}
+
+// Evaluates the arguments of a method that writes `dst` and switches on its receiver.
+fn begin(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!Method {
+    let (r, evaluated) = evaluate(l, args)?
+    let at = expr.dst_place(l, n, dst)?
+    let (blocks, join) = two_blocks(l, n, r)?
+    Ok(Method {
+        r,
+        evaluated,
+        at,
+        result: l.tree.ty(n),
+        first: blocks.first,
+        second: blocks.second,
+        join,
+    })
+}
+
+// `begin`, and the value of the second argument (the function or the error).
+fn begin_with_argument(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!(
+    Method,
+    Operand,
+) {
+    let m = begin(l, n, args, dst)?
+    let argument = kit.value_at(l, m.evaluated, 1)?
+    Ok((m, argument))
+}
+
+// Lowers `arm`: the payload of case `arm.from` of the receiver, passed through `apply` when given,
+// written as case `arm.to` of the result.
+fn carry(l: &mut Lowerer, n: NodeId, r: Receiver, arm: Arm, apply: ?Apply) Deep!void {
+    var value = open_arm(l, n, r, arm.block, arm.from)?
+    if apply is Some(f) { value = kit.call_value(l, n, f.callee, l.one(value)?, f.result)? }
+    kit.build_case(l, n, arm.at, arm.result, arm.to, value)?
+    leave(l, n, r, arm.join)
+}
+
+// The second arm of a method that writes `value` as case `case` of the result, then joins.
+fn otherwise(l: &mut Lowerer, n: NodeId, m: &Method, case: u32, value: Operand) Deep!void {
+    open_empty(l, n, m.r, m.second)?
+    kit.build_case(l, n, m.at, m.result, case, value)?
+    finish(l, m.join)
+}
+
 /// `o.map(f)`.
 pub fn option_map(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
-    let (r, evaluated) = evaluate(l, args)?
-    let f = kit.value_at(l, evaluated, 1)?
-    let at = expr.dst_place(l, n, dst)?
-    let result = l.tree.ty(n)
-    let (blocks, join) = two_blocks(l, n, r)?
-    l.open(blocks.first)?
-    let x = kit.payload_value(l, n, r.of, r.ty, SOME_CASE)?
-    let mapped = kit.call_value(l, n, .Indirect(f), l.one(x)?, kit.option_payload(l, result)?)?
-    kit.build_case(l, n, at, result, SOME_CASE, mapped)?
-    inline.destructure(l, r.of, r.ty, n)?
-    l.goto(join, None)?
-    l.open(blocks.second)?
-    inline.destructure(l, r.of, r.ty, n)?
-    kit.build_case(l, n, at, result, NONE_CASE, Operand.Const(l.void_value()?))?
-    l.goto(join, None)?
-    l.open(join)?
-    Ok()
+    let (m, f) = begin_with_argument(l, n, args, dst)?
+    let apply = Apply { callee: .Indirect(f), result: kit.option_payload(l, m.result)? }
+    carry(l, n, m.r, m.arm(m.first, SOME_CASE, SOME_CASE), Some(apply))?
+    otherwise(l, n, &m, NONE_CASE, Operand.Const(l.void_value()?))
 }
 
 /// `o.ok_or(e)`, `o.ok_or_else(f)`.
 pub fn option_ok_or(l: &mut Lowerer, n: NodeId, args: []NodeId, lazy: bool, dst: Dst) Deep!void {
-    let (r, evaluated) = evaluate(l, args)?
-    let other = kit.value_at(l, evaluated, 1)?
-    let at = expr.dst_place(l, n, dst)?
-    let result = l.tree.ty(n)
-    let (blocks, join) = two_blocks(l, n, r)?
-    l.open(blocks.first)?
-    let x = kit.payload_value(l, n, r.of, r.ty, SOME_CASE)?
-    kit.build_case(l, n, at, result, OK_CASE, x)?
-    inline.destructure(l, r.of, r.ty, n)?
-    l.goto(join, None)?
-    l.open(blocks.second)?
-    inline.destructure(l, r.of, r.ty, n)?
+    let (m, other) = begin_with_argument(l, n, args, dst)?
+    carry(l, n, m.r, m.arm(m.first, SOME_CASE, OK_CASE), None)?
     let error = if lazy {
-        kit.call_value(l, n, .Indirect(other), &[], result_sides(l, result)?.1)?
+        kit.call_value(l, n, .Indirect(other), &[], result_sides(l, m.result)?.1)?
     } else {
         other
     }
-    kit.build_case(l, n, at, result, ERR_CASE, error)?
-    l.goto(join, None)?
-    l.open(join)?
-    Ok()
+    otherwise(l, n, &m, ERR_CASE, error)
 }
 
 /// `o.consume(f)`.
@@ -121,41 +194,31 @@ pub fn option_consume(l: &mut Lowerer, n: NodeId, args: []NodeId) Deep!void {
     let (r, evaluated) = evaluate(l, args)?
     let f = kit.value_at(l, evaluated, 1)?
     let (blocks, join) = two_blocks(l, n, r)?
-    l.open(blocks.first)?
-    let x = kit.payload_value(l, n, r.of, r.ty, SOME_CASE)?
+    let x = open_arm(l, n, r, blocks.first, SOME_CASE)?
     _ = kit.call_value(l, n, .Indirect(f), l.one(x)?, VOID)?
-    inline.destructure(l, r.of, r.ty, n)?
-    l.goto(join, None)?
-    l.open(blocks.second)?
-    inline.destructure(l, r.of, r.ty, n)?
-    l.goto(join, None)?
-    l.open(join)?
-    Ok()
+    leave(l, n, r, join)?
+    open_empty(l, n, r, blocks.second)?
+    finish(l, join)
 }
 
 /// `r.map(f)` (`mapped` is `OK_CASE`) or `r.map_err(f)` (`ERR_CASE`).
 pub fn result_map(l: &mut Lowerer, n: NodeId, args: []NodeId, mapped: u32, dst: Dst) Deep!void {
-    let (r, evaluated) = evaluate(l, args)?
-    let f = kit.value_at(l, evaluated, 1)?
-    let at = expr.dst_place(l, n, dst)?
-    let result = l.tree.ty(n)
-    let (ok_type, err_type) = result_sides(l, result)?
-    let (blocks, join) = two_blocks(l, n, r)?
+    let (m, f) = begin_with_argument(l, n, args, dst)?
+    let (ok_type, err_type) = result_sides(l, m.result)?
     for case in [OK_CASE, ERR_CASE] {
         let (block, side_type) = if case == OK_CASE {
-            (blocks.first, ok_type)
+            (m.first, ok_type)
         } else {
-            (blocks.second, err_type)
+            (m.second, err_type)
         }
-        l.open(block)?
-        var value = kit.payload_value(l, n, r.of, r.ty, case)?
-        if case == mapped { value = kit.call_value(l, n, .Indirect(f), l.one(value)?, side_type)? }
-        kit.build_case(l, n, at, result, case, value)?
-        inline.destructure(l, r.of, r.ty, n)?
-        l.goto(join, None)?
+        let apply = if case == mapped {
+            Some(Apply { callee: .Indirect(f), result: side_type })
+        } else {
+            None
+        }
+        carry(l, n, m.r, m.arm(block, case, case), apply)?
     }
-    l.open(join)?
-    Ok()
+    Ok(l.open(m.join)?)
 }
 
 /// `r.or_dispose()`: `args` are the receiver and, for a linear hand-back part, its deinit.
@@ -172,33 +235,24 @@ pub fn or_else_back(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!v
 // The result of a hand-back with the part taken back handed to the second argument: the function
 // of `or_else_back`, the deinit callee of `or_dispose`, or, for a free part, nothing.
 fn hand_back(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
-    let (r, evaluated) = evaluate(l, args)?
+    let m = begin(l, n, args, dst)?
     let callee = if args.len > 1 {
-        Some(callee_of(l, kit.value_at(l, evaluated, 1)?))
+        Some(callee_of(l, kit.value_at(l, m.evaluated, 1)?))
     } else {
         None
     }
-    let at = expr.dst_place(l, n, dst)?
-    let result = l.tree.ty(n)
-    let (blocks, join) = two_blocks(l, n, r)?
-    l.open(blocks.first)?
-    let x = kit.payload_value(l, n, r.of, r.ty, OK_CASE)?
-    kit.build_case(l, n, at, result, OK_CASE, x)?
-    inline.destructure(l, r.of, r.ty, n)?
-    l.goto(join, None)?
-    l.open(blocks.second)?
-    let error = err_part(l, r, 0)?
-    let held = err_part(l, r, 1)?
+    carry(l, n, m.r, m.arm(m.first, OK_CASE, OK_CASE), None)?
+    l.open(m.second)?
+    let error = err_part(l, m.r, 0)?
+    let held = err_part(l, m.r, 1)?
     if callee is Some(function) {
         _ = kit.call_value(l, n, function, l.one(held)?, VOID)?
-    } else if l.types.is_linear(l.ctx, err_type(l, r, 1)?)? {
+    } else if l.types.is_linear(l.ctx, err_type(l, m.r, 1)?)? {
         return Err(l.bug("lower: or_dispose of a linear part without its deinit"))
     }
-    kit.build_case(l, n, at, result, ERR_CASE, error)?
-    inline.destructure(l, r.of, r.ty, n)?
-    l.goto(join, None)?
-    l.open(join)?
-    Ok()
+    kit.build_case(l, n, m.at, m.result, ERR_CASE, error)?
+    leave(l, n, m.r, m.join)?
+    Ok(l.open(m.join)?)
 }
 
 // The type of part `index` of the hand-back's `Err` payload.

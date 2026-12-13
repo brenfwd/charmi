@@ -99,6 +99,13 @@ fn statement(b: &mut Builder, i: u32, a: LocalId, x: LocalId, previous: LocalId)
     Ok((b.node(VOID, Origin.made(), .Let(Let { local: sum, init: added }))?, sum))
 }
 
+// The block of `stmts` whose tail reads `result`.
+fn body_block(b: &mut Builder, stmts: &List(NodeId), result: LocalId) Stop!NodeId {
+    let tail = read(b, result)?
+    let block = Block { stmts: stmts.as_slice(), tail: Some(tail), is_unsafe: false }
+    b.node(I32, Origin.made(), .Block(block))
+}
+
 /// The generated tree of `statements` statements, and the number of its nodes.
 pub fn generated(kit: &Kit, ctx: &Ctx, alloc: Allocator, statements: u32) Stop!(Tree, u32) {
     var b = Builder.init(ctx, alloc, false)?
@@ -112,9 +119,7 @@ pub fn generated(kit: &Kit, ctx: &Ctx, alloc: Allocator, statements: u32) Stop!(
         stmts.push(made)?
         previous = last
     }
-    let tail = read(&mut b, previous)?
-    let block = Block { stmts: stmts.as_slice(), tail: Some(tail), is_unsafe: false }
-    let root = b.node(I32, Origin.made(), .Block(block))?
+    let root = body_block(&mut b, &stmts, previous)?
     let params: []Param = &[Param { ty: I32, escape: .May }, Param { ty: I32, escape: .May }]
     let name = function(kit, ctx, "app.m::generated", params, I32)?
     let count = b.tree().node_ids().len
@@ -195,9 +200,7 @@ pub fn with_exits(kit: &Kit, ctx: &Ctx, alloc: Allocator, defers: u32, exits: u3
         stmts.push(armed)?
     }
     for k in 0..exits { stmts.push(early_return(kit, ctx, &mut b, c, k)?)? }
-    let tail = read(&mut b, c)?
-    let block = Block { stmts: stmts.as_slice(), tail: Some(tail), is_unsafe: false }
-    let root = b.node(I32, Origin.made(), .Block(block))?
+    let root = body_block(&mut b, &stmts, c)?
     let params: []Param = &[Param { ty: I32, escape: .May }]
     let name = function(kit, ctx, "app.m::exits", params, I32)?
     b.finish(Body { name, params: Run(LocalId).init(c, 1), result: I32, root, closure: None })
@@ -221,54 +224,83 @@ fn lower_once(kit: &Kit, scratch: &mut Scratch, tree: &Tree, types: &Types) usiz
     made
 }
 
-test "each of 3 defers has its group at each of 5 exits" (alloc: Allocator) {
+// Runs `body(kit, types)` with the `Types` of `kit` over a fresh set of definitions.
+fn with_types(alloc: Allocator, kit: &Kit, comptime F: type, body: F) !void {
+    var run = body
+    defer var defs = Defs.init(alloc)
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
+    run(&types)?
+    Ok()
+}
+
+// Runs `body(&kit, &tree, &types)` on the `with_exits` tree of `defers` and `exits`.
+fn with_exits_tree(alloc: Allocator, defers: u32, exits: u32, comptime F: type, body: F) !void {
+    var run = body
     defer var kit = Kit.init(alloc)?
     let built = kit.ctx()
     defer _ = built.finish()
-    let tree = with_exits(&kit, &built, alloc, 3, 4)?
+    let tree = with_exits(&kit, &built, alloc, defers, exits)?
     defer tree.deinit()
-    defer var defs = Defs.init(alloc)
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    let input = Input { attrs: Attrs.plain(), sources: &[], sets: &[] }
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    let lowered = lower(&ctx, &tree, &types, &input)?
-    defer lowered.deinit()
-    var markers: usize = 0
-    for function in lowered.functions.as_slice() {
-        for id in function.insts().iter() {
-            if function.inst(id) is .Deferred(_) { markers += 1 }
+    let (kit_ref, tree_ref) = (&kit, &tree)
+    with_types(alloc, kit_ref, fn |run, kit_ref, tree_ref| (types: &Types) !void {
+        run(kit_ref, tree_ref, types)?
+    })?
+    Ok()
+}
+
+test "each of 3 defers has its group at each of 5 exits" (alloc: Allocator) {
+    with_exits_tree(alloc, 3, 4, fn (kit: &Kit, tree: &Tree, types: &Types) !void {
+        let input = Input { attrs: Attrs.plain(), sources: &[], sets: &[] }
+        let ctx = kit.ctx()
+        defer _ = ctx.finish()
+        let lowered = lower(&ctx, tree, types, &input)?
+        defer lowered.deinit()
+        var markers: usize = 0
+        for function in lowered.functions.as_slice() {
+            for id in function.insts().iter() {
+                if function.inst(id) is .Deferred(_) { markers += 1 }
+            }
         }
-    }
-    testing.expect_eq(15usize, markers)?
+        testing.expect_eq(15usize, markers)?
+    })?
+}
+
+// Runs `body(kit, tree, types, &mut scratch)` on the `with_exits` tree of `defers` and `exits`,
+// after printing the instructions one lowering makes.
+fn with_exits_scratch(env: &Env, defers: u32, exits: u32, comptime F: type, body: F) !void {
+    var run = body
+    let alloc = env.allocator()
+    with_exits_tree(alloc, defers, exits, fn |env, alloc, run| (
+        kit: &Kit,
+        tree: &Tree,
+        types: &Types,
+    ) !void {
+        defer var scratch = Scratch.init(alloc)?
+        env.eprintln("instructions: {}", lower_once(kit, &mut scratch, tree, types))
+        run(kit, tree, types, &mut scratch)?
+    })?
 }
 
 bench "lower 10 defers at 101 exits" (env: &Env) {
-    let alloc = env.allocator()
-    defer var kit = Kit.init(alloc)?
-    let built = kit.ctx()
-    defer _ = built.finish()
-    let tree = with_exits(&kit, &built, alloc, 10, 100)?
-    defer tree.deinit()
-    defer var defs = Defs.init(alloc)
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    defer var scratch = Scratch.init(alloc)?
-    env.eprintln("instructions: {}", lower_once(&kit, &mut scratch, &tree, &types))
-    measure { _ = bench.keep(lower_once(&kit, &mut scratch, &tree, &types)) }
+    with_exits_scratch(env, 10, 100, fn (
+        kit: &Kit,
+        tree: &Tree,
+        types: &Types,
+        scratch: &mut Scratch,
+    ) !void {
+        measure { _ = bench.keep(lower_once(kit, scratch, tree, types)) }
+    })?
 }
 
 bench "lower 20 defers at 201 exits: four times the groups" (env: &Env) {
-    let alloc = env.allocator()
-    defer var kit = Kit.init(alloc)?
-    let built = kit.ctx()
-    defer _ = built.finish()
-    let tree = with_exits(&kit, &built, alloc, 20, 200)?
-    defer tree.deinit()
-    defer var defs = Defs.init(alloc)
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    defer var scratch = Scratch.init(alloc)?
-    env.eprintln("instructions: {}", lower_once(&kit, &mut scratch, &tree, &types))
-    measure { _ = bench.keep(lower_once(&kit, &mut scratch, &tree, &types)) }
+    with_exits_scratch(env, 20, 200, fn (
+        kit: &Kit,
+        tree: &Tree,
+        types: &Types,
+        scratch: &mut Scratch,
+    ) !void {
+        measure { _ = bench.keep(lower_once(kit, scratch, tree, types)) }
+    })?
 }
 
 bench "lower 10,000 nodes" (env: &Env) {
@@ -279,22 +311,23 @@ bench "lower 10,000 nodes" (env: &Env) {
     let (tree, count) = generated(&kit, &built, alloc, STATEMENTS)?
     defer tree.deinit()
     env.eprintln("tree: {} nodes", count)
-    defer var defs = Defs.init(alloc)
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
-    let input = Input { attrs: Attrs.plain(), sources: &[], sets: &[] }
-    defer var scratch = Scratch.init(alloc)?
-    measure {
-        let ctx = Ctx.init(&scratch, &kit.symbols, &kit.cancelled)
-        let functions = match lower(&ctx, &tree, &types, &input) {
-            Ok(lowered) => {
-                let count = lowered.functions.len()
-                lowered.deinit()
-                count
-            },
-            Err(_) => 0,
+    let (kit_ref, tree_ref) = (&kit, &tree)
+    with_types(alloc, kit_ref, fn |alloc, kit_ref, tree_ref| (types: &Types) !void {
+        defer var scratch = Scratch.init(alloc)?
+        let input = Input { attrs: Attrs.plain(), sources: &[], sets: &[] }
+        measure {
+            let ctx = Ctx.init(&scratch, &kit_ref.symbols, &kit_ref.cancelled)
+            let functions = match lower(&ctx, tree_ref, types, &input) {
+                Ok(lowered) => {
+                    let count = lowered.functions.len()
+                    lowered.deinit()
+                    count
+                },
+                Err(_) => 0,
+            }
+            _ = ctx.finish()
+            _ = bench.keep(functions)
+            scratch.reset()
         }
-        _ = ctx.finish()
-        _ = bench.keep(functions)
-        scratch.reset()
-    }
+    })?
 }
