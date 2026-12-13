@@ -25,6 +25,7 @@ import sema.ctx.cx.Cx
 import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
 import sema.ctx.expect.Why
+import sema.ctx.frames.Binding
 import sema.pattern.check.Checked
 import sema.pattern.check.check_name
 import sema.pattern.check.check_pattern
@@ -49,10 +50,15 @@ import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
 import sema.tt.ids.PatId
 import sema.tt.node.Arm
+import sema.tt.node.Block
 import sema.tt.node.Both
+import sema.tt.node.Let
 import sema.tt.node.LetPat
+import sema.tt.node.Load
 import sema.tt.node.Match
+import sema.tt.node.Payload
 import sema.tt.node.Test
+import sema.tt.node.Use
 import sema.tt.pat.CasePat
 import sema.tt.pat.Pat
 import sema.tt.tree.Local
@@ -65,6 +71,7 @@ import types.key.BOOL
 import types.key.COMPTIME_FLOAT
 import types.key.COMPTIME_INT
 import types.key.ERROR
+import types.key.ERR_CASE
 import types.key.F64
 import types.key.I32
 import types.key.NEVER
@@ -512,7 +519,8 @@ const LetParts = struct {
     value: Node,
     ty: ?Node,
     is_var: bool,
-    // The `else` block and the name between its bars.
+    // The `else` node, its block and the name between its bars.
+    otherwise: ?Node,
     block: ?Node,
     capture: ?Tok,
 }
@@ -525,6 +533,7 @@ fn let_parts(cx: &Cx, at: Node) ?LetParts {
         value: view.value()?,
         ty: view.ty(),
         is_var: view.is_var(),
+        otherwise: if otherwise is Some(written) { Some(written.node) } else { None },
         block: if otherwise is Some(written) { written.block() } else { None },
         capture: if otherwise is Some(written) { written.capture() } else { None },
     })
@@ -540,9 +549,12 @@ pub fn let_pattern(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
     let need = if has_else { Need.Nothing } else { Need.Irrefutable }
     cover(cx, at, subject.ty, &[checked.pat], &[parts.pat], need)?
     let decision = decide(cx, at, subject, &[checked.pat])?
-    let block = match parts.block {
-        Some(written) => Some(else_block(cx, written, parts.capture)?),
-        None => None,
+    let (block, other) = match parts.block {
+        Some(written) => {
+            let made = else_part(cx, parts, written, subject)?
+            (Some(made.block), made.other)
+        },
+        None => (None, None),
     }
     cx.node(VOID, at, .LetPat(LetPat {
         scrutinee: subject.scrutinee,
@@ -550,7 +562,7 @@ pub fn let_pattern(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
         pat: checked.pat,
         decision,
         otherwise: block,
-        other: None
+        other
     }))
 }
 
@@ -558,8 +570,7 @@ pub fn let_pattern(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
 // unwraps it (spec 2, "`let .. else`"): it is the pattern `Some(x)` or `Ok(x)`.
 fn let_checked(@noescape cx: &mut Cx, parts: LetParts, ty: TypeId) Stop!Checked {
     let kind = cx.source().syntax.kind(parts.pat)
-    let plain = kind == .Name or kind == .Underscore
-    if parts.block is None or not plain { return check_pattern(cx, parts.pat, ty, .Move) }
+    if not unwraps(cx, parts, ty) { return check_pattern(cx, parts.pat, ty, .Move) }
     let (case, inner) = match cx.pool().type_key(ty) {
         .Option(inner) => (SOME_CASE, inner),
         .ErrorUnion(pair) => (OK_CASE, pair.ok),
@@ -575,9 +586,73 @@ fn let_checked(@noescape cx: &mut Cx, parts: LetParts, ty: TypeId) Stop!Checked 
     Ok(Checked { pat: wrapped, binds: part.binds })
 }
 
+// Whether the `let` unwraps an option or a result: one name, or `_`, with an `else`.
+fn unwraps(cx: &Cx, parts: LetParts, ty: TypeId) bool {
+    let kind = cx.source().syntax.kind(parts.pat)
+    if parts.block is None or not (kind == .Name or kind == .Underscore) { return false }
+    cx.pool().type_key(ty) is .Option(_) or cx.pool().type_key(ty) is .ErrorUnion(_)
+}
+
+// The checked `else` of a `let`: its block, and the local that holds the value that did not match.
+const Else = struct {
+    block: NodeId,
+    other: ?LocalId,
+}
+
+// The `else` of a `let`, with the name between its bars bound (spec 2, "`let .. else`"): the error
+// of an unwrapped result, the whole value that did not match for any other pattern.
+fn else_part(@noescape cx: &mut Cx, parts: LetParts, block_at: Node, subject: Subject) Stop!Else {
+    let (Some(tok), Some(else_at)) = (parts.capture, parts.otherwise) else {
+        return Ok(Else { block: else_block(cx, block_at)?, other: None })
+    }
+    if not unwraps(cx, parts, subject.ty) {
+        let other = capture_local(cx, else_at, tok, subject.ty)?
+        return Ok(Else { block: else_block(cx, block_at)?, other: Some(other) })
+    }
+    let .ErrorUnion(sides) = cx.pool().type_key(subject.ty) else {
+        capture_binds_nothing(cx, tok)?
+        return Ok(Else { block: else_block(cx, block_at)?, other: None })
+    }
+    let held = cx.local(Local {
+        name: None,
+        ty: subject.ty,
+        syntax: cx.origin(else_at).syntax,
+        source: cx.origin(else_at).source,
+        kind: LocalKind.Hidden,
+        mutable: false,
+    })?
+    let error = capture_local(cx, else_at, tok, sides.err)?
+    let base = cx.made(subject.ty, .Local(held))?
+    let place = cx.made(sides.err, .Payload(Payload { base, variant: ERR_CASE, index: 0 }))?
+    let mode = if cx.is_copyable(sides.err)? { Use.Copy } else { Use.Move }
+    let read = cx.made(sides.err, .Load(Load { place, mode }))?
+    let binding = cx.made(VOID, .Let(Let { local: error, init: read }))?
+    let block = else_block(cx, block_at)?
+    let wrapped = Block { stmts: &[binding, block], tail: None, is_unsafe: false }
+    Ok(Else { block: cx.made(cx.tree().ty(block), .Block(wrapped))?, other: Some(held) })
+}
+
+// The local the name `tok` between the bars of the `else` at `else_at` is bound to.
+fn capture_local(@noescape cx: &mut Cx, else_at: Node, tok: Tok, ty: TypeId) Stop!LocalId {
+    let Some(declared) = cx.declared(else_at) else {
+        return Err(cx.ctx().bug("pattern: an `else` capture the index did not declare"))
+    }
+    let origin = cx.origin(else_at)
+    let name = cx.ctx().symbols.intern(cx.source().syntax.token_text(tok))?
+    let local = cx.local(Local {
+        name: Some(name),
+        ty,
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: LocalKind.Named,
+        mutable: false,
+    })?
+    cx.bind(declared, Binding.Local(local))?
+    Ok(local)
+}
+
 // The `else` block of a `let`, which must not finish (T0205).
-fn else_block(@noescape cx: &mut Cx, block_at: Node, capture: ?Tok) Stop!NodeId {
-    if capture is Some(tok) { capture_binds_nothing(cx, tok)? }
+fn else_block(@noescape cx: &mut Cx, block_at: Node) Stop!NodeId {
     let block = cx.block(block_at, Expect.infer())?
     let ty = cx.tree().ty(block)
     if ty != NEVER and ty != ERROR { can_finish(cx, block_at)? }

@@ -1,0 +1,239 @@
+// sema.errset.construct: the constructors of options and results: `Some(x)`, `None`, `Ok(x)`,
+// `Ok()`, `Err(e)`.
+//
+// Exports, each imported by name (`import sema.errset.construct.construct`): `construct`.
+//
+// The expected type names the type being built: `Some` and `None` need a `?T`, `Ok` and `Err` an
+// `E!T`, found through the options around it (`?E!T` takes `Ok(x)` and converts the result, as any
+// `T` to `?T`).  `Some(x)` with no expected type infers `?T` from `x`; `None`, `Ok` and `Err` with
+// none are T0002.  Where an expected type does not fit, the constructor is built as far as it can
+// be and converted, which reports the mismatch.  `Ok()` is `Ok({})` for a `void` payload.  An error
+// type that is an inferred set (`!T`) is a later part of this directory.
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.errset.shape.case_node
+import sema.errset.shape.defaulted
+import sema.errset.shape.is_inferred_set
+import sema.errset.shape.option_payload
+import sema.errset.shape.result_of
+import sema.errset.shape.unit_node
+import sema.errset.words.Report
+import sema.errset.words.type_text
+import sema.tt.ids.NodeId
+import syntax.tree.Node
+import syntax.view.CallView
+import types.key.ERROR
+import types.key.ERR_CASE
+import types.key.NONE_CASE
+import types.key.OK_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.VOID
+
+// What the installed compiler suggests where a result's type is unknown.
+const RESULT_EXAMPLE: []u8 = "let r: MyError!u32 = Ok(1)"
+
+// Which constructor a name spells.
+const Ctor = enum {
+    Some,
+    None,
+    Ok,
+    Err,
+
+    // The constructor spelled `text`.
+    fn named(text: []u8) ?Ctor {
+        if text == "Some" { return Some(.Some) }
+        if text == "None" { return Some(.None) }
+        if text == "Ok" { return Some(.Ok) }
+        if text == "Err" { return Some(.Err) }
+        None
+    }
+
+    // The name as written.
+    fn name(self: &Ctor) []u8 {
+        match *self {
+            .Some => "Some",
+            .None => "None",
+            .Ok => "Ok",
+            .Err => "Err",
+        }
+    }
+
+    // How a mismatch spells a value of this constructor.
+    fn found(self: &Ctor) []u8 {
+        match *self {
+            .Some => "`Some(...)` (a value of `?T`)",
+            .None => "`None` (a value of `?T`)",
+            .Ok => "`Ok(...)` (a value of `E!T`)",
+            .Err => "`Err(...)` (a value of `E!T`)",
+        }
+    }
+}
+
+/// The constructor at `at`: a call `Some(x)`, `Ok(x)`, `Ok()`, `Err(e)`, or the name `None`,
+/// where the name resolves to the built-in; converted to `want`.
+pub fn construct(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let call = if syn.kind(at) == .Call { CallView.from(syn, at) } else { None }
+    let name_at = if call is Some(view) { view.callee() ?? at } else { at }
+    let Some(ctor) = Ctor.named(syn.token_text(syn.main_token(name_at))) else {
+        return Err(cx.unimplemented("a built-in constructor of this name"))
+    }
+    if call is None and ctor != .None {
+        return Err(cx.unimplemented("a built-in constructor named as a function"))
+    }
+    defer var args = List(Node).init(cx.scratch())
+    if call is Some(view) {
+        for each in view.args() { args.push(each)? }
+    }
+    if want.ty == Some(ERROR) {
+        for each in args.as_slice() { _ = cx.infer(each)? }
+        return cx.error_node(at)
+    }
+    let made = match ctor {
+        .Some => some(cx, at, args.as_slice(), want)?,
+        .None => none(cx, at, want, call is Some(_))?,
+        .Ok | .Err => result_case(cx, at, ctor, args.as_slice(), want)?,
+    }
+    cx.convert(made, want)
+}
+
+// The type among `want` and the options around it that has the shape the constructor builds.
+fn target(cx: &Cx, want: Expect, wants_result: bool) ?TypeId {
+    var ty = want.ty ?? return None
+    loop {
+        let key = cx.pool().type_key(ty)
+        if wants_result and key is .ErrorUnion(_) { return Some(ty) }
+        match key {
+            .Option(inner) => {
+                if not wants_result { return Some(ty) }
+                ty = inner
+            },
+            _ => return None,
+        }
+    }
+}
+
+// `Some(x)`.
+fn some(@noescape cx: &mut Cx, at: Node, args: []Node, want: Expect) Stop!NodeId {
+    let known = target(cx, want, false)
+    let inner = if known is Some(ty) { option_payload(cx, ty) } else { None }
+    if args.len != 1 {
+        report_count(cx, at, .Some, inner, args.len)?
+        for each in args { _ = cx.infer(each)? }
+        return cx.error_node(at)
+    }
+    if inner is Some(payload) and known is Some(ty) {
+        let value = cx.value(args[0], Expect.init(payload, Why.rule(.Payload)))?
+        if cx.tree().ty(value) == ERROR { return cx.error_node(at) }
+        return case_node(cx, ty, Some(at), SOME_CASE, Some(value))
+    }
+    let value = defaulted(cx, cx.infer(args[0])?)?
+    let ty = cx.tree().ty(value)
+    if ty == ERROR { return cx.error_node(at) }
+    case_node(cx, cx.pool().option_of(ty)?, Some(at), SOME_CASE, Some(value))
+}
+
+// `None`.
+fn none(@noescape cx: &mut Cx, at: Node, want: Expect, is_call: bool) Stop!NodeId {
+    if is_call { return Err(cx.unimplemented("`None` called")) }
+    let Some(ty) = target(cx, want, false) else {
+        if want.ty is Some(_) { return cx.mismatch_with(at, .Text(Ctor.None.found()), want, None) }
+        report_uninferable(cx, at, "None", "let x: ?i32 = None")?
+        return cx.error_node(at)
+    }
+    case_node(cx, ty, Some(at), NONE_CASE, None)
+}
+
+// `Ok(x)`, `Ok()` and `Err(e)`.
+fn result_case(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ctor: Ctor,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let Some(ty) = target(cx, want, true) else {
+        for each in args { _ = cx.infer(each)? }
+        if want.ty is Some(_) { return cx.mismatch_with(at, .Text(ctor.found()), want, None) }
+        let spelled = fmt("{}(...)", ctor.name()).to_string(cx.scratch())
+        report_uninferable(cx, at, message_of(cx.scratch(), spelled), RESULT_EXAMPLE)?
+        return cx.error_node(at)
+    }
+    let Some(sides) = result_of(cx, ty) else { return cx.error_node(at) }
+    if ctor == .Err and is_inferred_set(cx, sides.err) {
+        return Err(cx.unimplemented("`Err` into an inferred error set"))
+    }
+    let (side, variant) = if ctor == .Ok { (sides.ok, OK_CASE) } else { (sides.err, ERR_CASE) }
+    if args.len == 0 and ctor == .Ok and side == VOID {
+        let unit = unit_node(cx, Some(at))?
+        return case_node(cx, ty, Some(at), variant, Some(unit))
+    }
+    if args.len != 1 {
+        report_count(cx, at, ctor, Some(side), args.len)?
+        for each in args { _ = cx.infer(each)? }
+        return cx.error_node(at)
+    }
+    let value = cx.value(args[0], Expect.init(side, Why.rule(.Payload)))?
+    if cx.tree().ty(value) == ERROR { return cx.error_node(at) }
+    case_node(cx, ty, Some(at), variant, Some(value))
+}
+
+// T0002: a constructor with no expected type to name its type.
+fn report_uninferable(@noescape cx: &mut Cx, at: Node, spelled: []u8, example: []u8) Stop!void {
+    let alloc = cx.scratch()
+    Report {
+        code: .TypeNotInferred,
+        at,
+        label: "type unknown",
+        message: message_of(alloc, fmt("cannot infer the type of `{}`", spelled).to_string(alloc)),
+        help: Some(message_of(alloc, fmt("give it a type, e.g. `{}`", example).to_string(alloc))),
+    }.send(cx)
+}
+
+// T0101: a constructor called with another number of values than it takes.
+fn report_count(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ctor: Ctor,
+    payload: ?TypeId,
+    given: usize,
+) Stop!void {
+    let alloc = cx.scratch()
+    let name = ctor.name()
+    let shown = type_text(cx, alloc, payload ?? ERROR)?
+    if given == 0 and payload is Some(_) {
+        let help = fmt(
+            "write `{}(value)` with a `{}` value; an empty `()` is only for a `void` payload",
+            name,
+            shown,
+        ).to_string(alloc)
+        return Report {
+            code: .WrongArgumentCount,
+            at,
+            label: "payload missing",
+            message: message_of(
+                alloc,
+                fmt("`{}` takes a payload of type `{}`", name, shown).to_string(alloc),
+            ),
+            help: Some(message_of(alloc, help)),
+        }.send(cx)
+    }
+    let message = fmt(
+        "`{}` takes one payload of type `{}`, but {} values were given",
+        name,
+        shown,
+        given,
+    ).to_string(alloc)
+    Report {
+        code: .WrongArgumentCount,
+        at,
+        label: "wrong payload",
+        message: message_of(alloc, message),
+        help: Some("pass exactly one value: `Variant(x)`"),
+    }.send(cx)
+}

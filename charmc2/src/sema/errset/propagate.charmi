@@ -1,0 +1,213 @@
+// sema.errset.propagate: `e?` and `try e`.
+//
+// Exports, each imported by name (`import sema.errset.propagate.propagate`): `propagate`.
+//
+// The operand is an `E!T` or a `?T`; the value of the node is the success payload.  On failure the
+// function returns: for an `E!T` the `Err` of the running body's `E2!U` where `E2` is `E` (a
+// payload of any other type is T0001, whose help names the `@from` or `map_err` that would fix
+// it), for a `?T` the `None` of a `?U`.  The tree says it all: a `Try` node holds the operand, the
+// local of the failure payload and the `Return` that leaves, whose value is built from that local
+// (the pending `defer`s that run at the exit are lowering's).  A body whose error set is inferred
+// (`!U`) is a later part of this directory.
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.errset.shape.body_result
+import sema.errset.shape.case_node
+import sema.errset.shape.defaulted
+import sema.errset.shape.hidden_local
+import sema.errset.shape.is_inferred_set
+import sema.errset.shape.load_local
+import sema.errset.shape.option_payload
+import sema.errset.shape.result_of
+import sema.errset.words.report_at
+import sema.errset.words.type_text
+import sema.tt.ids.NodeId
+import sema.tt.node.Try
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.ERR_CASE
+import types.key.NEVER
+import types.key.NONE_CASE
+import types.key.TypeId
+
+/// The `?` or `try` expression `at`, converted to `want`.
+pub fn propagate(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(operand_at) = syn.child(at, 0) else { return cx.error_node(at) }
+    let operand = defaulted(cx, cx.value(operand_at, Expect.infer())?)?
+    let ty = cx.tree().ty(operand)
+    if ty == ERROR { return cx.error_node(at) }
+    let made = match cx.pool().type_key(ty) {
+        .ErrorUnion(_) => propagate_error(cx, at, operand)?,
+        .Option(_) => propagate_none(cx, at, operand)?,
+        _ => {
+            report_not_propagable(cx, at, ty)?
+            return cx.error_node(at)
+        },
+    }
+    cx.convert(made, want)
+}
+
+// `e?` on an `E!T`: the `Err(e)` of the same error type leaves.
+fn propagate_error(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(operand)
+    let Some(sides) = result_of(cx, ty) else { return cx.error_node(at) }
+    let Some(result) = body_result(cx)? else {
+        return Err(cx.unimplemented("`?` in a closure whose result is not written"))
+    }
+    if result == ERROR { return cx.error_node(at) }
+    let Some(target) = result_of(cx, result) else {
+        report_cannot_leave(cx, at, sides.err, ty, result, .Error)?
+        return cx.error_node(at)
+    }
+    if is_inferred_set(cx, target.err) or is_inferred_set(cx, sides.err) {
+        return Err(cx.unimplemented("`?` into or out of an inferred error set"))
+    }
+    if target.err != sides.err {
+        report_cannot_leave(cx, at, sides.err, ty, result, .Error)?
+        return cx.error_node(at)
+    }
+    let failure = hidden_local(cx, at, sides.err)?
+    let error = load_local(cx, failure)?
+    let wrapped = case_node(cx, result, None, ERR_CASE, Some(error))?
+    let exit = cx.made(NEVER, .Return(Some(wrapped)))?
+    cx.node(sides.ok, at, .Try(Try { operand, failure: Some(failure), exit }))
+}
+
+// `o?` on a `?T`: the `None` of a `?U` leaves.
+fn propagate_none(@noescape cx: &mut Cx, at: Node, operand: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(operand)
+    let Some(payload) = option_payload(cx, ty) else { return cx.error_node(at) }
+    let Some(result) = body_result(cx)? else {
+        return Err(cx.unimplemented("`?` in a closure whose result is not written"))
+    }
+    if result == ERROR { return cx.error_node(at) }
+    if option_payload(cx, result) is None {
+        report_cannot_leave(cx, at, ty, ty, result, .None)?
+        return cx.error_node(at)
+    }
+    let none = case_node(cx, result, None, NONE_CASE, None)?
+    let exit = cx.made(NEVER, .Return(Some(none)))?
+    cx.node(payload, at, .Try(Try { operand, failure: None, exit }))
+}
+
+// What cannot leave the function.
+const Leaving = enum {
+    Error,
+    None,
+}
+
+// The name of the item whose body is checked.
+fn item_name(cx: &Cx) []u8 {
+    let .Decl(decl) = cx.item() else { return "the function" }
+    let name = cx.host().decls.segment(decl).name
+    cx.ctx().symbols.text(name)
+}
+
+// T0006: `?` on a value that is neither a result nor an option.
+fn report_not_propagable(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    report_at(
+        cx,
+        .InvalidOperandTypes,
+        cx.token_pos(cx.source().syntax.main_token(at)),
+        message_of(alloc, fmt("`{}` is not an error union or optional", shown).to_string(alloc)),
+        message_of(
+            alloc,
+            fmt("the `?` operator needs a `E!T` or `?T` value, found `{}`", shown).to_string(alloc),
+        ),
+        Some("use `?` on a `T!E` or `?T` value, or handle the plain value directly"),
+    )
+}
+
+// T0001: the failure of `operand` cannot be returned from the running body, whose result is
+// `result`.  `what` says whether it is an error or `None`; `source` is the operand's type (or, for
+// an error, the error type of it is `error`).
+fn report_cannot_leave(
+    @noescape cx: &mut Cx,
+    at: Node,
+    error: TypeId,
+    source: TypeId,
+    result: TypeId,
+    what: Leaving,
+) Stop!void {
+    let alloc = cx.scratch()
+    let name = item_name(cx)
+    let from = type_text(cx, alloc, source)?
+    let to = type_text(cx, alloc, result)?
+    let at_token = cx.token_pos(cx.source().syntax.main_token(at))
+    match what {
+        .Error => {
+            let err = type_text(cx, alloc, error)?
+            let help = error_help(cx, alloc, error, result)?
+            let text = fmt(
+                "`?` propagates the error `{}` of `{}`, but `{}` returns `{}`",
+                err,
+                from,
+                name,
+                to,
+            ).to_string(alloc)
+            report_at(
+                cx,
+                .TypeMismatch,
+                at_token,
+                "error cannot be returned here",
+                message_of(alloc, text),
+                Some(help),
+            )
+        },
+        .None => {
+            let text = fmt("`?` on `{}` returns `None`, but `{}` returns `{}`", from, name, to)
+            let help = none_help(cx, alloc, result)?
+            report_at(
+                cx,
+                .TypeMismatch,
+                at_token,
+                "`None` cannot be returned here",
+                message_of(alloc, text.to_string(alloc)),
+                Some(help),
+            )
+        },
+    }
+}
+
+// The help for an error that cannot leave a body returning `result`.
+fn error_help(@noescape cx: &mut Cx, alloc: Allocator, error: TypeId, result: TypeId) Stop![]u8 {
+    let Some(sides) = result_of(cx, result) else {
+        return Ok("the function must return `A!U`, or `!U` to infer its error set")
+    }
+    let (to, from) = (type_text(cx, alloc, sides.err)?, type_text(cx, alloc, error)?)
+    Ok(
+        message_of(
+            alloc,
+            fmt(
+                "mark a variant of `{}` with `@from({})` to lift it, or convert the error with `.map_err(..)`",
+                to,
+                from,
+            ).to_string(alloc),
+        ),
+    )
+}
+
+// The help for a `None` that cannot leave a body returning `result`.
+fn none_help(@noescape cx: &mut Cx, alloc: Allocator, result: TypeId) Stop![]u8 {
+    let Some(sides) = result_of(cx, result) else {
+        return Ok(
+            "`?` on a `?T` value needs a function that returns `?U` or an error union whose error type has a `@from(None)` variant",
+        )
+    }
+    let to = type_text(cx, alloc, sides.err)?
+    Ok(
+        message_of(
+            alloc,
+            fmt(
+                "mark one variant of `{}` with `@from(None)` (`@from(None) Internal`), or write `o.ok_or(..)?` when the absence is the error, or `?? return Err(..)`",
+                to,
+            ).to_string(alloc),
+        ),
+    )
+}
