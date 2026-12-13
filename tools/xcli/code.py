@@ -35,8 +35,10 @@ def run_code(args: list[str], top: str | None = None) -> int:
     if stale:
         print("note: compiler older than charmc/src (./x dev)", file=sys.stderr)
     try:
+        # The checkout's own `std/`, not the compiler's embedded copy (a bootstrap compiler's is older).
+        env = {**os.environ, "CHARMI_STDLIB": os.path.join(top, "std")}
         done = subprocess.run([compiler, "code", *args], cwd=top, timeout=REQUEST_SECONDS, check=False,
-                              stdout=subprocess.PIPE, text=True)
+                              stdout=subprocess.PIPE, text=True, env=env)
     except subprocess.TimeoutExpired:
         print(f"charmi code {' '.join(args)}: no answer in {REQUEST_SECONDS} s", file=sys.stderr)
         return NOT_CHECKED
