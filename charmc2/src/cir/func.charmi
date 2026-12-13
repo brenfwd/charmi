@@ -1,0 +1,1371 @@
+// cir.func: a function of CIR, its reader and its builder.
+//
+// Exports, each imported by name (`import cir.func.Function`): `Function`, `Builder`, `Refusal`,
+// `Local`, `LocalKind`, `Place`, `Span`, `Origin`, `Attrs`, `Inline`, `Site`, `Obligation`.
+//
+// A `Function` is flat arrays: locals, places with their projection runs, blocks, one 16-byte
+// record per instruction, and side arrays for what does not fit three slots (operand runs, calls,
+// switch arms).  Nobody outside this module sees the records: the reader gives every instruction
+// and terminator back as the `cir.inst` value the builder took.
+//
+// A reader passes the `&Function` as a parameter of its own.  A view struct has one lifetime for
+// all its references, so a struct that held the function beside the job's `Ctx` would keep the
+// function borrowed for as long as the session lives.
+//
+// A function is made once, by a `Builder`, and never changes.  The builder fills one block at a
+// time: `block` makes a block, `switch_to` opens an empty one when no block is open, `push`
+// appends to the open block and `end` closes it with its terminator.  It refuses what breaks a
+// rule it can see without types (`Refusal`); what needs types is the verifier's.  `finish`
+// derives the obligations of every instruction and terminator (`cir.oblige`), numbers them in
+// instruction order, then terminators in block order, and marks the locals that can live in a
+// register.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.id.Run
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.Sym
+import cir.ids.BlockId
+import cir.ids.DeferId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.ObligationId
+import cir.ids.OriginId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.inst.Aggregate
+import cir.inst.AggregateKind
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.BorrowKind
+import cir.inst.Branch
+import cir.inst.Call
+import cir.inst.Callee
+import cir.inst.CaseArm
+import cir.inst.Cast
+import cir.inst.CastKind
+import cir.inst.Deferred
+import cir.inst.Discriminant
+import cir.inst.Inst
+import cir.inst.IntArm
+import cir.inst.Intrinsic
+import cir.inst.IntrinsicOp
+import cir.inst.Len
+import cir.inst.MakeView
+import cir.inst.ObligationKind
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.inst.RawAddr
+import cir.inst.Ref
+import cir.inst.Repeat
+import cir.inst.Slice
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+import cir.inst.Terminator
+import cir.inst.Unary
+import cir.inst.UnaryOp
+import cir.inst.ViewConst
+import cir.inst.ViewUpcast
+import cir.oblige
+import cir.types.Types
+import cir.typing
+import std.hash.SipHash13
+import std.testing
+import targets.features.Features
+import types.key.CallConv
+import types.key.DynMode
+import types.key.TypeId
+import types.key.ValueId
+
+/// What a local is.
+pub const LocalKind = enum(u8) {
+    /// A parameter: parameters are the first locals.
+    Param,
+    /// The result: the local right after the parameters.
+    Result,
+    /// A variable the program names.
+    Named,
+    /// A value lowering needed a place for.
+    Temp,
+}
+
+/// A local of a function.  16 bytes.
+pub const Local = struct {
+    pub ty: TypeId,
+    /// The declaring name, for debuggers and messages.
+    pub name: ?Sym,
+    /// Where it is declared.
+    pub span: ?SpanId,
+    pub kind: LocalKind,
+    /// Declared `var`.
+    pub mutable: bool,
+    /// Its address is never taken and its type is not an aggregate: it can live in a register.
+    pub register: bool,
+}
+
+/// A place: a local and the projections applied to it, in order.
+pub const Place = struct {
+    pub local: LocalId,
+    pub path: []Projection,
+}
+
+/// A source range: byte offsets from the first byte of the function's declaration.  12 bytes.
+pub const Span = struct {
+    pub lo: u32,
+    pub hi: u32,
+    /// The macro expansion the code came from, when it came from one.
+    pub origin: ?OriginId,
+}
+
+/// One frame of macro expansion: where the macro was called and which macro it was.
+pub const Origin = struct {
+    pub call_site: SpanId,
+    pub macro_decl: DeclId,
+}
+
+/// What the program asks about inlining a function.
+pub const Inline = enum(u8) {
+    Auto,
+    Always,
+    Never,
+}
+
+/// The attributes of a function.
+pub const Attrs = struct {
+    /// Rarely called (`@cold`).
+    pub cold: bool,
+    /// An unproven `Overflow` obligation is an error, not a trap (`@no_trap`).
+    pub no_trap: bool,
+    /// The bound of `@recursive(max_depth = N)`.
+    pub recursion: ?u32,
+    /// The features of `@target_features`, beyond the build's.
+    pub features: Features,
+    pub conv: CallConv,
+    /// The symbol of `@export`.
+    pub export_name: ?Sym,
+    pub inlining: Inline,
+
+    /// No attribute, the compiler's own calling convention.
+    pub fn plain() Attrs {
+        Attrs {
+            cold: false,
+            no_trap: false,
+            recursion: None,
+            features: Features.empty(),
+            conv: .Charmi,
+            export_name: None,
+            inlining: .Auto,
+        }
+    }
+}
+
+/// Where an obligation is: an instruction, or the terminator of a block.
+pub const Site = enum {
+    Inst(InstId),
+    Term(BlockId),
+}
+
+/// One obligation.  The ones a projection makes name the place and the projection's position in
+/// its path; the ones the operation makes have no place.
+pub const Obligation = struct {
+    pub kind: ObligationKind,
+    pub at: Site,
+    pub place: ?PlaceId,
+    pub step: u32,
+}
+
+/// Why the builder refuses an instruction or a terminator.
+pub const Refusal = enum {
+    /// no block is open
+    NoOpenBlock,
+    /// a place of another function
+    ForeignPlace,
+    /// a local of another function
+    ForeignLocal,
+    /// a block of another function
+    ForeignBlock,
+    /// a `defer` of another function
+    ForeignDefer,
+    /// a span of another function
+    ForeignSpan,
+    /// the wrong number of operands for the intrinsic
+    IntrinsicArity,
+    /// a destination on an intrinsic without a result, or none on one with a result
+    IntrinsicResult,
+    /// a reserved borrow as the kind of a `Slice`
+    ReservedSlice,
+    /// a `Deferred` group inside another, or an empty one
+    DeferredGroup,
+    /// a block that ends inside a `Deferred` group
+    GroupNotClosed,
+    /// a `Deferred` group that does not end in a `Call` without a result
+    GroupTail,
+    /// a variant or field number that does not fit 16 bits, or more than 65535 switch arms
+    TooWide,
+
+    /// The rule that was broken.
+    pub fn text(self: &Refusal) []u8 {
+        match *self {
+            .NoOpenBlock => "no block is open",
+            .ForeignPlace => "a place of another function",
+            .ForeignLocal => "a local of another function",
+            .ForeignBlock => "a block of another function",
+            .ForeignDefer => "a `defer` of another function",
+            .ForeignSpan => "a span of another function",
+            .IntrinsicArity => "the wrong number of operands for the intrinsic",
+            .IntrinsicResult => "a destination that does not fit the intrinsic",
+            .ReservedSlice => "a reserved borrow as the kind of a slice",
+            .DeferredGroup => "a deferred group inside another, or an empty one",
+            .GroupNotClosed => "a block that ends inside a deferred group",
+            .GroupTail => "a deferred group that does not end in a call without a result",
+            .TooWide => "a variant, field or arm count that does not fit 16 bits",
+        }
+    }
+}
+
+// ---- the stored form
+
+const Opcode = enum(u8) {
+    Assign,
+    Ref,
+    RawAddr,
+    Slice,
+    Unary,
+    Binary,
+    Cast,
+    AggStruct,
+    AggTuple,
+    AggArray,
+    AggCase,
+    AggUnion,
+    AggClosure,
+    Repeat,
+    Len,
+    Discriminant,
+    Call,
+    MakeView,
+    ViewUpcast,
+    ViewConst,
+    Intrinsic,
+    StorageLive,
+    StorageDead,
+    Deferred,
+    Goto,
+    Branch,
+    SwitchInt,
+    SwitchCase,
+    Return,
+    Unreachable,
+}
+
+// An instruction or a terminator: an opcode, the tags of its operand slots, a small field (an
+// operator, a variant, a count) and three 32-bit slots.  16 bytes.
+const Rec = struct {
+    op: Opcode,
+    tags: u8,
+    sub: u16,
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
+// A place: its local and where its projections start in the projection array; they end where the
+// next place's start.  8 bytes.
+const PlaceRec = struct {
+    local: LocalId,
+    first: u32,
+}
+
+const CallRec = struct {
+    callee: Callee,
+    first: u32,
+    len: u32,
+}
+
+const BlockRec = struct {
+    first: u32,
+    len: u32,
+    term: Rec,
+    span: ?SpanId,
+}
+
+// The tag of an operand slot: two bits, at the slot's shift in `Rec.tags`.
+const TAG_COPY: u8 = 1
+const TAG_MOVE: u8 = 2
+const TAG_CONST: u8 = 3
+const TAG_MASK: u8 = 3
+const SLOT_B: u8 = 0
+const SLOT_C: u8 = 2
+const SLOT_A: u8 = 4
+
+// The absent id in a slot.
+const NONE: u32 = u32.MAX
+
+// The bits of `Rec.sub` of a `Slice`.
+const SLICE_LO: u16 = 1
+const SLICE_HI: u16 = 2
+const SLICE_EXCLUSIVE: u16 = 4
+
+const UNREACHABLE: Rec = Rec { op: .Unreachable, tags: 0, sub: 0, a: 0, b: 0, c: 0 }
+
+/// A function body.  Linear: it is owned by the job that made it and freed with `deinit`.
+pub const Function = linear struct {
+    /// The function reference this body defines.
+    pub name: ValueId,
+    pub attrs: Attrs,
+    param_count: u32,
+    defer_count: u32,
+    locals: List(Local),
+    places: List(PlaceRec),
+    path: List(Projection),
+    blocks: List(BlockRec),
+    insts: List(Rec),
+    inst_spans: List(?SpanId),
+    operands: List(Operand),
+    calls: List(CallRec),
+    int_arms: List(IntArm),
+    case_arms: List(CaseArm),
+    spans: List(Span),
+    origins: List(Origin),
+    obligations: List(Obligation),
+    // For instruction i: the index of its first obligation; one more entry at the end.
+    inst_obligations: List(u32),
+    // The same for the terminator of block b.
+    term_obligations: List(u32),
+
+    fn init(alloc: Allocator, name: ValueId, attrs: Attrs) Function {
+        Function {
+            name,
+            attrs,
+            param_count: 0,
+            defer_count: 0,
+            locals: List(Local).init(alloc),
+            places: List(PlaceRec).init(alloc),
+            path: List(Projection).init(alloc),
+            blocks: List(BlockRec).init(alloc),
+            insts: List(Rec).init(alloc),
+            inst_spans: List(?SpanId).init(alloc),
+            operands: List(Operand).init(alloc),
+            calls: List(CallRec).init(alloc),
+            int_arms: List(IntArm).init(alloc),
+            case_arms: List(CaseArm).init(alloc),
+            spans: List(Span).init(alloc),
+            origins: List(Origin).init(alloc),
+            obligations: List(Obligation).init(alloc),
+            inst_obligations: List(u32).init(alloc),
+            term_obligations: List(u32).init(alloc),
+        }
+    }
+
+    /// Frees the function.
+    pub fn deinit(self: Function) void {
+        let Function {
+            name: _,
+            attrs: _,
+            param_count: _,
+            defer_count: _,
+            locals,
+            places,
+            path,
+            blocks,
+            insts,
+            inst_spans,
+            operands,
+            calls,
+            int_arms,
+            case_arms,
+            spans,
+            origins,
+            obligations,
+            inst_obligations,
+            term_obligations,
+        } = self
+        locals.deinit()
+        places.deinit()
+        path.deinit()
+        blocks.deinit()
+        insts.deinit()
+        inst_spans.deinit()
+        operands.deinit()
+        calls.deinit()
+        int_arms.deinit()
+        case_arms.deinit()
+        spans.deinit()
+        origins.deinit()
+        obligations.deinit()
+        inst_obligations.deinit()
+        term_obligations.deinit()
+    }
+
+    // ---- locals and places
+
+    /// Every local: the parameters, the result, then the others in the order declared.
+    pub fn locals(self: &Function) Run(LocalId) {
+        Run(LocalId).init(LocalId.MIN, count(self.locals.len()))
+    }
+
+    /// The parameters: the first locals.
+    pub fn params(self: &Function) Run(LocalId) { Run(LocalId).init(LocalId.MIN, self.param_count) }
+
+    /// The local that holds the result: the one right after the parameters.
+    pub fn result(self: &Function) LocalId { id_of(LocalId, self.param_count) }
+
+    /// The local `id`, which must be one of this function's.
+    pub fn local(self: &Function, id: LocalId) &Local {
+        self.locals.get(id.raw() as usize) ?? fatal_bug("cir: a local of another function")
+    }
+
+    /// Every interned place.
+    pub fn places(self: &Function) Run(PlaceId) {
+        Run(PlaceId).init(PlaceId.MIN, count(self.places.len()))
+    }
+
+    /// The place `id`, which must be one of this function's.
+    pub fn place(self: &Function, id: PlaceId) Place {
+        let index = id.raw() as usize
+        let rec = self.places.get(index) ?? fatal_bug("cir: a place of another function")
+        let end = if self.places.get(index + 1) is Some(next) {
+            next.first as usize
+        } else {
+            self.path.len()
+        }
+        Place { local: rec.local, path: self.path.as_slice().slice(rec.first as usize, end) ?? &[] }
+    }
+
+    /// True when `longer` is `shorter` followed by zero or more projections: the two overlap, so
+    /// borrows of them conflict (4.4).
+    pub fn is_prefix(self: &Function, shorter: PlaceId, longer: PlaceId) bool {
+        let short = self.place(shorter)
+        let long = self.place(longer)
+        if short.local != long.local { return false }
+        let head = long.path.slice(0, short.path.len) ?? return false
+        head == short.path
+    }
+
+    // ---- blocks, instructions, terminators
+
+    /// Every block; the first is the entry.
+    pub fn blocks(self: &Function) Run(BlockId) {
+        Run(BlockId).init(BlockId.MIN, count(self.blocks.len()))
+    }
+
+    /// Every instruction, in the order the blocks were filled.
+    pub fn insts(self: &Function) Run(InstId) {
+        Run(InstId).init(InstId.MIN, count(self.insts.len()))
+    }
+
+    /// The instructions of `block` in order, `Deferred` groups included whether they run or not.
+    pub fn block_insts(self: &Function, block: BlockId) Run(InstId) {
+        let rec = self.block_rec(block)
+        Run(InstId).init(id_of(InstId, rec.first), rec.len)
+    }
+
+    /// The instruction `id`, which must be one of this function's.
+    pub fn inst(self: &Function, id: InstId) Inst {
+        let rec = self.insts.get(id.raw() as usize)
+            ?? fatal_bug("cir: an instruction of another function")
+        self.decode(rec)
+    }
+
+    /// The terminator of `block`.
+    pub fn terminator(self: &Function, block: BlockId) Terminator {
+        self.decode_term(&self.block_rec(block).term)
+    }
+
+    /// The number of `defer` and `errdefer` statements the function's `Deferred` groups name.
+    pub fn defer_count(self: &Function) u32 { self.defer_count }
+
+    // ---- positions
+
+    /// The span of instruction `id`.
+    pub fn inst_span(self: &Function, id: InstId) ?SpanId {
+        let span = self.inst_spans.get(id.raw() as usize) ?? return None
+        *span
+    }
+
+    /// The span of the terminator of `block`.
+    pub fn term_span(self: &Function, block: BlockId) ?SpanId { self.block_rec(block).span }
+
+    /// Every span of the span table.
+    pub fn spans(self: &Function) Run(SpanId) {
+        Run(SpanId).init(SpanId.MIN, count(self.spans.len()))
+    }
+
+    /// The span `id`, which must be one of this function's.
+    pub fn span(self: &Function, id: SpanId) Span {
+        *(self.spans.get(id.raw() as usize) ?? fatal_bug("cir: a span of another function"))
+    }
+
+    /// Every frame of the origin table.
+    pub fn origins(self: &Function) Run(OriginId) {
+        Run(OriginId).init(OriginId.MIN, count(self.origins.len()))
+    }
+
+    /// The expansion frame `id`, which must be one of this function's.
+    pub fn origin(self: &Function, id: OriginId) Origin {
+        *(self.origins.get(id.raw() as usize) ?? fatal_bug("cir: an origin of another function"))
+    }
+
+    // ---- obligations
+
+    /// Every obligation: those of the instructions in instruction order, then those of the
+    /// terminators in block order.  The index of an obligation is its index in `Proofs`.
+    pub fn obligations(self: &Function) Run(ObligationId) {
+        Run(ObligationId).init(ObligationId.MIN, count(self.obligations.len()))
+    }
+
+    /// The obligation `id`, which must be one of this function's.
+    pub fn obligation(self: &Function, id: ObligationId) Obligation {
+        *(self.obligations.get(id.raw() as usize)
+            ?? fatal_bug("cir: an obligation of another function"))
+    }
+
+    /// The obligations of instruction `id`: first the operation's, then those of the projections
+    /// of each place it mentions, in the order it mentions them.
+    pub fn inst_obligations(self: &Function, id: InstId) Run(ObligationId) {
+        obligation_run(&self.inst_obligations, id.raw() as usize)
+    }
+
+    /// The obligations of the terminator of `block`.
+    pub fn term_obligations(self: &Function, block: BlockId) Run(ObligationId) {
+        obligation_run(&self.term_obligations, block.raw() as usize)
+    }
+
+    /// Drops the obligations the function carries, so that a test can show the verifier a
+    /// function that lacks them.
+    pub(test) fn forget_obligations(self: &mut Function) void {
+        self.obligations.clear()
+        for index in 0..self.inst_obligations.len() {
+            if self.inst_obligations.get_mut(index) is Some(start) { *start = 0 }
+        }
+        for index in 0..self.term_obligations.len() {
+            if self.term_obligations.get_mut(index) is Some(start) { *start = 0 }
+        }
+    }
+
+    // ---- private
+
+    fn block_rec(self: &Function, block: BlockId) &BlockRec {
+        self.blocks.get(block.raw() as usize) ?? fatal_bug("cir: a block of another function")
+    }
+
+    fn operand_run(self: &Function, first: u32, len: u32) []Operand {
+        let start = first as usize
+        self.operands.as_slice().slice(start, start + (len as usize)) ?? &[]
+    }
+
+    // Stores a run of operands; where it starts.
+    fn keep_operands(self: &mut Function, args: []Operand) Stop!u32 {
+        let first = count(self.operands.len())
+        for arg in args { self.operands.push(arg)? }
+        Ok(first)
+    }
+
+    // The record of `inst`, with its wide parts stored in the side arrays.
+    fn encode(self: &mut Function, inst: &Inst) Stop!Rec {
+        Ok(
+            match *inst {
+                .Assign(v) => with_b(.Assign, 0, v.dst.raw(), &v.src),
+                .Ref(v) => plain(.Ref, v.kind as u16, v.dst.raw(), v.of.raw(), 0),
+                .RawAddr(v) => plain(
+                    .RawAddr,
+                    if v.mutable { 1 } else { 0 },
+                    v.dst.raw(),
+                    v.of.raw(),
+                    0,
+                ),
+                .Slice(v) => self.encode_slice(&v)?,
+                .Unary(v) => with_b(.Unary, v.op as u16, v.dst.raw(), &v.arg),
+                .Binary(v) => with_c(with_b(.Binary, v.op as u16, v.dst.raw(), &v.lhs), &v.rhs),
+                .Cast(v) => with_b(.Cast, v.kind as u16, v.dst.raw(), &v.arg),
+                .Aggregate(v) => self.encode_aggregate(&v)?,
+                .Repeat(v) => with_b(.Repeat, 0, v.dst.raw(), &v.arg),
+                .Len(v) => plain(.Len, 0, v.dst.raw(), v.of.raw(), 0),
+                .Discriminant(v) => plain(.Discriminant, 0, v.dst.raw(), v.of.raw(), 0),
+                .Call(v) => self.encode_call(&v)?,
+                .MakeView(v) => with_raw_c(
+                    with_b(.MakeView, v.mode as u16, v.dst.raw(), &v.arg),
+                    v.concrete.raw(),
+                ),
+                .ViewUpcast(v) => with_b(.ViewUpcast, 0, v.dst.raw(), &v.arg),
+                .ViewConst(v) => plain(.ViewConst, 0, v.dst.raw(), v.view.raw(), v.slot),
+                .Intrinsic(v) => {
+                    let first = self.keep_operands(v.args)?
+                    plain(.Intrinsic, v.op as u16, raw_or_none(v.dst), first, count(v.args.len))
+                },
+                .StorageLive(local) => plain(.StorageLive, 0, local.raw(), 0, 0),
+                .StorageDead(local) => plain(.StorageDead, 0, local.raw(), 0, 0),
+                .Deferred(v) => plain(.Deferred, 0, v.defer_id.raw(), v.len, 0),
+            },
+        )
+    }
+
+    fn encode_slice(self: &mut Function, v: &Slice) Stop!Rec {
+        let first = count(self.operands.len())
+        var bits: u16 = if v.kind == .Exclusive { SLICE_EXCLUSIVE } else { 0 }
+        if v.lo is Some(lo) {
+            self.operands.push(lo)?
+            bits |= SLICE_LO
+        }
+        if v.hi is Some(hi) {
+            self.operands.push(hi)?
+            bits |= SLICE_HI
+        }
+        Ok(plain(.Slice, bits, v.dst.raw(), v.of.raw(), first))
+    }
+
+    fn encode_aggregate(self: &mut Function, v: &Aggregate) Stop!Rec {
+        let first = self.keep_operands(v.args)?
+        let len = count(v.args.len)
+        Ok(
+            match v.kind {
+                .Struct => plain(.AggStruct, 0, v.dst.raw(), first, len),
+                .Tuple => plain(.AggTuple, 0, v.dst.raw(), first, len),
+                .Array => plain(.AggArray, 0, v.dst.raw(), first, len),
+                .Case(variant) => plain(.AggCase, variant.truncate(u16), v.dst.raw(), first, len),
+                .Union(field) => plain(.AggUnion, field.truncate(u16), v.dst.raw(), first, len),
+                .Closure => plain(.AggClosure, 0, v.dst.raw(), first, len),
+            },
+        )
+    }
+
+    fn encode_call(self: &mut Function, v: &Call) Stop!Rec {
+        let first = self.keep_operands(v.args)?
+        let at = count(self.calls.len())
+        self.calls.push(CallRec { callee: v.callee, first, len: count(v.args.len) })?
+        Ok(plain(.Call, 0, raw_or_none(v.dst), at, 0))
+    }
+
+    // The record of `term`, with its arms stored in the side arrays.
+    fn encode_term(self: &mut Function, term: &Terminator) Stop!Rec {
+        Ok(
+            match *term {
+                .Goto(target) => plain(.Goto, 0, target.raw(), 0, 0),
+                .Branch(v) => with_a(.Branch, 0, &v.cond, v.on_true.raw(), v.on_false.raw()),
+                .SwitchInt(v) => {
+                    let first = count(self.int_arms.len())
+                    for arm in v.arms { self.int_arms.push(arm)? }
+                    with_a(.SwitchInt, v.arms.len.truncate(u16), &v.value, first, v.default.raw())
+                },
+                .SwitchCase(v) => {
+                    let first = count(self.case_arms.len())
+                    for arm in v.arms { self.case_arms.push(arm)? }
+                    let default = if v.default is Some(block) { block.raw() } else { NONE }
+                    plain(.SwitchCase, v.arms.len.truncate(u16), v.of.raw(), first, default)
+                },
+                .Return => plain(.Return, 0, 0, 0, 0),
+                .Unreachable => UNREACHABLE,
+            },
+        )
+    }
+
+    // The instruction a record stands for.  A terminator's record is no instruction: the builder
+    // never stores one among the instructions.
+    fn decode(self: &Function, rec: &Rec) Inst {
+        let dst = id_of(PlaceId, rec.a)
+        let of = id_of(PlaceId, rec.b)
+        let arg = operand_at(rec.tags, SLOT_B, rec.b)
+        match rec.op {
+            .Assign => Inst.Assign(Assign { dst, src: arg }),
+            .Ref => Inst.Ref(Ref {
+                dst,
+                of,
+                kind: BorrowKind.try_from(rec.sub.truncate(u8)) ?? .Shared
+            }),
+            .RawAddr => Inst.RawAddr(RawAddr { dst, of, mutable: rec.sub != 0 }),
+            .Slice => Inst.Slice(self.decode_slice(rec)),
+            .Unary => Inst.Unary(Unary {
+                dst,
+                op: UnaryOp.try_from(rec.sub.truncate(u8)) ?? .Neg,
+                arg
+            }),
+            .Binary => Inst.Binary(Binary {
+                dst,
+                op: BinaryOp.try_from(rec.sub.truncate(u8)) ?? .Add,
+                lhs: arg,
+                rhs: operand_at(rec.tags, SLOT_C, rec.c),
+            }),
+            .Cast => Inst.Cast(Cast {
+                dst,
+                kind: CastKind.try_from(rec.sub.truncate(u8)) ?? .BitCast,
+                arg
+            }),
+            .AggStruct => self.aggregate(rec, .Struct),
+            .AggTuple => self.aggregate(rec, .Tuple),
+            .AggArray => self.aggregate(rec, .Array),
+            .AggCase => self.aggregate(rec, AggregateKind.Case(rec.sub as u32)),
+            .AggUnion => self.aggregate(rec, AggregateKind.Union(rec.sub as u32)),
+            .AggClosure => self.aggregate(rec, .Closure),
+            .Repeat => Inst.Repeat(Repeat { dst, arg }),
+            .Len => Inst.Len(Len { dst, of }),
+            .Discriminant => Inst.Discriminant(Discriminant { dst, of }),
+            .Call => Inst.Call(self.decode_call(rec)),
+            .MakeView => Inst.MakeView(MakeView {
+                dst,
+                mode: DynMode.try_from(rec.sub.truncate(u8)) ?? .Shared,
+                arg,
+                concrete: id_of(TypeId, rec.c),
+            }),
+            .ViewUpcast => Inst.ViewUpcast(ViewUpcast { dst, arg }),
+            .ViewConst => Inst.ViewConst(ViewConst { dst, view: of, slot: rec.c }),
+            .Intrinsic => Inst.Intrinsic(Intrinsic {
+                dst: PlaceId.try_from(rec.a),
+                op: IntrinsicOp.try_from(rec.sub.truncate(u8)) ?? .RtStackLeave,
+                args: self.operand_run(rec.b, rec.c),
+            }),
+            .StorageLive => Inst.StorageLive(id_of(LocalId, rec.a)),
+            .StorageDead => Inst.StorageDead(id_of(LocalId, rec.a)),
+            .Deferred => Inst.Deferred(Deferred { defer_id: id_of(DeferId, rec.a), len: rec.b }),
+            .Goto | .Branch | .SwitchInt | .SwitchCase | .Return | .Unreachable => {
+                fatal_bug("cir: a terminator among the instructions")
+            },
+        }
+    }
+
+    fn aggregate(self: &Function, rec: &Rec, kind: AggregateKind) Inst {
+        Inst.Aggregate(Aggregate {
+            dst: id_of(PlaceId, rec.a),
+            kind,
+            args: self.operand_run(rec.b, rec.c)
+        })
+    }
+
+    fn decode_slice(self: &Function, rec: &Rec) Slice {
+        let has_lo = rec.sub & SLICE_LO != 0
+        let has_hi = rec.sub & SLICE_HI != 0
+        let bounds = self.operand_run(
+            rec.c,
+            (if has_lo { 1 } else { 0 }) + (if has_hi { 1 } else { 0 }),
+        )
+        let lo = if has_lo { first_of(bounds, 0) } else { None }
+        let hi = if has_hi { first_of(bounds, if has_lo { 1 } else { 0 }) } else { None }
+        let kind = if rec.sub & SLICE_EXCLUSIVE != 0 {
+            BorrowKind.Exclusive
+        } else {
+            BorrowKind.Shared
+        }
+        Slice { dst: id_of(PlaceId, rec.a), of: id_of(PlaceId, rec.b), lo, hi, kind }
+    }
+
+    fn decode_call(self: &Function, rec: &Rec) Call {
+        let call = self.calls.get(rec.b as usize) ?? fatal_bug("cir: a call without its record")
+        Call {
+            dst: PlaceId.try_from(rec.a),
+            callee: call.callee,
+            args: self.operand_run(call.first, call.len)
+        }
+    }
+
+    // The terminator a record stands for.  A block that was not ended reads as `Unreachable`; the
+    // builder hands out no function with such a block.
+    fn decode_term(self: &Function, rec: &Rec) Terminator {
+        match rec.op {
+            .Goto => Terminator.Goto(id_of(BlockId, rec.a)),
+            .Branch => Terminator.Branch(Branch {
+                cond: operand_at(rec.tags, SLOT_A, rec.a),
+                on_true: id_of(BlockId, rec.b),
+                on_false: id_of(BlockId, rec.c),
+            }),
+            .SwitchInt => {
+                let start = rec.b as usize
+                Terminator.SwitchInt(SwitchInt {
+                    value: operand_at(rec.tags, SLOT_A, rec.a),
+                    arms: self.int_arms.as_slice().slice(start, start + (rec.sub as usize)) ?? &[],
+                    default: id_of(BlockId, rec.c),
+                })
+            },
+            .SwitchCase => {
+                let start = rec.b as usize
+                Terminator.SwitchCase(SwitchCase {
+                    of: id_of(PlaceId, rec.a),
+                    arms: self.case_arms.as_slice().slice(start, start + (rec.sub as usize)) ?? &[],
+                    default: BlockId.try_from(rec.c),
+                })
+            },
+            .Return => Terminator.Return,
+            // Every other record: `Unreachable` itself, and the instruction records, which the
+            // builder never stores as a terminator.
+            _ => Terminator.Unreachable,
+        }
+    }
+}
+
+// ---- helpers of the stored form
+
+fn count(len: usize) u32 { len.truncate(u32) }
+
+// The id with number `raw`; the first id for the one number that is no id, which the builder
+// never stores where an id is read back.
+fn id_of(comptime Id: type, raw: u32) Id { Id.try_from(raw) ?? Id.MIN }
+
+fn raw_or_none(place: ?PlaceId) u32 {
+    if place is Some(id) { return id.raw() }
+    NONE
+}
+
+fn first_of(operands: []Operand, index: usize) ?Operand {
+    let operand = operands.get(index) ?? return None
+    Some(*operand)
+}
+
+fn tag_of(operand: &Operand) u8 {
+    match *operand {
+        .Copy(_) => TAG_COPY,
+        .Move(_) => TAG_MOVE,
+        .Const(_) => TAG_CONST,
+    }
+}
+
+fn raw_of(operand: &Operand) u32 {
+    match *operand {
+        .Copy(place) => place.raw(),
+        .Move(place) => place.raw(),
+        .Const(value) => value.raw(),
+    }
+}
+
+fn operand_at(tags: u8, shift: u8, raw: u32) Operand {
+    match tags.shr_wrapping(shift) & TAG_MASK {
+        TAG_COPY => Operand.Copy(id_of(PlaceId, raw)),
+        TAG_MOVE => Operand.Move(id_of(PlaceId, raw)),
+        _ => Operand.Const(id_of(ValueId, raw)),
+    }
+}
+
+fn plain(op: Opcode, sub: u16, a: u32, b: u32, c: u32) Rec { Rec { op, tags: 0, sub, a, b, c } }
+
+// A record whose slot `b` holds an operand.
+fn with_b(op: Opcode, sub: u16, a: u32, operand: &Operand) Rec {
+    Rec { op, tags: tag_of(operand).shl_wrapping(SLOT_B), sub, a, b: raw_of(operand), c: 0 }
+}
+
+// `rec` with an operand in slot `c`.
+fn with_c(rec: Rec, operand: &Operand) Rec {
+    let tags = rec.tags | tag_of(operand).shl_wrapping(SLOT_C)
+    Rec { op: rec.op, tags, sub: rec.sub, a: rec.a, b: rec.b, c: raw_of(operand) }
+}
+
+// `rec` with a plain number in slot `c`.
+fn with_raw_c(rec: Rec, c: u32) Rec {
+    Rec { op: rec.op, tags: rec.tags, sub: rec.sub, a: rec.a, b: rec.b, c }
+}
+
+// A record whose slot `a` holds an operand.
+fn with_a(op: Opcode, sub: u16, operand: &Operand, b: u32, c: u32) Rec {
+    Rec { op, tags: tag_of(operand).shl_wrapping(SLOT_A), sub, a: raw_of(operand), b, c }
+}
+
+fn obligation_run(starts: &List(u32), index: usize) Run(ObligationId) {
+    let first = *(starts.get(index) ?? return Run(ObligationId).empty())
+    let end = *(starts.get(index + 1) ?? return Run(ObligationId).empty())
+    Run(ObligationId).init(id_of(ObligationId, first), end - first)
+}
+
+// ---- the builder
+
+// A place as the builder interns it: the place it extends and the projection added.
+const PlaceKey = struct {
+    base: PlaceId,
+    step: Projection,
+
+    pub fn hash(self: &PlaceKey) u64 {
+        var hasher = SipHash13.init(0, 0)
+        hasher.update_u64(self.base.raw() as u64)
+        match self.step {
+            .Field(index) => hasher.update_u64(index as u64),
+            .Payload(variant, index) => hasher.update_u64(
+                (variant as u64) << 32 | (index as u64) | 1 << 63,
+            ),
+            .ConstIndex(index) => hasher.update_u64((index as u64) | 1 << 62),
+            .Index(local) => hasher.update_u64((local.raw() as u64) | 1 << 61),
+            .Deref => hasher.update_u64(1 << 60),
+        }
+        hasher.finish()
+    }
+
+    pub fn eql(self: &PlaceKey, other: &PlaceKey) bool {
+        self.base == other.base and self.step == other.step
+    }
+}
+
+const BlockState = enum(u8) {
+    Empty,
+    Open,
+    Ended,
+}
+
+/// The only way to make a `Function`.  Linear: it ends in `finish` or `abandon`.
+pub const Builder = linear struct {
+    ctx: &Ctx,
+    function: Function,
+    // The place of each local without projections.
+    roots: List(?PlaceId),
+    extended: Map(PlaceKey, PlaceId),
+    states: List(BlockState),
+    open: ?BlockId,
+    has_result: bool,
+    // The instructions still to come in the `Deferred` group being filled.
+    group_left: u32,
+
+    /// A builder for the body of the function `name`.  Its memory is the job's.
+    pub fn init(ctx: &Ctx, name: ValueId, attrs: Attrs) Builder {
+        let alloc = ctx.alloc()
+        Builder {
+            ctx,
+            function: Function.init(alloc, name, attrs),
+            roots: List(?PlaceId).init(alloc),
+            extended: Map(PlaceKey, PlaceId).init(alloc),
+            states: List(BlockState).init(alloc),
+            open: None,
+            has_result: false,
+            group_left: 0,
+        }
+    }
+
+    /// Gives up the function.
+    pub fn abandon(self: Builder) void {
+        let Builder {
+            ctx: _,
+            function,
+            roots,
+            extended,
+            states,
+            open: _,
+            has_result: _,
+            group_left: _,
+        } = self
+        function.deinit()
+        roots.deinit()
+        extended.deinit()
+        states.deinit()
+    }
+
+    /// Declares the next parameter.  Parameters come first, before `result`.
+    pub fn param(
+        self: &mut Builder,
+        ty: TypeId,
+        name: ?Sym,
+        mutable: bool,
+        span: ?SpanId,
+    ) Stop!LocalId {
+        if self.has_result { return Err(self.ctx.bug("cir builder: a parameter after the result")) }
+        self.function.param_count += 1
+        self.add_local(Local { ty, name, span, kind: .Param, mutable, register: false })
+    }
+
+    /// Declares the result local, once, after the parameters.  A function whose result is `void`
+    /// or `never` has one too.
+    pub fn result(self: &mut Builder, ty: TypeId) Stop!LocalId {
+        if self.has_result { return Err(self.ctx.bug("cir builder: two result locals")) }
+        self.has_result = true
+        self.add_local(Local {
+            ty,
+            name: None,
+            span: None,
+            kind: .Result,
+            mutable: true,
+            register: false
+        })
+    }
+
+    /// Declares a named variable (with `name`) or a temporary (without), after `result`.
+    pub fn local(
+        self: &mut Builder,
+        ty: TypeId,
+        name: ?Sym,
+        mutable: bool,
+        span: ?SpanId,
+    ) Stop!LocalId {
+        if not self.has_result {
+            return Err(self.ctx.bug("cir builder: a local before the result"))
+        }
+        let kind = if name is Some(_) { LocalKind.Named } else { LocalKind.Temp }
+        self.add_local(Local { ty, name, span, kind, mutable, register: false })
+    }
+
+    /// The place that is the local itself.
+    pub fn place(self: &mut Builder, local: LocalId) Stop!PlaceId {
+        let slot = self.roots.get(local.raw() as usize)
+            ?? return Err(self.ctx.bug("cir builder: a foreign local"))
+        if *slot is Some(have) { return Ok(have) }
+        let id = self.add_place(local, &[])?
+        if self.roots.get_mut(local.raw() as usize) is Some(root) { *root = Some(id) }
+        Ok(id)
+    }
+
+    /// The place `base` followed by `step`.  Equal places get one id.
+    pub fn project(self: &mut Builder, base: PlaceId, step: Projection) Stop!PlaceId {
+        if (base.raw() as usize) >= self.function.places.len() {
+            return Err(self.ctx.bug("cir builder: a foreign place"))
+        }
+        if step is .Index(index) and (index.raw() as usize) >= self.function.locals.len() {
+            return Err(self.ctx.bug("cir builder: a foreign local"))
+        }
+        let key = PlaceKey { base, step }
+        if self.extended.get(&key) is Some(have) { return Ok(*have) }
+        let under = self.function.place(base)
+        let local = under.local
+        defer var path = List(Projection).init(self.ctx.alloc())
+        for earlier in under.path { path.push(earlier)? }
+        path.push(step)?
+        let id = self.add_place(local, &path)?
+        _ = self.extended.insert(key, id)?
+        Ok(id)
+    }
+
+    /// Adds a span to the span table.  Offsets count from the first byte of the declaration.
+    pub fn span(self: &mut Builder, lo: u32, hi: u32, origin: ?OriginId) Stop!SpanId {
+        if origin is Some(frame) and (frame.raw() as usize) >= self.function.origins.len() {
+            return Err(self.ctx.bug("cir builder: a foreign origin"))
+        }
+        let id = SpanId.try_from(count(self.function.spans.len()))
+            ?? return Err(self.ctx.bug("cir builder: too many spans"))
+        self.function.spans.push(Span { lo, hi, origin })?
+        Ok(id)
+    }
+
+    /// Adds a frame of macro expansion to the origin table.
+    pub fn origin(self: &mut Builder, call_site: SpanId, macro_decl: DeclId) Stop!OriginId {
+        if not self.has_span(Some(call_site)) {
+            return Err(self.ctx.bug("cir builder: a foreign span"))
+        }
+        let id = OriginId.try_from(count(self.function.origins.len()))
+            ?? return Err(self.ctx.bug("cir builder: too many origins"))
+        self.function.origins.push(Origin { call_site, macro_decl })?
+        Ok(id)
+    }
+
+    /// Names a `defer` or `errdefer` statement for the `Deferred` groups that run it.
+    pub fn new_defer(self: &mut Builder) Stop!DeferId {
+        let id = DeferId.try_from(self.function.defer_count)
+            ?? return Err(self.ctx.bug("cir builder: too many defers"))
+        self.function.defer_count += 1
+        Ok(id)
+    }
+
+    /// A new, empty block.  The first block made is the entry.
+    pub fn block(self: &mut Builder) Stop!BlockId {
+        let id = BlockId.try_from(count(self.function.blocks.len()))
+            ?? return Err(self.ctx.bug("cir builder: too many blocks"))
+        self.function.blocks.push(BlockRec { first: 0, len: 0, term: UNREACHABLE, span: None })?
+        self.states.push(BlockState.Empty)?
+        Ok(id)
+    }
+
+    /// The block being filled.
+    pub fn open_block(self: &Builder) ?BlockId { self.open }
+
+    /// Opens the empty block `block` for filling.  No other block may be open.
+    pub fn switch_to(self: &mut Builder, block: BlockId) Stop!void {
+        if self.open is Some(_) { return Err(self.ctx.bug("cir builder: a block is still open")) }
+        let first = count(self.function.insts.len())
+        let state = self.states.get_mut(block.raw() as usize)
+            ?? return Err(self.ctx.bug("cir builder: a foreign block"))
+        if *state != .Empty { return Err(self.ctx.bug("cir builder: a block opened twice")) }
+        *state = .Open
+        if self.function.blocks.get_mut(block.raw() as usize) is Some(rec) { rec.first = first }
+        self.open = Some(block)
+    }
+
+    /// What `push(inst, span)` would refuse, if anything.
+    pub fn check(self: &Builder, inst: &Inst, span: ?SpanId) ?Refusal {
+        if self.open is None { return Some(.NoOpenBlock) }
+        if not self.has_span(span) { return Some(.ForeignSpan) }
+        if self.group_left == 1 and not is_group_tail(inst) { return Some(.GroupTail) }
+        match *inst {
+            .Assign(v) => self.check_places(Some(v.dst), None, [Some(v.src), None]),
+            .Ref(v) => self.check_places(Some(v.dst), Some(v.of), [None, None]),
+            .RawAddr(v) => self.check_places(Some(v.dst), Some(v.of), [None, None]),
+            .Slice(v) => {
+                if v.kind == .Reserved { return Some(.ReservedSlice) }
+                self.check_places(Some(v.dst), Some(v.of), [v.lo, v.hi])
+            },
+            .Unary(v) => self.check_places(Some(v.dst), None, [Some(v.arg), None]),
+            .Binary(v) => self.check_places(Some(v.dst), None, [Some(v.lhs), Some(v.rhs)]),
+            .Cast(v) => self.check_places(Some(v.dst), None, [Some(v.arg), None]),
+            .Aggregate(v) => self.check_aggregate(&v),
+            .Repeat(v) => self.check_places(Some(v.dst), None, [Some(v.arg), None]),
+            .Len(v) => self.check_places(Some(v.dst), Some(v.of), [None, None]),
+            .Discriminant(v) => self.check_places(Some(v.dst), Some(v.of), [None, None]),
+            .Call(v) => self.check_call(&v),
+            .MakeView(v) => self.check_places(Some(v.dst), None, [Some(v.arg), None]),
+            .ViewUpcast(v) => self.check_places(Some(v.dst), None, [Some(v.arg), None]),
+            .ViewConst(v) => self.check_places(Some(v.dst), Some(v.view), [None, None]),
+            .Intrinsic(v) => self.check_intrinsic(&v),
+            .StorageLive(local) => self.check_local(local),
+            .StorageDead(local) => self.check_local(local),
+            .Deferred(v) => self.check_deferred(&v),
+        }
+    }
+
+    /// Appends `inst` to the open block.
+    pub fn push(self: &mut Builder, inst: Inst, span: ?SpanId) Stop!InstId {
+        if self.check(&inst, span) is Some(refusal) { return Err(self.refuse(refusal)) }
+        let id = InstId.try_from(count(self.function.insts.len()))
+            ?? return Err(self.ctx.bug("cir builder: too many instructions"))
+        let rec = self.function.encode(&inst)?
+        self.function.insts.push(rec)?
+        self.function.inst_spans.push(span)?
+        if self.group_left > 0 { self.group_left -= 1 }
+        if inst is .Deferred(group) { self.group_left = group.len }
+        Ok(id)
+    }
+
+    /// What `end(term, span)` would refuse, if anything.
+    pub fn check_end(self: &Builder, term: &Terminator, span: ?SpanId) ?Refusal {
+        if self.open is None { return Some(.NoOpenBlock) }
+        if not self.has_span(span) { return Some(.ForeignSpan) }
+        if self.group_left > 0 { return Some(.GroupNotClosed) }
+        match *term {
+            .Goto(target) => self.check_blocks(Some(target), None),
+            .Branch(v) => self.check_places(None, None, [Some(v.cond), None])
+                ?? self.check_blocks(Some(v.on_true), Some(v.on_false)),
+            .SwitchInt(v) => {
+                if v.arms.len > (u16.MAX as usize) { return Some(.TooWide) }
+                for arm in v.arms {
+                    if self.check_blocks(Some(arm.target), None) is Some(refusal) {
+                        return Some(refusal)
+                    }
+                }
+                self.check_places(None, None, [Some(v.value), None])
+                    ?? self.check_blocks(Some(v.default), None)
+            },
+            .SwitchCase(v) => {
+                if v.arms.len > (u16.MAX as usize) { return Some(.TooWide) }
+                for arm in v.arms {
+                    if self.check_blocks(Some(arm.target), None) is Some(refusal) {
+                        return Some(refusal)
+                    }
+                }
+                self.check_places(None, Some(v.of), [None, None])
+                    ?? self.check_blocks(v.default, None)
+            },
+            .Return | .Unreachable => None,
+        }
+    }
+
+    /// Ends the open block with `term`.
+    pub fn end(self: &mut Builder, term: Terminator, span: ?SpanId) Stop!void {
+        if self.check_end(&term, span) is Some(refusal) { return Err(self.refuse(refusal)) }
+        let block = self.open ?? return Err(self.ctx.bug("cir builder: no block is open"))
+        let rec = self.function.encode_term(&term)?
+        let end = count(self.function.insts.len())
+        if self.function.blocks.get_mut(block.raw() as usize) is Some(stored) {
+            stored.len = end - stored.first
+            stored.term = rec
+            stored.span = span
+        }
+        if self.states.get_mut(block.raw() as usize) is Some(state) { *state = .Ended }
+        self.open = None
+    }
+
+    /// The finished function: every block must be ended.  Derives the obligations and the
+    /// register marks from the types.
+    pub fn finish(self: Builder, types: &Types) Stop!Function {
+        let Builder { ctx, function, roots, extended, states, open, has_result, group_left: _ } =
+            self
+        roots.deinit()
+        extended.deinit()
+        var whole = function
+        errdefer whole.deinit()
+        var ended = open is None and has_result and states.len() > 0
+        for state in states.as_slice() { ended = ended and state == .Ended }
+        states.deinit()
+        if not ended {
+            return Err(ctx.bug("cir builder: a function with an open block, no block or no result"))
+        }
+        derive_obligations(&mut whole, types, ctx)?
+        mark_registers(&mut whole, types, ctx)?
+        Ok(whole)
+    }
+
+    // ---- private
+
+    fn add_local(self: &mut Builder, local: Local) Stop!LocalId {
+        let id = LocalId.try_from(count(self.function.locals.len()))
+            ?? return Err(self.ctx.bug("cir builder: too many locals"))
+        self.function.locals.push(local)?
+        self.roots.push(None)?
+        Ok(id)
+    }
+
+    fn add_place(self: &mut Builder, local: LocalId, path: []Projection) Stop!PlaceId {
+        let id = PlaceId.try_from(count(self.function.places.len()))
+            ?? return Err(self.ctx.bug("cir builder: too many places"))
+        let first = count(self.function.path.len())
+        for step in path { self.function.path.push(step)? }
+        self.function.places.push(PlaceRec { local, first })?
+        Ok(id)
+    }
+
+    fn has_span(self: &Builder, span: ?SpanId) bool {
+        if span is Some(id) { return (id.raw() as usize) < self.function.spans.len() }
+        true
+    }
+
+    fn has_place(self: &Builder, place: ?PlaceId) bool {
+        if place is Some(id) { return (id.raw() as usize) < self.function.places.len() }
+        true
+    }
+
+    fn check_operand(self: &Builder, operand: &Operand) ?Refusal {
+        if self.has_place(operand.place()) { return None }
+        Some(.ForeignPlace)
+    }
+
+    // Checks the places an instruction names and the places of up to two operands.
+    fn check_places(self: &Builder, dst: ?PlaceId, of: ?PlaceId, operands: [2]?Operand) ?Refusal {
+        if not self.has_place(dst) or not self.has_place(of) { return Some(.ForeignPlace) }
+        for operand in operands {
+            if operand is Some(used) and self.check_operand(&used) is Some(refusal) {
+                return Some(refusal)
+            }
+        }
+        None
+    }
+
+    fn check_operands(self: &Builder, dst: ?PlaceId, operands: []Operand) ?Refusal {
+        if not self.has_place(dst) { return Some(.ForeignPlace) }
+        for operand in operands {
+            if self.check_operand(&operand) is Some(refusal) { return Some(refusal) }
+        }
+        None
+    }
+
+    fn check_aggregate(self: &Builder, v: &Aggregate) ?Refusal {
+        let number = match v.kind {
+            .Case(variant) => variant,
+            .Union(field) => field,
+            .Struct | .Tuple | .Array | .Closure => 0,
+        }
+        if number > (u16.MAX as u32) { return Some(.TooWide) }
+        self.check_operands(Some(v.dst), v.args)
+    }
+
+    fn check_call(self: &Builder, v: &Call) ?Refusal {
+        if v.callee is .Indirect(target) and self.check_operand(&target) is Some(refusal) {
+            return Some(refusal)
+        }
+        self.check_operands(v.dst, v.args)
+    }
+
+    fn check_intrinsic(self: &Builder, v: &Intrinsic) ?Refusal {
+        if v.args.len != v.op.arity() { return Some(.IntrinsicArity) }
+        if v.op.has_result() != (v.dst is Some(_)) { return Some(.IntrinsicResult) }
+        self.check_operands(v.dst, v.args)
+    }
+
+    fn check_local(self: &Builder, local: LocalId) ?Refusal {
+        if (local.raw() as usize) < self.function.locals.len() { return None }
+        Some(.ForeignLocal)
+    }
+
+    fn check_deferred(self: &Builder, v: &Deferred) ?Refusal {
+        if v.defer_id.raw() >= self.function.defer_count { return Some(.ForeignDefer) }
+        if self.group_left > 0 or v.len == 0 { return Some(.DeferredGroup) }
+        None
+    }
+
+    fn check_blocks(self: &Builder, first: ?BlockId, second: ?BlockId) ?Refusal {
+        for block in [first, second] {
+            if block is Some(id) and (id.raw() as usize) >= self.function.blocks.len() {
+                return Some(.ForeignBlock)
+            }
+        }
+        None
+    }
+
+    // Records the broken rule as the job's bug.
+    fn refuse(self: &Builder, refusal: Refusal) Stop {
+        match refusal {
+            .NoOpenBlock => self.ctx.bug("cir builder: no block is open"),
+            .ForeignPlace => self.ctx.bug("cir builder: a place of another function"),
+            .ForeignLocal => self.ctx.bug("cir builder: a local of another function"),
+            .ForeignBlock => self.ctx.bug("cir builder: a block of another function"),
+            .ForeignDefer => self.ctx.bug("cir builder: a `defer` of another function"),
+            .ForeignSpan => self.ctx.bug("cir builder: a span of another function"),
+            .IntrinsicArity => self.ctx.bug(
+                "cir builder: the wrong number of operands for an intrinsic",
+            ),
+            .IntrinsicResult => self.ctx.bug(
+                "cir builder: a destination that does not fit the intrinsic",
+            ),
+            .ReservedSlice => self.ctx.bug("cir builder: a reserved borrow as the kind of a slice"),
+            .DeferredGroup => self.ctx.bug(
+                "cir builder: a deferred group inside another, or an empty one",
+            ),
+            .GroupNotClosed => self.ctx.bug(
+                "cir builder: a block that ends inside a deferred group",
+            ),
+            .GroupTail => self.ctx.bug(
+                "cir builder: a deferred group that does not end in a call without a result",
+            ),
+            .TooWide => self.ctx.bug(
+                "cir builder: a variant, field or arm count that does not fit 16 bits",
+            ),
+        }
+    }
+}
+
+// True for what a `Deferred` group ends in: a call without a result.
+fn is_group_tail(inst: &Inst) bool {
+    if *inst is .Call(call) { return call.dst is None }
+    false
+}
+
+// Fills the obligation arrays of a finished function.
+fn derive_obligations(function: &mut Function, types: &Types, ctx: &Ctx) Stop!void {
+    defer var found = List(Obligation).init(ctx.alloc())
+    defer var inst_starts = List(u32).init(ctx.alloc())
+    defer var term_starts = List(u32).init(ctx.alloc())
+    for id in function.insts().iter() {
+        inst_starts.push(count(found.len()))?
+        oblige.required(ctx, function, types, Site.Inst(id), &mut found)?
+    }
+    inst_starts.push(count(found.len()))?
+    for block in function.blocks().iter() {
+        ctx.check()?
+        term_starts.push(count(found.len()))?
+        oblige.required(ctx, function, types, Site.Term(block), &mut found)?
+    }
+    term_starts.push(count(found.len()))?
+    function.obligations.extend_from_slice(&found)?
+    function.inst_obligations.extend_from_slice(&inst_starts)?
+    function.term_obligations.extend_from_slice(&term_starts)?
+}
+
+// Marks the locals that can live in a register: a type that is not an aggregate, and no
+// instruction takes the address of the local or of a part of it.
+fn mark_registers(function: &mut Function, types: &Types, ctx: &Ctx) Stop!void {
+    for index in 0..function.locals.len() {
+        let ty = if function.locals.get(index) is Some(local) { local.ty } else { continue }
+        let scalar = typing.is_scalar(ctx, types, ty)?
+        if function.locals.get_mut(index) is Some(local) { local.register = scalar }
+    }
+    for id in function.insts().iter() {
+        let borrowed = match function.inst(id) {
+            .Ref(v) => Some(v.of),
+            .RawAddr(v) => Some(v.of),
+            .Slice(v) => Some(v.of),
+            // The other instructions read and write places without taking an address.
+            _ => None,
+        }
+        let place = function.place(borrowed ?? continue)
+        var through_pointer = false
+        for step in place.path { through_pointer = through_pointer or step is .Deref }
+        if through_pointer { continue }
+        if function.locals.get_mut(place.local.raw() as usize) is Some(local) {
+            local.register = false
+        }
+    }
+}
+
+test "an instruction record is 16 bytes, a place 8, a local 16, a span 12" {
+    testing.expect_eq(16usize, Rec.size)?
+    testing.expect_eq(8usize, PlaceRec.size)?
+    testing.expect_eq(16usize, Local.size)?
+    testing.expect_eq(12usize, Span.size)?
+    expect Projection.size <= 12
+}

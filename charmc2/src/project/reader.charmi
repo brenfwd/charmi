@@ -1,0 +1,653 @@
+// project.reader: typed reading of a TOML document, with diagnostics at the key.
+//
+// Exports: `Reader`, `Tab`, `NO_ENTRY`.
+//
+// A section reader asks for a key with the type it wants (`str`, `boolean`, `int`, `strings`, `sub`, `tables`).
+// A key of another type is `K0001` at the key; asking for a key marks it known, and `finish` reports every key of
+// the table nobody asked for.  Positions come from the document's spans (`std.toml.Doc.init_spanned`).
+
+import project.problems.Problems
+import project.problems.Range
+import std.io
+import std.toml
+
+/// The end of an entry list in `std.toml.Doc`.
+pub const NO_ENTRY: u32 = 4294967295
+
+/// What a `Reader` reads.
+pub const ReadKind = enum {
+    /// a manifest or a configuration file: shape problems are `K0001`
+    Manifest,
+    /// a lock file: shape problems are `K0201`
+    Lock,
+
+    /// The code of a problem about the shape or the types of a value.
+    pub fn code(self: &ReadKind) []u8 {
+        match *self {
+            .Manifest => "K0001",
+            .Lock => "K0201",
+        }
+    }
+}
+
+/// A member of a table or an array whose key is data: its place and what it holds.
+pub const Item = struct {
+    pub key: toml.Text,
+    pub entry: u32,
+    pub node: u32,
+    pub kind: toml.Kind,
+}
+
+/// A table being read: its node, its name for messages (`package`, and `dist` below it), and
+/// the code of the diagnostics about its keys.
+pub const Tab = struct {
+    pub node: u32,
+    /// What messages call the table: `package.dist`, `dependencies.http`, `[bin]`.
+    pub name: []u8,
+    /// Where the table is written: its header, or the key that holds it.
+    pub at: Range,
+}
+
+/// The reading state of one document.
+pub const Reader = linear struct {
+    pub doc: &toml.Doc,
+    /// The text of the document, for line numbers.
+    pub text: []u8,
+    /// The text pool of the document.
+    pub strings: &toml.Strings,
+    pub rep: &mut Problems,
+    seen: List(bool),
+    /// The allocator for scratch lists.
+    pub alloc: Allocator,
+    /// What is being read: it fixes the code of the problems about shape and types.
+    pub kind: ReadKind,
+
+    /// A reader over a loaded document of the given kind.
+    pub fn init(
+        doc: &toml.Doc,
+        text: []u8,
+        strings: &toml.Strings,
+        rep: &mut Problems,
+        alloc: Allocator,
+        kind: ReadKind,
+    ) Reader {
+        Reader { doc, text, strings, rep, seen: List(bool).init(alloc), alloc, kind }
+    }
+
+    /// Ends the reading.
+    pub fn deinit(self: Reader) void {
+        let Reader { doc: _, text: _, strings: _, rep: _, seen, alloc: _, kind: _ } = self
+        seen.deinit()
+    }
+
+    /// The line (from 1) the range starts on.
+    pub fn line_no(self: &Reader, at: Range) usize {
+        var n: usize = 1
+        for (i, c) in self.text.enumerate() {
+            if i >= (at.lo as usize) { break }
+            if c == b'\n' { n += 1 }
+        }
+        n
+    }
+
+    /// The bytes of a text of the document.
+    pub fn bytes(self: &Reader, t: toml.Text) []u8 { toml.bytes_of(self.strings, t) }
+
+    /// The table at the document's root.
+    pub fn root(self: &Reader, node: u32) Tab { Tab { node, name: "", at: Range { lo: 0, hi: 0 } } }
+
+    /// Where entry `e` is written, from its key to the end of its value (the value, for an array item).
+    pub fn key_range(self: &Reader, e: u32) Range {
+        let m = self.doc.entry(e) ?? return Range { lo: 0, hi: 0 }
+        let value = self.value_range(m.val)
+        match self.doc.entry_span(e) {
+            Some(k) => Range { lo: k.lo, hi: if value.hi > k.hi { value.hi } else { k.hi } },
+            None => value,
+        }
+    }
+
+    /// Where the value of node `n` (or a table's header) is written.
+    pub fn value_range(self: &Reader, n: u32) Range {
+        let s = self.doc.node_span(n) ?? return Range { lo: 0, hi: 0 }
+        Range { lo: s.lo, hi: s.hi }
+    }
+
+    /// Where the key of `key` in `tab` is written (the table's own place when it is absent).
+    pub fn key_range_of(self: &mut Reader, tab: Tab, key: []u8) Range {
+        match self.find(tab, key) {
+            Some((e, _)) => self.key_range(e),
+            None => tab.at,
+        }
+    }
+
+    /// Finds `key` in `tab`: its entry and member; marks it known.
+    pub fn find(self: &mut Reader, tab: Tab, key: []u8) ?(u32, toml.Member) {
+        var e = self.doc.node(tab.node).first
+        while e != NO_ENTRY {
+            let m = self.doc.entry(e) ?? return None
+            if self.bytes(m.key) == key {
+                self.mark(e)
+                return Some((e, m))
+            }
+            e = m.next
+        }
+        None
+    }
+
+    /// The string at `key`; a value of another type is `K0001`.
+    pub fn str(self: &mut Reader, tab: Tab, key: []u8) ?toml.Text {
+        let (e, m) = self.find(tab, key) ?? return None
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Str, "a string") { return None }
+        Some(n.text)
+    }
+
+    /// The string at `key` and where its value is written.
+    pub fn str_at(self: &mut Reader, tab: Tab, key: []u8) ?(toml.Text, Range) {
+        let t = self.str(tab, key) ?? return None
+        let (_, m) = self.find(tab, key) ?? return None
+        let e = self.key_range_of(tab, key)
+        let _ = m
+        Some((t, e))
+    }
+
+    /// Which of `names` the string at `key` is; another value is `K0001` listing the names.
+    pub fn one_of(self: &mut Reader, tab: Tab, key: []u8, names: []([]u8)) ?usize {
+        let (t, at) = self.str_at(tab, key) ?? return None
+        let s = self.bytes(t)
+        for (i, name) in names.enumerate() { if name == s { return Some(i) } }
+        self.say_at(at, fmt("`{}` in `{}` is `{}`, not one of: {}", key, tab.name, s, Joined {
+            names
+        }))
+        None
+    }
+
+    /// The boolean at `key`.
+    pub fn boolean(self: &mut Reader, tab: Tab, key: []u8) ?bool {
+        let (e, m) = self.find(tab, key) ?? return None
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Bool, "`true` or `false`") { return None }
+        Some(n.b)
+    }
+
+    /// The whole number at `key` that fits an `i64`.
+    pub fn int(self: &mut Reader, tab: Tab, key: []u8) ?i64 {
+        let (e, m) = self.find(tab, key) ?? return None
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Int, "a whole number") { return None }
+        let v: ?i64 = if n.big { None } else { i64.try_from(n.int) }
+        if v.is_none() {
+            self.say_at(self.key_range(e), fmt("`{}` of `{}` is out of range", key, tab.name))
+        }
+        v
+    }
+
+    /// The table at `key`, named `name` in messages.
+    pub fn sub(self: &mut Reader, tab: Tab, key: []u8, name: []u8) ?Tab {
+        let (e, m) = self.find(tab, key) ?? return None
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Table, "a table") { return None }
+        Some(Tab { node: m.val, name, at: self.table_at(e, m.val) })
+    }
+
+    /// Appends every member of `tab` to `out`, marking them known: for tables whose keys are data
+    /// (dependencies, features, lint rules).
+    pub fn items(self: &mut Reader, tab: Tab, out: &mut List(Item)) AllocError!void {
+        var e = self.doc.node(tab.node).first
+        while e != NO_ENTRY {
+            let m = self.doc.entry(e) ?? return Ok()
+            self.mark(e)
+            out.push(Item { key: m.key, entry: e, node: m.val, kind: self.doc.node(m.val).kind })?
+            e = m.next
+        }
+        Ok()
+    }
+
+    /// Appends the items of the list at `key` to `out` (their `key` is empty); false when `key` is
+    /// absent or not a list (`K0001`).
+    pub fn list_items(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        what: []u8,
+        out: &mut List(Item),
+    ) AllocError!bool {
+        let (e, m) = self.find(tab, key) ?? return Ok(false)
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Array, what) { return Ok(false) }
+        var i = n.first
+        while i != NO_ENTRY {
+            let item = self.doc.entry(i) ?? break
+            out.push(Item {
+                key: item.key,
+                entry: i,
+                node: item.val,
+                kind: self.doc.node(item.val).kind
+            })?
+            i = item.next
+        }
+        Ok(true)
+    }
+
+    /// The string of `item`, a member of `tab`; another kind is `K0001`.
+    pub fn item_str(self: &mut Reader, tab: Tab, item: Item) ?toml.Text {
+        if not self.expect_item(tab, item, .Str, "a string") { return None }
+        Some(self.doc.node(item.node).text)
+    }
+
+    /// The boolean of `item`.
+    pub fn item_bool(self: &mut Reader, tab: Tab, item: Item) ?bool {
+        if not self.expect_item(tab, item, .Bool, "`true` or `false`") { return None }
+        Some(self.doc.node(item.node).b)
+    }
+
+    /// The whole number of `item`, which must fit an `i64`.
+    pub fn item_int(self: &mut Reader, tab: Tab, item: Item) ?i64 {
+        if not self.expect_item(tab, item, .Int, "a whole number") { return None }
+        let n = self.doc.node(item.node)
+        if n.big { None } else { i64.try_from(n.int) }
+    }
+
+    /// The table of `item`, named `name` in messages.
+    pub fn item_table(self: &mut Reader, tab: Tab, item: Item, name: []u8) ?Tab {
+        if not self.expect_item(tab, item, .Table, "a table") { return None }
+        Some(Tab { node: item.node, name, at: self.table_at(item.entry, item.node) })
+    }
+
+    /// The key text of `item`.
+    pub fn item_name(self: &Reader, item: Item) []u8 { self.bytes(item.key) }
+
+    /// Where the key of `item` is written.
+    pub fn item_range(self: &Reader, item: Item) Range { self.key_range(item.entry) }
+
+    fn expect_item(self: &mut Reader, tab: Tab, item: Item, want: toml.Kind, what: []u8) bool {
+        let pool = self.strings
+        self.expect(tab, toml.bytes_of(pool, item.key), item.entry, item.kind, want, what)
+    }
+
+    /// Appends the strings of the list at `key` to `out`; true when the key is there and is a list of
+    /// strings.  An item of another type is `K0001` at the item.
+    pub fn strings(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        out: &mut List(toml.Text),
+    ) AllocError!bool {
+        let (e, m) = self.find(tab, key) ?? return Ok(false)
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Array, "a list of strings") { return Ok(false) }
+        self.push_strings(tab, key, e, m.val, out)
+    }
+
+    /// Appends the strings of the list that `item` holds to `out`.
+    pub fn item_strings(
+        self: &mut Reader,
+        tab: Tab,
+        item: Item,
+        out: &mut List(toml.Text),
+    ) AllocError!bool {
+        if not self.expect_item(tab, item, .Array, "a list of strings") { return Ok(false) }
+        let pool = self.strings
+        self.push_strings(tab, toml.bytes_of(pool, item.key), item.entry, item.node, out)
+    }
+
+    fn push_strings(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        e: u32,
+        list: u32,
+        out: &mut List(toml.Text),
+    ) AllocError!bool {
+        var ok = true
+        var i = self.doc.node(list).first
+        while i != NO_ENTRY {
+            let item = self.doc.entry(i) ?? break
+            let v = self.doc.node(item.val)
+            if v.kind == .Str {
+                out.push(v.text)?
+            } else {
+                ok = false
+                let _ = self.expect(tab, key, e, .Int, .Array, "a list of strings")
+            }
+            i = item.next
+        }
+        Ok(ok)
+    }
+
+    /// Appends the tables of the array of tables at `key` to `out` (each named `name`).
+    pub fn tables(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        name: []u8,
+        out: &mut List(Tab),
+    ) AllocError!void {
+        let (e, m) = self.find(tab, key) ?? return Ok()
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Array, "an array of tables") { return Ok() }
+        var i = n.first
+        while i != NO_ENTRY {
+            let item = self.doc.entry(i) ?? break
+            if self.doc.node(item.val).kind == .Table {
+                out.push(Tab { node: item.val, name, at: self.table_at(e, item.val) })?
+            } else {
+                self.say_at(self.value_range(item.val), fmt("`{}` must hold tables", key))
+            }
+            i = item.next
+        }
+        Ok()
+    }
+
+    /// Appends the keys of `tab` that were not asked for to `out`.
+    pub fn unread(self: &Reader, tab: Tab, out: &mut List(toml.Text)) AllocError!void {
+        var e = self.doc.node(tab.node).first
+        while e != NO_ENTRY {
+            let m = self.doc.entry(e) ?? return Ok()
+            if not self.is_seen(e) { out.push(m.key)? }
+            e = m.next
+        }
+        Ok()
+    }
+
+    /// Appends the entries of `tab` that were not asked for to `out`.
+    pub fn unread_entries(self: &Reader, tab: Tab, out: &mut List(u32)) AllocError!void {
+        var e = self.doc.node(tab.node).first
+        while e != NO_ENTRY {
+            let m = self.doc.entry(e) ?? return Ok()
+            if not self.is_seen(e) { out.push(e)? }
+            e = m.next
+        }
+        Ok()
+    }
+
+    /// The key of entry `e`.
+    pub fn entry_key(self: &Reader, e: u32) toml.Text {
+        match self.doc.entry(e) {
+            Some(m) => m.key,
+            None => toml.Text { start: 0, len: 0 },
+        }
+    }
+
+    /// Reports every key of `tab` that was not asked for with `code`; `known` lists the keys it has.
+    pub fn finish(self: &mut Reader, tab: Tab, code: []u8, known: []u8) void {
+        var e = self.doc.node(tab.node).first
+        while e != NO_ENTRY {
+            let m = self.doc.entry(e) ?? return
+            if not self.is_seen(e) {
+                let range = self.key_range(e)
+                let name = toml.bytes_of(self.strings, m.key)
+                if code == "X0104" {
+                    let line = self.line_no(range)
+                    self.rep.reportf(
+                        code,
+                        range,
+                        fmt("charmi.toml:{}: error: `{}.{}` is not known", line, tab.name, name),
+                    )
+                    self.rep.add_help(
+                        fmt(
+                            "`[fmt]` has `plugins = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`, `export = [..]` (the plugins dependents may use), `groups = [\"pedantic\", \"restriction\"]` (built-in groups to turn on) and the table `[fmt.limits]` (`fn-lines = 60`, `cognitive-complexity = 25`); the rule levels are the table `[lints]`",
+                        ),
+                    )
+                } else {
+                    self.rep.reportf(code, range, fmt("unknown key `{}` in `{}`", name, tab.name))
+                    self.rep.add_help(fmt("the keys of `{}` are: {}", tab.name, known))
+                }
+            }
+            e = m.next
+        }
+    }
+
+    /// True when the value of `key` (entry `e`) has kind `want`; else reports `K0001` at the entry.
+    pub fn expect(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        e: u32,
+        got: toml.Kind,
+        want: toml.Kind,
+        what: []u8,
+    ) bool {
+        if got == want { return true }
+        let range = self.key_range(e)
+        let path = Dotted { head: tab.name, key }
+        match want {
+            .Str => self.say_str(range, path, tab.name, key),
+            .Bool => self.say_with(
+                range,
+                fmt("`{}` in `charmi.toml` must be `true` or `false`", path),
+                "not a boolean",
+                fmt("{}", bool_help(tab.name, key)),
+            ),
+            .Int => self.say_int(range, path, tab.name, key),
+            .Table => if tab.name == "profile" {
+                self.say_with(
+                    range,
+                    fmt("`{}` must be a table (`[{}]`)", path, path),
+                    "not a table",
+                    fmt("write a table header with its keys below, e.g. `[profile.release]`"),
+                )
+            } else {
+                self.say_with(
+                    range,
+                    fmt("`{}` in `charmi.toml` must be a table (`[{}]`)", path, key),
+                    "not a table",
+                    fmt("write a table header with the entries below it, e.g. `[dependencies]`"),
+                )
+            },
+            _ => self.say_list(range, path, tab.name, key, what),
+        }
+        false
+    }
+
+    // A value that is not a string.
+    fn say_str(self: &mut Reader, range: Range, path: Dotted, head: []u8, key: []u8) void {
+        if head == "lints" {
+            self.say_with(
+                range,
+                fmt("`{}` in `charmi.toml` must be a level string", path),
+                "not a string",
+                fmt(
+                    "write `NAME = \"allow\" | \"warn\" | \"forbid\"` (a rule or group), `level = \"forbid\"` (all) or `max_file_lines = 1000`",
+                ),
+            )
+        } else if head == "cache" and key == "remote" {
+            self.say_with(
+                range,
+                fmt("`{}` in `charmi.toml` must be a URL", path),
+                "not a non-empty string",
+                fmt(
+                    "write e.g. `remote = \"https://cache.example.com/charmi\"` or `\"file:///mnt/cache\"`",
+                ),
+            )
+        } else {
+            self.say_with(
+                range,
+                fmt("`{}` in `charmi.toml` must be a string", path),
+                "not a string",
+                fmt("put the value in quotes, e.g. `{} = \"{}\"`", key, example_of(key)),
+            )
+        }
+    }
+
+    // A value that is not a list of strings (or not an array of tables).
+    fn say_list(
+        self: &mut Reader,
+        range: Range,
+        path: Dotted,
+        head: []u8,
+        key: []u8,
+        what: []u8,
+    ) void {
+        if head == "fmt" {
+            let line = self.line_no(range)
+            self.rep.reportf(
+                "X0104",
+                range,
+                fmt("charmi.toml:{}: error: `{}` must be a list of strings", line, path),
+            )
+            self.rep.add_help(fmt("write `{} = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`", key))
+        } else if head == "features" {
+            self.say_with(
+                range,
+                fmt(
+                    "`{}` in `charmi.toml` must be a list of features and `dep:NAME` entries",
+                    path,
+                ),
+                not_label(what),
+                fmt(
+                    "write e.g. `tls = [\"dep:rustls\", \"fast\"]`, or `fast = []` for a feature of its own",
+                ),
+            )
+        } else if head == "audit" and key == "allow_unsafe" {
+            self.say_with(
+                range,
+                fmt(
+                    "`{}` in `charmi.toml` must be a list of dependency names and module paths",
+                    path,
+                ),
+                not_label(what),
+                fmt("write e.g. `allow_unsafe = [\"std\", \"net.http.*\"]`"),
+            )
+        } else {
+            self.say_with(
+                range,
+                fmt("`{}` in `charmi.toml` must be {}", path, what),
+                not_label(what),
+                fmt("write e.g. `{} = [{}]`", key, example_item(key)),
+            )
+        }
+    }
+
+    // A value that is not a whole number, or is out of range.
+    pub fn say_int(self: &mut Reader, range: Range, path: Dotted, head: []u8, key: []u8) void {
+        if head == "build" and key == "fetch-limit" {
+            self.say_with(
+                range,
+                fmt(
+                    "`{}` in `charmi.toml` must be a non-negative integer in MiB, e.g. `fetch-limit = 500`",
+                    path,
+                ),
+                "not a non-negative integer",
+                fmt("write the size limit in MiB, e.g. `fetch-limit = 500`, or 0 for none"),
+            )
+        } else {
+            self.say_with(
+                range,
+                fmt("`{}` in `charmi.toml` must be a non-negative whole number", path),
+                "not a non-negative integer",
+                fmt("write a whole number, e.g. `{} = 1`", key),
+            )
+        }
+    }
+
+    /// Reports a problem with the text under its span and a help line.
+    pub fn say_with(
+        self: &mut Reader,
+        range: Range,
+        comptime M: type,
+        @noescape message: M,
+        @noescape label: []u8,
+        comptime H: type,
+        @noescape help: H,
+    ) void {
+        self.rep.reportf(self.kind.code(), range, message)
+        self.rep.add_label(fmt("{}", label))
+        self.rep.add_help(help)
+    }
+
+    /// Reports a problem with the text under its span and a help line.
+    pub fn say_code(
+        self: &mut Reader,
+        code: []u8,
+        range: Range,
+        comptime M: type,
+        @noescape message: M,
+        @noescape label: []u8,
+        comptime H: type,
+        @noescape help: H,
+    ) void {
+        self.rep.reportf(code, range, message)
+        self.rep.add_label(fmt("{}", label))
+        self.rep.add_help(help)
+    }
+
+    /// Reports `K0001` with a formatted message at `range`.
+    pub fn say_at(self: &mut Reader, range: Range, comptime M: type, @noescape message: M) void {
+        self.rep.reportf(self.kind.code(), range, message)
+    }
+
+    fn table_at(self: &Reader, e: u32, node: u32) Range {
+        if self.doc.node_span(node).is_some() { self.value_range(node) } else { self.key_range(e) }
+    }
+
+    fn mark(self: &mut Reader, e: u32) void {
+        while self.seen.len() <= (e as usize) {
+            let _ = self.seen.push(false)
+        }
+        if self.seen.get_mut(e as usize) is Some(s) { *s = true }
+    }
+
+    fn is_seen(self: &Reader, e: u32) bool { *(self.seen.get(e as usize) ?? &false) }
+}
+
+// `a, b, c`: a list of names as text.
+const Joined = struct {
+    names: []([]u8),
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        for (i, n) in self.names.enumerate() {
+            if i > 0 { w.write_all(", ")? }
+            w.write_all(n)?
+        }
+        Ok()
+    }
+}
+
+fn kind_name(k: toml.Kind) []u8 {
+    match k {
+        .Str => "a string",
+        .Int => "a whole number",
+        .Float => "a float",
+        .Bool => "a boolean",
+        .Datetime | .Date | .Time => "a date or time",
+        .Array => "a list",
+        .Table => "a table",
+    }
+}
+
+// `head.key`, or `key` at the root.
+pub const Dotted = struct {
+    pub head: []u8,
+    pub key: []u8,
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        w.write_all(self.head)?
+        if self.head.len > 0 and self.key.len > 0 { w.write_all(".")? }
+        w.write_all(self.key)
+    }
+}
+
+fn not_label(what: []u8) []u8 {
+    if what == "an array of tables" { "not an array of tables" } else { "not a list of strings" }
+}
+
+fn example_of(key: []u8) []u8 { if key == "name" { "app" } else { "value" } }
+
+fn example_item(key: []u8) []u8 {
+    if key == "authors" {
+        "\"Ada <ada@example.com>\""
+    } else if key == "roots" {
+        "\"src\""
+    } else {
+        "\"a\""
+    }
+}
+
+fn bool_help(head: []u8, key: []u8) []u8 {
+    if head == "build" and key == "pie" {
+        "write `pie = false` for a non-PIE executable at a fixed address"
+    } else {
+        "write `true` or `false`"
+    }
+}

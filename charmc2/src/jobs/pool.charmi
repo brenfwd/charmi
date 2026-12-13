@@ -1,0 +1,249 @@
+// jobs.pool: the worker pool every stage of a compile runs in.
+//
+// Exports, each imported by name (`import jobs.pool.Pool`): `Pool`, `Config`, `Schedule`, `Class`,
+// and, defined beside it and re-exported here, `Job`, `JobId`, `Scope`, `Future`, `WaitResult`,
+// `Slot` (jobs.job), `Stats`, `ClassStats` (jobs.stats), `SEGMENT` (jobs.locals).
+//
+// The modules of jobs/, one part of the protocol each: `record` (job records and their states),
+// `queues` (queued jobs, stealing, heavy permits), `slots` (running slots, thread states, parking),
+// `locals` (per-thread arenas, fibers, running frames), `core` (running, finishing, the wait
+// protocol), `job` (what a job sees), `stats`, and `testkit` (what the tests share).
+//
+// One `Pool` per session.  `pool.run(f)` runs a root job on the calling thread; a job is a closure
+// `fn(&Job) Stop!T` and opens scopes (`job.scope(fn |..| (s) { s.spawn(..)? .. })`) whose jobs may
+// borrow from it, spawns futures (`job.spawn_future(T, class, tag, f)`) that any job may `wait` for,
+// makes futures with no job behind them for a value another running job computes
+// (`job.future_for(T, producer, tag)`, completed by that producer), and takes a `Slot`
+// (`job.acquire(class)`) while it runs a child process.
+//
+// Time: the clock the driver lends is read for `Stats` only; no scheduling decision depends on it.
+//
+// The one budget.  The pool has `budget` running slots (`Config.threads`); a thread runs jobs only
+// while it holds one, so at most `budget` jobs run at any moment, across every nested scope, future
+// and child process of the session.  The caller of `run` holds the session's implicit slot, which is
+// never given back to the slot source (the same rule as a make jobserver's first token); the other
+// `budget - 1` come from `Tokens`: a local counter, or, when `Pool.init` is given a `Jobserver`, a
+// make-compatible pipe shared with other processes (a token is read only when a job is queued and
+// no slot is free, and written back as soon as its slot is free).  Threads are started lazily: at most
+// `budget + spares`, the extra ones replacing waiters that sleep.  With `threads = 1` no thread is
+// ever started.
+//
+// The protocol (model: specs/tla/jobs/WaitProtocol.tla).  A job record is `Queued` (in a worker's
+// queue, or the heavy queue), `Running` (on exactly one thread, its `owner`) or `Done` (its outcome
+// written).  `Queued -> Running` is one compare-and-swap by whoever claims it: a worker taking it
+// from a queue, or a waiter running it inline; a queue entry whose job was claimed elsewhere is
+// dropped when it is popped.  `Running -> Done` is done by its owner.  A thread is `Absent` (not
+// started), `Idle` (no slot, parked), `Run` (holds a slot), `Sleep(job)` (no slot, waits for `job`)
+// or `Ready` (woken, waits for a slot); every change of a thread's state and of the free-slot count
+// happens under the scheduler lock (`Sched`), and a freed slot goes first to a `Ready` thread, then
+// to an idle one when work is queued, then to a new thread below the ceiling.
+//
+// `wait(job)`, in order: done: return; queued: claim it and run it here; else claim a queued job of
+// its subtree (jobs spawned under it, transitively) and run that here; else, under the lock, follow
+// the chain "the thread running it sleeps on job2, the thread running job2 sleeps on ..." and, if it
+// leads back to this thread, return `Cycle` with the chain's tags; else sleep: give the slot back,
+// become `Sleep(job)` and wait to be made `Run` again.  A waiter holds, while it sleeps, only its
+// place on the stack of jobs it was running.  Helping only inside the subtree is what keeps an
+// acyclic graph from deadlocking: running an unrelated job on top of a waiting one could bury the
+// producer of a future that the unrelated job then waits for.  A cycle through jobs on one thread's
+// stack (a query that asks for itself) is the query engine's to detect before it waits; the pool
+// reports it as a `Cycle` too, but only when the chain is made of sleeping threads.
+//
+// At the thread ceiling a sleeping waiter's slot stays free until a running thread takes it.  That
+// cannot deadlock: the threads that are not asleep keep running (they hold slots or get the free
+// ones), every sleeper waits on a job that is queued or running on another thread, and following
+// sleepers from any of them ends at a thread that is not asleep, because a chain that came back to
+// its start was reported as a cycle instead of slept on.
+//
+// Determinism: nothing a job sees depends on the thread that runs it: `Job` hides the thread, and
+// a scope reports the error of its first failing job in spawn order, not the first in time.
+// `Schedule.Seeded` picks the next job and the next victim with a seeded generator: with
+// `threads = 1` a seed replays one schedule exactly; a scope then also waits for its jobs in a
+// seeded order, so one thread explores many orders.
+//
+// Rules for callers:
+// - A job may borrow only what outlives the `scope` call that spawned it, not the scope body's own
+//   locals: the compiler cannot check this (`@thread_spawn` is reserved to std), so the pool checks
+//   only that a job's closure is `Send`.
+// - A future made by `future_for` is completed or failed by its producer before the producer ends;
+//   a waiter that installs one where the producer can see it re-checks, after installing, whether
+//   the value is already there and completes the future itself if so (the protocol modelled in
+//   specs/tla/jobs, model `lazy`).  A cycle through one thread's own stack is the caller's to
+//   detect before it waits.
+// - `grow_stack` runs `f` on a `SEGMENT` (1 MiB) fiber stack, which the compiler checks against the
+//   deepest path reachable from `f`: every job a wait inside it may help with counts, recursion
+//   through jobs counts once, and a `@recursive(max_depth = N)` function reachable from `f` counts
+//   with its full bound.  A program with such a bound that does not fit does not compile; recurse
+//   through `grow_stack` instead.  A started thread's stack is 64 MiB under the same check.
+// - The caller of `Pool.run` must not itself run on a fiber of another scheduler: `grow_stack`
+//   makes each thread's own scheduler, which takes the thread's scheduler word.
+// - The pool's allocator must be safe to use from several threads.
+//
+// Costs (counted, in `Stats`): one record allocation per spawned job or future; about 2 queue-lock
+// acquisitions, 0.07 scheduler-lock acquisitions and 0.01 wake-ups per job for a fan-out of 1,111
+// jobs on 4 threads; no thread parks while a slot is free and a job is queued (`idle_while_ready`).
+// Measured wall times (benches at the end, 512 jobs of about 0.5 ms; 16 vCPUs of mixed fast and
+// slow cores under a load of 3 to 4; information, not an assertion): 1 thread 270 ms, 4 threads
+// 75 ms (3.7x), 8 threads 45 ms (6.1x), 16 threads 26-28 ms (9.9-10.5x); the CPU time per job
+// rises by 30% at 16 threads, the slow cores' share.
+
+import base.ctx.StopReason
+import base.stop.Stop
+import base.symbols.Symbols
+import jobs.core.Core
+import jobs.core.core_at
+import jobs.record.Boxed
+import jobs.record.claim_record
+import jobs.record.record_at
+import jobs.record.release
+import std.mem
+import std.mem.Allocator
+import std.sync.Atomic
+import std.time.Clock
+
+import jobs.job
+import jobs.jobserver
+import jobs.locals
+import jobs.stats
+
+/// What a job receives (jobs.job).
+pub const Job = job.Job
+/// A running job's name (jobs.job).
+pub const JobId = job.JobId
+/// The jobs of one `Job.scope` call (jobs.job).
+pub const Scope = job.Scope
+/// A running slot lent to a child process (jobs.job).
+pub const Slot = job.Slot
+/// A result jobs may wait for (jobs.job).
+pub fn Future(comptime T: type) type { job.Future(T) }
+/// How a `Job.wait` ended (jobs.job).
+pub fn WaitResult(comptime T: type) type { job.WaitResult(T) }
+/// The bytes of one `Job.grow_stack` segment (jobs.locals).
+pub const SEGMENT = locals.SEGMENT
+/// Running slots shared with other processes (jobs.jobserver).
+pub const Jobserver = jobserver.Jobserver
+/// The pool's accounting (jobs.stats).
+pub const Stats = stats.Stats
+/// What the jobs of one class cost (jobs.stats).
+pub const ClassStats = stats.ClassStats
+
+// -- configuration and statistics ---------------------------------------------------------------
+
+/// What a job is limited by besides the budget.
+pub const Class = enum {
+    /// Compute-bound work: up to the budget.
+    Ordinary,
+    /// Memory-heavy work (LLVM shards, links): up to `Config.heavy` at once.
+    Heavy,
+}
+
+/// How a worker picks its next job.
+pub const Schedule = enum {
+    /// Its own newest job, then the oldest job of another worker.
+    Lifo,
+    /// A job and a victim chosen by a generator seeded with the value; with one thread the same
+    /// seed gives the same order.
+    Seeded(u64),
+}
+
+/// How a pool is sized.  The caller computes the numbers (the core count, the memory budget);
+/// the pool reads nothing from the system.
+pub const Config = struct {
+    /// Running slots: the most jobs that run at once.  1 runs everything on the calling thread.
+    pub threads: u32,
+    /// The most `Heavy` jobs that run at once (at least 1).
+    pub heavy: u32,
+    /// Threads beyond `threads` that may be started to take the slots of sleeping waiters.
+    pub spares: u32,
+    /// How the next job is picked.
+    pub schedule: Schedule = .Lifo,
+
+    /// `threads` slots, one heavy job per 2 slots, as many spares as slots (none for 1 thread).
+    pub fn for_threads(threads: u32) Config {
+        let n = threads.max(1)
+        Config { threads: n, heavy: (n / 2).max(1), spares: if n == 1 { 0 } else { n } }
+    }
+}
+
+/// The session's worker pool: the one budget of running jobs.  `init`, any number of `run`s,
+/// `deinit`.  The allocator must be safe to use from several threads.
+pub const Pool = linear struct {
+    pub(package) core: usize,
+    last: ?StopReason,
+    // Lent for the pool's life: its jobs' contexts read them.
+    symbols: &Symbols,
+    cancel: &Atomic(bool),
+    clock: &Clock,
+
+    /// A pool for `config`.  Its jobs see `symbols`; `cancel` is the session's flag (set it to
+    /// cancel every job); `clock` is read only for `Stats`.  No thread starts before work does.
+    pub fn init(
+        alloc: Allocator,
+        config: Config,
+        symbols: &Symbols,
+        cancel: &Atomic(bool),
+        clock: &Clock,
+        jobserver: ?Jobserver,
+    ) Stop!Pool {
+        // SAFETY: addresses only; the pool keeps the borrows, so the referents outlive the core.
+        let (s, c, k) = unsafe {
+            (
+                @bit_cast(usize, symbols as *Symbols),
+                @bit_cast(usize, cancel as *Atomic(bool)),
+                @bit_cast(usize, clock as *Clock),
+            )
+        }
+        let core = Core.create(alloc, config, s, c, k, jobserver)?
+        Ok(Pool { core, last: None, symbols, cancel, clock })
+    }
+
+    /// Runs `f` as the root job on this thread, which holds the session's implicit slot, and
+    /// returns when every job it started (futures included) is done.
+    pub fn run(self: &mut Self, comptime T: type, comptime F: fn(&Job) Stop!T, f: F) Stop!T {
+        comptime if not F.send { @compile_error("a job's closure must be Send") }
+        // SAFETY: the pool owns its core.
+        let c = unsafe { core_at(self.core) }
+        let r = Boxed(F, T).create(c.alloc, .Ordinary, 0, 0, 1, f)?
+        _ = c.live.fetch_add(1, .SeqCst)
+        // The root was never queued: it is not on the count of claimable jobs.
+        _ = claim_record(r)
+        c.slots.hold_implicit(true)
+        c.run_here(0, r, false)
+        c.quiesce()
+        c.slots.hold_implicit(false)
+        // SAFETY: the root is done; its slot is read once and the root's reference dropped.
+        unsafe {
+            let rec = record_at(r)
+            self.last = rec.reason
+            let outcome = rec.outcome
+            let slot = Boxed(F, T).result_at(r)
+            let value = slot.read()
+            slot.write(None)
+            release(r)
+            if outcome is Some(e) {
+                mem.leak(?T, value)
+                return Err(e)
+            }
+            value.ok_or(Stop.Bug)
+        }
+    }
+
+    /// Why the last `run` stopped with `Bug` or `Unimplemented`: the root's reason, else the first
+    /// failed job's in spawn order.
+    pub fn reason(self: &Self) ?StopReason { self.last }
+
+    /// The accounting so far; read between runs.
+    pub fn stats(self: &Self) Stats {
+        // SAFETY: the pool owns its core.
+        unsafe { core_at(self.core) }.totals()
+    }
+
+    /// Ends the threads and frees the pool.
+    pub fn deinit(self: Self) void {
+        let Pool { core, last: _, symbols: _, cancel: _, clock: _ } = self
+        // SAFETY: no run is in progress (`run` borrows the pool); the threads are joined first.
+        unsafe {
+            Core.destroy(core)
+        }
+    }
+}

@@ -58,3 +58,23 @@ A body job never writes to shared state.
 The milestone tables of `PLAN.md`: the corpus without the standard library (M1), the safety families (M2,
 with `analysis/`), the whole corpus and the standard library's tests (M3), all through CIR.  Checking the
 compiler's own sources on 16 cores: elaboration under 1.5 s.
+
+## Decided with the query engine (read with the text above; where they differ, this wins)
+
+- Names: `Engine(Host)` is the shared engine (tables, generations, the saved table); `Host` is this directory's
+  shared context (pool, declarations, module graph, settings); `Db(Host)` is the per-job handle that holds the
+  asking computation's frame stack.  A compute function is `fn(db: &Db(Host), key: &Q.Key) Stop!Q.Result` and
+  asks through `db.get(Q, key)`.  It may not hand its `get`s to jobs it spawns.
+- A query declaration is a type (`Key`, `Result`, `NAME`, `SLOT`, `STORE`, `VERSION`, and the hooks
+  `fingerprint`, `save_key`, `load_key`, `recover`, `save`/`load`).  All declarations live in `sema/queries/`
+  (declarations only, no compute functions), which every stage may import; a stage registers its compute
+  function with `engine.provide(Q, f)`.  This is how a stage asks for a result a later stage computes.
+- Cycles: every member of a cycle gets the result of its declaration's `recover(db, &key, &Cycle)` and nothing
+  else, whatever the entry point; the chain starts at the member with the least stable key, and a query that
+  wants one diagnostic per cycle reports only when it is first in the chain.  `recover` may ask non-cyclic
+  queries only.
+- Depth is bounded by memory, not by a limit that programs can observe: the engine continues deep computations
+  on fresh stack segments.  Limits the language defines (instantiation depth, compile-time evaluation steps)
+  are counted by the stage that owns them, as a function of the key.
+- Long-lived sessions reuse results by reference across revisions (immutable generations); a cold process
+  reuses them through the saved table.  Both go through the same verification.

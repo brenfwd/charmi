@@ -2,12 +2,12 @@
 //
 // Exports, each imported by name (`import base.symbols.Symbols`): `Symbols`.
 //
-// An `AppendTable` of byte slices whose bytes live in a bump store over page blocks.  Neither a
-// slice nor its bytes ever move, so `text` hands out a slice without a lock or a copy.  std's
-// `Interner` and `heap.Arena` hold an allocator view, which keeps a type from being shared between
-// workers; hence the small store here.
+// An `AppendTable` of byte slices whose bytes live in a `base.store.Store`.  Neither a slice nor its
+// bytes ever move, so `text` hands out a slice without a lock or a copy.
 
 import base.stop.Stop
+import base.store.CHUNK_BYTES
+import base.store.Store
 import base.sym.KW_FN
 import base.sym.STD
 import base.sym.Sym
@@ -15,80 +15,10 @@ import base.sym.WELL_KNOWN
 import base.table.AppendTable
 import std.bench
 import std.hash.SipHash13
-import std.heap
-import std.mem
 import std.str
 import std.sync.Atomic
-import std.sync.Mutex
 import std.testing
 import std.thread
-
-// A chunk begins with two words: the address of the chunk before it (0: none) and its own size.
-const CHUNK_PREVIOUS: usize = 0
-const CHUNK_SIZE: usize = 1
-const CHUNK_HEADER_BYTES: usize = 16
-// A text longer than a chunk gets a chunk of its own.
-const CHUNK_BYTES: usize = 64 * 1024
-
-// Where the bytes of the symbols are kept: a chain of chunks, filled front to back.
-const ByteStore = struct {
-    // Address of the chunk being filled, 0 before the first.
-    chunk: usize,
-    // Bytes of it in use, header included.
-    used: usize,
-    // Its size.
-    size: usize,
-    // Bytes mapped in all chunks.
-    held: usize,
-
-    fn empty() ByteStore { ByteStore { chunk: 0, used: 0, size: 0, held: 0 } }
-
-    // Copies `bytes` into the store; the address of the copy.
-    fn keep(self: &mut ByteStore, bytes: []u8) Stop!usize {
-        if self.chunk == 0 or bytes.len > self.size - self.used { self.map_chunk(bytes.len)? }
-        let at = self.chunk + self.used
-        // SAFETY: the chunk has `bytes.len` free bytes from `at` on, and nothing else names them
-        // yet.
-        let copy = unsafe { mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, at), bytes.len) }
-        // `copy` is exactly as long as `bytes`, so this cannot be `TooShort`.
-        _ = mem.copy(u8, copy, bytes)
-        self.used += bytes.len
-        Ok(at)
-    }
-
-    // Starts a chunk with room for `need` bytes.
-    fn map_chunk(self: &mut ByteStore, need: usize) Stop!void {
-        let wanted = need.checked_add(CHUNK_HEADER_BYTES) ?? return Err(.OutOfMemory)
-        let size = if wanted > CHUNK_BYTES { wanted } else { CHUNK_BYTES }
-        let block = heap.page().alloc(u8, size)?
-        // SAFETY: a page block is aligned for a `usize` and larger than the two header words.
-        unsafe {
-            let header = @bit_cast(*mut usize, block)
-            *header.add(CHUNK_PREVIOUS) = self.chunk
-            *header.add(CHUNK_SIZE) = size
-        }
-        // SAFETY: a pointer and a `usize` have the same representation.
-        self.chunk = unsafe { @bit_cast(usize, block) }
-        self.used = CHUNK_HEADER_BYTES
-        self.size = size
-        self.held += size
-    }
-
-    // Unmaps every chunk.
-    fn unmap(self: ByteStore) void {
-        var chunk = self.chunk
-        while chunk != 0 {
-            // SAFETY: `map_chunk` wrote the header and allocated the chunk with the size it
-            // records; nothing reads the chunk again.
-            unsafe {
-                let header = @bit_cast(*mut usize, chunk)
-                let previous = *header.add(CHUNK_PREVIOUS)
-                heap.page().free(u8, @bit_cast(*mut u8, chunk), *header.add(CHUNK_SIZE))
-                chunk = previous
-            }
-        }
-    }
-}
 
 /// The session's symbols: every name the compiler handles, each stored once.
 ///
@@ -99,13 +29,13 @@ const ByteStore = struct {
 /// run.
 pub const Symbols = linear struct {
     table: AppendTable([]u8, Sym),
-    store: Mutex(ByteStore),
+    store: Store,
 
     /// The table with the well-known symbols in it.
     pub fn init() Stop!Symbols {
         let symbols = Symbols {
             table: AppendTable([]u8, Sym).init()?,
-            store: Mutex(ByteStore).init(ByteStore.empty())
+            store: Store.init(),
         }
         errdefer symbols.deinit()
         for text in WELL_KNOWN { _ = symbols.intern(text)? }
@@ -116,7 +46,7 @@ pub const Symbols = linear struct {
     pub fn deinit(self: Symbols) void {
         let Symbols { table, store } = self
         table.deinit()
-        store.into_inner().unmap()
+        store.deinit()
     }
 
     /// The symbol of `bytes`, which are copied when they are new; the caller's slice is not kept.
@@ -124,7 +54,7 @@ pub const Symbols = linear struct {
         self.table.intern_with(
             hash_of(bytes),
             fn |bytes| (have) { *have == bytes },
-            fn |self, bytes| () Stop![]u8 { self.keep(bytes) },
+            fn |self, bytes| () Stop![]u8 { self.store.keep_bytes(bytes) },
         )
     }
 
@@ -135,21 +65,7 @@ pub const Symbols = linear struct {
     pub fn len(self: &Symbols) usize { self.table.len() }
 
     /// The bytes of memory mapped for the table and the texts, for the session's budget.
-    pub fn bytes(self: &Symbols) usize {
-        var store = self.store.lock()
-        defer store.unlock()
-        self.table.bytes() + store.get().held
-    }
-
-    // A copy of `bytes` that lives as long as the table.
-    fn keep(self: &Symbols, bytes: []u8) Stop![]u8 {
-        var store = self.store.lock()
-        defer store.unlock()
-        let at = store.get_mut().keep(bytes)?
-        // SAFETY: `keep` copied `bytes.len` bytes to `at`; they are never written again and stay
-        // mapped until `deinit`.
-        Ok(unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, at), bytes.len) })
-    }
+    pub fn bytes(self: &Symbols) usize { self.table.bytes() + self.store.bytes() }
 }
 
 // The table's hash of a text.  Unkeyed: the table is not exposed to chosen input across a trust

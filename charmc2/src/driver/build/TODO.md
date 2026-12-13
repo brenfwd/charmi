@@ -1,6 +1,6 @@
 # driver/build/: building a package
 
-Layer 8.  Depends on: every layer below, `driver/jobs`, `driver/session`, `driver/cache`.  Milestone 1 (one
+Layer 8.  Depends on: every layer below, `jobs`, `driver/session`, `driver/cache`.  Milestone 1 (one
 package, the development profile, host target), 4 (profiles, cross targets), 6 (steps, generators, C sources).
 Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, and
 `charmc2/inventory/std-contract.md` sections 3-5.

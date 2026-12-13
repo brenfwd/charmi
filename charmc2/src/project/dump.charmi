@@ -1,0 +1,442 @@
+// project.dump: a manifest as text, one `key = value` line per fact, in a fixed order.
+//
+// Exports: `dump`.
+//
+// The form is what the fixtures compare against, and what a person reads to see what a file means: tables
+// are written as `[name]` headers, absent optional keys are left out, and every list is written in file order.
+
+import project.manifest.*
+import project.version.Requirement
+import std.str.FormatError
+import std.toml.Text
+
+/// Writes `m` to `out`.
+pub fn dump(m: &Manifest, out: &mut List(u8)) AllocError!void {
+    var w = Out { buf: out }
+    dump_package(m, &mut w)?
+    dump_sources(m, &mut w)?
+    dump_dependencies(m, &mut w)?
+    dump_features(m, &mut w)?
+    dump_build(m, &mut w)?
+    dump_profiles(m, &mut w)?
+    dump_policy(m, &mut w)?
+    w.list(m, "ignored", m.ignored)
+}
+
+// The output with line helpers.
+const Out = struct {
+    buf: &mut List(u8),
+
+    fn raw(self: &mut Out, text: []u8) AllocError!void { self.buf.extend_from_slice(text) }
+
+    // A formatted value, without a line end.
+    fn put(self: &mut Out, comptime F: type, value: F) AllocError!void {
+        value.append_to_bytes(self.buf).map_err(fn (e: FormatError) { AllocError.OutOfMemory })
+    }
+
+    fn line(self: &mut Out, text: []u8) AllocError!void {
+        self.raw(text)?
+        self.buf.push(b'\n')
+    }
+
+    fn header(self: &mut Out, name: []u8) AllocError!void {
+        self.raw("[")?
+        self.raw(name)?
+        self.line("]")
+    }
+
+    // `key = value`.
+    fn kv(self: &mut Out, key: []u8, value: []u8) AllocError!void {
+        self.raw(key)?
+        self.raw(" = ")?
+        self.line(value)
+    }
+
+    fn text(self: &mut Out, m: &Manifest, key: []u8, t: ?Text) AllocError!void {
+        if t is Some(x) { self.kv(key, m.bytes(x))? }
+        Ok()
+    }
+
+    // `key = [a, b]`, left out when empty.
+    fn list(self: &mut Out, m: &Manifest, key: []u8, r: Rows) AllocError!void {
+        if r.len == 0 { return Ok() }
+        self.raw(key)?
+        self.raw(" = [")?
+        for (i, t) in m.strs(r).enumerate() {
+            if i > 0 { self.raw(", ")? }
+            self.raw(m.bytes(t))?
+        }
+        self.line("]")
+    }
+
+    fn flag(self: &mut Out, key: []u8, value: bool) AllocError!void {
+        self.kv(key, if value { "true" } else { "false" })
+    }
+
+    fn opt_flag(self: &mut Out, key: []u8, value: ?bool) AllocError!void {
+        if value is Some(v) { self.flag(key, v)? }
+        Ok()
+    }
+
+    // `key = 42`, left out when absent.
+    fn number(self: &mut Out, key: []u8, value: ?u64) AllocError!void {
+        let Some(v) = value else { return Ok() }
+        self.raw(key)?
+        self.raw(" = ")?
+        self.put(fmt("{}", v))?
+        self.line("")
+    }
+}
+
+fn dump_package(m: &Manifest, w: &mut Out) AllocError!void {
+    let p = m.pkg
+    w.header("package")?
+    w.text(m, "name", p.name)?
+    w.text(m, "version", p.version)?
+    w.text(m, "main", p.main)?
+    w.text(m, "id", p.id)?
+    w.text(m, "toolchain", p.toolchain)?
+    w.number("main-stack", p.main_stack)?
+    w.number("max-grow-stack", p.max_grow_stack)?
+    w.text(m, "description", p.description)?
+    w.text(m, "license", p.license)?
+    w.text(m, "homepage", p.homepage)?
+    w.list(m, "authors", p.authors)?
+    if p.dist is Some(d) { dump_dist(m, w, &d)? }
+    if p.service is Some(s) { dump_service(m, w, "package.service", &s)? }
+    Ok()
+}
+
+fn dump_dist(m: &Manifest, w: &mut Out, d: &Dist) AllocError!void {
+    w.header("package.dist")?
+    w.text(m, "name", d.name)?
+    w.list(m, "targets", d.targets)?
+    for f in m.format_list(d.formats) { w.kv("format", format_name(f))? }
+    w.text(m, "url", d.url)?
+    w.list(m, "include", d.include)?
+    for p in m.pair_list(d.links) { w.kv(m.bytes(p.key), m.bytes(p.value))? }
+    for e in m.etc_list(d.etc) {
+        w.raw("etc = ")?
+        w.raw(m.bytes(e.src))?
+        if e.dst is Some(to) {
+            w.raw(" -> ")?
+            w.raw(m.bytes(to))?
+        }
+        w.line("")?
+    }
+    w.text(m, "overview", d.overview)?
+    w.text(m, "entrypoint", d.entrypoint)?
+    match d.ca_roots {
+        .Host => {},
+        .None => w.kv("ca-roots", "false")?,
+        .File(f) => w.kv("ca-roots", m.bytes(f))?,
+    }
+    w.flag("strip", d.strip)?
+    w.text(m, "sign-key", d.sign_key)?
+    w.text(m, "sign-passphrase-file", d.sign_passphrase_file)?
+    w.text(m, "sign", d.sign)?
+    w.text(m, "post-link", d.hooks.post_link)?
+    w.text(m, "post-archive", d.hooks.post_archive)?
+    for h in m.target_hook_list(d.target_hooks) {
+        w.kv("hooks", m.bytes(h.target))?
+        w.text(m, "  post-link", h.hooks.post_link)?
+        w.text(m, "  post-archive", h.hooks.post_archive)?
+    }
+    w.list(m, "deb.recommends", d.deb_recommends)?
+    w.list(m, "deb.suggests", d.deb_suggests)
+}
+
+fn format_name(f: DistFormat) []u8 {
+    match f {
+        .Deb => "deb",
+        .Rpm => "rpm",
+        .Oci => "oci",
+        .Zip => "zip",
+        .Brew => "brew",
+    }
+}
+
+fn dump_service(m: &Manifest, w: &mut Out, name: []u8, s: &Service) AllocError!void {
+    w.header(name)?
+    w.kv("kind", kind_name(s.kind))?
+    w.text(m, "listen", s.listen)?
+    w.list(m, "ports", s.ports)?
+    w.text(m, "watchdog", s.watchdog)?
+    w.text(m, "stop_timeout", s.stop_timeout)?
+    w.text(m, "restart_delay", s.restart_delay)?
+    w.flag("hardening", s.hardening)?
+    w.flag("state", s.state)?
+    w.flag("logs", s.logs)?
+    w.flag("private_tmp", s.private_tmp)?
+    w.flag("private_devices", s.private_devices)?
+    w.flag("no_new_privileges", s.no_new_privileges)?
+    w.flag("socket", s.socket)?
+    match s.user {
+        .Dynamic => w.kv("user", "dynamic")?,
+        .Root => w.kv("user", "root")?,
+        .Named(n) => w.kv("user", m.bytes(n))?,
+    }
+    w.kv("protect_system", system_name(s.protect_system))?
+    w.kv("protect_home", home_name(s.protect_home))?
+    w.list(m, "capabilities", s.capabilities)?
+    w.list(m, "read_write_paths", s.read_write_paths)?
+    w.number("open_files", s.open_files.map(fn (n: u32) u64 { n as u64 }))?
+    w.number("systemd", s.systemd.map(fn (n: u32) u64 { n as u64 }))?
+    w.list(m, "credentials", s.credentials)?
+    w.text(m, "label", s.label)?
+    w.flag("instances", s.instances)
+}
+
+fn kind_name(k: ServiceKind) []u8 {
+    match k {
+        .Notify => "notify",
+        .Simple => "simple",
+        .Oneshot => "oneshot",
+    }
+}
+
+fn system_name(p: ProtectSystem) []u8 {
+    match p {
+        .Yes => "yes",
+        .Full => "full",
+        .Strict => "strict",
+        .No => "no",
+    }
+}
+
+fn home_name(p: ProtectHome) []u8 {
+    match p {
+        .Yes => "yes",
+        .ReadOnly => "read-only",
+        .Tmpfs => "tmpfs",
+        .No => "no",
+    }
+}
+
+fn dump_sources(m: &Manifest, w: &mut Out) AllocError!void {
+    w.header("source")?
+    if m.source_roots is Some(r) { w.list(m, "roots", r)? }
+    w.list(m, "path", m.source_path)
+}
+
+fn dump_dependencies(m: &Manifest, w: &mut Out) AllocError!void {
+    w.header("dependencies")?
+    for d in m.dependency_list() { dump_dependency(m, w, &d)? }
+    w.header("dev-dependencies")?
+    for d in m.dev_dependency_list() { dump_dependency(m, w, &d)? }
+    w.header("patch")?
+    for p in m.patch_list() { w.kv(m.bytes(p.name), m.bytes(p.path))? }
+    Ok()
+}
+
+fn dump_dependency(m: &Manifest, w: &mut Out, d: &Dependency) AllocError!void {
+    w.raw(m.bytes(d.name))?
+    w.raw(": ")?
+    match d.source {
+        .Path(p) => {
+            w.raw("path ")?
+            w.raw(m.bytes(p))?
+        },
+        .Git(g) => dump_git(m, w, &g)?,
+        .Toolchain => w.raw("toolchain")?,
+    }
+    if d.version is Some(v) { dump_requirement(m, w, &v)? }
+    if d.optional { w.raw(" optional")? }
+    if not d.default_features { w.raw(" no-default-features")? }
+    for f in m.strs(d.features) {
+        w.raw(" +")?
+        w.raw(m.bytes(f))?
+    }
+    w.line("")
+}
+
+fn dump_git(m: &Manifest, w: &mut Out, g: &Git) AllocError!void {
+    w.raw("git ")?
+    if g.shorthand { w.raw("https://")? }
+    w.raw(m.bytes(g.url))?
+    match g.reference {
+        .Free => {},
+        .Rev(x) => {
+            w.raw(" rev ")?
+            w.raw(m.bytes(x))?
+        },
+        .Tag(x) => {
+            w.raw(" tag ")?
+            w.raw(m.bytes(x))?
+        },
+        .Branch(x) => {
+            w.raw(" branch ")?
+            w.raw(m.bytes(x))?
+        },
+    }
+    if g.subdir is Some(s) {
+        w.raw(" subdir ")?
+        w.raw(m.bytes(s))?
+    }
+    Ok()
+}
+
+fn dump_requirement(m: &Manifest, w: &mut Out, r: &Requirement) AllocError!void {
+    w.raw(" version ")?
+    w.put(fmt("{}", r.major))?
+    if r.minor is Some(n) { w.put(fmt(".{}", n))? }
+    if r.patch is Some(n) { w.put(fmt(".{}", n))? }
+    if r.pre is Some(p) {
+        w.raw("-")?
+        w.raw(m.bytes(p))?
+    }
+    Ok()
+}
+
+fn dump_features(m: &Manifest, w: &mut Out) AllocError!void {
+    w.header("features")?
+    for f in m.feature_list() {
+        w.raw(m.bytes(f.name))?
+        w.raw(" =")?
+        for item in m.items_of(&f) {
+            match item {
+                .Feature(n) => {
+                    w.raw(" ")?
+                    w.raw(m.bytes(n))?
+                },
+                .Dep(n) => {
+                    w.raw(" dep:")?
+                    w.raw(m.bytes(n))?
+                },
+            }
+        }
+        w.line("")?
+    }
+    w.header("options")?
+    for o in m.option_list() {
+        w.raw(m.bytes(o.name))?
+        w.raw(" = ")?
+        match o.value {
+            .Bool(b) => w.raw(if b { "true" } else { "false" })?,
+            .Int(n) => w.put(fmt("{}", n))?,
+            .Str(s) => w.raw(m.bytes(s))?,
+        }
+        w.line("")?
+    }
+    Ok()
+}
+
+fn dump_build(m: &Manifest, w: &mut Out) AllocError!void {
+    let b = m.build
+    w.header("build")?
+    w.list(m, "c_sources", b.c_sources)?
+    w.list(m, "c_include", b.c_include)?
+    w.list(m, "c_flags", b.c_flags)?
+    w.list(m, "link_args", b.link_args)?
+    w.flag("static", b.is_static)?
+    w.flag("pie", b.pie)?
+    w.kv("c-malloc", if b.c_malloc == .Charmi { "charmi" } else { "scudo" })?
+    w.text(m, "llvm-libc", b.llvm_libc)?
+    w.kv("leak_check", leak_name(b.leak_check))?
+    w.number("fetch-limit", b.fetch_limit.map(fn (n: u32) u64 { n as u64 }))?
+    w.list(m, "allow_dep_steps", b.allow_dep_steps)?
+    dump_build_entries(m, w)?
+    for bin in m.bin_list() {
+        w.kv("bin", m.bytes(bin.name))?
+        w.text(m, "  main", bin.main)?
+        if bin.service is Some(s) { dump_service(m, w, "bin.service", &s)? }
+    }
+    Ok()
+}
+
+fn dump_build_entries(m: &Manifest, w: &mut Out) AllocError!void {
+    for g in m.generate_list() {
+        w.kv("generate", m.bytes(g.name))?
+        w.kv("  module", m.bytes(g.module))?
+        w.list(m, "  inputs", g.inputs)?
+        w.number("  limit_steps", Some(g.limit_steps))?
+    }
+    for f in m.fetch_list() { w.kv("fetch", m.bytes(f.name))? }
+    for s in m.step_list() { w.kv("step", m.bytes(s.run))? }
+    Ok()
+}
+
+fn leak_name(l: LeakCheck) []u8 {
+    match l {
+        .Off => "false",
+        .On => "true",
+        .All => "all",
+    }
+}
+
+fn dump_profiles(m: &Manifest, w: &mut Out) AllocError!void {
+    for p in m.profile_list() {
+        w.raw("[profile.")?
+        w.raw(m.bytes(p.name))?
+        w.line("]")?
+        if p.opt_level is Some(o) { w.kv("opt-level", opt_name(o))? }
+        w.opt_flag("debug", p.debug)?
+        w.opt_flag("static", p.is_static)?
+        if p.leak_check is Some(l) { w.kv("leak-check", leak_name(l))? }
+        w.text(m, "inherits", p.inherits)?
+    }
+    for t in m.target_list() {
+        w.raw("[targets.")?
+        w.raw(m.bytes(t.triple))?
+        w.line("]")?
+        w.list(m, "c_flags", t.c_flags)?
+        w.list(m, "link_args", t.link_args)?
+        w.opt_flag("static", t.is_static)?
+        w.text(m, "runner", t.runner)?
+    }
+    Ok()
+}
+
+fn opt_name(o: OptLevel) []u8 {
+    match o {
+        .O0 => "0",
+        .O1 => "1",
+        .O2 => "2",
+        .O3 => "3",
+        .Os => "s",
+    }
+}
+
+fn dump_policy(m: &Manifest, w: &mut Out) AllocError!void {
+    if m.workspace is Some(ws) {
+        w.header("workspace")?
+        w.list(m, "members", ws.members)?
+        w.list(m, "exclude", ws.exclude)?
+        w.text(m, "toolchain", ws.toolchain)?
+        w.number("fetch-limit", ws.fetch_limit.map(fn (n: u32) u64 { n as u64 }))?
+        w.list(m, "allow_dep_steps", ws.allow_dep_steps)?
+    }
+    if m.audit is Some(a) {
+        w.header("audit")?
+        if a.allow_unsafe is Some(r) { w.list(m, "allow_unsafe", r)? }
+        w.flag("deny_unsafe", a.deny_unsafe)?
+    }
+    dump_lints(m, w)?
+    w.text(m, "cache.remote", m.cache_remote)?
+    if m.fmt is Some(f) {
+        w.header("fmt")?
+        w.list(m, "plugins", f.plugins)?
+        w.list(m, "export", f.exports)?
+        w.list(m, "groups", f.groups)?
+        for l in m.limit_list(&f) { w.number(m.bytes(l.name), Some(l.value as u64))? }
+    }
+    Ok()
+}
+
+fn dump_lints(m: &Manifest, w: &mut Out) AllocError!void {
+    let Some(l) = m.lints else { return Ok() }
+    w.header("lints")?
+    w.number("max_file_lines", l.max_file_lines.map(fn (n: u32) u64 { n as u64 }))?
+    if l.level is Some(v) { w.kv("level", lint_name(v))? }
+    for s in m.lint_list(&l) { w.kv(m.bytes(s.name), lint_name(s.level))? }
+    Ok()
+}
+
+fn lint_name(l: LintLevel) []u8 {
+    match l {
+        .Allow => "allow",
+        .Warn => "warn",
+        .Forbid => "forbid",
+        .Fix => "fix",
+    }
+}

@@ -1,0 +1,295 @@
+// cir.scan: the byte scanner under the text forms of this directory, and the number spelling
+// they share.
+//
+// Exports, each imported by name (`import cir.scan.Scan`): `Scan`, `ParseError`, `SyntaxError`,
+// `push_u128`, `parse_string`, `skip_string`.
+//
+// The text forms are line-oriented ASCII: a scanner is the text and an offset, and every reading
+// function either advances past what it read or leaves the offset where it was.  Arbitrary bytes
+// are refused with a `SyntaxError`, never trusted.
+
+import base.stop.Stop
+import base.text.push_unescaped
+import std.testing
+
+// The longest message kept; a longer one is cut.
+const MESSAGE_BYTES: usize = 63
+
+/// Where and why a text was refused.  It holds its message itself, so it outlives the text and
+/// the session it came from.
+pub const SyntaxError = struct {
+    /// The byte offset in the text at which reading stopped.
+    pub at: usize,
+    text: [MESSAGE_BYTES]u8,
+    len: u8,
+
+    /// The error "`what` expected at `at`".
+    pub fn init(at: usize, what: []u8) SyntaxError {
+        var text = [0u8] ** MESSAGE_BYTES
+        var len: u8 = 0
+        for (index, byte) in what.enumerate() {
+            let slot = text.get_mut(index) ?? break
+            *slot = byte
+            len += 1
+        }
+        SyntaxError { at, text, len }
+    }
+
+    /// What was expected there.
+    pub fn what(self: &SyntaxError) []u8 {
+        let all: []u8 = &self.text
+        all.slice(0, self.len as usize) ?? all
+    }
+}
+
+/// Why a text form could not be read.
+pub const ParseError = enum {
+    /// the compiler stopped
+    @from(Stop, AllocError) Stopped(Stop),
+    /// malformed text
+    Syntax(SyntaxError),
+    /// nested too deeply
+    StackExhausted,
+}
+
+const TAB: u8 = b'\t'
+const NEWLINE: u8 = b'\n'
+const RETURN: u8 = b'\r'
+const DECIMAL: u128 = 10
+const QUOTE: u8 = b'"'
+const BACKSLASH: u8 = b'\\'
+
+/// A text being read from left to right.
+pub const Scan = struct {
+    /// The whole text.
+    pub text: []u8,
+    /// The offset of the next byte to read.
+    pub at: usize,
+
+    /// A scanner at the start of `text`.
+    pub fn init(text: []u8) Scan { Scan { text, at: 0 } }
+
+    /// The next byte, `None` at the end.
+    pub fn peek(self: &Scan) ?u8 {
+        let byte = self.text.get(self.at) ?? return None
+        Some(*byte)
+    }
+
+    /// True when every byte was read.
+    pub fn at_end(self: &Scan) bool { self.at >= self.text.len }
+
+    /// The error "`what` expected here".
+    pub fn fail(self: &Scan, what: []u8) ParseError {
+        ParseError.Syntax(SyntaxError.init(self.at, what))
+    }
+
+    /// Skips spaces and tabs.
+    pub fn skip_spaces(self: &mut Scan) void {
+        while self.peek() is Some(byte) and (byte == b' ' or byte == TAB) { self.at += 1 }
+    }
+
+    /// Skips spaces, tabs, line ends and `//` comments.
+    pub fn skip_lines(self: &mut Scan) void {
+        loop {
+            self.skip_spaces()
+            let byte = self.peek() ?? return
+            if byte == NEWLINE or byte == RETURN {
+                self.at += 1
+            } else if self.starts_with("//") {
+                self.skip_comment()
+            } else {
+                return
+            }
+        }
+    }
+
+    /// After spaces: skips `lit` when the text continues with it.
+    pub fn eat(self: &mut Scan, lit: []u8) bool {
+        self.skip_spaces()
+        if not self.starts_with(lit) { return false }
+        self.at += lit.len
+        true
+    }
+
+    /// After spaces: skips the word `word` when the text continues with it and the word ends there.
+    pub fn eat_word(self: &mut Scan, word: []u8) bool {
+        self.skip_spaces()
+        if not self.starts_with(word) { return false }
+        if self.text.get(self.at + word.len) is Some(next) and is_word_byte(*next) { return false }
+        self.at += word.len
+        true
+    }
+
+    /// After spaces: skips `lit`, or fails with `what`.
+    pub fn expect(self: &mut Scan, lit: []u8, what: []u8) ParseError!void {
+        if self.eat(lit) { return Ok() }
+        Err(self.fail(what))
+    }
+
+    /// After spaces: a word of letters, digits and `_` that does not start with a digit.
+    pub fn word(self: &mut Scan) ?[]u8 {
+        self.skip_spaces()
+        let first = self.peek() ?? return None
+        if not is_word_byte(first) or is_digit(first) { return None }
+        let start = self.at
+        while self.peek() is Some(byte) and is_word_byte(byte) { self.at += 1 }
+        self.text.slice(start, self.at)
+    }
+
+    /// After spaces: a decimal number, `None` when there is no digit or it does not fit.
+    pub fn number(self: &mut Scan) ?u128 {
+        self.skip_spaces()
+        let start = self.at
+        var value: u128 = 0
+        while self.peek() is Some(byte) and is_digit(byte) {
+            let digit = (byte - b'0') as u128
+            let grown = value.checked_mul(DECIMAL) ?? return self.rewind(start)
+            value = grown.checked_add(digit) ?? return self.rewind(start)
+            self.at += 1
+        }
+        if self.at == start { return None }
+        Some(value)
+    }
+
+    /// After spaces: a decimal number that fits a `u32`.
+    pub fn number_u32(self: &mut Scan) ?u32 {
+        let start = self.at
+        let value = self.number() ?? return None
+        u32.try_from(value) ?? self.rewind_u32(start)
+    }
+
+    /// After spaces and an optional comment: the end of the line or of the text, or fails.
+    pub fn end_line(self: &mut Scan) ParseError!void {
+        self.skip_spaces()
+        if self.starts_with("//") { self.skip_comment() }
+        let byte = self.peek() ?? return Ok()
+        if byte == RETURN { self.at += 1 }
+        if self.peek() is Some(next) and next == NEWLINE {
+            self.at += 1
+            return Ok()
+        }
+        if self.at_end() { return Ok() }
+        Err(self.fail("end of line"))
+    }
+
+    /// True when the text continues with `lit` right here, without skipping spaces.
+    pub fn starts_with(self: &Scan, lit: []u8) bool {
+        let end = self.at.checked_add(lit.len) ?? return false
+        let rest = self.text.slice(self.at, end) ?? return false
+        rest == lit
+    }
+
+    // Skips to the end of the line, leaving the line end unread.
+    fn skip_comment(self: &mut Scan) void {
+        while self.peek() is Some(byte) and byte != NEWLINE { self.at += 1 }
+    }
+
+    // Goes back to `start`; the absent number.
+    fn rewind(self: &mut Scan, start: usize) ?u128 {
+        self.at = start
+        None
+    }
+
+    // Goes back to `start`; the absent number.
+    fn rewind_u32(self: &mut Scan, start: usize) ?u32 {
+        self.at = start
+        None
+    }
+}
+
+fn is_digit(byte: u8) bool { byte >= b'0' and byte <= b'9' }
+
+fn is_word_byte(byte: u8) bool {
+    is_digit(byte) or
+        byte == b'_' or
+        (byte >= b'a' and byte <= b'z') or
+        (byte >= b'A' and byte <= b'Z')
+}
+
+/// At a `"`: skips the string literal; the text between its quotes, as written.
+pub fn skip_string(scan: &mut Scan) ParseError![]u8 {
+    if scan.peek() != Some(QUOTE) { return Err(scan.fail("a string")) }
+    scan.at += 1
+    let start = scan.at
+    loop {
+        let byte = scan.peek() ?? return Err(scan.fail("the closing quote"))
+        if byte == QUOTE { break }
+        scan.at += if byte == BACKSLASH { 2 } else { 1 }
+    }
+    let spelled = scan.text.slice(start, scan.at) ?? return Err(scan.fail("the closing quote"))
+    scan.at += 1
+    Ok(spelled)
+}
+
+/// At a `"`: reads the string literal and appends the bytes it spells (the escapes of `base.text`).
+pub fn parse_string(scan: &mut Scan, out: &mut List(u8)) ParseError!void {
+    let start = scan.at
+    let spelled = skip_string(scan)?
+    if push_unescaped(out, spelled) is Err(_) {
+        scan.at = start
+        return Err(scan.fail("a string"))
+    }
+}
+
+/// Appends `x` in decimal.
+pub fn push_u128(out: &mut List(u8), x: u128) AllocError!void {
+    var digits = [0u8] ** 40
+    var count: usize = 0
+    var rest = x
+    loop {
+        let digit = (rest % DECIMAL).truncate(u8)
+        if digits.get_mut(count) is Some(slot) { *slot = b'0' + digit }
+        count += 1
+        rest /= DECIMAL
+        if rest == 0 { break }
+    }
+    while count > 0 {
+        count -= 1
+        if digits.get(count) is Some(digit) { out.push(*digit)? }
+    }
+}
+
+test "words, numbers and punctuation are read after spaces" {
+    var scan = Scan.init("  let %12: usize // note\nnext")
+    expect scan.eat_word("let")
+    expect not scan.eat_word("ne")
+    expect scan.eat("%")
+    testing.expect_eq(Some(12u32), scan.number_u32())?
+    expect scan.eat(":")
+    testing.expect_eq([]u8, "usize", scan.word() ?? "")?
+    expect scan.end_line() is Ok(_)
+    expect scan.eat_word("next")
+    expect scan.at_end()
+}
+
+test "a word is not a prefix of a longer word, and a number that does not fit is not read" {
+    var scan = Scan.init("letter 4294967296 340282366920938463463374607431768211456")
+    expect not scan.eat_word("let")
+    expect scan.eat_word("letter")
+    expect scan.number_u32() is None
+    testing.expect_eq(Some(4294967296u128), scan.number())?
+    expect scan.number() is None
+}
+
+test "end_line refuses text before the line end and says where" {
+    var scan = Scan.init("a b\n")
+    expect scan.eat_word("a")
+    match scan.end_line() {
+        Ok(_) => return Err(error.Accepted),
+        Err(e) => match e {
+            .Syntax(syntax) => {
+                testing.expect_eq(2usize, syntax.at)?
+                testing.expect_eq([]u8, "end of line", syntax.what())?
+            },
+            .Stopped(_) | .StackExhausted => return Err(error.WrongError),
+        },
+    }
+}
+
+test "numbers are written in decimal" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    push_u128(&mut out, 0)?
+    out.push(b' ')?
+    push_u128(&mut out, 340282366920938463463374607431768211455)?
+    testing.expect_eq([]u8, "0 340282366920938463463374607431768211455", &out)?
+}

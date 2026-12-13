@@ -1,0 +1,790 @@
+// project.settings: the resolved configuration of one compile.
+//
+// Exports: `Settings`, `Overrides`, `OptionSetting`, `SettingValue`, `FeatureRequest`, `LintSetting`, `resolve`.
+//
+// A manifest says what a package asks for; the command line says what this run asks for.  `resolve` merges
+// them by the specification's order (a flag wins over the profile, the profile over `[targets]`, which wins
+// over `[build]`), applies `inherits`, selects the root package's features and options, and the result's
+// `fingerprint` is what the build cache is keyed with.  The profile's name is not part of it, only what the
+// profile resolved to.  Problems that belong to the command line (`K0002` for a feature, `K0003` for an
+// option, `K0001` for an unknown profile) go to the given `Problems` with an empty range.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import project.fields
+import project.kit.Kit
+import project.manifest.*
+import project.problems.Problems
+import project.problems.Range
+import std.io
+import std.mem
+import std.toml.Text
+
+/// What the command line asks for; every field is absent or empty when the flag was not given.
+pub const Overrides = struct {
+    /// `--profile NAME`
+    pub profile: ?[]u8,
+    /// `--release`
+    pub release: bool,
+    /// `-O0` .. `-Os`
+    pub opt_level: ?OptLevel,
+    /// `-g` / `-g0`
+    pub debug: ?bool,
+    /// `--static` / `--no-static`
+    pub is_static: ?bool,
+    /// `--leak-check[=all]`
+    pub leak_check: ?LeakCheck,
+    /// `--pie` / `--no-pie`
+    pub pie: ?bool,
+    /// `--c-malloc`
+    pub c_malloc: ?CMalloc,
+    /// `--target`, as written
+    pub target: ?[]u8,
+    /// `--cpu`
+    pub cpu: ?[]u8,
+    /// `--target-features`
+    pub target_features: ?[]u8,
+    /// `--main-stack`, bytes
+    pub main_stack: ?u64,
+    /// `--max-grow-stack`, bytes
+    pub max_grow_stack: ?u64,
+    /// `--features`, each `name` or `package/name`
+    pub features: [][]u8,
+    pub no_default_features: bool,
+    pub all_features: bool,
+    /// `--option`, each `NAME=VALUE` or `PACKAGE/NAME=VALUE`
+    pub options: [][]u8,
+    /// `--link-arg`
+    pub link_args: [][]u8,
+}
+
+/// The value of an option.
+pub const SettingValue = enum {
+    Bool(bool),
+    Int(i64),
+    Str(Text),
+    /// An option of another package, whose type is not known here: the text as given.
+    Raw(Text),
+}
+
+/// One option of the build.
+pub const OptionSetting = struct {
+    /// The package it belongs to; empty for the root package.
+    pub owner: Text,
+    pub name: Text,
+    pub value: SettingValue,
+}
+
+/// A feature asked for in another package of the build (`--features pkg/name`).
+pub const FeatureRequest = struct {
+    pub owner: Text,
+    pub name: Text,
+}
+
+/// The level of a lint rule or group.
+pub const LintSetting = struct {
+    pub name: Text,
+    pub level: LintLevel,
+}
+
+/// The default stack sizes of the program's main thread and its grown segments.
+const DEFAULT_MAIN_STACK: u64 = 8388608
+const DEFAULT_MAX_GROW_STACK: u64 = 67108864
+
+/// The resolved settings.  Linear: `deinit` releases them.
+pub const Settings = linear struct {
+    pool: List(u8),
+    enabled: List(Text),
+    deps_on: List(Text),
+    foreign: List(FeatureRequest),
+    opts: List(OptionSetting),
+    links: List(Text),
+    lint_rows: List(LintSetting),
+    /// The profile that was chosen (`dev`, `release`, `small`, or a name of the manifest).
+    pub profile: Text,
+    pub opt_level: OptLevel,
+    pub debug: bool,
+    pub is_static: bool,
+    pub leak_check: LeakCheck,
+    pub pie: bool,
+    pub c_malloc: CMalloc,
+    /// The target as given; None is the host.
+    pub target: ?Text,
+    pub cpu: ?Text,
+    pub target_features: ?Text,
+    pub main_stack: u64,
+    pub max_grow_stack: u64,
+    pub max_file_lines: ?u32,
+    pub lint_level: ?LintLevel,
+
+    /// Releases the settings.
+    pub fn deinit(self: Settings) void {
+        let Settings {
+            pool,
+            enabled,
+            deps_on,
+            foreign,
+            opts,
+            links,
+            lint_rows,
+            profile: _,
+            opt_level: _,
+            debug: _,
+            is_static: _,
+            leak_check: _,
+            pie: _,
+            c_malloc: _,
+            target: _,
+            cpu: _,
+            target_features: _,
+            main_stack: _,
+            max_grow_stack: _,
+            max_file_lines: _,
+            lint_level: _,
+        } = self
+        pool.deinit()
+        enabled.deinit()
+        deps_on.deinit()
+        foreign.deinit()
+        opts.deinit()
+        links.deinit()
+        lint_rows.deinit()
+    }
+
+    /// The bytes of a text of the settings.
+    pub fn bytes(self: &Settings, t: Text) []u8 {
+        let a = t.start as usize
+        self.pool.as_slice().slice(a, a + (t.len as usize)) ?? ""
+    }
+
+    /// The root package's features that are on, in the manifest's order.
+    pub fn features(self: &Settings) []Text { self.enabled.as_slice() }
+
+    /// Whether the root package's feature `name` is on.
+    pub fn feature_on(self: &Settings, name: []u8) bool {
+        for t in self.enabled.as_slice() { if self.bytes(t) == name { return true } }
+        false
+    }
+
+    /// The optional dependencies the features turn on.
+    pub fn dependencies_on(self: &Settings) []Text { self.deps_on.as_slice() }
+
+    /// Features asked for in other packages.
+    pub fn foreign_features(self: &Settings) []FeatureRequest { self.foreign.as_slice() }
+
+    /// The options of the build.
+    pub fn options(self: &Settings) []OptionSetting { self.opts.as_slice() }
+
+    /// The link arguments, the manifest's then the command line's.
+    pub fn link_args(self: &Settings) []Text { self.links.as_slice() }
+
+    /// The lint settings of `[lints]`.
+    pub fn lint_settings(self: &Settings) []LintSetting { self.lint_rows.as_slice() }
+
+    /// What the build cache is keyed with: every resolved setting that can change what a compile makes
+    /// or reports, and nothing else (not the profile's name, not the order of the features).
+    pub fn fingerprint(self: &Settings) Fingerprint {
+        var h = Hasher.init()
+        h.update_u8(self.opt_level as u8)
+        h.update_bool(self.debug)
+        h.update_bool(self.is_static)
+        h.update_u8(self.leak_check as u8)
+        h.update_bool(self.pie)
+        h.update_u8(self.c_malloc as u8)
+        self.feed_text(&mut h, self.target)
+        self.feed_text(&mut h, self.cpu)
+        self.feed_text(&mut h, self.target_features)
+        h.update_u64(self.main_stack)
+        h.update_u64(self.max_grow_stack)
+        self.feed_features(&mut h)
+        self.feed_options(&mut h)
+        h.update_u64(self.links.len() as u64)
+        for l in self.links.as_slice() { h.update_bytes(self.bytes(l)) }
+        self.feed_lints(&mut h)
+        h.finish()
+    }
+
+    fn feed_text(self: &Settings, h: &mut Hasher, t: ?Text) void {
+        match t {
+            Some(x) => {
+                h.update_bool(true)
+                h.update_bytes(self.bytes(x))
+            },
+            None => h.update_bool(false),
+        }
+    }
+
+    fn feed_features(self: &Settings, h: &mut Hasher) void {
+        var parts = List(Fingerprint).init(self.pool.alloc)
+        for t in self.enabled.as_slice() { parts.push(part_of(self.bytes(t), "")) }
+        for f in self.foreign.as_slice() {
+            parts.push(part_of(self.bytes(f.owner), self.bytes(f.name)))
+        }
+        h.update_unordered(&mut parts)
+        parts.deinit()
+    }
+
+    fn feed_options(self: &Settings, h: &mut Hasher) void {
+        var parts = List(Fingerprint).init(self.pool.alloc)
+        for o in self.opts.as_slice() {
+            var p = Hasher.init()
+            p.update_bytes(self.bytes(o.owner))
+            p.update_bytes(self.bytes(o.name))
+            self.feed_value(&mut p, o.value)
+            parts.push(p.finish())
+        }
+        h.update_unordered(&mut parts)
+        parts.deinit()
+    }
+
+    fn feed_value(self: &Settings, h: &mut Hasher, v: SettingValue) void {
+        match v {
+            .Bool(b) => {
+                h.update_u8(0)
+                h.update_bool(b)
+            },
+            .Int(n) => {
+                h.update_u8(1)
+                h.update_u64(n.truncate(u64))
+            },
+            .Str(t) => {
+                h.update_u8(2)
+                h.update_bytes(self.bytes(t))
+            },
+            .Raw(t) => {
+                h.update_u8(3)
+                h.update_bytes(self.bytes(t))
+            },
+        }
+    }
+
+    fn feed_lints(self: &Settings, h: &mut Hasher) void {
+        h.update_u64(self.max_file_lines.map(fn (n: u32) u64 { n as u64 }) ?? 0)
+        h.update_u8(self.lint_level.map(fn (l: LintLevel) u8 { (l as u8) + 1 }) ?? 0)
+        var parts = List(Fingerprint).init(self.pool.alloc)
+        for l in self.lint_rows.as_slice() {
+            var p = Hasher.init()
+            p.update_bytes(self.bytes(l.name))
+            p.update_u8(l.level as u8)
+            parts.push(p.finish())
+        }
+        h.update_unordered(&mut parts)
+        parts.deinit()
+    }
+
+    fn keep(self: &mut Settings, s: []u8) Stop!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(Stop.OutOfMemory)
+        self.pool.extend_from_slice(s)?
+        Ok(Text { start, len: s.len.truncate(u32) })
+    }
+}
+
+// The fingerprint of a pair of names.
+fn part_of(a: []u8, b: []u8) Fingerprint {
+    var p = Hasher.init()
+    p.update_bytes(a)
+    p.update_bytes(b)
+    p.finish()
+}
+
+/// The settings of a compile of the package whose manifest is `m`.
+pub fn resolve(
+    alloc: Allocator,
+    m: &Manifest,
+    o: &Overrides,
+    problems: &mut Problems,
+) Stop!Settings {
+    var s = Settings {
+        pool: List(u8).init(alloc),
+        enabled: List(Text).init(alloc),
+        deps_on: List(Text).init(alloc),
+        foreign: List(FeatureRequest).init(alloc),
+        opts: List(OptionSetting).init(alloc),
+        links: List(Text).init(alloc),
+        lint_rows: List(LintSetting).init(alloc),
+        profile: NO_TEXT,
+        opt_level: .O0,
+        debug: false,
+        is_static: true,
+        leak_check: .Off,
+        pie: true,
+        c_malloc: .Scudo,
+        target: None,
+        cpu: None,
+        target_features: None,
+        main_stack: DEFAULT_MAIN_STACK,
+        max_grow_stack: DEFAULT_MAX_GROW_STACK,
+        max_file_lines: None,
+        lint_level: None,
+    }
+    let done = fill(alloc, &mut s, m, o, problems)
+    match done {
+        Ok(_) => Ok(s),
+        Err(e) => {
+            s.deinit()
+            Err(e)
+        },
+    }
+}
+
+const NO_TEXT: Text = Text { start: 0, len: 0 }
+
+fn fill(
+    alloc: Allocator,
+    s: &mut Settings,
+    m: &Manifest,
+    o: &Overrides,
+    problems: &mut Problems,
+) Stop!void {
+    resolve_profile(alloc, s, m, o, problems)?
+    resolve_target(s, m, o)?
+    resolve_features(alloc, s, m, o, problems)?
+    resolve_options(s, m, o, problems)?
+    resolve_lints(s, m)
+}
+
+// What a profile table or a built-in profile sets; absent means "not said here".
+const Layer = struct {
+    opt: OptLevel,
+    debug: bool,
+    is_static: ?bool,
+    leak_check: ?LeakCheck,
+}
+
+fn builtin_layer(name: []u8) ?Layer {
+    let opt = match name {
+        "dev" => OptLevel.O0,
+        "release" => OptLevel.O2,
+        "small" => OptLevel.Os,
+        _ => return None,
+    }
+    Some(Layer { opt, debug: false, is_static: None, leak_check: None })
+}
+
+// The profile the flags select: `--profile`, `--release`, else by `-O2` / `-Os`, else `dev`.
+fn chosen_profile(o: &Overrides) []u8 {
+    if o.profile is Some(p) { return p }
+    if o.release { return "release" }
+    match o.opt_level {
+        Some(.O2) => "release",
+        Some(.Os) => "small",
+        _ => "dev",
+    }
+}
+
+fn find_profile(m: &Manifest, name: []u8) ?Profile {
+    for p in m.profile_list() { if m.bytes(p.name) == name { return Some(p) } }
+    None
+}
+
+fn apply(layer: &mut Layer, p: &Profile) void {
+    if p.opt_level is Some(x) { layer.opt = x }
+    if p.debug is Some(x) { layer.debug = x }
+    if p.is_static is Some(x) { layer.is_static = Some(x) }
+    if p.leak_check is Some(x) { layer.leak_check = Some(x) }
+}
+
+// The layer of profile `name`: the built-in profile it comes from, then each table down the `inherits` chain.
+// A custom profile without `inherits` starts from `dev`; a name that is neither built in nor in the manifest
+// is `K0001`.
+fn layer_of(alloc: Allocator, m: &Manifest, name: []u8, problems: &mut Problems) Stop!?Layer {
+    var chain = List(Profile).init(alloc)
+    defer chain.deinit()
+    var base = name
+    var steps: usize = 0
+    while builtin_layer(base).is_none() {
+        let p = find_profile(m, base) ?? {
+            problems.reportf(
+                "K0001",
+                Range { lo: 0, hi: 0 },
+                fmt("there is no profile named `{}`", base),
+            )
+            return Ok(None)
+        }
+        chain.push(p)?
+        base = match p.inherits {
+            Some(t) => m.bytes(t),
+            None => "dev",
+        }
+        steps += 1
+        if steps > m.profile_list().len + 1 { return Ok(None) }
+    }
+    var layer = builtin_layer(base) ?? return Ok(None)
+    if find_profile(m, base) is Some(own) { apply(&mut layer, &own) }
+    while chain.pop() is Some(p) { apply(&mut layer, &p) }
+    Ok(Some(layer))
+}
+
+fn resolve_profile(
+    alloc: Allocator,
+    s: &mut Settings,
+    m: &Manifest,
+    o: &Overrides,
+    problems: &mut Problems,
+) Stop!void {
+    let name = chosen_profile(o)
+    s.profile = s.keep(name)?
+    let layer = layer_of(alloc, m, name, problems)?
+        ?? Layer { opt: .O0, debug: false, is_static: None, leak_check: None }
+    let target_static: ?bool = match target_table(m, o) {
+        Some(t) => t.is_static,
+        None => None,
+    }
+    s.opt_level = o.opt_level ?? layer.opt
+    s.debug = o.debug ?? layer.debug
+    s.is_static = o.is_static ?? layer.is_static ?? target_static ?? m.build.is_static
+    s.leak_check = o.leak_check ?? layer.leak_check ?? m.build.leak_check
+    s.pie = o.pie ?? m.build.pie
+    s.c_malloc = o.c_malloc ?? m.build.c_malloc
+    s.main_stack = o.main_stack ?? m.pkg.main_stack ?? DEFAULT_MAIN_STACK
+    s.max_grow_stack = o.max_grow_stack ?? m.pkg.max_grow_stack ?? DEFAULT_MAX_GROW_STACK
+}
+
+// The `[targets."T"]` table for the target given (matched as written: aliases are the target layer's).
+fn target_table(m: &Manifest, o: &Overrides) ?Target {
+    let want = o.target ?? return None
+    for t in m.target_list() { if m.bytes(t.triple) == want { return Some(t) } }
+    None
+}
+
+fn resolve_target(s: &mut Settings, m: &Manifest, o: &Overrides) Stop!void {
+    if o.target is Some(t) { s.target = Some(s.keep(t)?) }
+    if o.cpu is Some(c) { s.cpu = Some(s.keep(c)?) }
+    if o.target_features is Some(f) { s.target_features = Some(s.keep(f)?) }
+    for a in m.strs(m.build.link_args) { push_link(s, m.bytes(a))? }
+    if target_table(m, o) is Some(t) {
+        for a in m.strs(t.link_args) { push_link(s, m.bytes(a))? }
+    }
+    for a in o.link_args { push_link(s, a)? }
+    Ok()
+}
+
+fn push_link(s: &mut Settings, arg: []u8) Stop!void {
+    let t = s.keep(arg)?
+    s.links.push(t)?
+}
+
+fn resolve_lints(s: &mut Settings, m: &Manifest) Stop!void {
+    let Some(l) = m.lints else { return Ok() }
+    s.max_file_lines = l.max_file_lines
+    s.lint_level = l.level
+    for r in m.lint_list(&l) {
+        let name = s.keep(m.bytes(r.name))?
+        s.lint_rows.push(LintSetting { name, level: r.level })?
+    }
+    Ok()
+}
+
+// The index of the manifest's feature `name`.
+fn feature_at(m: &Manifest, name: []u8) ?usize {
+    for (i, f) in m.feature_list().enumerate() { if m.bytes(f.name) == name { return Some(i) } }
+    None
+}
+
+fn resolve_features(
+    alloc: Allocator,
+    s: &mut Settings,
+    m: &Manifest,
+    o: &Overrides,
+    problems: &mut Problems,
+) Stop!void {
+    var on = List(bool).init(alloc)
+    defer on.deinit()
+    for _ in m.feature_list() { on.push(o.all_features)? }
+    if not o.no_default_features and feature_at(m, "default") is Some(d) { set_on(&mut on, d) }
+    for request in o.features { ask(s, m, request, &mut on, problems)? }
+    close_features(s, m, &mut on)?
+    for (i, f) in m.feature_list().enumerate() {
+        if *(on.get(i) ?? &false) {
+            let t = s.keep(m.bytes(f.name))?
+            s.enabled.push(t)?
+        }
+    }
+    Ok()
+}
+
+fn set_on(on: &mut List(bool), i: usize) void {
+    if on.get_mut(i) is Some(b) { *b = true }
+}
+
+// One `--features` item: a feature of the root package, or `package/name` for any package of the build.
+fn ask(
+    s: &mut Settings,
+    m: &Manifest,
+    request: []u8,
+    on: &mut List(bool),
+    problems: &mut Problems,
+) Stop!void {
+    let (owner, name) = match mem.index_of(u8, request, b'/') {
+        Some(at) => (request.slice(0, at) ?? "", request.slice(at + 1, request.len) ?? ""),
+        None => ("", request),
+    }
+    if owner.len > 0 and owner != m.name() {
+        let p = s.keep(owner)?
+        let n = s.keep(name)?
+        s.foreign.push(FeatureRequest { owner: p, name: n })?
+        return Ok()
+    }
+    match feature_at(m, name) {
+        Some(i) => set_on(on, i),
+        None => {
+            problems.reportf(
+                "K0002",
+                Range { lo: 0, hi: 0 },
+                fmt("the package has no feature `{}`", name),
+            )
+            problems.add_help(fmt("the features are: {}", NameList { m }))
+        },
+    }
+    Ok()
+}
+
+// Turns on what the features that are on turn on, until nothing changes.
+fn close_features(s: &mut Settings, m: &Manifest, on: &mut List(bool)) Stop!void {
+    var changed = true
+    while changed {
+        changed = false
+        for (i, f) in m.feature_list().enumerate() {
+            if not *(on.get(i) ?? &false) { continue }
+            for item in m.items_of(&f) {
+                match item {
+                    .Feature(n) => if feature_at(m, m.bytes(n)) is Some(j) and
+                        not *(on.get(j) ?? &true) {
+                        set_on(on, j)
+                        changed = true
+                    },
+                    .Dep(n) => note_dep(s, m.bytes(n))?,
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+fn note_dep(s: &mut Settings, name: []u8) Stop!void {
+    for t in s.deps_on.as_slice() { if s.bytes(t) == name { return Ok() } }
+    let t = s.keep(name)?
+    s.deps_on.push(t)
+}
+
+// The declared feature names, comma separated.
+const NameList = struct {
+    m: &Manifest,
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        for (i, f) in self.m.feature_list().enumerate() {
+            if i > 0 { w.write_all(", ")? }
+            w.write_all(self.m.bytes(f.name))?
+        }
+        Ok()
+    }
+}
+
+fn resolve_options(
+    s: &mut Settings,
+    m: &Manifest,
+    o: &Overrides,
+    problems: &mut Problems,
+) Stop!void {
+    for opt in m.option_list() {
+        let name = s.keep(m.bytes(opt.name))?
+        let value = match opt.value {
+            .Bool(b) => SettingValue.Bool(b),
+            .Int(n) => SettingValue.Int(n),
+            .Str(t) => SettingValue.Str(s.keep(m.bytes(t))?),
+        }
+        s.opts.push(OptionSetting { owner: NO_TEXT, name, value })?
+    }
+    for given in o.options { give_option(s, m, given, problems)? }
+    Ok()
+}
+
+// One `--option`: `NAME=VALUE`, or `PACKAGE/NAME=VALUE`.  The last value of a name wins.
+fn give_option(s: &mut Settings, m: &Manifest, given: []u8, problems: &mut Problems) Stop!void {
+    let none = Range { lo: 0, hi: 0 }
+    let eq = mem.index_of(u8, given, b'=') ?? {
+        problems.reportf("K0003", none, fmt("`--option {}` has no value: write NAME=VALUE", given))
+        return Ok()
+    }
+    let key = given.slice(0, eq) ?? ""
+    let text = given.slice(eq + 1, given.len) ?? ""
+    let (owner, name) = match mem.index_of(u8, key, b'/') {
+        Some(at) => (key.slice(0, at) ?? "", key.slice(at + 1, key.len) ?? ""),
+        None => ("", key),
+    }
+    if owner.len > 0 and owner != m.name() { return set_foreign(s, owner, name, text) }
+    let declared = find_option(m, name) ?? {
+        problems.reportf("K0003", none, fmt("option `{}` is not declared in charmi.toml", name))
+        return Ok()
+    }
+    let value = typed_value(s, declared.value, name, text, problems)? ?? return Ok()
+    replace_option(s, "", name, value)
+}
+
+fn find_option(m: &Manifest, name: []u8) ?BuildOption {
+    for o in m.option_list() { if m.bytes(o.name) == name { return Some(o) } }
+    None
+}
+
+// The value of `text` in the type of the declared default; a mismatch is `K0003`.
+fn typed_value(
+    s: &mut Settings,
+    declared: OptionValue,
+    name: []u8,
+    text: []u8,
+    problems: &mut Problems,
+) Stop!?SettingValue {
+    let none = Range { lo: 0, hi: 0 }
+    match declared {
+        .Bool(_) => match text {
+            "true" => Ok(Some(SettingValue.Bool(true))),
+            "false" => Ok(Some(SettingValue.Bool(false))),
+            _ => {
+                problems.reportf(
+                    "K0003",
+                    none,
+                    fmt("option `{}` is a boolean: `{}` is not `true` or `false`", name, text),
+                )
+                Ok(None)
+            },
+        },
+        .Int(_) => match parse_int(text) {
+            Some(n) => Ok(Some(SettingValue.Int(n))),
+            None => {
+                problems.reportf(
+                    "K0003",
+                    none,
+                    fmt("option `{}` is a whole number: `{}` is not one", name, text),
+                )
+                Ok(None)
+            },
+        },
+        .Str(_) => Ok(Some(SettingValue.Str(s.keep(text)?))),
+    }
+}
+
+fn parse_int(text: []u8) ?i64 {
+    let negative = mem.starts_with(text, "-")
+    let digits = if negative { text.slice(1, text.len) ?? "" } else { text }
+    let n = fields.parse_size(digits) ?? return None
+    if digits.len == 0 or not all_digits(digits) { return None }
+    let v = i64.try_from(n) ?? return None
+    Some(if negative { -v } else { v })
+}
+
+fn all_digits(s: []u8) bool {
+    for c in s { if c < b'0' or c > b'9' { return false } }
+    true
+}
+
+// Replaces the setting of the same owner and name, or adds it.
+fn replace_option(s: &mut Settings, owner: []u8, name: []u8, value: SettingValue) Stop!void {
+    var found: ?usize = None
+    for (i, o) in s.opts.as_slice().enumerate() {
+        if s.bytes(o.owner) == owner and s.bytes(o.name) == name { found = Some(i) }
+    }
+    if found is Some(i) {
+        if s.opts.get_mut(i) is Some(o) { o.value = value }
+        return Ok()
+    }
+    let owner_text = if owner.len == 0 { NO_TEXT } else { s.keep(owner)? }
+    let name_text = s.keep(name)?
+    s.opts.push(OptionSetting { owner: owner_text, name: name_text, value })
+}
+
+fn set_foreign(s: &mut Settings, owner: []u8, name: []u8, text: []u8) Stop!void {
+    let raw = SettingValue.Raw(s.keep(text)?)
+    replace_option(s, owner, name, raw)
+}
+
+const NO_OVERRIDES: Overrides = Overrides {
+    profile: None,
+    release: false,
+    opt_level: None,
+    debug: None,
+    is_static: None,
+    leak_check: None,
+    pie: None,
+    c_malloc: None,
+    target: None,
+    cpu: None,
+    target_features: None,
+    main_stack: None,
+    max_grow_stack: None,
+    features: &[],
+    no_default_features: false,
+    all_features: false,
+    options: &[],
+    link_args: &[],
+}
+
+const MANIFEST: []u8 = @embed_file("fixtures/settings.toml")
+
+test "the profile, features and options resolve" (alloc: Allocator) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let parsed = kit.parse("charmi.toml", MANIFEST, .Root)?
+    defer parsed.deinit()
+    let m = &parsed.manifest
+    var problems = Problems.init(alloc)
+    defer problems.deinit()
+    let plain = resolve(alloc, m, &NO_OVERRIDES, &mut problems)?
+    defer plain.deinit()
+    testing.expect(plain.opt_level == .O0 and not plain.debug and plain.main_stack == 16777216)?
+    testing.expect(plain.feature_on("a") and plain.feature_on("b") and not plain.feature_on("c"))?
+    testing.expect_eq(1usize, plain.dependencies_on().len)?
+    var o = NO_OVERRIDES
+    o.profile = Some("fast")
+    let fast = resolve(alloc, m, &o, &mut problems)?
+    defer fast.deinit()
+    testing.expect(fast.opt_level == .O3 and fast.debug and fast.leak_check == .On)?
+    testing.expect(not fast.fingerprint().eql(&plain.fingerprint()))?
+    testing.expect_eq(0usize, problems.list.len())?
+}
+
+test "flags override, and the fingerprint ignores names and order" (alloc: Allocator) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let parsed = kit.parse("charmi.toml", MANIFEST, .Root)?
+    defer parsed.deinit()
+    var problems = Problems.init(alloc)
+    defer problems.deinit()
+    var a = NO_OVERRIDES
+    a.release = true
+    a.features = &["c", "a"]
+    a.options = &["players=5", "verbose=true"]
+    var b = NO_OVERRIDES
+    b.profile = Some("release")
+    b.features = &["a", "c"]
+    b.options = &["verbose=true", "players=5"]
+    let x = resolve(alloc, &parsed.manifest, &a, &mut problems)?
+    defer x.deinit()
+    let y = resolve(alloc, &parsed.manifest, &b, &mut problems)?
+    defer y.deinit()
+    testing.expect(x.fingerprint().eql(&y.fingerprint()))?
+    testing.expect(x.opt_level == .O2 and x.feature_on("c"))?
+    b.options = &["players=6", "verbose=true"]
+    let z = resolve(alloc, &parsed.manifest, &b, &mut problems)?
+    defer z.deinit()
+    testing.expect(not x.fingerprint().eql(&z.fingerprint()))?
+    testing.expect_eq(0usize, problems.list.len())?
+}
+
+test "a bad feature, option and profile are reported" (alloc: Allocator) {
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let parsed = kit.parse("charmi.toml", MANIFEST, .Root)?
+    defer parsed.deinit()
+    var problems = Problems.init(alloc)
+    defer problems.deinit()
+    var o = NO_OVERRIDES
+    o.features = &["nope"]
+    o.options = &["players=many", "missing=1", "novalue", "verbose=maybe"]
+    o.profile = Some("ghost")
+    let s = resolve(alloc, &parsed.manifest, &o, &mut problems)?
+    defer s.deinit()
+    testing.expect_eq(1usize, problems.count_of("K0002"))?
+    testing.expect_eq(4usize, problems.count_of("K0003"))?
+    testing.expect_eq(1usize, problems.count_of("K0001"))?
+}

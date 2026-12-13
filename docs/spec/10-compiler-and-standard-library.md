@@ -808,7 +808,9 @@ runs `j()`, else go to 6.
 
 Sizes and alignments are observable through `T.size` and `T.align` (3.2), so they are part of the language where
 this section states them.  Field offsets of a type that is not `@repr(c)` are not (3, "Structs"; 7.2): the compiler
-may reorder fields, and nothing in std or a program may depend on their order.
+may reorder fields, and nothing in std or a program may depend on their order.  The size of such a struct, and
+of a closure value, is observable, and is that of its fields placed by alignment, largest first, fields of equal
+alignment in the order declared (observed).
 
 | Type | Representation |
 |---|---|
@@ -826,7 +828,7 @@ may reorder fields, and nothing in std or a program may depend on their order.
 | `Vector(N, T)` | LLVM's `<N x T>`: `N` times `T`'s size, aligned to its size (16 bytes for `Vector(4, f32)`); a `bool` vector is a bit mask of `N` bits (`Vector(8, bool)` is 1 byte) |
 | `struct` | fields in an order the compiler chooses, each at its alignment; size rounded up to the largest alignment |
 | `@repr(c)` / `@repr(c, packed)` struct, `union` | 10.2 "`@repr`" |
-| tuple | as a `struct` of its elements |
+| tuple, the several values of one enum payload | its elements in the order written, each at its alignment, padded as C pads a struct (observed) |
 
 **Enums.**  An enum is its tag followed by a payload area: the tag is the smallest unsigned integer that numbers its
 variants (3, "Enums"), or the declared `enum(T)`; the payload area starts at the largest payload alignment and is as

@@ -1,0 +1,1162 @@
+// project.resolve: the package graph of a build.
+//
+// Exports: `resolve`, `Selection`.
+//
+// Breadth first from the root: each dependency entry names a source (a path, a git repository, the
+// toolchain), the resolver supplies its manifest, and its own entries follow.  A package appears once per
+// name, a direct entry of the root overriding a transitive one; any other conflict, a cycle, a dependency
+// with the root's name and a dependency with a missing or mismatched name are `K0101`.  A git dependency
+// without a pin is given the lowest tag that satisfies the highest requirement of the whole build
+// (`project.select`); choosing a tag reads its manifest, which can add requirements, so the walk is repeated
+// until the choices stop changing.  Only the last walk reports.
+
+import base.stop.Stop
+import project.graph.*
+import project.hosts
+import project.load.Paths
+import project.load.join
+import project.manifest.*
+import project.problems.Range
+import project.report.Reporter
+import project.select
+import project.select.Tag
+import project.version.ReqText
+import project.version.Requirement
+import project.version.parse_version
+import project.version.text_in
+import source.files.FileId
+import std.heap
+import std.io
+import std.toml.Text
+
+// The rounds after which a walk that still changes its mind is given up (each round only raises tags).
+const MAX_ROUNDS: usize = 64
+
+/// The tag chosen for each repository, as the rounds leave it.
+pub const Selection = linear struct {
+    pool: List(u8),
+    picks: List(Pick),
+
+    /// Nothing chosen yet.
+    pub fn empty(alloc: Allocator) Selection {
+        Selection { pool: List(u8).init(alloc), picks: List(Pick).init(alloc) }
+    }
+
+    /// Releases the selection.
+    pub fn deinit(self: Selection) void {
+        let Selection { pool, picks } = self
+        pool.deinit()
+        picks.deinit()
+    }
+
+    /// The tag chosen for `url`.
+    pub fn tag_of(self: &Selection, url: []u8) ?[]u8 {
+        for p in self.picks.as_slice() {
+            let pool = self.pool.as_slice()
+            if text_in(pool, p.url) == url { return Some(text_in(pool, p.tag)) }
+        }
+        None
+    }
+
+    // Sets the pick of `url`; true when that changed it.
+    fn set(self: &mut Selection, url: []u8, tag: []u8) Stop!bool {
+        if self.tag_of(url) == Some(tag) { return Ok(false) }
+        let u = keep(&mut self.pool, url)?
+        let t = keep(&mut self.pool, tag)?
+        self.picks.push(Pick { url: u, tag: t })?
+        Ok(true)
+    }
+}
+
+// A repository and its chosen tag.
+const Pick = struct {
+    url: Text,
+    tag: Text,
+}
+
+fn keep(pool: &mut List(u8), s: []u8) Stop!Text {
+    let start = u32.try_from(pool.len()) ?? return Err(Stop.OutOfMemory)
+    pool.extend_from_slice(s)?
+    Ok(Text { start, len: s.len.truncate(u32) })
+}
+
+// One requirement of one repository, and the entry that made it.  `req.pre` is a run of the walk's pool.
+const Want = struct {
+    url: Text,
+    req: Requirement,
+    range: Range,
+    file: FileId,
+    /// the package that wants it and the key it wrote
+    from: usize,
+    key: Text,
+}
+
+// A walk over the graph: the graph while it is built, and what the walk learned.
+const Walk = linear struct {
+    graph: PackageGraph,
+    /// the directory relative paths of each node are below (empty for a git package)
+    dirs: List(Text),
+    wants: List(Want),
+
+    fn init(alloc: Allocator) Walk {
+        Walk {
+            graph: PackageGraph.empty(alloc),
+            dirs: List(Text).init(alloc),
+            wants: List(Want).init(alloc),
+        }
+    }
+
+    fn deinit(self: Walk) void { self.into_graph().deinit() }
+
+    // The graph, without the walk's notes.
+    fn into_graph(self: Walk) PackageGraph {
+        let Walk { graph, dirs, wants } = self
+        dirs.deinit()
+        wants.deinit()
+        graph
+    }
+}
+
+/// The packages of the build whose root package is in `root_dir`; None when the root has no manifest.
+/// `allow_hosts` is `CHARMI_ALLOW_HOSTS` and `--allow-host`.  Problems go to `rep`.
+pub fn resolve(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    root_dir: []u8,
+    allow_hosts: []u8,
+    rep: &mut Reporter,
+) Stop!?PackageGraph {
+    var arena = heap.Arena.init(alloc)?
+    defer arena.deinit()
+    var sel = Selection.empty(alloc)
+    defer sel.deinit()
+    if not settle_rounds(alloc, arena.allocator(), resolver, root_dir, allow_hosts, &mut sel)? {
+        return Ok(None)
+    }
+    var last = walk_once(alloc, resolver, root_dir, allow_hosts, &sel, rep)? ?? return Ok(None)
+    match finish_walk(alloc, resolver, &mut last, rep) {
+        Ok(_) => Ok(Some(last.into_graph())),
+        Err(e) => {
+            last.deinit()
+            Err(e)
+        },
+    }
+}
+
+// What the last walk reports besides its own problems.
+fn finish_walk(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    rep: &mut Reporter,
+) Stop!void {
+    report_selection(alloc, resolver, w, rep)?
+    check_cycles(alloc, w, rep)
+}
+
+// Walks until the chosen tags stop changing; false when the root has no manifest.
+fn settle_rounds(
+    alloc: Allocator,
+    scratch: Allocator,
+    resolver: dyn &Resolver,
+    root_dir: []u8,
+    allow_hosts: []u8,
+    sel: &mut Selection,
+) Stop!bool {
+    let root = resolver.path_manifest(alloc, root_dir)? ?? return Ok(false)
+    var quiet = Reporter.init(scratch, root.file)
+    root.deinit()
+    defer quiet.finish().deinit()
+    for _ in 0..MAX_ROUNDS {
+        var walk = walk_once(alloc, resolver, root_dir, allow_hosts, sel, &mut quiet)?
+            ?? return Ok(false)
+        let changed = choose(alloc, resolver, &mut walk, sel)
+        walk.deinit()
+        if not changed? { return Ok(true) }
+    }
+    Ok(true)
+}
+
+// One walk from the root.
+fn walk_once(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    root_dir: []u8,
+    allow_hosts: []u8,
+    sel: &Selection,
+    rep: &mut Reporter,
+) Stop!?Walk {
+    var w = Walk.init(alloc)
+    let root = match resolver.path_manifest(alloc, root_dir) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            w.deinit()
+            return Ok(None)
+        },
+        Err(e) => {
+            w.deinit()
+            return Err(e)
+        },
+    }
+    let walked = match start(&mut w, root, root_dir) {
+        Ok(_) => run(alloc, resolver, &mut w, sel, allow_hosts, rep),
+        Err(e) => Err(e),
+    }
+    match walked {
+        Ok(_) => Ok(Some(w)),
+        Err(e) => {
+            w.deinit()
+            Err(e)
+        },
+    }
+}
+
+// Adds the root package.
+fn start(w: &mut Walk, root: Found, root_dir: []u8) Stop!void {
+    errdefer root.deinit()
+    let name = keep(&mut w.graph.pool, root.manifest.name())?
+    push_node(w, root, name, .Root, root_dir)?
+    Ok()
+}
+
+// Expands every package, in the order they were found; expanding one can add more.
+fn run(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    sel: &Selection,
+    allow_hosts: []u8,
+    rep: &mut Reporter,
+) Stop!void {
+    var i: usize = 0
+    while i < w.graph.nodes.len() {
+        expand(alloc, resolver, w, sel, allow_hosts, rep, i)?
+        i += 1
+    }
+    Ok()
+}
+
+// Adds a package: its manifest, a node, and the directory its relative paths are below.
+fn push_node(w: &mut Walk, found: Found, name: Text, source: NodeSource, dir: []u8) Stop!usize {
+    let (manifest, file) = found.into_parts()
+    errdefer manifest.deinit()
+    let at = w.graph.nodes.len()
+    let d = keep(&mut w.graph.pool, dir)?
+    w.dirs.push(d)?
+    w.graph.add_manifest(manifest)?
+    w.graph.nodes.push(Node { name, source, edges: Rows.NONE, file })?
+    Ok(at)
+}
+
+// What `expand` copies out of a manifest before it adds anything to the graph.
+const Entry = struct {
+    dep: Dependency,
+    dev: bool,
+}
+
+// The dependency entries of node `i` that count: its own, and a root's `[dev-dependencies]`.
+fn entries_of(alloc: Allocator, w: &Walk, i: usize) Stop!List(Entry) {
+    var out = List(Entry).init(alloc)
+    errdefer out.deinit()
+    let m = w.graph.manifests.get(i) ?? return Ok(out)
+    for d in m.dependency_list() { out.push(Entry { dep: d, dev: false })? }
+    if i == 0 { for d in m.dev_dependency_list() { out.push(Entry { dep: d, dev: true })? } }
+    Ok(out)
+}
+
+fn expand(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    sel: &Selection,
+    allow_hosts: []u8,
+    rep: &mut Reporter,
+    i: usize,
+) Stop!void {
+    let entries = entries_of(alloc, w, i)?
+    defer entries.deinit()
+    let first = w.graph.edge_rows.len().truncate(u32)
+    for e in &entries { add_dependency(alloc, resolver, w, sel, allow_hosts, rep, i, &e)? }
+    let len = w.graph.edge_rows.len().truncate(u32) - first
+    if w.graph.nodes.get_mut(i) is Some(n) { n.edges = Rows { first, len } }
+    Ok()
+}
+
+// Where an entry's package comes from, with its texts in the walk's pool.
+const Wanted = enum {
+    Path(Text),
+    Toolchain,
+    Git(GitPin),
+}
+
+fn add_dependency(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    sel: &Selection,
+    allow_hosts: []u8,
+    rep: &mut Reporter,
+    i: usize,
+    e: &Entry,
+) Stop!void {
+    let node_file = (w.graph.nodes.get(i) ?? return Ok()).file
+    rep.switch_file(node_file)
+    let key = import_text(alloc, w, i, e.dep.name)?
+    if check_entry(alloc, w, rep, i, e, key, allow_hosts)? { return Ok() }
+    let wanted = wanted_of(alloc, resolver, w, sel, i, e, key)? ?? return Ok()
+    let found = match fetch(alloc, resolver, w, wanted, w.graph.bytes(key))? {
+        Some(f) => f,
+        None => {
+            missing(alloc, w, rep, i, e, key, wanted)?
+            return Ok()
+        },
+    }
+    let verdict = accepted(alloc, w, rep, i, e, key, wanted, &found)
+    let ok = match verdict {
+        Ok(v) => v,
+        Err(err) => {
+            found.deinit()
+            return Err(err)
+        },
+    }
+    if not ok {
+        found.deinit()
+        return Ok()
+    }
+    attach(w, rep, i, e, key, wanted, found)?
+}
+
+// The bytes of a text of node `i`'s manifest.
+fn text_of_entry(w: &Walk, i: usize, t: Text) []u8 {
+    match w.graph.manifests.get(i) {
+        Some(m) => m.bytes(t),
+        None => "",
+    }
+}
+
+// A text of node `i`'s manifest, copied into the walk's pool.
+fn import_text(alloc: Allocator, w: &mut Walk, i: usize, t: Text) Stop!Text {
+    var copy = List(u8).init(alloc)
+    defer copy.deinit()
+    copy.extend_from_slice(text_of_entry(w, i, t))?
+    keep(&mut w.graph.pool, copy.as_slice())
+}
+
+// Reports what is wrong with an entry whatever it names; true when it is to be skipped.
+fn check_entry(
+    alloc: Allocator,
+    w: &Walk,
+    rep: &mut Reporter,
+    i: usize,
+    e: &Entry,
+    key: Text,
+    allow_hosts: []u8,
+) Stop!bool {
+    let name = w.graph.bytes(key)
+    let root_name = (w.graph.nodes.get(0) ?? return Ok(true)).name
+    if name == w.graph.bytes(root_name) {
+        rep.reportf(
+            "K0101",
+            e.dep.range,
+            fmt("the dependency `{}` has the root package's name", name),
+        )
+        rep.add_label(fmt("same name as the root"))
+        note_required(alloc, w, rep, i, name)?
+        rep.add_help(fmt("every package of a build has its own name: rename one of them"))
+        return Ok(true)
+    }
+    if i > 0 and e.dep.source is .Git(g) {
+        let url = text_of_entry(w, i, g.url)
+        if hosts.is_private(url) and not hosts.allowed(url, allow_hosts) {
+            rep.reportf(
+                "K0105",
+                e.dep.range,
+                fmt(
+                    "`{}` names a repository on this machine or a private network: `{}`",
+                    name,
+                    url,
+                ),
+            )
+            rep.add_help(fmt("allow the host with `--allow-host` or CHARMI_ALLOW_HOSTS"))
+            return Ok(true)
+        }
+        if g.reference is .Branch(_) {
+            rep.reportf(
+                "K0106",
+                e.dep.range,
+                fmt(
+                    "`{}` follows a moving branch instead of a release tag or a pinned `rev`",
+                    name,
+                ),
+            )
+        }
+    }
+    Ok(false)
+}
+
+// The `[patch]` entry of the root for `key`.
+fn patch_for(w: &Walk, key: []u8) ?Patch {
+    let m = w.graph.manifests.get(0) ?? return None
+    for p in m.patch_list() { if m.bytes(p.name) == key { return Some(p) } }
+    None
+}
+
+// The source an entry names, with its texts in the walk's pool; None when it cannot be chosen.
+fn wanted_of(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    sel: &Selection,
+    i: usize,
+    e: &Entry,
+    key: Text,
+) Stop!?Wanted {
+    if patch_for(w, w.graph.bytes(key)) is Some(p) {
+        let root_dir = *(w.dirs.get(0) ?? return Ok(None))
+        return path_wanted(alloc, w, root_dir, 0, p.path)
+    }
+    match e.dep.source {
+        .Toolchain => Ok(Some(Wanted.Toolchain)),
+        .Path(p) => {
+            let base = *(w.dirs.get(i) ?? return Ok(None))
+            path_wanted(alloc, w, base, i, p)
+        },
+        .Git(g) => git_wanted(alloc, resolver, w, sel, i, e, &g),
+    }
+}
+
+// The directory `rel` (a text of node `owner`'s manifest) below the directory `base` names, normalized.
+fn path_wanted(alloc: Allocator, w: &mut Walk, base: Text, owner: usize, rel: Text) Stop!?Wanted {
+    let rel_in_pool = import_text(alloc, w, owner, rel)?
+    let dir = join(alloc, w.graph.bytes(base), w.graph.bytes(rel_in_pool))?
+    defer dir.deinit()
+    Ok(Some(Wanted.Path(keep(&mut w.graph.pool, dir.as_slice())?)))
+}
+
+// A git entry: the repository URL, and the reference, pinned or chosen by version selection.
+fn git_wanted(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    sel: &Selection,
+    i: usize,
+    e: &Entry,
+    g: &Git,
+) Stop!?Wanted {
+    let u = url_text(alloc, w, i, g)?
+    let subdir = match g.subdir {
+        Some(s) => Some(import_text(alloc, w, i, s)?),
+        None => None,
+    }
+    let pin = match g.reference {
+        .Rev(t) => Some(t),
+        .Tag(t) => Some(t),
+        .Branch(t) => Some(t),
+        .Free => None,
+    }
+    if pin is Some(t) {
+        let r = import_text(alloc, w, i, t)?
+        return Ok(Some(Wanted.Git(GitPin { url: u, reference: r, pinned: true, subdir })))
+    }
+    let req = e.dep.version ?? return Ok(None)
+    let in_pool = requirement_in_pool(alloc, w, i, req)?
+    let file = (w.graph.nodes.get(i) ?? return Ok(None)).file
+    let key = import_text(alloc, w, i, e.dep.name)?
+    w.wants.push(Want { url: u, req: in_pool, range: e.dep.range, file, from: i, key })?
+    let tag = match sel.tag_of(w.graph.bytes(u)) {
+        Some(t) => keep(&mut w.graph.pool, t)?,
+        None => provisional(alloc, resolver, w, u, in_pool)? ?? return Ok(None),
+    }
+    Ok(Some(Wanted.Git(GitPin { url: u, reference: tag, pinned: false, subdir })))
+}
+
+// The repository URL of an entry: `https://` and the shorthand, or the URL as written.
+fn url_text(alloc: Allocator, w: &mut Walk, i: usize, g: &Git) Stop!Text {
+    var url = List(u8).init(alloc)
+    defer url.deinit()
+    if g.shorthand { url.extend_from_slice("https://")? }
+    url.extend_from_slice(text_of_entry(w, i, g.url))?
+    keep(&mut w.graph.pool, url.as_slice())
+}
+
+// `req` with its pre-release text moved into the walk's pool.
+fn requirement_in_pool(
+    alloc: Allocator,
+    w: &mut Walk,
+    i: usize,
+    req: Requirement,
+) Stop!Requirement {
+    let pre = match req.pre {
+        Some(t) => Some(import_text(alloc, w, i, t)?),
+        None => None,
+    }
+    Ok(Requirement { major: req.major, minor: req.minor, patch: req.patch, pre })
+}
+
+// The tag that satisfies `req` alone: where version selection starts before it has seen every requirement.
+fn provisional(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    url: Text,
+    req: Requirement,
+) Stop!?Text {
+    let tags = tags_of_repo(alloc, resolver, w, url)? ?? return Ok(None)
+    defer tags.deinit()
+    let pick = select.select(&[req], tags.as_slice(), w.graph.pool.as_slice()).ok()
+        ?? return Ok(None)
+    let t = tags.get(pick) ?? return Ok(None)
+    Ok(Some(t.name))
+}
+
+// The version tags of a repository, their names in the walk's pool.
+fn tags_of_repo(alloc: Allocator, resolver: dyn &Resolver, w: &mut Walk, url: Text) Stop!?List(
+    Tag,
+) {
+    var names = Paths.init(alloc)
+    defer names.deinit()
+    if not resolver.tags(alloc, w.graph.bytes(url), &mut names)? { return Ok(None) }
+    var out = List(Tag).init(alloc)
+    errdefer out.deinit()
+    for n in 0..names.len() {
+        let name = names.get(n) ?? continue
+        let t = keep(&mut w.graph.pool, name)?
+        if parse_version(t, name) is Some(v) { out.push(Tag { name: t, version: v })? }
+    }
+    Ok(Some(out))
+}
+
+// The manifest of a wanted package.
+fn fetch(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &Walk,
+    wanted: Wanted,
+    key: []u8,
+) Stop!?Found {
+    match wanted {
+        .Path(d) => resolver.path_manifest(alloc, w.graph.bytes(d)),
+        .Toolchain => resolver.toolchain_manifest(alloc, key),
+        .Git(g) => {
+            let sub = match g.subdir {
+                Some(s) => w.graph.bytes(s),
+                None => "",
+            }
+            resolver.git_manifest(alloc, w.graph.bytes(g.url), w.graph.bytes(g.reference), sub)
+        },
+    }
+}
+
+// The dependency has no manifest where it should be.
+fn missing(
+    alloc: Allocator,
+    w: &Walk,
+    rep: &mut Reporter,
+    i: usize,
+    e: &Entry,
+    key: Text,
+    wanted: Wanted,
+) Stop!void {
+    let name = w.graph.bytes(key)
+    match wanted {
+        .Path(d) => rep.reportf(
+            "K0101",
+            e.dep.range,
+            fmt("the dependency `{}` has no `charmi.toml` in `{}`", name, w.graph.bytes(d)),
+        ),
+        _ => rep.reportf("K0101", e.dep.range, fmt("the dependency `{}` was not found", name)),
+    }
+    rep.add_label(fmt("not a package"))
+    note_required(alloc, w, rep, i, name)?
+    rep.add_help(fmt("a dependency is a directory with a `charmi.toml` that names it"))
+}
+
+// Adds the note "required by p -> x -> NAME": how the root reaches the requirer `i`, then the dependency.
+fn note_required(alloc: Allocator, w: &Walk, rep: &mut Reporter, i: usize, name: []u8) Stop!void {
+    let text = chain_text(alloc, w, i, name)?
+    defer text.deinit()
+    rep.add_note(fmt("required by {}", text.as_slice()))
+}
+
+// `p -> x -> NAME`: the root, the packages down to `i`, then `name`.
+fn chain_text(alloc: Allocator, w: &Walk, i: usize, name: []u8) Stop!List(u8) {
+    var chain = List(usize).init(alloc)
+    defer chain.deinit()
+    var at = i
+    chain.push(at)?
+    while parent_of(w, at) is Some(p) {
+        if p == at or chain.len() > w.graph.nodes.len() { break }
+        chain.push(p)?
+        at = p
+    }
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    var k = chain.len()
+    while k > 0 {
+        k -= 1
+        let n = w.graph.nodes.get(*(chain.get(k) ?? &0)) ?? continue
+        text.extend_from_slice(w.graph.bytes(n.name))?
+        text.extend_from_slice(" -> ")?
+    }
+    text.extend_from_slice(name)?
+    Ok(text)
+}
+
+// The first package that has an edge to node `i`.
+fn parent_of(w: &Walk, i: usize) ?usize {
+    for (j, n) in w.graph.nodes.as_slice().enumerate() {
+        for edge in w.graph.edges_of(&n) { if edge.to.raw() as usize == i { return Some(j) } }
+    }
+    None
+}
+
+// A path package is named by its key with `_` for `-`, and a `version` on the entry must accept its version.
+fn accepted(
+    alloc: Allocator,
+    w: &Walk,
+    rep: &mut Reporter,
+    i: usize,
+    e: &Entry,
+    key: Text,
+    wanted: Wanted,
+    found: &Found,
+) Stop!bool {
+    let name = w.graph.bytes(key)
+    if wanted is .Path(_) {
+        let given = found.manifest.name()
+        if given.len == 0 or not same_name(given, name) {
+            rep.reportf(
+                "K0101",
+                e.dep.range,
+                fmt("the dependency `{}` is the package `{}`", name, given),
+            )
+            rep.add_label(fmt("name mismatch"))
+            note_required(alloc, w, rep, i, name)?
+            rep.add_help(fmt(
+                "write the key as `{}`: it is the package's name with `-` as `_`",
+                Underscored { name: given },
+            ))
+            return Ok(false)
+        }
+        if let_mismatch(e, found) {
+            let have = match found.manifest.pkg.version {
+                Some(v) => found.manifest.bytes(v),
+                None => "0.0.0",
+            }
+            let want = e.dep.version ?? return Ok(true)
+            rep.reportf("K0101", e.dep.range, fmt(
+                "the package `{}` is version {}, but `charmi.toml` requires `{}`",
+                name,
+                have,
+                ReqText { req: want, pool: "", v: false },
+            ))
+            rep.add_label(fmt("version mismatch"))
+            note_required(alloc, w, rep, i, name)?
+            rep.add_help(fmt("change the `version` requirement, or the dependency"))
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// `a-b` is the key `a_b`.
+fn same_name(given: []u8, key: []u8) bool {
+    if given.len != key.len { return false }
+    for (i, c) in given.enumerate() {
+        let want = if c == b'-' { b'_' } else { c }
+        if want != *(key.get(i) ?? &0) { return false }
+    }
+    true
+}
+
+// Adds the edge from node `i`, and the package behind it unless the build already has it.
+fn attach(
+    w: &mut Walk,
+    rep: &mut Reporter,
+    i: usize,
+    e: &Entry,
+    key: Text,
+    wanted: Wanted,
+    found: Found,
+) Stop!void {
+    let to = match node_named(w, w.graph.bytes(key)) {
+        Some(j) => {
+            if not same_source(w, j, wanted) and not root_wants(w, j) {
+                rep.reportf(
+                    "K0101",
+                    e.dep.range,
+                    fmt("`{}` is wanted from two sources", w.graph.bytes(key)),
+                )
+            }
+            found.deinit()
+            j
+        },
+        None => {
+            let source = match wanted {
+                .Path(d) => NodeSource.Path(d),
+                .Toolchain => NodeSource.Toolchain,
+                .Git(g) => NodeSource.Git(g),
+            }
+            let at = push_node(w, found, key, source, "")?
+            if wanted is .Path(d) and w.dirs.get_mut(at) is Some(slot) { *slot = d }
+            at
+        },
+    }
+    let id = NodeId.try_from(to.truncate(u32)) ?? return Err(Stop.Bug)
+    let kind = if e.dev { EdgeKind.Dev } else { EdgeKind.Normal }
+    w.graph.edge_rows.push(Edge { to: id, key, kind, optional: e.dep.optional })?
+}
+
+fn node_named(w: &Walk, name: []u8) ?usize {
+    for (j, n) in w.graph.nodes.as_slice().enumerate() {
+        if w.graph.bytes(n.name) == name { return Some(j) }
+    }
+    None
+}
+
+// Whether the root has an entry for node `j`: then the root's source wins over any other.
+fn root_wants(w: &Walk, j: usize) bool {
+    let root = w.graph.nodes.get(0) ?? return false
+    let a = root.edges.first as usize
+    let rows = w.graph.edge_rows.as_slice().slice(a, a + (root.edges.len as usize)) ?? &[]
+    for edge in rows { if edge.to.raw() as usize == j { return true } }
+    false
+}
+
+fn same_source(w: &Walk, j: usize, wanted: Wanted) bool {
+    let n = w.graph.nodes.get(j) ?? return false
+    match (n.source, wanted) {
+        (.Path(a), .Path(b)) => w.graph.bytes(a) == w.graph.bytes(b),
+        (.Toolchain, .Toolchain) => true,
+        (.Git(a), .Git(b)) => w.graph.bytes(a.url) == w.graph.bytes(b.url) and
+            w.graph.bytes(a.reference) == w.graph.bytes(b.reference),
+        _ => false,
+    }
+}
+
+// Recomputes the tag of every repository from all its requirements; true when a choice changed.
+fn choose(alloc: Allocator, resolver: dyn &Resolver, w: &mut Walk, sel: &mut Selection) Stop!bool {
+    var changed = false
+    var done = List(Text).init(alloc)
+    defer done.deinit()
+    let wants = copy_wants(alloc, w)?
+    defer wants.deinit()
+    for want in &wants {
+        if listed(w, &done, want.url) { continue }
+        done.push(want.url)?
+        let Some(tags) = tags_of_repo(alloc, resolver, w, want.url)? else { continue }
+        defer tags.deinit()
+        let reqs = requirements_of(alloc, w, &wants, want.url)?
+        defer reqs.deinit()
+        let pick = select.select(reqs.as_slice(), tags.as_slice(), w.graph.pool.as_slice()).ok()
+            ?? continue
+        let t = tags.get(pick) ?? continue
+        if sel.set(w.graph.bytes(want.url), w.graph.bytes(t.name))? { changed = true }
+    }
+    Ok(changed)
+}
+
+fn copy_wants(alloc: Allocator, w: &Walk) Stop!List(Want) {
+    var out = List(Want).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(w.wants.as_slice())?
+    Ok(out)
+}
+
+// The requirements made of the repository `url`.
+fn requirements_of(alloc: Allocator, w: &Walk, wants: &List(Want), url: Text) Stop!List(
+    Requirement,
+) {
+    var reqs = List(Requirement).init(alloc)
+    errdefer reqs.deinit()
+    for other in wants {
+        if w.graph.bytes(other.url) == w.graph.bytes(url) { reqs.push(other.req)? }
+    }
+    Ok(reqs)
+}
+
+fn listed(w: &Walk, seen: &List(Text), url: Text) bool {
+    for s in seen.as_slice() { if w.graph.bytes(s) == w.graph.bytes(url) { return true } }
+    false
+}
+
+// `K0102` .. `K0104` for each repository whose requirements have no answer.
+fn report_selection(
+    alloc: Allocator,
+    resolver: dyn &Resolver,
+    w: &mut Walk,
+    rep: &mut Reporter,
+) Stop!void {
+    var done = List(Text).init(alloc)
+    defer done.deinit()
+    let wants = copy_wants(alloc, w)?
+    defer wants.deinit()
+    for want in &wants {
+        if listed(w, &done, want.url) { continue }
+        done.push(want.url)?
+        let Some(tags) = tags_of_repo(alloc, resolver, w, want.url)? else { continue }
+        defer tags.deinit()
+        let reqs = requirements_of(alloc, w, &wants, want.url)?
+        defer reqs.deinit()
+        if select.select(reqs.as_slice(), tags.as_slice(), w.graph.pool.as_slice()) is Err(why) {
+            explain_selection(alloc, w, rep, &wants, want.url, tags.as_slice(), why)?
+        }
+    }
+    Ok()
+}
+
+// The last entry that made a requirement of `url`.
+fn last_of(w: &Walk, wants: &List(Want), url: Text) Want {
+    var last = *(wants.get(0)
+        ?? return Want {
+            url,
+            req: Requirement { major: 0, minor: None, patch: None, pre: None },
+            range: Range { lo: 0, hi: 0 },
+            file: FileId.MIN,
+            from: 0,
+            key: Text { start: 0, len: 0 }
+        })
+    for other in wants { if w.graph.bytes(other.url) == w.graph.bytes(url) { last = other } }
+    last
+}
+
+// The names of the tags, in byte order, comma separated.
+fn tag_names(alloc: Allocator, w: &Walk, tags: []Tag) Stop!List(u8) {
+    var names = List([]u8).init(alloc)
+    defer names.deinit()
+    for t in tags { names.push(w.graph.bytes(t.name))? }
+    names.sort_with(fn (a, b) { *a < *b })?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for (i, n) in names.as_slice().enumerate() {
+        if i > 0 { out.extend_from_slice(", ")? }
+        out.extend_from_slice(n)?
+    }
+    Ok(out)
+}
+
+// Reports `K0102` .. `K0104` with the entries that made the requirements and the tags the repository has.
+fn explain_selection(
+    alloc: Allocator,
+    w: &Walk,
+    rep: &mut Reporter,
+    wants: &List(Want),
+    url: Text,
+    tags: []Tag,
+    why: select.SelectError,
+) Stop!void {
+    let named = tag_names(alloc, w, tags)?
+    defer named.deinit()
+    let pool = w.graph.pool.as_slice()
+    let first = first_of(w, wants, url)
+    let urlb = w.graph.bytes(url)
+    match why {
+        .TwoMajors => {
+            let other = differing(w, wants, url, first)
+            rep.switch_file(first.file)
+            rep.reportf(
+                "K0102",
+                first.range,
+                fmt(
+                    "two major versions of `{}` are required (v{} and v{})",
+                    urlb,
+                    first.req.major,
+                    other.req.major,
+                ),
+            )
+            rep.add_label(fmt("one major per build"))
+            note_want(alloc, w, rep, &first, false, pool)?
+            note_want(alloc, w, rep, &other, false, pool)?
+            rep.add_note(fmt("the repository has: {}", named.as_slice()))
+            rep.add_help(
+                fmt(
+                    "a build uses one major version of a repository: change `{}` to the other's major, or update the package that asks for the other, then run `charmi fetch`",
+                    w.graph.bytes(first.key),
+                ),
+            )
+        },
+        .NoMatch => {
+            let last = last_of(w, wants, url)
+            rep.switch_file(last.file)
+            rep.reportf("K0103", last.range, fmt("no tag of `{}` satisfies `{}`", urlb, ReqText {
+                req: last.req,
+                pool,
+                v: true
+            }))
+            rep.add_label(fmt("no such tag"))
+            let chain = chain_text(alloc, w, last.from, w.graph.bytes(last.key))?
+            defer chain.deinit()
+            rep.add_note(fmt("`{}` asks for it", chain.as_slice()))
+            rep.add_note(fmt("the repository has: {}", named.as_slice()))
+            help_no_tag(rep, &last, tags, pool)
+        },
+        .PreReleaseMix => {
+            let pre = pre_want(w, wants, url, first)
+            let rest = if pre.from == first.from and pre.range.lo == first.range.lo {
+                differing_pre(w, wants, url, pre)
+            } else {
+                first
+            }
+            rep.switch_file(pre.file)
+            rep.reportf("K0104", pre.range, fmt(
+                "`{}` is required as the pre-release {} and as {}",
+                urlb,
+                ReqText { req: pre.req, pool, v: true },
+                ReqText { req: rest.req, pool, v: true },
+            ))
+            rep.add_label(fmt("pre-release"))
+            note_want(alloc, w, rep, &pre, true, pool)?
+            note_want(alloc, w, rep, &rest, false, pool)?
+            rep.add_help(
+                fmt(
+                    "a pre-release requirement names exactly one tag and no release satisfies it: make every requirement of the repository name that pre-release, or ask for a release everywhere",
+                ),
+            )
+        },
+    }
+}
+
+// "`p -> a` needs v1" (or "needs exactly v1.0.0-rc1" for a pre-release).
+fn note_want(
+    alloc: Allocator,
+    w: &Walk,
+    rep: &mut Reporter,
+    want: &Want,
+    exactly: bool,
+    pool: []u8,
+) Stop!void {
+    let chain = chain_text(alloc, w, want.from, w.graph.bytes(want.key))?
+    defer chain.deinit()
+    if exactly {
+        rep.add_note(fmt("`{}` needs exactly {}", chain.as_slice(), ReqText {
+            req: want.req,
+            pool,
+            v: true
+        }))
+    } else {
+        rep.add_note(fmt("`{}` needs {}", chain.as_slice(), ReqText {
+            req: want.req,
+            pool,
+            v: true
+        }))
+    }
+}
+
+// "the newest release is v2.0.0, so `v3` is too high: ask for `@v2` or lower".
+fn help_no_tag(rep: &mut Reporter, want: &Want, tags: []Tag, pool: []u8) void {
+    var newest: ?Tag = None
+    for t in tags {
+        if t.version.pre.is_some() { continue }
+        let better = match newest {
+            Some(n) => t.version.compare(&n.version, pool) > 0,
+            None => true,
+        }
+        if better { newest = Some(t) }
+    }
+    match newest {
+        Some(n) => if want.req.major > n.version.major {
+            rep.add_help(
+                fmt(
+                    "the newest release is {}, so `{}` is too high: ask for `@v{}` or lower",
+                    w_name(pool, n.name),
+                    ReqText { req: want.req, pool, v: true },
+                    n.version.major,
+                ),
+            )
+        } else {
+            rep.add_help(fmt("ask for a tag the repository has"))
+        },
+        None => rep.add_help(fmt("the repository has no release tag `vX.Y.Z`")),
+    }
+}
+
+fn w_name(pool: []u8, t: Text) []u8 { text_in(pool, t) }
+
+// The first want of the repository.
+fn first_of(w: &Walk, wants: &List(Want), url: Text) Want {
+    for other in wants { if w.graph.bytes(other.url) == w.graph.bytes(url) { return other } }
+    last_of(w, wants, url)
+}
+
+// The first want of the repository whose major differs from `than`'s.
+fn differing(w: &Walk, wants: &List(Want), url: Text, than: Want) Want {
+    for other in wants {
+        if w.graph.bytes(other.url) == w.graph.bytes(url) and other.req.major != than.req.major {
+            return other
+        }
+    }
+    than
+}
+
+// The first want of the repository that is a pre-release.
+fn pre_want(w: &Walk, wants: &List(Want), url: Text, fallback: Want) Want {
+    for other in wants {
+        if w.graph.bytes(other.url) == w.graph.bytes(url) and other.req.pre.is_some() {
+            return other
+        }
+    }
+    fallback
+}
+
+// The first want of the repository that is not `than`'s pre-release.
+fn differing_pre(w: &Walk, wants: &List(Want), url: Text, than: Want) Want {
+    for other in wants {
+        if w.graph.bytes(other.url) == w.graph.bytes(url) and other.req.pre.is_none() {
+            return other
+        }
+    }
+    than
+}
+
+// A package that depends on itself through others is `K0101` (a root's dev-dependencies are not followed).
+fn check_cycles(alloc: Allocator, w: &Walk, rep: &mut Reporter) Stop!void {
+    for start in 0..w.graph.nodes.len() {
+        if reaches_itself(w, start)? {
+            return report_cycle(alloc, w, rep, start)
+        }
+    }
+    Ok()
+}
+
+// Names the cycle through `start`: `a -> b -> a`, at the entry of the last package that closes it.
+fn report_cycle(alloc: Allocator, w: &Walk, rep: &mut Reporter, start: usize) Stop!void {
+    var path = List(usize).init(alloc)
+    defer path.deinit()
+    path.push(start)?
+    var cur = start
+    while path.len() <= w.graph.nodes.len() {
+        let node = w.graph.nodes.get(cur) ?? break
+        var next: ?usize = None
+        for edge in w.graph.edges_of(node) {
+            if edge.kind == .Dev { continue }
+            let to = edge.to.raw() as usize
+            if to == start {
+                next = Some(start)
+                break
+            }
+            if next.is_none() and not on_path(&path, to) and reaches_from(w, to, start)? {
+                next = Some(to)
+            }
+        }
+        let to = next ?? break
+        if to == start { break }
+        path.push(to)?
+        cur = to
+    }
+    let name = w.graph.bytes((w.graph.nodes.get(start) ?? return Ok()).name)
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    for p in path.as_slice() {
+        text.extend_from_slice(w.graph.bytes((w.graph.nodes.get(p) ?? continue).name))?
+        text.extend_from_slice(" -> ")?
+    }
+    text.extend_from_slice(name)?
+    let closing = w.graph.nodes.get(cur) ?? return Ok()
+    rep.switch_file(closing.file)
+    rep.reportf("K0101", entry_of(w, cur, name), fmt("dependency cycle: {}", text.as_slice()))
+    rep.add_label(fmt("part of a cycle"))
+    if parent_of(w, start) is Some(p) {
+        let first = chain_text(alloc, w, p, name)?
+        defer first.deinit()
+        rep.add_note(fmt("`{}` is first required by {}", name, first.as_slice()))
+    }
+    note_package(w, rep, cur)
+    rep.add_help(fmt("packages cannot depend on each other in a loop"))
+}
+
+// "in the dependency package `b 0.0.0` (path DIR)".
+fn note_package(w: &Walk, rep: &mut Reporter, at: usize) void {
+    let node = w.graph.nodes.get(at) ?? return
+    let m = w.graph.manifests.get(at) ?? return
+    let version = match m.pkg.version {
+        Some(v) => m.bytes(v),
+        None => "0.0.0",
+    }
+    let dir = match w.dirs.get(at) {
+        Some(d) => w.graph.bytes(*d),
+        None => "",
+    }
+    rep.add_note(
+        fmt("in the dependency package `{} {}` (path {})", w.graph.bytes(node.name), version, dir),
+    )
+}
+
+// Where node `at`'s manifest has its entry for the dependency `name`.
+fn entry_of(w: &Walk, at: usize, name: []u8) Range {
+    let m = w.graph.manifests.get(at) ?? return Range { lo: 0, hi: 0 }
+    for d in m.dependency_list() { if m.bytes(d.name) == name { return d.range } }
+    Range { lo: 0, hi: 0 }
+}
+
+fn on_path(path: &List(usize), n: usize) bool {
+    for p in path.as_slice() { if p == n { return true } }
+    false
+}
+
+// Whether `to` is reached from `from` (a package reaches itself only through edges).
+fn reaches_from(w: &Walk, from: usize, to: usize) Stop!bool {
+    var seen = List(bool).init(w.graph.pool.alloc)
+    var work = List(usize).init(w.graph.pool.alloc)
+    defer seen.deinit()
+    defer work.deinit()
+    for _ in 0..w.graph.nodes.len() { seen.push(false)? }
+    work.push(from)?
+    while work.pop() is Some(at) {
+        let node = w.graph.nodes.get(at) ?? continue
+        for edge in w.graph.edges_of(node) {
+            if edge.kind == .Dev { continue }
+            let next = edge.to.raw() as usize
+            if next == to { return Ok(true) }
+            if *(seen.get(next) ?? &true) { continue }
+            if seen.get_mut(next) is Some(s) { *s = true }
+            work.push(next)?
+        }
+    }
+    Ok(false)
+}
+
+fn reaches_itself(w: &Walk, start: usize) Stop!bool {
+    var seen = List(bool).init(w.graph.pool.alloc)
+    var work = List(usize).init(w.graph.pool.alloc)
+    defer seen.deinit()
+    defer work.deinit()
+    for _ in 0..w.graph.nodes.len() { seen.push(false)? }
+    work.push(start)?
+    while work.pop() is Some(at) {
+        let node = w.graph.nodes.get(at) ?? continue
+        for edge in w.graph.edges_of(node) {
+            if edge.kind == .Dev { continue }
+            let to = edge.to.raw() as usize
+            if to == start { return Ok(true) }
+            if *(seen.get(to) ?? &true) { continue }
+            if seen.get_mut(to) is Some(s) { *s = true }
+            work.push(to)?
+        }
+    }
+    Ok(false)
+}
+
+// Whether the entry's `version` requirement rejects the version the manifest declares (0.0.0 when it has none).
+fn let_mismatch(e: &Entry, found: &Found) bool {
+    let req = e.dep.version ?? return false
+    if req.pre.is_some() { return false }
+    let text = found.manifest.pkg.version
+    let v = match text {
+        Some(t) => parse_version(t, found.manifest.bytes(t)),
+        None => parse_version(Text { start: 0, len: 0 }, "0.0.0"),
+    }
+    match v {
+        Some(ver) => not req.accepts(&ver, ""),
+        None => false,
+    }
+}
+
+// `a-b` as `a_b`, for a help line.
+const Underscored = struct {
+    name: []u8,
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        for c in self.name { w.write_all(if c == b'-' { "_" } else { &[c] })? }
+        Ok()
+    }
+}

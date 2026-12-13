@@ -1,0 +1,490 @@
+// project.workspace: the root manifest and its members.
+//
+// Exports: `Workspace`, `Member`, `load_workspace`, `glob_match`.
+//
+// A root `charmi.toml` with a `[workspace]` table lists its members by path or glob (`*` within one path
+// segment, `?` for one character); a glob keeps the directories that hold a `charmi.toml`.  `exclude` leaves
+// some out.  A root that is also a package is a member too (directory `.`).  A member that does not exist or
+// has no `[package] name` is `K0101`; a member listed twice, two members with one name, and a member that is
+// itself a workspace root are `K0001`.  Members come in byte order of their directories.
+
+import base.stop.Stop
+import diag.buf.Buf
+import project.kit.Kit
+import project.load.Paths
+import project.load.join
+import project.load.load_manifest
+import project.manifest.Manifest
+import project.manifest.WorkspaceTable
+import project.parse.parse
+import project.problems.Range
+import project.report.Reporter
+import source.files.Files
+import source.loader.Loader
+import source.loader.next_part
+import source.memloader.MemLoader
+import std.mem
+import std.toml.Text
+
+/// One package of the workspace.
+pub const Member = linear struct {
+    /// The directory, relative to the root's (`.` for the root package), a run of the workspace's pool.
+    pub dir: Text,
+    pub manifest: Manifest,
+}
+
+/// The members of a workspace, in byte order of their directories.
+pub const Workspace = linear struct {
+    pool: List(u8),
+    members: List(Member),
+
+    /// Releases the workspace and its manifests.
+    pub fn deinit(self: Workspace) void {
+        let Workspace { pool, members } = self
+        var rest = members
+        while rest.pop() is Some(m) {
+            let Member { dir: _, manifest } = m
+            manifest.deinit()
+        }
+        rest.deinit()
+        pool.deinit()
+    }
+
+    /// The members.
+    pub fn list(self: &Workspace) []Member { self.members.as_slice() }
+
+    /// The directory of a member, relative to the root's.
+    pub fn dir_of(self: &Workspace, m: &Member) []u8 {
+        let a = m.dir.start as usize
+        self.pool.as_slice().slice(a, a + (m.dir.len as usize)) ?? ""
+    }
+
+    /// The member with this package name.
+    pub fn find(self: &Workspace, name: []u8) ?usize {
+        for (i, m) in self.members.as_slice().enumerate() {
+            if m.manifest.name() == name { return Some(i) }
+        }
+        None
+    }
+}
+
+/// The workspace of the root manifest `root` at `root_dir`.  A root without `[workspace]` has the root
+/// package alone (when it is one) as its only member.  Problems go to `rep`, which is pointed at each member's
+/// own file while it is read, then back at `root_file`.
+pub fn load_workspace(
+    alloc: Allocator,
+    loader: dyn &Loader,
+    files: &mut Files,
+    rep: &mut Reporter,
+    root_dir: []u8,
+    root: &Manifest,
+) Stop!Workspace {
+    var ws = Workspace { pool: List(u8).init(alloc), members: List(Member).init(alloc) }
+    let done = fill(alloc, loader, files, rep, root_dir, root, &mut ws)
+    match done {
+        Ok(_) => Ok(ws),
+        Err(e) => {
+            ws.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn fill(
+    alloc: Allocator,
+    loader: dyn &Loader,
+    files: &mut Files,
+    rep: &mut Reporter,
+    root_dir: []u8,
+    root: &Manifest,
+    ws: &mut Workspace,
+) Stop!void {
+    var dirs = Paths.init(alloc)
+    defer dirs.deinit()
+    if root.pkg.name.is_some() { dirs.push(".")? }
+    if root.workspace is Some(w) {
+        collect_members(alloc, loader, rep, root_dir, root, &w, &mut dirs)?
+    }
+    sort_paths(alloc, &mut dirs)?
+    for i in 0..dirs.len() {
+        let dir = dirs.get(i) ?? continue
+        add_member(alloc, loader, files, rep, root_dir, dir, ws)?
+    }
+    check_names(rep, ws)
+}
+
+// The directories the member patterns name, without those excluded and without repeats.
+fn collect_members(
+    alloc: Allocator,
+    loader: dyn &Loader,
+    rep: &mut Reporter,
+    root_dir: []u8,
+    root: &Manifest,
+    w: &WorkspaceTable,
+    out: &mut Paths,
+) Stop!void {
+    for pattern in root.strs(w.members) {
+        var found = Paths.init(alloc)
+        defer found.deinit()
+        expand(alloc, loader, root_dir, root.bytes(pattern), &mut found)?
+        if found.len() == 0 and not has_glob(root.bytes(pattern)) {
+            report_range(
+                rep,
+                "K0101",
+                w.range,
+                fmt("workspace member `{}` does not exist", root.bytes(pattern)),
+            )
+            rep.add_label(fmt("listed in `members`"))
+            rep.add_help(
+                fmt(
+                    "make it a package (`charmi new {}`), or remove it from `[workspace] members` in `charmi.toml`",
+                    root.bytes(pattern),
+                ),
+            )
+        }
+        for i in 0..found.len() {
+            let dir = found.get(i) ?? continue
+            if excluded(root, w, dir) { continue }
+            if out.contains(dir) {
+                report_range(
+                    rep,
+                    "K0001",
+                    w.range,
+                    fmt("`{}` is listed twice in `[workspace] members`", dir),
+                )
+                rep.add_label(fmt("listed twice"))
+                rep.add_help(fmt("remove one of them"))
+            } else {
+                out.push(dir)?
+            }
+        }
+    }
+    Ok()
+}
+
+fn report_range(rep: &mut Reporter, code: []u8, at: Range, comptime M: type, message: M) void {
+    rep.reportf(code, at, message)
+}
+
+fn excluded(root: &Manifest, w: &WorkspaceTable, dir: []u8) bool {
+    for e in root.strs(w.exclude) { if path_match(root.bytes(e), dir) { return true } }
+    false
+}
+
+fn has_glob(pattern: []u8) bool {
+    mem.index_of(u8, pattern, b'*').is_some() or mem.index_of(u8, pattern, b'?').is_some()
+}
+
+/// Whether `name` matches `pattern`, where `*` is any run of characters and `?` any one.
+pub fn glob_match(pattern: []u8, name: []u8) bool {
+    var p: usize = 0
+    var n: usize = 0
+    var star: ?usize = None
+    var mark: usize = 0
+    while n < name.len {
+        let pc = *(pattern.get(p) ?? &0)
+        if p < pattern.len and pc == b'*' {
+            star = Some(p)
+            mark = n
+            p += 1
+        } else if p < pattern.len and (pc == b'?' or pc == *(name.get(n) ?? &0)) {
+            p += 1
+            n += 1
+        } else if star is Some(s) {
+            p = s + 1
+            mark += 1
+            n = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len and *(pattern.get(p) ?? &0) == b'*' { p += 1 }
+    p == pattern.len
+}
+
+// A whole path against a pattern of the same number of segments.
+fn path_match(pattern: []u8, path: []u8) bool {
+    var pat = pattern
+    var rest = path
+    loop {
+        let a = next_part(pat)
+        let b = next_part(rest)
+        match (a, b) {
+            (None, None) => return true,
+            (Some((x, px)), Some((y, py))) => {
+                if not glob_match(x, y) { return false }
+                pat = px
+                rest = py
+            },
+            _ => return false,
+        }
+    }
+}
+
+// The directories below `root_dir` that `pattern` names and that hold a `charmi.toml`.
+fn expand(
+    alloc: Allocator,
+    loader: dyn &Loader,
+    root_dir: []u8,
+    pattern: []u8,
+    out: &mut Paths,
+) Stop!void {
+    var frontier = Paths.init(alloc)
+    defer frontier.deinit()
+    frontier.push("")?
+    var rest = pattern
+    while next_part(rest) is Some((segment, after)) {
+        rest = after
+        if segment.len == 0 or segment == "." { continue }
+        var next = Paths.init(alloc)
+        let stepped = step(alloc, loader, root_dir, &frontier, segment, &mut next)
+        frontier.deinit()
+        frontier = next
+        stepped?
+    }
+    for i in 0..frontier.len() {
+        let dir = frontier.get(i) ?? continue
+        let manifest = join(alloc, root_dir, dir)?
+        defer manifest.deinit()
+        let file = join(alloc, manifest.as_slice(), "charmi.toml")?
+        defer file.deinit()
+        if loader.exists(file.as_slice()) { out.push(if dir.len == 0 { "." } else { dir })? }
+    }
+    Ok()
+}
+
+// Each directory of `from` extended by the children `segment` names.
+fn step(
+    alloc: Allocator,
+    loader: dyn &Loader,
+    root_dir: []u8,
+    from: &Paths,
+    segment: []u8,
+    out: &mut Paths,
+) Stop!void {
+    for i in 0..from.len() {
+        let dir = from.get(i) ?? continue
+        if not has_glob(segment) {
+            push_child(alloc, out, dir, segment)?
+            continue
+        }
+        let at = join(alloc, root_dir, dir)?
+        defer at.deinit()
+        let names = match loader.list(alloc, at.as_slice()) {
+            Ok(n) => n,
+            Err(.OutOfMemory) => return Err(Stop.OutOfMemory),
+            Err(_) => continue,
+        }
+        defer names.deinit()
+        for j in 0..names.len() {
+            let name = names.get(j) ?? continue
+            if glob_match(segment, name) { push_child(alloc, out, dir, name)? }
+        }
+    }
+    Ok()
+}
+
+// `dir/name`, or `name` when `dir` is empty, appended to `out`.
+fn push_child(alloc: Allocator, out: &mut Paths, dir: []u8, name: []u8) Stop!void {
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    if dir.len > 0 {
+        path.extend_from_slice(dir)?
+        path.push(b'/')?
+    }
+    path.extend_from_slice(name)?
+    out.push(path.as_slice())
+}
+
+// The paths in byte order (selection sort: a workspace has few members).
+fn sort_paths(alloc: Allocator, paths: &mut Paths) Stop!void {
+    var sorted = Paths.init(alloc)
+    errdefer sorted.deinit()
+    var taken = List(bool).init(alloc)
+    defer taken.deinit()
+    for _ in 0..paths.len() { taken.push(false)? }
+    for _ in 0..paths.len() {
+        var best: ?usize = None
+        for i in 0..paths.len() {
+            if *(taken.get(i) ?? &true) { continue }
+            let smaller = match best {
+                Some(b) => mem.compare(u8, paths.get(i) ?? "", paths.get(b) ?? "") == .Less,
+                None => true,
+            }
+            if smaller { best = Some(i) }
+        }
+        let b = best ?? break
+        if taken.get_mut(b) is Some(t) { *t = true }
+        sorted.push(paths.get(b) ?? "")?
+    }
+    let old = mem.replace(Paths, paths, sorted)
+    old.deinit()
+    Ok()
+}
+
+// Reads the member at `dir`; a missing manifest or name is `K0101`, a nested workspace root `K0001`.
+fn add_member(
+    alloc: Allocator,
+    loader: dyn &Loader,
+    files: &mut Files,
+    rep: &mut Reporter,
+    root_dir: []u8,
+    dir: []u8,
+    ws: &mut Workspace,
+) Stop!void {
+    let at = join(alloc, root_dir, dir)?
+    defer at.deinit()
+    let path = join(alloc, at.as_slice(), "charmi.toml")?
+    defer path.deinit()
+    let loaded = load_manifest(alloc, loader, files, rep, path.as_slice(), .Root)?
+    let manifest = loaded ?? {
+        report_range(
+            rep,
+            "K0101",
+            Range { lo: 0, hi: 0 },
+            fmt("workspace member `{}` has no charmi.toml", dir),
+        )
+        return Ok()
+    }
+    if manifest.pkg.name.is_none() {
+        report_range(
+            rep,
+            "K0101",
+            manifest.pkg.range,
+            fmt("workspace member `{}` has no `[package] name`", dir),
+        )
+        rep.add_help(fmt("give it one: `[package]` then `name = \"...\"` in its charmi.toml"))
+        manifest.deinit()
+        return Ok()
+    }
+    errdefer manifest.deinit()
+    let start = u32.try_from(ws.pool.len()) ?? return Err(Stop.OutOfMemory)
+    ws.pool.extend_from_slice(dir)?
+    ws.members.push(Member { dir: Text { start, len: dir.len.truncate(u32) }, manifest })
+}
+
+// Two members with one name, and a member that is itself a workspace root, are `K0001`.
+fn check_names(rep: &mut Reporter, ws: &Workspace) void {
+    let all = ws.list()
+    for (i, m) in all.enumerate() {
+        for (j, other) in all.enumerate() {
+            if j > i and other.manifest.name() == m.manifest.name() {
+                report_range(
+                    rep,
+                    "K0001",
+                    other.manifest.pkg.range,
+                    fmt("two workspace members are named `{}`", m.manifest.name()),
+                )
+            }
+        }
+        if ws.dir_of(m) != "." and m.manifest.workspace.is_some() {
+            report_range(
+                rep,
+                "K0001",
+                m.manifest.pkg.range,
+                fmt("workspace member `{}` is itself a workspace root", ws.dir_of(m)),
+            )
+        }
+    }
+}
+
+fn put(files: &mut MemLoader, path: []u8, text: []u8) !void { files.put(path, text)? }
+
+const ROOT_TEXT: []u8 =
+    "[package]\nname = \"root\"\n[workspace]\nmembers = [\"crates/*\", \"cli\", \"gone\"]\nexclude = [\"crates/old\"]\n"
+
+test "members are found by path and glob, and the bad ones reported" (alloc: Allocator) {
+    var disk = MemLoader.init(alloc)
+    defer disk.deinit()
+    put(&mut disk, "/r/charmi.toml", ROOT_TEXT)?
+    put(&mut disk, "/r/crates/b/charmi.toml", "[package]\nname = \"b\"\n")?
+    put(&mut disk, "/r/crates/a/charmi.toml", "[package]\nname = \"a\"\n")?
+    put(&mut disk, "/r/crates/old/charmi.toml", "[package]\nname = \"old\"\n")?
+    put(&mut disk, "/r/crates/nothing/readme.txt", "x")?
+    put(&mut disk, "/r/cli/charmi.toml", "[package]\nname = \"a\"\n")?
+    var kit = Kit.init(alloc)?
+    defer kit.deinit()
+    let opened = kit.open_workspace(&disk, "/r")?
+    let open = opened ?? return Err(testing.fail("no root manifest"))
+    defer open.deinit()
+    var names = List(u8).init(alloc)
+    defer names.deinit()
+    for m in open.workspace.list() {
+        names.extend_from_slice(open.workspace.dir_of(m))?
+        names.push(b':')?
+        names.extend_from_slice(m.manifest.name())?
+        names.push(b' ')?
+    }
+    testing.expect_eq([]u8, ".:root cli:a crates/a:a crates/b:b ", names.as_slice())?
+    testing.expect_eq(1usize, count_code(&open.buf, "K0101"))?
+    testing.expect_eq(1usize, count_code(&open.buf, "K0001"))?
+}
+
+fn count_code(buf: &Buf, code: []u8) usize {
+    var n: usize = 0
+    for d in buf.as_slice() { if d.code.text() == code { n += 1 } }
+    n
+}
+
+test "globs match within a segment" {
+    testing.expect(
+        glob_match("*", "abc") and glob_match("a*c", "abbbc") and glob_match("a?c", "abc"),
+    )?
+    testing.expect(
+        not glob_match("a?c", "ac") and not glob_match("a*d", "abc") and glob_match("*", ""),
+    )?
+    testing.expect(path_match("crates/*", "crates/x") and not path_match("crates/*", "crates/x/y"))?
+}
+
+/// A root manifest, its workspace and the diagnostics of reading them all.
+pub const Opened = linear struct {
+    pub root: Manifest,
+    pub workspace: Workspace,
+    pub buf: Buf,
+
+    /// Releases all three.
+    pub fn deinit(self: Opened) void {
+        let Opened { root, workspace, buf } = self
+        root.deinit()
+        workspace.deinit()
+        buf.deinit()
+    }
+}
+
+/// Reads `root_dir/charmi.toml` and the members it lists; None when the root has no manifest.  The
+/// diagnostics live in `alloc`.
+pub fn open_workspace(
+    alloc: Allocator,
+    loader: dyn &Loader,
+    files: &mut Files,
+    root_dir: []u8,
+) Stop!?Opened {
+    let path = join(alloc, root_dir, "charmi.toml")?
+    defer path.deinit()
+    let bytes = match loader.read(alloc, path.as_slice()) {
+        Ok(b) => b,
+        Err(.OutOfMemory) => return Err(Stop.OutOfMemory),
+        Err(_) => return Ok(None),
+    }
+    defer bytes.deinit()
+    let id = files.add(path.as_slice(), bytes.as_slice())?
+    var rep = Reporter.init(alloc, id)
+    let parsed = parse(alloc, files.bytes(id), .Root, &mut rep)
+    let root = match parsed {
+        Ok(m) => m,
+        Err(e) => {
+            rep.finish().deinit()
+            return Err(e)
+        },
+    }
+    let loaded = load_workspace(alloc, loader, files, &mut rep, root_dir, &root)
+    let buf = rep.finish()
+    match loaded {
+        Ok(ws) => Ok(Some(Opened { root, workspace: ws, buf })),
+        Err(e) => {
+            root.deinit()
+            buf.deinit()
+            Err(e)
+        },
+    }
+}

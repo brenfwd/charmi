@@ -1,0 +1,311 @@
+// diag.codec: a diagnostic as bytes, for results that are kept from one session to the next.
+//
+// Exports, each imported by name (`import diag.codec.encode`): `encode`, `decode`, `is_absolute`,
+// `VERSION`.
+//
+// Only a diagnostic whose positions are all relative to its declaration (`Pos.Rel`) has a byte
+// form: an absolute position names a file by a number of the session that made it, and offsets
+// that the next edit moves.  `encode` refuses the others, and whoever keeps the result runs its
+// job again instead.
+//
+// The form (integers little-endian; a text is its length as a `u32`, then its bytes; an optional
+// text is one byte 0 or 1, then the text):
+//
+//     u8 VERSION, u16 code, u8 severity, optional rule, text message,
+//     the primary label (u32 lo, u32 hi, text),
+//     u32 count and the labels, u32 count and the notes (texts), optional help,
+//     u32 count and the fixes: text title, u8 safety, u32 count and the edits (u32 lo, u32 hi, text)
+
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Edit
+import diag.diagnostic.Fix
+import diag.diagnostic.Label
+import diag.diagnostic.Offsets
+import diag.diagnostic.Pos
+import diag.diagnostic.Safety
+import diag.keep.keep_text
+import diag.severity.Severity
+
+/// The first byte of every encoding; `decode` refuses any other.
+pub const VERSION: u8 = 1
+
+/// Whether a position of `d` is absolute: such a diagnostic has no byte form.
+pub fn is_absolute(d: &Diagnostic) bool {
+    if d.primary.at is .Abs(_) { return true }
+    for label in d.labels { if label.at is .Abs(_) { return true } }
+    for fix in d.fixes {
+        for edit in fix.edits { if edit.at is .Abs(_) { return true } }
+    }
+    false
+}
+
+/// Appends the bytes of `d` to `out`; false, with nothing appended, when `d` holds an absolute
+/// position.
+pub fn encode(d: &Diagnostic, out: &mut List(u8)) Stop!bool {
+    if is_absolute(d) { return Ok(false) }
+    out.push(VERSION)?
+    put_u16(out, d.code as u16)?
+    out.push(severity_byte(d.severity))?
+    put_optional(out, d.rule)?
+    put_text(out, d.message)?
+    put_label(out, &d.primary)?
+    put_u32(out, d.labels.len.truncate(u32))?
+    for label in d.labels { put_label(out, &label)? }
+    put_u32(out, d.notes.len.truncate(u32))?
+    for note in d.notes { put_text(out, note)? }
+    put_optional(out, d.help)?
+    put_u32(out, d.fixes.len.truncate(u32))?
+    for fix in d.fixes { put_fix(out, &fix)? }
+    Ok(true)
+}
+
+/// The diagnostic `encode` wrote as `bytes`, every text copied into `alloc`.  `None` when the
+/// bytes are not one whole encoding of this version.
+pub fn decode(bytes: []u8, alloc: Allocator) Stop!?Diagnostic {
+    var reader = Reader { bytes, at: 0 }
+    let decoded = read_diagnostic(&mut reader, alloc)?
+    if reader.at != bytes.len { return Ok(None) }
+    Ok(decoded)
+}
+
+fn read_diagnostic(reader: &mut Reader, alloc: Allocator) Stop!?Diagnostic {
+    if reader.u8() != Some(VERSION) { return Ok(None) }
+    let Some(code) = read_code(reader) else { return Ok(None) }
+    let Some(severity) = read_severity(reader) else { return Ok(None) }
+    let Some(rule) = read_optional(reader, alloc)? else { return Ok(None) }
+    let Some(message) = read_text(reader, alloc)? else { return Ok(None) }
+    let Some(primary) = read_label(reader, alloc)? else { return Ok(None) }
+    let Some(labels) = read_labels(reader, alloc)? else { return Ok(None) }
+    let Some(notes) = read_notes(reader, alloc)? else { return Ok(None) }
+    let Some(help) = read_optional(reader, alloc)? else { return Ok(None) }
+    let Some(fixes) = read_fixes(reader, alloc)? else { return Ok(None) }
+    Ok(Some(Diagnostic { code, severity, rule, message, primary, labels, notes, help, fixes }))
+}
+
+fn severity_byte(severity: Severity) u8 {
+    match severity {
+        .Error => 0,
+        .Warning => 1,
+    }
+}
+
+fn safety_byte(safety: Safety) u8 {
+    match safety {
+        .MachineApplicable => 0,
+        .MaybeIncorrect => 1,
+    }
+}
+
+fn put_u16(out: &mut List(u8), x: u16) Stop!void {
+    out.push((x & 0xFF).truncate(u8))?
+    out.push((x >> 8).truncate(u8))?
+    Ok()
+}
+
+fn put_u32(out: &mut List(u8), x: u32) Stop!void {
+    var rest = x
+    for _ in 0u32..4 {
+        out.push((rest & 0xFF).truncate(u8))?
+        rest >>= 8
+    }
+    Ok()
+}
+
+fn put_text(out: &mut List(u8), text: []u8) Stop!void {
+    put_u32(out, text.len.truncate(u32))?
+    out.extend_from_slice(text)?
+    Ok()
+}
+
+fn put_optional(out: &mut List(u8), text: ?[]u8) Stop!void {
+    let Some(present) = text else {
+        out.push(0)?
+        return Ok()
+    }
+    out.push(1)?
+    put_text(out, present)
+}
+
+// A position known to be relative: `encode` looked first.
+fn put_pos(out: &mut List(u8), pos: &Pos) Stop!void {
+    let offsets = match *pos {
+        .Rel(offsets) => offsets,
+        .Abs(_) => return Err(.Bug),
+    }
+    put_u32(out, offsets.lo)?
+    put_u32(out, offsets.hi)
+}
+
+fn put_label(out: &mut List(u8), label: &Label(Pos)) Stop!void {
+    put_pos(out, &label.at)?
+    put_text(out, label.text)
+}
+
+fn put_fix(out: &mut List(u8), fix: &Fix(Pos)) Stop!void {
+    put_text(out, fix.title)?
+    out.push(safety_byte(fix.safety))?
+    put_u32(out, fix.edits.len.truncate(u32))?
+    for edit in fix.edits {
+        put_pos(out, &edit.at)?
+        put_text(out, edit.replacement)?
+    }
+    Ok()
+}
+
+// The bytes still to read.
+const Reader = struct {
+    bytes: []u8,
+    at: usize,
+
+    fn u8(self: &mut Reader) ?u8 {
+        let byte = *self.bytes.get(self.at)?
+        self.at += 1
+        Some(byte)
+    }
+
+    fn u16(self: &mut Reader) ?u16 {
+        let low = self.u8()? as u16
+        let high = self.u8()? as u16
+        Some(high << 8 | low)
+    }
+
+    fn u32(self: &mut Reader) ?u32 {
+        var value: u32 = 0
+        for shift in 0u32..4 { value |= (self.u8()? as u32) << (shift * 8) }
+        Some(value)
+    }
+
+    // The next `len` bytes, where `len` is the `u32` read first.
+    fn text(self: &mut Reader) ?[]u8 {
+        let len = self.u32()? as usize
+        let end = self.at.checked_add(len)?
+        let text = self.bytes.slice(self.at, end)?
+        self.at = end
+        Some(text)
+    }
+
+    // A count of items that each take at least `least` bytes: a count the rest cannot hold is
+    // refused before anything is allocated for it.
+    fn count(self: &mut Reader, least: usize) ?usize {
+        let count = self.u32()? as usize
+        let left = self.bytes.len.checked_sub(self.at)?
+        if count.checked_mul(least)? > left { return None }
+        Some(count)
+    }
+}
+
+fn read_code(reader: &mut Reader) ?Code { Code.try_from(reader.u16()?) }
+
+fn read_severity(reader: &mut Reader) ?Severity {
+    match reader.u8()? {
+        0 => Some(.Error),
+        1 => Some(.Warning),
+        _ => None,
+    }
+}
+
+fn read_safety(reader: &mut Reader) ?Safety {
+    match reader.u8()? {
+        0 => Some(.MachineApplicable),
+        1 => Some(.MaybeIncorrect),
+        _ => None,
+    }
+}
+
+fn read_pos(reader: &mut Reader) ?Pos {
+    let lo = reader.u32()?
+    let hi = reader.u32()?
+    Some(Pos.Rel(Offsets { lo, hi }))
+}
+
+fn read_text(reader: &mut Reader, alloc: Allocator) Stop!?[]u8 {
+    let Some(text) = reader.text() else { return Ok(None) }
+    Ok(Some(keep_text(alloc, text)?))
+}
+
+// `Some(None)`: no text; `None`: malformed.
+fn read_optional(reader: &mut Reader, alloc: Allocator) Stop!??[]u8 {
+    match reader.u8() {
+        Some(0) => Ok(Some(None)),
+        Some(1) => {
+            let Some(text) = read_text(reader, alloc)? else { return Ok(None) }
+            Ok(Some(Some(text)))
+        },
+        _ => Ok(None),
+    }
+}
+
+fn read_label(reader: &mut Reader, alloc: Allocator) Stop!?Label(Pos) {
+    let Some(at) = read_pos(reader) else { return Ok(None) }
+    let Some(text) = read_text(reader, alloc)? else { return Ok(None) }
+    Ok(Some(Label(Pos) { at, text }))
+}
+
+// A label is at least two offsets and a length.
+const LABEL_LEAST: usize = 12
+
+fn read_labels(reader: &mut Reader, alloc: Allocator) Stop!?[]Label(Pos) {
+    let Some(count) = reader.count(LABEL_LEAST) else { return Ok(None) }
+    var labels = List(Label(Pos)).init(alloc)
+    errdefer labels.deinit()
+    for _ in 0..count {
+        let Some(label) = read_label(reader, alloc)? else {
+            labels.deinit()
+            return Ok(None)
+        }
+        labels.push(label)?
+    }
+    Ok(Some(labels.leak()))
+}
+
+fn read_notes(reader: &mut Reader, alloc: Allocator) Stop!?[][]u8 {
+    let Some(count) = reader.count(4) else { return Ok(None) }
+    var notes = List([]u8).init(alloc)
+    errdefer notes.deinit()
+    for _ in 0..count {
+        let Some(note) = read_text(reader, alloc)? else {
+            notes.deinit()
+            return Ok(None)
+        }
+        notes.push(note)?
+    }
+    Ok(Some(notes.leak()))
+}
+
+// A fix is at least a title's length, a safety and a count.
+const FIX_LEAST: usize = 9
+
+fn read_fixes(reader: &mut Reader, alloc: Allocator) Stop!?[]Fix(Pos) {
+    let Some(count) = reader.count(FIX_LEAST) else { return Ok(None) }
+    var fixes = List(Fix(Pos)).init(alloc)
+    errdefer fixes.deinit()
+    for _ in 0..count {
+        let Some(fix) = read_fix(reader, alloc)? else {
+            fixes.deinit()
+            return Ok(None)
+        }
+        fixes.push(fix)?
+    }
+    Ok(Some(fixes.leak()))
+}
+
+fn read_fix(reader: &mut Reader, alloc: Allocator) Stop!?Fix(Pos) {
+    let Some(title) = read_text(reader, alloc)? else { return Ok(None) }
+    let Some(safety) = read_safety(reader) else { return Ok(None) }
+    let Some(count) = reader.count(LABEL_LEAST) else { return Ok(None) }
+    var edits = List(Edit(Pos)).init(alloc)
+    errdefer edits.deinit()
+    for _ in 0..count {
+        let at = read_pos(reader)
+        let replacement = read_text(reader, alloc)?
+        if at is Some(place) and replacement is Some(text) {
+            edits.push(Edit(Pos) { at: place, replacement: text })?
+        } else {
+            edits.deinit()
+            return Ok(None)
+        }
+    }
+    Ok(Some(Fix(Pos) { title, safety, edits: edits.leak() }))
+}

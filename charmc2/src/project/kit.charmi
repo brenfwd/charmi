@@ -1,0 +1,292 @@
+// project.kit: parsing a text with a fresh file table and diagnostic buffer, for tests and for tools that read
+// one file and print its problems.
+//
+// Exports: `Kit`, `Parsed`, `Configured`, `offset_of`.
+
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic.Diagnostic
+import diag.human
+import diag.sink.Levels
+import diag.sink.Sink
+import project.config.UserConfig
+import project.config.parse_config
+import project.lock.Lock
+import project.lock.parse_lock
+import project.manifest.Manifest
+import project.manifest.Role
+import project.parse.parse
+import project.report.Reporter
+import project.workspace.Opened
+import project.workspace.open_workspace
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import source.loader.Loader
+import std.heap
+
+/// The memory and file table that parsed texts and their diagnostics live in.
+pub const Kit = linear struct {
+    arena: heap.Arena,
+    pub(package) mut files: Files,
+
+    /// A kit whose memory comes from `alloc`.
+    pub fn init(alloc: Allocator) Stop!Kit {
+        Ok(Kit {
+            arena: heap.Arena.init(alloc)?,
+            files: Files.init(alloc, Anchors.init(alloc)),
+        })
+    }
+
+    /// Releases the kit with everything parsed through it.
+    pub fn deinit(self: Kit) void {
+        let Kit { arena, files } = self
+        files.deinit()
+        arena.deinit()
+    }
+
+    /// The workspace whose root manifest is `root_dir/charmi.toml`, read through `loader`; None when the root
+    /// has no manifest.
+    pub fn open_workspace(self: &mut Kit, loader: dyn &Loader, root_dir: []u8) Stop!?Opened {
+        open_workspace(self.arena.allocator(), loader, &mut self.files, root_dir)
+    }
+
+    /// Reads `text` as the lock file named `name`.
+    pub fn lock(self: &mut Kit, name: []u8, text: []u8) Stop!ReadLock {
+        let file = self.files.add(name, text)?
+        var rep = Reporter.init(self.arena.allocator(), file)
+        let lock = parse_lock(self.arena.allocator(), text, &mut rep)
+        let buf = rep.finish()
+        match lock {
+            Ok(l) => Ok(ReadLock { lock: l, buf }),
+            Err(e) => {
+                buf.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// The human rendering of the problems of the manifest `toml` (as `charmi.toml`) and, when there is one, the
+    /// lock `lock` (as `charmi.lock`), as `diag.human` prints a finished list.
+    pub fn render_case(self: &mut Kit, toml: []u8, lock: ?[]u8, out: &mut List(u8)) Stop!void {
+        let alloc = self.arena.allocator()
+        let toml_file = self.files.add("charmi.toml", toml)?
+        let lock_file = match lock {
+            Some(text) => Some(self.files.add("charmi.lock", text)?),
+            None => None,
+        }
+        var rep = Reporter.init(alloc, toml_file)
+        let manifest = match parse(alloc, toml, .Root, &mut rep) {
+            Ok(m) => m,
+            Err(e) => {
+                rep.deinit()
+                return Err(e)
+            },
+        }
+        manifest.deinit()
+        let first = rep.finish()
+        let second = match lock_file {
+            Some(f) => match lock_buf(alloc, f, lock ?? "") {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    first.deinit()
+                    return Err(e)
+                },
+            },
+            None => None,
+        }
+        render_bufs(alloc, &self.files, first, second, out)
+    }
+
+    /// The kit's memory.
+    pub fn allocator(self: &Kit) Allocator { self.arena.allocator() }
+
+    /// The id of a file that was parsed under this name.
+    pub fn file_of(self: &Kit, name: []u8) ?FileId {
+        for id in self.files.ids() { if self.files.path(id) == name { return Some(id) } }
+        None
+    }
+
+    /// Reads `text` as a user configuration.
+    pub fn config(self: &mut Kit, text: []u8) Stop!Configured {
+        let file = self.files.add("config.toml", text)?
+        var rep = Reporter.init(self.arena.allocator(), file)
+        let config = parse_config(self.arena.allocator(), text, &mut rep)
+        let buf = rep.finish()
+        match config {
+            Ok(c) => Ok(Configured { config: c, buf }),
+            Err(e) => {
+                buf.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Parses `text` as the manifest named `name`; its problems are in the result's buffer.
+    pub fn parse(self: &mut Kit, name: []u8, text: []u8, role: Role) Stop!Parsed {
+        let file = self.files.add(name, text)?
+        var rep = Reporter.init(self.arena.allocator(), file)
+        let m = parse(self.arena.allocator(), text, role, &mut rep)
+        let buf = rep.finish()
+        match m {
+            Ok(manifest) => Ok(Parsed { manifest, buf }),
+            Err(e) => {
+                buf.deinit()
+                Err(e)
+            },
+        }
+    }
+}
+
+/// A parsed lock file and its diagnostics.
+pub const ReadLock = linear struct {
+    pub lock: Lock,
+    pub buf: Buf,
+
+    /// The diagnostics; the lock is released.
+    pub fn into_buf(self: ReadLock) Buf {
+        let ReadLock { lock, buf } = self
+        lock.deinit()
+        buf
+    }
+
+    /// Releases both.
+    pub fn deinit(self: ReadLock) void {
+        let ReadLock { lock, buf } = self
+        lock.deinit()
+        buf.deinit()
+    }
+
+    /// The number of diagnostics with this code.
+    pub fn count_of(self: &ReadLock, code: []u8) usize {
+        var n: usize = 0
+        for d in self.buf.as_slice() { if d.code.text() == code { n += 1 } }
+        n
+    }
+}
+
+/// A parsed user configuration and its diagnostics.
+pub const Configured = linear struct {
+    pub config: UserConfig,
+    pub buf: Buf,
+
+    /// Releases the diagnostics.
+    pub fn deinit(self: Configured) void {
+        let Configured { config: _, buf } = self
+        buf.deinit()
+    }
+
+    /// The number of diagnostics with this code.
+    pub fn count_of(self: &Configured, code: []u8) usize {
+        var n: usize = 0
+        for d in self.buf.as_slice() { if d.code.text() == code { n += 1 } }
+        n
+    }
+}
+
+/// A parsed manifest and its diagnostics.
+pub const Parsed = linear struct {
+    pub manifest: Manifest,
+    pub buf: Buf,
+
+    /// The diagnostics; the manifest is released.
+    pub fn into_buf(self: Parsed) Buf {
+        let Parsed { manifest, buf } = self
+        manifest.deinit()
+        buf
+    }
+
+    /// Releases both.
+    pub fn deinit(self: Parsed) void {
+        let Parsed { manifest, buf } = self
+        manifest.deinit()
+        buf.deinit()
+    }
+
+    /// The diagnostics, in report order.
+    pub fn problems(self: &Parsed) []Diagnostic { self.buf.as_slice() }
+
+    /// The number of diagnostics with this code.
+    pub fn count_of(self: &Parsed, code: []u8) usize {
+        var n: usize = 0
+        for d in self.buf.as_slice() { if d.code.text() == code { n += 1 } }
+        n
+    }
+}
+
+/// Where a diagnostic's primary label starts, as an offset into its file.
+pub fn offset_of(d: &Diagnostic) u32 {
+    match d.primary.at {
+        .Abs(span) => span.lo,
+        .Rel(o) => o.lo,
+    }
+}
+
+// Merges the buffers into the sink; both are consumed whatever happens.
+fn merge_both(sink: &Sink, first: Buf, second: ?Buf) Stop!void {
+    let a = sink.merge(first, None)
+    match second {
+        Some(b) => {
+            let c = sink.merge(b, None)
+            a?
+            c
+        },
+        None => a,
+    }
+}
+
+// The diagnostics of reading the lock `text` that is file `file`.
+fn lock_buf(alloc: Allocator, file: FileId, text: []u8) Stop!Buf {
+    var rep = Reporter.init(alloc, file)
+    match parse_lock(alloc, text, &mut rep) {
+        Ok(l) => l.deinit(),
+        Err(e) => {
+            rep.deinit()
+            return Err(e)
+        },
+    }
+    Ok(rep.finish())
+}
+
+/// The human rendering of the diagnostics of `first` and then `second`; every file of `files` is in
+/// module-graph order as it was added.  Both buffers are consumed.
+pub fn render_bufs(
+    alloc: Allocator,
+    files: &Files,
+    first: Buf,
+    second: ?Buf,
+    out: &mut List(u8),
+) Stop!void {
+    let rank = match ranks(alloc, files) {
+        Ok(r) => r,
+        Err(e) => {
+            first.deinit()
+            if second is Some(b) { b.deinit() }
+            return Err(e)
+        },
+    }
+    defer rank.deinit()
+    let sink = match Sink.init(Levels.init()) {
+        Ok(s) => s,
+        Err(e) => {
+            first.deinit()
+            if second is Some(b) { b.deinit() }
+            return Err(e)
+        },
+    }
+    if merge_both(&sink, first, second) is Err(e) {
+        sink.deinit()
+        return Err(e)
+    }
+    let finished = sink.finish(files, rank.as_slice())?
+    defer finished.deinit()
+    human.render(out, &finished, files)
+}
+
+// Every file of the table, in the order added.
+fn ranks(alloc: Allocator, files: &Files) Stop!List(FileId) {
+    var out = List(FileId).init(alloc)
+    errdefer out.deinit()
+    for id in files.ids() { out.push(id)? }
+    Ok(out)
+}

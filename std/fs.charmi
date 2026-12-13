@@ -43,6 +43,16 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
         os.ctx(void, os.path_call(2, path), Op.CreateDir, path)
     }
 
+    /// Makes the named pipe (fifo) `path` with the permission bits `mode` (before the umask): open it
+    /// for reading in one place and for writing in another (`OpenOptions.nonblocking` keeps a reader
+    /// from waiting for data or for a writer).  An existing `path` is `AlreadyExists`; a system without
+    /// named pipes (WASI) is `Unsupported`.
+    ///
+    ///     fs.make_fifo("/tmp/app.jobs", 0o600)?
+    pub fn make_fifo(self: &Self, path: []u8, mode: u32) IoError!void {
+        os.ctx(void, os.fifo_path(path, mode), Op.Create, path)
+    }
+
     /// Makes the directory `path` and every missing parent, like `mkdir -p`; an existing directory is
     /// success.  A path that exists as a file is `AlreadyExists` naming it.  Each new directory is
     /// 0o777 before the umask.
@@ -220,7 +230,10 @@ fn metadata_of(sb: []u8) Metadata {
 ///     var f = File.open_with(&fs, "token", o)?
 ///  An impossible combination (no access, `truncate`,
 /// `create` or `create_new` without `write` / `append`) is an error of
-/// kind `InvalidInput` before any system call.
+/// kind `InvalidInput` before any system call.  `nonblocking` opens the file
+/// so that a `read` with nothing to read yet (an empty pipe or fifo) is
+/// `IoError.WouldBlock` instead of a wait, and opening a fifo for reading does
+/// not wait for a writer.
 pub const OpenOptions = struct {
     pub read: bool,
     pub write: bool,
@@ -229,6 +242,7 @@ pub const OpenOptions = struct {
     pub create_new: bool,
     pub truncate: bool,
     pub mode: u32,
+    pub nonblocking: bool = false,
 
     pub fn init() OpenOptions {
         OpenOptions {
@@ -239,6 +253,7 @@ pub const OpenOptions = struct {
             create_new: false,
             truncate: false,
             mode: 438,
+            nonblocking: false,
         }
     }
 
@@ -253,6 +268,7 @@ pub const OpenOptions = struct {
         if self.read and writes { f = sys.O_RDWR } else if writes { f = sys.O_WRONLY }
         if self.append { f |= sys.O_APPEND }
         if self.truncate { f |= sys.O_TRUNC }
+        if self.nonblocking { f |= sys.O_NONBLOCK }
         if self.create_new {
             f = f | sys.O_CREAT | sys.O_EXCL
         } else if self.create {
@@ -870,4 +886,36 @@ test "set_permissions and OpenOptions.mode" {
     testing.expect(created & 0o177 == 0)?
     testing.expect(changed == 0o640)?
     testing.expect(missing)?
+}
+
+test "a fifo: an empty non-blocking read would block, a written byte is read, both ends close" {
+    let fs = make_fs()
+    errdefer retire_fs(fs)
+    let path = "charmi-fs-fifo-test"
+    let _ = fs.remove_file(path)
+    fs.make_fifo(path, 0o600)?
+    let again = fs.make_fifo(path, 0o600)
+    var ro = OpenOptions.init()
+    ro.read = true
+    ro.nonblocking = true
+    var reader = File.open_with(&fs, path, ro)?
+    errdefer reader.close()
+    var wo = OpenOptions.init()
+    wo.write = true
+    var writer = File.open_with(&fs, path, wo)?
+    var buf = [0u8] ** 4
+    let empty = reader.read(&mut buf)
+    let wrote = writer.write("j")
+    let got = reader.read(&mut buf)
+    let closed_writer = writer.close()
+    let closed_reader = reader.close()
+    // A fifo is neither a file, a directory nor a symlink.
+    let is_fifo = fs.stat(path)?.kind() == FileKind.Other
+    fs.remove_file(path)?
+    retire_fs(fs)
+    testing.expect(match again { Ok(_) => false, Err(e) => e.is(.AlreadyExists) })?
+    testing.expect(match empty { Ok(_) => false, Err(e) => e.is(.WouldBlock) })?
+    testing.expect(wrote is Ok(1))?
+    testing.expect(got is Ok(1) and buf[0] == b'j')?
+    testing.expect(closed_writer.is_ok() and closed_reader.is_ok() and is_fifo)?
 }

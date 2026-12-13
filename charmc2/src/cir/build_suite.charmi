@@ -1,0 +1,272 @@
+// cir.build_suite: the tests of the builder and of the function's reader.
+//
+// Exports: nothing; the module is its tests.  The functions here are made with the `Builder`
+// directly, as lowering makes them; the fixture tests are `cir.suite`.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.check.Rule
+import cir.func.Attrs
+import cir.func.Builder
+import cir.func.Function
+import cir.func.LocalKind
+import cir.func.Refusal
+import cir.ids.BlockId
+import cir.ids.DeferId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.Call
+import cir.inst.Callee
+import cir.inst.Deferred
+import cir.inst.Inst
+import cir.inst.Intrinsic
+import cir.inst.ObligationKind
+import cir.inst.Operand
+import cir.inst.Projection
+import cir.inst.Ref
+import cir.inst.Slice
+import cir.inst.Terminator
+import cir.types.Types
+import cir.verify.verify
+import std.testing
+import types.facts.Nominals
+import types.key.BOOL
+import types.key.FnKey
+import types.key.FnRef
+import types.key.FnValue
+import types.key.Param
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.U32
+import types.key.USIZE
+import types.key.ValueId
+import types.key.ValueKey
+import types.kit.Kit
+import types.text.Defs
+
+// The reference to a function at `path` of type `fn(params) result`.
+fn function_named(kit: &Kit, ctx: &Ctx, path: []u8, params: []TypeId, result: TypeId) Stop!ValueId {
+    defer var typed = List(Param).init(ctx.alloc())
+    for param in params { typed.push(Param { ty: param, escape: .May })? }
+    let key = TypeKey.Fn(FnKey { params: &typed, result, conv: .Charmi })
+    let ty = kit.pool.intern_type(ctx, &kit.decls, key)?
+    let decl = kit.decls.parse_path(path, &kit.symbols)?
+        ?? return Err(ctx.bug("a test's path was refused"))
+    kit.pool.intern_value(ctx, &kit.decls, ValueKey.Fn(FnValue { ty, target: FnRef.Decl(decl) }))
+}
+
+// `fn sum(a: u32, b: u32) u32 { let pair = (a, b); let r = &pair; r.0 + pair.1 }`, more or less:
+// a tuple local, a reference to it, a sum with an overflow obligation.
+fn build_sum(kit: &Kit, ctx: &Ctx, types: &Types, first_param: TypeId) Stop!Function {
+    let name = function_named(kit, ctx, "t::sum", &[U32, U32], U32)?
+    let pair_type = kit.pool.intern_type(ctx, &kit.decls, TypeKey.Tuple(&[U32, U32]))?
+    var builder = Builder.init(ctx, name, Attrs.plain())
+    errdefer builder.abandon()
+    let a = builder.param(first_param, Some(ctx.symbols.intern("a")?), false, None)?
+    let b = builder.param(U32, None, false, None)?
+    let result = builder.result(U32)?
+    let pair = builder.local(pair_type, Some(ctx.symbols.intern("pair")?), true, None)?
+    let reference = builder.local(kit.pool.ref_to(pair_type, false)?, None, false, None)?
+    let pair_place = builder.place(pair)?
+    let first = builder.project(pair_place, Projection.Field(0))?
+    let second = builder.project(pair_place, Projection.Field(1))?
+    let reference_place = builder.place(reference)?
+    let through = builder.project(reference_place, Projection.Deref)?
+    let first_through = builder.project(through, Projection.Field(0))?
+    let entry = builder.block()?
+    builder.switch_to(entry)?
+    // The same place asked for again is the same id.
+    let again = builder.project(builder.place(pair)?, Projection.Field(0))?
+    _ = builder.push(
+        Inst.Assign(Assign { dst: again, src: Operand.Copy(builder.place(a)?) }),
+        None,
+    )?
+    _ = builder.push(
+        Inst.Assign(Assign { dst: second, src: Operand.Copy(builder.place(b)?) }),
+        None,
+    )?
+    _ = builder.push(Inst.Ref(Ref { dst: reference_place, of: pair_place, kind: .Shared }), None)?
+    let sum = Binary {
+        dst: builder.place(result)?,
+        op: .Add,
+        lhs: Operand.Copy(first_through),
+        rhs: Operand.Copy(second)
+    }
+    _ = builder.push(Inst.Binary(sum), None)?
+    builder.end(Terminator.Return, None)?
+    builder.finish(types)
+}
+
+// How many rules `function` breaks, and the first.
+fn first_rule(ctx: &Ctx, function: &Function, types: &Types) Stop!(usize, ?Rule) {
+    defer var found = verify(ctx, function, types)?
+    let first = found.get(0) ?? return Ok((0, None))
+    Ok((found.len(), Some(first.rule)))
+}
+
+test "the reader gives back what the builder took" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&defs) }
+    defer var function = build_sum(&kit, &ctx, &types, U32)?
+    testing.expect_eq(2u32, function.params().len)?
+    testing.expect_eq(5u32, function.locals().len)?
+    testing.expect_eq(2u32, function.result().raw())?
+    expect function.local(function.result()).kind == LocalKind.Result
+    expect function.local(LocalId.MIN).kind == LocalKind.Param
+    let pair = function.locals().get(3) ?? return Err(error.Missing)
+    expect function.local(pair).kind == LocalKind.Named and function.local(pair).mutable
+    testing.expect_eq(1u32, function.blocks().len)?
+    testing.expect_eq(4u32, function.insts().len)?
+    let last = function.insts().get(3) ?? return Err(error.Missing)
+    let Inst.Binary(sum) = function.inst(last) else { return Err(error.NotBinary) }
+    expect sum.op == BinaryOp.Add
+    expect function.place(sum.dst).local == function.result() and
+        function.place(sum.dst).path.len == 0
+    let Operand.Copy(lhs) = sum.lhs else { return Err(error.NotCopy) }
+    testing.expect_eq(2usize, function.place(lhs).path.len)?
+    expect function.terminator(BlockId.MIN) is .Return
+    testing.expect_eq(1u32, function.inst_obligations(last).len)?
+    let obligation = function.inst_obligations(last).get(0) ?? return Err(error.Missing)
+    expect function.obligation(obligation).kind == ObligationKind.Overflow
+    let (count, _) = first_rule(&ctx, &function, &types)?
+    testing.expect_eq(0usize, count)?
+}
+
+test "equal places are one place, and a prefix is a prefix" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&defs) }
+    defer var function = build_sum(&kit, &ctx, &types, U32)?
+    // Nine places for eleven requests: `pair` and `pair.0` were asked for twice.
+    testing.expect_eq(9u32, function.places().len)?
+    let pair = function.places().get(0) ?? return Err(error.Missing)
+    let first = function.places().get(1) ?? return Err(error.Missing)
+    let second = function.places().get(2) ?? return Err(error.Missing)
+    let through = function.places().get(4) ?? return Err(error.Missing)
+    expect function.is_prefix(pair, first) and function.is_prefix(pair, pair)
+    expect not function.is_prefix(first, pair)
+    expect not function.is_prefix(first, second) and not function.is_prefix(second, first)
+    expect not function.is_prefix(pair, through)
+}
+
+test "a local whose address is taken, or that is an aggregate, is not a register" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&defs) }
+    defer var function = build_sum(&kit, &ctx, &types, U32)?
+    let marks = [true, true, true, false, true]
+    for (index, local) in function.locals().iter().enumerate() {
+        testing.expect_eq(
+            (index, *(marks.get(index) ?? &false)),
+            (index, function.local(local).register),
+        )?
+    }
+}
+
+test "locals that do not fit the function's type break the signature rule" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&defs) }
+    defer var function = build_sum(&kit, &ctx, &types, BOOL)?
+    let (_, first) = first_rule(&ctx, &function, &types)?
+    expect first == Some(Rule.Signature)
+}
+
+test "a function without its obligations breaks the obligations rule" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&defs) }
+    defer var function = build_sum(&kit, &ctx, &types, U32)?
+    function.forget_obligations()
+    let (count, first) = first_rule(&ctx, &function, &types)?
+    testing.expect_eq(1usize, count)?
+    expect first == Some(Rule.Obligations)
+}
+
+// What the builder says to a series of instructions that each break one of its rules.
+fn refusals(kit: &Kit, ctx: &Ctx, out: &mut List(?Refusal)) Stop!void {
+    let name = function_named(kit, ctx, "t::refused", &[USIZE], USIZE)?
+    var builder = Builder.init(ctx, name, Attrs.plain())
+    defer builder.abandon()
+    let param = builder.param(USIZE, None, false, None)?
+    let result = builder.result(USIZE)?
+    let from = builder.place(param)?
+    let to = builder.place(result)?
+    let copy = Inst.Assign(Assign { dst: to, src: Operand.Copy(from) })
+    out.push(builder.check(&copy, None))?
+    let entry = builder.block()?
+    builder.switch_to(entry)?
+    out.push(builder.check(&copy, None))?
+    let foreign = PlaceId.try_from(99) ?? return Err(.Bug)
+    out.push(builder.check(&Inst.Assign(Assign { dst: foreign, src: Operand.Copy(from) }), None))?
+    out.push(builder.check(&Inst.StorageLive(LocalId.try_from(99) ?? return Err(.Bug)), None))?
+    let one = [Operand.Copy(from)]
+    out.push(
+        builder.check(&Inst.Intrinsic(Intrinsic { dst: Some(to), op: .PtrAdd, args: &one }), None),
+    )?
+    out.push(
+        builder.check(
+            &Inst.Intrinsic(Intrinsic { dst: Some(to), op: .RtStackLeave, args: &[] }),
+            None,
+        ),
+    )?
+    let reserved = Slice { dst: to, of: from, lo: None, hi: None, kind: .Reserved }
+    out.push(builder.check(&Inst.Slice(reserved), None))?
+    let unknown = DeferId.try_from(0) ?? return Err(.Bug)
+    out.push(builder.check(&Inst.Deferred(Deferred { defer_id: unknown, len: 1 }), None))?
+    let known = builder.new_defer()?
+    out.push(builder.check(&Inst.Deferred(Deferred { defer_id: known, len: 0 }), None))?
+    _ = builder.push(Inst.Deferred(Deferred { defer_id: known, len: 1 }), None)?
+    // The one instruction of the group must be a call without a result, and the block may not
+    // end before it.
+    out.push(builder.check(&copy, None))?
+    out.push(builder.check_end(&Terminator.Return, None))?
+    let call = Call { dst: None, callee: Callee.Direct(name), args: &one }
+    out.push(builder.check(&Inst.Call(call), None))?
+    out.push(builder.check_end(&Terminator.Goto(BlockId.try_from(7) ?? return Err(.Bug)), None))?
+}
+
+test "the builder refuses what breaks its rules, and says which" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var said = List(?Refusal).init(alloc)
+    refusals(&kit, &ctx, &mut said)?
+    let wanted: [_]?Refusal = [
+        Some(.NoOpenBlock),
+        None,
+        Some(.ForeignPlace),
+        Some(.ForeignLocal),
+        Some(.IntrinsicArity),
+        Some(.IntrinsicResult),
+        Some(.ReservedSlice),
+        Some(.ForeignDefer),
+        Some(.DeferredGroup),
+        Some(.GroupTail),
+        Some(.GroupNotClosed),
+        None,
+        Some(.GroupNotClosed),
+    ]
+    testing.expect_eq(wanted.len, said.len())?
+    for (index, refusal) in wanted.enumerate() {
+        let got = *(said.get(index) ?? continue)
+        // The index says which instruction of `refusals` it is.
+        testing.expect_eq((index, refusal == got), (index, true))?
+    }
+}

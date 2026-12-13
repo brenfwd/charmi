@@ -1,0 +1,1308 @@
+// types.text: the text form of types, compile-time values, function references and the
+// definitions of nominal types.
+//
+// Exports, each imported by name (`import types.text.Printer`): `Printer` (writes the form) and
+// `Defs` (the definitions a text holds, answering `types.facts.Nominals`).  `types.read.Reader`
+// reads the form; the words and the scanning helpers below are for it alone.
+//
+// The form round-trips: what `Printer` writes, `Reader` reads back as the same id, and two
+// different types or values never have the same text.  It names no id, so a fixture of a later
+// stage holds its types as text and its nominal definitions as items, and needs nothing else.
+//
+//     type     = operand [ "!" type ]                          `E!T`: the error side is an operand
+//     operand  = "?" operand | "&" [ "mut " ] operand | "*" [ "mut " ] operand
+//              | "[]" [ "mut " ] operand | "[" digits "]" operand
+//              | "(" type ")"                                  grouping
+//              | "(" type "," [ type { "," type } ] ")"        a tuple; `(T,)` has one element
+//              | [ "extern \"c\" " ] "fn(" [ param { "," param } ] ") " type
+//              | "Vector(" digits "," type ")" | "Range(" type "," value "," value ")"
+//              | "Units(" type { "," nominal [ "^" [ "-" ] digits ] } ")"
+//                                                              a product of units over a number
+//                                                              type: each unit and its power
+//              | "dyn " [ "&" ] nominal | "linear dyn " nominal
+//              | "bool" | "void" | "never" | "type" | "comptime_int" | "comptime_float"
+//              | "i8" .. "i128" | "isize" | "u8" .. "u128" | "usize" | "f32" | "f64"
+//              | "Tokens" | "Ast(." kind ")" | "Self"
+//              | [ sort " " ] nominal
+//     param    = [ "@noescape " ] type
+//     sort     = "struct" | "enum" | "union" | "interface" | "error" | "distinct" | "closure"
+//              | "opaque"
+//     nominal  = path [ "(" value { "," value } ")" ]          `path` of `base.decl`, an item
+//
+// A nominal type without a sort is a struct; `struct` is written only before a path whose first
+// name is a word of this grammar.  `Self` stands only in the members of an interface item.  A
+// type ends where its text does: the reader takes the longest type and nothing after it.
+//
+//     value    = "true" | "false"
+//              | [ "-" ] digits [ int ]                        no suffix: a `comptime_int`
+//              | [ "-" ] digits [ "." digits ] [ "e" [ "-" ] digits ] [ "f32" | "f64" ]
+//              | float "(0x" hex ")"                           a float by its bits
+//              | "fn " target ": " type                        a function and its `fn` type
+//              | type                                          a type as a value
+//              | type "{" [ value { "," value } ] "}"          an aggregate; `T{}` is the `Zst`
+//              | type string                                   a byte string, `base.text` escapes
+//              | type "::" case [ "(" value ")" ]
+//              | type "@frozen(" value "," digits ")"          a pointer into a frozen object
+//              | type "@code(" value "," digits ")"            a pointer to a function's code
+//              | type "@slice(" value "," digits "," digits ")"
+//                                                              a slice into a frozen object: the
+//                                                              bytes to its first element, then
+//                                                              the number of elements
+//     case     = "Some" | "None" | "Ok" | "Err" | digits       an index for an enum or error set
+//     target   = path [ "(" [ value { "," value } ] ")" ]      with `(..)`: an instance
+//
+// A number with a `.` or an exponent and no suffix is a `comptime_float`.  The printer writes a
+// float in decimal when that reads back as the same bits, and by its bits otherwise.
+//
+//     item     = { attr } [ "linear" ] definition
+//     attr     = "@send" | "@not_send" | "@sync" | "@not_sync" | "@interior_mut" | "@own_eql"
+//              | "@repr(c)" | "@repr(c, packed)"
+//     definition
+//              = "struct " nominal fields
+//              | "enum" [ "(" type ")" ] " " nominal "{" [ variant { "," variant } ] "}"
+//              | "union " nominal fields
+//              | "interface " nominal [ ":" nominal { "," nominal } ] "{" [ member { "," member } ] "}"
+//              | "error " nominal "{" [ name { "," name } ] "}"
+//              | "distinct" [ "(" option { "," option } ")" ] " " nominal "=" type
+//              | "closure " nominal "|" [ capture { "," capture } ] "|" type
+//              | "opaque " nominal
+//     fields   = "{" [ name ":" type { "," name ":" type } ] "}"
+//     variant  = name [ "(" type ")" ] [ "=" value ]
+//     member   = "const " name ":" type [ "=" value ] | [ "default " ] "fn " name "(" [ param { "," param } ] ") " type
+//     option   = ".additive" | ".all" | ".secret" | ".niche" "=" value
+//              | ".scale" "=" type "*" value "/" value
+//     capture  = [ "var " | "&" | "&mut " ] name ":" type
+//     name     = ident | string
+//
+// An item defines one instance: every type in it is resolved.  Between the tokens of an item, and
+// around the elements of any list, spaces, line breaks and `//` comments are free; a list may end
+// with a comma.  The printer writes an item on one line, the attributes in the order above.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.stop.Stop
+import base.text.push_escaped
+import std.mem
+import std.str
+import std.testing
+import types.facts.CaptureMode
+import types.facts.ClosureShape
+import types.facts.DistinctShape
+import types.facts.EnumShape
+import types.facts.Field
+import types.facts.InterfaceShape
+import types.facts.Marks
+import types.facts.Method
+import types.facts.Nominals
+import types.facts.Ops
+import types.facts.Shape
+import types.facts.StructShape
+import types.facts.Table
+import types.key.BOOL
+import types.key.BigValue
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.CaseValue
+import types.key.CodeKind
+import types.key.DynMode
+import types.key.F32
+import types.key.F64
+import types.key.FloatValue
+import types.key.FnKey
+import types.key.FnRef
+import types.key.I128
+import types.key.IntKind
+import types.key.IntValue
+import types.key.NEVER
+import types.key.NominalKey
+import types.key.NominalKind
+import types.key.OK_CASE
+import types.key.Param
+import types.key.RangeKey
+import types.key.SELF
+import types.key.SOME_CASE
+import types.key.TYPE
+import types.key.TypeId
+import types.key.U128
+import types.key.U8
+import types.key.UnitsKey
+import types.key.VOID
+import types.key.ValueId
+import types.key.ValueKey
+import types.key.int_type
+import types.kit.Kit
+import types.pool.Pool
+
+// The words that begin a type or a value.  A path whose first name is one of them is written
+// after `struct`.
+const WORDS: [_][]u8 = [
+    "bool",
+    "void",
+    "never",
+    "type",
+    "comptime_int",
+    "comptime_float",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "f32",
+    "f64",
+    "Tokens",
+    "Ast",
+    "Self",
+    "Vector",
+    "Range",
+    "Units",
+    "fn",
+    "extern",
+    "dyn",
+    "linear",
+    "struct",
+    "enum",
+    "union",
+    "interface",
+    "error",
+    "distinct",
+    "closure",
+    "opaque",
+    "true",
+    "false",
+]
+
+pub(package) fn is_word(text: []u8) bool {
+    for word in WORDS {
+        if word == text { return true }
+    }
+    false
+}
+
+pub(package) fn int_word(kind: IntKind) []u8 {
+    match kind {
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .I128 => "i128",
+        .Isize => "isize",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .U128 => "u128",
+        .Usize => "usize",
+    }
+}
+
+pub(package) fn int_of_word(word: []u8) ?IntKind {
+    match word {
+        "i8" => Some(.I8),
+        "i16" => Some(.I16),
+        "i32" => Some(.I32),
+        "i64" => Some(.I64),
+        "i128" => Some(.I128),
+        "isize" => Some(.Isize),
+        "u8" => Some(.U8),
+        "u16" => Some(.U16),
+        "u32" => Some(.U32),
+        "u64" => Some(.U64),
+        "u128" => Some(.U128),
+        "usize" => Some(.Usize),
+        _ => None,
+    }
+}
+
+// The type a word alone spells.
+pub(package) fn primitive_of_word(word: []u8) ?TypeId {
+    match word {
+        "bool" => Some(BOOL),
+        "void" => Some(VOID),
+        "never" => Some(NEVER),
+        "type" => Some(TYPE),
+        "comptime_int" => Some(COMPTIME_INT),
+        "comptime_float" => Some(COMPTIME_FLOAT),
+        "f32" => Some(F32),
+        "f64" => Some(F64),
+        _ => Some(int_type(int_of_word(word)?)),
+    }
+}
+
+pub(package) fn code_word(kind: CodeKind) []u8 {
+    match kind {
+        .Tokens => "Tokens",
+        .Expr => "Ast(.Expr)",
+        .Stmt => "Ast(.Stmt)",
+        .Block => "Ast(.Block)",
+        .Item => "Ast(.Item)",
+        .Type => "Ast(.Type)",
+        .Pattern => "Ast(.Pattern)",
+    }
+}
+
+pub(package) fn ast_of_word(word: []u8) ?CodeKind {
+    match word {
+        "Expr" => Some(.Expr),
+        "Stmt" => Some(.Stmt),
+        "Block" => Some(.Block),
+        "Item" => Some(.Item),
+        "Type" => Some(.Type),
+        "Pattern" => Some(.Pattern),
+        _ => None,
+    }
+}
+
+fn sort_word(kind: NominalKind) []u8 {
+    match kind {
+        .Struct => "struct",
+        .Enum => "enum",
+        .Union => "union",
+        .Interface => "interface",
+        .ErrorSet => "error",
+        .Distinct => "distinct",
+        .Closure => "closure",
+        .Opaque => "opaque",
+    }
+}
+
+pub(package) fn sort_of_word(word: []u8) ?NominalKind {
+    match word {
+        "struct" => Some(.Struct),
+        "enum" => Some(.Enum),
+        "union" => Some(.Union),
+        "interface" => Some(.Interface),
+        "error" => Some(.ErrorSet),
+        "distinct" => Some(.Distinct),
+        "closure" => Some(.Closure),
+        "opaque" => Some(.Opaque),
+        _ => None,
+    }
+}
+
+pub(package) fn view_word(mode: DynMode) []u8 {
+    match mode {
+        .Shared => "dyn &",
+        .Exclusive => "dyn ",
+        .Linear => "linear dyn ",
+    }
+}
+
+fn ops_word(ops: Ops) ?[]u8 {
+    match ops {
+        .Comparison => None,
+        .Additive => Some(".additive"),
+        .All => Some(".all"),
+        .Secret => Some(".secret"),
+    }
+}
+
+fn capture_word(mode: CaptureMode) []u8 {
+    match mode {
+        .Move => "",
+        .Var => "var ",
+        .Ref => "&",
+        .RefMut => "&mut ",
+    }
+}
+
+pub(package) fn is_digit(byte: u8) bool { byte >= b'0' and byte <= b'9' }
+
+pub(package) fn is_word_byte(byte: u8) bool {
+    is_digit(byte) or
+        byte == b'_' or
+        (byte >= b'a' and byte <= b'z') or
+        (byte >= b'A' and byte <= b'Z')
+}
+
+// True when `text` is written as a name without quotes.
+pub(package) fn is_ident(text: []u8) bool {
+    let first = *(text.get(0) ?? return false)
+    if is_digit(first) { return false }
+    for byte in text {
+        if not is_word_byte(byte) { return false }
+    }
+    true
+}
+
+// The run of letters, digits and `_` that `text` has at `at`.
+pub(package) fn word_at(text: []u8, at: usize) []u8 {
+    var end = at
+    while text.get(end) is Some(byte) and is_word_byte(*byte) { end += 1 }
+    text.slice(at, end) ?? ""
+}
+
+// The position after the digits that `text` has at `at`.
+pub(package) fn after_digits(text: []u8, at: usize) usize {
+    var end = at
+    while text.get(end) is Some(byte) and is_digit(*byte) { end += 1 }
+    end
+}
+
+pub(package) fn is_byte_at(text: []u8, at: usize, byte: u8) bool {
+    match text.get(at) {
+        Some(have) => *have == byte,
+        None => false,
+    }
+}
+
+pub(package) fn is_digit_at(text: []u8, at: usize) bool {
+    match text.get(at) {
+        Some(have) => is_digit(*have),
+        None => false,
+    }
+}
+
+// A number as it is written: where it ends, and whether a `.` or an exponent makes it a float.
+pub(package) const NumberToken = struct {
+    pub end: usize,
+    pub is_float: bool,
+}
+
+// The number literal that `text` begins with: a sign, digits, a fraction, an exponent.
+pub(package) fn scan_number(text: []u8) NumberToken {
+    var at: usize = if is_byte_at(text, 0, b'-') { 1 } else { 0 }
+    at = after_digits(text, at)
+    var is_float = false
+    if is_byte_at(text, at, b'.') and is_digit_at(text, at + 1) {
+        at = after_digits(text, at + 1)
+        is_float = true
+    }
+    if is_byte_at(text, at, b'e') {
+        let digits = if is_byte_at(text, at + 1, b'-') { at + 2 } else { at + 1 }
+        if is_digit_at(text, digits) {
+            at = after_digits(text, digits)
+            is_float = true
+        }
+    }
+    NumberToken { end: at, is_float }
+}
+
+pub(package) fn push_number(out: &mut List(u8), number: u64) AllocError!void {
+    var digits: [20]u8 = [0] ** 20
+    out.extend_from_slice(str.fmt_u64(&mut digits, number))
+}
+
+fn push_quoted(out: &mut List(u8), bytes: []u8) AllocError!void {
+    out.push(b'"')?
+    push_escaped(out, bytes)?
+    out.push(b'"')
+}
+
+// A name of a field, a variant or a member: as it is, or quoted when it is no identifier.
+fn push_name(out: &mut List(u8), name: []u8) AllocError!void {
+    if is_ident(name) { out.extend_from_slice(name) } else { push_quoted(out, name) }
+}
+
+// What starts an element of a written list: a space after the opening brace, `, ` between
+// elements.
+fn push_gap(out: &mut List(u8), index: usize) AllocError!void {
+    out.extend_from_slice(if index == 0 { " " } else { ", " })
+}
+
+// The closing brace of a written list of `count` elements.
+fn push_close(out: &mut List(u8), count: usize) AllocError!void {
+    out.extend_from_slice(if count == 0 { "}" } else { " }" })
+}
+
+const DECIMAL: u128 = 10
+const LIMB_BITS: u32 = 64
+
+// Appends the decimal digits of the magnitude `limbs` (least significant limb first).
+pub(package) fn push_limbs(out: &mut List(u8), scratch: Allocator, limbs: []u64) AllocError!void {
+    defer var rest = List(u64).init(scratch)
+    rest.extend_from_slice(limbs)?
+    defer var digits = List(u8).init(scratch)
+    while rest.len() > 0 {
+        var carry: u128 = 0
+        var at = rest.len()
+        while at > 0 {
+            at -= 1
+            let limb = rest.get_mut(at) ?? break
+            let wide = carry << LIMB_BITS | (*limb as u128)
+            *limb = (wide / DECIMAL).truncate(u64)
+            carry = wide % DECIMAL
+        }
+        digits.push(b'0' + carry.truncate(u8))?
+        while rest.last() is Some(top) and *top == 0 { _ = rest.pop() }
+    }
+    if digits.len() == 0 { return out.push(b'0') }
+    while digits.pop() is Some(digit) { out.push(digit)? }
+    Ok()
+}
+
+/// The definitions of nominal types that a text holds: a `types.facts.Table` that remembers the
+/// order of its definitions.  `Reader.read_def` fills it; pass `&defs` wherever a
+/// `dyn &Nominals` is taken.
+pub const Defs = linear struct {
+    table: Table,
+    order: List(TypeId),
+
+    /// No definitions.
+    pub fn init(alloc: Allocator) Defs {
+        Defs { table: Table.init(alloc), order: List(TypeId).init(alloc) }
+    }
+
+    /// Frees the definitions.
+    pub fn deinit(self: Defs) void {
+        let Defs { table, order } = self
+        table.deinit()
+        order.deinit()
+    }
+
+    /// The types defined, in the order of their definitions.
+    pub fn types(self: &Defs) []TypeId { self.order.as_slice() }
+
+    /// True when `ty` is defined.
+    pub fn has(self: &Defs, ty: TypeId) bool { self.table.has(ty) }
+
+    /// Records the shape and marks of `ty`, copying the shape's slices.  Defining a type again
+    /// replaces its facts and keeps its place in the order.
+    pub fn define(self: &mut Defs, ty: TypeId, shape: Shape, marks: Marks) Stop!void {
+        if not self.table.has(ty) { self.order.push(ty)? }
+        self.table.define(ty, shape, marks)
+    }
+
+    /// The shape of the defined type `ty`; a `Bug` for a type without a definition.
+    pub fn shape(self: &Defs, ctx: &Ctx, ty: TypeId) Stop!Shape { self.table.shape(ctx, ty) }
+
+    /// The marks of the defined type `ty`; a `Bug` for a type without a definition.
+    pub fn marks(self: &Defs, ctx: &Ctx, ty: TypeId) Stop!Marks { self.table.marks(ctx, ty) }
+}
+
+// A part of a text still to be written.  A composite type or value is written as a run of
+// pieces, so that writing follows no call chain as deep as the type.
+const Piece = enum {
+    Text([]u8),
+    Number(u64),
+    // A byte string between quotes.
+    Quoted([]u8),
+    Path(DeclId),
+    // A type where an error union may stand.
+    Type(TypeId),
+    // The operand of a prefix: an error union there is written in parentheses.
+    Operand(TypeId),
+    // The error side of an error union: in parentheses when a `!` after it would join it.
+    ErrSide(TypeId),
+    // A nominal type without its sort: its path and its arguments.
+    Bare(TypeId),
+    Value(ValueId),
+    Target(FnRef),
+}
+
+/// Writes the text form.  It reads the pool and the declarations and keeps nothing; its scratch
+/// memory is the job's.
+pub const Printer = struct {
+    ctx: &Ctx,
+    pool: &Pool,
+    decls: &Decls,
+
+    /// A printer of the session's types and values for the job of `ctx`.
+    pub fn init(ctx: &Ctx, pool: &Pool, decls: &Decls) Printer { Printer { ctx, pool, decls } }
+
+    /// Appends the text of the type `ty` to `out`.
+    pub fn write_type(self: &Printer, out: &mut List(u8), ty: TypeId) Stop!void {
+        self.write(out, .Type(ty))
+    }
+
+    /// Appends the text of the value `value` to `out`.
+    pub fn write_value(self: &Printer, out: &mut List(u8), value: ValueId) Stop!void {
+        self.write(out, .Value(value))
+    }
+
+    /// Appends the text of the function `target` to `out`: its path, and for an instance its
+    /// arguments in parentheses.
+    pub fn write_fn_ref(self: &Printer, out: &mut List(u8), target: FnRef) Stop!void {
+        self.write(out, .Target(target))
+    }
+
+    /// Appends the definition item of the nominal type `ty`, as `facts` describes it, to `out`:
+    /// one line without a line break.
+    pub fn write_def(
+        self: &Printer,
+        out: &mut List(u8),
+        facts: dyn &Nominals,
+        ty: TypeId,
+    ) Stop!void {
+        let marks = facts.marks(self.ctx, ty)?
+        let shape = facts.shape(self.ctx, ty)?
+        write_attrs(out, &marks)?
+        match shape {
+            .Struct(body) => out.extend_from_slice(
+                match body.repr {
+                    .Auto => "",
+                    .C => "@repr(c) ",
+                    .Packed => "@repr(c, packed) ",
+                },
+            )?,
+            .Enum(body) => if body.repr_c { out.extend_from_slice("@repr(c) ")? },
+            .Union(_) | .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Closure(_) | .Opaque => {},
+        }
+        if marks.is_linear { out.extend_from_slice("linear ")? }
+        self.write_shape(out, ty, &shape)
+    }
+
+    /// Appends the items of every type of `defs`, in the order of their definitions, one per
+    /// line.
+    pub fn write_defs(self: &Printer, out: &mut List(u8), defs: &Defs) Stop!void {
+        for ty in defs.types() {
+            self.ctx.check()?
+            self.write_def(out, defs, ty)?
+            out.push(b'\n')?
+        }
+        Ok()
+    }
+
+    // Writes `first` and the pieces it is made of, in order.
+    fn write(self: &Printer, out: &mut List(u8), first: Piece) Stop!void {
+        defer var todo = List(Piece).init(self.ctx.alloc())
+        defer var plan = List(Piece).init(self.ctx.alloc())
+        todo.push(first)?
+        while todo.pop() is Some(piece) {
+            self.ctx.check()?
+            self.step(out, &mut plan, piece)?
+            // The pieces of `piece` come before what was waiting: the first on top.
+            while plan.pop() is Some(next) { todo.push(next)? }
+        }
+        Ok()
+    }
+
+    // Writes a piece that is text, or plans the pieces of one that is made of others.
+    fn step(self: &Printer, out: &mut List(u8), plan: &mut List(Piece), piece: Piece) Stop!void {
+        match piece {
+            .Text(text) => out.extend_from_slice(text)?,
+            .Number(number) => push_number(out, number)?,
+            .Quoted(bytes) => push_quoted(out, bytes)?,
+            .Path(decl) => self.decls.write_path(decl, self.ctx.symbols, out)?,
+            .Type(ty) => self.plan_type(plan, ty)?,
+            .Operand(ty) => self.plan_grouped(plan, ty, self.pool.type_key(ty) is .ErrorUnion(_))?,
+            .ErrSide(ty) => self.plan_grouped(plan, ty, self.ends_open(ty))?,
+            .Bare(ty) => self.plan_bare(plan, ty)?,
+            .Value(value) => self.plan_value(out, plan, value)?,
+            .Target(target) => self.plan_target(plan, target)?,
+        }
+        Ok()
+    }
+
+    fn plan_grouped(self: &Printer, plan: &mut List(Piece), ty: TypeId, grouped: bool) Stop!void {
+        if grouped {
+            plan.extend_from_slice(&[.Text("("), .Type(ty), .Text(")")])?
+        } else {
+            plan.push(.Type(ty))?
+        }
+        Ok()
+    }
+
+    // True when a `!` written after the text of `ty` would be read as part of it: an error
+    // union, or a type that ends with the result of a function type.
+    fn ends_open(self: &Printer, ty: TypeId) bool {
+        if self.pool.type_key(ty) is .ErrorUnion(_) { return true }
+        var at = ty
+        loop {
+            at = match self.pool.type_key(at) {
+                .Ref(reference) => reference.to,
+                .Ptr(pointer) => pointer.to,
+                .Slice(slice) => slice.of,
+                .Array(array) => array.of,
+                .Option(of) => of,
+                .Fn(_) => return true,
+                .Bool | .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat | .SelfType => {
+                    return false
+                },
+                .Int(_) | .Float(_) | .Code(_) | .Tuple(_) | .ErrorUnion(_) => return false,
+                .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) | .Units(_) => return false,
+            }
+        }
+    }
+
+    fn plan_type(self: &Printer, plan: &mut List(Piece), ty: TypeId) Stop!void {
+        match self.pool.type_key(ty) {
+            .Bool => plan.push(.Text("bool"))?,
+            .Void => plan.push(.Text("void"))?,
+            .Never => plan.push(.Text("never"))?,
+            .Type => plan.push(.Text("type"))?,
+            .ComptimeInt => plan.push(.Text("comptime_int"))?,
+            .ComptimeFloat => plan.push(.Text("comptime_float"))?,
+            .SelfType => plan.push(.Text("Self"))?,
+            .Int(kind) => plan.push(.Text(int_word(kind)))?,
+            .Float(kind) => plan.push(.Text(if kind == .F32 { "f32" } else { "f64" }))?,
+            .Code(kind) => plan.push(.Text(code_word(kind)))?,
+            .Ref(reference) => plan.extend_from_slice(&[
+                .Text(if reference.exclusive { "&mut " } else { "&" }),
+                .Operand(reference.to),
+            ])?,
+            .Ptr(pointer) => plan.extend_from_slice(&[
+                .Text(if pointer.mutable { "*mut " } else { "*" }),
+                .Operand(pointer.to),
+            ])?,
+            .Slice(slice) => plan.extend_from_slice(&[
+                .Text(if slice.mutable { "[]mut " } else { "[]" }),
+                .Operand(slice.of),
+            ])?,
+            .Array(array) => plan.extend_from_slice(&[
+                .Text("["),
+                .Number(array.len),
+                .Text("]"),
+                .Operand(array.of),
+            ])?,
+            .Option(of) => plan.extend_from_slice(&[.Text("?"), .Operand(of)])?,
+            .ErrorUnion(union_) => plan.extend_from_slice(&[
+                .ErrSide(union_.err),
+                .Text("!"),
+                .Type(union_.ok),
+            ])?,
+            .Tuple(elems) => plan_tuple(plan, elems)?,
+            .Fn(function) => plan_fn(plan, &function)?,
+            .Vector(vector) => plan.extend_from_slice(&[
+                .Text("Vector("),
+                .Number(vector.lanes as u64),
+                .Text(", "),
+                .Type(vector.of),
+                .Text(")"),
+            ])?,
+            .Range(range) => plan_range(plan, &range)?,
+            .Dyn(view) => plan.extend_from_slice(&[
+                .Text(view_word(view.mode)),
+                .Bare(view.iface),
+            ])?,
+            .Units(units) => plan_units(plan, &units)?,
+            .Nominal(nominal) => {
+                if nominal.kind != .Struct or self.begins_with_word(nominal.decl) {
+                    plan.extend_from_slice(&[.Text(sort_word(nominal.kind)), .Text(" ")])?
+                }
+                plan.push(.Bare(ty))?
+            },
+        }
+        Ok()
+    }
+
+    // True when the path of `decl` begins with a word of the grammar.
+    fn begins_with_word(self: &Printer, decl: DeclId) bool {
+        var root = decl
+        while self.decls.parent(root) is Some(above) { root = above }
+        is_word(self.ctx.symbols.text(self.decls.segment(root).name))
+    }
+
+    fn plan_bare(self: &Printer, plan: &mut List(Piece), ty: TypeId) Stop!void {
+        let .Nominal(nominal) = self.pool.type_key(ty) else {
+            return Err(
+                self.ctx.bug("types.text: a type that is no nominal type where one is named"),
+            )
+        }
+        plan.push(.Path(nominal.decl))?
+        if nominal.args.len > 0 { plan_values(plan, "(", nominal.args, ")")? }
+        Ok()
+    }
+
+    fn plan_target(self: &Printer, plan: &mut List(Piece), target: FnRef) Stop!void {
+        match target {
+            .Decl(decl) => plan.push(.Path(decl))?,
+            .Instance(instance) => {
+                let key = self.pool.instance_key(instance)
+                plan.push(.Path(key.template))?
+                plan_values(plan, "(", key.args, ")")?
+            },
+        }
+        Ok()
+    }
+
+    fn plan_value(
+        self: &Printer,
+        out: &mut List(u8),
+        plan: &mut List(Piece),
+        value: ValueId,
+    ) Stop!void {
+        match self.pool.value_key(value) {
+            .Zst(ty) => plan.extend_from_slice(&[.Type(ty), .Text("{}")])?,
+            .Bool(truth) => plan.push(.Text(if truth { "true" } else { "false" }))?,
+            .Int(int) => self.write_int(out, &int)?,
+            .Big(big) => {
+                if big.negative { out.push(b'-')? }
+                push_limbs(out, self.ctx.alloc(), big.limbs)?
+            },
+            .Float(float) => self.write_float(out, &float)?,
+            .Bytes(bytes) => plan.extend_from_slice(&[.Type(bytes.ty), .Quoted(bytes.bytes)])?,
+            .Aggregate(aggregate) => {
+                plan.push(.Type(aggregate.ty))?
+                plan_values(plan, "{", aggregate.elems, "}")?
+            },
+            .Case(case) => self.plan_case(plan, &case)?,
+            .Type(ty) => plan.push(.Type(ty))?,
+            .Fn(function) => plan.extend_from_slice(&[
+                .Text("fn "),
+                .Target(function.target),
+                .Text(": "),
+                .Type(function.ty),
+            ])?,
+            .Slice(slice) => {
+                let .Frozen(object) = slice.base else {
+                    return Err(self.ctx.bug("types.text: a slice into the code of a function"))
+                }
+                plan.extend_from_slice(&[
+                    .Type(slice.ty),
+                    .Text("@slice("),
+                    .Value(object),
+                    .Text(", "),
+                    .Number(slice.offset as u64),
+                    .Text(", "),
+                    .Number(slice.len),
+                    .Text(")"),
+                ])?
+            },
+            .Pointer(pointer) => {
+                let (mark, base): ([]u8, ValueId) = match pointer.base {
+                    .Frozen(object) => ("@frozen(", object),
+                    .Function(function) => ("@code(", function),
+                }
+                plan.extend_from_slice(&[
+                    .Type(pointer.ty),
+                    .Text(mark),
+                    .Value(base),
+                    .Text(", "),
+                    .Number(pointer.offset as u64),
+                    .Text(")"),
+                ])?
+            },
+        }
+        Ok()
+    }
+
+    fn plan_case(self: &Printer, plan: &mut List(Piece), case: &CaseValue) Stop!void {
+        plan.extend_from_slice(&[.Type(case.ty), .Text("::")])?
+        let key = self.pool.type_key(case.ty)
+        if key is .Option(_) {
+            plan.push(.Text(if case.index == SOME_CASE { "Some" } else { "None" }))?
+        } else if key is .ErrorUnion(_) {
+            plan.push(.Text(if case.index == OK_CASE { "Ok" } else { "Err" }))?
+        } else {
+            plan.push(.Number(case.index as u64))?
+        }
+        if case.payload is Some(payload) {
+            plan.extend_from_slice(&[.Text("("), .Value(payload), .Text(")")])?
+        }
+        Ok()
+    }
+
+    fn write_int(self: &Printer, out: &mut List(u8), int: &IntValue) Stop!void {
+        var buf: [str.INT_BUF]u8 = [0] ** str.INT_BUF
+        let .Int(kind) = self.pool.type_key(int.ty) else {
+            // A `comptime_int`: signed, and written without a suffix.
+            return Ok(
+                out.extend_from_slice(
+                    str.fmt_int(i128, &mut buf, int.bits.bit_cast(i128), 10, false),
+                )?,
+            )
+        }
+        if kind.signed() {
+            out.extend_from_slice(str.fmt_int(i128, &mut buf, int.bits.bit_cast(i128), 10, false))?
+        } else {
+            out.extend_from_slice(str.fmt_int(u128, &mut buf, int.bits, 10, false))?
+        }
+        out.extend_from_slice(int_word(kind))?
+        Ok()
+    }
+
+    // In decimal when that reads back as the same bits, otherwise by the bits.
+    fn write_float(self: &Printer, out: &mut List(u8), float: &FloatValue) Stop!void {
+        let is_single = float.ty == F32
+        let suffix = if is_single { "f32" } else if float.ty == F64 { "f64" } else { "" }
+        var buf: [str.F64_BUF]u8 = [0] ** str.F64_BUF
+        let decimal = if is_single {
+            str.fmt_f32(&mut buf, float.bits.truncate(u32).bit_cast(f32))
+        } else {
+            str.fmt_f64(&mut buf, float.bits.bit_cast(f64))
+        }
+        let token = scan_number(decimal)
+        let is_number = token.end == decimal.len and (token.is_float or suffix.len > 0)
+        if is_number and float_bits(decimal, is_single) == Some(float.bits) {
+            out.extend_from_slice(decimal)?
+            out.extend_from_slice(suffix)?
+            return Ok()
+        }
+        var digits: [str.INT_BUF]u8 = [0] ** str.INT_BUF
+        out.extend_from_slice(if suffix.len > 0 { suffix } else { "comptime_float" })?
+        out.extend_from_slice("(0x")?
+        out.extend_from_slice(str.fmt_int(u64, &mut digits, float.bits, 16, false))?
+        out.push(b')')?
+        Ok()
+    }
+
+    // Writes the definition of `ty` from its sort on.
+    fn write_shape(self: &Printer, out: &mut List(u8), ty: TypeId, shape: &Shape) Stop!void {
+        match *shape {
+            .Struct(body) => {
+                self.write_head(out, "struct ", ty)?
+                self.write_fields(out, body.fields)
+            },
+            .Enum(body) => self.write_enum(out, ty, &body),
+            .Union(members) => {
+                self.write_head(out, "union ", ty)?
+                self.write_fields(out, members)
+            },
+            .Interface(body) => self.write_interface(out, ty, &body),
+            .ErrorSet(names) => {
+                self.write_head(out, "error ", ty)?
+                out.extend_from_slice(" {")?
+                for (index, name) in names.enumerate() {
+                    push_gap(out, index)?
+                    push_name(out, self.ctx.symbols.text(name))?
+                }
+                push_close(out, names.len)?
+                Ok()
+            },
+            .Distinct(body) => self.write_distinct(out, ty, &body),
+            .Closure(body) => self.write_closure(out, ty, &body),
+            .Opaque => self.write_head(out, "opaque ", ty),
+        }
+    }
+
+    // The sort and the nominal type an item defines.
+    fn write_head(self: &Printer, out: &mut List(u8), sort: []u8, ty: TypeId) Stop!void {
+        out.extend_from_slice(sort)?
+        self.write(out, .Bare(ty))
+    }
+
+    fn write_fields(self: &Printer, out: &mut List(u8), fields: []Field) Stop!void {
+        out.extend_from_slice(" {")?
+        for (index, field) in fields.enumerate() {
+            push_gap(out, index)?
+            push_name(out, self.ctx.symbols.text(field.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(out, field.ty)?
+        }
+        push_close(out, fields.len)?
+        Ok()
+    }
+
+    fn write_enum(self: &Printer, out: &mut List(u8), ty: TypeId, body: &EnumShape) Stop!void {
+        out.extend_from_slice("enum")?
+        if body.tag is Some(tag) {
+            out.push(b'(')?
+            self.write_type(out, tag)?
+            out.push(b')')?
+        }
+        self.write_head(out, " ", ty)?
+        out.extend_from_slice(" {")?
+        for (index, case) in body.cases.enumerate() {
+            push_gap(out, index)?
+            push_name(out, self.ctx.symbols.text(case.name))?
+            if case.payload is Some(payload) {
+                out.push(b'(')?
+                self.write_type(out, payload)?
+                out.push(b')')?
+            }
+            if case.number is Some(number) {
+                out.extend_from_slice(" = ")?
+                self.write_value(out, number)?
+            }
+        }
+        push_close(out, body.cases.len)?
+        Ok()
+    }
+
+    fn write_interface(
+        self: &Printer,
+        out: &mut List(u8),
+        ty: TypeId,
+        body: &InterfaceShape,
+    ) Stop!void {
+        self.write_head(out, "interface ", ty)?
+        for (index, embed) in body.embeds.enumerate() {
+            out.extend_from_slice(if index == 0 { ": " } else { ", " })?
+            self.write(out, .Bare(embed))?
+        }
+        out.extend_from_slice(" {")?
+        for (index, constant) in body.consts.enumerate() {
+            push_gap(out, index)?
+            out.extend_from_slice("const ")?
+            push_name(out, self.ctx.symbols.text(constant.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(out, constant.ty)?
+            if constant.default is Some(default) {
+                out.extend_from_slice(" = ")?
+                self.write_value(out, default)?
+            }
+        }
+        for (index, method) in body.methods.enumerate() {
+            push_gap(out, body.consts.len + index)?
+            self.write_method(out, &method)?
+        }
+        push_close(out, body.consts.len + body.methods.len)?
+        Ok()
+    }
+
+    // `fn name(P..) R`: the method's `fn` type with its name after `fn`.
+    fn write_method(self: &Printer, out: &mut List(u8), method: &Method) Stop!void {
+        let .Fn(sig) = self.pool.type_key(method.sig) else {
+            return Err(self.ctx.bug("types.text: a method whose signature is no function type"))
+        }
+        if sig.conv != .Charmi {
+            return Err(self.ctx.bug("types.text: a method with a foreign calling convention"))
+        }
+        out.extend_from_slice(if method.has_default { "default fn " } else { "fn " })?
+        push_name(out, self.ctx.symbols.text(method.name))?
+        out.push(b'(')?
+        for (index, param) in sig.params.enumerate() {
+            if index > 0 { out.extend_from_slice(", ")? }
+            if param.escape == .Never { out.extend_from_slice("@noescape ")? }
+            self.write_type(out, param.ty)?
+        }
+        out.extend_from_slice(") ")?
+        self.write_type(out, sig.result)
+    }
+
+    fn write_distinct(
+        self: &Printer,
+        out: &mut List(u8),
+        ty: TypeId,
+        body: &DistinctShape,
+    ) Stop!void {
+        out.extend_from_slice("distinct")?
+        var options: usize = 0
+        if ops_word(body.ops) is Some(word) {
+            out.push(b'(')?
+            out.extend_from_slice(word)?
+            options += 1
+        }
+        if body.niche is Some(niche) {
+            out.extend_from_slice(if options == 0 { "(.niche = " } else { ", .niche = " })?
+            self.write_value(out, niche)?
+            options += 1
+        }
+        if body.scale is Some(scale) {
+            out.extend_from_slice(if options == 0 { "(.scale = " } else { ", .scale = " })?
+            self.write_type(out, scale.of)?
+            out.extend_from_slice(" * ")?
+            self.write_value(out, scale.num)?
+            out.extend_from_slice(" / ")?
+            self.write_value(out, scale.den)?
+            options += 1
+        }
+        if options > 0 { out.push(b')')? }
+        self.write_head(out, " ", ty)?
+        out.extend_from_slice(" = ")?
+        self.write_type(out, body.base)
+    }
+
+    fn write_closure(
+        self: &Printer,
+        out: &mut List(u8),
+        ty: TypeId,
+        body: &ClosureShape,
+    ) Stop!void {
+        self.write_head(out, "closure ", ty)?
+        out.extend_from_slice(" |")?
+        for (index, capture) in body.captures.enumerate() {
+            if index > 0 { out.extend_from_slice(", ")? }
+            out.extend_from_slice(capture_word(capture.mode))?
+            push_name(out, self.ctx.symbols.text(capture.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(out, capture.ty)?
+        }
+        out.extend_from_slice("| ")?
+        self.write_type(out, body.call)
+    }
+}
+
+// The attributes of an item that state its marks.
+fn write_attrs(out: &mut List(u8), marks: &Marks) AllocError!void {
+    match marks.send {
+        .Computed => {},
+        .Yes => out.extend_from_slice("@send ")?,
+        .No => out.extend_from_slice("@not_send ")?,
+    }
+    match marks.sync {
+        .Computed => {},
+        .Yes => out.extend_from_slice("@sync ")?,
+        .No => out.extend_from_slice("@not_sync ")?,
+    }
+    if marks.interior_mut { out.extend_from_slice("@interior_mut ")? }
+    if marks.own_eql { out.extend_from_slice("@own_eql ")? }
+    Ok()
+}
+
+fn plan_tuple(plan: &mut List(Piece), elems: []TypeId) AllocError!void {
+    plan.push(.Text("("))?
+    for (index, elem) in elems.enumerate() {
+        if index > 0 { plan.push(.Text(", "))? }
+        plan.push(.Type(elem))?
+    }
+    plan.push(.Text(if elems.len == 1 { ",)" } else { ")" }))
+}
+
+fn plan_range(plan: &mut List(Piece), range: &RangeKey) AllocError!void {
+    plan.extend_from_slice(&[
+        .Text("Range("),
+        .Type(range.of),
+        .Text(", "),
+        .Value(range.lo),
+        .Text(", "),
+        .Value(range.hi),
+        .Text(")"),
+    ])
+}
+
+// The size of a power, without its sign.
+pub(package) fn power_size(power: i32) u64 {
+    let wide = power as i64
+    (if wide < 0 { 0 - wide } else { wide }).bit_cast(u64)
+}
+
+// `Units(N, A, B^-2)`: the number type, then each unit and, when it is not 1, its power.
+fn plan_units(plan: &mut List(Piece), units: &UnitsKey) AllocError!void {
+    plan.extend_from_slice(&[.Text("Units("), .Type(units.number)])?
+    for factor in units.factors {
+        plan.extend_from_slice(&[.Text(", "), .Bare(factor.unit)])?
+        if factor.power == 1 { continue }
+        plan.push(.Text(if factor.power < 0 { "^-" } else { "^" }))?
+        plan.push(.Number(power_size(factor.power)))?
+    }
+    plan.push(.Text(")"))
+}
+
+fn plan_fn(plan: &mut List(Piece), function: &FnKey) AllocError!void {
+    plan.push(.Text(if function.conv == .C { "extern \"c\" fn(" } else { "fn(" }))?
+    for (index, param) in function.params.enumerate() {
+        if index > 0 { plan.push(.Text(", "))? }
+        if param.escape == .Never { plan.push(.Text("@noescape "))? }
+        plan.push(.Type(param.ty))?
+    }
+    plan.extend_from_slice(&[.Text(") "), .Type(function.result)])
+}
+
+// `values` between `open` and `close`, separated by `, `.
+fn plan_values(plan: &mut List(Piece), open: []u8, values: []ValueId, close: []u8) AllocError!void {
+    plan.push(.Text(open))?
+    for (index, value) in values.enumerate() {
+        if index > 0 { plan.push(.Text(", "))? }
+        plan.push(.Value(value))?
+    }
+    plan.push(.Text(close))
+}
+
+// The stored bits of the float that `decimal` spells.
+pub(package) fn float_bits(decimal: []u8, is_single: bool) ?u64 {
+    if is_single { return Some((str.parse_f32(decimal)?).bit_cast(u32) as u64) }
+    Some((str.parse_f64(decimal)?).bit_cast(u64))
+}
+
+// The text of the type `ty`, in `out`.
+fn type_text(kit: &Kit, ctx: &Ctx, ty: TypeId, out: &mut List(u8)) Stop![]u8 {
+    out.clear()
+    Printer.init(ctx, &kit.pool, &kit.decls).write_type(out, ty)?
+    Ok(out.as_slice())
+}
+
+// The text of the value `key`, in `out`.
+fn value_text(kit: &Kit, ctx: &Ctx, key: ValueKey, out: &mut List(u8)) Stop![]u8 {
+    out.clear()
+    let value = kit.pool.intern_value(ctx, &kit.decls, key)?
+    Printer.init(ctx, &kit.pool, &kit.decls).write_value(out, value)?
+    Ok(out.as_slice())
+}
+
+// The nominal type of `kind` that the path `path` declares, without arguments.
+fn nominal_of(kit: &Kit, ctx: &Ctx, kind: NominalKind, path: []u8) Stop!TypeId {
+    let decl = kit.decls.parse_path(path, &kit.symbols)? ?? return Err(ctx.bug("no path"))
+    kit.pool.intern_type(ctx, &kit.decls, .Nominal(NominalKey { kind, decl, args: &[] }))
+}
+
+const DEEP: usize = 10000
+
+fn deep_option_text(kit: &Kit, ctx: &Ctx, out: &mut List(u8)) Stop![]u8 {
+    var ty = U8
+    for _ in 0..DEEP { ty = kit.pool.option_of(ty)? }
+    type_text(kit, ctx, ty, out)
+}
+
+test "a type nested ten thousand deep is written whole" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let written = deep_option_text(&kit, &ctx, &mut out)
+    expect ctx.finish() is None
+    let text = written?
+    testing.expect_eq(DEEP + "u8".len, text.len)?
+    expect mem.starts_with(u8, text, "???") and mem.ends_with(u8, text, "??u8")
+}
+
+// Whether a struct, and a type of another sort, are each written as `expected`.
+fn sorts_written(kit: &Kit, ctx: &Ctx, out: &mut List(u8)) Stop!bool {
+    let plain = nominal_of(kit, ctx, .Struct, "app::T")?
+    let shadowing = nominal_of(kit, ctx, .Struct, "u8.m::T")?
+    let quoted = nominal_of(kit, ctx, .Struct, "\"u8\\n\"::T")?
+    let sorted = nominal_of(kit, ctx, .Enum, "app::T")?
+    Ok(
+        type_text(kit, ctx, plain, out)? == "app::T" and
+            type_text(kit, ctx, shadowing, out)? == "struct u8.m::T" and
+            type_text(kit, ctx, quoted, out)? == "\"u8\\n\"::T" and
+            type_text(kit, ctx, sorted, out)? == "enum app::T" and
+            plain != sorted,
+    )
+}
+
+test "a struct is written without its sort, unless its path begins with a word of the grammar" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let written = sorts_written(&kit, &ctx, &mut out)
+    expect ctx.finish() is None
+    expect written?
+}
+
+// Whether error unions among prefixes and function types are grouped as the grammar reads them.
+fn groups_written(kit: &Kit, ctx: &Ctx, out: &mut List(u8)) Stop!bool {
+    let pool = &kit.pool
+    let returns_u8 = pool.intern_type(ctx, &kit.decls, .Fn(FnKey {
+        params: &[],
+        result: U8,
+        conv: .Charmi,
+    }))?
+    let fails = pool.error_union(BOOL, U8)?
+    let returns_union = pool.intern_type(ctx, &kit.decls, .Fn(FnKey {
+        params: &[],
+        result: fails,
+        conv: .Charmi,
+    }))?
+    Ok(
+        type_text(kit, ctx, fails, out)? == "bool!u8" and
+            type_text(kit, ctx, pool.error_union(pool.ref_to(BOOL, false)?, U8)?, out)? ==
+                "&bool!u8" and
+            type_text(kit, ctx, pool.ref_to(fails, false)?, out)? == "&(bool!u8)" and
+            type_text(kit, ctx, pool.error_union(fails, U8)?, out)? == "(bool!u8)!u8" and
+            type_text(kit, ctx, pool.error_union(BOOL, fails)?, out)? == "bool!bool!u8" and
+            type_text(kit, ctx, pool.error_union(returns_u8, U8)?, out)? == "(fn() u8)!u8" and
+            type_text(kit, ctx, pool.error_union(pool.option_of(returns_u8)?, U8)?, out)? ==
+                "(?fn() u8)!u8" and
+            type_text(kit, ctx, pool.option_of(returns_union)?, out)? == "?fn() bool!u8" and
+            type_text(kit, ctx, pool.error_union(pool.option_of(fails)?, U8)?, out)? ==
+                "?(bool!u8)!u8",
+    )
+}
+
+test "an error union is in parentheses where its `!` would be read as another's" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let written = groups_written(&kit, &ctx, &mut out)
+    expect ctx.finish() is None
+    expect written?
+}
+
+const QUIET_NAN: u64 = 0x7ff8_0000_0000_0000
+const ONE_AND_A_HALF: u64 = 0x3ff8_0000_0000_0000
+
+// Whether numbers at the edges of their stored forms are written as expected.
+fn numbers_written(kit: &Kit, ctx: &Ctx, out: &mut List(u8)) Stop!bool {
+    let most = ValueKey.Int(IntValue { ty: U128, bits: u128.MAX })
+    let least = ValueKey.Int(IntValue { ty: I128, bits: 1 << 127 })
+    let minus_one = ValueKey.Int(IntValue { ty: COMPTIME_INT, bits: u128.MAX })
+    let big = ValueKey.Big(BigValue { negative: true, limbs: &[0, 0, 1] })
+    let nan = ValueKey.Float(FloatValue { ty: F64, bits: QUIET_NAN })
+    let whole = ValueKey.Float(FloatValue { ty: COMPTIME_FLOAT, bits: ONE_AND_A_HALF })
+    Ok(
+        value_text(kit, ctx, most, out)? == "340282366920938463463374607431768211455u128" and
+            value_text(kit, ctx, least, out)? == "-170141183460469231731687303715884105728i128" and
+            value_text(kit, ctx, minus_one, out)? == "-1" and
+            value_text(kit, ctx, big, out)? == "-340282366920938463463374607431768211456" and
+            value_text(kit, ctx, nan, out)? == "f64(0x7ff8000000000000)" and
+            value_text(kit, ctx, whole, out)? == "1.5",
+    )
+}
+
+test "integers of every size are written in decimal; a float by its bits when decimal would lose them" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let written = numbers_written(&kit, &ctx, &mut out)
+    expect ctx.finish() is None
+    expect written?
+}
+
+// Defines two types and the first again; whether the order and the later facts are kept.
+fn defs_keep_order(kit: &Kit, ctx: &Ctx, defs: &mut Defs) Stop!bool {
+    let first = nominal_of(kit, ctx, .Struct, "app::First")?
+    let second = nominal_of(kit, ctx, .Opaque, "app::Second")?
+    var linear_marks = Marks.PLAIN
+    linear_marks.is_linear = true
+    defs.define(first, .Struct(StructShape { fields: &[], repr: .C }), Marks.PLAIN)?
+    defs.define(second, .Opaque, Marks.PLAIN)?
+    defs.define(first, .Struct(StructShape { fields: &[], repr: .Packed }), linear_marks)?
+    Ok(
+        defs.types() == &[first, second] and
+            defs.has(second) and
+            not defs.has(U8) and
+            later_facts_answer(ctx, defs, first, second)?,
+    )
+}
+
+// Whether the view answers the later definition of `first`, and `second`.
+fn later_facts_answer(ctx: &Ctx, facts: dyn &Nominals, first: TypeId, second: TypeId) Stop!bool {
+    let .Struct(again) = facts.shape(ctx, first)? else { return Ok(false) }
+    Ok(
+        again.repr == .Packed and
+            facts.marks(ctx, first)?.is_linear and
+            facts.shape(ctx, second)? is .Opaque,
+    )
+}
+
+test "the definitions keep the order they were made in and answer through the view" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    let kept = defs_keep_order(&kit, &ctx, &mut defs)
+    expect ctx.finish() is None
+    expect kept?
+}
+
+// Writes the item of an interface whose one method has `sig` for its signature.
+fn write_method_of(kit: &Kit, ctx: &Ctx, sig: TypeId, out: &mut List(u8)) Stop!void {
+    defer var defs = Defs.init(ctx.alloc())
+    let iface = nominal_of(kit, ctx, .Interface, "app::Shape")?
+    let name = ctx.symbols.intern("area")?
+    defs.define(iface, .Interface(InterfaceShape {
+            embeds: &[],
+            consts: &[],
+            methods: &[Method { name, sig, has_default: false }],
+        }), Marks.PLAIN)?
+    Printer.init(ctx, &kit.pool, &kit.decls).write_def(out, &defs, iface)
+}
+
+test "the item of a method is its `fn` type around its name; another signature is a bug" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let params = [Param { ty: kit.pool.ref_to(SELF, false)?, escape: .Never }]
+    let ctx = kit.ctx()
+    let sig = kit.pool.intern_type(&ctx, &kit.decls, .Fn(FnKey {
+        params: &params,
+        result: U8,
+        conv: .Charmi,
+    }))
+    let written = if sig is Ok(ty) { write_method_of(&kit, &ctx, ty, &mut out) } else { Err(.Bug) }
+    expect ctx.finish() is None
+    written?
+    testing.expect_eq([]u8, "interface app::Shape { fn area(@noescape &Self) u8 }", &out)?
+    let again = kit.ctx()
+    let refused = write_method_of(&kit, &again, U8, &mut out)
+    let reason = again.finish()
+    expect refused is Err(.Bug)
+    let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
+    expect why.what == "types.text: a method whose signature is no function type"
+}

@@ -1,0 +1,177 @@
+// jobs.testkit: what the tests of jobs/ share: a session to lend a pool, job graphs, gauges.
+//
+// Exports, inside jobs/ only (`pub(package)`): `Session`, `run_in`, `Fanned`, `fan_out`, `Gauge`,
+// `churn`, `budget_tree`.
+
+import base.stop.Stop
+import base.symbols.Symbols
+import jobs.job.Future
+import jobs.job.Job
+import jobs.jobserver.Jobserver
+import jobs.pool.Config
+import jobs.pool.Pool
+import jobs.queues.next_random
+import jobs.stats.Stats
+import std.collections.List
+import std.mem.Allocator
+import std.sync.Atomic
+import std.time
+import std.time.Clock
+
+// What a test pool lends its jobs.
+pub(package) const Session = linear struct {
+    symbols: Symbols,
+    pub(package) cancel: Atomic(bool),
+    clock: Clock,
+
+    pub(package) fn init() Stop!Session {
+        Ok(Session {
+            symbols: Symbols.init()?,
+            cancel: Atomic(bool).init(false),
+            clock: time.manual_clock()
+        })
+    }
+
+    pub(package) fn pool(self: &Self, alloc: Allocator, config: Config) Stop!Pool {
+        self.pool_with(alloc, config, None)
+    }
+
+    pub(package) fn pool_with(
+        self: &Self,
+        alloc: Allocator,
+        config: Config,
+        jobserver: ?Jobserver,
+    ) Stop!Pool {
+        Pool.init(alloc, config, &self.symbols, &self.cancel, &self.clock, jobserver)
+    }
+
+    pub(package) fn deinit(self: Self) void {
+        let Session { symbols, cancel, clock } = self
+        symbols.deinit()
+        cancel.deinit()
+        clock.retire()
+    }
+}
+
+// Why a recursive test helper stopped.
+pub(package) const Fanned = enum { StackExhausted, Failed }
+
+// Runs `f` as the root job of a fresh pool of `config`: its result and the pool's accounting.
+pub(package) fn run_in(
+    alloc: Allocator,
+    config: Config,
+    comptime T: type,
+    comptime F: fn(&Job) Stop!T,
+    f: F,
+) Stop!(T, Stats) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, config)?
+    let r = pool.run(T, f)?
+    Ok((r, pool.stats()))
+}
+
+// Fan-out `width` at each of `depth` levels of nested scopes; each leaf adds its path to `sum`.
+pub(package) fn fan_out(
+    job: &Job,
+    depth: u32,
+    width: u32,
+    path: u64,
+    sum: &Atomic(u64),
+) Fanned!void {
+    if depth == 0 {
+        _ = sum.fetch_add(path, .Relaxed)
+        return Ok()
+    }
+    if job.scope(fn |depth, width, path, sum| (s) Stop!void {
+        for k in 0..width {
+            s.spawn(fn |depth, width, path, sum, k| (job) Stop!void {
+                if fan_out(job, depth - 1, width, path * 10 + (k as u64), sum) is Err(_) {
+                    return Err(.Bug)
+                }
+                Ok()
+            })?
+        }
+        Ok()
+    }) is Err(_) {
+        return Err(.Failed)
+    }
+    Ok()
+}
+
+// Counts `active` up while a test job runs and keeps the most seen at once in `peak`.
+pub(package) const Gauge = linear struct {
+    pub(package) active: Atomic(u32),
+    pub(package) peak: Atomic(u32),
+
+    pub(package) fn init() Gauge {
+        Gauge { active: Atomic(u32).init(0), peak: Atomic(u32).init(0) }
+    }
+
+    pub(package) fn enter(self: &Self) void {
+        let now = self.active.fetch_add(1, .SeqCst) + 1
+        _ = self.peak.fetch_max(now, .SeqCst)
+    }
+
+    pub(package) fn leave(self: &Self) void { _ = self.active.fetch_sub(1, .SeqCst) }
+
+    pub(package) fn deinit(self: Self) void {
+        let Gauge { active, peak } = self
+        active.deinit()
+        peak.deinit()
+    }
+}
+
+// Work the compiler cannot remove: a few thousand rounds of a mixing function.
+pub(package) fn churn(seed: u64, rounds: u32) u64 {
+    var state = seed
+    // Each output feeds the next state, so no round can be skipped or folded.
+    for _ in 0..rounds { state ^= next_random(&mut state) }
+    state
+}
+
+// Nested fan-out where the middle level waits through futures (so waiters sleep and spare threads
+// take their slots); every leaf counts itself in `gauge` while it works.
+pub(package) fn budget_tree(job: &Job, gauge: &Gauge) Stop!void {
+    job.scope(fn |gauge| (s) Stop!void {
+        for k in 0u64..6 {
+            s.spawn(fn |gauge, k| (job) Stop!void { budget_middle(job, gauge, k) })?
+        }
+        Ok()
+    })
+}
+
+// Six futures of six leaves each, waited for in order.
+pub(package) fn budget_middle(job: &Job, gauge: &Gauge, k: u64) Stop!void {
+    var futures = List(Future(u64)).init(job.ctx.alloc())
+    var failed: ?Stop = None
+    for m in 0u64..6 {
+        match job.spawn_future(u64, .Ordinary, k * 10 + m, fn |gauge, m| (job) Stop!u64 {
+            budget_leaves(job, gauge, m)
+        }) {
+            Ok(f) => if futures.try_push(f) is Err((_, f)) { f.deinit() },
+            Err(e) => { failed = Some(e) },
+        }
+    }
+    let rest = for f in futures.drain() {
+        if job.wait(u64, &f) is .Stopped(e) { failed = Some(e) }
+        f.deinit()
+    }
+    rest.free_empty()
+    if failed is Some(e) { return Err(e) }
+    Ok()
+}
+
+pub(package) fn budget_leaves(job: &Job, gauge: &Gauge, m: u64) Stop!u64 {
+    job.scope(fn |gauge, m| (s) Stop!void {
+        for n in 0u64..6 {
+            s.spawn(fn |gauge, m, n| (job) Stop!void {
+                gauge.enter()
+                _ = churn(m * 6 + n, 3000)
+                gauge.leave()
+                job.ctx.check()
+            })?
+        }
+        Ok()
+    })?
+    Ok(m)
+}
