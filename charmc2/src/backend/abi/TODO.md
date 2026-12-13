@@ -33,3 +33,26 @@ LLVM-built function, or C code, can call each other.
   helper script regenerates them from a C compiler when one is present, and the test fails on any difference.
 - A round-trip run test per target: Charmi calls C and C calls Charmi with every signature of that table and the
   values arrive intact (built with each back end).
+
+## Done, and what is still open
+
+Done (the rest of this file stays until the run test passes):
+
+- `backend.abi.classify.classify(ctx, layouts, signature) CallShape` for both conventions on the four targets;
+  `backend.abi.shape` (`Signature`, `CallShape`, `Piece`, its text form), `backend.abi.registers.Registers`
+  (argument, result and callee-saved registers as counts, stack alignment, red zone, variadic save area).
+  `CallShape` is the rich form; each `Piece.part` is a `backend.abi.parts.Part` and `CallShape.info()` the
+  `CallInfo` a LIR call keeps.  Charmi's convention and its differences from C are listed in `backend.abi.own`.
+- Acceptance 1 passes: `fixtures/c_calls.tsv` (64 C signatures: integers of each width, `bool`, `i128`,
+  `size_t`, pointers, floats, small, large, mixed and misaligned structs, float aggregates, unions, register
+  exhaustion, variadic calls) on x86-64, AAPCS64, Apple arm64 and wasm32 equals what clang 21 does;
+  `fixtures/c_calls.py` regenerates it from clang's assembly.  `fixtures/charmi_calls.tsv` holds Charmi's
+  convention, written from its rules.
+- `Signature.fixed` (the count of named parameters of a variadic call) is this directory's own input until
+  the function type key carries C's variadic flag; then the caller fills it from the key and the call's
+  argument count.
+
+Open:
+
+- Acceptance 2, the round-trip run test per target (Charmi calls C and C calls Charmi with every signature of
+  the table, built with each back end): it needs a back end that emits calls.

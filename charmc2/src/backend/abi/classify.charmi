@@ -11,6 +11,9 @@ import backend.abi.aapcs.AAPCS_FLOATS
 import backend.abi.aapcs.AAPCS_INTS
 import backend.abi.aapcs.aapcs
 import backend.abi.own.own
+import backend.abi.parts.CallInfo
+import backend.abi.parts.Conv
+import backend.abi.parts.Part
 import backend.abi.place.Builder
 import backend.abi.place.Call
 import backend.abi.shape.CallShape
@@ -21,9 +24,21 @@ import backend.abi.sysv.sysv
 import backend.abi.wasm.wasm
 import base.ctx.Ctx
 import base.stop.Stop
+import base.store.Store
+import std.testing
+import std.testing.expect
 import targets.target.CAbi
+import targets.target.Target
 import types.abi.AbiClass
 import types.abi.abi_class
+import types.classify.Types
+import types.facts.Table
+import types.key.F32
+import types.key.I64
+import types.key.TypeId
+import types.key.VOID
+import types.key.VectorKey
+import types.kit.Kit
 import types.layout.Layouts
 
 /// Classifies a call of `signature` on the target of `layouts`; the slices of the shape are kept
@@ -77,5 +92,71 @@ fn promoted(class: AbiClass) bool {
         .Scalar(.Bool) | .Scalar(.Float(.F32)) => false,
         .Scalar(.Int(kind)) => kind.bits() >= 32,
         .Scalar(_) | .Zero | .Vector(_) | .Aggregate(_) => true,
+    }
+}
+
+// The calls the tests below classify on x86-64, by the types of their arguments.
+const Case = enum {
+    // Seven `i64`: the seventh in the stack area.
+    SevenInts,
+    // A C variadic call with an `f32` argument, which C's promotions widen.
+    NarrowVariadic,
+    // A variadic call by Charmi's convention.
+    CharmiVariadic,
+    // A vector in a C signature.
+    CVector,
+}
+
+fn classify_case(kit: &Kit, ctx: &Ctx, layouts: &Layouts, case: Case) Stop!CallShape {
+    let vector = kit.pool.intern_type(ctx, &kit.decls, .Vector(VectorKey { lanes: 4, of: F32 }))?
+    let (params, conv, fixed): ([]TypeId, Conv, ?u32) = match case {
+        .SevenInts => (&[I64, I64, I64, I64, I64, I64, I64], .C, None),
+        .NarrowVariadic => (&[I64, F32], .C, Some(1)),
+        .CharmiVariadic => (&[I64, I64], .Charmi, Some(1)),
+        .CVector => (&[vector], .C, None),
+    }
+    classify(ctx, layouts, &Signature { params, result: VOID, conv, fixed })
+}
+
+test "the seventh integer of a System V call is in the stack area, which is then 8 bytes" (
+    alloc: Allocator,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let layouts = Layouts.init(Types.init(&kit.pool, &table), &target, &store)
+    let ctx = kit.ctx()
+    let shape = classify_case(&kit, &ctx, &layouts, .SevenInts)
+    expect ctx.finish() is None
+    let classified = shape?
+    let last = classified.param(6)
+    expect last.len == 1 and classified.param(7).len == 0
+    let Some(piece) = last.get(0) else { return Err(testing.fail("no piece")) }
+    expect piece.part == Part.Stack(0) and piece.slot_size == 8 and piece.bytes == 8
+    expect classified.info() == CallInfo { conv: .C, variadic: false, stack_bytes: 8 }
+    expect classified.result_pieces().len == 0 and classified.result_pointer is None
+}
+
+test "an unpromoted variadic argument and a variadic Charmi call are bugs; a C vector is not implemented" (
+    alloc: Allocator,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer let kit = Kit.init(alloc)?
+    defer var table = Table.init(alloc)
+    let layouts = Layouts.init(Types.init(&kit.pool, &table), &target, &store)
+    let cases = [
+        (Case.NarrowVariadic, "abi: a variadic argument C's default promotions widen"),
+        (.CharmiVariadic, "abi: a variadic call by Charmi's convention"),
+        (.CVector, "abi: a vector in a C signature"),
+    ]
+    for (case, want) in cases {
+        let ctx = kit.ctx()
+        let shape = classify_case(&kit, &ctx, &layouts, case)
+        let reason = ctx.finish()
+        expect shape is Err(_)
+        let Some(why) = reason else { return Err(testing.fail("no reason was recorded")) }
+        expect why.what == want
     }
 }
