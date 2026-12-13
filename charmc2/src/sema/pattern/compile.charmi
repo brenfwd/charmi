@@ -1,0 +1,557 @@
+// sema.pattern.compile: the decision of a pattern site, compiled from its checked patterns.
+//
+// Exports, each imported by name (`import sema.pattern.compile.compile`): `compile`.
+//
+// The matrix is Maranget's, "Compiling pattern matching to good decision trees" (ML Workshop
+// 2008), as rustc's match lowering builds it: each row holds the tests an arm still has to make, as
+// pairs of a place and a pattern, and the names it has bound.  Patterns that need no test (names,
+// `_`, tuples, structs, references) are taken apart when a row is made and `|` makes one row per
+// alternative, so the head of every row is a test of a variant, a value or a range.  The first
+// row's first test is made: a variant column is a `Switch` (a row without a test of that place
+// goes to every arm and to the default), an integer column a `SwitchInt` over the pieces the
+// column's ranges cut the type into, a `bool` column a `Guard` on the place.  A place is tested at
+// most once on a path, and a row that has no test left is a `Leaf` that names its arm, so the arm
+// order decides which of several matching arms is taken.
+//
+// A leaf's names are `Let` nodes: a `Load` of the place (by value) or a `Borrow` of it (through
+// a reference).  Places are made once each (`Field`, `Deref`, `Payload` of a base), so a place
+// is the same node in every row that reaches it.  A `match` that checked exhaustive has no `Fail`
+// leaf: an integer switch that covers its type makes its last piece the default.
+
+import base.stop.Stop
+import cir.inst.BorrowKind
+import sema.ctx.cx.Cx
+import sema.pattern.deconstruct.biased
+import sema.pattern.deconstruct.copy
+import sema.pattern.deconstruct.int_info
+import sema.pattern.deconstruct.unbiased
+import sema.pattern.deconstruct.variant_count
+import sema.pattern.usefulness.Deep
+import sema.pattern.usefulness.IntInfo
+import sema.tt.ids.DecId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.PatId
+import sema.tt.node.Borrow
+import sema.tt.node.Deref
+import sema.tt.node.Field
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Payload
+import sema.tt.pat.BindMode
+import sema.tt.pat.CaseArm
+import sema.tt.pat.Decision
+import sema.tt.pat.FieldPat
+import sema.tt.pat.Guard
+import sema.tt.pat.IntArm
+import sema.tt.pat.Leaf
+import sema.tt.pat.Switch
+import sema.tt.pat.SwitchInt
+import syntax.tree.Node
+import types.key.BOOL
+import types.key.IntValue
+import types.key.TypeId
+import types.key.VOID
+import types.key.ValueId
+
+/// The decision that tests `arms` (checked patterns, in order) against the place `subject`: its
+/// leaves name the arm by position; a value no arm matches reaches a `Fail`.  Nodes it makes are
+/// attributed to `at`.
+pub fn compile(@noescape cx: &mut Cx, at: Node, subject: NodeId, arms: []PatId) Deep!DecId {
+    let alloc = cx.scratch()
+    var places = Map(Step, NodeId).init(alloc)
+    var made = Compiler { at, alloc, places: &mut places, failure: None }
+    let result = made.run(cx, subject, arms)
+    places.deinit()
+    result
+}
+
+// One test still to make: the place and the pattern it must match.
+const Item = struct {
+    place: NodeId,
+    pat: PatId,
+}
+
+// A test of a place found in a row: where the row lists it and its pattern.
+const Test = struct {
+    at: usize,
+    pat: PatId,
+}
+
+// A name bound on the way, with the place its value is in.
+const Held = struct {
+    local: LocalId,
+    place: NodeId,
+    mode: BindMode,
+}
+
+// The state of one arm on a path: tests to make, names bound.
+const Row = struct {
+    items: []Item,
+    held: []Held,
+    arm: u32,
+}
+
+const StepKind = enum(u8) {
+    Field,
+    Deref,
+    Payload,
+}
+
+// How a place is reached from another: the key of the places made so far.
+const Step = struct {
+    base: NodeId,
+    kind: StepKind,
+    variant: u32,
+    index: u32,
+
+    pub fn hash(self: &Step) u64 {
+        (self.base.raw() as u64) << 32 ^
+            (self.kind as u64) << 24 ^
+            (self.variant as u64) << 12 ^
+            self.index as u64
+    }
+
+    pub fn eql(self: &Step, other: &Step) bool {
+        self.base == other.base and
+            self.kind == other.kind and
+            self.variant == other.variant and
+            self.index == other.index
+    }
+}
+
+const NESTING: u32 = 64
+
+const Compiler = struct {
+    at: Node,
+    alloc: Allocator,
+    places: &mut Map(Step, NodeId),
+    failure: ?DecId,
+
+    fn run(self: &mut Compiler, @noescape cx: &mut Cx, subject: NodeId, arms: []PatId) Deep!DecId {
+        defer var rows = List(Row).init(self.alloc)
+        for (arm, pat) in arms.enumerate() {
+            let first = Row {
+                items: copy(self.alloc, Item, &[Item { place: subject, pat }])?,
+                held: &[],
+                arm: arm.truncate(u32),
+            }
+            self.add(cx, first, &mut rows)?
+        }
+        self.build(cx, rows.as_slice())
+    }
+
+    // ---- places
+
+    // The place reached by `step`, of type `ty`; one node for each step.
+    fn place(self: &mut Compiler, @noescape cx: &mut Cx, step: Step, ty: TypeId) Stop!NodeId {
+        if self.places.get(&step) is Some(found) { return Ok(*found) }
+        let made = match step.kind {
+            .Field => cx.node(ty, self.at, .Field(Field { base: step.base, index: step.index }))?,
+            .Deref => cx.node(ty, self.at, .Deref(Deref { base: step.base, implicit: false }))?,
+            .Payload => cx.node(ty, self.at, .Payload(Payload {
+                base: step.base,
+                variant: step.variant,
+                index: step.index
+            }))?,
+        }
+        _ = self.places.insert(step, made)?
+        Ok(made)
+    }
+
+    // The test of the part `index` of `base` against `pat`: a field, or a payload value of `variant`.
+    fn part(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        base: NodeId,
+        kind: StepKind,
+        variant: u32,
+        index: u32,
+        pat: PatId,
+    ) Stop!Item {
+        let ty = cx.tree().pat_ty(pat)
+        let step = Step { base, kind, variant, index }
+        Ok(Item { place: self.place(cx, step, ty)?, pat })
+    }
+
+    // ---- rows
+
+    // The row `row` made flat, appended to `out`: its alternatives and the patterns that need no
+    // test taken apart, in order.
+    fn add(self: &mut Compiler, @noescape cx: &mut Cx, row: Row, out: &mut List(Row)) Stop!void {
+        defer var todo = List(Row).init(self.alloc)
+        defer var parts = List(Row).init(self.alloc)
+        todo.push(row)?
+        while todo.pop() is Some(next) {
+            if not self.reduce(cx, next, &mut parts)? {
+                out.push(next)?
+                continue
+            }
+            // Popped last-first, so the first alternative is the next one taken.
+            while parts.pop() is Some(part) { todo.push(part)? }
+        }
+        Ok()
+    }
+
+    // Takes apart the first pattern of `row` that needs no test, appending what the row becomes
+    // to `out` (one row, or one per alternative); false when every item is a test.
+    fn reduce(self: &mut Compiler, @noescape cx: &mut Cx, row: Row, out: &mut List(Row)) Stop!bool {
+        for (i, item) in row.items.enumerate() {
+            let pat = cx.tree().pat(item.pat)
+            match pat {
+                .Wild | .Error => self.replace(cx, row, i, &[], None, out)?,
+                .Bind(b) => {
+                    let held = Held { local: b.local, place: item.place, mode: b.mode }
+                    self.replace(cx, row, i, &[], Some(held), out)?
+                },
+                .Deref(inner) => {
+                    let ty = cx.tree().pat_ty(inner)
+                    let step = Step { base: item.place, kind: .Deref, variant: 0, index: 0 }
+                    let below = Item { place: self.place(cx, step, ty)?, pat: inner }
+                    self.replace(cx, row, i, &[below], None, out)?
+                },
+                .Tuple(written) => {
+                    let pats = copy(self.alloc, PatId, written)?
+                    defer var below = List(Item).init(self.alloc)
+                    for (k, each) in pats.enumerate() {
+                        below.push(self.part(cx, item.place, .Field, 0, k.truncate(u32), each)?)?
+                    }
+                    self.replace(cx, row, i, below.as_slice(), None, out)?
+                },
+                .Struct(s) => {
+                    let fields = copy(self.alloc, FieldPat, s.fields)?
+                    defer var below = List(Item).init(self.alloc)
+                    for each in fields {
+                        below.push(self.part(cx, item.place, .Field, 0, each.field, each.pat)?)?
+                    }
+                    self.replace(cx, row, i, below.as_slice(), None, out)?
+                },
+                .Or(written) => {
+                    let alts = copy(self.alloc, PatId, written)?
+                    for alt in alts {
+                        let swapped = Item { place: item.place, pat: alt }
+                        out.push(self.row_with(cx, row, i, &[swapped], None)?)?
+                    }
+                },
+                .Value(_) | .Bytes(_) | .Range(_) | .Case(_) => continue,
+            }
+            return Ok(true)
+        }
+        Ok(false)
+    }
+
+    // `row` with its item `at` replaced by `below` and `held` added, appended to `out`.
+    fn replace(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        row: Row,
+        at: usize,
+        below: []Item,
+        held: ?Held,
+        out: &mut List(Row),
+    ) Stop!void {
+        out.push(self.row_with(cx, row, at, below, held)?)?
+        Ok()
+    }
+
+    fn row_with(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        row: Row,
+        at: usize,
+        below: []Item,
+        held: ?Held,
+    ) Stop!Row {
+        _ = cx
+        defer var items = List(Item).init(self.alloc)
+        items.extend_from_slice(row.items.slice(0, at) ?? &[])?
+        items.extend_from_slice(below)?
+        items.extend_from_slice(row.items.slice(at + 1, row.items.len) ?? &[])?
+        defer var names = List(Held).init(self.alloc)
+        names.extend_from_slice(row.held)?
+        if held is Some(h) { names.push(h)? }
+        Ok(Row {
+            items: copy(self.alloc, Item, items.as_slice())?,
+            held: copy(self.alloc, Held, names.as_slice())?,
+            arm: row.arm,
+        })
+    }
+
+    // The test of `place` in `row`.
+    fn test_of(self: &Compiler, row: Row, place: NodeId) ?Test {
+        for (i, item) in row.items.enumerate() {
+            if item.place == place { return Some(Test { at: i, pat: item.pat }) }
+        }
+        None
+    }
+
+    // ---- the tree
+
+    @recursive(max_depth = NESTING)
+    fn build(self: &mut Compiler, @noescape cx: &mut Cx, rows: []Row) Deep!DecId {
+        let Some(first) = rows.get(0) else { return Ok(self.fail(cx)?) }
+        let Some(head) = first.items.get(0) else { return Ok(self.leaf(cx, *first)?) }
+        match cx.tree().pat(head.pat) {
+            .Case(_) => self.switch(cx, rows, head.place),
+            .Value(v) => match cx.pool().value_key(v.value) {
+                .Bool(_) => self.guard(cx, rows, head.place),
+                _ => self.switch_int(cx, rows, head.place),
+            },
+            .Range(_) => self.switch_int(cx, rows, head.place),
+            _ => Err(Deep.Stop(cx.unimplemented("this kind of pattern in a match"))),
+        }
+    }
+
+    fn fail(self: &mut Compiler, @noescape cx: &mut Cx) Stop!DecId {
+        if self.failure is Some(done) { return Ok(done) }
+        let made = cx.decision(Decision.Fail)?
+        self.failure = Some(made)
+        Ok(made)
+    }
+
+    // A row with no test left: its names are bound and its arm taken.
+    fn leaf(self: &mut Compiler, @noescape cx: &mut Cx, row: Row) Stop!DecId {
+        defer var lets = List(NodeId).init(self.alloc)
+        for each in row.held { lets.push(self.bind(cx, each)?)? }
+        cx.decision(Decision.Leaf(Leaf { arm: row.arm, lets: lets.as_slice() }))
+    }
+
+    // `let name = <the place>`, by value or as a reference.
+    fn bind(self: &mut Compiler, @noescape cx: &mut Cx, held: Held) Stop!NodeId {
+        let ty = cx.tree().local(held.local).ty
+        let init = match held.mode {
+            .Move => cx.node(ty, self.at, .Load(Load { place: held.place, mode: .Move }))?,
+            .Copy => cx.node(ty, self.at, .Load(Load { place: held.place, mode: .Copy }))?,
+            .Ref => self.borrow(cx, ty, held.place, .Shared)?,
+            .RefMut => self.borrow(cx, ty, held.place, .Exclusive)?,
+        }
+        cx.node(VOID, self.at, .Let(Let { local: held.local, init }))
+    }
+
+    fn borrow(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        ty: TypeId,
+        place: NodeId,
+        kind: BorrowKind,
+    ) Stop!NodeId {
+        cx.node(ty, self.at, .Borrow(Borrow { place, kind, implicit: true }))
+    }
+
+    // ---- variants
+
+    @recursive(max_depth = NESTING)
+    fn switch(self: &mut Compiler, @noescape cx: &mut Cx, rows: []Row, place: NodeId) Deep!DecId {
+        let total = variant_count(cx, cx.tree().ty(place))?
+        defer var named = List(u32).init(self.alloc)
+        for row in rows {
+            let Some(found) = self.test_of(row, place) else { continue }
+            if cx.tree().pat(found.pat) is .Case(c) and not named.contains(&c.variant) {
+                named.push(c.variant)?
+            }
+        }
+        named.sort()?
+        defer var arms = List(CaseArm).init(self.alloc)
+        for variant in named.as_slice() {
+            defer var kept = List(Row).init(self.alloc)
+            for row in rows { self.open_variant(cx, row, place, variant, &mut kept)? }
+            let then = self.build(cx, kept.as_slice())?
+            arms.push(CaseArm { variant, then })?
+        }
+        let default = if named.len() < total { Some(self.rest(cx, rows, place)?) } else { None }
+        Ok(cx.decision(Decision.Switch(Switch { place, arms: arms.as_slice(), default }))?)
+    }
+
+    // The rows of the variant `variant` of the column `place`, appended to `out`.
+    fn open_variant(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        row: Row,
+        place: NodeId,
+        variant: u32,
+        out: &mut List(Row),
+    ) Stop!void {
+        let Some(found) = self.test_of(row, place) else { return self.add(cx, row, out) }
+        let .Case(c) = cx.tree().pat(found.pat) else { return Ok() }
+        if c.variant != variant { return Ok() }
+        let pats = copy(self.alloc, PatId, c.pats)?
+        defer var below = List(Item).init(self.alloc)
+        for (k, each) in pats.enumerate() {
+            below.push(self.part(cx, place, .Payload, variant, k.truncate(u32), each)?)?
+        }
+        let opened = self.row_with(cx, row, found.at, below.as_slice(), None)?
+        self.add(cx, opened, out)
+    }
+
+    // The decision of the rows that test nothing of the column `place`.
+    @recursive(max_depth = NESTING)
+    fn rest(self: &mut Compiler, @noescape cx: &mut Cx, rows: []Row, place: NodeId) Deep!DecId {
+        defer var kept = List(Row).init(self.alloc)
+        for row in rows {
+            if self.test_of(row, place) is None { kept.push(row)? }
+        }
+        self.build(cx, kept.as_slice())
+    }
+
+    // ---- booleans
+
+    @recursive(max_depth = NESTING)
+    fn guard(self: &mut Compiler, @noescape cx: &mut Cx, rows: []Row, place: NodeId) Deep!DecId {
+        let yes = self.truth(cx, rows, place, true)?
+        let no = self.truth(cx, rows, place, false)?
+        let cond = cx.node(BOOL, self.at, .Load(Load { place, mode: .Copy }))?
+        Ok(cx.decision(Decision.Guard(Guard { cond, yes, no }))?)
+    }
+
+    // The decision of the rows that can be reached when the `bool` at `place` is `truth`.
+    @recursive(max_depth = NESTING)
+    fn truth(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        rows: []Row,
+        place: NodeId,
+        truth: bool,
+    ) Deep!DecId {
+        defer var kept = List(Row).init(self.alloc)
+        for row in rows {
+            let Some(found) = self.test_of(row, place) else {
+                kept.push(row)?
+                continue
+            }
+            let .Value(v) = cx.tree().pat(found.pat) else { continue }
+            if cx.pool().value_key(v.value) is .Bool(held) and held == truth {
+                kept.push(self.row_with(cx, row, found.at, &[], None)?)?
+            }
+        }
+        self.build(cx, kept.as_slice())
+    }
+
+    // ---- integers
+
+    // The inclusive biased interval a test matches.
+    fn span(self: &Compiler, @noescape cx: &Cx, info: IntInfo, pat: PatId) ?(u128, u128) {
+        match cx.tree().pat(pat) {
+            .Value(v) => {
+                let at = biased(cx, info, v.value)
+                Some((at, at))
+            },
+            .Range(r) => Some((biased(cx, info, r.lo), biased(cx, info, r.hi))),
+            _ => None,
+        }
+    }
+
+    @recursive(max_depth = NESTING)
+    fn switch_int(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        rows: []Row,
+        place: NodeId,
+    ) Deep!DecId {
+        let ty = cx.tree().ty(place)
+        let Some(info) = int_info(cx, ty) else {
+            return Err(
+                Deep.Stop(cx.ctx().bug("pattern: an integer test of a value that is no integer")),
+            )
+        }
+        let pieces = self.pieces(cx, rows, place, info)?
+        defer var arms = List(IntArm).init(self.alloc)
+        for piece in pieces {
+            let (lo, hi) = piece
+            defer var kept = List(Row).init(self.alloc)
+            for row in rows { self.open_piece(cx, row, place, info, lo, hi, &mut kept)? }
+            let then = self.build(cx, kept.as_slice())?
+            arms.push(IntArm {
+                lo: self.int_value(cx, ty, info, lo)?,
+                hi: self.int_value(cx, ty, info, hi)?,
+                then,
+            })?
+        }
+        let default = if self.covers(pieces, info) {
+            let last = arms.pop()
+                ?? return Err(Deep.Stop(cx.ctx().bug("pattern: an integer test of no value")))
+            last.then
+        } else {
+            self.rest(cx, rows, place)?
+        }
+        Ok(cx.decision(Decision.SwitchInt(SwitchInt { place, arms: arms.as_slice(), default }))?)
+    }
+
+    // The value `n` (biased) of the integer type `ty`.
+    fn int_value(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        ty: TypeId,
+        info: IntInfo,
+        n: u128,
+    ) Stop!ValueId {
+        _ = self
+        let host = cx.host()
+        host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty, bits: unbiased(info, n) }))
+    }
+
+    // The disjoint intervals, in increasing order, that the column's tests cut the values into
+    // and that some test matches.
+    fn pieces(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        rows: []Row,
+        place: NodeId,
+        info: IntInfo,
+    ) Stop![](u128, u128) {
+        defer var cuts = List(u128).init(self.alloc)
+        defer var spans = List((u128, u128)).init(self.alloc)
+        for row in rows {
+            let Some(found) = self.test_of(row, place) else { continue }
+            let Some((lo, hi)) = self.span(cx, info, found.pat) else { continue }
+            spans.push((lo, hi))?
+            cuts.push(lo)?
+            if hi < info.top() { cuts.push(hi + 1)? }
+        }
+        cuts.sort()?
+        defer var out = List((u128, u128)).init(self.alloc)
+        var j: usize = 0
+        while j < cuts.len() {
+            let lo = cuts[j]
+            var next = j + 1
+            while next < cuts.len() and cuts[next] == lo { next += 1 }
+            let hi = if next < cuts.len() { cuts[next] - 1 } else { info.top() }
+            for each in spans.as_slice() {
+                if each.0 <= lo and hi <= each.1 {
+                    out.push((lo, hi))?
+                    break
+                }
+            }
+            j = next
+        }
+        copy(self.alloc, (u128, u128), out.as_slice())
+    }
+
+    // True when `pieces` are every value of the type.
+    fn covers(self: &Compiler, pieces: [](u128, u128), info: IntInfo) bool {
+        var next: u128 = 0
+        for each in pieces {
+            if each.0 != next { return false }
+            if each.1 == info.top() { return true }
+            next = each.1 + 1
+        }
+        false
+    }
+
+    // The rows of the interval `lo..=hi` of the column `place`, appended to `out`.
+    fn open_piece(
+        self: &mut Compiler,
+        @noescape cx: &mut Cx,
+        row: Row,
+        place: NodeId,
+        info: IntInfo,
+        lo: u128,
+        hi: u128,
+        out: &mut List(Row),
+    ) Stop!void {
+        let Some(found) = self.test_of(row, place) else { return self.add(cx, row, out) }
+        let Some((from, to)) = self.span(cx, info, found.pat) else { return Ok() }
+        if from > lo or hi > to { return Ok() }
+        let opened = self.row_with(cx, row, found.at, &[], None)?
+        self.add(cx, opened, out)
+    }
+}

@@ -1,7 +1,7 @@
 // sema.pattern.deconstruct: the real types and checked patterns, as the usefulness algorithm sees them.
 //
 // Exports, each imported by name (`import sema.pattern.deconstruct.CxTypes`): `CxTypes` (the
-// `Types` of a check), `deconstruct`, `int_info`.
+// `Types` of a check), `deconstruct`, `int_info`, `biased`, `unbiased`.
 //
 // `CxTypes.describe` answers from the type's key and its facts: `bool`, integers (a `Range` type
 // as its base), tuples, references (one constructor, `Deref`), options, results, enums.  Its
@@ -27,61 +27,56 @@ import types.facts.Case
 import types.key.TypeId
 import types.key.ValueId
 
-const NESTING: u32 = 300
+const NESTING: u32 = 64
 const NO_NAMES: [][]u8 = &[]
 const NOTHING: []TypeId = &[]
 
-/// The types of a check, for the algorithm.
-pub const CxTypes = struct {
-    pub cx: &mut Cx,
+/// What the algorithm needs to know of `ty`, its slices built in `alloc`.
+pub fn describe(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId) Stop!Described {
+    cx.ensure_facts(ty)?
+    let base = base_type(cx, ty)
+    match cx.pool().type_key(base) {
+        .Bool => Ok(.Variants(Variants { prefix: "", items: bool_items(alloc)? })),
+        .Int(kind) => Ok(.Int(IntInfo { bits: kind.bits(), signed: kind.signed() })),
+        .Tuple(types) => Ok(.Single(Single {
+            kind: .Tuple,
+            text: "",
+            names: NO_NAMES,
+            fields: copy(alloc, TypeId, types)?
+        })),
+        .Ref(target) => Ok(.Single(Single {
+            kind: .Deref,
+            text: "",
+            names: NO_NAMES,
+            fields: one(alloc, TypeId, target.to)?,
+        })),
+        .Option(inner) => Ok(.Variants(Variants {
+            prefix: "",
+            items: option_items(alloc, inner)?
+        })),
+        .ErrorUnion(pair) => Ok(.Variants(Variants {
+            prefix: "",
+            items: result_items(alloc, pair.ok, pair.err)?
+        })),
+        .Nominal(_) => nominal(cx, alloc, base),
+        _ => Ok(.Opaque),
+    }
+}
 
-    /// What the algorithm needs to know of `ty`.
-    pub fn describe(@noescape self: &mut CxTypes, alloc: Allocator, ty: TypeId) Stop!Described {
-        self.cx.ensure_facts(ty)?
-        let base = base_type(self.cx, ty)
-        match self.cx.pool().type_key(base) {
-            .Bool => Ok(.Variants(Variants { prefix: "", items: bool_items(alloc)? })),
-            .Int(kind) => Ok(.Int(IntInfo { bits: kind.bits(), signed: kind.signed() })),
-            .Tuple(types) => Ok(.Single(Single {
-                kind: .Tuple,
-                text: "",
-                names: NO_NAMES,
-                fields: copy(alloc, TypeId, types)?
-            })),
-            .Ref(target) => Ok(.Single(Single {
-                kind: .Deref,
-                text: "",
-                names: NO_NAMES,
-                fields: one(alloc, TypeId, target.to)?,
-            })),
-            .Option(inner) => Ok(.Variants(Variants {
-                prefix: "",
-                items: option_items(alloc, inner)?
-            })),
-            .ErrorUnion(pair) => Ok(.Variants(Variants {
-                prefix: "",
-                items: result_items(alloc, pair.ok, pair.err)?
-            })),
-            .Nominal(_) => self.nominal(alloc, base),
-            _ => Ok(.Opaque),
+fn nominal(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId) Stop!Described {
+    let count = enum_cases(cx, ty)?
+    let prefix = enum_prefix(cx, alloc, ty)?
+    var items = Pile(VariantInfo).on(alloc)
+    for index in 0..count {
+        match variant_info(cx, alloc, ty, index) {
+            Ok(info) => items.push(info),
+            Err(stop) => {
+                let _ = items.finish_or_stop()
+                return Err(stop)
+            },
         }
     }
-
-    fn nominal(@noescape self: &mut CxTypes, alloc: Allocator, ty: TypeId) Stop!Described {
-        let count = enum_cases(self.cx, ty)?
-        let prefix = enum_prefix(self.cx, alloc, ty)?
-        var items = Pile(VariantInfo).on(alloc)
-        for index in 0..count {
-            match variant_info(self.cx, alloc, ty, index) {
-                Ok(info) => items.push(info),
-                Err(stop) => {
-                    let _ = items.finish_or_stop()
-                    return Err(stop)
-                },
-            }
-        }
-        Ok(.Variants(Variants { prefix, items: items.finish_or_stop()? }))
-    }
+    Ok(.Variants(Variants { prefix, items: items.finish_or_stop()? }))
 }
 
 // The variant `index` of the enum `ty`, as the algorithm sees it.
@@ -94,6 +89,16 @@ fn variant_info(
     let case = enum_case(cx, ty, index)?
     let name = copy(alloc, u8, cx.ctx().symbols.text(case.name))?
     Ok(VariantInfo { name, fields: payload_fields(cx, alloc, case.payload)? })
+}
+
+/// How many variants values of `ty` can have: 2 for a `bool`, an option or a result, the enum's
+/// own count, 0 for any other type.
+pub fn variant_count(@noescape cx: &mut Cx, ty: TypeId) Stop!usize {
+    match cx.pool().type_key(base_type(cx, ty)) {
+        .Bool | .Option(_) | .ErrorUnion(_) => Ok(2),
+        .Nominal(_) => enum_cases(cx, ty),
+        _ => Ok(0),
+    }
 }
 
 // How many variants the enum `ty` has (0 for a type that is not one).
@@ -125,8 +130,8 @@ fn enum_prefix(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId) Stop![]u8 {
     out.finish_or_stop()
 }
 
-// A copy of `items` in `alloc`.
-fn copy(alloc: Allocator, comptime T: type, items: []T) Stop![]T {
+/// A copy of `items` in `alloc`.
+pub fn copy(alloc: Allocator, comptime T: type, items: []T) Stop![]T {
     var out = Pile(T).on(alloc)
     out.extend(items)
     out.finish_or_stop()
@@ -182,7 +187,7 @@ fn base_type(@noescape cx: &Cx, ty: TypeId) TypeId {
 }
 
 /// The integer type `ty` is (through a range type), for biasing its values.
-pub fn int_info(cx: &Cx, ty: TypeId) ?IntInfo {
+pub fn int_info(@noescape cx: &Cx, ty: TypeId) ?IntInfo {
     var at = ty
     loop {
         match cx.pool().type_key(at) {
@@ -195,7 +200,7 @@ pub fn int_info(cx: &Cx, ty: TypeId) ?IntInfo {
 
 /// The checked pattern `id` as the algorithm's pattern.
 @recursive(max_depth = NESTING)
-pub fn deconstruct(cx: &mut Cx, alloc: Allocator, id: PatId) Deep!Dp {
+pub fn deconstruct(@noescape cx: &mut Cx, alloc: Allocator, id: PatId) Deep!Dp {
     let ty = cx.tree().pat_ty(id)
     let pat = cx.tree().pat(id)
     match pat {
@@ -233,7 +238,7 @@ const NO_DPS: []Dp = &[]
 fn ctor(c: Ctor, fields: []Dp) Dp { Dp.Ctor(CtorPat { ctor: c, fields }) }
 
 @recursive(max_depth = NESTING)
-fn many(cx: &mut Cx, alloc: Allocator, pats: []PatId) Deep![]Dp {
+fn many(@noescape cx: &mut Cx, alloc: Allocator, pats: []PatId) Deep![]Dp {
     var out = Pile(Dp).on(alloc)
     for each in pats {
         match deconstruct(cx, alloc, each) {
@@ -248,7 +253,7 @@ fn many(cx: &mut Cx, alloc: Allocator, pats: []PatId) Deep![]Dp {
 }
 
 // A `bool` or an integer value.
-fn value_dp(cx: &Cx, ty: TypeId, value: ValueId) Dp {
+fn value_dp(@noescape cx: &Cx, ty: TypeId, value: ValueId) Dp {
     match cx.pool().value_key(value) {
         .Bool(truth) => ctor(.Variant(if truth { 1 } else { 0 }), NO_DPS),
         .Int(_) => match int_info(cx, ty) {
@@ -262,10 +267,15 @@ fn value_dp(cx: &Cx, ty: TypeId, value: ValueId) Dp {
     }
 }
 
-// The value as a number counted from the type's smallest.
-fn biased(cx: &Cx, info: IntInfo, value: ValueId) u128 {
+/// The value as a number counted from the type's smallest.
+pub fn biased(@noescape cx: &Cx, info: IntInfo, value: ValueId) u128 {
     match cx.pool().value_key(value) {
         .Int(v) => if info.signed { v.bits +% info.zero() } else { v.bits },
         _ => 0,
     }
+}
+
+/// The bits of the integer that `biased` counts as `n` (sign-extended for a signed type).
+pub fn unbiased(info: IntInfo, n: u128) u128 {
+    if info.signed { n -% info.zero() } else { n }
 }

@@ -1,0 +1,286 @@
+// sema.pattern.known: what the algorithm may ask about types, made before it runs.
+//
+// Exports, each imported by name (`import sema.pattern.known.known`): `Known`, `known`.
+//
+// The usefulness algorithm asks `Types` what a type is, and only about the types the patterns of a
+// site have (a column is split only where some row has a constructor).  `known` describes those
+// types once, with the checker's `describe`, and keeps the answers as plain numbers and ranges
+// of three pools (bytes, types, variants): no reference, so `Known.describe` builds each answer
+// anew in the algorithm's allocator and hands out nothing that borrows the table, as the interface
+// promises.  A type the table does not hold is `Opaque`.  The pools live in the allocator `known`
+// was given.
+
+import base.stop.Stop
+import sema.ctx.cx.Cx
+import sema.pattern.deconstruct.copy
+import sema.pattern.deconstruct.describe
+import sema.pattern.usefulness.Described
+import sema.pattern.usefulness.IntInfo
+import sema.pattern.usefulness.Pile
+import sema.pattern.usefulness.Single
+import sema.pattern.usefulness.SingleKind
+import sema.pattern.usefulness.VariantInfo
+import sema.pattern.usefulness.Variants
+import sema.tt.ids.PatId
+import types.key.ERROR
+import types.key.TypeId
+
+// A range of one pool.
+const Span = struct {
+    start: u32,
+    len: u32,
+}
+
+const Shape = enum(u8) {
+    Variants,
+    Single,
+    Int,
+    Opaque,
+}
+
+// A variant: its name (bytes) and the types of its payload values.
+const FlatVariant = struct {
+    name: Span,
+    fields: Span,
+}
+
+// One description as ranges.  `text` is the prefix of variants or the name of a struct;
+// `first..first + count` are its variants, or the names of a struct's fields; `fields` are a
+// struct's or tuple's field types.
+const Flat = struct {
+    shape: Shape,
+    single: SingleKind,
+    bits: u32,
+    signed: bool,
+    text: Span,
+    first: u32,
+    count: u32,
+    fields: Span,
+}
+
+const Entry = struct {
+    ty: TypeId,
+    flat: Flat,
+}
+
+const NOTHING = Span { start: 0, len: 0 }
+
+/// The descriptions of some types.
+pub const Known = struct {
+    entries: []Entry,
+    bytes: []u8,
+    types: []TypeId,
+    variants: []FlatVariant,
+    names: []Span,
+
+    /// What is known of `ty`.
+    pub fn describe(self: &mut Known, alloc: Allocator, ty: TypeId) Stop!Described {
+        for entry in self.entries {
+            if entry.ty == ty { return self.build(alloc, entry.flat) }
+        }
+        Ok(.Opaque)
+    }
+
+    fn build(self: &Known, alloc: Allocator, flat: Flat) Stop!Described {
+        match flat.shape {
+            .Opaque => Ok(.Opaque),
+            .Int => Ok(.Int(IntInfo { bits: flat.bits, signed: flat.signed })),
+            .Variants => {
+                let prefix = self.text(alloc, flat.text)?
+                var items = Pile(VariantInfo).on(alloc)
+                let listed = self.variants.slice(
+                    flat.first as usize,
+                    (flat.first + flat.count) as usize,
+                )
+                for each in listed ?? &[] {
+                    match self.variant(alloc, each) {
+                        Ok(made) => items.push(made),
+                        Err(stop) => {
+                            let _ = items.finish_or_stop()
+                            return Err(stop)
+                        },
+                    }
+                }
+                Ok(.Variants(Variants { prefix, items: items.finish_or_stop()? }))
+            },
+            .Single => {
+                let text = self.text(alloc, flat.text)?
+                let fields = self.fields(alloc, flat.fields)?
+                var names = Pile([]u8).on(alloc)
+                let listed = self.names.slice(
+                    flat.first as usize,
+                    (flat.first + flat.count) as usize,
+                )
+                for each in listed ?? &[] {
+                    match self.text(alloc, each) {
+                        Ok(made) => names.push(made),
+                        Err(stop) => {
+                            let _ = names.finish_or_stop()
+                            return Err(stop)
+                        },
+                    }
+                }
+                Ok(.Single(Single {
+                    kind: flat.single,
+                    text,
+                    names: names.finish_or_stop()?,
+                    fields,
+                }))
+            },
+        }
+    }
+
+    fn variant(self: &Known, alloc: Allocator, each: FlatVariant) Stop!VariantInfo {
+        Ok(VariantInfo {
+            name: self.text(alloc, each.name)?,
+            fields: self.fields(alloc, each.fields)?
+        })
+    }
+
+    fn text(self: &Known, alloc: Allocator, span: Span) Stop![]u8 {
+        let range = self.bytes.slice(span.start as usize, (span.start + span.len) as usize) ?? &[]
+        copy(alloc, u8, range)
+    }
+
+    fn fields(self: &Known, alloc: Allocator, span: Span) Stop![]TypeId {
+        let range = self.types.slice(span.start as usize, (span.start + span.len) as usize) ?? &[]
+        copy(alloc, TypeId, range)
+    }
+}
+
+// The pools while `known` fills them.
+const Pools = struct {
+    entries: List(Entry),
+    bytes: List(u8),
+    types: List(TypeId),
+    variants: List(FlatVariant),
+    names: List(Span),
+
+    fn release(self: Pools) void {
+        var entries = self.entries
+        var bytes = self.bytes
+        var types = self.types
+        var variants = self.variants
+        var names = self.names
+        entries.deinit()
+        bytes.deinit()
+        types.deinit()
+        variants.deinit()
+        names.deinit()
+    }
+
+    fn text(self: &mut Pools, bytes: []u8) Stop!Span {
+        let span = Span { start: self.bytes.len().truncate(u32), len: bytes.len.truncate(u32) }
+        self.bytes.extend_from_slice(bytes)?
+        Ok(span)
+    }
+
+    fn fields(self: &mut Pools, types: []TypeId) Stop!Span {
+        let span = Span { start: self.types.len().truncate(u32), len: types.len.truncate(u32) }
+        self.types.extend_from_slice(types)?
+        Ok(span)
+    }
+
+    // The description `d` as ranges of the pools.
+    fn flatten(self: &mut Pools, d: Described) Stop!Flat {
+        var flat = Flat {
+            shape: .Opaque,
+            single: .Tuple,
+            bits: 0,
+            signed: false,
+            text: NOTHING,
+            first: 0,
+            count: 0,
+            fields: NOTHING,
+        }
+        match d {
+            .Opaque => {},
+            .Int(info) => {
+                flat.shape = .Int
+                flat.bits = info.bits
+                flat.signed = info.signed
+            },
+            .Variants(v) => {
+                flat.shape = .Variants
+                flat.text = self.text(v.prefix)?
+                flat.first = self.variants.len().truncate(u32)
+                flat.count = v.items.len.truncate(u32)
+                for item in v.items {
+                    let made = FlatVariant {
+                        name: self.text(item.name)?,
+                        fields: self.fields(item.fields)?
+                    }
+                    self.variants.push(made)?
+                }
+            },
+            .Single(s) => {
+                flat.shape = .Single
+                flat.single = s.kind
+                flat.text = self.text(s.text)?
+                flat.fields = self.fields(s.fields)?
+                flat.first = self.names.len().truncate(u32)
+                flat.count = s.names.len.truncate(u32)
+                for name in s.names {
+                    let span = self.text(name)?
+                    self.names.push(span)?
+                }
+            },
+        }
+        Ok(flat)
+    }
+
+    // The description of `ty`, once.
+    fn remember(self: &mut Pools, @noescape cx: &mut Cx, alloc: Allocator, ty: TypeId) Stop!void {
+        if ty == ERROR { return Ok() }
+        for entry in self.entries.as_slice() {
+            if entry.ty == ty { return Ok() }
+        }
+        let flat = self.flatten(describe(cx, alloc, ty)?)?
+        self.entries.push(Entry { ty, flat })?
+        Ok()
+    }
+}
+
+/// The descriptions of `root` and of the type of every pattern in `pats` and below, in `alloc`.
+pub fn known(@noescape cx: &mut Cx, alloc: Allocator, root: TypeId, pats: []PatId) Stop!Known {
+    var pools = Pools {
+        entries: List(Entry).init(alloc),
+        bytes: List(u8).init(alloc),
+        types: List(TypeId).init(alloc),
+        variants: List(FlatVariant).init(alloc),
+        names: List(Span).init(alloc),
+    }
+    defer pools.release()
+    fill(&mut pools, cx, alloc, root, pats)?
+    Ok(Known {
+        entries: copy(alloc, Entry, pools.entries.as_slice())?,
+        bytes: copy(alloc, u8, pools.bytes.as_slice())?,
+        types: copy(alloc, TypeId, pools.types.as_slice())?,
+        variants: copy(alloc, FlatVariant, pools.variants.as_slice())?,
+        names: copy(alloc, Span, pools.names.as_slice())?,
+    })
+}
+
+// Every type the patterns have, below `pats` and their parts.
+fn fill(
+    pools: &mut Pools,
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    root: TypeId,
+    pats: []PatId,
+) Stop!void {
+    pools.remember(cx, alloc, root)?
+    defer var work = List(PatId).init(alloc)
+    work.extend_from_slice(pats)?
+    while work.pop() is Some(id) {
+        pools.remember(cx, alloc, cx.tree().pat_ty(id))?
+        match cx.tree().pat(id) {
+            .Case(c) => work.extend_from_slice(c.pats)?,
+            .Tuple(parts) | .Or(parts) => work.extend_from_slice(parts)?,
+            .Deref(inner) => work.push(inner)?,
+            .Struct(s) => for each in s.fields { work.push(each.pat)? },
+            _ => {},
+        }
+    }
+    Ok()
+}
