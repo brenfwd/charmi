@@ -1,0 +1,92 @@
+// sema.wire.evaluate_test: compile-time evaluation of checked and lowered code, end to end.
+//
+// Exports: nothing; this module holds tests.
+//
+// A function is checked, lowered by `body`, and run in the interpreter through `sema.consteval`:
+// the result is the frozen value the pool holds.  The work is counted, not timed.
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.consteval.eval.evaluate
+import sema.decl.fixtures_test.split
+import sema.decl.layout.layout_of
+import sema.decl.sig.signature
+import sema.decl.typedecl.type_of_decl
+import sema.generic.instance.provide as provide_instance
+import sema.iface.provide.provide as provide_iface
+import sema.queries.body.Body
+import sema.queries.checked.Checked
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.kit_test.Parsed
+import sema.queries.kit_test.Session
+import sema.queries.kit_test.provide_inputs
+import sema.queries.kit_test.run
+import sema.queries.layout_of.LayoutOf
+import sema.queries.module_items.ModuleItems
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.resolve.kit_test.indexed_items
+import sema.resolve.provide.provide as provide_resolve
+import sema.tyexpr.stand_in_test.provide_const_value
+import sema.wire.body.provide as provide_body
+import sema.wire.checked.checked
+import std.testing
+import types.kit.Kit
+
+const SOURCE: []u8 =
+    "fn square(x: u32) u32 { x * x }\nfn forty_nine() u32 { square(7) }\nfn overflow() u8 { let x: u8 = 200\n x + 100 }\n"
+
+// Evaluates the function `name` of the module; its value as an integer, or `None` when it failed.
+fn evaluated(alloc: Allocator, name: []u8) Stop!?u128 {
+    defer var text = List(u8).init(alloc)
+    text.extend_from_slice(SOURCE)?
+    defer var sources = split(alloc, text.as_slice())?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, sources.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    engine.provide(ModuleItems, indexed_items)?
+    engine.provide(Signature, signature)?
+    engine.provide(TypeOfDecl, type_of_decl)?
+    engine.provide(LayoutOf, layout_of)?
+    provide_resolve(&mut engine)?
+    provide_const_value(&mut engine)?
+    provide_instance(&mut engine)?
+    provide_iface(&mut engine)?
+    engine.provide(Checked, checked)?
+    provide_body(&mut engine)?
+    let first = sources.as_slice().get(0) ?? return Err(.Bug)
+    let module = Session.decl(&base, first.module)?
+    run(?u128, alloc, &base, &engine, &host, fn |module, name| (db) Stop!?u128 {
+        value_of(db, module, name)
+    })
+}
+
+fn value_of(db: &Db(Host), module: DeclId, name: []u8) Stop!?u128 {
+    let host = db.host()
+    for named in db.get(ModuleItems, DeclKey.from(module))?.names {
+        if host.symbols.text(named.name) != name { continue }
+        let code = db.get(Body, .Decl(named.decl))?
+        let entry = code.functions.get(0) ?? return Err(db.ctx().bug("a function without code"))
+        let outcome = evaluate(db, named.decl, code.functions, entry.name)?
+        let .Value(value) = outcome else { return Ok(None) }
+        let .Int(found) = host.pool.value_key(value) else { return Ok(None) }
+        return Ok(Some(found.bits))
+    }
+    Err(db.ctx().bug("no such function"))
+}
+
+test "a call chain runs in the interpreter and freezes into the pool" (alloc: Allocator) {
+    testing.expect_eq(Some(49u128), evaluated(alloc, "forty_nine")?)?
+}
+
+test "an overflow fails the evaluation" (alloc: Allocator) {
+    testing.expect_eq(None, evaluated(alloc, "overflow")?)?
+}

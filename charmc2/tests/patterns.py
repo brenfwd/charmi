@@ -11,6 +11,10 @@
   checked forms say what happens instead: `u32.try_from(size) ?? return Err(ctx.bug(...))`, or a wider field.
   The size of a primitive type (`u64.size`) is a constant and is not a finding.
 
+- eager-ok-or: `.ok_or(ctx.bug(..))` or `.ok_or(ctx.unimplemented(..))`: the argument is evaluated even when the
+  value is present, and the call records its reason in the job, which then ends as failed.  Write
+  `value ?? return Err(ctx.bug(..))`.
+
 Each rule is precise enough that every hit is a real fix: there is no baseline and no allowlist.
 `charmc2/src/lint/TODO.md` has the matching `charmi lint` rules.
 
@@ -34,6 +38,7 @@ NAME_ARM = re.compile(r'^\s*\.(\w+)\s*=>\s*"(\w+)",?\s*$')
 ARM = re.compile(r"^\s*[.\w|( ]+=>")
 SIZE_TRUNCATE = re.compile(r"(?<![\w.])([a-z_]\w*(?:\.[a-z_]\w*)*)\.truncate\(u(?:8|16|32)\)")
 SIZE_NAME = re.compile(r"^(?:size|align|\w+_size|\w+_align)$")
+EAGER_OK_OR = re.compile(r"\.ok_or\([^;]*\.(?:bug|unimplemented|exhausted)\(")
 PRIMITIVES = {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"}
 
 
@@ -106,10 +111,16 @@ def size_truncates(lines: list[str]) -> list[int]:
     return found
 
 
+def eager_ok_or(lines: list[str]) -> list[int]:
+    """The line numbers of an `ok_or` whose argument records a reason as it is evaluated."""
+    return [number for number, line in enumerate(lines, 1) if EAGER_OK_OR.search(line.split("//", 1)[0])]
+
+
 RULES = {
     "vacuous-test": vacuous_tests,
     "typed-variant-names": typed_variant_names,
     "size-truncate": size_truncates,
+    "eager-ok-or": eager_ok_or,
 }
 
 
@@ -188,6 +199,16 @@ class Detection(unittest.TestCase):
             "    // `layout.size.truncate(u32)` in a comment",
         ]
         self.assertEqual(size_truncates(text), [1, 2])
+
+    def test_eager_ok_or(self) -> None:
+        text = [
+            '    let a = x.ok_or(ctx.bug("a"))?',
+            '    let b = x ?? return Err(ctx.bug("b"))',
+            '    let c = x.ok_or(Stop.Bug)?',
+            '    // x.ok_or(ctx.bug("d"))',
+            '    y.ok_or(db.ctx().unimplemented("e"))',
+        ]
+        self.assertEqual(eager_ok_or(text), [1, 5])
 
 
 if __name__ == "__main__":
