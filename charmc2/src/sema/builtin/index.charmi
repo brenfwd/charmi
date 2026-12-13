@@ -1,12 +1,14 @@
 // sema.builtin.index: lookups of the tables by interned name.
 //
-// Exports (`import sema.builtin.index.Builtins`): `Builtins`.
+// Exports (`import sema.builtin.index.Builtins`): `Builtins`, `Table`, `RowId`.
 //
 // The tables of this directory are data keyed by text.  `Builtins.init` interns every name once,
 // at the start of a session, and records (table, name) pairs in an append-only table, so a lookup
 // afterwards is a hash of two integers: no text is formatted or compared.  The value holds no
 // allocator and is read-only after `init`, so workers share it as `&Builtins`.  Ids that depend
-// on the order symbols arrive in never leave this module: a lookup returns the row's enum.
+// on the order symbols arrive in never leave this module: a lookup returns the row's enum, or its
+// `RowId`, the one numbering of every row of every table (`sema.tt.ids.BuiltinId` holds its `raw`),
+// which depends only on the tables.
 
 import base.stop.Stop
 import base.sym.Sym
@@ -22,6 +24,7 @@ import sema.builtin.method_rows
 import sema.builtin.methods.MethodRow
 import sema.builtin.methods.Receiver
 import sema.builtin.prelude.BUILTIN_TYPES
+import sema.builtin.prelude.BUILTIN_VARIANTS
 import sema.builtin.prelude.PRELUDE
 import sema.builtin.prelude.PreludeRow
 import std.hash.SipHash13
@@ -36,6 +39,39 @@ const Space = enum(u8) {
     BuiltinType,
     Method,
     Associated,
+    Variant,
+}
+
+/// A table of this directory, as a `RowId` names it.
+pub const Table = enum(u8) {
+    /// `builtins.ROWS`: the `@name(..)` expressions.
+    Builtin = 0,
+    /// `intrinsic_rows.ROWS`.
+    Intrinsic = 1,
+    /// `attributes.ROWS`.
+    Attribute = 2,
+    /// `prelude.BUILTIN_TYPES`.
+    BuiltinType = 3,
+    /// `method_rows.ROWS`: methods and associated functions.
+    Method = 4,
+    /// `prelude.BUILTIN_VARIANTS`: `Some`, `None`, `Ok`, `Err`.
+    Variant = 5,
+}
+
+/// One row of one table: the numbering every stage shares.  4 bytes.
+pub const RowId = struct {
+    pub table: Table,
+    pub row: u16,
+
+    /// The row as one number: the table above the row.
+    pub fn raw(self: &RowId) u32 { (self.table as u32) << 16 | self.row as u32 }
+
+    /// The row whose `raw` is `n`; `None` for a number no row has.
+    pub fn from_raw(n: u32) ?RowId {
+        let table = Table.try_from((n >> 16).truncate(u8)) ?? return None
+        if n >> 24 != 0 { return None }
+        Some(RowId { table, row: n.truncate(u16) })
+    }
 }
 
 // A name in one table.  `part` is the receiver of a method and 0 elsewhere; `row` is the
@@ -81,6 +117,9 @@ pub const Builtins = linear struct {
             index.add(symbols, .BuiltinType, 0, BUILTIN_TYPES[i].name, i)?
         }
         for i in 0..method_rows.ROWS.len { index.add_method(symbols, i)? }
+        for i in 0..BUILTIN_VARIANTS.len {
+            index.add(symbols, .Variant, 0, BUILTIN_VARIANTS[i], i)?
+        }
         Ok(index)
     }
 
@@ -147,9 +186,46 @@ pub const Builtins = linear struct {
 
     /// The method `name` of `receiver`; with `associated`, the function called on the type.
     pub fn method(self: &Builtins, receiver: Receiver, associated: bool, name: Sym) ?&MethodRow {
-        let space = if associated { Space.Associated } else { Space.Method }
-        method_rows.ROWS.get(self.find(space, receiver as u8, name)?)
+        method_rows.ROWS.get(self.method_id(receiver, associated, name)?.row as usize)
     }
+
+    /// The row of the method `name` of `receiver`, as `method` finds it.
+    pub fn method_id(self: &Builtins, receiver: Receiver, associated: bool, name: Sym) ?RowId {
+        let space = if associated { Space.Associated } else { Space.Method }
+        Some(row_id(.Method, self.find(space, receiver as u8, name)?))
+    }
+
+    /// The row of a built-in type name that needs no import (`Vector`, `Span`, ..).
+    pub fn builtin_type(self: &Builtins, name: Sym) ?RowId {
+        Some(row_id(.BuiltinType, self.find(.BuiltinType, 0, name)?))
+    }
+
+    /// The row of `Some`, `None`, `Ok` or `Err`.
+    pub fn variant(self: &Builtins, name: Sym) ?RowId {
+        Some(row_id(.Variant, self.find(.Variant, 0, name)?))
+    }
+}
+
+// The id of row `at` of `table`; every table has fewer than 65,536 rows.
+fn row_id(table: Table, at: usize) RowId { RowId { table, row: at.truncate(u16) } }
+
+test "a row id reads back from its number, and other numbers are no row" {
+    let id = RowId { table: .Method, row: 7 }
+    expect RowId.from_raw(id.raw()) == Some(id)
+    expect RowId.from_raw((9 as u32) << 16) is None
+    expect RowId.from_raw(1 << 24) is None
+}
+
+test "the built-in types and variants have rows, found by name" {
+    defer let symbols = Symbols.init()?
+    defer let index = Builtins.init(&symbols)?
+    for i in 0..BUILTIN_VARIANTS.len {
+        expect index.variant(symbols.intern(BUILTIN_VARIANTS[i])?) == Some(row_id(.Variant, i))
+    }
+    expect index.builtin_type(symbols.intern("Vector")?) is Some(_)
+    expect index.variant(symbols.intern("Vector")?) is None
+    let checked_add = symbols.intern("checked_add")?
+    expect index.method_id(.Int, false, checked_add) is Some(_)
 }
 
 test "every name of every table is found again as the row it came from" {
