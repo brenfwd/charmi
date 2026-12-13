@@ -1,0 +1,205 @@
+// analysis.borrow.borrow: references never outlive or conflict (4.4, 4.8, 7.1).
+//
+// Exports (`import analysis.borrow.borrow.check_function`): `check_function`, `Checked`.
+//
+// The directory
+// -------------
+//
+//   loans    `Loans`, `LoanId`, `Loan`: the loans of one function and the overlap of two places.
+//   summary  `Summary`, `ParamFlow`, `Reach`, `Stored`: what a call does with its arguments.
+//   env      `Env`: what the analysis asks from outside the function.
+//   fits     `fits`: the type-based rule of 4.4 as a pure question about two types.
+//   holds    `Holds`, `Held`: the forward problem, which holder may hold which loan.
+//   alive    `Alive`: the loans in use at a point, from the holds fact and liveness.
+//   check    the pass that finds conflicts, escapes and the function's own summary.
+//   report   the diagnostics: codes, positions and texts.
+//   borrow   `check_function`: all of it for one function.
+//
+// Loans
+// -----
+//
+// A loan is one borrow the function makes or receives.  They are numbered per function:
+//
+//   - one per `Ref` and per `Slice` instruction, in instruction order: its place, its kind and
+//     its instruction.  A `Slice` of a place whose type is itself a slice borrows the elements
+//     the place refers to, not the place (`through`), as a reborrow `&p.*` does;
+//   - two per parameter that can carry a borrow (its type holds a reference, a slice or a view,
+//     or is a raw pointer): `Own(i)`, the borrows the argument's value holds, and `Deep(i)`,
+//     the borrows held by the memory the argument refers to, at any depth.  They have no place:
+//     nothing in the function conflicts with them; they are what the summary is read from;
+//   - `MadeUp`: a reference built from an integer or a raw pointer.
+//
+// A borrow of a constant is no loan: lowering writes it as a constant operand, the address of a
+// read-only static (4.4 "Constant borrows are static").  A raw pointer takes no loan either
+// (7.1): `RawAddr` makes none, and a cast to a raw pointer drops the loans of the function's own
+// places and keeps only the parameter loans, so that the summary can say where a parameter went.
+//
+// Holders and the fact
+// --------------------
+//
+// A holder is a local, or `Behind(i)`: the memory a parameter refers to, which outlives the
+// function and so is always in use.  A local is one holder whatever its fields: a view value has
+// one lifetime shared by all its references (4.4 "one lifetime shared by all of them").
+//
+// The fact at a point is the relation "holder may hold loan": a sorted list of (holder, loan)
+// pairs, 8 bytes each.  Its lattice is the subsets ordered by inclusion: bottom is empty, the
+// boundary gives each carrying parameter its `Own`, join and widen are union (the lattice is
+// finite).  It is not a dense bit matrix, because that costs holders x loans bits per block; the
+// relation holds only the pairs of holders that are still in use, so its size is the number of
+// live loans.  Along an edge the pairs of holders that are dead in the target are dropped.
+//
+// `value(p)` is what reading place `p` yields: nothing when the type of `p` can carry no borrow;
+// `held(local)` when the path has no dereference; else `deep(local)`: the union over the loans
+// `L` held by the local of `contents(L)`, where the contents of a loan of a local's own memory
+// are what that local holds, of a loan behind a dereference what lies deep behind that local,
+// of `Own(i)` and `Deep(i)` `Deep(i)` and what `Behind(i)` holds.
+//
+// `store(d, V)` gives the loans `V` to the destination: a whole local is overwritten (its old
+// pairs go); a part of a local's own memory adds to the local; a place behind a dereference adds
+// to every local that the dereferenced reference may point into, and to `Behind(i)` when it may
+// be parameter `i`.
+//
+// Transfer
+// --------
+//
+//   Assign(d, a)                  store(d, value(a)); `move a` of a whole local empties it
+//   Ref(d, p, k), Slice(d, p, ..) store(d, {this loan} + the loans of every reference the path
+//                                 of `p` dereferences): a reborrow keeps what it came from
+//                                 borrowed; a dereferenced raw pointer adds `MadeUp`
+//   RawAddr(d, p, m)              store(d, the parameter loans of the references `p` dereferences)
+//   Cast(d, k, a)                 to a raw pointer: store(d, the parameter loans of value(a));
+//                                 raw pointer to integer: the parameter loans of `a` are kept and
+//                                 returned (7.1, 4.4 "turned into one counts as kept and
+//                                 returned"); any other kind: store(d, value(a))
+//   Aggregate, Repeat, MakeView,  store(d, the union of value(a) over the operands)
+//   ViewUpcast
+//   Unary, Binary, Len,           store(d, nothing)
+//   Discriminant, ViewConst
+//   Call(d, callee, a..)          below
+//   Intrinsic(d, op, a..)         `mem.from_raw_parts`: store(d, {MadeUp} + the parameter loans
+//                                 of the operands); `ptr.add`, `ptr.sub`: store(d, value(a0));
+//                                 `mem.copy`, `mem.set` of elements that carry no borrow:
+//                                 nothing (4.4 "copies bytes through it"); any other: the
+//                                 type-based rule of a call without promises
+//   StorageLive(l), StorageDead(l) the local holds nothing
+//   Deferred(D, n)                nothing; the n instructions of a group that linearity decided
+//                                 is skipped are not executed
+//   terminators                   nothing
+//
+// A write through a raw pointer (`p.* = a`) marks the parameter loans of `value(a)` kept and
+// returned; a read through one yields `MadeUp` (4.4 "does not look inside ... unsafe code").
+//
+// Calls and summaries
+// -------------------
+//
+// A `Summary` says, per parameter, with a `Reach` (two bits: the argument's own borrows, the
+// borrows deep behind it): `returned`, what the result may hold; `kept`, what may outlive the
+// call somewhere no parameter names (a static, an untracked pointer, an extern function, a
+// thread); `stored`, a list of (reach, receiving parameter): what the body stores behind another
+// parameter; and whether the rule for the parameter is `Inferred` or `ByType` (`@escapes`, or no
+// body).  One more bit, `made_up`: the result may be a made-up reference.  The reach is the finer
+// relation of 4.4 ("into the referent's own memory, or only at what the referent holds"): a
+// result that is `Deep` only does not keep the argument itself borrowed.
+//
+// A call with arguments `a0..an` whose values hold `S_k = value(a_k)` and `D_k = deep(a_k)`:
+//
+//   - Direct callee with a summary: for each parameter, the result receives `S_k` when
+//     `returned` has `Own` and `D_k` when it has `Deep`; each `stored` entry gives them to the
+//     memory behind the receiving argument (`store(a_j.*, ..)`); `kept` without a receiver, and
+//     a `ByType` parameter, fall to the type-based rule for that argument; `made_up` gives the
+//     result `S_k` of every argument (4.4 "borrows every reference argument").
+//   - `Indirect`, `Method` and a Direct callee without a summary (extern): the type-based rule,
+//     except for the parameters whose type says `@noescape`, which flow nowhere.  For a `Method`
+//     the engine may supply a summary of the member (see "Views" below).
+//   - The type-based rule for argument `k` (4.4 "a `&mut` argument may receive any argument whose
+//     type fits in it; the result may borrow from any argument whose type it can point to"): the
+//     result receives `S_k + D_k` when `fits(result type, type of a_k)`; every other argument
+//     `j` that is an exclusive reference, slice or view receives them behind it when
+//     `fits(what a_j refers to, type of a_k)`.  With no receiver nothing is kept: a raw pointer
+//     that a callee stashes carries no loan (7.1).
+//   - A `spawn` call of kind `scoped` or `fiber` whose result is `void` stores the closure's
+//     loans behind its receiver (7.4 "keeps the closure's loans in its receiver").
+//
+// `fits(H, A)`: some reference, slice or view type inside `H`, reachable by value or behind an
+// exclusive reference, has a pointee that occurs in the memory `A` refers to (the pointee of `A`
+// and, through the references inside it, theirs).  A view's pointee and an opaque type fit
+// anything.  The answer is a pure function of two types; `Env` memoizes it.
+//
+// The function's own summary is read at each `Return` from what the result and each `Behind(i)`
+// hold of the `Own` and `Deep` loans, plus the kept marks; the summaries of a call-graph
+// component are joined (union per field) until none changes, so each is the smallest that covers
+// every body (4.4 "summarised together").  A caller reads only the summary: a callee is analyzed
+// once.
+//
+// What is live
+// ------------
+//
+// A loan is in use at a point when a holder of it is in use: a local that is live there
+// (`flow`'s liveness), `Behind(i)`, or a local whose own memory is borrowed by a loan in use
+// (a reference to a view keeps what the view holds in use).  This is the "lexical-plus-liveness"
+// rule: a borrow lasts until its last use (4.4).
+//
+// The loan of a `Ref .. reserved` is *reserved* while its only holder in use is the temporary it
+// was written to, and *read-reserved* while the only other one is the result of the call that
+// took that temporary, when that result is a temporary which one later call takes ("Reserved
+// through a call result").  Otherwise it is exclusive.
+//
+// Conflicts
+// ---------
+//
+// An access conflicts with a loan in use when their places overlap: one path is a prefix of the
+// other, an index by a local standing for any index (4.4 "Borrows are of place paths").  A write
+// of a whole reference does not touch what lies behind it, so an assignment and a `StorageDead`
+// conflict only with loans of the place's own memory (observed: `p = &mut b` while `&mut p.x` is
+// in use is accepted).
+//
+//   access                     shared loan      exclusive, read-reserved      reserved
+//   read (`copy`, test)        -                B0001 cannot use              -
+//   shared borrow              -                B0001 cannot borrow           -
+//   exclusive borrow           B0002            B0001 cannot mutably borrow   -
+//   assignment                 B0002            B0001 cannot assign to        -
+//   move                       B0002, L0104 for a linear value, whatever the loan's state
+//   StorageDead, Return        B0101 does not live long enough (a loan of the local's own
+//                              memory still in use: held by a longer-lived holder, or stored
+//                              behind a parameter)
+//   Return                     B0102 the result holds a loan of a local's own memory
+//
+// A read-reserved loan allows reads and shared borrows only.  The operands of an instruction are
+// checked against the state before it, its destination against the state after its operands are
+// consumed (`x = f(&x)` is accepted when the result holds nothing of `x`).  `Len` reads no
+// element.  `RawAddr` is no access (7.1).
+//
+// The call that takes a reserved temporary activates its loan: the loan is checked as an
+// exclusive borrow against every other loan in use just before the call, loans still reserved
+// excepted, and again at the outer call when it was read-reserved.  The report is at the `Ref`
+// that reserved it (observed).  Two loans one call activates conflict with each other (B0001).
+//
+// B0101 is also reported where a value is stored into the memory it borrows from (4.4 "A value
+// never holds a reference into itself"): a store behind a dereference of a loan of that same
+// memory.  B0103 is reported for a promised parameter (`Env.promises`) whose inferred flow is
+// not empty, at the instruction that keeps or returns it.
+//
+// Positions: a conflict is reported at the span of the accessing instruction with a label at the
+// loan's instruction; B0102 at the `Return`; B0101 at the `StorageDead` or `Return`.
+//
+// Views
+// -----
+//
+// 4.4 gives a call through a view the type-based rule unless the member promises `@noescape`.
+// The installed compiler accepts more: it reads the member's flow from the implementations
+// present in the program.  Here the summary of a member is whatever `Env.member` answers for
+// (interface, slot): the join of the summaries of the implementations the engine knows, or
+// nothing, which means the type-based rule.  The analysis of a caller depends on that one answer;
+// the engine records it, so adding an implementation re-checks exactly the callers of that member.
+//
+// Cost
+// ----
+//
+// Let n be the largest number of pairs in a fact (the live loans).  A transfer costs O(n); the
+// solve is O((d + 2) * (I + E) * n) (`flow`'s bound), the conflict pass O(I * n * depth of a
+// place), the memory B facts of at most n pairs: linear in instructions times live loans.
+
+import base.stop.Stop
+
+/// Placeholder until the design is confirmed.
+pub fn check_function() Stop!void { Ok() }
