@@ -1,0 +1,226 @@
+// sema.decl.members: a type's member table, its release method and its marks.
+//
+// Exports, each imported by name (`import sema.decl.members.Table`): `Table`, `member_table`.
+//
+// The members are the functions and constants written in the type's body, in source order (a
+// repeated name was reported by the index, N0002, and only its first declaration counts):
+//
+// - a function whose first parameter is `self` is a `Method`; `comptime self` makes it a method
+//   macro (`Macro`); any other function is a `Function`;
+// - a constant whose value is a type expression, or whose type is `type`, is a `Type`; any
+//   other is a `Const`.
+//
+// Then the derived members, each a real function with a path of its own under the type
+// (`T::eql`) and no syntax: `eql`, the derived `==`, for a struct or enum that is not declared
+// `linear` and declares no `eql` of its own (whether its parts are comparable is the use's
+// question, T0006); `deinit`, the derived release (4.9), for a type declared `linear` that
+// declares no `deinit` and is not `@linear(manual)`.  The installed compiler derives no `hash`
+// and no `cmp`.
+//
+// The release method is the one marked `@release` (a second is L0205), else a method named
+// `deinit`, written or derived.  The marks: `linear` as declared; `send` and `sync` from the
+// attributes; `interior_mut`, `owns_pointee` and `counted` from a standard-library type's
+// constants `INTERIOR_MUT`, `OWNS_POINTEE` and `COUNTED` written `= true` (the rows of
+// `sema.builtin.items` with kind `TypeMark`); `own_eql` when the type declares `eql`.
+//
+// Method families wait for the expansion of their set.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import base.sym.Sym
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import index.entry.Entry
+import sema.builtin.items.LangItem
+import sema.builtin.items.type_mark
+import sema.decl.attrs.Said
+import sema.decl.attrs.in_std
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.queries.type_of_decl.MemberKind
+import sema.queries.type_of_decl.MemberRow
+import sema.query.db.Db
+import std.testing.expect
+import syntax.tree.Node
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+import types.facts.Marks
+import types.key.NominalKind
+
+/// A type's members, release method and marks.
+pub const Table = struct {
+    /// In session memory.
+    pub rows: []MemberRow,
+    pub release: ?DeclId,
+    pub marks: Marks,
+}
+
+/// The member table of the type `written` declares, of kind `kind`.
+pub fn member_table(
+    db: &Db(Host),
+    written: &Written,
+    kind: NominalKind,
+    is_linear: bool,
+    said: Said,
+    out: &mut Buf,
+) Stop!Table {
+    var rows = List(MemberRow).init(db.keep())
+    errdefer rows.deinit()
+    var marks = Marks.PLAIN
+    marks.is_linear = is_linear
+    marks.send = said.send
+    marks.sync = said.sync
+    var release = written_rows(db, written, &mut rows, &mut marks, out)?
+    let host = db.host()
+    let eql = host.symbols.intern("eql")?
+    let deinit = host.symbols.intern("deinit")?
+    marks.own_eql = named(rows.as_slice(), eql) is Some(_)
+    if (kind == .Struct or kind == .Enum) and not is_linear and not marks.own_eql {
+        rows.push(derived(db, written, eql)?)?
+    }
+    if release is None { release = named(rows.as_slice(), deinit) }
+    if is_linear and not said.manual and release is None {
+        let row = derived(db, written, deinit)?
+        release = Some(row.decl)
+        rows.push(row)?
+    }
+    Ok(Table { rows: rows.leak(), release, marks })
+}
+
+// The rows of the members written in the body, the marks their constants set, and the method
+// marked `@release`.
+fn written_rows(
+    db: &Db(Host),
+    written: &Written,
+    rows: &mut List(MemberRow),
+    marks: &mut Marks,
+    out: &mut Buf,
+) Stop!?DeclId {
+    var release: ?DeclId = None
+    let Some((body, _)) = written.body() else { return Ok(None) }
+    for entry in written.index.entries() {
+        if entry.body != Some(body) or entry.duplicate { continue }
+        let row = row_of(db, written, &entry)?
+        if row.kind == .Const { mark(db, written, &entry, marks) }
+        if row.kind == .Method and is_release(written, &entry) {
+            if release is Some(_) {
+                second_release(db, written, &entry, out)
+            } else {
+                release = Some(row.decl)
+            }
+        }
+        rows.push(row)?
+    }
+    Ok(release)
+}
+
+// The row of a written member.
+fn row_of(db: &Db(Host), written: &Written, entry: &Entry) Stop!MemberRow {
+    let host = db.host()
+    let decl = host.decls.intern(host.symbols, Some(written.decl), entry.segment)?
+    let node = member_node(written, entry) ?? return Err(db.ctx().bug("a member without syntax"))
+    let kind: MemberKind = match entry.kind {
+        .Fn => function_kind(written, node),
+        .Const => const_kind(written, node),
+        .Family => return Err(db.ctx().unimplemented("the methods of a method family")),
+        .ExternFn | .Test | .Bench | .Fuzz | .Closure | .LocalConst | .TypeBody => {
+            return Err(db.ctx().bug("a member of a type body of another kind"))
+        },
+    }
+    Ok(MemberRow { name: entry.segment.name, kind, decl, vis: entry.vis, derived: false })
+}
+
+// The declaration node of a member entry, under its attributes.
+fn member_node(written: &Written, entry: &Entry) ?Node {
+    written.syn().node_in_item(entry.item, entry.outer)
+}
+
+// `Method`, `Macro` or `Function`, by the first parameter.
+fn function_kind(written: &Written, node: Node) MemberKind {
+    let syn = written.syn()
+    let Some(view) = FnView.from(syn, Decl.from(syn, node).core) else { return .Function }
+    let Some(params) = view.params() else { return .Function }
+    var each = params.iter()
+    let Some(first) = each.next() else { return .Function }
+    let Some(param) = ParamView.from(syn, Decl.from(syn, first).core) else { return .Function }
+    if syn.token_text(param.name()) != "self" { return .Function }
+    if param.is_comptime() { .Macro } else { .Method }
+}
+
+// `Type` for a constant whose value is a type expression or whose type is `type`; `Const`.
+fn const_kind(written: &Written, node: Node) MemberKind {
+    let syn = written.syn()
+    let Some(view) = ConstView.from(syn, Decl.from(syn, node).core) else { return .Const }
+    if view.ty() is Some(ty) and syn.kind(ty) == .TypeType { return .Type }
+    let Some(value) = view.value() else { return .Const }
+    match syn.kind(Decl.from(syn, value).core) {
+        .StructType | .EnumType | .UnionType | .InterfaceType | .Distinct => .Type,
+        _ => .Const,
+    }
+}
+
+// True when the member is marked `@release`.
+fn is_release(written: &Written, entry: &Entry) bool {
+    let Some(node) = member_node(written, entry) else { return false }
+    var attrs = Decl.from(written.syn(), node).attrs()
+    while attrs.next() is Some(view) { if view.name() == "@release" { return true } }
+    false
+}
+
+// L0205: a second `@release` method.
+fn second_release(db: &Db(Host), written: &Written, entry: &Entry, out: &mut Buf) void {
+    let Some(node) = member_node(written, entry) else { return }
+    var attrs = Decl.from(written.syn(), node).attrs()
+    var at = node
+    while attrs.next() is Some(view) { if view.name() == "@release" { at = view.node } }
+    var b = Builder.init(
+        db.ctx().alloc(),
+        Code.DeferLetNoRelease,
+        written.at(at),
+        "second `@release`",
+        "a type has at most one `@release` method",
+    )
+    b.help("keep `@release` on the one method `defer let x = e` should call")
+    out.report(b.finish())
+}
+
+// Sets the mark a standard-library constant `NAME: bool = true` states.
+fn mark(db: &Db(Host), written: &Written, entry: &Entry, marks: &mut Marks) void {
+    let host = db.host()
+    let Some(item) = type_mark(host.symbols.text(entry.segment.name)) else { return }
+    if not in_std(host, written.decl) { return }
+    let Some(node) = member_node(written, entry) else { return }
+    let syn = written.syn()
+    let Some(view) = ConstView.from(syn, Decl.from(syn, node).core) else { return }
+    let Some(value) = view.value() else { return }
+    if syn.kind(value) != .BoolLit or syn.token_text(syn.main_token(value)) != "true" { return }
+    match item {
+        .MarkInteriorMut => { marks.interior_mut = true },
+        .MarkOwnsPointee => { marks.owns_pointee = true },
+        .MarkCounted => { marks.counted = true },
+        _ => {},
+    }
+}
+
+// The declaration of the written member named `name`.
+fn named(rows: []MemberRow, name: Sym) ?DeclId {
+    for row in rows { if row.name == name and not row.derived { return Some(row.decl) } }
+    None
+}
+
+// The derived method `name` of the type.
+fn derived(db: &Db(Host), written: &Written, name: Sym) Stop!MemberRow {
+    let host = db.host()
+    let decl = host.decls.intern(host.symbols, Some(written.decl), Segment.item(name))?
+    Ok(MemberRow { name, kind: .Method, decl, vis: .Pub, derived: true })
+}
+
+test "the marks' constants are the rows of sema.builtin.items" {
+    expect type_mark("INTERIOR_MUT") == Some(LangItem.MarkInteriorMut)
+    expect type_mark("OWNS_POINTEE") == Some(LangItem.MarkOwnsPointee)
+    expect type_mark("COUNTED") == Some(LangItem.MarkCounted)
+}

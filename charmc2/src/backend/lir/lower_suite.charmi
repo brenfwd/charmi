@@ -1,0 +1,276 @@
+// backend.lir.lower_suite: the tests of the lowering from CIR.
+//
+// Exports, each imported by name (`import backend.lir.lower_suite.answered`): `FIXTURES`,
+// `name_program`, `answered`; the kit of these tests, for `backend.crossrun` and the bench alone.
+//
+// Every CIR fixture of the repository is lowered function by function: those of `cir/`,
+// `analysis/` and `interp/`.  A function the CIR verifier refuses for code generation (a call of a
+// compile-time declaration, a type without a layout, a function that breaks a rule on purpose)
+// is not lowered; every other one must lower and pass the LIR verifier.  The obligations are
+// all left to a trap, so that every check is lowered; every deferred group runs.  `backend.crossrun.runs` runs the `run` lines of the interpreter's
+// fixtures on the lowered code.
+
+import backend.lir.caps.Capabilities
+import backend.lir.function.Function
+import backend.lir.lower.Env
+import backend.lir.lower.Named
+import backend.lir.lower.Names
+import backend.lir.lower.lower
+import backend.lir.lower.push_decimal
+import backend.lir.text.Printer
+import backend.lir.verify.Violation
+import backend.lir.verify.verify
+import base.ctx.Ctx
+import base.stop.Stop
+import base.store.Store
+import cir.func.Function as CirFunction
+import cir.parse.parse
+import cir.program.Program
+import cir.program.Symbol
+import cir.program.needs
+import cir.side.Defers
+import cir.side.Proofs
+import cir.types.Types
+import cir.verify.Mode
+import cir.verify.verify_program
+import std.testing
+import targets.target.Target
+import types.classify
+import types.facts.Nominals
+import types.key.CallConv
+import types.key.ValueId
+import types.kit.Kit
+import types.layout.Layouts
+import types.mangle.Mangler
+
+/// The CIR fixtures of the repository, with their names for a failure's message.
+pub const FIXTURES: [_]([]u8, []u8) = [
+    ("cir/kinds", @embed_file("../../cir/fixtures/kinds.cir")),
+    ("cir/obligations", @embed_file("../../cir/fixtures/obligations.cir")),
+    ("cir/defers", @embed_file("../../cir/fixtures/defers.cir")),
+    ("cir/notes", @embed_file("../../cir/fixtures/notes.cir")),
+    ("cir/example", @embed_file("../../cir/fixtures/example.cir")),
+    ("cir/twins", @embed_file("../../cir/fixtures/twins.cir")),
+    ("cir/variadic", @embed_file("../../cir/fixtures/variadic.cir")),
+    ("cir/facts", @embed_file("../../cir/fixtures/facts.cir")),
+    ("cir/loose", @embed_file("../../cir/fixtures/loose.cir")),
+    ("cir/sizes", @embed_file("../../cir/fixtures/sizes.cir")),
+    ("cir/broken", @embed_file("../../cir/fixtures/broken.cir")),
+    ("cir/kinds.bare", @embed_file("../../cir/fixtures/kinds.bare.cir")),
+    ("cir/loose.printed", @embed_file("../../cir/fixtures/loose.printed.cir")),
+    ("cir/obligations.bare", @embed_file("../../cir/fixtures/obligations.bare.cir")),
+    ("cir/mistyped", @embed_file("../../cir/fixtures/mistyped.cir")),
+    ("analysis/borrow_calls", @embed_file("../../analysis/borrow/fixtures/calls.cir")),
+    ("analysis/borrow_modular", @embed_file("../../analysis/borrow/fixtures/modular.cir")),
+    ("analysis/borrow_rules", @embed_file("../../analysis/borrow/fixtures/rules.cir")),
+    ("analysis/borrow_views", @embed_file("../../analysis/borrow/fixtures/views.cir")),
+    ("analysis/ranges_calls", @embed_file("../../analysis/ranges/fixtures/calls.cir")),
+    ("analysis/ranges_chapter5", @embed_file("../../analysis/ranges/fixtures/chapter5.cir")),
+    ("analysis/ranges_corpus", @embed_file("../../analysis/ranges/fixtures/corpus.cir")),
+    ("analysis/ranges_rules", @embed_file("../../analysis/ranges/fixtures/rules.cir")),
+    ("analysis/dataflow", @embed_file("../../analysis/flow/fixtures/dataflow.cir")),
+    ("analysis/graphs", @embed_file("../../analysis/flow/fixtures/graphs.cir")),
+    ("analysis/places", @embed_file("../../analysis/flow/fixtures/places.cir")),
+    ("analysis/linear_defers", @embed_file("../../analysis/linearity/fixtures/defers.cir")),
+    ("analysis/rules", @embed_file("../../analysis/linearity/fixtures/rules.cir")),
+    ("interp/ints", @embed_file("../../interp/fixtures/ints.cir")),
+    ("interp/memory", @embed_file("../../interp/fixtures/memory.cir")),
+    ("interp/enums", @embed_file("../../interp/fixtures/enums.cir")),
+    ("interp/views", @embed_file("../../interp/fixtures/views.cir")),
+    ("interp/vectors", @embed_file("../../interp/fixtures/vectors.cir")),
+    ("interp/templates", @embed_file("../../interp/fixtures/templates.cir")),
+    ("interp/spin", @embed_file("../../interp/fixtures/spin.cir")),
+]
+
+/// Names every function, frozen object and method table of `program` as a driver would: a
+/// function by `types.mangle`, foreign when it is a declared C function; a frozen object by its
+/// mangled name; a table `vtable.N` by its number in the program.  Each frozen object is also
+/// appended to `frozen`, once.
+pub fn name_program(
+    ctx: &Ctx,
+    kit: &Kit,
+    program: &Program,
+    types: &Types,
+    names: &mut Names,
+    frozen: &mut List(ValueId),
+) Stop!void {
+    let mangler = Mangler.init(ctx, &kit.pool, &kit.decls)
+    defer var text = List(u8).init(ctx.alloc())
+    for index in 0..program.function_count() {
+        let function = program.function(index) ?? break
+        name_function(ctx, kit, &mangler, function.name, &mut text, names)?
+        defer var symbols = List(Symbol).init(ctx.alloc())
+        needs(ctx, function, types, &mut symbols)?
+        for symbol in symbols.as_slice() {
+            match symbol {
+                .Function(value) => name_function(ctx, kit, &mangler, value, &mut text, names)?,
+                .Frozen(value) => {
+                    if names.frozen(value) is Some(_) { continue }
+                    frozen.push(value)?
+                    text.clear()
+                    mangler.write_frozen(&mut text, value)?
+                    names.add_frozen(value, ctx.symbols.intern(text.as_slice())?)?
+                },
+                .VTable(_, _) => {},
+            }
+        }
+    }
+    for index in 0..program.vtable_count() {
+        let table = program.vtable(index) ?? break
+        text.clear()
+        text.extend_from_slice("vtable.")?
+        push_decimal(&mut text, index as u64)?
+        names.add_table(table.iface, table.concrete, ctx.symbols.intern(text.as_slice())?)?
+        for method in table.methods { name_function(ctx, kit, &mangler, method, &mut text, names)? }
+    }
+    Ok()
+}
+
+fn name_function(
+    ctx: &Ctx,
+    kit: &Kit,
+    mangler: &Mangler,
+    function: ValueId,
+    text: &mut List(u8),
+    names: &mut Names,
+) Stop!void {
+    if names.function(function) is Some(_) { return Ok() }
+    let .Fn(value) = kit.pool.value_key(function) else { return Ok() }
+    text.clear()
+    mangler.write_fn(text, value.target)?
+    var foreign = false
+    if kit.pool.type_key(value.ty) is .Fn(key) { foreign = key.conv == CallConv.C }
+    let named = Named {
+        name: ctx.symbols.intern(text.as_slice())?,
+        linkage: if foreign { .Foreign } else { .Program },
+    }
+    names.add_function(function, named)
+}
+
+/// What lowering a fixture gave.
+pub(package) const Count = struct {
+    /// Functions lowered and verified.
+    pub lowered: usize,
+    /// Functions the CIR verifier refuses for code generation.
+    pub refused: usize,
+}
+
+/// Lowers every function of the fixture `text` the CIR verifier accepts for code generation,
+/// and verifies what it gives.  A function that does not lower or verify fails the test, naming
+/// the fixture and the function's number.
+pub(package) fn lower_fixture(alloc: Allocator, name: []u8, text: []u8) !Count {
+    defer var kit = Kit.init(alloc)?
+    let reading = kit.ctx()
+    let read_result = parse(&reading, &kit.pool, &kit.decls, text)
+    _ = reading.finish()
+    defer var parsed = match read_result {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            _ = fail(alloc, name, 0, "does not read")?
+            return Err(error.Refused)
+        },
+    }
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var names = Names.init(alloc)
+    defer var frozen = List(ValueId).init(alloc)
+    name_program(&ctx, &kit, &parsed.program, &types, &mut names, &mut frozen)?
+    let env = Env { types: &types, layouts: &layouts, names: &names }
+    defer var broken = verify_program(&ctx, &parsed.program, &types, Mode.CodeGeneration(&layouts))?
+    var count = Count { lowered: 0, refused: 0 }
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? break
+        var refused = false
+        for found in broken.as_slice() { refused = refused or found.function == index }
+        if refused {
+            count.refused += 1
+            continue
+        }
+        defer var proofs = answered(alloc, function, true)?
+        defer var defers = Defers.init(alloc, function, .Run)?
+        // A job of its own, so that a stop names its reason.
+        let job = kit.ctx()
+        let lowered = lower(&job, &env, function, &proofs, &defers)
+        let stopped = job.finish()
+        defer var result = match lowered {
+            Ok(result) => result,
+            Err(_) => {
+                let reason = if stopped is Some(why) { why.what } else { "stopped" }
+                return fail(alloc, name, index, reason)
+            },
+        }
+        defer var violations = verify(&ctx, &result.function, Capabilities.all())?
+        if violations.get(0) is Some(first) {
+            defer var shown = List(u8).init(alloc)
+            show_violation(&ctx, &kit, first, &result.function, &mut shown)?
+            return fail(alloc, name, index, shown.as_slice())
+        }
+        count.lowered += 1
+    }
+    Ok(count)
+}
+
+// `breaks rule R at instruction I of`, then `function` printed.
+fn show_violation(
+    ctx: &Ctx,
+    kit: &Kit,
+    first: &Violation,
+    function: &Function,
+    out: &mut List(u8),
+) Stop!void {
+    out.extend_from_slice("breaks rule ")?
+    push_decimal(out, first.rule as u64)?
+    if first.inst is Some(at) {
+        out.extend_from_slice(" at instruction ")?
+        push_decimal(out, at.raw() as u64)?
+    }
+    out.extend_from_slice(" of\n")?
+    Printer.init(ctx, &kit.pool, &kit.decls).write_function(out, function)
+}
+
+/// Fails the test with `fixture function N: what`.
+pub(package) fn fail(alloc: Allocator, name: []u8, index: usize, what: []u8) !Count {
+    defer var message = List(u8).init(alloc)
+    message.extend_from_slice(name)?
+    message.extend_from_slice(" function ")?
+    push_decimal(&mut message, index as u64)?
+    message.extend_from_slice(": ")?
+    message.extend_from_slice(what)?
+    testing.expect_eq([]u8, "", message.as_slice())?
+    Err(error.Refused)
+}
+
+/// The answers to the obligations of `function`.  `every`: each is left to a trap, so that the
+/// lowering checks all of them; else those of a program without `@no_trap`, where an overflow
+/// traps and every other obligation is proven.
+pub fn answered(alloc: Allocator, function: &CirFunction, every: bool) Stop!Proofs {
+    var proofs = Proofs.init(alloc, function, .Proven)?
+    for id in function.obligations().iter() {
+        if every or function.obligation(id).kind == .Overflow { proofs.set(id, .Traps) }
+    }
+    Ok(proofs)
+}
+
+test "every function of every CIR fixture that code generation accepts lowers and verifies" (
+    alloc: Allocator,
+) {
+    var lowered: usize = 0
+    var refused: usize = 0
+    for (name, text) in &FIXTURES {
+        let count = lower_fixture(alloc, name, text)?
+        lowered += count.lowered
+        refused += count.refused
+    }
+    // The functions code generation refuses: those of `broken.cir`, `mistyped.cir` and `sizes.cir`, the ones that
+    // call compile-time declarations, and the interpreter's that call the host.
+    defer var shown = List(u8).init(alloc)
+    push_decimal(&mut shown, lowered as u64)?
+    shown.extend_from_slice(" lowered, ")?
+    push_decimal(&mut shown, refused as u64)?
+    shown.extend_from_slice(" refused")?
+    testing.expect_eq([]u8, "278 lowered, 65 refused", shown.as_slice())?
+}

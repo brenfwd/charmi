@@ -1,0 +1,278 @@
+// sema.resolve.lookup: the `lookup` query, what a name that is not a local means in a module.
+//
+// Exports, each imported by name (`import sema.resolve.lookup.lookup`): `lookup`, `is_module`.
+//
+// The order (spec 7.3), the first step that knows the name wins:
+//
+//   1. an item of the module (`module_items`), declared anywhere in it;
+//   2. a named import (`import a.b`, `import a.b as x`, `import a.b.Item`): a module, or an item
+//      that must be visible from the module (else `NotVisible` with it as the candidate);
+//   3. `Some`, `None`, `Ok`, `Err`: the built-in variants (a glob import does not hide them);
+//   4. the glob imports (`import a.b.*`, a module's visible items; `import a.*`, a package's
+//      modules by short name): one declaration, or `Ambiguous` with every one by path order;
+//   5. the prelude (7.5), the `std` item a prelude name stands for (`testing` only in a module
+//      with a `test` block), when the standard library is part of the build;
+//   6. the built-in type names that need no import (`Vector`, `Range`, ..);
+//   7. nothing: `Missing`.
+//
+// The primitive type names (`i32`, `bool`, ..) never reach this query: no item or import can
+// have one, so the caller answers them after the locals.  The names of a macro's `quote` are
+// asked in the macro's module (the key's module is the caller's choice, by the token's hygiene
+// mark); the rest are asked in the module that writes them.
+//
+// What it reads: `module_items` of the module, of each glob import's module, and of the
+// prelude's `std` module when step 5 is reached; `module_index` to tell a module from a
+// directory.  Never a head or a body, so an edit inside a function leaves every lookup green.
+// Whether a `pub(test)` item may be used is the use site's question (`visible`): it is found
+// here like any other.  The help of a name that has no meaning (did you mean, import this) is
+// made only when it is reported (`sema.resolve.report`), so a probe that finds nothing (a
+// pattern name that may be a constant) costs no more than the steps above.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.decl.SegmentKind
+import base.stop.Stop
+import base.stop.fatal_bug
+import index.entry.Vis
+import sema.builtin.index.RowId
+import sema.builtin.index.Table
+import sema.builtin.prelude.BUILTIN_TYPES
+import sema.builtin.prelude.BUILTIN_VARIANTS
+import sema.builtin.prelude.PRELUDE
+import sema.builtin.prelude.PreludeRow
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.lookup.Meaning
+import sema.queries.lookup.Named
+import sema.queries.module_index.ModuleIndex
+import sema.queries.module_items.Import
+import sema.queries.module_items.Items
+import sema.queries.module_items.ModuleItems
+import sema.query.db.Db
+import sema.resolve.visible.Access
+import sema.resolve.visible.UseSite
+import sema.resolve.visible.visible
+import sema.tt.ids.BuiltinId
+import std.mem
+
+/// The meaning of a non-local name in a module: the compute function of `Lookup`.
+pub fn lookup(db: &Db(Host), key: &Named) Stop!Meaning {
+    let items = db.get(ModuleItems, DeclKey.from(key.scope))?
+    for named in items.names { if named.name == key.name { return Ok(.Decl(named.decl)) } }
+    if named_import(db, key, items)? is Some(meaning) { return Ok(meaning) }
+    let text = db.host().symbols.text(key.name)
+    if row_named(BUILTIN_VARIANTS[..], text) is Some(row) {
+        return Ok(.Builtin(builtin_id(.Variant, row)))
+    }
+    if glob_imports(db, key, items)? is Some(meaning) { return Ok(meaning) }
+    if prelude(db, key, items, text)? is Some(meaning) { return Ok(meaning) }
+    for i in 0..BUILTIN_TYPES.len {
+        if BUILTIN_TYPES[i].name == text { return Ok(.Builtin(builtin_id(.BuiltinType, i))) }
+    }
+    Ok(.None(.Missing, &[]))
+}
+
+/// Whether `decl` is a module of the build (not a package directory, not an item).
+pub fn is_module(db: &Db(Host), decl: DeclId) Stop!bool {
+    Ok(*db.get(ModuleIndex, DeclKey.from(decl))? is Some(_))
+}
+
+// Step 2: the import that binds the name, if one does.
+fn named_import(db: &Db(Host), key: &Named, items: &Items) Stop!?Meaning {
+    for each in items.imports {
+        if each.binds != Some(key.name) { continue }
+        if is_module(db, each.target)? { return Ok(Some(.Module(each.target))) }
+        let site = UseSite { module: key.scope, test: true }
+        return Ok(
+            Some(
+                match item_access(db, each.target, &site)? {
+                    .Allowed | .TestOnly => .Decl(each.target),
+                    .Private => .None(.NotVisible, one(db, each.target)?),
+                },
+            ),
+        )
+    }
+    Ok(None)
+}
+
+// Whether the item `decl` of another module may be named from `site`; an item its module does
+// not declare is allowed here and reported where it is used.
+fn item_access(db: &Db(Host), decl: DeclId, site: &UseSite) Stop!Access {
+    let host = db.host()
+    let Some(owner) = host.decls.parent(decl) else { return Ok(.Allowed) }
+    let vis = declared_vis(db, owner, decl)? ?? return Ok(.Allowed)
+    Ok(visible(host, vis, owner, site))
+}
+
+// The visibility a module's item is declared with; `None` when the module does not declare it.
+fn declared_vis(db: &Db(Host), module: DeclId, decl: DeclId) Stop!?Vis {
+    let items = db.get(ModuleItems, DeclKey.from(module))?
+    for named in items.names { if named.decl == decl { return Ok(Some(named.vis)) } }
+    Ok(None)
+}
+
+// Step 4: what the glob imports bring under the name.
+fn glob_imports(db: &Db(Host), key: &Named, items: &Items) Stop!?Meaning {
+    var found = List(Found).init(db.ctx().alloc())
+    defer found.deinit()
+    for each in items.imports {
+        if each.binds is Some(_) { continue }
+        if glob_brings(db, key, &each)? is Some(one) and not contains(found.as_slice(), one.decl) {
+            found.push(one)?
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => {
+            let Some(one) = found.get(0) else { return Ok(None) }
+            Ok(Some(one.meaning()))
+        },
+        _ => Ok(Some(.None(.Ambiguous, by_path(db, found.as_slice())?))),
+    }
+}
+
+// What one glob import brings under the name, if anything.
+fn glob_brings(db: &Db(Host), key: &Named, each: &Import) Stop!?Found {
+    if not is_module(db, each.target)? {
+        let host = db.host()
+        let child = host.decls.intern(host.symbols, Some(each.target), Segment.module(key.name))?
+        return Ok(
+            if is_module(db, child)? {
+                Some(Found { decl: child, module: true })
+            } else {
+                None
+            },
+        )
+    }
+    let site = UseSite { module: key.scope, test: true }
+    let items = db.get(ModuleItems, DeclKey.from(each.target))?
+    for named in items.names {
+        if named.name != key.name { continue }
+        if visible(db.host(), named.vis, each.target, &site) == .Private { return Ok(None) }
+        return Ok(Some(Found { decl: named.decl, module: false }))
+    }
+    Ok(None)
+}
+
+// Step 5: the `std` item a prelude name stands for.
+fn prelude(db: &Db(Host), key: &Named, items: &Items, text: []u8) Stop!?Meaning {
+    for i in 0..PRELUDE.len {
+        let row = &PRELUDE[i]
+        if row.name != text { continue }
+        if row.test_only and not has_tests(db.host(), items) { return Ok(None) }
+        return prelude_target(db, row)
+    }
+    Ok(None)
+}
+
+// The declaration a prelude row names, when its `std` module is part of the build.
+fn prelude_target(db: &Db(Host), row: &PreludeRow) Stop!?Meaning {
+    let host = db.host()
+    var module = host.decls.intern(host.symbols, None, Segment.root(host.symbols.intern("std")?))?
+    var rest = row.module
+    while rest.len > 0 {
+        let (part, after) = first_part(rest)
+        let segment = Segment.module(host.symbols.intern(part)?)
+        module = host.decls.intern(host.symbols, Some(module), segment)?
+        rest = after
+    }
+    if not is_module(db, module)? { return Ok(None) }
+    if row.item.len == 0 { return Ok(Some(.Module(module))) }
+    let name = host.symbols.intern(row.item)?
+    let items = db.get(ModuleItems, DeclKey.from(module))?
+    for named in items.names { if named.name == name { return Ok(Some(.Decl(named.decl))) } }
+    Ok(None)
+}
+
+// The first `/`-separated part of a module path below `std/`, and what follows the `/`.
+fn first_part(path: []u8) ([]u8, []u8) {
+    for (i, byte) in path.enumerate() {
+        if byte == b'/' { return (path[..i], path[(i + 1)..]) }
+    }
+    (path, "")
+}
+
+// Whether a module has a `test` block.
+fn has_tests(host: &Host, items: &Items) bool {
+    for decl in items.unnamed {
+        let segment = host.decls.segment(decl)
+        if segment.kind == SegmentKind.Unnamed and host.symbols.text(segment.name) == "test" {
+            return true
+        }
+    }
+    false
+}
+
+// A declaration a glob import brings: an item, or a module of a package glob.
+const Found = struct {
+    decl: DeclId,
+    module: bool,
+
+    fn meaning(self: &Found) Meaning {
+        if self.module { .Module(self.decl) } else { .Decl(self.decl) }
+    }
+}
+
+fn contains(found: []Found, decl: DeclId) bool {
+    for each in found { if each.decl == decl { return true } }
+    false
+}
+
+// The declarations of `found` in path order, in session memory.
+fn by_path(db: &Db(Host), found: []Found) Stop![]DeclId {
+    var decls = List(DeclId).init(db.keep())
+    errdefer decls.deinit()
+    for each in found { decls.push(each.decl)? }
+    sort_by_path(db.host(), db.ctx().alloc(), decls.as_mut_slice())?
+    Ok(decls.leak())
+}
+
+// The one candidate `decl`, in session memory.
+fn one(db: &Db(Host), decl: DeclId) Stop![]DeclId {
+    var decls = List(DeclId).init(db.keep())
+    errdefer decls.deinit()
+    decls.push(decl)?
+    Ok(decls.leak())
+}
+
+/// Sorts declarations by the text of their paths (an insertion sort: a handful of candidates).
+pub fn sort_by_path(host: &Host, alloc: Allocator, decls: []mut DeclId) Stop!void {
+    for i in 1..decls.len {
+        var j = i
+        while j > 0 and path_before(host, alloc, decls, j)? {
+            decls.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    Ok()
+}
+
+// Whether `decls[j]`'s path comes before `decls[j - 1]`'s.
+fn path_before(host: &Host, alloc: Allocator, decls: []DeclId, j: usize) Stop!bool {
+    let Some(a) = decls.get(j) else { return Ok(false) }
+    let Some(b) = decls.get(j - 1) else { return Ok(false) }
+    Ok(path_order(host, alloc, *a, *b)? == .Less)
+}
+
+/// The order of two declarations by the text of their paths.
+pub fn path_order(host: &Host, alloc: Allocator, a: DeclId, b: DeclId) Stop!mem.Order {
+    var first = List(u8).init(alloc)
+    defer first.deinit()
+    var second = List(u8).init(alloc)
+    defer second.deinit()
+    host.decls.write_path(a, host.symbols, &mut first)?
+    host.decls.write_path(b, host.symbols, &mut second)?
+    Ok(mem.compare(u8, first.as_slice(), second.as_slice()))
+}
+
+// The row of `text` in a table of names.
+fn row_named(names: [][]u8, text: []u8) ?usize {
+    for (i, name) in names.enumerate() { if name == text { return Some(i) } }
+    None
+}
+
+// The id of row `row` of `table`.
+fn builtin_id(table: Table, row: usize) BuiltinId {
+    let raw = RowId { table, row: row.truncate(u16) }.raw()
+    BuiltinId.try_from(raw) ?? fatal_bug("a row id is never the niche")
+}

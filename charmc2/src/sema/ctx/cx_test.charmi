@@ -1,0 +1,441 @@
+// sema.ctx.cx_test: a check driven by a stand-in checker over a session in miniature.
+//
+// The stand-in (`Fake`) knows three syntax kinds: a parenthesis checks its inside, a name reads
+// its local, `true` is a `bool` that only fits where nothing else is expected.  Its `convert`
+// counts a node id down to 0, one nested step per unit, which is how the recursion guard is
+// driven past many stack segments.
+
+import base.ctx.Scratch
+import base.decl.DeclId
+import base.id.Run
+import base.stop.Stop
+import base.store.Store
+import jobs.pool.Config
+import jobs.pool.Pool
+import sema.ctx.cx.CHECK_STACK
+import sema.ctx.cx.Checker
+import sema.ctx.cx.Cx
+import sema.ctx.cx.Evaluated
+import sema.ctx.cx.Evaluator
+import sema.ctx.cx.Expansion
+import sema.ctx.cx.Finished
+import sema.ctx.cx.Parts
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.ctx.expect.From
+import sema.ctx.expect.Why
+import sema.ctx.frames.BodyFrame
+import sema.queries.error_set.ErrorMember
+import sema.queries.host.Host
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.Source
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.OWN_SOURCE
+import sema.tt.node.Load
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import sema.tt.tree.Tree
+import std.testing
+import std.time
+import syntax.tree.Node
+import targets.arch.Platform
+import targets.target.Target
+import types.classify.Types
+import types.display.Display
+import types.display.SiteTable
+import types.facts.Table
+import types.key.BOOL
+import types.key.I32
+import types.key.ValueId
+import types.kit.Kit
+import types.layout.Layouts
+
+const TEXT: []u8 = "fn f(a: i32) i32 {\n    let b = a\n    (((b)))\n}\n\nfn g() bool { true }\n"
+
+// The checker the tests plug in.
+const Fake = struct {
+    fn value(self: &Self, @noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+        _ = self
+        let syntax = cx.source().syntax
+        match syntax.kind(at) {
+            .Paren => cx.value(syntax.child(at, 0) ?? return cx.error_node(at), want),
+            .Name => read(cx, at),
+            .BoolLit => {
+                if want.ty is Some(ty) and ty != BOOL { return cx.mismatch(at, BOOL, want) }
+                cx.error_node(at)
+            },
+            _ => Err(cx.unimplemented("a syntax kind the stand-in checker does not know")),
+        }
+    }
+
+    fn place(self: &Self, @noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
+        _ = self
+        _ = access
+        _ = at
+        Err(cx.unimplemented("places in the stand-in checker"))
+    }
+
+    fn block(self: &Self, @noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+        _ = self
+        cx.value(at, want)
+    }
+
+    fn convert(self: &Self, @noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!NodeId {
+        _ = self
+        if node.raw() == 0 { return Ok(node) }
+        cx.convert(NodeId.try_from(node.raw() - 1) ?? return Err(.Bug), want)
+    }
+}
+
+// The local a name reads, loaded.
+fn read(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let Some(.Local(local)) = cx.binding(at) else { return cx.error_node(at) }
+    let ty = cx.tree().local(local).ty
+    let place = cx.node(ty, at, .Local(local))?
+    cx.node(ty, at, .Load(Load { place, mode: .Copy }))
+}
+
+// The evaluator the tests plug in: every region is the value it was given.
+const Constant = struct {
+    value: ValueId,
+
+    fn eval(self: &Self, @noescape cx: &mut Cx, tree: Tree) Stop!Evaluated {
+        _ = cx
+        tree.deinit()
+        Ok(.Value(self.value))
+    }
+}
+
+const FAKE = Fake {}
+
+// How deep the stand-in's `convert` nests: across many stack segments.
+const DEPTH: u32 = 10_000
+
+// The nodes of the current source's item that `wanted` accepts, in order.
+fn nodes_where(
+    @noescape cx: &Cx,
+    wanted: fn(@noescape &Cx, Node) bool,
+    out: &mut List(Node),
+) Stop!void {
+    let source = cx.source()
+    var offset: u32 = 0
+    while source.syntax.node_in_item(source.item, offset) is Some(node) {
+        if wanted(cx, node) { out.push(node)? }
+        offset += 1
+    }
+    Ok()
+}
+
+// The `n`th node that `wanted` accepts.
+fn nth(@noescape cx: &Cx, wanted: fn(@noescape &Cx, Node) bool, n: usize) Stop!Node {
+    var found = List(Node).init(cx.scratch())
+    defer found.deinit()
+    nodes_where(cx, wanted, &mut found)?
+    Ok(*(found.get(n) ?? return Err(cx.ctx().bug("no such node"))))
+}
+
+// A node that declares a local.
+fn declares(cx: &Cx, at: Node) bool { cx.declared(at) is Some(_) }
+
+// A name that refers to a local.
+fn uses(cx: &Cx, at: Node) bool { cx.local_of(at) is Some(_) }
+
+// The outermost of three nested parentheses.
+fn paren3(cx: &Cx, at: Node) bool {
+    let syntax = cx.source().syntax
+    var inner = at
+    for _ in 0..3 {
+        if syntax.kind(inner) != .Paren { return false }
+        inner = syntax.child(inner, 0) ?? return false
+    }
+    true
+}
+
+// A `true`.
+fn bool_literal(cx: &Cx, at: Node) bool { cx.source().syntax.kind(at) == .BoolLit }
+
+// A local of the tree named like the index's local of the name at `at`, bound to it.
+fn declare(@noescape cx: &mut Cx, at: Node) Stop!LocalId {
+    let Some(index_local) = cx.declared(at) else { return Err(cx.ctx().bug("no local declared")) }
+    let name = cx.source().scopes.local(index_local).name
+    let local = cx.local(Local {
+        name: Some(name),
+        ty: I32,
+        syntax: None,
+        source: OWN_SOURCE,
+        kind: .Named,
+        mutable: false,
+    })?
+    cx.bind(index_local, .Local(local))?
+    Ok(local)
+}
+
+// A body whose root is `root`.
+fn body_of(root: NodeId) Body {
+    Body { name: ValueId.MIN, params: Run(LocalId).empty(), result: I32, root, closure: None }
+}
+
+// What one scenario saw.
+const Seen = struct {
+    reads_local: bool,
+    finished_with_tree: bool,
+    failed: bool,
+    diagnostics: usize,
+    says_both_types: bool,
+    deep: bool,
+    regions: (bool, bool, bool),
+    accounting: (usize, usize),
+    loops: bool,
+    g_failed: bool,
+    at_call: bool,
+
+    fn init() Seen {
+        Seen {
+            reads_local: false,
+            finished_with_tree: false,
+            failed: false,
+            diagnostics: 0,
+            says_both_types: false,
+            deep: false,
+            regions: (false, false, false),
+            accounting: (0, 0),
+            loops: false,
+            g_failed: false,
+            at_call: false,
+        }
+    }
+}
+
+// In `f`: bindings, the recursion guard, frames, regions and the error accounting.
+fn run_f(@noescape cx: &mut Cx, seen: &mut Seen) Stop!NodeId {
+    let param = nth(cx, declares, 0)?
+    _ = declare(cx, param)?
+    let b = nth(cx, declares, 1)?
+    let local = declare(cx, b)?
+    let outer = nth(cx, paren3, 0)?
+    let read_it = cx.value(outer, Expect.infer())?
+    seen.reads_local = cx.tree().node(read_it) is .Load(_) and cx.tree().ty(read_it) == I32
+    if cx.binding(nth(cx, uses, 1)?) is Some(.Local(again)) and again == local {} else {
+        seen.reads_local = false
+    }
+    let deepest = cx.convert(NodeId.try_from(DEPTH) ?? return Err(.Bug), Expect.infer())?
+    seen.deep = deepest.raw() == 0
+    seen.loops = frames(cx)?
+    seen.regions = regions(cx, outer)?
+    let member = ErrorMember { source: BOOL, variant: cx.ctx().symbols.intern("E")?, payload: None }
+    cx.raise(member)?
+    cx.raise(member)?
+    cx.flows_from(cx.item())?
+    cx.flows_from(cx.item())?
+    Ok(read_it)
+}
+
+// A loop is the innermost body's only.
+fn frames(@noescape cx: &mut Cx) Stop!bool {
+    cx.enter_body(BodyFrame.init(Expect.infer(), .Plain, None))?
+    let at = nth(cx, paren3, 0)?
+    _ = cx.enter_loop(.Loop, at, Expect.infer())?
+    let inside = cx.innermost_loop() is Some(_)
+    cx.enter_body(BodyFrame.init(Expect.infer(), .Plain, None))?
+    let hidden = cx.innermost_loop() is None
+    _ = cx.leave_body()?
+    _ = cx.leave_loop()?
+    _ = cx.leave_body()?
+    Ok(inside and hidden)
+}
+
+// A region evaluates once per generation of the compile-time bindings.
+fn regions(@noescape cx: &mut Cx, at: Node) Stop!(bool, bool, bool) {
+    let before = cx.evaluated(at) is None
+    cx.enter_region()?
+    let inside = cx.in_region()
+    let root = cx.made(BOOL, .InComptime)?
+    let first = cx.leave_region(at, Body {
+        name: ValueId.MIN,
+        params: Run(LocalId).empty(),
+        result: BOOL,
+        root,
+        closure: None,
+    })?
+    let kept = cx.evaluated(at) is Some(.Value(_)) and first is .Value(_)
+    let Some(index_local) = cx.declared(nth(cx, declares, 0)?) else { return Err(.Bug) }
+    cx.bind(index_local, .Const(ValueId.MIN))?
+    Ok((before and inside, kept, cx.evaluated(at) is None and not cx.in_region()))
+}
+
+// In `g`: a mismatch (run twice: in `g`, then in an expansion whose syntax is `g`'s own, where it
+// is placed at the call and names the macro).
+fn run_g(@noescape cx: &mut Cx) Stop!NodeId {
+    let lit = nth(cx, bool_literal, 0)?
+    cx.value(lit, Expect.init(I32, Why { site: .Tail, from: From.Nowhere }))
+}
+
+// Runs the checks of `f` and `g` over a session of `TEXT`.
+fn in_session(alloc: Allocator) Stop!Seen {
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.m", text: TEXT }])?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(1),
+        &base.symbols,
+        &base.cancelled,
+        &clock,
+        None,
+    )?
+    defer var engine = Engine(Host).init(Limits {})?
+    let shared = &engine
+    let host_ref = &host
+    pool.run(Seen, fn |shared, host_ref, alloc| (job) Stop!Seen {
+        let db = Db(Host).init(shared, host_ref, job)?
+        defer db.finish()
+        on_check_stack(&db, alloc)
+    })
+}
+
+// The declaration at `path`.
+fn decl_at(host: &Host, path: []u8) Stop!DeclId {
+    Ok(host.decls.parse_path(path, host.symbols)? ?? return Err(.Bug))
+}
+
+// Runs the checks on a stack segment of the size a check runs on.
+fn on_check_stack(db: &Db(Host), alloc: Allocator) Stop!Seen {
+    db.job().grow_stack_sized(CHECK_STACK, Seen, fn |db, alloc| (job) Stop!Seen {
+            _ = job
+            with_checks(db, alloc)
+        })
+}
+
+// Makes the two checks over `db` and runs them: `f` first, then `g`.
+fn with_checks(db: &Db(Host), alloc: Allocator) Stop!Seen {
+    defer let scratch = Scratch.init(alloc)?
+    defer var table = Table.init(alloc)
+    defer var sites = SiteTable.init(alloc)
+    defer let store = Store.init()
+    let target = Target.init(Platform.X86_64Linux)
+    let host = db.host()
+    let types = Types.init(host.pool, &table)
+    let layouts = Layouts.init(types, &target, &store)
+    let display = Display.init(db.ctx(), host.decls, &layouts, &sites, decl_at(host, "app")?, None)
+    let constant = Constant { value: ValueId.MIN }
+    var seen = Seen.init()
+    var f = Cx.init(parts(db, "app.m::f", scratch.allocator(), alloc, types, display, &constant)?)?
+    let root = run_f(&mut f, &mut seen) else |stop| {
+        f.abandon()
+        return Err(stop)
+    }
+    let Finished { tree, buf, check } = f.finish(body_of(root))?
+    seen.finished_with_tree = tree is Some(_)
+    seen.failed = check.failed
+    seen.accounting = (check.raised.len, check.callees.len)
+    if tree is Some(made) { made.deinit() }
+    buf.deinit()
+    let g_parts = parts(db, "app.m::g", scratch.allocator(), alloc, types, display, &constant)?
+    let expansion = expansion_of(db, "app.m::g")?
+    let call = expansion.call
+    var g = Cx.init(g_parts)?
+    let call_at = g.pos(call)
+    let made = run_g(&mut g) else |stop| {
+        g.abandon()
+        return Err(stop)
+    }
+    let entered = g.enter_expansion(expansion)
+    let expanded = if entered is Ok(_) { run_g(&mut g) } else { Err(.Bug) }
+    let left = if expanded is Ok(_) { g.leave_expansion() } else { Err(.Bug) }
+    if left is Err(stop) {
+        g.abandon()
+        return Err(stop)
+    }
+    let Finished { tree: g_tree, buf: g_buf, check: g_check } = g.finish(body_of(made))?
+    seen.diagnostics = g_buf.len()
+    if g_buf.as_slice().get(0) is Some(first) {
+        seen.says_both_types = first.message == "mismatched types: expected `i32`, found `bool`"
+    }
+    if g_buf.as_slice().get(1) is Some(second) and second.primary is Some(primary) {
+        let noted = second.notes.len == 1 and second.notes[0] == "in this expansion of `app.m`"
+        seen.at_call = noted and primary.at == call_at
+    }
+    seen.g_failed = g_check.failed and g_tree is None
+    if g_tree is Some(left) { left.deinit() }
+    g_buf.deinit()
+    Ok(seen)
+}
+
+// An expansion whose syntax is that of the function at `path`, called at its first node.
+fn expansion_of(db: &Db(Host), path: []u8) Stop!Expansion {
+    let host = db.host()
+    let decl = decl_at(host, path)?
+    let module = host.decls.parent(decl) ?? return Err(.Bug)
+    let found = host.items.item(db.job(), decl)? ?? return Err(.Bug)
+    let index = host.modules.index_of(module) ?? return Err(.Bug)
+    Ok(Expansion {
+        syntax: found.syntax,
+        item: found.item,
+        scopes: index.scopes(found.item),
+        call: found.syntax.node_in_item(found.item, 0) ?? return Err(.Bug),
+        macro_decl: module,
+        module,
+        number: 0,
+    })
+}
+
+// The parts of a check of the function at `path`.
+fn parts(
+    db: &Db(Host),
+    path: []u8,
+    scratch: Allocator,
+    tree: Allocator,
+    types: Types,
+    display: Display,
+    evaluator: &Constant,
+) Stop!Parts {
+    let host = db.host()
+    let decl = decl_at(host, path)?
+    let module = host.decls.parent(decl) ?? return Err(.Bug)
+    let found = host.items.item(db.job(), decl)? ?? return Err(.Bug)
+    let index = host.modules.index_of(module) ?? return Err(.Bug)
+    Ok(Parts {
+        db,
+        item: .Decl(decl),
+        key: host.decls.fingerprint(decl),
+        syntax: found,
+        scopes: index.scopes(found.item),
+        module,
+        mode: .Code,
+        checker: dyn Checker(&FAKE),
+        evaluator: dyn Evaluator(evaluator),
+        scratch,
+        tree,
+        facts: false,
+        types,
+        display,
+    })
+}
+
+test "a check binds locals, nests across stack segments, keeps frames and regions" (
+    alloc: Allocator,
+) {
+    let seen = in_session(alloc)?
+    expect seen.reads_local
+    expect seen.deep
+    expect seen.loops
+    expect seen.regions.0 and seen.regions.1 and seen.regions.2
+    testing.expect_eq((1usize, 1usize), seen.accounting)?
+}
+
+test "a mismatch is T0001 with both types, at the call in an expansion; a failed check leaves no tree" (
+    alloc: Allocator,
+) {
+    let seen = in_session(alloc)?
+    testing.expect_eq(2usize, seen.diagnostics)?
+    expect seen.says_both_types and seen.at_call
+    expect seen.g_failed and seen.finished_with_tree and not seen.failed
+}
