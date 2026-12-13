@@ -4,10 +4,10 @@
 //
 // Two structurally equal keys get the same id, from any worker, and an entry never changes after
 // it is made.  An entry is one 16-byte record (a tag, a small field, a 32-bit field and a 64-bit
-// field) plus, for a key with a run (the elements of a tuple, the parameters of a function type,
-// the arguments of a nominal type, the bytes of a string), one block that holds the run.  Beside
-// each entry the pool keeps the entry's stable hash, 16 bytes, computed once when the entry is
-// made.
+// field).  A key with a run (the elements of a tuple, the parameters of a function type, the
+// arguments of a nominal type, the bytes of a string) names the run by an id: runs are interned
+// too, so equal runs are kept once, in the pool's store, behind a 24-byte record.  Beside each
+// entry the pool keeps the entry's stable hash, 16 bytes, computed once when the entry is made.
 //
 // An id is a number of this session and differs from run to run.  Whatever is observable
 // (fingerprints, cache keys, symbol names, orderings) uses `stable_hash`, which is computed from
@@ -21,14 +21,13 @@ import base.hash.Fingerprint
 import base.hash.Hasher
 import base.stop.Stop
 import base.stop.fatal_bug
+import base.store.Store
 import base.symbols.Symbols
 import base.table.AppendTable
 import std.collections.Set
 import std.hash.SipHash13
 import std.heap
-import std.mem
 import std.sync.Atomic
-import std.sync.Mutex
 import std.testing
 import std.thread
 import types.key.AggregateValue
@@ -83,12 +82,20 @@ import types.key.VectorKey
 import types.kit.Kit
 
 // The record of one entry.  16 bytes.  What `small`, `a` and `b` hold depends on `tag`; when the
-// key has a run, `b` is the address of its block.
+// key has a run, `b` is the run's id.
 const Entry = struct {
     tag: u8,
     small: u8,
     a: u32,
     b: u64,
+
+    // The table's hash of the entry.  Of this session only: it reads ids.
+    fn hash(self: &Entry) u64 {
+        var h = SipHash13.init(0, 0)
+        h.update_u64((self.tag as u64) << 40 | (self.small as u64) << 32 | (self.a as u64))
+        h.update_u64(self.b)
+        h.finish()
+    }
 }
 
 // What a table stores per id: the entry and its stable hash.  32 bytes.
@@ -97,43 +104,46 @@ const Slot = struct {
     fingerprint: Fingerprint,
 }
 
-// A key on its way into a table: the entry it will be, with its run still in the caller's memory.
+// The id of an interned run.
+const RunId = distinct(.niche) u32
+
+// The children of a key.  In a key on its way into the pool the items are the caller's; in the
+// table of runs they are a copy in the pool's store.  24 bytes.
+const Run = enum {
+    Types([]TypeId),
+    Params([]Param),
+    Values([]ValueId),
+    Bytes([]u8),
+    Words([]u64),
+
+    // The table's hash of the run.  Of this session only: it reads ids.
+    fn hash(self: &Run) u64 {
+        var h = SipHash13.init(0, 0)
+        match *self {
+            .Types(items) => for item in items { h.update_u64(item.raw() as u64) },
+            .Params(items) => for item in items {
+                h.update_u64(pair(item.ty.raw(), item.escape as u32))
+            },
+            .Values(items) => for item in items { h.update_u64(item.raw() as u64) },
+            .Bytes(bytes) => h.update(bytes),
+            .Words(words) => for word in words { h.update_u64(word) },
+        }
+        h.finish()
+    }
+}
+
+// A key on its way into a table: the entry it will be and, when the key has one, its run, whose
+// id becomes the entry's `b`.
 const Raw = struct {
     entry: Entry,
-    run: ?[]u8,
+    run: ?Run,
 
     fn plain(tag: u8, small: u8, a: u32, b: u64) Raw {
         Raw { entry: Entry { tag, small, a, b }, run: None }
     }
 
-    fn with_run(tag: u8, small: u8, a: u32, run: []u8) Raw {
+    fn with_run(tag: u8, small: u8, a: u32, run: Run) Raw {
         Raw { entry: Entry { tag, small, a, b: 0 }, run: Some(run) }
-    }
-
-    // The table's hash of the key.  Of this session only: it reads ids.
-    fn hash(self: &Raw) u64 {
-        var h = SipHash13.init(0, 0)
-        let entry = &self.entry
-        h.update_u64((entry.tag as u64) << 40 | (entry.small as u64) << 32 | (entry.a as u64))
-        if self.run is Some(bytes) {
-            h.update_u64(bytes.len as u64)
-            h.update(bytes)
-        } else {
-            h.update_u64(entry.b)
-        }
-        h.finish()
-    }
-
-    // True when `have` is the entry of this key.  The tag decides whether an entry has a run.
-    fn matches(self: &Raw, have: &Slot) bool {
-        let entry = &have.entry
-        if entry.tag != self.entry.tag or
-            entry.small != self.entry.small or
-            entry.a != self.entry.a {
-            return false
-        }
-        if self.run is Some(bytes) { return block_bytes(entry.b) == bytes }
-        entry.b == self.entry.b
     }
 }
 
@@ -182,6 +192,8 @@ const ValueTag = enum(u8) {
 
 const INSTANCE_TAG: u8 = 0
 
+const RUN_OF_ANOTHER_KIND: []u8 = "an entry of the intern pool names a run of another kind"
+
 // The first byte fed to a stable hash says which table the entry is of.
 const HASH_OF_TYPE: u8 = 1
 const HASH_OF_VALUE: u8 = 2
@@ -195,110 +207,6 @@ const BASE_FUNCTION: u8 = 1
 
 const HIGH_HALF: u32 = 32
 const LOW_HALF: u64 = 0xFFFF_FFFF
-
-// A block begins with one word, the number of bytes of its run; the run follows.
-const BLOCK_HEADER_BYTES: usize = 8
-const BLOCK_ALIGN: usize = 8
-// A chunk begins with two words: the address of the chunk before it (0: none) and its own size.
-const CHUNK_PREVIOUS: usize = 0
-const CHUNK_SIZE: usize = 1
-const CHUNK_HEADER_BYTES: usize = 16
-// A run longer than a chunk gets a chunk of its own.
-const CHUNK_BYTES: usize = 256 * 1024
-
-// Where the runs are kept: a chain of chunks, filled front to back, never moved.
-const Blocks = struct {
-    // Address of the chunk being filled, 0 before the first.
-    chunk: usize,
-    // Bytes of it in use, header included; a multiple of `BLOCK_ALIGN`.
-    used: usize,
-    // Its size.
-    size: usize,
-    // Bytes mapped in all chunks.
-    held: usize,
-
-    fn empty() Blocks { Blocks { chunk: 0, used: 0, size: 0, held: 0 } }
-
-    // Copies `run` into a new block; the block's address.
-    fn keep(self: &mut Blocks, run: []u8) Stop!usize {
-        let padded = run.len.checked_add(BLOCK_ALIGN - 1) ?? return Err(.OutOfMemory)
-        let need = BLOCK_HEADER_BYTES + padded / BLOCK_ALIGN * BLOCK_ALIGN
-        if self.chunk == 0 or need > self.size - self.used { self.map_chunk(need)? }
-        let at = self.chunk + self.used
-        // SAFETY: the chunk has `need` free bytes from `at` on, aligned for a word, and nothing
-        // else names them yet.
-        unsafe {
-            *@bit_cast(*mut usize, at) = run.len
-            let copy = mem.from_raw_parts_mut(
-                u8,
-                @bit_cast(*mut u8, at + BLOCK_HEADER_BYTES),
-                run.len,
-            )
-            // `copy` is exactly as long as `run`, so this cannot be `TooShort`.
-            _ = mem.copy(u8, copy, run)
-        }
-        self.used += need
-        Ok(at)
-    }
-
-    // Starts a chunk with room for `need` bytes.
-    fn map_chunk(self: &mut Blocks, need: usize) Stop!void {
-        let wanted = need.checked_add(CHUNK_HEADER_BYTES) ?? return Err(.OutOfMemory)
-        let size = if wanted > CHUNK_BYTES { wanted } else { CHUNK_BYTES }
-        let block = heap.page().alloc(u8, size)?
-        // SAFETY: a page block is aligned for a `usize` and larger than the two header words.
-        unsafe {
-            let header = @bit_cast(*mut usize, block)
-            *header.add(CHUNK_PREVIOUS) = self.chunk
-            *header.add(CHUNK_SIZE) = size
-        }
-        // SAFETY: a pointer and a `usize` have the same representation.
-        self.chunk = unsafe { @bit_cast(usize, block) }
-        self.used = CHUNK_HEADER_BYTES
-        self.size = size
-        self.held += size
-    }
-
-    // Unmaps every chunk.
-    fn unmap(self: Blocks) void {
-        var chunk = self.chunk
-        while chunk != 0 {
-            // SAFETY: `map_chunk` wrote the header and allocated the chunk with the size it
-            // records; nothing reads the chunk again.
-            unsafe {
-                let header = @bit_cast(*mut usize, chunk)
-                let previous = *header.add(CHUNK_PREVIOUS)
-                heap.page().free(u8, @bit_cast(*mut u8, chunk), *header.add(CHUNK_SIZE))
-                chunk = previous
-            }
-        }
-    }
-}
-
-// The run of the block at `address`.
-fn block_bytes(address: u64) []u8 {
-    let at = address.truncate(usize)
-    // SAFETY: `address` is the `b` of an entry with a run, which `Blocks.keep` returned: the
-    // block's first word is the run's length, the run follows, and neither changes or is
-    // unmapped while the pool lives.
-    unsafe {
-        let len = *@bit_cast(*usize, at)
-        mem.from_raw_parts(u8, @bit_cast(*u8, at + BLOCK_HEADER_BYTES), len)
-    }
-}
-
-// The bytes of `items`.  `T` has no padding.
-fn bytes_of(comptime T: type, items: []T) []u8 {
-    // SAFETY: `items` covers `items.len * T.size` initialized bytes; any byte may be read as `u8`.
-    unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, items.ptr), items.len * T.size) }
-}
-
-// The `T`s that a block's run holds: the inverse of `bytes_of`.
-fn items_of(comptime T: type, run: []u8) []T {
-    // SAFETY: the run was copied from a `[]T` by `bytes_of`, and a block is aligned for a word,
-    // which is enough for every `T` kept in one.
-    unsafe { mem.from_raw_parts(T, @bit_cast(*T, run.ptr), run.len / T.size) }
-}
 
 // Two 32-bit fields in the 64-bit field of an entry.
 fn pair(low: u32, high: u32) u64 { (high as u64) << HIGH_HALF | (low as u64) }
@@ -325,7 +233,8 @@ pub const Pool = linear struct {
     types: AppendTable(Slot, TypeId),
     values: AppendTable(Slot, ValueId),
     instances: AppendTable(Slot, InstanceId),
-    blocks: Mutex(Blocks),
+    runs: AppendTable(Run, RunId),
+    store: Store,
 
     /// The pool with the primitive types in it.
     pub fn init() Stop!Pool {
@@ -334,23 +243,22 @@ pub const Pool = linear struct {
         let values = AppendTable(Slot, ValueId).init()?
         errdefer values.deinit()
         let instances = AppendTable(Slot, InstanceId).init()?
-        let pool = Pool { types, values, instances, blocks: Mutex(Blocks).init(Blocks.empty()) }
+        errdefer instances.deinit()
+        let runs = AppendTable(Run, RunId).init()?
+        let pool = Pool { types, values, instances, runs, store: Store.init() }
         errdefer pool.deinit()
-        for key in PRIMITIVES {
-            let raw = encode_type(&key)
-            let fingerprint = pool.hash_type(None, &key)
-            _ = pool.keep(TypeId, &pool.types, &raw, raw.hash(), fingerprint)?
-        }
+        for key in PRIMITIVES { _ = pool.intern_plain(key)? }
         Ok(pool)
     }
 
     /// Unmaps the tables and every run.
     pub fn deinit(self: Pool) void {
-        let Pool { types, values, instances, blocks } = self
+        let Pool { types, values, instances, runs, store } = self
         types.deinit()
         values.deinit()
         instances.deinit()
-        blocks.into_inner().unmap()
+        runs.deinit()
+        store.deinit()
     }
 
     /// The number of types, the primitive ones included.
@@ -364,25 +272,29 @@ pub const Pool = linear struct {
 
     /// The bytes of memory mapped for the tables and the runs, for the session's budget.
     pub fn bytes(self: &Pool) usize {
-        var blocks = self.blocks.lock()
-        defer blocks.unlock()
-        self.types.bytes() + self.values.bytes() + self.instances.bytes() + blocks.get().held
+        self.types.bytes() +
+            self.values.bytes() +
+            self.instances.bytes() +
+            self.runs.bytes() +
+            self.store.bytes()
     }
 
     /// The id of the type `key`, interned when it is new.  A key that is no type (an empty tuple, a
     /// vector of 3 lanes, a range of a float, a view of a struct) is a `Bug`.
     pub fn intern_type(self: &Pool, ctx: &Ctx, decls: &Decls, key: TypeKey) Stop!TypeId {
         self.check_type(ctx, &key)?
-        let raw = encode_type(&key)
-        let hash = raw.hash()
-        if self.types.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
+        let entry = self.settle(&encode_type(&key))?
+        let hash = entry.hash()
+        if self.types.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
             return Ok(id)
         }
-        self.keep(TypeId, &self.types, &raw, hash, self.hash_type(Some(decls), &key))
+        self.keep(TypeId, &self.types, entry, hash, self.hash_type(Some(decls), &key))
     }
 
     /// What the type `id` is.  Its runs are the pool's and live as long as it.
-    pub fn type_key(self: &Pool, id: TypeId) TypeKey { decode_type(&self.types.get(id).entry) }
+    pub fn type_key(self: &Pool, id: TypeId) TypeKey {
+        decode_type(self, &self.types.get(id).entry)
+    }
 
     /// The id of the value `key`, interned when it is new.  A key that is not in its one stored
     /// form (an integer outside its type, a `Big` that fits `i128`) is a `Bug`.  An aggregate
@@ -392,16 +304,18 @@ pub const Pool = linear struct {
         let key = without_empty_forms(written)
         self.check_value(ctx, &key)?
         var wide = [0u64, 0]
-        let raw = encode_value(&key, &mut wide)
-        let hash = raw.hash()
-        if self.values.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
+        let entry = self.settle(&encode_value(&key, &mut wide))?
+        let hash = entry.hash()
+        if self.values.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
             return Ok(id)
         }
-        self.keep(ValueId, &self.values, &raw, hash, self.hash_value(decls, &key))
+        self.keep(ValueId, &self.values, entry, hash, self.hash_value(decls, &key))
     }
 
     /// What the value `id` is.  Its runs are the pool's and live as long as it.
-    pub fn value_key(self: &Pool, id: ValueId) ValueKey { decode_value(&self.values.get(id).entry) }
+    pub fn value_key(self: &Pool, id: ValueId) ValueKey {
+        decode_value(self, &self.values.get(id).entry)
+    }
 
     /// The type of the value `id`.
     pub fn type_of(self: &Pool, id: ValueId) TypeId {
@@ -422,25 +336,23 @@ pub const Pool = linear struct {
 
     /// The id of the instance `key`, interned when it is new.
     pub fn intern_instance(self: &Pool, decls: &Decls, key: InstanceKey) Stop!InstanceId {
-        let raw = Raw.with_run(INSTANCE_TAG, 0, key.template.raw(), bytes_of(ValueId, key.args))
-        let hash = raw.hash()
-        if self.instances.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
+        let raw = Raw.with_run(INSTANCE_TAG, 0, key.template.raw(), .Values(key.args))
+        let entry = self.settle(&raw)?
+        let hash = entry.hash()
+        if self.instances.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
             return Ok(id)
         }
         var h = Hasher.init()
         h.update_u8(HASH_OF_INSTANCE)
         h.update_fingerprint(decls.fingerprint(key.template))
         self.feed_values(&mut h, key.args)
-        self.keep(InstanceId, &self.instances, &raw, hash, h.finish())
+        self.keep(InstanceId, &self.instances, entry, hash, h.finish())
     }
 
     /// The template and the arguments of the instance `id`.
     pub fn instance_key(self: &Pool, id: InstanceId) InstanceKey {
         let entry = &self.instances.get(id).entry
-        InstanceKey {
-            template: id_of(DeclId, entry.a),
-            args: items_of(ValueId, block_bytes(entry.b)),
-        }
+        InstanceKey { template: id_of(DeclId, entry.a), args: self.values_run(entry.b) }
     }
 
     /// The stable hash of a `TypeId`, a `ValueId` or an `InstanceId`: computed from structure and
@@ -490,36 +402,85 @@ pub const Pool = linear struct {
 
     // Interns a key that needs no check and names no declaration.
     fn intern_plain(self: &Pool, key: TypeKey) Stop!TypeId {
-        let raw = encode_type(&key)
-        let hash = raw.hash()
-        if self.types.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
+        let entry = self.settle(&encode_type(&key))?
+        let hash = entry.hash()
+        if self.types.find(hash, fn |entry| (have) { have.entry == entry }) is Some(id) {
             return Ok(id)
         }
-        self.keep(TypeId, &self.types, &raw, hash, self.hash_type(None, &key))
+        self.keep(TypeId, &self.types, entry, hash, self.hash_type(None, &key))
     }
 
-    // Stores `raw` under a new id unless another worker did so first.
+    // Stores `entry` under a new id unless another worker did so first.
     fn keep(
         self: &Pool,
         comptime Id: type,
         table: &AppendTable(Slot, Id),
-        raw: &Raw,
+        entry: Entry,
         hash: u64,
         fingerprint: Fingerprint,
     ) Stop!Id {
         table.intern_with(
             hash,
-            fn |raw| (have) { raw.matches(have) },
-            fn |self, raw, fingerprint| () Stop!Slot {
-                var entry = raw.entry
-                if raw.run is Some(run) {
-                    var blocks = self.blocks.lock()
-                    defer blocks.unlock()
-                    entry.b = blocks.get_mut().keep(run)? as u64
-                }
-                Ok(Slot { entry, fingerprint })
+            fn |entry| (have) { have.entry == entry },
+            fn |entry, fingerprint| () Stop!Slot { Ok(Slot { entry, fingerprint }) },
+        )
+    }
+
+    // The entry of `raw`, with the id of its run in `b` when it has one.
+    fn settle(self: &Pool, raw: &Raw) Stop!Entry {
+        var entry = raw.entry
+        if raw.run is Some(run) { entry.b = self.run_id(run)?.raw() as u64 }
+        Ok(entry)
+    }
+
+    // The id of `run`; a copy of it is kept when it is new.
+    fn run_id(self: &Pool, run: Run) Stop!RunId {
+        self.runs.intern_with(
+            run.hash(),
+            fn |run| (have) { *have == run },
+            fn |self, run| () Stop!Run { self.keep_run(run) },
+        )
+    }
+
+    // A copy of `run` in the pool's store.
+    fn keep_run(self: &Pool, run: Run) Stop!Run {
+        Ok(
+            match run {
+                .Types(items) => .Types(self.store.keep(TypeId, items)?),
+                .Params(items) => .Params(self.store.keep(Param, items)?),
+                .Values(items) => .Values(self.store.keep(ValueId, items)?),
+                .Bytes(bytes) => .Bytes(self.store.keep_bytes(bytes)?),
+                .Words(words) => .Words(self.store.keep(u64, words)?),
             },
         )
+    }
+
+    // The run an entry names in its `b`.
+    fn run(self: &Pool, b: u64) Run { *self.runs.get(id_of(RunId, low_of(b))) }
+
+    fn types_run(self: &Pool, b: u64) []TypeId {
+        let .Types(items) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
+        items
+    }
+
+    fn params_run(self: &Pool, b: u64) []Param {
+        let .Params(items) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
+        items
+    }
+
+    fn values_run(self: &Pool, b: u64) []ValueId {
+        let .Values(items) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
+        items
+    }
+
+    fn bytes_run(self: &Pool, b: u64) []u8 {
+        let .Bytes(bytes) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
+        bytes
+    }
+
+    fn words_run(self: &Pool, b: u64) []u64 {
+        let .Words(words) = self.run(b) else { fatal_bug(RUN_OF_ANOTHER_KIND) }
+        words
     }
 
     // `Err` with its reason unless `key` is a type.
@@ -852,7 +813,7 @@ fn type_tag(key: &TypeKey) TypeTag {
     }
 }
 
-// The entry of the type `key`; its run stays in the key's memory.
+// The entry of the type `key`; its run is still the key's.
 fn encode_type(key: &TypeKey) Raw {
     let tag = type_tag(key) as u8
     match *key {
@@ -866,14 +827,14 @@ fn encode_type(key: &TypeKey) Raw {
         .Ptr(pointer) => Raw.plain(tag, flag(pointer.mutable), pointer.to.raw(), 0),
         .Slice(slice) => Raw.plain(tag, flag(slice.mutable), slice.of.raw(), 0),
         .Array(array) => Raw.plain(tag, 0, array.of.raw(), array.len),
-        .Tuple(elems) => Raw.with_run(tag, 0, 0, bytes_of(TypeId, elems)),
+        .Tuple(elems) => Raw.with_run(tag, 0, 0, .Types(elems)),
         .Option(of) => Raw.plain(tag, 0, of.raw(), 0),
         .ErrorUnion(result) => Raw.plain(tag, 0, result.err.raw(), result.ok.raw() as u64),
         .Fn(function) => Raw.with_run(
             tag,
             function.conv as u8,
             function.result.raw(),
-            bytes_of(Param, function.params),
+            .Params(function.params),
         ),
         .Vector(vector) => Raw.plain(tag, vector.lanes, vector.of.raw(), 0),
         .Range(range) => Raw.plain(tag, 0, range.of.raw(), pair(range.lo.raw(), range.hi.raw())),
@@ -882,7 +843,7 @@ fn encode_type(key: &TypeKey) Raw {
             tag,
             nominal.kind as u8,
             nominal.decl.raw(),
-            bytes_of(ValueId, nominal.args),
+            .Values(nominal.args),
         ),
     }
 }
@@ -892,8 +853,8 @@ fn kind_of(comptime Kind: type, small: u8) Kind {
     Kind.try_from(small) ?? fatal_bug("an entry of the intern pool holds an unknown kind")
 }
 
-// The key of a type entry: the inverse of `encode_type`.
-fn decode_type(entry: &Entry) TypeKey {
+// The key of a type entry of `pool`: the inverse of `encode_type`.
+fn decode_type(pool: &Pool, entry: &Entry) TypeKey {
     let a = entry.a
     match kind_of(TypeTag, entry.tag) {
         .Bool => .Bool,
@@ -909,14 +870,14 @@ fn decode_type(entry: &Entry) TypeKey {
         .Ptr => .Ptr(PtrKey { to: id_of(TypeId, a), mutable: entry.small != 0 }),
         .Slice => .Slice(SliceKey { of: id_of(TypeId, a), mutable: entry.small != 0 }),
         .Array => .Array(ArrayKey { of: id_of(TypeId, a), len: entry.b }),
-        .Tuple => .Tuple(items_of(TypeId, block_bytes(entry.b))),
+        .Tuple => .Tuple(pool.types_run(entry.b)),
         .Option => .Option(id_of(TypeId, a)),
         .ErrorUnion => .ErrorUnion(ErrorUnionKey {
             err: id_of(TypeId, a),
             ok: id_of(TypeId, low_of(entry.b))
         }),
         .Fn => .Fn(FnKey {
-            params: items_of(Param, block_bytes(entry.b)),
+            params: pool.params_run(entry.b),
             result: id_of(TypeId, a),
             conv: kind_of(CallConv, entry.small),
         }),
@@ -930,14 +891,14 @@ fn decode_type(entry: &Entry) TypeKey {
         .Nominal => .Nominal(NominalKey {
             kind: kind_of(NominalKind, entry.small),
             decl: id_of(DeclId, a),
-            args: items_of(ValueId, block_bytes(entry.b)),
+            args: pool.values_run(entry.b),
         }),
         .SelfType => .SelfType,
     }
 }
 
-// The entry of the value `key`; its run stays in the key's memory, or in `wide` for an integer
-// outside the range of `i64`.
+// The entry of the value `key`; its run is still the key's, or `wide` for an integer outside the
+// range of `i64`.
 fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
     match *key {
         .Zst(ty) => Raw.plain(ValueTag.Zst as u8, 0, ty.raw(), 0),
@@ -947,21 +908,16 @@ fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
                 return Raw.plain(ValueTag.IntSmall as u8, 0, int.ty.raw(), small.bit_cast(u64))
             }
             *wide = [int.bits.truncate(u64), (int.bits >> 64).truncate(u64)]
-            Raw.with_run(ValueTag.IntWide as u8, 0, int.ty.raw(), bytes_of(u64, wide))
+            Raw.with_run(ValueTag.IntWide as u8, 0, int.ty.raw(), .Words(wide))
         },
-        .Big(big) => Raw.with_run(
-            ValueTag.Big as u8,
-            flag(big.negative),
-            0,
-            bytes_of(u64, big.limbs),
-        ),
+        .Big(big) => Raw.with_run(ValueTag.Big as u8, flag(big.negative), 0, .Words(big.limbs)),
         .Float(float) => Raw.plain(ValueTag.Float as u8, 0, float.ty.raw(), float.bits),
-        .Bytes(bytes) => Raw.with_run(ValueTag.Bytes as u8, 0, bytes.ty.raw(), bytes.bytes),
+        .Bytes(bytes) => Raw.with_run(ValueTag.Bytes as u8, 0, bytes.ty.raw(), .Bytes(bytes.bytes)),
         .Aggregate(aggregate) => Raw.with_run(
             ValueTag.Aggregate as u8,
             0,
             aggregate.ty.raw(),
-            bytes_of(ValueId, aggregate.elems),
+            .Values(aggregate.elems),
         ),
         .Case(case) => {
             // The payload's number plus one, so that 0 says there is none.
@@ -1000,8 +956,8 @@ fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
     }
 }
 
-// The key of a value entry: the inverse of `encode_value`.
-fn decode_value(entry: &Entry) ValueKey {
+// The key of a value entry of `pool`: the inverse of `encode_value`.
+fn decode_value(pool: &Pool, entry: &Entry) ValueKey {
     let ty = entry.a
     match kind_of(ValueTag, entry.tag) {
         .Zst => .Zst(id_of(TypeId, ty)),
@@ -1011,7 +967,7 @@ fn decode_value(entry: &Entry) ValueKey {
             bits: (entry.b.bit_cast(i64) as i128).bit_cast(u128),
         }),
         .IntWide => {
-            let words = items_of(u64, block_bytes(entry.b))
+            let words = pool.words_run(entry.b)
             let low = *(words.get(0) ?? fatal_bug("a wide integer of the intern pool lacks a word"))
             let high = *(words.get(1)
                 ?? fatal_bug("a wide integer of the intern pool lacks a word"))
@@ -1022,13 +978,13 @@ fn decode_value(entry: &Entry) ValueKey {
         },
         .Big => .Big(BigValue {
             negative: entry.small != 0,
-            limbs: items_of(u64, block_bytes(entry.b))
+            limbs: pool.words_run(entry.b)
         }),
         .Float => .Float(FloatValue { ty: id_of(TypeId, ty), bits: entry.b }),
-        .Bytes => .Bytes(BytesValue { ty: id_of(TypeId, ty), bytes: block_bytes(entry.b) }),
+        .Bytes => .Bytes(BytesValue { ty: id_of(TypeId, ty), bytes: pool.bytes_run(entry.b) }),
         .Aggregate => .Aggregate(AggregateValue {
             ty: id_of(TypeId, ty),
-            elems: items_of(ValueId, block_bytes(entry.b)),
+            elems: pool.values_run(entry.b),
         }),
         .Case => {
             let payload = high_of(entry.b)
@@ -1092,6 +1048,32 @@ fn big_is_canonical(negative: bool, limbs: []u64) bool {
 test "an entry is 16 bytes; with its stable hash a table keeps 32 per id" {
     testing.expect_eq(16usize, Entry.size)?
     testing.expect_eq(32usize, Slot.size)?
+    testing.expect_eq(24usize, Run.size)?
+}
+
+// The number of runs after interning two tuple types and an instance whose runs are all
+// different, and after interning the option of one of them and the same tuples again.
+fn runs_kept(kit: &Kit, ctx: &Ctx) Stop!(usize, usize) {
+    let pool = &kit.pool
+    let decls = &kit.decls
+    let main = decls.parse_path("app.main::main", &kit.symbols)? ?? return Err(.Bug)
+    let pair = pool.intern_type(ctx, decls, .Tuple(&[U8, BOOL]))?
+    _ = pool.intern_type(ctx, decls, .Tuple(&[U8, U8]))?
+    _ = pool.intern_instance(decls, InstanceKey { template: main, args: &[] })?
+    let first = pool.runs.len()
+    _ = pool.option_of(pair)?
+    _ = pool.intern_type(ctx, decls, .Tuple(&[U8, BOOL]))?
+    _ = pool.intern_type(ctx, decls, .Fn(FnKey { params: &[], result: pair, conv: .Charmi }))?
+    Ok((first, pool.runs.len()))
+}
+
+test "a run is kept once per content, and a key without a run keeps none" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counts = runs_kept(&kit, &ctx)
+    _ = ctx.finish()
+    // Two tuples and the empty run of values; then only the empty run of parameters is new.
+    expect counts? == (3usize, 4usize)
 }
 
 test "the primitive types are there from the start, with the ids of their constants" {
