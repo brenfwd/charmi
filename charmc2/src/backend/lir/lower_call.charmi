@@ -1,7 +1,8 @@
 // backend.lir.lower_call: calls, parameters and returns lowered by the calling conventions.
 //
 // Exports, each imported by name (`import backend.lir.lower_call.call`): `call`,
-// `receive_params`, `ret`, `returns_in_memory`, `call_named`; for the lowering alone.
+// `receive_params`, `ret`, `returns_in_memory`, `call_named`, `call_shape`; for the lowering and
+// its tests alone.
 //
 // `backend.abi.classify` describes a call as pieces; this module moves each piece with ordinary
 // instructions.  A register piece of an integer the convention extends travels in an `i32`
@@ -36,9 +37,11 @@ import base.stop.Stop
 import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.inst.Call
+import cir.types.Types
 import types.key.CallConv
 import types.key.TypeId
 import types.key.U8
+import types.layout.Layouts
 
 /// True when the function being lowered returns its result in memory.
 pub fn returns_in_memory(l: &mut Lower, ctx: &Ctx) Stop!bool {
@@ -53,7 +56,21 @@ fn own_shape(l: &mut Lower, ctx: &Ctx) Stop!CallShape {
 // The shape of a call of the function type `fn_ty` with `extra` variadic argument types.
 fn shape_of(l: &mut Lower, ctx: &Ctx, fn_ty: TypeId, extra: []TypeId) Stop!CallShape {
     if extra.len == 0 and l.shapes.get(&fn_ty) is Some(known) { return Ok(*known) }
-    let .Fn(key) = l.env.types.key(fn_ty) else {
+    let shape = call_shape(ctx, l.env.types, l.env.layouts, fn_ty, extra)?
+    if extra.len == 0 { _ = l.shapes.insert(fn_ty, shape)? }
+    Ok(shape)
+}
+
+/// The shape of a call of the function type `fn_ty` with `extra` variadic argument types, by the
+/// target of `layouts`.
+pub fn call_shape(
+    ctx: &Ctx,
+    types: &Types,
+    layouts: &Layouts,
+    fn_ty: TypeId,
+    extra: []TypeId,
+) Stop!CallShape {
+    let .Fn(key) = types.key(fn_ty) else {
         return Err(ctx.bug("lir.lower: a call of no function type"))
     }
     defer var params = List(TypeId).init(ctx.alloc())
@@ -65,9 +82,7 @@ fn shape_of(l: &mut Lower, ctx: &Ctx, fn_ty: TypeId, extra: []TypeId) Stop!CallS
         conv: if key.conv == CallConv.C { Conv.C } else { Conv.Charmi },
         fixed: if key.variadic { Some(key.params.len.truncate(u32)) } else { None },
     }
-    let shape = classify(ctx, l.env.layouts, &signature)?
-    if extra.len == 0 { _ = l.shapes.insert(fn_ty, shape)? }
-    Ok(shape)
+    classify(ctx, layouts, &signature)
 }
 
 // -- the callee's side --------------------------------------------------------------------
@@ -233,7 +248,7 @@ fn piece_value(l: &mut Lower, value: &Val, piece: Piece) Stop!VReg {
 /// `d = callee(a..)`.
 pub fn call(l: &mut Lower, ctx: &Ctx, c: &Call) Stop!void {
     defer var extra = List(TypeId).init(ctx.alloc())
-    var receiver: ?VReg = None
+    var receiver: ?Receiver = None
     let (callee, fn_ty) = match c.callee {
         .Direct(function) => {
             let named = l.env.names.function(function)
@@ -253,7 +268,18 @@ pub fn call(l: &mut Lower, ctx: &Ctx, c: &Call) Stop!void {
             let view_ty = lower_mem.operand_type(l, ctx, view)?
             let at = lower_mem.read_mem(l, ctx, view)?
             let (referent, function) = lower_view.method_target(l, ctx, at, view_ty, method.slot)?
-            receiver = Some(referent)
+            // A linear view's method takes the box itself, by value (3.5); another the referent.
+            receiver = Some(
+                if lower_view.box_bytes(l, ctx, view_ty)? is Some(size) {
+                    Receiver { val: .Mem(at), ty: l.env.types.pool.array_of(U8, size)?, size }
+                } else {
+                    Receiver {
+                        val: .Reg(referent),
+                        ty: l.env.types.pool.ptr_to(U8, true)?,
+                        size: 8
+                    }
+                },
+            )
             (LirCallee.Indirect(function), method.sig)
         },
     }
@@ -263,8 +289,8 @@ pub fn call(l: &mut Lower, ctx: &Ctx, c: &Call) Stop!void {
     for arg in c.args.slice(key.params.len, c.args.len) ?? &[] {
         extra.push(lower_mem.operand_type(l, ctx, &arg)?)?
     }
-    let shape = if receiver is Some(_) {
-        method_shape(l, ctx, fn_ty)?
+    let shape = if receiver is Some(given) {
+        method_shape(l, ctx, fn_ty, given.ty)?
     } else {
         shape_of(l, ctx, fn_ty, extra.as_slice())?
     }
@@ -322,13 +348,12 @@ pub fn call_values(
 }
 
 // The shape of a method call: the view's place taken by the referent's address.
-fn method_shape(l: &mut Lower, ctx: &Ctx, sig: TypeId) Stop!CallShape {
+fn method_shape(l: &mut Lower, ctx: &Ctx, sig: TypeId, receiver: TypeId) Stop!CallShape {
     let .Fn(key) = l.env.types.key(sig) else {
         return Err(ctx.bug("lir.lower: a method of no function type"))
     }
     defer var params = List(TypeId).init(ctx.alloc())
-    let pointer = l.env.types.pool.ptr_to(U8, true)?
-    params.push(pointer)?
+    params.push(receiver)?
     for param in key.params.slice(1, key.params.len) ?? &[] { params.push(param.ty)? }
     let signature = Signature {
         params: params.as_slice(),
@@ -339,6 +364,15 @@ fn method_shape(l: &mut Lower, ctx: &Ctx, sig: TypeId) Stop!CallShape {
     classify(ctx, l.env.layouts, &signature)
 }
 
+// What a method called through a view receives in place of the view: the referent's address,
+// or the box a linear view owns.
+const Receiver = struct {
+    val: Val,
+    // The type the receiver travels as: `*mut u8`, or `[N]u8` for the N bytes of a box.
+    ty: TypeId,
+    size: u64,
+}
+
 // The parts of the arguments, the call, and its results written to the destination.
 fn finish_call(
     l: &mut Lower,
@@ -346,14 +380,14 @@ fn finish_call(
     c: &Call,
     callee: LirCallee,
     shape: &CallShape,
-    receiver: ?VReg,
+    receiver: ?Receiver,
 ) Stop!void {
     defer var parts = List(PartReg).init(ctx.alloc())
     let memory_result = result_place(l, ctx, c, shape, &mut parts)?
     for (index, arg) in c.args.enumerate() {
         let pieces = shape.param(index)
-        if index == 0 and receiver is Some(referent) {
-            pass(l, ctx, Val.Reg(referent), 8, 8, pieces, &mut parts)?
+        if index == 0 and receiver is Some(given) {
+            pass(l, ctx, given.val, given.size, 8, pieces, &mut parts)?
             continue
         }
         let ty = lower_mem.operand_type(l, ctx, &arg)?
