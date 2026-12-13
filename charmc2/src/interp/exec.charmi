@@ -62,7 +62,6 @@ const CHECK_EVERY: u64 = 1 << 16
 // The provenance of an address inside the running frame's own locals: no check is needed.
 const DIRECT: u64 = u64.MAX
 const NO_AUX: u64 = u64.MAX
-const USIZE: Scalar = Scalar { kind: .Uint, bytes: 8 }
 const BOOL: Scalar = Scalar { kind: .Bool, bytes: 1 }
 
 const NO_PART: Part = Part {
@@ -333,12 +332,13 @@ pub const Machine = linear struct {
             .Const(n) => Ok(n),
             .Reg(at) => {
                 let found = self.reg(at)
-                if not found.set { return Err(self.uninit(8)) }
+                if not found.set { return Err(self.uninit(self.image.memory.word())) }
                 Ok(found.bits.truncate(u64))
             },
             .Frame(offset) => {
-                let found = self.image.memory.load(self.block + offset - BASE, 8)
-                if not found.set { return Err(self.uninit(8)) }
+                let word = self.image.memory.word()
+                let found = self.image.memory.load(self.block + offset - BASE, word)
+                if not found.set { return Err(self.uninit(word)) }
                 Ok(found.bits.truncate(u64))
             },
         }
@@ -371,10 +371,10 @@ pub const Machine = linear struct {
                     addr +%= i *% v.stride
                 },
                 .SliceIndex(v) => {
-                    let from = self.resolve(addr, prov, 16, false)?
-                    let first = self.image.memory.load(from, word)
-                    let len = self.image.memory.load(from + 8, 8)
-                    if not first.set or not len.set { return Err(self.uninit(16)) }
+                    let bytes = self.image.memory.slice_bytes()
+                    let from = self.resolve(addr, prov, bytes, false)?
+                    let (first, len) = self.image.memory.load_slice(from)
+                    if not first.set or not len.set { return Err(self.uninit(bytes)) }
                     let i = self.index_of(v.index)?
                     let count = len.bits.truncate(u64)
                     if i >= count { return Err(self.fail(.Index(Bounds { index: i, len: count }))) }
@@ -648,12 +648,16 @@ pub const Machine = linear struct {
                 .Len(v) => {
                     var len = v.array ?? 0
                     if v.array is None {
-                        let at = self.locate(v.of, 16, false)?
-                        let found = self.load(at + 8, USIZE)?
-                        if not found.set { return Err(self.uninit(8)) }
+                        let at = self.locate(v.of, self.image.memory.slice_bytes(), false)?
+                        let (_, found) = self.image.memory.load_slice(at)
+                        if not found.set { return Err(self.uninit(self.image.memory.word())) }
                         len = found.bits.truncate(u64)
                     }
-                    self.write(v.dst, USIZE, Reg { bits: len as u128, prov: 0, set: true })?
+                    self.write(v.dst, self.usize_scalar(), Reg {
+                        bits: len as u128,
+                        prov: 0,
+                        set: true
+                    })?
                 },
                 .Discriminant(v) => {
                     let at = self.locate(v.of, tag_bytes(v.read), false)?
@@ -699,6 +703,11 @@ pub const Machine = linear struct {
     /// The scalar of a pointer of the target.
     pub(package) fn ptr_scalar(self: &Machine) Scalar {
         Scalar { kind: .Ptr, bytes: self.image.memory.word().truncate(u8) }
+    }
+
+    /// The scalar of a `usize` of the target: a pointer's width.
+    pub(package) fn usize_scalar(self: &Machine) Scalar {
+        Scalar { kind: .Uint, bytes: self.image.memory.word().truncate(u8) }
     }
 
     // The target of the arm of a switch whose value is `value`.
@@ -752,22 +761,21 @@ pub const Machine = linear struct {
         if v.array is Some(_) {
             first = self.pointer_to(v.of)?
         } else {
-            let at = self.locate(v.of, 16, false)?
-            let loaded = self.load(at, self.ptr_scalar())?
-            let count = self.load(at + 8, USIZE)?
-            if not loaded.set or not count.set { return Err(self.uninit(16)) }
+            let bytes = self.image.memory.slice_bytes()
+            let at = self.locate(v.of, bytes, false)?
+            let (loaded, count) = self.image.memory.load_slice(at)
+            if not loaded.set or not count.set { return Err(self.uninit(bytes)) }
             first = Val { bits: loaded.bits, prov: loaded.prov }
             len = count.bits.truncate(u64)
         }
         var lo: u64 = 0
         var hi = len
-        if v.lo is Some(bound) { lo = self.read(bound, USIZE)?.bits.truncate(u64) }
-        if v.hi is Some(bound) { hi = self.read(bound, USIZE)?.bits.truncate(u64) }
+        if v.lo is Some(bound) { lo = self.read(bound, self.usize_scalar())?.bits.truncate(u64) }
+        if v.hi is Some(bound) { hi = self.read(bound, self.usize_scalar())?.bits.truncate(u64) }
         if lo > hi or hi > len { return Err(self.fail(.SliceBounds(SliceRange { lo, hi, len }))) }
-        let to = self.locate(v.dst, 16, true)?
+        let to = self.locate(v.dst, self.image.memory.slice_bytes(), true)?
         let start = first.bits.truncate(u64) +% lo *% v.stride
-        self.image.memory.store_ptr(to, Ptr { addr: start, prov: first.prov })
-        self.image.memory.store(to + 8, 8, (hi - lo) as u128)
+        self.image.memory.store_slice(to, Ptr { addr: start, prov: first.prov }, hi - lo)
         Ok()
     }
 
@@ -848,21 +856,23 @@ pub const Machine = linear struct {
                 out.bits = arith.wrap(v.target, a.bits)
                 if from_ptr and to_ptr { out.prov = a.prov }
             },
-            .ToRange => if v.aux != NO_AUX {
-                let lo = (self.image.imms.get(v.aux as usize) ?? &Val { bits: 0, prov: 0 }).bits
-                let hi = (self.image.imms.get((v.aux + 1) as usize)
-                    ?? &Val { bits: 0, prov: 0 }).bits
-                let value = a.bits.bit_cast(i128)
-                if value < lo.bit_cast(i128) or value >= hi.bit_cast(i128) {
+            .ToRange => {
+                let lo = (self.image.imms.get(v.aux as usize)
+                    ?? return Err(self.fail(.Invalid))).bits
+                let max = (self.image.imms.get((v.aux + 1) as usize)
+                    ?? return Err(self.fail(.Invalid))).bits
+                // In the source's order: a `u128` above `i128.MAX` is no negative number.
+                let below = arith.compare(.Lt, v.source, a.bits, lo)
+                if below or arith.compare(.Gt, v.source, a.bits, max) {
                     let signed = v.source.kind == .Sint
-                    let fit = Fit { ty: v.ty, signed, value: a.bits, min: lo, max: hi -% 1 }
+                    let fit = Fit { ty: v.ty, signed, value: a.bits, min: lo, max }
                     return Err(self.fail(.RangeFit(fit)))
                 }
             },
             .ArrayToSlice => {
-                let to = self.locate(v.dst.at, 16, true)?
-                self.image.memory.store_ptr(to, Ptr { addr: a.bits.truncate(u64), prov: a.prov })
-                self.image.memory.store(to + 8, 8, v.aux as u128)
+                let to = self.locate(v.dst.at, self.image.memory.slice_bytes(), true)?
+                let first = Ptr { addr: a.bits.truncate(u64), prov: a.prov }
+                self.image.memory.store_slice(to, first, v.aux)
                 return Ok()
             },
             .Distinct |
