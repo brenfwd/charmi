@@ -1,95 +1,69 @@
-// sema.queries.key_codec: the saved forms of the keys several queries share.
+// sema.queries.key_codec: the saved form of a query's key.
 //
-// Exports, each imported by name (`import sema.queries.key_codec.DeclCodec`): `DeclCodec`,
-// `ItemCodec`, `TypeCodec`, `InstanceCodec`, `NoKeyCodec`.
+// Exports, each imported by name (`import sema.queries.key_codec.PartCodec`): `PartCodec`.
 //
 // The `KeyCodec` of a query (`sema.query.decl`): `save` writes the key as bytes that mean the same
-// in every session (`sema.queries.stable`: a path, or a structural key); `load` reads them back as
-// the key they name now, `None` once its declaration no longer exists.  The key types of a single
-// query (`MemberKey`, `Pair`, ..) are their own codecs, beside their declarations.
+// in every session; `load` reads them back as the key they name now, `None` once a declaration it
+// names no longer exists.  `PartCodec(K)` does it for a key that is one part `sema.queries.stable`
+// knows (an `Item`), or a struct of such parts (ids, symbols, values, flags), field by field in
+// declaration order.  A key with another kind of field (`ConstKey`) is its own codec.
 
 import base.ctx.Ctx
+import base.decl.DeclId
 import base.stop.Stop
 import sema.queries.cycles.item_decl
 import sema.queries.host.Host
-import sema.queries.key.DeclKey
-import sema.queries.key.InstanceKey
 import sema.queries.key.Item
-import sema.queries.key.NoKey
-import sema.queries.key.TypeKey
 import sema.queries.member.type_exists
 import sema.queries.stable.Loader
 import sema.queries.stable.Saver
+import std.meta.build.build
+import types.key.InstanceId
+import types.key.TypeId
 
-/// A declaration key: the declaration's path.
-pub const DeclCodec = struct {
-    pub fn save(key: &DeclKey, host: &Host, ctx: &Ctx, out: &mut List(u8)) Stop!void {
-        Saver.init(host, ctx).decl(out, key.id)
-    }
+/// The codec of a key that is a part or a struct of parts.
+pub fn PartCodec(comptime K: type) type {
+    comptime assert_free(K)
+    return struct {
+        const Self = @This()
 
-    pub fn load(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?DeclKey {
-        var loader = Loader.init(host, ctx, bytes)
-        let decl = loader.decl()?
-        loader.finish()?
-        Ok(if host.exists(decl) { Some(DeclKey.from(decl)) } else { None })
-    }
-}
+        pub fn save(key: &K, host: &Host, ctx: &Ctx, out: &mut List(u8)) Stop!void {
+            let saver = Saver.init(host, ctx)
+            comptime if K.kind_of != .Struct { return saver.part(out, K, *key) }
+            comptime for f in K.fields { saver.part(out, f.ty, @field(*key, f.name))? }
+            Ok()
+        }
 
-/// An item: a declaration's path, or an instance's text form.
-pub const ItemCodec = struct {
-    pub fn save(key: &Item, host: &Host, ctx: &Ctx, out: &mut List(u8)) Stop!void {
-        Saver.init(host, ctx).item(out, *key)
-    }
+        pub fn load(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?K {
+            var loader = Loader.init(host, ctx, bytes)
+            let key = comptime if K.kind_of != .Struct {
+                loader.part(K)?
+            } else {
+                build(K, fn (comptime f) { loader.part(f.ty)? })
+            }
+            loader.finish()?
+            Ok(if Self.names_live(host, &key) { Some(key) } else { None })
+        }
 
-    pub fn load(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?Item {
-        var loader = Loader.init(host, ctx, bytes)
-        let item = loader.item()?
-        loader.finish()?
-        Ok(if host.exists(item_decl(host, item)) { Some(item) } else { None })
-    }
-}
-
-/// A type key: the type's text form; it names nothing once a nominal type's declaration is gone.
-pub const TypeCodec = struct {
-    pub fn save(key: &TypeKey, host: &Host, ctx: &Ctx, out: &mut List(u8)) Stop!void {
-        Saver.init(host, ctx).ty(out, key.id)
-    }
-
-    pub fn load(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?TypeKey {
-        var loader = Loader.init(host, ctx, bytes)
-        let ty = loader.ty()?
-        loader.finish()?
-        Ok(if type_exists(host, ty) { Some(TypeKey.from(ty)) } else { None })
+        // Whether every declaration the key names still exists.
+        fn names_live(host: &Host, key: &K) bool {
+            comptime if K.kind_of != .Struct { return part_live(host, K, *key) }
+            comptime for f in K.fields {
+                if not part_live(host, f.ty, @field(*key, f.name)) { return false }
+            }
+            true
+        }
     }
 }
 
-/// An instance key: the instance's text form; it names nothing once its template is gone.
-pub const InstanceCodec = struct {
-    pub fn save(key: &InstanceKey, host: &Host, ctx: &Ctx, out: &mut List(u8)) Stop!void {
-        Saver.init(host, ctx).instance(out, key.id)
-    }
-
-    pub fn load(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?InstanceKey {
-        var loader = Loader.init(host, ctx, bytes)
-        let instance = loader.instance()?
-        loader.finish()?
-        let exists = host.exists(item_decl(host, .Instance(instance)))
-        Ok(if exists { Some(InstanceKey.from(instance)) } else { None })
-    }
-}
-
-/// The one key of a query with one result per session: no bytes.
-pub const NoKeyCodec = struct {
-    pub fn save(key: &NoKey, host: &Host, ctx: &Ctx, out: &mut List(u8)) Stop!void {
-        _ = key
-        _ = host
-        _ = ctx
-        _ = out
-        Ok()
-    }
-
-    pub fn load(host: &Host, ctx: &Ctx, bytes: []u8) Stop!?NoKey {
-        Loader.init(host, ctx, bytes).finish()?
-        Ok(Some(NoKey.ONE))
+// Whether the declaration a part names still exists: the one it is, or the one its type or
+// instance was declared by.  A symbol, a value or a flag names none.
+fn part_live(host: &Host, comptime T: type, part: T) bool {
+    comptime match T {
+        DeclId => host.exists(part),
+        TypeId => type_exists(host, part),
+        Item => host.exists(item_decl(host, part)),
+        InstanceId => host.exists(item_decl(host, .Instance(part))),
+        _ => true,
     }
 }
