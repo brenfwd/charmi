@@ -1,0 +1,365 @@
+// analysis.flow.access: problems that see an instruction as the places it touches.
+//
+// Exports (`import analysis.flow.access.Access`): `Access`, `AccessProblem`, `Accesses`,
+// `inst_accesses`, `term_accesses`.
+//
+// Many problems (liveness, initialization, the movement of loans) care only about which places
+// an instruction reads, moves, writes and borrows.  Such a problem implements `AccessProblem`:
+// the lattice of `Problem` and one `accesses` method, which gets an instruction's or a
+// terminator's accesses in the order they happen.  `Accesses(Fact, C)` wraps it into a `Problem`
+// (it implements every transfer method by listing the accesses), so the solver and `Cursor` take
+// it like any other problem.  The list comes from one exhaustive `match` here, so a new CIR kind
+// is decided once, in this module.
+//
+// The order of one instruction's accesses: for each place it mentions, in the order the
+// instruction names its operands, the locals that index the place's path (as reads of their
+// roots) and then the place's own access; the destination last.  A backward problem reads the
+// list from its end.
+//
+// What each kind does:
+//
+//   copy p, a place read without consuming it      Read(p)     `Len`, `Discriminant`,
+//                                                              `ViewConst`, `SwitchCase`
+//   move p                                         Move(p)
+//   the destination of an instruction              Write(d)    a write below a `Deref` writes
+//                                                              the memory the local points to
+//   `Ref`, `Slice`                                 Borrow(p, kind)
+//   `RawAddr`                                      Address(p, mutable)
+//   `StorageLive`, `StorageDead`                   the local's root
+//   `Return`                                       Read of the result local's root
+//   `Deferred`, `Goto`, `Unreachable`              nothing
+
+import analysis.flow.paths.PathId
+import analysis.flow.paths.Paths
+import analysis.flow.solve.Problem
+import base.stop.Stop
+import cir.func.Function
+import cir.func.Site
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BorrowKind
+import cir.inst.Branch
+import cir.inst.Call
+import cir.inst.Cast
+import cir.inst.Deferred
+import cir.inst.Discriminant
+import cir.inst.Inst
+import cir.inst.Intrinsic
+import cir.inst.Len
+import cir.inst.MakeView
+import cir.inst.Operand
+import cir.inst.RawAddr
+import cir.inst.Ref
+import cir.inst.Repeat
+import cir.inst.Slice
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+import cir.inst.Terminator
+import cir.inst.Unary
+import cir.inst.ViewConst
+import cir.inst.ViewUpcast
+
+/// One thing an instruction does to a place, named by its move path.
+pub const Access = enum {
+    /// Reads the place without consuming it.
+    Read(PathId),
+    /// Reads the place and leaves it moved-out.
+    Move(PathId),
+    /// Stores a new value into the place.
+    Write(PathId),
+    /// Borrows the place.
+    Borrow(PathId, BorrowKind),
+    /// Takes the place's address as a raw pointer (no loan); true when mutable.
+    Address(PathId, bool),
+    /// The local's storage begins (its root).
+    StorageLive(PathId),
+    /// The local's storage ends (its root).
+    StorageDead(PathId),
+}
+
+/// A dataflow problem stated by the accesses of each instruction.
+pub fn AccessProblem(comptime Fact: type) type {
+    return interface {
+        /// How many changes at a widening point are joins before the solver widens.
+        const JOINS_BEFORE_WIDEN: u32 = 2
+
+        /// The least fact.
+        fn bottom(self: &mut Self) Stop!Fact
+        /// The fact entering the entry (forward), or leaving a `Return` (backward).
+        fn boundary(self: &mut Self) Stop!Fact
+        /// A copy of `fact`.
+        fn clone(self: &mut Self, fact: &Fact) Stop!Fact
+        /// Frees `fact`.
+        fn deinit_fact(self: &mut Self, fact: Fact) void
+        /// Joins `from` into `into`; true when `into` changed.
+        fn join(self: &mut Self, into: &mut Fact, from: &Fact) Stop!bool
+        /// Widens `into` by `from`; true when `into` changed.
+        fn widen(self: &mut Self, into: &mut Fact, from: &Fact) Stop!bool
+        /// Refines the fact that flows along the edge `from -> to`.
+        fn edge(self: &mut Self, fact: &mut Fact, from: BlockId, to: BlockId) Stop!void
+        /// The transfer of the instruction or terminator at `site`, whose accesses are `list`
+        /// in the order they happen.
+        fn accesses(self: &mut Self, fact: &mut Fact, site: Site, list: []Access) Stop!void
+    }
+}
+
+/// The `Problem` of an `AccessProblem`.
+pub fn Accesses(comptime Fact: type, comptime C: AccessProblem(Fact)) type {
+    return linear struct {
+        client: &mut C,
+        function: &Function,
+        paths: &Paths,
+        list: List(Access),
+
+        /// The client's.
+        pub const JOINS_BEFORE_WIDEN: u32 = C.JOINS_BEFORE_WIDEN
+
+        /// The problem `client` states, over `function` with its move paths `paths`.
+        pub fn init(alloc: Allocator, client: &mut C, function: &Function, paths: &Paths) Self {
+            Self { client, function, paths, list: List(Access).init(alloc) }
+        }
+
+        /// Frees the wrapper's list.
+        pub fn deinit(self: Self) void {
+            let Self { client: _, function: _, paths: _, list } = self
+            list.deinit()
+        }
+
+        pub fn bottom(self: &mut Self) Stop!Fact { self.client.bottom() }
+        pub fn boundary(self: &mut Self) Stop!Fact { self.client.boundary() }
+        pub fn clone(self: &mut Self, fact: &Fact) Stop!Fact { self.client.clone(fact) }
+        pub fn deinit_fact(self: &mut Self, fact: Fact) void { self.client.deinit_fact(fact) }
+        pub fn join(self: &mut Self, into: &mut Fact, from: &Fact) Stop!bool {
+            self.client.join(into, from)
+        }
+        pub fn widen(self: &mut Self, into: &mut Fact, from: &Fact) Stop!bool {
+            self.client.widen(into, from)
+        }
+        pub fn edge(self: &mut Self, fact: &mut Fact, from: BlockId, to: BlockId) Stop!void {
+            self.client.edge(fact, from, to)
+        }
+
+        pub fn assign(self: &mut Self, fact: &mut Fact, at: InstId, v: &Assign) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn ref(self: &mut Self, fact: &mut Fact, at: InstId, v: &Ref) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn raw_addr(self: &mut Self, fact: &mut Fact, at: InstId, v: &RawAddr) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn slice(self: &mut Self, fact: &mut Fact, at: InstId, v: &Slice) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn unary(self: &mut Self, fact: &mut Fact, at: InstId, v: &Unary) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn binary(self: &mut Self, fact: &mut Fact, at: InstId, v: &Binary) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn cast(self: &mut Self, fact: &mut Fact, at: InstId, v: &Cast) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn aggregate(self: &mut Self, fact: &mut Fact, at: InstId, v: &Aggregate) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn repeat(self: &mut Self, fact: &mut Fact, at: InstId, v: &Repeat) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn len(self: &mut Self, fact: &mut Fact, at: InstId, v: &Len) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn discriminant(
+            self: &mut Self,
+            fact: &mut Fact,
+            at: InstId,
+            v: &Discriminant,
+        ) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn call(self: &mut Self, fact: &mut Fact, at: InstId, v: &Call) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn make_view(self: &mut Self, fact: &mut Fact, at: InstId, v: &MakeView) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn view_upcast(self: &mut Self, fact: &mut Fact, at: InstId, v: &ViewUpcast) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn view_const(self: &mut Self, fact: &mut Fact, at: InstId, v: &ViewConst) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn intrinsic(self: &mut Self, fact: &mut Fact, at: InstId, v: &Intrinsic) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn storage_live(
+            self: &mut Self,
+            fact: &mut Fact,
+            at: InstId,
+            local: LocalId,
+        ) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn storage_dead(
+            self: &mut Self,
+            fact: &mut Fact,
+            at: InstId,
+            local: LocalId,
+        ) Stop!void {
+            self.inst(fact, at)
+        }
+        pub fn deferred(self: &mut Self, fact: &mut Fact, at: InstId, v: &Deferred) Stop!void {
+            self.inst(fact, at)
+        }
+
+        pub fn goto(self: &mut Self, fact: &mut Fact, block: BlockId, target: BlockId) Stop!void {
+            self.term(fact, block)
+        }
+        pub fn branch(self: &mut Self, fact: &mut Fact, block: BlockId, v: &Branch) Stop!void {
+            self.term(fact, block)
+        }
+        pub fn switch_int(
+            self: &mut Self,
+            fact: &mut Fact,
+            block: BlockId,
+            v: &SwitchInt,
+        ) Stop!void {
+            self.term(fact, block)
+        }
+        pub fn switch_case(
+            self: &mut Self,
+            fact: &mut Fact,
+            block: BlockId,
+            v: &SwitchCase,
+        ) Stop!void {
+            self.term(fact, block)
+        }
+        pub fn exit(self: &mut Self, fact: &mut Fact, block: BlockId) Stop!void {
+            self.term(fact, block)
+        }
+        pub fn unreachable(self: &mut Self, fact: &mut Fact, block: BlockId) Stop!void {
+            self.term(fact, block)
+        }
+
+        fn inst(self: &mut Self, fact: &mut Fact, at: InstId) Stop!void {
+            self.list.clear()
+            inst_accesses(self.function, self.paths, &self.function.inst(at), &mut self.list)?
+            self.client.accesses(fact, .Inst(at), self.list.as_slice())
+        }
+
+        fn term(self: &mut Self, fact: &mut Fact, block: BlockId) Stop!void {
+            self.list.clear()
+            term_accesses(
+                self.function,
+                self.paths,
+                &self.function.terminator(block),
+                &mut self.list,
+            )?
+            self.client.accesses(fact, .Term(block), self.list.as_slice())
+        }
+    }
+}
+
+/// Appends the accesses of `inst`, in the order they happen.
+pub fn inst_accesses(
+    function: &Function,
+    paths: &Paths,
+    inst: &Inst,
+    out: &mut List(Access),
+) Stop!void {
+    var list = Lister { function, paths, out }
+    match *inst {
+        .Assign(v) => list.operand(&v.src)?,
+        .Ref(v) => list.place(v.of, .Borrow(paths.of_place(v.of), v.kind))?,
+        .RawAddr(v) => list.place(v.of, .Address(paths.of_place(v.of), v.mutable))?,
+        .Slice(v) => {
+            if v.lo is Some(lo) { list.operand(&lo)? }
+            if v.hi is Some(hi) { list.operand(&hi)? }
+            list.place(v.of, .Borrow(paths.of_place(v.of), v.kind))?
+        },
+        .Unary(v) => list.operand(&v.arg)?,
+        .Binary(v) => {
+            list.operand(&v.lhs)?
+            list.operand(&v.rhs)?
+        },
+        .Cast(v) => list.operand(&v.arg)?,
+        .Aggregate(v) => list.operands(v.args)?,
+        .Repeat(v) => list.operand(&v.arg)?,
+        .Len(v) => list.read(v.of)?,
+        .Discriminant(v) => list.read(v.of)?,
+        .Call(v) => {
+            if v.callee is .Indirect(target) { list.operand(&target)? }
+            list.operands(v.args)?
+        },
+        .MakeView(v) => list.operand(&v.arg)?,
+        .ViewUpcast(v) => list.operand(&v.arg)?,
+        .ViewConst(v) => list.read(v.view)?,
+        .Intrinsic(v) => list.operands(v.args)?,
+        .StorageLive(local) => list.push(.StorageLive(paths.root(local)))?,
+        .StorageDead(local) => list.push(.StorageDead(paths.root(local)))?,
+        .Deferred(_) => {},
+    }
+    if inst.dst() is Some(dst) { list.place(dst, .Write(paths.of_place(dst)))? }
+    Ok()
+}
+
+/// Appends the accesses of `term`, in the order they happen.
+pub fn term_accesses(
+    function: &Function,
+    paths: &Paths,
+    term: &Terminator,
+    out: &mut List(Access),
+) Stop!void {
+    var list = Lister { function, paths, out }
+    match *term {
+        .Branch(v) => list.operand(&v.cond)?,
+        .SwitchInt(v) => list.operand(&v.value)?,
+        .SwitchCase(v) => list.read(v.of)?,
+        .Return => list.push(.Read(paths.root(function.result())))?,
+        .Goto(_) | .Unreachable => {},
+    }
+    Ok()
+}
+
+// Appends accesses to `out`.
+const Lister = struct {
+    function: &Function,
+    paths: &Paths,
+    out: &mut List(Access),
+
+    fn operand(self: &mut Lister, operand: &Operand) Stop!void {
+        match *operand {
+            .Copy(place) => self.read(place),
+            .Move(place) => self.place(place, .Move(self.paths.of_place(place))),
+            .Const(_) => Ok(),
+        }
+    }
+
+    fn operands(self: &mut Lister, operands: []Operand) Stop!void {
+        for operand in operands { self.operand(&operand)? }
+        Ok()
+    }
+
+    fn push(self: &mut Lister, access: Access) Stop!void {
+        self.out.push(access)?
+        Ok()
+    }
+
+    fn read(self: &mut Lister, place: PlaceId) Stop!void {
+        self.place(place, .Read(self.paths.of_place(place)))
+    }
+
+    // The reads of the locals that index `place`, then `access`.
+    fn place(self: &mut Lister, place: PlaceId, access: Access) Stop!void {
+        for step in self.function.place(place).path {
+            if step is .Index(local) { self.out.push(.Read(self.paths.root(local)))? }
+        }
+        self.out.push(access)?
+        Ok()
+    }
+}

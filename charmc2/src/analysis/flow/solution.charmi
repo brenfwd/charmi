@@ -1,0 +1,205 @@
+// analysis.flow.solution: what a solve leaves, and how to read it at any program point.
+//
+// Exports (`import analysis.flow.solution.Solution`): `Solution`, `Cursor`.
+//
+// A `Solution` keeps one fact per block: its input in the solve's direction, the fact at the
+// block's start when forward and at its end (after the terminator) when backward.  Unreachable
+// blocks keep `bottom`.
+//
+// A `Cursor` answers the fact at any point of one block by replaying the block's transfers from
+// that input.  The points of a block of n instructions are numbered 0 to n + 1: point k is just
+// before instruction k (point n is just before the terminator) and point n + 1 is just after
+// the terminator.  The cursor moves in the solve's direction one transfer at a time, so walking a
+// whole block in that direction costs one transfer per instruction; a seek against the
+// direction starts the block again from its input.  The cursor borrows the problem mutably while
+// it lives, because transfers may change the problem's own scratch state.
+
+import analysis.flow.solve.Direction
+import analysis.flow.solve.Problem
+import analysis.flow.solve.apply_inst
+import analysis.flow.solve.apply_term
+import base.stop.Stop
+import base.stop.fatal_bug
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import std.mem
+
+/// The facts a solve found: one per block, its input in the direction solved.
+pub fn Solution(comptime Fact: type) type {
+    return linear struct {
+        facts: List(Fact),
+        dir: Direction,
+
+        /// An empty solution; the solver pushes one fact per block, in block order.
+        pub fn init(alloc: Allocator, dir: Direction) Self {
+            Self { facts: List(Fact).init(alloc), dir }
+        }
+
+        /// Frees the facts through the problem that made them.
+        pub fn deinit(self: Self, comptime P: Problem(Fact), p: &mut P) void {
+            let Self { facts, dir: _ } = self
+            let rest = for fact in facts.drain() { p.deinit_fact(fact) }
+            rest.free_empty()
+        }
+
+        /// The facts, one per block in block order, for a caller that frees them itself.
+        pub fn into_facts(self: Self) List(Fact) {
+            let Self { facts, dir: _ } = self
+            facts
+        }
+
+        /// Appends the input of the next block; on failure the fact is freed through `p`.
+        pub fn push(self: &mut Self, comptime P: Problem(Fact), p: &mut P, fact: Fact) Stop!void {
+            if self.facts.try_push(fact) is Err((_, back)) {
+                p.deinit_fact(back)
+                return Err(Stop.OutOfMemory)
+            }
+            Ok()
+        }
+
+        /// The direction the facts were solved in.
+        pub fn direction(self: &Self) Direction { self.dir }
+
+        /// The input of `block`: the fact at its start (forward) or after its terminator (backward).
+        pub fn input(self: &Self, block: BlockId) &Fact {
+            self.facts.get(block.raw() as usize) ?? fatal_bug("flow: a block of another function")
+        }
+
+        /// The input of `block`, to change.
+        pub fn input_mut(self: &mut Self, block: BlockId) &mut Fact {
+            self.facts.get_mut(block.raw() as usize)
+                ?? fatal_bug("flow: a block of another function")
+        }
+    }
+}
+
+/// Replays one block of a solution to give the fact at any of its points.
+pub fn Cursor(comptime Fact: type, comptime P: Problem(Fact)) type {
+    return linear struct {
+        solution: &Solution(Fact),
+        function: &Function,
+        problem: &mut P,
+        fact: Fact,
+        block: BlockId,
+        // The point `fact` holds at.
+        point: u32,
+
+        /// A cursor on `block` at its input, replaying with `problem`.
+        pub fn init(
+            solution: &Solution(Fact),
+            function: &Function,
+            problem: &mut P,
+            block: BlockId,
+        ) Stop!Self {
+            let fact = problem.clone(solution.input(block))?
+            let point = start_point(solution.direction(), function, block)
+            Ok(Self { solution, function, problem, fact, block, point })
+        }
+
+        /// Frees the cursor's fact.
+        pub fn finish(self: Self) void {
+            let Self { solution: _, function: _, problem, fact, block: _, point: _ } = self
+            problem.deinit_fact(fact)
+        }
+
+        /// The block the cursor is on.
+        pub fn block(self: &Self) BlockId { self.block }
+
+        /// Moves the cursor to the input of `block`.
+        pub fn reset(self: &mut Self, block: BlockId) Stop!void {
+            let fresh = self.problem.clone(self.solution.input(block))?
+            let old = mem.replace(Fact, &mut self.fact, fresh)
+            self.problem.deinit_fact(old)
+            self.block = block
+            self.point = start_point(self.solution.direction(), self.function, block)
+            Ok()
+        }
+
+        /// The fact just before instruction `at` of the cursor's block executes.
+        pub fn before(self: &mut Self, at: InstId) Stop!&Fact {
+            let index = self.index_of(at)
+            self.seek(index)?
+            Ok(&self.fact)
+        }
+
+        /// The fact just after instruction `at` of the cursor's block executes.
+        pub fn after(self: &mut Self, at: InstId) Stop!&Fact {
+            let index = self.index_of(at)
+            self.seek(index + 1)?
+            Ok(&self.fact)
+        }
+
+        /// The fact just before the terminator of the cursor's block.
+        pub fn before_terminator(self: &mut Self) Stop!&Fact {
+            self.seek(self.function.block_insts(self.block).len)?
+            Ok(&self.fact)
+        }
+
+        /// The fact just after the terminator of the cursor's block (before any edge refines it).
+        pub fn after_terminator(self: &mut Self) Stop!&Fact {
+            self.seek(self.function.block_insts(self.block).len + 1)?
+            Ok(&self.fact)
+        }
+
+        /// The fact at the start of the cursor's block.
+        pub fn at_start(self: &mut Self) Stop!&Fact {
+            self.seek(0)?
+            Ok(&self.fact)
+        }
+
+        fn index_of(self: &Self, at: InstId) u32 {
+            let insts = self.function.block_insts(self.block)
+            if not insts.contains(at) { fatal_bug("flow: an instruction of another block") }
+            at.raw() - insts.first.raw()
+        }
+
+        // Brings the fact to `target`, replaying from the input when it lies behind.
+        fn seek(self: &mut Self, target: u32) Stop!void {
+            let dir = self.solution.direction()
+            let behind = match dir {
+                .Forward => target < self.point,
+                .Backward => target > self.point,
+            }
+            if behind { self.reset(self.block)? }
+            while self.point != target {
+                match dir {
+                    .Forward => {
+                        self.step(self.point)?
+                        self.point += 1
+                    },
+                    .Backward => {
+                        self.point -= 1
+                        self.step(self.point)?
+                    },
+                }
+            }
+            Ok()
+        }
+
+        // Applies the transfer between point `k` and point `k + 1`.
+        fn step(self: &mut Self, k: u32) Stop!void {
+            let insts = self.function.block_insts(self.block)
+            if insts.get(k) is Some(id) {
+                apply_inst(Fact, P, self.problem, &mut self.fact, id, &self.function.inst(id))
+            } else {
+                apply_term(
+                    Fact,
+                    P,
+                    self.problem,
+                    &mut self.fact,
+                    self.block,
+                    &self.function.terminator(self.block),
+                )
+            }
+        }
+    }
+}
+
+// The point a block's input holds at.
+fn start_point(dir: Direction, function: &Function, block: BlockId) u32 {
+    match dir {
+        .Forward => 0,
+        .Backward => function.block_insts(block).len + 1,
+    }
+}

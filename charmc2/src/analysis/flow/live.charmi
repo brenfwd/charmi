@@ -1,0 +1,154 @@
+// analysis.flow.live: which locals may still be read.
+//
+// Exports (`import analysis.flow.live.Liveness`): `Liveness`, `LiveLocals`, `LiveProblem`.
+//
+// A local is live at a point when some path from there reads it before anything overwrites it
+// whole.  It is a backward `AccessProblem` over bit sets of locals:
+//
+//   Read, Move, Borrow, Address of a place    the place's local becomes live
+//   Write of a local's root                   the local becomes dead (it is overwritten whole)
+//   Write below a `Deref` or a slice element  the local becomes live (the write reads the pointer)
+//   Write of a part of the local's own memory nothing: the other parts still matter
+//   StorageLive, StorageDead                  the local becomes dead
+//   Return                                    reads the result local
+//
+// The solution keeps each block's live-out set.  To read liveness at an instruction, replay the
+// block with a cursor:
+//
+//     var live = LiveLocals.init(alloc, flow.paths(), function)
+//     var problem = LiveProblem.init(alloc, &mut live, function, flow.paths())
+//     defer problem.deinit()
+//     var cursor = Cursor(BitSet, LiveProblem).init(flow.live().solution(), function, &mut problem, block)?
+//     defer cursor.finish()
+//     let before = cursor.before(inst)?   // the locals live just before `inst`
+
+import analysis.flow.access.Access
+import analysis.flow.access.Accesses
+import analysis.flow.graph.Graph
+import analysis.flow.paths.Paths
+import analysis.flow.solution.Solution
+import analysis.flow.solve.solve_graph
+import base.bitset.BitSet
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.func.Site
+import cir.ids.BlockId
+import cir.ids.LocalId
+
+/// The liveness problem: facts are sets of `LocalId` numbers.
+pub const LiveLocals = struct {
+    alloc: Allocator,
+    paths: &Paths,
+    locals: usize,
+
+    /// The problem for `function`, whose move paths are `paths`.
+    pub fn init(alloc: Allocator, paths: &Paths, function: &Function) LiveLocals {
+        LiveLocals { alloc, paths, locals: function.locals().len as usize }
+    }
+
+    /// No local is live.
+    pub fn bottom(self: &mut LiveLocals) Stop!BitSet { Ok(BitSet.init(self.alloc, self.locals)?) }
+
+    /// Nothing is live after the function returns; `Return` itself reads the result.
+    pub fn boundary(self: &mut LiveLocals) Stop!BitSet { self.bottom() }
+
+    /// A copy of `fact`.
+    pub fn clone(self: &mut LiveLocals, fact: &BitSet) Stop!BitSet { Ok(fact.clone(self.alloc)?) }
+
+    /// Frees `fact`.
+    pub fn deinit_fact(self: &mut LiveLocals, fact: BitSet) void { fact.deinit() }
+
+    /// Live on some path: union.
+    pub fn join(self: &mut LiveLocals, into: &mut BitSet, from: &BitSet) Stop!bool {
+        Ok(into.union_with(from))
+    }
+
+    /// The lattice is finite: widening is the join.
+    pub fn widen(self: &mut LiveLocals, into: &mut BitSet, from: &BitSet) Stop!bool {
+        Ok(into.union_with(from))
+    }
+
+    /// Edges change nothing.
+    pub fn edge(self: &mut LiveLocals, fact: &mut BitSet, from: BlockId, to: BlockId) Stop!void {
+        Ok()
+    }
+
+    /// The transfer, backward: the last access first.
+    pub fn accesses(
+        self: &mut LiveLocals,
+        fact: &mut BitSet,
+        site: Site,
+        list: []Access,
+    ) Stop!void {
+        var index = list.len
+        while index > 0 {
+            index -= 1
+            let access = list.get(index) ?? continue
+            self.step(fact, access)
+        }
+        Ok()
+    }
+
+    fn step(self: &LiveLocals, fact: &mut BitSet, access: &Access) void {
+        match *access {
+            .Read(path) | .Move(path) | .Borrow(path, _) | .Address(path, _) => {
+                _ = fact.insert(self.paths.local(path).raw() as usize)
+            },
+            .Write(path) => {
+                let local = self.paths.local(path).raw() as usize
+                if self.paths.parent(path) is None {
+                    _ = fact.remove(local)
+                } else if not self.paths.owned(path) {
+                    _ = fact.insert(local)
+                }
+            },
+            .StorageLive(path) | .StorageDead(path) => {
+                _ = fact.remove(self.paths.local(path).raw() as usize)
+            },
+        }
+    }
+}
+
+/// `LiveLocals` as a solver problem.
+pub const LiveProblem = Accesses(BitSet, LiveLocals)
+
+/// The live-out set of every block of one function.
+pub const Liveness = linear struct {
+    solution: Solution(BitSet),
+
+    /// Solves liveness for `function`.
+    pub fn build(ctx: &Ctx, function: &Function, graph: &Graph, paths: &Paths) Stop!Liveness {
+        var live = LiveLocals.init(ctx.alloc(), paths, function)
+        var problem = LiveProblem.init(ctx.alloc(), &mut live, function, paths)
+        defer problem.deinit()
+        let solution = solve_graph(
+            BitSet,
+            LiveProblem,
+            &mut problem,
+            .Backward,
+            function,
+            graph,
+            ctx,
+        )?
+        Ok(Liveness { solution })
+    }
+
+    /// Frees the sets.
+    pub fn deinit(self: Liveness) void {
+        let Liveness { solution } = self
+        let rest = for fact in solution.into_facts().drain() { fact.deinit() }
+        rest.free_empty()
+    }
+
+    /// The solution, for a cursor that reads liveness inside a block.
+    pub fn solution(self: &Liveness) &Solution(BitSet) { &self.solution }
+
+    /// The locals live after the terminator of `block` (empty for an unreachable block).
+    pub fn live_out(self: &Liveness, block: BlockId) &BitSet { self.solution.input(block) }
+
+    /// True when `local` is live after the terminator of `block`.
+    pub fn is_live_out(self: &Liveness, block: BlockId, local: LocalId) bool {
+        self.live_out(block).contains(local.raw() as usize)
+    }
+}

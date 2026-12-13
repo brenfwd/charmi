@@ -1,0 +1,298 @@
+// analysis.flow.paths: the move-path tree, what the analyses index their bit sets by.
+//
+// Exports (`import analysis.flow.paths.Paths`): `Paths`, `PathId`, `Children`.
+//
+// The tree has a root for every local, whether or not the function interns the local's bare
+// place, and a node for every place the function interns.  Ids are given in pre-order of the tree
+// with nodes sorted by (local, path), a projection ordered by its kind and then its numbers, so:
+//
+//   - a node's subtree is the run of ids `[id, id + size)`: "consumed in part", "some field
+//     borrowed" and `is_prefix` are range tests (`subtree`, `is_within`);
+//   - the parent of a node is the longest interned proper prefix of its place, which is its place
+//     minus the last step, since the builder interns every prefix;
+//   - the numbering is a function of the CIR alone.
+//
+// Each node has its type (`None` where a projection does not apply; the verifier reports that)
+// and two flags.  `owned`: the node is the local's own memory, reached by fields, payloads and
+// elements of arrays only; below a `Deref`, or an element of a slice, it is memory the local
+// refers to, whose moves the analyses do not track as the local's (borrows of it still are).
+// `exact`: no step indexes by a local, so the node is one fixed location; `%a[%i]` and `%a[%j]`
+// are two nodes that may be the same memory.
+
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import base.stop.fatal_bug
+import cir.func.Function
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Projection
+import cir.types.Types
+import cir.typing.step_type
+import std.testing
+import types.key.TypeId
+
+/// A node of the move-path tree of one function.
+pub const PathId = distinct(.niche) u32
+
+// One node.  20 bytes.
+const Node = struct {
+    place: ?PlaceId,
+    local: LocalId,
+    parent: ?PathId,
+    // One past the last id of the node's subtree.
+    end: u32,
+    ty: ?TypeId,
+}
+
+// The flags of a node, beside it.
+const OWNED: u8 = 1
+const EXACT: u8 = 2
+
+/// The move-path tree of one function.
+pub const Paths = linear struct {
+    nodes: List(Node),
+    flags: List(u8),
+    // Per place: its node.  Per local: its root.
+    by_place: List(PathId),
+    by_local: List(PathId),
+
+    /// The tree of `function`'s locals and places.
+    pub fn build(ctx: &Ctx, function: &Function, types: &Types) Stop!Paths {
+        let alloc = ctx.alloc()
+        var paths = Paths {
+            nodes: List(Node).init(alloc),
+            flags: List(u8).init(alloc),
+            by_place: List(PathId).init(alloc),
+            by_local: List(PathId).init(alloc),
+        }
+        errdefer paths.deinit()
+        for _ in function.places().iter() { paths.by_place.push(PathId.MIN)? }
+        defer var order = List(PlaceId).init(alloc)
+        for place in function.places().iter() { order.push(place)? }
+        order.sort_with(fn |function| (a, b) { place_less(function, *a, *b) })?
+        var next: usize = 0
+        for local in function.locals().iter() {
+            ctx.check()?
+            next = paths.add_local(ctx, function, types, &order, next, local)?
+        }
+        Ok(paths)
+    }
+
+    /// Frees the tree.
+    pub fn deinit(self: Paths) void {
+        let Paths { nodes, flags, by_place, by_local } = self
+        nodes.deinit()
+        flags.deinit()
+        by_place.deinit()
+        by_local.deinit()
+    }
+
+    /// The number of nodes: the universe of a bit set indexed by `PathId`.
+    pub fn len(self: &Paths) usize { self.nodes.len() }
+
+    /// Every node, in pre-order.
+    pub fn ids(self: &Paths) Run(PathId) { Run(PathId).init(PathId.MIN, count(self.nodes.len())) }
+
+    /// The node of `place`.
+    pub fn of_place(self: &Paths, place: PlaceId) PathId {
+        *(self.by_place.get(place.raw() as usize) ?? fatal_bug("flow: a place of another function"))
+    }
+
+    /// The root of `local`.
+    pub fn root(self: &Paths, local: LocalId) PathId {
+        *(self.by_local.get(local.raw() as usize) ?? fatal_bug("flow: a local of another function"))
+    }
+
+    /// The interned place of node `id`; `None` for the root of a local whose bare place the
+    /// function never interns.
+    pub fn place(self: &Paths, id: PathId) ?PlaceId { self.node(id).place }
+
+    /// The local node `id` is a path into.
+    pub fn local(self: &Paths, id: PathId) LocalId { self.node(id).local }
+
+    /// The node one step up; `None` for a root.
+    pub fn parent(self: &Paths, id: PathId) ?PathId { self.node(id).parent }
+
+    /// The type of the place of node `id`; `None` when a projection on the way does not apply.
+    pub fn ty(self: &Paths, id: PathId) ?TypeId { self.node(id).ty }
+
+    /// True when node `id` is the local's own memory: no `Deref` and no slice element on the way.
+    pub fn owned(self: &Paths, id: PathId) bool { (self.flag(id) & OWNED) != 0 }
+
+    /// True when node `id` is one fixed location: no step indexes by a local.
+    pub fn exact(self: &Paths, id: PathId) bool { (self.flag(id) & EXACT) != 0 }
+
+    /// Node `id` and every node below it: a run of consecutive ids.
+    pub fn subtree(self: &Paths, id: PathId) Run(PathId) {
+        Run(PathId).init(id, self.node(id).end - id.raw())
+    }
+
+    /// True when `inner` is `outer` or below it: the place of `outer` is a prefix of `inner`'s.
+    pub fn is_within(self: &Paths, inner: PathId, outer: PathId) bool {
+        outer.raw() <= inner.raw() and inner.raw() < self.node(outer).end
+    }
+
+    /// The nodes one step below `id`, in id order.
+    pub fn children(self: &Paths, id: PathId) Children {
+        Children { paths: self, at: id.raw() + 1, end: self.node(id).end }
+    }
+
+    fn node(self: &Paths, id: PathId) &Node {
+        self.nodes.get(id.raw() as usize) ?? fatal_bug("flow: a path of another function")
+    }
+
+    fn flag(self: &Paths, id: PathId) u8 { *(self.flags.get(id.raw() as usize) ?? &0) }
+
+    // Adds the root of `local` and the places of `order[next..]` that belong to it; returns the
+    // index of the first place of the next local.
+    fn add_local(
+        self: &mut Paths,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        order: &List(PlaceId),
+        next: usize,
+        local: LocalId,
+    ) Stop!usize {
+        var at = next
+        var bare: ?PlaceId = None
+        if order.get(at) is Some(first) and
+            function.place(*first).local == local and
+            function.place(*first).path.len == 0 {
+            bare = Some(*first)
+            at += 1
+        }
+        let root = self.push(ctx, bare, local, None, Some(function.local(local).ty), OWNED | EXACT)?
+        if self.by_local.len() != local.raw() as usize {
+            return Err(ctx.bug("flow: locals out of order"))
+        }
+        self.by_local.push(root)?
+        // The nodes whose subtrees are still open, from the root down.
+        defer var open = List(PathId).init(ctx.alloc())
+        open.push(root)?
+        while order.get(at) is Some(place) and function.place(*place).local == local {
+            self.add_place(ctx, function, types, &mut open, *place)?
+            at += 1
+        }
+        while open.pop() is Some(done) { self.close(done) }
+        Ok(at)
+    }
+
+    // Adds the node of `place` below the deepest open node whose place is a prefix of it.
+    fn add_place(
+        self: &mut Paths,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        open: &mut List(PathId),
+        place: PlaceId,
+    ) Stop!void {
+        while open.last() is Some(top) {
+            let is_root = self.node(*top).parent is None
+            if is_root { break }
+            let top_place = self.node(*top).place ?? break
+            if function.is_prefix(top_place, place) { break }
+            let done = *top
+            _ = open.pop()
+            self.close(done)
+        }
+        let parent = *(open.last() ?? return Err(ctx.bug("flow: a place without its local")))
+        let view = function.place(place)
+        let step = view.path.get(view.path.len - 1)
+            ?? return Err(ctx.bug("flow: a bare place twice"))
+        let parent_ty = self.node(parent).ty
+        let ty = if parent_ty is Some(base) { step_type(ctx, types, base, step)? } else { None }
+        var flags = self.flag(parent)
+        if not keeps_owned(types, parent_ty, step) { flags &= ~OWNED }
+        if *step is .Index(_) { flags &= ~EXACT }
+        let id = self.push(ctx, Some(place), view.local, Some(parent), ty, flags)?
+        open.push(id)?
+        Ok()
+    }
+
+    fn push(
+        self: &mut Paths,
+        ctx: &Ctx,
+        place: ?PlaceId,
+        local: LocalId,
+        parent: ?PathId,
+        ty: ?TypeId,
+        flags: u8,
+    ) Stop!PathId {
+        let id = PathId.try_from(count(self.nodes.len()))
+            ?? return Err(ctx.bug("flow: too many paths"))
+        self.nodes.push(Node { place, local, parent, end: id.raw() + 1, ty })?
+        self.flags.push(flags)?
+        if place is Some(p) {
+            if self.by_place.get_mut(p.raw() as usize) is Some(slot) { *slot = id }
+        }
+        Ok(id)
+    }
+
+    // Ends the subtree of `id` at the current last node.
+    fn close(self: &mut Paths, id: PathId) void {
+        let end = count(self.nodes.len())
+        if self.nodes.get_mut(id.raw() as usize) is Some(node) { node.end = end }
+    }
+}
+
+/// The children of a node: `for child in paths.children(id) { .. }`.
+pub const Children = struct {
+    paths: &Paths,
+    at: u32,
+    end: u32,
+
+    /// The next child; the one after it starts where its subtree ends.
+    pub fn next(self: &mut Children) ?PathId {
+        if self.at >= self.end { return None }
+        let id = PathId.try_from(self.at) ?? return None
+        self.at = self.paths.node(id).end
+        Some(id)
+    }
+}
+
+// True when the step stays in the memory of the place it starts from: fields, payloads and
+// array elements do; a dereference and a slice's element do not.
+fn keeps_owned(types: &Types, base: ?TypeId, step: &Projection) bool {
+    match *step {
+        .Field(_) | .Payload(_, _) => true,
+        .Deref => false,
+        .ConstIndex(_) | .Index(_) => {
+            let ty = base ?? return false
+            types.key(ty) is .Array(_)
+        },
+    }
+}
+
+// The order of places: by local, then by path, a step by kind and then by its numbers.
+fn place_less(function: &Function, a: PlaceId, b: PlaceId) bool {
+    let x = function.place(a)
+    let y = function.place(b)
+    if x.local != y.local { return x.local.raw() < y.local.raw() }
+    for index in 0..x.path.len.min(y.path.len) {
+        let p = step_key(x.path.get(index) ?? return false)
+        let q = step_key(y.path.get(index) ?? return false)
+        if p.0 != q.0 { return p.0 < q.0 }
+        if p.1 != q.1 { return p.1 < q.1 }
+        if p.2 != q.2 { return p.2 < q.2 }
+    }
+    x.path.len < y.path.len
+}
+
+fn step_key(step: &Projection) (u8, u32, u32) {
+    match *step {
+        .Field(n) => (0, n, 0),
+        .Payload(variant, n) => (1, variant, n),
+        .ConstIndex(n) => (2, n, 0),
+        .Index(local) => (3, local.raw(), 0),
+        .Deref => (4, 0, 0),
+    }
+}
+
+// A length as a 32-bit number: a function has fewer than 2^32 places.
+fn count(len: usize) u32 { len.truncate(u32) }
+
+test "a node is 20 bytes" {
+    testing.expect_eq(20usize, Node.size)?
+}

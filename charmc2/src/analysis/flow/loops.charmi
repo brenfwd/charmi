@@ -1,0 +1,497 @@
+// analysis.flow.loops: the loop nesting forest, irreducible loops included.
+//
+// Exports (`import analysis.flow.loops.Loops`): `Loops`, `Loop`, `LoopId`.
+//
+// Havlak's algorithm over the depth-first pre-order of `Graph`.  Headers are visited from the
+// last numbered to the first; a header's loop is the set of blocks that reach one of its back
+// edges' sources without leaving its search subtree, found with a work list and a union-find
+// that collapses each inner loop into its header.  A loop that some edge enters other than
+// through its header (one that comes from outside the header's search subtree) is irreducible:
+// its header is the entry the search met first, and its other entries are listed.  A block that
+// only branches to itself is a loop of one block.
+//
+// Loops are numbered by their headers' pre-order numbers, so a loop's parent has a smaller id
+// than the loop.  Per loop: its header, parent, depth (1 for an outermost loop), every block of
+// its body (nested loops included, in block order), its entries (the header first, then the
+// other blocks a predecessor outside the body jumps to, in block order) and its exit edges (in
+// order of their source block, then of the successor).
+//
+// Cost: O((B + E) a(B)) for the forest; the per-loop lists cost O(B * D + E * D^2) for nesting
+// depth D.
+
+import analysis.flow.graph.Edge
+import analysis.flow.graph.Graph
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import base.stop.fatal_bug
+import cir.ids.BlockId
+
+/// The number of a loop of one function.
+pub const LoopId = distinct(.niche) u32
+
+/// One loop.
+pub const Loop = struct {
+    /// The block the depth-first search entered the loop by.
+    pub header: BlockId,
+    /// The innermost loop around this one.
+    pub parent: ?LoopId,
+    /// 1 for an outermost loop, one more per enclosing loop.
+    pub depth: u32,
+    /// Some edge enters the loop at a block other than its header.
+    pub irreducible: bool,
+}
+
+// What Havlak's pass learned about a header, in pre-order numbers.
+const Found = struct {
+    header: u32,
+    irreducible: bool,
+}
+
+/// The loops of one function.
+pub const Loops = linear struct {
+    loops: List(Loop),
+    // Per block: its innermost loop.
+    inner: List(?LoopId),
+    body_first: List(u32),
+    body: List(BlockId),
+    entry_first: List(u32),
+    entries: List(BlockId),
+    exit_first: List(u32),
+    exits: List(Edge),
+
+    /// The loops of the reachable blocks of `graph`.
+    pub fn build(ctx: &Ctx, graph: &Graph) Stop!Loops {
+        let alloc = ctx.alloc()
+        var loops = Loops {
+            loops: List(Loop).init(alloc),
+            inner: List(?LoopId).init(alloc),
+            body_first: List(u32).init(alloc),
+            body: List(BlockId).init(alloc),
+            entry_first: List(u32).init(alloc),
+            entries: List(BlockId).init(alloc),
+            exit_first: List(u32).init(alloc),
+            exits: List(Edge).init(alloc),
+        }
+        errdefer loops.deinit()
+        for _ in 0..graph.block_count() { loops.inner.push(None)? }
+        var havlak = Havlak.init(ctx, graph)?
+        defer havlak.deinit()
+        havlak.run(ctx, graph)?
+        loops.adopt(ctx, graph, &havlak)?
+        loops.fill_bodies(ctx, graph)?
+        loops.fill_entries(ctx, graph)?
+        loops.fill_exits(ctx, graph)?
+        Ok(loops)
+    }
+
+    /// Frees the forest.
+    pub fn deinit(self: Loops) void {
+        let Loops { loops, inner, body_first, body, entry_first, entries, exit_first, exits } = self
+        loops.deinit()
+        inner.deinit()
+        body_first.deinit()
+        body.deinit()
+        entry_first.deinit()
+        entries.deinit()
+        exit_first.deinit()
+        exits.deinit()
+    }
+
+    /// Every loop, outer loops before the loops they hold.
+    pub fn ids(self: &Loops) Run(LoopId) { Run(LoopId).init(LoopId.MIN, count(self.loops.len())) }
+
+    /// The loop `id`.
+    pub fn get(self: &Loops, id: LoopId) Loop {
+        *(self.loops.get(id.raw() as usize) ?? fatal_bug("flow: a loop of another function"))
+    }
+
+    /// The innermost loop that holds `block`, if any.
+    pub fn loop_of(self: &Loops, block: BlockId) ?LoopId {
+        *(self.inner.get(block.raw() as usize) ?? return None)
+    }
+
+    /// True when `block` is in the body of `id` (nested loops included).
+    pub fn contains(self: &Loops, id: LoopId, block: BlockId) bool {
+        var at = self.loop_of(block)
+        while at is Some(have) {
+            if have == id { return true }
+            if have.raw() < id.raw() { return false }
+            at = self.get(have).parent
+        }
+        false
+    }
+
+    /// True when `block` is the header of a loop.
+    pub fn is_header(self: &Loops, block: BlockId) bool {
+        let id = self.loop_of(block) ?? return false
+        self.get(id).header == block
+    }
+
+    /// Every block of loop `id`, nested loops included, in block order.
+    pub fn blocks(self: &Loops, id: LoopId) []BlockId {
+        run_of(BlockId, &self.body_first, &self.body, id)
+    }
+
+    /// The blocks control enters loop `id` by: its header, then any others, in block order.
+    pub fn entries(self: &Loops, id: LoopId) []BlockId {
+        run_of(BlockId, &self.entry_first, &self.entries, id)
+    }
+
+    /// The edges that leave loop `id`.
+    pub fn exits(self: &Loops, id: LoopId) []Edge {
+        run_of(Edge, &self.exit_first, &self.exits, id)
+    }
+
+    // Turns Havlak's headers into loops numbered by header pre-order, and each block's innermost loop.
+    fn adopt(self: &mut Loops, ctx: &Ctx, graph: &Graph, havlak: &Havlak) Stop!void {
+        let total = havlak.found.len()
+        // `found` is in decreasing header pre-order: loop `id` is `found[total - 1 - id]`.
+        for index in 0..total {
+            let found = *(havlak.found.get(total - 1 - index)
+                ?? return Err(ctx.bug("flow: a lost loop")))
+            let header = graph.at_pre(found.header) ?? return Err(ctx.bug("flow: a lost header"))
+            let parent = havlak.parent_loop(found.header, total)
+            let depth = if parent is Some(p) { self.get(p).depth + 1 } else { 1 }
+            self.loops.push(Loop { header, parent, depth, irreducible: found.irreducible })?
+        }
+        for number in 0..graph.reachable_count() {
+            let block = graph.at_pre(number) ?? continue
+            if havlak.innermost(number, total) is Some(id) {
+                if self.inner.get_mut(block.raw() as usize) is Some(slot) { *slot = Some(id) }
+            }
+        }
+        Ok()
+    }
+
+    fn fill_bodies(self: &mut Loops, ctx: &Ctx, graph: &Graph) Stop!void {
+        defer var pairs = List((u32, BlockId)).init(ctx.alloc())
+        for index in 0..graph.block_count() {
+            let block = BlockId.try_from(index) ?? continue
+            var at = self.loop_of(block)
+            while at is Some(id) {
+                pairs.push((id.raw(), block))?
+                at = self.get(id).parent
+            }
+        }
+        group(BlockId, &mut pairs, count(self.loops.len()), &mut self.body_first, &mut self.body)
+    }
+
+    fn fill_entries(self: &mut Loops, ctx: &Ctx, graph: &Graph) Stop!void {
+        defer var pairs = List((u32, BlockId)).init(ctx.alloc())
+        for id in self.ids().iter() { pairs.push((id.raw(), self.get(id).header))? }
+        for index in 0..graph.block_count() {
+            let block = BlockId.try_from(index) ?? continue
+            ctx.check()?
+            var at = self.loop_of(block)
+            while at is Some(id) {
+                let entered = self.get(id).header != block and
+                    self.entered_from_outside(graph, id, block)
+                if entered { pairs.push((id.raw(), block))? }
+                at = self.get(id).parent
+            }
+        }
+        group(
+            BlockId,
+            &mut pairs,
+            count(self.loops.len()),
+            &mut self.entry_first,
+            &mut self.entries,
+        )
+    }
+
+    fn entered_from_outside(self: &Loops, graph: &Graph, id: LoopId, block: BlockId) bool {
+        for pred in graph.preds(block) {
+            if graph.reachable(pred) and not self.contains(id, pred) { return true }
+        }
+        false
+    }
+
+    fn fill_exits(self: &mut Loops, ctx: &Ctx, graph: &Graph) Stop!void {
+        defer var pairs = List((u32, Edge)).init(ctx.alloc())
+        for index in 0..graph.block_count() {
+            let from = BlockId.try_from(index) ?? continue
+            ctx.check()?
+            for to in graph.succs(from) {
+                var at = self.loop_of(from)
+                while at is Some(id) {
+                    if self.contains(id, to) { break }
+                    pairs.push((id.raw(), Edge { from, to }))?
+                    at = self.get(id).parent
+                }
+            }
+        }
+        group(Edge, &mut pairs, count(self.loops.len()), &mut self.exit_first, &mut self.exits)
+    }
+}
+
+// The state of Havlak's pass, in pre-order numbers.
+const Havlak = linear struct {
+    // Predecessors split into those along a back edge (from a search-tree descendant) and the
+    // others; flat, with a start per node.
+    back_first: List(u32),
+    back: List(u32),
+    other_first: List(u32),
+    other: List(u32),
+    // Predecessors added to a node's others when an irreducible loop is collapsed into it, as
+    // linked lists: the head per node, and per entry its node and the next entry.
+    extra_head: List(?u32),
+    extra: List((u32, ?u32)),
+    // Union-find: a node's representative is the header of the outermost loop found so far that
+    // holds it.
+    uf: List(u32),
+    // Per node: the header of the innermost loop holding it, not counting the loop it heads.
+    header: List(?u32),
+    // Per node: the index in `found` of the loop it heads.
+    heads: List(?u32),
+    // Per node: the header whose pool holds it now, plus one.
+    pooled: List(u32),
+    pool: List(u32),
+    work: List(u32),
+    found: List(Found),
+
+    fn init(ctx: &Ctx, graph: &Graph) Stop!Havlak {
+        let alloc = ctx.alloc()
+        var state = Havlak {
+            back_first: List(u32).init(alloc),
+            back: List(u32).init(alloc),
+            other_first: List(u32).init(alloc),
+            other: List(u32).init(alloc),
+            extra_head: List(?u32).init(alloc),
+            extra: List((u32, ?u32)).init(alloc),
+            uf: List(u32).init(alloc),
+            header: List(?u32).init(alloc),
+            heads: List(?u32).init(alloc),
+            pooled: List(u32).init(alloc),
+            pool: List(u32).init(alloc),
+            work: List(u32).init(alloc),
+            found: List(Found).init(alloc),
+        }
+        errdefer state.deinit()
+        for number in 0..graph.reachable_count() {
+            ctx.check()?
+            state.back_first.push(count(state.back.len()))?
+            state.other_first.push(count(state.other.len()))?
+            let block = graph.at_pre(number) ?? return Err(ctx.bug("flow: a lost block"))
+            for pred in graph.preds(block) {
+                let from = graph.pre_index(pred) ?? continue
+                if graph.tree_contains(number, from) {
+                    state.back.push(from)?
+                } else {
+                    state.other.push(from)?
+                }
+            }
+            state.extra_head.push(None)?
+            state.uf.push(number)?
+            state.header.push(None)?
+            state.heads.push(None)?
+            state.pooled.push(0)?
+        }
+        state.back_first.push(count(state.back.len()))?
+        state.other_first.push(count(state.other.len()))?
+        Ok(state)
+    }
+
+    fn deinit(self: Havlak) void {
+        let Havlak {
+            back_first,
+            back,
+            other_first,
+            other,
+            extra_head,
+            extra,
+            uf,
+            header,
+            heads,
+            pooled,
+            pool,
+            work,
+            found,
+        } = self
+        back_first.deinit()
+        back.deinit()
+        other_first.deinit()
+        other.deinit()
+        extra_head.deinit()
+        extra.deinit()
+        uf.deinit()
+        header.deinit()
+        heads.deinit()
+        pooled.deinit()
+        pool.deinit()
+        work.deinit()
+        found.deinit()
+    }
+
+    // Visits the possible headers from the last numbered to the first.
+    fn run(self: &mut Havlak, ctx: &Ctx, graph: &Graph) Stop!void {
+        var index = graph.reachable_count()
+        while index > 0 {
+            index -= 1
+            ctx.check()?
+            self.visit(graph, index)?
+        }
+        Ok()
+    }
+
+    // Collects the loop headed by `w`, if there is one.
+    fn visit(self: &mut Havlak, graph: &Graph, w: u32) Stop!void {
+        self.pool.clear()
+        self.work.clear()
+        var self_loop = false
+        let (back_lo, back_hi) = self.back_run(w)
+        for at in back_lo..back_hi {
+            let from = *(self.back.get(at as usize) ?? continue)
+            if from == w {
+                self_loop = true
+            } else {
+                self.add_to_pool(w, self.find(from))?
+            }
+        }
+        var irreducible = false
+        while self.work.pop() is Some(x) {
+            irreducible = self.follow(graph, w, x)? or irreducible
+        }
+        if self.pool.is_empty() and not self_loop { return Ok() }
+        set(&mut self.heads, w, Some(count(self.found.len())))
+        self.found.push(Found { header: w, irreducible })?
+        for index in 0..self.pool.len() {
+            let member = *(self.pool.get(index) ?? continue)
+            set(&mut self.header, member, Some(w))
+            set_u32(&mut self.uf, member, w)
+        }
+        Ok()
+    }
+
+    // The loop (an index in `found`, turned into a `LoopId` given `total` loops) that `node`
+    // is innermost in: its own when it is a header.
+    fn innermost(self: &Havlak, node: u32, total: usize) ?LoopId {
+        if self.heads_of(node) is Some(index) { return loop_id(index, total) }
+        let outer = self.header_of(node) ?? return None
+        loop_id(self.heads_of(outer) ?? return None, total)
+    }
+
+    // The loop around the loop headed by `header`.
+    fn parent_loop(self: &Havlak, header: u32, total: usize) ?LoopId {
+        let outer = self.header_of(header) ?? return None
+        loop_id(self.heads_of(outer) ?? return None, total)
+    }
+
+    // Follows the non-back predecessors of pool member `x` of header `w`; true when one enters
+    // from outside `w`'s search subtree.
+    fn follow(self: &mut Havlak, graph: &Graph, w: u32, x: u32) Stop!bool {
+        var irreducible = false
+        let (other_lo, other_hi) = self.other_run(x)
+        for at in other_lo..other_hi {
+            let from = *(self.other.get(at as usize) ?? continue)
+            irreducible = self.take(graph, w, from)? or irreducible
+        }
+        var link = self.extra_of(x)
+        while link is Some(entry) {
+            let (from, next) = *(self.extra.get(entry as usize) ?? break)
+            irreducible = self.take(graph, w, from)? or irreducible
+            link = next
+        }
+        Ok(irreducible)
+    }
+
+    fn take(self: &mut Havlak, graph: &Graph, w: u32, from: u32) Stop!bool {
+        let rep = self.find(from)
+        if not graph.tree_contains(w, rep) {
+            let head = self.extra_of(w)
+            self.extra_head_set(w, Some(count(self.extra.len())))
+            self.extra.push((rep, head))?
+            return Ok(true)
+        }
+        if rep != w { self.add_to_pool(w, rep)? }
+        Ok(false)
+    }
+
+    fn add_to_pool(self: &mut Havlak, w: u32, node: u32) Stop!void {
+        let mark = self.pooled.get_mut(node as usize) ?? return Ok()
+        if *mark == w + 1 { return Ok() }
+        *mark = w + 1
+        self.pool.push(node)?
+        self.work.push(node)?
+        Ok()
+    }
+
+    // The representative of `node`, compressing the path to it.
+    fn find(self: &mut Havlak, node: u32) u32 {
+        var root = node
+        while get_u32(&self.uf, root) != root { root = get_u32(&self.uf, root) }
+        var at = node
+        while at != root {
+            let next = get_u32(&self.uf, at)
+            set_u32(&mut self.uf, at, root)
+            at = next
+        }
+        root
+    }
+
+    fn back_run(self: &Havlak, node: u32) (u32, u32) { span(&self.back_first, node) }
+    fn other_run(self: &Havlak, node: u32) (u32, u32) { span(&self.other_first, node) }
+    fn extra_of(self: &Havlak, node: u32) ?u32 {
+        *(self.extra_head.get(node as usize) ?? return None)
+    }
+    fn extra_head_set(self: &mut Havlak, node: u32, head: ?u32) void {
+        set(&mut self.extra_head, node, head)
+    }
+    fn header_of(self: &Havlak, node: u32) ?u32 { *(self.header.get(node as usize) ?? return None) }
+    fn heads_of(self: &Havlak, node: u32) ?u32 { *(self.heads.get(node as usize) ?? return None) }
+}
+
+// Loop ids number loops by header pre-order; `found` holds them in the opposite order.
+fn loop_id(index: u32, total: usize) ?LoopId {
+    let rank = total.checked_sub(index as usize + 1) ?? return None
+    LoopId.try_from(count(rank))
+}
+
+// The run of `items` that belongs to loop `id`.
+fn run_of(comptime T: type, first: &List(u32), items: &List(T), id: LoopId) []T {
+    let lo = *(first.get(id.raw() as usize) ?? return &[]) as usize
+    let hi = *(first.get(id.raw() as usize + 1) ?? return &[]) as usize
+    items.as_slice().slice(lo, hi) ?? &[]
+}
+
+// Turns (loop, item) pairs into a start per loop and the items in loop order, keeping the order
+// of the pairs within a loop.
+fn group(
+    comptime T: type,
+    pairs: &mut List((u32, T)),
+    loops: u32,
+    first: &mut List(u32),
+    items: &mut List(T),
+) Stop!void {
+    pairs.sort_by_key(fn (pair) { pair.0 })?
+    var at: usize = 0
+    for id in 0..loops {
+        first.push(count(items.len()))?
+        while pairs.get(at) is Some(pair) and pair.0 == id {
+            items.push(pair.1)?
+            at += 1
+        }
+    }
+    first.push(count(items.len()))?
+    Ok()
+}
+
+// The bounds `(first[node], first[node + 1])` of a node's entries in a flat per-node array.
+fn span(first: &List(u32), node: u32) (u32, u32) {
+    let lo = *(first.get(node as usize) ?? return (0, 0))
+    let hi = *(first.get(node as usize + 1) ?? return (0, 0))
+    (lo, hi)
+}
+
+fn get_u32(list: &List(u32), index: u32) u32 { *(list.get(index as usize) ?? return index) }
+
+fn set_u32(list: &mut List(u32), index: u32, value: u32) void {
+    if list.get_mut(index as usize) is Some(slot) { *slot = value }
+}
+
+fn set(list: &mut List(?u32), index: u32, value: ?u32) void {
+    if list.get_mut(index as usize) is Some(slot) { *slot = value }
+}
+
+// A length as a 32-bit number: a function has fewer than 2^32 blocks.
+fn count(len: usize) u32 { len.truncate(u32) }
