@@ -7,7 +7,10 @@
 // of its parts in reverse, so that they run in source order.  Running in source order is what
 // makes the eager binding right: when a name is met, the locals in `active` are exactly those
 // declared before it in the scopes that hold it, so its binding is the latest of its name and
-// mark there.
+// mark there.  That latest local is found without a scan of `active`: `heads` holds, per name, its
+// innermost active local, and `prior` the local each one hid, so a lookup follows the (name, mark)
+// chain and leaving a scope restores the heads (the shadowing chains of rustc's ribs and
+// rust-analyzer's `ExprScopes`, with a dense array of heads indexed by symbol).
 //
 // `index.items` decides what a top-level item is and starts the walk; the tasks for type bodies
 // and their members are `index.items`'s too (`Task.Member`), through `Walker.declare`.
@@ -195,6 +198,8 @@ pub const Walker = struct {
     tasks: List(Task),
     item_uses: List(Use),
     active: List(u32),
+    heads: List(?LocalId),
+    prior: List(?LocalId),
     frames: List(Frame),
     counts: List(Counts),
     module_counts: Counts,
@@ -220,6 +225,8 @@ pub const Walker = struct {
             tasks: List(Task).init(alloc),
             item_uses: List(Use).init(alloc),
             active: List(u32).init(alloc),
+            heads: List(?LocalId).init(alloc),
+            prior: List(?LocalId).init(alloc),
             frames: List(Frame).init(alloc),
             counts: List(Counts).init(alloc),
             module_counts: Counts.ZERO,
@@ -236,10 +243,12 @@ pub const Walker = struct {
 
     /// Frees the walker's stacks.
     pub fn deinit(self: Walker) void {
-        let Walker { tasks, item_uses, active, frames, counts, .. } = self
+        let Walker { tasks, item_uses, active, heads, prior, frames, counts, .. } = self
         tasks.deinit()
         item_uses.deinit()
         active.deinit()
+        heads.deinit()
+        prior.deinit()
         frames.deinit()
         counts.deinit()
     }
@@ -252,6 +261,8 @@ pub const Walker = struct {
         self.first_node = found.first_node.raw()
         self.first_tok = found.first_tok.raw()
         self.active.clear()
+        self.heads.clear()
+        self.prior.clear()
         self.frames.clear()
         self.item_uses.clear()
         self.item_start = ItemRanges {
@@ -403,7 +414,13 @@ pub const Walker = struct {
     /// Closes the innermost scope: its locals are no longer visible.
     pub fn close_scope(self: &mut Walker) void {
         let frame = self.frames.pop() ?? return
-        self.active.truncate(frame.active as usize)
+        while self.active.len() > frame.active as usize {
+            let at = self.active.pop() ?? break
+            let local = *(self.t.locals.get(at as usize) ?? continue)
+            let id = (at - self.item_start.locals) as usize
+            let hidden = *(self.prior.get(id) ?? continue)
+            if self.heads.get_mut(local.name.raw() as usize) is Some(head) { *head = hidden }
+        }
     }
 
     /// Pushes the tasks that open a scope of `kind` over the subtree of `node`, run `inner`, and
@@ -414,16 +431,24 @@ pub const Walker = struct {
 
     /// The local a name with `mark` refers to here.
     fn lookup(self: &Walker, name: Sym, mark: Mark) ?LocalId {
-        var i = self.active.len()
-        while i > 0 {
-            i -= 1
-            let at = *(self.active.get(i) ?? continue)
-            let found = self.t.locals.get(at as usize) ?? continue
-            if found.name == name and found.mark == mark {
-                return LocalId.try_from(at - self.item_start.locals)
-            }
+        var link = *(self.heads.get(name.raw() as usize) ?? return None)
+        while link is Some(id) {
+            let found = self.t.locals.get((self.item_start.locals + id.raw()) as usize)
+                ?? return None
+            if found.mark == mark { return Some(id) }
+            link = *(self.prior.get(id.raw() as usize) ?? return None)
         }
         None
+    }
+
+    // Makes the local `id` of `name` the innermost of its name, remembering the one it hides.
+    fn set_head(self: &mut Walker, name: Sym, id: LocalId) Stop!void {
+        let slot = name.raw() as usize
+        if slot >= self.heads.len() { self.heads.push_n(slot + 1 - self.heads.len(), None)? }
+        let head = self.heads.get_mut(slot) ?? return Err(.Bug)
+        self.prior.push(*head)?
+        *head = Some(id)
+        Ok()
     }
 
     /// Records a use of the name `tok` at `node`.
@@ -455,6 +480,7 @@ pub const Walker = struct {
             outer,
         })?
         self.active.push(at)?
+        self.set_head(name, id)?
         self.item_uses.push(Use { node: self.off(task.node), binding: Some(id) })?
         Ok()
     }
@@ -729,6 +755,7 @@ pub const Walker = struct {
             let binding = self.lookup(name, self.marks.mark_of(tok))
             let frame = self.frames.last() ?? return Err(.Bug)
             let at = self.t.locals.len().truncate(u32)
+            let id = LocalId.try_from(at - self.item_start.locals) ?? return Err(.OutOfMemory)
             self.t.locals.push(Local {
                 name,
                 mark: self.marks.mark_of(tok),
@@ -742,6 +769,7 @@ pub const Walker = struct {
                 outer: binding,
             })?
             self.active.push(at)?
+            self.set_head(name, id)?
         }
         Ok()
     }
