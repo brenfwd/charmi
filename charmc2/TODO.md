@@ -49,6 +49,9 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
   union writes it as `E!T`; the help of the compile-time side-effect diagnostic says what section 6.1 says
   (compile-time code may create and consume linear values; its result may not be one).
 - A `select` evaluated at compile time is reported at the `select` keyword, not inside the standard library.
+- A type that holds itself by value (T0502) is one diagnostic per cycle, at its first member in source order with
+  a note per link, not one per member; a link through `?T` or an array names the nominal types alone
+  (`` `B.a` stores `A` by value ``), not the wrapper (`?A`) and its `Some` (sema/decl, sema/queries/infinite).
 - An unknown key in any table of `charmi.toml`, `[package.dist.hooks]` included, is a diagnostic.
 - A manifest error inside an inline table (a target, a profile, a generate step written inline) points at the
   entry; the installed compiler prints some of these with no location.
@@ -57,6 +60,9 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
   (the installed compiler refuses or lacks them).
 - An atomic ordering that is not valid for the operation is a compile error at the call, not a back-end failure.
 - Reading a `mem.uninit` value at compile time is the uninitialized-read diagnostic, not 0.
+- Charmi's own convention passes a vector of 9 to 16 bytes as two 8-byte chunks in two float registers and a mask
+  as one integer (`backend/abi/own.charmi` rule 6), whatever the installed compiler does: no target needs a
+  register wider than 8 bytes, and nothing outside the compiler observes it.
 - `gen_write` and `gen_read` outside a generator, and `c_layout` of a type that does not fit the target, are
   compile errors (today: nothing, a run-time stop, and zeros).
 - `charmi help build` says the leak check applies to every form of `main` that takes the environment.
@@ -74,6 +80,8 @@ on both until then)
   (the builtin tables record both).
 - `docs/tooling.md`'s examples of symbol names take the shape `types.mangle` writes (the package is always
   written; no braces around a closure's segment).
+- Glob imports treat every built-in name the same way, one rule: today a glob-imported `Some`, `None`, `Ok` or
+  `Err` does not hide the built-in variant while a glob-imported `Vector` hides the built-in type (spec 7.3).
 - Candidates for better spellings of types and values in messages are listed at the top of
   `charmc2/src/types/fixtures/display/shapes.txt` (the inferred error set written out in full everywhere, a
   two-value payload shown as a tuple, byte arrays against byte slices, private fields shown, enum arguments

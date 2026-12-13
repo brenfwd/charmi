@@ -1,0 +1,162 @@
+// backend.lir.lower_term: the terminators of CIR lowered.
+//
+// Exports, each imported by name (`import backend.lir.lower_term.terminator`): `terminator`; for
+// the lowering alone.
+//
+// A `switch_int` whose values are close together is one `switch` on the value less the lowest
+// one; one on values far apart first computes the number of the matching arm with a `select`
+// per arm, then switches on it.  A `switch_case` switches on the variant's index.  Neither adds
+// a block, so the value tested never has to cross one.
+
+import backend.lir.inst.BlockId
+import backend.lir.inst.Class
+import backend.lir.inst.Operand as LirOperand
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower_call
+import backend.lir.lower_mem
+import backend.lir.lower_ops
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.BlockId as CirBlock
+import cir.inst.Branch
+import cir.inst.SwitchCase
+import cir.inst.SwitchInt
+
+// A switch on values spread wider than this many entries beyond its arms uses selects.
+const SPARE_ENTRIES: u128 = 16
+
+/// Ends the LIR block of `block` as its terminator says.
+pub fn terminator(l: &mut Lower, ctx: &Ctx, block: CirBlock) Stop!void {
+    match l.f.terminator(block) {
+        .Goto(target) => l.b.jump(l.block_of(target)),
+        .Branch(v) => branch(l, ctx, &v),
+        .SwitchInt(v) => switch_int(l, ctx, &v),
+        .SwitchCase(v) => switch_case(l, ctx, &v),
+        .Return => lower_call.ret(l, ctx),
+        .Unreachable => l.b.unreachable(),
+    }
+}
+
+fn branch(l: &mut Lower, ctx: &Ctx, v: &Branch) Stop!void {
+    let on_true = l.block_of(v.on_true)
+    let on_false = l.block_of(v.on_false)
+    if v.cond is .Const(value) and l.env.types.pool.value_key(value) is .Bool(flag) {
+        return l.b.jump(if flag { on_true } else { on_false })
+    }
+    let cond = lower_mem.read_reg(l, ctx, &v.cond)?
+    l.b.cmp_branch(.Ne, cond, .Imm(0), on_true, on_false)
+}
+
+fn switch_int(l: &mut Lower, ctx: &Ctx, v: &SwitchInt) Stop!void {
+    let value = lower_mem.read_reg(l, ctx, &v.value)?
+    let class = l.b.class_of(value)
+    defer var values = List(i128).init(ctx.alloc())
+    for arm in v.arms {
+        let .Int(number) = l.env.types.pool.value_key(arm.value) else {
+            return Err(ctx.bug("lir.lower: a switch arm that is not an integer"))
+        }
+        values.push(number.bits.bit_cast(i128))?
+    }
+    let default = l.block_of(v.default)
+    let lowest = min_of(values.as_slice()) ?? return l.b.jump(default)
+    let highest = max_of(values.as_slice()) ?? lowest
+    let spread = (highest - lowest).bit_cast(u128)
+    if spread <= values.len() as u128 * 2 + SPARE_ENTRIES {
+        dense(l, ctx, v, value, values.as_slice(), lowest, spread.truncate(u32) + 1)
+    } else {
+        sparse(l, ctx, v, value, class, values.as_slice())
+    }
+}
+
+// A table indexed by the value less the lowest value of an arm.
+fn dense(
+    l: &mut Lower,
+    ctx: &Ctx,
+    v: &SwitchInt,
+    value: VReg,
+    values: []i128,
+    lowest: i128,
+    entries: u32,
+) Stop!void {
+    let class = l.b.class_of(value)
+    let index = if lowest == 0 {
+        value
+    } else {
+        let low = lower_mem.imm_or_reg(l, class, lowest.truncate(i64))?
+        l.b.binary(.Sub, value, low)?
+    }
+    let default = l.block_of(v.default)
+    defer var table = List(BlockId).init(ctx.alloc())
+    for _ in 0..entries { table.push(default)? }
+    // The first arm of a value wins, as in CIR's order.
+    var k = v.arms.len
+    while k > 0 {
+        k -= 1
+        let at = ((*(values.get(k) ?? &lowest)) - lowest).truncate(usize)
+        if table.get_mut(at) is Some(entry) { *entry = l.block_of(v.arms[k].target) }
+    }
+    l.b.switch_to(index, default, table.as_slice())
+}
+
+// The number of the matching arm by selects, then a table of the arms.
+fn sparse(
+    l: &mut Lower,
+    ctx: &Ctx,
+    v: &SwitchInt,
+    value: VReg,
+    class: Class,
+    values: []i128,
+) Stop!void {
+    // No arm: the number of arms, past the table, so the switch takes its default.
+    var index = l.b.iconst(.I32, (values.len as u64).bit_cast(i64))?
+    var k = values.len
+    while k > 0 {
+        k -= 1
+        let probe = arm_operand(l, class, values[k])?
+        let mine = l.b.iconst(.I32, (k as u64).bit_cast(i64))?
+        index = l.b.select(.Eq, value, probe, mine, index)?
+    }
+    defer var table = List(BlockId).init(ctx.alloc())
+    for arm in v.arms { table.push(l.block_of(arm.target))? }
+    l.b.switch_to(index, l.block_of(v.default), table.as_slice())
+}
+
+// The value of an arm as the second operand of a comparison at `class`.
+fn arm_operand(l: &mut Lower, class: Class, number: i128) Stop!LirOperand {
+    let bits = lower_mem.cut(number.truncate(i64), class)
+    lower_mem.imm_or_reg(l, class, bits)
+}
+
+fn switch_case(l: &mut Lower, ctx: &Ctx, v: &SwitchCase) Stop!void {
+    let ty = lower_mem.place_type(l, ctx, v.of)?
+    let cases = l.env.types.case_count(ctx, ty)? ?? return Err(ctx.bug("lir.lower: cases"))
+    let index = lower_ops.discriminant_of(l, ctx, v.of)?
+    // With no default every variant has an arm, and any arm's block serves for the impossible rest.
+    let first = v.arms.get(0) ?? return Err(ctx.bug("lir.lower: a switch_case without arms"))
+    let default = l.block_of(v.default ?? first.target)
+    defer var table = List(BlockId).init(ctx.alloc())
+    for _ in 0..cases { table.push(default)? }
+    for arm in v.arms {
+        if table.get_mut(arm.variant as usize) is Some(entry) { *entry = l.block_of(arm.target) }
+    }
+    l.b.switch_to(index, default, table.as_slice())
+}
+
+fn min_of(values: []i128) ?i128 {
+    var found: ?i128 = None
+    for value in values {
+        if found is Some(have) and have <= value { continue }
+        found = Some(value)
+    }
+    found
+}
+
+fn max_of(values: []i128) ?i128 {
+    var found: ?i128 = None
+    for value in values {
+        if found is Some(have) and have >= value { continue }
+        found = Some(value)
+    }
+    found
+}

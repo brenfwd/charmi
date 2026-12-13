@@ -1,0 +1,120 @@
+// sema.tyexpr.declared: the type a declaration stands for.
+//
+// Exports, each imported by name (`import sema.tyexpr.declared.declared_type`): `declared_type`,
+// `body_type`, `inferred_result`, `entry_decl`.
+//
+// A constant whose value is a type body (`struct`, `enum`, `union`, `interface`, `distinct`,
+// after its attributes and `pub destructure`) is a nominal type of its own: the pool's key is the
+// constant and no arguments, made without evaluating anything (`type_of_decl` then says what it
+// is made of).  A type body written anywhere else in a type position (a function's result, a
+// field's type) is the nominal type of the entry that holds it (`index.entry.TypeBody.holder`).
+// Any other constant is a type when its value is one (`const_value`: an alias, a type made by a
+// call); anything else is no type.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import index.entry.EntryId
+import index.entry.EntryKind
+import index.file.FileIndex
+import sema.queries.host.Host
+import sema.queries.item_head.ItemHead
+import sema.queries.key.DeclKey
+import sema.query.db.Db
+import sema.resolve.path.type_value
+import sema.tyexpr.site.Deep
+import sema.tyexpr.site.Out
+import sema.tyexpr.site.Typed
+import sema.tyexpr.walk.Walk
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import syntax.view.ConstView
+import syntax.view.Decl
+import types.key.ERROR
+import types.key.NominalKey
+import types.key.NominalKind
+import types.key.TypeId
+
+/// The type `decl` stands for; `None` when it is no type.
+pub fn declared_type(db: &Db(Host), decl: DeclId) Stop!?TypeId {
+    let head = db.get(ItemHead, DeclKey.from(decl))?
+    if head.kind is Some(kind) and kind != EntryKind.Const { return Ok(None) }
+    if written_kind(db, decl)? is Some(kind) {
+        let host = db.host()
+        let key = NominalKey { kind, decl, args: &[] }
+        return Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Nominal(key))?))
+    }
+    type_value(db, decl)
+}
+
+// The kind of the type body a constant's value is, when it is one.
+fn written_kind(db: &Db(Host), decl: DeclId) Stop!?NominalKind {
+    let Some(found) = db.host().items.item(db.job(), decl)? else { return Ok(None) }
+    let syn = found.syntax
+    let Some(view) = ConstView.from(syn, Decl.from(syn, found.node).core) else { return Ok(None) }
+    let Some(value) = view.value() else { return Ok(None) }
+    Ok(body_kind(syn, Decl.from(syn, value).core))
+}
+
+// The nominal kind of a type body node.
+fn body_kind(syn: Syntax, node: Node) ?NominalKind {
+    match syn.kind(node) {
+        .StructType => Some(.Struct),
+        .EnumType => Some(.Enum),
+        .UnionType => Some(.Union),
+        .InterfaceType => Some(.Interface),
+        .Distinct => Some(.Distinct),
+        _ => None,
+    }
+}
+
+/// The type of a type body written in a type position other than a constant's value: the
+/// nominal type of the entry that holds it.
+pub fn body_type(w: &Walk, out: &mut Out, node: Node) Deep!Typed {
+    let syn = w.syn()
+    let Some(kind) = body_kind(syn, node) else { return Ok(.Known(ERROR)) }
+    let Some(holder) = holder_of(w, node)? else {
+        return Err(.Stop(w.db.ctx().unimplemented("a type body outside a declaration")))
+    }
+    let key = NominalKey { kind, decl: holder, args: &[] }
+    Ok(.Known(w.intern(.Nominal(key))?))
+}
+
+// The declaration a type body's members belong to, from the module's index.
+fn holder_of(w: &Walk, node: Node) Deep!?DeclId {
+    let host = w.db.host()
+    let syn = w.syn()
+    let Some(index) = host.modules.index_of(w.site.module) else { return Ok(None) }
+    let Some(offset) = syn.offset_in_item(node) else { return Ok(None) }
+    for body in index.bodies() {
+        if body.item != w.site.syntax.item or body.node != offset { continue }
+        let Some(entry) = body.holder else { return Ok(None) }
+        return Ok(Some(entry_decl(w.db, w.site.module, index, entry)?))
+    }
+    Ok(None)
+}
+
+/// The declaration of an entry of `module`'s index: its path, from the module down.
+pub fn entry_decl(db: &Db(Host), module: DeclId, index: &FileIndex, entry: EntryId) Stop!DeclId {
+    let host = db.host()
+    var chain = List(Segment).init(db.ctx().alloc())
+    defer chain.deinit()
+    var at: ?EntryId = Some(entry)
+    while at is Some(id) {
+        let found = index.entry(id)
+        chain.push(found.segment)?
+        at = found.parent
+    }
+    var decl = module
+    while chain.pop() is Some(segment) {
+        decl = host.decls.intern(host.symbols, Some(decl), segment)?
+    }
+    Ok(decl)
+}
+
+/// The type node of `T` when `node` is a function's result `!T` (its error set inferred).
+pub fn inferred_result(syn: Syntax, node: Node) ?Node {
+    if syn.kind(node) != NodeKind.ErrUnion or syn.child(node, 0) is Some(_) { return None }
+    syn.child(node, 1)
+}

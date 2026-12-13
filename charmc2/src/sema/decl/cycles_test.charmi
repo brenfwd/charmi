@@ -1,0 +1,167 @@
+// sema.decl.cycles_test: the declaration cycles, each reported once with its chain, the same from
+// every entry point.
+//
+// - A struct that holds itself by value, through another: `type_of_decl` of `A` asks for `B`'s,
+//   which asks for `A`'s; one T0502 at `A.b`, a note per link.
+// - A constant defined by itself, and two type functions that call each other: `const_value` is
+//   computed by a stand-in that asks for the value of the first item of the module the
+//   declaration's text names after its own name (`const A: i32 = A + 1` asks for `A`, `fn F(..)
+//   type { G(T) }` for `G`), as evaluation will; one T0002 per cycle.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import diag.buf.Buf
+import sema.decl.provide.provide
+import sema.decl.written.Written
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.const_value.Constant
+import sema.queries.cycles.item_decl
+import sema.queries.host.Host
+import sema.queries.key.TypeKey
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.Source
+import sema.queries.kit.provide_inputs
+import sema.queries.kit.run
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import sema.resolve.provide.provide as provide_resolve
+import sema.tyexpr.declared.declared_type
+import source.files.Files
+import std.str
+import std.testing
+import types.kit.Kit
+
+const HOLDERS: []u8 = "const A = struct { x: i32, b: B }\nconst B = struct { a: ?A }\n"
+const SELF: []u8 = "const A: i32 = A + 1\n"
+const CALLERS: []u8 = "fn F(comptime T: type) type { G(T) }\nfn G(comptime T: type) type { F(T) }\n"
+
+// What is asked first.
+const Ask = enum { TypeOf, ValueOf }
+
+// The lines of the diagnostics reported when `entry` of `text` (the module `app.main`) is asked
+// for first.
+fn reported(alloc: Allocator, text: []u8, entry: []u8, ask: Ask, out: &mut List(u8)) Stop!void {
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, &[Source { module: "app.main", text }])?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    provide(&mut engine)?
+    provide_resolve(&mut engine)?
+    engine.provide(ConstValue, chase)?
+    let decl = Session.decl(&base, entry)?
+    run(void, alloc, &base, &engine, &host, fn |decl, ask| (db) Stop!void { enter(db, decl, ask) })?
+    let files = &parsed.files
+    engine.diagnostics(alloc, fn |files, out| (buf) Stop!void { describe(files, buf, out) })
+}
+
+fn enter(db: &Db(Host), decl: DeclId, ask: Ask) Stop!void {
+    match ask {
+        .TypeOf => {
+            let Some(ty) = declared_type(db, decl)? else { return Err(.Bug) }
+            _ = db.get(TypeOfDecl, TypeKey.from(ty))?
+        },
+        .ValueOf => { _ = db.get(ConstValue, ConstKey { item: .Decl(decl), slot: .Value })? },
+    }
+    Ok()
+}
+
+// The stand-in `const_value`: the value of the first item the declaration names after its own
+// name.
+fn chase(db: &Db(Host), key: &ConstKey) Stop!Constant {
+    let host = db.host()
+    let decl = item_decl(host, key.item)
+    let Some(written) = Written.find(db, decl)? else { return Err(.Bug) }
+    let syn = written.syn()
+    let own = host.symbols.text(host.decls.segment(decl).name)
+    var past_name = false
+    for tok in syn.tokens(written.source.node) {
+        let text = syn.token_text(tok)
+        if not past_name {
+            past_name = text == own
+            continue
+        }
+        let next = host.decls.intern(
+            host.symbols,
+            Some(written.module),
+            Segment.item(host.symbols.intern(text)?),
+        )?
+        if host.exists(next) {
+            return Ok(*db.get(ConstValue, ConstKey { item: .Decl(next), slot: .Value })?)
+        }
+    }
+    Err(.Bug)
+}
+
+// A line per diagnostic of `buf` (code, place, message, notes), and frees `buf`.
+fn describe(files: &Files, buf: Buf, out: &mut List(u8)) Stop!void {
+    defer buf.deinit()
+    for d in buf.as_slice() {
+        out.extend_from_slice(d.code.text())?
+        if d.primary is Some(label) and label.at is .Abs(span) {
+            let at = files.line_col(span.file, span.lo, .Bytes)
+            var digits: [20]u8 = [0] ** 20
+            out.push(b' ')?
+            out.extend_from_slice(str.fmt_u64(&mut digits, at.line as u64))?
+            out.push(b':')?
+            out.extend_from_slice(str.fmt_u64(&mut digits, at.col as u64))?
+        }
+        out.push(b' ')?
+        out.extend_from_slice(d.message)?
+        for note in d.notes {
+            out.extend_from_slice("; ")?
+            out.extend_from_slice(note)?
+        }
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+// What each of the two entries reports, as `describe` writes it.
+fn from_both(
+    alloc: Allocator,
+    text: []u8,
+    entries: [2][]u8,
+    ask: Ask,
+    first: &mut List(u8),
+    second: &mut List(u8),
+) Stop!void {
+    reported(alloc, text, entries[0], ask, first)?
+    reported(alloc, text, entries[1], ask, second)
+}
+
+test "a struct that holds itself by value is one T0502, from either type" (alloc: Allocator) {
+    defer var first = List(u8).init(alloc)
+    defer var second = List(u8).init(alloc)
+    from_both(alloc, HOLDERS, ["app.main::A", "app.main::B"], .TypeOf, &mut first, &mut second)?
+    let expected: []u8 =
+        "T0502 1:28 recursive struct `A` has infinite size; `A.b` stores `B` by value; `B.a` stores `A` by value\n"
+    testing.expect_eq(expected, first.as_slice())?
+    testing.expect_eq(expected, second.as_slice())?
+}
+
+test "a constant defined by itself is one T0002" (alloc: Allocator) {
+    defer var first = List(u8).init(alloc)
+    defer var second = List(u8).init(alloc)
+    from_both(alloc, SELF, ["app.main::A", "app.main::A"], .ValueOf, &mut first, &mut second)?
+    let expected: []u8 = "T0002 1:7 the value of `A` depends on itself; the cycle: `A` -> `A`\n"
+    testing.expect_eq(expected, first.as_slice())?
+    testing.expect_eq(expected, second.as_slice())?
+}
+
+test "two type functions that call each other are one T0002, from either" (alloc: Allocator) {
+    defer var first = List(u8).init(alloc)
+    defer var second = List(u8).init(alloc)
+    from_both(alloc, CALLERS, ["app.main::F", "app.main::G"], .ValueOf, &mut first, &mut second)?
+    let expected: []u8 =
+        "T0002 1:4 the value of `F` depends on itself; the cycle: `F` -> `G` -> `F`\n"
+    testing.expect_eq(expected, first.as_slice())?
+    testing.expect_eq(expected, second.as_slice())?
+}

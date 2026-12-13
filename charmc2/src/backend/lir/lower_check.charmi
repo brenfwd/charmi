@@ -1,0 +1,171 @@
+// backend.lir.lower_check: the obligations left to a trap, checked before the operation.
+//
+// Exports, each imported by name (`import backend.lir.lower_check.traps`): `traps`,
+// `traps_here`, `index_traps`, `check`, `check_division`, `check_shift`, `check_fit`, `reg_of`;
+// for the lowering alone.
+//
+// An `Overflow` left to a trap is the trapping instruction itself (`lower_ops`).  Every other
+// obligation is proven or reported before a program reaches code generation; a fixture may still
+// answer one `Traps`, and then it is a `cmp_trap` on the operands, at a trap site of the
+// obligation's kind (`backend.abi.runtime.TrapKind`), just before the operation:
+//
+//   DivisorNonZero     the divisor is 0
+//   DivisionOverflow   a signed dividend is the lowest value and the divisor -1
+//   ShiftAmount        the amount, unsigned, is at least the width
+//   Index              the index, unsigned, is at least the length (the projection's own)
+//   SliceBounds        the start is after the end, or the end past the length
+//   RangeFit           an integer conversion changes the value: truncated and extended back it
+//                      differs, or a conversion between signednesses meets a negative value; or
+//                      a value converted to a `Range(T, lo, hi)` is outside [lo, hi)
+//   LenEq              the lengths of `copy_from` differ
+
+import backend.abi.runtime.TrapKind
+import backend.lir.inst.Class
+import backend.lir.inst.Cond
+import backend.lir.inst.Operand as LirOperand
+import backend.lir.inst.VReg
+import backend.lir.lower.Lower
+import backend.lir.lower_mem
+import backend.lir.lower_ops
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.ids.InstId as CirInst
+import cir.ids.ObligationId
+import cir.ids.PlaceId
+import cir.inst.ObligationKind
+import types.key.TypeId
+
+/// True when the obligation of `kind` the instruction `id` makes itself (not one of its places'
+/// projections) is left to a trap.  A reported obligation is a `Bug`.
+pub fn traps(l: &Lower, ctx: &Ctx, id: CirInst, kind: ObligationKind) Stop!bool {
+    for obligation in l.f.inst_obligations(id).iter() {
+        let found = l.f.obligation(obligation)
+        if found.kind == kind and found.place is None and answered_traps(l, ctx, obligation)? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// `traps` for the instruction being lowered.
+pub fn traps_here(l: &Lower, ctx: &Ctx, kind: ObligationKind) Stop!bool {
+    let id = l.inst ?? return Ok(false)
+    traps(l, ctx, id, kind)
+}
+
+/// True when the `Index` obligation of projection `step` of `place`, in the instruction being
+/// lowered, is left to a trap.
+pub fn index_traps(l: &Lower, ctx: &Ctx, place: PlaceId, step: u32) Stop!bool {
+    let id = l.inst ?? return Ok(false)
+    for obligation in l.f.inst_obligations(id).iter() {
+        let found = l.f.obligation(obligation)
+        if found.kind == .Index and found.place == Some(place) and found.step == step {
+            return answered_traps(l, ctx, obligation)
+        }
+    }
+    Ok(false)
+}
+
+// True for an obligation left to a trap, false for a proven one.
+fn answered_traps(l: &Lower, ctx: &Ctx, obligation: ObligationId) Stop!bool {
+    match l.proofs.get(obligation) {
+        .Proven => Ok(false),
+        .Traps => Ok(true),
+        .Reported => Err(ctx.bug("lir.lower: a reported obligation reached code generation")),
+    }
+}
+
+/// The register of `operand`: an immediate is made one.
+pub fn reg_of(l: &mut Lower, operand: LirOperand, class: Class) Stop!VReg {
+    match operand {
+        .Reg(reg) => Ok(reg),
+        .Imm(value) => l.b.iconst(class, value as i64),
+    }
+}
+
+/// Traps with `kind` at the instruction being lowered when `a cond b` holds.
+pub fn check(
+    l: &mut Lower,
+    ctx: &Ctx,
+    kind: TrapKind,
+    cond: Cond,
+    a: VReg,
+    b: LirOperand,
+) Stop!void {
+    let id = l.inst ?? return Err(ctx.bug("lir.lower: a check outside an instruction"))
+    let site = l.trap_site(ctx, id, kind)?
+    l.b.cmp_trap(cond, a, b, site)
+}
+
+/// The checks of a division or remainder `a / b` the instruction `id` left to a trap.
+pub fn check_division(
+    l: &mut Lower,
+    ctx: &Ctx,
+    id: CirInst,
+    a: VReg,
+    b: VReg,
+    signed: bool,
+) Stop!void {
+    if traps(l, ctx, id, .DivisorNonZero)? { check(l, ctx, .DivisionByZero, .Eq, b, .Imm(0))? }
+    if not signed or not traps(l, ctx, id, .DivisionOverflow)? { return Ok() }
+    let class = l.b.class_of(a)
+    let lowest = l.b.iconst(class, lowest(class.bits()))?
+    let at_lowest = l.b.cmp_set(.I8, .Eq, a, .Reg(lowest))?
+    let by_minus_one = l.b.cmp_set(.I8, .Eq, b, .Imm(-1))?
+    let both = l.b.binary(.And, at_lowest, .Reg(by_minus_one))?
+    check(l, ctx, .DivisionOverflow, .Ne, both, .Imm(0))
+}
+
+// The lowest signed value of `bits` bits, sign-extended.
+fn lowest(bits: u32) i64 {
+    match bits {
+        8 => i8.MIN as i64,
+        16 => i16.MIN as i64,
+        32 => i32.MIN as i64,
+        _ => i64.MIN,
+    }
+}
+
+/// The check of a shift by `amount` of a value of `bits` bits, when the instruction `id` left it
+/// to a trap.
+pub fn check_shift(l: &mut Lower, ctx: &Ctx, id: CirInst, amount: VReg, bits: u32) Stop!void {
+    if not traps(l, ctx, id, .ShiftAmount)? { return Ok() }
+    check(l, ctx, .Shift, .Uge, amount, .Imm(lower_mem.small(bits as u64)))
+}
+
+/// The check that the integer conversion of `a` (signed when `from_signed`) to `to` (signed when
+/// `to_signed`) keeps its value, when the instruction `id` left it to a trap.
+pub fn check_fit(
+    l: &mut Lower,
+    ctx: &Ctx,
+    id: CirInst,
+    a: VReg,
+    to: VReg,
+    signs: (bool, bool),
+) Stop!void {
+    if not traps(l, ctx, id, .RangeFit)? { return Ok() }
+    let (from_signed, to_signed) = signs
+    let back = lower_ops.resize(l, to, l.b.class_of(a), to_signed)?
+    check(l, ctx, .RangeFit, .Ne, back, .Reg(a))?
+    if from_signed != to_signed {
+        // The same bits read with the other sign: a negative value on either side does not fit.
+        let negative = if from_signed { a } else { to }
+        check(l, ctx, .RangeFit, .Slt, negative, .Imm(0))?
+    }
+    Ok()
+}
+
+/// The check that `a` lies in the range of the `Range` type `to_ty`, `[lo, hi)`, when the
+/// instruction being lowered left it to a trap.
+pub fn check_range(l: &mut Lower, ctx: &Ctx, a: VReg, to_ty: TypeId, signed: bool) Stop!void {
+    if not traps_here(l, ctx, .RangeFit)? { return Ok() }
+    let .Range(range) = l.env.types.key(to_ty) else { return Ok() }
+    let class = l.b.class_of(a)
+    let (below, at_or_above) = if signed { (Cond.Slt, Cond.Sge) } else { (Cond.Ult, Cond.Uge) }
+    for (bound, cond) in [(range.lo, below), (range.hi, at_or_above)] {
+        let .Int(number) = l.env.types.pool.value_key(bound) else { continue }
+        let value = lower_mem.cut(number.bits.truncate(u64).bit_cast(i64), class)
+        check(l, ctx, .RangeFit, cond, a, lower_mem.imm_or_reg(l, class, value)?)?
+    }
+    Ok()
+}
