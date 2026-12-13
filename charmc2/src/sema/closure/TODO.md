@@ -43,6 +43,21 @@ function is an ordinary CIR function named by the closure's stable identity.
 
 Done (modules `identity`, `written`, `uses`, `literal`, `coerce`; `body/closure_args`, `body/callee`, `body/access`):
 
+- A closure without captures as a `fn` value (`coerce_fn`): a `Const` of its **thunk**, a function of the
+  closure's `fn(P..) R` type, added to the tree beside the closure bodies (`Cx.thunk_body`, a `Body` whose
+  `closure` is `None`) once per closure: it calls the closure's function on an empty closure value.  The
+  closure function keeps one calling convention (the closure first), as rustc's closure shims do for a closure
+  reified to a function pointer.  Lowering needs nothing new: it lowers every body of the tree, and a body
+  with no closure takes no closure parameter.  Fixture `closure_fn_values`.
+- The closure shapes are `checked`'s result: `Check.closures` and `Check.captures` (flat rows keyed by the
+  closure's type, so that the result stays a `ValueCodec` value that is saved and fingerprinted), collected by
+  `Cx.define_nominal`.  `type_of_decl` of a closure type reads the check of its owner (the nearest declaration
+  that is no closure, an instance when the type has arguments) and serves the shape, as rustc's `closure_sig`
+  reads what typeck of the owner stored.  The type is keyed by declaration and instance arguments, not by
+  node alone: two instances of a generic function make two closure types from one node.  Inside the owner's
+  own check the shape is still defined into the job's table first, so no query is asked for it (the owner
+  would be a cycle).  Work test `closure_test`.
+
 - Literals: captures `x`, `var x`, `&x`, `&mut x`; params and result from the written or expected `fn` type;
   inferred result; nested closures and closures in loops; T0104 (not listed), T0003 (untyped parameter without
   an expected `fn` type, arity), T0601 (assign to a by-value capture), T0001 closure versus `fn`.
@@ -55,10 +70,9 @@ Done (modules `identity`, `written`, `uses`, `literal`, `coerce`; `body/closure_
 
 Left, each a named stop or missing form:
 
-- A closure without captures as a `fn` value: `coerce_fn` stops as not implemented, the typed tree has no thunk
-  form (the closure function takes the closure first).  Needs a `Conv` or `Callee` form and lowering.
-- The closure shapes (`ClosureShape`) live in the check's job-local facts (`Cx.define_nominal`); lowering and
-  the wire form do not read them yet (`type_of_decl` for a `Closure` is `unimplemented`).
+- A closure without captures as a `fn` value stops as not implemented only when its literal is in another
+  tree (a closure returned from another function) or its operand is computed (a call): the thunk needs the
+  literal's body in this tree and an operand with no effect to drop.
 - `@thread_spawn` closure arguments (C0005, B0101 notes naming the called function), T0109: need `comptime` and
   `generic` calls of `comptime F: fn(..)` parameters; nothing reads the attribute.
 - Closures passed to a `comptime F` parameter, `impl fn(..) R` results, `return` and `?` with an inferred
