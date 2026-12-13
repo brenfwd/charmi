@@ -63,6 +63,9 @@ on both until then)
 - Report `;`, `&&` and `||` with the foreign-syntax code and a help that names the Charmi form, instead of the
   unexpected-token code.
 
+- The dedicated codes the table has for a std-only annotation, an intrinsic whose signature does not match and
+  a compile-time-only item used at run time replace the general codes the installed compiler reports for them
+  (the builtin tables record both).
 - `docs/tooling.md`'s examples of symbol names take the shape `types.mangle` writes (the package is always
   written; no braces around a closure's segment).
 - Candidates for better spellings of types and values in messages are listed at the top of

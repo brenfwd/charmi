@@ -24,7 +24,7 @@ OUT_DIR = os.path.join(ROOT, "build", "next")
 BINARY = os.path.join(OUT_DIR, "charmc")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
 CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py")
-USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint"
+USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint | fmt [--write]"
 
 TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
 CASE_LINE = re.compile(r"^(PASS|FAIL|TEST BUG|SKIP)\s+(\S.*)$")
@@ -87,6 +87,16 @@ def cmd_test(argv: list[str]) -> int:
         print("0 tests (no `test` block in " + ", ".join(argv) + ")")
         return 0
     return run([charmc, "test", *files], cwd=PACKAGE)
+
+
+def cmd_fmt(argv: list[str]) -> int:
+    """Is every source file of the new tree formatted?  `--write` formats them instead."""
+    mode = [] if argv == ["--write"] else ["--check"]
+    if argv not in ([], ["--write"]):
+        sys.exit(f"x next fmt: unexpected {argv[0]!r}\n{USAGE}")
+    status = run([find_fast_charmc(), "fmt", *mode, SOURCES], cwd=PACKAGE)
+    print("x next fmt: " + ("ok" if status == 0 else "FAILED (run `./x next fmt --write`)"))
+    return status
 
 
 def cmd_lint(argv: list[str]) -> int:
@@ -189,7 +199,7 @@ def cmd_corpus(argv: list[str]) -> int:
     return 0 if counts[FAIL] == 0 else 1
 
 
-COMMANDS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint}
+COMMANDS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint, "fmt": cmd_fmt}
 
 
 def main(cmd: str, argv: list[str]) -> int:
