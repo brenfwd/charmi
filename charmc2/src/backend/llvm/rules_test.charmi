@@ -18,7 +18,6 @@ import backend.llvm.shard.Shard
 import backend.llvm.tools.Tools
 import backend.llvm.tools.run
 import base.ctx.Ctx
-import base.stop.Stop
 import cir.program.Program
 import cir.side.Defers
 import cir.side.Proof
@@ -138,33 +137,14 @@ const CHECKED_VECTORS: []u8 =
     \\    return
     \\}
 
-const STARTUP_STATE: []u8 =
-    \\fn @r::state () %0: u64 {
-    \\    let %1: *mut u64
-    \\bb0:
-    \\    %1 = rt.cpu_features()
-    \\    %0 = copy %1.*
-    \\    return
-    \\}
-
+// The start-up module's operations, as the native back end's fixture of them reads.
+const STARTUP: []u8 = @embed_file("../lir/fixtures/lower/startup.cir")
 const CRC: []u8 =
     \\fn @r::crc (%0 "crc": u32, %1 "x": u32) %2: u32 {
     \\bb0:
     \\    %2 = x86.crc32c(copy %0, copy %1)
     \\    return
     \\}
-
-// The bitcode of every function of `program`, each obligation answered `fill`.
-fn bitcode_of(ctx: &Ctx, s: &Session, program: &Program, fill: Proof) Stop!List(u8) {
-    defer var shard = Shard.init(ctx.alloc())
-    for index in 0..program.function_count() {
-        let f = program.function(index) ?? break
-        defer let proofs = Proofs.init(ctx.alloc(), f, fill)?
-        defer let defers = Defers.init(ctx.alloc(), f, .Run)?
-        shard.push(ctx, lower_function(ctx, s, f, &proofs, &defers)?)?
-    }
-    shard.write_bitcode(ctx, s, "rules")
-}
 
 // LLVM's text of `text`'s functions lowered for `target` with `fill`: empty when the tools are
 // missing.
@@ -188,7 +168,7 @@ fn optimized(env: &Env, dir: &TempDir, text: []u8, target: &Target, fill: Proof,
     let s = fx.session(&types, &layouts, Options { level: .O0, debug: false })
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    defer let bitcode = bitcode_of(&ctx, &s, &fx.parsed.program, fill)?
+    defer let bitcode = fx.bitcode(&ctx, &s, fill)?
     opt_text(env, dir, &tools, bitcode.as_slice(), level, &mut out)?
     Ok(out)
 }
@@ -301,7 +281,7 @@ test "a target feature given to the build reaches instruction selection" (alloc:
     let s = fx.session(&types, &layouts, Options { level: .O2, debug: false })
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    defer let bitcode = bitcode_of(&ctx, &s, &fx.parsed.program, .Traps)?
+    defer let bitcode = fx.bitcode(&ctx, &s, .Traps)?
     var msg = String.init(alloc)
     defer msg.deinit()
     let size = match compile_shard(&ctx, bitcode.as_slice(), &s, &mut msg) {
@@ -412,20 +392,38 @@ test "debug information is refused as not implemented, not silently left out" (a
     testing.expect_eq([]u8, "llvm: debug information (-g)", reason.what)?
 }
 
-test "the start-up intrinsics stop as not implemented yet" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    defer var fx = Fixture.read(&kit, STARTUP_STATE, .X86_64Linux)?
-    let types = fx.types()
-    let layouts = fx.layouts(&types)
-    let s = fx.session(&types, &layouts, Options { level: .O0, debug: false })
-    let ctx = kit.ctx()
-    let refused = match lowered_at(&ctx, &s, &fx.parsed.program, 0) {
-        Ok(f) => {
-            f.deinit()
-            false
-        },
-        Err(_) => true,
-    }
-    let reason = ctx.finish() ?? return Err(testing.fail("no reason was recorded"))
-    testing.expect(refused and reason.stop == .Unimplemented)?
+test "the start-up's operations are an entry without prologue, state words, a pc-relative symbol, cpuid and xgetbv" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let ir = disassembly(env, &dir, STARTUP, &target, .Traps)?
+    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
+    let t = ir.as_slice()
+    expect_text(t, "naked", true)?
+    expect_text(t, "call void asm sideeffect \"xorl %ebp, %ebp", true)?
+    expect_text(t, "\"s,s\"(ptr @\"charmi.s:s.prepare\", ptr @_start)", true)?
+    expect_text(t, "@charmi.cpu_features = linkonce_odr hidden global i64 0, align 8", true)?
+    expect_text(
+        t,
+        "@charmi.stack_low = linkonce_odr hidden thread_local(localexec) global ptr null, align 8",
+        true,
+    )?
+    expect_text(t, "@__ehdr_start = external hidden global i8", true)?
+    expect_text(t, "ptrtoint ptr @__ehdr_start to i64", true)?
+    expect_text(t, "asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"", true)?
+    expect_text(t, "asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"", true)?
+}
+
+test "the start-up's entry on AArch64 keeps the stack pointer and the finalizer register" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let target = Target.init(.Aarch64Linux)
+    defer let ir = disassembly(env, &dir, STARTUP, &target, .Traps)?
+    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
+    let t = ir.as_slice()
+    expect_text(t, "naked", true)?
+    expect_text(t, "mov x19, sp", true)?
+    expect_text(t, "\"S,S\"(ptr @\"charmi.s:s.prepare\", ptr @_start)", true)?
 }
