@@ -127,6 +127,9 @@ pub(package) const RunSlots = linear struct {
     ceiling: u32,
     // The core the started threads serve (its address; set once the core is in place).
     pub(package) mut core: usize,
+    // The queues' count of jobs not claimed yet (`Queues.queued`'s address, set with `core`; 0:
+    // none), which `grant` reads again after it publishes `free_hint`.
+    pub(package) mut queued_at: usize,
     // Counted operations, for `Stats`.
     pub(package) locks: Atomic(u64),
     pub(package) wakes: Atomic(u64),
@@ -166,6 +169,7 @@ pub(package) const RunSlots = linear struct {
             free_hint: Atomic(u32).init(budget - 1),
             ceiling,
             core: 0,
+            queued_at: 0,
             locks: Atomic(u64).init(0),
             wakes: Atomic(u64).init(0),
         }
@@ -228,7 +232,18 @@ pub(package) const RunSlots = linear struct {
 
     /// Hands free slots out: to a woken waiter first, then to an idle thread while `work` is
     /// queued, then to a new thread below the ceiling.  Under the lock.
+    ///
+    /// `work` may be stale: a spawner pushes its job and then reads `free_hint`, and skips the
+    /// grant when it reads 0.  So once the hint is published, the queue is read again: of the
+    /// spawner's push and this store (both sequentially consistent), each side sees the other's
+    /// or the other side sees its own, and a job queued with a slot free is never left for no one.
     pub(package) fn grant(self: &Self, s: &mut Sched, work: bool) void {
+        self.hand_out(s, work)
+        if not work and s.tokens.may_take() and self.queued() { self.hand_out(s, true) }
+    }
+
+    // `grant`'s one pass: hands the free slots out and publishes `free_hint`.
+    fn hand_out(self: &Self, s: &mut Sched, work: bool) void {
         loop {
             let next = self.next_runner(s, work) ?? break
             if not s.tokens.take() { break }
@@ -243,6 +258,14 @@ pub(package) const RunSlots = linear struct {
         }
         s.tokens.give_back()
         self.free_hint.store(if s.tokens.may_take() { 1 } else { 0 }, .SeqCst)
+    }
+
+    // Whether a job is queued and not claimed yet.
+    fn queued(self: &Self) bool {
+        if self.queued_at == 0 { return false }
+        // SAFETY: `queued_at` is the count of the queues of the same core, which outlives the slots'
+        // use (set in `Core.create`).
+        unsafe { &*@bit_cast(*Atomic(u32), self.queued_at) }.load(.SeqCst) > 0
     }
 
     // The thread a free slot goes to, if any; `s.started` means a new one.
@@ -432,6 +455,24 @@ test "nested fan-out never runs more jobs than the budget" (alloc: Allocator) {
 // can be observed without timing: right after `grant`, under the lock.  A running pool can show it
 // for an instant, between a push and the grant that follows, so `Stats.idle_while_ready` is
 // reported but not asserted.
+test "grant reads the queue again: a job pushed after its caller looked is handed the free slot" (
+    alloc: Allocator,
+) {
+    defer let queued = Atomic(u32).init(1)
+    defer var slots = RunSlots.init(alloc, 2, 2, None)?
+    // SAFETY: an address only; `queued` outlives the slots.
+    slots.queued_at = unsafe { @bit_cast(usize, &queued as *Atomic(u32)) }
+    var g = slots.lock()
+    let s = g.get_mut()
+    s.started = 2
+    if s.states.get_mut(1) is Some(st) { *st = .Idle }
+    // The caller read the queue as empty; a spawner then pushed and saw no free slot yet.
+    slots.grant(s, false)
+    let holds = holds_slot(s, 1)
+    g.unlock()
+    testing.expect(holds)?
+}
+
 test "grant gives a free slot to an idle thread exactly when work is queued" (alloc: Allocator) {
     for work in [false, true] {
         defer let slots = RunSlots.init(alloc, 2, 2, None)?

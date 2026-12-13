@@ -109,6 +109,7 @@ pub(package) const Core = linear struct {
         unsafe {
             p.write(core)
             (*p).slots.core = @bit_cast(usize, p)
+            (*p).slots.queued_at = (*p).queues.count_word()
             Ok(@bit_cast(usize, p))
         }
     }
@@ -217,6 +218,9 @@ pub(package) const Core = linear struct {
         let rec = unsafe { record_at(r) }
         rec.owner.store(i + 1, .SeqCst)
         if self.cancelled() {
+            // A closure that owns linear values is called all the same, its context cancelled, so
+            // that it releases them; its result is dropped with the record.
+            if rec.owns { self.run_body(i, r) }
             // SAFETY: the claimer writes the outcome.
             unsafe { (*record_mut(r)).outcome = Some(.Cancelled) }
         } else {
@@ -236,18 +240,21 @@ pub(package) const Core = linear struct {
     // in each of its activations.  On a segment the waiter's stack holds only the switch.  With
     // no segment to be had the job ends with `OutOfMemory`, unrun.
     fn run_aside(self: &Self, i: u32, r: usize, permit: bool) void {
-        let Some(fibers) = self.fibers(i) else { return self.refuse(r, permit) }
+        let Some(fibers) = self.fibers(i) else { return self.refuse(i, r, permit) }
         let core = self
         match fibers.spawn(SEGMENT, fn |core, i, r, permit| () void {
             core.run_here(i, r, permit)
         }) {
             Ok(h) => h.join(),
-            Err(_) => self.refuse(r, permit),
+            Err(_) => self.refuse(i, r, permit),
         }
     }
 
-    // Ends the claimed job `r` unrun, out of memory.
-    fn refuse(self: &Self, r: usize, permit: bool) void {
+    // Ends the claimed job `r` unrun, out of memory; one whose closure owns linear values runs
+    // here instead, on the waiter's stack, so that what it owns is released.
+    fn refuse(self: &Self, i: u32, r: usize, permit: bool) void {
+        // SAFETY: `r` is claimed by this thread and held by the caller.
+        if unsafe { record_at(r) }.owns { return self.run_here(i, r, permit) }
         // SAFETY: the claimer writes the outcome.
         unsafe { (*record_mut(r)).outcome = Some(.OutOfMemory) }
         self.finish(r, permit)
