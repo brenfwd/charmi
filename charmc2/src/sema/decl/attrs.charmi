@@ -15,18 +15,21 @@
 // refuses (`@link` before a function, `@cold(1)`, a default on a field of a linear struct), this
 // directory follows the table and the specification and writes the closest of the installed
 // texts.  An annotation's name is looked up among the module's own names and the names its
-// imports bind, until `lookup` exists.  An argument that needs evaluating (`@send(T.send)`, a
-// constant as `max_depth`) is `Unimplemented` for now: only literals are read.
+// imports bind (it reads `module_index`, so that `module_items` may check attributes).  An
+// argument that needs evaluating (`@send(T.send)`, a constant as `max_depth`) is `Unimplemented`
+// until `sema/comptime` evaluates it: only literals are read.  Each place is checked as a whole
+// (`check_runs`): an attribute written twice is reported with its row's code, except
+// `@satisfies`, whose lists join and which reports an interface listed twice (T0704).  A
+// `@satisfies` argument is a type expression, resolved by `check_interfaces` (`sema/tyexpr`), so
+// a dotted path is read; `type_of_decl` calls it after the attributes.
 
 import base.decl.DeclId
-import base.decl.Segment
 import base.stop.Stop
 import base.sym.STD
 import diag.buf.Buf
 import diag.codes.Code
 import diag.diagnostic.Builder
 import diag.diagnostic.message_of
-import index.entry.builtin_type_name
 import sema.builtin.attributes.Args
 import sema.builtin.attributes.Attribute
 import sema.builtin.attributes.Place
@@ -41,7 +44,8 @@ import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.module_index.ModuleIndex
 import sema.query.db.Db
-import sema.tyexpr.declared.declared_type
+import sema.tyexpr.site.Site
+import sema.tyexpr.walk.type_of_syntax
 import source.span.Span
 import std.mem
 import std.str.fmt
@@ -57,6 +61,8 @@ import syntax.view.MemberView
 import syntax.view.PairView
 import types.facts.Declared
 import types.facts.Repr
+import types.key.ERROR
+import types.key.TypeId
 
 /// What the attributes of one place say.
 pub const Said = struct {
@@ -75,6 +81,9 @@ pub const Said = struct {
     pub escapes: bool,
     /// The first `@noescape` or `@escapes` node, for the parameter's own checks.
     pub promise: ?Node,
+    /// The type arguments of every `@satisfies`, in the job's memory, for `check_interfaces`
+    /// (resolving them is a type walk, kept off the attribute checks' stack).
+    pub satisfies: []Node,
 
     /// What a place without attributes says.
     pub const NOTHING: Said = Said {
@@ -87,6 +96,7 @@ pub const Said = struct {
         noescape: false,
         escapes: false,
         promise: None,
+        satisfies: &[],
     }
 }
 
@@ -154,15 +164,83 @@ pub fn check_attrs(
     attrs: Attrs,
     spot: Spot,
 ) Stop!Said {
+    check_runs(db, written, out, &[attrs], spot)
+}
+
+/// Checks several runs of attributes that stand before one place (a type's constant and its type
+/// expression) as one: a later run's attribute says what an earlier one's would, and one written
+/// in both is repeated.
+pub fn check_runs(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    runs: []Attrs,
+    spot: Spot,
+) Stop!Said {
     var said = Said.NOTHING
-    var each = attrs
-    while each.next() is Some(view) {
-        match find(bare_name(&view)) {
-            Some(attribute) => check_one(db, written, out, &view, attribute, spot, &mut said)?,
-            None => check_annotation(db, written, out, &view, spot)?,
+    var first = FirstUses.init()
+    var interfaces = List(Node).init(db.ctx().alloc())
+    errdefer interfaces.deinit()
+    for attrs in runs {
+        var each = attrs
+        while each.next() is Some(view) {
+            let Some(attribute) = find(bare_name(&view)) else {
+                check_annotation(db, written, out, &view, spot)?
+                continue
+            }
+            if first.repeats(attribute, view.node) is Some(earlier) {
+                repeated(db, written, out, &view, attribute, earlier)
+                continue
+            }
+            check_one(db, written, out, &view, attribute, spot, &mut said, &mut interfaces)?
         }
     }
+    said.satisfies = interfaces.leak()
     Ok(said)
+}
+
+// The first use of each attribute before one place.
+const FirstUses = struct {
+    // By `Attribute`.
+    nodes: [ATTRIBUTES]?Node,
+
+    fn init() FirstUses { FirstUses { nodes: [None] ** ATTRIBUTES } }
+
+    // The first use of `attribute` when `node` repeats it, else records `node` as its first.
+    // `@satisfies` may be written more than once: its lists join.
+    fn repeats(self: &mut FirstUses, attribute: Attribute, node: Node) ?Node {
+        let slot = &mut self.nodes[attribute as usize]
+        if *slot is Some(first) and attribute != .Satisfies { return Some(first) }
+        if *slot is None { *slot = Some(node) }
+        None
+    }
+}
+
+// One interface a `@satisfies` listed.
+const Listed = struct {
+    ty: TypeId,
+    node: Node,
+}
+
+// The attributes of the compiler, one slot each in `FirstUses.nodes`.
+const ATTRIBUTES: usize = Attribute.variants.len
+
+// An attribute written a second time before one place.
+fn repeated(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    view: &AttrView,
+    attribute: Attribute,
+    first: Node,
+) void {
+    let alloc = db.ctx().alloc()
+    let r = row(attribute)
+    let message = text(db, fmt("`@{}` is written twice", r.name).to_string(alloc))
+    var b = Builder.init(alloc, r.misuse, written.at(view.node), "written again", message)
+    b.label(written.at(first), "first written here")
+    b.help("write each attribute once")
+    out.report(b.finish())
 }
 
 // One of the compiler's attributes.
@@ -174,6 +252,7 @@ fn check_one(
     attribute: Attribute,
     spot: Spot,
     said: &mut Said,
+    interfaces: &mut List(Node),
 ) Stop!void {
     let r = row(attribute)
     if not allowed(r.places, spot.place) {
@@ -182,7 +261,7 @@ fn check_one(
     if r.std_only and not in_std(db.host(), written.decl) {
         return reserved(db, written, out, view, attribute)
     }
-    check_args(db, written, out, view, attribute, r.args, spot, said)
+    check_args(db, written, out, view, attribute, r.args, spot, said, interfaces)
 }
 
 fn allowed(places: []Place, place: Place) bool {
@@ -423,6 +502,7 @@ fn check_args(
     form: Args,
     spot: Spot,
     said: &mut Said,
+    interfaces: &mut List(Node),
 ) Stop!void {
     let args = Arguments.of(written.syn(), view)
     match form {
@@ -453,8 +533,8 @@ fn check_args(
                 "`@stack_hint` takes one integer: the bytes of stack",
             )
         },
-        .Bool => return check_bool(db, view, attribute, &args, said),
-        .Interfaces => check_interfaces(db, written, out, view, &args)?,
+        .Bool => return check_bool(db, written, out, view, attribute, &args, said),
+        .Interfaces => interface_args(db, written, out, view, spot, interfaces)?,
         .Recursion => if check_recursive(db, written, out, view, &args) {
             said.recursive = Some(view.node)
         },
@@ -660,18 +740,29 @@ fn check_repr(
 }
 
 // `@send(b)`, `@sync(b)`: a literal `true` or `false`; anything else needs the interpreter.
+// `@send(b)`, `@sync(b)`: one `bool` expression.  A literal says it here; any other expression
+// (`@send(T.send)` in a generic type) is a compile-time condition, evaluated per instance by
+// `sema/comptime`, which does not exist yet: that is `Unimplemented`, never a guess.
 fn check_bool(
     db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
     view: &AttrView,
     attribute: Attribute,
     args: &Arguments,
     said: &mut Said,
 ) Stop!void {
-    let Some(node) = args.get(0) else {
-        return Err(db.ctx().unimplemented("`@send` and `@sync` without an argument"))
+    let Some(node) = if args.count == 1 { args.get(0) } else { None } else {
+        let name = row(attribute).name
+        let message = text(
+            db,
+            fmt("`@{}` takes one `bool` expression", name).to_string(db.ctx().alloc()),
+        )
+        malformed(db, written, out, view, attribute, message)
+        return Ok()
     }
-    if args.count != 1 or args.syn.kind(node) != .BoolLit {
-        return Err(db.ctx().unimplemented("an `@send` or `@sync` argument that needs evaluating"))
+    if args.syn.kind(node) != .BoolLit {
+        return Err(db.ctx().unimplemented("an `@send` or `@sync` condition that needs evaluating"))
     }
     let said_yes: Declared = if args.syn.token_text(args.syn.main_token(node)) == "true" {
         .Yes
@@ -679,84 +770,168 @@ fn check_bool(
         .No
     }
     if attribute == .Send { said.send = said_yes } else { said.sync = said_yes }
-    _ = view
     Ok()
 }
 
 // `@satisfies(I, ..)`: at least one argument, each an interface.  Only names of the module's own
 // types and the primitive types are known to be no interface until `lookup` exists.
-fn check_interfaces(
+// `@satisfies(I, ..)`: at least one argument, each an interface the place lists once (every
+// argument is read, however many).  An argument is a type expression (`io.Reader`); `Self`
+// does not name the type there (3.5 "Declared satisfaction").
+// The arguments of one `@satisfies`: at least one, each a type expression (every argument is
+// read, however many), not `name = I` and not `Self` (3.5 "Declared satisfaction").  The type
+// expressions join `interfaces`, for `check_interfaces`.
+fn interface_args(
     db: &Db(Host),
     written: &Written,
     out: &mut Buf,
     view: &AttrView,
-    args: &Arguments,
+    spot: Spot,
+    interfaces: &mut List(Node),
 ) Stop!void {
-    if args.count == 0 {
-        report(
-            db,
-            written,
-            out,
-            view.node,
-            .MalformedSatisfies,
-            "`@satisfies` needs at least one interface",
-            "no interface listed",
-            "list the interfaces the type satisfies: `@satisfies(io.Reader, io.Closer)` (spec 3.5)",
-        )
-        return Ok()
+    let syn = written.syn()
+    var count: usize = 0
+    if view.args() is Some(list) {
+        var each = list
+        while each.next() is Some(node) {
+            count += 1
+            if PairView.from(syn, node, .Assign) is Some(pair) {
+                keyword_interface(db, written, out, pair.right() ?? node)
+            } else if syn.kind(node) == .Name and syn.token_text(syn.main_token(node)) == "Self" {
+                self_interface(db, written, out, node, spot.name)
+            } else {
+                interfaces.push(node)?
+            }
+        }
     }
-    for i in 0..args.count {
-        let Some(name) = args.word(i) else { continue }
-        let Some(node) = args.get(i) else { continue }
-        let first = if mem.index_of(u8, name, b'.') is Some(dot) {
-            name.slice(0, dot) ?? name
-        } else {
-            name
-        }
-        if not in_scope(db, written, first)? {
-            let message = text(
-                db,
-                fmt("cannot find type `{}` in this scope", name).to_string(db.ctx().alloc()),
-            )
-            report(
-                db,
-                written,
-                out,
-                node,
-                .UnknownName,
-                message,
-                "not found",
-                "check the spelling, or import it with `import std.NAME`",
-            )
-            continue
-        }
-        if is_interface(db, written, name)? { continue }
-        let message = text(db, fmt("`{}` is not an interface", name).to_string(db.ctx().alloc()))
+    if count == 0 { no_interface(db, written, out, view) }
+    Ok()
+}
+
+/// Checks the type arguments of a place's `@satisfies` (`Said.satisfies`): each an interface,
+/// listed once over all of them.
+pub fn check_interfaces(db: &Db(Host), written: &Written, out: &mut Buf, nodes: []Node) Stop!void {
+    if nodes.len == 0 { return Ok() }
+    let site = Site {
+        syntax: written.source,
+        module: written.module,
+        self_type: None,
+        generics: &[],
+        env: .Decl(written.decl),
+        uses: None,
+    }
+    var listed = List(Listed).init(db.ctx().alloc())
+    defer listed.deinit()
+    for node in nodes {
+        db.ctx().check()?
+        listed_interface(db, written, out, &site, node, &mut listed)?
+    }
+    Ok()
+}
+
+// One type argument of `@satisfies`: an interface, listed once.
+fn listed_interface(
+    db: &Db(Host),
+    written: &Written,
+    out: &mut Buf,
+    site: &Site,
+    node: Node,
+    listed: &mut List(Listed),
+) Stop!void {
+    let .Known(ty) = type_of_syntax(db, *site, node, out)? else { return Ok() }
+    if ty == ERROR { return Ok() }
+    let name = node_text(db, written, node)
+    let alloc = db.ctx().alloc()
+    if not is_interface(db, ty) {
         report(
             db,
             written,
             out,
             node,
             .ExpectedType,
-            message,
+            text(db, fmt("`{}` is not an interface", name).to_string(alloc)),
             "not an interface",
             "`@satisfies(I1, I2, ..)` lists interfaces the type satisfies (spec 3.5)",
         )
+        return Ok()
     }
+    for each in listed.as_slice() {
+        if each.ty != ty { continue }
+        let message = text(
+            db,
+            fmt("`@satisfies` lists the interface `{}` twice", name).to_string(alloc),
+        )
+        var b = Builder.init(alloc, .MalformedSatisfies, written.at(node), "listed again", message)
+        b.label(written.at(each.node), "first listed here")
+        b.help("list each interface once (spec 3.5)")
+        out.report(b.finish())
+        return Ok()
+    }
+    listed.push(Listed { ty, node })?
     Ok()
+}
+
+// `@satisfies()`: T0704.
+fn no_interface(db: &Db(Host), written: &Written, out: &mut Buf, view: &AttrView) void {
+    report(
+        db,
+        written,
+        out,
+        view.node,
+        .MalformedSatisfies,
+        "`@satisfies` needs at least one interface",
+        "no interface listed",
+        "list the interfaces the type satisfies: `@satisfies(io.Reader, io.Closer)` (spec 3.5)",
+    )
+}
+
+// `@satisfies(name = I)`: T0704 at the value.
+fn keyword_interface(db: &Db(Host), written: &Written, out: &mut Buf, value: Node) void {
+    report(
+        db,
+        written,
+        out,
+        value,
+        .MalformedSatisfies,
+        "`@satisfies` takes interfaces, not keyword arguments",
+        "a keyword argument",
+        "list the interfaces: `@satisfies(io.Reader, io.Closer)`",
+    )
+}
+
+// `@satisfies(Self)`: N0001, naming the type's constant.
+fn self_interface(db: &Db(Host), written: &Written, out: &mut Buf, node: Node, name: []u8) void {
+    let alloc = db.ctx().alloc()
+    report(
+        db,
+        written,
+        out,
+        node,
+        .UnknownName,
+        "`Self` does not name the type in its own `@satisfies`",
+        "not the type here",
+        text(
+            db,
+            fmt(
+                "name the type by its constant: `{}` (spec 3.5 \"Declared satisfaction\")",
+                name,
+            ).to_string(alloc),
+        ),
+    )
+}
+
+// The source text of `node`.
+fn node_text(db: &Db(Host), written: &Written, node: Node) []u8 {
+    let span = written.syn().span(node)
+    db.host().files.bytes(span.file).slice(span.lo as usize, span.hi as usize) ?? ""
 }
 
 // False for a name known to be no interface: a primitive type or a type the module declares
 // that is not an interface.
-fn is_interface(db: &Db(Host), written: &Written, name: []u8) Stop!bool {
-    let host = db.host()
-    let sym = host.symbols.intern(name)?
-    if builtin_type_name(host.symbols, sym) { return Ok(false) }
-    let decl = host.decls.intern(host.symbols, Some(written.module), Segment.item(sym))?
-    if not host.exists(decl) { return Ok(true) }
-    let Some(ty) = declared_type(db, decl)? else { return Ok(true) }
-    if host.pool.type_key(ty) is .Nominal(key) and key.kind == .Interface { return Ok(true) }
-    Ok(false)
+// Whether `ty` is an interface.
+fn is_interface(db: &Db(Host), ty: TypeId) bool {
+    if db.host().pool.type_key(ty) is .Nominal(key) and key.kind == .Interface { return true }
+    false
 }
 
 // `@recursive(max_depth = N)` with N from 1 to `u32` max, or `@recursive(grow)`; false after
