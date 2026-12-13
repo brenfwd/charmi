@@ -1,0 +1,199 @@
+// sema.lower.inline_kit: the small pieces the inline built-in methods are written from.
+//
+// Exports, each imported by name (`import sema.lower.inline_kit.compare`): `missing`, `arg`,
+// `evaluate`, `arguments`, `place_at`, `value_at`, `index_at`, `compare`, `branch`, `call_value`,
+// `payload_value`, `build_case`, `index_operands`, `int_const`, `float_const`, `option_payload`.
+//
+// A case's payload is as CIR counts it: no operand for a `void` payload, one per element of a
+// tuple payload, else one.  `payload_value` and `build_case` hide that count: the payload is one
+// operand (a tuple is gathered into a temporary), and a value goes back into a case the same way.
+
+import cir.ids.BlockId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Aggregate
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.BinaryOp
+import cir.inst.Branch
+import cir.inst.Call
+import cir.inst.Callee
+import cir.inst.Cast
+import cir.inst.Operand
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Lowerer
+import sema.lower.order
+import sema.lower.order.Evaluated
+import sema.lower.order.Form
+import sema.lower.order.Naming
+import sema.tt.ids.NodeId
+import types.key.BOOL
+import types.key.FloatValue
+import types.key.TypeId
+import types.key.USIZE
+import types.key.VOID
+
+/// The error of a built-in method call without the arguments its row takes.
+pub fn missing(l: &Lowerer) Deep { l.bug("lower: a built-in method call without its arguments") }
+
+/// Argument `index` of the call.
+pub fn arg(l: &Lowerer, args: []NodeId, index: usize) Deep!NodeId {
+    Ok(*(args.get(index) ?? return Err(missing(l))))
+}
+
+/// The operands of `nodes`, evaluated left to right as the arguments of a call are.
+pub fn evaluate(l: &mut Lowerer, nodes: []NodeId, out: &mut List(Operand)) Deep!void {
+    order.operands(l, nodes, Naming { role: .Argument, ty: VOID, slots: &[] }, out)
+}
+
+/// The arguments `nodes` evaluated left to right, each in the form `forms` gives it (`Value` past
+/// its end): `sema.lower.order.arguments`.  The list lives as long as the job.
+pub fn arguments(l: &mut Lowerer, nodes: []NodeId, forms: []Form) Deep![]Evaluated {
+    var out = List(Evaluated).init(l.ctx.alloc())
+    match order.arguments(l, nodes, forms, &mut out) {
+        Ok(_) => Ok(out.leak()),
+        Err(e) => {
+            out.deinit()
+            Err(e)
+        },
+    }
+}
+
+/// Argument `i` of `args`, evaluated as a place.
+pub fn place_at(l: &Lowerer, args: []Evaluated, i: usize) Deep!PlaceId {
+    if *(args.get(i) ?? return Err(missing(l))) is .Place(place) { return Ok(place) }
+    Err(l.bug("lower: an inline argument not evaluated as a place"))
+}
+
+/// Argument `i` of `args`, evaluated as an operand.
+pub fn value_at(l: &Lowerer, args: []Evaluated, i: usize) Deep!Operand {
+    if *(args.get(i) ?? return Err(missing(l))) is .Value(value) { return Ok(value) }
+    Err(l.bug("lower: an inline argument not evaluated as an operand"))
+}
+
+/// Argument `i` of `args`, evaluated as the local of an index.
+pub fn index_at(l: &Lowerer, args: []Evaluated, i: usize) Deep!LocalId {
+    if *(args.get(i) ?? return Err(missing(l))) is .Index(local) { return Ok(local) }
+    Err(l.bug("lower: an inline argument not evaluated as an index"))
+}
+
+/// The payload type of the option type `ty`, of the result of a built-in method.
+pub fn option_payload(l: &Lowerer, ty: TypeId) Deep!TypeId {
+    let .Option(payload) = l.types.key(ty) else {
+        return Err(l.bug("lower: a built-in method whose result is no option"))
+    }
+    Ok(payload)
+}
+
+/// `lhs op rhs` in a new `bool` temporary, read.
+pub fn compare(l: &mut Lowerer, n: NodeId, op: BinaryOp, lhs: Operand, rhs: Operand) Deep!Operand {
+    let at = l.temp_place(BOOL)?
+    _ = l.push(.Binary(Binary { dst: at, op, lhs, rhs }), l.span(n)?)?
+    Ok(.Copy(at))
+}
+
+/// Ends the open block with a branch on `cond`.
+pub fn branch(
+    l: &mut Lowerer,
+    n: NodeId,
+    cond: Operand,
+    on_true: BlockId,
+    on_false: BlockId,
+) Deep!void {
+    Ok(l.end(.Branch(Branch { cond, on_true, on_false }), l.span(n)?)?)
+}
+
+/// The value of a call of `callee` with `args` (kept: `Lowerer.keep_operands`, `one`), whose
+/// result has type `result`: a temporary read, or the unit for `void`.
+pub fn call_value(
+    l: &mut Lowerer,
+    n: NodeId,
+    callee: Callee,
+    args: []Operand,
+    result: TypeId,
+) Deep!Operand {
+    let at: ?PlaceId = if result == VOID { None } else { Some(l.temp_place(result)?) }
+    let inst = Call { dst: at, callee, args, in_unsafe: l.unsafe_depth > 0, spawn: None }
+    _ = l.push(.Call(inst), l.span(n)?)?
+    match at {
+        Some(place) => Ok(l.read(place, result)?),
+        None => Ok(Operand.Const(l.void_value()?)),
+    }
+}
+
+/// The payload of case `case` of the value `of` (of type `ty`) as one operand.
+pub fn payload_value(l: &mut Lowerer, n: NodeId, of: PlaceId, ty: TypeId, case: u32) Deep!Operand {
+    let len = l.types.payload_len(l.ctx, ty, case)? ?? return Err(l.bug("lower: no such case"))
+    let whole = l.types.payload(l.ctx, ty, case)? ?? return Err(l.bug("lower: no such case"))
+    if len == 0 { return Ok(Operand.Const(l.void_value()?)) }
+    if len == 1 {
+        let part = l.types.payload_type(l.ctx, ty, case, 0)? ?? return Err(missing(l))
+        let held = l.project(of, .Payload(case, 0))?
+        return Ok(l.read(held, part)?)
+    }
+    defer var parts = List(Operand).init(l.ctx.alloc())
+    for i in 0..len {
+        let part = l.types.payload_type(l.ctx, ty, case, i)? ?? return Err(missing(l))
+        let held = l.project(of, .Payload(case, i))?
+        parts.push(l.read(held, part)?)?
+    }
+    let tuple = l.temp_place(whole)?
+    let built = Aggregate { dst: tuple, kind: .Tuple, args: l.keep_operands(parts.as_slice())? }
+    _ = l.push(.Aggregate(built), l.span(n)?)?
+    Ok(l.read(tuple, whole)?)
+}
+
+/// `at = Case(case)(value)`, `at` of type `ty`; `value` is the payload as `payload_value` gives it.
+pub fn build_case(
+    l: &mut Lowerer,
+    n: NodeId,
+    at: PlaceId,
+    ty: TypeId,
+    case: u32,
+    value: Operand,
+) Deep!void {
+    let len = l.types.payload_len(l.ctx, ty, case)? ?? return Err(l.bug("lower: no such case"))
+    let whole = l.types.payload(l.ctx, ty, case)? ?? return Err(l.bug("lower: no such case"))
+    defer var parts = List(Operand).init(l.ctx.alloc())
+    if len == 1 {
+        parts.push(value)?
+    } else if len > 1 {
+        let held = l.temp_place(whole)?
+        _ = l.push(.Assign(Assign { dst: held, src: value }), l.span(n)?)?
+        for i in 0..len {
+            let part = l.types.payload_type(l.ctx, ty, case, i)? ?? return Err(missing(l))
+            let field = l.project(held, .Field(i))?
+            parts.push(l.read(field, part)?)?
+        }
+    }
+    let built = Aggregate { dst: at, kind: .Case(case), args: l.keep_operands(parts.as_slice())? }
+    _ = l.push(.Aggregate(built), l.span(n)?)?
+    Ok()
+}
+
+/// An index or a bound as it was written, and the same value as a `usize` (a `Range` index is
+/// converted back), for comparing.
+pub const IndexOperands = struct {
+    pub written: Operand,
+    pub as_usize: Operand,
+}
+
+/// The operands of the index argument `node`, whose operand is `written`.
+pub fn index_operands(l: &mut Lowerer, node: NodeId, written: Operand) Deep!IndexOperands {
+    let ty = l.tree.ty(node)
+    if ty == USIZE { return Ok(IndexOperands { written, as_usize: written }) }
+    let plain = l.temp_place(USIZE)?
+    _ = l.push(.Cast(Cast { dst: plain, kind: .FromRange, arg: written }), l.span(node)?)?
+    Ok(IndexOperands { written, as_usize: .Copy(plain) })
+}
+
+/// The integer constant `bits` (two's complement, sign-extended) of type `ty`.
+pub fn int_const(l: &Lowerer, ty: TypeId, bits: u128) Deep!Operand {
+    Ok(Operand.Const(l.int_value(ty, bits)?))
+}
+
+/// The float constant of type `ty` whose IEEE bits are `bits`.
+pub fn float_const(l: &Lowerer, ty: TypeId, bits: u64) Deep!Operand {
+    let value = l.types.pool.intern_value(l.ctx, l.types.decls, .Float(FloatValue { ty, bits }))?
+    Ok(Operand.Const(value))
+}

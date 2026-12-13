@@ -1,0 +1,157 @@
+// sema.lower.inline_vector: the checked built-in methods of vectors and masks.
+//
+// Exports, each imported by name (`import sema.lower.inline_vector.vector_get`): `vector_get`,
+// `vector_store`, `vector_load`.
+//
+//   v.get(i)             `i < N`: `Some(vec.lane(v, i))`, else `None`
+//   v.store(xs, at)      `at <= len` then `N <= len - at`: `ptr.add(xs.ptr, at)` and `vec.store`,
+//                        `true`; else `false` and nothing written
+//   V.load(xs, at)       the same two tests: `Some(vec.load(ptr.add(xs.ptr, at)))`, else `None`
+//
+// The subtraction `len - at` is in the block of the first test, so that the range analysis proves
+// its overflow obligation there.
+
+import cir.ids.BlockId
+import cir.ids.PlaceId
+import cir.inst.Assign
+import cir.inst.Binary
+import cir.inst.Cast
+import cir.inst.Intrinsic
+import cir.inst.Len
+import cir.inst.Operand
+import sema.lower.expr
+import sema.lower.inline
+import sema.lower.inline_kit as kit
+import sema.lower.lowerer.Deep
+import sema.lower.lowerer.Dst
+import sema.lower.lowerer.Lowerer
+import sema.tt.ids.NodeId
+import types.key.NONE_CASE
+import types.key.PtrKey
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.USIZE
+
+// The lane count and lane type of vector or mask type `ty`.
+fn lanes_of(l: &Lowerer, ty: TypeId) Deep!(u32, TypeId) {
+    let .Vector(vector) = l.types.key(ty) else {
+        return Err(l.bug("lower: a vector method on a receiver that is no vector"))
+    }
+    Ok((vector.lanes as u32, vector.of))
+}
+
+/// `v.get(i)`.
+pub fn vector_get(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let evaluated = kit.arguments(l, args, &[.Place, .Value])?
+    let held = kit.place_at(l, evaluated, 0)?
+    let (lanes, element) = lanes_of(l, inline.receiver_type(l, args))?
+    let i = kit.value_at(l, evaluated, 1)?
+    let at = expr.dst_place(l, n, dst)?
+    let (fail, join, ok) = (l.block()?, l.block()?, l.block()?)
+    let below = kit.compare(l, n, .Lt, i, kit.int_const(l, USIZE, lanes as u128)?)?
+    kit.branch(l, n, below, ok, fail)?
+    l.open(ok)?
+    let lane = l.temp_place(element)?
+    let read = Intrinsic {
+        dst: Some(lane),
+        op: .VecLane,
+        args: l.keep_operands(&[.Copy(held), i])?
+    }
+    _ = l.push(.Intrinsic(read), l.span(n)?)?
+    kit.build_case(l, n, at, l.tree.ty(n), SOME_CASE, .Copy(lane))?
+    l.goto(join, None)?
+    l.open(fail)?
+    kit.build_case(l, n, at, l.tree.ty(n), NONE_CASE, Operand.Const(l.void_value()?))?
+    l.goto(join, None)?
+    Ok(l.open(join)?)
+}
+
+// The pointer to the lanes of the slice `xs` (held at `held`) at `at`, in the block that follows
+// the two tests, which lead to `fail` when fewer than `lanes` elements are left.
+fn lanes_pointer(
+    l: &mut Lowerer,
+    n: NodeId,
+    xs: NodeId,
+    held: PlaceId,
+    at: Operand,
+    lanes: u32,
+    mutable: bool,
+    fail: BlockId,
+) Deep!Operand {
+    let slice_type = l.tree.ty(xs)
+    let length = l.temp_place(USIZE)?
+    let span = l.span(n)?
+    _ = l.push(.Len(Len { dst: length, of: held }), span)?
+    let (inside, room) = (l.block()?, l.block()?)
+    kit.branch(l, n, kit.compare(l, n, .Le, at, .Copy(length))?, inside, fail)?
+    l.open(inside)?
+    let left = l.temp_place(USIZE)?
+    _ = l.push(.Binary(Binary { dst: left, op: .Sub, lhs: .Copy(length), rhs: at }), span)?
+    let fits = kit.compare(l, n, .Ge, .Copy(left), kit.int_const(l, USIZE, lanes as u128)?)?
+    kit.branch(l, n, fits, room, fail)?
+    l.open(room)?
+    let element = if l.types.key(slice_type) is .Slice(slice) { slice.of } else { slice_type }
+    let pointer_type = l.types.pool.intern_type(l.ctx, l.types.decls, TypeKey.Ptr(PtrKey {
+        to: element,
+        mutable
+    }))?
+    let base = l.temp_place(pointer_type)?
+    let start = l.temp_place(pointer_type)?
+    let source = l.read(held, slice_type)?
+    _ = l.push(.Cast(Cast { dst: base, kind: .SliceToPtr, arg: source }), span)?
+    let step = Intrinsic {
+        dst: Some(start),
+        op: .PtrAdd,
+        args: l.keep_operands(&[.Copy(base), at])?
+    }
+    _ = l.push(.Intrinsic(step), span)?
+    Ok(Operand.Copy(start))
+}
+
+/// `v.store(xs, at)`.
+pub fn vector_store(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let evaluated = kit.arguments(l, args, &[.Place, .Place, .Value])?
+    let vector = kit.place_at(l, evaluated, 0)?
+    let (lanes, _) = lanes_of(l, inline.receiver_type(l, args))?
+    let xs = kit.place_at(l, evaluated, 1)?
+    let at = kit.value_at(l, evaluated, 2)?
+    let result = expr.dst_place(l, n, dst)?
+    let (fail, join) = (l.block()?, l.block()?)
+    let pointer = lanes_pointer(l, n, kit.arg(l, args, 1)?, xs, at, lanes, true, fail)?
+    let write = Intrinsic {
+        dst: None,
+        op: .VecStore,
+        args: l.keep_operands(&[pointer, .Copy(vector)])?
+    }
+    _ = l.push(.Intrinsic(write), l.span(n)?)?
+    let truth = Operand.Const(l.bool_value(true)?)
+    _ = l.push(.Assign(Assign { dst: result, src: truth }), l.span(n)?)?
+    l.goto(join, None)?
+    l.open(fail)?
+    let falsity = Operand.Const(l.bool_value(false)?)
+    _ = l.push(.Assign(Assign { dst: result, src: falsity }), l.span(n)?)?
+    l.goto(join, None)?
+    Ok(l.open(join)?)
+}
+
+/// `V.load(xs, at)`.
+pub fn vector_load(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
+    let vector_type = kit.option_payload(l, l.tree.ty(n))?
+    let (lanes, _) = lanes_of(l, vector_type)?
+    let evaluated = kit.arguments(l, args, &[.Place, .Value])?
+    let xs = kit.place_at(l, evaluated, 0)?
+    let at = kit.value_at(l, evaluated, 1)?
+    let result = expr.dst_place(l, n, dst)?
+    let (fail, join) = (l.block()?, l.block()?)
+    let pointer = lanes_pointer(l, n, kit.arg(l, args, 0)?, xs, at, lanes, false, fail)?
+    let loaded = l.temp_place(vector_type)?
+    let read = Intrinsic { dst: Some(loaded), op: .VecLoad, args: l.keep_operands(&[pointer])? }
+    _ = l.push(.Intrinsic(read), l.span(n)?)?
+    kit.build_case(l, n, result, l.tree.ty(n), SOME_CASE, .Copy(loaded))?
+    l.goto(join, None)?
+    l.open(fail)?
+    kit.build_case(l, n, result, l.tree.ty(n), NONE_CASE, Operand.Const(l.void_value()?))?
+    l.goto(join, None)?
+    Ok(l.open(join)?)
+}
