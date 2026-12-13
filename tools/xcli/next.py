@@ -54,7 +54,10 @@ def cmd_check(argv: list[str]) -> int:
     `test` does not build `bench` blocks, so `bench --list` (which builds them without running) runs beside it."""
     charmc = find_fast_charmc()
     llvm = llvm_link_words()
-    steps = {"test": [charmc, "test", "--no-run", *llvm, *argv], "bench": [charmc, "bench", "--list", *llvm, *argv]}
+    steps = {
+        "test": [charmc, "test", "--no-run", *llvm, *argv],
+        "bench": [charmc, "bench", "--list", *llvm, *argv],
+    }
     jobs = {name: subprocess.Popen(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True) for name, step in steps.items()}
     status = 0
