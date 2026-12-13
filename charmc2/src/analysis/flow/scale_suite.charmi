@@ -13,20 +13,18 @@ import analysis.flow.access.Accesses
 import analysis.flow.flow.FnFlow
 import analysis.flow.graph.Graph
 import analysis.flow.live.LiveLocals
+import analysis.flow.live.LiveProblem
 import analysis.flow.solve.solve
+import analysis.flow.testkit.Text
+import analysis.flow.testkit.with_flow
 import base.bitset.BitSet
 import base.ctx.Ctx
 import base.stop.Stop
+import cir.func.Function
 import cir.func.Site
 import cir.ids.BlockId
-import cir.parse.Parsed
-import cir.parse.parse
-import cir.types.Types
 import std.rand.Rng
-import std.str
 import std.testing
-import types.facts.Nominals
-import types.kit.Kit
 
 const DATAFLOW: []u8 = @embed_file("fixtures/dataflow.cir")
 
@@ -40,50 +38,10 @@ const INSTS_PER_BLOCK: u32 = 100
 const LOOP_LEN: u32 = 10
 const COST_LOCALS: u32 = 50
 
-// Text of a generated function.
-const Gen = struct {
-    text: &mut List(u8),
-
-    fn word(self: &mut Gen, word: []u8) Stop!void {
-        self.text.extend_from_slice(word)?
-        Ok()
-    }
-
-    fn num(self: &mut Gen, n: u64) Stop!void {
-        var buf = [0u8] ** 20
-        self.word(str.fmt_u64(&mut buf, n))
-    }
-
-    // `name` followed by `n`, as in `bb3` or `%7`.
-    fn named(self: &mut Gen, name: []u8, n: u64) Stop!void {
-        self.word(name)?
-        self.num(n)
-    }
-
-    fn label(self: &mut Gen, block: u64) Stop!void {
-        self.named("bb", block)?
-        self.word(":\n")
-    }
-}
-
-fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
-    match parse(ctx, &kit.pool, &kit.decls, text) {
-        Ok(parsed) => Ok(parsed),
-        Err(e) => {
-            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
-            Err(error.Refused)
-        },
-    }
-}
-
-fn types_of(kit: &Kit, parsed: &Parsed) Types {
-    Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
-}
-
 fn block(n: u32) BlockId { BlockId.try_from(n) ?? BlockId.MIN }
 
 // A function of `count` blocks with random terminators.
-fn random_graph(rng: &mut Rng, count: u64, out: &mut Gen) Stop!void {
+fn random_graph(rng: &mut Rng, count: u64, out: &mut Text) Stop!void {
     out.word("fn @t::g (%0 \"c\": bool, %1 \"n\": u8) %2: void {\n")?
     for index in 0..count {
         out.label(index)?
@@ -171,28 +129,24 @@ fn check_loops(flow: &FnFlow) !void {
 }
 
 test "dominators and loops of generated graphs" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
     var rng = Rng.seeded(0x5eed_f10e)
     for _ in 0..GRAPHS {
         defer var text = List(u8).init(alloc)
-        var out = Gen { text: &mut text }
+        var out = Text { text: &mut text }
         random_graph(&mut rng, 1 + rng.below(MAX_BLOCKS), &mut out)?
-        // The context comes after the text: what parsing is given stays borrowed while it lives.
-        let ctx = kit.ctx()
-        defer _ = ctx.finish()
-        defer var parsed = read(&ctx, &kit, text.as_slice())?
-        let types = types_of(&kit, &parsed)
-        let job = kit.ctx()
-        defer _ = job.finish()
-        let function = parsed.program.function(0) ?? return Err(error.NoFunction)
-        defer var flow = FnFlow.build(&job, function, &types)?
-        check_doms(alloc, &flow)?
-        check_loops(&flow)?
+        with_flow(alloc, text.as_slice(), 0, fn |alloc| (
+            job: &Ctx,
+            function: &Function,
+            flow: &FnFlow,
+        ) !void {
+            check_doms(alloc, flow)?
+            check_loops(flow)
+        })?
     }
 }
 
 // `count` blocks, each going to the next; the last returns.
-fn chain(count: u64, out: &mut Gen) Stop!void {
+fn chain(count: u64, out: &mut Text) Stop!void {
     out.word("fn @t::chain () %0: void {\n")?
     for index in 0..count {
         out.label(index)?
@@ -207,33 +161,32 @@ fn chain(count: u64, out: &mut Gen) Stop!void {
 }
 
 test "a chain of 10,000 blocks" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
     defer var text = List(u8).init(alloc)
-    var out = Gen { text: &mut text }
+    var out = Text { text: &mut text }
     chain(CHAIN_BLOCKS as u64, &mut out)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, text.as_slice())?
-    let types = types_of(&kit, &parsed)
-    let job = kit.ctx()
-    defer _ = job.finish()
-    let function = parsed.program.function(0) ?? return Err(error.NoFunction)
-    defer var flow = FnFlow.build(&job, function, &types)?
+    with_flow(alloc, text.as_slice(), 0, fn (job: &Ctx, function: &Function, flow: &FnFlow) !void {
+        check_chain(flow)
+    })?
+}
+
+// The structures of `chain(CHAIN_BLOCKS)`: one path, each block dominated by the one before.
+fn check_chain(flow: &FnFlow) !void {
     let graph = flow.graph()
     testing.expect_eq(CHAIN_BLOCKS, graph.reachable_count())?
     for index in 1..CHAIN_BLOCKS {
-        expect graph.rpo(index) == Some(block(index))
-        expect flow.doms().idom(graph, block(index)) == Some(block(index - 1))
+        testing.expect(graph.rpo(index) == Some(block(index)))?
+        testing.expect(flow.doms().idom(graph, block(index)) == Some(block(index - 1)))?
     }
-    expect flow.dominates(block(0), block(CHAIN_BLOCKS - 1))
-    expect not flow.dominates(block(CHAIN_BLOCKS - 1), block(0))
-    expect flow.loops().ids().is_empty()
-    expect graph.retreating().len == 0
+    testing.expect(flow.dominates(block(0), block(CHAIN_BLOCKS - 1)))?
+    testing.expect(not flow.dominates(block(CHAIN_BLOCKS - 1), block(0)))?
+    testing.expect(flow.loops().ids().is_empty())?
+    testing.expect(graph.retreating().len == 0)?
+    Ok()
 }
 
 // `COST_BLOCKS` blocks of `INSTS_PER_BLOCK` copies among `COST_LOCALS` locals; every
 // `LOOP_LEN`-th block either loops back to the first of its group or goes on.
-fn looped(out: &mut Gen) Stop!void {
+fn looped(out: &mut Text) Stop!void {
     out.word("fn @t::looped (%0 \"c\": bool) %1: void {\n")?
     for local in 0..COST_LOCALS {
         out.named("    var %", (local + 2) as u64)?
@@ -260,73 +213,36 @@ fn looped(out: &mut Gen) Stop!void {
     out.word("}\n")
 }
 
-// Liveness that counts its transfers.
-const Counted = struct {
-    live: LiveLocals,
-    transfers: u64,
-
-    /// The `AccessProblem` member `bottom`.
-    pub fn bottom(self: &mut Counted) Stop!BitSet { self.live.bottom() }
-    /// The `AccessProblem` member `boundary`.
-    pub fn boundary(self: &mut Counted) Stop!BitSet { self.live.boundary() }
-    /// The `AccessProblem` member `clone`.
-    pub fn clone(self: &mut Counted, fact: &BitSet) Stop!BitSet { self.live.clone(fact) }
-    /// The `AccessProblem` member `deinit_fact`.
-    pub fn deinit_fact(self: &mut Counted, fact: BitSet) void { self.live.deinit_fact(fact) }
-    /// The `AccessProblem` member `join`.
-    pub fn join(self: &mut Counted, into: &mut BitSet, from: &BitSet) Stop!bool {
-        self.live.join(into, from)
-    }
-    /// The `AccessProblem` member `widen`.
-    pub fn widen(self: &mut Counted, into: &mut BitSet, from: &BitSet) Stop!bool {
-        self.live.widen(into, from)
-    }
-    /// The `AccessProblem` member `edge`.
-    pub fn edge(self: &mut Counted, fact: &mut BitSet, from: BlockId, to: BlockId) Stop!void {
-        self.live.edge(fact, from, to)
-    }
-    /// The `AccessProblem` member `accesses`, counted.
-    pub fn accesses(self: &mut Counted, fact: &mut BitSet, site: Site, list: []Access) Stop!void {
-        self.transfers += 1
-        self.live.accesses(fact, site, list)
-    }
+test "100,000 instructions: the solver's transfers are linear in the size" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    var out = Text { text: &mut text }
+    looped(&mut out)?
+    with_flow(alloc, text.as_slice(), 0, fn |alloc| (
+        job: &Ctx,
+        function: &Function,
+        flow: &FnFlow,
+    ) !void {
+        check_cost(alloc, job, function, flow)
+    })?
 }
 
-test "100,000 instructions: the solver's transfers are linear in the size" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    defer var text = List(u8).init(alloc)
-    var out = Gen { text: &mut text }
-    looped(&mut out)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, text.as_slice())?
-    let types = types_of(&kit, &parsed)
-    let job = kit.ctx()
-    defer _ = job.finish()
-    let function = parsed.program.function(0) ?? return Err(error.NoFunction)
-    defer var flow = FnFlow.build(&job, function, &types)?
+// The solver's work on `looped()`: every block is visited once, and the blocks of each loop at
+// most twice more.
+fn check_cost(alloc: Allocator, job: &Ctx, function: &Function, flow: &FnFlow) !void {
     let size = (COST_BLOCKS * INSTS_PER_BLOCK + COST_BLOCKS) as u64
     testing.expect_eq(COST_BLOCKS * INSTS_PER_BLOCK, function.insts().len)?
     // The last group returns instead of looping.
     testing.expect_eq(COST_BLOCKS / LOOP_LEN - 1, flow.loops().ids().len)?
-    let counted = Counted { live: LiveLocals.init(alloc, flow.paths(), function), transfers: 0 }
-    var problem = Accesses(BitSet, Counted).init(alloc, counted, function, flow.paths())
+    let live = LiveLocals.init(alloc, flow.paths(), function)
+    var problem = LiveProblem.init(alloc, live, function, flow.paths())
     defer _ = problem.into_client()
-    var solution = solve(
-        BitSet,
-        Accesses(BitSet, Counted),
-        &mut problem,
-        .Backward,
-        function,
-        &flow,
-        &job,
-    )?
-    defer solution.deinit(Accesses(BitSet, Counted), &mut problem)
-    // Every block is visited once, and the blocks of each loop at most twice more.
-    expect problem.client().transfers >= size
-    expect problem.client().transfers <= 3 * size
+    var solution = solve(BitSet, LiveProblem, &mut problem, .Backward, function, flow, job)?
+    defer solution.deinit(LiveProblem, &mut problem)
+    testing.expect(problem.transfers() >= size)?
+    testing.expect(problem.transfers() <= 3 * size)?
     // A copy reads its source: every local is live out of every block but the last.
-    expect flow.live().live_out(block(0)).len() == (COST_LOCALS + 1) as usize
+    testing.expect(flow.live().live_out(block(0)).len() == (COST_LOCALS + 1) as usize)?
+    Ok()
 }
 
 // Counts the writes along a path: an infinite ascending chain around a loop, which only widening
@@ -364,20 +280,21 @@ const Writes = struct {
 }
 
 test "widening ends an infinite ascending chain at a loop header" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
-    defer _ = ctx.finish()
-    defer var parsed = read(&ctx, &kit, DATAFLOW)?
-    let types = types_of(&kit, &parsed)
-    let job = kit.ctx()
-    defer _ = job.finish()
-    let function = parsed.program.function(0) ?? return Err(error.NoFunction)
-    defer var flow = FnFlow.build(&job, function, &types)?
-    var problem = Accesses(u32, Writes).init(alloc, Writes {}, function, flow.paths())
-    defer _ = problem.into_client()
-    var solution = solve(u32, Accesses(u32, Writes), &mut problem, .Forward, function, &flow, &job)?
-    defer solution.deinit(Accesses(u32, Writes), &mut problem)
-    testing.expect_eq(0u32, *solution.input(block(0)))?
-    testing.expect_eq(u32.MAX, *solution.input(block(1)))?
-    testing.expect_eq(u32.MAX, *solution.input(block(3)))?
+    with_flow(alloc, DATAFLOW, 0, fn |alloc| (job: &Ctx, function: &Function, flow: &FnFlow) !void {
+        var problem = Accesses(u32, Writes).init(alloc, Writes {}, function, flow.paths())
+        defer _ = problem.into_client()
+        var solution = solve(
+            u32,
+            Accesses(u32, Writes),
+            &mut problem,
+            .Forward,
+            function,
+            flow,
+            job,
+        )?
+        defer solution.deinit(Accesses(u32, Writes), &mut problem)
+        testing.expect_eq(0u32, *solution.input(block(0)))?
+        testing.expect_eq(u32.MAX, *solution.input(block(1)))?
+        testing.expect_eq(u32.MAX, *solution.input(block(3)))
+    })?
 }

@@ -25,17 +25,16 @@ import base.stop.Stop
 import cir.func.Function
 import cir.ids.BlockId
 import cir.ids.InstId
-import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.inst.Aggregate
 import cir.inst.Assign
 import cir.inst.Binary
-import cir.inst.Branch
 import cir.inst.Call
 import cir.inst.Callee
 import cir.inst.Cast
 import cir.inst.Deferred
 import cir.inst.Discriminant
+import cir.inst.Inst
 import cir.inst.Intrinsic
 import cir.inst.Len
 import cir.inst.MakeView
@@ -44,8 +43,7 @@ import cir.inst.RawAddr
 import cir.inst.Ref
 import cir.inst.Repeat
 import cir.inst.Slice
-import cir.inst.SwitchCase
-import cir.inst.SwitchInt
+import cir.inst.Terminator
 import cir.inst.Unary
 import cir.inst.ViewConst
 import cir.inst.ViewUpcast
@@ -244,11 +242,48 @@ pub fn Holds(comptime E: BorrowEnv) type {
         /// No edge refines the relation.
         pub fn edge(self: &mut Self, fact: &mut Fact, from: BlockId, to: BlockId) Stop!void { Ok() }
 
-        // ---- instructions
+        // ---- transfer
 
-        /// `d = a`: `d` takes what `a` holds; a whole local moved out holds nothing.
-        pub fn assign(self: &mut Self, fact: &mut Fact, at: InstId, v: &Assign) Stop!void {
+        /// The `Problem` member `inst`: the table of `analysis.borrow.borrow`.  An instruction of
+        /// a deferred group decided `Skip` does nothing.
+        pub fn inst(self: &mut Self, fact: &mut Fact, at: InstId, inst: &Inst) Stop!void {
             if self.skips(at) { return Ok() }
+            match *inst {
+                .Assign(v) => self.assign(fact, at, &v),
+                .Ref(v) => self.borrow(fact, at, v.dst, v.of),
+                .RawAddr(v) => self.raw_addr(fact, &v),
+                // As a `Ref`.
+                .Slice(v) => self.borrow(fact, at, v.dst, v.of),
+                // Numbers, lengths, a variant's number and an associated constant hold no borrow.
+                .Unary(v) => self.store(fact, v.dst, &[]),
+                .Binary(v) => self.store(fact, v.dst, &[]),
+                .Len(v) => self.store(fact, v.dst, &[]),
+                .Discriminant(v) => self.store(fact, v.dst, &[]),
+                .ViewConst(v) => self.store(fact, v.dst, &[]),
+                .Cast(v) => self.cast(fact, at, &v),
+                .Aggregate(v) => self.aggregate(fact, at, &v),
+                // `[a] ** N` holds what `a` holds; a view (or the same view, of an embedded
+                // interface) holds what its referent's reference holds.
+                .Repeat(v) => self.gather(fact, v.dst, &[v.arg]),
+                .MakeView(v) => self.gather(fact, v.dst, &[v.arg]),
+                .ViewUpcast(v) => self.gather(fact, v.dst, &[v.arg]),
+                .Call(v) => self.call(fact, at, &v),
+                .Intrinsic(v) => self.intrinsic(fact, at, &v),
+                // A local's storage begins or ends: it holds nothing.
+                .StorageLive(local) => fact.clear(self.holders.local(local)),
+                .StorageDead(local) => fact.clear(self.holders.local(local)),
+                // The marker changes nothing; the group's instructions transfer as written.
+                .Deferred(_) => Ok(),
+            }
+        }
+
+        /// The `Problem` member `term`: no terminator moves a loan.
+        pub fn term(self: &mut Self, fact: &mut Fact, block: BlockId, term: &Terminator) Stop!void {
+            Ok()
+        }
+
+        // `d = a`: `d` takes what `a` holds; a whole local moved out holds nothing.
+        fn assign(self: &mut Self, fact: &mut Fact, at: InstId, v: &Assign) Stop!void {
             self.at = Some(at)
             defer var value = Loanset.init(self.ctx.alloc())
             self.tables().operand(fact, &v.src, &mut value)?
@@ -256,15 +291,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
             self.store(fact, v.dst, value.as_slice())
         }
 
-        /// `d = &p`: the new loan, and the loans of the references the path goes through.
-        pub fn ref(self: &mut Self, fact: &mut Fact, at: InstId, v: &Ref) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.borrow(fact, at, v.dst, v.of)
-        }
-
-        /// `d = addr p`: the parameter loans of the references the path goes through.
-        pub fn raw_addr(self: &mut Self, fact: &mut Fact, at: InstId, v: &RawAddr) Stop!void {
-            if self.skips(at) { return Ok() }
+        // `d = addr p`: the parameter loans of the references the path goes through.
+        fn raw_addr(self: &mut Self, fact: &mut Fact, v: &RawAddr) Stop!void {
             defer var through = Loanset.init(self.ctx.alloc())
             self.tables().through(fact, v.of, &mut through)?
             defer var params = Loanset.init(self.ctx.alloc())
@@ -272,27 +300,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
             self.store(fact, v.dst, params.as_slice())
         }
 
-        /// `d = p[lo..hi]`: as a `Ref`.
-        pub fn slice(self: &mut Self, fact: &mut Fact, at: InstId, v: &Slice) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.borrow(fact, at, v.dst, v.of)
-        }
-
-        /// Numbers hold no borrow.
-        pub fn unary(self: &mut Self, fact: &mut Fact, at: InstId, v: &Unary) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.store(fact, v.dst, &[])
-        }
-
-        /// Numbers hold no borrow.
-        pub fn binary(self: &mut Self, fact: &mut Fact, at: InstId, v: &Binary) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.store(fact, v.dst, &[])
-        }
-
-        /// A conversion: see the table.
-        pub fn cast(self: &mut Self, fact: &mut Fact, at: InstId, v: &Cast) Stop!void {
-            if self.skips(at) { return Ok() }
+        // A conversion: see the table.
+        fn cast(self: &mut Self, fact: &mut Fact, at: InstId, v: &Cast) Stop!void {
             self.at = Some(at)
             defer var value = Loanset.init(self.ctx.alloc())
             self.tables().operand(fact, &v.arg, &mut value)?
@@ -312,39 +321,14 @@ pub fn Holds(comptime E: BorrowEnv) type {
             }
         }
 
-        /// A value built from parts holds what they hold.
-        pub fn aggregate(self: &mut Self, fact: &mut Fact, at: InstId, v: &Aggregate) Stop!void {
-            if self.skips(at) { return Ok() }
+        // A value built from parts holds what they hold.
+        fn aggregate(self: &mut Self, fact: &mut Fact, at: InstId, v: &Aggregate) Stop!void {
             self.at = Some(at)
             self.gather(fact, v.dst, v.args)
         }
 
-        /// `[a] ** N` holds what `a` holds.
-        pub fn repeat(self: &mut Self, fact: &mut Fact, at: InstId, v: &Repeat) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.gather(fact, v.dst, &[v.arg])
-        }
-
-        /// A length holds no borrow.
-        pub fn len(self: &mut Self, fact: &mut Fact, at: InstId, v: &Len) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.store(fact, v.dst, &[])
-        }
-
-        /// A variant's number holds no borrow.
-        pub fn discriminant(
-            self: &mut Self,
-            fact: &mut Fact,
-            at: InstId,
-            v: &Discriminant,
-        ) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.store(fact, v.dst, &[])
-        }
-
-        /// A call: the callee's summary, or the type-based rule (`analysis.borrow.calls`).
-        pub fn call(self: &mut Self, fact: &mut Fact, at: InstId, written: &Call) Stop!void {
-            if self.skips(at) { return Ok() }
+        // A call: the callee's summary, or the type-based rule (`analysis.borrow.calls`).
+        fn call(self: &mut Self, fact: &mut Fact, at: InstId, written: &Call) Stop!void {
             self.at = Some(at)
             defer var with_closure = List(Operand).init(self.ctx.alloc())
             let v = self.direct_form(written, &mut with_closure)?
@@ -373,27 +357,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
             })
         }
 
-        /// A view holds what its referent's reference holds.
-        pub fn make_view(self: &mut Self, fact: &mut Fact, at: InstId, v: &MakeView) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.gather(fact, v.dst, &[v.arg])
-        }
-
-        /// The same view, of an embedded interface.
-        pub fn view_upcast(self: &mut Self, fact: &mut Fact, at: InstId, v: &ViewUpcast) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.gather(fact, v.dst, &[v.arg])
-        }
-
-        /// An associated constant holds no borrow of the function.
-        pub fn view_const(self: &mut Self, fact: &mut Fact, at: InstId, v: &ViewConst) Stop!void {
-            if self.skips(at) { return Ok() }
-            self.store(fact, v.dst, &[])
-        }
-
-        /// An intrinsic operation: see the table.
-        pub fn intrinsic(self: &mut Self, fact: &mut Fact, at: InstId, v: &Intrinsic) Stop!void {
-            if self.skips(at) { return Ok() }
+        // An intrinsic operation: see the table.
+        fn intrinsic(self: &mut Self, fact: &mut Fact, at: InstId, v: &Intrinsic) Stop!void {
             self.at = Some(at)
             defer var result = Loanset.init(self.ctx.alloc())
             self.intrinsic_flow(fact, v, &mut result)?
@@ -401,71 +366,6 @@ pub fn Holds(comptime E: BorrowEnv) type {
             if v.dst is Some(dst) { self.store(fact, dst, result.as_slice())? }
             Ok()
         }
-
-        /// A local's storage begins: it holds nothing.
-        pub fn storage_live(
-            self: &mut Self,
-            fact: &mut Fact,
-            at: InstId,
-            local: LocalId,
-        ) Stop!void {
-            if self.skips(at) { return Ok() }
-            fact.clear(self.holders.local(local))
-        }
-
-        /// A local's storage ends: it holds nothing.
-        pub fn storage_dead(
-            self: &mut Self,
-            fact: &mut Fact,
-            at: InstId,
-            local: LocalId,
-        ) Stop!void {
-            if self.skips(at) { return Ok() }
-            fact.clear(self.holders.local(local))
-        }
-
-        /// The marker of a deferred group changes nothing; its instructions transfer as written.
-        pub fn deferred(self: &mut Self, fact: &mut Fact, at: InstId, v: &Deferred) Stop!void {
-            Ok()
-        }
-
-        // ---- terminators: none moves a loan
-
-        /// Nothing.
-        pub fn goto(self: &mut Self, fact: &mut Fact, block: BlockId, target: BlockId) Stop!void {
-            Ok()
-        }
-
-        /// Nothing.
-        pub fn branch(self: &mut Self, fact: &mut Fact, block: BlockId, v: &Branch) Stop!void {
-            Ok()
-        }
-
-        /// Nothing.
-        pub fn switch_int(
-            self: &mut Self,
-            fact: &mut Fact,
-            block: BlockId,
-            v: &SwitchInt,
-        ) Stop!void {
-            Ok()
-        }
-
-        /// Nothing.
-        pub fn switch_case(
-            self: &mut Self,
-            fact: &mut Fact,
-            block: BlockId,
-            v: &SwitchCase,
-        ) Stop!void {
-            Ok()
-        }
-
-        /// Nothing.
-        pub fn exit(self: &mut Self, fact: &mut Fact, block: BlockId) Stop!void { Ok() }
-
-        /// Nothing.
-        pub fn unreachable(self: &mut Self, fact: &mut Fact, block: BlockId) Stop!void { Ok() }
 
         // ---- the steps
 
