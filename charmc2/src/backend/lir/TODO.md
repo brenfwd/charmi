@@ -3,6 +3,12 @@
 Layer 7.  Depends on: `base`, `targets`, `types`, `cir`, `backend/abi`.  Milestone 1.  Surface frozen before
 `backend/native`, `backend/x86_64` and `backend/arm64` start.
 
+**What remains is the lowering from CIR (`lir/lower`) and its acceptance items.**  The IR itself is done: the
+definition is the doc comment of `inst.charmi`, the text form is documented in `text.charmi`, and the modules are
+`inst` (instructions), `function` (the stored form and its reader), `builder`, `caps` (optional groups),
+`verify`, `text` and `read` (the text form), `ops` (the meaning of each computing instruction), `eval` (the
+reference interpreter) and `fixture` (functions with data and runs, for the target directories).
+
 LIR is a portable assembly language: what a simple register machine would execute, with no machine named.  A
 target is an encoder for it; adding one must not require a change here.  Its purpose is fast, debuggable code for
 development builds, not optimized code: release builds go through `backend/llvm`.
@@ -16,37 +22,51 @@ development builds, not optimized code: release builds go through `backend/llvm`
   slot by the lowering.  This is the baseline-compiler design: named variables are always in memory, where a
   debugger finds them, and register allocation needs no liveness analysis across blocks.
 - **Stack slots**: size and alignment; addressed by `slot + offset`.  The frame is laid out by `backend/native`.
+  A slot may carry the description of the variable that lives in it (name, `TypeId`, the range of source
+  positions in which it is in scope) for `backend/dwarf`; there is no other debug construct but `pos`.
 - **Memory** is explicit: `load` and `store` name a width, an extension and an address; an address is a base
-  register or slot, an optional index register with a scale of 1, 2, 4 or 8, and a constant displacement, or a
-  symbol plus addend.  Targets that lack a form legalize it.
+  register, slot, symbol or stack argument area, an optional index register with a scale of 1, 2, 4 or 8, and a
+  constant displacement.  Targets that lack a form legalize it.
 - **No flags.**  Comparison is fused with its use: `cmp_branch(cond, a, b, then, else)`, `cmp_set(cond, a, b)`,
-  `select(cond, a, b, x, y)`.  Checked arithmetic is one instruction that traps on overflow
-  (`add_trap`, `sub_trap`, `mul_trap`, `neg_trap`, signed or unsigned), so each target uses its own cheapest
-  sequence.
-- **Calls** are explicit about the ABI but not about registers: a call lists its arguments as ABI parts computed
-  by `backend/abi` (the k-th integer register argument, the k-th float register argument, a stack argument at an
-  offset, an indirect result pointer) and its results likewise.  Which machine register is "the k-th" is the
-  target's knowledge.  Function entry receives parameters the same way.
+  `select(cond, a, b, x, y)`, `cmp_trap(cond, a, b, site)`.  Checked arithmetic is one instruction that traps
+  on overflow (`add_trap`, `sub_trap`, `mul_trap`, `neg_trap`, signed or unsigned), so each target uses its own
+  cheapest sequence.
+- **Traps** know nothing of operators or messages: a function has a table of trap sites, each a read-only
+  message (a symbol the lowering makes: the full bytes the program prints, specification 10.3) and its length.
+  An encoder's stub for a site passes both to the one routine named `inst.TRAP_ROUTINE`, which `backend/native`
+  emits once per program.  Nothing depends on `pos` markers.
+- **Calls** are explicit about the ABI but not about registers: a call lists its arguments as ABI parts
+  (`backend/abi/parts.charmi`: the k-th integer register argument, the k-th float register argument, a stack
+  argument at an offset, a dedicated result-pointer register) and its results likewise.  Which machine register
+  is "the k-th" is the target's knowledge.  Function entry receives parameters the same way.
+- **Required and optional instructions.**  An encoder never emits a hidden call.  The instruction list says
+  which instructions every target encodes and which belong to an optional group (`caps.Capability`), with the
+  expansion of each group into required instructions (or, for `fma`, a call of the C library); the shared
+  legalizer of `backend/native` applies them for the groups a target does not declare, and
+  `verify(ctx, function, capabilities)` checks the result.
 
-## Instructions (complete list; additions go through the design owner)
+## Instructions (complete list in `inst.charmi`; additions go through the design owner)
 
-Constants and moves: integer and float constants, symbol address, slot address, thread-local address, move,
-sign and zero extension, truncation, integer-float conversions, bit casts.
+Constants and moves: integer and float constants, `addr` (symbol, slot and computed addresses), thread-local
+address, move, sign and zero extension, truncation, integer-float conversions (strict and saturating), float
+widening and narrowing, bit casts.
 Integer: add, sub, mul, the unsigned high multiply, signed and unsigned divide and remainder, and, or, xor, shifts,
 rotate, negate, not, count leading and trailing zeros, population count, byte swap; add-with-carry and
-subtract-with-borrow for wide integers; the trapping forms above.
-Floating point: add, sub, mul, div, negate, absolute value, square root, fused multiply-add where the target has
-one (otherwise a call), comparisons, min and max with the language's semantics.
-Memory: load, store, block copy, block fill (constant or register length).
-Atomics: load, store, exchange, compare-exchange, fetch-and-op, each with an ordering; fence.
-Control: jump, `cmp_branch`, jump table switch, return, trap (with a kind), unreachable.
+subtract-with-borrow for wide integers (two results); the trapping forms and `cmp_trap`.
+Floating point: add, sub, mul, div, negate, absolute value, square root, fused multiply-add, comparisons, min and
+max with the language's semantics.
+Memory: load, store, block copy (no overlap), block fill (constant or register length).
+Atomics: load, store, read-modify-write (exchange and fetch-and-op), compare-exchange (two results), each with
+an ordering; fence.
+Control: jump, `cmp_branch`, jump table switch, return, trap (at a site), unreachable.
 Calls: direct, indirect, and the context switch that fibers need.
-Stack: the bounded-recursion check, the stack probe for large frames.
+Stack: the bounded-recursion check.  (The stack probe for large frames is `backend/native`'s: it knows the frame.)
 Debug: a source position marker.
 
-Each instruction is one 16-byte record in a flat array, with side runs for call parts and switch tables.
+Each instruction is one 16-byte record in a flat array, with side runs for call parts, branch targets and
+operands past the third.
 
-## Lowering from CIR (`lir/lower`)
+## Lowering from CIR (`lir/lower`) (to do)
 
 One pass per function, in block order, reading the CIR function with its `Proofs` and `Defers` tables:
 - a CIR local becomes a stack slot unless it is marked as a non-addressed scalar temporary that lives within one
@@ -55,16 +75,19 @@ One pass per function, in block order, reading the CIR function with its `Proofs
   trapping one; an obligation that had to be proven and was not never reaches the back end;
 - aggregates are moved by block copy; fields by offset from `types.layout`;
 - a `Deferred` that the analysis resolved to "run" lowers to its call, one resolved to "skip" to nothing;
-- calls follow `backend/abi`.
+- calls follow `backend/abi`: the lowering reads the richer description that directory keeps and does with
+  ordinary instructions what a convention asks (extension of narrow arguments, the width of stack arguments,
+  aggregates in the `out` area, copies passed by address); LIR's parts carry registers only;
+- each trap site's message is a read-only data object the lowering makes.
 
 ## Surface
 
-- `Function`, `Builder`, reader views, `verify`, and a **text form** with exact round trip, documented in the
-  text module with a complete example, since the target directories' fixtures are written in it.
-- `lower(ctx, cir function, tables, target) Stop!Function`.
-- `eval`: a small reference interpreter of LIR (integers, floats, memory in a byte array, calls to other LIR
-  functions and to a table of host functions).  It exists for tests: lowering is checked against the CIR
-  interpreter without any machine, and each encoder is checked against it by running generated code.
+- Done: `Function`, `Builder`, reader views (`Function.inst` gives an `Inst`), `verify`, and a **text form**
+  with exact round trip, documented in the text module with a complete example.
+- Done: `eval`, a small reference interpreter of LIR (integers, floats, memory in a byte array, calls to other
+  LIR functions and to a table of host functions, traps, context switches), and `fixture`, the file format in
+  which the target directories' tests give functions, data and runs.
+- To do: `lower(ctx, cir function, tables, target) Stop!Function`.
 
 ## Invariants
 
@@ -74,8 +97,12 @@ One pass per function, in block order, reading the CIR function with its `Proofs
 
 ## Acceptance
 
-- Round trip of the text form; verifier and parser fuzz targets.
-- For every CIR fixture of `cir/` and `analysis/`: `eval(lower(f))` agrees with the CIR interpreter on results,
-  traps and memory effects (differential test; no machine code involved).
-- Size test for the instruction record.  Lowering speed recorded: at least 2 million CIR instructions per second
-  on one core.
+- Done: round trip of the text form (`fixtures/text/`); verifier and reader fuzz targets (`read.charmi`); the
+  verifier refuses each of `fixtures/verify/rejects.lir` for its rule; the reader refuses each text of
+  `fixtures/text/refused.txt` with its reason.
+- Done: size test for the instruction record (16 bytes).
+- Done: `eval` passes `fixtures/eval/basic.lir`, and every optional instruction ends as its expansion does
+  (`fixtures/eval/expansions.lir`, 153 runs made of both).
+- To do: for every CIR fixture of `cir/` and `analysis/`: `eval(lower(f))` agrees with the CIR interpreter on
+  results, traps and memory effects (differential test; no machine code involved).
+- To do: lowering speed recorded: at least 2 million CIR instructions per second on one core.
