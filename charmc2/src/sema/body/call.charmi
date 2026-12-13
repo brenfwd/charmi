@@ -1,0 +1,194 @@
+// sema.body.call: a call expression `callee(args..)`: which kind of callee it is.
+//
+// Exports, each imported by name (`import sema.body.call.call_value`): `call_value`.
+//
+// The callee decides (`sema.body.callee` checks the rest):
+//
+//   .V(..), T.V(..)      a variant with a payload (`sema.body.literal.case_call`)
+//   name                 a local or a constant of function type: a `Value` callee; an item
+//                        function: a direct call; an unknown name: N0001
+//   a.b.f, T.f, m.T.f    a path of plain names whose first is no local (`sema.resolve.path`): a
+//                        function of a module, or an associated function or built-in associated
+//                        function of a type, or a variant (a case); a segment that does not
+//                        resolve is the path's own diagnostic.  A head that is a value (a
+//                        constant) with a member after it is a method call
+//   x.f(..)              a method (`sema.body.method`)
+//   anything else        an expression of function type, evaluated first
+//
+// `Some`, `Ok`, `Err` and the constructors of `?T` and `E!T` are `sema.errset`'s; the calls of
+// generic functions, closures and macros are part 6 of this directory.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import sema.body.access.use_site
+import sema.body.builtins.builtin_associated
+import sema.body.callee.check_loosely
+import sema.body.callee.direct_call
+import sema.body.callee.value_call
+import sema.body.literal.case_call
+import sema.body.literal.token_symbol
+import sema.body.method.method_call
+import sema.body.names.report_path_stuck
+import sema.body.names.report_unfound_value
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.queries.member.Found
+import sema.resolve.path.Stuck
+import sema.resolve.path.path
+import sema.tt.ids.NodeId
+import syntax.tree.Node
+import syntax.view.CallView
+import syntax.view.FieldView
+import types.key.TypeId
+
+/// The call `at`, converted to `want`.
+pub fn call_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(view) = CallView.from(syn, at) else { return cx.error_node(at) }
+    let Some(callee) = view.callee() else { return Err(cx.unimplemented("calls")) }
+    defer var args = List(Node).init(cx.scratch())
+    for each in view.args() { args.push(each)? }
+    match syn.kind(callee) {
+        .DotName => case_call(cx, at, want),
+        .Name => name_call(cx, at, callee, args.as_slice(), want),
+        .Field => field_call(cx, at, callee, args.as_slice(), want),
+        _ => value_call(cx, at, callee, args.as_slice(), want),
+    }
+}
+
+// `name(args..)`.
+fn name_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    if cx.binding(callee) is Some(_) { return value_call(cx, at, callee, args, want) }
+    let syn = cx.source().syntax
+    let name = token_symbol(cx, syn.main_token(callee))?
+    match cx.lookup(cx.module(), name)? {
+        .Decl(decl) => declared_call(cx, at, callee, decl, args, want),
+        .Module(_) => Err(cx.unimplemented("a module called")),
+        .Builtin(_) => Err(cx.unimplemented("error and option constructors as calls")),
+        .None(why, candidates) => {
+            report_unfound_value(cx, callee, name, .None(why, candidates))?
+            check_loosely(cx, args)?
+            cx.error_node(at)
+        },
+    }
+}
+
+// A call of the declaration `decl` named by `callee`.
+fn declared_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    decl: DeclId,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let kind = cx.host().decl_map.kind(decl)
+        ?? return Err(cx.unimplemented("an item no file declares, called"))
+    match kind {
+        .Fn | .ExternFn => direct_call(cx, at, decl, None, args, want),
+        .Const => value_call(cx, at, callee, args, want),
+        .Family | .Test | .Bench | .Fuzz | .Closure | .LocalConst | .TypeBody => {
+            Err(cx.unimplemented("calls of this kind of item"))
+        },
+    }
+}
+
+// `a.b.f(args..)`: a path, or a method call.
+fn field_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    defer var names = List(Sym).init(cx.scratch())
+    defer var nodes = List(Node).init(cx.scratch())
+    if not segments_of(cx, callee, &mut names, &mut nodes)? {
+        return method_call(cx, at, callee, args, want)
+    }
+    let site = use_site(cx)
+    let reached = path(cx.db(), &site, names.as_slice())?
+    match reached {
+        .Meaning(.Decl(decl)) => declared_call(cx, at, callee, decl, args, want),
+        .Meaning(_) => Err(cx.unimplemented("a module or a built-in name called")),
+        .Member(ty, found) => member_call(cx, at, callee, ty, found.found, args, want),
+        .Type(_) => Err(cx.ctx().bug("body: a path that reached a type from a name")),
+        .Stuck(index, why) => {
+            if index == 1 and why is .NotANamespace {
+                return method_call(cx, at, callee, args, want)
+            }
+            let segment = nodes.get(index as usize) ?? return cx.error_node(at)
+            let first = nodes.get(0) ?? return cx.error_node(at)
+            let pos = cx.pos(*segment)
+            report_path_stuck(cx, *first, pos, names.as_slice(), index, &why)?
+            check_loosely(cx, args)?
+            cx.error_node(at)
+        },
+    }
+}
+
+// A call of the member `found` of the type `ty`, asked on the type.
+fn member_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    ty: TypeId,
+    found: Found,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    match found {
+        .Variant(_) => case_call(cx, at, want),
+        .Method(decl) => direct_call(cx, at, decl, None, args, want),
+        .Builtin(id) => builtin_associated(cx, at, callee, ty, id, args, want),
+        .Assoc(_) | .Macro(_) => Err(cx.unimplemented("associated items and macros called")),
+        .Field(_) | .Slot(_) | .None(_) => {
+            Err(cx.ctx().bug("body: a path that reached a member no type has on itself"))
+        },
+    }
+}
+
+// The names of a callee written as a dotted path of plain names whose first is no local, with the
+// node each segment is written at (a `Name`, then the `Field`s); false when it is anything else.
+fn segments_of(
+    @noescape cx: &mut Cx,
+    callee: Node,
+    names: &mut List(Sym),
+    nodes: &mut List(Node),
+) Stop!bool {
+    let syn = cx.source().syntax
+    defer var reversed = List(Node).init(cx.scratch())
+    var at = callee
+    loop {
+        reversed.push(at)?
+        match syn.kind(at) {
+            .Field => {
+                let Some(view) = FieldView.from(syn, at) else { return Ok(false) }
+                at = view.base() ?? return Ok(false)
+            },
+            .Name => {
+                if cx.binding(at) is Some(_) { return Ok(false) }
+                break
+            },
+            _ => return Ok(false),
+        }
+    }
+    let count = reversed.len()
+    for k in 0..count {
+        let node = *(reversed.get(count - 1 - k) ?? return Ok(false))
+        nodes.push(node)?
+        let tok = match FieldView.from(syn, node) {
+            Some(view) => view.name(),
+            None => syn.main_token(node),
+        }
+        names.push(token_symbol(cx, tok)?)?
+    }
+    Ok(true)
+}

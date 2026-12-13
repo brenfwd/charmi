@@ -1,0 +1,403 @@
+// sema.body.callee: a call whose callee is known, checked against its parameters.
+//
+// Exports, each imported by name (`import sema.body.callee.direct_call`): `CallSite`, `Formal`,
+// `direct_call`, `value_call`, `finish_call`, `check_loosely`, `report_not_callable`,
+// `function_label`.
+//
+// A CALL is `Call { callee, args }`; a method's receiver is the first argument.  Evaluation order
+// is the tree's child order (the precedent is rustc's `as_local_rvalue` before `as_place`, which
+// `sema.lower.order` follows): a `Value` callee, then the receiver, then the arguments left to
+// right.  Every argument is checked against its parameter (site `Arg`); a `&mut x` written as an
+// argument is a `Borrow(Reserved)`, the two-phase borrow of 4.4 (rustc's `AllowTwoPhase`), so
+// that `v.push(v.len())` and `f(&mut x, x.len)` read `x` before the loan activates.  A parameter
+// left out takes its default (`const_value(callee, .Default(N))`, a `Const`).
+//
+// The count is T0101: the callee's name, its number of parameters (a method's receiver not
+// counted when it is written as `x.m(..)`), the number given; the arguments the callee has no
+// parameter for are still checked.  A function whose head failed (`FnSig.failed`) is called
+// without a count and with no types to check against; its result is `ERROR`.  `unsafe` and
+// `extern` functions need `unsafe` (F0001, 7.1).  Generic functions, macros and functions whose
+// result depends on the body (`!T`, `impl`) are the calls of part 6 of this directory.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import cir.inst.BorrowKind
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.body.access.require_unsafe
+import sema.body.names.function_value
+import sema.body.place.borrow_of
+import sema.body.words.Report
+import sema.body.words.source_text
+import sema.body.words.span_pos
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.key.DeclKey
+import sema.queries.signature.Signature
+import sema.tt.ids.NodeId
+import sema.tt.node.Call
+import sema.tt.node.Callee
+import sema.tt.node.Const
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.TypeId
+
+/// A parameter a call is checked against.
+pub const Formal = struct {
+    pub ty: TypeId,
+    /// `None` for a function type's parameters, which carry no names.
+    pub name: ?Sym,
+    pub has_default: bool,
+    /// The parameter's number in its declaration: the key of its default.
+    pub index: u32,
+}
+
+/// What a call's syntax gives the checks that follow.
+pub const CallSite = struct {
+    /// The call expression.
+    pub at: Node,
+    /// The callee as the count's diagnostic names it.
+    pub shown: []u8,
+    /// The arguments as written (a receiver is not among them).
+    pub args: []Node,
+    /// The declaration whose defaults fill the parameters left out.
+    pub owner: ?DeclId,
+    /// More arguments than parameters are allowed (a variadic C function).
+    pub variadic: bool,
+}
+
+/// `decl(args..)`: the function `decl`, with `receiver` as its first argument for a method written
+/// `x.m(..)` (already converted to the form the method takes).
+pub fn direct_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    receiver: ?NodeId,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let shown = function_label(cx, cx.scratch(), decl)?
+    if sig.is_macro { return Err(cx.unimplemented("macro calls")) }
+    if sig.failed {
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
+    let Some((_, function)) = function_value(cx, decl)? else {
+        return Err(cx.unimplemented("generic calls"))
+    }
+    if sig.form != .Plain { return Err(cx.unimplemented("calls of inferred error sets")) }
+    if sig.is_unsafe or sig.is_extern { report_unsafe_call(cx, at, shown, sig.is_extern)? }
+    let site = CallSite { at, shown, args, owner: Some(decl), variadic: sig.variadic }
+    defer var formals = List(Formal).init(cx.scratch())
+    let skip: usize = if receiver is Some(_) { 1 } else { 0 }
+    for (i, param) in sig.params.enumerate() {
+        if i < skip { continue }
+        formals.push(Formal {
+            ty: param.ty ?? ERROR,
+            name: param.name,
+            has_default: param.has_default,
+            index: i.truncate(u32)
+        })?
+    }
+    let result = sig.result ?? ERROR
+    finish_call(cx, &site, formals.as_slice(), receiver, .Fn(function), result, want)
+}
+
+// F0001 for a call of an `unsafe` or `extern` function outside `unsafe`.
+fn report_unsafe_call(@noescape cx: &mut Cx, at: Node, shown: []u8, is_extern: bool) Stop!void {
+    let alloc = cx.scratch()
+    let kind = if is_extern { "extern" } else { "unsafe" }
+    let message = message_of(
+        alloc,
+        fmt(
+            "call to {} function `{}` requires an `unsafe` block or function",
+            kind,
+            shown,
+        ).to_string(alloc),
+    )
+    _ = require_unsafe(cx, at, message)?
+    Ok()
+}
+
+/// `callee(args..)` where `callee` is an expression of function type: it is evaluated first, then
+/// the arguments.
+pub fn value_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let value = cx.value(callee, Expect.infer())?
+    let ty = cx.tree().ty(value)
+    if ty == ERROR {
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
+    let .Fn(key) = cx.pool().type_key(ty) else {
+        if cx.pool().type_key(ty) is .Nominal(nominal) and nominal.kind == .Closure {
+            return Err(cx.unimplemented("calls of closures"))
+        }
+        report_not_callable(cx, callee, ty)?
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
+    let site = CallSite {
+        at,
+        shown: source_text(cx, cx.scratch(), callee),
+        args,
+        owner: None,
+        variadic: key.variadic
+    }
+    defer var formals = List(Formal).init(cx.scratch())
+    for (i, param) in key.params.enumerate() {
+        formals.push(Formal {
+            ty: param.ty,
+            name: None,
+            has_default: false,
+            index: i.truncate(u32)
+        })?
+    }
+    finish_call(cx, &site, formals.as_slice(), None, .Value(value), key.result, want)
+}
+
+/// T0102: the value `callee` of type `ty` is no function.
+pub fn report_not_callable(@noescape cx: &mut Cx, callee: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let report = Report {
+        code: .NotCallable,
+        at: cx.pos(callee),
+        label: "not a function",
+        message: message_of(
+            alloc,
+            fmt("value of type `{}` is not callable", shown).to_string(alloc)
+        ),
+        help: Some(
+            "only functions and closures can be called: remove the `(...)`, or call a function value such as `f(x)`",
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+/// The call node of `callee` over `receiver` and the arguments checked against `formals`, converted
+/// to `want`.  A failed argument or a wrong count is reported; the call is still made, with the
+/// callee's result type, so that nothing is reported twice.
+pub fn finish_call(
+    @noescape cx: &mut Cx,
+    site: &CallSite,
+    formals: []Formal,
+    receiver: ?NodeId,
+    callee: Callee,
+    result: TypeId,
+    want: Expect,
+) Stop!NodeId {
+    defer var nodes = List(NodeId).init(cx.scratch())
+    if receiver is Some(node) { nodes.push(node)? }
+    check_arguments(cx, site, formals, &mut nodes)?
+    let made = cx.node(result, site.at, .Call(Call {
+        callee,
+        args: nodes.as_slice(),
+        spawn: None
+    }))?
+    cx.convert(made, want)
+}
+
+/// Checks every written argument of `site` against `formals` in order, pushing the nodes; the
+/// defaults of the parameters left out; then reports a wrong count.
+fn check_arguments(
+    @noescape cx: &mut Cx,
+    site: &CallSite,
+    formals: []Formal,
+    out: &mut List(NodeId),
+) Stop!void {
+    let written = site.args
+    for (i, formal) in formals.enumerate() {
+        if i < written.len {
+            let want = Expect.init(formal.ty, Why.rule(.Arg))
+            out.push(argument(cx, written[i], want)?)?
+        } else if formal.has_default and site.owner is Some(owner) {
+            if default_argument(cx, owner, &formal)? is Some(node) {
+                let want = Expect.init(formal.ty, Why.rule(.Default))
+                out.push(cx.convert(node, want)?)?
+            }
+        }
+    }
+    if written.len > formals.len {
+        for extra in written.slice(formals.len, written.len) ?? &[] {
+            out.push(cx.value(extra, Expect.infer())?)?
+        }
+    }
+    let given = written.len
+    if given < formals.len and missing_without_default(site, formals, given) {
+        report_too_few(cx, site, formals, given)?
+    } else if given > formals.len and not site.variadic {
+        report_too_many(cx, site, formals.len)?
+    }
+    Ok()
+}
+
+// Whether a parameter at or after `given` has no default.
+fn missing_without_default(site: &CallSite, formals: []Formal, given: usize) bool {
+    if site.owner is None { return true }
+    for i in given..formals.len {
+        if not formals[i].has_default { return true }
+    }
+    false
+}
+
+// The argument written at `at`: a `&mut x` is the two-phase borrow of 4.4, anything else its
+// value, converted to `want`.
+fn argument(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    if syn.kind(at) != .RefMut { return cx.value(at, want) }
+    let Some(operand) = syn.child(at, 0) else { return cx.error_node(at) }
+    if syn.kind(operand) == .ArrayLit { return cx.value(at, want) }
+    let place = cx.place(operand, .Read)?
+    if cx.tree().ty(place) == ERROR { return cx.error_node(at) }
+    let borrow = borrow_of(cx, at, place, BorrowKind.Reserved, false)?
+    cx.convert(borrow, want)
+}
+
+// The default of parameter `formal` of `owner` as a constant argument.
+fn default_argument(@noescape cx: &mut Cx, owner: DeclId, formal: &Formal) Stop!?NodeId {
+    let key = ConstKey { item: .Decl(owner), slot: .Default(formal.index) }
+    let found = *cx.db().get(ConstValue, key)?
+    let Some(value) = found.value else {
+        cx.fail()
+        return Ok(None)
+    }
+    Ok(Some(cx.made(found.ty, .Const(Const { value, decl: None }))?))
+}
+
+/// Checks the arguments `args` for their own diagnostics when no parameter says what they are.
+pub fn check_loosely(@noescape cx: &mut Cx, args: []Node) Stop!void {
+    for arg in args { _ = cx.value(arg, Expect.infer())? }
+    Ok()
+}
+
+// "argument" or "arguments".
+fn plural(count: usize) []u8 {
+    if count == 1 { "argument" } else { "arguments" }
+}
+
+// T0101 for too few arguments: at the whole call.
+fn report_too_few(
+    @noescape cx: &mut Cx,
+    site: &CallSite,
+    formals: []Formal,
+    given: usize,
+) Stop!void {
+    let alloc = cx.scratch()
+    let help = missing_help(cx, alloc, site, formals, given)?
+    let report = count_report(alloc, site, formals.len, given, cx.pos(site.at), help)
+    report.send(cx)
+    Ok()
+}
+
+// The help of too few arguments: the one parameter missing named and shown in place, or a word.
+fn missing_help(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    site: &CallSite,
+    formals: []Formal,
+    given: usize,
+) Stop![]u8 {
+    let missing = formals.len - given
+    let Some(next) = formals.get(given) else { return Ok(one_or_many(missing)) }
+    let Some(name) = next.name else { return Ok(one_or_many(missing)) }
+    if missing != 1 { return Ok("pass the missing arguments") }
+    let ty = type_text(cx, alloc, next.ty)?
+    let word = cx.ctx().symbols.text(name)
+    defer var shown = List(u8).init(alloc)
+    for arg in site.args {
+        shown.extend_from_slice(source_text(cx, alloc, arg))?
+        shown.extend_from_slice(", ")?
+    }
+    shown.extend_from_slice(word)?
+    let place = if given == 0 { "first" } else { "last" }
+    Ok(
+        message_of(
+            alloc,
+            fmt(
+                "pass `{}: {}` as the {} argument, as in `({})`",
+                word,
+                ty,
+                place,
+                shown.as_slice(),
+            ).to_string(alloc),
+        ),
+    )
+}
+
+// The help for a count when no parameter is named.
+fn one_or_many(missing: usize) []u8 {
+    if missing == 1 { "pass the missing argument" } else { "pass the missing arguments" }
+}
+
+// T0101 for too many arguments: from the first extra to the last argument.
+fn report_too_many(@noescape cx: &mut Cx, site: &CallSite, expected: usize) Stop!void {
+    let extra = site.args.len - expected
+    let help = if extra == 1 { "remove the last argument" } else { "remove the extra arguments" }
+    let Some(first) = site.args.get(expected) else { return Ok() }
+    let Some(last) = site.args.get(site.args.len - 1) else { return Ok() }
+    let pos = span_pos(cx, *first, *last)
+    let report = count_report(cx.scratch(), site, expected, site.args.len, pos, help)
+    report.send(cx)
+    Ok()
+}
+
+// The T0101 report for `given` arguments where `expected` are taken.
+fn count_report(
+    alloc: Allocator,
+    site: &CallSite,
+    expected: usize,
+    given: usize,
+    at: Pos,
+    help: []u8,
+) Report {
+    let was = if given == 1 { "was" } else { "were" }
+    Report {
+        code: .WrongArgumentCount,
+        at,
+        label: message_of(
+            alloc,
+            fmt("expected {} {}", expected, plural(expected)).to_string(alloc)
+        ),
+        message: message_of(
+            alloc,
+            fmt(
+                "`{}` takes {} {} but {} {} given",
+                site.shown,
+                expected,
+                plural(expected),
+                given,
+                was
+            ).to_string(alloc),
+        ),
+        help: Some(help),
+    }
+}
+
+/// The function `decl` as a diagnostic names it: its name, after its type's for an associated one.
+pub fn function_label(cx: &Cx, alloc: Allocator, decl: DeclId) Stop![]u8 {
+    let host = cx.host()
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if host.decls.parent(decl) is Some(parent) {
+        let segment = host.decls.segment(parent)
+        if segment.kind == .Item {
+            out.extend_from_slice(host.symbols.text(segment.name))?
+            out.push(b'.')?
+        }
+    }
+    out.extend_from_slice(host.symbols.text(host.decls.segment(decl).name))?
+    Ok(out.leak())
+}

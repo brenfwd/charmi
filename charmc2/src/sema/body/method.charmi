@@ -1,0 +1,262 @@
+// sema.body.method: `x.name(args)`, a call through a member of the receiver's type.
+//
+// Exports, each imported by name (`import sema.body.method.method_call`): `method_call`,
+// `receiver_node`, `len_call`.
+//
+// The receiver is checked as a place (a value is given storage, `Temp`), then `member` of its type
+// answers with the member and the steps from the receiver to it (4.4, auto-reference).  The steps
+// are applied as nodes, in order: an implicit `Deref` for each `Deref` step, then the receiver
+// form the method takes: `&Self` an implicit `Borrow(Shared)`, `&mut Self` an implicit
+// `Borrow(Reserved)` (the two-phase borrow; T0602 on an immutable place names the method),
+// `Self` a `Load` (a copy, or the move of a whole local, 3.1).  The precedent is rustc's method
+// probing (`probe`, `confirm`: adjustments applied to the receiver, then the signature's own
+// `self` checked as an argument).
+//
+//   Method     a plain call of the declaration with the receiver first; a function without a
+//              `self` parameter is T0103 (it is called on its type, `T.f(..)`)
+//   Field      a field of function type, called: the callee is the field read
+//   Builtin    a row of `sema.builtin` (`builtins`)
+//   None       N0004 (`sema.resolve.report`), or nothing when the receiver's type is unknown
+//
+// `x.len` written without a call, on a type whose `len` is a method without further parameters
+// and which has no field of that name, is the call `x.len()` (09:17).
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.SELF_VALUE
+import base.sym.Sym
+import cir.inst.BorrowKind
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import sema.body.access.require_mutable_for
+import sema.body.builtins.builtin_method
+import sema.body.callee.check_loosely
+import sema.body.callee.direct_call
+import sema.body.callee.function_label
+import sema.body.callee.value_call
+import sema.body.literal.token_symbol
+import sema.body.place.borrow_of
+import sema.body.place.load
+import sema.body.place.through_derefs
+import sema.body.words.Report
+import sema.body.words.token_pos
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.queries.key.DeclKey
+import sema.queries.member.MemberKey
+import sema.queries.member.Resolved
+import sema.queries.member.Step
+import sema.queries.signature.Param
+import sema.queries.signature.Signature
+import sema.resolve.report.report_no_member
+import sema.tt.ids.NodeId
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.view.FieldView
+import types.key.ERROR
+import types.key.TypeId
+
+/// What a method call is made of: the whole call, the receiver expression with its place, the
+/// method's name and the arguments.
+pub const Invocation = struct {
+    pub at: Node,
+    pub callee: Node,
+    pub base_at: Node,
+    pub base: NodeId,
+    pub name: Tok,
+    pub args: []Node,
+}
+
+/// `callee(args..)` where `callee` is `x.name`.
+pub fn method_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    callee: Node,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(view) = FieldView.from(syn, callee) else {
+        return Err(cx.ctx().bug("body: a method call whose callee is no field expression"))
+    }
+    let name_tok = view.name()
+    let Some(base_at) = view.base() else { return cx.error_node(at) }
+    let base = cx.place(base_at, .Read)?
+    let base_ty = cx.tree().ty(base)
+    if base_ty == ERROR {
+        check_loosely(cx, args)?
+        return cx.error_node(at)
+    }
+    let call = Invocation { at, callee, base_at, base, name: name_tok, args }
+    let name = token_symbol(cx, call.name)?
+    let found = cx.member(MemberKey { ty: base_ty, name, on_type: false })?
+    match found.found {
+        .Method(decl) => declared_method(cx, &call, decl, found.steps, want),
+        .Field(_) => value_call(cx, at, callee, args, want),
+        .Builtin(id) => builtin_method(cx, &call, id, found.steps, want),
+        .Slot(_) => Err(cx.unimplemented("calls through views")),
+        .Macro(_) => Err(cx.unimplemented("method macros")),
+        .Variant(_) | .Assoc(_) => Err(
+            cx.unimplemented("variants and associated items on a value"),
+        ),
+        .None(.Unknown) => {
+            check_loosely(cx, args)?
+            cx.error_node(at)
+        },
+        .None(_) => {
+            let level = pointee_level(cx, base_ty)
+            let on_type = cx.member(MemberKey { ty: level, name, on_type: true })?
+            if on_type.found is .Method(decl) {
+                report_not_a_method(cx, &call, decl)?
+            } else {
+                report_missing(cx, &call, level, name)?
+            }
+            check_loosely(cx, args)?
+            cx.error_node(at)
+        },
+    }
+}
+
+// A method written in a type's body, called on the receiver.
+fn declared_method(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    decl: DeclId,
+    steps: []Step,
+    want: Expect,
+) Stop!NodeId {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    if not sig.failed and not takes_self(sig.params) {
+        report_not_a_method(cx, call, decl)?
+        check_loosely(cx, call.args)?
+        return cx.error_node(call.at)
+    }
+    let name = cx.source().syntax.token_text(call.name)
+    let receiver = receiver_node(cx, call.base_at, call.base, steps, name)?
+    if cx.tree().ty(receiver) == ERROR {
+        check_loosely(cx, call.args)?
+        return Ok(receiver)
+    }
+    direct_call(cx, call.at, decl, Some(receiver), call.args, want)
+}
+
+// Whether the first of `params` is `self`.
+fn takes_self(params: []Param) bool {
+    let Some(first) = params.get(0) else { return false }
+    first.name == Some(SELF_VALUE)
+}
+
+/// The receiver `place` of a method named `method`, as the method takes it: dereferenced for each
+/// leading `Deref` of `steps`, then borrowed (`Borrow`, `BorrowMut`) or loaded.  `at` is the
+/// receiver's syntax.  The `Error` node after a report.
+pub fn receiver_node(
+    @noescape cx: &mut Cx,
+    at: Node,
+    place: NodeId,
+    steps: []Step,
+    method: []u8,
+) Stop!NodeId {
+    var derefs: u32 = 0
+    for step in steps {
+        if step != .Deref { break }
+        derefs += 1
+    }
+    let owner = through_derefs(cx, at, place, derefs)?
+    if cx.tree().ty(owner) == ERROR { return Ok(owner) }
+    let Some(form) = steps.get(derefs as usize) else { return load(cx, at, owner) }
+    match *form {
+        .Borrow => borrow_of(cx, at, owner, BorrowKind.Shared, true),
+        .BorrowMut => {
+            let access = Access.Borrow(BorrowKind.Reserved)
+            if not require_mutable_for(cx, at, owner, access, Some(method))? {
+                return cx.error_node(at)
+            }
+            borrow_of(cx, at, owner, BorrowKind.Reserved, true)
+        },
+        .Deref => Err(cx.ctx().bug("body: a dereference step after the receiver's form")),
+    }
+}
+
+/// `x.len` written without a call: the call `x.len()` of a method `decl` with only a `self`
+/// parameter, `base` the checked receiver place.
+pub fn len_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    base_at: Node,
+    base: NodeId,
+    found: Resolved,
+    decl: DeclId,
+) Stop!NodeId {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    if not takes_self(sig.params) or sig.params.len != 1 {
+        return Err(cx.unimplemented("a method named without a call"))
+    }
+    let receiver = receiver_node(cx, base_at, base, found.steps, "len")?
+    if cx.tree().ty(receiver) == ERROR { return Ok(receiver) }
+    direct_call(cx, at, decl, Some(receiver), &[], Expect.infer())
+}
+
+// T0103: `decl` is called with method syntax but has no `self`.
+fn report_not_a_method(@noescape cx: &mut Cx, call: &Invocation, decl: DeclId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = function_label(cx, alloc, decl)?
+    let report = Report {
+        code: .InvalidReceiver,
+        at: token_pos(cx, call.name),
+        label: "not a method",
+        message: message_of(
+            alloc,
+            fmt(
+                "`{}` has no `self` parameter and cannot be called with method syntax",
+                shown
+            ).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "call it as `{}(...)`; methods take `self: Self`, `self: &Self` or `self: &mut Self` first",
+                    shown,
+                ).to_string(alloc),
+            ),
+        ),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// N0004 for a method the receiver's type lacks, with the nearest name for its help.
+fn report_missing(@noescape cx: &mut Cx, call: &Invocation, level: TypeId, name: Sym) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, level)?
+    let db = cx.db()
+    var out = Buf.for_decl(db.ctx().alloc(), db.host().decls.fingerprint(cx_decl(cx)?))
+    let key = MemberKey { ty: level, name, on_type: false }
+    let reported = report_no_member(db, &mut out, token_pos(cx, call.name), &key, shown, .Method)
+    cx.report_all(&out)
+    out.deinit()
+    reported
+}
+
+// The declaration being checked.
+fn cx_decl(@noescape cx: &mut Cx) Stop!DeclId {
+    let .Decl(decl) = cx.item() else {
+        return Err(cx.unimplemented("diagnostics in an instance's body"))
+    }
+    Ok(decl)
+}
+
+// The type behind every reference and pointer of `ty`: the type a diagnostic names.
+fn pointee_level(cx: &Cx, ty: TypeId) TypeId {
+    var level = ty
+    loop {
+        match cx.pool().type_key(level) {
+            .Ref(r) => { level = r.to },
+            .Ptr(p) => { level = p.to },
+            _ => break,
+        }
+    }
+    level
+}
