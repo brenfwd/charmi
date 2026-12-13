@@ -53,6 +53,8 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
 - A manifest error inside an inline table (a target, a profile, a generate step written inline) points at the
   entry; the installed compiler prints some of these with no location.
 - A `closed()` arm alone in a `select` is accepted (the table's summary is corrected to match).
+- The unchecked integer methods that section 7.1 names (`add_unchecked` and its siblings, `get_unchecked`) exist
+  (the installed compiler refuses or lacks them).
 - An atomic ordering that is not valid for the operation is a compile error at the call, not a back-end failure.
 - Reading a `mem.uninit` value at compile time is the uninitialized-read diagnostic, not 0.
 - `gen_write` and `gen_read` outside a generator, and `c_layout` of a type that does not fit the target, are
