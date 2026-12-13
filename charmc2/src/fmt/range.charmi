@@ -1,0 +1,217 @@
+// fmt.range: formatting part of a file, and checking a file.
+//
+// Exports, each imported by name (`import fmt.range.format_range`): `format_range`, `RangeEdit`,
+// `Ranged`, `check`, `Checked`, `Difference`.
+//
+// `format_range` is the language server's: it formats the top-level items the byte range
+// touches, each with the comments on the lines above it and the one after it, and returns the
+// one replacement of their bytes.  An item is laid out the same way alone as in the whole file,
+// so the replacement is what formatting the file would write there, but for the order of a run
+// of imports, which only the whole file sorts.  A file `format` refuses is refused here too.
+//
+// `check` says whether formatting would change a file, and where the first change is, for
+// `charmi fmt --check` and the `unformatted` lint.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import diag.buf.Buf
+import fmt.build.Builder
+import fmt.build.tok_at
+import fmt.format.Options
+import fmt.format.Refusal
+import fmt.format.format
+import fmt.format.item_doc
+import fmt.format.refusal_of
+import fmt.kinds.build_all
+import fmt.layout.layout
+import source.files.FileId
+import source.files.Files
+import syntax.parser.parse
+import syntax.tree.Item
+import syntax.tree.Syntax
+
+/// A replacement of the bytes `lo .. hi` of a file by `text`.  Linear: `deinit` frees the text.
+pub const RangeEdit = linear struct {
+    /// The first byte replaced.
+    pub lo: u32,
+    /// One past the last byte replaced.
+    pub hi: u32,
+    /// What replaces them.
+    pub text: List(u8),
+
+    /// Frees the text.
+    pub fn deinit(self: RangeEdit) void {
+        let RangeEdit { lo: _, hi: _, text } = self
+        text.deinit()
+    }
+}
+
+/// The result of formatting part of a file.  Linear: `deinit` frees the edit.
+pub const Ranged = linear enum {
+    /// That part is formatted already, or the range touches no item.
+    Unchanged,
+    /// The replacement.
+    Edit(RangeEdit),
+    /// The file was left alone.
+    Refused(Refusal),
+
+    /// Writes `text` with the edit made to `out`; true when there was an edit.
+    pub fn apply(self: Ranged, text: []u8, out: &mut List(u8)) AllocError!bool {
+        match self {
+            .Edit(edit) => {
+                let applied = splice(text, edit.lo, edit.hi, edit.text.as_slice(), out)
+                edit.deinit()
+                applied?
+                Ok(true)
+            },
+            .Unchanged | .Refused(_) => {
+                out.extend_from_slice(text)?
+                Ok(false)
+            },
+        }
+    }
+
+    /// Frees the edit.
+    pub fn deinit(self: Ranged) void {
+        match self {
+            .Edit(edit) => edit.deinit(),
+            .Unchanged | .Refused(_) => {},
+        }
+    }
+}
+
+fn splice(text: []u8, lo: u32, hi: u32, with: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice(text.slice(0, lo as usize) ?? "")?
+    out.extend_from_slice(with)?
+    out.extend_from_slice(text.slice(hi as usize, text.len) ?? "")
+}
+
+/// Formats the items of `file` that the bytes `lo .. hi` touch (see the module comment); the
+/// new text is allocated from `alloc`.
+pub fn format_range(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &Files,
+    file: FileId,
+    options: Options,
+    lo: u32,
+    hi: u32,
+    diagnostics: &mut Buf,
+) Stop!Ranged {
+    let bytes = files.bytes(file)
+    if refusal_of(bytes) is Some(why) { return Ok(.Refused(why)) }
+    let before = diagnostics.error_count()
+    defer let tree = parse(ctx, ctx.alloc(), files, file, diagnostics)?
+    if diagnostics.error_count() > before { return Ok(.Refused(.Syntax)) }
+    defer var b = Builder.init(ctx.alloc(), Syntax.from(&tree, files))?
+    build_all(&mut b)?
+    let (first, last) = touched(&b, lo, hi) ?? return Ok(.Unchanged)
+    let items = b.syn.items()
+    let span_lo = item_start(&b, *(items.get(first) ?? return Ok(.Unchanged)))
+    let span_hi = item_end(&b, *(items.get(last) ?? return Ok(.Unchanged)))
+    var text = List(u8).init(alloc)
+    if lay_out_items(&mut b, options, first, last, &mut text) is Err(e) {
+        text.deinit()
+        return Err(e)
+    }
+    if bytes.slice(span_lo as usize, span_hi as usize) == Some(text.as_slice()) {
+        text.deinit()
+        return Ok(.Unchanged)
+    }
+    Ok(.Edit(RangeEdit { lo: span_lo, hi: span_hi, text }))
+}
+
+// The first and the last index of the items whose bytes meet `lo .. hi`.
+fn touched(b: &Builder, lo: u32, hi: u32) ?(usize, usize) {
+    var found: ?(usize, usize) = None
+    for (i, item) in b.syn.items().enumerate() {
+        if item_end(b, item) < lo or item_start(b, item) > hi { continue }
+        found = match found {
+            None => Some((i, i)),
+            Some((first, _)) => Some((first, i)),
+        }
+    }
+    found
+}
+
+// The first byte of an item: of the first comment on a line of its own above it, else of its
+// first token.
+fn item_start(b: &Builder, item: Item) u32 {
+    var comments = b.syn.trivia(item.first_tok)
+    while comments.next() is Some(comment) {
+        if not b.is_trailing(item.first_tok, comment) { return comment.lo }
+    }
+    b.syn.tree.token_start(item.first_tok)
+}
+
+// One past the last byte of an item: of the comment after it on its last line, else of its last
+// token.
+fn item_end(b: &Builder, item: Item) u32 {
+    let next = tok_at(item.last_tok.raw() + 1)
+    var comments = b.syn.trivia(next)
+    if comments.next() is Some(comment) and b.is_trailing(next, comment) { return comment.hi }
+    b.syn.token_end(item.last_tok)
+}
+
+// Lays out the items `first ..= last`, an empty line between two where the source has one.
+fn lay_out_items(
+    b: &mut Builder,
+    options: Options,
+    first: usize,
+    last: usize,
+    out: &mut List(u8),
+) AllocError!void {
+    let mark = b.mark()
+    for i in first..last + 1 {
+        let item = *(b.syn.items().get(i) ?? break)
+        if i > first { b.line(if b.blank_before(item.first_tok) { .Blank } else { .Hard })? }
+        item_doc(b, item, 0)?
+    }
+    let root = b.take(mark)?
+    layout(b.alloc, &b.doc, root, options.width, out)
+}
+
+/// Where formatting first changes a file.
+pub const Difference = struct {
+    /// The byte offset in the file.
+    pub offset: u32,
+    /// The 1-based line of that byte.
+    pub line: u32,
+}
+
+/// Whether formatting would change a file.
+pub const Checked = enum {
+    /// It is formatted.
+    Formatted,
+    /// Formatting would change it, first here.
+    Differs(Difference),
+    /// It would be left alone.
+    Refused(Refusal),
+}
+
+/// Whether formatting `file` would change it, and where first.
+pub fn check(
+    ctx: &Ctx,
+    files: &Files,
+    file: FileId,
+    options: Options,
+    diagnostics: &mut Buf,
+) Stop!Checked {
+    let bytes = files.bytes(file)
+    let formatted = format(ctx, ctx.alloc(), files, file, options, diagnostics)?
+    defer var text = List(u8).init(ctx.alloc())
+    if formatted.text_into(bytes, &mut text)? is Some(why) { return Ok(.Refused(why)) }
+    if text.as_slice() == bytes { return Ok(.Formatted) }
+    Ok(.Differs(first_change(bytes, text.as_slice())))
+}
+
+// The first byte where `a` and `b` differ, and its line in `a`.
+fn first_change(a: []u8, b: []u8) Difference {
+    var line: u32 = 1
+    var i: usize = 0
+    while i < a.len and i < b.len and *(a.get(i) ?? &0) == *(b.get(i) ?? &0) {
+        if *(a.get(i) ?? &0) == b'\n' { line += 1 }
+        i += 1
+    }
+    Difference { offset: i.truncate(u32), line }
+}
