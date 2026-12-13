@@ -1,6 +1,6 @@
 # backend/native/: what the native targets share
 
-Layer 7.  Depends on: `base`, `target`, `backend/abi`, `backend/lir`.  Milestone 1.
+Layer 7.  Depends on: `base`, `targets`, `backend/abi`, `backend/lir`.  Milestone 1.
 
 Everything between LIR and bytes that does not depend on the machine: the register allocator, the frame, the
 driver loop that walks a function once.  A target directory supplies a `Machine`.

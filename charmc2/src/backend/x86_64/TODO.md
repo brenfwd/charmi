@@ -1,9 +1,9 @@
 # backend/x86_64/: the x86-64 machine
 
-Layer 7.  Depends on: `base`, `target`, `backend/abi`, `backend/lir`, `backend/native`.  Milestone 1.
+Layer 7.  Depends on: `base`, `targets`, `backend/abi`, `backend/lir`, `backend/native`.  Milestone 1.
 
 Implements `native.Machine` for x86-64: the baseline instruction set every x86-64 CPU has (SSE2 for floating
-point), plus the features a build enables through `target.Features` where an instruction needs them.
+point), plus the features a build enables through `targets.Features` where an instruction needs them.
 
 ## Contents
 

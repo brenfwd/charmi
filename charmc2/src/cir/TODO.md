@@ -1,6 +1,6 @@
 # cir/: the mid-level IR
 
-Layer 4.  Depends on: `base`, `source`, `diag`, `target`, `types`.  Milestone 1.  **Its surface is frozen first**:
+Layer 4.  Depends on: `base`, `source`, `diag`, `targets`, `types`.  Milestone 1.  **Its surface is frozen first**:
 the analyses, the interpreter and both back ends are written and tested against CIR text before `sema/` can
 produce any.  A change here after freezing goes through the design owner.
 

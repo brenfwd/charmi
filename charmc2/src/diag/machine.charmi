@@ -1,0 +1,211 @@
+// diag.machine: the short and the JSON renderings.
+//
+// Exports, each imported by name (`import diag.machine.render_short`): `render_short`,
+// `render_json`, `render_json_finished`.
+//
+// Short: one line per diagnostic, `path:line:col: error[CODE]: message`, no footer.  JSON: one
+// object per line,
+//
+// ```text
+// {"type":"diagnostic","code":"T0501","level":"error","message":"...","file":"p","line":1,
+//  "column":4,"labels":[{"file":"p","line":1,"column":4,"message":"..."}],"notes":[],
+//  "help":null,"fixes":[]}
+// ```
+//
+// (one physical line).  `labels` lists the primary label first, then the others, leaving out
+// labels without text; `line` and `column` are the primary position (1-based, `column` in code
+// points); `fixes` holds `{"title","safety","edits":[{"file","start","end","text"}]}` with byte
+// offsets, and is left out when `with_fixes` is false (the `--json` event stream).  Non-ASCII text
+// is written as `\uXXXX` escapes.
+
+import base.stop.Stop
+import diag.diagnostic.Placed
+import diag.emit.push
+import diag.emit.push_byte
+import diag.emit.push_number
+import diag.sink.Finished
+import source.files.Files
+import source.lines.ColUnit
+import source.span.Span
+import std.str.utf8
+import std.testing
+
+/// Appends one line per diagnostic in the short form.
+pub fn render_short(out: &mut List(u8), finished: &Finished, files: &Files) Stop!void {
+    for d in finished.as_slice() {
+        let at = files.line_col(d.primary.at.file, d.primary.at.lo, ColUnit.Chars)
+        push(out, files.path(d.primary.at.file))?
+        push_byte(out, b':')?
+        push_number(out, at.line as u64)?
+        push_byte(out, b':')?
+        push_number(out, at.col as u64)?
+        push(out, ": ")?
+        push(out, d.severity.text())?
+        push_byte(out, b'[')?
+        push(out, d.code.text())?
+        push(out, "]: ")?
+        push(out, d.message)?
+        push_byte(out, b'\n')?
+    }
+    Ok()
+}
+
+/// Appends one JSON object per diagnostic, one per line.
+pub fn render_json(
+    out: &mut List(u8),
+    finished: &Finished,
+    files: &Files,
+    with_fixes: bool,
+) Stop!void {
+    for d in finished.as_slice() {
+        json_diagnostic(out, &d, files, with_fixes)?
+        push_byte(out, b'\n')?
+    }
+    Ok()
+}
+
+/// The closing event of the `--json` stream: `{"type":"finished","status":"ok","exit":0}`.
+pub fn render_json_finished(out: &mut List(u8), failed: bool, exit: u8) Stop!void {
+    push(out, "{\"type\":\"finished\",\"status\":\"")?
+    push(out, if failed { "failed" } else { "ok" })?
+    push(out, "\",\"exit\":")?
+    push_number(out, exit as u64)?
+    push(out, "}\n")
+}
+
+fn json_diagnostic(out: &mut List(u8), d: &Placed, files: &Files, with_fixes: bool) Stop!void {
+    push(out, "{\"type\":\"diagnostic\",\"code\":")?
+    json_string(out, d.code.text())?
+    push(out, ",\"level\":")?
+    json_string(out, d.severity.text())?
+    push(out, ",\"message\":")?
+    json_string(out, d.message)?
+    push(out, ",\"file\":")?
+    json_string(out, files.path(d.primary.at.file))?
+    let at = files.line_col(d.primary.at.file, d.primary.at.lo, ColUnit.Chars)
+    push(out, ",\"line\":")?
+    push_number(out, at.line as u64)?
+    push(out, ",\"column\":")?
+    push_number(out, at.col as u64)?
+    push(out, ",\"labels\":[")?
+    json_labels(out, d, files)?
+    push(out, "],\"notes\":[")?
+    for (i, note) in d.notes.enumerate() {
+        if i > 0 { push_byte(out, b',')? }
+        json_string(out, note)?
+    }
+    push(out, "],\"help\":")?
+    match d.help {
+        Some(help) => json_string(out, help)?,
+        None => push(out, "null")?,
+    }
+    if with_fixes {
+        push(out, ",\"fixes\":[")?
+        json_fixes(out, d, files)?
+        push_byte(out, b']')?
+    }
+    push_byte(out, b'}')
+}
+
+fn json_labels(out: &mut List(u8), d: &Placed, files: &Files) Stop!void {
+    var first = true
+    if d.primary.text.len > 0 {
+        json_label(out, files, d.primary.at, d.primary.text)?
+        first = false
+    }
+    for label in d.labels {
+        if label.text.len == 0 { continue }
+        if not first { push_byte(out, b',')? }
+        json_label(out, files, label.at, label.text)?
+        first = false
+    }
+    Ok()
+}
+
+fn json_label(out: &mut List(u8), files: &Files, at: Span, text: []u8) Stop!void {
+    let pos = files.line_col(at.file, at.lo, ColUnit.Chars)
+    push(out, "{\"file\":")?
+    json_string(out, files.path(at.file))?
+    push(out, ",\"line\":")?
+    push_number(out, pos.line as u64)?
+    push(out, ",\"column\":")?
+    push_number(out, pos.col as u64)?
+    push(out, ",\"message\":")?
+    json_string(out, text)?
+    push_byte(out, b'}')
+}
+
+fn json_fixes(out: &mut List(u8), d: &Placed, files: &Files) Stop!void {
+    for (i, fix) in d.fixes.enumerate() {
+        if i > 0 { push_byte(out, b',')? }
+        push(out, "{\"title\":")?
+        json_string(out, fix.title)?
+        push(out, ",\"safety\":")?
+        json_string(out, fix.safety.text())?
+        push(out, ",\"edits\":[")?
+        for (k, edit) in fix.edits.enumerate() {
+            if k > 0 { push_byte(out, b',')? }
+            push(out, "{\"file\":")?
+            json_string(out, files.path(edit.at.file))?
+            push(out, ",\"start\":")?
+            push_number(out, edit.at.lo as u64)?
+            push(out, ",\"end\":")?
+            push_number(out, edit.at.hi as u64)?
+            push(out, ",\"text\":")?
+            json_string(out, edit.replacement)?
+            push_byte(out, b'}')?
+        }
+        push(out, "]}")?
+    }
+    Ok()
+}
+
+const HEX = "0123456789abcdef"
+
+fn push_unit(out: &mut List(u8), unit: u32) Stop!void {
+    push(out, "\\u")?
+    for shift in [12u32, 8, 4, 0] {
+        let digit = ((unit >> shift) & 0xF) as usize
+        push_byte(out, *(HEX.get(digit) ?? &b'0'))?
+    }
+    Ok()
+}
+
+// A JSON string: quotes, escapes for the control characters, `"` and `\`, `\uXXXX` for everything
+// beyond ASCII (a surrogate pair above U+FFFF; U+FFFD for a byte that is not UTF-8).
+fn json_string(out: &mut List(u8), text: []u8) Stop!void {
+    push_byte(out, b'"')?
+    var at: usize = 0
+    while at < text.len {
+        let (cp, len) = utf8.decode(text, at) ?? (0xFFFD, 1)
+        at += len
+        match cp {
+            0x22 => push(out, "\\\"")?,
+            0x5C => push(out, "\\\\")?,
+            0x0A => push(out, "\\n")?,
+            0x0D => push(out, "\\r")?,
+            0x09 => push(out, "\\t")?,
+            _ => if cp >= 0x20 and cp < 0x7F {
+                push_byte(out, cp.truncate(u8))?
+            } else if cp >= 0x10000 {
+                let rest = cp - 0x10000
+                push_unit(out, 0xD800 + (rest >> 10))?
+                push_unit(out, 0xDC00 + (rest & 0x3FF))?
+            } else {
+                push_unit(out, cp)?
+            },
+        }
+    }
+    push_byte(out, b'"')
+}
+
+test "JSON strings: escapes, non-ASCII as units, a bad byte" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    json_string(&mut out, "a\"b\\c\n\t\x01 \u{e9} \u{1f600}")?
+    json_string(&mut out, x"ff")?
+    testing.expect_eq(
+        []u8,
+        "\"a\\\"b\\\\c\\n\\t\\u0001 \\u00e9 \\ud83d\\ude00\"\"\\ufffd\"",
+        out.as_slice(),
+    )?
+}

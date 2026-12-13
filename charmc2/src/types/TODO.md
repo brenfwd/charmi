@@ -1,6 +1,6 @@
 # types/: the intern pool, type kinds and layout
 
-Layer 4.  Depends on: `base`, `source`, `diag`, `target`.  Milestone 1.  The language rules are chapter 3 of the
+Layer 4.  Depends on: `base`, `source`, `diag`, `targets`.  Milestone 1.  The language rules are chapter 3 of the
 specification (and 6.1-6.3 for compile-time values); this contract fixes how types and values are represented.
 
 ## The pool
@@ -59,7 +59,8 @@ the function's doc comment.
   across runs and thread counts.
 - No function here reports a diagnostic about user code except through the callback's caller; a malformed key is
   a `Bug`.
-- Sizes: a type entry at most 16 bytes plus its children run; a value entry at most 16 bytes plus payload.
+- Sizes: a type entry at most 16 bytes plus its children run; a value entry at most 16 bytes plus payload.  The
+  stable hash (16 bytes) is cached beside each entry, computed on a miss before the insert.
 
 ## Acceptance
 
@@ -71,3 +72,30 @@ the function's doc comment.
 - Niche tests: `?&T`, `?*T` and nested options have the sizes section 8.3 requires.
 - Mangling round-trips through demangling, and two different instances never share a name (property test over
   generated keys).
+
+## Done, and decisions made while building (the rest of this contract is still open)
+
+Done: `base.decl` (declaration paths), `types.key` (ids and keys), `types.pool` (`intern_type(ctx, decls, key)`,
+`intern_value`, `intern_instance`, `type_of`, `stable_hash`; `ctx` so a malformed key is a `Bug` with a reason,
+`decls` for fingerprints), `types.kit` (the small session tests share).
+
+- There is no `char` type.  `Union` is a nominal kind.  `comptime_float` is binary64; the arbitrary-precision
+  integer is a sign and 64-bit limbs.  `Range` bounds are `comptime_int` values; an inferred error set is a
+  nominal `ErrorSet`.
+- A pointer value is (type, base, byte offset in the session target's layout); the base is a frozen object
+  named by the `ValueId` of its content, or a function.  Two frozen objects of equal type and content may have
+  the same address.  There is no module-level mutable storage (a module-level `var` is a syntax error); whether
+  an `extern` data symbol's address can be a constant is still to be probed.
+- `types.facts`: the one callback through which nominal facts arrive (the shape of a struct, enum, union,
+  distinct type, closure, interface or error set, and declared properties: linear, send and sync, own
+  equality).  Layout, classification, text and display all take it.
+- `types.text`: print and parse of types and values (a nominal type is its declaration path and arguments),
+  of nominal definition items, and of a function reference (path and instance arguments); the parser builds a
+  `Defs` table that answers the facts callback, so fixtures of later directories are self-contained.
+  `types.display` is separate: the diagnostic spelling, which reproduces the installed compiler's.
+- `types.mangle`: an own scheme: injective, a function of stable facts only, readable, bounded in length (a hash
+  suffix replaces long instance arguments), with `demangle`; `charmi.main`, `@export` and `extern` names are
+  untouched; any shape the corpus or std pins is kept.
+- A product of units is a structural kind (number type, factors with exponents in a canonical order).
+- Layout must agree with section 10.4 of the specification.  The field order of structs without `@repr(c)` and
+  of tuples is observable through reflection: reproduce the installed compiler's.
