@@ -1,0 +1,358 @@
+// sema.closure.literal: a closure literal `fn |captures| (params) Result { body }` (spec 3.3).
+//
+// Exports, each imported by name (`import sema.closure.literal.closure`): `closure`.
+//
+// The literal makes one `Aggregate(Closure(body))`: one part per capture, evaluated in the order
+// listed, in the code around the closure (`x` and `var x` read the local, `&x` and `&mut x` borrow
+// it, so the borrow checker sees the loans at the literal).  The body is checked in a body frame of
+// its own (`Cx.enter_body`): captures are `Binding.Capture(n)`, parameters locals of the tree, and
+// the frame remembers where its locals start so that a name of the code around that is not listed
+// is T0104 (`sema.closure.uses`).
+//
+// Parameter types and the result come from what is written, else from the expected `fn(P..) R`
+// (an argument, an annotated `let`, a field, a return, a tail); an untyped parameter with no
+// expected type is T0003, as is a different number of parameters.  Without a written or expected
+// result the closure's result is its body's type (an untyped integer literal being `i32`).  Its
+// type is the nominal closure type of the literal's index declaration (`sema.closure.identity`).
+// Precedent: rustc's `check_expr_closure` takes the expected signature from the expectation the
+// same way; Swift types a closure body against the contextual function type.
+
+import base.id.Run
+import base.stop.Stop
+import cir.inst.BorrowKind
+import diag.diagnostic
+import diag.diagnostic.message_of
+import sema.closure.identity.Receiver
+import sema.closure.identity.closure_decl
+import sema.closure.identity.closure_type
+import sema.closure.identity.define_closure
+import sema.closure.written.type_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.ctx.frames.Binding
+import sema.ctx.frames.FrameCapture
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Agg
+import sema.tt.node.Aggregate
+import sema.tt.node.Borrow
+import sema.tt.node.Part
+import sema.tt.tree.Body
+import sema.tt.tree.Local
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.view.CaptureMode
+import syntax.view.ClosureView
+import syntax.view.NamedView
+import syntax.view.ParamView
+import types.facts.Capture
+import types.facts.CaptureMode as StoredMode
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.F64
+import types.key.I32
+import types.key.NEVER
+import types.key.Param
+import types.key.TypeId
+import types.key.VOID
+
+// The `fn(P..) R` a closure is expected to be: the type and its result; its parameter types are
+// read from the pool (`expected_param`).
+const Expected = struct {
+    ty: TypeId,
+    result: TypeId,
+}
+
+// The syntax of the literal that the checking needs once `cx` is in use again.
+const Written = struct {
+    body: Node,
+    result: ?Node,
+}
+
+/// The closure literal `at`, converted to `want`.
+pub fn closure(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    defer var params = List(Node).init(cx.scratch())
+    defer var listed = List(Node).init(cx.scratch())
+    let Some(written) = read_syntax(cx, at, &mut params, &mut listed)? else {
+        return cx.error_node(at)
+    }
+    let expected = expected_fn(cx, want)
+    defer var stored = List(Capture).init(cx.scratch())
+    defer var operands = List(Part).init(cx.scratch())
+    defer var locals = List(FrameCapture).init(cx.scratch())
+    capture_list(cx, listed.as_slice(), &mut stored, &mut operands, &mut locals)?
+    let decl = closure_decl(cx, at)?
+    let ty = closure_type(cx, decl)?
+    let receiver = receiver_of(cx, stored.as_slice())?
+    let result = result_expect(cx, written.result, expected)?
+    cx.enter_closure_body(result, ty, locals.as_slice())?
+    bind_captures(cx, locals.as_slice())?
+    defer var kinds = List(Param).init(cx.scratch())
+    let run = bind_params(cx, params.as_slice(), expected, &mut kinds)?
+    let checked = cx.block(written.body, result)?
+    cx.leave_body()?
+    let (root, result_ty) = settle_result(cx, checked, result)?
+    let kind_list = kinds.as_slice()
+    let function = define_closure(cx, ty, decl, stored.as_slice(), kind_list, result_ty, receiver)?
+    let made = Body { name: function, params: run, result: result_ty, root, closure: Some(ty) }
+    let id = cx.closure_body(made)?
+    let literal = Aggregate { kind: Agg.Closure(id), parts: operands.as_slice() }
+    let node = cx.node(ty, at, .Aggregate(literal))?
+    cx.convert(node, want)
+}
+
+// The nodes of the literal: its parameters and captures into the lists, the rest as `Written`.
+fn read_syntax(
+    @noescape cx: &mut Cx,
+    at: Node,
+    params: &mut List(Node),
+    captures: &mut List(Node),
+) Stop!?Written {
+    let syn = cx.source().syntax
+    let view = ClosureView.from(syn, at) ?? return Ok(None)
+    let body = view.body() ?? return Ok(None)
+    if view.params() is Some(list) { for param in list.iter() { params.push(param)? } }
+    if view.captures() is Some(list) { for capture in list { captures.push(capture)? } }
+    Ok(Some(Written { body, result: view.result() }))
+}
+
+// The expected `fn` type of `want`, looking through one `?`.
+fn expected_fn(cx: &Cx, want: Expect) ?Expected {
+    let found = want.ty?
+    var ty = found
+    if cx.pool().type_key(ty) is .Option(inner) { ty = inner }
+    let .Fn(key) = cx.pool().type_key(ty) else { return None }
+    Some(Expected { ty, result: key.result })
+}
+
+// The type of parameter `i` of the expected function type, and how many it has.
+fn expected_param(cx: &Cx, expected: Expected, i: usize) ?TypeId {
+    let .Fn(key) = cx.pool().type_key(expected.ty) else { return None }
+    let param = key.params.get(i)?
+    Some(param.ty)
+}
+
+fn expected_arity(cx: &Cx, expected: Expected) usize {
+    if cx.pool().type_key(expected.ty) is .Fn(key) { return key.params.len }
+    0
+}
+
+// Checks each capture in the code around the closure and keeps what it stores.
+fn capture_list(
+    @noescape cx: &mut Cx,
+    listed: []Node,
+    stored: &mut List(Capture),
+    parts: &mut List(Part),
+    locals: &mut List(FrameCapture),
+) Stop!void {
+    for capture in listed {
+        let syn = cx.source().syntax
+        let named = NamedView.from(syn, capture, .Capture) ?? continue
+        let mode = CaptureMode.from(syn, capture)
+        let name = cx.ctx().symbols.intern(syn.token_text(named.name()))?
+        let node = capture_node(cx, capture, mode)?
+        let ty = cx.tree().ty(node)
+        let own = cx.declared(capture) ?? return Err(cx.ctx().bug("closure: an undeclared capture"))
+        let held = Capture { name, ty, mode: stored_mode(mode) }
+        parts.push(Part { slot: stored.len().truncate(u32), value: node })?
+        locals.push(FrameCapture { capture: held, local: own })?
+        stored.push(held)?
+    }
+    Ok()
+}
+
+fn stored_mode(mode: CaptureMode) StoredMode {
+    match mode {
+        .Value => .Move,
+        .Var => .Var,
+        .Ref => .Ref,
+        .RefMut => .RefMut,
+    }
+}
+
+// The value the closure stores for the capture `capture`: a copy or move of the local, or a borrow.
+fn capture_node(@noescape cx: &mut Cx, capture: Node, mode: CaptureMode) Stop!NodeId {
+    let exclusive = match mode {
+        .Value | .Var => return cx.value(capture, Expect.infer()),
+        .Ref => false,
+        .RefMut => true,
+    }
+    let kind = if exclusive { BorrowKind.Exclusive } else { BorrowKind.Shared }
+    let place = cx.place(capture, .Borrow(kind))?
+    let ty = cx.tree().ty(place)
+    if ty == ERROR { return Ok(place) }
+    let held = cx.pool().ref_to(ty, exclusive)?
+    cx.node(held, capture, .Borrow(Borrow { place, kind, implicit: false }))
+}
+
+// How the closure's function takes the closure: by value when it holds a linear capture, by `&mut`
+// when a call may change a capture (`var`, `&mut`), else by `&`.
+fn receiver_of(@noescape cx: &mut Cx, stored: []Capture) Stop!Receiver {
+    var changes = false
+    for held in stored {
+        if cx.is_linear(held.ty)? { return Ok(Receiver.Value) }
+        if held.mode is .Var or held.mode is .RefMut { changes = true }
+    }
+    Ok(if changes { Receiver.Exclusive } else { Receiver.Shared })
+}
+
+// What the body must give: the written result type, else the expected one, else nothing yet.
+fn result_expect(@noescape cx: &mut Cx, written: ?Node, expected: ?Expected) Stop!Expect {
+    if written is Some(node) { return Ok(Expect.init(type_of(cx, node)?, Why.rule(.Tail))) }
+    match expected {
+        Some(found) => Ok(Expect.init(found.result, Why.rule(.Tail))),
+        None => Ok(Expect.infer()),
+    }
+}
+
+// Binds each capture name of the body to its capture number.
+fn bind_captures(@noescape cx: &mut Cx, locals: []FrameCapture) Stop!void {
+    for (n, held) in locals.enumerate() {
+        let binding = if held.capture.ty == ERROR {
+            Binding.Failed
+        } else {
+            Binding.Capture(n.truncate(u32))
+        }
+        cx.bind(held.local, binding)?
+    }
+    Ok()
+}
+
+// Makes a local of the tree for each parameter, of the type written or expected, and binds the
+// index's local for it.  The parameter types of the closure's `fn` type go into `kinds`.
+fn bind_params(
+    @noescape cx: &mut Cx,
+    nodes: []Node,
+    expected: ?Expected,
+    kinds: &mut List(Param),
+) Stop!Run(LocalId) {
+    var first: ?LocalId = None
+    let fits = expected_fits(cx, nodes, expected)?
+    let given: ?Expected = if fits { expected } else { None }
+    for (i, param) in nodes.enumerate() {
+        let named = ParamView.from(cx.source().syntax, param) ?? continue
+        let (written, tok) = (named.ty(), named.name())
+        let ty = param_type(cx, written, tok, given, i, expected is None)?
+        let declared = cx.declared(param)
+            ?? return Err(cx.ctx().bug("closure: an undeclared parameter"))
+        let origin = cx.origin(param)
+        let name = cx.source().scopes.local(declared).name
+        let local = cx.local(Local {
+            name: Some(name),
+            ty,
+            syntax: origin.syntax,
+            source: origin.source,
+            kind: .Param,
+            mutable: false
+        })?
+        if first is None { first = Some(local) }
+        cx.bind(declared, .Local(local))?
+        kinds.push(Param { ty, escape: .May })?
+    }
+    Ok(
+        match first {
+            Some(start) => Run(LocalId).init(start, kinds.len().truncate(u32)),
+            None => Run(LocalId).empty(),
+        },
+    )
+}
+
+// The type of a parameter: written, else the expected one.  A parameter with neither is T0003
+// (reported when there is no expected type at all; a wrong count is `expected_fits`'s).
+fn param_type(
+    @noescape cx: &mut Cx,
+    written: ?Node,
+    name: Tok,
+    expected: ?Expected,
+    i: usize,
+    report: bool,
+) Stop!TypeId {
+    if written is Some(node) { return type_of(cx, node) }
+    if expected is Some(found) { return Ok(expected_param(cx, found, i) ?? ERROR) }
+    if report { report_untyped(cx, name)? }
+    Ok(ERROR)
+}
+
+// Whether the written parameters are as many as the expected type has; T0003 when not.
+fn expected_fits(@noescape cx: &mut Cx, nodes: []Node, expected: ?Expected) Stop!bool {
+    let Some(found) = expected else { return Ok(true) }
+    let arity = expected_arity(cx, found)
+    if arity == nodes.len { return Ok(true) }
+    let first = nodes.get(0) ?? return Ok(true)
+    let last = nodes.get(nodes.len - 1) ?? return Ok(true)
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, found.ty)?
+    let (have, want) = (nodes.len, arity)
+    let message = message_of(
+        alloc,
+        fmt(
+            "this closure takes {} {}, but the expected type `{}` takes {}",
+            have,
+            plural(have),
+            shown.as_slice(),
+            want,
+        ).to_string(alloc),
+    )
+    let label = message_of(alloc, fmt("has {}, expected {}", have, want).to_string(alloc))
+    let at = span(cx, *first, *last)
+    var made = cx.diag_at(.ClosureParamTypeNotInferred, at, label, message)?
+    made.help(
+        message_of(
+            alloc,
+            fmt(
+                "write the closure with {} {}, as `{}` has; their types then come from it",
+                want,
+                plural(want),
+                shown.as_slice(),
+            ).to_string(alloc),
+        ),
+    )
+    cx.report(made.finish())
+    Ok(false)
+}
+
+fn plural(count: usize) []u8 { if count == 1 { "parameter" } else { "parameters" } }
+
+// The position from the start of `first` to the end of `last`.
+fn span(cx: &Cx, first: Node, last: Node) diagnostic.Pos {
+    let (a, b) = (cx.pos(first), cx.pos(last))
+    if a is .Rel(from) and b is .Rel(to) { return diagnostic.Pos.rel(from.lo, to.hi) }
+    a
+}
+
+// T0003: a parameter without a type where nothing expects a `fn` type.
+fn report_untyped(@noescape cx: &mut Cx, tok: Tok) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let name = syn.token_text(tok)
+    let text = fmt("cannot infer the type of `{}`: this closure has no expected `fn` type", name)
+    let message = message_of(alloc, text.to_string(alloc))
+    var made = cx.diag_at(
+        .ClosureParamTypeNotInferred,
+        cx.token_pos(tok),
+        "type left out",
+        message,
+    )?
+    made.help(
+        "write its type: `x: Type`; a closure's parameter types may be left out only where a `fn(..)` type is expected, e.g. an argument to `sort_with` or a `let` with a `fn` type; for a closure passed as `f: F`, a bound on `F` gives one: `comptime F: fn(A, B) R`",
+    )
+    cx.report(made.finish())
+    Ok()
+}
+
+// The result type of the closure: the one the body was checked against, else the body's own
+// (`void` for a body that never ends; an untyped number takes its default type).
+fn settle_result(@noescape cx: &mut Cx, root: NodeId, result: Expect) Stop!(NodeId, TypeId) {
+    if result.ty is Some(ty) { return Ok((root, ty)) }
+    let found = cx.tree().ty(root)
+    if found == COMPTIME_INT { return settled(cx, root, I32) }
+    if found == COMPTIME_FLOAT { return settled(cx, root, F64) }
+    Ok((root, if found == NEVER { VOID } else { found }))
+}
+
+fn settled(@noescape cx: &mut Cx, root: NodeId, ty: TypeId) Stop!(NodeId, TypeId) {
+    Ok((cx.convert(root, Expect.init(ty, Why.rule(.Tail)))?, ty))
+}

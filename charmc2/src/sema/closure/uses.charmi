@@ -1,0 +1,97 @@
+// sema.closure.uses: the names a closure body uses: its captures, and what it may not name.
+//
+// Exports, each imported by name (`import sema.closure.uses.capture_value`): `capture_place`,
+// `capture_value`, `uncaptured_local`, `uncaptured_capture`.
+//
+// A closure body sees its captures, its parameters, the locals it declares, local constants and
+// module items (spec 3.3).  A name that resolves to a local of the code around the closure and is
+// not listed is T0104; rustc infers captures instead (RFC 2229), Charmi lists them, so the
+// diagnostic's help writes the capture.  The capture `n` of the running closure is the place
+// `Capture(n)` holding what the closure stores: `T` for `x` and `var x`, and for `&x`, `&mut x`
+// a reference that every use reads through (`Deref`), so that the body writes `x`, not `*x`.
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.frames.FrameCapture
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Deref
+import sema.tt.node.Load
+import sema.tt.node.Use
+import syntax.tree.Node
+
+/// The place the running closure's capture `n` names at `at`: the stored field for a capture by
+/// value, what a borrowed capture points to otherwise.
+pub fn capture_place(@noescape cx: &mut Cx, at: Node, n: u32) Stop!NodeId {
+    let held = held_of(cx, n)?
+    let field = cx.node(held.capture.ty, at, .Capture(n))?
+    if held.capture.mode is .Move or held.capture.mode is .Var { return Ok(field) }
+    let .Ref(through) = cx.pool().type_key(held.capture.ty) else {
+        return Err(cx.ctx().bug("closure: a borrowed capture that stores no reference"))
+    }
+    cx.node(through.to, at, .Deref(Deref { base: field, implicit: true }))
+}
+
+/// The capture `n` read as a value of `at`, converted to `want`.
+pub fn capture_value(@noescape cx: &mut Cx, at: Node, n: u32, want: Expect) Stop!NodeId {
+    let place = capture_place(cx, at, n)?
+    let ty = cx.tree().ty(place)
+    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+    let read = cx.node(ty, at, .Load(Load { place, mode }))?
+    cx.convert(read, want)
+}
+
+// The capture `n` of the innermost body.
+fn held_of(@noescape cx: &mut Cx, n: u32) Stop!FrameCapture {
+    let frame = cx.body_frame()?
+    let found = frame.captures.get(n as usize)
+        ?? return Err(cx.ctx().bug("closure: a capture the running closure does not have"))
+    Ok(*found)
+}
+
+/// True when the local `local` of the tree belongs to the code around the running closure, which
+/// the closure may name only by listing it.
+pub fn is_outside(@noescape cx: &mut Cx, local: LocalId) Stop!bool {
+    let frame = cx.body_frame()?
+    Ok(frame.closure is Some(_) and local.raw() < frame.locals_from)
+}
+
+/// True when the name at `at` is bound to a capture of a closure other than the running one.
+pub fn is_foreign_capture(@noescape cx: &mut Cx, at: Node, n: u32) Stop!bool {
+    let held = held_of(cx, n)?
+    Ok(cx.local_of(at) != Some(held.local))
+}
+
+/// T0104: the name at `at` is a local of the code around the closure that the closure does not
+/// list.
+pub fn report_uncaptured(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let name = syn.token_text(syn.main_token(at))
+    let message = message_of(
+        alloc,
+        fmt("`{}` is not captured by this closure", name).to_string(alloc),
+    )
+    var made = cx.diag(.InvalidClosureCapture, at, "not captured", message)?
+    if declaration_of(cx, at) is Some(declared) {
+        let words = message_of(
+            alloc,
+            fmt("`{}` declared here, outside the closure", name).to_string(alloc),
+        )
+        made.label(cx.pos(declared), words)
+    }
+    made.help(
+        "list it in the captures: `fn |n|` (moved or copied), `fn |&n|` or `fn |&mut n|` (borrowed); a closure body sees only its captures, its parameters, local constants and module items",
+    )
+    cx.report(made.finish())
+    Ok()
+}
+
+// The node that declares the local the name at `at` resolves to.
+fn declaration_of(cx: &Cx, at: Node) ?Node {
+    let source = cx.source()
+    let local = source.scopes.local(cx.local_of(at)?)
+    source.syntax.node_in_item(source.item, local.node)
+}
