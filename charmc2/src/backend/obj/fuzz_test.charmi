@@ -1,0 +1,141 @@
+// backend.obj.fuzz_test: the readers never fail on arbitrary input.
+//
+// Three shapes of input: arbitrary bytes; bytes behind a valid ELF or Mach-O identification, so
+// that the readers go past their first check; and a written sample with bytes overwritten, which
+// reaches the tables.  Every outcome is allowed but a fault, a trap or a leak.
+
+import backend.obj.builder.ObjectBuilder
+import backend.obj.bytes.ReadError
+import backend.obj.elf_read.read_elf
+import backend.obj.macho_read.read_macho
+import backend.obj.samples.SAMPLES
+import backend.obj.samples.sample
+import backend.obj.testctx.TestCtx
+import backend.obj.write.write_object
+import base.ctx.Ctx
+import base.stop.Stop
+import std.heap
+import std.testing
+import targets.target.Target
+
+// What an ELF and a Mach-O file start with: the identification up to the version, and the magic
+// and CPU type.
+const ELF_START: []u8 = "\x7fELF\x02\x01\x01"
+const MACHO_START: []u8 = x"cf fa ed fe 0c 00 00 01"
+
+// Reads `data` both ways and drops whatever comes back.
+fn read_both(data: []u8) void {
+    let alloc = heap.page()
+    if read_elf(alloc, data) is Ok(file) { file.deinit() }
+    if read_macho(alloc, data) is Ok(file) { file.deinit() }
+}
+
+// `start` then `rest`.
+fn behind(start: []u8, rest: []u8) AllocError!List(u8) {
+    var bytes = List(u8).init(heap.page())
+    errdefer bytes.deinit()
+    bytes.extend_from_slice(start)?
+    bytes.extend_from_slice(rest)?
+    Ok(bytes)
+}
+
+// Sample `index` (modulo their number) as written.
+fn written_sample(ctx: &Ctx, index: u8) Stop!List(u8) {
+    let which = SAMPLES[index as usize % SAMPLES.len]
+    let target = Target.init(which.platform())
+    defer var b = ObjectBuilder.init(heap.page())
+    sample(ctx, &mut b, which)?
+    write_object(ctx, heap.page(), &b, &target)
+}
+
+fuzz "the readers never fail on arbitrary bytes" (data: []u8) {
+    read_both(data)
+}
+
+fuzz "the readers never fail behind a valid identification" (data: []u8) {
+    defer let elf = behind(ELF_START, data)?
+    read_both(elf.as_slice())
+    defer let macho = behind(MACHO_START, data)?
+    read_both(macho.as_slice())
+}
+
+fuzz "the readers never fail on a written object with bytes overwritten" (
+    index: u8,
+    edits: [](u32, u8),
+) {
+    defer var kit = TestCtx.init(heap.page())?
+    let ctx = kit.ctx()
+    let made = written_sample(&ctx, index)
+    var bytes = TestCtx.result(List(u8), ctx, made)?
+    defer bytes.deinit()
+    let data = bytes.as_mut_slice()
+    for (at, value) in edits {
+        if data.len > 0 and data.get_mut(at as usize % data.len) is Some(b) { *b = value }
+    }
+    read_both(data)
+}
+
+// Every prefix of every sample, and every sample with each byte in turn replaced by `0xff` and
+// by `0x00`: all are read without a fault.
+fn damaged_samples(ctx: &Ctx, reads: &mut usize) Stop!void {
+    for index in 0u8..SAMPLES.len.truncate(u8) {
+        defer var bytes = written_sample(ctx, index)?
+        let whole = bytes.as_slice()
+        for end in 0..whole.len {
+            read_both(whole.slice(0, end) ?? whole)
+            *reads += 1
+        }
+        let data = bytes.as_mut_slice()
+        for i in 0..data.len {
+            let kept = data[i]
+            for value in [0xffu8, 0] {
+                data[i] = value
+                read_both(data)
+                *reads += 1
+            }
+            data[i] = kept
+        }
+    }
+    Ok()
+}
+
+test "the readers take every truncated or damaged sample without a fault" {
+    defer var kit = TestCtx.init(heap.page())?
+    let ctx = kit.ctx()
+    var reads: usize = 0
+    let r = damaged_samples(&ctx, &mut reads)
+    TestCtx.done(ctx, r)?
+    testing.expect(reads > 3000)?
+}
+
+fn elf_error(data: []u8) ?ReadError {
+    match read_elf(heap.page(), data) {
+        Ok(file) => {
+            file.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+fn macho_error(data: []u8) ?ReadError {
+    match read_macho(heap.page(), data) {
+        Ok(file) => {
+            file.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+test "each kind of bad input is named" {
+    testing.expect(elf_error("") == Some(ReadError.NotAnObject))?
+    testing.expect(elf_error("\x7fELF\x01\x01\x01") == Some(ReadError.Unsupported))?  // 32-bit
+    testing.expect(elf_error(ELF_START) == Some(ReadError.Truncated))?
+    testing.expect(macho_error("\x7fELF") == Some(ReadError.NotAnObject))?
+    testing.expect(macho_error(MACHO_START) == Some(ReadError.Truncated))?
+    testing.expect(
+        macho_error(x"cf fa ed fe 07 00 00 01 03 00 00 00 01 00 00 00") ==
+            Some(ReadError.Unsupported),
+    )?  // x86-64
+}

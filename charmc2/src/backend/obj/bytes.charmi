@@ -1,0 +1,225 @@
+// backend.obj.bytes: little-endian fields in and out of an object file.
+//
+// Exports, each imported by name (`import backend.obj.bytes.Out`): `Out`, `Input`, `ReadError`,
+// `align_up`.
+//
+// Every supported target is little-endian (`Target.endian`), so the writers and readers of this
+// directory know one byte order.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import std.testing.expect
+
+/// Why an object file could not be read.  The readers never trust a size or an offset from the
+/// file: anything that points outside it or outside the table it belongs to is one of these.
+pub const ReadError = enum {
+    /// out of memory
+    @from(AllocError) OutOfMemory,
+    /// not an object file of a known format
+    NotAnObject,
+    /// an object file of a kind this reader does not handle (another class, byte order, machine or file type)
+    Unsupported,
+    /// a structure extends past the end of the file or of its table
+    Truncated,
+    /// an index names no section, symbol or string
+    BadIndex,
+    /// a name is not terminated inside its string table
+    BadString,
+    /// a section alignment that is not a power of two
+    BadAlignment,
+    /// a relocation that the format does not allow where it is
+    BadRelocation,
+}
+
+/// `x` rounded up to a multiple of `align` (a power of two); `None` on overflow.
+pub fn align_up(x: u64, align: u64) ?u64 {
+    let mask = align -% 1
+    Some(x.checked_add(mask)? & ~mask)
+}
+
+/// The output of a writer: a list allocated once at the file's final size, filled in order.
+pub const Out = linear struct {
+    bytes: List(u8),
+    size: u64,
+
+    /// An output of exactly `size` bytes.
+    pub fn init(alloc: Allocator, size: u64) Stop!Out {
+        let n = usize.try_from(size) ?? return Err(.OutOfMemory)
+        Ok(Out { bytes: List(u8).init_capacity(alloc, n)?, size })
+    }
+
+    /// The bytes written so far.
+    pub fn len(self: &Out) u64 { self.bytes.len() as u64 }
+
+    /// Appends one byte.
+    pub fn put_u8(self: &mut Out, x: u8) Stop!void { Ok(self.bytes.push(x)?) }
+
+    /// Appends a 16-bit field.
+    pub fn put_u16(self: &mut Out, x: u16) Stop!void { Ok(self.bytes.push_le(u16, x)?) }
+
+    /// Appends a 32-bit field.
+    pub fn put_u32(self: &mut Out, x: u32) Stop!void { Ok(self.bytes.push_le(u32, x)?) }
+
+    /// Appends a 64-bit field.
+    pub fn put_u64(self: &mut Out, x: u64) Stop!void { Ok(self.bytes.push_le(u64, x)?) }
+
+    /// Appends a signed 64-bit field.
+    pub fn put_i64(self: &mut Out, x: i64) Stop!void { Ok(self.bytes.push_le(i64, x)?) }
+
+    /// Appends `bytes`.
+    pub fn put_bytes(self: &mut Out, bytes: []u8) Stop!void {
+        Ok(self.bytes.extend_from_slice(bytes)?)
+    }
+
+    /// Appends `name` padded with zeros to `width` bytes (a Mach-O name field).
+    pub fn put_fixed(self: &mut Out, ctx: &Ctx, name: []u8, width: u64) Stop!void {
+        if name.len as u64 > width { return Err(ctx.bug("a name longer than its field")) }
+        self.put_bytes(name)?
+        self.zeros(width - name.len as u64)
+    }
+
+    /// Appends `n` zero bytes.
+    pub fn zeros(self: &mut Out, n: u64) Stop!void {
+        let count = usize.try_from(n) ?? return Err(.OutOfMemory)
+        Ok(self.bytes.push_n(count, 0)?)
+    }
+
+    /// Overwrites the `width` bytes at `at`, already written, with `value`.
+    pub fn patch(self: &mut Out, ctx: &Ctx, at: u64, value: u64, width: u64) Stop!void {
+        let bytes = self.bytes.as_mut_slice()
+        let start = usize.try_from(at) ?? return Err(ctx.bug("a patch outside the output"))
+        let n = usize.try_from(width) ?? return Err(ctx.bug("a patch outside the output"))
+        if start > bytes.len or n > bytes.len - start {
+            return Err(ctx.bug("a patch outside the output"))
+        }
+        for i in 0..n {
+            let slot = bytes.get_mut(start + i) ?? return Err(ctx.bug("a patch outside the output"))
+            *slot = value.shr_wrapping((i * 8).truncate(u32)).truncate(u8)
+        }
+        Ok()
+    }
+
+    /// Pads with zeros to `offset`, which must not be behind the output's end.
+    pub fn pad_to(self: &mut Out, ctx: &Ctx, offset: u64) Stop!void {
+        if offset < self.len() { return Err(ctx.bug("an object layout that goes backwards")) }
+        self.zeros(offset - self.len())
+    }
+
+    /// Drops an output that will not be finished.
+    pub fn discard(self: Out) void {
+        let Out { bytes, size: _ } = self
+        bytes.deinit()
+    }
+
+    /// The finished file; a bug when the layout's size and what was written differ.
+    pub fn finish(self: Out, ctx: &Ctx) Stop!List(u8) {
+        let Out { bytes, size } = self
+        // A capacity beyond the planned size means the list grew: the layout missed something.
+        if bytes.len() as u64 != size or bytes.capacity() as u64 != size {
+            bytes.deinit()
+            return Err(ctx.bug("an object whose size differs from its layout"))
+        }
+        Ok(bytes)
+    }
+}
+
+/// An object file being read: bounds-checked little-endian fields.
+pub const Input = struct {
+    /// The whole file.
+    pub data: []u8,
+
+    /// The file `data`.
+    pub fn init(data: []u8) Input { Input { data } }
+
+    /// `len` bytes at `offset`.
+    pub fn slice(self: &Input, offset: u64, len: u64) ReadError![]u8 {
+        let end = offset.checked_add(len) ?? return Err(.Truncated)
+        if end > self.data.len as u64 { return Err(.Truncated) }
+        self.data.slice(offset as usize, end as usize).ok_or(ReadError.Truncated)
+    }
+
+    /// The byte at `offset`.
+    pub fn u8_at(self: &Input, offset: u64) ReadError!u8 {
+        let b = self.slice(offset, 1)?
+        Ok(*(b.get(0) ?? return Err(.Truncated)))
+    }
+
+    /// The 16-bit field at `offset`.
+    pub fn u16_at(self: &Input, offset: u64) ReadError!u16 {
+        Ok(self.unsigned_at(offset, 2)?.truncate(u16))
+    }
+
+    /// The 32-bit field at `offset`.
+    pub fn u32_at(self: &Input, offset: u64) ReadError!u32 {
+        Ok(self.unsigned_at(offset, 4)?.truncate(u32))
+    }
+
+    /// The 64-bit field at `offset`.
+    pub fn u64_at(self: &Input, offset: u64) ReadError!u64 { self.unsigned_at(offset, 8) }
+
+    /// The signed 64-bit field at `offset`.
+    pub fn i64_at(self: &Input, offset: u64) ReadError!i64 {
+        Ok(self.unsigned_at(offset, 8)?.bit_cast(i64))
+    }
+
+    // The `width`-byte little-endian field at `offset`.
+    fn unsigned_at(self: &Input, offset: u64, width: u64) ReadError!u64 {
+        let b = self.slice(offset, width)?
+        var x: u64 = 0
+        var shift: u32 = 0
+        for byte in b {
+            x |= (byte as u64).shl_wrapping(shift)
+            shift += 8
+        }
+        Ok(x)
+    }
+
+    /// The NUL-terminated name at `offset` of the string table `table`.
+    pub fn name_in(table: []u8, offset: u64) ReadError![]u8 {
+        if offset >= table.len as u64 { return Err(.BadIndex) }
+        let rest = table.slice(offset as usize, table.len) ?? return Err(.BadIndex)
+        for (i, c) in rest.enumerate() {
+            if c == 0 { return rest.slice(0, i).ok_or(ReadError.BadString) }
+        }
+        Err(.BadString)
+    }
+}
+
+test "fields read back as written, and reading past the end is an error" {
+    let data = [
+        0x34u8,
+        0x12,
+        0x78,
+        0x56,
+        0x34,
+        0x12,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+    ]
+    let input = Input.init(&data)
+    expect input.u16_at(0) is Ok(0x1234)
+    expect input.u32_at(2) is Ok(0x12345678)
+    expect input.i64_at(6) is Ok(-1)
+    expect input.u64_at(7) is Err(ReadError.Truncated)
+    expect input.u8_at(u64.MAX) is Err(ReadError.Truncated)
+    expect input.slice(14, 0) is Ok(_)
+}
+
+test "names end at their NUL inside the table" {
+    let table = "\0main\0puts"
+    expect Input.name_in(table, 1) is Ok("main")
+    expect Input.name_in(table, 0) is Ok("")
+    expect Input.name_in(table, 6) is Err(ReadError.BadString)
+    expect Input.name_in(table, 99) is Err(ReadError.BadIndex)
+}
+
+test "align_up rounds to the next multiple" {
+    expect align_up(0, 8) == Some(0) and align_up(1, 8) == Some(8) and align_up(16, 16) == Some(16)
+    expect align_up(u64.MAX, 2) is None and align_up(5, 1) == Some(5)
+}
