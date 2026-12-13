@@ -1,31 +1,30 @@
-// cir.pool: the seam between CIR and what `types/` does not provide yet.
+// cir.pool: the seam between CIR and `types/`.
 //
-// Exports, each imported by name (`import cir.pool.Types`): `Types`, `Defs`, `Field`, `Member`,
-// `parse_def`, `parse_decl`.
+// Exports, each imported by name (`import cir.pool.Types`): `Types`, `Defs`, `parse_def`,
+// `parse_decl`.
 //
-// CIR takes its ids, keys and interning from `types.key` and `types.pool`.  Three things it also
-// needs are still to come from `types/`, and until they exist they live here, behind the one view
-// `Types` through which every other module of this directory asks:
+// CIR takes its ids, keys and interning from `types.key` and `types.pool`, the facts of nominal
+// types through `types.facts.Nominals`, and the classes of types from `types.classify`.  `Types`
+// puts the three together and asks them the questions the rules of CIR are written in (the type
+// of a field, of a payload value, the base of a `Range` or `distinct` type), so that no other
+// module of this directory looks inside a shape.
 //
-// - the facts of nominal types (`types.facts`): fields, cases, members, the base of a `distinct`
-//   type; and which function declarations exist only at compile time.  Here: the table `Defs`,
-//   filled from the definition and declaration items of a text.
-// - the classes of types (`types.classify`): linear, copyable.  Here: `Types.is_linear` and
-//   `Types.is_copyable`.
-// - the text of types, values and definitions (`types.text`).  Here: `Types.write_type`,
-//   `parse_type`, `write_value`, `parse_value`, `write_def` and `parse_def`.
-//
-// When those modules land, each part is replaced by its import and `Types` keeps its questions.
+// One thing is still to come from `types/`: the text of types, values and definitions
+// (`types.text`, with its table of definitions).  Until it exists it lives here: `Types.write_type`,
+// `parse_type`, `write_value`, `parse_value`, `write_def`, `parse_def`, and `Defs`, the
+// definitions of a text in order with a `types.facts.Table` that answers for them.  When
+// `types.text` lands these are replaced by its imports and `Types` keeps its questions.
 //
 // The stand-in's text.  Types as the language writes them, a nominal type by the path of its
-// declaration (`app.geo::Point`; one without arguments only); a function type's parameter may be
-// `@noescape T`.  Definitions:
+// declaration (`app.geo::Point`; one without arguments only), `Self` inside an interface; a
+// function type's parameter may be `@noescape T`.  Definitions (a struct without `@repr`, an enum
+// without a tag type or numbers, a `distinct` type with the default operators):
 //
 //     type app::Point = struct { x: i32, y: i32 }       type app::Fd = linear struct { raw: i32 }
-//     type app::Shape = enum { Dot, Rect(u32, u32) }    type app::E = error_set { Empty, Bad(u8) }
-//     type app::Bits = union { i: u32, f: f32 }         type app::Env = closure { n: u32 }
-//     type app::Sink = interface { fn put: fn(dyn app::Sink, []u8) void, const WIDE: bool }
-//     type app::Meters = distinct f64                   type app::Handle = opaque
+//     type app::Shape = enum { Dot, Rect(u32, u32) }    type app::E = error_set { Empty, Bad }
+//     type app::Bits = union { i: u32, f: f32 }         type app::Meters = distinct f64
+//     type app::Env = closure fn(u32) u32 { n: u32 }    type app::Handle = opaque
+//     type app::Sink = interface { embed app::Base, const WIDE: bool, fn put: fn(&mut Self, []u8) void }
 //
 // Values: `5u32`, `-1i8`, `7` (a `comptime_int`), `true`, `{}`, `"bytes"` (a `[N]u8`) and `&v`
 // (a `&T` to the frozen value `v`).
@@ -42,6 +41,21 @@ import cir.scan.Scan
 import cir.scan.parse_string
 import cir.scan.push_u128
 import std.testing
+import types.classify
+import types.facts.AssocConst
+import types.facts.Capture
+import types.facts.Case
+import types.facts.ClosureShape
+import types.facts.DistinctShape
+import types.facts.EnumShape
+import types.facts.Field
+import types.facts.InterfaceShape
+import types.facts.Marks
+import types.facts.Method
+import types.facts.Nominals
+import types.facts.Shape
+import types.facts.StructShape
+import types.facts.Table
 import types.key.BOOL
 import types.key.BytesValue
 import types.key.COMPTIME_FLOAT
@@ -71,6 +85,7 @@ import types.key.Param
 import types.key.PointerBase
 import types.key.PointerValue
 import types.key.RangeKey
+import types.key.SELF
 import types.key.SOME_CASE
 import types.key.TYPE
 import types.key.TypeId
@@ -90,194 +105,56 @@ import types.pool.Pool
 
 const BUILTIN_CASES: u32 = 2
 const QUOTE: u8 = b'"'
-// How many component types a classification looks at before it gives the cautious answer.
-const WALK_LIMIT: usize = 4096
-const WALK_PENDING: usize = 64
+// How many layers of `Range` and `distinct`, and how many nested embedded interfaces, are followed.
+const DEPTH_LIMIT: usize = 64
 
-/// A field of a struct or union, or a capture of a closure.
-pub const Field = struct {
-    pub name: Sym,
-    pub ty: TypeId,
-}
-
-/// A member of an interface: a method with its function type, or a constant with its type.
-pub const Member = struct {
-    pub name: Sym,
-    pub ty: TypeId,
-    pub constant: bool,
-}
-
-const CaseRec = struct {
-    name: Sym,
-    first: u32,
-    len: u32,
-}
-
-const DefRec = struct {
-    ty: TypeId,
+// A type a text defines: its declaration and its id.
+const Defined = struct {
     decl: DeclId,
-    kind: NominalKind,
-    declared_linear: bool,
-    // The type a `distinct` type is made over.
-    under: ?TypeId,
-    // The run of `fields`, `cases` or `members`.
-    first: u32,
-    len: u32,
+    ty: TypeId,
 }
 
-/// The facts of the nominal types of a text: what the nominal-facts callback of `types/` answers.
+/// The nominal types a text defines, in the order of definition, and their facts.
 pub const Defs = linear struct {
-    recs: List(DefRec),
-    fields: List(Field),
-    cases: List(CaseRec),
-    parts: List(TypeId),
-    members: List(Member),
-    hosts: List(ValueId),
+    /// The answerer for the defined types.
+    pub table: Table,
+    order: List(Defined),
 
-    /// A table without definitions.
+    /// No definitions.
     pub fn init(alloc: Allocator) Defs {
-        Defs {
-            recs: List(DefRec).init(alloc),
-            fields: List(Field).init(alloc),
-            cases: List(CaseRec).init(alloc),
-            parts: List(TypeId).init(alloc),
-            members: List(Member).init(alloc),
-            hosts: List(ValueId).init(alloc),
-        }
+        Defs { table: Table.init(alloc), order: List(Defined).init(alloc) }
     }
 
-    /// Frees the table.
+    /// Frees the definitions.
     pub fn deinit(self: Defs) void {
-        let Defs { recs, fields, cases, parts, members, hosts } = self
-        hosts.deinit()
-        recs.deinit()
-        fields.deinit()
-        cases.deinit()
-        parts.deinit()
-        members.deinit()
+        let Defs { table, order } = self
+        table.deinit()
+        order.deinit()
     }
 
-    /// Records that the function `name` is a body-less declaration only the compile-time
-    /// interpreter answers.
-    pub fn mark_host(self: &mut Defs, name: ValueId) Stop!void { self.hosts.push(name)? }
-
-    /// True for a function recorded with `mark_host`.
-    pub fn is_host(self: &Defs, name: ValueId) bool {
-        for host in self.hosts.as_slice() { if host == name { return true } }
-        false
-    }
+    /// The callback that answers for the defined types.
+    pub fn facts(self: &Defs) dyn &Nominals { dyn Nominals(&self.table) }
 
     /// The number of defined types.
-    pub fn len(self: &Defs) usize { self.recs.len() }
+    pub fn len(self: &Defs) usize { self.order.len() }
 
     /// The `index`-th defined type, in the order of definition.
     pub fn at(self: &Defs, index: usize) ?TypeId {
-        let rec = self.recs.get(index) ?? return None
-        Some(rec.ty)
+        let entry = self.order.get(index) ?? return None
+        Some(entry.ty)
     }
 
     /// The type that declaration `decl` defines.
     pub fn by_decl(self: &Defs, decl: DeclId) ?TypeId {
-        for rec in self.recs.as_slice() { if rec.decl == decl { return Some(rec.ty) } }
+        for entry in self.order.as_slice() { if entry.decl == decl { return Some(entry.ty) } }
         None
     }
 
-    /// Records that `ty`, made by `decl`, is defined; its facts follow.
-    pub fn declare(
-        self: &mut Defs,
-        ty: TypeId,
-        decl: DeclId,
-        kind: NominalKind,
-        declared_linear: bool,
-    ) Stop!void {
-        self.recs.push(DefRec { ty, decl, kind, declared_linear, under: None, first: 0, len: 0 })?
+    /// Names `ty`, made by `decl`, before its facts are known, so that its own definition can
+    /// refer to it.
+    pub fn reserve(self: &mut Defs, decl: DeclId, ty: TypeId) Stop!void {
+        self.order.push(Defined { decl, ty })?
     }
-
-    /// Gives a struct, union or closure its fields.
-    pub fn set_fields(self: &mut Defs, ty: TypeId, fields: []Field) Stop!void {
-        let first = self.fields.len().truncate(u32)
-        self.fields.extend_from_slice(fields)?
-        self.set_run(ty, first, fields.len.truncate(u32))
-    }
-
-    /// Adds a case to an enum or error set; cases are numbered in the order added, and one type's
-    /// cases are added together.
-    pub fn add_case(self: &mut Defs, ty: TypeId, name: Sym, payload: []TypeId) Stop!void {
-        let first = self.parts.len().truncate(u32)
-        self.parts.extend_from_slice(payload)?
-        let at = self.cases.len().truncate(u32)
-        self.cases.push(CaseRec { name, first, len: payload.len.truncate(u32) })?
-        let rec = self.rec_mut(ty) ?? return Err(.Bug)
-        if rec.len == 0 { rec.first = at }
-        rec.len += 1
-    }
-
-    /// Gives an interface its members.
-    pub fn set_members(self: &mut Defs, ty: TypeId, members: []Member) Stop!void {
-        let first = self.members.len().truncate(u32)
-        self.members.extend_from_slice(members)?
-        self.set_run(ty, first, members.len.truncate(u32))
-    }
-
-    /// Gives a `distinct` type the type it is made over.
-    pub fn set_under(self: &mut Defs, ty: TypeId, under: TypeId) Stop!void {
-        let rec = self.rec_mut(ty) ?? return Err(.Bug)
-        rec.under = Some(under)
-    }
-
-    fn set_run(self: &mut Defs, ty: TypeId, first: u32, len: u32) Stop!void {
-        let rec = self.rec_mut(ty) ?? return Err(.Bug)
-        rec.first = first
-        rec.len = len
-    }
-
-    fn rec(self: &Defs, ty: TypeId) ?&DefRec {
-        for (index, rec) in self.recs.as_slice().enumerate() {
-            if rec.ty == ty { return self.recs.get(index) }
-        }
-        None
-    }
-
-    fn rec_mut(self: &mut Defs, ty: TypeId) ?&mut DefRec {
-        var found: ?usize = None
-        for (index, rec) in self.recs.as_slice().enumerate() {
-            if rec.ty == ty { found = Some(index) }
-        }
-        self.recs.get_mut(found ?? return None)
-    }
-
-    fn fields_of(self: &Defs, ty: TypeId) []Field {
-        let rec = self.rec(ty) ?? return &[]
-        if rec.kind == .Struct or rec.kind == .Union or rec.kind == .Closure {
-            return run(Field, &self.fields, rec.first, rec.len)
-        }
-        &[]
-    }
-
-    fn cases_of(self: &Defs, ty: TypeId) []CaseRec {
-        let rec = self.rec(ty) ?? return &[]
-        if rec.kind == .Enum or rec.kind == .ErrorSet {
-            return run(CaseRec, &self.cases, rec.first, rec.len)
-        }
-        &[]
-    }
-
-    fn members_of(self: &Defs, ty: TypeId) []Member {
-        let rec = self.rec(ty) ?? return &[]
-        if rec.kind == .Interface { return run(Member, &self.members, rec.first, rec.len) }
-        &[]
-    }
-
-    fn payload_of(self: &Defs, ty: TypeId, case: u32) ?[]TypeId {
-        let entry = self.cases_of(ty).get(case as usize) ?? return None
-        Some(run(TypeId, &self.parts, entry.first, entry.len))
-    }
-}
-
-// What a classification looks for among the components a value holds.
-const Class = enum {
-    Linear,
-    NotCopyable,
 }
 
 // A prefix of a type, kept while the type under it is read.
@@ -319,6 +196,7 @@ const PRIMITIVE_NAMES: [_]([]u8, TypeId) = [
     ("usize", USIZE),
     ("f32", F32),
     ("f64", F64),
+    ("Self", SELF),
 ]
 
 const KIND_WORDS: [_](NominalKind, []u8) = [
@@ -332,12 +210,12 @@ const KIND_WORDS: [_](NominalKind, []u8) = [
     (.Opaque, "opaque"),
 ]
 
-/// The session's types as this directory sees them: the pool, the declarations and the facts of
-/// nominal types.
+/// The session's types as this directory sees them: the pool, the declarations and the callback
+/// for the facts of nominal types.
 pub const Types = struct {
     pub pool: &Pool,
     pub decls: &Decls,
-    pub defs: &Defs,
+    pub facts: dyn &Nominals,
 
     // ---- questions about types
 
@@ -347,116 +225,204 @@ pub const Types = struct {
     /// The type of the value `value`.
     pub fn type_of(self: &Types, value: ValueId) TypeId { self.pool.type_of(value) }
 
+    /// The shape of `ty` when it is a nominal type.
+    pub fn shape(self: &Types, ctx: &Ctx, ty: TypeId) Stop!?Shape {
+        if not (self.key(ty) is .Nominal(_)) { return Ok(None) }
+        Ok(Some(self.facts.shape(ctx, ty)?))
+    }
+
     /// `ty` without the `Range` and `distinct` layers around it: the type whose rules it takes.
-    pub fn base(self: &Types, ty: TypeId) TypeId {
+    pub fn base(self: &Types, ctx: &Ctx, ty: TypeId) Stop!TypeId {
         var at = ty
-        for _ in 0..WALK_PENDING {
+        for _ in 0..DEPTH_LIMIT {
             if self.key(at) is .Range(range) {
                 at = range.of
-            } else if self.defs.rec(at) is Some(rec) and rec.under is Some(under) {
-                at = under
+            } else if self.shape(ctx, at)? is Some(.Distinct(distinct)) {
+                at = distinct.base
             } else {
-                return at
+                return Ok(at)
             }
         }
-        at
+        Ok(at)
     }
 
     /// The integer kind of `ty` when its base is an integer type.
-    pub fn int_kind(self: &Types, ty: TypeId) ?IntKind {
-        if self.key(self.base(ty)) is .Int(kind) { return Some(kind) }
-        None
+    pub fn int_kind(self: &Types, ctx: &Ctx, ty: TypeId) Stop!?IntKind {
+        if self.key(self.base(ctx, ty)?) is .Int(kind) { return Ok(Some(kind)) }
+        Ok(None)
     }
 
-    /// The kind of the nominal type `ty`.
-    pub fn nominal_kind(self: &Types, ty: TypeId) ?NominalKind {
-        if self.key(ty) is .Nominal(nominal) { return Some(nominal.kind) }
-        None
-    }
-
-    /// The number of fields of a struct, union or closure, or of elements of a tuple.
-    pub fn field_count(self: &Types, ty: TypeId) u32 {
-        if self.key(ty) is .Tuple(elems) { return elems.len.truncate(u32) }
-        self.defs.fields_of(ty).len.truncate(u32)
-    }
-
-    /// The type of field `index` of a struct, union or closure, or of element `index` of a tuple.
-    pub fn field_type(self: &Types, ty: TypeId, index: u32) ?TypeId {
+    /// The type of field `index` of a struct, member `index` of a union, capture `index` of a
+    /// closure, or element `index` of a tuple.
+    pub fn field_type(self: &Types, ctx: &Ctx, ty: TypeId, index: u32) Stop!?TypeId {
         if self.key(ty) is .Tuple(elems) {
-            let elem = elems.get(index as usize) ?? return None
-            return Some(*elem)
+            let elem = elems.get(index as usize) ?? return Ok(None)
+            return Ok(Some(*elem))
         }
-        let field = self.defs.fields_of(ty).get(index as usize) ?? return None
-        Some(field.ty)
+        let at = index as usize
+        let shape = self.shape(ctx, ty)? ?? return Ok(None)
+        match shape {
+            .Struct(found) => Ok(
+                if found.fields.get(at) is Some(field) { Some(field.ty) } else { None },
+            ),
+            .Union(members) => Ok(
+                if members.get(at) is Some(member) { Some(member.ty) } else { None },
+            ),
+            .Closure(found) => Ok(
+                if found.captures.get(at) is Some(capture) { Some(capture.ty) } else { None },
+            ),
+            .Enum(_) | .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Opaque => Ok(None),
+        }
     }
 
-    /// The name of field `index` of a struct, union or closure.
-    pub fn field_name(self: &Types, ty: TypeId, index: u32) ?Sym {
-        let field = self.defs.fields_of(ty).get(index as usize) ?? return None
-        Some(field.name)
+    /// The number of fields, members, captures or elements `field_type` answers for.
+    pub fn field_count(self: &Types, ctx: &Ctx, ty: TypeId) Stop!?u32 {
+        if self.key(ty) is .Tuple(elems) { return Ok(Some(elems.len.truncate(u32))) }
+        let shape = self.shape(ctx, ty)? ?? return Ok(None)
+        match shape {
+            .Struct(found) => Ok(Some(found.fields.len.truncate(u32))),
+            .Union(members) => Ok(Some(members.len.truncate(u32))),
+            .Closure(found) => Ok(Some(found.captures.len.truncate(u32))),
+            .Enum(_) | .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Opaque => Ok(None),
+        }
     }
 
-    /// The index of the field named `name`.
-    pub fn field_named(self: &Types, ty: TypeId, name: Sym) ?u32 {
-        for (index, field) in self.defs.fields_of(ty).enumerate() {
-            if field.name == name { return Some(index.truncate(u32)) }
+    /// The name of field `index` of a struct, member of a union or capture of a closure.
+    pub fn field_name(self: &Types, ctx: &Ctx, ty: TypeId, index: u32) Stop!?Sym {
+        let at = index as usize
+        let shape = self.shape(ctx, ty)? ?? return Ok(None)
+        match shape {
+            .Struct(found) => Ok(
+                if found.fields.get(at) is Some(field) { Some(field.name) } else { None },
+            ),
+            .Union(members) => Ok(
+                if members.get(at) is Some(member) { Some(member.name) } else { None },
+            ),
+            .Closure(found) => Ok(
+                if found.captures.get(at) is Some(capture) { Some(capture.name) } else { None },
+            ),
+            .Enum(_) | .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Opaque => Ok(None),
         }
-        None
     }
 
-    /// The number of cases of an enum, an error set, `?T` (2) or `E!T` (2); 0 for other types.
-    pub fn case_count(self: &Types, ty: TypeId) u32 {
-        if self.key(ty) is .Option(_) or self.key(ty) is .ErrorUnion(_) { return BUILTIN_CASES }
-        self.defs.cases_of(ty).len.truncate(u32)
+    /// The index of the field, member or capture named `name`.
+    pub fn field_named(self: &Types, ctx: &Ctx, ty: TypeId, name: Sym) Stop!?u32 {
+        let count = self.field_count(ctx, ty)? ?? return Ok(None)
+        for index in 0..count {
+            if self.field_name(ctx, ty, index)? == Some(name) { return Ok(Some(index)) }
+        }
+        Ok(None)
     }
 
-    /// The number of payload values of case `case`; `None` when `ty` has no such case.
-    pub fn payload_len(self: &Types, ty: TypeId, case: u32) ?u32 {
-        if self.key(ty) is .Option(_) {
-            if case == SOME_CASE { return Some(1) }
-            return if case == NONE_CASE { Some(0) } else { None }
+    /// The number of cases of an enum, an error set, `?T` (2) or `E!T` (2); `None` for other
+    /// types.
+    pub fn case_count(self: &Types, ctx: &Ctx, ty: TypeId) Stop!?u32 {
+        if self.key(ty) is .Option(_) or self.key(ty) is .ErrorUnion(_) {
+            return Ok(Some(BUILTIN_CASES))
         }
-        if self.key(ty) is .ErrorUnion(_) {
-            return if case < BUILTIN_CASES { Some(1) } else { None }
+        let shape = self.shape(ctx, ty)? ?? return Ok(None)
+        match shape {
+            .Enum(found) => Ok(Some(found.cases.len.truncate(u32))),
+            .ErrorSet(names) => Ok(Some(names.len.truncate(u32))),
+            .Struct(_) | .Union(_) | .Interface(_) | .Distinct(_) | .Closure(_) | .Opaque => Ok(
+                None,
+            ),
         }
-        let payload = self.defs.payload_of(ty, case) ?? return None
-        Some(payload.len.truncate(u32))
+    }
+
+    /// The type of the payload of case `case`: `void` for a case without one, a tuple type for a
+    /// case with several values.  `None` when `ty` has no such case.
+    pub fn payload(self: &Types, ctx: &Ctx, ty: TypeId, case: u32) Stop!?TypeId {
+        if self.key(ty) is .Option(payload) {
+            if case == SOME_CASE { return Ok(Some(payload)) }
+            return Ok(if case == NONE_CASE { Some(VOID) } else { None })
+        }
+        if self.key(ty) is .ErrorUnion(sides) {
+            if case == OK_CASE { return Ok(Some(sides.ok)) }
+            return Ok(if case == ERR_CASE { Some(sides.err) } else { None })
+        }
+        let cases = self.case_count(ctx, ty)? ?? return Ok(None)
+        if case >= cases { return Ok(None) }
+        if self.shape(ctx, ty)? is Some(.Enum(shape)) and
+            shape.cases.get(case as usize) is Some(entry) {
+            return Ok(Some(entry.payload ?? VOID))
+        }
+        Ok(Some(VOID))
+    }
+
+    /// The number of payload values of case `case`: 0 without a payload, the element count of a
+    /// tuple payload, else 1.
+    pub fn payload_len(self: &Types, ctx: &Ctx, ty: TypeId, case: u32) Stop!?u32 {
+        let payload = self.payload(ctx, ty, case)? ?? return Ok(None)
+        if payload == VOID { return Ok(Some(0)) }
+        if self.key(payload) is .Tuple(elems) { return Ok(Some(elems.len.truncate(u32))) }
+        Ok(Some(1))
     }
 
     /// The type of payload value `index` of case `case`.
-    pub fn payload_type(self: &Types, ty: TypeId, case: u32, index: u32) ?TypeId {
-        if self.key(ty) is .Option(payload) {
-            return if case == SOME_CASE and index == 0 { Some(payload) } else { None }
+    pub fn payload_type(self: &Types, ctx: &Ctx, ty: TypeId, case: u32, index: u32) Stop!?TypeId {
+        let payload = self.payload(ctx, ty, case)? ?? return Ok(None)
+        if payload == VOID { return Ok(None) }
+        if self.key(payload) is .Tuple(elems) {
+            let elem = elems.get(index as usize) ?? return Ok(None)
+            return Ok(Some(*elem))
         }
-        if self.key(ty) is .ErrorUnion(sides) {
-            if index != 0 { return None }
-            if case == OK_CASE { return Some(sides.ok) }
-            return if case == ERR_CASE { Some(sides.err) } else { None }
+        Ok(if index == 0 { Some(payload) } else { None })
+    }
+
+    /// The methods and associated constants of the interface `iface` as its views number them:
+    /// those of the interfaces it embeds first, in the order embedded and each numbered the same
+    /// way, then its own in declaration order.
+    pub fn members(
+        self: &Types,
+        ctx: &Ctx,
+        iface: TypeId,
+        methods: &mut List(Method),
+        consts: &mut List(AssocConst),
+    ) Stop!void {
+        // The interfaces being numbered, each with the number of its embeds already entered.
+        defer var open = List((TypeId, usize)).init(ctx.alloc())
+        open.push((iface, 0))?
+        loop {
+            let (at, entered) = open.pop() ?? break
+            let Some(.Interface(shape)) = self.shape(ctx, at)? else { continue }
+            if shape.embeds.get(entered) is Some(embedded) and open.len() < DEPTH_LIMIT {
+                open.push((at, entered + 1))?
+                open.push((*embedded, 0))?
+                continue
+            }
+            methods.extend_from_slice(shape.methods)?
+            consts.extend_from_slice(shape.consts)?
         }
-        let payload = self.defs.payload_of(ty, case) ?? return None
-        let part = payload.get(index as usize) ?? return None
-        Some(*part)
     }
 
-    /// The name of case `case` of an enum or error set.
-    pub fn case_name(self: &Types, ty: TypeId, case: u32) ?Sym {
-        let entry = self.defs.cases_of(ty).get(case as usize) ?? return None
-        Some(entry.name)
+    /// True when the interface `outer` is `inner` or embeds it, directly or through an embedded
+    /// interface.
+    pub fn embeds(self: &Types, ctx: &Ctx, outer: TypeId, inner: TypeId) Stop!bool {
+        defer var open = List(TypeId).init(ctx.alloc())
+        open.push(outer)?
+        var steps: usize = 0
+        loop {
+            let at = open.pop() ?? return Ok(false)
+            if at == inner { return Ok(true) }
+            steps += 1
+            if steps > DEPTH_LIMIT * DEPTH_LIMIT { return Ok(false) }
+            if self.shape(ctx, at)? is Some(.Interface(shape)) {
+                open.extend_from_slice(shape.embeds)?
+            }
+        }
     }
 
-    /// Member `index` of the interface `iface`.
-    pub fn member(self: &Types, iface: TypeId, index: u32) ?Member {
-        let member = self.defs.members_of(iface).get(index as usize) ?? return None
-        Some(*member)
+    /// True when a value of `ty` must be consumed exactly once (3, 4.5).
+    pub fn is_linear(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        classify.Types.init(self.pool, self.facts).is_linear(ctx, ty)
     }
 
-    /// True when a value of `ty` must be consumed exactly once (3): a type declared `linear`, a
-    /// `linear dyn`, or a type that holds one by value.
-    pub fn is_linear(self: &Types, ty: TypeId) bool { self.holds(ty, .Linear) }
-
-    /// True when a use copies a value of `ty`: a free type that holds no `&mut`, no `[]mut` and no
-    /// mutable view (3, 4.5).
-    pub fn is_copyable(self: &Types, ty: TypeId) bool { not self.holds(ty, .NotCopyable) }
+    /// True when a by-value use copies a value of `ty`: a free type that holds no `&mut`, no
+    /// `[]mut` and no mutable view (3, 4.5).
+    pub fn is_copyable(self: &Types, ctx: &Ctx, ty: TypeId) Stop!bool {
+        classify.Types.init(self.pool, self.facts).is_copyable(ctx, ty)
+    }
 
     // ---- text
 
@@ -476,12 +442,12 @@ pub const Types = struct {
         }
     }
 
-    /// Reads a type.
+    /// Reads a type; a nominal type is one `defs` defines.
     @recursive(max_depth = 64)
-    pub fn parse_type(self: &Types, ctx: &Ctx, scan: &mut Scan) ParseError!TypeId {
-        let first = self.parse_prefix(ctx, scan)?
+    pub fn parse_type(self: &Types, ctx: &Ctx, defs: &Defs, scan: &mut Scan) ParseError!TypeId {
+        let first = self.parse_prefix(ctx, defs, scan)?
         if not scan.eat("!") { return Ok(first) }
-        let ok = self.parse_type(ctx, scan)?
+        let ok = self.parse_type(ctx, defs, scan)?
         Ok(self.pool.error_union(first, ok)?)
     }
 
@@ -492,6 +458,7 @@ pub const Types = struct {
         value: ValueId,
         out: &mut List(u8),
     ) Stop!void {
+        _ = symbols
         var at = value
         loop {
             match self.pool.value_key(at) {
@@ -504,7 +471,7 @@ pub const Types = struct {
                 .Bool(flag) => return Ok(
                     out.extend_from_slice(if flag { "true" } else { "false" })?,
                 ),
-                .Int(int) => return self.write_int(&int, out),
+                .Int(int) => return write_int(&int, out),
                 .Bytes(bytes) => {
                     out.push(QUOTE)?
                     push_escaped(out, bytes.bytes)?
@@ -531,108 +498,54 @@ pub const Types = struct {
         Ok(value)
     }
 
-    /// Appends the definition of the nominal type `ty`: `type PATH = ..`, one line.
-    pub fn write_def(self: &Types, symbols: &Symbols, ty: TypeId, out: &mut List(u8)) Stop!void {
-        let rec = self.defs.rec(ty) ?? return Err(.Bug)
+    /// Appends the definition of the nominal type `ty`: `type PATH = ..`, one line.  A fact the
+    /// stand-in's text has no form for is `Unimplemented`.
+    pub fn write_def(self: &Types, ctx: &Ctx, ty: TypeId, out: &mut List(u8)) Stop!void {
+        let TypeKey.Nominal(nominal) = self.key(ty) else {
+            return Err(ctx.bug("cir text: a definition of a structural type"))
+        }
+        let marks = self.facts.marks(ctx, ty)?
+        if marks.send != .Computed or
+            marks.sync != .Computed or
+            marks.interior_mut or
+            marks.own_eql {
+            return Err(ctx.unimplemented("cir text: the marks of a type"))
+        }
         out.extend_from_slice("type ")?
-        self.decls.write_path(rec.decl, symbols, out)?
+        self.decls.write_path(nominal.decl, ctx.symbols, out)?
         out.extend_from_slice(" = ")?
-        if rec.declared_linear { out.extend_from_slice("linear ")? }
-        out.extend_from_slice(kind_word(rec.kind))?
-        if rec.kind == .Opaque { return Ok() }
-        if rec.under is Some(under) {
-            out.push(b' ')?
-            return self.write_type(symbols, under, out)
-        }
-        out.extend_from_slice(" {")?
+        if marks.is_linear { out.extend_from_slice("linear ")? }
+        out.extend_from_slice(kind_word(nominal.kind))?
         var count: usize = 0
-        for field in self.defs.fields_of(ty) {
-            write_separator(&mut count, out)?
-            out.extend_from_slice(symbols.text(field.name))?
-            out.extend_from_slice(": ")?
-            self.write_type(symbols, field.ty, out)?
+        match self.facts.shape(ctx, ty)? {
+            .Struct(shape) => {
+                if shape.repr != .Auto { return Err(ctx.unimplemented("cir text: `@repr`")) }
+                self.write_fields(ctx, shape.fields, out)?
+            },
+            .Enum(shape) => self.write_cases(ctx, &shape, out)?,
+            .Union(members) => self.write_fields(ctx, members, out)?,
+            .Interface(shape) => self.write_members(ctx, &shape, out)?,
+            .ErrorSet(names) => {
+                out.extend_from_slice(" {")?
+                for name in names {
+                    write_separator(&mut count, out)?
+                    out.extend_from_slice(ctx.symbols.text(name))?
+                }
+                out.extend_from_slice(if count == 0 { "}" } else { " }" })?
+            },
+            .Distinct(shape) => {
+                if shape.ops != .Comparison or shape.niche is Some(_) or shape.scale is Some(_) {
+                    return Err(ctx.unimplemented("cir text: the options of a distinct type"))
+                }
+                out.push(b' ')?
+                self.write_type(ctx.symbols, shape.base, out)?
+            },
+            .Closure(shape) => self.write_captures(ctx, &shape, out)?,
+            .Opaque => {},
         }
-        for (index, entry) in self.defs.cases_of(ty).enumerate() {
-            write_separator(&mut count, out)?
-            out.extend_from_slice(symbols.text(entry.name))?
-            self.write_payload(symbols, ty, index.truncate(u32), out)?
-        }
-        for member in self.defs.members_of(ty) {
-            write_separator(&mut count, out)?
-            out.extend_from_slice(if member.constant { "const " } else { "fn " })?
-            out.extend_from_slice(symbols.text(member.name))?
-            out.extend_from_slice(": ")?
-            self.write_type(symbols, member.ty, out)?
-        }
-        Ok(out.extend_from_slice(if count == 0 { "}" } else { " }" })?)
     }
 
     // ---- private
-
-    // True when a value of `ty` holds, by value, a component of the class looked for.  A type too
-    // large to walk gets the cautious answer: it does.
-    fn holds(self: &Types, ty: TypeId, class: Class) bool {
-        var pending = [ty] ** WALK_PENDING
-        var count: usize = 1
-        var steps: usize = 0
-        while count > 0 {
-            count -= 1
-            let at = *(pending.get(count) ?? return true)
-            steps += 1
-            if steps > WALK_LIMIT or self.is_class(at, class) { return true }
-            var next: u32 = 0
-            while self.component(at, next) is Some(part) {
-                let slot = pending.get_mut(count) ?? return true
-                *slot = part
-                count += 1
-                next += 1
-            }
-        }
-        false
-    }
-
-    // True when `ty` itself is of the class, whatever it holds.
-    fn is_class(self: &Types, ty: TypeId, class: Class) bool {
-        match self.key(ty) {
-            .Ref(reference) => class == .NotCopyable and reference.exclusive,
-            .Slice(slice) => class == .NotCopyable and slice.mutable,
-            .Dyn(view) => view.mode == .Linear or
-                (class == .NotCopyable and view.mode == .Exclusive),
-            .Nominal(_) => if self.defs.rec(ty) is Some(rec) { rec.declared_linear } else { false },
-            // The other types are of a class only through what they hold.
-            _ => false,
-        }
-    }
-
-    // The `index`-th type a value of `ty` holds by value.
-    fn component(self: &Types, ty: TypeId, index: u32) ?TypeId {
-        match self.key(ty) {
-            .Array(array) => if index == 0 { Some(array.of) } else { None },
-            .Option(payload) => if index == 0 { Some(payload) } else { None },
-            .ErrorUnion(sides) => match index {
-                0 => Some(sides.ok),
-                1 => Some(sides.err),
-                _ => None,
-            },
-            .Tuple(_) => self.field_type(ty, index),
-            .Nominal(_) => self.nominal_component(ty, index),
-            // The other types hold nothing by value: a pointer's target is not part of it.
-            _ => None,
-        }
-    }
-
-    // The `index`-th field type, then the payload types of every case in order.
-    fn nominal_component(self: &Types, ty: TypeId, index: u32) ?TypeId {
-        let fields = self.defs.fields_of(ty)
-        if fields.get(index as usize) is Some(field) { return Some(field.ty) }
-        var skip = (index as usize) - fields.len
-        for entry in self.defs.cases_of(ty) {
-            let payload = run(TypeId, &self.defs.parts, entry.first, entry.len)
-            if payload.get(skip) is Some(part) { return Some(*part) }
-            skip -= payload.len
-        }
-        None
-    }
 
     // Replaces a type by the pieces that spell it, last piece first.
     fn expand(self: &Types, ty: TypeId, todo: &mut List(Piece)) Stop!void {
@@ -669,19 +582,13 @@ pub const Types = struct {
                 todo.push(Piece.Decl(nominal.decl))?
             },
             .Code(_) => return Err(.Unimplemented),
-            .Bool |
-                .Void |
-                .Never |
-                .Type |
-                .ComptimeInt |
-                .ComptimeFloat |
-                .Int(_) |
-                .Float(_) => return Err(.Bug),
+            // The primitives were written by name above.
+            _ => return Err(.Bug),
         }
     }
 
     // A type that is not `E!T`: prefixes, then a tuple or a type that starts with a word.
-    fn parse_prefix(self: &Types, ctx: &Ctx, scan: &mut Scan) ParseError!TypeId {
+    fn parse_prefix(self: &Types, ctx: &Ctx, defs: &Defs, scan: &mut Scan) ParseError!TypeId {
         defer var wraps = List(Wrap).init(ctx.alloc())
         loop {
             if scan.eat("?") {
@@ -696,7 +603,7 @@ pub const Types = struct {
                 break
             }
         }
-        var ty = self.parse_atom(ctx, scan)?
+        var ty = self.parse_atom(ctx, defs, scan)?
         loop {
             let wrap = wraps.pop() ?? break
             ty = match wrap {
@@ -711,11 +618,11 @@ pub const Types = struct {
     }
 
     // A tuple or a type that starts with a word.
-    fn parse_atom(self: &Types, ctx: &Ctx, scan: &mut Scan) ParseError!TypeId {
-        if not scan.eat("(") { return self.parse_named(ctx, scan) }
+    fn parse_atom(self: &Types, ctx: &Ctx, defs: &Defs, scan: &mut Scan) ParseError!TypeId {
+        if not scan.eat("(") { return self.parse_named(ctx, defs, scan) }
         defer var parts = List(TypeId).init(ctx.alloc())
         loop {
-            parts.push(self.parse_type(ctx, scan)?)?
+            parts.push(self.parse_type(ctx, defs, scan)?)?
             if scan.eat(")") { break }
             scan.expect(",", "`,` or `)`")?
         }
@@ -723,43 +630,43 @@ pub const Types = struct {
     }
 
     // A type that starts with a word.
-    fn parse_named(self: &Types, ctx: &Ctx, scan: &mut Scan) ParseError!TypeId {
-        if scan.eat_word("fn") { return self.parse_fn(ctx, scan, .Charmi) }
+    fn parse_named(self: &Types, ctx: &Ctx, defs: &Defs, scan: &mut Scan) ParseError!TypeId {
+        if scan.eat_word("fn") { return self.parse_fn(ctx, defs, scan, .Charmi) }
         if scan.eat_word("extern") {
             scan.expect("\"c\"", "`\"c\"`")?
             if not scan.eat_word("fn") { return Err(scan.fail("`fn`")) }
-            return self.parse_fn(ctx, scan, .C)
+            return self.parse_fn(ctx, defs, scan, .C)
         }
         if scan.eat_word("dyn") {
             let mode = if scan.eat("&") { DynMode.Shared } else { DynMode.Exclusive }
-            return self.parse_view(ctx, scan, mode)
+            return self.parse_view(ctx, defs, scan, mode)
         }
         if scan.eat_word("linear") {
             if not scan.eat_word("dyn") { return Err(scan.fail("`dyn`")) }
-            return self.parse_view(ctx, scan, .Linear)
+            return self.parse_view(ctx, defs, scan, .Linear)
         }
-        if scan.eat_word("Vector") { return self.parse_vector(ctx, scan) }
-        if scan.eat_word("Range") { return self.parse_range(ctx, scan) }
+        if scan.eat_word("Vector") { return self.parse_vector(ctx, defs, scan) }
+        if scan.eat_word("Range") { return self.parse_range(ctx, defs, scan) }
         for (text, ty) in &PRIMITIVE_NAMES { if scan.eat_word(text) { return Ok(ty) } }
-        self.parse_nominal(ctx, scan)
-    }
-
-    // The defined type whose declaration path comes next.
-    fn parse_nominal(self: &Types, ctx: &Ctx, scan: &mut Scan) ParseError!TypeId {
-        let decl = parse_decl(self.decls, ctx, scan)?
-        Ok(self.defs.by_decl(decl) ?? return Err(scan.fail("a defined type")))
+        parse_nominal(self.decls, ctx, defs, scan)
     }
 
     // After `fn`: `(parameters) result`.
-    fn parse_fn(self: &Types, ctx: &Ctx, scan: &mut Scan, conv: CallConv) ParseError!TypeId {
+    fn parse_fn(
+        self: &Types,
+        ctx: &Ctx,
+        defs: &Defs,
+        scan: &mut Scan,
+        conv: CallConv,
+    ) ParseError!TypeId {
         scan.expect("(", "`(`")?
         defer var params = List(Param).init(ctx.alloc())
         while not scan.eat(")") {
             if params.len() > 0 { scan.expect(",", "`,` or `)`")? }
             let escape = if scan.eat("@noescape") { Escape.Never } else { Escape.May }
-            params.push(Param { ty: self.parse_type(ctx, scan)?, escape })?
+            params.push(Param { ty: self.parse_type(ctx, defs, scan)?, escape })?
         }
-        let result = self.parse_type(ctx, scan)?
+        let result = self.parse_type(ctx, defs, scan)?
         Ok(self.pool.intern_type(ctx, self.decls, TypeKey.Fn(FnKey {
                 params: &params,
                 result,
@@ -768,20 +675,29 @@ pub const Types = struct {
     }
 
     // After `dyn`, `dyn &` or `linear dyn`: the interface.
-    fn parse_view(self: &Types, ctx: &Ctx, scan: &mut Scan, mode: DynMode) ParseError!TypeId {
-        let iface = self.parse_nominal(ctx, scan)?
-        if self.nominal_kind(iface) != Some(NominalKind.Interface) {
-            return Err(scan.fail("an interface"))
-        }
+    fn parse_view(
+        self: &Types,
+        ctx: &Ctx,
+        defs: &Defs,
+        scan: &mut Scan,
+        mode: DynMode,
+    ) ParseError!TypeId {
+        let iface = parse_nominal(self.decls, ctx, defs, scan)?
+        if not self.is_interface(iface) { return Err(scan.fail("an interface")) }
         Ok(self.pool.intern_type(ctx, self.decls, TypeKey.Dyn(DynKey { iface, mode }))?)
     }
 
+    fn is_interface(self: &Types, ty: TypeId) bool {
+        if self.key(ty) is .Nominal(nominal) { return nominal.kind == .Interface }
+        false
+    }
+
     // After `Vector`: `(lanes, element)`.
-    fn parse_vector(self: &Types, ctx: &Ctx, scan: &mut Scan) ParseError!TypeId {
+    fn parse_vector(self: &Types, ctx: &Ctx, defs: &Defs, scan: &mut Scan) ParseError!TypeId {
         scan.expect("(", "`(`")?
         let lanes = scan.number() ?? return Err(scan.fail("a lane count"))
         scan.expect(",", "`,`")?
-        let of = self.parse_type(ctx, scan)?
+        let of = self.parse_type(ctx, defs, scan)?
         scan.expect(")", "`)`")?
         if not is_lane_count(lanes) or not self.is_lane_type(of) {
             return Err(scan.fail("a vector type (3.6)"))
@@ -800,17 +716,15 @@ pub const Types = struct {
     }
 
     // After `Range`: `(base, lo, hi)`.
-    fn parse_range(self: &Types, ctx: &Ctx, scan: &mut Scan) ParseError!TypeId {
+    fn parse_range(self: &Types, ctx: &Ctx, defs: &Defs, scan: &mut Scan) ParseError!TypeId {
         scan.expect("(", "`(`")?
-        let of = self.parse_type(ctx, scan)?
+        let of = self.parse_type(ctx, defs, scan)?
         scan.expect(",", "`,`")?
         let lo = self.parse_comptime_int(ctx, scan)?
         scan.expect(",", "`,`")?
         let hi = self.parse_comptime_int(ctx, scan)?
         scan.expect(")", "`)`")?
-        if self.int_kind(of) is None or self.base(of) != of {
-            return Err(scan.fail("a range of an integer type"))
-        }
+        if not (self.key(of) is .Int(_)) { return Err(scan.fail("a range of an integer type")) }
         Ok(self.pool.intern_type(ctx, self.decls, TypeKey.Range(RangeKey { of, lo, hi }))?)
     }
 
@@ -848,10 +762,14 @@ pub const Types = struct {
         let negative = scan.eat("-")
         let digits = scan.number() ?? return Err(scan.fail("a value"))
         var ty = COMPTIME_INT
+        var kind: ?IntKind = None
         for (text, candidate) in &PRIMITIVE_NAMES {
-            if self.key(candidate) is .Int(_) and scan.eat_word(text) { ty = candidate }
+            if self.key(candidate) is .Int(found) and scan.eat_word(text) {
+                ty = candidate
+                kind = Some(found)
+            }
         }
-        let bits = int_bits(digits, negative, self.int_kind(ty))
+        let bits = int_bits(digits, negative, kind)
             ?? return Err(fail_at(scan, start, "a value of its type"))
         Ok(self.pool.intern_value(ctx, self.decls, ValueKey.Int(IntValue { ty, bits }))?)
     }
@@ -868,30 +786,90 @@ pub const Types = struct {
             }))?)
     }
 
-    fn write_int(self: &Types, int: &IntValue, out: &mut List(u8)) Stop!void {
-        let signed = if self.int_kind(int.ty) is Some(kind) { kind.signed() } else { true }
-        let negative = signed and int.bits >> 127 == 1
-        if negative { out.push(b'-')? }
-        push_u128(out, if negative { 0u128 -% int.bits } else { int.bits })?
-        if int.ty == COMPTIME_INT { return Ok() }
-        Ok(out.extend_from_slice(primitive_name(int.ty) ?? return Err(.Unimplemented))?)
+    // ` { name: T, .. }`.
+    fn write_fields(self: &Types, ctx: &Ctx, fields: []Field, out: &mut List(u8)) Stop!void {
+        out.extend_from_slice(" {")?
+        var count: usize = 0
+        for field in fields {
+            write_separator(&mut count, out)?
+            out.extend_from_slice(ctx.symbols.text(field.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(ctx.symbols, field.ty, out)?
+        }
+        Ok(out.extend_from_slice(if count == 0 { "}" } else { " }" })?)
     }
 
-    fn write_payload(
+    // ` { A, B(T), C(T, U) }`.
+    fn write_cases(self: &Types, ctx: &Ctx, shape: &EnumShape, out: &mut List(u8)) Stop!void {
+        if shape.tag is Some(_) or shape.repr_c {
+            return Err(ctx.unimplemented("cir text: an enum's tag type"))
+        }
+        out.extend_from_slice(" {")?
+        var count: usize = 0
+        for entry in shape.cases {
+            if entry.number is Some(_) {
+                return Err(ctx.unimplemented("cir text: a numbered variant"))
+            }
+            write_separator(&mut count, out)?
+            out.extend_from_slice(ctx.symbols.text(entry.name))?
+            let payload = entry.payload ?? continue
+            // A tuple type is written with its own parentheses: `C(T, U)`.
+            if not (self.key(payload) is .Tuple(_)) { out.push(b'(')? }
+            self.write_type(ctx.symbols, payload, out)?
+            if not (self.key(payload) is .Tuple(_)) { out.push(b')')? }
+        }
+        Ok(out.extend_from_slice(if count == 0 { "}" } else { " }" })?)
+    }
+
+    // ` { embed I, const C: T, fn m: fn(..) R }`.
+    fn write_members(
         self: &Types,
-        symbols: &Symbols,
-        ty: TypeId,
-        case: u32,
+        ctx: &Ctx,
+        shape: &InterfaceShape,
         out: &mut List(u8),
     ) Stop!void {
-        let payload = self.defs.payload_of(ty, case) ?? return Err(.Bug)
-        if payload.len == 0 { return Ok() }
-        out.push(b'(')?
-        for (at, part) in payload.enumerate() {
-            if at > 0 { out.extend_from_slice(", ")? }
-            self.write_type(symbols, part, out)?
+        out.extend_from_slice(" {")?
+        var count: usize = 0
+        for embedded in shape.embeds {
+            write_separator(&mut count, out)?
+            out.extend_from_slice("embed ")?
+            self.write_type(ctx.symbols, embedded, out)?
         }
-        Ok(out.push(b')')?)
+        for constant in shape.consts {
+            if constant.default is Some(_) {
+                return Err(ctx.unimplemented("cir text: a constant's default"))
+            }
+            write_separator(&mut count, out)?
+            out.extend_from_slice("const ")?
+            out.extend_from_slice(ctx.symbols.text(constant.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(ctx.symbols, constant.ty, out)?
+        }
+        for method in shape.methods {
+            if method.has_default { return Err(ctx.unimplemented("cir text: a default method")) }
+            write_separator(&mut count, out)?
+            out.extend_from_slice("fn ")?
+            out.extend_from_slice(ctx.symbols.text(method.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(ctx.symbols, method.sig, out)?
+        }
+        Ok(out.extend_from_slice(if count == 0 { "}" } else { " }" })?)
+    }
+
+    // ` fn(..) R { name: T, .. }`.
+    fn write_captures(self: &Types, ctx: &Ctx, shape: &ClosureShape, out: &mut List(u8)) Stop!void {
+        out.push(b' ')?
+        self.write_type(ctx.symbols, shape.call, out)?
+        out.extend_from_slice(" {")?
+        var count: usize = 0
+        for capture in shape.captures {
+            if capture.mode != .Move { return Err(ctx.unimplemented("cir text: a capture's mode")) }
+            write_separator(&mut count, out)?
+            out.extend_from_slice(ctx.symbols.text(capture.name))?
+            out.extend_from_slice(": ")?
+            self.write_type(ctx.symbols, capture.ty, out)?
+        }
+        Ok(out.extend_from_slice(if count == 0 { "}" } else { " }" })?)
     }
 }
 
@@ -905,21 +883,37 @@ pub fn parse_def(
 ) ParseError!TypeId {
     let decl = parse_decl(decls, ctx, scan)?
     scan.expect("=", "`=`")?
-    let declared_linear = scan.eat_word("linear")
+    var marks = Marks.PLAIN
+    marks.is_linear = scan.eat_word("linear")
     let word = scan.word() ?? return Err(scan.fail("a kind of type"))
     let kind = kind_of_word(word) ?? return Err(scan.fail("a kind of type"))
     if defs.by_decl(decl) is Some(_) { return Err(scan.fail("a type that is not defined yet")) }
     let ty = pool.intern_type(ctx, decls, TypeKey.Nominal(NominalKey { kind, decl, args: &[] }))?
-    defs.declare(ty, decl, kind, declared_linear)?
+    defs.reserve(decl, ty)?
     match kind {
-        .Struct | .Union | .Closure => parse_fields(pool, decls, defs, ctx, scan, ty)?,
-        .Enum | .ErrorSet => parse_cases(pool, decls, defs, ctx, scan, ty)?,
-        .Interface => parse_members(pool, decls, defs, ctx, scan, ty)?,
-        .Distinct => {
-            let under = Types { pool, decls, defs }.parse_type(ctx, scan)?
-            defs.set_under(ty, under)?
+        .Struct | .Union => {
+            defer var fields = List(Field).init(ctx.alloc())
+            parse_fields(pool, decls, defs, ctx, scan, &mut fields)?
+            let shape = if kind == .Struct {
+                Shape.Struct(StructShape { fields: &fields, repr: .Auto })
+            } else {
+                Shape.Union(&fields)
+            }
+            defs.table.define(ty, shape, marks)?
         },
-        .Opaque => {},
+        .Enum => parse_cases(pool, decls, defs, ctx, scan, ty, marks)?,
+        .Interface => parse_members(pool, decls, defs, ctx, scan, ty, marks)?,
+        .ErrorSet => parse_names(defs, ctx, scan, ty, marks)?,
+        .Distinct => {
+            let base = Types { pool, decls, facts: defs.facts() }.parse_type(ctx, defs, scan)?
+            defs.table.define(
+                ty,
+                Shape.Distinct(DistinctShape { base, ops: .Comparison, niche: None, scale: None }),
+                marks,
+            )?
+        },
+        .Closure => parse_closure(pool, decls, defs, ctx, scan, ty, marks)?,
+        .Opaque => defs.table.define(ty, Shape.Opaque, marks)?,
     }
     Ok(ty)
 }
@@ -935,34 +929,37 @@ pub fn parse_decl(decls: &Decls, ctx: &Ctx, scan: &mut Scan) ParseError!DeclId {
     Ok(decl)
 }
 
+// The defined type whose declaration path comes next.
+fn parse_nominal(decls: &Decls, ctx: &Ctx, defs: &Defs, scan: &mut Scan) ParseError!TypeId {
+    let start = scan.at
+    let decl = parse_decl(decls, ctx, scan)?
+    Ok(defs.by_decl(decl) ?? return Err(fail_at(scan, start, "a defined type")))
+}
+
 // `{ name: T, .. }`.
 fn parse_fields(
     pool: &Pool,
     decls: &Decls,
-    defs: &mut Defs,
+    defs: &Defs,
     ctx: &Ctx,
     scan: &mut Scan,
-    ty: TypeId,
+    fields: &mut List(Field),
 ) ParseError!void {
-    defer var fields = List(Field).init(ctx.alloc())
+    let types = Types { pool, decls, facts: defs.facts() }
     scan.expect("{", "`{`")?
     loop {
         scan.skip_lines()
-        if scan.eat("}") { break }
+        if scan.eat("}") { return Ok() }
         let word = scan.word() ?? return Err(scan.fail("a field name or `}`"))
         let name = ctx.symbols.intern(word)?
         scan.expect(":", "`:`")?
-        fields.push(Field { name, ty: Types { pool, decls, defs }.parse_type(ctx, scan)? })?
+        fields.push(Field { name, ty: types.parse_type(ctx, defs, scan)? })?
         scan.skip_lines()
-        if not scan.eat(",") {
-            scan.expect("}", "`,` or `}`")?
-            break
-        }
+        if not scan.eat(",") { return scan.expect("}", "`,` or `}`") }
     }
-    Ok(defs.set_fields(ty, &fields)?)
 }
 
-// `{ A, B(T, U), .. }`.
+// `{ A, B(T), C(T, U) }`.
 fn parse_cases(
     pool: &Pool,
     decls: &Decls,
@@ -970,52 +967,19 @@ fn parse_cases(
     ctx: &Ctx,
     scan: &mut Scan,
     ty: TypeId,
+    marks: Marks,
 ) ParseError!void {
-    scan.expect("{", "`{`")?
-    loop {
-        scan.skip_lines()
-        if scan.eat("}") { return Ok() }
-        let word = scan.word() ?? return Err(scan.fail("a case name or `}`"))
-        let name = ctx.symbols.intern(word)?
-        defer var payload = List(TypeId).init(ctx.alloc())
-        if scan.eat("(") {
-            loop {
-                payload.push(Types { pool, decls, defs }.parse_type(ctx, scan)?)?
-                if scan.eat(")") { break }
-                scan.expect(",", "`,` or `)`")?
-            }
-        }
-        defs.add_case(ty, name, &payload)?
-        scan.skip_lines()
-        if not scan.eat(",") { return scan.expect("}", "`,` or `}`") }
-    }
-}
-
-// `{ fn name: fn(..) R, const NAME: T, .. }`.
-fn parse_members(
-    pool: &Pool,
-    decls: &Decls,
-    defs: &mut Defs,
-    ctx: &Ctx,
-    scan: &mut Scan,
-    ty: TypeId,
-) ParseError!void {
-    defer var members = List(Member).init(ctx.alloc())
+    defer var cases = List(Case).init(ctx.alloc())
     scan.expect("{", "`{`")?
     loop {
         scan.skip_lines()
         if scan.eat("}") { break }
-        let constant = scan.eat_word("const")
-        if not constant and not scan.eat_word("fn") {
-            return Err(scan.fail("`fn`, `const` or `}`"))
-        }
-        let word = scan.word() ?? return Err(scan.fail("a member name"))
+        let word = scan.word() ?? return Err(scan.fail("a case name or `}`"))
         let name = ctx.symbols.intern(word)?
-        scan.expect(":", "`:`")?
-        members.push(Member {
+        cases.push(Case {
             name,
-            ty: Types { pool, decls, defs }.parse_type(ctx, scan)?,
-            constant
+            payload: parse_payload(pool, decls, defs, ctx, scan)?,
+            number: None
         })?
         scan.skip_lines()
         if not scan.eat(",") {
@@ -1023,13 +987,127 @@ fn parse_members(
             break
         }
     }
-    Ok(defs.set_members(ty, &members)?)
+    Ok(
+        defs.table.define(
+            ty,
+            Shape.Enum(EnumShape { cases: &cases, tag: None, repr_c: false }),
+            marks,
+        )?,
+    )
 }
 
-// The `len` items of `list` from `first` on; empty when the run is not inside the list.
-fn run(comptime T: type, list: &List(T), first: u32, len: u32) []T {
-    let start = first as usize
-    list.as_slice().slice(start, start + (len as usize)) ?? &[]
+// `(T)` or `(T, U)` after a case's name, or nothing: one type, or the tuple of several.
+fn parse_payload(
+    pool: &Pool,
+    decls: &Decls,
+    defs: &Defs,
+    ctx: &Ctx,
+    scan: &mut Scan,
+) ParseError!?TypeId {
+    if not scan.eat("(") { return Ok(None) }
+    let types = Types { pool, decls, facts: defs.facts() }
+    defer var parts = List(TypeId).init(ctx.alloc())
+    loop {
+        parts.push(types.parse_type(ctx, defs, scan)?)?
+        if scan.eat(")") { break }
+        scan.expect(",", "`,` or `)`")?
+    }
+    if parts.len() == 1 {
+        return Ok(Some(*(parts.get(0) ?? return Err(scan.fail("a payload type")))))
+    }
+    Ok(Some(pool.intern_type(ctx, decls, TypeKey.Tuple(&parts))?))
+}
+
+// `{ embed I, const NAME: T, fn name: fn(..) R, .. }`.
+fn parse_members(
+    pool: &Pool,
+    decls: &Decls,
+    defs: &mut Defs,
+    ctx: &Ctx,
+    scan: &mut Scan,
+    ty: TypeId,
+    marks: Marks,
+) ParseError!void {
+    defer var embeds = List(TypeId).init(ctx.alloc())
+    defer var consts = List(AssocConst).init(ctx.alloc())
+    defer var methods = List(Method).init(ctx.alloc())
+    scan.expect("{", "`{`")?
+    loop {
+        scan.skip_lines()
+        if scan.eat("}") { break }
+        let types = Types { pool, decls, facts: defs.facts() }
+        if scan.eat_word("embed") {
+            embeds.push(types.parse_type(ctx, defs, scan)?)?
+        } else {
+            let constant = scan.eat_word("const")
+            if not constant and not scan.eat_word("fn") {
+                return Err(scan.fail("`embed`, `const`, `fn` or `}`"))
+            }
+            let word = scan.word() ?? return Err(scan.fail("a member name"))
+            let name = ctx.symbols.intern(word)?
+            scan.expect(":", "`:`")?
+            let member = types.parse_type(ctx, defs, scan)?
+            if constant {
+                consts.push(AssocConst { name, ty: member, default: None })?
+            } else {
+                methods.push(Method { name, sig: member, has_default: false })?
+            }
+        }
+        scan.skip_lines()
+        if not scan.eat(",") {
+            scan.expect("}", "`,` or `}`")?
+            break
+        }
+    }
+    let shape = InterfaceShape { embeds: &embeds, consts: &consts, methods: &methods }
+    Ok(defs.table.define(ty, Shape.Interface(shape), marks)?)
+}
+
+// `{ A, B, .. }`.
+fn parse_names(
+    defs: &mut Defs,
+    ctx: &Ctx,
+    scan: &mut Scan,
+    ty: TypeId,
+    marks: Marks,
+) ParseError!void {
+    defer var names = List(Sym).init(ctx.alloc())
+    scan.expect("{", "`{`")?
+    loop {
+        scan.skip_lines()
+        if scan.eat("}") { break }
+        let word = scan.word() ?? return Err(scan.fail("an error name or `}`"))
+        names.push(ctx.symbols.intern(word)?)?
+        scan.skip_lines()
+        if not scan.eat(",") {
+            scan.expect("}", "`,` or `}`")?
+            break
+        }
+    }
+    Ok(defs.table.define(ty, Shape.ErrorSet(&names), marks)?)
+}
+
+// `fn(..) R { name: T, .. }`.
+fn parse_closure(
+    pool: &Pool,
+    decls: &Decls,
+    defs: &mut Defs,
+    ctx: &Ctx,
+    scan: &mut Scan,
+    ty: TypeId,
+    marks: Marks,
+) ParseError!void {
+    let call = Types { pool, decls, facts: defs.facts() }.parse_type(ctx, defs, scan)?
+    if not (pool.type_key(call) is .Fn(_)) {
+        return Err(scan.fail("the function type the closure is called as"))
+    }
+    defer var fields = List(Field).init(ctx.alloc())
+    parse_fields(pool, decls, defs, ctx, scan, &mut fields)?
+    defer var captures = List(Capture).init(ctx.alloc())
+    for field in fields.as_slice() {
+        captures.push(Capture { name: field.name, ty: field.ty, mode: .Move })?
+    }
+    Ok(defs.table.define(ty, Shape.Closure(ClosureShape { captures: &captures, call }), marks)?)
 }
 
 // The value a pointer to the start of a frozen object points to.
@@ -1105,6 +1183,27 @@ fn write_separator(count: &mut usize, out: &mut List(u8)) Stop!void {
     *count += 1
 }
 
+// An integer as its literal: the digits, then the type's name unless it is `comptime_int`.
+fn write_int(int: &IntValue, out: &mut List(u8)) Stop!void {
+    let signed = signed_type(int.ty)
+    let negative = signed and int.bits >> 127 == 1
+    if negative { out.push(b'-')? }
+    push_u128(out, if negative { 0u128 -% int.bits } else { int.bits })?
+    if int.ty == COMPTIME_INT { return Ok() }
+    Ok(out.extend_from_slice(primitive_name(int.ty) ?? return Err(.Unimplemented))?)
+}
+
+// True for `comptime_int` and the signed integer types.
+fn signed_type(ty: TypeId) bool {
+    ty == COMPTIME_INT or
+        ty == I8 or
+        ty == I16 or
+        ty == I32 or
+        ty == I64 or
+        ty == I128 or
+        ty == ISIZE
+}
+
 fn primitive_name(ty: TypeId) ?[]u8 {
     for (text, candidate) in &PRIMITIVE_NAMES { if candidate == ty { return Some(text) } }
     None
@@ -1162,18 +1261,24 @@ fn define(kit: &Kit, defs: &mut Defs, ctx: &Ctx, text: []u8) ParseError!TypeId {
 }
 
 // The type `text` spells.
-fn type_of_text(types: &Types, ctx: &Ctx, text: []u8) ParseError!TypeId {
+fn type_of_text(types: &Types, defs: &Defs, ctx: &Ctx, text: []u8) ParseError!TypeId {
     var scan = Scan.init(text)
-    let ty = types.parse_type(ctx, &mut scan)?
+    let ty = types.parse_type(ctx, defs, &mut scan)?
     if not scan.at_end() { return Err(scan.fail("the end of the type")) }
     Ok(ty)
 }
 
-fn type_round_trips(types: &Types, ctx: &Ctx, alloc: Allocator, text: []u8) ParseError!bool {
-    let ty = type_of_text(types, ctx, text)?
+fn type_round_trips(
+    types: &Types,
+    defs: &Defs,
+    ctx: &Ctx,
+    alloc: Allocator,
+    text: []u8,
+) ParseError!bool {
+    let ty = type_of_text(types, defs, ctx, text)?
     defer var out = List(u8).init(alloc)
     types.write_type(ctx.symbols, ty, &mut out)?
-    Ok(out.as_slice() == text and type_of_text(types, ctx, text)? == ty)
+    Ok(out.as_slice() == text and type_of_text(types, defs, ctx, text)? == ty)
 }
 
 test "types are written as they are read, and equal texts are one type" (alloc: Allocator) {
@@ -1181,10 +1286,13 @@ test "types are written as they are read, and equal texts are one type" (alloc: 
     defer var defs = Defs.init(alloc)
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    let sink =
-        "app::Sink = interface { fn put: fn(dyn app::Sink, @noescape []u8) void, const WIDE: bool }"
-    _ = define(&kit, &mut defs, &ctx, sink)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, defs: &defs }
+    _ = define(
+        &kit,
+        &mut defs,
+        &ctx,
+        "app::Sink = interface { fn put: fn(&mut Self, @noescape []u8) void }",
+    )?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
     let samples: [_][]u8 = [
         "u8",
         "isize",
@@ -1200,12 +1308,14 @@ test "types are written as they are read, and equal texts are one type" (alloc: 
         "dyn &app::Sink",
         "linear dyn app::Sink",
     ]
-    for sample in samples { expect type_round_trips(&types, &ctx, alloc, sample)? }
-    expect type_of_text(&types, &ctx, "Vector(3, f32)") is Err(_)
-    expect type_of_text(&types, &ctx, "app::Nowhere") is Err(_)
+    for sample in samples { expect type_round_trips(&types, &defs, &ctx, alloc, sample)? }
+    expect type_of_text(&types, &defs, &ctx, "Vector(3, f32)") is Err(_)
+    expect type_of_text(&types, &defs, &ctx, "app::Nowhere") is Err(_)
 }
 
-test "a definition gives a nominal type its facts and classes" (alloc: Allocator) {
+test "a definition is written as it is read and answers the questions of the rules" (
+    alloc: Allocator,
+) {
     defer var kit = Kit.init(alloc)?
     defer var defs = Defs.init(alloc)
     let ctx = kit.ctx()
@@ -1213,36 +1323,49 @@ test "a definition gives a nominal type its facts and classes" (alloc: Allocator
     let texts: [_][]u8 = [
         "app::Fd = linear struct { raw: i32 }",
         "app::Pair = struct { fd: app::Fd, n: u8 }",
-        "app::Shape = enum { Dot, Rect(u32, u32) }",
+        "app::Shape = enum { Dot, One(u8), Rect(u32, u32) }",
         "app::Meters = distinct f64",
         "app::Handle = opaque",
         "app::Cursor = struct { at: &mut u8 }",
+        "app::Failure = error_set { Empty, Bad }",
+        "app::Base = interface { const WIDE: bool }",
+        "app::Sink = interface { embed app::Base, fn put: fn(&mut Self, []u8) void }",
+        "app::Adder = closure fn(u32) u32 { n: u32 }",
     ]
     defer var out = List(u8).init(alloc)
     for text in texts {
         let ty = define(&kit, &mut defs, &ctx, text)?
         out.clear()
-        Types { pool: &kit.pool, decls: &kit.decls, defs: &defs }.write_def(
-            ctx.symbols,
+        Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }.write_def(
+            &ctx,
             ty,
             &mut out,
         )?
         testing.expect_eq([]u8, text, out.as_slice().slice(5, out.len()) ?? "")?
     }
-    let types = Types { pool: &kit.pool, decls: &kit.decls, defs: &defs }
-    let pair = type_of_text(&types, &ctx, "app::Pair")?
-    let shape = type_of_text(&types, &ctx, "app::Shape")?
-    let cursor = type_of_text(&types, &ctx, "app::Cursor")?
-    expect types.is_linear(pair) and not types.is_copyable(pair)
-    expect types.is_copyable(shape) and not types.is_linear(shape)
-    expect not types.is_copyable(cursor) and not types.is_linear(cursor)
-    expect types.is_copyable(type_of_text(&types, &ctx, "&app::Fd")?)
-    expect types.is_linear(type_of_text(&types, &ctx, "?[2]app::Fd")?)
-    testing.expect_eq(2u32, types.case_count(shape))?
-    testing.expect_eq(Some(2u32), types.payload_len(shape, 1))?
-    testing.expect_eq(Some(U32), types.payload_type(shape, 1, 1))?
-    testing.expect_eq(Some(1u32), types.field_named(pair, ctx.symbols.intern("n")?))?
-    testing.expect_eq(F64, types.base(type_of_text(&types, &ctx, "app::Meters")?))?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
+    let pair = type_of_text(&types, &defs, &ctx, "app::Pair")?
+    let shape = type_of_text(&types, &defs, &ctx, "app::Shape")?
+    let cursor = type_of_text(&types, &defs, &ctx, "app::Cursor")?
+    expect types.is_linear(&ctx, pair)? and not types.is_copyable(&ctx, pair)?
+    expect types.is_copyable(&ctx, shape)? and not types.is_linear(&ctx, shape)?
+    expect not types.is_copyable(&ctx, cursor)? and not types.is_linear(&ctx, cursor)?
+    testing.expect_eq(Some(3u32), types.case_count(&ctx, shape)?)?
+    testing.expect_eq(Some(0u32), types.payload_len(&ctx, shape, 0)?)?
+    testing.expect_eq(Some(1u32), types.payload_len(&ctx, shape, 1)?)?
+    testing.expect_eq(Some(2u32), types.payload_len(&ctx, shape, 2)?)?
+    testing.expect_eq(Some(U32), types.payload_type(&ctx, shape, 2, 1)?)?
+    testing.expect_eq(Some(U8), types.payload_type(&ctx, shape, 1, 0)?)?
+    testing.expect_eq(Some(1u32), types.field_named(&ctx, pair, ctx.symbols.intern("n")?)?)?
+    testing.expect_eq(F64, types.base(&ctx, type_of_text(&types, &defs, &ctx, "app::Meters")?)?)?
+    let sink = type_of_text(&types, &defs, &ctx, "app::Sink")?
+    defer var methods = List(Method).init(alloc)
+    defer var consts = List(AssocConst).init(alloc)
+    types.members(&ctx, sink, &mut methods, &mut consts)?
+    testing.expect_eq(1usize, methods.len())?
+    testing.expect_eq(1usize, consts.len())?
+    expect types.embeds(&ctx, sink, type_of_text(&types, &defs, &ctx, "app::Base")?)?
+    expect not types.embeds(&ctx, type_of_text(&types, &defs, &ctx, "app::Base")?, sink)?
 }
 
 test "values are interned and written as they are read" (alloc: Allocator) {
@@ -1250,7 +1373,7 @@ test "values are interned and written as they are read" (alloc: Allocator) {
     defer var defs = Defs.init(alloc)
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    let types = Types { pool: &kit.pool, decls: &kit.decls, defs: &defs }
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
     let samples: [_][]u8 = [
         "5u32",
         "-1i8",
