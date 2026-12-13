@@ -59,6 +59,13 @@ pub const Extras = struct {
 /// The register kind an eightbyte of an aggregate travels in.
 pub const Kind = enum { Int, Float }
 
+/// The bytes of an integer register of a 64-bit target: the unit, an eightbyte, that System V
+/// and AAPCS64 split an aggregate into.
+pub const EIGHTBYTE: u32 = 8
+
+/// Where a piece goes: among the pieces of the argument or of the result.
+pub const Side = enum { Param, Result }
+
 /// The pieces of one call while they are assigned.
 pub const Builder = struct {
     ctx: &Ctx,
@@ -123,9 +130,43 @@ pub const Builder = struct {
 
     /// Takes the next integer register for a part of its own; its number.
     pub fn take_int(self: &mut Builder) Stop!u8 {
-        let k = self.ints
-        self.ints += 1
+        let k = self.next_register(.Param, .Int)
         self.number(k)
+    }
+
+    // The next register of `kind` for `side`, counted as taken: integer and float registers are
+    // numbered apart, or together when `shared` (wasm32).
+    fn next_register(self: &mut Builder, side: Side, kind: Kind) u32 {
+        let counter = match side {
+            .Param => if kind == .Int or self.shared { &mut self.ints } else { &mut self.floats },
+            .Result => if kind == .Int or self.shared {
+                &mut self.result_ints
+            } else {
+                &mut self.result_floats
+            },
+        }
+        let k = *counter
+        *counter += 1
+        k
+    }
+
+    // The bytes `offset..offset + bytes` of the argument or the result in the next register of
+    // `kind`.
+    fn in_register(
+        self: &mut Builder,
+        side: Side,
+        kind: Kind,
+        offset: u32,
+        bytes: u32,
+        ext: Ext,
+    ) Stop!void {
+        let k = self.next_register(side, kind)
+        let number = self.number(k)?
+        let part = if kind == .Int { Part.Int(number) } else { Part.Float(number) }
+        match side {
+            .Param => self.push(part, offset, bytes, ext),
+            .Result => self.push_result(part, offset, bytes, ext),
+        }
     }
 
     /// Whether `count` more integer registers are free.
@@ -138,18 +179,22 @@ pub const Builder = struct {
         self.floats.saturating_add(count) <= self.float_limit
     }
 
-    /// The bytes `offset..offset + bytes` of the argument in the next integer register.
-    pub fn int(self: &mut Builder, offset: u32, bytes: u32, ext: Ext) Stop!void {
-        let k = self.ints
-        self.ints += 1
-        self.push(Part.Int(self.number(k)?), offset, bytes, ext)
+    /// The bytes `offset..offset + bytes` of the argument or the result in the next integer
+    /// register.
+    pub fn int(self: &mut Builder, side: Side, offset: u32, bytes: u32, ext: Ext) Stop!void {
+        self.in_register(side, .Int, offset, bytes, ext)
     }
 
-    /// The bytes `offset..offset + bytes` of the argument in the next float register.
-    pub fn float(self: &mut Builder, offset: u32, bytes: u32) Stop!void {
-        let k = if self.shared { self.ints } else { self.floats }
-        if self.shared { self.ints += 1 } else { self.floats += 1 }
-        self.push(Part.Float(self.number(k)?), offset, bytes, .None)
+    /// The bytes `offset..offset + bytes` of the argument or the result in the next float
+    /// register.
+    pub fn float(self: &mut Builder, side: Side, offset: u32, bytes: u32) Stop!void {
+        self.in_register(side, .Float, offset, bytes, .None)
+    }
+
+    /// An `i128` in the next two integer registers, its low eightbyte first.
+    pub fn int_pair(self: &mut Builder, side: Side) Stop!void {
+        self.int(side, 0, EIGHTBYTE, .None)?
+        self.int(side, EIGHTBYTE, EIGHTBYTE, .None)
     }
 
     /// The bytes `offset..offset + bytes` of the argument in the next stack slot of `size`
@@ -202,26 +247,20 @@ pub const Builder = struct {
         Ok()
     }
 
-    /// The bytes `offset..offset + bytes` of the result in the next integer result register.
-    pub fn result_int(self: &mut Builder, offset: u32, bytes: u32, ext: Ext) Stop!void {
-        let k = self.result_ints
-        self.result_ints += 1
-        self.push_result(Part.Int(self.number(k)?), offset, bytes, ext)
-    }
-
-    /// The bytes `offset..offset + bytes` of the result in the next float result register.
-    pub fn result_float(self: &mut Builder, offset: u32, bytes: u32) Stop!void {
-        let k = if self.shared { self.result_ints } else { self.result_floats }
-        if self.shared { self.result_ints += 1 } else { self.result_floats += 1 }
-        self.push_result(Part.Float(self.number(k)?), offset, bytes, .None)
+    /// A scalar result in the first result registers of its kind: an `i128` in two integer
+    /// registers (System V's `rax`:`rdx`, AAPCS64's `x0`:`x1`).
+    pub fn scalar_result(self: &mut Builder, scalar: Scalar, ext: Ext) Stop!void {
+        match scalar {
+            .Int(.I128) | .Int(.U128) => self.int_pair(.Result),
+            .Float(_) => self.float(.Result, 0, scalar.bytes(EIGHTBYTE)),
+            .Bool | .Int(_) | .Pointer => self.int(.Result, 0, scalar.bytes(EIGHTBYTE), ext),
+        }
     }
 
     /// The result travels in memory: its address in integer argument 0, which it takes.
     pub fn result_in_memory(self: &mut Builder) Stop!Part {
         self.result.clear()
-        let k = self.ints
-        self.ints += 1
-        Ok(Part.Int(self.number(k)?))
+        Ok(Part.Int(self.take_int()?))
     }
 
     /// Ends the pieces of one argument.
