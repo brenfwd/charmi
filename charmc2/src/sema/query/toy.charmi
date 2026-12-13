@@ -1,5 +1,7 @@
 // sema.query.toy: toy queries (arithmetic over a dependency graph) and the unit tests of the engine
-// that use them.  Nothing here is part of the compiler.
+// that use them.  Nothing here is part of the compiler.  It is not a `_test` module: the engine's
+// generic code, instantiated with these queries, uses their items, and that code is no test
+// context (7.6, `N0103`).
 //
 // The host is a `World`: inputs (numbers) and formulas.  `Leaf(i)` is an input, a `Volatile`
 // query; `Rule(n)` is the fingerprint of formula `n`, also `Volatile`: the formulas are inputs too;
@@ -341,15 +343,18 @@ pub fn calc(db: &Db(World), key: &Id) Stop!u64 {
     }
     let scaled = sum *% formula.scale
     let value = if formula.modulo > 0 { scaled % formula.modulo } else { scaled }
-    if formula.warns and value % 2 == 1 {
-        let alloc = db.ctx().alloc()
-        var buf = Buf.for_decl(alloc, fingerprint_of(key.n as u64))
-        let text = message_of(alloc, fmt("formula {} is odd: {}", key.n, value).to_string(alloc))
-        let b = Builder.init(alloc, Code.UnusedErrorResult, Pos.rel(key.n, key.n + 1), "odd", text)
-        buf.report(b.finish())
-        db.report(buf)?
-    }
+    if formula.warns and value % 2 == 1 { warn_odd(db, key.n, "formula", value)? }
     Ok(value)
+}
+
+// Reports that `what` of formula `n` is the odd `value`.
+fn warn_odd(db: &Db(World), n: u32, what: []u8, value: u64) Stop!void {
+    let alloc = db.ctx().alloc()
+    var buf = Buf.for_decl(alloc, fingerprint_of(n as u64))
+    let text = message_of(alloc, fmt("{} {} is odd: {}", what, n, value).to_string(alloc))
+    let b = Builder.init(alloc, Code.UnusedErrorResult, Pos.rel(n, n + 1), "odd", text)
+    buf.report(b.finish())
+    db.report(buf)
 }
 
 /// The fingerprint of a formula: how a change of the formula reaches the results made from it.
@@ -392,8 +397,8 @@ pub fn rule(db: &Db(World), key: &Id) Stop!Fingerprint {
     Ok(hasher.finish())
 }
 
-/// Twice a formula's value: a result whose value is not saved.  Nothing asks for it, so it is on
-/// no cycle.
+/// Twice a formula's value: a result whose value is not saved.  In a warning world it reports
+/// when the formula's value is odd.  Nothing asks for it, so it is on no cycle.
 pub const Twice = Number(
     Info {
         name: "twice",
@@ -405,7 +410,10 @@ pub const Twice = Number(
 
 pub fn twice(db: &Db(World), key: &Id) Stop!u64 {
     World.count(&db.host().leaf_runs, key.n + COUNTED / 2)?
-    Ok(*db.get(Calc, *key)? *% 2)
+    let value = *db.get(Calc, *key)?
+    let Some(formula) = db.host().formulas.get(key.n as usize) else { return Err(.Bug) }
+    if formula.warns and value % 2 == 1 { warn_odd(db, key.n, "the half of twice", value)? }
+    Ok(value *% 2)
 }
 
 /// What a formula read, as a list in session memory.  Nothing asks for it: it is on no cycle.
@@ -567,8 +575,9 @@ test "a result is computed once, however often it is asked for" (alloc: Allocato
     testing.expect_eq(0u64, stats.reused)?
 }
 
+// TODO(workaround/test-type-in-generic): not named toy_test.charmi; its assertions are `pub(test)` instead.
 /// Expects formula `k` to have been computed `runs[k]` times, for each `k` of `runs`.
-pub fn expect_calc_runs(world: &World, runs: []u32) testing.TestError!void {
+pub(test) fn expect_calc_runs(world: &World, runs: []u32) testing.TestError!void {
     for (k, wanted) in runs.enumerate() {
         testing.expect_eq(wanted, world.calc_runs_of(k.truncate(u32)))?
     }
@@ -733,8 +742,9 @@ pub fn warning_world(
 }
 
 /// Expects `engine` to hold the warnings of a `warning_world` of 2 inputs and 6 formulas, every
+// TODO(workaround/test-type-in-generic): not named toy_test.charmi; its assertions are `pub(test)` instead.
 /// formula asked: values 1, 3, 4, 6, 7, 9, four odd ones.
-pub fn expect_odd_warnings(alloc: Allocator, engine: &Engine(World)) !void {
+pub(test) fn expect_odd_warnings(alloc: Allocator, engine: &Engine(World)) !void {
     defer let found = messages(alloc, engine)?
     testing.expect_eq(4usize, found.len())?
     for wanted in [
@@ -870,4 +880,21 @@ test "a recovery reads what is not on its cycle, and may not ask for a member" (
     // Nothing is left half done: with a recovery that behaves, the same engine answers.
     world.bad_recover = false
     testing.expect_eq(ON_CYCLE, value_of(&mut pool, &other, &world, 0)?)?
+}
+
+test "a value computed again for a reader keeps no second copy of its diagnostics" (
+    alloc: Allocator,
+) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, 1)?
+    defer var world = warning_world(alloc, &session.cancel, 2, 6)?
+    defer var first = toy_engine()?
+    let before = twice_of(&mut pool, &first, &world, 5)?
+    defer var second = toy_engine()?
+    expect second.load(saved_of(alloc, &mut pool, &first, &world)?)?
+    with_db(&mut pool, &second, &world, void, fn (db) Stop!void { db.ensure(Twice, Id { n: 5 }) })?
+    let kept = second.stats().kept
+    // `Twice(5)` is green from the table, its diagnostics with it; its value is computed again.
+    testing.expect_eq(before, twice_of(&mut pool, &second, &world, 5)?)?
+    testing.expect_eq(kept, second.stats().kept)?
 }

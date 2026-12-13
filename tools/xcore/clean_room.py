@@ -60,6 +60,12 @@ def is_skipped(path: str, root: str) -> bool:
     return any(is_inside(rel, f) for f in forbidden(root))
 
 
+def allowed(paths: list[str], root: str) -> list[str]:
+    """`paths` (repository-relative) without those inside a forbidden path: the one filter for every listing."""
+    folders = forbidden(root)
+    return [p for p in paths if not any(is_inside(os.path.normpath(p), f) for f in folders)]
+
+
 def refuse(path: str, folder: str) -> None:
     print(f"x: {path} is forbidden in this clean room ({folder})", file=sys.stderr)
     sys.exit(REFUSED)

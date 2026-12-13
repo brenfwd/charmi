@@ -158,15 +158,14 @@ const Takers = linear struct {
 const NO_TAKER: u32 = 0
 const MANY_TAKERS: u32 = 0xFFFF_FFFF
 
-/// The loans in use at one point.
+/// The loans in use at one point.  Sparse: what it holds and what it costs to make grow with the
+/// loans in use and the pairs of the fact, not with every loan of the function, so a local
+/// accessed often among many loans costs O(pairs) per access.
 pub const Alive = linear struct {
-    states: List(State),
-    /// Per loan: some holder in use outlives the function (`Behind`, `Kept`).
-    outside: BitSet,
-    /// Per loan: some local in use other than the function's result holds it.
-    inside: BitSet,
-    /// Per loan: the named local in use that holds it and is used last, as `LocalId` + 1.
-    named: List(u32),
+    // The loans in use, in increasing order once `compute` returns.
+    loans: List(LoanId),
+    // Per loan in use, by `LoanId.raw()`: its state and who holds it.
+    uses: Map(u32, Use),
 
     /// The loans in use given `fact` and the locals `live` there.
     pub fn compute(
@@ -180,77 +179,43 @@ pub const Alive = linear struct {
         live: &BitSet,
     ) Stop!Alive {
         let holders = Holders.from(function)
-        var alive = Alive.empty(alloc, loans.len())?
+        var alive = Alive { loans: List(LoanId).init(alloc), uses: Map(u32, Use).init(alloc) }
         errdefer alive.deinit()
-        defer var other = BitSet.init(alloc, loans.len())?
-        defer var via_result = BitSet.init(alloc, loans.len())?
+        let marking = Marking { function, holders, reservations, last_use }
         defer var work = List(LoanId).init(alloc)
         for pair in fact.as_slice() {
             let holder = holder_of(pair)
             if not in_use(holders, live, holder) { continue }
-            alive.mark(
-                function,
-                holders,
-                reservations,
-                last_use,
-                holder,
-                loan_of(pair),
-                &mut other,
-                &mut via_result,
-                &mut work,
-            )?
+            alive.mark(&marking, holder, loan_of(pair), &mut work)?
         }
         // A local whose own memory a loan in use borrows keeps what it holds in use.
-        defer var opened = BitSet.init(alloc, holders.locals as usize)?
+        defer var opened = Map(u32, bool).init(alloc)
+        defer var held = List(LoanId).init(alloc)
         while work.pop() is Some(loan) {
             let borrowed = loans.frame_borrow(places, loan) ?? continue
             let local = function.place(borrowed.place).local
-            if not opened.insert(local.raw() as usize) { continue }
-            defer var held = List(LoanId).init(alloc)
+            if opened.insert(local.raw(), true)? is Some(_) { continue }
+            held.clear()
             fact.held(holders.local(local), &mut held)?
             for inner in held.as_slice() {
-                alive.mark(
-                    function,
-                    holders,
-                    reservations,
-                    last_use,
-                    holders.local(local),
-                    inner,
-                    &mut other,
-                    &mut via_result,
-                    &mut work,
-                )?
+                alive.mark(&marking, holders.local(local), inner, &mut work)?
             }
         }
-        alive.settle(loans, reservations, &other, &via_result)
+        alive.settle(loans, reservations)
+        alive.loans.sort_unstable_with(fn (a: &LoanId, b: &LoanId) bool { a.raw() < b.raw() })
         Ok(alive)
-    }
-
-    fn empty(alloc: Allocator, count: usize) Stop!Alive {
-        var states = List(State).init(alloc)
-        errdefer states.deinit()
-        states.push_n(count, .Free)?
-        var named = List(u32).init(alloc)
-        errdefer named.deinit()
-        named.push_n(count, 0)?
-        let outside = BitSet.init(alloc, count)?
-        errdefer outside.deinit()
-        let inside = BitSet.init(alloc, count)?
-        Ok(Alive { states, outside, inside, named })
     }
 
     /// Frees the tables.
     pub fn deinit(self: Alive) void {
-        let Alive { states, outside, inside, named } = self
-        states.deinit()
-        outside.deinit()
-        inside.deinit()
-        named.deinit()
+        let Alive { loans, uses } = self
+        loans.deinit()
+        uses.deinit()
     }
 
     /// The state of `loan`.
     pub fn state(self: &Alive, loan: LoanId) State {
-        *(self.states.get(loan.raw() as usize) ?? &State.Free)
+        (self.uses.get(&loan.raw()) ?? return .Free).state
     }
 
     /// True when `loan` is in use.
@@ -258,94 +223,65 @@ pub const Alive = linear struct {
 
     /// True when a holder that outlives the function holds `loan`.
     pub fn held_outside(self: &Alive, loan: LoanId) bool {
-        self.outside.contains(loan.raw() as usize)
+        (self.uses.get(&loan.raw()) ?? return false).outside
     }
 
     /// True when a local other than the function's result holds `loan`.
     pub fn held_inside(self: &Alive, loan: LoanId) bool {
-        self.inside.contains(loan.raw() as usize)
+        (self.uses.get(&loan.raw()) ?? return false).inside
     }
 
     /// The named local in use that holds `loan` and is used last.
     pub fn named_holder(self: &Alive, loan: LoanId) ?LocalId {
-        let raw = *(self.named.get(loan.raw() as usize) ?? return None)
+        let raw = (self.uses.get(&loan.raw()) ?? return None).named
         if raw == 0 { None } else { LocalId.try_from(raw - 1) }
     }
 
     /// The loans in use, in increasing order.
-    pub fn len(self: &Alive) usize { self.states.len() }
+    pub fn loans(self: &Alive) []LoanId { self.loans.as_slice() }
 
     // Records that `holder`, in use, holds `loan`.
     fn mark(
         self: &mut Alive,
-        function: &Function,
-        holders: Holders,
-        reservations: &Reservations,
-        last_use: []u32,
+        marking: &Marking,
         holder: u32,
         loan: LoanId,
-        other: &mut BitSet,
-        via_result: &mut BitSet,
         work: &mut List(LoanId),
     ) Stop!void {
-        let at = loan.raw() as usize
-        if self.states.get_mut(at) is Some(state) and *state == .Free {
-            *state = .Shared
+        let use = self.uses.entry(loan.raw(), Use.FREE)?
+        if use.state == .Free {
+            use.state = .Shared
+            self.loans.push(loan)?
             work.push(loan)?
         }
+        let holders = marking.holders
         if holders.outlives(holder) {
-            _ = self.outside.insert(at)
+            use.outside = true
         } else if holders.as_local(holder) is Some(local) {
-            if local != function.result() { _ = self.inside.insert(at) }
-            self.note_named(function, last_use, at, local)
+            if local != marking.function.result() { use.inside = true }
+            use.note_named(marking, local)
         }
-        let reservation = reservations.reservation(loan) ?? return Ok()
+        let reservation = marking.reservations.reservation(loan) ?? return Ok()
         if holders.as_local(holder) == Some(reservation.temp) { return Ok() }
         if reservation.result is Some(result) and holders.as_local(holder) == Some(result) {
-            _ = via_result.insert(at)
+            use.via_result = true
             return Ok()
         }
-        _ = other.insert(at)
+        use.other = true
         Ok()
     }
 
-    // Keeps the named holder of the loan at `at` that is used last.
-    fn note_named(
-        self: &mut Alive,
-        function: &Function,
-        last_use: []u32,
-        at: usize,
-        local: LocalId,
-    ) void {
-        let kind = function.local(local).kind
-        if kind == .Temp or kind == .Result or function.local(local).name is None { return }
-        let slot = self.named.get_mut(at) ?? return
-        let mine = last_use.get(local.raw() as usize) ?? return
-        if *slot != 0 {
-            let theirs = last_use.get((*slot - 1) as usize) ?? return
-            if *theirs >= *mine { return }
-        }
-        *slot = local.raw() + 1
-    }
-
     // Gives each loan in use its state from its kind and who holds it.
-    fn settle(
-        self: &mut Alive,
-        loans: &Loans,
-        reservations: &Reservations,
-        other: &BitSet,
-        via_result: &BitSet,
-    ) void {
-        for (index, state) in self.states.iter_mut().enumerate() {
-            if *state == .Free { continue }
-            let id = LoanId.try_from(index.truncate(u32)) ?? continue
-            *state = match loans.get(id).kind {
+    fn settle(self: &mut Alive, loans: &Loans, reservations: &Reservations) void {
+        for loan in self.loans.as_slice() {
+            let use = self.uses.get_mut(&loan.raw()) ?? continue
+            use.state = match loans.get(loan).kind {
                 .Shared => .Shared,
                 .Exclusive => .Exclusive,
                 .Reserved => {
-                    if reservations.reservation(id) is None or other.contains(index) {
+                    if reservations.reservation(loan) is None or use.other {
                         .Exclusive
-                    } else if via_result.contains(index) {
+                    } else if use.via_result {
                         .ReadReserved
                     } else {
                         .Reserved
@@ -353,6 +289,51 @@ pub const Alive = linear struct {
                 },
             }
         }
+    }
+}
+
+// What marking a holder reads.
+const Marking = struct {
+    function: &Function,
+    holders: Holders,
+    reservations: &Reservations,
+    last_use: []u32,
+}
+
+// One loan in use: its state and who holds it.
+const Use = struct {
+    state: State,
+    // Some holder in use outlives the function (`Behind`, `Kept`).
+    outside: bool,
+    // Some local in use other than the function's result holds it.
+    inside: bool,
+    // The named local in use that holds it and is used last, as `LocalId` + 1; 0 for none.
+    named: u32,
+    // A holder other than its reservation's temporary and the call result holds it.
+    other: bool,
+    // The result of the call that took its reservation's temporary holds it.
+    via_result: bool,
+
+    const FREE: Use = Use {
+        state: .Free,
+        outside: false,
+        inside: false,
+        named: 0,
+        other: false,
+        via_result: false,
+    }
+
+    // Keeps `local` as the named holder when it is used after the one kept.
+    fn note_named(self: &mut Use, marking: &Marking, local: LocalId) void {
+        let function = marking.function
+        let kind = function.local(local).kind
+        if kind == .Temp or kind == .Result or function.local(local).name is None { return }
+        let mine = marking.last_use.get(local.raw() as usize) ?? return
+        if self.named != 0 {
+            let theirs = marking.last_use.get((self.named - 1) as usize) ?? return
+            if *theirs >= *mine { return }
+        }
+        self.named = local.raw() + 1
     }
 }
 

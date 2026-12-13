@@ -1,0 +1,251 @@
+// backend.llvm.lower.calls: calls, with their arguments and result passed as `lower.sig` says.
+//
+// Exports, each imported by name (`import backend.llvm.lower.calls.call`): `call`.
+//
+// The callee is a function reference (declared in the module with its signature), a function
+// value, a closure (whose function is called with the closure first), or a method in a view's
+// table.  Each argument goes in its way: a register value as it is; pieces loaded from the
+// value's memory; `byval` and by-copy as an address (by-copy through a fresh copy, which the
+// callee may change).  A result in registers is stored into the destination; a result in memory
+// is written by the callee where the first argument points.
+
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.names.fn_type_of
+import backend.llvm.lower.place.address
+import backend.llvm.lower.place.operand
+import backend.llvm.lower.sig.Sig
+import backend.llvm.lower.sig.Way
+import backend.llvm.lower.sig.signature
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.state.Val
+import backend.llvm.lower.views
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.Call
+import cir.inst.Operand
+import cir.typing.operand_type
+import types.key.TypeId
+
+/// What a call calls.
+const Target = struct {
+    callee: Value,
+    fn_type: TypeId,
+    /// The call's operands the callee already read: the view of a method call.
+    consumed: usize,
+}
+
+/// Lowers the call `c`.
+pub fn call(l: &mut Lower, ctx: &Ctx, x: &In, c: &Call) Stop!void {
+    defer var vals = List(Val).init(ctx.alloc())
+    defer var tys = List(TypeId).init(ctx.alloc())
+    let target = callee(l, ctx, x, c, &mut vals, &mut tys)?
+    let skip = target.consumed
+    for (i, op) in c.args.enumerate() {
+        if i < skip { continue }
+        tys.push(type_of(ctx, x, &op)?)?
+        vals.push(operand(l, ctx, x, &op)?)?
+    }
+    let fixed = match x.s.types.key(target.fn_type) {
+        .Fn(k) => k.params.len,
+        _ => return Err(ctx.bug("llvm lower: a call of a type that is no function")),
+    }
+    let extra = tys.as_slice().slice(fixed.min(tys.len()), tys.len()) ?? &[]
+    let sig = signature(ctx, x.s, &mut l.shapes, &mut l.m, target.fn_type, extra)?
+    let done = pass(l, ctx, x, c, &sig, target.callee, vals.as_slice(), tys.as_slice())
+    sig.deinit()
+    done
+}
+
+fn type_of(ctx: &Ctx, x: &In, op: &Operand) Stop!TypeId {
+    Ok(
+        operand_type(ctx, x.f, x.s.types, op)?
+            ?? return Err(ctx.bug("llvm lower: an operand without a type")),
+    )
+}
+
+// The callee of `c`; for a closure or a method, its leading argument goes into `vals`, standing
+// for the call's first operand (a method) or before the operands (a closure).
+fn callee(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    c: &Call,
+    vals: &mut List(Val),
+    tys: &mut List(TypeId),
+) Stop!Target {
+    match c.callee {
+        .Direct(f) => Ok(Target {
+            callee: Value.Global(l.function(ctx, x.s, f)?),
+            fn_type: fn_type_of(ctx, x.s, f)?,
+            consumed: 0,
+        }),
+        .Indirect(op) => {
+            let ty = type_of(ctx, x, &op)?
+            if x.s.types.key(ty) is .Fn(_) {
+                let .Reg(f) = operand(l, ctx, x, &op)? else {
+                    return Err(ctx.bug("llvm lower: a function value in memory"))
+                }
+                return Ok(Target { callee: f, fn_type: ty, consumed: 0 })
+            }
+            let closure_ty = match x.s.types.key(ty) {
+                .Ref(r) => r.to,
+                _ => ty,
+            }
+            let shape = x.s.types.closure_of(ctx, closure_ty)?
+                ?? return Err(ctx.bug("llvm lower: a call of a value that is no function"))
+            tys.push(ty)?
+            vals.push(operand(l, ctx, x, &op)?)?
+            // The closure comes before every operand: none of them is skipped.
+            let f = Value.Global(l.function(ctx, x.s, shape.function)?)
+            Ok(Target { callee: f, fn_type: fn_type_of(ctx, x.s, shape.function)?, consumed: 0 })
+        },
+        .Method(m) => {
+            let view = c.args.get(0)
+                ?? return Err(ctx.bug("llvm lower: a method call without its view"))
+            let r = views.method(l, ctx, x, &m, view)?
+            let receiver_ty = match x.s.types.key(r.fn_type) {
+                .Fn(k) => (k.params.get(0)
+                    ?? return Err(ctx.bug("llvm lower: a method without a receiver"))).ty,
+                _ => return Err(ctx.bug("llvm lower: a method of a type that is no function")),
+            }
+            tys.push(receiver_ty)?
+            vals.push(r.data)?
+            Ok(Target { callee: r.callee, fn_type: r.fn_type, consumed: 1 })
+        },
+    }
+}
+
+// Passes `vals` (of types `tys`) to `callee` and stores the result.
+fn pass(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    c: &Call,
+    sig: &Sig,
+    callee: Value,
+    vals: []Val,
+    tys: []TypeId,
+) Stop!void {
+    defer var args = List(Value).init(ctx.alloc())
+    let result_at = match sig.result {
+        .Sret => {
+            let at = result_place(l, ctx, x, c)?
+            args.push(at)?
+            Some(at)
+        },
+        _ => None,
+    }
+    for (i, v) in vals.enumerate() {
+        let way = *(sig.args.get(i)
+            ?? return Err(ctx.bug("llvm lower: an argument the signature does not have")))
+        let ty = *(tys.get(i) ?? return Err(ctx.bug("llvm lower: an argument without its type")))
+        push_arg(l, ctx, x, way, sig, ty, v, &mut args)?
+    }
+    let attrs = sig.call_attrs(ctx, &mut l.m)?
+    let r = l.b.call(ctx, &mut l.m, sig.fn_ty, callee, args.as_slice(), attrs)?
+    if result_at is Some(_) { return Ok() }
+    let Some(dst) = c.dst else { return Ok() }
+    let (at, ty) = address(l, ctx, x, dst)?
+    match sig.result {
+        .Void | .Sret => Ok(),
+        .Reg(_) => l.store(ctx, x, ty, at, .Reg(r)),
+        .Pieces(first, count) => {
+            for k in 0..count {
+                let piece = *(sig.pieces.get((first + k) as usize)
+                    ?? return Err(ctx.bug("llvm lower: a piece the signature does not have")))
+                let part = if count == 1 { r } else { l.b.extract_value(ctx, &mut l.m, r, k)? }
+                let p = l.offset(ctx, at, piece.offset as u64)?
+                l.store_reg(ctx, p, part, 1)?
+            }
+            Ok()
+        },
+    }
+}
+
+// Where a result in memory is written: the destination, or a slot when the call has none.
+fn result_place(l: &mut Lower, ctx: &Ctx, x: &In, c: &Call) Stop!Value {
+    if c.dst is Some(dst) {
+        let (at, _) = address(l, ctx, x, dst)?
+        return Ok(at)
+    }
+    let result = match x.s.types.key(fn_type_of_call(ctx, x, c)?) {
+        .Fn(k) => k.result,
+        _ => return Err(ctx.bug("llvm lower: a call of a type that is no function")),
+    }
+    let (size, align) = l.size_align(ctx, x, result)?
+    l.slot(ctx, size, align)
+}
+
+// The `fn` type a call is made with, for the size of a discarded result.
+fn fn_type_of_call(ctx: &Ctx, x: &In, c: &Call) Stop!TypeId {
+    match c.callee {
+        .Direct(f) => fn_type_of(ctx, x.s, f),
+        .Indirect(op) => {
+            let ty = type_of(ctx, x, &op)?
+            if x.s.types.key(ty) is .Fn(_) { return Ok(ty) }
+            let closure_ty = if x.s.types.key(ty) is .Ref(r) { r.to } else { ty }
+            let shape = x.s.types.closure_of(ctx, closure_ty)?
+                ?? return Err(ctx.bug("llvm lower: a call of a value that is no function"))
+            Ok(shape.call)
+        },
+        .Method(m) => Ok(m.sig),
+    }
+}
+
+// Appends the parameters argument `v` of type `ty` takes in `way`.
+fn push_arg(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    way: Way,
+    sig: &Sig,
+    ty: TypeId,
+    v: Val,
+    args: &mut List(Value),
+) Stop!void {
+    match way {
+        .None => {},
+        .Reg(_) => {
+            let r = match v {
+                .Reg(r) => r,
+                .Mem(at) => {
+                    let .Reg(t) = l.form(ctx, x, ty)? else {
+                        return Err(ctx.bug("llvm lower: a register argument of a type in memory"))
+                    }
+                    let (_, align) = l.size_align(ctx, x, ty)?
+                    l.load_reg(ctx, t, at, align)?
+                },
+                .Empty => return Err(ctx.bug("llvm lower: a register argument of no value")),
+            }
+            args.push(r)?
+        },
+        .Pieces(first, count, _) => {
+            let at = in_memory(l, ctx, x, ty, v)?
+            for k in 0..count {
+                let piece = *(sig.pieces.get((first + k) as usize)
+                    ?? return Err(ctx.bug("llvm lower: a piece the signature does not have")))
+                let p = l.offset(ctx, at, piece.offset as u64)?
+                args.push(l.load_reg(ctx, piece.ty, p, 1)?)?
+            }
+        },
+        .ByVal(_) => args.push(in_memory(l, ctx, x, ty, v)?)?,
+        .ByCopy(_) => {
+            let at = in_memory(l, ctx, x, ty, v)?
+            let (size, align) = l.size_align(ctx, x, ty)?
+            let copy = l.slot(ctx, size, align)?
+            l.copy_bytes(ctx, copy, at, size)?
+            args.push(copy)?
+        },
+    }
+    Ok()
+}
+
+// The address of `v`: a value in a register is stored into a fresh slot.
+fn in_memory(l: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId, v: Val) Stop!Value {
+    if v is .Mem(at) { return Ok(at) }
+    let (size, align) = l.size_align(ctx, x, ty)?
+    let at = l.slot(ctx, size.max(1), align)?
+    l.store(ctx, x, ty, at, v)?
+    Ok(at)
+}

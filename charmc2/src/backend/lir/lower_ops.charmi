@@ -249,7 +249,7 @@ fn binary(l: &mut Lower, ctx: &Ctx, id: CirInst, v: &Binary) Stop!void {
     let signed = signed_kind(kind_of(l, ctx, &v.lhs)?)
     let result = if v.op.is_comparison() {
         let b = int_operand(l, ctx, &v.rhs, class)?
-        l.b.cmp_set(.I8, condition(v.op, class, signed), a, b)?
+        l.b.cmp_set(.I8, condition(ctx, v.op, class, signed)?, a, b)?
     } else if class.is_float() {
         let b = lower_mem.read_reg(l, ctx, &v.rhs)?
         l.b.float_binary(float_op(ctx, v.op)?, a, b)?
@@ -322,39 +322,54 @@ pub fn int_op(ctx: &Ctx, op: CirBinaryOp, signed: bool) Stop!BinaryOp {
     )
 }
 
-// The LIR operator of a float operator.
-fn float_op(ctx: &Ctx, op: CirBinaryOp) Stop!FloatBinaryOp {
+/// The LIR operator of a float operator that is not a comparison; another is a bug.
+pub fn float_op(ctx: &Ctx, op: CirBinaryOp) Stop!FloatBinaryOp {
     Ok(
         match op {
             .Add => .Fadd,
             .Sub => .Fsub,
             .Mul => .Fmul,
             .Div => .Fdiv,
-            _ => return Err(ctx.bug("lir.lower: an operator floats do not have")),
+            .Rem |
+                .AddWrap |
+                .SubWrap |
+                .MulWrap |
+                .BitAnd |
+                .BitOr |
+                .BitXor |
+                .Shl |
+                .Shr |
+                .ShlMask |
+                .ShrMask |
+                .Eq |
+                .Ne |
+                .Lt |
+                .Le |
+                .Gt |
+                .Ge => return Err(ctx.bug("lir.lower: an operator floats do not have")),
         },
     )
 }
 
-/// The condition of a comparison operator on values of `class`.
-pub fn condition(op: CirBinaryOp, class: Class, signed: bool) Cond {
-    if class.is_float() {
-        return match op {
-            .Eq => .Feq,
-            .Ne => .Fne,
-            .Lt => .Flt,
-            .Le => .Fle,
-            .Gt => .Fgt,
-            _ => .Fge,
-        }
-    }
-    match op {
-        .Eq => .Eq,
-        .Ne => .Ne,
-        .Lt => if signed { .Slt } else { .Ult },
-        .Le => if signed { .Sle } else { .Ule },
-        .Gt => if signed { .Sgt } else { .Ugt },
-        _ => if signed { .Sge } else { .Uge },
-    }
+/// The condition of a comparison operator on values of `class`; another operator is a bug.
+pub fn condition(ctx: &Ctx, op: CirBinaryOp, class: Class, signed: bool) Stop!Cond {
+    let float = class.is_float()
+    Ok(
+        match op {
+            .Eq => if float { .Feq } else { .Eq },
+            .Ne => if float { .Fne } else { .Ne },
+            .Lt => if float { .Flt } else if signed { .Slt } else { .Ult },
+            .Le => if float { .Fle } else if signed { .Sle } else { .Ule },
+            .Gt => if float { .Fgt } else if signed { .Sgt } else { .Ugt },
+            .Ge => if float { .Fge } else if signed { .Sge } else { .Uge },
+            .Add | .Sub | .Mul | .AddWrap | .SubWrap | .MulWrap | .Div | .Rem => {
+                return Err(ctx.bug("lir.lower: the condition of an arithmetic operator"))
+            },
+            .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .ShlMask | .ShrMask => {
+                return Err(ctx.bug("lir.lower: the condition of a bitwise operator"))
+            },
+        },
+    )
 }
 
 // -- conversions --------------------------------------------------------------------------
@@ -373,9 +388,25 @@ fn cast(l: &mut Lower, ctx: &Ctx, v: &Cast) Stop!void {
                 let (start, _) = slice_words(l, ctx, at, ty)?
                 lower_mem.write(l, ctx, v.dst, .Reg(start))
             },
-            .IntWiden | .IntTruncate => lower_wide.resize(l, ctx, v),
+            .IntWiden |
+                .IntTruncate |
+                .BoolToInt |
+                .EnumToInt |
+                .IntToFloat |
+                .FloatToInt => lower_wide.cast(l, ctx, v),
+            .ToRange => lower_wide.to_range(l, ctx, v),
             // The same bits: a value held in memory is copied, or read as a register.
-            _ => same_bits(l, ctx, v.dst, &v.arg, to.layout.size),
+            .BitCast |
+                .FromRange |
+                .Distinct |
+                .DropPromise |
+                .MutToShared |
+                .RefToRaw |
+                .PtrToPtr |
+                .FnToPtr => same_bits(l, ctx, v.dst, &v.arg, to.layout.size),
+            .FloatWiden | .FloatNarrow | .PtrToInt | .IntToPtr => {
+                Err(ctx.bug("lir.lower: a conversion of a scalar with a side held in memory"))
+            },
         }
     }
     let .Reg(class) = to.rep else { return lower_mem.write(l, ctx, v.dst, .Nothing) }
@@ -495,16 +526,20 @@ fn enum_to_int(l: &mut Lower, ctx: &Ctx, index: VReg, ty: TypeId, class: Class) 
         let number = enum_number(ctx, l.env.types, ty, case)?
         if number == case as u128 { continue }
         let value = l.b.iconst(class, number.truncate(u64).bit_cast(i64))?
-        result = l.b.select(.Eq, wide, .Imm(lower_mem.small(case as u64)), value, result)?
+        result = l.b.select(.Eq, wide, .Imm(lower_mem.small(ctx, case as u64)?), value, result)?
     }
     Ok(result)
 }
 
-// A float rounded toward zero and clamped to the integers of `class`, NaN giving 0.
+// A float rounded toward zero and clamped to the integers of `class`, NaN giving 0.  A narrow
+// class converts at `I32` first, signed for both signednesses: every u8 and u16 is an i32, so the
+// signed clamps below see the value itself (an unsigned conversion of 3.0e9 would read as
+// negative), as LLVM's `fptoui.sat` legalization promotes to a wider signed conversion.
 fn float_to_int(l: &mut Lower, a: VReg, class: Class, signed: bool) Stop!VReg {
-    let op = if signed { ConvertOp.FtosiSat } else { ConvertOp.FtouiSat }
-    if not class.is_narrow() { return l.b.convert(op, class, a) }
-    let wide = l.b.convert(op, .I32, a)?
+    if not class.is_narrow() {
+        return l.b.convert(if signed { ConvertOp.FtosiSat } else { ConvertOp.FtouiSat }, class, a)
+    }
+    let wide = l.b.convert(.FtosiSat, .I32, a)?
     let (lowest, highest) = match (class, signed) {
         (.I8, true) => (i8.MIN as i32, i8.MAX as i32),
         (.I8, false) => (0i32, u8.MAX as i32),

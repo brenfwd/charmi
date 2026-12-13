@@ -1,0 +1,894 @@
+// backend.x86_64.harness_test: a LIR fixture (`backend.lir.fixture_test`) as one x86-64 ELF
+// object that, linked statically against LLVM-libc, makes every run of the fixture on the
+// processor and writes what happened; and the runner that links, runs and checks it
+// (`run_fixture_natively`).  Only tests use it.
+//
+// Exports, each imported by name (`import backend.x86_64.harness_test.harness_object`):
+// `run_fixture_natively`, `Outcome`, `object_bytes`, `fixture_of`, `read_or_say`,
+// `harness_functions`, `harness_object`, `program_object`, `Plan`, `Record`, `read_records`,
+// `read_u64`, `MARKER`,
+// `TRAP_STATUS`, `RECORD_LIMIT`.
+//
+// The object holds the fixture's functions compiled by an `X86`, its data (`.data`, or `.tdata`
+// for an object a `tls_addr` names), and functions built here in LIR and compiled by the same
+// machine:
+// - `main` first forbids core dumps (`prctl`), then forks one child per run that the processor can show (`Plan`), waits for it, and writes
+//   a marker word (`MARKER`) and the child's wait status, 8 bytes each;
+// - `harness.run.K`, which the child of run K calls: it passes the run's arguments, calls the
+//   entry by its convention, and for a run that returns writes a record: the payload's length,
+//   then each result part in 8 bytes (an expected address as its distance from that address,
+//   so 0 when right) and the bytes of the object the run must leave; then `main` calls `_exit(0)`;
+// - `charmi.trap`, the trap routine: it writes the message's length and the message as a record
+//   and calls `_exit(101)`.
+// Nothing is buffered: each record is a `write` to standard output.  A child the processor stops
+// (a division by zero, a fault, `ud2`) writes nothing; its wait status says by which signal.
+// The fixture's symbols are local to the object, so no name of the fixture meets one of the C
+// library's; `main` and the C library's `prctl`, `fork`, `waitpid`, `write`, `_exit`, `fma`, `fmaf`,
+// `memcpy` and `memset` are global.
+//
+// `program_object` is the other shape, for a test that links LIR functions with C code: every
+// function is a global symbol, a `linker` symbol is referenced hidden, and the program's shared
+// state words (`backend.lir.lower.Data`) are defined weak and hidden, zero-filled, as the back
+// end's emitter defines them (LLVM's `linkonce_odr`), so that the link keeps one.
+
+import backend.abi.parts.CallInfo
+import backend.abi.parts.Conv
+import backend.abi.parts.Part
+import backend.abi.place.align_up
+import backend.lir.builder.Builder
+import backend.lir.builder.PartClass
+import backend.lir.fixture_test.Expected
+import backend.lir.fixture_test.Fixture
+import backend.lir.fixture_test.PartValue
+import backend.lir.fixture_test.Run
+import backend.lir.fixture_test.Span
+import backend.lir.fixture_test.read_fixture
+import backend.lir.function.Function
+import backend.lir.inst.Addr
+import backend.lir.inst.BlockId
+import backend.lir.inst.Class
+import backend.lir.inst.PartReg
+import backend.lir.inst.SlotId
+import backend.lir.inst.SymbolId
+import backend.lir.inst.TRAP_ROUTINE
+import backend.lir.inst.VReg
+import backend.lir.lower.Data
+import backend.lir.lower.push_decimal
+import backend.lir.ops.Fault
+import backend.lir.read.Failure
+import backend.native.compile.compile
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.Place
+import backend.obj.builder.RelocAt
+import backend.obj.builder.SymbolDef
+import backend.obj.builder.SymbolId as ObjSymbol
+import backend.obj.kinds.Binding
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.SectionKind
+import backend.obj.kinds.SymbolKind
+import backend.obj.kinds.Visibility
+import backend.obj.toolchain_test.StaticLink
+import backend.obj.toolchain_test.joined
+import backend.obj.write.write_object
+import backend.x86_64.machine.X86
+import backend.x86_64.registers.SysV
+import base.ctx.Ctx
+import base.stop.Stop
+import base.stop.fatal_bug
+import base.sym.Sym
+import base.testctx.TestCtx
+import std.fs.TempDir
+import std.math
+import std.mem
+import std.process.Command
+import std.testing
+import std.testing.expect
+import targets.target.Target
+import types.kit.Kit
+
+/// The word `main` writes before a child's wait status.
+pub const MARKER: u64 = u64.MAX
+/// The exit status of a run that trapped.
+pub const TRAP_STATUS: i64 = 101
+/// The bytes of the buffer a record is written from.
+pub const RECORD_LIMIT: u32 = 256
+// The file descriptor of standard output.
+const STDOUT: i64 = 1
+// `prctl`'s option that makes a process (and the children it forks) leave no core dump.
+const PR_SET_DUMPABLE: i64 = 4
+// The name of the record buffer.
+const OUT_BUFFER: []u8 = "harness.out"
+// The bytes of a word of the output: a record's length, a result part, the marker, a wait status.
+const WORD: u32 = 8
+// The alignment of the record buffer and of each function's code.
+const SECTION_ALIGN: u64 = 16
+// The blocks `main` has for each live run: the fork, the child's call, the parent's wait.
+const BLOCKS_PER_RUN: u32 = 3
+
+/// What the harness does with a run.
+pub const Plan = enum {
+    /// Made in a child process; its records are in the output, in run order.
+    Live,
+    /// Not made: it expects a fault no processor shows, or calls a symbol the fixture lacks.
+    Skipped,
+
+    /// The plan of a run that expects `expected` of an entry the fixture has or lacks.
+    pub fn for_run(expected: Expected, entry_known: bool) Plan {
+        if not entry_known { return .Skipped }
+        match expected {
+            .Returns(_) | .Traps(_) => .Live,
+            .Undefined(fault) => if seen_by_processor(fault) { .Live } else { .Skipped },
+        }
+    }
+}
+
+// True for the faults a process is stopped for: a division by zero or of the lowest value by
+// -1, an access outside its memory or below its stack, `ud2`.
+fn seen_by_processor(fault: Fault) bool {
+    match fault {
+        .DivisionByZero | .DivisionOverflow | .OutOfBounds | .StackOverflow | .Unreachable => true,
+        .ConversionOutOfRange | .Overlap | .Misaligned | .MissingPart | .MissingResult => false,
+        .BadCallee | .UnknownSymbol | .BadContext | .Invalid | .StepLimit => false,
+        // The processor runs it; what it gives is the processor's.
+        .MachineOnly => false,
+    }
+}
+
+/// The object of `fixture` and the harness functions `built` (`harness_functions`) for
+/// `machine`, written as ELF bytes.
+pub fn harness_object(
+    ctx: &Ctx,
+    fixture: &Fixture,
+    built: &List(Function),
+    machine: &X86,
+) Stop!List(u8) {
+    let alloc = ctx.alloc()
+    var obj = ObjectBuilder.init(alloc)
+    defer obj.deinit()
+    var names = Map(Sym, ObjSymbol).init(alloc)
+    defer names.deinit()
+    var pending = List(Pending).init(alloc)
+    defer pending.deinit()
+    add_data(ctx, &mut obj, &mut names, fixture)?
+    for f in &fixture.functions {
+        add_function(ctx, &mut obj, &mut names, &mut pending, machine, f, .Local)?
+    }
+    for f in built {
+        let binding: Binding = if ctx.symbols.text(f.name) == "main" { .Global } else { .Local }
+        add_function(ctx, &mut obj, &mut names, &mut pending, machine, f, binding)?
+    }
+    resolve(ctx, &mut obj, &mut names, pending.as_slice())?
+    write_object(ctx, alloc, &obj, &Target.init(.X86_64Linux))
+}
+
+/// The functions of the harness for `fixture`: one per live run, the trap routine and `main`; the
+/// plan of each run into `plans`.
+pub fn harness_functions(ctx: &Ctx, fixture: &Fixture, plans: &mut List(Plan)) Stop!List(Function) {
+    var built = List(Function).init(ctx.alloc())
+    errdefer built.deinit()
+    var live: u32 = 0
+    for run in fixture.runs() {
+        let entry = find_function(fixture, run.entry)
+        let plan = Plan.for_run(run.expected, entry is Some(_))
+        plans.push(plan)?
+        if plan == .Skipped { continue }
+        built.push(run_function(ctx, fixture, &run, entry ?? .C, live)?)?
+        live += 1
+    }
+    built.push(trap_routine(ctx)?)?
+    built.push(main_function(ctx, live)?)?
+    Ok(built)
+}
+
+// The convention of the fixture's function `name`, `None` when it has none of that name.
+fn find_function(fixture: &Fixture, name: Sym) ?Conv {
+    for f in &fixture.functions { if f.name == name { return Some(f.conv) } }
+    None
+}
+
+// A relocation waiting for its symbol: the field's offset in the code section, its kind, the
+// name of its target and the addend.
+const Pending = struct {
+    at: u64,
+    kind: RelocKind,
+    name: Sym,
+    addend: i64,
+    // The target is the linker's (`Linkage.Linker`): referenced hidden.
+    hidden: bool,
+}
+
+// The fixture's data objects and the record buffer, each with a local symbol; an object a
+// `tls_addr` names goes into `.tdata`.
+fn add_data(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    names: &mut Map(Sym, ObjSymbol),
+    fixture: &Fixture,
+) Stop!void {
+    let tls = thread_locals(ctx, fixture)?
+    defer tls.deinit()
+    for data in fixture.datas() {
+        let local = mem.index_of(Sym, tls.as_slice(), data.name) is Some(_)
+        let section: SectionKind = if local { .ThreadData } else { .Data }
+        let bytes = fixture.bytes_of(data.bytes)
+        let offset = obj.append(ctx, section, bytes, data.align.max(1) as u64)?
+        let kind: SymbolKind = if local { .ThreadLocal } else { .Object }
+        let place = Some(Place { section, offset })
+        let id = obj.add_symbol(ctx, SymbolDef {
+            name: ctx.symbols.text(data.name),
+            place,
+            size: bytes.len as u64,
+            binding: .Local,
+            kind,
+        })?
+        _ = names.insert(data.name, id)?
+    }
+    let buffer = ctx.symbols.intern(OUT_BUFFER)?
+    let offset = obj.reserve(ctx, .Zero, RECORD_LIMIT as u64, SECTION_ALIGN)?
+    let id = obj.add_symbol(ctx, SymbolDef {
+        name: OUT_BUFFER,
+        place: Some(Place { section: .Zero, offset }),
+        size: RECORD_LIMIT as u64,
+        binding: .Local,
+        kind: .Object,
+    })?
+    _ = names.insert(buffer, id)?
+    Ok()
+}
+
+// The names of the symbols the fixture's `tls_addr` instructions name.
+fn thread_locals(ctx: &Ctx, fixture: &Fixture) Stop!List(Sym) {
+    var found = List(Sym).init(ctx.alloc())
+    errdefer found.deinit()
+    for f in &fixture.functions {
+        for block in f.block_ids().iter() {
+            for id in f.block(block).iter() {
+                if f.inst(id) is .TlsAddr(i) and f.symbol(i.symbol) is Some(symbol) {
+                    found.push(symbol.name)?
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+// Compiles `f`, appends its code with a symbol of `binding`, and keeps its relocations for
+// `resolve`.
+fn add_function(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    names: &mut Map(Sym, ObjSymbol),
+    pending: &mut List(Pending),
+    machine: &X86,
+    f: &Function,
+    binding: Binding,
+) Stop!void {
+    let code = compile(X86, ctx, f, machine)?
+    defer code.deinit()
+    let base = obj.append(ctx, .Code, code.code.as_slice(), SECTION_ALIGN)?
+    let id = obj.add_symbol(ctx, SymbolDef {
+        name: ctx.symbols.text(f.name),
+        place: Some(Place { section: .Code, offset: base }),
+        size: code.code.len() as u64,
+        binding,
+        kind: .Function,
+    })?
+    _ = names.insert(f.name, id)?
+    for r in code.relocs.as_slice() {
+        let (name, hidden) = match r.to {
+            .Symbol(symbol) => {
+                let named = code.symbols.get(symbol.raw() as usize)
+                    ?? return Err(ctx.bug("harness: a relocation to a symbol the function lacks"))
+                (named.name, named.linkage == .Linker)
+            },
+            .TrapRoutine => (ctx.symbols.intern(TRAP_ROUTINE)?, false),
+        }
+        let at = base + r.offset as u64
+        pending.push(Pending { at, kind: r.kind, name, addend: r.addend, hidden })?
+    }
+    Ok()
+}
+
+/// The ELF object of `functions`, each a global symbol, and of the shared state words
+/// `states`, compiled for `machine`.
+pub fn program_object(ctx: &Ctx, functions: []Function, states: []Data, machine: &X86) Stop!List(
+    u8,
+) {
+    let alloc = ctx.alloc()
+    var obj = ObjectBuilder.init(alloc)
+    defer obj.deinit()
+    var names = Map(Sym, ObjSymbol).init(alloc)
+    defer names.deinit()
+    var pending = List(Pending).init(alloc)
+    defer pending.deinit()
+    for state in states { add_state(ctx, &mut obj, &mut names, state)? }
+    for f in functions {
+        add_function(ctx, &mut obj, &mut names, &mut pending, machine, f, .Global)?
+    }
+    resolve(ctx, &mut obj, &mut names, pending.as_slice())?
+    write_object(ctx, alloc, &obj, &Target.init(.X86_64Linux))
+}
+
+// A shared state word: zero-filled, weak and hidden, in the thread-local zero section for a
+// word of each thread.
+fn add_state(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    names: &mut Map(Sym, ObjSymbol),
+    state: Data,
+) Stop!void {
+    let (section, kind): (SectionKind, SymbolKind) = match state.storage {
+        .Thread => (.ThreadZero, .ThreadLocal),
+        .Process => (.Zero, .Object),
+    }
+    let size = state.size as u64
+    let offset = obj.reserve(ctx, section, size, size)?
+    let binding: Binding = if state.shared { .Weak } else { .Local }
+    let id = obj.add_symbol(ctx, SymbolDef {
+        name: ctx.symbols.text(state.name),
+        place: Some(Place { section, offset }),
+        size,
+        binding,
+        kind,
+        visibility: if state.shared { .Hidden } else { .Default },
+    })?
+    _ = names.insert(state.name, id)?
+    Ok()
+}
+
+// Records every relocation; a name the object does not define becomes a global undefined
+// symbol, for the C library.
+fn resolve(
+    ctx: &Ctx,
+    obj: &mut ObjectBuilder,
+    names: &mut Map(Sym, ObjSymbol),
+    pending: []Pending,
+) Stop!void {
+    for p in pending {
+        let id = match names.get(&p.name) {
+            Some(id) => *id,
+            None => {
+                let visibility: Visibility = if p.hidden { .Hidden } else { .Default }
+                let def = SymbolDef { name: ctx.symbols.text(p.name), visibility }
+                let id = obj.add_symbol(ctx, def)?
+                _ = names.insert(p.name, id)?
+                id
+            },
+        }
+        obj.add_reloc(ctx, .Code, RelocAt {
+            offset: p.at,
+            kind: p.kind,
+            to: .Symbol(id),
+            addend: p.addend
+        })?
+    }
+    Ok()
+}
+
+// `harness.run.K`: the call of run `run`'s entry, and the record of its results.
+fn run_function(ctx: &Ctx, fixture: &Fixture, run: &Run, conv: Conv, k: u32) Stop!Function {
+    var b = Builder.init(ctx, run_name(ctx, k)?, .C, .I64)
+    if fill_run(ctx, &mut b, fixture, run, conv) is Err(stop) {
+        b.discard()
+        return Err(stop)
+    }
+    b.finish()
+}
+
+fn fill_run(ctx: &Ctx, b: &mut Builder, fixture: &Fixture, run: &Run, conv: Conv) Stop!void {
+    let alloc = ctx.alloc()
+    let entry = b.symbol(run.entry, .Program)?
+    let out = b.symbol(ctx.symbols.intern(OUT_BUFFER)?, .Program)?
+    let start = b.block()?
+    b.begin(start)?
+    defer var args = List(PartReg).init(alloc)
+    var stack_bytes: u32 = 0
+    for arg in fixture.parts_of(run.args) {
+        let reg = value_reg(b, arg)?
+        args.push(PartReg { part: arg.part, reg })?
+        stack_bytes = stack_bytes.max(stack_end(arg.part))
+    }
+    defer var results = List(PartClass).init(alloc)
+    let wanted = match run.expected {
+        .Returns(span) => fixture.parts_of(span),
+        .Traps(_) | .Undefined(_) => &[],
+    }
+    for want in wanted {
+        results.push(PartClass { part: want.part, class: want.class })?
+        stack_bytes = stack_bytes.max(stack_end(want.part))
+    }
+    let info = CallInfo {
+        conv,
+        variadic: false,
+        stack_bytes: align_up(stack_bytes, SysV.STACK_ALIGN),
+    }
+    let regs = b.call(.Direct(entry), info, args.as_slice(), results.as_slice())?
+    if run.expected is .Returns(_) {
+        var payload: u32 = 0
+        for (index, want) in wanted.enumerate() {
+            let reg = regs.get(index.truncate(u32)) ?? return Err(ctx.bug("harness: a result"))
+            // The record's length is its first word, so result `index` is the word after it.
+            let at = Addr.at(.Symbol(out), word_offset(index.truncate(u32) + 1))
+            record_result(b, want, reg, at)?
+            payload += WORD
+        }
+        var leaving: ?(SymbolId, u32) = None
+        if run.leaving is Some(l) {
+            let len = fixture.bytes_of(l.bytes).len.truncate(u32)
+            leaving = Some((b.symbol(l.name, .Program)?, len))
+            payload += len
+        }
+        let total = b.iconst(.I64, payload as i64)?
+        b.store(.I64, Addr.at(.Symbol(out), 0), .Reg(total))?
+        write_bytes(ctx, b, out, 0, WORD * (wanted.len.truncate(u32) + 1))?
+        if leaving is Some((object, len)) { write_bytes(ctx, b, object, 0, len)? }
+    }
+    b.ret(&[])
+}
+
+// The register of an argument's value: a constant, or a data object's address.
+fn value_reg(b: &mut Builder, arg: PartValue) Stop!VReg {
+    match arg.value {
+        .Bits(bits) => if arg.class.is_float() {
+            b.fconst(arg.class, bits)
+        } else {
+            b.iconst(arg.class, signed_bits(bits, arg.class))
+        },
+        .Address(name, offset) => {
+            let symbol = b.symbol(name, .Program)?
+            b.addr(Addr.at(.Symbol(symbol), offset))
+        },
+    }
+}
+
+// `bits` of `class` as the signed number `iconst` takes.
+fn signed_bits(bits: u64, class: Class) i64 {
+    match class {
+        .I8 => bits.truncate(u8).bit_cast(i8) as i64,
+        .I16 => bits.truncate(u16).bit_cast(i16) as i64,
+        .I32 | .F32 => bits.truncate(u32).bit_cast(i32) as i64,
+        .I64 | .F64 => bits.bit_cast(i64),
+    }
+}
+
+// Past the last byte of a stack part, a word a part.
+fn stack_end(part: Part) u32 {
+    match part {
+        .Stack(offset) => offset + WORD,
+        .Int(_) | .Float(_) | .Sret => 0,
+    }
+}
+
+// Stores result `reg` at `at`: its bits, or for an expected address its distance from it.
+fn record_result(b: &mut Builder, want: PartValue, reg: VReg, at: Addr) Stop!void {
+    if want.value is .Address(name, offset) {
+        let symbol = b.symbol(name, .Program)?
+        let expected = b.addr(Addr.at(.Symbol(symbol), offset))?
+        let distance = b.binary(.Sub, reg, .Reg(expected))?
+        return b.store(.I64, at, .Reg(distance))
+    }
+    b.store(want.class, at, .Reg(reg))
+}
+
+// `write(1, &symbol + offset, len)`.
+fn write_bytes(ctx: &Ctx, b: &mut Builder, symbol: SymbolId, offset: i32, len: u32) Stop!void {
+    let write = b.symbol(ctx.symbols.intern("write")?, .Foreign)?
+    let fd = b.iconst(.I32, STDOUT)?
+    let from = b.addr(Addr.at(.Symbol(symbol), offset))?
+    let count = b.iconst(.I64, len as i64)?
+    let args = [
+        PartReg { part: .Int(0), reg: fd },
+        PartReg { part: .Int(1), reg: from },
+        PartReg { part: .Int(2), reg: count },
+    ]
+    _ = b.call(.Direct(write), CallInfo.plain(.C), &args, &[])?
+    Ok()
+}
+
+// `charmi.trap(message, length)`: a record of the message, then `_exit(101)`.
+fn trap_routine(ctx: &Ctx) Stop!Function {
+    var b = Builder.init(ctx, ctx.symbols.intern(TRAP_ROUTINE)?, .C, .I64)
+    if fill_trap(ctx, &mut b) is Err(stop) {
+        b.discard()
+        return Err(stop)
+    }
+    b.finish()
+}
+
+fn fill_trap(ctx: &Ctx, b: &mut Builder) Stop!void {
+    let out = b.symbol(ctx.symbols.intern(OUT_BUFFER)?, .Program)?
+    let write = b.symbol(ctx.symbols.intern("write")?, .Foreign)?
+    let start = b.block()?
+    b.begin(start)?
+    let message = b.param(.I64, .Int(0))?
+    let length = b.param(.I64, .Int(1))?
+    b.store(.I64, Addr.at(.Symbol(out), 0), .Reg(length))?
+    write_bytes(ctx, b, out, 0, WORD)?
+    let fd = b.iconst(.I32, STDOUT)?
+    let args = [
+        PartReg { part: .Int(0), reg: fd },
+        PartReg { part: .Int(1), reg: message },
+        PartReg { part: .Int(2), reg: length },
+    ]
+    _ = b.call(.Direct(write), CallInfo.plain(.C), &args, &[])?
+    exit_with(ctx, b, TRAP_STATUS)
+}
+
+// `_exit(status)`, which does not return.
+fn exit_with(ctx: &Ctx, b: &mut Builder, status: i64) Stop!void {
+    let exit = b.symbol(ctx.symbols.intern("_exit")?, .Foreign)?
+    let code = b.iconst(.I32, status)?
+    _ = b.call(.Direct(exit), CallInfo.plain(.C), &[PartReg { part: .Int(0), reg: code }], &[])?
+    b.unreachable()
+}
+
+// `main`: one child per live run, each waited for, its status written after the marker.
+fn main_function(ctx: &Ctx, live: u32) Stop!Function {
+    var b = Builder.init(ctx, ctx.symbols.intern("main")?, .C, .I64)
+    if fill_main(ctx, &mut b, live) is Err(stop) {
+        b.discard()
+        return Err(stop)
+    }
+    b.finish()
+}
+
+fn fill_main(ctx: &Ctx, b: &mut Builder, live: u32) Stop!void {
+    let alloc = ctx.alloc()
+    let int_bytes = Class.I32.bytes()
+    let status = b.slot(int_bytes, int_bytes)?
+    let child_pid = b.slot(int_bytes, int_bytes)?
+    defer var blocks = List(BlockId).init(alloc)
+    for _ in 0..live * BLOCKS_PER_RUN + 1 { blocks.push(b.block()?)? }
+    let fork = b.symbol(ctx.symbols.intern("fork")?, .Foreign)?
+    let wait = b.symbol(ctx.symbols.intern("waitpid")?, .Foreign)?
+    let out = b.symbol(ctx.symbols.intern(OUT_BUFFER)?, .Program)?
+    for k in 0..live {
+        let at = (BLOCKS_PER_RUN * k) as usize
+        let (start, child, parent) = (
+            block_at(&blocks, at),
+            block_at(&blocks, at + 1),
+            block_at(&blocks, at + 2),
+        )
+        b.begin(start)?
+        if k == 0 { forbid_core_dumps(ctx, b)? }
+        let pid_part = [PartClass { part: .Int(0), class: .I32 }]
+        let regs = b.call(.Direct(fork), CallInfo.plain(.C), &[], &pid_part)?
+        let pid = regs.get(0) ?? return Err(ctx.bug("harness: fork's result"))
+        b.store(.I32, Addr.at(.Slot(child_pid), 0), .Reg(pid))?
+        b.cmp_branch(.Eq, pid, .Imm(0), child, parent)?
+        b.begin(child)?
+        let run = b.symbol(run_name(ctx, k)?, .Program)?
+        _ = b.call(.Direct(run), CallInfo.plain(.C), &[], &[])?
+        exit_with(ctx, b, 0)?
+        b.begin(parent)?
+        wait_for(ctx, b, wait, child_pid, status, out)?
+        b.jump(block_at(&blocks, at + BLOCKS_PER_RUN as usize))?
+    }
+    b.begin(block_at(&blocks, (BLOCKS_PER_RUN * live) as usize))?
+    let zero = b.iconst(.I32, 0)?
+    b.ret(&[PartReg { part: .Int(0), reg: zero }])
+}
+
+fn block_at(blocks: &List(BlockId), at: usize) BlockId {
+    *(blocks.get(at) ?? fatal_bug("backend.x86_64.harness: no `BlockId` has this number"))
+}
+
+// `prctl(PR_SET_DUMPABLE, 0)`: a run the processor stops leaves no core dump, so the host's crash
+// handler (a pipe in `core_pattern`, which `RLIMIT_CORE` does not stop) is not started per run.
+fn forbid_core_dumps(ctx: &Ctx, b: &mut Builder) Stop!void {
+    let prctl = b.symbol(ctx.symbols.intern("prctl")?, .Foreign)?
+    let option = b.iconst(.I32, PR_SET_DUMPABLE)?
+    let zero = b.iconst(.I64, 0)?
+    let args = [
+        PartReg { part: .Int(0), reg: option },
+        PartReg { part: .Int(1), reg: zero },
+        PartReg { part: .Int(2), reg: zero },
+        PartReg { part: .Int(3), reg: zero },
+        PartReg { part: .Int(4), reg: zero },
+    ]
+    _ = b.call(.Direct(prctl), CallInfo.plain(.C), &args, &[])?
+    Ok()
+}
+
+// The name of `harness.run.K`.
+fn run_name(ctx: &Ctx, k: u32) Stop!Sym {
+    var name = List(u8).init(ctx.alloc())
+    defer name.deinit()
+    name.extend_from_slice("harness.run.")?
+    push_decimal(&mut name, k as u64)?
+    ctx.symbols.intern(name.as_slice())
+}
+
+// `waitpid(pid, &status, 0)`, then the marker and the status written.
+fn wait_for(
+    ctx: &Ctx,
+    b: &mut Builder,
+    wait: SymbolId,
+    child_pid: SlotId,
+    status: SlotId,
+    out: SymbolId,
+) Stop!void {
+    let pid = b.load(.I32, .I32, .Zero, Addr.at(.Slot(child_pid), 0))?
+    let into = b.addr(Addr.at(.Slot(status), 0))?
+    let options = b.iconst(.I32, 0)?
+    let args = [
+        PartReg { part: .Int(0), reg: pid },
+        PartReg { part: .Int(1), reg: into },
+        PartReg { part: .Int(2), reg: options },
+    ]
+    _ = b.call(.Direct(wait), CallInfo.plain(.C), &args, &[])?
+    let marker = b.iconst(.I64, -1)?
+    b.store(.I64, Addr.at(.Symbol(out), 0), .Reg(marker))?
+    let word = b.load(.I64, .I32, .Zero, Addr.at(.Slot(status), 0))?
+    b.store(.I64, Addr.at(.Symbol(out), word_offset(1)), .Reg(word))?
+    write_bytes(ctx, b, out, 0, 2 * WORD)
+}
+
+// The offset of word `index` of the record buffer.
+fn word_offset(index: u32) i32 { (WORD * index).bit_cast(i32) }
+
+/// One run's records in the output, read by `read_records`.
+pub const Record = struct {
+    /// The payloads its child wrote (one, or none when it was stopped), as a range of the output.
+    pub payload: ?(usize, usize),
+    /// The child's wait status.
+    pub status: u32,
+}
+
+/// The records of `count` live runs in `output`; `None` when the output is cut short.
+pub fn read_records(output: []u8, count: usize, into: &mut List(Record)) Stop!bool {
+    var at: usize = 0
+    for _ in 0..count {
+        var payload: ?(usize, usize) = None
+        while true {
+            let word = read_u64(output, at) ?? return Ok(false)
+            at += WORD as usize
+            if word == MARKER { break }
+            let len = usize.try_from(word) ?? return Ok(false)
+            if at + len > output.len { return Ok(false) }
+            payload = Some((at, at + len))
+            at += len
+        }
+        let status = read_u64(output, at) ?? return Ok(false)
+        at += WORD as usize
+        into.push(Record { payload, status: status.truncate(u32) })?
+    }
+    Ok(at == output.len)
+}
+
+/// The little-endian word at `at` of `bytes`.
+pub fn read_u64(bytes: []u8, at: usize) ?u64 {
+    var word = [0u8] ** u64.size
+    for i in 0..u64.size { word[i] = *(bytes.get(at + i) ?? return None) }
+    Some(math.from_le_bytes(u64, word))
+}
+
+// The signals that stop a process: an arithmetic fault, an illegal instruction, a fault of
+// memory.
+const SIGFPE: u32 = 8
+const SIGILL: u32 = 4
+const SIGSEGV: u32 = 11
+
+/// What the runs of one fixture made on the processor.
+pub const Outcome = struct {
+    /// The runs of the fixture.
+    pub runs: usize,
+    /// Those not made (`Plan.Skipped`).
+    pub skipped: usize,
+    /// Those that ended another way than the fixture says; each is reported on standard error.
+    pub wrong: usize,
+}
+
+/// Builds the fixture `text` for `machine` as one object (`harness_object`), links it statically
+/// against LLVM-libc with `link` in `dir` (as `NAME.o` and `NAME.exe`), runs it once, and compares
+/// each live run's record with what the fixture expects.  A shared runner for every suite whose
+/// cases are LIR fixtures, as LLVM's `lit` is for its tests.
+pub fn run_fixture_natively(
+    env: &Env,
+    alloc: Allocator,
+    dir: &TempDir,
+    link: &StaticLink,
+    name: []u8,
+    text: []u8,
+    machine: &X86,
+) !Outcome {
+    var plans = List(Plan).init(alloc)
+    defer plans.deinit()
+    defer let bytes = object_bytes(alloc, text, machine, &mut plans)?
+    defer let output = link_and_run(env, alloc, dir, link, name, bytes.as_slice())?
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let read = fixture_of(&kit, &ctx, text)
+    defer let fixture = TestCtx.result(Fixture, ctx, read)?
+    compare(env, alloc, name, &fixture, plans.as_slice(), output.as_slice())
+}
+
+/// The object of the fixture `text` for `machine`, made in a fresh job and symbol table; the
+/// plans of its runs go to `plans`.
+pub fn object_bytes(alloc: Allocator, text: []u8, machine: &X86, plans: &mut List(Plan)) !List(u8) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let made = object_of(&kit, &ctx, text, machine, plans)
+    defer let bytes = TestCtx.result(List(u8), ctx, made)?
+    Ok(List(u8).from_slice(alloc, bytes.as_slice())?)
+}
+
+/// The fixture read from `text`; a refused one is a bug.
+pub fn fixture_of(kit: &Kit, ctx: &Ctx, text: []u8) Stop!Fixture {
+    var failure: ?Failure = None
+    read_or_say(kit, ctx, text, &mut failure)
+}
+
+/// The fixture read from `text`; why it is refused into `failure`, and a bug.
+pub fn read_or_say(kit: &Kit, ctx: &Ctx, text: []u8, failure: &mut ?Failure) Stop!Fixture {
+    let read = read_fixture(ctx, &kit.pool, &kit.decls, text, failure)?
+    let Some(fixture) = read else { return Err(ctx.bug("test: the fixture is refused")) }
+    Ok(fixture)
+}
+
+// The ELF object of the fixture in `text` for `machine`.
+fn object_of(kit: &Kit, ctx: &Ctx, text: []u8, machine: &X86, plans: &mut List(Plan)) Stop!List(
+    u8,
+) {
+    let fixture = fixture_of(kit, ctx, text)?
+    defer fixture.deinit()
+    var built = harness_functions(ctx, &fixture, plans)?
+    defer built.deinit()
+    let bytes = harness_object(ctx, &fixture, &built, machine)?
+    defer bytes.deinit()
+    Ok(List(u8).from_slice(ctx.alloc(), bytes.as_slice())?)
+}
+
+// Writes `NAME.o`, links `NAME.exe` and runs it; its standard output.
+fn link_and_run(
+    env: &Env,
+    alloc: Allocator,
+    dir: &TempDir,
+    link: &StaticLink,
+    name: []u8,
+    object: []u8,
+) !List(u8) {
+    defer let obj = joined(alloc, &[name, ".o"])?
+    defer let exe = joined(alloc, &[name, ".exe"])?
+    defer let obj_path = dir.join(alloc, obj.as_slice())?
+    defer let exe_path = dir.join(alloc, exe.as_slice())?
+    env.fs().write_file(obj_path.as_slice(), object)?
+    let c = &link.libc
+    let argv = [
+        link.lld.as_slice(),
+        "-static",
+        "-o",
+        exe_path.as_slice(),
+        c.crt1.as_slice(),
+        c.crti.as_slice(),
+        obj_path.as_slice(),
+        c.libc.as_slice(),
+        c.libm.as_slice(),
+        c.builtins.as_slice(),
+        c.crtn.as_slice(),
+    ]
+    defer let linked = env.spawner().output(alloc, &Command.init(&argv))?
+    if not linked.status.success() or linked.stderr.len() > 0 {
+        env.eprintln("ld.lld refused {}: {}", obj.as_slice(), linked.stderr.as_slice())
+        return Err(testing.fail("the object does not link"))
+    }
+    defer let ran = env.spawner().output(alloc, &Command.init(&[exe_path.as_slice()]))?
+    if not ran.status.success() {
+        env.eprintln("{} failed: {:?} {}", exe.as_slice(), ran.status, ran.stderr.as_slice())
+        return Err(testing.fail("the harness did not finish"))
+    }
+    Ok(List(u8).from_slice(alloc, ran.stdout.as_slice())?)
+}
+
+// Compares each live run's record with what the fixture expects.
+fn compare(
+    env: &Env,
+    alloc: Allocator,
+    name: []u8,
+    fixture: &Fixture,
+    plans: []Plan,
+    output: []u8,
+) !Outcome {
+    var live: usize = 0
+    for plan in plans { if plan == .Live { live += 1 } }
+    var records = List(Record).init(alloc)
+    defer records.deinit()
+    if not read_records(output, live, &mut records)? {
+        env.eprintln("{}: the output of {} bytes is cut short", name, output.len)
+        return Err(testing.fail("the harness's output is not whole"))
+    }
+    var outcome = Outcome { runs: plans.len, skipped: plans.len - live, wrong: 0 }
+    var at: usize = 0
+    for (index, run) in fixture.runs().enumerate() {
+        if *(plans.get(index) ?? &Plan.Skipped) == .Skipped { continue }
+        let record = *(records.get(at) ?? continue)
+        at += 1
+        if not as_expected(fixture, &run, record, output) {
+            outcome.wrong += 1
+            env.eprintln("{}: run {} ended with status {}", name, index + 1, record.status)
+        }
+    }
+    Ok(outcome)
+}
+
+// True when `record` is how `run` must end.
+fn as_expected(fixture: &Fixture, run: &Run, record: Record, output: []u8) bool {
+    let payload = match record.payload {
+        Some((start, end)) => output.slice(start, end) ?? &[],
+        None => &[],
+    }
+    match run.expected {
+        .Returns(span) => exited(record.status) == Some(0) and
+            returned(fixture, fixture.parts_of(span), run, payload),
+        .Traps(span) => exited(record.status) == Some(TRAP_STATUS.truncate(u32)) and
+            payload == fixture.bytes_of(span),
+        .Undefined(fault) => record.payload is None and
+            signal(record.status) == Some(signal_of(fault)),
+    }
+}
+
+// True when `payload` holds the results `wanted` (8 bytes each) and the bytes `run` leaves.
+fn returned(fixture: &Fixture, wanted: []PartValue, run: &Run, payload: []u8) bool {
+    for (k, want) in wanted.enumerate() {
+        let got = read_u64(payload, 8 * k) ?? return false
+        let ok = match want.value {
+            .Bits(bits) => got & want.class.mask() == bits & want.class.mask(),
+            .Address(_, _) => got == 0,
+        }
+        if not ok { return false }
+    }
+    let rest = payload.slice(8 * wanted.len, payload.len) ?? return false
+    match run.leaving {
+        Some(leaving) => rest == fixture.bytes_of(leaving.bytes),
+        None => rest.len == 0,
+    }
+}
+
+// The exit status of a process that exited, from its wait status.
+fn exited(status: u32) ?u32 {
+    if status & 0x7F != 0 { return None }
+    Some((status >> 8) & 0xFF)
+}
+
+// The signal that stopped a process, from its wait status.
+fn signal(status: u32) ?u32 {
+    let number = status & 0x7F
+    if number == 0 or number == 0x7F { return None }
+    Some(number)
+}
+
+// The signal a processor stops a program by for `fault`; 0 for a fault no processor shows.
+fn signal_of(fault: Fault) u32 {
+    match fault {
+        .DivisionByZero | .DivisionOverflow => SIGFPE,
+        .Unreachable => SIGILL,
+        .OutOfBounds | .StackOverflow => SIGSEGV,
+        .ConversionOutOfRange | .Overlap | .Misaligned | .MissingPart | .MissingResult => 0,
+        .BadCallee | .UnknownSymbol | .BadContext | .Invalid | .StepLimit => 0,
+        .MachineOnly => 0,
+    }
+}
+
+test "a run is skipped when no processor shows its fault" {
+    let span = Span { start: 0, len: 0 }
+    expect Plan.for_run(.Returns(span), true) == Plan.Live
+    expect Plan.for_run(.Undefined(.DivisionByZero), true) == Plan.Live
+    expect Plan.for_run(.Undefined(.StepLimit), true) == Plan.Skipped
+    expect Plan.for_run(.Returns(span), false) == Plan.Skipped
+}
+
+test "records are read back in order" (alloc: Allocator) {
+    var bytes = List(u8).init(alloc)
+    defer bytes.deinit()
+    for word in [3u64] { bytes.push_le(u64, word)? }
+    bytes.extend_from_slice("abc")?
+    for word in [MARKER, 0u64, MARKER, 139u64] { bytes.push_le(u64, word)? }
+    var records = List(Record).init(alloc)
+    defer records.deinit()
+    expect read_records(bytes.as_slice(), 2, &mut records)?
+    expect records.len() == 2
+    let first = records.get(0) ?? return Err(testing.fail("no first record"))
+    expect first.payload == Some((8usize, 11usize)) and first.status == 0
+    let second = records.get(1) ?? return Err(testing.fail("no second record"))
+    expect second.payload is None and second.status == 139
+}

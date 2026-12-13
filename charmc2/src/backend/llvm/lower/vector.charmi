@@ -1,0 +1,244 @@
+// backend.llvm.lower.vector: the `vec.*` operations on LLVM vectors.
+//
+// Exports, each imported by name (`import backend.llvm.lower.vector.vector_op`): `vector_op`.
+//
+// A vector is an LLVM vector of its lanes' register type; a mask is a vector of `i1`.  An array
+// of `bool` keeps a byte per lane, so a mask is truncated from or extended to bytes there.  A
+// lane index is checked against the lane count unless proven.
+
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.arith.fit_int
+import backend.llvm.lower.arith.scalar_kind
+import backend.llvm.lower.arith.splat_value
+import backend.llvm.lower.inst.put
+import backend.llvm.lower.intrinsics.arg
+import backend.llvm.lower.intrinsics.arg_type
+import backend.llvm.lower.intrinsics.llvm
+import backend.llvm.lower.intrinsics.result
+import backend.llvm.lower.place.address
+import backend.llvm.lower.place.check
+import backend.llvm.lower.place.operand
+import backend.llvm.lower.place.place_type
+import backend.llvm.lower.place.proof_of
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.Intrinsic
+import types.key.TypeId
+
+// The bits of -0.0 and 1.0, the starting values of an ordered float sum and product.
+const NEG_ZERO_F32: u64 = 0x8000_0000
+const NEG_ZERO_F64: u64 = 0x8000_0000_0000_0000
+const ONE_F32: u64 = 0x3f80_0000
+const ONE_F64: u64 = 0x3ff0_0000_0000_0000
+
+/// Lowers the vector operation `i`.
+pub fn vector_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    match i.op {
+        .VecSplat => splat(l, ctx, x, i),
+        .VecFromArray => from_array(l, ctx, x, i),
+        .VecToArray => to_array(l, ctx, x, i),
+        .VecLane | .VecWithLane => lane(l, ctx, x, i),
+        .VecSelect => {
+            let m = arg(l, ctx, x, i, 0)?
+            let a = arg(l, ctx, x, i, 1)?
+            let b = arg(l, ctx, x, i, 2)?
+            let v = l.b.select(ctx, &mut l.m, m, a, b)?
+            result(l, ctx, x, i, v)
+        },
+        .VecAll | .VecAny => {
+            let m = arg(l, ctx, x, i, 0)?
+            let t = l.b.type_of(ctx, &mut l.m, m)?
+            let i1 = l.int(ctx, 1)?
+            let v = llvm(
+                l,
+                ctx,
+                if i.op == .VecAll { "vector.reduce.and" } else { "vector.reduce.or" },
+                t,
+                i1,
+                &[m],
+            )?
+            result(l, ctx, x, i, v)
+        },
+        .VecCount | .VecToBits => bits(l, ctx, x, i),
+        .VecShuffle => shuffle(l, ctx, x, i),
+        .VecLoad => {
+            let p = arg(l, ctx, x, i, 0)?
+            let t = dst_reg(l, ctx, x, i)?
+            let v = l.b.load(ctx, t, p, 1, .NotAtomic)?
+            result(l, ctx, x, i, v)
+        },
+        .VecStore => {
+            let p = arg(l, ctx, x, i, 0)?
+            let v = arg(l, ctx, x, i, 1)?
+            l.b.store(ctx, p, v, 1, .NotAtomic)
+        },
+        _ => reduce(l, ctx, x, i),
+    }
+}
+
+// The register type of the destination of `i`.
+fn dst_reg(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!Ty {
+    let dst = i.dst ?? return Err(ctx.bug("llvm lower: a vector operation without its destination"))
+    let .Reg(t) = l.form(ctx, x, place_type(ctx, x, dst)?)? else {
+        return Err(ctx.bug("llvm lower: a vector in memory"))
+    }
+    Ok(t)
+}
+
+// The lane count and lane type of the vector type `t`.
+fn lanes_of(ctx: &Ctx, l: &Lower, t: Ty) Stop!(u32, Ty) {
+    match l.m.type_view(ctx, t)? {
+        .Vector(n, e) => Ok((n, e)),
+        _ => Err(ctx.bug("llvm lower: a vector operation on no vector")),
+    }
+}
+
+fn splat(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let v = arg(l, ctx, x, i, 0)?
+    let t = dst_reg(l, ctx, x, i)?
+    let (n, _) = lanes_of(ctx, l, t)?
+    let all = splat_value(l, ctx, n, v)?
+    result(l, ctx, x, i, all)
+}
+
+// True when the lanes of the vector type `ty` are `bool`.
+fn is_mask(ctx: &Ctx, x: &In, ty: TypeId) Stop!bool {
+    Ok(scalar_kind(ctx, x, ty)? is .Int(1, false))
+}
+
+fn from_array(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let .Mem(at) = operand(
+        l,
+        ctx,
+        x,
+        i.args.get(0) ?? return Err(ctx.bug("llvm lower: no array")),
+    )? else { return Err(ctx.bug("llvm lower: an array in a register")) }
+    let t = dst_reg(l, ctx, x, i)?
+    let (n, _) = lanes_of(ctx, l, t)?
+    let ty = place_type(ctx, x, i.dst ?? return Err(ctx.bug("llvm lower: no destination")))?
+    if not is_mask(ctx, x, ty)? {
+        let v = l.b.load(ctx, t, at, 1, .NotAtomic)?
+        return result(l, ctx, x, i, v)
+    }
+    let i8 = l.int(ctx, 8)?
+    let bytes_ty = l.m.vector(ctx, n, i8)?
+    let bytes = l.b.load(ctx, bytes_ty, at, 1, .NotAtomic)?
+    let v = l.b.cast(ctx, .Trunc, bytes, t)?
+    result(l, ctx, x, i, v)
+}
+
+fn to_array(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let v = arg(l, ctx, x, i, 0)?
+    let ty = arg_type(ctx, x, i, 0)?
+    let Some(dst) = i.dst else { return Ok() }
+    let (at, _) = address(l, ctx, x, dst)?
+    if not is_mask(ctx, x, ty)? { return l.b.store(ctx, at, v, 1, .NotAtomic) }
+    let t = l.b.type_of(ctx, &mut l.m, v)?
+    let (n, _) = lanes_of(ctx, l, t)?
+    let i8 = l.int(ctx, 8)?
+    let bytes_ty = l.m.vector(ctx, n, i8)?
+    let bytes = l.b.cast(ctx, .ZExt, v, bytes_ty)?
+    l.b.store(ctx, at, bytes, 1, .NotAtomic)
+}
+
+// `vec.lane(v, k)` and `vec.with_lane(v, k, e)`, `k` checked against the lane count.
+fn lane(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let v = arg(l, ctx, x, i, 0)?
+    let k = arg(l, ctx, x, i, 1)?
+    let t = l.b.type_of(ctx, &mut l.m, v)?
+    let (n, _) = lanes_of(ctx, l, t)?
+    if proof_of(l, x, .Index, None, 0) != .Proven {
+        let kt = l.b.type_of(ctx, &mut l.m, k)?
+        let count = l.const_int(ctx, kt, n as u128)?
+        let ok = l.b.cmp(ctx, &mut l.m, .Ult, k, count)?
+        check(l, ctx, ok, .Index)?
+    }
+    let r = if i.op == .VecLane {
+        l.b.extract_element(ctx, &mut l.m, v, k)?
+    } else {
+        let e = arg(l, ctx, x, i, 2)?
+        l.b.insert_element(ctx, &mut l.m, v, e, k)?
+    }
+    result(l, ctx, x, i, r)
+}
+
+// `vec.count(m)` and `vec.to_bits(m)`: the mask's lanes as the bits of an integer.
+fn bits(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let m = arg(l, ctx, x, i, 0)?
+    let t = l.b.type_of(ctx, &mut l.m, m)?
+    let (n, _) = lanes_of(ctx, l, t)?
+    let word = l.int(ctx, n)?
+    let packed = l.b.cast(ctx, .BitCast, m, word)?
+    let v = if i.op == .VecCount { llvm(l, ctx, "ctpop", word, word, &[packed])? } else { packed }
+    let want = dst_reg(l, ctx, x, i)?
+    let fitted = fit_int(l, ctx, v, want)?
+    let Some(dst) = i.dst else { return Ok() }
+    put(l, ctx, x, dst, .Reg(fitted))
+}
+
+// `vec.shuffle(a, b, const [K]u32)`.
+fn shuffle(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let a = arg(l, ctx, x, i, 0)?
+    let b = arg(l, ctx, x, i, 1)?
+    let .Const(order) = *(i.args.get(2)
+        ?? return Err(ctx.bug("llvm lower: a shuffle without its lanes"))) else {
+        return Err(ctx.bug("llvm lower: a shuffle whose lanes are no constant"))
+    }
+    let .Aggregate(lanes) = x.s.types.pool.value_key(order) else {
+        return Err(ctx.bug("llvm lower: a shuffle whose lanes are no array"))
+    }
+    let i32 = l.int(ctx, 32)?
+    defer var picks = List(Value).init(ctx.alloc())
+    for v in lanes.elems {
+        let .Int(k) = x.s.types.pool.value_key(v) else {
+            return Err(ctx.bug("llvm lower: a shuffle lane that is no integer"))
+        }
+        picks.push(l.const_int(ctx, i32, k.bits)?)?
+    }
+    let mask_ty = l.m.vector(ctx, picks.len().truncate(u32), i32)?
+    let mask = Value.Const(l.m.aggregate(ctx, mask_ty, picks.as_slice())?)
+    let v = l.b.shuffle(ctx, &mut l.m, a, b, mask)?
+    result(l, ctx, x, i, v)
+}
+
+// The reductions to one lane.
+fn reduce(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let v = arg(l, ctx, x, i, 0)?
+    let t = l.b.type_of(ctx, &mut l.m, v)?
+    let (_, e) = lanes_of(ctx, l, t)?
+    let signed = scalar_kind(ctx, x, arg_type(ctx, x, i, 0)?)? is .Int(_, true)
+    let r = match i.op {
+        .VecReduceAdd | .VecReduceMul => ordered(l, ctx, i.op == .VecReduceAdd, v, t, e)?,
+        _ => {
+            let name = match i.op {
+                .VecReduceAddWrapping => "vector.reduce.add",
+                .VecReduceMulWrapping => "vector.reduce.mul",
+                .VecReduceMin => if signed { "vector.reduce.smin" } else { "vector.reduce.umin" },
+                .VecReduceMax => if signed { "vector.reduce.smax" } else { "vector.reduce.umax" },
+                .VecReduceAnd => "vector.reduce.and",
+                .VecReduceOr => "vector.reduce.or",
+                .VecReduceXor => "vector.reduce.xor",
+                .VecReduceMinimum => "vector.reduce.fminimum",
+                _ => "vector.reduce.fmaximum",
+            }
+            llvm(l, ctx, name, t, e, &[v])?
+        },
+    }
+    result(l, ctx, x, i, r)
+}
+
+// The sum or product of the float lanes of `v` in lane order.
+fn ordered(l: &mut Lower, ctx: &Ctx, add: bool, v: Value, t: Ty, e: Ty) Stop!Value {
+    let double = l.m.type_view(ctx, e)? is .Double
+    let start = match (add, double) {
+        (true, true) => NEG_ZERO_F64,
+        (true, false) => NEG_ZERO_F32,
+        (false, true) => ONE_F64,
+        (false, false) => ONE_F32,
+    }
+    let s = Value.Const(l.m.const_float(ctx, e, start)?)
+    llvm(l, ctx, if add { "vector.reduce.fadd" } else { "vector.reduce.fmul" }, t, e, &[s, v])
+}

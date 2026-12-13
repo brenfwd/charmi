@@ -1,0 +1,122 @@
+// backend.link.args: a plan's words as the arguments of a linker: lld's, or a C compiler driver's.
+//
+// Exports, each imported by name (`import backend.link.args.lld_args`): `lld_args`, `cc_args`,
+// `Args`.
+//
+// lld reads the plan's words as they are, each path under its root's directory.  A C compiler
+// driver (`CHARMI_LINKER=cc`: `$CC`, `zig cc`, `clang` or `cc`, chosen by the driver) is told the
+// kind of executable with its own options (`-static-pie -nostdlib -nostartfiles` and the like, as
+// specification 8.3 names them: the plan already lists the start-up objects and the C library)
+// and is given every linker option behind `-Wl,` (an option and its values joined by commas), as
+// Go's external link mode hands its objects and options to the host C compiler.
+
+import backend.link.plan.Kind
+import backend.link.plan.Plan
+import backend.link.plan.Role
+import backend.link.plan.Roots
+import base.stop.Stop
+
+/// The arguments of one linker command.  Linear: `deinit` frees them.
+pub const Args = linear struct {
+    bytes: List(u8),
+    // Where each argument ends in `bytes`.
+    ends: List(usize),
+
+    fn init(alloc: Allocator) Args {
+        Args { bytes: List(u8).init(alloc), ends: List(usize).init(alloc) }
+    }
+
+    /// Frees the arguments.
+    pub fn deinit(self: Args) void {
+        let Args { bytes, ends } = self
+        bytes.deinit()
+        ends.deinit()
+    }
+
+    /// The number of arguments.
+    pub fn len(self: &Args) usize { self.ends.len() }
+
+    /// The argument at `index`.
+    pub fn get(self: &Args, index: usize) ?[]u8 {
+        let end = *(self.ends.as_slice().get(index) ?? return None)
+        let start = if index == 0 {
+            0
+        } else {
+            *(self.ends.as_slice().get(index - 1) ?? return None)
+        }
+        self.bytes.as_slice().slice(start, end)
+    }
+
+    /// Every argument, as slices of this value, appended to `out`.
+    pub fn slices(self: &Args, out: &mut List([]u8)) Stop!void {
+        for i in 0..self.len() { out.push(self.get(i) ?? return Err(.Bug))? }
+        Ok()
+    }
+
+    // Ends the argument written since the last one.
+    fn end(self: &mut Args) Stop!void { Ok(self.ends.push(self.bytes.len())?) }
+
+    fn push(self: &mut Args, text: []u8) Stop!void {
+        self.bytes.extend_from_slice(text)?
+        self.end()
+    }
+}
+
+/// The arguments of lld for `plan` (without the program name, which says the flavor:
+/// `plan.kind.linker()`), each path under its directory in `roots`.
+pub fn lld_args(alloc: Allocator, plan: &Plan, roots: &Roots) Stop!Args {
+    var args = Args.init(alloc)
+    errdefer args.deinit()
+    for w in plan.words() {
+        plan.render(&w, Some(roots), &mut args.bytes)?
+        args.end()?
+    }
+    Ok(args)
+}
+
+/// The command of a C compiler driver for `plan`: `driver` (its program and the words that
+/// choose its target), the driver's options for the kind of executable, then the plan's words,
+/// a linker option behind `-Wl,`.
+pub fn cc_args(alloc: Allocator, plan: &Plan, roots: &Roots, driver: [][]u8) Stop!Args {
+    var args = Args.init(alloc)
+    errdefer args.deinit()
+    for word in driver { args.push(word)? }
+    for option in driver_options(plan.kind) { args.push(option)? }
+    let words = plan.words()
+    var i: usize = 0
+    while i < words.len {
+        let w = words.get(i) ?? return Err(.Bug)
+        i += 1
+        if w.role != .Option {
+            plan.render(w, Some(roots), &mut args.bytes)?
+            args.end()?
+            continue
+        }
+        // `-o` is the driver's own option; every other goes to the linker with its values.
+        let driver_own = plan.text_of(w) == "-o"
+        if not driver_own { args.bytes.extend_from_slice("-Wl,")? }
+        plan.render(w, Some(roots), &mut args.bytes)?
+        while words.get(i) is Some(value) and value.role == Role.Value {
+            if driver_own {
+                args.end()?
+            } else {
+                args.bytes.push(b',')?
+            }
+            plan.render(value, Some(roots), &mut args.bytes)?
+            i += 1
+        }
+        args.end()?
+    }
+    Ok(args)
+}
+
+// The driver's options that select the kind of executable without its own start-up files and
+// libraries, which the plan lists.
+fn driver_options(kind: Kind) [][]u8 {
+    match kind {
+        .StaticPie => &["-static-pie", "-nostdlib", "-nostartfiles"],
+        .StaticExec => &["-static", "-nostdlib", "-nostartfiles"],
+        .MachOExec => &["-nostdlib"],
+        .WasmCommand => &["-nostdlib", "-nostartfiles"],
+    }
+}

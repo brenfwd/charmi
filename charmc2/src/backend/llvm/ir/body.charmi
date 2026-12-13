@@ -1,0 +1,312 @@
+// backend.llvm.ir.body: the instructions of one function and their blocks.
+//
+// Exports, each imported by name (`import backend.llvm.ir.body.Body`): `Body`, `Inst`, `Op`,
+// `BinOp`, `CastOp`, `Pred`, `Ordering`, `RmwOp`, `Flags`, `Block`, `Remap`.
+//
+// An instruction is one fixed record; its operands are a run of `Value`s and the blocks a
+// terminator names a run of `Label`s.  Blocks are numbered in the order they are begun, which is
+// their order in the function; a branch names a block by its `Label` before that.  `order` lists
+// the instructions as they are written, block after block, each block ending in its terminator;
+// every `alloca` is at the start of the entry block, wherever it was made.
+//
+// The enumerations carry LLVM's bitcode numbers, so the writer copies them.
+
+import backend.llvm.ir.ids.AttrsId
+import backend.llvm.ir.ids.ConstId
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Label
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.ids.id_of
+import base.stop.fatal_bug
+
+/// What an instruction does.  The fields of `Inst` each kind uses are listed with it.
+pub const Op = enum(u8) {
+    /// `alloca extra-type, i32 OP0, align 2^sub`; result `ptr`.
+    Alloca,
+    /// `load ty, ptr OP0, align 2^sub`; `flags` the ordering for an atomic load.
+    Load,
+    /// `store OP1, ptr OP0, align 2^sub`; `flags` the ordering for an atomic store.
+    Store,
+    /// `getelementptr [inbounds] extra-type, ptr OP0, OPS..`; `flags` 1 for `inbounds`.
+    Gep,
+    /// `sub` a `BinOp` of OP0 and OP1; `flags` its `Flags`.
+    Binary,
+    /// `fneg OP0`.
+    FNeg,
+    /// `icmp` or `fcmp` with `sub` a `Pred`, of OP0 and OP1.
+    Cmp,
+    /// `sub` a `CastOp` of OP0 to `ty`.
+    Cast,
+    /// `select OP0, OP1, OP2`.
+    Select,
+    /// A call of OP0 with OPS.. as arguments, of the function type `extra`; `aux` the attribute
+    /// list plus 1 (0: none).
+    Call,
+    /// `extractelement OP0, OP1`.
+    ExtractElement,
+    /// `insertelement OP0, OP1, OP2`.
+    InsertElement,
+    /// `shufflevector OP0, OP1, OP2` (a constant mask).
+    Shuffle,
+    /// `extractvalue OP0, extra`.
+    ExtractValue,
+    /// `insertvalue OP0, OP1, extra`.
+    InsertValue,
+    /// `atomicrmw sub OP0, OP1`, ordering `flags`, align `2^aux`.
+    AtomicRmw,
+    /// `cmpxchg OP0, OP1, OP2`: `flags` the success ordering, `aux` the failure ordering, bit 8
+    /// of `aux` weak; align `2^sub`.  Result `{ T, i1 }`.
+    CmpXchg,
+    /// `fence`, ordering `flags`.
+    Fence,
+    /// `freeze OP0`.
+    Freeze,
+    /// `ret` with OP0 when there is one.
+    Ret,
+    /// `br` to target 0.
+    Br,
+    /// `br OP0`, to target 0 when true, target 1 when false.
+    CondBr,
+    /// `switch OP0`: the default is target 0; case `i` is the constant OP(i + 1) to target
+    /// i + 1.
+    Switch,
+    Unreachable,
+}
+
+/// A binary operation, by LLVM's bitcode number; on floats `Add`, `Sub`, `Mul`, `SDiv` and
+/// `SRem` are `fadd`, `fsub`, `fmul`, `fdiv` and `frem`.
+pub const BinOp = enum(u8) {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    UDiv = 3,
+    SDiv = 4,
+    URem = 5,
+    SRem = 6,
+    Shl = 7,
+    LShr = 8,
+    AShr = 9,
+    And = 10,
+    Or = 11,
+    Xor = 12,
+}
+
+/// The flags of a binary operation, as LLVM writes them: `nuw` and `nsw` of `add`, `sub`, `mul`
+/// and `shl`, `exact` of the divisions and right shifts.
+pub const Flags = struct {
+    pub const NONE: u16 = 0
+    pub const NUW: u16 = 1
+    pub const NSW: u16 = 2
+    pub const EXACT: u16 = 1
+}
+
+/// A conversion, by LLVM's bitcode number.
+pub const CastOp = enum(u8) {
+    Trunc = 0,
+    ZExt = 1,
+    SExt = 2,
+    FpToUi = 3,
+    FpToSi = 4,
+    UiToFp = 5,
+    SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
+    PtrToInt = 9,
+    IntToPtr = 10,
+    BitCast = 11,
+}
+
+/// A comparison, by LLVM's bitcode number: the float predicates below 16, the integer ones
+/// from 32.
+pub const Pred = enum(u8) {
+    FFalse = 0,
+    FOeq = 1,
+    FOgt = 2,
+    FOge = 3,
+    FOlt = 4,
+    FOle = 5,
+    FOne = 6,
+    FOrd = 7,
+    FUno = 8,
+    FUeq = 9,
+    FUgt = 10,
+    FUge = 11,
+    FUlt = 12,
+    FUle = 13,
+    FUne = 14,
+    FTrue = 15,
+    Eq = 32,
+    Ne = 33,
+    Ugt = 34,
+    Uge = 35,
+    Ult = 36,
+    Ule = 37,
+    Sgt = 38,
+    Sge = 39,
+    Slt = 40,
+    Sle = 41,
+}
+
+/// An atomic ordering, by LLVM's bitcode number; `NotAtomic` for a plain access.
+pub const Ordering = enum(u8) {
+    NotAtomic = 0,
+    Unordered = 1,
+    Monotonic = 2,
+    Acquire = 3,
+    Release = 4,
+    AcqRel = 5,
+    SeqCst = 6,
+}
+
+/// An `atomicrmw` operation, by LLVM's bitcode number.
+pub const RmwOp = enum(u8) {
+    Xchg = 0,
+    Add = 1,
+    Sub = 2,
+    And = 3,
+    Nand = 4,
+    Or = 5,
+    Xor = 6,
+    Max = 7,
+    Min = 8,
+    UMax = 9,
+    UMin = 10,
+}
+
+/// The numbers of one module's types, constants, globals and attribute lists in another's.
+pub const Remap = struct {
+    pub types: []Ty,
+    pub consts: []ConstId,
+    pub globals: []GlobalId,
+    pub attrs: []?AttrsId,
+
+    /// The type `t` is in the other module.
+    pub fn ty(self: &Remap, t: Ty) Ty {
+        *(self.types.get(t.raw() as usize)
+            ?? fatal_bug("llvm ir: an id the remap has no number for"))
+    }
+
+    /// The value `v` is in the other module: a function's own values keep their numbers.
+    pub fn value(self: &Remap, v: Value) Value {
+        match v {
+            .Const(c) => .Const(
+                *(self.consts.get(c.raw() as usize)
+                    ?? fatal_bug("llvm ir: an id the remap has no number for")),
+            ),
+            .Global(g) => .Global(
+                *(self.globals.get(g.raw() as usize)
+                    ?? fatal_bug("llvm ir: an id the remap has no number for")),
+            ),
+            .Arg(_) | .Inst(_) => v,
+        }
+    }
+}
+
+/// One instruction.  24 bytes.
+pub const Inst = struct {
+    pub op: Op,
+    pub sub: u8,
+    pub flags: u16,
+    /// The type of the result; `void` for none.
+    pub ty: Ty,
+    /// The operands: `Body.operands[first..first + count]`.
+    pub first: u32,
+    pub count: u32,
+    /// A type (alloca, getelementptr, call), an index (extractvalue, insertvalue) or the first
+    /// of a terminator's targets in `Body.targets`.
+    pub extra: u32,
+    /// What a kind keeps beside `extra` (see `Op`).
+    pub aux: u32,
+}
+
+/// A block: its instructions are those numbered `Body.order[first..end]`, the last its
+/// terminator.
+pub const Block = struct {
+    pub label: Label,
+    pub first: u32,
+    pub end: u32,
+}
+
+/// The body of one function.
+pub const Body = linear struct {
+    pub insts: List(Inst),
+    pub operands: List(Value),
+    pub targets: List(Label),
+    pub blocks: List(Block),
+    /// The numbers of the instructions in the order they are written: block by block, the
+    /// entry block's allocas first.
+    pub order: List(u32),
+    // The number of each label's block once it is begun.
+    pub numbers: List(?u32),
+
+    /// An empty body.
+    pub fn init(alloc: Allocator) Body {
+        Body {
+            insts: List(Inst).init(alloc),
+            operands: List(Value).init(alloc),
+            targets: List(Label).init(alloc),
+            blocks: List(Block).init(alloc),
+            order: List(u32).init(alloc),
+            numbers: List(?u32).init(alloc),
+        }
+    }
+
+    /// Frees the body.
+    pub fn deinit(self: Body) void {
+        let Body { insts, operands, targets, blocks, order, numbers } = self
+        order.deinit()
+        insts.deinit()
+        operands.deinit()
+        targets.deinit()
+        blocks.deinit()
+        numbers.deinit()
+    }
+
+    /// The operands of `inst`.
+    pub fn operands_of(self: &Body, inst: &Inst) []Value {
+        self.operands.as_slice().slice(inst.first as usize, (inst.first + inst.count) as usize)
+            ?? &[]
+    }
+
+    /// Target `k` of terminator `inst`, as the number of its block.
+    pub fn target(self: &Body, inst: &Inst, k: u32) u32 {
+        let label = *(self.targets.get((inst.extra + k) as usize) ?? return 0)
+        self.number(label)
+    }
+
+    /// The number of the block of `label`; 0 for a label never begun (the verifier of the
+    /// builder refuses that).
+    pub fn number(self: &Body, label: Label) u32 {
+        let number = self.numbers.get(label.raw() as usize) ?? return 0
+        *number ?? 0
+    }
+
+    /// The label of block number `n`.
+    pub fn label_of(self: &Body, n: u32) Label {
+        (self.blocks.get(n as usize) ?? return id_of(Label, 0)).label
+    }
+
+    /// Renumbers the types, constants, globals and attribute lists the body names into another
+    /// module's, as `r` maps them.
+    pub fn remap(self: &mut Body, r: &Remap) void {
+        for i in 0..self.insts.len() {
+            let Some(inst) = self.insts.get_mut(i) else { break }
+            inst.ty = r.ty(inst.ty)
+            // The kinds whose `extra` is a type.
+            if inst.op == .Alloca or inst.op == .Gep or inst.op == .Call {
+                inst.extra = r.ty(id_of(Ty, inst.extra)).raw()
+            }
+            if inst.op == .Call and inst.aux > 0 {
+                inst.aux = if r.attrs.get((inst.aux - 1) as usize) is Some(a) and *a is Some(to) {
+                    to.raw() + 1
+                } else {
+                    0
+                }
+            }
+        }
+        for i in 0..self.operands.len() {
+            if self.operands.get_mut(i) is Some(v) { *v = r.value(*v) }
+        }
+    }
+}

@@ -16,6 +16,7 @@ import std.io.IoError
 import std.io.Op
 import std.mem.Allocator
 import std.os
+import std.process
 import std.str
 import std.str.Str
 import std.str.String
@@ -90,6 +91,19 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
         os.ctx(void, os.chmod_path(path, mode), Op.SetPermissions, path)
     }
 
+    /// Sets the modification time of `path` (and its access time) to `when`, following symlinks
+    /// (`utimensat`).  A target without it (WASI, Windows) gives `Os(ENOSYS)`.
+    ///
+    ///     fs.set_modified("out.bin", time.UNIX_EPOCH)?
+    pub fn set_modified(self: &Self, path: []u8, when: time.SystemTime) IoError!void {
+        os.ctx(
+            void,
+            os.set_times_path(path, when.unix_secs(), when.subsec_nanos()),
+            Op.SetModified,
+            path,
+        )
+    }
+
     /// Removes the empty directory `path`.
     pub fn remove_dir(self: &Self, path: []u8) IoError!void {
         os.ctx(void, os.path_call(0, path), Op.RemoveDir, path)
@@ -114,6 +128,12 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
         errdefer var out = List(u8).init(alloc)
         out.extend_from_slice(buf.slice(0, n) ?? return Err(IoError.Short))?
         Ok(out)
+    }
+
+    /// Makes `link` a symbolic link to `target`, which is stored as written (a relative target is
+    /// read from the link's directory when the link is followed); an error names `link`.
+    pub fn symlink(self: &Self, target: []u8, link: []u8) IoError!void {
+        os.ctx(void, os.symlink_path(target, link), Op.CreateLink, link)
     }
 
     /// Opens the directory `path` to list it (`Dir.open(fs, path)`): `var d = fs.read_dir(path)?`, then
@@ -186,6 +206,7 @@ pub const Metadata = struct {
     mode: u32,
     mtime_secs: i64,
     mtime_nanos: u32,
+    owner: ?u32,
 
     /// The size in bytes.
     pub fn size(self: &Self) u64 { self.size }
@@ -200,6 +221,11 @@ pub const Metadata = struct {
 
     /// The permission bits (`0o7777` at most).
     pub fn mode(self: &Self) u32 { self.mode & 4095 }
+
+    /// The owning user id (`st_uid`); `None` on a target without users (WASI, Windows).
+    ///
+    ///     let mine = md.owner() == process.user_id()
+    pub fn owner(self: &Self) ?u32 { self.owner }
 
     /// The time of the last modification.
     pub fn modified(self: &Self) time.SystemTime {
@@ -216,6 +242,7 @@ fn metadata_of(sb: []u8) Metadata {
         // SAFETY: reinterpreting the bits of a `u64` as an `i64` is defined.
         mtime_secs: unsafe { @bit_cast(i64, secs) },
         mtime_nanos: sys.get_u32(sb, sys.stat_mtime_nsec_at()),
+        owner: os.stat_uid(sb),
     }
 }
 
@@ -863,6 +890,29 @@ test "create_dir_all through a file is AlreadyExists" {
     testing.expect(same and below)?
 }
 
+test "set_modified and owner" (dir: TempDir) {
+    let fs = make_fs()
+    errdefer retire_fs(fs)
+    var path = List(u8).init(heap.process())
+    defer path.deinit()
+    path.extend_from_slice(dir.path.as_slice())?
+    path.extend_from_slice("/f")?
+    var o = OpenOptions.init()
+    o.write = true
+    o.create_new = true
+    let f = File.open_with(&fs, path.as_slice(), o)?
+    f.close()?
+    let when = time.SystemTime.from_parts(1_700_000_000, 123_000_000) ?? time.UNIX_EPOCH
+    fs.set_modified(path.as_slice(), when)?
+    let md = fs.stat(path.as_slice())?
+    let missing = fs.set_modified("/nonexistent-charmi-dir/x", when).is_err()
+    retire_fs(fs)
+    testing.expect_eq(i64, 1_700_000_000, md.modified().unix_secs())?
+    testing.expect_eq(u32, 123_000_000, md.modified().subsec_nanos())?
+    testing.expect_eq(?u32, process.user_id(), md.owner())?
+    testing.expect(missing)?
+}
+
 test "set_permissions and OpenOptions.mode" {
     let fs = make_fs()
     errdefer retire_fs(fs)
@@ -918,4 +968,25 @@ test "a fifo: an empty non-blocking read would block, a written byte is read, bo
     testing.expect(wrote is Ok(1))?
     testing.expect(got is Ok(1) and buf[0] == b'j')?
     testing.expect(closed_writer.is_ok() and closed_reader.is_ok() and is_fifo)?
+}
+
+test "symlink makes a link that read_link reads back and stat follows" (
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = make_fs()
+    errdefer retire_fs(fs)
+    let file = dir.join(alloc, "file")?
+    defer file.deinit()
+    let link = dir.join(alloc, "link")?
+    defer link.deinit()
+    fs.write_file(file.as_slice(), "x")?
+    fs.symlink("file", link.as_slice())?
+    let target = fs.read_link(alloc, link.as_slice())?
+    defer target.deinit()
+    let size = fs.stat(link.as_slice())?.size()
+    let again = fs.symlink("file", link.as_slice()).is_err()
+    retire_fs(fs)
+    testing.expect_eq([]u8, "file", target.as_slice())?
+    testing.expect(size == 1 and again)?
 }

@@ -7,7 +7,10 @@
 // of its parts in reverse, so that they run in source order.  Running in source order is what
 // makes the eager binding right: when a name is met, the locals in `active` are exactly those
 // declared before it in the scopes that hold it, so its binding is the latest of its name and
-// mark there.
+// mark there.  That latest local is found without a scan of `active`: `heads` holds, per name, its
+// innermost active local, and `prior` the local each one hid, so a lookup follows the (name, mark)
+// chain and leaving a scope restores the heads (the shadowing chains of rustc's ribs and
+// rust-analyzer's `ExprScopes`, with a dense array of heads indexed by symbol).
 //
 // `index.items` decides what a top-level item is and starts the walk; the tasks for type bodies
 // and their members are `index.items`'s too (`Task.Member`), through `Walker.declare`.
@@ -85,7 +88,10 @@ pub const PatternTask = struct {
     /// What the names are.
     pub kind: LocalKind,
     /// The first local of the whole pattern: a name an `|` alternative binds again is that local.
-    pub first: u32,
+    /// `None` on the whole pattern's own task: the expressions walked before it (a `let`'s value, the
+    /// operand of `is`, a loop's iterable) bind locals of their own, so its first local is the next one
+    /// bound when that task runs.
+    pub first: ?u32,
 }
 
 /// Binding a declaration's name as a local at a given node.
@@ -100,6 +106,18 @@ pub const BindTask = struct {
     pub mutable: bool,
     /// The node offset from which it is visible.
     pub from: u32,
+}
+
+// A local as `Walker.declare` takes it: everything but where it is, which the walk knows.
+const Declared = struct {
+    name: Sym,
+    mark: Mark,
+    kind: LocalKind,
+    mutable: bool,
+    const_candidate: bool,
+    node: u32,
+    from: u32,
+    outer: ?LocalId,
 }
 
 /// A member declaration of a type body.
@@ -194,6 +212,8 @@ pub const Walker = struct {
     tasks: List(Task),
     item_uses: List(Use),
     active: List(u32),
+    heads: List(?LocalId),
+    prior: List(?LocalId),
     frames: List(Frame),
     counts: List(Counts),
     module_counts: Counts,
@@ -219,6 +239,8 @@ pub const Walker = struct {
             tasks: List(Task).init(alloc),
             item_uses: List(Use).init(alloc),
             active: List(u32).init(alloc),
+            heads: List(?LocalId).init(alloc),
+            prior: List(?LocalId).init(alloc),
             frames: List(Frame).init(alloc),
             counts: List(Counts).init(alloc),
             module_counts: Counts.ZERO,
@@ -235,10 +257,12 @@ pub const Walker = struct {
 
     /// Frees the walker's stacks.
     pub fn deinit(self: Walker) void {
-        let Walker { tasks, item_uses, active, frames, counts, .. } = self
+        let Walker { tasks, item_uses, active, heads, prior, frames, counts, .. } = self
         tasks.deinit()
         item_uses.deinit()
         active.deinit()
+        heads.deinit()
+        prior.deinit()
         frames.deinit()
         counts.deinit()
     }
@@ -251,6 +275,8 @@ pub const Walker = struct {
         self.first_node = found.first_node.raw()
         self.first_tok = found.first_tok.raw()
         self.active.clear()
+        self.heads.clear()
+        self.prior.clear()
         self.frames.clear()
         self.item_uses.clear()
         self.item_start = ItemRanges {
@@ -402,7 +428,13 @@ pub const Walker = struct {
     /// Closes the innermost scope: its locals are no longer visible.
     pub fn close_scope(self: &mut Walker) void {
         let frame = self.frames.pop() ?? return
-        self.active.truncate(frame.active as usize)
+        while self.active.len() > frame.active as usize {
+            let at = self.active.pop() ?? break
+            let local = *(self.t.locals.get(at as usize) ?? continue)
+            let id = (at - self.item_start.locals) as usize
+            let hidden = *(self.prior.get(id) ?? continue)
+            if self.heads.get_mut(local.name.raw() as usize) is Some(head) { *head = hidden }
+        }
     }
 
     /// Pushes the tasks that open a scope of `kind` over the subtree of `node`, run `inner`, and
@@ -418,22 +450,30 @@ pub const Walker = struct {
 
     /// The local a name with `mark` refers to here.
     fn lookup(self: &Walker, name: Sym, mark: Mark) ?LocalId {
-        var i = self.active.len()
-        while i > 0 {
-            i -= 1
-            let at = *(self.active.get(i) ?? continue)
-            let found = self.t.locals.get(at as usize) ?? continue
-            if found.name == name and found.mark == mark {
-                return LocalId.try_from(at - self.item_start.locals)
-            }
+        var link = *(self.heads.get(name.raw() as usize) ?? return None)
+        while link is Some(id) {
+            let found = self.t.locals.get((self.item_start.locals + id.raw()) as usize)
+                ?? return None
+            if found.mark == mark { return Some(id) }
+            link = *(self.prior.get(id.raw() as usize) ?? return None)
         }
         None
+    }
+
+    // Makes the local `id` of `name` the innermost of its name, remembering the one it hides.
+    fn set_head(self: &mut Walker, name: Sym, id: LocalId) Stop!void {
+        let slot = name.raw() as usize
+        if slot >= self.heads.len() { self.heads.push_n(slot + 1 - self.heads.len(), None)? }
+        let head = self.heads.get_mut(slot) ?? return Err(.Bug)
+        self.prior.push(*head)?
+        *head = Some(id)
+        Ok()
     }
 
     /// Records a use of the name `tok` at `node`.
     pub fn use_name(self: &mut Walker, node: Node, tok: Tok) Stop!void {
         let name = self.sym(tok)?
-        let binding = self.lookup(name, self.marks.mark_of(tok))
+        let binding = self.lookup(name, self.marks.mark_of(tok)?)
         self.item_uses.push(Use { node: self.off(node), binding })?
         Ok()
     }
@@ -441,12 +481,9 @@ pub const Walker = struct {
     /// Declares a local and records its declaring node as a use of it.
     pub fn bind(self: &mut Walker, task: BindTask) Stop!void {
         let name = self.sym(task.tok)?
-        let mark = self.marks.mark_of(task.tok)
+        let mark = self.marks.mark_of(task.tok)?
         let outer = self.lookup(name, mark)
-        let frame = self.frames.last() ?? return Err(.Bug)
-        let at = self.t.locals.len().truncate(u32)
-        let id = LocalId.try_from(at - self.item_start.locals) ?? return Err(.OutOfMemory)
-        self.t.locals.push(Local {
+        let id = self.declare(Declared {
             name,
             mark,
             kind: task.kind,
@@ -454,13 +491,33 @@ pub const Walker = struct {
             const_candidate: task.kind == .Pattern and outer is None,
             node: self.off(task.node),
             from: task.from,
-            scope: ScopeId.try_from(frame.scope - self.item_start.scopes) ?? return Err(.Bug),
-            owner: frame.owner,
             outer,
         })?
-        self.active.push(at)?
         self.item_uses.push(Use { node: self.off(task.node), binding: Some(id) })?
         Ok()
+    }
+
+    // Adds a local to the innermost scope, in the innermost frame's owner, and makes it the one its
+    // name finds.
+    fn declare(self: &mut Walker, local: Declared) Stop!LocalId {
+        let frame = self.frames.last() ?? return Err(.Bug)
+        let at = self.t.locals.len().truncate(u32)
+        let id = LocalId.try_from(at - self.item_start.locals) ?? return Err(.OutOfMemory)
+        self.t.locals.push(Local {
+            name: local.name,
+            mark: local.mark,
+            kind: local.kind,
+            mutable: local.mutable,
+            const_candidate: local.const_candidate,
+            node: local.node,
+            from: local.from,
+            scope: ScopeId.try_from(frame.scope - self.item_start.scopes) ?? return Err(.Bug),
+            owner: frame.owner,
+            outer: local.outer,
+        })?
+        self.active.push(at)?
+        self.set_head(local.name, id)?
+        Ok(id)
     }
 
     // A node read as an expression.
@@ -507,13 +564,21 @@ pub const Walker = struct {
         comptime F: fn(Node) Task,
         make: F,
     ) Stop!void {
-        var found = List(Node).init(self.alloc)
-        defer found.deinit()
+        let start = self.tasks.len()
         var it = children
-        while it.next() is Some(child) { found.push(child)? }
         var call = make
-        while found.pop() is Some(child) { self.push(call(child))? }
+        while it.next() is Some(child) { self.push(call(child))? }
+        self.reverse_since(start)
         Ok()
+    }
+
+    // Reverses the tasks from index `start` on: the task stack pops the last pushed first, so a
+    // run pushed in source order and reversed is walked in source order.
+    fn reverse_since(self: &mut Walker, start: usize) void {
+        let n = self.tasks.len() - start
+        for i in 0..n / 2 {
+            _ = self.tasks.swap(start + i, start + n - 1 - i)
+        }
     }
 
     // Pushes the end of a function's scope, then its body, result and parameters, so that they
@@ -548,7 +613,7 @@ pub const Walker = struct {
                 node: pattern,
                 from: self.off(node) + 1,
                 kind,
-                first: self.t.locals.len().truncate(u32),
+                first: None,
             }))?
         }
         if view.otherwise() is Some(otherwise) { self.else_block(otherwise)? }
@@ -616,7 +681,7 @@ pub const Walker = struct {
                         node: pattern,
                         from: self.off(pattern) + 1,
                         kind: .Pattern,
-                        first: self.t.locals.len().truncate(u32),
+                        first: None,
                     }))?
                 }
                 self.push_expr(self.syn.child(node, 0))?
@@ -644,7 +709,7 @@ pub const Walker = struct {
                     node: pattern,
                     from: self.off(self.subtree_first(body)),
                     kind: .Pattern,
-                    first: self.t.locals.len().truncate(u32),
+                    first: None,
                 }))?
             }
             self.push_open(.Loop, body, .Same)?
@@ -678,7 +743,7 @@ pub const Walker = struct {
                 node: found,
                 from,
                 kind: .Pattern,
-                first: self.t.locals.len().truncate(u32),
+                first: None,
             }))?
         }
         self.push_open(.Arm, node, .Same)?
@@ -757,22 +822,18 @@ pub const Walker = struct {
     fn bind_capture(self: &mut Walker, capture: Node, view: NamedView) Stop!void {
         let tok = view.name()
         let name = self.sym(tok)?
-        let binding = self.lookup(name, self.marks.mark_of(tok))
-        let frame = self.frames.last() ?? return Err(.Bug)
-        let at = self.t.locals.len().truncate(u32)
-        self.t.locals.push(Local {
+        let mark = self.marks.mark_of(tok)?
+        let outer = self.lookup(name, mark)
+        _ = self.declare(Declared {
             name,
-            mark: self.marks.mark_of(tok),
+            mark,
             kind: .Capture,
             mutable: view.is_var(),
             const_candidate: false,
             node: self.off(capture),
             from: self.off(capture),
-            scope: ScopeId.try_from(frame.scope - self.item_start.scopes) ?? return Err(.Bug),
-            owner: frame.owner,
-            outer: binding,
+            outer,
         })?
-        self.active.push(at)?
         Ok()
     }
 
@@ -838,7 +899,8 @@ pub const Walker = struct {
     // The names of a pattern.
     fn pattern(self: &mut Walker, task: PatternTask) Stop!void {
         let node = task.node
-        let at = PatternTask { node, from: task.from, kind: task.kind, first: task.first }
+        let first = task.first ?? self.t.locals.len().truncate(u32)
+        let at = PatternTask { node, from: task.from, kind: task.kind, first: Some(first) }
         match self.syn.kind(node) {
             .Name => self.pattern_name(at, self.syn.main_token(node), false)?,
             .VarPat => {
@@ -885,8 +947,8 @@ pub const Walker = struct {
         if name == SOME or name == NONE or name == OK or name == ERR {
             return self.use_name(at.node, tok)
         }
-        let mark = self.marks.mark_of(tok)
-        var i = at.first as usize
+        let mark = self.marks.mark_of(tok)?
+        var i = (at.first ?? self.t.locals.len().truncate(u32)) as usize
         while i < self.t.locals.len() {
             let found = *(self.t.locals.get(i) ?? break)
             if found.name == name and found.mark == mark {

@@ -1,0 +1,514 @@
+// backend.lir.lower_gen_test: generated CIR programs, for the property test and the speed bench of the
+// lowering.
+//
+// Exports, each imported by name (`import backend.lir.lower_gen_test.Rng`): `Rng`, `Mix`, `program`.
+//
+// An integer function takes three integers of one type and returns one: six variables start from
+// the parameters and constants, then four blocks (a diamond on a comparison) assign them the
+// results of random operators: the trapping and wrapping sums, differences and products, the
+// bitwise operators, shifts by constants below the width, and `bit_not`.  Every variable is
+// written before it is read, so the interpreter fails only where an obligation fails.
+//
+// `Mix.Integers` is that alone, every shift in range and nothing dividing, so only an overflow
+// fails (the speed bench's sample).  `Mix.Everything` adds to the integer functions shifts by
+// amounts past the width, division and remainder, calls of a generated helper, and reads and
+// writes of an array element at an index that may be past its end; and mixes in two more kinds:
+// float functions (`f64` arithmetic, a round trip through `f32`, a diamond on a float comparison,
+// the result converted to the integer type, which saturates) and vector functions (four lanes
+// from the parameters, wrapping and bitwise lane operators, shifts by a parameter that may be
+// past the lane width, a reduction).  Each function is followed by `check` lines with random
+// arguments, the edges of the types among them.
+
+import backend.lir.lower.push_decimal
+import base.stop.Stop
+
+// The shifts of xorshift64, the triple (a, b, c) = (13, 7, 17) of Marsaglia's "Xorshift RNGs".
+const SHIFT_A: u32 = 13
+const SHIFT_B: u32 = 7
+const SHIFT_C: u32 = 17
+
+/// A deterministic random sequence: xorshift64.
+pub const Rng = struct {
+    pub state: u64,
+
+    /// The next number.
+    pub fn next(self: &mut Rng) u64 {
+        var x = self.state
+        x ^= x << SHIFT_A
+        x ^= x >> SHIFT_B
+        x ^= x << SHIFT_C
+        self.state = x
+        x
+    }
+
+    /// A number below `n`; 0 for an `n` of 0.
+    pub fn below(self: &mut Rng, n: u64) u64 { self.next().checked_rem(n) ?? 0 }
+}
+
+// An integer type: its name, its width and the mask of its bits.
+const Int = struct {
+    name: []u8,
+    bits: u64,
+    signed: bool,
+    mask: u64,
+}
+
+const INTS: [_]Int = [
+    Int { name: "u8", bits: 8, signed: false, mask: 0xFF },
+    Int { name: "i8", bits: 8, signed: true, mask: 0xFF },
+    Int { name: "u16", bits: 16, signed: false, mask: 0xFFFF },
+    Int { name: "i16", bits: 16, signed: true, mask: 0xFFFF },
+    Int { name: "u32", bits: 32, signed: false, mask: 0xFFFF_FFFF },
+    Int { name: "i32", bits: 32, signed: true, mask: 0xFFFF_FFFF },
+    Int { name: "u64", bits: 64, signed: false, mask: u64.MAX },
+    Int { name: "i64", bits: 64, signed: true, mask: u64.MAX },
+]
+
+const ARITH: [_][]u8 = [
+    "add",
+    "sub",
+    "mul",
+    "add_wrap",
+    "sub_wrap",
+    "mul_wrap",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+]
+const COMPARE: [_][]u8 = ["eq", "ne", "lt", "le", "gt", "ge"]
+
+// An operator is one of this many equally likely picks: 0 is `bit_not`, 1 and 2 a shift, the
+// rest an arithmetic or bitwise operator.
+const OPERATOR_PICKS: u64 = 12
+// One operand of an arithmetic operator in this many is a constant.
+const CONSTANT_ODDS: u64 = 3
+// A small constant is below this magnitude.
+const SMALL_LIMIT: u64 = 100
+// A value is one of the type's edges or, with this weight against each edge, a random one.
+const RANDOM_WEIGHT: u64 = 2
+
+// The locals: parameters %0..%2, the result %3, the variables %4..%9, the condition %10; an
+// integer function of `Mix.Everything` also has the array %11 and its index %12, a float
+// function the `f32` %11.
+const PARAMS: u64 = 3
+const RESULT: u64 = 3
+const FIRST_VAR: u64 = 4
+const VARS: u64 = 6
+const FLAG: u64 = 10
+const ARRAY: u64 = 11
+const INDEX: u64 = 12
+const NARROW: u64 = 11
+// The operators in each of the four blocks.
+const OPS_PER_BLOCK: u64 = 6
+// The array's elements; an index up to `ARRAY_LEN + 1` is drawn, so some are past its end.
+const ARRAY_LEN: u64 = 4
+// The lanes of a vector function's vectors.
+const LANES: u64 = 4
+// The integer operators a generated helper applies.
+const HELPER_OPS: [_][]u8 = ["add_wrap", "sub_wrap", "mul_wrap", "bit_xor"]
+// The lane operators of a vector function.
+const LANE_OPS: [_][]u8 = ["add_wrap", "sub_wrap", "mul_wrap", "bit_and", "bit_or", "bit_xor"]
+// The float operators.
+const FLOAT_OPS: [_][]u8 = ["add", "sub", "mul", "div"]
+// Float arguments: the edges of the integer types and of the conversions among them.
+const FLOAT_EDGES: [_][]u8 = [
+    "0f64",
+    "-0.5f64",
+    "1.5f64",
+    "255.5f64",
+    "65535.75f64",
+    "3000000000f64",
+    "-3000000000f64",
+    "100000000000000000000f64",
+    "-100000000000000000000f64",
+]
+
+/// What a generated program has.
+pub const Mix = enum {
+    /// Integer functions whose only failure is an overflow.
+    Integers,
+    /// Every kind of function and operator this module makes.
+    Everything,
+}
+
+// What one generated function is.
+const Kind = enum {
+    Ints,
+    Floats,
+    Lanes,
+}
+
+/// Appends `functions` functions `@t::gN` of `mix`, each with `checks` check lines, to `out`.
+pub fn program(
+    rng: &mut Rng,
+    mix: Mix,
+    functions: usize,
+    checks: usize,
+    out: &mut List(u8),
+) Stop!void {
+    for index in 0..functions {
+        let int = *(INTS.get(rng.below(INTS.len as u64) as usize) ?? &INTS[0])
+        let kind = if mix == .Integers {
+            Kind.Ints
+        } else {
+            match rng.below(4) {
+                0 => Kind.Floats,
+                1 => Kind.Lanes,
+                _ => Kind.Ints,
+            }
+        }
+        var g = Gen { rng: *rng, mix, index }
+        match kind {
+            .Ints => int_function(&mut g, &int, out)?,
+            .Floats => float_function(&mut g, &int, out)?,
+            .Lanes => lane_function(&mut g, &int, out)?,
+        }
+        for _ in 0..checks { g.check_line(kind, &int, out)? }
+        *rng = g.rng
+    }
+    Ok()
+}
+
+// What every part of one function reads beside its integer type: the random sequence, the mix
+// and the function's number.
+const Gen = struct {
+    rng: Rng,
+    mix: Mix,
+    index: usize,
+
+    // `fn @t::gN (%0: A, %1: B, %2: C) %3: R {`, then the `let` and `var` lines of `locals`.
+    fn header(self: &Gen, params: [3][]u8, result: []u8, out: &mut List(u8)) Stop!void {
+        out.extend_from_slice("fn @t::g")?
+        push_decimal(out, self.index as u64)?
+        for (k, ty) in params.enumerate() {
+            out.extend_from_slice(if k == 0 { " (%" } else { ", %" })?
+            push_decimal(out, k as u64)?
+            out.extend_from_slice(": ")?
+            out.extend_from_slice(ty)?
+        }
+        out.extend_from_slice(") %3: ")?
+        out.extend_from_slice(result)?
+        out.extend_from_slice(" {\n")
+    }
+
+    // One `check` line of a function of `kind`.
+    fn check_line(self: &mut Gen, kind: Kind, int: &Int, out: &mut List(u8)) Stop!void {
+        out.extend_from_slice("// check @t::g")?
+        push_decimal(out, self.index as u64)?
+        out.extend_from_slice(" (")?
+        for k in 0..PARAMS {
+            if k > 0 { out.extend_from_slice(", ")? }
+            match kind {
+                .Ints => value(&mut self.rng, int, false, out)?,
+                .Floats => {
+                    let edge = FLOAT_EDGES.get(self.rng.below(FLOAT_EDGES.len as u64) as usize)
+                    out.extend_from_slice(*(edge ?? &"0f64"))?
+                },
+                .Lanes => if k + 1 < PARAMS {
+                    value(&mut self.rng, int, false, out)?
+                } else {
+                    // A shift amount, past the lane width now and then.
+                    push_decimal(out, self.rng.below(int.bits + 2))?
+                    out.extend_from_slice("u32")?
+                },
+            }
+        }
+        out.extend_from_slice(")\n")
+    }
+}
+
+// The integer function and, for `Mix.Everything`, its helper `@t::hN`, which it calls.
+fn int_function(g: &mut Gen, int: &Int, out: &mut List(u8)) Stop!void {
+    let everything = g.mix == .Everything
+    if everything { helper(g, int, out)? }
+    g.header([int.name, int.name, int.name], int.name, out)?
+    for k in 0..VARS { local(out, "var", FIRST_VAR + k, int.name)? }
+    out.extend_from_slice("    let %10: bool\n")?
+    if everything {
+        out.extend_from_slice("    var %11: [4]")?
+        out.extend_from_slice(int.name)?
+        out.extend_from_slice("\n    var %12: usize\n")?
+    }
+    out.extend_from_slice("bb0:\n")?
+    for k in 0..VARS {
+        assign(out, FIRST_VAR + k)?
+        if k < PARAMS { operand_copy(out, k)? } else { constant(&mut g.rng, int, out)? }
+        out.push(b'\n')?
+    }
+    if everything {
+        out.extend_from_slice("    %11 = array(copy %4, copy %5, copy %6, copy %7)\n")?
+    }
+    diamond(g, int, out, int_operations)?
+    assign(out, RESULT)?
+    readable(&mut g.rng, out)?
+    out.extend_from_slice("\n    return\n}\n")
+}
+
+// `bb0`'s operators, a comparison and a branch to `bb1` or `bb2`, their operators, and `bb3`'s,
+// which the caller ends; `ops` writes the operators of one block.
+fn diamond(
+    g: &mut Gen,
+    int: &Int,
+    out: &mut List(u8),
+    ops: fn(&mut Gen, &Int, &mut List(u8)) Stop!void,
+) Stop!void {
+    ops(g, int, out)?
+    assign(out, FLAG)?
+    out.extend_from_slice(*(COMPARE.get(g.rng.below(COMPARE.len as u64) as usize) ?? &"eq"))?
+    out.push(b' ')?
+    readable(&mut g.rng, out)?
+    out.extend_from_slice(", ")?
+    readable(&mut g.rng, out)?
+    out.extend_from_slice("\n    branch copy %10, bb1, bb2\nbb1:\n")?
+    ops(g, int, out)?
+    out.extend_from_slice("    goto bb3\nbb2:\n")?
+    ops(g, int, out)?
+    out.extend_from_slice("    goto bb3\nbb3:\n")?
+    ops(g, int, out)
+}
+
+// `OPS_PER_BLOCK` assignments of random integer operators to the variables.
+fn int_operations(g: &mut Gen, int: &Int, out: &mut List(u8)) Stop!void {
+    let everything = g.mix == .Everything
+    for _ in 0..OPS_PER_BLOCK {
+        if everything and g.rng.below(4) == 0 {
+            more_int_operation(g, int, out)?
+            continue
+        }
+        assign(out, FIRST_VAR + g.rng.below(VARS))?
+        match g.rng.below(OPERATOR_PICKS) {
+            0 => {
+                out.extend_from_slice("bit_not ")?
+                readable(&mut g.rng, out)?
+            },
+            1 | 2 => {
+                out.extend_from_slice(if g.rng.below(2) == 0 { "shl " } else { "shr " })?
+                readable(&mut g.rng, out)?
+                out.extend_from_slice(", const ")?
+                // Past the width now and then, which traps, only in `Mix.Everything`.
+                let past: u64 = if everything { 2 } else { 0 }
+                push_decimal(out, g.rng.below(int.bits + past))?
+                out.extend_from_slice("u32")?
+            },
+            _ => {
+                out.extend_from_slice(
+                    *(ARITH.get(g.rng.below(ARITH.len as u64) as usize) ?? &"add"),
+                )?
+                out.push(b' ')?
+                readable(&mut g.rng, out)?
+                out.extend_from_slice(", ")?
+                if g.rng.below(CONSTANT_ODDS) == 0 {
+                    constant(&mut g.rng, int, out)?
+                } else {
+                    readable(&mut g.rng, out)?
+                }
+            },
+        }
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+// One operator `Mix.Everything` adds: a division or remainder, a call of the helper, or a read or
+// write of an array element.
+fn more_int_operation(g: &mut Gen, int: &Int, out: &mut List(u8)) Stop!void {
+    let target = FIRST_VAR + g.rng.below(VARS)
+    match g.rng.below(4) {
+        0 => {
+            assign(out, target)?
+            out.extend_from_slice(if g.rng.below(2) == 0 { "div " } else { "rem " })?
+            readable(&mut g.rng, out)?
+            out.extend_from_slice(", ")?
+            readable(&mut g.rng, out)?
+        },
+        1 => {
+            assign(out, target)?
+            out.extend_from_slice("call @t::h")?
+            push_decimal(out, g.index as u64)?
+            out.extend_from_slice(" (")?
+            readable(&mut g.rng, out)?
+            out.extend_from_slice(", ")?
+            readable(&mut g.rng, out)?
+            out.push(b')')?
+        },
+        reading => {
+            assign(out, INDEX)?
+            out.extend_from_slice("const ")?
+            push_decimal(out, g.rng.below(ARRAY_LEN + 2))?
+            out.extend_from_slice("usize\n")?
+            if reading == 2 {
+                assign(out, target)?
+                out.extend_from_slice("copy %11[%12]")?
+            } else {
+                out.extend_from_slice("    %11[%12] = ")?
+                readable(&mut g.rng, out)?
+            }
+        },
+    }
+    out.push(b'\n')
+}
+
+// `@t::hN (%0: T, %1: T) %2: T`: one wrapping or bitwise operator.
+fn helper(g: &mut Gen, int: &Int, out: &mut List(u8)) Stop!void {
+    out.extend_from_slice("fn @t::h")?
+    push_decimal(out, g.index as u64)?
+    out.extend_from_slice(" (%0: ")?
+    out.extend_from_slice(int.name)?
+    out.extend_from_slice(", %1: ")?
+    out.extend_from_slice(int.name)?
+    out.extend_from_slice(") %2: ")?
+    out.extend_from_slice(int.name)?
+    out.extend_from_slice(" {\nbb0:\n    %2 = ")?
+    out.extend_from_slice(
+        *(HELPER_OPS.get(g.rng.below(HELPER_OPS.len as u64) as usize) ?? &"add_wrap"),
+    )?
+    out.extend_from_slice(" copy %0, copy %1\n    return\n}\n")
+}
+
+// The float function: `f64` variables, a diamond on a float comparison, the result converted to
+// the integer type.
+fn float_function(g: &mut Gen, int: &Int, out: &mut List(u8)) Stop!void {
+    g.header(["f64", "f64", "f64"], int.name, out)?
+    for k in 0..VARS { local(out, "var", FIRST_VAR + k, "f64")? }
+    out.extend_from_slice("    let %10: bool\n    var %11: f32\nbb0:\n")?
+    for k in 0..VARS {
+        assign(out, FIRST_VAR + k)?
+        if k < PARAMS {
+            operand_copy(out, k)?
+        } else {
+            out.extend_from_slice("const ")?
+            push_decimal(out, g.rng.below(1000))?
+            out.extend_from_slice(".5f64")?
+        }
+        out.push(b'\n')?
+    }
+    diamond(g, int, out, float_operations)?
+    assign(out, RESULT)?
+    out.extend_from_slice("float_to_int ")?
+    readable(&mut g.rng, out)?
+    out.extend_from_slice("\n    return\n}\n")
+}
+
+// `OPS_PER_BLOCK` float operators, or round trips of a variable through `f32`.
+fn float_operations(g: &mut Gen, int: &Int, out: &mut List(u8)) Stop!void {
+    for _ in 0..OPS_PER_BLOCK {
+        let target = FIRST_VAR + g.rng.below(VARS)
+        if g.rng.below(6) == 0 {
+            assign(out, NARROW)?
+            out.extend_from_slice("float_narrow ")?
+            readable(&mut g.rng, out)?
+            out.push(b'\n')?
+            assign(out, target)?
+            out.extend_from_slice("float_widen copy %11\n")?
+            continue
+        }
+        assign(out, target)?
+        out.extend_from_slice(
+            *(FLOAT_OPS.get(g.rng.below(FLOAT_OPS.len as u64) as usize) ?? &"add"),
+        )?
+        out.push(b' ')?
+        readable(&mut g.rng, out)?
+        out.extend_from_slice(", ")?
+        readable(&mut g.rng, out)?
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+// The vector function: two vectors of `LANES` lanes, one from an array of the parameters and
+// constants, one a splat; lane operators and shifts by the third parameter; a reduction.
+fn lane_function(g: &mut Gen, int: &Int, out: &mut List(u8)) Stop!void {
+    g.header([int.name, int.name, "u32"], int.name, out)?
+    out.extend_from_slice("    var %4: Vector(4, ")?
+    out.extend_from_slice(int.name)?
+    out.extend_from_slice(")\n    var %5: Vector(4, ")?
+    out.extend_from_slice(int.name)?
+    out.extend_from_slice(")\n    let %6: [4]")?
+    out.extend_from_slice(int.name)?
+    out.extend_from_slice("\nbb0:\n    %6 = array(copy %0, copy %1, ")?
+    constant(&mut g.rng, int, out)?
+    out.extend_from_slice(", ")?
+    constant(&mut g.rng, int, out)?
+    out.extend_from_slice(")\n    %4 = vec.from_array(copy %6)\n    %5 = vec.splat(copy %1)\n")?
+    for _ in 0..LANES * 2 {
+        let (target, left, right) = (4 + g.rng.below(2), 4 + g.rng.below(2), 4 + g.rng.below(2))
+        assign(out, target)?
+        if g.rng.below(4) == 0 {
+            out.extend_from_slice(if g.rng.below(2) == 0 { "shl " } else { "shr " })?
+            operand_copy(out, left)?
+            out.extend_from_slice(", copy %2\n")?
+            continue
+        }
+        out.extend_from_slice(
+            *(LANE_OPS.get(g.rng.below(LANE_OPS.len as u64) as usize) ?? &"add_wrap"),
+        )?
+        out.push(b' ')?
+        operand_copy(out, left)?
+        out.extend_from_slice(", ")?
+        operand_copy(out, right)?
+        out.push(b'\n')?
+    }
+    out.extend_from_slice("    %3 = vec.reduce_add_wrapping(copy %4)\n    return\n}\n")
+}
+
+// `    KEYWORD %N: TY`.
+fn local(out: &mut List(u8), keyword: []u8, number: u64, ty: []u8) Stop!void {
+    out.extend_from_slice("    ")?
+    out.extend_from_slice(keyword)?
+    out.extend_from_slice(" %")?
+    push_decimal(out, number)?
+    out.extend_from_slice(": ")?
+    out.extend_from_slice(ty)?
+    out.push(b'\n')
+}
+
+// `    %N = `.
+fn assign(out: &mut List(u8), local: u64) Stop!void {
+    out.extend_from_slice("    %")?
+    push_decimal(out, local)?
+    out.extend_from_slice(" = ")
+}
+
+fn operand_copy(out: &mut List(u8), local: u64) Stop!void {
+    out.extend_from_slice("copy %")?
+    push_decimal(out, local)
+}
+
+// A copy of a parameter or a variable: every one is written before any operator reads it.
+fn readable(rng: &mut Rng, out: &mut List(u8)) Stop!void {
+    let pick = rng.below(PARAMS + VARS)
+    operand_copy(out, if pick < PARAMS { pick } else { FIRST_VAR + pick - PARAMS })
+}
+
+// `const V` of a small value.
+fn constant(rng: &mut Rng, int: &Int, out: &mut List(u8)) Stop!void {
+    out.extend_from_slice("const ")?
+    value(rng, int, true, out)
+}
+
+// A value of `int` as `types.text` writes it: small, or anywhere in the type with its edges
+// (0, 1, the lowest, the highest, -1) likely.
+fn value(rng: &mut Rng, int: &Int, small: bool, out: &mut List(u8)) Stop!void {
+    let top = 1u64 << (int.bits - 1).min(u64.BITS - 1)
+    let bits = if small {
+        let magnitude = rng.below(SMALL_LIMIT)
+        if int.signed and rng.below(2) == 0 { (0 -% magnitude) & int.mask } else { magnitude }
+    } else {
+        let edges = [
+            0,
+            1,
+            int.mask,
+            if int.signed { top } else { int.mask - 1 },
+            if int.signed { top - 1 } else { 2 },
+        ]
+        let pick = rng.below(edges.len as u64 + RANDOM_WEIGHT)
+        if edges.get(pick as usize) is Some(edge) { *edge } else { rng.next() & int.mask }
+    }
+    if int.signed and bits & top != 0 {
+        out.push(b'-')?
+        push_decimal(out, (0 -% bits) & int.mask)?
+    } else {
+        push_decimal(out, bits)?
+    }
+    out.extend_from_slice(int.name)
+}

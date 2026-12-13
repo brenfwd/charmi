@@ -57,6 +57,7 @@ import cir.scan.push_u128
 import cir.testkit.types_of
 import cir.types.Types
 import cir.typing
+import std.collections.seq.Deque
 import std.testing
 import targets.target.Target
 import types.classify
@@ -234,14 +235,15 @@ pub fn verify(ctx: &Ctx, function: &Function, types: &Types, layouts: ?&Layouts)
     var found = List(Violation).init(ctx.alloc())
     errdefer found.deinit()
     let verifier = Verifier { ctx, types, layouts }
+    defer var scratch = Scratch.init(ctx.alloc())
     verifier.signature(function, &mut found)?
     for block in function.blocks().iter() {
         ctx.check()?
-        verifier.block(function, &mut found, block)?
+        verifier.block(function, &mut found, block, &mut scratch)?
     }
-    verifier.groups(function, &mut found)?
-    verifier.reserved(function, &mut found)?
-    verifier.storage(function, &mut found)?
+    verifier.groups(function, &mut found, &mut scratch.places)?
+    verifier.reserved(function, &mut found, &mut scratch.places)?
+    verifier.storage(function, &mut found, &mut scratch.places)?
     verifier.local_sizes(function, &mut found)?
     for local in function.locals().iter() {
         if function.local(local).ty == ERROR {
@@ -274,6 +276,30 @@ pub fn verify_program(ctx: &Ctx, program: &Program, types: &Types, mode: Mode) S
         }
     }
     Ok(found)
+}
+
+// The lists the walks over one function reuse from one instruction to the next.
+const Scratch = linear struct {
+    rules: check.Scratch,
+    // The obligations the rules require of one site.
+    required: List(Obligation),
+    // The places of one instruction or terminator, for the locals it mentions.
+    places: List(PlaceId),
+
+    fn init(alloc: Allocator) Scratch {
+        Scratch {
+            rules: check.Scratch.init(alloc),
+            required: List(Obligation).init(alloc),
+            places: List(PlaceId).init(alloc),
+        }
+    }
+
+    fn deinit(self: Scratch) void {
+        let Scratch { rules, required, places } = self
+        rules.deinit()
+        required.deinit()
+        places.deinit()
+    }
 }
 
 // The state of verifying one function.
@@ -327,11 +353,14 @@ const Verifier = struct {
         function: &Function,
         out: &mut List(Violation),
         block: BlockId,
+        scratch: &mut Scratch,
     ) Stop!void {
         let insts = function.block_insts(block)
         for (index, id) in insts.iter().enumerate() {
             let inst = function.inst(id)
-            if check.inst(self.ctx, function, self.types, &inst)? is Some(rule) {
+            if check.inst(self.ctx, function, self.types, &inst, &mut scratch.rules)? is Some(
+                rule
+            ) {
                 self.report(out, rule, Where.Inst(id))?
             } else if self.resizes(function, &inst)? {
                 self.report(out, .Size, Where.Inst(id))?
@@ -342,6 +371,7 @@ const Verifier = struct {
                 Site.Inst(id),
                 function.inst_obligations(id),
                 Where.Inst(id),
+                &mut scratch.required,
             )?
             if not self.never_returns(function, &inst)? { continue }
             let last = index + 1 == (insts.len as usize)
@@ -350,7 +380,7 @@ const Verifier = struct {
             }
         }
         let term = function.terminator(block)
-        if check.term(self.ctx, function, self.types, &term)? is Some(rule) {
+        if check.term(self.ctx, function, self.types, &term, &mut scratch.rules)? is Some(rule) {
             self.report(out, rule, Where.Term(block))?
         }
         self.obligations(
@@ -359,6 +389,7 @@ const Verifier = struct {
             Site.Term(block),
             function.term_obligations(block),
             Where.Term(block),
+            &mut scratch.required,
         )
     }
 
@@ -412,9 +443,10 @@ const Verifier = struct {
         site: Site,
         carried: Run(ObligationId),
         at: Where,
+        required: &mut List(Obligation),
     ) Stop!void {
-        defer var required = List(Obligation).init(self.ctx.alloc())
-        oblige.required(self.ctx, function, self.types, site, &mut required)?
+        required.clear()
+        oblige.required(self.ctx, function, self.types, site, required)?
         var same = (carried.len as usize) == required.len()
         for (index, id) in carried.iter().enumerate() {
             let wanted = required.get(index) ?? break
@@ -428,7 +460,12 @@ const Verifier = struct {
     }
 
     // The shape of the `Deferred` groups, and that what a group writes stays inside groups.
-    fn groups(self: &Verifier, function: &Function, out: &mut List(Violation)) Stop!void {
+    fn groups(
+        self: &Verifier,
+        function: &Function,
+        out: &mut List(Violation),
+        places: &mut List(PlaceId),
+    ) Stop!void {
         let locals = function.locals().len as usize
         let insts = function.insts().len as usize
         defer var written = BitSet.init(self.ctx.alloc(), locals)?
@@ -441,7 +478,7 @@ const Verifier = struct {
         for id in function.insts().iter() {
             if grouped.contains(id.raw() as usize) { continue }
             mentioned.clear()
-            self.inst_locals(function, id, &mut mentioned)?
+            self.inst_locals(function, id, places, &mut mentioned)?
             for local in mentioned.as_slice() {
                 if written.contains(local.raw() as usize) {
                     self.report(out, .DeferredGroup, Where.Inst(id))?
@@ -450,7 +487,7 @@ const Verifier = struct {
         }
         for block in function.blocks().iter() {
             mentioned.clear()
-            self.term_locals(function, block, &mut mentioned)?
+            self.term_locals(function, block, places, &mut mentioned)?
             for local in mentioned.as_slice() {
                 if written.contains(local.raw() as usize) {
                     self.report(out, .DeferredGroup, Where.Term(block))?
@@ -497,7 +534,12 @@ const Verifier = struct {
 
     // A reserved borrow is a temporary without projections that one call takes with `move`, and
     // nothing else mentions.
-    fn reserved(self: &Verifier, function: &Function, out: &mut List(Violation)) Stop!void {
+    fn reserved(
+        self: &Verifier,
+        function: &Function,
+        out: &mut List(Violation),
+        places: &mut List(PlaceId),
+    ) Stop!void {
         let locals = function.locals().len as usize
         defer var reserved = BitSet.init(self.ctx.alloc(), locals)?
         for id in function.insts().iter() {
@@ -520,7 +562,7 @@ const Verifier = struct {
         defer var mentioned = List(LocalId).init(self.ctx.alloc())
         for id in function.insts().iter() {
             mentioned.clear()
-            self.inst_locals(function, id, &mut mentioned)?
+            self.inst_locals(function, id, places, &mut mentioned)?
             for local in mentioned.as_slice() { bump(&mut mentions, local) }
             let Inst.Call(call) = function.inst(id) else { continue }
             for arg in call.args {
@@ -532,7 +574,7 @@ const Verifier = struct {
         }
         for block in function.blocks().iter() {
             mentioned.clear()
-            self.term_locals(function, block, &mut mentioned)?
+            self.term_locals(function, block, places, &mut mentioned)?
             for local in mentioned.as_slice() { bump(&mut mentions, local) }
         }
         for index in reserved.iter() {
@@ -546,7 +588,12 @@ const Verifier = struct {
 
     // A local with a storage scope is mentioned only where every path to the mention has passed
     // its `StorageLive` and not its `StorageDead`.
-    fn storage(self: &Verifier, function: &Function, out: &mut List(Violation)) Stop!void {
+    fn storage(
+        self: &Verifier,
+        function: &Function,
+        out: &mut List(Violation),
+        places: &mut List(PlaceId),
+    ) Stop!void {
         let locals = function.locals().len as usize
         let alloc = self.ctx.alloc()
         defer var scoped = BitSet.init(alloc, locals)?
@@ -574,7 +621,7 @@ const Verifier = struct {
             defer var live = (entries.get(block.raw() as usize) ?? continue).clone(alloc)?
             for id in function.block_insts(block).iter() {
                 mentioned.clear()
-                self.inst_locals(function, id, &mut mentioned)?
+                self.inst_locals(function, id, places, &mut mentioned)?
                 for local in mentioned.as_slice() {
                     if not live.contains(local.raw() as usize) {
                         self.report(out, .Storage, Where.Inst(id))?
@@ -583,7 +630,7 @@ const Verifier = struct {
                 step_storage(&mut live, &function.inst(id))
             }
             mentioned.clear()
-            self.term_locals(function, block, &mut mentioned)?
+            self.term_locals(function, block, places, &mut mentioned)?
             for local in mentioned.as_slice() {
                 if not live.contains(local.raw() as usize) {
                     self.report(out, .Storage, Where.Term(block))?
@@ -592,24 +639,33 @@ const Verifier = struct {
         }
     }
 
-    // Narrows the entry sets until each is the intersection of what its predecessors leave.
+    // Narrows the entry sets until each is the intersection of what its predecessors leave.  A
+    // worklist in block order (Kildall's algorithm; rustc's dataflow engine iterates a work queue
+    // the same way): a block is walked again only after its entry set shrank.
     fn flow_storage(self: &Verifier, function: &Function, entries: &mut List(BitSet)) Stop!void {
         let alloc = self.ctx.alloc()
+        let locals = function.locals().len as usize
         defer var targets = List(BlockId).init(alloc)
-        var changed = true
-        while changed {
-            changed = false
+        defer var live = BitSet.init(alloc, locals)?
+        defer var queued = BitSet.init(alloc, function.blocks().len as usize)?
+        defer var work = Deque(BlockId).init(alloc)
+        for block in function.blocks().iter() {
+            work.push_back(block)?
+            _ = queued.insert(block.raw() as usize)
+        }
+        while work.pop_front() is Some(block) {
             self.ctx.check()?
-            for block in function.blocks().iter() {
-                defer var live = (entries.get(block.raw() as usize) ?? continue).clone(alloc)?
-                for id in function.block_insts(block).iter() {
-                    step_storage(&mut live, &function.inst(id))
-                }
-                targets.clear()
-                function.terminator(block).targets(&mut targets)?
-                for target in targets.as_slice() {
-                    let entry = entries.get_mut(target.raw() as usize) ?? continue
-                    changed = entry.intersect_with(&live) or changed
+            _ = queued.remove(block.raw() as usize)
+            _ = live.assign(entries.get(block.raw() as usize) ?? continue)
+            for id in function.block_insts(block).iter() {
+                step_storage(&mut live, &function.inst(id))
+            }
+            targets.clear()
+            function.terminator(block).targets(&mut targets)?
+            for target in targets.as_slice() {
+                let entry = entries.get_mut(target.raw() as usize) ?? continue
+                if entry.intersect_with(&live) and queued.insert(target.raw() as usize) {
+                    work.push_back(target)?
                 }
             }
         }
@@ -621,23 +677,25 @@ const Verifier = struct {
         self: &Verifier,
         function: &Function,
         id: InstId,
+        places: &mut List(PlaceId),
         out: &mut List(LocalId),
     ) Stop!void {
-        defer var places = List(PlaceId).init(self.ctx.alloc())
-        function.inst(id).places(&mut places)?
-        self.place_locals(function, &places, out)
+        places.clear()
+        function.inst(id).places(places)?
+        self.place_locals(function, places, out)
     }
 
     fn term_locals(
         self: &Verifier,
         function: &Function,
         block: BlockId,
+        places: &mut List(PlaceId),
         out: &mut List(LocalId),
     ) Stop!void {
-        defer var places = List(PlaceId).init(self.ctx.alloc())
-        function.terminator(block).places(&mut places)?
+        places.clear()
+        function.terminator(block).places(places)?
         if function.terminator(block) is .Return { out.push(function.result())? }
-        self.place_locals(function, &places, out)
+        self.place_locals(function, places, out)
     }
 
     fn place_locals(

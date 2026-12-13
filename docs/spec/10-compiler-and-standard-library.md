@@ -21,7 +21,10 @@ reserved for std.
   `T0001` (implementation-defined until now).
 - Only std may declare one: `@intrinsic` anywhere else is `I0002` ("reserved for the standard library"), for
   known and unknown names alike.  User code reaches intrinsics only
-  through std's wrappers.
+  through std's wrappers.  The exception is the start-up module (10.3.1): the compiler's own `runtime/start.charmi`,
+  which the driver adds to every program.  It alone declares the `rt.*` and `start.*` names and `x86.cpuid` /
+  `x86.xgetbv`; a declaration of one of them anywhere else, std included, is `I0002` ("`NAME` is reserved for the
+  compiler's start-up code").
 - The declaration has no body and is not a member of a type; otherwise `I0002` (implementation-defined until now).
 - One name may be declared in any number of std modules; every declaration denotes the same operation and, for
   the state intrinsics, the same storage.
@@ -47,7 +50,7 @@ reserved for std.
   is `T1006`, also for an instruction of another architecture unless the call is under an `if arch.cpu_has(..)` /
   `comptime if target.has_feature(..)` that excludes it.
 
-std declares 97 names (121 declarations).  Signatures below are as std declares them; "Declared at" lists every
+std declares 97 names (121 declarations); the start-up module declares 6 more.  Signatures below are as std declares them; "Declared at" lists every
 declaration.
 
 #### `arch`
@@ -367,6 +370,51 @@ All are compile-time only (ct-only); none is `unsafe`.
   `ident_at`, `gensym` is `C0003` ("makes a `Token`, which exists only at compile time") (implementation-defined
   until now).
 
+#### `rt`
+
+Declared only by the start-up module (10.3.1).  Both are state intrinsics, like `heap.tls_stripe`: the back end that
+emits a use defines the storage, `linkonce_odr` and hidden, so the linker keeps one.
+
+| Name | Signature | U | CT | Declared at |
+|---|---|---|---|---|
+| `rt.cpu_features` | `fn() *mut u64` | | C0003 | runtime/start.charmi |
+| `rt.stack_low` | `fn() *mut usize` | | C0003 | runtime/start.charmi |
+
+| Storage | Size | Align | Initial | Lifetime / sharing | Symbol |
+|---|---|---|---|---|---|
+| `rt.cpu_features` | one `u64` | 8 | 0 | one per process | `charmi.cpu_features` |
+| `rt.stack_low` | one `usize` | 8 | 0 at thread start | one per thread, local-exec in a static build | `charmi.stack_low` |
+
+- `cpu_features()`: the word the start-up fills once, before any thread runs, with the features of the CPU
+  running the program: bit `n` is set when the CPU has the feature numbered `n` in the compiler's feature table
+  (the order of `std.target`'s feature names for the architecture).  A run-time `arch.cpu_has(name)` reads it.
+- `stack_low()`: the thread's `@recursive` stack limit (10.3.9), the word `thread.set_stack_low` writes and a
+  `@recursive` prologue reads.  The start-up writes the main thread's limit through it.
+
+#### `start`
+
+Declared only by the start-up module (10.3.1).  They exist for the code that runs before the C library's start-up
+in a static Linux executable, when no relocation has been applied yet: neither reads a global variable, a GOT
+entry or any other word the dynamic relocations would patch.
+
+| Name | Signature | U | CT | Declared at |
+|---|---|---|---|---|
+| `start.trampoline` | `fn(prepare: extern "c" fn(*mut usize) void) never` | U | C0003 | runtime/start.charmi |
+| `start.symbol_address` | `fn(comptime name: []u8) usize` | | C0003 | runtime/start.charmi |
+
+- `trampoline(prepare)` is the whole body of the function that contains it, which must be a module-level
+  `@export("charmi_entry")` function with no parameters and the result `never`, and must contain nothing else
+  (`T0001` otherwise).  That function becomes the executable's entry: the back end emits no prologue for it.  On
+  entry it keeps the stack pointer the kernel passed and the register the C start-up reads as its finalizer
+  (`rdx` on x86-64, `x0` on aarch64), aligns the stack to 16 bytes, calls `prepare(sp)` with that stack
+  pointer, which points at `argc`, restores both registers and the stack pointer, and jumps to the C library's
+  `_start` (LLVM-libc's), which then runs as if it had been the entry.  `prepare` runs before any relocation:
+  what it may do is in the section's introduction.  Only x86-64 and aarch64 Linux have it (`F0204` elsewhere).
+- `symbol_address(name)`: the run-time address of the linker-defined symbol `name`, computed relative to the
+  program counter, so it is correct before relocation.  `name` is `__ehdr_start` (the ELF header, the load
+  address of the executable) or `_DYNAMIC` (the dynamic section); another name is `T0001`.  Only ELF targets
+  have it (`F0204` elsewhere).
+
 #### `sys`
 
 | Name | Signature | U | CT | Declared at |
@@ -437,10 +485,16 @@ makes a call well-defined); each is evaluated exactly at compile time.
 | `x86.pshufb` | `fn(a: Vector(16, u8), b: Vector(16, u8)) Vector(16, u8)` | `ssse3` | lane i: 0 if bit 7 of `b[i]`, else `a[b[i] & 15]` | std/arch/x86.charmi |
 | `x86.crc32c_u8` / `_u16` / `_u32` | `fn(crc: u32, x: u8/u16/u32) u32` | `crc32` | CRC-32C (Castagnoli, reflected poly 0x82F63B78) of x's 1/2/4 bytes, little endian, into state `crc` | std/arch/x86.charmi |
 | `x86.crc32c_u64` | `fn(crc: u64, x: u64) u64` | `crc32` | as above, 8 bytes; the state is the low 32 bits | std/arch/x86.charmi |
+| `x86.cpuid` | `fn(leaf: u32, subleaf: u32) [4]u32` | -- | `eax`, `ebx`, `ecx`, `edx` of `cpuid` with `eax = leaf`, `ecx = subleaf` | runtime/start.charmi |
+| `x86.xgetbv` | `fn(index: u32) u64` | -- | `edx:eax` of `xgetbv` with `ecx = index` | runtime/start.charmi |
 | `aarch64.tbl1` | `fn(t: Vector(16, u8), idx: Vector(16, u8)) Vector(16, u8)` | `neon` | lane i: `t[idx[i]]`, 0 for an index ≥ 16 | std/arch/aarch64.charmi |
 | `aarch64.crc32b` / `h` / `w` / `x` | `fn(crc: u32, x: u8/u16/u32/u64) u32` | `crc` | CRC-32 (IEEE 802.3, reflected poly 0xEDB88320) of x's 1/2/4/8 bytes, little endian | std/arch/aarch64.charmi |
 
 - No inversion before or after: the caller does that (`!crc32c(!0, ..)`).
+- `x86.cpuid` and `x86.xgetbv` are the start-up module's (the introduction of 10.1): no CPU feature is required,
+  neither is evaluated at compile time (`C0003`), and `xgetbv` is `unsafe`, since it faults unless
+  `cpuid(1, 0)` reports `OSXSAVE` (bit 27 of `ecx`).  On aarch64 the start-up reads the features from the C
+  library's `getauxval(AT_HWCAP)` and `getauxval(AT_HWCAP2)`, an ordinary C call.
 
 ### 10.2 Builtins and attributes
 
@@ -597,6 +651,10 @@ with the compiler: they change together.
    (`--c-malloc=charmi`).  This holds for `main(env: &Env)` and `main(env: Env)` alike.
 10. A `main` whose error type is not an enum, or an error with a linear payload, is `T0501` (7.3 lists the valid
     forms); no start-up is generated for it.
+11. **The start-up module.**  The start-up is Charmi source compiled with the program like any module: the
+    compiler's `runtime/start.charmi`, which the driver adds to every program it links.  It defines the entry
+    `charmi_entry` of a static Linux executable (10.1 `start`), which applies the `RELATIVE` relocations (8.3)
+    before the C library's `_start` runs, and it fills `rt.cpu_features` (rule 2 (b)).  User code cannot name it.
 
 #### 10.3.2 Test, bench and fuzz runners
 
@@ -777,7 +835,7 @@ runs `j()`, else go to 6.
 #### 10.3.9 Thread-local storage the compiler uses
 
 1. Per thread, zero at thread start, local-exec in static builds (8.3), invisible to Charmi code except through the
-   two intrinsics named:
+   two intrinsics named and, for the start-up module (10.3.1 rule 11), `rt.stack_low`:
 
    | Word | What | Set by |
    |---|---|---|

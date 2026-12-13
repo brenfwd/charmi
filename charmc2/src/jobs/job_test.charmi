@@ -1,0 +1,329 @@
+// jobs.job_test: what a job sees, exercised on running pools: scopes, futures, cancellation, slots, stacks.
+
+import base.stop.Stop
+import base.stop.fatal_bug
+import jobs.job.Job
+import jobs.job.size_class
+import jobs.locals.SEGMENT
+import jobs.pool.Config
+import jobs.pool.Pool
+import jobs.testkit.Gauge
+import jobs.testkit.Session
+import jobs.testkit.churn
+import jobs.testkit.fanned
+import jobs.testkit.run_in
+import jobs.testkit.spawn_each
+import std.collections.List
+import std.mem.Allocator
+import std.sync.Atomic
+import std.sync.Mutex
+import std.testing
+import std.thread
+
+test "a scope's jobs all run" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    defer let total = Atomic(u64).init(0)
+    let r = pool.run(u64, fn |&total| (job) Stop!u64 {
+        job.scope(fn |&total| (s) Stop!void {
+            for k in 0u64..100 {
+                s.spawn(fn |&total, k| (job) Stop!void {
+                    job.ctx.check()?
+                    _ = total.fetch_add(k, .Relaxed)
+                    Ok()
+                })?
+            }
+            Ok()
+        })?
+        Ok(total.load(.Relaxed))
+    })
+    testing.expect_eq(4950u64, r?)?
+}
+
+test "nested scopes run every leaf once" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        let (sum, stats) = fanned(alloc, Config.for_threads(threads), 3, 4)?
+        // 64 leaves, paths 000..333 in decimal: each place holds each digit 0..3 sixteen times.
+        testing.expect_eq(6u64 * 16 * 111, sum)?
+        testing.expect_eq(1 + 4 + 16 + 64, stats.ordinary.jobs)?
+    }
+}
+
+// Jobs a cancelling test spawns in one scope.
+const CANCEL_JOBS: u64 = 10000
+
+// Runs `CANCEL_JOBS` jobs in one scope on `threads` threads, the `k`th calling `each(k, ran,
+// cancel)` and then checking its context; the run's outcome and how many jobs counted themselves
+// in `ran`.
+fn cancelled_run(
+    alloc: Allocator,
+    threads: u32,
+    comptime F: fn(u64, &Atomic(u32), &Atomic(bool)) void,
+    each: F,
+) Stop!(Stop!void, u32) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(threads))?
+    defer let ran = Atomic(u32).init(0)
+    let cancel = &session.cancel
+    let r = pool.run(void, fn |&ran, cancel, each| (job) Stop!void {
+        spawn_each(job, CANCEL_JOBS, fn |&ran, cancel, each| (job, k) Stop!void {
+            each(k, &ran, cancel)
+            job.ctx.check()
+        })
+    })
+    Ok((r, ran.load(.SeqCst)))
+}
+
+test "cancelling with 10,000 jobs queued starts none of the rest" (alloc: Allocator) {
+    let (r, ran) = cancelled_run(alloc, 1, fn (k, ran, cancel) void {
+        _ = ran.fetch_add(1, .SeqCst)
+        // On one thread the scope's end runs its jobs in spawn order: the tenth cancels.
+        if k == 9 { cancel.store(true, .SeqCst) }
+    })?
+    expect r is Err(Stop.Cancelled)
+    testing.expect_eq(10u32, ran)?
+}
+
+test "cancelling a parallel run stops the scope with Cancelled" (alloc: Allocator) {
+    let (r, ran) = cancelled_run(alloc, 4, fn (k, ran, cancel) void {
+        if ran.fetch_add(1, .SeqCst) == 100 { cancel.store(true, .SeqCst) }
+        _ = churn(k, 100)
+    })?
+    expect r is Err(Stop.Cancelled)
+    expect (ran as u64) < CANCEL_JOBS
+}
+
+test "a scope reports its first failed job in spawn order, with its reason" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        defer let session = Session.init()?
+        defer var pool = session.pool(alloc, Config.for_threads(threads))?
+        let r = pool.run(void, fn (job) Stop!void {
+            job.scope(fn (s) Stop!void {
+                for k in 0u32..16 {
+                    s.spawn(fn |k| (job) Stop!void {
+                        if k == 3 { return Err(job.ctx.unimplemented("three")) }
+                        if k == 7 { return Err(job.ctx.bug("seven")) }
+                        Ok()
+                    })?
+                }
+                Ok()
+            })
+        })
+        expect r is Err(Stop.Unimplemented)
+        let reason = pool.reason() ?? return Err(testing.fail("no reason was kept"))
+        expect reason.what == "three"
+    }
+}
+
+test "heavy slots for child processes respect the heavy limit" (alloc: Allocator) {
+    defer let gauge = Gauge.init()
+    let config = Config { threads: 6, heavy: 2, spares: 6 }
+    _ = run_in(alloc, config, void, fn |&gauge| (job) Stop!void {
+        job.scope(fn |&gauge| (s) Stop!void {
+            for k in 0u64..60 {
+                s.spawn(fn |&gauge, k| (job) Stop!void {
+                    let slot = job.acquire(.Heavy)?
+                    gauge.enter()
+                    _ = churn(k, 2000)
+                    gauge.leave()
+                    slot.deinit()
+                    Ok()
+                })?
+            }
+            Ok()
+        })
+    })?
+    expect gauge.peak.load(.SeqCst) <= 2
+}
+
+test "a heavy job's own slot and heavy children run under its permit" (alloc: Allocator) {
+    let config = Config { threads: 1, heavy: 1, spares: 0 }
+    let (n, _) = run_in(alloc, config, u32, fn (job) Stop!u32 {
+        defer let outer = job.spawn_future(u32, .Heavy, 1, fn (job) Stop!u32 {
+            let slot = job.acquire(.Heavy)?
+            slot.deinit()
+            defer let inner = job.spawn_future(u32, .Heavy, 2, fn (job) Stop!u32 { Ok(41) })?
+            match job.wait(u32, &inner) {
+                .Done(v) => Ok(*v + 1),
+                .Cycle(_) => Err(.Bug),
+                .Stopped(e) => Err(e),
+            }
+        })?
+        match job.wait(u32, &outer) {
+            .Done(v) => Ok(*v),
+            .Cycle(_) => Err(.Bug),
+            .Stopped(e) => Err(e),
+        }
+    })?
+    testing.expect_eq(42u32, n)?
+}
+
+// The bytes of `wide_frame`'s array: more than a `SEGMENT` holds (a debug build keeps a second
+// copy of the initializer, so its frame is about twice this).
+const WIDE: usize = 1280 * 1024
+
+// Fills an array of `WIDE` bytes in its own frame and sums them.
+fn wide_frame() u64 {
+    let bytes: [WIDE]u8 = [1] ** WIDE
+    var sum: u64 = 0
+    for b in bytes { sum += b as u64 }
+    sum
+}
+
+test "a call whose frame is bigger than a segment runs on a sized one" (alloc: Allocator) {
+    let (sum, _) = run_in(alloc, Config.for_threads(2), u64, fn (job) Stop!u64 {
+        job.grow_stack_sized(3 * SEGMENT, u64, fn (job) Stop!u64 {
+            _ = job
+            Ok(wide_frame())
+        })
+    })?
+    testing.expect_eq(WIDE as u64, sum)?
+}
+
+// What the closure on a grown stack adds to the local it borrows.
+const ADDED_ON_SEGMENT: u64 = 41
+
+// Adds `ADDED_ON_SEGMENT` to a local through a closure run on a grown stack, then uses the local
+// again.
+fn borrowed_on_segment(job: &Job) Stop!u64 {
+    var count: u64 = 1
+    let seen = add_on_segment(job, &mut count)?
+    count += seen
+    Ok(count)
+}
+
+// Adds `ADDED_ON_SEGMENT` to `*counter` on a grown stack; keeps neither the job nor the counter.
+fn add_on_segment(@noescape job: &Job, @noescape counter: &mut u64) Stop!u64 {
+    job.grow_stack(u64, fn |counter| (job) Stop!u64 {
+        _ = job
+        *counter += ADDED_ON_SEGMENT
+        Ok(*counter)
+    })
+}
+
+test "a closure that borrows a caller's local mutably runs on a grown stack" (alloc: Allocator) {
+    let (total, _) = run_in(alloc, Config.for_threads(1), u64, borrowed_on_segment)?
+    testing.expect_eq(84u64, total)?
+}
+
+test "sized segments come in powers of two from one segment up" {
+    testing.expect_eq(SEGMENT, size_class(0))?
+    testing.expect_eq(SEGMENT, size_class(SEGMENT))?
+    testing.expect_eq(2 * SEGMENT, size_class(SEGMENT + 1))?
+    testing.expect_eq(4 * SEGMENT, size_class(3 * SEGMENT))?
+}
+
+test "jobs with their own holds on a cell outlive the frame of the cell's owner" (
+    alloc: Allocator,
+) {
+    let (_, stats) = run_in(alloc, Config.for_threads(4), void, fn (job) Stop!void {
+        defer let mine = job.future_for(u64, job.id(), 7)?
+        let waiter = mine.clone()
+        defer let x = job.spawn_future(void, .Ordinary, 8, fn |waiter| (job) Stop!void {
+            let got = match job.wait(u64, &waiter) {
+                .Done(v) => *v,
+                .Cycle(_) | .Stopped(_) => 0,
+            }
+            waiter.deinit()
+            // Nobody waits for `x`: a wrong value ends the test process.
+            if got != 5 { fatal_bug("a hold on a cell read a wrong value") }
+            Ok()
+        })?
+        let completer = mine.clone()
+        defer let z = job.spawn_future(void, .Ordinary, 9, fn |completer| (job) Stop!void {
+            completer.complete(5)
+            completer.deinit()
+            Ok()
+        })?
+        // This job returns at once: `x` and `z` use their own holds after its frame is gone.
+        Ok()
+    })?
+    testing.expect_eq(3u64, stats.ordinary.jobs)?
+}
+
+test "a job cancelled before it starts still releases what it owns" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(1))?
+    let cancel = &session.cancel
+    let r = pool.run(void, fn |cancel| (job) Stop!void {
+        defer let mine = job.future_for(u64, job.id(), 1)?
+        let held = mine.clone()
+        cancel.store(true, .SeqCst)
+        // Queued after the cancel: it is never started, but its hold on `mine` is dropped.
+        defer let x = job.spawn_future(u64, .Ordinary, 2, fn |held| (job) Stop!u64 {
+            held.deinit()
+            job.ctx.check()?
+            Ok(1)
+        })?
+        mine.complete(0)
+        Ok()
+    })
+    _ = r
+}
+
+// What a long-lived owner of a pool keeps: results its jobs write, read and changed between runs.
+const Ledger = linear struct {
+    entries: Mutex(List(u64)),
+
+    // One run on the caller's pool: a scope of `count` jobs, each adding its number.
+    fn fill(self: &mut Ledger, pool: &mut Pool, count: u64) Stop!void {
+        let entries = &self.entries
+        pool.run(void, fn |entries, count| (job: &Job) Stop!void {
+            job.scope(fn |entries, count| (s) Stop!void {
+                for n in 0..count {
+                    s.spawn(fn |entries, n| (job: &Job) Stop!void {
+                        _ = job
+                        var held = entries.lock()
+                        defer held.unlock()
+                        held.get_mut().push(n)?
+                        Ok()
+                    })?
+                }
+                Ok()
+            })
+        })
+    }
+
+    // Takes what the jobs wrote out: the owner changes its data between runs.
+    fn drain_sum(self: &mut Ledger) u64 {
+        var sum: u64 = 0
+        let list = self.entries.get_mut()
+        for n in list.as_slice() { sum += n }
+        list.clear()
+        sum
+    }
+}
+
+// Two runs on one pool the caller passes in, with the owner's data changed in between.
+fn two_rounds(pool: &mut Pool, ledger: &mut Ledger) Stop!(u64, u64) {
+    ledger.fill(pool, 10)?
+    let first = ledger.drain_sum()
+    ledger.fill(pool, 5)?
+    Ok((first, ledger.drain_sum()))
+}
+
+test "jobs write into data the pool's owner keeps, which it changes between runs" (
+    alloc: Allocator,
+) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    var ledger = Ledger { entries: Mutex(List(u64)).init(List(u64).init(alloc)) }
+    let sums = two_rounds(&mut pool, &mut ledger)
+    let Ledger { entries } = ledger
+    entries.into_inner().deinit()
+    testing.expect_eq((45u64, 10u64), sums?)?
+}
+
+test "a thread runs on two pools in turn while both are alive" (alloc: Allocator) {
+    defer let first_session = Session.init()?
+    defer var first = first_session.pool(alloc, Config.for_threads(2))?
+    defer let second_session = Session.init()?
+    defer var second = second_session.pool(alloc, Config.for_threads(2))?
+    defer var ledger = Ledger { entries: Mutex(List(u64)).init(List(u64).init(alloc)) }
+    ledger.fill(&mut first, 3)?
+    testing.expect_eq(3u64, ledger.drain_sum())?
+    ledger.fill(&mut second, 4)?
+    testing.expect_eq(6u64, ledger.drain_sum())?
+    ledger.fill(&mut first, 5)?
+    testing.expect_eq(10u64, ledger.drain_sum())?
+}

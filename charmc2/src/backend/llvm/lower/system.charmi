@@ -1,0 +1,213 @@
+// backend.llvm.lower.system: the intrinsic operations of 10.1 on the process, the thread and the C
+// library: `bench`, `fiber`, `heap`, `sys`, `thread` and `valgrind`.
+//
+// Exports, each imported by name (`import backend.llvm.lower.system.system_op`): `system_op`.
+//
+// The state std keeps outside any declaration (`bench.state`, `heap.process_state`, the
+// thread-local slots) is a zeroed object every object that uses it defines as `linkonce_odr`, so
+// the linker keeps one; its name is in `backend.abi.runtime`.  The C library's facts are those of
+// the target's C library: LLVM-libc on Linux, the system's on macOS (`sys.c_layout` was measured
+// with clang over each library's headers).  WASI has none: there `sys.c_layout` names an undefined
+// object, so a program using it fails to link (10.1).
+
+import backend.abi.runtime.BENCH_SINK
+import backend.abi.runtime.BENCH_STATE
+import backend.abi.runtime.C_LAYOUT
+import backend.abi.runtime.FIBER_SWITCH
+import backend.abi.runtime.FIBER_TLS_SLOT
+import backend.abi.runtime.HEAP_C_STATE
+import backend.abi.runtime.HEAP_PROCESS_STATE
+import backend.abi.runtime.HEAP_TLS_STRIPE
+import backend.abi.runtime.STACK_LOW
+import backend.abi.runtime.STACK_RESERVE
+import backend.llvm.ir.body.Flags
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.intrinsics.arg
+import backend.llvm.lower.intrinsics.result
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.Intrinsic
+
+// The objects of std's state: name, bytes, alignment, and whether each thread has its own.
+const State = struct {
+    name: []u8,
+    bytes: u64,
+    align: u32,
+    thread_local: bool,
+}
+
+// `sys.c_layout`'s six words on Linux (LLVM-libc) and on macOS: the offsets in `struct stat` of
+// `st_mode`, `st_size`, `st_mtim.tv_sec` and `st_mtim.tv_nsec`, then the sizes of
+// `pthread_mutex_t` and `pthread_cond_t`.
+const LINUX_C_LAYOUT: [6]u64 = [16, 48, 72, 80, 24, 24]
+const MACOS_C_LAYOUT: [6]u64 = [4, 96, 48, 56, 64, 48]
+
+/// Lowers the operation `i` on the process, the thread or the C library.
+pub fn system_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let word = x.s.layouts.target.pointer_bytes() as u64
+    match i.op {
+        .BenchState => state(l, ctx, x, i, State {
+            name: BENCH_STATE,
+            bytes: 1024,
+            align: 16,
+            thread_local: false
+        }),
+        .HeapProcessState => state(l, ctx, x, i, State {
+            name: HEAP_PROCESS_STATE,
+            bytes: 16384,
+            align: 16,
+            thread_local: false
+        }),
+        .HeapCState => state(l, ctx, x, i, State {
+            name: HEAP_C_STATE,
+            bytes: 4096,
+            align: 16,
+            thread_local: false
+        }),
+        .HeapTlsStripe => state(l, ctx, x, i, State {
+            name: HEAP_TLS_STRIPE,
+            bytes: word,
+            align: word.truncate(u32),
+            thread_local: true
+        }),
+        .FiberTlsSlot => state(l, ctx, x, i, State {
+            name: FIBER_TLS_SLOT,
+            bytes: word,
+            align: word.truncate(u32),
+            thread_local: true
+        }),
+        .BenchKeepAddr => keep_addr(l, ctx, x, i),
+        .FiberSwitch => call_with_pointers(l, ctx, x, i, FIBER_SWITCH, 2),
+        // `free(p)`: no supported C library declares `free_sized`.
+        .HeapCFree => call_with_pointers(l, ctx, x, i, "free", 1),
+        .HeapCMaxAlign => usize_result(l, ctx, x, i, x.s.layouts.target.malloc_align() as u128),
+        .SysSpawnAddchdir => spawn_addchdir(l, ctx, x, i),
+        .SysCLayout => c_layout(l, ctx, x, i),
+        .SysErrnoLocation => {
+            let name = if x.s.target.os == .Macos { "__error" } else { "__llvm_libc_errno" }
+            let ptr = l.m.ptr(ctx)?
+            let at = l.call_named(ctx, name, ptr, &[], &[])?
+            result(l, ctx, x, i, at)
+        },
+        .ThreadSetStackLow => set_stack_low(l, ctx, x, i),
+        // Without `--valgrind` a request is the constant 0 and emits nothing.
+        .ValgrindRequest => usize_result(l, ctx, x, i, 0),
+        _ => Err(ctx.bug("llvm lower: an operation that is not on the process")),
+    }
+}
+
+// Gives the operation the address of the state object `st`, defined here.
+fn state(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, st: State) Stop!void {
+    let i8 = l.int(ctx, 8)?
+    let ty = l.m.array(ctx, st.bytes, i8)?
+    let g = l.m.global(ctx, st.name, .Variable(ty))?
+    let zero = l.m.zero(ctx, ty)?
+    let info = l.m.global_mut(ctx, g)?
+    info.linkage = .LinkOnceOdr
+    info.hidden = true
+    info.thread_local = st.thread_local
+    info.align = st.align
+    info.init = Some(zero)
+    result(l, ctx, x, i, Value.Global(g))
+}
+
+// `bench.keep_addr(p)`: `p` stored with sequentially consistent ordering into a word only this
+// operation writes.  The store cannot be removed, `p` escapes, and the ordering makes every
+// memory `p` reaches count as read and written there.
+fn keep_addr(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let p = arg(l, ctx, x, i, 0)?
+    let ptr = l.m.ptr(ctx)?
+    let sink = l.m.global(ctx, BENCH_SINK, .Variable(ptr))?
+    let none = l.m.zero(ctx, ptr)?
+    let word = x.s.layouts.target.pointer_bytes()
+    let info = l.m.global_mut(ctx, sink)?
+    info.linkage = .LinkOnceOdr
+    info.hidden = true
+    info.align = word
+    info.init = Some(none)
+    l.b.store(ctx, Value.Global(sink), p, word, .SeqCst)
+}
+
+// A call of the routine `name`, which returns nothing, with the operation's first `count`
+// operands, all pointers.
+fn call_with_pointers(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    i: &Intrinsic,
+    name: []u8,
+    count: usize,
+) Stop!void {
+    defer var args = List(Value).init(ctx.alloc())
+    defer var params = List(Ty).init(ctx.alloc())
+    let ptr = l.m.ptr(ctx)?
+    for k in 0..count {
+        args.push(arg(l, ctx, x, i, k)?)?
+        params.push(ptr)?
+    }
+    let void = l.m.void(ctx)?
+    _ = l.call_named(ctx, name, void, params.as_slice(), args.as_slice())?
+    Ok()
+}
+
+fn usize_result(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic, n: u128) Stop!void {
+    let t = l.int(ctx, x.s.layouts.target.pointer_bytes() * 8)?
+    let v = l.const_int(ctx, t, n)?
+    result(l, ctx, x, i, v)
+}
+
+// `sys.spawn_addchdir(fa, path)`: the C library's `posix_spawn_file_actions_addchdir`, `_np` on
+// macOS.
+fn spawn_addchdir(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let fa = arg(l, ctx, x, i, 0)?
+    let path = arg(l, ctx, x, i, 1)?
+    let name = if x.s.target.os == .Macos {
+        "posix_spawn_file_actions_addchdir_np"
+    } else {
+        "posix_spawn_file_actions_addchdir"
+    }
+    let ptr = l.m.ptr(ctx)?
+    let i32 = l.int(ctx, 32)?
+    let status = l.call_named(ctx, name, i32, &[ptr, ptr], &[fa, path])?
+    result(l, ctx, x, i, status)
+}
+
+// `sys.c_layout()`: the address of the target's six words, a constant every object defines the
+// same; on a target without a C library an object nothing defines.
+fn c_layout(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let word = x.s.layouts.target.pointer_bytes()
+    let usize_ty = l.int(ctx, word * 8)?
+    let ty = l.m.array(ctx, 6, usize_ty)?
+    let g = l.m.global(ctx, C_LAYOUT, .Variable(ty))?
+    let words = match x.s.target.os {
+        .Linux => &LINUX_C_LAYOUT,
+        .Macos => &MACOS_C_LAYOUT,
+        .Wasi => return result(l, ctx, x, i, Value.Global(g)),
+    }
+    defer var elems = List(Value).init(ctx.alloc())
+    for w in words { elems.push(l.const_int(ctx, usize_ty, w as u128)?)? }
+    let init = l.m.aggregate(ctx, ty, elems.as_slice())?
+    let info = l.m.global_mut(ctx, g)?
+    info.linkage = .LinkOnceOdr
+    info.hidden = true
+    info.constant = true
+    info.align = word
+    info.init = Some(init)
+    result(l, ctx, x, i, Value.Global(g))
+}
+
+// `thread.set_stack_low(lo)`: the thread's stack limit becomes `lo` plus the reserve.
+fn set_stack_low(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let lo = arg(l, ctx, x, i, 0)?
+    let word = x.s.layouts.target.pointer_bytes()
+    let usize_ty = l.int(ctx, word * 8)?
+    let reserve = l.const_int(ctx, usize_ty, STACK_RESERVE as u128)?
+    let limit = l.b.binary(ctx, &mut l.m, .Add, lo, reserve, Flags.NONE)?
+    let ptr = l.m.ptr(ctx)?
+    let low = l.m.global(ctx, STACK_LOW, .Variable(ptr))?
+    l.m.global_mut(ctx, low)?.thread_local = true
+    l.b.store(ctx, Value.Global(low), limit, word, .NotAtomic)
+}

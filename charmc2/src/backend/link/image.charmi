@@ -1,0 +1,275 @@
+// backend.link.image: what a linked ELF executable is, read back, and the checks specification
+// 8.3 makes of it after the link.
+//
+// Exports, each imported by name (`import backend.link.image.read_image`): `read_image`, `Image`,
+// `ElfKind`, `check_image`.
+//
+// `obj`'s reader reads relocatable objects; an executable is read here, with `obj`'s byte reader
+// (`backend.obj.bytes.Input`, which checks every offset against the file) and its ELF constants:
+// the file header, the program headers and the dynamic section (System V gABI chapter 5), and
+// the types of the dynamic relocations.  That is what the checks need, as lld's own
+// `--print-...` and `llvm-readelf -d -r` read it.
+//
+// The checks: a static position-independent executable is `ET_DYN` with an entry (lld only warns
+// when the entry symbol is missing), no program interpreter and no needed library, and holds only `RELATIVE` relocations (in RELA or RELR form), the only
+// kind the start-up applies; an `IRELATIVE` (an `ifunc`) or any other is `F0202` with the help
+// "build with `--no-pie`".  A fixed-address one is `ET_EXEC` with no interpreter.  The messages
+// cannot be observed from the installed compiler (no input of the corpus makes such a
+// relocation); they say what 8.3 says.
+
+import backend.link.plan.Kind
+import backend.obj.bytes.Input
+import backend.obj.bytes.ReadError
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.message_of
+import targets.arch.Arch
+
+// gABI 4.2: the identification bytes this reader accepts (64-bit, little-endian) and the
+// machines (x86-64, AArch64).  `backend.obj.elf` keeps its own to its directory.
+const ELF_MAGIC: []u8 = "\x7fELF"
+const EI_CLASS: u64 = 4
+const EI_DATA: u64 = 5
+const ELFCLASS64: u8 = 2
+const ELFDATA2LSB: u8 = 1
+const EM_X86_64: u16 = 62
+const EM_AARCH64: u16 = 183
+// gABI 4.2: the fields of `Elf64_Ehdr` read here.
+const E_TYPE: u64 = 16
+const E_MACHINE: u64 = 18
+const E_ENTRY: u64 = 24
+const E_PHOFF: u64 = 32
+const E_PHENTSIZE: u64 = 54
+const E_PHNUM: u64 = 56
+const ET_EXEC: u16 = 2
+const ET_DYN: u16 = 3
+// gABI 5.1: `Elf64_Phdr`, its size and the fields read; the segment types.
+const PHDR_SIZE: u64 = 56
+const P_TYPE: u64 = 0
+const P_OFFSET: u64 = 8
+const P_VADDR: u64 = 16
+const P_FILESZ: u64 = 32
+const PT_LOAD: u32 = 1
+const PT_DYNAMIC: u32 = 2
+const PT_INTERP: u32 = 3
+const PT_GNU_RELRO: u32 = 0x6474e552
+// gABI 5.2: `Elf64_Dyn` and the tags read.
+const DYN_SIZE: u64 = 16
+const DT_NULL: u64 = 0
+const DT_NEEDED: u64 = 1
+const DT_PLTRELSZ: u64 = 2
+const DT_RELA: u64 = 7
+const DT_RELASZ: u64 = 8
+const DT_JMPREL: u64 = 23
+const DT_RELRSZ: u64 = 35
+// gABI 4.5: `Elf64_Rela`; the type is the low 32 bits of `r_info`.
+const RELA_SIZE: u64 = 24
+const R_INFO: u64 = 8
+// The processor supplements' relative and ifunc relocations.
+const R_X86_64_RELATIVE: u32 = 8
+const R_X86_64_IRELATIVE: u32 = 37
+const R_AARCH64_RELATIVE: u32 = 1027
+const R_AARCH64_IRELATIVE: u32 = 1032
+
+/// The file type of an executable.
+pub const ElfKind = enum {
+    /// `ET_EXEC`: loaded at its fixed address.
+    Fixed,
+    /// `ET_DYN`: position independent.
+    PositionIndependent,
+}
+
+/// What the checks read of a linked ELF executable.
+pub const Image = struct {
+    pub arch: Arch,
+    pub kind: ElfKind,
+    /// The entry address; 0 when the linker found no entry symbol.
+    pub entry: u64,
+    /// A `PT_INTERP` segment: a dynamic loader is named.
+    pub interpreter: bool,
+    /// The number of `DT_NEEDED` entries: shared libraries.
+    pub needed: u32,
+    /// A `PT_GNU_RELRO` segment, which the start-up makes read-only.
+    pub relro: bool,
+    /// The `RELATIVE` relocations in RELA form, and the bytes of the RELR table.
+    pub relative: u64,
+    pub relr_bytes: u64,
+    /// The `IRELATIVE` relocations.
+    pub irelative: u64,
+    /// The type of the first relocation of another kind.
+    pub other: ?u32,
+}
+
+// Where the dynamic section's relocation tables are, as addresses.
+const Tables = struct {
+    rela: ?u64,
+    rela_size: u64,
+    jmprel: ?u64,
+    jmprel_size: u64,
+}
+
+/// Reads the ELF executable `data` (64-bit, little-endian, x86-64 or AArch64).
+pub fn read_image(data: []u8) ReadError!Image {
+    let input = Input.init(data)
+    if input.slice(0, ELF_MAGIC.len as u64).ok() != Some(ELF_MAGIC) { return Err(.NotAnObject) }
+    if input.u8_at(EI_CLASS)? != ELFCLASS64 or input.u8_at(EI_DATA)? != ELFDATA2LSB {
+        return Err(.Unsupported)
+    }
+    let arch = match input.u16_at(E_MACHINE)? {
+        EM_X86_64 => Arch.X86_64,
+        EM_AARCH64 => Arch.Aarch64,
+        _ => return Err(.Unsupported),
+    }
+    let kind = match input.u16_at(E_TYPE)? {
+        ET_EXEC => ElfKind.Fixed,
+        ET_DYN => ElfKind.PositionIndependent,
+        _ => return Err(.Unsupported),
+    }
+    if input.u16_at(E_PHENTSIZE)? as u64 != PHDR_SIZE { return Err(.Unsupported) }
+    var image = Image {
+        arch,
+        kind,
+        entry: input.u64_at(E_ENTRY)?,
+        interpreter: false,
+        needed: 0,
+        relro: false,
+        relative: 0,
+        relr_bytes: 0,
+        irelative: 0,
+        other: None,
+    }
+    let phoff = input.u64_at(E_PHOFF)?
+    var dynamic: ?(u64, u64) = None
+    for i in 0..input.u16_at(E_PHNUM)? as u64 {
+        let at = phoff + i * PHDR_SIZE
+        match input.u32_at(at + P_TYPE)? {
+            PT_INTERP => { image.interpreter = true },
+            PT_GNU_RELRO => { image.relro = true },
+            PT_DYNAMIC => {
+                dynamic = Some((input.u64_at(at + P_OFFSET)?, input.u64_at(at + P_FILESZ)?))
+            },
+            _ => {},
+        }
+    }
+    if dynamic is Some((offset, size)) { read_dynamic(&input, phoff, offset, size, &mut image)? }
+    Ok(image)
+}
+
+// Reads the dynamic section at file `offset` and the relocation tables it names.
+fn read_dynamic(
+    input: &Input,
+    phoff: u64,
+    offset: u64,
+    size: u64,
+    image: &mut Image,
+) ReadError!void {
+    var tables = Tables { rela: None, rela_size: 0, jmprel: None, jmprel_size: 0 }
+    for i in 0..size / DYN_SIZE {
+        let tag = input.u64_at(offset + i * DYN_SIZE)?
+        let value = input.u64_at(offset + i * DYN_SIZE + 8)?
+        match tag {
+            DT_NULL => break,
+            DT_NEEDED => { image.needed += 1 },
+            DT_RELA => { tables.rela = Some(value) },
+            DT_RELASZ => { tables.rela_size = value },
+            DT_JMPREL => { tables.jmprel = Some(value) },
+            DT_PLTRELSZ => { tables.jmprel_size = value },
+            DT_RELRSZ => { image.relr_bytes = value },
+            _ => {},
+        }
+    }
+    if tables.rela is Some(address) {
+        count_relocs(input, file_offset(input, phoff, address)?, tables.rela_size, image)?
+    }
+    if tables.jmprel is Some(address) {
+        count_relocs(input, file_offset(input, phoff, address)?, tables.jmprel_size, image)?
+    }
+    Ok()
+}
+
+// Counts the relocations of a RELA table by kind.
+fn count_relocs(input: &Input, offset: u64, size: u64, image: &mut Image) ReadError!void {
+    let (relative, irelative) = match image.arch {
+        .X86_64 => (R_X86_64_RELATIVE, R_X86_64_IRELATIVE),
+        .Aarch64 => (R_AARCH64_RELATIVE, R_AARCH64_IRELATIVE),
+        .Wasm32 => return Err(.Unsupported),
+    }
+    for i in 0..size / RELA_SIZE {
+        let typ = input.u32_at(offset + i * RELA_SIZE + R_INFO)?
+        if typ == relative {
+            image.relative += 1
+        } else if typ == irelative {
+            image.irelative += 1
+        } else if image.other is None {
+            image.other = Some(typ)
+        }
+    }
+    Ok()
+}
+
+// The file offset of `address`, through the `PT_LOAD` segment that holds it.
+fn file_offset(input: &Input, phoff: u64, address: u64) ReadError!u64 {
+    for i in 0..input.u16_at(E_PHNUM)? as u64 {
+        let at = phoff + i * PHDR_SIZE
+        if input.u32_at(at + P_TYPE)? != PT_LOAD { continue }
+        let start = input.u64_at(at + P_VADDR)?
+        let size = input.u64_at(at + P_FILESZ)?
+        if address >= start and address - start < size {
+            return Ok(input.u64_at(at + P_OFFSET)? + (address - start))
+        }
+    }
+    Err(.BadIndex)
+}
+
+/// The problem with an executable linked as `kind`, if any (specification 8.3).  The text lives
+/// in `alloc`, the job's memory.
+pub fn check_image(alloc: Allocator, image: &Image, kind: Kind) ?Diagnostic {
+    let want = match kind {
+        .StaticPie => ElfKind.PositionIndependent,
+        .StaticExec => ElfKind.Fixed,
+        .MachOExec | .WasmCommand => return None,
+    }
+    if image.kind != want or image.interpreter or image.needed > 0 {
+        let b = Builder.bare(alloc, Code.LinkFailed, "the linker did not write a static executable")
+        return Some(b.finish())
+    }
+    if kind != .StaticPie { return None }
+    if image.entry == 0 {
+        let b = Builder.bare(
+            alloc,
+            Code.LinkFailed,
+            "the executable has no entry: `charmi_entry` is not defined",
+        )
+        return Some(b.finish())
+    }
+    if image.irelative > 0 {
+        return Some(
+            needs_relocation(
+                alloc,
+                "an `ifunc` relocation (`IRELATIVE`), which the start-up does not apply",
+            ),
+        )
+    }
+    if image.other is Some(typ) {
+        let what = message_of(
+            alloc,
+            fmt(
+                "a relocation of type {} that the start-up does not apply (it applies `RELATIVE` only)",
+                typ,
+            ).to_string(alloc),
+        )
+        return Some(needs_relocation(alloc, what))
+    }
+    None
+}
+
+fn needs_relocation(alloc: Allocator, what: []u8) Diagnostic {
+    let message = message_of(
+        alloc,
+        fmt("the static position-independent executable needs {}", what).to_string(alloc),
+    )
+    var b = Builder.bare(alloc, Code.StaticUnavailable, message)
+    b.help("build with `--no-pie`")
+    b.finish()
+}
