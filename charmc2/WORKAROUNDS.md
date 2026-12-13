@@ -9,16 +9,16 @@ when one is accepted ("limit <id> is gone: remove its workarounds"), when a mark
 and when a row has no marker or (status `confirmed`) no probe.  Once charmc2 is installed, delete the rows, the
 markers and the probes together.
 
-Status `confirmed`: a probe is refused today.  `unconfirmed`: the limit was met in the real code, a small probe did
-not reproduce it (the cause may be a combination of types); try to reproduce it when removing the marker.
+A probe is a program (`.charmi`) or, where the limit needs the real types, a patch of the real code (`.patch`, with
+`refused: CODE` and `check: FILE` lines before its first `diff`).  A row without a probe fails the lint.
 
-| id | limit of the installed compiler | probe | worked around in | removal condition | status |
-|---|---|---|---|---|---|
-| noescape-vouch | Unsafe code cannot vouch `@noescape` for a safe function's parameter (B0103 when the body hands it to code that keeps it). | noescape-vouch | jobs/job.charmi: `Job.grow_stack_sized`, `image_of` (byte copy through `memcpy`) | The installed compiler has a way for unsafe code to vouch `@noescape`. | confirmed |
-| site-by-value | A `&Site` (an `ItemSyntax` value inside) made the borrow checker keep the site in the diagnostics buffer (B0101), so the site is passed by value. | - | sema/tyexpr/site.charmi: `Site.syntax` and its by-value uses | `Site` passes by reference and `./x next check` accepts it. | unconfirmed |
-| ctx-beside-struct | A `Ctx` (or what holds one) read out of a struct that also holds a `&mut` keeps that borrow alive; `ctx.bug` through `Lx` keeps its `Emit`. | ctx-beside-struct | backend/native/alloc.charmi: `BlockWalk`; backend/x86_64/isel.charmi: `Lx`; backend/x86_64/lower.charmi: `lower_inst` | `Ctx` is a field of `BlockWalk` and `Lx` and `ctx.bug` is called from them. | confirmed |
-| scope-beside-pass | `Pass` holding a `&Scope` fails the linear pre-check (L0006/L0104) of every generic walk that lends a local beside `&mut Pass`, so the `Scope` is a separate parameter. | scope-beside-pass | analysis/borrow/check.charmi: `Pass`, `check_before`, `check_after` | `Scope` is a field of `Pass`. | confirmed |
-| dyn-alloc-recursion | The recursion check sees `Allocator` dynamic dispatch as reaching `Store.alloc_bytes` again, so the page allocator's call sits in an `unsafe` block. | dyn-alloc-recursion | base/store.charmi: `Chunks.map_chunk` | The call needs no `unsafe` block. | confirmed |
+| id | limit of the installed compiler | probe | worked around in | removal condition |
+|---|---|---|---|---|
+| noescape-vouch | Unsafe code cannot vouch `@noescape` for a safe function's parameter (B0103 when the body hands it to code that keeps it). | noescape-vouch | jobs/job.charmi: `Job.grow_stack_sized`, `image_of` (byte copy through `memcpy`) | The installed compiler has a way for unsafe code to vouch `@noescape`. | |
+| site-by-value | `&Site` for the type-expression walk is refused (B0101, B0102): the borrow checker keeps the site in the diagnostics buffer, so the site is passed by value.  The probe is a patch of the real code. | site-by-value | sema/tyexpr/site.charmi: `Site.syntax` and its by-value uses | `Site` passes by reference and `./x next check` accepts it. | |
+| ctx-beside-struct | A `Ctx` (or what holds one) read out of a struct that also holds a `&mut` keeps that borrow alive; `ctx.bug` through `Lx` keeps its `Emit`. | ctx-beside-struct | backend/native/alloc.charmi: `BlockWalk`; backend/x86_64/isel.charmi: `Lx`; backend/x86_64/lower.charmi: `lower_inst` | `Ctx` is a field of `BlockWalk` and `Lx` and `ctx.bug` is called from them. | |
+| scope-beside-pass | `Pass` holding a `&Scope` fails the linear pre-check (L0006/L0104) of every generic walk that lends a local beside `&mut Pass`, so the `Scope` is a separate parameter. | scope-beside-pass | analysis/borrow/check.charmi: `Pass`, `check_before`, `check_after` | `Scope` is a field of `Pass`. | |
+| dyn-alloc-recursion | The recursion check sees `Allocator` dynamic dispatch as reaching `Store.alloc_bytes` again, so the page allocator's call sits in an `unsafe` block. | dyn-alloc-recursion | base/store.charmi: `Chunks.map_chunk` | The call needs no `unsafe` block. | |
 
 ## Ruled out
 
