@@ -231,22 +231,30 @@ pub fn IdCodec(comptime bound: Bound) type {
     }
 }
 
+/// A toy query whose result is a number and that is on no cycle: `Leaf`, `Twice`.
+pub fn Number(comptime info: Info, comptime bound: Bound) type {
+    return struct {
+        pub const Key = Id
+        pub const Result = u64
+        pub const KeyCodec = IdCodec(bound)
+        pub const INFO: Info = info
+
+        pub fn fingerprint(world: &World, result: &u64) Fingerprint {
+            _ = world
+            fingerprint_of(*result)
+        }
+    }
+}
+
 /// An input of the world.
-pub const Leaf = struct {
-    pub const Key = Id
-    pub const Result = u64
-    pub const KeyCodec = IdCodec(.Input)
-    pub const INFO: Info = Info {
+pub const Leaf = Number(
+    Info {
         name: "leaf",
         slot: 0,
         store: .Volatile,
-    }
-
-    pub fn fingerprint(world: &World, result: &u64) Fingerprint {
-        _ = world
-        fingerprint_of(*result)
-    }
-}
+    },
+    .Input,
+)
 
 pub fn leaf(db: &Db(World), key: &Id) Stop!u64 {
     let world = db.host()
@@ -381,35 +389,23 @@ pub fn rule(db: &Db(World), key: &Id) Stop!Fingerprint {
     Ok(hasher.finish())
 }
 
-/// Twice a formula's value: a result whose value is not saved.
-pub const Twice = struct {
-    pub const Key = Id
-    pub const Result = u64
-    pub const KeyCodec = IdCodec(.Any)
-    pub const INFO: Info = Info {
+/// Twice a formula's value: a result whose value is not saved.  Nothing asks for it, so it is on
+/// no cycle.
+pub const Twice = Number(
+    Info {
         name: "twice",
         slot: 2,
         store: .Proof,
-    }
-
-    pub fn fingerprint(world: &World, result: &u64) Fingerprint {
-        _ = world
-        fingerprint_of(*result)
-    }
-    pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop!u64 {
-        _ = db
-        _ = key
-        _ = cycle
-        Ok(ON_CYCLE)
-    }
-}
+    },
+    .Any,
+)
 
 pub fn twice(db: &Db(World), key: &Id) Stop!u64 {
     World.count(&db.host().leaf_runs, key.n + COUNTED / 2)?
     Ok(*db.get(Calc, *key)? *% 2)
 }
 
-/// What a formula read, as a list in session memory.
+/// What a formula read, as a list in session memory.  Nothing asks for it: it is on no cycle.
 pub const Trail = struct {
     pub const Key = Id
     pub const Result = []u64
@@ -426,12 +422,6 @@ pub const Trail = struct {
         hasher.update_u64(result.len as u64)
         for value in *result { hasher.update_u64(value) }
         hasher.finish()
-    }
-    pub fn recover(db: &Db(World), key: &Id, cycle: &Cycle) Stop![]u64 {
-        _ = db
-        _ = key
-        _ = cycle
-        Ok(&[])
     }
 }
 
@@ -521,9 +511,7 @@ test "a result is computed once, however often it is asked for" (alloc: Allocato
     defer var pool = session.pool(alloc, 1)?
     defer var world = chain_world(alloc, &session.cancel, 4, 50)?
     defer var engine = toy_engine(Limits {})?
-    let got = pool.run(u64, fn |&engine, &world| (job) Stop!u64 {
-        let db = Db(World).init(&engine, &world, job)?
-        defer db.finish()
+    let got = with_db(&mut pool, &engine, &world, u64, fn (db) Stop!u64 {
         let first = *db.get(Calc, Id { n: 49 })?
         let again = *db.get(Calc, Id { n: 49 })?
         let twice = *db.get(Twice, Id { n: 49 })?
@@ -541,13 +529,40 @@ test "a result is computed once, however often it is asked for" (alloc: Allocato
 /// Appends a formula that reads `reads`.
 pub fn add_formula(world: &mut World, reads: []Ref) Stop!void { world.append(reads) }
 
-/// The value of formula `n`, asked by a job of `pool`.
-pub fn value_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!u64 {
-    pool.run(u64, fn |engine, world, n| (job) Stop!u64 {
+/// What `body` gives, run by a job of `pool` over a `Db` of `engine` and `world`.  `R` is free: a
+/// result that owns memory could borrow the `Db`.
+pub fn with_db(
+    pool: &mut Pool,
+    engine: &Engine(World),
+    world: &World,
+    comptime R: type,
+    comptime F: fn(&Db(World)) Stop!R,
+    body: F,
+) Stop!R {
+    comptime assert_free(R)
+    comptime assert_free(F)
+    pool.run(R, fn |engine, world, &body| (job) Stop!R {
         let db = Db(World).init(engine, world, job)?
         defer db.finish()
-        Ok(*db.get(Calc, Id { n })?)
+        body(&db)
     })
+}
+
+/// The result of `Q` for formula `n`, asked by a job of `pool`.
+pub fn result_of(
+    comptime Q: type,
+    pool: &mut Pool,
+    engine: &Engine(World),
+    world: &World,
+    n: u32,
+) Stop!Q.Result {
+    comptime assert_free(Q.Result)
+    with_db(pool, engine, world, Q.Result, fn |n| (db) Stop!Q.Result { Ok(*db.get(Q, Id { n })?) })
+}
+
+/// The value of formula `n`, asked by a job of `pool`.
+pub fn value_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!u64 {
+    result_of(Calc, pool, engine, world, n)
 }
 
 /// The messages of every diagnostic the valid results of `engine` hold, in the engine's order.
@@ -577,9 +592,7 @@ test "the reads of a result are recorded once each, in the order of the first as
     add_formula(&mut world, &[Ref.Leaf(0), Ref.Leaf(1), Ref.Leaf(0)])?
     add_formula(&mut world, &[Ref.Calc(0), Ref.Leaf(2), Ref.Calc(0), Ref.Leaf(1)])?
     defer var engine = toy_engine(Limits {})?
-    pool.run(void, fn |&engine, &world| (job) Stop!void {
-        let db = Db(World).init(&engine, &world, job)?
-        defer db.finish()
+    with_db(&mut pool, &engine, &world, void, fn (db) Stop!void {
         if *db.get(Calc, Id { n: 1 })? != 130 { return Err(.Bug) }
         let outer = db.reads_of(Calc, Id { n: 1 })?
         let expected = [
@@ -684,16 +697,12 @@ test "a result that points into session memory outlives the job that made it" (a
     defer var pool = session.pool(alloc, 1)?
     defer var world = chain_world(alloc, &session.cancel, 3, 4)?
     defer var engine = toy_engine(Limits {})?
-    pool.run(void, fn |&engine, &world| (job) Stop!void {
-        let db = Db(World).init(&engine, &world, job)?
-        defer db.finish()
+    with_db(&mut pool, &engine, &world, void, fn (db) Stop!void {
         _ = db.get(Trail, Id { n: 3 })?
         Ok()
     })?
     // Another job, with a scratch arena of its own, reads the stored list.
-    let sum = pool.run(u64, fn |&engine, &world| (job) Stop!u64 {
-        let db = Db(World).init(&engine, &world, job)?
-        defer db.finish()
+    let sum = with_db(&mut pool, &engine, &world, u64, fn (db) Stop!u64 {
         let values = *db.get(Trail, Id { n: 3 })?
         var sum: u64 = 0
         for value in values { sum += value }
@@ -705,20 +714,12 @@ test "a result that points into session memory outlives the job that made it" (a
 
 /// The value of `Twice(n)`, asked by a job of `pool`.
 pub fn twice_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!u64 {
-    pool.run(u64, fn |engine, world, n| (job) Stop!u64 {
-        let db = Db(World).init(engine, world, job)?
-        defer db.finish()
-        Ok(*db.get(Twice, Id { n })?)
-    })
+    result_of(Twice, pool, engine, world, n)
 }
 
 /// Makes formula `n` valid without asking for its value.
 pub fn ensure_of(pool: &mut Pool, engine: &Engine(World), world: &World, n: u32) Stop!void {
-    pool.run(void, fn |engine, world, n| (job) Stop!void {
-        let db = Db(World).init(engine, world, job)?
-        defer db.finish()
-        db.ensure(Calc, Id { n })
-    })
+    with_db(pool, engine, world, void, fn |n| (db) Stop!void { db.ensure(Calc, Id { n }) })
 }
 
 /// The table of what is valid in `engine`.
@@ -852,9 +853,7 @@ test "a recovery reads what is not on its cycle, and may not ask for a member" (
     defer var pool = session.pool(alloc, 1)?
     defer var world = cycle_world(alloc, &session.cancel)?
     defer var engine = toy_engine(Limits {})?
-    pool.run(void, fn |&engine, &world| (job) Stop!void {
-        let db = Db(World).init(&engine, &world, job)?
-        defer db.finish()
+    with_db(&mut pool, &engine, &world, void, fn (db) Stop!void {
         if *db.get(Calc, Id { n: 3 })? != ON_CYCLE + 7 { return Err(.Bug) }
         // What the abandoned computation of formula 0 read is gone; what its recovery read is
         // recorded.
