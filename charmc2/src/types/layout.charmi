@@ -167,6 +167,15 @@ pub const Sized = enum {
     Endless,
 }
 
+/// The layout of a part a type holds by value, as `Layouts.layout_given` takes it.
+pub const Given = struct {
+    pub ty: TypeId,
+    /// Its size in bytes (the whole size when it is `TooLarge`).
+    pub size: u128,
+    pub align: u32,
+    pub niche: ?Niche,
+}
+
 // What a type contributes to the type that holds it.
 pub(package) const Measure = struct {
     pub(package) size: u128,
@@ -381,8 +390,9 @@ pub(package) fn tag_for(cases: usize) TypeId {
 /// results in `sema/`).  One question drafts each type it reaches once (`Work.done`), so it is
 /// linear in the parts of the type; asking for each of n nested types in turn redrafts the inner
 /// ones, n² in all.  rustc's `layout_of` avoids that by being a query that reads its fields'
-/// layouts through itself; here that needs the `sema/` layout query, which does not exist yet,
-/// to hand its kept answers to `settle`.
+/// layouts through itself: that is `sema.queries.layout_of`, which asks for the answers of
+/// `parts_of(ty)` and hands them to `layout_given`, so each type is drafted once.  `layout` is for
+/// a caller without a query engine (a back end, the interpreter) and for one question.
 pub const Layouts = struct {
     pub types: Types,
     pub target: &Target,
@@ -398,13 +408,42 @@ pub const Layouts = struct {
     /// layout (a compile-time-only type, an interface, an opaque type, `Self`, `ERROR`) is a `Bug`.
     pub fn layout(self: &Layouts, ctx: &Ctx, ty: TypeId) Stop!Sized {
         defer var work = Work.init(ctx.alloc())
-        let Some(draft) = self.settle(ctx, &mut work, ty)? else { return Ok(.Endless) }
+        self.sized(ctx, &mut work, ty)
+    }
+
+    /// The types whose layouts `layout(ty)` reads, each once: the parts `ty` holds by value that
+    /// are not scalars or pointers.  `layout_given` answers from their layouts, so a query that
+    /// asks for each of them first measures every type once (rustc's `layout_of`).
+    pub fn parts_of(self: &Layouts, ctx: &Ctx, ty: TypeId, out: &mut List(TypeId)) Stop!void {
+        defer var work = Work.init(ctx.alloc())
+        _ = self.draft(ctx, &mut work, ty)?
+        for part in work.missing {
+            if not out.contains(&part) { out.push(part)? }
+        }
+        Ok()
+    }
+
+    /// The layout of `ty` when `given` holds the layout of each of `parts_of(ty)`: one draft, no
+    /// work stack.  A type that holds itself by value has no layout to give, which the caller found
+    /// when it asked for the part.
+    pub fn layout_given(self: &Layouts, ctx: &Ctx, ty: TypeId, given: []Given) Stop!Sized {
+        defer var work = Work.init(ctx.alloc())
+        for each in given {
+            let measure = Measure { size: each.size, align: each.align, niche: each.niche }
+            _ = work.done.insert(each.ty, measure)?
+        }
+        self.sized(ctx, &mut work, ty)
+    }
+
+    // The answer for `ty` with `work.done` as it stands.
+    fn sized(self: &Layouts, ctx: &Ctx, work: &mut Work, ty: TypeId) Stop!Sized {
+        let Some(draft) = self.settle(ctx, work, ty)? else { return Ok(.Endless) }
         if draft.size > (MAX_BYTES as u128) { return Ok(.TooLarge(draft.size)) }
         Ok(.Fits(Layout {
             size: draft.size.truncate(u64),
             align: draft.align,
             niche: draft.niche,
-            parts: self.keep_parts(ctx, &work, draft.shape)?,
+            parts: self.keep_parts(ctx, work, draft.shape)?,
         }))
     }
 

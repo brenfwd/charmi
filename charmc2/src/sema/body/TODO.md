@@ -269,9 +269,8 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 - [x] `numeric_rows.charmi`: the `distinct`, secret and number rows `raw` (T1104 on a secret), `declassify` (its
   reason, T1104), `from` (the base value; T1103 for a run-time value on a niche type), `try_from` on integer, float,
   enum and distinct types (T0001 words), primitive heads (`u8.try_from(x)`, I0002 for a missing name), T1102/T1104/I0002
-  for a method a `distinct` type lacks.  Fixtures `builtins`, `builtin_rejects`.  Not fixtured: `D.from(..)` and
-  `D.try_from(..)` through a `distinct` constant, whose path stops in the fixture harness (the stand-in
-  `const_value` gives no type for `distinct u32`), and the T1103 cases that need it; `declassify` also takes
+  for a method a `distinct` type lacks, `D.from(..)` and `D.try_from(..)` through a `distinct` constant, T1103
+  for the niche and a run-time value.  Fixtures `builtins`, `builtin_rejects`.  `declassify` also takes
   receivers `DistinctInt` in `sema/builtin`'s row.
 - [ ] `builtins.charmi`: rows of `sema/builtin`'s method table for numbers, options, results, hand-backs
   (`or_dispose` with its release callee), arrays and slices, raw pointers; fixtures `builtins`,

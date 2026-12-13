@@ -20,6 +20,7 @@ engine (`query/`) memoizes it, detects cycles, records what it read, and fingerp
 | `const_value` | constant | its type and frozen value | `comptime/` |
 | `satisfies` | (type, interface) | yes with the member mapping, or the first missing or mismatched member | `iface/` |
 | `error_set` | function | the set its body can produce (inferred sets) | `errset/` |
+| `layout_of` | type | size, alignment, niche and where the parts are, on the session's target; each type drafted once from its parts' answers | `decl/` |
 | `instance` | (template, arguments) | the instance's identity and signature | `generic/` |
 | `expansion` | macro call site | the syntax the call expands to, with its hygiene context | `macro/` |
 | `body` | function or instance | its CIR function, diagnostics and facts for tools | `wire/` (`body/`'s tree, `lower/`) |

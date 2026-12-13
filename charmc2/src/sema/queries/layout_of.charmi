@@ -1,0 +1,107 @@
+// sema.queries.layout_of: where the bytes of a type are, on the session's target.
+//
+// Exports, each imported by name (`import sema.queries.layout_of.LayoutOf`): `LayoutOf`.
+//
+// The question of rustc's `layout_of`: one answer per type, memoized by the engine, each type
+// computed from the answers of the parts it holds by value (`types.layout.Layouts.layout_given`),
+// so asking for each of n nested types costs n drafts, not the n^2 of `Layouts.layout`, which
+// redrafts every part per question.  A type that holds itself by value is a cycle of this query:
+// every member answers `Endless`; the program's error (a size too large, an endless type) is the
+// asker's to report, since the query has no place to put it.  `.Proof`: the slices of an answer are
+// in `Host.layouts`, and the value is computed again when somebody asks.  The target is the
+// session's (`session_target`).
+
+import base.hash.Fingerprint
+import base.stop.Stop
+import sema.queries.cycles.recover_with
+import sema.queries.host.Host
+import sema.queries.key.TypeKey
+import sema.queries.key_codec.PartCodec
+import sema.queries.stable.Feed
+import sema.query.cycle.Cycle
+import sema.query.db.Db
+import sema.query.decl.Info
+import types.layout.Layout
+import types.layout.Niche
+import types.layout.Sized
+
+/// The layout of a type.
+pub const LayoutOf = struct {
+    pub const Key = TypeKey
+    pub const Result = Sized
+    pub const KeyCodec = PartCodec(TypeKey)
+    pub const INFO: Info = Info {
+        name: "layout_of",
+        slot: 16,
+        store: .Proof,
+    }
+
+    pub fn fingerprint(host: &Host, result: &Sized) Fingerprint {
+        var feed = Feed.init(host)
+        match *result {
+            .Fits(layout) => {
+                feed.byte(0)
+                feed_layout(&mut feed, &layout)
+            },
+            .TooLarge(size) => {
+                feed.byte(1)
+                feed.wide(size.truncate(u64))
+                feed.wide((size >> 64).truncate(u64))
+            },
+            .Endless => feed.byte(2),
+        }
+        feed.finish()
+    }
+
+    pub fn recover(db: &Db(Host), _: &TypeKey, cycle: &Cycle) Stop!Sized {
+        recover_with(Sized, db, cycle, .Endless)
+    }
+}
+
+// The size, alignment, niche and parts of a layout, into a fingerprint.
+fn feed_layout(feed: &mut Feed, layout: &Layout) void {
+    feed.wide(layout.size)
+    feed.number(layout.align)
+    feed_niche(feed, layout.niche)
+    match layout.parts {
+        .Empty => feed.byte(0),
+        .Scalar(prim) => {
+            feed.byte(1)
+            feed.byte(prim as u8)
+        },
+        .Vector(vector) => {
+            feed.byte(2)
+            feed.byte(vector.lane as u8)
+            feed.number(vector.lanes)
+        },
+        .Fields(fields) => {
+            feed.byte(3)
+            feed.length(fields.offsets.len)
+            for offset in fields.offsets { feed.wide(offset) }
+            for index in fields.order { feed.number(index) }
+        },
+        .Array(elements) => {
+            feed.byte(4)
+            feed.wide(elements.stride)
+            feed.wide(elements.len)
+        },
+        .Tagged(tagged) => {
+            feed.byte(5)
+            feed.ty(tagged.tag)
+            feed.wide(tagged.payload)
+        },
+        .Niched(niche) => {
+            feed.byte(6)
+            feed_niche(feed, Some(niche))
+        },
+    }
+}
+
+fn feed_niche(feed: &mut Feed, niche: ?Niche) void {
+    feed.flag(niche is Some(_))
+    let Some(held) = niche else { return }
+    feed.wide(held.offset)
+    feed.number(held.bytes)
+    feed.wide(held.value.truncate(u64))
+    feed.wide((held.value >> 64).truncate(u64))
+}

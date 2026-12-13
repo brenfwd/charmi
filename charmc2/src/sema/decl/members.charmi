@@ -13,8 +13,10 @@
 // Then the derived members, each a real function with a path of its own under the type
 // (`T::eql`) and no syntax: `eql`, the derived `==`, for a struct or enum that is not declared
 // `linear` and declares no `eql` of its own (whether its parts are comparable is the use's
-// question, T0006); `deinit`, the derived release (4.9), for a type declared `linear` that
-// declares no `deinit` and is not `@linear(manual)`.  The installed compiler derives no `hash`
+// question, T0006); `deinit`, the derived release (4.9), for a `linear struct` that
+// declares no release, is not `@linear(manual)`, has a linear field (a struct of free fields is a
+// token) and whose linear fields all release plainly (4.9: a `deinit(self: Self) void`, in an
+// option, an array or a generic parameter).  The installed compiler derives no `hash`
 // and no `cmp`.
 //
 // The release method is the one marked `@release` (a second is L0205), else a method named
@@ -38,9 +40,14 @@ import sema.builtin.items.type_mark
 import sema.decl.attrs.Said
 import sema.decl.attrs.in_std
 import sema.decl.written.Written
+import sema.queries.facts.ensure_facts
 import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
+import sema.queries.signature.Signature
 import sema.queries.type_of_decl.MemberKind
 import sema.queries.type_of_decl.MemberRow
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
 import std.testing.expect
 import syntax.tree.Node
@@ -48,8 +55,13 @@ import syntax.view.ConstView
 import syntax.view.Decl
 import syntax.view.FnView
 import syntax.view.ParamView
+import types.classify.Types
 import types.facts.Marks
+import types.facts.Shape
+import types.facts.Table as Facts
 import types.key.NominalKind
+import types.key.TypeId
+import types.key.VOID
 
 /// A type's members, release method and marks.
 pub const Table = struct {
@@ -65,6 +77,7 @@ pub fn member_table(
     written: &Written,
     kind: NominalKind,
     is_linear: bool,
+    shape: &Shape,
     said: Said,
     out: &mut Buf,
 ) Stop!Table {
@@ -83,12 +96,66 @@ pub fn member_table(
         rows.push(derived(db, written, eql)?)?
     }
     if release is None { release = named(rows.as_slice(), deinit) }
-    if is_linear and not said.manual and release is None {
+    if release is None and derives_release(db, kind, is_linear, shape, said)? {
         let row = derived(db, written, deinit)?
         release = Some(row.decl)
         rows.push(row)?
     }
     Ok(Table { rows: rows.leak(), release, marks })
+}
+
+// Whether the type gets a derived `deinit` when it declares no release (4.9): a `linear struct`
+// that is not `@linear(manual)` and has a linear field; a struct of free fields is a token.
+fn derives_release(
+    db: &Db(Host),
+    kind: NominalKind,
+    is_linear: bool,
+    shape: &Shape,
+    said: Said,
+) Stop!bool {
+    if kind != .Struct or not is_linear or said.manual { return Ok(false) }
+    let .Struct(made) = *shape else { return Ok(false) }
+    let alloc = db.ctx().alloc()
+    defer var facts = Facts.init(alloc)
+    for field in made.fields { ensure_facts(db, &mut facts, field.ty, alloc)? }
+    let types = Types.init(db.host().pool, &facts)
+    var linear_fields = false
+    for field in made.fields {
+        if not types.is_linear(db.ctx(), field.ty)? { continue }
+        if not releases_plainly(db, field.ty)? { return Ok(false) }
+        linear_fields = true
+    }
+    Ok(linear_fields)
+}
+
+// Whether a linear field of type `ty` releases without a decision (4.9, rule 3): its type has
+// `deinit(self: Self) void`, or is `?P` or `[N]P` of such a type, or is a generic parameter.
+fn releases_plainly(db: &Db(Host), ty: TypeId) Stop!bool {
+    let host = db.host()
+    var inner = ty
+    while true {
+        match host.pool.type_key(inner) {
+            .Option(of) => { inner = of },
+            .Array(array) => { inner = array.of },
+            .Param(_) => return Ok(true),
+            .Nominal(_) => return has_plain_deinit(db, inner),
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+// Whether the nominal type `ty` has a release method named `deinit` that returns `void`.
+fn has_plain_deinit(db: &Db(Host), ty: TypeId) Stop!bool {
+    let parts = db.get(TypeOfDecl, TypeKey.from(ty))?
+    let Some(release) = parts.release else { return Ok(false) }
+    let deinit = db.host().symbols.intern("deinit")?
+    for row in parts.members {
+        if row.decl != release or row.name != deinit { continue }
+        let sig = db.get(Signature, DeclKey.from(release))?
+        return Ok(sig.form == .Plain and sig.result == Some(VOID))
+    }
+    Ok(false)
 }
 
 // The rows of the members written in the body, the marks their constants set, and the method
