@@ -27,6 +27,13 @@
 // so `a,  // c`) and the own-line comments before a closing bracket, which are written inside
 // the list at the elements' indentation.  Which tokens' comments a list takes is decided before
 // building (`claim`), so the token's own `tok` leaves them out.
+//
+// Looked up once.  `init` reads the tree once into one record per token (its end, the comments
+// and brace groups up to it, as running counts) and one per node (its first and last token,
+// parent, pieces, document), so the layouts ask in constant time whether a range holds a comment
+// or a group, and a token's end is never lexed again where the next token shows it.  A node the
+// layout of its kind would print exactly as written (no comment, every child as written, the
+// spacing its layout puts between the pieces) is one text part: its source (`set_sourced`).
 
 import base.bitset.BitSet
 import base.ctx.Ctx
@@ -288,21 +295,20 @@ pub const Builder = linear struct {
         Ok()
     }
 
-    // The end of token `raw` of `count`.  A name, a number, a keyword or an operator but `/` and
-    // `/=` holds neither spacing nor a `/`, so its end is where the spacing before the next token
-    // starts, unless a comment stands between them, and then the gap after it holds no comment;
-    // the lexer finds the end of a literal, a group and the rest.
+    // The end of token `raw` of `count`.  A comment runs to the end of its line, so the gap before
+    // a token that does not start a line holds only spaces, and a token that holds neither
+    // spacing nor a `/` (a name, a number, a keyword, an operator but `/` and `/=`) ends where
+    // they start; the lexer finds the end of any other token.
     fn find_end(self: &Builder, raw: u32, count: u32) TokenEnd {
         let tok = tok_at(raw)
-        if may_hold_spacing(self.tkind(tok)) or raw + 1 >= count { return self.lexed_end(tok) }
+        // A comment at the very end of a file needs no line break after it.
+        if raw + 2 >= count or may_hold_spacing(self.tkind(tok)) { return self.lexed_end(tok) }
+        let next = tok_at(raw + 1)
+        if self.starts_line(next) { return self.lexed_end(tok) }
         let bytes = self.syn.bytes
         let start = self.syn.tree.token_start(tok) as usize
-        var end = self.syn.tree.token_start(tok_at(raw + 1)) as usize
-        while end > start and is_spacing(*(bytes.get(end - 1) ?? &0)) { end -= 1 }
-        if end == start { return self.lexed_end(tok) }
-        for b in bytes.slice(start, end) ?? "" {
-            if is_spacing(b) or b == b'/' { return self.lexed_end(tok) }
-        }
+        var end = self.syn.tree.token_start(next) as usize
+        while end > start and is_blank(*(bytes.get(end - 1) ?? &0)) { end -= 1 }
         TokenEnd { end: end.truncate(u32), clean_after: true }
     }
 
@@ -313,8 +319,10 @@ pub const Builder = linear struct {
     // True when the gap before `tok` holds a comment: all it may hold besides spacing is
     // comments, and a byte order mark before the first token.
     fn gap_holds_comment(self: &Builder, tok: Tok) bool {
-        // A comment runs to the end of its line, so the token after one starts a line.
-        if tok.raw() > 0 and not self.starts_line(tok) { return false }
+        // A comment runs to the end of its line, so the token after one starts a line, but for
+        // the end of the file.
+        let last = tok.raw() + 1 >= self.syn.tree.token_count()
+        if tok.raw() > 0 and not last and not self.starts_line(tok) { return false }
         let lo = self.gap_start(tok)
         let hi = self.syn.tree.token_start(tok)
         // A comment is at least `//`.
@@ -867,7 +875,7 @@ fn may_hold_spacing(kind: TokenKind) bool {
     }
 }
 
-fn is_spacing(b: u8) bool { b == b' ' or b == b'\t' or b == b'\r' or b == b'\n' }
+fn is_blank(b: u8) bool { b == b' ' or b == b'\t' }
 
 /// The token numbered `raw`.
 pub fn tok_at(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
@@ -904,7 +912,7 @@ test "token ends and node spans found once agree with the lexer and the tree" (a
         \\    for (i, e) in v.enumerate() { defer e.deinit() }
         \\    &mut x as u8
         \\}
-        \\
+        \\z  // e
     defer var scratch = Scratch.init(alloc)?
     defer let symbols = Symbols.init()?
     defer let cancelled = Atomic(bool).init(false)
@@ -921,6 +929,8 @@ test "token ends and node spans found once agree with the lexer and the tree" (a
     for raw in 0..tree.token_count() {
         testing.expect_eq(syn.token_end(tok_at(raw)), b.end_of(tok_at(raw)))?
     }
+    // The comment that ends the file, with no line break after it.
+    expect b.has_comment(tok_at(tree.token_count() - 1))
     for raw in 0..tree.node_count() {
         let node = Node.try_from(raw) ?? break
         testing.expect_eq(tree.first_token(node), b.first(node))?
