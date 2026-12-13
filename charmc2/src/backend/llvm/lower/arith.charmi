@@ -1,0 +1,468 @@
+// backend.llvm.lower.arith: the operators and conversions of CIR on values in registers.
+//
+// Exports, each imported by name (`import backend.llvm.lower.arith.binary`): `binary`, `unary`,
+// `cast`, `scalar_kind`, `Scalar`.
+//
+// The flags LLVM may optimize with are attached only where the analyses proved the obligation
+// (specification 8.3): `nsw` or `nuw` on a proven `+ - *` and negation; an unproven one is the
+// `with.overflow` intrinsic and a branch to a trap site.  A division, remainder or shift whose
+// obligation is proven is the plain instruction; for the fixtures that leave one to a trap, it
+// is checked first.  `shl_wrapping` and `shr_wrapping` mask the amount.  No `exact` is written:
+// no obligation proves a division exact.
+
+import backend.abi.runtime.TrapKind
+import backend.llvm.ir.body.BinOp
+import backend.llvm.ir.body.Flags
+import backend.llvm.ir.body.Pred
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.place.check
+import backend.llvm.lower.place.proof_of
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.inst.BinaryOp
+import cir.inst.CastKind
+import cir.inst.ObligationKind
+import cir.inst.UnaryOp
+import types.key.TypeId
+
+/// What arithmetic does with a type's values (of its lanes, for a vector).
+pub const Scalar = enum {
+    /// An integer of this many bits, signed or not; a `bool` is an unsigned 1-bit integer.
+    Int(u32, bool),
+    Float,
+    /// A pointer, a function value, an option of one.
+    Pointer,
+}
+
+/// What arithmetic does with values of `ty`.
+pub fn scalar_kind(ctx: &Ctx, x: &In, ty: TypeId) Stop!Scalar {
+    var base = x.s.types.base(ctx, ty)?
+    if x.s.types.key(base) is .Vector(v) { base = x.s.types.base(ctx, v.of)? }
+    match x.s.types.key(base) {
+        .Int(k) => Ok(.Int(k.bits(), k.signed())),
+        .Bool => Ok(.Int(1, false)),
+        .Float(_) => Ok(.Float),
+        .Ref(_) | .Ptr(_) | .Fn(_) | .Option(_) => Ok(.Pointer),
+        // A payload-free enum compares its tag.
+        _ => {
+            let l = x.s.layouts.layout(ctx, base)?
+            if l is .Fits(fit) and fit.parts is .Scalar(p) {
+                let bits = x.s.layouts.target.prim_layout(p).size * 8
+                return Ok(.Int(bits, false))
+            }
+            Err(ctx.bug("llvm lower: arithmetic on a type without a scalar"))
+        },
+    }
+}
+
+/// `a op b` of type `ty`; the result of a comparison is an `i1` (or a mask).
+pub fn binary(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    op: BinaryOp,
+    ty: TypeId,
+    a: Value,
+    b: Value,
+) Stop!Value {
+    let kind = scalar_kind(ctx, x, ty)?
+    if op.is_comparison() { return compare(l, ctx, op, kind, a, b) }
+    match kind {
+        .Float => float_binary(l, ctx, op, a, b),
+        .Int(bits, signed) => int_binary(l, ctx, x, op, bits, signed, a, b),
+        .Pointer => Err(ctx.bug("llvm lower: arithmetic on pointers")),
+    }
+}
+
+fn float_binary(l: &mut Lower, ctx: &Ctx, op: BinaryOp, a: Value, b: Value) Stop!Value {
+    let code = match op {
+        .Add => BinOp.Add,
+        .Sub => BinOp.Sub,
+        .Mul => BinOp.Mul,
+        .Div => BinOp.SDiv,
+        _ => return Err(ctx.bug("llvm lower: an integer operator on floats")),
+    }
+    l.b.binary(ctx, &mut l.m, code, a, b, Flags.NONE)
+}
+
+fn int_binary(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    op: BinaryOp,
+    bits: u32,
+    signed: bool,
+    a: Value,
+    b: Value,
+) Stop!Value {
+    match op {
+        .Add | .Sub | .Mul => checked(l, ctx, x, op, signed, a, b),
+        .AddWrap => l.b.binary(ctx, &mut l.m, .Add, a, b, Flags.NONE),
+        .SubWrap => l.b.binary(ctx, &mut l.m, .Sub, a, b, Flags.NONE),
+        .MulWrap => l.b.binary(ctx, &mut l.m, .Mul, a, b, Flags.NONE),
+        .Div | .Rem => divide(l, ctx, x, op, bits, signed, a, b),
+        .BitAnd => l.b.binary(ctx, &mut l.m, .And, a, b, Flags.NONE),
+        .BitOr => l.b.binary(ctx, &mut l.m, .Or, a, b, Flags.NONE),
+        .BitXor => l.b.binary(ctx, &mut l.m, .Xor, a, b, Flags.NONE),
+        .Shl | .Shr | .ShlMask | .ShrMask => shift(l, ctx, x, op, bits, signed, a, b),
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => Err(ctx.bug("llvm lower: a comparison as arithmetic")),
+    }
+}
+
+// `+ - *` with the overflow obligation: flagged when proven, else checked.
+fn checked(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    op: BinaryOp,
+    signed: bool,
+    a: Value,
+    b: Value,
+) Stop!Value {
+    let code = match op {
+        .Add => BinOp.Add,
+        .Sub => BinOp.Sub,
+        _ => BinOp.Mul,
+    }
+    if proof_of(l, x, .Overflow, None, 0) == .Proven {
+        return l.b.binary(ctx, &mut l.m, code, a, b, if signed { Flags.NSW } else { Flags.NUW })
+    }
+    defer let name = overflow_intrinsic(l, ctx, code, signed, a)?
+    trapping(l, ctx, name.as_slice(), a, b, .Overflow)
+}
+
+// The name of the `with.overflow` intrinsic of `code` for `a`'s type, as `llvm.sadd.with.overflow.i32`.
+fn overflow_intrinsic(l: &mut Lower, ctx: &Ctx, code: BinOp, signed: bool, a: Value) Stop!List(u8) {
+    var name = List(u8).init(ctx.alloc())
+    errdefer name.deinit()
+    name.extend_from_slice(if signed { "llvm.s" } else { "llvm.u" })?
+    name.extend_from_slice(
+        match code {
+            .Add => "add",
+            .Sub => "sub",
+            _ => "mul",
+        },
+    )?
+    name.extend_from_slice(".with.overflow.")?
+    let t = l.b.type_of(ctx, &mut l.m, a)?
+    l.m.type_suffix(ctx, t, &mut name)?
+    Ok(name)
+}
+
+// The value of a `with.overflow` intrinsic, a trap of `kind` where it overflows.
+fn trapping(l: &mut Lower, ctx: &Ctx, name: []u8, a: Value, b: Value, kind: TrapKind) Stop!Value {
+    let pair = l.intrinsic_call(ctx, name, &[a, b])?
+    let v = l.b.extract_value(ctx, &mut l.m, pair, 0)?
+    let over = l.b.extract_value(ctx, &mut l.m, pair, 1)?
+    let any = l.any_lane(ctx, over)?
+    let fine = l.i1(ctx, true)?
+    let ok = l.b.binary(ctx, &mut l.m, .Xor, any, fine, Flags.NONE)?
+    check(l, ctx, ok, kind)?
+    Ok(v)
+}
+
+fn divide(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    op: BinaryOp,
+    bits: u32,
+    signed: bool,
+    a: Value,
+    b: Value,
+) Stop!Value {
+    let t = l.b.type_of(ctx, &mut l.m, b)?
+    let is_vector = l.m.type_view(ctx, t)? is .Vector(_, _)
+    if not is_vector and proof_of(l, x, .DivisorNonZero, None, 0) != .Proven {
+        let zero = Value.Const(l.m.zero(ctx, t)?)
+        let ok = l.b.cmp(ctx, &mut l.m, .Ne, b, zero)?
+        check(l, ctx, ok, .DivisionByZero)?
+    }
+    if signed and not is_vector and proof_of(l, x, .DivisionOverflow, None, 0) != .Proven {
+        let min = l.const_int(ctx, t, 1u128.shl_wrapping((bits - 1) as u128))?
+        let minus_one = l.const_int(ctx, t, u128.MAX)?
+        let is_min = l.b.cmp(ctx, &mut l.m, .Ne, a, min)?
+        let not_minus_one = l.b.cmp(ctx, &mut l.m, .Ne, b, minus_one)?
+        let ok = l.b.binary(ctx, &mut l.m, .Or, is_min, not_minus_one, Flags.NONE)?
+        check(l, ctx, ok, .DivisionOverflow)?
+    }
+    let code = match (op, signed) {
+        (.Div, true) => BinOp.SDiv,
+        (.Div, false) => BinOp.UDiv,
+        (_, true) => BinOp.SRem,
+        (_, false) => BinOp.URem,
+    }
+    l.b.binary(ctx, &mut l.m, code, a, b, Flags.NONE)
+}
+
+fn shift(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    op: BinaryOp,
+    bits: u32,
+    signed: bool,
+    a: Value,
+    b: Value,
+) Stop!Value {
+    let t = l.b.type_of(ctx, &mut l.m, a)?
+    let left = op == .Shl or op == .ShlMask
+    var amount = b
+    if op == .ShlMask or op == .ShrMask {
+        let mask = splat_int(l, ctx, t, (bits - 1) as u128)?
+        amount = l.b.binary(ctx, &mut l.m, .And, b, mask, Flags.NONE)?
+    } else {
+        let bt = l.b.type_of(ctx, &mut l.m, b)?
+        if proof_of(l, x, .ShiftAmount, None, 0) != .Proven and
+            not (l.m.type_view(ctx, bt)? is .Vector(_, _)) {
+            let limit = l.const_int(ctx, bt, bits as u128)?
+            // A negative amount is a large unsigned one.
+            let ok = l.b.cmp(ctx, &mut l.m, .Ult, b, limit)?
+            check(l, ctx, ok, .Shift)?
+        }
+        amount = shift_amount(l, ctx, b, t)?
+    }
+    let code = if left { BinOp.Shl } else if signed { BinOp.AShr } else { BinOp.LShr }
+    l.b.binary(ctx, &mut l.m, code, a, amount, Flags.NONE)
+}
+
+// The amount `b` (of any integer type) as a value of `a`'s type `t`: a scalar amount of a vector
+// shift shifts every lane.
+fn shift_amount(l: &mut Lower, ctx: &Ctx, b: Value, t: Ty) Stop!Value {
+    let bt = l.b.type_of(ctx, &mut l.m, b)?
+    let (n, lane) = match (l.m.type_view(ctx, t)?, l.m.type_view(ctx, bt)?) {
+        (.Vector(n, lane), .Int(_)) => (n, lane),
+        _ => return fit_int(l, ctx, b, t),
+    }
+    let scalar = fit_int(l, ctx, b, lane)?
+    splat_value(l, ctx, n, scalar)
+}
+
+/// A vector of `lanes` copies of the register value `v`.
+pub fn splat_value(l: &mut Lower, ctx: &Ctx, lanes: u32, v: Value) Stop!Value {
+    let lane = l.b.type_of(ctx, &mut l.m, v)?
+    let t = l.m.vector(ctx, lanes, lane)?
+    let poison = Value.Const(l.m.poison(ctx, t)?)
+    let i32 = l.int(ctx, 32)?
+    let first = l.const_int(ctx, i32, 0)?
+    let one = l.b.insert_element(ctx, &mut l.m, poison, v, first)?
+    let mask_ty = l.m.vector(ctx, lanes, i32)?
+    let mask = Value.Const(l.m.zero(ctx, mask_ty)?)
+    l.b.shuffle(ctx, &mut l.m, one, poison, mask)
+}
+
+/// `v` as an integer of type `t`: truncated or zero-extended.
+pub fn fit_int(l: &mut Lower, ctx: &Ctx, v: Value, t: Ty) Stop!Value {
+    let from = l.b.type_of(ctx, &mut l.m, v)?
+    if from == t { return Ok(v) }
+    let wide = l.m.int_bits(ctx, from)? < l.m.int_bits(ctx, t)?
+    l.b.cast(ctx, if wide { .ZExt } else { .Trunc }, v, t)
+}
+
+/// The integer `bits` as a value of type `t`, in every lane of a vector.
+pub fn splat_int(l: &mut Lower, ctx: &Ctx, t: Ty, bits: u128) Stop!Value {
+    match l.m.type_view(ctx, t)? {
+        .Vector(lanes, e) => {
+            let k = l.m.const_int(ctx, e, bits)?
+            defer var elems = List(Value).init(ctx.alloc())
+            for _ in 0..lanes { elems.push(Value.Const(k))? }
+            Ok(Value.Const(l.m.aggregate(ctx, t, elems.as_slice())?))
+        },
+        _ => l.const_int(ctx, t, bits),
+    }
+}
+
+fn compare(l: &mut Lower, ctx: &Ctx, op: BinaryOp, kind: Scalar, a: Value, b: Value) Stop!Value {
+    let pred = match kind {
+        .Float => match op {
+            .Eq => Pred.FOeq,
+            .Ne => Pred.FUne,
+            .Lt => Pred.FOlt,
+            .Le => Pred.FOle,
+            .Gt => Pred.FOgt,
+            _ => Pred.FOge,
+        },
+        .Int(_, signed) => int_pred(op, signed),
+        .Pointer => if op == .Eq { Pred.Eq } else { Pred.Ne },
+    }
+    l.b.cmp(ctx, &mut l.m, pred, a, b)
+}
+
+fn int_pred(op: BinaryOp, signed: bool) Pred {
+    match (op, signed) {
+        (.Eq, _) => .Eq,
+        (.Ne, _) => .Ne,
+        (.Lt, true) => .Slt,
+        (.Lt, false) => .Ult,
+        (.Le, true) => .Sle,
+        (.Le, false) => .Ule,
+        (.Gt, true) => .Sgt,
+        (.Gt, false) => .Ugt,
+        (_, true) => .Sge,
+        (_, false) => .Uge,
+    }
+}
+
+/// `op a` of type `ty`.
+pub fn unary(l: &mut Lower, ctx: &Ctx, x: &In, op: UnaryOp, ty: TypeId, a: Value) Stop!Value {
+    let t = l.b.type_of(ctx, &mut l.m, a)?
+    match op {
+        .Not => {
+            let one = splat_int(l, ctx, t, 1)?
+            l.b.binary(ctx, &mut l.m, .Xor, a, one, Flags.NONE)
+        },
+        .BitNot => {
+            let ones = splat_int(l, ctx, t, u128.MAX)?
+            l.b.binary(ctx, &mut l.m, .Xor, a, ones, Flags.NONE)
+        },
+        .Neg => match scalar_kind(ctx, x, ty)? {
+            .Float => l.b.fneg(ctx, &mut l.m, a),
+            .Int(_, signed) => negate(l, ctx, x, signed, t, a),
+            .Pointer => Err(ctx.bug("llvm lower: the negation of a pointer")),
+        },
+    }
+}
+
+// `-a` of an integer, flagged when proven, else checked.
+fn negate(l: &mut Lower, ctx: &Ctx, x: &In, signed: bool, t: Ty, a: Value) Stop!Value {
+    let zero = Value.Const(l.m.zero(ctx, t)?)
+    if proof_of(l, x, .Overflow, None, 0) == .Proven {
+        return l.b.binary(ctx, &mut l.m, .Sub, zero, a, if signed { Flags.NSW } else { Flags.NUW })
+    }
+    defer let name = overflow_intrinsic(l, ctx, .Sub, signed, a)?
+    trapping(l, ctx, name.as_slice(), zero, a, .Negation)
+}
+
+/// `a`, of type `from`, converted by `kind` to `to`.  Conversions that keep the bits give `a`.
+pub fn cast(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    kind: CastKind,
+    from: TypeId,
+    to: TypeId,
+    a: Value,
+    to_ty: Ty,
+) Stop!Value {
+    match kind {
+        .IntWiden => {
+            let src = scalar_kind(ctx, x, from)?
+            let dst = scalar_kind(ctx, x, to)?
+            if src is .Int(_, true) and dst is .Int(_, false) {
+                range_fit_nonnegative(l, ctx, x, a)?
+            }
+            let signed = src is .Int(_, true)
+            l.convert(ctx, if signed { .SExt } else { .ZExt }, a, to_ty)
+        },
+        .IntTruncate => l.convert(ctx, .Trunc, a, to_ty),
+        .BoolToInt => l.convert(ctx, .ZExt, a, to_ty),
+        .IntToFloat => {
+            let signed = scalar_kind(ctx, x, from)? is .Int(_, true)
+            l.b.cast(ctx, if signed { .SiToFp } else { .UiToFp }, a, to_ty)
+        },
+        .FloatToInt => float_to_int(l, ctx, x, to, a, to_ty),
+        .FloatWiden => l.b.cast(ctx, .FpExt, a, to_ty),
+        .FloatNarrow => l.b.cast(ctx, .FpTrunc, a, to_ty),
+        .PtrToInt => l.b.cast(ctx, .PtrToInt, a, to_ty),
+        .IntToPtr => l.b.cast(ctx, .IntToPtr, a, to_ty),
+        .BitCast => bit_cast(l, ctx, a, to_ty),
+        .ToRange => {
+            to_range(l, ctx, x, to, a)?
+            Ok(a)
+        },
+        .FromRange |
+            .Distinct |
+            .RefToRaw |
+            .PtrToPtr |
+            .MutToShared |
+            .FnToPtr |
+            .DropPromise => Ok(a),
+        .EnumToInt | .ArrayToSlice | .SliceToPtr => Err(
+            ctx.bug("llvm lower: a conversion of memory as a register"),
+        ),
+    }
+}
+
+// A conversion of the same bits between register types.
+fn bit_cast(l: &mut Lower, ctx: &Ctx, a: Value, to: Ty) Stop!Value {
+    let from = l.b.type_of(ctx, &mut l.m, a)?
+    if from == to { return Ok(a) }
+    let from_ptr = l.m.type_view(ctx, from)? is .Ptr
+    let to_ptr = l.m.type_view(ctx, to)? is .Ptr
+    if from_ptr and not to_ptr { return l.b.cast(ctx, .PtrToInt, a, to) }
+    if to_ptr and not from_ptr { return l.b.cast(ctx, .IntToPtr, a, to) }
+    l.b.cast(ctx, .BitCast, a, to)
+}
+
+// `fptosi.sat` or `fptoui.sat`: rounded toward zero, clamped to the type, NaN to 0.
+fn float_to_int(l: &mut Lower, ctx: &Ctx, x: &In, to: TypeId, a: Value, to_ty: Ty) Stop!Value {
+    let signed = scalar_kind(ctx, x, to)? is .Int(_, true)
+    defer var name = List(u8).init(ctx.alloc())
+    name.extend_from_slice(if signed { "llvm.fptosi.sat." } else { "llvm.fptoui.sat." })?
+    l.m.type_suffix(ctx, to_ty, &mut name)?
+    name.push(b'.')?
+    let from = l.b.type_of(ctx, &mut l.m, a)?
+    l.m.type_suffix(ctx, from, &mut name)?
+    l.call_named(ctx, name.as_slice(), to_ty, &[from], &[a])
+}
+
+// The obligation of a signed value converted to an unsigned type: it is not negative.
+fn range_fit_nonnegative(l: &mut Lower, ctx: &Ctx, x: &In, a: Value) Stop!void {
+    if proof_of(l, x, .RangeFit, None, 0) == .Proven { return Ok() }
+    let t = l.b.type_of(ctx, &mut l.m, a)?
+    if l.m.type_view(ctx, t)? is .Vector(_, _) { return Ok() }
+    let zero = Value.Const(l.m.zero(ctx, t)?)
+    let ok = l.b.cmp(ctx, &mut l.m, .Sge, a, zero)?
+    check(l, ctx, ok, .RangeFit)
+}
+
+// The obligation of a value converted to `Range(T, lo, hi)`: `lo <= a < hi`.
+fn to_range(l: &mut Lower, ctx: &Ctx, x: &In, to: TypeId, a: Value) Stop!void {
+    if proof_of(l, x, .RangeFit, None, 0) == .Proven { return Ok() }
+    let .Range(r) = x.s.types.key(to) else { return Ok() }
+    let signed = scalar_kind(ctx, x, to)? is .Int(_, true)
+    let t = l.b.type_of(ctx, &mut l.m, a)?
+    let (.Int(lo), .Int(hi)) = (
+        x.s.types.pool.value_key(r.lo),
+        x.s.types.pool.value_key(r.hi),
+    ) else {
+        return Err(ctx.bug("llvm lower: a range whose bounds are not integers"))
+    }
+    let low = l.const_int(ctx, t, lo.bits)?
+    let ok_low = l.b.cmp(ctx, &mut l.m, if signed { .Sge } else { .Uge }, a, low)?
+    // The upper bound may be one past the type's largest value: then only the lower one holds.
+    let ok = if fits(hi.bits, l.m.int_bits(ctx, t)?, signed) {
+        let high = l.const_int(ctx, t, hi.bits)?
+        let ok_high = l.b.cmp(ctx, &mut l.m, if signed { .Slt } else { .Ult }, a, high)?
+        l.b.binary(ctx, &mut l.m, .And, ok_low, ok_high, Flags.NONE)?
+    } else {
+        ok_low
+    }
+    check(l, ctx, ok, .RangeFit)
+}
+
+// True when the 128-bit value `v` (sign-extended when `signed`) fits `bits` bits.
+fn fits(v: u128, bits: u32, signed: bool) bool {
+    if bits >= 128 { return true }
+    if not signed { return v.shr_wrapping(bits as u128) == 0 }
+    let shift = (bits - 1) as u128
+    let top = v.bit_cast(i128).shr_wrapping(shift.bit_cast(i128))
+    top == 0 or top == -1
+}
+
+/// The kinds of obligation this module checks, for the trap sites' messages.
+pub fn trap_kind(kind: ObligationKind) TrapKind {
+    match kind {
+        .Overflow => .Overflow,
+        .DivisorNonZero => .DivisionByZero,
+        .DivisionOverflow => .DivisionOverflow,
+        .ShiftAmount => .Shift,
+        .Index => .Index,
+        .SliceBounds => .Slice,
+        .LenEq => .Length,
+        .RangeFit => .RangeFit,
+    }
+}

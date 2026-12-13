@@ -27,6 +27,7 @@ def check_with(test_job: FakeJob, bench_job: FakeJob) -> tuple[int, str, str]:
     by_subcommand = {"test": test_job, "bench": bench_job}
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.object(xnext, "find_fast_charmc", return_value="charmc"), \
+            mock.patch.object(xnext, "llvm_link_words", return_value=[]), \
             mock.patch.object(xnext.subprocess, "Popen", side_effect=lambda step, **_: by_subcommand[step[1]]), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         status = xnext.cmd_check([])

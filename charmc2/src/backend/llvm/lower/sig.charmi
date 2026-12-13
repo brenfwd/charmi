@@ -1,0 +1,419 @@
+// backend.llvm.lower.sig: a function type as LLVM parameters and a result, by the calling
+// convention `backend.abi` assigns.
+//
+// Exports, each imported by name (`import backend.llvm.lower.sig.Sig`): `Sig`, `Way`, `Piece`,
+// `ResultWay`, `signature`.
+//
+// `backend.abi.classify` says where each piece of every argument and of the result travels.  The
+// LLVM function type is chosen so that LLVM's own assignment of registers and stack slots, which
+// follows the C convention of the target, puts each piece there:
+//
+// - an argument held in a register (`shapes.Form.Reg`) is one parameter of its register type,
+//   `zeroext` or `signext` as the piece says (`bool` is a `zeroext i1`);
+// - an aggregate in registers is one parameter per piece: an integer piece of N bytes is `iN*8`,
+//   a float piece `float`, `double`, or `<2 x float>` for 8 bytes holding two `f32`;
+// - an aggregate in the stack area is one `ptr byval([size x i8]) align A`;
+// - an aggregate passed by the address of a copy is a `ptr` to the caller's copy;
+// - a result in registers is the one piece's type, or a literal struct of the pieces' types;
+//   a result in memory is a first `ptr sret([size x i8])` parameter.
+//
+// The C convention of AAPCS64 groups the registers of one aggregate (all or none): those calls
+// keep the piece shape too, which agrees with it as long as the registers suffice.
+
+import backend.abi.classify.classify
+import backend.abi.parts.Conv
+import backend.abi.shape.CallShape
+import backend.abi.shape.Ext
+import backend.abi.shape.Piece as AbiPiece
+import backend.abi.shape.Signature
+import backend.llvm.ir.attr
+import backend.llvm.ir.ids.AttrsId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.module.Attr
+import backend.llvm.ir.module.AttrIndex
+import backend.llvm.ir.module.Module
+import backend.llvm.lower.session.Session
+import backend.llvm.lower.shapes.Form
+import backend.llvm.lower.shapes.Shapes
+import base.ctx.Ctx
+import base.stop.Stop
+import std.testing
+import types.abi.abi_class
+import types.key.CallConv
+import types.key.TypeId
+
+/// How one argument travels.
+pub const Way = enum {
+    /// Zero-sized: not passed.
+    None,
+    /// In the parameter with this number, in its register type.
+    Reg(u32),
+    /// In registers: `Sig.pieces[first..first + count]`, the parameters from `param` on.
+    Pieces(u32, u32, u32),
+    /// In the stack area: the `byval` parameter with this number.
+    ByVal(u32),
+    /// By the address of a copy: the parameter with this number.
+    ByCopy(u32),
+}
+
+/// One register piece of an aggregate: the bytes from `offset` in an LLVM value of type `ty`.
+pub const Piece = struct {
+    pub offset: u32,
+    pub ty: Ty,
+}
+
+/// How the result travels.
+pub const ResultWay = enum {
+    /// Nothing: zero-sized or `never`.
+    Void,
+    /// In the return value, of the value's register type.
+    Reg(Ty),
+    /// In the return value: `Sig.pieces[first..first + count]`, as one piece or a literal struct.
+    Pieces(u32, u32),
+    /// Written where the first parameter points.
+    Sret,
+}
+
+/// A function type as LLVM sees it.
+pub const Sig = linear struct {
+    /// The LLVM function type.
+    pub fn_ty: Ty,
+    /// The parameter and result attributes, which a call repeats.
+    pub param_attrs: List((AttrIndex, Attr)),
+    pub args: List(Way),
+    pub pieces: List(Piece),
+    pub result: ResultWay,
+    /// The result is `never`: the function does not return.
+    pub never: bool,
+
+    /// The signature of `fn() void`, for a lowering that makes data and no function.
+    pub fn empty(ctx: &Ctx, m: &mut Module, alloc: Allocator) Stop!Sig {
+        let void = m.void(ctx)?
+        Ok(Sig {
+            fn_ty: m.function(ctx, void, &[], false)?,
+            param_attrs: List((AttrIndex, Attr)).init(alloc),
+            args: List(Way).init(alloc),
+            pieces: List(Piece).init(alloc),
+            result: .Void,
+            never: false,
+        })
+    }
+
+    /// Frees the signature.
+    pub fn deinit(self: Sig) void {
+        let Sig { fn_ty: _, param_attrs, args, pieces, result: _, never: _ } = self
+        param_attrs.deinit()
+        args.deinit()
+        pieces.deinit()
+    }
+
+    /// The attribute list of a call: the parameters' and the result's.
+    pub fn call_attrs(self: &Sig, ctx: &Ctx, m: &mut Module) Stop!?AttrsId {
+        attr_list(ctx, m, self.param_attrs.as_slice(), &[])
+    }
+
+    /// The attribute list of a definition: the parameters' and `function`'s.
+    pub fn definition_attrs(self: &Sig, ctx: &Ctx, m: &mut Module, function: []Attr) Stop!?AttrsId {
+        attr_list(ctx, m, self.param_attrs.as_slice(), function)
+    }
+}
+
+// The attribute list of single attributes and the function's.
+fn attr_list(
+    ctx: &Ctx,
+    m: &mut Module,
+    singles: [](AttrIndex, Attr),
+    function: []Attr,
+) Stop!?AttrsId {
+    defer var attrs = List(Attr).init(ctx.alloc())
+    for (_, a) in singles { attrs.push(a)? }
+    defer var entries = List((AttrIndex, []Attr)).init(ctx.alloc())
+    entries.push((AttrIndex.Function, function))?
+    for (i, pair) in singles.enumerate() {
+        let (index, _) = pair
+        entries.push((index, attrs.as_slice().slice(i, i + 1) ?? &[]))?
+    }
+    m.attrs(ctx, entries.as_slice())
+}
+
+// What `signature` builds, before it is a `Sig`.
+const Draft = struct {
+    params: List(Ty),
+    attrs: List((AttrIndex, Attr)),
+    args: List(Way),
+    pieces: List(Piece),
+}
+
+/// The signature of a function of type `fn_type`; for a call of a C function with a variable
+/// argument list, `extra` are the types of the further arguments.
+pub fn signature(
+    ctx: &Ctx,
+    s: &Session,
+    shapes: &mut Shapes,
+    m: &mut Module,
+    fn_type: TypeId,
+    extra: []TypeId,
+) Stop!Sig {
+    let key = match s.types.key(fn_type) {
+        .Fn(k) => k,
+        _ => return Err(ctx.bug("llvm lower: a call of a type that is no function")),
+    }
+    let alloc = ctx.alloc()
+    defer var param_types = List(TypeId).init(alloc)
+    for p in key.params { param_types.push(p.ty)? }
+    let fixed = param_types.len().truncate(u32)
+    param_types.extend_from_slice(extra)?
+    let conv = if key.conv == CallConv.C { Conv.C } else { Conv.Charmi }
+    let sig = Signature {
+        params: param_types.as_slice(),
+        result: key.result,
+        conv,
+        fixed: if key.variadic { Some(fixed) } else { None },
+    }
+    let shape = classify(ctx, s.layouts, &sig)?
+    var d = Draft {
+        params: List(Ty).init(alloc),
+        attrs: List((AttrIndex, Attr)).init(m.alloc),
+        args: List(Way).init(m.alloc),
+        pieces: List(Piece).init(m.alloc),
+    }
+    let built = build(ctx, s, shapes, m, &shape, key.result, param_types.as_slice(), &mut d)
+    let Draft { params, attrs, args, pieces } = d
+    defer params.deinit()
+    let result = match built {
+        Ok(r) => r,
+        Err(e) => {
+            attrs.deinit()
+            args.deinit()
+            pieces.deinit()
+            return Err(e)
+        },
+    }
+    // Only the named parameters are in the type of a variadic function.
+    let named = params
+        .as_slice()
+        .slice(0, params.len() - extra_params(&shape, fixed, args.as_slice()))
+        ?? params.as_slice()
+    let never = s.types.key(key.result) is .Never
+    match function_type(ctx, m, &result, pieces.as_slice(), named, key.variadic) {
+        Ok(fn_ty) => Ok(Sig { fn_ty, param_attrs: attrs, args, pieces, result, never }),
+        Err(e) => {
+            attrs.deinit()
+            args.deinit()
+            pieces.deinit()
+            Err(e)
+        },
+    }
+}
+
+// The number of LLVM parameters the variadic arguments take.
+fn extra_params(shape: &CallShape, fixed: u32, args: []Way) usize {
+    if not shape.variadic { return 0 }
+    var n: usize = 0
+    for (i, way) in args.enumerate() {
+        if i < fixed as usize { continue }
+        n += match way {
+            .None => 0,
+            .Reg(_) | .ByVal(_) | .ByCopy(_) => 1,
+            .Pieces(_, count, _) => count as usize,
+        }
+    }
+    n
+}
+
+fn build(
+    ctx: &Ctx,
+    s: &Session,
+    shapes: &mut Shapes,
+    m: &mut Module,
+    shape: &CallShape,
+    result: TypeId,
+    params: []TypeId,
+    d: &mut Draft,
+) Stop!ResultWay {
+    let way = result_way(ctx, s, shapes, m, shape, result, d)?
+    for (i, ty) in params.enumerate() {
+        let w = arg_way(ctx, s, shapes, m, shape.param(i), ty, d)?
+        d.args.push(w)?
+    }
+    Ok(way)
+}
+
+fn result_way(
+    ctx: &Ctx,
+    s: &Session,
+    shapes: &mut Shapes,
+    m: &mut Module,
+    shape: &CallShape,
+    result: TypeId,
+    d: &mut Draft,
+) Stop!ResultWay {
+    if shape.result_pointer is Some(_) {
+        let l = shapes.layout(ctx, s.layouts, result)?
+        let bytes = byte_array(ctx, m, l.size)?
+        let ptr = m.ptr(ctx)?
+        d.attrs.push((AttrIndex.Param(0), Attr.Type(attr.STRUCT_RET, bytes)))?
+        d.attrs.push((AttrIndex.Param(0), Attr.Flag(attr.NO_ALIAS)))?
+        d.attrs.push((AttrIndex.Param(0), Attr.Int(attr.ALIGNMENT, l.align as u64)))?
+        d.params.push(ptr)?
+        return Ok(.Sret)
+    }
+    let pieces = shape.result_pieces()
+    if pieces.len == 0 { return Ok(.Void) }
+    match shapes.form(ctx, s.layouts, m, result)? {
+        .Reg(t) => {
+            if pieces.get(0) is Some(p) and ext_attr(p.ext) is Some(k) {
+                d.attrs.push((AttrIndex.Result, Attr.Flag(k)))?
+            }
+            Ok(.Reg(t))
+        },
+        .Empty => Ok(.Void),
+        .Memory => {
+            let first = d.pieces.len().truncate(u32)
+            for p in pieces {
+                d.pieces.push(Piece { offset: p.offset, ty: piece_type(ctx, s, m, result, p)? })?
+            }
+            Ok(.Pieces(first, pieces.len.truncate(u32)))
+        },
+    }
+}
+
+// The alignment of a `byval` argument: its stack slot's or its type's, whichever is larger; an
+// `@align(256)` type keeps its 256.
+fn byval_align(slot_align: u8, type_align: u32) u64 { (slot_align as u64).max(type_align as u64) }
+fn arg_way(
+    ctx: &Ctx,
+    s: &Session,
+    shapes: &mut Shapes,
+    m: &mut Module,
+    pieces: []AbiPiece,
+    ty: TypeId,
+    d: &mut Draft,
+) Stop!Way {
+    if pieces.len == 0 { return Ok(.None) }
+    let n = d.params.len().truncate(u32)
+    let first = *(pieces.get(0) ?? return Ok(.None))
+    if first.copy {
+        d.params.push(m.ptr(ctx)?)?
+        return Ok(.ByCopy(n))
+    }
+    match shapes.form(ctx, s.layouts, m, ty)? {
+        .Empty => Ok(.None),
+        .Reg(t) => {
+            if ext_attr(first.ext) is Some(k) { d.attrs.push((AttrIndex.Param(n), Attr.Flag(k)))? }
+            d.params.push(t)?
+            Ok(.Reg(n))
+        },
+        .Memory => {
+            if first.part is .Stack(_) {
+                let l = shapes.layout(ctx, s.layouts, ty)?
+                let bytes = byte_array(ctx, m, l.size)?
+                d.attrs.push((AttrIndex.Param(n), Attr.Type(attr.BY_VAL, bytes)))?
+                d.attrs.push(
+                    (
+                        AttrIndex.Param(n),
+                        Attr.Int(attr.ALIGNMENT, byval_align(first.slot_align, l.align)),
+                    ),
+                )?
+                d.params.push(m.ptr(ctx)?)?
+                return Ok(.ByVal(n))
+            }
+            let at = d.pieces.len().truncate(u32)
+            for p in pieces {
+                let t = piece_type(ctx, s, m, ty, p)?
+                d.pieces.push(Piece { offset: p.offset, ty: t })?
+                d.params.push(t)?
+            }
+            Ok(.Pieces(at, pieces.len.truncate(u32), n))
+        },
+    }
+}
+
+// The attribute of an extension.
+fn ext_attr(e: Ext) ?u32 {
+    match e {
+        .Sign => Some(attr.S_EXT),
+        .Zero => Some(attr.Z_EXT),
+        .None | .SizeT => None,
+    }
+}
+
+// The LLVM type of one register piece of an aggregate of type `ty`.
+fn piece_type(ctx: &Ctx, s: &Session, m: &mut Module, ty: TypeId, p: AbiPiece) Stop!Ty {
+    match p.part {
+        .Float(_) => {
+            if p.bytes == 4 { return m.float(ctx) }
+            if p.bytes == 8 and has_f32(ctx, s, ty, p.offset)? {
+                let f = m.float(ctx)?
+                return m.vector(ctx, 2, f)
+            }
+            if p.bytes == 8 { return m.double(ctx) }
+            // A vector in one float register: its bytes as a vector of bytes.
+            let i8 = m.int(ctx, 8)?
+            m.vector(ctx, p.bytes, i8)
+        },
+        .Int(_) | .Stack(_) | .Sret => m.int(ctx, p.bytes * 8),
+    }
+}
+
+// True when an `f32` lies in the 8 bytes from `offset` of a value of type `ty`.
+fn has_f32(ctx: &Ctx, s: &Session, ty: TypeId, offset: u32) Stop!bool {
+    let .Aggregate(agg) = abi_class(s.layouts, ctx, ty)? else { return Ok(false) }
+    let leaves = agg.leaves ?? return Ok(false)
+    for leaf in leaves {
+        if leaf.offset >= offset and
+            leaf.offset < offset + 8 and
+            leaf.kind is .Scalar(.Float(.F32)) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// `[size x i8]`.
+fn byte_array(ctx: &Ctx, m: &mut Module, size: u64) Stop!Ty {
+    let i8 = m.int(ctx, 8)?
+    m.array(ctx, size, i8)
+}
+
+// The LLVM function type of a result and the named parameters.
+fn function_type(
+    ctx: &Ctx,
+    m: &mut Module,
+    way: &ResultWay,
+    pieces: []Piece,
+    named: []Ty,
+    variadic: bool,
+) Stop!Ty {
+    let ret = result_type(ctx, m, way, pieces)?
+    m.function(ctx, ret, named, variadic)
+}
+
+// The LLVM result type of a way.
+fn result_type(ctx: &Ctx, m: &mut Module, way: &ResultWay, pieces: []Piece) Stop!Ty {
+    match *way {
+        .Void | .Sret => m.void(ctx),
+        .Reg(t) => Ok(t),
+        .Pieces(first, count) => {
+            if count == 1 {
+                return Ok(
+                    (pieces.get(first as usize)
+                        ?? return Err(ctx.bug("llvm lower: a lost piece"))).ty,
+                )
+            }
+            defer var types = List(Ty).init(ctx.alloc())
+            for i in first..first + count {
+                types.push(
+                    (pieces.get(i as usize) ?? return Err(ctx.bug("llvm lower: a lost piece"))).ty,
+                )?
+            }
+            m.structure(ctx, false, types.as_slice())
+        },
+    }
+}
+
+test "a byval argument keeps a type's alignment of 256 or more" {
+    testing.expect_eq(256u64, byval_align(16, 256))?
+    testing.expect_eq(4096u64, byval_align(8, 4096))?
+    testing.expect_eq(16u64, byval_align(16, 8))?
+}

@@ -16,7 +16,6 @@ import cir.ids.PlaceId
 import cir.inst.Assign
 import cir.inst.Binary
 import cir.inst.Cast
-import cir.inst.Intrinsic
 import cir.inst.Len
 import cir.inst.Operand
 import sema.lower.expr
@@ -25,8 +24,8 @@ import sema.lower.inline_kit as kit
 import sema.lower.lowerer.Deep
 import sema.lower.lowerer.Dst
 import sema.lower.lowerer.Lowerer
+import sema.lower.order.Evaluated
 import sema.tt.ids.NodeId
-import types.key.NONE_CASE
 import types.key.PtrKey
 import types.key.SOME_CASE
 import types.key.TypeId
@@ -53,18 +52,9 @@ pub fn vector_get(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!voi
     kit.branch(l, n, below, ok, fail)?
     l.open(ok)?
     let lane = l.temp_place(element)?
-    let read = Intrinsic {
-        dst: Some(lane),
-        op: .VecLane,
-        args: l.keep_operands(&[.Copy(held), i])?
-    }
-    _ = l.push(.Intrinsic(read), l.span(n)?)?
+    kit.intrinsic(l, n, Some(lane), .VecLane, &[.Copy(held), i])?
     kit.build_case(l, n, at, l.tree.ty(n), SOME_CASE, .Copy(lane))?
-    l.goto(join, None)?
-    l.open(fail)?
-    kit.build_case(l, n, at, l.tree.ty(n), NONE_CASE, Operand.Const(l.void_value()?))?
-    l.goto(join, None)?
-    Ok(l.open(join)?)
+    kit.finish_option(l, n, at, fail, join)
 }
 
 // The pointer to the lanes of the slice `xs` (held at `held`) at `at`, in the block that follows
@@ -100,13 +90,37 @@ fn lanes_pointer(
     let start = l.temp_place(pointer_type)?
     let source = l.read(held, slice_type)?
     _ = l.push(.Cast(Cast { dst: base, kind: .SliceToPtr, arg: source }), span)?
-    let step = Intrinsic {
-        dst: Some(start),
-        op: .PtrAdd,
-        args: l.keep_operands(&[.Copy(base), at])?
-    }
-    _ = l.push(.Intrinsic(step), span)?
+    kit.intrinsic(l, n, Some(start), .PtrAdd, &[.Copy(base), at])?
     Ok(Operand.Copy(start))
+}
+
+// The checked access of `v.store` and `v.load`: the result place, the failure and join blocks and
+// the pointer to the lanes (the block of the success is open).
+const Access = struct {
+    result: PlaceId,
+    fail: BlockId,
+    join: BlockId,
+    pointer: Operand,
+}
+
+// Evaluates the slice at argument `first` of `args` and the offset after it, and checks that
+// `lanes` lanes fit at the offset (`mutable` for a store).
+fn access(
+    l: &mut Lowerer,
+    n: NodeId,
+    args: []NodeId,
+    evaluated: []Evaluated,
+    first: usize,
+    lanes: u32,
+    mutable: bool,
+    dst: Dst,
+) Deep!Access {
+    let xs = kit.place_at(l, evaluated, first)?
+    let at = kit.value_at(l, evaluated, first + 1)?
+    let result = expr.dst_place(l, n, dst)?
+    let (fail, join) = (l.block()?, l.block()?)
+    let pointer = lanes_pointer(l, n, kit.arg(l, args, first)?, xs, at, lanes, mutable, fail)?
+    Ok(Access { result, fail, join, pointer })
 }
 
 /// `v.store(xs, at)`.
@@ -114,17 +128,8 @@ pub fn vector_store(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!v
     let evaluated = kit.arguments(l, args, &[.Place, .Place, .Value])?
     let vector = kit.place_at(l, evaluated, 0)?
     let (lanes, _) = lanes_of(l, inline.receiver_type(l, args))?
-    let xs = kit.place_at(l, evaluated, 1)?
-    let at = kit.value_at(l, evaluated, 2)?
-    let result = expr.dst_place(l, n, dst)?
-    let (fail, join) = (l.block()?, l.block()?)
-    let pointer = lanes_pointer(l, n, kit.arg(l, args, 1)?, xs, at, lanes, true, fail)?
-    let write = Intrinsic {
-        dst: None,
-        op: .VecStore,
-        args: l.keep_operands(&[pointer, .Copy(vector)])?
-    }
-    _ = l.push(.Intrinsic(write), l.span(n)?)?
+    let Access { result, fail, join, pointer } = access(l, n, args, evaluated, 1, lanes, true, dst)?
+    kit.intrinsic(l, n, None, .VecStore, &[pointer, .Copy(vector)])?
     let truth = Operand.Const(l.bool_value(true)?)
     _ = l.push(.Assign(Assign { dst: result, src: truth }), l.span(n)?)?
     l.goto(join, None)?
@@ -140,18 +145,18 @@ pub fn vector_load(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!vo
     let vector_type = kit.option_payload(l, l.tree.ty(n))?
     let (lanes, _) = lanes_of(l, vector_type)?
     let evaluated = kit.arguments(l, args, &[.Place, .Value])?
-    let xs = kit.place_at(l, evaluated, 0)?
-    let at = kit.value_at(l, evaluated, 1)?
-    let result = expr.dst_place(l, n, dst)?
-    let (fail, join) = (l.block()?, l.block()?)
-    let pointer = lanes_pointer(l, n, kit.arg(l, args, 0)?, xs, at, lanes, false, fail)?
+    let Access { result, fail, join, pointer } = access(
+        l,
+        n,
+        args,
+        evaluated,
+        0,
+        lanes,
+        false,
+        dst,
+    )?
     let loaded = l.temp_place(vector_type)?
-    let read = Intrinsic { dst: Some(loaded), op: .VecLoad, args: l.keep_operands(&[pointer])? }
-    _ = l.push(.Intrinsic(read), l.span(n)?)?
+    kit.intrinsic(l, n, Some(loaded), .VecLoad, &[pointer])?
     kit.build_case(l, n, result, l.tree.ty(n), SOME_CASE, .Copy(loaded))?
-    l.goto(join, None)?
-    l.open(fail)?
-    kit.build_case(l, n, result, l.tree.ty(n), NONE_CASE, Operand.Const(l.void_value()?))?
-    l.goto(join, None)?
-    Ok(l.open(join)?)
+    kit.finish_option(l, n, result, fail, join)
 }

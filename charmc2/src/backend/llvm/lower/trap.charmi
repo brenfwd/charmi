@@ -1,0 +1,171 @@
+// backend.llvm.lower.trap: the trap sites of a function and the routine they call.
+//
+// Exports, each imported by name (`import backend.llvm.lower.trap.trap_sites`): `trap_sites`,
+// `TRAP_ROUTINE`, `TRAP_STATUS`.
+//
+// A trap site prints its message to the standard error and ends the program with the status
+// `TRAP_STATUS` (10.3.3).  The message is a constant of the function's object named
+// `backend.abi.runtime.TRAP_PREFIX`, the function's symbol, `.` and the site's number: the
+// position `PATH:LINE:COL: ` of the operation that failed (`backend.abi.positions`), when the
+// session knows it, and the message of its kind (`trap_message`), then a newline.  The routine is
+// a `linkonce_odr` function of every object that has a site, so it needs nothing from the
+// runtime but the C library's `write` and `_exit`.
+
+import backend.abi.runtime.TRAP_PREFIX
+import backend.abi.runtime.trap_message
+import backend.llvm.ir.attr
+import backend.llvm.ir.builder.Builder
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.module.Attr
+import backend.llvm.ir.module.AttrIndex
+import backend.llvm.ir.module.Module
+import backend.llvm.ir.module.push_decimal
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.state.TrapSite
+import base.ctx.Ctx
+import base.stop.Stop
+
+/// The symbol of the routine every trap site calls: `(ptr message, usize length) noreturn`, the
+/// length as wide as C's `size_t` on the target.
+pub const TRAP_ROUTINE: []u8 = "charmi.trap"
+
+/// The exit status of a program stopped by a trap.
+pub const TRAP_STATUS: u32 = 101
+
+// The standard error's descriptor.
+const STDERR: u128 = 2
+
+/// The blocks of the function's trap sites, each calling the trap routine with its message.
+pub fn trap_sites(l: &mut Lower, ctx: &Ctx, x: &In) Stop!void {
+    if l.traps.len() == 0 { return Ok() }
+    let size_t = l.int(ctx, x.s.target.pointer_bytes() * 8)?
+    let routine = trap_routine(ctx, &mut l.m, size_t)?
+    let ptr = l.m.ptr(ctx)?
+    let void = l.m.void(ctx)?
+    let routine_ty = l.m.function(ctx, void, &[ptr, size_t], false)?
+    for k in 0..l.traps.len() {
+        let site = *(l.traps.get(k) ?? break)
+        l.b.begin(ctx, site.label)?
+        let (message, len) = message_global(l, ctx, x, &site, k)?
+        let n = Value.Const(l.m.const_int(ctx, size_t, len as u128)?)
+        _ = l.b.call(
+            ctx,
+            &mut l.m,
+            routine_ty,
+            Value.Global(routine),
+            &[Value.Global(message), n],
+            None,
+        )?
+        l.b.unreachable(ctx)?
+    }
+    Ok()
+}
+
+// The constant holding the message of site number `k`, and its length.
+fn message_global(l: &mut Lower, ctx: &Ctx, x: &In, site: &TrapSite, k: usize) Stop!(
+    GlobalId,
+    u64,
+) {
+    defer var text = List(u8).init(ctx.alloc())
+    position(l, ctx, x, site, &mut text)?
+    text.extend_from_slice(trap_message(site.kind))?
+    text.push(b'\n')?
+    defer var name = List(u8).init(ctx.alloc())
+    name.extend_from_slice(TRAP_PREFIX)?
+    name.extend_from_slice(l.symbol.as_slice())?
+    name.push(b'.')?
+    push_decimal(&mut name, k as u64)?
+    let init = l.m.bytes(ctx, text.as_slice())?
+    let ty = l.m.const_type(ctx, init)?
+    let g = l.m.global(ctx, name.as_slice(), .Variable(ty))?
+    let info = l.m.global_mut(ctx, g)?
+    info.linkage = .Private
+    info.constant = true
+    info.unnamed = true
+    info.align = 1
+    info.init = Some(init)
+    Ok((g, text.len() as u64))
+}
+
+// Appends `PATH:LINE:COL: ` of the site, when the session knows the function's positions.
+fn position(l: &Lower, ctx: &Ctx, x: &In, site: &TrapSite, out: &mut List(u8)) Stop!void {
+    let span = match site.at {
+        .Inst(i) => x.f.inst_span(i),
+        .Term(b) => x.f.term_span(b),
+    }
+    let Some(span_id) = span else { return Ok() }
+    let function = ctx.symbols.intern(l.symbol.as_slice())?
+    let Some(at) = x.s.positions.position(function, x.f.span(span_id).lo) else { return Ok() }
+    out.extend_from_slice(ctx.symbols.text(at.file))?
+    out.push(b':')?
+    push_decimal(out, at.line as u64)?
+    out.push(b':')?
+    push_decimal(out, at.col as u64)?
+    out.extend_from_slice(": ")?
+    Ok()
+}
+
+/// The trap routine of module `m`, defined in it once; `size_t` is C's `size_t` on the target,
+/// which `write` takes and returns (as `ssize_t`).
+pub fn trap_routine(ctx: &Ctx, m: &mut Module, size_t: Ty) Stop!GlobalId {
+    let ptr = m.ptr(ctx)?
+    let i32 = m.int(ctx, 32)?
+    let void = m.void(ctx)?
+    let fn_ty = m.function(ctx, void, &[ptr, size_t], false)?
+    let g = m.global(ctx, TRAP_ROUTINE, .Function(fn_ty))?
+    if m.body(g) is Some(_) { return Ok(g) }
+    let write_ty = m.function(ctx, size_t, &[i32, ptr, size_t], false)?
+    let write = m.global(ctx, "write", .Function(write_ty))?
+    let exit_ty = m.function(ctx, void, &[i32], false)?
+    let exit = m.global(ctx, "_exit", .Function(exit_ty))?
+    let no_return = m.attrs(ctx, &[
+        (AttrIndex.Function, &[Attr.Flag(attr.NO_RETURN), Attr.Flag(attr.NOUNWIND)])
+    ])?
+    m.global_mut(ctx, exit)?.attrs = no_return
+    var b = Builder.init(ctx, m, fn_ty)?
+    let built = routine_body(&mut b, ctx, m, (write_ty, write), (exit_ty, exit))
+    if built is Err(e) {
+        b.abandon()
+        return Err(e)
+    }
+    m.define(ctx, g, b.finish(ctx)?)?
+    let attrs = m.attrs(ctx, &[
+        (
+            AttrIndex.Function,
+            &[
+                Attr.Flag(attr.NO_RETURN),
+                Attr.Flag(attr.NOUNWIND),
+                Attr.Flag(attr.COLD),
+                Attr.Flag(attr.NO_INLINE),
+            ],
+        )
+    ])?
+    let info = m.global_mut(ctx, g)?
+    info.linkage = .LinkOnceOdr
+    info.hidden = true
+    info.attrs = attrs
+    Ok(g)
+}
+
+// write(2, message, length); _exit(TRAP_STATUS)
+fn routine_body(
+    b: &mut Builder,
+    ctx: &Ctx,
+    m: &mut Module,
+    write: (Ty, GlobalId),
+    exit: (Ty, GlobalId),
+) Stop!void {
+    let entry = b.label()?
+    b.begin(ctx, entry)?
+    let i32 = m.int(ctx, 32)?
+    let fd = Value.Const(m.const_int(ctx, i32, STDERR)?)
+    let status = Value.Const(m.const_int(ctx, i32, TRAP_STATUS as u128)?)
+    let (write_ty, write_fn) = write
+    let (exit_ty, exit_fn) = exit
+    _ = b.call(ctx, m, write_ty, Value.Global(write_fn), &[fd, Value.Arg(0), Value.Arg(1)], None)?
+    _ = b.call(ctx, m, exit_ty, Value.Global(exit_fn), &[status], None)?
+    b.unreachable(ctx)
+}
