@@ -68,6 +68,8 @@ pub const Said = struct {
     pub release: bool,
     /// `@linear(manual)`: no derived `deinit`.
     pub manual: bool,
+    /// The `@recursive(..)` node: the result must be an error union (T0707).
+    pub recursive: ?Node,
     /// `@noescape`, `@escapes`.
     pub noescape: bool,
     pub escapes: bool,
@@ -81,6 +83,7 @@ pub const Said = struct {
         sync: .Computed,
         release: false,
         manual: false,
+        recursive: None,
         noescape: false,
         escapes: false,
         promise: None,
@@ -119,7 +122,7 @@ pub fn in_std(host: &Host, decl: DeclId) bool {
 pub fn attributes(db: &Db(Host), decl: DeclId, alloc: Allocator) Stop!List(AttrUse) {
     var found = List(AttrUse).init(alloc)
     errdefer found.deinit()
-    let Some(written) = Written.find(db.host(), db.ctx(), decl)? else { return Ok(found) }
+    let Some(written) = Written.find(db, decl)? else { return Ok(found) }
     let syn = written.syn()
     var attrs = written.view.attrs()
     while attrs.next() is Some(view) { found.push(use_of(&view))? }
@@ -359,6 +362,10 @@ fn check_annotation(
     } else {
         name
     }
+    match spot.place {
+        .Field | .Variant | .Struct | .Enum | .Union => {},
+        _ => return not_here(db, written, out, view, name),
+    }
     if not in_scope(db, written, first)? {
         let alloc = db.ctx().alloc()
         let message = text(db, fmt("cannot find type `{}` in this scope", name).to_string(alloc))
@@ -380,12 +387,8 @@ fn check_annotation(
         )
         b.help(help)
         out.report(b.finish())
-        return Ok()
     }
-    match spot.place {
-        .Field | .Variant | .Struct | .Enum | .Union => Ok(),
-        _ => not_here(db, written, out, view, name),
-    }
+    Ok()
 }
 
 // The span of an attribute's name after its `@`.
@@ -452,7 +455,9 @@ fn check_args(
         },
         .Bool => return check_bool(db, view, attribute, &args, said),
         .Interfaces => check_interfaces(db, written, out, view, &args)?,
-        .Recursion => check_recursive(db, written, out, view, &args),
+        .Recursion => if check_recursive(db, written, out, view, &args) {
+            said.recursive = Some(view.node)
+        },
         .ParamName | .Spawn => {},
         .OptionalScope => if args.count > 1 or args.count == 1 and args.word(0) != Some("package") {
             malformed(
@@ -702,8 +707,30 @@ fn check_interfaces(
     }
     for i in 0..args.count {
         let Some(name) = args.word(i) else { continue }
-        if is_interface(db, written, name)? { continue }
         let Some(node) = args.get(i) else { continue }
+        let first = if mem.index_of(u8, name, b'.') is Some(dot) {
+            name.slice(0, dot) ?? name
+        } else {
+            name
+        }
+        if not in_scope(db, written, first)? {
+            let message = text(
+                db,
+                fmt("cannot find type `{}` in this scope", name).to_string(db.ctx().alloc()),
+            )
+            report(
+                db,
+                written,
+                out,
+                node,
+                .UnknownName,
+                message,
+                "not found",
+                "check the spelling, or import it with `import std.NAME`",
+            )
+            continue
+        }
+        if is_interface(db, written, name)? { continue }
         let message = text(db, fmt("`{}` is not an interface", name).to_string(db.ctx().alloc()))
         report(
             db,
@@ -732,15 +759,16 @@ fn is_interface(db: &Db(Host), written: &Written, name: []u8) Stop!bool {
     Ok(false)
 }
 
-// `@recursive(max_depth = N)` with N from 1 to `u32` max, or `@recursive(grow)`.
+// `@recursive(max_depth = N)` with N from 1 to `u32` max, or `@recursive(grow)`; false after
+// reporting any other form.
 fn check_recursive(
     db: &Db(Host),
     written: &Written,
     out: &mut Buf,
     view: &AttrView,
     args: &Arguments,
-) void {
-    if args.count == 1 and args.word(0) == Some("grow") { return }
+) bool {
+    if args.count == 1 and args.word(0) == Some("grow") { return true }
     let syn = written.syn()
     let Some(node) = args.get(0) else { return expects_depth(db, written, out, view) }
     let pair = PairView.from(syn, node, .Assign)
@@ -756,7 +784,7 @@ fn check_recursive(
     }
     let digits = syn.token_text(syn.main_token(value))
     let depth = parse_digits(digits)
-    if depth is Some(n) and n >= 1 and n <= MAX_DEPTH { return }
+    if depth is Some(n) and n >= 1 and n <= MAX_DEPTH { return true }
     let message = text(
         db,
         fmt("`max_depth` must be between 1 and 4294967295, found {}", digits).to_string(
@@ -773,11 +801,12 @@ fn check_recursive(
         "out of range",
         "use a depth from 1 to 4294967295: `@recursive(max_depth = 64)`",
     )
+    false
 }
 
 const MAX_DEPTH: u64 = 4294967295
 
-fn expects_depth(db: &Db(Host), written: &Written, out: &mut Buf, view: &AttrView) void {
+fn expects_depth(db: &Db(Host), written: &Written, out: &mut Buf, view: &AttrView) bool {
     report(
         db,
         written,
@@ -788,6 +817,7 @@ fn expects_depth(db: &Db(Host), written: &Written, out: &mut Buf, view: &AttrVie
         "expected `max_depth = N`",
         "use `@recursive(max_depth = 64)` for a fixed-stack depth cap",
     )
+    false
 }
 
 // The value of a decimal literal; `None` when it does not fit 64 bits.
