@@ -72,8 +72,15 @@ Done (files in this directory; fixtures `body/fixtures/errors` and `error_reject
 - `coerce.charmi`: the `E!void` body end (`Ok()`), the T0001 for another tail type.
 - `sema/pattern/site.charmi`: `else |err|` on a result.
 
+- `provide.charmi`: the `error_set` compute (`checked`'s sources and the callees' sets, in `sort_members` order); registered by `sema/wire/register`.  `type_of_decl` of an inferred set is `.ErrorSet(names)` (`sema/decl/typedecl`).
+- `widen.charmi`: `take_in` (an error enum raises every variant, another function's set is a `flows_from` callee), `ErrWiden` and `ResultWiden` nodes; used by `?` (`propagate`), `Err(e)` (`construct`) and the `E!T` to `S!T` row (`coerce`).  `BodyFrame` form `.InferredSet` comes from the result type (`body/job result_form`).
+- A check reads an inferred set whose function is being checked as the empty set (`queries/facts ensure_check_facts`: no cycle, naming a variant there is T0903 to come); lowering gets the members of every set a tree mentions (`wire/body error_sets`).  Fixtures `body/fixtures/inferred_sets`, `inferred_set_rejects`; driver tests in `build_test` and `compile_test`.
+
 Left:
-- Inferred sets (`!T`): `error_set` sources (`cx.raise`, `cx.flows_from`), `error.Name`, `ErrWiden`; each stops as not implemented.
-- `@from` lifts (`?` and `Err(e)` into another enum, `@from(None)`): the type facts do not expose a variant's
-  `@from` sources yet; `?` into another error type reports T0001 as the installed compiler does without a marker.
+- `error.Name`: its members need a source `TypeId` that is no enum of the program (a shared sentinel in `types/`); not started.
+- Payload-carrying members: `Shape.ErrorSet` holds names only, so an enum with a payload variant widened into a set stops lowering ("an operand without a type").
+- `?` / `Err(e)` out of an inferred set into a named enum (variant by variant, 5.1) stops as not implemented.
+- `@from` lifts (`?` and `Err(e)` into another enum, `@from(None)`): the type facts do not expose a variant's `@from` sources yet; `?` into another error type reports T0001 as the installed compiler does without a marker.
+- `match` on an inferred set (`sema/pattern`: T0902, T0903, `.Name` by name) and the display `fn.Error` of a set in a diagnostic (`types/display` prints `fn {}`).
+- `main` with an inferred set: `sema/entry` ("a main with parameters or an inferred error set").
 - `??` through `&?T`; `Some`/`Ok`/`Err` named as function values; `?` in a closure without a written result.

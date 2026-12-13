@@ -26,11 +26,13 @@ import cir.types.Types
 import diag.buf.Buf
 import sema.lower.input.Input
 import sema.lower.input.Lowered
+import sema.lower.input.SetMembers
 import sema.lower.input.SourceText
 import sema.lower.lower.lower
 import sema.queries.body.Body
 import sema.queries.body.Code
 import sema.queries.checked.Checked
+import sema.queries.error_set.ErrorSet
 import sema.queries.facts.ensure_facts
 import sema.queries.host.Host
 import sema.queries.instance.Instance
@@ -46,6 +48,8 @@ import sema.tt.tree.Tree
 import sema.wire.checked.checked
 import std.sync.Atomic
 import types.facts.Table
+import types.key.NominalKind
+import types.key.TypeId
 
 // The stack segment lowering runs on.
 const LOWER_STACK: usize = 8 * 1024 * 1024
@@ -65,6 +69,7 @@ pub fn item_syntax(db: &Db(Host), decl: DeclId) Stop!ItemSyntax {
 /// functions, the interpreter's copies and the diagnostics lowering found.  `attrs` are those of
 /// the tree's own function.
 pub fn lower_tree(
+    db: &Db(Host),
     ctx: &Ctx,
     tree: &Tree,
     attrs: Attrs,
@@ -76,8 +81,32 @@ pub fn lower_tree(
         ?? return Err(ctx.bug("wire: an item the syntax does not have"))
     let base = found.syntax.span(found.node).lo
     let sources = [SourceText { syntax: Some(&found.syntax), first: first.first_node, base }]
-    let input = Input { attrs, sources: &sources, sets: &[] }
+    defer var sets = List(SetMembers).init(ctx.alloc())
+    error_sets(db, tree, &mut sets)?
+    let input = Input { attrs, sources: &sources, sets: sets.as_slice() }
     lower(ctx, tree, types, &input)
+}
+
+// Whether `sets` has the set `ty`.
+fn listed(sets: []SetMembers, ty: TypeId) bool {
+    for held in sets { if held.set == ty { return true } }
+    false
+}
+
+// The members of every inferred error set the tree's types mention, each set once.
+fn error_sets(db: &Db(Host), tree: &Tree, out: &mut List(SetMembers)) Stop!void {
+    for id in tree.node_ids() {
+        let pool = db.host().pool
+        let ty = match pool.type_key(tree.ty(id)) {
+            .ErrorUnion(sides) => sides.err,
+            _ => tree.ty(id),
+        }
+        let .Nominal(nominal) = pool.type_key(ty) else { continue }
+        if nominal.kind != NominalKind.ErrorSet or listed(out.as_slice(), ty) { continue }
+        let members = db.get(ErrorSet, Item.Decl(nominal.decl))?.members
+        out.push(SetMembers { set: ty, members })?
+    }
+    Ok()
 }
 
 // The compute of `body`.  The engine's own nesting guard bounds how deep `body` asks `body`; the
@@ -144,7 +173,7 @@ fn lower_item(db: &Db(Host), key: &Item) Stop!Code {
     defer var facts = Table.init(ctx.alloc())
     fill_facts(db, &mut facts, &tree, ctx.alloc())?
     let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
-    let lowered = lower_tree(&ctx, &tree, attrs, &found, &types)
+    let lowered = lower_tree(db, &ctx, &tree, attrs, &found, &types)
     let (functions, interpreted, diagnostics) = lowered?.split()
     errdefer functions.drain_into(fn (function) { function.deinit() })
     errdefer interpreted.drain_into(fn (function) { function.deinit() })
