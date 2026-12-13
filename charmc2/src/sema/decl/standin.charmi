@@ -1,0 +1,241 @@
+// sema.decl.standin: the surface of `sema/tyexpr` that this directory calls, until that directory
+// exists.
+//
+// Exports, each imported by name (`import sema.decl.standin.Site`): `Site`, `Typed`,
+// `type_of_syntax`, `declared_type`.
+//
+// The signatures are the ones agreed with `sema/tyexpr`; the bodies understand only what the
+// fixtures of this directory write: `type`, the primitive names, `Self`, a compile-time parameter, a
+// name of a type declared in the same module, and `&T`, `&mut T`, `*T`, `*mut T`, `?T`, `[]T`,
+// `[]mut T`, `[N]T` around them.  Any other type expression is `ERROR` with a diagnostic.  When
+// `sema/tyexpr` lands, the imports of this directory move there and this file is deleted.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import base.sym.SELF_TYPE
+import base.sym.Sym
+import base.sym.TY_BOOL
+import base.sym.TY_F64
+import base.sym.TY_I8
+import base.sym.TY_NEVER
+import base.sym.TY_VOID
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.message_of
+import index.scope.ItemScopes
+import sema.decl.written.Written
+import sema.decl.written.relative
+import sema.queries.host.Host
+import sema.queries.item_head.ItemHead
+import sema.queries.items.ItemSyntax
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.query.db.Db
+import std.str.fmt
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+import syntax.view.ArrayTypeView
+import syntax.view.ConstView
+import syntax.view.Decl
+import types.key.BOOL
+import types.key.ERROR
+import types.key.I8
+import types.key.NEVER
+import types.key.NominalKey
+import types.key.NominalKind
+import types.key.TYPE
+import types.key.TypeId
+import types.key.VOID
+
+/// Where a type expression is written.
+pub const Site = struct {
+    /// The item that holds the expression.
+    pub syntax: &ItemSyntax,
+    /// The module whose names it sees.
+    pub module: DeclId,
+    /// What `Self` and `@This()` mean there.
+    pub self_type: ?TypeId,
+    /// The compile-time parameters in scope: a type that names one is `Generic`.
+    pub generics: []Sym,
+    /// The declaration or instance whose compile-time arguments are in scope.
+    pub env: Item,
+    /// The item's locals, for a type written in a body.
+    pub uses: ?&ItemScopes,
+}
+
+/// What a type expression means.
+pub const Typed = enum {
+    /// This type; `ERROR` after a reported problem.
+    Known(TypeId),
+    /// It depends on a compile-time parameter.
+    Generic,
+}
+
+// A step from a type expression to the one inside it.
+const Wrap = enum {
+    Ref(bool),
+    Ptr(bool),
+    Option,
+    Slice(bool),
+    Array(u64),
+}
+
+/// The type the expression `node` stands for at `site`; problems go into `out`.
+pub fn type_of_syntax(db: &Db(Host), site: &Site, node: Node, out: &mut Buf) Stop!Typed {
+    let syn = site.syntax.syntax
+    var wraps = List(Wrap).init(db.ctx().alloc())
+    defer wraps.deinit()
+    var at = node
+    loop {
+        if syn.kind(at) == .Paren {
+            at = syn.child(at, 0) ?? break
+            continue
+        }
+        let Some((wrap, inner)) = unwrap(syn, at) else { break }
+        wraps.push(wrap)?
+        at = inner
+    }
+    var ty = match leaf(db, site, at, out)? {
+        .Known(ty) => ty,
+        .Generic => return Ok(.Generic),
+    }
+    let pool = db.host().pool
+    while wraps.pop() is Some(wrap) {
+        if ty == ERROR { break }
+        ty = match wrap {
+            .Ref(exclusive) => pool.ref_to(ty, exclusive)?,
+            .Ptr(mutable) => pool.ptr_to(ty, mutable)?,
+            .Option => pool.option_of(ty)?,
+            .Slice(mutable) => pool.slice_of(ty, mutable)?,
+            .Array(len) => pool.array_of(ty, len)?,
+        }
+    }
+    Ok(.Known(ty))
+}
+
+// The wrapper `node` is and the expression inside it.
+fn unwrap(syn: Syntax, node: Node) ?(Wrap, Node) {
+    let inner = syn.child(node, 0)
+    match syn.kind(node) {
+        .Ref => Some((.Ref(false), inner?)),
+        .RefMut => Some((.Ref(true), inner?)),
+        .Deref => Some((.Ptr(false), inner?)),
+        .PtrMut => Some((.Ptr(true), inner?)),
+        .Opt => Some((.Option, inner?)),
+        .SliceType | .ArrayType => {
+            let view = ArrayTypeView.from(syn, node)?
+            let element = view.element()?
+            if view.is_slice() { return Some((.Slice(view.is_mut()), element)) }
+            let length = view.length()?
+            if syn.kind(length) != .IntLit { return None }
+            let len = parse_u64(syn.token_text(syn.main_token(length)))?
+            Some((.Array(len), element))
+        },
+        _ => None,
+    }
+}
+
+fn parse_u64(text: []u8) ?u64 {
+    var n: u64 = 0
+    for c in text {
+        if c == b'_' { continue }
+        if c < b'0' or c > b'9' { return None }
+        n = (n.checked_mul(10)?).checked_add((c - b'0') as u64)?
+    }
+    Some(n)
+}
+
+// A type expression without a wrapper.
+fn leaf(db: &Db(Host), site: &Site, node: Node, out: &mut Buf) Stop!Typed {
+    let syn = site.syntax.syntax
+    if syn.kind(node) == .TypeType { return Ok(.Known(TYPE)) }
+    if syn.kind(node) != .Name { return Ok(.Known(unknown(db, site, node, out)?)) }
+    let host = db.host()
+    let name = host.symbols.intern(syn.token_text(syn.main_token(node)))?
+    for each in site.generics { if each == name { return Ok(.Generic) } }
+    if name == SELF_TYPE {
+        if site.self_type is Some(ty) { return Ok(.Known(ty)) }
+    }
+    if primitive(name) is Some(ty) { return Ok(.Known(ty)) }
+    let decl = host.decls.intern(host.symbols, Some(site.module), Segment.item(name))?
+    if host.exists(decl) {
+        if declared_type(db, decl)? is Some(ty) { return Ok(.Known(ty)) }
+    }
+    Ok(.Known(unknown(db, site, node, out)?))
+}
+
+// The primitive type a name spells.
+fn primitive(name: Sym) ?TypeId {
+    let raw = name.raw()
+    if raw >= TY_I8.raw() and raw <= TY_F64.raw() {
+        return TypeId.try_from(I8.raw() + raw - TY_I8.raw())
+    }
+    if name == TY_BOOL { return Some(BOOL) }
+    if name == TY_VOID { return Some(VOID) }
+    if name == TY_NEVER { return Some(NEVER) }
+    None
+}
+
+// Reports a type expression the stand-in does not read.
+fn unknown(db: &Db(Host), site: &Site, node: Node, out: &mut Buf) Stop!TypeId {
+    let syn = site.syntax.syntax
+    let alloc = db.ctx().alloc()
+    let span = syn.span(node)
+    let text = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    let message = message_of(
+        alloc,
+        fmt("cannot find type `{}` in this scope", text).to_string(alloc),
+    )
+    let at = relative(span, syn.span(site.syntax.node).lo)
+    out.report(Builder.init(alloc, Code.UnknownName, at, "not found", message).finish())
+    Ok(ERROR)
+}
+
+/// The type a declaration of a type stands for: `const S = struct { .. }`, a `distinct` type, a
+/// second type body of its parent; `None` for any other declaration.
+pub fn declared_type(db: &Db(Host), decl: DeclId) Stop!?TypeId {
+    let host = db.host()
+    let ctx = db.ctx()
+    var at = decl
+    for _ in 0..ALIAS_STEPS {
+        _ = db.get(ItemHead, DeclKey.from(at))?
+        let Some(written) = Written.find(db, at)? else { return Ok(None) }
+        let syn = written.syn()
+        let value = match written.record().kind {
+            .TypeBody => written.view.core,
+            .Const => {
+                let Some(view) = ConstView.from(syn, written.view.core) else { return Ok(None) }
+                let Some(value) = view.value() else { return Ok(None) }
+                Decl.from(syn, value).core
+            },
+            _ => return Ok(None),
+        }
+        if syn.kind(value) == .Name {
+            let name = host.symbols.intern(syn.token_text(syn.main_token(value)))?
+            at = host.decls.intern(host.symbols, Some(written.module), Segment.item(name))?
+            if not host.exists(at) { return Ok(None) }
+            continue
+        }
+        let Some(kind) = nominal_kind(syn.kind(value)) else { return Ok(None) }
+        let key = NominalKey { kind, decl: at, args: &[] }
+        return Ok(Some(host.pool.intern_type(ctx, host.decls, .Nominal(key))?))
+    }
+    Ok(None)
+}
+
+// How many aliases `declared_type` follows.
+const ALIAS_STEPS: u32 = 8
+
+fn nominal_kind(kind: NodeKind) ?NominalKind {
+    match kind {
+        .StructType => Some(.Struct),
+        .EnumType => Some(.Enum),
+        .UnionType => Some(.Union),
+        .InterfaceType => Some(.Interface),
+        .Distinct => Some(.Distinct),
+        _ => None,
+    }
+}

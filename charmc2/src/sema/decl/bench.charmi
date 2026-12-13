@@ -1,0 +1,215 @@
+// sema.decl.bench: the declaration queries over the standard library.
+//
+// Exports: nothing; this module holds benchmarks.
+//
+// `charmi bench src/sema/decl/bench.charmi`, from the package directory.  Every file of `std/` is
+// parsed and indexed once, as the module its path names; each measured pass then asks a fresh
+// engine, on one thread: "module_items of std" the items of every module; "signatures of std"
+// also the signature of every top-level function; "types of std" also the parts of every type a
+// top-level constant declares.  Each prints, once, what it asks for and how many of those asks
+// stopped as not yet implemented (a module with deferred items waits for their evaluation, a type
+// of another module for `sema/tyexpr`, a method family for its expansion).
+
+import base.decl.DeclId
+import base.stop.Stop
+import sema.decl.provide.provide
+import sema.decl.standin.declared_type
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.Source
+import sema.queries.kit.provide_inputs
+import sema.queries.kit.run
+import sema.queries.module_items.ModuleItems
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import std.bench
+import syntax.testkit.Paths
+import syntax.testkit.walk
+import types.kit.Kit
+
+const STD: [_][]u8 = ["../std"]
+const PREFIX: []u8 = "../"
+const EXTENSION: []u8 = ".charmi"
+
+// How far a pass goes.
+const Depth = enum { Items, Signatures, Types }
+
+// What a pass asked for: asks answered, and asks that stopped as not yet implemented.
+const Counts = struct {
+    answered: u64,
+    unimplemented: u64,
+}
+
+// Every file of std: its module path and its text, as ranges of one buffer.
+const Corpus = struct {
+    bytes: List(u8),
+    ranges: List((usize, usize, usize, usize)),
+
+    fn deinit(self: Corpus) void {
+        let Corpus { bytes, ranges } = self
+        bytes.deinit()
+        ranges.deinit()
+    }
+}
+
+fn load(env: &Env) !Corpus {
+    let alloc = env.allocator()
+    defer var paths = Paths.init(alloc)
+    walk(env.fs(), alloc, &STD, &mut paths)?
+    var corpus = Corpus {
+        bytes: List(u8).init(alloc),
+        ranges: List((usize, usize, usize, usize)).init(alloc)
+    }
+    errdefer corpus.deinit()
+    for entry in &paths.entries {
+        if entry.is_dir { continue }
+        let path = paths.path(entry)
+        let inner = path.slice(PREFIX.len, path.len - EXTENSION.len) ?? continue
+        let name_at = corpus.bytes.len()
+        for c in inner { corpus.bytes.push(if c == b'/' { b'.' } else { c })? }
+        let text_at = corpus.bytes.len()
+        defer let text = env.fs().read_file(alloc, path)?
+        corpus.bytes.extend_from_slice(text.as_slice())?
+        corpus.ranges.push((name_at, text_at, text_at, corpus.bytes.len()))?
+    }
+    Ok(corpus)
+}
+
+// The sources of `corpus`, viewing its bytes.
+fn sources(alloc: Allocator, corpus: &Corpus) Stop!List(Source) {
+    var out = List(Source).init(alloc)
+    errdefer out.deinit()
+    let all = corpus.bytes.as_slice()
+    for (name_lo, name_hi, text_lo, text_hi) in corpus.ranges.as_slice() {
+        out.push(Source {
+            module: all.slice(name_lo, name_hi) ?? "",
+            text: all.slice(text_lo, text_hi) ?? ""
+        })?
+    }
+    Ok(out)
+}
+
+// One pass to `depth` over `modules`, on a fresh engine.
+fn pass(alloc: Allocator, base: &Kit, host: &Host, modules: []DeclId, depth: Depth) Stop!Counts {
+    defer var engine = Engine(Host).init(Limits {})?
+    provide_inputs(&mut engine)?
+    provide(&mut engine)?
+    run(Counts, alloc, base, &engine, host, fn |modules, depth| (db) Stop!Counts {
+        ask(db, modules, depth)
+    })
+}
+
+fn ask(db: &Db(Host), modules: []DeclId, depth: Depth) Stop!Counts {
+    var counts = Counts { answered: 0, unimplemented: 0 }
+    for module in modules {
+        let items = match db.get(ModuleItems, DeclKey.from(module)) {
+            Ok(found) => found,
+            Err(.Unimplemented) => {
+                counts.unimplemented += 1
+                continue
+            },
+            Err(stop) => return Err(stop),
+        }
+        counts.answered += 1
+        if depth == .Items { continue }
+        for named in items.names {
+            match named.kind {
+                .Fn | .ExternFn => tally(&mut counts, signature(db, named.decl))?,
+                .Const => if depth == .Types { tally(&mut counts, type_of(db, named.decl))? },
+                _ => {},
+            }
+        }
+    }
+    Ok(counts)
+}
+
+fn signature(db: &Db(Host), decl: DeclId) Stop!void {
+    _ = db.get(Signature, DeclKey.from(decl))?
+    Ok()
+}
+
+fn type_of(db: &Db(Host), decl: DeclId) Stop!void {
+    let Some(ty) = declared_type(db, decl)? else { return Ok() }
+    _ = db.get(TypeOfDecl, TypeKey.from(ty))?
+    Ok()
+}
+
+// Counts one ask; `Unimplemented` is counted, any other stop is passed on.
+fn tally(counts: &mut Counts, asked: Stop!void) Stop!void {
+    match asked {
+        Ok(_) => { counts.answered += 1 },
+        Err(.Unimplemented) => { counts.unimplemented += 1 },
+        Err(stop) => return Err(stop),
+    }
+    Ok()
+}
+
+// Prints what one pass asked for.
+fn print_counts(env: &Env, modules: usize, counts: Counts) void {
+    env.eprintln(
+        "{} modules; {} asks answered, {} not yet implemented",
+        modules,
+        counts.answered,
+        counts.unimplemented,
+    )
+}
+
+// The benches repeat their setup: a `measure` block is written in its `bench`, and the setup's
+// tables borrow one another.
+
+bench "module_items of std" (env: &Env) {
+    let alloc = env.allocator()
+    defer let corpus = load(env)?
+    defer var listed = sources(alloc, &corpus)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, listed.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var modules = List(DeclId).init(alloc)
+    for source in listed.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
+    print_counts(env, modules.len(), pass(alloc, &base, &host, modules.as_slice(), .Items)?)
+    measure {
+        _ = bench.keep(pass(alloc, &base, &host, modules.as_slice(), .Items)?)
+    }
+}
+
+bench "signatures of std" (env: &Env) {
+    let alloc = env.allocator()
+    defer let corpus = load(env)?
+    defer var listed = sources(alloc, &corpus)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, listed.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var modules = List(DeclId).init(alloc)
+    for source in listed.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
+    print_counts(env, modules.len(), pass(alloc, &base, &host, modules.as_slice(), .Signatures)?)
+    measure {
+        _ = bench.keep(pass(alloc, &base, &host, modules.as_slice(), .Signatures)?)
+    }
+}
+
+bench "types of std" (env: &Env) {
+    let alloc = env.allocator()
+    defer let corpus = load(env)?
+    defer var listed = sources(alloc, &corpus)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, listed.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer var modules = List(DeclId).init(alloc)
+    for source in listed.as_slice() { modules.push(Session.decl(&base, source.module)?)? }
+    print_counts(env, modules.len(), pass(alloc, &base, &host, modules.as_slice(), .Types)?)
+    measure {
+        _ = bench.keep(pass(alloc, &base, &host, modules.as_slice(), .Types)?)
+    }
+}

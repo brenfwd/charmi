@@ -1,0 +1,358 @@
+// sema.decl.enums: the variants of an enum and their discriminants.
+//
+// Exports, each imported by name (`import sema.decl.enums.enum_shape`): `enum_shape`.
+//
+// A variant's payload is its one type, or the tuple of its types.  Discriminants (3, "enum
+// discriminants"): an enum whose variants have no payload and that has a tag type, `enum(T)`, may
+// number its variants, `A = 1`; a variant without `= N` is the previous one plus 1, the first 0.
+// Each number must fit `T` and be used once (T0505, with the installed compiler's texts).  When
+// no variant writes a number, every variant's number is its index and the shape records none.
+// The numbers are integer literals, possibly negated; one that needs evaluating waits for
+// `const_value(enum, .Discriminant(i))`.
+
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.message_of
+import sema.decl.attrs.Said
+import sema.decl.attrs.Spot
+import sema.decl.attrs.check_attrs
+import sema.decl.parts.field_type
+import sema.decl.parts.member_attrs
+import sema.decl.standin.Site
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.query.db.Db
+import std.str.fmt
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.BodyView
+import syntax.view.MemberView
+import types.facts.Case
+import types.facts.EnumShape
+import types.key.IntValue
+import types.key.TypeId
+import types.key.ValueId
+
+/// The variants of the enum written at `node`, its tag type and `@repr(c)`; problems in `out`.
+pub fn enum_shape(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    node: Node,
+    said: Said,
+    name: []u8,
+    out: &mut Buf,
+) Stop!EnumShape {
+    let syn = written.syn()
+    let tag_node = if BodyView.from(syn, node) is Some(body) { body.tag() } else { None }
+    let tag: ?TypeId = if tag_node is Some(at) {
+        Some(field_type(db, site, Some(at), out)?)
+    } else {
+        None
+    }
+    var cases = List(Case).init(db.keep())
+    errdefer cases.deinit()
+    var values = List(?Node).init(db.ctx().alloc())
+    defer values.deinit()
+    let Some((body, _)) = written.body() else { return Err(db.ctx().bug("an enum without a body")) }
+    var payloads = false
+    for member in written.index.members() {
+        if member.body != body or member.duplicate { continue }
+        let Some(core) = written.member_node(&member) else { continue }
+        let Some(view) = MemberView.from(syn, core) else { continue }
+        let variant = syn.token_text(view.name())
+        _ = check_attrs(db, written, out, member_attrs(written, &member), Spot {
+            place: .Variant,
+            name: variant
+        })?
+        let payload = payload_of(db, site, &view, out)?
+        if payload is Some(_) { payloads = true }
+        cases.push(Case { name: member.name, payload, number: None })?
+        values.push(view.value())?
+    }
+    let numbering = Numbering { db, written, enum_name: name, tag, tag_node, payloads }
+    numbering.number(cases.as_mut_slice(), values.as_slice(), out)?
+    Ok(EnumShape { cases: cases.leak(), tag, repr_c: said.repr == .C })
+}
+
+// A variant's payload: none, its one type, or the tuple of its types.
+fn payload_of(db: &Db(Host), site: &Site, view: &MemberView, out: &mut Buf) Stop!?TypeId {
+    let Some(list) = view.payload() else { return Ok(None) }
+    var types = List(TypeId).init(db.ctx().alloc())
+    defer types.deinit()
+    var each = list
+    while each.next() is Some(ty) { types.push(field_type(db, site, Some(ty), out)?)? }
+    if types.len() == 0 { return Ok(None) }
+    if types.len() == 1 { return Ok(Some(*(types.get(0) ?? return Ok(None)))) }
+    let host = db.host()
+    Ok(Some(host.pool.intern_type(db.ctx(), host.decls, .Tuple(types.as_slice()))?))
+}
+
+// The discriminants of one enum.
+const Numbering = struct {
+    db: &Db(Host),
+    written: &Written,
+    enum_name: []u8,
+    tag: ?TypeId,
+    tag_node: ?Node,
+    payloads: bool,
+
+    // Sets the cases' numbers when a variant writes one, checking each.
+    fn number(self: &Numbering, cases: []mut Case, values: []?Node, out: &mut Buf) Stop!void {
+        var any = false
+        for value in values { if value is Some(_) { any = true } }
+        if not any { return Ok() }
+        let syn = self.written.syn()
+        var next: i128 = 0
+        var seen = Map(i128, usize).init(self.db.ctx().alloc())
+        defer seen.deinit()
+        var ok = true
+        for i in 0..cases.len {
+            let Some(case) = cases.get(i) else { break }
+            let written_value: ?Node = if values.get(i) is Some(found) { *found } else { None }
+            let name = self.db.host().symbols.text(case.name)
+            if written_value is Some(at) {
+                if not self.allowed(name, at, out) {
+                    ok = false
+                    continue
+                }
+                next = literal(syn, at)
+                    ?? return Err(
+                        self.db.ctx().unimplemented("an enum discriminant that needs evaluating"),
+                    )
+            }
+            if not ok { continue }
+            let place = written_value ?? self.name_node(i)
+            if not self.fits(next, place, out) {
+                next +%= 1
+                continue
+            }
+            if seen.get(&next) is Some(first) {
+                self.used_twice(next, cases, values, *first, i, out)
+            } else {
+                _ = seen.insert(next, i)?
+            }
+            let number = self.value(next)?
+            if cases.get_mut(i) is Some(numbered) { numbered.number = Some(number) }
+            next +%= 1
+        }
+        Ok()
+    }
+
+    // False after reporting why `name` may not write a discriminant.
+    fn allowed(self: &Numbering, name: []u8, at: Node, out: &mut Buf) bool {
+        let alloc = self.db.ctx().alloc()
+        if self.tag is None {
+            let message = message_of(
+                alloc,
+                fmt(
+                    "`{}` has a discriminant but `{}` has no tag type",
+                    name,
+                    self.enum_name,
+                ).to_string(alloc),
+            )
+            self.report(
+                at,
+                message,
+                "no tag type to hold it",
+                "write `enum(u8) { .. }`: the tag type says how wide the discriminants are",
+                out,
+            )
+            return false
+        }
+        if self.payloads {
+            let message = message_of(
+                alloc,
+                fmt(
+                    "`{}` has a discriminant, but `{}` has variants with payloads",
+                    name,
+                    self.enum_name,
+                ).to_string(alloc),
+            )
+            self.report(
+                at,
+                message,
+                "only for an enum without payloads",
+                "discriminants number the variants of an enum without payloads; drop the `= N`, or the payloads",
+                out,
+            )
+            return false
+        }
+        true
+    }
+
+    // False after reporting that `n` does not fit the tag type.
+    fn fits(self: &Numbering, n: i128, at: Node, out: &mut Buf) bool {
+        let Some(tag) = self.tag else { return true }
+        let .Int(kind) = self.db.host().pool.type_key(tag) else { return true }
+        let bits = kind.bits()
+        let inside = if kind.signed() {
+            bits >= 128 or n >= -(1i128 << (bits - 1)) and n < (1i128 << (bits - 1))
+        } else {
+            n >= 0 and (bits >= 127 or n < (1i128 << bits))
+        }
+        if inside { return true }
+        let alloc = self.db.ctx().alloc()
+        let tag_text = self.tag_text()
+        let message = message_of(
+            alloc,
+            fmt("discriminant {} does not fit the tag type `{}`", n, tag_text).to_string(alloc),
+        )
+        let label = message_of(alloc, fmt("does not fit `{}`", tag_text).to_string(alloc))
+        self.report(
+            at,
+            message,
+            label,
+            "widen the tag type (`enum(u16) { .. }`) or use a smaller value",
+            out,
+        )
+        false
+    }
+
+    // Reports the second use of the number `n`: variant `second`, after variant `first`.
+    fn used_twice(
+        self: &Numbering,
+        n: i128,
+        cases: []Case,
+        values: []?Node,
+        first: usize,
+        second: usize,
+        out: &mut Buf,
+    ) void {
+        let alloc = self.db.ctx().alloc()
+        let symbols = self.db.host().symbols
+        let a = if cases.get(first) is Some(case) { symbols.text(case.name) } else { "" }
+        let b_name = if cases.get(second) is Some(case) { symbols.text(case.name) } else { "" }
+        let message = message_of(
+            alloc,
+            fmt("discriminant {} is used by both `{}` and `{}`", n, a, b_name).to_string(alloc),
+        )
+        let at_second = self.place_of(values, second)
+        let at_first = self.place_of(values, first)
+        var b = Builder.init(
+            alloc,
+            Code.InvalidEnumDiscriminant,
+            self.written.at(at_second),
+            "already used",
+            message,
+        )
+        b.label(
+            self.written.at(at_first),
+            message_of(alloc, fmt("`{}` has it too", a).to_string(alloc)),
+        )
+        b.help(
+            "give each variant its own value: a variant without `= N` is the previous one plus 1",
+        )
+        out.report(b.finish())
+    }
+
+    // Where variant `i`'s number is: its `= N`, else its name.
+    fn place_of(self: &Numbering, values: []?Node, i: usize) Node {
+        if values.get(i) is Some(found) and *found is Some(node) { return node }
+        self.name_node(i)
+    }
+
+    // The node of variant `i`.
+    fn name_node(self: &Numbering, i: usize) Node {
+        let Some((body, node)) = self.written.body() else { return self.written.view.core }
+        var at: usize = 0
+        for member in self.written.index.members() {
+            if member.body != body or member.duplicate { continue }
+            if at == i { return self.written.member_node(&member) ?? node }
+            at += 1
+        }
+        node
+    }
+
+    fn tag_text(self: &Numbering) []u8 {
+        let Some(at) = self.tag_node else { return "" }
+        let syn = self.written.syn()
+        let span = syn.span(at)
+        syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    }
+
+    // `n` as a value of the tag type.
+    fn value(self: &Numbering, n: i128) Stop!ValueId {
+        let host = self.db.host()
+        let Some(tag) = self.tag else {
+            return Err(self.db.ctx().bug("a discriminant without a tag type"))
+        }
+        host.pool.intern_value(self.db.ctx(), host.decls, .Int(IntValue { ty: tag, bits: twos(n) }))
+    }
+
+    fn report(
+        self: &Numbering,
+        at: Node,
+        message: []u8,
+        label: []u8,
+        help: []u8,
+        out: &mut Buf,
+    ) void {
+        let alloc = self.db.ctx().alloc()
+        var b = Builder.init(
+            alloc,
+            Code.InvalidEnumDiscriminant,
+            self.written.at(at),
+            label,
+            message,
+        )
+        b.help(help)
+        out.report(b.finish())
+    }
+}
+
+// `n` in two's complement over 128 bits.
+fn twos(n: i128) u128 {
+    if n >= 0 { return n as u128 }
+    let below = -(n + 1)
+    if below >= 0 { return u128.MAX - below as u128 }
+    0
+}
+
+// The value of an integer literal, possibly negated; `None` for any other expression.
+fn literal(syn: Syntax, node: Node) ?i128 {
+    var at = node
+    var negative = false
+    if syn.kind(at) == .Neg {
+        negative = true
+        at = syn.child(at, 0)?
+    }
+    if syn.kind(at) != .IntLit { return None }
+    let magnitude = parse_int(syn.token_text(syn.main_token(at)))?
+    if negative { Some(-magnitude) } else { Some(magnitude) }
+}
+
+// A decimal, `0x`, `0o` or `0b` literal with `_` separators.
+fn parse_int(text: []u8) ?i128 {
+    var radix: i128 = 10
+    var digits = text
+    if text.len > 2 and text[0] == b'0' {
+        let prefix = text[1]
+        if prefix == b'x' {
+            radix = 16
+        } else if prefix == b'o' {
+            radix = 8
+        } else if prefix == b'b' {
+            radix = 2
+        }
+        if radix != 10 { digits = text.slice(2, text.len) ?? return None }
+    }
+    var n: i128 = 0
+    for c in digits {
+        if c == b'_' { continue }
+        let d: i128 = if c >= b'0' and c <= b'9' {
+            (c - b'0') as i128
+        } else if c >= b'a' and c <= b'f' {
+            (c - b'a') as i128 + 10
+        } else if c >= b'A' and c <= b'F' {
+            (c - b'A') as i128 + 10
+        } else {
+            return None
+        }
+        if d >= radix { return None }
+        n = (n.checked_mul(radix)?).checked_add(d)?
+    }
+    Some(n)
+}

@@ -1,0 +1,161 @@
+// sema.decl.written: where a declaration is written, for the computes of this directory.
+//
+// Exports, each imported by name (`import sema.decl.written.Written`): `Written`, `relative`,
+// `module_of`, `entry_decl`.
+//
+// A declaration is known by its path (`DeclId`); its syntax is in the host's `ItemSource` and its
+// records (entry, type bodies, fields, variants) in its module's `FileIndex`.  `Written` gathers
+// both, so that a compute reads a declaration in one call.  Nothing here asks a query: the caller
+// reads the input (`item_head`, `module_index`) that covers what it uses.
+//
+// Positions.  A diagnostic of this directory is placed relative to the first byte of the
+// declaration's outermost node (its first attribute or its visibility, else the declaration):
+// `Written.pos`.  So a diagnostic kept from an earlier revision stays right when lines are added
+// above the declaration.
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.SegmentKind
+import base.stop.Stop
+import diag.diagnostic.Pos
+import index.entry.Entry
+import index.entry.EntryId
+import index.entry.Member
+import index.entry.TypeBody
+import index.entry.TypeBodyId
+import index.file.FileIndex
+import sema.queries.host.Host
+import sema.queries.items.ItemSyntax
+import sema.query.db.Db
+import source.span.Span
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.Decl
+
+/// A declaration's syntax and index records.  Borrowed from the host.
+pub const Written = struct {
+    pub decl: DeclId,
+    /// The module that declares it.
+    pub module: DeclId,
+    /// Its item's syntax; `node` is the declaration's outermost node.
+    pub source: ItemSyntax,
+    /// The declaration under its attributes and visibility.
+    pub view: Decl,
+    /// Its module's index and its entry there.
+    pub index: &FileIndex,
+    pub entry: EntryId,
+
+    /// Where `decl` is written; `None` for a declaration no file writes.
+    pub fn find(db: &Db(Host), decl: DeclId) Stop!?Written {
+        let host = db.host()
+        let ctx = db.ctx()
+        let Some(found) = host.decl_map.find(decl) else { return Ok(None) }
+        let Some(source) = host.items.item(db.job(), decl)? else { return Ok(None) }
+        let Some(module) = module_of(host, decl) else {
+            return Err(ctx.bug("a declaration outside a module"))
+        }
+        let Some(index) = host.modules.index_of(module) else {
+            return Err(ctx.bug("a declaration of a module without an index"))
+        }
+        Ok(Some(Written {
+            decl,
+            module,
+            source,
+            view: Decl.from(source.syntax, source.node),
+            index,
+            entry: found.entry,
+        }))
+    }
+
+    /// The syntax of the declaration's file.
+    pub fn syn(self: &Written) Syntax { self.source.syntax }
+
+    /// The declaration's index entry.
+    pub fn record(self: &Written) &Entry { self.index.entry(self.entry) }
+
+    /// A position of this declaration's diagnostics: `span` relative to the declaration's first byte.
+    pub fn pos(self: &Written, span: Span) Pos {
+        relative(span, self.syn().span(self.source.node).lo)
+    }
+
+    /// The position of `node`.
+    pub fn at(self: &Written, node: Node) Pos { self.pos(self.syn().span(node)) }
+
+    /// The position of the token `tok`.
+    pub fn at_token(self: &Written, tok: Tok) Pos { self.pos(self.syn().token_span(tok)) }
+
+    /// The type body this declaration holds (`const S = struct { .. }`, the struct a type function
+    /// returns, the k-th body of its parent for a `TypeBody` entry) and its node.
+    pub fn body(self: &Written) ?(TypeBodyId, Node) {
+        for (i, body) in self.index.bodies().enumerate() {
+            if body.holder != Some(self.entry) { continue }
+            let id = TypeBodyId.try_from(i.truncate(u32)) ?? return None
+            let node = self.syn().node_in_item(body.item, body.node) ?? return None
+            return Some((id, node))
+        }
+        None
+    }
+
+    /// The record of the body `id`.
+    pub fn body_record(self: &Written, id: TypeBodyId) ?&TypeBody {
+        self.index.bodies().get(id.raw() as usize)
+    }
+
+    /// The node of a field or variant of one of this declaration's bodies.
+    pub fn member_node(self: &Written, member: &Member) ?Node {
+        let body = self.body_record(member.body)?
+        self.syn().node_in_item(body.item, member.node)
+    }
+
+    /// The token of a field's or variant's name.
+    pub fn member_name_tok(self: &Written, member: &Member) ?Tok {
+        let body = self.body_record(member.body)?
+        let item = self.syn().items().get(body.item.raw() as usize)?
+        Tok.try_from(item.first_tok.raw() + member.name_tok)
+    }
+
+    /// The token that names an entry of this declaration's file.
+    pub fn entry_name_tok(self: &Written, entry: &Entry) ?Tok {
+        let item = self.syn().items().get(entry.item.raw() as usize)?
+        Tok.try_from(item.first_tok.raw() + entry.name_tok)
+    }
+}
+
+/// `span` as a position relative to the byte `base`.
+pub fn relative(span: Span, base: u32) Pos {
+    let lo = if span.lo > base { span.lo - base } else { 0 }
+    let hi = if span.hi > base { span.hi - base } else { 0 }
+    Pos.rel(lo, hi)
+}
+
+/// The module that declares `decl`: its nearest ancestor (or itself) that is a module.
+pub fn module_of(host: &Host, decl: DeclId) ?DeclId {
+    var at = decl
+    loop {
+        if host.decls.segment(at).kind == SegmentKind.Module { return Some(at) }
+        at = host.decls.parent(at)?
+    }
+}
+
+/// The path of the entry `id` of `index`, the index of `module`.
+pub fn entry_decl(
+    host: &Host,
+    ctx: &Ctx,
+    index: &FileIndex,
+    module: DeclId,
+    id: EntryId,
+) Stop!DeclId {
+    var chain = List(EntryId).init(ctx.alloc())
+    defer chain.deinit()
+    var at: ?EntryId = Some(id)
+    while at is Some(entry) {
+        chain.push(entry)?
+        at = index.entry(entry).parent
+    }
+    var decl = module
+    while chain.pop() is Some(entry) {
+        decl = host.decls.intern(host.symbols, Some(decl), index.entry(entry).segment)?
+    }
+    Ok(decl)
+}
