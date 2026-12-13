@@ -1,0 +1,375 @@
+// sema.body.view: values of `dyn` types, made and called (spec 3.5).
+//
+// Exports, each imported by name (`import sema.body.view.make_view`): `make_view`, `view_call`.
+//
+// MAKING (`make_view`).  A call argument of reference type passed for a parameter declared `dyn I`,
+// `dyn &I` or `?dyn I` is made into the view (3.5, "Implicit views"); nowhere else is a view made
+// implicitly.  `&mut x` fits `dyn I` and `dyn &I` (a `&mut T` is first read as `&T` for the
+// shared view), `&x` only `dyn &I`; the type behind the reference must satisfy `I` (T0301 at the
+// argument, `sema.iface`).  The node is `Convert(MakeView(T))`, wrapped by `ToOption` for `?dyn
+// I`.  A shared reference for `dyn I` is not made here: the caller reports the mismatch, whose
+// help is `convert.help_of`'s.  `linear dyn I` is never implicit.
+//
+// CALLING (`view_call`).  `v.name(args)` with `v: dyn ..`: `member` answered `Found.Slot(n)`, the
+// n-th member in view order.  The receiver rule of the member and the view's kind decide
+// (`sema.iface.slots.call_rule`): a `&mut Self` method through `dyn &I` and a consuming method
+// through a borrowing view are T0303.  The call is `Callee.View(Method { slot, sig })`: `slot`
+// counts the methods in view order (the numbering of `cir.inst.Method`), `sig` is the member's
+// `fn` type with the view in the receiver's position.  The view is the first argument.  A call
+// does not use the view up (it is reborrowed, as `x.m()` reborrows a `&mut T`): the receiver is a
+// `Load` in `Copy` mode, except a consuming call of a `linear dyn`, which is a move.  The
+// precedent is rustc's dyn-compatible method call (`ObjectCandidate`: the receiver adjusted to
+// the trait object, the vtable slot named by the method).
+
+import base.stop.Stop
+import base.sym.Sym
+import cir.inst.Method
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.body.callee.CallSite
+import sema.body.callee.Formal
+import sema.body.callee.check_loosely
+import sema.body.callee.finish_call
+import sema.body.callee.function_label
+import sema.body.convert.push_text
+import sema.body.convert.syntax_of
+import sema.body.method.Invocation
+import sema.body.place.load
+import sema.body.place.through_derefs
+import sema.body.unsatisfied.require_satisfies
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.body.words.source_text
+import sema.body.words.token_pos
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.iface.slots.Slot
+import sema.iface.slots.ViewRule
+import sema.iface.slots.call_rule
+import sema.iface.slots.slots_of
+import sema.queries.key.DeclKey
+import sema.queries.member.Step
+import sema.queries.signature.Param as Declared
+import sema.queries.signature.Signature
+import sema.tt.ids.NodeId
+import sema.tt.node.Callee
+import sema.tt.node.Convert
+import sema.tt.node.Load
+import std.str.fmt
+import syntax.tree.Node
+import types.key.DynKey
+import types.key.DynMode
+import types.key.ERROR
+import types.key.FnKey
+import types.key.Param
+import types.key.TypeId
+import types.key.TypeKey
+
+/// The view that `node`, of type `have`, makes for the parameter type `target` (`dyn I`, `dyn &I`
+/// or `?dyn I`); `None` when no view applies (the caller reports the mismatch).  Reports T0301.
+pub fn make_view(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: TypeId) Stop!?NodeId {
+    let pool = cx.pool()
+    let (goal, wrapped) = match pool.type_key(target) {
+        .Option(inner) => (inner, true),
+        _ => (target, false),
+    }
+    let .Dyn(view) = pool.type_key(goal) else { return Ok(None) }
+    let .Ref(source) = pool.type_key(have) else { return Ok(None) }
+    if view.mode == .Linear or (view.mode == .Exclusive and not source.exclusive) {
+        return Ok(None)
+    }
+    let Some(site) = syntax_of(cx, node) else { return Ok(None) }
+    if require_unsatisfied(cx, cx.pos(site), source.to, view)? {
+        return Ok(Some(cx.error_node(site)?))
+    }
+    var operand = node
+    if view.mode == .Shared and source.exclusive {
+        let shared = pool.ref_to(source.to, false)?
+        operand = cx.made(shared, .Convert(Convert {
+            conv: .Cast(.MutToShared),
+            operand: node,
+            implicit: true
+        }))?
+    }
+    var made = cx.made(goal, .Convert(Convert {
+        conv: .MakeView(source.to),
+        operand,
+        implicit: true
+    }))?
+    if wrapped {
+        made = cx.made(target, .Convert(Convert {
+            conv: .ToOption,
+            operand: made,
+            implicit: true
+        }))?
+    }
+    Ok(Some(made))
+}
+
+// T0301 for the type behind the reference when it does not satisfy the view's interface.
+fn require_unsatisfied(@noescape cx: &mut Cx, at: Pos, concrete: TypeId, view: DynKey) Stop!bool {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, concrete)?
+    let wanted = type_text(cx, alloc, view.iface)?
+    let label = message_of(
+        alloc,
+        fmt("the type behind the reference (`{}`) must satisfy `{}`", shown, wanted).to_string(
+            alloc,
+        ),
+    )
+    require_satisfies(cx, at, concrete, view.iface, label)
+}
+
+/// The call `v.name(args)` of the member `number` (as `member` counts them) of the view that
+/// `call.base` (after `steps`) is.
+pub fn view_call(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    number: u32,
+    steps: []Step,
+    want: Expect,
+) Stop!NodeId {
+    let owner = through_derefs(cx, call.base_at, call.base, steps.len.truncate(u32))?
+    let ty = cx.tree().ty(owner)
+    let .Dyn(view) = cx.pool().type_key(ty) else {
+        return Err(cx.unimplemented("calls through the bound of a type parameter"))
+    }
+    defer var slots = List(Slot).init(cx.scratch())
+    slots_of(cx.db(), view.iface, &mut slots)?
+    let Some(slot) = slots.as_slice().get(number as usize) else {
+        return Err(cx.ctx().bug("body: a slot number beyond the interface's members"))
+    }
+    if slot.kind == .Const { return Err(cx.unimplemented("calling an associated constant")) }
+    let rule = call_rule(view.mode, slot.receiver)
+    if rule != .Allowed {
+        report_not_callable(cx, call, slot, ty, rule)?
+        check_loosely(cx, call.args)?
+        return cx.error_node(call.at)
+    }
+    let receiver = view_receiver(cx, call, owner, slot, view.mode)?
+    let sig = view_sig(cx, slot.sig, ty)?
+    let .Fn(f) = cx.pool().type_key(sig) else {
+        return Err(cx.ctx().bug("body: an interface method whose type is no function"))
+    }
+    let site = CallSite {
+        at: call.at,
+        shown: shown_name(cx, slot)?,
+        args: call.args,
+        owner: None,
+        variadic: false,
+        checked: &[]
+    }
+    defer var formals = List(Formal).init(cx.scratch())
+    let names = declared_params(cx, slot)?
+    for (i, param) in f.params.enumerate() {
+        if i == 0 { continue }
+        let name: ?Sym = if names.get(i) is Some(declared) { declared.name } else { None }
+        formals.push(Formal {
+            ty: param.ty,
+            name,
+            has_default: false,
+            index: i.truncate(u32)
+        })?
+    }
+    let callee = Callee.View(Method { slot: slot.ordinal, sig })
+    finish_call(cx, &site, formals.as_slice(), Some(receiver), callee, f.result, want)
+}
+
+// The parameters as the interface writes the method (their names), when it has a declaration.
+fn declared_params(cx: &Cx, slot: &Slot) Stop![]Declared {
+    let Some(decl) = slot.decl else { return Ok(&[]) }
+    Ok(cx.db().get(Signature, DeclKey.from(decl))?.params)
+}
+
+// The method as a count diagnostic names it: `Writer.write`.
+fn shown_name(cx: &Cx, slot: &Slot) Stop![]u8 {
+    let alloc = cx.scratch()
+    if slot.decl is Some(decl) { return function_label(cx, alloc, decl) }
+    Ok(copied(alloc, cx.host().symbols.text(slot.name)))
+}
+
+// The view as the first argument: reborrowed, or moved by a consuming call of a `linear dyn`.
+fn view_receiver(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    owner: NodeId,
+    slot: &Slot,
+    mode: DynMode,
+) Stop!NodeId {
+    if slot.receiver == .Value and mode == .Linear { return load(cx, call.base_at, owner) }
+    let ty = cx.tree().ty(owner)
+    cx.node(ty, call.base_at, .Load(Load { place: owner, mode: .Copy }))
+}
+
+// The member's `fn` type with the view in the receiver's position.
+fn view_sig(@noescape cx: &mut Cx, sig: TypeId, view: TypeId) Stop!TypeId {
+    let pool = cx.pool()
+    let .Fn(f) = pool.type_key(sig) else { return Ok(sig) }
+    defer var params = List(Param).init(cx.scratch())
+    for (i, param) in f.params.enumerate() {
+        params.push(if i == 0 { Param { ty: view, escape: param.escape } } else { param })?
+    }
+    let key = TypeKey.Fn(FnKey {
+        params: params.as_slice(),
+        result: f.result,
+        conv: f.conv,
+        variadic: f.variadic
+    })
+    pool.intern_type(cx.ctx(), cx.host().decls, key)
+}
+
+// T0303 for a method the view's kind cannot call.
+fn report_not_callable(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    slot: &Slot,
+    view: TypeId,
+    rule: ViewRule,
+) Stop!void {
+    let alloc = cx.scratch()
+    let name = copied(alloc, cx.host().symbols.text(slot.name))
+    let shown = type_text(cx, alloc, view)?
+    let at = token_pos(cx, call.name)
+    let report = match rule {
+        .NeedsExclusive => {
+            let iface = type_text(cx, alloc, slot_interface(cx, view))?
+            needs_exclusive(alloc, at, name, shown, iface)
+        },
+        .Consuming => consuming(alloc, at, name, shown),
+        .NotCallable | .Allowed => not_a_method(alloc, at, name, shown),
+    }
+    report.send(cx)
+    Ok()
+}
+
+// A `&mut Self` method through a view made from `&x`.
+fn needs_exclusive(alloc: Allocator, at: Pos, name: []u8, shown: []u8, iface: []u8) Report {
+    Report {
+        code: .NotDynCompatible,
+        at,
+        label: "needs a view made from `&mut x`",
+        message: message_of(
+            alloc,
+            fmt(
+                "`{}` takes `self: &mut Self`, so it cannot be called through `{}`, a view made from `&x`",
+                name,
+                shown,
+            ).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "make the view from `&mut x`: `dyn {}(&mut x)` (a `dyn {}`), or call it on the concrete value (spec 3.5 \"What it can call\")",
+                    iface,
+                    iface,
+                ).to_string(alloc),
+            ),
+        ),
+    }
+}
+
+// A `self: Self` method through a view that only borrows.
+fn consuming(alloc: Allocator, at: Pos, name: []u8, shown: []u8) Report {
+    Report {
+        code: .NotDynCompatible,
+        at,
+        label: "a consuming method",
+        message: message_of(
+            alloc,
+            fmt(
+                "`{}` takes `self: Self`, so it cannot be called through `{}`",
+                name,
+                shown
+            ).to_string(alloc,),
+        ),
+        help: Some(
+            "a view only borrows the value: call it on the concrete value (spec 3.5 \"What it can call\"); a `linear dyn I` owns it",
+        ),
+    }
+}
+
+// A member without a `self` receiver.
+fn not_a_method(alloc: Allocator, at: Pos, name: []u8, shown: []u8) Report {
+    Report {
+        code: .NotDynCompatible,
+        at,
+        label: "not a method",
+        message: message_of(
+            alloc,
+            fmt(
+                "`{}` has no `self` receiver, so it cannot be called through `{}`",
+                name,
+                shown
+            ).to_string(alloc),
+        ),
+        help: None,
+    }
+}
+
+// The interface a view type shows.
+fn slot_interface(cx: &Cx, view: TypeId) TypeId {
+    if cx.pool().type_key(view) is .Dyn(key) { key.iface } else { ERROR }
+}
+
+/// The help of the mismatch of `&x` (`at`) with the parameter `target` when that is a `dyn I` or
+/// `?dyn I` that needs `&mut x`; false when this is no such case.
+pub fn view_help(
+    @noescape cx: &mut Cx,
+    at: Node,
+    have: TypeId,
+    target: TypeId,
+    out: &mut List(u8),
+) Stop!bool {
+    let pool = cx.pool()
+    let goal = if pool.type_key(target) is .Option(inner) { inner } else { target }
+    let .Dyn(view) = pool.type_key(goal) else { return Ok(false) }
+    let .Ref(source) = pool.type_key(have) else { return Ok(false) }
+    if view.mode != .Exclusive or source.exclusive { return Ok(false) }
+    let syn = cx.source().syntax
+    let Some(operand) = syn.child(at, 0) else { return Ok(false) }
+    if syn.kind(at) != .Ref { return Ok(false) }
+    let alloc = cx.scratch()
+    let iface = type_text(cx, alloc, view.iface)?
+    let name = source_text(cx, alloc, operand)
+    push_text(
+        alloc,
+        out,
+        fmt(
+            "a `dyn {}` may call `&mut Self` methods: pass `&mut {}`, or declare the parameter `dyn &{}` if it calls only `&Self` methods",
+            iface,
+            name,
+            iface,
+        ).to_string(alloc),
+    )?
+    Ok(true)
+}
+
+/// N0004 for a name that is no member of the interface a view shows.
+pub fn report_not_in_view(@noescape cx: &mut Cx, call: &Invocation, view: DynKey) Stop!void {
+    let alloc = cx.scratch()
+    let iface = type_text(cx, alloc, view.iface)?
+    let name = cx.source().syntax.token_text(call.name)
+    let report = Report {
+        code: .UnknownMember,
+        at: token_pos(cx, call.name),
+        label: "not a member of the view's interface",
+        message: message_of(
+            alloc,
+            fmt("no method named `{}` in the interface `{}`", name, iface).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "a `dyn {}` has the methods and constants of `{}` only (spec 3.5)",
+                    iface,
+                    iface
+                ).to_string(alloc),
+            ),
+        ),
+    }
+    report.send(cx)
+    Ok()
+}

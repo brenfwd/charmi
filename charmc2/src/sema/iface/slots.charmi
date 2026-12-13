@@ -1,0 +1,162 @@
+// sema.iface.slots: the members of an interface in view order, the slots of its virtual table.
+//
+// Exports, each imported by name (`import sema.iface.slots.slots_of`): `Slot`, `SlotKind`,
+// `Receiver`, `slots_of`, `receiver_of`, `ViewRule`, `call_rule`.
+//
+// SPEC 3.5.  A view `dyn I` is a pointer to the value and a pointer to a static table with one
+// entry per member of `I`, embedded interfaces first (each once, depth first, in the order they
+// are embedded), then the interface's own methods, then its own constants, each in declaration
+// order.  `sema.resolve.member.view_order` is the one definition of that order; `slots_of` lists
+// the members along it, so a slot number is the same in `member` (`Found.Slot(n)`), in
+// `satisfies` (the filler list) and in the table lowering lays out.  The precedent is rustc's
+// vtable entries (`vtable_entries`: supertrait methods first, in a fixed order) and Go's itab
+// method table, sorted by the interface's own order.
+//
+// WHAT A VIEW CAN CALL (spec 3.5, "What it can call", T0303).  The receiver form of a slot and the
+// kind of the view decide: a shared view (`dyn &I`, made from `&x`) calls `&Self` methods; an
+// exclusive one (`dyn I`, made from `&mut x`) `&Self` and `&mut Self`; a method that consumes
+// (`self: Self`) is called only through a `linear dyn I`, whose table entry unboxes the value.
+// `call_rule` is that decision as data, so the checker reports T0303 with the words of the rule.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import sema.queries.host.Host
+import sema.queries.key.TypeKey
+import sema.queries.type_of_decl.MemberKind
+import sema.queries.type_of_decl.MemberRow
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import sema.resolve.member.view_order
+import types.key.DynMode
+import types.key.SELF
+import types.key.TypeId
+import types.key.ValueId
+import types.pool.Pool
+
+/// What a slot of a view holds.
+pub const SlotKind = enum(u8) {
+    /// A method: its entry is a function pointer, the receiver an untyped pointer.
+    Method = 0,
+    /// An associated constant: its entry is the value.
+    Const = 1,
+}
+
+/// How a method takes its receiver, as the interface writes it.
+pub const Receiver = enum(u8) {
+    /// `self: &Self`.
+    Shared = 0,
+    /// `self: &mut Self`.
+    Exclusive = 1,
+    /// `self: Self`: consumes the value.
+    Value = 2,
+    /// No `self` first parameter, or not a method.
+    Absent = 3,
+}
+
+/// One member of an interface in view order.  The number of a slot is its place in `slots_of`.
+pub const Slot = struct {
+    pub name: Sym,
+    pub kind: SlotKind,
+    /// The interface that declares it (an embedded one for an inherited member).
+    pub owner: TypeId,
+    /// A method's `fn` type with `SELF` for the satisfying type; a constant's type.
+    pub sig: TypeId,
+    pub receiver: Receiver,
+    /// The member's number among the members of its kind in view order: the `slot` of a call
+    /// through the view (methods) or of a read of a constant (`cir.inst.Method`, `ViewConst`).
+    pub ordinal: u32,
+    /// The declaration of the member in `owner`; `None` for a constant, which has no signature.
+    pub decl: ?DeclId,
+    /// The method has a default body (`decl` is it).
+    pub has_default: bool,
+    /// The default value of a constant.
+    pub default: ?ValueId,
+}
+
+/// The members of the view of `iface`, in view order, appended to `out`.
+pub fn slots_of(db: &Db(Host), iface: TypeId, out: &mut List(Slot)) Stop!void {
+    var order = List(TypeId).init(db.ctx().alloc())
+    defer order.deinit()
+    view_order(db, iface, &mut order)?
+    var methods: u32 = 0
+    var consts: u32 = 0
+    for owner in order.as_slice() {
+        let decl = db.get(TypeOfDecl, TypeKey.from(owner))?
+        let .Interface(shape) = decl.shape else { continue }
+        for method in shape.methods {
+            out.push(Slot {
+                name: method.name,
+                kind: .Method,
+                owner,
+                sig: method.sig,
+                receiver: receiver_of(db.host().pool, method.sig),
+                ordinal: methods,
+                decl: member_decl(decl.members, method.name, .Method),
+                has_default: method.has_default,
+                default: None,
+            })?
+            methods += 1
+        }
+        for constant in shape.consts {
+            out.push(Slot {
+                name: constant.name,
+                kind: .Const,
+                owner,
+                sig: constant.ty,
+                receiver: .Absent,
+                ordinal: consts,
+                decl: member_decl(decl.members, constant.name, .Const),
+                has_default: constant.default is Some(_),
+                default: constant.default,
+            })?
+            consts += 1
+        }
+    }
+    Ok()
+}
+
+// The declaration of the member `name` of kind `kind` in an interface's member table.
+fn member_decl(rows: []MemberRow, name: Sym, kind: MemberKind) ?DeclId {
+    for row in rows { if row.name == name and row.kind == kind { return Some(row.decl) } }
+    None
+}
+
+/// The receiver form of a method whose `fn` type is `sig` (with `SELF` for the type).
+pub fn receiver_of(pool: &Pool, sig: TypeId) Receiver {
+    let .Fn(f) = pool.type_key(sig) else { return .Absent }
+    let Some(first) = f.params.get(0) else { return .Absent }
+    if first.ty == SELF { return .Value }
+    match pool.type_key(first.ty) {
+        .Ref(r) => if r.to == SELF {
+            if r.exclusive { Receiver.Exclusive } else { Receiver.Shared }
+        } else {
+            Receiver.Absent
+        },
+        _ => .Absent,
+    }
+}
+
+/// What a view of a mode may do with a method (spec 3.5, T0303).
+pub const ViewRule = enum(u8) {
+    /// The method may be called.
+    Allowed = 0,
+    /// A `&mut Self` method through a shared view (`dyn &I`, made from `&x`).
+    NeedsExclusive = 1,
+    /// A `self: Self` method through a view that borrows: only a `linear dyn I` owns the value.
+    Consuming = 2,
+    /// A method that is no method, or a `linear dyn I` call of a method that does not consume.
+    NotCallable = 3,
+}
+
+/// Whether a view of `mode` may call a method that takes its receiver as `receiver`.
+pub fn call_rule(mode: DynMode, receiver: Receiver) ViewRule {
+    match (mode, receiver) {
+        (_, .Absent) => .NotCallable,
+        (.Shared, .Shared) | (.Exclusive, .Shared) | (.Exclusive, .Exclusive) => .Allowed,
+        (.Shared, .Exclusive) => .NeedsExclusive,
+        (.Linear, .Value) => .Allowed,
+        (.Linear, .Shared) | (.Linear, .Exclusive) => .Allowed,
+        (.Shared, .Value) | (.Exclusive, .Value) => .Consuming,
+    }
+}

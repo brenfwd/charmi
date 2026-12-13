@@ -1,0 +1,357 @@
+// sema.iface.explain: the words of T0301, one note per member the type does not fill.
+//
+// Exports, each imported by name (`import sema.iface.explain.explain`): `explain`, `Explanation`,
+// `Piece`, `Rich`.
+//
+// The wording is the installed compiler's, probed (spec 3.5, "Satisfaction"):
+//
+//   header  `S` does not satisfy the interface `A` (3 members missing or different)
+//   notes   missing method `fn flush(self: &mut Self) void`
+//           missing constant `const N: usize`
+//           `eat` takes `self: &S1`, `A` requires `self: Self`
+//           `st` takes `no `self` receiver`, `A` requires `self: &Self`      (sic: as installed)
+//           `fn two(self: &Self, a: u8) void` takes 1 parameter after the receiver, `A` requires `fn ..`
+//           parameter 1 of `S.put` has type `u16`, `A` requires `u8` (`fn put(..)`)
+//           `S.write` returns `i32`, `A` requires `usize` (`fn write(..)`)
+//           `T.two` is a constant, `A` requires the method `fn two(..)`
+//           `T.N` is a function, `A` requires `const N: usize`
+//           `S.N` has type `bool`, `A` requires `const N: usize`
+//   help    give `S` the members `A` requires, with `Self` replaced by `S` (spec 3.5 "Satisfaction")
+//
+// A type is a name only the printer of the one who reports can spell (it depends on the module
+// the diagnostic is in), so a text is a `Rich`: pieces of text and types.  The callers write it
+// with their own printer.  The labels of the installed compiler at the interface's
+// members ("required here") and at the type's ("declared here") are positions in other items;
+// they are not part of the explanation.
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.Sym
+import diag.diagnostic.message_of
+import sema.iface.satisfy.Gap
+import sema.iface.slots.Slot
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import sema.resolve.member.with_self
+import std.str.fmt
+import types.key.SELF
+import types.key.TypeId
+import types.pool.Pool
+
+/// A piece of a text: words, or a type the caller spells.
+pub const Piece = enum {
+    Text([]u8),
+    Type(TypeId),
+}
+
+/// A text in pieces.
+pub const Rich = []Piece
+
+/// The header, the notes and the help of one T0301.
+pub const Explanation = struct {
+    pub header: Rich,
+    pub notes: []Rich,
+    pub help: Rich,
+}
+
+/// The explanation of why `ty` does not satisfy `iface`, from its `gaps`; all text in `alloc`.
+pub fn explain(
+    db: &Db(Host),
+    alloc: Allocator,
+    ty: TypeId,
+    iface: TypeId,
+    gaps: []Gap,
+) Stop!Explanation {
+    var notes = List(Rich).init(alloc)
+    errdefer notes.deinit()
+    for gap in gaps {
+        if note_of(db, alloc, ty, &gap)? is Some(rich) { notes.push(rich)? }
+    }
+    Ok(Explanation {
+        header: title_of(db, alloc, ty, iface, gaps.len)?,
+        notes: notes.leak(),
+        help: help_of(db, alloc, ty, iface)?,
+    })
+}
+
+// "`S` does not satisfy the interface `A` (3 members missing or different)".
+fn title_of(db: &Db(Host), alloc: Allocator, ty: TypeId, iface: TypeId, count: usize) Stop!Rich {
+    var said = Said.init(db, alloc, ty)
+    errdefer said.deinit()
+    said.quoted(ty)?
+    said.text(" does not satisfy the interface ")?
+    said.quoted(iface)?
+    said.text(" (")?
+    said.number(count)?
+    said.text(if count == 1 { " member" } else { " members" })?
+    said.text(" missing or different)")?
+    Ok(said.finish())
+}
+
+// "give `S` the members `A` requires, with `Self` replaced by `S` (spec 3.5 "Satisfaction")".
+fn help_of(db: &Db(Host), alloc: Allocator, ty: TypeId, iface: TypeId) Stop!Rich {
+    var said = Said.init(db, alloc, ty)
+    errdefer said.deinit()
+    said.text("give ")?
+    said.quoted(ty)?
+    said.text(" the members ")?
+    said.quoted(iface)?
+    said.text(" requires, with `Self` replaced by ")?
+    said.quoted(ty)?
+    said.text(" (spec 3.5 \"Satisfaction\")")?
+    Ok(said.finish())
+}
+
+// The note of one gap, `None` when it has none.
+fn note_of(db: &Db(Host), alloc: Allocator, ty: TypeId, gap: &Gap) Stop!?Rich {
+    var said = Said.init(db, alloc, ty)
+    errdefer said.deinit()
+    if not note(&mut said, gap)? {
+        said.deinit()
+        return Ok(None)
+    }
+    Ok(Some(said.finish()))
+}
+
+// The pieces of one text, with what spells names and signatures.
+const Said = struct {
+    db: &Db(Host),
+    alloc: Allocator,
+    /// The type that is asked to satisfy: `Self` in a written signature.
+    owner: TypeId,
+    pieces: List(Piece),
+
+    fn init(db: &Db(Host), alloc: Allocator, owner: TypeId) Said {
+        Said { db, alloc, owner, pieces: List(Piece).init(alloc) }
+    }
+
+    fn deinit(self: Said) void {
+        let Said { db: _, alloc: _, owner: _, pieces } = self
+        pieces.deinit()
+    }
+
+    fn finish(self: Said) Rich {
+        let Said { db: _, alloc: _, owner: _, pieces } = self
+        pieces.leak()
+    }
+
+    fn text(self: &mut Said, words: []u8) Stop!void { self.pieces.push(.Text(words)) }
+
+    fn ty(self: &mut Said, ty: TypeId) Stop!void { self.pieces.push(.Type(ty)) }
+
+    fn quoted(self: &mut Said, ty: TypeId) Stop!void {
+        self.text("`")?
+        self.ty(ty)?
+        self.text("`")
+    }
+
+    // A name, copied.
+    fn name(self: &mut Said, sym: Sym) Stop!void {
+        var bytes = List(u8).init(self.alloc)
+        errdefer bytes.deinit()
+        bytes.extend_from_slice(self.db.host().symbols.text(sym))?
+        self.pieces.push(.Text(bytes.leak()))
+    }
+
+    fn number(self: &mut Said, n: usize) Stop!void {
+        let alloc = self.alloc
+        self.pieces.push(.Text(message_of(alloc, fmt("{}", n).to_string(alloc))))
+    }
+
+    fn quoted_name(self: &mut Said, sym: Sym) Stop!void {
+        self.text("`")?
+        self.name(sym)?
+        self.text("`")
+    }
+
+    // `Type.name`.
+    fn member_path(self: &mut Said, sym: Sym) Stop!void {
+        self.text("`")?
+        self.ty(self.owner)?
+        self.text(".")?
+        self.name(sym)?
+        self.text("`")
+    }
+}
+
+// The note of one gap; false when the gap has none (an unknown type, already reported).
+fn note(said: &mut Said, gap: &Gap) Stop!bool {
+    let slot = &gap.slot
+    match gap.detail {
+        .Unknown => return Ok(false),
+        .Missing => {
+            said.text(if slot.kind == .Method { "missing method " } else { "missing constant " })?
+            required(said, slot)?
+        },
+        .IsConstant => {
+            said.member_path(slot.name)?
+            said.text(" is a constant, ")?
+            requires(said, slot, "the method ")?
+        },
+        .IsFunction => {
+            said.member_path(slot.name)?
+            said.text(" is a function, ")?
+            requires(said, slot, "")?
+        },
+        .Receiver(taken) => receiver_note(said, slot, taken)?,
+        .ParamCount(count) => {
+            provided(said, slot.name, gap.found)?
+            said.text(" takes ")?
+            said.number(count as usize)?
+            said.text(if count == 1 { " parameter" } else { " parameters" })?
+            said.text(" after the receiver, ")?
+            requires(said, slot, "")?
+        },
+        .Param(at, found) => param_note(said, slot, at, found)?,
+        .Result(found) => {
+            said.member_path(slot.name)?
+            said.text(" returns ")?
+            said.quoted(found)?
+            said.text(", ")?
+            let wanted = with_self(said.db, slot.sig, Some(said.owner))?
+            result_requirement(said, slot, wanted)?
+        },
+        .ConstType(found) => {
+            said.member_path(slot.name)?
+            said.text(" has type ")?
+            said.quoted(found)?
+            said.text(", ")?
+            requires(said, slot, "")?
+        },
+    }
+    Ok(true)
+}
+
+// "`A` requires `fn ..`" (or the constant), with `what` before the member.
+fn requires(said: &mut Said, slot: &Slot, what: []u8) Stop!void {
+    said.quoted(slot.owner)?
+    said.text(" requires ")?
+    said.text(what)?
+    required(said, slot)
+}
+
+fn result_requirement(said: &mut Said, slot: &Slot, wanted: TypeId) Stop!void {
+    said.quoted(slot.owner)?
+    said.text(" requires ")?
+    said.quoted(result_of(said.db.host().pool, wanted))?
+    said.text(" (")?
+    required(said, slot)?
+    said.text(")")
+}
+
+fn result_of(pool: &Pool, fn_type: TypeId) TypeId {
+    if pool.type_key(fn_type) is .Fn(f) { f.result } else { fn_type }
+}
+
+fn param_of(pool: &Pool, fn_type: TypeId, at: u32) TypeId {
+    if pool.type_key(fn_type) is .Fn(f) {
+        if f.params.get(at as usize) is Some(p) { p.ty } else { fn_type }
+    } else {
+        fn_type
+    }
+}
+
+fn param_note(said: &mut Said, slot: &Slot, at: u32, found: TypeId) Stop!void {
+    said.text("parameter ")?
+    said.number(at as usize)?
+    said.text(" of ")?
+    said.member_path(slot.name)?
+    said.text(" has type ")?
+    said.quoted(found)?
+    said.text(", ")?
+    said.quoted(slot.owner)?
+    said.text(" requires ")?
+    let wanted = with_self(said.db, slot.sig, Some(said.owner))?
+    said.quoted(param_of(said.db.host().pool, wanted, at))?
+    said.text(" (")?
+    required(said, slot)?
+    said.text(")")
+}
+
+fn receiver_note(said: &mut Said, slot: &Slot, taken: ?TypeId) Stop!void {
+    said.quoted_name(slot.name)?
+    said.text(" takes `")?
+    match taken {
+        Some(first) => {
+            said.text("self: ")?
+            said.ty(first)?
+        },
+        None => said.text("no `self` receiver")?,
+    }
+    said.text("`, ")?
+    said.quoted(slot.owner)?
+    said.text(" requires `self: ")?
+    said.text(
+        match slot.receiver {
+            .Shared => "&Self",
+            .Exclusive => "&mut Self",
+            .Value => "Self",
+            .Absent => "Self",
+        },
+    )?
+    said.text("`")
+}
+
+// The member as the interface writes it, in backticks: `fn put(self: &mut Self, x: u8) void` or
+// `const N: usize`.
+fn required(said: &mut Said, slot: &Slot) Stop!void {
+    said.text("`")?
+    match slot.kind {
+        .Const => {
+            said.text("const ")?
+            said.name(slot.name)?
+            said.text(": ")?
+            said.ty(slot.sig)?
+        },
+        .Method => header_of(said, slot.name, slot.decl, false)?,
+    }
+    said.text("`")
+}
+
+// The type's own method, in backticks.
+fn provided(said: &mut Said, slot_name: Sym, found: ?DeclId) Stop!void {
+    said.text("`")?
+    if found is Some(decl) { header_of(said, slot_name, Some(decl), true)? }
+    said.text("`")
+}
+
+// `fn name(self: &Self, x: u8) void` from the declaration's signature; `Self` stands for the
+// type that is asked to satisfy when `own`.
+fn header_of(said: &mut Said, name: Sym, decl: ?DeclId, own: bool) Stop!void {
+    said.text("fn ")?
+    let Some(found) = decl else { return said.text("..") }
+    let sig = said.db.get(Signature, DeclKey.from(found))?
+    said.name(name)?
+    said.text("(")?
+    var first = true
+    for param in sig.params {
+        if not first { said.text(", ")? }
+        first = false
+        if param.name is Some(label) { said.name(label)? } else { said.text("_")? }
+        said.text(": ")?
+        match param.ty {
+            Some(ty) => written_type(said, ty, own)?,
+            None => said.text("..")?,
+        }
+    }
+    said.text(") ")?
+    match sig.result {
+        Some(result) => written_type(said, result, own)?,
+        None => said.text("..")?,
+    }
+    Ok()
+}
+
+// A type as a signature writes it: `Self` for the satisfying type or, in the interface's own
+// signature, for `SELF`.
+fn written_type(said: &mut Said, ty: TypeId, own: bool) Stop!void {
+    let pool = said.db.host().pool
+    let selfish = if own { said.owner } else { SELF }
+    if ty == selfish { return said.text("Self") }
+    if pool.type_key(ty) is .Ref(r) and r.to == selfish {
+        return said.text(if r.exclusive { "&mut Self" } else { "&Self" })
+    }
+    said.ty(ty)
+}
