@@ -14,36 +14,72 @@
 // structure and declaration paths alone.
 
 import base.ctx.Ctx
+import base.ctx.Scratch
 import base.decl.DeclId
 import base.decl.Decls
 import base.hash.Fingerprint
 import base.hash.Hasher
 import base.stop.Stop
 import base.stop.fatal_bug
+import base.symbols.Symbols
 import base.table.AppendTable
+import std.collections.Set
 import std.hash.SipHash13
 import std.heap
 import std.mem
+import std.sync.Atomic
 import std.sync.Mutex
+import std.testing
+import std.thread
+import types.key.AggregateValue
+import types.key.ArrayKey
 import types.key.BOOL
+import types.key.BigValue
+import types.key.BytesValue
 import types.key.COMPTIME_INT
 import types.key.CallConv
+import types.key.CaseValue
 import types.key.CodeKind
+import types.key.DynKey
 import types.key.DynMode
+import types.key.ErrorUnionKey
+import types.key.F32
+import types.key.F64
 import types.key.FloatKind
+import types.key.FloatValue
+import types.key.FnKey
 import types.key.FnRef
+import types.key.FnValue
+import types.key.I32
+import types.key.I64
+import types.key.I8
 import types.key.InstanceId
 import types.key.InstanceKey
 import types.key.IntKind
+import types.key.IntValue
+import types.key.NominalKey
 import types.key.NominalKind
 import types.key.PRIMITIVES
 import types.key.Param
 import types.key.PointerBase
+import types.key.PointerValue
+import types.key.PtrKey
+import types.key.RangeKey
+import types.key.RefKey
+import types.key.SOME_CASE
+import types.key.SliceKey
 import types.key.TYPE
 import types.key.TypeId
 import types.key.TypeKey
+import types.key.U128
+import types.key.U64
+import types.key.U8
+import types.key.USIZE
+import types.key.VOID
 import types.key.ValueId
 import types.key.ValueKey
+import types.key.VectorKey
+import types.kit.Kit
 
 // The record of one entry.  16 bytes.  What `small`, `a` and `b` hold depends on `tag`; when the
 // key has a run, `b` is the address of its block.
@@ -90,7 +126,9 @@ const Raw = struct {
     // True when `have` is the entry of this key.  The tag decides whether an entry has a run.
     fn matches(self: &Raw, have: &Slot) bool {
         let entry = &have.entry
-        if entry.tag != self.entry.tag or entry.small != self.entry.small or entry.a != self.entry.a {
+        if entry.tag != self.entry.tag or
+            entry.small != self.entry.small or
+            entry.a != self.entry.a {
             return false
         }
         if self.run is Some(bytes) { return block_bytes(entry.b) == bytes }
@@ -189,7 +227,11 @@ const Blocks = struct {
         // else names them yet.
         unsafe {
             *@bit_cast(*mut usize, at) = run.len
-            let copy = mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, at + BLOCK_HEADER_BYTES), run.len)
+            let copy = mem.from_raw_parts_mut(
+                u8,
+                @bit_cast(*mut u8, at + BLOCK_HEADER_BYTES),
+                run.len,
+            )
             // `copy` is exactly as long as `run`, so this cannot be `TooShort`.
             _ = mem.copy(u8, copy, run)
         }
@@ -344,7 +386,7 @@ pub const Pool = linear struct {
     /// form (an integer outside its type, a `Big` that fits `i128`) is a `Bug`.
     pub fn intern_value(self: &Pool, ctx: &Ctx, decls: &Decls, key: ValueKey) Stop!ValueId {
         self.check_value(ctx, &key)?
-        var wide: [2]u64 = [0, 0]
+        var wide = [0u64, 0]
         let raw = encode_value(&key, &mut wide)
         let hash = raw.hash()
         if self.values.find(hash, fn |&raw| (have) { raw.matches(have) }) is Some(id) {
@@ -415,22 +457,22 @@ pub const Pool = linear struct {
 
     /// `&T` or `&mut T`.
     pub fn ref_to(self: &Pool, to: TypeId, exclusive: bool) Stop!TypeId {
-        self.intern_plain(.Ref(.{ to, exclusive }))
+        self.intern_plain(.Ref(RefKey { to, exclusive }))
     }
 
     /// `*T` or `*mut T`.
     pub fn ptr_to(self: &Pool, to: TypeId, mutable: bool) Stop!TypeId {
-        self.intern_plain(.Ptr(.{ to, mutable }))
+        self.intern_plain(.Ptr(PtrKey { to, mutable }))
     }
 
     /// `[]T` or `[]mut T`.
     pub fn slice_of(self: &Pool, of: TypeId, mutable: bool) Stop!TypeId {
-        self.intern_plain(.Slice(.{ of, mutable }))
+        self.intern_plain(.Slice(SliceKey { of, mutable }))
     }
 
     /// `[len]T`.
     pub fn array_of(self: &Pool, of: TypeId, len: u64) Stop!TypeId {
-        self.intern_plain(.Array(.{ of, len }))
+        self.intern_plain(.Array(ArrayKey { of, len }))
     }
 
     /// `?T`.
@@ -438,7 +480,7 @@ pub const Pool = linear struct {
 
     /// `E!T`.
     pub fn error_union(self: &Pool, err: TypeId, ok: TypeId) Stop!TypeId {
-        self.intern_plain(.ErrorUnion(.{ err, ok }))
+        self.intern_plain(.ErrorUnion(ErrorUnionKey { err, ok }))
     }
 
     // Interns a key that needs no check and names no declaration.
@@ -484,7 +526,9 @@ pub const Pool = linear struct {
             .Vector(vector) => {
                 let lanes = vector.lanes
                 if lanes < 2 or lanes > 64 or lanes & (lanes - 1) != 0 {
-                    return Err(ctx.bug("a vector type whose lanes are not a power of two from 2 to 64"))
+                    return Err(
+                        ctx.bug("a vector type whose lanes are not a power of two from 2 to 64"),
+                    )
                 }
             },
             .Range(range) => {
@@ -503,8 +547,21 @@ pub const Pool = linear struct {
                     return Err(ctx.bug("a view of a type that is no interface"))
                 }
             },
-            .Bool | .Void | .Never | .Type | .ComptimeInt | .ComptimeFloat | .Int(_) | .Float(_) => {},
-            .Code(_) | .Ref(_) | .Ptr(_) | .Slice(_) | .Array(_) | .Option(_) | .ErrorUnion(_) => {},
+            .Bool |
+                .Void |
+                .Never |
+                .Type |
+                .ComptimeInt |
+                .ComptimeFloat |
+                .Int(_) |
+                .Float(_) => {},
+            .Code(_) |
+                .Ref(_) |
+                .Ptr(_) |
+                .Slice(_) |
+                .Array(_) |
+                .Option(_) |
+                .ErrorUnion(_) => {},
             .Fn(_) | .Nominal(_) => {},
         }
         Ok()
@@ -581,44 +638,69 @@ pub const Pool = linear struct {
                 self.feed_type(&mut h, array.of)
                 h.update_u64(array.len)
             },
-            .Tuple(elems) => {
-                h.update_u64(elems.len as u64)
-                for elem in elems { self.feed_type(&mut h, elem) }
+            .Tuple(_) | .Fn(_) | .Vector(_) | .Range(_) | .Dyn(_) | .Nominal(_) => {
+                self.feed_composite(&mut h, decls, key)
             },
             .Option(of) => self.feed_type(&mut h, of),
-            .ErrorUnion(union) => {
-                self.feed_type(&mut h, union.err)
-                self.feed_type(&mut h, union.ok)
+            .ErrorUnion(result) => {
+                self.feed_type(&mut h, result.err)
+                self.feed_type(&mut h, result.ok)
+            },
+        }
+        h.finish()
+    }
+
+    // Feeds what `hash_type` leaves out: the kinds with a run, a value or a declaration.
+    fn feed_composite(self: &Pool, h: &mut Hasher, decls: ?&Decls, key: &TypeKey) void {
+        match *key {
+            .Tuple(elems) => {
+                h.update_u64(elems.len as u64)
+                for elem in elems { self.feed_type(h, elem) }
             },
             .Fn(function) => {
                 h.update_u8(function.conv as u8)
-                self.feed_type(&mut h, function.result)
+                self.feed_type(h, function.result)
                 h.update_u64(function.params.len as u64)
                 for param in function.params {
-                    self.feed_type(&mut h, param.ty)
+                    self.feed_type(h, param.ty)
                     h.update_u32(param.escape as u32)
                 }
             },
             .Vector(vector) => {
                 h.update_u8(vector.lanes)
-                self.feed_type(&mut h, vector.of)
+                self.feed_type(h, vector.of)
             },
             .Range(range) => {
-                self.feed_type(&mut h, range.of)
-                self.feed_values(&mut h, &[range.lo, range.hi])
+                self.feed_type(h, range.of)
+                self.feed_values(h, &[range.lo, range.hi])
             },
             .Dyn(view) => {
                 h.update_u8(view.mode as u8)
-                self.feed_type(&mut h, view.iface)
+                self.feed_type(h, view.iface)
             },
             .Nominal(nominal) => {
-                let paths = decls ?? fatal_bug("a nominal type is interned without the declarations")
+                let paths = decls
+                    ?? fatal_bug("a nominal type is interned without the declarations")
                 h.update_u8(nominal.kind as u8)
                 h.update_fingerprint(paths.fingerprint(nominal.decl))
-                self.feed_values(&mut h, nominal.args)
+                self.feed_values(h, nominal.args)
             },
+            .Bool |
+                .Void |
+                .Never |
+                .Type |
+                .ComptimeInt |
+                .ComptimeFloat |
+                .Int(_) |
+                .Float(_) => {},
+            .Code(_) |
+                .Ref(_) |
+                .Ptr(_) |
+                .Slice(_) |
+                .Array(_) |
+                .Option(_) |
+                .ErrorUnion(_) => {},
         }
-        h.finish()
     }
 
     // The stable hash of the value `key`.
@@ -667,33 +749,43 @@ pub const Pool = linear struct {
             .Type(ty) => self.feed_tagged(&mut h, .Type, ty),
             .Fn(function) => {
                 self.feed_tagged(&mut h, .Fn, function.ty)
-                match function.target {
-                    .Decl(decl) => {
-                        h.update_u8(TARGET_DECL)
-                        h.update_fingerprint(decls.fingerprint(decl))
-                    },
-                    .Instance(instance) => {
-                        h.update_u8(TARGET_INSTANCE)
-                        h.update_fingerprint(self.instances.get(instance).fingerprint)
-                    },
-                }
+                self.feed_target(&mut h, decls, function.target)
             },
             .Pointer(pointer) => {
                 self.feed_tagged(&mut h, .Pointer, pointer.ty)
-                match pointer.base {
-                    .Frozen(object) => {
-                        h.update_u8(BASE_FROZEN)
-                        self.feed_values(&mut h, &[object])
-                    },
-                    .Function(function) => {
-                        h.update_u8(BASE_FUNCTION)
-                        self.feed_values(&mut h, &[function])
-                    },
-                }
+                self.feed_base(&mut h, pointer.base)
                 h.update_u32(pointer.offset)
             },
         }
         h.finish()
+    }
+
+    // Feeds what a function value names.
+    fn feed_target(self: &Pool, h: &mut Hasher, decls: &Decls, target: FnRef) void {
+        match target {
+            .Decl(decl) => {
+                h.update_u8(TARGET_DECL)
+                h.update_fingerprint(decls.fingerprint(decl))
+            },
+            .Instance(instance) => {
+                h.update_u8(TARGET_INSTANCE)
+                h.update_fingerprint(self.instances.get(instance).fingerprint)
+            },
+        }
+    }
+
+    // Feeds what a pointer value points into.
+    fn feed_base(self: &Pool, h: &mut Hasher, base: PointerBase) void {
+        match base {
+            .Frozen(object) => {
+                h.update_u8(BASE_FROZEN)
+                self.feed_values(h, &[object])
+            },
+            .Function(function) => {
+                h.update_u8(BASE_FUNCTION)
+                self.feed_values(h, &[function])
+            },
+        }
     }
 
     // Feeds the stable hash of the type `id`.
@@ -755,7 +847,7 @@ fn encode_type(key: &TypeKey) Raw {
         .Array(array) => Raw.plain(tag, 0, array.of.raw(), array.len),
         .Tuple(elems) => Raw.with_run(tag, 0, 0, bytes_of(TypeId, elems)),
         .Option(of) => Raw.plain(tag, 0, of.raw(), 0),
-        .ErrorUnion(union) => Raw.plain(tag, 0, union.err.raw(), union.ok.raw() as u64),
+        .ErrorUnion(result) => Raw.plain(tag, 0, result.err.raw(), result.ok.raw() as u64),
         .Fn(function) => Raw.with_run(
             tag,
             function.conv as u8,
@@ -792,26 +884,29 @@ fn decode_type(entry: &Entry) TypeKey {
         .Int => .Int(kind_of(IntKind, entry.small)),
         .Float => .Float(kind_of(FloatKind, entry.small)),
         .Code => .Code(kind_of(CodeKind, entry.small)),
-        .Ref => .Ref(.{ to: id_of(TypeId, a), exclusive: entry.small != 0 }),
-        .Ptr => .Ptr(.{ to: id_of(TypeId, a), mutable: entry.small != 0 }),
-        .Slice => .Slice(.{ of: id_of(TypeId, a), mutable: entry.small != 0 }),
-        .Array => .Array(.{ of: id_of(TypeId, a), len: entry.b }),
+        .Ref => .Ref(RefKey { to: id_of(TypeId, a), exclusive: entry.small != 0 }),
+        .Ptr => .Ptr(PtrKey { to: id_of(TypeId, a), mutable: entry.small != 0 }),
+        .Slice => .Slice(SliceKey { of: id_of(TypeId, a), mutable: entry.small != 0 }),
+        .Array => .Array(ArrayKey { of: id_of(TypeId, a), len: entry.b }),
         .Tuple => .Tuple(items_of(TypeId, block_bytes(entry.b))),
         .Option => .Option(id_of(TypeId, a)),
-        .ErrorUnion => .ErrorUnion(.{ err: id_of(TypeId, a), ok: id_of(TypeId, low_of(entry.b)) }),
-        .Fn => .Fn(.{
+        .ErrorUnion => .ErrorUnion(ErrorUnionKey {
+            err: id_of(TypeId, a),
+            ok: id_of(TypeId, low_of(entry.b))
+        }),
+        .Fn => .Fn(FnKey {
             params: items_of(Param, block_bytes(entry.b)),
             result: id_of(TypeId, a),
             conv: kind_of(CallConv, entry.small),
         }),
-        .Vector => .Vector(.{ lanes: entry.small, of: id_of(TypeId, a) }),
-        .Range => .Range(.{
+        .Vector => .Vector(VectorKey { lanes: entry.small, of: id_of(TypeId, a) }),
+        .Range => .Range(RangeKey {
             of: id_of(TypeId, a),
             lo: id_of(ValueId, low_of(entry.b)),
             hi: id_of(ValueId, high_of(entry.b)),
         }),
-        .Dyn => .Dyn(.{ iface: id_of(TypeId, a), mode: kind_of(DynMode, entry.small) }),
-        .Nominal => .Nominal(.{
+        .Dyn => .Dyn(DynKey { iface: id_of(TypeId, a), mode: kind_of(DynMode, entry.small) }),
+        .Nominal => .Nominal(NominalKey {
             kind: kind_of(NominalKind, entry.small),
             decl: id_of(DeclId, a),
             args: items_of(ValueId, block_bytes(entry.b)),
@@ -832,7 +927,12 @@ fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
             *wide = [int.bits.truncate(u64), (int.bits >> 64).truncate(u64)]
             Raw.with_run(ValueTag.IntWide as u8, 0, int.ty.raw(), bytes_of(u64, wide))
         },
-        .Big(big) => Raw.with_run(ValueTag.Big as u8, flag(big.negative), 0, bytes_of(u64, big.limbs)),
+        .Big(big) => Raw.with_run(
+            ValueTag.Big as u8,
+            flag(big.negative),
+            0,
+            bytes_of(u64, big.limbs),
+        ),
         .Float(float) => Raw.plain(ValueTag.Float as u8, 0, float.ty.raw(), float.bits),
         .Bytes(bytes) => Raw.with_run(ValueTag.Bytes as u8, 0, bytes.ty.raw(), bytes.bytes),
         .Aggregate(aggregate) => Raw.with_run(
@@ -848,7 +948,12 @@ fn encode_value(key: &ValueKey, wide: &mut [2]u64) Raw {
         },
         .Type(ty) => Raw.plain(ValueTag.Type as u8, 0, ty.raw(), 0),
         .Fn(function) => match function.target {
-            .Decl(decl) => Raw.plain(ValueTag.Fn as u8, TARGET_DECL, function.ty.raw(), decl.raw() as u64),
+            .Decl(decl) => Raw.plain(
+                ValueTag.Fn as u8,
+                TARGET_DECL,
+                function.ty.raw(),
+                decl.raw() as u64,
+            ),
             .Instance(instance) => Raw.plain(
                 ValueTag.Fn as u8,
                 TARGET_INSTANCE,
@@ -879,26 +984,33 @@ fn decode_value(entry: &Entry) ValueKey {
     match kind_of(ValueTag, entry.tag) {
         .Zst => .Zst(id_of(TypeId, ty)),
         .Bool => .Bool(entry.small != 0),
-        .IntSmall => .Int(.{
+        .IntSmall => .Int(IntValue {
             ty: id_of(TypeId, ty),
             bits: (entry.b.bit_cast(i64) as i128).bit_cast(u128),
         }),
         .IntWide => {
             let words = items_of(u64, block_bytes(entry.b))
             let low = *(words.get(0) ?? fatal_bug("a wide integer of the intern pool lacks a word"))
-            let high = *(words.get(1) ?? fatal_bug("a wide integer of the intern pool lacks a word"))
-            .Int(.{ ty: id_of(TypeId, ty), bits: (high as u128) << 64 | (low as u128) })
+            let high = *(words.get(1)
+                ?? fatal_bug("a wide integer of the intern pool lacks a word"))
+            ValueKey.Int(IntValue {
+                ty: id_of(TypeId, ty),
+                bits: (high as u128) << 64 | (low as u128)
+            })
         },
-        .Big => .Big(.{ negative: entry.small != 0, limbs: items_of(u64, block_bytes(entry.b)) }),
-        .Float => .Float(.{ ty: id_of(TypeId, ty), bits: entry.b }),
-        .Bytes => .Bytes(.{ ty: id_of(TypeId, ty), bytes: block_bytes(entry.b) }),
-        .Aggregate => .Aggregate(.{
+        .Big => .Big(BigValue {
+            negative: entry.small != 0,
+            limbs: items_of(u64, block_bytes(entry.b))
+        }),
+        .Float => .Float(FloatValue { ty: id_of(TypeId, ty), bits: entry.b }),
+        .Bytes => .Bytes(BytesValue { ty: id_of(TypeId, ty), bytes: block_bytes(entry.b) }),
+        .Aggregate => .Aggregate(AggregateValue {
             ty: id_of(TypeId, ty),
             elems: items_of(ValueId, block_bytes(entry.b)),
         }),
         .Case => {
             let payload = high_of(entry.b)
-            .Case(.{
+            ValueKey.Case(CaseValue {
                 ty: id_of(TypeId, ty),
                 index: low_of(entry.b),
                 payload: if payload == 0 { None } else { Some(id_of(ValueId, payload - 1)) },
@@ -907,20 +1019,20 @@ fn decode_value(entry: &Entry) ValueKey {
         .Type => .Type(id_of(TypeId, ty)),
         .Fn => {
             let target: FnRef = if entry.small == TARGET_DECL {
-                .Decl(id_of(DeclId, low_of(entry.b)))
+                FnRef.Decl(id_of(DeclId, low_of(entry.b)))
             } else {
-                .Instance(id_of(InstanceId, low_of(entry.b)))
+                FnRef.Instance(id_of(InstanceId, low_of(entry.b)))
             }
-            .Fn(.{ ty: id_of(TypeId, ty), target })
+            ValueKey.Fn(FnValue { ty: id_of(TypeId, ty), target })
         },
         .Pointer => {
             let object = id_of(ValueId, low_of(entry.b))
             let base: PointerBase = if entry.small == BASE_FROZEN {
-                .Frozen(object)
+                PointerBase.Frozen(object)
             } else {
-                .Function(object)
+                PointerBase.Function(object)
             }
-            .Pointer(.{ ty: id_of(TypeId, ty), base, offset: high_of(entry.b) })
+            ValueKey.Pointer(PointerValue { ty: id_of(TypeId, ty), base, offset: high_of(entry.b) })
         },
     }
 }
@@ -945,11 +1057,335 @@ const TOP_BIT: u64 = 0x8000_0000_0000_0000
 
 // True when a magnitude is outside the range of `i128` and has no zero limb at its end.
 fn big_is_canonical(negative: bool, limbs: []u64) bool {
-    let last = *(limbs.last() ?? return false)
-    if last == 0 or limbs.len < 2 { return false }
+    if limbs.len < 2 { return false }
+    let last = limbs[limbs.len - 1]
+    if last == 0 { return false }
     if limbs.len > 2 { return true }
     // Two limbs: the magnitude must be above `i128.MAX`, and for a negative value above 2^127.
     if last < TOP_BIT { return false }
     if not negative { return true }
     last > TOP_BIT or limbs[0] != 0
+}
+
+test "an entry is 16 bytes; with its stable hash a table keeps 32 per id" {
+    testing.expect_eq(16usize, Entry.size)?
+    testing.expect_eq(32usize, Slot.size)?
+}
+
+test "the primitive types are there from the start, with the ids of their constants" {
+    defer let pool = Pool.init()?
+    testing.expect_eq(PRIMITIVES.len, pool.type_count())?
+    expect pool.type_key(BOOL) is .Bool
+    expect pool.type_key(TYPE) is .Type
+    expect pool.type_key(COMPTIME_INT) is .ComptimeInt
+    expect pool.type_key(U8) == TypeKey.Int(.U8)
+    expect pool.type_key(USIZE) == TypeKey.Int(.Usize)
+    expect pool.type_key(F64) == TypeKey.Float(.F64)
+    for (index, key) in PRIMITIVES.enumerate() {
+        let id = TypeId.try_from(index.truncate(u32)) ?? return Err(testing.fail("an id"))
+        expect pool.type_key(id) == key
+    }
+}
+
+// A set of types that covers every kind of key, interned in the order `order` permutes; the ids
+// in the order of the kinds.
+const SAMPLES: usize = 16
+
+fn sample_type(kit: &Kit, ctx: &Ctx, which: usize) Stop!TypeId {
+    let pool = &kit.pool
+    let decls = &kit.decls
+    let list = decls.parse_path("std.collections::List", &kit.symbols)? ?? return Err(.Bug)
+    let writer = decls.parse_path("std.io::Writer", &kit.symbols)? ?? return Err(.Bug)
+    match which {
+        0 => pool.ref_to(U8, false),
+        1 => pool.ref_to(U8, true),
+        2 => pool.ptr_to(U8, true),
+        3 => pool.slice_of(U8, false),
+        4 => pool.slice_of(U8, true),
+        5 => pool.array_of(U8, 4),
+        6 => pool.array_of(U8, 1 << 40),
+        7 => pool.option_of(pool.ref_to(U8, false)?),
+        8 => pool.error_union(I32, VOID),
+        9 => pool.intern_type(ctx, decls, .Tuple(&[U8, pool.slice_of(U8, false)?, F64])),
+        10 => pool.intern_type(ctx, decls, .Fn(FnKey {
+            params: &[
+                Param { ty: U8, escape: .May },
+                Param { ty: pool.ref_to(U8, false)?, escape: .Never }
+            ],
+            result: BOOL,
+            conv: .C,
+        })),
+        11 => pool.intern_type(ctx, decls, .Vector(VectorKey { lanes: 4, of: F32 })),
+        12 => {
+            let lo = pool.intern_value(ctx, decls, .Int(IntValue { ty: COMPTIME_INT, bits: 0 }))?
+            let hi = pool.intern_value(ctx, decls, .Int(IntValue { ty: COMPTIME_INT, bits: 10 }))?
+            pool.intern_type(ctx, decls, .Range(RangeKey { of: U8, lo, hi }))
+        },
+        13 => {
+            let arg = pool.intern_value(ctx, decls, .Type(U8))?
+            pool.intern_type(ctx, decls, .Nominal(NominalKey {
+                kind: .Struct,
+                decl: list,
+                args: &[arg]
+            }))
+        },
+        14 => {
+            let iface = pool.intern_type(ctx, decls, .Nominal(NominalKey {
+                kind: .Interface,
+                decl: writer,
+                args: &[],
+            }))?
+            pool.intern_type(ctx, decls, .Dyn(DynKey { iface, mode: .Exclusive }))
+        },
+        _ => pool.intern_type(ctx, decls, .Code(.Expr)),
+    }
+}
+
+// Interns the samples starting at `first` and going round; the ids by sample.
+fn intern_samples(kit: &Kit, ctx: &Ctx, first: usize) Stop![SAMPLES]TypeId {
+    var ids = [BOOL] ** SAMPLES
+    for step in 0..SAMPLES {
+        let which = (first + step) % SAMPLES
+        if which < SAMPLES { ids[which] = sample_type(kit, ctx, which)? }
+    }
+    Ok(ids)
+}
+
+test "equal keys get equal ids, unequal keys unequal ids, and a key reads back" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let first = intern_samples(&kit, &ctx, 0)
+    let again = intern_samples(&kit, &ctx, 7)
+    _ = ctx.finish()
+    let ids = first?
+    expect ids == again?
+    for (i, a) in ids.enumerate() {
+        for (j, b) in ids.enumerate() { expect (a == b) == (i == j) }
+    }
+    expect kit.pool.type_key(ids[5]) == TypeKey.Array(ArrayKey { of: U8, len: 4 })
+    expect kit.pool.type_key(ids[9]) == TypeKey.Tuple(&[U8, ids[3], F64])
+    let .Fn(function) = kit.pool.type_key(ids[10]) else {
+        return Err(testing.fail("a function type"))
+    }
+    expect function.params.len == 2 and function.result == BOOL and function.conv == .C
+    let second = function.params.get(1) ?? return Err(testing.fail("a second parameter"))
+    expect *second == Param { ty: ids[0], escape: .Never }
+    let .Nominal(nominal) = kit.pool.type_key(ids[13]) else {
+        return Err(testing.fail("a nominal type"))
+    }
+    expect nominal.kind == .Struct and nominal.args.len == 1
+    let arg = nominal.args.get(0) ?? return Err(testing.fail("an argument"))
+    expect kit.pool.value_key(*arg) == ValueKey.Type(U8)
+}
+
+test "the stable hashes of two pools filled in different orders are equal; the ids are not" (
+    alloc: Allocator,
+) {
+    defer let here = Kit.init(alloc)?
+    defer let there = Kit.init(alloc)?
+    let ctx = here.ctx()
+    let first = intern_samples(&here, &ctx, 0)
+    _ = ctx.finish()
+    let other = there.ctx()
+    let second = intern_samples(&there, &other, 11)
+    _ = other.finish()
+    let a = first?
+    let b = second?
+    var moved = false
+    for (index, id) in a.enumerate() {
+        let twin = b[index]
+        moved = moved or id != twin
+        expect here.pool.stable_hash(id).eql(&there.pool.stable_hash(twin))
+        for (later, unlike) in a.enumerate() {
+            if later != index {
+                expect not here.pool.stable_hash(id).eql(&here.pool.stable_hash(unlike))
+            }
+        }
+    }
+    expect moved
+    // Pinned: the stable hash of a type is part of cache keys and symbol names.
+    testing.expect_eq([]u8, "76fa78e67afc1e48afbc85271ac7bce3", &here.pool.stable_hash(a[13]).to_hex())?
+    testing.expect_eq([]u8, "264295e926dd66baeb02190cd4b2e74a", &here.pool.stable_hash(U8).to_hex())?
+}
+
+// The values of the value tests: integers at the edges of the stored forms, and one of each
+// other kind.
+fn sample_values(kit: &Kit, ctx: &Ctx) Stop![12]ValueId {
+    let pool = &kit.pool
+    let decls = &kit.decls
+    let main = decls.parse_path("app.main::main", &kit.symbols)? ?? return Err(.Bug)
+    let bytes_type = pool.array_of(U8, 3)?
+    let pair_type = pool.intern_type(ctx, decls, .Tuple(&[U8, BOOL]))?
+    let fn_type = pool.intern_type(ctx, decls, .Fn(FnKey {
+        params: &[],
+        result: VOID,
+        conv: .Charmi
+    }))?
+    let seven = pool.intern_value(ctx, decls, .Int(IntValue { ty: U8, bits: 7 }))?
+    let yes = pool.intern_value(ctx, decls, .Bool(true))?
+    let text = pool.intern_value(ctx, decls, .Bytes(BytesValue { ty: bytes_type, bytes: "abc" }))?
+    let instance = pool.intern_instance(decls, InstanceKey { template: main, args: &[seven, yes] })?
+    Ok([
+        seven,
+        yes,
+        text,
+        pool.intern_value(ctx, decls, .Int(IntValue { ty: I64, bits: (-1i128).bit_cast(u128) }))?,
+        pool.intern_value(ctx, decls, .Int(IntValue { ty: U64, bits: 0xFFFF_FFFF_FFFF_FFFF }))?,
+        pool.intern_value(ctx, decls, .Int(IntValue { ty: U128, bits: u128.MAX }))?,
+        pool.intern_value(ctx, decls, .Big(BigValue { negative: true, limbs: &[1, TOP_BIT] }))?,
+        pool.intern_value(ctx, decls, .Float(FloatValue { ty: F32, bits: 0x3f80_0000 }))?,
+        pool.intern_value(ctx, decls, .Aggregate(AggregateValue {
+            ty: pair_type,
+            elems: &[seven, yes]
+        }))?,
+        pool.intern_value(ctx, decls, .Case(CaseValue {
+            ty: pool.option_of(U8)?,
+            index: SOME_CASE,
+            payload: Some(seven),
+        }))?,
+        pool.intern_value(ctx, decls, .Fn(FnValue { ty: fn_type, target: .Instance(instance) }))?,
+        pool.intern_value(ctx, decls, .Pointer(PointerValue {
+            ty: pool.ref_to(U8, false)?,
+            base: .Frozen(text),
+            offset: 2,
+        }))?,
+    ])
+}
+
+test "values: one id per value, every stored form reads back, and each has its type" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let first = sample_values(&kit, &ctx)
+    let again = sample_values(&kit, &ctx)
+    _ = ctx.finish()
+    let ids = first?
+    expect ids == again?
+    let pool = &kit.pool
+    for (i, a) in ids.enumerate() {
+        for (j, b) in ids.enumerate() { expect (a == b) == (i == j) }
+    }
+    expect pool.value_key(ids[3]) == ValueKey.Int(IntValue { ty: I64, bits: u128.MAX })
+    expect pool.value_key(ids[4]) == ValueKey.Int(IntValue { ty: U64, bits: 0xFFFF_FFFF_FFFF_FFFF })
+    expect pool.value_key(ids[5]) == ValueKey.Int(IntValue { ty: U128, bits: u128.MAX })
+    expect pool.value_key(ids[6]) == ValueKey.Big(BigValue { negative: true, limbs: &[1, TOP_BIT] })
+    expect pool.value_key(ids[2]) ==
+        ValueKey.Bytes(BytesValue { ty: pool.array_of(U8, 3)?, bytes: "abc" })
+    let .Case(some) = pool.value_key(ids[9]) else { return Err(testing.fail("a case")) }
+    expect some.index == SOME_CASE and some.payload == Some(ids[0])
+    let .Pointer(pointer) = pool.value_key(ids[11]) else { return Err(testing.fail("a pointer")) }
+    expect pointer.offset == 2 and pointer.base == PointerBase.Frozen(ids[2])
+    let .Fn(function) = pool.value_key(ids[10]) else { return Err(testing.fail("a function")) }
+    let .Instance(instance) = function.target else { return Err(testing.fail("an instance")) }
+    expect pool.instance_key(instance).args == &[ids[0], ids[1]]
+    expect pool.type_of(ids[0]) == U8
+    expect pool.type_of(ids[1]) == BOOL
+    expect pool.type_of(ids[6]) == COMPTIME_INT
+    expect pool.type_of(ids[7]) == F32
+    expect not pool.stable_hash(ids[3]).eql(&pool.stable_hash(ids[5]))
+    expect not pool.stable_hash(instance).eql(&pool.stable_hash(ids[0]))
+}
+
+// Interns `key` and gives the reason the job stopped for.
+fn refused_type(kit: &Kit, key: TypeKey) ?[]u8 {
+    let ctx = kit.ctx()
+    let result = kit.pool.intern_type(&ctx, &kit.decls, key)
+    let reason = ctx.finish()?
+    if result is Err(.Bug) { Some(reason.what) } else { None }
+}
+
+fn refused_value(kit: &Kit, key: ValueKey) ?[]u8 {
+    let ctx = kit.ctx()
+    let result = kit.pool.intern_value(&ctx, &kit.decls, key)
+    let reason = ctx.finish()?
+    if result is Err(.Bug) { Some(reason.what) } else { None }
+}
+
+test "a malformed key is a bug with its reason, and leaves the pool as it was" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let before = kit.pool.type_count()
+    expect refused_type(&kit, .Tuple(&[])) == Some("a tuple type without elements")
+    expect refused_type(&kit, .Vector(VectorKey { lanes: 3, of: F32 })) is Some(_)
+    expect refused_type(&kit, .Dyn(DynKey { iface: U8, mode: .Shared })) is Some(_)
+    expect refused_value(&kit, .Int(IntValue { ty: U8, bits: 256 })) is Some(_)
+    expect refused_value(&kit, .Int(IntValue { ty: I8, bits: 128 })) is Some(_)
+    expect refused_value(&kit, .Int(IntValue { ty: F32, bits: 1 })) is Some(_)
+    expect refused_value(&kit, .Big(BigValue { negative: false, limbs: &[5] })) is Some(_)
+    expect refused_value(&kit, .Big(BigValue { negative: true, limbs: &[0, TOP_BIT] })) is Some(_)
+    expect refused_value(&kit, .Big(BigValue { negative: false, limbs: &[0, TOP_BIT] })) is None
+    expect refused_value(&kit, .Float(FloatValue { ty: F32, bits: 1 << 40 })) is Some(_)
+    expect refused_value(&kit, .Case(CaseValue { ty: U8, index: 0, payload: None })) is Some(_)
+    testing.expect_eq(before, kit.pool.type_count())?
+    testing.expect_eq(1usize, kit.pool.value_count())?
+}
+
+const WORKERS: u32 = 8
+const SHARED_KEYS: u32 = 3000
+const STRIDES: [8]u32 = [1, 3, 7, 9, 11, 13, 17, 19]
+
+// One worker of the concurrent test: interns every shared key, each worker in its own order: an
+// array type, a tuple type with a run, and a wide integer value with a block.  Counts what is
+// wrong with what reads back.
+fn intern_shared(
+    pool: &Pool,
+    decls: &Decls,
+    symbols: &Symbols,
+    worker: u32,
+    wrong: &Atomic(u32),
+) void {
+    let stride = STRIDES.get(worker as usize) ?? &1
+    let Ok(scratch) = Scratch.init(heap.page()) else {
+        _ = wrong.fetch_add(1, .Relaxed)
+        return
+    }
+    defer scratch.deinit()
+    defer let cancelled = Atomic(bool).init(false)
+    let ctx = Ctx.init(&scratch, symbols, &cancelled)
+    for step in 0u32..SHARED_KEYS {
+        let n = (step * *stride + worker * 499) % SHARED_KEYS
+        if not shared_key_reads_back(pool, decls, &ctx, n) { _ = wrong.fetch_add(1, .Relaxed) }
+    }
+    _ = ctx.finish()
+}
+
+fn shared_key_reads_back(pool: &Pool, decls: &Decls, ctx: &Ctx, n: u32) bool {
+    let Ok(array) = pool.array_of(U8, n as u64) else { return false }
+    let Ok(tuple) = pool.intern_type(ctx, decls, .Tuple(&[array, U8])) else { return false }
+    let bits = (n as u128) << 70
+    let Ok(wide) = pool.intern_value(ctx, decls, .Int(IntValue { ty: U128, bits })) else {
+        return false
+    }
+    pool.type_key(array) == TypeKey.Array(ArrayKey { of: U8, len: n as u64 }) and
+        pool.type_key(tuple) == TypeKey.Tuple(&[array, U8]) and
+        pool.value_key(wide) == ValueKey.Int(IntValue { ty: U128, bits })
+}
+
+test "many workers interning overlapping keys yield the entries one worker yields" (
+    alloc: Allocator,
+) {
+    defer let shared = Kit.init(alloc)?
+    defer let alone = Kit.init(alloc)?
+    defer let wrong = Atomic(u32).init(0)
+    let pool = &shared.pool
+    let decls = &shared.decls
+    let symbols = &shared.symbols
+    thread.scope(alloc, fn |pool, decls, symbols, &wrong| (g) {
+        for worker in 0u32..WORKERS {
+            g.spawn(fn |pool, decls, symbols, &wrong, worker| () {
+                intern_shared(pool, decls, symbols, worker, &wrong)
+            })
+        }
+    })
+    intern_shared(&alone.pool, &alone.decls, &alone.symbols, 0, &wrong)
+    expect wrong.load(.Relaxed) == 0
+    testing.expect_eq(alone.pool.type_count(), shared.pool.type_count())?
+    testing.expect_eq(alone.pool.value_count(), shared.pool.value_count())?
+    testing.expect_eq(PRIMITIVES.len + 2 * (SHARED_KEYS as usize), shared.pool.type_count())?
+    // The same entries: every type of one pool has its stable hash in the other.
+    defer var seen = Set(u64).init(alloc)
+    for id in alone.pool.types.ids().iter() { seen.insert(alone.pool.stable_hash(id).hash())? }
+    for id in shared.pool.types.ids().iter() {
+        expect seen.contains(&shared.pool.stable_hash(id).hash())
+    }
 }
