@@ -25,6 +25,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import charmi_tokens as ct  # noqa: E402
+import clones  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DIR = os.path.join(ROOT, "charmc2", "src")
@@ -201,7 +202,9 @@ def find(root: str) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    findings = find(argv[0] if argv else DEFAULT_DIR)
+    """`[DIR] [--in PREFIX]...` as for tools/clones.py."""
+    root, prefixes = clones.parse_args(argv, DEFAULT_DIR)
+    findings = [f for f in find(root) if not prefixes or f.startswith(prefixes)]
     for line in findings:
         print(line)
     print(f"magic numbers: {len(findings)} finding(s)" if findings else "magic numbers: ok")

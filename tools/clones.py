@@ -391,12 +391,32 @@ def report(findings: list[Finding]) -> str:
 
 
 def main(argv: list[str]) -> int:
-    root = argv[0] if argv else DEFAULT_DIR
-    findings = find(root)
+    """`[DIR] [--in PREFIX]...`: check DIR (default charmc2/src); with `--in`, print only the findings that touch a
+    path under one of the prefixes (relative to DIR), and fail only on those."""
+    root, prefixes = parse_args(argv, DEFAULT_DIR)
+    findings = [f for f in find(root) if touches(f, prefixes)]
     if findings:
         print(report(findings))
     print(f"clones: {len(findings)} finding(s)" if findings else "clones: ok")
     return 1 if findings else 0
+
+
+def parse_args(argv: list[str], default_dir: str) -> tuple[str, tuple[str, ...]]:
+    """(directory, path prefixes) from `[DIR] [--in PREFIX]...`."""
+    root = default_dir
+    prefixes: list[str] = []
+    rest = list(argv)
+    while rest:
+        word = rest.pop(0)
+        if word == "--in" and rest:
+            prefixes.append(rest.pop(0))
+        else:
+            root = word
+    return root, tuple(prefixes)
+
+
+def touches(f: Finding, prefixes: tuple[str, ...]) -> bool:
+    return not prefixes or f.a.path.startswith(prefixes) or f.b.path.startswith(prefixes)
 
 
 if __name__ == "__main__":
