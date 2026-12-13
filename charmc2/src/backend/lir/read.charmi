@@ -84,7 +84,9 @@ import base.decl.Decls
 import base.stop.Stop
 import base.sym.Sym
 import base.text.push_unescaped
+import std.heap
 import std.mem
+import std.str
 import std.testing
 import types.kit.Kit
 import types.pool.Pool
@@ -255,12 +257,17 @@ pub const Reader = struct {
             self.eol()?
             b.begin(BlockId.try_from(label) ?? BlockId.MIN)?
             self.skip()
+            var ended = false
             while not self.at_label() and not self.byte_at(b'}') {
                 if self.at_end() { return Err(self.fail("expected `}`")) }
-                self.inst(b, scope)?
+                if ended {
+                    return Err(self.fail("an instruction after the terminator of its block"))
+                }
+                ended = self.inst(b, scope)?
                 self.eol()?
                 self.skip()
             }
+            if not ended { return Err(self.fail("a block without a terminator")) }
         }
         self.byte_is(b'}', "expected a declaration, a block label or `}`")?
         self.eol()
@@ -383,7 +390,8 @@ pub const Reader = struct {
 
     // -- one instruction ------------------------------------------------------------------------
 
-    fn inst(self: &mut Reader, b: &mut Builder, scope: &mut Scope) ReadError!void {
+    // Reads one instruction into the block begun; true when it ends the block.
+    fn inst(self: &mut Reader, b: &mut Builder, scope: &mut Scope) ReadError!bool {
         scope.defs.clear()
         if self.at_reg() {
             loop {
@@ -413,7 +421,7 @@ pub const Reader = struct {
             return Err(self.fail("the instruction defines another number of registers"))
         }
         b.emit(inst)?
-        Ok()
+        Ok(inst.is_terminator())
     }
 
     // The instruction named `word`, whose operands are at the position.  Its definitions are
@@ -1122,4 +1130,167 @@ test "the example of the text module reads, verifies and prints as it is written
     defer text.deinit()
     testing.expect_eq([]u8, EXAMPLE, &text)?
     testing.expect_eq(usize, 0, violations)?
+}
+
+const ALL: []u8 = @embed_file("fixtures/text/all.lir")
+const REJECTS: []u8 = @embed_file("fixtures/verify/rejects.lir")
+const REFUSED: []u8 = @embed_file("fixtures/text/refused.txt")
+
+test "every instruction reads, verifies and prints as it is written" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    var violations: usize = 0
+    let back = rewritten(&kit, &ctx, ALL, &mut violations)
+    let reason = ctx.finish()
+    let Some(text) = back? else { return Err(testing.fail("the reader refused the fixture")) }
+    defer text.deinit()
+    expect reason is None
+    testing.expect_eq([]u8, ALL, &text)?
+    testing.expect_eq(usize, 0, violations)?
+}
+
+const REJECT_MARK = "// reject: "
+
+// Where `needle` first stands in `hay`.
+fn find(hay: []u8, needle: []u8) ?usize {
+    var at: usize = 0
+    while at + needle.len <= hay.len {
+        if mem.starts_with(u8, hay.slice(at, hay.len) ?? "", needle) { return Some(at) }
+        at += 1
+    }
+    None
+}
+
+// Reads the functions of `text`, each after a `// reject: Rule` line; how many there are, and
+// the number (from 1) of the first one the verifier did not refuse first for the rule named.
+fn unrejected(kit: &Kit, ctx: &Ctx, text: []u8) Stop!(usize, usize) {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    var functions: usize = 0
+    var wrong: usize = 0
+    loop {
+        let mark = find(reader.text.slice(reader.at, text.len) ?? "", REJECT_MARK) ?? break
+        reader.at += mark + REJECT_MARK.len
+        let name_from = reader.at
+        while reader.at < text.len and text[reader.at] != b'\n' { reader.at += 1 }
+        let name = text.slice(name_from, reader.at) ?? ""
+        reader.skip()
+        let read = reader.read_function()?
+        let Some(f) = read else {
+            return Err(ctx.bug("test: a function of the fixture is refused"))
+        }
+        defer f.deinit()
+        defer let found = verify(ctx, &f, Capabilities.all())?
+        functions += 1
+        let Some(first) = found.first() else {
+            if wrong == 0 { wrong = functions }
+            continue
+        }
+        let Ok(spelled) = fmt("{:?}", first.rule).to_string(ctx.alloc()) else {
+            return Err(ctx.bug("test: a rule's name cannot be written"))
+        }
+        defer spelled.deinit()
+        let spelling: []u8 = &spelled
+        // `{:?}` writes the rule as `Rule.Name`, with or without its module before it.
+        let before = spelling.len.saturating_sub(name.len + 1)
+        let dotted = spelling.len == name.len or *(spelling.get(before) ?? &b' ') == b'.'
+        let named = dotted and mem.ends_with(u8, spelling, name)
+        if not named and wrong == 0 { wrong = functions }
+    }
+    Ok((functions, wrong))
+}
+
+test "the verifier refuses each broken function for its rule" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counts = unrejected(&kit, &ctx, REJECTS)
+    let reason = ctx.finish()
+    expect reason is None
+    let (functions, first_wrong) = counts?
+    testing.expect_eq(usize, 0, first_wrong)?
+    testing.expect_eq(usize, 35, functions)?
+}
+
+const CASE_END = "====\n"
+const WHAT_MARK = "what: "
+
+// Reads the cases of `text`: a `what:` line, then a text the reader must refuse for that
+// reason.  How many cases there are, and how many were read or refused for another reason.
+fn misrefused(kit: &Kit, ctx: &Ctx, text: []u8) Stop!(usize, usize) {
+    var cases: usize = 0
+    var wrong: usize = 0
+    var from: usize = 0
+    while from < text.len {
+        let rest = text.slice(from, text.len) ?? ""
+        let len = find(rest, CASE_END) ?? rest.len
+        let case = rest.slice(0, len) ?? ""
+        from += len + CASE_END.len
+        let line = find(case, "\n") ?? case.len
+        let what = case.slice(WHAT_MARK.len, line) ?? ""
+        var reader = Reader.init(ctx, &kit.pool, &kit.decls, case.slice(line, case.len) ?? "")
+        cases += 1
+        reader.skip()
+        while not reader.at_end() {
+            let read = reader.read_function()?
+            let Some(f) = read else { break }
+            f.deinit()
+            reader.skip()
+        }
+        if reader.failure() is Some(failure) and failure.what == what { continue }
+        wrong += 1
+    }
+    Ok((cases, wrong))
+}
+
+test "a text outside the grammar is refused with the reason" (alloc: Allocator) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let counts = misrefused(&kit, &ctx, REFUSED)
+    let reason = ctx.finish()
+    expect reason is None
+    let (cases, wrong) = counts?
+    testing.expect_eq(usize, 0, wrong)?
+    testing.expect_eq(usize, 37, cases)?
+}
+
+// Reads `text` as functions, verifies and prints what it reads: nothing may fail but the
+// compiler's own environment.
+fn digest(kit: &Kit, ctx: &Ctx, text: []u8) Stop!void {
+    var violations: usize = 0
+    let back = rewritten(kit, ctx, text, &mut violations)?
+    if back is Some(written) { written.deinit() }
+    Ok()
+}
+
+fuzz "any bytes are read or refused, and what is read verifies and prints" (raw: []u8) {
+    defer let kit = Kit.init(heap.page())?
+    let ctx = kit.ctx()
+    let done = digest(&kit, &ctx, raw)
+    let reason = ctx.finish()
+    expect done is Ok(_) and reason is None
+}
+
+fuzz "the fixture with a byte changed, a line dropped and its end cut off" (
+    at: u32,
+    byte: u8,
+    line: u16,
+    keep: u32,
+) {
+    let alloc = heap.page()
+    defer var text = List(u8).init(alloc)
+    var number: u32 = 0
+    let dropped = (line as u32) % 200
+    for row in str.lines(ALL) {
+        if number != dropped {
+            text.extend_from_slice(row)?
+            text.push(b'\n')?
+        }
+        number += 1
+    }
+    if text.get_mut((at as usize) % ALL.len) is Some(changed) { *changed = byte }
+    text.truncate((keep as usize) % (2 * ALL.len))
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let done = digest(&kit, &ctx, &text)
+    let reason = ctx.finish()
+    expect done is Ok(_) and reason is None
 }
