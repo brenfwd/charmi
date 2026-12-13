@@ -239,6 +239,10 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
   (the taken branch checked, names resolved in the others), `for` over iterators and the other protocols (T0811),
   the `List`/`String`/`Str` coercions, `expect`, `select` and `measure` as calls of their library items, macro
   call sites.
+- A closure passed to a function whose parameter carries `@thread_spawn(kind, ..)`: C0005 and the B0101 note
+  name the function the user called (`std.thread.run_owned`, `Job.spawn_future`, `Scope.spawn`), not
+  "thread.spawn" or "a thread of the enclosing scope" (the installed compiler gets this wrong); fixtures
+  `c0005_run_owned_loan` and `b0101_loans_hold_local`.
 - Acceptance: all run and reject cases of the type family; the standard library checks.
 
 ## Order
