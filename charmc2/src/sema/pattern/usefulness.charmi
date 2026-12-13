@@ -1,0 +1,795 @@
+// sema.pattern.usefulness: which values a list of patterns covers, and which patterns are redundant.
+//
+// Exports, each imported by name (`import sema.pattern.usefulness.exhaustive`): `exhaustive` with its
+// `Coverage`, `Unreachable` and `Env`; the deconstructed patterns `Dp`, `CtorPat`, `Ctor`, `IntSpan`;
+// the description of a type `Described`, `Variants`, `VariantInfo`, `Single`, `SingleKind`, `IntInfo`,
+// the interface `Types` that answers it; the witness `Wit` and `show`; `Deep`.
+//
+// The algorithm is the usefulness algorithm of Maranget, "Warnings for pattern matching" (JFP 2007),
+// as rustc's `rustc_pattern_analysis` runs it: a matrix of rows of patterns, a vector asked for, and
+// `useful(matrix, vector)` answers whether some value matches the vector and no row.  With the vector
+// all wildcards it finds the values no arm covers (`_` is useful), and with each arm in turn against
+// the arms before it, the arms that cover nothing new.  A constructor's column is specialised by it,
+// the rows of wildcards are the default matrix of the constructors that no row names.  Integer
+// columns split the type's range at every bound of the column, so ranges that together cover a type
+// need no `_` (spec 2, "Range patterns"); the pieces are intervals of the type biased to start at 0,
+// so one comparison orders both signed and unsigned types (the precedent is rustc's `IntRange`
+// splitting).  A witness is built on the way back out: the first constructor no row names, with
+// wildcards below it, then the witness of the default matrix.
+//
+// The types are described through `Types`, so the algorithm needs neither a `Cx` nor a `Tree`: the
+// checker answers it for real types, the tests for a table of small ones.  The work is counted: a
+// match that needs more than `WORK_LIMIT` steps is `Deep.Blowup`, which the caller reports instead
+// of hanging (the guard rustc has as a `pattern_complexity_limit`).
+//
+// A witness is printed as the program writes a pattern, and is minimal in what the matrix says: a
+// constructor no row names is shown with `_` below it, and a column no row tests is `_`.  The
+// installed compiler's choices for integers are kept: a column of literals only shows the first
+// value no arm names (counting up from 0 for types wider than 8 bits, from the smallest value for
+// 8 bit types); a column with a range shows the first interval no arm covers.
+
+import base.stop.Stop
+import types.key.TypeId
+
+/// The most nested constructors the algorithm follows.
+pub const DEPTH: u32 = 64
+
+/// The steps one `exhaustive` may take before it gives up.
+pub const WORK_LIMIT: u32 = 2_000_000
+
+/// Why a check of patterns ended without an answer.
+pub const Deep = enum {
+    /// The compiler's own environment.
+    @from(Stop, AllocError) Stop(Stop),
+    /// More constructors nested than `DEPTH`.
+    StackExhausted,
+    /// More than `WORK_LIMIT` steps.
+    Blowup,
+}
+
+/// The integers `lo..=hi` of a type, biased so that the type's smallest value is 0.
+pub const IntSpan = struct {
+    pub lo: u128,
+    pub hi: u128,
+}
+
+/// A constructor: what a pattern says about the head of a value.
+pub const Ctor = enum {
+    /// The `n`-th variant of an enum, option, result or `bool` (`false` is 0).
+    Variant(u32),
+    /// The one constructor of a tuple, a struct or a reference.
+    Single,
+    /// Integers of an interval.
+    Ints(IntSpan),
+    /// One value of a type whose values cannot be listed (a string), by an id the caller chose.
+    Opaque(u32),
+}
+
+/// A pattern with its constructor and the patterns of the constructor's fields.
+pub const CtorPat = struct {
+    pub ctor: Ctor,
+    pub fields: []Dp,
+}
+
+/// A deconstructed pattern.
+pub const Dp = enum {
+    Wild,
+    Ctor(CtorPat),
+    /// Alternatives, in order.
+    Or([]Dp),
+}
+
+/// A variant: its name and the types of its payload values.
+pub const VariantInfo = struct {
+    pub name: []u8,
+    pub fields: []TypeId,
+}
+
+/// A type with variants.
+pub const Variants = struct {
+    /// What a variant's name is written after: `Color.` for an enum, `` for `Some`.
+    pub prefix: []u8,
+    pub items: []VariantInfo,
+}
+
+/// How a one-constructor type is written.
+pub const SingleKind = enum {
+    /// `(a, b)`.
+    Tuple,
+    /// `P { x: a, y: b }`, named by `Single.text`.
+    Struct,
+    /// A reference: the pattern of what it points to.
+    Deref,
+}
+
+/// A type with one constructor.
+pub const Single = struct {
+    pub kind: SingleKind,
+    /// The type's name, for a struct.
+    pub text: []u8,
+    /// A struct's field names; empty for the others.
+    pub names: [][]u8,
+    pub fields: []TypeId,
+}
+
+/// An integer type.
+pub const IntInfo = struct {
+    pub bits: u32,
+    pub signed: bool,
+
+    /// The largest biased value.
+    pub fn top(self: &IntInfo) u128 {
+        if self.bits >= 128 { u128.MAX } else { (1 as u128).shl_wrapping(self.bits) - 1 }
+    }
+
+    /// The biased value of the type's 0.
+    pub fn zero(self: &IntInfo) u128 {
+        if self.signed { (1 as u128).shl_wrapping(self.bits - 1) } else { 0 }
+    }
+}
+
+/// What the algorithm needs to know of a type.
+pub const Described = enum {
+    Variants(Variants),
+    Single(Single),
+    Int(IntInfo),
+    /// A type whose values cannot be listed: nothing but a wildcard covers it.
+    Opaque,
+}
+
+/// The answerer of `Described`; its slices live as long as the `Env`'s allocator.
+pub const Types = interface {
+    fn describe(@noescape self: &mut Self, alloc: Allocator, ty: TypeId) Stop!Described
+}
+
+/// An example value no arm covers, written as a pattern.
+pub const Wit = struct {
+    pub ty: TypeId,
+    /// `None`: any value.
+    pub ctor: ?Ctor,
+    pub fields: []Wit,
+}
+
+/// An arm or an alternative of an arm that matches nothing an earlier one does not.
+pub const Unreachable = struct {
+    pub arm: u32,
+    /// The alternative of the arm's top-level `|`; `None` for the whole arm.
+    pub alt: ?u32,
+}
+
+/// What the arms of a `match` cover.
+pub const Coverage = struct {
+    /// A value no arm covers; `None` when the arms are exhaustive.
+    pub missing: ?Wit,
+    pub redundant: []Unreachable,
+}
+
+/// A list that is built into the environment's allocator and then given away as a slice.  An
+/// allocation that fails is recorded in the environment (`Env.fail`) instead of returned, so the
+/// algorithm below is written without error paths; `exhaustive` reports the first failure.
+pub fn Pile(comptime T: type) type {
+    return linear struct {
+        list: List(T),
+        // An allocation failed: the items are incomplete.
+        broken: bool,
+
+        /// An empty pile.
+        pub fn init(env: &Env) Self { Self { list: List(T).init(env.alloc), broken: false } }
+
+        /// An empty pile in `alloc`.
+        pub fn on(alloc: Allocator) Self { Self { list: List(T).init(alloc), broken: false } }
+
+        /// The items, or an out-of-memory stop when some could not be held.
+        pub fn finish_or_stop(self: Self) Stop![]T {
+            let Self { list, broken } = self
+            if broken {
+                list.deinit()
+                return Err(Stop.OutOfMemory)
+            }
+            Ok(list.leak())
+        }
+
+        /// Appends `item`.
+        pub fn push(self: &mut Self, item: T) void {
+            if self.list.push(item) is Err(_) { self.broken = true }
+        }
+
+        /// Appends every item of `items`.
+        pub fn extend(self: &mut Self, items: []T) void {
+            if self.list.extend_from_slice(items) is Err(_) { self.broken = true }
+        }
+
+        /// The items, which live as long as the environment's allocator; a failure to hold them
+        /// all is recorded in `env`.
+        pub fn finish(self: Self, env: &mut Env) []T {
+            let Self { list, broken } = self
+            if broken { env.fail(Deep.Stop(Stop.OutOfMemory)) }
+            list.leak()
+        }
+    }
+}
+
+/// The state of one `exhaustive`.
+pub const Env = struct {
+    pub types: dyn Types,
+    /// Holds everything the answer points to: the caller frees it all at once.
+    pub alloc: Allocator,
+    work: u32,
+    // The first reason the answer is unknown.
+    failure: ?Deep,
+
+    /// A fresh environment.
+    pub fn init(types: dyn Types, alloc: Allocator) Env {
+        Env { types, alloc, work: 0, failure: None }
+    }
+
+    /// Records why there is no answer; the first reason is kept.
+    pub fn fail(self: &mut Env, why: Deep) void {
+        if self.failure is None { self.failure = Some(why) }
+    }
+
+    // True once the answer is unknown: the search stops.
+    fn broken(self: &Env) bool { self.failure is Some(_) }
+
+    // One step of work; stops the search past the limit.
+    fn spend(self: &mut Env) void {
+        self.work += 1
+        if self.work > WORK_LIMIT { self.fail(Deep.Blowup) }
+    }
+
+    // What the type is, an opaque one when the answerer failed.
+    fn describe(self: &mut Env, ty: TypeId) Described {
+        match self.types.describe(self.alloc, ty) {
+            Ok(found) => found,
+            Err(stop) => {
+                self.fail(Deep.Stop(stop))
+                Described.Opaque
+            },
+        }
+    }
+}
+
+const Row = []Dp
+
+// ---- the entry
+
+/// What `arms` (the pattern of each arm, in order) cover of the values of `ty`.
+pub fn exhaustive(env: &mut Env, arms: []Dp, ty: TypeId) Deep!Coverage {
+    var rows = Pile(Row).init(env)
+    var redundant = Pile(Unreachable).init(env)
+    let tys = [ty]
+    for (arm, dp) in arms.enumerate() {
+        let alts = alternatives(env, dp)
+        var left = 0 as usize
+        for (alt, one) in alts.enumerate() {
+            let row = single(env, one)
+            let seen = rows.list.as_slice()
+            if ask(env, seen, row, &tys, false) is None {
+                left += 1
+                if alts.len > 1 {
+                    redundant.push(Unreachable {
+                        arm: arm.truncate(u32),
+                        alt: Some(alt.truncate(u32))
+                    })
+                }
+            }
+            rows.push(row)
+        }
+        if left == alts.len { redundant.push(Unreachable { arm: arm.truncate(u32), alt: None }) }
+    }
+    let wild = single(env, Dp.Wild)
+    let found = ask(env, rows.list.as_slice(), wild, &tys, true)
+    let missing: ?Wit = match found {
+        Some(ws) => match ws.get(0) {
+            Some(w) => Some(*w),
+            None => None,
+        },
+        None => None,
+    }
+    let kept = redundant.finish(env)
+    _ = rows.finish(env)
+    if env.failure is Some(why) { return Err(why) }
+    Ok(Coverage { missing, redundant: kept })
+}
+
+// `useful` with its failure recorded in the environment.
+fn ask(env: &mut Env, rows: []Row, vec: Row, tys: []TypeId, want: bool) ?[]Wit {
+    match useful(env, rows, vec, tys, want) {
+        Ok(found) => found,
+        Err(why) => {
+            env.fail(why)
+            None
+        },
+    }
+}
+
+// The alternatives of an arm: the top-level `|`, or the pattern itself.
+fn alternatives(env: &mut Env, dp: Dp) []Dp {
+    match dp {
+        .Or(alts) => alts,
+        _ => {
+            var out = Pile(Dp).init(env)
+            out.push(dp)
+            out.finish(env)
+        },
+    }
+}
+
+// A row of one pattern.
+fn single(env: &mut Env, first: Dp) Row { prepend(env, first, &[]) }
+
+// ---- usefulness
+
+// The witnesses (one per column) of the values of `tys` that `vec` matches and no row of `rows`
+// does, or `None`.  Without `want` the witnesses are not built: `Some` is an empty list.
+@recursive(max_depth = DEPTH)
+fn useful(env: &mut Env, rows: []Row, vec: Row, tys: []TypeId, want: bool) Deep!?[]Wit {
+    env.spend()
+    if env.broken() { return Ok(None) }
+    let Some(ty) = tys.get(0) else {
+        return Ok(if rows.len == 0 { Some(&[]) } else { None })
+    }
+    let flat = expand(env, rows)
+    let Some(first) = vec.get(0) else { return Ok(None) }
+    let rest = tail(Dp, vec)
+    match *first {
+        .Or(alts) => first_alt(env, flat, alts, rest, tys, want),
+        .Ctor(c) => useful_ctor(env, flat, c, rest, tys, *ty, want),
+        .Wild => useful_wild(env, flat, rest, tys, *ty, want),
+    }
+}
+
+// `useful` for the first alternative that is.
+@recursive(max_depth = DEPTH)
+fn first_alt(
+    env: &mut Env,
+    rows: []Row,
+    alts: []Dp,
+    rest: Row,
+    tys: []TypeId,
+    want: bool,
+) Deep!?[]Wit {
+    for alt in alts {
+        let row = prepend(env, alt, rest)
+        if useful(env, rows, row, tys, want)? is Some(found) { return Ok(Some(found)) }
+    }
+    Ok(None)
+}
+
+// A vector headed by the constructor `c`.
+@recursive(max_depth = DEPTH)
+fn useful_ctor(
+    env: &mut Env,
+    rows: []Row,
+    c: CtorPat,
+    rest: Row,
+    tys: []TypeId,
+    ty: TypeId,
+    want: bool,
+) Deep!?[]Wit {
+    let desc = env.describe(ty)
+    let heads = head_ctors(env, rows)
+    for part in pieces(env, desc, heads, Some(c.ctor)) {
+        let fields = field_types(desc, part)
+        let sub = specialize(env, rows, part, fields.len)
+        let vec = concat(env, fields_of(env, c, fields.len), rest)
+        let below = concat_types(env, fields, tail(TypeId, tys))
+        if useful(env, sub, vec, below, want)? is Some(found) {
+            if not want { return Ok(Some(found)) }
+            return Ok(Some(rebuild(env, ty, Some(part), fields.len, found)))
+        }
+    }
+    Ok(None)
+}
+
+// A vector headed by `_`.
+@recursive(max_depth = DEPTH)
+fn useful_wild(
+    env: &mut Env,
+    rows: []Row,
+    rest: Row,
+    tys: []TypeId,
+    ty: TypeId,
+    want: bool,
+) Deep!?[]Wit {
+    let desc = env.describe(ty)
+    let heads = head_ctors(env, rows)
+    let all = pieces(env, desc, heads, None)
+    if all.len == 0 and desc is .Variants(_) { return Ok(None) }
+    let missing = first_missing(desc, all, heads)
+    if heads.len == 0 or desc is .Opaque or missing is Some(_) {
+        let by_default = defaults(env, rows)
+        let found = useful(env, by_default, rest, tail(TypeId, tys), want)? ?? return Ok(None)
+        if not want { return Ok(Some(found)) }
+        let part: ?Ctor = if heads.len == 0 { None } else { missing }
+        let under = if part is Some(p) { field_types(desc, p) } else { &[] }
+        return Ok(Some(rebuild(env, ty, part, under.len, prepend_wilds(env, under, found))))
+    }
+    for part in all {
+        let fields = field_types(desc, part)
+        let sub = specialize(env, rows, part, fields.len)
+        let vec = concat(env, wilds(env, fields.len), rest)
+        let below = concat_types(env, fields, tail(TypeId, tys))
+        if useful(env, sub, vec, below, want)? is Some(found) {
+            if not want { return Ok(Some(found)) }
+            return Ok(Some(rebuild(env, ty, Some(part), fields.len, found)))
+        }
+    }
+    Ok(None)
+}
+
+// ---- constructors
+
+// The constructors the rows name at their head, each row's `|` already expanded.
+fn head_ctors(env: &mut Env, rows: []Row) []Ctor {
+    var out = Pile(Ctor).init(env)
+    for row in rows {
+        if row.get(0) is Some(head) and *head is .Ctor(c) { out.push(c.ctor) }
+    }
+    out.finish(env)
+}
+
+// The pieces `ty` is split into for a column whose rows name `heads`: every variant; the one
+// constructor; an integer type's intervals cut at each bound; nothing for an opaque type.  `asked`
+// is the constructor of the vector, whose bounds cut too, and which keeps only the pieces inside it.
+fn pieces(env: &mut Env, desc: Described, heads: []Ctor, asked: ?Ctor) []Ctor {
+    var out = Pile(Ctor).init(env)
+    match desc {
+        .Variants(v) => match asked {
+            Some(.Variant(n)) => out.push(Ctor.Variant(n)),
+            _ => for i in 0..v.items.len { out.push(Ctor.Variant(i.truncate(u32))) },
+        },
+        .Single(_) => out.push(Ctor.Single),
+        .Int(info) => {
+            out.finish(env)
+            return int_pieces(env, info, heads, asked)
+        },
+        .Opaque => if asked is Some(c) { out.push(c) },
+    }
+    out.finish(env)
+}
+
+// The intervals of an integer type between the bounds of `heads` (and of `asked`).
+fn int_pieces(env: &mut Env, info: IntInfo, heads: []Ctor, asked: ?Ctor) []Ctor {
+    let top = info.top()
+    var starts = Pile(u128).init(env)
+    starts.push(0)
+    var span = IntSpan { lo: 0, hi: top }
+    if asked is Some(.Ints(s)) { span = s }
+    for each in heads { push_bounds(env, &mut starts, each, top) }
+    if asked is Some(c) { push_bounds(env, &mut starts, c, top) }
+    let ordered = sorted_unique(env, starts.finish(env))
+    var out = Pile(Ctor).init(env)
+    for (i, lo) in ordered.enumerate() {
+        let hi = match ordered.get(i + 1) {
+            Some(next) => *next - 1,
+            None => top,
+        }
+        if lo >= span.lo and hi <= span.hi { out.push(Ctor.Ints(IntSpan { lo, hi })) }
+    }
+    out.finish(env)
+}
+
+// The starts of the intervals that the interval of `c` makes: its low end and the value after its
+// high end.
+fn push_bounds(env: &mut Env, starts: &mut Pile(u128), c: Ctor, top: u128) {
+    let .Ints(s) = c else { return }
+    starts.push(s.lo)
+    if s.hi < top { starts.push(s.hi + 1) }
+}
+
+// The distinct values of `items`, ascending (the list is short: a match's bounds).
+fn sorted_unique(env: &mut Env, items: []u128) []u128 {
+    var out = Pile(u128).init(env)
+    var last: ?u128 = None
+    loop {
+        var best: ?u128 = None
+        for v in items {
+            if above(last, v) and below(best, v) { best = Some(v) }
+        }
+        let Some(next) = best else { break }
+        out.push(next)
+        last = Some(next)
+    }
+    out.finish(env)
+}
+
+// True when `v` is larger than `bound`, or there is none.
+fn above(bound: ?u128, v: u128) bool {
+    match bound {
+        Some(b) => v > b,
+        None => true,
+    }
+}
+
+// True when `v` is smaller than `bound`, or there is none.
+fn below(bound: ?u128, v: u128) bool {
+    match bound {
+        Some(b) => v < b,
+        None => true,
+    }
+}
+
+// True when the constructor `head` of a row covers the piece `part`.
+fn covers(head: Ctor, part: Ctor) bool {
+    match (head, part) {
+        (.Variant(a), .Variant(b)) => a == b,
+        (.Single, .Single) => true,
+        (.Ints(h), .Ints(p)) => h.lo <= p.lo and p.hi <= h.hi,
+        (.Opaque(a), .Opaque(b)) => a == b,
+        _ => false,
+    }
+}
+
+// True when some head covers `part`.
+fn named(heads: []Ctor, part: Ctor) bool {
+    for head in heads { if covers(head, part) { return true } }
+    false
+}
+
+// The first of `all`, from the one that reaches `min_hi`, that no head covers.
+fn first_uncovered(all: []Ctor, heads: []Ctor, min_hi: u128) ?Ctor {
+    for part in all {
+        let reaches = match part {
+            .Ints(s) => s.hi >= min_hi,
+            _ => true,
+        }
+        if reaches and not named(heads, part) { return Some(part) }
+    }
+    None
+}
+
+// The constructor a witness shows for a column in which no row names `part`: the first one no row
+// covers.  Where the column holds integer literals only, a single value of that piece: counting up
+// from 0 for types wider than a byte, the piece's first value for a byte.
+fn first_missing(desc: Described, all: []Ctor, heads: []Ctor) ?Ctor {
+    let first = first_uncovered(all, heads, 0) ?? return None
+    let .Int(info) = desc else { return Some(first) }
+    if has_range(heads) { return Some(first) }
+    let .Ints(low) = first else { return Some(first) }
+    if info.bits <= 8 { return Some(Ctor.Ints(IntSpan { lo: low.lo, hi: low.lo })) }
+    let zero = info.zero()
+    let piece = first_uncovered(all, heads, zero) ?? first
+    let .Ints(s) = piece else { return Some(first) }
+    let value = if s.hi >= zero and s.lo < zero { zero } else { s.lo }
+    Some(Ctor.Ints(IntSpan { lo: value, hi: value }))
+}
+
+// True when a head is an interval of more than one value.
+fn has_range(heads: []Ctor) bool {
+    for head in heads {
+        if head is .Ints(s) and s.lo != s.hi { return true }
+    }
+    false
+}
+
+// The types of the fields of the piece `part`.
+fn field_types(desc: Described, part: Ctor) []TypeId {
+    match (desc, part) {
+        (.Variants(v), .Variant(n)) => (v.items.get(n as usize) ?? return &[]).fields,
+        (.Single(s), .Single) => s.fields,
+        _ => &[],
+    }
+}
+
+// ---- matrices
+
+// A copy of `items` in the environment's allocator is the caller's `Pile`; these build rows.
+
+fn tail(comptime T: type, items: []T) []T { items.slice(1, items.len) ?? &[] }
+
+fn prepend(env: &mut Env, first: Dp, rest: Row) Row {
+    var out = Pile(Dp).init(env)
+    out.push(first)
+    out.extend(rest)
+    out.finish(env)
+}
+
+fn concat(env: &mut Env, a: []Dp, b: []Dp) Row {
+    var out = Pile(Dp).init(env)
+    out.extend(a)
+    out.extend(b)
+    out.finish(env)
+}
+
+fn concat_types(env: &mut Env, a: []TypeId, b: []TypeId) []TypeId {
+    var out = Pile(TypeId).init(env)
+    out.extend(a)
+    out.extend(b)
+    out.finish(env)
+}
+
+fn wilds(env: &mut Env, n: usize) []Dp {
+    var out = Pile(Dp).init(env)
+    for _ in 0..n { out.push(Dp.Wild) }
+    out.finish(env)
+}
+
+// The rows with every `|` at their head replaced by one row per alternative.
+fn expand(env: &mut Env, rows: []Row) []Row {
+    var out = Pile(Row).init(env)
+    var work = Pile(Row).init(env)
+    for row in rows {
+        work.push(row)
+        while work.list.pop() is Some(next) {
+            env.spend()
+            if env.broken() { break }
+            let Some(head) = next.get(0) else {
+                out.push(next)
+                continue
+            }
+            let .Or(alts) = *head else {
+                out.push(next)
+                continue
+            }
+            let after = tail(Dp, next)
+            var i = alts.len
+            while i > 0 {
+                i -= 1
+                if alts.get(i) is Some(alt) { work.push(prepend(env, *alt, after)) }
+            }
+        }
+    }
+    _ = work.finish(env)
+    out.finish(env)
+}
+
+// The rows whose head is `_`, without it.
+fn defaults(env: &mut Env, rows: []Row) []Row {
+    var out = Pile(Row).init(env)
+    for row in rows {
+        if row.get(0) is Some(head) and *head is .Wild { out.push(tail(Dp, row)) }
+    }
+    out.finish(env)
+}
+
+// The rows that can match a value of the piece `part` (which has `arity` fields), with the head
+// replaced by the pattern of its fields.
+fn specialize(env: &mut Env, rows: []Row, part: Ctor, arity: usize) []Row {
+    var out = Pile(Row).init(env)
+    for row in rows {
+        env.spend()
+        let Some(head) = row.get(0) else { continue }
+        match *head {
+            .Wild => out.push(concat(env, wilds(env, arity), tail(Dp, row))),
+            .Ctor(c) => if covers(c.ctor, part) {
+                out.push(concat(env, fields_of(env, c, arity), tail(Dp, row)))
+            },
+            .Or(_) => env.fail(Deep.Stop(Stop.Bug)),
+        }
+    }
+    out.finish(env)
+}
+
+// The patterns of the fields of the constructor `c`, which has `arity` fields in the piece asked
+// for: its own, or wildcards for an interval that holds the piece.
+fn fields_of(env: &mut Env, c: CtorPat, arity: usize) []Dp {
+    if c.fields.len == arity { c.fields } else { wilds(env, arity) }
+}
+
+// ---- witnesses
+
+fn wild_wit(ty: TypeId) Wit { Wit { ty, ctor: None, fields: &[] } }
+
+// Wildcard witnesses of `fields` in front of `found`.
+fn prepend_wilds(env: &mut Env, fields: []TypeId, found: []Wit) []Wit {
+    var out = Pile(Wit).init(env)
+    for ty in fields { out.push(wild_wit(ty)) }
+    out.extend(found)
+    out.finish(env)
+}
+
+// `found` is the witnesses of a constructor's fields and then of the columns after it: the witness
+// of the constructor `part` of `ty` over its first `arity`, then the rest.
+fn rebuild(env: &mut Env, ty: TypeId, part: ?Ctor, arity: usize, found: []Wit) []Wit {
+    var out = Pile(Wit).init(env)
+    out.push(Wit { ty, ctor: part, fields: found.slice(0, arity) ?? &[] })
+    out.extend(found.slice(arity, found.len) ?? &[])
+    out.finish(env)
+}
+
+// ---- writing a witness
+
+/// The witness written as the program writes a pattern.
+@recursive(max_depth = DEPTH)
+pub fn show(env: &mut Env, w: Wit, out: &mut List(u8)) Deep!void {
+    let Some(ctor) = w.ctor else { return Ok(out.push('_')?) }
+    let desc = env.types.describe(env.alloc, w.ty)?
+    match (desc, ctor) {
+        (.Variants(v), .Variant(n)) => show_variant(env, v, n, w.fields, out),
+        (.Single(s), .Single) => show_single(env, s, w.fields, out),
+        (.Int(info), .Ints(s)) => Ok(show_ints(info, s, out)?),
+        _ => Ok(out.push('_')?),
+    }
+}
+
+@recursive(max_depth = DEPTH)
+fn show_variant(env: &mut Env, v: Variants, n: u32, fields: []Wit, out: &mut List(u8)) Deep!void {
+    let item = v.items.get(n as usize) ?? return Err(Deep.Stop(Stop.Bug))
+    out.extend_from_slice(v.prefix)?
+    out.extend_from_slice(item.name)?
+    if fields.len == 0 { return Ok() }
+    out.push('(')?
+    if all_wild(fields) {
+        out.push('_')?
+    } else if fields.len == 1 and is_tuple(env, fields[0])? {
+        show_list(env, fields[0].fields, out)?
+    } else {
+        show_list(env, fields, out)?
+    }
+    Ok(out.push(')')?)
+}
+
+// True for the witness of a tuple: a variant writes its payload tuple as its arguments.
+fn is_tuple(env: &mut Env, w: Wit) Deep!bool {
+    if w.ctor is None { return Ok(false) }
+    let desc = env.types.describe(env.alloc, w.ty)?
+    let .Single(s) = desc else { return Ok(false) }
+    Ok(s.kind == .Tuple)
+}
+
+fn all_wild(fields: []Wit) bool {
+    for each in fields { if each.ctor is Some(_) { return false } }
+    true
+}
+
+@recursive(max_depth = DEPTH)
+fn show_list(env: &mut Env, fields: []Wit, out: &mut List(u8)) Deep!void {
+    for (i, each) in fields.enumerate() {
+        if i > 0 { out.extend_from_slice(", ")? }
+        show(env, each, out)?
+    }
+    Ok()
+}
+
+@recursive(max_depth = DEPTH)
+fn show_single(env: &mut Env, s: Single, fields: []Wit, out: &mut List(u8)) Deep!void {
+    match s.kind {
+        .Deref => match fields.get(0) {
+            Some(inner) => show(env, *inner, out),
+            None => Ok(out.push('_')?),
+        },
+        .Tuple => {
+            out.push('(')?
+            show_list(env, fields, out)?
+            Ok(out.push(')')?)
+        },
+        .Struct => show_struct(env, s, fields, out),
+    }
+}
+
+@recursive(max_depth = DEPTH)
+fn show_struct(env: &mut Env, s: Single, fields: []Wit, out: &mut List(u8)) Deep!void {
+    out.extend_from_slice(s.text)?
+    if all_wild(fields) { return Ok(out.extend_from_slice(" { .. }")?) }
+    out.extend_from_slice(" { ")?
+    for (i, each) in fields.enumerate() {
+        if i > 0 { out.extend_from_slice(", ")? }
+        out.extend_from_slice(*(s.names.get(i) ?? &""))?
+        out.extend_from_slice(": ")?
+        show(env, each, out)?
+    }
+    Ok(out.extend_from_slice(" }")?)
+}
+
+// `n` or `lo..=hi`, in the type's own numbers.
+fn show_ints(info: IntInfo, s: IntSpan, out: &mut List(u8)) AllocError!void {
+    push_int(info, s.lo, out)?
+    if s.hi == s.lo { return Ok() }
+    out.extend_from_slice("..=")?
+    push_int(info, s.hi, out)
+}
+
+// The biased value `n` of the type as decimal digits.
+fn push_int(info: IntInfo, n: u128, out: &mut List(u8)) AllocError!void {
+    let zero = info.zero()
+    if n < zero { out.push('-')? }
+    let rest = if n < zero { zero - n } else { n - zero }
+    var scale: u128 = 1
+    while rest / scale >= 10 { scale *= 10 }
+    while scale > 0 {
+        out.push('0' + (rest / scale % 10).truncate(u8))?
+        scale /= 10
+    }
+    Ok()
+}

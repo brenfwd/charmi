@@ -1,0 +1,611 @@
+// sema.pattern.site: the places a pattern is written: `match`, `is`, `let` patterns and `let .. else`.
+//
+// Exports, each imported by name (`import sema.pattern.site.match_value`): `match_value`,
+// `is_value`, `condition`, `let_pattern`.
+//
+// Spec 2, "Pattern tests", "`let .. else`", "String patterns", "Range patterns".  A site checks its
+// scrutinee (a place stays a place and is only borrowed by a test; anything else is a value
+// written to the site's subject local), checks each pattern against its type, asks the
+// usefulness algorithm what the patterns cover, and has `compile` make the decision the lowering
+// reads.  Reports:
+//
+//   T0202  a `match` that leaves a value uncovered, with the first such value as a pattern
+//   T0203  an arm or an alternative that matches nothing an earlier one does not
+//   T0204  `is` binding a name outside an `if` or `while` condition's `and` chain
+//   T0205  the `else` of a `let .. else` that can finish
+//   T0201  a `let` without `else` whose pattern is refutable
+//
+// The type of a `match` is the expected type, else the type of its arms: the first arm that does
+// not diverge fixes it (a compile-time number takes its default type) and the others convert
+// to it.  An arm of type `never` is left alone, as `if` leaves its branches.
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.pattern.check.Checked
+import sema.pattern.check.check_name
+import sema.pattern.check.check_pattern
+import sema.pattern.check.flatten
+import sema.pattern.compile.compile
+import sema.pattern.deconstruct.copy
+import sema.pattern.deconstruct.deconstruct
+import sema.pattern.deconstruct.describe
+import sema.pattern.known.Known
+import sema.pattern.known.known
+import sema.pattern.usefulness.Deep
+import sema.pattern.usefulness.Dp
+import sema.pattern.usefulness.Env
+import sema.pattern.usefulness.Pile
+import sema.pattern.usefulness.Unreachable
+import sema.pattern.usefulness.exhaustive
+import sema.pattern.usefulness.show
+import sema.pattern.words.report_at
+import sema.pattern.words.type_text
+import sema.tt.ids.DecId
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.ids.PatId
+import sema.tt.node.Arm
+import sema.tt.node.Both
+import sema.tt.node.LetPat
+import sema.tt.node.Match
+import sema.tt.node.Test
+import sema.tt.pat.CasePat
+import sema.tt.pat.Pat
+import sema.tt.tree.Local
+import sema.tt.tree.LocalKind
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.view.BinOp
+import syntax.view.LetView
+import types.key.BOOL
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.F64
+import types.key.I32
+import types.key.NEVER
+import types.key.OK_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+import types.key.VOID
+
+// What is matched: the checked scrutinee, the local that stands for it in the decision and the
+// node of that local.
+const Subject = struct {
+    scrutinee: NodeId,
+    ty: TypeId,
+    local: LocalId,
+    place: NodeId,
+}
+
+// How a pattern site treats a pattern that is not covered.
+const Need = enum {
+    // A `match`: every value must be covered (T0202).
+    Every,
+    // A `let` without `else`: the pattern must be irrefutable (T0201).
+    Irrefutable,
+    // An `is` or a `let .. else`: any pattern.
+    Nothing,
+}
+
+const NO_NODES: []Node = &[]
+
+// The child `i` of `at`.
+fn child_of(cx: &Cx, at: Node, i: u32) ?Node { cx.source().syntax.child(at, i) }
+
+// The most `and`s of a condition the checker follows.
+const NESTING: u32 = 64
+
+// ---- the scrutinee
+
+// A place expression is matched in place; anything else is evaluated into the subject.
+fn is_place(cx: &Cx, at: Node) bool {
+    let syn = cx.source().syntax
+    var node = at
+    while syn.kind(node) == .Paren { node = syn.child(node, 0) ?? return false }
+    match syn.kind(node) {
+        .Name => cx.local_of(node) is Some(_),
+        .Field | .Index | .Deref => true,
+        _ => false,
+    }
+}
+
+// The scrutinee `operand` of the site at `at`, with the local that stands for it.
+fn subject_of(@noescape cx: &mut Cx, at: Node, operand: Node) Stop!Subject {
+    let scrutinee = if is_place(cx, operand) {
+        cx.place(operand, Access.Read)?
+    } else {
+        let value = cx.value(operand, Expect.infer())?
+        settle(cx, value)?
+    }
+    let ty = cx.tree().ty(scrutinee)
+    let origin = cx.origin(at)
+    let local = cx.local(Local {
+        name: None,
+        ty,
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: LocalKind.Subject,
+        mutable: false,
+    })?
+    let place = cx.node(ty, at, .Local(local))?
+    Ok(Subject { scrutinee, ty, local, place })
+}
+
+// A compile-time number matched takes its default type.
+fn settle(@noescape cx: &mut Cx, value: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(value)
+    if ty == COMPTIME_INT { return cx.convert(value, Expect.init(I32, Why.rule(.Let))) }
+    if ty == COMPTIME_FLOAT { return cx.convert(value, Expect.init(F64, Why.rule(.Let))) }
+    Ok(value)
+}
+
+// `deep` as the check's stop: a limit of the algorithm is a limit of the compiler.
+fn stopped(cx: &Cx, deep: Deep) Stop {
+    match deep {
+        .Stop(stop) => stop,
+        .StackExhausted => cx.ctx().exhausted("patterns nested too deeply"),
+        .Blowup => cx.ctx().exhausted("a pattern site too large to check (usefulness work limit)"),
+    }
+}
+
+// ---- what the patterns cover
+
+// The answer of the usefulness algorithm, in the text the reports use.
+const Analysis = struct {
+    // The first value no pattern covers, written as a pattern.
+    missing: ?[]u8,
+    // The scrutinee's values cannot be listed (a string): only `_` covers them all.
+    opaque: bool,
+    redundant: []Unreachable,
+}
+
+fn analyse(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId, pats: []PatId) Deep!Analysis {
+    var written = Pile(Dp).on(alloc)
+    for pat in pats {
+        match deconstruct(cx, alloc, pat) {
+            Ok(dp) => written.push(dp),
+            Err(deep) => {
+                let _ = written.finish_or_stop()
+                return Err(deep)
+            },
+        }
+    }
+    let dps = written.finish_or_stop()?
+    let opaque = describe(cx, alloc, ty)? is .Opaque
+    var types = known(cx, alloc, ty, pats)?
+    let (missing, redundant) = verdict_of(&mut types, alloc, ty, dps)?
+    Ok(Analysis { missing, opaque, redundant: copy(alloc, Unreachable, redundant)? })
+}
+
+// The algorithm's answer over the types the patterns have: the first uncovered value as text, and
+// what is unreachable.
+fn verdict_of(types: &mut Known, alloc: Allocator, ty: TypeId, dps: []Dp) Deep!(
+    ?[]u8,
+    []Unreachable,
+) {
+    var env = Env.init(types, alloc)
+    let found = exhaustive(&mut env, dps, ty)?
+    let Some(witness) = found.missing else { return Ok((None, found.redundant)) }
+    defer var out = List(u8).init(alloc)
+    show(&mut env, witness, &mut out)?
+    Ok((Some(copy(alloc, u8, out.as_slice())?), found.redundant))
+}
+
+// Checks the patterns of one site (`written` are their syntax) against `need`, and reports T0203
+// for what is unreachable.
+// True when a pattern of `pats`, or one below it, was reported already.
+fn has_error(@noescape cx: &mut Cx, alloc: Allocator, pats: []PatId) Stop!bool {
+    defer var work = List(PatId).init(alloc)
+    work.extend_from_slice(pats)?
+    while work.pop() is Some(id) {
+        match cx.tree().pat(id) {
+            .Error => return Ok(true),
+            .Case(c) => work.extend_from_slice(c.pats)?,
+            .Tuple(parts) | .Or(parts) => work.extend_from_slice(parts)?,
+            .Deref(inner) => work.push(inner)?,
+            .Struct(s) => for each in s.fields { work.push(each.pat)? },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+fn cover(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    pats: []PatId,
+    written: []Node,
+    need: Need,
+) Stop!void {
+    let alloc = cx.scratch()
+    // A pattern already reported would only add noise: its error stands for any value.
+    if has_error(cx, alloc, pats)? { return Ok() }
+    let found = match analyse(cx, alloc, ty, pats) {
+        Ok(found) => found,
+        Err(deep) => return Err(stopped(cx, deep)),
+    }
+    for each in found.redundant { unreachable_arm(cx, written, each)? }
+    let Some(witness) = found.missing else { return Ok() }
+    match need {
+        .Every => not_exhaustive(cx, at, ty, witness, found.opaque or pats.len == 0),
+        .Irrefutable => refutable_let(cx, written, witness),
+        .Nothing => Ok(),
+    }
+}
+
+// T0202.
+fn not_exhaustive(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    witness: []u8,
+    opaque: bool,
+) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let pos = cx.token_pos(syn.main_token(at))
+    if opaque {
+        let shown = type_text(cx, alloc, ty)?
+        let message = message_of(
+            alloc,
+            fmt("`match` on `{}` is not exhaustive: add `_ => ..`", shown).to_string(alloc),
+        )
+        let label = message_of(alloc, fmt("some `{}` values match no arm", shown).to_string(alloc))
+        let help = "its values cannot all be listed: end the arms with `_ => ..`"
+        return report_at(cx, .NonExhaustiveMatch, pos, label, message, Some(help))
+    }
+    let message = message_of(
+        alloc,
+        fmt("`match` is not exhaustive: pattern `{}` is not covered", witness).to_string(alloc),
+    )
+    let label = message_of(alloc, fmt("pattern `{}` not covered", witness).to_string(alloc))
+    let help = message_of(alloc, fmt("add an arm for `{}`, or a `_` arm", witness).to_string(alloc))
+    report_at(cx, .NonExhaustiveMatch, pos, label, message, Some(help))
+}
+
+// T0203 for an arm, or for one alternative of an arm.
+fn unreachable_arm(@noescape cx: &mut Cx, written: []Node, each: Unreachable) Stop!void {
+    let Some(arm) = written.get(each.arm as usize) else { return Ok() }
+    let syn = cx.source().syntax
+    if each.alt is Some(k) {
+        defer var alts = List(Node).init(cx.scratch())
+        if flatten(cx, *arm, &mut alts) is Err(deep) { return Err(stopped(cx, deep)) }
+        let at = alts.get(k as usize) ?? arm
+        return report_at(
+            cx,
+            .UnreachableArm,
+            cx.pos(*at),
+            "unreachable pattern",
+            "unreachable alternative: the arms before it match every value it matches",
+            Some("remove this alternative; the arm still runs for the others"),
+        )
+    }
+    let is_string = syn.kind(*arm) == .StrLit or syn.kind(*arm) == .RawStrLit
+    let label = if is_string {
+        "this string is already matched by an earlier arm"
+    } else {
+        "unreachable pattern"
+    }
+    report_at(
+        cx,
+        .UnreachableArm,
+        cx.pos(*arm),
+        label,
+        "unreachable `match` arm: the arms before it match every value it matches",
+        Some("remove it, or move it before the arm that covers it"),
+    )
+}
+
+// T0201: a `let` pattern that does not match every value.
+fn refutable_let(@noescape cx: &mut Cx, written: []Node, witness: []u8) Stop!void {
+    let Some(pat) = written.get(0) else { return Ok() }
+    let alloc = cx.scratch()
+    let message = message_of(
+        alloc,
+        fmt("refutable pattern in `let`: `{}` is not covered", witness).to_string(alloc),
+    )
+    report_at(
+        cx,
+        .InvalidPattern,
+        cx.pos(*pat),
+        "`let` patterns must match every value",
+        message,
+        Some("add `else { return .. }` to leave when it does not match, or use `match`"),
+    )
+}
+
+// The decision for `pats` against the subject.
+fn decide(@noescape cx: &mut Cx, at: Node, subject: Subject, pats: []PatId) Stop!DecId {
+    match compile(cx, at, subject.place, pats) {
+        Ok(made) => Ok(made),
+        Err(deep) => Err(stopped(cx, deep)),
+    }
+}
+
+// ---- match
+
+/// `match scrutinee { pat => body, .. }`, converted to `want`.
+pub fn match_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(operand) = child_of(cx, at, 0) else { return cx.error_node(at) }
+    let subject = subject_of(cx, at, operand)?
+    defer var pats = List(PatId).init(cx.scratch())
+    defer var written = List(Node).init(cx.scratch())
+    defer var bodies = List(NodeId).init(cx.scratch())
+    if not check_arms(cx, at, subject.ty, want, &mut pats, &mut written, &mut bodies)? {
+        return cx.error_node(at)
+    }
+    cover(cx, at, subject.ty, pats.as_slice(), written.as_slice(), .Every)?
+    let decision = decide(cx, at, subject, pats.as_slice())?
+    let ty = join_arms(cx, want, &mut bodies)?
+    defer var arms = List(Arm).init(cx.scratch())
+    for (i, pat) in pats.as_slice().enumerate() {
+        let Some(body) = bodies.get(i) else {
+            return Err(cx.ctx().bug("pattern: an arm without a body"))
+        }
+        arms.push(Arm { pat, body: *body })?
+    }
+    let made = cx.node(ty, at, .Match(Match {
+        scrutinee: subject.scrutinee,
+        subject: subject.local,
+        decision,
+        arms: arms.as_slice()
+    }))?
+    cx.convert(made, want)
+}
+
+// Checks each arm's pattern against `ty`, then its body (the pattern's names are bound by then),
+// appending to the three lists; false when an arm is not written as `pattern => body`.
+fn check_arms(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    want: Expect,
+    pats: &mut List(PatId),
+    written: &mut List(Node),
+    bodies: &mut List(NodeId),
+) Stop!bool {
+    defer var arms_at = List(Node).init(cx.scratch())
+    for arm in cx.source().syntax.list(at) { arms_at.push(arm)? }
+    for arm in arms_at.as_slice() {
+        let (Some(pat_at), Some(body_at)) = (child_of(cx, arm, 0), child_of(cx, arm, 1)) else {
+            return Ok(false)
+        }
+        let checked = check_pattern(cx, pat_at, ty, .Move)?
+        pats.push(checked.pat)?
+        written.push(pat_at)?
+        bodies.push(cx.value(body_at, want)?)?
+    }
+    Ok(true)
+}
+
+// The type of a `match` whose arm bodies are `bodies`, which are converted to it.
+fn join_arms(@noescape cx: &mut Cx, want: Expect, bodies: &mut List(NodeId)) Stop!TypeId {
+    if want.ty is Some(expected) {
+        for body in bodies.as_slice() {
+            if cx.tree().ty(body) != NEVER { return Ok(expected) }
+        }
+        return Ok(if bodies.is_empty() { expected } else { NEVER })
+    }
+    let fixed = match fixed_type(cx, bodies.as_slice()) {
+        .Known(ty) => ty,
+        .Failed => return Ok(ERROR),
+        .Nothing => return Ok(if bodies.is_empty() { VOID } else { NEVER }),
+    }
+    for i in 0..bodies.len() {
+        let Some(found) = bodies.get(i) else { continue }
+        let body = *found
+        let ty = cx.tree().ty(body)
+        if ty == NEVER or ty == fixed { continue }
+        let converted = cx.convert(body, Expect.init(fixed, Why.rule(.Arm)))?
+        if bodies.get_mut(i) is Some(slot) { *slot = converted }
+    }
+    Ok(fixed)
+}
+
+// What the arms' own types fix.
+const Fixed = enum {
+    Known(TypeId),
+    // An arm failed.
+    Failed,
+    // Every arm diverges (or there is none).
+    Nothing,
+}
+
+// The first concrete type of an arm, else the default of the first compile-time number.
+fn fixed_type(cx: &Cx, bodies: []NodeId) Fixed {
+    var target: ?TypeId = None
+    var number: ?TypeId = None
+    for body in bodies {
+        let ty = cx.tree().ty(body)
+        if ty == ERROR { return .Failed }
+        if ty == NEVER { continue }
+        if ty == COMPTIME_INT or ty == COMPTIME_FLOAT {
+            if number is None { number = Some(ty) }
+        } else if target is None {
+            target = Some(ty)
+        }
+    }
+    if target is Some(ty) { return .Known(ty) }
+    match number {
+        Some(COMPTIME_INT) => .Known(I32),
+        Some(_) => .Known(F64),
+        None => .Nothing,
+    }
+}
+
+// ---- is
+
+/// `value is pattern` where nothing may be bound (T0204 when it binds).
+pub fn is_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let made = test(cx, at, false)?
+    cx.convert(made, want)
+}
+
+/// A condition of an `if` or `while`: `a and b and ..` whose conjuncts that are `is` tests may
+/// bind names for the later conjuncts and the body.
+pub fn condition(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    match conjuncts(cx, at) {
+        Ok(made) => Ok(made),
+        Err(deep) => Err(stopped(cx, deep)),
+    }
+}
+
+@recursive(max_depth = NESTING)
+fn conjuncts(@noescape cx: &mut Cx, at: Node) Deep!NodeId {
+    let syn = cx.source().syntax
+    let kind = syn.kind(at)
+    let is_and = kind == .Binary and
+        BinOp.of_token(syn.token_kind(syn.main_token(at))) is Some(.And)
+    if kind == .Is { return Ok(test(cx, at, true)?) }
+    let (Some(left), Some(right)) = (syn.child(at, 0), syn.child(at, 1)) else {
+        return Ok(cx.value(at, Expect.init(BOOL, Why.rule(.Cond)))?)
+    }
+    if not is_and { return Ok(cx.value(at, Expect.init(BOOL, Why.rule(.Cond)))?) }
+    let lhs = conjuncts(cx, left)?
+    let rhs = conjuncts(cx, right)?
+    Ok(cx.node(BOOL, at, .And(Both { lhs, rhs }))?)
+}
+
+// The `Test` node of `operand is pattern`.
+fn test(@noescape cx: &mut Cx, at: Node, may_bind: bool) Stop!NodeId {
+    let syn = cx.source().syntax
+    let (Some(operand), Some(pat_at)) = (syn.child(at, 0), syn.child(at, 1)) else {
+        return cx.error_node(at)
+    }
+    let subject = subject_of(cx, at, operand)?
+    let checked = check_pattern(cx, pat_at, subject.ty, .Move)?
+    if checked.binds > 0 and not may_bind { binds_outside_condition(cx, pat_at)? }
+    let decision = decide(cx, at, subject, &[checked.pat])?
+    cx.node(BOOL, at, .Test(Test {
+        scrutinee: subject.scrutinee,
+        subject: subject.local,
+        pat: checked.pat,
+        decision
+    }))
+}
+
+// T0204.
+fn binds_outside_condition(@noescape cx: &mut Cx, pat_at: Node) Stop!void {
+    report_at(
+        cx,
+        .IsBindingOutsideCondition,
+        cx.pos(pat_at),
+        "this pattern binds a name",
+        "`is` can bind names only in an `if` or `while` condition, joined by `and`",
+        Some(
+            "use `_` for the part you do not need, or test in a condition: `if e is Some(x) and x > 3 { .. }`; `or` and `not` cannot bind (write `.A(x) | .B(x)` for alternatives); to keep the name afterwards: `let Some(x) = e else { return .. }`",
+        ),
+    )
+}
+
+// ---- let
+
+// The parts of a `let` or `var`, as plain nodes (a view would keep the check borrowed).
+const LetParts = struct {
+    pat: Node,
+    value: Node,
+    ty: ?Node,
+    is_var: bool,
+    // The `else` block and the name between its bars.
+    block: ?Node,
+    capture: ?Tok,
+}
+
+fn let_parts(cx: &Cx, at: Node) ?LetParts {
+    let view = LetView.from(cx.source().syntax, at)?
+    let otherwise = view.otherwise()
+    Some(LetParts {
+        pat: view.pattern()?,
+        value: view.value()?,
+        ty: view.ty(),
+        is_var: view.is_var(),
+        block: if otherwise is Some(written) { written.block() } else { None },
+        capture: if otherwise is Some(written) { written.capture() } else { None },
+    })
+}
+
+/// A `let` or `var` whose pattern is not a plain name, or that has an `else`: the `LetPat` node.
+pub fn let_pattern(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let Some(parts) = let_parts(cx, at) else { return cx.error_node(at) }
+    if parts.ty is Some(_) { return Err(cx.unimplemented("a type written on a `let` pattern")) }
+    let subject = subject_of(cx, at, parts.value)?
+    let has_else = parts.block is Some(_)
+    let checked = let_checked(cx, parts, subject.ty)?
+    let need = if has_else { Need.Nothing } else { Need.Irrefutable }
+    cover(cx, at, subject.ty, &[checked.pat], &[parts.pat], need)?
+    let decision = decide(cx, at, subject, &[checked.pat])?
+    let block = match parts.block {
+        Some(written) => Some(else_block(cx, written, parts.capture)?),
+        None => None,
+    }
+    cx.node(VOID, at, .LetPat(LetPat {
+        scrutinee: subject.scrutinee,
+        subject: subject.local,
+        pat: checked.pat,
+        decision,
+        otherwise: block,
+        other: None
+    }))
+}
+
+// The checked pattern of a `let`.  One name, or `_`, with an `else` on an option or a result
+// unwraps it (spec 2, "`let .. else`"): it is the pattern `Some(x)` or `Ok(x)`.
+fn let_checked(@noescape cx: &mut Cx, parts: LetParts, ty: TypeId) Stop!Checked {
+    let kind = cx.source().syntax.kind(parts.pat)
+    let plain = kind == .Name or kind == .Underscore
+    if parts.block is None or not plain { return check_pattern(cx, parts.pat, ty, .Move) }
+    let (case, inner) = match cx.pool().type_key(ty) {
+        .Option(inner) => (SOME_CASE, inner),
+        .ErrorUnion(pair) => (OK_CASE, pair.ok),
+        _ => return check_pattern(cx, parts.pat, ty, .Move),
+    }
+    let part = if kind == .Name and cx.declared(parts.pat) is Some(_) {
+        check_name(cx, parts.pat, inner, .Move, parts.is_var)?
+    } else {
+        check_pattern(cx, parts.pat, inner, .Move)?
+    }
+    let pats = [part.pat]
+    let wrapped = cx.pat(ty, parts.pat, Pat.Case(CasePat { variant: case, pats: &pats }))?
+    Ok(Checked { pat: wrapped, binds: part.binds })
+}
+
+// The `else` block of a `let`, which must not finish (T0205).
+fn else_block(@noescape cx: &mut Cx, block_at: Node, capture: ?Tok) Stop!NodeId {
+    if capture is Some(tok) { capture_binds_nothing(cx, tok)? }
+    let block = cx.block(block_at, Expect.infer())?
+    let ty = cx.tree().ty(block)
+    if ty != NEVER and ty != ERROR { can_finish(cx, block_at)? }
+    Ok(block)
+}
+
+// T0203: `else |name|` where the value that did not match carries nothing.
+fn capture_binds_nothing(@noescape cx: &mut Cx, tok: Tok) Stop!void {
+    report_at(
+        cx,
+        .UnreachableArm,
+        cx.token_pos(tok),
+        "nothing to bind",
+        "`else |..|` binds nothing here: an option's `None` carries no error",
+        Some("remove `|..|`: write `else { .. }`, or `opt ?? return ..`"),
+    )
+}
+
+// T0205.
+fn can_finish(@noescape cx: &mut Cx, block_at: Node) Stop!void {
+    report_at(
+        cx,
+        .LetElseCanFinish,
+        cx.pos(block_at),
+        "this block can finish",
+        "the `else` of a `let .. else` must leave the scope: it does not return, break or continue",
+        Some(
+            "end it with `return ..`, `break` or `continue`; to go on with a fallback value instead, use `match r { Ok(v) => v, Err(_) => default }` (or `opt ?? default` for an option)",
+        ),
+    )
+}
