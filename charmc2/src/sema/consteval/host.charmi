@@ -16,6 +16,8 @@ import base.ctx.Ctx
 import base.decl.DeclId
 import base.stop.Stop
 import cir.program.VTable
+import diag.codes.Code
+import diag.diagnostic.Builder
 import diag.diagnostic.Pos
 import interp.host.Answer
 import interp.host.Body
@@ -23,8 +25,12 @@ import interp.host.Callee
 import interp.host.Located
 import interp.trap.Site
 import sema.consteval.answers.Answers
+import sema.consteval.builtin_ops.HostBuiltin
+import sema.consteval.builtin_ops.op_of
+import sema.consteval.frozen.text_of
 import sema.consteval.reach.Reach
 import sema.consteval.reach.declaration_of
+import sema.consteval.target_facts.fact_of
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
 import sema.queries.key.TypeKey
@@ -36,6 +42,10 @@ import types.key.FnRef
 import types.key.TypeId
 import types.key.ValueId
 import types.layout.Sized
+
+// The help of a `@compile_error` that gives none.
+const REACHED_HELP: []u8 =
+    "the message comes from a `@compile_error` in the code being checked: change the code it names, or the arguments of the call that reached it"
 
 /// The host of one evaluation.
 pub const QueryHost = struct {
@@ -61,6 +71,7 @@ pub const QueryHost = struct {
             return Err(ctx.bug("comptime: a callee that is no function reference"))
         }
         if self.answered(made.target) is Some(_) { return Ok(.Answered) }
+        if self.builtin(made.target)? is Some(_) { return Ok(.Answered) }
         let FnRef.Decl(decl) = made.target else {
             return Err(
                 ctx.unimplemented("compile-time calls of generic instances made at run time"),
@@ -72,6 +83,19 @@ pub const QueryHost = struct {
         Err(ctx.unimplemented("compile-time calls through values the code computes"))
     }
 
+    // The value of a fact about the build target `target` declares.
+    fn fact(self: &QueryHost, target: FnRef) Stop!?ValueId {
+        let FnRef.Decl(decl) = target else { return Ok(None) }
+        fact_of(self.db, decl)
+    }
+
+    // The builtin operation `target` stands for.
+    fn builtin(self: &QueryHost, target: FnRef) Stop!?HostBuiltin {
+        let FnRef.Decl(decl) = target else { return Ok(None) }
+        let host = self.db.host()
+        op_of(host.decls, host.symbols, decl)
+    }
+
     // The declaration `target` names when the caller answers it.
     fn answered(self: &QueryHost, target: FnRef) ?DeclId {
         let FnRef.Decl(decl) = target else { return None }
@@ -79,8 +103,8 @@ pub const QueryHost = struct {
         if answers.answers(decl) { Some(decl) } else { None }
     }
 
-    /// The caller's answer of one of its functions; reflection and the compile-time builtins are
-    /// not answered yet.
+    /// The caller's answer of one of its functions, or the builtin's (`sema.consteval.builtin_ops`);
+    /// reflection is not answered yet.
     pub fn answer(
         self: &QueryHost,
         ctx: &Ctx,
@@ -96,7 +120,45 @@ pub const QueryHost = struct {
             let answers = self.answers ?? return Err(ctx.bug("comptime: an answer nobody gives"))
             return Ok(.Value(answers.answer(ctx, decl, args)?))
         }
+        if self.fact(made.target)? is Some(value) { return Ok(.Value(value)) }
+        if self.builtin(made.target)? is Some(op) { return self.failed_with(ctx, op, args, stack) }
         Err(ctx.unimplemented("compile-time builtins and reflection"))
+    }
+
+    // `@compile_error(msg)` and `@compile_error_at(at, msg[, help])`: the evaluation fails with C0005.
+    // The label is at the call that reached it (the span `at` names is not placed yet).
+    fn failed_with(
+        self: &QueryHost,
+        ctx: &Ctx,
+        op: HostBuiltin,
+        args: []ValueId,
+        stack: []Site,
+    ) Stop!Answer {
+        let pool = self.db.host().pool
+        if op != .CompileError and op != .CompileErrorAt {
+            return Err(ctx.bug("comptime: a code operation the caller does not answer"))
+        }
+        let first_text: usize = if op == .CompileError { 0 } else { 1 }
+        let given = args.get(first_text)
+            ?? return Err(ctx.bug("comptime: a compile error without a message"))
+        let message = text_of(pool, ctx, *given)?
+        let at = match stack.get(0) {
+            Some(site) => self.locate(ctx, *site)?.at,
+            None => Pos.rel(0, 0),
+        }
+        let help = match args.get(first_text + 1) {
+            Some(given) => Some(text_of(pool, ctx, *given)?),
+            None => None,
+        }
+        var made = Builder.init(
+            ctx.alloc(),
+            Code.UserCompileError,
+            at,
+            "`@compile_error` evaluated here",
+            message,
+        )
+        made.help(help ?? REACHED_HELP)
+        Ok(.Failed(made.finish()))
     }
 
     /// Not answered yet.

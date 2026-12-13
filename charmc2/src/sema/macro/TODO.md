@@ -65,13 +65,14 @@ syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end te
   (`meta.HOST_FUNCTIONS`, the one table to change); they have `loop {}` bodies only so the installed
   compiler accepts `std/meta.charmi`.  Option (b): a `FnRef.Host(op)` variant of `types.key` (about 16
   files: entry, mangle, text, display, pool, cir.parse, driver) would drop the path and the stub bodies.
-- Std macros (`fmt`, `println`, `writer_call`; the hello example) stop at "builtins that take or give
-  types and spans as values": `@compile_error_at`, `@caller_span`, `@type_of`, `Ast.to_text()`, `.span` and a
-  `Span` type need host-answered compile-time builtins and methods (comptime lane, `consteval/host.charmi`;
-  a conditional `@compile_error` in a macro body is still reported at check, so std's `check_print_args`
-  is a false error).  After that: `for` (rw-forloop), generic functions and `comptime if` on types
-  (rw-generic2), types written in an expansion (`dyn Writer($out)`), `format.check` / `Formatted`.
-- `@compile_error_at` and C0005 at the caller's tokens: `Expanded` carries one `failed` flag, no error list.
+- Std macros (`fmt`, `println`, `writer_call`; the hello example): `check_print_args` now runs (K4:
+  `@compile_error`, `@compile_error_at`, `code.span`, `code.to_text()` in a macro body are calls the run
+  answers, `consteval/builtin_ops`).  `01_hello` stops at "generic methods".  After that: `for`
+  (rw-forloop), generic functions and `comptime if` on types (rw-generic2), types written in an
+  expansion (`dyn Writer($out)`), `format.check` / `Formatted`.
+- C0005 of `@compile_error_at` at the caller's tokens: the run knows the `Span` (offsets of the argument's
+  first byte, `MetaOp.Span`) but not where the call is written, so the label is at the `@compile_error_at`
+  call, in the macro's file.  `Expanded` carries one `failed` flag, no error list.
 - M0001 for a brace argument parsed as `Ast(K)`, M0002 and M0005; brace calls `m { .. }` and `x.m { .. }`
   (M0007), `Take.Items` and non-string `Take.Literal` arguments, `T.m(x)` (a method macro through the type
   path, N0004 today).

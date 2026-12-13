@@ -31,6 +31,9 @@ import base.stop.Stop
 import base.symbols.Symbols
 import index.hygiene.Mark
 import index.hygiene.USER
+import sema.consteval.builtin_ops.path_of
+import sema.consteval.frozen.freeze_text
+import sema.consteval.frozen.text_of
 import sema.macro.code.Code
 import sema.macro.code.CodeBuilder
 import sema.macro.splice.push_bool_literal
@@ -43,7 +46,6 @@ import types.key.BytesValue
 import types.key.CodeKind
 import types.key.SliceValue
 import types.key.TypeKey
-import types.key.U8
 import types.key.ValueId
 import types.key.ValueKey
 import types.pool.Pool
@@ -57,6 +59,10 @@ pub const MetaOp = enum(u8) {
     IdentAt,
     Gensym,
     Lit,
+    /// `code.span`
+    Span,
+    /// `code.to_text()`
+    ToText,
 }
 
 /// The functions of `std.meta` the host answers by path, and the operation each is.  The one table to
@@ -69,6 +75,8 @@ const HOST_FUNCTIONS: [_]HostFunction = [
     HostFunction { path: "std.meta::ident_at", op: .IdentAt },
     HostFunction { path: "std.meta::gensym", op: .Gensym },
     HostFunction { path: "std.meta::lit", op: .Lit },
+    HostFunction { path: path_of(.CodeSpan), op: .Span },
+    HostFunction { path: path_of(.CodeToText), op: .ToText },
 ]
 
 const HostFunction = struct {
@@ -140,6 +148,8 @@ pub const MetaHost = struct {
     /// The result of `op` on the frozen `args`.
     pub fn perform(self: &MetaHost, ctx: &Ctx, op: MetaOp, args: []ValueId) Stop!ValueId {
         let first = *(args.get(0) ?? return Err(ctx.bug("meta: an operation without arguments")))
+        if op == .Span { return self.span_of(ctx, first) }
+        if op == .ToText { return self.freeze_text(ctx, self.thaw(ctx, first)?.text) }
         var b = CodeBuilder.init(ctx.alloc())
         errdefer b.deinit()
         let kind = match op {
@@ -180,6 +190,7 @@ pub const MetaHost = struct {
                 self.push_literal(ctx, &mut b, first)?
                 CodeKind.Tokens
             },
+            .Span | .ToText => return Err(ctx.bug("meta: an operation answered before")),
         }
         self.freeze(ctx, &b.finish(false), kind)
     }
@@ -193,17 +204,7 @@ pub const MetaHost = struct {
 
     /// The `[]u8` value of `bytes`: a macro's literal argument.
     pub fn freeze_text(self: &MetaHost, ctx: &Ctx, bytes: []u8) Stop!ValueId {
-        let array_ty = self.pool.array_of(U8, bytes.len as u64)?
-        let array = self.pool.intern_value(ctx, self.decls, .Bytes(BytesValue {
-            ty: array_ty,
-            bytes,
-        }))?
-        self.pool.intern_value(ctx, self.decls, .Slice(SliceValue {
-            ty: self.pool.slice_of(U8, false)?,
-            base: .Frozen(array),
-            offset: 0,
-            len: bytes.len as u64,
-        }))
+        freeze_text(self.pool, self.decls, ctx, bytes)
     }
 
     /// The slice value `[]K` of the code values `items`, `K` the code type `kind`.
@@ -231,6 +232,26 @@ pub const MetaHost = struct {
         Ok(made ?? return Err(ctx.bug("meta: a code value that is no code")))
     }
 
+    // `code.span`: the bytes of the call's text the code's first byte and last byte stand at, as a
+    // frozen `Span`.  Code a macro wrote itself (a `quote`) is at the macro's own offsets.
+    fn span_of(self: &MetaHost, ctx: &Ctx, code: ValueId) Stop!ValueId {
+        let made = self.thaw(ctx, code)?
+        let lo = match made.segs.get(0) {
+            Some(seg) => seg.at,
+            None => 0,
+        }
+        let hi = lo + made.text.len.truncate(u32)
+        // The value's text is the two offsets, as little-endian words.
+        defer var words = List(u8).init(ctx.alloc())
+        for offset in [lo, hi] {
+            for shift in [0u32, 8, 16, 24] { words.push((offset >> shift).truncate(u8))? }
+        }
+        var b = CodeBuilder.init(ctx.alloc())
+        errdefer b.deinit()
+        b.push_text(words.as_slice(), self.own, false, 0)?
+        self.freeze(ctx, &b.finish(false), .Span)
+    }
+
     // `meta.lit(value)`: the literal of a string, an integer or a bool.
     fn push_literal(self: &MetaHost, ctx: &Ctx, b: &mut CodeBuilder, value: ValueId) Stop!void {
         match self.pool.value_key(value) {
@@ -248,27 +269,8 @@ pub const MetaHost = struct {
         Ok(int.bits.truncate(u32))
     }
 
-    // The bytes of a `[]u8` value: a slice into frozen bytes, or the empty one.
+    // The bytes of a `[]u8` value.
     fn text_of(self: &MetaHost, ctx: &Ctx, value: ValueId) Stop![]u8 {
-        match self.pool.value_key(value) {
-            .Zst(_) => Ok(""),
-            .Bytes(held) => Ok(held.bytes),
-            .Slice(slice) => {
-                // An empty text is a slice of the one value of `[0]u8`, which holds no bytes.
-                if slice.len == 0 { return Ok("") }
-                let .Frozen(object) = slice.base else {
-                    return Err(ctx.bug("meta: a text in the code of a function"))
-                }
-                let .Bytes(held) = self.pool.value_key(object) else {
-                    return Err(ctx.bug("meta: a text that is no bytes"))
-                }
-                let from = slice.offset as usize
-                Ok(
-                    held.bytes.slice(from, from + slice.len as usize)
-                        ?? return Err(ctx.bug("meta: a text out of its bytes")),
-                )
-            },
-            _ => Err(ctx.bug("meta: an argument that is no text")),
-        }
+        text_of(self.pool, ctx, value)
     }
 }

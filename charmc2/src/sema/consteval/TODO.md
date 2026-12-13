@@ -38,10 +38,15 @@ Left, in order (each is a named stop today):
    `comptime for` / `inline for` (need types and arrays as values), template-mode regions, `return` inside a
    `comptime` block, the label "evaluating the comptime argument `n`", a `**` count that only a region's code
    computes, the N0001 note for the untaken branch (names resolve, bodies do not check).
-4. Host (`host.charmi`): `answer` (`@compile_error` C0005, reflection), `instance`, `vtable`, machine ops.  Blocked on
-   the checker: a `@builtin(..)` call is `unimplemented("calls")` (`body/dispatch` `.BuiltinCall`), so no source reaches
-   `answer` yet.  Types as values (`name_value` of a type-valued constant, builtin type names) are the other half of
-   `comptime if T == u8` and type-function bodies.
+4. Host (`host.charmi`): `answer` done for `@compile_error` / `@compile_error_at` (C0005, `builtin_ops`: a call of
+   a path of the package `builtin`, answered as a body-less function; a macro body's `@compile_error` fires when
+   the run reaches it, not at check), `std.target` facts (`target_facts`: `arch`, `os`, `cpu`, `is_static`;
+   `has_feature` is not), `code.span` / `code.to_text()` (`macro/meta`), `@type_of(x)` (checker).  Left: reflection
+   (`T.fields`, `T.variants`, `kind_of`), `@caller_span`, `@This`, `@call`, `instance`, `vtable`, machine ops,
+   `@compile_error_at` outside a macro body (a region would take the same host call), `@compile_warning` at run
+   time (the answer carries no warning).  Types as values (`name_value` of a type-valued constant, builtin type
+   names, `==` on `type`: T0006 today) are the other half of `comptime if T == u8` and type-function bodies; so
+   are `comptime match` and `comptime for` / `inline for` (they unroll over `T.fields`).
 5. B0003 of a region's lowering is dropped in `Regions.evaluate_tree` (probe `sema/wire/fixtures/lowering.src`: the
    one in the region is still reported once, by the item's own lowering); deferred groups run unconditionally
    (`Reach` doc); closures at compile time need `type_of_decl` of a closure.  The borrow analyses (B0001) are not run
