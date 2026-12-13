@@ -24,10 +24,10 @@ Done (compiles, borrow- and stack-checked; `./x next check`):
 
 Left, in order (each is a named stop today):
 
-1. A test for the above crashes with SIGSEGV before `checked` returns when run through the `sema.queries.kit_test`
-   harness with `sema.wire.register` pieces (not isolated: the same source checks under `body.job.provide`
-   in `body/generic_test.charmi`); find the cause first, then write the work-count test (`square(7)`,
-   an overflow giving C0004).
+1. Done: `sema/wire/evaluate_test` (a call chain evaluating to 49, an overflow giving C0004, the work counted).  The
+   earlier SIGSEGV was `jobs`: a job box with a 16-aligned result (`u128`) put the record after the result; the
+   boxes are `@repr(c)` now (`jobs/wide_test`).  A Bug with no `Err` came from `.ok_or(ctx.bug(..))`, which
+   records its reason when evaluated (lint `eager-ok-or`).  A test engine registers `LayoutOf` for the host.
 2. `const_value` compute (wire): slot `Value` of a constant = `body(item)` run by `evaluate`; the other slots
    (`Default`, `Discriminant`, `AttrArg`, `Expr`) need a `body.job` entry that checks one expression node of an item
    in `Mode.Const`; type-valued constants go through `tyexpr`.
