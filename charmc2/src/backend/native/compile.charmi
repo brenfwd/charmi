@@ -1,0 +1,265 @@
+// backend.native.compile: one LIR function to machine code, through a target's `Machine`.
+//
+// Exports, each imported by name (`import backend.native.compile.compile`): `compile`,
+// `MachFunction`.
+//
+// The steps, each linear in the size of the function:
+// 1. Legalize: when the function has an instruction of an optional group the machine does not
+//    encode, it is rebuilt once with the expansions (`backend.native.legalize`).
+// 2. Lay out the slots: from the stack pointer up, the `out` area, then each slot at a multiple
+//    of its alignment, then the spill area (`backend.native.machine` describes the frame).
+// 3. Allocate and encode each block in layout order (`backend.native.alloc`).
+// 4. The shared epilogue, the stubs of the trap sites the body branches to (in site order), and
+//    the fix-up of every branch.
+// 5. The prologue, encoded last and placed first: relocations, unwind rows and line rows of the
+//    body move by its length.
+//
+// Everything is allocated in the job's arena (`ctx.alloc()`); the same function, target and
+// options give the same bytes.
+
+import backend.lir.builder.Builder
+import backend.lir.caps.Capabilities
+import backend.lir.function.Function
+import backend.lir.function.Symbol
+import backend.lir.inst.TrapId
+import backend.native.alloc.RegAlloc
+import backend.native.emit.Emit
+import backend.native.legalize
+import backend.native.machine.Frame
+import backend.native.machine.Machine
+import backend.native.sink.LineRow
+import backend.native.sink.Reloc
+import backend.native.sink.Sink
+import backend.native.sink.UnwindRow
+import backend.native.toy.Toy
+import backend.obj.testctx.TestCtx
+import base.ctx.Ctx
+import base.stop.Stop
+import std.testing
+import std.testing.expect
+
+/// The machine code of one function.
+pub const MachFunction = struct {
+    /// The bytes, prologue first.
+    pub code: List(u8),
+    /// The fields to patch, by offset into `code`.
+    pub relocs: List(Reloc),
+    /// The symbols the relocations name by `SymbolId`: the function's own table, then those
+    /// the legalizer added (the C library's `fma` and `fmaf`).
+    pub symbols: List(Symbol),
+    /// The code offset of each source position marker, in increasing offset.
+    pub lines: List(LineRow),
+    /// The changes of the unwind rule, in increasing offset.
+    pub unwind: List(UnwindRow),
+    /// The bytes from the canonical frame address down to the stack pointer of the body: what
+    /// the stack-bound check adds up.
+    pub frame_size: u32,
+    /// The offset of each slot from the canonical frame address (negative), for debug
+    /// information: a variable has it for its whole scope.
+    pub slots: List(i32),
+
+    /// A list of machine functions frees them with itself.
+    pub const DISPOSABLE: bool = true
+
+    /// Frees the lists.
+    pub fn deinit(self: MachFunction) void {
+        let MachFunction { code, relocs, symbols, lines, unwind, frame_size: _, slots } = self
+        code.deinit()
+        relocs.deinit()
+        symbols.deinit()
+        lines.deinit()
+        unwind.deinit()
+        slots.deinit()
+    }
+}
+
+/// The machine code of `f` on the machine `m`.
+pub fn compile(comptime M: Machine, ctx: &Ctx, f: &Function, m: &M) Stop!MachFunction {
+    legal_body(M, ctx, f, m)
+}
+
+// `compile`, whose machine type is checked where it is used: a constrained generic would be
+// checked once with `M` taken for a linear type, which no machine is.
+fn legal_body(comptime M: type, ctx: &Ctx, f: &Function, m: &M) Stop!MachFunction {
+    let caps = m.capabilities()
+    if not legalize.needed(f, caps) { return body(M, ctx, f, m) }
+    let legal = legalize.legalize(ctx, f, caps)?
+    let result = body(M, ctx, &legal, m)
+    legal.deinit()
+    result
+}
+
+// Steps 2 to 5 for a function the machine can encode as it is.
+fn body(comptime M: type, ctx: &Ctx, f: &Function, m: &M) Stop!MachFunction {
+    let alloc = ctx.alloc()
+    var e = Emit.init(alloc)
+    defer e.deinit()
+    e.start(f.block_ids().len)?
+    let stack_align = m.stack_align()
+    let (spill_base, align) = lay_out_slots(f, &mut e, stack_align)?
+    var ra = RegAlloc.init(alloc, m.registers(), f, spill_base)
+    defer ra.deinit()
+    ra.prepare(f)?
+    let blocks = f.block_ids()
+    var ends_in_ret = false
+    for index in 0..blocks.len {
+        let block = blocks.get(index) ?? break
+        e.next = blocks.get(index + 1)
+        e.sink.bind(e.block_label(block))
+        let run = f.block(block)
+        ra.block(M, m, ctx, &mut e, f, run, index == 0)?
+        if run.get(run.len - 1) is Some(last) { ends_in_ret = f.inst(last) is .Ret(_) }
+    }
+    let frame = Frame {
+        body_bytes: align_up(spill_base + ra.spill_top, align),
+        align,
+        saved: ra.saved(),
+        calls: ra.calls,
+        conv: f.conv,
+    }
+    tail(M, ctx, f, m, &mut e, &frame, ends_in_ret)?
+    assemble(M, ctx, f, m, &mut e, &frame)
+}
+
+// The offset of each slot from the stack pointer into `e`; where the spill area starts, and
+// the alignment the frame needs.
+fn lay_out_slots(f: &Function, e: &mut Emit, stack_align: u32) Stop!(u32, u32) {
+    var offset = f.out_bytes
+    var align = stack_align
+    for id in f.slot_ids().iter() {
+        let slot = f.slot(id) ?? continue
+        offset = align_up(offset, slot.align)
+        e.slots.push(offset.truncate(i32))?
+        offset += slot.size
+        if slot.align > align { align = slot.align }
+    }
+    Ok((align_up(offset, 8), align))
+}
+
+// Step 4: the epilogue, the trap stubs, the branch fix-ups.
+fn tail(
+    comptime M: type,
+    ctx: &Ctx,
+    f: &Function,
+    m: &M,
+    e: &mut Emit,
+    frame: &Frame,
+    ends_in_ret: bool,
+) Stop!void {
+    if e.epilogue is Some(_) or ends_in_ret {
+        let label = e.epilogue_label()?
+        e.sink.bind(label)
+        m.epilogue(&mut e.sink, frame)?
+    }
+    for index in 0..e.trap_labels.len() {
+        let label = *(e.trap_labels.get(index) ?? &None) ?? continue
+        let id = TrapId.try_from(index.truncate(u32)) ?? continue
+        let site = f.trap(id)
+            ?? return Err(ctx.bug("native: a branch to a trap site the function lacks"))
+        if site.length == 0 { return Err(ctx.bug("native: a trap site whose message length is 0")) }
+        e.sink.bind(label)
+        m.trap_stub(&mut e.sink, f, site)?
+    }
+    resolve(M, ctx, m, &mut e.sink)
+}
+
+// Hands every branch fix-up of `sink` to the machine with its target.
+fn resolve(comptime M: type, ctx: &Ctx, m: &M, sink: &mut Sink) Stop!void {
+    for fixup in sink.fixups.as_slice() {
+        let target = sink.bound(fixup.label)
+            ?? return Err(ctx.bug("native: a branch to a label never bound"))
+        if not m.patch(sink.code.as_mut_slice(), fixup, target) {
+            return Err(ctx.bug("native: a branch out of the range of its form"))
+        }
+    }
+    Ok()
+}
+
+// Step 5: the prologue in front of the body.
+fn assemble(
+    comptime M: type,
+    ctx: &Ctx,
+    f: &Function,
+    m: &M,
+    e: &mut Emit,
+    frame: &Frame,
+) Stop!MachFunction {
+    let alloc = ctx.alloc()
+    var head = Sink.init(alloc)
+    defer head.deinit()
+    let frame_size = m.prologue(&mut head, frame)?
+    resolve(M, ctx, m, &mut head)?
+    let shift = head.offset()
+    var code = List(u8).init_capacity(alloc, (shift + e.sink.offset()) as usize)?
+    errdefer code.deinit()
+    code.extend_from_slice(head.code.as_slice())?
+    code.extend_from_slice(e.sink.code.as_slice())?
+    var relocs = List(Reloc).init(alloc)
+    errdefer relocs.deinit()
+    relocs.extend_from_slice(head.relocs.as_slice())?
+    for r in e.sink.relocs.as_slice() {
+        relocs.push(Reloc { offset: r.offset + shift, kind: r.kind, to: r.to, addend: r.addend })?
+    }
+    var unwind = List(UnwindRow).init(alloc)
+    errdefer unwind.deinit()
+    unwind.extend_from_slice(head.unwind.as_slice())?
+    for row in e.sink.unwind.as_slice() {
+        unwind.push(UnwindRow { offset: row.offset + shift, change: row.change })?
+    }
+    var lines = List(LineRow).init(alloc)
+    errdefer lines.deinit()
+    for row in e.lines.as_slice() {
+        lines.push(LineRow { offset: row.offset + shift, pos: row.pos })?
+    }
+    var slots = List(i32).init(alloc)
+    errdefer slots.deinit()
+    for offset in e.slots.as_slice() { slots.push(offset - frame_size.truncate(i32))? }
+    var symbols = List(Symbol).init(alloc)
+    errdefer symbols.deinit()
+    for id in f.symbol_ids().iter() {
+        if f.symbol(id) is Some(symbol) { symbols.push(symbol)? }
+    }
+    Ok(MachFunction { code, relocs, symbols, lines, unwind, frame_size, slots })
+}
+
+fn align_up(value: u32, align: u32) u32 {
+    if align <= 1 { return value }
+    (value + align - 1) & ~(align - 1)
+}
+
+// A function that traps at a site whose message length was never filled in.
+fn trap_without_length(ctx: &Ctx) Stop!MachFunction {
+    var b = Builder.init(ctx, ctx.symbols.intern("unfilled")?, .Charmi, .I64)
+    let made = fill_trap(ctx, &mut b)
+    if made is Err(stop) {
+        b.discard()
+        return Err(stop)
+    }
+    let f = b.finish()?
+    defer f.deinit()
+    compile(Toy, ctx, &f, &Toy { caps: Capabilities.all() })
+}
+
+fn fill_trap(ctx: &Ctx, b: &mut Builder) Stop!void {
+    let message = b.symbol(ctx.symbols.intern("unfilled.message")?, .Program)?
+    let site = b.trap_site(message, 0)?
+    let entry = b.block()?
+    b.begin(entry)?
+    b.trap(site)
+}
+
+test "a trap site whose message length is 0 stops the compile as a bug" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let result = trap_without_length(&ctx)
+    let reason = ctx.finish()
+    match result {
+        Ok(machine) => {
+            machine.deinit()
+            return Err(testing.fail("the compile went through"))
+        },
+        Err(stop) => { expect stop == .Bug },
+    }
+    let stopped = reason ?? return Err(testing.fail("no reason recorded"))
+    testing.expect_eq([]u8, "native: a trap site whose message length is 0", stopped.what)?
+}

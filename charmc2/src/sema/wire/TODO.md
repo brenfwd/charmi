@@ -27,7 +27,7 @@ The one place that may import both the checker and lowering.  The directories be
 ## Invariants
 
 - No checking decision and no lowering decision is made here: this directory calls stages in order.
-- The `body` query never reports a diagnostic of checking (they are `checked`'s); lowering reports none.
+- The `body` query never reports a diagnostic of checking (they are `checked`'s); the one diagnostic lowering reports, B0003 (an operand read after a later operand of the same call writes it, 4.4), comes in `Lowered.diagnostics` and `body` reports it.
 - What the interpreter reads is read through the job's `Db`, so it is recorded on the query that asked.
 
 ## Acceptance

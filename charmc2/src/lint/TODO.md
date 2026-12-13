@@ -27,6 +27,17 @@ Every built-in rule in the documentation's tables, in its group.  The list and e
 reverse) is a question for the design owner, not a judgement call.
 `unused-import` suppresses itself for an import that already has a resolution error.
 
+Two rules beyond the documentation's tables, decided 2026-12-13, default level `warn`, on everywhere (std and
+compiler included; each lands only with every existing finding in the repository fixed, no baseline):
+- `magic-number` (syntactic): a numeric literal other than 0, 1, -1 and 2 in code, outside a named `const`'s
+  whole initializer, an enum discriminant, an array length in a type, an attribute argument and test code.
+  Help: name it with a `const`.  The exempt places are syntactic, stated in the rule's doc, never a file list.
+- `duplicate-code` (syntactic, across the files of a package): runs of about 60 or more equal tokens, the same
+  with identifiers and literals renamed, and blocks of 10 or more lines whose fingerprints overlap 80% or more;
+  repetitive structure (single-expression match arms, literal table rows) is excluded by a syntactic rule.
+  Help: extract the shared part.  `tools/` has the first version (`./x next lint`); this one replaces it.
+Add both to the documentation's rule tables with this lane.
+
 ## Acceptance
 
 - The built-in lint suite (`tests/fmt_builtin` and the lint cases the test inventory lists) passes: findings and

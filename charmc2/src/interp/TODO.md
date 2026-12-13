@@ -35,7 +35,8 @@ interpreter never calls into `sema/` directly.
   evaluation with its diagnostic.  Freezing copies the reachable memory into pool values and statics; a value
   that still points at freed memory, or a linear value left unconsumed, is the diagnostic the specification names.
 - The evaluation's **reads** (which declarations' bodies it entered, which files it embedded) for the
-  fingerprint of the query that asked.
+  fingerprint of the query that asked.  A failed evaluation reports its reads too: the fingerprint needs them
+  whether the query succeeded or not.
 
 ## Performance
 

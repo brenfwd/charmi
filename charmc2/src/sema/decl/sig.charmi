@@ -1,0 +1,449 @@
+// sema.decl.sig: the `signature` query, what a function's head says.
+//
+// Exports, each imported by name (`import sema.decl.sig.signature`): `signature`.
+//
+// It reads `item_head` of the function (and of the type that owns a method, through
+// `declared_type`), never its body.  The parameters' and the result's types are `sema/tyexpr`'s
+// (`type_of_syntax`); a type that names a compile-time parameter, or `Self` inside a type
+// function, is `None`, for `instance` to resolve.  The forms:
+//
+// - `!T`: `InferredSet`; the result is `E!T` where `E` is the function's inferred set, the
+//   nominal `ErrorSet` type whose declaration is the function;
+// - `impl fn(..) R`: `Impl`, the result `None` (the body's closure type);
+// - no result: `void`.
+//
+// `extern "c" fn` (a definition) and a function of an `extern "c" { .. }` block use the C
+// convention; the second is `extern`.  A function is a macro when a parameter or its result is
+// code (`Tokens`, `Ast(K)`).
+//
+// Diagnostics, all at the function or its parameters (positions relative to the function):
+// the attributes of the function and of each parameter (`sema.decl.attrs`); `@release` on what is
+// not a method taking `self: Self` (L0205); `@export` on a function that is not `pub` (T0001);
+// `@noescape` on a parameter whose type holds no reference (T0706, for the scalar types); a
+// `@recursive` function whose result is not an error union (T0707); a
+// default on a variadic parameter or on a parameter of an `extern` function, or a parameter
+// without a default after one with a default (T0506); a `comptime` parameter may have one (3).
+
+import base.decl.DeclId
+import base.stop.Stop
+import base.sym.SELF_TYPE
+import base.sym.SELF_VALUE
+import base.sym.Sym
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.message_of
+import sema.builtin.attributes.Place
+import sema.decl.attrs.Spot
+import sema.decl.attrs.check_attrs
+import sema.decl.standin.Site
+import sema.decl.standin.Typed
+import sema.decl.standin.declared_type
+import sema.decl.standin.type_of_syntax
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.queries.item_head.ItemHead
+import sema.queries.key.DeclKey
+import sema.queries.signature.FnSig
+import sema.queries.signature.Param
+import sema.queries.signature.ResultForm
+import sema.query.db.Db
+import std.str.fmt
+import syntax.tree.Node
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.ParamView
+import types.key.CallConv
+import types.key.ERROR
+import types.key.NominalKey
+import types.key.SELF
+import types.key.TypeId
+import types.key.VOID
+
+/// The head of the function `key`.
+pub fn signature(db: &Db(Host), key: &DeclKey) Stop!FnSig {
+    _ = db.get(ItemHead, *key)?
+    let host = db.host()
+    let ctx = db.ctx()
+    let Some(written) = Written.find(db, key.id)? else {
+        return Err(ctx.unimplemented("the signature of a derived member"))
+    }
+    let Some(view) = FnView.from(written.syn(), written.view.core) else {
+        return Err(ctx.bug("sema.decl.sig: the signature of a declaration that is no function"))
+    }
+    if view.is_family() { return Err(ctx.unimplemented("the methods of a method family")) }
+    var out = Buf.for_decl(ctx.alloc(), host.decls.fingerprint(key.id))
+    let made = head(db, &written, &view, &mut out)
+    db.report(out)?
+    made
+}
+
+// What a function's head says, its problems in `out`.
+fn head(db: &Db(Host), written: &Written, view: &FnView, out: &mut Buf) Stop!FnSig {
+    let syn = written.syn()
+    let place = place_of(written, view)
+    let name = if view.name() is Some(tok) { syn.token_text(tok) } else { "" }
+    let said = check_attrs(db, written, out, written.view.attrs(), Spot { place, name })?
+    let site = site_of(db, written, view)?
+    let params = params_of(db, written, view, &site, out)?
+    if said.release { check_release(db, written, params, out) }
+    check_export(db, written, view, out)
+    let (result, form) = result_of(db, written, view, &site, out)?
+    if said.recursive is Some(attr) { check_recursive_result(db, written, view, attr, result, out) }
+    let is_extern = place == .ExternFn
+    let conv: CallConv = if is_extern or view.abi() is Some(_) { .C } else { .Charmi }
+    let variadic = if view.params() is Some(list) { list.is_variadic() } else { false }
+    Ok(FnSig {
+        params,
+        result,
+        form,
+        conv,
+        variadic,
+        is_macro: takes_code(db, params, result),
+        is_extern,
+        is_unsafe: view.is_unsafe(),
+        has_body: view.body() is Some(_),
+    })
+}
+
+// Where the function stands, for its attributes.
+fn place_of(written: &Written, view: &FnView) Place {
+    if written.record().kind == .ExternFn { return .ExternFn }
+    if view.body() is None { return .BodylessFn }
+    if view.abi() is Some(_) { .ExternFnDefinition } else { .Fn }
+}
+
+// The site of the function's types: its module, its compile-time parameters, and `Self` when it
+// is a member of a type.  Inside a type function `Self` is the instance's type, so it is generic.
+fn site_of(db: &Db(Host), written: &Written, view: &FnView) Stop!Site {
+    let host = db.host()
+    let syn = written.syn()
+    var generics = List(Sym).init(db.ctx().alloc())
+    errdefer generics.deinit()
+    if view.params() is Some(list) {
+        var each = list.iter()
+        while each.next() is Some(node) {
+            let Some(param) = ParamView.from(syn, Decl.from(syn, node).core) else { continue }
+            if param.is_comptime() {
+                generics.push(host.symbols.intern(syn.token_text(param.name()))?)?
+            }
+        }
+    }
+    var self_type: ?TypeId = None
+    if written.record().body is Some(_) {
+        let owner = host.decls.parent(written.decl)
+            ?? return Err(db.ctx().bug("a member without an owner"))
+        self_type = declared_type(db, owner)?
+        if self_type is Some(ty) and is_interface(db, ty) { self_type = Some(SELF) }
+        if self_type is None { generics.push(SELF_TYPE)? }
+    }
+    Ok(Site {
+        syntax: &written.source,
+        module: written.module,
+        self_type,
+        generics: generics.leak(),
+        env: .Decl(written.decl),
+        uses: None,
+    })
+}
+
+// True for an interface type: in its members `Self` is the satisfying type, `types.key.SELF`.
+fn is_interface(db: &Db(Host), ty: TypeId) bool {
+    if db.host().pool.type_key(ty) is .Nominal(key) and key.kind == .Interface { return true }
+    false
+}
+
+// The parameters, in session memory.
+fn params_of(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    site: &Site,
+    out: &mut Buf,
+) Stop![]Param {
+    var params = List(Param).init(db.keep())
+    errdefer params.deinit()
+    let Some(list) = view.params() else { return Ok(params.leak()) }
+    let syn = written.syn()
+    var first_default: ?Node = None
+    var each = list.iter()
+    while each.next() is Some(node) {
+        let decl = Decl.from(syn, node)
+        let Some(param) = ParamView.from(syn, decl.core) else { continue }
+        let text = syn.token_text(param.name())
+        let said = check_attrs(db, written, out, decl.attrs(), Spot { place: .Param, name: text })?
+        let ty = param_type(db, site, &param, out)?
+        if said.promise is Some(at) and said.noescape {
+            check_holds_reference(db, written, &param, ty, at, out)
+        }
+        check_default(db, written, view, &param, &mut first_default, out)
+        let name: ?Sym = if text == "_" { None } else { Some(db.host().symbols.intern(text)?) }
+        params.push(Param {
+            name,
+            ty,
+            is_comptime: param.is_comptime(),
+            escape: if said.noescape { .Never } else { .May },
+            has_default: param.default() is Some(_),
+        })?
+    }
+    Ok(params.leak())
+}
+
+// A parameter's type; `None` when it depends on a compile-time parameter.
+fn param_type(db: &Db(Host), site: &Site, param: &ParamView, out: &mut Buf) Stop!?TypeId {
+    let Some(node) = param.ty() else { return Ok(Some(ERROR)) }
+    Ok(known(type_of_syntax(db, site, node, out)?))
+}
+
+fn known(typed: Typed) ?TypeId {
+    match typed {
+        .Known(ty) => Some(ty),
+        .Generic => None,
+    }
+}
+
+// T0506 for a default where none may be, and for a parameter without one after one with one.
+fn check_default(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    param: &ParamView,
+    first: &mut ?Node,
+    out: &mut Buf,
+) void {
+    let alloc = db.ctx().alloc()
+    let Some(value) = param.default() else {
+        if *first is Some(earlier) {
+            var b = Builder.init(
+                alloc,
+                Code.DefaultNotAllowed,
+                written.at_token(param.name()),
+                "needs a default",
+                "a parameter without a default follows one with a default",
+            )
+            b.label(written.at(earlier), "the first default")
+            b.help(
+                "a call can leave out only trailing arguments: move the defaulted parameters last, or give this one a default too",
+            )
+            out.report(b.finish())
+        }
+        return
+    }
+    if *first is None { *first = Some(value) }
+    let why: ?[]u8 = if param.is_rest() {
+        Some("a variadic parameter")
+    } else if written.record().kind == .ExternFn or view.abi() is Some(_) {
+        Some("a parameter of an `extern` function")
+    } else {
+        None
+    }
+    let Some(what) = why else { return }
+    let message = message_of(alloc, fmt("{} cannot have a default", what).to_string(alloc))
+    var b = Builder.init(
+        alloc,
+        Code.DefaultNotAllowed,
+        written.at(value),
+        "a default where none is allowed",
+        message,
+    )
+    b.help("remove `= ...`: only a plain parameter of a Charmi function may leave its argument out")
+    out.report(b.finish())
+}
+
+// T0706: `@noescape` on a parameter of a scalar type, which holds no reference.
+fn check_holds_reference(
+    db: &Db(Host),
+    written: &Written,
+    param: &ParamView,
+    ty: ?TypeId,
+    at: Node,
+    out: &mut Buf,
+) void {
+    let Some(ty) = ty else { return }
+    let scalar = match db.host().pool.type_key(ty) {
+        .Bool | .Void | .Never | .Int(_) | .Float(_) | .ComptimeInt | .ComptimeFloat => true,
+        _ => false,
+    }
+    if not scalar { return }
+    let syn = written.syn()
+    let alloc = db.ctx().alloc()
+    let Some(ty_node) = param.ty() else { return }
+    let span = syn.span(ty_node)
+    let written_ty = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    let name = syn.token_text(param.name())
+    let message = message_of(
+        alloc,
+        fmt(
+            "`@noescape` applies to parameters that can hold a reference; `{}: {}` holds none",
+            name,
+            written_ty,
+        ).to_string(alloc),
+    )
+    var b = Builder.init(
+        alloc,
+        Code.MalformedNoescape,
+        written.at(at),
+        "nothing to borrow",
+        message,
+    )
+    b.help(
+        "remove it: only a reference, a slice, a `dyn` view or a value holding one can be kept borrowed (spec 4.4)",
+    )
+    out.report(b.finish())
+}
+
+// L0205: `@release` on a function that is not a method taking only `self: Self`.
+fn check_release(db: &Db(Host), written: &Written, params: []Param, out: &mut Buf) void {
+    let Some(node) = release_node(written) else { return }
+    let alloc = db.ctx().alloc()
+    if written.record().body is None {
+        var b = Builder.init(
+            alloc,
+            Code.DeferLetNoRelease,
+            written.at(node),
+            "not a method",
+            "`@release` goes on a method `fn name(self: Self)` of a type, not here",
+        )
+        b.help("move `@release` onto the type's release method; `defer let x = ..` then calls it")
+        out.report(b.finish())
+        return
+    }
+    if takes_self_only(db, written, params) { return }
+    var b = Builder.init(
+        alloc,
+        Code.DeferLetNoRelease,
+        written.at(node),
+        "not such a method",
+        "`@release` goes on a method that takes only `self: Self`",
+    )
+    b.help(
+        "mark the method that releases a value, `@release fn close(self: Self) void { .. }`; `defer let x = e` calls it at every exit",
+    )
+    out.report(b.finish())
+}
+
+// True for the parameters `(self: Self)` of a method of a declared type.
+fn takes_self_only(db: &Db(Host), written: &Written, params: []Param) bool {
+    if params.len != 1 { return false }
+    let param = params[0]
+    if param.name != Some(SELF_VALUE) { return false }
+    let Some(owner) = db.host().decls.parent(written.decl) else { return false }
+    let Ok(self_type) = declared_type(db, owner) else { return false }
+    self_type is Some(_) and param.ty == self_type
+}
+
+// The `@release` attribute of the function.
+fn release_node(written: &Written) ?Node {
+    var attrs = written.view.attrs()
+    while attrs.next() is Some(view) { if view.name() == "@release" { return Some(view.node) } }
+    None
+}
+
+// T0001: `@export` on a function that is not `pub`.
+fn check_export(db: &Db(Host), written: &Written, view: &FnView, out: &mut Buf) void {
+    var attrs = written.view.attrs()
+    var exported = false
+    while attrs.next() is Some(attr) { if attr.name() == "@export" { exported = true } }
+    if not exported or written.view.vis() is Some(_) { return }
+    let Some(tok) = view.name() else { return }
+    let syn = written.syn()
+    let alloc = db.ctx().alloc()
+    let message = message_of(
+        alloc,
+        fmt("`{}` cannot be exported: it is not `pub`", syn.token_text(tok)).to_string(alloc),
+    )
+    var b = Builder.init(
+        alloc,
+        Code.TypeMismatch,
+        written.at_token(tok),
+        "cannot be exported",
+        message,
+    )
+    b.help(
+        "`@export(\"sym\")` applies to a safe, non-generic `pub fn` with an FFI-safe signature (spec 7.2)",
+    )
+    out.report(b.finish())
+}
+
+// The result type and its form.
+fn result_of(db: &Db(Host), written: &Written, view: &FnView, site: &Site, out: &mut Buf) Stop!(
+    ?TypeId,
+    ResultForm,
+) {
+    let syn = written.syn()
+    let Some(node) = view.result() else { return Ok((Some(VOID), .Plain)) }
+    match syn.kind(node) {
+        .Impl => return Ok((None, .Impl)),
+        .ErrUnion => {
+            if syn.child(node, 0) is None {
+                let Some(ok_node) = syn.child(node, 1) else {
+                    return Ok((Some(ERROR), .InferredSet))
+                }
+                let Some(ok) = known(type_of_syntax(db, site, ok_node, out)?) else {
+                    return Ok((None, .InferredSet))
+                }
+                return Ok((Some(inferred(db, written.decl, ok)?), .InferredSet))
+            }
+        },
+        _ => {},
+    }
+    Ok((known(type_of_syntax(db, site, node, out)?), .Plain))
+}
+
+// T0707: a `@recursive` function whose result is not an error union (its depth cap fails with
+// `StackExhausted`).
+fn check_recursive_result(
+    db: &Db(Host),
+    written: &Written,
+    view: &FnView,
+    attr: Node,
+    result: ?TypeId,
+    out: &mut Buf,
+) void {
+    let Some(ty) = result else { return }
+    if ty == ERROR or db.host().pool.type_key(ty) is .ErrorUnion(_) { return }
+    let syn = written.syn()
+    let (at, spelled) = match view.result() {
+        Some(node) => {
+            let span = syn.span(node)
+            (written.at(node), syn.bytes.slice(span.lo as usize, span.hi as usize) ?? "")
+        },
+        None => (written.at(written.view.core), "void"),
+    }
+    let alloc = db.ctx().alloc()
+    let message = message_of(
+        alloc,
+        fmt("a `@recursive` function must return an error union, not `{}`", spelled).to_string(
+            alloc,
+        ),
+    )
+    var b = Builder.init(alloc, Code.InvalidRecursive, at, "not an error union", message)
+    b.label(written.at(attr), "`@recursive` here")
+    b.note("when the stack check fails, the function returns `error.StackExhausted`")
+    b.help(
+        "return `!T` (the error set then holds `StackExhausted`), or `E!T` where the enum `E` has a variant `StackExhausted`",
+    )
+    out.report(b.finish())
+}
+
+// `E!ok` where `E` is the inferred error set of `function`.
+fn inferred(db: &Db(Host), function: DeclId, ok: TypeId) Stop!TypeId {
+    let host = db.host()
+    if ok == ERROR { return Ok(ERROR) }
+    let set = host.pool.intern_type(db.ctx(), host.decls, .Nominal(NominalKey {
+        kind: .ErrorSet,
+        decl: function,
+        args: &[]
+    }))?
+    host.pool.error_union(set, ok)
+}
+
+// True when a parameter or the result is code: the function is a macro.
+fn takes_code(db: &Db(Host), params: []Param, result: ?TypeId) bool {
+    let pool = db.host().pool
+    for param in params {
+        if param.ty is Some(ty) and pool.type_key(ty) is .Code(_) { return true }
+    }
+    if result is Some(ty) and pool.type_key(ty) is .Code(_) { return true }
+    false
+}
