@@ -41,6 +41,9 @@ pub const Sample = enum {
         }
     }
 
+    /// True when this directory writes the sample's format yet.
+    pub fn written(self: &Sample) bool { *self != .A64MachO }
+
     /// The sample's name in fixture file names.
     pub fn name(self: &Sample) []u8 {
         match *self {
@@ -68,6 +71,7 @@ pub fn sample(ctx: &Ctx, b: &mut ObjectBuilder, which: Sample) Stop!void {
 const Common = struct {
     counter: SymbolId,
     slot: SymbolId,
+    buffer: SymbolId,
     tls: SymbolId,
     puts: SymbolId,
 }
@@ -89,7 +93,7 @@ fn data_part(ctx: &Ctx, b: &mut ObjectBuilder) Stop!Common {
     let counter_at = b.append(ctx, .Data, &[7u8, 0, 0, 0], 4)?
     let counter = defined(ctx, b, "counter", .Data, counter_at, 4, .Object)?
     let zero_at = b.reserve(ctx, .Zero, 64, 16)?
-    _ = defined(ctx, b, "buffer", .Zero, zero_at, 64, .Object)?
+    let buffer = defined(ctx, b, "buffer", .Zero, zero_at, 64, .Object)?
     let tdata_at = b.append(ctx, .ThreadData, &[1u8, 0, 0, 0, 0, 0, 0, 0], 8)?
     let tls = defined(ctx, b, "tls_value", .ThreadData, tdata_at, 8, .ThreadLocal)?
     let tbss_at = b.reserve(ctx, .ThreadZero, 16, 8)?
@@ -99,19 +103,21 @@ fn data_part(ctx: &Ctx, b: &mut ObjectBuilder) Stop!Common {
     b.add_reloc(ctx, .Data, RelocAt { offset: weak_at, kind: .Abs64, to: .Symbol(weak) })?
     debug_part(ctx, b)?
     let puts = b.add_symbol(ctx, SymbolDef { name: "puts", kind: .Function })?
-    Ok(Common { counter, slot, tls, puts })
+    Ok(Common { counter, slot, buffer, tls, puts })
 }
 
+// A DWARF 5 compilation unit with no entries (DWARF 5, 7.5.1.1): its abbreviation offset is the
+// 32-bit absolute relocation against a section.  `.debug_str` holds strings nothing reads.
 fn debug_part(ctx: &Ctx, b: &mut ObjectBuilder) Stop!void {
     _ = b.append(ctx, .DebugStr, "charmi\0main\0", 1)?
-    let info = b.append(ctx, .DebugInfo, &([0u8] ** 8), 1)?
+    _ = b.append(ctx, .DebugAbbrev, &[0u8], 1)?
+    // unit length 9, version 5, DW_UT_compile, 8-byte addresses, the abbreviation offset, a null entry
+    let unit = b.append(ctx, .DebugInfo, &[9u8, 0, 0, 0, 5, 0, 1, 8, 0, 0, 0, 0, 0], 1)?
     b.add_reloc(ctx, .DebugInfo, RelocAt {
-        offset: info,
+        offset: unit + 8,
         kind: .Abs32,
-        to: .Section(.DebugStr),
-        addend: 7
-    })?
-    Ok()
+        to: .Section(.DebugAbbrev)
+    })
 }
 
 fn defined(
@@ -195,17 +201,84 @@ fn x86_code(ctx: &Ctx, b: &mut ObjectBuilder, c: &Common) Stop!void {
         binding: .Local,
         kind: .Function,
     })?
-    eh_frame(ctx, b)
+    eh_frame(ctx, b, &X86_CIE, 6)
 }
 
-// A data field pc-relative to the code, as in `.eh_frame`.
-fn eh_frame(ctx: &Ctx, b: &mut ObjectBuilder) Stop!void {
-    let at = b.append(ctx, .EhFrame, &([0u8] ** 8), 8)?
-    b.add_reloc(ctx, .EhFrame, RelocAt { offset: at, kind: .Pc32, to: .Section(.Code) })
+// The common information entry of `.eh_frame` (System V AMD64 psABI 3.7; the LSB's "Exception
+// Frames"): version 1, augmentation "zR", code alignment 1, data alignment -8, the return address
+// register, then pointers encoded pc-relative 4-byte (0x1b) and the call frame instructions that
+// hold at a function's entry, padded with DW_CFA_nop to 24 bytes.
+const X86_CIE: [24]u8 = [
+    0x14,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    b'z',
+    b'R',
+    0,
+    1,
+    0x78,
+    16,
+    1,
+    0x1b,
+    0x0c,
+    7,
+    8,           // DW_CFA_def_cfa rsp, 8
+    0x90,
+    1,        // DW_CFA_offset rip, cfa - 8
+    0,
+    0,
+]
+const A64_CIE: [24]u8 = [
+    0x14,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    b'z',
+    b'R',
+    0,
+    1,
+    0x78,
+    30,
+    1,
+    0x1b,
+    0x0c,
+    31,
+    0,            // DW_CFA_def_cfa sp, 0
+    0,
+    0,
+    0,
+    0,
+]
+
+// One frame description entry for `main`, whose first field after the CIE pointer is the
+// pc-relative address of the code: the 32-bit pc-relative data relocation.
+fn eh_frame(ctx: &Ctx, b: &mut ObjectBuilder, cie: &[24]u8, main_size: u8) Stop!void {
+    _ = b.append(ctx, .EhFrame, cie, 8)?
+    let fde = b.append(ctx, .EhFrame, &[0x14u8, 0, 0, 0, 0x1c, 0, 0, 0], 1)?
+    let pc_begin = b.append(
+        ctx,
+        .EhFrame,
+        &[0u8, 0, 0, 0, main_size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        1,
+    )?
+    b.add_reloc(ctx, .EhFrame, RelocAt { offset: pc_begin, kind: .Pc32, to: .Section(.Code) })?
+    _ = fde
+    Ok()
 }
 
 // What an AArch64 sample instruction refers to.
-const Ref = enum { Puts, Counter, Slot, Tls, Main }
+const Ref = enum { Puts, Counter, Slot, Buffer, Tls, Main }
 
 // One AArch64 instruction with its immediate zero, and its relocation.
 const A64Site = struct {
@@ -224,7 +297,7 @@ const A64_SITES: [11]A64Site = [
     A64Site { word: 0x7940_0000, kind: .A64Ldst16Lo12, to: .Counter },  // ldrh w0, [x0]
     A64Site { word: 0xb940_0000, kind: .A64Ldst32Lo12, to: .Counter },  // ldr w0, [x0]
     A64Site { word: 0xf940_0000, kind: .A64Ldst64Lo12, to: .Slot },  // ldr x0, [x0]
-    A64Site { word: 0x3dc0_0000, kind: .A64Ldst128Lo12, to: .Slot },  // ldr q0, [x0]
+    A64Site { word: 0x3dc0_0000, kind: .A64Ldst128Lo12, to: .Buffer },  // ldr q0, [x0]
     A64Site { word: 0x9000_0000, kind: .A64GotPage21, to: .Puts },  // adrp x0
     A64Site { word: 0xf940_0000, kind: .A64GotLo12, to: .Puts },  // ldr x0, [x0]
     A64Site { word: 0x1400_0000, kind: .A64Jump26, to: .Main },  // b main
@@ -256,6 +329,7 @@ fn a64_emit(
             .Puts => c.puts,
             .Counter => c.counter,
             .Slot => c.slot,
+            .Buffer => c.buffer,
             .Tls => c.tls,
             .Main => main,
         }
@@ -277,6 +351,7 @@ fn a64_code(ctx: &Ctx, b: &mut ObjectBuilder, c: &Common, macho: bool) Stop!void
     let helper_at = b.section_size(.Code)
     a64_emit(ctx, b, c, main, &A64_SITES)?
     a64_emit(ctx, b, c, main, if macho { &A64_MACHO_TLS } else { &A64_ELF_TLS })?
+    if not macho { eh_frame(ctx, b, &A64_CIE, 8)? }
     _ = b.append(ctx, .Code, &math.to_le_bytes(u32, A64_RET), 4)?
     let size = b.section_size(.Code) - helper_at
     _ = b.add_symbol(ctx, SymbolDef {

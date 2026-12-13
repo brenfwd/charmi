@@ -1,0 +1,255 @@
+// backend.obj.external_test: independent tools accept the written objects, and they link and run.
+//
+// Every sample is written and given to LLVM's `llvm-objdump` (section headers, symbols,
+// relocations, disassembly), whose listing must match `fixtures/NAME.objdump` with nothing on
+// its standard error; a mismatch prints the new listing between marker lines, so a deliberate
+// change is a copy.  The ELF samples are linked by `ld.lld`: the x86-64 one statically against
+// LLVM-libc's start-up objects and libraries, and run (its `main` returns `EXIT_STATUS`); the
+// AArch64 one with undefined symbols allowed, which checks every relocation without a C library
+// for that architecture.  A tool that cannot be found skips its part with a message.
+//
+// Where the tools come from: `$CHARMI_LLVM_OBJDUMP` and `$CHARMI_LLD`, else the LLVM 22 release
+// pin that `tools/llvm_config.py` names (`~/.local/opt/llvm-22/bin`, `/usr/lib/llvm-22/bin`), else
+// `PATH` (the listing is recorded with the pin's `llvm-objdump`).  LLVM-libc: `$CHARMI_LLVM_LIBC`,
+// else the newest complete x86-64 entry of the cache `tools/llvm_libc_build.py` fills
+// (`$CHARMI_LLVM_LIBC_CACHE`, else `$XDG_CACHE_HOME/charmc/llvm-libc`, else
+// `~/.cache/charmc/llvm-libc`).
+
+import backend.obj.builder.ObjectBuilder
+import backend.obj.samples.EXIT_STATUS
+import backend.obj.samples.SAMPLES
+import backend.obj.samples.Sample
+import backend.obj.samples.sample
+import backend.obj.testctx.TestCtx
+import backend.obj.write.write_object
+import base.ctx.Ctx
+import base.stop.Stop
+import std.fs.TempDir
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.str
+import std.testing
+import targets.target.Target
+
+const FIXTURES = @embed_dir("fixtures")
+
+// The release pin's directories, below `$HOME` or absolute.
+const PIN_HOME_BIN: []u8 = "/.local/opt/llvm-22/bin/"
+const PIN_SYSTEM_BIN: []u8 = "/usr/lib/llvm-22/bin/"
+
+/// The path of tool `name`: `$variable`, the release pin, then `PATH`, in the order `pin_first` says.
+fn find_tool(
+    env: &Env,
+    alloc: Allocator,
+    variable: []u8,
+    name: []u8,
+    pin_first: bool,
+) AllocError!?List(u8) {
+    let vars = env.vars()
+    if vars.get(variable) is Some(v) and v.len > 0 {
+        return Ok(Some(List(u8).from_slice(alloc, v)?))
+    }
+    if pin_first {
+        if find_in_pin(env, alloc, name)? is Some(p) { return Ok(Some(p)) }
+        return find_in_path(env, alloc, name)
+    }
+    if find_in_path(env, alloc, name)? is Some(p) { return Ok(Some(p)) }
+    find_in_pin(env, alloc, name)
+}
+
+fn find_in_pin(env: &Env, alloc: Allocator, name: []u8) AllocError!?List(u8) {
+    let home = env.vars().get("HOME") ?? ""
+    if home.len > 0 {
+        if existing(env, alloc, &[home, PIN_HOME_BIN, name])? is Some(p) { return Ok(Some(p)) }
+    }
+    existing(env, alloc, &[PIN_SYSTEM_BIN, name])
+}
+
+fn find_in_path(env: &Env, alloc: Allocator, name: []u8) AllocError!?List(u8) {
+    let path = env.vars().get("PATH") ?? ""
+    for dir in str.split(path, b':') {
+        if dir.len == 0 { continue }
+        if existing(env, alloc, &[dir, "/", name])? is Some(p) { return Ok(Some(p)) }
+    }
+    Ok(None)
+}
+
+// The concatenation of `parts`, when a file is there.
+fn existing(env: &Env, alloc: Allocator, parts: [][]u8) AllocError!?List(u8) {
+    let p = joined(alloc, parts)?
+    if env.fs().exists(p.as_slice()) { return Ok(Some(p)) }
+    p.deinit()
+    Ok(None)
+}
+
+/// LLVM-libc's `lib` directory for x86-64, when one is installed.
+fn find_libc(env: &Env, alloc: Allocator) !?List(u8) {
+    let vars = env.vars()
+    if vars.get("CHARMI_LLVM_LIBC") is Some(v) and v.len > 0 {
+        return Ok(existing(env, alloc, &[v, "/lib"])?)
+    }
+    var cache = List(u8).init(alloc)
+    defer cache.deinit()
+    if vars.get("CHARMI_LLVM_LIBC_CACHE") is Some(v) and v.len > 0 {
+        cache.extend_from_slice(v)?
+    } else if vars.get("XDG_CACHE_HOME") is Some(v) and v.len > 0 {
+        cache.extend_from_slice(v)?
+        cache.extend_from_slice("/charmc/llvm-libc")?
+    } else {
+        cache.extend_from_slice(vars.get("HOME") ?? "")?
+        cache.extend_from_slice("/.cache/charmc/llvm-libc")?
+    }
+    newest_entry(env, alloc, cache.as_slice())
+}
+
+// The last x86-64 entry of the cache with start-up objects, by name: LLVM-libc's entries are
+// `LABEL-x86_64-HASH`, beside entries of other libraries built against it.
+fn newest_entry(env: &Env, alloc: Allocator, cache: []u8) !?List(u8) {
+    var dir = env.fs().read_dir(cache).ok() ?? return Ok(None)
+    defer var best = List(u8).init(alloc)
+    errdefer dir.close()
+    while dir.next()? is Some(entry) {
+        let name = entry.name()
+        if mem.index_of_slice(u8, name, "-x86_64-") is None or best.as_slice() >= name { continue }
+        let complete = existing(env, alloc, &[cache, "/", name, "/lib/crt1.o"])? ?? continue
+        complete.deinit()
+        best.clear()
+        best.extend_from_slice(name)?
+    }
+    dir.close()?
+    if best.len() == 0 { return Ok(None) }
+    Ok(existing(env, alloc, &[cache, "/", best.as_slice(), "/lib"])?)
+}
+
+// The bytes of sample `which`, written in its target's format.
+fn sample_bytes(alloc: Allocator, which: Sample) !List(u8) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let r = write_sample(&ctx, alloc, which)
+    TestCtx.result(List(u8), ctx, r)
+}
+
+fn write_sample(ctx: &Ctx, alloc: Allocator, which: Sample) Stop!List(u8) {
+    let target = Target.init(which.platform())
+    defer var b = ObjectBuilder.init(alloc)
+    sample(ctx, &mut b, which)?
+    write_object(ctx, alloc, &b, &target)
+}
+
+// Writes `name.o` into `dir` and returns its path.
+fn put_object(env: &Env, alloc: Allocator, dir: &TempDir, which: Sample) !List(u8) {
+    defer let bytes = sample_bytes(alloc, which)?
+    let path = joined(alloc, &[which.name(), ".o"])?
+    errdefer path.deinit()
+    let full = dir.join(alloc, path.as_slice())?
+    defer full.deinit()
+    env.fs().write_file(full.as_slice(), bytes.as_slice())?
+    Ok(path)
+}
+
+fn joined(alloc: Allocator, parts: [][]u8) AllocError!List(u8) {
+    var p = List(u8).init(alloc)
+    errdefer p.deinit()
+    for part in parts { p.extend_from_slice(part)? }
+    Ok(p)
+}
+
+// Runs `argv` in `dir`; its output.  A tool that writes to its standard error fails the test.
+fn run_quietly(env: &Env, alloc: Allocator, dir: &TempDir, argv: [][]u8) !List(u8) {
+    let root = dir.join(alloc, "")?
+    defer root.deinit()
+    var cmd = Command.init(argv)
+    cmd.cwd = Some(root.as_slice())
+    defer let out = env.spawner().output(alloc, &cmd)?
+    if not out.status.success() or out.stderr.len() > 0 {
+        env.eprintln("{} failed: {:?}\n{}", argv.get(0) ?? &"", out.status, out.stderr.as_slice())
+        return Err(testing.fail("a tool refused a written object"))
+    }
+    Ok(List(u8).from_slice(alloc, out.stdout.as_slice())?)
+}
+
+test "llvm-objdump lists every sample as recorded" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let tool = find_tool(env, alloc, "CHARMI_LLVM_OBJDUMP", "llvm-objdump", true)?
+        ?? return testing.skip("no llvm-objdump: set $CHARMI_LLVM_OBJDUMP")
+    defer tool.deinit()
+    var failed: usize = 0
+    for which in SAMPLES {
+        if not which.written() { continue }
+        let obj = put_object(env, alloc, &dir, which)?
+        defer obj.deinit()
+        let argv = [
+            tool.as_slice(),
+            "--section-headers",
+            "--syms",
+            "--reloc",
+            "--disassemble",
+            obj.as_slice(),
+        ]
+        let got = run_quietly(env, alloc, &dir, &argv)?
+        defer got.deinit()
+        let want_name = joined(alloc, &[which.name(), ".objdump"])?
+        defer want_name.deinit()
+        if got.as_slice() != (FIXTURES.get(want_name.as_slice()) ?? "") {
+            failed += 1
+            env.eprintln("=== {}\n{}=== end", want_name.as_slice(), got.as_slice())
+        }
+    }
+    testing.expect_eq(0usize, failed)?
+}
+
+test "the x86-64 sample links against LLVM-libc and runs" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let lld = find_tool(env, alloc, "CHARMI_LLD", "ld.lld", false)?
+        ?? return testing.skip("no ld.lld: set $CHARMI_LLD")
+    defer lld.deinit()
+    let lib = find_libc(env, alloc)?
+        ?? return testing.skip("no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC")
+    defer lib.deinit()
+    let obj = put_object(env, alloc, &dir, .X86Elf)?
+    defer obj.deinit()
+    let l = lib.as_slice()
+    defer let crt1 = joined(alloc, &[l, "/crt1.o"])?
+    defer let crti = joined(alloc, &[l, "/crti.o"])?
+    defer let crtn = joined(alloc, &[l, "/crtn.o"])?
+    defer let libc = joined(alloc, &[l, "/libc.a"])?
+    defer let builtins = joined(alloc, &[l, "/libclang_rt.builtins-x86_64.a"])?
+    let argv = [
+        lld.as_slice(),
+        "-static",
+        "-o",
+        "sample.exe",
+        crt1.as_slice(),
+        crti.as_slice(),
+        obj.as_slice(),
+        libc.as_slice(),
+        builtins.as_slice(),
+        crtn.as_slice(),
+    ]
+    defer let linked = run_quietly(env, alloc, &dir, &argv)?
+    let root = dir.join(alloc, "sample.exe")?
+    defer root.deinit()
+    let status = env.spawner().status(alloc, &Command.init(&[root.as_slice()]))?
+    testing.expect(status == ExitStatus.Exited(EXIT_STATUS))?
+}
+
+test "ld.lld resolves every relocation of the AArch64 ELF sample" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let lld = find_tool(env, alloc, "CHARMI_LLD", "ld.lld", false)?
+        ?? return testing.skip("no ld.lld: set $CHARMI_LLD")
+    defer lld.deinit()
+    let obj = put_object(env, alloc, &dir, .A64Elf)?
+    defer obj.deinit()
+    let argv = [
+        lld.as_slice(),
+        "-static",
+        "-e",
+        "main",
+        "--unresolved-symbols=ignore-all",
+        "-o",
+        "a64.exe",
+        obj.as_slice(),
+    ]
+    defer let linked = run_quietly(env, alloc, &dir, &argv)?
+}
