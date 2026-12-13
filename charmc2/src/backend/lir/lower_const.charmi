@@ -1,0 +1,199 @@
+// backend.lir.lower_const: a constant value as the pieces its bytes are made of.
+//
+// Exports, each imported by name (`import backend.lir.lower_const.leaves`): `Leaf`, `LeafKind`,
+// `leaves`, `enum_number`.
+//
+// The lowering writes a constant that is no scalar into memory piece by piece; the tests write
+// the arguments of a run and check its result with the same pieces.  A piece is a number of up
+// to 16 bytes, bytes, or an address the writer resolves (a function, a pointer into a frozen
+// object).  The bytes no piece covers are padding, or the payload area of another case: they are
+// never written.  Nested values are taken from a work list, so a deep value is no deep
+// recursion.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.types.Types
+import types.key.PointerBase
+import types.key.TypeId
+import types.key.ValueId
+import types.layout.Layout
+import types.layout.Layouts
+
+/// One piece of a constant, at a byte offset from its start.
+pub const Leaf = struct {
+    pub offset: u64,
+    pub kind: LeafKind,
+}
+
+/// What a piece of a constant is.
+pub const LeafKind = enum {
+    /// The low bytes of a number, little-endian: the number and how many bytes.
+    Bits(u128, u64),
+    /// These bytes.
+    Bytes([]u8),
+    /// The address of the function value, a word.
+    Function(ValueId),
+    /// The address of the base plus the offset, a word.
+    Pointer(PointerBase, u64),
+}
+
+/// Appends the pieces of `value` to `out`, in no particular order.  A value that only exists at
+/// compile time is a `Bug`.
+pub fn leaves(
+    ctx: &Ctx,
+    types: &Types,
+    layouts: &Layouts,
+    value: ValueId,
+    out: &mut List(Leaf),
+) Stop!void {
+    defer var work = List((ValueId, u64)).init(ctx.alloc())
+    work.push((value, 0))?
+    while work.pop() is Some((next, offset)) {
+        ctx.check()?
+        leaf(ctx, types, layouts, next, offset, out, &mut work)?
+    }
+    Ok()
+}
+
+// The piece of the scalar `value` at `offset`, or its parts put on `work`.
+fn leaf(
+    ctx: &Ctx,
+    types: &Types,
+    layouts: &Layouts,
+    value: ValueId,
+    offset: u64,
+    out: &mut List(Leaf),
+    work: &mut List((ValueId, u64)),
+) Stop!void {
+    let ty = types.type_of(value)
+    let layout = layout_of(ctx, layouts, ty)?
+    let kind = match types.pool.value_key(value) {
+        .Zst(_) => return Ok(),
+        .Bool(flag) => LeafKind.Bits(if flag { 1 } else { 0 }, 1),
+        .Int(number) => .Bits(number.bits, layout.size),
+        .Float(number) => .Bits(number.bits as u128, layout.size),
+        .Bytes(bytes) => .Bytes(bytes.bytes),
+        .Fn(_) => .Function(value),
+        .Pointer(pointer) => .Pointer(pointer.base, pointer.offset as u64),
+        .Slice(slice) => {
+            let start = offset + field_offset(ctx, &layout, 0)?
+            out.push(Leaf { offset: start, kind: .Pointer(slice.base, slice.offset as u64) })?
+            let len = offset + field_offset(ctx, &layout, 1)?
+            out.push(Leaf { offset: len, kind: .Bits(slice.len as u128, 8) })?
+            return Ok()
+        },
+        .Aggregate(aggregate) => {
+            if layout.parts is .Vector(vector) and vector.lane is .Bool {
+                LeafKind.Bits(mask_bits(types, aggregate.elems), layout.size)
+            } else {
+                for (index, elem) in aggregate.elems.enumerate() {
+                    work.push((elem, offset + element_offset(ctx, &layout, index)?))?
+                }
+                return Ok()
+            }
+        },
+        .Case(case) => {
+            let at = Placed { ty, offset, index: case.index }
+            return case_leaf(ctx, types, layouts, &layout, at, case.payload, out, work)
+        },
+        .Big(_) | .Type(_) => return Err(ctx.bug("lir.lower: a compile-time-only value in code")),
+    }
+    out.push(Leaf { offset, kind })
+}
+
+// A value of a type with cases: its type, where it is, and the number of its case.
+const Placed = struct {
+    ty: TypeId,
+    offset: u64,
+    index: u32,
+}
+
+// The tag of the case of the value `at` describes, its payload put on `work`.
+fn case_leaf(
+    ctx: &Ctx,
+    types: &Types,
+    layouts: &Layouts,
+    layout: &Layout,
+    at: Placed,
+    payload: ?ValueId,
+    out: &mut List(Leaf),
+    work: &mut List((ValueId, u64)),
+) Stop!void {
+    let offset = at.offset
+    match layout.parts {
+        // The tag at the start, the payload in its area.
+        .Tagged(tagged) => {
+            if payload is Some(inner) { work.push((inner, offset + tagged.payload))? }
+            let tag_bytes = layout_of(ctx, layouts, tagged.tag)?.size
+            out.push(Leaf { offset, kind: .Bits(at.index as u128, tag_bytes) })
+        },
+        .Niched(niche) => {
+            if payload is Some(inner) { return work.push((inner, offset)) }
+            out.push(Leaf {
+                offset: offset + niche.offset,
+                kind: .Bits(niche.value, niche.bytes as u64)
+            })
+        },
+        // A `@repr(c)` enum: its declared number.
+        .Scalar(_) => {
+            let number = enum_number(ctx, types, at.ty, at.index)?
+            out.push(Leaf { offset, kind: .Bits(number, layout.size) })
+        },
+        _ => Err(ctx.bug("lir.lower: a case of a type without cases")),
+    }
+}
+
+/// The number variant `index` of the enum `ty` stands for: its declared number; else one more
+/// than the variant before it (3.2), counting from 0.  The bits wrap: a negative number is its
+/// two's complement, cut to the enum's size by the writer.
+pub fn enum_number(ctx: &Ctx, types: &Types, ty: TypeId, index: u32) Stop!u128 {
+    let Some(.Enum(shape)) = types.shape(ctx, ty)? else { return Ok(index as u128) }
+    // The nearest variant at or before `index` that declares its number.
+    var at = index as usize
+    loop {
+        if shape.cases.get(at) is Some(case) and case.number is Some(number) {
+            if types.pool.value_key(number) is .Int(found) {
+                return Ok(found.bits +% (index as usize - at) as u128)
+            }
+        }
+        if at == 0 { return Ok(index as u128) }
+        at -= 1
+    }
+}
+
+// The bits of a mask whose lanes are the `bool` values `lanes`: lane k is bit k.
+fn mask_bits(types: &Types, lanes: []ValueId) u128 {
+    var bits: u128 = 0
+    var k = lanes.len
+    while k > 0 {
+        k -= 1
+        bits <<= 1
+        if lanes.get(k) is Some(lane) and types.pool.value_key(*lane) is .Bool(true) { bits |= 1 }
+    }
+    bits
+}
+
+// The layout of `ty`; a type without one is a `Bug`, as the verifier refuses it first.
+fn layout_of(ctx: &Ctx, layouts: &Layouts, ty: TypeId) Stop!Layout {
+    match layouts.layout(ctx, ty)? {
+        .Fits(layout) => Ok(layout),
+        .TooLarge(_) | .Endless => Err(ctx.bug("lir.lower: a type without a layout")),
+    }
+}
+
+// The offset of field `index` of a value of `layout`.
+fn field_offset(ctx: &Ctx, layout: &Layout, index: usize) Stop!u64 {
+    if layout.parts is .Fields(fields) {
+        if fields.offsets.get(index) is Some(offset) { return Ok(*offset) }
+    }
+    Err(ctx.bug("lir.lower: a field the layout does not have"))
+}
+
+// The offset of element `index` of an aggregate of `layout`.
+fn element_offset(ctx: &Ctx, layout: &Layout, index: usize) Stop!u64 {
+    match layout.parts {
+        .Array(elements) => Ok(elements.stride * index as u64),
+        .Vector(vector) => Ok((layout.size.checked_div(vector.lanes as u64) ?? 0) * index as u64),
+        _ => field_offset(ctx, layout, index),
+    }
+}
