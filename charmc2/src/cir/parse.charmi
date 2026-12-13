@@ -97,6 +97,7 @@ import types.text.Defs
 const Env = struct {
     ctx: &Ctx,
     types: Types,
+    defs: &Defs,
 
     // A reader of `types.read` at the scanner's position, after spaces.
     fn reader(self: &Env, scan: &mut Scan) Reader {
@@ -108,9 +109,42 @@ const Env = struct {
 
     fn ty(self: &Env, scan: &mut Scan) ParseError!TypeId {
         var reader = self.reader(scan)
+        let start = reader.scan.at
         let found = reader.read_type()? ?? return Err(refusal(scan, &reader))
         scan.at = reader.scan.at
+        if self.undefined_nominal(found)? {
+            return Err(ParseError.Syntax(SyntaxError.init(start, UNSORTED_NOMINAL)))
+        }
         Ok(found)
+    }
+
+    // Whether `ty` or a type it is made of is a nominal type the text does not define: a path
+    // without its sort reads as a struct, so an enum written bare ends here.  A work list, not
+    // recursion: a type may be nested deep.
+    fn undefined_nominal(self: &Env, ty: TypeId) ParseError!bool {
+        defer var pending = List(TypeId).init(self.ctx.alloc())
+        pending.push(ty)?
+        while pending.pop() is Some(at) {
+            match self.types.key(at) {
+                .Nominal(_) => if not self.defs.has(at) { return Ok(true) },
+                .Ref(key) => pending.push(key.to)?,
+                .Ptr(key) => pending.push(key.to)?,
+                .Slice(key) => pending.push(key.of)?,
+                .Array(key) => pending.push(key.of)?,
+                .Option(inner) => pending.push(inner)?,
+                .ErrorUnion(key) => {
+                    pending.push(key.err)?
+                    pending.push(key.ok)?
+                },
+                .Tuple(elems) => pending.extend_from_slice(elems)?,
+                .Fn(key) => {
+                    pending.push(key.result)?
+                    for param in key.params { pending.push(param.ty)? }
+                },
+                _ => {},
+            }
+        }
+        Ok(false)
     }
 
     fn value(self: &Env, scan: &mut Scan) ParseError!ValueId {
@@ -140,6 +174,9 @@ const Env = struct {
         Ok(decl)
     }
 }
+
+const UNSORTED_NOMINAL: []u8 =
+    "a defined type: write its sort, as `enum PATH`"
 
 // Moves the scanner to where `reader` stopped: after what it read, or, when it refused the text,
 // where it did; the error of that refusal.
@@ -313,7 +350,7 @@ fn items(
     text: []u8,
     from: usize,
 ) ParseError!Program {
-    let env = Env { ctx, types: Types { pool, decls, facts: dyn Nominals(defs) } }
+    let env = Env { ctx, types: Types { pool, decls, facts: dyn Nominals(defs) }, defs }
     var scan = Scan { text, at: from }
     var program = Program.init(ctx.alloc())
     errdefer program.deinit()
@@ -1310,4 +1347,20 @@ test "a small program is read" (alloc: Allocator) {
     let text = "fn @app::id (%0: u32) %1: u32 {\nbb0:\n    %1 = copy %0\n    return\n}\n"
     defer var parsed = parse(&ctx, &kit.pool, &kit.decls, text)?
     testing.expect_eq(1usize, parsed.program.function_count())?
+}
+
+test "an enum written without its sort is a syntax error" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let text = "enum t::Shade { Dark, Light }\ndeclare fn @t::pick: fn(t::Shade) void\n"
+    match parse(&ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => {
+            parsed.deinit()
+            testing.expect(false)?
+        },
+        Err(.Syntax(syntax)) => testing.expect_eq([]u8, UNSORTED_NOMINAL, syntax.what())?,
+        Err(.Stopped(stop)) => testing.expect(false)?,
+        Err(_) => testing.expect(false)?,
+    }
 }
