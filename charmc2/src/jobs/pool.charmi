@@ -1,12 +1,15 @@
 // jobs.pool: the worker pool every stage of a compile runs in.
 //
 // Exports, each imported by name (`import jobs.pool.Pool`): `Pool`, `Config`, `Schedule`, `Class`,
-// `Job`, `Scope`, `Future`, `WaitResult`, `Slot`, `Stats`, `ClassStats`.
+// `Job`, `Scope`, `Future`, `Promise`, `WaitResult`, `Slot`, `Stats`, `ClassStats`.
 //
 // One `Pool` per session.  `pool.run(f)` runs a root job on the calling thread; a job is a closure
 // `fn(&Job) Stop!T` and opens scopes (`job.scope(fn |..| (s) { s.spawn(..)? .. })`) whose jobs may
-// borrow from it, spawns futures (`job.spawn_future(class, tag, f)`) that any job may `wait` for, and
-// takes a `Slot` (`job.acquire(class)`) while it runs a child process.
+// borrow from it, spawns futures (`job.spawn_future(T, class, tag, f)`) that any job may `wait` for,
+// makes promises (`job.promise(T, tag)`) of values it computes on its own stack, and takes a `Slot`
+// (`job.acquire(class)`) while it runs a child process.
+//
+// Time: the clock the driver lends is read for `Stats` only; no scheduling decision depends on it.
 //
 // The one budget.  The pool has `budget` running slots (`Config.threads`); a thread runs jobs only
 // while it holds one, so at most `budget` jobs run at any moment, across every nested scope, future
@@ -1624,4 +1627,262 @@ test "a scope's jobs all run" (alloc: Allocator) {
         Ok(total.load(.Relaxed))
     })
     testing.expect_eq(4950u64, r?)?
+}
+
+// What a test pool lends its jobs.
+const Session = linear struct {
+    symbols: Symbols,
+    cancel: Atomic(bool),
+    clock: Clock,
+
+    fn init() Stop!Session {
+        Ok(Session {
+            symbols: Symbols.init()?,
+            cancel: Atomic(bool).init(false),
+            clock: time.manual_clock()
+        })
+    }
+
+    fn pool(self: &Self, alloc: Allocator, config: Config) Stop!Pool {
+        Pool.init(alloc, config, &self.symbols, &self.cancel, &self.clock)
+    }
+
+    fn deinit(self: Self) void {
+        let Session { symbols, cancel, clock } = self
+        symbols.deinit()
+        cancel.deinit()
+        clock.retire()
+    }
+}
+
+// Why a recursive test helper stopped.
+const Fanned = enum { StackExhausted, Failed }
+
+// Runs `f` as the root job of a fresh pool of `config`: its result and the pool's accounting.
+fn run_in(
+    alloc: Allocator,
+    config: Config,
+    comptime T: type,
+    comptime F: fn(&Job) Stop!T,
+    f: F,
+) Stop!(T, Stats) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, config)?
+    let r = pool.run(T, f)?
+    Ok((r, pool.stats()))
+}
+
+// Fan-out `width` at each of `depth` levels of nested scopes; each leaf adds its path to `sum`.
+@recursive(max_depth = 8)
+fn fan_out(job: &Job, depth: u32, width: u32, path: u64, sum: &Atomic(u64)) Fanned!void {
+    if depth == 0 {
+        _ = sum.fetch_add(path, .Relaxed)
+        return Ok()
+    }
+    if job.scope(fn |depth, width, path, sum| (s) Stop!void {
+        for k in 0..width {
+            s.spawn(fn |depth, width, path, sum, k| (job) Stop!void {
+                if fan_out(job, depth - 1, width, path * 10 + (k as u64), sum) is Err(_) {
+                    return Err(.Bug)
+                }
+                Ok()
+            })?
+        }
+        Ok()
+    }) is Err(_) {
+        return Err(.Failed)
+    }
+    Ok()
+}
+
+test "nested scopes run every leaf once" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        defer let sum = Atomic(u64).init(0)
+        let (_, stats) = run_in(alloc, Config.for_threads(threads), void, fn |&sum| (
+            job,
+        ) Stop!void {
+            if fan_out(job, 3, 4, 0, &sum) is Err(_) { return Err(.Bug) }
+            Ok()
+        })?
+        // 64 leaves, paths 000..333 in decimal: each place holds each digit 0..3 sixteen times.
+        testing.expect_eq(6u64 * 16 * 111, sum.load(.Relaxed))?
+        testing.expect_eq(1 + 4 + 16 + 64, stats.ordinary.jobs)?
+    }
+}
+
+// Counts `active` up while a test job runs and keeps the most seen at once in `peak`.
+const Gauge = linear struct {
+    active: Atomic(u32),
+    peak: Atomic(u32),
+
+    fn init() Gauge { Gauge { active: Atomic(u32).init(0), peak: Atomic(u32).init(0) } }
+
+    fn enter(self: &Self) void {
+        let now = self.active.fetch_add(1, .SeqCst) + 1
+        _ = self.peak.fetch_max(now, .SeqCst)
+    }
+
+    fn leave(self: &Self) void { _ = self.active.fetch_sub(1, .SeqCst) }
+
+    fn deinit(self: Self) void {
+        let Gauge { active, peak } = self
+        active.deinit()
+        peak.deinit()
+    }
+}
+
+// Work the compiler cannot remove: a few thousand rounds of a mixing function.
+fn churn(seed: u64, rounds: u32) u64 {
+    var x = seed
+    for _ in 0..rounds { _ = next_random(&mut x) }
+    x
+}
+
+test "an imbalanced spawn is stolen: four jobs queued on one thread meet on four" (
+    alloc: Allocator,
+) {
+    defer let met = Atomic(u32).init(0)
+    _ = run_in(alloc, Config.for_threads(4), void, fn |&met| (job) Stop!void {
+        job.scope(fn |&met| (s) Stop!void {
+            for _ in 0..4 {
+                s.spawn(fn |&met| (job) Stop!void {
+                    _ = met.fetch_add(1, .SeqCst)
+                    // Waits for the other three, which only threads that stole them can run.
+                    while met.load(.SeqCst) < 4 {
+                        job.ctx.check()?
+                        thread.yield_now()
+                    }
+                    Ok()
+                })?
+            }
+            Ok()
+        })
+    })?
+    testing.expect_eq(4u32, met.load(.SeqCst))?
+}
+
+test "heavy jobs never exceed their limit under load" (alloc: Allocator) {
+    defer let gauge = Gauge.init()
+    let config = Config { threads: 8, heavy: 2, spares: 8 }
+    let (_, stats) = run_in(alloc, config, void, fn |&gauge| (job) Stop!void {
+        job.scope(fn |&gauge| (s) Stop!void {
+            for k in 0u64..200 {
+                s.spawn_class(.Heavy, fn |&gauge, k| (job) Stop!void {
+                    gauge.enter()
+                    _ = churn(k, 2000)
+                    gauge.leave()
+                    job.ctx.check()
+                })?
+                s.spawn(fn |k| (job) Stop!void {
+                    _ = churn(k, 2000)
+                    job.ctx.check()
+                })?
+            }
+            Ok()
+        })
+    })?
+    expect gauge.peak.load(.SeqCst) <= 2
+    testing.expect_eq(200u64, stats.heavy.jobs)?
+    testing.expect_eq(201u64, stats.ordinary.jobs)?
+}
+
+test "cancelling with 10,000 jobs queued starts none of the rest" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(1))?
+    defer let ran = Atomic(u32).init(0)
+    let cancel = &session.cancel
+    let r = pool.run(void, fn |&ran, cancel| (job) Stop!void {
+        job.scope(fn |&ran, cancel| (s) Stop!void {
+            for k in 0u32..10000 {
+                s.spawn(fn |&ran, cancel, k| (job) Stop!void {
+                    _ = ran.fetch_add(1, .SeqCst)
+                    // On one thread the scope's end runs its jobs in spawn order: the tenth cancels.
+                    if k == 9 { cancel.store(true, .SeqCst) }
+                    job.ctx.check()
+                })?
+            }
+            Ok()
+        })
+    })
+    expect r is Err(Stop.Cancelled)
+    testing.expect_eq(10u32, ran.load(.SeqCst))?
+}
+
+test "cancelling a parallel run stops the scope with Cancelled" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    defer let ran = Atomic(u32).init(0)
+    let cancel = &session.cancel
+    let r = pool.run(void, fn |&ran, cancel| (job) Stop!void {
+        job.scope(fn |&ran, cancel| (s) Stop!void {
+            for k in 0u32..10000 {
+                s.spawn(fn |&ran, cancel, k| (job) Stop!void {
+                    if ran.fetch_add(1, .SeqCst) == 100 { cancel.store(true, .SeqCst) }
+                    _ = churn(k as u64, 100)
+                    job.ctx.check()
+                })?
+            }
+            Ok()
+        })
+    })
+    expect r is Err(Stop.Cancelled)
+    expect ran.load(.SeqCst) < 10000
+}
+
+test "a scope reports its first failed job in spawn order, with its reason" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        defer let session = Session.init()?
+        defer var pool = session.pool(alloc, Config.for_threads(threads))?
+        let r = pool.run(void, fn (job) Stop!void {
+            job.scope(fn (s) Stop!void {
+                for k in 0u32..16 {
+                    s.spawn(fn |k| (job) Stop!void {
+                        if k == 3 { return Err(job.ctx.unimplemented("three")) }
+                        if k == 7 { return Err(job.ctx.bug("seven")) }
+                        Ok()
+                    })?
+                }
+                Ok()
+            })
+        })
+        expect r is Err(Stop.Unimplemented)
+        let reason = pool.reason() ?? return Err(testing.fail("no reason was kept"))
+        expect reason.what == "three"
+    }
+}
+
+// Waits for a chain of `depth` futures, each spawned by the one before.
+@recursive(max_depth = 2000)
+fn chain_of(job: &Job, depth: u32) Fanned!u32 {
+    if depth == 0 { return Ok(0) }
+    let Ok(f) = job.spawn_future(u32, .Ordinary, depth as u64, fn |depth| (job) Stop!u32 {
+        let below = chain_of(job, depth - 1).ok() ?? return Err(.Bug)
+        Ok(below + 1)
+    }) else {
+        return Err(.Failed)
+    }
+    defer f.deinit()
+    match job.wait(u32, &f) {
+        .Done(v) => Ok(*v),
+        .Cycle(_) | .Stopped(_) => Err(.Failed),
+    }
+}
+
+test "a wait on a chain of 1,000 futures runs them inline" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        let (depth, _) = run_in(alloc, Config.for_threads(threads), u32, fn (job) Stop!u32 {
+            chain_of(job, 1000).ok().ok_or(Stop.Bug)
+        })?
+        testing.expect_eq(1000u32, depth)?
+    }
+}
+
+test "one thread starts no thread" (alloc: Allocator) {
+    defer let sum = Atomic(u64).init(0)
+    let (_, stats) = run_in(alloc, Config.for_threads(1), void, fn |&sum| (job) Stop!void {
+        if fan_out(job, 3, 6, 0, &sum) is Err(_) { return Err(.Bug) }
+        Ok()
+    })?
+    testing.expect_eq(1u32, stats.threads_peak)?
+    testing.expect_eq(1u32, stats.running_peak)?
 }
