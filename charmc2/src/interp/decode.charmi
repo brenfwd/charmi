@@ -57,6 +57,7 @@ import interp.code.IndexStep
 import interp.code.IntrinsicCode
 import interp.code.LenOp
 import interp.code.MethodCode
+import interp.code.NumberedTag
 import interp.code.Op
 import interp.code.Part
 import interp.code.PlaceCode
@@ -80,6 +81,8 @@ import interp.host.Body
 import interp.repr.Env
 import interp.repr.Repr
 import interp.repr.Scalar
+import interp.repr.case_number
+import interp.repr.case_numbers
 import interp.trap.Halt
 import types.key.DynMode
 import types.key.NONE_CASE
@@ -328,7 +331,7 @@ fn decode_step(
             index_step(ctx, d, image, ty, repr, source)
         },
         .Payload(variant, index) => {
-            let read = tag_read(ctx, d, ty, repr)?
+            let read = tag_read(ctx, d, image, ty, repr)?
             let payload = d.env.types.payload(ctx, ty, variant)?
             var offset: u64 = 0
             if payload is Some(inner) and d.env.types.payload_len(ctx, ty, variant)? != Some(1) {
@@ -368,14 +371,22 @@ fn index_step(
 }
 
 // How the variant of a value of `ty` is read.
-fn tag_read(ctx: &Ctx, d: &Decoder, ty: TypeId, repr: &Repr) Halt!TagRead {
+fn tag_read(ctx: &Ctx, d: &Decoder, image: &mut Image, ty: TypeId, repr: &Repr) Halt!TagRead {
     match repr.shape {
         .Tagged(tag) => {
             let cases = d.env.types.case_count(ctx, ty)? ?? 0
             Ok(TagRead.Tag(tag.bytes, cases))
         },
         .Niched(niche) => Ok(TagRead.Niche(niche)),
-        .Discriminant => Err(.Stopped(ctx.unimplemented("a `@repr(c)` enum in the interpreter"))),
+        .Discriminant => {
+            let cases = d.env.types.case_count(ctx, ty)? ?? 0
+            let bytes = repr.scalar.bytes
+            defer var numbers = List(u128).init(ctx.alloc())
+            case_numbers(ctx, d.env, ty, bytes, &mut numbers)?
+            let first = image.imms.len().truncate(u32)
+            for number in numbers { _ = image.imm(Val { bits: number, prov: 0 })? }
+            Ok(TagRead.Numbered(NumberedTag { bytes, first, cases }))
+        },
         _ => Err(bug(ctx, d, "interp: the variant of a value without variants")),
     }
 }
@@ -522,7 +533,7 @@ fn decode_inst(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: InstId) Halt!O
         },
         .Discriminant(v) => {
             let of = place_type(ctx, d, v.of)?
-            let read = tag_read(ctx, d, of, &image.reprs.get(ctx, d.env, of)?)?
+            let read = tag_read(ctx, d, image, of, &image.reprs.get(ctx, d.env, of)?)?
             let scalar = image.reprs.get(ctx, d.env, place_type(ctx, d, v.dst)?)?.scalar
             Ok(.Discriminant(TagOp {
                 dst: dst(ctx, d, image, v.dst)?,
@@ -656,7 +667,10 @@ fn decode_cast(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Cast) Halt!Op 
         },
         .BitCast => if not (target.shape is .Scalar) { return copy(ctx, d, image, v.dst, &arg) },
         .ToRange => { aux = range_bounds(ctx, d, image, ty)? },
-        .EnumToInt => { aux = enum_numbers(ctx, d, image, arg.ty)? },
+        // A `@repr(c)` enum holds its number already.
+        .EnumToInt => if not (arg.repr.shape is .Discriminant) {
+            aux = enum_numbers(ctx, d, image, arg.ty)?
+        },
         .ArrayToSlice => { aux = array_len(ctx, d, image, arg.ty)? },
         .IntWiden |
             .IntTruncate |
@@ -668,10 +682,11 @@ fn decode_cast(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Cast) Halt!Op 
             .PtrToInt |
             .IntToPtr => {},
     }
-    // An enum without payloads is read as its tag.
+    // An enum without payloads is read as its tag, a `@repr(c)` enum as its discriminant.
     var source = scalar_of(&arg.repr)
-    if v.kind == .EnumToInt and arg.repr.shape is .Tagged(tag) {
-        source = Scalar { kind: .Uint, bytes: tag.bytes }
+    if v.kind == .EnumToInt {
+        if arg.repr.shape is .Tagged(tag) { source = Scalar { kind: .Uint, bytes: tag.bytes } }
+        if arg.repr.shape is .Discriminant { source = arg.repr.scalar }
     }
     Ok(.Cast(CastCode {
         kind: v.kind,
@@ -700,19 +715,17 @@ fn int_bits(ctx: &Ctx, d: &Decoder, value: ValueId) ?u128 {
     None
 }
 
-// The declared numbers of the variants of the enum `ty` as imms, when it declares any: the
-// index of the first.
+// The discriminants of the variants of the enum `ty` as imms, when it numbers any: the index
+// of the first.
 fn enum_numbers(ctx: &Ctx, d: &Decoder, image: &mut Image, ty: TypeId) Halt!u64 {
     let Some(.Enum(shape)) = d.env.types.shape(ctx, ty)? else { return Ok(NO_AUX) }
     var numbered = false
     for case in shape.cases { numbered = numbered or case.number is Some(_) }
     if not numbered { return Ok(NO_AUX) }
+    defer var numbers = List(u128).init(ctx.alloc())
+    case_numbers(ctx, d.env, ty, 16, &mut numbers)?
     let first = image.imms.len() as u64
-    for (index, case) in shape.cases.enumerate() {
-        var bits = index as u128
-        if case.number is Some(number) and int_bits(ctx, d, number) is Some(found) { bits = found }
-        _ = image.imm(Val { bits, prov: 0 })?
-    }
+    for number in numbers { _ = image.imm(Val { bits: number, prov: 0 })? }
     Ok(first)
 }
 
@@ -748,9 +761,13 @@ fn decode_aggregate(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Aggregate
                     base = shape.payload
                 },
                 .Niched(niche) => if variant == NONE_CASE { tag = .Niche(niche) },
-                _ => return Err(
-                    .Stopped(ctx.unimplemented("a `@repr(c)` enum in the interpreter")),
-                ),
+                .Discriminant => {
+                    let bytes = repr.scalar.bytes
+                    tag = .Tag(bytes, case_number(ctx, d.env, ty, variant, bytes)?.truncate(u64))
+                },
+                .Zst | .Scalar | .Slice | .View(_) | .Fields(_) | .Array(_) | .Vector(_, _) => {
+                    return Err(bug(ctx, d, "interp: a case of a type without variants"))
+                },
             }
             let payload = d.env.types.payload(ctx, ty, variant)?
             if payload is Some(inner) and v.args.len > 1 {
@@ -843,7 +860,7 @@ fn decode_term(ctx: &Ctx, d: &mut Decoder, image: &mut Image, block: BlockId) Ha
         },
         .SwitchCase(v) => {
             let of = place_type(ctx, d, v.of)?
-            let read = tag_read(ctx, d, of, &image.reprs.get(ctx, d.env, of)?)?
+            let read = tag_read(ctx, d, image, of, &image.reprs.get(ctx, d.env, of)?)?
             let first = image.arms.len().truncate(u32)
             for arm in v.arms {
                 image.arms.push(Arm { value: arm.variant as u128, target: arm.target.raw() })?
