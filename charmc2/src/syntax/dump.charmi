@@ -1,0 +1,596 @@
+// syntax.dump: the text form of a tree.
+//
+// Exports, each imported by name (`import syntax.dump.read_dump`): `write_dump`, `read_dump`,
+// `same_tree`, `DumpError`, `Malformed`.
+//
+// A dump is the tree and its tokens as text: what a later stage's fixture starts from, and
+// what a test prints when a tree is wrong.  It is written to be read back into an equal tree
+// (`same_tree`): equal token kinds, line-start bits and texts, equal nodes, equal items.  Byte
+// offsets, spacing and comments are not part of it: a tree read from a dump has a source made of
+// its token texts, one space or one line break apart.
+//
+// The form.  One node per line; a node's children are the lines below it, indented by two more
+// spaces, in order.  A line that starts in column 1 is an item of the file.
+//
+//     Kind  part part ..
+//
+// The parts are the node's own tokens and the places of its children, in source order:
+//
+//     "text"    a token, its text in double quotes with the escapes `\"`, `\\`, `\n`, `\t`, `\0`
+//               and `\xNN`
+//     .         a child: the next line one level deeper
+//     ~         an optional child that is absent
+//
+// and before a token's quote, in this order:
+//
+//     ^         the token starts a line
+//     *         the token is the node's main token; needed when it is not the node's first
+//     g, c      the token is a brace group: raw (section 6.4), or over ordinary tokens
+//
+// `=.` is a child whose first token is also this node's main token (the two `Deref` of `**p`
+// share the `**`; an `Error` node around a declaration starts with it).
+//
+// The number and order of `.` and `~` is the kind's layout (`NodeKind`): a `Leaf` has none, a
+// `One` one, a `Two` two, a `Run(n)` its `n` fixed children and then one `.` per list element.
+// A line that starts with `#` and an empty line are skipped.
+//
+//     Fn "fn" "add" . . .
+//       Params "(" . ")"
+//         Param "a" ":" . ~
+//           Name "i32"
+//       Name "i32"
+//       Block "{" . ^"}"
+//         Binary . "+" .
+//           Name ^"a"
+//           IntLit "1"
+//
+// An `Error` node and a missing child are written like any other (`Error`, `~`), and a brace
+// group is one token with its whole text, escapes included.
+
+import base.stop.Stop
+import base.text.push_escaped
+import base.text.push_unescaped
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import std.testing
+import syntax.lexer.scan
+import syntax.lexer.token_end
+import syntax.testkit.with_syntax
+import syntax.token.Tok
+import syntax.token.TokenKind
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Parsed
+import syntax.tree.Syntax
+
+const INDENT: usize = 2
+
+fn tok_of(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
+
+fn fixed_slots(kind: NodeKind) u32 {
+    match kind.layout() {
+        .Leaf => 0,
+        .One => 1,
+        .Two => 2,
+        .Run(n) => n,
+    }
+}
+
+// ---- writing ----
+
+fn write_token(syn: &Syntax, tok: Tok, is_main: bool, out: &mut List(u8)) AllocError!void {
+    out.push(b' ')?
+    if syn.parsed.line_start(tok) { out.push(b'^')? }
+    if is_main { out.push(b'*')? }
+    let kind = syn.token_kind(tok)
+    if kind == .Group { out.push(b'g')? } else if kind == .CodeGroup { out.push(b'c')? }
+    out.push(b'"')?
+    push_escaped(out, syn.token_text(tok))?
+    out.push(b'"')
+}
+
+// The first token of `node` that is in none of its children.
+fn first_own(syn: &Syntax, node: Node) ?u32 {
+    let range = syn.tokens(node)
+    var cursor = range.first.raw()
+    var children = syn.children(node)
+    while children.next() is Some(child) {
+        let inner = syn.tokens(child)
+        if inner.first.raw() > cursor { return Some(cursor) }
+        cursor = inner.first.raw() + inner.len
+    }
+    if cursor < range.first.raw() + range.len { Some(cursor) } else { None }
+}
+
+// Writes the tokens `[from, to)` as own tokens of a node; `starred` is the one to mark as main.
+fn write_own(syn: &Syntax, from: u32, to: u32, starred: ?u32, out: &mut List(u8)) AllocError!void {
+    for raw in from..to { write_token(syn, tok_of(raw), starred == Some(raw), out)? }
+    Ok()
+}
+
+// One line: the kind, then the node's tokens and the places of its children.  The main token is
+// marked unless it is the first of the node's own tokens.
+fn write_line(syn: &Syntax, node: Node, depth: usize, out: &mut List(u8)) AllocError!void {
+    for _ in 0..depth * INDENT { out.push(b' ')? }
+    let kind = syn.kind(node)
+    out.extend_from_slice(kind.name())?
+    let range = syn.tokens(node)
+    let main = syn.main_token(node).raw()
+    let starred: ?u32 = if first_own(syn, node) == Some(main) { None } else { Some(main) }
+    var cursor = range.first.raw()
+    for slot in 0..syn.parsed.slot_count(node) {
+        if syn.parsed.slot(node, slot) is Some(child) {
+            let inner = syn.tokens(child)
+            write_own(syn, cursor, inner.first.raw(), starred, out)?
+            let holds_main = main >= inner.first.raw() and main < inner.first.raw() + inner.len
+            out.extend_from_slice(if holds_main { " =." } else { " ." })?
+            cursor = inner.first.raw() + inner.len
+        } else if slot < fixed_slots(kind) {
+            out.extend_from_slice(" ~")?
+        }
+    }
+    write_own(syn, cursor, range.first.raw() + range.len, starred, out)?
+    out.push(b'\n')
+}
+
+const Pending = struct {
+    node: Node,
+    depth: usize,
+}
+
+/// Appends the dump of the whole file to `out`.
+pub fn write_dump(syn: Syntax, out: &mut List(u8)) AllocError!void {
+    var pending = List(Pending).init(out.alloc)
+    defer pending.deinit()
+    var children = List(Node).init(out.alloc)
+    defer children.deinit()
+    for item in syn.items() {
+        pending.push(Pending { node: item.root, depth: 0 })?
+        while pending.pop() is Some(next) {
+            write_line(&syn, next.node, next.depth, out)?
+            children.clear()
+            var below = syn.children(next.node)
+            while below.next() is Some(child) { children.push(child)? }
+            while children.pop() is Some(child) {
+                pending.push(Pending { node: child, depth: next.depth + 1 })?
+            }
+        }
+    }
+    Ok()
+}
+
+// ---- reading ----
+
+/// Where and why a dump cannot be read.
+pub const Malformed = struct {
+    /// The 1-based line of the dump.
+    pub line: u32,
+    /// What is wrong there.
+    pub what: []u8,
+}
+
+/// Why `read_dump` failed.
+pub const DumpError = enum {
+    /// out of memory
+    @from(AllocError) OutOfMemory,
+    /// the job stopped
+    @from Stopped(Stop),
+    /// the dump is malformed
+    Malformed(Malformed),
+}
+
+// A part of a node's line.
+const Part = enum {
+    Token(Spec),
+    Child,
+    MainChild,
+    Absent,
+}
+
+// A token as a line gives it: its text in the reader's store, and its marks.
+const Spec = struct {
+    start: usize,
+    len: usize,
+    line_start: bool,
+    is_main: bool,
+    group: ?TokenKind,
+}
+
+const Line = struct {
+    number: u32,
+    depth: u32,
+    kind: NodeKind,
+    parts_start: usize,
+    parts_end: usize,
+}
+
+// A node being read: its line, the next part to take, and what it has gathered.
+const Frame = struct {
+    line: usize,
+    part: usize,
+    slots: usize,
+    first_node: u32,
+    first_tok: u32,
+    first_own: ?u32,
+    main: ?u32,
+}
+
+fn bad(line: u32, what: []u8) DumpError { DumpError.Malformed(Malformed { line, what }) }
+
+const Reader = linear struct {
+    lines: List(Line),
+    parts: List(Part),
+    texts: List(u8),
+    source: List(u8),
+    slots: List(?Node),
+    frames: List(Frame),
+    out: Parsed,
+    last_kind: TokenKind,
+
+    fn init(alloc: Allocator) Reader {
+        Reader {
+            lines: List(Line).init(alloc),
+            parts: List(Part).init(alloc),
+            texts: List(u8).init(alloc),
+            source: List(u8).init(alloc),
+            slots: List(?Node).init(alloc),
+            frames: List(Frame).init(alloc),
+            out: Parsed.init(alloc, FileId.from(0)),
+            last_kind: .Eof,
+        }
+    }
+
+    // Frees the working lists; the tree and the source made for it.
+    fn finish(self: Reader) (Parsed, List(u8)) {
+        let Reader { lines, parts, texts, source, slots, frames, out, last_kind: _ } = self
+        lines.deinit()
+        parts.deinit()
+        texts.deinit()
+        slots.deinit()
+        frames.deinit()
+        (out, source)
+    }
+
+    // ---- lines into parts ----
+
+    fn read_token(self: &mut Reader, line: []u8, from: usize, number: u32) DumpError!usize {
+        var at = from
+        var spec = Spec {
+            start: self.texts.len(),
+            len: 0,
+            line_start: false,
+            is_main: false,
+            group: None
+        }
+        while line.get(at) is Some(mark) and *mark != b'"' {
+            match *mark {
+                b'^' => { spec.line_start = true },
+                b'*' => { spec.is_main = true },
+                b'g' => { spec.group = Some(.Group) },
+                b'c' => { spec.group = Some(.CodeGroup) },
+                _ => return Err(bad(number, "expected a token in double quotes, `.`, `=.` or `~`")),
+            }
+            at += 1
+        }
+        var end = at + 1
+        while line.get(end) is Some(c) and *c != b'"' { end += if *c == b'\\' { 2 } else { 1 } }
+        if end >= line.len { return Err(bad(number, "a token's closing quote is missing")) }
+        if push_unescaped(&mut self.texts, line.slice(at + 1, end) ?? "") is Err(_) {
+            return Err(bad(number, "a wrong escape in a token's text"))
+        }
+        spec.len = self.texts.len() - spec.start
+        if spec.len == 0 { return Err(bad(number, "a token without text")) }
+        self.parts.push(.Token(spec))?
+        Ok(end + 1)
+    }
+
+    fn read_parts(self: &mut Reader, line: []u8, from: usize, number: u32) DumpError!void {
+        var at = from
+        while at < line.len {
+            let c = line[at]
+            if c == b' ' {
+                at += 1
+            } else if c == b'.' {
+                self.parts.push(.Child)?
+                at += 1
+            } else if c == b'~' {
+                self.parts.push(.Absent)?
+                at += 1
+            } else if c == b'=' and *(line.get(at + 1) ?? &b' ') == b'.' {
+                self.parts.push(.MainChild)?
+                at += 2
+            } else {
+                at = self.read_token(line, at, number)?
+            }
+        }
+        Ok()
+    }
+
+    fn read_line(self: &mut Reader, line: []u8, number: u32) DumpError!void {
+        var indent: usize = 0
+        while indent < line.len and line[indent] == b' ' { indent += 1 }
+        if indent >= line.len or line[indent] == b'#' { return Ok() }
+        if indent % INDENT != 0 {
+            return Err(bad(number, "a line is indented by two spaces per level"))
+        }
+        var end = indent
+        while end < line.len and line[end] != b' ' { end += 1 }
+        let kind = NodeKind.from_name(line.slice(indent, end) ?? "")
+            ?? return Err(bad(number, "no such node kind"))
+        let parts_start = self.parts.len()
+        self.read_parts(line, end, number)?
+        let depth = (indent / INDENT).truncate(u32)
+        self.lines.push(Line { number, depth, kind, parts_start, parts_end: self.parts.len() })?
+        Ok()
+    }
+
+    fn read_lines(self: &mut Reader, text: []u8) DumpError!void {
+        var start: usize = 0
+        var number: u32 = 1
+        for (i, c) in text.enumerate() {
+            if c != b'\n' { continue }
+            self.read_line(text.slice(start, i) ?? "", number)?
+            start = i + 1
+            number += 1
+        }
+        self.read_line(text.slice(start, text.len) ?? "", number)
+    }
+
+    // ---- parts into tokens and nodes ----
+
+    fn push_token(self: &mut Reader, spec: Spec, number: u32) DumpError!u32 {
+        let text = self.texts.as_slice().slice(spec.start, spec.start + spec.len) ?? ""
+        var kind: TokenKind = .Invalid
+        if spec.group is Some(group) {
+            kind = group
+        } else {
+            let lexed = scan(text, 0, self.last_kind == .Dot)
+            if lexed.start != 0 or lexed.end as usize != text.len {
+                return Err(bad(number, "a token's text is not one token"))
+            }
+            kind = lexed.kind
+        }
+        if not self.source.is_empty() {
+            self.source.push(if spec.line_start { b'\n' } else { b' ' })?
+        }
+        let index = self.out.token_count()
+        self.out.push_token(kind, spec.line_start, self.source.len().truncate(u32))?
+        self.source.extend_from_slice(text)?
+        self.last_kind = kind
+        Ok(index)
+    }
+
+    fn open(self: &mut Reader, line: usize) AllocError!void {
+        self.frames.push(Frame {
+            line,
+            part: (self.lines.get(line) ?? return Ok()).parts_start,
+            slots: self.slots.len(),
+            first_node: self.out.node_count(),
+            first_tok: self.out.token_count(),
+            first_own: None,
+            main: None,
+        })
+    }
+
+    // Makes the node of the innermost frame from what it gathered.
+    fn close(self: &mut Reader, frame: Frame, line: Line) DumpError!Node {
+        let count = self.out.token_count()
+        if count == frame.first_tok { return Err(bad(line.number, "a node without a token")) }
+        let main_raw = frame.main
+            ?? frame.first_own
+            ?? return Err(bad(line.number, "a node needs a token of its own, or `=.`"))
+        let main = tok_of(main_raw)
+        let last = tok_of(count - 1)
+        let slots = self.slots.as_slice().slice(frame.slots, self.slots.len()) ?? &[]
+        let wrong = bad(line.number, "the children do not fit the kind's layout")
+        let node = match line.kind.layout() {
+            .Leaf => if slots.len == 0 {
+                self.out.add_leaf(line.kind, main, last)?
+            } else {
+                return Err(wrong)
+            },
+            .One => if slots.len == 1 {
+                self.out.add_one(line.kind, main, slots[0], last)?
+            } else {
+                return Err(wrong)
+            },
+            .Two => if slots.len == 2 {
+                self.out.add_two(line.kind, main, slots[0], slots[1])?
+            } else {
+                return Err(wrong)
+            },
+            .Run(fixed) => if slots.len >= fixed as usize {
+                self.out.add_run(line.kind, main, slots, tok_of(frame.first_tok), last)?
+            } else {
+                return Err(wrong)
+            },
+        }
+        self.slots.truncate(frame.slots)
+        Ok(node)
+    }
+
+    // Takes the next part of the innermost frame; false when it has none left.
+    fn step(self: &mut Reader, next_line: &mut usize) DumpError!bool {
+        let innermost = self.frames.len() - 1
+        var frame = *(self.frames.get(innermost) ?? return Ok(false))
+        let line = *(self.lines.get(frame.line) ?? return Ok(false))
+        if frame.part >= line.parts_end { return Ok(false) }
+        let part = *(self.parts.get(frame.part) ?? return Ok(false))
+        frame.part += 1
+        var opens = false
+        match part {
+            .Absent => self.slots.push(None)?,
+            .Token(spec) => {
+                let index = self.push_token(spec, line.number)?
+                if frame.first_own is None { frame.first_own = Some(index) }
+                if spec.is_main { frame.main = Some(index) }
+            },
+            .Child => { opens = true },
+            .MainChild => {
+                frame.main = Some(self.out.token_count())
+                opens = true
+            },
+        }
+        if self.frames.get_mut(innermost) is Some(kept) { *kept = frame }
+        if not opens { return Ok(true) }
+        let child = self.lines.get(*next_line)
+            ?? return Err(bad(line.number, "a child's line is missing"))
+        if child.depth != line.depth + 1 {
+            return Err(bad(child.number, "this line is not a child of the node above"))
+        }
+        self.open(*next_line)?
+        *next_line += 1
+        Ok(true)
+    }
+
+    fn build(self: &mut Reader) DumpError!void {
+        var next_line: usize = 0
+        while true {
+            if self.frames.is_empty() {
+                let root = self.lines.get(next_line) ?? break
+                if root.depth != 0 { return Err(bad(root.number, "this line has no parent")) }
+                self.open(next_line)?
+                next_line += 1
+            }
+            if self.step(&mut next_line)? { continue }
+            let frame = self.frames.pop() ?? break
+            let line = *(self.lines.get(frame.line) ?? break)
+            let node = self.close(frame, line)?
+            if self.frames.is_empty() {
+                let first_node = Node.try_from(frame.first_node) ?? node
+                self.out.push_item(
+                    node,
+                    first_node,
+                    tok_of(frame.first_tok),
+                    tok_of(self.out.token_count() - 1),
+                )?
+            } else {
+                self.slots.push(Some(node))?
+            }
+        }
+        self.out.push_token(.Eof, false, self.source.len().truncate(u32))?
+        Ok()
+    }
+
+    // Every token must read back from the source made for the tree as it was written.
+    fn check_tokens(self: &Reader) DumpError!void {
+        let bytes = self.source.as_slice()
+        for raw in 0..self.out.token_count() - 1 {
+            let tok = tok_of(raw)
+            let end = token_end(bytes, self.out.token_kind(tok), self.out.token_start(tok))
+            let next = self.out.token_start(tok_of(raw + 1))
+            let gap: u32 = if raw + 2 == self.out.token_count() { 0 } else { 1 }
+            if end + gap != next {
+                return Err(bad(0, "a token's text does not stand alone between its neighbours"))
+            }
+        }
+        Ok()
+    }
+}
+
+/// Reads a dump into a tree whose file, added to `files` under `path`, is made of the token
+/// texts.  The arrays of the result are allocated from `alloc`.
+pub fn read_dump(alloc: Allocator, files: &mut Files, path: []u8, text: []u8) DumpError!Parsed {
+    var reader = Reader.init(alloc)
+    var outcome = reader.read_lines(text)
+    if outcome is Ok(_) { outcome = reader.build() }
+    if outcome is Ok(_) { outcome = reader.check_tokens() }
+    let (parsed, source) = reader.finish()
+    if outcome is Err(failed) {
+        parsed.deinit()
+        source.deinit()
+        return Err(failed)
+    }
+    var tree = parsed
+    match files.add_owned(path, source) {
+        Ok(file) => {
+            tree.rebind(file)
+            Ok(tree)
+        },
+        Err(stop) => {
+            tree.deinit()
+            Err(.Stopped(stop))
+        },
+    }
+}
+
+/// True when two trees are equal as a dump sees them: the same token kinds, line-start bits and
+/// texts, the same nodes and the same items.
+pub fn same_tree(a: Syntax, b: Syntax) bool {
+    if not a.parsed.same_shape(b.parsed) { return false }
+    for raw in 0..a.parsed.token_count() {
+        if a.token_text(tok_of(raw)) != b.token_text(tok_of(raw)) { return false }
+    }
+    true
+}
+
+// Dumps `source`'s tree, reads the dump back, and compares.
+fn round_trip(alloc: Allocator, code: []u8, want: []u8) !void {
+    defer var dump = List(u8).init(alloc)
+    with_syntax(alloc, code, fn |&mut dump| (syn) {
+        if write_dump(syn, &mut dump) is Err(_) { return Err(testing.fail("out of memory")) }
+        Ok()
+    })?
+    if want.len > 0 { testing.expect_eq([]u8, want, dump.as_slice())? }
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let back = read_dump(alloc, &mut files, "dump.charmi", dump.as_slice())?
+    defer back.deinit()
+    let again = Syntax.of(&back, &files)
+    defer var second = List(u8).init(alloc)
+    write_dump(again, &mut second)?
+    testing.expect_eq([]u8, dump.as_slice(), second.as_slice())?
+    with_syntax(alloc, code, fn |again| (syn) {
+        if not same_tree(syn, again) { return Err(testing.fail("the tree read back differs")) }
+        Ok()
+    })?
+}
+
+test "the dump of a function, and its way back" (alloc: Allocator) {
+    let want: []u8 =
+        \\Fn "fn" "add" . . .
+        \\  Params "(" . ")"
+        \\    Param "a" ":" . ~
+        \\      Name "i32"
+        \\  Name "i32"
+        \\  Block "{" . ^"}"
+        \\    Binary . "+" .
+        \\      Name ^"a"
+        \\      IntLit "1"
+        \\
+    round_trip(alloc, "fn add(a: i32) i32 {\n    a + 1\n}\n", want)?
+}
+
+test "groups, shared main tokens, strings and line breaks survive" (alloc: Allocator) {
+    let source: []u8 =
+        "const s = \"a \\\"b\\\"\\n\"\nfn f(pp: **u8, q: ??u8, r: &&mut u8) void {\n    tok({ a \\} 'x }, 1)\n    let v = t.0.1 ?? name { not a literal }\n    let m =\n        \\\\one\n        \\\\two\n    x = quote { $y }\n}\n"
+    round_trip(alloc, source, "")?
+}
+
+test "a tree with problems round-trips too" (alloc: Allocator) {
+    round_trip(alloc, "fn f( {\n  let = 1 +\n}\n)) pub\nconst x = [1, 2\n", "")?
+    round_trip(alloc, "", "")?
+    round_trip(alloc, ";;; @", "")?
+}
+
+test "a malformed dump says where" (alloc: Allocator) {
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let cases: [_]([]u8, u32) = [
+        ("Nope \"x\"\n", 1),
+        ("Name \"a\"\n Name \"b\"\n", 2),
+        ("Binary . \"+\" .\n  Name \"a\"\n", 1),
+        ("Name \"a b\"\n", 1),
+        ("Name\n", 1),
+        ("Paren \"(\" \")\"\n", 1),
+    ]
+    for (text, line) in cases {
+        match read_dump(alloc, &mut files, "bad", text) {
+            Ok(tree) => {
+                tree.deinit()
+                return Err(testing.fail(text))
+            },
+            Err(.Malformed(found)) => testing.expect_eq(line, found.line)?,
+            Err(_) => return Err(testing.fail("an error of another kind")),
+        }
+    }
+}
