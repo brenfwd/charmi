@@ -1,0 +1,935 @@
+// backend.native.alloc: register allocation, one forward walk per block, with the encoding done
+// as it goes.
+//
+// Exports, each imported by name (`import backend.native.alloc.RegAlloc`): `RegAlloc`.
+//
+// Virtual registers never cross blocks (LIR's block-local rule), so each block is allocated
+// alone, in three passes over it:
+// 1. A forward pass reads each instruction once and records its uses and results in flat arrays.
+// 2. A backward pass gives each use the position of the next use of the same value (or none: the
+//    value dies there), each result the position of its first use, each value its last use, and
+//    each position the next call.
+// 3. The forward walk handles each instruction in four steps, then calls `Machine.encode`:
+//    - Evacuate: a value in a register the instruction fixes, clobbers or writes early is moved
+//      to a free register, or stored to its spill slot.  A value that lives past a call in a
+//      register the call clobbers is moved to a free callee-saved register or spilled; a value
+//      the instruction reads from such a register is spilled and stays there to be read.
+//    - Uses: a fixed use is copied or reloaded into its register (after the evacuation every
+//      fixed register is free or holds the right value, so no copy overwrites another); any
+//      other use is in its register or is reloaded; `RegOrStack` takes the spill slot.
+//    - Temps, then results: the registers of uses that die here are freed first (unless the
+//      results are written early), so a result may take one; a tied result takes the register of
+//      its use when that use dies, or gets a fresh register and a copy of it.
+//    - A register is taken from the free ones in the allocation order, callee-saved ones first
+//      for a value that lives past a call and last for the others; when none is free, the value
+//      whose next use is furthest is evicted.
+// Values are defined once, so a value is stored to its spill slot at most once: a later eviction
+// of the same value costs nothing.  Spill slots are 8 bytes, reused by each block.
+
+import backend.abi.parts.Part
+import backend.lir.function.Function
+import backend.lir.inst.Inst
+import backend.lir.inst.InstId
+import backend.lir.inst.VReg
+import backend.native.emit.Emit
+import backend.native.machine.Bank
+import backend.native.machine.Constraints
+import backend.native.machine.ConvRegs
+import backend.native.machine.Def
+import backend.native.machine.Loc
+import backend.native.machine.PReg
+import backend.native.machine.RegFile
+import backend.native.machine.RegSet
+import backend.native.machine.Use
+import backend.native.sink.LineRow
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+
+// A position, or a value's next use, that does not exist.
+const NONE: u32 = u32.MAX
+// The bytes of a spill slot: every class fits.
+const SPILL_BYTES: u32 = 8
+
+/// The allocator of one function.
+pub(package) const RegAlloc = struct {
+    file: RegFile,
+    // The allocatable registers of each bank.
+    banks: [2]RegSet,
+    // The callee-saved registers of the function's own convention.
+    keep: RegSet,
+    // The value each register holds.
+    holder: [64]?VReg,
+    free: RegSet,
+    // Every register written: the callee-saved ones among them are saved by the prologue.
+    written: RegSet,
+    // In the entry block: the argument registers whose `param` has not run yet.
+    reserved: RegSet,
+    // Per value: its register, its spill slot, its next use, and for the backward pass the
+    // latest use seen and the last use.
+    home: List(?PReg),
+    spill: List(?i32),
+    next_use: List(u32),
+    latest: List(u32),
+    last: List(u32),
+    // Per instruction of the block: where its uses and results start in the flat arrays below,
+    // whether it is a call, and the position of the first call at or after it.
+    use_base: List(u32),
+    def_base: List(u32),
+    is_call: List(bool),
+    next_call: List(u32),
+    // Per use and per result of the block.
+    use_regs: List(VReg),
+    use_next: List(u32),
+    def_regs: List(VReg),
+    def_next: List(u32),
+    // The instruction being allocated.
+    cons: Constraints,
+    busy: RegSet,
+    fixed_uses: RegSet,
+    fixed_defs: RegSet,
+    // The value each register of `fixed_uses` must hold.
+    wanted: [64]?VReg,
+    pinned: RegSet,
+    operands: RegSet,
+    copies: RegSet,
+    temps: RegSet,
+    drop_after: RegSet,
+    // The spill area: where it starts from the stack pointer, the bytes the block uses, the most
+    // any block used.
+    spill_base: u32,
+    spill_used: u32,
+    pub(package) spill_top: u32,
+    /// The function calls or switches context.
+    pub(package) calls: bool,
+
+    /// An allocator for `f` with the registers `file`, whose spill area starts `spill_base`
+    /// bytes above the stack pointer.
+    pub(package) fn init(alloc: Allocator, file: RegFile, f: &Function, spill_base: u32) RegAlloc {
+        let int_set = RegSet.from(file.int_order)
+        let float_set = RegSet.from(file.float_order)
+        let keep = file.conv(f.conv).callee_saved
+        RegAlloc {
+            file,
+            banks: [int_set, float_set],
+            keep,
+            holder: [None] ** 64,
+            free: int_set.join(float_set),
+            written: RegSet.empty(),
+            reserved: RegSet.empty(),
+            home: List(?PReg).init(alloc),
+            spill: List(?i32).init(alloc),
+            next_use: List(u32).init(alloc),
+            latest: List(u32).init(alloc),
+            last: List(u32).init(alloc),
+            use_base: List(u32).init(alloc),
+            def_base: List(u32).init(alloc),
+            is_call: List(bool).init(alloc),
+            next_call: List(u32).init(alloc),
+            use_regs: List(VReg).init(alloc),
+            use_next: List(u32).init(alloc),
+            def_regs: List(VReg).init(alloc),
+            def_next: List(u32).init(alloc),
+            cons: Constraints.init(alloc),
+            busy: RegSet.empty(),
+            fixed_uses: RegSet.empty(),
+            fixed_defs: RegSet.empty(),
+            wanted: [None] ** 64,
+            pinned: RegSet.empty(),
+            operands: RegSet.empty(),
+            copies: RegSet.empty(),
+            temps: RegSet.empty(),
+            drop_after: RegSet.empty(),
+            spill_base,
+            spill_used: 0,
+            spill_top: 0,
+            calls: false,
+        }
+    }
+
+    /// Makes the tables of the values of `f`.
+    pub(package) fn prepare(self: &mut RegAlloc, f: &Function) Stop!void {
+        let values = f.vreg_count() as usize
+        self.home.push_n(values, None)?
+        self.spill.push_n(values, None)?
+        self.next_use.push_n(values, NONE)?
+        self.latest.push_n(values, NONE)?
+        self.last.push_n(values, NONE)?
+        Ok()
+    }
+
+    /// Frees the allocator.
+    pub(package) fn deinit(self: RegAlloc) {
+        let RegAlloc {
+            file: _,
+            banks: _,
+            keep: _,
+            holder: _,
+            free: _,
+            written: _,
+            reserved: _,
+            home,
+            spill,
+            next_use,
+            latest,
+            last,
+            use_base,
+            def_base,
+            is_call,
+            next_call,
+            use_regs,
+            use_next,
+            def_regs,
+            def_next,
+            cons,
+            busy: _,
+            fixed_uses: _,
+            fixed_defs: _,
+            wanted: _,
+            pinned: _,
+            operands: _,
+            copies: _,
+            temps: _,
+            drop_after: _,
+            spill_base: _,
+            spill_used: _,
+            spill_top: _,
+            calls: _,
+        } = self
+        home.deinit()
+        spill.deinit()
+        next_use.deinit()
+        latest.deinit()
+        last.deinit()
+        use_base.deinit()
+        def_base.deinit()
+        is_call.deinit()
+        next_call.deinit()
+        use_regs.deinit()
+        use_next.deinit()
+        def_regs.deinit()
+        def_next.deinit()
+        cons.deinit()
+    }
+
+    /// The callee-saved registers of the function's convention that the body wrote.
+    pub(package) fn saved(self: &RegAlloc) RegSet { self.written.meet(self.keep) }
+
+    /// Allocates and encodes the block `run`, the entry block when `entry`.
+    pub(package) fn block(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        run: Run(InstId),
+        entry: bool,
+    ) Stop!void {
+        self.scan(f, run, entry)?
+        self.holder = [None] ** 64
+        self.free = self.banks[0].join(self.banks[1])
+        self.spill_used = 0
+        for at in 0..run.len as usize {
+            let id = run.get(at.truncate(u32)) ?? break
+            let inst = f.inst(id)
+            if inst is .Pos(position) {
+                mark_line(e, position)?
+                continue
+            }
+            self.step(M, m, ctx, e, f, at, &inst)?
+        }
+        Ok()
+    }
+
+    // Passes 1 and 2: the flat arrays of the block's uses and results, and their next uses.
+    fn scan(self: &mut RegAlloc, f: &Function, run: Run(InstId), entry: bool) Stop!void {
+        self.use_base.clear()
+        self.def_base.clear()
+        self.is_call.clear()
+        self.use_regs.clear()
+        self.def_regs.clear()
+        self.reserved = RegSet.empty()
+        for at in 0..run.len {
+            let id = run.get(at) ?? break
+            let inst = f.inst(id)
+            self.use_base.push(self.use_regs.len().truncate(u32))?
+            self.def_base.push(self.def_regs.len().truncate(u32))?
+            var uses = inst.uses()
+            while uses.next() is Some(v) { self.use_regs.push(v)? }
+            var defs = inst.defs()
+            while defs.next() is Some(v) { self.def_regs.push(v)? }
+            self.is_call.push(is_call(&inst))?
+            if entry and inst is .Param(param) { self.reserve_param(f, param.part) }
+        }
+        self.use_base.push(self.use_regs.len().truncate(u32))?
+        self.def_base.push(self.def_regs.len().truncate(u32))?
+        self.use_next.clear()
+        self.use_next.push_n(self.use_regs.len(), NONE)?
+        self.def_next.clear()
+        self.def_next.push_n(self.def_regs.len(), NONE)?
+        self.next_call.clear()
+        self.next_call.push_n(run.len as usize + 1, NONE)?
+        self.backward(run.len as usize)
+        Ok()
+    }
+
+    fn reserve_param(self: &mut RegAlloc, f: &Function, part: Part) {
+        let regs = self.file.conv(f.conv)
+        if param_reg(regs, part) is Some(r) { self.reserved = self.reserved.with(r) }
+    }
+
+    fn backward(self: &mut RegAlloc, count: usize) {
+        var call = NONE
+        var at = count
+        while at > 0 {
+            at -= 1
+            if *(self.is_call.get(at) ?? &false) { call = at.truncate(u32) }
+            set_u32(&mut self.next_call, at, call)
+            let (ub, ue) = self.use_range(at)
+            for k in ub..ue {
+                let v = self.use_value(k)
+                set_u32(&mut self.use_next, k, get_u32(&self.latest, ix(v)))
+            }
+            for k in ub..ue {
+                let v = self.use_value(k)
+                if get_u32(&self.last, ix(v)) == NONE {
+                    set_u32(&mut self.last, ix(v), at.truncate(u32))
+                }
+                set_u32(&mut self.latest, ix(v), at.truncate(u32))
+            }
+            let (db, de) = self.def_range(at)
+            for j in db..de {
+                let d = self.def_value(j)
+                set_u32(&mut self.def_next, j, get_u32(&self.latest, ix(d)))
+            }
+        }
+    }
+
+    // Pass 3 for one instruction.
+    fn step(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        at: usize,
+        inst: &Inst,
+    ) Stop!void {
+        let (ub, ue) = self.use_range(at)
+        let (db, de) = self.def_range(at)
+        self.constrain(M, m, ctx, f, inst, ue - ub, de - db)?
+        self.evacuate(M, m, ctx, e, f, at, ub, ue)?
+        self.place_uses(M, m, ctx, e, f, at, ub, ue)?
+        self.take_temps(M, m, ctx, e, f, at)?
+        if not self.cons.early_defs { self.free_dying(ub, ue) }
+        self.place_defs(M, m, ctx, e, f, at, ub, db, de)?
+        m.encode(ctx, e, inst)?
+        self.after(ub, ue, db, de)
+        Ok()
+    }
+
+    // The constraints of `inst`: the defaults, the conventions, then the machine's.
+    fn constrain(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        f: &Function,
+        inst: &Inst,
+        uses: usize,
+        defs: usize,
+    ) Stop!void {
+        self.cons.reset(uses, defs)?
+        self.conventions(ctx, f, inst)?
+        m.constrain(f, inst, &mut self.cons)
+        self.fixed_uses = RegSet.empty()
+        self.fixed_defs = RegSet.empty()
+        for k in 0..uses {
+            if self.cons.use_at(k) is .Fixed(r) { self.fixed_uses = self.fixed_uses.with(r) }
+        }
+        for j in 0..defs {
+            if self.cons.def_at(j) is .Fixed(r) { self.fixed_defs = self.fixed_defs.with(r) }
+        }
+        let fixed = self.fixed_uses.join(self.fixed_defs)
+        self.busy = fixed.join(self.cons.clobbers).join(self.cons.early)
+        self.pinned = RegSet.empty()
+        self.operands = RegSet.empty()
+        self.copies = RegSet.empty()
+        self.temps = RegSet.empty()
+        self.drop_after = RegSet.empty()
+        Ok()
+    }
+
+    // The registers the conventions give the parts of calls, returns and parameters.
+    fn conventions(self: &mut RegAlloc, ctx: &Ctx, f: &Function, inst: &Inst) Stop!void {
+        let allocatable = self.banks[0].join(self.banks[1])
+        match *inst {
+            .Call(call) => {
+                let regs = self.file.conv(call.info.conv)
+                let first: usize = if call.callee is .Indirect(_) { 1 } else { 0 }
+                for (k, arg) in call.args.enumerate() {
+                    self.cons.set_use(first + k, part_use(ctx, regs, arg.part, false)?)
+                }
+                for (k, result) in call.results.enumerate() {
+                    self.cons.set_def(k, part_def(ctx, regs, result.part, true)?)
+                }
+                self.cons.clobber(allocatable.minus(regs.callee_saved))
+                self.calls = true
+            },
+            .Ret(parts) => {
+                let regs = self.file.conv(f.conv)
+                for (k, result) in parts.enumerate() {
+                    self.cons.set_use(k, part_use(ctx, regs, result.part, true)?)
+                }
+            },
+            .Param(param) => {
+                let regs = self.file.conv(f.conv)
+                self.cons.set_def(0, part_def(ctx, regs, param.part, false)?)
+            },
+            .CtxSwitch(_) => {
+                self.cons.clobber(allocatable.minus(self.file.c.callee_saved))
+                self.calls = true
+            },
+            _ => {},
+        }
+        Ok()
+    }
+
+    // Step 1: empties the registers the instruction fixes, clobbers or writes early of what
+    // must not stay there.
+    fn evacuate(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        at: usize,
+        ub: usize,
+        ue: usize,
+    ) Stop!void {
+        self.note_wanted(ub, ue)
+        let held = self.busy.minus(self.free)
+        var regs = held
+        while regs.lowest() is Some(r) {
+            regs = regs.without(r)
+            let w = self.holder[r.raw() as usize & 63] ?? continue
+            let (used, dies) = self.use_of(w, ub, ue)
+            let wanted = self.wanted_at(r)
+            let read_conflict = self.cons.early.has(r) or (wanted != None and wanted != Some(w))
+            let keep_conflict = self.cons.clobbers.has(r) or self.fixed_defs.has(r)
+            if used and not read_conflict {
+                if keep_conflict and not dies {
+                    self.spill_value(M, m, e, f, w, r)?
+                    self.drop_after = self.drop_after.with(r)
+                }
+                continue
+            }
+            self.relocate(M, m, ctx, e, f, at, w, r, used)?
+        }
+        self.clear_wanted()
+        Ok()
+    }
+
+    // Records which value each fixed use register must hold.
+    fn note_wanted(self: &mut RegAlloc, ub: usize, ue: usize) {
+        for k in ub..ue {
+            if self.cons.use_at(k - ub) is .Fixed(r) {
+                self.wanted[r.raw() as usize & 63] = Some(self.use_value(k))
+            }
+        }
+    }
+
+    fn wanted_at(self: &RegAlloc, r: PReg) ?VReg { self.wanted[r.raw() as usize & 63] }
+
+    fn clear_wanted(self: &mut RegAlloc) {
+        var regs = self.fixed_uses
+        while regs.lowest() is Some(r) {
+            regs = regs.without(r)
+            self.wanted[r.raw() as usize & 63] = None
+        }
+    }
+
+    // Moves `w` out of `r` to a free register, or, when none is free and the instruction does
+    // not read it, to its spill slot.
+    fn relocate(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        at: usize,
+        w: VReg,
+        r: PReg,
+        used: bool,
+    ) Stop!void {
+        let class = f.class_of(w)
+        let bank = Bank.from(class)
+        let avoid = self.busy.join(self.locked())
+        let prefer_keep = self.crosses_call(w, at)
+        var target = self.pick_free(bank, avoid, prefer_keep)
+        if target is None and used {
+            target = Some(self.take(M, m, ctx, e, f, bank, avoid, prefer_keep)?)
+        }
+        match target {
+            Some(s) => {
+                m.move(&mut e.sink, class, s, r)?
+                self.release(r)
+                self.assign(w, s)
+            },
+            None => {
+                self.spill_value(M, m, e, f, w, r)?
+                self.release(r)
+            },
+        }
+        Ok()
+    }
+
+    // Step 2: every use where its constraint wants it.
+    fn place_uses(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        at: usize,
+        ub: usize,
+        ue: usize,
+    ) Stop!void {
+        e.uses.clear()
+        e.uses.push_n(ue - ub, .Reg(PReg.MIN))?
+        for k in ub..ue {
+            if self.home_of(self.use_value(k)) is Some(s) { self.pinned = self.pinned.with(s) }
+        }
+        for k in ub..ue {
+            if self.cons.use_at(k - ub) is .Fixed(r) {
+                self.place_fixed(M, m, ctx, e, f, k - ub, k, r)?
+            }
+        }
+        for k in ub..ue {
+            let want = self.cons.use_at(k - ub)
+            if want is .Fixed(_) { continue }
+            let loc = self.place_free(M, m, ctx, e, f, at, k, want)?
+            set_loc(&mut e.uses, k - ub, loc)
+            if loc is .Reg(r) { self.operands = self.operands.with(r) }
+        }
+        Ok()
+    }
+
+    // A use fixed to `r`: copied or reloaded there, and kept there when it has no register.
+    fn place_fixed(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        index: usize,
+        k: usize,
+        r: PReg,
+    ) Stop!void {
+        let v = self.use_value(k)
+        let class = f.class_of(v)
+        set_loc(&mut e.uses, index, .Reg(r))
+        self.pinned = self.pinned.with(r)
+        self.operands = self.operands.with(r)
+        let had = self.home_of(v)
+        if had == Some(r) { return Ok() }
+        match had {
+            Some(s) => m.move(&mut e.sink, class, r, s)?,
+            None => m.reload(&mut e.sink, class, r, self.spill_slot(ctx, v)?)?,
+        }
+        self.written = self.written.with(r)
+        let lives = *(self.use_next.get(k) ?? &NONE) != NONE
+        let stays = self.cons.clobbers.join(self.fixed_defs).join(self.cons.early)
+        let allocatable = self.banks[0].join(self.banks[1])
+        if had is None and lives and allocatable.has(r) and not stays.has(r) {
+            self.assign(v, r)
+        } else {
+            self.copies = self.copies.with(r)
+            self.free = self.free.without(r)
+        }
+        Ok()
+    }
+
+    // A use that is not fixed: its register, its reload, or its spill slot.
+    fn place_free(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        at: usize,
+        k: usize,
+        want: Use,
+    ) Stop!Loc {
+        let v = self.use_value(k)
+        if self.home_of(v) is Some(s) { return Ok(.Reg(s)) }
+        if want is .RegOrStack { return Ok(.Stack(self.spill_slot(ctx, v)?)) }
+        let class = f.class_of(v)
+        let avoid = self.busy.join(self.locked())
+        let s = self.take(M, m, ctx, e, f, Bank.from(class), avoid, self.crosses_call(v, at))?
+        m.reload(&mut e.sink, class, s, self.spill_slot(ctx, v)?)?
+        self.assign(v, s)
+        self.pinned = self.pinned.with(s)
+        Ok(.Reg(s))
+    }
+
+    // The extra registers the encoder asked for.
+    fn take_temps(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        at: usize,
+    ) Stop!void {
+        _ = at
+        for bank in [Bank.Int, Bank.Float] {
+            e.temps_of(bank).clear()
+            for _ in 0..self.cons.temps[bank as usize] {
+                let avoid = self.busy.join(self.locked()).join(self.operands)
+                let r = self.take(M, m, ctx, e, f, bank, avoid, false)?
+                self.temps = self.temps.with(r)
+                self.free = self.free.without(r)
+                self.written = self.written.with(r)
+                e.temps_of(bank).push(r)?
+            }
+        }
+        Ok()
+    }
+
+    // Frees the registers of the values that die at this instruction.
+    fn free_dying(self: &mut RegAlloc, ub: usize, ue: usize) {
+        for k in ub..ue {
+            if *(self.use_next.get(k) ?? &NONE) != NONE { continue }
+            let v = self.use_value(k)
+            let r = self.home_of(v) ?? continue
+            if self.holder[r.raw() as usize & 63] != Some(v) { continue }
+            self.release(r)
+            self.set_home(v, None)
+            self.pinned = self.pinned.without(r)
+        }
+    }
+
+    // Step 3: a register for every result.
+    fn place_defs(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        at: usize,
+        ub: usize,
+        db: usize,
+        de: usize,
+    ) Stop!void {
+        e.defs.clear()
+        e.defs.push_n(de - db, PReg.MIN)?
+        for j in db..de {
+            if self.cons.def_at(j - db) is .Fixed(r) {
+                self.reserved = self.reserved.without(r)
+                self.copies = self.copies.without(r)
+                self.claim(e, j - db, self.def_value(j), r)
+            }
+        }
+        for j in db..de {
+            if self.cons.def_at(j - db) is .Tied(k) {
+                self.place_tied(M, m, ctx, e, f, at, ub, j, k as usize)?
+            }
+        }
+        for j in db..de {
+            if not (self.cons.def_at(j - db) is .Reg) { continue }
+            let d = self.def_value(j)
+            var avoid = self.busy.join(self.locked())
+            if self.cons.early_defs { avoid = avoid.join(self.operands) }
+            let r = self.take(
+                M,
+                m,
+                ctx,
+                e,
+                f,
+                Bank.from(f.class_of(d)),
+                avoid,
+                self.crosses_call(d, at),
+            )?
+            self.claim(e, j - db, d, r)
+        }
+        for j in db..de {
+            set_u32(&mut self.next_use, ix(self.def_value(j)), *(self.def_next.get(j) ?? &NONE))
+        }
+        Ok()
+    }
+
+    // A result in the register of use `k`, which is copied to a fresh register first when it
+    // lives on.
+    fn place_tied(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        at: usize,
+        ub: usize,
+        j: usize,
+        k: usize,
+    ) Stop!void {
+        let d = self.def_value(j)
+        let source = e.use_reg(k)
+        let dies = *(self.use_next.get(ub + k) ?? &NONE) == NONE
+        if dies and self.free.has(source) and not self.copies.has(source) {
+            self.claim(e, j - self.def_start(at), d, source)
+            return Ok()
+        }
+        let class = f.class_of(d)
+        let avoid = self.busy.join(self.locked()).join(self.operands)
+        let r = self.take(M, m, ctx, e, f, Bank.from(class), avoid, self.crosses_call(d, at))?
+        m.move(&mut e.sink, class, r, source)?
+        set_loc(&mut e.uses, k, .Reg(r))
+        self.claim(e, j - self.def_start(at), d, r)
+        Ok()
+    }
+
+    // Result `index` is `d` in `r`.
+    fn claim(self: &mut RegAlloc, e: &mut Emit, index: usize, d: VReg, r: PReg) {
+        self.assign(d, r)
+        self.pinned = self.pinned.with(r)
+        if e.defs.get_mut(index) is Some(at) { *at = r }
+    }
+
+    // Step 4: what the instruction held for itself is free again; values in clobbered registers
+    // and dead results lose their registers.
+    fn after(self: &mut RegAlloc, ub: usize, ue: usize, db: usize, de: usize) {
+        let allocatable = self.banks[0].join(self.banks[1])
+        self.free = self.free.join(
+            self.copies.join(self.temps).meet(allocatable).minus(self.held()),
+        )
+        var dropped = self.drop_after
+        while dropped.lowest() is Some(r) {
+            dropped = dropped.without(r)
+            let w = self.holder[r.raw() as usize & 63] ?? continue
+            if self.is_def_here(w, db, de) { continue }
+            self.set_home(w, None)
+            self.release(r)
+        }
+        if self.cons.early_defs { self.free_dying(ub, ue) }
+        for j in db..de {
+            if *(self.def_next.get(j) ?? &NONE) != NONE { continue }
+            let d = self.def_value(j)
+            if self.home_of(d) is Some(r) {
+                self.release(r)
+                self.set_home(d, None)
+            }
+        }
+        for k in ub..ue {
+            set_u32(&mut self.next_use, ix(self.use_value(k)), *(self.use_next.get(k) ?? &NONE))
+        }
+        self.written = self.written.join(self.cons.clobbers).join(self.cons.early)
+    }
+
+    // A register of `bank` outside `avoid`: a free one, or one emptied by evicting the value
+    // used furthest ahead.
+    fn take(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        ctx: &Ctx,
+        e: &mut Emit,
+        f: &Function,
+        bank: Bank,
+        avoid: RegSet,
+        prefer_keep: bool,
+    ) Stop!PReg {
+        if self.pick_free(bank, avoid, prefer_keep) is Some(r) { return Ok(r) }
+        var victim: ?PReg = None
+        var furthest: u32 = 0
+        for r in self.file.order(bank) {
+            if avoid.has(r) or self.locked().has(r) { continue }
+            let w = self.holder[r.raw() as usize & 63] ?? continue
+            let next = get_u32(&self.next_use, ix(w))
+            if victim is None or next > furthest {
+                victim = Some(r)
+                furthest = next
+            }
+        }
+        let r = victim
+            ?? return Err(
+                ctx.bug("native: an instruction needs more registers than the machine has"),
+            )
+        let w = self.holder[r.raw() as usize & 63]
+            ?? return Err(ctx.bug("native: an evicted register holds nothing"))
+        self.spill_value(M, m, e, f, w, r)?
+        self.set_home(w, None)
+        self.release(r)
+        Ok(r)
+    }
+
+    // A free register of `bank` outside `avoid`, callee-saved ones first when `prefer_keep`.
+    fn pick_free(self: &RegAlloc, bank: Bank, avoid: RegSet, prefer_keep: bool) ?PReg {
+        let open = self.free.minus(avoid).minus(self.locked())
+        for r in self.file.order(bank) {
+            if open.has(r) and self.keep.has(r) == prefer_keep { return Some(r) }
+        }
+        for r in self.file.order(bank) {
+            if open.has(r) { return Some(r) }
+        }
+        None
+    }
+
+    // Stores `w`, held in `r`, to its spill slot unless it is there already.
+    fn spill_value(
+        self: &mut RegAlloc,
+        comptime M: type,
+        m: &M,
+        e: &mut Emit,
+        f: &Function,
+        w: VReg,
+        r: PReg,
+    ) Stop!void {
+        if self.spill_of(w) is Some(_) { return Ok() }
+        let offset = (self.spill_base + self.spill_used).truncate(i32)
+        self.spill_used += SPILL_BYTES
+        if self.spill_used > self.spill_top { self.spill_top = self.spill_used }
+        if self.spill.get_mut(ix(w)) is Some(at) { *at = Some(offset) }
+        m.spill(&mut e.sink, f.class_of(w), offset, r)
+    }
+
+    fn spill_slot(self: &RegAlloc, ctx: &Ctx, v: VReg) Stop!i32 {
+        let offset = self.spill_of(v)
+            ?? return Err(ctx.bug("native: a value is in neither a register nor its spill slot"))
+        Ok(offset)
+    }
+
+    // The registers no allocation may take during this instruction.
+    fn locked(self: &RegAlloc) RegSet {
+        self.pinned.join(self.copies).join(self.temps).join(self.reserved)
+    }
+
+    // The registers that hold a value.
+    fn held(self: &RegAlloc) RegSet {
+        var set = RegSet.empty()
+        for (index, held) in self.holder.enumerate() {
+            if held is Some(_) and PReg.try_from(index.truncate(u8)) is Some(r) {
+                set = set.with(r)
+            }
+        }
+        set
+    }
+
+    fn assign(self: &mut RegAlloc, v: VReg, r: PReg) {
+        if self.holder[r.raw() as usize & 63] is Some(old) and old != v { self.set_home(old, None) }
+        self.holder[r.raw() as usize & 63] = Some(v)
+        self.set_home(v, Some(r))
+        self.free = self.free.without(r)
+        self.written = self.written.with(r)
+    }
+
+    fn release(self: &mut RegAlloc, r: PReg) {
+        self.holder[r.raw() as usize & 63] = None
+        if self.banks[0].has(r) or self.banks[1].has(r) { self.free = self.free.with(r) }
+    }
+
+    // True when `v` lives past a call after position `at`.
+    fn crosses_call(self: &RegAlloc, v: VReg, at: usize) bool {
+        get_u32(&self.next_call, at + 1) < get_u32(&self.last, ix(v))
+    }
+
+    // Whether the instruction reads `w`, and whether `w` dies there.
+    fn use_of(self: &RegAlloc, w: VReg, ub: usize, ue: usize) (bool, bool) {
+        for k in ub..ue {
+            if self.use_value(k) == w { return (true, *(self.use_next.get(k) ?? &NONE) == NONE) }
+        }
+        (false, false)
+    }
+
+    fn is_def_here(self: &RegAlloc, w: VReg, db: usize, de: usize) bool {
+        for j in db..de { if self.def_value(j) == w { return true } }
+        false
+    }
+
+    fn use_range(self: &RegAlloc, at: usize) (usize, usize) {
+        (get_u32(&self.use_base, at) as usize, get_u32(&self.use_base, at + 1) as usize)
+    }
+
+    fn def_range(self: &RegAlloc, at: usize) (usize, usize) {
+        (get_u32(&self.def_base, at) as usize, get_u32(&self.def_base, at + 1) as usize)
+    }
+
+    fn def_start(self: &RegAlloc, at: usize) usize { get_u32(&self.def_base, at) as usize }
+
+    fn use_value(self: &RegAlloc, k: usize) VReg { *(self.use_regs.get(k) ?? &VReg.MIN) }
+
+    fn def_value(self: &RegAlloc, j: usize) VReg { *(self.def_regs.get(j) ?? &VReg.MIN) }
+
+    fn home_of(self: &RegAlloc, v: VReg) ?PReg { *(self.home.get(ix(v)) ?? &None) }
+
+    fn set_home(self: &mut RegAlloc, v: VReg, r: ?PReg) {
+        if self.home.get_mut(ix(v)) is Some(at) { *at = r }
+    }
+
+    fn spill_of(self: &RegAlloc, v: VReg) ?i32 { *(self.spill.get(ix(v)) ?? &None) }
+}
+
+// True for the instructions after which no caller-saved register keeps its value.
+fn is_call(inst: &Inst) bool { inst is .Call(_) or inst is .CtxSwitch(_) }
+
+// The register a parameter part arrives in, `None` for a stack part.
+fn param_reg(regs: &ConvRegs, part: Part) ?PReg {
+    match part {
+        .Int(k) => Some(*(regs.int_args.get(k as usize)?)),
+        .Float(k) => Some(*(regs.float_args.get(k as usize)?)),
+        .Sret => regs.sret,
+        .Stack(_) => None,
+    }
+}
+
+// The constraint of an argument part (or, `results`, of a part that `ret` returns).
+fn part_use(ctx: &Ctx, regs: &ConvRegs, part: Part, results: bool) Stop!Use {
+    let found = match part {
+        .Int(k) => (if results { regs.int_results } else { regs.int_args }).get(k as usize),
+        .Float(k) => (if results { regs.float_results } else { regs.float_args }).get(k as usize),
+        .Sret => if results { None } else { regs.sret.as_ref() },
+        .Stack(_) => return Ok(.RegOrStack),
+    }
+    let r = found ?? return Err(ctx.bug("native: a part the convention has no register for"))
+    Ok(.Fixed(*r))
+}
+
+// The constraint of a result part of a call (`results`) or of a parameter part.
+fn part_def(ctx: &Ctx, regs: &ConvRegs, part: Part, results: bool) Stop!Def {
+    match part_use(ctx, regs, part, results)? {
+        .Fixed(r) => Ok(.Fixed(r)),
+        .Reg | .RegOrStack => Ok(.Reg),
+    }
+}
+
+fn ix(v: VReg) usize { v.raw() as usize }
+
+fn get_u32(list: &List(u32), at: usize) u32 { *(list.get(at) ?? &NONE) }
+
+fn set_u32(list: &mut List(u32), at: usize, value: u32) {
+    if list.get_mut(at) is Some(slot) { *slot = value }
+}
+
+fn set_loc(list: &mut List(Loc), at: usize, loc: Loc) {
+    if list.get_mut(at) is Some(slot) { *slot = loc }
+}
+
+// Records that the code of source position `position` starts at the current offset.
+fn mark_line(e: &mut Emit, position: u32) Stop!void {
+    let offset = e.sink.offset()
+    if e.lines.last_mut() is Some(row) and row.offset == offset {
+        row.pos = position
+        return Ok()
+    }
+    e.lines.push(LineRow { offset, pos: position })?
+    Ok()
+}

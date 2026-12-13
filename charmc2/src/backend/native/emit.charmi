@@ -1,0 +1,160 @@
+// backend.native.emit: what `Machine.encode` is given beside the instruction: the buffer, where
+// each operand is, and the function's labels and frame offsets.
+//
+// Exports, each imported by name (`import backend.native.emit.Emit`): `Emit`.
+//
+// The allocator owns one `Emit` per function and sets its operands before each call of
+// `encode`: `use_loc(i)` for the i-th use in the order of `Inst.uses()`, `def_reg(i)` for the
+// i-th result in the order of `Inst.defs()`, `temp(bank, i)` for the extra registers the
+// constraints asked for.  Blocks are labels `0` to the block count less one; the epilogue and the
+// trap sites have labels of their own, made when first asked for.
+
+import backend.lir.inst.BlockId
+import backend.lir.inst.SlotId
+import backend.lir.inst.TrapId
+import backend.native.machine.Bank
+import backend.native.machine.Loc
+import backend.native.machine.PReg
+import backend.native.sink.Label
+import backend.native.sink.LineRow
+import backend.native.sink.Sink
+import base.stop.Stop
+
+/// The state of one function's encoding that a machine reads and writes.
+pub const Emit = struct {
+    /// The code written so far.
+    pub mut sink: Sink,
+    pub(package) mut uses: List(Loc),
+    pub(package) mut defs: List(PReg),
+    pub(package) mut int_temps: List(PReg),
+    pub(package) mut float_temps: List(PReg),
+    // The offset of each slot from the stack pointer.
+    pub(package) mut slots: List(i32),
+    // The label of each trap site, made when a branch first needs it.
+    pub(package) mut trap_labels: List(?Label),
+    pub(package) mut epilogue: ?Label,
+    pub(package) mut next: ?BlockId,
+    pub(package) mut blocks: u32,
+    /// The code offset of each source position marker.
+    pub(package) mut lines: List(LineRow),
+
+    /// An empty state whose lists grow in `alloc`.
+    pub fn init(alloc: Allocator) Emit {
+        Emit {
+            sink: Sink.init(alloc),
+            uses: List(Loc).init(alloc),
+            defs: List(PReg).init(alloc),
+            int_temps: List(PReg).init(alloc),
+            float_temps: List(PReg).init(alloc),
+            slots: List(i32).init(alloc),
+            trap_labels: List(?Label).init(alloc),
+            epilogue: None,
+            next: None,
+            blocks: 0,
+            lines: List(LineRow).init(alloc),
+        }
+    }
+
+    /// Frees the state.
+    pub fn deinit(self: Emit) void {
+        let Emit {
+            sink,
+            uses,
+            defs,
+            int_temps,
+            float_temps,
+            slots,
+            trap_labels,
+            epilogue: _,
+            next: _,
+            blocks: _,
+            lines,
+        } = self
+        sink.deinit()
+        uses.deinit()
+        defs.deinit()
+        int_temps.deinit()
+        float_temps.deinit()
+        slots.deinit()
+        trap_labels.deinit()
+        lines.deinit()
+    }
+
+    /// Where use `index` is; register 0 for a use the instruction does not have.
+    pub fn use_loc(self: &Emit, index: usize) Loc { *(self.uses.get(index) ?? &Loc.Reg(PReg.MIN)) }
+
+    /// The register of use `index`, which the constraints asked to be a register.
+    pub fn use_reg(self: &Emit, index: usize) PReg {
+        match self.use_loc(index) {
+            .Reg(r) => r,
+            .Stack(_) => PReg.MIN,
+        }
+    }
+
+    /// The register of result `index`.
+    pub fn def_reg(self: &Emit, index: usize) PReg { *(self.defs.get(index) ?? &PReg.MIN) }
+
+    /// The extra register `index` of `bank`.
+    pub fn temp(self: &Emit, bank: Bank, index: usize) PReg {
+        let list = match bank {
+            .Int => &self.int_temps,
+            .Float => &self.float_temps,
+        }
+        *(list.get(index) ?? &PReg.MIN)
+    }
+
+    /// The offset of `slot` from the stack pointer.
+    pub fn slot_offset(self: &Emit, slot: SlotId) i32 {
+        *(self.slots.get(slot.raw() as usize) ?? &0)
+    }
+
+    /// The label of `block`.
+    pub fn block_label(self: &Emit, block: BlockId) Label {
+        Label.try_from(block.raw()) ?? Label.MIN
+    }
+
+    /// The block laid out after the one being encoded; `None` in the last block, which the
+    /// epilogue follows.
+    pub fn next_block(self: &Emit) ?BlockId { self.next }
+
+    /// The label of the shared epilogue.
+    pub fn epilogue_label(self: &mut Emit) Stop!Label {
+        if self.epilogue is Some(label) { return Ok(label) }
+        let label = self.sink.label()?
+        self.epilogue = Some(label)
+        Ok(label)
+    }
+
+    /// The label of the stub of trap site `site`.
+    pub fn trap_label(self: &mut Emit, site: TrapId) Stop!Label {
+        let index = site.raw() as usize
+        if self.trap_labels.len() <= index {
+            self.trap_labels.push_n(index + 1 - self.trap_labels.len(), None)?
+        }
+        if *(self.trap_labels.get(index) ?? &None) is Some(label) { return Ok(label) }
+        let label = self.sink.label()?
+        if self.trap_labels.get_mut(index) is Some(at) { *at = Some(label) }
+        Ok(label)
+    }
+
+    /// Resets the state for a new function of `blocks` blocks whose slots are at `slots`.
+    pub(package) fn start(self: &mut Emit, blocks: u32) Stop!void {
+        self.sink.clear()
+        self.sink.labels_up_to(blocks)?
+        self.trap_labels.clear()
+        self.lines.clear()
+        self.slots.clear()
+        self.epilogue = None
+        self.next = None
+        self.blocks = blocks
+        Ok()
+    }
+
+    // The extra registers of `bank`, for the allocator to fill.
+    pub(package) fn temps_of(self: &mut Emit, bank: Bank) &mut List(PReg) {
+        match bank {
+            .Int => &mut self.int_temps,
+            .Float => &mut self.float_temps,
+        }
+    }
+}

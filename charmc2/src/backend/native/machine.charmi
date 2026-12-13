@@ -1,0 +1,445 @@
+// backend.native.machine: what a target supplies to the native code generator, and the
+// vocabulary in which it describes its registers and the needs of its instructions.
+//
+// Exports, each imported by name (`import backend.native.machine.Machine`): `Machine`, `PReg`,
+// `RegSet`, `Bank`, `ConvRegs`, `RegFile`, `Use`, `Def`, `Constraints`, `Loc`, `Frame`.
+//
+// A target directory (`backend/x86_64`, `backend/arm64`) defines one type that satisfies
+// `Machine`; `backend.native.compile.compile` takes it as a comptime parameter, so every call into
+// the machine is static.  The split of the work:
+//
+// - Native decides where every value is: it reads the function once per block, allocates
+//   registers, inserts the moves, spills and reloads (through `Machine.move`, `spill` and
+//   `reload`), lays out the frame, and calls `Machine.encode` once per instruction with the
+//   locations it chose (`backend.native.emit.Emit`).
+// - The machine says, per instruction, what the allocator must respect (`constrain` fills a
+//   `Constraints`), and writes the bytes (`encode`).  Legalization of what LIR allows and the
+//   machine lacks is part of `encode`: an immediate that does not fit, an addressing mode the
+//   machine has no form for, a three-operand instruction on a two-operand machine.  For that it
+//   keeps its own scratch registers, which it leaves out of `RegFile`'s allocation orders and
+//   may use freely inside one `encode` (x86-64: `r11`, `xmm15`; AArch64: `x16`, `x17`).
+// - The optional instruction groups of `backend.lir.caps` the machine does not declare in
+//   `capabilities` are expanded before allocation (`backend.native.legalize`); `encode` never
+//   sees one.
+//
+// Registers.  A `PReg` is the machine's own number for a register, from 0 to 63, so that a
+// `RegSet` is one 64-bit mask.  Each register belongs to one `Bank`.  The `RegFile` lists the
+// registers the allocator may use, per bank, in the order it tries them, and the registers of
+// each calling convention (`ConvRegs`): the k-th integer argument is `int_args[k]`, and so on.
+// What a target reserves (the stack pointer, the frame pointer, the scratch registers, Apple's
+// platform register `x18`) is in no allocation order.
+//
+// Constraints.  For every instruction the allocator first fills a `Constraints` with the
+// defaults: every use in a register of its class (`Use.Reg`), every result in a register of its
+// class (`Def.Reg`).  For the instructions that cross a call boundary it fills in the convention
+// from the `RegFile`: the register parts of `call`, `ret` and `param` are `Fixed` to their
+// registers, stack parts are `RegOrStack`, and a call or `ctx_switch` clobbers every allocatable
+// register the convention does not preserve.  Then `constrain` may tighten any of it.  Uses are
+// numbered in the order of `Inst.uses()`, results in the order of `Inst.defs()`.
+//
+// - `Use.Fixed(r)`: the value is in `r` when the instruction runs (the shift amount in `rcx`).
+// - `Use.RegOrStack`: the encoder may be given the value's spill slot instead of a register.
+// - `Def.Fixed(r)`: the result appears in `r` (the quotient in `rax`).
+// - `Def.Tied(k)`: the result is in the register of use `k`.  The allocator copies use `k` to the
+//   result's register first when that value lives on, so the encoder of a two-operand form sees
+//   the two in the same register and never in the register of another use.
+// - `clobbers`: registers the instruction writes beside its results.  No value that lives past
+//   the instruction stays in one.
+// - `early`: registers written before every use has been read.  No use is in one.
+// - `early_defs`: the results are written before every use has been read, so a result never
+//   shares a register with a use (by default a result may take the register of a use that dies
+//   at the instruction).
+// - `temps`: the number of extra registers of each bank the encoder wants for itself.  They hold
+//   no value and are free again after the instruction.
+//
+// Frames.  A frame, from the stack pointer up: the `out` area (the stack arguments of calls, at
+// offset 0), the slots, the spill slots, then the machine's save area (the callee-saved
+// registers the body uses, the frame record).  Above it is the caller's `out` area, which is this
+// activation's `in`.  The encoder addresses the slots, the spill slots and `out` from the stack
+// pointer (`Emit.slot_offset`, `Loc.Stack`), and `in` from the frame pointer, whose distance to
+// `in` is the machine's own.  The body is encoded before the prologue, because which callee-saved
+// registers it uses and how many spill slots it needs are known only at its end: native then
+// calls `epilogue` once (every `ret` jumps to it, but for the last block, which falls into it),
+// `trap_stub` for each trap site the body reached, and `prologue`, whose bytes go in front of all
+// the others.  A machine therefore never needs a frame size inside the body.
+//
+// The prologue of every machine keeps a frame pointer, probes a frame larger than a page by
+// touching each page from the top down before the stack pointer passes it (inline, no routine is
+// called), and realigns the stack pointer when `Frame.align` is more than the convention's stack
+// alignment.
+
+import backend.abi.parts.Conv
+import backend.lir.caps.Capabilities
+import backend.lir.function.Function
+import backend.lir.function.TrapSite
+import backend.lir.inst.Class
+import backend.lir.inst.Inst
+import backend.native.emit.Emit
+import backend.native.sink.Fixup
+import backend.native.sink.Sink
+import base.ctx.Ctx
+import base.stop.Stop
+import std.testing.expect
+
+/// A machine register, by the machine's own number from 0 to 63.  1 byte.
+pub const PReg = distinct(.niche) u8
+
+/// The most registers a machine may number.
+pub const MAX_REGS: u32 = 64
+
+/// A set of machine registers: bit `r` is register `r`.
+pub const RegSet = struct {
+    pub bits: u64,
+
+    /// The empty set.
+    pub fn empty() RegSet { RegSet { bits: 0 } }
+
+    /// The set of the registers in `regs`.
+    pub fn from(regs: []PReg) RegSet {
+        var set = RegSet.empty()
+        for r in regs { set = set.with(r) }
+        set
+    }
+
+    /// The set with `r` added.
+    pub fn with(self: RegSet, r: PReg) RegSet { RegSet { bits: self.bits | bit(r) } }
+
+    /// The set with `r` removed.
+    pub fn without(self: RegSet, r: PReg) RegSet { RegSet { bits: self.bits & ~bit(r) } }
+
+    /// True when `r` is in the set.
+    pub fn has(self: &RegSet, r: PReg) bool { self.bits & bit(r) != 0 }
+
+    /// The registers of both sets.
+    pub fn join(self: RegSet, other: RegSet) RegSet { RegSet { bits: self.bits | other.bits } }
+
+    /// The registers of `self` that are not in `other`.
+    pub fn minus(self: RegSet, other: RegSet) RegSet { RegSet { bits: self.bits & ~other.bits } }
+
+    /// The registers in both sets.
+    pub fn meet(self: RegSet, other: RegSet) RegSet { RegSet { bits: self.bits & other.bits } }
+
+    /// True when the set has no register.
+    pub fn is_empty(self: &RegSet) bool { self.bits == 0 }
+
+    /// The register with the lowest number, `None` for the empty set.
+    pub fn lowest(self: &RegSet) ?PReg {
+        if self.bits == 0 { return None }
+        PReg.try_from(lowest_bit(self.bits))
+    }
+}
+
+// The number of the lowest bit set in `bits`, which is not 0: the de Bruijn sequence
+// 0x03F79D71B4CB0A89 shifted by that number has a different top six bits for each.
+fn lowest_bit(bits: u64) u8 {
+    let alone = bits & (0 -% bits)
+    let top = ((alone *% DE_BRUIJN) >> 58) as usize & 63
+    DE_BRUIJN_BITS[top]
+}
+
+const DE_BRUIJN: u64 = 0x03F7_9D71_B4CB_0A89
+const DE_BRUIJN_BITS: [64]u8 = [
+    0,
+    1,
+    48,
+    2,
+    57,
+    49,
+    28,
+    3,
+    61,
+    58,
+    50,
+    42,
+    38,
+    29,
+    17,
+    4,
+    62,
+    55,
+    59,
+    36,
+    53,
+    51,
+    43,
+    22,
+    45,
+    39,
+    33,
+    30,
+    24,
+    18,
+    12,
+    5,
+    63,
+    47,
+    56,
+    27,
+    60,
+    41,
+    37,
+    16,
+    54,
+    35,
+    52,
+    21,
+    44,
+    32,
+    23,
+    11,
+    46,
+    26,
+    40,
+    15,
+    34,
+    20,
+    31,
+    10,
+    25,
+    14,
+    19,
+    9,
+    13,
+    8,
+    7,
+    6,
+]
+
+// The bit of `r` in a `RegSet`.
+fn bit(r: PReg) u64 { (1u64).shl_wrapping(r.raw() as u32 & 63) }
+
+/// The kind of register a value of a class lives in.
+pub const Bank = enum(u8) {
+    Int = 0,
+    Float = 1,
+
+    /// The bank of the values of `class`.
+    pub fn from(class: Class) Bank { if class.is_int() { .Int } else { .Float } }
+}
+
+/// The registers of one calling convention on a machine.
+pub const ConvRegs = struct {
+    /// The k-th integer argument register is `int_args[k]`.
+    pub int_args: []PReg,
+    /// The k-th float argument register.
+    pub float_args: []PReg,
+    /// The k-th integer result register.
+    pub int_results: []PReg,
+    /// The k-th float result register.
+    pub float_results: []PReg,
+    /// The register of the `Sret` part, where the convention has one (AAPCS64 `x8`).
+    pub sret: ?PReg,
+    /// The allocatable registers a callee preserves.  Every other allocatable register is
+    /// clobbered by a call.
+    pub callee_saved: RegSet,
+}
+
+/// The registers of a machine as the allocator sees them.
+pub const RegFile = struct {
+    /// The integer registers the allocator may use, in the order it tries them.
+    pub int_order: []PReg,
+    /// The float registers the allocator may use, in the order it tries them.
+    pub float_order: []PReg,
+    /// The registers of `Conv.C`.
+    pub c: ConvRegs,
+    /// The registers of `Conv.Charmi`.
+    pub charmi: ConvRegs,
+
+    /// The registers of `conv`.
+    pub fn conv(self: &RegFile, conv: Conv) &ConvRegs {
+        match conv {
+            .C => &self.c,
+            .Charmi => &self.charmi,
+        }
+    }
+
+    /// The allocation order of `bank`.
+    pub fn order(self: &RegFile, bank: Bank) []PReg {
+        match bank {
+            .Int => self.int_order,
+            .Float => self.float_order,
+        }
+    }
+
+    /// Every allocatable register.
+    pub fn allocatable(self: &RegFile) RegSet {
+        RegSet.from(self.int_order).join(RegSet.from(self.float_order))
+    }
+}
+
+/// Where a use must be when its instruction runs.
+pub const Use = enum {
+    /// Any register of its bank.
+    Reg,
+    /// This register.
+    Fixed(PReg),
+    /// A register, or the value's spill slot when it is not in one.
+    RegOrStack,
+}
+
+/// Where a result appears.
+pub const Def = enum {
+    /// Any register of its bank.
+    Reg,
+    /// This register.
+    Fixed(PReg),
+    /// The register of the use with this number.
+    Tied(u8),
+}
+
+/// The most uses or results one instruction may have beside the parts of a call or return.
+pub const MAX_OPERANDS: usize = 8
+
+/// What the allocator must respect for one instruction.  Made and reset by the allocator;
+/// `Machine.constrain` changes what it needs to.
+pub const Constraints = struct {
+    /// One per use, in the order of `Inst.uses()`.
+    pub uses: List(Use),
+    /// One per result, in the order of `Inst.defs()`.
+    pub defs: List(Def),
+    /// Written by the instruction beside its results.
+    pub clobbers: RegSet,
+    /// Written before every use is read.
+    pub early: RegSet,
+    /// The results are written before every use is read.
+    pub early_defs: bool,
+    /// Extra registers the encoder wants, per bank (`Bank as usize`).
+    pub temps: [2]u8,
+
+    /// Empty constraints whose lists grow in `alloc`.
+    pub fn init(alloc: Allocator) Constraints {
+        Constraints {
+            uses: List(Use).init(alloc),
+            defs: List(Def).init(alloc),
+            clobbers: RegSet.empty(),
+            early: RegSet.empty(),
+            early_defs: false,
+            temps: [0, 0],
+        }
+    }
+
+    /// Frees the lists.
+    pub fn deinit(self: Constraints) void {
+        let Constraints { uses, defs, clobbers: _, early: _, early_defs: _, temps: _ } = self
+        uses.deinit()
+        defs.deinit()
+    }
+
+    /// Back to the defaults for an instruction of `uses` uses and `defs` results.
+    pub fn reset(self: &mut Constraints, uses: usize, defs: usize) Stop!void {
+        self.uses.clear()
+        self.defs.clear()
+        self.uses.push_n(uses, .Reg)?
+        self.defs.push_n(defs, .Reg)?
+        self.clobbers = RegSet.empty()
+        self.early = RegSet.empty()
+        self.early_defs = false
+        self.temps = [0, 0]
+        Ok()
+    }
+
+    /// Sets the constraint of use `index`; nothing for a use the instruction does not have.
+    pub fn set_use(self: &mut Constraints, index: usize, want: Use) void {
+        if self.uses.get_mut(index) is Some(at) { *at = want }
+    }
+
+    /// Sets the constraint of result `index`; nothing for a result the instruction does not have.
+    pub fn set_def(self: &mut Constraints, index: usize, want: Def) void {
+        if self.defs.get_mut(index) is Some(at) { *at = want }
+    }
+
+    /// Adds `regs` to the registers the instruction writes.
+    pub fn clobber(self: &mut Constraints, regs: RegSet) void {
+        self.clobbers = self.clobbers.join(regs)
+    }
+
+    /// Asks for `count` extra registers of `bank`.
+    pub fn want_temps(self: &mut Constraints, bank: Bank, count: u8) void {
+        self.temps[bank as usize] = count
+    }
+
+    /// The constraint of use `index`.
+    pub fn use_at(self: &Constraints, index: usize) Use { *(self.uses.get(index) ?? &Use.Reg) }
+
+    /// The constraint of result `index`.
+    pub fn def_at(self: &Constraints, index: usize) Def { *(self.defs.get(index) ?? &Def.Reg) }
+}
+
+/// Where the encoder finds a use.
+pub const Loc = enum {
+    Reg(PReg),
+    /// The value's spill slot, at this offset from the stack pointer.
+    Stack(i32),
+}
+
+/// What the prologue and the epilogue need to know of the body.
+pub const Frame = struct {
+    /// Bytes from the stack pointer to the save area: the `out` area, the slots and the spill
+    /// slots, a multiple of `align`.
+    pub body_bytes: u32,
+    /// The largest alignment a slot needs, at least the convention's stack alignment.
+    pub align: u32,
+    /// The callee-saved registers the body writes: the prologue saves them, the epilogue
+    /// restores them.
+    pub saved: RegSet,
+    /// The body calls a function (or switches context).
+    pub calls: bool,
+    /// The convention by which the function is called.
+    pub conv: Conv,
+}
+
+/// A target's half of the native code generator.  See the module comment for the division of
+/// the work.
+pub const Machine = interface {
+    /// The registers the allocator may use and the registers of the conventions.
+    fn registers(self: &Self) RegFile
+
+    /// The optional groups of instructions the machine encodes.
+    fn capabilities(self: &Self) Capabilities
+
+    /// The convention's stack alignment at a call, in bytes.
+    fn stack_align(self: &Self) u32
+
+    /// Tightens the default constraints in `c` for `inst` of `f`.
+    fn constrain(self: &Self, f: &Function, inst: &Inst, c: &mut Constraints) void
+
+    /// Appends the code of `inst`, whose operands are where `e` says.
+    fn encode(self: &Self, ctx: &Ctx, e: &mut Emit, inst: &Inst) Stop!void
+
+    /// Appends a copy of register `src` to register `dst`, both of `class`'s bank.
+    fn move(self: &Self, sink: &mut Sink, class: Class, dst: PReg, src: PReg) Stop!void
+
+    /// Appends a store of `src`, of `class`, to the stack at `offset` from the stack pointer.
+    fn spill(self: &Self, sink: &mut Sink, class: Class, offset: i32, src: PReg) Stop!void
+
+    /// Appends a load of `dst`, of `class`, from the stack at `offset` from the stack pointer.
+    fn reload(self: &Self, sink: &mut Sink, class: Class, dst: PReg, offset: i32) Stop!void
+
+    /// Appends the prologue of a body with `frame`; the distance in bytes from the canonical
+    /// frame address (the stack pointer before the call) down to the stack pointer after it.
+    fn prologue(self: &Self, sink: &mut Sink, frame: &Frame) Stop!u32
+
+    /// Appends the epilogue, which returns to the caller.
+    fn epilogue(self: &Self, sink: &mut Sink, frame: &Frame) Stop!void
+
+    /// Appends the out-of-line code of a trap site: the address of the site's message and its
+    /// length as the first two integer arguments of the C convention, and a call of
+    /// `TRAP_ROUTINE` (`RelocTarget.TrapRoutine`).  The stack pointer is the body's.
+    fn trap_stub(self: &Self, sink: &mut Sink, f: &Function, site: TrapSite) Stop!void
+
+    /// Writes into `code` the branch `fixup` to the code offset `target`; false when the form
+    /// it chose cannot reach that far.
+    fn patch(self: &Self, code: []mut u8, fixup: Fixup, target: u32) bool
+}
+
+fn p(n: u8) PReg { PReg.try_from(n) ?? PReg.MIN }
+
+test "a register set is a mask of the register numbers" {
+    let set = RegSet.from(&[p(0), p(5), p(63)])
+    expect set.has(p(5)) and set.has(p(63)) and not set.has(p(4))
+    expect set.lowest() == Some(p(0)) and set.without(p(0)).lowest() == Some(p(5))
+    expect set.minus(RegSet.from(&[p(5)])).bits == set.without(p(5)).bits
+    expect RegSet.empty().lowest() is None and RegSet.empty().is_empty()
+    expect PReg.size == 1 and (?PReg).size == 1
+    expect Bank.from(.I8) == .Int and Bank.from(.F32) == .Float
+}
