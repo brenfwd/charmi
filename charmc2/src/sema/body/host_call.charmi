@@ -1,0 +1,99 @@
+// sema.body.host_call: a call of an intrinsic the compile-time host answers (10.1, `meta.lit`).
+//
+// Exports, each imported by name (`import sema.body.host_call.host_call`): `host_call`, `call_host`.
+//
+// The declaration is body-less and its parameters are `comptime` (`anytype` among them), so its
+// signature gives no function type.  A call is typed by the intrinsic's row instead
+// (`sema.builtin.intrinsic_rows`): each argument is checked against the row's shape for its
+// parameter (`[]u8`, `Ast(.Expr)`, or what it is written as for `anytype`), the result is the
+// row's, and the callee is the declaration's function reference with the `fn` type those make.
+// The interpreter answers it through the host (`interp.host.Callee.Answered`), so the call is a
+// plain `Fn` call to lowering.  Precedent: rustc's `intrinsics` called through the ordinary call
+// path with the signature taken from the intrinsic's own definition.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.codes.Code as DiagCode
+import diag.diagnostic.Builder
+import sema.builtin.intrinsics.IntrinsicRow
+import sema.builtin.intrinsics.Shape
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.tt.ids.NodeId
+import sema.tt.node.Call
+import syntax.tree.Node
+import types.key.FnKey
+import types.key.FnValue
+import types.key.Param
+import types.key.TypeId
+import types.key.U8
+
+/// The call `at` of the host-answered intrinsic `decl` of `row`, converted to `want`.
+pub fn host_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    row: &IntrinsicRow,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    if args.len != row.params.len {
+        let made = Builder.init(
+            cx.scratch(),
+            DiagCode.WrongArgumentCount,
+            cx.pos(at),
+            "wrong number of arguments",
+            "an intrinsic takes the arguments its declaration lists",
+        )
+        cx.report(made.finish())
+        return cx.error_node(at)
+    }
+    defer var nodes = List(NodeId).init(cx.scratch())
+    for (i, arg) in args.enumerate() {
+        let expect = match shape_type(cx, row.params[i].shape)? {
+            Some(ty) => Expect.init(ty, Why.rule(.Arg)),
+            None => Expect.infer(),
+        }
+        let node = cx.value(arg, expect)?
+        nodes.push(node)?
+    }
+    let result = shape_type(cx, row.result)?
+        ?? return Err(cx.unimplemented("a compile-time intrinsic with this result"))
+    let made = call_host(cx, at, decl, nodes.as_slice(), result)?
+    cx.convert(made, want)
+}
+
+/// The call of the host-answered `decl` with the checked `args`, of type `result`: its function
+/// reference is typed by the arguments.
+pub fn call_host(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    args: []NodeId,
+    result: TypeId,
+) Stop!NodeId {
+    defer var params = List(Param).init(cx.scratch())
+    for arg in args { params.push(Param { ty: cx.tree().ty(arg), escape: .May })? }
+    let host = cx.host()
+    let key = FnKey { params: params.as_slice(), result, conv: .Charmi, variadic: false }
+    let ty = host.pool.intern_type(cx.ctx(), host.decls, .Fn(key))?
+    let function = host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue {
+        ty,
+        target: .Decl(decl)
+    }))?
+    cx.node(result, at, .Call(Call { callee: .Fn(function), args, spawn: None }))
+}
+
+// The type a shape stands for in the code operations; `None` for `anytype` and the shapes no
+// code operation takes.
+fn shape_type(@noescape cx: &Cx, shape: Shape) Stop!?TypeId {
+    let host = cx.host()
+    let ctx = cx.ctx()
+    match shape {
+        .Bytes => Ok(Some(host.pool.slice_of(U8, false)?)),
+        .Tokens | .Token => Ok(Some(host.pool.intern_type(ctx, host.decls, .Code(.Tokens))?)),
+        .AstExpr => Ok(Some(host.pool.intern_type(ctx, host.decls, .Code(.Expr))?)),
+        _ => Ok(None),
+    }
+}

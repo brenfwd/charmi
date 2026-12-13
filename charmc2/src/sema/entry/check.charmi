@@ -1,0 +1,229 @@
+// sema.entry.check: the compute of the `entry` query: which `main` a module has and whether its
+// signature is one of the permitted forms (specification 7.3 and 10.3.1).
+//
+// Exports, each imported by name (`import sema.entry.check.find`): `find`.
+//
+// `find` looks `main` up in the module's items, reads its `signature` and judges it:
+//
+//     pub fn main() void             pub fn main() i32
+//     pub fn main(env: &Env) R       pub fn main(env: Env) R        R: void, !void, E!void
+//
+// Anything else is T0501, reported into the query's own buffer with the installed compiler's words
+// (probed 2026-12-13): one note per fault, in the order of the head (visibility, parameters,
+// result), and the help that lists the forms.  A refused `main` gives `None`, so no start-up is
+// generated for it (10.3.1 rule 10).
+
+import base.decl.DeclId
+import base.stop.Stop
+import cir.types.Types
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import sema.queries.entry.Ending
+import sema.queries.entry.MainFn
+import sema.queries.entry.Takes
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.module_items.ModuleItems
+import sema.queries.module_items.NamedItem
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import std.str.Str
+import std.str.fmt
+import types.facts.Table
+import types.key.ERROR
+import types.key.I32
+import types.key.NominalKind
+import types.key.TypeId
+import types.key.VOID
+
+/// The path of the standard library's `Env` type (7.3).
+const ENV_PATH: []u8 = "std.env::Env"
+const LABEL: []u8 = "invalid signature"
+const MESSAGE: []u8 = "invalid `main` signature"
+const HELP: []u8 =
+    "use `pub fn main() i32`, `pub fn main() void` or `pub fn main(env: &Env) !void` (also `void` or `E!void`; `env: Env` to own the `Env`)"
+
+// The spelling of `ty` in a message, in the job's memory.
+fn spell(db: &Db(Host), ty: TypeId) Stop![]u8 {
+    let host = db.host()
+    let ctx = db.ctx()
+    defer var facts = Table.init(ctx.alloc())
+    let spelled = Types { pool: host.pool, decls: host.decls, facts: &facts }.text(ctx, ty)?
+    // The installed compiler writes a path with dots only (`std.env.Env`).
+    let (Ok(text), Ok(from), Ok(to)) = (
+        Str.from_utf8(spelled),
+        Str.from_utf8("::"),
+        Str.from_utf8("."),
+    ) else { return Ok(spelled) }
+    let dotted = text.replace(ctx.alloc(), from, to)?
+    Ok(message_of(ctx.alloc(), Ok(dotted)))
+}
+
+/// The `main` of `module`, `None` when it has none or its signature is refused (reported).
+pub fn find(db: &Db(Host), module: DeclId) Stop!?MainFn {
+    let items = db.get(ModuleItems, DeclKey.from(module))?
+    let host = db.host()
+    for named in items.names {
+        if host.symbols.text(named.name) != "main" or named.kind != .Fn { continue }
+        let sig = db.get(Signature, DeclKey.from(named.decl))?
+        if sig.failed { return Ok(None) }
+        return judge(db, &named, sig)
+    }
+    Ok(None)
+}
+
+// Judges the head of the `main` that `named` declares.
+fn judge(db: &Db(Host), named: &NamedItem, sig: &FnSig) Stop!?MainFn {
+    var notes = List([]u8).init(db.ctx().alloc())
+    defer notes.deinit()
+    if named.vis != .Pub { notes.push("`main` must be `pub`")? }
+    let result = sig.result ?? return Err(db.ctx().unimplemented("a generic main"))
+    let takes = judge_params(db, sig, &mut notes)?
+    let ending = judge_result(db, sig, result, takes, &mut notes)?
+    if notes.len() > 0 {
+        report(db, named.decl, notes.as_slice())?
+        return Ok(None)
+    }
+    let Some(ending) = ending else { return Ok(None) }
+    Ok(Some(MainFn { decl: named.decl, takes, ending, result }))
+}
+
+// What `main` takes; the notes the parameters earn.
+fn judge_params(db: &Db(Host), sig: &FnSig, notes: &mut List([]u8)) Stop!Takes {
+    let alloc = db.ctx().alloc()
+    if sig.params.len > 1 {
+        let count = sig.params.len
+        let text = fmt("`main` takes at most one parameter, `env: Env` (it has {})", count)
+        notes.push(message_of(alloc, text.to_string(alloc)))?
+    }
+    let Some(first) = sig.params.get(0) else { return Ok(Takes.Nothing) }
+    let ty = first.ty ?? return Err(db.ctx().unimplemented("a generic main"))
+    match env_use(db, ty) {
+        .Borrowed => return Ok(Takes.Borrowed),
+        .Owned => return Ok(Takes.Owned),
+        .Other => {},
+    }
+    let shown = spell(db, ty)?
+    let advice = if wraps_env(db, ty) {
+        " (take `env: &Env` to borrow it, or `env: Env` to own it)"
+    } else {
+        ""
+    }
+    let text = fmt("`main`'s parameter must be std.env's `Env`, not `{}`{}", shown, advice)
+    notes.push(message_of(alloc, text.to_string(alloc)))?
+    Ok(Takes.Borrowed)
+}
+
+// What a parameter type is to the start-up.
+const EnvUse = enum { Borrowed, Owned, Other }
+
+// `&Env` is lent, `Env` is owned, anything else is no `Env`.
+fn env_use(db: &Db(Host), ty: TypeId) EnvUse {
+    match db.host().pool.type_key(ty) {
+        .Ref(key) => if not key.exclusive and is_env(db, key.to) { .Borrowed } else { .Other },
+        _ => if is_env(db, ty) { .Owned } else { .Other },
+    }
+}
+
+// Whether `ty` is a reference or pointer to `Env` of some kind (the advice applies to it).
+fn wraps_env(db: &Db(Host), ty: TypeId) bool {
+    match db.host().pool.type_key(ty) {
+        .Ref(key) => is_env(db, key.to),
+        .Ptr(key) => is_env(db, key.to),
+        _ => false,
+    }
+}
+
+// Whether `ty` is the standard library's `Env`.
+fn is_env(db: &Db(Host), ty: TypeId) bool {
+    let host = db.host()
+    let found = host.decls.parse_path(ENV_PATH, host.symbols)
+    let Ok(Some(env)) = found else { return false }
+    match host.pool.type_key(ty) {
+        .Nominal(key) => key.decl == env,
+        _ => false,
+    }
+}
+
+// The ending `main`'s result is, `None` for a refused one; the notes it earns.
+fn judge_result(
+    db: &Db(Host),
+    sig: &FnSig,
+    result: TypeId,
+    takes: Takes,
+    notes: &mut List([]u8),
+) Stop!?Ending {
+    let alloc = db.ctx().alloc()
+    if result == VOID { return Ok(Some(Ending.Void)) }
+    if result == I32 and takes == .Nothing { return Ok(Some(Ending.Status)) }
+    if result == ERROR { return Ok(None) }
+    if db.host().pool.type_key(result) is .ErrorUnion(pair) {
+        if takes != .Nothing and pair.ok == VOID {
+            if sig.form == .InferredSet or is_error_enum(db, pair.err) {
+                return Ok(Some(Ending.Errors))
+            }
+            let shown = spell(db, pair.err)?
+            let text = fmt(
+                "`main`'s error type must be an error enum, not `{}` (the start-up prints the failing variant's name)",
+                shown,
+            )
+            notes.push(message_of(alloc, text.to_string(alloc)))?
+            return Ok(None)
+        }
+    }
+    let shown = spell(db, result)?
+    let text = if takes == .Nothing {
+        fmt(
+            "`main` without parameters must return `i32` or `void`, not `{}` (take `env: Env` to return `!void`)",
+            shown,
+        ).to_string(alloc)
+    } else if result == I32 {
+        fmt(
+            "`main(env: Env)` returns `void`, `!void` or `E!void`, not `{}` (exit with another status through `std.process.exit`)",
+            shown,
+        ).to_string(alloc)
+    } else {
+        fmt("`main(env: Env)` must return `void`, `!void` or `E!void`, not `{}`", shown).to_string(
+            alloc,
+        )
+    }
+    notes.push(message_of(alloc, text))?
+    Ok(None)
+}
+
+// An error type `main` may return: an enum.
+fn is_error_enum(db: &Db(Host), ty: TypeId) bool {
+    match db.host().pool.type_key(ty) {
+        .Nominal(key) => key.kind == NominalKind.Enum,
+        _ => false,
+    }
+}
+
+// Reports T0501 at the name of `main`.
+fn report(db: &Db(Host), decl: DeclId, notes: [][]u8) Stop!void {
+    let host = db.host()
+    let alloc = db.ctx().alloc()
+    let at = name_pos(db, decl)?
+    var b = Builder.init(alloc, Code.InvalidMain, at, LABEL, MESSAGE)
+    for note in notes { b.note(note) }
+    b.help(HELP)
+    var buf = Buf.for_decl(alloc, host.decls.fingerprint(decl))
+    buf.report(b.finish())
+    db.report(buf)
+}
+
+// The place of a declaration's name: the first token of its node that spells it.
+fn name_pos(db: &Db(Host), decl: DeclId) Stop!Pos {
+    let host = db.host()
+    let Some(found) = host.item(db.job(), decl)? else { return Ok(Pos.rel(0, 0)) }
+    let syn = found.syntax
+    let name = host.symbols.text(host.decls.segment(decl).name)
+    for tok in syn.tokens(found.node) {
+        if syn.token_text(tok) == name { return Ok(Pos.Abs(syn.token_span(tok))) }
+    }
+    Ok(Pos.Abs(syn.token_span(syn.main_token(found.node))))
+}
