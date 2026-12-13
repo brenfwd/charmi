@@ -27,6 +27,7 @@ import cir.ids.InstId
 import cir.ids.LocalId
 import cir.inst.Callee
 import cir.inst.Inst
+import cir.inst.IntrinsicOp
 import cir.inst.Operand
 import diag.diagnostic.Pos
 
@@ -141,6 +142,7 @@ pub const Checker = linear struct {
                     not walk.tracked.linear_of(paths, path).is_empty() {
                     self.consumed.push(Consumption { local: paths.local(path), at: at.id })?
                 }
+                if is_destructure(inst) { return self.destructured(fact, path, at, inst, walk) }
                 self.use_of(fact, path, at, inst, is_callee(paths, inst, path), walk)
             },
             .Write(path) => self.write(fact, path, at, walk),
@@ -150,6 +152,28 @@ pub const Checker = linear struct {
             },
             .StorageLive(_) => Ok(),
         }
+    }
+
+    // L0101 for the destructuring of `path` after its whole was consumed: its fields may be gone,
+    // since a pattern moves them out before it takes the rest.
+    fn destructured(
+        self: &mut Checker,
+        fact: &Fact,
+        path: PathId,
+        at: &Point,
+        inst: &Inst,
+        walk: &Walk,
+    ) Stop!void {
+        let slot = walk.tracked.linear_slot(path) ?? return Ok()
+        if fact.state(slot) != .Dead { return Ok() }
+        if not self.used.insert(walk.flow.paths().local(path).raw() as usize) { return Ok() }
+        let moved = walk.find_move(slot, at.block, at.index)?
+        self.reporter.used_after_move(
+            &subject(walk, path),
+            self.operand_pos(path, at, inst, walk),
+            moved,
+            false,
+        )
     }
 
     // L0101 / L0105: a use of `path` where it, a part of it or what holds it is consumed.
@@ -216,6 +240,7 @@ pub const Checker = linear struct {
         let root = walk.flow.paths().root(local)
         let slots = walk.tracked.linear_of(walk.flow.paths(), root)
         if fact.any(slots, .Mixed) or not fact.any(slots, .Live) { return Ok() }
+        if walk.tracked.option_slot(root) is Some(slot) and fact.is_none(slot) { return Ok() }
         self.reporter.leak(E, env, &subject(walk, root), at)
     }
 
@@ -263,9 +288,12 @@ pub const Checker = linear struct {
     fn sides(self: &Checker, block: BlockId, slot: u32, walk: &Walk) ?(BlockId, BlockId) {
         var live: ?BlockId = None
         var dead: ?BlockId = None
+        let path = walk.tracked.linear_path(slot)
         for pred in walk.flow.graph().preds(block) {
             let fact = walk.out(pred) ?? continue
-            match fact.state(slot) {
+            var state = fact.state(slot)
+            if state == .Live and holds_none(walk, fact, path, pred, block) { state = .Dead }
+            match state {
                 .Live => if live is None { live = Some(pred) },
                 .Dead => if dead is None { dead = Some(pred) },
                 .Mixed => return None,
@@ -359,3 +387,23 @@ fn is_callee(paths: &Paths, inst: &Inst, path: PathId) bool {
 
 // What the messages need of `path`.
 fn subject(walk: &Walk, path: PathId) Subject { Subject.from(walk.flow.paths(), path) }
+
+// True when `inst` is the destructuring of a pattern.
+fn is_destructure(inst: &Inst) bool {
+    let Inst.Intrinsic(v) = *inst else { return false }
+    v.op == IntrinsicOp.PatternDestructure
+}
+
+// True when `path`, or an option that holds it, holds `None` at the end of `pred` or on its edge
+// into `block`: it holds nothing to consume.
+fn holds_none(walk: &Walk, fact: &Fact, path: PathId, pred: BlockId, block: BlockId) bool {
+    let paths = walk.flow.paths()
+    let edge = walk.tracked.none_edge(pred)
+    var at: ?PathId = Some(path)
+    while at is Some(here) {
+        if walk.tracked.option_slot(here) is Some(slot) and fact.is_none(slot) { return true }
+        if edge is Some(e) and e.to == block and e.option == here { return true }
+        at = paths.parent(here)
+    }
+    false
+}
