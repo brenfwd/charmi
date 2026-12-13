@@ -14,6 +14,8 @@
 
 import backend.abi.parts.Part
 import backend.lir.caps.Capabilities
+import backend.lir.eval.Memory
+import backend.lir.eval.NULL_PAGE
 import backend.lir.fixture.Fixture
 import backend.lir.fixture.PartValue
 import backend.lir.fixture.Run
@@ -52,7 +54,6 @@ import std.testing
 import std.testing.expect
 import types.kit.Kit
 
-const NULL_PAGE: u64 = 4096
 const STACK_BYTES: u64 = 1 << 18
 const ARG_AREA_BYTES: u64 = 1024
 const CODE_BASE: u64 = 0x4000_0000_0000_0000
@@ -230,7 +231,7 @@ fn one_run(ctx: &Ctx, program: &ToyProgram, fixture: &Fixture, run: &Run) Stop!(
     let leaving = run.leaving ?? return Ok((true, Some(end), r0))
     let want = fixture.bytes_of(leaving.bytes)
     let at = program.address_of(leaving.name) ?? return Ok((false, Some(end), r0))
-    Ok((cpu.read(at, want.len as u64).ok() == Some(want), Some(end), r0))
+    Ok((cpu.mem.read(at, want.len as u64).ok() == Some(want), Some(end), r0))
 }
 
 fn bits_of(program: &ToyProgram, part: PartValue) ?u64 {
@@ -259,7 +260,7 @@ fn ends_as_expected(
             true
         },
         .Traps(span) => match end {
-            .Trapped(at, len) => cpu.read(at, len).ok() == Some(fixture.bytes_of(span)),
+            .Trapped(at, len) => cpu.mem.read(at, len).ok() == Some(fixture.bytes_of(span)),
             .Returned | .Undefined(_) => false,
         },
         .Undefined(fault) => end == ToyEnd.Undefined(fault),
@@ -279,16 +280,14 @@ fn part_reg(part: Part) ?u8 {
 
 // The state of the toy machine during one run.
 const Cpu = struct {
-    mem: List(u8),
+    mem: Memory,
     regs: [32]u64,
     pc: u64,
     code: []u8,
     steps: u64,
 
     fn init(alloc: Allocator, program: &ToyProgram) Stop!Cpu {
-        var mem = List(u8).init(alloc)
-        errdefer mem.deinit()
-        mem.extend_from_slice(program.image.as_slice())?
+        let mem = Memory.of_image(alloc, program.image.as_slice())?
         Ok(Cpu { mem, regs: [0] ** 32, pc: 0, code: program.code.as_slice(), steps: 0 })
     }
 
@@ -299,9 +298,11 @@ const Cpu = struct {
 
     fn set_part(self: &mut Cpu, arg: PartValue, value: u64, arg_area: u64) bool {
         match arg.part {
-            .Stack(offset) => self.store(arg_area + offset as u64, arg.class.bytes(), value) is Ok(
-                _
-            ),
+            .Stack(offset) => self.mem.store(
+                arg_area + offset as u64,
+                arg.class.bytes(),
+                value,
+            ) is Ok(_),
             .Int(_) | .Float(_) | .Sret => {
                 let reg = part_reg(arg.part) ?? return false
                 self.regs[reg as usize & 31] = value
@@ -312,7 +313,7 @@ const Cpu = struct {
 
     fn get_part(self: &Cpu, want: PartValue, arg_area: u64) ?u64 {
         match want.part {
-            .Stack(offset) => self.load(arg_area + offset as u64, want.class.bytes()).ok(),
+            .Stack(offset) => self.mem.load(arg_area + offset as u64, want.class.bytes()).ok(),
             .Int(_) | .Float(_) | .Sret => Some(self.regs[part_reg(want.part)? as usize & 31]),
         }
     }
@@ -355,8 +356,8 @@ const Cpu = struct {
         match index {
             0 => { self.regs[16] = ops.fma(.F64, self.regs[16], self.regs[17], self.regs[18]) },
             1 => { self.regs[16] = ops.fma(.F32, self.regs[16], self.regs[17], self.regs[18]) },
-            2 => self.copy_bytes(self.regs[0], self.regs[1], self.regs[2])?,
-            _ => self.fill_bytes(self.regs[0], self.regs[1].truncate(u8), self.regs[2])?,
+            2 => self.mem.copy_bytes(self.regs[0], self.regs[1], self.regs[2])?,
+            _ => self.mem.fill_bytes(self.regs[0], self.regs[1].truncate(u8), self.regs[2])?,
         }
         Ok()
     }
@@ -399,10 +400,10 @@ const Cpu = struct {
                 if self.holds(i)? { self.r(i.c) } else { self.r(i.imm.truncate(u8)) },
             ),
             .Load => self.load_op(i)?,
-            .Store => self.store(self.address(i), class(i.cls2)?.bytes(), self.r(i.c))?,
+            .Store => self.mem.store(self.address(i), class(i.cls2)?.bytes(), self.r(i.c))?,
             .Lea => self.set(i.d, self.address(i)),
-            .Copy => self.copy_bytes(self.r(i.d), self.r(i.a), self.r(i.b))?,
-            .Fill => self.fill_bytes(self.r(i.d), self.r(i.a).truncate(u8), self.r(i.b))?,
+            .Copy => self.mem.copy_bytes(self.r(i.d), self.r(i.a), self.r(i.b))?,
+            .Fill => self.mem.fill_bytes(self.r(i.d), self.r(i.a).truncate(u8), self.r(i.b))?,
             .ALoad | .AStore | .ARmw | .ACas => self.atomic(op, i)?,
             .Jmp => { next = self.pc +% i.imm.bit_cast(u64) },
             .Br => if self.holds(i)? { next = self.pc +% i.imm.bit_cast(u64) },
@@ -507,7 +508,7 @@ const Cpu = struct {
     fn load_op(self: &mut Cpu, i: Decoded) Fault!void {
         let mem = class(i.cls2 & 0x0F)?
         let to = class(i.cls)?
-        let raw = self.load(self.address(i), mem.bytes())?
+        let raw = self.mem.load(self.address(i), mem.bytes())?
         let value = if i.cls2 & LOAD_SIGNED != 0 and mem.bits() < 64 {
             ops.convert(.Sext, mem, to, raw)?
         } else {
@@ -522,18 +523,18 @@ const Cpu = struct {
         let at = self.r(i.a)
         if at & (c.bytes() as u64 - 1) != 0 { return Err(.Misaligned) }
         match op {
-            .ALoad => self.set(i.d, self.load(at, c.bytes())?),
-            .AStore => self.store(at, c.bytes(), self.r(i.b))?,
+            .ALoad => self.set(i.d, self.mem.load(at, c.bytes())?),
+            .AStore => self.mem.store(at, c.bytes(), self.r(i.b))?,
             .ARmw => {
-                let old = self.load(at, c.bytes())?
+                let old = self.mem.load(at, c.bytes())?
                 let rmw = RmwOp.try_from(i.sub) ?? return Err(.Invalid)
-                self.store(at, c.bytes(), ops.rmw(rmw, c, old, self.r(i.b) & c.mask()))?
+                self.mem.store(at, c.bytes(), ops.rmw(rmw, c, old, self.r(i.b) & c.mask()))?
                 self.set(i.d, old)
             },
             _ => {
-                let old = self.load(at, c.bytes())?
+                let old = self.mem.load(at, c.bytes())?
                 let equal = old == self.r(i.b) & c.mask()
-                if equal { self.store(at, c.bytes(), self.r(i.c))? }
+                if equal { self.mem.store(at, c.bytes(), self.r(i.c))? }
                 self.set(i.d, old)
                 self.set(i.imm.truncate(u8), if equal { 1 } else { 0 })
             },
@@ -555,13 +556,13 @@ const Cpu = struct {
         let to = self.r(i.b)
         self.push(next)?
         for reg in KEPT { self.push(self.r(reg))? }
-        self.store(from, 8, self.r(SP))?
-        let fresh = self.load(to + 8, 8)?
-        self.set(SP, self.load(to, 8)?)
+        self.mem.store(from, 8, self.r(SP))?
+        let fresh = self.mem.load(to + 8, 8)?
+        self.set(SP, self.mem.load(to, 8)?)
         if fresh != 0 {
-            self.store(to + 8, 8, 0)?
-            let run = self.load(to + 16, 8)?
-            self.set(0, self.load(to + 24, 8)?)
+            self.mem.store(to + 8, 8, 0)?
+            let run = self.mem.load(to + 16, 8)?
+            self.set(0, self.mem.load(to + 24, 8)?)
             self.push(0)?
             self.set(FP, 0)
             return Ok(run)
@@ -579,65 +580,14 @@ const Cpu = struct {
         let sp = self.r(SP) -% 8
         if sp < NULL_PAGE { return Err(.StackOverflow) }
         self.set(SP, sp)
-        self.store(sp, 8, value)
+        self.mem.store(sp, 8, value)
     }
 
     fn pop(self: &mut Cpu) Fault!u64 {
         let sp = self.r(SP)
-        let value = self.load(sp, 8)?
+        let value = self.mem.load(sp, 8)?
         self.set(SP, sp + 8)
         Ok(value)
-    }
-
-    fn index(self: &Cpu, addr: u64, len: u64) Fault!usize {
-        let size = self.mem.len() as u64
-        if addr < NULL_PAGE or addr > size or len > size - addr { return Err(.OutOfBounds) }
-        Ok(addr.truncate(usize))
-    }
-
-    fn read(self: &Cpu, addr: u64, len: u64) Fault![]u8 {
-        let from = self.index(addr, len)?
-        self.mem.as_slice().slice(from, from + len.truncate(usize)).ok_or(Fault.OutOfBounds)
-    }
-
-    fn load(self: &Cpu, addr: u64, width: u32) Fault!u64 {
-        var value: u64 = 0
-        for (place, byte) in self.read(addr, width as u64)?.enumerate() {
-            if place < 8 { value |= (byte as u64).shl_wrapping(place.truncate(u32) * 8) }
-        }
-        Ok(value)
-    }
-
-    fn store(self: &mut Cpu, addr: u64, width: u32, value: u64) Fault!void {
-        let from = self.index(addr, width as u64)?
-        for place in 0..width.min(8) {
-            if self.mem.get_mut(from + place as usize) is Some(byte) {
-                *byte = value.shr_wrapping(place * 8).truncate(u8)
-            }
-        }
-        Ok()
-    }
-
-    fn copy_bytes(self: &mut Cpu, dst: u64, src: u64, len: u64) Fault!void {
-        let to = self.index(dst, len)?
-        let from = self.index(src, len)?
-        if dst == src { return Ok() }
-        if (dst < src and src - dst < len) or (src < dst and dst - src < len) {
-            return Err(.Overlap)
-        }
-        for place in 0..len.truncate(usize) {
-            let byte = *(self.mem.get(from + place) ?? &0)
-            if self.mem.get_mut(to + place) is Some(slot) { *slot = byte }
-        }
-        Ok()
-    }
-
-    fn fill_bytes(self: &mut Cpu, addr: u64, byte: u8, len: u64) Fault!void {
-        let from = self.index(addr, len)?
-        for place in 0..len.truncate(usize) {
-            if self.mem.get_mut(from + place) is Some(slot) { *slot = byte }
-        }
-        Ok()
     }
 }
 
