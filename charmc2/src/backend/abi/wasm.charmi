@@ -1,0 +1,132 @@
+// backend.abi.wasm: the WebAssembly tool conventions' basic C ABI (BasicCABI.md), as clang
+// applies it to wasm32.
+//
+// Exports, each imported by name (`import backend.abi.wasm.wasm`): `wasm`, `wasm_scalar`.
+//
+// There are no registers: every piece is a parameter of the WebAssembly function, and `Int(k)`
+// or `Float(k)` names the parameter `k` (results likewise).
+// - A scalar is one parameter: `i32` for `bool`, integers up to 32 bits and pointers (`bool`,
+//   `i8`, `u8`, `i16` and `u16` extended by the caller), `i64`, `f32`, `f64`; `usize` and
+//   `isize` are C's 32-bit `size_t` and `ssize_t` (`Ext.SizeT`).  `i128` is two `i64`
+//   parameters, low half first.
+// - An aggregate that is one scalar and nothing else (a struct, array or union of one, at any
+//   depth) is passed as that scalar.  Any other non-empty aggregate is copied, and the copy's
+//   address is the parameter.
+// - A result is one scalar or nothing; `i128` and any other aggregate are written where the
+//   caller says, the address passed as parameter 0.
+// - A variadic call stores its variadic arguments in a buffer of its own, each at its alignment
+//   (an aggregate as the address of a copy), and passes the buffer's address as the parameter
+//   after the named ones.
+
+import backend.abi.place.Builder
+import backend.abi.place.Call
+import backend.abi.place.Extras
+import backend.abi.place.scalar_ext
+import backend.abi.shape.Buffer
+import backend.abi.shape.Ext
+import base.ctx.Ctx
+import base.stop.Stop
+import types.abi.AbiClass
+import types.abi.Aggregate
+import types.abi.Scalar
+
+const POINTER: u32 = 4
+
+/// Places the pieces of `call` by the WebAssembly C ABI.
+pub fn wasm(ctx: &Ctx, b: &mut Builder, call: &Call) Stop!Extras {
+    var extras = Extras.NONE
+    match c_scalar(call.result) {
+        Some((.Int(.I128), _, _)) | Some((.Int(.U128), _, _)) => {
+            extras.result_pointer = Some(b.result_in_memory()?)
+        },
+        Some((scalar, bytes, ext)) => {
+            match scalar {
+                .Float(_) => b.result_float(0, bytes)?,
+                .Bool | .Int(_) | .Pointer => b.result_int(0, bytes, ext)?,
+            }
+        },
+        None => match call.result {
+            .Zero => {},
+            .Vector(_) => return Err(ctx.unimplemented("abi: a vector in a C signature")),
+            .Scalar(_) | .Aggregate(_) => {
+                extras.result_pointer = Some(b.result_in_memory()?)
+            },
+        },
+    }
+    for (index, class) in call.params.enumerate() {
+        ctx.check()?
+        if call.is_variadic(index) {
+            variadic_arg(b, class)?
+        } else if c_scalar(class) is Some((scalar, bytes, ext)) {
+            wasm_scalar(b, scalar, bytes, ext)?
+        } else {
+            match class {
+                .Zero => {},
+                .Vector(_) => return Err(ctx.unimplemented("abi: a vector in a C signature")),
+                .Scalar(_) | .Aggregate(_) => b.by_copy(size_of(class), POINTER)?,
+            }
+        }
+        b.close()?
+    }
+    if call.fixed is Some(_) {
+        let k = b.take_int()?
+        let bytes = b.stack
+        extras.buffer = Some(Buffer { pointer: .Int(k), bytes, align: b.stack_align })
+    }
+    Ok(extras)
+}
+
+/// A scalar parameter of `bytes` bytes: one parameter, or two `i64` for `i128`.
+pub fn wasm_scalar(b: &mut Builder, scalar: Scalar, bytes: u32, ext: Ext) Stop!void {
+    match scalar {
+        .Int(.I128) | .Int(.U128) => {
+            b.int(0, 8, .None)?
+            b.int(8, 8, .None)
+        },
+        .Float(_) => b.float(0, bytes),
+        .Bool | .Int(_) | .Pointer => b.int(0, bytes, ext),
+    }
+}
+
+// The scalar a class travels as, with its size and extension under the C convention: a scalar
+// argument is extended and `usize` and `isize` are 4 bytes; the scalar of an aggregate is its
+// bytes as they are (a `usize` field is 8 bytes, 10.4).
+fn c_scalar(class: AbiClass) ?(Scalar, u32, Ext) {
+    match class {
+        .Scalar(scalar) => Some(
+            match scalar {
+                .Int(.Usize) | .Int(.Isize) => (scalar, 4, Ext.SizeT),
+                .Bool | .Int(_) | .Float(_) | .Pointer => (
+                    scalar,
+                    scalar.bytes(POINTER),
+                    scalar_ext(.WasmC, scalar),
+                ),
+            },
+        ),
+        .Aggregate(aggregate) => {
+            let scalar = aggregate.single()?
+            Some((scalar, scalar.bytes(POINTER), Ext.None))
+        },
+        .Zero | .Vector(_) => None,
+    }
+}
+
+// A variadic argument in the buffer: a scalar (or an aggregate of one) at its own alignment, any
+// other aggregate as the address of a copy.
+fn variadic_arg(b: &mut Builder, class: AbiClass) Stop!void {
+    if c_scalar(class) is Some((_, bytes, ext)) {
+        return b.slot(0, bytes, ext, bytes, bytes)
+    }
+    match class {
+        .Zero => Ok(),
+        .Scalar(_) | .Vector(_) | .Aggregate(_) => b.by_copy_on_stack(size_of(class), POINTER),
+    }
+}
+
+fn size_of(class: AbiClass) u32 {
+    match class {
+        .Aggregate(aggregate) => aggregate.size.truncate(u32),
+        .Scalar(scalar) => scalar.bytes(POINTER),
+        .Zero | .Vector(_) => 0,
+    }
+}
