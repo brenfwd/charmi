@@ -14,6 +14,7 @@
 import fmt.build.Builder
 import fmt.build.Piece
 import fmt.build.Pieces
+import fmt.build.spaced as fmt_spaced
 import fmt.decls
 import fmt.doc.DocId
 import fmt.exprs
@@ -49,7 +50,8 @@ pub fn build_all(b: &mut Builder) AllocError!void {
 
 // Lets a list or a block take the comments at its seams.
 fn claim(b: &mut Builder, node: Node, pieces: &mut Pieces) AllocError!void {
-    if not lists.is_bracketed(b, node) { return Ok() }
+    // The claims decide only who writes a comment: a list with none inside needs none.
+    if not lists.is_bracketed(b, node) or not b.comments_in(node) { return Ok() }
     b.pieces_into(node, pieces)?
     if lists.bounds_of(b, node, pieces.as_slice()) is Some(bounds) {
         lists.claim_seams(b, pieces.as_slice(), bounds)?
@@ -62,8 +64,8 @@ fn build(b: &mut Builder, node: Node, ps: []Piece) AllocError!DocId {
         if exprs.chain(b, node)? is Some(id) { return Ok(id) }
     }
     match b.kind(node) {
-        .Field => field(b, ps),
-        .VarPat | .Capture | .RefMut | .PtrMut | .SliceType => prefix_words(b, ps),
+        .Field => field(b, node, ps),
+        .VarPat | .Capture | .RefMut | .PtrMut | .SliceType => prefix_words(b, node, ps),
         .Attr => decls.attr(b, node, ps),
         .Vis => decls.vis(b, ps),
         .Fn | .FnType | .Distinct => decls.fn_decl(b, ps),
@@ -73,15 +75,15 @@ fn build(b: &mut Builder, node: Node, ps: []Piece) AllocError!DocId {
             decls.binding(b, ps)
         },
         .Error | .Measure | .FieldPat | .FieldInit | .Package | .Test | .Bench | .Fuzz => {
-            spaced(b, ps)
+            spaced(b, node, ps)
         },
         .Not | .Try | .Impl | .Dyn | .Quote | .Unsafe | .Comptime | .Defer | .Errdefer => {
-            spaced(b, ps)
+            spaced(b, node, ps)
         },
         .Return | .Break | .Loop | .While | .For | .BraceCall | .SelectArm => {
-            spaced(b, ps)
+            spaced(b, node, ps)
         },
-        .InUnit | .Range => spaced(b, ps),
+        .InUnit | .Range => spaced(b, node, ps),
         .HexLit => literals.hex_lit(b, node),
         .RawStrLit => literals.raw_lines(b, node),
         .RawGroup => literals.raw_group(b, b.first(node)),
@@ -106,7 +108,7 @@ fn build(b: &mut Builder, node: Node, ps: []Piece) AllocError!DocId {
             with_bounds(b, node, ps, decls.body)
         },
         // Names, literals, prefix operators, `x?`, `x[i]`, `(x)`: no space between the pieces.
-        _ => tight(b, ps),
+        _ => tight(b, node, ps),
     }
 }
 
@@ -118,10 +120,12 @@ fn single(b: &Builder, node: Node) bool {
 
 // A list of `pieces`, from its head to its closer.
 fn list(b: &mut Builder, node: Node, pieces: []Piece, comma: Comma) AllocError!DocId {
-    let bounds = lists.bounds_of(b, node, pieces) ?? return spaced(b, pieces)
+    let bounds = lists.bounds_of(b, node, pieces) ?? return spaced(b, node, pieces)
     let mark = b.mark()
     b.spaced_run(pieces.slice(0, bounds.open) ?? &[])?
-    let kept = if exprs.in_literal(b, node) { Comma.Keep } else { comma }
+    // In a struct literal or pattern a list keeps the source's last comma: the braces may be a
+    // macro's argument that counts it.
+    let kept = if b.in_literal(node) { Comma.Keep } else { comma }
     let style = Style { comma: kept, padded: false, forced: false, blanks: false, grouped: true }
     let id = lists.comma_list(b, pieces, bounds, style)?
     b.doc.push(id)?
@@ -136,13 +140,14 @@ fn with_bounds(
     comptime F: fn(&mut Builder, Node, []Piece, Bounds) AllocError!DocId,
     layout: F,
 ) AllocError!DocId {
-    let bounds = lists.bounds_of(b, node, pieces) ?? return spaced(b, pieces)
+    let bounds = lists.bounds_of(b, node, pieces) ?? return spaced(b, node, pieces)
     layout(b, node, pieces, bounds)
 }
 
 // `base.name`: what follows the base is one level in, should a comment force it onto a line of
 // its own.
-fn field(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+fn field(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    if as_written(b, node, pieces, .Tight) { return b.set_sourced(node) }
     let mark = b.mark()
     b.piece(*(pieces.get(0) ?? return Ok(b.doc.empty())))?
     let rest = b.mark()
@@ -151,13 +156,8 @@ fn field(b: &mut Builder, pieces: []Piece) AllocError!DocId {
     b.take(mark)
 }
 
-fn tight(b: &mut Builder, pieces: []Piece) AllocError!DocId {
-    // A name or a literal with no comment around it is its text.
-    if pieces.len == 1 and pieces[0] is .Tok(t) {
-        if not b.has_comment(t) and not b.has_comment(b.next_tok(t)) {
-            return b.doc.text(b.text_of(t))
-        }
-    }
+fn tight(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    if as_written(b, node, pieces, .Tight) { return b.set_sourced(node) }
     let mark = b.mark()
     for p in pieces { b.piece(p)? }
     b.take(mark)
@@ -165,7 +165,8 @@ fn tight(b: &mut Builder, pieces: []Piece) AllocError!DocId {
 
 // A prefix of tokens stuck together but for a space after a word: `&mut x`, `[]mut u8`,
 // `var x`.
-fn prefix_words(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+fn prefix_words(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    if as_written(b, node, pieces, .Words) { return b.set_sourced(node) }
     let mark = b.mark()
     for (i, p) in pieces.enumerate() {
         if i > 0 {
@@ -177,8 +178,53 @@ fn prefix_words(b: &mut Builder, pieces: []Piece) AllocError!DocId {
     b.take(mark)
 }
 
-fn spaced(b: &mut Builder, pieces: []Piece) AllocError!DocId {
+fn spaced(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    if as_written(b, node, pieces, .Spaced) { return b.set_sourced(node) }
     let mark = b.mark()
     b.spaced_run(pieces)?
     b.take(mark)
+}
+
+// The spacing a run layout puts between two pieces.
+const Spacing = enum {
+    /// None.
+    Tight,
+    /// A space after a keyword.
+    Words,
+    /// `fmt.build.spaced`.
+    Spaced,
+}
+
+// True when the run layout `spacing` of `pieces` prints the source of `node` as it is: no
+// comment in or before it, every child printed as its source, one line, and between two pieces
+// the spacing the layout puts there.  Its document is then one text, which the layout prints at
+// the cost of one part.
+fn as_written(b: &Builder, node: Node, pieces: []Piece, spacing: Spacing) bool {
+    if b.has_comment(b.first(node)) or b.comments_in(node) { return false }
+    var prev: ?Piece = None
+    for p in pieces {
+        match p {
+            .Tok(t) => if b.tkind(t) is .Group | .CodeGroup | .HexStr | .RawLine | .Invalid {
+                return false
+            },
+            .Kid(kid) => if not b.is_sourced(kid) { return false },
+        }
+        if prev is Some(before) and not spaced_as(b, before, p, spacing) { return false }
+        prev = Some(p)
+    }
+    true
+}
+
+// True when the source between `before` and `after` is what `spacing` puts there.
+fn spaced_as(b: &Builder, before: Piece, after: Piece, spacing: Spacing) bool {
+    let left = b.tkind(b.piece_last(before))
+    let space = match spacing {
+        .Tight => false,
+        .Words => left.is_keyword(),
+        .Spaced => fmt_spaced(left, b.tkind(b.piece_first(after))),
+    }
+    let lo = b.end_of(b.piece_last(before))
+    let hi = b.syn.tree.token_start(b.piece_first(after))
+    if not space { return hi == lo }
+    hi == lo + 1 and *(b.syn.bytes.get(lo as usize) ?? &0) == b' '
 }
