@@ -1,0 +1,183 @@
+// sema.query.db: what a job asks queries through.
+//
+// Exports, each imported by name (`import sema.query.db.Db`): `Db`.
+//
+// A job makes one `Db(Host)` over the session's `Engine(Host)` and passes `&db` down; a compute
+// function receives the `&Db` of the job that runs it:
+//
+//     fn signature(db: &Db(Host), key: &FnKey) Stop!Sig {
+//         let items = db.get(ModuleItems, key.module)?    // recorded as a read of this result
+//         ..
+//     }
+//
+// The `Db` holds the job's stack of running computations, on which reads are recorded: a compute
+// function makes its `get`s itself, on the job that runs it, and does not hand them to jobs it
+// spawns.  What a result points to is allocated from `db.keep()`, never from the job's scratch
+// arena.  Diagnostics go into a `Buf` of the job and are handed over with `db.report(buf)`.
+//
+// `get` fails with `Stop.Abandoned` when the computation that asks is on a cycle: propagate it like
+// any other stop (`?`); the engine then makes the result with the query's `recover`.  It fails
+// with `Cancelled` on the first call after the session is cancelled; what was running is given
+// up and can be computed again, what is stored stays.
+
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.stop.Stop
+import diag.buf.Buf
+import jobs.pool.Job
+import sema.query.asker.Asker
+import sema.query.asker.Want
+import sema.query.asker.colour_of
+import sema.query.decl.Node
+import sema.query.decl.check_query
+import sema.query.engine.Engine
+import sema.query.engine.Table
+import sema.query.gen.Gen
+import sema.query.saved.write_table
+import sema.query.slots.zeroed
+import sema.query.state.DONE
+import sema.query.state.TAG
+import sema.query.state.Tally
+import sema.query.state.UNKNOWN
+import sema.query.state.VIEW_BYTES
+import std.mem
+
+/// A job's handle on an engine whose host is an `H`.  Linear: `finish` gives the job's state back.
+pub fn Db(comptime H: type) type {
+    return linear struct {
+        asker: Asker,
+        gen: &Gen,
+        shared: &H,
+        job: &Job,
+
+        const Self = @This()
+
+        /// The handle of `job` on `engine`; `host` is what its compute functions get from
+        /// `db.host()`.
+        pub fn init(engine: &Engine(H), host: &H, job: &Job) Stop!Self {
+            let gen = engine.generation()
+            let local = gen.shared().lend()?
+            let asker = Asker { local }
+            // SAFETY: the job state is this handle's until `finish`; addresses are pointers' bits,
+            // and the handle borrows what they name.
+            unsafe {
+                (*local).gen = @bit_cast(usize, gen as *Gen)
+                (*local).job = @bit_cast(usize, job as *Job)
+                (*local).host = @bit_cast(usize, host as *H)
+                (*local).on_segment = 0
+                (*local).depth = 0
+                (*local).top = 0
+                (*local).reads_len = 0
+                (*local).tally = Tally {}
+            }
+            // SAFETY: as above; the view block is this job state's and has room for one handle.
+            unsafe {
+                (*local).used_at_lend = asker.keep_used()
+                if (*local).view == 0 { (*local).view = @bit_cast(usize, zeroed(u8, VIEW_BYTES)?) }
+                @bit_cast(*mut Self, (*local).view).write(Self { asker, gen, shared: host, job })
+            }
+            Ok(Self { asker, gen, shared: host, job })
+        }
+
+        /// Ends the handle: the job's counts go to the generation's totals.
+        pub fn finish(self: Self) void {
+            let Self { asker, gen, shared: _, job: _ } = self
+            let core = gen.shared()
+            // SAFETY: the job state is this handle's until it is given back below.
+            unsafe {
+                gen.add_tally(&(*asker.local).tally)
+                let grown = asker.keep_used().saturating_sub((*asker.local).used_at_lend)
+                _ = core.held.fetch_add(grown, .Relaxed)
+            }
+            core.take_back(asker.local)
+        }
+
+        /// The handle a compute function sees while the job of `asker` runs it: a copy of the
+        /// job's own handle that `init` put where it does not move.
+        pub(package) fn view(asker: &Asker) &Self {
+            comptime if Self.size > VIEW_BYTES { @compile_error("a Db must fit its view block") }
+            // SAFETY: `init` wrote a handle there; what it borrows outlives every computation the
+            // job runs, because the job's own handle borrows the same.
+            unsafe { &*@bit_cast(*Self, (*asker.local).view) }
+        }
+
+        /// The result of query `Q` for `key`: the stored one, or computed now.  Recorded as a read
+        /// of the computation that asks.  The reference is valid as long as the engine.
+        pub fn get(self: &Self, comptime Q: type, key: Q.Key) Stop!&Q.Result {
+            comptime check_query(Q)
+            self.job.ctx.check()?
+            let table = Table(H, Q).from(self.gen)?
+            let number = table.key_number(&self.job.ctx, key)?
+            let cell = table.cell(number)?
+            let node = Node.init(Q.SLOT, number)
+            // SAFETY: the cell is mapped; its state word is atomic.
+            if unsafe { (*cell).state.load(.Acquire) } & TAG != DONE {
+                self.asker.demand(node, Want.Value)?
+            }
+            self.asker.note(node)?
+            // SAFETY: a Done cell's value is written and never changes while its generation
+            // lives; the handle borrows the engine.
+            Ok(unsafe { &(*cell).value })
+        }
+
+        /// Makes the result of `Q` for `key` valid in this generation without bringing its value
+        /// into memory: a result the past proves unchanged is not computed.  Recorded as a read.
+        pub fn ensure(self: &Self, comptime Q: type, key: Q.Key) Stop!void {
+            comptime check_query(Q)
+            self.job.ctx.check()?
+            let table = Table(H, Q).from(self.gen)?
+            let node = Node.init(Q.SLOT, table.key_number(&self.job.ctx, key)?)
+            self.asker.demand(node, Want.Valid)?
+            self.asker.note(node)
+        }
+
+        /// The numbers of the nodes the stored result of `Q` for `key` read, in first-read order;
+        /// and the number of that node itself.  For tests of what the engine records.
+        pub(test) fn reads_of(self: &Self, comptime Q: type, key: Q.Key) Stop![]u32 {
+            let table = Table(H, Q).from(self.gen)?
+            let node = Node.init(Q.SLOT, table.key_number(&self.job.ctx, key)?)
+            let record = self.gen.record(node)?
+            // SAFETY: the test asks after the result is stored: a published record's reads are
+            // `reads_len` numbers in session memory.
+            Ok(unsafe {
+                mem.from_raw_parts(
+                    u32,
+                    @bit_cast(*u32, (*record).reads),
+                    (*record).reads_len as usize,
+                )
+            })
+        }
+        /// The fingerprint stored with the result of `Q` for `key`, once it is valid.
+        pub(test) fn fingerprint_of(self: &Self, comptime Q: type, key: Q.Key) Stop!Fingerprint {
+            let table = Table(H, Q).from(self.gen)?
+            let node = Node.init(Q.SLOT, table.key_number(&self.job.ctx, key)?)
+            let record = self.gen.record(node)?
+            if colour_of(record) == UNKNOWN { return Err(.Bug) }
+            // SAFETY: a published record is never written again.
+            Ok(unsafe { (*record).fingerprint })
+        }
+        pub(test) fn number_of(self: &Self, comptime Q: type, key: Q.Key) Stop!u32 {
+            let table = Table(H, Q).from(self.gen)?
+            Ok(Node.init(Q.SLOT, table.key_number(&self.job.ctx, key)?).number())
+        }
+
+        /// What the compute functions share besides queries.
+        pub fn host(self: &Self) &H { self.shared }
+
+        /// The job's context: its scratch arena and its cancellation flag.
+        pub fn ctx(self: &Self) &Ctx { &self.job.ctx }
+
+        /// Session memory: what a result points to is allocated here and lives as long as the
+        /// engine's results do.
+        pub fn keep(self: &Self) Allocator { self.asker.keep() }
+
+        /// Hands the diagnostics of the computation that is running to the engine, which stores
+        /// them with its result.  Outside a computation it is an internal error.
+        pub fn report(self: &Self, buf: Buf) Stop!void { self.asker.report(buf) }
+
+        /// Appends to `out` the table of every result that is valid in this generation, for
+        /// `Engine.load` in a later session or `Engine.next_compact` in this one.  Call it when the
+        /// session's jobs are done.
+        pub fn save(self: &Self, out: &mut List(u8)) Stop!void { write_table(&self.asker, out) }
+    }
+}
