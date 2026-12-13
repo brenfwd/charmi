@@ -41,6 +41,7 @@ import cir.typing
 import types.facts.AssocConst
 import types.facts.Method
 import types.key.BOOL
+import types.key.DynKey
 import types.key.F32
 import types.key.F64
 import types.key.FnKey
@@ -141,44 +142,22 @@ const Class = enum {
 
 /// The first typing rule `inst` breaks in `function`, `None` when it breaks none.
 pub fn inst(ctx: &Ctx, function: &Function, types: &Types, inst: &Inst) Stop!?Rule {
-    let rules = Rules { ctx, types }
-    defer var places = List(PlaceId).init(ctx.alloc())
-    inst.places(&mut places)?
-    for place in places.as_slice() {
-        if rules.place_rule(function, place)? is Some(rule) { return Ok(Some(rule)) }
-    }
-    defer var operands = List(Operand).init(ctx.alloc())
-    inst.operands(&mut operands)?
-    for operand in operands.as_slice() {
-        if not rules.tag_fits(function, &operand)? { return Ok(Some(.OperandTag)) }
-    }
-    if inst.dst() is Some(dst) and not rules.writable(function, dst)? {
-        return Ok(Some(.NotWritable))
-    }
-    rules.kind(function, inst)
+    Rules { ctx, types }.inst_rule(function, inst)
 }
 
 /// The first typing rule `term` breaks in `function`, `None` when it breaks none.
 pub fn term(ctx: &Ctx, function: &Function, types: &Types, term: &Terminator) Stop!?Rule {
-    let rules = Rules { ctx, types }
-    defer var places = List(PlaceId).init(ctx.alloc())
-    term.places(&mut places)?
+    Rules { ctx, types }.term_rule(function, term)
+}
+
+// The first rule a place of `item`, an instruction or a terminator, breaks.
+fn places_rule(comptime T: type, rules: &Rules, function: &Function, item: &T) Stop!?Rule {
+    defer var places = List(PlaceId).init(rules.ctx.alloc())
+    item.places(&mut places)?
     for place in places.as_slice() {
         if rules.place_rule(function, place)? is Some(rule) { return Ok(Some(rule)) }
     }
-    if term.operand() is Some(operand) and not rules.tag_fits(function, &operand)? {
-        return Ok(Some(.OperandTag))
-    }
-    match *term {
-        .Branch(v) => Ok(verdict(rules.of(function, &v.cond)? == Some(BOOL))),
-        .SwitchInt(v) => rules.switch_int(function, &v),
-        .SwitchCase(v) => rules.switch_case(function, &v),
-        .Return => {
-            let result = function.local(function.result()).ty
-            Ok(verdict(result != NEVER))
-        },
-        .Goto(_) | .Unreachable => Ok(None),
-    }
+    Ok(None)
 }
 
 /// The result type of the callee of `v`; `None` when the callee is not a function.
@@ -198,12 +177,48 @@ const Signature = enum {
     Broken(Rule),
 }
 
+// The kind of address an instruction takes: a reference or a raw pointer.
+const Address = enum {
+    Ref,
+    Ptr,
+}
+
 fn verdict(well_typed: bool) ?Rule { if well_typed { None } else { Some(.Type) } }
 
 // The rules, over one function.
 const Rules = struct {
     ctx: &Ctx,
     types: &Types,
+
+    fn inst_rule(self: &Rules, function: &Function, inst: &Inst) Stop!?Rule {
+        if places_rule(self, function, inst)? is Some(rule) { return Ok(Some(rule)) }
+        defer var operands = List(Operand).init(self.ctx.alloc())
+        inst.operands(&mut operands)?
+        for operand in operands.as_slice() {
+            if not self.tag_fits(function, &operand)? { return Ok(Some(.OperandTag)) }
+        }
+        if inst.dst() is Some(dst) and not self.writable(function, dst)? {
+            return Ok(Some(.NotWritable))
+        }
+        self.kind(function, inst)
+    }
+
+    fn term_rule(self: &Rules, function: &Function, term: &Terminator) Stop!?Rule {
+        if places_rule(self, function, term)? is Some(rule) { return Ok(Some(rule)) }
+        if term.operand() is Some(operand) and not self.tag_fits(function, &operand)? {
+            return Ok(Some(.OperandTag))
+        }
+        match *term {
+            .Branch(v) => Ok(verdict(self.of(function, &v.cond)? == Some(BOOL))),
+            .SwitchInt(v) => self.switch_int(function, &v),
+            .SwitchCase(v) => self.switch_case(function, &v),
+            .Return => {
+                let result = function.local(function.result()).ty
+                Ok(verdict(result != NEVER))
+            },
+            .Goto(_) | .Unreachable => Ok(None),
+        }
+    }
 
     fn of(self: &Rules, function: &Function, operand: &Operand) Stop!?TypeId {
         typing.operand_type(self.ctx, function, self.types, operand)
@@ -322,24 +337,42 @@ const Rules = struct {
     }
 
     fn reference(self: &Rules, function: &Function, v: &Ref) Stop!?Rule {
-        let exclusive = v.kind != .Shared
-        if exclusive and not self.writable(function, v.of)? { return Ok(Some(.NotWritable)) }
-        let of = self.place(function, v.of)? ?? return Ok(Some(.PlaceType))
-        let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
-        if self.types.key(dst) is .Ref(made) {
-            return Ok(verdict(made.to == of and made.exclusive == exclusive))
-        }
-        Ok(Some(.Type))
+        self.address(function, .Ref, v.of, v.dst, v.kind != .Shared)
     }
 
     fn raw_addr(self: &Rules, function: &Function, v: &RawAddr) Stop!?Rule {
-        if v.mutable and not self.writable(function, v.of)? { return Ok(Some(.NotWritable)) }
-        let of = self.place(function, v.of)? ?? return Ok(Some(.PlaceType))
-        let dst = self.place(function, v.dst)? ?? return Ok(Some(.PlaceType))
-        if self.types.key(dst) is .Ptr(made) {
-            return Ok(verdict(made.to == of and made.mutable == v.mutable))
+        self.address(function, .Ptr, v.of, v.dst, v.mutable)
+    }
+
+    // Taking the address of place `of` into `dst`: a place that `writes` is writable, and `dst` holds the
+    // reference or raw pointer (`made`) to the place's type, exclusive or mutable exactly when it `writes`.
+    fn address(
+        self: &Rules,
+        function: &Function,
+        made: Address,
+        of: PlaceId,
+        dst: PlaceId,
+        writes: bool,
+    ) Stop!?Rule {
+        if writes and not self.writable(function, of)? { return Ok(Some(.NotWritable)) }
+        let to = self.place(function, of)? ?? return Ok(Some(.PlaceType))
+        let held = self.place(function, dst)? ?? return Ok(Some(.PlaceType))
+        let fits = match self.types.key(held) {
+            .Ref(key) => made == .Ref and key.to == to and key.exclusive == writes,
+            .Ptr(key) => made == .Ptr and key.to == to and key.mutable == writes,
+            _ => false,
         }
-        Ok(Some(.Type))
+        Ok(verdict(fits))
+    }
+
+    // The types of an instruction's operand `arg` and destination `dst`; `None` when either has none.
+    fn arg_and_dst(self: &Rules, function: &Function, arg: &Operand, dst: PlaceId) Stop!?(
+        TypeId,
+        TypeId,
+    ) {
+        let arg_type = self.of(function, arg)? ?? return Ok(None)
+        let dst_type = self.place(function, dst)? ?? return Ok(None)
+        Ok(Some((arg_type, dst_type)))
     }
 
     fn slice(self: &Rules, function: &Function, v: &Slice) Stop!?Rule {
@@ -399,8 +432,7 @@ const Rules = struct {
     }
 
     fn cast(self: &Rules, function: &Function, v: &Cast) Stop!bool {
-        let from = self.of(function, &v.arg)? ?? return Ok(false)
-        let to = self.place(function, v.dst)? ?? return Ok(false)
+        let (from, to) = self.arg_and_dst(function, &v.arg, v.dst)? ?? return Ok(false)
         match v.kind {
             .IntWiden => self.int_widens(from, to),
             .IntTruncate => Ok(
@@ -700,7 +732,7 @@ const Rules = struct {
     // of the view's interface.
     fn is_member(self: &Rules, key: &FnKey, slot: u32) Stop!bool {
         let receiver = key.params.get(0) ?? return Ok(false)
-        let TypeKey.Dyn(view) = self.types.key(receiver.ty) else { return Ok(false) }
+        let view = self.view_of(receiver.ty) ?? return Ok(false)
         defer var methods = List(Method).init(self.ctx.alloc())
         defer var consts = List(AssocConst).init(self.ctx.alloc())
         self.types.members(self.ctx, view.iface, &mut methods, &mut consts)?
@@ -719,10 +751,23 @@ const Rules = struct {
         Ok(verdict(not self.types.is_linear(self.ctx, key.result)?))
     }
 
+    // The interface view `ty` is, `None` when it is not a `dyn` type.
+    fn view_of(self: &Rules, ty: TypeId) ?DynKey {
+        if self.types.key(ty) is .Dyn(key) { Some(key) } else { None }
+    }
+
+    // The type of operand `arg` and the view destination `dst` holds; `None` when `dst` holds no view.
+    fn arg_and_view(self: &Rules, function: &Function, arg: &Operand, dst: PlaceId) Stop!?(
+        TypeId,
+        DynKey,
+    ) {
+        let (arg_type, dst_type) = self.arg_and_dst(function, arg, dst)? ?? return Ok(None)
+        let view = self.view_of(dst_type) ?? return Ok(None)
+        Ok(Some((arg_type, view)))
+    }
+
     fn make_view(self: &Rules, function: &Function, v: &MakeView) Stop!bool {
-        let arg = self.of(function, &v.arg)? ?? return Ok(false)
-        let dst = self.place(function, v.dst)? ?? return Ok(false)
-        let TypeKey.Dyn(view) = self.types.key(dst) else { return Ok(false) }
+        let (arg, view) = self.arg_and_view(function, &v.arg, v.dst)? ?? return Ok(false)
         if view.mode != v.mode { return Ok(false) }
         if self.types.key(arg) is .Ref(source) {
             return Ok(
@@ -736,16 +781,14 @@ const Rules = struct {
     }
 
     fn upcast(self: &Rules, function: &Function, v: &ViewUpcast) Stop!bool {
-        let arg = self.of(function, &v.arg)? ?? return Ok(false)
-        let dst = self.place(function, v.dst)? ?? return Ok(false)
-        let TypeKey.Dyn(from) = self.types.key(arg) else { return Ok(false) }
-        let TypeKey.Dyn(to) = self.types.key(dst) else { return Ok(false) }
+        let (arg, to) = self.arg_and_view(function, &v.arg, v.dst)? ?? return Ok(false)
+        let from = self.view_of(arg) ?? return Ok(false)
         Ok(from.mode == to.mode and self.types.embeds(self.ctx, from.iface, to.iface)?)
     }
 
     fn view_const(self: &Rules, function: &Function, v: &ViewConst) Stop!?Rule {
         let view = self.place(function, v.view)? ?? return Ok(Some(.PlaceType))
-        let TypeKey.Dyn(key) = self.types.key(view) else { return Ok(Some(.Type)) }
+        let key = self.view_of(view) ?? return Ok(Some(.Type))
         defer var methods = List(Method).init(self.ctx.alloc())
         defer var consts = List(AssocConst).init(self.ctx.alloc())
         self.types.members(self.ctx, key.iface, &mut methods, &mut consts)?
