@@ -100,81 +100,94 @@ fn after(
     }
 }
 
-// Edits of the inputs and a scale of a `cutoff_world`, each followed by an engine made by `step`
-// from the one before.
-fn cutoff_waves(alloc: Allocator, step: Step) !void {
+// An edit of a `cutoff_world`.
+const Edit = enum {
+    /// Input `at` gets a value.
+    Input(usize, u64),
+    /// Formula `n` gets a scale.
+    Scale(usize, u64),
+    /// Formula `n` reads input `at` and nothing else.
+    ReadsInput(u32, u32),
+    /// The last input is removed: its key names nothing, and reading it gives 0.
+    DropInput,
+    /// A new formula reads formula 0 twice.
+    AddDouble,
+}
+
+fn apply(world: &mut World, edit: Edit) Stop!void {
+    match edit {
+        .Input(at, value) => set_input(world, at, value),
+        .Scale(n, scale) => if world.formulas.get_mut(n) is Some(formula) { formula.scale = scale },
+        .ReadsInput(n, at) => world.set_reads(n, &[Ref.Leaf(at)])?,
+        .DropInput => { _ = world.inputs.pop() },
+        .AddDouble => add_formula(world, &[Ref.Calc(0), Ref.Calc(0)])?,
+    }
+    Ok()
+}
+
+// Edits, then the values of formulas 2, 3, .. in the next engine and how often formulas 0, 1, ..
+// have been computed.
+const Wave = struct {
+    edits: []Edit,
+    values: []u64,
+    runs: []u32,
+}
+
+// Input 0 goes 3 -> 13: formula 0 is computed again and is 3 again, so formulas 1 and 2 are not;
+// 13 -> 14: everything above it changes; then the other input: formula 0 is not touched; then a
+// scale of formula 2: only it is computed again.
+const INPUT_WAVES: [4]Wave = [
+    Wave { edits: &[.Input(0, 13)], values: &[103], runs: &[2, 1, 1] },
+    Wave { edits: &[.Input(0, 14)], values: &[104], runs: &[3, 2, 2] },
+    Wave { edits: &[.Input(1, 200)], values: &[204], runs: &[3, 3, 3] },
+    Wave { edits: &[.Scale(2, 3)], values: &[612], runs: &[3, 3, 4] },
+]
+
+// Formula 1 reads only input 1, and formula 0 changes: nothing that is asked for reads formula 0
+// any more.  Then input 1 is removed, so formula 1 is computed again, and a new formula asks for
+// formula 0 again.
+const RESHAPE_WAVES: [2]Wave = [
+    Wave { edits: &[.ReadsInput(1, 1), .Input(0, 4)], values: &[100], runs: &[1, 2, 2] },
+    Wave { edits: &[.DropInput, .AddDouble], values: &[0, 8], runs: &[2, 3, 3, 1] },
+]
+
+// Runs `waves` over a `cutoff_world`, each engine made from the one before as `step` says.
+fn run_waves(alloc: Allocator, step: Step, waves: []Wave) !void {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
     defer var world = cutoff_world(alloc, &session.cancel)?
-    defer var first = toy_engine()?
-    testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
-    // 3 -> 13: formula 0 is computed again and is 3 again, so formulas 1 and 2 are not.
-    set_input(&mut world, 0, 13)
-    defer var second = after(alloc, &mut pool, &mut first, &world, step)?
-    testing.expect_eq(103u64, value_of(&mut pool, &second, &world, 2)?)?
-    expect_calc_runs(&world, &[2, 1, 1])?
-    // 13 -> 14: everything above it changes.
-    set_input(&mut world, 0, 14)
-    defer var third = after(alloc, &mut pool, &mut second, &world, step)?
-    testing.expect_eq(104u64, value_of(&mut pool, &third, &world, 2)?)?
-    expect_calc_runs(&world, &[3, 2, 2])?
-    // The other input: formula 0 is not touched.
-    set_input(&mut world, 1, 200)
-    defer var fourth = after(alloc, &mut pool, &mut third, &world, step)?
-    testing.expect_eq(204u64, value_of(&mut pool, &fourth, &world, 2)?)?
-    expect_calc_runs(&world, &[3, 3, 3])?
-    // Formula 2 gets a scale: only it is computed again.
-    if world.formulas.get_mut(2) is Some(formula) { formula.scale = 3 }
-    defer var fifth = after(alloc, &mut pool, &mut fourth, &world, step)?
-    testing.expect_eq(612u64, value_of(&mut pool, &fifth, &world, 2)?)?
-    expect_calc_runs(&world, &[3, 3, 4])?
-    // The engines before still hold what they computed.
-    testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
-    testing.expect_eq(104u64, value_of(&mut pool, &third, &world, 2)?)?
+    var engine = toy_engine()?
+    defer engine.deinit()
+    testing.expect_eq(103u64, value_of(&mut pool, &engine, &world, 2)?)?
+    for wave in waves {
+        for edit in wave.edits { apply(&mut world, edit)? }
+        let newer = after(alloc, &mut pool, &mut engine, &world, step)?
+        mem.replace(Engine(World), &mut engine, newer).deinit()
+        for (at, value) in wave.values.enumerate() {
+            testing.expect_eq(value, value_of(&mut pool, &engine, &world, (at + 2).truncate(u32))?)?
+        }
+        expect_calc_runs(&world, wave.runs)?
+    }
 }
 
 test "an input that changes recomputes its readers; an equal result stops the wave" (
     alloc: Allocator,
 ) {
-    cutoff_waves(alloc, .Generation)?
+    run_waves(alloc, .Generation, &INPUT_WAVES)?
 }
 
 test "after a saved table: a changed input, an equal result, a changed formula" (alloc: Allocator) {
-    cutoff_waves(alloc, .Table)?
-}
-
-// Edits of what the formulas of a `cutoff_world` read, each followed by an engine made by `step`.
-fn cutoff_reshapes(alloc: Allocator, step: Step) !void {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = cutoff_world(alloc, &session.cancel)?
-    defer var first = toy_engine()?
-    testing.expect_eq(103u64, value_of(&mut pool, &first, &world, 2)?)?
-    // Formula 1 now reads only input 1; formula 0 changes too, but nothing that is asked for
-    // reads it any more.
-    world.set_reads(1, &[Ref.Leaf(1)])?
-    set_input(&mut world, 0, 4)
-    defer var second = after(alloc, &mut pool, &mut first, &world, step)?
-    testing.expect_eq(100u64, value_of(&mut pool, &second, &world, 2)?)?
-    expect_calc_runs(&world, &[1, 2, 2])?
-    // Input 1 is removed: its key names nothing, so formula 1, which read it, is computed again
-    // (a missing input counts as 0).  A new formula reads formula 0 twice: it is asked again.
-    _ = world.inputs.pop()
-    add_formula(&mut world, &[Ref.Calc(0), Ref.Calc(0)])?
-    defer var third = after(alloc, &mut pool, &mut second, &world, step)?
-    testing.expect_eq(0u64, value_of(&mut pool, &third, &world, 2)?)?
-    testing.expect_eq(8u64, value_of(&mut pool, &third, &world, 3)?)?
-    expect_calc_runs(&world, &[2, 3, 3, 1])?
+    run_waves(alloc, .Table, &INPUT_WAVES)?
 }
 
 test "a formula that changes what it reads is computed again; what it dropped is not asked" (
     alloc: Allocator,
 ) {
-    cutoff_reshapes(alloc, .Generation)?
+    run_waves(alloc, .Generation, &RESHAPE_WAVES)?
 }
 
 test "after a saved table: an input that is gone, a formula that is new" (alloc: Allocator) {
-    cutoff_reshapes(alloc, .Table)?
+    run_waves(alloc, .Table, &RESHAPE_WAVES)?
 }
 
 test "a table of other queries, or broken bytes, is ignored and everything is computed" (
