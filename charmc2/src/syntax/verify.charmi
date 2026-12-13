@@ -1,0 +1,187 @@
+// syntax.verify: the invariants of a parsed file, checked the slow way.
+//
+// Exports, each imported by name (`import syntax.verify.verify`): `verify`.
+//
+// `verify` is for tests and the fuzz target: it recomputes every node's token range by walking
+// the tree bottom-up and checks what the rest of the compiler relies on.
+//
+// - Tokens: starts increase, each token ends before the next starts, the last is `Eof` at the end
+//   of the file, and the bytes between tokens are spacing and comments only, so the token texts
+//   joined with the gaps are the file.
+// - Nodes: children come before their parent; a subtree is a contiguous range of nodes; a
+//   parent's token range contains each child's; siblings are in order and disjoint; the ranges
+//   `Syntax.tokens` derives agree with the recomputed ones.
+// - Items: in order they cover every node and every token but `Eof`, each exactly once.
+
+import syntax.lexer.Comments
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.tree.Syntax
+
+fn tok_of(raw: u32) Tok { Tok.try_from(raw) ?? Tok.from(0) }
+
+// Per node: the first and last token of its subtree and the number of nodes in it.
+const Extent = struct {
+    lo: u32,
+    hi: u32,
+    size: u32,
+}
+
+// The extent of a node, or the invariant it breaks.
+const Checked = enum {
+    Good(Extent),
+    Broken([]u8),
+}
+
+fn is_spacing(c: u8) bool { c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' }
+
+// True when `bytes[lo .. hi)` holds only spacing and comments.
+fn is_trivia(bytes: []u8, lo: u32, hi: u32) bool {
+    var covered = lo
+    var comments = Comments.init(bytes, lo, hi)
+    while comments.next() is Some(comment) {
+        for c in bytes.slice(covered as usize, comment.lo as usize) ?? "" {
+            if not is_spacing(c) { return false }
+        }
+        if (bytes.slice(comment.lo as usize, comment.lo as usize + 2) ?? "") != "//" {
+            return false
+        }
+        covered = comment.hi
+    }
+    for c in bytes.slice(covered as usize, hi as usize) ?? "" {
+        if not is_spacing(c) { return false }
+    }
+    true
+}
+
+fn verify_tokens(syn: &Syntax) ?[]u8 {
+    let count = syn.tree.token_count()
+    if count == 0 { return Some("no tokens: the `Eof` token is missing") }
+    var end: u32 = 0
+    for raw in 0..count {
+        let tok = tok_of(raw)
+        let start = syn.tree.token_start(tok)
+        if start < end { return Some("a token starts before the one before it ends") }
+        if not is_trivia(syn.bytes, end, start) {
+            return Some("bytes between two tokens are not spacing or comments")
+        }
+        end = syn.token_end(tok)
+        let is_last = raw == count - 1
+        if (syn.token_kind(tok) == .Eof) != is_last {
+            return Some("`Eof` is not exactly the last token")
+        }
+        if end == start and not is_last { return Some("a token without bytes") }
+    }
+    if end as usize != syn.bytes.len { return Some("the tokens do not reach the end of the file") }
+    None
+}
+
+// True when the children `found`, the last one first, end right before `node` and each right
+// before the next: the subtree of `node` is one range of nodes.
+fn is_contiguous(found: &List(Node), node: Node, extents: &List(Extent)) bool {
+    var expected = node.raw()
+    var i = found.len()
+    while i > 0 {
+        i -= 1
+        let child = *(found.get(i) ?? return false)
+        if child.raw() + 1 != expected { return false }
+        let inner = *(extents.get(child.raw() as usize) ?? return false)
+        expected = child.raw() + 1 - inner.size
+    }
+    true
+}
+
+// The tokens of `node` as the tree derives them, checked against `extent`, the hull of its main
+// token and its children.
+fn check_derived(syn: &Syntax, node: Node, extent: Extent) ?[]u8 {
+    let first = syn.tree.first_token(node).raw()
+    let last = syn.tree.last_token(node).raw()
+    if first > extent.lo or last < extent.hi {
+        return Some("a node's token range does not contain a child's")
+    }
+    if first > last { return Some("a node's token range is empty") }
+    let layout = syn.kind(node).layout()
+    let derives_first = match layout {
+        .Leaf | .One | .Two => true,
+        .Run(_) => false,
+    }
+    if derives_first and first != extent.lo {
+        return Some("a derived first token disagrees with the subtree")
+    }
+    if layout == .Two and last != extent.hi {
+        return Some("a derived last token disagrees with the subtree")
+    }
+    None
+}
+
+// The extent of `node` from its own tokens and its children's extents, with the checks between
+// a parent and its children.
+fn extent_of(syn: &Syntax, node: Node, extents: &List(Extent)) Checked {
+    let main = syn.main_token(node).raw()
+    var extent = Extent { lo: main, hi: main, size: 1 }
+    var previous_end: ?u32 = None
+    var children = syn.children(node)
+    var found = List(Node).init(extents.alloc)
+    defer found.deinit()
+    while children.next() is Some(child) {
+        if child.raw() >= node.raw() { return .Broken("a child is not before its parent") }
+        let inner = *(extents.get(child.raw() as usize)
+            ?? return .Broken("a child that is no node"))
+        if previous_end is Some(before) and inner.lo <= before {
+            return .Broken("siblings overlap or are out of order")
+        }
+        previous_end = Some(inner.hi)
+        if inner.lo < extent.lo { extent.lo = inner.lo }
+        if inner.hi > extent.hi { extent.hi = inner.hi }
+        extent.size += inner.size
+        if found.push(child) is Err(_) { return .Broken("out of memory") }
+    }
+    if not is_contiguous(&found, node, extents) {
+        return .Broken("a subtree is not a contiguous range of nodes")
+    }
+    if check_derived(syn, node, extent) is Some(broken) { return .Broken(broken) }
+    extent.lo = syn.tree.first_token(node).raw()
+    extent.hi = syn.tree.last_token(node).raw()
+    Checked.Good(extent)
+}
+
+fn verify_items(syn: &Syntax, extents: &List(Extent)) ?[]u8 {
+    var next_node: u32 = 0
+    var next_tok: u32 = 0
+    for item in syn.items() {
+        let extent = *(extents.get(item.root.raw() as usize)
+            ?? return Some("an item's root is no node"))
+        if item.first_node.raw() != next_node or item.root.raw() + 1 - extent.size != next_node {
+            return Some("the items do not cover every node exactly once")
+        }
+        if item.first_tok.raw() != next_tok or
+            extent.lo != next_tok or
+            extent.hi != item.last_tok.raw() {
+            return Some("the items do not cover every token exactly once")
+        }
+        next_node = item.root.raw() + 1
+        next_tok = item.last_tok.raw() + 1
+    }
+    if next_node != syn.tree.node_count() { return Some("nodes after the last item") }
+    if next_tok + 1 != syn.tree.token_count() { return Some("tokens after the last item") }
+    None
+}
+
+/// The first broken invariant of `syn`, or `None` when the file's tokens and tree are sound.
+/// `alloc` holds the per-node working table.
+pub fn verify(syn: &Syntax, alloc: Allocator) ?[]u8 {
+    if verify_tokens(syn) is Some(broken) { return Some(broken) }
+    var extents = List(Extent).init(alloc)
+    defer extents.deinit()
+    let last_token = syn.tree.token_count() - 1
+    for raw in 0..syn.tree.node_count() {
+        let node = Node.try_from(raw) ?? return Some("too many nodes")
+        let extent = match extent_of(syn, node, &extents) {
+            .Good(found) => found,
+            .Broken(broken) => return Some(broken),
+        }
+        if extent.hi >= last_token { return Some("a node holds the `Eof` token") }
+        if extents.push(extent) is Err(_) { return Some("out of memory") }
+    }
+    verify_items(syn, &extents)
+}

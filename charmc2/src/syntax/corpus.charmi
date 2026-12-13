@@ -1,0 +1,603 @@
+// syntax.corpus: the acceptance tests over the repository's own sources.
+//
+// Exports: nothing; this module holds tests only.
+//
+// The tests run from the package directory and reach the repository through `..`.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.hash.Hasher
+import base.stop.Stop
+import base.symbols.Symbols
+import diag.buf.Buf
+import diag.codes.Code
+import source.anchor.Anchors
+import source.files.Files
+import std.heap
+import std.sync.Atomic
+import std.testing
+import syntax.dump.read_dump
+import syntax.dump.same_tree
+import syntax.dump.write_dump
+import syntax.hash.doc_hash
+import syntax.hash.item_hash
+import syntax.parser.parse
+import syntax.parser.parse_fragment
+import syntax.testkit.Paths
+import syntax.testkit.walk
+import syntax.token.Tok
+import syntax.tree.ItemId
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.verify.verify
+
+// The trees whose files must all parse without a problem, the rejection cases among them aside.
+const ACCEPTED: [_][]u8 = ["../std", "../pkg", "../examples", "../tests", "../charmc2", "../charmc"]
+
+// The trees that hold rejection cases.
+const REJECTED: [_][]u8 = ["../tests"]
+
+const Totals = struct {
+    files: usize,
+    bytes: usize,
+    tokens: usize,
+    nodes: usize,
+    memory: usize,
+    failed: usize,
+}
+
+// A diagnostic of a parse, as the tests look at it.
+const Found = struct {
+    code: Code,
+    lo: u32,
+    message: []u8,
+}
+
+fn found_in(diagnostics: &Buf, out: &mut List(Found)) AllocError!void {
+    for diagnostic in diagnostics.as_slice() {
+        let lo = match diagnostic.primary.at {
+            .Abs(span) => span.lo,
+            .Rel(offsets) => offsets.lo,
+        }
+        out.push(Found { code: diagnostic.code, lo, message: diagnostic.message })?
+    }
+    Ok()
+}
+
+// Parses the file at `path` and gives its reader and its diagnostics to `check`, which returns
+// false for a failure.
+fn with_file(
+    env: &Env,
+    path: []u8,
+    totals: &mut Totals,
+    comptime F: fn(&Env, []u8, Syntax, &Files, []Found) bool,
+    check: F,
+) !void {
+    let alloc = env.allocator()
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let bytes = env.fs().read_file(alloc, path)?
+    let file = files.add_owned(path, bytes)?
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let result = parse(&ctx, alloc, &files, file, &mut diagnostics)
+    defer var found = List(Found).init(alloc)
+    let listed = found_in(&diagnostics, &mut found)
+    diagnostics.deinit()
+    _ = ctx.finish()
+    let tree = result?
+    defer tree.deinit()
+    listed?
+    totals.files += 1
+    totals.bytes += files.bytes(file).len
+    totals.tokens += tree.token_count() as usize
+    totals.nodes += tree.node_count() as usize
+    totals.memory += tree.memory()
+    if not check(env, path, Syntax.from(&tree, &files), &files, found.as_slice()) {
+        totals.failed += 1
+    }
+}
+
+fn for_each_file(
+    env: &Env,
+    roots: [][]u8,
+    comptime F: fn(&Env, []u8, Syntax, &Files, []Found) bool,
+    check: F,
+) !Totals {
+    let alloc = env.allocator()
+    defer var paths = Paths.init(alloc)
+    walk(env.fs(), alloc, roots, &mut paths)?
+    var totals = Totals { files: 0, bytes: 0, tokens: 0, nodes: 0, memory: 0, failed: 0 }
+    for entry in &paths.entries {
+        if entry.is_dir { continue }
+        with_file(env, paths.path(entry), &mut totals, F, check)?
+    }
+    Ok(totals)
+}
+
+// A diagnostic a rejection case expects in its own file: a code at a line.
+const Expectation = struct {
+    code: []u8,
+    line: u32,
+}
+
+fn find(text: []u8, word: []u8) ?usize {
+    if word.len == 0 or text.len < word.len { return None }
+    for start in 0..(text.len - word.len + 1) {
+        if (text.slice(start, start + word.len) ?? "") == word { return Some(start) }
+    }
+    None
+}
+
+fn is_code(text: []u8) bool {
+    if text.len != 5 { return false }
+    for (i, c) in text.enumerate() {
+        let good = if i == 0 { c >= b'A' and c <= b'Z' } else { c >= b'0' and c <= b'9' }
+        if not good { return false }
+    }
+    true
+}
+
+fn number(text: []u8) u32 {
+    var value: u32 = 0
+    for c in text {
+        if c < b'0' or c > b'9' { break }
+        value = value *% 10 +% (c - b'0') as u32
+    }
+    value
+}
+
+// The expectations one line holds: `// expect-error: CODE at line N` (one for another file is
+// skipped) and the trailing marker `// <- CODE, CODE`.  True when the line makes its file a
+// rejection case.
+fn line_expectations(line: []u8, number_of_line: u32, out: &mut List(Expectation)) AllocError!bool {
+    if find(line, "expect-error:") is Some(at) {
+        let rest = line.slice(at + 14, line.len) ?? ""
+        let code = rest.slice(0, 5) ?? ""
+        let place = find(rest, " at line ")
+        if is_code(code) and place is Some(found) and find(rest, " in ") is None {
+            out.push(Expectation { code, line: number(rest.slice(found + 9, rest.len) ?? "") })?
+        }
+        return Ok(true)
+    }
+    let at = find(line, "// <- ") ?? return Ok(false)
+    var rest = line.slice(at + 6, line.len) ?? ""
+    while is_code(rest.slice(0, 5) ?? "") {
+        out.push(Expectation { code: rest.slice(0, 5) ?? "", line: number_of_line })?
+        rest = rest.slice(7, rest.len) ?? ""
+    }
+    Ok(true)
+}
+
+// The expectations of a file; true when it is a rejection case.
+fn expectations(bytes: []u8, out: &mut List(Expectation)) AllocError!bool {
+    var rejects = false
+    var start: usize = 0
+    var line: u32 = 1
+    for (i, c) in bytes.enumerate() {
+        if c != b'\n' { continue }
+        if line_expectations(bytes.slice(start, i) ?? "", line, out)? { rejects = true }
+        start = i + 1
+        line += 1
+    }
+    if line_expectations(bytes.slice(start, bytes.len) ?? "", line, out)? { rejects = true }
+    Ok(rejects)
+}
+
+fn is_rejection(path: []u8, bytes: []u8) bool {
+    if find(path, "/tests/reject/") is Some(_) { return true }
+    var found = List(Expectation).init(std.heap.page())
+    defer found.deinit()
+    match expectations(bytes, &mut found) {
+        Ok(rejects) => rejects,
+        Err(_) => true,
+    }
+}
+
+// True for the codes this directory reports.
+fn is_ours(code: []u8) bool { (code.slice(0, 1) ?? "") == "S" or code == "M0002" }
+
+fn sound(env: &Env, path: []u8, syn: Syntax) bool {
+    let broken = verify(&syn, env.allocator()) ?? return true
+    env.eprintln("{}: {}", path, broken)
+    false
+}
+
+// A fixture of a navigation tool's tests: not Charmi a compiler is given, and no rejection case.
+const NOT_SOURCE: []u8 = "/tests/unit/data/"
+
+// The frozen compiler's tree: a failure in it is printed as a place and a code, never as text.
+const FROZEN: []u8 = "../charmc/"
+
+// A file that is no rejection case has no problem and a sound tree.
+fn accepted(env: &Env, path: []u8, syn: Syntax, files: &Files, found: []Found) bool {
+    if is_rejection(path, syn.bytes) or find(path, NOT_SOURCE) is Some(_) { return true }
+    if not sound(env, path, syn) { return false }
+    let first = found.get(0) ?? return true
+    let place = files.line_col(syn.tree.file, first.lo, .Chars)
+    let message = if find(path, FROZEN) is Some(_) { "" } else { first.message }
+    env.eprintln("{}:{}:{}: {} {}", path, place.line, place.col, first.code.text(), message)
+    false
+}
+
+// A problem as a rejection case names it.
+const Reported = struct {
+    code: Code,
+    line: u32,
+}
+
+fn later_problems(env: &Env, syn: Syntax, files: &Files, out: &mut List(Reported)) !void {
+    let alloc = env.allocator()
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let file = syn.tree.file
+    for raw in 0..syn.tree.node_count() {
+        let node = Node.try_from(raw) ?? break
+        if syn.kind(node) != .RawGroup { continue }
+        let tok = syn.main_token(node)
+        let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+        var diagnostics = Buf.for_file(scratch.allocator())
+        syn.tree.report_stashed(node, scratch.allocator(), &mut diagnostics)
+        var stopped = false
+        if syn.token_kind(tok) == .Group {
+            let lo = syn.tree.token_start(tok)
+            match parse_fragment(
+                &ctx,
+                alloc,
+                files,
+                file,
+                lo,
+                syn.token_end(tok),
+                .Block,
+                &mut diagnostics,
+            ) {
+                Ok(block) => block.deinit(),
+                Err(_) => { stopped = true },
+            }
+        }
+        var full = false
+        for diagnostic in diagnostics.as_slice() {
+            let lo = match diagnostic.primary.at {
+                .Abs(span) => span.lo,
+                .Rel(offsets) => offsets.lo,
+            }
+            let reported = Reported {
+                code: diagnostic.code,
+                line: files.line_col(file, lo, .Chars).line
+            }
+            if out.push(reported) is Err(_) { full = true }
+        }
+        diagnostics.deinit()
+        _ = ctx.finish()
+        if stopped or full { return Err(Stop.OutOfMemory) }
+    }
+}
+
+// Expectations that only a stage with names can meet: a module-level call of a function that is
+// no macro.
+fn needs_names(path: []u8, want: &Expectation) bool {
+    if want.code != "S0101" { return false }
+    (find(path, "c0003_code_container_results") is Some(_) and want.line == 17) or
+        (find(path, "n0001_unknown_macro_item") is Some(_) and want.line == 13)
+}
+
+fn is_reported(list: []Reported, code: []u8, line: u32) bool {
+    for reported in list {
+        if reported.code.text() == code and reported.line == line { return true }
+    }
+    false
+}
+
+// A rejection case has a sound tree, reports every syntax problem it expects in its own file at
+// the expected line (the parser, or a later stage from a group), and the parser reports nothing
+// the case does not expect.
+fn rejected(env: &Env, path: []u8, syn: Syntax, files: &Files, found: []Found) bool {
+    if not is_rejection(path, syn.bytes) { return true }
+    if not sound(env, path, syn) { return false }
+    let alloc = env.allocator()
+    var expected = List(Expectation).init(alloc)
+    defer expected.deinit()
+    var ours = List(Reported).init(alloc)
+    defer ours.deinit()
+    var later = List(Reported).init(alloc)
+    defer later.deinit()
+    if expectations(syn.bytes, &mut expected) is Err(_) { return false }
+    if later_problems(env, syn, files, &mut later) is Err(_) { return false }
+    let file = syn.tree.file
+    for problem in found {
+        let reported = Reported {
+            code: problem.code,
+            line: files.line_col(file, problem.lo, .Chars).line
+        }
+        if ours.push(reported) is Err(_) { return false }
+    }
+    var good = true
+    for want in &expected {
+        if not is_ours(want.code) or needs_names(path, &want) { continue }
+        if is_reported(ours.as_slice(), want.code, want.line) or
+            is_reported(later.as_slice(), want.code, want.line) {
+            continue
+        }
+        env.eprintln("{}:{}: expected {} is not reported", path, want.line, want.code)
+        good = false
+    }
+    for problem in found {
+        let place = files.line_col(file, problem.lo, .Chars)
+        var wanted = false
+        for want in &expected {
+            if problem.code.text() == want.code and place.line == want.line { wanted = true }
+        }
+        if wanted { continue }
+        env.eprintln(
+            "{}:{}:{}: unexpected {} {}",
+            path,
+            place.line,
+            place.col,
+            problem.code,
+            problem.message,
+        )
+        good = false
+    }
+    good
+}
+
+// The dump of the file's tree reads back as an equal tree.
+fn dump_round_trips(env: &Env, path: []u8, syn: Syntax) bool {
+    let alloc = env.allocator()
+    var dump = List(u8).init(alloc)
+    defer dump.deinit()
+    if write_dump(syn, &mut dump) is Err(_) { return false }
+    var other = Files.init(alloc, Anchors.init(alloc))
+    defer other.deinit()
+    match read_dump(alloc, &mut other, "dump", dump.as_slice()) {
+        Ok(back) => {
+            let same = same_tree(syn, Syntax.from(&back, &other))
+            back.deinit()
+            if not same { env.eprintln("{}: the tree read back from the dump differs", path) }
+            same
+        },
+        Err(.Malformed(found)) => {
+            env.eprintln("{}: dump line {}: {}", path, found.line, found.what)
+            false
+        },
+        Err(_) => false,
+    }
+}
+
+// The file's tokens with another layout: every gap between tokens becomes nothing, one space, or
+// one line break and an indentation, and every comment but the doc comments is dropped.  With
+// `change_docs` the doc comments get more text.
+fn relaid(syn: Syntax, change_docs: bool, out: &mut List(u8)) AllocError!void {
+    var end: u32 = 0
+    for raw in 0..syn.tree.token_count() {
+        let tok = Tok.try_from(raw) ?? break
+        let start = syn.tree.token_start(tok)
+        let gap = syn.bytes.slice(end as usize, start as usize) ?? ""
+        if find(gap, "\n") is Some(_) {
+            out.push(b'\n')?
+            var comments = syn.trivia(tok)
+            while comments.next() is Some(comment) {
+                if not comment.is_doc { continue }
+                out.extend_from_slice(
+                    syn.bytes.slice(comment.lo as usize, comment.hi as usize) ?? "",
+                )?
+                out.extend_from_slice(if change_docs { " and more\n" } else { "\n" })?
+            }
+            out.extend_from_slice("   ")?
+        } else if gap.len > 0 {
+            out.push(b' ')?
+        }
+        out.extend_from_slice(syn.token_text(tok))?
+        end = syn.token_end(tok)
+    }
+    Ok()
+}
+
+// True when the items of `relaid` hash as those of `syn` do: the item hashes equal; the doc
+// hashes equal too, or with `docs_changed` different exactly for the items that have docs.
+fn same_hashes(syn: Syntax, relaid: Syntax, docs_changed: bool) bool {
+    if syn.items().len != relaid.items().len { return false }
+    let no_docs = Hasher.init().finish()
+    for i in 0..syn.items().len {
+        let item = ItemId.try_from(i.truncate(u32)) ?? return false
+        if not item_hash(syn, item).eql(&item_hash(relaid, item)) { return false }
+        let docs = doc_hash(syn, item)
+        let expect_same = not docs_changed or docs.eql(&no_docs)
+        if docs.eql(&doc_hash(relaid, item)) != expect_same { return false }
+    }
+    true
+}
+
+// Parses the file again with another layout and compares the hashes of its items.
+fn hashes_survive(env: &Env, path: []u8, syn: Syntax, change_docs: bool) !bool {
+    let alloc = env.allocator()
+    defer var text = List(u8).init(alloc)
+    relaid(syn, change_docs, &mut text)?
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let file = files.add(path, text.as_slice())?
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let result = parse(&ctx, alloc, &files, file, &mut diagnostics)
+    let clean = diagnostics.len() == 0
+    diagnostics.deinit()
+    _ = ctx.finish()
+    let tree = result?
+    defer tree.deinit()
+    Ok(clean and same_hashes(syn, Syntax.from(&tree, &files), change_docs))
+}
+
+// An accepted file keeps its item hashes under a new layout and under doc comment edits.
+fn hashed(env: &Env, path: []u8, syn: Syntax, found: []Found) bool {
+    if is_rejection(path, syn.bytes) or found.len > 0 { return true }
+    for change_docs in [false, true] {
+        let survived = match hashes_survive(env, path, syn, change_docs) {
+            Ok(same) => same,
+            Err(_) => false,
+        }
+        if survived { continue }
+        env.eprintln(
+            "{}: the item hashes changed with the layout (doc comments edited: {})",
+            path,
+            change_docs,
+        )
+        return false
+    }
+    true
+}
+
+fn report(env: &Env, totals: &Totals) void {
+    env.eprintln(
+        "{} files, {} bytes, {} tokens, {} nodes, {} bytes of tokens and tree, {} failed",
+        totals.files,
+        totals.bytes,
+        totals.tokens,
+        totals.nodes,
+        totals.memory,
+        totals.failed,
+    )
+}
+
+test "every file that is no rejection case parses without a problem into a sound tree" (env: &Env) {
+    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files, found) {
+        accepted(env, path, syn, files, found)
+    })?
+    report(env, &totals)
+    expect totals.files > 3000
+    testing.expect_eq(0usize, totals.failed)?
+}
+
+test "every rejection case gets a sound tree and its expected syntax problems" (env: &Env) {
+    let totals = for_each_file(env, &REJECTED, fn (env, path, syn, files, found) {
+        rejected(env, path, syn, files, found)
+    })?
+    report(env, &totals)
+    expect totals.files > 1000
+    testing.expect_eq(0usize, totals.failed)?
+}
+
+test "the dump of every file reads back as an equal tree" (env: &Env) {
+    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files, found) {
+        dump_round_trips(env, path, syn)
+    })?
+    report(env, &totals)
+    expect totals.files > 3000
+    testing.expect_eq(0usize, totals.failed)?
+}
+
+test "item hashes survive a new layout and comment edits; doc hashes follow the doc comments" (
+    env: &Env,
+) {
+    let totals = for_each_file(env, &ACCEPTED, fn (env, path, syn, files, found) {
+        hashed(env, path, syn, found)
+    })?
+    report(env, &totals)
+    expect totals.files > 3000
+    testing.expect_eq(0usize, totals.failed)?
+}
+
+test "the tokens and the tree of std take less than 12 bytes per byte of source" (env: &Env) {
+    let totals = for_each_file(env, &["../std"], fn (env, path, syn, files, found) { true })?
+    report(env, &totals)
+    expect totals.bytes > 1000000
+    expect totals.memory < 12 * totals.bytes
+}
+
+// The fixtures of this directory: `fixtures/NAME.src` is a source, `NAME.dump` the dump of its
+// tree, `NAME.problems` its diagnostics, one per line as `CODE LINE:COLUMN MESSAGE`.
+const FIXTURES: [_][]u8 = [
+    "items",
+    "statements",
+    "expressions",
+    "types",
+    "patterns",
+    "groups",
+    "errors",
+]
+
+fn fixture_path(alloc: Allocator, name: []u8, extension: []u8) AllocError!List(u8) {
+    var path = List(u8).from_slice(alloc, "src/syntax/fixtures/")?
+    errdefer path.deinit()
+    path.extend_from_slice(name)?
+    path.extend_from_slice(extension)?
+    Ok(path)
+}
+
+// True when the file `name` + `extension` of the fixtures holds `text`; otherwise the text is
+// written beside it as `.new`, to compare and to take over when the change is meant.
+fn recorded(env: &Env, name: []u8, extension: []u8, text: []u8) !bool {
+    let alloc = env.allocator()
+    defer var path = fixture_path(alloc, name, extension)?
+    let same = match env.fs().read_file(alloc, path.as_slice()) {
+        Ok(kept) => {
+            let equal = kept.as_slice() == text
+            kept.deinit()
+            equal
+        },
+        Err(_) => false,
+    }
+    if same { return Ok(true) }
+    path.extend_from_slice(".new")?
+    env.fs().write_file(path.as_slice(), text)?
+    env.eprintln(
+        "{}{} differs from what the parser makes now: see {}",
+        name,
+        extension,
+        path.as_slice(),
+    )
+    Ok(false)
+}
+
+fn problems_text(files: &Files, syn: Syntax, found: []Found, out: &mut List(u8)) !void {
+    for problem in found {
+        let place = files.line_col(syn.tree.file, problem.lo, .Chars)
+        defer let line = fmt(
+            "{} {}:{} {}\n",
+            problem.code.text(),
+            place.line,
+            place.col,
+            problem.message,
+        ).to_string(out.alloc)?
+        out.extend_from_slice(line.as_bytes())?
+    }
+}
+
+// A fixture's tree is sound, and its dump and its diagnostics are the recorded ones.
+fn fixture_holds(env: &Env, path: []u8, syn: Syntax, files: &Files, found: []Found) !bool {
+    let alloc = env.allocator()
+    let file_name = path.slice((find(path, "fixtures/") ?? 0) + 9, path.len) ?? ""
+    let name = file_name.slice(0, find(file_name, ".") ?? file_name.len) ?? ""
+    defer var dump = List(u8).init(alloc)
+    write_dump(syn, &mut dump)?
+    defer var problems = List(u8).init(alloc)
+    problems_text(files, syn, found, &mut problems)?
+    let dump_same = recorded(env, name, ".dump", dump.as_slice())?
+    let problems_same = recorded(env, name, ".problems", problems.as_slice())?
+    Ok(sound(env, path, syn) and dump_same and problems_same and dump_round_trips(env, path, syn))
+}
+
+test "the fixtures parse into their recorded dumps and diagnostics" (env: &Env) {
+    var totals = Totals { files: 0, bytes: 0, tokens: 0, nodes: 0, memory: 0, failed: 0 }
+    for name in FIXTURES {
+        defer var path = fixture_path(env.allocator(), name, ".src")?
+        with_file(
+            env,
+            path.as_slice(),
+            &mut totals,
+            fn(&Env, []u8, Syntax, &Files, []Found) bool,
+            fn (env, path, syn, files, found) {
+                match fixture_holds(env, path, syn, files, found) {
+                    Ok(holds) => holds,
+                    Err(_) => false,
+                }
+            },
+        )?
+    }
+    testing.expect_eq(FIXTURES.len, totals.files)?
+    testing.expect_eq(0usize, totals.failed)?
+}
