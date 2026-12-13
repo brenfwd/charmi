@@ -67,10 +67,26 @@ const Outcome = struct {
     wrong: usize,
 }
 
-// The tools a link needs.
+// The tools a link needs: `ld.lld` and LLVM-libc's start-up objects and libraries.
 const Tools = struct {
-    lld: []u8,
-    libc: &StaticLibc,
+    lld: List(u8),
+    libc: StaticLibc,
+
+    // This host's tools; `None` when either is not found.
+    fn find(env: &Env, alloc: Allocator) !?Tools {
+        let lib = find_libc(env, alloc)? ?? return Ok(None)
+        defer lib.deinit()
+        let lld = find_tool(env, alloc, "ld.lld", false)? ?? return Ok(None)
+        errdefer lld.deinit()
+        let libc = StaticLibc.init(alloc, lib.as_slice())?
+        Ok(Some(Tools { lld, libc }))
+    }
+
+    fn deinit(self: Tools) void {
+        let Tools { lld, libc } = self
+        lld.deinit()
+        libc.deinit()
+    }
 }
 
 // The machines the fixtures are made by, with a short name for the messages.  The host's adds
@@ -102,14 +118,11 @@ fn host_features(env: &Env, alloc: Allocator) Features {
 
 test "every fixture run on the processor gives the result of eval" (env: &Env, dir: TempDir) {
     let alloc = env.allocator()
-    let lld = find_tool(env, alloc, "ld.lld", false)?
-        ?? return testing.skip("no ld.lld: set $CHARMI_LLVM_CONFIG")
-    defer lld.deinit()
-    let lib = find_libc(env, alloc)?
-        ?? return testing.skip("no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC")
-    defer lib.deinit()
-    defer let libc = StaticLibc.init(alloc, lib.as_slice())?
-    let tools = Tools { lld: lld.as_slice(), libc: &libc }
+    let tools = Tools.find(env, alloc)?
+        ?? return testing.skip(
+            "no ld.lld or LLVM-libc: set $CHARMI_LLVM_CONFIG and $CHARMI_LLVM_LIBC",
+        )
+    defer tools.deinit()
     var wrong: usize = 0
     var runs: usize = 0
     for (machine_name, machine) in machines(host_features(env, alloc)) {
@@ -142,20 +155,25 @@ fn run_fixture(
     text: []u8,
     machine: &X86,
 ) !Outcome {
-    defer let kit = Kit.init(alloc)?
-    let ctx = kit.ctx()
     var plans = List(Plan).init(alloc)
     defer plans.deinit()
-    let made = object_of(&kit, &ctx, text, machine, &mut plans)
-    let bytes = TestCtx.result(List(u8), ctx, made)?
-    defer bytes.deinit()
-    let output = link_and_run(env, alloc, dir, tools, name, bytes.as_slice())?
-    defer output.deinit()
-    let ctx2 = kit.ctx()
-    let read = fixture_of(&kit, &ctx2, text)
-    let fixture = TestCtx.result(Fixture, ctx2, read)?
-    defer fixture.deinit()
+    defer let bytes = object_bytes(alloc, text, machine, &mut plans)?
+    defer let output = link_and_run(env, alloc, dir, tools, name, bytes.as_slice())?
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let read = fixture_of(&kit, &ctx, text)
+    defer let fixture = TestCtx.result(Fixture, ctx, read)?
     compare(env, alloc, name, &fixture, plans.as_slice(), output.as_slice())
+}
+
+// The object of the fixture `text` for `machine`, made in a fresh job and symbol table; the plans
+// of its runs go to `plans`.
+fn object_bytes(alloc: Allocator, text: []u8, machine: &X86, plans: &mut List(Plan)) !List(u8) {
+    defer let kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    let made = object_of(&kit, &ctx, text, machine, plans)
+    defer let bytes = TestCtx.result(List(u8), ctx, made)?
+    Ok(List(u8).from_slice(alloc, bytes.as_slice())?)
 }
 
 // The fixture read from `text`.
@@ -198,9 +216,9 @@ fn link_and_run(
     defer let obj_path = dir.join(alloc, obj.as_slice())?
     defer let exe_path = dir.join(alloc, exe.as_slice())?
     env.fs().write_file(obj_path.as_slice(), object)?
-    let c = tools.libc
+    let c = &tools.libc
     let argv = [
-        tools.lld,
+        tools.lld.as_slice(),
         "-static",
         "-o",
         exe_path.as_slice(),
@@ -399,14 +417,9 @@ fn objects(alloc: Allocator, machine: &X86) !List(List(u8)) {
     var made = List(List(u8)).init(alloc)
     errdefer made.deinit()
     for (_, text) in FIXTURES {
-        defer let kit = Kit.init(alloc)?
-        let ctx = kit.ctx()
         var plans = List(Plan).init(alloc)
         defer plans.deinit()
-        let object = object_of(&kit, &ctx, text, machine, &mut plans)
-        let bytes = TestCtx.result(List(u8), ctx, object)?
-        defer bytes.deinit()
-        made.push(List(u8).from_slice(alloc, bytes.as_slice())?)?
+        made.push(object_bytes(alloc, text, machine, &mut plans)?)?
     }
     Ok(made)
 }
