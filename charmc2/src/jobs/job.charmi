@@ -13,6 +13,9 @@ import base.stop.Stop
 import base.symbols.Symbols
 import jobs.core.Core
 import jobs.core.core_at
+import jobs.image.detach
+import jobs.image.from_image
+import jobs.image.image_of
 import jobs.locals.SEGMENT
 import jobs.pool.Class
 import jobs.pool.Config
@@ -68,14 +71,21 @@ pub const Job = linear struct {
     ///         for (i, part) in parts.enumerate() { s.spawn(fn |part, i, &sums| (job) { sum(job, part, i, &sums) })? }
     ///         Ok()
     ///     })?
-    pub fn scope(self: &Self, comptime B: fn(&mut Scope) Stop!void, body: B) Stop!void {
+    /// `body` and the jobs it spawns are done before the call returns, so what they borrow is
+    /// borrowed for the call only.
+    pub fn scope(self: &Self, comptime B: fn(&mut Scope) Stop!void, @noescape body: B) Stop!void {
         var s = Scope {
             core: self.core,
             thread: self.thread,
             parent: self.rec,
             children: List(usize).init(self.ctx.alloc())
         }
-        var call = body
+        // The jobs the body spawns are kept by the pool; through an image (`jobs.image`) of the
+        // body their loans are not handed to it.
+        // SAFETY: `jobs.image`'s: the body is read back once, here, and every job it spawned has
+        // ended when `end_scope` returns.
+        let code = unsafe { detach(B, body) }
+        var call = unsafe { from_image(B, &code) }
         let opened = call(&mut s)
         let ended = self.end_scope(s)
         opened?
@@ -215,15 +225,12 @@ pub const Job = linear struct {
         comptime F: fn(&Job) Stop!T,
         @noescape f: F,
     ) Stop!T {
-        // The scheduler and the fiber get copies of the bytes of `self` and `f`, not the values,
-        // so that the borrow checker does not hand their loans on (a scheduler keeps the fibers it
-        // runs, a fiber what it captures): `memcpy` promises to keep nothing.  The promises of
-        // `@noescape` hold all the same: the fiber is joined before this call returns, so `f` and
-        // its loans are gone by then, and the job outlives the call.
-        // SAFETY: once `f` is forgotten, its bytes in `code` are the one `F`, which the fiber reads
-        // back once.
-        let code = unsafe { image_of(F, &f) }
-        unsafe { mem.leak(F, f) }
+        // The scheduler and the fiber get images of `self` and `f` (`jobs.image`), not the
+        // values, so that the borrow checker does not hand their loans on (a scheduler keeps the
+        // fibers it runs, a fiber what it captures).
+        // SAFETY: `jobs.image`'s: the fiber reads `f` back once and is joined before this call
+        // returns; the job outlives the call.
+        let code = unsafe { detach(F, f) }
         let me = unsafe { image_of(&Job, &self) }
         let job = unsafe { from_image(&Job, &me) }
         let Some(fibers) = job.pool().fibers(job.thread) else {
@@ -267,36 +274,6 @@ pub const Job = linear struct {
             c.sleep_for_permit(self.thread)
         }
     }
-}
-
-extern "c" {
-    // LLVM-libc's: copies `n` bytes from `src` to `dst` and keeps neither.
-    fn memcpy(dst: *mut u8, @noescape src: *u8, n: usize) *mut u8
-}
-
-// The alignment `Job.grow_stack_sized` keeps a value's bytes at.
-const WORD: usize = 8
-
-// The words that hold a `T`.
-fn words(comptime T: type) usize {
-    comptime if T.align > WORD { @compile_error("jobs: a value aligned past 8 bytes") }
-    (T.size + WORD - 1) / WORD
-}
-
-// A copy of the bytes of `*value`, which carries none of its loans; the value is still there.
-unsafe fn image_of(comptime T: type, @noescape value: &T) [words(T)]u64 {
-    var image: [words(T)]u64 = [0] ** words(T)
-    _ = memcpy(
-        @bit_cast(*mut u8, &mut image as *mut [words(T)]u64),
-        @bit_cast(*u8, value as *T),
-        T.size,
-    )
-    image
-}
-
-// The `T` whose bytes `image` holds, moved out of them: one `T` is read back once.
-unsafe fn from_image(comptime T: type, image: &[words(T)]u64) T {
-    @bit_cast(*T, image as *[words(T)]u64).read()
 }
 
 // The segment size `Job.grow_stack_sized` gives for `bytes`: the least power of two that holds

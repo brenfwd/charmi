@@ -1,0 +1,59 @@
+// jobs.image: a value's bytes without its loans, for the calls that end every job they start.
+//
+// Exports, to `jobs/` only: `Image`, `words`, `image_of`, `from_image`, `detach`.
+//
+// `Pool.run`, `Job.scope` and `Job.grow_stack_sized` hand a closure (and a job reference) to
+// machinery that keeps it through raw pointers: a job's box, a fiber.  By the summary rule of
+// spec 4.4 such a store keeps every loan of the value for as long as the machinery lives, which
+// for a pool is the session.  But each of those calls returns only after everything it started
+// has ended (`run` quiesces, a scope waits for its jobs, a fiber is joined), so the loans are in
+// fact used during the call only, and the calls promise `@noescape`.
+//
+// The one place that vouches for that: `image_of` copies the bytes of a value through LLVM-libc's
+// `memcpy`, whose `@noescape src` is a trusted promise (the extern-function form of spec 4.4), so
+// the copy carries no loan; `from_image` moves the value back out of the copy where it is used.
+//
+// SAFETY (every caller's argument): the caller forgets the value after `image_of` (`mem.leak`),
+// so the image holds the one copy; it is read back with `from_image` exactly once, by the code the
+// caller hands it to; and that code has ended before the caller returns, so no loan the value
+// carried is used after the call that promised `@noescape`.
+
+import std.mem
+
+extern "c" {
+    // LLVM-libc's: copies `n` bytes from `src` to `dst` and keeps neither.
+    fn memcpy(dst: *mut u8, @noescape src: *u8, n: usize) *mut u8
+}
+
+// The alignment an image keeps a value's bytes at.
+const WORD: usize = 8
+
+/// The words that hold a `T`.
+pub(package) fn words(comptime T: type) usize {
+    comptime if T.align > WORD { @compile_error("jobs: a value aligned past 8 bytes") }
+    (T.size + WORD - 1) / WORD
+}
+
+/// The bytes of one `T`, aligned for it.
+pub(package) fn Image(comptime T: type) type { [words(T)]u64 }
+
+/// A copy of the bytes of `*value`, which carries none of its loans; the value is still there,
+/// and the caller forgets it (see the module's SAFETY).
+pub(package) unsafe fn image_of(comptime T: type, @noescape value: &T) Image(T) {
+    var image: Image(T) = [0] ** words(T)
+    _ = memcpy(@bit_cast(*mut u8, &mut image as *mut Image(T)), @bit_cast(*u8, value as *T), T.size)
+    image
+}
+
+/// The `T` whose bytes `image` holds, moved out of them: read once.
+pub(package) unsafe fn from_image(comptime T: type, image: &Image(T)) T {
+    @bit_cast(*T, image as *Image(T)).read()
+}
+
+/// Detaches `value` from its loans: forgets it and returns its image.
+pub(package) unsafe fn detach(comptime T: type, @noescape value: T) Image(T) {
+    // SAFETY: the module's: the image is the one copy once `value` is forgotten.
+    let image = unsafe { image_of(T, &value) }
+    unsafe { mem.leak(T, value) }
+    image
+}
