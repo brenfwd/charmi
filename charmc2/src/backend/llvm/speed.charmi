@@ -5,16 +5,16 @@
 //
 // The program is 100 functions of 100 instructions and terminators each: a chain of wrapping and
 // checked arithmetic (each `add` a trap site, as every obligation is answered `Traps`), a
-// comparison, a branch, and a call of the function before.  A bench lowers every function, merges
-// them into one shard, writes its bitcode and has LLVM optimize it and emit the object.
+// comparison, a branch, and a call of the function before.  A compile bench lowers every
+// function, merges them into one shard, writes its bitcode and has LLVM optimize it and emit the
+// object; the read bench has LLVM read that bitcode and materialize every function.
 //
-// Measured with `charmc bench src/backend/llvm/speed.charmi` in `charmc2/` with LLVM linked
-// statically (`tools/llvm_config.py --link static`), x86-64 Linux, 16 vCPUs under load
-// (information, not an assertion): 96.5 ms a compile at `-O0` (minimum 87.8 ms) and 499 ms at
-// `-O2` (minimum 468 ms), lowering, bitcode and LLVM together, one thread.
+// Run with `charmc bench src/backend/llvm/speed.charmi` in `charmc2/`, LLVM linked statically
+// (`tools/llvm_config.py --link static`).  The numbers are information, not assertions; the
+// test bounds only the bitcode's size, which depends on nothing but the writer.
 
-import backend.abi.positions.Positions
-import backend.llvm.lower.arith.push_decimal
+import backend.llvm.fixture.Fixture
+import backend.llvm.ir.module.push_decimal
 import backend.llvm.lower.func.lower_function
 import backend.llvm.lower.session.Options
 import backend.llvm.lower.session.Session
@@ -23,20 +23,16 @@ import backend.llvm.shard.Shard
 import base.ctx.Ctx
 import base.ctx.Scratch
 import base.stop.Stop
-import base.store.Store
-import cir.parse.Parsed
-import cir.parse.parse
 import cir.program.Program
 import cir.side.Defers
 import cir.side.Proofs
-import cir.types.Types
 import std.bench
+import std.llvm.ir.Context
+import std.llvm.ir.MemoryBuffer
+import std.llvm.ir.parse_bitcode_lazy
 import std.str.String
 import std.testing
-import targets.target.Target
-import types.classify
 import types.kit.Kit
-import types.layout.Layouts
 
 // The sample's functions, and the arithmetic rounds of each: 4 instructions a round and 8 more
 // make 100 a function.
@@ -45,6 +41,9 @@ const ROUNDS: usize = 23
 
 // The CIR instructions and terminators of the sample.
 const SAMPLE_SIZE: u64 = 10_000
+
+// The most bitcode bytes the sample may take: 414,836 measured, every record unabbreviated.
+const MAX_BITCODE_BYTES: u64 = 415_000
 
 // Appends function `k` of the sample.
 fn function_text(out: &mut List(u8), k: usize) AllocError!void {
@@ -77,13 +76,11 @@ fn function_text(out: &mut List(u8), k: usize) AllocError!void {
 
 fn push(out: &mut List(u8), n: usize) AllocError!void { push_decimal(out, n as u64) }
 
-// The sample's text, its program read with `kit`.
-fn sample(kit: &Kit, text: &mut List(u8)) !Parsed {
-    for k in 0..FUNCTIONS { function_text(text, k)? }
-    let ctx = kit.ctx()
-    let read = parse(&ctx, &kit.pool, &kit.decls, text.as_slice())
-    _ = ctx.finish()
-    Ok(read.ok() ?? return Err(error.Refused))
+// The sample, read into `kit` for x86-64 Linux.
+fn sample(alloc: Allocator, kit: &Kit) !Fixture {
+    defer var text = List(u8).init(alloc)
+    for k in 0..FUNCTIONS { function_text(&mut text, k)? }
+    Fixture.read(kit, text.as_slice(), .X86_64Linux)
 }
 
 // Lowers every function of `program` into one shard: its bitcode, and the CIR count.
@@ -98,7 +95,7 @@ fn lower_all(ctx: &Ctx, s: &Session, program: &Program) Stop!(List(u8), u64) {
     Ok((shard.write_bitcode(ctx, s, "speed")?, shard.cir_count))
 }
 
-// The object of the sample at `level`: its size in bytes.
+// The object of the sample: its size in bytes.
 fn compile_sample(ctx: &Ctx, s: &Session, program: &Program) Stop!usize {
     let (bitcode, _) = lower_all(ctx, s, program)?
     defer bitcode.deinit()
@@ -109,29 +106,30 @@ fn compile_sample(ctx: &Ctx, s: &Session, program: &Program) Stop!usize {
     Ok(emitted.bytes.len())
 }
 
+// One measured compile, in a fresh arena as a job of the compiler has: the object's size.
+fn round(alloc: Allocator, fx: &Fixture, s: &Session) !usize {
+    let scratch = Scratch.init(alloc)?
+    let ctx = Ctx.init(&scratch, &fx.kit.symbols, &fx.kit.cancelled)
+    let n = compile_sample(&ctx, s, &fx.parsed.program)
+    _ = ctx.finish()
+    scratch.deinit()
+    Ok(n?)
+}
+
 test "the sample is 10,000 instructions, and LLVM makes an object with a frame per function" (
     alloc: Allocator,
 ) {
     defer var kit = Kit.init(alloc)?
-    defer var text = List(u8).init(alloc)
-    defer let parsed = sample(&kit, &mut text)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
-    defer let positions = Positions.init(alloc)
-    let s = Session {
-        target: &target,
-        types: &types,
-        layouts: &layouts,
-        positions: &positions,
-        options: Options { level: .O0, debug: false }
-    }
-    let ctx = kit.ctx()
+    defer var fx = sample(alloc, &kit)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O0, debug: false })
+    let ctx = fx.kit.ctx()
     defer _ = ctx.finish()
-    let (bitcode, count) = lower_all(&ctx, &s, &parsed.program)?
+    let (bitcode, count) = lower_all(&ctx, &s, &fx.parsed.program)?
     defer bitcode.deinit()
     testing.expect_eq(SAMPLE_SIZE, count)?
+    testing.expect(bitcode.len() as u64 <= MAX_BITCODE_BYTES)?
     var msg = String.init(alloc)
     defer msg.deinit()
     let emitted = compile_shard(&ctx, bitcode.as_slice(), &s, &mut msg)?
@@ -142,55 +140,45 @@ test "the sample is 10,000 instructions, and LLVM makes an object with a frame p
 
 bench "10,000 CIR instructions to an object at -O0" (alloc: Allocator) {
     defer var kit = Kit.init(alloc)?
-    defer var text = List(u8).init(alloc)
-    defer let parsed = sample(&kit, &mut text)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
-    defer let positions = Positions.init(alloc)
-    let options = Options { level: .O0, debug: false }
-    let s = Session {
-        target: &target,
-        types: &types,
-        layouts: &layouts,
-        positions: &positions,
-        options
-    }
+    defer var fx = sample(alloc, &kit)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O0, debug: false })
     var bytes: usize = 0
-    measure { bytes += round(alloc, &kit, &s, &parsed.program) }
+    measure { bytes += round(alloc, &fx, &s)? }
     _ = bench.keep(bytes)
 }
 
 bench "10,000 CIR instructions to an object at -O2" (alloc: Allocator) {
     defer var kit = Kit.init(alloc)?
-    defer var text = List(u8).init(alloc)
-    defer let parsed = sample(&kit, &mut text)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
-    defer let positions = Positions.init(alloc)
-    let options = Options { level: .O2, debug: false }
-    let s = Session {
-        target: &target,
-        types: &types,
-        layouts: &layouts,
-        positions: &positions,
-        options
-    }
+    defer var fx = sample(alloc, &kit)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O2, debug: false })
     var bytes: usize = 0
-    measure { bytes += round(alloc, &kit, &s, &parsed.program) }
+    measure { bytes += round(alloc, &fx, &s)? }
     _ = bench.keep(bytes)
 }
 
-// One measured compile, in a fresh arena as a job of the compiler has: the object's size, 0 when
-// it failed.
-fn round(alloc: Allocator, kit: &Kit, s: &Session, program: &Program) usize {
-    let Ok(scratch) = Scratch.init(alloc) else { return 0 }
-    let ctx = Ctx.init(&scratch, &kit.symbols, &kit.cancelled)
-    let n = compile_sample(&ctx, s, program).ok() ?? 0
+bench "LLVM reads the bitcode of 10,000 CIR instructions" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var fx = sample(alloc, &kit)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O0, debug: false })
+    let ctx = fx.kit.ctx()
+    let lowered = lower_all(&ctx, &s, &fx.parsed.program)
     _ = ctx.finish()
-    scratch.deinit()
-    n
+    let (bitcode, _) = lowered?
+    defer bitcode.deinit()
+    var functions: usize = 0
+    measure {
+        let llvm = Context.init(alloc)?
+        defer llvm.deinit()
+        let m = parse_bitcode_lazy(&llvm, MemoryBuffer.copy(bitcode.as_slice())?)?
+        defer m.deinit()
+        m.materialize_all()?
+        functions += FUNCTIONS
+    }
+    _ = bench.keep(functions)
 }

@@ -17,7 +17,6 @@ import backend.llvm.ir.ids.Ty
 import backend.llvm.ir.ids.Value
 import backend.llvm.lower.arith.fit_int
 import backend.llvm.lower.arith.scalar_kind
-import backend.llvm.lower.arith.type_suffix
 import backend.llvm.lower.enums.write_case
 import backend.llvm.lower.inst.operand_type
 import backend.llvm.lower.inst.put
@@ -104,10 +103,11 @@ pub fn intrinsic(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
             .PtrAdd |
             .PtrSub |
             .CryptoSecureZero => memory_op(l, ctx, x, i),
-        .HintLikely | .HintUnlikely | .MathValueBarrier => {
+        .HintLikely | .HintUnlikely => {
             let v = arg(l, ctx, x, i, 0)?
             result(l, ctx, x, i, v)
         },
+        .MathValueBarrier => value_barrier(l, ctx, x, i),
         .HintAssume => {
             let c = arg(l, ctx, x, i, 0)?
             let void = l.m.void(ctx)?
@@ -208,10 +208,45 @@ pub fn llvm(l: &mut Lower, ctx: &Ctx, name: []u8, over: Ty, result: Ty, args: []
     full.extend_from_slice("llvm.")?
     full.extend_from_slice(name)?
     full.push(b'.')?
-    type_suffix(l, over, &mut full)?
+    l.m.type_suffix(ctx, over, &mut full)?
     defer var params = List(Ty).init(ctx.alloc())
     for a in args { params.push(l.b.type_of(ctx, &mut l.m, a)?)? }
     l.call_named(ctx, full.as_slice(), result, params.as_slice(), args)
+}
+
+// The width of the words a value barrier passes through a register: every target's general
+// registers hold 64 bits (wasm32's `i64` locals too).
+const BARRIER_WORD_BITS: u32 = 64
+
+// `value_barrier(T, x)` (10.1 `math`): `x` through an empty `asm sideeffect` that ties it to a
+// register (`"=r,0"`), so the optimizer knows nothing of the result and cannot turn a
+// constant-time selection into a branch.  The precedent is BoringSSL's `value_barrier_w`
+// (`__asm__("" : "+r"(a))`).  A wider integer passes one 64-bit word at a time.
+fn value_barrier(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
+    let v = arg(l, ctx, x, i, 0)?
+    let t = l.b.type_of(ctx, &mut l.m, v)?
+    let bits = l.m.int_bits(ctx, t)?
+    if bits <= BARRIER_WORD_BITS { return result(l, ctx, x, i, opaque(l, ctx, v, t)?) }
+    let word = l.int(ctx, BARRIER_WORD_BITS)?
+    var out = l.const_int(ctx, t, 0)?
+    var at: u32 = 0
+    while at < bits {
+        let shift = l.const_int(ctx, t, at as u128)?
+        let down = l.b.binary(ctx, &mut l.m, .LShr, v, shift, Flags.NONE)?
+        let part = opaque(l, ctx, l.b.cast(ctx, .Trunc, down, word)?, word)?
+        let wide = l.b.cast(ctx, .ZExt, part, t)?
+        let up = l.b.binary(ctx, &mut l.m, .Shl, wide, shift, Flags.NONE)?
+        out = l.b.binary(ctx, &mut l.m, .Or, out, up, Flags.NONE)?
+        at += BARRIER_WORD_BITS
+    }
+    result(l, ctx, x, i, out)
+}
+
+// `v`, of integer type `t`, through an empty inline assembly the optimizer cannot see into.
+fn opaque(l: &mut Lower, ctx: &Ctx, v: Value, t: Ty) Stop!Value {
+    let fn_ty = l.m.function(ctx, t, &[t], false)?
+    let barrier = l.m.inline_asm(ctx, fn_ty, "", "=r,0")?
+    l.b.call(ctx, &mut l.m, fn_ty, Value.Const(barrier), &[v], None)
 }
 
 // The ordering of the compile-time operand `k`.
@@ -340,7 +375,11 @@ fn bits_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
         .MathCountOnes => llvm(l, ctx, "ctpop", t, t, &[a])?,
         .MathLeadingZeros => llvm(l, ctx, "ctlz", t, t, &[a, no])?,
         .MathTrailingZeros => llvm(l, ctx, "cttz", t, t, &[a, no])?,
-        .MathByteSwap => if bits_of(l, t) == 8 { a } else { llvm(l, ctx, "bswap", t, t, &[a])? },
+        .MathByteSwap => if l.m.int_bits(ctx, t)? == 8 {
+            a
+        } else {
+            llvm(l, ctx, "bswap", t, t, &[a])?
+        },
         _ => llvm(l, ctx, "bitreverse", t, t, &[a])?,
     }
     let Some(dst) = i.dst else { return Ok() }
@@ -348,11 +387,9 @@ fn bits_op(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
         return Err(ctx.bug("llvm lower: a count in memory"))
     }
     // The counts are `u32` (or the operand's vector type).
-    let fitted = if l.m.type_view(want) is .Int(_) { fit_int(l, ctx, v, want)? } else { v }
+    let fitted = if l.m.type_view(ctx, want)? is .Int(_) { fit_int(l, ctx, v, want)? } else { v }
     put(l, ctx, x, dst, .Reg(fitted))
 }
-
-fn bits_of(l: &Lower, t: Ty) u32 { if l.m.type_view(t) is .Int(n) { n } else { 0 } }
 
 // `(T, T) ?T`: `None` where the operation overflows or divides by zero.
 fn checked(l: &mut Lower, ctx: &Ctx, x: &In, i: &Intrinsic) Stop!void {
@@ -484,7 +521,7 @@ fn saturating_mul(l: &mut Lower, ctx: &Ctx, signed: bool, a: Value, b: Value, t:
     )?
     let product = l.b.extract_value(ctx, &mut l.m, pair, 0)?
     let over = l.b.extract_value(ctx, &mut l.m, pair, 1)?
-    let bits = bits_of(l, t)
+    let bits = l.m.int_bits(ctx, t)?
     let all = l.const_int(ctx, t, u128.MAX)?
     if not signed { return l.b.select(ctx, &mut l.m, over, all, product) }
     let max = l.const_int(ctx, t, u128.MAX.shr_wrapping((129 - bits) as u128))?

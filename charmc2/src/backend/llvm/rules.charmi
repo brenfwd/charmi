@@ -8,7 +8,7 @@
 // reads LLVM's disassembly of the bitcode (`opt -S`, which verifies it first) for the flag, the
 // check or the definition the rule asks for, or its absence.
 
-import backend.abi.positions.Positions
+import backend.llvm.fixture.Fixture
 import backend.llvm.lower.func.LoweredFn
 import backend.llvm.lower.func.lower_function
 import backend.llvm.lower.session.Options
@@ -19,23 +19,17 @@ import backend.llvm.tools.Tools
 import backend.llvm.tools.run
 import base.ctx.Ctx
 import base.stop.Stop
-import base.store.Store
-import cir.parse.Parsed
-import cir.parse.parse
 import cir.program.Program
 import cir.side.Defers
 import cir.side.Proof
 import cir.side.Proofs
-import cir.types.Types
 import std.fs.TempDir
 import std.mem
 import std.str.String
 import std.testing
 import targets.features.Feature
 import targets.target.Target
-import types.classify
 import types.kit.Kit
-import types.layout.Layouts
 
 const ARITHMETIC: []u8 =
     \\fn @r::add_unsigned (%0 "a": u32, %1 "b": u32) %2: u32 {
@@ -112,20 +106,44 @@ const CALLS: []u8 =
     \\    return
     \\}
 
+const BARRIER: []u8 =
+    \\fn @r::zero_behind_barrier () %0: bool {
+    \\    let %1: u32
+    \\bb0:
+    \\    %1 = math.value_barrier(const 0u32)
+    \\    %0 = eq copy %1, const 0u32
+    \\    return
+    \\}
+    \\
+    \\fn @r::wide (%0 "a": u128) %1: u128 {
+    \\bb0:
+    \\    %1 = math.value_barrier(copy %0)
+    \\    return
+    \\}
+
+const CHECKED_VECTORS: []u8 =
+    \\fn @r::four (%0 "a": Vector(4, u32), %1 "b": Vector(4, u32)) %2: u32 {
+    \\    let %3: ?Vector(4, u32)
+    \\bb0:
+    \\    %3 = int.checked_add(copy %0, copy %1)
+    \\    %2 = discriminant %3
+    \\    return
+    \\}
+    \\
+    \\fn @r::eight (%0 "a": Vector(8, u16), %1 "b": Vector(8, u16)) %2: u32 {
+    \\    let %3: ?Vector(8, u16)
+    \\bb0:
+    \\    %3 = int.checked_add(copy %0, copy %1)
+    \\    %2 = discriminant %3
+    \\    return
+    \\}
+
 const CRC: []u8 =
     \\fn @r::crc (%0 "crc": u32, %1 "x": u32) %2: u32 {
     \\bb0:
     \\    %2 = x86.crc32c(copy %0, copy %1)
     \\    return
     \\}
-
-// The program of `text`, read with `kit`.
-fn program_of(kit: &Kit, text: []u8) !Parsed {
-    let ctx = kit.ctx()
-    let read = parse(&ctx, &kit.pool, &kit.decls, text)
-    _ = ctx.finish()
-    Ok(read.ok() ?? return Err(error.Refused))
-}
 
 // The bitcode of every function of `program`, each obligation answered `fill`.
 fn bitcode_of(ctx: &Ctx, s: &Session, program: &Program, fill: Proof) Stop!List(u8) {
@@ -142,32 +160,50 @@ fn bitcode_of(ctx: &Ctx, s: &Session, program: &Program, fill: Proof) Stop!List(
 // LLVM's text of `text`'s functions lowered for `target` with `fill`: empty when the tools are
 // missing.
 fn disassembly(env: &Env, dir: &TempDir, text: []u8, target: &Target, fill: Proof) !List(u8) {
+    optimized(env, dir, text, target, fill, "-O0")
+}
+
+// `disassembly` after `opt`'s pipeline `level` (`-O0`, `-O2`).
+fn optimized(env: &Env, dir: &TempDir, text: []u8, target: &Target, fill: Proof, level: []u8) !List(
+    u8,
+) {
     let alloc = env.allocator()
     var out = List(u8).init(alloc)
     errdefer out.deinit()
     let tools = Tools.find(env, alloc)? ?? return Ok(out)
     defer tools.deinit()
     defer var kit = Kit.init(alloc)?
-    defer let parsed = program_of(&kit, text)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
-    defer let store = Store.init()
-    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), target, &store)
-    defer let positions = Positions.init(alloc)
-    let options = Options { level: .O0, debug: false }
-    let s = Session { target, types: &types, layouts: &layouts, positions: &positions, options }
+    defer var fx = Fixture.read_for(&kit, text, *target)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O0, debug: false })
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    defer let bitcode = bitcode_of(&ctx, &s, &parsed.program, fill)?
-    opt_text(env, dir, &tools, bitcode.as_slice(), &mut out)?
+    defer let bitcode = bitcode_of(&ctx, &s, &fx.parsed.program, fill)?
+    opt_text(env, dir, &tools, bitcode.as_slice(), level, &mut out)?
     Ok(out)
 }
 
-// Appends LLVM's text of `bitcode`, which it verifies first.
-fn opt_text(env: &Env, dir: &TempDir, tools: &Tools, bitcode: []u8, out: &mut List(u8)) !void {
+// Appends LLVM's text of `bitcode`, which it verifies first, after the pipeline `level`.
+fn opt_text(
+    env: &Env,
+    dir: &TempDir,
+    tools: &Tools,
+    bitcode: []u8,
+    level: []u8,
+    out: &mut List(u8),
+) !void {
     let alloc = env.allocator()
     defer let path = dir.join(alloc, "rules.bc")?
     env.fs().write_file(path.as_slice(), bitcode)?
-    defer let r = run(env, alloc, dir, &[tools.opt.as_slice(), "-S", path.as_slice(), "-o", "-"])?
+    defer let r = run(env, alloc, dir, &[
+        tools.opt.as_slice(),
+        level,
+        "-S",
+        path.as_slice(),
+        "-o",
+        "-",
+    ])?
     testing.expect_eq([]u8, "", r.stderr.as_slice())?
     out.extend_from_slice(r.stdout.as_slice())?
     Ok()
@@ -246,26 +282,17 @@ test "the state std keeps outside declarations is defined once per program; C's 
 }
 
 test "a target feature given to the build reaches instruction selection" (alloc: Allocator) {
-    defer var kit = Kit.init(alloc)?
-    defer let parsed = program_of(&kit, CRC)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
     let generic = Target.init(.X86_64Linux)
     let crc32 = Feature.from_name(.X86_64, "crc32") ?? return Err(error.NoFeature)
     let target = generic.with_cpu(generic.cpu, generic.features.with(crc32))
-    defer let store = Store.init()
-    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
-    defer let positions = Positions.init(alloc)
-    let options = Options { level: .O2, debug: false }
-    let s = Session {
-        target: &target,
-        types: &types,
-        layouts: &layouts,
-        positions: &positions,
-        options
-    }
+    defer var kit = Kit.init(alloc)?
+    defer var fx = Fixture.read_for(&kit, CRC, target)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O2, debug: false })
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    defer let bitcode = bitcode_of(&ctx, &s, &parsed.program, .Traps)?
+    defer let bitcode = bitcode_of(&ctx, &s, &fx.parsed.program, .Traps)?
     var msg = String.init(alloc)
     defer msg.deinit()
     let size = match compile_shard(&ctx, bitcode.as_slice(), &s, &mut msg) {
@@ -290,29 +317,19 @@ test "a function of another shard is imported available_externally until its def
         ?? return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG")
     defer tools.deinit()
     defer var kit = Kit.init(alloc)?
-    defer let parsed = program_of(&kit, CALLS)?
-    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: parsed.defs.facts() }
-    let target = Target.init(.X86_64Linux)
-    defer let store = Store.init()
-    let layouts = Layouts.init(classify.Types.init(&kit.pool, types.facts), &target, &store)
-    defer let positions = Positions.init(alloc)
-    let options = Options { level: .O2, debug: false }
-    let s = Session {
-        target: &target,
-        types: &types,
-        layouts: &layouts,
-        positions: &positions,
-        options
-    }
+    defer var fx = Fixture.read(&kit, CALLS, .X86_64Linux)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O2, debug: false })
     let ctx = kit.ctx()
     defer _ = ctx.finish()
-    let program = &parsed.program
+    let program = &fx.parsed.program
     defer var shard = Shard.init(alloc)
     shard.push(&ctx, lowered_at(&ctx, &s, program, CALLER)?)?
     shard.push_import(&ctx, lowered_at(&ctx, &s, program, CALLEE)?)?
     defer var imported = List(u8).init(alloc)
     defer let first = shard.write_bitcode(&ctx, &s, "rules")?
-    opt_text(env, &dir, &tools, first.as_slice(), &mut imported)?
+    opt_text(env, &dir, &tools, first.as_slice(), "-O0", &mut imported)?
     expect_text(
         imported.as_slice(),
         "define available_externally hidden i32 @\"charmi.r:r.callee\"",
@@ -322,7 +339,66 @@ test "a function of another shard is imported available_externally until its def
     shard.push(&ctx, lowered_at(&ctx, &s, program, CALLEE)?)?
     defer var defined = List(u8).init(alloc)
     defer let second = shard.write_bitcode(&ctx, &s, "rules")?
-    opt_text(env, &dir, &tools, second.as_slice(), &mut defined)?
+    opt_text(env, &dir, &tools, second.as_slice(), "-O0", &mut defined)?
     expect_text(defined.as_slice(), "available_externally", false)?
     expect_text(defined.as_slice(), "define hidden i32 @\"charmi.r:r.callee\"", true)?
+}
+
+test "a value barrier is an empty asm the optimizer cannot see through, a word at a time" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let ir = optimized(env, &dir, BARRIER, &target, .Traps, "-O2")?
+    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
+    let t = ir.as_slice()
+    expect_text(t, "call i32 asm sideeffect \"\", \"=r,0\"(i32 0)", true)?
+    // The comparison of the barrier's result stays: LLVM does not know the result is 0.
+    expect_text(t, "icmp eq i32", true)?
+    expect_text(t, "ret i1 true", false)?
+    // A `u128` passes as two 64-bit words.
+    expect_text(t, "call i64 asm sideeffect", true)?
+    expect_text(t, "asm sideeffect \"\", \"=r,0\"(i128", false)?
+}
+
+test "checked additions on two vector types call each type's reduction" (env: &Env, dir: TempDir) {
+    let target = Target.init(.X86_64Linux)
+    defer let ir = disassembly(env, &dir, CHECKED_VECTORS, &target, .Traps)?
+    if ir.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
+    expect_text(ir.as_slice(), "@llvm.vector.reduce.or.v4i1(", true)?
+    expect_text(ir.as_slice(), "@llvm.vector.reduce.or.v8i1(", true)?
+}
+
+test "the trap routine calls write with the target's size_t" (env: &Env, dir: TempDir) {
+    let x86 = Target.init(.X86_64Linux)
+    defer let wide = disassembly(env, &dir, ARITHMETIC, &x86, .Traps)?
+    if wide.len() == 0 { return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG") }
+    expect_text(wide.as_slice(), "declare i64 @write(i32, ptr, i64)", true)?
+    let wasm = Target.init(.Wasm32Wasi)
+    defer let narrow = disassembly(env, &dir, ARITHMETIC, &wasm, .Traps)?
+    expect_text(narrow.as_slice(), "declare i32 @write(i32, ptr, i32)", true)?
+    expect_text(
+        narrow.as_slice(),
+        "define linkonce_odr hidden void @charmi.trap(ptr %0, i32 %1)",
+        true,
+    )?
+}
+
+test "debug information is refused as not implemented, not silently left out" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    defer var fx = Fixture.read(&kit, CALLS, .X86_64Linux)?
+    let types = fx.types()
+    let layouts = fx.layouts(&types)
+    let s = fx.session(&types, &layouts, Options { level: .O0, debug: true })
+    let ctx = kit.ctx()
+    let refused = match lowered_at(&ctx, &s, &fx.parsed.program, CALLEE) {
+        Ok(f) => {
+            f.deinit()
+            false
+        },
+        Err(_) => true,
+    }
+    let reason = ctx.finish() ?? return Err(testing.fail("no reason was recorded"))
+    testing.expect(refused and reason.stop == .Unimplemented)?
+    testing.expect_eq([]u8, "llvm: debug information (-g)", reason.what)?
 }
