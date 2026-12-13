@@ -1,6 +1,6 @@
 # driver/pkg/: obtaining packages
 
-Layer 8.  Depends on: `base`, `source`, `diag`, `project`, `driver/jobs`.  Milestone 6.
+Layer 8.  Depends on: `base`, `source`, `diag`, `project`, `jobs`.  Milestone 6.
 Behaviour: section 7.6 of the specification and the package chapter of `docs/`.
 
 `project/` defines what a package graph *is* and selects versions as a pure function.  This directory performs
