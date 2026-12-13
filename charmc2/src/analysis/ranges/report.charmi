@@ -1,0 +1,539 @@
+// analysis.ranges.report: the diagnostics of the no-panic family, P0001, P0002 and P0101 to P0104.
+//
+// Exports (`import analysis.ranges.report.Reporter`): `Reporter`, `int_name`.
+//
+// Every message, label, note and help is the installed compiler's, probed on the reject cases of
+// the family (`tests/reject/p0*.charmi`, `slice_copy_from_unproven`, `inclusive_slice_oob`).  What
+// CIR cannot give is written as follows (not producible from CIR alone):
+//
+//   - a value is named by the place it is read from (`x`, `s.len`, `*r`); a value with no name
+//     (a temporary: `d + 1`, `x.min(10)`) is "the value", and the help's example then uses `x`;
+//   - a compound assignment (`n += 1`) is a `Binary` whose destination is its left operand's
+//     place; its message names `+=` and its help `n +%= 1`;
+//   - a slice read through an accessor call (`xs.as_slice()`, so `xs[i]` on a `List`) is named
+//     by the call's first argument and its length written `xs.len()`;
+//   - the installed compiler's extra note on a signed divisor tested with `!=` ("an interval
+//     cannot exclude 0 from its middle") needs the test, which CIR does not keep: not written.
+
+import analysis.ranges.num.Interval
+import analysis.ranges.num.Num
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.InstId
+import cir.ids.SpanId
+import cir.types.Types
+import diag.buf.Buf
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import types.key.IntKind
+import types.key.TypeId
+import types.text.Printer
+
+/// The text of an integer type: `u32`.
+pub fn int_name(kind: IntKind) []u8 {
+    match kind {
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .I128 => "i128",
+        .Isize => "isize",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .U128 => "u128",
+        .Usize => "usize",
+    }
+}
+
+/// What a failed slice obligation found out.
+pub const Bounds = struct {
+    /// The slice's name, or "the slice".
+    pub name: []u8,
+    pub lo: Interval,
+    pub hi: Interval,
+    pub len: Interval,
+    pub start_ok: bool,
+    pub end_ok: bool,
+}
+
+/// Builds and reports the diagnostics of one function.
+pub const Reporter = struct {
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    out: &mut Buf,
+
+    /// A reporter into `out`.
+    pub fn init(ctx: &Ctx, function: &Function, types: &Types, out: &mut Buf) Reporter {
+        Reporter { ctx, function, types, out }
+    }
+
+    /// The position of span `span`, or of the declaration's start when there is none.
+    pub fn pos(self: &Reporter, span: ?SpanId) Pos {
+        let id = span ?? return Pos.rel(0, 0)
+        let found = self.function.span(id)
+        Pos.rel(found.lo, found.hi)
+    }
+
+    /// The position of instruction `at`, or of its operand `index` when lowering gave it one.
+    pub fn at(self: &Reporter, at: InstId, operand: ?u32) Pos {
+        if operand is Some(index) {
+            if self.function.operand_span(at, index) is Some(span) { return self.pos(Some(span)) }
+        }
+        self.pos(self.function.inst_span(at))
+    }
+
+    /// The text of type `ty`.
+    pub fn type_text(self: &Reporter, ty: TypeId) Stop![]u8 {
+        var text = List(u8).init(self.ctx.alloc())
+        errdefer text.deinit()
+        Printer.init(self.ctx, self.types.pool, self.types.decls).write_type(&mut text, ty)?
+        Ok(text.leak())
+    }
+
+    /// P0101: `+ - *` in a `@no_trap` function.
+    pub fn overflow(
+        self: &mut Reporter,
+        at: Pos,
+        op: []u8,
+        compound: ?([]u8, []u8),
+        a: Interval,
+        b: Interval,
+        kind: IntKind,
+    ) void {
+        let alloc = self.ctx.alloc()
+        let shown = if compound is Some(_) {
+            message_of(alloc, fmt("{}=", op).to_string(alloc))
+        } else {
+            op
+        }
+        let message = message_of(
+            alloc,
+            fmt("`{}` is not proven free of overflow", shown).to_string(alloc),
+        )
+        var d = Builder.init(alloc, .OverflowNotProven, at, "may overflow", message)
+        d.note(
+            message_of(
+                alloc,
+                fmt(
+                    "range analysis: the operands lie in {} and {}, so the result lies in {}, but `{}` holds {}",
+                    ival(alloc, a),
+                    ival(alloc, b),
+                    result_text(alloc, op, a, b),
+                    int_name(kind),
+                    ival(alloc, Interval.of_int(kind)),
+                ).to_string(alloc),
+            ),
+        )
+        let name = op_name(op)
+        if compound is Some((target, operand)) {
+            d.help(
+                message_of(
+                    alloc,
+                    fmt(
+                        "write `{} {}%= {}` (wraps on overflow), or use `checked_{}` / `saturating_{}`",
+                        target,
+                        op,
+                        operand,
+                        name,
+                        name,
+                    ).to_string(alloc),
+                ),
+            )
+        } else {
+            d.help(
+                message_of(
+                    alloc,
+                    fmt(
+                        "use the wrapping operator `{}%`, `checked_{}` or `saturating_{}`, or remove `@no_trap` to let it trap at run time",
+                        op,
+                        name,
+                        name,
+                    ).to_string(alloc),
+                ),
+            )
+        }
+        self.out.report(d.finish())
+    }
+
+    /// P0101: negation in a `@no_trap` function.
+    pub fn negation(self: &mut Reporter, at: Pos, name: []u8, a: Interval, kind: IntKind) void {
+        let alloc = self.ctx.alloc()
+        var d = Builder.init(
+            alloc,
+            .OverflowNotProven,
+            at,
+            "may overflow",
+            "negation is not proven free of overflow",
+        )
+        let negated = Interval.init(a.hi.negated(), a.lo.negated())
+        d.note(
+            message_of(
+                alloc,
+                fmt(
+                    "range analysis: the operand lies in {}, so `-{}` lies in {}, but `{}` holds {}",
+                    ival(alloc, a),
+                    name,
+                    ival(alloc, negated),
+                    int_name(kind),
+                    ival(alloc, Interval.of_int(kind)),
+                ).to_string(alloc),
+            ),
+        )
+        d.help(
+            message_of(
+                alloc,
+                fmt(
+                    "write `0 -% {}` (wrapping), test the operand first, or remove `@no_trap` to let it trap at run time",
+                    name,
+                ).to_string(alloc),
+            ),
+        )
+        self.out.report(d.finish())
+    }
+
+    /// P0102.
+    pub fn divisor(self: &mut Reporter, at: Pos, op: []u8, b: Interval) void {
+        let alloc = self.ctx.alloc()
+        let zero = b.eq(&Interval.single(Num.ZERO))
+        var d = if zero {
+            Builder.init(
+                alloc,
+                .DivisorNotProven,
+                at,
+                "divisor is zero",
+                message_of(alloc, fmt("`{}` by zero", op).to_string(alloc)),
+            )
+        } else {
+            let message = message_of(
+                alloc,
+                fmt("divisor of `{}` is not proven nonzero", op).to_string(alloc),
+            )
+            Builder.init(alloc, .DivisorNotProven, at, "may divide by zero", message)
+        }
+        d.note(
+            message_of(
+                alloc,
+                fmt("range analysis: the divisor lies in {}", ival(alloc, b)).to_string(alloc),
+            ),
+        )
+        d.help(
+            "test the divisor first (`if d > 0 { x / d }`), or use `checked_div` / `checked_rem`",
+        )
+        self.out.report(d.finish())
+    }
+
+    /// P0103.
+    pub fn division_overflow(
+        self: &mut Reporter,
+        at: Pos,
+        op: []u8,
+        a: Interval,
+        b: Interval,
+        kind: IntKind,
+    ) void {
+        let alloc = self.ctx.alloc()
+        let message = message_of(
+            alloc,
+            fmt("`{}` is not proven free of `{}` MIN / -1 overflow", op, int_name(kind)).to_string(
+                alloc,
+            ),
+        )
+        var d = Builder.init(alloc, .DivisionOverflowNotProven, at, "may overflow", message)
+        d.note(
+            message_of(
+                alloc,
+                fmt(
+                    "range analysis: the dividend lies in {} and the divisor in {}",
+                    ival(alloc, a),
+                    ival(alloc, b),
+                ).to_string(alloc),
+            ),
+        )
+        d.help(
+            "exclude MIN from the dividend or -1 from the divisor (`if d > 0 { x / d }`), or use `checked_div` / `checked_rem`",
+        )
+        self.out.report(d.finish())
+    }
+
+    /// P0104.
+    pub fn shift(self: &mut Reporter, at: Pos, left: bool, b: Interval, kind: IntKind) void {
+        let alloc = self.ctx.alloc()
+        let bits = kind.bits()
+        let message = if b.lo.is_neg() {
+            "shift amount is not proven non-negative"
+        } else {
+            message_of(
+                alloc,
+                fmt(
+                    "shift amount is not proven less than the bit width of `{}` ({})",
+                    int_name(kind),
+                    bits,
+                ).to_string(alloc),
+            )
+        }
+        var d = Builder.init(alloc, .ShiftNotProven, at, "may shift out of range", message)
+        d.note(
+            message_of(
+                alloc,
+                fmt("range analysis: the shift amount lies in {}", ival(alloc, b)).to_string(alloc),
+            ),
+        )
+        let masked = if left { "shl_wrapping" } else { "shr_wrapping" }
+        d.help(
+            message_of(
+                alloc,
+                fmt(
+                    "`{}` shifts by 0 to {}: test the amount first, or use `{}`, which masks it",
+                    int_name(kind),
+                    bits - 1,
+                    masked,
+                ).to_string(alloc),
+            ),
+        )
+        self.out.report(d.finish())
+    }
+
+    /// P0001 for an index into a slice or an array that is not proven below its length.
+    pub fn index(self: &mut Reporter, at: Pos, name: []u8, accessor: bool, i: Interval) void {
+        let alloc = self.ctx.alloc()
+        let message = message_of(
+            alloc,
+            fmt("index into `{}` is not proven in range", name).to_string(alloc),
+        )
+        var d = Builder.init(alloc, .IndexNotProven, at, "may be out of bounds", message)
+        let len = if accessor { ".len()" } else { ".len" }
+        let known = if i.value() is Some(_) {
+            message_of(alloc, fmt(" (it lies in {})", ival(alloc, i)).to_string(alloc))
+        } else {
+            ""
+        }
+        d.note(
+            message_of(
+                alloc,
+                fmt(
+                    "range analysis: the index may be `{}{}` or more here{}",
+                    name,
+                    len,
+                    known,
+                ).to_string(alloc),
+            ),
+        )
+        if accessor {
+            d.help(
+                "test the index first (`if i < xs.len() { xs[i] }`), iterate with `for x in xs.iter()`, or use `xs.get(i)`, which returns a `?&T`",
+            )
+        } else {
+            d.help(
+                "test the index first (`if i < xs.len { xs[i] }`), loop with `for i in 0..xs.len`, or use `xs.get(i)`, which returns a `?&T`",
+            )
+        }
+        self.out.report(d.finish())
+    }
+
+    /// P0001 for a constant index past the end of an array.
+    pub fn array_index(self: &mut Reporter, at: Pos, index: Num, array: []u8, len: u64) void {
+        let alloc = self.ctx.alloc()
+        let message = message_of(
+            alloc,
+            fmt("index {} is out of bounds for `{}`", num(alloc, index), array).to_string(alloc),
+        )
+        let label = message_of(alloc, fmt("the array has {} elements", len).to_string(alloc))
+        var d = Builder.init(alloc, .IndexNotProven, at, label, message)
+        if len > 0 {
+            d.help(
+                message_of(
+                    alloc,
+                    fmt(
+                        "valid indexes are 0..={}: use `xs[xs.len - 1]` for the last element",
+                        len - 1,
+                    ).to_string(alloc),
+                ),
+            )
+        }
+        self.out.report(d.finish())
+    }
+
+    /// P0001 for slice bounds that are not proven in range.
+    pub fn slice_bounds(self: &mut Reporter, at: Pos, b: &Bounds) void {
+        let alloc = self.ctx.alloc()
+        let start = "the start is not proven at most the end"
+        let end = message_of(
+            alloc,
+            fmt("the end is not proven at most the length of `{}`", b.name).to_string(alloc),
+        )
+        let why = if not b.start_ok and not b.end_ok {
+            message_of(alloc, fmt("{} and {}", start, end).to_string(alloc))
+        } else if not b.start_ok {
+            start
+        } else {
+            end
+        }
+        let message = message_of(
+            alloc,
+            fmt("slice bounds of `{}` are not proven in range: {}", b.name, why).to_string(alloc),
+        )
+        var d = Builder.init(alloc, .IndexNotProven, at, "needs start <= end <= length", message)
+        d.note(
+            message_of(
+                alloc,
+                fmt(
+                    "range analysis: the start lies in {}, the end in {}, and `{}` has a length in {}",
+                    ival(alloc, b.lo),
+                    ival(alloc, b.hi),
+                    b.name,
+                    ival(alloc, b.len),
+                ).to_string(alloc),
+            ),
+        )
+        d.help(
+            "test the bounds first (`if a <= b and b <= xs.len { xs[a..b] }`), or use `xs.slice(a, b)`, which returns a `?[]T`",
+        )
+        self.out.report(d.finish())
+    }
+
+    /// P0001 for constant slice bounds out of range of an array.
+    pub fn array_slice(self: &mut Reporter, at: Pos, lo: Num, hi: Num, array: []u8, len: u64) void {
+        let alloc = self.ctx.alloc()
+        let message = message_of(
+            alloc,
+            fmt(
+                "slice bounds {}..{} are out of range for `{}`",
+                num(alloc, lo),
+                num(alloc, hi),
+                array,
+            ).to_string(alloc),
+        )
+        let label = message_of(
+            alloc,
+            fmt("needs {} <= {} <= {}", num(alloc, lo), num(alloc, hi), len).to_string(alloc),
+        )
+        var d = Builder.init(alloc, .IndexNotProven, at, label, message)
+        d.help(
+            "use a range with `start <= end <= len`, such as `&xs[0..2]` for an array of at least 2 elements",
+        )
+        self.out.report(d.finish())
+    }
+
+    /// P0002 for a value not proven inside a `Range` type.
+    pub fn range_fit(
+        self: &mut Reporter,
+        at: Pos,
+        name: []u8,
+        value: Interval,
+        range: []u8,
+        holds: Interval,
+    ) void {
+        let alloc = self.ctx.alloc()
+        let message = message_of(
+            alloc,
+            fmt("`{}` is not proven to lie in `{}`", name, range).to_string(alloc),
+        )
+        var d = Builder.init(alloc, .RangeTypeBoundNotProven, at, "may be out of range", message)
+        d.note(
+            message_of(
+                alloc,
+                fmt(
+                    "range analysis: the value lies in {}, but `{}` holds {}",
+                    ival(alloc, value),
+                    range,
+                    ival(alloc, holds),
+                ).to_string(alloc),
+            ),
+        )
+        let tested = if name == "the value" { "x" } else { name }
+        d.help(
+            message_of(
+                alloc,
+                fmt(
+                    "test the value first (`if {} <= {} {{ ... }}`), or keep the integer type",
+                    tested,
+                    num(alloc, holds.hi),
+                ).to_string(alloc),
+            ),
+        )
+        self.out.report(d.finish())
+    }
+
+    /// P0002 for a signed value widened into an unsigned type, not proven non-negative.
+    pub fn negative_cast(
+        self: &mut Reporter,
+        at: Pos,
+        name: []u8,
+        value: Interval,
+        target: []u8,
+    ) void {
+        let alloc = self.ctx.alloc()
+        let message = message_of(
+            alloc,
+            fmt(
+                "`{}` may be negative here, so `{} as {}` may change its value",
+                name,
+                name,
+                target,
+            ).to_string(alloc),
+        )
+        var d = Builder.init(alloc, .RangeTypeBoundNotProven, at, "may be negative", message)
+        d.note(
+            message_of(
+                alloc,
+                fmt("range analysis: the value lies in {}", ival(alloc, value)).to_string(alloc),
+            ),
+        )
+        d.help(
+            message_of(
+                alloc,
+                fmt(
+                    "test `{} >= 0` first (`if {} >= 0 {{ {} as {} }}`), or use `{}.try_from({})`, a `?{}` (spec 5.2)",
+                    name,
+                    name,
+                    name,
+                    target,
+                    target,
+                    name,
+                    target,
+                ).to_string(alloc),
+            ),
+        )
+        self.out.report(d.finish())
+    }
+}
+
+// `[lo, hi]`.
+fn ival(alloc: Allocator, i: Interval) []u8 {
+    var out = List(u8).init(alloc)
+    _ = i.write(&mut out)
+    out.leak()
+}
+
+fn num(alloc: Allocator, n: Num) []u8 {
+    var out = List(u8).init(alloc)
+    _ = n.write(&mut out)
+    out.leak()
+}
+
+// The exact result of `a op b`, for the note.
+fn result_text(alloc: Allocator, op: []u8, a: Interval, b: Interval) []u8 {
+    ival(alloc, sum_text(op, a, b))
+}
+
+fn sum_text(op: []u8, a: Interval, b: Interval) Interval {
+    if op == "+" { return Interval.init(a.lo.add(b.lo), a.hi.add(b.hi)) }
+    if op == "-" { return Interval.init(a.lo.sub(b.hi), a.hi.sub(b.lo)) }
+    let p1 = a.lo.mul(b.lo)
+    let p2 = a.lo.mul(b.hi)
+    let p3 = a.hi.mul(b.lo)
+    let p4 = a.hi.mul(b.hi)
+    Interval.init(p1.min(p2).min(p3.min(p4)), p1.max(p2).max(p3.max(p4)))
+}
+
+// The name of the checked and saturating forms of an operator: `add` for `+`.
+fn op_name(op: []u8) []u8 {
+    if op == "+" { return "add" }
+    if op == "-" { return "sub" }
+    "mul"
+}

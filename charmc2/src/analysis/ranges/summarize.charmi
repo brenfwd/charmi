@@ -1,0 +1,208 @@
+// analysis.ranges.summarize: the summary of the function the range analysis has just checked.
+//
+// Exports (`import analysis.ranges.summarize.summarize`): `summarize`.
+//
+// `result`: `Below(i)` for a function marked `@result_below(i)` (10.2: a promise the attribute
+// makes); else, when on every reached `Return` the result (for a slice, its length) equals one
+// place below a parameter that the function does not write, `Field` (or `LenOf`) of that place,
+// the one with the smallest term when several qualify; else `Unknown`.  `writes`: for each `&mut`
+// parameter, the places below it that some instruction forgets, by its destination or its
+// `Effect` (`analysis.ranges.terms`); `All` when they are more than `WRITE_PATHS`, when one is the
+// referent itself, or when the function turns references into raw pointers.  `traps`: some
+// overflow traps.
+
+import analysis.flow.flow.FnFlow
+import analysis.flow.solution.Cursor
+import analysis.flow.solution.Solution
+import analysis.ranges.fact.Fact
+import analysis.ranges.num.Num
+import analysis.ranges.summary.ParamPath
+import analysis.ranges.summary.Path
+import analysis.ranges.summary.RangeSummary
+import analysis.ranges.summary.Result
+import analysis.ranges.summary.Step
+import analysis.ranges.terms.TermId
+import analysis.ranges.terms.Terms
+import analysis.ranges.transfer.RangeProblem
+import base.ctx.Ctx
+import base.id.Run
+import base.stop.Stop
+import cir.func.Function
+import cir.func.LocalKind
+import cir.ids.LocalId
+import cir.types.Types
+
+/// The summary of `function`, in `keep`'s memory.
+pub fn summarize(
+    ctx: &Ctx,
+    function: &Function,
+    flow: &FnFlow,
+    types: &Types,
+    terms: &Terms,
+    solution: &Solution(Fact),
+    problem: &mut RangeProblem,
+    traps: bool,
+) Stop!RangeSummary {
+    let result = if function.attrs.result_below is Some(index) {
+        Result.Below(index)
+    } else {
+        result_of(ctx, function, flow, terms, solution, problem)?
+    }
+    var summary = RangeSummary.empty(result, traps)
+    for param in function.params().iter() {
+        param_writes(ctx, function, types, terms, param, &mut summary)?
+    }
+    Ok(summary)
+}
+
+// Records what the function may write below parameter `param`.
+fn param_writes(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    terms: &Terms,
+    param: LocalId,
+    summary: &mut RangeSummary,
+) Stop!void {
+    let index = param.raw()
+    let .Ref(reference) = types.key(function.local(param).ty) else { return Ok() }
+    if not reference.exclusive { return Ok() }
+    let root = terms.root(param) ?? return Ok(summary.write_all(index))
+    let referent = terms.child(root, Step.Deref) ?? return Ok()
+    if has_raw_casts(function) { return Ok(summary.write_all(index)) }
+    defer var found = List(TermId).init(ctx.alloc())
+    let below = terms.subtree(referent)
+    for at in function.insts().iter() {
+        if function.inst(at).dst() is Some(dst) {
+            note_run(terms, terms.forget_of(dst), below, &mut found)?
+        }
+        if terms.effect(at) is Some(e) {
+            for run in terms.effect_runs(&e) { note_run(terms, run, below, &mut found)? }
+        }
+    }
+    let base = terms.steps_of(root).len
+    for t in found.as_slice() {
+        if t == referent { return Ok(summary.write_all(index)) }
+        let steps = terms.steps_of(t)
+        summary.write(index, steps.slice(base, steps.len) ?? &[])
+    }
+    Ok()
+}
+
+// Records the top term of `run` when it lies inside `below` (or `below`'s root when the run covers
+// it); an element's run records its array.
+fn note_run(
+    terms: &Terms,
+    run: Run(TermId),
+    below: Run(TermId),
+    found: &mut List(TermId),
+) Stop!void {
+    let first = run.get(0) ?? return Ok()
+    let top = below.get(0) ?? return Ok()
+    let covers = first.raw() <= top.raw() and top.raw() < first.raw() + run.len
+    var named = if covers { top } else if below.contains(first) { first } else { return Ok() }
+    if terms.steps_of(named).len > 0 {
+        let steps = terms.steps_of(named)
+        if steps.get(steps.len - 1) is Some(last) and *last is .Elem(_) {
+            named = terms.parent(named) ?? named
+        }
+    }
+    for t in found.as_slice() { if t == named { return Ok() } }
+    found.push(named)?
+    Ok()
+}
+
+fn has_raw_casts(function: &Function) bool {
+    for at in function.insts().iter() {
+        if function.inst(at) is .Cast(v) and (v.kind == .RefToRaw or v.kind == .SliceToPtr) {
+            return true
+        }
+    }
+    false
+}
+
+// The place below a parameter that the result equals on every reached return.
+fn result_of(
+    ctx: &Ctx,
+    function: &Function,
+    flow: &FnFlow,
+    terms: &Terms,
+    solution: &Solution(Fact),
+    problem: &mut RangeProblem,
+) Stop!Result {
+    let root = terms.root(function.result()) ?? return Ok(.Unknown)
+    let is_len = terms.kind(root) != .Int
+    let value = if is_len { terms.len_of(root) ?? return Ok(.Unknown) } else { root }
+    defer var candidates = List(TermId).init(ctx.alloc())
+    var first = true
+    for block in function.blocks().iter() {
+        if not flow.graph().reachable(block) or not (function.terminator(block) is .Return) {
+            continue
+        }
+        var cursor = Cursor(Fact, RangeProblem).init(solution, function, problem, block)?
+        defer cursor.deinit()
+        let fact = cursor.before_terminator()?
+        if not fact.reached { continue }
+        if first {
+            for index in 0..terms.len() {
+                let t = TermId.try_from(index.truncate(u32)) ?? break
+                if is_param_value(function, terms, t) and equal(fact, value, t) {
+                    candidates.push(t)?
+                }
+            }
+            first = false
+        } else {
+            keep_equal(&mut candidates, fact, value)
+        }
+    }
+    for t in candidates.as_slice() {
+        if is_written(function, terms, t) { continue }
+        let place = param_path(terms, t) ?? continue
+        return Ok(if is_len { Result.LenOf(place) } else { Result.Field(place) })
+    }
+    Ok(.Unknown)
+}
+
+// True when the fact keeps `a - b = 0`.
+fn equal(fact: &Fact, a: TermId, b: TermId) bool {
+    let up = fact.kept(a, b) ?? return false
+    let down = fact.kept(b, a) ?? return false
+    up.le(Num.ZERO) and down.le(Num.ZERO)
+}
+
+fn keep_equal(candidates: &mut List(TermId), fact: &Fact, value: TermId) {
+    var kept: usize = 0
+    for index in 0..candidates.len() {
+        let t = *(candidates.get(index) ?? break)
+        if not equal(fact, value, t) { continue }
+        if candidates.get_mut(kept) is Some(slot) { *slot = t }
+        kept += 1
+    }
+    candidates.truncate(kept)
+}
+
+// An integer place below a parameter.
+fn is_param_value(function: &Function, terms: &Terms, t: TermId) bool {
+    if terms.kind(t) != .Int and terms.kind(t) != .Len { return false }
+    function.local(terms.local(t)).kind == LocalKind.Param and terms.steps_of(t).len > 0
+}
+
+// True when some instruction may change term `t`.
+fn is_written(function: &Function, terms: &Terms, t: TermId) bool {
+    for at in function.insts().iter() {
+        if function.inst(at).dst() is Some(dst) {
+            if terms.forget_of(dst).contains(t) { return true }
+        }
+        if terms.effect(at) is Some(e) {
+            for run in terms.effect_runs(&e) { if run.contains(t) { return true } }
+        }
+    }
+    false
+}
+
+// The parameter and steps of term `t`; `None` past `PATH_STEPS` steps.
+fn param_path(terms: &Terms, t: TermId) ?ParamPath {
+    let (path, whole) = Path.cut(terms.steps_of(t))
+    if not whole { return None }
+    Some(ParamPath { index: terms.local(t).raw(), path })
+}
