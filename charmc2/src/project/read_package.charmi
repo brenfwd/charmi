@@ -7,6 +7,8 @@
 
 import base.stop.Stop
 import project.fields
+import project.fields.item_rows
+import project.fields.list_rows
 import project.manifest.*
 import project.problems.Range
 import project.reader.Dotted
@@ -85,17 +87,26 @@ const DIST_KEYS: []u8 =
     "name, targets, formats, url, include, links, etc, post-link, post-archive, overview, entrypoint, ca-roots, strip, sign-key, sign-passphrase-file, sign, hooks, deb"
 
 const FORMAT_NAMES: [5][]u8 = ["deb", "rpm", "oci", "zip", "brew"]
+const FORMATS: [5]DistFormat = [.Deb, .Rpm, .Oci, .Zip, .Brew]
 
 fn read_dist(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Dist {
     let hooks_tab = r.sub(t, "hooks", "package.dist.hooks")
     var d = Dist {
         name: r.str(t, "name"),
         targets: fields.text_rows(r, m, t, "targets")?,
-        formats: read_formats(r, m, t)?,
+        formats: list_rows(
+            DistFormat,
+            r,
+            m,
+            t,
+            "formats",
+            "a list of package formats",
+            read_format
+        )?,
         url: r.str(t, "url"),
         include: fields.text_rows(r, m, t, "include")?,
         links: read_links(r, m, t)?,
-        etc: read_etc(r, m, t)?,
+        etc: list_rows(EtcFile, r, m, t, "etc", "a list of files", read_etc_file)?,
         overview: r.str(t, "overview"),
         entrypoint: r.str(t, "entrypoint"),
         ca_roots: read_ca_roots(r, t),
@@ -118,70 +129,37 @@ fn read_dist(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Dist {
     Ok(d)
 }
 
-// `formats`: names of package formats.
-fn read_formats(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    let first = m.dist_formats.len().truncate(u32)
-    _ = r.list_items(t, "formats", "a list of package formats", &mut items)?
-    for item in &items {
-        let name = r.item_str(t, item) ?? continue
-        match find_name(&FORMAT_NAMES, r.bytes(name)) {
-            Some(0) => m.dist_formats.push(.Deb)?,
-            Some(1) => m.dist_formats.push(.Rpm)?,
-            Some(2) => m.dist_formats.push(.Oci)?,
-            Some(3) => m.dist_formats.push(.Zip)?,
-            Some(_) => m.dist_formats.push(.Brew)?,
-            None => r.say_at(
-                r.item_range(item),
-                fmt("`formats` has `{}`; the formats are: deb, rpm, oci, zip, brew", r.bytes(name)),
-            ),
-        }
-    }
-    Ok(Rows { first, len: m.dist_formats.len().truncate(u32) - first })
-}
-
 fn find_name(names: []([]u8), s: []u8) ?usize {
     for (i, n) in names.enumerate() { if n == s { return Some(i) } }
     None
 }
 
-// `links`: a table of `"bin/alias" = "NAME"`.
-fn read_links(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
-    let first = m.pairs.len().truncate(u32)
-    if r.sub(t, "links", "package.dist.links") is Some(l) {
-        var items = List(Item).init(r.alloc)
-        defer items.deinit()
-        r.items(l, &mut items)?
-        for item in &items {
-            let target = r.item_str(l, item) ?? continue
-            m.pairs.push(Pair { key: item.key, value: target })?
-        }
-    }
-    Ok(Rows { first, len: m.pairs.len().truncate(u32) - first })
+// The value at `index` of a table parallel to a list of names; `fallback` past its end.
+fn pick(comptime T: type, values: []T, index: usize, fallback: T) T {
+    *(values.get(index) ?? &fallback)
 }
 
-// `etc`: file names, or `{ src, dst }` tables.
-fn read_etc(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    let first = m.etc_files.len().truncate(u32)
-    _ = r.list_items(t, "etc", "a list of files", &mut items)?
-    for item in &items {
-        if item.kind == .Table {
-            let et = r.item_table(t, item, "package.dist.etc") ?? continue
-            let src = r.str(et, "src")
-            let dst = r.str(et, "dst")
-            r.finish(et, "K0001", "src, dst")
-            match src {
-                Some(s) => m.etc_files.push(EtcFile { src: s, dst })?,
-                None => r.say_at(et.at, fmt("an `etc` table needs `src`")),
-            }
-        } else if r.item_str(t, item) is Some(s) {
-            m.etc_files.push(EtcFile { src: s, dst: None })?
-        }
+// `links`: a table of `"bin/alias" = "NAME"`.
+fn read_links(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
+    let Some(l) = r.sub(t, "links", "package.dist.links") else {
+        return Ok(Rows.between(m.pairs.len(), m.pairs.len()))
     }
-    Ok(Rows { first, len: m.etc_files.len().truncate(u32) - first })
+    item_rows(Pair, r, m, l, read_link)
+}
+
+// One `etc` entry: a file name, or a `{ src, dst }` table.
+fn read_etc_file(r: &mut Reader, _: &mut Manifest, t: Tab, item: Item) Stop!?EtcFile {
+    if item.kind != .Table {
+        let src = r.item_str(t, item) ?? return Ok(None)
+        return Ok(Some(EtcFile { src, dst: None }))
+    }
+    let et = r.item_table(t, item, "package.dist.etc") ?? return Ok(None)
+    let src = r.str(et, "src")
+    let dst = r.str(et, "dst")
+    r.finish(et, "K0001", "src, dst")
+    if src is Some(s) { return Ok(Some(EtcFile { src: s, dst })) }
+    r.say_at(et.at, fmt("an `etc` table needs `src`"))
+    Ok(None)
 }
 
 // `ca-roots`: a bundle file, or `false` for none.
@@ -201,16 +179,8 @@ fn read_ca_roots(r: &mut Reader, t: Tab) CaRoots {
 // `[package.dist.hooks]`: two commands, and one table of them per target.
 fn read_hooks(r: &mut Reader, m: &mut Manifest, t: Tab, d: &mut Dist) Stop!void {
     d.hooks = read_hook_pair(r, t)
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    r.items(t, &mut items)?
-    let first = m.target_hooks.len().truncate(u32)
-    for item in &items {
-        if item.kind != .Table { continue }
-        let ht = r.item_table(t, item, "package.dist.hooks.TARGET") ?? continue
-        m.target_hooks.push(TargetHooks { target: item.key, hooks: read_hook_pair(r, ht) })?
-    }
-    d.target_hooks = Rows { first, len: m.target_hooks.len().truncate(u32) - first }
+    defer let items = r.items(t)?
+    d.target_hooks = item_rows(TargetHooks, r, m, t, read_target_hooks)?
     for item in &items {
         let key = r.item_name(item)
         if item.kind != .Table and key != "post-link" and key != "post-archive" {
@@ -228,14 +198,16 @@ const SERVICE_KEYS: []u8 =
 
 const KIND_NAMES: [3][]u8 = ["notify", "simple", "oneshot"]
 const SYSTEM_NAMES: [4][]u8 = ["yes", "full", "strict", "no"]
+const SYSTEMS: [4]ProtectSystem = [.Yes, .Full, .Strict, .No]
 const HOME_NAMES: [4][]u8 = ["yes", "read-only", "tmpfs", "no"]
+const HOMES: [4]ProtectHome = [.Yes, .ReadOnly, .Tmpfs, .No]
 
 /// Reads a service table (`[package.service]` or a program's).
 pub fn read_service(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Service {
     let s = Service {
         kind: read_kind(r, t),
         listen: r.str(t, "listen"),
-        ports: read_ports(r, m, t)?,
+        ports: list_rows(toml.Text, r, m, t, "ports", "a list of ports", read_port)?,
         watchdog: r.str(t, "watchdog"),
         stop_timeout: r.str(t, "stop_timeout"),
         restart_delay: r.str(t, "restart_delay"),
@@ -279,37 +251,13 @@ fn read_user(r: &mut Reader, t: Tab) ServiceUser {
 }
 
 fn read_protect_system(r: &mut Reader, t: Tab) ProtectSystem {
-    match r.one_of(t, "protect_system", &SYSTEM_NAMES) {
-        Some(0) => .Yes,
-        Some(1) => .Full,
-        Some(3) => .No,
-        _ => .Strict,
-    }
+    let at = r.one_of(t, "protect_system", &SYSTEM_NAMES) ?? return .Strict
+    pick(&SYSTEMS, at, .Strict)
 }
 
 fn read_protect_home(r: &mut Reader, t: Tab) ProtectHome {
-    match r.one_of(t, "protect_home", &HOME_NAMES) {
-        Some(1) => .ReadOnly,
-        Some(2) => .Tmpfs,
-        Some(3) => .No,
-        _ => .Yes,
-    }
-}
-
-// `ports`: whole numbers or strings, kept as the text written.
-fn read_ports(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    let first = m.texts.len().truncate(u32)
-    _ = r.list_items(t, "ports", "a list of ports", &mut items)?
-    for item in &items {
-        if item.kind == .Int {
-            m.texts.push(r.doc.node(item.node).text)?
-        } else if r.item_str(t, item) is Some(s) {
-            m.texts.push(s)?
-        }
-    }
-    Ok(Rows { first, len: m.texts.len().truncate(u32) - first })
+    let at = r.one_of(t, "protect_home", &HOME_NAMES) ?? return .Yes
+    pick(&HOMES, at, .Yes)
 }
 
 /// Reads `[source]` (`roots`, `path`).
@@ -342,15 +290,9 @@ pub fn read_cache(r: &mut Reader, m: &mut Manifest, t: Tab) void {
 }
 
 const LEVEL_NAMES: [6][]u8 = ["allow", "warn", "forbid", "lint", "deny", "fix"]
+const LEVELS: [6]LintLevel = [.Allow, .Warn, .Forbid, .Warn, .Forbid, .Fix]
 
-fn lint_level(i: usize) LintLevel {
-    match i {
-        0 => .Allow,
-        1 | 3 => .Warn,
-        2 | 4 => .Forbid,
-        _ => .Fix,
-    }
-}
+fn lint_level(i: usize) LintLevel { pick(&LEVELS, i, .Fix) }
 
 /// Reads `[lints]`: `max_file_lines`, `level`, and a level per rule or group.
 pub fn read_lints(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
@@ -370,49 +312,47 @@ pub fn read_lints(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
         }
     }
     l.level = read_overall_level(r, t)
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    r.items(t, &mut items)?
-    let first = m.lint_rows.len().truncate(u32)
-    for item in &items {
-        let name = r.item_name(item)
-        if name == "max_file_lines" or name == "level" { continue }
-        // A rule written as a header table (`[lints.NAME]`) has no place for the installed compiler.
-        if item.kind == .Table and r.is_header(item.node) {
-            r.say_str(Range.NOWHERE, Dotted { head: "lints", key: name }, "lints", name)
-            continue
-        }
-        let s = r.item_str(t, item) ?? continue
-        match find_name(&LEVEL_NAMES, r.bytes(s)) {
-            Some(i) => m.lint_rows.push(LintSetting {
-                name: item.key,
-                level: lint_level(i),
-                range: r.item_range(item)
-            })?,
-            None => {
-                let line = r.line_no(r.item_range(item))
-                r.rep.reportf(
-                    "X0104",
-                    r.item_range(item),
-                    fmt("charmi.toml:{}: error: `lints.{}` is \"{}\"", line, name, r.bytes(s)),
-                )
-                r.rep.add_help(
-                    fmt(
-                        "write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") or \"fix\" (`charmi fmt` applies its fix)",
-                    ),
-                )
-            },
-        }
-    }
-    l.rules = Rows { first, len: m.lint_rows.len().truncate(u32) - first }
+    l.rules = item_rows(LintSetting, r, m, t, read_lint_setting)?
     m.set_lints(Some(l))
 }
 
+// One rule's level in `[lints]`; `None` for the keys of `[lints]` itself and for a wrong level.
+fn read_lint_setting(r: &mut Reader, _: &mut Manifest, t: Tab, item: Item) Stop!?LintSetting {
+    let name = r.item_name(item)
+    if name == "max_file_lines" or name == "level" { return Ok(None) }
+    // A rule written as a header table (`[lints.NAME]`) has no place for the installed compiler.
+    if item.kind == .Table and r.is_header(item.node) {
+        r.say_str(Range.NOWHERE, Dotted { head: "lints", key: name }, "lints", name)
+        return Ok(None)
+    }
+    let s = r.item_str(t, item) ?? return Ok(None)
+    if find_name(&LEVEL_NAMES, r.bytes(s)) is Some(i) {
+        return Ok(Some(LintSetting {
+            name: item.key,
+            level: lint_level(i),
+            range: r.item_range(item)
+        }))
+    }
+    let line = r.line_no(r.item_range(item))
+    r.rep.reportf(
+        "X0104",
+        r.item_range(item),
+        fmt("charmi.toml:{}: error: `lints.{}` is \"{}\"", line, name, r.bytes(s)),
+    )
+    r.rep.add_help(
+        fmt(
+            "write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") or \"fix\" (`charmi fmt` applies its fix)",
+        ),
+    )
+    Ok(None)
+}
+
 fn read_overall_level(r: &mut Reader, t: Tab) ?LintLevel {
-    match r.one_of(t, "level", &LEVEL_NAMES) {
-        Some(1) | Some(3) => Some(.Warn),
-        Some(2) | Some(4) => Some(.Forbid),
-        Some(_) => {
+    let level = r.one_of(t, "level", &LEVEL_NAMES)?
+    match lint_level(level) {
+        .Warn => Some(.Warn),
+        .Forbid => Some(.Forbid),
+        .Allow | .Fix => {
             let at = r.key_range_of(t, "level")
             let line = r.line_no(at)
             r.rep.reportf(
@@ -427,11 +367,31 @@ fn read_overall_level(r: &mut Reader, t: Tab) ?LintLevel {
             )
             None
         },
-        None => None,
     }
 }
 
 const FMT_KEYS: []u8 = "plugins, export, groups, limits"
+
+// One `[fmt.limits]` entry: a whole number from 1 that fits a `u32`.
+fn read_limit(r: &mut Reader, _: &mut Manifest, lt: Tab, item: Item) Stop!?Limit {
+    let value = if item.kind == .Int { r.item_int(lt, item) } else { None }
+    if value is Some(v) and v >= 1 and u32.try_from(v) is Some(limit) {
+        return Ok(Some(Limit { name: item.key, value: limit }))
+    }
+    let at = r.item_range(item)
+    let line = r.line_no(at)
+    r.rep.reportf(
+        "X0104",
+        at,
+        fmt(
+            "charmi.toml:{}: error: `fmt.limits.{}` must be a whole number from 1",
+            line,
+            r.item_name(item),
+        ),
+    )
+    r.rep.add_help(fmt("write `fn-lines = 60` or `cognitive-complexity = 25`"))
+    Ok(None)
+}
 
 /// Reads `[fmt]`: `plugins`, `export`, `groups`, and `[fmt.limits]`; `[fmt.rules]` is `X0104`.
 pub fn read_fmt(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
@@ -442,30 +402,7 @@ pub fn read_fmt(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
         limits: Rows.NONE,
     }
     if r.sub(t, "limits", "fmt.limits") is Some(lt) {
-        var items = List(Item).init(r.alloc)
-        defer items.deinit()
-        r.items(lt, &mut items)?
-        let first = m.limit_rows.len().truncate(u32)
-        for item in &items {
-            let value = if item.kind == .Int { r.item_int(lt, item) } else { None }
-            if value is Some(v) and v >= 1 and v <= 4294967295 {
-                m.limit_rows.push(Limit { name: item.key, value: v.truncate(u32) })?
-            } else {
-                let at = r.item_range(item)
-                let line = r.line_no(at)
-                r.rep.reportf(
-                    "X0104",
-                    at,
-                    fmt(
-                        "charmi.toml:{}: error: `fmt.limits.{}` must be a whole number from 1",
-                        line,
-                        r.item_name(item),
-                    ),
-                )
-                r.rep.add_help(fmt("write `fn-lines = 60` or `cognitive-complexity = 25`"))
-            }
-        }
-        f.limits = Rows { first, len: m.limit_rows.len().truncate(u32) - first }
+        f.limits = item_rows(Limit, r, m, lt, read_limit)?
     }
     if r.find(t, "rules") is Some((e, _)) {
         r.rep.reportf("X0104", r.key_range(e), fmt("charmi.toml: error: `fmt.rules` is not known"))
@@ -479,4 +416,38 @@ pub fn read_fmt(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
     }
     r.finish(t, "X0104", FMT_KEYS)
     m.set_fmt(Some(f))
+}
+
+// One row of `DistFormat` for `format`; `None` when the member gives none.
+fn read_format(r: &mut Reader, _: &mut Manifest, t: Tab, item: Item) Stop!?DistFormat {
+    let name = r.item_str(t, item) ?? return Ok(None)
+    let format = find_name(&FORMAT_NAMES, r.bytes(name)).map(fn (i: usize) {
+        pick(&FORMATS, i, .Brew)
+    })
+    if format.is_none() {
+        r.say_at(
+            r.item_range(item),
+            fmt("`formats` has `{}`; the formats are: deb, rpm, oci, zip, brew", r.bytes(name)),
+        )
+    }
+    Ok(format)
+}
+
+// One row of `Pair` for `link`; `None` when the member gives none.
+fn read_link(r: &mut Reader, _: &mut Manifest, l: Tab, item: Item) Stop!?Pair {
+    let target = r.item_str(l, item) ?? return Ok(None)
+    Ok(Some(Pair { key: item.key, value: target }))
+}
+
+// One row of `TargetHooks` for `target_hooks`; `None` when the member gives none.
+fn read_target_hooks(r: &mut Reader, _: &mut Manifest, t: Tab, item: Item) Stop!?TargetHooks {
+    if item.kind != .Table { return Ok(None) }
+    let ht = r.item_table(t, item, "package.dist.hooks.TARGET") ?? return Ok(None)
+    Ok(Some(TargetHooks { target: item.key, hooks: read_hook_pair(r, ht) }))
+}
+
+// One row of `toml.Text` for `port`; `None` when the member gives none.
+fn read_port(r: &mut Reader, _: &mut Manifest, t: Tab, item: Item) Stop!?toml.Text {
+    if item.kind == .Int { return Ok(Some(r.doc.node(item.node).text)) }
+    Ok(r.item_str(t, item))
 }

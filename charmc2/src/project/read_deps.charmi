@@ -9,6 +9,9 @@
 
 import base.stop.Stop
 import project.fields
+import project.fields.after_prefix
+import project.fields.item_rows
+import project.fields.subtext
 import project.manifest.*
 import project.problems.Problems
 import project.problems.Range
@@ -30,14 +33,7 @@ const DEP_KEYS: []u8 =
 
 /// Reads the dependency table `t` (named `name` in messages); the entries it finds are the returned rows.
 pub fn read_dependencies(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    r.items(t, &mut items)?
-    let first = m.deps.len().truncate(u32)
-    for item in &items {
-        if read_dependency(r, m, t, item)? is Some(d) { m.deps.push(d)? }
-    }
-    Ok(Rows { first, len: m.deps.len().truncate(u32) - first })
+    item_rows(Dependency, r, m, t, read_dependency)
 }
 
 fn read_dependency(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!?Dependency {
@@ -218,11 +214,6 @@ fn last_at(s: []u8) ?usize {
         if *(s.get(i) ?? &0) == b'@' { return Some(i) }
     }
     None
-}
-
-// The bytes `lo..hi` of text `t` as a text of their own.
-fn subtext(t: toml.Text, lo: usize, hi: usize) toml.Text {
-    toml.Text { start: t.start + lo.truncate(u32), len: (hi - lo).truncate(u32) }
 }
 
 // A dependency named "toolchain" must be a first-party package.
@@ -434,109 +425,80 @@ fn read_version(r: &mut Reader, dt: Tab, owner: []u8, key: toml.Text, at: Range)
 
 /// Reads `[patch]`: `NAME = { path = ".." }`.
 pub fn read_patches(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    r.items(t, &mut items)?
-    let first = m.patch_rows.len().truncate(u32)
-    for item in &items {
-        let found = read_dependency(r, m, t, item)? ?? continue
-        match found.source {
-            .Path(p) => m.patch_rows.push(Patch {
-                name: item.key,
-                path: p,
-                range: r.item_range(item)
-            })?,
-            _ => r.say_with(
-                r.item_range(item),
-                fmt(
-                    "a `[patch]` entry is `{{ path = \"..\" }}`: it replaces a dependency by a local directory",
-                ),
-                "not a path",
-                fmt("write `NAME = {{ path = \"../dir\" }}`"),
-            ),
-        }
+    let rows = item_rows(Patch, r, m, t, read_patch)?
+    m.set_patches(rows)
+}
+
+// One `[patch]` entry; `None` when it is not a path dependency.
+fn read_patch(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!?Patch {
+    let found = read_dependency(r, m, t, item)? ?? return Ok(None)
+    if found.source is .Path(p) {
+        return Ok(Some(Patch { name: item.key, path: p, range: r.item_range(item) }))
     }
-    m.set_patches(Rows { first, len: m.patch_rows.len().truncate(u32) - first })
+    r.say_with(
+        r.item_range(item),
+        fmt(
+            "a `[patch]` entry is `{{ path = \"..\" }}`: it replaces a dependency by a local directory",
+        ),
+        "not a path",
+        fmt("write `NAME = {{ path = \"../dir\" }}`"),
+    )
+    Ok(None)
 }
 
 /// Reads `[features]`: `NAME = ["feature", "dep:NAME"]`.
 pub fn read_features(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    r.items(t, &mut items)?
-    let first = m.feature_rows.len().truncate(u32)
-    for item in &items {
-        if item.kind != .Array {
-            let pool = r.strings
-            let _ = r.expect(
-                t,
-                toml.bytes_of(pool, item.key),
-                item.entry,
-                item.kind,
-                .Array,
-                "a list of strings",
-            )
-            continue
-        }
-        let list = read_feature_items(r, m, t, item)?
-        m.feature_rows.push(Feature { name: item.key, items: list, range: r.item_range(item) })?
-    }
-    m.set_features(Rows { first, len: m.feature_rows.len().truncate(u32) - first })
+    let rows = item_rows(Feature, r, m, t, read_feature)?
+    m.set_features(rows)
 }
 
 fn read_feature_items(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!Rows {
     var texts = List(toml.Text).init(r.alloc)
     defer texts.deinit()
     _ = r.item_strings(t, item, &mut texts)?
-    let first = m.feature_items.len().truncate(u32)
+    let first = m.feature_items.len()
     for s in &texts {
         let b = r.bytes(s)
-        if mem.starts_with(b, "dep:") {
-            m.feature_items.push(.Dep(subtext(s, 4, b.len)))?
+        if after_prefix(s, b, "dep:") is Some(dep) {
+            m.feature_items.push(.Dep(dep))?
         } else {
             m.feature_items.push(.Feature(s))?
         }
     }
-    Ok(Rows { first, len: m.feature_items.len().truncate(u32) - first })
+    Ok(Rows.between(first, m.feature_items.len()))
 }
 
 /// Reads `[options]`: `NAME = default` with a boolean, whole number or one-line string.
 pub fn read_options(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
-    var items = List(Item).init(r.alloc)
-    defer items.deinit()
-    r.items(t, &mut items)?
-    let first = m.option_rows.len().truncate(u32)
-    for item in &items {
-        let value = match item.kind {
-            .Bool => r.item_bool(t, item).map(OptionValue.Bool),
-            .Int => r.item_int(t, item).map(OptionValue.Int),
-            .Str => r.item_str(t, item).map(OptionValue.Str),
-            _ => None,
-        }
-        match value {
-            Some(v) => m.option_rows.push(BuildOption {
-                name: item.key,
-                value: v,
-                range: r.item_range(item)
-            })?,
-            None => {
-                let pool = r.strings
-                r.say_with(
-                    r.item_range(item),
-                    fmt(
-                        "`{}.{}` in `charmi.toml` must be `true`/`false`, a whole number or a one-line string",
-                        t.name,
-                        toml.bytes_of(pool, item.key),
-                    ),
-                    "not a boolean, integer or string",
-                    fmt(
-                        "write e.g. `max_players = 20`, `verbose = false` or `motd = \"hello\"`; the default's type is the option's type",
-                    ),
-                )
-            },
-        }
+    let rows = item_rows(BuildOption, r, m, t, read_option)?
+    m.set_options(rows)
+}
+
+// One `[options]` entry; `None` when its default is of no option type.
+fn read_option(r: &mut Reader, _: &mut Manifest, t: Tab, item: Item) Stop!?BuildOption {
+    let value = match item.kind {
+        .Bool => r.item_bool(t, item).map(OptionValue.Bool),
+        .Int => r.item_int(t, item).map(OptionValue.Int),
+        .Str => r.item_str(t, item).map(OptionValue.Str),
+        _ => None,
     }
-    m.set_options(Rows { first, len: m.option_rows.len().truncate(u32) - first })
+    if value is Some(v) {
+        return Ok(Some(BuildOption { name: item.key, value: v, range: r.item_range(item) }))
+    }
+    let pool = r.strings
+    r.say_with(
+        r.item_range(item),
+        fmt(
+            "`{}.{}` in `charmi.toml` must be `true`/`false`, a whole number or a one-line string",
+            t.name,
+            toml.bytes_of(pool, item.key),
+        ),
+        "not a boolean, integer or string",
+        fmt(
+            "write e.g. `max_players = 20`, `verbose = false` or `motd = \"hello\"`; the default's type is the option's type",
+        ),
+    )
+    Ok(None)
 }
 
 /// Checks the features against the dependencies: an unknown feature, `dep:` of a dependency that is
@@ -808,4 +770,22 @@ pub fn check_dependency_tables(rep: &mut Problems, m: &Manifest) Stop!void {
         }
     }
     Ok()
+}
+
+// One row of `Feature` for `feature`; `None` when the member gives none.
+fn read_feature(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!?Feature {
+    if item.kind != .Array {
+        let pool = r.strings
+        let _ = r.expect(
+            t,
+            toml.bytes_of(pool, item.key),
+            item.entry,
+            item.kind,
+            .Array,
+            "a list of strings",
+        )
+        return Ok(None)
+    }
+    let list = read_feature_items(r, m, t, item)?
+    Ok(Some(Feature { name: item.key, items: list, range: r.item_range(item) }))
 }
