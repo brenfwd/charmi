@@ -1,11 +1,17 @@
 // sema.lower.bench_test: the throughput of lowering, in typed-tree nodes per second.
 //
-// Exports: `generated`, the tree the benchmark lowers (the tests lower a small one too).
+// Exports: `generated`, the tree the benchmark lowers (the tests lower a small one too), and
+// `with_exits`, a body of many `defer`s and exits.
 //
-// `charmi bench src/sema/lower/bench.charmi`, from the package directory.  The tree is generated:
-// a body of `let`s of sums, every fourth statement an `if` that assigns a variable in each arm,
-// about 10,000 nodes.  The benchmark prints the node count once; the time it reports is for one
-// lowering of the whole tree, on one core.
+// `charmi bench src/sema/lower/bench_test.charmi`, from the package directory.  The first tree is
+// generated: a body of `let`s of sums, every fourth statement an `if` that assigns a variable in
+// each arm, about 10,000 nodes.  The benchmark prints the node count once; the time it reports is
+// for one lowering of the whole tree, on one core.
+//
+// The others lower `with_exits`: D `defer note(&mut n, c)` and E early returns, so D * (E + 1)
+// deferred groups (`sema.lower.exit`).  Each group is lowered once and copied at the other exits,
+// so the time grows with the instructions written: four times the groups take four times the time
+// (measured 2026-12-13 on one core: 1,010 groups in 0.76 ms, 4,020 in 3.03 ms).
 
 import base.ctx.Ctx
 import base.ctx.Scratch
@@ -23,6 +29,10 @@ import sema.tt.ids.Origin
 import sema.tt.node.Assign
 import sema.tt.node.Binary
 import sema.tt.node.Block
+import sema.tt.node.Borrow
+import sema.tt.node.Call
+import sema.tt.node.Const
+import sema.tt.node.Defer
 import sema.tt.node.If
 import sema.tt.node.Let
 import sema.tt.node.Load
@@ -31,12 +41,17 @@ import sema.tt.tree.Local
 import sema.tt.tree.LocalKind
 import sema.tt.tree.Tree
 import std.bench
+import std.testing
 import types.key.BOOL
 import types.key.FnKey
 import types.key.FnValue
 import types.key.I32
+import types.key.IntValue
+import types.key.NEVER
 import types.key.Param
+import types.key.TypeId
 import types.key.VOID
+import types.key.ValueId
 import types.kit.Kit
 import types.text.Defs
 
@@ -101,18 +116,7 @@ pub fn generated(kit: &Kit, ctx: &Ctx, alloc: Allocator, statements: u32) Stop!(
     let block = Block { stmts: stmts.as_slice(), tail: Some(tail), is_unsafe: false }
     let root = b.node(I32, Origin.made(), .Block(block))?
     let params: []Param = &[Param { ty: I32, escape: .May }, Param { ty: I32, escape: .May }]
-    let fn_type = kit.pool.intern_type(ctx, &kit.decls, .Fn(FnKey {
-        params,
-        result: I32,
-        conv: .Charmi,
-        variadic: false
-    }))?
-    let decl = kit.decls.parse_path("app.m::generated", &kit.symbols)?
-        ?? return Err(ctx.bug("a malformed path"))
-    let name = kit.pool.intern_value(ctx, &kit.decls, .Fn(FnValue {
-        ty: fn_type,
-        target: .Decl(decl)
-    }))?
+    let name = function(kit, ctx, "app.m::generated", params, I32)?
     let count = b.tree().node_ids().len
     let tree = b.finish(Body {
         name,
@@ -122,6 +126,149 @@ pub fn generated(kit: &Kit, ctx: &Ctx, alloc: Allocator, statements: u32) Stop!(
         closure: None
     })?
     Ok((tree, count))
+}
+
+// The function `path` taking `params` and giving `result`, as a constant.
+fn function(kit: &Kit, ctx: &Ctx, path: []u8, params: []Param, result: TypeId) Stop!ValueId {
+    let ty = kit.pool.intern_type(ctx, &kit.decls, .Fn(FnKey {
+        params,
+        result,
+        conv: .Charmi,
+        variadic: false
+    }))?
+    let decl = kit.decls.parse_path(path, &kit.symbols)? ?? return Err(ctx.bug("a malformed path"))
+    kit.pool.intern_value(ctx, &kit.decls, .Fn(FnValue { ty, target: .Decl(decl) }))
+}
+
+// The `i32` constant `bits`.
+fn int_node(kit: &Kit, ctx: &Ctx, b: &mut Builder, bits: u128) Stop!NodeId {
+    let value = kit.pool.intern_value(ctx, &kit.decls, .Int(IntValue { ty: I32, bits }))?
+    b.node(I32, Origin.made(), .Const(Const { value, decl: None }))
+}
+
+// `var n = 0` and `defer note(&mut n, c)`: the two statements.
+fn deferred_note(kit: &Kit, ctx: &Ctx, b: &mut Builder, note: ValueId, c: LocalId) Stop!(
+    NodeId,
+    NodeId,
+) {
+    let n = int_local(b, .Named, true)?
+    let declared = b.node(VOID, Origin.made(), .Let(Let {
+        local: n,
+        init: int_node(kit, ctx, b, 0)?
+    }))?
+    let place = b.node(I32, Origin.made(), .Local(n))?
+    let reference = kit.pool.ref_to(I32, true)?
+    let borrow = Borrow { place, kind: .Exclusive, implicit: false }
+    let args: []NodeId = &[b.node(reference, Origin.made(), .Borrow(borrow))?, read(b, c)?]
+    let call = b.node(VOID, Origin.made(), .Call(Call { callee: .Fn(note), args, spawn: None }))?
+    let armed = b.node(VOID, Origin.made(), .Defer(Defer { body: call, on_error: false }))?
+    Ok((declared, armed))
+}
+
+// `if c == k { return k }`.
+fn early_return(kit: &Kit, ctx: &Ctx, b: &mut Builder, c: LocalId, k: u32) Stop!NodeId {
+    let lhs = read(b, c)?
+    let rhs = int_node(kit, ctx, b, k as u128)?
+    let cond = b.node(BOOL, Origin.made(), .Binary(Binary { op: .Eq, lhs, rhs }))?
+    let returned = b.node(NEVER, Origin.made(), .Return(Some(int_node(kit, ctx, b, k as u128)?)))?
+    let stmts: []NodeId = &[returned]
+    let then = b.node(VOID, Origin.made(), .Block(Block { stmts, tail: None, is_unsafe: false }))?
+    b.node(VOID, Origin.made(), .If(If { cond, then, otherwise: None }))
+}
+
+/// A body of `defers` statements `defer note(&mut n, c)`, each after its `var n = 0`, then
+/// `exits` statements `if c == k { return k }`, then the tail `c`: `defers * (exits + 1)`
+/// deferred groups.
+pub fn with_exits(kit: &Kit, ctx: &Ctx, alloc: Allocator, defers: u32, exits: u32) Stop!Tree {
+    var b = Builder.init(ctx, alloc, false)?
+    errdefer b.abandon()
+    let c = int_local(&mut b, .Param, false)?
+    let note_params: []Param = &[
+        Param { ty: kit.pool.ref_to(I32, true)?, escape: .May },
+        Param { ty: I32, escape: .May },
+    ]
+    let note = function(kit, ctx, "app.m::note", note_params, VOID)?
+    defer var stmts = List(NodeId).init(alloc)
+    for _ in 0..defers {
+        let (declared, armed) = deferred_note(kit, ctx, &mut b, note, c)?
+        stmts.push(declared)?
+        stmts.push(armed)?
+    }
+    for k in 0..exits { stmts.push(early_return(kit, ctx, &mut b, c, k)?)? }
+    let tail = read(&mut b, c)?
+    let block = Block { stmts: stmts.as_slice(), tail: Some(tail), is_unsafe: false }
+    let root = b.node(I32, Origin.made(), .Block(block))?
+    let params: []Param = &[Param { ty: I32, escape: .May }]
+    let name = function(kit, ctx, "app.m::exits", params, I32)?
+    b.finish(Body { name, params: Run(LocalId).init(c, 1), result: I32, root, closure: None })
+}
+
+// Lowers `tree` once in a job of `scratch`, which is reset: the number of instructions made.
+fn lower_once(kit: &Kit, scratch: &mut Scratch, tree: &Tree, types: &Types) usize {
+    let input = Input { attrs: Attrs.plain(), sources: &[], sets: &[] }
+    let ctx = Ctx.init(scratch, &kit.symbols, &kit.cancelled)
+    let made = match lower(&ctx, tree, types, &input) {
+        Ok(lowered) => {
+            var count: usize = 0
+            for function in lowered.functions.as_slice() { count += function.insts().len as usize }
+            lowered.deinit()
+            count
+        },
+        Err(_) => 0,
+    }
+    _ = ctx.finish()
+    scratch.reset()
+    made
+}
+
+test "each of 3 defers has its group at each of 5 exits" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let built = kit.ctx()
+    defer _ = built.finish()
+    let tree = with_exits(&kit, &built, alloc, 3, 4)?
+    defer tree.deinit()
+    defer var defs = Defs.init(alloc)
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
+    let input = Input { attrs: Attrs.plain(), sources: &[], sets: &[] }
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let lowered = lower(&ctx, &tree, &types, &input)?
+    defer lowered.deinit()
+    var markers: usize = 0
+    for function in lowered.functions.as_slice() {
+        for id in function.insts().iter() {
+            if function.inst(id) is .Deferred(_) { markers += 1 }
+        }
+    }
+    testing.expect_eq(15usize, markers)?
+}
+
+bench "lower 10 defers at 101 exits" (env: &Env) {
+    let alloc = env.allocator()
+    defer var kit = Kit.init(alloc)?
+    let built = kit.ctx()
+    defer _ = built.finish()
+    let tree = with_exits(&kit, &built, alloc, 10, 100)?
+    defer tree.deinit()
+    defer var defs = Defs.init(alloc)
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
+    defer var scratch = Scratch.init(alloc)?
+    env.eprintln("instructions: {}", lower_once(&kit, &mut scratch, &tree, &types))
+    measure { _ = bench.keep(lower_once(&kit, &mut scratch, &tree, &types)) }
+}
+
+bench "lower 20 defers at 201 exits: four times the groups" (env: &Env) {
+    let alloc = env.allocator()
+    defer var kit = Kit.init(alloc)?
+    let built = kit.ctx()
+    defer _ = built.finish()
+    let tree = with_exits(&kit, &built, alloc, 20, 200)?
+    defer tree.deinit()
+    defer var defs = Defs.init(alloc)
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: defs.facts() }
+    defer var scratch = Scratch.init(alloc)?
+    env.eprintln("instructions: {}", lower_once(&kit, &mut scratch, &tree, &types))
+    measure { _ = bench.keep(lower_once(&kit, &mut scratch, &tree, &types)) }
 }
 
 bench "lower 10,000 nodes" (env: &Env) {
