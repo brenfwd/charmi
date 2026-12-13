@@ -126,7 +126,8 @@ const MAX_LANES: u64 = 64
 const EXPECTED_TYPE = "expected a type"
 
 /// Reads types, values and function references.  A reading function starts at `scan.at` and
-/// leaves it after what it read, so a parser of a larger form shares the position (it may move
+/// leaves it right after the last byte of what it read, never after the spaces or line breaks
+/// that follow, so a parser of a larger form shares the position (it may move
 /// `scan.at` between calls).  A reading function gives `None` for a text outside the grammar;
 /// `failure()` then says where and why, and the reader reads nothing more.
 pub const Reader = struct {
@@ -302,7 +303,7 @@ pub const Reader = struct {
         }
         self.scan.expect_token(",", "expected `,`")?
         let of = self.any_type()?
-        self.scan.expect_token(")", "expected `)`")?
+        self.scan.close(")", "expected `)`")?
         let key = VectorKey { lanes: lanes.truncate(u8), of }
         Ok(self.pool.intern_type(self.ctx, self.decls, .Vector(key))?)
     }
@@ -320,7 +321,7 @@ pub const Reader = struct {
         let lo = self.bound()?
         self.scan.expect_token(",", "expected `,`")?
         let hi = self.bound()?
-        self.scan.expect_token(")", "expected `)`")?
+        self.scan.close(")", "expected `)`")?
         Ok(self.pool.intern_type(self.ctx, self.decls, .Range(RangeKey { of, lo, hi }))?)
     }
 
@@ -367,23 +368,45 @@ pub const Reader = struct {
     fn fn_type(self: &mut Reader, conv: CallConv) Fail!TypeId {
         if not self.scan.take_word("fn") { return Err(self.scan.fail("expected `fn`")) }
         defer var params = List(Param).init(self.ctx.alloc())
-        let result = self.signature(&mut params)?
-        let key = FnKey { params: params.as_slice(), result, conv }
+        let (result, variadic) = self.parameters(&mut params, conv)?
+        let key = FnKey { params: params.as_slice(), result, conv, variadic }
         Ok(self.pool.intern_type(self.ctx, self.decls, .Fn(key))?)
     }
 
-    // `(P..) R`: the parameters into `params`; the result.
+    // `(P..) R` of a function of the compiler's convention: the parameters into `params`; the
+    // result.
     pub(package) fn signature(self: &mut Reader, params: &mut List(Param)) Fail!TypeId {
+        let (result, _) = self.parameters(params, .Charmi)?
+        Ok(result)
+    }
+
+    // `(P..) R`, or for a C function also `(P.., ...) R`: the parameters into `params`; the
+    // result and whether the function is variadic.
+    fn parameters(self: &mut Reader, params: &mut List(Param), conv: CallConv) Fail!(TypeId, bool) {
         self.scan.expect("(", "expected `(`")?
+        var variadic = false
         if not self.scan.opens_empty(")") {
             loop {
+                if self.scan.take("...") {
+                    if conv != .C {
+                        return Err(
+                            self.scan.fail_at(
+                                self.scan.at - "...".len,
+                                "only an `extern \"c\"` function is variadic",
+                            ),
+                        )
+                    }
+                    variadic = true
+                    self.scan.expect(")", "expected `)`: `...` ends the parameters")?
+                    break
+                }
                 let escape: Escape = if self.scan.take("@noescape ") { .Never } else { .May }
                 params.push(Param { ty: self.any_type()?, escape })?
                 if self.scan.ends_list(")")? { break }
             }
         }
         self.scan.expect(" ", "expected a space and the result type")?
-        self.any_type()
+        Ok((self.any_type()?, variadic))
     }
 
     fn view(self: &mut Reader, mode: DynMode) Fail!TypeId {
@@ -483,7 +506,7 @@ pub const Reader = struct {
         if self.scan.take("(") {
             self.scan.skip()
             payload = Some(self.any_value()?)
-            self.scan.expect_token(")", "expected `)`")?
+            self.scan.close(")", "expected `)`")?
         }
         Ok(self.pool.intern_value(self.ctx, self.decls, .Case(CaseValue { ty, index, payload }))?)
     }
@@ -527,7 +550,7 @@ pub const Reader = struct {
         let number = self.scan.number()?
         let offset = u32.try_from(number)
             ?? return Err(self.scan.fail_at(at, "an offset that does not fit 32 bits"))
-        self.scan.expect_token(")", "expected `)`")?
+        self.scan.close(")", "expected `)`")?
         let base: PointerBase = if is_frozen { .Frozen(object) } else { .Function(object) }
         let key = PointerValue { ty, base, offset }
         Ok(self.pool.intern_value(self.ctx, self.decls, .Pointer(key))?)
@@ -549,7 +572,7 @@ pub const Reader = struct {
             ?? return Err(self.scan.fail_at(at, "an offset that does not fit 32 bits"))
         self.scan.expect_token(",", "expected `,`")?
         let len = self.scan.number()?
-        self.scan.expect_token(")", "expected `)`")?
+        self.scan.close(")", "expected `)`")?
         let key = SliceValue { ty, base: .Frozen(object), offset, len }
         Ok(self.pool.intern_value(self.ctx, self.decls, .Slice(key))?)
     }
@@ -674,7 +697,33 @@ fn expect_lines_round_trip(alloc: Allocator, form: Form, fixture: []u8) !void {
             return Err(testing.failf("`{}` refused at {}: {}", line, failure.at, failure.what))
         }
         testing.expect_eq([]u8, line, &out)?
+        expect_stops_at_end(&kit, form, line, &mut out)?
     }
+}
+
+// Read with spaces, a line break and a comment after it, `line` leaves the reader right after its
+// last byte.
+fn expect_stops_at_end(kit: &Kit, form: Form, line: []u8, followed: &mut List(u8)) !void {
+    followed.clear()
+    followed.extend_from_slice(line)?
+    followed.extend_from_slice(" \t\n// what follows\n")?
+    let ctx = kit.ctx()
+    let end = end_of_read(kit, &ctx, form, followed.as_slice())
+    testing.expect(ctx.finish() is None)?
+    if end? != Some(line.len) {
+        return Err(testing.failf("`{}` followed by space is not read to its end", line))
+    }
+}
+
+// Where reading `text` as one `form` stops; `None` when it is refused.
+fn end_of_read(kit: &Kit, ctx: &Ctx, form: Form, text: []u8) Stop!?usize {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    let read = match form {
+        .Type => reader.read_type()? is Some(_),
+        .Value => reader.read_value()? is Some(_),
+        .Target => reader.read_fn_ref()? is Some(_),
+    }
+    Ok(if read { Some(reader.scan.at) } else { None })
 }
 
 test "every type of the fixture reads as one type and writes back as itself" (alloc: Allocator) {
