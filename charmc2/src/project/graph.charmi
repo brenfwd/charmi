@@ -1,0 +1,178 @@
+// project.graph: the packages of a build and the edges between them, after version selection.
+//
+// Exports: `PackageGraph`, `NodeId`, `Node`, `NodeSource`, `Edge`, `GitPin`, `Resolver`, `Found`.
+//
+// Nodes are packages, in breadth-first order from the root (node 0); a package appears once, whatever
+// number of packages depend on it.  The graph owns every manifest it was built from.  Building it
+// (`project.resolve`) asks a `Resolver` for what lies outside the project (the tags of a repository, the
+// manifest of a package); the driver implements the resolver over its package cache and the network.
+
+import base.stop.Stop
+import project.load.Paths
+import project.manifest.Manifest
+import project.manifest.Rows
+import source.files.FileId
+import std.toml.Text
+
+/// A package of the build.  4 bytes.
+pub const NodeId = distinct(.niche) u32
+
+/// A git dependency's place: the repository, the tag (or pinned ref) and the directory in it.
+pub const GitPin = struct {
+    pub url: Text,
+    /// The chosen tag, or the pinned `rev`, `tag` or `branch`.
+    pub reference: Text,
+    /// Set when the entry pinned the reference; otherwise version selection chose the tag.
+    pub pinned: bool,
+    pub subdir: ?Text,
+}
+
+/// Where a package comes from.
+pub const NodeSource = enum {
+    /// the package being built
+    Root,
+    /// a directory, as a normalized path
+    Path(Text),
+    Git(GitPin),
+    /// the toolchain's own copy
+    Toolchain,
+}
+
+/// Why a package needs another.
+pub const EdgeKind = enum { Normal, Dev }
+
+/// One dependency of a package.
+pub const Edge = struct {
+    pub to: NodeId,
+    /// The key the requirer wrote.
+    pub key: Text,
+    pub kind: EdgeKind,
+    pub optional: bool,
+}
+
+/// One package: its name (the key it is imported by), its source and its dependencies.
+pub const Node = struct {
+    pub name: Text,
+    pub source: NodeSource,
+    pub edges: Rows,
+    /// The file its manifest was read from.
+    pub file: FileId,
+}
+
+/// A manifest the resolver found, with the file it came from.
+pub const Found = linear struct {
+    pub manifest: Manifest,
+    pub file: FileId,
+
+    /// Releases the manifest.
+    pub fn deinit(self: Found) void {
+        let Found { manifest, file: _ } = self
+        manifest.deinit()
+    }
+
+    /// The manifest and its file.
+    pub fn into_parts(self: Found) (Manifest, FileId) {
+        let Found { manifest, file } = self
+        (manifest, file)
+    }
+}
+
+/// What lies outside the project.  The driver implements it; tests use an in-memory one.
+pub const Resolver = interface {
+    /// Appends the tag names of the repository `url` to `out`; false when it cannot be reached.
+    fn tags(self: &Self, alloc: Allocator, url: []u8, out: &mut Paths) Stop!bool
+
+    /// The manifest of the package in directory `subdir` (empty: the top) of `url` at `reference`.
+    fn git_manifest(
+        self: &Self,
+        alloc: Allocator,
+        url: []u8,
+        reference: []u8,
+        subdir: []u8,
+    ) Stop!?Found
+
+    /// The manifest of the package in the directory `dir`.
+    fn path_manifest(self: &Self, alloc: Allocator, dir: []u8) Stop!?Found
+
+    /// The manifest of the first-party package `name`.
+    fn toolchain_manifest(self: &Self, alloc: Allocator, name: []u8) Stop!?Found
+}
+
+/// The packages of a build.  Linear: `deinit` releases the graph and its manifests.
+pub const PackageGraph = linear struct {
+    pub(package) mut pool: List(u8),
+    pub(package) mut nodes: List(Node),
+    pub(package) mut edge_rows: List(Edge),
+    pub(package) mut manifests: List(Manifest),
+
+    /// An empty graph.
+    pub fn empty(alloc: Allocator) PackageGraph {
+        PackageGraph {
+            pool: List(u8).init(alloc),
+            nodes: List(Node).init(alloc),
+            edge_rows: List(Edge).init(alloc),
+            manifests: List(Manifest).init(alloc),
+        }
+    }
+
+    /// Releases the graph.
+    pub fn deinit(self: PackageGraph) void {
+        let PackageGraph { pool, nodes, edge_rows, manifests } = self
+        manifests.drain_into(fn (m: Manifest) { m.deinit() })
+        pool.deinit()
+        nodes.deinit()
+        edge_rows.deinit()
+    }
+
+    /// The packages, root first.
+    pub fn list(self: &PackageGraph) []Node { self.nodes.as_slice() }
+
+    /// The root package.
+    pub fn root(self: &PackageGraph) NodeId { NodeId.try_from(0u32) ?? NodeId.MIN }
+
+    /// The manifest of a package.
+    pub fn manifest_of(self: &PackageGraph, id: NodeId) ?&Manifest {
+        self.manifests.get(id.raw() as usize)
+    }
+
+    /// The package with this id.
+    pub fn node(self: &PackageGraph, id: NodeId) ?&Node { self.nodes.get(id.raw() as usize) }
+
+    /// The dependencies of a package.
+    pub fn edges_of(self: &PackageGraph, n: &Node) []Edge {
+        let a = n.edges.first as usize
+        self.edge_rows.as_slice().slice(a, a + (n.edges.len as usize)) ?? &[]
+    }
+
+    /// The bytes of a text of the graph.
+    pub fn bytes(self: &PackageGraph, t: Text) []u8 {
+        let a = t.start as usize
+        self.pool.as_slice().slice(a, a + (t.len as usize)) ?? ""
+    }
+
+    /// The package whose name is `name`.
+    pub fn find(self: &PackageGraph, name: []u8) ?NodeId {
+        for (i, n) in self.nodes.as_slice().enumerate() {
+            if self.bytes(n.name) == name { return NodeId.try_from(i.truncate(u32)) }
+        }
+        None
+    }
+
+    /// Adds a manifest at the end; the node of the same index describes it.
+    pub(package) fn add_manifest(self: &mut PackageGraph, m: Manifest) Stop!void {
+        match self.manifests.try_push(m) {
+            Ok(_) => Ok(),
+            Err((_, back)) => {
+                back.deinit()
+                Err(Stop.OutOfMemory)
+            },
+        }
+    }
+
+    /// Copies `s` into the graph's pool.
+    pub fn keep(self: &mut PackageGraph, s: []u8) Stop!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(Stop.OutOfMemory)
+        self.pool.extend_from_slice(s)?
+        Ok(Text { start, len: s.len.truncate(u32) })
+    }
+}
