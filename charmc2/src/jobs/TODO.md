@@ -28,7 +28,7 @@ Layer 1.  Depends on: `base`.  Milestone 1.
 
 ## Acceptance
 
-Done (jobs/pool.charmi, specs/tla/jobs) unless marked open:
+Done (jobs/*.charmi, specs/tla/jobs) unless marked open:
 
 - [x] Unit tests: scopes with nested spawns, stealing under imbalance, class limits respected under load,
   cancellation while 10,000 jobs are queued, `wait` on a dependency chain as deep as the pool's stack allows.

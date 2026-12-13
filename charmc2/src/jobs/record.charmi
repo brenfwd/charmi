@@ -1,0 +1,285 @@
+// jobs.record: job records, the unit the scheduler moves between states, and their boxes.
+//
+// Exports, inside jobs/ only (`pub(package)`): `Record` and its states `QUEUED`, `RUNNING`, `DONE`,
+// `SETTLING`; `record_at`, `record_mut`, `retain`, `release`, `release_all`, `descends`,
+// `running_on`, `help_root`, `claim_record`; the boxes `Boxed` (a job: record, closure, result) and
+// `Cell` (a future with no job behind it: record, result).
+//
+// The model (specs/tla/jobs/WaitProtocol.tla): a record is `js` of one item.  `Queued -> Running`
+// is one compare-and-swap by its one claimer (`claim_record`, the model's `Grab` and `RunInline`);
+// `Running -> Done` is written by its owner after the outcome (`Finish`); a cell goes
+// `Running -> Settling -> Done` once (`Recheck`, `CompleteAll`).  `running_on` is the model's
+// `RunningOn` and `help_root` its `HelpRoot`.  A record lives while anyone holds a reference: its
+// creator, a queue entry, a future, and each of its children (so the chain of ancestors a waiter
+// walks is always live).
+
+import base.ctx.StopReason
+import base.stop.Stop
+import jobs.job.Job
+import jobs.pool.Class
+import std.mem
+import std.mem.Allocator
+import std.sync.Atomic
+
+// A record's `state`.
+pub(package) const QUEUED: u32 = 0
+pub(package) const RUNNING: u32 = 1
+pub(package) const DONE: u32 = 2
+// A cell whose value is being written (`Future.complete`).
+pub(package) const SETTLING: u32 = 3
+
+// The header of every job's box.  `parent` holds a reference on its parent's record, so the chain
+// of ancestors a waiter walks stays alive while any descendant does.
+pub(package) const Record = linear struct {
+    pub(package) mut state: Atomic(u32),
+    pub(package) mut refs: Atomic(u32),
+    // The running thread plus one (0: not running yet); written once, before the job waits.
+    pub(package) mut owner: Atomic(u32),
+    // Threads sleeping on it; changed under the scheduler lock.
+    pub(package) mut sleepers: Atomic(u32),
+    pub(package) mut class: Class,
+    pub(package) mut tag: u64,
+    pub(package) mut parent: usize,
+    // A future with no job behind it (`Job.future_for`): its waiters help with the subtree of its
+    // producer (its parent, 0 when the producer had ended), and its thread is the producer's.
+    pub(package) mut cell: bool,
+    // Written by the owner before `DONE`, read after it.
+    pub(package) mut outcome: ?Stop,
+    pub(package) mut reason: ?StopReason,
+    // The reason a scope of this job passed up from a failed child.
+    pub(package) mut inherited: ?StopReason,
+    pub(package) mut run: fn(usize, &Job) void,
+    pub(package) mut drop: fn(usize) void,
+}
+
+// SAFETY: `addr` is a live record (its box starts with it)
+pub(package) unsafe fn record_at(addr: usize) &Record {
+    // SAFETY: the caller's guarantee.
+    unsafe { &*@bit_cast(*Record, addr) }
+}
+
+// SAFETY: as `record_at`, and only the record's owner (or its creator before it is queued) writes
+pub(package) unsafe fn record_mut(addr: usize) *mut Record {
+    // SAFETY: the caller's guarantee.
+    unsafe { @bit_cast(*mut Record, addr) }
+}
+
+// One more reference on the record at `addr`.
+// SAFETY: `addr` is a live record and the caller holds a reference on it
+pub(package) unsafe fn retain(addr: usize) void {
+    // SAFETY: the caller's guarantee.
+    _ = unsafe { record_at(addr) }.refs.fetch_add(1, .Relaxed)
+}
+
+// Drops a reference; the last one frees the box and drops the reference on the parent.
+// SAFETY: the caller holds a reference on the record at `addr` and does not use it afterwards
+pub(package) unsafe fn release(addr: usize) void {
+    var at = addr
+    while at != 0 {
+        // SAFETY: the caller's reference keeps `at` alive until it is dropped here; a parent is kept
+        // alive by the reference its child held.
+        unsafe {
+            let r = record_at(at)
+            if r.refs.fetch_sub(1, .AcqRel) != 1 { return }
+            let parent = r.parent
+            let drop = r.drop
+            drop(at)
+            at = parent
+        }
+    }
+}
+
+// Whether `ancestor` is an ancestor of the record at `addr` (its parent, or its parent's, ...).
+// SAFETY: `addr` is a live record
+pub(package) unsafe fn descends(addr: usize, ancestor: usize) bool {
+    // SAFETY: the caller's guarantee; ancestors live while their descendants do.
+    var at = unsafe { record_at(addr) }.parent
+    while at != 0 {
+        if at == ancestor { return true }
+        // SAFETY: as above.
+        at = unsafe { record_at(at) }.parent
+    }
+    false
+}
+
+// The thread running the record at `r`, plus one (0: none): for a job without one, its producer's
+// while the producer runs.
+// SAFETY: `r` is a live record
+pub(package) unsafe fn running_on(r: usize) u32 {
+    // SAFETY: the caller's guarantee; a cell holds a reference on its producer.
+    let rec = unsafe { record_at(r) }
+    if not rec.cell { return rec.owner.load(.SeqCst) }
+    if rec.parent == 0 { return 0 }
+    // SAFETY: as above.
+    let producer = unsafe { record_at(rec.parent) }
+    if producer.state.load(.SeqCst) != RUNNING { return 0 }
+    producer.owner.load(.SeqCst)
+}
+
+// The record whose subtree the waiters of `r` help with.
+// SAFETY: `r` is a live record
+pub(package) unsafe fn help_root(r: usize) usize {
+    // SAFETY: the caller's guarantee.
+    let rec = unsafe { record_at(r) }
+    if rec.cell { rec.parent } else { r }
+}
+
+// `Queued -> Running`: true for the one claimer that wins.
+pub(package) fn claim_record(r: usize) bool {
+    // SAFETY: the caller holds `r`.
+    unsafe { record_at(r) }.state.compare_exchange(QUEUED, RUNNING, .SeqCst) is Ok(_)
+}
+
+// A job's box: the record, the closure (moved out when it runs) and the result slot.
+pub(package) fn Boxed(comptime F: type, comptime T: type) type {
+    linear struct {
+        head: Record,
+        f: F,
+        ran: bool,
+        result: ?T,
+        alloc: Allocator,
+
+        const Self = @This()
+
+        // A fresh box holding one reference for each of `refs` holders.
+        pub(package) fn create(
+            alloc: Allocator,
+            class: Class,
+            tag: u64,
+            parent: usize,
+            refs: u32,
+            f: F,
+        ) Stop!usize {
+            let Ok(p) = alloc.alloc_one(Self) else {
+                // SAFETY: the closure never runs; it holds only what its spawner lends it.
+                unsafe { mem.leak(F, f) }
+                return Err(.OutOfMemory)
+            }
+            let head = Record {
+                state: Atomic(u32).init(QUEUED),
+                refs: Atomic(u32).init(refs),
+                owner: Atomic(u32).init(0),
+                sleepers: Atomic(u32).init(0),
+                class,
+                tag,
+                parent,
+                cell: false,
+                outcome: None,
+                reason: None,
+                inherited: None,
+                run: Self.run,
+                drop: Self.drop,
+            }
+            // SAFETY: `p` is a fresh block for one box; `parent` is live and held by the caller.
+            unsafe {
+                p.write(Self { head, f, ran: false, result: None, alloc })
+                if parent != 0 { retain(parent) }
+                Ok(@bit_cast(usize, p))
+            }
+        }
+
+        // Takes the closure out, runs it and keeps its result or its error; run exactly once.
+        fn run(addr: usize, job: &Job) void {
+            // SAFETY: `addr` is this box, claimed by the calling thread; the closure is read once.
+            unsafe {
+                let p = @bit_cast(*mut Self, addr)
+                (*p).ran = true
+                var call = (&mut (*p).f as *mut F).read()
+                match call(job) {
+                    Ok(v) => (&mut (*p).result as *mut ?T).write(Some(v)),
+                    Err(e) => { (*p).head.outcome = Some(e) },
+                }
+            }
+        }
+
+        // Frees the box: the closure if it never ran, the result if no one took it.
+        fn drop(addr: usize) void {
+            // SAFETY: the last reference is gone; nothing reads the box again.
+            unsafe {
+                let p = @bit_cast(*mut Self, addr)
+                let Self { head, f, ran, result, alloc } = p.read()
+                // A closure that ran was moved out; one that never ran holds only borrows.
+                mem.leak(F, f)
+                _ = ran
+                mem.leak(?T, result)
+                mem.leak(Record, head)
+                alloc.destroy(Self, p)
+            }
+        }
+
+        // The result slot of the box at `addr`.
+        // SAFETY: `addr` is a live box of this type
+        pub(package) unsafe fn result_at(addr: usize) *mut ?T {
+            // SAFETY: the caller's guarantee.
+            unsafe { &mut (*@bit_cast(*mut Self, addr)).result as *mut ?T }
+        }
+    }
+}
+
+// The box of a future with no job behind it: the record and the result slot.
+pub(package) fn Cell(comptime T: type) type {
+    linear struct {
+        head: Record,
+        result: ?T,
+        alloc: Allocator,
+
+        const Self = @This()
+
+        // A cell whose producer is the job at `parent` (0: none), with one reference for its future.
+        // SAFETY: `parent` is 0 or a live record the caller holds
+        pub(package) unsafe fn create(alloc: Allocator, tag: u64, parent: usize) Stop!usize {
+            let p = alloc.alloc_one(Self)?
+            let head = Record {
+                state: Atomic(u32).init(RUNNING),
+                refs: Atomic(u32).init(1),
+                owner: Atomic(u32).init(0),
+                sleepers: Atomic(u32).init(0),
+                class: .Ordinary,
+                tag,
+                parent,
+                cell: true,
+                outcome: None,
+                reason: None,
+                inherited: None,
+                run: Self.never_run,
+                drop: Self.drop,
+            }
+            // SAFETY: `p` is a fresh block for one box; the caller holds `parent`.
+            unsafe {
+                p.write(Self { head, result: None, alloc })
+                if parent != 0 { retain(parent) }
+                Ok(@bit_cast(usize, p))
+            }
+        }
+
+        // A cell is never queued, so never run.
+        fn never_run(addr: usize, job: &Job) void {
+            _ = addr
+            _ = job
+        }
+
+        fn drop(addr: usize) void {
+            // SAFETY: the last reference is gone.
+            unsafe {
+                let p = @bit_cast(*mut Self, addr)
+                let Self { head, result, alloc } = p.read()
+                mem.leak(?T, result)
+                mem.leak(Record, head)
+                alloc.destroy(Self, p)
+            }
+        }
+
+        // SAFETY: `addr` is a live box of this type
+        pub(package) unsafe fn result_at(addr: usize) *mut ?T {
+            // SAFETY: the caller's guarantee.
+            unsafe { &mut (*@bit_cast(*mut Self, addr)).result as *mut ?T }
+        }
+    }
+}
+
+// Drops the references of a queue's remaining entries.
+pub(package) fn release_all(entries: List(usize)) void {
+    // SAFETY: each entry holds a reference on its record.
+    for r in entries.as_slice() { unsafe { release(r) } }
+    entries.deinit()
+}

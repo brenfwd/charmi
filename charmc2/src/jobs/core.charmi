@@ -1,0 +1,613 @@
+// jobs.core: the scheduler: running a claimed job, finishing it, and the wait protocol.
+//
+// Exports, inside jobs/ only (`pub(package)`): `Core`, `core_at`, `worker_main`, `WaitEnd`.
+//
+// This module is the model's actions (specs/tla/jobs/WaitProtocol.tla) over the state the other
+// modules keep: `run_here` and `finish` are `Grab`/`RunInline` and `Finish`; `settle` is a cell's
+// completion; `wait_for` is `WaitDone`, `WaitRun`, `WaitHelp`, `WaitCycle` and `WaitSleep` in that
+// order, and `chain` is `Leads`.  Under the scheduler lock a waiter re-reads `DONE` after it counts
+// itself a sleeper, and `finish` reads the sleepers after it stores `DONE`, so no wake-up is lost.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.symbols.Symbols
+import jobs.job.Job
+import jobs.job.JobId
+import jobs.locals.Locals
+import jobs.pool.Config
+import jobs.pool.Pool
+import jobs.queues.Queues
+import jobs.record.DONE
+import jobs.record.help_root
+import jobs.record.record_at
+import jobs.record.record_mut
+import jobs.record.release
+import jobs.record.running_on
+import jobs.slots.Sched
+import jobs.slots.Slots
+import jobs.stats.Stats
+import jobs.stats.count
+import jobs.testkit.Fanned
+import jobs.testkit.Session
+import jobs.testkit.churn
+import jobs.testkit.run_in
+import std.collections.List
+import std.fiber
+import std.mem.Allocator
+import std.sync.Atomic
+import std.testing
+import std.thread
+import std.time.Clock
+
+/// How a wait ended.
+pub(package) const WaitEnd = enum {
+    Done,
+    /// The chain of tags, from the item waited for to the one that leads back.
+    Cycle([]u64),
+}
+
+// How a try to sleep ended.
+const SleepEnd = enum { Slept, Done, Cycle([]u64) }
+
+/// The pool's shared block; its threads hold its address.
+pub(package) const Core = linear struct {
+    pub(package) alloc: Allocator,
+    pub(package) queues: Queues,
+    pub(package) slots: Slots,
+    pub(package) locals: Locals,
+    // Records not yet done: `run` waits for 0.
+    pub(package) live: Atomic(u32),
+    // Records made, for `Stats.records`.
+    records: Atomic(u64),
+    ceiling: u32,
+    // The session's symbols, cancellation flag and clock, lent for the pool's life.
+    symbols: usize,
+    cancel: usize,
+    clock: usize,
+
+    /// A core for `config` in a fresh block of `alloc`; its address.
+    pub(package) fn create(
+        alloc: Allocator,
+        config: Config,
+        symbols: usize,
+        cancel: usize,
+        clock: usize,
+    ) Stop!usize {
+        let threads = config.threads.max(1)
+        let ceiling = if threads == 1 { 1 } else { threads + config.spares }
+        let seed = match config.schedule {
+            .Lifo => 0,
+            .Seeded(s) => s,
+        }
+        let queues = Queues.init(alloc, ceiling, config.heavy, config.schedule)?
+        let slots = Slots.init(alloc, threads, ceiling) else |e| {
+            queues.deinit()
+            return Err(e)
+        }
+        let locals = Locals.init(alloc, ceiling, seed) else |e| {
+            queues.deinit()
+            slots.deinit()
+            return Err(e)
+        }
+        let core = Core {
+            alloc,
+            queues,
+            slots,
+            locals,
+            live: Atomic(u32).init(0),
+            records: Atomic(u64).init(0),
+            ceiling,
+            symbols,
+            cancel,
+            clock,
+        }
+        let p = alloc.alloc_one(Core) else {
+            core.deinit()
+            return Err(.OutOfMemory)
+        }
+        // SAFETY: `p` is a fresh block for one core; its threads learn its address from `slots`.
+        unsafe {
+            p.write(core)
+            (*p).slots.core = @bit_cast(usize, p)
+            Ok(@bit_cast(usize, p))
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Core {
+            alloc: _,
+            queues,
+            slots,
+            locals,
+            live,
+            records,
+            ceiling: _,
+            symbols: _,
+            cancel: _,
+            clock: _,
+        } = self
+        queues.deinit()
+        slots.deinit()
+        locals.deinit()
+        live.deinit()
+        records.deinit()
+    }
+
+    /// Ends the threads and frees the core at `addr`.
+    // SAFETY: `addr` is a core made by `create`, no run in progress, not used afterwards
+    pub(package) unsafe fn destroy(addr: usize) void {
+        // SAFETY: the caller's guarantee; the threads are joined before the block is read out.
+        unsafe {
+            core_at(addr).slots.stop()
+            let p = @bit_cast(*mut Core, addr)
+            let core = p.read()
+            let alloc = core.alloc
+            core.deinit()
+            alloc.destroy(Core, p)
+        }
+    }
+
+    pub(package) fn address(self: &Self) usize {
+        // SAFETY: an address only.
+        unsafe { @bit_cast(usize, self as *Core) }
+    }
+
+    /// The session's clock, lent for the pool's life.
+    pub(package) fn clock(self: &Self) &Clock {
+        // SAFETY: the clock outlives the pool.
+        unsafe { &*@bit_cast(*Clock, self.clock) }
+    }
+
+    /// The session's cancellation flag.
+    pub(package) fn cancelled(self: &Self) bool {
+        // SAFETY: the flag outlives the pool.
+        unsafe { &*@bit_cast(*Atomic(bool), self.cancel) }.load(.Relaxed)
+    }
+
+    // Hands free slots out with the current queue.  Under the lock.
+    fn grant(self: &Self, s: &mut Sched) void { self.slots.grant(s, self.queues.has_work()) }
+
+    // -- taking and running jobs --
+
+    // A queued job for thread `i` (`Queues.take`), waking permit sleepers if a permit came back.
+    fn take_job(self: &Self, i: u32) ?(usize, bool) {
+        var returned = false
+        let taken = self.queues.take(
+            i,
+            self.locals.rng(i),
+            self.locals.heavy_inherited(i),
+            &mut returned,
+        )
+        if returned { self.wake_permit_sleepers() }
+        taken
+    }
+
+    /// A queued job of the subtree of `root` for thread `i`: the waiter's help.
+    pub(package) fn take_descendant(self: &Self, i: u32, root: usize) ?(usize, bool) {
+        var returned = false
+        let taken = self.queues.take_descendant(
+            i,
+            root,
+            self.locals.heavy_inherited(i),
+            &mut returned,
+        )
+        if returned { self.wake_permit_sleepers() }
+        taken
+    }
+
+    /// Runs a job taken from a queue, then drops the queue's reference.
+    pub(package) fn run_taken(self: &Self, i: u32, r: usize, permit: bool) void {
+        self.run_here(i, r, permit)
+        // SAFETY: the queue's reference, owned by the taker.
+        unsafe { release(r) }
+    }
+
+    /// Runs the claimed job `r` on thread `i`, then marks it done.  `permit`: the job took a heavy
+    /// permit that ends with it.
+    pub(package) fn run_here(self: &Self, i: u32, r: usize, permit: bool) void {
+        // SAFETY: `r` is claimed by this thread and held by the caller.
+        let rec = unsafe { record_at(r) }
+        rec.owner.store(i + 1, .SeqCst)
+        if self.cancelled() {
+            // SAFETY: the claimer writes the outcome.
+            unsafe { (*record_mut(r)).outcome = Some(.Cancelled) }
+        } else {
+            // A heavy job lends its permit to the heavy jobs and slots above it on this stack.
+            let heavy = rec.class is .Heavy
+            if heavy { self.locals.mark_heavy(i, true) }
+            self.run_body(i, r)
+            if heavy { self.locals.mark_heavy(i, false) }
+        }
+        self.finish(r, permit)
+    }
+
+    // Lends thread `i`'s arena for its current depth to the job and runs the closure.
+    fn run_body(self: &Self, i: u32, r: usize) void {
+        let depth = self.locals.depth(i)
+        let Some(scratch) = self.locals.scratch_at(i, depth) else {
+            // SAFETY: the claimer writes the outcome.
+            unsafe { (*record_mut(r)).outcome = Some(.OutOfMemory) }
+            return
+        }
+        _ = self.locals.swap_depth(i, depth + 1)
+        // SAFETY: the session's symbols and flag outlive the pool; the arena lives in the thread's
+        // list until the pool ends.
+        let (symbols, cancel, scratch_ref) = unsafe {
+            (
+                &*@bit_cast(*Symbols, self.symbols),
+                &*@bit_cast(*Atomic(bool), self.cancel),
+                &mut *scratch,
+            )
+        }
+        let start = self.clock().now()
+        let job = Job {
+            ctx: Ctx.init(scratch_ref, symbols, cancel),
+            core: self.address(),
+            thread: i,
+            rec: r,
+            id: self.locals.enter_frame(i, depth, r),
+        }
+        // SAFETY: `r` is live and claimed by this thread.
+        let rec = unsafe { record_at(r) }
+        let run = rec.run
+        run(r, &job)
+        let ctx = job.into_ctx()
+        self.locals.leave_frame(i, depth)
+        let reason = ctx.finish()
+        let busy = self.clock().now().saturating_since(start)
+        // SAFETY: the claimer writes the outcome; the arena is this thread's.
+        unsafe {
+            let m = record_mut(r)
+            (*m).reason = reason ?? (*m).inherited
+            self.locals.account(i, rec.class, busy.as_nanos(), (*scratch).used())
+            (*scratch).reset()
+        }
+        _ = self.locals.swap_depth(i, depth)
+    }
+
+    // Marks the job `r` done, gives its permit back, and wakes what waited for it, for a permit,
+    // or for the session's last job.
+    fn finish(self: &Self, r: usize, permit: bool) void {
+        // SAFETY: `r` is held by the caller.
+        let rec = unsafe { record_at(r) }
+        rec.state.store(DONE, .SeqCst)
+        let last = self.live.fetch_sub(1, .SeqCst) == 1
+        if permit { self.queues.release_permit() }
+        if rec.sleepers.load(.SeqCst) == 0 and not last and not permit { return }
+        var g = self.slots.lock()
+        let s = g.get_mut()
+        rec.sleepers.store(0, .SeqCst)
+        let work = self.queues.has_work()
+        self.slots.wake_sleepers(s, r, work)
+        if last or permit { self.slots.wake_sleepers(s, 0, work) }
+        self.slots.grant(s, work)
+        g.unlock()
+    }
+
+    /// Marks the cell `r` done (its value or outcome written) and wakes its waiters.
+    pub(package) fn settle(self: &Self, r: usize) void {
+        // SAFETY: `r` is held by the caller.
+        let rec = unsafe { record_at(r) }
+        rec.state.store(DONE, .SeqCst)
+        if rec.sleepers.load(.SeqCst) == 0 { return }
+        var g = self.slots.lock()
+        rec.sleepers.store(0, .SeqCst)
+        self.slots.wake_sleepers(g.get_mut(), r, self.queues.has_work())
+        g.unlock()
+    }
+
+    /// Gives a heavy permit back and wakes the threads sleeping for one.
+    pub(package) fn give_permit(self: &Self) void {
+        self.queues.release_permit()
+        self.wake_permit_sleepers()
+    }
+
+    fn wake_permit_sleepers(self: &Self) void {
+        var g = self.slots.lock()
+        self.slots.wake_sleepers(g.get_mut(), 0, self.queues.has_work())
+        g.unlock()
+    }
+
+    // -- waiting --
+
+    /// Waits on thread `i` for `target`, which the caller holds: run it, help its subtree, report a
+    /// cycle, or sleep.  The cycle's tags come from `alloc`.
+    pub(package) fn wait_for(self: &Self, i: u32, target: usize, alloc: Allocator) WaitEnd {
+        loop {
+            // SAFETY: the caller holds `target`.
+            if unsafe { record_at(target) }.state.load(.SeqCst) == DONE { return .Done }
+            if self.queues.claim_inline(target, self.locals.heavy_inherited(i)) is Some(permit) {
+                self.run_here(i, target, permit)
+                continue
+            }
+            // SAFETY: as above.
+            let root = unsafe { help_root(target) }
+            if self.take_descendant(i, root) is Some((r, permit)) {
+                self.run_taken(i, r, permit)
+                continue
+            }
+            match self.sleep_on(i, target, alloc) {
+                .Slept => {},
+                .Done => return .Done,
+                .Cycle(tags) => return .Cycle(tags),
+            }
+        }
+    }
+
+    // Sleeps thread `i` until `target` is done, unless it is done already or the chain of sleepers
+    // from it leads back to `i`.
+    fn sleep_on(self: &Self, i: u32, target: usize, alloc: Allocator) SleepEnd {
+        // SAFETY: the caller holds `target`.
+        let rec = unsafe { record_at(target) }
+        var g = self.slots.lock()
+        let s = g.get_mut()
+        if rec.state.load(.SeqCst) == DONE {
+            g.unlock()
+            return .Done
+        }
+        if self.chain(s, i, target, alloc) is Some(tags) {
+            s.stats.cycles += 1
+            g.unlock()
+            return .Cycle(tags)
+        }
+        _ = rec.sleepers.fetch_add(1, .SeqCst)
+        if rec.state.load(.SeqCst) == DONE {
+            g.unlock()
+            return .Done
+        }
+        s.stats.sleeps += 1
+        self.slots.give_slot(s, i, .Sleep(target), self.queues.has_work())
+        g.unlock()
+        self.slots.await_slot(i)
+        SleepEnd.Slept
+    }
+
+    // The tags of the chain from `target` back to thread `i`, if the sleepers lead there.  Under
+    // the lock.
+    fn chain(self: &Self, s: &Sched, i: u32, target: usize, alloc: Allocator) ?[]u64 {
+        var tags = List(u64).init(alloc)
+        var at = target
+        for _ in 0..=self.ceiling {
+            // SAFETY: `target` is held by the waiter; each later one by the thread sleeping on it.
+            let rec = unsafe { record_at(at) }
+            // SAFETY: as above.
+            let owner = unsafe { running_on(at) }
+            if rec.state.load(.SeqCst) == DONE or owner == 0 or tags.push(rec.tag) is Err(_) {
+                break
+            }
+            if owner - 1 == i { return Some(tags.leak()) }
+            let Some(st) = s.states.get((owner - 1) as usize) else { break }
+            let .Sleep(on) = *st else { break }
+            if on == 0 { break }
+            at = on
+        }
+        tags.deinit()
+        None
+    }
+
+    // Worker `i` runs queued jobs until there are none, then gives its slot back.
+    fn drain(self: &Self, i: u32) void {
+        loop {
+            if self.take_job(i) is Some((r, permit)) {
+                self.run_taken(i, r, permit)
+                continue
+            }
+            var g = self.slots.lock()
+            self.slots.give_slot(g.get_mut(), i, .Idle, self.queues.has_work())
+            g.unlock()
+            return
+        }
+    }
+
+    /// The caller of `Pool.run` (thread 0) helps until every job of the session is done.
+    pub(package) fn quiesce(self: &Self) void {
+        while self.live.load(.SeqCst) != 0 {
+            if self.take_job(0) is Some((r, permit)) {
+                self.run_taken(0, r, permit)
+                continue
+            }
+            var g = self.slots.lock()
+            if self.live.load(.SeqCst) == 0 {
+                g.unlock()
+                return
+            }
+            self.slots.give_slot(g.get_mut(), 0, .Sleep(0), self.queues.has_work())
+            g.unlock()
+            self.slots.await_slot(0)
+        }
+    }
+
+    /// Thread `i` sleeps until a heavy permit may be free.
+    pub(package) fn sleep_for_permit(self: &Self, i: u32) void {
+        var g = self.slots.lock()
+        if self.queues.permit_free() {
+            g.unlock()
+            return
+        }
+        self.slots.give_slot(g.get_mut(), i, .Sleep(0), self.queues.has_work())
+        g.unlock()
+        self.slots.await_slot(i)
+    }
+
+    // -- spawning --
+
+    /// Queues the job `r` on thread `i` (heavy jobs on the shared heavy queue) and wakes a thread
+    /// for it; with no memory for the queue entry, runs it here.
+    pub(package) fn enqueue(self: &Self, i: u32, r: usize) void {
+        count(&self.records)
+        _ = self.live.fetch_add(1, .SeqCst)
+        // SAFETY: the caller holds `r`.
+        if not self.queues.push(i, r, unsafe { record_at(r) }.class) {
+            // SAFETY: the entry was not queued: its reference is dropped after the run.
+            if self.queues.claim(r) { self.run_taken(i, r, false) } else { unsafe { release(r) } }
+            return
+        }
+        if not self.slots.maybe_free() { return }
+        var s = self.slots.lock()
+        self.grant(s.get_mut())
+        s.unlock()
+    }
+
+    /// The accounting: the scheduler's counters, the queues', and every thread's job costs.
+    pub(package) fn totals(self: &Self) Stats {
+        var all = self.slots.stats()
+        all.queue_locks = self.queues.locks.load(.Relaxed)
+        all.records = self.records.load(.Relaxed)
+        self.locals.add_costs(&mut all)
+        all
+    }
+
+    /// Thread `i`'s fiber scheduler, made the first time it is needed.
+    pub(package) fn fibers(self: &Self, i: u32) ?&fiber.Scheduler {
+        self.locals.fibers(i, self.clock())
+    }
+}
+
+/// The core at `addr`.
+// SAFETY: `addr` is the live core of a pool
+pub(package) unsafe fn core_at(addr: usize) &Core {
+    // SAFETY: the caller's guarantee.
+    unsafe { &*@bit_cast(*Core, addr) }
+}
+
+/// A started thread: runs jobs while it holds a slot, parks while it has none, ends when the pool
+/// does, closing its own fiber scheduler.
+pub(package) fn worker_main(core: usize, i: u32) void {
+    // SAFETY: the pool joins its threads before it frees the core.
+    let c = unsafe { core_at(core) }
+    while c.slots.await_run(i, fn |c| () { c.queues.has_work() }) { c.drain(i) }
+    c.locals.close_fibers(i)
+}
+
+// -- tests --------------------------------------------------------------------------------------
+
+// Waits for a chain of `depth` futures, each spawned by the one before.
+fn chain_of(job: &Job, depth: u32) Fanned!u32 {
+    if depth == 0 { return Ok(0) }
+    let Ok(f) = job.spawn_future(u32, .Ordinary, depth as u64, fn |depth| (job) Stop!u32 {
+        let below = chain_of(job, depth - 1).ok() ?? return Err(.Bug)
+        Ok(below + 1)
+    }) else {
+        return Err(.Failed)
+    }
+    defer f.deinit()
+    match job.wait(u32, &f) {
+        .Done(v) => Ok(*v),
+        .Cycle(_) | .Stopped(_) => Err(.Failed),
+    }
+}
+
+test "a wait on a chain of 999 futures runs them inline" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        let (depth, _) = run_in(alloc, Config.for_threads(threads), u32, fn (job) Stop!u32 {
+            chain_of(job, 999).ok().ok_or(Stop.Bug)
+        })?
+        testing.expect_eq(999u32, depth)?
+    }
+}
+
+test "a waiter of a running job's future sleeps or helps, and gets the value" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        let (got, _) = run_in(alloc, Config.for_threads(threads), u64, fn (job) Stop!u64 {
+            defer let mine = job.future_for(u64, job.id(), 7)?
+            defer let asker = job.spawn_future(u64, .Ordinary, 8, fn |&mine| (job) Stop!u64 {
+                match job.wait(u64, &mine) {
+                    .Done(v) => Ok(*v + 1),
+                    .Cycle(_) => Err(.Bug),
+                    .Stopped(e) => Err(e),
+                }
+            })?
+            mine.complete(churn(1, 1000) % 1000)
+            mine.complete(5)
+            match job.wait(u64, &asker) {
+                .Done(v) => Ok(*v),
+                .Cycle(_) => Err(.Bug),
+                .Stopped(e) => Err(e),
+            }
+        })?
+        testing.expect_eq(churn(1, 1000) % 1000 + 1, got)?
+    }
+}
+
+test "a future for an ended job still completes, and a failed one reports its stop" (
+    alloc: Allocator,
+) {
+    let (codes, _) = run_in(alloc, Config.for_threads(2), u32, fn (job) Stop!u32 {
+        defer let ended = job.spawn_future(u64, .Ordinary, 1, fn (job) Stop!u64 {
+            Ok(job.id().raw())
+        })?
+        let stale = match job.wait(u64, &ended) {
+            .Done(v) => JobId.from(*v),
+            .Cycle(_) | .Stopped(_) => return Err(.Bug),
+        }
+        defer let late = job.future_for(void, stale, 2)?
+        late.complete({})
+        defer let failed = job.future_for(u32, stale, 3)?
+        failed.fail(.Unimplemented)
+        let a: u32 = if job.wait(void, &late) is .Done(_) { 1 } else { 0 }
+        let b: u32 = if job.wait(u32, &failed) is .Stopped(Stop.Unimplemented) { 10 } else { 0 }
+        Ok(a + b)
+    })?
+    testing.expect_eq(11u32, codes)?
+}
+
+// The tags of a cycle as decimal digits, in chain order.
+fn chain_code(chain: []u64) u64 {
+    var code: u64 = 0
+    for t in chain { code = code * 10 + t }
+    code
+}
+
+test "a wait that leads back to the waiter is a cycle with the tags of its chain" (
+    alloc: Allocator,
+) {
+    for threads in [1u32, 4] {
+        let (code, stats) = run_in(alloc, Config.for_threads(threads), u64, fn (job) Stop!u64 {
+            defer let mine = job.future_for(u64, job.id(), 7)?
+            // `x` waits for the value this job completes only after `x` is done.
+            defer let x = job.spawn_future(u64, .Ordinary, 8, fn |&mine| (job) Stop!u64 {
+                match job.wait(u64, &mine) {
+                    .Cycle(chain) => Ok(chain_code(chain)),
+                    .Done(_) => Ok(0),
+                    .Stopped(e) => Err(e),
+                }
+            })?
+            // Whichever of the two closes the cycle sees it: this job when `x` already sleeps.
+            let mine_code = match job.wait(u64, &x) {
+                .Done(v) => *v,
+                .Cycle(chain) => chain_code(chain),
+                .Stopped(e) => return Err(e),
+            }
+            mine.complete(0)
+            Ok(mine_code)
+        })?
+        // From the future (7) to the job on the waiter's thread: `x` (8) when this job's thread
+        // sleeps on it; nothing more when `x` runs above this job; 87 when this job saw it.
+        expect code == 7 or code == 78 or code == 87
+        testing.expect_eq(1u64, stats.cycles)?
+    }
+}
+
+test "two jobs that wait for each other on two threads find the cycle" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    defer let cycles = Atomic(u32).init(0)
+    _ = pool.run(void, fn |&cycles| (job) Stop!void {
+        defer let mine = job.future_for(u32, job.id(), 1)?
+        defer let q = job.spawn_future(u32, .Ordinary, 2, fn |&mine, &cycles| (job) Stop!u32 {
+            match job.wait(u32, &mine) {
+                .Cycle(_) => {
+                    _ = cycles.fetch_add(1, .SeqCst)
+                    Ok(0)
+                },
+                .Done(v) => Ok(*v),
+                .Stopped(e) => Err(e),
+            }
+        })?
+        let got = job.wait(u32, &q)
+        mine.complete(5)
+        if got is .Cycle(_) { _ = cycles.fetch_add(1, .SeqCst) }
+        Ok()
+    })?
+    testing.expect_eq(1u32, cycles.load(.SeqCst))?
+}

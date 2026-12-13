@@ -1,0 +1,456 @@
+// jobs.queues: where queued jobs wait to be claimed, and the heavy permits.
+//
+// Exports, inside jobs/ only (`pub(package)`): `Queues`, `next_random`.
+//
+// One queue of record addresses per thread for `Ordinary` jobs (the owner takes its newest, a thief
+// another's oldest: work stealing without a global lock) and one shared queue for `Heavy` jobs,
+// taken only with a heavy permit.  The model's `queued` items (specs/tla/jobs/WaitProtocol.tla) are
+// the entries whose record is still `QUEUED`: whoever claims a job (`claim`, the model's `Grab` or
+// `RunInline`) takes it off `queued`, so `queued` counts exactly the claimable jobs; an entry whose
+// job was claimed elsewhere is dropped when it is popped.  `take_descendant` is the waiter's help:
+// only jobs of the subtree of what it waits for (`Helpable` in the model).
+
+import base.stop.Stop
+import jobs.job.Job
+import jobs.pool.Class
+import jobs.pool.Config
+import jobs.pool.Schedule
+import jobs.record.QUEUED
+import jobs.record.claim_record
+import jobs.record.descends
+import jobs.record.record_at
+import jobs.record.release
+import jobs.record.release_all
+import jobs.stats.Stats
+import jobs.stats.count
+import jobs.testkit.Gauge
+import jobs.testkit.Session
+import jobs.testkit.budget_tree
+import jobs.testkit.churn
+import jobs.testkit.fan_out
+import jobs.testkit.run_in
+import std.bench
+import std.collections.List
+import std.mem.Allocator
+import std.sync.Atomic
+import std.sync.Mutex
+import std.sync.MutexGuard
+import std.testing
+import std.thread
+
+/// The pool's queues and heavy permits.
+pub(package) const Queues = linear struct {
+    per_thread: List(Mutex(List(usize))),
+    heavy: Mutex(List(usize)),
+    // Jobs queued and not claimed yet.
+    queued: Atomic(u32),
+    heavy_running: Atomic(u32),
+    heavy_limit: u32,
+    schedule: Schedule,
+    // Acquisitions of a queue's lock, for `Stats.queue_locks`.
+    pub(package) locks: Atomic(u64),
+
+    /// Empty queues for `threads` threads.
+    pub(package) fn init(
+        alloc: Allocator,
+        threads: u32,
+        heavy_limit: u32,
+        schedule: Schedule,
+    ) Stop!Queues {
+        var queues = Queues {
+            per_thread: List(Mutex(List(usize))).init(alloc),
+            heavy: Mutex(List(usize)).init(List(usize).init(alloc)),
+            queued: Atomic(u32).init(0),
+            heavy_running: Atomic(u32).init(0),
+            heavy_limit: heavy_limit.max(1),
+            schedule,
+            locks: Atomic(u64).init(0),
+        }
+        for _ in 0..threads {
+            if queues.per_thread.push(Mutex(List(usize)).init(List(usize).init(alloc))) is Err(_) {
+                queues.deinit()
+                return Err(.OutOfMemory)
+            }
+        }
+        Ok(queues)
+    }
+
+    /// Drops the references of the entries left (stale ones: every job is done).
+    pub(package) fn deinit(self: Self) void {
+        let Queues {
+            per_thread,
+            heavy,
+            queued,
+            heavy_running,
+            heavy_limit: _,
+            schedule: _,
+            locks,
+        } = self
+        let rest = for q in per_thread.drain() { release_all(q.into_inner()) }
+        rest.free_empty()
+        release_all(heavy.into_inner())
+        queued.deinit()
+        heavy_running.deinit()
+        locks.deinit()
+    }
+
+    /// Whether the schedule is seeded (`Schedule.Seeded`).
+    pub(package) fn seeded(self: &Self) bool { self.schedule is .Seeded(_) }
+
+    /// Whether a job is waiting to be claimed.
+    pub(package) fn has_work(self: &Self) bool { self.queued.load(.SeqCst) > 0 }
+
+    /// Queues the job `r` of class `class` on thread `i`'s queue, or the heavy one; false with no
+    /// memory for the entry (the job stays on the count: the caller claims it and runs it).
+    pub(package) fn push(self: &Self, i: u32, r: usize, class: Class) bool {
+        let q = match class {
+            .Ordinary => self.per_thread.get(i as usize) ?? &self.heavy,
+            .Heavy => &self.heavy,
+        }
+        _ = self.queued.fetch_add(1, .SeqCst)
+        var g = self.lock(q)
+        let pushed = g.get_mut().push(r)
+        g.unlock()
+        pushed.is_ok()
+    }
+
+    // A queue's lock, counted.
+    fn lock(self: &Self, q: &Mutex(List(usize))) MutexGuard(List(usize)) {
+        count(&self.locks)
+        q.lock()
+    }
+
+    /// `Queued -> Running` for the one claimer that wins, which takes the job off the count.
+    pub(package) fn claim(self: &Self, r: usize) bool {
+        if not claim_record(r) { return false }
+        _ = self.queued.fetch_sub(1, .SeqCst)
+        true
+    }
+
+    /// A queued job for thread `i`, claimed: its own newest, then a heavy one if a permit is free
+    /// (or `inherited`: a heavy job below on the thread lends its own), then another thread's
+    /// oldest.  The caller owns the queue's reference and, when the flag is true, the permit.
+    /// `returned` is set when a permit was taken and given back (the caller wakes its sleepers).
+    pub(package) fn take(
+        self: &Self,
+        i: u32,
+        rng: &mut u64,
+        inherited: bool,
+        returned: &mut bool,
+    ) ?(usize, bool) {
+        if self.per_thread.get(i as usize) is Some(own) {
+            if self.take_from(own, rng, true) is Some(r) { return Some((r, false)) }
+        }
+        if self.heavy_permit(inherited) is Some(permit) {
+            if self.take_from(&self.heavy, rng, false) is Some(r) { return Some((r, permit)) }
+            if permit {
+                self.release_permit()
+                *returned = true
+            }
+        }
+        let n = self.per_thread.len()
+        let first = self.victim(i, rng)
+        for k in 0..n {
+            let v = (first + k) % n.max(1)
+            if v == i as usize { continue }
+            if self.per_thread.get(v) is Some(q) {
+                if self.take_from(q, rng, false) is Some(r) { return Some((r, false)) }
+            }
+        }
+        None
+    }
+
+    // Where thread `i` starts looking for a job to steal.
+    fn victim(self: &Self, i: u32, rng: &mut u64) usize {
+        match self.schedule {
+            .Lifo => (i as usize) + 1,
+            .Seeded(_) => (next_random(rng) % (self.per_thread.len().max(1) as u64)) as usize,
+        }
+    }
+
+    // Pops entries of `q` until one is claimed: the newest of its own queue (`own`), else the
+    // oldest; under `Schedule.Seeded`, one at random.
+    fn take_from(self: &Self, q: &Mutex(List(usize)), rng: &mut u64, own: bool) ?usize {
+        loop {
+            var g = self.lock(q)
+            let n = g.get().len()
+            let at = self.pick(rng, n, own) ?? {
+                g.unlock()
+                return None
+            }
+            let entry = g.get_mut().remove(at)
+            g.unlock()
+            let r = entry ?? return None
+            if self.claim(r) { return Some(r) }
+            // SAFETY: the entry's reference, now dropped: someone else claimed the job.
+            unsafe { release(r) }
+        }
+    }
+
+    // Which of `n` entries to take.
+    fn pick(self: &Self, rng: &mut u64, n: usize, own: bool) ?usize {
+        if n == 0 { return None }
+        match self.schedule {
+            .Lifo => Some(if own { n - 1 } else { 0 }),
+            .Seeded(_) => Some((next_random(rng) % (n as u64)) as usize),
+        }
+    }
+
+    /// Claims a queued job of the subtree of `target` (0: none) from any queue, thread `i`'s own
+    /// first: the waiter's help.  As `take` for the permit and `returned`.
+    pub(package) fn take_descendant(
+        self: &Self,
+        i: u32,
+        target: usize,
+        inherited: bool,
+        returned: &mut bool,
+    ) ?(usize, bool) {
+        if target == 0 { return None }
+        if self.per_thread.get(i as usize) is Some(own) {
+            if self.take_matching(own, target) is Some(r) { return Some((r, false)) }
+        }
+        for q in self.per_thread.as_slice() {
+            if self.take_matching(q, target) is Some(r) { return Some((r, false)) }
+        }
+        if self.heavy_permit(inherited) is Some(permit) {
+            if self.take_matching(&self.heavy, target) is Some(r) { return Some((r, permit)) }
+            if permit {
+                self.release_permit()
+                *returned = true
+            }
+        }
+        None
+    }
+
+    // Claims the first queued entry of `q`, newest first, that descends from `target`.
+    fn take_matching(self: &Self, q: &Mutex(List(usize)), target: usize) ?usize {
+        loop {
+            var g = self.lock(q)
+            var found: ?usize = None
+            let entries = g.get().as_slice()
+            var k = entries.len
+            while k > 0 {
+                k -= 1
+                // SAFETY: a queued entry holds a reference on its record.
+                if unsafe { descends(entries[k], target) } {
+                    found = Some(k)
+                    break
+                }
+            }
+            let entry = if found is Some(at) { g.get_mut().remove(at) } else { None }
+            g.unlock()
+            let r = entry ?? return None
+            if self.claim(r) { return Some(r) }
+            // SAFETY: the entry's reference: someone else claimed the job.
+            unsafe { release(r) }
+        }
+    }
+
+    /// A heavy permit for a job about to run: `Some(true)` when one was taken, `Some(false)` when
+    /// `inherited` (a heavy job below it on the thread's stack lends its own), `None` when every
+    /// permit is in use.
+    pub(package) fn heavy_permit(self: &Self, inherited: bool) ?bool {
+        if inherited { return Some(false) }
+        var n = self.heavy_running.load(.SeqCst)
+        while n < self.heavy_limit {
+            match self.heavy_running.compare_exchange(n, n + 1, .SeqCst) {
+                Ok(_) => return Some(true),
+                Err(seen) => { n = seen },
+            }
+        }
+        None
+    }
+
+    /// Whether a heavy permit is free now.
+    pub(package) fn permit_free(self: &Self) bool {
+        self.heavy_running.load(.SeqCst) < self.heavy_limit
+    }
+
+    /// Gives a heavy permit back; the caller wakes the threads sleeping for one.
+    pub(package) fn release_permit(self: &Self) void {
+        _ = self.heavy_running.fetch_sub(1, .SeqCst)
+    }
+
+    /// Claims the queued job `r` for a waiter to run inline; whether it took a heavy permit.
+    pub(package) fn claim_inline(self: &Self, r: usize, inherited: bool) ?bool {
+        // SAFETY: the caller holds `r`.
+        let rec = unsafe { record_at(r) }
+        if rec.state.load(.SeqCst) != QUEUED { return None }
+        let permit = match rec.class {
+            .Ordinary => false,
+            .Heavy => self.heavy_permit(inherited)?,
+        }
+        if self.claim(r) { return Some(permit) }
+        if permit { self.release_permit() }
+        None
+    }
+}
+
+/// splitmix64: the next value of a seeded schedule's generator.
+pub(package) fn next_random(state: &mut u64) u64 {
+    *state +%= 0x9e3779b97f4a7c15
+    var z = *state
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+// -- tests --------------------------------------------------------------------------------------
+
+test "an imbalanced spawn is stolen: four jobs queued on one thread meet on four" (
+    alloc: Allocator,
+) {
+    defer let met = Atomic(u32).init(0)
+    _ = run_in(alloc, Config.for_threads(4), void, fn |&met| (job) Stop!void {
+        job.scope(fn |&met| (s) Stop!void {
+            for _ in 0..4 {
+                s.spawn(fn |&met| (job) Stop!void {
+                    _ = met.fetch_add(1, .SeqCst)
+                    // Waits for the other three, which only threads that stole them can run.
+                    while met.load(.SeqCst) < 4 {
+                        job.ctx.check()?
+                        thread.yield_now()
+                    }
+                    Ok()
+                })?
+            }
+            Ok()
+        })
+    })?
+    testing.expect_eq(4u32, met.load(.SeqCst))?
+}
+
+test "heavy jobs never exceed their limit under load" (alloc: Allocator) {
+    defer let gauge = Gauge.init()
+    let config = Config { threads: 8, heavy: 2, spares: 8 }
+    let (_, stats) = run_in(alloc, config, void, fn |&gauge| (job) Stop!void {
+        job.scope(fn |&gauge| (s) Stop!void {
+            for k in 0u64..200 {
+                s.spawn_class(.Heavy, fn |&gauge, k| (job) Stop!void {
+                    gauge.enter()
+                    _ = churn(k, 2000)
+                    gauge.leave()
+                    job.ctx.check()
+                })?
+                s.spawn(fn |k| (job) Stop!void {
+                    _ = churn(k, 2000)
+                    job.ctx.check()
+                })?
+            }
+            Ok()
+        })
+    })?
+    expect gauge.peak.load(.SeqCst) <= 2
+    testing.expect_eq(200u64, stats.heavy.jobs)?
+    testing.expect_eq(201u64, stats.ordinary.jobs)?
+}
+
+// The order in which one thread runs a scope of 32 jobs under `schedule`, packed as a hash.
+fn schedule_trace(alloc: Allocator, schedule: Schedule) Stop!(u64, u64) {
+    defer let trace = Mutex(u64).init(0)
+    defer let sum = Atomic(u64).init(0)
+    let config = Config { threads: 1, heavy: 1, spares: 0, schedule }
+    _ = run_in(alloc, config, void, fn |&trace, &sum| (job) Stop!void {
+        job.scope(fn |&trace, &sum| (s) Stop!void {
+            for k in 0u64..32 {
+                s.spawn(fn |&trace, &sum, k| (job) Stop!void {
+                    trace.with(fn |k| (h) { *h = (*h *% 31) +% k + 1 })
+                    _ = sum.fetch_add(k, .Relaxed)
+                    job.ctx.check()
+                })?
+            }
+            Ok()
+        })
+    })?
+    var g = trace.lock()
+    let hash = *g.get()
+    g.unlock()
+    Ok((hash, sum.load(.Relaxed)))
+}
+
+test "a seed replays one schedule; every schedule gives the same results" (alloc: Allocator) {
+    let (lifo, total) = schedule_trace(alloc, .Lifo)?
+    testing.expect_eq(496u64, total)?
+    let (first, _) = schedule_trace(alloc, .Seeded(1))?
+    let (again, _) = schedule_trace(alloc, .Seeded(1))?
+    testing.expect_eq(first, again)?
+    var differ = first != lifo
+    for seed in 2u64..10 {
+        let (trace, sum) = schedule_trace(alloc, .Seeded(seed))?
+        testing.expect_eq(total, sum)?
+        if trace != first { differ = true }
+    }
+    expect differ
+}
+
+test "randomized schedules on four threads give the one-thread results" (alloc: Allocator) {
+    defer let serial = Atomic(u64).init(0)
+    _ = run_in(alloc, Config.for_threads(1), void, fn |&serial| (job) Stop!void {
+        if fan_out(job, 3, 5, 0, &serial) is Err(_) { return Err(.Bug) }
+        Ok()
+    })?
+    for seed in 0u64..40 {
+        defer let sum = Atomic(u64).init(0)
+        defer let gauge = Gauge.init()
+        var config = Config.for_threads(4)
+        config.schedule = .Seeded(seed)
+        let (_, stats) = run_in(alloc, config, void, fn |&sum, &gauge| (job) Stop!void {
+            if fan_out(job, 3, 5, 0, &sum) is Err(_) { return Err(.Bug) }
+            budget_tree(job, &gauge)
+        })?
+        testing.expect_eq(serial.load(.Relaxed), sum.load(.Relaxed))?
+        expect gauge.peak.load(.SeqCst) <= 4 and stats.running_peak <= 4
+    }
+}
+
+// A compute-bound graph: 16 scopes of 32 jobs, each some hundreds of microseconds of mixing.
+fn scaling_graph(job: &Job, sink: &Atomic(u64)) Stop!void {
+    job.scope(fn |sink| (s) Stop!void {
+        for k in 0u64..16 {
+            s.spawn(fn |sink, k| (job) Stop!void {
+                job.scope(fn |sink, k| (s) Stop!void {
+                    for m in 0u64..32 {
+                        s.spawn(fn |sink, k, m| (job) Stop!void {
+                            _ = sink.fetch_xor(churn(k * 32 + m, 200000), .Relaxed)
+                            job.ctx.check()
+                        })?
+                    }
+                    Ok()
+                })
+            })?
+        }
+        Ok()
+    })
+}
+
+bench "a compute-bound graph of 512 jobs on 1 thread" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(1))?
+    defer let sink = Atomic(u64).init(0)
+    measure { pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })? }
+    _ = bench.keep(sink.load(.Relaxed))
+}
+
+bench "a compute-bound graph of 512 jobs on 4 threads" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    defer let sink = Atomic(u64).init(0)
+    measure { pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })? }
+    _ = bench.keep(sink.load(.Relaxed))
+}
+
+bench "a compute-bound graph of 512 jobs on 8 threads" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(8))?
+    defer let sink = Atomic(u64).init(0)
+    measure { pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })? }
+    _ = bench.keep(sink.load(.Relaxed))
+}
+
+bench "a compute-bound graph of 512 jobs on 16 threads" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(16))?
+    defer let sink = Atomic(u64).init(0)
+    measure { pool.run(void, fn |&sink| (job) Stop!void { scaling_graph(job, &sink) })? }
+    _ = bench.keep(sink.load(.Relaxed))
+}
