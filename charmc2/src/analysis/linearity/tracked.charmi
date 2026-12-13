@@ -23,6 +23,7 @@ import cir.ids.InstId
 import cir.ids.LocalId
 import cir.ids.PlaceId
 import cir.inst.BinaryOp
+import cir.inst.BorrowKind
 import cir.inst.Branch
 import cir.inst.Callee
 import cir.inst.Inst
@@ -249,27 +250,57 @@ fn is_none_constant(types: &Types, operand: &Operand) bool {
     false
 }
 
-// For each local, the place its one `Ref` borrows, when exactly one `Ref` writes it whole.
+// For each local, the place its one `Ref` borrows, when that `Ref` is the only write of the
+// local: an assignment of another reference (`r = q`), a call's result, or an exclusive borrow or
+// address of the local itself (through which it may be written) makes the place unknown.
 fn ref_places(ctx: &Ctx, function: &Function) Stop!List(?PlaceId) {
     var places = List(?PlaceId).init(ctx.alloc())
     errdefer places.deinit()
-    defer var count = List(u32).init(ctx.alloc())
+    defer var writes = List(u32).init(ctx.alloc())
     for _ in function.locals().iter() {
         places.push(None)?
-        count.push(0)?
+        writes.push(0)?
     }
     for id in function.insts().iter() {
-        let Inst.Ref(v) = function.inst(id) else { continue }
+        let inst = function.inst(id)
+        if written_whole(function, &inst) is Some(local) {
+            if writes.get_mut(local.raw() as usize) is Some(n) { *n +%= 1 }
+        }
+        if escaped(function, &inst) is Some(local) {
+            // Counted twice, so the local never maps to a place.
+            if writes.get_mut(local.raw() as usize) is Some(n) { *n +%= 2 }
+        }
+        let Inst.Ref(v) = inst else { continue }
         let dst = function.place(v.dst)
         if dst.path.len != 0 { continue }
-        let at = dst.local.raw() as usize
-        if places.get_mut(at) is Some(slot) { *slot = Some(v.of) }
-        if count.get_mut(at) is Some(n) { *n += 1 }
+        if places.get_mut(dst.local.raw() as usize) is Some(slot) { *slot = Some(v.of) }
     }
-    for (at, n) in count.as_slice().enumerate() {
+    for (at, n) in writes.as_slice().enumerate() {
         if n != 1 and places.get_mut(at) is Some(slot) { *slot = None }
     }
     Ok(places)
+}
+
+// The local `inst` writes whole, when its destination is a bare local.
+fn written_whole(function: &Function, inst: &Inst) ?LocalId {
+    let dst = function.place(inst.dst()?)
+    if dst.path.len != 0 { return None }
+    Some(dst.local)
+}
+
+// The local whose own storage `inst` borrows exclusively or takes the address of, so that it may
+// be written through the result.
+fn escaped(function: &Function, inst: &Inst) ?LocalId {
+    let of = match *inst {
+        .Ref(v) => if v.kind == BorrowKind.Shared { return None } else { v.of },
+        .RawAddr(v) => if v.mutable { v.of } else { return None },
+        .Slice(v) => if v.kind == .Exclusive { v.of } else { return None },
+        _ => return None,
+    }
+    let place = function.place(of)
+    // A path through a dereference reaches what the local points at, not the local.
+    for step in place.path { if step is .Deref { return None } }
+    Some(place.local)
 }
 
 // The place whose options instruction `id` leaves holding `None`.
