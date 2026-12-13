@@ -38,3 +38,31 @@ function is an ordinary CIR function named by the closure's stable identity.
   coercion, the diagnostics for a capture that outlives its referent (these come from `analysis/borrow` once
   lowered; here only the typing diagnostics).
 - The reject and run cases of the closure family.
+
+## State (what passes, what is named left)
+
+Done (modules `identity`, `written`, `uses`, `literal`, `coerce`; `body/closure_args`, `body/callee`, `body/access`):
+
+- Literals: captures `x`, `var x`, `&x`, `&mut x`; params and result from the written or expected `fn` type;
+  inferred result; nested closures and closures in loops; T0104 (not listed), T0003 (untyped parameter without
+  an expected `fn` type, arity), T0601 (assign to a by-value capture), T0001 closure versus `fn`.
+- Calls of closure values (`value_call`): receiver by value, `&` or `&mut` from the capture modes, T0602 on a
+  call through a non-`var` local, T0101 arity.
+- Built-in rows with a function argument: `map`, `ok_or_else`, `consume`, `map_err`, `or_else_back` (result
+  types of `OptionOfClosure`, `ResultOfClosure`, `ResultErrOfClosure`, `ResultOk` with a function).
+- Fixtures `closures`, `closure_calls`, `closure_rejects`, `closure_builtins`, `closure_builtin_rejects`
+  (`sema/body/fixtures`); the work test `sema/body/closure_test.charmi`.
+
+Left, each a named stop or missing form:
+
+- A closure without captures as a `fn` value: `coerce_fn` stops as not implemented, the typed tree has no thunk
+  form (the closure function takes the closure first).  Needs a `Conv` or `Callee` form and lowering.
+- The closure shapes (`ClosureShape`) live in the check's job-local facts (`Cx.define_nominal`); lowering and
+  the wire form do not read them yet (`type_of_decl` for a `Closure` is `unimplemented`).
+- `@thread_spawn` closure arguments (C0005, B0101 notes naming the called function), T0109: need `comptime` and
+  `generic` calls of `comptime F: fn(..)` parameters; nothing reads the attribute.
+- Closures passed to a `comptime F` parameter, `impl fn(..) R` results, `return` and `?` with an inferred
+  closure result, closure to `dyn` function interface, pipelines (`|>`, `pipeline`), linear closure call-once
+  rules, L0105 (analysis).
+- The note on a tail mismatch ("the closure's result type `T` comes from the expected type"), and the words of
+  `or_else_back` with a wrong function (not probed).

@@ -260,9 +260,10 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
   (F0001).  Fixtures `calls`, `call_rejects` (wording probed against the installed compiler).
   The release of operands evaluated before an early exit (4.6: `early.charmi`, a hidden `Let` and release `Defer`
   of a linear operand before a later one that may leave: `?`, `return`, `break`, `continue`; L0001 without a
-  release method; fixtures `calls`, `call_rejects`).  Left: T0109 (a closure argument whose types do not fit:
-  closures are part 6; a plain function value gives T0001, as the installed compiler does); the same release for
-  the operands of struct, tuple and array literals (`literal.charmi`); calls of generic functions, macros, closures, `!T` and `impl` results (part 6).
+  release method; fixtures `calls`, `call_rejects`).  Calls through closure values and closure literals as arguments
+  are done (`sema/closure`; fixtures `closure_calls`, `closure_rejects`).  Left: T0109 (its wording is not probed; a
+  closure whose types do not fit gives T0001); the same release for the operands of struct, tuple and array
+  literals (`literal.charmi`); calls of generic functions, macros, `!T` and `impl` results (part 6).
 - [x] `method.charmi`: method calls through `member` and its steps (receiver forms, T0103, T0602 naming the
   method, N0004, I0002 on scalars), `x.len` as a call.  Left: `Slot` (`View` callee), `Bound` and `Duck`
   (templates), method macros.
@@ -274,9 +275,9 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
   receivers `DistinctInt` in `sema/builtin`'s row.
 - [ ] `builtins.charmi`: rows of `sema/builtin`'s method table for numbers, options, results, hand-backs
   (`or_dispose` with its release callee), arrays and slices, raw pointers; fixtures `builtins`,
-  `builtin_rejects`.  Left: vector and mask rows, rows with a closure argument (`map`, `ok_or_else`,
-  `consume`, `map_err`, `or_else_back`), the `Result` forms `OptionOfClosure`, `ResultOfClosure`,
-  `ResultErrOfClosure`, `BaseValue`, `Lane` and the vector ones; the `@builtin` calls of 13.1 (`BuiltinCall`
+  `builtin_rejects`; the rows with a closure argument (`map`, `ok_or_else`, `consume`, `map_err`,
+  `or_else_back`: `closure_args.charmi`, fixtures `closure_builtins`, `closure_builtin_rejects`; `or_else_back`
+  has no fixture and its words are not probed).  Left: vector and mask rows, `BaseValue`, `Lane` and the vector ones; the `@builtin` calls of 13.1 (`BuiltinCall`
   still stops as not implemented), the `Const` intrinsic rows and the `Host` ones (`Callee.Fn` of the host's
   function reference); `Callee.Intrinsic` for the std declarations that name an intrinsic.
 - Waiting fixtures of parts 3 and 4: `defer f(x)`, `defer _ = f(x)`, `errdefer x.close()`, T0803 out of a
@@ -296,7 +297,8 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
   (the taken branch checked, names resolved in the others), `for` over iterators and the other protocols (T0811),
   the `List`/`String`/`Str` coercions, `expect`, `select` and `measure` as calls of their library items, macro
   call sites.
-- A closure passed to a function whose parameter carries `@thread_spawn(kind, ..)`: C0005 and the B0101 note
+- NOT DONE (needs `comptime` for the stack size and `generic` calls of a `comptime F` parameter; `sema/closure`
+  checks the literal but nothing reads the attribute yet): a closure passed to a function whose parameter carries `@thread_spawn(kind, ..)`: C0005 and the B0101 note
   name the function the user called (`std.thread.run_owned`, `Job.spawn_future`, `Scope.spawn`), not
   "thread.spawn" or "a thread of the enclosing scope" (the installed compiler gets this wrong); fixtures
   `c0005_run_owned_loan` and `b0101_loans_hold_local`.
