@@ -1,0 +1,447 @@
+// jobs.slots: the running slots, the state of each thread, and parking.
+//
+// Exports, inside jobs/ only (`pub(package)`): `Slots`, `Sched`, `ThreadState`, `Tokens`.
+//
+// The model's `ts`, `on` and `free` (specs/tla/jobs/WaitProtocol.tla), all under one lock (`Sched`).
+// A thread runs jobs only in `Run`, holding a slot; `free + running = budget` (`SlotBudget`).  A
+// freed slot goes first to a `Ready` thread (a woken waiter, the model's `Resume`), then to an
+// `Idle` one while a job is queued (`Grab`), then to a new thread below the ceiling; `give_slot` is
+// `WaitSleep`'s and `Finish`'s hand-back.  Each thread parks on its own permit channel; a wake is a
+// non-blocking send, so a wake-up that comes before the park is not lost.
+
+import base.stop.Stop
+import base.stop.fatal_bug
+import jobs.core.worker_main
+import jobs.jobserver.Jobserver
+import jobs.pool.Config
+import jobs.pool.Pool
+import jobs.stats.Stats
+import jobs.stats.count
+import jobs.testkit.Gauge
+import jobs.testkit.budget_tree
+import jobs.testkit.fan_out
+import jobs.testkit.run_in
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import std.sync.Atomic
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.MutexGuard
+import std.testing
+import std.thread
+import std.thread.JoinHandle
+
+/// What a thread is doing; changed only under the scheduler lock.
+pub(package) const ThreadState = enum {
+    /// Not started yet.
+    Absent,
+    /// Parked without a slot, waiting for work.
+    Idle,
+    /// Holding a slot.
+    Run,
+    /// Without a slot, waiting for the record at the address to be done (0: for a heavy permit or
+    /// for the session's jobs to end).
+    Sleep(usize),
+    /// Woken, waiting for a slot.
+    Ready,
+}
+
+/// Where the running slots beyond the implicit one come from: a local count, or a jobserver's
+/// pipe.  With a jobserver, `free` holds only the implicit slot when no thread of this pool holds
+/// it; the others are tokens read from the pipe when needed and written back when free again.
+pub(package) const Tokens = linear struct {
+    /// Slots held and not in use.
+    pub(package) mut free: u32,
+    // Tokens held now, and the most this pool may hold (its threads beyond the implicit one).
+    held: u32,
+    cap: u32,
+    server: ?Jobserver,
+    /// Tokens read from the jobserver, for `Stats.tokens_taken`.
+    pub(package) mut taken: u64,
+
+    fn take(self: &mut Self) bool {
+        if self.free > 0 {
+            self.free -= 1
+            return true
+        }
+        if self.held >= self.cap { return false }
+        let Some(js) = &mut self.server else { return false }
+        if not js.try_take() { return false }
+        self.held += 1
+        self.taken += 1
+        true
+    }
+
+    fn give(self: &mut Self) void { self.free += 1 }
+
+    // Writes the tokens no thread needs back to the pipe; the implicit slot stays.  After `grant`.
+    fn give_back(self: &mut Self) void {
+        let Some(js) = &mut self.server else { return }
+        while self.held > 0 and self.free > 0 and js.give_back() {
+            self.held -= 1
+            self.free -= 1
+        }
+    }
+
+    /// Closes the jobserver, if any, giving back the tokens still held.
+    pub fn deinit(self: Self) void {
+        let Tokens { free: _, held: _, cap: _, server, taken: _ } = self
+        if server is Some(js) { js.deinit() }
+    }
+
+    // Whether `take` may succeed: a slot is free, or a token may be in the pipe.
+    fn may_take(self: &Self) bool {
+        self.free > 0 or (self.server is Some(_) and self.held < self.cap)
+    }
+}
+
+/// Everything the scheduler lock guards.
+pub(package) const Sched = linear struct {
+    pub(package) mut tokens: Tokens,
+    pub(package) mut states: List(ThreadState),
+    pub(package) mut started: u32,
+    pub(package) mut running: u32,
+    pub(package) mut stopping: bool,
+    pub(package) mut stats: Stats,
+}
+
+// The stack of a started thread: jobs nest on it while they wait.  The compiler checks it against the
+// deepest nesting the program allows; one level of waiting costs at most about 38 KiB in that
+// count (most of it the frames of starting a thread from inside `grant`), so 64 MiB holds about
+// 1,700 nested waits.  Mapped as it is used.
+const THREAD_STACK: usize = 64 * 1024 * 1024
+
+/// The slots, the threads and their permits.
+pub(package) const Slots = linear struct {
+    alloc: Allocator,
+    sched: Mutex(Sched),
+    // One permit per thread: a parked thread waits on its own.
+    permits: List(Channel(u8)),
+    handles: Mutex(List(JoinHandle(void))),
+    // The free slots, read without the lock to skip it when there is nothing to hand out.
+    free_hint: Atomic(u32),
+    ceiling: u32,
+    // The core the started threads serve (its address; set once the core is in place).
+    pub(package) mut core: usize,
+    // Counted operations, for `Stats`.
+    pub(package) locks: Atomic(u64),
+    pub(package) wakes: Atomic(u64),
+
+    /// `budget` slots (one of them the caller's implicit slot) for at most `ceiling` threads; the
+    /// ones beyond the implicit slot come from `server` when there is one.
+    pub(package) fn init(
+        alloc: Allocator,
+        budget: u32,
+        ceiling: u32,
+        server: ?Jobserver,
+    ) Stop!Slots {
+        var states = List(ThreadState).init(alloc)
+        var permits = List(Channel(u8)).init(alloc)
+        var handles = List(JoinHandle(void)).init(alloc)
+        let filled = fill(alloc, ceiling, &mut states, &mut permits, &mut handles)
+        let sched = Sched {
+            tokens: Tokens {
+                free: if server is Some(_) { 0 } else { budget - 1 },
+                held: 0,
+                cap: budget - 1,
+                server,
+                taken: 0,
+            },
+            states,
+            started: 1,
+            running: 0,
+            stopping: false,
+            stats: Stats {},
+        }
+        let slots = Slots {
+            alloc,
+            sched: Mutex(Sched).init(sched),
+            permits,
+            handles: Mutex(List(JoinHandle(void))).init(handles),
+            free_hint: Atomic(u32).init(budget - 1),
+            ceiling,
+            core: 0,
+            locks: Atomic(u64).init(0),
+            wakes: Atomic(u64).init(0),
+        }
+        if filled is Err(e) {
+            slots.deinit()
+            return Err(e)
+        }
+        Ok(slots)
+    }
+
+    /// Frees it; every thread has been joined (`stop`).
+    pub(package) fn deinit(self: Self) void {
+        let Slots {
+            alloc: _,
+            sched,
+            permits,
+            handles,
+            free_hint,
+            ceiling: _,
+            core: _,
+            locks,
+            wakes,
+        } = self
+        let Sched {
+            tokens,
+            states,
+            started: _,
+            running: _,
+            stopping: _,
+            stats: _,
+        } = sched.into_inner()
+        tokens.deinit()
+        states.deinit()
+        let rest = for ch in permits.drain() { ch.deinit() }
+        rest.free_empty()
+        let rest = for h in handles.into_inner().drain() { h.join() }  // none: `stop` joined them
+        rest.free_empty()
+        free_hint.deinit()
+        locks.deinit()
+        wakes.deinit()
+    }
+
+    /// The scheduler lock, counted.
+    pub(package) fn lock(self: &Self) MutexGuard(Sched) {
+        count(&self.locks)
+        self.sched.lock()
+    }
+
+    /// Whether a slot is free, without the lock.
+    pub(package) fn maybe_free(self: &Self) bool { self.free_hint.load(.SeqCst) > 0 }
+
+    fn wake(self: &Self, i: u32) void {
+        count(&self.wakes)
+        if self.permits.get(i as usize) is Some(ch) { _ = ch.sender().try_send(1) }
+    }
+
+    fn park(self: &Self, i: u32) void {
+        if self.permits.get(i as usize) is Some(ch) { _ = ch.consumer().recv() }
+    }
+
+    /// Hands free slots out: to a woken waiter first, then to an idle thread while `work` is
+    /// queued, then to a new thread below the ceiling.  Under the lock.
+    pub(package) fn grant(self: &Self, s: &mut Sched, work: bool) void {
+        loop {
+            let next = self.next_runner(s, work) ?? break
+            if not s.tokens.take() { break }
+            if next == s.started and not self.start_thread(s) {
+                s.tokens.give()
+                break
+            }
+            if s.states.get_mut(next as usize) is Some(st) { *st = .Run }
+            s.running += 1
+            s.stats.running_peak = s.stats.running_peak.max(s.running)
+            self.wake(next)
+        }
+        s.tokens.give_back()
+        self.free_hint.store(if s.tokens.may_take() { 1 } else { 0 }, .SeqCst)
+    }
+
+    // The thread a free slot goes to, if any; `s.started` means a new one.
+    fn next_runner(self: &Self, s: &Sched, work: bool) ?u32 {
+        var idle: ?u32 = None
+        for (i, st) in s.states.as_slice().enumerate() {
+            match st {
+                .Ready => return Some(u32.try_from(i) ?? 0),
+                .Idle => if idle is None { idle = u32.try_from(i) },
+                .Absent | .Run | .Sleep(_) => {},
+            }
+        }
+        if s.stopping or not work { return None }
+        if idle is Some(i) { return Some(i) }
+        if s.started < self.ceiling { return Some(s.started) }
+        None
+    }
+
+    // Starts thread `s.started`; false if the system has no thread for it.
+    fn start_thread(self: &Self, s: &mut Sched) bool {
+        let core = self.core
+        let i = s.started
+        match thread.spawn(self.alloc, THREAD_STACK, fn |core, i| () { worker_main(core, i) }) {
+            Ok(h) => {
+                var hs = self.handles.lock()
+                // `init` reserved room for a handle per thread up to the ceiling.
+                if hs.get_mut().try_push(h) is Err((_, h)) {
+                    // SAFETY: the process ends at once; the thread is never joined.
+                    unsafe { mem.leak(JoinHandle(void), h) }
+                    fatal_bug("no room for a thread handle reserved by the pool")
+                }
+                hs.unlock()
+                s.started += 1
+                s.stats.threads_peak = s.stats.threads_peak.max(s.started)
+                true
+            },
+            Err((_, f)) => {
+                // SAFETY: the closure holds two integers.
+                unsafe { mem.leak(@type_of(f), f) }
+                false
+            },
+        }
+    }
+
+    /// Makes every thread sleeping on `on` ready, and hands them slots.  Under the lock.
+    pub(package) fn wake_sleepers(self: &Self, s: &mut Sched, on: usize, work: bool) void {
+        var woke = false
+        for st in &mut s.states {
+            if *st is .Sleep(x) and x == on {
+                *st = .Ready
+                woke = true
+            }
+        }
+        if woke { self.grant(s, work) }
+    }
+
+    /// Thread `i` gives its slot back and takes `state`.  Under the lock.
+    pub(package) fn give_slot(
+        self: &Self,
+        s: &mut Sched,
+        i: u32,
+        state: ThreadState,
+        work: bool,
+    ) void {
+        if s.states.get_mut(i as usize) is Some(st) { *st = state }
+        s.running -= 1
+        s.tokens.give()
+        self.grant(s, work)
+    }
+
+    /// Parks thread `i` until it holds a slot again.
+    pub(package) fn await_slot(self: &Self, i: u32) void {
+        loop {
+            var g = self.lock()
+            let run = holds_slot(g.get(), i)
+            g.unlock()
+            if run { return }
+            self.park(i)
+        }
+    }
+
+    /// Parks worker `i` until it holds a slot (true) or the pool stops (false).  `work` tells
+    /// whether a job is queued, for `Stats.idle_while_ready`.
+    pub(package) fn await_run(self: &Self, i: u32, comptime W: fn() bool, work: W) bool {
+        loop {
+            var g = self.lock()
+            let s = g.get_mut()
+            let run = holds_slot(s, i)
+            let stopping = s.stopping
+            if not run and not stopping and s.tokens.free > 0 and work() {
+                s.stats.idle_while_ready += 1
+            }
+            g.unlock()
+            if run { return true }
+            if stopping { return false }
+            self.park(i)
+        }
+    }
+
+    /// Thread 0, the caller of `Pool.run`, takes the implicit slot (`entering`) or leaves with it.
+    pub(package) fn hold_implicit(self: &Self, entering: bool) void {
+        var g = self.lock()
+        let s = g.get_mut()
+        if s.states.get_mut(0) is Some(st) { *st = if entering { .Run } else { .Absent } }
+        if entering { s.running += 1 } else { s.running -= 1 }
+        g.unlock()
+    }
+
+    /// Tells the threads to end and joins them.
+    pub(package) fn stop(self: &Self) void {
+        var g = self.lock()
+        g.get_mut().stopping = true
+        g.unlock()
+        for i in 0..self.ceiling { self.wake(i) }
+        loop {
+            var hs = self.handles.lock()
+            let h = hs.get_mut().pop()
+            hs.unlock()
+            let next = h ?? break
+            next.join()
+        }
+    }
+
+    /// The scheduler's counters.
+    pub(package) fn stats(self: &Self) Stats {
+        var g = self.lock()
+        var all = g.get().stats
+        all.tokens_taken = g.get().tokens.taken
+        g.unlock()
+        all.scheduler_locks = self.locks.load(.Relaxed)
+        all.wakes = self.wakes.load(.Relaxed)
+        all
+    }
+}
+
+// One state, one permit and room for one handle per thread up to the ceiling.
+fn fill(
+    alloc: Allocator,
+    ceiling: u32,
+    states: &mut List(ThreadState),
+    permits: &mut List(Channel(u8)),
+    handles: &mut List(JoinHandle(void)),
+) Stop!void {
+    for _ in 0..ceiling {
+        states.push(.Absent)?
+        permits.push(Channel(u8).init(alloc, 1)?)?
+    }
+    handles.reserve(ceiling as usize)?
+    Ok()
+}
+
+/// Whether thread `i` holds a slot.  Under the lock.
+pub(package) fn holds_slot(s: &Sched, i: u32) bool {
+    let Some(st) = s.states.get(i as usize) else { return false }
+    *st is .Run
+}
+
+// -- tests --------------------------------------------------------------------------------------
+
+test "one thread starts no thread" (alloc: Allocator) {
+    defer let sum = Atomic(u64).init(0)
+    let (_, stats) = run_in(alloc, Config.for_threads(1), void, fn |&sum| (job) Stop!void {
+        if fan_out(job, 3, 6, 0, &sum) is Err(_) { return Err(.Bug) }
+        Ok()
+    })?
+    testing.expect_eq(1u32, stats.threads_peak)?
+    testing.expect_eq(1u32, stats.running_peak)?
+}
+
+test "nested fan-out never runs more jobs than the budget" (alloc: Allocator) {
+    for threads in [2u32, 4] {
+        defer let gauge = Gauge.init()
+        let (_, stats) = run_in(alloc, Config.for_threads(threads), void, fn |&gauge| (
+            job,
+        ) Stop!void {
+            budget_tree(job, &gauge)
+        })?
+        expect gauge.peak.load(.SeqCst) <= threads
+        expect stats.running_peak <= threads
+        expect stats.threads_peak <= threads * 2
+        testing.expect_eq(1u64 + 6 + 36 + 36 * 6, stats.ordinary.jobs)?
+    }
+}
+
+test "no thread idles while work is ready, and the pool's own costs per job are bounded" (
+    alloc: Allocator,
+) {
+    for seed in 0u64..8 {
+        defer let sum = Atomic(u64).init(0)
+        var config = Config.for_threads(4)
+        config.schedule = .Seeded(seed)
+        let (_, stats) = run_in(alloc, config, void, fn |&sum| (job) Stop!void {
+            if fan_out(job, 3, 10, 0, &sum) is Err(_) { return Err(.Bug) }
+            Ok()
+        })?
+        let jobs = stats.ordinary.jobs
+        testing.expect_eq(1u64 + 10 + 100 + 1000, jobs)?
+        testing.expect_eq(0u64, stats.idle_while_ready)?
+        testing.expect_eq(jobs - 1, stats.records)?
+        // Measured on 16 cores, seed 0: 2,478 queue locks, 76 scheduler locks, 6 wake-ups for 1,111
+        // jobs.  The bounds leave room for schedules where idle threads look for work more often.
+        expect stats.queue_locks <= 8 * jobs
+        expect stats.scheduler_locks <= jobs
+        expect stats.wakes <= jobs
+    }
+}
