@@ -1,0 +1,161 @@
+// sema.closure.identity: which declaration a closure literal is, its type and its function.
+//
+// Exports, each imported by name (`import sema.closure.identity.closure_decl`): `Receiver`,
+// `CallShape`, `closure_decl`, `closure_type`, `is_closure_type`, `define_closure`, `call_shape`.
+//
+// Every closure literal is one declaration of the file's index, a child of the function or closure
+// that holds it (`app.main::run.closure#0`), and its type is the nominal `Closure` type of that
+// declaration, with the compile-time arguments of the instance being checked (so two instances of a
+// generic function make two closure types, as rustc keys a closure by its `DefId` and the parent's
+// generic arguments).  Its shape is defined into the check's own facts (`Cx.define_nominal`) once
+// the body is checked, because the shape needs the result type.
+//
+// A closure's function takes the closure first: by value for a linear closure, `&mut` when it has a
+// `var` or `&mut` capture, `&` otherwise (spec 3.3).
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.stop.Stop
+import sema.closure.written.code_decl
+import sema.ctx.cx.Cx
+import syntax.tree.Node
+import types.facts.Capture
+import types.facts.ClosureShape
+import types.facts.Marks
+import types.key.FnKey
+import types.key.FnValue
+import types.key.NominalKey
+import types.key.Param
+import types.key.TypeId
+import types.key.ValueId
+
+/// How a closure's function takes the closure.
+pub const Receiver = enum {
+    /// `self`: a linear closure, called once.
+    Value,
+    /// `&self`.
+    Shared,
+    /// `&mut self`: the call changes a `var` or `&mut` capture.
+    Exclusive,
+}
+
+/// What a call of a closure value needs to know of its type.
+pub const CallShape = struct {
+    /// The closure's function, the callee of the call; the closure is its first argument.
+    pub function: ValueId,
+    pub receiver: Receiver,
+    /// The `fn(P..) R` the closure is called as.
+    pub call: TypeId,
+    /// How many captures it stores.
+    pub captures: usize,
+}
+
+/// The index declaration of the closure literal `at`: the child of the enclosing function or
+/// closure whose node it is.  The siblings are asked in order, so the cost is the number of
+/// closures written before it in the same function.
+pub fn closure_decl(@noescape cx: &mut Cx, at: Node) Stop!DeclId {
+    let owner = owner_of(cx)?
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let word = ctx.symbols.intern("closure")?
+    let syn = cx.source().syntax
+    var index: u32 = 0
+    loop {
+        ctx.check()?
+        let child = host.decls.intern(ctx.symbols, Some(owner), Segment.unnamed(word, index))?
+        let Some(found) = host.decl_map.find(child) else {
+            return Err(ctx.bug("closure: a literal the file's index does not declare"))
+        }
+        if syn.node_in_item(found.item, found.node) is Some(node) and node == at {
+            return Ok(child)
+        }
+        index += 1
+    }
+}
+
+// The declaration a closure written here is a child of: the closure whose body this is, or else
+// the item's own declaration.
+fn owner_of(@noescape cx: &mut Cx) Stop!DeclId {
+    let inside = cx.body_frame()?.closure
+    if inside is Some(ty) and cx.pool().type_key(ty) is .Nominal(held) { return Ok(held.decl) }
+    Ok(code_decl(cx))
+}
+
+/// The nominal closure type of `decl` in the item being checked.
+pub fn closure_type(@noescape cx: &mut Cx, decl: DeclId) Stop!TypeId {
+    let host = cx.host()
+    let args: []ValueId = match cx.item() {
+        .Decl(_) => &[],
+        .Instance(instance) => host.pool.instance_key(instance).args,
+    }
+    host.pool.intern_type(cx.ctx(), host.decls, .Nominal(NominalKey { kind: .Closure, decl, args }))
+}
+
+/// Defines the shape of the closure type `ty` of `decl`: `captures` as stored, called as
+/// `fn(params) result`, its function taking the closure as `receiver` says.
+pub fn define_closure(
+    @noescape cx: &mut Cx,
+    ty: TypeId,
+    decl: DeclId,
+    captures: []Capture,
+    params: []Param,
+    result: TypeId,
+    receiver: Receiver,
+) Stop!void {
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let call = host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
+        params,
+        result,
+        conv: .Charmi,
+        variadic: false
+    }))?
+    let held = match receiver {
+        .Value => ty,
+        .Shared => host.pool.ref_to(ty, false)?,
+        .Exclusive => host.pool.ref_to(ty, true)?,
+    }
+    defer var all = List(Param).init(cx.scratch())
+    all.push(Param { ty: held, escape: .May })?
+    for param in params { all.push(param)? }
+    let fn_type = host.pool.intern_type(ctx, host.decls, .Fn(FnKey {
+        params: all.as_slice(),
+        result,
+        conv: .Charmi,
+        variadic: false
+    }))?
+    let function = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+        ty: fn_type,
+        target: .Decl(decl)
+    }))?
+    cx.define_nominal(ty, .Closure(ClosureShape { captures, call, function }), Marks.PLAIN)
+}
+
+/// True when `ty` is the type of a closure literal.
+pub fn is_closure_type(cx: &Cx, ty: TypeId) bool {
+    if cx.pool().type_key(ty) is .Nominal(held) { return held.kind == .Closure }
+    false
+}
+
+/// The call shape of the closure type `ty`; `None` when `ty` is no closure type of this check.
+pub fn call_shape(@noescape cx: &mut Cx, ty: TypeId) Stop!?CallShape {
+    if not is_closure_type(cx, ty) { return Ok(None) }
+    cx.ensure_facts(ty)?
+    let .Closure(shape) = cx.types().facts.shape(cx.ctx(), ty)? else { return Ok(None) }
+    let pool = cx.pool()
+    let .Fn(through) = pool.type_key(pool.type_of(shape.function)) else {
+        return Err(cx.ctx().bug("closure: a closure function of no function type"))
+    }
+    let first = through.params.get(0)
+        ?? return Err(cx.ctx().bug("closure: a closure function without the closure"))
+    let receiver = match pool.type_key(first.ty) {
+        .Ref(held) => if held.exclusive { Receiver.Exclusive } else { Receiver.Shared },
+        _ => Receiver.Value,
+    }
+    Ok(Some(CallShape {
+        function: shape.function,
+        receiver,
+        call: shape.call,
+        captures: shape.captures.len,
+    }))
+}
