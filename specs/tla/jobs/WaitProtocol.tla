@@ -3,17 +3,20 @@
 (* jobs while they hold one of Budget running slots; a job's body is a      *)
 (* sequence of steps (spawn a child, wait for a job); a waiter runs the     *)
 (* job it waits for when that is queued, else a queued job of that job's    *)
-(* subtree, else reports a cycle when the chain of sleeping threads leads   *)
+(* subtree (a promise's: the subtree of the job computing it), else      *)
+(* reports a cycle when the chain of sleeping threads leads   *)
 (* back to it, else gives its slot back and sleeps until the job is done.   *)
 (* Each action is one hold of the pool's lock.                              *)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Threads, Jobs, Budget, Roots, Body, Parent, None
+CONSTANTS Threads, Jobs, Promises, Budget, Roots, Body, Parent, None
 
 \* A job's ancestors through its spawning parents.
 RECURSIVE Ancestors(_)
 Ancestors(j) == IF Parent[j] = None THEN {} ELSE {Parent[j]} \cup Ancestors(Parent[j])
 Subtree(p) == {q \in Jobs : p \in Ancestors(q)}
+\* A promise's waiters help with the subtree of the job that made it (its parent).
+HelpRoot(p) == IF p \in Promises THEN Parent[p] ELSE p
 
 VARIABLES js, pc, owner, stack, ts, on, free, cycles
 
@@ -66,6 +69,27 @@ Finish(t) ==
     /\ free' = IF Len(stack[t]) = 1 THEN free + 1 ELSE free
     /\ UNCHANGED <<pc, cycles>>
 
+\* `Job.promise`: the promise is running from the start, owned by the thread of the job making it.
+MakePromise(t) ==
+    LET j == Top(t) IN
+    /\ ts[t] = "run" /\ pc[j] <= Len(Body[j]) /\ Body[j][pc[j]][1] = "promise"
+    /\ js' = [js EXCEPT ![Body[j][pc[j]][2]] = "running"]
+    /\ owner' = [owner EXCEPT ![Body[j][pc[j]][2]] = t]
+    /\ pc' = [pc EXCEPT ![j] = pc[j] + 1]
+    /\ UNCHANGED <<stack, ts, on, free, cycles>>
+
+\* `Promise.fulfil` (`Core.settle`): done, its sleepers become ready.
+Fulfil(t) ==
+    LET j == Top(t)
+        p == Body[j][pc[j]][2] IN
+    /\ ts[t] = "run" /\ pc[j] <= Len(Body[j]) /\ Body[j][pc[j]][1] = "fulfil"
+    /\ js' = [js EXCEPT ![p] = "done"]
+    /\ owner' = [owner EXCEPT ![p] = None]
+    /\ on' = [u \in Threads |-> IF on[u] = p THEN None ELSE on[u]]
+    /\ ts' = [u \in Threads |-> IF on[u] = p THEN "ready" ELSE ts[u]]
+    /\ pc' = [pc EXCEPT ![j] = pc[j] + 1]
+    /\ UNCHANGED <<stack, free, cycles>>
+
 Spawn(t) ==
     LET j == Top(t) IN
     /\ ts[t] = "run" /\ pc[j] <= Len(Body[j]) /\ Body[j][pc[j]][1] = "spawn"
@@ -101,7 +125,7 @@ WaitRun(t) ==
     /\ Waiting(t) /\ js[Target(t)] = "queued"
     /\ RunInline(t, Target(t))
 
-Helpable(t) == {q \in Subtree(Target(t)) : js[q] = "queued"}
+Helpable(t) == {q \in Subtree(HelpRoot(Target(t))) : js[q] = "queued" /\ q \notin Promises}
 
 WaitHelp(t) ==
     /\ Waiting(t) /\ js[Target(t)] = "running"
@@ -127,7 +151,7 @@ Ended == AllDone /\ \A t \in Threads : ts[t] = "idle"
 
 Next ==
     \/ \E t \in Threads :
-        \/ Grab(t) \/ Resume(t) \/ Finish(t) \/ Spawn(t)
+        \/ Grab(t) \/ Resume(t) \/ Finish(t) \/ Spawn(t) \/ MakePromise(t) \/ Fulfil(t)
         \/ WaitDone(t) \/ WaitRun(t) \/ WaitHelp(t) \/ WaitCycle(t) \/ WaitSleep(t)
     \/ (Ended /\ UNCHANGED vars)
 
@@ -138,7 +162,7 @@ SlotBudget == free >= 0 /\ free + Cardinality(Running) = Budget
 \* A sleeper holds no slot and waits for a job that is not done.
 SleepersWait == \A t \in Threads : ts[t] = "sleep" => on[t] # None /\ js[on[t]] # "done"
 \* A job runs on exactly the thread that owns it.
-OwnedOnce == \A j \in Jobs : js[j] = "running" <=> \E t \in Threads : j \in {stack[t][i] : i \in 1..Len(stack[t])}
+OwnedOnce == \A j \in Jobs \ Promises : js[j] = "running" <=> \E t \in Threads : j \in {stack[t][i] : i \in 1..Len(stack[t])}
 NoCycle == cycles = {}
 EventuallyEnded == <>Ended
 ==========================================================================
