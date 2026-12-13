@@ -20,9 +20,9 @@ SRC = os.path.join(os.path.dirname(HERE), "src")
 
 # Directories (below charmc2/src, '/'-separated) whose files may use `unsafe`; a subdirectory is included.
 ALLOWED = ("base", "jobs")
-# Files outside them that still use `unsafe`: empty except while a named lane moving the file onto `base.store` is
-# in flight (here: the types lane).  A test fails when an entry no longer offends, so that it is deleted.
-PENDING = ("types/pool.charmi",)
+# Files outside them that still use `unsafe` while they move onto `base.store`.  A test fails when an entry no
+# longer offends, so that it is deleted.
+PENDING: tuple[str, ...] = ()
 
 UNSAFE = re.compile(r"\bunsafe\s*(?:\{|fn\b)")
 # A string literal (with its escapes), a character literal, or a line comment: removed before the search.
