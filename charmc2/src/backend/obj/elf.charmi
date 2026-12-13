@@ -1,0 +1,622 @@
+// backend.obj.elf: the ELF relocatable object writer (64-bit, little-endian).
+//
+// Exports, each imported by name (`import backend.obj.elf.write_elf`): `write_elf`, `elf_type_of`.
+//
+// Layout, in file order: the ELF header; each section of the builder in `SectionKind` order (a
+// zero-fill one takes no bytes); `.note.GNU-stack`, empty, so that the stack is not executable;
+// one `.rela` section per section with relocations; `.symtab`, `.strtab`, `.shstrtab`; the section
+// header table.  Symbols: the null symbol, one section symbol per section, the local symbols, then
+// the global and weak ones, each group in the order added.  Nothing depends on the time, the host
+// or a path.  Structures and numbers are those of the System V gABI, chapter 4 ("Object Files"),
+// and the processor supplements: System V AMD64 psABI 4.4 (relocations), ELF for the Arm 64-bit
+// Architecture (AAELF64) 5.7.
+
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.RelocTo
+import backend.obj.bytes.Out
+import backend.obj.bytes.align_up
+import backend.obj.kinds.Binding
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.SECTION_COUNT
+import backend.obj.kinds.SECTION_KINDS
+import backend.obj.kinds.SectionKind
+import backend.obj.kinds.SymbolKind
+import base.ctx.Ctx
+import base.stop.Stop
+import targets.arch.Arch
+import targets.target.Target
+
+// gABI 4.1 (data representation) and 4.2 (the ELF header).
+pub(package) const EHDR_SIZE: u64 = 64
+pub(package) const SHDR_SIZE: u64 = 64
+pub(package) const SYM_SIZE: u64 = 24
+pub(package) const RELA_SIZE: u64 = 24
+pub(package) const ELFCLASS64: u8 = 2
+pub(package) const ELFDATA2LSB: u8 = 1
+pub(package) const EV_CURRENT: u8 = 1
+pub(package) const ET_REL: u16 = 1
+pub(package) const EM_X86_64: u16 = 62
+pub(package) const EM_AARCH64: u16 = 183
+
+// gABI 4.3 (sections): types and flags.
+pub(package) const SHT_PROGBITS: u32 = 1
+pub(package) const SHT_SYMTAB: u32 = 2
+pub(package) const SHT_STRTAB: u32 = 3
+pub(package) const SHT_RELA: u32 = 4
+pub(package) const SHT_NOBITS: u32 = 8
+// psABI AMD64 4.2.2: `.eh_frame`'s type on x86-64.
+pub(package) const SHT_X86_64_UNWIND: u32 = 0x7000_0001
+pub(package) const SHF_WRITE: u64 = 0x1
+pub(package) const SHF_ALLOC: u64 = 0x2
+pub(package) const SHF_EXECINSTR: u64 = 0x4
+pub(package) const SHF_MERGE: u64 = 0x10
+pub(package) const SHF_STRINGS: u64 = 0x20
+pub(package) const SHF_INFO_LINK: u64 = 0x40
+pub(package) const SHF_TLS: u64 = 0x400
+
+// gABI 4.4 (symbol table): bindings and types.
+pub(package) const STB_LOCAL: u8 = 0
+pub(package) const STB_GLOBAL: u8 = 1
+pub(package) const STB_WEAK: u8 = 2
+pub(package) const STT_NOTYPE: u8 = 0
+pub(package) const STT_OBJECT: u8 = 1
+pub(package) const STT_FUNC: u8 = 2
+pub(package) const STT_SECTION: u8 = 3
+pub(package) const STT_FILE: u8 = 4
+pub(package) const STT_TLS: u8 = 6
+
+/// The name of the empty section that marks the stack not executable.
+pub(package) const STACK_NOTE: []u8 = ".note.GNU-stack"
+
+// The sections after the builder's: the stack note, then the relocations, then the tables.
+const TABLE_SECTIONS: u32 = 3
+
+/// The ELF relocation type of `kind` on `arch`; `None` for a kind ELF does not express there.
+/// `site` is the section's bytes and `offset` the field's, read to tell a `mov` with a REX prefix
+/// from other GOT loads (psABI AMD64 B.2, the relaxable `GOTPCRELX` forms).
+pub fn elf_type_of(arch: Arch, kind: RelocKind, site: []u8, offset: u64) ?u32 {
+    match arch {
+        .X86_64 => x86_type(kind, site, offset),
+        .Aarch64 => a64_type(kind),
+        .Wasm32 => None,
+    }
+}
+
+// psABI AMD64 4.4.1, table 4.9.
+fn x86_type(kind: RelocKind, site: []u8, offset: u64) ?u32 {
+    match kind {
+        .Abs64 => Some(1),  // R_X86_64_64
+        .Pc32 => Some(2),  // R_X86_64_PC32
+        .X86Call32 => Some(4),  // R_X86_64_PLT32
+        .Abs32 => Some(10),  // R_X86_64_32
+        .X86TpOff32 => Some(23),  // R_X86_64_TPOFF32
+        .X86GotLoad32 => Some(if has_rex_prefix(site, offset) { 42 } else { 41 }),  // REX_GOTPCRELX, GOTPCRELX
+        .X86Tlv32 => None,
+        .A64Call26 | .A64Jump26 | .A64Page21 | .A64AddLo12 | .A64Ldst8Lo12 => None,
+        .A64Ldst16Lo12 | .A64Ldst32Lo12 | .A64Ldst64Lo12 | .A64Ldst128Lo12 => None,
+        .A64GotPage21 | .A64GotLo12 | .A64TpOffHi12 | .A64TpOffLo12 => None,
+        .A64TlvPage21 | .A64TlvLo12 => None,
+    }
+}
+
+// The instruction around a 32-bit displacement at `offset` starts with a REX prefix: the
+// displacement follows the prefix, the opcode and the ModRM byte.
+fn has_rex_prefix(site: []u8, offset: u64) bool {
+    if offset < 3 { return false }
+    let prefix = site.get(offset as usize - 3) ?? return false
+    *prefix & 0xf0 == 0x40
+}
+
+// AAELF64 5.7, tables 5.9 (data), 5.10 to 5.13 (instructions), 5.15 (GOT), 5.18 (local exec).
+fn a64_type(kind: RelocKind) ?u32 {
+    match kind {
+        .Abs64 => Some(257),  // R_AARCH64_ABS64
+        .Abs32 => Some(258),  // R_AARCH64_ABS32
+        .Pc32 => Some(261),  // R_AARCH64_PREL32
+        .A64Page21 => Some(275),  // R_AARCH64_ADR_PREL_PG_HI21
+        .A64AddLo12 => Some(277),  // R_AARCH64_ADD_ABS_LO12_NC
+        .A64Ldst8Lo12 => Some(278),  // R_AARCH64_LDST8_ABS_LO12_NC
+        .A64Jump26 => Some(282),  // R_AARCH64_JUMP26
+        .A64Call26 => Some(283),  // R_AARCH64_CALL26
+        .A64Ldst16Lo12 => Some(284),  // R_AARCH64_LDST16_ABS_LO12_NC
+        .A64Ldst32Lo12 => Some(285),  // R_AARCH64_LDST32_ABS_LO12_NC
+        .A64Ldst64Lo12 => Some(286),  // R_AARCH64_LDST64_ABS_LO12_NC
+        .A64Ldst128Lo12 => Some(299),  // R_AARCH64_LDST128_ABS_LO12_NC
+        .A64GotPage21 => Some(311),  // R_AARCH64_ADR_GOT_PAGE
+        .A64GotLo12 => Some(312),  // R_AARCH64_LD64_GOT_LO12_NC
+        .A64TpOffHi12 => Some(549),  // R_AARCH64_TLSLE_ADD_TPREL_HI12
+        .A64TpOffLo12 => Some(551),  // R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
+        .X86Call32 | .X86GotLoad32 | .X86TpOff32 | .X86Tlv32 => None,
+        .A64TlvPage21 | .A64TlvLo12 => None,
+    }
+}
+
+/// The `sh_type` of a builder section on `arch`.
+pub(package) fn section_type(kind: SectionKind, arch: Arch) u32 {
+    if kind.is_zero_fill() { return SHT_NOBITS }
+    if kind == .EhFrame and arch == .X86_64 { return SHT_X86_64_UNWIND }
+    SHT_PROGBITS
+}
+
+/// The `sh_flags` of a builder section.
+pub(package) fn section_flags(kind: SectionKind) u64 {
+    match kind {
+        .Code => SHF_ALLOC | SHF_EXECINSTR,
+        .ReadOnly | .EhFrame => SHF_ALLOC,
+        .Relro | .Data | .Zero => SHF_ALLOC | SHF_WRITE,
+        .ThreadData | .ThreadZero => SHF_ALLOC | SHF_WRITE | SHF_TLS,
+        .DebugStr | .DebugLineStr => SHF_MERGE | SHF_STRINGS,
+        .DebugAbbrev | .DebugInfo | .DebugLine | .DebugAranges | .DebugRnglists => 0,
+        .DebugLoclists | .DebugStrOffsets | .DebugAddr => 0,
+    }
+}
+
+// Where everything goes: section numbers and file offsets.
+const Layout = struct {
+    // Per builder section: its section number (0 when absent) and file offset.
+    number: [SECTION_COUNT]u32,
+    offset: [SECTION_COUNT]u64,
+    // Per builder section with relocations: the `.rela` section's number and offset.
+    rela_number: [SECTION_COUNT]u32,
+    rela_offset: [SECTION_COUNT]u64,
+    content_sections: u32,
+    note_number: u32,
+    note_offset: u64,
+    symtab_number: u32,
+    symtab_offset: u64,
+    symbol_count: u64,
+    // The index of the first symbol that is not local (`sh_info` of `.symtab`).
+    first_global: u32,
+    strtab_offset: u64,
+    strtab_size: u64,
+    shstrtab_offset: u64,
+    shstrtab_size: u64,
+    shdr_offset: u64,
+    section_total: u32,
+    total: u64,
+
+    fn plan(ctx: &Ctx, b: &ObjectBuilder, shstrtab_size: u64) Stop!Layout {
+        var l = Layout {
+            number: [0u32] ** SECTION_COUNT,
+            offset: [0u64] ** SECTION_COUNT,
+            rela_number: [0u32] ** SECTION_COUNT,
+            rela_offset: [0u64] ** SECTION_COUNT,
+            content_sections: b.section_count(),
+            note_number: b.section_count() + 1,
+            note_offset: 0,
+            symtab_number: 0,
+            symtab_offset: 0,
+            symbol_count: 0,
+            first_global: 0,
+            strtab_offset: 0,
+            strtab_size: 1,
+            shstrtab_offset: 0,
+            shstrtab_size,
+            shdr_offset: 0,
+            section_total: 0,
+            total: 0,
+        }
+        var at = l.place_contents(ctx, b)?
+        l.note_offset = at
+        at = l.place_relas(ctx, b, at)?
+        l.place_tables(ctx, b, at)?
+        Ok(l)
+    }
+
+    fn place_contents(self: &mut Layout, ctx: &Ctx, b: &ObjectBuilder) Stop!u64 {
+        var at = EHDR_SIZE
+        var number: u32 = 1
+        for kind in SECTION_KINDS {
+            if not b.has_section(kind) { continue }
+            let i = kind.index()
+            at = align_up(at, b.section_align(kind))
+                ?? return Err(ctx.bug("an object over 2^64 bytes"))
+            self.number[i] = number
+            self.offset[i] = at
+            number += 1
+            if not kind.is_zero_fill() { at = grown(ctx, at, b.section_size(kind))? }
+        }
+        Ok(at)
+    }
+
+    fn place_relas(self: &mut Layout, ctx: &Ctx, b: &ObjectBuilder, start: u64) Stop!u64 {
+        var at = align_up(start, 8) ?? return Err(ctx.bug("an object over 2^64 bytes"))
+        var number = self.note_number + 1
+        for kind in SECTION_KINDS {
+            let count = b.reloc_count(kind)
+            if count == 0 { continue }
+            let i = kind.index()
+            self.rela_number[i] = number
+            self.rela_offset[i] = at
+            number += 1
+            at = grown(ctx, at, count as u64 * RELA_SIZE)?
+        }
+        self.symtab_number = number
+        Ok(at)
+    }
+
+    fn place_tables(self: &mut Layout, ctx: &Ctx, b: &ObjectBuilder, start: u64) Stop!void {
+        self.symbol_count = 1 + self.content_sections as u64 + b.symbols().len as u64
+        var locals: u64 = 1 + self.content_sections as u64
+        for sym in b.symbols() {
+            if sym.binding == .Local { locals += 1 }
+            self.strtab_size = grown(ctx, self.strtab_size, b.name(&sym).len as u64 + 1)?
+        }
+        self.first_global = u32.try_from(locals) ?? return Err(ctx.bug("more than 2^32 symbols"))
+        self.symtab_offset = align_up(start, 8) ?? return Err(ctx.bug("an object over 2^64 bytes"))
+        self.strtab_offset = grown(ctx, self.symtab_offset, self.symbol_count * SYM_SIZE)?
+        self.shstrtab_offset = grown(ctx, self.strtab_offset, self.strtab_size)?
+        let tables_end = grown(ctx, self.shstrtab_offset, self.shstrtab_size)?
+        self.shdr_offset = align_up(tables_end, 8)
+            ?? return Err(ctx.bug("an object over 2^64 bytes"))
+        self.section_total = self.symtab_number + TABLE_SECTIONS
+        self.total = grown(ctx, self.shdr_offset, self.section_total as u64 * SHDR_SIZE)?
+        Ok()
+    }
+}
+
+fn grown(ctx: &Ctx, at: u64, size: u64) Stop!u64 {
+    Ok(at.checked_add(size) ?? return Err(ctx.bug("an object over 2^64 bytes")))
+}
+
+/// Writes `b` as an ELF relocatable object for `target` (x86-64 or AArch64 Linux), allocated once
+/// from `alloc` at its final size.  A relocation kind ELF cannot express on the target, a
+/// relocated field that is not zero or a target of another format is a `Bug`.
+pub fn write_elf(ctx: &Ctx, alloc: Allocator, b: &ObjectBuilder, target: &Target) Stop!List(u8) {
+    if target.object_format() != .Elf {
+        return Err(ctx.bug("an ELF object for a target of another format"))
+    }
+    let machine = match target.arch {
+        .X86_64 => EM_X86_64,
+        .Aarch64 => EM_AARCH64,
+        .Wasm32 => return Err(ctx.bug("an ELF object for WebAssembly")),
+    }
+    b.check_relocs(ctx, target.arch)?
+    defer var shstrtab = section_names(ctx, b)?
+    let l = Layout.plan(ctx, b, shstrtab.names.len() as u64)?
+    var out = Out.init(alloc, l.total)?
+    match write_all(ctx, &mut out, b, target.arch, machine, &l, &shstrtab) {
+        Ok(_) => out.finish(ctx),
+        Err(stop) => {
+            out.discard()
+            Err(stop)
+        },
+    }
+}
+
+fn write_all(
+    ctx: &Ctx,
+    out: &mut Out,
+    b: &ObjectBuilder,
+    arch: Arch,
+    machine: u16,
+    l: &Layout,
+    shstrtab: &SectionNames,
+) Stop!void {
+    write_header(out, machine, l)?
+    write_contents(ctx, out, b, l)?
+    write_relas(ctx, out, b, arch, l)?
+    out.pad_to(ctx, l.symtab_offset)?
+    write_symbols(ctx, out, b, l)?
+    write_strings(out, b)?
+    out.put_bytes(shstrtab.names.as_slice())?
+    out.pad_to(ctx, l.shdr_offset)?
+    write_section_headers(ctx, out, b, arch, l, shstrtab)
+}
+
+// gABI 4.2: `Elf64_Ehdr`.
+fn write_header(out: &mut Out, machine: u16, l: &Layout) Stop!void {
+    out.put_bytes(&[0x7fu8, b'E', b'L', b'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT])?
+    out.zeros(9)?  // OS ABI (System V), ABI version, padding
+    out.put_u16(ET_REL)?
+    out.put_u16(machine)?
+    out.put_u32(EV_CURRENT as u32)?
+    out.put_u64(0)?  // e_entry
+    out.put_u64(0)?  // e_phoff
+    out.put_u64(l.shdr_offset)?
+    out.put_u32(0)?  // e_flags
+    out.put_u16(EHDR_SIZE.truncate(u16))?
+    out.put_u16(0)?  // e_phentsize
+    out.put_u16(0)?  // e_phnum
+    out.put_u16(SHDR_SIZE.truncate(u16))?
+    out.put_u16(l.section_total.truncate(u16))?
+    out.put_u16((l.section_total - 1).truncate(u16))  // `.shstrtab` is the last section
+}
+
+fn write_contents(ctx: &Ctx, out: &mut Out, b: &ObjectBuilder, l: &Layout) Stop!void {
+    for kind in SECTION_KINDS {
+        if not b.has_section(kind) or kind.is_zero_fill() { continue }
+        out.pad_to(ctx, l.offset[kind.index()])?
+        out.put_bytes(b.bytes(kind))?
+    }
+    Ok()
+}
+
+// gABI 4.5: `Elf64_Rela`, the symbol index in the high half of `r_info`.
+fn write_relas(ctx: &Ctx, out: &mut Out, b: &ObjectBuilder, arch: Arch, l: &Layout) Stop!void {
+    for kind in SECTION_KINDS {
+        if b.reloc_count(kind) == 0 { continue }
+        out.pad_to(ctx, l.rela_offset[kind.index()])?
+        for r in b.relocs() {
+            if r.section != kind { continue }
+            let typ = elf_type_of(arch, r.kind, b.bytes(kind), r.offset)
+                ?? return Err(ctx.bug("a relocation kind ELF cannot express on this architecture"))
+            let sym = symbol_number(ctx, b, l, r.to)?
+            out.put_u64(r.offset)?
+            out.put_u64((sym as u64) << 32 | typ as u64)?
+            out.put_i64(r.addend)?
+        }
+    }
+    Ok()
+}
+
+// The `.symtab` index of a relocation's target.
+fn symbol_number(ctx: &Ctx, b: &ObjectBuilder, l: &Layout, to: RelocTo) Stop!u32 {
+    match to {
+        .Section(kind) => Ok(section_symbol(l, kind)),
+        .Symbol(id) => {
+            let want = id.raw() as usize
+            let syms = b.symbols()
+            let target = syms.get(want) ?? return Err(ctx.bug("a symbol id of another object"))
+            var number: u32 = if target.binding == .Local {
+                1 + l.content_sections
+            } else {
+                l.first_global
+            }
+            for (i, sym) in syms.enumerate() {
+                if i == want { break }
+                if (sym.binding == .Local) == (target.binding == .Local) { number += 1 }
+            }
+            Ok(number)
+        },
+    }
+}
+
+// The section symbol of a builder section: the null symbol, then one per section in order.
+fn section_symbol(l: &Layout, kind: SectionKind) u32 { l.number[kind.index()] }
+
+// gABI 4.4: `Elf64_Sym`.  The names are laid out in `.strtab` in the same order.
+fn write_symbols(ctx: &Ctx, out: &mut Out, b: &ObjectBuilder, l: &Layout) Stop!void {
+    out.zeros(SYM_SIZE)?
+    for kind in SECTION_KINDS {
+        if not b.has_section(kind) { continue }
+        put_symbol(
+            out,
+            0,
+            STB_LOCAL << 4 | STT_SECTION,
+            l.number[kind.index()].truncate(u16),
+            0,
+            0,
+        )?
+    }
+    var name_at: u64 = 1
+    for local in [true, false] {
+        for sym in b.symbols() {
+            if (sym.binding == .Local) != local { continue }
+            let strx = u32.try_from(name_at) ?? return Err(ctx.bug("a string table over 4 GiB"))
+            let (shndx, value) = match sym.place {
+                Some(p) => (l.number[p.section.index()].truncate(u16), p.offset),
+                None => (0u16, 0u64),
+            }
+            put_symbol(
+                out,
+                strx,
+                binding_of(sym.binding) << 4 | type_of(sym.kind),
+                shndx,
+                value,
+                sym.size,
+            )?
+            name_at += b.name(&sym).len as u64 + 1
+        }
+    }
+    Ok()
+}
+
+fn put_symbol(out: &mut Out, name: u32, info: u8, shndx: u16, value: u64, size: u64) Stop!void {
+    out.put_u32(name)?
+    out.put_u8(info)?
+    out.put_u8(0)?  // st_other: default visibility
+    out.put_u16(shndx)?
+    out.put_u64(value)?
+    out.put_u64(size)
+}
+
+/// The ELF binding of a builder binding.
+pub(package) fn binding_of(binding: Binding) u8 {
+    match binding {
+        .Local => STB_LOCAL,
+        .Global => STB_GLOBAL,
+        .Weak => STB_WEAK,
+    }
+}
+
+/// The ELF symbol type of a builder symbol kind.
+pub(package) fn type_of(kind: SymbolKind) u8 {
+    match kind {
+        .Untyped => STT_NOTYPE,
+        .Function => STT_FUNC,
+        .Object => STT_OBJECT,
+        .ThreadLocal => STT_TLS,
+    }
+}
+
+fn write_strings(out: &mut Out, b: &ObjectBuilder) Stop!void {
+    out.put_u8(0)?
+    for local in [true, false] {
+        for sym in b.symbols() {
+            if (sym.binding == .Local) != local { continue }
+            out.put_bytes(b.name(&sym))?
+            out.put_u8(0)?
+        }
+    }
+    Ok()
+}
+
+// `.shstrtab` and where each section's name starts in it.
+const SectionNames = linear struct {
+    names: List(u8),
+    content: [SECTION_COUNT]u32,
+    rela: [SECTION_COUNT]u32,
+    note: u32,
+    symtab: u32,
+    strtab: u32,
+    shstrtab: u32,
+
+    fn deinit(self: SectionNames) void {
+        let SectionNames {
+            names,
+            content: _,
+            rela: _,
+            note: _,
+            symtab: _,
+            strtab: _,
+            shstrtab: _,
+        } = self
+        names.deinit()
+    }
+
+    // Appends `parts` and a NUL; the offset of the name.
+    fn add(self: &mut SectionNames, ctx: &Ctx, prefix: []u8, name: []u8) Stop!u32 {
+        let at = u32.try_from(self.names.len()) ?? return Err(ctx.bug("section names over 4 GiB"))
+        self.names.extend_from_slice(prefix)?
+        self.names.extend_from_slice(name)?
+        self.names.push(0)?
+        Ok(at)
+    }
+}
+
+fn section_names(ctx: &Ctx, b: &ObjectBuilder) Stop!SectionNames {
+    var s = SectionNames {
+        names: List(u8).init(ctx.alloc()),
+        content: [0u32] ** SECTION_COUNT,
+        rela: [0u32] ** SECTION_COUNT,
+        note: 0,
+        symtab: 0,
+        strtab: 0,
+        shstrtab: 0,
+    }
+    errdefer s.deinit()
+    s.names.push(0)?
+    for kind in SECTION_KINDS {
+        if b.has_section(kind) { s.content[kind.index()] = s.add(ctx, "", kind.elf_name())? }
+    }
+    s.note = s.add(ctx, "", STACK_NOTE)?
+    for kind in SECTION_KINDS {
+        if b.reloc_count(kind) > 0 { s.rela[kind.index()] = s.add(ctx, ".rela", kind.elf_name())? }
+    }
+    s.symtab = s.add(ctx, "", ".symtab")?
+    s.strtab = s.add(ctx, "", ".strtab")?
+    s.shstrtab = s.add(ctx, "", ".shstrtab")?
+    Ok(s)
+}
+
+// gABI 4.3: `Elf64_Shdr`, one per section in number order.
+const Shdr = struct {
+    name: u32,
+    typ: u32,
+    flags: u64 = 0,
+    offset: u64,
+    size: u64,
+    link: u32 = 0,
+    info: u32 = 0,
+    align: u64,
+    entsize: u64 = 0,
+}
+
+fn put_shdr(out: &mut Out, h: Shdr) Stop!void {
+    out.put_u32(h.name)?
+    out.put_u32(h.typ)?
+    out.put_u64(h.flags)?
+    out.put_u64(0)?  // sh_addr: not loaded
+    out.put_u64(h.offset)?
+    out.put_u64(h.size)?
+    out.put_u32(h.link)?
+    out.put_u32(h.info)?
+    out.put_u64(h.align)?
+    out.put_u64(h.entsize)
+}
+
+fn write_section_headers(
+    ctx: &Ctx,
+    out: &mut Out,
+    b: &ObjectBuilder,
+    arch: Arch,
+    l: &Layout,
+    names: &SectionNames,
+) Stop!void {
+    out.zeros(SHDR_SIZE)?
+    for kind in SECTION_KINDS {
+        if not b.has_section(kind) { continue }
+        let i = kind.index()
+        put_shdr(out, Shdr {
+            name: names.content[i],
+            typ: section_type(kind, arch),
+            flags: section_flags(kind),
+            offset: l.offset[i],
+            size: b.section_size(kind),
+            align: b.section_align(kind),
+            entsize: if kind.is_strings() { 1 } else { 0 },
+        })?
+    }
+    put_shdr(out, Shdr {
+        name: names.note,
+        typ: SHT_PROGBITS,
+        offset: l.note_offset,
+        size: 0,
+        align: 1
+    })?
+    write_rela_headers(out, b, l, names)?
+    write_table_headers(out, l, names)
+}
+
+fn write_rela_headers(
+    out: &mut Out,
+    b: &ObjectBuilder,
+    l: &Layout,
+    names: &SectionNames,
+) Stop!void {
+    for kind in SECTION_KINDS {
+        let count = b.reloc_count(kind)
+        if count == 0 { continue }
+        let i = kind.index()
+        put_shdr(out, Shdr {
+            name: names.rela[i],
+            typ: SHT_RELA,
+            flags: SHF_INFO_LINK,
+            offset: l.rela_offset[i],
+            size: count as u64 * RELA_SIZE,
+            link: l.symtab_number,
+            info: l.number[i],
+            align: 8,
+            entsize: RELA_SIZE,
+        })?
+    }
+    Ok()
+}
+
+fn write_table_headers(out: &mut Out, l: &Layout, names: &SectionNames) Stop!void {
+    put_shdr(out, Shdr {
+        name: names.symtab,
+        typ: SHT_SYMTAB,
+        offset: l.symtab_offset,
+        size: l.symbol_count * SYM_SIZE,
+        link: l.symtab_number + 1,
+        info: l.first_global,
+        align: 8,
+        entsize: SYM_SIZE,
+    })?
+    put_shdr(out, Shdr {
+        name: names.strtab,
+        typ: SHT_STRTAB,
+        offset: l.strtab_offset,
+        size: l.strtab_size,
+        align: 1
+    })?
+    put_shdr(out, Shdr {
+        name: names.shstrtab,
+        typ: SHT_STRTAB,
+        offset: l.shstrtab_offset,
+        size: l.shstrtab_size,
+        align: 1,
+    })
+}

@@ -1,0 +1,290 @@
+// backend.obj.samples: hand-built objects that the tests write, read back, dump and link.
+//
+// Exports, each imported by name (`import backend.obj.samples.sample`): `sample`, `Sample`,
+// `SAMPLES`, `EXIT_STATUS`.
+//
+// Every sample defines `main`, which returns `EXIT_STATUS`, and uses every relocation kind its
+// format and architecture can express, against defined, undefined, local and section targets.
+
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.Place
+import backend.obj.builder.RelocAt
+import backend.obj.builder.RelocTo
+import backend.obj.builder.SymbolDef
+import backend.obj.builder.SymbolId
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.SectionKind
+import backend.obj.kinds.SymbolKind
+import base.ctx.Ctx
+import base.stop.Stop
+import std.math
+import targets.arch.Platform
+
+/// What every sample's `main` returns.
+pub const EXIT_STATUS: u8 = 42
+
+/// A sample object.
+pub const Sample = enum {
+    /// x86-64 Linux, every ELF relocation kind of x86-64.
+    X86Elf,
+    /// AArch64 Linux, every ELF relocation kind of AArch64.
+    A64Elf,
+    /// AArch64 macOS, every Mach-O relocation kind of arm64.
+    A64MachO,
+
+    /// The platform the sample is built for.
+    pub fn platform(self: &Sample) Platform {
+        match *self {
+            .X86Elf => .X86_64Linux,
+            .A64Elf => .Aarch64Linux,
+            .A64MachO => .Aarch64Macos,
+        }
+    }
+
+    /// The sample's name in fixture file names.
+    pub fn name(self: &Sample) []u8 {
+        match *self {
+            .X86Elf => "x86_64_elf",
+            .A64Elf => "aarch64_elf",
+            .A64MachO => "aarch64_macho",
+        }
+    }
+}
+
+/// Every sample.
+pub const SAMPLES: [3]Sample = [.X86Elf, .A64Elf, .A64MachO]
+
+/// Builds `which` into the empty builder `b`.
+pub fn sample(ctx: &Ctx, b: &mut ObjectBuilder, which: Sample) Stop!void {
+    let common = data_part(ctx, b)?
+    match which {
+        .X86Elf => x86_code(ctx, b, &common),
+        .A64Elf => a64_code(ctx, b, &common, false),
+        .A64MachO => a64_code(ctx, b, &common, true),
+    }
+}
+
+// The symbols the code refers to.
+const Common = struct {
+    counter: SymbolId,
+    slot: SymbolId,
+    tls: SymbolId,
+    puts: SymbolId,
+}
+
+// Data, read-only data, zero-fill and thread-local sections, and DWARF strings referenced from
+// `.debug_info`: the same on every target.
+fn data_part(ctx: &Ctx, b: &mut ObjectBuilder) Stop!Common {
+    let greeting = b.append(ctx, .ReadOnly, "hello\0", 1)?
+    let hello = b.add_symbol(ctx, SymbolDef {
+        name: "greeting",
+        place: Some(Place { section: .ReadOnly, offset: greeting }),
+        size: 6,
+        binding: .Local,
+        kind: .Object,
+    })?
+    let slot_at = b.append(ctx, .Relro, &([0u8] ** 8), 8)?
+    b.add_reloc(ctx, .Relro, RelocAt { offset: slot_at, kind: .Abs64, to: .Symbol(hello) })?
+    let slot = defined(ctx, b, "slot", .Relro, slot_at, 8, .Object)?
+    let counter_at = b.append(ctx, .Data, &[7u8, 0, 0, 0], 4)?
+    let counter = defined(ctx, b, "counter", .Data, counter_at, 4, .Object)?
+    let zero_at = b.reserve(ctx, .Zero, 64, 16)?
+    _ = defined(ctx, b, "buffer", .Zero, zero_at, 64, .Object)?
+    let tdata_at = b.append(ctx, .ThreadData, &[1u8, 0, 0, 0, 0, 0, 0, 0], 8)?
+    let tls = defined(ctx, b, "tls_value", .ThreadData, tdata_at, 8, .ThreadLocal)?
+    let tbss_at = b.reserve(ctx, .ThreadZero, 16, 8)?
+    _ = defined(ctx, b, "tls_zero", .ThreadZero, tbss_at, 16, .ThreadLocal)?
+    let weak = b.add_symbol(ctx, SymbolDef { name: "maybe_missing", binding: .Weak })?
+    let weak_at = b.append(ctx, .Data, &([0u8] ** 8), 8)?
+    b.add_reloc(ctx, .Data, RelocAt { offset: weak_at, kind: .Abs64, to: .Symbol(weak) })?
+    debug_part(ctx, b)?
+    let puts = b.add_symbol(ctx, SymbolDef { name: "puts", kind: .Function })?
+    Ok(Common { counter, slot, tls, puts })
+}
+
+fn debug_part(ctx: &Ctx, b: &mut ObjectBuilder) Stop!void {
+    _ = b.append(ctx, .DebugStr, "charmi\0main\0", 1)?
+    let info = b.append(ctx, .DebugInfo, &([0u8] ** 8), 1)?
+    b.add_reloc(ctx, .DebugInfo, RelocAt {
+        offset: info,
+        kind: .Abs32,
+        to: .Section(.DebugStr),
+        addend: 7
+    })?
+    Ok()
+}
+
+fn defined(
+    ctx: &Ctx,
+    b: &mut ObjectBuilder,
+    name: []u8,
+    section: SectionKind,
+    offset: u64,
+    size: u64,
+    kind: SymbolKind,
+) Stop!SymbolId {
+    b.add_symbol(ctx, SymbolDef { name, place: Some(Place { section, offset }), size, kind })
+}
+
+// One instruction (or data field) with a relocation at `field` bytes into it.
+const Site = struct {
+    bytes: []u8,
+    field: u64,
+    kind: RelocKind,
+    to: RelocTo,
+    addend: i64 = 0,
+}
+
+fn emit(ctx: &Ctx, b: &mut ObjectBuilder, sites: []Site) Stop!void {
+    for site in sites {
+        let at = b.append(ctx, .Code, site.bytes, 1)?
+        b.add_reloc(ctx, .Code, RelocAt {
+            offset: at + site.field,
+            kind: site.kind,
+            to: site.to,
+            addend: site.addend
+        })?
+    }
+    Ok()
+}
+
+// `main` (mov eax, 42; ret), then a local function that uses every x86-64 ELF kind.
+fn x86_code(ctx: &Ctx, b: &mut ObjectBuilder, c: &Common) Stop!void {
+    let main_at = b.append(ctx, .Code, &[0xb8u8, EXIT_STATUS, 0, 0, 0, 0xc3], 16)?
+    _ = defined(ctx, b, "main", .Code, main_at, 6, .Function)?
+    let helper_at = b.section_size(.Code)
+    emit(ctx, b, &[
+        // call puts
+        Site {
+            bytes: &[0xe8u8, 0, 0, 0, 0],
+            field: 1,
+            kind: .X86Call32,
+            to: .Symbol(c.puts),
+            addend: -4
+        },
+        // mov rax, [rip + slot@GOTPCREL]
+        Site {
+            bytes: &[0x48u8, 0x8b, 0x05, 0, 0, 0, 0],
+            field: 3,
+            kind: .X86GotLoad32,
+            to: .Symbol(c.slot),
+            addend: -4
+        },
+        // mov rax, fs:[tls_value@TPOFF]
+        Site {
+            bytes: &[0x64u8, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0],
+            field: 5,
+            kind: .X86TpOff32,
+            to: .Symbol(c.tls)
+        },
+        // mov eax, [rip + counter]
+        Site {
+            bytes: &[0x8bu8, 0x05, 0, 0, 0, 0],
+            field: 2,
+            kind: .Pc32,
+            to: .Symbol(c.counter),
+            addend: -4
+        },
+    ])?
+    _ = b.append(ctx, .Code, &[0xc3u8], 1)?
+    let size = b.section_size(.Code) - helper_at
+    _ = b.add_symbol(ctx, SymbolDef {
+        name: "helper",
+        place: Some(Place { section: .Code, offset: helper_at }),
+        size,
+        binding: .Local,
+        kind: .Function,
+    })?
+    eh_frame(ctx, b)
+}
+
+// A data field pc-relative to the code, as in `.eh_frame`.
+fn eh_frame(ctx: &Ctx, b: &mut ObjectBuilder) Stop!void {
+    let at = b.append(ctx, .EhFrame, &([0u8] ** 8), 8)?
+    b.add_reloc(ctx, .EhFrame, RelocAt { offset: at, kind: .Pc32, to: .Section(.Code) })
+}
+
+// What an AArch64 sample instruction refers to.
+const Ref = enum { Puts, Counter, Slot, Tls, Main }
+
+// One AArch64 instruction with its immediate zero, and its relocation.
+const A64Site = struct {
+    word: u32,
+    kind: RelocKind,
+    to: Ref,
+    addend: i64 = 0,
+}
+
+// Every AArch64 kind both formats express; the encodings are the Arm ARM's (C6.2).
+const A64_SITES: [11]A64Site = [
+    A64Site { word: 0x9400_0000, kind: .A64Call26, to: .Puts },  // bl puts
+    A64Site { word: 0x9000_0000, kind: .A64Page21, to: .Counter, addend: 4 },  // adrp x0
+    A64Site { word: 0x9100_0000, kind: .A64AddLo12, to: .Counter, addend: 4 },  // add x0, x0
+    A64Site { word: 0x3940_0000, kind: .A64Ldst8Lo12, to: .Counter },  // ldrb w0, [x0]
+    A64Site { word: 0x7940_0000, kind: .A64Ldst16Lo12, to: .Counter },  // ldrh w0, [x0]
+    A64Site { word: 0xb940_0000, kind: .A64Ldst32Lo12, to: .Counter },  // ldr w0, [x0]
+    A64Site { word: 0xf940_0000, kind: .A64Ldst64Lo12, to: .Slot },  // ldr x0, [x0]
+    A64Site { word: 0x3dc0_0000, kind: .A64Ldst128Lo12, to: .Slot },  // ldr q0, [x0]
+    A64Site { word: 0x9000_0000, kind: .A64GotPage21, to: .Puts },  // adrp x0
+    A64Site { word: 0xf940_0000, kind: .A64GotLo12, to: .Puts },  // ldr x0, [x0]
+    A64Site { word: 0x1400_0000, kind: .A64Jump26, to: .Main },  // b main
+]
+
+// Thread-local access: local exec on ELF, a descriptor on Mach-O.
+const A64_ELF_TLS: [2]A64Site = [
+    A64Site { word: 0x9140_0000, kind: .A64TpOffHi12, to: .Tls },  // add x0, x0, lsl 12
+    A64Site { word: 0x9100_0000, kind: .A64TpOffLo12, to: .Tls },  // add x0, x0
+]
+const A64_MACHO_TLS: [2]A64Site = [
+    A64Site { word: 0x9000_0000, kind: .A64TlvPage21, to: .Tls },  // adrp x0
+    A64Site { word: 0xf940_0000, kind: .A64TlvLo12, to: .Tls },  // ldr x0, [x0]
+]
+
+const A64_MAIN: u32 = 0x5280_0540  // mov w0, #42
+const A64_RET: u32 = 0xd65f_03c0
+
+fn a64_emit(
+    ctx: &Ctx,
+    b: &mut ObjectBuilder,
+    c: &Common,
+    main: SymbolId,
+    sites: []A64Site,
+) Stop!void {
+    for site in sites {
+        let at = b.append(ctx, .Code, &math.to_le_bytes(u32, site.word), 4)?
+        let to = match site.to {
+            .Puts => c.puts,
+            .Counter => c.counter,
+            .Slot => c.slot,
+            .Tls => c.tls,
+            .Main => main,
+        }
+        b.add_reloc(ctx, .Code, RelocAt {
+            offset: at,
+            kind: site.kind,
+            to: .Symbol(to),
+            addend: site.addend
+        })?
+    }
+    Ok()
+}
+
+// `main`, then a local function that uses every AArch64 kind of the format.
+fn a64_code(ctx: &Ctx, b: &mut ObjectBuilder, c: &Common, macho: bool) Stop!void {
+    let main_at = b.append(ctx, .Code, &math.to_le_bytes(u32, A64_MAIN), 4)?
+    _ = b.append(ctx, .Code, &math.to_le_bytes(u32, A64_RET), 4)?
+    let main = defined(ctx, b, "main", .Code, main_at, 8, .Function)?
+    let helper_at = b.section_size(.Code)
+    a64_emit(ctx, b, c, main, &A64_SITES)?
+    a64_emit(ctx, b, c, main, if macho { &A64_MACHO_TLS } else { &A64_ELF_TLS })?
+    _ = b.append(ctx, .Code, &math.to_le_bytes(u32, A64_RET), 4)?
+    let size = b.section_size(.Code) - helper_at
+    _ = b.add_symbol(ctx, SymbolDef {
+        name: "helper",
+        place: Some(Place { section: .Code, offset: helper_at }),
+        size,
+        binding: .Local,
+        kind: .Function,
+    })?
+    Ok()
+}

@@ -1,7 +1,7 @@
 // backend.obj.builder: an object file under construction, independent of its format.
 //
 // Exports, each imported by name (`import backend.obj.builder.ObjectBuilder`): `ObjectBuilder`,
-// `SymbolId`, `Symbol`, `SymbolDef`, `Place`, `Reloc`, `RelocAt`, `RelocTo`.
+// `SymbolId`, `Symbol`, `SymbolDef`, `SymbolDetail`, `Place`, `Reloc`, `RelocAt`, `RelocTo`.
 //
 // The encoders append code and data to sections, name places with symbols and record relocations;
 // `write_elf` and `write_macho` then lay the object out.  Names are the language's linker names
@@ -358,28 +358,58 @@ pub const ObjectBuilder = linear struct {
 
     // ---- comparison ----
 
-    /// True when `other` holds the same sections, symbols and relocations, in the same order.
-    pub fn same_as(self: &ObjectBuilder, other: &ObjectBuilder) bool {
+    /// True when `other` holds the same object: the same sections; the same local symbols in the
+    /// same order and the same other symbols, matched by name (a format may reorder them); and per
+    /// section the same relocations in the same order, their targets compared by what they name.
+    pub fn same_as(self: &ObjectBuilder, other: &ObjectBuilder, detail: SymbolDetail) bool {
         for kind in SECTION_KINDS {
             if self.has_section(kind) != other.has_section(kind) { return false }
             if self.section_size(kind) != other.section_size(kind) { return false }
             if self.section_align(kind) != other.section_align(kind) { return false }
             if self.bytes(kind) != other.bytes(kind) { return false }
         }
-        if self.symbols.len() != other.symbols.len() or self.relocs.len() != other.relocs.len() {
-            return false
+        self.same_symbols(other, detail) and self.same_relocs(other, detail)
+    }
+
+    fn same_symbols(self: &ObjectBuilder, other: &ObjectBuilder, detail: SymbolDetail) bool {
+        if self.symbols.len() != other.symbols.len() { return false }
+        var theirs = other.locals()
+        for sym in self.symbols.as_slice() {
+            if sym.binding == .Local {
+                let next = theirs.next() ?? return false
+                if not same_symbol(self, &sym, other, &next, detail) { return false }
+            } else {
+                let found = other.global_named(self.name(&sym)) ?? return false
+                if not same_symbol(self, &sym, other, &found, detail) { return false }
+            }
         }
-        let theirs = other.symbols.as_slice()
-        for (i, a) in self.symbols.as_slice().enumerate() {
-            let b = theirs.get(i) ?? return false
-            if not same_symbol(self, &a, other, b) { return false }
-        }
-        let their_relocs = other.relocs.as_slice()
-        for (i, a) in self.relocs.as_slice().enumerate() {
-            let b = their_relocs.get(i) ?? return false
-            if *b != a { return false }
+        theirs.next() is None
+    }
+
+    fn same_relocs(self: &ObjectBuilder, other: &ObjectBuilder, detail: SymbolDetail) bool {
+        for kind in SECTION_KINDS {
+            if self.reloc_count(kind) != other.reloc_count(kind) { return false }
+            var j: usize = 0
+            for a in self.relocs.as_slice() {
+                if a.section != kind { continue }
+                let b = next_in(other.relocs.as_slice(), kind, &mut j) ?? return false
+                if not same_reloc(self, &a, other, &b, detail) { return false }
+            }
         }
         true
+    }
+
+    // The local symbols in order.
+    fn locals(self: &ObjectBuilder) LocalIter {
+        LocalIter { symbols: self.symbols.as_slice(), next_index: 0 }
+    }
+
+    // The first symbol that is not local named `name`.
+    fn global_named(self: &ObjectBuilder, name: []u8) ?Symbol {
+        for sym in self.symbols.as_slice() {
+            if sym.binding != .Local and self.name(&sym) == name { return Some(sym) }
+        }
+        None
     }
 }
 
@@ -395,12 +425,71 @@ pub const RelocAt = struct {
     pub addend: i64 = 0,
 }
 
-fn same_symbol(ab: &ObjectBuilder, a: &Symbol, bb: &ObjectBuilder, b: &Symbol) bool {
-    ab.name(a) == bb.name(b) and
-        a.place == b.place and
-        a.size == b.size and
-        a.binding == b.binding and
-        a.kind == b.kind
+// The first relocation of section `kind` at or after `*from`; `*from` moves past it.
+fn next_in(relocs: []Reloc, kind: SectionKind, from: &mut usize) ?Reloc {
+    while *from < relocs.len {
+        let r = relocs[*from]
+        *from += 1
+        if r.section == kind { return Some(r) }
+    }
+    None
+}
+
+fn same_reloc(
+    ab: &ObjectBuilder,
+    a: &Reloc,
+    bb: &ObjectBuilder,
+    b: &Reloc,
+    detail: SymbolDetail,
+) bool {
+    if a.offset != b.offset or a.kind != b.kind or a.addend != b.addend { return false }
+    match (a.to, b.to) {
+        (.Section(x), .Section(y)) => x == y,
+        (.Symbol(x), .Symbol(y)) => {
+            let sx = ab.symbol(x) ?? return false
+            let sy = bb.symbol(y) ?? return false
+            same_symbol(ab, &sx, bb, &sy, detail)
+        },
+        (.Section(_), .Symbol(_)) | (.Symbol(_), .Section(_)) => false,
+    }
+}
+
+// The local symbols of a builder, in order.
+const LocalIter = struct {
+    symbols: []Symbol,
+    next_index: usize,
+
+    fn next(self: &mut LocalIter) ?Symbol {
+        while self.next_index < self.symbols.len {
+            let sym = self.symbols[self.next_index]
+            self.next_index += 1
+            if sym.binding == .Local { return Some(sym) }
+        }
+        None
+    }
+}
+
+/// How much of a symbol `ObjectBuilder.same_as` compares.
+pub const SymbolDetail = enum {
+    /// Everything.
+    Full,
+    /// Name, place and binding, and whether it is thread-local: what Mach-O records (it has no
+    /// symbol sizes and no function or object types).
+    MachO,
+}
+
+fn same_symbol(
+    ab: &ObjectBuilder,
+    a: &Symbol,
+    bb: &ObjectBuilder,
+    b: &Symbol,
+    detail: SymbolDetail,
+) bool {
+    if ab.name(a) != bb.name(b) or a.place != b.place or a.binding != b.binding { return false }
+    match detail {
+        .Full => a.size == b.size and a.kind == b.kind,
+        .MachO => (a.kind == .ThreadLocal) == (b.kind == .ThreadLocal),
+    }
 }
 
 fn empty_contents(alloc: Allocator) [SECTION_COUNT]List(u8) {
@@ -521,8 +610,8 @@ test "two builders made by the same calls are the same" (alloc: Allocator) {
     _ = made_a?
     _ = made_b?
     _ = changed?
-    expect not a.same_as(&b)
-    expect a.same_as(&a)
+    expect not a.same_as(&b, .Full)
+    expect a.same_as(&a, .Full)
 }
 
 test "a relocation record is at most 32 bytes" {

@@ -1,0 +1,333 @@
+// backend.obj.elf_read: the ELF relocatable object reader (64-bit, little-endian; x86-64 and
+// AArch64).
+//
+// Exports, each imported by name (`import backend.obj.elf_read.read_elf`): `read_elf`.
+//
+// It validates as it reads: every header, table and string is checked against the file's size and
+// its table's bounds before it is used, so arbitrary bytes give a `ReadError`, never a fault.
+// Sections of types this directory does not interpret (groups, notes other than the stack note,
+// LLVM's own) are listed by name with their bytes.  References are the System V gABI chapter 4
+// and the processor supplements named in `backend.obj.elf`.
+
+import backend.obj.bytes.Input
+import backend.obj.bytes.ReadError
+import backend.obj.elf.EHDR_SIZE
+import backend.obj.elf.ELFCLASS64
+import backend.obj.elf.ELFDATA2LSB
+import backend.obj.elf.EM_AARCH64
+import backend.obj.elf.EM_X86_64
+import backend.obj.elf.ET_REL
+import backend.obj.elf.RELA_SIZE
+import backend.obj.elf.SHDR_SIZE
+import backend.obj.elf.SHT_NOBITS
+import backend.obj.elf.SHT_RELA
+import backend.obj.elf.SHT_STRTAB
+import backend.obj.elf.SHT_SYMTAB
+import backend.obj.elf.STACK_NOTE
+import backend.obj.elf.STB_GLOBAL
+import backend.obj.elf.STB_LOCAL
+import backend.obj.elf.STB_WEAK
+import backend.obj.elf.STT_FILE
+import backend.obj.elf.STT_FUNC
+import backend.obj.elf.STT_OBJECT
+import backend.obj.elf.STT_SECTION
+import backend.obj.elf.STT_TLS
+import backend.obj.elf.SYM_SIZE
+import backend.obj.elf.elf_type_of
+import backend.obj.kinds.Binding
+import backend.obj.kinds.RELOC_KINDS
+import backend.obj.kinds.RelocKind
+import backend.obj.kinds.SectionKind
+import backend.obj.kinds.SymbolKind
+import backend.obj.object.ObjectFile
+import backend.obj.object.ReadReloc
+import backend.obj.object.ReadSectionId
+import backend.obj.object.ReadTarget
+import backend.obj.object.SectionShape
+import backend.obj.object.SymbolShape
+import targets.arch.Arch
+
+// gABI 4.3: the special section indices a symbol may hold.
+const SHN_UNDEF: u16 = 0
+const SHN_LORESERVE: u16 = 0xff00
+// gABI 4.3: the reserved section types up to which the reader knows their meaning.
+const SHT_NULL: u32 = 0
+const SHT_REL: u32 = 9
+const SHT_GROUP: u32 = 17
+
+// A section header, as read.
+const Shdr = struct {
+    name: u32,
+    typ: u32,
+    offset: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    align: u64,
+    entsize: u64,
+}
+
+// What the header says about the section table.
+const Header = struct {
+    arch: Arch,
+    shoff: u64,
+    shnum: u32,
+    shstrndx: u32,
+}
+
+/// Reads an ELF relocatable object.  The result's tables are allocated in `alloc`.
+pub fn read_elf(alloc: Allocator, data: []u8) ReadError!ObjectFile {
+    let input = Input.init(data)
+    let header = read_header(&input)?
+    var file = ObjectFile.init(alloc, .Elf, header.arch)
+    errdefer file.deinit()
+    var r = ElfReader.init(alloc, &input, header)?
+    defer r.deinit()
+    read_sections(&mut r, &mut file, header.shstrndx)?
+    read_symbols(&mut r, &mut file)?
+    read_relocs(&r, &mut file)?
+    Ok(file)
+}
+
+// gABI 4.2: `Elf64_Ehdr`.
+fn read_header(input: &Input) ReadError!Header {
+    let ident = input.slice(0, 16).ok() ?? return Err(.NotAnObject)
+    if ident.slice(0, 4) != Some("\x7fELF") { return Err(.NotAnObject) }
+    if input.u8_at(4)? != ELFCLASS64 or input.u8_at(5)? != ELFDATA2LSB {
+        return Err(.Unsupported)
+    }
+    if input.u16_at(16)? != ET_REL { return Err(.Unsupported) }
+    let arch = match input.u16_at(18)? {
+        EM_X86_64 => Arch.X86_64,
+        EM_AARCH64 => Arch.Aarch64,
+        _ => return Err(.Unsupported),
+    }
+    if input.u16_at(58)? as u64 != SHDR_SIZE { return Err(.Unsupported) }
+    let shnum = input.u16_at(60)? as u32
+    let shstrndx = input.u16_at(62)? as u32
+    // A count of 0 means the real count is in section 0 (gABI 4.3); objects that large are not read.
+    if shnum == 0 or shstrndx >= shnum { return Err(.Unsupported) }
+    let shoff = input.u64_at(40)?
+    _ = input.slice(shoff, shnum as u64 * SHDR_SIZE)?
+    if input.data.len as u64 < EHDR_SIZE { return Err(.Truncated) }
+    Ok(Header { arch, shoff, shnum, shstrndx })
+}
+
+// The state of one read: the section headers and the maps from ELF indices to the read object's.
+const ElfReader = linear struct {
+    input: &Input,
+    arch: Arch,
+    headers: List(Shdr),
+    // Per ELF section: its id in the object, when it is listed.
+    section_ids: List(?ReadSectionId),
+    // Per ELF symbol: what a relocation against it targets.
+    targets: List(?ReadTarget),
+    symtab: ?u32,
+
+    fn init(alloc: Allocator, input: &Input, h: Header) ReadError!ElfReader {
+        var headers = List(Shdr).init(alloc)
+        errdefer headers.deinit()
+        for i in 0..h.shnum {
+            headers.push(read_shdr(input, h.shoff + i as u64 * SHDR_SIZE)?)?
+        }
+        Ok(ElfReader {
+            input,
+            arch: h.arch,
+            headers,
+            section_ids: List(?ReadSectionId).init(alloc),
+            targets: List(?ReadTarget).init(alloc),
+            symtab: None,
+        })
+    }
+
+    fn deinit(self: ElfReader) void {
+        let ElfReader { input: _, arch: _, headers, section_ids, targets, symtab: _ } = self
+        headers.deinit()
+        section_ids.deinit()
+        targets.deinit()
+    }
+
+    fn header(self: &ElfReader, index: u32) ReadError!Shdr {
+        Ok(*(self.headers.get(index as usize) ?? return Err(.BadIndex)))
+    }
+
+    // The bytes of a section that has bytes in the file.
+    fn contents(self: &ElfReader, h: &Shdr) ReadError![]u8 {
+        if h.typ == SHT_NOBITS { return Ok("") }
+        self.input.slice(h.offset, h.size)
+    }
+
+    // The id of ELF section `index`, which a symbol names: it must be listed.
+    fn listed(self: &ElfReader, index: u16) ReadError!ReadSectionId {
+        let id = *(self.section_ids.get(index as usize) ?? return Err(.BadIndex))
+        Ok(id ?? return Err(.BadIndex))
+    }
+
+    // The section name table; the shstrtab index was checked by `read_header`.
+    fn shstrtab(self: &ElfReader, shstrndx: u32) ReadError![]u8 {
+        let h = self.header(shstrndx)?
+        if h.typ != SHT_STRTAB { return Err(.BadIndex) }
+        self.contents(&h)
+    }
+}
+
+fn read_shdr(input: &Input, at: u64) ReadError!Shdr {
+    Ok(Shdr {
+        name: input.u32_at(at)?,
+        typ: input.u32_at(at + 4)?,
+        offset: input.u64_at(at + 24)?,
+        size: input.u64_at(at + 32)?,
+        link: input.u32_at(at + 40)?,
+        info: input.u32_at(at + 44)?,
+        align: input.u64_at(at + 48)?,
+        entsize: input.u64_at(at + 56)?,
+    })
+}
+
+// ---- sections ----
+
+fn read_sections(r: &mut ElfReader, file: &mut ObjectFile, shstrndx: u32) ReadError!void {
+    let names = r.shstrtab(shstrndx)?
+    for i in 0..r.headers.len() {
+        let h = *(r.headers.get(i) ?? return Err(.BadIndex))
+        let id = list_section(r, file, names, &h, i.truncate(u32))?
+        r.section_ids.push(id)?
+    }
+    Ok()
+}
+
+// Lists section `index` in `file` unless it is bookkeeping; its id there.
+fn list_section(
+    r: &mut ElfReader,
+    file: &mut ObjectFile,
+    names: []u8,
+    h: &Shdr,
+    index: u32,
+) ReadError!?ReadSectionId {
+    match h.typ {
+        SHT_NULL | SHT_RELA | SHT_STRTAB | SHT_GROUP => return Ok(None),
+        SHT_REL => return Err(.Unsupported),
+        SHT_SYMTAB => {
+            if r.symtab is Some(_) { return Err(.Unsupported) }
+            r.symtab = Some(index)
+            return Ok(None)
+        },
+        _ => {},
+    }
+    let name = Input.name_in(names, h.name as u64)?
+    if name == STACK_NOTE and h.size == 0 {
+        file.stack_note = true
+        return Ok(None)
+    }
+    let align = if h.align == 0 { 1 } else { h.align }
+    if align & (align - 1) != 0 { return Err(.BadAlignment) }
+    let zero_fill = h.typ == SHT_NOBITS
+    let shape = SectionShape {
+        kind: SectionKind.from_elf_name(name),
+        align,
+        zero_fill,
+        size: h.size
+    }
+    Ok(Some(file.add_section(name, r.contents(h)?, shape)?))
+}
+
+// ---- symbols ----
+
+// gABI 4.4: `Elf64_Sym`.
+fn read_symbols(r: &mut ElfReader, file: &mut ObjectFile) ReadError!void {
+    let index = r.symtab ?? return Ok()
+    let h = r.header(index)?
+    if h.entsize != SYM_SIZE or h.size % SYM_SIZE != 0 { return Err(.Unsupported) }
+    let strh = r.header(h.link)?
+    if strh.typ != SHT_STRTAB { return Err(.BadIndex) }
+    let strtab = r.contents(&strh)?
+    _ = r.contents(&h)?
+    let count = h.size / SYM_SIZE
+    for k in 0..count {
+        let target = read_symbol(r, file, strtab, h.offset + k * SYM_SIZE, k == 0)?
+        r.targets.push(target)?
+    }
+    Ok()
+}
+
+// The symbol at `at`, added to `file` unless it is the null, a file or a section symbol; what a
+// relocation against it targets.
+fn read_symbol(
+    r: &ElfReader,
+    file: &mut ObjectFile,
+    strtab: []u8,
+    at: u64,
+    first: bool,
+) ReadError!?ReadTarget {
+    let input = r.input
+    let info = input.u8_at(at + 4)?
+    let shndx = input.u16_at(at + 6)?
+    let typ = info & 0xf
+    if first or typ == STT_FILE { return Ok(None) }
+    if typ == STT_SECTION { return Ok(Some(.Section(r.listed(shndx)?))) }
+    let binding = match info >> 4 {
+        STB_LOCAL => Binding.Local,
+        STB_GLOBAL => Binding.Global,
+        STB_WEAK => Binding.Weak,
+        _ => return Err(.Unsupported),
+    }
+    let kind = match typ {
+        STT_FUNC => SymbolKind.Function,
+        STT_OBJECT => SymbolKind.Object,
+        STT_TLS => SymbolKind.ThreadLocal,
+        _ => SymbolKind.Untyped,
+    }
+    if shndx >= SHN_LORESERVE { return Err(.Unsupported) }  // absolute and common symbols
+    let section: ?ReadSectionId = if shndx == SHN_UNDEF { None } else { Some(r.listed(shndx)?) }
+    let offset = input.u64_at(at + 8)?
+    if section is Some(id) and offset > (file.section(id) ?? return Err(.BadIndex)).size {
+        return Err(.BadIndex)
+    }
+    let name = Input.name_in(strtab, input.u32_at(at)? as u64)?
+    let shape = SymbolShape { section, offset, size: input.u64_at(at + 16)?, binding, kind }
+    Ok(Some(.Symbol(file.add_symbol(name, shape)?)))
+}
+
+// ---- relocations ----
+
+// gABI 4.5: `Elf64_Rela`.
+fn read_relocs(r: &ElfReader, file: &mut ObjectFile) ReadError!void {
+    for h in r.headers.as_slice() {
+        if h.typ != SHT_RELA { continue }
+        if Some(h.link) != r.symtab { return Err(.BadIndex) }
+        if h.entsize != RELA_SIZE or h.size % RELA_SIZE != 0 { return Err(.Unsupported) }
+        _ = r.contents(&h)?
+        let section = r.listed(u16.try_from(h.info) ?? return Err(.BadIndex))?
+        let size = (file.section(section) ?? return Err(.BadIndex)).size
+        for k in 0..h.size / RELA_SIZE {
+            let reloc = read_rela(r, h.offset + k * RELA_SIZE, section, size)?
+            file.add_reloc(reloc)?
+        }
+    }
+    Ok()
+}
+
+fn read_rela(r: &ElfReader, at: u64, section: ReadSectionId, size: u64) ReadError!ReadReloc {
+    let input = r.input
+    let offset = input.u64_at(at)?
+    let info = input.u64_at(at + 8)?
+    let raw = info.truncate(u32)
+    let sym = usize.try_from(info >> 32) ?? return Err(.BadIndex)
+    let to = *(r.targets.get(sym) ?? return Err(.BadIndex))
+    let to = to ?? return Err(.BadRelocation)
+    let kind = elf_kind_of(r.arch, raw)
+    let width = if kind is Some(k) { k.width() } else { 1 }
+    let end = offset.checked_add(width) ?? return Err(.BadIndex)
+    if end > size { return Err(.BadIndex) }
+    Ok(ReadReloc { section, offset, raw, kind, to, addend: input.i64_at(at + 16)? })
+}
+
+/// The kind of ELF relocation type `raw` on `arch`; `None` for a type this directory does not
+/// write.  All three x86-64 GOT loads (`GOTPCREL`, `GOTPCRELX`, `REX_GOTPCRELX`) read as one.
+fn elf_kind_of(arch: Arch, raw: u32) ?RelocKind {
+    if arch == .X86_64 and (raw == 9 or raw == 41 or raw == 42) { return Some(.X86GotLoad32) }
+    for kind in RELOC_KINDS {
+        if elf_type_of(arch, kind, "", 0) == Some(raw) { return Some(kind) }
+    }
+    None
+}
