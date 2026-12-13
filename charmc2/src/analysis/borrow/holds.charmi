@@ -61,6 +61,8 @@ pub const Setup = linear struct {
     pub carrying: BitSet,
     /// Per place: its type, when its path applies.
     pub place_types: List(?TypeId),
+    /// Per local: its value holds a counted handle (4.8), whose cell other handles share.
+    pub cells: BitSet,
 
     /// The tables of `function`.
     pub fn build(ctx: &Ctx, function: &Function, types: &Types) Stop!Setup {
@@ -81,12 +83,20 @@ pub const Setup = linear struct {
                 _ = carrying.insert(place.raw() as usize)
             }
         }
-        Ok(Setup { places, loans, shapes, carrying, place_types })
+        var cells = BitSet.init(ctx.alloc(), function.locals().len as usize)?
+        errdefer cells.deinit()
+        for local in function.locals().iter() {
+            if shapes.holds(ctx, types, function.local(local).ty, .Counted)? {
+                _ = cells.insert(local.raw() as usize)
+            }
+        }
+        Ok(Setup { places, loans, shapes, carrying, place_types, cells })
     }
 
     /// Frees the tables.
     pub fn deinit(self: Setup) void {
-        let Setup { places, loans, shapes, carrying, place_types } = self
+        let Setup { places, loans, shapes, carrying, place_types, cells } = self
+        cells.deinit()
         place_types.deinit()
         carrying.deinit()
         shapes.deinit()
@@ -111,6 +121,8 @@ pub fn Holds(comptime E: BorrowEnv) type {
         holders: Holders,
         /// Parameter loans kept and returned through raw pointers.
         pub escaped: BitSet,
+        // The type questions this problem asks itself.
+        shapes: Shapes,
         /// Per loan: the first instruction that let it escape.
         pub escape_at: List(?InstId),
         // The instruction being transferred.
@@ -132,7 +144,18 @@ pub fn Holds(comptime E: BorrowEnv) type {
             errdefer escape_at.deinit()
             escape_at.push_n(setup.loans.len(), None)?
             let holders = Holders.from(function)
-            Ok(Self { ctx, types, env, setup, function, holders, escaped, escape_at, at: None })
+            Ok(Self {
+                ctx,
+                types,
+                env,
+                setup,
+                function,
+                holders,
+                escaped,
+                shapes: Shapes.init(ctx.alloc()),
+                escape_at,
+                at: None,
+            })
         }
 
         /// Frees the escape set.
@@ -145,10 +168,12 @@ pub fn Holds(comptime E: BorrowEnv) type {
                 function: _,
                 holders: _,
                 escaped,
+                shapes,
                 escape_at,
                 at: _,
             } = self
             escaped.deinit()
+            shapes.deinit()
             escape_at.deinit()
         }
 
@@ -581,7 +606,7 @@ pub fn Holds(comptime E: BorrowEnv) type {
             }
             for j in 0..args.count() {
                 if j == k { continue }
-                let receiver = self.receiving(v.args.get(j) ?? continue) ?? continue
+                let receiver = self.receiving(v.args.get(j) ?? continue)? ?? continue
                 if self.fits(receiver, arg_ty)? { self.store_through(fact, args.own(j), both)? }
             }
             Ok()
@@ -589,14 +614,18 @@ pub fn Holds(comptime E: BorrowEnv) type {
 
         // What an argument lets a callee store into: the pointee of `&mut T` or `[]mut T`, or
         // a mutable view itself.
-        fn receiving(self: &Self, operand: &Operand) ?TypeId {
-            let ty = self.operand_type(operand) ?? return None
-            match self.types.key(ty) {
+        fn receiving(self: &mut Self, operand: &Operand) Stop!?TypeId {
+            let ty = self.operand_type(operand) ?? return Ok(None)
+            if self.types.key(ty) is .Ref(reference) and not reference.exclusive {
+                let changed = self.shapes.holds(self.ctx, self.types, reference.to, .InteriorMut)?
+                return Ok(if changed { Some(reference.to) } else { None })
+            }
+            Ok(match self.types.key(ty) {
                 .Ref(reference) => if reference.exclusive { Some(reference.to) } else { None },
                 .Slice(slice) => if slice.mutable { Some(slice.of) } else { None },
                 .Dyn(view) => if view.mode != .Shared { Some(ty) } else { None },
                 _ => None,
-            }
+            })
         }
 
         // A call that starts a thread or a fiber (7.4): a scope's spawn keeps the closure's
