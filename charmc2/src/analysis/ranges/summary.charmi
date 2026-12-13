@@ -2,7 +2,10 @@
 // callers, and how a caller asks for it.
 //
 // Exports, each imported by name (`import analysis.ranges.summary.RangeSummary`): `RangeSummary`,
-// `Result`, `ParamPath`, `Writes`, `Step`, `Callees`, `NoCallees`.
+// `Result`, `ParamPath`, `Path`, `Written`, `Writes`, `Step`, `Callees`, `NoCallees`.
+//
+// A summary is a plain value of fixed size: it borrows nothing, so a caller keeps it as long as
+// it likes.
 //
 // A caller never reads a callee's body (5.2 "function parameters and returns use their declared
 // types"): what it knows of a call is the callee's type, its `Range` types, and this summary,
@@ -14,9 +17,8 @@
 //            `LenOf(p)`: the result is a slice whose length is that integer place; `Below(i)`:
 //            the result is a `?usize` whose `Some` payload is below the length of the slice
 //            argument `i` (5.3 `@result_below`).
-//   writes   per parameter: `Nothing`, `Paths` (at most `WRITE_PATHS` places below the
-//            parameter, each of at most `PATH_STEPS` steps, at or below which the callee may
-//            write) or `All`.  Only a parameter that holds a `&mut` matters to a caller (5.3 "a
+//   writes   per parameter: `Nothing`, `Some` (at or below the places `written` names for it;
+//            at most `WRITE_PATHS` places in all, each of at most `PATH_STEPS` steps) or `All`.  Only a parameter that holds a `&mut` matters to a caller (5.3 "a
 //            call given `&mut s` of a struct keeps the facts of the fields its callee cannot
 //            write").
 //   traps    some `Overflow` of the body is answered `Traps`: the function can trap (for
@@ -27,10 +29,13 @@
 
 import types.key.ValueId
 
-/// The most places a `Writes.Paths` names; a function that writes more writes `All`.
-pub const WRITE_PATHS: usize = 4
+/// The most places the writes of a summary name; a function that writes more writes `All`
+/// through the parameter of the one that does not fit.
+pub const WRITE_PATHS: usize = 8
 /// The most steps of one place of a summary; a longer one is cut to its prefix, which covers it.
-pub const PATH_STEPS: usize = 4
+pub const PATH_STEPS: usize = 6
+// The parameters a summary tells apart; the others may always be written.
+const PARAM_BITS: u32 = 64
 
 /// One step of a place below a parameter, or of a canonical place (`analysis.ranges.terms`): a
 /// projection that names one fixed location, or the length of a slice.
@@ -68,10 +73,33 @@ pub const Step = enum {
     }
 }
 
+/// The steps of a place below a parameter: at most `PATH_STEPS`.
+pub const Path = struct {
+    count: u8,
+    held: [PATH_STEPS]Step,
+
+    /// The empty path: the parameter itself.
+    pub fn empty() Path { Path { count: 0, held: [Step.Len] ** PATH_STEPS } }
+
+    /// The first `PATH_STEPS` of `steps`, and whether that is all of them.
+    pub fn cut(steps: []Step) (Path, bool) {
+        var path = Path.empty()
+        for step in steps {
+            if path.count as usize >= PATH_STEPS { return (path, false) }
+            if path.held.get_mut(path.count as usize) is Some(slot) { *slot = step }
+            path.count += 1
+        }
+        (path, true)
+    }
+
+    /// The steps.
+    pub fn steps(self: &Path) []Step { self.held.slice(0, self.count as usize) ?? &[] }
+}
+
 /// A place below a parameter: `path` applied to argument `index`.
 pub const ParamPath = struct {
     pub index: u32,
-    pub path: []Step,
+    pub path: Path,
 }
 
 /// What a call's result is to its caller's range analysis.
@@ -87,27 +115,63 @@ pub const Result = enum {
 }
 
 /// What a callee may write through one parameter.
-pub const Writes = enum {
+pub const Writes = enum(u8) {
     Nothing,
-    /// At or below these places below the parameter (each path begins with `Deref`).
-    Paths([][]Step),
+    /// At or below the places `RangeSummary.written` names for the parameter.
+    Some,
     All,
 }
 
 /// What a caller's range analysis knows of a call.
 pub const RangeSummary = struct {
     pub result: Result,
-    /// Per parameter, in order.
-    pub writes: []Writes,
     /// Some overflow of the body traps at run time.
     pub traps: bool,
+    // The parameters through which anything may be written, one bit each.
+    all: u64,
+    paths: [WRITE_PATHS]ParamPath,
+    count: u8,
+
+    /// A summary that knows nothing and writes nothing, to be filled.
+    pub fn empty(result: Result, traps: bool) RangeSummary {
+        let none = ParamPath { index: 0, path: Path.empty() }
+        RangeSummary { result, traps, all: 0, paths: [none] ** WRITE_PATHS, count: 0 }
+    }
 
     /// What a caller assumes of a callee it has no summary for.
-    pub fn unknown() RangeSummary { RangeSummary { result: .Unknown, writes: &[], traps: true } }
+    pub fn unknown() RangeSummary {
+        var summary = RangeSummary.empty(.Unknown, true)
+        summary.all = u64.MAX
+        summary
+    }
+
+    /// Records that the callee may write anything through parameter `index`.
+    pub fn write_all(self: &mut RangeSummary, index: u32) {
+        if index < PARAM_BITS { self.all |= 1u64.shl_wrapping(index) }
+    }
+
+    /// Records that the callee may write at or below `steps` of parameter `index`.
+    pub fn write(self: &mut RangeSummary, index: u32, steps: []Step) {
+        let (path, _) = Path.cut(steps)
+        if self.count as usize >= WRITE_PATHS or index >= PARAM_BITS {
+            return self.write_all(index)
+        }
+        if self.paths.get_mut(self.count as usize) is Some(slot) {
+            *slot = ParamPath { index, path }
+        }
+        self.count += 1
+    }
 
     /// What the callee may write through parameter `index`.
-    pub fn writes_of(self: &RangeSummary, index: usize) Writes {
-        *(self.writes.get(index) ?? &Writes.All)
+    pub fn writes(self: &RangeSummary, index: u32) Writes {
+        if index >= PARAM_BITS or (self.all & 1u64.shl_wrapping(index)) != 0 { return .All }
+        for p in self.written() { if p.index == index { return .Some } }
+        Writes.Nothing
+    }
+
+    /// The places below parameters the callee may write at or below.
+    pub fn written(self: &RangeSummary) []ParamPath {
+        self.paths.slice(0, self.count as usize) ?? &[]
     }
 }
 

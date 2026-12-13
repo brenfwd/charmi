@@ -1,0 +1,282 @@
+// analysis.ranges.suite: the fixture tests of this directory.
+//
+// Exports: nothing; the module is its tests.
+//
+// Each fixture is CIR text whose functions are preceded by `// expect` lines:
+//
+//   // expect CODE @lo..hi message     one per diagnostic
+//   // expect proofs A B ..            the answer to each obligation, in obligation order:
+//                                     `proven`, `traps` or `reported`
+//   // expect summary TEXT             the function's summary (`summary_text`)
+//
+// A function is analyzed and what it reports is written in the same form; the two lists must be
+// equal (sorted, so the test does not fix an order the specification leaves open).  `proofs` and
+// `summary` are compared only where a function expects them.  The functions of a fixture are
+// checked in order, and a call sees the summaries of the functions checked before it, as the
+// driver gives a function the summaries of its callees.
+
+import analysis.flow.flow.FnFlow
+import analysis.ranges.ranges.check
+import analysis.ranges.summary.RangeSummary
+import analysis.ranges.summary.Step
+import base.ctx.Ctx
+import cir.func.Function
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.side.Proof
+import cir.types.Types
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import std.mem
+import std.str
+import std.testing
+import types.facts.Nominals
+import types.key.ValueId
+import types.kit.Kit
+
+const RULES: []u8 = @embed_file("fixtures/rules.cir")
+const CALLS: []u8 = @embed_file("fixtures/calls.cir")
+const CHAPTER: []u8 = @embed_file("fixtures/chapter5.cir")
+const CORPUS: []u8 = @embed_file("fixtures/corpus.cir")
+
+const EXPECT: []u8 = "// expect "
+
+/// The summaries of the functions checked so far.
+const FixtureCallees = struct {
+    known: List((ValueId, RangeSummary)),
+
+    /// Frees the list.
+    pub fn deinit(self: FixtureCallees) void {
+        let FixtureCallees { known } = self
+        known.deinit()
+    }
+
+    /// The `Callees` member.
+    pub fn summary(self: &FixtureCallees, callee: ValueId) ?RangeSummary {
+        for (name, found) in self.known.as_slice() { if name == callee { return Some(found) } }
+        None
+    }
+}
+
+fn begins(line: []u8, prefix: []u8) bool { line.slice(0, prefix.len) == Some(prefix) }
+
+// The `// expect` lines before each `fn` line of `text`, per function, without the prefix.
+fn expectations(alloc: Allocator, text: []u8) ![][][]u8 {
+    var all = List([][]u8).init(alloc)
+    errdefer all.deinit()
+    defer var group = List([]u8).init(alloc)
+    for line in str.split(text, b'\n') {
+        if begins(line, EXPECT) {
+            group.push(line.slice(EXPECT.len, line.len) ?? "")?
+        } else if begins(line, "fn @") {
+            all.push(mem.replace(List([]u8), &mut group, List([]u8).init(alloc)).leak())?
+        }
+    }
+    Ok(all.leak())
+}
+
+/// The text of a summary: `result=.. writes=.. traps=..`.
+fn summary_text(alloc: Allocator, function: &Function, s: &RangeSummary) ![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice("summary result=")?
+    match s.result {
+        .Unknown => out.extend_from_slice("unknown")?,
+        .Field(p) => {
+            out.extend_from_slice(message_of(alloc, fmt("field(%{}", p.index).to_string(alloc)))?
+            write_steps(&mut out, p.path.steps())?
+            out.push(b')')?
+        },
+        .LenOf(p) => {
+            out.extend_from_slice(message_of(alloc, fmt("len_of(%{}", p.index).to_string(alloc)))?
+            write_steps(&mut out, p.path.steps())?
+            out.push(b')')?
+        },
+        .Below(index) => out.extend_from_slice(
+            message_of(alloc, fmt("below(%{})", index).to_string(alloc)),
+        )?,
+    }
+    out.extend_from_slice(" writes=")?
+    for param in function.params().iter() {
+        if param.raw() > 0 { out.push(b',')? }
+        match s.writes(param.raw()) {
+            .Nothing => out.push(b'-')?,
+            .All => out.extend_from_slice("all")?,
+            .Some => {
+                var first = true
+                for p in s.written() {
+                    if p.index != param.raw() { continue }
+                    if not first { out.push(b'|')? }
+                    first = false
+                    write_steps(&mut out, p.path.steps())?
+                }
+            },
+        }
+    }
+    out.extend_from_slice(if s.traps { " traps=yes" } else { " traps=no" })?
+    Ok(out.leak())
+}
+
+fn write_steps(out: &mut List(u8), steps: []Step) !void {
+    for step in steps {
+        match step {
+            .Len => out.extend_from_slice(".len")?,
+            .Field(n) => {
+                out.push(b'.')?
+                out.extend_from_slice(message_of(out.alloc, fmt("{}", n).to_string(out.alloc)))?
+            },
+            .Payload(variant, n) => {
+                out.extend_from_slice(
+                    message_of(out.alloc, fmt("#{}.{}", variant, n).to_string(out.alloc)),
+                )?
+            },
+            .Elem(n) => out.extend_from_slice(
+                message_of(out.alloc, fmt("[{}]", n).to_string(out.alloc)),
+            )?,
+            .Deref => out.extend_from_slice(".*")?,
+        }
+    }
+    Ok()
+}
+
+fn proof_word(p: Proof) []u8 {
+    match p {
+        .Proven => "proven",
+        .Traps => "traps",
+        .Reported => "reported",
+    }
+}
+
+// What the analysis of `function` gives, in the form of the `// expect` lines it is compared with.
+fn analyzed(
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    callees: &FixtureCallees,
+    wanted: [][]u8,
+    out: &mut List([]u8),
+) !RangeSummary {
+    defer var flow = FnFlow.build(ctx, function, types)?
+    defer var buf = Buf.for_file(ctx.alloc())
+    let (proofs, summary) = check(
+        FixtureCallees,
+        ctx,
+        function,
+        &flow,
+        types,
+        callees,
+        ctx.alloc(),
+        &mut buf,
+    )?.into_parts()
+    defer proofs.deinit()
+    for d in buf.as_slice() {
+        let (lo, hi) = if d.primary is Some(primary) and primary.at is .Rel(offsets) {
+            (offsets.lo, offsets.hi)
+        } else {
+            (0u32, 0u32)
+        }
+        out.push(
+            message_of(
+                ctx.alloc(),
+                fmt("{} @{}..{} {}", d.code.text(), lo, hi, d.message).to_string(ctx.alloc()),
+            ),
+        )?
+    }
+    if wants(wanted, "proofs") {
+        var line = List(u8).init(ctx.alloc())
+        errdefer line.deinit()
+        line.extend_from_slice("proofs")?
+        for id in function.obligations().iter() {
+            line.push(b' ')?
+            line.extend_from_slice(proof_word(proofs.get(id)))?
+        }
+        out.push(line.leak())?
+    }
+    if wants(wanted, "summary") { out.push(summary_text(ctx.alloc(), function, &summary)?)? }
+    Ok(summary)
+}
+
+fn wants(wanted: [][]u8, word: []u8) bool {
+    for line in wanted { if begins(line, word) { return true } }
+    false
+}
+
+// Runs every function of the fixture `text` and compares with its expectations.
+fn run_fixture(alloc: Allocator, text: []u8) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, text)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    let expected = expectations(ctx.alloc(), text)?
+    testing.expect_eq(expected.len, parsed.program.function_count())?
+    defer var callees = FixtureCallees { known: List((ValueId, RangeSummary)).init(ctx.alloc()) }
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+        let wanted = *(expected.get(index) ?? return Err(error.NoFunction))
+        let summary = compare(&kit, function, &types, &callees, index, wanted)?
+        callees.known.push((function.name, summary))?
+    }
+    Ok()
+}
+
+// Analyzes function `index` in a job of its own and compares what it gives with `wanted`.
+fn compare(
+    kit: &Kit,
+    function: &Function,
+    types: &Types,
+    callees: &FixtureCallees,
+    index: usize,
+    wanted: [][]u8,
+) !RangeSummary {
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var found = List([]u8).init(job.alloc())
+    let summary = analyzed(&job, function, types, callees, wanted, &mut found)?
+    defer var sorted = List([]u8).init(job.alloc())
+    for line in wanted { sorted.push(line)? }
+    found.sort_with(fn (a, b) { *a < *b })?
+    sorted.sort_with(fn (a, b) { *a < *b })?
+    testing.expect_eq(
+        []u8,
+        joined(job.alloc(), index, &sorted)?,
+        joined(job.alloc(), index, &found)?,
+    )?
+    Ok(summary)
+}
+
+// The lines of function `index`, one text.
+fn joined(alloc: Allocator, index: usize, lines: &List([]u8)) ![]u8 {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(message_of(alloc, fmt("function {}:\n", index).to_string(alloc)))?
+    for line in lines.as_slice() {
+        text.extend_from_slice(line)?
+        text.push(b'\n')?
+    }
+    Ok(text.leak())
+}
+
+fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
+    match parse(ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => {
+            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
+            Err(error.Refused)
+        },
+    }
+}
+
+test "the inference rules of 5.2 and 5.3, rule by rule" (alloc: Allocator) {
+    run_fixture(alloc, RULES)?
+}
+
+test "calls: accessors, written fields, `@result_below` and summaries" (alloc: Allocator) {
+    run_fixture(alloc, CALLS)?
+}
+
+test "every example of chapter 5" (alloc: Allocator) { run_fixture(alloc, CHAPTER)? }
+
+test "the reject cases of the family that need no standard library" (alloc: Allocator) {
+    run_fixture(alloc, CORPUS)?
+}

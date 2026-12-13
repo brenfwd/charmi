@@ -58,9 +58,9 @@ import analysis.ranges.num.Interval
 import analysis.ranges.num.Num
 import analysis.ranges.summary.Callees
 import analysis.ranges.summary.ParamPath
+import analysis.ranges.summary.Path
 import analysis.ranges.summary.RangeSummary
 import analysis.ranges.summary.Step
-import analysis.ranges.summary.Writes
 import base.bitset.BitSet
 import base.ctx.Ctx
 import base.id.Run
@@ -71,6 +71,7 @@ import cir.func.LocalKind
 import cir.ids.InstId
 import cir.ids.LocalId
 import cir.ids.PlaceId
+import cir.inst.Aggregate
 import cir.inst.Call
 import cir.inst.Inst
 import cir.inst.Operand
@@ -114,6 +115,8 @@ pub const Cut = enum(u8) {
 pub const Canon = struct {
     pub local: LocalId,
     pub cut: Cut,
+    /// The type of the place the steps name.
+    pub ty: ?TypeId,
 }
 
 /// How an instruction's destination relates to the terms.
@@ -187,6 +190,9 @@ const LocalInfo = struct {
 
 // How many aliases one canonical place may go through.
 const ALIAS_DEPTH: usize = 8
+// How often parts are carried between the two sides of aggregate copies: a chain of copies longer
+// than this keeps the parts its first copies name.
+const MIRROR_ROUNDS: usize = 2
 const DEREF_PATH: [1]Projection = [Projection.Deref]
 
 /// The terms of one function.
@@ -398,24 +404,24 @@ pub const Terms = linear struct {
             at = alias.local
         }
         if self.untracked.contains(at.raw() as usize) {
-            return Ok(Canon { local: at, cut: .Untracked })
+            return Ok(Canon { local: at, cut: .Untracked, ty: None })
         }
         var ty: ?TypeId = Some(function.local(at).ty)
         for step in work.as_slice() {
-            let here = ty ?? return Ok(Canon { local: at, cut: .Untracked })
+            let here = ty ?? return Ok(Canon { local: at, cut: .Untracked, ty: None })
             let canonical_step = match step {
                 .Field(n) => Step.Field(n),
                 .Payload(variant, n) => Step.Payload(variant, n),
                 .ConstIndex(n) => {
                     if not (types.key(here) is .Array(_)) {
-                        return Ok(Canon { local: at, cut: .Element })
+                        return Ok(Canon { local: at, cut: .Element, ty: Some(here) })
                     }
                     Step.Elem(n)
                 },
-                .Index(_) => return Ok(Canon { local: at, cut: .Element }),
+                .Index(_) => return Ok(Canon { local: at, cut: .Element, ty: Some(here) }),
                 .Deref => {
                     if types.key(here) is .Ptr(_) {
-                        return Ok(Canon { local: at, cut: .Untracked })
+                        return Ok(Canon { local: at, cut: .Untracked, ty: None })
                     }
                     Step.Deref
                 },
@@ -423,7 +429,7 @@ pub const Terms = linear struct {
             out.push(canonical_step)?
             ty = step_type(ctx, types, here, &step)?
         }
-        Ok(Canon { local: at, cut: .Whole })
+        Ok(Canon { local: at, cut: .Whole, ty })
     }
 
     fn node(self: &Terms, t: TermId) &Node {
@@ -506,18 +512,92 @@ pub const Terms = linear struct {
         for place in function.places().iter() {
             let view = function.place(place)
             let canon = self.canonical(ctx, function, types, view.local, view.path, &mut scratch)?
-            if canon.cut != .Untracked { keys.add_with_prefixes(canon.local, scratch.as_slice())? }
+            if canon.cut == .Untracked { continue }
+            keys.add_with_prefixes(canon.local, scratch.as_slice())?
+            if canon.ty is Some(ty) and types.key(ty) is .Slice(_) {
+                scratch.push(Step.Len)?
+                keys.add(canon.local, scratch.as_slice())?
+            }
         }
         for local in function.locals().iter() {
             if not self.untracked.contains(local.raw() as usize) { keys.add(local, &[])? }
         }
         for id in function.insts().iter() {
-            if function.inst(id) is .Call(call) {
-                self.add_call_keys(C, ctx, function, types, callees, &call, &mut keys)?
+            match function.inst(id) {
+                .Call(call) => self.add_call_keys(
+                    C,
+                    ctx,
+                    function,
+                    types,
+                    callees,
+                    &call,
+                    &mut keys,
+                )?,
+                .Aggregate(v) => self.add_part_keys(ctx, function, types, &v, &mut keys)?,
+                // Other instructions name only the places they mention.
+                _ => {},
+            }
+        }
+        // A copy of an aggregate keeps the facts of every part either side names (I6).
+        for _ in 0..MIRROR_ROUNDS {
+            for id in function.insts().iter() {
+                let .Assign(v) = function.inst(id) else { continue }
+                let src = v.src.place() ?? continue
+                self.mirror_keys(ctx, function, types, v.dst, src, &mut keys)?
             }
         }
         keys.sort()?
         self.number(ctx, function, types, &keys)
+    }
+
+    // The parts an `Aggregate` fills.
+    fn add_part_keys(
+        self: &Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        v: &Aggregate,
+        keys: &mut Keys,
+    ) Stop!void {
+        defer var scratch = List(Step).init(ctx.alloc())
+        let view = function.place(v.dst)
+        let canon = self.canonical(ctx, function, types, view.local, view.path, &mut scratch)?
+        if canon.cut != .Whole { return Ok() }
+        let base = scratch.len()
+        for index in 0..v.args.len {
+            let step = match v.kind {
+                .Struct | .Tuple | .Closure => Step.Field(index.truncate(u32)),
+                .Array => Step.Elem(index.truncate(u32)),
+                .Case(variant) => Step.Payload(variant, index.truncate(u32)),
+                // A union's parts overlap: none is tracked apart.
+                .Union(_) => return Ok(),
+            }
+            scratch.truncate(base)
+            scratch.push(step)?
+            keys.add(canon.local, scratch.as_slice())?
+        }
+        Ok()
+    }
+
+    // Gives `dst` every part `src` has and the other way round.
+    fn mirror_keys(
+        self: &Terms,
+        ctx: &Ctx,
+        function: &Function,
+        types: &Types,
+        dst: PlaceId,
+        src: PlaceId,
+        keys: &mut Keys,
+    ) Stop!void {
+        defer var to = List(Step).init(ctx.alloc())
+        defer var from = List(Step).init(ctx.alloc())
+        let d = function.place(dst)
+        let s = function.place(src)
+        let a = self.canonical(ctx, function, types, d.local, d.path, &mut to)?
+        let b = self.canonical(ctx, function, types, s.local, s.path, &mut from)?
+        if a.cut != .Whole or b.cut != .Whole { return Ok() }
+        keys.mirror(b.local, from.as_slice(), a.local, to.as_slice())?
+        keys.mirror(a.local, to.as_slice(), b.local, from.as_slice())
     }
 
     // Adds the places a call's summary names, and their prefixes.
@@ -536,7 +616,7 @@ pub const Terms = linear struct {
         let named: ?ParamPath = match summary.result {
             .Field(p) => Some(p),
             .LenOf(p) => Some(p),
-            .Below(index) => Some(ParamPath { index, path: &[] }),
+            .Below(index) => Some(ParamPath { index, path: Path.empty() }),
             .Unknown => None,
         }
         let p = named ?? return Ok()
@@ -560,9 +640,18 @@ pub const Terms = linear struct {
         let view = function.place(place)
         defer var path = List(Projection).init(ctx.alloc())
         path.extend_from_slice(view.path)?
-        for step in p.path { path.push(projection_of(step) ?? return Ok(None))? }
+        var length = false
+        for step in p.path.steps() {
+            if step is .Len {
+                length = true
+                break
+            }
+            path.push(projection_of(step) ?? return Ok(None))?
+        }
         let canon = self.canonical(ctx, function, types, view.local, path.as_slice(), out)?
-        Ok(if canon.cut == .Whole { Some(canon.local) } else { None })
+        if canon.cut != .Whole { return Ok(None) }
+        if length { out.push(Step.Len)? }
+        Ok(Some(canon.local))
     }
 
     // Gives the sorted keys their ids, parents, subtree ends, types and kinds.
@@ -717,7 +806,14 @@ pub const Terms = linear struct {
                 .Call(v) => self.call_effect(C, ctx, function, types, callees, &v)?,
                 .Intrinsic(v) => {
                     for arg in v.args {
-                        self.argument_forgets(ctx, function, types, &arg, Writes.All)?
+                        self.argument_forgets(
+                            ctx,
+                            function,
+                            types,
+                            &arg,
+                            &RangeSummary.unknown(),
+                            0,
+                        )?
                     }
                     Relation.None
                 },
@@ -757,7 +853,7 @@ pub const Terms = linear struct {
             },
             .MakeView(v) => {
                 if v.mode == .Exclusive {
-                    self.argument_forgets(ctx, function, types, &v.arg, Writes.All)?
+                    self.argument_forgets(ctx, function, types, &v.arg, &RangeSummary.unknown(), 0)?
                 }
             },
             .Cast(v) => {
@@ -818,13 +914,13 @@ pub const Terms = linear struct {
     ) Stop!Relation {
         let summary = summary_of(C, callees, call)
         for (index, arg) in call.args.enumerate() {
-            self.argument_forgets(ctx, function, types, &arg, summary.writes_of(index))?
+            self.argument_forgets(ctx, function, types, &arg, &summary, index.truncate(u32))?
         }
         defer var scratch = List(Step).init(ctx.alloc())
         let named: ?ParamPath = match summary.result {
             .Field(p) => Some(p),
             .LenOf(p) => Some(p),
-            .Below(index) => Some(ParamPath { index, path: &[] }),
+            .Below(index) => Some(ParamPath { index, path: Path.empty() }),
             .Unknown => None,
         }
         let p = named ?? return Ok(.None)
@@ -853,7 +949,8 @@ pub const Terms = linear struct {
         function: &Function,
         types: &Types,
         arg: &Operand,
-        writes: Writes,
+        summary: &RangeSummary,
+        index: u32,
     ) Stop!void {
         let .Move(place) = *arg else { return Ok() }
         let ty = place_type(ctx, function, types, place)? ?? return Ok()
@@ -863,17 +960,18 @@ pub const Terms = linear struct {
         }
         let view = function.place(place)
         defer var path = List(Projection).init(ctx.alloc())
-        match writes {
+        match summary.writes(index) {
             .Nothing => {},
             .All => {
                 path.extend_from_slice(view.path)?
                 path.push(Projection.Deref)?
                 self.forget_canonical(ctx, function, types, view.local, path.as_slice())?
             },
-            .Paths(paths) => for written in paths {
+            .Some => for written in summary.written() {
+                if written.index != index { continue }
                 path.clear()
                 path.extend_from_slice(view.path)?
-                for step in written { path.push(projection_of(step) ?? break)? }
+                for step in written.path.steps() { path.push(projection_of(step) ?? break)? }
                 self.forget_canonical(ctx, function, types, view.local, path.as_slice())?
             },
         }
@@ -1150,6 +1248,29 @@ const Keys = linear struct {
     // Adds `steps` and every prefix of it; a slice gets its length too.
     fn add_with_prefixes(self: &mut Keys, local: LocalId, steps: []Step) Stop!void {
         for n in 0..=steps.len { self.add(local, steps.slice(0, n) ?? &[])? }
+        Ok()
+    }
+
+    // Adds, for every key below `from`, the same key below `to`.
+    fn mirror(
+        self: &mut Keys,
+        from_local: LocalId,
+        from: []Step,
+        to_local: LocalId,
+        to: []Step,
+    ) Stop!void {
+        defer var key = List(Step).init(self.steps.alloc)
+        for index in 0..self.entries.len() {
+            let (local, first, len) = *(self.entries.get(index) ?? break)
+            if local != from_local or (len as usize) <= from.len { continue }
+            let steps = self.steps.as_slice().slice(first as usize, (first + len) as usize)
+                ?? continue
+            if not is_prefix(from, steps) { continue }
+            key.clear()
+            key.extend_from_slice(to)?
+            key.extend_from_slice(steps.slice(from.len, steps.len) ?? continue)?
+            self.add(to_local, key.as_slice())?
+        }
         Ok()
     }
 
