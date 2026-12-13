@@ -1,0 +1,143 @@
+// backend.link.run: carrying out a plan, with lld in this process or with a C compiler driver,
+// then checking what was written.
+//
+// Exports, each imported by name (`import backend.link.run.link`): `link`, `Linker`.
+//
+// The linker is lld linked into the compiler (`std.llvm.lld`), the default; `CHARMI_LINKER=cc`
+// (specification 8.1 step 9) makes the driver choose a C compiler driver instead, which runs as a
+// process with the plan's words (`backend.link.args.cc_args`).  The `Env` is the caller's
+// capability for the process and for reading the executable back; nothing else of the system is
+// read.  A failed link becomes diagnostics (`backend.link.report`); a linked ELF executable is
+// read back and checked (`backend.link.image`) before it counts as linked.
+
+import backend.link.args.Args
+import backend.link.args.cc_args
+import backend.link.args.lld_args
+import backend.link.image.check_image
+import backend.link.image.read_image
+import backend.link.plan.Kind
+import backend.link.plan.Plan
+import backend.link.plan.Roots
+import backend.link.report.ExternDecl
+import backend.link.report.Reported
+import backend.link.report.diagnose
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.message_of
+import std.llvm.lld
+import std.llvm.lld.Flavor
+import std.process.Command
+
+/// Which program links.
+pub const Linker = enum {
+    /// lld, in this process.
+    Lld,
+    /// A C compiler driver: its program and the words that choose its target (`zig cc -target
+    /// T`, `clang`).
+    Driver([][]u8),
+}
+
+/// Links `plan` with `linker`, the paths under `roots`.  True when the executable is written and
+/// passes the checks; otherwise the diagnostics are in `out`, their text in `alloc` (the job's
+/// memory), with `externs` naming the declarations an undefined function is reported at.
+pub fn link(
+    env: &Env,
+    alloc: Allocator,
+    plan: &Plan,
+    roots: &Roots,
+    linker: Linker,
+    externs: []ExternDecl,
+    out: &mut List(Reported),
+) Stop!bool {
+    defer let args = match linker {
+        .Lld => lld_args(alloc, plan, roots)?,
+        .Driver(driver) => cc_args(alloc, plan, roots, driver)?,
+    }
+    defer var words = List([]u8).init(alloc)
+    args.slices(&mut words)?
+    defer var printed = List(u8).init(alloc)
+    let linked = match linker {
+        .Lld => run_lld(alloc, plan.kind, words.as_slice(), &mut printed)?,
+        .Driver(_) => run_driver(env, alloc, words.as_slice(), &mut printed)?,
+    }
+    if not linked {
+        defer let command = command_text(alloc, plan.kind, &linker, &args)?
+        diagnose(alloc, plan.kind, command.as_slice(), printed.as_slice(), externs, out)?
+        return Ok(false)
+    }
+    checked(env, alloc, plan, roots, out)
+}
+
+// Runs lld in process; what it printed goes to `printed`.
+fn run_lld(alloc: Allocator, kind: Kind, words: [][]u8, printed: &mut List(u8)) Stop!bool {
+    let flavor = match kind {
+        .StaticPie | .StaticExec => Flavor.Elf,
+        .MachOExec => .MachO,
+        .WasmCommand => .Wasm,
+    }
+    defer var ignored = List(u8).init(alloc)
+    match lld.link(alloc, flavor, words, &mut ignored, printed) {
+        Ok(linked) => Ok(linked),
+        Err(.OutOfMemory) => Err(.OutOfMemory),
+        // A plan's words hold no NUL, and a lost lld is a fact of this process, not of the
+        // program: both are the compiler's failures.
+        Err(.BadArgument) | Err(.CannotRunAgain) => Err(.Bug),
+    }
+}
+
+// Runs the C compiler driver `words` as a process; its standard error goes to `printed`.
+fn run_driver(env: &Env, alloc: Allocator, words: [][]u8, printed: &mut List(u8)) Stop!bool {
+    let ran = env.spawner().output(alloc, &Command.init(words)).ok() ?? return Ok(false)
+    defer ran.deinit()
+    printed.extend_from_slice(ran.stderr.as_slice())?
+    Ok(ran.status.success())
+}
+
+// The command as one line, for a diagnostic's note.
+fn command_text(alloc: Allocator, kind: Kind, linker: &Linker, args: &Args) Stop!List(u8) {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    if *linker is .Lld { text.extend_from_slice(kind.linker())? }
+    for i in 0..args.len() {
+        if text.len() > 0 { text.push(b' ')? }
+        text.extend_from_slice(args.get(i) ?? return Err(.Bug))?
+    }
+    Ok(text)
+}
+
+// Reads the written ELF executable back and checks it; true when it passes.
+fn checked(
+    env: &Env,
+    alloc: Allocator,
+    plan: &Plan,
+    roots: &Roots,
+    out: &mut List(Reported),
+) Stop!bool {
+    if plan.kind != .StaticPie and plan.kind != .StaticExec { return Ok(true) }
+    defer let path = plan.output(alloc, roots)?
+    let Some(bytes) = env.fs().read_file(alloc, path.as_slice()).ok() else {
+        let message = message_of(
+            alloc,
+            fmt("cannot read the linked executable {}", path.as_slice()).to_string(alloc),
+        )
+        out.push(Reported {
+            decl: None,
+            diagnostic: Builder.bare(alloc, Code.LinkFailed, message).finish()
+        })?
+        return Ok(false)
+    }
+    defer bytes.deinit()
+    let Some(image) = read_image(bytes.as_slice()).ok() else {
+        let b = Builder.bare(
+            alloc,
+            Code.LinkFailed,
+            "the linker wrote an executable this compiler cannot read",
+        )
+        out.push(Reported { decl: None, diagnostic: b.finish() })?
+        return Ok(false)
+    }
+    let Some(problem) = check_image(alloc, &image, plan.kind) else { return Ok(true) }
+    out.push(Reported { decl: None, diagnostic: problem })?
+    Ok(false)
+}

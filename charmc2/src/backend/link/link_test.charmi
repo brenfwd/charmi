@@ -1,0 +1,319 @@
+// backend.link.link_test: a plan's arguments, the diagnostics of failed links, the frame sizes of
+// LLVM's objects, and links run by the lld inside the compiler: the executable is read back and
+// run on this host.
+//
+// Exports nothing.  The objects linked are `backend.obj.samples`' x86-64 one, whose `main`
+// returns `EXIT_STATUS` (absolute relocations included: a fixed-address executable takes them,
+// a position-independent one must refuse them), and LLVM-libc is found as `backend.obj.toolchain`
+// finds it; without it the run tests skip.
+
+import backend.link.args.Args
+import backend.link.args.cc_args
+import backend.link.args.lld_args
+import backend.link.image.ElfKind
+import backend.link.image.Image
+import backend.link.image.read_image
+import backend.link.plan.ENTRY
+import backend.link.plan.Path
+import backend.link.plan.Plan
+import backend.link.plan.Request
+import backend.link.plan.Roots
+import backend.link.plan.plan
+import backend.link.report.ExternDecl
+import backend.link.report.Reported
+import backend.link.report.diagnose
+import backend.link.run.Linker
+import backend.link.run.link
+import backend.link.stack.frame_sizes
+import backend.obj.builder.ObjectBuilder
+import backend.obj.builder.Place
+import backend.obj.builder.SymbolDef
+import backend.obj.kinds.SectionKind
+import backend.obj.samples.EXIT_STATUS
+import backend.obj.samples.Sample
+import backend.obj.samples.sample
+import backend.obj.testctx.TestCtx
+import backend.obj.toolchain.find_libc
+import backend.obj.write.write_object
+import base.ctx.Ctx
+import base.hash.Fingerprint
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Pos
+import std.fs.TempDir
+import std.process.Command
+import std.process.ExitStatus
+import std.testing
+import targets.arch.Platform
+import targets.target.Target
+
+const FRAMES_X86: []u8 = @embed_file("../obj/fixtures/llvm/frames_x86_64_elf.o")
+const FRAMES_A64: []u8 = @embed_file("../obj/fixtures/llvm/frames_aarch64_elf.o")
+
+// The roots of the argument tests.
+// The key of the declaration the diagnostic tests report at.
+const DECL_KEY: [16]u8 = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+
+const ROOTS: Roots = Roots { libc: "/libc", rt: "/rt", sdk: "/sdk", build: "/b", deps: "/deps" }
+
+// A request with one object and the start-up module's, for `platform`.
+fn request(platform: Platform, pie: bool, objects: []Path, links: [][]u8) Request {
+    Request {
+        target: Target.init(platform),
+        pie,
+        debug: false,
+        lto: false,
+        main_stack: 8388608,
+        objects,
+        runtime: None,
+        links,
+        vendored: &[],
+        link_args: &[],
+        output: Path { root: .Build, rel: "main" },
+    }
+}
+
+// The plan of `req`, which is not refused.
+fn plan_of(ctx: &Ctx, req: &Request) Stop!Plan {
+    var buf = Buf.for_file(ctx.alloc())
+    let made = plan(ctx.alloc(), req, &mut buf)
+    buf.deinit()
+    let Some(p) = made? else { return Err(ctx.bug("test: the request is refused")) }
+    Ok(p)
+}
+
+// The arguments as one line.
+fn joined(args: &Args, alloc: Allocator) Stop!List(u8) {
+    var line = List(u8).init(alloc)
+    errdefer line.deinit()
+    for i in 0..args.len() {
+        if i > 0 { line.push(b' ')? }
+        line.extend_from_slice(args.get(i) ?? "")?
+    }
+    Ok(line)
+}
+
+fn argument_lines(ctx: &Ctx) Stop!(List(u8), List(u8)) {
+    let req = request(.X86_64Linux, true, &[Path { root: .Build, rel: "main.o" }], &["zstd"])
+    defer let p = plan_of(ctx, &req)?
+    defer let lld = lld_args(ctx.alloc(), &p, &ROOTS)?
+    defer let cc = cc_args(ctx.alloc(), &p, &ROOTS, &["zig", "cc", "-target", "x86_64-linux"])?
+    Ok((joined(&lld, ctx.alloc())?, joined(&cc, ctx.alloc())?))
+}
+
+test "lld reads the plan's words; a C compiler driver gets the linker's behind -Wl," (
+    alloc: Allocator,
+) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let made = argument_lines(&ctx)
+    let (lld, cc) = TestCtx.result((List(u8), List(u8)), ctx, made)?
+    defer lld.deinit()
+    defer cc.deinit()
+    testing.expect_eq(
+        []u8,
+        "-static -pie --no-dynamic-linker -z text -z pack-relative-relocs -e charmi.entry --gc-sections --no-dependent-libraries --strip-debug -o /b/main /libc/crt1.o /libc/crti.o /b/main.o -L/libc -lzstd /libc/libc.a /libc/libm.a /libc/libclang_rt.builtins-x86_64.a /libc/crtn.o",
+        lld.as_slice(),
+    )?
+    testing.expect_eq(
+        []u8,
+        "zig cc -target x86_64-linux -static-pie -nostdlib -nostartfiles -Wl,-static -Wl,-pie -Wl,--no-dynamic-linker -Wl,-z,text -Wl,-z,pack-relative-relocs -Wl,-e,charmi.entry -Wl,--gc-sections -Wl,--no-dependent-libraries -Wl,--strip-debug -o /b/main /libc/crt1.o /libc/crti.o /b/main.o -L/libc -lzstd /libc/libc.a /libc/libm.a /libc/libclang_rt.builtins-x86_64.a /libc/crtn.o",
+        cc.as_slice(),
+    )?
+}
+
+// A diagnosis of `output` for an ELF link, with one `extern "c"` function `missing_fn`.
+fn diagnosed(ctx: &Ctx, output: []u8, out: &mut List(Reported)) Stop!void {
+    let externs = [
+        ExternDecl {
+            symbol: "missing_fn",
+            decl: Fingerprint.from_bytes(&DECL_KEY),
+            at: Pos.rel(4, 9)
+        }
+    ]
+    Ok(diagnose(ctx.alloc(), .StaticPie, "ld.lld ...", output, &externs, out)?)
+}
+
+test "lld's errors become the codes of the linking family" (alloc: Allocator) {
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    var out = List(Reported).init(alloc)
+    defer out.deinit()
+    let cases = [
+        "ld.lld: error: undefined symbol: missing_fn\n>>> referenced by main.o:(charmi.main)\n",
+        "ld.lld: error: unable to find library -lzork\n",
+        "ld.lld: error: relocation R_X86_64_32 cannot be used against local symbol; recompile with -fPIC\n",
+        "ld.lld: error: undefined symbol: charmi.helper\n",
+    ]
+    var done: Stop!void = Ok()
+    for text in cases { if done is Ok(_) { done = diagnosed(&ctx, text, &mut out) } }
+    TestCtx.done(ctx, done)?
+    testing.expect_eq(4usize, out.len())?
+    let want = [Code.StaticUnavailable, .LinkFailed, .LinkFailed, .LinkFailed]
+    for (i, r) in out.as_slice().enumerate() {
+        let Some(code) = want.get(i) else { return Err(testing.fail("a diagnostic too many")) }
+        testing.expect(r.diagnostic.code == *code)?
+        testing.expect((r.decl is Some(_)) == (i == 0))?
+    }
+    let first = out.as_slice().get(0) ?? return Err(testing.fail("no diagnostic"))
+    testing.expect_eq(
+        []u8,
+        "`missing_fn` is not available in static builds",
+        first.diagnostic.message,
+    )?
+    let second = out.as_slice().get(1) ?? return Err(testing.fail("no second diagnostic"))
+    testing.expect_eq([]u8, "cannot find the static library `zork`", second.diagnostic.message)?
+}
+
+test "the frame sizes of LLVM's objects, by name, as llvm-readobj --stack-sizes reads them" (
+    alloc: Allocator,
+) {
+    for (object, leaf, caller) in [(FRAMES_X86, 0u64, 24u64), (FRAMES_A64, 64u64, 32u64)] {
+        let sizes = frame_sizes(alloc, &[object]).ok() ?? return Err(testing.fail("not read"))
+        defer sizes.deinit()
+        testing.expect_eq(2usize, sizes.len())?
+        testing.expect_eq(Some(leaf), sizes.get("leaf"))?
+        testing.expect_eq(Some(caller), sizes.get("caller"))?
+        let (first, _) = sizes.at(0) ?? return Err(testing.fail("no first"))
+        testing.expect_eq([]u8, "caller", first)?
+    }
+}
+
+// The x86-64 sample object's bytes.
+fn sample_object(ctx: &Ctx, alloc: Allocator) Stop!List(u8) {
+    var b = ObjectBuilder.init(ctx.alloc())
+    defer b.deinit()
+    sample(ctx, &mut b, Sample.X86Elf)?
+    write_object(ctx, alloc, &b, &Target.init(.X86_64Linux))
+}
+
+// A stand-in for the start-up module's object, which the driver compiles: `charmi.entry` as one
+// `ud2`.  The executables linked with it are read back, never run.
+fn entry_object(ctx: &Ctx, alloc: Allocator) Stop!List(u8) {
+    var b = ObjectBuilder.init(ctx.alloc())
+    defer b.deinit()
+    let at = b.append(ctx, SectionKind.Code, &UD2, 16)?
+    let place = Some(Place { section: .Code, offset: at })
+    _ = b.add_symbol(ctx, SymbolDef { name: ENTRY, place, size: UD2.len as u64, kind: .Function })?
+    write_object(ctx, alloc, &b, &Target.init(.X86_64Linux))
+}
+
+// x86-64's `ud2`: the stand-in entry faults if it ever runs.
+const UD2: [2]u8 = [0x0f, 0x0b]
+
+// What linking the sample made: whether it linked, how many diagnostics, whether every one is
+// F0201, and the executable read back.
+const Outcome = struct {
+    linked: bool,
+    reported: usize,
+    all_link_failed: bool,
+}
+
+// Writes `bytes` as `name` into `dir`.
+fn put(env: &Env, ctx: &Ctx, dir: &TempDir, name: []u8, bytes: []u8) Stop!void {
+    defer let path = dir.join(ctx.alloc(), name).ok() ?? return Err(.OutOfMemory)
+    if env.fs().write_file(path.as_slice(), bytes) is Err(_) {
+        return Err(ctx.bug("test: cannot write"))
+    }
+    Ok()
+}
+
+// Writes the sample object (and, with `runtime`, the stand-in entry) into `dir` and links it as
+// `pie` says.
+fn link_sample(
+    env: &Env,
+    ctx: &Ctx,
+    dir: &TempDir,
+    libc: []u8,
+    pie: bool,
+    runtime: bool,
+) Stop!Outcome {
+    let alloc = ctx.alloc()
+    defer let object = sample_object(ctx, alloc)?
+    put(env, ctx, dir, "sample.o", object.as_slice())?
+    defer let entry = entry_object(ctx, alloc)?
+    put(env, ctx, dir, "entry.o", entry.as_slice())?
+    defer let build = dir.join(alloc, "").ok() ?? return Err(.OutOfMemory)
+    var req = request(.X86_64Linux, pie, &[Path { root: .Build, rel: "sample.o" }], &["m"])
+    if runtime { req.runtime = Some(Path { root: .Build, rel: "entry.o" }) }
+    defer let p = plan_of(ctx, &req)?
+    let roots = Roots { libc, rt: "", sdk: "", build: build.as_slice(), deps: "" }
+    defer var out = List(Reported).init(alloc)
+    let linked = link(env, alloc, &p, &roots, Linker.Lld, &[], &mut out)?
+    for r in out.as_slice() {
+        env.eprintln("{}: {}", r.diagnostic.code.text(), r.diagnostic.message)
+    }
+    var all_link_failed = true
+    for r in out.as_slice() {
+        all_link_failed = all_link_failed and r.diagnostic.code == Code.LinkFailed
+    }
+    Ok(Outcome { linked, reported: out.len(), all_link_failed })
+}
+
+// The linked `main` of `dir`, read back.
+fn image_of(env: &Env, alloc: Allocator, dir: &TempDir) !Image {
+    let exe = dir.join(alloc, "main")?
+    defer exe.deinit()
+    let bytes = env.fs().read_file(alloc, exe.as_slice())?
+    defer bytes.deinit()
+    Ok(read_image(bytes.as_slice())?)
+}
+
+// Links the sample in `dir` against LLVM-libc; `None` (the test skips) without LLVM-libc.
+fn linked_sample(env: &Env, dir: &TempDir, pie: bool, runtime: bool) !?Outcome {
+    let alloc = env.allocator()
+    let Some(lib) = find_libc(env, alloc)? else { return Ok(None) }
+    defer lib.deinit()
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let made = link_sample(env, &ctx, dir, lib.as_slice(), pie, runtime)
+    Ok(Some(TestCtx.result(Outcome, ctx, made)?))
+}
+
+const NO_LIBC: []u8 = "no LLVM-libc for x86-64: set $CHARMI_LLVM_LIBC"
+
+test "lld in process links a fixed-address executable that runs, read back as static" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let outcome = linked_sample(env, &dir, false, false)? ?? return testing.skip(NO_LIBC)
+    testing.expect(outcome.linked and outcome.reported == 0)?
+    let image = image_of(env, env.allocator(), &dir)?
+    testing.expect(image.kind == ElfKind.Fixed and not image.interpreter and image.needed == 0)?
+    let exe = dir.join(env.allocator(), "main")?
+    defer exe.deinit()
+    let status = env.spawner().status(env.allocator(), &Command.init(&[exe.as_slice()]))?
+    testing.expect(status == ExitStatus.Exited(EXIT_STATUS))?
+}
+
+test "a static position-independent executable has an entry and only RELATIVE relocations" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let outcome = linked_sample(env, &dir, true, true)? ?? return testing.skip(NO_LIBC)
+    testing.expect(outcome.linked and outcome.reported == 0)?
+    let image = image_of(env, env.allocator(), &dir)?
+    testing.expect(image.kind == ElfKind.PositionIndependent and image.entry != 0)?
+    testing.expect(not image.interpreter and image.needed == 0 and image.relro)?
+    testing.expect(image.relr_bytes > 0 or image.relative > 0)?
+    testing.expect(image.irelative == 0 and image.other is None)?
+}
+
+test "a position-independent link without the start-up's entry is F0201" (env: &Env, dir: TempDir) {
+    let outcome = linked_sample(env, &dir, true, false)? ?? return testing.skip(NO_LIBC)
+    testing.expect(not outcome.linked and outcome.reported == 1 and outcome.all_link_failed)?
+}
+
+test "the same link twice writes the same bytes" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let exe = dir.join(alloc, "main")?
+    defer exe.deinit()
+    _ = linked_sample(env, &dir, true, true)? ?? return testing.skip(NO_LIBC)
+    let first = env.fs().read_file(alloc, exe.as_slice())?
+    defer first.deinit()
+    _ = linked_sample(env, &dir, true, true)?
+    let second = env.fs().read_file(alloc, exe.as_slice())?
+    defer second.deinit()
+    testing.expect(first.as_slice() == second.as_slice())?
+}
