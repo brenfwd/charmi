@@ -49,6 +49,9 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
   union writes it as `E!T`; the help of the compile-time side-effect diagnostic says what section 6.1 says
   (compile-time code may create and consume linear values; its result may not be one).
 - A `select` evaluated at compile time is reported at the `select` keyword, not inside the standard library.
+- A type that holds itself by value (T0502) is one diagnostic per cycle, at its first member in source order with
+  a note per link, not one per member; a link through `?T` or an array names the nominal types alone
+  (`` `B.a` stores `A` by value ``), not the wrapper (`?A`) and its `Some` (sema/decl, sema/queries/infinite).
 - An unknown key in any table of `charmi.toml`, `[package.dist.hooks]` included, is a diagnostic.
 - A manifest error inside an inline table (a target, a profile, a generate step written inline) points at the
   entry; the installed compiler prints some of these with no location.

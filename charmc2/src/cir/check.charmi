@@ -19,6 +19,7 @@ import cir.inst.Assign
 import cir.inst.Binary
 import cir.inst.BinaryOp
 import cir.inst.Call
+import cir.inst.Callee
 import cir.inst.Cast
 import cir.inst.Discriminant
 import cir.inst.Inst
@@ -49,6 +50,7 @@ import types.key.SELF
 import types.key.TypeId
 import types.key.TypeKey
 import types.key.USIZE
+import types.key.ValueId
 
 /// A rule of CIR that a function can break.
 pub const Rule = enum {
@@ -183,6 +185,12 @@ pub fn call_result(ctx: &Ctx, function: &Function, types: &Types, v: &Call) Stop
     }
     if types.key(signature) is .Fn(key) { return Ok(Some(key.result)) }
     Ok(None)
+}
+
+// The function type of a call's callee, or the rule the callee breaks.
+const Signature = enum {
+    Typed(TypeId),
+    Broken(Rule),
 }
 
 fn verdict(well_typed: bool) ?Rule { if well_typed { None } else { Some(.Type) } }
@@ -422,7 +430,26 @@ const Rules = struct {
                 Ok(self.pointer_cast(v, from, to))
             },
             .FnToPtr => Ok(from == to and self.types.key(from) is .Fn(_) and v.arg is .Const(_)),
+            .DropPromise => Ok(self.drops_promise(from, to)),
         }
+    }
+
+    // `to` is the function type `from` with some `@noescape` promises dropped, and no other
+    // difference.
+    fn drops_promise(self: &Rules, from: TypeId, to: TypeId) bool {
+        let TypeKey.Fn(source) = self.types.key(from) else { return false }
+        let TypeKey.Fn(made) = self.types.key(to) else { return false }
+        if from == to or source.result != made.result or source.params.len != made.params.len {
+            return false
+        }
+        if source.conv != made.conv or source.variadic != made.variadic { return false }
+        for (index, param) in source.params.enumerate() {
+            let other = made.params.get(index) ?? return false
+            if other.ty != param.ty or (other.escape == .Never and param.escape != .Never) {
+                return false
+            }
+        }
+        true
     }
 
     // The lane type of a vector type, the type itself otherwise.
@@ -595,13 +622,9 @@ const Rules = struct {
     }
 
     fn call(self: &Rules, function: &Function, v: &Call) Stop!?Rule {
-        let signature = match v.callee {
-            .Direct(target) => {
-                if not (self.types.pool.value_key(target) is .Fn(_)) { return Ok(Some(.Callee)) }
-                self.types.type_of(target)
-            },
-            .Indirect(target) => self.of(function, &target)? ?? return Ok(Some(.PlaceType)),
-            .Method(method) => method.sig,
+        let signature = match self.signature(function, &v.callee)? {
+            .Typed(ty) => ty,
+            .Broken(rule) => return Ok(Some(rule)),
         }
         if v.spawn is Some(spawn) and not (self.types.pool.value_key(spawn.body) is .Fn(_)) {
             return Ok(Some(.Callee))
@@ -623,6 +646,31 @@ const Rules = struct {
             }
         }
         self.call_result(function, v, &key)
+    }
+
+    // The function type a call of `callee` checks its arguments against, or the rule the callee
+    // breaks.
+    fn signature(self: &Rules, function: &Function, callee: &Callee) Stop!Signature {
+        match *callee {
+            .Direct(target) => {
+                if not (self.types.pool.value_key(target) is .Fn(_)) { return Ok(.Broken(.Callee)) }
+                Ok(.Typed(self.types.type_of(target)))
+            },
+            .Indirect(target) => {
+                let ty = self.of(function, &target)? ?? return Ok(.Broken(.PlaceType))
+                let closure = self.types.closure_of(self.ctx, ty)? ?? return Ok(.Typed(ty))
+                if not self.takes_first(closure.function, ty) { return Ok(.Broken(.Callee)) }
+                Ok(.Typed(closure.call))
+            },
+            .Method(method) => Ok(.Typed(method.sig)),
+        }
+    }
+
+    // True when the function `target` takes a value of type `first` as its first parameter: a
+    // closure's function takes the closure as it is passed (by value, `&` or `&mut`).
+    fn takes_first(self: &Rules, target: ValueId, first: TypeId) bool {
+        let TypeKey.Fn(key) = self.types.key(self.types.type_of(target)) else { return false }
+        if key.params.get(0) is Some(param) { param.ty == first } else { false }
     }
 
     // Why a further operand of a C-variadic call has a type C does not pass there, `None` when

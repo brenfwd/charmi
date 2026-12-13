@@ -1,0 +1,423 @@
+// sema.decl.typedecl: the `type_of_decl` query, what a nominal type is made of.
+//
+// Exports, each imported by name (`import sema.decl.typedecl.type_of_decl`): `type_of_decl`.
+//
+// The key is a nominal type whose declaration is the holder of a type body (`const S = struct
+// { .. }`, a later body of the same parent) or a `distinct` constant: `sema/tyexpr` makes these
+// types (`declared_type`).  The type expression is the constant's value under its own attributes
+// and visibility; the attributes of the constant and of the type expression are checked together
+// (`@repr(c) const S = struct ..` and `const S = @repr(c) struct ..` say the same).
+//
+// The parts, per kind:
+//
+// - struct, union: the fields in declaration order with their types (`type_of_syntax` with
+//   `Self` the type itself), visibility as written and whether they have a default;
+// - enum: the variants with their payloads (one type, or a tuple of several), the tag type of
+//   `enum(T)`, the discriminants written with `= N` (`sema.decl.enums`), `@repr(c)`;
+// - interface: the embedded interfaces, the associated constants and the methods as `fn` types
+//   whose receiver is `types.key.SELF` (from `signature`);
+// - distinct: the base type and the options (`sema.decl.distinct`).
+//
+// The member table, the release method and the marks are `sema.decl.members`'.  A type holds the
+// types of its fields and payloads by value, and through arrays, tuples and options the types in
+// those: `type_of_decl` asks for each of those nominal types, so a type that holds itself by
+// value is a cycle of this query, reported once (T0502) by `sema.queries.cycles`, every member
+// getting a shape without fields.  It reads `item_head` of the declaration, never a body.
+//
+// Not yet: a type a type function makes (arguments), the shape of an inferred error set
+// (`sema/errset`) and of a closure (`sema/body`), associated-constant defaults (`const_value`).
+
+import base.decl.Segment
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.message_of
+import index.entry.Vis
+import sema.builtin.attributes.Place
+import sema.decl.attrs.Said
+import sema.decl.attrs.Spot
+import sema.decl.attrs.check_attrs
+import sema.decl.distinct.distinct_shape
+import sema.decl.enums.enum_shape
+import sema.decl.items.vis_of
+import sema.decl.members.Table
+import sema.decl.members.member_table
+import sema.decl.parts.Parts
+import sema.decl.parts.field_type
+import sema.decl.parts.member_attrs
+import sema.decl.standin.Site
+import sema.decl.standin.type_of_syntax
+import sema.decl.written.Written
+import sema.queries.host.Host
+import sema.queries.item_head.ItemHead
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.FieldInfo
+import sema.queries.type_of_decl.TypeDecl
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.query.db.Db
+import std.str.fmt
+import syntax.tree.Node
+import syntax.tree.Syntax
+import syntax.view.BodyView
+import syntax.view.ConstView
+import syntax.view.Decl
+import syntax.view.FnView
+import syntax.view.MemberView
+import types.facts.AssocConst
+import types.facts.Field
+import types.facts.InterfaceShape
+import types.facts.Method
+import types.facts.Shape
+import types.facts.StructShape
+import types.key.ERROR
+import types.key.FnKey
+import types.key.NominalKind
+import types.key.Param
+import types.key.SELF
+import types.key.TypeId
+
+/// What the nominal type `key` is made of.
+pub fn type_of_decl(db: &Db(Host), key: &TypeKey) Stop!TypeDecl {
+    let host = db.host()
+    let ctx = db.ctx()
+    let .Nominal(nominal) = host.pool.type_key(key.id) else {
+        return Err(ctx.bug("sema.decl.typedecl: type_of_decl of a structural type"))
+    }
+    if nominal.args.len > 0 {
+        return Err(ctx.unimplemented("the parts of a type a type function makes"))
+    }
+    match nominal.kind {
+        .ErrorSet => return Err(ctx.unimplemented("the shape of an inferred error set")),
+        .Closure => return Err(ctx.unimplemented("the shape of a closure's type")),
+        .Opaque => {
+            var opaque = TypeDecl.empty()
+            opaque.shape = .Opaque
+            return Ok(opaque)
+        },
+        .Struct | .Enum | .Union | .Interface | .Distinct => {},
+    }
+    _ = db.get(ItemHead, DeclKey.from(nominal.decl))?
+    let Some(written) = Written.find(db, nominal.decl)? else {
+        return Err(ctx.bug("sema.decl.typedecl: a nominal type no file declares"))
+    }
+    var out = Buf.for_decl(ctx.alloc(), host.decls.fingerprint(nominal.decl))
+    let made = build(db, &written, key.id, nominal.kind, &mut out)
+    db.report(out)?
+    made
+}
+
+/// The type expression a type's declaration writes, under its own attributes and visibility.
+fn expression(written: &Written) Decl {
+    let syn = written.syn()
+    if ConstView.from(syn, written.view.core) is Some(constant) {
+        if constant.value() is Some(value) { return Decl.from(syn, value) }
+    }
+    written.view
+}
+
+// The parts of the type `ty` of kind `kind` that `written` declares.
+fn build(
+    db: &Db(Host),
+    written: &Written,
+    ty: TypeId,
+    kind: NominalKind,
+    out: &mut Buf,
+) Stop!TypeDecl {
+    let syn = written.syn()
+    let inner = expression(written)
+    let name = syn.token_text(
+        written.entry_name_tok(written.record()) ?? syn.main_token(written.view.core),
+    )
+    let spot = Spot { place: place_of(syn, kind, inner.core), name }
+    let outer = check_attrs(db, written, out, written.view.attrs(), spot)?
+    let said = merge(
+        outer,
+        if inner.outer != written.view.outer {
+            check_attrs(db, written, out, inner.attrs(), spot)?
+        } else {
+            Said.NOTHING
+        },
+    )
+    let site = Site {
+        syntax: &written.source,
+        module: written.module,
+        self_type: Some(ty),
+        generics: &[],
+        env: .Decl(written.decl),
+        uses: None,
+    }
+    let parts = parts_of(db, written, &site, kind, inner.core, said, name, out)?
+    let is_linear = if BodyView.from(syn, inner.core) is Some(body) {
+        body.is_linear()
+    } else {
+        false
+    }
+    let table: Table = member_table(db, written, kind, is_linear, said, out)?
+    hold_by_value(db, &parts.shape)?
+    let destructure = if inner.vis() is Some(vis) and vis.is_destructure() {
+        vis_of(&vis)
+    } else {
+        Vis.Private
+    }
+    Ok(TypeDecl {
+        shape: parts.shape,
+        marks: table.marks,
+        fields: parts.fields,
+        members: table.rows,
+        release: table.release,
+        destructure,
+    })
+}
+
+// The shape of a type of kind `kind` whose type expression is `node`, and its fields' facts.
+fn parts_of(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    kind: NominalKind,
+    node: Node,
+    said: Said,
+    name: []u8,
+    out: &mut Buf,
+) Stop!Parts {
+    Ok(
+        match kind {
+            .Struct | .Union => fields_of(db, written, site, kind, said, out)?,
+            .Enum => Parts {
+                shape: .Enum(enum_shape(db, written, site, node, said, name, out)?),
+                fields: &[]
+            },
+            .Interface => Parts {
+                shape: .Interface(interface_shape(db, written, node)?),
+                fields: &[]
+            },
+            .Distinct => Parts {
+                shape: .Distinct(distinct_shape(db, written, site, node, out)?),
+                fields: &[]
+            },
+            .ErrorSet | .Closure | .Opaque => {
+                return Err(db.ctx().bug("sema.decl.typedecl: a kind without a declaration"))
+            },
+        },
+    )
+}
+
+// What the attributes of a type's constant and of its type expression say together.
+fn merge(outer: Said, inner: Said) Said {
+    var said = outer
+    if inner.repr != .Auto { said.repr = inner.repr }
+    if inner.send != .Computed { said.send = inner.send }
+    if inner.sync != .Computed { said.sync = inner.sync }
+    said.manual = said.manual or inner.manual
+    said
+}
+
+// The place a type's attributes stand in.
+fn place_of(syn: Syntax, kind: NominalKind, node: Node) Place {
+    match kind {
+        .Struct => .Struct,
+        .Enum => .Enum,
+        .Union => .Union,
+        .Distinct => if is_unit(syn, node) { .Unit } else { .AnyItem },
+        .Interface | .ErrorSet | .Closure | .Opaque => .AnyItem,
+    }
+}
+
+// True for `distinct(.additive ..) T`: a unit of measure.
+fn is_unit(syn: Syntax, node: Node) bool {
+    let Some(options) = syn.child(node, 0) else { return false }
+    if syn.kind(options) != .DistinctOptions { return false }
+    var each = syn.list(options)
+    while each.next() is Some(option) {
+        if syn.token_text(syn.main_token(option)) == "additive" { return true }
+    }
+    false
+}
+
+// The fields of a struct or a union, from the type's body in declaration order.
+fn fields_of(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    kind: NominalKind,
+    said: Said,
+    out: &mut Buf,
+) Stop!Parts {
+    var fields = List(Field).init(db.keep())
+    errdefer fields.deinit()
+    var infos = List(FieldInfo).init(db.keep())
+    errdefer infos.deinit()
+    let Some((body, _)) = written.body() else {
+        return Err(db.ctx().bug("a struct without a body"))
+    }
+    let syn = written.syn()
+    for member in written.index.members() {
+        if member.body != body or member.duplicate { continue }
+        let Some(node) = written.member_node(&member) else { continue }
+        let Some(view) = MemberView.from(syn, node) else { continue }
+        let name = syn.token_text(view.name())
+        _ = check_attrs(db, written, out, member_attrs(written, &member), Spot {
+            place: .Field,
+            name
+        })?
+        let ty = field_type(db, site, view.ty(), out)?
+        if kind == .Union and view.value() is Some(value) {
+            union_default(db, written, name, value, out)
+        }
+        fields.push(Field { name: member.name, ty })?
+        infos.push(FieldInfo { vis: member.vis, has_default: view.value() is Some(_) })?
+    }
+    let shape: Shape = if kind == .Union {
+        .Union(fields.leak())
+    } else {
+        .Struct(StructShape { fields: fields.leak(), repr: said.repr })
+    }
+    Ok(Parts { shape, fields: infos.leak() })
+}
+
+// T0506: a default on a union member.
+fn union_default(db: &Db(Host), written: &Written, name: []u8, value: Node, out: &mut Buf) void {
+    let alloc = db.ctx().alloc()
+    let message = message_of(
+        alloc,
+        fmt("union member `{}` cannot have a default", name).to_string(alloc),
+    )
+    var b = Builder.init(
+        alloc,
+        Code.DefaultNotAllowed,
+        written.at(value),
+        "a default on a union member",
+        message,
+    )
+    b.help("a union literal sets exactly one member: remove `= ...`")
+    out.report(b.finish())
+}
+
+// An interface's own members: embedded interfaces, associated constants, methods.
+fn interface_shape(db: &Db(Host), written: &Written, node: Node) Stop!InterfaceShape {
+    let host = db.host()
+    let syn = written.syn()
+    var embeds = List(TypeId).init(db.keep())
+    errdefer embeds.deinit()
+    var consts = List(AssocConst).init(db.keep())
+    errdefer consts.deinit()
+    var methods = List(Method).init(db.keep())
+    errdefer methods.deinit()
+    let site = Site {
+        syntax: &written.source,
+        module: written.module,
+        self_type: Some(SELF),
+        generics: &[],
+        env: .Decl(written.decl),
+        uses: None
+    }
+    var sink = Buf.for_decl(db.ctx().alloc(), host.decls.fingerprint(written.decl))
+    let Some(body) = BodyView.from(syn, node) else {
+        sink.deinit()
+        return Err(db.ctx().bug("an interface without a body"))
+    }
+    var each = body.members()
+    var failed: Stop!void = Ok()
+    while each.next() is Some(outer) {
+        if failed is Err(_) { break }
+        failed = interface_member(
+            db,
+            written,
+            &site,
+            Decl.from(syn, outer),
+            &mut embeds,
+            &mut consts,
+            &mut methods,
+            &mut sink,
+        )
+    }
+    sink.deinit()
+    failed?
+    Ok(InterfaceShape { embeds: embeds.leak(), consts: consts.leak(), methods: methods.leak() })
+}
+
+// One member of an interface's body.
+fn interface_member(
+    db: &Db(Host),
+    written: &Written,
+    site: &Site,
+    decl: Decl,
+    embeds: &mut List(TypeId),
+    consts: &mut List(AssocConst),
+    methods: &mut List(Method),
+    out: &mut Buf,
+) Stop!void {
+    let host = db.host()
+    let syn = written.syn()
+    if FnView.from(syn, decl.core) is Some(view) {
+        let Some(tok) = view.name() else { return Ok() }
+        let name = host.symbols.intern(syn.token_text(tok))?
+        let member = host.decls.intern(host.symbols, Some(written.decl), Segment.item(name))?
+        let sig = db.get(Signature, DeclKey.from(member))?
+        methods.push(Method { name, sig: fn_type(db, sig)?, has_default: view.body() is Some(_) })?
+        return Ok()
+    }
+    if ConstView.from(syn, decl.core) is Some(view) {
+        let Some(tok) = view.name() else { return Ok() }
+        if view.value() is Some(_) {
+            return Err(db.ctx().unimplemented("the default of an associated constant"))
+        }
+        let ty = field_type(db, site, view.ty(), out)?
+        consts.push(AssocConst {
+            name: host.symbols.intern(syn.token_text(tok))?,
+            ty,
+            default: None
+        })?
+        return Ok()
+    }
+    embeds.push(field_type(db, site, Some(decl.core), out)?)?
+    Ok()
+}
+
+/// The `fn` type of a signature; `ERROR` when part of it is not known.
+pub fn fn_type(db: &Db(Host), sig: &FnSig) Stop!TypeId {
+    let host = db.host()
+    var params = List(Param).init(db.ctx().alloc())
+    defer params.deinit()
+    for param in sig.params {
+        let Some(ty) = param.ty else { return Ok(ERROR) }
+        params.push(Param { ty, escape: param.escape })?
+    }
+    let Some(result) = sig.result else { return Ok(ERROR) }
+    let key = FnKey { params: params.as_slice(), result, conv: sig.conv, variadic: sig.variadic }
+    host.pool.intern_type(db.ctx(), host.decls, .Fn(key))
+}
+
+// Asks for every nominal type `shape` holds by value, so that a type holding itself is a cycle of
+// `type_of_decl`.  A reference, pointer, slice, function or view holds nothing by value.
+fn hold_by_value(db: &Db(Host), shape: &Shape) Stop!void {
+    let pool = db.host().pool
+    var work = List(TypeId).init(db.ctx().alloc())
+    defer work.deinit()
+    match *shape {
+        .Struct(s) => for field in s.fields { work.push(field.ty)? },
+        .Union(fields) => for field in fields { work.push(field.ty)? },
+        .Enum(e) => for case in e.cases { if case.payload is Some(ty) { work.push(ty)? } },
+        .Interface(_) | .ErrorSet(_) | .Distinct(_) | .Closure(_) | .Opaque => {},
+    }
+    while work.pop() is Some(ty) {
+        match pool.type_key(ty) {
+            .Nominal(key) => if key.kind == .Struct or key.kind == .Enum or key.kind == .Union {
+                _ = db.get(TypeOfDecl, TypeKey.from(ty))?
+            },
+            .Array(array) => work.push(array.of)?,
+            .Option(of) => work.push(of)?,
+            .Tuple(elems) => for each in elems { work.push(each)? },
+            .ErrorUnion(both) => {
+                work.push(both.err)?
+                work.push(both.ok)?
+            },
+            _ => {},
+        }
+    }
+    Ok()
+}
