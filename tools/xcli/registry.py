@@ -10,7 +10,7 @@ from trunk import ORIGIN_TRUNK
 
 INNER = "Inner loop (auto-capped in charmi.slice on Linux):"
 COORD = "Bootstrap & project tools:"
-NAV = "Small-output navigation (for people and coding agents):"
+NAV = "Small-output navigation (for people and coding agents; paths listed in a root `.clean-room` file are skipped, or refused with status 2):"
 HELP_COLUMN = 25
 
 
