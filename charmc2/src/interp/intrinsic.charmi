@@ -55,8 +55,11 @@ import interp.exec.Reg
 import interp.memory.BASE
 import interp.memory.Ptr
 import interp.ops
+import interp.repr.BYTE_BITS
 import interp.repr.Env
+import interp.repr.SLICE_BYTES
 import interp.repr.Scalar
+import interp.repr.USIZE_BYTES
 import interp.trap.Arith
 import interp.trap.ArithOp
 import interp.trap.Halt
@@ -181,6 +184,14 @@ const U32: Scalar = Scalar { kind: .Uint, bytes: 4 }
 const USIZE: Scalar = Scalar { kind: .Uint, bytes: 8 }
 const CRC32C: u64 = 0x82F6_3B78
 const CRC32: u64 = 0xEDB8_8320
+// `max_align_t`'s alignment on the C side.
+const C_MAX_ALIGN: u128 = 16
+// The sizes of the per-process states the runtime asks for, and their alignment.
+const BENCH_STATE_BYTES: u64 = 1024
+const HEAP_PROCESS_STATE_BYTES: u64 = 16384
+const HEAP_C_STATE_BYTES: u64 = 4096
+const ERRNO_BYTES: u64 = 4
+const STATE_ALIGN: u64 = 16
 
 fn operand(m: &Machine, v: &IntrinsicCode, index: u32) Part { m.part(v.first + index) }
 
@@ -212,10 +223,10 @@ fn pointee_size(m: &mut Machine, ctx: &Ctx, env: Env, ty: TypeId) Halt!u64 {
 // The pointer and the length of the slice operand `index`.
 fn slice_operand(m: &mut Machine, v: &IntrinsicCode, index: u32) Halt!(Val, u64) {
     let part = operand(m, v, index)
-    let at = m.bytes_of(part.arg, 16)?
+    let at = m.bytes_of(part.arg, SLICE_BYTES)?
     let first = m.image.memory.load(at, m.image.memory.word())
-    let len = m.image.memory.load(at + 8, 8)
-    if not first.set or not len.set { return Err(m.uninit(16)) }
+    let len = m.image.memory.load(at + USIZE_BYTES, USIZE_BYTES)
+    if not first.set or not len.set { return Err(m.uninit(SLICE_BYTES)) }
     Ok((Val { bits: first.bits, prov: first.prov }, len.bits.truncate(u64)))
 }
 
@@ -287,7 +298,7 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
             .SliceCopyFrom |
             .CryptoSecureZero => memory(m, ctx, env, v),
         .ValgrindRequest => give(m, v, 0),
-        .HeapCMaxAlign => give(m, v, 16),
+        .HeapCMaxAlign => give(m, v, C_MAX_ALIGN),
         .X86Crc32c => crc(m, v, CRC32C),
         .Aarch64Crc32 => crc(m, v, CRC32),
         .IntCheckedAdd | .IntCheckedSub | .IntCheckedMul | .IntCheckedDiv | .IntCheckedRem => {
@@ -322,11 +333,11 @@ pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!voi
             m.deactivate()
             Ok()
         },
-        .BenchState => state(m, v, 1024),
-        .HeapProcessState => state(m, v, 16384),
-        .HeapCState => state(m, v, 4096),
-        .HeapTlsStripe | .FiberTlsSlot => state(m, v, 8),
-        .SysErrnoLocation => state(m, v, 4),
+        .BenchState => state(m, v, BENCH_STATE_BYTES),
+        .HeapProcessState => state(m, v, HEAP_PROCESS_STATE_BYTES),
+        .HeapCState => state(m, v, HEAP_C_STATE_BYTES),
+        .HeapTlsStripe | .FiberTlsSlot => state(m, v, USIZE_BYTES),
+        .SysErrnoLocation => state(m, v, ERRNO_BYTES),
         .FiberSwitch | .HeapCFree | .SysSpawnAddchdir | .SysCLayout | .ArchCpuHas => Err(
             .Stopped(
                 ctx.unimplemented("an operating-system intrinsic in the reference interpreter"),
@@ -368,7 +379,7 @@ fn state(m: &mut Machine, v: &IntrinsicCode, size: u64) Halt!void {
     while m.states_of.len() <= key { m.states_of.push(Val { bits: 0, prov: 0 })? }
     var found = *(m.states_of.get(key) ?? &Val { bits: 0, prov: 0 })
     if found.prov == 0 {
-        let addr = m.image.memory.alloc_block(size, 16)?
+        let addr = m.image.memory.alloc_block(size, STATE_ALIGN)?
         m.image.memory.fill(addr - BASE, size, 0)
         let prov = m.image.memory.new_object(addr, size, .Heap, true, 0)?
         found = Val { bits: addr as u128, prov }
@@ -491,9 +502,9 @@ fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
                 _ = m.resolve(p.bits.truncate(u64), p.prov, len, false)?
             }
             let Some(dst) = v.dst else { return Ok() }
-            let at = m.locate(dst.at, 16, true)?
+            let at = m.locate(dst.at, SLICE_BYTES, true)?
             m.image.memory.store_ptr(at, Ptr { addr: p.bits.truncate(u64), prov: p.prov })
-            m.image.memory.store(at + 8, 8, n as u128)
+            m.image.memory.store(at + USIZE_BYTES, USIZE_BYTES, n as u128)
         },
     }
     Ok()
@@ -501,11 +512,11 @@ fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
 
 // One CRC step per byte of the second operand, low byte first, with the reflected polynomial.
 fn crc(m: &mut Machine, v: &IntrinsicCode, polynomial: u64) Halt!void {
-    var state = value(m, v, 0)?.bits.truncate(u64) & 0xFFFF_FFFF
+    var state = value(m, v, 0)?.bits.truncate(u64) & (u32.MAX as u64)
     let data = value(m, v, 1)?.bits
     for byte in 0..(operand(m, v, 1).scalar.bytes as u32) {
-        state ^= data.shr_wrapping((byte * 8) as u128).truncate(u64) & 0xFF
-        for _ in 0..8u32 {
+        state ^= data.shr_wrapping((byte * BYTE_BITS) as u128).truncate(u64) & (u8.MAX as u64)
+        for _ in 0..BYTE_BITS {
             let low = state & 1
             state >>= 1
             if low == 1 { state ^= polynomial }
