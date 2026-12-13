@@ -1,0 +1,124 @@
+// driver.build.compile_test: programs without the standard library, compiled by the real stages
+// (declarations, resolution, checking, lowering, the native back end), linked and run.
+//
+// Exports nothing.  A test links against LLVM-libc as `driver.build.toolchain` finds it and skips
+// without it.
+
+import backend.link.report.Reported
+import base.stop.Stop
+import driver.build.compile.compile
+import driver.build.link.link_program
+import driver.build.settings.settings_of
+import driver.build.toolchain.find_libc
+import driver.build.wire.WIRING
+import driver.cache.cache.NullCache
+import driver.session.base.Base
+import driver.session.inputs.Inputs
+import driver.session.inputs.Start
+import driver.session.session.Options
+import driver.session.session.Session
+import index.graph.PackageInput
+import index.lookup.RootSpec
+import jobs.pool.Config
+import jobs.pool.Pool
+import source.memloader.MemLoader
+import std.fs.TempDir
+import std.process.Command
+import std.process.ExitStatus
+import std.testing
+import std.time
+
+const ROOTS: [1]RootSpec = [RootSpec { kind: .Own, dir: "src", mount: "", id: "" }]
+const PACKAGES: [1]PackageInput = [
+    PackageInput { name: "app", roots: &ROOTS, note: None, dev_dependencies: &[] },
+]
+const STARTS: [1]Start = [Start { pkg: 0, path: "src/main.charmi" }]
+
+const MANIFEST: []u8 = "[package]\nname = \"app\"\n"
+
+// A program that writes through the C library and returns a status.
+const HELLO: []u8 =
+    "extern \"c\" {\n    fn write(fd: i32, buf: *u8, n: usize) isize\n}\n\nfn main() i32 {\n    let message = \"hello\\n\"\n    // SAFETY: a live slice of the program's data.\n    unsafe { write(1, message.ptr, message.len) }\n    7\n}\n"
+
+// The object of the program `source`, or `None` with its diagnostics in `text`.
+fn object_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!?List(u8) {
+    defer var files = MemLoader.init(alloc)
+    files.put("src/main.charmi", source)?
+    defer let settings = settings_of(alloc, MANIFEST)?
+    let inputs = Inputs {
+        packages: &PACKAGES,
+        files: &STARTS,
+        modules: &[],
+        settings: &settings,
+        testing: false,
+        facts: false,
+    }
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(2),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    var session = Session.open(
+        alloc,
+        &base,
+        &inputs,
+        Options { wiring: WIRING },
+        &mut pool,
+        &files,
+        &cache,
+    )?
+    defer session.deinit()
+    let outcome = match compile(&mut session, &mut pool, alloc) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let Some(why) = Session.reason(&pool) else { return Err(.Bug) }
+            text.extend_from_slice(why.what)?
+            return Ok(None)
+        },
+    }
+    if session.render(&outcome.report, text) is Err(stop) {
+        outcome.deinit()
+        return Err(stop)
+    }
+    Ok(outcome.into_object())
+}
+
+test "a program without std compiles, links and runs: output and exit status" (
+    env: &Env,
+    dir: TempDir,
+) {
+    let alloc = env.allocator()
+    let libc = find_libc(env, alloc)? ?? return testing.skip("no LLVM-libc: set $CHARMI_LLVM_LIBC")
+    defer libc.deinit()
+    defer var text = List(u8).init(alloc)
+    let object = object_of(alloc, HELLO, &mut text)? ?? return Err(testing.fail(text.as_slice()))
+    defer object.deinit()
+    let build = dir.join(alloc, "")?
+    defer build.deinit()
+    let path = dir.join(alloc, "hello.o")?
+    defer path.deinit()
+    env.fs().write_file(path.as_slice(), object.as_slice())?
+    defer var reported = List(Reported).init(alloc)
+    let linked = link_program(
+        env,
+        alloc,
+        libc.as_slice(),
+        build.as_slice(),
+        "hello.o",
+        "hello",
+        &mut reported,
+    )?
+    testing.expect(linked)?
+    let exe = dir.join(alloc, "hello")?
+    defer exe.deinit()
+    let output = env.spawner().output(alloc, &Command.init(&[exe.as_slice()]))?
+    defer output.deinit()
+    testing.expect(output.status == ExitStatus.Exited(7))?
+    testing.expect_eq([]u8, "hello\n", output.stdout.as_slice())?
+}

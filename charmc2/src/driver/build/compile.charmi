@@ -1,0 +1,186 @@
+// driver.build.compile: a program's checked code as one object.
+//
+// Exports, each imported by name (`import driver.build.compile.compile`): `compile`, `Outcome`.
+//
+// The entry module's `main` (`sema.entry.main`) is the root; the worklist asks each reached
+// function's `body` and follows its direct calls to functions with code (`reachable`).  Only
+// reached functions are checked and emitted (the contract of `sema/entry`); function values that
+// are not called directly, and generic instances, stop as not implemented.  The report of the
+// diagnostics comes before any code is generated: an object exists only for a program without
+// errors.  The C entry (`sema.entry.main.c_main`) is generated into the same object.
+
+import base.decl.DeclId
+import base.stop.Stop
+import cir.func.Function
+import cir.program.Symbol
+import cir.program.needs
+import cir.types.Types
+import driver.build.object.fn_target
+import driver.build.object.program_object
+import driver.session.report.Report
+import driver.session.session.Session
+import jobs.job.Job
+import jobs.pool.Pool
+import sema.entry.main.Main
+import sema.entry.main.c_main
+import sema.entry.main.find_main
+import sema.queries.body.Body
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import std.collections.Set
+import types.facts.Table
+import types.key.FnRef
+
+/// What compiling a program gives.
+pub const Outcome = linear struct {
+    /// The diagnostics of the compile.
+    pub report: Report,
+    /// The ELF object, when the program has no error.
+    pub object: ?List(u8),
+
+    /// The object; frees the report.
+    pub fn into_object(self: Outcome) ?List(u8) {
+        let Outcome { report, object } = self
+        report.deinit()
+        object
+    }
+
+    /// Frees the report and the object.
+    pub fn deinit(self: Outcome) void {
+        let Outcome { report, object } = self
+        report.deinit()
+        if object is Some(bytes) { bytes.deinit() }
+    }
+}
+
+/// Compiles the program `session` has loaded: its object is in `alloc`.  The diagnostics are
+/// in the report; a program without a `main` is a bug of the caller (the entry's diagnostic is
+/// the driver's).
+pub fn compile(@noescape session: &mut Session, pool: &mut Pool, alloc: Allocator) Stop!Outcome {
+    let module = session.entry_module() ?? return Err(.Unimplemented)
+    var items = List(Item).init(alloc)
+    defer items.deinit()
+    let main = find_and_reach(session, pool, module, &mut items)?
+    let report = session.report(pool)?
+    let Some(main) = main else { return Ok(Outcome { report, object: None }) }
+    if report.failed() { return Ok(Outcome { report, object: None }) }
+    var object = List(u8).init(alloc)
+    if emit(session, pool, main, items.as_slice(), &mut object) is Err(stop) {
+        object.deinit()
+        report.deinit()
+        return Err(stop)
+    }
+    Ok(Outcome { report, object: Some(object) })
+}
+
+// The `main` of `module` and the items it reaches; their `body` results are computed.
+fn find_and_reach(
+    @noescape session: &Session,
+    pool: &mut Pool,
+    module: DeclId,
+    items: &mut List(Item),
+) Stop!?Main {
+    let engine = session.engine()
+    let host = session.host()
+    pool.run(?Main, fn |engine, &host, module, items| (job: &Job) Stop!?Main {
+        let db = Db(Host).init(engine, &host, job)?
+        defer db.finish()
+        let found = find_main(&db, module)?
+        if found is Some(main) { reachable(&db, main, items)? }
+        Ok(found)
+    })
+}
+
+// The object of the reached `items` (their results are stored) and the C entry.
+fn emit(
+    @noescape session: &Session,
+    pool: &mut Pool,
+    main: Main,
+    items: []Item,
+    out: &mut List(u8),
+) Stop!void {
+    let engine = session.engine()
+    let host = session.host()
+    pool.run(void, fn |engine, &host, main, items, out| (job: &Job) Stop!void {
+        let db = Db(Host).init(engine, &host, job)?
+        defer db.finish()
+        object_of(&db, main, items, out)
+    })
+}
+
+// The functions `main` reaches, in discovery order, `main` first.
+fn reachable(db: &Db(Host), main: Main, out: &mut List(Item)) Stop!void {
+    var seen = Set(Item).init(db.ctx().alloc())
+    defer seen.deinit()
+    defer let facts = Table.init(db.ctx().alloc())
+    let host = db.host()
+    let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+    let first = Item.Decl(main.decl)
+    _ = seen.insert(first)?
+    out.push(first)?
+    var next: usize = 0
+    while next < out.len() {
+        let item = *(out.get(next) ?? break)
+        next += 1
+        let code = db.get(Body, item)?
+        for function in code.functions { enqueue_callees(db, &types, function, &mut seen, out)? }
+    }
+    Ok()
+}
+
+// Adds the functions with code that `function` refers to (`cir.program.needs`).
+fn enqueue_callees(
+    db: &Db(Host),
+    types: &Types,
+    function: &Function,
+    seen: &mut Set(Item),
+    out: &mut List(Item),
+) Stop!void {
+    var needed = List(Symbol).init(db.ctx().alloc())
+    defer needed.deinit()
+    needs(db.ctx(), function, types, &mut needed)?
+    for symbol in needed.as_slice() {
+        let callee = match symbol {
+            .Function(callee) => callee,
+            .Frozen(_) => continue,
+            .VTable(_, _) => return Err(db.ctx().unimplemented("method tables")),
+        }
+        let FnRef.Decl(decl) = fn_target(db.host(), callee) else {
+            return Err(db.ctx().unimplemented("a call of a generic instance"))
+        }
+        let sig = db.get(Signature, DeclKey.from(decl))?
+        if not sig.has_body { continue }
+        let item = Item.Decl(decl)
+        if seen.insert(item)? { out.push(item)? }
+    }
+    Ok()
+}
+
+// The object of `items` and the C entry for `main`.
+fn object_of(db: &Db(Host), main: Main, items: []Item, out: &mut List(u8)) Stop!void {
+    let host = db.host()
+    let ctx = db.ctx()
+    defer let facts = Table.init(ctx.alloc())
+    let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+    let entry = c_main(ctx, host, &types, main)?
+    defer entry.deinit()
+    var functions = List(&Function).init(ctx.alloc())
+    defer functions.deinit()
+    for item in items {
+        let code = db.get(Body, item)?
+        for function in code.functions { functions.push(function)? }
+    }
+    functions.push(&entry)?
+    defer let bytes = program_object(
+        ctx,
+        host,
+        &types,
+        host.layouts,
+        functions.as_slice(),
+        ctx.alloc(),
+    )?
+    out.extend_from_slice(bytes.as_slice())
+}
