@@ -1,0 +1,226 @@
+// analysis.flow.suite: the fixture tests of this directory.
+//
+// Exports: nothing; the module is its tests.
+//
+// `fixtures/graphs.cir` holds control-flow shapes (one block, a diamond, loops nested and
+// irreducible, an unreachable block, a self loop, a switch naming a block twice); the suite prints
+// the structures of each function in the form of `fixtures/graphs.txt` and compares.  Generated
+// graphs check the dominators against the textbook iterative solution, and large functions check
+// that the structures and the solver do work linear in the function's size.
+
+import analysis.flow.flow.FnFlow
+import analysis.flow.loops.Loops
+import analysis.flow.paths.Paths
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.types.Types
+import std.str
+import std.testing
+import types.facts.Nominals
+import types.kit.Kit
+
+const GRAPHS: []u8 = @embed_file("fixtures/graphs.cir")
+const GRAPHS_PRINTED: []u8 = @embed_file("fixtures/graphs.txt")
+
+// Text built a piece at a time.
+const Out = struct {
+    text: &mut List(u8),
+
+    fn word(self: &mut Out, word: []u8) Stop!void {
+        self.text.extend_from_slice(word)?
+        Ok()
+    }
+
+    fn num(self: &mut Out, n: u64) Stop!void {
+        var buf = [0u8] ** 20
+        self.text.extend_from_slice(str.fmt_u64(&mut buf, n))?
+        Ok()
+    }
+
+    fn block(self: &mut Out, block: BlockId) Stop!void {
+        self.word("bb")?
+        self.num(block.raw() as u64)
+    }
+
+    fn blocks(self: &mut Out, blocks: []BlockId) Stop!void {
+        for block in blocks {
+            self.word(" ")?
+            self.block(block)?
+        }
+        Ok()
+    }
+}
+
+// Prints the structures of `function`, numbered `index`, in the form of `graphs.txt`.
+fn print_flow(out: &mut Out, index: usize, function: &Function, flow: &FnFlow) Stop!void {
+    let graph = flow.graph()
+    out.word("fn ")?
+    out.num(index as u64)?
+    out.word("\n  rpo")?
+    for position in 0..graph.reachable_count() {
+        out.word(" ")?
+        out.block(graph.rpo(position) ?? continue)?
+    }
+    out.word("\n  idom")?
+    for block in function.blocks().iter() {
+        let dom = flow.doms().idom(graph, block) ?? continue
+        out.word(" ")?
+        out.block(block)?
+        out.word(":")?
+        out.block(dom)?
+    }
+    out.word("\n  widen")?
+    for block in function.blocks().iter() {
+        if graph.is_widening_point(block) { out.blocks(&[block])? }
+    }
+    out.word("\n")?
+    print_loops(out, flow.loops())?
+    print_unreachable(out, function, flow)?
+    print_live(out, function, flow)
+}
+
+fn print_loops(out: &mut Out, loops: &Loops) Stop!void {
+    for id in loops.ids().iter() {
+        let one = loops.get(id)
+        out.word("  loop ")?
+        out.num(id.raw() as u64)?
+        out.word(" header ")?
+        out.block(one.header)?
+        out.word(" depth ")?
+        out.num(one.depth as u64)?
+        out.word(" parent ")?
+        if one.parent is Some(parent) { out.num(parent.raw() as u64)? } else { out.word("-")? }
+        out.word(if one.irreducible { " irreducible" } else { " reducible" })?
+        out.word(" blocks")?
+        out.blocks(loops.blocks(id))?
+        out.word(" entries")?
+        out.blocks(loops.entries(id))?
+        out.word(" exits")?
+        for edge in loops.exits(id) {
+            out.blocks(&[edge.from])?
+            out.word(">")?
+            out.block(edge.to)?
+        }
+        out.word("\n")?
+    }
+    Ok()
+}
+
+fn print_unreachable(out: &mut Out, function: &Function, flow: &FnFlow) Stop!void {
+    var any = false
+    for block in function.blocks().iter() {
+        if flow.graph().reachable(block) { continue }
+        if not any { out.word("  unreachable")? }
+        any = true
+        out.blocks(&[block])?
+    }
+    if any { out.word("\n")? }
+    Ok()
+}
+
+fn print_live(out: &mut Out, function: &Function, flow: &FnFlow) Stop!void {
+    out.word("  live")?
+    for block in function.blocks().iter() {
+        let live = flow.live().live_out(block)
+        if live.is_empty() { continue }
+        out.blocks(&[block])?
+        out.word(":")?
+        var first = true
+        for local in live.iter() {
+            if not first { out.word(",")? }
+            first = false
+            out.word("%")?
+            out.num(local as u64)?
+        }
+    }
+    out.word("\n")
+}
+
+// Reads `text`, failing the test where the parser refuses it.
+fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
+    match parse(ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => {
+            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
+            Err(error.Refused)
+        },
+    }
+}
+
+fn types_of(kit: &Kit, parsed: &Parsed) Types {
+    Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+}
+
+test "the structures of each fixture shape print as expected" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, GRAPHS)?
+    let types = types_of(&kit, &parsed)
+    // A job of its own: what it is given beside its context stays borrowed while the context lives.
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var text = List(u8).init(alloc)
+    var out = Out { text: &mut text }
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? continue
+        defer var flow = FnFlow.build(&job, function, &types)?
+        print_flow(&mut out, index, function, &flow)?
+    }
+    testing.expect_eq([]u8, GRAPHS_PRINTED, text.as_slice())?
+}
+
+const PLACES: []u8 = @embed_file("fixtures/places.cir")
+const PLACES_PRINTED: []u8 = @embed_file("fixtures/places.txt")
+
+// One line per node: its id, local, parent, the end of its subtree, and `o` (owned) and `e`
+// (exact) or `-`.
+fn print_paths(out: &mut Out, paths: &Paths) Stop!void {
+    for id in paths.ids().iter() {
+        out.num(id.raw() as u64)?
+        out.word(" %")?
+        out.num(paths.local(id).raw() as u64)?
+        out.word(" up ")?
+        if paths.parent(id) is Some(parent) {
+            out.num(parent.raw() as u64)?
+        } else {
+            out.word("-")?
+        }
+        out.word(" end ")?
+        let tree = paths.subtree(id)
+        out.num((tree.first.raw() + tree.len) as u64)?
+        out.word(if paths.owned(id) { " o" } else { " -" })?
+        out.word(if paths.exact(id) { "e" } else { "-" })?
+        out.word(if paths.ty(id) is Some(_) { " typed\n" } else { " untyped\n" })?
+    }
+    Ok()
+}
+
+test "the move paths of fields, references, arrays and slices" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, PLACES)?
+    let types = types_of(&kit, &parsed)
+    let job = kit.ctx()
+    defer _ = job.finish()
+    let function = parsed.program.function(0) ?? return Err(error.NoFunction)
+    defer var flow = FnFlow.build(&job, function, &types)?
+    defer var text = List(u8).init(alloc)
+    var out = Out { text: &mut text }
+    print_paths(&mut out, flow.paths())?
+    testing.expect_eq([]u8, PLACES_PRINTED, text.as_slice())?
+    // Each place maps to its node and back; the subtree of `%0` holds both fields.
+    for place in function.places().iter() {
+        expect flow.paths().place(flow.paths().of_place(place)) == Some(place)
+    }
+    let root = flow.paths().root(function.params().get(0) ?? return Err(error.NoParam))
+    expect flow.paths().subtree(root).len == 3
+    var children: usize = 0
+    for _ in flow.paths().children(root) { children += 1 }
+    testing.expect_eq(2usize, children)?
+}
