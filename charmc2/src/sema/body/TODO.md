@@ -258,9 +258,11 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 - [x] `call.charmi`, `callee.charmi`: direct calls, value calls, associated and module-path calls, argument
   checking (T0101, T0102), defaults, evaluation order, `Reserved` borrows, `unsafe` and `extern` functions
   (F0001).  Fixtures `calls`, `call_rejects` (wording probed against the installed compiler).
-  Left: T0109; the release of operands evaluated before an early exit (4.6: a hidden `Let` and release `Defer`
+  The release of operands evaluated before an early exit (4.6: `early.charmi`, a hidden `Let` and release `Defer`
   of a linear operand before a later one that may leave: `?`, `return`, `break`, `continue`; L0001 without a
-  release method); calls of generic functions, macros, closures, `!T` and `impl` results (part 6).
+  release method; fixtures `calls`, `call_rejects`).  Left: T0109 (a closure argument whose types do not fit:
+  closures are part 6; a plain function value gives T0001, as the installed compiler does); the same release for
+  the operands of struct, tuple and array literals (`literal.charmi`); calls of generic functions, macros, closures, `!T` and `impl` results (part 6).
 - [x] `method.charmi`: method calls through `member` and its steps (receiver forms, T0103, T0602 naming the
   method, N0004, I0002 on scalars), `x.len` as a call.  Left: `Slot` (`View` callee), `Bound` and `Duck`
   (templates), method macros.

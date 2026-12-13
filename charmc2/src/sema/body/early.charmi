@@ -1,0 +1,242 @@
+// sema.body.early: the linear operands of a call that an early exit would leak (4.6).
+//
+// Exports, each imported by name (`import sema.body.early.guard_operands`): `guard_operands`.
+//
+// In `send(open(1)?, open(2)?)` the second `?` may leave the function while the first connection
+// is built and not yet handed to `send`.  A call's operands are evaluated in order, so a linear
+// operand that a later one can leave behind is bound to a hidden local and followed by a `Defer`
+// of its release, "exactly as if each were bound with `let` and followed by `defer x.m()`": the
+// path that reaches the call hands the local on, which disarms the `Defer`, and a path that leaves
+// first releases it (Swift's `defer` cleanups of temporaries, rustc's drop of an operand temporary
+// on an unwinding or early-exit edge, both recorded where the operand is evaluated).  The operands
+// before the last guarded one move into hidden locals too, so that evaluation keeps its order; a
+// constant or a borrow, which evaluates nothing, stays where it is.  A guarded operand whose type
+// has no release method is L0001 at that operand, labelling the exit that makes it leak.
+//
+// Which later operand can leave is read off the syntax: a `return`, `?` or `try`, and a `break` or
+// `continue` of a loop that is not itself inside the operand; a closure is not entered.  The
+// label names the last such form in source order.  A labelled `break` of a loop inside the
+// operand is counted as leaving (the label is not resolved here).
+
+import base.stop.Stop
+import diag.diagnostic.message_of
+import sema.body.convert.syntax_of
+import sema.body.defers.optional_release_call
+import sema.body.defers.release_call
+import sema.body.defers.release_of
+import sema.body.words.Report
+import sema.body.words.type_text
+import sema.ctx.cx.Cx
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import sema.tt.node.Defer
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Use
+import sema.tt.tree.Local
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.NEVER
+import types.key.TypeId
+import types.key.VOID
+
+// A node of the walk and how many loops of the operand enclose it.
+const Walk = struct {
+    at: Node,
+    loops: u32,
+}
+
+// The last form of `operand` (in source order) that leaves the operand, if any.
+fn last_exit(@noescape cx: &mut Cx, operand: Node) Stop!?Node {
+    let syn = cx.source().syntax
+    defer var pending = List(Walk).init(cx.scratch())
+    pending.push(Walk { at: operand, loops: 0 })?
+    var found: ?Node = None
+    while pending.pop() is Some(next) {
+        let leaves = match syn.kind(next.at) {
+            .Return | .Try | .Propagate => true,
+            .Break | .Continue => next.loops == 0,
+            .Closure => continue,
+            _ => false,
+        }
+        if leaves {
+            if found is None or syn.span(found ?? next.at).lo < syn.span(next.at).lo {
+                found = Some(next.at)
+            }
+            continue
+        }
+        let inner = match syn.kind(next.at) {
+            .Loop | .While | .For => next.loops + 1,
+            _ => next.loops,
+        }
+        for child in syn.children(next.at) { pending.push(Walk { at: child, loops: inner })? }
+    }
+    Ok(found)
+}
+
+// The exit of the last operand among `exits[from..]` that has one.
+fn exit_from(exits: []?Node, from: usize) ?Node {
+    var at = exits.len
+    while at > from {
+        at -= 1
+        if exits[at] is Some(form) { return Some(form) }
+    }
+    None
+}
+
+// What the guard of one call is built from.
+const Operands = struct {
+    /// The call, for what has no operand of its own to point at.
+    at: Node,
+    /// The arguments as written; the receiver of a method call is not among them.
+    written: []Node,
+    /// 1 when `nodes` starts with a receiver, else 0.
+    offset: usize,
+}
+
+/// Binds the linear operands among `nodes` (the receiver, then the arguments of a call, already
+/// checked) that a later written argument can leave behind to hidden locals, pushing each `Let`
+/// and the `Defer` of its release to `out`, and replaces those operands in `nodes` by loads of the
+/// locals.  Nothing is pushed when no operand needs it.
+pub fn guard_operands(
+    @noescape cx: &mut Cx,
+    at: Node,
+    written: []Node,
+    offset: usize,
+    nodes: &mut List(NodeId),
+    out: &mut List(NodeId),
+) Stop!void {
+    let operands = Operands { at, written, offset }
+    let count = written.len + offset
+    var any_linear = false
+    for k in 0..nodes.len().min(count) {
+        let ty = cx.tree().ty(nodes[k])
+        if ty != ERROR and cx.is_linear(ty)? { any_linear = true }
+    }
+    if not any_linear { return Ok() }
+    defer var exits = List(?Node).init(cx.scratch())
+    for arg in written { exits.push(last_exit(cx, arg)?)? }
+    defer var guarded = List(bool).init(cx.scratch())
+    var last: ?usize = None
+    for k in 0..nodes.len().min(count) {
+        let ty = cx.tree().ty(nodes[k])
+        let Some(exit) = exit_from(exits.as_slice(), k + 1 - offset) else {
+            guarded.push(false)?
+            continue
+        }
+        let release = if ty != ERROR and cx.is_linear(ty)? { release_of(cx, ty)? } else { .Plain }
+        let needs = match release {
+            .Method(_) | .Optional(_) => true,
+            .Plain => false,
+            .Missing => {
+                report_leak(cx, &operands, nodes[k], k, ty, exit)?
+                false
+            },
+        }
+        if needs { last = Some(k) }
+        guarded.push(needs)?
+    }
+    let Some(end) = last else { return Ok() }
+    for k in 0..=end {
+        let guard = *(guarded.get(k) ?? &false)
+        hoist(cx, &operands, nodes, k, guard, out)?
+    }
+    Ok()
+}
+
+// Where operand `k` is written: its argument, or the call for the receiver.
+fn operand_node(operands: &Operands, k: usize) Node {
+    if k < operands.offset { return operands.at }
+    *(operands.written.get(k - operands.offset) ?? &operands.at)
+}
+
+// Moves operand `k` into a hidden local, with its release deferred when `guarded`.
+fn hoist(
+    @noescape cx: &mut Cx,
+    operands: &Operands,
+    nodes: &mut List(NodeId),
+    k: usize,
+    guarded: bool,
+    out: &mut List(NodeId),
+) Stop!void {
+    let operand = *(nodes.get(k) ?? return Ok())
+    let ty = cx.tree().ty(operand)
+    let kind = cx.tree().node(operand)
+    if ty == ERROR or ty == NEVER or ty == VOID { return Ok() }
+    if not guarded and (kind is .Const(_) or kind is .Borrow(_)) { return Ok() }
+    let at = operand_node(operands, k)
+    let origin = cx.tree().origin(operand)
+    let local = cx.local(Local {
+        name: None,
+        ty,
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: .Hidden,
+        mutable: true
+    })?
+    out.push(cx.node(VOID, at, .Let(Let { local, init: operand }))?)?
+    if guarded and release_node(cx, at, local, ty)? is Some(body) {
+        out.push(cx.node(VOID, at, .Defer(Defer { body, on_error: false }))?)?
+    }
+    let place = cx.node(ty, at, .Local(local))?
+    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+    let load = cx.node(ty, at, .Load(Load { place, mode }))?
+    if nodes.get_mut(k) is Some(slot) { *slot = load }
+    Ok()
+}
+
+// The call that releases the local `local` of the type `ty`.
+fn release_node(@noescape cx: &mut Cx, at: Node, local: LocalId, ty: TypeId) Stop!?NodeId {
+    match release_of(cx, ty)? {
+        .Method(decl) => release_call(cx, at, at, local, decl),
+        .Optional(decl) => optional_release_call(cx, at, at, local, decl),
+        .Plain | .Missing => Ok(None),
+    }
+}
+
+// L0001: operand `k`, of type `ty`, would leak when `exit` leaves, and `ty` has nothing to release it.
+fn report_leak(
+    @noescape cx: &mut Cx,
+    operands: &Operands,
+    operand: NodeId,
+    k: usize,
+    ty: TypeId,
+    exit: Node,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let at = if k < operands.offset {
+        match syntax_of(cx, operand) {
+            Some(receiver) => cx.pos(receiver),
+            None => cx.pos(operands.at),
+        }
+    } else {
+        cx.pos(operand_node(operands, k))
+    }
+    let report = Report {
+        code: .ValueNotReleased,
+        at,
+        label: "built here, with nothing to release it on an early exit",
+        message: message_of(
+            alloc,
+            fmt(
+                "linear argument of type `{}` leaks if a later one leaves early: `{}` has no release method",
+                shown,
+                shown,
+            ).to_string(alloc),
+        ),
+        help: Some(
+            message_of(
+                alloc,
+                fmt(
+                    "give `{}` a `deinit(self: Self) void` method (or mark its release method `@release`), or bind this value with `let` and release it with `errdefer` before the call",
+                    shown,
+                ).to_string(alloc),
+            ),
+        ),
+        second: Some((cx.pos(exit), "a later argument can leave here")),
+    }
+    report.send(cx)
+    Ok()
+}
