@@ -1886,3 +1886,162 @@ test "one thread starts no thread" (alloc: Allocator) {
     testing.expect_eq(1u32, stats.threads_peak)?
     testing.expect_eq(1u32, stats.running_peak)?
 }
+
+test "a waiter of a promise sleeps or helps, and gets the value" (alloc: Allocator) {
+    for threads in [1u32, 4] {
+        let (got, _) = run_in(alloc, Config.for_threads(threads), u64, fn (job) Stop!u64 {
+            let promise = job.promise(u64, 7)?
+            errdefer promise.fail(.Cancelled)
+            defer let seen = promise.future()
+            let asker = job.spawn_future(u64, .Ordinary, 8, fn |&seen| (job) Stop!u64 {
+                match job.wait(u64, &seen) {
+                    .Done(v) => Ok(*v + 1),
+                    .Cycle(_) => Err(.Bug),
+                    .Stopped(e) => Err(e),
+                }
+            })?
+            defer asker.deinit()
+            promise.fulfil(churn(1, 1000) % 1000)
+            match job.wait(u64, &asker) {
+                .Done(v) => Ok(*v),
+                .Cycle(_) => Err(.Bug),
+                .Stopped(e) => Err(e),
+            }
+        })?
+        testing.expect_eq(churn(1, 1000) % 1000 + 1, got)?
+    }
+}
+
+test "a wait that leads back to the waiter is a cycle with the tags of its chain" (
+    alloc: Allocator,
+) {
+    for threads in [1u32, 4] {
+        let (tags, stats) = run_in(alloc, Config.for_threads(threads), u64, fn (job) Stop!u64 {
+            let promise = job.promise(u64, 7)?
+            errdefer promise.fail(.Cancelled)
+            defer let seen = promise.future()
+            // `x` waits for the promise this job fulfils only after `x` is done.
+            let x = job.spawn_future(u64, .Ordinary, 8, fn |&seen| (job) Stop!u64 {
+                match job.wait(u64, &seen) {
+                    .Cycle(chain) => {
+                        var code: u64 = 0
+                        for t in chain { code = code * 10 + t }
+                        Ok(code)
+                    },
+                    .Done(_) | .Stopped(_) => Err(.Bug),
+                }
+            })?
+            defer x.deinit()
+            let r = match job.wait(u64, &x) {
+                .Done(v) => Ok(*v),
+                .Cycle(_) => Err(Stop.Bug),
+                .Stopped(e) => Err(e),
+            }
+            promise.fulfil(0)
+            r
+        })?
+        // From the promise (7) to the job whose thread is the waiter's, `x` itself (8) when the
+        // promise's thread sleeps on it; just the promise when `x` runs above it.
+        expect tags == 7 or tags == 78
+        testing.expect_eq(1u64, stats.cycles)?
+    }
+}
+
+test "two jobs that wait for each other on two threads find the cycle" (alloc: Allocator) {
+    defer let session = Session.init()?
+    defer var pool = session.pool(alloc, Config.for_threads(4))?
+    defer let cycles = Atomic(u32).init(0)
+    _ = pool.run(void, fn |&cycles| (job) Stop!void {
+        let p = job.promise(u32, 1)?
+        errdefer p.fail(.Cancelled)
+        defer let pf = p.future()
+        let q = job.spawn_future(u32, .Ordinary, 2, fn |&pf, &cycles| (job) Stop!u32 {
+            // Runs on a second thread while the root waits for it below.
+            let r = job.promise(u32, 3)?
+            let r_seen = r.future()
+            r.fulfil(0)
+            r_seen.deinit()
+            match job.wait(u32, &pf) {
+                .Cycle(_) => {
+                    _ = cycles.fetch_add(1, .SeqCst)
+                    Ok(0)
+                },
+                .Done(v) => Ok(*v),
+                .Stopped(e) => Err(e),
+            }
+        })?
+        defer q.deinit()
+        let got = job.wait(u32, &q)
+        p.fulfil(5)
+        match got {
+            .Done(_) | .Stopped(_) => Ok(),
+            .Cycle(_) => {
+                _ = cycles.fetch_add(1, .SeqCst)
+                Ok()
+            },
+        }
+    })?
+    testing.expect_eq(1u32, cycles.load(.SeqCst))?
+}
+
+// Nested fan-out where the middle level waits through futures (so waiters sleep and spare threads
+// take their slots); every leaf counts itself in `gauge` while it works.
+fn budget_tree(job: &Job, gauge: &Gauge) Stop!void {
+    job.scope(fn |gauge| (s) Stop!void {
+        for k in 0u64..6 {
+            s.spawn(fn |gauge, k| (job) Stop!void { budget_middle(job, gauge, k) })?
+        }
+        Ok()
+    })
+}
+
+// Six futures of six leaves each, waited for in order.
+fn budget_middle(job: &Job, gauge: &Gauge, k: u64) Stop!void {
+    var futures = List(Future(u64)).init(job.ctx.alloc())
+    var failed: ?Stop = None
+    for m in 0u64..6 {
+        match job.spawn_future(u64, .Ordinary, k * 10 + m, fn |gauge, m| (job) Stop!u64 {
+            budget_leaves(job, gauge, m)
+        }) {
+            Ok(f) => if futures.try_push(f) is Err((_, f)) { f.deinit() },
+            Err(e) => { failed = Some(e) },
+        }
+    }
+    let rest = for f in futures.drain() {
+        if job.wait(u64, &f) is .Stopped(e) { failed = Some(e) }
+        f.deinit()
+    }
+    rest.free_empty()
+    if failed is Some(e) { return Err(e) }
+    Ok()
+}
+
+fn budget_leaves(job: &Job, gauge: &Gauge, m: u64) Stop!u64 {
+    job.scope(fn |gauge, m| (s) Stop!void {
+        for n in 0u64..6 {
+            s.spawn(fn |gauge, m, n| (job) Stop!void {
+                gauge.enter()
+                _ = churn(m * 6 + n, 3000)
+                gauge.leave()
+                job.ctx.check()
+            })?
+        }
+        Ok()
+    })?
+    Ok(m)
+}
+
+test "nested fan-out never runs more jobs than the budget" (alloc: Allocator) {
+    for threads in [2u32, 4] {
+        defer let gauge = Gauge.init()
+        let (_, stats) = run_in(alloc, Config.for_threads(threads), void, fn |&gauge| (
+            job,
+        ) Stop!void {
+            budget_tree(job, &gauge)
+        })?
+        expect gauge.peak.load(.SeqCst) <= threads
+        expect stats.running_peak <= threads
+        expect stats.threads_peak <= threads * 2
+        testing.expect_eq(1u64 + 6 + 36 + 36 * 6, stats.ordinary.jobs)?
+    }
+}
