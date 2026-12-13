@@ -1,7 +1,7 @@
 // sema.consteval.eval: one compile-time evaluation, from its roots to a frozen value or a diagnostic.
 //
 // Exports, each imported by name (`import sema.consteval.eval.evaluate`): `Evaluation`,
-// `evaluate`, `evaluate_reported`, `result_type`.
+// `evaluate`, `evaluate_reported`, `Subject`, `result_type`.
 //
 // The caller puts the CIR it already has (a constant's `body`, the lowered tree of a region) into a
 // `Reach`; `evaluate` closes it over the functions they name, runs the entry in the interpreter
@@ -15,7 +15,9 @@ import base.decl.DeclId
 import base.stop.Stop
 import cir.func.Function
 import diag.buf.Buf
+import diag.diagnostic.Builder
 import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
 import interp.host.Host as InterpHost
 import interp.host.Mode
 import interp.report.diagnostic
@@ -68,26 +70,55 @@ pub fn evaluate(db: &Db(Host), home: DeclId, roots: []Function, entry: ValueId) 
     Ok(done)
 }
 
-/// `evaluate`, a failure reported into the running query's diagnostics, placed in `home`: `Some`
-/// of the frozen value; `None` when it failed (reported here, or a function it needed failed its
-/// own check, whose diagnostics stand).
+/// Where an evaluation is written and what it is for: the label that names it in a failure's
+/// diagnostic ("evaluating the constant `A`").
+pub const Subject = struct {
+    pub at: Pos,
+    pub words: []u8,
+}
+
+/// `evaluate`, a failure reported into the running query's diagnostics, placed in `home`, with
+/// `subject` as one more label: `Some` of the frozen value; `None` when it failed (reported here,
+/// or a function it needed failed its own check, whose diagnostics stand).
 pub fn evaluate_reported(
     db: &Db(Host),
     home: DeclId,
     roots: []Function,
     entry: ValueId,
+    subject: ?Subject,
 ) Stop!?ValueId {
     match evaluate(db, home, roots, entry)? {
         .Value(value) => Ok(Some(value)),
         .Failed(reported) => {
             if reported is Some(diagnostic) {
                 var reports = Buf.for_decl(db.keep(), db.host().decls.fingerprint(home))
-                reports.report(diagnostic)
+                reports.report(labelled(db.keep(), &diagnostic, subject))
                 db.report(reports)?
             }
             Ok(None)
         },
     }
+}
+
+// A copy of `d` in `alloc` with `subject` as its last label.  The label of the call that sits where
+// the subject does is dropped: the subject says the same of the same bytes (an initializer that is
+// one call).
+fn labelled(alloc: Allocator, @noescape d: &Diagnostic, subject: ?Subject) Diagnostic {
+    var made = match d.primary {
+        Some(primary) => Builder.init(alloc, d.code, primary.at, primary.text, d.message),
+        None => Builder.bare(alloc, d.code, d.message),
+    }
+    for label in d.labels {
+        if subject is Some(named) and label.at == named.at { continue }
+        made.label(label.at, label.text)
+    }
+    if subject is Some(named) { made.label(named.at, named.words) }
+    for note in d.notes { made.note(note) }
+    if d.help is Some(help) { made.help(help) }
+    if d.rule is Some(rule) { made.rule(rule) }
+    for fix in d.fixes { made.fix(fix.title, fix.safety, fix.edits) }
+    for at in d.lines { _ = made.line(at) }
+    made.finish()
 }
 
 fn run_reach(db: &Db(Host), home: DeclId, entry: ValueId, reach: &mut Reach) Stop!Evaluation {

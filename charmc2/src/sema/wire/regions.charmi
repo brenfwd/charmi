@@ -13,8 +13,8 @@ import base.decl.DeclId
 import base.stop.Stop
 import cir.func.Attrs
 import cir.types.Types
-import diag.buf.Buf
-import sema.consteval.eval.evaluate
+import sema.consteval.eval.Subject
+import sema.consteval.eval.evaluate_reported
 import sema.ctx.cx.Cx
 import sema.ctx.cx.Evaluated
 import sema.queries.host.Host
@@ -35,7 +35,7 @@ pub const Regions = struct {
 
     /// Lowers and runs the region `tree`; the tree is freed.
     pub fn eval(self: &Regions, @noescape cx: &mut Cx, tree: Tree) Stop!Evaluated {
-        let result = on_own_stack(self.db, home_of(cx), &tree)
+        let result = on_own_stack(self.db, home_of(cx), subject_of(cx), &tree)
         tree.deinit()
         result
     }
@@ -49,19 +49,15 @@ fn home_of(cx: &Cx) DeclId {
     }
 }
 
-// Defines in the check's own facts every nominal type the tree mentions, those the check made
-// (closures) among them: the region is lowered and run against the same facts.
-fn define_facts(@noescape cx: &mut Cx, tree: &Tree) Stop!void {
-    for id in tree.node_ids() { cx.ensure_facts(tree.ty(id))? }
-    for id in tree.pat_ids() { cx.ensure_facts(tree.pat_ty(id))? }
-    for id in tree.local_ids() { cx.ensure_facts(tree.local(id).ty)? }
-    for id in tree.body_ids() { cx.ensure_facts(tree.body(id).result)? }
-    Ok()
+// What the region being run is, as the label of a failure.
+fn subject_of(cx: &Cx) ?Subject {
+    let (at, words) = cx.region_site()?
+    Some(Subject { at, words })
 }
 
 // The evaluation of `tree`, a region of the code of `home`.  What it reports goes to the running
 // query, which is the check: a failed region is `Failed` and the checker marks its check failed.
-fn evaluate_tree(db: &Db(Host), home: DeclId, tree: &Tree) Stop!Evaluated {
+fn evaluate_tree(db: &Db(Host), home: DeclId, subject: ?Subject, tree: &Tree) Stop!Evaluated {
     let ctx = db.ctx()
     defer var facts = Table.init(ctx.alloc())
     fill_facts(db, &mut facts, tree, ctx.alloc())?
@@ -74,35 +70,24 @@ fn evaluate_tree(db: &Db(Host), home: DeclId, tree: &Tree) Stop!Evaluated {
     // B0003 (4.4) found in a region is not reported: a diagnostic of lowering borrows the tree's
     // facts, which the check owns, and the engine keeps what it is given.
     diagnostics.deinit()
-    var reports = Buf.for_decl(db.keep(), db.host().decls.fingerprint(home))
     let roots = if interpreted.len() > 0 { interpreted.as_slice() } else { functions.as_slice() }
-    let outcome = match evaluate(db, home, roots, tree.body(MAIN_BODY).name) {
-        Ok(done) => done,
-        Err(stop) => {
-            reports.deinit()
-            return Err(stop)
-        },
-    }
-    let evaluated = match outcome {
-        .Value(value) => Evaluated.Value(value),
-        .Failed(reported) => {
-            if reported is Some(diagnostic) { reports.report(diagnostic) }
-            Evaluated.Failed
-        },
-    }
-    db.report(reports)?
-    Ok(evaluated)
+    let ran = evaluate_reported(db, home, roots, tree.body(MAIN_BODY).name, subject)?
+    Ok(if ran is Some(value) { Evaluated.Value(value) } else { Evaluated.Failed })
 }
 
 // The stack segment a region's lowering and evaluation run on: they sit in the cycle `checked`,
 // `body`, `checked` of a callee, so they get a segment of their own like `body`'s compute.
 const REGION_STACK: usize = 8 * 1024 * 1024
 
-fn on_own_stack(db: &Db(Host), home: DeclId, tree: &Tree) Stop!Evaluated {
+fn on_own_stack(db: &Db(Host), home: DeclId, subject: ?Subject, tree: &Tree) Stop!Evaluated {
     var result: ?Evaluated = None
-    db.job().grow_stack_sized(REGION_STACK, void, fn |db, home, tree, &mut result| (job) Stop!void {
+    db
+        .job()
+        .grow_stack_sized(REGION_STACK, void, fn |db, home, subject, tree, &mut result| (
+            job,
+        ) Stop!void {
             _ = job
-            result = Some(evaluate_tree(db, home, tree)?)
+            result = Some(evaluate_tree(db, home, subject, tree)?)
             Ok()
         })?
     let Some(done) = result else {

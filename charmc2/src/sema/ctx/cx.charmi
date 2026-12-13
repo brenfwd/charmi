@@ -2,7 +2,7 @@
 // call back into the checker.
 //
 // Exports, each imported by name (`import sema.ctx.cx.Cx`): `Cx`, `Parts`, `Finished`,
-// `Ends`, `Spelling`, `Expansion`, `Found`, `Checker`, `Evaluator`, `Evaluated`, `CHECK_STACK`, `STEPS_PER_SEGMENT`.
+// `Ends`, `Spelling`, `Expansion`, `Found`, `Checker`, `Evaluator`, `Evaluated`, `Subject`, `CHECK_STACK`, `STEPS_PER_SEGMENT`.
 //
 // One `Cx` per check of one item: linear, made by `sema/body`'s job, ended by `finish` or
 // `abandon`.  It owns the `tt` builder (the item's tree, and while one is checked the tree of a
@@ -131,6 +131,28 @@ pub const Checker = interface {
     fn block(self: &Self, @noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId
     /// The checked node `node`, converted to `want` by the coercion table.
     fn convert(self: &Self, @noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!NodeId
+}
+
+/// What a compile-time region is for: how a failed evaluation of it is labelled.
+pub const Subject = enum(u8) {
+    /// A `comptime { .. }` block.
+    Block,
+    /// The condition of a `comptime if`.
+    IfCondition,
+    /// The length of an array type.
+    ArrayLength,
+    /// The count after `**`.
+    RepeatCount,
+
+    /// The words of the label, as the installed compiler writes them.
+    pub fn words(self: Subject) []u8 {
+        match self {
+            .Block => "evaluating this `comptime` block",
+            .IfCondition => "evaluating this `comptime if` condition",
+            .ArrayLength => "evaluating this array length",
+            .RepeatCount => "evaluating this array repetition count",
+        }
+    }
 }
 
 /// What a compile-time region evaluated to.
@@ -303,6 +325,12 @@ pub const Cx = linear struct {
     main: Builder,
     region: Builder,
     in_region: bool,
+    // The locals of the current source bound while a region is checked: its own, as against those of
+    // the code around it, which are run-time values to it.
+    region_bound: List(scope.LocalId),
+    // What the region being checked is for, in words, and where it is once it runs.
+    region_subject: Subject,
+    region_at: ?diagnostic.Pos,
     buf: Buf,
     sources: Sources,
     frames: Frames,
@@ -360,6 +388,9 @@ pub const Cx = linear struct {
             main,
             region,
             in_region: false,
+            region_bound: List(scope.LocalId).init(scratch),
+            region_subject: .Block,
+            region_at: None,
             buf: Buf.for_decl(scratch, parts.key),
             sources,
             frames: Frames.init(scratch),
@@ -442,6 +473,9 @@ pub const Cx = linear struct {
             main,
             region,
             in_region: _,
+            region_bound,
+            region_subject: _,
+            region_at: _,
             buf,
             sources,
             frames,
@@ -457,6 +491,7 @@ pub const Cx = linear struct {
             failure: _,
         } = self
         region.abandon()
+        region_bound.deinit()
         nominal.deinit()
         sources.deinit()
         frames.deinit()
@@ -646,6 +681,7 @@ pub const Cx = linear struct {
     /// generation of the regions' memo.
     pub fn bind(self: &mut Cx, local: scope.LocalId, binding: Binding) Stop!void {
         if binding is .Const(_) { self.generation +%= 1 }
+        if self.in_region { self.region_bound.push(local)? }
         self.sources.bind(local, binding)
     }
 
@@ -787,12 +823,30 @@ pub const Cx = linear struct {
         *(self.evaluated.get(&key) ?? return None)
     }
 
-    /// Starts the tree of a compile-time region.  Regions do not nest: code inside a region
-    /// already runs at compile time, so a `comptime` there is checked as part of it.
-    pub fn enter_region(self: &mut Cx) Stop!void {
+    /// Starts the tree of a compile-time region, which `subject` says what is for: a failed
+    /// evaluation is labelled with it.  Regions do not nest: code
+    /// inside a region already runs at compile time, so a `comptime` there is checked as part of it.
+    pub fn enter_region(self: &mut Cx, subject: Subject) Stop!void {
         if self.in_region { return Err(self.ctx().bug("ctx: a region inside a region")) }
         self.in_region = true
+        self.region_subject = subject
+        self.region_bound.clear()
         Ok()
+    }
+
+    /// Where the region now being evaluated is written, and what it is for: the label a failure of
+    /// its evaluation gets.  `None` outside an evaluation.
+    pub fn region_site(self: &Cx) ?(diagnostic.Pos, []u8) {
+        let at = self.region_at?
+        Some((at, self.region_subject.words()))
+    }
+
+    /// True when the local `local` of the current source belongs to the code around the region being
+    /// checked: to the region it is a run-time value.
+    pub fn is_outside_region(self: &Cx, local: scope.LocalId) bool {
+        if not self.in_region { return false }
+        for each in self.region_bound.as_slice() { if each == local { return false } }
+        true
     }
 
     /// Finishes the region at `at` with `main` as its body and evaluates it.  A region whose
@@ -801,13 +855,16 @@ pub const Cx = linear struct {
         if not self.in_region { return Err(self.ctx().bug("ctx: no region to leave")) }
         self.in_region = false
         let lowerable = self.region.tree().lowerable()
+        self.region_at = Some(self.pos(at))
         let tree = self.region.finish_next(main, self.tree_memory)?
         if not lowerable {
             tree.deinit()
             return Ok(.Failed)
         }
         let evaluator = self.evaluator
-        let outcome = evaluator.eval(self, tree)?
+        let outcome = evaluator.eval(self, tree)
+        self.region_at = None
+        let outcome = outcome?
         self.evaluated.insert(self.region_key(at), outcome)?
         Ok(outcome)
     }
