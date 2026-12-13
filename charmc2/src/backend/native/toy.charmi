@@ -1,0 +1,800 @@
+// backend.native.toy: a made-up register machine for the tests of this directory, and the proof
+// that a machine plugs into `backend.native.machine.Machine` without a change here.
+//
+// Exports, each imported by name (`import backend.native.toy.Toy`): `Toy`, `ToyOp`, `TOY_INST`,
+// the register numbers `FP`, `SP`, `SCRATCH`, `SCRATCH2`, `FSCRATCH`, and `toy_regs`.
+//
+// The machine has 16 integer registers (`r0`-`r11` allocatable, `r12` and `r13` scratch, `r14`
+// the frame pointer, `r15` the stack pointer) and 9 float registers (`f0`-`f7` allocatable, `f8`
+// scratch), numbered 16 to 24.  Its convention, the same for C and Charmi: integer arguments in
+// `r0`-`r7` and results in the same, the result address in `r8`; float arguments and
+// results in `f0`-`f3`; `r9`-`r11`, `f6` and `f7` preserved by a callee.  Every instruction is
+// 16 bytes: an operation (`ToyOp`), a sub-operation, two classes, four register numbers and a
+// 64-bit immediate, which is where a branch keeps its distance and a relocation its address.
+//
+// To exercise the allocator it has what real machines have: two-operand arithmetic (`Def.Tied`),
+// division with fixed registers that writes `r1` before it reads its divisor (as x86-64's `cqo`
+// does), shifts whose amount must be in `r2`, a fill that wants an extra register, and stack
+// arguments.  `backend.native.toyrun` links and runs its code.
+
+import backend.lir.caps.Capabilities
+import backend.lir.function.Function
+import backend.lir.function.TrapSite
+import backend.lir.inst.Addr
+import backend.lir.inst.BinaryOp
+import backend.lir.inst.Call
+import backend.lir.inst.Class
+import backend.lir.inst.CmpBranch
+import backend.lir.inst.CmpTrap
+import backend.lir.inst.Cond
+import backend.lir.inst.Inst
+import backend.lir.inst.Load
+import backend.lir.inst.Operand
+import backend.lir.inst.Param
+import backend.lir.inst.PartReg
+import backend.lir.inst.Store
+import backend.lir.inst.Switch
+import backend.lir.inst.SymbolId
+import backend.lir.inst.TrapArith
+import backend.lir.inst.TrapId
+import backend.lir.inst.VReg
+import backend.native.emit.Emit
+import backend.native.machine.Constraints
+import backend.native.machine.ConvRegs
+import backend.native.machine.Def
+import backend.native.machine.Frame
+import backend.native.machine.Loc
+import backend.native.machine.PReg
+import backend.native.machine.RegFile
+import backend.native.machine.RegSet
+import backend.native.sink.Fixup
+import backend.native.sink.Label
+import backend.native.sink.Sink
+import backend.native.sink.write_u32
+import base.ctx.Ctx
+import base.stop.Stop
+
+/// The bytes of every instruction.
+pub const TOY_INST: u32 = 16
+/// The frame pointer.
+pub const FP: u8 = 14
+/// The stack pointer.
+pub const SP: u8 = 15
+/// The integer scratch registers.
+pub const SCRATCH: u8 = 12
+pub const SCRATCH2: u8 = 13
+/// The float scratch register.
+pub const FSCRATCH: u8 = 24
+/// The bit of a `Chk` sub-operation that makes it signed.
+pub const CHECK_SIGNED: u8 = 0x10
+/// The bit of a `Load`'s memory class that makes it sign-extend.
+pub const LOAD_SIGNED: u8 = 0x10
+/// No register, in a register field (the highest number a `PReg` can have).
+pub const NO_REG: u8 = 0xFE
+/// The bytes from the frame pointer to `in`: the saved frame pointer and the return address.
+pub const IN_OFFSET: i64 = 16
+/// The page a large frame probes by.
+const PAGE: u32 = 4096
+
+/// The operations of the toy machine.
+pub const ToyOp = enum(u8) {
+    /// d = a, every bit.
+    Mov = 0,
+    /// d = imm.
+    Li = 1,
+    /// d = unary `sub` of a, class `cls`.
+    Un = 2,
+    /// d = convert `sub` of a, from `cls2` to `cls`.
+    Conv = 3,
+    /// d = d `sub` b (two operands), class `cls`.
+    Bin = 4,
+    /// d = d `sub` imm.
+    BinI = 5,
+    /// d, imm-register = carry `sub` of a, b, c.
+    Carry = 6,
+    /// d = checked `sub & 0xF` (signed when `sub & 0x10`) of a, b (b absent for a negation);
+    /// to `pc + imm` when it does not fit.
+    Chk = 7,
+    /// d = float unary `sub` of a.
+    FUn = 8,
+    /// d = a float `sub` b.
+    FBin = 9,
+    /// d = a * b + c.
+    Fma = 10,
+    /// d = 1 when a `sub` b holds (class `cls`), else 0.
+    CmpSet = 11,
+    /// d = c when a `sub` b holds, else the register in imm's low byte.
+    Select = 12,
+    /// d = memory of class `cls2 & 0xF` at [a + b << sub + imm], extended (signed when
+    /// `cls2 & 0x10`) to `cls`.
+    Load = 13,
+    /// memory of class `cls2` at [a + b << sub + imm] = c.
+    Store = 14,
+    /// d = a + b << sub + imm.
+    Lea = 15,
+    /// copy b bytes from the address in a to the address in d.
+    Copy = 16,
+    /// fill b bytes at the address in d with the byte a.
+    Fill = 17,
+    /// d = atomic load of a.
+    ALoad = 18,
+    /// atomic store of b at a.
+    AStore = 19,
+    /// d = atomic `sub` of the value at a with b.
+    ARmw = 20,
+    /// d, imm-register = compare-exchange at a of b with c.
+    ACas = 21,
+    /// to pc + imm.
+    Jmp = 22,
+    /// to pc + imm when a `sub` b holds.
+    Br = 23,
+    /// to the a-th of the imm jumps that follow, or past them to the default jump.
+    Switch = 24,
+    /// to the address on the stack, which is popped.
+    Ret = 25,
+    /// push the next address, to imm.
+    Call = 26,
+    /// push the next address, to the address in a.
+    CallR = 27,
+    /// stop: `unreachable`.
+    Halt = 28,
+    /// switch from the context at a to the one at b.
+    CtxSw = 29,
+    /// d = 1 when the stack pointer is below a, else 0.
+    StackChk = 30,
+    /// push a.
+    Push = 31,
+    /// pop into d.
+    Pop = 32,
+}
+
+// The registers, as numbers.
+const INTS: [12]PReg = regs12(0)
+const FLOATS: [8]PReg = [r(16), r(17), r(18), r(19), r(20), r(21), r(22), r(23)]
+const INT_ARGS: [8]PReg = [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)]
+const FLOAT_ARGS: [4]PReg = [r(16), r(17), r(18), r(19)]
+const SAVED: [5]PReg = [r(9), r(10), r(11), r(22), r(23)]
+/// The register of `Sret`.
+pub const SRET: u8 = 8
+/// The fixed registers of division and of a shift amount.
+pub const DIV_LOW: u8 = 0
+pub const DIV_HIGH: u8 = 1
+pub const SHIFT: u8 = 2
+
+fn r(n: u8) PReg { PReg.try_from(n) ?? PReg.MIN }
+
+fn regs12(first: u8) [12]PReg {
+    var out: [12]PReg = [PReg.MIN] ** 12
+    for i in 0usize..12 { out[i] = r(first + i.truncate(u8)) }
+    out
+}
+
+/// The registers of the toy convention.
+pub fn toy_regs() ConvRegs {
+    ConvRegs {
+        int_args: &INT_ARGS,
+        float_args: &FLOAT_ARGS,
+        int_results: &INT_ARGS,
+        float_results: &FLOAT_ARGS,
+        sret: Some(r(SRET)),
+        callee_saved: RegSet.from(&SAVED),
+    }
+}
+
+/// The toy machine, with the optional groups it says it encodes (the tests run it with none,
+/// so that every expansion is exercised, and with all).
+pub const Toy = struct {
+    pub caps: Capabilities,
+
+    /// The machine's registers.
+    pub fn registers(self: &Toy) RegFile {
+        _ = self
+        RegFile { int_order: &INTS, float_order: &FLOATS, c: toy_regs(), charmi: toy_regs() }
+    }
+
+    /// The groups `caps` names.
+    pub fn capabilities(self: &Toy) Capabilities { self.caps }
+
+    /// 16 bytes.
+    pub fn stack_align(self: &Toy) u32 {
+        _ = self
+        16
+    }
+
+    /// Division and shifts take fixed registers; two-operand arithmetic ties its result; fill
+    /// wants an extra register.
+    pub fn constrain(self: &Toy, f: &Function, inst: &Inst, c: &mut Constraints) void {
+        _ = self
+        _ = f
+        match *inst {
+            .Binary(i) => match i.op {
+                .Udiv | .Sdiv | .Urem | .Srem => {
+                    c.set_use(0, .Fixed(r(DIV_LOW)))
+                    let high = i.op == .Urem or i.op == .Srem
+                    c.set_def(0, .Fixed(r(if high { DIV_HIGH } else { DIV_LOW })))
+                    c.clobber(RegSet.from(&[r(DIV_LOW), r(DIV_HIGH)]))
+                    c.write_early(RegSet.from(&[r(DIV_HIGH)]))
+                },
+                .Shl | .Shr | .Sar | .Rotl | .Rotr => {
+                    if i.b is .Reg(_) { c.set_use(1, .Fixed(r(SHIFT))) }
+                    c.set_def(0, .Tied(0))
+                },
+                .Add | .Sub | .Mul | .Umulh | .And | .Or | .Xor => c.set_def(0, .Tied(0)),
+            },
+            .Fill(_) => c.want_temps(.Int, 1),
+            _ => {},
+        }
+    }
+
+    /// The code of `inst`.
+    // fmt-allow: too-long-fn one arm per instruction of LIR
+    pub fn encode(self: &Toy, ctx: &Ctx, f: &Function, e: &mut Emit, inst: &Inst) Stop!void {
+        _ = self
+        var ops = Cursor { at: 0 }
+        let d = e.def_reg(0)
+        match *inst {
+            .IConst(i) => put(e, .Li, 0, 0, 0, [d, none(), none(), none()], i.value),
+            .FConst(i) => put(e, .Li, 0, 0, 0, [d, none(), none(), none()], i.bits.bit_cast(i64)),
+            .AddrOf(i) => address_of(e, &mut ops, i.addr),
+            .TlsAddr(i) => load_symbol(e, d, i.symbol, i.addend as i64),
+            .Unary(i) => put(
+                e,
+                .Un,
+                i.op as u8,
+                class_of(f, i.dst),
+                0,
+                [d, ops.reg(e), none(), none()],
+                0,
+            ),
+            .Convert(i) => put(
+                e,
+                .Conv,
+                i.op as u8,
+                class_of(f, i.dst),
+                class_of(f, i.a),
+                [d, ops.reg(e), none(), none()],
+                0,
+            ),
+            .Binary(i) => binary(e, f.class_of(i.dst), i.op, i.b),
+            .Carry(i) => put(
+                e,
+                .Carry,
+                i.op as u8,
+                class_of(f, i.dst),
+                0,
+                [d, ops.reg(e), ops.reg(e), ops.reg(e)],
+                e.def_reg(1).raw() as i64,
+            ),
+            .TrapArith(i) => trap_arith(e, f, &mut ops, i),
+            .CmpTrap(i) => cmp_trap(e, f, &mut ops, i),
+            .FloatUnary(i) => put(
+                e,
+                .FUn,
+                i.op as u8,
+                class_of(f, i.dst),
+                0,
+                [d, ops.reg(e), none(), none()],
+                0,
+            ),
+            .FloatBinary(i) => put(
+                e,
+                .FBin,
+                i.op as u8,
+                class_of(f, i.dst),
+                0,
+                [d, ops.reg(e), ops.reg(e), none()],
+                0,
+            ),
+            .Fma(i) => put(
+                e,
+                .Fma,
+                0,
+                class_of(f, i.dst),
+                0,
+                [d, ops.reg(e), ops.reg(e), ops.reg(e)],
+                0,
+            ),
+            .CmpSet(i) => compare(e, f, &mut ops, .CmpSet, i.cond, i.a, i.b),
+            .Select(i) => compare(e, f, &mut ops, .Select, i.cond, i.a, i.b),
+            .Load(i) => load(e, f, &mut ops, i),
+            .Store(i) => store(e, &mut ops, i),
+            .Copy(i) => block_op(e, &mut ops, .Copy, .Reg(i.src), i.len),
+            .Fill(i) => block_op(e, &mut ops, .Fill, i.byte, i.len),
+            .AtomicLoad(i) => put(
+                e,
+                .ALoad,
+                0,
+                class_of(f, i.dst),
+                0,
+                [d, ops.reg(e), none(), none()],
+                0,
+            ),
+            .AtomicStore(i) => put(
+                e,
+                .AStore,
+                0,
+                class_of(f, i.value),
+                0,
+                [none(), ops.reg(e), ops.reg(e), none()],
+                0,
+            ),
+            .AtomicRmw(i) => put(
+                e,
+                .ARmw,
+                i.op as u8,
+                class_of(f, i.dst),
+                0,
+                [d, ops.reg(e), ops.reg(e), none()],
+                0,
+            ),
+            .AtomicCmpXchg(i) => put(
+                e,
+                .ACas,
+                0,
+                class_of(f, i.dst),
+                0,
+                [d, ops.reg(e), ops.reg(e), ops.reg(e)],
+                e.def_reg(1).raw() as i64,
+            ),
+            .Fence(_) => Ok(),
+            .Jump(to) => if e.next_block() == Some(to) {
+                Ok()
+            } else {
+                jump_to(e, e.block_label(to))
+            },
+            .CmpBranch(i) => cmp_branch(e, f, &mut ops, i),
+            .Switch(i) => switch_table(e, f, &mut ops, i),
+            .Ret(parts) => ret(e, f, parts),
+            .Trap(site) => trap(e, site),
+            .Unreachable => put(e, .Halt, 0, 0, 0, [none(), none(), none(), none()], 0),
+            .Call(i) => call(e, f, &mut ops, i),
+            .CtxSwitch(_) => put(e, .CtxSw, 0, 0, 0, [none(), ops.reg(e), ops.reg(e), none()], 0),
+            .Param(i) => param(e, f, i),
+            .StackCheck(_) => put(e, .StackChk, 0, 0, 0, [d, ops.reg(e), none(), none()], 0),
+            .Pos(_) => Err(ctx.bug("toy: a position marker reached the encoder")),
+        }
+    }
+
+    /// `dst = src`.
+    pub fn move(self: &Toy, sink: &mut Sink, class: Class, dst: PReg, src: PReg) Stop!void {
+        _ = self
+        _ = class
+        write(sink, .Mov, 0, 0, 0, [dst, src, none(), none()], 0)
+    }
+
+    /// A store of `src` at `offset` from the stack pointer.
+    pub fn spill(self: &Toy, sink: &mut Sink, class: Class, offset: i32, src: PReg) Stop!void {
+        _ = self
+        write(sink, .Store, 0, 0, class as u8, [none(), r(SP), none(), src], offset as i64)
+    }
+
+    /// A load of `dst` from `offset` from the stack pointer.
+    pub fn reload(self: &Toy, sink: &mut Sink, class: Class, dst: PReg, offset: i32) Stop!void {
+        _ = self
+        write(sink, .Load, 0, 0, class as u8, [dst, r(SP), none(), none()], offset as i64)
+    }
+
+    /// Push the frame pointer, set it, push the saved registers, make room for the body
+    /// (touching each page of a large frame), and align the stack pointer.
+    pub fn prologue(self: &Toy, sink: &mut Sink, frame: &Frame) Stop!u32 {
+        _ = self
+        write(sink, .Push, 0, 0, 0, [none(), r(FP), none(), none()], 0)?
+        sink.cfa(.DefCfa(SP as u16, 16))?
+        sink.cfa(.Saved(FP as u16, -16))?
+        write(sink, .Mov, 0, 0, 0, [r(FP), r(SP), none(), none()], 0)?
+        sink.cfa(.CfaRegister(FP as u16))?
+        var saved_bytes: u32 = 0
+        let (regs, count) = saved_regs(frame)
+        for reg in regs.slice(0, count) ?? &[] {
+            write(sink, .Push, 0, 0, 0, [none(), reg, none(), none()], 0)?
+            saved_bytes += 8
+            sink.cfa(.Saved(reg.raw() as u16, -16 - saved_bytes.truncate(i32)))?
+        }
+        let below = align16(saved_bytes) - saved_bytes + frame.body_bytes
+        var left = below
+        while left > PAGE {
+            sp_add(sink, -(PAGE as i64))?
+            write(sink, .Store, 0, 0, Class.I8 as u8, [none(), r(SP), none(), r(SP)], 0)?
+            left -= PAGE
+        }
+        sp_add(sink, -(left as i64))?
+        if frame.align > 16 {
+            write(
+                sink,
+                .BinI,
+                BinaryOp.And as u8,
+                Class.I64 as u8,
+                0,
+                [r(SP), none(), none(), none()],
+                -(frame.align as i64),
+            )?
+        }
+        Ok(16 + saved_bytes + below)
+    }
+
+    /// Back to the saved registers, pop them and the frame pointer, return.
+    pub fn epilogue(self: &Toy, sink: &mut Sink, frame: &Frame) Stop!void {
+        _ = self
+        let (regs, count) = saved_regs(frame)
+        write(sink, .Lea, 0, 0, 0, [r(SP), r(FP), none(), none()], -8 * count.truncate(i64))?
+        var at = count
+        while at > 0 {
+            at -= 1
+            let reg = *(regs.get(at) ?? &r(0))
+            write(sink, .Pop, 0, 0, 0, [reg, none(), none(), none()], 0)?
+        }
+        write(sink, .Pop, 0, 0, 0, [r(FP), none(), none(), none()], 0)?
+        write(sink, .Ret, 0, 0, 0, [none(), none(), none(), none()], 0)
+    }
+
+    /// The message's address and length in `r0` and `r1`, and a call of the trap routine.
+    pub fn trap_stub(self: &Toy, sink: &mut Sink, f: &Function, site: TrapSite) Stop!void {
+        _ = self
+        _ = f
+        let at = sink.offset()
+        write(sink, .Li, 0, 0, 0, [r(0), none(), none(), none()], 0)?
+        sink.reloc(at + 8, .Abs64, .Symbol(site.message), 0)?
+        write(sink, .Li, 0, 0, 0, [r(1), none(), none(), none()], site.length as i64)?
+        let call_at = sink.offset()
+        write(sink, .Call, 0, 0, 0, [none(), none(), none(), none()], 0)?
+        sink.reloc(call_at + 8, .Abs64, .TrapRoutine, 0)
+    }
+
+    /// Every branch keeps its distance from its own first byte in its immediate.
+    pub fn patch(self: &Toy, code: []mut u8, fixup: Fixup, target: u32) bool {
+        _ = self
+        let distance = (target as i64) - (fixup.at as i64)
+        let bits = distance.bit_cast(u64)
+        write_u32(code, fixup.at + 8, bits.truncate(u32)) and
+            write_u32(code, fixup.at + 12, (bits >> 32).truncate(u32))
+    }
+}
+
+// The callee-saved registers the frame saves, in the order they are pushed, and their number.
+fn saved_regs(frame: &Frame) ([5]PReg, usize) {
+    var regs: [5]PReg = [PReg.MIN] ** 5
+    var count: usize = 0
+    for reg in SAVED {
+        if frame.saved.has(reg) and count < 5 {
+            regs[count] = reg
+            count += 1
+        }
+    }
+    (regs, count)
+}
+
+fn align16(value: u32) u32 { (value + 15) & ~15u32 }
+
+fn sp_add(sink: &mut Sink, amount: i64) Stop!void {
+    if amount == 0 { return Ok() }
+    write(
+        sink,
+        .BinI,
+        BinaryOp.Add as u8,
+        Class.I64 as u8,
+        0,
+        [r(SP), none(), none(), none()],
+        amount,
+    )
+}
+
+fn none() PReg { PReg.try_from(NO_REG) ?? PReg.MIN }
+
+// Walks the uses of an instruction in the order of `Inst.uses()`.
+const Cursor = struct {
+    at: usize,
+
+    fn next_loc(self: &mut Cursor, e: &Emit) Loc {
+        let loc = e.use_loc(self.at)
+        self.at += 1
+        loc
+    }
+
+    // The next use, which is in a register.
+    fn reg(self: &mut Cursor, e: &Emit) PReg {
+        match self.next_loc(e) {
+            .Reg(reg) => reg,
+            .Stack(_) => none(),
+        }
+    }
+
+    // A register operand, or an immediate loaded into `scratch`.
+    fn operand(self: &mut Cursor, e: &mut Emit, operand: Operand, scratch: u8) Stop!PReg {
+        match operand {
+            .Reg(_) => Ok(self.reg(e)),
+            .Imm(value) => {
+                put(e, .Li, 0, 0, 0, [r(scratch), none(), none(), none()], value as i64)?
+                Ok(r(scratch))
+            },
+        }
+    }
+}
+
+fn put(e: &mut Emit, op: ToyOp, sub: u8, class: u8, class2: u8, regs: [4]PReg, imm: i64) Stop!void {
+    write(&mut e.sink, op, sub, class, class2, regs, imm)
+}
+
+fn write(
+    sink: &mut Sink,
+    op: ToyOp,
+    sub: u8,
+    class: u8,
+    class2: u8,
+    regs: [4]PReg,
+    imm: i64,
+) Stop!void {
+    sink.put_u8(op as u8)?
+    sink.put_u8(sub)?
+    sink.put_u8(class)?
+    sink.put_u8(class2)?
+    for reg in regs { sink.put_u8(reg.raw())? }
+    sink.put_u64(imm.bit_cast(u64))
+}
+
+// A branch of `op` to `label`, its distance patched later.
+fn branch(e: &mut Emit, op: ToyOp, sub: u8, class: u8, a: PReg, b: PReg, label: Label) Stop!void {
+    let at = e.sink.offset()
+    put(e, op, sub, class, 0, [none(), a, b, none()], 0)?
+    e.sink.fixup(at, label, 0)
+}
+
+fn jump_to(e: &mut Emit, label: Label) Stop!void {
+    branch(e, .Jmp, 0, 0, none(), none(), label)
+}
+
+// `dst = @symbol + addend`, through a relocation of the immediate.
+fn load_symbol(e: &mut Emit, dst: PReg, symbol: SymbolId, addend: i64) Stop!void {
+    let at = e.sink.offset()
+    put(e, .Li, 0, 0, 0, [dst, none(), none(), none()], 0)?
+    e.sink.reloc(at + 8, .Abs64, .Symbol(symbol), addend)
+}
+
+// `d = a op b` on the two-operand machine: the allocator put `a` in `d` already.  Division
+// reads `r0` and writes `r1` before it reads `b`; a shift amount is in `r2`.
+fn binary(e: &mut Emit, class: Class, op: BinaryOp, b: Operand) Stop!void {
+    let d = e.def_reg(0)
+    match b {
+        .Imm(value) => match op {
+            .Udiv | .Sdiv | .Urem | .Srem => {
+                put(e, .Li, 0, 0, 0, [r(SCRATCH), none(), none(), none()], value as i64)?
+                put(e, .Bin, op as u8, class as u8, 0, [r(DIV_LOW), none(), r(SCRATCH), none()], 0)
+            },
+            _ => put(e, .BinI, op as u8, class as u8, 0, [d, none(), none(), none()], value as i64),
+        },
+        .Reg(_) => match op {
+            .Udiv | .Sdiv | .Urem | .Srem => put(
+                e,
+                .Bin,
+                op as u8,
+                class as u8,
+                0,
+                [r(DIV_LOW), none(), e.use_reg(1), none()],
+                0,
+            ),
+            _ => put(e, .Bin, op as u8, class as u8, 0, [d, none(), e.use_reg(1), none()], 0),
+        },
+    }
+}
+
+// The base register, index register, scale and displacement of `addr`; a symbol's address is
+// loaded into `SCRATCH`.
+fn address(e: &mut Emit, ops: &mut Cursor, addr: Addr) Stop!(PReg, PReg, u8, i64) {
+    let disp = addr.disp as i64
+    let (base, offset) = match addr.base {
+        .Reg(_) => (ops.reg(e), 0i64),
+        .Slot(s) => (r(SP), e.slot_offset(s) as i64),
+        .Symbol(y) => {
+            load_symbol(e, r(SCRATCH), y, disp)?
+            return Ok((r(SCRATCH), none(), 0, 0))
+        },
+        .In => (r(FP), IN_OFFSET),
+        .Out => (r(SP), 0i64),
+    }
+    match addr.index {
+        Some(index) => Ok((base, ops.reg(e), index.scale as u8, offset + disp)),
+        None => Ok((base, none(), 0, offset + disp)),
+    }
+}
+
+fn address_of(e: &mut Emit, ops: &mut Cursor, addr: Addr) Stop!void {
+    let (base, index, scale, disp) = address(e, ops, addr)?
+    put(e, .Lea, scale, 0, 0, [e.def_reg(0), base, index, none()], disp)
+}
+
+// The parts on the stack go to `out` first; registers are where the convention puts them.
+fn call(e: &mut Emit, f: &Function, ops: &mut Cursor, call: Call) Stop!void {
+    let callee = match call.callee {
+        .Indirect(_) => Some(ops.reg(e)),
+        .Direct(_) => None,
+    }
+    for arg in call.args {
+        let loc = ops.next_loc(e)
+        if arg.part is .Stack(offset) {
+            store_part(e, f.class_of(arg.reg), loc, r(SP), offset as i64)?
+        }
+    }
+    match (call.callee, callee) {
+        (.Direct(symbol), _) => {
+            let at = e.sink.offset()
+            put(e, .Call, 0, 0, 0, [none(), none(), none(), none()], 0)?
+            e.sink.reloc(at + 8, .Abs64, .Symbol(symbol), 0)?
+        },
+        (.Indirect(_), Some(reg)) => put(e, .CallR, 0, 0, 0, [none(), reg, none(), none()], 0)?,
+        (.Indirect(_), None) => {},
+    }
+    for (index, result) in call.results.enumerate() {
+        if result.part is .Stack(offset) {
+            let class = f.class_of(result.reg)
+            put(
+                e,
+                .Load,
+                0,
+                class as u8,
+                class as u8,
+                [e.def_reg(index), r(SP), none(), none()],
+                offset as i64,
+            )?
+        }
+    }
+    Ok()
+}
+
+// The stack parts are stored to `in`; then to the epilogue, unless it follows.
+fn ret(e: &mut Emit, f: &Function, parts: []PartReg) Stop!void {
+    for (index, part) in parts.enumerate() {
+        if part.part is .Stack(offset) {
+            store_part(e, f.class_of(part.reg), e.use_loc(index), r(FP), IN_OFFSET + offset as i64)?
+        }
+    }
+    if e.next_block() is None { return Ok() }
+    let label = e.epilogue_label()?
+    jump_to(e, label)
+}
+
+// Stores a part found at `loc` at `base + offset`.
+fn store_part(e: &mut Emit, class: Class, loc: Loc, base: PReg, offset: i64) Stop!void {
+    let value = match loc {
+        .Reg(reg) => reg,
+        .Stack(spilled) => {
+            let scratch = if class.is_int() { r(SCRATCH2) } else { r(FSCRATCH) }
+            put(
+                e,
+                .Load,
+                0,
+                class as u8,
+                class as u8,
+                [scratch, r(SP), none(), none()],
+                spilled as i64,
+            )?
+            scratch
+        },
+    }
+    put(e, .Store, 0, 0, class as u8, [none(), base, none(), value], offset)
+}
+
+fn class_of(f: &Function, v: VReg) u8 { f.class_of(v) as u8 }
+
+fn trap_arith(e: &mut Emit, f: &Function, ops: &mut Cursor, i: TrapArith) Stop!void {
+    let a = ops.reg(e)
+    let b = if i.b is Some(operand) { ops.operand(e, operand, SCRATCH)? } else { none() }
+    let sub = i.op as u8 | (if i.signed { CHECK_SIGNED } else { 0 })
+    let label = e.trap_label(i.site)?
+    let at = e.sink.offset()
+    put(e, .Chk, sub, class_of(f, i.dst), 0, [e.def_reg(0), a, b, none()], 0)?
+    e.sink.fixup(at, label, 0)
+}
+
+fn cmp_trap(e: &mut Emit, f: &Function, ops: &mut Cursor, i: CmpTrap) Stop!void {
+    let a = ops.reg(e)
+    let b = ops.operand(e, i.b, SCRATCH)?
+    let label = e.trap_label(i.site)?
+    branch(e, .Br, i.cond as u8, class_of(f, i.a), a, b, label)
+}
+
+// `cmp_set` and `select`: the condition's operands first; `select`'s two values follow.
+fn compare(
+    e: &mut Emit,
+    f: &Function,
+    ops: &mut Cursor,
+    op: ToyOp,
+    cond: Cond,
+    a: VReg,
+    b: Operand,
+) Stop!void {
+    let left = ops.reg(e)
+    let right = ops.operand(e, b, SCRATCH)?
+    if op == .CmpSet {
+        return put(e, op, cond as u8, class_of(f, a), 0, [e.def_reg(0), left, right, none()], 0)
+    }
+    let then = ops.reg(e)
+    let otherwise = ops.reg(e)
+    put(
+        e,
+        op,
+        cond as u8,
+        class_of(f, a),
+        0,
+        [e.def_reg(0), left, right, then],
+        otherwise.raw() as i64,
+    )
+}
+
+fn load(e: &mut Emit, f: &Function, ops: &mut Cursor, i: Load) Stop!void {
+    let (base, index, scale, disp) = address(e, ops, i.addr)?
+    let ext: u8 = if i.ext == .Sign { LOAD_SIGNED } else { 0 }
+    put(
+        e,
+        .Load,
+        scale,
+        class_of(f, i.dst),
+        i.mem as u8 | ext,
+        [e.def_reg(0), base, index, none()],
+        disp,
+    )
+}
+
+fn store(e: &mut Emit, ops: &mut Cursor, i: Store) Stop!void {
+    let (base, index, scale, disp) = address(e, ops, i.addr)?
+    let value = ops.operand(e, i.value, SCRATCH2)?
+    put(e, .Store, scale, 0, i.mem as u8, [none(), base, index, value], disp)
+}
+
+// `copy` and `fill`; the length goes through the extra register a fill asks for.
+fn block_op(e: &mut Emit, ops: &mut Cursor, op: ToyOp, second: Operand, len: Operand) Stop!void {
+    let dst = ops.reg(e)
+    let source = ops.operand(e, second, SCRATCH)?
+    var count = ops.operand(e, len, SCRATCH2)?
+    if op == .Fill {
+        let counter = e.temp(.Int, 0)
+        put(e, .Mov, 0, 0, 0, [counter, count, none(), none()], 0)?
+        count = counter
+    }
+    put(e, op, 0, 0, 0, [dst, source, count, none()], 0)
+}
+
+fn cmp_branch(e: &mut Emit, f: &Function, ops: &mut Cursor, i: CmpBranch) Stop!void {
+    let a = ops.reg(e)
+    let b = ops.operand(e, i.b, SCRATCH)?
+    branch(e, .Br, i.cond as u8, class_of(f, i.a), a, b, e.block_label(i.then))?
+    if e.next_block() == Some(i.otherwise) { return Ok() }
+    jump_to(e, e.block_label(i.otherwise))
+}
+
+// The switch, one jump per target, and the jump to the default.
+fn switch_table(e: &mut Emit, f: &Function, ops: &mut Cursor, i: Switch) Stop!void {
+    put(
+        e,
+        .Switch,
+        0,
+        class_of(f, i.value),
+        0,
+        [none(), ops.reg(e), none(), none()],
+        i.targets.len.truncate(i64),
+    )?
+    for target in i.targets { jump_to(e, e.block_label(target))? }
+    jump_to(e, e.block_label(i.default))
+}
+
+fn trap(e: &mut Emit, site: TrapId) Stop!void {
+    let label = e.trap_label(site)?
+    jump_to(e, label)
+}
+
+// A register parameter is where the convention put it; a stack one is read from `in`.
+fn param(e: &mut Emit, f: &Function, i: Param) Stop!void {
+    match i.part {
+        .Stack(offset) => {
+            let class = class_of(f, i.dst)
+            put(
+                e,
+                .Load,
+                0,
+                class,
+                class,
+                [e.def_reg(0), r(FP), none(), none()],
+                IN_OFFSET + offset as i64,
+            )
+        },
+        .Int(_) | .Float(_) | .Sret => Ok(),
+    }
+}
