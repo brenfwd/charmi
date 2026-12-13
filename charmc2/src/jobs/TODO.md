@@ -43,6 +43,6 @@ Done (jobs/*.charmi, specs/tla/jobs) unless marked open:
 - [x] The wait protocol (queued, running, sleeping-on, done; the slot hand-off; the cycle check; futures made
   lazily for a running producer) model-checked in specs/tla/jobs.
 - [x] `JobId`, `future_for`, `Future.complete` / `fail`, `grow_stack` (100,000-deep nesting).
-- [ ] The jobserver: a GNU make compatible fifo jobserver (`--jobserver-auth=fifo:PATH` in `MAKEFLAGS`, the
-  implicit slot never returned), as client and as server, behind the `Tokens` seam; needs `fs.make_fifo`
-  and `OpenOptions.nonblocking` in std.
+- [x] The jobserver: a GNU make compatible fifo jobserver (`--jobserver-auth=fifo:PATH` in `MAKEFLAGS`, the
+  implicit slot never returned), as client and as server, behind the `Tokens` seam (jobs/jobserver.charmi;
+  std `fs.make_fifo`, `OpenOptions.nonblocking`).

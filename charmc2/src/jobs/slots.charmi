@@ -12,6 +12,7 @@
 import base.stop.Stop
 import base.stop.fatal_bug
 import jobs.core.worker_main
+import jobs.jobserver.Jobserver
 import jobs.pool.Config
 import jobs.pool.Pool
 import jobs.stats.Stats
@@ -46,19 +47,53 @@ pub(package) const ThreadState = enum {
     Ready,
 }
 
-/// Where the running slots beyond the implicit one come from.  A local counter; the one seam a
-/// jobserver client replaces.
-pub(package) const Tokens = struct {
+/// Where the running slots beyond the implicit one come from: a local count, or a jobserver's
+/// pipe.  With a jobserver, `free` holds only the implicit slot when no thread of this pool holds
+/// it; the others are tokens read from the pipe when needed and written back when free again.
+pub(package) const Tokens = linear struct {
     /// Slots held and not in use.
-    pub(package) free: u32,
+    pub(package) mut free: u32,
+    // Tokens held now, and the most this pool may hold (its threads beyond the implicit one).
+    held: u32,
+    cap: u32,
+    server: ?Jobserver,
+    /// Tokens read from the jobserver, for `Stats.tokens_taken`.
+    pub(package) mut taken: u64,
 
     fn take(self: &mut Self) bool {
-        if self.free == 0 { return false }
-        self.free -= 1
+        if self.free > 0 {
+            self.free -= 1
+            return true
+        }
+        if self.held >= self.cap { return false }
+        let Some(js) = &mut self.server else { return false }
+        if not js.try_take() { return false }
+        self.held += 1
+        self.taken += 1
         true
     }
 
     fn give(self: &mut Self) void { self.free += 1 }
+
+    // Writes the tokens no thread needs back to the pipe; the implicit slot stays.  After `grant`.
+    fn give_back(self: &mut Self) void {
+        let Some(js) = &mut self.server else { return }
+        while self.held > 0 and self.free > 0 and js.give_back() {
+            self.held -= 1
+            self.free -= 1
+        }
+    }
+
+    /// Closes the jobserver, if any, giving back the tokens still held.
+    pub fn deinit(self: Self) void {
+        let Tokens { free: _, held: _, cap: _, server, taken: _ } = self
+        if server is Some(js) { js.deinit() }
+    }
+
+    // Whether `take` may succeed: a slot is free, or a token may be in the pipe.
+    fn may_take(self: &Self) bool {
+        self.free > 0 or (self.server is Some(_) and self.held < self.cap)
+    }
 }
 
 /// Everything the scheduler lock guards.
@@ -93,14 +128,26 @@ pub(package) const Slots = linear struct {
     pub(package) locks: Atomic(u64),
     pub(package) wakes: Atomic(u64),
 
-    /// `budget` slots (one of them the caller's implicit slot) for at most `ceiling` threads.
-    pub(package) fn init(alloc: Allocator, budget: u32, ceiling: u32) Stop!Slots {
+    /// `budget` slots (one of them the caller's implicit slot) for at most `ceiling` threads; the
+    /// ones beyond the implicit slot come from `server` when there is one.
+    pub(package) fn init(
+        alloc: Allocator,
+        budget: u32,
+        ceiling: u32,
+        server: ?Jobserver,
+    ) Stop!Slots {
         var states = List(ThreadState).init(alloc)
         var permits = List(Channel(u8)).init(alloc)
         var handles = List(JoinHandle(void)).init(alloc)
         let filled = fill(alloc, ceiling, &mut states, &mut permits, &mut handles)
         let sched = Sched {
-            tokens: Tokens { free: budget - 1 },
+            tokens: Tokens {
+                free: if server is Some(_) { 0 } else { budget - 1 },
+                held: 0,
+                cap: budget - 1,
+                server,
+                taken: 0,
+            },
             states,
             started: 1,
             running: 0,
@@ -139,13 +186,14 @@ pub(package) const Slots = linear struct {
             wakes,
         } = self
         let Sched {
-            tokens: _,
+            tokens,
             states,
             started: _,
             running: _,
             stopping: _,
             stats: _,
         } = sched.into_inner()
+        tokens.deinit()
         states.deinit()
         let rest = for ch in permits.drain() { ch.deinit() }
         rest.free_empty()
@@ -189,7 +237,8 @@ pub(package) const Slots = linear struct {
             s.stats.running_peak = s.stats.running_peak.max(s.running)
             self.wake(next)
         }
-        self.free_hint.store(s.tokens.free, .SeqCst)
+        s.tokens.give_back()
+        self.free_hint.store(if s.tokens.may_take() { 1 } else { 0 }, .SeqCst)
     }
 
     // The thread a free slot goes to, if any; `s.started` means a new one.
@@ -317,6 +366,7 @@ pub(package) const Slots = linear struct {
     pub(package) fn stats(self: &Self) Stats {
         var g = self.lock()
         var all = g.get().stats
+        all.tokens_taken = g.get().tokens.taken
         g.unlock()
         all.scheduler_locks = self.locks.load(.Relaxed)
         all.wakes = self.wakes.load(.Relaxed)
