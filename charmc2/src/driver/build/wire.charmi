@@ -1,0 +1,105 @@
+// driver.build.wire: the queries a build of a program without the standard library registers.
+//
+// Exports, each imported by name (`import driver.build.wire.WIRING`): `WIRING`.
+//
+// `sema.wire` is the binary's one registration (every query's compute, the `Evaluator`, the
+// template pre-check); until it exists, a build registers what the front end has: the
+// declaration, resolution and checking queries, and `body`, which lowers the tree `checked`
+// parked.  A program that needs another query (compile-time evaluation, generic instances) stops
+// as not implemented where the query is asked for.
+//
+// `body`: the nominal facts of the lowering's `Types` are an empty table (a program whose bodies
+// hold only scalars, tuples and references); a struct or an enum in a lowered body stops lowering
+// with a bug that names it.  The functions of a result outlive the job, so they are built in an
+// arena whose chunks come from the session's store.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.hash.Fingerprint
+import base.kept.attach
+import base.kept.detach
+import base.kept.place
+import base.stop.Stop
+import cir.func.Attrs
+import cir.func.Function
+import cir.hash.fingerprint
+import cir.types.Types
+import diag.buf.Buf
+import driver.session.inputs.Wiring
+import sema.body.job.provide as provide_checked
+import sema.decl.provide.provide as provide_decl
+import sema.lower.input.Input
+import sema.lower.input.SourceText
+import sema.lower.lower.lower
+import sema.queries.body.Body
+import sema.queries.body.Code
+import sema.queries.checked.Checked
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.resolve.provide.provide as provide_resolve
+import sema.tt.facts.Facts
+import std.sync.Atomic
+import types.facts.Table
+
+/// The wiring of a build.
+pub const WIRING: Wiring = Wiring { register }
+
+fn register(engine: &mut Engine(Host)) Stop!void {
+    provide_decl(engine)?
+    provide_resolve(engine)?
+    provide_checked(engine)?
+    engine.provide(Body, body)
+}
+
+// The CIR of an item: its parked tree, lowered into the session's memory.  The functions of a
+// result outlive the job, so the context is an arena over the session's store (`place`), and the
+// lowered list leaves through `detach` and `attach`: the borrows of the job do not follow it.
+fn body(db: &Db(Host), key: &Item) Stop!Code {
+    let check = db.get(Checked, *key)?
+    if check.failed { return Ok(Code.failed_code()) }
+    let Item.Decl(decl) = *key else { return Err(db.ctx().unimplemented("generic instances")) }
+    let host = db.host()
+    let Some(tree) = host.pending.take(*key) else {
+        return Err(db.ctx().unimplemented("a second lowering of a checked item"))
+    }
+    defer tree.deinit()
+    if not tree.lowerable() { return Ok(Code.failed_code()) }
+    let Some(found) = host.item(db.job(), decl)? else {
+        return Err(db.ctx().bug("body: a checked item without syntax"))
+    }
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    var attrs = Attrs.plain()
+    attrs.conv = sig.conv
+    attrs.unsafe_fn = sig.is_unsafe
+    let sources = [SourceText { syntax: Some(&found.syntax), first: found.node, base: 0 }]
+    let input = Input { attrs, sources: &sources, sets: &[] }
+    let store = host.layouts
+    let scratch = place(Scratch, store, Scratch.init(store.allocator())?)?
+    let never = place(Atomic(bool), store, Atomic(bool).init(false))?
+    let ctx = Ctx.init(scratch, db.ctx().symbols, never)
+    defer let facts = Table.init(ctx.alloc())
+    let types = Types { pool: host.pool, decls: host.decls, facts: &facts }
+    let lowered = lower(&ctx, &tree, &types, &input)
+    let (functions, interpreted, diagnostics) = lowered?.split()
+    interpreted.drain_into(fn (function) { function.deinit() })
+    var buf = Buf.for_decl(db.keep(), host.decls.fingerprint(decl))
+    let rest = for report in diagnostics.drain() { buf.report(report) }
+    rest.free_empty()
+    db.report(buf)?
+    var hashes = List(Fingerprint).init(db.keep())
+    for function in functions.as_slice() { hashes.push(fingerprint(&ctx, function, &types)?)? }
+    let (at, count) = detach(Function, functions)
+    _ = ctx.finish()
+    Ok(Code {
+        functions: attach(Function, store, at, count),
+        hashes: hashes.leak(),
+        interpreted: &[],
+        interpreted_hashes: &[],
+        facts: Facts.none(),
+        failed: false,
+    })
+}
