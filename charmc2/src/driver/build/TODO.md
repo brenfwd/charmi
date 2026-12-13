@@ -83,9 +83,9 @@ Last survey (2,547 functions of std; 766 check and lower clean), by owner module
 - `sema/errset` + `sema/decl` (inferred sets, `!T`): 655 "the shape of an inferred error set" (`type_of_decl` of
   a nominal `.ErrorSet`, first `std.collections::str_keys_in`: every caller of a `!T` function), 11 "inferred
   error sets and `impl fn` results" (`body/job.charmi function_code`, first `std.collections::str_keys`;
-  also `examples/01_hello`'s `main`), 3 ICE of the same shape (`std.io::target_ring`).  Needs: the `error_set`
+  also the `main` of `examples/01_hello.charmi`), 3 ICE of the same shape (`std.io::target_ring`).  Needs: the `error_set`
   compute and its registration, `BodyFrame` form `.InferredSet` in `body_root`, `cx.raise`/`cx.flows_from`.
-- `sema/body` loops: 27 "for over arrays, slices and iterators" (`std.bench::config`; `examples/07`).
+- `sema/body` loops: 27 "for over arrays, slices and iterators" (`std.bench::config`; `examples/07_arrays_slices.charmi`).
 - `sema/body` calls: 47 "a built-in constructor of this name" (`std.collections::List.sort_by`), 13 "the
   default of an associated constant" (`std.io::OpError.format`), 1 "an associated item named as a value"
   (`std.time.tzif::interval_at`), 10 "type declarations written as values" (`std.sync.cancel::Cancel.cancel`),
