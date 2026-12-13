@@ -1,0 +1,250 @@
+// fmt.kinds: the layout of every node kind, chosen in one exhaustive match.
+//
+// Exports, each imported by name (`import fmt.kinds.build_all`): `build_all`.
+//
+// `build_all` first lets every list take the comments at its seams (`fmt.lists`), then makes the
+// document of each node in node order (`fmt.build`: children first).  The layouts of the
+// expression kinds are in `fmt.exprs`, those of declarations and type bodies in `fmt.decls`;
+// what is left here are the kinds laid out as a run of their pieces:
+//
+// - tight: no space between pieces (`a.b`, `-x`, `[N]T`, `E!T`, `x?`, a unit `m/s^2`);
+// - words: one space between pieces (`var x`, `return x`);
+// - spaced: the default spacing of `fmt.build.spaced`.
+
+import fmt.build.Builder
+import fmt.build.Piece
+import fmt.build.Pieces
+import fmt.build.spaced as fmt_spaced
+import fmt.decls
+import fmt.doc.DocId
+import fmt.exprs
+import fmt.lists
+import fmt.lists.Bounds
+import fmt.lists.Comma
+import fmt.lists.Style
+import fmt.literals
+import syntax.tree.Node
+
+/// Makes the document of every node of the builder's tree.
+pub fn build_all(b: &mut Builder) AllocError!void {
+    let count = b.syn.tree.node_count()
+    let syn = b.syn
+    for item in syn.items() {
+        b.take_before(item.first_tok)
+        b.take_after(item.last_tok)
+    }
+    // One list of pieces serves every node in turn.
+    defer var pieces = Pieces.init(b.alloc)
+    for raw in 0..count {
+        let node = Node.try_from(raw) ?? break
+        claim(b, node, &mut pieces)?
+    }
+    for raw in 0..count {
+        let node = Node.try_from(raw) ?? break
+        let id = if is_plain_token(b, node) {
+            b.set_sourced(node)?
+        } else {
+            b.pieces_into(node, &mut pieces)?
+            build(b, node, pieces.as_slice())?
+        }
+        b.set_doc(node, id)
+    }
+    Ok()
+}
+
+// Lets a list or a block take the comments at its seams.
+fn claim(b: &mut Builder, node: Node, pieces: &mut Pieces) AllocError!void {
+    // The claims decide only who writes a comment: a list with none inside needs none.
+    if not lists.is_bracketed(b, node) or not b.comments_in(node) { return Ok() }
+    b.pieces_into(node, pieces)?
+    if lists.bounds_of(b, node, pieces.as_slice()) is Some(bounds) {
+        lists.claim_seams(b, pieces.as_slice(), bounds)?
+    }
+    Ok()
+}
+
+fn build(b: &mut Builder, node: Node, ps: []Piece) AllocError!DocId {
+    if b.kind(node) is .Field | .Call | .Propagate | .Index and not exprs.continues_chain(b, node) {
+        if exprs.chain(b, node)? is Some(id) { return Ok(id) }
+    }
+    match b.kind(node) {
+        .Field => field(b, node, ps),
+        .VarPat | .Capture | .RefMut | .PtrMut | .SliceType => prefix_words(b, node, ps),
+        .Attr => decls.attr(b, node, ps),
+        .Vis => decls.vis(b, ps),
+        .Fn | .FnType | .Distinct => decls.fn_decl(b, ps),
+        .Import => decls.import_line(b, ps),
+        .Param => decls.param(b, ps),
+        .Let | .Var | .Const | .Assign | .FieldDecl | .Variant | .DistinctOption => {
+            decls.binding(b, ps)
+        },
+        .Error | .Measure | .FieldPat | .FieldInit | .Package | .Test | .Bench | .Fuzz => {
+            spaced(b, node, ps)
+        },
+        .Not | .Try | .Impl | .Dyn | .Quote | .Unsafe | .Comptime | .Defer | .Errdefer => {
+            spaced(b, node, ps)
+        },
+        .Return | .Break | .Loop | .While | .For | .BraceCall | .SelectArm => {
+            spaced(b, node, ps)
+        },
+        .InUnit | .Range => spaced(b, node, ps),
+        .HexLit => literals.hex_lit(b, node),
+        .RawStrLit => literals.raw_lines(b, node),
+        .RawGroup => literals.raw_group(b, b.first(node)),
+        .Is | .As | .Expect => exprs.around(b, ps),
+        .Family => decls.family(b, ps),
+        .Arm => exprs.arm(b, ps),
+        .Else => exprs.else_clause(b, ps),
+        .Closure => exprs.closure(b, ps),
+        .Captures => exprs.captures(b, node, ps),
+        // The outermost `if` of a chain lays out its `else if`s and the blocks of all of them.
+        .If => if exprs.in_else(b, node) { Ok(b.doc.empty()) } else { exprs.if_chain(b, node) },
+        .Binary | .OrPat => exprs.binary(b, node),
+        .Call | .BuiltinCall => with_bounds(b, node, ps, exprs.call),
+        .StructLit | .StructPat => with_bounds(b, node, ps, exprs.struct_lit),
+        .Match | .Select => with_bounds(b, node, ps, exprs.match_expr),
+        .Tuple | .Payload | .ArrayLit => {
+            list(b, node, ps, if single(b, node) { Comma.Keep } else { Comma.Add })
+        },
+        .AttrArgs => with_bounds(b, node, ps, exprs.call),
+        .Params | .DistinctOptions => list(b, node, ps, Comma.Add),
+        .Block => if b.parent(node) is Some(up) and b.kind(up) == .If {
+            Ok(b.doc.empty())
+        } else {
+            with_bounds(b, node, ps, decls.block)
+        },
+        .ExternBlock | .StructType | .EnumType | .UnionType | .InterfaceType => {
+            with_bounds(b, node, ps, decls.body)
+        },
+        // Names, literals, prefix operators, `x?`, `x[i]`, `(x)`: no space between the pieces.
+        _ => tight(b, node, ps),
+    }
+}
+
+// True for a name or a literal of one token with no comment before it: `tight` would make it its
+// text, and so does the caller, without asking for its pieces.
+fn is_plain_token(b: &Builder, node: Node) bool {
+    let simple = match b.kind(node) {
+        .Name | .Underscore | .TypeType | .IntLit | .FloatLit | .StrLit | .CharLit => true,
+        .ByteLit | .BoolLit | .NullLit | .Continue | .Rest => true,
+        _ => false,
+    }
+    simple and b.first(node) == b.last(node) and not b.has_comment(b.first(node))
+}
+
+// True when the list `node` has one element.
+fn single(b: &Builder, node: Node) bool {
+    var kids = b.syn.list(node)
+    kids.next() is Some(_) and kids.next() is None
+}
+
+// A list of `pieces`, from its head to its closer.
+fn list(b: &mut Builder, node: Node, pieces: []Piece, comma: Comma) AllocError!DocId {
+    let bounds = lists.bounds_of(b, node, pieces) ?? return spaced(b, node, pieces)
+    let mark = b.mark()
+    b.spaced_run(pieces.slice(0, bounds.open) ?? &[])?
+    // In a struct literal or pattern a list keeps the source's last comma: the braces may be a
+    // macro's argument that counts it.
+    let kept = if b.in_literal(node) { Comma.Keep } else { comma }
+    let style = Style { comma: kept, padded: false, forced: false, blanks: false, grouped: true }
+    let id = lists.comma_list(b, pieces, bounds, style)?
+    b.doc.push(id)?
+    b.take(mark)
+}
+
+// Gives `layout` the brackets of a list kind; a run of pieces when it has none.
+fn with_bounds(
+    b: &mut Builder,
+    node: Node,
+    pieces: []Piece,
+    comptime F: fn(&mut Builder, Node, []Piece, Bounds) AllocError!DocId,
+    layout: F,
+) AllocError!DocId {
+    let bounds = lists.bounds_of(b, node, pieces) ?? return spaced(b, node, pieces)
+    layout(b, node, pieces, bounds)
+}
+
+// `base.name`: what follows the base is one level in, should a comment force it onto a line of
+// its own.
+fn field(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    if as_written(b, node, pieces, .Tight) { return b.set_sourced(node) }
+    let mark = b.mark()
+    b.piece(*(pieces.get(0) ?? return Ok(b.doc.empty())))?
+    let rest = b.mark()
+    for p in pieces.slice(1, pieces.len) ?? &[] { b.piece(p)? }
+    b.indent_from(rest)?
+    b.take(mark)
+}
+
+fn tight(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    if as_written(b, node, pieces, .Tight) { return b.set_sourced(node) }
+    let mark = b.mark()
+    for p in pieces { b.piece(p)? }
+    b.take(mark)
+}
+
+// A prefix of tokens stuck together but for a space after a word: `&mut x`, `[]mut u8`,
+// `var x`.
+fn prefix_words(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    if as_written(b, node, pieces, .Words) { return b.set_sourced(node) }
+    let mark = b.mark()
+    for (i, p) in pieces.enumerate() {
+        if i > 0 {
+            let before = *(pieces.get(i - 1) ?? &p)
+            if b.tkind(b.piece_last(before)).is_keyword() { b.space()? }
+        }
+        b.piece(p)?
+    }
+    b.take(mark)
+}
+
+fn spaced(b: &mut Builder, node: Node, pieces: []Piece) AllocError!DocId {
+    if as_written(b, node, pieces, .Spaced) { return b.set_sourced(node) }
+    let mark = b.mark()
+    b.spaced_run(pieces)?
+    b.take(mark)
+}
+
+// The spacing a run layout puts between two pieces.
+const Spacing = enum {
+    /// None.
+    Tight,
+    /// A space after a keyword.
+    Words,
+    /// `fmt.build.spaced`.
+    Spaced,
+}
+
+// True when the run layout `spacing` of `pieces` prints the source of `node` as it is: no
+// comment in or before it, every child printed as its source, one line, and between two pieces
+// the spacing the layout puts there.  Its document is then one text, which the layout prints at
+// the cost of one part.
+fn as_written(b: &Builder, node: Node, pieces: []Piece, spacing: Spacing) bool {
+    if b.has_comment(b.first(node)) or b.comments_in(node) { return false }
+    var prev: ?Piece = None
+    for p in pieces {
+        match p {
+            .Tok(t) => if b.tkind(t) is .Group | .CodeGroup | .HexStr | .RawLine | .Invalid {
+                return false
+            },
+            .Kid(kid) => if not b.is_sourced(kid) { return false },
+        }
+        if prev is Some(before) and not spaced_as(b, before, p, spacing) { return false }
+        prev = Some(p)
+    }
+    true
+}
+
+// True when the source between `before` and `after` is what `spacing` puts there.
+fn spaced_as(b: &Builder, before: Piece, after: Piece, spacing: Spacing) bool {
+    let left = b.tkind(b.piece_last(before))
+    let space = match spacing {
+        .Tight => false,
+        .Words => left.is_keyword(),
+        .Spaced => fmt_spaced(left, b.tkind(b.piece_first(after))),
+    }
+    let lo = b.end_of(b.piece_last(before))
+    let hi = b.syn.tree.token_start(b.piece_first(after))
+    if not space { return hi == lo }
+    hi == lo + 1 and *(b.syn.bytes.get(lo as usize) ?? &0) == b' '
+}
