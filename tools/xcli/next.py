@@ -35,7 +35,7 @@ PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
 
 
 def own_std_env() -> dict[str, str]:
-    """The environment in which the bootstrap compiler reads this checkout's `std/`, not its own copy."""
+    """The environment in which the installed compiler reads this checkout's `std/`, not its own copy."""
     return {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
 
 
