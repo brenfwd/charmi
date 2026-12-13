@@ -62,3 +62,18 @@ The cycle recovery of `error_set` lives in its declaration (`sema/queries/error_
 cannot hook into `recover`: it computes the least set over the cycle and reports nothing.  This directory orders
 the members of every set it computes with `error_set.sort_members`, so a set computed here and one recovered
 there are equal byte for byte.
+
+## Status
+
+Done (files in this directory; fixtures `body/fixtures/errors` and `error_rejects`, the driver program `ERRORS`):
+- `construct.charmi`: `Some`, `None`, `Ok`, `Ok()`, `Err` with an expected type, through options; T0001, T0002, T0101.
+- `propagate.charmi`: `?` and `try` on `E!T` (same error type) and `?T`; `body/propagation.charmi` adds T0803.
+- `or_else.charmi`: `??` with `T`, `?T` (chains) and diverging right-hand sides; T0901.
+- `coerce.charmi`: the `E!void` body end (`Ok()`), the T0001 for another tail type.
+- `sema/pattern/site.charmi`: `else |err|` on a result.
+
+Left:
+- Inferred sets (`!T`): `error_set` sources (`cx.raise`, `cx.flows_from`), `error.Name`, `ErrWiden`; each stops as not implemented.
+- `@from` lifts (`?` and `Err(e)` into another enum, `@from(None)`): the type facts do not expose a variant's
+  `@from` sources yet; `?` into another error type reports T0001 as the installed compiler does without a marker.
+- `??` through `&?T`; `Some`/`Ok`/`Err` named as function values; `?` in a closure without a written result.

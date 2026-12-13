@@ -1,0 +1,161 @@
+// sema.errset.or_else: `opt ?? alt`.
+//
+// Exports, each imported by name (`import sema.errset.or_else.or_else`): `or_else`.
+//
+// The left operand is a `?T`; the value is its payload, and only on `None` is `alt` evaluated.  `alt`
+// is a `T`, a `?T` (the value is then a `?T`, so `a ?? b ?? c` chains) or leaves (`return`, `break`,
+// `continue`: a value of type `never`).  Which of the first two it is comes from the expected type
+// where there is one (`?T` expected: `alt` is checked as a `?T`); an `alt` that is a name, field,
+// index or call is inferred, and is a `?T` exactly when its type is the operand's.  On an `E!T` the
+// operator is T0901 (it would discard the error); a reference to an option is a later part.
+
+import base.stop.Stop
+import diag.codes.Code
+import diag.diagnostic.message_of
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.errset.shape.option_payload
+import sema.errset.shape.result_of
+import sema.errset.words.type_text
+import sema.tt.ids.NodeId
+import sema.tt.node.OrElse
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import types.key.ERROR
+import types.key.TypeId
+
+/// The `??` expression `at`, converted to `want`.
+pub fn or_else(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let (Some(left), Some(right)) = (syn.child(at, 0), syn.child(at, 1)) else {
+        return cx.error_node(at)
+    }
+    let operand = cx.value(left, Expect.infer())?
+    let ty = cx.tree().ty(operand)
+    if ty == ERROR {
+        _ = cx.infer(right)?
+        return cx.error_node(at)
+    }
+    let Some(payload) = option_payload(cx, ty) else {
+        report_not_option(cx, at, left, ty)?
+        _ = cx.infer(right)?
+        return cx.error_node(at)
+    }
+    let alt = check_alt(cx, right, ty, payload, want)?
+    let alt_ty = cx.tree().ty(alt)
+    if alt_ty == ERROR { return cx.error_node(at) }
+    let value_ty = if alt_ty == ty { ty } else { payload }
+    let made = cx.node(value_ty, at, .OrElse(OrElse { operand, alt }))?
+    cx.convert(made, want)
+}
+
+// The alternative `right` of an option `option` with payload `payload`.
+fn check_alt(
+    @noescape cx: &mut Cx,
+    right: Node,
+    option: TypeId,
+    payload: TypeId,
+    want: Expect,
+) Stop!NodeId {
+    if want.ty == Some(option) {
+        return cx.value(right, Expect.init(option, Why.rule(.Operand)))
+    }
+    if is_typed_by_itself(cx.source().syntax.kind(right)) {
+        let alt = cx.infer(right)?
+        if cx.tree().ty(alt) == option { return Ok(alt) }
+        return alt_as_payload(cx, right, alt, option, payload)
+    }
+    cx.value(right, Expect.init(payload, Why.rule(.Operand)))
+}
+
+// An inferred `alt` that is not an option of the operand's type: it must be a `T`.  A mismatch
+// explains the three forms.
+fn alt_as_payload(
+    @noescape cx: &mut Cx,
+    right: Node,
+    alt: NodeId,
+    option: TypeId,
+    payload: TypeId,
+) Stop!NodeId {
+    let want = Expect.init(payload, Why.rule(.Operand))
+    let have = cx.tree().ty(alt)
+    if have == ERROR or have == payload { return cx.convert(alt, want) }
+    if cx.pool().type_key(have) is .Option(_) {
+        let alloc = cx.scratch()
+        let shown = type_text(cx, alloc, payload)?
+        let option_text = type_text(cx, alloc, option)?
+        let help = fmt(
+            "the right-hand side of `??` on a `{}` is a `{}`, a `{}` (the result is then an option too), or leaves with `return`, `break` or `continue` (spec 5.1)",
+            option_text,
+            shown,
+            option_text,
+        ).to_string(alloc)
+        return cx.mismatch_with(right, .Type(have), want, Some(message_of(alloc, help)))
+    }
+    cx.convert(alt, want)
+}
+
+// Whether the expression of this kind has a type of its own, with no expected type.
+fn is_typed_by_itself(kind: NodeKind) bool {
+    match kind {
+        .Name | .Field | .Index | .Deref | .Call => true,
+        _ => false,
+    }
+}
+
+// T0901: the left operand `left` is not an option.
+fn report_not_option(@noescape cx: &mut Cx, at: Node, left: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    if result_of(cx, ty) is Some(_) {
+        let message = fmt(
+            "`??` needs an option `?T` on its left, found the error union `{}`",
+            shown,
+        )
+        return emit_not_option(
+            cx,
+            at,
+            left,
+            message_of(alloc, message.to_string(alloc)),
+            NotOption { label: DISCARDS, help: DISCARD_HELP, shown },
+        )
+    }
+    let message = fmt("`??` needs an option `?T` on its left, found `{}`", shown)
+    let label = fmt("`{}` is not an option", shown)
+    emit_not_option(cx, at, left, message_of(alloc, message.to_string(alloc)), NotOption {
+        label: message_of(alloc, label.to_string(alloc)),
+        help: UNWRAP_HELP,
+        shown
+    })
+}
+
+// The words of T0901 that do not depend on the type.
+const NotOption = struct {
+    label: []u8,
+    help: []u8,
+    shown: []u8,
+}
+
+const DISCARDS: []u8 = "`??` would discard the error"
+const DISCARD_HELP: []u8 =
+    "to drop the error on purpose write `.ok() ?? alt` (`r.ok()` is a `?T`); to keep it, propagate it with `?` (a `@from` variant of your error enum converts it) or handle it with `match` (spec 5.1)"
+const UNWRAP_HELP: []u8 =
+    "`opt ?? alt` unwraps a `?T` (or a `&?T`, giving a `&T`): the payload of `Some`, else `alt` (spec 5.1)"
+
+// Reports T0901 at the `??` token of `at`, with the left operand's type as a second label.
+fn emit_not_option(
+    @noescape cx: &mut Cx,
+    at: Node,
+    left: Node,
+    message: []u8,
+    words: NotOption,
+) Stop!void {
+    let alloc = cx.scratch()
+    let token = cx.source().syntax.main_token(at)
+    var made = cx.diag_at(Code.CoalesceNeedsOption, cx.token_pos(token), words.label, message)?
+    made.label(cx.pos(left), message_of(alloc, fmt("this is `{}`", words.shown).to_string(alloc)))
+    made.help(words.help)
+    cx.report(made.finish())
+    Ok()
+}

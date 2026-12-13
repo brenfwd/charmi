@@ -53,7 +53,8 @@ Done (files in this directory):
 Left:
 - String patterns and constant-name patterns in `check.charmi` (each reports "unimplemented"); `compile.charmi`
   needs a `Guard` on string equality for `Pat.Bytes`.
-- A type annotation on a `let` pattern, and `else |err|` on a `Result`, report "unimplemented".
+- A type annotation on a `let` pattern reports "unimplemented".  `else |err|` on a result binds the error
+  (`site.charmi`, `else_part`); on another pattern `else |other|` binds the whole value that did not match.
 - Building an enum value with a payload (`Shape.Circle(2)`) stops a driver build with an internal error, with or
   without a `match` (lowering or backend, not patterns): the end-to-end program matches `Shape.Empty` and
   integers only.
