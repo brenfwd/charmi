@@ -36,7 +36,16 @@ const ROOTS: [1]RootSpec = [RootSpec { kind: .Own, dir: "src", mount: "", id: ""
 const PACKAGES: [1]PackageInput = [
     PackageInput { name: "app", roots: &ROOTS, note: None, dev_dependencies: &[] },
 ]
+const STD_ROOTS: [1]RootSpec = [RootSpec { kind: .Own, dir: "std", mount: "", id: "" }]
+const WITH_STD: [2]PackageInput = [
+    PackageInput { name: "app", roots: &ROOTS, note: None, dev_dependencies: &[] },
+    PackageInput { name: "std", roots: &STD_ROOTS, note: None, dev_dependencies: &[] },
+]
 const STARTS: [1]Start = [Start { pkg: 0, path: "src/main.charmi" }]
+const STARTS_WITH_STD: [2]Start = [
+    Start { pkg: 0, path: "src/main.charmi" },
+    Start { pkg: 1, path: "std/meta.charmi" },
+]
 
 const MANIFEST: []u8 = "[package]\nname = \"app\"\n"
 
@@ -46,12 +55,19 @@ const HELLO: []u8 =
 
 // The object of the program `source`, or `None` with its diagnostics in `text`.
 fn object_of(alloc: Allocator, source: []u8, text: &mut List(u8)) Stop!?List(u8) {
+    object_with(alloc, source, None, text)
+}
+
+// The object of `source`; `meta` is the text of a `std` package's `meta` module when the program
+// needs one (a `quote` is made of its functions).
+fn object_with(alloc: Allocator, source: []u8, meta: ?[]u8, text: &mut List(u8)) Stop!?List(u8) {
     defer var files = MemLoader.init(alloc)
     files.put("src/main.charmi", source)?
+    if meta is Some(bytes) { files.put("std/meta.charmi", bytes)? }
     defer let settings = settings_of(alloc, MANIFEST)?
     let inputs = Inputs {
-        packages: &PACKAGES,
-        files: &STARTS,
+        packages: if meta is Some(_) { &WITH_STD } else { &PACKAGES },
+        files: if meta is Some(_) { &STARTS_WITH_STD } else { &STARTS },
         modules: &[],
         settings: &settings,
         testing: false,
@@ -102,11 +118,17 @@ const WRONG: []u8 = "fn main() i32 {\n    \"text\"\n}\n"
 
 // Compiles `source`, links it in `dir` and runs it; `None` (the test skips) without LLVM-libc.
 fn run_source(env: &Env, dir: &TempDir, source: []u8) !?Output {
+    run_with(env, dir, source, None)
+}
+
+// `run_source` with the `std.meta` module `meta`.
+fn run_with(env: &Env, dir: &TempDir, source: []u8, meta: ?[]u8) !?Output {
     let alloc = env.allocator()
     let Some(libc) = find_libc(env, alloc)? else { return Ok(None) }
     defer libc.deinit()
     defer var text = List(u8).init(alloc)
-    let object = object_of(alloc, source, &mut text)? ?? return Err(testing.fail(text.as_slice()))
+    let object = object_with(alloc, source, meta, &mut text)?
+        ?? return Err(testing.fail(text.as_slice()))
     defer object.deinit()
     let build = dir.join(alloc, "")?
     defer build.deinit()
@@ -304,8 +326,12 @@ test "range checks the analysis proves leave no trap site in the object" (alloc:
 const MACROS: []u8 =
     "fn twice(comptime x: Ast(.Expr)) Ast(.Expr) {\n    quote { $x + $x }\n}\n\nfn shadow(comptime e: Ast(.Expr)) Ast(.Expr) {\n    quote {\n        {\n            let t = 100\n            $e + t\n        }\n    }\n}\n\nfn main() i32 {\n    let t = 1\n    twice(3 + 1) + shadow(t)\n}\n"
 
+// The functions of `std.meta` a `quote` is made of.
+const STD_META: []u8 =
+    "pub fn quote_text(piece: []u8, at: u32) Tokens { loop {} }\npub fn quote_splice(code: Ast(.Expr)) Tokens { loop {} }\npub fn quote_join(a: Tokens, b: Tokens) Tokens { loop {} }\n"
+
 test "a program that calls macros expands them and runs" (env: &Env, dir: TempDir) {
-    let output = run_source(env, &dir, MACROS)? ?? return testing.skip(NO_LIBC)
+    let output = run_with(env, &dir, MACROS, Some(STD_META))? ?? return testing.skip(NO_LIBC)
     defer output.deinit()
     testing.expect_eq([]u8, "", output.stderr.as_slice())?
     testing.expect(output.status == ExitStatus.Exited(109))?
@@ -324,4 +350,16 @@ test "a program with error results and options: ? and ?? and else |err| run" (
     defer output.deinit()
     testing.expect_eq([]u8, "", output.stderr.as_slice())?
     testing.expect(output.status == ExitStatus.Exited(147))?
+}
+
+// A program with inferred error sets (`!T`): `?` and `Err` into a set, a whole result forwarded as
+// the tail, mutual recursion, `is Ok(..)` on the results.
+const INFERRED: []u8 =
+    "const E = enum {\n    Bad,\n    Worse,\n}\n\nfn g(n: i32) E!i32 {\n    if n < 0 { return Err(E.Bad) }\n    Ok(n)\n}\n\nfn a(n: i32) !i32 {\n    let v = g(n)?\n    Ok(v + 1)\n}\n\nfn forwarded(n: i32) !i32 { a(n) }\n\nfn ping(n: i32) !i32 {\n    if n == 0 { return Err(E.Bad) }\n    pong(n - 1)\n}\n\nfn pong(n: i32) !i32 {\n    let v = ping(n)?\n    Ok(v)\n}\n\nfn main() i32 {\n    var total: i32 = 0\n    if a(2) is Ok(v) { total += v }\n    if a(-1) is Ok(_) { total += 100 } else { total += 10 }\n    if forwarded(-1) is Ok(_) { total += 100 } else { total += 20 }\n    if ping(3) is Ok(_) { total += 100 } else { total += 200 }\n    total\n}\n"
+
+test "a program with inferred error sets compiles, links and runs" (env: &Env, dir: TempDir) {
+    let output = run_source(env, &dir, INFERRED)? ?? return testing.skip(NO_LIBC)
+    defer output.deinit()
+    testing.expect_eq([]u8, "", output.stderr.as_slice())?
+    testing.expect(output.status == ExitStatus.Exited(233))?
 }

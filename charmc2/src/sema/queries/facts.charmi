@@ -1,6 +1,6 @@
 // sema.queries.facts: filling a `types.facts.Table` from `type_of_decl`.
 //
-// Exports, each imported by name (`import sema.queries.facts.ensure_facts`): `ensure_facts`, `Covered`,
+// Exports, each imported by name (`import sema.queries.facts.ensure_facts`): `ensure_facts`, `ensure_check_facts`, `Covered`,
 // `cover_pool`, `pool_facts`.
 //
 // The questions of `types.classify` read a `Table` of nominal facts that a higher layer fills.  This
@@ -8,12 +8,15 @@
 // the way rustc's `tcx.adt_def` is asked on demand, here once per type into a job-local table.
 
 import base.stop.Stop
+import sema.queries.checked.Checked
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
+import sema.queries.key.Item
 import sema.queries.key.TypeKey as QueryType
 import sema.queries.signature.Signature
 import sema.queries.type_of_decl.TypeOfDecl
 import sema.query.db.Db
+import types.facts.Marks
 import types.facts.Shape
 import types.facts.Table
 import types.key.TypeId
@@ -24,25 +27,48 @@ import types.key.ValueId
 /// fields and payloads.  A type is recorded before its fields are visited, so a type that contains
 /// itself is visited once.  `temp` holds the work list.
 pub fn ensure_facts(db: &Db(Host), table: &mut Table, ty: TypeId, temp: Allocator) Stop!void {
-    facts_of(db, table, ty, temp, false)
+    facts_of(db, table, ty, temp, .Whole)
 }
 
-// `ensure_facts`; with `skip_computing`, a type whose own shape is being computed is left out (code
-// that runs while a shape is computed cannot use that type).
+/// `ensure_facts` for a check: the inferred error set that depends on a check that is running (its
+/// function's own, or one that asked for it) has no members yet, so its shape is the empty set's (naming its
+/// variants is T0903).
+pub fn ensure_check_facts(db: &Db(Host), table: &mut Table, ty: TypeId, temp: Allocator) Stop!void {
+    facts_of(db, table, ty, temp, .Checking)
+}
+
+// What `facts_of` leaves out.
+const Reading = enum {
+    /// Nothing: every shape is asked for.
+    Whole,
+    /// A type whose own shape is being computed (code that runs while a shape is computed cannot
+    /// use that type).
+    Computing,
+    /// The members of an inferred error set whose computation would ask for a running check.
+    Checking,
+}
+
+// `ensure_facts`, as `reading` says.
 fn facts_of(
     db: &Db(Host),
     table: &mut Table,
     ty: TypeId,
     temp: Allocator,
-    skip_computing: bool,
+    reading: Reading,
 ) Stop!void {
     defer var pending = List(TypeId).init(temp)
     pending.push(ty)?
     while pending.pop() is Some(next) {
         match db.host().pool.type_key(next) {
-            .Nominal(_) => {
+            .Nominal(nominal) => {
                 if table.has(next) { continue }
-                if skip_computing and db.is_computing(TypeOfDecl, QueryType.from(next))? {
+                if reading == .Checking and
+                    nominal.kind == .ErrorSet and
+                    runs_check(db, Item.Decl(nominal.decl), temp)? {
+                    table.define(next, .ErrorSet(&[]), Marks.PLAIN)?
+                    continue
+                }
+                if reading == .Computing and db.is_computing(TypeOfDecl, QueryType.from(next))? {
                     continue
                 }
                 let parts = db.get(TypeOfDecl, QueryType.from(next))?
@@ -53,6 +79,30 @@ fn facts_of(
         }
     }
     Ok()
+}
+
+// Whether the set of the function `start` depends on a check that is running: `start`'s own or a
+// callee's, through the sets that flow into its.  Asking the set then would close a cycle through
+// that check.
+fn runs_check(db: &Db(Host), start: Item, temp: Allocator) Stop!bool {
+    defer var seen = List(Item).init(temp)
+    seen.push(start)?
+    var next: usize = 0
+    while next < seen.len() {
+        let item = *(seen.get(next) ?? return Ok(true))
+        next += 1
+        if db.is_computing(Checked, item)? { return Ok(true) }
+        for callee in db.get(Checked, item)?.callees {
+            if not contains(seen.as_slice(), callee) { seen.push(callee)? }
+        }
+    }
+    Ok(false)
+}
+
+// Whether `items` has `item`.
+fn contains(items: []Item, item: Item) bool {
+    for held in items { if held.eql(&item) { return true } }
+    false
 }
 
 // The types a nominal type's shape holds directly: its fields', payloads' and base's.
@@ -116,7 +166,7 @@ pub fn cover_pool(
     for at in covered.types..types {
         let ty = TypeId.try_from(at.truncate(u32))
             ?? return Err(db.ctx().bug("facts: a type id out of range"))
-        facts_of(db, table, ty, temp, true)?
+        facts_of(db, table, ty, temp, .Computing)?
     }
     for at in covered.values..values {
         let value = ValueId.try_from(at.truncate(u32))

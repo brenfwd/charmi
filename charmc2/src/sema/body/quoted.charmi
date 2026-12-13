@@ -1,0 +1,501 @@
+// sema.body.quoted: `quote { .. }`, a macro's result written as source (6.4).
+//
+// Exports, each imported by name (`import sema.body.quoted.quote_value`): `quote_value`.
+//
+// The braces hold ordinary tokens.  The checker turns the quote into calls of the three functions
+// of `std.meta` the host answers (`sema.macro.meta`), which the interpreter then runs:
+//
+//     quote { a $x b }   quote_join(quote_join(quote_text("a "), quote_splice(x)), quote_text(" b"))
+//
+// `$x` splices the parameter or `let` named `x` (code as it is, an expression of more than one operand
+// in parentheses); `$$` is a `$`; `$( .. )*` repeats its inside once for each element of the slices
+// of code it splices, in step, as a counted loop over the first of them.  A name written in the quote
+// that is no splice is never looked at here: the expansion is parsed and checked where it is called,
+// where it means what its hygiene mark says.  A `quote` has the type `Tokens`, or the `Ast(K)` the
+// context expects.
+// Precedent: Rust's `quote!` of `proc_macro2` and Zig's `std.zig` templates both build the text by
+// concatenation; the repetition is `macro_rules!`'s transcriber.
+
+import base.stop.Stop
+import base.sym.Sym
+import diag.codes.Code
+import index.hygiene.USER
+import sema.body.names.function_value
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.macro.meta.HostOps
+import sema.macro.meta.MetaOp
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Assign
+import sema.tt.node.Block
+import sema.tt.node.Call
+import sema.tt.node.Const
+import sema.tt.node.ForRange
+import sema.tt.node.Index
+import sema.tt.node.Let
+import sema.tt.node.Load
+import sema.tt.node.Use
+import sema.tt.tree.Local
+import syntax.lexer.GroupToken
+import syntax.tree.Node
+import syntax.view.GroupView
+import types.key.BytesValue
+import types.key.IntValue
+import types.key.PointerValue
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.U32
+import types.key.U8
+import types.key.USIZE
+import types.key.VOID
+import types.key.ValueId
+
+// What the pieces of one quote share.
+const Quoter = struct {
+    at: Node,
+    /// The bytes of the quote's braces, copied, and the file offset of the first.
+    bytes: []u8,
+    from: u32,
+    /// The first byte of the macro's declaration: where the offsets of the pieces count from.
+    base: u32,
+    /// The type of the pieces: `Tokens`.
+    tokens: TypeId,
+    /// The type of the whole: `Tokens`, or the `Ast(K)` expected.
+    result: TypeId,
+    text: ValueId,
+    splice: ValueId,
+    join: ValueId,
+}
+
+// A slice of code a repetition walks: its local and the element's type.
+const Repeated = struct {
+    name: Sym,
+    slice: LocalId,
+    counter: LocalId,
+    element: TypeId,
+}
+
+/// `quote { .. }` at `at`, converted to `want`.
+pub fn quote_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(group) = syn.child(at, 0) else { return cx.error_node(at) }
+    let Some(view) = GroupView.from(syn, group) else { return cx.error_node(at) }
+    defer var toks = List(GroupToken).init(cx.scratch())
+    var each = view.tokens()
+    while each.next() is Some(tok) { toks.push(tok)? }
+    let mark = syn.main_token(group)
+    let (lo, hi) = (syn.tree.token_start(mark) + 1, syn.token_end(mark) - 1)
+    let inside = syn.bytes.slice(lo as usize, hi as usize) ?? return cx.error_node(at)
+    defer var copy = List(u8).init(cx.scratch())
+    copy.extend_from_slice(inside)?
+    let q = quoter(cx, at, want, copy.as_slice(), lo)?
+    let made = emit(cx, &q, toks.as_slice(), lo, hi, &[])?
+    cx.convert(made, want)
+}
+
+// The quoter of `at`: the three functions' references and the types.
+fn quoter(@noescape cx: &mut Cx, at: Node, want: Expect, bytes: []u8, from: u32) Stop!Quoter {
+    let host = cx.host()
+    let ops = HostOps.init(host.decls, host.symbols)?
+    let tokens = host.pool.intern_type(cx.ctx(), host.decls, .Code(.Tokens))?
+    let result = match want.ty {
+        Some(ty) => if host.pool.type_key(ty) is .Code(_) { ty } else { tokens },
+        None => tokens,
+    }
+    let base = item_start(cx, at)?
+    let text = host_function(cx, &ops, .Text)?
+    let splice = host_function(cx, &ops, .Splice)?
+    let join = host_function(cx, &ops, .Concat)?
+    Ok(Quoter { at, bytes, from, base, tokens, result, text, splice, join })
+}
+
+// The source text of the token `tok`.
+fn spelling(@noescape cx: &Cx, q: &Quoter, tok: GroupToken) Stop![]u8 {
+    Ok(
+        q.bytes.slice((tok.lo - q.from) as usize, (tok.hi - q.from) as usize)
+            ?? return Err(cx.ctx().bug("quote: a token out of the source")),
+    )
+}
+
+// The first byte of the declaration that holds `at`.
+fn item_start(@noescape cx: &Cx, at: Node) Stop!u32 {
+    let syn = cx.source().syntax
+    let inside = syn.offset_in_item(at)
+        ?? return Err(cx.ctx().bug("quote: a node outside its item"))
+    Ok(syn.span(at).lo - inside)
+}
+
+// The function reference of the operation `op`.
+fn host_function(@noescape cx: &mut Cx, ops: &HostOps, op: MetaOp) Stop!ValueId {
+    let decl = ops.decl_of(op)
+        ?? return Err(cx.ctx().bug("quote: `std.meta` has no function for an operation"))
+    let (_, value) = function_value(cx, decl)?
+        ?? return Err(cx.ctx().bug("quote: a function of `std.meta` that needs type arguments"))
+    Ok(value)
+}
+
+// What a stretch of a quote is.
+const Segment = enum {
+    /// The bytes `[lo, hi)` as written.
+    Text(Span),
+    /// `$name`.
+    Name(GroupToken),
+    /// `$( inner )*`: the tokens inside, and the bytes between the parentheses.
+    Repeat(Group),
+}
+
+const Span = struct {
+    lo: u32,
+    hi: u32,
+}
+
+const Group = struct {
+    inner: []GroupToken,
+    lo: u32,
+    hi: u32,
+}
+
+// The segments of the tokens `toks` over the bytes `[lo, hi)`, in order.
+fn segments(
+    @noescape cx: &mut Cx,
+    toks: []GroupToken,
+    lo: u32,
+    hi: u32,
+    out: &mut List(Segment),
+) Stop!void {
+    var copied = lo
+    var i: usize = 0
+    while i < toks.len {
+        let tok = *(toks.get(i) ?? break)
+        if tok.kind != .Dollar {
+            i += 1
+            continue
+        }
+        out.push(.Text(Span { lo: copied, hi: tok.lo }))?
+        let next = *(toks.get(i + 1) ?? return Err(cx.unimplemented("a `$` at the end of a quote")))
+        match next.kind {
+            .Dollar => {
+                out.push(.Text(Span { lo: next.lo, hi: next.hi }))?
+                copied = next.hi
+                i += 2
+            },
+            .Ident => {
+                out.push(.Name(next))?
+                copied = next.hi
+                i += 2
+            },
+            .LParen => {
+                let close = matching(cx, toks, i + 1)?
+                let after = *(toks.get(close + 1) ?? return Err(unterminated(cx)))
+                if after.kind != .Star { return Err(unterminated(cx)) }
+                let inner = toks.slice(i + 2, close) ?? return Err(cx.ctx().bug("quote: tokens"))
+                let end = (*(toks.get(close) ?? return Err(cx.ctx().bug("quote: a token")))).lo
+                out.push(.Repeat(Group { inner, lo: next.hi, hi: end }))?
+                copied = after.hi
+                i = close + 2
+            },
+            _ => return Err(cx.unimplemented("a `$` before this in a quote")),
+        }
+    }
+    out.push(.Text(Span { lo: copied, hi }))?
+    Ok()
+}
+
+// The tokens `toks` over the bytes `[lo, hi)` as one `Tokens` expression: the text between splices
+// as written, each splice replaced, each repetition a loop.
+fn emit(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    toks: []GroupToken,
+    lo: u32,
+    hi: u32,
+    reps: []Repeated,
+) Stop!NodeId {
+    defer var found = List(Segment).init(cx.scratch())
+    segments(cx, toks, lo, hi, &mut found)?
+    defer var parts = List(NodeId).init(cx.scratch())
+    for segment in found.as_slice() {
+        match segment {
+            .Repeat(group) => parts.push(repeat(cx, q, group, reps)?)?,
+            _ => push_leaf(cx, q, segment, reps, &mut parts)?,
+        }
+    }
+    join_all(cx, q, parts.as_slice())
+}
+
+// `emit` inside a repetition, where a further repetition is not supported.
+fn emit_inside(@noescape cx: &mut Cx, q: &Quoter, group: Group, reps: []Repeated) Stop!NodeId {
+    defer var found = List(Segment).init(cx.scratch())
+    segments(cx, group.inner, group.lo, group.hi, &mut found)?
+    defer var parts = List(NodeId).init(cx.scratch())
+    for segment in found.as_slice() {
+        if segment is .Repeat(_) { return Err(cx.unimplemented("nested repetitions in a quote")) }
+        push_leaf(cx, q, segment, reps, &mut parts)?
+    }
+    join_all(cx, q, parts.as_slice())
+}
+
+// The part a text or a `$name` is.
+fn push_leaf(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    segment: Segment,
+    reps: []Repeated,
+    parts: &mut List(NodeId),
+) Stop!void {
+    match segment {
+        .Text(span) => push_text(cx, q, parts, span.lo, span.hi),
+        .Name(tok) => Ok(parts.push(splice_name(cx, q, tok, reps)?)?),
+        .Repeat(_) => Err(cx.ctx().bug("quote: a repetition is no leaf")),
+    }
+}
+
+fn unterminated(@noescape cx: &Cx) Stop {
+    cx.unimplemented("a repetition that does not end in `*`")
+}
+
+// The index of the `)` that closes the `(` at `open`.
+fn matching(@noescape cx: &Cx, toks: []GroupToken, open: usize) Stop!usize {
+    var depth: u32 = 0
+    for i in open..toks.len {
+        let kind = (*(toks.get(i) ?? break)).kind
+        if kind == .LParen {
+            depth += 1
+        } else if kind == .RParen {
+            depth -= 1
+            if depth == 0 { return Ok(i) }
+        }
+    }
+    Err(cx.unimplemented("a repetition that does not close in a quote"))
+}
+
+// The piece of the source `[lo, hi)` as a `quote_text` call, when it is not empty.
+fn push_text(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    parts: &mut List(NodeId),
+    lo: u32,
+    hi: u32,
+) Stop!void {
+    if hi <= lo { return Ok() }
+    let piece = q.bytes.slice((lo - q.from) as usize, (hi - q.from) as usize)
+        ?? return Err(cx.ctx().bug("quote: bytes out of the source"))
+    parts.push(text_call(cx, q, piece, lo - q.base)?)?
+    Ok()
+}
+
+// `quote_text(piece, at)`.
+fn text_call(@noescape cx: &mut Cx, q: &Quoter, piece: []u8, at: u32) Stop!NodeId {
+    let args = [bytes_node(cx, q, piece)?, number_node(cx, q, at)?]
+    call(cx, q, q.text, &args)
+}
+
+// A call of the function reference `callee`.
+fn call(@noescape cx: &mut Cx, q: &Quoter, callee: ValueId, args: []NodeId) Stop!NodeId {
+    cx.node(q.result, q.at, .Call(Call { callee: .Fn(callee), args, spawn: None }))
+}
+
+// The `[]u8` of `bytes`.
+fn bytes_node(@noescape cx: &mut Cx, q: &Quoter, bytes: []u8) Stop!NodeId {
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let array = host.pool.array_of(U8, bytes.len as u64)?
+    let frozen = host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue { ty: array, bytes }))?
+    let reference = host.pool.ref_to(array, false)?
+    let pointer = PointerValue { ty: reference, base: .Frozen(frozen), offset: 0 }
+    let value = host.pool.intern_value(ctx, host.decls, .Pointer(pointer))?
+    let made = cx.node(reference, q.at, .Const(Const { value, decl: None }))?
+    let slice = host.pool.slice_of(U8, false)?
+    cx.convert(made, Expect.init(slice, Why.rule(.Arg)))
+}
+
+// The `u32` constant `n`.
+fn number_node(@noescape cx: &mut Cx, q: &Quoter, n: u32) Stop!NodeId {
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue {
+        ty: U32,
+        bits: n as u128
+    }))?
+    cx.node(U32, q.at, .Const(Const { value, decl: None }))
+}
+
+// The parts joined in order: `join(join(p0, p1), p2)`; no parts is the empty text.
+fn join_all(@noescape cx: &mut Cx, q: &Quoter, parts: []NodeId) Stop!NodeId {
+    let Some(first) = parts.get(0) else { return text_call(cx, q, "", 0) }
+    var joined = *first
+    for part in parts.slice(1, parts.len) ?? &[] {
+        joined = join(cx, q, joined, part)?
+    }
+    Ok(joined)
+}
+
+fn join(@noescape cx: &mut Cx, q: &Quoter, a: NodeId, b: NodeId) Stop!NodeId {
+    call(cx, q, q.join, &[a, b])
+}
+
+// `$name`: the value of the parameter or `let` `name`, or the element of the slice a repetition
+// walks, as a `Tokens` part.
+fn splice_name(@noescape cx: &mut Cx, q: &Quoter, name: GroupToken, reps: []Repeated) Stop!NodeId {
+    let sym = cx.ctx().symbols.intern(spelling(cx, q, name)?)?
+    let value = match walked(reps, sym) {
+        Some(each) => element(cx, q, each)?,
+        None => {
+            let Some(found) = name_value(cx, q, sym)? else {
+                let built = cx.diag(
+                    .UnknownName,
+                    q.at,
+                    "no such name",
+                    "no parameter or `let` of this name is in scope for the `$`",
+                )?
+                cx.report(built.finish())
+                return cx.error_node(q.at)
+            }
+            found
+        },
+    }
+    let ty = cx.tree().ty(value)
+    match cx.pool().type_key(ty) {
+        .Code(.Tokens) => Ok(value),
+        .Code(_) => call(cx, q, q.splice, &[value]),
+        _ => {
+            let built = cx.diag(
+                .InvalidQuoteSplice,
+                q.at,
+                "this cannot be spliced",
+                "a `$` splices code: a `Tokens` or an `Ast(K)`",
+            )?
+            cx.report(built.finish())
+            cx.error_node(q.at)
+        },
+    }
+}
+
+// The repetition entry of `name`.
+fn walked(reps: []Repeated, name: Sym) ?Repeated {
+    for each in reps { if each.name == name { return Some(each) } }
+    None
+}
+
+// The read of the local `name` is, `None` when it is no local of the macro.
+fn name_value(@noescape cx: &mut Cx, q: &Quoter, name: Sym) Stop!?NodeId {
+    match cx.outer_binding(q.at, name, USER) {
+        Some(.Local(local)) => Ok(Some(load_local(cx, q, local)?)),
+        Some(.Const(_)) => Err(cx.unimplemented("a splice of a compile-time value")),
+        Some(.Capture(_)) => Err(cx.unimplemented("a splice of a capture")),
+        Some(.Failed) => Ok(Some(cx.error_node(q.at)?)),
+        None => Ok(None),
+    }
+}
+
+// A read of the local `local`.
+fn load_local(@noescape cx: &mut Cx, q: &Quoter, local: LocalId) Stop!NodeId {
+    let ty = cx.tree().local(local).ty
+    let place = cx.node(ty, q.at, .Local(local))?
+    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+    cx.node(ty, q.at, .Load(Load { place, mode }))
+}
+
+// The element of the slice `each` walks that the loop is at.
+fn element(@noescape cx: &mut Cx, q: &Quoter, each: Repeated) Stop!NodeId {
+    let slice_ty = cx.tree().local(each.slice).ty
+    let base = cx.node(slice_ty, q.at, .Local(each.slice))?
+    let at = load_local(cx, q, each.counter)?
+    let place = cx.node(each.element, q.at, .Index(Index { base, index: at }))?
+    let mode = if cx.is_copyable(each.element)? { Use.Copy } else { Use.Move }
+    cx.node(each.element, q.at, .Load(Load { place, mode }))
+}
+
+// `$( inner )*`: a counted loop over the slices of code the inside splices, joining the inside once
+// per element.
+fn repeat(@noescape cx: &mut Cx, q: &Quoter, group: Group, reps: []Repeated) Stop!NodeId {
+    let inner = group.inner
+    let counter = hidden(cx, q, USIZE, false)?
+    defer var names = List(Repeated).init(cx.scratch())
+    names.extend_from_slice(reps)?
+    let outer = names.len()
+    collect(cx, q, inner, counter, &mut names)?
+    let Some(first) = names.get(outer) else {
+        return Err(cx.unimplemented("a repetition over no slice of code"))
+    }
+    let first = *first
+    let label = cx.enter_loop(.For, q.at, Expect.infer())?
+    let one = emit_inside(cx, q, group, names.as_slice())
+    _ = cx.leave_loop()?
+    let acc = hidden(cx, q, q.result, true)?
+    let step = join(cx, q, load_local(cx, q, acc)?, one?)?
+    let place = cx.node(q.result, q.at, .Local(acc))?
+    let assign = cx.made(VOID, .Assign(Assign { place, value: step }))?
+    let body = cx.made(VOID, .Block(Block { stmts: &[assign], tail: None, is_unsafe: false }))?
+    let slice_ty = cx.tree().local(first.slice).ty
+    let slice = cx.node(slice_ty, q.at, .Local(first.slice))?
+    let end = cx.made(USIZE, .Len(slice))?
+    let start = usize_node(cx, q, 0)?
+    let walk = cx.made(VOID, .ForRange(ForRange {
+        label,
+        counter,
+        lo: start,
+        hi: end,
+        body,
+        inclusive: false
+    }))?
+    let init = text_call(cx, q, "", 0)?
+    let made = cx.made(VOID, .Let(Let { local: acc, init }))?
+    let tail = load_local(cx, q, acc)?
+    cx.node(q.result, q.at, .Block(Block {
+        stmts: &[made, walk],
+        tail: Some(tail),
+        is_unsafe: false
+    }))
+}
+
+// The `usize` constant `n`.
+fn usize_node(@noescape cx: &mut Cx, q: &Quoter, n: u128) Stop!NodeId {
+    let host = cx.host()
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Int(IntValue { ty: USIZE, bits: n }))?
+    cx.node(USIZE, q.at, .Const(Const { value, decl: None }))
+}
+
+// A local the checker makes.
+fn hidden(@noescape cx: &mut Cx, q: &Quoter, ty: TypeId, mutable: bool) Stop!LocalId {
+    let origin = cx.origin(q.at)
+    cx.local(Local {
+        name: None,
+        ty,
+        syntax: None,
+        source: origin.source,
+        kind: .Hidden,
+        mutable
+    })
+}
+
+// Adds to `names` each slice of code that `inner` splices and no repetition around walks yet.
+fn collect(
+    @noescape cx: &mut Cx,
+    q: &Quoter,
+    inner: []GroupToken,
+    counter: LocalId,
+    names: &mut List(Repeated),
+) Stop!void {
+    var at: usize = 0
+    while at + 1 < inner.len {
+        let tok = *(inner.get(at) ?? break)
+        let next = *(inner.get(at + 1) ?? break)
+        at += 1
+        if tok.kind != .Dollar or next.kind != .Ident { continue }
+        let sym = cx.ctx().symbols.intern(spelling(cx, q, next)?)?
+        if walked(names.as_slice(), sym) is Some(_) { continue }
+        if cx.outer_binding(q.at, sym, USER) is Some(.Local(slice)) {
+            let element = element_type(cx, cx.tree().local(slice).ty) ?? continue
+            names.push(Repeated { name: sym, slice, counter, element })?
+        }
+    }
+    Ok()
+}
+
+// The element type of a slice of code.
+fn element_type(@noescape cx: &Cx, ty: TypeId) ?TypeId {
+    let TypeKey.Slice(key) = cx.pool().type_key(ty) else { return None }
+    if cx.pool().type_key(key.of) is .Code(_) { Some(key.of) } else { None }
+}

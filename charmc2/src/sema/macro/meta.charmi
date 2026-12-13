@@ -7,7 +7,8 @@
 // What a macro does with them is a handful of body-less functions of `std.meta` that the host
 // answers (`interp.host.Callee.Answered`), each one a `MetaOp` here:
 //
-//   text(piece)      a piece of a `quote`, written by the macro's context
+//   text(piece, at)  a piece of a `quote`, written by the macro's context; `at` (optional) is the
+//                    piece's offset in the macro's declaration, for diagnostics
 //   splice(code)     a `$x` of a `quote`: the code as it is, an expression of more than one operand
 //                    in parentheses (`sema.macro.splice`)
 //   concat(a, b)     the code `a` then the code `b`, runs kept
@@ -23,8 +24,10 @@
 // over opaque code values, whose operations the compiler provides.
 
 import base.ctx.Ctx
+import base.decl.DeclId
 import base.decl.Decls
 import base.stop.Stop
+import base.symbols.Symbols
 import index.hygiene.Mark
 import index.hygiene.USER
 import sema.macro.code.Code
@@ -34,8 +37,10 @@ import sema.macro.splice.push_int_literal
 import sema.macro.splice.push_operand
 import sema.macro.splice.push_str_literal
 import std.sync.Atomic
+import types.key.AggregateValue
 import types.key.BytesValue
 import types.key.CodeKind
+import types.key.SliceValue
 import types.key.TypeKey
 import types.key.ValueId
 import types.key.ValueKey
@@ -49,6 +54,60 @@ pub const MetaOp = enum(u8) {
     Ident,
     Gensym,
     Lit,
+}
+
+/// The functions of `std.meta` the host answers by path, and the operation each is.  The one table to
+/// change when the three get a name of their own that is no path (`TODO.md`).
+const HOST_FUNCTIONS: [_]HostFunction = [
+    HostFunction { path: "std.meta::quote_text", op: .Text },
+    HostFunction { path: "std.meta::quote_splice", op: .Splice },
+    HostFunction { path: "std.meta::quote_join", op: .Concat },
+]
+
+const HostFunction = struct {
+    path: []u8,
+    op: MetaOp,
+}
+
+/// The declarations of `HOST_FUNCTIONS` in one session, found once.
+pub const HostOps = struct {
+    ids: [HOST_FUNCTIONS.len]?DeclId,
+
+    /// The declarations the paths name in `decls`.
+    pub fn init(decls: &Decls, symbols: &Symbols) Stop!HostOps {
+        var ids: [HOST_FUNCTIONS.len]?DeclId = [None, None, None]
+        for (i, row) in HOST_FUNCTIONS.enumerate() { ids[i] = decls.parse_path(row.path, symbols)? }
+        Ok(HostOps { ids })
+    }
+
+    /// The operation `decl` is, when it is one of the table.
+    pub fn op_of(self: &HostOps, decl: DeclId) ?MetaOp {
+        for (i, row) in HOST_FUNCTIONS.enumerate() {
+            if self.ids[i] == Some(decl) { return Some(row.op) }
+        }
+        None
+    }
+
+    /// The declaration of `op` in the table.
+    pub fn decl_of(self: &HostOps, op: MetaOp) ?DeclId {
+        for (i, row) in HOST_FUNCTIONS.enumerate() {
+            if row.op == op { return self.ids[i] }
+        }
+        None
+    }
+}
+
+/// `MetaHost` as the functions an evaluation's caller answers (`sema.consteval.answers`).
+pub const MetaAnswers = struct {
+    pub meta: &MetaHost,
+    pub ops: HostOps,
+
+    pub fn answers(self: &MetaAnswers, decl: DeclId) bool { self.ops.op_of(decl) is Some(_) }
+
+    pub fn answer(self: &MetaAnswers, ctx: &Ctx, decl: DeclId, args: []ValueId) Stop!ValueId {
+        let op = self.ops.op_of(decl) ?? return Err(ctx.bug("meta: an answer for no operation"))
+        self.meta.perform(ctx, op, args)
+    }
 }
 
 /// The code operations of one run of a macro.
@@ -78,7 +137,11 @@ pub const MetaHost = struct {
         errdefer b.deinit()
         let kind = match op {
             .Text => {
-                b.push_text(self.text_of(ctx, first)?, self.own, false, 0)?
+                let at = match args.get(1) {
+                    Some(offset) => self.number_of(ctx, *offset)?,
+                    None => 0,
+                }
+                b.push_text(self.text_of(ctx, first)?, self.own, false, at)?
                 CodeKind.Tokens
             },
             .Splice => {
@@ -115,6 +178,21 @@ pub const MetaHost = struct {
         self.pool.intern_value(ctx, self.decls, .Code(BytesValue { ty, bytes }))
     }
 
+    /// The slice value `[]K` of the code values `items`, `K` the code type `kind`.
+    pub fn freeze_slice(self: &MetaHost, ctx: &Ctx, kind: CodeKind, items: []ValueId) Stop!ValueId {
+        let elem = self.pool.intern_type(ctx, self.decls, .Code(kind))?
+        let array = self.pool.intern_value(ctx, self.decls, .Aggregate(AggregateValue {
+            ty: self.pool.array_of(elem, items.len as u64)?,
+            elems: items,
+        }))?
+        self.pool.intern_value(ctx, self.decls, .Slice(SliceValue {
+            ty: self.pool.slice_of(elem, false)?,
+            base: .Frozen(array),
+            offset: 0,
+            len: items.len as u64,
+        }))
+    }
+
     /// The code a frozen code value holds, in the job's memory.
     pub fn thaw(self: &MetaHost, ctx: &Ctx, id: ValueId) Stop!Code {
         let .Code(held) = self.pool.value_key(id) else {
@@ -132,6 +210,14 @@ pub const MetaHost = struct {
             .Bool(yes) => push_bool_literal(b, self.own, yes),
             _ => push_str_literal(b, self.own, self.text_of(ctx, value)?),
         }
+    }
+
+    // The integer `value` holds, as an offset.
+    fn number_of(self: &MetaHost, ctx: &Ctx, value: ValueId) Stop!u32 {
+        let .Int(int) = self.pool.value_key(value) else {
+            return Err(ctx.bug("meta: an offset that is no integer"))
+        }
+        Ok(int.bits.truncate(u32))
     }
 
     // The bytes of a `[]u8` value: a slice into frozen bytes, or the empty one.

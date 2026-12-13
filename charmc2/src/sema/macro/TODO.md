@@ -43,38 +43,36 @@ check the result in place of the call.
 
 ## Status (piece 5)
 
-Done: the `expansion` query (`expand`), run by its own small evaluator (`eval`) over code, string,
-integer, bool and list values (`value`, `env`); `quote` with `$x`, `$( .. )*`, `$$` (`template`);
+Done: the `expansion` query (`expand`) runs the macro's lowered body in the interpreter
+(`consteval.evaluate_call`, `MetaHost` answering the code operations).  `sema/body` checks a macro body
+as any function (`job`: its `comptime` parameters are ordinary values, a `..Ast(.Expr)` one a slice) and
+`body/quoted` turns `quote { .. }` into calls of `std.meta.quote_text`, `quote_splice` and `quote_join`
+(`$x`, `$$`, `$( .. )*` as a counted loop over the first slice it splices, nested repetitions not yet);
 parenthesising of a non-operand splice (`splice`); hygiene by marks on the text (`code` runs,
 `fragment.token_marks`); a macro call `m(args..)` in `sema/body/macro_call` (arity, M0003 depth,
 Expr then Stmts reading, `Cx.check_expansion`); caller names in arguments resolve at the call
-(`Cx.binding`, `Cx.module_of`); `@compile_error` is C0005 at the macro.
+(`Cx.binding`, `Cx.module_of`); `@compile_error` in a macro is C0005 from its own check.  The
+syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end tests and fixtures are in
+`sema/wire` (`macro_test`, `fixtures/macros`, `fixtures/macro_rejects`): the session needs `std.meta`.
 
 ## Left
 
-- **The interpreter route, remaining wiring.**  Code values exist in the interpreter: a frozen code
-  value is `types.key.ValueKey.Code` (bytes `Code.encode` writes), a `Tokens` or `Ast(K)` local is its
-  handle, and the operations a macro calls are the `MetaOp`s of `meta` (`text`, `splice`, `concat`,
-  `ident`, `gensym`, `lit`), answered by `MetaHost` through `Callee.Answered`.  `meta_test` runs macros
-  written as `lower` will write them (`fixtures/meta.cir`: a repetition as a loop, a helper, recursion
-  deeper than `eval` follows, `gensym`, `ident`, `lit`).  Left, in other directories' contracts:
-  `sema/body` checks a macro body (the code types, `quote`, `$x`, `meta.*`; `job` skips `is_macro` now),
-  `sema/lower` lowers `quote` to `text`/`splice`/`concat` and `$( .. )*` to a loop, the session's
-  `consteval` host maps the `std.meta` declarations to `MetaOp`s and calls `interp.run` from `expand`
-  in place of `eval`; then `eval`, `value`, `env` and `template` go away.  The std macros (`fmt`,
-  `println`, `writer_call`) need `for`, `comptime if` on types and `format.width_names`, which that
-  route gives.
+- **Names of the quote operations.**  The host recognises the three `std.meta` functions by path
+  (`meta.HOST_FUNCTIONS`, the one table to change); they have `loop {}` bodies only so the installed
+  compiler accepts `std/meta.charmi`.  Option (b): a `FnRef.Host(op)` variant of `types.key` (about 16
+  files: entry, mangle, text, display, pool, cir.parse, driver) would drop the path and the stub bodies.
+- `meta.ident`, `meta.ident_at`, `meta.gensym`, `meta.lit` called from a macro: they take `comptime`
+  arguments (generic), so the checker stops on them; they need `Callee.Intrinsic` / the template route
+  mapping to `MetaOp.Ident`, `Gensym`, `Lit`.  A `$x` of a `[]u8`, integer or bool needs `lit`.  The std
+  macros (`fmt`, `println`, `writer_call`) also need `for`, `comptime if` on types and
+  `format.width_names`.
 - `@compile_error_at` and C0005 at the caller's tokens: `Expanded` carries one `failed` flag, no error list.
 - M0001 for a brace argument parsed as `Ast(K)`, M0002 and M0005; brace calls `m { .. }` and `x.m { .. }`
   (M0007), method macros (`comptime self: Ast(.Expr)`), `Take.Literal` and `Take.Items` arguments.
 - Item, type and pattern positions; item-level expansions into `module_items` (`sema/decl`).
-- A repetition inside a repetition (`template.emit_inner`); `meta` node constructors.
+- Nested repetitions (`body/quoted.emit_inside`); `meta` node constructors.
 - A syntax error in an expansion is M0001 at the call (the spec names no code for it).
 - `unsafe` in an expansion attributed to the macro for the audit; generic macros.
-- Stack: `Eval` depth limits (`CALL_DEPTH`, `EXPRESSION_DEPTH`) stay small because the compute runs
-  inside `Db.descend` (P0202 on the 1 MiB job stack); the interpreter route has its own call-depth
-  quota (`meta_test` recurses 20 deep), and `eval`'s limits go with it.
+- Stack: the interpreter's call-depth quota bounds a macro's recursion (`meta_test` recurses 20 deep).
 - The tree of an expansion lives in the check's scratch arena (`Opened.into_arena`, one `unsafe`): a
   checker's source frame outlives the call that made it.
-- A macro's own body is not type-checked: `sema.body.job` skips a function with `is_macro` (the checker
-  has no `quote`, code types or `meta`); with code values in `interp` it is checked and run like any function.

@@ -2,11 +2,12 @@
 //
 // Exports, each imported by name (`import sema.macro.expand.expansion`): `expansion`.
 //
-// The key is a macro and the arguments of one call (`sema.macro.args`).  The compute reads the
-// macro's syntax, binds the parameters, runs the body (`sema.macro.eval`) and gives the text it
-// returned with a hygiene mark and an origin for each token the parser reads in it.  A macro that
-// reaches `@compile_error` gives a failed, empty expansion and a C0005 at that call in the
-// macro's own source; the call that asked has nothing more to report.
+// The key is a macro and the arguments of one call (`sema.macro.args`).  The compute freezes the
+// arguments as code values, runs the macro's lowered body in the interpreter (`sema.consteval`;
+// `sema.macro.meta` answers the code operations) and gives the text it returned with a hygiene mark
+// and an origin for each token the parser reads in it.  A macro that reaches `@compile_error` fails
+// its own check (C0005 at that call in the macro's source) and gives a failed, empty expansion; a
+// run that traps gives its diagnostic at the macro.
 //
 // Hygiene.  The bytes a `quote` wrote carry one mark of this expansion, `own`; each `gensym` a
 // further mark of its own, `own + n`; bytes of the arguments keep the marks they had in the
@@ -16,26 +17,37 @@
 // fresh number per expansion; a hash of the key is the same without a counter that would make the
 // result depend on the order expansions ran in.
 
+import base.ctx.Ctx
 import base.decl.DeclId
 import base.stop.Stop
 import diag.buf.Buf
-import diag.diagnostic.Builder
-import diag.diagnostic.Pos
+import diag.diagnostic.Diagnostic
 import index.hygiene.Mark
+import sema.consteval.answers.Answers
+import sema.consteval.eval.evaluate_call
+import sema.macro.args.Args
 import sema.macro.args.Wanted
 import sema.macro.args.from_value
 import sema.macro.code.Code as CodeValue
 import sema.macro.code.CodeBuilder
-import sema.macro.eval.Eval
 import sema.macro.fragment.read_marks
+import sema.macro.meta.HostOps
+import sema.macro.meta.MetaAnswers
+import sema.macro.meta.MetaHost
+import sema.macro.shape.Form
+import sema.macro.shape.Shape
 import sema.macro.shape.shape_of
 import sema.queries.expansion.CallKey
 import sema.queries.expansion.Expanded
 import sema.queries.expansion.Origin
 import sema.queries.host.Host
-import sema.queries.items.ItemSyntax
+import sema.queries.key.DeclKey
 import sema.queries.shape.kept
+import sema.queries.signature.Signature
 import sema.query.db.Db
+import types.key.CodeKind
+import types.key.FnValue
+import types.key.ValueId
 
 // The bits of a key's hash a mark keeps; the rest of the mark counts a run's `gensym`s.
 const HASH_BITS: u32 = 15
@@ -55,18 +67,73 @@ pub fn expansion(db: &Db(Host), key: &CallKey) Stop!Expanded {
     let shape = shape_of(host.symbols, alloc, &found)?
         ?? return Err(ctx.bug("macro: a macro that is no function"))
     let own = own_mark(key)
-    var run = Eval.init(db, alloc, shape, host.decls.parent(decl) ?? decl, own)
-    defer run.deinit()
-    let made = run.call(args.items)
-    match made {
-        Ok(code) => finish(db, &code, args.wanted, own),
-        Err(.Failed) => {
-            report_failure(db, decl, &run, &found)?
+    let meta = MetaHost.init(host.pool, host.decls, own)
+    defer meta.deinit()
+    let answers = MetaAnswers { meta: &meta, ops: HostOps.init(host.decls, host.symbols)? }
+    let frozen = frozen_args(&meta, ctx, &shape, &args)?
+    let entry = function_ref(db, decl)?
+    match evaluate_call(db, decl, entry, frozen, dyn Answers(&answers))? {
+        .Value(code) => finish(db, &meta.thaw(ctx, code)?, args.wanted, own),
+        .Failed(reported) => {
+            if reported is Some(diagnostic) { report_failure(db, decl, diagnostic)? }
             Ok(failed_expansion())
         },
-        Err(.OutOfMemory) => Err(.OutOfMemory),
-        Err(.StackExhausted) => Err(ctx.exhausted("macro nested too deeply")),
-        Err(.Stopped(stop)) => Err(stop),
+    }
+}
+
+// The reference of the macro `decl` as a function.
+fn function_ref(db: &Db(Host), decl: DeclId) Stop!ValueId {
+    let host = db.host()
+    let sig = db.get(Signature, DeclKey.from(decl))?
+    let ty = sig.fn_type(host, db.ctx())?
+        ?? return Err(db.ctx().unimplemented("a macro whose parameters need type arguments"))
+    host.pool.intern_value(db.ctx(), host.decls, .Fn(FnValue { ty, target: .Decl(decl) }))
+}
+
+// The values the macro's parameters take: a code argument, or the slice of the rest.
+fn frozen_args(meta: &MetaHost, ctx: &Ctx, shape: &Shape, args: &Args) Stop![]ValueId {
+    var out = List(ValueId).init(ctx.alloc())
+    errdefer out.deinit()
+    for (i, param) in shape.params.enumerate() {
+        match param.take {
+            .Code(form) => out.push(meta.freeze(ctx, &code_arg(ctx, args, i)?, kind_of(form))?)?,
+            .Rest(form) => out.push(rest_arg(meta, ctx, args, i, form)?)?,
+            .Items => return Err(ctx.unimplemented("a macro argument that is a list of code")),
+            .Literal => return Err(ctx.unimplemented("a macro argument that is a literal")),
+        }
+    }
+    Ok(out.leak())
+}
+
+// The code of argument `i`.
+fn code_arg(ctx: &Ctx, args: &Args, i: usize) Stop!CodeValue {
+    let .Code(code) = *(args.items.get(i)
+        ?? return Err(ctx.bug("macro: a missing argument"))) else {
+        return Err(ctx.unimplemented("a macro argument that is no code"))
+    }
+    Ok(code)
+}
+
+// The slice of the code arguments from `from` on.
+fn rest_arg(meta: &MetaHost, ctx: &Ctx, args: &Args, from: usize, form: Form) Stop!ValueId {
+    var items = List(ValueId).init(ctx.alloc())
+    defer items.deinit()
+    for i in from..args.items.len {
+        items.push(meta.freeze(ctx, &code_arg(ctx, args, i)?, kind_of(form))?)?
+    }
+    meta.freeze_slice(ctx, kind_of(form), items.as_slice())
+}
+
+// The type of code a parameter form is.
+fn kind_of(form: Form) CodeKind {
+    match form {
+        .Tokens => CodeKind.Tokens,
+        .Expr => CodeKind.Expr,
+        .Stmt => CodeKind.Stmt,
+        .Block => CodeKind.Block,
+        .Item => CodeKind.Item,
+        .Type => CodeKind.Type,
+        .Pattern => CodeKind.Pattern,
     }
 }
 
@@ -102,13 +169,9 @@ fn finish(db: &Db(Host), code: &CodeValue, wanted: Wanted, own: Mark) Stop!Expan
     })
 }
 
-// C0005 at the `@compile_error` the macro reached.
-fn report_failure(db: &Db(Host), decl: DeclId, run: &Eval, found: &ItemSyntax) Stop!void {
-    let failure = run.failure ?? return Err(db.ctx().bug("macro: a failed run without a failure"))
-    let alloc = db.ctx().alloc()
-    var buf = Buf.for_decl(alloc, db.host().decls.fingerprint(decl))
-    let at = Pos.rel(failure.at, failure.at + 1)
-    let made = Builder.init(alloc, .UserCompileError, at, "in this expansion", failure.message)
-    buf.report(made.finish())
+// The diagnostic the macro's run ended with, reported at the macro.
+fn report_failure(db: &Db(Host), decl: DeclId, diagnostic: Diagnostic) Stop!void {
+    var buf = Buf.for_decl(db.keep(), db.host().decls.fingerprint(decl))
+    buf.report(diagnostic)
     db.report(buf)
 }
