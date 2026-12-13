@@ -1,0 +1,554 @@
+// sema.body.defers: `defer` and `errdefer` statements, and what their code may not do.
+//
+// Exports, each imported by name (`import sema.body.defers.defer_statement`): `defer_statement`,
+// `report_jump_out`, `report_dropped_error`.
+//
+// The forms (4.6, 02:80): `defer { .. }` (a `Defer` of the block), `defer <call>` and
+// `errdefer <call>` (a `Defer` of the `Call` node itself, which lowering writes once per exit),
+// `defer _ = <call>` (the same: its result is dropped on purpose), and `defer let x = e` /
+// `errdefer var x = e`, which is exactly the binding followed by `defer x.m()`, `m` the release
+// method of `x`'s type (`@release`, else `deinit`, `TypeDecl.release`): a `Let` and a `Defer` of
+// a `Call` the checker makes, the receiver `x` loaded as the method takes it.  What runs at each
+// exit is lowering's, from the scopes.
+//
+// The rules checked here: the operand of `defer` is one call or a block, of `errdefer` one call,
+// and `errdefer` stands only in a body that has error exits (`E!T`, `!T`, `?T`): T0806.  The code
+// of a `defer` is checked inside a defer frame (`Cx.enter_defer`): a `return` there, or a `break`
+// or `continue` of a loop entered before it, leaves it (T0803, reported by those forms through
+// `report_jump_out`; errset's `?` reads `Cx.innermost_defer` the same way).  A `defer` block may
+// name no linear local (L0201, each local once).  `defer let` binds one name (L0205 for a pattern
+// or `_`) of a type with a release method (L0205 for a free type and for a linear one without).
+// A deferred call's `E!T` result is L0206 (an `errdefer`'s is dropped quietly), its linear result
+// L0004; an `E!T` statement in a `defer` block is L0206 too (`sema.body.block` asks).
+//
+// The installed compiler words every diagnostic here; what it does not show is chosen and named:
+// an `errdefer` form takes its keyword in the message where the installed compiler was seen only
+// with `defer`, and L0201 is reported at the first mention of each local.
+
+import base.decl.DeclId
+import base.stop.Stop
+import diag.diagnostic
+import diag.diagnostic.message_of
+import sema.body.block.let_statement
+import sema.body.block.report_discarded
+import sema.body.flow.token_pos
+import sema.body.names.function_value
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.ctx.frames.DeferForm
+import sema.ctx.frames.DeferFrame
+import sema.queries.key.DeclKey
+import sema.queries.key.TypeKey as QueryType
+import sema.queries.signature.Signature
+import sema.queries.type_of_decl.TypeOfDecl
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Call
+import sema.tt.node.Defer
+import sema.tt.node.Load
+import sema.tt.node.Use
+import std.str.String
+import std.str.format.FormatError
+import syntax.tree.Node
+import syntax.view.FnView
+import syntax.view.LetView
+import types.key.ERROR
+import types.key.TypeId
+import types.key.VOID
+
+/// The `defer` or `errdefer` statement at `at`, the node that stands for it; for `defer let` the
+/// binding is pushed to `stmts` first.
+pub fn defer_statement(@noescape cx: &mut Cx, at: Node, stmts: &mut List(NodeId)) Stop!NodeId {
+    let on_error = cx.source().syntax.kind(at) == .Errdefer
+    let Some(what) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
+    if on_error and not has_error_exit(cx)? {
+        report_errdefer_without_error(cx, at)?
+        return cx.error_node(at)
+    }
+    match cx.source().syntax.kind(what) {
+        .Block => {
+            if on_error { return not_a_call(cx, at, what, "not a block") }
+            defer_block(cx, at, what)
+        },
+        .Let | .Var => defer_let(cx, at, what, stmts),
+        .Assign => {
+            let Some(value) = dropped_call(cx, what) else {
+                return not_a_call(cx, at, what, "not an expression")
+            }
+            defer_call(cx, at, value, on_error, true)
+        },
+        _ => defer_call(cx, at, what, on_error, false),
+    }
+}
+
+// The call of `_ = call`, the one assignment a `defer` takes.
+fn dropped_call(cx: &Cx, assign: Node) ?Node {
+    let syn = cx.source().syntax
+    if syn.kind(syn.child(assign, 0)?) != .Underscore { return None }
+    syn.child(assign, 1)
+}
+
+// `defer let` / `errdefer var` at `at` with the binding `binding`: the binding, pushed to `stmts`,
+// and the `Defer` of its release that follows it.
+fn defer_let(@noescape cx: &mut Cx, at: Node, binding: Node, stmts: &mut List(NodeId)) Stop!NodeId {
+    let Some(pattern) = pattern_of(cx, binding) else { return cx.error_node(at) }
+    let on_error = cx.source().syntax.kind(at) == .Errdefer
+    if cx.source().syntax.kind(pattern) != .Name {
+        report_pattern(cx, at, binding, pattern)?
+        return cx.error_node(at)
+    }
+    let bound = let_statement(cx, binding)?
+    let .Let(made) = cx.tree().node(bound) else { return Ok(bound) }
+    let local = made.local
+    let ty = cx.tree().local(local).ty
+    if ty == ERROR { return Ok(bound) }
+    match release_of(cx, ty)? {
+        .Method(decl) => {
+            let call = release_call(cx, at, pattern, local, decl)?
+            stmts.push(bound)?
+            cx.node(VOID, at, .Defer(Defer { body: call, on_error }))
+        },
+        .Plain => {
+            report_nothing_to_release(cx, at, binding, pattern, ty)?
+            Ok(bound)
+        },
+        .Missing => {
+            report_no_release_method(cx, at, binding, pattern, ty)?
+            Ok(bound)
+        },
+    }
+}
+
+// The pattern of the `let` or `var` `binding`.
+fn pattern_of(cx: &Cx, binding: Node) ?Node {
+    let view = LetView.from(cx.source().syntax, binding)?
+    view.pattern()
+}
+
+// L0205: `defer let` with a pattern or `_`.
+fn report_pattern(@noescape cx: &mut Cx, at: Node, binding: Node, pattern: Node) Stop!void {
+    let alloc = cx.scratch()
+    let words = form_words(cx, at, binding)
+    let message = text(alloc, fmt("`{}` binds one name, not a pattern", words).to_string(alloc))
+    var made = cx.diag(.DeferLetNoRelease, pattern, "not one name", message)?
+    made.help(
+        "bind the value to a name, `defer let x = ..`, and take it apart after; or write the binding and a `defer <call>` for each part",
+    )
+    cx.report(made.finish())
+    Ok()
+}
+
+// What releases a value of a type.
+const Release = enum {
+    /// The release method.
+    Method(DeclId),
+    /// A free type: nothing to release.
+    Plain,
+    /// A linear type without `@release` or `deinit`.
+    Missing,
+}
+
+// The release method of `ty`.
+fn release_of(@noescape cx: &mut Cx, ty: TypeId) Stop!Release {
+    match cx.pool().type_key(ty) {
+        .Nominal(_) => {
+            let parts = cx.db().get(TypeOfDecl, QueryType.from(ty))?
+            if parts.release is Some(decl) { return Ok(.Method(decl)) }
+        },
+        .Option(payload) => {
+            if cx.is_linear(payload)? {
+                return Err(cx.unimplemented("`defer let` of an optional linear value"))
+            }
+        },
+        _ => {},
+    }
+    Ok(if cx.is_linear(ty)? { .Missing } else { .Plain })
+}
+
+// The call `x.m()` of the release method `decl` on the local `local` bound at `pattern`.
+fn release_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    pattern: Node,
+    local: LocalId,
+    decl: DeclId,
+) Stop!NodeId {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let result = sig.result ?? ERROR
+    let takes_value = match sig.params.get(0) {
+        Some(first) => first.ty == Some(cx.tree().local(local).ty),
+        None => false,
+    }
+    if not takes_value {
+        return Err(cx.unimplemented("a release method that borrows its receiver"))
+    }
+    let Some((_, value)) = function_value(cx, decl)? else {
+        return Err(cx.unimplemented("`defer let` of a generic type"))
+    }
+    let ty = cx.tree().local(local).ty
+    let place = cx.node(ty, pattern, .Local(local))?
+    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+    let receiver = cx.node(ty, pattern, .Load(Load { place, mode }))?
+    cx.node(result, at, .Call(Call { callee: .Fn(value), args: &[receiver], spawn: None }))
+}
+
+// L0205: `defer let` of a free type.
+fn report_nothing_to_release(
+    @noescape cx: &mut Cx,
+    at: Node,
+    binding: Node,
+    pattern: Node,
+    ty: TypeId,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let words = form_words(cx, at, binding)
+    let message = text(
+        alloc,
+        fmt(
+            "`{}` cannot release `{}`: it is a plain value with nothing to release",
+            words,
+            shown,
+        ).to_string(alloc),
+    )
+    let name = name_text(cx, pattern)
+    let keyword = binding_keyword(cx, binding)
+    let help = text(
+        alloc,
+        fmt("write `{} {} = ..` (`defer let` is for owned linear values)", keyword, name).to_string(
+            alloc,
+        ),
+    )
+    var made = cx.diag(.DeferLetNoRelease, pattern, "nothing to release", message)?
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+// L0205: `defer let` of a linear type without a release method.
+fn report_no_release_method(
+    @noescape cx: &mut Cx,
+    at: Node,
+    binding: Node,
+    pattern: Node,
+    ty: TypeId,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let words = form_words(cx, at, binding)
+    let message = text(
+        alloc,
+        fmt(
+            "`{}` cannot release `{}`: it has no `@release` or `deinit` method",
+            words,
+            shown,
+        ).to_string(alloc),
+    )
+    let name = name_text(cx, pattern)
+    let keyword = binding_keyword(cx, binding)
+    let help = text(
+        alloc,
+        fmt(
+            "write `{} {} = ..` and name the release, `defer {}.close()`; or, if you own the type, mark its release method `@release`",
+            keyword,
+            name,
+            name,
+        ).to_string(alloc),
+    )
+    var made = cx.diag(.DeferLetNoRelease, pattern, "no release method", message)?
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+// `defer let`, `errdefer var`: the words a `defer let` diagnostic names its statement with.
+fn form_words(cx: &Cx, at: Node, binding: Node) []u8 {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let first = syn.token_text(syn.main_token(at))
+    text(alloc, fmt("{} {}", first, binding_keyword(cx, binding)).to_string(alloc))
+}
+
+// `let` or `var`.
+fn binding_keyword(cx: &Cx, binding: Node) []u8 {
+    if cx.source().syntax.kind(binding) == .Var { "var" } else { "let" }
+}
+
+// `defer { .. }`: the block, checked in a defer frame; then L0201 for the linear locals it names.
+fn defer_block(@noescape cx: &mut Cx, at: Node, block: Node) Stop!NodeId {
+    cx.enter_defer(at, .Block)?
+    let body = cx.block(block, Expect.init(VOID, Why.rule(.Tail)))
+    _ = cx.leave_defer()?
+    let body = body?
+    report_linear_mentions(cx, at, block)?
+    cx.node(VOID, at, .Defer(Defer { body, on_error: false }))
+}
+
+// L0201 for each linear local the `defer` block `block` names, at its first mention.
+fn report_linear_mentions(@noescape cx: &mut Cx, at: Node, block: Node) Stop!void {
+    let syn = cx.source().syntax
+    defer var reported = List(LocalId).init(cx.scratch())
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(block)?
+    defer var names = List(Node).init(cx.scratch())
+    while pending.pop() is Some(next) {
+        // A name that a binding declares is no mention.
+        if syn.kind(next) == .Name and cx.declared(next) is None { names.push(next)? }
+        for child in syn.children(next) { pending.push(child)? }
+    }
+    // The walk met the names in reverse source order.
+    names.reverse()
+    for name in names.as_slice() {
+        let Some(.Local(local)) = cx.binding(name) else { continue }
+        if reported.contains(&local) or not cx.is_linear(cx.tree().local(local).ty)? {
+            continue
+        }
+        reported.push(local)?
+        report_linear_mention(cx, at, block, name)?
+    }
+    Ok()
+}
+
+// L0201: the name `name` in the block `block` of the `defer` at `at` reads a linear local.
+fn report_linear_mention(@noescape cx: &mut Cx, at: Node, block: Node, name: Node) Stop!void {
+    let alloc = cx.scratch()
+    let shown = name_text(cx, name)
+    let message = text(
+        alloc,
+        fmt("`defer` block mentions the linear value `{}`", shown).to_string(alloc),
+    )
+    let help = if declared_inside(cx, name, block) {
+        "a `defer` block may only mention free values (spec 4.6); move the code that uses linear values into a function and defer a call to it, `defer cleanup(..)`"
+    } else {
+        text(
+            alloc,
+            fmt(
+                "a `defer` block may only mention free values (spec 4.6); name the linear value in a deferred call instead, such as `defer {}.deinit()`",
+                shown,
+            ).to_string(alloc),
+        )
+    }
+    var made = cx.diag(
+        .DeferMentionsLinear,
+        name,
+        "linear value used in a deferred block",
+        message,
+    )?
+    made.label(keyword_pos(cx, at), "in this `defer`")
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+// Whether the local the name `name` reads is declared inside `block`.
+fn declared_inside(cx: &Cx, name: Node, block: Node) bool {
+    let source = cx.source()
+    let Some(local) = cx.local_of(name) else { return false }
+    let offset = source.scopes.local(local).node
+    let Some(declared) = source.syntax.node_in_item(source.item, offset) else { return false }
+    let inner = source.syntax.span(declared)
+    let outer = source.syntax.span(block)
+    inner.lo >= outer.lo and inner.hi <= outer.hi
+}
+
+// `defer <call>` / `errdefer <call>` (`dropped`: written `defer _ = <call>`): the call, checked in
+// a defer frame, with what may not be dropped of its result.
+fn defer_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    written: Node,
+    on_error: bool,
+    dropped: bool,
+) Stop!NodeId {
+    let syn = cx.source().syntax
+    var call_at = written
+    while syn.kind(call_at) == .Paren { call_at = syn.child(call_at, 0) ?? break }
+    if syn.kind(call_at) != .Call and syn.kind(call_at) != .BraceCall {
+        return not_a_call(cx, at, written, "not an expression")
+    }
+    cx.enter_defer(at, .Call)?
+    let checked = cx.value(call_at, Expect.infer())
+    _ = cx.leave_defer()?
+    let body = checked?
+    let ty = cx.tree().ty(body)
+    if ty != ERROR and not dropped and not on_error and cx.pool().type_key(ty) is .ErrorUnion(_) {
+        report_dropped_error(cx, call_at, ty, .Call)?
+    } else if ty != ERROR and cx.is_linear(ty)? {
+        report_discarded(cx, call_at)?
+    }
+    cx.node(VOID, at, .Defer(Defer { body, on_error }))
+}
+
+// T0806: the operand `what` of the `defer` or `errdefer` at `at` is no call (`shape` says what it
+// is instead, for `errdefer`).
+fn not_a_call(@noescape cx: &mut Cx, at: Node, what: Node, comptime shape: []u8) Stop!NodeId {
+    let alloc = cx.scratch()
+    let on_error = cx.source().syntax.kind(at) == .Errdefer
+    let message = if on_error {
+        text(alloc, fmt("`errdefer` takes one call, {}", shape).to_string(alloc))
+    } else {
+        "`defer` takes one call or a block, not an expression"
+    }
+    var made = cx.diag(.MalformedDeferCall, what, "not a call", message)?
+    made.help(
+        if on_error {
+            "write `errdefer f(x)` or `errdefer x.close()`; unlike `defer`, an `errdefer` takes no block"
+        } else {
+            "write the cleanup call, `defer x.deinit()` or `defer f(x)`, or a block of code on free values, `defer { .. }`"
+        },
+    )
+    cx.report(made.finish())
+    cx.error_node(at)
+}
+
+// Whether the body being checked has error exits: its result is `E!T`, `!T` or `?T`.
+fn has_error_exit(@noescape cx: &mut Cx) Stop!bool {
+    let frame = cx.body_frame()?
+    if frame.form == .InferredSet { return Ok(true) }
+    let Some(ty) = frame.result.ty else { return Ok(true) }
+    if ty == ERROR { return Ok(true) }
+    let key = cx.pool().type_key(ty)
+    Ok(key is .ErrorUnion(_) or key is .Option(_))
+}
+
+// T0806: `errdefer` in a body without error exits.
+fn report_errdefer_without_error(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let alloc = cx.scratch()
+    let result = cx.body_frame()?.result.ty ?? VOID
+    let shown = type_text(cx, alloc, result)?
+    let message = text(
+        alloc,
+        fmt("`errdefer` in a function that returns `{}`", shown).to_string(alloc),
+    )
+    let help = text(
+        alloc,
+        fmt(
+            "an `errdefer` runs only when `{}` returns an error (`E!T`) or `None` (`?T`); use `defer` for cleanup on every exit: it is skipped where the value it names was consumed already",
+            function_name(cx),
+        ).to_string(alloc),
+    )
+    var made = diagnostic.Builder.init(
+        cx.scratch(),
+        .MalformedDeferCall,
+        keyword_pos(cx, at),
+        "no error exit here",
+        message,
+    )
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+// The name of the function whose code is checked, as written; `the function` for other items.
+fn function_name(cx: &Cx) []u8 {
+    let source = cx.source()
+    let syn = source.syntax
+    let Some(item) = syn.items().get(source.item.raw() as usize) else { return "the function" }
+    let Some(view) = FnView.from(syn, item.root) else { return "the function" }
+    let Some(name) = view.name() else { return "the function" }
+    syn.token_text(name)
+}
+
+/// T0803: `word` (`return`, `break`, `continue`) at `at` would leave the code of the `defer`
+/// `left`.
+pub fn report_jump_out(
+    @noescape cx: &mut Cx,
+    at: Node,
+    comptime word: []u8,
+    left: DeferFrame,
+) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let keyword = syn.token_text(syn.main_token(left.at))
+    match left.form {
+        .Block => {
+            let message = text(
+                alloc,
+                fmt("`{}` cannot leave a `{}` block", word, keyword).to_string(alloc),
+            )
+            var made = cx.diag(.JumpOutOfDefer, at, "jumps out of the deferred block", message)?
+            made.help(
+                "a deferred block runs while its scope is being left, so it must run to its end; move the early exit out of the `defer`",
+            )
+            cx.report(made.finish())
+        },
+        .Call => {
+            let message = text(
+                alloc,
+                fmt("`{}` cannot leave a `{}`", word, keyword).to_string(alloc),
+            )
+            let in_this = text(alloc, fmt("in this `{}`", keyword).to_string(alloc))
+            var made = cx.diag(.JumpOutOfDefer, at, "jumps out of the deferred call", message)?
+            made.label(keyword_pos(cx, left.at), in_this)
+            made.help(
+                "a deferred call runs while its scope is being left, so it must run to its end; its result is discarded, so write `defer f.close()`, not `defer f.close()?`, and handle any other failure inside the cleanup function",
+            )
+            cx.report(made.finish())
+        },
+    }
+    Ok()
+}
+
+/// L0206: the `E!T` result `ty` of `at` would be dropped when a `defer` runs (`form`: a deferred
+/// call, or a statement of a deferred block).
+pub fn report_dropped_error(
+    @noescape cx: &mut Cx,
+    at: Node,
+    ty: TypeId,
+    form: DeferForm,
+) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let written = name_text(cx, at)
+    let message = text(
+        alloc,
+        fmt("a `defer` would drop the `{}` result of `{}`", shown, written).to_string(alloc),
+    )
+    let dropped = match form {
+        .Call => "defer _ = ",
+        .Block => "_ = ",
+    }
+    let help = text(
+        alloc,
+        fmt(
+            "handle it on the success path, `{}?` at the end of the scope, with `errdefer {}` for the error exits; or drop it on purpose, `{}{}`",
+            written,
+            written,
+            dropped,
+            written,
+        ).to_string(alloc),
+    )
+    var made = cx.diag(
+        .DeferDropsError,
+        at,
+        "this error would be lost when the scope is left",
+        message,
+    )?
+    made.help(help)
+    cx.report(made.finish())
+    Ok()
+}
+
+// Where the keyword of the statement `at` is.
+fn keyword_pos(cx: &Cx, at: Node) diagnostic.Pos {
+    token_pos(cx, at, cx.source().syntax.main_token(at))
+}
+
+// The source text of `at`.
+fn name_text(cx: &Cx, at: Node) []u8 {
+    let syn = cx.source().syntax
+    let span = syn.span(at)
+    syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+}
+
+// The text of a formatted message, in `alloc`.
+fn text(alloc: Allocator, built: FormatError!String) []u8 { message_of(alloc, built) }
+
+// `ty` as a diagnostic writes it, in `alloc`.
+fn type_text(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    cx.write_type(&mut out, ty)?
+    Ok(out.leak())
+}

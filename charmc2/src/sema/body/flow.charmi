@@ -1,0 +1,670 @@
+// sema.body.flow: `if`/`else`, `loop`, `while`, `for` over a range, `break` and `continue`.
+//
+// Exports, each imported by name (`import sema.body.flow.if_value`): `if_value`, `loop_value`,
+// `while_value`, `for_value`, `break_value`, `continue_value`, `token_pos`.
+//
+// `if`.  The condition is a `bool` (site `Cond`).  With an expected type each arm is checked
+// against it; the `if` has that type, or `never` when both arms diverge.  Without one each arm is
+// inferred and the two are joined by one fixed pass (03:198): equal types; an arm of type `never`
+// takes the other's; `&[N]T` and `&[M]T` (or `[]T`) give `[]T`; an arm that is a compile-time
+// number takes the other arm's type (both compile-time: the else arm's default, `i32` / `f64`);
+// otherwise the else arm is checked against the then arm's type (T0001 there).  The installed
+// compiler words a mismatch the same way: `if b { 1 } else { "s" }` is "expected `&[1]u8`, found
+// integer constant" at the `1`.  An `if` without `else` is `void`: in statement position (expected
+// `void`) its block's last expression is a statement; elsewhere a block of another type is T0801.
+//
+// Loops.  `loop` is the one loop with a value: its type is the type of its `break`s' values (the
+// expected type, or the first `break v`'s, a literal defaulted as `let` does), `void` after a
+// plain `break`, and `never` when nothing leaves it.  `while c { b }` is `Loop` of `If(c, b, else
+// Break)`; a `break` or `continue` in `c` is T0805.  `for i in a..b` is `ForRange`: the bounds are
+// checked before the loop is entered (a `break` in them leaves the loop around), their type is the
+// typed bound's (T0006 when both are typed and differ, or are no integers); with two compile-time
+// bounds it is `usize` when the body indexes with `i` (`xs[i]`, `xs[i + 1]`, `xs[i..]`), else
+// `i32`, read off the body's syntax before it is checked (05:36).  With two constant bounds and a
+// non-empty range the counter is `Range(T, lo, hi)` (`hi` one past the last value), as the
+// installed compiler types it.  `for` over anything else, `for try` and `inline for` are part 6.
+//
+// `break` and `continue` act on the innermost loop of the body (no labels, 02:102): T0802 outside
+// every loop, T0803 when that loop was entered before the `defer` being checked, T0805 in a
+// `while` condition; `break v` in a `while` or `for` is T0812.  Their type is `never`.
+
+import base.stop.Stop
+import diag.diagnostic
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import index.scope
+import sema.body.block.with_default
+import sema.body.defers.report_jump_out
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Break
+import sema.tt.node.ForRange
+import sema.tt.node.If
+import sema.tt.node.Loop
+import sema.tt.tree.Local
+import std.str.String
+import std.str.format.FormatError
+import syntax.token.Tok
+import syntax.tree.Node
+import syntax.view.ForView
+import syntax.view.IfView
+import syntax.view.PairView
+import types.key.BOOL
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.F64
+import types.key.I32
+import types.key.IntValue
+import types.key.NEVER
+import types.key.RangeKey
+import types.key.TypeId
+import types.key.USIZE
+import types.key.VOID
+
+/// `if cond { .. } else ..`, converted to `want`.
+pub fn if_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some((cond_at, then_at, written_else)) = if_parts(cx, at) else { return cx.error_node(at) }
+    let cond = cx.value(cond_at, Expect.init(BOOL, Why.rule(.Cond)))?
+    let Some(else_at) = written_else else { return if_without_else(cx, at, cond, then_at, want) }
+    if want.ty is Some(expected) {
+        let then = cx.value(then_at, want)?
+        let otherwise = cx.value(else_at, want)?
+        let ty = if diverges(cx, then) and diverges(cx, otherwise) { NEVER } else { expected }
+        let made = cx.node(ty, at, .If(If { cond, then, otherwise: Some(otherwise) }))?
+        return cx.convert(made, want)
+    }
+    let first = cx.value(then_at, Expect.infer())?
+    let second = cx.value(else_at, Expect.infer())?
+    let (then, otherwise) = join(cx, first, second)?
+    let ty = joined_type(cx, then, otherwise)
+    cx.node(ty, at, .If(If { cond, then, otherwise: Some(otherwise) }))
+}
+
+// The condition, the block and the `else` of the `if` at `at`.
+fn if_parts(cx: &Cx, at: Node) ?(Node, Node, ?Node) {
+    let view = IfView.from(cx.source().syntax, at)?
+    Some((view.condition()?, view.then()?, view.otherwise()))
+}
+
+// `if cond { .. }`: `void`; a block that gives a value where a statement is not expected is T0801.
+fn if_without_else(
+    @noescape cx: &mut Cx,
+    at: Node,
+    cond: NodeId,
+    then_at: Node,
+    want: Expect,
+) Stop!NodeId {
+    if want.ty == Some(VOID) {
+        let then = cx.value(then_at, want)?
+        return cx.node(VOID, at, .If(If { cond, then, otherwise: None }))
+    }
+    let then = cx.value(then_at, Expect.infer())?
+    let ty = cx.tree().ty(then)
+    if ty != VOID and ty != NEVER and ty != ERROR {
+        report_if_without_else(cx, at, ty)?
+        return cx.error_node(at)
+    }
+    let made = cx.node(VOID, at, .If(If { cond, then, otherwise: None }))?
+    cx.convert(made, want)
+}
+
+// T0801: an `if` without `else` whose block has the type `ty`.
+fn report_if_without_else(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, default_of(ty))?
+    let message = text(
+        alloc,
+        fmt(
+            "`if` without `else` must have type `void`, but its block has type `{}`",
+            shown,
+        ).to_string(alloc),
+    )
+    var made = cx.diag(.IfWithoutElseHasValue, at, "missing `else` branch", message)?
+    made.help("add an `else` branch, or use the `if` as a statement")
+    cx.report(made.finish())
+    Ok()
+}
+
+// True for a checked arm that does not finish: of type `never`, or converted from it.
+fn diverges(cx: &Cx, node: NodeId) bool {
+    let tree = cx.tree()
+    if tree.ty(node) == NEVER { return true }
+    match tree.node(node) {
+        .Convert(converted) => converted.conv is .Never,
+        _ => false,
+    }
+}
+
+// The two inferred arms of an `if`, converted to the type they join to.
+fn join(@noescape cx: &mut Cx, then: NodeId, otherwise: NodeId) Stop!(NodeId, NodeId) {
+    let a = cx.tree().ty(then)
+    let b = cx.tree().ty(otherwise)
+    if a == ERROR or b == ERROR { return Ok((then, otherwise)) }
+    if a == b or a == NEVER or b == NEVER {
+        return Ok((with_default(cx, then)?, with_default(cx, otherwise)?))
+    }
+    if slice_join(cx, a, b)? is Some(slice) {
+        return Ok((arm_to(cx, then, slice)?, arm_to(cx, otherwise, slice)?))
+    }
+    if is_comptime(a) {
+        let target = if is_comptime(b) { default_of(b) } else { b }
+        return Ok((arm_to(cx, then, target)?, with_default(cx, otherwise)?))
+    }
+    let target = if is_comptime(b) { slice_of_array(cx, a)? ?? a } else { a }
+    Ok((then, arm_to(cx, otherwise, target)?))
+}
+
+// The type of an `if` whose arms were joined: `never` when both diverge, else the type of the
+// arm that finishes.
+fn joined_type(cx: &Cx, then: NodeId, otherwise: NodeId) TypeId {
+    let tree = cx.tree()
+    if tree.ty(then) == ERROR or tree.ty(otherwise) == ERROR { return ERROR }
+    if tree.ty(then) != NEVER { tree.ty(then) } else { tree.ty(otherwise) }
+}
+
+// `arm` converted to `ty`, the other arm's type (site `Arm`).  The installed compiler names no
+// place the type came from.
+fn arm_to(@noescape cx: &mut Cx, arm: NodeId, ty: TypeId) Stop!NodeId {
+    cx.convert(arm, Expect.init(ty, Why.rule(.Arm)))
+}
+
+// `[]T` when `a` and `b` are `&[N]T`, `&[M]T` or `[]T` of one element type `T` (the one join).
+fn slice_join(cx: &Cx, a: TypeId, b: TypeId) Stop!?TypeId {
+    let Some(first) = element_of(cx, a) else { return Ok(None) }
+    let Some(second) = element_of(cx, b) else { return Ok(None) }
+    if first != second { return Ok(None) }
+    Ok(Some(cx.pool().slice_of(first, false)?))
+}
+
+// `[]T` for `&[N]T`: the type a compile-time arm is checked against beside it (the installed
+// compiler words `if b { "t" } else { 2 }` as "expected `[]u8`").
+fn slice_of_array(cx: &Cx, ty: TypeId) Stop!?TypeId {
+    if not (cx.pool().type_key(ty) is .Ref(_)) { return Ok(None) }
+    let Some(element) = element_of(cx, ty) else { return Ok(None) }
+    Ok(Some(cx.pool().slice_of(element, false)?))
+}
+
+// The element type of `&[N]T` or `[]T`.
+fn element_of(cx: &Cx, ty: TypeId) ?TypeId {
+    let pool = cx.pool()
+    match pool.type_key(ty) {
+        .Slice(slice) => if slice.mutable { None } else { Some(slice.of) },
+        .Ref(reference) => {
+            let .Array(array) = pool.type_key(reference.to) else { return None }
+            Some(array.of)
+        },
+        _ => None,
+    }
+}
+
+// True for the types of compile-time numbers.
+fn is_comptime(ty: TypeId) bool { ty == COMPTIME_INT or ty == COMPTIME_FLOAT }
+
+// The type a compile-time number takes where nothing else decides: `i32`, `f64`.
+fn default_of(ty: TypeId) TypeId {
+    if ty == COMPTIME_INT { return I32 }
+    if ty == COMPTIME_FLOAT { return F64 }
+    ty
+}
+
+/// `loop { .. }`, converted to `want`.
+pub fn loop_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(body_at) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
+    let label = cx.enter_loop(.Loop, at, want)?
+    let body = cx.block(body_at, statements())
+    let left = cx.leave_loop()?
+    let made = cx.node(left.break_ty ?? NEVER, at, .Loop(Loop { label, body: body? }))?
+    cx.convert(made, want)
+}
+
+/// `while cond { .. }`: a `Loop` of `If(cond, body, else Break)`, converted to `want`.
+pub fn while_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let syn = cx.source().syntax
+    let (Some(cond_at), Some(body_at)) = (syn.child(at, 0), syn.child(at, 1)) else {
+        return cx.error_node(at)
+    }
+    let label = cx.enter_loop(.While, at, Expect.infer())?
+    set_in_condition(cx, true)
+    let cond = cx.value(cond_at, Expect.init(BOOL, Why.rule(.Cond)))
+    set_in_condition(cx, false)
+    let body = cx.block(body_at, statements())
+    _ = cx.leave_loop()?
+    let leave = cx.made(NEVER, .Break(Break { label, value: None }))?
+    let test = cx.made(VOID, .If(If { cond: cond?, then: body?, otherwise: Some(leave) }))?
+    let made = cx.node(VOID, at, .Loop(Loop { label, body: test }))?
+    cx.convert(made, want)
+}
+
+// Marks whether the innermost loop's condition is being checked.
+fn set_in_condition(cx: &mut Cx, value: bool) {
+    if cx.innermost_loop() is Some(frame) { frame.in_condition = value }
+}
+
+// What a loop's body gives: nothing, its last expression a statement.
+fn statements() Expect { Expect.init(VOID, Why.rule(.Tail)) }
+
+/// `for pattern in lo..hi { .. }`, converted to `want`.
+pub fn for_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(parts) = for_parts(cx, at)? else { return cx.error_node(at) }
+    let indexes = match parts.counter {
+        Some(local) => indexes_with(cx, parts.body, local)?,
+        None => false,
+    }
+    let bounds = Bounds {
+        lo: cx.value(parts.lo, Expect.infer())?,
+        hi: cx.value(parts.hi, Expect.infer())?
+    }
+    let (lo, hi, base) = bound_type(cx, bounds, parts.range, indexes)?
+    let inclusive = parts.inclusive
+    let ty = counter_type(cx, lo, hi, base, inclusive)?
+    let label = cx.enter_loop(.For, at, Expect.infer())?
+    let counter = bind_counter(cx, parts.pattern, ty)
+    let body = match counter {
+        Ok(_) => cx.block(parts.body, statements()),
+        Err(stop) => Err(stop),
+    }
+    _ = cx.leave_loop()?
+    let (counter, body) = (counter?, body?)
+    let made = cx.node(VOID, at, .ForRange(ForRange { label, counter, lo, hi, body, inclusive }))?
+    cx.convert(made, want)
+}
+
+// The syntax of a counted loop.
+const ForParts = struct {
+    pattern: Node,
+    /// The `a..b` or `a..=b`, without parentheses.
+    range: Node,
+    lo: Node,
+    hi: Node,
+    inclusive: bool,
+    body: Node,
+    /// What a counter that is a name declares.
+    counter: ?scope.LocalId,
+}
+
+// The parts of the `for` at `at` over a range; `None` for a `for` the parser left incomplete.
+// Every other `for` is part 6's.
+fn for_parts(cx: &Cx, at: Node) Stop!?ForParts {
+    let syn = cx.source().syntax
+    let Some(view) = ForView.from(syn, at) else {
+        return Err(cx.ctx().bug("body: a for that is not one"))
+    }
+    if view.is_inline() { return Err(cx.unimplemented("inline for")) }
+    if view.is_try() { return Err(cx.unimplemented("for try")) }
+    let (Some(pattern), Some(iterable), Some(body)) = (
+        view.pattern(),
+        view.iterable(),
+        view.body(),
+    ) else {
+        return Ok(None)
+    }
+    let range = unparen(cx, iterable)
+    if syn.kind(range) != .Range {
+        return Err(cx.unimplemented("for over arrays, slices and iterators"))
+    }
+    let Some(pair) = PairView.from(syn, range, .Range) else { return Ok(None) }
+    let (Some(lo), Some(hi)) = (pair.left(), pair.right()) else { return Ok(None) }
+    let counter = if syn.kind(pattern) == .Name { cx.declared(pattern) } else { None }
+    Ok(Some(ForParts { pattern, range, lo, hi, inclusive: pair.is_inclusive(), body, counter }))
+}
+
+// The two bounds of a counted loop, checked without an expected type.
+const Bounds = struct {
+    lo: NodeId,
+    hi: NodeId,
+}
+
+// `at` without the parentheses around it.
+fn unparen(cx: &Cx, at: Node) Node {
+    let syn = cx.source().syntax
+    var inner = at
+    while syn.kind(inner) == .Paren { inner = syn.child(inner, 0) ?? return inner }
+    inner
+}
+
+// The bounds converted to the counter's base type, and that type (`ERROR` after a report).
+fn bound_type(@noescape cx: &mut Cx, bounds: Bounds, range: Node, indexes: bool) Stop!(
+    NodeId,
+    NodeId,
+    TypeId,
+) {
+    let a = base_of(cx, cx.tree().ty(bounds.lo))
+    let b = base_of(cx, cx.tree().ty(bounds.hi))
+    if a == ERROR or b == ERROR { return Ok((bounds.lo, bounds.hi, ERROR)) }
+    let base = match (a == COMPTIME_INT, b == COMPTIME_INT) {
+        (true, true) => if indexes { USIZE } else { I32 },
+        (true, false) => b,
+        (false, true) => a,
+        (false, false) => a,
+    }
+    if a != b and a != COMPTIME_INT and b != COMPTIME_INT {
+        report_bound_types(cx, range, a, b)?
+        return Ok((bounds.lo, bounds.hi, ERROR))
+    }
+    if not (cx.pool().type_key(base) is .Int(_)) {
+        report_not_integers(cx, range, if a == COMPTIME_INT { b } else { a })?
+        return Ok((bounds.lo, bounds.hi, ERROR))
+    }
+    let want = Expect.init(base, Why.rule(.Operand))
+    Ok((cx.convert(bounds.lo, want)?, cx.convert(bounds.hi, want)?, base))
+}
+
+// The integer type a bound counts in: a `Range`'s own type.
+fn base_of(cx: &Cx, ty: TypeId) TypeId {
+    if cx.pool().type_key(ty) is .Range(range) { range.of } else { ty }
+}
+
+// T0006: the bounds of a counted loop have two different types.
+fn report_bound_types(@noescape cx: &mut Cx, range: Node, a: TypeId, b: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let first = type_text(cx, alloc, a)?
+    let second = type_text(cx, alloc, b)?
+    let message = text(
+        alloc,
+        fmt("mismatched operand types for `..`: `{}` and `{}`", first, second).to_string(alloc),
+    )
+    let pos = operator_pos(cx, range)
+    var made = diagnostic.Builder.init(
+        cx.scratch(),
+        .InvalidOperandTypes,
+        pos,
+        "operand types differ",
+        message,
+    )
+    made.help("there are no implicit integer conversions; widen with `as`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// T0006: the bounds of a counted loop are no integers.
+fn report_not_integers(@noescape cx: &mut Cx, range: Node, found: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, found)?
+    let message = text(
+        alloc,
+        fmt("the bounds of a `for` range must be integers, found `{}`", shown).to_string(alloc),
+    )
+    let pos = operator_pos(cx, range)
+    var made = diagnostic.Builder.init(
+        cx.scratch(),
+        .InvalidOperandTypes,
+        pos,
+        "not an integer range",
+        message,
+    )
+    made.help(
+        "`for i in a..b` counts over integers; iterate over an array or slice with `for x in xs`",
+    )
+    cx.report(made.finish())
+    Ok()
+}
+
+// Where the `..` or `..=` of a range is.
+fn operator_pos(cx: &Cx, range: Node) Pos {
+    token_pos(cx, range, cx.source().syntax.main_token(range))
+}
+
+/// Where the token `tok` of the node `at` is placed: the token itself, or `at` in an expansion
+/// (whose diagnostics are placed at its call).
+pub fn token_pos(cx: &Cx, at: Node, tok: Tok) Pos {
+    let source = cx.source()
+    if source.site is Some(_) { return cx.pos(at) }
+    let span = source.syntax.token_span(tok)
+    Pos.rel(span.lo.saturating_sub(source.base), span.hi.saturating_sub(source.base))
+}
+
+// The counter's type: `Range(T, lo, hi)` for two constant bounds of a non-empty range, else `T`.
+fn counter_type(
+    @noescape cx: &mut Cx,
+    lo: NodeId,
+    hi: NodeId,
+    base: TypeId,
+    inclusive: bool,
+) Stop!TypeId {
+    if base == ERROR { return Ok(ERROR) }
+    let (Some(low), Some(high)) = (constant_bits(cx, lo), constant_bits(cx, hi)) else {
+        return Ok(base)
+    }
+    let end = if inclusive {
+        if high == i128.MAX { return Ok(base) }
+        high + 1
+    } else {
+        high
+    }
+    if low >= end { return Ok(base) }
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let lo_value = host.pool.intern_value(ctx, host.decls, .Int(IntValue {
+        ty: COMPTIME_INT,
+        bits: low.bit_cast(u128)
+    }))?
+    let hi_value = host.pool.intern_value(ctx, host.decls, .Int(IntValue {
+        ty: COMPTIME_INT,
+        bits: end.bit_cast(u128)
+    }))?
+    host.pool.intern_type(ctx, host.decls, .Range(RangeKey {
+        of: base,
+        lo: lo_value,
+        hi: hi_value
+    }))
+}
+
+// The value of a bound folded to a constant, as a signed number; `None` for any other bound, and
+// for an unsigned value above `i128.MAX`.
+fn constant_bits(cx: &Cx, node: NodeId) ?i128 {
+    let .Const(constant) = cx.tree().node(node) else { return None }
+    let pool = cx.pool()
+    let .Int(value) = pool.value_key(constant.value) else { return None }
+    let .Int(kind) = pool.type_key(value.ty) else { return None }
+    if not kind.signed() and value.bits > i128.MAX as u128 { return None }
+    Some(value.bits.bit_cast(i128))
+}
+
+// The local of the counter that `pattern` binds, of type `ty`: a name, or `_` (a hidden local).
+fn bind_counter(@noescape cx: &mut Cx, pattern: Node, ty: TypeId) Stop!LocalId {
+    let origin = cx.origin(pattern)
+    let syn = cx.source().syntax
+    var local = Local {
+        name: None,
+        ty,
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: .Hidden,
+        mutable: false
+    }
+    match syn.kind(pattern) {
+        .Name => {
+            let Some(index_local) = cx.declared(pattern) else {
+                return Err(cx.ctx().bug("body: a for counter the index did not declare"))
+            }
+            local.name = Some(cx.source().scopes.local(index_local).name)
+            local.kind = .Named
+            let made = cx.local(local)?
+            cx.bind(index_local, .Local(made))?
+            Ok(made)
+        },
+        .Underscore => cx.local(local),
+        .Tuple => {
+            let help =
+                "write a pattern of this value's type, or bind it whole with a name and destructure it afterwards"
+            _ = cx.mismatch_with(
+                pattern,
+                .Text("a tuple pattern"),
+                Expect.init(ty, Why.rule(.Let)),
+                Some(help),
+            )?
+            local.ty = ERROR
+            cx.local(local)
+        },
+        _ => Err(cx.unimplemented("this pattern in a `for` over a range")),
+    }
+}
+
+// Whether the body `body` indexes with the counter `counter`: an index or slice bound that is the
+// counter or arithmetic on it (05:36).  A name bound again inside the body is another local.
+fn indexes_with(cx: &Cx, body: Node, counter: scope.LocalId) Stop!bool {
+    let syn = cx.source().syntax
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(body)?
+    while pending.pop() is Some(next) {
+        if syn.kind(next) == .Index and syn.child(next, 1) is Some(index) {
+            if names_counter(cx, index, counter)? { return Ok(true) }
+        }
+        for child in syn.children(next) { pending.push(child)? }
+    }
+    Ok(false)
+}
+
+// Whether the index expression `at` is the counter or arithmetic on it.
+fn names_counter(cx: &Cx, at: Node, counter: scope.LocalId) Stop!bool {
+    let syn = cx.source().syntax
+    defer var pending = List(Node).init(cx.scratch())
+    pending.push(at)?
+    while pending.pop() is Some(next) {
+        match syn.kind(next) {
+            .Name => if cx.local_of(next) == Some(counter) { return Ok(true) },
+            .Paren | .Binary | .Range | .Neg => {
+                for child in syn.children(next) { pending.push(child)? }
+            },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+/// `break` and `break value`: leaves the innermost loop; `never`, converted to `want`.
+pub fn break_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(frame) = cx.innermost_loop() else { return outside_loop(cx, at, "break") }
+    let (label, kind, wanted, first, in_condition) = (
+        frame.label,
+        frame.kind,
+        frame.want,
+        frame.break_ty,
+        frame.in_condition,
+    )
+    if cx.defer_left_by_jump() is Some(left) {
+        report_jump_out(cx, at, "break", left)?
+        return cx.error_node(at)
+    }
+    if in_condition { return in_while_condition(cx, at, "break") }
+    let value = match cx.source().syntax.child(at, 0) {
+        Some(written) => {
+            if kind != .Loop { return break_value_in(cx, at) }
+            Some(loop_result(cx, written, wanted, first)?)
+        },
+        None => {
+            let expected = wanted.ty ?? first ?? VOID
+            if expected != VOID and expected != ERROR and expected != NEVER and kind == .Loop {
+                report_break_without_value(cx, at, expected)?
+                return cx.error_node(at)
+            }
+            if cx.innermost_loop() is Some(open) and open.break_ty is None {
+                open.break_ty = Some(VOID)
+            }
+            None
+        },
+    }
+    let made = cx.node(NEVER, at, .Break(Break { label, value }))?
+    cx.convert(made, want)
+}
+
+// The value of a `break` out of a `loop`: checked against the loop's expected type, else the
+// first `break`'s, which the first one fixes (a literal taking its default type).
+fn loop_result(@noescape cx: &mut Cx, written: Node, wanted: Expect, first: ?TypeId) Stop!NodeId {
+    let expect = match (wanted.ty, first) {
+        (Some(ty), _) => Expect.init(ty, Why { site: .BreakValue, from: wanted.why.from }),
+        (None, Some(ty)) => Expect.init(ty, Why.rule(.BreakValue)),
+        (None, None) => Expect { ty: None, why: Why.rule(.BreakValue) },
+    }
+    var value = cx.value(written, expect)?
+    if expect.ty is None { value = with_default(cx, value)? }
+    let ty = wanted.ty ?? cx.tree().ty(value)
+    if cx.innermost_loop() is Some(open) and open.break_ty is None { open.break_ty = Some(ty) }
+    Ok(value)
+}
+
+// T0001: a plain `break` out of a `loop` whose value has the type `ty`.
+fn report_break_without_value(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    let shown = type_text(cx, alloc, ty)?
+    let message = text(
+        alloc,
+        fmt("`break` without a value in a `loop` of type `{}`", shown).to_string(alloc),
+    )
+    let label = text(alloc, fmt("expected a value of type `{}`", shown).to_string(alloc))
+    var made = cx.diag(.TypeMismatch, at, label, message)?
+    made.help("give the value to `break`, e.g. `break 0`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// T0812: `break value` in a `while` or a `for`.
+fn break_value_in(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let message = "`break` with a value is only allowed inside `loop`"
+    var made = cx.diag(
+        .BreakValueInWhileOrFor,
+        at,
+        "`while` and `for` loops have type `void`",
+        message,
+    )?
+    made.help("use `loop`")
+    cx.report(made.finish())
+    cx.error_node(at)
+}
+
+/// `continue`: the next round of the innermost loop; `never`, converted to `want`.
+pub fn continue_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(frame) = cx.innermost_loop() else { return outside_loop(cx, at, "continue") }
+    let (label, in_condition) = (frame.label, frame.in_condition)
+    if cx.defer_left_by_jump() is Some(left) {
+        report_jump_out(cx, at, "continue", left)?
+        return cx.error_node(at)
+    }
+    if in_condition { return in_while_condition(cx, at, "continue") }
+    let made = cx.node(NEVER, at, .Continue(label))?
+    cx.convert(made, want)
+}
+
+// T0802: `word` (`break`, `continue`) outside every loop of the body.
+fn outside_loop(@noescape cx: &mut Cx, at: Node, comptime word: []u8) Stop!NodeId {
+    let alloc = cx.scratch()
+    let message = text(alloc, fmt("`{}` outside of a loop", word).to_string(alloc))
+    let help = text(
+        alloc,
+        fmt(
+            "put the `{}` inside a `while`, `for` or `loop` body, or write `return` to leave the function",
+            word,
+        ).to_string(alloc),
+    )
+    var made = cx.diag(.BreakOutsideLoop, at, "not inside a loop", message)?
+    made.help(help)
+    cx.report(made.finish())
+    cx.error_node(at)
+}
+
+// T0805: `word` in the condition of a `while`, which is evaluated outside its body.
+fn in_while_condition(@noescape cx: &mut Cx, at: Node, comptime word: []u8) Stop!NodeId {
+    let alloc = cx.scratch()
+    let message = text(alloc, fmt("`{}` in the condition of a `while` loop", word).to_string(alloc))
+    var made = cx.diag(.BreakInWhileCondition, at, "in the `while` condition", message)?
+    made.help(
+        "the condition is evaluated outside the loop body, so it would leave the enclosing loop, not this `while`; test inside a `loop` instead: `let c = cond ?? break`, then `if not c { break }`",
+    )
+    cx.report(made.finish())
+    cx.error_node(at)
+}
+
+// The text of a formatted message, in `alloc`.
+fn text(alloc: Allocator, built: FormatError!String) []u8 { message_of(alloc, built) }
+
+// `ty` as a diagnostic writes it, in `alloc`.
+fn type_text(@noescape cx: &mut Cx, alloc: Allocator, ty: TypeId) Stop![]u8 {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    cx.write_type(&mut out, ty)?
+    Ok(out.leak())
+}

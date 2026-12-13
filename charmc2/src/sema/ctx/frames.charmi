@@ -1,11 +1,14 @@
 // sema.ctx.frames: what a name of the body means, and the bodies and loops being checked.
 //
 // Exports, each imported by name (`import sema.ctx.frames.Binding`): `Binding`, `ResultForm`,
-// `BodyFrame`, `LoopKind`, `LoopFrame`, `Frames`.
+// `BodyFrame`, `LoopKind`, `LoopFrame`, `DeferForm`, `DeferFrame`, `Frames`.
 //
-// A check walks one declaration's code and, nested in it, the bodies of its closure literals and
-// its loops.  `Frames` keeps both stacks: a loop belongs to the body it was entered in, so a
-// `break` inside a closure never reaches a loop around the closure.
+// A check walks one declaration's code and, nested in it, the bodies of its closure literals, its
+// loops and the code of its `defer`s.  `Frames` keeps the three stacks: a loop or a `defer`
+// belongs to the body it was entered in, so a `break` inside a closure never reaches a loop around
+// the closure.  A `defer`'s code runs while its scope is left and may not leave it (T0803): a jump
+// out of it is one whose target was entered before the `defer` (Zig's AstGen keeps a defer scope
+// in its scope chain that a `break` or `return` may not cross, the same rule).
 
 import base.stop.Stop
 import sema.ctx.expect.Expect
@@ -48,12 +51,10 @@ pub const BodyFrame = struct {
     pub closure: ?TypeId,
     /// `unsafe` blocks around the code being checked, in this body.
     pub unsafe_depth: u32,
-    /// `defer` bodies around the code being checked, in this body (T0803).
-    pub defer_depth: u32,
 
-    /// A body with no `unsafe` or `defer` around it yet.
+    /// A body with no `unsafe` around it yet.
     pub fn init(result: Expect, form: ResultForm, closure: ?TypeId) BodyFrame {
-        BodyFrame { result, form, closure, unsafe_depth: 0, defer_depth: 0 }
+        BodyFrame { result, form, closure, unsafe_depth: 0 }
     }
 }
 
@@ -82,21 +83,46 @@ pub const LoopFrame = struct {
     body: u32,
 }
 
-/// The body and loop stacks of one check.
+/// How a `defer` or `errdefer` gives its code.
+pub const DeferForm = enum(u8) {
+    /// `defer { .. }`.
+    Block,
+    /// `defer f(x)`, `errdefer x.close()`, `defer _ = f(x)`: one call.
+    Call,
+}
+
+/// The code of a `defer` or `errdefer` being checked.
+pub const DeferFrame = struct {
+    /// The `defer` or `errdefer` statement.
+    pub at: Node,
+    pub form: DeferForm,
+    // The depth of the body frame it was entered in.
+    body: u32,
+    // How many loops were open when it was entered: a jump to one of those leaves the `defer`.
+    loops: u32,
+}
+
+/// The body, loop and `defer` stacks of one check.
 pub const Frames = linear struct {
     bodies: List(BodyFrame),
     loops: List(LoopFrame),
+    defers: List(DeferFrame),
 
     /// Empty stacks whose memory is `alloc`.
     pub fn init(alloc: Allocator) Frames {
-        Frames { bodies: List(BodyFrame).init(alloc), loops: List(LoopFrame).init(alloc) }
+        Frames {
+            bodies: List(BodyFrame).init(alloc),
+            loops: List(LoopFrame).init(alloc),
+            defers: List(DeferFrame).init(alloc),
+        }
     }
 
     /// Frees the stacks.
     pub fn deinit(self: Frames) void {
-        let Frames { bodies, loops } = self
+        let Frames { bodies, loops, defers } = self
         bodies.deinit()
         loops.deinit()
+        defers.deinit()
     }
 
     /// Enters a body.
@@ -104,9 +130,10 @@ pub const Frames = linear struct {
         Ok(self.bodies.push(frame)?)
     }
 
-    /// Leaves the innermost body; its loops must have been left.
+    /// Leaves the innermost body; its loops and `defer`s must have been left.
     pub fn leave_body(self: &mut Frames) ?BodyFrame {
         if self.loops.last() is Some(top) and top.body == self.depth() { return None }
+        if self.defers.last() is Some(top) and top.body == self.depth() { return None }
         self.bodies.pop()
     }
 
@@ -145,6 +172,33 @@ pub const Frames = linear struct {
         let top = self.loops.last_mut() ?? return None
         if top.body == depth { Some(top) } else { None }
     }
+
+    /// Enters the code of a `defer` or `errdefer` of the innermost body.
+    pub fn enter_defer(self: &mut Frames, at: Node, form: DeferForm) Stop!void {
+        let frame = DeferFrame {
+            at,
+            form,
+            body: self.depth(),
+            loops: self.loops.len().truncate(u32)
+        }
+        Ok(self.defers.push(frame)?)
+    }
+
+    /// Leaves the innermost `defer`.
+    pub fn leave_defer(self: &mut Frames) ?DeferFrame { self.defers.pop() }
+
+    /// The innermost `defer` of the innermost body, which a `return` or a `?` here would leave.
+    pub fn innermost_defer(self: &Frames) ?DeferFrame {
+        let top = *(self.defers.last() ?? return None)
+        if top.body == self.depth() { Some(top) } else { None }
+    }
+
+    /// The `defer` that a `break` or `continue` of the innermost loop would leave: the innermost
+    /// one of this body when no loop was entered since it.
+    pub fn defer_left_by_jump(self: &Frames) ?DeferFrame {
+        let top = self.innermost_defer()?
+        if top.loops == self.loops.len().truncate(u32) { Some(top) } else { None }
+    }
 }
 
 test "a loop belongs to the body it was entered in" (alloc: Allocator) {
@@ -162,4 +216,23 @@ test "a loop belongs to the body it was entered in" (alloc: Allocator) {
     expect found.kind == .While and found.break_ty is None
     expect frames.leave_loop() is Some(_) and frames.leave_body() is Some(_)
     testing.expect_eq(0u32, frames.depth())?
+}
+
+test "a jump leaves a defer when its loop was entered before the defer" (alloc: Allocator) {
+    var frames = Frames.init(alloc)
+    defer frames.deinit()
+    frames.enter_body(BodyFrame.init(Expect.infer(), .Plain, None))?
+    expect frames.innermost_defer() is None
+    frames.enter_loop(LabelId.MIN, .Loop, Node.MIN, Expect.infer())?
+    frames.enter_defer(Node.MIN, .Block)?
+    expect frames.innermost_defer() is Some(_) and frames.defer_left_by_jump() is Some(_)
+    expect frames.leave_body() is None
+    frames.enter_loop(LabelId.MIN, .While, Node.MIN, Expect.infer())?
+    expect frames.defer_left_by_jump() is None
+    frames.enter_body(BodyFrame.init(Expect.infer(), .Plain, None))?
+    expect frames.innermost_defer() is None
+    expect frames.leave_body() is Some(_) and frames.leave_loop() is Some(_)
+    let Some(left) = frames.leave_defer() else { return Err(testing.fail("no defer")) }
+    expect left.form == .Block and frames.innermost_defer() is None
+    expect frames.leave_loop() is Some(_) and frames.leave_body() is Some(_)
 }
