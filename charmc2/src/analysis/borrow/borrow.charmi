@@ -255,8 +255,11 @@
 // a function with a counted cell or a promise (`check_changes`).  An access can meet only the
 // loans of places of its own local (`Loans.of_local`): for a local nothing borrows it costs
 // nothing, else one scan of the fact (O(n)); the loans in use (`Alive`, O(n + loans)) are worked
-// out only where such a loan is held, or where a call activates a two-phase borrow.  Memory: B
-// facts of at most n pairs.
+// out only where such a loan is held, or where a call activates a two-phase borrow.  The live
+// locals are one set per block stepped along the walk (`Lives`): one backward replay of the
+// liveness solution records the locals each instruction changes, comparing the sets around it
+// (O(L / 64) words for L locals), so a block of I instructions costs I transfers, I comparisons
+// and memory for its changes, never a set per instruction.  Memory: B facts of at most n pairs.
 //
 // Measured on the development host (`charmc test --json`, 2026-12-13): the scale test (1,000
 // loans over 10,000 instructions, once ending soon and once all held to the end), both functions
@@ -292,9 +295,9 @@ import analysis.flow.solve.solve
 import base.bitset.BitSet
 import base.ctx.Ctx
 import base.stop.Stop
+import base.stop.fatal_bug
 import cir.func.Function
 import cir.ids.BlockId
-import cir.ids.InstId
 import cir.ids.PlaceId
 import cir.side.Defers
 import cir.types.Types
@@ -429,8 +432,9 @@ fn escapes(comptime E: BorrowEnv, scope: &Scope, pass: &mut Pass, problem: &Hold
 }
 
 // Checks one block: each instruction with the fact and live locals around it, then its
-// terminator.  The block's input is replayed in place, one transfer per instruction; the fact
-// before an instruction is copied only for the checks that compare it with the one after.
+// terminator.  The block's input is replayed in place, one transfer per instruction, and the live
+// locals are stepped along with it; the fact before an instruction is copied only for the checks
+// that compare it with the one after.
 fn walk_block(
     comptime E: BorrowEnv,
     scope: &Scope,
@@ -441,47 +445,47 @@ fn walk_block(
     block: BlockId,
 ) Stop!void {
     let alloc = scope.ctx.alloc()
-    defer var insts = List(InstId).init(alloc)
-    for id in scope.function.block_insts(block).iter() { insts.push(id)? }
-    defer var lives = Lives.of(alloc, scope.function, flow, block, insts.as_slice())?
+    defer var lives = Lives.of(alloc, scope.function, flow, block)?
     defer var fact = solution.input(block).clone(alloc)?
     let watching = scope.watches_changes()
     defer var before = Fact.empty(alloc)
-    for (k, id) in insts.as_slice().enumerate() {
+    for id in scope.function.block_insts(block).iter() {
         let inst = scope.function.inst(id)
         let checked = not scope.setup.skipped.contains(id.raw() as usize)
         if checked {
-            let live = lives.at(k) ?? return Err(scope.ctx.bug("borrow: a point outside its block"))
-            check_before(scope, pass, id, &inst, &fact, live)?
+            check_before(scope, pass, id, &inst, &fact, lives.now())?
             if watching { before.assign(&fact)? }
         }
         apply_inst(Fact, Holds(E), problem, &mut fact, id, &inst)?
+        lives.step()
         if checked {
-            let live = lives.at(k + 1)
-                ?? return Err(scope.ctx.bug("borrow: a point outside its block"))
-            check_after(scope, pass, id, &inst, &fact, live)?
+            check_after(scope, pass, id, &inst, &fact, lives.now())?
             if watching { check_changes(scope, pass, id, &inst, &before, &fact)? }
         }
     }
-    let live = lives.at(insts.len())
-        ?? return Err(scope.ctx.bug("borrow: a point outside its block"))
-    check_term(scope, pass, block, &fact, live)
+    check_term(scope, pass, block, &fact, lives.now())
 }
 
-// The live locals at each point of one block: before each instruction, before the terminator,
-// and after it.
+// The live locals of one block, stepped forward along the walk: the set at the current point
+// (before instruction k, then before the terminator), and the locals whose liveness changes at
+// each instruction, recorded by one backward replay of the liveness solution.  Liveness is a
+// backward problem, so a forward walk cannot replay it; the changes are a handful of locals per
+// instruction, where a set per point would cost the block's length times the function's locals.
 const Lives = linear struct {
-    sets: List(BitSet),
+    // The live locals at the current point.
+    live: BitSet,
+    // The current point: before instruction `point` of the block.
+    point: u32,
+    // The block's instruction count: the point before the terminator.
+    count: u32,
+    // The locals that change at each instruction, last instruction first.
+    changes: List(u32),
+    // Where the changes of each instruction start in `changes`, last instruction first, and
+    // then the end of the last one's.
+    starts: List(u32),
 
-    fn of(
-        alloc: Allocator,
-        function: &Function,
-        flow: &FnFlow,
-        block: BlockId,
-        insts: []InstId,
-    ) Stop!Lives {
-        var lives = Lives { sets: List(BitSet).init(alloc) }
-        errdefer lives.deinit()
+    // The live locals before the first instruction of `block`, and the changes after it.
+    fn of(alloc: Allocator, function: &Function, flow: &FnFlow, block: BlockId) Stop!Lives {
         var problem = LiveProblem.init(
             alloc,
             LiveLocals.init(alloc, flow.paths(), function),
@@ -496,35 +500,73 @@ const Lives = linear struct {
             block,
         )?
         defer cursor.deinit()
-        // Collected last to first, then reversed.
-        lives.push(cursor.after_terminator()?.clone(alloc)?)?
-        lives.push(cursor.before_terminator()?.clone(alloc)?)?
+        let insts = function.block_insts(block)
+        var lives = Lives {
+            live: cursor.before_terminator()?.clone(alloc)?,
+            point: 0,
+            count: insts.len,
+            changes: List(u32).init(alloc),
+            starts: List(u32).init(alloc),
+        }
+        errdefer lives.deinit()
+        lives.starts.push(0)?
+        defer var scratch = BitSet.init(alloc, lives.live.universe())?
         var k = insts.len
         while k > 0 {
             k -= 1
-            let id = *(insts.get(k) ?? break)
-            lives.push(cursor.before(id)?.clone(alloc)?)?
+            let id = insts.get(k) ?? fatal_bug("borrow: a block shorter than its count")
+            let earlier = cursor.before(id)?
+            lives.note_changes(&mut scratch, earlier)?
+            _ = lives.live.assign(earlier)
         }
-        lives.sets.reverse()
         Ok(lives)
     }
 
     fn deinit(self: Lives) void {
-        let Lives { sets } = self
-        sets.drain_into(fn (set: BitSet) void { set.deinit() })
+        let Lives { live, point: _, count: _, changes, starts } = self
+        live.deinit()
+        changes.deinit()
+        starts.deinit()
     }
 
-    fn push(self: &mut Lives, set: BitSet) Stop!void {
-        if self.sets.try_push(set) is Err((e, back)) {
-            back.deinit()
-            return Err(e)
-        }
+    // Records the locals in which `earlier`, the set before an instruction, and `self.live`, the
+    // set after it, differ.
+    fn note_changes(self: &mut Lives, scratch: &mut BitSet, earlier: &BitSet) Stop!void {
+        _ = scratch.assign(earlier)
+        _ = scratch.subtract(&self.live)
+        var born = scratch.iter()
+        while born.next() is Some(local) { self.changes.push(local.truncate(u32))? }
+        _ = scratch.assign(&self.live)
+        _ = scratch.subtract(earlier)
+        var dies = scratch.iter()
+        while dies.next() is Some(local) { self.changes.push(local.truncate(u32))? }
+        self.starts.push(self.changes.len().truncate(u32))?
         Ok()
     }
 
-    // The live locals at point `k`: before instruction `k`, or before the terminator when `k`
-    // is the number of instructions.
-    fn at(self: &Lives, k: usize) ?&BitSet { self.sets.get(k) }
+    // Where entry `entry` of `changes` starts.
+    fn start(self: &Lives, entry: usize) usize {
+        *(self.starts.get(entry)
+            ?? fatal_bug("borrow: an instruction without its changes")) as usize
+    }
+
+    // The live locals at the current point.
+    fn now(self: &Lives) &BitSet { &self.live }
+
+    // Moves past the current instruction.
+    fn step(self: &mut Lives) void {
+        if self.point >= self.count { fatal_bug("borrow: a step past the block's terminator") }
+        // The changes of instruction `point` are entry `count - 1 - point`, last first.
+        let entry = (self.count - 1 - self.point) as usize
+        let first = self.start(entry)
+        let changed = self.changes.as_slice().slice(first, self.start(entry + 1))
+            ?? fatal_bug("borrow: the changes of an instruction out of order")
+        for local in changed {
+            let at = local as usize
+            if not self.live.remove(at) { _ = self.live.insert(at) }
+        }
+        self.point += 1
+    }
 }
 
 // What the messages need to know about every local's uses.
