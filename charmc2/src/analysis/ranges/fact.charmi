@@ -1,0 +1,584 @@
+// analysis.ranges.fact: what the range analysis knows at one point of a function, and its lattice.
+//
+// Exports, each imported by name (`import analysis.ranges.fact.Fact`): `Fact`, `Bound`, `Diff`,
+// `Side`, `Test`, `Cond`, `ROW_MAX`, `WIDEN_STEPS`.
+//
+// A fact is `reached`, and three lists sorted by term: intervals narrower than their term's type
+// (5.2 "each integer value has an interval"), differences `x - y <= c` (5.2 "the analysis keeps
+// the difference of two values"), and per `bool` term what holds when it is true and when it is
+// false.  Its size is what is known, not the number of terms.
+//
+// An interval may be EMPTY: the payload of a variant the value was not built as, or the result of
+// an operation that always traps.  EMPTY is kept apart from contradiction: it makes no point
+// unreachable, every obligation on it is proven, and a join takes the other side.  A
+// contradiction (a refinement or a difference that leaves a term no value) makes the fact
+// unreached: the point is not reached on that path (5.2 "code the analysis finds unreachable").
+//
+// Differences are kept closed under one addition: adding `x - y <= c` adds `w - y`, `x - z` and
+// `w - z` for every `w - x` and `y - z` kept, and tightens the intervals of the terms involved
+// (`hi(x) <= hi(y) + c`, `lo(y) >= lo(x) - c`).  A difference that the intervals already imply
+// is not kept.  A term takes part in at most `ROW_MAX` differences on each side.
+//
+// Join: the hull of intervals (a term absent on one side has its type's interval there);
+// differences `x - y <= max(c1, c2)`, a side without the pair giving `hi(x) - lo(y)` of its
+// intervals, kept when the joined intervals do not imply it; a `bool` keeps a test both sides
+// agree on, `never` being the identity.  Widen: the join, then each interval bound that moved
+// goes to the next threshold beyond it (a constant the function compares with, or its
+// neighbours), or to the type's bound once a fact was widened `WIDEN_STEPS` times; a difference
+// whose bound grew is dropped.
+
+import analysis.ranges.num.Interval
+import analysis.ranges.num.Num
+import analysis.ranges.terms.TermId
+import analysis.ranges.terms.Terms
+import base.id.Run
+import base.stop.Stop
+import cir.inst.BinaryOp
+import std.collections.Search
+import std.mem
+import std.mem.Order
+
+/// The most differences one term takes part in on each side.
+pub const ROW_MAX: usize = 8
+/// How many widenings of one fact move its bounds to thresholds before they go to the type's.
+pub const WIDEN_STEPS: u32 = 8
+
+/// An interval a fact keeps for a term.
+pub const Bound = struct {
+    pub term: TermId,
+    pub ival: Interval,
+}
+
+/// `x - y <= c`.
+pub const Diff = struct {
+    pub x: TermId,
+    pub y: TermId,
+    pub c: Num,
+}
+
+/// One side of a comparison a `bool` remembers.
+pub const Side = enum {
+    Term(TermId),
+    Value(Num),
+
+    /// True when the two are the same side.
+    pub fn same(self: Side, other: Side) bool {
+        match (self, other) {
+            (.Term(a), .Term(b)) => a == b,
+            (.Value(a), .Value(b)) => a.eq(b),
+            _ => false,
+        }
+    }
+}
+
+/// What holds when a `bool` has one of its values.
+pub const Test = enum {
+    /// Nothing known.
+    Nothing,
+    /// The value is never taken: the branch on it is not.
+    Never,
+    /// `lhs op rhs` held, `op` a comparison.
+    Cmp(BinaryOp, Side, Side),
+
+    /// True when the two are the same test.
+    pub fn same(self: Test, other: Test) bool {
+        match (self, other) {
+            (.Nothing, .Nothing) | (.Never, .Never) => true,
+            (.Cmp(o1, l1, r1), .Cmp(o2, l2, r2)) => o1 == o2 and l1.same(l2) and r1.same(r2),
+            _ => false,
+        }
+    }
+
+    /// The test that holds on both of two paths.
+    pub fn join(self: Test, other: Test) Test {
+        if self is .Never { return other }
+        if other is .Never { return self }
+        if self.same(other) { self } else { Test.Nothing }
+    }
+
+    /// True when the test names a term of `run`.
+    pub fn mentions(self: Test, run: Run(TermId)) bool {
+        let .Cmp(_, lhs, rhs) = self else { return false }
+        side_in(lhs, run) or side_in(rhs, run)
+    }
+}
+
+fn side_in(side: Side, run: Run(TermId)) bool {
+    if side is .Term(t) { return run.contains(t) }
+    false
+}
+
+/// What a `bool` term tells when it is true and when it is false.
+pub const Cond = struct {
+    pub term: TermId,
+    pub on_true: Test,
+    pub on_false: Test,
+}
+
+/// What is known at one point.
+pub const Fact = linear struct {
+    pub reached: bool,
+    // How often this fact was widened (a block's input).
+    widened: u32,
+    ivals: List(Bound),
+    diffs: List(Diff),
+    conds: List(Cond),
+
+    /// The fact of a point no path reaches.
+    pub fn unreached(alloc: Allocator) Fact {
+        Fact {
+            reached: false,
+            widened: 0,
+            ivals: List(Bound).init(alloc),
+            diffs: List(Diff).init(alloc),
+            conds: List(Cond).init(alloc),
+        }
+    }
+
+    /// The fact of the entry: reached, nothing known beyond the types.
+    pub fn entry(alloc: Allocator) Fact {
+        var fact = Fact.unreached(alloc)
+        fact.reached = true
+        fact
+    }
+
+    /// Frees the lists.
+    pub fn deinit(self: Fact) void {
+        let Fact { reached: _, widened: _, ivals, diffs, conds } = self
+        ivals.deinit()
+        diffs.deinit()
+        conds.deinit()
+    }
+
+    /// A copy.
+    pub fn clone(self: &Fact) Stop!Fact {
+        var copy = Fact.unreached(self.ivals.alloc)
+        errdefer copy.deinit()
+        copy.assign(self)?
+        Ok(copy)
+    }
+
+    /// Makes this fact equal to `other`.
+    pub fn assign(self: &mut Fact, other: &Fact) Stop!void {
+        self.reached = other.reached
+        self.widened = other.widened
+        self.ivals.clear()
+        self.ivals.extend_from_slice(other.ivals.as_slice())?
+        self.diffs.clear()
+        self.diffs.extend_from_slice(other.diffs.as_slice())?
+        self.conds.clear()
+        self.conds.extend_from_slice(other.conds.as_slice())?
+        Ok()
+    }
+
+    /// Makes the point unreached: a contradiction was found.
+    pub fn contradict(self: &mut Fact) {
+        self.reached = false
+        self.ivals.clear()
+        self.diffs.clear()
+        self.conds.clear()
+    }
+
+    /// True when the two facts know the same.
+    pub fn same(self: &Fact, other: &Fact) bool {
+        if self.reached != other.reached { return false }
+        if self.ivals.len() != other.ivals.len() or self.diffs.len() != other.diffs.len() {
+            return false
+        }
+        if self.conds.len() != other.conds.len() { return false }
+        for (index, a) in self.ivals.as_slice().enumerate() {
+            let b = other.ivals.get(index) ?? return false
+            if a.term != b.term or not a.ival.eq(&b.ival) { return false }
+        }
+        for (index, a) in self.diffs.as_slice().enumerate() {
+            let b = other.diffs.get(index) ?? return false
+            if a.x != b.x or a.y != b.y or not a.c.eq(b.c) { return false }
+        }
+        for (index, a) in self.conds.as_slice().enumerate() {
+            let b = other.conds.get(index) ?? return false
+            if a.term != b.term or
+                not a.on_true.same(b.on_true) or
+                not a.on_false.same(b.on_false) {
+                return false
+            }
+        }
+        true
+    }
+
+    // ---- intervals
+
+    /// The interval of term `t`.
+    pub fn interval(self: &Fact, terms: &Terms, t: TermId) Interval {
+        if self.find_ival(t) is .Found(index) {
+            if self.ivals.get(index) is Some(bound) { return bound.ival }
+        }
+        terms.range(t)
+    }
+
+    /// Sets the interval of term `t` to `ival` cut to its type: after the term was written.
+    pub fn set_interval(self: &mut Fact, terms: &Terms, t: TermId, ival: Interval) Stop!void {
+        self.store(terms, t, ival.meet(&terms.range(t)))
+    }
+
+    /// Narrows the interval of term `t` by `ival`, and those of the terms it has differences with;
+    /// a term left with no value is a contradiction.
+    pub fn narrow(self: &mut Fact, terms: &Terms, t: TermId, ival: Interval) Stop!void {
+        if not self.reached { return Ok() }
+        let old = self.interval(terms, t)
+        if old.is_empty() { return Ok() }
+        let new = old.meet(&ival)
+        if new.is_empty() {
+            self.contradict()
+            return Ok()
+        }
+        if new.eq(&old) { return Ok() }
+        self.store(terms, t, new)?
+        self.spread(terms, t)
+    }
+
+    // The bounds of `t`'s interval carried one step along its differences.
+    fn spread(self: &mut Fact, terms: &Terms, t: TermId) Stop!void {
+        let own = self.interval(terms, t)
+        for index in 0..self.diffs.len() {
+            let d = *(self.diffs.get(index) ?? break)
+            if d.x == t {
+                let ival = Interval.init(own.lo.sub(d.c), Num.POS_INF)
+                self.narrow_one(terms, d.y, ival)?
+            } else if d.y == t {
+                let ival = Interval.init(Num.NEG_INF, own.hi.add(d.c))
+                self.narrow_one(terms, d.x, ival)?
+            }
+            if not self.reached { return Ok() }
+        }
+        Ok()
+    }
+
+    // Narrows one interval without spreading further.
+    fn narrow_one(self: &mut Fact, terms: &Terms, t: TermId, ival: Interval) Stop!void {
+        let old = self.interval(terms, t)
+        if old.is_empty() { return Ok() }
+        let new = old.meet(&ival)
+        if new.is_empty() {
+            self.contradict()
+            return Ok()
+        }
+        if not new.eq(&old) { self.store(terms, t, new)? }
+        Ok()
+    }
+
+    // Keeps `ival` for `t`: dropped when it is the type's interval.
+    fn store(self: &mut Fact, terms: &Terms, t: TermId, ival: Interval) Stop!void {
+        let keep = not ival.eq(&terms.range(t))
+        match self.find_ival(t) {
+            .Found(index) => {
+                if keep {
+                    if self.ivals.get_mut(index) is Some(bound) { bound.ival = ival }
+                } else {
+                    _ = self.ivals.remove(index)
+                }
+            },
+            .Insert(index) => if keep {
+                insert_at(&mut self.ivals, index, Bound { term: t, ival })?
+            },
+        }
+        Ok()
+    }
+
+    fn find_ival(self: &Fact, t: TermId) Search {
+        self.ivals.binary_search_by(fn |t| (b) { order(b.term.raw(), t.raw()) })
+    }
+
+    // ---- differences
+
+    /// The bound kept for `x - y`, when one is kept.
+    pub fn kept(self: &Fact, x: TermId, y: TermId) ?Num {
+        if self.find_diff(x, y) is .Found(index) {
+            if self.diffs.get(index) is Some(d) { return Some(d.c) }
+        }
+        None
+    }
+
+    /// Appends the differences kept that name term `t`.
+    pub fn diffs_of(self: &Fact, t: TermId, out: &mut List(Diff)) Stop!void {
+        for d in self.diffs.as_slice() { if d.x == t or d.y == t { out.push(d)? } }
+        Ok()
+    }
+
+    /// The best bound known for `x - y`: the kept one, or what the intervals give.
+    pub fn diff_bound(self: &Fact, terms: &Terms, x: TermId, y: TermId) Num {
+        if x == y { return Num.ZERO }
+        let implied = self.interval(terms, x).hi.sub(self.interval(terms, y).lo)
+        if self.kept(x, y) is Some(c) { return c.min(implied) }
+        implied
+    }
+
+    /// Adds `x - y <= c` and what follows from it by one addition with the differences kept.
+    pub fn add_diff(self: &mut Fact, terms: &Terms, x: TermId, y: TermId, c: Num) Stop!void {
+        if not self.reached or c.is_inf() { return Ok() }
+        if x == y {
+            if c.is_neg() { self.contradict() }
+            return Ok()
+        }
+        if self.interval(terms, x).is_empty() or self.interval(terms, y).is_empty() { return Ok() }
+        defer var into_x = List(Diff).init(self.diffs.alloc)
+        defer var from_y = List(Diff).init(self.diffs.alloc)
+        for d in self.diffs.as_slice() {
+            if d.y == x and d.x != y { into_x.push(d)? }
+            if d.x == y and d.y != x { from_y.push(d)? }
+        }
+        self.add_one(terms, x, y, c)?
+        for w in into_x.as_slice() { self.add_one(terms, w.x, y, w.c.add(c))? }
+        for z in from_y.as_slice() { self.add_one(terms, x, z.y, c.add(z.c))? }
+        for w in into_x.as_slice() {
+            for z in from_y.as_slice() { self.add_one(terms, w.x, z.y, w.c.add(c).add(z.c))? }
+        }
+        Ok()
+    }
+
+    // Adds one difference, tightening the two intervals; no closure.
+    fn add_one(self: &mut Fact, terms: &Terms, x: TermId, y: TermId, c: Num) Stop!void {
+        if not self.reached or c.is_inf() { return Ok() }
+        if x == y {
+            if c.is_neg() { self.contradict() }
+            return Ok()
+        }
+        let ix = self.interval(terms, x)
+        let iy = self.interval(terms, y)
+        if ix.is_empty() or iy.is_empty() { return Ok() }
+        self.narrow_one(terms, x, Interval.init(Num.NEG_INF, iy.hi.add(c)))?
+        self.narrow_one(terms, y, Interval.init(ix.lo.sub(c), Num.POS_INF))?
+        if not self.reached { return Ok() }
+        let implied = self.interval(terms, x).hi.sub(self.interval(terms, y).lo)
+        if implied.le(c) { return Ok() }
+        match self.find_diff(x, y) {
+            .Found(index) => if self.diffs.get_mut(index) is Some(d) { d.c = d.c.min(c) },
+            .Insert(index) => {
+                if self.row_full(x, y) { return Ok() }
+                insert_at(&mut self.diffs, index, Diff { x, y, c })?
+            },
+        }
+        Ok()
+    }
+
+    // True when `x` or `y` already takes part in `ROW_MAX` differences on that side.
+    fn row_full(self: &Fact, x: TermId, y: TermId) bool {
+        var left: usize = 0
+        var right: usize = 0
+        for d in self.diffs.as_slice() {
+            if d.x == x { left += 1 }
+            if d.y == y { right += 1 }
+        }
+        left >= ROW_MAX or right >= ROW_MAX
+    }
+
+    fn find_diff(self: &Fact, x: TermId, y: TermId) Search {
+        self.diffs.binary_search_by(fn |x, y| (d) {
+            if d.x != x { order(d.x.raw(), x.raw()) } else { order(d.y.raw(), y.raw()) }
+        })
+    }
+
+    // ---- conditions
+
+    /// What the `bool` term `t` tells.
+    pub fn cond(self: &Fact, t: TermId) ?Cond {
+        if self.find_cond(t) is .Found(index) {
+            if self.conds.get(index) is Some(c) { return Some(*c) }
+        }
+        None
+    }
+
+    /// Records what the `bool` term `t` tells.
+    pub fn set_cond(self: &mut Fact, t: TermId, on_true: Test, on_false: Test) Stop!void {
+        let known = not (on_true is .Nothing and on_false is .Nothing)
+        match self.find_cond(t) {
+            .Found(index) => {
+                if known {
+                    if self.conds.get_mut(index) is Some(c) {
+                        c.on_true = on_true
+                        c.on_false = on_false
+                    }
+                } else {
+                    _ = self.conds.remove(index)
+                }
+            },
+            .Insert(index) => if known {
+                insert_at(&mut self.conds, index, Cond { term: t, on_true, on_false })?
+            },
+        }
+        Ok()
+    }
+
+    fn find_cond(self: &Fact, t: TermId) Search {
+        self.conds.binary_search_by(fn |t| (c) { order(c.term.raw(), t.raw()) })
+    }
+
+    // ---- forgetting
+
+    /// Forgets everything about the terms of `run`: their intervals, their differences, and the
+    /// tests that name them.
+    pub fn forget(self: &mut Fact, run: Run(TermId)) {
+        if run.is_empty() { return }
+        keep_if(Bound, &mut self.ivals, fn |run| (b: &Bound) bool { not run.contains(b.term) })
+        keep_if(Diff, &mut self.diffs, fn |run| (d: &Diff) bool {
+            not run.contains(d.x) and not run.contains(d.y)
+        })
+        keep_if(Cond, &mut self.conds, fn |run| (c: &Cond) bool {
+            not run.contains(c.term) and
+                not c.on_true.mentions(run) and
+                not c.on_false.mentions(run)
+        })
+    }
+
+    // ---- the lattice
+
+    /// Joins `other` into `self`; true when `self` changed.
+    pub fn join(self: &mut Fact, terms: &Terms, other: &Fact) Stop!bool {
+        if not other.reached { return Ok(false) }
+        if not self.reached {
+            let widened = self.widened
+            self.assign(other)?
+            self.widened = widened
+            return Ok(true)
+        }
+        var joined = Fact.entry(self.ivals.alloc)
+        errdefer joined.deinit()
+        joined.widened = self.widened
+        joined.join_intervals(terms, self, other)?
+        joined.join_diffs(terms, self, other)?
+        joined.join_conds(self, other)?
+        let changed = not joined.same(self)
+        let old = mem.replace(Fact, self, joined)
+        old.deinit()
+        Ok(changed)
+    }
+
+    fn join_intervals(self: &mut Fact, terms: &Terms, a: &Fact, b: &Fact) Stop!void {
+        for bound in a.ivals.as_slice() {
+            let other = b.interval(terms, bound.term)
+            self.store(terms, bound.term, bound.ival.hull(&other))?
+        }
+        for bound in b.ivals.as_slice() {
+            if a.find_ival(bound.term) is .Found(_) { continue }
+            let other = a.interval(terms, bound.term)
+            self.store(terms, bound.term, bound.ival.hull(&other))?
+        }
+        Ok()
+    }
+
+    fn join_diffs(self: &mut Fact, terms: &Terms, a: &Fact, b: &Fact) Stop!void {
+        for d in a.diffs.as_slice() { self.join_pair(terms, a, b, d.x, d.y)? }
+        for d in b.diffs.as_slice() {
+            if a.find_diff(d.x, d.y) is .Found(_) { continue }
+            self.join_pair(terms, a, b, d.x, d.y)?
+        }
+        Ok()
+    }
+
+    // Keeps `x - y <= max` of the two sides' bounds, when the joined intervals do not imply it.
+    fn join_pair(
+        self: &mut Fact,
+        terms: &Terms,
+        a: &Fact,
+        b: &Fact,
+        x: TermId,
+        y: TermId,
+    ) Stop!void {
+        let c = a.diff_bound(terms, x, y).max(b.diff_bound(terms, x, y))
+        let implied = self.interval(terms, x).hi.sub(self.interval(terms, y).lo)
+        if implied.le(c) or c.is_inf() { return Ok() }
+        match self.find_diff(x, y) {
+            .Found(index) => if self.diffs.get_mut(index) is Some(d) { d.c = c },
+            .Insert(index) => insert_at(&mut self.diffs, index, Diff { x, y, c })?,
+        }
+        Ok()
+    }
+
+    fn join_conds(self: &mut Fact, a: &Fact, b: &Fact) Stop!void {
+        for c in a.conds.as_slice() {
+            let other = b.cond(c.term) ?? continue
+            self.set_cond(c.term, c.on_true.join(other.on_true), c.on_false.join(other.on_false))?
+        }
+        Ok()
+    }
+
+    /// Widens `self` by `other`; true when `self` changed.
+    pub fn widen(self: &mut Fact, terms: &Terms, other: &Fact) Stop!bool {
+        if not self.reached or not other.reached { return self.join(terms, other) }
+        var joined = self.clone()?
+        errdefer joined.deinit()
+        if not joined.join(terms, other)? {
+            joined.deinit()
+            return Ok(false)
+        }
+        joined.widened = self.widened + 1
+        let to_type = joined.widened > WIDEN_STEPS
+        joined.widen_intervals(terms, self, to_type)?
+        keep_if(Diff, &mut joined.diffs, fn |self, terms| (d: &Diff) bool {
+            d.c.le(self.diff_bound(terms, d.x, d.y))
+        })
+        let changed = not joined.same(self)
+        let old = mem.replace(Fact, self, joined)
+        old.deinit()
+        Ok(changed)
+    }
+
+    // Moves each bound that moved since `before` to the next threshold, or to the type's bound.
+    fn widen_intervals(self: &mut Fact, terms: &Terms, before: &Fact, to_type: bool) Stop!void {
+        defer var moved = List(Bound).init(self.ivals.alloc)
+        for bound in self.ivals.as_slice() {
+            let old = before.interval(terms, bound.term)
+            if old.is_empty() { continue }
+            let range = terms.range(bound.term)
+            var lo = bound.ival.lo
+            var hi = bound.ival.hi
+            if lo.lt(old.lo) {
+                lo = if to_type { range.lo } else { threshold_below(terms, lo, range.lo) }
+            }
+            if old.hi.lt(hi) {
+                hi = if to_type { range.hi } else { threshold_above(terms, hi, range.hi) }
+            }
+            moved.push(Bound { term: bound.term, ival: Interval.init(lo, hi) })?
+        }
+        for bound in moved.as_slice() { self.store(terms, bound.term, bound.ival)? }
+        Ok()
+    }
+}
+
+// The largest threshold at most `v`, not below the type's `floor`.
+fn threshold_below(terms: &Terms, v: Num, floor: Num) Num {
+    var best = floor
+    for k in terms.thresholds() { if k.le(v) and best.lt(k) { best = k } }
+    best
+}
+
+// The smallest threshold at least `v`, not above the type's `ceiling`.
+fn threshold_above(terms: &Terms, v: Num, ceiling: Num) Num {
+    var best = ceiling
+    for k in terms.thresholds() { if v.le(k) and k.lt(best) { best = k } }
+    best
+}
+
+// Inserts `x` at `index`.
+fn insert_at(comptime T: type, list: &mut List(T), index: usize, x: T) Stop!void {
+    if list.insert(index, x) is Err(_) { return Err(.OutOfMemory) }
+    Ok()
+}
+
+// Keeps the elements for which `keep` holds, in order.
+fn keep_if(comptime T: type, list: &mut List(T), comptime F: fn(&T) bool, keep: F) void {
+    var test = keep
+    var kept: usize = 0
+    for index in 0..list.len() {
+        let x = *(list.get(index) ?? break)
+        if not test(&x) { continue }
+        if list.get_mut(kept) is Some(slot) { *slot = x }
+        kept += 1
+    }
+    list.truncate(kept)
+}
+
+fn order(a: u32, b: u32) Order {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    Order.Equal
+}
