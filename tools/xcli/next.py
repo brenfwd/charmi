@@ -91,7 +91,9 @@ def cmd_test(argv: list[str]) -> int:
 
 def cmd_lint(argv: list[str]) -> int:
     """The tests that need no compiler: layering, clean room, and `unsafe` only in the foundations."""
-    return max(run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) for name in CHECKS)
+    failed = [name for name in CHECKS if run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) != 0]
+    print("x next lint: " + ("FAILED: " + ", ".join(failed) if failed else "ok"))
+    return 1 if failed else 0
 
 
 def parse_corpus_args(argv: list[str]) -> tuple[list[str], list[str]]:
