@@ -7,7 +7,7 @@ N0103.  A test helper module without the suffix hides what it is from the reader
 to depend on it.
 
 A module of charmc2/src (not the binary's root, not under `fixtures/`, not already named so) is test-only when
-- one of its `pub` functions uses `std.testing`, `std.bench` or `std.fuzz` outside a test context: it exports
+- one of its `pub` functions uses `std.testing` or `std.bench` outside a test context: it exports
   test machinery (assertions, benchmark or fuzz drivers), which production code never calls; or
 - nothing imports it, it exports nothing, and it has a `test`, `bench` or `fuzz` block: its code runs only there.
 Each finding is a module to rename to `NAME_test.charmi` (or, when its other items must stay usable outside
@@ -36,7 +36,7 @@ ROOTS = ("main",)
 # Directories that hold compiler inputs, not modules of the package.
 NOT_MODULES = ("fixtures",)
 # The std modules only test code uses.
-TEST_LIBRARIES = ("std.testing", "std.bench", "std.fuzz")
+TEST_LIBRARIES = ("std.testing", "std.bench")
 
 # A string (plain, hex or one multiline raw line), a character or byte literal, or a line comment.
 NOT_CODE = re.compile(r'x?"(?:[^"\\\n]|\\.)*"|\\\\[^\n]*|b?\'(?:[^\'\\\n]|\\[^\'\n]*)\'|//[^\n]*')

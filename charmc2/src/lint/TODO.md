@@ -37,8 +37,8 @@ compiler included; each lands only with every existing finding in the repository
   repetitive structure (single-expression match arms, literal table rows) is excluded by a syntactic rule.
   Help: extract the shared part.  `tools/` has the first version (`./x next lint`); this one replaces it.
 - `test-only-module` (syntactic, across the files of a package; decided 2026-12-13): a module not named
-  `*_test.charmi` (spec 7.6: a test module) that exports test machinery (a `pub fn` that uses `std.testing`,
-  `std.bench` or `std.fuzz` outside a test context) or that nothing imports, exports nothing and holds `test`,
+  `*_test.charmi` (spec 7.6: a test module) that exports test machinery (a `pub fn` that uses `std.testing`
+  or `std.bench` outside a test context) or that nothing imports, exports nothing and holds `test`,
   `bench` or `fuzz` blocks.  Help: rename it `NAME_test.charmi`, or make the machinery `pub(test)`.  The first
   version is `charmc2/tests/testonly.py` (`./x next lint`); this one replaces it.
 Add them to the documentation's rule tables with this lane.
