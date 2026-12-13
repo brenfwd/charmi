@@ -24,6 +24,8 @@ What does not count, by syntax alone:
   `false` and `null`, no assignment, and no call unless it ends in `,` (a struct literal's head and fields, a table
   row, an enum variant or field, an argument on its own line, a line of closing brackets).  Dispatch matches, data
   tables, declaration lists and import blocks are repetitive by nature; the statements around them still count.
+- A function whose body is one line (on its own line or on the signature's) does not count: an accessor or a
+  forwarder is the surface of its type, and two types may offer the same surface.
 - A line whose normalized form equals the line before it (`a.deinit()` after `b.deinit()`) is a list too: it adds
   nothing to a clone's size.
 - A run that overlaps its own copy (a run of identical statements, matched against itself shifted) is cut at the
@@ -49,6 +51,7 @@ SEED_TOKENS = 12  # tokens hashed at each line start to find candidate pairs
 MAX_SEED_GROUP = 64  # a seed or line shared by more places than this is boilerplate, not a clone
 MIN_UNIT_LINES = 10  # lines of a function or test block compared as a whole
 GRAM_LINES = 1
+FORWARDER_LINES = 2  # a function whose body is one line: from its `{` to its `}`
 CHUNK = 16  # tokens compared at once while a run is extended
 NEAR_OVERLAP = 0.8
 LITERAL_WORDS = frozenset(("true", "false", "null"))
@@ -105,6 +108,8 @@ def line_spans(tokens: list[ct.Token]) -> list[tuple[int, int]]:
 
 def is_row(words: list[str], kinds: list[str]) -> bool:
     """A line that does not count toward a clone: see the module doc."""
+    if "fn" in words[:5] and words[-1] == "}" and words[0] in ("fn", "pub"):
+        return True  # a function on one line
     if words[0] == "import" or words[:2] == ["pub", "import"]:
         return True
     if "=>" in words:
@@ -135,16 +140,19 @@ def load(path: str, rel: str) -> Source:
     norm = normalized(tokens)
     lines = [t.line for t in tokens]
     counted = [True] * len(tokens)
-    starts = []
+    spans = line_spans(tokens)
     previous: list[str] = []
-    for start, end in line_spans(tokens):
+    for start, end in spans:
         shape = norm[start:end]
         if shape == previous or is_row(raw[start:end], [t.kind for t in tokens[start:end]]):
             counted[start:end] = [False] * (end - start)
-        else:
-            starts.append(start)
         previous = shape
-    return Source(rel, raw, norm, lines, counted, starts, units(tokens))
+    found_units = units(tokens)
+    for start, end in found_units:
+        if raw[start] == "fn" and lines[end - 1] - lines[body_start(tokens, start + 1) or start] <= FORWARDER_LINES:
+            counted[start:end] = [False] * (end - start)
+    starts = [start for start, _ in spans if counted[start]]
+    return Source(rel, raw, norm, lines, counted, starts, found_units)
 
 
 def units(tokens: list[ct.Token]) -> list[tuple[int, int]]:

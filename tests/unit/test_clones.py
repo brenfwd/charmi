@@ -114,6 +114,15 @@ class Rows(unittest.TestCase):
         deinit = "fn d(self: S) void {\n" + "".join(f"    f{i}.deinit()\n" for i in range(40)) + "}\n"
         self.assertEqual(findings({"a.charmi": deinit, "b.charmi": deinit.replace("fn d", "fn e")}), [])
 
+    def test_forwarders(self) -> None:
+        methods = "".join(
+            f"    pub fn write_{i}(self: &P, out: &mut List(u8), x: T{i}) Stop!void {{\n        self.write(out, .V{i}(x))\n    }}\n"
+            f"    pub fn get_{i}(self: &P) u32 {{ self.field_{i} }}\n"
+            for i in range(12)
+        )
+        text = f"const P = struct {{\n{methods}}}\n"
+        self.assertEqual(findings({"a.charmi": text, "b.charmi": text.replace("const P", "const Q")}), [])
+
     def test_is_row(self) -> None:
         def row(line: str) -> bool:
             tokens = ct.tokenize(line)
