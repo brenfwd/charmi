@@ -43,5 +43,5 @@ Left (each is a named `unimplemented` or a missing case):
 - Associated constant reads (`ViewConst`, `BoundConst`), calling a constant.
 - Explicit `dyn I(&x)` and `linear dyn I(b)` expressions; `ViewUpcast`.
 - `@satisfies` reported at the declaration; the NotVisible gap.
-- Interface const defaults (blocked in `sema/decl`); duck-typed templates; the inferred-argument label of T0301.
+- Duck-typed templates; the inferred-argument label of T0301.
 - Work-count test of `Satisfies` computes.

@@ -14,7 +14,7 @@
 //
 // `extern "c" fn` (a definition) and a function of an `extern "c" { .. }` block use the C
 // convention; the second is `extern`.  A function is a macro when a parameter or its result is
-// code (`Tokens`, `Ast(K)`).
+// code (`Tokens`, `Ast(K)`, or a slice of them).
 //
 // Diagnostics, all at the function or its parameters (positions relative to the function):
 // the attributes of the function and of each parameter (`sema.decl.attrs`); `@release` on what is
@@ -36,6 +36,7 @@ import diag.diagnostic.message_of
 import sema.builtin.attributes.Place
 import sema.decl.attrs.Spot
 import sema.decl.attrs.check_attrs
+import sema.decl.attrs.intrinsic_of
 import sema.decl.written.Written
 import sema.queries.host.Host
 import sema.queries.item_head.ItemHead
@@ -52,6 +53,7 @@ import sema.tyexpr.site.Typed
 import sema.tyexpr.walk.type_of_syntax
 import std.str.fmt
 import syntax.tree.Node
+import syntax.tree.Syntax
 import syntax.view.Decl
 import syntax.view.FnView
 import syntax.view.ParamView
@@ -62,6 +64,7 @@ import types.key.NominalKey
 import types.key.SELF
 import types.key.TypeId
 import types.key.VOID
+import types.pool.Pool
 
 /// The head of the function `key`.
 pub fn signature(db: &Db(Host), key: &DeclKey) Stop!FnSig {
@@ -86,7 +89,8 @@ fn head(db: &Db(Host), written: &Written, view: &FnView, out: &mut Buf) Stop!FnS
     let name = if view.name() is Some(tok) { syn.token_text(tok) } else { "" }
     let said = check_attrs(db, written, out, written.view.attrs(), Spot { place, name })?
     let site = site_of(db, written, view)?
-    let params = params_of(db, written, view, &site, out)?
+    let declares_intrinsic = intrinsic_of(db, written.decl)? is Some(_)
+    let params = params_of(db, written, view, &site, declares_intrinsic, out)?
     if said.release { check_release(db, written, params, out) }
     check_export(db, written, view, out)
     let (result, form) = result_of(db, written, view, &site, out)?
@@ -203,6 +207,7 @@ fn params_of(
     written: &Written,
     view: &FnView,
     site: &Site,
+    declares_intrinsic: bool,
     out: &mut Buf,
 ) Stop![]Param {
     var params = List(Param).init(db.keep())
@@ -216,7 +221,12 @@ fn params_of(
         let Some(param) = ParamView.from(syn, decl.core) else { continue }
         let text = syn.token_text(param.name())
         let said = check_attrs(db, written, out, decl.attrs(), Spot { place: .Param, name: text })?
-        let ty = rest_as_slice(db, &param, param_type(db, site, &param, out)?)?
+        let ty = if declares_intrinsic and is_anytype(syn, &param) {
+            // Any compile-time value (10.1): the type that is compatible with every type.
+            Some(ERROR)
+        } else {
+            rest_as_slice(db, &param, param_type(db, site, &param, out)?)?
+        }
         if said.promise is Some(at) and said.noescape {
             check_holds_reference(db, written, &param, ty, at, out)
         }
@@ -238,6 +248,12 @@ fn rest_as_slice(db: &Db(Host), param: &ParamView, ty: ?TypeId) Stop!?TypeId {
     let Some(element) = ty else { return Ok(None) }
     if not param.is_rest() { return Ok(ty) }
     Ok(Some(db.host().pool.slice_of(element, false)?))
+}
+
+// Whether the parameter is written `anytype`, which only an intrinsic's declaration may use.
+fn is_anytype(syn: Syntax, param: &ParamView) bool {
+    let Some(node) = param.ty() else { return false }
+    syn.token_text(syn.main_token(node)) == "anytype"
 }
 
 // A parameter's type; `None` when it depends on a compile-time parameter.
@@ -493,8 +509,17 @@ fn inferred(db: &Db(Host), function: DeclId, ok: TypeId) Stop!TypeId {
 fn takes_code(db: &Db(Host), params: []Param, result: ?TypeId) bool {
     let pool = db.host().pool
     for param in params {
-        if param.ty is Some(ty) and pool.type_key(ty) is .Code(_) { return true }
+        if param.ty is Some(ty) and is_code(pool, ty) { return true }
     }
-    if result is Some(ty) and pool.type_key(ty) is .Code(_) { return true }
+    if result is Some(ty) { return is_code(pool, ty) }
     false
+}
+
+// Code, or a slice of it (a helper over the arguments of a variadic macro).
+fn is_code(pool: &Pool, ty: TypeId) bool {
+    match pool.type_key(ty) {
+        .Code(_) => true,
+        .Slice(slice) => pool.type_key(slice.of) is .Code(_),
+        _ => false,
+    }
 }

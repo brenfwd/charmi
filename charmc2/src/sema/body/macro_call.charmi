@@ -11,17 +11,21 @@
 // name of the macro's `quote` is looked up in the macro's module and bound to no local of the call,
 // a name an argument brought means what it meant at the call (`Cx.binding`, `Cx.module_of`).
 //
-// Not here yet: `m { .. }` and `x.m { .. }` calls, method macros, macros of types, patterns and
-// items (`sema/macro/TODO.md`).
+// A method macro `x.m(args..)` is the same call with the receiver's code as the first argument.
+//
+// Not here yet: `m { .. }` and `x.m { .. }` calls, macros of types, patterns and items
+// (`sema/macro/TODO.md`).
 
 import base.decl.DeclId
 import base.stop.Stop
 import diag.codes.Code as DiagCode
 import diag.diagnostic.Builder
 import index.hygiene.Marks
+import sema.body.scalars.plain_string
 import sema.ctx.cx.Cx
 import sema.ctx.cx.Expansion as Entered
 import sema.ctx.expect.Expect
+import sema.decl.written.module_of
 import sema.macro.args.Arg
 import sema.macro.args.Args
 import sema.macro.args.Wanted
@@ -73,12 +77,12 @@ pub fn macro_call(
     if not has_arity(cx, at, &shape, args.len) { return cx.error_node(at) }
     defer var items = List(Arg).init(alloc)
     for (i, node) in args.enumerate() {
-        let form = match take_of(&shape, i) {
-            .Code(form) | .Rest(form) => form,
+        let item = match take_of(&shape, i) {
+            .Code(form) | .Rest(form) => Arg.Code(code_of(cx, alloc, node, form)?),
             .Items => return Err(cx.unimplemented("a macro argument that is a list of code")),
-            .Literal => return Err(cx.unimplemented("a macro argument that is a literal")),
+            .Literal => literal_of(cx, alloc, node)? ?? return cx.error_node(at),
         }
-        items.push(.Code(code_of(cx, alloc, node, form)?))?
+        items.push(item)?
     }
     let tried = expand_call(cx, at, decl, items.as_slice(), .Expr, want)?
     match tried {
@@ -100,6 +104,22 @@ pub fn macro_call(
             }
         },
     }
+}
+
+/// `receiver.m(args..)`: the method macro `decl` chosen by the receiver's type.  The receiver is the
+/// first argument, as the code it is written as (`comptime self: Ast(.Expr)`).
+pub fn method_macro_call(
+    @noescape cx: &mut Cx,
+    at: Node,
+    decl: DeclId,
+    receiver: Node,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    defer var all = List(Node).init(cx.scratch())
+    all.push(receiver)?
+    for arg in args { all.push(arg)? }
+    macro_call(cx, at, decl, all.as_slice(), want)
 }
 
 // The result of one try: the checked expansion, or text that is not code of the wanted form.
@@ -138,6 +158,21 @@ fn has_arity(@noescape cx: &mut Cx, at: Node, shape: &Shape, count: usize) bool 
         "the macro takes a different number of arguments",
     )
     false
+}
+
+// The literal argument `node` for a `comptime` parameter that is no code; `None` after the
+// diagnostic when it is no string literal.
+fn literal_of(@noescape cx: &mut Cx, alloc: Allocator, node: Node) Stop!?Arg {
+    if cx.source().syntax.kind(node) != .StrLit {
+        return Err(cx.unimplemented("a macro argument that is not a string literal"))
+    }
+    var bytes = List(u8).init(alloc)
+    errdefer bytes.deinit()
+    if not plain_string(cx, node, &mut bytes)? {
+        bytes.deinit()
+        return Ok(None)
+    }
+    Ok(Some(Arg.Str(bytes.leak())))
 }
 
 // The code of the argument `node`: its text, a mark for each token.  A gap between tokens has the
@@ -201,7 +236,7 @@ fn check_opened(
     let top = syntax.tree.items().get(0)
         ?? return Err(cx.ctx().bug("body: an expansion with no root"))
     let root = top.root
-    let module = cx.host().decls.parent(decl) ?? decl
+    let module = module_of(cx.host(), decl) ?? decl
     let entered = Entered {
         syntax,
         item,

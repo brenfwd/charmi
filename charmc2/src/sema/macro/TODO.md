@@ -51,7 +51,11 @@ as any function (`job`: its `comptime` parameters are ordinary values, a `..Ast(
 parenthesising of a non-operand splice (`splice`); hygiene by marks on the text (`code` runs,
 `fragment.token_marks`); a macro call `m(args..)` in `sema/body/macro_call` (arity, M0003 depth,
 Expr then Stmts reading, `Cx.check_expansion`); caller names in arguments resolve at the call
-(`Cx.binding`, `Cx.module_of`); `@compile_error` in a macro is C0005 from its own check.  The
+(`Cx.binding`, `Cx.module_of`); `meta.lit/ident/ident_at/gensym` are `.Host` intrinsics typed by their row
+(`body/host_call`; `HOST_FUNCTIONS` has 7 rows), `$x` of a `[]u8`, integer or bool is `meta.lit`; method
+macros (`x.m(..)` passes the receiver first, `method_macro_call`); string-literal arguments for `comptime`
+`[]u8` parameters; a helper called from a macro body is an ordinary call of code values
+(`macro_body.in_macro_body`), also over `[]Ast(.Expr)`; `Token` is `Tokens`; `@compile_error` in a macro is C0005 from its own check.  The
 syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end tests and fixtures are in
 `sema/wire` (`macro_test`, `fixtures/macros`, `fixtures/macro_rejects`): the session needs `std.meta`.
 
@@ -61,14 +65,16 @@ syntactic evaluator (`eval`, `value`, `env`, `template`) is gone.  End-to-end te
   (`meta.HOST_FUNCTIONS`, the one table to change); they have `loop {}` bodies only so the installed
   compiler accepts `std/meta.charmi`.  Option (b): a `FnRef.Host(op)` variant of `types.key` (about 16
   files: entry, mangle, text, display, pool, cir.parse, driver) would drop the path and the stub bodies.
-- `meta.ident`, `meta.ident_at`, `meta.gensym`, `meta.lit` called from a macro: they take `comptime`
-  arguments (generic), so the checker stops on them; they need `Callee.Intrinsic` / the template route
-  mapping to `MetaOp.Ident`, `Gensym`, `Lit`.  A `$x` of a `[]u8`, integer or bool needs `lit`.  The std
-  macros (`fmt`, `println`, `writer_call`) also need `for`, `comptime if` on types and
-  `format.width_names`.
+- Std macros (`fmt`, `println`, `writer_call`; the hello example) stop at "builtins that take or give
+  types and spans as values": `@compile_error_at`, `@caller_span`, `@type_of`, `Ast.to_text()`, `.span` and a
+  `Span` type need host-answered compile-time builtins and methods (comptime lane, `consteval/host.charmi`;
+  a conditional `@compile_error` in a macro body is still reported at check, so std's `check_print_args`
+  is a false error).  After that: `for` (rw-forloop), generic functions and `comptime if` on types
+  (rw-generic2), types written in an expansion (`dyn Writer($out)`), `format.check` / `Formatted`.
 - `@compile_error_at` and C0005 at the caller's tokens: `Expanded` carries one `failed` flag, no error list.
 - M0001 for a brace argument parsed as `Ast(K)`, M0002 and M0005; brace calls `m { .. }` and `x.m { .. }`
-  (M0007), method macros (`comptime self: Ast(.Expr)`), `Take.Literal` and `Take.Items` arguments.
+  (M0007), `Take.Items` and non-string `Take.Literal` arguments, `T.m(x)` (a method macro through the type
+  path, N0004 today).
 - Item, type and pattern positions; item-level expansions into `module_items` (`sema/decl`).
 - Nested repetitions (`body/quoted.emit_inside`); `meta` node constructors.
 - A syntax error in an expansion is M0001 at the call (the spec names no code for it).
