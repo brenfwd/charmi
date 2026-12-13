@@ -1,0 +1,270 @@
+// sema.entry.start: the body of the C entry for a `main` with an `Env` or an error result
+// (specification 10.3.1 rules 7 to 9).
+//
+// Exports, each imported by name (`import sema.entry.start.fill_env`): `fill_env`, `Arguments`.
+//
+// The entry is written in CIR over the standard library's start-up functions, found by the paths
+// of `sema.builtin.items` (`EnvFromOs`, `EnvFinish`, `EnvStartOk`, `EnvStartErr`), all private to
+// `std.env`:
+//
+//     env = from_os(argc, argv, envp)
+//     out = main(&env)             (or main(env), which consumes it)
+//     finish(env)                  (with `&env`: before anything is reported)
+//     status = start_ok(false)     (`void` result, or `Ok`)
+//     status = start_err(NAME)     (`Err(e)`: the name of e's variant; the process exits with 1)
+//
+// The leak check (`start_ok(true)`, `start_ok_all`) and the `format` and `///` texts of rule 8 are
+// the next steps: the text is the variant's name for every error today.  The functions the entry
+// calls become reachable code like any call of the program (`cir.program.needs`).
+
+import base.stop.Stop
+import base.sym.Sym
+import cir.func.Builder
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.inst.Call
+import cir.inst.CaseArm
+import cir.inst.Cast
+import cir.inst.Operand
+import cir.inst.Ref
+import cir.inst.SwitchCase
+import cir.types.Types
+import sema.builtin.items.LangItem
+import sema.builtin.items.row
+import sema.queries.entry.MainFn
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.signature.Signature
+import sema.query.db.Db
+import types.key.BytesValue
+import types.key.ERR_CASE
+import types.key.FnValue
+import types.key.IntKind
+import types.key.OK_CASE
+import types.key.PointerValue
+import types.key.RefKey
+import types.key.TypeId
+import types.key.TypeKey
+import types.key.ValueId
+import types.key.int_type
+
+/// The C entry's parameters and result: where the start-up reads `argc`, `argv` and `envp`, and
+/// the place of the status it returns.
+pub const Arguments = struct {
+    pub argc: LocalId,
+    pub argv: LocalId,
+    pub envp: LocalId,
+    pub status: PlaceId,
+}
+
+// A start-up function of `std`: its function value and result type.
+const Startup = struct {
+    callee: ValueId,
+    result: TypeId,
+}
+
+/// Fills `b`, whose parameters and result are declared, with the entry of `main`.
+pub fn fill_env(
+    db: &Db(Host),
+    types: &Types,
+    b: &mut Builder,
+    main: MainFn,
+    main_ty: TypeId,
+    args: Arguments,
+) Stop!void {
+    var w = Writer { db, types, b, status: args.status }
+    let from_os = w.startup(.EnvFromOs)?
+    let block = w.b.block()?
+    w.b.switch_to(block)?
+    let env_local = w.b.local(from_os.result, None, true, None)?
+    let env = w.b.place(env_local)?
+    let outcome_local = w.b.local(main.result, None, true, None)?
+    let outcome = w.b.place(outcome_local)?
+    let argc = w.b.place(args.argc)?
+    let argv = w.b.place(args.argv)?
+    let envp = w.b.place(args.envp)?
+    let given = [Operand.Copy(argc), Operand.Copy(argv), Operand.Copy(envp)]
+    w.call(from_os.callee, Some(env), &given, true)?
+    w.run_main(main, main_ty, env, outcome, from_os.result)?
+    w.report(main, outcome)
+}
+
+// The entry being written.
+const Writer = struct {
+    db: &Db(Host),
+    types: &Types,
+    b: &mut Builder,
+    status: PlaceId,
+
+    // The start-up function of `item`: `std.<module>.<owner>.<name>`.
+    fn startup(self: &mut Writer, item: LangItem) Stop!Startup {
+        let ctx = self.db.ctx()
+        let host = self.db.host()
+        let data = row(item)
+        var path = List(u8).init(ctx.alloc())
+        defer path.deinit()
+        path.extend_from_slice("std.")?
+        path.extend_from_slice(data.module)?
+        path.extend_from_slice("::")?
+        if data.owner.len > 0 {
+            path.extend_from_slice(data.owner)?
+            path.push(b'.')?
+        }
+        path.extend_from_slice(data.name)?
+        let decl = host.decls.parse_path(path.as_slice(), host.symbols)?
+            ?? return Err(ctx.unimplemented("a start-up function the standard library lacks"))
+        let sig = self.db.get(Signature, DeclKey.from(decl))?
+        let ty = sig.fn_type(host, ctx)?
+            ?? return Err(ctx.unimplemented("a generic start-up function"))
+        let result = sig.result ?? return Err(ctx.unimplemented("a generic start-up function"))
+        let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+            ty,
+            target: .Decl(decl)
+        }))?
+        Ok(Startup { callee, result })
+    }
+
+    // `dst = callee(args)`.
+    fn call(
+        self: &mut Writer,
+        callee: ValueId,
+        dst: ?PlaceId,
+        args: []Operand,
+        in_unsafe: bool,
+    ) Stop!void {
+        _ = self.b.push(.Call(Call { dst, callee: .Direct(callee), args, in_unsafe }), None)?
+        Ok()
+    }
+
+    // The call of `main` on `env` and, with `&env`, the finish of the `Env`.
+    fn run_main(
+        self: &mut Writer,
+        main: MainFn,
+        main_ty: TypeId,
+        env: PlaceId,
+        outcome: PlaceId,
+        env_ty: TypeId,
+    ) Stop!void {
+        let ctx = self.db.ctx()
+        let host = self.db.host()
+        let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
+            ty: main_ty,
+            target: .Decl(main.decl)
+        }))?
+        if main.takes == .Owned {
+            return self.call(callee, Some(outcome), &[Operand.Move(env)], false)
+        }
+        let lent_ty = host.pool.intern_type(ctx, host.decls, .Ref(RefKey {
+            to: env_ty,
+            exclusive: false
+        }))?
+        let lent_local = self.b.local(lent_ty, None, false, None)?
+        let lent = self.b.place(lent_local)?
+        _ = self.b.push(.Ref(Ref { dst: lent, of: env, kind: .Shared }), None)?
+        self.call(callee, Some(outcome), &[Operand.Copy(lent)], false)?
+        let finish = self.startup(.EnvFinish)?
+        self.call(finish.callee, None, &[Operand.Move(env)], false)
+    }
+
+    // The status of `outcome`: `start_ok` for a `void` or `Ok`, else `start_err` with the name of
+    // the variant.
+    fn report(self: &mut Writer, main: MainFn, outcome: PlaceId) Stop!void {
+        if main.ending != .Errors { return self.succeed() }
+        let ok = self.b.block()?
+        let err = self.b.block()?
+        let arms = [
+            CaseArm { variant: OK_CASE, target: ok },
+            CaseArm { variant: ERR_CASE, target: err },
+        ]
+        self.b.end(.SwitchCase(SwitchCase { of: outcome, arms: &arms, default: None }), None)?
+        self.b.switch_to(ok)?
+        self.succeed()?
+        self.b.switch_to(err)?
+        let failure = self.b.project(outcome, .Payload(ERR_CASE, 0))?
+        self.fail(main, failure)
+    }
+
+    // `status = start_ok(false)`, then the return.
+    fn succeed(self: &mut Writer) Stop!void {
+        let ctx = self.db.ctx()
+        let host = self.db.host()
+        let ok = self.startup(.EnvStartOk)?
+        let no_check = host.pool.intern_value(ctx, host.decls, .Bool(false))?
+        self.call(ok.callee, Some(self.status), &[Operand.Const(no_check)], false)?
+        self.b.end(.Return, None)
+    }
+
+    // A switch on the variant the error holds, one block per variant calling `start_err` with its
+    // name.
+    fn fail(self: &mut Writer, main: MainFn, failure: PlaceId) Stop!void {
+        let ctx = self.db.ctx()
+        let TypeKey.ErrorUnion(sides) = self.types.key(main.result) else {
+            return Err(ctx.bug("start-up: a result that is no error union"))
+        }
+        let names = self.variant_names(sides.err)?
+        // An error set with no member has no value: nothing fails.
+        if names.len == 0 { return Ok(self.b.end(.Unreachable, None)?) }
+        var arms = List(CaseArm).init(ctx.alloc())
+        defer arms.deinit()
+        for index in 0..names.len {
+            let block = self.b.block()?
+            arms.push(CaseArm { variant: index.truncate(u32), target: block })?
+        }
+        self.b.end(
+            .SwitchCase(SwitchCase { of: failure, arms: arms.as_slice(), default: None }),
+            None,
+        )?
+        let start_err = self.startup(.EnvStartErr)?
+        for (index, name) in names.enumerate() {
+            let arm = arms.get(index) ?? return Err(ctx.bug("start-up: a missing arm"))
+            self.b.switch_to(arm.target)?
+            let text = self.text(self.db.host().symbols.text(name))?
+            self.call(start_err.callee, Some(self.status), &[Operand.Move(text)], false)?
+            self.b.end(.Return, None)?
+        }
+        Ok()
+    }
+
+    // The names of the variants of the error type `ty`, in variant order.
+    fn variant_names(self: &Writer, ty: TypeId) Stop![]Sym {
+        let ctx = self.db.ctx()
+        let shape = self.types.shape(ctx, ty)?
+            ?? return Err(ctx.bug("start-up: an error type that is no nominal type"))
+        match shape {
+            .Enum(enum_shape) => {
+                var names = List(Sym).init(ctx.alloc())
+                for each in enum_shape.cases {
+                    if names.push(each.name) is Err(stop) {
+                        names.deinit()
+                        return Err(stop)
+                    }
+                }
+                Ok(names.leak())
+            },
+            .ErrorSet(names) => Ok(names),
+            _ => Err(ctx.bug("start-up: an error type that is neither an enum nor an error set")),
+        }
+    }
+
+    // A temporary holding the slice `[]u8` of `text`: a frozen array's address, as a string
+    // literal is, converted to a slice.
+    fn text(self: &mut Writer, text: []u8) Stop!PlaceId {
+        let ctx = self.db.ctx()
+        let host = self.db.host()
+        let byte = int_type(IntKind.U8)
+        let array_ty = host.pool.array_of(byte, text.len as u64)?
+        let array = host.pool.intern_value(ctx, host.decls, .Bytes(BytesValue {
+            ty: array_ty,
+            bytes: text
+        }))?
+        let address = host.pool.intern_value(ctx, host.decls, .Pointer(PointerValue {
+            ty: host.pool.ref_to(array_ty, false)?,
+            base: .Frozen(array),
+            offset: 0,
+        }))?
+        let slice = self.b.local(host.pool.slice_of(byte, false)?, None, false, None)?
+        let at = self.b.place(slice)?
+        _ = self.b.push(.Cast(Cast { dst: at, kind: .ArrayToSlice, arg: .Const(address) }), None)?
+        Ok(at)
+    }
+}

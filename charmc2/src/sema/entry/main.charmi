@@ -23,9 +23,12 @@ import cir.ids.PlaceId
 import cir.inst.Assign
 import cir.inst.Call
 import cir.types.Types
+import sema.entry.start.Arguments
+import sema.entry.start.fill_env
+import sema.queries.entry.Entry
+import sema.queries.entry.MainFn
 import sema.queries.host.Host
 import sema.queries.key.DeclKey
-import sema.queries.module_items.ModuleItems
 import sema.queries.signature.Signature
 import sema.query.db.Db
 import types.key.FnKey
@@ -35,7 +38,6 @@ import types.key.IntValue
 import types.key.Param
 import types.key.TypeId
 import types.key.USIZE
-import types.key.VOID
 import types.key.ValueId
 
 /// The symbol of the C entry.
@@ -44,57 +46,39 @@ pub const ENTRY_NAME: []u8 = "main"
 const PACKAGE: []u8 = "charmi"
 const MODULE: []u8 = "start"
 
-/// What a program's `main` returns.
-pub const Form = enum {
-    /// `main() void`: the status is 0.
-    Plain,
-    /// `main() i32`: the status is the value.
-    Status,
-}
-
 /// The `main` of a program.
 pub const Main = struct {
-    pub decl: DeclId,
-    pub form: Form,
+    /// What the `entry` query found: the declaration and its form.
+    pub found: MainFn,
     /// Its `fn` type.
     pub ty: TypeId,
+
+    /// The `main` function.
+    pub fn decl(self: &Main) DeclId { self.found.decl }
 }
 
-/// The `main` function of `module`, when it has one of a form 10.3.1 rule 6 covers.  A `main`
-/// of another form stops as not implemented.
+/// The `main` function of `module`: the `entry` query's answer, which has reported T0501 for a
+/// signature that is none of the permitted forms (`None` then, and when there is no `main`).
 pub fn find_main(db: &Db(Host), module: DeclId) Stop!?Main {
-    let items = db.get(ModuleItems, DeclKey.from(module))?
-    let host = db.host()
-    for named in items.names {
-        if host.symbols.text(named.name) != "main" or named.kind != .Fn { continue }
-        let sig = db.get(Signature, DeclKey.from(named.decl))?
-        let ty = sig.fn_type(host, db.ctx())?
-            ?? return Err(db.ctx().unimplemented("a generic main"))
-        let result = sig.result ?? return Err(db.ctx().unimplemented("a generic main"))
-        if sig.params.len != 0 or sig.form != .Plain or not sig.has_body {
-            return Err(db.ctx().unimplemented("a main with parameters or an inferred error set"))
-        }
-        let form = if result == VOID {
-            Form.Plain
-        } else if result == I32 {
-            Form.Status
-        } else {
-            return Err(db.ctx().unimplemented("a main that returns a value other than i32"))
-        }
-        return Ok(Some(Main { decl: named.decl, form, ty }))
-    }
-    Ok(None)
+    let Some(found) = *db.get(Entry, DeclKey.from(module))? else { return Ok(None) }
+    let sig = db.get(Signature, DeclKey.from(found.decl))?
+    let ty = sig.fn_type(db.host(), db.ctx())?
+        ?? return Err(db.ctx().unimplemented("a generic main"))
+    if not sig.has_body { return Err(db.ctx().unimplemented("a main without a body")) }
+    Ok(Some(Main { found, ty }))
 }
 
 /// The C entry `main(argc: i32, argv: usize, envp: usize) i32` that calls `main` and returns
 /// its status.
-pub fn c_main(ctx: &Ctx, host: &Host, types: &Types, main: Main) Stop!Function {
+pub fn c_main(db: &Db(Host), types: &Types, main: Main) Stop!Function {
+    let ctx = db.ctx()
+    let host = db.host()
     let name = entry_value(ctx, host)?
     var attrs = Attrs.plain()
     attrs.conv = .C
     attrs.export_name = Some(ctx.symbols.intern(ENTRY_NAME)?)
     var b = Builder.init(ctx, name, attrs)
-    if fill(ctx, host, &mut b, main) is Err(stop) {
+    if fill(db, types, &mut b, main) is Err(stop) {
         b.abandon()
         return Err(stop)
     }
@@ -127,22 +111,29 @@ fn entry_type(ctx: &Ctx, host: &Host) Stop!TypeId {
 }
 
 // The entry's body: the call of `main`, and the status in the result.
-fn fill(ctx: &Ctx, host: &Host, b: &mut Builder, main: Main) Stop!void {
-    for ty in [I32, USIZE, USIZE] { _ = b.param(ty, None, false, None)? }
+fn fill(db: &Db(Host), types: &Types, b: &mut Builder, main: Main) Stop!void {
+    let ctx = db.ctx()
+    let host = db.host()
+    let argc = b.param(I32, None, false, None)?
+    let argv = b.param(USIZE, None, false, None)?
+    let envp = b.param(USIZE, None, false, None)?
     let result = b.result(I32)?
     let status = b.place(result)?
+    if main.found.takes != .Nothing {
+        return fill_env(db, types, b, main.found, main.ty, Arguments { argc, argv, envp, status })
+    }
     let block = b.block()?
     b.switch_to(block)?
     let callee = host.pool.intern_value(ctx, host.decls, .Fn(FnValue {
         ty: main.ty,
-        target: .Decl(main.decl)
+        target: .Decl(main.decl())
     }))?
-    let dst: ?PlaceId = match main.form {
+    let dst: ?PlaceId = match main.found.ending {
         .Status => Some(status),
-        .Plain => None,
+        _ => None,
     }
     _ = b.push(.Call(Call { dst, callee: .Direct(callee), args: &[] }), None)?
-    if main.form == .Plain {
+    if main.found.ending == .Void {
         let zero = host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty: I32, bits: 0 }))?
         _ = b.push(.Assign(Assign { dst: status, src: .Const(zero) }), None)?
     }
