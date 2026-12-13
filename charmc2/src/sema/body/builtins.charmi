@@ -1,16 +1,98 @@
-// sema.body.builtins: stub.
+// sema.body.builtins: calls of built-in methods, rows of `sema.builtin.method_rows`.
+//
+// Exports, each imported by name (`import sema.body.builtins.builtin_method`): `builtin_method`,
+// `builtin_associated`.
+//
+// `member` answers a built-in method with its row (`Found.Builtin`).  The row says what the
+// receiver is, which arguments follow it, how the result is typed and how the call is lowered; the
+// checker turns the call into the node lowering reads:
+//
+//   Intrinsic(op)     a `Call` of `Callee.Op(op)`, the receiver first
+//   Operator(op)      a `Binary` of the receiver and the argument
+//   Cast(kind)        a `Convert` of the receiver to the type the call's type argument names
+//   Inline(form)      a `Call` of `Callee.Inline(row)`, the receiver first
+//
+// The receiver form follows from the row: a `cond` of a mutable place or sequence, and the forms
+// that write through the receiver, take a `Borrow(Reserved)` (T0602 on an immutable place, which
+// names the method), the forms that only look take a `Borrow(Shared)`, the others consume or copy
+// it (`Load`).  A `[]mut T` receiver of a mutating form is passed as the slice itself: its elements
+// are written through it whether or not the local is a `var`.  A row that needs `unsafe` is F0001.
+// The words are the installed compiler's, including its `takes no arguments`.
+//
+// Not here: vector and mask rows, rows with a closure argument, the `distinct` and secret rows,
+// `Arg.Text`: each stops as not implemented.
 
 import base.stop.Stop
+import cir.inst.BinaryOp
+import cir.inst.BorrowKind
+import cir.inst.CastKind
+import diag.diagnostic.message_of
+import sema.body.access.require_mutable_for
+import sema.body.access.require_unsafe
+import sema.body.block.type_of
+import sema.body.block.with_default
+import sema.body.callee.check_loosely
 import sema.body.method.Invocation
+import sema.body.names.function_value
+import sema.body.place.borrow_of
+import sema.body.place.index_operand
+import sema.body.place.load
+import sema.body.place.through_derefs
+import sema.body.words.Report
+import sema.body.words.copied
+import sema.body.words.span_pos
+import sema.builtin.index.RowId
+import sema.builtin.method_rows
+import sema.builtin.methods.Arg
+import sema.builtin.methods.Cond
+import sema.builtin.methods.Form
+import sema.builtin.methods.MethodRow
+import sema.builtin.methods.Result
 import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
 import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.queries.key.TypeKey as QueryType
 import sema.queries.member.Step
+import sema.queries.type_of_decl.TypeOfDecl
 import sema.tt.ids.BuiltinId
 import sema.tt.ids.NodeId
+import sema.tt.node.Binary
+import sema.tt.node.Call
+import sema.tt.node.Const
+import sema.tt.node.Convert
 import syntax.tree.Node
+import types.key.BOOL
+import types.key.ERROR
 import types.key.TypeId
+import types.key.USIZE
+import types.key.VOID
 
-/// stub
+// How a built-in method takes its receiver.
+const Receiving = enum {
+    Value,
+    Shared,
+    Mutable,
+}
+
+// What the arguments of a call turned out to be.
+const Checked = struct {
+    nodes: []NodeId,
+    /// The type the type argument names (`x.truncate(u8)`).
+    named: ?TypeId,
+    ok: bool,
+}
+
+// What a call is made of, besides its arguments.
+const Row = struct {
+    at: Node,
+    row: &MethodRow,
+    id: BuiltinId,
+    /// The receiver's type (after its dereferences), or the type an associated function is on.
+    subject: TypeId,
+}
+
+/// `x.name(args)` where `member` found the built-in `id`; `steps` are the steps from the receiver.
 pub fn builtin_method(
     @noescape cx: &mut Cx,
     call: &Invocation,
@@ -18,11 +100,20 @@ pub fn builtin_method(
     steps: []Step,
     want: Expect,
 ) Stop!NodeId {
-    _ = (call, id, steps, want)
-    Err(cx.unimplemented("built-in methods"))
+    let row = row_of(cx, id)?
+    let method = cx.source().syntax.token_text(call.name)
+    if row.needs_unsafe { unsafe_method(cx, call.at, method)? }
+    let receiver = receiver_of(cx, call, row, steps, method)?
+    let subject = cx.tree().ty(receiver)
+    if subject == ERROR {
+        check_loosely(cx, call.args)?
+        return Ok(receiver)
+    }
+    let made = Row { at: call.at, row, id, subject: receiver_subject(cx, receiver) }
+    finish(cx, &made, Some(receiver), call.args, want)
 }
 
-/// stub
+/// `T.name(args)` where the path reached the built-in associated function `id` of `ty`.
 pub fn builtin_associated(
     @noescape cx: &mut Cx,
     at: Node,
@@ -32,6 +123,388 @@ pub fn builtin_associated(
     args: []Node,
     want: Expect,
 ) Stop!NodeId {
-    _ = (at, callee, ty, id, args, want)
-    Err(cx.unimplemented("built-in associated functions"))
+    _ = callee
+    let row = row_of(cx, id)?
+    let made = Row { at, row, id, subject: ty }
+    finish(cx, &made, None, args, want)
+}
+
+// The row `id` names.
+fn row_of(@noescape cx: &mut Cx, id: BuiltinId) Stop!&MethodRow {
+    let row = RowId.from_raw(id.raw())
+        ?? return Err(cx.ctx().bug("body: a built-in id that is no row"))
+    Ok(
+        method_rows.ROWS.get(row.row as usize)
+            ?? return Err(cx.ctx().bug("body: a built-in id past the method table")),
+    )
+}
+
+// The type a receiver node holds the method's value of: the pointee of a borrow the receiver was
+// made into, else its own type.
+fn receiver_subject(cx: &Cx, receiver: NodeId) TypeId {
+    let ty = cx.tree().ty(receiver)
+    if cx.tree().node(receiver) is .Borrow(borrow) { return cx.tree().ty(borrow.place) }
+    ty
+}
+
+// F0001 for a method that needs `unsafe`.
+fn unsafe_method(@noescape cx: &mut Cx, at: Node, method: []u8) Stop!void {
+    let alloc = cx.scratch()
+    let shown = copied(alloc, method)
+    let message = message_of(
+        alloc,
+        fmt("`{}` through a raw pointer requires an `unsafe` block or function", shown).to_string(
+            alloc,
+        ),
+    )
+    _ = require_unsafe(cx, at, message)?
+    Ok()
+}
+
+// How `row` takes its receiver.
+fn receiving(row: &MethodRow) Receiving {
+    if row.cond == Cond.MutablePlace or row.cond == Cond.MutableSequence { return .Mutable }
+    if row.cond == Cond.UniqueSlice { return .Mutable }
+    let .Inline(form) = row.lowering else { return .Value }
+    match form {
+        .IsCase(_) | .SequenceSlice => .Shared,
+        .OptionAsRef(kind) | .SequenceGet(kind) => {
+            if kind == BorrowKind.Shared { .Shared } else { .Mutable }
+        },
+        .SequenceTake | .SequenceSwap => .Mutable,
+        _ => .Value,
+    }
+}
+
+// The receiver of the call as `row` takes it, after the dereferences `steps` name.
+fn receiver_of(
+    @noescape cx: &mut Cx,
+    call: &Invocation,
+    row: &MethodRow,
+    steps: []Step,
+    method: []u8,
+) Stop!NodeId {
+    var derefs: u32 = 0
+    for step in steps {
+        if step != .Deref { break }
+        derefs += 1
+    }
+    let owner = through_derefs(cx, call.base_at, call.base, derefs)?
+    if cx.tree().ty(owner) == ERROR { return Ok(owner) }
+    match receiving(row) {
+        .Value => load(cx, call.base_at, owner),
+        .Shared => borrow_of(cx, call.base_at, owner, BorrowKind.Shared, true),
+        .Mutable => {
+            let blamed = if row.cond == Cond.MutablePlace { call.at } else { call.base_at }
+            mutable_receiver(cx, call.base_at, blamed, owner, method)
+        },
+    }
+}
+
+// A `Borrow(Reserved)` of `owner`; a `[]mut T` is its own exclusive access.
+fn mutable_receiver(
+    @noescape cx: &mut Cx,
+    at: Node,
+    blamed: Node,
+    owner: NodeId,
+    method: []u8,
+) Stop!NodeId {
+    let ty = cx.tree().ty(owner)
+    if cx.pool().type_key(ty) is .Slice(slice) and slice.mutable { return load(cx, at, owner) }
+    let access = Access.Borrow(BorrowKind.Reserved)
+    if not require_mutable_for(cx, blamed, owner, access, Some(method))? {
+        return cx.error_node(at)
+    }
+    borrow_of(cx, at, owner, BorrowKind.Reserved, true)
+}
+
+// The call: arguments against the row, then the node its lowering reads.
+fn finish(
+    @noescape cx: &mut Cx,
+    made: &Row,
+    receiver: ?NodeId,
+    args: []Node,
+    want: Expect,
+) Stop!NodeId {
+    let checked = check_row_arguments(cx, cx.scratch(), made, args)?
+    let Some(result) = result_type(cx, made.row, made.subject, checked.named, checked.nodes)? else {
+        return Err(cx.unimplemented("this built-in method's result"))
+    }
+    if not checked.ok { return cx.error_node(made.at) }
+    defer var nodes = List(NodeId).init(cx.scratch())
+    if receiver is Some(node) { nodes.push(node)? }
+    for node in checked.nodes { nodes.push(node)? }
+    let node = match made.row.lowering {
+        .Intrinsic(op) => cx.node(result, made.at, .Call(Call {
+            callee: .Op(op),
+            args: nodes.as_slice(),
+            spawn: None
+        })),
+        .Operator(op) => operator_node(cx, made.at, result, op, nodes.as_slice()),
+        .Cast(kind) => cast_node(cx, made.at, result, kind, nodes.as_slice()),
+        .Inline(form) => inline_node(cx, made, result, form, nodes.as_slice()),
+    }?
+    cx.convert(node, want)
+}
+
+// A `Binary` of the receiver and the one argument.
+fn operator_node(
+    @noescape cx: &mut Cx,
+    at: Node,
+    result: TypeId,
+    op: BinaryOp,
+    nodes: []NodeId,
+) Stop!NodeId {
+    let (Some(lhs), Some(rhs)) = (nodes.get(0), nodes.get(1)) else {
+        return Err(cx.ctx().bug("body: an operator method without its operands"))
+    }
+    cx.node(result, at, .Binary(Binary { op, lhs: *lhs, rhs: *rhs }))
+}
+
+// A `Convert` of the receiver, the argument being a type.
+fn cast_node(
+    @noescape cx: &mut Cx,
+    at: Node,
+    result: TypeId,
+    kind: CastKind,
+    nodes: []NodeId,
+) Stop!NodeId {
+    let Some(operand) = nodes.get(0) else {
+        return Err(cx.ctx().bug("body: a cast method without its receiver"))
+    }
+    let conv = Convert { conv: .Cast(kind), operand: *operand, implicit: false }
+    cx.node(result, at, .Convert(conv))
+}
+
+// A `Call` of the row's inline form.
+fn inline_node(
+    @noescape cx: &mut Cx,
+    made: &Row,
+    result: TypeId,
+    form: Form,
+    nodes: []NodeId,
+) Stop!NodeId {
+    if form != Form.OrDispose {
+        return cx.node(result, made.at, .Call(Call {
+            callee: .Inline(made.id),
+            args: nodes,
+            spawn: None
+        }))
+    }
+    // The handed-back part: a linear one is released by the call an explicit `b.deinit()` is.
+    defer var args = List(NodeId).init(cx.scratch())
+    for node in nodes { args.push(node)? }
+    if release_of_back(cx, made)? is Some(release) { args.push(release)? }
+    cx.node(result, made.at, .Call(Call {
+        callee: .Inline(made.id),
+        args: args.as_slice(),
+        spawn: None
+    }))
+}
+
+// The function value that releases the part `B` of the hand-back `(E, B)!T` being disposed of:
+// `B`'s release method (`@release`, else `deinit`, written or derived), a `Const`; `None` for a
+// free `B`.
+fn release_of_back(@noescape cx: &mut Cx, made: &Row) Stop!?NodeId {
+    let .ErrorUnion(sides) = cx.pool().type_key(made.subject) else { return Ok(None) }
+    let .Tuple(parts) = cx.pool().type_key(sides.err) else { return Ok(None) }
+    let Some(back) = parts.get(1) else { return Ok(None) }
+    if not cx.is_linear(*back)? { return Ok(None) }
+    let .Nominal(_) = cx.pool().type_key(*back) else {
+        return Err(cx.unimplemented("or_dispose of a linear part that is no named type"))
+    }
+    let info = cx.db().get(TypeOfDecl, QueryType.from(*back))?
+    let Some(decl) = info.release else {
+        return Err(cx.unimplemented("or_dispose of a linear part without a release method"))
+    }
+    let Some((ty, value)) = function_value(cx, decl)? else {
+        return Err(cx.unimplemented("or_dispose of a generic type"))
+    }
+    Ok(Some(cx.node(ty, made.at, .Const(Const { value, decl: Some(decl) }))?))
+}
+
+// Checks the written arguments against the row's; T0101 when their number is wrong.
+fn check_row_arguments(
+    @noescape cx: &mut Cx,
+    alloc: Allocator,
+    made: &Row,
+    args: []Node,
+) Stop!Checked {
+    var nodes = List(NodeId).init(alloc)
+    errdefer nodes.deinit()
+    var named: ?TypeId = None
+    var ok = true
+    for (i, kind) in made.row.args.enumerate() {
+        let Some(arg) = args.get(i) else { break }
+        if kind == Arg.Type {
+            named = Some(type_of(cx, *arg)?)
+            continue
+        }
+        let node = row_argument(cx, *arg, kind, made.subject)?
+        if cx.tree().ty(node) == ERROR { ok = false }
+        nodes.push(node)?
+    }
+    if args.len != made.row.args.len {
+        report_count(cx, made.at, made.row, args)?
+        ok = false
+    }
+    Ok(Checked { nodes: nodes.leak(), named, ok })
+}
+
+// One argument of the kind `kind`.
+fn row_argument(@noescape cx: &mut Cx, arg: Node, kind: Arg, subject: TypeId) Stop!NodeId {
+    match kind {
+        .Same => cx.value(arg, Expect.init(subject, Why.rule(.Arg))),
+        .Usize => cx.value(arg, Expect.init(USIZE, Why.rule(.Arg))),
+        .Index => index_operand(cx, arg),
+        .Value => {
+            let value = cx.value(arg, Expect.infer())?
+            with_default(cx, value)
+        },
+        .Pointee => {
+            let Some(pointee) = pointee_of(cx, subject) else {
+                return Err(cx.ctx().bug("body: a pointer method on a receiver that is no pointer"))
+            }
+            cx.value(arg, Expect.init(pointee, Why.rule(.Arg)))
+        },
+        .Slice => {
+            let Some(element) = element_of(cx, subject) else {
+                return Err(
+                    cx.ctx().bug("body: a sequence method on a receiver that is no sequence"),
+                )
+            }
+            let slice = cx.pool().slice_of(element, false)?
+            cx.value(arg, Expect.init(slice, Why.rule(.Arg)))
+        },
+        .Closure => Err(cx.unimplemented("closure arguments of built-in methods")),
+        .Type => Err(cx.ctx().bug("body: a type argument checked as a value")),
+        .SameVector | .Text | .Indices => Err(cx.unimplemented("this built-in method's arguments")),
+    }
+}
+
+// T0101 for a built-in method called with the wrong number of arguments: a missing argument at the
+// whole call, extra ones from the first to the last.
+fn report_count(@noescape cx: &mut Cx, at: Node, row: &MethodRow, args: []Node) Stop!void {
+    let alloc = cx.scratch()
+    let expected = row.args.len
+    let given = args.len
+    let word = if expected == 1 { "argument" } else { "arguments" }
+    let was = if given == 1 { "was" } else { "were" }
+    let takes = if expected == 0 {
+        message_of(alloc, fmt("`{}` takes no arguments", row.name).to_string(alloc))
+    } else {
+        message_of(
+            alloc,
+            fmt("`{}` takes {} {} but {} {} given", row.name, expected, word, given, was).to_string(
+                alloc,
+            ),
+        )
+    }
+    let label = if expected == 0 {
+        "expected no arguments"
+    } else {
+        message_of(alloc, fmt("expected {} {}", expected, word).to_string(alloc))
+    }
+    let few = given < expected
+    let help = if few {
+        if expected - given == 1 {
+            "pass the missing argument"
+        } else {
+            "pass the missing arguments"
+        }
+    } else if expected == 0 {
+        "write the variant without arguments: `Type.Variant`"
+    } else if given - expected == 1 {
+        "remove the last argument"
+    } else {
+        "remove the extra arguments"
+    }
+    var pos = cx.pos(at)
+    if not few and
+        expected > 0 and
+        args.get(expected) is Some(first) and
+        args.get(given - 1) is Some(last) {
+        pos = span_pos(cx, *first, *last)
+    }
+    let report = Report {
+        code: .WrongArgumentCount,
+        at: pos,
+        label,
+        message: takes,
+        help: Some(help)
+    }
+    report.send(cx)
+    Ok()
+}
+
+// What an array or a slice holds.
+fn element_of(cx: &Cx, ty: TypeId) ?TypeId {
+    match cx.pool().type_key(ty) {
+        .Slice(slice) => Some(slice.of),
+        .Array(array) => Some(array.of),
+        _ => None,
+    }
+}
+
+// What a raw pointer points to.
+fn pointee_of(cx: &Cx, ty: TypeId) ?TypeId {
+    match cx.pool().type_key(ty) {
+        .Ptr(pointer) => Some(pointer.to),
+        _ => None,
+    }
+}
+
+// What the receiver holds: the payload of an option, or an array's or slice's element.
+fn payload_of(cx: &Cx, ty: TypeId) ?TypeId {
+    match cx.pool().type_key(ty) {
+        .Option(inner) => Some(inner),
+        _ => element_of(cx, ty),
+    }
+}
+
+// The type of the call by the row's `Result`; `None` for a rule this part does not type.
+fn result_type(
+    @noescape cx: &mut Cx,
+    row: &MethodRow,
+    subject: TypeId,
+    named: ?TypeId,
+    nodes: []NodeId,
+) Stop!?TypeId {
+    let pool = cx.pool()
+    match row.result {
+        .Void => Ok(Some(VOID)),
+        .Bool => Ok(Some(BOOL)),
+        .Same | .SelfType => Ok(Some(subject)),
+        .OptionSame | .OptionSelf => Ok(Some(pool.option_of(subject)?)),
+        .ArgumentType => Ok(named),
+        .Pointee => Ok(pointee_of(cx, subject)),
+        .OptionVoid => Ok(Some(pool.option_of(VOID)?)),
+        .OptionRef | .OptionMutRef => {
+            let Some(inner) = payload_of(cx, subject) else { return Ok(None) }
+            let exclusive = row.result == Result.OptionMutRef
+            Ok(Some(pool.option_of(pool.ref_to(inner, exclusive)?)?))
+        },
+        .OptionSlice => {
+            let Some(inner) = element_of(cx, subject) else { return Ok(None) }
+            Ok(Some(pool.option_of(pool.slice_of(inner, false)?)?))
+        },
+        .OptionElement => Ok(element_of(cx, subject)),
+        .ResultNoBack => {
+            let .ErrorUnion(sides) = pool.type_key(subject) else { return Ok(None) }
+            let .Tuple(parts) = pool.type_key(sides.err) else { return Ok(None) }
+            let Some(error) = parts.get(0) else { return Ok(None) }
+            Ok(Some(pool.error_union(*error, sides.ok)?))
+        },
+        .ResultOk => {
+            let .Option(inner) = pool.type_key(subject) else { return Ok(None) }
+            let Some(error) = nodes.get(0) else { return Ok(None) }
+            Ok(Some(pool.error_union(cx.tree().ty(*error), inner)?))
+        },
+        .OptionOk | .OptionErr => {
+            let .ErrorUnion(sides) = pool.type_key(subject) else { return Ok(None) }
+            let side = if row.result == Result.OptionOk { sides.ok } else { sides.err }
+            Ok(Some(pool.option_of(side)?))
+        },
+        _ => Ok(None),
+    }
 }

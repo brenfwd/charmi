@@ -255,11 +255,25 @@ of `checked` that calls it.  `provide(engine)` registers a compute whose evaluat
 
 ## Part 5, body-call (M1).  Needs: parts 1 and 3, `sema/builtin`
 
-- `call.charmi`: direct calls, argument checking (T0101, T0109), evaluation order, `Reserved` borrows, the
-  release of operands evaluated before an early exit (4.6), `unsafe` functions and F0001, `extern` calls.
-- `method.charmi`: method calls through `member` and its steps, associated calls, `x.len` as a call.
-- `builtins.charmi`: built-in methods and intrinsics from `sema/builtin`'s rows, and the `@builtin` calls of
-  13.1 that need no other directory.  A compile-time builtin the interpreter's `Host` recognizes
+- [x] `call.charmi`, `callee.charmi`: direct calls, value calls, associated and module-path calls, argument
+  checking (T0101, T0102), defaults, evaluation order, `Reserved` borrows, `unsafe` and `extern` functions
+  (F0001).  Fixtures `calls`, `call_rejects` (wording probed against the installed compiler).
+  Left: T0109; the release of operands evaluated before an early exit (4.6: a hidden `Let` and release `Defer`
+  of a linear operand before a later one that may leave: `?`, `return`, `break`, `continue`; L0001 without a
+  release method); calls of generic functions, macros, closures, `!T` and `impl` results (part 6).
+- [x] `method.charmi`: method calls through `member` and its steps (receiver forms, T0103, T0602 naming the
+  method, N0004, I0002 on scalars), `x.len` as a call.  Left: `Slot` (`View` callee), `Bound` and `Duck`
+  (templates), method macros.
+- [ ] `builtins.charmi`: rows of `sema/builtin`'s method table for numbers, options, results, hand-backs
+  (`or_dispose` with its release callee), arrays and slices, raw pointers; fixtures `builtins`,
+  `builtin_rejects`.  Left: vector and mask rows, rows with a closure argument (`map`, `ok_or_else`,
+  `consume`, `map_err`, `or_else_back`), the `distinct`/secret rows (`raw`, `from`, `try_from`, `declassify`),
+  `try_from` on integer, float and enum types, the `Result` forms `OptionOfClosure`, `ResultOfClosure`,
+  `ResultErrOfClosure`, `BaseValue`, `Lane` and the vector ones; the `@builtin` calls of 13.1 (`BuiltinCall`
+  still stops as not implemented), the `Const` intrinsic rows and the `Host` ones (`Callee.Fn` of the host's
+  function reference); `Callee.Intrinsic` for the std declarations that name an intrinsic.
+- Waiting fixtures of parts 3 and 4: `defer f(x)`, `defer _ = f(x)`, `errdefer x.close()`, T0803 out of a
+  deferred call, L0004 and L0206 of a deferred call's result (`defers`, `defer_rejects`); `flow_counter`.  A compile-time builtin the interpreter's `Host` recognizes
   (`@comptime_alloc`, `@comptime_free`, `@comptime_slice`, `@compile_error`, ..) and a `Host` intrinsic row are
   written as `Callee.Fn` of the function reference the host names (10.2, 10.3.4 rule 5), never
   `Callee.Builtin`; a `Const` intrinsic row folds to a `Const` node here.
