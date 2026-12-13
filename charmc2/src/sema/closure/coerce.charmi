@@ -5,19 +5,38 @@
 //
 // Rows (every site):
 //   `fn` type with a `@noescape` promise      the same without it      `Convert(DropPromise)`
-//   closure without captures                  `fn(P..) R` it is called as   a function value (below)
+//   closure without captures                  `fn(P..) R` it is called as   `Const` of its thunk (below)
 // A closure with captures never coerces to a `fn` type (spec 3.3): it is passed where a closure
 // bound `comptime F: fn(..) R, f: F` takes it, or returned as `impl fn(..) R`.  `mismatch_words`
 // words the T0001 for such a pair as the installed compiler does.
 
+import base.decl.Segment
+import base.id.Run
 import base.stop.Stop
+import sema.closure.identity.CallShape
 import sema.closure.identity.call_shape
 import sema.closure.identity.is_closure_type
 import sema.ctx.cx.Cx
+import sema.tt.ids.BodyId
+import sema.tt.ids.LocalId
 import sema.tt.ids.NodeId
+import sema.tt.ids.Origin
+import sema.tt.node.Aggregate
+import sema.tt.node.Block
+import sema.tt.node.Borrow
+import sema.tt.node.Call
+import sema.tt.node.Const
 import sema.tt.node.Convert
+import sema.tt.node.Kind
+import sema.tt.node.Load
+import sema.tt.node.Use
+import sema.tt.tree.Body
+import sema.tt.tree.Local
 import types.key.FnKey
+import types.key.FnRef
+import types.key.FnValue
 import types.key.TypeId
+import types.key.ValueId
 
 /// The node that takes the checked `node` of type `have` to the function type `target`, or `None`
 /// when no function row applies (the caller then reports the mismatch).
@@ -31,10 +50,76 @@ pub fn coerce_fn(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: Type
     if not is_closure_type(cx, have) { return Ok(None) }
     let Some(shape) = call_shape(cx, have)? else { return Ok(None) }
     if shape.captures > 0 or not same_signature(cx, shape.call, target) { return Ok(None) }
-    Err(
-        cx.unimplemented(
-            "a closure without captures as a `fn` value (no thunk form in the typed tree)",
-        ),
+    if not is_plain_read(cx.tree().kind(node)) {
+        return Err(cx.unimplemented("a computed closure without captures as a `fn` value"))
+    }
+    let Some(body) = cx.tree().closure_body(have) else {
+        return Err(cx.unimplemented("a closure made in another function as a `fn` value"))
+    }
+    let thunk = thunk_value(cx, have, body, &shape)?
+    Ok(Some(cx.made(target, .Const(Const { value: thunk, decl: None }))?))
+}
+
+// True for the kinds of a capture-less closure's operand that have no effect to keep: its literal
+// or a read of a place.
+fn is_plain_read(kind: Kind) bool { kind == .Aggregate or kind == .Load }
+
+// The function reference of the thunk of the capture-less closure `have` (literal body `body`),
+// made in the tree on first use.  The thunk is a function of the closure's `fn(P..) R` type that
+// calls the closure's own function on an empty closure value, as rustc's closure shims do for a
+// closure reified to a function pointer: the closure function keeps one calling convention.
+fn thunk_value(@noescape cx: &mut Cx, have: TypeId, body: BodyId, shape: &CallShape) Stop!ValueId {
+    let host = cx.host()
+    let ctx = cx.ctx()
+    let .Nominal(held) = cx.pool().type_key(have) else {
+        return Err(ctx.bug("closure: a closure type that is no nominal type"))
+    }
+    let word = ctx.symbols.intern("thunk")?
+    let decl = host.decls.intern(ctx.symbols, Some(held.decl), Segment.unnamed(word, 0))?
+    let target = FnRef.Decl(decl)
+    let value = host.pool.intern_value(ctx, host.decls, .Fn(FnValue { ty: shape.call, target }))?
+    for id in cx.tree().body_ids().iter() {
+        if cx.tree().body(id).name == value { return Ok(value) }
+    }
+    let .Fn(key) = cx.pool().type_key(shape.call) else {
+        return Err(ctx.bug("closure: a closure whose call type is no function type"))
+    }
+    defer var args = List(NodeId).init(cx.scratch())
+    let empty = cx.made(have, .Aggregate(Aggregate { kind: .Closure(body), parts: &[] }))?
+    let storage = cx.made(have, .Temp(empty))?
+    let shared = host.pool.ref_to(have, false)?
+    args.push(cx.made(shared, .Borrow(Borrow { place: storage, kind: .Shared, implicit: true }))?)?
+    let params = thunk_params(cx, &key, &mut args)?
+    let call = Call { callee: .Fn(shape.function), args: args.as_slice(), spawn: None }
+    let result = cx.made(key.result, .Call(call))?
+    let block = Block { stmts: &[], tail: Some(result), is_unsafe: false }
+    let root = cx.made(key.result, .Block(block))?
+    _ = cx.thunk_body(Body { name: value, params, result: key.result, root, closure: None })?
+    Ok(value)
+}
+
+// Makes a parameter local for each parameter of `key` and pushes its read onto `args`.
+fn thunk_params(@noescape cx: &mut Cx, key: &FnKey, args: &mut List(NodeId)) Stop!Run(LocalId) {
+    var first: ?LocalId = None
+    for param in key.params {
+        let local = cx.local(Local {
+            name: None,
+            ty: param.ty,
+            syntax: None,
+            source: Origin.made().source,
+            kind: .Param,
+            mutable: false
+        })?
+        if first is None { first = Some(local) }
+        let place = cx.made(param.ty, .Local(local))?
+        let mode = if cx.is_copyable(param.ty)? { Use.Copy } else { Use.Move }
+        args.push(cx.made(param.ty, .Load(Load { place, mode }))?)?
+    }
+    Ok(
+        match first {
+            Some(start) => Run(LocalId).init(start, key.params.len.truncate(u32)),
+            None => Run(LocalId).empty(),
+        },
     )
 }
 
