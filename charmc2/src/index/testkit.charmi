@@ -1,0 +1,136 @@
+// index.testkit: what the tests of this directory share.
+//
+// Exports, each imported by name (`import index.testkit.parse_quietly`): `parse_quietly`,
+// `index_quietly`, `fixture_mismatches`, `render_problem`, `ProblemStyle`.  Only tests use it.
+
+import base.stop.Stop
+import base.testctx.TestCtx
+import base.text.U64_DIGITS
+import diag.buf.Buf
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import index.file.FileIndex
+import index.file.index_file
+import source.files.FileId
+import source.files.Files
+import std.embed.Dir
+import std.mem
+import std.str
+import syntax.parser.parse
+import syntax.tree.Syntax
+import syntax.tree.Tree
+
+/// The tree of `file`, parsed in a job of `kit`; its syntax problems are dropped.
+pub fn parse_quietly(kit: &TestCtx, alloc: Allocator, files: &Files, file: FileId) Stop!Tree {
+    let ctx = kit.ctx()
+    var problems = Buf.for_file(kit.scratch.allocator())
+    let parsed = parse(&ctx, alloc, files, file, &mut problems)
+    problems.deinit()
+    _ = ctx.finish()
+    parsed
+}
+
+/// The index of `syn`, made in a job of `kit`; its problems are dropped.
+pub fn index_quietly(kit: &TestCtx, alloc: Allocator, @noescape syn: Syntax) Stop!FileIndex {
+    let ctx = kit.ctx()
+    var problems = Buf.for_file(kit.scratch.allocator())
+    let indexed = index_file(&ctx, alloc, syn, &mut problems)
+    problems.deinit()
+    _ = ctx.finish()
+    indexed
+}
+
+/// How many fixtures `NAME.ext` of `fixtures` render other than their `NAME.expect`, each such
+/// rendering printed between marker lines.  `render(path, bytes)` renders a fixture.
+pub fn fixture_mismatches(
+    env: &Env,
+    fixtures: Dir,
+    ext: []u8,
+    comptime F: fn([]u8, []u8) Stop!List(u8),
+    render: F,
+) Stop!usize {
+    let alloc = env.allocator()
+    var call = render
+    var failed: usize = 0
+    for e in fixtures.entries() {
+        if not mem.ends_with(e.path, ext) { continue }
+        let name = e.path.slice(0, e.path.len - ext.len) ?? continue
+        var want_path = List(u8).init(alloc)
+        defer want_path.deinit()
+        want_path.extend_from_slice(name)?
+        want_path.extend_from_slice(".expect")?
+        let want = fixtures.get(want_path.as_slice()) ?? ""
+        let got = call(e.path, e.bytes)?
+        defer got.deinit()
+        if got.as_slice() != want {
+            failed += 1
+            env.eprintln("=== {}\n{}=== end", name, got.as_slice())
+        }
+    }
+    Ok(failed)
+}
+
+/// How `render_problem` writes a diagnostic.
+pub const ProblemStyle = struct {
+    /// Positions as `line:col` in this file; `None` writes `path:line:col` of an absolute
+    /// position, and a relative one is a bug.
+    pub file: ?FileId,
+    /// Also the primary label's text and the notes.
+    pub details: bool,
+}
+
+/// Appends `d` as the fixtures expect it: `error CODE line:col message`, then a line per label,
+/// note and help.
+pub fn render_problem(
+    files: &Files,
+    d: &Diagnostic,
+    style: ProblemStyle,
+    out: &mut List(u8),
+) Stop!void {
+    out.extend_from_slice(if d.severity == .Error { "error " } else { "warning " })?
+    out.extend_from_slice(d.code.text())?
+    out.push(b' ')?
+    // A diagnostic with no primary has no location, as `diag.human` renders it.
+    if d.primary is Some(primary) {
+        position(files, &primary.at, style.file, out)?
+        out.push(b' ')?
+    }
+    push_line(out, "", d.message)?
+    if style.details and d.primary is Some(primary) { push_line(out, "  primary ", primary.text)? }
+    for label in d.labels {
+        out.extend_from_slice("  label ")?
+        position(files, &label.at, style.file, out)?
+        push_line(out, " ", label.text)?
+    }
+    if style.details {
+        for note in d.notes { push_line(out, "  note: ", note)? }
+    }
+    if d.help is Some(help) { push_line(out, "  help: ", help)? }
+    Ok()
+}
+
+// Appends `head`, `text` and a line break.
+fn push_line(out: &mut List(u8), head: []u8, text: []u8) Stop!void {
+    out.extend_from_slice(head)?
+    out.extend_from_slice(text)?
+    out.push(b'\n')?
+    Ok()
+}
+
+// Appends where `at` is, as `ProblemStyle.file` says.
+fn position(files: &Files, at: &Pos, in_file: ?FileId, out: &mut List(u8)) Stop!void {
+    let (file, lo) = match *at {
+        .Abs(span) => (in_file ?? span.file, span.lo),
+        .Rel(offsets) => (in_file ?? return Err(.Bug), offsets.lo),
+    }
+    if in_file is None {
+        out.extend_from_slice(files.path(file))?
+        out.push(b':')?
+    }
+    let where = files.line_col(file, lo, .Bytes)
+    var digits = [0u8] ** U64_DIGITS
+    out.extend_from_slice(str.fmt_u64(&mut digits, where.line as u64))?
+    out.push(b':')?
+    out.extend_from_slice(str.fmt_u64(&mut digits, where.col as u64))?
+    Ok()
+}
