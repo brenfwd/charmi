@@ -5,8 +5,8 @@
 // The bytes (integers little-endian):
 //
 //     header   8 bytes magic and format version, 16 bytes fingerprint of the declared queries
-//              (slot, name, STORE and VERSION of each), then four u32: records, edges, index
-//              slots, blob bytes
+//              (slot, name, STORE and VERSION of each), four u32: records, edges, index slots,
+//              blob bytes, then 16 bytes fingerprint of everything after the header
 //     records  72 bytes each: u16 query slot, u16 flags, u32 first edge, u32 edge count,
 //              16 bytes stable key, 16 bytes result fingerprint, then (offset, length) of the key
 //              bytes, of the diagnostics and of the value in the blobs, u32 session bytes
@@ -16,7 +16,8 @@
 //     blobs    key bytes (`Q.KeyCodec.save`), diagnostics (`diag.codec`), values (`Q.save`)
 //
 // A stable key is the fingerprint of the key bytes: content only, the same in every session.
-// A table whose header does not match the engine that loads it is ignored: everything is computed.
+// A table whose header does not match the engine that loads it, or whose content does not match
+// the header's fingerprint of it (a damaged file), is ignored: everything is computed.
 //
 // A record is written for every node that is valid in the generation when it is saved (computed,
 // or validated, with everything it read); what the session never reached is not carried over.
@@ -34,20 +35,27 @@ import sema.query.gen.Core
 import sema.query.gen.Gen
 import sema.query.gen.Ops
 import sema.query.past.value_bytes
-import sema.query.state.Body
-import sema.query.state.DONE
 import sema.query.state.Kept
-import sema.query.state.LOADABLE
-import sema.query.state.RERUN
-import sema.query.state.TAG
+import sema.query.state.RecordBody
+import sema.query.state.State
 import std.mem
 import std.sync.Atomic
 import std.testing
 
-const MAGIC: [8]u8 = [b'C', b'H', b'Q', b'T', 1, 0, 0, 0]
-const HEADER_BYTES: usize = 40
+const MAGIC: [8]u8 = [b'C', b'H', b'Q', b'T', 2, 0, 0, 0]
 const RECORD_BYTES: usize = 72
-const FINGERPRINT_BYTES: usize = 16
+/// The bytes of a fingerprint in a table.
+pub(package) const FINGERPRINT_BYTES: usize = 16
+
+// Offsets inside the header.
+const AT_SCHEMA: usize = MAGIC.len
+const AT_RECORD_COUNT: usize = AT_SCHEMA + FINGERPRINT_BYTES
+const AT_EDGE_TOTAL: usize = AT_RECORD_COUNT + 4
+const AT_INDEX_SLOTS: usize = AT_EDGE_TOTAL + 4
+const AT_BLOB_BYTES: usize = AT_INDEX_SLOTS + 4
+const AT_CONTENT: usize = AT_BLOB_BYTES + 4
+/// The bytes of a table's header; the first record follows.
+pub(package) const HEADER_BYTES: usize = AT_CONTENT + FINGERPRINT_BYTES
 
 // Offsets inside a record.
 const AT_QUERY: usize = 0
@@ -55,7 +63,8 @@ const AT_FLAGS: usize = 2
 const AT_EDGES: usize = 4
 const AT_EDGE_COUNT: usize = 8
 const AT_KEY: usize = 12
-const AT_RESULT: usize = 28
+/// Where a record's result fingerprint is.
+pub(package) const AT_RESULT: usize = 28
 const AT_KEY_BYTES: usize = 44
 const AT_DIAGNOSTICS: usize = 52
 const AT_VALUE: usize = 60
@@ -213,17 +222,18 @@ const Layout = struct {
     fn read(bytes: []u8, schema: Fingerprint) ?Layout {
         if bytes.len < HEADER_BYTES { return None }
         if bytes.slice(0, MAGIC.len)? != &MAGIC { return None }
-        if not fingerprint_of(bytes, MAGIC.len).eql(&schema) { return None }
-        let count = u32_of(bytes, 24)
-        let edge_count = u32_of(bytes, 28) as usize
-        let index_slots = u32_of(bytes, 32) as usize
-        let blob_bytes = u32_of(bytes, 36) as usize
+        if not fingerprint_of(bytes, AT_SCHEMA).eql(&schema) { return None }
+        let count = u32_of(bytes, AT_RECORD_COUNT)
+        let edge_count = u32_of(bytes, AT_EDGE_TOTAL) as usize
+        let index_slots = u32_of(bytes, AT_INDEX_SLOTS) as usize
+        let blob_bytes = u32_of(bytes, AT_BLOB_BYTES) as usize
         if index_slots != 0 and not mem.is_power_of_two(index_slots) { return None }
         if index_slots < (count as usize) * 2 { return None }
         let edges = HEADER_BYTES + (count as usize).checked_mul(RECORD_BYTES)?
         let index = edges.checked_add(edge_count.checked_mul(4)?)?
         let blobs = index.checked_add(index_slots.checked_mul(4)?)?
         if blobs.checked_add(blob_bytes)? != bytes.len { return None }
+        if not fingerprint_of(bytes, AT_CONTENT).eql(&content_print(bytes)) { return None }
         let layout = Layout { count, edges, index, index_slots, blobs }
         if not layout.sound(bytes, edge_count, blob_bytes) { return None }
         Some(layout)
@@ -264,6 +274,13 @@ fn fingerprint_of(bytes: []u8, at: usize) Fingerprint {
     var raw = [0u8] ** FINGERPRINT_BYTES
     for offset in 0..FINGERPRINT_BYTES { raw[offset] = *(bytes.get(at + offset) ?? &0) }
     Fingerprint.from_bytes(&raw)
+}
+
+// The fingerprint of what follows the header of the whole table `bytes`.
+fn content_print(bytes: []u8) Fingerprint {
+    var hasher = Hasher.init()
+    hasher.update_bytes(bytes.slice(HEADER_BYTES, bytes.len) ?? "")
+    hasher.finish()
 }
 
 fn index_start(slot: usize, stable: &Fingerprint) usize {
@@ -390,7 +407,7 @@ pub(package) fn write_table(comptime H: type, db: &Db(H), out: &mut List(u8)) St
 }
 
 // The published record of `node` in `gen`.
-fn body_of(comptime H: type, gen: &Gen(H), node: Node) ?&Body {
+fn body_of(comptime H: type, gen: &Gen(H), node: Node) ?&RecordBody {
     let record = gen.peek_record(node)?
     record.body.get()
 }
@@ -466,7 +483,7 @@ fn row_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node) Stop!Row {
     var diagnostics = List(u8).init(alloc)
     errdefer diagnostics.deinit()
     let stored = encode_groups(db.core(), alloc, body.diags, &mut diagnostics)?
-    let rerun = body.flags & RERUN != 0 or ops.store is .Volatile or not stored
+    let rerun = body.flags.rerun or ops.store is .Volatile or not stored
     if rerun { diagnostics.clear() }
     let value: ?List(u8) = if rerun { None } else { value_of(H, db, ops, node, body)? }
     Ok(Row {
@@ -483,14 +500,16 @@ fn row_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node) Stop!Row {
 
 // The value bytes of a `.Value` node: from its cell when the value is in memory, else from the
 // loaded table when it was never read back.
-fn value_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node, body: &Body) Stop!?List(u8) {
+fn value_of(comptime H: type, db: &Db(H), ops: &Ops(H), node: Node, body: &RecordBody) Stop!?List(
+    u8,
+) {
     if not (ops.store is .Value) { return Ok(None) }
     let place = db.generation().place(node)?
-    if place.state.load(.Acquire) & TAG == DONE {
+    if State.done(place.state.load(.Acquire)) {
         let save = ops.save
         return save(db, node.key())
     }
-    if body.flags & LOADABLE == 0 { return Ok(None) }
+    if not body.flags.loadable { return Ok(None) }
     let Some(bytes) = value_bytes(H, db, place.record) else { return Ok(None) }
     var copy = List(u8).init(db.ctx().alloc())
     errdefer copy.deinit()
@@ -568,12 +587,15 @@ pub(package) fn decode_groups(core: &Core, alloc: Allocator, bytes: []u8) Stop!u
 fn assemble(schema: Fingerprint, parts: &Parts, out: &mut List(u8)) Stop!void {
     var index_slots: usize = if parts.count == 0 { 0 } else { 2 }
     while index_slots < (parts.count as usize) * 2 { index_slots *= 2 }
+    let start = out.len()
     out.extend_from_slice(&MAGIC)?
     out.extend_from_slice(&schema.to_bytes())?
     put_u32(out, parts.count)?
     put_u32(out, (parts.edges.len() / 4).truncate(u32))?
     put_u32(out, u32.try_from(index_slots) ?? return Err(.OutOfMemory))?
     put_u32(out, parts.blobs.len().truncate(u32))?
+    // The content's fingerprint, written once the content is.
+    out.resize(start + HEADER_BYTES, 0)?
     out.extend_from_slice(parts.records.as_slice())?
     out.extend_from_slice(parts.edges.as_slice())?
     let index_at = out.len()
@@ -589,6 +611,11 @@ fn assemble(schema: Fingerprint, parts: &Parts, out: &mut List(u8)) Stop!void {
         patch_u32(out, index_at + place * 4, record + 1)
     }
     out.extend_from_slice(parts.blobs.as_slice())?
+    let content = content_print(out.as_slice().slice(start, out.len()) ?? return Err(.Bug))
+    let at = start + AT_CONTENT
+    for (offset, byte) in content.to_bytes().enumerate() {
+        *(out.get_mut(at + offset) ?? return Err(.Bug)) = byte
+    }
     Ok()
 }
 
@@ -599,23 +626,33 @@ fn refused(opened: ?Table) bool {
     false
 }
 
-// A header for `schema` with no record, cut to `len` bytes.
-fn header_bytes(alloc: Allocator, schema: Fingerprint, len: usize) Stop!List(u8) {
+// A header for `schema` with no record and the content fingerprint `content`, cut to `len` bytes.
+fn header_bytes(alloc: Allocator, schema: Fingerprint, content: Fingerprint, len: usize) Stop!List(
+    u8,
+) {
     var bytes = List(u8).init(alloc)
     errdefer bytes.deinit()
     bytes.extend_from_slice(&MAGIC)?
     bytes.extend_from_slice(&schema.to_bytes())?
+    bytes.resize(AT_CONTENT, 0)?
+    bytes.extend_from_slice(&content.to_bytes())?
     bytes.resize(len, 0)?
     Ok(bytes)
 }
 
-test "a table that is not one is refused" (alloc: Allocator) {
+test "a table that is not one, or whose content is not what its header says, is refused" (
+    alloc: Allocator,
+) {
     let schema = Hasher.init().finish()
-    expect refused(Table.open(header_bytes(alloc, schema, 4)?, schema))
+    let empty = content_print(&[])
+    expect refused(Table.open(header_bytes(alloc, schema, empty, 4)?, schema))
     var hasher = Hasher.init()
     hasher.update_u8(1)
-    expect refused(Table.open(header_bytes(alloc, schema, HEADER_BYTES)?, hasher.finish()))
-    let opened = Table.open(header_bytes(alloc, schema, HEADER_BYTES)?, schema)
+    let other = hasher.finish()
+    expect refused(Table.open(header_bytes(alloc, schema, empty, HEADER_BYTES)?, other))
+    // The header's fingerprint of the content is not the content's.
+    expect refused(Table.open(header_bytes(alloc, schema, other, HEADER_BYTES)?, schema))
+    let opened = Table.open(header_bytes(alloc, schema, empty, HEADER_BYTES)?, schema)
     let Some(table) = opened else { return Err(testing.fail("an empty table was refused")) }
     defer table.deinit()
     expect table.count == 0
