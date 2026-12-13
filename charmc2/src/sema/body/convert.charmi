@@ -1,0 +1,404 @@
+// sema.body.convert: the coercion table, and the type-mismatch diagnostic when no row applies.
+//
+// Exports, each imported by name (`import sema.body.convert.convert`): `convert`, `fold_int`,
+// `fold_float`, `report_int_range`, `num_of`, `float_of`, `syntax_of`, `push_text`, `IntWords`.
+//
+// `convert(cx, node, want)`: equal types give the node; `ERROR` on either side gives the node and
+// reports nothing; otherwise the first row whose sites hold `want.why.site` makes the node, or no
+// row applies and T0001 is reported (`Cx.mismatch_with`) with the help the installed compiler
+// gives for that pair of types.  The rows of this part, in order (every site):
+//
+//   `never`                      any            `Convert(Never)`
+//   `comptime_int`, char literal integer type   a folded `Const` (T0401 when it does not fit)
+//   `comptime_float`             `f32`, `f64`   a folded `Const` (T0401 when it does not fit)
+//   `&[N]T`, `&mut [N]T`         `[]T`          `Cast(ArrayToSlice)`; `&mut [N]T` to `[]mut T` too
+//   `&mut T`                     `&T`           `Cast(MutToShared)`
+//   `Range(T, a, b)`             `T`            `Cast(FromRange)`; a wider range: `Cast(ToRange)`
+//   `T`                          `?T`           `ToOption`, after a row from `T` to the payload
+//
+// A node a row makes has no syntax of its own (it is implicit), except a folded `Const`, which
+// stands for the literal or name it folds.
+
+import base.decl.DeclId
+import base.stop.Stop
+import cir.inst.CastKind
+import diag.diagnostic.message_of
+import sema.body.numbers.F32_MAX
+import sema.body.numbers.Num
+import sema.body.numbers.fits
+import sema.body.numbers.float_text
+import sema.body.numbers.range_text
+import sema.body.numbers.wider
+import sema.body.numbers.write_decimal
+import sema.ctx.cx.Cx
+import sema.ctx.cx.Found
+import sema.ctx.expect.Expect
+import sema.tt.ids.NodeId
+import std.str.format.FormatError
+import sema.tt.node.Const
+import sema.tt.node.Conv
+import sema.tt.node.Convert
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import types.key.BOOL
+import types.key.BigValue
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.FloatKind
+import types.key.FloatValue
+import types.key.F32
+import types.key.F64
+import types.key.IntKind
+import types.key.IntValue
+import types.key.NEVER
+import types.key.TypeId
+import types.key.U32
+import types.key.U8
+import types.key.ValueId
+import types.key.int_type
+import types.pool.Pool
+
+/// Which literal a T0401 about an integer is worded for.
+pub const IntWords = enum {
+    /// An integer literal or constant: `integer 300 does not fit in `u8``.
+    Integer,
+    /// A character literal: `char literal U+00E9 does not fit in `i8``.
+    Char,
+}
+
+/// The checked node `node`, converted to `want` by the coercion table.
+pub fn convert(@noescape cx: &mut Cx, node: NodeId, want: Expect) Stop!NodeId {
+    let target = want.ty ?? return Ok(node)
+    let have = cx.tree().ty(node)
+    if have == target or have == ERROR or target == ERROR { return Ok(node) }
+    if coerce(cx, node, have, target)? is Some(made) { return Ok(made) }
+    mismatch(cx, node, have, want)
+}
+
+// The node the first applicable row makes of `node` for `target`; `None` when no row applies.
+// `T` to `?T` peels the options of `target` until a row or equality takes `have` to the payload,
+// then wraps the result once per option peeled.
+fn coerce(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: TypeId) Stop!?NodeId {
+    defer var wraps = List(TypeId).init(cx.scratch())
+    var goal = target
+    let base = loop {
+        if have == goal { break node }
+        if row(cx, node, have, goal)? is Some(made) { break made }
+        let .Option(payload) = cx.pool().type_key(goal) else { return Ok(None) }
+        wraps.push(goal)?
+        goal = payload
+    }
+    if cx.tree().ty(base) == ERROR { return Ok(Some(base)) }
+    var made = base
+    while wraps.pop() is Some(option) { made = implicit(cx, option, .ToOption, made)? }
+    Ok(Some(made))
+}
+
+// The node the first row other than `T` to `?T` makes of `node` for `target`.
+fn row(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: TypeId) Stop!?NodeId {
+    if have == NEVER { return Ok(Some(implicit(cx, target, .Never, node)?)) }
+    let to = cx.pool().type_key(target)
+    if have == COMPTIME_INT or is_char_literal(cx, node, have) {
+        if to is .Int(kind) { return Ok(Some(fold_node(cx, node, kind)?)) }
+    }
+    if have == COMPTIME_FLOAT and to is .Float(kind) {
+        let Some(at) = syntax_of(cx, node) else { return Err(cx.ctx().bug("body: a float constant without syntax")) }
+        let (value, decl) = constant_of(cx, node)?
+        return Ok(Some(fold_float(cx, at, float_of(cx.pool(), value), kind, decl)?))
+    }
+    if cast_of(cx, have, target)? is Some(kind) { return Ok(Some(implicit(cx, target, .Cast(kind), node)?)) }
+    Ok(None)
+}
+
+/// The number a float value holds.
+pub fn float_of(pool: &Pool, value: ValueId) f64 {
+    if pool.value_key(value) is .Float(float) { float.bits.bit_cast(f64) } else { 0.0 }
+}
+
+// The cast that takes `have` to `target` by a row of the table, if one does.
+fn cast_of(cx: &Cx, have: TypeId, target: TypeId) Stop!?CastKind {
+    let pool = cx.pool()
+    match (pool.type_key(have), pool.type_key(target)) {
+        (.Ref(from), .Slice(to)) => {
+            if pool.type_key(from.to) is .Array(array) and array.of == to.of and (from.exclusive or not to.mutable) {
+                return Ok(Some(.ArrayToSlice))
+            }
+            Ok(None)
+        },
+        (.Ref(from), .Ref(to)) => {
+            if from.exclusive and not to.exclusive and from.to == to.to { return Ok(Some(.MutToShared)) }
+            Ok(None)
+        },
+        (.Range(from), .Range(to)) => {
+            if from.of == to.of and within(cx, from.lo, to.lo) and within(cx, to.hi, from.hi) {
+                return Ok(Some(.ToRange))
+            }
+            Ok(None)
+        },
+        (.Range(from), _) => Ok(if from.of == target { Some(.FromRange) } else { None }),
+        _ => Ok(None),
+    }
+}
+
+// `low <= high` for two `comptime_int` bounds of ranges.
+fn within(cx: &Cx, high: ValueId, low: ValueId) bool {
+    let a = num_of(cx.pool(), low)
+    let b = num_of(cx.pool(), high)
+    if a.is_wide() or b.is_wide() { return false }
+    match (a.negative, b.negative) {
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => a.low >= b.low,
+        (true, true) => a.low <= b.low,
+    }
+}
+
+// A conversion the program did not write.
+fn implicit(@noescape cx: &mut Cx, ty: TypeId, conv: Conv, operand: NodeId) Stop!NodeId {
+    cx.made(ty, .Convert(Convert { conv, operand, implicit: true }))
+}
+
+/// The syntax node of the current source that `node` was made for; `None` for a node made
+/// without syntax or in another source.
+pub fn syntax_of(cx: &Cx, node: NodeId) ?Node {
+    let origin = cx.tree().origin(node)
+    let top = cx.source()
+    if origin.source != top.id { return None }
+    let syn = origin.syntax?
+    top.syntax.node_in_item(top.item, syn.raw())
+}
+
+// True for a node that is a character literal: a `u32` that still takes any integer type.
+fn is_char_literal(cx: &Cx, node: NodeId, have: TypeId) bool {
+    if have != U32 or not (cx.tree().node(node) is .Const(_)) { return false }
+    let Some(at) = syntax_of(cx, node) else { return false }
+    cx.source().syntax.kind(at) == .CharLit
+}
+
+// The value and named declaration of a `Const` node.
+fn constant_of(cx: &Cx, node: NodeId) Stop!(ValueId, ?DeclId) {
+    let Const { value, decl } = if cx.tree().node(node) is .Const(made) { made } else {
+        return Err(cx.ctx().bug("body: a compile-time number that is not a constant"))
+    }
+    Ok((value, decl))
+}
+
+// The `Const` node `node`, a `comptime_int` or a char literal, folded into `kind`.
+fn fold_node(@noescape cx: &mut Cx, node: NodeId, kind: IntKind) Stop!NodeId {
+    let Some(at) = syntax_of(cx, node) else { return Err(cx.ctx().bug("body: an integer constant without syntax")) }
+    let (value, decl) = constant_of(cx, node)?
+    let words = if cx.tree().ty(node) == COMPTIME_INT { IntWords.Integer } else { IntWords.Char }
+    fold_int(cx, at, value, kind, decl, words)
+}
+
+/// The integer a `comptime_int` or sized integer value holds; the limbs of a wide one are the
+/// pool's.
+pub fn num_of(pool: &Pool, value: ValueId) Num {
+    match pool.value_key(value) {
+        .Int(int) => {
+            let signed = if pool.type_key(int.ty) is .Int(kind) { kind.signed() } else { true }
+            Num.of_value(int, signed)
+        },
+        .Big(big) => num_of_big(big),
+        _ => Num.small(0),
+    }
+}
+
+fn num_of_big(big: BigValue) Num {
+    if big.limbs.len > 2 { return Num { negative: big.negative, low: 0, limbs: big.limbs } }
+    let low = *(big.limbs.get(0) ?? &0) as u128 | (*(big.limbs.get(1) ?? &0) as u128) << 64
+    Num { negative: big.negative, low, limbs: &[] }
+}
+
+/// The integer `value` (a `comptime_int`, or a `u32` of a char literal) as a value of `kind` for
+/// the syntax `at`, or T0401 there and an `Error`.
+pub fn fold_int(
+    @noescape cx: &mut Cx,
+    at: Node,
+    value: ValueId,
+    kind: IntKind,
+    decl: ?DeclId,
+    words: IntWords,
+) Stop!NodeId {
+    let ty = int_type(kind)
+    let num = num_of(cx.host().pool, value)
+    if not fits(&num, kind) {
+        report_int_range(cx, at, value, kind, words)?
+        return cx.error_node(at)
+    }
+    let bits = num.bits()
+    let ctx = cx.ctx()
+    let host = cx.host()
+    let folded = host.pool.intern_value(ctx, host.decls, .Int(IntValue { ty, bits }))?
+    cx.node(ty, at, .Const(Const { value: folded, decl }))
+}
+
+/// T0401 at `at` for the integer `value`, which does not fit `kind`.
+pub fn report_int_range(@noescape cx: &mut Cx, at: Node, value: ValueId, kind: IntKind, words: IntWords) Stop!void {
+    let alloc = cx.scratch()
+    let num = num_of(cx.host().pool, value)
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, int_type(kind))?
+    defer var message = List(u8).init(alloc)
+    match words {
+        .Integer => {
+            message.extend_from_slice("integer ")?
+            write_decimal(alloc, &mut message, &num)?
+        },
+        .Char => push_text(alloc, &mut message, fmt("char literal U+{:04X}", num.low).to_string(alloc))?,
+    }
+    push_text(alloc, &mut message, fmt(" does not fit in `{}`", shown.as_slice()).to_string(alloc))?
+    defer var label = List(u8).init(alloc)
+    push_text(alloc, &mut label, fmt("out of range for `{}` (", shown.as_slice()).to_string(alloc))?
+    range_text(&mut label, kind)?
+    label.push(b')')?
+    defer var help = List(u8).init(alloc)
+    int_range_help(cx, &num, kind, words, &mut help)?
+    var made = cx.diag(.IntLiteralOutOfRange, at, label.as_slice(), message.as_slice())?
+    if help.len() > 0 { made.help(help.as_slice()) }
+    cx.report(made.finish())
+    Ok()
+}
+
+/// Appends formatted text to `out`.
+pub fn push_text(alloc: Allocator, out: &mut List(u8), text: FormatError!String) Stop!void {
+    out.extend_from_slice(message_of(alloc, text))?
+    Ok()
+}
+
+// The help of T0401 for an integer: the type that would hold it.  Nothing when no type does.
+fn int_range_help(cx: &Cx, num: &Num, kind: IntKind, words: IntWords, out: &mut List(u8)) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    if words == .Char {
+        cx.write_type(&mut shown, int_type(kind))?
+        let text = "compare it as a `u32`: convert the other side with `as u32`, or write a char that fits in `"
+        out.extend_from_slice(text)?
+        out.extend_from_slice(shown.as_slice())?
+        return Ok(out.push(b'`')?)
+    }
+    let Some(holder) = wider(num, kind) else {
+        if num.is_wide() {
+            out.extend_from_slice("no integer type holds more than 128 bits: compute the constant in `comptime` code and keep a smaller result")?
+        }
+        return Ok()
+    }
+    cx.write_type(&mut shown, int_type(holder))?
+    if num.negative and not kind.signed() {
+        out.extend_from_slice("a negative value needs a signed type, such as `")?
+    } else {
+        out.extend_from_slice("use a wider type, such as `")?
+    }
+    out.extend_from_slice(shown.as_slice())?
+    Ok(out.push(b'`')?)
+}
+
+/// The float constant `value` as a value of `kind` for the syntax `at`, or T0401 there (a value
+/// too large for `f32`) and an `Error`.
+pub fn fold_float(
+    @noescape cx: &mut Cx,
+    at: Node,
+    value: f64,
+    kind: FloatKind,
+    decl: ?DeclId,
+) Stop!NodeId {
+    let magnitude = if value < 0.0 { -value } else { value }
+    let (ty, bits) = match kind {
+        .F64 => (F64, value.bit_cast(u64)),
+        .F32 => {
+            if magnitude > F32_MAX and magnitude == magnitude {
+                report_float_range(cx, at, value)?
+                return cx.error_node(at)
+            }
+            (F32, f32.round_from(value).bit_cast(u32) as u64)
+        },
+    }
+    let ctx = cx.ctx()
+    let host = cx.host()
+    let made = host.pool.intern_value(ctx, host.decls, .Float(FloatValue { ty, bits }))?
+    cx.node(ty, at, .Const(Const { value: made, decl }))
+}
+
+fn report_float_range(@noescape cx: &mut Cx, at: Node, value: f64) Stop!void {
+    let alloc = cx.scratch()
+    defer var message = List(u8).init(alloc)
+    message.extend_from_slice("float constant ")?
+    float_text(alloc, &mut message, value)?
+    message.extend_from_slice(" is out of range for `f32`")?
+    var made = cx.diag(.IntLiteralOutOfRange, at, "too large for `f32`", message.as_slice())?
+    made.help("use a smaller value, or a wider float type such as `f64`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// T0001 for `node`, with what was found worded as the installed compiler words it and its help.
+fn mismatch(@noescape cx: &mut Cx, node: NodeId, have: TypeId, want: Expect) Stop!NodeId {
+    let Some(at) = syntax_of(cx, node) else { return Err(cx.ctx().bug("body: a mismatch without syntax")) }
+    let kind = cx.source().syntax.kind(at)
+    let target = want.ty ?? return Ok(node)
+    defer var help = List(u8).init(cx.scratch())
+    help_of(cx, at, kind, have, target, &mut help)?
+    let line: ?[]u8 = if help.len() > 0 { Some(help.as_slice()) } else { None }
+    cx.mismatch_with(at, found_of(have, kind), want, line)
+}
+
+// What was found: a type, or the words for a constant that has no run-time type yet.
+fn found_of(have: TypeId, kind: NodeKind) Found {
+    if have == COMPTIME_INT { return .Text("integer constant") }
+    if have == COMPTIME_FLOAT { return .Text("float constant") }
+    match kind {
+        .StrLit | .RawStrLit | .HexLit => .Text("a string literal (`Str`)"),
+        _ => .Type(have),
+    }
+}
+
+// The help line of a mismatch between `have` and `target`, as the installed compiler gives it,
+// into `out`; nothing when it gives none.
+fn help_of(cx: &Cx, at: Node, kind: NodeKind, have: TypeId, target: TypeId, out: &mut List(u8)) Stop!void {
+    let pool = cx.pool()
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let to = pool.type_key(target)
+    if target == BOOL and pool.type_key(have) is .Int(_) {
+        return Ok(out.extend_from_slice("an integer is not a condition: compare it, as in `n != 0`")?)
+    }
+    if have == COMPTIME_INT and kind == .IntLit and to is .Float(_) {
+        let text = syn.token_text(syn.main_token(at))
+        return push_text(alloc, out, fmt("write a float literal: `{}.0`", text).to_string(alloc))
+    }
+    if kind == .StrLit and (target == U8 or target == U32) {
+        return single_char_help(cx, at, target == U8, out)
+    }
+    let (.Int(from), .Int(into)) = (pool.type_key(have), to) else { return Ok() }
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, target)?
+    let name = shown.as_slice()
+    if kind == .ByteLit {
+        return push_text(alloc, out, fmt("byte literals are `u8` (spec 2): convert it with `as {}`", name).to_string(alloc))
+    }
+    if lossless(from, into) {
+        return push_text(alloc, out, fmt("widen it with `as`: `x as {}` (lossless, spec 5.2)", name).to_string(alloc))
+    }
+    push_text(alloc, out, fmt("`{}.try_from(x)` converts it with a range check and returns `?{}`", name, name).to_string(alloc))
+}
+
+// For a string literal of one character where an integer is expected: write a character.
+fn single_char_help(cx: &Cx, at: Node, byte: bool, out: &mut List(u8)) Stop!void {
+    let syn = cx.source().syntax
+    let text = syn.token_text(syn.main_token(at))
+    let inner = text.slice(1, text.len - 1) ?? return Ok()
+    if inner.len != 1 { return Ok() }
+    out.extend_from_slice("a character is written with single quotes: `")?
+    if byte { out.push(b'b')? }
+    out.push(b'\'')?
+    out.extend_from_slice(inner)?
+    out.extend_from_slice("'`; double quotes make a string")?
+    Ok()
+}
+
+// Whether every value of `from` is a value of `into`.
+fn lossless(from: IntKind, into: IntKind) bool {
+    if into.bits() <= from.bits() { return false }
+    from.signed() == into.signed() or not from.signed()
+}

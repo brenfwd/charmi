@@ -1,0 +1,307 @@
+// sema.body.block: blocks, statements, `let` and `var`, `unsafe` blocks and `return`.
+//
+// Exports, each imported by name (`import sema.body.block.check_block`): `check_block`,
+// `unsafe_block`, `return_value`, `type_of`.
+//
+// A block is a scope (`index` bound its names) and a list of statements; its last child, when
+// it is an expression, is its value (the tail), converted to what the block is expected to give.
+// Where the block is expected to give `void`, its last expression is a statement like the others
+// (the installed compiler accepts `fn f() void { 5 }`).  A block with a statement of type `never`
+// diverges: its type is `never` unless it has a tail.  A block that has no tail where a value is
+// expected is T0001 at its closing brace.  Statements are checked one by one, after a diverging
+// one too.  An expression statement's value is discarded: an `E!T` is T0905 (a warning) and a
+// linear value is L0004.
+//
+// `let` and `var` with a type check their initializer against it (site `Let`); without one the
+// initializer is inferred and a literal takes its default type (`i32`, `f64`).  A local whose
+// initializer failed has the type `ERROR`, so its uses report nothing.
+
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic
+import diag.diagnostic.Pos
+import sema.body.convert.push_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Expect
+import sema.ctx.expect.Why
+import sema.decl.standin.Site
+import sema.decl.standin.type_of_syntax
+import sema.tt.ids.NodeId
+import sema.tt.node.Block
+import sema.tt.node.Let
+import sema.tt.tree.Local
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.view.LetView
+import types.key.COMPTIME_FLOAT
+import types.key.COMPTIME_INT
+import types.key.ERROR
+import types.key.F64
+import types.key.I32
+import types.key.NEVER
+import types.key.TypeId
+import types.key.VOID
+
+/// The block `at`, its value converted to `want`; `is_unsafe` for the block of `unsafe`.
+pub fn check_block(@noescape cx: &mut Cx, at: Node, want: Expect, is_unsafe: bool) Stop!NodeId {
+    defer var children = List((Node, bool)).init(cx.scratch())
+    let syn = cx.source().syntax
+    for child in syn.list(at) { children.push((child, is_expression(syn.kind(child))))? }
+    defer var stmts = List(NodeId).init(cx.scratch())
+    var tail: ?NodeId = None
+    var diverges = false
+    let count = children.len()
+    for (index, (child, expression)) in children.as_slice().enumerate() {
+        let last = index + 1 == count
+        if last and expression and want.ty != Some(VOID) {
+            tail = Some(cx.value(child, want)?)
+            break
+        }
+        let made = statement(cx, child)?
+        if cx.tree().ty(made) == NEVER { diverges = true }
+        stmts.push(made)?
+    }
+    let ty = if tail is Some(value) { cx.tree().ty(value) } else if diverges { NEVER } else { VOID }
+    if tail is None and not diverges and needs_value(want) {
+        report_no_value(cx, at, want)?
+        return cx.error_node(at)
+    }
+    let block = cx.node(ty, at, .Block(Block { stmts: stmts.as_slice(), tail, is_unsafe }))?
+    if tail is Some(_) { return Ok(block) }
+    cx.convert(block, want)
+}
+
+/// `unsafe { .. }`: its block, counted in the body's unsafe depth while it is checked.
+pub fn unsafe_block(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let Some(inner) = cx.source().syntax.child(at, 0) else { return cx.error_node(at) }
+    let entered = cx.body_frame()?
+    entered.unsafe_depth += 1
+    let made = check_block(cx, inner, want, true)
+    let left = cx.body_frame()?
+    left.unsafe_depth -= 1
+    made
+}
+
+/// `return` and `return value`: the value checked against the body's result (site `Return`);
+/// the node has the type `never`.
+pub fn return_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let result = cx.body_frame()?.result
+    let value = match cx.source().syntax.child(at, 0) {
+        Some(written) => {
+            let expected = Expect { ty: result.ty, why: Why { site: .Return, from: result.why.from } }
+            Some(cx.value(written, expected)?)
+        },
+        None => {
+            if needs_value(result) {
+                report_missing_value(cx, at, result)?
+                return cx.error_node(at)
+            }
+            None
+        },
+    }
+    let made = cx.node(NEVER, at, .Return(value))?
+    cx.convert(made, want)
+}
+
+// True where a value other than `void` is expected.
+fn needs_value(want: Expect) bool {
+    let Some(ty) = want.ty else { return false }
+    ty != VOID and ty != ERROR and ty != NEVER
+}
+
+// True for the kinds that are expressions in a block (anything but a statement form).
+fn is_expression(kind: NodeKind) bool {
+    match kind {
+        .Let | .Var | .Const | .Assign | .Defer | .Errdefer | .Expect => false,
+        _ => true,
+    }
+}
+
+// One statement of a block.
+fn statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    match cx.source().syntax.kind(at) {
+        .Let | .Var => let_statement(cx, at),
+        .Const => Err(cx.unimplemented("constants in a block")),
+        .Assign => Err(cx.unimplemented("assignments")),
+        .Defer | .Errdefer => Err(cx.unimplemented("defer and errdefer")),
+        .Expect => Err(cx.unimplemented("expect")),
+        _ => {
+            let made = cx.value(at, Expect.infer())?
+            discard(cx, at, made)?
+            Ok(made)
+        },
+    }
+}
+
+// What may not be dropped in statement position: an `E!T` (T0905), a linear value (L0004).
+fn discard(@noescape cx: &mut Cx, at: Node, made: NodeId) Stop!void {
+    let ty = cx.tree().ty(made)
+    if ty == ERROR or ty == VOID or ty == NEVER { return Ok() }
+    if cx.pool().type_key(ty) is .ErrorUnion(_) { return report_unused_result(cx, at, ty) }
+    if cx.is_linear(ty)? { return report_discarded(cx, at) }
+    Ok()
+}
+
+// T0905 (a warning): an `E!T` in statement position.
+fn report_unused_result(@noescape cx: &mut Cx, at: Node, ty: TypeId) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, ty)?
+    defer var message = List(u8).init(alloc)
+    push_text(alloc, &mut message, fmt("the `{}` result of this expression is never used", shown.as_slice()).to_string(alloc))?
+    let built = cx.diag(.UnusedErrorResult, at, "this `E!T` is never used", message.as_slice())?
+    var made = built
+    made.help("handle it with `?` or `match`, or discard it with `_ = e`")
+    cx.report(made.finish())
+    Ok()
+}
+
+// L0004: a linear value in statement position, named by its text; a local's binding is labelled.
+fn report_discarded(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let span = syn.span(at)
+    let name = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    defer var message = List(u8).init(alloc)
+    push_text(alloc, &mut message, fmt("linear value `{}` is discarded", name).to_string(alloc))?
+    defer var created = List(u8).init(alloc)
+    push_text(alloc, &mut created, fmt("`{}` created here", name).to_string(alloc))?
+    defer var help = List(u8).init(alloc)
+    push_text(alloc, &mut help, fmt("linear values must be consumed: pass, return, or destructure `{}`", name).to_string(alloc))?
+    let built = cx.diag(.LinearValueDiscarded, at, "value discarded here", message.as_slice())?
+    var made = built
+    if binding_pos(cx, at) is Some(pos) { made.label(pos, created.as_slice()) }
+    made.help(help.as_slice())
+    cx.report(made.finish())
+    Ok()
+}
+
+// Where the local a name reads was declared.
+fn binding_pos(cx: &Cx, at: Node) ?Pos {
+    let local = cx.local_of(at)?
+    let offset = cx.source().scopes.local(local).node
+    let source = cx.source()
+    let declared = source.syntax.node_in_item(source.item, offset)?
+    Some(cx.pos(declared))
+}
+
+// T0001 at a block's closing brace: the block ends without the value it must give.
+fn report_no_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, want.ty ?? ERROR)?
+    let name = shown.as_slice()
+    defer var message = List(u8).init(alloc)
+    push_text(alloc, &mut message, fmt("mismatched types: expected `{}`, found `void`", name).to_string(alloc))?
+    defer var label = List(u8).init(alloc)
+    push_text(alloc, &mut label, fmt("block ends without a value of type `{}`", name).to_string(alloc))?
+    defer var help = List(u8).init(alloc)
+    push_text(alloc, &mut help, fmt("end the block with an expression of type `{}`, or `return` a value", name).to_string(alloc))?
+    var made = diagnostic.Builder.init(alloc, .TypeMismatch, closing_brace(cx, at), label.as_slice(), message.as_slice())
+    made.help(help.as_slice())
+    cx.report(made.finish())
+    Ok()
+}
+
+// Where a block's closing brace is: its last token (the block itself in an expansion).
+fn closing_brace(cx: &Cx, at: Node) Pos {
+    let source = cx.source()
+    if source.site is Some(_) { return cx.pos(at) }
+    let tokens = source.syntax.tokens(at)
+    let Some(last) = tokens.get(tokens.len - 1) else { return cx.pos(at) }
+    let span = source.syntax.token_span(last)
+    Pos.rel(span.lo.saturating_sub(source.base), span.hi.saturating_sub(source.base))
+}
+
+// T0001: `return` without a value where the body gives one.
+fn report_missing_value(@noescape cx: &mut Cx, at: Node, result: Expect) Stop!void {
+    let alloc = cx.scratch()
+    defer var shown = List(u8).init(alloc)
+    cx.write_type(&mut shown, result.ty ?? ERROR)?
+    let name = shown.as_slice()
+    defer var message = List(u8).init(alloc)
+    push_text(alloc, &mut message, fmt("`return` without a value in a function returning `{}`", name).to_string(alloc))?
+    defer var label = List(u8).init(alloc)
+    push_text(alloc, &mut label, fmt("expected a value of type `{}`", name).to_string(alloc))?
+    defer var help = List(u8).init(alloc)
+    push_text(alloc, &mut help, fmt("write `return <value of type {}>`", name).to_string(alloc))?
+    let built = cx.diag(.TypeMismatch, at, label.as_slice(), message.as_slice())?
+    var made = built
+    made.help(help.as_slice())
+    cx.report(made.finish())
+    Ok()
+}
+
+// `let NAME [: T] = value` and `var NAME [: T] = value`.
+fn let_statement(@noescape cx: &mut Cx, at: Node) Stop!NodeId {
+    let syn = cx.source().syntax
+    let Some(view) = LetView.from(syn, at) else { return Err(cx.ctx().bug("body: a let that is not one")) }
+    if view.otherwise() is Some(_) { return Err(cx.unimplemented("let .. else")) }
+    let (Some(pattern), Some(value)) = (view.pattern(), view.value()) else { return cx.error_node(at) }
+    if syn.kind(pattern) != .Name { return Err(cx.unimplemented("patterns in let")) }
+    let want = match view.ty() {
+        Some(written) => Expect.init(type_of(cx, written)?, Why.rule(.Let)),
+        None => Expect { ty: None, why: Why.rule(.Let) },
+    }
+    var init = cx.value(value, want)?
+    if want.ty is None { init = with_default(cx, init)? }
+    let Some(index_local) = cx.declared(pattern) else { return Err(cx.ctx().bug("body: a let name the index did not declare")) }
+    let declared = *cx.source().scopes.local(index_local)
+    let origin = cx.origin(pattern)
+    let local = cx.local(Local {
+        name: Some(declared.name),
+        ty: cx.tree().ty(init),
+        syntax: origin.syntax,
+        source: origin.source,
+        kind: .Named,
+        mutable: declared.mutable,
+    })?
+    cx.bind(index_local, .Local(local))?
+    cx.node(VOID, at, .Let(Let { local, init }))
+}
+
+// A compile-time number bound without a type takes its default type.
+fn with_default(@noescape cx: &mut Cx, init: NodeId) Stop!NodeId {
+    let ty = cx.tree().ty(init)
+    if ty == COMPTIME_INT { return cx.convert(init, Expect.init(I32, Why.rule(.Let))) }
+    if ty == COMPTIME_FLOAT { return cx.convert(init, Expect.init(F64, Why.rule(.Let))) }
+    Ok(init)
+}
+
+// N0001 for a type expression the stand-in of `sema/tyexpr` does not know, worded as it words it.
+fn report_unknown_type(@noescape cx: &mut Cx, at: Node) Stop!void {
+    let alloc = cx.scratch()
+    let syn = cx.source().syntax
+    let span = syn.span(at)
+    let text = syn.bytes.slice(span.lo as usize, span.hi as usize) ?? ""
+    defer var message = List(u8).init(alloc)
+    push_text(alloc, &mut message, fmt("cannot find type `{}` in this scope", text).to_string(alloc))?
+    let built = cx.diag(.UnknownName, at, "not found", message.as_slice())?
+    cx.report(built.finish())
+    Ok()
+}
+
+/// The type a type expression written in the body stands for.  Types by syntax only, through the
+/// stand-in of `sema/tyexpr` until it lands; its problems are reported into the check.
+pub fn type_of(@noescape cx: &mut Cx, at: Node) Stop!TypeId {
+    let .Decl(decl) = cx.item() else { return Err(cx.unimplemented("types in an instance's body")) }
+    let Some(syntax) = cx.host().items.item(cx.db().job(), decl)? else { return Err(cx.ctx().bug("body: an item without syntax")) }
+    let site = Site {
+        syntax: &syntax,
+        module: cx.module(),
+        self_type: None,
+        generics: &[],
+        env: cx.item(),
+        uses: None,
+    }
+    var problems = Buf.for_decl(cx.scratch(), cx.host().decls.fingerprint(decl))
+    let typed = type_of_syntax(cx.db(), &site, at, &mut problems)
+    let unknown = problems.len() > 0
+    problems.deinit()
+    let ty = match typed? {
+        .Known(ty) => ty,
+        .Generic => return Err(cx.unimplemented("types that name a compile-time parameter")),
+    }
+    if unknown { report_unknown_type(cx, at)? }
+    Ok(ty)
+}

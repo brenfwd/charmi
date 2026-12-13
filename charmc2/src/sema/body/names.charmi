@@ -1,0 +1,240 @@
+// sema.body.names: what a name in a body means, read as a value or used as a place.
+//
+// Exports, each imported by name (`import sema.body.names.name_value`): `name_value`,
+// `name_place`, `fn_type`, `osa_distance`.
+//
+// A name is first a local of the current source (`Cx.binding`: what `index` bound it to, and what
+// the checker bound that local to); otherwise `lookup` in the source's module says what it means.
+// A local is read through a `Load` of its place, `Copy` for a copyable type and `Move` otherwise.
+// A function named as a value is the `Const` of its function reference, its type the function's
+// `fn` type; a constant is the `Const` of its frozen value (`const_value`).  A name that means
+// nothing is N0001 at the name, with the installed compiler's help: the closest local in scope or
+// candidate of `lookup`, by optimal string alignment distance, when it is at most a third of the
+// name's length (at least one edit).
+
+import base.ctx.Ctx
+import base.decl.DeclId
+import base.decl.Decls
+import base.stop.Stop
+import base.sym.Sym
+import cir.inst.BorrowKind
+import index.hygiene.USER
+import sema.body.convert.push_text
+import sema.ctx.cx.Cx
+import sema.ctx.expect.Access
+import sema.ctx.expect.Expect
+import sema.queries.const_value.ConstKey
+import sema.queries.const_value.ConstValue
+import sema.queries.key.DeclKey
+import sema.queries.signature.FnSig
+import sema.queries.signature.Signature
+import sema.tt.ids.LocalId
+import sema.tt.ids.NodeId
+import sema.tt.node.Const
+import sema.tt.node.Load
+import sema.tt.node.Use
+import std.testing
+import syntax.tree.Node
+import types.key.ERROR
+import types.key.FnKey
+import types.key.FnValue
+import types.key.Param
+import types.key.TYPE
+import types.key.TypeId
+import types.key.ValueId
+import types.pool.Pool
+
+/// The name at `at` read as a value, converted to `want`.
+pub fn name_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    match cx.binding(at) {
+        Some(.Local(local)) => {
+            let read = load_local(cx, at, local)?
+            cx.convert(read, want)
+        },
+        Some(.Const(value)) => {
+            let made = cx.node(cx.pool().type_of(value), at, .Const(Const { value, decl: None }))?
+            cx.convert(made, want)
+        },
+        Some(.Capture(_)) => Err(cx.unimplemented("closure captures")),
+        Some(.Failed) => cx.error_node(at),
+        None => item_value(cx, at, want),
+    }
+}
+
+/// The name at `at` used as a place: a local's storage, or the value given storage (`Temp`).
+pub fn name_place(@noescape cx: &mut Cx, at: Node, access: Access) Stop!NodeId {
+    if cx.binding(at) is Some(.Local(local)) {
+        let ty = cx.tree().local(local).ty
+        return cx.node(ty, at, .Local(local))
+    }
+    let value = name_value(cx, at, Expect.infer())?
+    if cx.tree().ty(value) == ERROR { return Ok(value) }
+    if access is .Borrow(kind) and kind != BorrowKind.Shared { return Ok(value) }
+    cx.node(cx.tree().ty(value), at, .Temp(value))
+}
+
+// A read of the local `local`: a copy for a copyable type, a move otherwise.
+fn load_local(@noescape cx: &mut Cx, at: Node, local: LocalId) Stop!NodeId {
+    let ty = cx.tree().local(local).ty
+    let place = cx.node(ty, at, .Local(local))?
+    let mode = if cx.is_copyable(ty)? { Use.Copy } else { Use.Move }
+    cx.node(ty, at, .Load(Load { place, mode }))
+}
+
+// A name that is no local: what `lookup` says it means in the source's module.
+fn item_value(@noescape cx: &mut Cx, at: Node, want: Expect) Stop!NodeId {
+    let name = name_of(cx, at)?
+    let module = cx.module()
+    match cx.lookup(module, name)? {
+        .Decl(decl) => decl_value(cx, at, decl, want),
+        .Module(_) => Err(cx.unimplemented("a module named as a value")),
+        .Builtin(_) => Err(cx.unimplemented("a built-in name as a value")),
+        .None(why, candidates) => match why {
+            .Missing => {
+                report_unknown(cx, at, name, candidates)?
+                cx.error_node(at)
+            },
+            .NotVisible | .Ambiguous => Err(cx.unimplemented("names that are not visible or are ambiguous")),
+        },
+    }
+}
+
+// The symbol the name at `at` spells.
+fn name_of(cx: &Cx, at: Node) Stop!Sym {
+    let syn = cx.source().syntax
+    cx.ctx().symbols.intern(syn.token_text(syn.main_token(at)))
+}
+
+// The declaration `decl` named as a value.
+fn decl_value(@noescape cx: &mut Cx, at: Node, decl: DeclId, want: Expect) Stop!NodeId {
+    let kind = cx.host().decl_map.kind(decl) ?? return Err(cx.unimplemented("an item no file declares, as a value"))
+    let (ty, value) = match kind {
+        .Fn | .ExternFn => {
+            let Some(constant) = function_value(cx, decl)? else { return Err(cx.unimplemented("generic functions as values")) }
+            constant
+        },
+        .Const => {
+            let Some(constant) = constant_value(cx, decl)? else { return cx.error_node(at) }
+            constant
+        },
+        .Family | .Test | .Bench | .Fuzz | .Closure | .LocalConst | .TypeBody => {
+            return Err(cx.unimplemented("this kind of item as a value"))
+        },
+    }
+    let made = cx.node(ty, at, .Const(Const { value, decl: Some(decl) }))?
+    cx.convert(made, want)
+}
+
+// The function reference of `decl` and its type; `None` when its type needs compile-time
+// arguments.
+fn function_value(cx: &Cx, decl: DeclId) Stop!?(TypeId, ValueId) {
+    let sig = cx.db().get(Signature, DeclKey.from(decl))?
+    let host = cx.host()
+    let Some(ty) = fn_type(cx.ctx(), host.decls, host.pool, sig)? else { return Ok(None) }
+    let value = host.pool.intern_value(cx.ctx(), host.decls, .Fn(FnValue { ty, target: .Decl(decl) }))?
+    Ok(Some((ty, value)))
+}
+
+/// The `fn` type of a signature; `None` when it depends on a compile-time parameter.
+pub fn fn_type(ctx: &Ctx, decls: &Decls, pool: &Pool, sig: &FnSig) Stop!?TypeId {
+    let Some(result) = sig.result else { return Ok(None) }
+    defer var params = List(Param).init(ctx.alloc())
+    for param in sig.params {
+        if param.is_comptime { return Ok(None) }
+        let Some(ty) = param.ty else { return Ok(None) }
+        params.push(Param { ty, escape: param.escape })?
+    }
+    let key = FnKey { params: params.as_slice(), result, conv: sig.conv, variadic: sig.variadic }
+    Ok(Some(pool.intern_type(ctx, decls, .Fn(key))?))
+}
+
+// The frozen value of the constant `decl`; `None` when its evaluation failed (it reported why).
+fn constant_value(cx: &Cx, decl: DeclId) Stop!?(TypeId, ValueId) {
+    let found = cx.db().get(ConstValue, ConstKey.value_of(.Decl(decl)))?
+    let Some(value) = found.value else { return Ok(None) }
+    if found.ty == TYPE { return Err(cx.unimplemented("types as values")) }
+    Ok(Some((found.ty, value)))
+}
+
+// N0001 for the name `name` at `at`, with the closest name in scope as its help.
+fn report_unknown(@noescape cx: &mut Cx, at: Node, name: Sym, candidates: []DeclId) Stop!void {
+    let alloc = cx.scratch()
+    let text = cx.ctx().symbols.text(name)
+    defer var message = List(u8).init(alloc)
+    push_text(alloc, &mut message, fmt("cannot find value `{}` in this scope", text).to_string(alloc))?
+    defer var help = List(u8).init(alloc)
+    closest_help(cx, at, text, candidates, &mut help)?
+    let built = cx.diag(.UnknownName, at, "not found", message.as_slice())?
+    var made = built
+    if help.len() > 0 { made.help(help.as_slice()) }
+    cx.report(made.finish())
+    Ok()
+}
+
+// `did you mean `NAME`?` for the closest local visible at `at` or candidate of `lookup`.
+fn closest_help(cx: &Cx, at: Node, text: []u8, candidates: []DeclId, out: &mut List(u8)) Stop!void {
+    let symbols = cx.ctx().symbols
+    let limit = (text.len / 3).max(1)
+    var best: ?(usize, Sym) = None
+    let source = cx.source()
+    let offset = source.syntax.offset_in_item(at) ?? return Ok()
+    for local in source.scopes.locals {
+        if local.mark != USER or local.from > offset { continue }
+        let scope = source.scopes.scope(local.scope)
+        if offset < scope.first or offset > scope.last { continue }
+        best = closer(best, osa_distance(cx.scratch(), text, symbols.text(local.name))?, local.name, limit)
+    }
+    for decl in candidates {
+        let other = cx.host().decls.segment(decl).name
+        best = closer(best, osa_distance(cx.scratch(), text, symbols.text(other))?, other, limit)
+    }
+    let Some((_, found)) = best else { return Ok() }
+    let alloc = cx.scratch()
+    push_text(alloc, out, fmt("did you mean `{}`?", symbols.text(found)).to_string(alloc))
+}
+
+// The better of `best` and a name at `distance`: a smaller distance within `limit`, the later
+// name on a tie (the innermost local).
+fn closer(best: ?(usize, Sym), distance: usize, name: Sym, limit: usize) ?(usize, Sym) {
+    if distance == 0 or distance > limit { return best }
+    if best is Some((known, _)) and known < distance { return best }
+    Some((distance, name))
+}
+
+/// The optimal string alignment distance of `a` and `b`: insertions, deletions, substitutions
+/// and transpositions of neighbours, each one edit.
+pub fn osa_distance(scratch: Allocator, a: []u8, b: []u8) Stop!usize {
+    let width = b.len + 1
+    defer var rows = List(usize).init(scratch)
+    for _ in 0..(a.len + 1) * width { rows.push(0)? }
+    let cells = rows.as_mut_slice()
+    for i in 0..a.len + 1 { set(cells, i * width, i) }
+    for j in 0..width { set(cells, j, j) }
+    for i in 1..a.len + 1 {
+        for j in 1..b.len + 1 {
+            let same = byte_at(a, i - 1) == byte_at(b, j - 1)
+            let cost: usize = if same { 0 } else { 1 }
+            var d = (cell(cells, (i - 1) * width + j) + 1).min(cell(cells, i * width + j - 1) + 1)
+            d = d.min(cell(cells, (i - 1) * width + j - 1) + cost)
+            let swapped = i > 1 and j > 1 and byte_at(a, i - 1) == byte_at(b, j - 2) and byte_at(a, i - 2) == byte_at(b, j - 1)
+            if swapped { d = d.min(cell(cells, (i - 2) * width + j - 2) + 1) }
+            set(cells, i * width + j, d)
+        }
+    }
+    Ok(cell(cells, a.len * width + b.len))
+}
+
+fn byte_at(text: []u8, at: usize) u8 { *(text.get(at) ?? &0) }
+
+fn cell(cells: []mut usize, at: usize) usize { *(cells.get(at) ?? &0) }
+
+fn set(cells: []mut usize, at: usize, value: usize) void {
+    if cells.get_mut(at) is Some(slot) { *slot = value }
+}
+
+test "the distance counts a swap of neighbours as one edit" (alloc: Allocator) {
+    testing.expect_eq(1usize, osa_distance(alloc, "alpha", "alhpa")?)?
+    testing.expect_eq(1usize, osa_distance(alloc, "cout", "count")?)?
+    testing.expect_eq(3usize, osa_distance(alloc, "alphabet", "alpha")?)?
+    testing.expect_eq(0usize, osa_distance(alloc, "", "")?)?
+}

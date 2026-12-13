@@ -1,0 +1,335 @@
+// sema.body.numbers: the values of number literals and the words of their range diagnostics.
+//
+// Exports, each imported by name (`import sema.body.numbers.Num`): `Num`, `IntText`, `read_int`,
+// `read_float`, `fits`, `wider`, `write_decimal`, `range_text`, `float_text`, `F32_MAX`.
+//
+// An integer literal is read into a `Num`: its sign and magnitude, exactly, however long it is
+// (a `comptime_int` has no bound).  Folding it into a sized type asks `fits`; the T0401 message
+// spells the value in decimal, the type's range and the type the help suggests, as the installed
+// compiler does: the smallest type of the same signedness that holds the value, or for a negative
+// value in an unsigned type the smallest signed type of at least 16 bits that does.
+
+import std.mem
+import std.str
+import std.testing
+import types.key.IntKind
+import types.key.IntValue
+
+/// The largest finite `f32`, as an `f64`.
+pub const F32_MAX: f64 = 340282346638528859811704183484516925440.0
+
+// The bits of a limb.
+const LIMB_BITS: u32 = 64
+
+// The largest power of ten in one limb, and its exponent: decimal text is made 19 digits at a time.
+const TEN_POW_19: u64 = 10_000_000_000_000_000_000
+const DIGITS_PER_LIMB: usize = 19
+
+/// An exact integer: a sign and a magnitude.
+pub const Num = struct {
+    pub negative: bool,
+    /// The magnitude when it fits 128 bits.
+    pub low: u128,
+    /// The magnitude in 64-bit limbs, least significant first, when it does not fit 128 bits;
+    /// empty otherwise.
+    pub limbs: []u64,
+
+    /// The number `value`, not negative.
+    pub fn small(value: u128) Num { Num { negative: false, low: value, limbs: &[] } }
+
+    /// True when the magnitude needs more than 128 bits.
+    pub fn is_wide(self: &Num) bool { self.limbs.len > 0 }
+
+    /// The number a `comptime_int` or sized integer value holds.
+    pub fn of_value(value: IntValue, signed: bool) Num {
+        let negative = signed and value.bits >> 127 == 1
+        let low = if negative { 0 -% value.bits } else { value.bits }
+        Num { negative, low, limbs: &[] }
+    }
+
+    /// The bits of this number as a value of a type of `signed`ness: two's complement over 128
+    /// bits.  Only for a number that `fits` the type.
+    pub fn bits(self: &Num) u128 { if self.negative { 0 -% self.low } else { self.low } }
+
+    /// True when it fits a `comptime_int` value of the pool (`i128`); else it is a `BigValue`.
+    pub fn fits_i128(self: &Num) bool { fits_kind(self, true, 128) }
+}
+
+/// What an integer literal's text says.
+pub const IntText = struct {
+    /// Its value.
+    pub value: Num,
+    /// The type its suffix names (`3u8`), if it has one.
+    pub suffix: ?IntKind,
+}
+
+/// The integer literal `text` (`1_000`, `0x7f`, `0b1010`, `0o17`, `3u8`); `None` when it is not
+/// one (the parser has reported it).  The limbs of a magnitude wider than 128 bits are kept in
+/// `limbs`, which the caller gives empty and frees.
+pub fn read_int(text: []u8, limbs: &mut List(u64)) ?IntText {
+    let (digits, suffix) = split_suffix(text)
+    let (base, body) = base_of(digits)
+    var any = false
+    for c in body {
+        if c == b'_' { continue }
+        let digit = digit_value(c) ?? return None
+        if digit >= base { return None }
+        if mul_add(limbs, base, digit) is Err(_) { return None }
+        any = true
+    }
+    if not any { return None }
+    let value = if limbs.len() <= 2 {
+        Num.small(limb(limbs, 0) as u128 | (limb(limbs, 1) as u128) << LIMB_BITS)
+    } else {
+        Num { negative: false, low: 0, limbs: limbs.as_slice() }
+    }
+    Some(IntText { value, suffix })
+}
+
+// The digits of an integer literal and the kind its suffix names.
+fn split_suffix(text: []u8) ([]u8, ?IntKind) {
+    for (word, kind) in SUFFIXES {
+        if text.len > word.len and mem.ends_with(text, word) and not is_hex(text) {
+            return (text.slice(0, text.len - word.len) ?? text, Some(kind))
+        }
+    }
+    (text, None)
+}
+
+fn is_hex(text: []u8) bool { mem.starts_with(text, "0x") or mem.starts_with(text, "0X") }
+
+// The suffixes of integer literals, the longest first so that `u128` is not read as `u1` + `28`.
+const SUFFIXES: [12]([]u8, IntKind) = [
+    ("usize", .Usize),
+    ("isize", .Isize),
+    ("u128", .U128),
+    ("i128", .I128),
+    ("u16", .U16),
+    ("u32", .U32),
+    ("u64", .U64),
+    ("i16", .I16),
+    ("i32", .I32),
+    ("i64", .I64),
+    ("u8", .U8),
+    ("i8", .I8),
+]
+
+// The base of a literal and its digits after the prefix.
+fn base_of(text: []u8) (u64, []u8) {
+    if text.len > 2 and text[0] == b'0' {
+        let rest = text.slice(2, text.len) ?? ""
+        match text[1] {
+            b'x' | b'X' => return (16, rest),
+            b'b' | b'B' => return (2, rest),
+            b'o' | b'O' => return (8, rest),
+            _ => {},
+        }
+    }
+    (10, text)
+}
+
+fn digit_value(c: u8) ?u64 {
+    if c >= b'0' and c <= b'9' { return Some((c - b'0') as u64) }
+    if c >= b'a' and c <= b'f' { return Some((c - b'a' + 10) as u64) }
+    if c >= b'A' and c <= b'F' { return Some((c - b'A' + 10) as u64) }
+    None
+}
+
+fn limb(limbs: &List(u64), at: usize) u64 { *(limbs.get(at) ?? &0) }
+
+// `limbs = limbs * factor + add`.
+fn mul_add(limbs: &mut List(u64), factor: u64, add: u64) AllocError!void {
+    var carry = add as u128
+    for at in 0..limbs.len() {
+        let slot = limbs.get_mut(at) ?? break
+        let wide = (*slot as u128) * (factor as u128) + carry
+        *slot = wide.truncate(u64)
+        carry = wide >> LIMB_BITS
+    }
+    if carry > 0 { limbs.push(carry.truncate(u64))? }
+    Ok()
+}
+
+/// The float literal `text` (`1.5`, `2e10`, `1_000.5f32`) and whether its suffix is `f32`
+/// (`Some(true)`), `f64` (`Some(false)`) or absent; `None` when it is not one.
+pub fn read_float(alloc: Allocator, text: []u8) ?(f64, ?bool) {
+    var suffix: ?bool = None
+    var digits = text
+    if mem.ends_with(text, "f32") or mem.ends_with(text, "f64") {
+        suffix = Some(mem.ends_with(text, "f32"))
+        digits = text.slice(0, text.len - 3) ?? text
+    }
+    var plain = List(u8).init(alloc)
+    defer plain.deinit()
+    for c in digits { if c != b'_' { if plain.push(c) is Err(_) { return None } } }
+    let value = str.parse_f64(plain.as_slice())?
+    Some((value, suffix))
+}
+
+/// True when `num` is a value of an integer type of `signed`ness and `bits` bits.
+pub fn fits(num: &Num, kind: IntKind) bool { fits_kind(num, kind.signed(), kind.bits()) }
+
+fn fits_kind(num: &Num, signed: bool, bits: u32) bool {
+    if num.is_wide() { return false }
+    if not signed { return not num.negative and num.low <= max_of(bits) }
+    let half = max_of(bits - 1) + 1
+    if num.negative { num.low <= half } else { num.low < half }
+}
+
+// The kinds of each signedness, narrowest first.
+const SIGNED: [5]IntKind = [.I8, .I16, .I32, .I64, .I128]
+const UNSIGNED: [5]IntKind = [.U8, .U16, .U32, .U64, .U128]
+
+// The narrowest signed type the help names for a negative value.
+const NEGATIVE_HELP_BITS: u32 = 16
+
+/// The type the help of T0401 suggests for `num`, which does not fit `kind`: the narrowest type
+/// of the same signedness that holds it; for a negative value and an unsigned type, the narrowest
+/// signed type of at least 16 bits.  `None` when no type holds it.
+pub fn wider(num: &Num, kind: IntKind) ?IntKind {
+    let negative_in_unsigned = num.negative and not kind.signed()
+    let kinds = if kind.signed() or negative_in_unsigned { SIGNED } else { UNSIGNED }
+    for each in kinds {
+        if negative_in_unsigned and each.bits() < NEGATIVE_HELP_BITS { continue }
+        if fits(num, each) { return Some(each) }
+    }
+    None
+}
+
+/// Appends the decimal spelling of `num`.
+pub fn write_decimal(alloc: Allocator, out: &mut List(u8), num: &Num) AllocError!void {
+    if num.negative { out.push(b'-')? }
+    if not num.is_wide() { return push_u128(out, num.low) }
+    var rest = List(u64).init(alloc)
+    defer rest.deinit()
+    rest.extend_from_slice(num.limbs)?
+    var groups = List(u64).init(alloc)
+    defer groups.deinit()
+    while not all_zero(rest.as_slice()) { groups.push(div_by_group(rest.as_mut_slice()))? }
+    var first = true
+    while groups.pop() is Some(group) {
+        if first {
+            push_u128(out, group as u128)?
+            first = false
+        } else {
+            push_padded(out, group)?
+        }
+    }
+    Ok()
+}
+
+fn all_zero(limbs: []u64) bool {
+    for each in limbs { if each != 0 { return false } }
+    true
+}
+
+// Divides `limbs` by 10^19 in place; the remainder.
+fn div_by_group(limbs: []mut u64) u64 {
+    let divisor = TEN_POW_19 as u128
+    var remainder: u128 = 0
+    var at = limbs.len
+    while at > 0 {
+        at -= 1
+        let wide = remainder << LIMB_BITS | limbs[at] as u128
+        limbs[at] = (wide / divisor).truncate(u64)
+        remainder = wide % divisor
+    }
+    remainder.truncate(u64)
+}
+
+// The largest value of `bits` unsigned bits (`bits` at most 128).
+fn max_of(bits: u32) u128 {
+    if bits >= 128 { return 0 -% (1 as u128) }
+    ((1 as u128) << bits) - 1
+}
+
+fn push_u128(out: &mut List(u8), value: u128) AllocError!void {
+    var digits: [40]u8 = [0] ** 40
+    var at: usize = digits.len
+    var rest = value
+    loop {
+        at -= 1
+        digits[at] = b'0' + (rest % 10).truncate(u8)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    out.extend_from_slice(digits.slice(at, digits.len) ?? "")
+}
+
+// The 19 digits of one group after the first, with its leading zeros.
+fn push_padded(out: &mut List(u8), group: u64) AllocError!void {
+    var digits: [DIGITS_PER_LIMB]u8 = [b'0'] ** DIGITS_PER_LIMB
+    var rest = group
+    var at = DIGITS_PER_LIMB
+    while rest > 0 {
+        at -= 1
+        digits[at] = b'0' + (rest % 10).truncate(u8)
+        rest /= 10
+    }
+    out.extend_from_slice(&digits)
+}
+
+/// Appends the range of `kind` as the T0401 label writes it: `-128..=127`.
+pub fn range_text(out: &mut List(u8), kind: IntKind) AllocError!void {
+    let bits = kind.bits()
+    if kind.signed() {
+        let half = max_of(bits - 1) + 1
+        out.push(b'-')?
+        push_u128(out, half)?
+        out.extend_from_slice("..=")?
+        return push_u128(out, half - 1)
+    }
+    out.extend_from_slice("0..=")?
+    push_u128(out, max_of(bits))
+}
+
+/// Appends a float constant as the T0401 message writes it: the shortest decimal that reads back,
+/// with a sign on the exponent (`1e+300`, `3.5e+38`).
+pub fn float_text(alloc: Allocator, out: &mut List(u8), value: f64) AllocError!void {
+    let text = fmt("{}", value).to_string(alloc)
+    let Ok(written) = text else { return Err(AllocError.OutOfMemory) }
+    defer written.deinit()
+    let bytes = written.as_bytes()
+    for (at, c) in bytes.enumerate() {
+        out.push(c)?
+        let next = *(bytes.get(at + 1) ?? &b'-')
+        if (c == b'e' or c == b'E') and next != b'-' { out.push(b'+')? }
+    }
+    Ok()
+}
+
+test "an integer literal is read exactly, in every base and with its suffix" (alloc: Allocator) {
+    var limbs = List(u64).init(alloc)
+    defer limbs.deinit()
+    let Some(read) = read_int("1_000u16", &mut limbs) else { return Err(testing.fail("not read")) }
+    expect read.value.low == 1000 and read.suffix == Some(IntKind.U16)
+    let Some(hex) = read_int("0xff_ff", &mut limbs) else { return Err(testing.fail("not read")) }
+    expect hex.value.low == 0xffff and hex.suffix is None
+    let Some(big) = read_int("340282366920938463463374607431768211456", &mut limbs) else {
+        return Err(testing.fail("not read"))
+    }
+    expect big.value.is_wide() and not fits(&big.value, .U128)
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    write_decimal(alloc, &mut out, &big.value)?
+    testing.expect_eq([]u8, "340282366920938463463374607431768211456", out.as_slice())?
+    limbs.clear()
+    expect read_int("12z", &mut limbs) is None
+}
+
+test "the ranges, the suggested types and the float spelling are the installed compiler's" (
+    alloc: Allocator,
+) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    range_text(&mut out, .I8)?
+    out.push(b' ')?
+    range_text(&mut out, .U128)?
+    out.push(b' ')?
+    float_text(alloc, &mut out, 1e300)?
+    testing.expect_eq([]u8, "-128..=127 0..=340282366920938463463374607431768211455 1e+300", out.as_slice())?
+    expect wider(&Num.small(100000), .U8) == Some(IntKind.U32)
+    expect wider(&Num { negative: true, low: 1, limbs: &[] }, .U64) == Some(IntKind.I16)
+    expect wider(&Num.small((1 as u128) << 127), .I128) is None
+    expect fits(&Num { negative: true, low: 128, limbs: &[] }, .I8)
+}
