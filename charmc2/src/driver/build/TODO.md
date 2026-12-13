@@ -99,5 +99,5 @@ Last survey (2,547 functions of std; 766 check and lower clean), by owner module
   (`sema/pattern`); some survey roots stop as a bug that a lone run of the same root does not (`std.heap.gpa::state_at`
   in a full survey, clean alone): a stale reason or a state left by an earlier stop, to find.
 - `driver/session` `run_roots`: the serial retry after a real stop re-asks every root; a lowering whose parked
-  tree is gone now checks again (`sema/wire/body.charmi take_tree`), which reports the check's diagnostics a
-  second time in the retry.
+  tree is gone now checks again (`sema/wire/body.charmi take_tree`), which may report the check's diagnostics a
+  second time (not probed).
