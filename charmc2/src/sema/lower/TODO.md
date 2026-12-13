@@ -4,7 +4,9 @@ Layer 5.  Depends on: layers 0-4, `sema/tt`, `sema/pattern`, `sema/builtin`.  Mi
 Specification: section 8.2 (what CIR makes explicit), 4.6 (the `defer` rules), 5 (which operations carry
 obligations); the target is `cir/`'s contract.
 
-One function body in, one CIR function out, in a single walk of the typed tree.  Lowering decides nothing about
+One function body in, one CIR function out, in a single walk of the typed tree.  A compile-time region's tree
+(made by the checker, lowered by `sema/wire` for the `Evaluator`) is lowered like any tree: a nullary body whose
+function is run by the interpreter and never emitted.  Lowering decides nothing about
 the language: every decision was made by checking and is in the tree.
 
 ## What it makes explicit

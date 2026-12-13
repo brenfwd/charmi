@@ -1,0 +1,152 @@
+// fmt.testkit: what the tests of this directory share.
+//
+// Exports, each imported by name (`import fmt.testkit.format_text`): `format_text`, `Outcome`,
+// `first_difference`, `range_text`, `check_text`.
+//
+// Every formatting a test asks for is checked: the output keeps the input's tokens and comments
+// (`fmt.verify`), and formatting it again changes nothing.
+
+import base.ctx.Ctx
+import base.ctx.Scratch
+import base.symbols.Symbols
+import diag.buf.Buf
+import fmt.build.Builder
+import fmt.format.Options
+import fmt.format.Refusal
+import fmt.format.format
+import fmt.range.Checked
+import fmt.range.check
+import fmt.range.format_range
+import fmt.verify.Mismatch
+import fmt.verify.compare
+import source.anchor.Anchors
+import source.files.FileId
+import source.files.Files
+import std.sync.Atomic
+import syntax.parser.parse
+import syntax.tree.Syntax
+
+/// What formatting a text gave.
+pub const Outcome = enum {
+    /// The text in `out`.
+    Text,
+    /// The file was left alone.
+    Refused(Refusal),
+    /// The output in `out` lost or changed a token or a comment.
+    Lost(Mismatch),
+    /// The output in `out` changes when it is formatted again.
+    Unstable,
+}
+
+/// Formats `text` as the file `path` of a session made for the call; the result goes to `out`
+/// (the text itself when it is unchanged or refused).
+pub fn format_text(alloc: Allocator, path: []u8, text: []u8, out: &mut List(u8)) !Outcome {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    let outcome = checked(&ctx, alloc, &mut files, path, text, out)
+    _ = ctx.finish()
+    outcome
+}
+
+// Formats `text`, then checks the output: its tokens and comments, and that it is a fixed point.
+fn checked(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &mut Files,
+    path: []u8,
+    text: []u8,
+    out: &mut List(u8),
+) !Outcome {
+    let file = files.add(path, text)?
+    if format_file(ctx, alloc, files, file, text, out)? is Some(why) { return Ok(.Refused(why)) }
+    if out.as_slice() == text { return Ok(.Text) }
+    let again = files.add(path, out.as_slice())?
+    if lost(ctx, alloc, files, file, again)? is Some(m) { return Ok(.Lost(m)) }
+    defer var twice = List(u8).init(alloc)
+    _ = format_file(ctx, alloc, files, again, out.as_slice(), &mut twice)?
+    Ok(if twice.as_slice() == out.as_slice() { .Text } else { .Unstable })
+}
+
+// Formats `file` (whose bytes are `text`) into `out`; the refusal when it is left alone.
+fn format_file(
+    ctx: &Ctx,
+    alloc: Allocator,
+    files: &Files,
+    file: FileId,
+    text: []u8,
+    out: &mut List(u8),
+) !?Refusal {
+    var diagnostics = Buf.for_file(ctx.alloc())
+    let result = format(ctx, alloc, files, file, Options {}, &mut diagnostics)
+    diagnostics.deinit()
+    out.clear()
+    Ok(result?.text_into(text, out)?)
+}
+
+// What the output `after` lost of the input `before`, both parsed.
+fn lost(ctx: &Ctx, alloc: Allocator, files: &Files, before: FileId, after: FileId) !?Mismatch {
+    defer var diagnostics = Buf.for_file(ctx.alloc())
+    defer let left_tree = parse(ctx, ctx.alloc(), files, before, &mut diagnostics)?
+    defer let right_tree = parse(ctx, ctx.alloc(), files, after, &mut diagnostics)?
+    defer var b = Builder.init(alloc, Syntax.from(&left_tree, files))?
+    defer var a = Builder.init(alloc, Syntax.from(&right_tree, files))?
+    Ok(compare(alloc, &b, &a)?)
+}
+
+/// Formats the items of `text` that the bytes `lo .. hi` touch, then applies the edit; the
+/// text after it goes to `out`.  False when nothing changed.
+pub fn range_text(alloc: Allocator, text: []u8, lo: u32, hi: u32, out: &mut List(u8)) !bool {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let file = files.add("range.charmi", text)?
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let result = format_range(&ctx, alloc, &files, file, Options {}, lo, hi, &mut diagnostics)
+    diagnostics.deinit()
+    _ = ctx.finish()
+    out.clear()
+    Ok(result?.apply(text, out)?)
+}
+
+/// Whether formatting `text` would change it.
+pub fn check_text(alloc: Allocator, text: []u8) !Checked {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    defer var files = Files.init(alloc, Anchors.init(alloc))
+    let file = files.add("check.charmi", text)?
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    var diagnostics = Buf.for_file(scratch.allocator())
+    let result = check(&ctx, &files, file, Options {}, &mut diagnostics)
+    diagnostics.deinit()
+    _ = ctx.finish()
+    Ok(result?)
+}
+
+/// The 1-based number of the first line where `a` and `b` differ, and that line of each;
+/// `None` when they are equal.
+pub fn first_difference(a: []u8, b: []u8) ?(u32, []u8, []u8) {
+    if a == b { return None }
+    var line: u32 = 1
+    var start: usize = 0
+    var i: usize = 0
+    while i < a.len and i < b.len and *(a.get(i) ?? &0) == *(b.get(i) ?? &0) {
+        if *(a.get(i) ?? &0) == b'\n' {
+            line += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    Some((line, line_at(a, start), line_at(b, start)))
+}
+
+fn line_at(text: []u8, start: usize) []u8 {
+    var end = start
+    while end < text.len and *(text.get(end) ?? &0) != b'\n' { end += 1 }
+    text.slice(start, end) ?? ""
+}
