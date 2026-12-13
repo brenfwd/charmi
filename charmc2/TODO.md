@@ -23,6 +23,8 @@ check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed import
   own environment (out of memory, cancelled, an internal inconsistency, a construct not implemented yet).  The
   shared set is `base.Stop`, a one-byte error enum; the reason for a `Bug` or `Unimplemented` is recorded in the
   job's context (`ctx.bug(what)`, `ctx.unimplemented(what)`), not carried in the result.
+  `base.stop.fatal_bug` ends the process instead only where memory safety rests on the
+  invariant: a table or function handed an id it did not issue, in any directory.
 - Cancellation: every loop over a program-sized collection calls `ctx.check()?` (a relaxed atomic load) at least
   once per declaration or per basic block.
 - `unsafe` (a block or an `unsafe fn`) appears only in the foundations: `base/` and `jobs/`, plus the

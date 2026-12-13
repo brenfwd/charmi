@@ -1,7 +1,8 @@
 // cir.verify: checks that a function obeys the rules of CIR.
 //
 // Exports, each imported by name (`import cir.verify.verify`): `verify`, `verify_program`,
-// `Violation`, `Where`, `Mode`, `ProgramViolation`.  The rules are `cir.check.Rule`.
+// `Violation` (with `write`, its one line of text), `Where`, `Mode`, `ProgramViolation`.  The
+// rules are `cir.check.Rule`.
 //
 // The builder refuses what it can see without types; the verifier checks the rest, on a finished
 // function:
@@ -35,6 +36,7 @@ import base.bitset.BitSet
 import base.ctx.Ctx
 import base.id.Run
 import base.stop.Stop
+import base.store.Store
 import cir.check
 import cir.check.Rule
 import cir.func.Function
@@ -50,9 +52,14 @@ import cir.inst.Operand
 import cir.oblige
 import cir.parse.parse
 import cir.program.Program
+import cir.scan.push_u128
 import cir.types.Types
 import cir.typing
 import std.testing
+import targets.target.Target
+import types.classify
+import types.display.Display
+import types.display.SiteTable
 import types.facts.Nominals
 import types.key.NEVER
 import types.key.TypeId
@@ -74,6 +81,120 @@ pub const Where = enum {
 pub const Violation = struct {
     pub rule: Rule,
     pub at: Where,
+
+    /// Appends the violation as one line, without a line break, for a `Bug` reason or a test
+    /// failure: the function, the rule in words and the place, with the types there spelled as
+    /// diagnostics spell them: `f: a type that is not the one the instruction requires (bb1,
+    /// instruction 3: `u64` from `u32`, `bool`)`.
+    pub fn write(
+        self: &Violation,
+        ctx: &Ctx,
+        display: &Display,
+        function: &Function,
+        types: &Types,
+        out: &mut List(u8),
+    ) Stop!void {
+        let line = Line { ctx, display, types }
+        line.name(function, out)?
+        out.extend_from_slice(": ")?
+        out.extend_from_slice(self.rule.text())?
+        out.extend_from_slice(" (")?
+        match self.at {
+            .Function => {
+                out.extend_from_slice("the signature: ")?
+                line.ty(types.type_of(function.name), out)?
+            },
+            .Local(local) => {
+                out.push(b'%')?
+                push_u128(out, local.raw() as u128)?
+                out.extend_from_slice(": ")?
+                line.ty(function.local(local).ty, out)?
+            },
+            .Inst(id) => line.inst(function, id, out)?,
+            .Term(block) => line.term(function, block, out)?,
+        }
+        out.push(b')')
+    }
+}
+
+// Writes the parts of the line of a violation.
+const Line = struct {
+    ctx: &Ctx,
+    display: &Display,
+    types: &Types,
+
+    // The function's name, or its value when it names none.
+    fn name(self: &Line, function: &Function, out: &mut List(u8)) Stop!void {
+        if self.types.pool.value_key(function.name) is .Fn(named) {
+            return self.display.write_fn_ref(out, named.target)
+        }
+        self.display.write_value(out, function.name)
+    }
+
+    fn ty(self: &Line, ty: TypeId, out: &mut List(u8)) Stop!void {
+        out.push(b'`')?
+        self.display.write_type(out, ty)?
+        out.push(b'`')
+    }
+
+    // `bbN, instruction I`, then the types of the destination and the operands.
+    fn inst(self: &Line, function: &Function, id: InstId, out: &mut List(u8)) Stop!void {
+        for block in function.blocks().iter() {
+            let insts = function.block_insts(block)
+            if not insts.contains(id) { continue }
+            block_name(block, out)?
+            out.extend_from_slice(", instruction ")?
+            push_u128(out, (id.raw() - insts.first.raw()) as u128)?
+        }
+        let inst = function.inst(id)
+        defer var operands = List(Operand).init(self.ctx.alloc())
+        inst.operands(&mut operands)?
+        let dst = if inst.dst() is Some(place) {
+            typing.place_type(self.ctx, function, self.types, place)?
+        } else {
+            None
+        }
+        self.types_of(function, dst, operands.as_slice(), out)
+    }
+
+    // `the terminator of bbN`, then the type of its operand.
+    fn term(self: &Line, function: &Function, block: BlockId, out: &mut List(u8)) Stop!void {
+        out.extend_from_slice("the terminator of ")?
+        block_name(block, out)?
+        let operand = function.terminator(block).operand()
+        let operands: []Operand = if operand is Some(one) { &[one] } else { &[] }
+        self.types_of(function, None, operands, out)
+    }
+
+    // `: D from A, B`: the type of the destination, if any, and of each operand; `?` for one that
+    // has none.
+    fn types_of(
+        self: &Line,
+        function: &Function,
+        dst: ?TypeId,
+        operands: []Operand,
+        out: &mut List(u8),
+    ) Stop!void {
+        if dst is None and operands.len == 0 { return Ok() }
+        out.extend_from_slice(": ")?
+        if dst is Some(ty) {
+            self.ty(ty, out)?
+            if operands.len > 0 { out.extend_from_slice(" from ")? }
+        }
+        for (index, operand) in operands.enumerate() {
+            if index > 0 { out.extend_from_slice(", ")? }
+            match typing.operand_type(self.ctx, function, self.types, &operand)? {
+                Some(ty) => self.ty(ty, out)?,
+                None => out.push(b'?')?,
+            }
+        }
+        Ok()
+    }
+}
+
+fn block_name(block: BlockId, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("bb")?
+    push_u128(out, block.raw() as u128)
 }
 
 /// What a program is verified for.
@@ -544,4 +665,37 @@ test "a well-formed function has no violation; a mistyped one names the rule" (a
     let (count, first) = broken_rules(&ctx, &parsed.program, &types)?
     testing.expect_eq(1usize, count)?
     expect first == Some((1usize, Rule.Type))
+}
+
+// The line of the first violation of the second function of `SAMPLE`, in `out`.
+fn first_line(kit: &Kit, ctx: &Ctx, target: &Target, store: &Store, out: &mut List(u8)) !void {
+    defer var parsed = parse(ctx, &kit.pool, &kit.decls, SAMPLE)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    let function = parsed.program.function(1) ?? return Err(error.Missing)
+    defer var found = verify(ctx, function, &types, None)?
+    let violation = found.get(0) ?? return Err(error.Missing)
+    defer var sites = SiteTable.init(ctx.alloc())
+    let facts = classify.Types.init(&kit.pool, dyn Nominals(&parsed.defs))
+    let layouts = Layouts.init(facts, target, store)
+    let root = kit.decls.parse_path("app", &kit.symbols)? ?? return Err(error.Missing)
+    let display = Display.init(ctx, &kit.decls, &layouts, &sites, root, None)
+    violation.write(ctx, &display, function, &types, out)
+}
+
+test "a violation is one line: the function, the rule and the place with its types" (
+    alloc: Allocator,
+) {
+    let target = Target.init(.X86_64Linux)
+    defer let store = Store.init()
+    defer var kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    let ctx = kit.ctx()
+    let written = first_line(&kit, &ctx, &target, &store, &mut out)
+    expect ctx.finish() is None
+    written?
+    testing.expect_eq(
+        []u8,
+        "bad: a type that is not the one the instruction requires (bb0, instruction 0: `u32` from `bool`)",
+        &out,
+    )?
 }
