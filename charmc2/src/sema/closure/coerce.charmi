@@ -1,0 +1,103 @@
+// sema.closure.coerce: the function rows of the coercion table, and how a closure fails to coerce.
+//
+// Exports, each imported by name (`import sema.closure.coerce.coerce_fn`): `coerce_fn`,
+// `mismatch_words`.
+//
+// Rows (every site):
+//   `fn` type with a `@noescape` promise      the same without it      `Convert(DropPromise)`
+//   closure without captures                  `fn(P..) R` it is called as   a function value (below)
+// A closure with captures never coerces to a `fn` type (spec 3.3): it is passed where a closure
+// bound `comptime F: fn(..) R, f: F` takes it, or returned as `impl fn(..) R`.  `mismatch_words`
+// words the T0001 for such a pair as the installed compiler does.
+
+import base.stop.Stop
+import sema.closure.identity.call_shape
+import sema.closure.identity.is_closure_type
+import sema.ctx.cx.Cx
+import sema.tt.ids.NodeId
+import sema.tt.node.Convert
+import types.key.FnKey
+import types.key.TypeId
+
+/// The node that takes the checked `node` of type `have` to the function type `target`, or `None`
+/// when no function row applies (the caller then reports the mismatch).
+pub fn coerce_fn(@noescape cx: &mut Cx, node: NodeId, have: TypeId, target: TypeId) Stop!?NodeId {
+    let .Fn(want) = cx.pool().type_key(target) else { return Ok(None) }
+    if cx.pool().type_key(have) is .Fn(held) {
+        if not drops_promise(&held, &want) { return Ok(None) }
+        let made = Convert { conv: .DropPromise, operand: node, implicit: true }
+        return Ok(Some(cx.made(target, .Convert(made))?))
+    }
+    if not is_closure_type(cx, have) { return Ok(None) }
+    let Some(shape) = call_shape(cx, have)? else { return Ok(None) }
+    if shape.captures > 0 or not same_signature(cx, shape.call, target) { return Ok(None) }
+    Err(
+        cx.unimplemented(
+            "a closure without captures as a `fn` value (no thunk form in the typed tree)",
+        ),
+    )
+}
+
+// True when `held` is `want` with promises (`@noescape` parameters) dropped, and not equal to it.
+fn drops_promise(held: &FnKey, want: &FnKey) bool {
+    if held.params.len != want.params.len or held.result != want.result { return false }
+    if held.conv != want.conv or held.variadic != want.variadic { return false }
+    var dropped = false
+    for (i, param) in held.params.enumerate() {
+        let other = want.params[i]
+        if param.ty != other.ty { return false }
+        if param.escape != other.escape {
+            if param.escape != .Never { return false }
+            dropped = true
+        }
+    }
+    dropped
+}
+
+// True when the function types `a` and `b` have the same parameter and result types.
+fn same_signature(cx: &Cx, a: TypeId, b: TypeId) bool {
+    let (.Fn(left), .Fn(right)) = (cx.pool().type_key(a), cx.pool().type_key(b)) else {
+        return false
+    }
+    if left.params.len != right.params.len or left.result != right.result { return false }
+    for (i, param) in left.params.enumerate() {
+        if param.ty != right.params[i].ty { return false }
+    }
+    true
+}
+
+/// When `have` is a closure type and `target` a function type, writes what was found and the help
+/// of the T0001 into `found` and `help` and gives true.
+pub fn mismatch_words(
+    @noescape cx: &mut Cx,
+    have: TypeId,
+    target: TypeId,
+    found: &mut List(u8),
+    help: &mut List(u8),
+) Stop!bool {
+    if cx.pool().type_key(target) is .Fn(_) and is_closure_type(cx, have) {
+        let Some(shape) = call_shape(cx, have)? else { return Ok(false) }
+        defer var named = List(u8).init(cx.scratch())
+        cx.write_type(&mut named, have)?
+        found.extend_from_slice("closure `")?
+        found.extend_from_slice(named.as_slice())?
+        if shape.captures > 0 {
+            found.extend_from_slice("` with captures")?
+            help.extend_from_slice(CAPTURING_HELP)?
+            return Ok(true)
+        }
+        defer var shown = List(u8).init(cx.scratch())
+        cx.write_type(&mut shown, shape.call)?
+        found.extend_from_slice("` of type `")?
+        found.extend_from_slice(shown.as_slice())?
+        found.push(b'`')?
+        help.extend_from_slice(
+            "make the function's parameter and return types match the expected `fn` type exactly",
+        )?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+const CAPTURING_HELP: []u8 =
+    "only closures without captures coerce to `fn` types (spec 3.3); return a capturing closure with the result type `impl fn(..) R`, pass one to a closure bound `comptime F: fn(..) R, f: F`, or keep it in a binding without a `fn` type annotation (`let c = ..`)"
