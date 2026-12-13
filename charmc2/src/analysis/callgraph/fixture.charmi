@@ -1,0 +1,624 @@
+// analysis.callgraph.fixture: the text form of a program's `Calls`, read into a graph for the
+// fixture suites.
+//
+// Exports, each imported by name (`import analysis.callgraph.fixture.Case`): `Case`, `Spelling`,
+// `read_cases`.  Only tests use it.
+//
+// A file holds cases.  A case starts with `== title`; its expected output follows a line `--` and
+// runs to the next case.  Inside a case, one item per line (`//` starts a comment line):
+//
+//     fn NAME attr*                 a function; its calls and values follow, indented
+//         call NAME [unsafe]        a direct call
+//         call value TYPE [unsafe]  a call through a function value of type TYPE
+//         call view IFACE.MEMBER [unsafe]
+//                                   a call of a member through a view
+//         take NAME as TYPE         NAME used as a value of type TYPE
+//         view IFACE for TYPE       a view of a TYPE made as IFACE
+//         spawn KIND STACK NAME     a spawn (KIND `thread`, `scoped` or `fiber`; STACK a number
+//                                   or `_`) running NAME
+//     iface IFACE { MEMBER, .. }    an interface's members, in slot order
+//     table IFACE for TYPE { NAME, .. }
+//                                   the function table of TYPE as IFACE
+//     roots NAME..                  the roots (default: every function)
+//     entries NAME..                the functions run on the main stack (`check_stack`)
+//     stack [main=N]                run `check_stack`, the main stack N bytes if given
+//     target TRIPLE                 run `check_target` for TRIPLE
+//
+//     attr = unsafe | recursive(N) | recursive(grow) | c_entry | extern | extern(HINT) | host
+//          | unavailable(MODULE) | frame(N)
+//
+// Names are words; each new function name and type name gets the next `ValueId` or `TypeId`.
+// A function's `Order` is its line's offset, so the source order is the order written.  Every
+// position is a span of the file (file 0) and is spelled `LINE:COLUMN`.
+
+import analysis.callgraph.calls.Calls
+import analysis.callgraph.calls.Kind
+import analysis.callgraph.calls.Made
+import analysis.callgraph.calls.Order
+import analysis.callgraph.calls.Site
+import analysis.callgraph.calls.Started
+import analysis.callgraph.calls.Taken
+import analysis.callgraph.calls.Target
+import analysis.callgraph.graph.Graph
+import analysis.callgraph.stack.Frame
+import analysis.callgraph.stack.Limits
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Recursion
+import cir.inst.Spawn
+import cir.inst.SpawnKind
+import cir.program.VTable
+import source.files.FileId
+import source.span.Span
+import std.str
+import types.key.TypeId
+import types.key.ValueId
+
+// A member of an interface, by name.
+const Member = struct {
+    iface: TypeId,
+    slot: u32,
+    name: []u8,
+}
+
+/// The spellings of a fixture's names and places: the `Names` of its messages.
+pub const Spelling = linear struct {
+    text: []u8,
+    functions: List([]u8),
+    types: List([]u8),
+    members: List(Member),
+
+    fn init(alloc: Allocator, text: []u8) Spelling {
+        Spelling {
+            text,
+            functions: List([]u8).init(alloc),
+            types: List([]u8).init(alloc),
+            members: List(Member).init(alloc),
+        }
+    }
+
+    /// Frees the tables.
+    pub fn deinit(self: Spelling) void {
+        let Spelling { text: _, functions, types, members } = self
+        functions.deinit()
+        types.deinit()
+        members.deinit()
+    }
+
+    /// The function named `word`, made when new.
+    fn function_id(self: &mut Spelling, word: []u8) Stop!ValueId {
+        for (index, known) in self.functions.as_slice().enumerate() {
+            if known == word { return Ok(ValueId.try_from(index.truncate(u32)) ?? ValueId.MIN) }
+        }
+        let id = ValueId.try_from(self.functions.len().truncate(u32)) ?? return Err(.Exhausted)
+        self.functions.push(word)?
+        Ok(id)
+    }
+
+    /// The type named `word`, made when new.
+    fn type_id(self: &mut Spelling, word: []u8) Stop!TypeId {
+        for (index, known) in self.types.as_slice().enumerate() {
+            if known == word { return Ok(TypeId.try_from(index.truncate(u32)) ?? TypeId.MIN) }
+        }
+        let id = TypeId.try_from(self.types.len().truncate(u32)) ?? return Err(.Exhausted)
+        self.types.push(word)?
+        Ok(id)
+    }
+
+    /// The slot of `IFACE.MEMBER`.
+    fn member_of(self: &mut Spelling, word: []u8) Stop!?(TypeId, u32) {
+        let dot = position_of(word, b'.') ?? return Ok(None)
+        let iface = self.type_id(word.slice(0, dot) ?? return Ok(None))?
+        let name = word.slice(dot + 1, word.len) ?? return Ok(None)
+        for member in self.members.as_slice() {
+            if member.iface == iface and member.name == name {
+                return Ok(Some((iface, member.slot)))
+            }
+        }
+        Ok(None)
+    }
+
+    /// Spells a function.
+    pub fn function(self: &Spelling, out: &mut List(u8), name: ValueId) Stop!void {
+        out.extend_from_slice(*(self.functions.get(name.raw() as usize) ?? &"?"))?
+        Ok()
+    }
+
+    /// Spells a type.
+    pub fn ty(self: &Spelling, out: &mut List(u8), ty: TypeId) Stop!void {
+        out.extend_from_slice(*(self.types.get(ty.raw() as usize) ?? &"?"))?
+        Ok()
+    }
+
+    /// Spells an interface member.
+    pub fn member(self: &Spelling, out: &mut List(u8), iface: TypeId, slot: u32) Stop!void {
+        self.ty(out, iface)?
+        out.push(b'.')?
+        for member in self.members.as_slice() {
+            if member.iface == iface and member.slot == slot {
+                out.extend_from_slice(member.name)?
+                return Ok()
+            }
+        }
+        out.push(b'?')?
+        Ok()
+    }
+
+    /// Spells a place as `LINE:COLUMN` of the fixture file.
+    pub fn place(self: &Spelling, out: &mut List(u8), at: Span) Stop!void {
+        var line: u64 = 1
+        var column: u64 = 1
+        for (offset, byte) in self.text.enumerate() {
+            if offset >= at.lo as usize { break }
+            if byte == b'\n' {
+                line += 1
+                column = 1
+            } else {
+                column += 1
+            }
+        }
+        var buf = [0u8] ** 20
+        out.extend_from_slice(str.fmt_u64(&mut buf, line))?
+        out.push(b':')?
+        out.extend_from_slice(str.fmt_u64(&mut buf, column))?
+        Ok()
+    }
+}
+
+/// One case of a fixture file: its graph, its spellings, what to check and what it expects.
+pub const Case = linear struct {
+    pub title: []u8,
+    pub mut graph: Graph,
+    pub spelling: Spelling,
+    /// The roots, when `has_roots`; else every function is one.
+    pub roots: List(ValueId),
+    pub has_roots: bool,
+    pub entries: List(ValueId),
+    pub frames: List(Frame),
+    pub stack: ?Limits,
+    pub target: ?[]u8,
+    pub expected: List(u8),
+
+    /// Frees the case.
+    pub fn deinit(self: Case) void {
+        let Case {
+            title: _,
+            graph,
+            spelling,
+            roots,
+            has_roots: _,
+            entries,
+            frames,
+            stack: _,
+            target: _,
+            expected,
+        } = self
+        graph.deinit()
+        spelling.deinit()
+        roots.deinit()
+        entries.deinit()
+        frames.deinit()
+        expected.deinit()
+    }
+}
+
+fn position_of(text: []u8, byte: u8) ?usize {
+    for (index, have) in text.enumerate() { if have == byte { return Some(index) } }
+    None
+}
+
+// A word of a line and the offset of its first byte in the file.
+const Word = struct {
+    text: []u8,
+    at: u32,
+
+    fn span(self: &Word) Span { Span.init(FILE, self.at, self.at + self.text.len.truncate(u32)) }
+}
+
+const FILE: FileId = FileId.MIN
+
+fn is_separator(byte: u8) bool {
+    byte == b' ' or byte == b'\t' or byte == b'{' or byte == b'}' or byte == b','
+}
+
+// The words of the line `line`, which starts at `start` in the file.
+fn split(line: []u8, start: usize, out: &mut List(Word)) Stop!void {
+    out.clear()
+    var index: usize = 0
+    while index < line.len {
+        if is_separator(*(line.get(index) ?? &b' ')) {
+            index += 1
+            continue
+        }
+        let first = index
+        while index < line.len and not is_separator(*(line.get(index) ?? &b' ')) { index += 1 }
+        let text = line.slice(first, index) ?? continue
+        out.push(Word { text, at: (start + first).truncate(u32) })?
+    }
+    Ok()
+}
+
+// `N` in decimal.
+fn number(text: []u8) ?u64 {
+    if text.len == 0 { return None }
+    var value: u64 = 0
+    for byte in text {
+        if byte < b'0' or byte > b'9' { return None }
+        let shifted = value.checked_mul(10) ?? return None
+        value = shifted.checked_add((byte - b'0') as u64) ?? return None
+    }
+    Some(value)
+}
+
+// `WORD(ARGUMENT)`: the argument when `text` is `word` with one.
+fn argument(text: []u8, word: []u8) ?[]u8 {
+    let open = word.len
+    if text.len < open + 2 or text.slice(0, open) != Some(word) { return None }
+    if *(text.get(open) ?? &0) != b'(' or *(text.get(text.len - 1) ?? &0) != b')' { return None }
+    text.slice(open + 1, text.len - 1)
+}
+
+// The function being read: its header and what its indented lines said.
+const Pending = linear struct {
+    calls: ?Calls,
+    sites: List(Site),
+    taken: List(Taken),
+    made: List(Made),
+    spawns: List(Started),
+
+    fn init(alloc: Allocator) Pending {
+        Pending {
+            calls: None,
+            sites: List(Site).init(alloc),
+            taken: List(Taken).init(alloc),
+            made: List(Made).init(alloc),
+            spawns: List(Started).init(alloc),
+        }
+    }
+
+    fn deinit(self: Pending) void {
+        let Pending { calls: _, sites, taken, made, spawns } = self
+        sites.deinit()
+        taken.deinit()
+        made.deinit()
+        spawns.deinit()
+    }
+
+    // Sets the function read so far in `graph`, and starts over.
+    fn flush(self: &mut Pending, graph: &mut Graph) Stop!void {
+        var calls = self.calls ?? return Ok()
+        calls.sites = self.sites.as_slice()
+        calls.taken = self.taken.as_slice()
+        calls.made = self.made.as_slice()
+        calls.spawns = self.spawns.as_slice()
+        _ = graph.set(&calls)?
+        self.calls = None
+        self.sites.clear()
+        self.taken.clear()
+        self.made.clear()
+        self.spawns.clear()
+        Ok()
+    }
+}
+
+// The function tables of a case, gathered until its end.
+const Tables = linear struct {
+    heads: List((TypeId, TypeId, usize, usize)),
+    methods: List(ValueId),
+
+    fn deinit(self: Tables) void {
+        let Tables { heads, methods } = self
+        heads.deinit()
+        methods.deinit()
+    }
+
+    fn set_in(self: &Tables, ctx: &Ctx, graph: &mut Graph) Stop!void {
+        defer var tables = List(VTable).init(ctx.alloc())
+        for head in self.heads.as_slice() {
+            let (iface, concrete, first, end) = head
+            let methods = self.methods.as_slice().slice(first, end) ?? &[]
+            tables.push(VTable { iface, concrete, methods, consts: &[] })?
+        }
+        graph.set_tables(tables.as_slice())
+    }
+}
+
+/// Reads every case of `text` into `cases`; the graphs and lists live in `alloc`.  Returns the
+/// line number of the first line it cannot read, if any.
+pub fn read_cases(ctx: &Ctx, alloc: Allocator, text: []u8, cases: &mut List(Case)) Stop!?u32 {
+    var reader = Reader { ctx, alloc, text, at: 0, line: 0 }
+    defer var words = List(Word).init(ctx.alloc())
+    while reader.next_line() is Some((start, line)) {
+        split(line, start, &mut words)?
+        let first = words.get(0) ?? continue
+        if first.text == "==" {
+            let title = text.slice((first.at as usize) + 3, start + line.len) ?? ""
+            match reader.case(title, &mut words)? {
+                Some(case) => match cases.try_push(case) {
+                    Ok(_) => {},
+                    Err((_, back)) => {
+                        back.deinit()
+                        return Err(.OutOfMemory)
+                    },
+                },
+                None => return Ok(Some(reader.line)),
+            }
+            continue
+        }
+        if first.text.len >= 2 and first.text.slice(0, 2) == Some("//") { continue }
+        return Ok(Some(reader.line))
+    }
+    Ok(None)
+}
+
+const Reader = struct {
+    ctx: &Ctx,
+    alloc: Allocator,
+    text: []u8,
+    at: usize,
+    line: u32,
+
+    // The next line and the offset it starts at.
+    fn next_line(self: &mut Reader) ?(usize, []u8) {
+        if self.at >= self.text.len { return None }
+        let start = self.at
+        while self.at < self.text.len and *(self.text.get(self.at) ?? &b'\n') != b'\n' {
+            self.at += 1
+        }
+        let line = self.text.slice(start, self.at) ?? return None
+        self.at += 1
+        self.line += 1
+        Some((start, line))
+    }
+
+    // The next line, unless it starts the next case.
+    fn case_line(self: &mut Reader) ?(usize, []u8) {
+        let rest = self.text.slice(self.at, self.text.len) ?? return None
+        if rest.len >= 3 and rest.slice(0, 3) == Some("== ") { return None }
+        self.next_line()
+    }
+
+    // One line of a case; false when it cannot be read.
+    fn item(
+        self: &mut Reader,
+        case: &mut Case,
+        pending: &mut Pending,
+        tables: &mut Tables,
+        words: []Word,
+        start: usize,
+    ) Stop!bool {
+        let head = words.get(0) ?? return Ok(true)
+        let rest = words.slice(1, words.len) ?? &[]
+        let names = &mut case.spelling
+        match head.text {
+            "fn" => {
+                pending.flush(&mut case.graph)?
+                return self.function(case, pending, rest, start)
+            },
+            "call" => return call(names, pending, rest),
+            "take" => return take(names, pending, rest),
+            "view" => return view(names, pending, head, rest),
+            "spawn" => return spawn(names, pending, head, rest),
+            "iface" => {
+                let iface = names.type_id((rest.get(0) ?? return Ok(false)).text)?
+                for (slot, member) in (rest.slice(1, rest.len) ?? &[]).enumerate() {
+                    names.members.push(Member {
+                        iface,
+                        slot: slot.truncate(u32),
+                        name: member.text
+                    })?
+                }
+            },
+            "table" => return table(names, tables, rest),
+            "roots" => {
+                for word in rest { case.roots.push(names.function_id(word.text)?)? }
+                case.has_roots = true
+            },
+            "entries" => for word in rest { case.entries.push(names.function_id(word.text)?)? },
+            "stack" => {
+                var limits = Limits {}
+                if rest.get(0) is Some(main) {
+                    let size = argument(main.text, "main") ?? return Ok(false)
+                    limits.main_stack = number(size) ?? return Ok(false)
+                    limits.main_stack_default = false
+                }
+                case.stack = Some(limits)
+            },
+            "target" => { case.target = Some((rest.get(0) ?? return Ok(false)).text) },
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    // A `fn` line: the function's name and attributes.
+    fn function(
+        self: &mut Reader,
+        case: &mut Case,
+        pending: &mut Pending,
+        words: []Word,
+        start: usize,
+    ) Stop!bool {
+        let name = words.get(0) ?? return Ok(false)
+        var calls = Calls {
+            name: case.spelling.function_id(name.text)?,
+            order: Order { file: 0, offset: start.truncate(u32), instance: 0 },
+            name_at: name.span(),
+            decl_at: Span.init(FILE, start.truncate(u32), name.at + name.text.len.truncate(u32)),
+            kind: .Defined,
+            unsafe_fn: false,
+            recursion: .None,
+            c_entry: false,
+            unavailable: None,
+            sites: &[],
+            taken: &[],
+            made: &[],
+            spawns: &[],
+        }
+        for word in words.slice(1, words.len) ?? &[] {
+            if not attribute(self.ctx, case, &mut calls, word.text)? { return Ok(false) }
+        }
+        pending.calls = Some(calls)
+        Ok(true)
+    }
+
+    // One case, from the line after its title; `Err` names a line it cannot read.
+    fn case(self: &mut Reader, title: []u8, words: &mut List(Word)) Stop!?Case {
+        let graph = Graph.init(self.alloc)?
+        var case = Case {
+            title,
+            graph,
+            spelling: Spelling.init(self.alloc, self.text),
+            roots: List(ValueId).init(self.alloc),
+            has_roots: false,
+            entries: List(ValueId).init(self.alloc),
+            frames: List(Frame).init(self.alloc),
+            stack: None,
+            target: None,
+            expected: List(u8).init(self.alloc),
+        }
+        errdefer case.deinit()
+        defer var pending = Pending.init(self.ctx.alloc())
+        defer var tables = Tables {
+            heads: List((TypeId, TypeId, usize, usize)).init(self.ctx.alloc()),
+            methods: List(ValueId).init(self.ctx.alloc())
+        }
+        while self.case_line() is Some((start, line)) {
+            split(line, start, words)?
+            let first = words.get(0) ?? continue
+            if first.text == "--" {
+                while self.case_line() is Some((_, expected)) {
+                    if expected.len == 0 { continue }
+                    case.expected.extend_from_slice(expected)?
+                    case.expected.push(b'\n')?
+                }
+                break
+            }
+            if first.text.len >= 2 and first.text.slice(0, 2) == Some("//") { continue }
+            if not self.item(&mut case, &mut pending, &mut tables, words.as_slice(), start)? {
+                case.deinit()
+                return Ok(None)
+            }
+        }
+        pending.flush(&mut case.graph)?
+        tables.set_in(self.ctx, &mut case.graph)?
+        Ok(Some(case))
+    }
+}
+
+// One attribute of a `fn` line; false when it is none.
+fn attribute(ctx: &Ctx, case: &mut Case, calls: &mut Calls, word: []u8) Stop!bool {
+    match word {
+        "unsafe" => { calls.unsafe_fn = true },
+        "c_entry" => { calls.c_entry = true },
+        "extern" => { calls.kind = Kind.Extern(None) },
+        "host" => { calls.kind = .Host },
+        "recursive(grow)" => { calls.recursion = .Grow },
+        _ => {
+            if argument(word, "recursive") is Some(depth) {
+                calls.recursion = Recursion.Bounded(
+                    (number(depth) ?? return Ok(false)).truncate(u32),
+                )
+            } else if argument(word, "extern") is Some(hint) {
+                calls.kind = Kind.Extern(Some((number(hint) ?? return Ok(false)).truncate(u32)))
+            } else if argument(word, "unavailable") is Some(module) {
+                calls.unavailable = Some(ctx.symbols.intern(module)?)
+            } else if argument(word, "frame") is Some(bytes) {
+                let size = (number(bytes) ?? return Ok(false)).truncate(u32)
+                case.frames.push(Frame { function: calls.name, bytes: size })?
+            } else {
+                return Ok(false)
+            }
+        },
+    }
+    Ok(true)
+}
+
+// A `call` line.
+fn call(names: &mut Spelling, pending: &mut Pending, words: []Word) Stop!bool {
+    let first = words.get(0) ?? return Ok(false)
+    var used: usize = 1
+    let target = match first.text {
+        "value" => {
+            used = 2
+            Target.Value(names.type_id((words.get(1) ?? return Ok(false)).text)?)
+        },
+        "view" => {
+            used = 2
+            let (iface, slot) = names.member_of((words.get(1) ?? return Ok(false)).text)?
+                ?? return Ok(false)
+            Target.View(iface, slot)
+        },
+        _ => Target.Direct(names.function_id(first.text)?),
+    }
+    let in_unsafe = if words.get(used) is Some(word) { word.text == "unsafe" } else { false }
+    pending.sites.push(Site { target, in_unsafe, at: first.span() })?
+    Ok(true)
+}
+
+// A `spawn` line: `spawn KIND STACK NAME`.
+
+fn spawn(names: &mut Spelling, pending: &mut Pending, head: &Word, words: []Word) Stop!bool {
+    let kind = match (words.get(0) ?? return Ok(false)).text {
+        "thread" => SpawnKind.Thread,
+        "scoped" => SpawnKind.Scoped,
+        "fiber" => SpawnKind.Fiber,
+        _ => return Ok(false),
+    }
+    let size = words.get(1) ?? return Ok(false)
+    let stack: ?u64 = if size.text == "_" {
+        None
+    } else {
+        Some(number(size.text) ?? return Ok(false))
+    }
+    let body = names.function_id((words.get(2) ?? return Ok(false)).text)?
+    pending.spawns.push(Started { spawn: Spawn { kind, stack, body }, at: head.span() })?
+    Ok(true)
+}
+
+// A `table IFACE for TYPE { NAME, .. }` line.
+fn table(names: &mut Spelling, tables: &mut Tables, words: []Word) Stop!bool {
+    let (iface, ty) = pair_around(words, "for") ?? return Ok(false)
+    let first = tables.methods.len()
+    for word in words.slice(3, words.len) ?? &[] {
+        tables.methods.push(names.function_id(word.text)?)?
+    }
+    tables.heads.push(
+        (names.type_id(iface.text)?, names.type_id(ty.text)?, first, tables.methods.len()),
+    )?
+    Ok(true)
+}
+
+// The three words of `A KEYWORD B`, when the middle one is `keyword`.
+fn pair_around(words: []Word, keyword: []u8) ?(Word, Word) {
+    let (first, middle, last) = (
+        words.get(0) ?? return None,
+        words.get(1) ?? return None,
+        words.get(2) ?? return None,
+    )
+    if middle.text != keyword { return None }
+    Some((*first, *last))
+}
+
+// A `take NAME as TYPE` line.
+fn take(names: &mut Spelling, pending: &mut Pending, words: []Word) Stop!bool {
+    let (name, ty) = pair_around(words, "as") ?? return Ok(false)
+    let taken = Taken {
+        ty: names.type_id(ty.text)?,
+        function: names.function_id(name.text)?,
+        at: name.span()
+    }
+    pending.taken.push(taken)?
+    Ok(true)
+}
+
+// A `view IFACE for TYPE` line.
+fn view(names: &mut Spelling, pending: &mut Pending, head: &Word, words: []Word) Stop!bool {
+    let (iface, ty) = pair_around(words, "for") ?? return Ok(false)
+    let made = Made {
+        iface: names.type_id(iface.text)?,
+        concrete: names.type_id(ty.text)?,
+        at: head.span()
+    }
+    pending.made.push(made)?
+    Ok(true)
+}

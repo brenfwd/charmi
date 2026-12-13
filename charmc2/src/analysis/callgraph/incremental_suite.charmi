@@ -1,0 +1,252 @@
+// analysis.callgraph.incremental_suite: the graph under edits, in any order, and at scale.
+//
+// Exports: nothing; the module is its tests.
+//
+// A program is made of `Calls` built here: function `n` is `ValueId` n, declared at offset
+// 100 * n, so its `Order` is its number.  The tests set functions in different orders, move
+// positions, add and remove calls and functions, and check that the graph answers as if it had
+// been built from scratch.  The scale test counts the work of a graph of 100,000 functions
+// instead of timing it.
+
+import analysis.callgraph.calls.Calls
+import analysis.callgraph.calls.Order
+import analysis.callgraph.calls.Site
+import analysis.callgraph.graph.Graph
+import analysis.callgraph.names.Names
+import analysis.callgraph.recursion.check_recursion
+import analysis.callgraph.stack.Frame
+import analysis.callgraph.stack.Limits
+import analysis.callgraph.stack.check_stack
+import base.ctx.Ctx
+import base.stop.Stop
+import diag.buf.Buf
+import source.files.FileId
+import source.span.Span
+import std.str
+import std.testing
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+
+// Spells function `n` as `fN`, and a place as its offset.
+const Plain = struct {
+    pub fn function(self: &Plain, out: &mut List(u8), name: ValueId) Stop!void {
+        out.push(b'f')?
+        number(out, name.raw() as u64)
+    }
+
+    pub fn ty(self: &Plain, out: &mut List(u8), ty: TypeId) Stop!void {
+        out.push(b't')?
+        number(out, ty.raw() as u64)
+    }
+
+    pub fn member(self: &Plain, out: &mut List(u8), iface: TypeId, slot: u32) Stop!void {
+        self.ty(out, iface)?
+        out.push(b'.')?
+        number(out, slot as u64)
+    }
+
+    pub fn place(self: &Plain, out: &mut List(u8), at: Span) Stop!void { number(out, at.lo as u64) }
+}
+
+fn number(out: &mut List(u8), n: u64) Stop!void {
+    var buf = [0u8] ** 20
+    out.extend_from_slice(str.fmt_u64(&mut buf, n))?
+    Ok()
+}
+
+fn name(n: u32) ValueId { ValueId.try_from(n) ?? ValueId.MIN }
+
+fn at(offset: u32) Span { Span.init(FileId.MIN, offset, offset + 1) }
+
+// A direct call of function `callee`, written at `offset`.
+fn call(callee: u32, offset: u32) Site {
+    Site { target: .Direct(name(callee)), in_unsafe: false, at: at(offset) }
+}
+
+// Function `n`, calling as `sites` says, its declaration moved by `shift` bytes.
+fn function(n: u32, sites: []Site, shift: u32) Calls {
+    let offset = 100 * n + shift
+    Calls {
+        name: name(n),
+        order: Order { file: 0, offset: 100 * n, instance: 0 },
+        name_at: at(offset),
+        decl_at: at(offset),
+        kind: .Defined,
+        unsafe_fn: false,
+        recursion: .None,
+        c_entry: false,
+        unavailable: None,
+        sites,
+        taken: &[],
+        made: &[],
+        spawns: &[],
+    }
+}
+
+// The number of P0201 diagnostics of `graph`, and the position of the first.
+fn recursions(ctx: &Ctx, graph: &mut Graph) Stop!(u32, u32) {
+    defer var buf = Buf.for_file(ctx.alloc())
+    let plain = Plain {}
+    check_recursion(ctx, graph, dyn Names(&plain), &mut buf)?
+    var first: u32 = 0
+    if buf.as_slice().get(0) is Some(diagnostic) {
+        if diagnostic.primary is Some(primary) and primary.at is .Abs(span) { first = span.lo }
+    }
+    Ok((buf.error_count(), first))
+}
+
+test "the order functions are set in changes nothing: components, levels and the cycle reported" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    // 0 calls 1 and 3; 1 and 2 call each other; 3 calls 4.
+    let s0 = [call(1, 5), call(3, 6)]
+    let s1 = [call(2, 105)]
+    let s2 = [call(1, 205)]
+    let s3 = [call(4, 305)]
+    let program = [
+        function(0, &s0, 0),
+        function(1, &s1, 0),
+        function(2, &s2, 0),
+        function(3, &s3, 0),
+        function(4, &[], 0),
+    ]
+    let reversed = [program[4], program[3], program[2], program[1], program[0]]
+    defer var forward = Graph.build(&ctx, alloc, &program, &[])?
+    defer var backward = Graph.build(&ctx, alloc, &reversed, &[])?
+    forward.reachable(&ctx, &[name(0)])?
+    backward.reachable(&ctx, &[name(0)])?
+    for graph in [&mut forward, &mut backward] {
+        let comps = graph.components(&ctx)?
+        testing.expect_eq(4u32, comps.comp_count())?
+        testing.expect_eq(3u32, comps.level_count())?
+        testing.expect_eq(2usize, comps.at_level(0).len)?
+        let (count, first) = recursions(&ctx, graph)?
+        testing.expect_eq(1u32, count)?
+        // The cycle starts at function 1 (first in `Order`), closed by 2's call at 205.
+        testing.expect_eq(205u32, first)?
+    }
+}
+
+test "a body edit that only moves positions keeps the graph; the diagnostic moves with it" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let s0 = [call(1, 5)]
+    let s1 = [call(1, 105)]
+    let program = [function(0, &s0, 0), function(1, &s1, 0)]
+    defer var graph = Graph.build(&ctx, alloc, &program, &[])?
+    graph.reachable(&ctx, &[name(0)])?
+    testing.expect_eq(105u32, (recursions(&ctx, &mut graph)?).1)?
+    let moved = [call(1, 140)]
+    let change = graph.set(&function(1, &moved, 30))?
+    expect change is .Positions
+    testing.expect_eq(140u32, (recursions(&ctx, &mut graph)?).1)?
+}
+
+test "a new call, a removed call and a removed function change the components" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let s0 = [call(1, 5)]
+    let s1 = [call(2, 105)]
+    let program = [function(0, &s0, 0), function(1, &s1, 0), function(2, &[], 0)]
+    defer var graph = Graph.build(&ctx, alloc, &program, &[])?
+    graph.reachable(&ctx, &[name(0)])?
+    testing.expect_eq(0u32, (recursions(&ctx, &mut graph)?).0)?
+    // 2 now calls 1: a cycle.
+    let s2 = [call(1, 205)]
+    expect graph.set(&function(2, &s2, 0))? is .Structure
+    testing.expect_eq(1u32, (recursions(&ctx, &mut graph)?).0)?
+    testing.expect_eq(2u32, (graph.components(&ctx)?).comp_count())?
+    // 1 no longer calls 2: no cycle, and 2 is not reached.
+    expect graph.set(&function(1, &[], 0))? is .Structure
+    testing.expect_eq(0u32, (recursions(&ctx, &mut graph)?).0)?
+    expect not graph.is_reached(&ctx, name(2))?
+    // 1 is removed: only 0 is left.
+    expect graph.remove(name(1))
+    testing.expect_eq(1u32, (graph.components(&ctx)?).comp_count())?
+    expect graph.set(&function(1, &[], 0))? is .Added
+}
+
+test "many structural edits of one function keep the pools bounded" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    let s0 = [call(1, 5)]
+    let program = [function(0, &s0, 0), function(1, &[], 0)]
+    defer var graph = Graph.build(&ctx, alloc, &program, &[])?
+    defer var sites = List(Site).init(alloc)
+    for round in 0u32..1000 {
+        // Function 1 calls 0 on odd rounds (a cycle) and nothing on even ones, with a growing
+        // number of calls of itself under `unsafe`.
+        sites.clear()
+        for k in 0u32..(round % 7) {
+            sites.push(Site { target: .Direct(name(1)), in_unsafe: true, at: at(100 + k) })?
+        }
+        if round % 2 == 1 { sites.push(call(0, 150))? }
+        _ = graph.set(&function(1, sites.as_slice(), 0))?
+    }
+    // The last round (999) is odd: 0 and 1 call each other.
+    testing.expect_eq(1u32, (recursions(&ctx, &mut graph)?).0)?
+    expect graph.nodes().held() <= 4 * 8
+}
+
+// A program of `count` functions: function n calls n + 1 and, every 10th, n + 7 and n / 2 under
+// `unsafe` (so the graph has long chains, wide joins and allowed cycles).
+fn large(ctx: &Ctx, alloc: Allocator, count: u32) Stop!Graph {
+    var graph = Graph.init(alloc)?
+    errdefer graph.deinit()
+    defer var sites = List(Site).init(ctx.alloc())
+    for n in 0..count {
+        sites.clear()
+        if n + 1 < count { sites.push(call(n + 1, 100 * n + 1))? }
+        if n % 10 == 0 and n + 7 < count { sites.push(call(n + 7, 100 * n + 2))? }
+        if n % 10 == 0 and n > 0 {
+            sites.push(Site { target: .Direct(name(n / 2)), in_unsafe: true, at: at(100 * n + 3) })?
+        }
+        _ = graph.set(&function(n, sites.as_slice(), 0))?
+    }
+    Ok(graph)
+}
+
+test "100,000 functions: one pass reaches them all and the allowed cycles make one component" (
+    alloc: Allocator,
+) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var graph = large(&ctx, alloc, 100000)?
+    graph.reachable(&ctx, &[name(0)])?
+    expect graph.is_reached(&ctx, name(99999))?
+    let comps = graph.components(&ctx)?
+    // Every function from 0 to about 99,990 lies on a cycle closed by the `unsafe` calls back.
+    expect comps.comp_count() < 20
+    testing.expect_eq(0u32, (recursions(&ctx, &mut graph)?).0)?
+    // 16 bytes a frame: the whole chain is 1.6 MB, inside 8 MiB of main stack and not 1 MiB.
+    defer var frames = List(Frame).init(alloc)
+    for n in 0u32..100000 { frames.push(Frame { function: name(n), bytes: 16 })? }
+    let plain = Plain {}
+    for (main_stack, reports) in [(8u64 * 1024 * 1024, 0u32), (1024u64 * 1024, 1u32)] {
+        defer var buf = Buf.for_file(ctx.alloc())
+        let limits = Limits { main_stack, main_stack_default: false }
+        check_stack(
+            &ctx,
+            &mut graph,
+            frames.as_slice(),
+            &limits,
+            &[name(0)],
+            dyn Names(&plain),
+            &mut buf,
+        )?
+        testing.expect_eq(reports, buf.error_count())?
+    }
+    // A body edit that moves positions is answered without recomputing.
+    let s5 = [call(6, 520)]
+    expect graph.set(&function(5, &s5, 20))? is .Positions
+}

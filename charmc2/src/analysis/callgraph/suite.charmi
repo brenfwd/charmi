@@ -1,0 +1,158 @@
+// analysis.callgraph.suite: the fixture tests of this directory.
+//
+// Exports: nothing; the module is its tests.
+//
+// `fixtures/cases.txt` holds programs in the text form of `fixture`, each with what the suite
+// prints for it: the reached functions in `Order`, the components callees first (`*` marks a
+// cycle), the levels, and every diagnostic of the checks the case asks for, with its labels,
+// notes and help.  The cases follow the rules of 5.5 one by one, and the reject cases of the
+// corpus that can be written without the front end.
+
+import analysis.callgraph.fixture.Case
+import analysis.callgraph.fixture.Spelling
+import analysis.callgraph.fixture.read_cases
+import analysis.callgraph.graph.Graph
+import analysis.callgraph.names.Names
+import analysis.callgraph.recursion.check_recursion
+import analysis.callgraph.stack.check_stack
+import analysis.callgraph.target.check_target
+import base.ctx.Ctx
+import base.stop.Stop
+import diag.buf.Buf
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Pos
+import std.str
+import std.testing
+import types.kit.Kit
+
+const CASES: []u8 = @embed_file("fixtures/cases.txt")
+
+// Prints what `case` computes, in the form of the fixture's expectations.
+fn run(ctx: &Ctx, case: &mut Case, out: &mut List(u8)) Stop!void {
+    if case.has_roots { case.graph.reachable(ctx, case.roots.as_slice())? }
+    case.graph.refresh(ctx)?
+    print_graph(&case.graph, &case.spelling, out)?
+    defer var buf = Buf.for_file(ctx.alloc())
+    let names = dyn Names(&case.spelling)
+    check_recursion(ctx, &mut case.graph, names, &mut buf)?
+    if case.stack is Some(limits) {
+        check_stack(
+            ctx,
+            &mut case.graph,
+            case.frames.as_slice(),
+            &limits,
+            case.entries.as_slice(),
+            names,
+            &mut buf,
+        )?
+    }
+    if case.target is Some(triple) { check_target(ctx, &mut case.graph, triple, names, &mut buf)? }
+    for diagnostic in buf.as_slice() { print_diagnostic(&diagnostic, &case.spelling, out)? }
+    Ok()
+}
+
+fn print_graph(graph: &Graph, names: &Spelling, out: &mut List(u8)) Stop!void {
+    let nodes = graph.nodes()
+    let reach = graph.reach()
+    let comps = graph.comps()
+    out.extend_from_slice("reached:")?
+    for id in reach.in_order() {
+        if not reach.is_reached(id) { continue }
+        out.push(b' ')?
+        names.function(out, nodes.node(id).name)?
+    }
+    out.extend_from_slice("\ncomponents:")?
+    for comp in comps.comps().iter() {
+        out.extend_from_slice(" [")?
+        for (index, id) in comps.members(comp).enumerate() {
+            if index > 0 { out.push(b' ')? }
+            names.function(out, nodes.node(id).name)?
+        }
+        out.extend_from_slice(if comps.is_cyclic(comp) { "]*" } else { "]" })?
+    }
+    out.extend_from_slice("\nlevels:")?
+    for level in 0..comps.level_count() {
+        var buf = [0u8] ** 20
+        out.extend_from_slice(if level == 0 { " " } else { " | " })?
+        out.extend_from_slice(str.fmt_u64(&mut buf, level as u64))?
+        for comp in comps.at_level(level) {
+            out.extend_from_slice(" [")?
+            for (index, id) in comps.members(comp).enumerate() {
+                if index > 0 { out.push(b' ')? }
+                names.function(out, nodes.node(id).name)?
+            }
+            out.push(b']')?
+        }
+    }
+    out.push(b'\n')?
+    Ok()
+}
+
+fn print_place(pos: &Pos, names: &Spelling, out: &mut List(u8)) Stop!void {
+    match *pos {
+        .Abs(span) => names.place(out, span),
+        .Rel(_) => {
+            out.extend_from_slice("relative")?
+            Ok()
+        },
+    }
+}
+
+fn print_diagnostic(diagnostic: &Diagnostic, names: &Spelling, out: &mut List(u8)) Stop!void {
+    out.extend_from_slice(diagnostic.code.text())?
+    if diagnostic.primary is Some(primary) {
+        out.extend_from_slice(" at ")?
+        print_place(&primary.at, names, out)?
+        out.extend_from_slice(": ")?
+        out.extend_from_slice(diagnostic.message)?
+        out.extend_from_slice("\n  primary: ")?
+        out.extend_from_slice(primary.text)?
+    } else {
+        out.extend_from_slice(": ")?
+        out.extend_from_slice(diagnostic.message)?
+    }
+    out.push(b'\n')?
+    for label in diagnostic.labels {
+        out.extend_from_slice("  label ")?
+        print_place(&label.at, names, out)?
+        out.extend_from_slice(": ")?
+        out.extend_from_slice(label.text)?
+        out.push(b'\n')?
+    }
+    for note in diagnostic.notes {
+        out.extend_from_slice("  note: ")?
+        out.extend_from_slice(note)?
+        out.push(b'\n')?
+    }
+    if diagnostic.help is Some(help) {
+        out.extend_from_slice("  help: ")?
+        out.extend_from_slice(help)?
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+test "every case of the fixture prints what it expects" (alloc: Allocator) {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    var cases = List(Case).init(alloc)
+    defer cases.drain_into(fn (case) { case.deinit() })
+    let bad = read_cases(&ctx, alloc, CASES, &mut cases)?
+    testing.expect_eq(?u32, None, bad)?
+    expect cases.len() > 0
+    // All cases at once, so that a failure shows every difference.
+    defer var actual = List(u8).init(alloc)
+    defer var wanted = List(u8).init(alloc)
+    for index in 0..cases.len() {
+        let case = cases.get_mut(index) ?? continue
+        for text in [&mut actual, &mut wanted] {
+            text.extend_from_slice("== ")?
+            text.extend_from_slice(case.title)?
+            text.push(b'\n')?
+        }
+        run(&ctx, case, &mut actual)?
+        wanted.extend_from_slice(case.expected.as_slice())?
+    }
+    testing.expect_eq([]u8, wanted.as_slice(), actual.as_slice())?
+}
