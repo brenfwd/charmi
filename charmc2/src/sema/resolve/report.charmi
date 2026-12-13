@@ -22,7 +22,12 @@
 //   N0005  expected a type, found constant `N` / function `f`; N0007 .. found module `a`.
 //   N0003  no field `xx` on type `T`; N0004 no method named `y` on type `T`, no associated
 //          function named `f` in `T`, no associated item named `z` in `T`, with the nearest
-//          member as the help (the reflection members for an associated item).
+//          member as the help (the reflection members for an associated item read as a value,
+//          the hint to declare it for one in a type position).
+//   N0005  expected a type, found a value: a path in a type position through a function, a
+//          constant or a variant (`g.Nope`); T0007 for the same path read as a value.  (The
+//          installed compiler says T0007 for a constant's path in a type position too; N0005 is
+//          the code for a value where a type belongs.)
 //
 // The help data is gathered only here, when a diagnostic is made: it reads `module_items` of the
 // module, of its glob imports and, for the `std` help, of the standard library's modules.
@@ -84,6 +89,8 @@ pub const MemberUse = enum(u8) {
     AssociatedCall,
     /// `T.name` read.
     Associated,
+    /// `T.name` in a type position.
+    AssociatedType,
 }
 
 /// Reports the name `name` that `lookup` found no meaning for (`meaning` is its `None`).
@@ -536,13 +543,72 @@ pub fn report_stuck(
     stuck_at: u32,
     stuck: &Stuck,
 ) Stop!void {
-    let Some(name) = names.get(stuck_at as usize) else { return Ok() }
+    let Some(name) = names.get(stuck_at as usize) else {
+        return Err(db.ctx().bug("sema.resolve.report: a path stopped past its end"))
+    }
     match *stuck {
         .Unfound(meaning) => report_unfound(db, out, at, scene, *name, &meaning),
         .Private(decl) => report_access(db, out, at, decl, .Private),
         .NotInModule(module) => not_in_module(db, out, at, *name, module),
-        .NotANamespace | .NoMember(_) => Err(db.ctx().unimplemented("a path through a value")),
+        .NotANamespace => not_a_namespace(db, out, at, scene, names, stuck_at),
+        .NoMember(ty) => {
+            let alloc = db.ctx().alloc()
+            var receiver = List(u8).init(alloc)
+            defer receiver.deinit()
+            write_path(db.host(), names.slice(0, stuck_at as usize) ?? &[], &mut receiver)?
+            let key = MemberKey { ty, name: *name, on_type: true }
+            let used: MemberUse = match scene.wanted {
+                .Type => .AssociatedType,
+                .Value => .Associated,
+            }
+            report_no_member(db, out, at, &key, receiver.as_slice(), used)
+        },
     }
+}
+
+// `names` written with dots between them.
+fn write_path(host: &Host, names: []Sym, out: &mut List(u8)) Stop!void {
+    for (index, name) in names.enumerate() {
+        if index > 0 { out.push(b'.')? }
+        out.extend_from_slice(host.symbols.text(name))?
+    }
+    Ok()
+}
+
+// The diagnostic of a path whose segment `stuck_at` follows a value, a function or a variant:
+// N0005 in a type position, T0007 in a value position (the installed compiler's words).
+fn not_a_namespace(
+    db: &Db(Host),
+    out: &mut Buf,
+    at: Pos,
+    scene: &Scene,
+    names: []Sym,
+    stuck_at: u32,
+) Stop!void {
+    let alloc = db.ctx().alloc()
+    var b = match scene.wanted {
+        .Type => {
+            var b = Builder.init(
+                alloc,
+                Code.ExpectedType,
+                at,
+                "not a type",
+                "expected a type, found a value",
+            )
+            b.help("name a type instead; this path names a value")
+            b
+        },
+        .Value => {
+            let name = names.get(stuck_at as usize)
+                ?? return Err(db.ctx().bug("a path past its end"))
+            let text = db.host().symbols.text(*name)
+            let label = message_of(alloc, fmt("no field `{}`", text).to_string(alloc))
+            Builder.init(alloc, Code.FieldOfFieldlessType, at, label, "this value has no fields")
+        },
+    }
+    _ = &mut b
+    out.report(b.finish())
+    Ok()
 }
 
 // N0001 for a name a module does not declare.  Apart from `report_stuck`, whose frame is on the
@@ -645,15 +711,17 @@ pub fn report_no_member(
             text,
             receiver,
         ).to_string(alloc),
-        .Associated => fmt("no associated item named `{}` in `{}`", text, receiver).to_string(
-            alloc,
-        ),
+        .Associated | .AssociatedType => fmt(
+            "no associated item named `{}` in `{}`",
+            text,
+            receiver,
+        ).to_string(alloc),
     }
     let code = if used == .Field { Code.UnknownField } else { Code.UnknownMember }
     let label: []u8 = match used {
         .Field => "unknown field",
         .Method => "method not found",
-        .AssociatedCall | .Associated => "not found",
+        .AssociatedCall | .Associated | .AssociatedType => "not found",
     }
     var b = Builder.init(alloc, code, at, label, message_of(alloc, header))
     if near is Some(near) {
@@ -669,6 +737,8 @@ pub fn report_no_member(
         )
     } else if used == .Associated {
         b.help(REFLECTION_HELP)
+    } else if used == .AssociatedType {
+        b.help("check the spelling, or declare it in the type (`const Item = i32`)")
     }
     out.report(b.finish())
     Ok()
