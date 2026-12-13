@@ -48,3 +48,21 @@ are section 8.3 of the specification.
   table CPU's feature set and for every feature's implications and fails on any difference, on every target.
 - A function built with a target feature given on the command line (`--target-features=+crc32`) selects the
   instructions that feature gives (the installed compiler fails in instruction selection there).
+
+## Next: debug information
+
+Not written yet: a session with `Options.debug` (`-g`) stops in `lower_function` with `Unimplemented`
+("llvm: debug information (-g)"), so no build silently gets an object without DWARF.  The item that removes that
+stop delivers, per spec 8.3 ("Debug info (DWARF 5) with `-g` ... `DICompileUnit`, line tables, local variables"):
+
+- `ir/`: a metadata table (strings, nodes, distinct nodes for `DICompileUnit`/`DISubprogram`) interned like the
+  other tables, remapped by `absorb`; an instruction's `!dbg` location kept beside it in `Body`.
+- `bc/`: the METADATA_KIND, METADATA (with its own abbreviations: `DILocation` is the hot record) and
+  METADATA_ATTACHMENT blocks, `FUNC_CODE_DEBUG_LOC` / `DEBUG_LOC_AGAIN` after each located instruction, and the
+  module flags `Dwarf Version` = 5 and `Debug Info Version` = 3.
+- `lower/`: a `DICompileUnit` per shard, a `DISubprogram` per function (linkage name = its symbol), a location
+  for each instruction from `cir` spans through `backend.abi.positions`, `DILocalVariable` + `#dbg_declare` for
+  each named local's slot, and types as `dwarf/` describes them for the native back end (the same content).
+- Acceptance: `llvm-dwarfdump --verify` passes on the objects of the run corpus built with `-g` at `-O0` and `-O2`;
+  a breakpoint by file:line resolves in a test program; `-g` builds stay byte-identical across thread counts;
+  the bitcode-size and read benches (`speed.charmi`) are re-measured with `-g`.

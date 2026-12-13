@@ -1,0 +1,221 @@
+// backend.llvm.bc.abbrevs: the abbreviations of the records a module has most of, defined once
+// in the BLOCKINFO block for every constant block and function block, and those of the type
+// table.
+//
+// Exports, each imported by name (`import backend.llvm.bc.abbrevs.Abbrevs`): `Abbrevs`,
+// `type_abbrevs`, `TypeAbbrevs`, `global_var_abbrev`.
+//
+// An unabbreviated record spends 6 bits on its code, 6 on its length and 6 or more on every
+// field; an abbreviated one spends only its fields, each in the width it needs.  LLVM's own writer
+// (`BitcodeWriter.cpp`, `writeBlockInfo`) abbreviates the same records the same way: loads,
+// binary operations, casts, returns, `unreachable` and `getelementptr` in a function, and
+// SETTYPE, integers, `null`, aggregates and strings among constants.  Calls, stores, comparisons
+// and branches, frequent in this back end's code, are abbreviated too.
+//
+// A record is written by the abbreviation of its code and number of fields, when one has them
+// (`constant`, `instruction`).  An operand that refers forward adds a type field, so the same
+// code with another count is another shape: every operand that could be such a field is a VBR,
+// which holds any value; a `Fixed` operand is only where the field's meaning is certain at that
+// count (a type id, which is below the type table's length; a predicate; a flag).
+
+import backend.llvm.bc.codes
+import backend.llvm.bc.stream.AbbrevId
+import backend.llvm.bc.stream.BitWriter
+import backend.llvm.bc.stream.Op
+import base.ctx.Ctx
+import base.stop.Stop
+
+// The widths of the variable-width fields: an operand's relative number, an opcode or an
+// alignment, a constant's value or number.
+const OPERAND: Op = Op.Vbr(6)
+const SMALL: Op = Op.Vbr(4)
+const VALUE: Op = Op.Vbr(8)
+
+/// The ids of the BLOCKINFO abbreviations, each with the code and the number of fields it
+/// takes (`None`: any number from its scalars on, the rest an array).
+pub const Abbrevs = struct {
+    constants: [CONSTANT_SHAPES]Shape,
+    instructions: [INSTRUCTION_SHAPES]Shape,
+
+    /// Defines the abbreviations in `w`'s BLOCKINFO block, which it writes, for a module of
+    /// `type_count` types.
+    pub fn define(ctx: &Ctx, w: &mut BitWriter, type_count: u32) Stop!Abbrevs {
+        let ty = Op.Fixed(bits_for(type_count))
+        w.enter_blockinfo(ctx)?
+        let c = codes.CONSTANTS_BLOCK
+        let constants = [
+            shape(ctx, w, c, codes.CST_SETTYPE, Some(1), &[ty])?,
+            shape(ctx, w, c, codes.CST_INTEGER, Some(1), &[VALUE])?,
+            shape(ctx, w, c, codes.CST_NULL, Some(0), &[])?,
+            shape(ctx, w, c, codes.CST_UNDEF, Some(0), &[])?,
+            shape(ctx, w, c, codes.CST_POISON, Some(0), &[])?,
+            shape(ctx, w, c, codes.CST_AGGREGATE, None, &[Op.Array, VALUE])?,
+            shape(ctx, w, c, codes.CST_STRING, None, &[Op.Array, Op.Fixed(8)])?,
+        ]
+        let f = codes.FUNCTION_BLOCK
+        let instructions = [
+            // [pointer, type, alignment, volatile]
+            shape(ctx, w, f, codes.INST_LOAD, Some(4), &[OPERAND, ty, SMALL, Op.Literal(0)])?,
+            // [pointer, value, alignment, volatile]
+            shape(ctx, w, f, codes.INST_STORE, Some(4), &[OPERAND, OPERAND, SMALL, Op.Literal(0)])?,
+            // [a, b, opcode] and [a, b, opcode, flags]
+            shape(ctx, w, f, codes.INST_BINOP, Some(3), &[OPERAND, OPERAND, SMALL])?,
+            shape(ctx, w, f, codes.INST_BINOP, Some(4), &[OPERAND, OPERAND, SMALL, SMALL])?,
+            // [operand, type, opcode]
+            shape(ctx, w, f, codes.INST_CAST, Some(3), &[OPERAND, ty, SMALL])?,
+            // [a, b, predicate]
+            shape(ctx, w, f, codes.INST_CMP2, Some(3), &[OPERAND, OPERAND, Op.Fixed(6)])?,
+            shape(ctx, w, f, codes.INST_RET, Some(0), &[])?,
+            shape(ctx, w, f, codes.INST_RET, Some(1), &[OPERAND])?,
+            shape(ctx, w, f, codes.INST_UNREACHABLE, Some(0), &[])?,
+            // [block] and [yes, no, condition]
+            shape(ctx, w, f, codes.INST_BR, Some(1), &[OPERAND])?,
+            shape(ctx, w, f, codes.INST_BR, Some(3), &[OPERAND, OPERAND, OPERAND])?,
+            // [flags, source type, operands..]
+            shape(ctx, w, f, codes.INST_GEP, None, &[SMALL, ty, Op.Array, OPERAND])?,
+            // [attributes, explicit type, function type, callee and arguments..]
+            shape(ctx, w, f, codes.INST_CALL, None, &[
+                OPERAND,
+                Op.Literal(codes.CALL_EXPLICIT_TYPE),
+                ty,
+                Op.Array,
+                OPERAND,
+            ])?,
+            // [type, count type, count, alignment]
+            shape(ctx, w, f, codes.INST_ALLOCA, Some(4), &[ty, ty, OPERAND, VALUE])?,
+            // [aggregate, index]
+            shape(ctx, w, f, codes.INST_EXTRACTVAL, Some(2), &[OPERAND, SMALL])?,
+        ]
+        w.end(ctx)?
+        Ok(Abbrevs { constants, instructions })
+    }
+
+    /// The abbreviation of constant record `code` with `fields` fields, when there is one.
+    pub fn constant(self: &Abbrevs, code: u32, fields: usize) ?AbbrevId {
+        pick(&self.constants, code, fields)
+    }
+
+    /// The abbreviation of instruction record `code` with `fields` fields, when there is one.
+    pub fn instruction(self: &Abbrevs, code: u32, fields: usize) ?AbbrevId {
+        pick(&self.instructions, code, fields)
+    }
+}
+
+const CONSTANT_SHAPES: usize = 7
+const INSTRUCTION_SHAPES: usize = 15
+
+// An abbreviation and the records it writes: their code, and their number of fields (`None`:
+// at least `scalars`, the rest in the array).
+const Shape = struct {
+    id: AbbrevId,
+    code: u32,
+    count: ?usize,
+    scalars: usize,
+}
+
+// The most fields an abbreviation below has.
+const MAX_FIELDS: usize = 7
+
+// Defines, for every block `block`, the abbreviation of record `code` whose fields are `ops`.
+fn shape(ctx: &Ctx, w: &mut BitWriter, block: u32, code: u32, count: ?usize, ops: []Op) Stop!Shape {
+    if ops.len > MAX_FIELDS { return Err(ctx.bug("bitcode: an abbreviation of too many fields")) }
+    var all: [MAX_FIELDS + 1]Op = [Op.Literal(code as u64)] ** (MAX_FIELDS + 1)
+    for (i, op) in ops.enumerate() {
+        if all.get_mut(i + 1) is Some(slot) { *slot = op }
+    }
+    let id = w.define_for(block, all.slice(0, ops.len + 1) ?? &[])?
+    var scalars: usize = 0
+    for op in ops {
+        if op == Op.Array { break }
+        scalars += 1
+    }
+    Ok(Shape { id, code, count, scalars })
+}
+
+fn pick(shapes: []Shape, code: u32, fields: usize) ?AbbrevId {
+    for s in shapes {
+        if s.code != code { continue }
+        let fits = match s.count {
+            Some(n) => n == fields,
+            None => fields >= s.scalars,
+        }
+        if fits { return Some(s.id) }
+    }
+    None
+}
+
+/// The abbreviations of the type table's records.
+pub const TypeAbbrevs = struct {
+    pub pointer: AbbrevId,
+    pub function: AbbrevId,
+    pub structure: AbbrevId,
+    pub array: AbbrevId,
+    pub vector: AbbrevId,
+    pub integer: AbbrevId,
+
+    /// The abbreviation of type record `code`, when it has one.
+    pub fn for_record(self: &TypeAbbrevs, code: u32) ?AbbrevId {
+        if code == codes.TYPE_OPAQUE_POINTER { return Some(self.pointer) }
+        if code == codes.TYPE_FUNCTION { return Some(self.function) }
+        if code == codes.TYPE_STRUCT_ANON { return Some(self.structure) }
+        if code == codes.TYPE_ARRAY { return Some(self.array) }
+        if code == codes.TYPE_VECTOR { return Some(self.vector) }
+        if code == codes.TYPE_INTEGER { return Some(self.integer) }
+        None
+    }
+}
+
+/// Defines the type table's abbreviations in the open type block of a module of `type_count`
+/// types.
+pub fn type_abbrevs(w: &mut BitWriter, type_count: u32) Stop!TypeAbbrevs {
+    let ty = Op.Fixed(bits_for(type_count))
+    let flag = Op.Fixed(1)
+    Ok(TypeAbbrevs {
+        // [address space 0]
+        pointer: w.define(&[Op.Literal(codes.TYPE_OPAQUE_POINTER as u64), Op.Literal(0)])?,
+        // [variadic, result and parameters..]
+        function: w.define(&[Op.Literal(codes.TYPE_FUNCTION as u64), flag, Op.Array, ty])?,
+        // [packed, fields..]
+        structure: w.define(&[Op.Literal(codes.TYPE_STRUCT_ANON as u64), flag, Op.Array, ty])?,
+        // [length, element]
+        array: w.define(&[Op.Literal(codes.TYPE_ARRAY as u64), VALUE, ty])?,
+        vector: w.define(&[Op.Literal(codes.TYPE_VECTOR as u64), VALUE, ty])?,
+        // [width]
+        integer: w.define(&[Op.Literal(codes.TYPE_INTEGER as u64), VALUE])?,
+    })
+}
+
+// The width of a field holding a number below `count` (at least 1).
+fn bits_for(count: u32) u8 {
+    var bits: u8 = 1
+    while bits < 32 and count > 1u32.shl_wrapping(bits as u32) { bits += 1 }
+    bits
+}
+
+/// The abbreviation of a global variable's record (MODULE_CODE_GLOBALVAR, 16 fields), defined in
+/// the open module block: a module has one per trap message, so they are its most frequent
+/// record.
+pub fn global_var_abbrev(w: &mut BitWriter, type_count: u32) Stop!AbbrevId {
+    w.define(&[
+        Op.Literal(codes.MODULE_GLOBALVAR as u64),
+        // name offset and length, value type, constant and explicit-type flags, initializer
+        VALUE,
+        OPERAND,
+        Op.Fixed(bits_for(type_count)),
+        SMALL,
+        VALUE,
+        // linkage, alignment, section, visibility, thread-local model, unnamed_addr,
+        // externally initialized, DLL storage, comdat, attributes, dso_local
+        SMALL,
+        SMALL,
+        SMALL,
+        SMALL,
+        SMALL,
+        SMALL,
+        SMALL,
+        SMALL,
+        SMALL,
+        SMALL,
+        SMALL,
+    ])
+}
