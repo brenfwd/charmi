@@ -32,11 +32,14 @@ import std.thread
 import std.time
 import std.time.Clock
 
+// 2^64 divided by the golden ratio: the hash of an `Id` spreads nearby numbers.
+const ID_SALT: u64 = 0x9E3779B97F4A7C15
+
 /// The key of every toy query: a number.
 pub const Id = struct {
     pub n: u32,
 
-    pub fn hash(self: &Id) u64 { (self.n as u64 +% 1) *% 0x9E3779B97F4A7C15 }
+    pub fn hash(self: &Id) u64 { (self.n as u64 +% 1) *% ID_SALT }
 
     pub fn eql(self: &Id, other: &Id) bool { self.n == other.n }
 }
@@ -489,6 +492,41 @@ pub const Session = linear struct {
     }
 }
 
+/// A one-thread pool and a `chain_world` over a session: what most tests ask through.
+pub const Chain = linear struct {
+    pub mut pool: Pool,
+    pub mut world: World,
+
+    /// A chain of `formulas` formulas over `inputs` inputs.
+    pub fn init(alloc: Allocator, session: &Session, inputs: u32, formulas: u32) Stop!Chain {
+        var pool = session.pool(alloc, 1)?
+        errdefer pool.deinit()
+        let world = chain_world(alloc, &session.cancel, inputs, formulas)?
+        Ok(Chain { pool, world })
+    }
+
+    pub fn deinit(self: Chain) void {
+        let Chain { pool, world } = self
+        world.deinit()
+        pool.deinit()
+    }
+
+    /// The value of formula `n` in `engine`.
+    pub fn value(self: &mut Chain, engine: &Engine(World), n: u32) Stop!u64 {
+        value_of(&mut self.pool, engine, &self.world, n)
+    }
+
+    /// Twice the value of formula `n` in `engine`.
+    pub fn twice(self: &mut Chain, engine: &Engine(World), n: u32) Stop!u64 {
+        twice_of(&mut self.pool, engine, &self.world, n)
+    }
+
+    /// The table of what is valid in `engine`.
+    pub fn saved(self: &mut Chain, alloc: Allocator, engine: &Engine(World)) Stop!List(u8) {
+        saved_of(alloc, &mut self.pool, engine, &self.world)
+    }
+}
+
 /// A world of `n` inputs (input `i` is `i + 1`) and a chain of formulas: formula 0 reads input 0,
 /// formula `k` reads formula `k - 1` and input `k % n`.
 pub fn chain_world(alloc: Allocator, cancel: &Atomic(bool), inputs: u32, formulas: u32) Stop!World {
@@ -512,19 +550,18 @@ fn chain_value(world: &World, k: u32) u64 {
 
 test "a result is computed once, however often it is asked for" (alloc: Allocator) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 4, 50)?
+    defer var chain = Chain.init(alloc, &session, 4, 50)?
     defer var engine = toy_engine()?
-    let got = with_db(&mut pool, &engine, &world, u64, fn (db) Stop!u64 {
+    let got = with_db(&mut chain.pool, &engine, &chain.world, u64, fn (db) Stop!u64 {
         let first = *db.get(Calc, Id { n: 49 })?
         let again = *db.get(Calc, Id { n: 49 })?
         let twice = *db.get(Twice, Id { n: 49 })?
         if first != again or twice != first *% 2 { return Err(.Bug) }
         Ok(first)
     })?
-    testing.expect_eq(chain_value(&world, 49), got)?
-    for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
-    for i in 0u32..4 { testing.expect_eq(1u32, world.leaf_runs_of(i))? }
+    testing.expect_eq(chain_value(&chain.world, 49), got)?
+    for k in 0u32..50 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
+    for i in 0u32..4 { testing.expect_eq(1u32, chain.world.leaf_runs_of(i))? }
     let stats = engine.stats()
     testing.expect_eq(105u64, stats.computed)?
     testing.expect_eq(0u64, stats.reused)?
@@ -683,38 +720,43 @@ test "a query that asks for itself is a cycle of one" (alloc: Allocator) {
     testing.expect_eq([]u8, "cycle: 4", *(found.get(0) ?? &""))?
 }
 
-test "diagnostics are stored with their result and handed out once" (alloc: Allocator) {
-    defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 2, 6)?
+/// A `chain_world` whose formulas each report a warning when their value is odd.
+pub fn warning_world(
+    alloc: Allocator,
+    cancel: &Atomic(bool),
+    inputs: u32,
+    formulas: u32,
+) Stop!World {
+    var world = chain_world(alloc, cancel, inputs, formulas)?
     for formula in world.formulas.iter_mut() { formula.warns = true }
-    defer var engine = toy_engine()?
-    // Values 1, 3, 4, 6, 7, 9: four odd ones.
-    testing.expect_eq(9u64, value_of(&mut pool, &engine, &world, 5)?)?
-    testing.expect_eq(9u64, value_of(&mut pool, &engine, &world, 5)?)?
-    defer let found = messages(alloc, &engine)?
+    Ok(world)
+}
+
+/// Expects `engine` to hold the warnings of a `warning_world` of 2 inputs and 6 formulas, every
+/// formula asked: values 1, 3, 4, 6, 7, 9, four odd ones.
+pub fn expect_odd_warnings(alloc: Allocator, engine: &Engine(World)) !void {
+    defer let found = messages(alloc, engine)?
     testing.expect_eq(4usize, found.len())?
-    for expected in [
+    for wanted in [
         "formula 0 is odd: 1",
         "formula 1 is odd: 3",
         "formula 4 is odd: 7",
         "formula 5 is odd: 9",
     ] {
-        expect has_message(found.as_slice(), expected)
+        testing.expect(has_message(found.as_slice(), wanted))?
     }
 }
 
 test "a result that points into session memory outlives the job that made it" (alloc: Allocator) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 3, 4)?
+    defer var chain = Chain.init(alloc, &session, 3, 4)?
     defer var engine = toy_engine()?
-    with_db(&mut pool, &engine, &world, void, fn (db) Stop!void {
+    with_db(&mut chain.pool, &engine, &chain.world, void, fn (db) Stop!void {
         _ = db.get(Trail, Id { n: 3 })?
         Ok()
     })?
     // Another job, with a scratch arena of its own, reads the stored list.
-    let sum = with_db(&mut pool, &engine, &world, u64, fn (db) Stop!u64 {
+    let sum = with_db(&mut chain.pool, &engine, &chain.world, u64, fn (db) Stop!u64 {
         let values = *db.get(Trail, Id { n: 3 })?
         var sum: u64 = 0
         for value in values { sum += value }
@@ -770,41 +812,39 @@ test "the next generation of an unchanged program runs its inputs and nothing el
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 4, 50)?
+    defer var chain = Chain.init(alloc, &session, 4, 50)?
     defer var first = toy_engine()?
-    let before = value_of(&mut pool, &first, &world, 49)?
-    testing.expect_eq(2u64 *% before, twice_of(&mut pool, &first, &world, 49)?)?
+    let before = chain.value(&first, 49)?
+    testing.expect_eq(2u64 *% before, chain.twice(&first, 49)?)?
     defer var second = first.next()?
-    testing.expect_eq(before, value_of(&mut pool, &second, &world, 49)?)?
-    testing.expect_eq(2u64 *% before, twice_of(&mut pool, &second, &world, 49)?)?
+    testing.expect_eq(before, chain.value(&second, 49)?)?
+    testing.expect_eq(2u64 *% before, chain.twice(&second, 49)?)?
     let stats = second.stats()
     // 4 leaves and 50 rules ran again; the 50 formulas and the doubling were reused by reference.
     testing.expect_eq(54u64, stats.computed)?
     testing.expect_eq(51u64, stats.reused)?
-    for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
-    for i in 0u32..4 { testing.expect_eq(2u32, world.leaf_runs_of(i))? }
+    for k in 0u32..50 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
+    for i in 0u32..4 { testing.expect_eq(2u32, chain.world.leaf_runs_of(i))? }
     // The sealed generation still answers.
-    testing.expect_eq(before, value_of(&mut pool, &first, &world, 49)?)?
+    testing.expect_eq(before, chain.value(&first, 49)?)?
 }
 
 test "validating does not bring a value into memory; asking for it later does" (alloc: Allocator) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 2, 10)?
+    defer var chain = Chain.init(alloc, &session, 2, 10)?
     defer var first = toy_engine()?
-    let before = twice_of(&mut pool, &first, &world, 9)?
-    defer let bytes_first = saved_of(alloc, &mut pool, &first, &world)?
+    let before = chain.twice(&first, 9)?
+    defer let bytes_first = chain.saved(alloc, &first)?
     // A new session over the saved table: `Twice` keeps no value, `Calc` does.
     defer var second = toy_engine()?
-    expect second.load(saved_of(alloc, &mut pool, &first, &world)?)?
-    ensure_of(&mut pool, &second, &world, 9)?
+    expect second.load(chain.saved(alloc, &first)?)?
+    ensure_of(&mut chain.pool, &second, &chain.world, 9)?
     testing.expect_eq(0u64, second.stats().loaded)?
-    testing.expect_eq(1u32, world.calc_runs_of(9))?
-    testing.expect_eq(before, twice_of(&mut pool, &second, &world, 9)?)?
+    testing.expect_eq(1u32, chain.world.calc_runs_of(9))?
+    testing.expect_eq(before, chain.twice(&second, 9)?)?
     // `Twice(9)` was computed again for its value, from `Calc(9)` read back from the table.
     testing.expect_eq(1u64, second.stats().loaded)?
-    for k in 0u32..10 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    for k in 0u32..10 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
     expect bytes_first.len() > 0
 }
 

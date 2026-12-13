@@ -12,6 +12,7 @@ import sema.query.stress.all_values
 import sema.query.stress.per_formula
 import sema.query.stress.random_world
 import sema.query.toy.Calc
+import sema.query.toy.Chain
 import sema.query.toy.Id
 import sema.query.toy.Leaf
 import sema.query.toy.ON_CYCLE
@@ -21,11 +22,10 @@ import sema.query.toy.Session
 import sema.query.toy.World
 import sema.query.toy.add_formula
 import sema.query.toy.calc
-import sema.query.toy.chain_world
 import sema.query.toy.cutoff_world
 import sema.query.toy.cycle_world
 import sema.query.toy.expect_calc_runs
-import sema.query.toy.has_message
+import sema.query.toy.expect_odd_warnings
 import sema.query.toy.leaf
 import sema.query.toy.messages
 import sema.query.toy.rule
@@ -33,8 +33,8 @@ import sema.query.toy.saved_of
 import sema.query.toy.set_input
 import sema.query.toy.toy_engine
 import sema.query.toy.toy_engine_with
-import sema.query.toy.twice_of
 import sema.query.toy.value_of
+import sema.query.toy.warning_world
 import std.mem
 import std.sync.Atomic
 import std.testing
@@ -56,24 +56,23 @@ test "a session over a saved table of an unchanged program runs the inputs and r
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 4, 50)?
+    defer var chain = Chain.init(alloc, &session, 4, 50)?
     defer var first = toy_engine()?
-    let before = value_of(&mut pool, &first, &world, 49)?
-    defer var second = session_after(alloc, &mut pool, &first, &world)?
-    testing.expect_eq(before, value_of(&mut pool, &second, &world, 49)?)?
+    let before = chain.value(&first, 49)?
+    defer var second = session_after(alloc, &mut chain.pool, &first, &chain.world)?
+    testing.expect_eq(before, chain.value(&second, 49)?)?
     let stats = second.stats()
     // The 4 leaves and the 50 rules ran; the 50 formulas were validated, and the one asked for
     // was read back.
     testing.expect_eq(54u64, stats.computed)?
     testing.expect_eq(50u64, stats.reused)?
     testing.expect_eq(1u64, stats.loaded)?
-    for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    for k in 0u32..50 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
     // A third session over the second's table: what the second only validated is carried over.
-    defer var third = session_after(alloc, &mut pool, &second, &world)?
-    testing.expect_eq(before, value_of(&mut pool, &third, &world, 49)?)?
-    testing.expect_eq(chain_first(&world), value_of(&mut pool, &third, &world, 0)?)?
-    for k in 0u32..50 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    defer var third = session_after(alloc, &mut chain.pool, &second, &chain.world)?
+    testing.expect_eq(before, chain.value(&third, 49)?)?
+    testing.expect_eq(chain_first(&chain.world), chain.value(&third, 0)?)?
+    for k in 0u32..50 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
 }
 
 fn chain_first(world: &World) u64 { *(world.inputs.get(0) ?? &0) }
@@ -194,54 +193,42 @@ test "a table of other queries, or broken bytes, is ignored and everything is co
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 2, 5)?
+    defer var chain = Chain.init(alloc, &session, 2, 5)?
     defer var first = toy_engine()?
-    let before = value_of(&mut pool, &first, &world, 4)?
+    let before = chain.value(&first, 4)?
     // An engine with fewer queries: the table was not made for it.
     var fewer = Engine(World).init(Limits {})?
     defer fewer.deinit()
     fewer.provide(Leaf, leaf)?
     fewer.provide(Calc, calc)?
     fewer.provide(Rule, rule)?
-    expect not fewer.load(saved_of(alloc, &mut pool, &first, &world)?)?
-    testing.expect_eq(before, value_of(&mut pool, &fewer, &world, 4)?)?
+    expect not fewer.load(chain.saved(alloc, &first)?)?
+    testing.expect_eq(before, chain.value(&fewer, 4)?)?
     testing.expect_eq(0u64, fewer.stats().reused)?
     // The right queries, a table cut short.
     defer var cut = toy_engine()?
-    var bytes = saved_of(alloc, &mut pool, &first, &world)?
+    var bytes = chain.saved(alloc, &first)?
     bytes.truncate(bytes.len() - 1)
     expect not cut.load(bytes)?
-    testing.expect_eq(before, value_of(&mut pool, &cut, &world, 4)?)?
+    testing.expect_eq(before, chain.value(&cut, 4)?)?
     testing.expect_eq(0u64, cut.stats().reused)?
 }
 
-test "diagnostics come back from a saved table and from the previous generation, once" (
+test "diagnostics are kept with their result, and come back from a table and a generation, once" (
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 2, 6)?
-    for formula in world.formulas.iter_mut() { formula.warns = true }
+    defer var world = warning_world(alloc, &session.cancel, 2, 6)?
     defer var first = toy_engine()?
-    testing.expect_eq(9u64, value_of(&mut pool, &first, &world, 5)?)?
+    // Asked twice: the second ask reads the stored result and its diagnostics are not added again.
+    for _ in 0u32..2 { testing.expect_eq(9u64, value_of(&mut pool, &first, &world, 5)?)? }
     defer var second = session_after(alloc, &mut pool, &first, &world)?
     testing.expect_eq(9u64, value_of(&mut pool, &second, &world, 5)?)?
     defer var third = second.next()?
     testing.expect_eq(9u64, value_of(&mut pool, &third, &world, 5)?)?
     testing.expect_eq(6u64, world.calc_runs_total())?
-    for engine in [&first, &second, &third] {
-        defer let found = messages(alloc, engine)?
-        testing.expect_eq(4usize, found.len())?
-        for wanted in [
-            "formula 0 is odd: 1",
-            "formula 1 is odd: 3",
-            "formula 4 is odd: 7",
-            "formula 5 is odd: 9",
-        ] {
-            expect has_message(found.as_slice(), wanted)
-        }
-    }
+    for engine in [&first, &second, &third] { expect_odd_warnings(alloc, engine)? }
     // A generation that asked for nothing has nothing to report.
     defer var idle = third.next()?
     defer let none = messages(alloc, &idle)?
@@ -274,17 +261,16 @@ test "a compacted generation reads values through their codec and computes the o
     alloc: Allocator,
 ) {
     defer let session = Session.init()?
-    defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 4, 30)?
+    defer var chain = Chain.init(alloc, &session, 4, 30)?
     defer var first = toy_engine()?
-    let before = twice_of(&mut pool, &first, &world, 29)?
+    let before = chain.twice(&first, 29)?
     expect not first.wasteful()
-    defer var second = first.next_compact(saved_of(alloc, &mut pool, &first, &world)?)?
-    testing.expect_eq(before, twice_of(&mut pool, &second, &world, 29)?)?
-    for k in 0u32..30 { testing.expect_eq(1u32, world.calc_runs_of(k))? }
+    defer var second = first.next_compact(chain.saved(alloc, &first)?)?
+    testing.expect_eq(before, chain.twice(&second, 29)?)?
+    for k in 0u32..30 { testing.expect_eq(1u32, chain.world.calc_runs_of(k))? }
     testing.expect_eq(1u64, second.stats().loaded)?
     // The old core is still whole for whoever holds the old generation.
-    testing.expect_eq(before, twice_of(&mut pool, &first, &world, 29)?)?
+    testing.expect_eq(before, chain.twice(&first, 29)?)?
 }
 
 /// The fingerprint the engine stores with every formula's value.
@@ -432,8 +418,7 @@ test "generations that keep recomputing become wasteful; a compacted one is not"
 ) {
     defer let session = Session.init()?
     defer var pool = session.pool(alloc, 1)?
-    defer var world = chain_world(alloc, &session.cancel, 2, 40)?
-    for formula in world.formulas.iter_mut() { formula.warns = true }
+    defer var world = warning_world(alloc, &session.cancel, 2, 40)?
     var engine = toy_engine_with(Limits { waste_floor: 0 })?
     defer engine.deinit()
     _ = value_of(&mut pool, &engine, &world, 39)?
