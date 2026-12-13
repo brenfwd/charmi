@@ -1,0 +1,530 @@
+// types.read_defs: reads the definition items of the text form into a `types.text.Defs`.
+//
+// Exports, each imported by name (`import types.read_defs.read_defs`): `read_def`, `read_defs`,
+// `at_def`.
+//
+// The grammar is at the top of `types.text`.  The functions take the `types.read.Reader` that
+// reads the types and values of the same text, and share its position.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import base.sym.Sym
+import std.str
+import std.testing
+import types.facts.AssocConst
+import types.facts.Capture
+import types.facts.CaptureMode
+import types.facts.Case
+import types.facts.ClosureShape
+import types.facts.DistinctShape
+import types.facts.EnumShape
+import types.facts.Field
+import types.facts.InterfaceShape
+import types.facts.Marks
+import types.facts.Method
+import types.facts.Nominals
+import types.facts.Repr
+import types.facts.Scale
+import types.facts.StructShape
+import types.key.FnKey
+import types.key.I64
+import types.key.IntValue
+import types.key.NominalKind
+import types.key.Param
+import types.key.TypeId
+import types.key.U8
+import types.key.VOID
+import types.key.ValueId
+import types.kit.Kit
+import types.read.Reader
+import types.read.parse_reject
+import types.scan.Fail
+import types.scan.Failure
+import types.text.Defs
+import types.text.Printer
+import types.text.is_byte_at
+import types.text.sort_of_word
+import types.text.word_at
+/// Reads the definition item at the position of `reader` into `defs`; the type it defines.
+/// Defining a type twice is refused.  `None` for a text outside the grammar: `reader.failure()`.
+pub fn read_def(reader: &mut Reader, defs: &mut Defs) Stop!?TypeId {
+    let read = definition(reader, defs)
+    reader.scan.settle(TypeId, read)
+}
+
+/// Reads the definition items from the position of `reader` on, as long as the text continues
+/// with one; how many there were.  Spaces, line breaks and comments before and between them are
+/// skipped.
+pub fn read_defs(reader: &mut Reader, defs: &mut Defs) Stop!?usize {
+    var count: usize = 0
+    loop {
+        reader.ctx.check()?
+        reader.scan.skip()
+        if not at_def(reader) { return Ok(Some(count)) }
+        _ = read_def(reader, defs)? ?? return Ok(None)
+        count += 1
+    }
+}
+
+/// True when the text at the position of `reader` begins a definition item.
+pub fn at_def(reader: &Reader) bool {
+    let word = word_at(reader.scan.text, reader.scan.at)
+    is_byte_at(reader.scan.text, reader.scan.at, b'@') or
+        word == "linear" or
+        sort_of_word(word) is Some(_)
+}
+
+// An item: its attributes, then the definition its sort begins.
+fn definition(reader: &mut Reader, defs: &mut Defs) Fail!TypeId {
+    let start = reader.scan.at
+    var marks = Marks.PLAIN
+    var repr: ?Repr = None
+    loop {
+        reader.scan.skip()
+        if reader.scan.take("@") {
+            repr = attribute(reader, &mut marks)? ?? repr
+        } else if reader.scan.take_word("linear") {
+            marks.is_linear = true
+        } else {
+            break
+        }
+    }
+    let at = reader.scan.at
+    let word = word_at(reader.scan.text, at)
+    let kind = sort_of_word(word)
+        ?? return Err(reader.scan.fail_at(start, "expected the kind of a definition"))
+    reader.scan.at += word.len
+    if repr is Some(_) and kind != .Struct and kind != .Enum {
+        return Err(
+            reader.scan.fail_at(at, "`@repr` on a type that is neither a struct nor an enum"),
+        )
+    }
+    let before = defs.types().len
+    let ty = match kind {
+        .Struct => struct_def(reader, defs, marks, repr ?? .Auto)?,
+        .Enum => enum_def(reader, defs, marks, repr, at)?,
+        .Union => union_def(reader, defs, marks)?,
+        .Interface => interface_def(reader, defs, marks)?,
+        .ErrorSet => error_def(reader, defs, marks)?,
+        .Distinct => distinct_def(reader, defs, marks)?,
+        .Closure => closure_def(reader, defs, marks)?,
+        .Opaque => opaque_def(reader, defs, marks)?,
+    }
+    if defs.types().len == before { return Err(reader.scan.fail_at(start, "a type defined twice")) }
+    Ok(ty)
+}
+
+// After `@`: an attribute of an item.  It sets a mark, or is the `@repr` it gives.
+fn attribute(reader: &mut Reader, marks: &mut Marks) Fail!?Repr {
+    let word = word_at(reader.scan.text, reader.scan.at)
+    match word {
+        "send" => { marks.send = .Yes },
+        "not_send" => { marks.send = .No },
+        "sync" => { marks.sync = .Yes },
+        "not_sync" => { marks.sync = .No },
+        "interior_mut" => { marks.interior_mut = true },
+        "own_eql" => { marks.own_eql = true },
+        "repr" => {
+            reader.scan.at += word.len
+            reader.scan.expect_token("(", "expected `(`")?
+            if not reader.scan.take_word("c") { return Err(reader.scan.fail("expected `c`")) }
+            reader.scan.skip()
+            if reader.scan.take(")") { return Ok(Some(.C)) }
+            reader.scan.expect_token(",", "expected `,` or `)`")?
+            if not reader.scan.take_word("packed") {
+                return Err(reader.scan.fail("expected `packed`"))
+            }
+            reader.scan.expect_token(")", "expected `)`")?
+            return Ok(Some(.Packed))
+        },
+        _ => return Err(reader.scan.fail("an attribute that no definition takes")),
+    }
+    reader.scan.at += word.len
+    Ok(None)
+}
+
+// The nominal type that the head of an item names, after the sort.
+fn defined_type(reader: &mut Reader, kind: NominalKind) Fail!TypeId {
+    reader.scan.skip()
+    reader.nominal(kind)
+}
+
+// `{ name: T, .. }` into `fields`.
+fn field_list(reader: &mut Reader, fields: &mut List(Field)) Fail!void {
+    reader.scan.expect_token("{", "expected `{`")?
+    if reader.scan.opens_empty("}") { return Ok() }
+    loop {
+        let name = reader.name()?
+        reader.scan.expect_token(":", "expected `:`")?
+        fields.push(Field { name, ty: reader.any_type()? })?
+        if reader.scan.ends_list("}")? { return Ok() }
+    }
+}
+
+fn struct_def(reader: &mut Reader, defs: &mut Defs, marks: Marks, repr: Repr) Fail!TypeId {
+    let ty = defined_type(reader, .Struct)?
+    defer var fields = List(Field).init(reader.ctx.alloc())
+    field_list(reader, &mut fields)?
+    if not defs.has(ty) {
+        defs.define(ty, .Struct(StructShape { fields: fields.as_slice(), repr }), marks)?
+    }
+    Ok(ty)
+}
+
+fn union_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
+    let ty = defined_type(reader, .Union)?
+    defer var members = List(Field).init(reader.ctx.alloc())
+    field_list(reader, &mut members)?
+    if not defs.has(ty) { defs.define(ty, .Union(members.as_slice()), marks)? }
+    Ok(ty)
+}
+
+// After `enum`, which stood at `at`: the tag, the head and the variants.
+fn enum_def(
+    reader: &mut Reader,
+    defs: &mut Defs,
+    marks: Marks,
+    repr: ?Repr,
+    at: usize,
+) Fail!TypeId {
+    if repr == Some(.Packed) { return Err(reader.scan.fail_at(at, "a packed enum")) }
+    var tag: ?TypeId = None
+    if reader.scan.take("(") {
+        reader.scan.skip()
+        tag = Some(reader.any_type()?)
+        reader.scan.expect_token(")", "expected `)`")?
+    }
+    let ty = defined_type(reader, .Enum)?
+    defer var cases = List(Case).init(reader.ctx.alloc())
+    reader.scan.expect_token("{", "expected `{`")?
+    if not reader.scan.opens_empty("}") {
+        loop {
+            cases.push(variant(reader)?)?
+            if reader.scan.ends_list("}")? { break }
+        }
+    }
+    let shape = EnumShape { cases: cases.as_slice(), tag, repr_c: repr is Some(_) }
+    if not defs.has(ty) { defs.define(ty, .Enum(shape), marks)? }
+    Ok(ty)
+}
+
+// `Name`, `Name(T)`, either with `= number`.
+fn variant(reader: &mut Reader) Fail!Case {
+    let name = reader.name()?
+    var payload: ?TypeId = None
+    if reader.scan.take("(") {
+        reader.scan.skip()
+        payload = Some(reader.any_type()?)
+        reader.scan.expect_token(")", "expected `)`")?
+    }
+    var number: ?ValueId = None
+    reader.scan.skip()
+    if reader.scan.take("=") {
+        reader.scan.skip()
+        number = Some(reader.any_value()?)
+    }
+    Ok(Case { name, payload, number })
+}
+
+fn error_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
+    let ty = defined_type(reader, .ErrorSet)?
+    defer var names = List(Sym).init(reader.ctx.alloc())
+    reader.scan.expect_token("{", "expected `{`")?
+    if not reader.scan.opens_empty("}") {
+        loop {
+            names.push(reader.name()?)?
+            if reader.scan.ends_list("}")? { break }
+        }
+    }
+    if not defs.has(ty) { defs.define(ty, .ErrorSet(names.as_slice()), marks)? }
+    Ok(ty)
+}
+
+fn opaque_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
+    let ty = defined_type(reader, .Opaque)?
+    if not defs.has(ty) { defs.define(ty, .Opaque, marks)? }
+    Ok(ty)
+}
+
+fn interface_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
+    let ty = defined_type(reader, .Interface)?
+    defer var embeds = List(TypeId).init(reader.ctx.alloc())
+    defer var consts = List(AssocConst).init(reader.ctx.alloc())
+    defer var methods = List(Method).init(reader.ctx.alloc())
+    reader.scan.skip()
+    if reader.scan.take(":") {
+        loop {
+            embeds.push(defined_type(reader, .Interface)?)?
+            reader.scan.skip()
+            if not reader.scan.take(",") { break }
+        }
+    }
+    reader.scan.expect_token("{", "expected `{`")?
+    reader.in_interface = true
+    if not reader.scan.opens_empty("}") {
+        loop {
+            member(reader, &mut consts, &mut methods)?
+            if reader.scan.ends_list("}")? { break }
+        }
+    }
+    reader.in_interface = false
+    let shape = InterfaceShape {
+        embeds: embeds.as_slice(),
+        consts: consts.as_slice(),
+        methods: methods.as_slice(),
+    }
+    if not defs.has(ty) { defs.define(ty, .Interface(shape), marks)? }
+    Ok(ty)
+}
+
+// A constant or a method of an interface.
+fn member(
+    reader: &mut Reader,
+    consts: &mut List(AssocConst),
+    methods: &mut List(Method),
+) Fail!void {
+    if reader.scan.take("const ") {
+        reader.scan.skip()
+        let name = reader.name()?
+        reader.scan.expect_token(":", "expected `:`")?
+        let ty = reader.any_type()?
+        var default: ?ValueId = None
+        reader.scan.skip()
+        if reader.scan.take("=") {
+            reader.scan.skip()
+            default = Some(reader.any_value()?)
+        }
+        consts.push(AssocConst { name, ty, default })?
+        return Ok()
+    }
+    let has_default = reader.scan.take("default ")
+    reader.scan.skip()
+    if not reader.scan.take("fn ") { return Err(reader.scan.fail("expected `const` or `fn`")) }
+    reader.scan.skip()
+    let name = reader.name()?
+    defer var params = List(Param).init(reader.ctx.alloc())
+    let result = reader.signature(&mut params)?
+    let key = FnKey { params: params.as_slice(), result, conv: .Charmi }
+    let sig = reader.pool.intern_type(reader.ctx, reader.decls, .Fn(key))?
+    methods.push(Method { name, sig, has_default })?
+    Ok()
+}
+
+fn distinct_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
+    var shape = DistinctShape { base: VOID, ops: .Comparison, niche: None, scale: None }
+    if reader.scan.take("(") {
+        if not reader.scan.opens_empty(")") {
+            loop {
+                distinct_option(reader, &mut shape)?
+                if reader.scan.ends_list(")")? { break }
+            }
+        }
+    }
+    let ty = defined_type(reader, .Distinct)?
+    reader.scan.expect_token("=", "expected `=`")?
+    shape.base = reader.any_type()?
+    if not defs.has(ty) { defs.define(ty, .Distinct(shape), marks)? }
+    Ok(ty)
+}
+
+// One option of a distinct type, into `shape`.
+fn distinct_option(reader: &mut Reader, shape: &mut DistinctShape) Fail!void {
+    reader.scan.expect(".", "expected `.` and an option")?
+    let word = word_at(reader.scan.text, reader.scan.at)
+    match word {
+        "additive" => { shape.ops = .Additive },
+        "all" => { shape.ops = .All },
+        "secret" => { shape.ops = .Secret },
+        "niche" => {
+            reader.scan.at += word.len
+            reader.scan.expect_token("=", "expected `=`")?
+            shape.niche = Some(reader.any_value()?)
+            return Ok()
+        },
+        "scale" => {
+            reader.scan.at += word.len
+            reader.scan.expect_token("=", "expected `=`")?
+            let of = reader.any_type()?
+            reader.scan.expect_token("*", "expected `*`")?
+            let num = reader.any_value()?
+            reader.scan.expect_token("/", "expected `/`")?
+            shape.scale = Some(Scale { of, num, den: reader.any_value()? })
+            return Ok()
+        },
+        _ => return Err(reader.scan.fail("an option that no distinct type takes")),
+    }
+    reader.scan.at += word.len
+    Ok()
+}
+
+fn closure_def(reader: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
+    let ty = defined_type(reader, .Closure)?
+    defer var captures = List(Capture).init(reader.ctx.alloc())
+    reader.scan.expect_token("|", "expected `|`")?
+    if not reader.scan.opens_empty("|") {
+        loop {
+            let mode: CaptureMode = if reader.scan.take("&mut ") {
+                .RefMut
+            } else if reader.scan.take("&") {
+                .Ref
+            } else if reader.scan.take("var ") {
+                .Var
+            } else {
+                .Move
+            }
+            let name = reader.name()?
+            reader.scan.expect_token(":", "expected `:`")?
+            captures.push(Capture { name, ty: reader.any_type()?, mode })?
+            if reader.scan.ends_list("|")? { break }
+        }
+    }
+    reader.scan.skip()
+    let shape = ClosureShape { captures: captures.as_slice(), call: reader.any_type()? }
+    if not defs.has(ty) { defs.define(ty, .Closure(shape), marks)? }
+    Ok(ty)
+}
+
+const DEFS: []u8 = @embed_file("fixtures/text/defs.txt")
+const DEFS_LOOSE: []u8 = @embed_file("fixtures/text/defs_loose.txt")
+const REJECTS: []u8 = @embed_file("fixtures/text/rejects.txt")
+
+// Reads all of `text` as definition items and writes them back to `out`; why it was refused, if
+// it was.
+fn rewrite(kit: &Kit, ctx: &Ctx, text: []u8, out: &mut List(u8)) Stop!?Failure {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    defer var defs = Defs.init(ctx.alloc())
+    out.clear()
+    while reader.scan.at < text.len {
+        _ = read_def(&mut reader, &mut defs)? ?? return Ok(reader.failure())
+        reader.scan.skip()
+    }
+    Printer.init(ctx, &kit.pool, &kit.decls).write_defs(out, &defs)?
+    Ok(None)
+}
+
+test "the definitions of the fixture write back as themselves, however loosely they are written" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    for text in [DEFS, DEFS_LOOSE] {
+        let ctx = kit.ctx()
+        let refused = rewrite(&kit, &ctx, text, &mut out)
+        expect ctx.finish() is None
+        if refused? is Some(failure) {
+            return Err(testing.failf("refused at {}: {}", failure.at, failure.what))
+        }
+        testing.expect_eq([]u8, DEFS, &out)?
+    }
+}
+
+// The type that `text` spells.
+fn type_of_text(kit: &Kit, ctx: &Ctx, text: []u8) Stop!TypeId {
+    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
+    Ok(reader.read_type()? ?? return Err(ctx.bug("a test's type was refused")))
+}
+
+// What the fixture's definitions say, through the view, about some of its structs and enums.
+fn struct_and_enum_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!bool {
+    let cell_type = type_of_text(kit, ctx, "app::Cell(app::Point)")?
+    let .Struct(cell) = facts.shape(ctx, cell_type)? else { return Ok(false) }
+    let cell_marks = facts.marks(ctx, cell_type)?
+    let .Struct(packed) = facts.shape(ctx, type_of_text(kit, ctx, "app::Packed")?)? else {
+        return Ok(false)
+    }
+    let .Enum(code) = facts.shape(ctx, type_of_text(kit, ctx, "enum app::Code")?)? else {
+        return Ok(false)
+    }
+    let .Enum(errno) = facts.shape(ctx, type_of_text(kit, ctx, "enum app::Errno")?)? else {
+        return Ok(false)
+    }
+    let three = kit.pool.intern_value(ctx, &kit.decls, .Int(IntValue { ty: U8, bits: 3 }))?
+    Ok(
+        cell.fields.len == 2 and
+            kit.symbols.text(cell.fields[0].name) == "value" and
+            cell.fields[0].ty == type_of_text(kit, ctx, "app::Point")? and
+            cell.repr == .Auto and
+            cell_marks.is_linear and
+            cell_marks.send == .Yes and
+            cell_marks.sync == .No and
+            cell_marks.interior_mut and
+            cell_marks.own_eql and
+            packed.repr == .Packed and
+            code.tag == Some(U8) and
+            code.cases.len == 3 and
+            code.cases[1].number == Some(three) and
+            code.cases[2].number is None and
+            not code.repr_c and
+            errno.repr_c,
+    )
+}
+
+// The same about an interface, a unit with a scale and a closure.
+fn other_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!bool {
+    let writer_type = type_of_text(kit, ctx, "interface std.io::Writer")?
+    let .Interface(writer) = facts.shape(ctx, writer_type)? else { return Ok(false) }
+    let stream_type = type_of_text(kit, ctx, "interface std.io::Stream")?
+    let .Interface(stream) = facts.shape(ctx, stream_type)? else { return Ok(false) }
+    let millis_type = type_of_text(kit, ctx, "distinct app::Millis")?
+    let .Distinct(millis) = facts.shape(ctx, millis_type)? else { return Ok(false) }
+    let Some(scale) = millis.scale else { return Ok(false) }
+    let closure = type_of_text(kit, ctx, "closure app.main::run.closure#0")?
+    let .Closure(run) = facts.shape(ctx, closure)? else { return Ok(false) }
+    Ok(
+        writer.consts.len == 2 and
+            writer.consts[1].default is None and
+            writer.methods.len == 2 and
+            writer.methods[1].has_default and
+            not writer.methods[0].has_default and
+            stream.embeds == &[type_of_text(kit, ctx, "interface std.io::Reader")?, writer_type] and
+            millis.ops == .Additive and
+            millis.base == I64 and
+            scale.of == type_of_text(kit, ctx, "distinct app::Seconds")? and
+            run.captures.len == 4 and
+            run.captures[1].mode == .Var and
+            run.captures[3].mode == .RefMut,
+    )
+}
+
+test "the definitions read from a text answer the facts callback, in the order they stand" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var defs = Defs.init(alloc)
+    let ctx = kit.ctx()
+    var reader = Reader.init(&ctx, &kit.pool, &kit.decls, DEFS)
+    let count = read_defs(&mut reader, &mut defs)
+    let end = reader.scan.at
+    let hold = struct_and_enum_facts_hold(&kit, &ctx, &defs)
+    let others_hold = other_facts_hold(&kit, &ctx, &defs)
+    let first = type_of_text(&kit, &ctx, "app::Point")
+    let last = type_of_text(&kit, &ctx, "opaque c::FILE")
+    expect ctx.finish() is None
+    testing.expect_eq(Some(27usize), count?)?
+    testing.expect_eq(DEFS.len, end)?
+    expect hold?
+    expect others_hold?
+    let types = defs.types()
+    if types.len != 27 { return Err(testing.fail("the fixture defines 27 types")) }
+    expect types[0] == first?
+    expect types[26] == last?
+}
+
+test "a definition outside the grammar is refused with its place and its reason, and is no bug" (
+    alloc: Allocator,
+) {
+    defer let kit = Kit.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    defer var wrong = List(u8).init(alloc)
+    for line in str.lines(REJECTS) {
+        let Some(reject) = parse_reject(line) else { continue }
+        if reject.form != "def" { continue }
+        let ctx = kit.ctx()
+        let refused = rewrite(&kit, &ctx, reject.text, &mut out)
+        expect ctx.finish() is None
+        let failure = refused? ?? Failure { at: reject.text.len, what: "nothing: it was read" }
+        if failure.at == reject.at and failure.what == reject.what { continue }
+        fmt("\n|{}| {}: {}", reject.text, failure.at, failure.what).append_to_bytes(&mut wrong)?
+    }
+    testing.expect_eq([]u8, "", &wrong)?
+}

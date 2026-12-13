@@ -1,45 +1,27 @@
-// types.read: reads the text form of `types.text`.
+// types.read: reads the types, values and function references of the text form.
 //
-// Exports, each imported by name (`import types.read.Reader`): `Reader`, `Failure` (where and why
-// a text was refused), `NESTING`.
+// Exports, each imported by name (`import types.read.Reader`): `Reader`, `NESTING`.
 //
 // The grammar is at the top of `types.text`.  What `types.text.Printer` writes, `Reader` reads
-// back as the same id.
+// back as the same id.  `types.read_defs` reads definition items with the same reader.
 
 import base.ctx.Ctx
 import base.decl.DeclId
 import base.decl.Decls
 import base.stop.Stop
 import base.sym.Sym
-import base.text.push_unescaped
 import std.mem
-import std.rand.Rng
 import std.str
 import std.testing
-import types.facts.AssocConst
-import types.facts.Capture
-import types.facts.CaptureMode
 import types.facts.Case
-import types.facts.ClosureShape
-import types.facts.DistinctShape
-import types.facts.EnumShape
-import types.facts.Field
-import types.facts.InterfaceShape
-import types.facts.Marks
-import types.facts.Method
-import types.facts.Nominals
-import types.facts.Repr
-import types.facts.Scale
-import types.facts.StructShape
+import types.grow.Grower
 import types.key.AggregateValue
-import types.key.BOOL
 import types.key.BigValue
 import types.key.BytesValue
 import types.key.COMPTIME_FLOAT
 import types.key.COMPTIME_INT
 import types.key.CallConv
 import types.key.CaseValue
-import types.key.CodeKind
 import types.key.DynKey
 import types.key.DynMode
 import types.key.ERR_CASE
@@ -50,7 +32,6 @@ import types.key.FloatValue
 import types.key.FnKey
 import types.key.FnRef
 import types.key.FnValue
-import types.key.I64
 import types.key.InstanceKey
 import types.key.IntKind
 import types.key.IntValue
@@ -64,19 +45,17 @@ import types.key.PointerValue
 import types.key.RangeKey
 import types.key.SELF
 import types.key.SOME_CASE
-import types.key.TYPE
 import types.key.TypeId
-import types.key.U8
-import types.key.VOID
 import types.key.ValueId
 import types.key.ValueKey
 import types.key.VectorKey
 import types.key.int_type
 import types.kit.Kit
 import types.pool.Pool
-import types.text.Defs
+import types.scan.Fail
+import types.scan.Failure
+import types.scan.Scanner
 import types.text.Printer
-import types.text.after_digits
 import types.text.ast_of_word
 import types.text.float_bits
 import types.text.int_of_word
@@ -91,14 +70,6 @@ import types.text.word_at
 /// How deep the reader follows a type inside a type or a value inside a value; a text nested
 /// deeper is refused.  The printer has no limit.
 pub const NESTING: u32 = 96
-
-/// Where a text was refused and why.
-pub const Failure = struct {
-    /// The byte of the text at which reading stopped.
-    pub at: usize,
-    /// What the grammar wanted there.
-    pub what: []u8,
-}
 
 const DECIMAL: u128 = 10
 const LIMB_BITS: u32 = 64
@@ -147,275 +118,123 @@ fn int_bits(width: u32, signed: bool, negative: bool, magnitude: u128) ?u128 {
     }
 }
 
-// Why a reading function gave up: the compiler's own environment, or a text outside the
-// grammar, whose place and reason the reader keeps.
-const Fail = enum {
-    @from(AllocError) OutOfMemory,
-    @from Stop(Stop),
-    Syntax,
-    StackExhausted,
-}
-
 const HEX: u32 = 16
 const MAX_LANES: u64 = 64
 const EXPECTED_TYPE = "expected a type"
 
-/// Reads the text form.  `text` is the whole text and `at` the position in it: a reading function
-/// starts at `at` and leaves `at` after what it read, so a parser of a larger form shares the
-/// position (it may move `at` between calls).  A reading function gives `None` for a text outside
-/// the grammar; `failure()` then says where and why, and the reader reads nothing more.
+/// Reads types, values and function references.  A reading function starts at `scan.at` and
+/// leaves it after what it read, so a parser of a larger form shares the position (it may move
+/// `scan.at` between calls).  A reading function gives `None` for a text outside the grammar;
+/// `failure()` then says where and why, and the reader reads nothing more.
 pub const Reader = struct {
-    ctx: &Ctx,
-    pool: &Pool,
-    decls: &Decls,
-    /// The text being read.
-    pub text: []u8,
-    /// The position of the next byte to read.
-    pub at: usize,
-    failed: ?Failure,
-    in_interface: bool,
+    pub(package) ctx: &Ctx,
+    pub(package) pool: &Pool,
+    pub(package) decls: &Decls,
+    /// The text and the position in it.
+    pub scan: Scanner,
+    /// True while the members of an interface item are read: `Self` is a type there.
+    pub(package) in_interface: bool,
 
     /// A reader at the start of `text`, interning into the session's pool and declarations.
     pub fn init(ctx: &Ctx, pool: &Pool, decls: &Decls, text: []u8) Reader {
-        Reader { ctx, pool, decls, text, at: 0, failed: None, in_interface: false }
+        Reader { ctx, pool, decls, scan: Scanner.init(text), in_interface: false }
     }
 
     /// Why the last reading function gave `None`.
-    pub fn failure(self: &Reader) ?Failure { self.failed }
+    pub fn failure(self: &Reader) ?Failure { self.scan.failure() }
 
     /// The type written at the position.
     pub fn read_type(self: &mut Reader) Stop!?TypeId {
         let read = self.any_type()
-        self.settle(TypeId, read)
+        self.scan.settle(TypeId, read)
     }
 
     /// The value written at the position.
     pub fn read_value(self: &mut Reader) Stop!?ValueId {
         let read = self.any_value()
-        self.settle(ValueId, read)
+        self.scan.settle(ValueId, read)
     }
 
     /// The function written at the position: a path, and for an instance its arguments.
     pub fn read_fn_ref(self: &mut Reader) Stop!?FnRef {
         let read = self.target()
-        self.settle(FnRef, read)
-    }
-
-    /// Reads the definition item at the position into `defs`; the type it defines.  Defining a
-    /// type twice is refused.
-    pub fn read_def(self: &mut Reader, defs: &mut Defs) Stop!?TypeId {
-        let read = self.item(defs)
-        self.settle(TypeId, read)
-    }
-
-    /// Reads the definition items from the position on, as long as the text continues with one;
-    /// how many there were.  Spaces, line breaks and comments before and between them are
-    /// skipped.
-    pub fn read_defs(self: &mut Reader, defs: &mut Defs) Stop!?usize {
-        var count: usize = 0
-        loop {
-            self.ctx.check()?
-            self.skip()
-            if not self.at_def() { return Ok(Some(count)) }
-            _ = self.read_def(defs)? ?? return Ok(None)
-            count += 1
-        }
-    }
-
-    /// True when the text at the position begins a definition item.
-    pub fn at_def(self: &Reader) bool {
-        let word = word_at(self.text, self.at)
-        is_byte_at(self.text, self.at, b'@') or word == "linear" or sort_of_word(word) is Some(_)
-    }
-
-    /// Skips spaces, tabs, line breaks and `//` comments.
-    pub fn skip(self: &mut Reader) void {
-        loop {
-            if self.text.get(self.at) is Some(byte) and
-                (*byte == b' ' or *byte == b'\t' or *byte == b'\n' or *byte == b'\r') {
-                self.at += 1
-            } else if mem.starts_with(u8, self.rest(), "//") {
-                while self.text.get(self.at) is Some(byte) and *byte != b'\n' { self.at += 1 }
-            } else {
-                return
-            }
-        }
-    }
-
-    // The result of a reading function as the callers of this module see it.
-    fn settle(self: &mut Reader, comptime T: type, read: Fail!T) Stop!?T {
-        match read {
-            Ok(value) => Ok(Some(value)),
-            Err(.OutOfMemory) => Err(.OutOfMemory),
-            Err(.Stop(stop)) => Err(stop),
-            Err(.Syntax) => Ok(None),
-            Err(.StackExhausted) => {
-                _ = self.fail("a type or a value nested too deeply")
-                Ok(None)
-            },
-        }
-    }
-
-    // Records why the text is refused at the position, unless a reason is already kept.
-    fn fail(self: &mut Reader, what: []u8) Fail { self.fail_at(self.at, what) }
-
-    fn fail_at(self: &mut Reader, at: usize, what: []u8) Fail {
-        if self.failed is None { self.failed = Some(Failure { at, what }) }
-        Fail.Syntax
-    }
-
-    fn rest(self: &Reader) []u8 { self.text.slice(self.at, self.text.len) ?? "" }
-
-    // Steps over `mark` when the text continues with it.
-    fn take(self: &mut Reader, mark: []u8) bool {
-        if not mem.starts_with(u8, self.rest(), mark) { return false }
-        self.at += mark.len
-        true
-    }
-
-    // Steps over the word at the position when it is `word`.
-    fn take_word(self: &mut Reader, word: []u8) bool {
-        if word_at(self.text, self.at) != word { return false }
-        self.at += word.len
-        true
-    }
-
-    fn expect(self: &mut Reader, mark: []u8, what: []u8) Fail!void {
-        if self.take(mark) { Ok() } else { Err(self.fail(what)) }
-    }
-
-    // `mark` between the tokens of an item, with free space around it.
-    fn expect_token(self: &mut Reader, mark: []u8, what: []u8) Fail!void {
-        self.skip()
-        self.expect(mark, what)?
-        self.skip()
-        Ok()
-    }
-
-    // At the start of a list: true when the list has no element, its `close` taken.
-    fn opens_empty(self: &mut Reader, close: []u8) bool {
-        self.skip()
-        self.take(close)
-    }
-
-    // After an element of a list: true when the list ends here, its `close` taken.
-    fn ends_list(self: &mut Reader, close: []u8) Fail!bool {
-        self.skip()
-        if self.take(",") {
-            self.skip()
-            return Ok(self.take(close))
-        }
-        if self.take(close) { return Ok(true) }
-        Err(self.fail("expected `,` or the end of the list"))
-    }
-
-    // A decimal number that fits 64 bits.
-    fn number(self: &mut Reader) Fail!u64 {
-        let end = after_digits(self.text, self.at)
-        let digits = self.text.slice(self.at, end) ?? ""
-        if digits.len == 0 { return Err(self.fail("expected a number")) }
-        let value = str.parse_uint(digits, 10)
-            ?? return Err(self.fail("a number that does not fit 64 bits"))
-        self.at = end
-        Ok(value)
+        self.scan.settle(FnRef, read)
     }
 
     // A name of a field, a variant or a member, interned.
-    fn name(self: &mut Reader) Fail!Sym {
-        if is_byte_at(self.text, self.at, b'"') {
+    pub(package) fn name(self: &mut Reader) Fail!Sym {
+        if is_byte_at(self.scan.text, self.scan.at, b'"') {
             defer var bytes = List(u8).init(self.ctx.alloc())
-            self.string(&mut bytes)?
+            self.scan.string(&mut bytes)?
             return Ok(self.ctx.symbols.intern(bytes.as_slice())?)
         }
-        let word = word_at(self.text, self.at)
-        if not is_ident(word) { return Err(self.fail("expected a name")) }
-        self.at += word.len
+        let word = word_at(self.scan.text, self.scan.at)
+        if not is_ident(word) { return Err(self.scan.fail("expected a name")) }
+        self.scan.at += word.len
         Ok(self.ctx.symbols.intern(word)?)
     }
 
-    // The bytes of the string at the position, quotes included in the text.
-    fn string(self: &mut Reader, bytes: &mut List(u8)) Fail!void {
-        let open = self.at
-        var end = open + 1
-        while self.text.get(end) is Some(byte) and *byte != b'"' {
-            end += if *byte == b'\\' { 2 } else { 1 }
-        }
-        let spelled = self.text.slice(open + 1, end) ?? ""
-        if not is_byte_at(self.text, end, b'"') {
-            return Err(self.fail("a string without its closing quote"))
-        }
-        match push_unescaped(bytes, spelled) {
-            Ok(_) => {},
-            Err(.OutOfMemory) => return Err(.OutOfMemory),
-            Err(.InvalidEscape) => {
-                return Err(self.fail("a string with an escape that does not exist"))
-            },
-        }
-        self.at = end + 1
-        Ok()
-    }
-
     @recursive(max_depth = NESTING)
-    fn any_type(self: &mut Reader) Fail!TypeId {
+    pub(package) fn any_type(self: &mut Reader) Fail!TypeId {
         let first = self.operand()?
-        if not self.take("!") { return Ok(first) }
+        if not self.scan.take("!") { return Ok(first) }
         let ok = self.any_type()?
         Ok(self.pool.error_union(first, ok)?)
     }
 
     @recursive(max_depth = NESTING)
     fn operand(self: &mut Reader) Fail!TypeId {
-        if self.take("?") { return Ok(self.pool.option_of(self.operand()?)?) }
-        if self.take("&") {
-            let exclusive = self.take("mut ")
+        if self.scan.take("?") { return Ok(self.pool.option_of(self.operand()?)?) }
+        if self.scan.take("&") {
+            let exclusive = self.scan.take("mut ")
             return Ok(self.pool.ref_to(self.operand()?, exclusive)?)
         }
-        if self.take("*") {
-            let mutable = self.take("mut ")
+        if self.scan.take("*") {
+            let mutable = self.scan.take("mut ")
             return Ok(self.pool.ptr_to(self.operand()?, mutable)?)
         }
-        if self.take("[]") {
-            let mutable = self.take("mut ")
+        if self.scan.take("[]") {
+            let mutable = self.scan.take("mut ")
             return Ok(self.pool.slice_of(self.operand()?, mutable)?)
         }
-        if self.take("[") {
-            let len = self.number()?
-            self.expect("]", "expected `]`")?
+        if self.scan.take("[") {
+            let len = self.scan.number()?
+            self.scan.expect("]", "expected `]`")?
             return Ok(self.pool.array_of(self.operand()?, len)?)
         }
-        if self.take("(") { return self.grouped() }
+        if self.scan.take("(") { return self.grouped() }
         self.named()
     }
 
     // After `(`: a type in parentheses, or a tuple type.
     fn grouped(self: &mut Reader) Fail!TypeId {
-        self.skip()
+        self.scan.skip()
         let first = self.any_type()?
-        self.skip()
-        if self.take(")") { return Ok(first) }
+        self.scan.skip()
+        if self.scan.take(")") { return Ok(first) }
         defer var elems = List(TypeId).init(self.ctx.alloc())
         elems.push(first)?
-        self.at -= if self.take(",") { 1 } else { 0 }
-        while not self.ends_list(")")? { elems.push(self.any_type()?)? }
+        self.scan.at -= if self.scan.take(",") { 1 } else { 0 }
+        while not self.scan.ends_list(")")? { elems.push(self.any_type()?)? }
         Ok(self.pool.intern_type(self.ctx, self.decls, .Tuple(elems.as_slice()))?)
     }
 
     // A type that begins with a word or a path.
     fn named(self: &mut Reader) Fail!TypeId {
-        let word = word_at(self.text, self.at)
+        let word = word_at(self.scan.text, self.scan.at)
         if primitive_of_word(word) is Some(ty) {
-            self.at += word.len
+            self.scan.at += word.len
             return Ok(ty)
         }
         match word {
-            "" => if is_byte_at(self.text, self.at, b'"') {
+            "" => if is_byte_at(self.scan.text, self.scan.at, b'"') {
                 self.nominal(.Struct)
             } else {
-                Err(self.fail(EXPECTED_TYPE))
+                Err(self.scan.fail(EXPECTED_TYPE))
             },
             "Self" => self.self_type(),
             "Tokens" => {
-                self.at += word.len
+                self.scan.at += word.len
                 Ok(self.pool.intern_type(self.ctx, self.decls, .Code(.Tokens))?)
             },
             "Ast" => self.ast(),
@@ -423,19 +242,19 @@ pub const Reader = struct {
             "Range" => self.range(),
             "fn" => self.fn_type(.Charmi),
             "extern" => {
-                self.at += word.len
-                self.expect(" \"c\" ", "expected ` \"c\" fn`")?
+                self.scan.at += word.len
+                self.scan.expect(" \"c\" ", "expected ` \"c\" fn`")?
                 self.fn_type(.C)
             },
             "dyn" => {
-                self.at += word.len
-                self.expect(" ", "expected a space and an interface")?
-                let mode: DynMode = if self.take("&") { .Shared } else { .Exclusive }
+                self.scan.at += word.len
+                self.scan.expect(" ", "expected a space and an interface")?
+                let mode: DynMode = if self.scan.take("&") { .Shared } else { .Exclusive }
                 self.view(mode)
             },
             "linear" => {
-                self.at += word.len
-                self.expect(" dyn ", "expected ` dyn ` and an interface")?
+                self.scan.at += word.len
+                self.scan.expect(" dyn ", "expected ` dyn ` and an interface")?
                 self.view(.Linear)
             },
             _ => self.sorted(word),
@@ -445,74 +264,74 @@ pub const Reader = struct {
     // A nominal type, after its sort when `word` is one.
     fn sorted(self: &mut Reader, word: []u8) Fail!TypeId {
         let kind = sort_of_word(word) ?? return self.nominal(.Struct)
-        self.at += word.len
-        self.expect(" ", "expected a space and a path")?
+        self.scan.at += word.len
+        self.scan.expect(" ", "expected a space and a path")?
         self.nominal(kind)
     }
 
     fn self_type(self: &mut Reader) Fail!TypeId {
         if not self.in_interface {
-            return Err(self.fail("`Self` outside the members of an interface"))
+            return Err(self.scan.fail("`Self` outside the members of an interface"))
         }
-        self.at += "Self".len
+        self.scan.at += "Self".len
         Ok(SELF)
     }
 
     fn ast(self: &mut Reader) Fail!TypeId {
-        self.at += "Ast".len
-        self.expect("(.", "expected `(.` and the kind of an `Ast`")?
-        let word = word_at(self.text, self.at)
-        let kind = ast_of_word(word) ?? return Err(self.fail("expected the kind of an `Ast`"))
-        self.at += word.len
-        self.expect(")", "expected `)`")?
+        self.scan.at += "Ast".len
+        self.scan.expect("(.", "expected `(.` and the kind of an `Ast`")?
+        let word = word_at(self.scan.text, self.scan.at)
+        let kind = ast_of_word(word) ?? return Err(self.scan.fail("expected the kind of an `Ast`"))
+        self.scan.at += word.len
+        self.scan.expect(")", "expected `)`")?
         Ok(self.pool.intern_type(self.ctx, self.decls, .Code(kind))?)
     }
 
     fn vector(self: &mut Reader) Fail!TypeId {
-        self.at += "Vector".len
-        self.expect("(", "expected `(`")?
-        self.skip()
-        let at = self.at
-        let lanes = self.number()?
+        self.scan.at += "Vector".len
+        self.scan.expect("(", "expected `(`")?
+        self.scan.skip()
+        let at = self.scan.at
+        let lanes = self.scan.number()?
         if lanes < 2 or lanes > MAX_LANES or lanes & (lanes - 1) != 0 {
-            return Err(self.fail_at(at, "a vector has 2, 4, 8, 16, 32 or 64 lanes"))
+            return Err(self.scan.fail_at(at, "a vector has 2, 4, 8, 16, 32 or 64 lanes"))
         }
-        self.expect_token(",", "expected `,`")?
+        self.scan.expect_token(",", "expected `,`")?
         let of = self.any_type()?
-        self.expect_token(")", "expected `)`")?
+        self.scan.expect_token(")", "expected `)`")?
         let key = VectorKey { lanes: lanes.truncate(u8), of }
         Ok(self.pool.intern_type(self.ctx, self.decls, .Vector(key))?)
     }
 
     fn range(self: &mut Reader) Fail!TypeId {
-        self.at += "Range".len
-        self.expect("(", "expected `(`")?
-        self.skip()
-        let at = self.at
+        self.scan.at += "Range".len
+        self.scan.expect("(", "expected `(`")?
+        self.scan.skip()
+        let at = self.scan.at
         let of = self.any_type()?
         if not (self.pool.type_key(of) is .Int(_)) {
-            return Err(self.fail_at(at, "a range is of an integer type"))
+            return Err(self.scan.fail_at(at, "a range is of an integer type"))
         }
-        self.expect_token(",", "expected `,`")?
+        self.scan.expect_token(",", "expected `,`")?
         let lo = self.bound()?
-        self.expect_token(",", "expected `,`")?
+        self.scan.expect_token(",", "expected `,`")?
         let hi = self.bound()?
-        self.expect_token(")", "expected `)`")?
+        self.scan.expect_token(")", "expected `)`")?
         Ok(self.pool.intern_type(self.ctx, self.decls, .Range(RangeKey { of, lo, hi }))?)
     }
 
     fn bound(self: &mut Reader) Fail!ValueId {
-        let at = self.at
+        let at = self.scan.at
         let value = self.any_value()?
         if self.pool.type_of(value) != COMPTIME_INT {
-            return Err(self.fail_at(at, "the bounds of a range are `comptime_int` values"))
+            return Err(self.scan.fail_at(at, "the bounds of a range are `comptime_int` values"))
         }
         Ok(value)
     }
 
     // From `fn` on: the parameters and the result.
     fn fn_type(self: &mut Reader, conv: CallConv) Fail!TypeId {
-        if not self.take_word("fn") { return Err(self.fail("expected `fn`")) }
+        if not self.scan.take_word("fn") { return Err(self.scan.fail("expected `fn`")) }
         defer var params = List(Param).init(self.ctx.alloc())
         let result = self.signature(&mut params)?
         let key = FnKey { params: params.as_slice(), result, conv }
@@ -520,16 +339,16 @@ pub const Reader = struct {
     }
 
     // `(P..) R`: the parameters into `params`; the result.
-    fn signature(self: &mut Reader, params: &mut List(Param)) Fail!TypeId {
-        self.expect("(", "expected `(`")?
-        if not self.opens_empty(")") {
+    pub(package) fn signature(self: &mut Reader, params: &mut List(Param)) Fail!TypeId {
+        self.scan.expect("(", "expected `(`")?
+        if not self.scan.opens_empty(")") {
             loop {
-                let escape: Escape = if self.take("@noescape ") { .Never } else { .May }
+                let escape: Escape = if self.scan.take("@noescape ") { .Never } else { .May }
                 params.push(Param { ty: self.any_type()?, escape })?
-                if self.ends_list(")")? { break }
+                if self.scan.ends_list(")")? { break }
             }
         }
-        self.expect(" ", "expected a space and the result type")?
+        self.scan.expect(" ", "expected a space and the result type")?
         self.any_type()
     }
 
@@ -540,35 +359,35 @@ pub const Reader = struct {
 
     // The path of an item at the position.
     fn item_path(self: &mut Reader, what: []u8) Fail!DeclId {
-        let (decl, taken) = self.decls.scan_path(self.rest(), self.ctx.symbols)?
-            ?? return Err(self.fail(what))
+        let (decl, taken) = self.decls.scan_path(self.scan.rest(), self.ctx.symbols)?
+            ?? return Err(self.scan.fail(what))
         let kind = self.decls.segment(decl).kind
-        if kind != .Item and kind != .Unnamed { return Err(self.fail(what)) }
-        self.at += taken
+        if kind != .Item and kind != .Unnamed { return Err(self.scan.fail(what)) }
+        self.scan.at += taken
         Ok(decl)
     }
 
     // A path and its arguments: the nominal type of `kind` they name.
-    fn nominal(self: &mut Reader, kind: NominalKind) Fail!TypeId {
+    pub(package) fn nominal(self: &mut Reader, kind: NominalKind) Fail!TypeId {
         let decl = self.item_path("a nominal type is named by the path of an item")?
         defer var args = List(ValueId).init(self.ctx.alloc())
-        if self.take("(") { self.values(")", &mut args)? }
+        if self.scan.take("(") { self.values(")", &mut args)? }
         let key = NominalKey { kind, decl, args: args.as_slice() }
         Ok(self.pool.intern_type(self.ctx, self.decls, .Nominal(key))?)
     }
 
     // After the opening of a list of values: the values up to `close`.
     fn values(self: &mut Reader, close: []u8, values: &mut List(ValueId)) Fail!void {
-        if self.opens_empty(close) { return Ok() }
+        if self.scan.opens_empty(close) { return Ok() }
         loop {
             values.push(self.any_value()?)?
-            if self.ends_list(close)? { return Ok() }
+            if self.scan.ends_list(close)? { return Ok() }
         }
     }
 
     fn target(self: &mut Reader) Fail!FnRef {
         let template = self.item_path("a function is named by the path of an item")?
-        if not self.take("(") { return Ok(.Decl(template)) }
+        if not self.scan.take("(") { return Ok(.Decl(template)) }
         defer var args = List(ValueId).init(self.ctx.alloc())
         self.values(")", &mut args)?
         let key = InstanceKey { template, args: args.as_slice() }
@@ -576,38 +395,37 @@ pub const Reader = struct {
     }
 
     @recursive(max_depth = NESTING)
-    fn any_value(self: &mut Reader) Fail!ValueId {
-        if is_byte_at(self.text, self.at, b'-') or is_digit_at(self.text, self.at) {
+    pub(package) fn any_value(self: &mut Reader) Fail!ValueId {
+        if is_byte_at(self.scan.text, self.scan.at, b'-') or
+            is_digit_at(self.scan.text, self.scan.at) {
             return self.number_value()
         }
-        let word = word_at(self.text, self.at)
+        let word = word_at(self.scan.text, self.scan.at)
         if word == "true" or word == "false" {
-            self.at += word.len
+            self.scan.at += word.len
             return Ok(self.pool.intern_value(self.ctx, self.decls, .Bool(word == "true"))?)
         }
-        if self.take("fn ") { return self.fn_value() }
+        if self.scan.take("fn ") { return self.fn_value() }
         let ty = self.head_type()?
-        if self.take("{") { return self.aggregate(ty) }
-        if is_byte_at(self.text, self.at, b'"') {
+        if self.scan.take("{") { return self.aggregate(ty) }
+        if is_byte_at(self.scan.text, self.scan.at, b'"') {
             defer var bytes = List(u8).init(self.ctx.alloc())
-            self.string(&mut bytes)?
+            self.scan.string(&mut bytes)?
             let key = BytesValue { ty, bytes: bytes.as_slice() }
             return Ok(self.pool.intern_value(self.ctx, self.decls, .Bytes(key))?)
         }
-        if self.take("::") { return self.case(ty) }
-        if self.take("@frozen(") { return self.pointer(ty, true) }
-        if self.take("@code(") { return self.pointer(ty, false) }
-        if self.take("(") { return self.float_by_bits(ty) }
+        if self.scan.take("::") { return self.case(ty) }
+        if self.scan.take("@frozen(") { return self.pointer(ty, true) }
+        if self.scan.take("@code(") { return self.pointer(ty, false) }
+        if self.scan.take("(") { return self.float_by_bits(ty) }
         Ok(self.pool.intern_value(self.ctx, self.decls, .Type(ty))?)
     }
 
     // The type a value begins with, or is.
     fn head_type(self: &mut Reader) Fail!TypeId {
-        let at = self.at
+        let at = self.scan.at
         let read = self.any_type()
-        if self.failed is Some(failure) and failure.at == at and failure.what == EXPECTED_TYPE {
-            self.failed = Some(Failure { at, what: "expected a value" })
-        }
+        self.scan.refine(at, EXPECTED_TYPE, "expected a value")
         read
     }
 
@@ -627,10 +445,10 @@ pub const Reader = struct {
     fn case(self: &mut Reader, ty: TypeId) Fail!ValueId {
         let index = self.case_index(ty)?
         var payload: ?ValueId = None
-        if self.take("(") {
-            self.skip()
+        if self.scan.take("(") {
+            self.scan.skip()
             payload = Some(self.any_value()?)
-            self.expect_token(")", "expected `)`")?
+            self.scan.expect_token(")", "expected `)`")?
         }
         Ok(self.pool.intern_value(self.ctx, self.decls, .Case(CaseValue { ty, index, payload }))?)
     }
@@ -640,38 +458,41 @@ pub const Reader = struct {
     fn case_index(self: &mut Reader, ty: TypeId) Fail!u32 {
         let key = self.pool.type_key(ty)
         if key is .Option(_) {
-            if self.take_word("Some") { return Ok(SOME_CASE) }
-            if self.take_word("None") { return Ok(NONE_CASE) }
-            return Err(self.fail("an option has the cases `Some` and `None`"))
+            if self.scan.take_word("Some") { return Ok(SOME_CASE) }
+            if self.scan.take_word("None") { return Ok(NONE_CASE) }
+            return Err(self.scan.fail("an option has the cases `Some` and `None`"))
         }
         if key is .ErrorUnion(_) {
-            if self.take_word("Ok") { return Ok(OK_CASE) }
-            if self.take_word("Err") { return Ok(ERR_CASE) }
-            return Err(self.fail("an error union has the cases `Ok` and `Err`"))
+            if self.scan.take_word("Ok") { return Ok(OK_CASE) }
+            if self.scan.take_word("Err") { return Ok(ERR_CASE) }
+            return Err(self.scan.fail("an error union has the cases `Ok` and `Err`"))
         }
         let .Nominal(nominal) = key else {
-            return Err(self.fail_at(self.at - "::".len, "a type without cases"))
+            return Err(self.scan.fail_at(self.scan.at - "::".len, "a type without cases"))
         }
         if nominal.kind != .Enum and nominal.kind != .ErrorSet {
-            return Err(self.fail_at(self.at - "::".len, "a type without cases"))
+            return Err(self.scan.fail_at(self.scan.at - "::".len, "a type without cases"))
         }
-        if not is_digit_at(self.text, self.at) {
-            return Err(self.fail("expected the index of a case"))
+        if not is_digit_at(self.scan.text, self.scan.at) {
+            return Err(self.scan.fail("expected the index of a case"))
         }
-        let number = self.number()?
-        Ok(u32.try_from(number) ?? return Err(self.fail("a case index that does not fit 32 bits")))
+        let number = self.scan.number()?
+        Ok(
+            u32.try_from(number)
+                ?? return Err(self.scan.fail("a case index that does not fit 32 bits")),
+        )
     }
 
     // After `@frozen(` or `@code(`: the base and the offset of a pointer of type `ty`.
     fn pointer(self: &mut Reader, ty: TypeId, is_frozen: bool) Fail!ValueId {
-        self.skip()
+        self.scan.skip()
         let object = self.any_value()?
-        self.expect_token(",", "expected `,`")?
-        let at = self.at
-        let number = self.number()?
+        self.scan.expect_token(",", "expected `,`")?
+        let at = self.scan.at
+        let number = self.scan.number()?
         let offset = u32.try_from(number)
-            ?? return Err(self.fail_at(at, "an offset that does not fit 32 bits"))
-        self.expect_token(")", "expected `)`")?
+            ?? return Err(self.scan.fail_at(at, "an offset that does not fit 32 bits"))
+        self.scan.expect_token(")", "expected `)`")?
         let base: PointerBase = if is_frozen { .Frozen(object) } else { .Function(object) }
         let key = PointerValue { ty, base, offset }
         Ok(self.pool.intern_value(self.ctx, self.decls, .Pointer(key))?)
@@ -680,51 +501,51 @@ pub const Reader = struct {
     // After `(`: the bits of a float of the type `ty`.
     fn float_by_bits(self: &mut Reader, ty: TypeId) Fail!ValueId {
         if ty != F32 and ty != F64 and ty != COMPTIME_FLOAT {
-            return Err(self.fail_at(self.at - 1, "a value does not continue with `(`"))
+            return Err(self.scan.fail_at(self.scan.at - 1, "a value does not continue with `(`"))
         }
-        self.expect("0x", "expected `0x` and the bits in hexadecimal")?
-        let end = self.at + word_at(self.text, self.at).len
-        let at = self.at
-        let digits = self.text.slice(at, end) ?? ""
+        self.scan.expect("0x", "expected `0x` and the bits in hexadecimal")?
+        let end = self.scan.at + word_at(self.scan.text, self.scan.at).len
+        let at = self.scan.at
+        let digits = self.scan.text.slice(at, end) ?? ""
         let bits = str.parse_uint(digits, HEX)
-            ?? return Err(self.fail("expected `0x` and the bits in hexadecimal"))
+            ?? return Err(self.scan.fail("expected `0x` and the bits in hexadecimal"))
         if ty == F32 and bits > (u32.MAX as u64) {
-            return Err(self.fail_at(at, "float bits outside the type"))
+            return Err(self.scan.fail_at(at, "float bits outside the type"))
         }
-        self.at = end
-        self.expect(")", "expected `)`")?
+        self.scan.at = end
+        self.scan.expect(")", "expected `)`")?
         Ok(self.pool.intern_value(self.ctx, self.decls, .Float(FloatValue { ty, bits }))?)
     }
 
     // After `fn `: a function and its type.
     fn fn_value(self: &mut Reader) Fail!ValueId {
         let target = self.target()?
-        self.expect(": ", "expected `: ` and the function's type")?
+        self.scan.expect(": ", "expected `: ` and the function's type")?
         let ty = self.any_type()?
         Ok(self.pool.intern_value(self.ctx, self.decls, .Fn(FnValue { ty, target }))?)
     }
 
     // An integer or a float written as a number.
     fn number_value(self: &mut Reader) Fail!ValueId {
-        let start = self.at
-        let token = scan_number(self.rest())
-        let literal = self.text.slice(start, start + token.end) ?? ""
+        let start = self.scan.at
+        let token = scan_number(self.scan.rest())
+        let literal = self.scan.text.slice(start, start + token.end) ?? ""
         let is_negative = is_byte_at(literal, 0, b'-')
         let digits = literal.slice(if is_negative { 1 } else { 0 }, literal.len) ?? ""
-        self.at += token.end
-        if digits.len == 0 { return Err(self.fail("expected digits")) }
-        let suffix = word_at(self.text, self.at)
+        self.scan.at += token.end
+        if digits.len == 0 { return Err(self.scan.fail("expected digits")) }
+        let suffix = word_at(self.scan.text, self.scan.at)
         if token.is_float or suffix == "f32" or suffix == "f64" {
             return self.float_value(literal, suffix)
         }
         if suffix.len > 0 and int_of_word(suffix) is None {
-            return Err(self.fail("an integer suffix that is no integer type"))
+            return Err(self.scan.fail("an integer suffix that is no integer type"))
         }
-        self.at += suffix.len
+        self.scan.at += suffix.len
         defer var limbs = List(u64).init(self.ctx.alloc())
         read_limbs(&mut limbs, digits)?
         let key = int_key(is_negative, limbs.as_slice(), int_of_word(suffix))
-            ?? return Err(self.fail_at(start, "an integer outside its type"))
+            ?? return Err(self.scan.fail_at(start, "an integer outside its type"))
         Ok(self.pool.intern_value(self.ctx, self.decls, key)?)
     }
 
@@ -734,318 +555,12 @@ pub const Reader = struct {
             "" => COMPTIME_FLOAT,
             "f32" => F32,
             "f64" => F64,
-            _ => return Err(self.fail("a float suffix that is neither `f32` nor `f64`")),
+            _ => return Err(self.scan.fail("a float suffix that is neither `f32` nor `f64`")),
         }
-        self.at += suffix.len
+        self.scan.at += suffix.len
         let bits = float_bits(literal, ty == F32)
-            ?? return Err(self.fail("a float that is no number"))
+            ?? return Err(self.scan.fail("a float that is no number"))
         Ok(self.pool.intern_value(self.ctx, self.decls, .Float(FloatValue { ty, bits }))?)
-    }
-
-    // An item: its attributes, then the definition its sort begins.
-    fn item(self: &mut Reader, defs: &mut Defs) Fail!TypeId {
-        let start = self.at
-        var marks = Marks.PLAIN
-        var repr: ?Repr = None
-        loop {
-            self.skip()
-            if self.take("@") {
-                repr = self.attr(&mut marks)? ?? repr
-            } else if self.take_word("linear") {
-                marks.is_linear = true
-            } else {
-                break
-            }
-        }
-        let at = self.at
-        let word = word_at(self.text, at)
-        let kind = sort_of_word(word)
-            ?? return Err(self.fail_at(start, "expected the kind of a definition"))
-        self.at += word.len
-        if repr is Some(_) and kind != .Struct and kind != .Enum {
-            return Err(self.fail_at(at, "`@repr` on a type that is neither a struct nor an enum"))
-        }
-        let before = defs.types().len
-        let ty = match kind {
-            .Struct => self.struct_def(defs, marks, repr ?? .Auto)?,
-            .Enum => self.enum_def(defs, marks, repr, at)?,
-            .Union => self.union_def(defs, marks)?,
-            .Interface => self.interface_def(defs, marks)?,
-            .ErrorSet => self.error_def(defs, marks)?,
-            .Distinct => self.distinct_def(defs, marks)?,
-            .Closure => self.closure_def(defs, marks)?,
-            .Opaque => self.opaque_def(defs, marks)?,
-        }
-        if defs.types().len == before { return Err(self.fail_at(start, "a type defined twice")) }
-        Ok(ty)
-    }
-
-    // After `@`: an attribute of an item.  It sets a mark, or is the `@repr` it gives.
-    fn attr(self: &mut Reader, marks: &mut Marks) Fail!?Repr {
-        let word = word_at(self.text, self.at)
-        match word {
-            "send" => { marks.send = .Yes },
-            "not_send" => { marks.send = .No },
-            "sync" => { marks.sync = .Yes },
-            "not_sync" => { marks.sync = .No },
-            "interior_mut" => { marks.interior_mut = true },
-            "own_eql" => { marks.own_eql = true },
-            "repr" => {
-                self.at += word.len
-                self.expect_token("(", "expected `(`")?
-                if not self.take_word("c") { return Err(self.fail("expected `c`")) }
-                self.skip()
-                if self.take(")") { return Ok(Some(.C)) }
-                self.expect_token(",", "expected `,` or `)`")?
-                if not self.take_word("packed") { return Err(self.fail("expected `packed`")) }
-                self.expect_token(")", "expected `)`")?
-                return Ok(Some(.Packed))
-            },
-            _ => return Err(self.fail("an attribute that no definition takes")),
-        }
-        self.at += word.len
-        Ok(None)
-    }
-
-    // The nominal type that the head of an item names, after the sort.
-    fn head(self: &mut Reader, kind: NominalKind) Fail!TypeId {
-        self.skip()
-        self.nominal(kind)
-    }
-
-    // `{ name: T, .. }` into `fields`.
-    fn fields(self: &mut Reader, fields: &mut List(Field)) Fail!void {
-        self.expect_token("{", "expected `{`")?
-        if self.opens_empty("}") { return Ok() }
-        loop {
-            let name = self.name()?
-            self.expect_token(":", "expected `:`")?
-            fields.push(Field { name, ty: self.any_type()? })?
-            if self.ends_list("}")? { return Ok() }
-        }
-    }
-
-    fn struct_def(self: &mut Reader, defs: &mut Defs, marks: Marks, repr: Repr) Fail!TypeId {
-        let ty = self.head(.Struct)?
-        defer var fields = List(Field).init(self.ctx.alloc())
-        self.fields(&mut fields)?
-        if not defs.has(ty) {
-            defs.define(ty, .Struct(StructShape { fields: fields.as_slice(), repr }), marks)?
-        }
-        Ok(ty)
-    }
-
-    fn union_def(self: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
-        let ty = self.head(.Union)?
-        defer var members = List(Field).init(self.ctx.alloc())
-        self.fields(&mut members)?
-        if not defs.has(ty) { defs.define(ty, .Union(members.as_slice()), marks)? }
-        Ok(ty)
-    }
-
-    // After `enum`, which stood at `at`: the tag, the head and the variants.
-    fn enum_def(
-        self: &mut Reader,
-        defs: &mut Defs,
-        marks: Marks,
-        repr: ?Repr,
-        at: usize,
-    ) Fail!TypeId {
-        if repr == Some(.Packed) { return Err(self.fail_at(at, "a packed enum")) }
-        var tag: ?TypeId = None
-        if self.take("(") {
-            self.skip()
-            tag = Some(self.any_type()?)
-            self.expect_token(")", "expected `)`")?
-        }
-        let ty = self.head(.Enum)?
-        defer var cases = List(Case).init(self.ctx.alloc())
-        self.expect_token("{", "expected `{`")?
-        if not self.opens_empty("}") {
-            loop {
-                cases.push(self.variant()?)?
-                if self.ends_list("}")? { break }
-            }
-        }
-        let shape = EnumShape { cases: cases.as_slice(), tag, repr_c: repr is Some(_) }
-        if not defs.has(ty) { defs.define(ty, .Enum(shape), marks)? }
-        Ok(ty)
-    }
-
-    // `Name`, `Name(T)`, either with `= number`.
-    fn variant(self: &mut Reader) Fail!Case {
-        let name = self.name()?
-        var payload: ?TypeId = None
-        if self.take("(") {
-            self.skip()
-            payload = Some(self.any_type()?)
-            self.expect_token(")", "expected `)`")?
-        }
-        var number: ?ValueId = None
-        self.skip()
-        if self.take("=") {
-            self.skip()
-            number = Some(self.any_value()?)
-        }
-        Ok(Case { name, payload, number })
-    }
-
-    fn error_def(self: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
-        let ty = self.head(.ErrorSet)?
-        defer var names = List(Sym).init(self.ctx.alloc())
-        self.expect_token("{", "expected `{`")?
-        if not self.opens_empty("}") {
-            loop {
-                names.push(self.name()?)?
-                if self.ends_list("}")? { break }
-            }
-        }
-        if not defs.has(ty) { defs.define(ty, .ErrorSet(names.as_slice()), marks)? }
-        Ok(ty)
-    }
-
-    fn opaque_def(self: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
-        let ty = self.head(.Opaque)?
-        if not defs.has(ty) { defs.define(ty, .Opaque, marks)? }
-        Ok(ty)
-    }
-
-    fn interface_def(self: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
-        let ty = self.head(.Interface)?
-        defer var embeds = List(TypeId).init(self.ctx.alloc())
-        defer var consts = List(AssocConst).init(self.ctx.alloc())
-        defer var methods = List(Method).init(self.ctx.alloc())
-        self.skip()
-        if self.take(":") {
-            loop {
-                embeds.push(self.head(.Interface)?)?
-                self.skip()
-                if not self.take(",") { break }
-            }
-        }
-        self.expect_token("{", "expected `{`")?
-        self.in_interface = true
-        if not self.opens_empty("}") {
-            loop {
-                self.member(&mut consts, &mut methods)?
-                if self.ends_list("}")? { break }
-            }
-        }
-        self.in_interface = false
-        let shape = InterfaceShape {
-            embeds: embeds.as_slice(),
-            consts: consts.as_slice(),
-            methods: methods.as_slice(),
-        }
-        if not defs.has(ty) { defs.define(ty, .Interface(shape), marks)? }
-        Ok(ty)
-    }
-
-    // A constant or a method of an interface.
-    fn member(
-        self: &mut Reader,
-        consts: &mut List(AssocConst),
-        methods: &mut List(Method),
-    ) Fail!void {
-        if self.take("const ") {
-            self.skip()
-            let name = self.name()?
-            self.expect_token(":", "expected `:`")?
-            let ty = self.any_type()?
-            var default: ?ValueId = None
-            self.skip()
-            if self.take("=") {
-                self.skip()
-                default = Some(self.any_value()?)
-            }
-            consts.push(AssocConst { name, ty, default })?
-            return Ok()
-        }
-        let has_default = self.take("default ")
-        self.skip()
-        if not self.take("fn ") { return Err(self.fail("expected `const` or `fn`")) }
-        self.skip()
-        let name = self.name()?
-        defer var params = List(Param).init(self.ctx.alloc())
-        let result = self.signature(&mut params)?
-        let key = FnKey { params: params.as_slice(), result, conv: .Charmi }
-        let sig = self.pool.intern_type(self.ctx, self.decls, .Fn(key))?
-        methods.push(Method { name, sig, has_default })?
-        Ok()
-    }
-
-    fn distinct_def(self: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
-        var shape = DistinctShape { base: VOID, ops: .Comparison, niche: None, scale: None }
-        if self.take("(") {
-            if not self.opens_empty(")") {
-                loop {
-                    self.option(&mut shape)?
-                    if self.ends_list(")")? { break }
-                }
-            }
-        }
-        let ty = self.head(.Distinct)?
-        self.expect_token("=", "expected `=`")?
-        shape.base = self.any_type()?
-        if not defs.has(ty) { defs.define(ty, .Distinct(shape), marks)? }
-        Ok(ty)
-    }
-
-    // One option of a distinct type, into `shape`.
-    fn option(self: &mut Reader, shape: &mut DistinctShape) Fail!void {
-        self.expect(".", "expected `.` and an option")?
-        let word = word_at(self.text, self.at)
-        match word {
-            "additive" => { shape.ops = .Additive },
-            "all" => { shape.ops = .All },
-            "secret" => { shape.ops = .Secret },
-            "niche" => {
-                self.at += word.len
-                self.expect_token("=", "expected `=`")?
-                shape.niche = Some(self.any_value()?)
-                return Ok()
-            },
-            "scale" => {
-                self.at += word.len
-                self.expect_token("=", "expected `=`")?
-                let of = self.any_type()?
-                self.expect_token("*", "expected `*`")?
-                let num = self.any_value()?
-                self.expect_token("/", "expected `/`")?
-                shape.scale = Some(Scale { of, num, den: self.any_value()? })
-                return Ok()
-            },
-            _ => return Err(self.fail("an option that no distinct type takes")),
-        }
-        self.at += word.len
-        Ok()
-    }
-
-    fn closure_def(self: &mut Reader, defs: &mut Defs, marks: Marks) Fail!TypeId {
-        let ty = self.head(.Closure)?
-        defer var captures = List(Capture).init(self.ctx.alloc())
-        self.expect_token("|", "expected `|`")?
-        if not self.opens_empty("|") {
-            loop {
-                let mode: CaptureMode = if self.take("&mut ") {
-                    .RefMut
-                } else if self.take("&") {
-                    .Ref
-                } else if self.take("var ") {
-                    .Var
-                } else {
-                    .Move
-                }
-                let name = self.name()?
-                self.expect_token(":", "expected `:`")?
-                captures.push(Capture { name, ty: self.any_type()?, mode })?
-                if self.ends_list("|")? { break }
-            }
-        }
-        self.skip()
-        let shape = ClosureShape { captures: captures.as_slice(), call: self.any_type()? }
-        if not defs.has(ty) { defs.define(ty, .Closure(shape), marks)? }
-        Ok(ty)
     }
 }
 
@@ -1065,8 +580,6 @@ fn int_key(is_negative: bool, limbs: []u64, kind: ?IntKind) ?ValueKey {
 
 const TYPES: []u8 = @embed_file("fixtures/text/types.txt")
 const VALUES: []u8 = @embed_file("fixtures/text/values.txt")
-const DEFS: []u8 = @embed_file("fixtures/text/defs.txt")
-const DEFS_LOOSE: []u8 = @embed_file("fixtures/text/defs_loose.txt")
 const REJECTS: []u8 = @embed_file("fixtures/text/rejects.txt")
 
 // What a text holds.
@@ -1074,7 +587,6 @@ const Form = enum {
     Type,
     Value,
     Target,
-    Defs,
 }
 
 fn is_comment(line: []u8) bool { line.len == 0 or mem.starts_with(u8, line, "//") }
@@ -1088,17 +600,9 @@ fn reprint(kit: &Kit, ctx: &Ctx, form: Form, text: []u8, out: &mut List(u8)) Sto
         .Type => printer.write_type(out, reader.read_type()? ?? return Ok(reader.failure()))?,
         .Value => printer.write_value(out, reader.read_value()? ?? return Ok(reader.failure()))?,
         .Target => printer.write_fn_ref(out, reader.read_fn_ref()? ?? return Ok(reader.failure()))?,
-        .Defs => {
-            defer var defs = Defs.init(ctx.alloc())
-            while reader.at < text.len {
-                _ = reader.read_def(&mut defs)? ?? return Ok(reader.failure())
-                reader.skip()
-            }
-            printer.write_defs(out, &defs)?
-        },
     }
-    if reader.at == text.len { return Ok(None) }
-    Ok(Some(Failure { at: reader.at, what: "text after the end of what was read" }))
+    if reader.scan.at == text.len { return Ok(None) }
+    Ok(Some(Failure { at: reader.scan.at, what: "text after the end of what was read" }))
 }
 
 // Every line of `fixture` is one `form` that writes back as itself.
@@ -1136,7 +640,7 @@ test "a function reads as a declaration, or as an instance when it has arguments
     let instance = applied.read_fn_ref()
     var empty = Reader.init(&ctx, &kit.pool, &kit.decls, "app.main::id()")
     let no_args = empty.read_fn_ref()
-    let after_instance = applied.at
+    let after_instance = applied.scan.at
     expect ctx.finish() is None
     let id = kit.decls.parse_path("app.main::id", &kit.symbols)? ?? return Err(.Bug)
     expect decl? == Some(FnRef.Decl(id))
@@ -1149,155 +653,47 @@ test "a function reads as a declaration, or as an instance when it has arguments
     expect with_none != with_two
 }
 
-test "the definitions of the fixture write back as themselves, however loosely they are written" (
-    alloc: Allocator,
-) {
-    defer let kit = Kit.init(alloc)?
-    defer var out = List(u8).init(alloc)
-    for text in [DEFS, DEFS_LOOSE] {
-        let ctx = kit.ctx()
-        let refused = reprint(&kit, &ctx, .Defs, text, &mut out)
-        expect ctx.finish() is None
-        if refused? is Some(failure) {
-            return Err(testing.failf("refused at {}: {}", failure.at, failure.what))
-        }
-        testing.expect_eq([]u8, DEFS, &out)?
-    }
+/// A line of the rejects fixture: `KIND |TEXT| POSITION: REASON`, the position in bytes from the
+/// start of the text.
+pub(test) const Reject = struct {
+    /// `type`, `value`, `fn` or `def`.
+    pub form: []u8,
+    pub text: []u8,
+    pub at: usize,
+    pub what: []u8,
 }
 
-// The type that `text` spells.
-fn type_of_text(kit: &Kit, ctx: &Ctx, text: []u8) Stop!TypeId {
-    var reader = Reader.init(ctx, &kit.pool, &kit.decls, text)
-    Ok(reader.read_type()? ?? return Err(ctx.bug("a test's type was refused")))
-}
-
-// What the fixture's definitions say, through the view, about some of its structs and enums.
-fn struct_and_enum_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!bool {
-    let cell_type = type_of_text(kit, ctx, "app::Cell(app::Point)")?
-    let .Struct(cell) = facts.shape(ctx, cell_type)? else { return Ok(false) }
-    let cell_marks = facts.marks(ctx, cell_type)?
-    let .Struct(packed) = facts.shape(ctx, type_of_text(kit, ctx, "app::Packed")?)? else {
-        return Ok(false)
-    }
-    let .Enum(code) = facts.shape(ctx, type_of_text(kit, ctx, "enum app::Code")?)? else {
-        return Ok(false)
-    }
-    let .Enum(errno) = facts.shape(ctx, type_of_text(kit, ctx, "enum app::Errno")?)? else {
-        return Ok(false)
-    }
-    let three = kit.pool.intern_value(ctx, &kit.decls, .Int(IntValue { ty: U8, bits: 3 }))?
-    Ok(
-        cell.fields.len == 2 and
-            kit.symbols.text(cell.fields[0].name) == "value" and
-            cell.fields[0].ty == type_of_text(kit, ctx, "app::Point")? and
-            cell.repr == .Auto and
-            cell_marks.is_linear and
-            cell_marks.send == .Yes and
-            cell_marks.sync == .No and
-            cell_marks.interior_mut and
-            cell_marks.own_eql and
-            packed.repr == .Packed and
-            code.tag == Some(U8) and
-            code.cases.len == 3 and
-            code.cases[1].number == Some(three) and
-            code.cases[2].number is None and
-            not code.repr_c and
-            errno.repr_c,
-    )
-}
-
-// The same about an interface, a unit with a scale and a closure.
-fn other_facts_hold(kit: &Kit, ctx: &Ctx, facts: dyn &Nominals) Stop!bool {
-    let writer_type = type_of_text(kit, ctx, "interface std.io::Writer")?
-    let .Interface(writer) = facts.shape(ctx, writer_type)? else { return Ok(false) }
-    let stream_type = type_of_text(kit, ctx, "interface std.io::Stream")?
-    let .Interface(stream) = facts.shape(ctx, stream_type)? else { return Ok(false) }
-    let millis_type = type_of_text(kit, ctx, "distinct app::Millis")?
-    let .Distinct(millis) = facts.shape(ctx, millis_type)? else { return Ok(false) }
-    let Some(scale) = millis.scale else { return Ok(false) }
-    let closure = type_of_text(kit, ctx, "closure app.main::run.closure#0")?
-    let .Closure(run) = facts.shape(ctx, closure)? else { return Ok(false) }
-    Ok(
-        writer.consts.len == 2 and
-            writer.consts[1].default is None and
-            writer.methods.len == 2 and
-            writer.methods[1].has_default and
-            not writer.methods[0].has_default and
-            stream.embeds == &[type_of_text(kit, ctx, "interface std.io::Reader")?, writer_type] and
-            millis.ops == .Additive and
-            millis.base == I64 and
-            scale.of == type_of_text(kit, ctx, "distinct app::Seconds")? and
-            run.captures.len == 4 and
-            run.captures[1].mode == .Var and
-            run.captures[3].mode == .RefMut,
-    )
-}
-
-test "the definitions read from a text answer the facts callback, in the order they stand" (
-    alloc: Allocator,
-) {
-    defer let kit = Kit.init(alloc)?
-    defer var defs = Defs.init(alloc)
-    let ctx = kit.ctx()
-    var reader = Reader.init(&ctx, &kit.pool, &kit.decls, DEFS)
-    let count = reader.read_defs(&mut defs)
-    let end = reader.at
-    let hold = struct_and_enum_facts_hold(&kit, &ctx, &defs)
-    let others_hold = other_facts_hold(&kit, &ctx, &defs)
-    let first = type_of_text(&kit, &ctx, "app::Point")
-    let last = type_of_text(&kit, &ctx, "opaque c::FILE")
-    expect ctx.finish() is None
-    testing.expect_eq(Some(27usize), count?)?
-    testing.expect_eq(DEFS.len, end)?
-    expect hold?
-    expect others_hold?
-    let types = defs.types()
-    if types.len != 27 { return Err(testing.fail("the fixture defines 27 types")) }
-    expect types[0] == first?
-    expect types[26] == last?
-}
-
-// A line of the rejects fixture: `KIND |TEXT| POSITION: REASON`.
-const Reject = struct {
-    form: Form,
-    text: []u8,
-    at: usize,
-    what: []u8,
-}
-
-fn parse_reject(line: []u8) ?Reject {
+/// The reject that `line` holds; `None` for a comment, an empty line and anything else.
+pub(test) fn parse_reject(line: []u8) ?Reject {
+    if is_comment(line) { return None }
     let open = mem.find_bytes(line, " |")?
     let close = mem.last_index_of_slice(u8, line, "| ")?
     let verdict = line.slice(close + 2, line.len)?
     let colon = mem.find_bytes(verdict, ": ")?
-    let form: Form = match line.slice(0, open)? {
-        "type" => .Type,
-        "value" => .Value,
-        "fn" => .Target,
-        "def" => .Defs,
-        _ => return None,
-    }
     Some(Reject {
-        form,
+        form: line.slice(0, open)?,
         text: line.slice(open + 2, close)?,
         at: (str.parse_uint(verdict.slice(0, colon)?, 10)?).truncate(usize),
         what: verdict.slice(colon + 2, verdict.len)?,
     })
 }
 
-test "what is outside the grammar is refused with its place and its reason, and is no bug" (
+test "a type, a value or a function outside the grammar is refused with its place and its reason, and is no bug" (
     alloc: Allocator,
 ) {
     defer let kit = Kit.init(alloc)?
     defer var out = List(u8).init(alloc)
     defer var wrong = List(u8).init(alloc)
     for line in str.lines(REJECTS) {
-        if is_comment(line) { continue }
-        let Some(reject) = parse_reject(line) else {
-            return Err(testing.failf("a line that is no reject: {}", line))
+        let Some(reject) = parse_reject(line) else { continue }
+        let form: Form = match reject.form {
+            "type" => .Type,
+            "value" => .Value,
+            "fn" => .Target,
+            _ => continue,
         }
         let ctx = kit.ctx()
-        let refused = reprint(&kit, &ctx, reject.form, reject.text, &mut out)
+        let refused = reprint(&kit, &ctx, form, reject.text, &mut out)
         expect ctx.finish() is None
         let failure = refused? ?? Failure { at: reject.text.len, what: "nothing: it was read" }
         if failure.at == reject.at and failure.what == reject.what { continue }
@@ -1310,15 +706,15 @@ test "a type ends where its text does; what follows is left for the caller" (all
     defer let kit = Kit.init(alloc)?
     let ctx = kit.ctx()
     var followed = Reader.init(&ctx, &kit.pool, &kit.decls, "%1: fn(u8) ?u8 = call, u8")
-    followed.at = "%1: ".len
+    followed.scan.at = "%1: ".len
     let ty = followed.read_type()
-    let after_type = followed.at
-    followed.at = "%1: fn(u8) ?u8 = call, ".len
+    let after_type = followed.scan.at
+    followed.scan.at = "%1: fn(u8) ?u8 = call, ".len
     let value = followed.read_value()
     var nominal = Reader.init(&ctx, &kit.pool, &kit.decls, "app::P.x")
     let before_dot = nominal.read_type()
-    let after_value = followed.at
-    let after_path = nominal.at
+    let after_value = followed.scan.at
+    let after_path = nominal.scan.at
     expect ctx.finish() is None
     expect ty? is Some(_)
     testing.expect_eq("%1: fn(u8) ?u8".len, after_type)?
@@ -1352,326 +748,26 @@ test "a text nested deeper than the reader follows is refused, and one at the li
     expect read? is Some(_)
 }
 
-const SORTS: [8]NominalKind = [
-    .Struct,
-    .Enum,
-    .Union,
-    .Interface,
-    .ErrorSet,
-    .Distinct,
-    .Closure,
-    .Opaque,
-]
-const CODES: [7]CodeKind = [.Tokens, .Expr, .Stmt, .Block, .Item, .Type, .Pattern]
-const INTS: [12]IntKind = [
-    .I8,
-    .I16,
-    .I32,
-    .I64,
-    .I128,
-    .Isize,
-    .U8,
-    .U16,
-    .U32,
-    .U64,
-    .U128,
-    .Usize,
-]
-const PATHS: [6][]u8 = [
-    "app::A",
-    "app.m::B",
-    "std.x::C.closure#1",
-    "u8::D",
-    "\"a b\"::\"c d\"",
-    "fn.true::E.test#0",
-]
-const TOP_BIT: u64 = 1 << 63
-
-// Grows a session's types and values from the ones it has, so that every kind of key appears
-// inside every other.
-const Grower = struct {
-    kit: &Kit,
-    ctx: &Ctx,
-    rng: Rng,
-    paths: [6]DeclId,
-    types: List(TypeId),
-    values: List(ValueId),
-
-    fn init(kit: &Kit, ctx: &Ctx, alloc: Allocator, seed: u64) Stop!Grower {
-        var paths = [kit.decls.parse_path("app", &kit.symbols)? ?? return Err(.Bug)] ** 6
-        for (index, path) in PATHS.enumerate() {
-            let slot = paths.get_mut(index) ?? continue
-            *slot = kit.decls.parse_path(path, &kit.symbols)? ?? return Err(.Bug)
-        }
-        var types = List(TypeId).init(alloc)
-        errdefer types.deinit()
-        types.extend_from_slice(&[U8, BOOL, VOID, F64, COMPTIME_INT, TYPE])?
-        var values = List(ValueId).init(alloc)
-        errdefer values.deinit()
-        values.push(kit.pool.intern_value(ctx, &kit.decls, .Bool(true))?)?
-        Ok(Grower { kit, ctx, rng: Rng.seeded(seed), paths, types, values })
-    }
-
-    fn below(self: &mut Grower, n: usize) usize { self.rng.below(n as u64).truncate(usize) }
-
-    fn coin(self: &mut Grower) bool { self.rng.chance(1, 2) }
-
-    fn some_type(self: &mut Grower) TypeId {
-        let index = self.below(self.types.len())
-        *(self.types.get(index) ?? &U8)
-    }
-
-    fn some_value(self: &mut Grower) Stop!ValueId {
-        let index = self.below(self.values.len())
-        Ok(*(self.values.get(index) ?? return Err(.Bug)))
-    }
-
-    fn some_int(self: &mut Grower) IntKind { *(INTS.get(self.below(INTS.len)) ?? &IntKind.U8) }
-
-    fn some_path(self: &mut Grower) DeclId {
-        let index = self.below(self.paths.len)
-        *(self.paths.get(index) ?? &self.paths[0])
-    }
-
-    // Up to `most` values of the session, into `out`.
-    fn some_values(
-        self: &mut Grower,
-        out: &mut List(ValueId),
-        least: usize,
-        most: usize,
-    ) Stop!void {
-        for _ in 0..least + self.below(most - least + 1) { out.push(self.some_value()?)? }
-        Ok()
-    }
-
-    fn nominal(self: &mut Grower, kind: NominalKind) Stop!TypeId {
-        defer var args = List(ValueId).init(self.ctx.alloc())
-        self.some_values(&mut args, 0, 2)?
-        let key = NominalKey { kind, decl: self.some_path(), args: args.as_slice() }
-        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Nominal(key))
-    }
-
-    fn tuple(self: &mut Grower) Stop!TypeId {
-        defer var elems = List(TypeId).init(self.ctx.alloc())
-        for _ in 0..1 + self.below(3) { elems.push(self.some_type())? }
-        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Tuple(elems.as_slice()))
-    }
-
-    fn function(self: &mut Grower) Stop!TypeId {
-        defer var params = List(Param).init(self.ctx.alloc())
-        for _ in 0..self.below(4) {
-            let escape: Escape = if self.coin() { .Never } else { .May }
-            params.push(Param { ty: self.some_type(), escape })?
-        }
-        let key = FnKey {
-            params: params.as_slice(),
-            result: self.some_type(),
-            conv: if self.coin() { .C } else { .Charmi },
-        }
-        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Fn(key))
-    }
-
-    fn comptime_int(self: &mut Grower) Stop!ValueId {
-        let bits = (self.rng.next_u64().bit_cast(i64) as i128).bit_cast(u128)
-        self.kit.pool.intern_value(self.ctx, &self.kit.decls, .Int(IntValue {
-            ty: COMPTIME_INT,
-            bits
-        }))
-    }
-
-    fn range(self: &mut Grower) Stop!TypeId {
-        let of = int_type(self.some_int())
-        let key = RangeKey { of, lo: self.comptime_int()?, hi: self.comptime_int()? }
-        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Range(key))
-    }
-
-    fn view(self: &mut Grower) Stop!TypeId {
-        let iface = self.nominal(.Interface)?
-        let mode: DynMode = match self.below(3) {
-            0 => .Shared,
-            1 => .Exclusive,
-            _ => .Linear,
-        }
-        self.kit.pool.intern_type(self.ctx, &self.kit.decls, .Dyn(DynKey { iface, mode }))
-    }
-
-    // A type made of types and values the session has.
-    fn grow_type(self: &mut Grower) Stop!TypeId {
-        let pool = &self.kit.pool
-        let of = self.some_type()
-        match self.below(13) {
-            0 => pool.ref_to(of, self.coin()),
-            1 => pool.ptr_to(of, self.coin()),
-            2 => pool.slice_of(of, self.coin()),
-            3 => pool.array_of(
-                of,
-                self.rng.next_u64().shr_wrapping(self.rng.below(64).truncate(u32)),
-            ),
-            4 => pool.option_of(of),
-            5 => pool.error_union(of, self.some_type()),
-            6 => self.tuple(),
-            7 => self.function(),
-            8 => {
-                let lanes = (2u8).shl_wrapping(self.rng.below(6).truncate(u32))
-                pool.intern_type(self.ctx, &self.kit.decls, .Vector(VectorKey { lanes, of }))
-            },
-            9 => self.range(),
-            10 => pool.intern_type(
-                self.ctx,
-                &self.kit.decls,
-                .Code(*(CODES.get(self.below(CODES.len)) ?? &CodeKind.Tokens)),
-            ),
-            11 => self.view(),
-            _ => self.nominal(*(SORTS.get(self.below(SORTS.len)) ?? &NominalKind.Struct)),
-        }
-    }
-
-    // An integer of a sized type, anywhere in its range.
-    fn sized_int(self: &mut Grower) Stop!ValueId {
-        let kind = self.some_int()
-        let raw = (self.rng.next_u64() as u128) << 64 | (self.rng.next_u64() as u128)
-        let unused = 128 - kind.bits()
-        let bits = if kind.signed() {
-            (raw.bit_cast(i128).shr_wrapping(unused)).bit_cast(u128)
-        } else {
-            raw.shr_wrapping(unused)
-        }
-        self.kit.pool.intern_value(self.ctx, &self.kit.decls, .Int(IntValue {
-            ty: int_type(kind),
-            bits
-        }))
-    }
-
-    fn float(self: &mut Grower) Stop!ValueId {
-        let raw = self.rng.next_u64()
-        let key = match self.below(3) {
-            0 => FloatValue { ty: F32, bits: raw >> 32 },
-            1 => FloatValue { ty: F64, bits: raw },
-            _ => FloatValue { ty: COMPTIME_FLOAT, bits: raw },
-        }
-        self.kit.pool.intern_value(self.ctx, &self.kit.decls, .Float(key))
-    }
-
-    fn bytes(self: &mut Grower) Stop!ValueId {
-        defer var bytes = List(u8).init(self.ctx.alloc())
-        for _ in 0..1 + self.below(5) { bytes.push(self.rng.next_u64().truncate(u8))? }
-        let ty = self.kit.pool.array_of(U8, bytes.len() as u64)?
-        let key = BytesValue { ty, bytes: bytes.as_slice() }
-        self.kit.pool.intern_value(self.ctx, &self.kit.decls, .Bytes(key))
-    }
-
-    fn aggregate(self: &mut Grower) Stop!ValueId {
-        defer var elems = List(ValueId).init(self.ctx.alloc())
-        self.some_values(&mut elems, 1, 3)?
-        let key = AggregateValue { ty: self.some_type(), elems: elems.as_slice() }
-        self.kit.pool.intern_value(self.ctx, &self.kit.decls, .Aggregate(key))
-    }
-
-    // A case of an option, an error union, an enum or an error set.
-    fn case(self: &mut Grower) Stop!ValueId {
-        let pool = &self.kit.pool
-        let payload = if self.coin() { Some(self.some_value()?) } else { None }
-        let key = match self.below(4) {
-            0 => CaseValue {
-                ty: pool.option_of(self.some_type())?,
-                index: self.below(2).truncate(u32),
-                payload
-            },
-            1 => CaseValue {
-                ty: pool.error_union(self.some_type(), self.some_type())?,
-                index: self.below(2).truncate(u32),
-                payload,
-            },
-            2 => CaseValue {
-                ty: self.nominal(.Enum)?,
-                index: self.rng.next_u64().truncate(u32),
-                payload
-            },
-            _ => CaseValue {
-                ty: self.nominal(.ErrorSet)?,
-                index: self.below(40).truncate(u32),
-                payload
-            },
-        }
-        pool.intern_value(self.ctx, &self.kit.decls, .Case(key))
-    }
-
-    fn function_value(self: &mut Grower) Stop!ValueId {
-        let template = self.some_path()
-        var target = FnRef.Decl(template)
-        if self.coin() {
-            defer var args = List(ValueId).init(self.ctx.alloc())
-            self.some_values(&mut args, 0, 3)?
-            let key = InstanceKey { template, args: args.as_slice() }
-            target = .Instance(self.kit.pool.intern_instance(&self.kit.decls, key)?)
-        }
-        let key = FnValue { ty: self.some_type(), target }
-        self.kit.pool.intern_value(self.ctx, &self.kit.decls, .Fn(key))
-    }
-
-    fn pointer(self: &mut Grower) Stop!ValueId {
-        let object = self.some_value()?
-        let key = PointerValue {
-            ty: self.some_type(),
-            base: if self.coin() { .Frozen(object) } else { .Function(object) },
-            offset: self.rng
-                .next_u64()
-                .shr_wrapping(self.rng.below(64).truncate(u32))
-                .truncate(u32),
-        }
-        self.kit.pool.intern_value(self.ctx, &self.kit.decls, .Pointer(key))
-    }
-
-    // A value made of types and values the session has.
-    fn grow_value(self: &mut Grower) Stop!ValueId {
-        let pool = &self.kit.pool
-        match self.below(12) {
-            0 => self.sized_int(),
-            1 => self.comptime_int(),
-            2 => {
-                let limbs = [
-                    self.rng.next_u64(),
-                    self.rng.next_u64(),
-                    self.rng.next_u64() | TOP_BIT,
-                ]
-                let key = BigValue { negative: self.coin(), limbs: &limbs }
-                pool.intern_value(self.ctx, &self.kit.decls, .Big(key))
-            },
-            3 => self.float(),
-            4 => self.bytes(),
-            5 => self.aggregate(),
-            6 => pool.intern_value(self.ctx, &self.kit.decls, .Zst(self.some_type())),
-            7 => self.case(),
-            8 => pool.intern_value(self.ctx, &self.kit.decls, .Type(self.some_type())),
-            9 => self.function_value(),
-            10 => pool.intern_value(self.ctx, &self.kit.decls, .Bool(self.coin())),
-            _ => self.pointer(),
-        }
-    }
-
-    // Grows `steps` types and as many values; false, with the text in `out`, at the first that
-    // does not read back as the id it was written from.
-    fn grow_and_check(self: &mut Grower, steps: usize, out: &mut List(u8)) Stop!bool {
-        let printer = Printer.init(self.ctx, &self.kit.pool, &self.kit.decls)
-        for _ in 0..steps {
-            let ty = self.grow_type()?
-            self.types.push(ty)?
-            out.clear()
-            printer.write_type(out, ty)?
-            var types = Reader.init(self.ctx, &self.kit.pool, &self.kit.decls, out.as_slice())
-            if types.read_type()? != Some(ty) or types.at != out.len() { return Ok(false) }
-            let value = self.grow_value()?
-            self.values.push(value)?
-            out.clear()
-            printer.write_value(out, value)?
-            var values = Reader.init(self.ctx, &self.kit.pool, &self.kit.decls, out.as_slice())
-            if values.read_value()? != Some(value) or values.at != out.len() { return Ok(false) }
-        }
-        Ok(true)
-    }
-}
-
 const GROWN: usize = 2000
+
+// Grows `GROWN` types and as many values; false, with the text in `out`, at the first that does
+// not read back as the id it was written from.
+fn grown_read_back(kit: &Kit, ctx: &Ctx, grower: &mut Grower, out: &mut List(u8)) Stop!bool {
+    let printer = Printer.init(ctx, &kit.pool, &kit.decls)
+    for _ in 0..GROWN {
+        let ty = grower.grow_type()?
+        out.clear()
+        printer.write_type(out, ty)?
+        var types = Reader.init(ctx, &kit.pool, &kit.decls, out.as_slice())
+        if types.read_type()? != Some(ty) or types.scan.at != out.len() { return Ok(false) }
+        let value = grower.grow_value()?
+        out.clear()
+        printer.write_value(out, value)?
+        var values = Reader.init(ctx, &kit.pool, &kit.decls, out.as_slice())
+        if values.read_value()? != Some(value) or values.scan.at != out.len() { return Ok(false) }
+    }
+    Ok(true)
+}
 
 test "generated types and values, each kind inside the others, read back as the ids they were written from" (
     alloc: Allocator,
@@ -1683,7 +779,7 @@ test "generated types and values, each kind inside the others, read back as the 
         _ = ctx.finish()
         return Err(testing.fail("no grower"))
     }
-    let same = grower.grow_and_check(GROWN, &mut out)
+    let same = grown_read_back(&kit, &ctx, &mut grower, &mut out)
     grower.deinit()
     let reason = ctx.finish()
     if reason is Some(why) { return Err(testing.failf("stopped: {}", why.what)) }
