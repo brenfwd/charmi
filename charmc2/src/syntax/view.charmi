@@ -1,0 +1,1112 @@
+// syntax.view: typed views of nodes.
+//
+// Exports, each imported by name (`import syntax.view.FnView`): one view per node kind that has
+// parts worth naming (`FnView`, `ParamView`, `LetView`, `CallView`, `IfView`, ..), `Decl` for a
+// declaration under its attributes and visibility, and the enums `VisScope`, `CaptureMode`,
+// `BinOp`, `GroupMode`.
+//
+// A view is a `Syntax` and a node of the right kind: `FnView.of(syn, node)` is `None` for a node
+// of another kind.  Its methods name the node's children and the tokens that carry meaning
+// (`name`, `is_unsafe`).  Views are how other directories read the tree: the slot numbers and the
+// token arithmetic are here and nowhere else.  A kind without a view has one optional child
+// (`syn.child(node, 0)`: the operand of `Neg`, `Ref`, `Opt`, `Paren`, `Comptime`, `Loop`, ..) or
+// is a list (`syn.list(node)`: `Block`, `Tuple`, `ArrayLit`, `Params`, `AttrArgs`, ..).
+//
+// Tokens are returned as `Tok`; `syn.token_text(tok)` is the text.
+
+import std.testing
+import syntax.lexer.Comment
+import syntax.lexer.Comments
+import syntax.lexer.GroupTokens
+import syntax.problem.Problem
+import syntax.testkit.with_syntax
+import syntax.token.Tok
+import syntax.token.TokenKind
+import syntax.tree.Children
+import syntax.tree.Node
+import syntax.tree.NodeKind
+import syntax.tree.Syntax
+
+fn view_of(syn: Syntax, node: Node, kind: NodeKind) ?Node {
+    if syn.kind(node) == kind { Some(node) } else { None }
+}
+
+/// Who may see a declaration: `pub`, `pub(package)`, `pub(test)`.
+pub const VisScope = enum {
+    Pub,
+    Package,
+    Test,
+}
+
+/// `pub ..` before a declaration, a field or a type.
+pub const VisView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Vis`.
+    pub fn of(syn: Syntax, node: Node) ?VisView {
+        Some(VisView { syn, node: view_of(syn, node, .Vis)? })
+    }
+
+    /// What the `pub` reaches.
+    pub fn scope(self: &VisView) VisScope {
+        let main = self.syn.main_token(self.node)
+        if self.syn.token_kind(self.syn.token_after(main, 1)) != .LParen { return .Pub }
+        if self.syn.token_kind(self.syn.token_after(main, 2)) == .KwPackage {
+            .Package
+        } else {
+            .Test
+        }
+    }
+
+    // The first token after `pub` and its scope.
+    fn after_scope(self: &VisView) Tok {
+        let main = self.syn.main_token(self.node)
+        let scoped = self.syn.token_kind(self.syn.token_after(main, 1)) == .LParen
+        self.syn.token_after(main, if scoped { 4 } else { 1 })
+    }
+
+    /// True for `pub mut`: other modules may change the field.
+    pub fn is_mut(self: &VisView) bool { self.syn.token_kind(self.after_scope()) == .KwMut }
+
+    /// True for `pub destructure`: other modules may take values of the type apart.
+    pub fn is_destructure(self: &VisView) bool {
+        let tok = self.after_scope()
+        self.syn.token_kind(tok) == .Ident and self.syn.token_text(tok) == "destructure"
+    }
+
+    /// What the visibility stands before.
+    pub fn target(self: &VisView) ?Node { self.syn.child(self.node, 0) }
+}
+
+/// `@name(args)` before a declaration, a field, a variant, a parameter or a type.
+pub const AttrView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is an `Attr`.
+    pub fn of(syn: Syntax, node: Node) ?AttrView {
+        Some(AttrView { syn, node: view_of(syn, node, .Attr)? })
+    }
+
+    /// The attribute's name with its `@` and its dotted parts: `@json.field`.
+    pub fn name(self: &AttrView) []u8 {
+        let main = self.syn.main_token(self.node)
+        var last = main
+        while self.syn.token_kind(self.syn.token_after(last, 1)) == .Dot and
+            self.syn.token_kind(self.syn.token_after(last, 2)) == .Ident and
+            self.syn.token_end(last) == self.syn.parsed.token_start(self.syn.token_after(last, 1)) {
+            last = self.syn.token_after(last, 2)
+        }
+        let lo = self.syn.parsed.token_start(main) as usize
+        self.syn.bytes.slice(lo, self.syn.token_end(last) as usize) ?? ""
+    }
+
+    /// The arguments; each is an expression or an `Assign` (`name = value`).
+    pub fn args(self: &AttrView) ?Children {
+        let list = self.syn.child(self.node, 0) ?? return None
+        Some(self.syn.list(list))
+    }
+
+    /// What the attribute stands before.
+    pub fn target(self: &AttrView) ?Node { self.syn.child(self.node, 1) }
+}
+
+/// A declaration with the attributes and the visibility written before it.
+pub const Decl = struct {
+    pub syn: Syntax,
+    /// The outermost node: the first attribute, the visibility, or the declaration itself.
+    pub outer: Node,
+    /// The declaration itself: a `Fn`, a `Const`, a `FieldDecl`, ..
+    pub core: Node,
+
+    /// The declaration that `node` is or wraps.
+    pub fn of(syn: Syntax, node: Node) Decl {
+        var core = node
+        loop {
+            let kind = syn.kind(core)
+            let inner = if kind == .Attr {
+                syn.child(core, 1)
+            } else if kind == .Vis {
+                syn.child(core, 0)
+            } else {
+                None
+            }
+            core = inner ?? break
+        }
+        Decl { syn, outer: node, core }
+    }
+
+    /// The visibility, when one is written.
+    pub fn vis(self: &Decl) ?VisView {
+        var at = self.outer
+        while at != self.core {
+            if VisView.of(self.syn, at) is Some(found) { return Some(found) }
+            at = self.syn.child(at, 1) ?? break
+        }
+        None
+    }
+
+    /// The attributes in source order.
+    pub fn attrs(self: &Decl) Attrs { Attrs { syn: self.syn, at: Some(self.outer) } }
+
+    /// The `///` comments before the declaration, in source order.
+    pub fn doc_comments(self: &Decl) DocComments {
+        DocComments { comments: self.syn.trivia(self.syn.parsed.first_token(self.outer)) }
+    }
+}
+
+/// The attributes of a declaration, outermost first.
+pub const Attrs = struct {
+    syn: Syntax,
+    at: ?Node,
+
+    /// The next attribute.
+    pub fn next(self: &mut Attrs) ?AttrView {
+        loop {
+            let node = self.at ?? return None
+            let kind = self.syn.kind(node)
+            if kind == .Attr {
+                self.at = self.syn.child(node, 1)
+                return AttrView.of(self.syn, node)
+            }
+            if kind != .Vis { return None }
+            self.at = self.syn.child(node, 0)
+        }
+    }
+}
+
+/// The `///` comments of a gap between tokens.
+pub const DocComments = struct {
+    comments: Comments,
+
+    /// The next doc comment.
+    pub fn next(self: &mut DocComments) ?Comment {
+        while self.comments.next() is Some(comment) { if comment.is_doc { return Some(comment) } }
+        None
+    }
+}
+
+/// `fn NAME(params) result { body }`, or a method family `fn [NAME in set](params) ..`.
+pub const FnView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Fn` or a `Family`.
+    pub fn of(syn: Syntax, node: Node) ?FnView {
+        let kind = syn.kind(node)
+        if kind != .Fn and kind != .Family { return None }
+        Some(FnView { syn, node })
+    }
+
+    /// True for a method family.
+    pub fn is_family(self: &FnView) bool { self.syn.kind(self.node) == .Family }
+
+    // Fixed slots of a `Family` are those of a `Fn` after its set.
+    fn slot(self: &FnView, i: u32) ?Node {
+        self.syn.child(self.node, if self.is_family() { i + 1 } else { i })
+    }
+
+    /// The function's name; for a family, the name its bodies bind to each member of the set.
+    pub fn name(self: &FnView) ?Tok {
+        let main = self.syn.main_token(self.node)
+        let tok = self.syn.token_after(main, if self.is_family() { 2 } else { 1 })
+        if self.syn.token_kind(tok) == .Ident { Some(tok) } else { None }
+    }
+
+    /// The set a family's name ranges over.
+    pub fn family_set(self: &FnView) ?Node {
+        if self.is_family() { self.syn.child(self.node, 0) } else { None }
+    }
+
+    /// True for `unsafe fn`.
+    pub fn is_unsafe(self: &FnView) bool {
+        let main = self.syn.main_token(self.node)
+        main.raw() > 0 and self.syn.token_kind(Tok.try_from(main.raw() - 1) ?? main) == .KwUnsafe
+    }
+
+    /// The string of `extern "c" fn`: the ABI.
+    pub fn abi(self: &FnView) ?Tok {
+        let first = self.syn.parsed.first_token(self.node)
+        if self.syn.token_kind(first) != .KwExtern { return None }
+        Some(self.syn.token_after(first, 1))
+    }
+
+    /// The parameter list.
+    pub fn params(self: &FnView) ?ParamsView { ParamsView.of(self.syn, self.slot(0)?) }
+
+    /// The result type.
+    pub fn result(self: &FnView) ?Node { self.slot(1) }
+
+    /// The body.
+    pub fn body(self: &FnView) ?Node { self.slot(2) }
+}
+
+/// `( param, .. )`.
+pub const ParamsView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Params`.
+    pub fn of(syn: Syntax, node: Node) ?ParamsView {
+        Some(ParamsView { syn, node: view_of(syn, node, .Params)? })
+    }
+
+    /// The parameters: each is a `Param`, an `Attr` around one, or in a function type or a
+    /// closure a bare type or name.
+    pub fn iter(self: &ParamsView) Children { self.syn.list(self.node) }
+
+    /// True when the list ends with `...`: a C variadic function.
+    pub fn is_variadic(self: &ParamsView) bool {
+        let last = self.syn.parsed.last_token(self.node)
+        if last.raw() == 0 { return false }
+        self.syn.token_kind(Tok.try_from(last.raw() - 1) ?? last) == .Ellipsis
+    }
+}
+
+/// `[comptime] NAME: [..]type = default`.
+pub const ParamView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Param`.
+    pub fn of(syn: Syntax, node: Node) ?ParamView {
+        Some(ParamView { syn, node: view_of(syn, node, .Param)? })
+    }
+
+    /// The parameter's name.
+    pub fn name(self: &ParamView) Tok { self.syn.main_token(self.node) }
+
+    /// True for a `comptime` parameter.
+    pub fn is_comptime(self: &ParamView) bool {
+        self.syn.token_kind(self.syn.parsed.first_token(self.node)) == .KwComptime
+    }
+
+    /// True for `name: ..T`: the rest of the arguments.
+    pub fn is_rest(self: &ParamView) bool {
+        self.syn.token_kind(self.syn.token_after(self.name(), 2)) == .DotDot
+    }
+
+    /// The type.
+    pub fn ty(self: &ParamView) ?Node { self.syn.child(self.node, 0) }
+
+    /// The default value.
+    pub fn default(self: &ParamView) ?Node { self.syn.child(self.node, 1) }
+}
+
+/// `const NAME: type = value`.
+pub const ConstView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Const`.
+    pub fn of(syn: Syntax, node: Node) ?ConstView {
+        Some(ConstView { syn, node: view_of(syn, node, .Const)? })
+    }
+
+    /// The constant's name.
+    pub fn name(self: &ConstView) ?Tok {
+        let tok = self.syn.token_after(self.syn.main_token(self.node), 1)
+        if self.syn.token_kind(tok) == .Ident { Some(tok) } else { None }
+    }
+
+    /// The type.
+    pub fn ty(self: &ConstView) ?Node { self.syn.child(self.node, 0) }
+
+    /// The value.
+    pub fn value(self: &ConstView) ?Node { self.syn.child(self.node, 1) }
+}
+
+/// `import a.b`, `import a.b.*`, `import a.b as c`, and `package a.b`.
+pub const PathView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is an `Import` or a `Package`.
+    pub fn of(syn: Syntax, node: Node) ?PathView {
+        let kind = syn.kind(node)
+        if kind != .Import and kind != .Package { return None }
+        Some(PathView { syn, node })
+    }
+
+    /// The names of the path in order; the alias after `as` is not one of them.
+    pub fn segments(self: &PathView) Segments {
+        let main = self.syn.main_token(self.node)
+        Segments {
+            syn: self.syn,
+            at: main.raw() + 1,
+            last: self.syn.parsed.last_token(self.node).raw()
+        }
+    }
+
+    /// True for `import a.b.*`.
+    pub fn is_glob(self: &PathView) bool {
+        self.syn.token_kind(self.syn.parsed.last_token(self.node)) == .Star
+    }
+
+    /// True for `import ./a` and `import ../a`.
+    pub fn is_relative(self: &PathView) bool {
+        let first = self.syn.token_kind(self.syn.token_after(self.syn.main_token(self.node), 1))
+        first == .Dot or first == .DotDot
+    }
+
+    /// The name after `as`.
+    pub fn alias(self: &PathView) ?Tok {
+        let last = self.syn.parsed.last_token(self.node)
+        if last.raw() == 0 { return None }
+        if self.syn.token_kind(Tok.try_from(last.raw() - 1) ?? last) == .KwAs {
+            Some(last)
+        } else {
+            None
+        }
+    }
+}
+
+/// The names of an import or package path.
+pub const Segments = struct {
+    syn: Syntax,
+    at: u32,
+    last: u32,
+
+    /// The next name.
+    pub fn next(self: &mut Segments) ?Tok {
+        while self.at <= self.last {
+            let tok = Tok.try_from(self.at) ?? return None
+            let kind = self.syn.token_kind(tok)
+            if kind == .KwAs { return None }
+            self.at += 1
+            if kind == .Ident { return Some(tok) }
+        }
+        None
+    }
+}
+
+/// `test "name" (params) { .. }`, and `bench`, `fuzz` (the node's kind says which).
+pub const TestView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Test`, a `Bench` or a `Fuzz`.
+    pub fn of(syn: Syntax, node: Node) ?TestView {
+        let kind = syn.kind(node)
+        if kind != .Test and kind != .Bench and kind != .Fuzz { return None }
+        Some(TestView { syn, node })
+    }
+
+    /// The string that names it.
+    pub fn name(self: &TestView) Tok { self.syn.token_after(self.syn.main_token(self.node), 1) }
+
+    /// The parameters: fixtures of a test, generated values of a fuzz.
+    pub fn params(self: &TestView) ?ParamsView {
+        ParamsView.of(self.syn, self.syn.child(self.node, 0)?)
+    }
+
+    /// The body.
+    pub fn body(self: &TestView) ?Node { self.syn.child(self.node, 1) }
+}
+
+/// `let PATTERN: type = value else ..`, and `var`.
+pub const LetView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Let` or a `Var`.
+    pub fn of(syn: Syntax, node: Node) ?LetView {
+        let kind = syn.kind(node)
+        if kind != .Let and kind != .Var { return None }
+        Some(LetView { syn, node })
+    }
+
+    /// True for `var`.
+    pub fn is_var(self: &LetView) bool { self.syn.kind(self.node) == .Var }
+
+    /// The pattern; for `var`, a `Name`.
+    pub fn pattern(self: &LetView) ?Node { self.syn.child(self.node, 0) }
+
+    /// The type annotation.
+    pub fn ty(self: &LetView) ?Node { self.syn.child(self.node, 1) }
+
+    /// The value.
+    pub fn value(self: &LetView) ?Node { self.syn.child(self.node, 2) }
+
+    /// The `else` of a `let .. else`.
+    pub fn otherwise(self: &LetView) ?ElseView {
+        ElseView.of(self.syn, self.syn.child(self.node, 3)?)
+    }
+}
+
+/// `else |name| { .. }` after a `let` or `var`.
+pub const ElseView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is an `Else`.
+    pub fn of(syn: Syntax, node: Node) ?ElseView {
+        Some(ElseView { syn, node: view_of(syn, node, .Else)? })
+    }
+
+    /// The name between the bars: the error, or the value that did not match.
+    pub fn capture(self: &ElseView) ?Tok {
+        let main = self.syn.main_token(self.node)
+        if self.syn.token_kind(self.syn.token_after(main, 1)) != .Pipe { return None }
+        Some(self.syn.token_after(main, 2))
+    }
+
+    /// The block.
+    pub fn block(self: &ElseView) ?Node { self.syn.child(self.node, 0) }
+}
+
+/// A binary operator.
+pub const BinOp = enum {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    AddWrap,
+    SubWrap,
+    MulWrap,
+    Repeat,
+    Shl,
+    Shr,
+    BitAnd,
+    BitXor,
+    BitOr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Coalesce,
+    Pipe,
+
+    /// The operator a token spells in a binary position; `&&` and `||` read as `and` and `or`.
+    pub fn of_token(kind: TokenKind) ?BinOp {
+        let op: BinOp = match kind {
+            .Plus => .Add,
+            .Minus => .Sub,
+            .Star => .Mul,
+            .Slash => .Div,
+            .Percent => .Rem,
+            .PlusPct => .AddWrap,
+            .MinusPct => .SubWrap,
+            .StarPct => .MulWrap,
+            .StarStar => .Repeat,
+            .Shl => .Shl,
+            .Shr => .Shr,
+            .Amp => .BitAnd,
+            .Caret => .BitXor,
+            .Pipe => .BitOr,
+            .EqEq => .Eq,
+            .BangEq => .Ne,
+            .Lt => .Lt,
+            .LtEq => .Le,
+            .Gt => .Gt,
+            .GtEq => .Ge,
+            .KwAnd | .AmpAmp => .And,
+            .KwOr | .PipePipe => .Or,
+            .QuestionQuestion => .Coalesce,
+            .PipeGt => .Pipe,
+            _ => return None,
+        }
+        Some(op)
+    }
+}
+
+/// A node of two children around an operator: `Binary`, `Assign`, `Range`, `Is`, `As`, `OrPat`,
+/// `InUnit`, `ErrUnion`, `Arm`, `While`, `BraceCall`, `Distinct`.
+pub const PairView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when its kind is `kind`.
+    pub fn of(syn: Syntax, node: Node, kind: NodeKind) ?PairView {
+        Some(PairView { syn, node: view_of(syn, node, kind)? })
+    }
+
+    /// The operator token.
+    pub fn op_token(self: &PairView) Tok { self.syn.main_token(self.node) }
+
+    /// The operator of a `Binary`.
+    pub fn op(self: &PairView) ?BinOp { BinOp.of_token(self.syn.token_kind(self.op_token())) }
+
+    /// True for `..=` in a `Range`.
+    pub fn is_inclusive(self: &PairView) bool { self.syn.token_kind(self.op_token()) == .DotDotEq }
+
+    /// The first child: the left operand, the place of an assignment, the low bound, the pattern
+    /// of an arm, the condition of a `while`, the error set, the callee, the options.
+    pub fn left(self: &PairView) ?Node { self.syn.child(self.node, 0) }
+
+    /// The second child: the right operand, the value, the high bound, the pattern of an `is`,
+    /// the type of an `as`, the body, the unit, the group.
+    pub fn right(self: &PairView) ?Node { self.syn.child(self.node, 1) }
+}
+
+/// `callee(args)`; in a pattern, a variant with its payload patterns.  Also `@name(args)`, which
+/// has no callee node.
+pub const CallView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Call` or a `BuiltinCall`.
+    pub fn of(syn: Syntax, node: Node) ?CallView {
+        let kind = syn.kind(node)
+        if kind != .Call and kind != .BuiltinCall { return None }
+        Some(CallView { syn, node })
+    }
+
+    /// What is called; `None` for a builtin, whose name is the main token.
+    pub fn callee(self: &CallView) ?Node {
+        if self.syn.kind(self.node) == .BuiltinCall { return None }
+        self.syn.child(self.node, 0)
+    }
+
+    /// The arguments in order.  A raw group among them is a brace argument.
+    pub fn args(self: &CallView) Children { self.syn.list(self.node) }
+}
+
+/// `base.name`, `base.0`.
+pub const FieldView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Field`.
+    pub fn of(syn: Syntax, node: Node) ?FieldView {
+        Some(FieldView { syn, node: view_of(syn, node, .Field)? })
+    }
+
+    /// What the field is taken of.
+    pub fn base(self: &FieldView) ?Node { self.syn.child(self.node, 0) }
+
+    /// The field's name, or the digits of a tuple field.
+    pub fn name(self: &FieldView) Tok { self.syn.main_token(self.node) }
+
+    /// True for a tuple field: `t.0`.
+    pub fn is_index(self: &FieldView) bool { self.syn.token_kind(self.name()) == .Index }
+}
+
+/// A node with a head and a list: `Index` (target, index), `StructLit` and `StructPat` (type,
+/// fields), `Match` (scrutinee, arms), `EnumType` (tag, members).
+pub const HeadedView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when its kind is `kind`.
+    pub fn of(syn: Syntax, node: Node, kind: NodeKind) ?HeadedView {
+        Some(HeadedView { syn, node: view_of(syn, node, kind)? })
+    }
+
+    /// The first child: the target, the type, the scrutinee, the tag.
+    pub fn head(self: &HeadedView) ?Node { self.syn.child(self.node, 0) }
+
+    /// The second fixed child of an `Index`: the index.
+    pub fn index(self: &HeadedView) ?Node { self.syn.child(self.node, 1) }
+
+    /// The list: field initializers, field patterns (the last may be a `Rest`), arms, members.
+    pub fn items(self: &HeadedView) Children { self.syn.list(self.node) }
+}
+
+/// A named part with one optional child: `FieldInit` (`name: value`), `FieldPat` (`[var] name:
+/// pattern`), `DistinctOption` (`.name = value`), `DotName` (`.Name`), `VarPat` (`var name`),
+/// `Capture`.
+pub const NamedView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when its kind is `kind`.
+    pub fn of(syn: Syntax, node: Node, kind: NodeKind) ?NamedView {
+        Some(NamedView { syn, node: view_of(syn, node, kind)? })
+    }
+
+    /// The name: the last name token before the child.
+    pub fn name(self: &NamedView) Tok {
+        let main = self.syn.main_token(self.node)
+        match self.syn.kind(self.node) {
+            .DotName | .DistinctOption | .VarPat => self.syn.token_after(main, 1),
+            .FieldPat => if self.syn.token_kind(main) == .KwVar {
+                self.syn.token_after(main, 1)
+            } else {
+                main
+            },
+            .Capture => self.syn.parsed.last_token(self.node),
+            _ => main,
+        }
+    }
+
+    /// True when the name is bound as a mutable local: `var name` in a pattern or a capture.
+    pub fn is_var(self: &NamedView) bool {
+        self.syn.token_kind(self.syn.main_token(self.node)) == .KwVar
+    }
+
+    /// The value or the pattern after the name.
+    pub fn value(self: &NamedView) ?Node { self.syn.child(self.node, 0) }
+}
+
+/// How a closure takes a capture.
+pub const CaptureMode = enum {
+    /// `name`: by value.
+    Value,
+    /// `var name`: by value, mutable in the closure.
+    Var,
+    /// `&name`.
+    Ref,
+    /// `&mut name`.
+    RefMut,
+
+    /// The mode of a `Capture` node.
+    pub fn of(syn: Syntax, capture: Node) CaptureMode {
+        let main = syn.main_token(capture)
+        match syn.token_kind(main) {
+            .KwVar => .Var,
+            .Amp => if syn.token_kind(syn.token_after(main, 1)) == .KwMut { .RefMut } else { .Ref },
+            _ => .Value,
+        }
+    }
+}
+
+/// `if condition { .. } else ..`.
+pub const IfView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is an `If`.
+    pub fn of(syn: Syntax, node: Node) ?IfView {
+        Some(IfView { syn, node: view_of(syn, node, .If)? })
+    }
+
+    /// The condition.
+    pub fn condition(self: &IfView) ?Node { self.syn.child(self.node, 0) }
+
+    /// The block taken when the condition holds.
+    pub fn then(self: &IfView) ?Node { self.syn.child(self.node, 1) }
+
+    /// The `else`: a block, or the next `if` of a chain.
+    pub fn otherwise(self: &IfView) ?Node { self.syn.child(self.node, 2) }
+}
+
+/// `[inline] for [try] PATTERN in iterable { .. }`.
+pub const ForView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `For`.
+    pub fn of(syn: Syntax, node: Node) ?ForView {
+        Some(ForView { syn, node: view_of(syn, node, .For)? })
+    }
+
+    /// True for `inline for`.
+    pub fn is_inline(self: &ForView) bool {
+        self.syn.parsed.first_token(self.node) != self.syn.main_token(self.node)
+    }
+
+    /// True for `for try`: the iterator's `next` can fail.
+    pub fn is_try(self: &ForView) bool {
+        self.syn.token_kind(self.syn.token_after(self.syn.main_token(self.node), 1)) == .KwTry
+    }
+
+    /// The pattern each element is bound to.
+    pub fn pattern(self: &ForView) ?Node { self.syn.child(self.node, 0) }
+
+    /// What is iterated.
+    pub fn iterable(self: &ForView) ?Node { self.syn.child(self.node, 1) }
+
+    /// The body.
+    pub fn body(self: &ForView) ?Node { self.syn.child(self.node, 2) }
+}
+
+/// `select [biased] { arms }` and its arms.
+pub const SelectView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Select`.
+    pub fn of(syn: Syntax, node: Node) ?SelectView {
+        Some(SelectView { syn, node: view_of(syn, node, .Select)? })
+    }
+
+    /// True for `select biased`: the arms are tried in order.
+    pub fn is_biased(self: &SelectView) bool {
+        let tok = self.syn.token_after(self.syn.main_token(self.node), 1)
+        self.syn.token_kind(tok) == .Ident
+    }
+
+    /// The arms, each a `SelectArm`: slot 0 the pattern of `let PATTERN =`, slot 1 the operation
+    /// (absent in the `else` arm), slot 2 the body.
+    pub fn arms(self: &SelectView) Children { self.syn.list(self.node) }
+}
+
+/// `fn |captures| (params) result { body }`, and the function type `fn(params) result`.
+pub const ClosureView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `Closure` or a `FnType`.
+    pub fn of(syn: Syntax, node: Node) ?ClosureView {
+        let kind = syn.kind(node)
+        if kind != .Closure and kind != .FnType { return None }
+        Some(ClosureView { syn, node })
+    }
+
+    /// True for a function type, which has no captures and no body.
+    pub fn is_type(self: &ClosureView) bool { self.syn.kind(self.node) == .FnType }
+
+    // Fixed slots of a `FnType` are those of a `Closure` without the captures.
+    fn slot(self: &ClosureView, i: u32) ?Node {
+        if not self.is_type() { return self.syn.child(self.node, i) }
+        if i == 0 or i == 3 { return None }
+        self.syn.child(self.node, i - 1)
+    }
+
+    /// The captures, each a `Capture`; `None` when no bars are written.
+    pub fn captures(self: &ClosureView) ?Children { Some(self.syn.list(self.slot(0)?)) }
+
+    /// The parameter list.
+    pub fn params(self: &ClosureView) ?ParamsView { ParamsView.of(self.syn, self.slot(1)?) }
+
+    /// The result type.
+    pub fn result(self: &ClosureView) ?Node { self.slot(2) }
+
+    /// The body of a closure.
+    pub fn body(self: &ClosureView) ?Node { self.slot(3) }
+
+    /// The string of `extern "c" fn(..)`: the ABI of a function type.
+    pub fn abi(self: &ClosureView) ?Tok {
+        let first = self.syn.parsed.first_token(self.node)
+        if self.syn.token_kind(first) != .KwExtern { return None }
+        Some(self.syn.token_after(first, 1))
+    }
+}
+
+/// A struct, enum, union or interface type, and an `extern` block: braces around members.
+pub const BodyView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `StructType`, `EnumType`, `UnionType`, `InterfaceType` or
+    /// `ExternBlock`.
+    pub fn of(syn: Syntax, node: Node) ?BodyView {
+        match syn.kind(node) {
+            .StructType | .EnumType | .UnionType | .InterfaceType | .ExternBlock => Some(BodyView {
+                syn,
+                node
+            }),
+            _ => None,
+        }
+    }
+
+    /// True for `linear struct` and `linear enum`.
+    pub fn is_linear(self: &BodyView) bool {
+        self.syn.token_kind(self.syn.parsed.first_token(self.node)) == .KwLinear
+    }
+
+    /// The tag type of `enum(tag)`.
+    pub fn tag(self: &BodyView) ?Node {
+        if self.syn.kind(self.node) != .EnumType { return None }
+        self.syn.child(self.node, 0)
+    }
+
+    /// The string of an `extern "c" { .. }` block: the ABI.
+    pub fn abi(self: &BodyView) ?Tok {
+        if self.syn.kind(self.node) != .ExternBlock { return None }
+        Some(self.syn.token_after(self.syn.main_token(self.node), 1))
+    }
+
+    /// The members in order; read each through `Decl.of`.
+    pub fn members(self: &BodyView) Children { self.syn.list(self.node) }
+}
+
+/// A field of a struct or union (`NAME: type = default`) or a variant of an enum (`NAME(payload)
+/// = value`).
+pub const MemberView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `FieldDecl` or a `Variant`.
+    pub fn of(syn: Syntax, node: Node) ?MemberView {
+        let kind = syn.kind(node)
+        if kind != .FieldDecl and kind != .Variant { return None }
+        Some(MemberView { syn, node })
+    }
+
+    /// The field's or variant's name.
+    pub fn name(self: &MemberView) Tok { self.syn.main_token(self.node) }
+
+    /// The type of a field.
+    pub fn ty(self: &MemberView) ?Node {
+        if self.syn.kind(self.node) != .FieldDecl { return None }
+        self.syn.child(self.node, 0)
+    }
+
+    /// The payload types of a variant.
+    pub fn payload(self: &MemberView) ?Children {
+        if self.syn.kind(self.node) != .Variant { return None }
+        Some(self.syn.list(self.syn.child(self.node, 0)?))
+    }
+
+    /// The default of a field, or the discriminant of a variant.
+    pub fn value(self: &MemberView) ?Node { self.syn.child(self.node, 1) }
+}
+
+/// `[length]element`, `[]element`, `[]mut element`.
+pub const ArrayTypeView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is an `ArrayType` or a `SliceType`.
+    pub fn of(syn: Syntax, node: Node) ?ArrayTypeView {
+        let kind = syn.kind(node)
+        if kind != .ArrayType and kind != .SliceType { return None }
+        Some(ArrayTypeView { syn, node })
+    }
+
+    /// True for a slice.
+    pub fn is_slice(self: &ArrayTypeView) bool { self.syn.kind(self.node) == .SliceType }
+
+    /// The length of an array type; `_` is an `Underscore`.
+    pub fn length(self: &ArrayTypeView) ?Node {
+        if self.is_slice() { None } else { self.syn.child(self.node, 0) }
+    }
+
+    /// True for `[]mut T`.
+    pub fn is_mut(self: &ArrayTypeView) bool {
+        self.is_slice() and
+            self.syn.token_kind(self.syn.token_after(self.syn.main_token(self.node), 2)) == .KwMut
+    }
+
+    /// The element type.
+    pub fn element(self: &ArrayTypeView) ?Node {
+        self.syn.child(self.node, if self.is_slice() { 0 } else { 1 })
+    }
+}
+
+/// How the braces of a group were lexed.
+pub const GroupMode = enum {
+    /// The raw rules of section 6.4.
+    Raw,
+    /// Ordinary tokens, with `\{` and `\}` as text.
+    Code,
+}
+
+/// A brace group: one token.
+pub const GroupView = struct {
+    pub syn: Syntax,
+    pub node: Node,
+
+    /// The view of `node` when it is a `RawGroup`.
+    pub fn of(syn: Syntax, node: Node) ?GroupView {
+        Some(GroupView { syn, node: view_of(syn, node, .RawGroup)? })
+    }
+
+    /// How the group was lexed.
+    pub fn mode(self: &GroupView) GroupMode {
+        if self.syn.token_kind(self.syn.main_token(self.node)) == .Group { .Raw } else { .Code }
+    }
+
+    /// The tokens between the braces, lexed with the raw rules of section 6.4.
+    pub fn raw_tokens(self: &GroupView) GroupTokens {
+        let tok = self.syn.main_token(self.node)
+        GroupTokens.init(self.syn.bytes, self.syn.parsed.token_start(tok), self.syn.token_end(tok))
+    }
+
+    /// The problems of reading the braces as a struct literal, which this group replaced: to
+    /// report when the callee turns out to be no macro.  Their texts are in
+    /// `syn.parsed.stashed_texts()`.
+    pub fn struct_literal_problems(self: &GroupView) []Problem {
+        self.syn.parsed.stashed_problems(self.node)
+    }
+}
+
+/// The braces of the struct literal `node` as a raw group's tokens (section 6.4): how a later
+/// stage reads them once the callee turns out to be a macro.  `None` when `node` is no
+/// `StructLit`.
+pub fn relex_group(syn: Syntax, node: Node) ?GroupTokens {
+    if syn.kind(node) != .StructLit { return None }
+    let open = syn.main_token(node)
+    Some(
+        GroupTokens.init(
+            syn.bytes,
+            syn.parsed.token_start(open),
+            syn.token_end(syn.parsed.last_token(node)),
+        ),
+    )
+}
+
+fn item_root(syn: Syntax, i: usize) ?Node { Some((syn.items().get(i)?).root) }
+
+test "a declaration under its attributes and visibility" (alloc: Allocator) {
+    let source: []u8 =
+        "/// Adds.\n@inline @json.field(\"n\", skip = true) pub(package) unsafe fn add(comptime T: type, a: T, rest: ..T) T { a }\n"
+    with_syntax(alloc, source, fn (syn) {
+        expect syn.parsed.problems.is_empty()
+        let decl = Decl.of(syn, item_root(syn, 0) ?? return Err(testing.fail("no item")))
+        expect syn.kind(decl.core) == .Fn
+        let vis = decl.vis() ?? return Err(testing.fail("no visibility"))
+        expect vis.scope() == .Package and not vis.is_mut()
+        var attrs = decl.attrs()
+        testing.expect_eq(
+            []u8,
+            "@inline",
+            (attrs.next() ?? return Err(testing.fail("no attribute"))).name(),
+        )?
+        testing.expect_eq(
+            []u8,
+            "@json.field",
+            (attrs.next() ?? return Err(testing.fail("one attribute"))).name(),
+        )?
+        expect attrs.next() is None
+        var docs = decl.doc_comments()
+        expect docs.next() is Some(_) and docs.next() is None
+
+        let function = FnView.of(syn, decl.core) ?? return Err(testing.fail("no fn view"))
+        testing.expect_eq(
+            []u8,
+            "add",
+            syn.token_text(function.name() ?? return Err(testing.fail("no name"))),
+        )?
+        expect function.is_unsafe() and function.abi() is None and function.body() is Some(_)
+        let params = function.params() ?? return Err(testing.fail("no params"))
+        var list = params.iter()
+        let first = ParamView.of(syn, list.next() ?? return Err(testing.fail("no param")))
+            ?? return Err(testing.fail("no param view"))
+        expect first.is_comptime() and not first.is_rest()
+        testing.expect_eq([]u8, "T", syn.token_text(first.name()))?
+        _ = list.next()
+        let last = ParamView.of(syn, list.next() ?? return Err(testing.fail("two params")))
+            ?? return Err(testing.fail("no param view"))
+        expect last.is_rest() and not params.is_variadic()
+    })?
+}
+
+test "statements, operators and control flow" (alloc: Allocator) {
+    let source: []u8 =
+        "fn f() void {\n    let Some(x) = g() else |e| { return }\n    inline for try (i, v) in xs { y +%= i * 2 }\n    let c = fn |&mut n, var k| (a) { a }\n}\n"
+    with_syntax(alloc, source, fn (syn) {
+        expect syn.parsed.problems.is_empty()
+        let function = FnView.of(syn, item_root(syn, 0) ?? return Err(testing.fail("no item")))
+            ?? return Err(testing.fail("no fn"))
+        var statements = syn.list(function.body() ?? return Err(testing.fail("no body")))
+        let binding = LetView.of(syn, statements.next() ?? return Err(testing.fail("no let")))
+            ?? return Err(testing.fail("no let view"))
+        expect not binding.is_var() and binding.ty() is None
+        let otherwise = binding.otherwise() ?? return Err(testing.fail("no else"))
+        testing.expect_eq(
+            []u8,
+            "e",
+            syn.token_text(otherwise.capture() ?? return Err(testing.fail("no capture"))),
+        )?
+
+        let each = ForView.of(syn, statements.next() ?? return Err(testing.fail("no for")))
+            ?? return Err(testing.fail("no for view"))
+        expect each.is_inline() and each.is_try()
+        var body = syn.list(each.body() ?? return Err(testing.fail("no for body")))
+        let assign = PairView.of(syn, body.next() ?? return Err(testing.fail("no assign")), .Assign)
+            ?? return Err(testing.fail("no assign view"))
+        expect syn.token_kind(assign.op_token()) == .PlusPctEq
+        let product = PairView.of(
+            syn,
+            assign.right() ?? return Err(testing.fail("no value")),
+            .Binary,
+        )
+            ?? return Err(testing.fail("no binary"))
+        expect product.op() == Some(.Mul)
+
+        let closure_let = LetView.of(
+            syn,
+            statements.next() ?? return Err(testing.fail("no closure")),
+        )
+            ?? return Err(testing.fail("no let view"))
+        let closure = ClosureView.of(
+            syn,
+            closure_let.value() ?? return Err(testing.fail("no value")),
+        )
+            ?? return Err(testing.fail("no closure view"))
+        var captures = closure.captures() ?? return Err(testing.fail("no captures"))
+        expect CaptureMode.of(syn, captures.next() ?? return Err(testing.fail("no capture"))) ==
+            .RefMut
+        let second = captures.next() ?? return Err(testing.fail("one capture"))
+        expect CaptureMode.of(syn, second) == .Var
+        let named = NamedView.of(syn, second, .Capture)
+            ?? return Err(testing.fail("no capture view"))
+        testing.expect_eq([]u8, "k", syn.token_text(named.name()))?
+        expect not closure.is_type() and closure.body() is Some(_)
+    })?
+}
+
+test "types, imports and groups" (alloc: Allocator) {
+    let source: []u8 =
+        "import std.io as out\nconst P = pub destructure linear struct { pub mut a: []mut u8 = x, }\nconst E = enum(u8) { A(u32, u8) = 1, }\nconst v = tok { see \\} this }\nconst w = f({ a b }, Q { a: 1 })\n"
+    with_syntax(alloc, source, fn (syn) {
+        expect syn.parsed.problems.is_empty()
+        let path = PathView.of(syn, item_root(syn, 0) ?? return Err(testing.fail("no import")))
+            ?? return Err(testing.fail("no path view"))
+        var names = path.segments()
+        testing.expect_eq(
+            []u8,
+            "std",
+            syn.token_text(names.next() ?? return Err(testing.fail("no segment"))),
+        )?
+        testing.expect_eq(
+            []u8,
+            "io",
+            syn.token_text(names.next() ?? return Err(testing.fail("one segment"))),
+        )?
+        expect names.next() is None and not path.is_glob()
+        testing.expect_eq(
+            []u8,
+            "out",
+            syn.token_text(path.alias() ?? return Err(testing.fail("no alias"))),
+        )?
+
+        let record = ConstView.of(syn, item_root(syn, 1) ?? return Err(testing.fail("no const")))
+            ?? return Err(testing.fail("no const view"))
+        let typed = Decl.of(syn, record.value() ?? return Err(testing.fail("no value")))
+        let vis = typed.vis() ?? return Err(testing.fail("no visibility"))
+        expect vis.is_destructure()
+        let body = BodyView.of(syn, typed.core) ?? return Err(testing.fail("no struct"))
+        expect body.is_linear()
+        var members = body.members()
+        let member = Decl.of(syn, members.next() ?? return Err(testing.fail("no member")))
+        let field_vis = member.vis() ?? return Err(testing.fail("no field visibility"))
+        expect field_vis.is_mut()
+        let field = MemberView.of(syn, member.core) ?? return Err(testing.fail("no field"))
+        let slice = ArrayTypeView.of(syn, field.ty() ?? return Err(testing.fail("no type")))
+            ?? return Err(testing.fail("no slice"))
+        expect slice.is_slice() and slice.is_mut() and field.value() is Some(_)
+
+        let tagged = ConstView.of(syn, item_root(syn, 2) ?? return Err(testing.fail("no enum")))
+            ?? return Err(testing.fail("no const view"))
+        let variants = BodyView.of(syn, tagged.value() ?? return Err(testing.fail("no value")))
+            ?? return Err(testing.fail("no enum view"))
+        expect variants.tag() is Some(_)
+
+        let grouped = ConstView.of(syn, item_root(syn, 3) ?? return Err(testing.fail("no group")))
+            ?? return Err(testing.fail("no const view"))
+        let brace_call = PairView.of(
+            syn,
+            grouped.value() ?? return Err(testing.fail("no value")),
+            .BraceCall,
+        )
+            ?? return Err(testing.fail("no brace call"))
+        let group = GroupView.of(syn, brace_call.right() ?? return Err(testing.fail("no group")))
+            ?? return Err(testing.fail("no group view"))
+        expect group.mode() == .Code and group.struct_literal_problems().len > 0
+
+        let called = ConstView.of(syn, item_root(syn, 4) ?? return Err(testing.fail("no call")))
+            ?? return Err(testing.fail("no const view"))
+        let call = CallView.of(syn, called.value() ?? return Err(testing.fail("no value")))
+            ?? return Err(testing.fail("no call view"))
+        var args = call.args()
+        let raw = GroupView.of(syn, args.next() ?? return Err(testing.fail("no argument")))
+            ?? return Err(testing.fail("no raw group"))
+        expect raw.mode() == .Raw
+        var inside = raw.raw_tokens()
+        expect inside.next() is Some(_) and inside.next() is Some(_) and inside.next() is None
+        var literal = relex_group(syn, args.next() ?? return Err(testing.fail("one argument")))
+            ?? return Err(testing.fail("no struct literal"))
+        let first = literal.next() ?? return Err(testing.fail("no token in the literal"))
+        expect first.kind == .Ident
+    })?
+}
