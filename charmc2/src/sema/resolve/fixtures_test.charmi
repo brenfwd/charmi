@@ -1,0 +1,146 @@
+// sema.resolve.fixtures_test: the fixtures of name lookup.
+//
+// Every `fixtures/NAME.src` is a fixture of `sema.resolve.kit`; its questions are answered one
+// line each, and the lines are compared with `fixtures/NAME.expect`.  A mismatch prints the
+// actual rendering between marker lines, so a deliberate change is a copy.  The questions:
+//
+//     lookup MODULE NAME      what NAME means in MODULE: `decl PATH`, `module PATH`,
+//                             `builtin NAME`, or `none WHY PATH..`
+
+import base.stop.Stop
+import sema.builtin.index.RowId
+import sema.builtin.prelude.BUILTIN_TYPES
+import sema.builtin.prelude.BUILTIN_VARIANTS
+import sema.queries.host.Host
+import sema.queries.lookup.Lookup
+import sema.queries.lookup.Meaning
+import sema.queries.lookup.Named
+import sema.queries.lookup.Unfound
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.resolve.kit.in_session
+import sema.resolve.lookup.lookup
+import sema.tt.ids.BuiltinId
+import std.mem
+import std.testing
+
+const FIXTURES = @embed_dir("fixtures")
+
+// Registers the compute functions of this directory.
+fn provide(engine: &mut Engine(Host)) Stop!void { engine.provide(Lookup, lookup) }
+
+// Answers one question of a fixture.
+fn ask(db: &Db(Host), line: []u8, @noescape out: &mut List(u8)) Stop!void {
+    var words = Words.init(line)
+    let verb = words.next() ?? return Err(.Bug)
+    out.extend_from_slice(line)?
+    out.extend_from_slice(": ")?
+    if verb == "lookup" {
+        ask_lookup(db, &mut words, out)?
+    } else {
+        out.extend_from_slice("unknown question")?
+    }
+    out.push(b'\n')?
+    Ok()
+}
+
+// `lookup MODULE NAME`.
+fn ask_lookup(db: &Db(Host), words: &mut Words, out: &mut List(u8)) Stop!void {
+    let host = db.host()
+    let module = words.next() ?? return Err(.Bug)
+    let name = words.next() ?? return Err(.Bug)
+    let scope = host.decls.parse_path(module, host.symbols)? ?? return Err(.Bug)
+    let key = Named { scope, name: host.symbols.intern(name)? }
+    render_meaning(host, db.get(Lookup, key)?, out)
+}
+
+fn render_meaning(host: &Host, meaning: &Meaning, out: &mut List(u8)) Stop!void {
+    match *meaning {
+        .Decl(decl) => {
+            out.extend_from_slice("decl ")?
+            host.decls.write_path(decl, host.symbols, out)?
+        },
+        .Module(decl) => {
+            out.extend_from_slice("module ")?
+            host.decls.write_path(decl, host.symbols, out)?
+        },
+        .Builtin(id) => {
+            out.extend_from_slice("builtin ")?
+            out.extend_from_slice(builtin_name(id))?
+        },
+        .None(why, candidates) => {
+            out.extend_from_slice("none ")?
+            out.extend_from_slice(why_text(why))?
+            for decl in candidates {
+                out.push(b' ')?
+                host.decls.write_path(decl, host.symbols, out)?
+            }
+        },
+    }
+    Ok()
+}
+
+fn why_text(why: Unfound) []u8 {
+    match why {
+        .Missing => "missing",
+        .NotVisible => "not-visible",
+        .Ambiguous => "ambiguous",
+    }
+}
+
+// The name of a built-in row `lookup` gives.
+fn builtin_name(id: BuiltinId) []u8 {
+    let Some(row) = RowId.from_raw(id.raw()) else { return "?" }
+    let at = row.row as usize
+    match row.table {
+        .Variant => *(BUILTIN_VARIANTS.get(at) ?? &"?"),
+        .BuiltinType => if BUILTIN_TYPES.get(at) is Some(t) { t.name } else { "?" },
+        .Builtin | .Intrinsic | .Attribute | .Method => "another table",
+    }
+}
+
+// The words of a question, separated by spaces.
+const Words = struct {
+    rest: []u8,
+
+    fn init(line: []u8) Words { Words { rest: line } }
+
+    fn next(self: &mut Words) ?[]u8 {
+        var start: usize = 0
+        while start < self.rest.len and is_space(self.rest, start) { start += 1 }
+        var end = start
+        while end < self.rest.len and not is_space(self.rest, end) { end += 1 }
+        if end == start { return None }
+        let word = self.rest.slice(start, end) ?? ""
+        self.rest = self.rest.slice(end, self.rest.len) ?? ""
+        Some(word)
+    }
+}
+
+fn is_space(text: []u8, at: usize) bool {
+    if text.get(at) is Some(byte) { *byte == b' ' } else { false }
+}
+
+test "every name fixture renders as its expectation" (env: &Env) {
+    let alloc = env.allocator()
+    var failed: usize = 0
+    var checked: usize = 0
+    for e in FIXTURES.entries() {
+        if not mem.ends_with(e.path, ".src") { continue }
+        checked += 1
+        let name = e.path.slice(0, e.path.len - 4) ?? continue
+        var want_path = List(u8).init(alloc)
+        defer want_path.deinit()
+        want_path.extend_from_slice(name)?
+        want_path.extend_from_slice(".expect")?
+        let want = FIXTURES.get(want_path.as_slice()) ?? ""
+        let got = in_session(alloc, e.bytes, provide, ask)?
+        defer got.deinit()
+        if got.as_slice() != want {
+            failed += 1
+            env.eprintln("=== {}\n{}=== end", name, got.as_slice())
+        }
+    }
+    testing.expect_eq(0usize, failed)?
+    testing.expect(checked >= 3)?
+}

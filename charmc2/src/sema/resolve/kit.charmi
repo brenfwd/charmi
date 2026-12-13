@@ -1,0 +1,213 @@
+// sema.resolve.kit: the sessions the tests of this directory run queries in.
+//
+// Exports (`import sema.resolve.kit.Fixture`): `Fixture`, `Ask`, `indexed_items`,
+// `indexed_module`, `in_session`.  Only tests use it.
+//
+// The inputs and `module_items` are other directories' to compute; here they are stand-ins over
+// the index alone (`indexed_items`, `indexed_module`): a module's top-level entries are its
+// items, and an import's path names a module of the session (`import app.a`), an item of one
+// (`import app.a.Thing`), or a directory (`import app.dir.*`).  That is what `module_items` says
+// for a module without compile-time conditionals or item macros, which is all a fixture writes.
+//
+// A fixture is a text: `== PATH` starts a module (its lines follow), and `-- WORDS` is a question
+// the fixture asks once every module is indexed:
+//
+//     == app.a
+//     pub fn shared() i32 { 1 }
+//     == app.main
+//     import app.a.*
+//     -- lookup app.main shared
+//
+// `in_session` indexes the modules, provides the stand-ins and the given compute functions, and
+// hands each question to a callback on a job that holds a `Db`; the callback's lines, one per
+// question, are the rendering a test compares with its `.expect` file.
+
+import base.decl.DeclId
+import base.decl.Segment
+import base.hash.Fingerprint
+import base.stop.Stop
+import base.sym.Sym
+import index.entry.ImportForm
+import index.entry.PathSeg
+import jobs.pool.Config
+import jobs.pool.Pool
+import sema.queries.host.Host
+import sema.queries.key.DeclKey
+import sema.queries.kit.Parsed
+import sema.queries.kit.Session
+import sema.queries.kit.Source
+import sema.queries.module_index.ModuleIndex
+import sema.queries.module_items.Import
+import sema.queries.module_items.Items
+import sema.queries.module_items.ModuleItems
+import sema.queries.module_items.NamedItem
+import sema.query.db.Db
+import sema.query.decl.Limits
+import sema.query.engine.Engine
+import std.mem
+import std.time
+import types.kit.Kit
+
+/// The modules and questions of a fixture text; the slices are the text's.
+pub const Fixture = struct {
+    pub sources: List(Source),
+    /// The question lines without their `-- `.
+    pub asks: List([]u8),
+
+    /// The fixture `text`, split.
+    pub fn parse(alloc: Allocator, text: []u8) Stop!Fixture {
+        var fixture = Fixture { sources: List(Source).init(alloc), asks: List([]u8).init(alloc) }
+        errdefer fixture.deinit()
+        var module: ?[]u8 = None
+        var start: usize = 0
+        var at: usize = 0
+        while at < text.len {
+            let end = line_end(text, at)
+            let line = text.slice(at, end) ?? ""
+            let next = if end < text.len { end + 1 } else { end }
+            let opens = mem.starts_with(line, "== ")
+            if opens or mem.starts_with(line, "-- ") {
+                fixture.close(module, text.slice(start, at) ?? "")?
+                let rest = line.slice(3, line.len) ?? ""
+                module = None
+                if opens { module = Some(rest) } else { fixture.asks.push(rest)? }
+                start = next
+            }
+            at = next
+        }
+        fixture.close(module, text.slice(start, text.len) ?? "")?
+        Ok(fixture)
+    }
+
+    /// Frees the lists.
+    pub fn deinit(self: Fixture) void {
+        let Fixture { sources, asks } = self
+        sources.deinit()
+        asks.deinit()
+    }
+
+    // Ends the module being read, if one is.
+    fn close(self: &mut Fixture, module: ?[]u8, text: []u8) Stop!void {
+        if module is Some(path) { self.sources.push(Source { module: path, text })? }
+        Ok()
+    }
+}
+
+// The end of the line that starts at `at`: its `\n`, or the end of the text.
+fn line_end(text: []u8, at: usize) usize {
+    var end = at
+    while end < text.len and text.get(end) is Some(byte) and *byte != b'\n' { end += 1 }
+    end
+}
+
+/// What a test does with one question: appends its answer to the rendering.
+pub const Ask = fn(db: &Db(Host), line: []u8, @noescape out: &mut List(u8)) Stop!void
+
+/// The rendering of the fixture `text`: the answer of `ask` to each question, in order, with
+/// `provide` registering the compute functions under test beside the stand-ins.
+pub fn in_session(
+    alloc: Allocator,
+    text: []u8,
+    provide: fn(&mut Engine(Host)) Stop!void,
+    ask: Ask,
+) Stop!List(u8) {
+    defer let fixture = Fixture.parse(alloc, text)?
+    defer let base = Kit.init(alloc)?
+    defer let parsed = Parsed.init(alloc, &base, fixture.sources.as_slice())?
+    defer let session = Session.init(alloc, &base, &parsed)?
+    defer let items = session.items(alloc, &base, &parsed)?
+    let host = session.host(&base, &parsed, &items)
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(1),
+        &base.symbols,
+        &base.cancelled,
+        &clock,
+        None,
+    )?
+    defer var engine = Engine(Host).init(Limits {})?
+    engine.provide(ModuleItems, indexed_items)?
+    engine.provide(ModuleIndex, indexed_module)?
+    provide(&mut engine)?
+    let shared = &engine
+    let host_ref = &host
+    let asks = fixture.asks.as_slice()
+    let rendered = pool.run(List(u8), fn |shared, host_ref, asks, alloc, ask| (job) Stop!List(u8) {
+        let db = Db(Host).init(shared, host_ref, job)?
+        defer db.finish()
+        var out = List(u8).init(alloc)
+        errdefer out.deinit()
+        for line in asks { ask(&db, line, &mut out)? }
+        Ok(out)
+    })?
+    defer rendered.deinit()
+    // A copy: the job's list is tied to the session it was rendered in.
+    Ok(List(u8).from_slice(alloc, rendered.as_slice())?)
+}
+
+/// The stand-in `module_index`: the module's fingerprint, `None` for a declaration that is no
+/// module of the session.
+pub fn indexed_module(db: &Db(Host), key: &DeclKey) Stop!?Fingerprint {
+    Ok(db.host().modules.module_fingerprint(key.id))
+}
+
+/// The stand-in `module_items`: the module's top-level entries and its imports, from its index.
+pub fn indexed_items(db: &Db(Host), key: &DeclKey) Stop!Items {
+    let host = db.host()
+    let Some(index) = host.modules.index_of(key.id) else { return Ok(Items.empty()) }
+    var names = List(NamedItem).init(db.keep())
+    errdefer names.deinit()
+    var unnamed = List(DeclId).init(db.keep())
+    errdefer unnamed.deinit()
+    for entry in index.entries() {
+        if entry.parent is Some(_) or entry.duplicate { continue }
+        let decl = host.decls.intern(host.symbols, Some(key.id), entry.segment)?
+        match entry.segment.kind {
+            .Item => names.push(NamedItem {
+                name: entry.segment.name,
+                decl,
+                kind: entry.kind,
+                vis: entry.vis,
+            })?,
+            .Unnamed => unnamed.push(decl)?,
+            .Package | .Module => {},
+        }
+    }
+    var imports = List(Import).init(db.keep())
+    errdefer imports.deinit()
+    for found in index.imports() {
+        if found.form == ImportForm.Relative { continue }
+        let path = index.import_path(&found)
+        if path.len == 0 { continue }
+        let Some(last) = path.get(path.len - 1) else { continue }
+        let target = import_target(db, path)?
+        let binds: ?Sym = if found.form == ImportForm.Glob {
+            None
+        } else {
+            Some(found.alias ?? last.name)
+        }
+        imports.push(Import { target, binds, vis: .Private })?
+    }
+    Ok(Items { names: names.leak(), unnamed: unnamed.leak(), imports: imports.leak() })
+}
+
+// What an import's path names: a module, the item after a module, or a directory.
+fn import_target(db: &Db(Host), path: []PathSeg) Stop!DeclId {
+    let host = db.host()
+    let Some(first) = path.get(0) else { return Err(.Bug) }
+    var at = host.decls.intern(host.symbols, None, Segment.root(first.name))?
+    for (i, seg) in (path.slice(1, path.len) ?? &[]).enumerate() {
+        let module = host.decls.intern(host.symbols, Some(at), Segment.module(seg.name))?
+        let last = i + 2 == path.len
+        if last and not is_module(db, module)? and is_module(db, at)? {
+            return host.decls.intern(host.symbols, Some(at), Segment.item(seg.name))
+        }
+        at = module
+    }
+    Ok(at)
+}
+
+fn is_module(db: &Db(Host), decl: DeclId) Stop!bool {
+    Ok(*db.get(ModuleIndex, DeclKey.from(decl))? is Some(_))
+}
