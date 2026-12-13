@@ -15,6 +15,7 @@ import jobs.job.Job
 import jobs.job.JobId
 import jobs.jobserver.Jobserver
 import jobs.locals.Locals
+import jobs.locals.SEGMENT
 import jobs.pool.Config
 import jobs.pool.Pool
 import jobs.queues.Queues
@@ -207,6 +208,14 @@ pub(package) const Core = linear struct {
         unsafe { release(r) }
     }
 
+    /// Runs a job taken from a queue for a job that waits on thread `i`, on a fresh stack segment
+    /// (`run_aside`), then drops the queue's reference.
+    pub(package) fn help_with(self: &Self, i: u32, r: usize, permit: bool) void {
+        self.run_aside(i, r, permit)
+        // SAFETY: the queue's reference, owned by the taker.
+        unsafe { release(r) }
+    }
+
     /// Runs the claimed job `r` on thread `i`, then marks it done.  `permit`: the job took a heavy
     /// permit that ends with it.
     pub(package) fn run_here(self: &Self, i: u32, r: usize, permit: bool) void {
@@ -223,6 +232,30 @@ pub(package) const Core = linear struct {
             self.run_body(i, r)
             if heavy { self.locals.mark_heavy(i, false) }
         }
+        self.finish(r, permit)
+    }
+
+    // `run_here` on a fresh stack segment of thread `i`, for a job that waits: never on the
+    // waiter's stack.  A job body run below a waiting one would put every job body of the program
+    // on the stack of every wait (each cycle through a wait counted once), and the stack bound of
+    // a `@recursive` function that waits (the query engine's `descend`) would count all of them
+    // in each of its activations.  On a segment the waiter's stack holds only the switch.  With
+    // no segment to be had the job ends with `OutOfMemory`, unrun.
+    fn run_aside(self: &Self, i: u32, r: usize, permit: bool) void {
+        let Some(fibers) = self.fibers(i) else { return self.refuse(r, permit) }
+        let core = self
+        match fibers.spawn(SEGMENT, fn |core, i, r, permit| () void {
+            core.run_here(i, r, permit)
+        }) {
+            Ok(h) => h.join(),
+            Err(_) => self.refuse(r, permit),
+        }
+    }
+
+    // Ends the claimed job `r` unrun, out of memory.
+    fn refuse(self: &Self, r: usize, permit: bool) void {
+        // SAFETY: the claimer writes the outcome.
+        unsafe { (*record_mut(r)).outcome = Some(.OutOfMemory) }
         self.finish(r, permit)
     }
 
@@ -322,13 +355,13 @@ pub(package) const Core = linear struct {
             // SAFETY: the caller holds `target`.
             if unsafe { record_at(target) }.state.load(.SeqCst) == DONE { return .Done }
             if self.queues.claim_inline(target, self.locals.heavy_inherited(i)) is Some(permit) {
-                self.run_here(i, target, permit)
+                self.run_aside(i, target, permit)
                 continue
             }
             // SAFETY: as above.
             let root = unsafe { help_root(target) }
             if self.take_descendant(i, root) is Some((r, permit)) {
-                self.run_taken(i, r, permit)
+                self.help_with(i, r, permit)
                 continue
             }
             match self.sleep_on(i, target, alloc) {
@@ -444,7 +477,7 @@ pub(package) const Core = linear struct {
         // SAFETY: the caller holds `r`.
         if not self.queues.push(i, r, unsafe { record_at(r) }.class) {
             // SAFETY: the entry was not queued: its reference is dropped after the run.
-            if self.queues.claim(r) { self.run_taken(i, r, false) } else { unsafe { release(r) } }
+            if self.queues.claim(r) { self.help_with(i, r, false) } else { unsafe { release(r) } }
             return
         }
         if not self.slots.maybe_free() { return }
