@@ -199,7 +199,331 @@
 // solve is O((d + 2) * (I + E) * n) (`flow`'s bound), the conflict pass O(I * n * depth of a
 // place), the memory B facts of at most n pairs: linear in instructions times live loans.
 
+import analysis.borrow.alive.Reservations
+import analysis.borrow.check.Found
+import analysis.borrow.check.Point
+import analysis.borrow.check.Scope
+import analysis.borrow.check.broke
+import analysis.borrow.check.check_inst
+import analysis.borrow.check.check_term
+import analysis.borrow.env.BorrowEnv
+import analysis.borrow.env.Promise
+import analysis.borrow.fact.Fact
+import analysis.borrow.holds.Holds
+import analysis.borrow.holds.Setup
+import analysis.borrow.report.Reporter
+import analysis.borrow.summary.Reach
+import analysis.borrow.summary.Summary
+import analysis.flow.flow.FnFlow
+import analysis.flow.live.LiveLocals
+import analysis.flow.live.LiveProblem
+import analysis.flow.solution.Cursor
+import analysis.flow.solution.Solution
+import analysis.flow.solve.solve
+import base.bitset.BitSet
+import base.ctx.Ctx
 import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.InstId
+import cir.ids.PlaceId
+import cir.types.Types
+import diag.buf.Buf
 
-/// Placeholder until the design is confirmed.
-pub fn check_function() Stop!void { Ok() }
+/// What the borrow analysis of one function gives besides its diagnostics.
+pub const Checked = linear struct {
+    /// What a call of the function does with its arguments' borrows.
+    pub summary: Summary,
+
+    /// Frees the summary.
+    pub fn deinit(self: Checked) void {
+        let Checked { summary } = self
+        summary.deinit()
+    }
+}
+
+/// Checks that no reference of `function` outlives or conflicts with what it borrows, reports
+/// into `out`, and computes the function's summary from the summaries `env` gives for its
+/// callees.  The summary is in the job's memory.
+pub fn check_function(
+    comptime E: BorrowEnv,
+    ctx: &Ctx,
+    function: &Function,
+    flow: &FnFlow,
+    types: &Types,
+    env: &E,
+    out: &mut Buf,
+) Stop!Checked {
+    defer var setup = Setup.build(ctx, function, types)?
+    defer var reservations = Reservations.build(ctx.alloc(), function, &setup.loans)?
+    // The promises stay in the job's memory: diagnostics are built from them.
+    var promise_list = List(Promise).init(ctx.alloc())
+    let asked = env.promises(function.name, &mut promise_list)
+    let promises = promise_list.leak()
+    asked?
+    defer var uses = Uses.of(ctx.alloc(), function)?
+    let scope = Scope {
+        ctx,
+        function,
+        types,
+        setup: &setup,
+        reservations: &reservations,
+        last_use: uses.last.as_slice(),
+        has_dead: &uses.dead,
+        function_name: env.fn_name(function.name),
+    }
+    var reporter = Reporter.init(ctx, function, types, out)
+    var found = Found.init(
+        ctx.alloc(),
+        setup.loans.len(),
+        function.locals().len as usize,
+        function.params().len as usize,
+    )?
+    let walked = walk(E, &scope, &mut reporter, &mut found, promises, flow, env)
+    var summary = found.into_summary()
+    if walked is Err(e) {
+        summary.deinit()
+        return Err(e)
+    }
+    for promise in promises {
+        if promise.escapes {
+            summary.by_type(promise.param as usize)
+        } else {
+            summary.pin_nothing(promise.param as usize)
+        }
+    }
+    Ok(Checked { summary })
+}
+
+// Solves the problem, then checks every reachable block in reverse post-order and the escapes
+// the solve found.
+fn walk(
+    comptime E: BorrowEnv,
+    scope: &Scope,
+    reporter: &mut Reporter,
+    found: &mut Found,
+    promises: []Promise,
+    flow: &FnFlow,
+    env: &E,
+) Stop!void {
+    var problem = Holds(E).init(scope.ctx, scope.function, scope.types, env, scope.setup)?
+    var solution = match solve(
+        Fact,
+        Holds(E),
+        &mut problem,
+        .Forward,
+        scope.function,
+        flow,
+        scope.ctx,
+    ) {
+        Ok(solution) => solution,
+        Err(e) => {
+            problem.deinit()
+            return Err(e)
+        },
+    }
+    var walked: Stop!void = Ok()
+    for index in 0..flow.graph().reachable_count() {
+        let block = flow.graph().rpo(index) ?? continue
+        walked = walk_block(
+            E,
+            scope,
+            reporter,
+            found,
+            promises,
+            flow,
+            &solution,
+            &mut problem,
+            block,
+        )
+        if walked is Err(_) { break }
+    }
+    solution.deinit(Holds(E), &mut problem)
+    if walked is Ok(_) { escapes(E, scope, reporter, found, promises, &problem) }
+    problem.deinit()
+    walked
+}
+
+// The parameter loans a raw pointer let escape: kept and returned (4.4), and `B0103` where a
+// promised one escaped.
+fn escapes(
+    comptime E: BorrowEnv,
+    scope: &Scope,
+    reporter: &mut Reporter,
+    found: &mut Found,
+    promises: []Promise,
+    problem: &Holds(E),
+) void {
+    let loans = &scope.setup.loans
+    for index in 0..scope.function.params().len as usize {
+        let own = loans.own(index) ?? continue
+        let deep = loans.deep(index) ?? continue
+        let reach = Reach {
+            own: problem.escaped.contains(own.raw() as usize),
+            deep: problem.escaped.contains(deep.raw() as usize),
+        }
+        if reach.is_none() { continue }
+        _ = found.summary_mut().returns(index, reach)
+        _ = found.summary_mut().keeps(index, reach)
+        for promise in promises {
+            if promise.param as usize != index or promise.escapes { continue }
+            if found.broken.contains(index) { continue }
+            let first = if reach.own { own } else { deep }
+            let at = *(problem.escape_at.get(first.raw() as usize) ?? continue)
+            let pos = if at is Some(id) { reporter.inst_pos(id) } else { reporter.pos(None) }
+            broke(scope, reporter, found, &promise, pos, false)
+        }
+    }
+}
+
+// Checks one block: each instruction with the facts and live locals around it, then its
+// terminator.
+fn walk_block(
+    comptime E: BorrowEnv,
+    scope: &Scope,
+    reporter: &mut Reporter,
+    found: &mut Found,
+    promises: []Promise,
+    flow: &FnFlow,
+    solution: &Solution(Fact),
+    problem: &mut Holds(E),
+    block: BlockId,
+) Stop!void {
+    let alloc = scope.ctx.alloc()
+    defer var insts = List(InstId).init(alloc)
+    for id in scope.function.block_insts(block).iter() { insts.push(id)? }
+    defer var lives = Lives.of(alloc, scope.function, flow, block, insts.as_slice())?
+    var cursor = Cursor(Fact, Holds(E)).init(solution, scope.function, problem, block)?
+    defer cursor.deinit()
+    for (k, id) in insts.as_slice().enumerate() {
+        defer var before = cursor.before(id)?.clone(alloc)?
+        defer var after = cursor.after(id)?.clone(alloc)?
+        let point = Point {
+            before: &before,
+            after: &after,
+            live_before: lives.at(k)
+                ?? return Err(scope.ctx.bug("borrow: a point outside its block")),
+            live_after: lives.at(k + 1)
+                ?? return Err(scope.ctx.bug("borrow: a point outside its block")),
+        }
+        check_inst(scope, reporter, found, promises, id, &point)?
+    }
+    defer var last = cursor.before_terminator()?.clone(alloc)?
+    let live = lives.at(insts.len())
+        ?? return Err(scope.ctx.bug("borrow: a point outside its block"))
+    check_term(scope, reporter, found, promises, block, &last, live)
+}
+
+// The live locals at each point of one block: before each instruction, before the terminator,
+// and after it.
+const Lives = linear struct {
+    sets: List(BitSet),
+
+    fn of(
+        alloc: Allocator,
+        function: &Function,
+        flow: &FnFlow,
+        block: BlockId,
+        insts: []InstId,
+    ) Stop!Lives {
+        var lives = Lives { sets: List(BitSet).init(alloc) }
+        errdefer lives.deinit()
+        var problem = LiveProblem.init(
+            alloc,
+            LiveLocals.init(alloc, flow.paths(), function),
+            function,
+            flow.paths(),
+        )
+        defer _ = problem.into_client()
+        var cursor = Cursor(BitSet, LiveProblem).init(
+            flow.live().solution(),
+            function,
+            &mut problem,
+            block,
+        )?
+        defer cursor.deinit()
+        // Collected last to first, then reversed.
+        lives.push(cursor.after_terminator()?.clone(alloc)?)?
+        lives.push(cursor.before_terminator()?.clone(alloc)?)?
+        var k = insts.len
+        while k > 0 {
+            k -= 1
+            let id = *(insts.get(k) ?? break)
+            lives.push(cursor.before(id)?.clone(alloc)?)?
+        }
+        lives.sets.reverse()
+        Ok(lives)
+    }
+
+    fn deinit(self: Lives) void {
+        let Lives { sets } = self
+        sets.drain_into(fn (set: BitSet) void { set.deinit() })
+    }
+
+    fn push(self: &mut Lives, set: BitSet) Stop!void {
+        if self.sets.try_push(set) is Err((e, back)) {
+            back.deinit()
+            return Err(e)
+        }
+        Ok()
+    }
+
+    // The live locals at point `k`: before instruction `k`, or before the terminator when `k`
+    // is the number of instructions.
+    fn at(self: &Lives, k: usize) ?&BitSet { self.sets.get(k) }
+}
+
+// What the messages need to know about every local's uses.
+const Uses = linear struct {
+    /// Per local: the start of the last instruction or terminator that uses it.
+    last: List(u32),
+    /// Per local: it has a `StorageDead`.
+    dead: BitSet,
+
+    fn of(alloc: Allocator, function: &Function) Stop!Uses {
+        let count = function.locals().len as usize
+        var uses = Uses { last: List(u32).init(alloc), dead: BitSet.init(alloc, count)? }
+        errdefer uses.deinit()
+        uses.last.push_n(count, 0)?
+        defer var places = List(PlaceId).init(alloc)
+        for id in function.insts().iter() {
+            let inst = function.inst(id)
+            if inst is .StorageDead(local) { _ = uses.dead.insert(local.raw() as usize) }
+            places.clear()
+            inst.places(&mut places)?
+            let start = if function.inst_span(id) is Some(span) {
+                function.span(span).lo
+            } else {
+                0
+            }
+            for place in places.as_slice() {
+                let view = function.place(place)
+                if inst.dst() == Some(place) and view.path.len == 0 { continue }
+                uses.note(view.local.raw() as usize, start)
+            }
+        }
+        for block in function.blocks().iter() {
+            places.clear()
+            function.terminator(block).places(&mut places)?
+            let start = if function.term_span(block) is Some(span) {
+                function.span(span).lo
+            } else {
+                0
+            }
+            for place in places.as_slice() {
+                uses.note(function.place(place).local.raw() as usize, start)
+            }
+        }
+        Ok(uses)
+    }
+
+    fn deinit(self: Uses) void {
+        let Uses { last, dead } = self
+        last.deinit()
+        dead.deinit()
+    }
+
+    fn note(self: &mut Uses, local: usize, start: u32) void {
+        if self.last.get_mut(local) is Some(slot) and *slot < start { *slot = start }
+    }
+}

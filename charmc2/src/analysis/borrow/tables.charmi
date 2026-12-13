@@ -1,0 +1,181 @@
+// analysis.borrow.tables: reading the fact: what a place holds, what lies behind a loan, where a
+// store through a pointer lands.
+//
+// Exports, each imported by name (`import analysis.borrow.tables.Tables`): `Tables`, `Loanset`.
+//
+// The definitions are those of the module doc comment of `analysis.borrow.borrow` ("Holders and
+// the fact").  A set of loans is a `List(LoanId)`; `normalize` sorts it and drops repeats.
+
+import analysis.borrow.fact.Fact
+import analysis.borrow.fact.Holders
+import analysis.borrow.loans.LoanId
+import analysis.borrow.loans.Loans
+import analysis.borrow.loans.Places
+import base.bitset.BitSet
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.PlaceId
+import cir.inst.Operand
+
+/// A set of loans.
+pub const Loanset = List(LoanId)
+
+/// Sorts `set` and drops repeats.
+pub fn normalize(set: &mut Loanset) void {
+    set.sort_unstable_with(fn (a, b) { a.raw() < b.raw() })
+    set.dedup()
+}
+
+/// The tables of one function that reading a fact needs.
+pub const Tables = struct {
+    /// The job's memory, for scratch sets.
+    pub alloc: Allocator,
+    pub function: &Function,
+    pub places: &Places,
+    pub loans: &Loans,
+    pub holders: Holders,
+    /// Per place: its type can carry a borrow.
+    pub carrying: &BitSet,
+
+    /// True when the value at `place` can hold a borrow.
+    pub fn carries(self: &Tables, place: PlaceId) bool {
+        self.carrying.contains(place.raw() as usize)
+    }
+
+    /// What reading `place` yields: nothing when its type carries no borrow; what its local
+    /// holds when the path goes through no pointer; else what lies deep behind the local, and
+    /// the made-up loan when the path goes through a raw pointer.
+    pub fn value(self: &Tables, fact: &Fact, place: PlaceId, out: &mut Loanset) Stop!void {
+        if not self.carries(place) { return Ok() }
+        let local = self.function.place(place).local
+        if self.places.pointers(place) == 0 {
+            fact.held(self.holders.local(local), out)?
+        } else {
+            defer var start = Loanset.init(self.alloc)
+            fact.held(self.holders.local(local), &mut start)?
+            self.deep(fact, start.as_slice(), out)?
+        }
+        if self.places.through_raw(place) { out.push(self.loans.made_up())? }
+        normalize(out)
+        Ok()
+    }
+
+    /// What reading `operand` yields.
+    pub fn operand(self: &Tables, fact: &Fact, operand: &Operand, out: &mut Loanset) Stop!void {
+        if operand.place() is Some(place) { self.value(fact, place, out)? }
+        Ok()
+    }
+
+    /// The loans of every reference the path of `place` dereferences: a reborrow keeps them;
+    /// the made-up loan for a raw pointer on the way.
+    pub fn through(self: &Tables, fact: &Fact, place: PlaceId, out: &mut Loanset) Stop!void {
+        let count = self.places.pointers(place)
+        if count == 0 { return Ok() }
+        let local = self.function.place(place).local
+        fact.held(self.holders.local(local), out)?
+        if count > 1 {
+            defer var start = Loanset.from_slice(self.alloc, out.as_slice())?
+            self.deep(fact, start.as_slice(), out)?
+        }
+        if self.places.through_raw(place) { out.push(self.loans.made_up())? }
+        normalize(out)
+        Ok()
+    }
+
+    /// What lies behind the loans `start`, at any depth: the contents of each, then of theirs.
+    pub fn deep(self: &Tables, fact: &Fact, start: []LoanId, out: &mut Loanset) Stop!void {
+        defer var seen = BitSet.init(self.alloc, self.loans.len())?
+        defer var work = Loanset.from_slice(self.alloc, start)?
+        defer var found = out.init_like()
+        while work.pop() is Some(loan) {
+            found.clear()
+            self.contents(fact, loan, &mut found)?
+            for inner in found.as_slice() {
+                if seen.insert(inner.raw() as usize) {
+                    out.push(inner)?
+                    work.push(inner)?
+                }
+            }
+        }
+        normalize(out)
+        Ok()
+    }
+
+    /// What the memory a loan refers to holds, one level down: for a loan of a local's memory,
+    /// what that local holds; for a parameter's loan, its `Deep` loan and what is stored behind
+    /// it; for the made-up loan, itself.
+    pub fn contents(self: &Tables, fact: &Fact, loan: LoanId, out: &mut Loanset) Stop!void {
+        let found = self.loans.get(loan)
+        match found.source {
+            .Borrow(_) => {
+                let place = found.place ?? return Ok()
+                fact.held(self.holders.local(self.function.place(place).local), out)?
+            },
+            .Own(index) | .Deep(index) => {
+                if self.loans.deep(index as usize) is Some(deep) { out.push(deep)? }
+                fact.held(self.holders.behind(index), out)?
+            },
+            .MadeUp => out.push(loan)?,
+        }
+        Ok()
+    }
+
+    /// The holders whose memory a store through the loans `from` reaches, appended to `out`;
+    /// true when a store reaches memory through the made-up loan (a raw pointer's target).
+    pub fn targets(self: &Tables, fact: &Fact, from: []LoanId, out: &mut List(u32)) Stop!bool {
+        var raw = false
+        defer var seen = BitSet.init(self.alloc, self.loans.len())?
+        defer var work = Loanset.from_slice(self.alloc, from)?
+        defer var inner = Loanset.init(self.alloc)
+        while work.pop() is Some(loan) {
+            if not seen.insert(loan.raw() as usize) { continue }
+            let found = self.loans.get(loan)
+            match found.source {
+                .Borrow(_) => {
+                    let place = found.place ?? continue
+                    let local = self.holders.local(self.function.place(place).local)
+                    if not found.through and self.places.is_own(place) {
+                        push_once(out, local)?
+                    } else {
+                        // Memory behind a pointer the local holds: where its loans lead.
+                        inner.clear()
+                        fact.held(local, &mut inner)?
+                        work.extend_from_slice(inner.as_slice())?
+                    }
+                },
+                .Own(index) | .Deep(index) => push_once(out, self.holders.behind(index))?,
+                .MadeUp => { raw = true },
+            }
+        }
+        Ok(raw)
+    }
+
+    /// The targets of a store into `place` when its path goes through a pointer.
+    pub fn place_targets(
+        self: &Tables,
+        fact: &Fact,
+        place: PlaceId,
+        out: &mut List(u32),
+    ) Stop!bool {
+        defer var from = Loanset.init(self.alloc)
+        let local = self.function.place(place).local
+        fact.held(self.holders.local(local), &mut from)?
+        if self.places.pointers(place) > 1 {
+            defer var start = Loanset.from_slice(self.alloc, from.as_slice())?
+            self.deep(fact, start.as_slice(), &mut from)?
+        }
+        let raw = self.targets(fact, from.as_slice(), out)?
+        Ok(raw or self.places.through_raw(place))
+    }
+
+    /// The parameter loans among `set`.
+    pub fn param_loans(self: &Tables, set: []LoanId, out: &mut Loanset) Stop!void {
+        for loan in set { if self.loans.param_of(loan) is Some(_) { out.push(loan)? } }
+        Ok()
+    }
+}
+
+fn push_once(out: &mut List(u32), holder: u32) Stop!void {
+    if not out.contains(&holder) { out.push(holder)? }
+    Ok()
+}

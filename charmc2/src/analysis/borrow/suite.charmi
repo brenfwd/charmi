@@ -1,0 +1,421 @@
+// analysis.borrow.suite: the fixture tests of this directory.
+//
+// Exports: nothing; the module is its tests.
+//
+// Each fixture is CIR text whose functions are preceded by `// expect` lines: one per diagnostic
+// (`// expect CODE @lo..hi message`) and, when the test fixes it, the summary
+// (`// expect summary TEXT`, the text form of `analysis.borrow.summary`).  The functions of a
+// fixture are first summarized together to a fixed point, as one call-graph component, then each
+// is analyzed once more and what it reports is compared with its expectations (sorted, so that
+// the test does not fix an order the specification leaves open).
+//
+// The environment of a fixture: a function the text defines has the summary its analysis found;
+// a `declare fn` has none (the type-based rule).  A call through a view takes the join of the
+// summaries of the functions the text's `vtable` items give for that member, or the type-based
+// rule when the fixture says `// modular`.  Directives:
+//
+//     // noescape @t::f N [VIA]     parameter N of `f` is promised `@noescape` (by VIA, e.g.
+//                                   "implements `Sink.put`", when given)
+//     // escapes @t::f N            parameter N of `f` is declared `@escapes`
+//     // name @t::f TEXT            messages name `f` as TEXT (else the last part of its path)
+
+import analysis.borrow.borrow.check_function
+import analysis.borrow.env.Promise
+import analysis.borrow.shapes
+import analysis.borrow.summary.Summary
+import analysis.flow.flow.FnFlow
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.parse.Parsed
+import cir.parse.parse
+import cir.types.Types
+import diag.buf.Buf
+import diag.diagnostic.message_of
+import std.mem
+import std.str
+import std.testing
+import types.facts.Nominals
+import types.key.TypeId
+import types.key.ValueId
+import types.kit.Kit
+import types.text.Printer
+
+const RULES: []u8 = @embed_file("fixtures/rules.cir")
+const CALLS: []u8 = @embed_file("fixtures/calls.cir")
+
+const EXPECT: []u8 = "// expect "
+const SUMMARY: []u8 = "summary "
+
+// The summary of one member of an interface, as a call through a view sees it.
+const Member = struct {
+    iface: TypeId,
+    slot: u32,
+    index: usize,
+}
+
+/// The environment of a fixture.
+const FixtureEnv = linear struct {
+    text: []u8,
+    functions: List(ValueId),
+    names: List([]u8),
+    summaries: List(Summary),
+    members: List(Member),
+    member_summaries: List(Summary),
+    modular: bool,
+
+    /// The `BorrowEnv` member `summary`.
+    pub fn summary(self: &FixtureEnv, callee: ValueId) ?&Summary {
+        let at = self.functions.position(fn |callee| (f: &ValueId) bool { *f == callee })
+            ?? return None
+        self.summaries.get(at)
+    }
+
+    /// The `BorrowEnv` member `member`.
+    pub fn member(self: &FixtureEnv, iface: TypeId, slot: u32) ?&Summary {
+        if self.modular { return None }
+        for entry in self.members.as_slice() {
+            if entry.iface == iface and entry.slot == slot {
+                return self.member_summaries.get(entry.index)
+            }
+        }
+        None
+    }
+
+    /// The `BorrowEnv` member `fits`.
+    pub fn fits(
+        self: &FixtureEnv,
+        ctx: &Ctx,
+        types: &Types,
+        holder: TypeId,
+        arg: TypeId,
+    ) Stop!bool {
+        shapes.fits(ctx, types, ctx.alloc(), holder, arg)
+    }
+
+    /// The `BorrowEnv` member `promises`: the `noescape` and `escapes` directives.
+    pub fn promises(self: &FixtureEnv, function: ValueId, out: &mut List(Promise)) Stop!void {
+        let name = self.full_name(function) ?? return Ok()
+        for line in str.split(self.text, b'\n') {
+            let escapes = begins(line, "// escapes ")
+            if not escapes and not begins(line, "// noescape ") { continue }
+            let rest = after_word(line, 2)
+            if not begins(rest, name) or not begins(rest.slice(name.len, rest.len) ?? "", " ") {
+                continue
+            }
+            let tail = rest.slice(name.len + 1, rest.len) ?? continue
+            let digits = before_space(tail)
+            let param = parse_u32(digits) ?? continue
+            let via_text = tail.slice(digits.len + 1, tail.len) ?? ""
+            let via: ?[]u8 = if via_text.len > 0 { Some(via_text) } else { None }
+            out.push(Promise { param, escapes, via })?
+        }
+        Ok()
+    }
+
+    /// The `BorrowEnv` member `fn_name`.
+    pub fn fn_name(self: &FixtureEnv, function: ValueId) []u8 {
+        let full = self.full_name(function) ?? return "?"
+        for line in str.split(self.text, b'\n') {
+            if not begins(line, "// name ") { continue }
+            let rest = after_word(line, 2)
+            if begins(rest, full) and begins(rest.slice(full.len, rest.len) ?? "", " ") {
+                return rest.slice(full.len + 1, rest.len) ?? full
+            }
+        }
+        let last = mem.last_index_of_slice(u8, full, "::") ?? return full
+        full.slice(last + 2, full.len) ?? full
+    }
+
+    // `@t::f` for a function of the text.
+    fn full_name(self: &FixtureEnv, function: ValueId) ?[]u8 {
+        let at = self.functions.position(fn |function| (f: &ValueId) bool { *f == function })
+            ?? return None
+        Some(*(self.names.get(at) ?? return None))
+    }
+
+    fn deinit(self: FixtureEnv) void {
+        let FixtureEnv {
+            text: _,
+            functions,
+            names,
+            summaries,
+            members,
+            member_summaries,
+            modular: _,
+        } = self
+        functions.deinit()
+        names.deinit()
+        summaries.drain_into(fn (s: Summary) void { s.deinit() })
+        members.deinit()
+        member_summaries.drain_into(fn (s: Summary) void { s.deinit() })
+    }
+}
+
+// Appends `summary`, or frees it when the list cannot grow.
+fn push_summary(list: &mut List(Summary), summary: Summary) !void {
+    if list.try_push(summary) is Err((e, back)) {
+        back.deinit()
+        return Err(e)
+    }
+    Ok()
+}
+
+fn begins(line: []u8, prefix: []u8) bool { line.slice(0, prefix.len) == Some(prefix) }
+
+// What follows the first `words` space-separated words of `line`.
+fn after_word(line: []u8, words: usize) []u8 {
+    var rest = line
+    for _ in 0..words {
+        let space = mem.index_of_slice(u8, rest, " ") ?? return ""
+        rest = rest.slice(space + 1, rest.len) ?? ""
+    }
+    rest
+}
+
+fn before_space(text: []u8) []u8 {
+    let space = mem.index_of_slice(u8, text, " ") ?? return text
+    text.slice(0, space) ?? text
+}
+
+fn parse_u32(text: []u8) ?u32 {
+    if text.len == 0 { return None }
+    var n: u32 = 0
+    for c in text {
+        if c < b'0' or c > b'9' { return None }
+        n = n *% 10 +% (c - b'0') as u32
+    }
+    Some(n)
+}
+
+// The environment of `text`, whose program is `parsed`: every defined function with an empty
+// summary.
+fn env_of(ctx: &Ctx, kit: &Kit, parsed: &Parsed, text: []u8) !FixtureEnv {
+    var env = FixtureEnv {
+        text,
+        functions: List(ValueId).init(ctx.alloc()),
+        names: List([]u8).init(ctx.alloc()),
+        summaries: List(Summary).init(ctx.alloc()),
+        members: List(Member).init(ctx.alloc()),
+        member_summaries: List(Summary).init(ctx.alloc()),
+        modular: mem.index_of_slice(u8, text, "\n// modular\n") is Some(_),
+    }
+    errdefer env.deinit()
+    let printer = Printer.init(ctx, &kit.pool, &kit.decls)
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? continue
+        defer var written = List(u8).init(ctx.alloc())
+        printer.write_value(&mut written, function.name)?
+        let printed = written.as_slice()
+        // The value prints as `fn t::f: fn(..) ..`: the name is between the keyword and the type.
+        let named = printed.slice(0, mem.index_of_slice(u8, printed, ": ") ?? printed.len)
+            ?? printed
+        let full = if begins(named, "fn ") { named.slice(3, named.len) ?? named } else { named }
+        env.functions.push(function.name)?
+        env.names.push(message_of(ctx.alloc(), fmt("@{}", full).to_string(ctx.alloc())))?
+        push_summary(
+            &mut env.summaries,
+            Summary.init(ctx.alloc(), function.params().len as usize)?,
+        )?
+    }
+    for index in 0..parsed.program.vtable_count() {
+        let table = parsed.program.vtable(index) ?? continue
+        for (slot, method) in table.methods.enumerate() {
+            add_member(&mut env, ctx, table.iface, slot.truncate(u32), method)?
+        }
+    }
+    Ok(env)
+}
+
+// Records that `method` implements member `slot` of `iface`.
+fn add_member(env: &mut FixtureEnv, ctx: &Ctx, iface: TypeId, slot: u32, method: ValueId) !void {
+    for entry in env.members.as_slice() {
+        if entry.iface == iface and entry.slot == slot { return Ok() }
+    }
+    env.members.push(Member { iface, slot, index: env.member_summaries.len() })?
+    push_summary(&mut env.member_summaries, Summary.init(ctx.alloc(), 0)?)?
+    _ = method
+    Ok()
+}
+
+// The joins of the implementations of each member, from the current summaries.
+fn join_members(env: &mut FixtureEnv, ctx: &Ctx, parsed: &Parsed) !bool {
+    var changed = false
+    for index in 0..parsed.program.vtable_count() {
+        let table = parsed.program.vtable(index) ?? continue
+        for (slot, method) in table.methods.enumerate() {
+            let at = env.functions.position(fn |method| (f: &ValueId) bool { *f == method })
+                ?? continue
+            let found = env.summaries.get(at) ?? continue
+            var copy = found.clone(ctx.alloc())?
+            defer copy.deinit()
+            for entry in env.members.as_slice() {
+                if entry.iface != table.iface or entry.slot != slot.truncate(u32) { continue }
+                let joined = env.member_summaries.get_mut(entry.index) ?? continue
+                if joined.join(&copy)? { changed = true }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+// The `// expect` lines before each `fn` line of `text`, per function, without the prefix.
+fn expectations(alloc: Allocator, text: []u8) ![][][]u8 {
+    var all = List([][]u8).init(alloc)
+    errdefer all.deinit()
+    defer var pending = List([]u8).init(alloc)
+    for line in str.split(text, b'\n') {
+        if begins(line, EXPECT) {
+            pending.push(line.slice(EXPECT.len, line.len) ?? "")?
+        } else if begins(line, "fn @") {
+            var group = List([]u8).init(alloc)
+            errdefer group.deinit()
+            group.extend_from_slice(pending.as_slice())?
+            pending.clear()
+            all.push(group.leak())?
+        }
+    }
+    Ok(all.leak())
+}
+
+// Analyzes every function once in a job of its own and stores its summary in `env`; true when
+// some summary grew.
+fn summarize(kit: &Kit, parsed: &Parsed, types: &Types, env: &mut FixtureEnv) !bool {
+    var changed = false
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? continue
+        let job = kit.ctx()
+        defer _ = job.finish()
+        // The summary is copied out before `env` changes: the result of a call is taken to hold
+        // what its reference arguments hold.
+        defer var fresh = Summary.init(job.alloc(), 0)?
+        {
+            defer var flow = FnFlow.build(&job, function, types)?
+            defer var buf = Buf.for_file(job.alloc())
+            defer var checked = check_function(
+                FixtureEnv,
+                &job,
+                function,
+                &flow,
+                types,
+                env,
+                &mut buf,
+            )?
+            _ = fresh.join(&checked.summary)?
+        }
+        let mine = env.summaries.get_mut(index) ?? continue
+        if mine.join(&fresh)? { changed = true }
+    }
+    let job = kit.ctx()
+    defer _ = job.finish()
+    if join_members(env, &job, parsed)? { changed = true }
+    Ok(changed)
+}
+
+// What the analysis of `function` reports, in the form of the `// expect` lines.
+fn analyzed(
+    job: &Ctx,
+    function: &Function,
+    types: &Types,
+    env: &FixtureEnv,
+    with_summary: bool,
+    out: &mut List(u8),
+) !void {
+    defer var flow = FnFlow.build(job, function, types)?
+    defer var buf = Buf.for_file(job.alloc())
+    defer var checked = check_function(FixtureEnv, job, function, &flow, types, env, &mut buf)?
+    for d in buf.as_slice() {
+        var lo: u32 = 0
+        var hi: u32 = 0
+        if d.primary is Some(primary) and primary.at is .Rel(offsets) {
+            lo = offsets.lo
+            hi = offsets.hi
+        }
+        let line = fmt("{} @{}..{} {}\n", d.code.text(), lo, hi, d.message)
+        out.extend_from_slice(message_of(job.alloc(), line.to_string(job.alloc())))?
+    }
+    if with_summary {
+        out.extend_from_slice(SUMMARY)?
+        checked.summary.write(out)?
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+// Runs every function of the fixture `text` and compares with its expectations.
+fn run_fixture(alloc: Allocator, text: []u8) !void {
+    defer var kit = Kit.init(alloc)?
+    let ctx = kit.ctx()
+    defer _ = ctx.finish()
+    defer var parsed = read(&ctx, &kit, text)?
+    let types = Types { pool: &kit.pool, decls: &kit.decls, facts: dyn Nominals(&parsed.defs) }
+    defer var env = env_of(&ctx, &kit, &parsed, text)?
+    var rounds: usize = 0
+    while summarize(&kit, &parsed, &types, &mut env)? {
+        rounds += 1
+        if rounds > 64 { return Err(error.NoFixedPoint) }
+    }
+    let expected = expectations(ctx.alloc(), text)?
+    testing.expect_eq(expected.len, parsed.program.function_count())?
+    for index in 0..parsed.program.function_count() {
+        let function = parsed.program.function(index) ?? return Err(error.NoFunction)
+        let wanted = *(expected.get(index) ?? return Err(error.NoFunction))
+        compare(&kit, function, &types, &env, index, wanted)?
+    }
+}
+
+// Analyzes function `index` in a job of its own and compares what it reports with `wanted`.
+fn compare(
+    kit: &Kit,
+    function: &Function,
+    types: &Types,
+    env: &FixtureEnv,
+    index: usize,
+    wanted: [][]u8,
+) !void {
+    var with_summary = false
+    for line in wanted { if begins(line, SUMMARY) { with_summary = true } }
+    let job = kit.ctx()
+    defer _ = job.finish()
+    defer var report = List(u8).init(job.alloc())
+    analyzed(&job, function, types, env, with_summary, &mut report)?
+    defer var found = List([]u8).init(job.alloc())
+    for line in str.split(report.as_slice(), b'\n') { if line.len > 0 { found.push(line)? } }
+    defer var sorted = List([]u8).init(job.alloc())
+    sorted.extend_from_slice(wanted)?
+    found.sort_with(fn (a, b) { *a < *b })?
+    sorted.sort_with(fn (a, b) { *a < *b })?
+    testing.expect_eq(
+        []u8,
+        joined(job.alloc(), index, &sorted)?,
+        joined(job.alloc(), index, &found)?,
+    )?
+}
+
+// The lines of function `index`, one text.
+fn joined(alloc: Allocator, index: usize, lines: &List([]u8)) ![]u8 {
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice(message_of(alloc, fmt("function {}:\n", index).to_string(alloc)))?
+    for line in lines.as_slice() {
+        text.extend_from_slice(line)?
+        text.push(b'\n')?
+    }
+    Ok(text.leak())
+}
+
+fn read(ctx: &Ctx, kit: &Kit, text: []u8) !Parsed {
+    match parse(ctx, &kit.pool, &kit.decls, text) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => {
+            if e is .Syntax(syntax) { testing.expect_eq([]u8, "no refusal", syntax.what())? }
+            Err(error.Refused)
+        },
+    }
+}
+
+test "the rules of 4.4, function by function" (alloc: Allocator) { run_fixture(alloc, RULES)? }
+
+test "calls, summaries and promises of 4.4, function by function" (alloc: Allocator) {
+    run_fixture(alloc, CALLS)?
+}

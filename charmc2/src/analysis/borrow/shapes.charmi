@@ -1,0 +1,313 @@
+// analysis.borrow.shapes: what a type can hold of borrows, and the type-based rule of 4.4.
+//
+// Exports, each imported by name (`import analysis.borrow.shapes.Shapes`): `Shapes`, `Part`,
+// `parts`, `fits`.
+//
+// A type is seen as its parts (`parts`): what it holds by value, what its references, slices and
+// views point at, and its raw pointers.  A standard-library type marked `OWNS_POINTEE` (7.4)
+// holds what its raw pointer points to as if inline: a `List(&T)` carries the borrows of its
+// elements, and a `List(u8)` carries none.
+//
+// `carries(ty)`: a value of `ty` can hold a borrow: some part reachable by value is a reference,
+// a slice, a view or a raw pointer.
+//
+// `fits(H, A)`, the type-based rule (4.4 "a `&mut` argument may receive any argument whose type
+// fits in it; the result may borrow from any argument whose type it can point to"): some
+// reference, slice or view inside `H`, reachable by value or behind an exclusive reference, points
+// at a type that occurs in the memory `A` refers to (the pointee of each reference, slice or view
+// of `A`, its parts by value, and through the references among them, theirs).  A view's referent
+// and an opaque type fit anything.  Both answers are pure functions of the types; `Shapes`
+// memoizes them for one function, and the engine's `BorrowEnv.fits` for the session.
+
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.types.Types
+import types.key.NominalKind
+import types.key.TypeId
+
+// How many types one walk visits before it answers conservatively.
+const WALK_LIMIT: usize = 4096
+
+/// One thing a type is made of.
+pub const Part = enum {
+    /// A part held by value.
+    Inline(TypeId),
+    /// What a reference or slice points at; true when it may be written through.
+    Points(TypeId, bool),
+    /// A view: its referent is any type; true when it may be written through.
+    View(bool),
+    /// What a raw pointer points at.
+    Raw(TypeId),
+    /// An opaque type: nothing is known of it.
+    Unknown,
+}
+
+/// Appends the parts of `ty` one level down.
+pub fn parts(ctx: &Ctx, types: &Types, ty: TypeId, out: &mut List(Part)) Stop!void {
+    match types.key(ty) {
+        .Ref(reference) => out.push(.Points(reference.to, reference.exclusive))?,
+        .Slice(slice) => out.push(.Points(slice.of, slice.mutable))?,
+        .Dyn(view) => out.push(.View(view.mode != .Shared))?,
+        .Ptr(pointer) => out.push(.Raw(pointer.to))?,
+        .Array(array) => out.push(.Inline(array.of))?,
+        .Tuple(elems) => for elem in elems { out.push(.Inline(elem))? },
+        .Option(payload) => out.push(.Inline(payload))?,
+        .ErrorUnion(sides) => {
+            out.push(.Inline(sides.err))?
+            out.push(.Inline(sides.ok))?
+        },
+        .Nominal(nominal) => nominal_parts(ctx, types, ty, nominal.kind, out)?,
+        // Numbers, functions and the compile-time types hold no borrow.
+        .Bool |
+            .Void |
+            .Never |
+            .Type |
+            .ComptimeInt |
+            .ComptimeFloat |
+            .Int(_) |
+            .Float(_) |
+            .Code(_) |
+            .Fn(_) |
+            .Vector(_) |
+            .Range(_) |
+            .Units(_) |
+            .SelfType => {},
+    }
+    Ok()
+}
+
+// The parts of a nominal type: its fields, captures, members or payloads.
+fn nominal_parts(
+    ctx: &Ctx,
+    types: &Types,
+    ty: TypeId,
+    kind: NominalKind,
+    out: &mut List(Part),
+) Stop!void {
+    match kind {
+        .Struct | .Union | .Closure => {
+            let owns = types.facts.marks(ctx, ty)?.owns_pointee
+            let count = types.field_count(ctx, ty)? ?? 0
+            for index in 0..count {
+                let field = types.field_type(ctx, ty, index)? ?? continue
+                if owns and types.key(field) is .Ptr(pointer) {
+                    out.push(.Inline(pointer.to))?
+                } else {
+                    out.push(.Inline(field))?
+                }
+            }
+        },
+        .Enum | .ErrorSet => {
+            let cases = types.case_count(ctx, ty)? ?? 0
+            for case in 0..cases {
+                if types.payload(ctx, ty, case)? is Some(payload) { out.push(.Inline(payload))? }
+            }
+        },
+        .Distinct => out.push(.Inline(types.base(ctx, ty)?))?,
+        .Opaque => out.push(.Unknown)?,
+        // An interface is no type of a value; a view of one is `Dyn`.
+        .Interface => {},
+    }
+    Ok()
+}
+
+/// The type questions of one function's analysis, memoized.
+pub const Shapes = linear struct {
+    alloc: Allocator,
+    carrying: Map(TypeId, bool),
+    fitting: Map(u64, bool),
+
+    /// Empty memos in `alloc`.
+    pub fn init(alloc: Allocator) Shapes {
+        Shapes {
+            alloc,
+            carrying: Map(TypeId, bool).init(alloc),
+            fitting: Map(u64, bool).init(alloc)
+        }
+    }
+
+    /// Frees the memos.
+    pub fn deinit(self: Shapes) void {
+        let Shapes { alloc: _, carrying, fitting } = self
+        carrying.deinit()
+        fitting.deinit()
+    }
+
+    /// True when a value of `ty` can hold a borrow.
+    pub fn carries(self: &mut Shapes, ctx: &Ctx, types: &Types, ty: TypeId) Stop!bool {
+        if self.carrying.get(&ty) is Some(known) { return Ok(*known) }
+        let found = carries(ctx, types, self.alloc, ty)?
+        _ = self.carrying.insert(ty, found)?
+        Ok(found)
+    }
+
+    /// The type-based rule: a value of `holder` can hold a borrow of memory `arg` refers to.
+    pub fn fits(
+        self: &mut Shapes,
+        ctx: &Ctx,
+        types: &Types,
+        holder: TypeId,
+        arg: TypeId,
+    ) Stop!bool {
+        let key = (holder.raw() as u64) << 32 | arg.raw() as u64
+        if self.fitting.get(&key) is Some(known) { return Ok(*known) }
+        let found = fits(ctx, types, self.alloc, holder, arg)?
+        _ = self.fitting.insert(key, found)?
+        Ok(found)
+    }
+}
+
+// True when some part of `ty` held by value is a reference, slice, view or raw pointer.
+fn carries(ctx: &Ctx, types: &Types, alloc: Allocator, ty: TypeId) Stop!bool {
+    defer var walk = Walk.init(alloc)
+    _ = walk.push(ty)?
+    while walk.next() is Some(at) {
+        defer var found = List(Part).init(alloc)
+        parts(ctx, types, at, &mut found)?
+        for part in found.as_slice() {
+            match part {
+                .Inline(inner) => { _ = walk.push(inner)? },
+                .Points(_, _) | .View(_) | .Raw(_) | .Unknown => return Ok(true),
+            }
+        }
+        if walk.exhausted() { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// The type-based rule of 4.4, without a memo.
+pub fn fits(ctx: &Ctx, types: &Types, alloc: Allocator, holder: TypeId, arg: TypeId) Stop!bool {
+    defer var holes = Reached.init(alloc)
+    holes_of(ctx, types, alloc, holder, &mut holes)?
+    if holes.types.is_empty() and not holes.any { return Ok(false) }
+    defer var reached = Reached.init(alloc)
+    reached_by(ctx, types, alloc, arg, &mut reached)?
+    if reached.types.is_empty() and not reached.any { return Ok(false) }
+    if holes.any or reached.any { return Ok(true) }
+    for ty in holes.types.as_slice() { if reached.types.contains(&ty) { return Ok(true) } }
+    Ok(false)
+}
+
+// A set of types found by a walk, or `any` when one of them stands for every type.
+const Reached = linear struct {
+    types: List(TypeId),
+    any: bool,
+
+    fn init(alloc: Allocator) Reached { Reached { types: List(TypeId).init(alloc), any: false } }
+
+    fn deinit(self: Reached) void {
+        let Reached { types, any: _ } = self
+        types.deinit()
+    }
+
+    fn add(self: &mut Reached, ty: TypeId) Stop!void {
+        if not self.types.contains(&ty) { self.types.push(ty)? }
+        Ok()
+    }
+}
+
+// The pointees of the references, slices and views of `holder` that a borrow can be stored into:
+// reachable by value or behind an exclusive reference.
+fn holes_of(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    holder: TypeId,
+    out: &mut Reached,
+) Stop!void {
+    defer var walk = Walk.init(alloc)
+    _ = walk.push(holder)?
+    while walk.next() is Some(at) {
+        defer var found = List(Part).init(walk.alloc)
+        parts(ctx, types, at, &mut found)?
+        for part in found.as_slice() {
+            match part {
+                .Inline(inner) => { _ = walk.push(inner)? },
+                .Points(pointee, exclusive) => {
+                    out.add(pointee)?
+                    if pointee_is_unknown(ctx, types, pointee)? { out.any = true }
+                    if exclusive { _ = walk.push(pointee)? }
+                },
+                .View(_) | .Unknown => { out.any = true },
+                .Raw(_) => {},
+            }
+        }
+        if walk.exhausted() { out.any = true }
+    }
+    Ok()
+}
+
+// Every type that occurs in the memory `arg` refers to.
+fn reached_by(
+    ctx: &Ctx,
+    types: &Types,
+    alloc: Allocator,
+    arg: TypeId,
+    out: &mut Reached,
+) Stop!void {
+    defer var walk = Walk.init(alloc)
+    _ = walk.push(arg)?
+    // The parts of `arg` itself are its own memory, not memory it refers to: they are walked
+    // for their references only.  Everything reached through a reference is recorded.
+    var behind = List(bool).init(walk.alloc)
+    defer behind.deinit()
+    behind.push(false)?
+    while walk.next() is Some(at) {
+        let recorded = *(behind.get(walk.taken - 1) ?? &true)
+        if recorded { out.add(at)? }
+        defer var found = List(Part).init(walk.alloc)
+        parts(ctx, types, at, &mut found)?
+        for part in found.as_slice() {
+            let pushed = match part {
+                .Inline(inner) => (inner, recorded),
+                .Points(pointee, _) => (pointee, true),
+                .View(_) | .Unknown => {
+                    out.any = true
+                    continue
+                },
+                .Raw(_) => continue,
+            }
+            if walk.push(pushed.0)? { behind.push(pushed.1)? }
+        }
+        if walk.exhausted() { out.any = true }
+    }
+    Ok()
+}
+
+// True when a pointee is a type whose memory nothing describes.
+fn pointee_is_unknown(ctx: &Ctx, types: &Types, ty: TypeId) Stop!bool {
+    if types.key(ty) is .SelfType { return Ok(true) }
+    if types.key(ty) is .Nominal(nominal) and nominal.kind == .Opaque { return Ok(true) }
+    Ok(false)
+}
+
+// A work list of types, each taken once, bounded by `WALK_LIMIT`.
+const Walk = linear struct {
+    alloc: Allocator,
+    queue: List(TypeId),
+    taken: usize,
+
+    fn init(alloc: Allocator) Walk { Walk { alloc, queue: List(TypeId).init(alloc), taken: 0 } }
+
+    fn deinit(self: Walk) void {
+        let Walk { alloc: _, queue, taken: _ } = self
+        queue.deinit()
+    }
+
+    // Adds `ty` unless it was seen; true when it was added.
+    fn push(self: &mut Walk, ty: TypeId) Stop!bool {
+        if self.queue.contains(&ty) or self.queue.len() >= WALK_LIMIT { return Ok(false) }
+        self.queue.push(ty)?
+        Ok(true)
+    }
+
+    // The next type to visit.
+    fn next(self: &mut Walk) ?TypeId {
+        let ty = *(self.queue.get(self.taken) ?? return None)
+        self.taken += 1
+        Some(ty)
+    }
+
+    // True when the walk stopped at its limit, so its answer must be the conservative one.
+    fn exhausted(self: &Walk) bool { self.queue.len() >= WALK_LIMIT }
+}

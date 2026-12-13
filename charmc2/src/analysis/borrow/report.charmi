@@ -1,0 +1,445 @@
+// analysis.borrow.report: the diagnostics of the borrow analysis.
+//
+// Exports, each imported by name (`import analysis.borrow.report.Reporter`): `Reporter`,
+// `Access`, `Holding`.
+//
+// Every message, label, note and help is the installed compiler's, probed.  A place is written as
+// the program names it: the local and its fields (`s.n`); a dereference inside the path as the
+// field access it is (`h.s.n` for `(*h.s).n`), and one at the end as `*h.s`; a path through a
+// payload or an element as the part before it.  The line of a holder's last use is a line
+// reference (`Builder.line`), resolved when the diagnostic is placed.
+//
+// The reporter holds the context, the function and the types, never the flow: what it writes
+// is kept in `out`, and the walk, which holds the flow, is handed to each report instead.
+
+import base.ctx.Ctx
+import cir.func.Function
+import cir.ids.InstId
+import cir.ids.LocalId
+import cir.ids.PlaceId
+import cir.ids.SpanId
+import cir.types.Types
+import cir.typing
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.LineAt
+import diag.diagnostic.Pos
+import diag.diagnostic.message_of
+import std.str.format.FormatError
+import types.key.TypeId
+
+/// What an instruction does to a place that a loan in use conflicts with.
+pub const Access = enum(u8) {
+    /// Reads it.
+    Read,
+    /// Borrows it shared.
+    Borrow,
+    /// Borrows it exclusively (an activation included).
+    BorrowMut,
+    /// Assigns to it.
+    Assign,
+    /// Moves it out.
+    Move,
+}
+
+/// Who holds a conflicting loan, for the help and the note.
+pub const Holding = struct {
+    /// The named local in use that holds it and is used last, and where it is used last.
+    pub holder: ?(LocalId, u32),
+    /// A holder outlives the function (the borrow was stored behind a parameter or kept).
+    pub outside: bool,
+}
+
+/// Builds the diagnostics of one function.
+pub const Reporter = struct {
+    ctx: &Ctx,
+    function: &Function,
+    types: &Types,
+    out: &mut Buf,
+
+    /// A reporter into `out`.
+    pub fn init(ctx: &Ctx, function: &Function, types: &Types, out: &mut Buf) Reporter {
+        Reporter { ctx, function, types, out }
+    }
+
+    /// The position of span `span`, or of the declaration's start when there is none.
+    pub fn pos(self: &Reporter, span: ?SpanId) Pos {
+        let id = span ?? return Pos.rel(0, 0)
+        let found = self.function.span(id)
+        Pos.rel(found.lo, found.hi)
+    }
+
+    /// The position of instruction `at`.
+    pub fn inst_pos(self: &Reporter, at: InstId) Pos { self.pos(self.function.inst_span(at)) }
+
+    /// The position of operand `index` of instruction `at`, or of the instruction.
+    pub fn operand_pos(self: &Reporter, at: InstId, index: ?u32) Pos {
+        if index is Some(n) and self.function.operand_span(at, n) is Some(span) {
+            return self.pos(Some(span))
+        }
+        self.inst_pos(at)
+    }
+
+    /// The name of a local, or `None` for a temporary.
+    pub fn local_name(self: &Reporter, local: LocalId) ?[]u8 {
+        let sym = self.function.local(local).name ?? return None
+        Some(self.ctx.symbols.text(sym))
+    }
+
+    /// `place` as the program writes it; `a temporary` for a value without a name.
+    pub fn place_name(self: &Reporter, place: PlaceId) []u8 {
+        let view = self.function.place(place)
+        let name = self.local_name(view.local) ?? return "a temporary"
+        var text = List(u8).init(self.ctx.alloc())
+        _ = text.extend_from_slice(name)
+        var deref_last = false
+        var ty: ?TypeId = Some(self.function.local(view.local).ty)
+        for step in view.path {
+            deref_last = false
+            let before = ty ?? break
+            match step {
+                .Field(index) => {
+                    let named = if self.types.field_name(self.ctx, before, index) is Ok(Some(sym)) {
+                        sym
+                    } else {
+                        break
+                    }
+                    _ = text.push(b'.')
+                    _ = text.extend_from_slice(self.ctx.symbols.text(named))
+                },
+                .Deref => { deref_last = true },
+                .Payload(_, _) | .ConstIndex(_) | .Index(_) => break,
+            }
+            ty = if typing.step_type(self.ctx, self.types, before, &step) is Ok(next) {
+                next
+            } else {
+                None
+            }
+        }
+        let written = text.leak()
+        if deref_last { return self.text(fmt("*{}", written).to_string(self.alloc())) }
+        written
+    }
+
+    /// The text of a formatted message, in the job's memory.
+    pub fn text(self: &Reporter, built: FormatError!String) []u8 {
+        message_of(self.ctx.alloc(), built)
+    }
+
+    /// The texts of `parts` one after the other, in the job's memory.
+    pub fn concat(self: &Reporter, parts: [][]u8) []u8 {
+        var text = List(u8).init(self.ctx.alloc())
+        for part in parts { _ = text.extend_from_slice(part) }
+        text.leak()
+    }
+
+    /// Adds `; `NAME`, which holds the borrow, is last used on line N` to `help` when a named
+    /// holder is used after `after`.
+    pub fn with_holder(
+        self: &Reporter,
+        b: &mut Builder,
+        help: []u8,
+        holding: Holding,
+        after: u32,
+    ) []u8 {
+        let (local, last) = holding.holder ?? return help
+        if last <= after { return help }
+        let name = self.local_name(local) ?? return help
+        let line = b.line(LineAt.Own(last))
+        self.text(
+            fmt(
+                "{}; `{}`, which holds the borrow, is last used on line {}",
+                help,
+                name,
+                line,
+            ).to_string(self.alloc()),
+        )
+    }
+
+    /// Reports `b`.
+    pub fn emit(self: &mut Reporter, b: Builder) void { self.out.report(b.finish()) }
+
+    /// The job's memory.
+    pub fn alloc(self: &Reporter) Allocator { self.ctx.alloc() }
+
+    /// A conflict of `access` to `place` at `at` with a loan made by `loan_at` of `loan_place`.
+    pub fn conflict(
+        self: &mut Reporter,
+        access: Access,
+        exclusive: bool,
+        place: PlaceId,
+        at: Pos,
+        loan_place: PlaceId,
+        loan_at: InstId,
+        loan_mut: bool,
+        holding: Holding,
+    ) void {
+        let name = self.place_name(place)
+        let (code, verb, label, help) = conflict_texts(access, exclusive)
+        let tail = if exclusive and access != .Move {
+            "` while it is mutably borrowed"
+        } else {
+            "` while it is borrowed"
+        }
+        let header = self.concat(&[verb, " `", name, tail])
+        let alloc = self.alloc()
+        var b = Builder.init(alloc, code, at, label, header)
+        let borrowed = self.place_name(loan_place)
+        let loan_label = if loan_mut {
+            self.text(fmt("mutable borrow of `{}` created here", borrowed).to_string(self.alloc()))
+        } else {
+            self.text(fmt("borrow of `{}` created here", borrowed).to_string(self.alloc()))
+        }
+        b.label(self.inst_pos(loan_at), loan_label)
+        b.note("the borrow is used later")
+        let offset = if at is .Rel(offsets) { offsets.lo } else { 0 }
+        let full = self.with_holder(&mut b, help, holding, offset)
+        b.help(full)
+        self.emit(b)
+    }
+
+    /// `B0101`: `local`'s storage ends at `at` while `loan_at`'s loan of it is in use.
+    pub fn outlived(
+        self: &mut Reporter,
+        local: LocalId,
+        at: Pos,
+        loan_at: InstId,
+        outside: bool,
+    ) void {
+        let name = self.local_name(local) ?? "the temporary"
+        let header = self.text(fmt("`{}` does not live long enough", name).to_string(self.alloc()))
+        let label = self.text(
+            fmt("`{}` goes out of scope here while still borrowed", name).to_string(self.alloc()),
+        )
+        var b = Builder.init(self.alloc(), Code.BorrowOutlivesValue, at, label, header)
+        b.label(
+            self.inst_pos(loan_at),
+            self.text(fmt("borrow of `{}` created here", name).to_string(self.alloc())),
+        )
+        if outside {
+            b.note(
+                "a reference to it was stored in memory that outlives this function (through a reference parameter)",
+            )
+            b.help(
+                self.text(
+                    fmt(
+                        "store an owner instead of a borrow: put `{}` in a `std.sync.Shared` and store a `clone()` of the handle (the last handle frees it), or declare it where it outlives that memory",
+                        name,
+                    ).to_string(self.alloc()),
+                ),
+            )
+        } else {
+            b.note("the borrow is used later")
+            b.help(
+                self.text(
+                    fmt(
+                        "declare `{}` in an outer scope, so that it lives as long as every value that may still hold this borrow",
+                        name,
+                    ).to_string(self.alloc()),
+                ),
+            )
+        }
+        self.emit(b)
+    }
+
+    /// `B0102`: the result returned at `at` holds `loan_at`'s loan of `local`.
+    pub fn returned(self: &mut Reporter, local: LocalId, at: Pos, loan_at: InstId) void {
+        let named = self.local_name(local)
+        let what = if named is Some(name) {
+            self.text(fmt("`{}`", name).to_string(self.alloc()))
+        } else {
+            "a temporary"
+        }
+        let header = "returned reference is not derived from a parameter"
+        let label = self.text(fmt("the returned value may borrow {}", what).to_string(self.alloc()))
+        var b = Builder.init(
+            self.alloc(),
+            Code.ReturnedReferenceNotFromParameter,
+            at,
+            label,
+            header,
+        )
+        b.label(
+            self.inst_pos(loan_at),
+            self.text(
+                fmt("borrows {}, dropped at the end of the function", what).to_string(self.alloc()),
+            ),
+        )
+        b.note(self.frame_note(local))
+        let held = what
+        b.help(
+            self.text(
+                fmt(
+                    "return the value itself, or an owned copy of what it views in {} (a `String`, a `List`), or a reference derived from a reference parameter",
+                    held,
+                ).to_string(self.alloc()),
+            ),
+        )
+        self.emit(b)
+    }
+
+    // Why a returned borrow of `local` dies with the frame.
+    fn frame_note(self: &Reporter, local: LocalId) []u8 {
+        let name = self.local_name(local)
+            ?? return "the temporary lives in this function's frame, which ends when it returns; a shared borrow of a constant (`&5`, `&\"\"`, `&CONST`) is promoted to a static that outlives it, but not `&mut` or a computed value (`&(n + 1)`): declare a `const` to return it"
+        if self.function.local(local).kind == .Param {
+            return self.text(
+                fmt(
+                    "`{}` is a parameter: its value is a copy in this function's frame, which ends when it returns",
+                    name,
+                ).to_string(self.alloc()),
+            )
+        }
+        self.text(
+            fmt(
+                "`{}` is a local of this function: it dies when the function returns",
+                name,
+            ).to_string(self.alloc()),
+        )
+    }
+
+    /// `B0101`: a borrow of `place` made at `loan_at` is stored at `at` into the value behind
+    /// `owner`, which it points into.
+    pub fn self_reference(
+        self: &mut Reporter,
+        place: PlaceId,
+        loan_at: InstId,
+        at: Pos,
+        owner: LocalId,
+    ) void {
+        let name = self.place_name(place)
+        let header = self.text(
+            fmt(
+                "a reference into `{}` cannot be stored in the value it points into",
+                name,
+            ).to_string(self.alloc()),
+        )
+        let label = self.text(fmt("borrow of `{}` created here", name).to_string(self.alloc()))
+        var b = Builder.init(
+            self.alloc(),
+            Code.BorrowOutlivesValue,
+            self.inst_pos(loan_at),
+            label,
+            header,
+        )
+        let owner_name = self.local_name(owner) ?? "the value"
+        b.label(at, self.text(fmt("stored behind `{}` here", owner_name).to_string(self.alloc())))
+        b.note(
+            "the value would refer to itself: once its owner moves it, the reference points to the old place",
+        )
+        b.help(
+            "store a position (an index or offset into the field) instead of a reference, or keep the data outside the struct",
+        )
+        self.emit(b)
+    }
+
+    /// `B0103`: `function` keeps or returns its promised parameter `param` at `at`.
+    pub fn broken_promise(
+        self: &mut Reporter,
+        function: []u8,
+        via: ?[]u8,
+        param: LocalId,
+        at: Pos,
+        returns: bool,
+    ) void {
+        let name = self.local_name(param) ?? "_"
+        let header = if via is Some(who) {
+            self.text(
+                fmt(
+                    "`{}` {}, which promises `@noescape {}`, but keeps it beyond the call",
+                    function,
+                    who,
+                    name,
+                ).to_string(self.alloc()),
+            )
+        } else {
+            self.text(
+                fmt(
+                    "`{}` promises `@noescape {}`, but keeps it beyond the call",
+                    function,
+                    name,
+                ).to_string(self.alloc()),
+            )
+        }
+        let label = if returns { "returns it here" } else { "stores it here" }
+        var b = Builder.init(self.alloc(), Code.NoescapeBroken, at, label, header)
+        b.help(
+            "copy what it keeps (e.g. `List(u8).from_slice`) instead of keeping the borrow, or remove `@noescape`: callers then treat the argument as kept, and the result as borrowing from it (spec 4.4)",
+        )
+        self.emit(b)
+    }
+
+    /// `L0104`: the linear `place` is consumed at `at` while a loan of it is in use.
+    pub fn consumed(
+        self: &mut Reporter,
+        place: PlaceId,
+        at: Pos,
+        loan_place: PlaceId,
+        loan_at: InstId,
+    ) void {
+        let name = self.place_name(place)
+        let header = self.text(
+            fmt("linear value `{}` is consumed while borrowed", name).to_string(self.alloc()),
+        )
+        var b = Builder.init(
+            self.alloc(),
+            Code.ConsumedWhileBorrowed,
+            at,
+            "consumed here while the borrow is still in use",
+            header,
+        )
+        b.label(
+            self.inst_pos(loan_at),
+            self.text(
+                fmt("borrow of `{}` created here", self.place_name(loan_place)).to_string(
+                    self.alloc(),
+                ),
+            ),
+        )
+        b.note("the borrow is used later")
+        b.help("end every use of the borrow before consuming the value")
+        self.emit(b)
+    }
+}
+
+// The code, the verb of the message, the primary label and the help of a conflict.
+fn conflict_texts(access: Access, exclusive: bool) (Code, []u8, []u8, []u8) {
+    let code = if exclusive { Code.UseWhileMutBorrowed } else { Code.ConflictWhileBorrowed }
+    match access {
+        .Read => (
+            code,
+            "cannot use",
+            "use of borrowed value",
+            "finish using the earlier mutable borrow before reading, or copy the value out first",
+        ),
+        .Borrow => (
+            code,
+            "cannot borrow",
+            "borrow of a mutably borrowed value",
+            "finish using the earlier mutable borrow before borrowing again, or share one borrow",
+        ),
+        .BorrowMut => (
+            code,
+            "cannot mutably borrow",
+            "mutable borrow while the earlier borrow is still in use",
+            "end the earlier borrow (its last use) before borrowing mutably again, or pass the same `&mut` along",
+        ),
+        .Assign => (
+            code,
+            "cannot assign to",
+            "assignment to borrowed value",
+            if exclusive {
+                "assign after the earlier borrow's last use, or write through that borrow"
+            } else {
+                "assign after the earlier borrow's last use"
+            },
+        ),
+        .Move => (
+            Code.ConflictWhileBorrowed,
+            "cannot move",
+            "move out of borrowed value",
+            "end the earlier borrow (its last use) before moving the value",
+        ),
+    }
+}
