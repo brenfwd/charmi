@@ -1,6 +1,6 @@
 ## 2. Lexical structure and grammar
 
-Source files are UTF-8 with extension `.charmi`. One file is one module. The grammar uses braces and has no semicolons
+Source files are UTF-8 with extension `.charmi`; a byte order mark (U+FEFF) at the very start of a file is skipped and means nothing. One file is one module. The grammar uses braces and has no semicolons
 (a `;` is S0001).  Inside a block a statement ends where the next one starts, so line breaks matter in two places only:
 a line that starts with `(` or `[` begins a new statement rather than calling or indexing the expression before it, and a
 line that starts with `-`, `*`, `**` or `&` begins a new statement (a negation, a dereference, a reference; a prefix
