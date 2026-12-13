@@ -77,6 +77,8 @@ pub(package) const R_LENGTH_QUAD: u32 = 3
 // nlist.h: `nlist_64` and its fields.
 pub(package) const NLIST_SIZE: u64 = 16
 pub(package) const N_EXT: u8 = 0x1
+/// A private extern: external in the object, hidden from the image's exports.
+pub(package) const N_PEXT: u8 = 0x10
 pub(package) const N_SECT: u8 = 0xe
 pub(package) const N_TYPE: u8 = 0xe
 pub(package) const N_UNDF: u8 = 0x0
@@ -86,6 +88,7 @@ pub(package) const N_WEAK_DEF: u16 = 0x80
 // reloc.h: `relocation_info`, and arm64/reloc.h: its types.
 pub(package) const RELOC_SIZE: u64 = 8
 pub(package) const ARM64_RELOC_UNSIGNED: u32 = 0
+pub(package) const ARM64_RELOC_SUBTRACTOR: u32 = 1
 pub(package) const ARM64_RELOC_BRANCH26: u32 = 2
 pub(package) const ARM64_RELOC_PAGE21: u32 = 3
 pub(package) const ARM64_RELOC_PAGEOFF12: u32 = 4
@@ -134,7 +137,7 @@ pub(package) fn macho_reloc(kind: RelocKind) ?MachReloc {
         .Abs32 => Some(MachReloc {
             typ: ARM64_RELOC_UNSIGNED,
             pcrel: false,
-            length: 2,
+            length: R_LENGTH_LONG,
             separate_addend: false,
             any_addend: true
         }),
@@ -149,12 +152,12 @@ pub(package) fn macho_reloc(kind: RelocKind) ?MachReloc {
         .A64TlvPage21 => Some(instruction(ARM64_RELOC_TLVP_LOAD_PAGE21, true, false)),
         .A64TlvLo12 => Some(instruction(ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false, false)),
         .Pc32 | .A64TpOffHi12 | .A64TpOffLo12 => None,
-        .X86Call32 | .X86GotLoad32 | .X86TpOff32 => None,
+        .X86Call32 | .X86GotLoad32 | .X86RexGotLoad32 | .X86TpOff32 => None,
     }
 }
 
 fn instruction(typ: u32, pcrel: bool, any_addend: bool) MachReloc {
-    MachReloc { typ, pcrel, length: 2, separate_addend: any_addend, any_addend }
+    MachReloc { typ, pcrel, length: R_LENGTH_LONG, separate_addend: any_addend, any_addend }
 }
 
 /// The `flags` of a builder section: its type and attributes.
@@ -282,6 +285,10 @@ fn grown(ctx: &Ctx, at: u64, size: u64) Stop!u64 {
     Ok(at.checked_add(size) ?? return Err(ctx.bug("an object over 2^64 bytes")))
 }
 
+// The load commands the writer writes: the segment, the build version, the symbol table and the
+// dynamic symbol table (the header's `ncmds`).
+const LOAD_COMMANDS: u32 = 4
+
 fn commands_size(sections: u32) u64 {
     SEGMENT_SIZE + sections as u64 * SECTION_SIZE + BUILD_VERSION_SIZE + SYMTAB_SIZE + DYSYMTAB_SIZE
 }
@@ -362,13 +369,15 @@ const SymbolTable = linear struct {
     }
 
     // The index written for entry `e`.
-    fn index_of(self: &SymbolTable, e: u32) u32 { *(self.index.get(e as usize) ?? &0) }
+    fn index_of(self: &SymbolTable, ctx: &Ctx, e: u32) Stop!u32 {
+        Ok(*(self.index.get(e as usize) ?? return Err(ctx.bug("a symbol table entry never added"))))
+    }
 
     // The index written for builder symbol `id`.
     fn symbol_index(self: &SymbolTable, ctx: &Ctx, raw: u32) Stop!u32 {
         let e = *(self.of_symbol.get(raw as usize)
             ?? return Err(ctx.bug("a symbol id of another object")))
-        Ok(self.index_of(e))
+        self.index_of(ctx, e)
     }
 }
 
@@ -413,7 +422,8 @@ fn add_symbol(
 ) Stop!u32 {
     let name = b.name(sym)
     let external = sym.binding != .Local
-    let ext_bit = if external { N_EXT } else { 0 }
+    let private = if sym.visibility == .Hidden { N_PEXT } else { 0 }
+    let ext_bit = if external { N_EXT | private } else { 0 }
     let group = if external { Group.Defined } else { Group.Local }
     let place = sym.place ?? {
         let desc = if sym.binding == .Weak { N_WEAK_REF } else { 0 }
@@ -636,7 +646,7 @@ const Writer = struct {
     f: &Files,
 
     fn write_all(self: &Writer, ctx: &Ctx, out: &mut Out, minos: u32) Stop!void {
-        self.write_header(ctx, out)?
+        self.write_header(out)?
         self.write_segment(ctx, out)?
         // loader.h: `build_version_command` without tools
         for field in [
@@ -656,14 +666,14 @@ const Writer = struct {
     }
 
     // loader.h: `mach_header_64`.
-    fn write_header(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
+    fn write_header(self: &Writer, out: &mut Out) Stop!void {
         let sizeofcmds = commands_size(self.s.count).truncate(u32)
         for field in [
             MH_MAGIC_64,
             CPU_TYPE_ARM64,
             0,
             MH_OBJECT,
-            4,
+            LOAD_COMMANDS,
             sizeofcmds,
             MH_SUBSECTIONS_VIA_SYMBOLS,
             0,
@@ -677,7 +687,9 @@ const Writer = struct {
     fn write_segment(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
         let s = self.s
         out.put_u32(LC_SEGMENT_64)?
-        out.put_u32((SEGMENT_SIZE + s.count as u64 * SECTION_SIZE).truncate(u32))?
+        let command_size = u32.try_from(SEGMENT_SIZE + s.count as u64 * SECTION_SIZE)
+            ?? return Err(ctx.bug("macho: a segment command of 4 GiB or more"))
+        out.put_u32(command_size)?
         out.zeros(16)?  // segname
         out.put_u64(0)?  // vmaddr
         out.put_u64(s.vm_size)?
@@ -844,14 +856,17 @@ const Writer = struct {
     fn write_descriptor_relocs(self: &Writer, ctx: &Ctx, out: &mut Out) Stop!void {
         out.pad_to(ctx, self.f.vars_reloff)?
         let bootstrap = self.t.index_of(
+            ctx,
             self.t.bootstrap ?? return Err(ctx.bug("descriptors without __tlv_bootstrap")),
-        )
+        )?
         for (k, init) in self.t.inits.as_slice().enumerate() {
-            let slot = (k as u64 * DESCRIPTOR_SIZE).truncate(u32)
+            let slot = u32.try_from(k as u64 * DESCRIPTOR_SIZE)
+                ?? return Err(ctx.bug("macho: a thread-local descriptor beyond 4 GiB"))
             out.put_u32(slot)?
-            out.put_u32(reloc_info(bootstrap, false, 3, true, ARM64_RELOC_UNSIGNED))?
+            out.put_u32(reloc_info(bootstrap, false, R_LENGTH_QUAD, true, ARM64_RELOC_UNSIGNED))?
             out.put_u32(slot + 16)?
-            out.put_u32(reloc_info(self.t.index_of(init), false, 3, true, ARM64_RELOC_UNSIGNED))?
+            let initial = self.t.index_of(ctx, init)?
+            out.put_u32(reloc_info(initial, false, R_LENGTH_QUAD, true, ARM64_RELOC_UNSIGNED))?
         }
         Ok()
     }

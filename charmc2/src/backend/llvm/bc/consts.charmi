@@ -1,0 +1,176 @@
+// backend.llvm.bc.consts: the constant blocks of the module and of a function.
+//
+// Exports, each imported by name (`import backend.llvm.bc.consts.write_consts`): `write_consts`,
+// `value_number`, `sign_extend`, `signed_vbr`.
+//
+// A block switches its current type with a SETTYPE record before each constant of another type;
+// an aggregate names its elements by their absolute numbers, which `backend.llvm.bc.numbering`
+// placed before it.  An address inside a global is the old form of a constant
+// `getelementptr i8`, which every LLVM since 3.0 reads.
+
+import backend.llvm.bc.abbrevs.Abbrevs
+import backend.llvm.bc.codes
+import backend.llvm.bc.numbering.Consts
+import backend.llvm.bc.numbering.Numbering
+import backend.llvm.bc.stream.BitWriter
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.module.ConstView
+import backend.llvm.ir.module.Module
+import base.ctx.Ctx
+import base.stop.Stop
+
+// The width of abbreviation ids in a constant block.
+const WIDTH_CONSTANTS: u32 = 4
+
+/// Writes the constant block `block`; `local`, for a function's block, is that block itself and
+/// the module's block is `numbers.consts`.
+pub fn write_consts(
+    ctx: &Ctx,
+    w: &mut BitWriter,
+    m: &Module,
+    numbers: &Numbering,
+    abbrevs: &Abbrevs,
+    block: &Consts,
+    local: ?&Consts,
+) Stop!void {
+    w.enter(ctx, codes.CONSTANTS_BLOCK, WIDTH_CONSTANTS)?
+    defer var fields = List(u64).init(ctx.alloc())
+    var current: ?Ty = None
+    for c in block.order.as_slice() {
+        let view = m.const_view(ctx, c)?
+        let ty = const_type(ctx, m, view)?
+        if current != Some(ty) {
+            w.emit(ctx, abbrevs.constant(codes.CST_SETTYPE, 1), codes.CST_SETTYPE, &[
+                ty.raw() as u64
+            ])?
+            current = Some(ty)
+        }
+        fields.clear()
+        let code = const_record(ctx, m, numbers, local, view, &mut fields)?
+        w.emit(ctx, abbrevs.constant(code, fields.len()), code, fields.as_slice())?
+    }
+    w.end(ctx)
+}
+
+// The type a constant's record is written under; `ptr` for an address.
+fn const_type(ctx: &Ctx, m: &Module, view: ConstView) Stop!Ty {
+    match view {
+        .Int(t, _) |
+            .Float(t, _) |
+            .Zero(t) |
+            .Undef(t) |
+            .Poison(t) |
+            .Aggregate(t, _) |
+            .Bytes(t, _, _) => Ok(t),
+        .Offset(_, _) | .InlineAsm(_, _, _) => Ok(
+            m.find_ptr(ctx)? ?? return Err(ctx.bug("bitcode: no ptr for an address")),
+        ),
+    }
+}
+
+fn const_record(
+    ctx: &Ctx,
+    m: &Module,
+    numbers: &Numbering,
+    local: ?&Consts,
+    view: ConstView,
+    fields: &mut List(u64),
+) Stop!u32 {
+    match view {
+        .Int(t, bits) => {
+            let width = match m.type_view(ctx, t)? {
+                .Int(n) => n,
+                _ => return Err(ctx.bug("bitcode: an integer of another type")),
+            }
+            if width <= 64 {
+                fields.push(
+                    signed_vbr(sign_extend((bits & 0xffff_ffff_ffff_ffff).truncate(u64), width)),
+                )?
+                return Ok(codes.CST_INTEGER)
+            }
+            let low = (bits & 0xffff_ffff_ffff_ffff).truncate(u64)
+            let high = (bits >> 64).truncate(u64)
+            fields.push(signed_vbr(low.bit_cast(i64)))?
+            if high != 0 { fields.push(signed_vbr(high.bit_cast(i64)))? }
+            Ok(codes.CST_WIDE_INTEGER)
+        },
+        .Float(_, bits) => {
+            fields.push(bits)?
+            Ok(codes.CST_FLOAT)
+        },
+        .Zero(_) => Ok(codes.CST_NULL),
+        .Undef(_) => Ok(codes.CST_UNDEF),
+        .Poison(_) => Ok(codes.CST_POISON),
+        .Aggregate(_, words) => {
+            for i in 0..words.len / 2 {
+                fields.push(value_number(ctx, numbers, local, Module.element(words, i))? as u64)?
+            }
+            Ok(codes.CST_AGGREGATE)
+        },
+        .Bytes(_, len, words) => {
+            for i in 0..len as usize {
+                let word = *(words.get(i / 4) ?? &0)
+                fields.push((word.shr_wrapping(((i % 4) * 8).truncate(u32)) & 0xff) as u64)?
+            }
+            Ok(codes.CST_STRING)
+        },
+        .Offset(g, index) => {
+            let i8 = m.find_int(ctx, 8)? ?? return Err(ctx.bug("bitcode: no i8 for an address"))
+            let ptr = m.find_ptr(ctx)? ?? return Err(ctx.bug("bitcode: no ptr for an address"))
+            let i64 = m.find_int(ctx, 64)? ?? return Err(ctx.bug("bitcode: no i64 for an address"))
+            fields.extend_from_slice(&[
+                i8.raw() as u64,
+                ptr.raw() as u64,
+                numbers.global(g) as u64,
+                i64.raw() as u64,
+                value_number(ctx, numbers, local, Value.Const(index))? as u64,
+            ])?
+            Ok(codes.CST_CE_GEP_OLD)
+        },
+        .InlineAsm(fn_ty, text, constraints) => {
+            fields.extend_from_slice(&[fn_ty.raw() as u64, ASM_SIDE_EFFECTS])?
+            push_counted(fields, m.text_of(text))?
+            push_counted(fields, m.text_of(constraints))?
+            Ok(codes.CST_INLINEASM)
+        },
+    }
+}
+
+// The flags of an inline assembly record: bit 0, side effects; no stack alignment, AT&T dialect,
+// does not unwind.
+const ASM_SIDE_EFFECTS: u64 = 1
+
+// Appends the length of `text`, then its bytes.
+fn push_counted(fields: &mut List(u64), text: []u8) AllocError!void {
+    fields.push(text.len as u64)?
+    for b in text { fields.push(b as u64)? }
+    Ok()
+}
+
+/// The number of `v` outside a function's own values: a global or a constant of `local` or of
+/// the module's block.
+pub fn value_number(ctx: &Ctx, numbers: &Numbering, local: ?&Consts, v: Value) Stop!u32 {
+    match v {
+        .Global(g) => Ok(numbers.global(g)),
+        .Const(c) => {
+            if local is Some(l) and l.number(c) is Some(n) { return Ok(n) }
+            Ok(numbers.consts.number(c) ?? return Err(ctx.bug("bitcode: a constant not numbered")))
+        },
+        .Arg(_) | .Inst(_) => Err(ctx.bug("bitcode: a function's value in a constant")),
+    }
+}
+
+/// `x` of `width` bits, its sign extended to 64.
+pub fn sign_extend(x: u64, width: u32) i64 {
+    if width >= 64 or width == 0 { return x.bit_cast(i64) }
+    let shift = (64 - width) as u64
+    (x.shl_wrapping(shift)).bit_cast(i64).shr_wrapping(shift.bit_cast(i64))
+}
+
+/// LLVM's encoding of a signed value: the magnitude shifted left, the sign in bit 0.
+pub fn signed_vbr(v: i64) u64 {
+    if v >= 0 { return v.bit_cast(u64) << 1 }
+    if v == i64.MIN { return 1 }
+    ((-v).bit_cast(u64) << 1) | 1
+}

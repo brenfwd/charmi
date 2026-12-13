@@ -9,6 +9,7 @@
 // any other way than by saying where it stopped and why.
 
 import backend.abi.parts.CallInfo
+import backend.abi.parts.Conv
 import backend.abi.parts.Part
 import backend.lir.builder.Builder
 import backend.lir.caps.Capabilities
@@ -22,23 +23,30 @@ import backend.lir.inst.AtomicRmw
 import backend.lir.inst.AtomicStore
 import backend.lir.inst.Base
 import backend.lir.inst.Binary
+import backend.lir.inst.BinaryOp
 import backend.lir.inst.BlockId
+import backend.lir.inst.CPUID_WORDS
 import backend.lir.inst.Call
 import backend.lir.inst.Callee
 import backend.lir.inst.Carry
+import backend.lir.inst.CarryOp
 import backend.lir.inst.Class
 import backend.lir.inst.CmpBranch
 import backend.lir.inst.CmpSet
 import backend.lir.inst.CmpTrap
 import backend.lir.inst.Cond
 import backend.lir.inst.Convert
+import backend.lir.inst.ConvertOp
 import backend.lir.inst.Copy
+import backend.lir.inst.Cpuid
 import backend.lir.inst.CtxSwitch
 import backend.lir.inst.Ext
 import backend.lir.inst.FConst
 import backend.lir.inst.Fill
 import backend.lir.inst.FloatBinary
+import backend.lir.inst.FloatBinaryOp
 import backend.lir.inst.FloatUnary
+import backend.lir.inst.FloatUnaryOp
 import backend.lir.inst.Fma
 import backend.lir.inst.IConst
 import backend.lir.inst.Index
@@ -49,6 +57,7 @@ import backend.lir.inst.Operand
 import backend.lir.inst.Order
 import backend.lir.inst.Param
 import backend.lir.inst.PartReg
+import backend.lir.inst.RmwOp
 import backend.lir.inst.Scale
 import backend.lir.inst.Select
 import backend.lir.inst.SlotId
@@ -57,36 +66,29 @@ import backend.lir.inst.Store
 import backend.lir.inst.Switch
 import backend.lir.inst.SymbolId
 import backend.lir.inst.TlsAddr
+import backend.lir.inst.Trampoline
 import backend.lir.inst.TrapArith
 import backend.lir.inst.TrapId
 import backend.lir.inst.TrapOp
 import backend.lir.inst.Unary
+import backend.lir.inst.UnaryOp
 import backend.lir.inst.VReg
-import backend.lir.text.BINARY_OPS
-import backend.lir.text.CARRY_OPS
-import backend.lir.text.CLASSES
-import backend.lir.text.CONDS
-import backend.lir.text.CONVERT_OPS
-import backend.lir.text.CONVS
-import backend.lir.text.FLOAT_BINARY_OPS
-import backend.lir.text.FLOAT_UNARY_OPS
-import backend.lir.text.ORDERS
+import backend.lir.inst.Xgetbv
 import backend.lir.text.Printer
-import backend.lir.text.RMW_OPS
-import backend.lir.text.TRAP_OPS
-import backend.lir.text.UNARY_OPS
+import backend.lir.text.TRAP_SUFFIX
 import backend.lir.text.is_digit
 import backend.lir.text.is_name_byte
-import backend.lir.text.named_in
 import backend.lir.verify.verify
 import base.ctx.Ctx
 import base.decl.Decls
 import base.stop.Stop
+import base.stop.fatal_bug
 import base.sym.Sym
 import base.text.push_unescaped
 import cir.scan.Scan
 import std.heap
 import std.mem
+import std.meta.variant.from_text
 import std.str
 import std.testing
 import types.kit.Kit
@@ -209,8 +211,7 @@ pub const Reader = struct {
         self.spaces()
         let name = self.name()?
         self.spaces()
-        let conv = named_in(&CONVS, self.word())
-            ?? return Err(self.fail("expected `c` or `charmi`"))
+        let conv = from_text(Conv, self.word()) ?? return Err(self.fail("expected `c` or `charmi`"))
         self.spaces()
         self.word_is("ptr", "expected `ptr`")?
         self.spaces()
@@ -249,7 +250,10 @@ pub const Reader = struct {
             next += 1
             self.byte_is(b':', "expected `:`")?
             self.eol()?
-            b.begin(BlockId.try_from(label) ?? BlockId.MIN)?
+            b.begin(
+                BlockId.try_from(label)
+                    ?? fatal_bug("backend.lir.read: no `BlockId` has this number"),
+            )?
             self.skip()
             var ended = false
             while not self.at_label() and not self.byte_at(b'}') {
@@ -293,7 +297,7 @@ pub const Reader = struct {
             let number = self.digits() ?? return Ok()
             if not self.byte_at(b':') { return Ok() }
             self.at += 1
-            let class = named_in(&CLASSES, self.word()) ?? return Ok()
+            let class = from_text(Class, self.word()) ?? return Ok()
             // A register number is below the number of definitions, which the text bounds.
             if number as usize >= self.text.len {
                 return Err(self.fail("a register number too large"))
@@ -316,6 +320,7 @@ pub const Reader = struct {
         match word {
             "program" => self.decl_symbol(b, scope, .Program),
             "foreign" => self.decl_symbol(b, scope, .Foreign),
+            "linker" => self.decl_symbol(b, scope, .Linker),
             "slot" => {
                 let slot = self.id(b's', "expected a slot")?
                 if slot != scope.slots {
@@ -392,7 +397,10 @@ pub const Reader = struct {
                 let reg = self.reg(scope)?
                 self.byte_is(b':', "expected `:` and the class of the register")?
                 let class = self.class()?
-                let declared = *(scope.classes.get(reg.raw() as usize) ?? &None)
+                let declared = *(scope.classes.get(reg.raw() as usize)
+                    ?? fatal_bug(
+                        "backend.lir.read: `classes` was asked for an id it did not issue",
+                    ))
                 if declared != Some(class) {
                     return Err(self.fail("a register defined with two classes"))
                 }
@@ -420,70 +428,79 @@ pub const Reader = struct {
     // The instruction named `word`, whose operands are at the position.  Its definitions are
     // `scope.defs`; `inst` checks that it wanted as many as there are.
     fn operation(self: &mut Reader, scope: &mut Scope, word: []u8, start: usize) ReadError!Inst {
-        let dst = *(scope.defs.first() ?? &VReg.MIN)
-        let second = *(scope.defs.get(1) ?? &VReg.MIN)
-        if named_in(&UNARY_OPS, word) is Some(op) {
-            return Ok(.Unary(Unary { op, dst, a: self.reg(scope)? }))
+        if from_text(UnaryOp, word) is Some(op) {
+            return Ok(.Unary(Unary { op, dst: self.def(scope, 0)?, a: self.reg(scope)? }))
         }
-        if named_in(&CONVERT_OPS, word) is Some(op) {
-            return Ok(.Convert(Convert { op, dst, a: self.reg(scope)? }))
+        if from_text(ConvertOp, word) is Some(op) {
+            return Ok(.Convert(Convert { op, dst: self.def(scope, 0)?, a: self.reg(scope)? }))
         }
-        if named_in(&BINARY_OPS, word) is Some(op) {
+        if from_text(BinaryOp, word) is Some(op) {
             let a = self.reg(scope)?
-            return Ok(.Binary(Binary { op, dst, a, b: self.next_operand(scope)? }))
+            return Ok(.Binary(Binary {
+                op,
+                dst: self.def(scope, 0)?,
+                a,
+                b: self.next_operand(scope)?
+            }))
         }
-        if named_in(&CARRY_OPS, word) is Some(op) {
+        if from_text(CarryOp, word) is Some(op) {
             let a = self.reg(scope)?
             let b = self.next_reg(scope)?
             return Ok(.Carry(Carry {
                 op,
-                dst,
-                carry_out: second,
+                dst: self.def(scope, 0)?,
+                carry_out: self.def(scope, 1)?,
                 a,
                 b,
                 carry_in: self.next_reg(scope)?
             }))
         }
-        if named_in(&FLOAT_UNARY_OPS, word) is Some(op) {
-            return Ok(.FloatUnary(FloatUnary { op, dst, a: self.reg(scope)? }))
+        if from_text(FloatUnaryOp, word) is Some(op) {
+            return Ok(.FloatUnary(FloatUnary { op, dst: self.def(scope, 0)?, a: self.reg(scope)? }))
         }
-        if named_in(&FLOAT_BINARY_OPS, word) is Some(op) {
+        if from_text(FloatBinaryOp, word) is Some(op) {
             let a = self.reg(scope)?
-            return Ok(.FloatBinary(FloatBinary { op, dst, a, b: self.next_reg(scope)? }))
+            return Ok(.FloatBinary(FloatBinary {
+                op,
+                dst: self.def(scope, 0)?,
+                a,
+                b: self.next_reg(scope)?
+            }))
         }
-        if word.len > 1 and named_in(&TRAP_OPS, word.slice(1, word.len) ?? word) is Some(op) {
-            let sign = *(word.get(0) ?? &0)
-            if sign == b's' or sign == b'u' { return self.trap_arith(scope, op, sign == b's', dst) }
+        if checked_word(word) is Some((op, signed)) {
+            return self.trap_arith(scope, op, signed, self.def(scope, 0)?)
         }
-        self.keyword(scope, word, start, dst, second)
+        self.keyword(scope, word, start)
+    }
+
+    // Definition `index` that the text wrote before `=`.  An instruction that needs more than were
+    // written is refused (the count is checked again once the instruction is built).
+    fn def(self: &mut Reader, scope: &Scope, index: usize) ReadError!VReg {
+        let Some(reg) = scope.defs.get(index) else {
+            return Err(self.fail("the instruction defines another number of registers"))
+        }
+        Ok(*reg)
     }
 
     // The instructions that are not one of a table of operations.
-    fn keyword(
-        self: &mut Reader,
-        scope: &mut Scope,
-        word: []u8,
-        start: usize,
-        dst: VReg,
-        second: VReg,
-    ) ReadError!Inst {
+    fn keyword(self: &mut Reader, scope: &mut Scope, word: []u8, start: usize) ReadError!Inst {
         match word {
-            "iconst" => Ok(.IConst(IConst { dst, value: self.constant()? })),
-            "fconst" => Ok(.FConst(FConst { dst, bits: self.hex()? })),
-            "addr" => Ok(.AddrOf(AddrOf { dst, addr: self.addr(scope)? })),
-            "tls_addr" => self.tls_addr(scope, dst),
+            "iconst" => Ok(.IConst(IConst { dst: self.def(scope, 0)?, value: self.constant()? })),
+            "fconst" => Ok(.FConst(FConst { dst: self.def(scope, 0)?, bits: self.hex()? })),
+            "addr" => Ok(.AddrOf(AddrOf { dst: self.def(scope, 0)?, addr: self.addr(scope)? })),
+            "tls_addr" => self.tls_addr(scope, self.def(scope, 0)?),
             "cmp_trap" => self.cmp_trap(scope),
-            "fma" => self.fma(scope, dst),
-            "cmp_set" => self.cmp_set(scope, dst),
-            "select" => self.select(scope, dst),
-            "load" => self.load(scope, dst),
+            "fma" => self.fma(scope, self.def(scope, 0)?),
+            "cmp_set" => self.cmp_set(scope, self.def(scope, 0)?),
+            "select" => self.select(scope, self.def(scope, 0)?),
+            "load" => self.load(scope, self.def(scope, 0)?),
             "store" => self.store(scope),
             "copy" => self.copy(scope),
             "fill" => self.fill(scope),
-            "atomic_load" => self.atomic_load(scope, dst),
+            "atomic_load" => self.atomic_load(scope, self.def(scope, 0)?),
             "atomic_store" => self.atomic_store(scope),
-            "atomic_rmw" => self.atomic_rmw(scope, dst),
-            "atomic_cmpxchg" => self.cmpxchg(scope, dst, second),
+            "atomic_rmw" => self.atomic_rmw(scope, self.def(scope, 0)?),
+            "atomic_cmpxchg" => self.cmpxchg(scope, self.def(scope, 0)?, self.def(scope, 1)?),
             "fence" => Ok(.Fence(self.order()?)),
             "jump" => Ok(.Jump(self.label(scope)?)),
             "cmp_branch" => self.cmp_branch(scope),
@@ -493,8 +510,14 @@ pub const Reader = struct {
             "unreachable" => Ok(.Unreachable),
             "call" => self.call(scope),
             "ctx_switch" => self.ctx_switch(scope),
-            "param" => Ok(.Param(Param { dst, part: self.part()? })),
-            "stack_check" => Ok(.StackCheck(StackCheck { dst, limit: self.reg(scope)? })),
+            "trampoline" => self.trampoline(scope),
+            "cpuid" => self.cpuid(scope),
+            "xgetbv" => Ok(.Xgetbv(Xgetbv { dst: self.def(scope, 0)?, index: self.reg(scope)? })),
+            "param" => Ok(.Param(Param { dst: self.def(scope, 0)?, part: self.part()? })),
+            "stack_check" => Ok(.StackCheck(StackCheck {
+                dst: self.def(scope, 0)?,
+                limit: self.reg(scope)?
+            })),
             "pos" => Ok(.Pos(self.count("expected a position")?)),
             _ => {
                 Err(self.fail_at(start, "expected an instruction"))
@@ -551,7 +574,9 @@ pub const Reader = struct {
     // `load ADDR`, or `load s16 ADDR` for a memory class narrower than the register's.
     fn load(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
         if self.byte_at(b'[') {
-            let mem = *(scope.classes.get(dst.raw() as usize) ?? &None) ?? Class.I64
+            let mem = *(scope.classes.get(dst.raw() as usize)
+                ?? fatal_bug("backend.lir.read: `classes` was asked for an id it did not issue"))
+                ?? Class.I64
             return Ok(.Load(Load { dst, mem, ext: .Zero, addr: self.addr(scope)? }))
         }
         let ext: Ext = if self.byte_at(b's') { .Sign } else { .Zero }
@@ -605,7 +630,7 @@ pub const Reader = struct {
     }
 
     fn atomic_rmw(self: &mut Reader, scope: &mut Scope, dst: VReg) ReadError!Inst {
-        let op = named_in(&RMW_OPS, self.word())
+        let op = from_text(RmwOp, self.word())
             ?? return Err(self.fail("expected an atomic operation"))
         self.spaces()
         let ptr = self.reg(scope)?
@@ -675,8 +700,7 @@ pub const Reader = struct {
 
     // `call CONV callee (args) [-> (results)] [stack N] [variadic]`.
     fn call(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
-        let conv = named_in(&CONVS, self.word())
-            ?? return Err(self.fail("expected `c` or `charmi`"))
+        let conv = from_text(Conv, self.word()) ?? return Err(self.fail("expected `c` or `charmi`"))
         self.spaces()
         let callee: Callee = if self.at_reg() {
             .Indirect(self.reg(scope)?)
@@ -711,6 +735,21 @@ pub const Reader = struct {
             args: scope.args.as_slice(),
             results: scope.results.as_slice()
         }))
+    }
+
+    fn trampoline(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        let prepare = self.symbol(scope)?
+        self.comma()?
+        Ok(.Trampoline(Trampoline { prepare, start: self.symbol(scope)? }))
+    }
+
+    // `d0, d1, d2, d3 = cpuid leaf, subleaf`: the definitions are those written; `inst` checks
+    // that there are four.
+    fn cpuid(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
+        var dst = [VReg.MIN] ** CPUID_WORDS
+        for k in 0..CPUID_WORDS { dst[k] = self.def(scope, k)? }
+        let leaf = self.reg(scope)?
+        Ok(.Cpuid(Cpuid { dst, leaf, subleaf: self.next_reg(scope)? }))
     }
 
     fn ctx_switch(self: &mut Reader, scope: &mut Scope) ReadError!Inst {
@@ -963,21 +1002,21 @@ pub const Reader = struct {
     }
 
     pub(package) fn class(self: &mut Reader) ReadError!Class {
-        self.word_in(&CLASSES, "expected a class: i8, i16, i32, i64, f32 or f64")
+        self.word_in(Class, "expected a class: i8, i16, i32, i64, f32 or f64")
     }
 
     fn cond(self: &mut Reader) ReadError!Cond {
-        let cond = self.word_in(&CONDS, "expected a condition")?
+        let cond = self.word_in(Cond, "expected a condition")?
         self.spaces()
         Ok(cond)
     }
 
-    fn order(self: &mut Reader) ReadError!Order { self.word_in(&ORDERS, "expected an ordering") }
+    fn order(self: &mut Reader) ReadError!Order { self.word_in(Order, "expected an ordering") }
 
-    // The value the next word names in `table`.
-    fn word_in(self: &mut Reader, comptime E: type, table: [](E, []u8), what: []u8) ReadError!E {
+    // The variant of `E` the next word names.
+    fn word_in(self: &mut Reader, comptime E: type, what: []u8) ReadError!E {
         let start = self.at
-        if named_in(table, self.word()) is Some(value) { return Ok(value) }
+        if from_text(E, self.word()) is Some(value) { return Ok(value) }
         Err(self.fail_at(start, what))
     }
 
@@ -990,7 +1029,7 @@ pub const Reader = struct {
             defined,
             "a register without a definition",
         )?
-        Ok(VReg.try_from(number) ?? VReg.MIN)
+        Ok(VReg.try_from(number) ?? fatal_bug("backend.lir.read: no `VReg` has this number"))
     }
 
     // `, ` and a register.
@@ -1016,7 +1055,7 @@ pub const Reader = struct {
             scope.blocks,
             "a block the function does not have",
         )?
-        Ok(BlockId.try_from(number) ?? BlockId.MIN)
+        Ok(BlockId.try_from(number) ?? fatal_bug("backend.lir.read: no `BlockId` has this number"))
     }
 
     fn slot(self: &mut Reader, scope: &Scope) ReadError!SlotId {
@@ -1026,7 +1065,7 @@ pub const Reader = struct {
             scope.slots,
             "a slot the function does not declare",
         )?
-        Ok(SlotId.try_from(number) ?? SlotId.MIN)
+        Ok(SlotId.try_from(number) ?? fatal_bug("backend.lir.read: no `SlotId` has this number"))
     }
 
     fn site(self: &mut Reader, scope: &Scope) ReadError!TrapId {
@@ -1036,7 +1075,7 @@ pub const Reader = struct {
             scope.traps,
             "a trap site the function does not declare",
         )?
-        Ok(TrapId.try_from(number) ?? TrapId.MIN)
+        Ok(TrapId.try_from(number) ?? fatal_bug("backend.lir.read: no `TrapId` has this number"))
     }
 
     // `letter` and a number below `limit`; `outside` names a number at or past it.
@@ -1096,6 +1135,16 @@ pub const Reader = struct {
         self.at += 1
         Ok()
     }
+}
+
+// The operation and sign of a checked-operation word: `sadd_trap` is `(TrapOp.Add, true)`.
+fn checked_word(word: []u8) ?(TrapOp, bool) {
+    let sign = *(word.get(0) ?? return None)
+    if sign != b's' and sign != b'u' { return None }
+    let suffix_at = word.len.checked_sub(TRAP_SUFFIX.len) ?? return None
+    if (word.slice(suffix_at, word.len) ?? "") != TRAP_SUFFIX { return None }
+    let op = from_text(TrapOp, word.slice(1, suffix_at) ?? return None) ?? return None
+    Some((op, sign == b's'))
 }
 
 fn hex_digit(byte: u8) ?u8 {
@@ -1220,7 +1269,7 @@ test "the verifier refuses each broken function for its rule" (alloc: Allocator)
     expect reason is None
     let (functions, first_wrong) = counts?
     testing.expect_eq(usize, 0, first_wrong)?
-    testing.expect_eq(usize, 35, functions)?
+    testing.expect_eq(usize, 38, functions)?
 }
 
 const CASE_END = "====\n"

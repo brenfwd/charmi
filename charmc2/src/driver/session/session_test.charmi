@@ -1,0 +1,423 @@
+// driver.session.session_test: a session over the fixture project, with the stand-in `body`
+// (`driver.session.kit`): what a check reports, what an edit recomputes, that the report is the
+// same for any thread count, cold or warm, and in a fresh session; the cold path through a saved
+// table; cancellation.
+
+import base.ctx.StopReason
+import base.hash.Fingerprint
+import base.stop.Stop
+import driver.cache.cache.Cache
+import driver.cache.cache.NullCache
+import driver.cache.table.Explain
+import driver.cache.table.TableKey
+import driver.session.base.Base
+import driver.session.inputs.Inputs
+import driver.session.kit.EditableFiles
+import driver.session.kit.FILES
+import driver.session.kit.Fixture
+import driver.session.kit.MemCache
+import driver.session.kit.TOY
+import driver.session.session.Options
+import driver.session.session.Session
+import jobs.pool.Config
+import jobs.pool.Pool
+import sema.queries.key.Item
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.Names
+import std.mem
+import std.sync.Atomic
+import std.testing
+import std.time
+
+// The functions of the fixture: main, bad_one, helper, bad_two, three, area, alone.
+const FUNCTIONS: u64 = 7
+
+// What the fixture's query table depends on.
+fn table_key(settings: Fingerprint) TableKey {
+    TableKey { compiler: Fingerprint.from_bytes(&([7u8] ** 16)), settings, root: "app" }
+}
+
+// A fresh session over `loader` on `threads` threads: its report rendered into `out`, and the
+// number of `body` results the check computed.
+fn fresh_report(
+    alloc: Allocator,
+    loader: &EditableFiles,
+    threads: u32,
+    out: &mut List(u8),
+) Stop!u64 {
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(threads),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    var session = Session.open(
+        alloc,
+        &base,
+        &inputs,
+        Options { wiring: TOY },
+        &mut pool,
+        loader,
+        &cache,
+    )?
+    defer session.deinit()
+    check_into(&mut session, &mut pool, alloc, out)
+}
+
+// The report of a fresh session (a new program and engine) on the tables and pool of a live one.
+fn fresh_beside(
+    alloc: Allocator,
+    base: &Base,
+    inputs: &Inputs,
+    pool: &mut Pool,
+    loader: &EditableFiles,
+    out: &mut List(u8),
+) Stop!void {
+    let cache = NullCache.init()
+    var fresh = Session.open(alloc, base, inputs, Options { wiring: TOY }, pool, loader, &cache)?
+    defer fresh.deinit()
+    _ = check_into(&mut fresh, pool, alloc, out)?
+    Ok()
+}
+
+// Checks every function of `session`, rendering the report into `out`; the computed count.
+fn check_into(
+    @noescape session: &mut Session,
+    pool: &mut Pool,
+    alloc: Allocator,
+    out: &mut List(u8),
+) Stop!u64 {
+    var roots = List(Item).init(alloc)
+    defer roots.deinit()
+    session.functions(&mut roots)?
+    defer let report = session.check(pool, roots.as_slice())?
+    out.clear()
+    session.render(&report, out)?
+    Ok(report.stats.computed)
+}
+
+test "a check reports what the stand-in finds, in source order" (alloc: Allocator) {
+    defer let loader = EditableFiles.init(alloc)?
+    defer var out = List(u8).init(alloc)
+    _ = fresh_report(alloc, &loader, 1, &mut out)?
+    let text = out.as_slice()
+    testing.expect(mem.index_of_slice(u8, text, "a bad function") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, text, "src/main.charmi:6:1") is Some(_))?
+    testing.expect(mem.index_of_slice(u8, text, "src/util.charmi:3:1") is Some(_))?
+}
+
+test "the report is the same on 1 and 16 threads" (alloc: Allocator) {
+    defer let loader = EditableFiles.init(alloc)?
+    defer var one = List(u8).init(alloc)
+    defer var many = List(u8).init(alloc)
+    _ = fresh_report(alloc, &loader, 1, &mut one)?
+    _ = fresh_report(alloc, &loader, 16, &mut many)?
+    testing.expect_eq(one.as_slice(), many.as_slice())?
+}
+
+// One edit of the fixture: file `file` gets variant `variant` of its text.
+fn edit_text(alloc: Allocator, file: usize, variant: u64) Stop!List(u8) {
+    let (_, text) = FILES[file % FILES.len]
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    match variant % 4 {
+        // The text as it was.
+        0 => out.extend_from_slice(text)?,
+        // Everything one line down: every position moves.
+        1 => {
+            out.push(b'\n')?
+            out.extend_from_slice(text)?
+        },
+        // One more function, with a problem.
+        2 => {
+            out.extend_from_slice(text)?
+            out.extend_from_slice("\nfn bad_extra() i32 { 7 }\n")?
+        },
+        // The problems gone: `bad` renamed.
+        _ => {
+            var rest = text
+            while mem.index_of_slice(u8, rest, "bad") is Some(at) {
+                out.extend_from_slice(rest.slice(0, at) ?? "")?
+                out.extend_from_slice("good")?
+                rest = rest.slice(at + 3, rest.len) ?? ""
+            }
+            out.extend_from_slice(rest)?
+        },
+    }
+    Ok(out)
+}
+
+// The session of the fixture over `loader`, with `cache` and the fixture's table key.
+fn open_session(
+    alloc: Allocator,
+    base: &Base,
+    inputs: &Inputs,
+    pool: &mut Pool,
+    loader: &EditableFiles,
+    cache: dyn &Cache,
+) Stop!Session {
+    Session.open(
+        alloc,
+        base,
+        inputs,
+        Options { wiring: TOY, table: Some(table_key(inputs.settings.fingerprint()?)) },
+        pool,
+        loader,
+        cache,
+    )
+}
+
+test "a revision computes again only the body that was edited" (alloc: Allocator) {
+    defer let loader = EditableFiles.init(alloc)?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(4),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+    defer session.deinit()
+    defer var out = List(u8).init(alloc)
+    // Cold: each function's two inputs (head and body) and its `body`.
+    testing.expect_eq(3 * FUNCTIONS, check_into(&mut session, &mut pool, alloc, &mut out)?)?
+    // Counts are the revision's: a second check adds nothing.
+    testing.expect_eq(3 * FUNCTIONS, check_into(&mut session, &mut pool, alloc, &mut out)?)?
+    // A revision with no edit reads every input again (inputs are compared, not trusted) and
+    // computes no `body`.
+    session.update(&mut pool, &loader, &[])?
+    testing.expect_eq(2 * FUNCTIONS, check_into(&mut session, &mut pool, alloc, &mut out)?)?
+    loader.put(
+        "src/util.charmi",
+        "pub fn helper() void {}\n\npub fn bad_two() void {}\n\nfn three() i32 { 4 }\n",
+    )?
+    session.update(&mut pool, &loader, &["src/util.charmi"])?
+    // The inputs again, and the `body` of `three` alone.
+    testing.expect_eq(2 * FUNCTIONS + 1, check_into(&mut session, &mut pool, alloc, &mut out)?)?
+}
+
+test "after each of 100 random edits the report is a fresh session's" (alloc: Allocator) {
+    defer let loader = EditableFiles.init(alloc)?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(4),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+    defer session.deinit()
+    defer var warm = List(u8).init(alloc)
+    defer var fresh = List(u8).init(alloc)
+    var seed: u64 = 0x9e3779b97f4a7c15
+    for step in 0u32..100 {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        let file = ((seed >> 33) % FILES.len as u64) as usize
+        let text = edit_text(alloc, file, seed >> 40)?
+        let (path, _) = FILES[file]
+        let put = loader.put(path, text.as_slice())
+        text.deinit()
+        put?
+        session.update(&mut pool, &loader, &[path])?
+        _ = check_into(&mut session, &mut pool, alloc, &mut warm)?
+        fresh_beside(alloc, &base, &inputs, &mut pool, &loader, &mut fresh)?
+        testing.expect_eq(step + 1, session.revision())?
+        testing.expect_eq(fresh.as_slice(), warm.as_slice())?
+    }
+}
+
+test "a session from a saved table reports the same, and says why it missed one" (
+    alloc: Allocator,
+) {
+    defer let loader = EditableFiles.init(alloc)?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(4),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    defer let cache = MemCache.init(alloc)
+    defer var warm = List(u8).init(alloc)
+    defer var cold = List(u8).init(alloc)
+    {
+        var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+        defer session.deinit()
+        testing.expect(not session.loaded_table)?
+        _ = check_into(&mut session, &mut pool, alloc, &mut warm)?
+        session.save(&mut pool, &cache)?
+    }
+    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+    defer session.deinit()
+    testing.expect(session.loaded_table)?
+    let key = table_key(inputs.settings.fingerprint()?)
+    testing.expect_eq(Explain.Hit, key.explain(alloc, &cache))?
+    let other = TableKey {
+        compiler: Fingerprint.from_bytes(&([8u8] ** 16)),
+        settings: key.settings,
+        root: "app"
+    }
+    testing.expect_eq(Explain.Compiler, other.explain(alloc, &cache))?
+    let elsewhere = TableKey { compiler: key.compiler, settings: key.settings, root: "lib" }
+    testing.expect_eq(Explain.NeverSaved, elsewhere.explain(alloc, &cache))?
+    _ = check_into(&mut session, &mut pool, alloc, &mut cold)?
+    testing.expect_eq(warm.as_slice(), cold.as_slice())?
+}
+
+test "a root that stops cancels the others; once fixed, the session checks again" (
+    alloc: Allocator,
+) {
+    defer let loader = EditableFiles.init(alloc)?
+    loader.put("src/extra.charmi", "fn alone() void {}\n\nfn broken() void {}\n")?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(4),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+    defer session.deinit()
+    defer var out = List(u8).init(alloc)
+    let stopped = check_into(&mut session, &mut pool, alloc, &mut out)
+    testing.expect(stopped is Err(.Bug))?
+    testing.expect(base.cancelled())?
+    let why: ?StopReason = Session.reason(&pool)
+    testing.expect(why is Some(_))?
+    loader.put("src/extra.charmi", "fn alone() void {}\n")?
+    session.update(&mut pool, &loader, &["src/extra.charmi"])?
+    _ = check_into(&mut session, &mut pool, alloc, &mut out)?
+    defer var fresh = List(u8).init(alloc)
+    fresh_beside(alloc, &base, &inputs, &mut pool, &loader, &mut fresh)?
+    testing.expect_eq(fresh.as_slice(), out.as_slice())?
+}
+
+// The fixture's files, through a loader that cancels the session when it reads `at`.
+const CancellingFiles = @satisfies(Loader) struct {
+    files: &EditableFiles,
+    cancel: &Atomic(bool),
+    at: []u8,
+
+    pub fn read(self: &CancellingFiles, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
+        if path == self.at { self.cancel.store(true, .Release) }
+        self.files.read(alloc, path)
+    }
+
+    pub fn exists(self: &CancellingFiles, @noescape path: []u8) bool { self.files.exists(path) }
+
+    pub fn list(self: &CancellingFiles, alloc: Allocator, @noescape dir: []u8) LoadError!Names {
+        self.files.list(alloc, dir)
+    }
+
+    pub fn canonical(self: &CancellingFiles, alloc: Allocator, @noescape path: []u8) LoadError!List(
+        u8,
+    ) {
+        self.files.canonical(alloc, path)
+    }
+}
+
+test "an update cancelled while it loads new modules loads them on the next update" (
+    alloc: Allocator,
+) {
+    defer let loader = EditableFiles.init(alloc)?
+    loader.put("src/fresh_one.charmi", "pub fn one() void {}\n")?
+    loader.put("src/fresh_two.charmi", "pub fn bad_two_fresh() void {}\n")?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    defer let base = Base.init()?
+    defer let clock = time.manual_clock()
+    defer var pool = Pool.init(
+        alloc,
+        Config.for_threads(4),
+        &base.symbols,
+        &base.cancel,
+        &clock,
+        None,
+    )?
+    let cache = NullCache.init()
+    // The session keeps a borrow of every loader it read through.
+    let cancelling = CancellingFiles {
+        files: &loader,
+        cancel: &base.cancel,
+        at: "src/fresh_one.charmi"
+    }
+    var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+    defer session.deinit()
+    defer var out = List(u8).init(alloc)
+    _ = check_into(&mut session, &mut pool, alloc, &mut out)?
+    // `main` now imports two new modules; reading the first cancels the session, mid-wave.
+    loader.put(
+        "src/main.charmi",
+        "import util\nimport shapes\nimport fresh_one\nimport fresh_two\n\nfn main() void { util.helper() }\n\nfn bad_one() i32 { 1 }\n",
+    )?
+    testing.expect(session.update(&mut pool, &cancelling, &["src/main.charmi"]) is Err(.Cancelled))?
+    // The next update, with nothing edited since, loads what the cancelled one did not.
+    session.update(&mut pool, &loader, &[])?
+    _ = check_into(&mut session, &mut pool, alloc, &mut out)?
+    testing.expect(mem.index_of_slice(u8, out.as_slice(), "src/fresh_two.charmi") is Some(_))?
+    defer var fresh = List(u8).init(alloc)
+    fresh_beside(alloc, &base, &inputs, &mut pool, &loader, &mut fresh)?
+    testing.expect_eq(fresh.as_slice(), out.as_slice())?
+}
+
+test "a check fails with the first root's real stop, on any number of threads" (alloc: Allocator) {
+    defer let loader = EditableFiles.init(alloc)?
+    // Roots are in module path order: the first stop is `Exhausted` (`extra`), then `Bug` (`main`).
+    loader.put("src/extra.charmi", "fn exhausted_first() void {}\n")?
+    loader.put(
+        "src/main.charmi",
+        "import util\nimport shapes\n\nfn broken() void {}\n\nfn broken_too() void {}\n",
+    )?
+    defer let fixture = Fixture.init(alloc)?
+    let inputs = fixture.inputs()
+    for threads in [1u32, 4, 16] {
+        for _ in 0..5 {
+            defer let base = Base.init()?
+            defer let clock = time.manual_clock()
+            defer var pool = Pool.init(
+                alloc,
+                Config.for_threads(threads),
+                &base.symbols,
+                &base.cancel,
+                &clock,
+                None,
+            )?
+            let cache = NullCache.init()
+            var session = open_session(alloc, &base, &inputs, &mut pool, &loader, &cache)?
+            defer session.deinit()
+            defer var out = List(u8).init(alloc)
+            testing.expect(check_into(&mut session, &mut pool, alloc, &mut out) is Err(.Exhausted))?
+        }
+    }
+}

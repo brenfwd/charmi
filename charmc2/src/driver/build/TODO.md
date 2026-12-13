@@ -22,6 +22,24 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
 - **Shard assignment** for the back ends: functions grouped by module and stable hash into a number of shards
   suited to the profile.
 - Status lines and progress on a terminal, `--verbose`, `--timings`, the JSON event stream.
+- **The start-up module and the link** (specification 10.3.1 rule 11, 8.3): `charmc2/runtime/start.charmi` is
+  added to the module set of every program that links (it is outside the package's `src/`, so the compiler's
+  own build never compiles it) and compiled by the program's back end; its object is `Request.runtime` of
+  `backend.link.plan`.  The generated C `main` (`sema/entry`) calls its `start_up(main_stack, run, arg)`.  The
+  driver fills the rest of the `Request` (objects in shard order, `@link` names in module order, the vendored
+  libraries of the target's cache, `--link-arg` words, `--main-stack`, `--no-pie`, debug information, LTO, the
+  output), the `Roots` (the target's LLVM-libc `lib`, the deps cache, the SDK and compiler-rt on macOS), the
+  `Linker` (`CHARMI_LINKER=cc` gives `Driver` with `$CC`, `zig cc -target T` for a cross target, `clang` or
+  `cc`) and the `extern "c"` functions (`ExternDecl`), runs `backend.link.run.link`, prints the plan's text
+  under `--verbose`, and turns `Reported` diagnostics into places.  Acceptance moved here: hello-world and a
+  program using each vendored library build as static-pie executables that start at `charmi_entry` and run
+  (needs the lowering of 10.1's `start.*` and `rt.*` intrinsics), and `backend.link.stack.frame_sizes` feeds
+  the stack-bound check.
+- **The start-up module** (spec 10.3.1 rule 11): the compiler's `runtime/start.charmi` is added to every program
+  it links, at the path `sema.builtin.intrinsics.START_UP_MODULE` (`charmi.start`), in the package
+  `project.refs.START_UP_PACKAGE`, which only the compiler supplies: no dependency may take the name, and a
+  module of the package's own roots below `charmi` is refused, so no other module can claim the path.  Its
+  root is looked up before the package's own roots.
 
 ## Invariants
 

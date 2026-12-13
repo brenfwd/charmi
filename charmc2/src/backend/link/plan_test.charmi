@@ -1,0 +1,222 @@
+// backend.link.plan_test: the plan of each fixture request equals its stored text.
+//
+// Exports nothing.  A fixture (`fixtures/plans/NAME.plan`) is a request, one field per line, then
+// a line `----` and the plan's text:
+//
+//   target TRIPLE          pie | debug | lto      main-stack BYTES
+//   object PATH            runtime PATH           output PATH
+//   link NAME              vendored NAME PATH     link-arg WORD
+//
+// with a path written `{root}/rel` as the plan's text writes it, and `#` lines ignored.  A
+// mismatch prints the plan between marker lines, so a deliberate change is a copy.
+
+import backend.link.plan.Path
+import backend.link.plan.Request
+import backend.link.plan.Root
+import backend.link.plan.Vendored
+import backend.link.plan.plan
+import base.ctx.Ctx
+import base.stop.Stop
+import base.testctx.TestCtx
+import diag.buf.Buf
+import diag.codes.Code
+import std.mem
+import std.str
+import std.str.parse
+import std.testing
+import targets.arch.Platform
+import targets.target.Target
+
+const FIXTURES: [_]([]u8, []u8) = [
+    ("x86_64_static_pie", @embed_file("fixtures/plans/x86_64_static_pie.plan")),
+    ("x86_64_no_pie_debug", @embed_file("fixtures/plans/x86_64_no_pie_debug.plan")),
+    ("aarch64_linux_release", @embed_file("fixtures/plans/aarch64_linux_release.plan")),
+    ("aarch64_macos", @embed_file("fixtures/plans/aarch64_macos.plan")),
+    ("wasm32_wasi", @embed_file("fixtures/plans/wasm32_wasi.plan")),
+]
+
+// The line between a fixture's request and its expected plan.
+const SEPARATOR: []u8 = "----\n"
+
+// A request as a fixture writes it, its lists owned here.
+const Fields = linear struct {
+    target: ?Target,
+    pie: bool,
+    debug: bool,
+    lto: bool,
+    main_stack: u64,
+    objects: List(Path),
+    runtime: ?Path,
+    links: List([]u8),
+    vendored_names: List([]u8),
+    vendored_paths: List(Path),
+    link_args: List([]u8),
+    output: ?Path,
+
+    fn init(alloc: Allocator) Fields {
+        Fields {
+            target: None,
+            pie: false,
+            debug: false,
+            lto: false,
+            main_stack: 0,
+            objects: List(Path).init(alloc),
+            runtime: None,
+            links: List([]u8).init(alloc),
+            vendored_names: List([]u8).init(alloc),
+            vendored_paths: List(Path).init(alloc),
+            link_args: List([]u8).init(alloc),
+            output: None,
+        }
+    }
+
+    fn deinit(self: Fields) void {
+        let Fields { objects, links, vendored_names, vendored_paths, link_args, .. } = self
+        objects.deinit()
+        links.deinit()
+        vendored_names.deinit()
+        vendored_paths.deinit()
+        link_args.deinit()
+    }
+
+    // Reads one line of the request; false when it is not one.
+    fn read(self: &mut Fields, line: []u8) Stop!bool {
+        let (key, value) = split_once(line)
+        match key {
+            "target" => { self.target = Target.parse(value) },
+            "pie" => { self.pie = true },
+            "debug" => { self.debug = true },
+            "lto" => { self.lto = true },
+            "main-stack" => { self.main_stack = parse.parse_uint(value, 10) ?? return Ok(false) },
+            "object" => self.objects.push(path_of(value) ?? return Ok(false))?,
+            "runtime" => { self.runtime = path_of(value) },
+            "output" => { self.output = path_of(value) },
+            "link" => self.links.push(value)?,
+            "link-arg" => self.link_args.push(value)?,
+            "vendored" => {
+                let (name, at) = split_once(value)
+                self.vendored_names.push(name)?
+                self.vendored_paths.push(path_of(at) ?? return Ok(false))?
+            },
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+// The word before the first space and the rest.
+fn split_once(line: []u8) ([]u8, []u8) {
+    let Some(space) = mem.index_of(u8, line, b' ') else { return (line, "") }
+    (line.slice(0, space) ?? "", line.slice(space + 1, line.len) ?? "")
+}
+
+// A path written `{root}/rel` or `{root}`.
+fn path_of(text: []u8) ?Path {
+    for root in [Root.Libc, .Rt, .Sdk, .Build, .Deps] {
+        let name = root.text()
+        if not mem.starts_with(text, name) { continue }
+        let rest = text.slice(name.len, text.len) ?? ""
+        if rest.len == 0 { return Some(Path { root, rel: "" }) }
+        if rest[0] != b'/' { return None }
+        return Some(Path { root, rel: rest.slice(1, rest.len) ?? "" })
+    }
+    None
+}
+
+// The plan text of the request in `text`, or why the fixture is not well formed.
+fn plan_text(alloc: Allocator, request: []u8) !List(u8) {
+    defer var f = Fields.init(alloc)
+    for line in str.split(request, b'\n') {
+        if line.len == 0 or line[0] == b'#' { continue }
+        if not f.read(line)? { return Err(testing.fail(line)) }
+    }
+    defer var vendored = List(Vendored).init(alloc)
+    for (i, name) in f.vendored_names.as_slice().enumerate() {
+        let archive = f.vendored_paths.as_slice().slice(i, i + 1) ?? &[]
+        vendored.push(Vendored { name, archives: archive })?
+    }
+    let req = Request {
+        target: f.target ?? return Err(testing.fail("no target")),
+        pie: f.pie,
+        debug: f.debug,
+        lto: f.lto,
+        main_stack: f.main_stack,
+        objects: f.objects.as_slice(),
+        runtime: f.runtime,
+        links: f.links.as_slice(),
+        vendored: vendored.as_slice(),
+        link_args: f.link_args.as_slice(),
+        output: f.output ?? return Err(testing.fail("no output")),
+    }
+    defer var buf = Buf.for_file(alloc)
+    let made = plan(alloc, &req, &mut buf)? ?? return Err(testing.fail("the request is refused"))
+    defer made.deinit()
+    Ok(made.text(alloc)?)
+}
+
+test "the plan of every fixture request is its stored text" (env: &Env) {
+    let alloc = env.allocator()
+    var wrong: usize = 0
+    for (name, text) in FIXTURES {
+        let Some(at) = mem.index_of_slice(u8, text, SEPARATOR) else {
+            return Err(testing.fail("a fixture without its `----` line"))
+        }
+        let got = plan_text(alloc, text.slice(0, at) ?? "")?
+        defer got.deinit()
+        let want = text.slice(at + SEPARATOR.len, text.len) ?? ""
+        if got.as_slice() != want {
+            env.eprintln("plan {} differs; it is now:\n-- 8< --\n{}-- >8 --", name, got.as_slice())
+            wrong += 1
+        }
+    }
+    testing.expect_eq(0usize, wrong)?
+}
+
+test "the same request gives the same plan" (alloc: Allocator) {
+    let (_, text) = FIXTURES[0]
+    let at = mem.index_of_slice(u8, text, SEPARATOR) ?? return Err(testing.fail("no `----`"))
+    let first = plan_text(alloc, text.slice(0, at) ?? "")?
+    defer first.deinit()
+    let second = plan_text(alloc, text.slice(0, at) ?? "")?
+    defer second.deinit()
+    testing.expect_eq([]u8, first.as_slice(), second.as_slice())?
+}
+
+test "`@link(\"dl\")` is refused with F0202 on Linux and WebAssembly, and nothing is planned" (
+    alloc: Allocator,
+) {
+    // Diagnostics live in the job's memory.
+    defer var kit = TestCtx.init(alloc)?
+    let ctx = kit.ctx()
+    let checked = refuses_dl(&ctx)
+    TestCtx.done(ctx, checked)?
+}
+
+// Plans a request with `@link("dl")` for each static target.
+fn refuses_dl(ctx: &Ctx) Stop!void {
+    let alloc = ctx.alloc()
+    for platform in [Platform.X86_64Linux, .Aarch64Linux, .Wasm32Wasi] {
+        let req = Request {
+            target: Target.init(platform),
+            pie: true,
+            debug: false,
+            lto: false,
+            main_stack: 0,
+            objects: &[],
+            runtime: None,
+            links: &["m", "dl"],
+            vendored: &[],
+            link_args: &[],
+            output: Path { root: .Build, rel: "main" },
+        }
+        defer var buf = Buf.for_file(alloc)
+        if plan(alloc, &req, &mut buf)? is Some(made) {
+            made.deinit()
+            return Err(ctx.bug("test: a plan with `@link(\"dl\")`"))
+        }
+        let first = buf.as_slice().get(0) ?? return Err(ctx.bug("test: no diagnostic"))
+        if buf.len() != 1 or first.code != Code.StaticUnavailable {
+            return Err(ctx.bug("test: not one F0202"))
+        }
+    }
+}

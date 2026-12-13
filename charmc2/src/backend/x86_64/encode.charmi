@@ -303,6 +303,8 @@ pub const EncodeError = enum {
     /// an address the machine cannot form: `rsp` as an index, an index beside `rip`, a symbol
     /// displacement without `rip`, a thread-pointer offset beside `rip`
     BadAddress,
+    /// more bytes than the 15 an instruction may have (Intel SDM vol. 2, 2.3.11)
+    TooLong,
 }
 
 /// The bytes of `inst`, for a CPU with `features`.
@@ -322,7 +324,7 @@ pub fn encode(inst: &Inst, features: Features) EncodeError!Encoded {
     out.prefixes(inst, row, &fields)
     out.opcode(inst, row, &fields)
     out.operands(inst, row, &fields)?
-    Ok(out.finish(row_index.truncate(u8)))
+    out.finish(row_index.truncate(u8))
 }
 
 // True when the operands of `inst` are the kinds of `row`, at a size it takes.
@@ -501,17 +503,32 @@ fn check_address(mem: &Mem) EncodeError!void {
 const Writer = struct {
     bytes: [MAX_LEN]u8,
     len: usize,
+    // A byte past `MAX_LEN` was put: `finish` refuses the instruction.
+    too_long: bool,
+    // A REX prefix was written, which a GOT load's relocation kind tells the linker.
+    rex: bool,
     // The symbol field, its addend as written until `finish` makes it relative to the end.
     reloc: ?Reloc,
     patch: ?Patch,
 
-    fn init() Writer { Writer { bytes: [0u8] ** MAX_LEN, len: 0, reloc: None, patch: None } }
+    fn init() Writer {
+        Writer {
+            bytes: [0u8] ** MAX_LEN,
+            len: 0,
+            too_long: false,
+            rex: false,
+            reloc: None,
+            patch: None,
+        }
+    }
 
     fn put(self: &mut Writer, byte: u8) {
-        if self.len < MAX_LEN {
-            self.bytes[self.len] = byte
-            self.len += 1
+        let Some(slot) = self.bytes.get_mut(self.len) else {
+            self.too_long = true
+            return
         }
+        *slot = byte
+        self.len += 1
     }
 
     // The low `width` bytes of `value`, little-endian.
@@ -547,7 +564,10 @@ const Writer = struct {
             .PF3 => self.put(Legacy.REP),
         }
         let rex = Rex.BASE | rex_bits(inst, row, fields)
-        if rex != Rex.BASE or fields.byte_rex { self.put(rex) }
+        if rex != Rex.BASE or fields.byte_rex {
+            self.put(rex)
+            self.rex = true
+        }
     }
 
     // The three-byte VEX prefix (128 bits, the row's map, its prefix as pp).
@@ -662,7 +682,10 @@ const Writer = struct {
                 self.put_le(d as i64, width)
             },
             .Symbol(sym, addend) => self.put_reloc(.Pc32, sym, addend as i64, FieldBytes.DWORD),
-            .Got(sym) => self.put_reloc(.X86GotLoad32, sym, 0, FieldBytes.DWORD),
+            .Got(sym) => {
+                let kind = if self.rex { RelocKind.X86RexGotLoad32 } else { RelocKind.X86GotLoad32 }
+                self.put_reloc(kind, sym, 0, FieldBytes.DWORD)
+            },
             .TpOff(sym, addend) => self.put_reloc(
                 .X86TpOff32,
                 sym,
@@ -673,7 +696,8 @@ const Writer = struct {
     }
 
     // The finished instruction: a pc-relative relocation's addend is made relative to the end.
-    fn finish(self: Writer, row: u8) Encoded {
+    fn finish(self: Writer, row: u8) EncodeError!Encoded {
+        if self.too_long { return Err(.TooLong) }
         let len = self.len.truncate(u8)
         let reloc = if self.reloc is Some(r) {
             let to_end = (len - r.at) as i64
@@ -687,7 +711,7 @@ const Writer = struct {
         } else {
             None
         }
-        Encoded { bytes: self.bytes, len, reloc, patch: self.patch, row }
+        Ok(Encoded { bytes: self.bytes, len, reloc, patch: self.patch, row })
     }
 }
 
@@ -738,4 +762,12 @@ test "what cannot be encoded says why" {
     let rsp_index = Mem.indexed(.Rax, .Rsp, .X1, 0)
     expect encode(&Inst.of2(.Mov, .B64, .Gpr(.Rax), .Mem(rsp_index)), all) is Err(.BadAddress)
     expect encode(&Inst.of2(.Mov, .B64, .Gpr(.Rax), .Imm(0x1_0000_0000)), all) is Err(.NoForm)
+}
+
+test "a sixteenth byte refuses the instruction instead of being dropped" {
+    var out = Writer.init()
+    for _ in 0..MAX_LEN { out.put(0x66) }
+    expect out.finish(0) is Ok(_)
+    out.put(0x90)
+    expect out.finish(0) is Err(.TooLong)
 }

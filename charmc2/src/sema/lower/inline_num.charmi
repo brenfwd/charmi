@@ -32,7 +32,6 @@ import cir.inst.BinaryOp
 import cir.inst.Cast
 import cir.inst.CastKind
 import cir.inst.IntArm
-import cir.inst.Intrinsic
 import cir.inst.Operand
 import cir.inst.SwitchInt
 import sema.lower.expr
@@ -52,35 +51,32 @@ import types.key.TypeKey
 import types.key.USIZE
 import types.key.float_type
 
+// The IEEE 754 binary32 and binary64 formats: the offset of the stored exponent and the width of
+// the stored fraction.
+const F32_EXPONENT_BIAS: u32 = 127
+const F64_EXPONENT_BIAS: u32 = 1023
+const F32_FRACTION_BITS: u32 = 23
+const F64_FRACTION_BITS: u32 = 52
+
 /// `x.clamp(lo, hi)`.
 pub fn clamp(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
-    defer var given = List(Operand).init(l.ctx.alloc())
-    kit.evaluate(l, args, &mut given)?
+    let given = kit.arguments(l, args, &[.Value, .Value, .Value])?
     let (x, lo, hi) = (
-        operand_at(l, &given, 0)?,
-        operand_at(l, &given, 1)?,
-        operand_at(l, &given, 2)?,
+        kit.value_at(l, given, 0)?,
+        kit.value_at(l, given, 1)?,
+        kit.value_at(l, given, 2)?,
     )
     let at = expr.dst_place(l, n, dst)?
     let above = l.temp_place(l.tree.ty(n))?
-    let span = l.span(n)?
-    let raise = Intrinsic { dst: Some(above), op: .IntMax, args: l.keep_operands(&[x, lo])? }
-    _ = l.push(.Intrinsic(raise), span)?
-    let cap = Intrinsic { dst: Some(at), op: .IntMin, args: l.keep_operands(&[.Copy(above), hi])? }
-    _ = l.push(.Intrinsic(cap), span)?
-    Ok()
-}
-
-fn operand_at(l: &Lowerer, operands: &List(Operand), index: usize) Deep!Operand {
-    Ok(*(operands.get(index) ?? return Err(kit.missing(l))))
+    kit.intrinsic(l, n, Some(above), .IntMax, &[x, lo])?
+    kit.intrinsic(l, n, Some(at), .IntMin, &[.Copy(above), hi])
 }
 
 /// `x.declassify(why)`.
 pub fn declassify(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void {
-    defer var given = List(Operand).init(l.ctx.alloc())
-    kit.evaluate(l, args, &mut given)?
+    let given = kit.arguments(l, args, &[.Value])?
     let at = expr.dst_place(l, n, dst)?
-    let base = Cast { dst: at, kind: .Distinct, arg: operand_at(l, &given, 0)? }
+    let base = Cast { dst: at, kind: .Distinct, arg: kit.value_at(l, given, 0)? }
     _ = l.push(.Cast(base), l.span(n)?)?
     Ok()
 }
@@ -92,7 +88,7 @@ fn magnitude(kind: IntKind) u32 { kind.bits() - (if kind.signed() { 1 } else { 0
 
 // `2^m - 1` as 128 bits.
 fn ones(m: u32) u128 {
-    if m >= 128 { return u128.MAX }
+    if m >= u128.BITS { return u128.MAX }
     let one: u128 = 1
     one.shl_wrapping(m as u128).saturating_sub(1)
 }
@@ -107,28 +103,52 @@ fn low_bits(kind: IntKind) u128 {
 
 // The bits of `2^m` in a float of `kind` (`m` up to 128; `2^128` is infinity in an `f32`).
 fn pow2_bits(kind: FloatKind, m: u32) u64 {
+    ((exponent_bias(kind) + m) as u64).shl_wrapping(fraction_bits(kind) as u64)
+}
+
+// The offset of the stored exponent of a float of `kind`.
+fn exponent_bias(kind: FloatKind) u32 {
     match kind {
-        .F32 => ((127 + m) as u64) << 23,
-        .F64 => ((1023 + m) as u64) << 52,
+        .F32 => F32_EXPONENT_BIAS,
+        .F64 => F64_EXPONENT_BIAS,
+    }
+}
+
+// The width of the stored fraction of a float of `kind`, without the hidden bit.
+fn fraction_bits(kind: FloatKind) u32 {
+    match kind {
+        .F32 => F32_FRACTION_BITS,
+        .F64 => F64_FRACTION_BITS,
     }
 }
 
 fn sign_bit(kind: FloatKind) u64 {
     match kind {
-        .F32 => 1 << 31,
-        .F64 => 1 << 63,
+        .F32 => 1 << (u32.BITS - 1),
+        .F64 => 1 << (u64.BITS - 1),
     }
 }
 
 // The width of the significand of a float, hidden bit included.
-fn significand(kind: FloatKind) u32 {
-    match kind {
-        .F32 => 24,
-        .F64 => 53,
-    }
-}
+fn significand(kind: FloatKind) u32 { fraction_bits(kind) + 1 }
 
 // ---- the tests of an exact conversion
+
+// Casts `v` by `first` into a temporary of type `via`, then that by `second` into a temporary of
+// type `back`: the two temporaries.
+fn round_trip(
+    l: &mut Lowerer,
+    n: NodeId,
+    v: Operand,
+    first: (CastKind, TypeId),
+    second: (CastKind, TypeId),
+) Deep!(PlaceId, PlaceId) {
+    let (via, back) = (l.temp_place(first.1)?, l.temp_place(second.1)?)
+    let span = l.span(n)?
+    _ = l.push(.Cast(Cast { dst: via, kind: first.0, arg: v }), span)?
+    _ = l.push(.Cast(Cast { dst: back, kind: second.0, arg: .Copy(via) }), span)?
+    Ok((via, back))
+}
 
 // `a and b` of two optional conditions.
 fn both(l: &mut Lowerer, n: NodeId, a: ?Operand, b: ?Operand, op: BinaryOp) Deep!?Operand {
@@ -173,11 +193,7 @@ fn int_to_float(
 ) Deep!?Operand {
     if magnitude(s) <= significand(t) { return Ok(None) }
     let float = float_type(t)
-    let converted = l.temp_place(float)?
-    let back = l.temp_place(src)?
-    let span = l.span(n)?
-    _ = l.push(.Cast(Cast { dst: converted, kind: .IntToFloat, arg: v }), span)?
-    _ = l.push(.Cast(Cast { dst: back, kind: .FloatToInt, arg: .Copy(converted) }), span)?
+    let (converted, back) = round_trip(l, n, v, (.IntToFloat, float), (.FloatToInt, src))?
     let same = kit.compare(l, n, .Eq, .Copy(back), v)?
     let limit = kit.float_const(l, float, pow2_bits(t, magnitude(s)))?
     let below = kit.compare(l, n, .Lt, .Copy(converted), limit)?
@@ -193,8 +209,7 @@ fn float_to_int(
     t: IntKind,
 ) Deep!?Operand {
     let whole = l.temp_place(src)?
-    let cut = Intrinsic { dst: Some(whole), op: .FloatTrunc, args: l.keep_operands(&[v])? }
-    _ = l.push(.Intrinsic(cut), l.span(n)?)?
+    kit.intrinsic(l, n, Some(whole), .FloatTrunc, &[v])?
     let exact = kit.compare(l, n, .Eq, .Copy(whole), v)?
     let least_bits = if t.signed() { pow2_bits(s, t.bits() - 1) | sign_bit(s) } else { 0 }
     let least = kit.compare(l, n, .Ge, v, kit.float_const(l, src, least_bits)?)?
@@ -212,10 +227,13 @@ fn float_to_float(
     t: FloatKind,
 ) Deep!?Operand {
     if s == .F32 or t == .F64 { return Ok(None) }
-    let (narrow, wide) = (l.temp_place(float_type(t))?, l.temp_place(float_type(s))?)
-    let span = l.span(n)?
-    _ = l.push(.Cast(Cast { dst: narrow, kind: .FloatNarrow, arg: v }), span)?
-    _ = l.push(.Cast(Cast { dst: wide, kind: .FloatWiden, arg: .Copy(narrow) }), span)?
+    let (_, wide) = round_trip(
+        l,
+        n,
+        v,
+        (.FloatNarrow, float_type(t)),
+        (.FloatWiden, float_type(s)),
+    )?
     let same = kit.compare(l, n, .Eq, .Copy(wide), v)?
     let not_a_number = kit.compare(l, n, .Ne, v, v)?
     both(l, n, Some(same), Some(not_a_number), .BitOr)
@@ -254,8 +272,7 @@ fn vector_condition(
     for lane in 0..from.lanes as u32 {
         let held = l.temp_place(from.of)?
         let index = kit.int_const(l, USIZE, lane as u128)?
-        let read = Intrinsic { dst: Some(held), op: .VecLane, args: l.keep_operands(&[v, index])? }
-        _ = l.push(.Intrinsic(read), l.span(n)?)?
+        kit.intrinsic(l, n, Some(held), .VecLane, &[v, index])?
         let one = scalar_condition(l, n, .Copy(held), source, target)?
         all = both(l, n, all, one, .BitAnd)?
     }
@@ -378,7 +395,7 @@ pub fn try_from(l: &mut Lowerer, n: NodeId, args: []NodeId, dst: Dst) Deep!void 
 // Whether the discriminant `bits` of a tag that is `signed` or not fits the integer kind `s`.
 fn fits(bits: u128, tag_signed: bool, s: IntKind) bool {
     let half: u128 = 1
-    let negative = tag_signed and bits >= half.shl_wrapping(127)
+    let negative = tag_signed and bits >= half.shl_wrapping((u128.BITS - 1) as u128)
     if negative { return s.signed() and bits >= low_bits(s) }
     bits <= high_bits(s)
 }

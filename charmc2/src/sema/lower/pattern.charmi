@@ -161,6 +161,17 @@ pub fn let_pattern(l: &mut Lowerer, n: NodeId, v: LetPat) Deep!void {
     Ok()
 }
 
+// Declares the tree local `id` in the open scope and writes the value held at `from` to it.
+fn bind_value(l: &mut Lowerer, n: NodeId, id: TtLocal, from: PlaceId) Deep!void {
+    let local = l.local(id)?
+    _ = l.push(.StorageLive(local), None)?
+    l.scopes.declare(Entry.Local(local))?
+    let at = l.place_of(local)?
+    let value = l.read(from, l.tree.local(id).ty)?
+    _ = l.push(.Assign(Assign { dst: at, src: value }), l.span(n)?)?
+    Ok()
+}
+
 // The `else` of a `let .. else`, with `else |other|` bound to the value that did not match;
 // writing goes on in a block of its own.
 fn otherwise_block(
@@ -174,14 +185,7 @@ fn otherwise_block(
     l.goto(start, None)?
     l.open(fail)?
     l.scopes.open()?
-    if v.other is Some(other) {
-        let local = l.local(other)?
-        _ = l.push(.StorageLive(local), None)?
-        l.scopes.declare(Entry.Local(local))?
-        let at = l.place_of(local)?
-        let value = l.read(subject.place, l.tree.local(other).ty)?
-        _ = l.push(.Assign(Assign { dst: at, src: value }), l.span(n)?)?
-    }
+    if v.other is Some(other) { bind_value(l, n, other, subject.place)? }
     expr.value_into(l, otherwise, .Discard)?
     exit.close_scope(l, None)?
     l.end(.Unreachable, None)?
@@ -189,11 +193,15 @@ fn otherwise_block(
     Ok(fail)
 }
 
+// The place and the type of the option or result `operand` that `?` and `??` switch on.
+fn scrutinee(l: &mut Lowerer, operand: NodeId) Deep!(PlaceId, TypeId) {
+    Ok((inline.place_of_operand(l, operand)?, l.tree.ty(operand)))
+}
+
 /// `operand?`: the success payload into `dst`; on failure the payload is bound to the failure
 /// local and the exit runs.
 pub fn try_value(l: &mut Lowerer, n: NodeId, t: Try, dst: Dst) Deep!void {
-    let from = inline.place_of_operand(l, t.operand)?
-    let ty = l.tree.ty(t.operand)
+    let (from, ty) = scrutinee(l, t.operand)?
     let (good, failing) = if l.types.key(ty) is .Option(_) {
         (SOME_CASE, NONE_CASE)
     } else {
@@ -204,28 +212,33 @@ pub fn try_value(l: &mut Lowerer, n: NodeId, t: Try, dst: Dst) Deep!void {
     l.open(bad)?
     l.scopes.open()?
     if t.failure is Some(failure) {
-        let local = l.local(failure)?
-        _ = l.push(.StorageLive(local), None)?
-        l.scopes.declare(Entry.Local(local))?
-        let at = l.place_of(local)?
-        let payload = l.project(from, .Payload(failing, 0))?
-        let value = l.read(payload, l.tree.local(failure).ty)?
-        _ = l.push(.Assign(Assign { dst: at, src: value }), l.span(n)?)?
+        bind_value(l, n, failure, l.project(from, .Payload(failing, 0))?)?
     }
     destructure(l, n, from, ty)?
     expr.value_into(l, t.exit, .Discard)?
     exit.close_scope(l, None)?
     l.open(ok)?
-    let payload = l.project(from, .Payload(good, 0))?
-    let value = l.read(payload, l.tree.ty(n))?
-    expr.write(l, n, dst, value)?
+    take_payload(l, n, from, ty, good, dst)
+}
+
+// Writes the payload of case `case` of `from` (of type `ty`) into `dst` as the value of node `n`,
+// then destructures `from`.
+fn take_payload(
+    l: &mut Lowerer,
+    n: NodeId,
+    from: PlaceId,
+    ty: TypeId,
+    case: u32,
+    dst: Dst,
+) Deep!void {
+    let payload = l.project(from, .Payload(case, 0))?
+    expr.write(l, n, dst, l.read(payload, l.tree.ty(n))?)?
     destructure(l, n, from, ty)
 }
 
 /// `operand ?? alt` into `dst`.
 pub fn or_else(l: &mut Lowerer, n: NodeId, o: OrElse, dst: Dst) Deep!void {
-    let from = inline.place_of_operand(l, o.operand)?
-    let ty = l.tree.ty(o.operand)
+    let (from, ty) = scrutinee(l, o.operand)?
     let (some, none, join) = (l.block()?, l.block()?, l.block()?)
     switch_two(l, n, from, (SOME_CASE, some), (NONE_CASE, none))?
     l.open(some)?
@@ -233,9 +246,7 @@ pub fn or_else(l: &mut Lowerer, n: NodeId, o: OrElse, dst: Dst) Deep!void {
         // `?T ?? ?T`: the option itself.
         expr.write(l, n, dst, l.read(from, ty)?)?
     } else {
-        let payload = l.project(from, .Payload(SOME_CASE, 0))?
-        expr.write(l, n, dst, l.read(payload, l.tree.ty(n))?)?
-        destructure(l, n, from, ty)?
+        take_payload(l, n, from, ty, SOME_CASE, dst)?
     }
     l.goto(join, None)?
     l.open(none)?

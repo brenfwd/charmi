@@ -1,0 +1,593 @@
+// backend.llvm.ir.builder: the way a body is made, one block at a time.
+//
+// Exports, each imported by name (`import backend.llvm.ir.builder.Builder`): `Builder`.
+//
+// `label` names a block that may be begun later; `begin` opens it, and the next terminator
+// closes it.  Instructions go into the open block.  Each method takes the module the body
+// belongs to, for the types and constants it needs, and returns the instruction's result.  The
+// builder checks what costs nothing (an instruction outside a block, a label begun twice); LLVM's
+// verifier checks the rest.
+
+import backend.llvm.ir.body.BinOp
+import backend.llvm.ir.body.Block
+import backend.llvm.ir.body.Body
+import backend.llvm.ir.body.CastOp
+import backend.llvm.ir.body.Inst
+import backend.llvm.ir.body.Op
+import backend.llvm.ir.body.Ordering
+import backend.llvm.ir.body.Pred
+import backend.llvm.ir.body.RmwOp
+import backend.llvm.ir.ids.AttrsId
+import backend.llvm.ir.ids.Label
+import backend.llvm.ir.ids.Ty
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.ids.id_of
+import backend.llvm.ir.module.Module
+import base.ctx.Ctx
+import base.stop.Stop
+
+/// A body being made for a function of type `fn_ty`.
+pub const Builder = linear struct {
+    insts: List(Inst),
+    operands: List(Value),
+    targets: List(Label),
+    blocks: List(Block),
+    // The instructions of the blocks, in block order, by number; and the allocas, which all go
+    // to the start of the entry block whenever they are made.
+    order: List(u32),
+    hoisted: List(u32),
+    // The number of each label's block once it is begun.
+    numbers: List(?u32),
+    fn_ty: Ty,
+    void_ty: Ty,
+    ptr_ty: Ty,
+    // The number of the open block.
+    open: ?u32,
+
+    /// An empty body of a function of type `fn_ty`.
+    pub fn init(ctx: &Ctx, m: &mut Module, fn_ty: Ty) Stop!Builder {
+        let void_ty = m.void(ctx)?
+        let ptr_ty = m.ptr(ctx)?
+        let alloc = m.alloc
+        Ok(Builder {
+            insts: List(Inst).init(alloc),
+            operands: List(Value).init(alloc),
+            targets: List(Label).init(alloc),
+            blocks: List(Block).init(alloc),
+            order: List(u32).init(alloc),
+            hoisted: List(u32).init(alloc),
+            numbers: List(?u32).init(alloc),
+            fn_ty,
+            void_ty,
+            ptr_ty,
+            open: None,
+        })
+    }
+
+    /// Frees an unfinished body.
+    pub fn abandon(self: Builder) void {
+        self.into_body().deinit()
+    }
+
+    /// The finished body: every label begun, the last block closed.
+    pub fn finish(self: Builder, ctx: &Ctx) Stop!Body {
+        var complete = self.open is None and self.blocks.len() > 0
+        for n in self.numbers.as_slice() {
+            if n is None { complete = false }
+        }
+        if not complete {
+            self.abandon()
+            return Err(ctx.bug("llvm ir: a block left open or a label never begun"))
+        }
+        // The allocas go first; every block's range moves past them, and the entry block's
+        // range starts with them.
+        var me = self
+        let h = me.hoisted.len().truncate(u32)
+        for i in 0..me.blocks.len() {
+            if me.blocks.get_mut(i) is Some(b) {
+                if i > 0 { b.first += h }
+                b.end += h
+            }
+        }
+        let grown = me.hoisted.extend_from_slice(me.order.as_slice())
+        let Builder {
+            insts,
+            operands,
+            targets,
+            blocks,
+            order,
+            hoisted,
+            numbers,
+            fn_ty: _,
+            void_ty: _,
+            ptr_ty: _,
+            open: _,
+        } = me
+        order.deinit()
+        let body = Body { insts, operands, targets, blocks, order: hoisted, numbers }
+        if grown is Err(e) {
+            body.deinit()
+            return Err(e)
+        }
+        Ok(body)
+    }
+
+    fn into_body(self: Builder) Body {
+        let Builder {
+            insts,
+            operands,
+            targets,
+            blocks,
+            order,
+            hoisted,
+            numbers,
+            fn_ty: _,
+            void_ty: _,
+            ptr_ty: _,
+            open: _,
+        } = self
+        hoisted.deinit()
+        Body { insts, operands, targets, blocks, order, numbers }
+    }
+
+    /// A new label.
+    pub fn label(self: &mut Builder) Stop!Label {
+        let n = self.numbers.len().truncate(u32)
+        self.numbers.push(None)?
+        Ok(id_of(Label, n))
+    }
+
+    /// Opens the block of `label`.
+    pub fn begin(self: &mut Builder, ctx: &Ctx, label: Label) Stop!void {
+        if self.open is Some(_) { return Err(ctx.bug("llvm ir: a block begun inside another")) }
+        let n = self.blocks.len().truncate(u32)
+        let slot = self.numbers.get_mut(label.raw() as usize)
+            ?? return Err(ctx.bug("llvm ir: a label of another body"))
+        if *slot is Some(_) { return Err(ctx.bug("llvm ir: a label begun twice")) }
+        *slot = Some(n)
+        let at = self.order.len().truncate(u32)
+        self.blocks.push(Block { label, first: at, end: at })?
+        self.open = Some(n)
+        Ok()
+    }
+
+    /// True while a block is open.
+    pub fn is_open(self: &Builder) bool { self.open is Some(_) }
+
+    /// The type of `v`.
+    pub fn type_of(self: &Builder, ctx: &Ctx, m: &mut Module, v: Value) Stop!Ty {
+        match v {
+            .Const(c) => m.const_type(ctx, c),
+            .Global(_) => Ok(self.ptr_ty),
+            .Arg(i) => match m.type_view(ctx, self.fn_ty)? {
+                .Func(_, _, params) => Ok(
+                    id_of(
+                        Ty,
+                        *(params.get(i as usize)
+                            ?? return Err(ctx.bug("llvm ir: no such argument"))),
+                    ),
+                ),
+                _ => Err(ctx.bug("llvm ir: a body of a type that is no function")),
+            },
+            .Inst(i) => Ok(
+                (self.insts.get(i as usize)
+                    ?? return Err(ctx.bug("llvm ir: no such instruction"))).ty,
+            ),
+        }
+    }
+
+    // Appends an instruction with its operands and targets; closes the block after a terminator.
+    fn emit(
+        self: &mut Builder,
+        ctx: &Ctx,
+        op: Op,
+        ty: Ty,
+        operands: []Value,
+        targets: []Label,
+        fields: (u8, u16, u32, u32),
+    ) Stop!Value {
+        let hoist = op == .Alloca
+        let block = if hoist {
+            0
+        } else {
+            self.open ?? return Err(ctx.bug("llvm ir: an instruction outside a block"))
+        }
+        let (sub, flags, extra, aux) = fields
+        let first = self.operands.len().truncate(u32)
+        self.operands.extend_from_slice(operands)?
+        let target_at = self.targets.len().truncate(u32)
+        self.targets.extend_from_slice(targets)?
+        let n = self.insts.len().truncate(u32)
+        self.insts.push(Inst {
+            op,
+            sub,
+            flags,
+            ty,
+            first,
+            count: operands.len.truncate(u32),
+            extra: if targets.len > 0 { target_at } else { extra },
+            aux,
+        })?
+        if hoist {
+            self.hoisted.push(n)?
+            return Ok(Value.Inst(n))
+        }
+        self.order.push(n)?
+        let b = self.blocks.get_mut(block as usize) ?? return Err(ctx.bug("llvm ir: lost block"))
+        b.end = self.order.len().truncate(u32)
+        if is_terminator(op) { self.open = None }
+        Ok(Value.Inst(n))
+    }
+
+    /// `alloca ty, align align`.
+    pub fn alloca(self: &mut Builder, ctx: &Ctx, m: &mut Module, ty: Ty, align: u32) Stop!Value {
+        let i32 = m.int(ctx, 32)?
+        let one = m.const_int(ctx, i32, 1)?
+        self.emit(
+            ctx,
+            .Alloca,
+            self.ptr_ty,
+            &[Value.Const(one)],
+            &[],
+            (log2(align), 0, ty.raw(), 0),
+        )
+    }
+
+    /// `load ty, ptr p, align align`, atomic when `order` is not `NotAtomic`.
+    pub fn load(
+        self: &mut Builder,
+        ctx: &Ctx,
+        ty: Ty,
+        p: Value,
+        align: u32,
+        order: Ordering,
+    ) Stop!Value {
+        self.emit(ctx, .Load, ty, &[p], &[], (log2(align), order as u16, 0, 0))
+    }
+
+    /// `store v, ptr p, align align`, atomic when `order` is not `NotAtomic`.
+    pub fn store(
+        self: &mut Builder,
+        ctx: &Ctx,
+        p: Value,
+        v: Value,
+        align: u32,
+        order: Ordering,
+    ) Stop!void {
+        _ = self.emit(ctx, .Store, self.void_ty, &[p, v], &[], (log2(align), order as u16, 0, 0))?
+        Ok()
+    }
+
+    /// `getelementptr [inbounds] elem, ptr p, indices..`.
+    pub fn gep(
+        self: &mut Builder,
+        ctx: &Ctx,
+        elem: Ty,
+        p: Value,
+        indices: []Value,
+        inbounds: bool,
+    ) Stop!Value {
+        defer var ops = List(Value).init_capacity(ctx.alloc(), indices.len + 1)?
+        ops.push(p)?
+        ops.extend_from_slice(indices)?
+        self.emit(
+            ctx,
+            .Gep,
+            self.ptr_ty,
+            ops.as_slice(),
+            &[],
+            (0, if inbounds { 1 } else { 0 }, elem.raw(), 0),
+        )
+    }
+
+    /// `p` moved by `offset` bytes (`getelementptr i8`); `p` itself for 0.
+    pub fn offset(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        p: Value,
+        offset: u64,
+        inbounds: bool,
+    ) Stop!Value {
+        if offset == 0 { return Ok(p) }
+        let i64 = m.int(ctx, 64)?
+        let i8 = m.int(ctx, 8)?
+        let k = m.const_int(ctx, i64, offset as u128)?
+        self.gep(ctx, i8, p, &[Value.Const(k)], inbounds)
+    }
+
+    /// `op a, b` with `flags` (`body.Flags`).
+    pub fn binary(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        op: BinOp,
+        a: Value,
+        b: Value,
+        flags: u16,
+    ) Stop!Value {
+        let ty = self.type_of(ctx, m, a)?
+        self.emit(ctx, .Binary, ty, &[a, b], &[], (op as u8, flags, 0, 0))
+    }
+
+    /// `fneg a`.
+    pub fn fneg(self: &mut Builder, ctx: &Ctx, m: &mut Module, a: Value) Stop!Value {
+        let ty = self.type_of(ctx, m, a)?
+        self.emit(ctx, .FNeg, ty, &[a], &[], (0, 0, 0, 0))
+    }
+
+    /// `icmp` or `fcmp` `pred a, b`: `i1`, or a vector of `i1` for vector operands.
+    pub fn cmp(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        pred: Pred,
+        a: Value,
+        b: Value,
+    ) Stop!Value {
+        let operand = self.type_of(ctx, m, a)?
+        let i1 = m.int(ctx, 1)?
+        let ty = match m.type_view(ctx, operand)? {
+            .Vector(lanes, _) => m.vector(ctx, lanes, i1)?,
+            _ => i1,
+        }
+        self.emit(ctx, .Cmp, ty, &[a, b], &[], (pred as u8, 0, 0, 0))
+    }
+
+    /// `op a to ty`.
+    pub fn cast(self: &mut Builder, ctx: &Ctx, op: CastOp, a: Value, ty: Ty) Stop!Value {
+        self.emit(ctx, .Cast, ty, &[a], &[], (op as u8, 0, 0, 0))
+    }
+
+    /// `select c, a, b`.
+    pub fn select(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        c: Value,
+        a: Value,
+        b: Value,
+    ) Stop!Value {
+        let ty = self.type_of(ctx, m, a)?
+        self.emit(ctx, .Select, ty, &[c, a, b], &[], (0, 0, 0, 0))
+    }
+
+    /// A call of `callee`, a function of type `fn_ty`, with `args` and the attribute list
+    /// `attrs`; its result (of type `void` when it has none).
+    pub fn call(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        fn_ty: Ty,
+        callee: Value,
+        args: []Value,
+        attrs: ?AttrsId,
+    ) Stop!Value {
+        let result = match m.type_view(ctx, fn_ty)? {
+            .Func(_, r, _) => r,
+            _ => return Err(ctx.bug("llvm ir: a call of a type that is no function")),
+        }
+        defer var ops = List(Value).init_capacity(ctx.alloc(), args.len + 1)?
+        ops.push(callee)?
+        ops.extend_from_slice(args)?
+        let aux = if attrs is Some(a) { a.raw() + 1 } else { 0 }
+        self.emit(ctx, .Call, result, ops.as_slice(), &[], (0, 0, fn_ty.raw(), aux))
+    }
+
+    /// `extractelement v, i`.
+    pub fn extract_element(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        v: Value,
+        i: Value,
+    ) Stop!Value {
+        let vt = self.type_of(ctx, m, v)?
+        let ty = match m.type_view(ctx, vt)? {
+            .Vector(_, e) => e,
+            _ => return Err(ctx.bug("llvm ir: extractelement of no vector")),
+        }
+        self.emit(ctx, .ExtractElement, ty, &[v, i], &[], (0, 0, 0, 0))
+    }
+
+    /// `insertelement v, e, i`.
+    pub fn insert_element(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        v: Value,
+        e: Value,
+        i: Value,
+    ) Stop!Value {
+        let ty = self.type_of(ctx, m, v)?
+        self.emit(ctx, .InsertElement, ty, &[v, e, i], &[], (0, 0, 0, 0))
+    }
+
+    /// `shufflevector a, b, mask`: a vector of `mask`'s length of `a`'s lanes.
+    pub fn shuffle(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        a: Value,
+        b: Value,
+        mask: Value,
+    ) Stop!Value {
+        let mask_ty = self.type_of(ctx, m, mask)?
+        let lanes = match m.type_view(ctx, mask_ty)? {
+            .Vector(n, _) => n,
+            _ => return Err(ctx.bug("llvm ir: a shuffle mask that is no vector")),
+        }
+        let a_ty = self.type_of(ctx, m, a)?
+        let elem = match m.type_view(ctx, a_ty)? {
+            .Vector(_, e) => e,
+            _ => return Err(ctx.bug("llvm ir: shufflevector of no vector")),
+        }
+        let ty = m.vector(ctx, lanes, elem)?
+        self.emit(ctx, .Shuffle, ty, &[a, b, mask], &[], (0, 0, 0, 0))
+    }
+
+    /// `extractvalue agg, index`.
+    pub fn extract_value(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        agg: Value,
+        index: u32,
+    ) Stop!Value {
+        let agg_ty = self.type_of(ctx, m, agg)?
+        let ty = field_type(ctx, m, agg_ty, index)?
+        self.emit(ctx, .ExtractValue, ty, &[agg], &[], (0, 0, index, 0))
+    }
+
+    /// `insertvalue agg, v, index`.
+    pub fn insert_value(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        agg: Value,
+        v: Value,
+        index: u32,
+    ) Stop!Value {
+        let ty = self.type_of(ctx, m, agg)?
+        self.emit(ctx, .InsertValue, ty, &[agg, v], &[], (0, 0, index, 0))
+    }
+
+    /// `atomicrmw op ptr p, v order, align align`.
+    pub fn atomic_rmw(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        op: RmwOp,
+        p: Value,
+        v: Value,
+        order: Ordering,
+        align: u32,
+    ) Stop!Value {
+        let ty = self.type_of(ctx, m, v)?
+        self.emit(
+            ctx,
+            .AtomicRmw,
+            ty,
+            &[p, v],
+            &[],
+            (op as u8, order as u16, 0, log2(align) as u32),
+        )
+    }
+
+    /// `cmpxchg [weak] ptr p, expected, new success failure, align align`: `{ T, i1 }`.
+    pub fn cmpxchg(
+        self: &mut Builder,
+        ctx: &Ctx,
+        m: &mut Module,
+        p: Value,
+        expected: Value,
+        new: Value,
+        orders: (Ordering, Ordering),
+        weak: bool,
+        align: u32,
+    ) Stop!Value {
+        let t = self.type_of(ctx, m, new)?
+        let i1 = m.int(ctx, 1)?
+        let ty = m.structure(ctx, false, &[t, i1])?
+        let (success, failure) = orders
+        let aux = failure as u32 | if weak { 0x100 } else { 0 }
+        self.emit(
+            ctx,
+            .CmpXchg,
+            ty,
+            &[p, expected, new],
+            &[],
+            (log2(align), success as u16, 0, aux),
+        )
+    }
+
+    /// `fence order`.
+    pub fn fence(self: &mut Builder, ctx: &Ctx, order: Ordering) Stop!void {
+        _ = self.emit(ctx, .Fence, self.void_ty, &[], &[], (0, order as u16, 0, 0))?
+        Ok()
+    }
+
+    /// `freeze v`.
+    pub fn freeze(self: &mut Builder, ctx: &Ctx, m: &mut Module, v: Value) Stop!Value {
+        let ty = self.type_of(ctx, m, v)?
+        self.emit(ctx, .Freeze, ty, &[v], &[], (0, 0, 0, 0))
+    }
+
+    /// `ret v`, or `ret void` for `None`.
+    pub fn ret(self: &mut Builder, ctx: &Ctx, v: ?Value) Stop!void {
+        let ops: []Value = if v is Some(x) { &[x] } else { &[] }
+        _ = self.emit(ctx, .Ret, self.void_ty, ops, &[], (0, 0, 0, 0))?
+        Ok()
+    }
+
+    /// `br label to`.
+    pub fn br(self: &mut Builder, ctx: &Ctx, to: Label) Stop!void {
+        _ = self.emit(ctx, .Br, self.void_ty, &[], &[to], (0, 0, 0, 0))?
+        Ok()
+    }
+
+    /// `br i1 c, label yes, label no`.
+    pub fn cond_br(self: &mut Builder, ctx: &Ctx, c: Value, yes: Label, no: Label) Stop!void {
+        _ = self.emit(ctx, .CondBr, self.void_ty, &[c], &[yes, no], (0, 0, 0, 0))?
+        Ok()
+    }
+
+    /// `switch v, label default [cases..]`: each case a constant of `v`'s type and its block.
+    pub fn switch(
+        self: &mut Builder,
+        ctx: &Ctx,
+        v: Value,
+        default: Label,
+        cases: [](Value, Label),
+    ) Stop!void {
+        defer var ops = List(Value).init_capacity(ctx.alloc(), cases.len + 1)?
+        defer var to = List(Label).init_capacity(ctx.alloc(), cases.len + 1)?
+        ops.push(v)?
+        to.push(default)?
+        for (k, l) in cases {
+            ops.push(k)?
+            to.push(l)?
+        }
+        _ = self.emit(ctx, .Switch, self.void_ty, ops.as_slice(), to.as_slice(), (0, 0, 0, 0))?
+        Ok()
+    }
+
+    /// `unreachable`.
+    pub fn unreachable(self: &mut Builder, ctx: &Ctx) Stop!void {
+        _ = self.emit(ctx, .Unreachable, self.void_ty, &[], &[], (0, 0, 0, 0))?
+        Ok()
+    }
+}
+
+/// True for the instructions that end a block.
+pub fn is_terminator(op: Op) bool {
+    match op {
+        .Ret | .Br | .CondBr | .Switch | .Unreachable => true,
+        _ => false,
+    }
+}
+
+// The type of field `index` of a struct or array type.
+fn field_type(ctx: &Ctx, m: &Module, agg: Ty, index: u32) Stop!Ty {
+    match m.type_view(ctx, agg)? {
+        .Struct(_, fields) => Ok(
+            id_of(
+                Ty,
+                *(fields.get(index as usize) ?? return Err(ctx.bug("llvm ir: no such field"))),
+            ),
+        ),
+        .Array(_, e) => Ok(e),
+        _ => Err(ctx.bug("llvm ir: extractvalue of no aggregate")),
+    }
+}
+
+// The base-2 logarithm of a power of two; 0 for 0 and 1.
+fn log2(x: u32) u8 {
+    var n: u8 = 0
+    var rest = x
+    while rest > 1 {
+        rest /= 2
+        n += 1
+    }
+    n
+}

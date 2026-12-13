@@ -1,0 +1,191 @@
+// backend.llvm.tools: LLVM's command-line tools, for the tests of this directory.
+//
+// Exports, each imported by name (`import backend.llvm.tools.Tools`): `Tools`, `Run`, `find_libc`.
+//
+// The tests give the bitcode this directory writes to the tools of the LLVM release pin: `opt`
+// verifies and disassembles it, `clang` optimizes and compiles it, `ld.lld` links the object
+// statically against LLVM-libc.  The tools are found beside `$CHARMI_LLVM_CONFIG`, else in the
+// pin (`~/.local/opt/llvm-22/bin`, `/usr/lib/llvm-22/bin`), else on `PATH`; LLVM-libc for x86-64
+// in `$CHARMI_LLVM_LIBC`, else in the newest entry of its cache for the architecture; an emulator
+// (`qemu-aarch64`) on `PATH`.  A test that cannot find them skips.
+
+import std.fs.TempDir
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.str
+import std.testing
+
+// The release pin's directories, below `$HOME` or absolute.
+const PIN_HOME_BIN: []u8 = "/.local/opt/llvm-22/bin/"
+const PIN_SYSTEM_BIN: []u8 = "/usr/lib/llvm-22/bin/"
+
+/// The paths of the tools.
+pub const Tools = linear struct {
+    pub opt: List(u8),
+    pub clang: List(u8),
+    pub lld: List(u8),
+
+    /// The tools, when every one is found.
+    pub fn find(env: &Env, alloc: Allocator) AllocError!?Tools {
+        let opt = find_tool(env, alloc, "opt")? ?? return Ok(None)
+        match find_pair(env, alloc, "clang", "ld.lld") {
+            Ok(Some((clang, lld))) => Ok(Some(Tools { opt, clang, lld })),
+            Ok(None) => {
+                opt.deinit()
+                Ok(None)
+            },
+            Err(e) => {
+                opt.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Frees the paths.
+    pub fn deinit(self: Tools) void {
+        let Tools { opt, clang, lld } = self
+        opt.deinit()
+        clang.deinit()
+        lld.deinit()
+    }
+}
+
+/// What a tool printed and how it ended.
+pub const Run = linear struct {
+    pub ok: bool,
+    pub status: ExitStatus,
+    pub stdout: List(u8),
+    pub stderr: List(u8),
+
+    /// Frees the output.
+    pub fn deinit(self: Run) void {
+        let Run { ok: _, status: _, stdout, stderr } = self
+        stdout.deinit()
+        stderr.deinit()
+    }
+}
+
+/// Runs `argv` in `dir`.
+pub fn run(env: &Env, alloc: Allocator, dir: &TempDir, argv: [][]u8) !Run {
+    let root = dir.join(alloc, "")?
+    defer root.deinit()
+    var cmd = Command.init(argv)
+    cmd.cwd = Some(root.as_slice())
+    defer let out = env.spawner().output(alloc, &cmd)?
+    let stdout = List(u8).from_slice(alloc, out.stdout.as_slice())?
+    errdefer stdout.deinit()
+    let stderr = List(u8).from_slice(alloc, out.stderr.as_slice())?
+    Ok(Run { ok: out.status.success(), status: out.status, stdout, stderr })
+}
+
+// The paths of tools `a` and `b`, when both are found.
+fn find_pair(env: &Env, alloc: Allocator, a: []u8, b: []u8) AllocError!?(List(u8), List(u8)) {
+    let first = find_tool(env, alloc, a)? ?? return Ok(None)
+    match find_tool(env, alloc, b) {
+        Ok(Some(second)) => Ok(Some((first, second))),
+        Ok(None) => {
+            first.deinit()
+            Ok(None)
+        },
+        Err(e) => {
+            first.deinit()
+            Err(e)
+        },
+    }
+}
+
+/// The path of program `name` on `PATH`, when it is there.
+pub fn find_on_path(env: &Env, alloc: Allocator, name: []u8) AllocError!?List(u8) {
+    for dir in str.split(env.vars().get("PATH") ?? "", b':') {
+        if dir.len == 0 { continue }
+        if existing(env, alloc, &[dir, "/", name])? is Some(p) { return Ok(Some(p)) }
+    }
+    Ok(None)
+}
+
+/// The path of tool `name`: beside `$CHARMI_LLVM_CONFIG`, then in the release pin, then on `PATH`.
+fn find_tool(env: &Env, alloc: Allocator, name: []u8) AllocError!?List(u8) {
+    let vars = env.vars()
+    let config = vars.get("CHARMI_LLVM_CONFIG") ?? ""
+    if mem.last_index_of(u8, config, b'/') is Some(slash) {
+        if existing(env, alloc, &[config.slice(0, slash + 1) ?? "", name])? is Some(p) {
+            return Ok(Some(p))
+        }
+    }
+    let home = vars.get("HOME") ?? ""
+    if home.len > 0 {
+        if existing(env, alloc, &[home, PIN_HOME_BIN, name])? is Some(p) { return Ok(Some(p)) }
+    }
+    if existing(env, alloc, &[PIN_SYSTEM_BIN, name])? is Some(p) { return Ok(Some(p)) }
+    find_on_path(env, alloc, name)
+}
+
+// The concatenation of `parts`, when a file is there.
+fn existing(env: &Env, alloc: Allocator, parts: [][]u8) AllocError!?List(u8) {
+    let p = joined(alloc, parts)?
+    if env.fs().exists(p.as_slice()) { return Ok(Some(p)) }
+    p.deinit()
+    Ok(None)
+}
+
+/// The concatenation of `parts`.
+pub fn joined(alloc: Allocator, parts: [][]u8) AllocError!List(u8) {
+    var p = List(u8).init(alloc)
+    errdefer p.deinit()
+    for part in parts { p.extend_from_slice(part)? }
+    Ok(p)
+}
+
+/// LLVM-libc's `lib` directory for architecture `arch` (LLVM's name: `x86_64`, `aarch64`), when
+/// one is installed.  `$CHARMI_LLVM_LIBC` names the x86-64 one.
+pub fn find_libc(env: &Env, alloc: Allocator, arch: []u8) !?List(u8) {
+    let vars = env.vars()
+    if arch == "x86_64" and vars.get("CHARMI_LLVM_LIBC") is Some(v) and v.len > 0 {
+        return Ok(existing(env, alloc, &[v, "/lib"])?)
+    }
+    defer var cache = List(u8).init(alloc)
+    if vars.get("CHARMI_LLVM_LIBC_CACHE") is Some(v) and v.len > 0 {
+        cache.extend_from_slice(v)?
+    } else if vars.get("XDG_CACHE_HOME") is Some(v) and v.len > 0 {
+        cache.extend_from_slice(v)?
+        cache.extend_from_slice("/charmc/llvm-libc")?
+    } else {
+        cache.extend_from_slice(vars.get("HOME") ?? "")?
+        cache.extend_from_slice("/.cache/charmc/llvm-libc")?
+    }
+    newest_entry(env, alloc, cache.as_slice(), arch)
+}
+
+// The last entry of the cache for `arch` with start-up objects, by name: LLVM-libc's entries are
+// `LABEL-ARCH-HASH`, beside entries of other libraries built against it.
+fn newest_entry(env: &Env, alloc: Allocator, cache: []u8, arch: []u8) !?List(u8) {
+    defer let infix = joined(alloc, &["-", arch, "-"])?
+    var dir = env.fs().read_dir(cache).ok() ?? return Ok(None)
+    defer var best = List(u8).init(alloc)
+    errdefer dir.close()
+    while dir.next()? is Some(entry) {
+        let name = entry.name()
+        if mem.index_of_slice(u8, name, infix.as_slice()) is None or best.as_slice() >= name {
+            continue
+        }
+        let complete = existing(env, alloc, &[cache, "/", name, "/lib/crt1.o"])? ?? continue
+        complete.deinit()
+        best.clear()
+        best.extend_from_slice(name)?
+    }
+    dir.close()?
+    if best.len() == 0 { return Ok(None) }
+    Ok(existing(env, alloc, &[cache, "/", best.as_slice(), "/lib"])?)
+}
+
+test "the tools report what they ran" (env: &Env, dir: TempDir) {
+    let alloc = env.allocator()
+    let tools = Tools.find(env, alloc)?
+        ?? return testing.skip("no LLVM tools: set $CHARMI_LLVM_CONFIG")
+    defer tools.deinit()
+    let r = run(env, alloc, &dir, &[tools.opt.as_slice(), "--version"])?
+    defer r.deinit()
+    testing.expect(r.ok)?
+    testing.expect(mem.index_of_slice(u8, r.stdout.as_slice(), "LLVM") is Some(_))?
+}

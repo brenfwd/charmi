@@ -1001,7 +1001,8 @@ pub fn Set(comptime T: type) type {
 /// when `K` is written.  A key given twice is a compile error at its second
 /// entry.  Ordered keys (`orderable(K)`:
 /// integers, `[]u8`, enums, tuples of them) are kept sorted and found by
-/// binary search above `STATIC_MAP_LINEAR_MAX` entries; other keys (a
+/// binary search above `STATIC_MAP_LINEAR_MAX` entries (a `[]u8` key is looked up in the group of keys of its
+/// own length, binary-searched above `STATIC_MAP_GROUP_LINEAR_MAX`); other keys (a
 /// `Hashable` struct) by a linear scan.  An `Ordered` key's `less` must
 /// agree with its equality (equal keys neither less than the other, and
 /// keys neither less than the other equal): lookups and the repeated-key
@@ -1011,7 +1012,15 @@ pub fn Set(comptime T: type) type {
 pub fn StaticMap(comptime K: type, comptime V: type) type {
     comptime if not hashable(K) { reject_key(K) }
     return struct {
+        // `[]u8` keys: sorted by (length, bytes), so a lookup compares only keys of its own length (Zig's
+        // `ComptimeStringMap`).  Any other key type: in key order.
         es: [](K, V),
+        // `[]u8` keys only, `width` bytes per number, little-endian (the fewest that hold the entry count):
+        // `starts` has where each length's group begins (`es[starts[n]..starts[n + 1]]` are the keys of length
+        // `n`), `order` the position in `es` of each entry in key order, which `iter` follows.
+        starts: []u8,
+        order: []u8,
+        width: usize,
 
         const Self = @This()
         pub const Iter = StaticMapIter(K, V)
@@ -1020,7 +1029,7 @@ pub fn StaticMap(comptime K: type, comptime V: type) type {
         /// is a compile error naming both entries.
         pub fn init(comptime entries: [](K, V)) Self {
             comptime if entries.len == 0 {
-                Self { es: entries }
+                Self { es: entries, starts: &[], order: &[], width: 1 }
             } else {
                 comptime {
                     // Sorted through a permutation of positions: swapping
@@ -1036,27 +1045,29 @@ pub fn StaticMap(comptime K: type, comptime V: type) type {
                         // C0005 at the second entry (at the `init` call
                         // when the entries are not a literal); the key is
                         // shown when `std.meta.text.fmt` can show a `K`.
-                        @compile_error_at(
-                            &entries[second],
-                            comptime if is_bytes(K) {
-                                text.fmt(
-                                    "StaticMap: the key \"{}\" is given twice (entries {} and {}, counting from 0); remove one of them",
-                                    (entries[first].0, first, second),
-                                )
-                            } else if K.kind_of == .Int or K.kind_of == .Enum {
-                                text.fmt(
-                                    "StaticMap: the key {} is given twice (entries {} and {}, counting from 0); remove one of them",
-                                    (entries[first].0, first, second),
-                                )
-                            } else {
-                                text.fmt(
-                                    "StaticMap: entries {} and {} have the same key (counting from 0); remove one of them",
-                                    (first, second),
-                                )
-                            },
-                        )
+                        @compile_error_at(&entries[second], comptime repeated_message(
+                            K,
+                            V,
+                            entries,
+                            first,
+                            second,
+                        ))
                     }
-                    Self { es: &es }
+                    var grouped = [entries[0]] ** entries.len
+                    var place = [0usize] ** entries.len
+                    const lengths = longest_key(K, V, entries) + 2
+                    var counts = [0usize] ** lengths
+                    var next = [0usize] ** lengths
+                    const width = index_width(entries.len)
+                    var order = [0u8] ** (entries.len * width)
+                    var starts = [0u8] ** (lengths * width)
+                    comptime if is_bytes(K) {
+                        group_by_length(K, V, &es, &mut grouped, &mut counts, &mut next, &mut place)
+                        pack_indexes(&place, width, &mut order)
+                        pack_indexes(&counts, width, &mut starts)
+                        return Self { es: &grouped, starts: &starts, order: &order, width }
+                    }
+                    Self { es: &es, starts: &[], order: &[], width: 1 }
                 }
             }
         }
@@ -1091,14 +1102,38 @@ pub fn StaticMap(comptime K: type, comptime V: type) type {
 
         /// The entries as `(K, V)`, in key order for ordered keys (else in
         /// the order `init` was given them).
-        pub fn iter(self: &Self) StaticMapIter(K, V) { StaticMapIter(K, V) { es: self.es, i: 0 } }
+        pub fn iter(self: &Self) StaticMapIter(K, V) {
+            StaticMapIter(K, V) { es: self.es, order: self.order, width: self.width, i: 0 }
+        }
 
         fn find(self: &Self, @noescape k: &K) ?&(K, V) {
+            comptime if is_bytes(K) { return self.find_bytes(k) }
             comptime if orderable(K) {
                 if self.es.len > STATIC_MAP_LINEAR_MAX { return self.search(k) }
             }
             for i in 0..self.es.len {
                 if keys_equal(K, &self.es[i].0, k) { return Some(&self.es[i]) }
+            }
+            None
+        }
+
+        // The entries whose key has the length of `k`: a linear scan of a small group, else a binary search.
+        fn find_bytes(self: &Self, @noescape k: &K) ?&(K, V) {
+            if (k.len +% 2) *% self.width > self.starts.len { return None }
+            var lo = read_index(self.starts, self.width, k.len)
+            var hi = read_index(self.starts, self.width, k.len + 1)
+            while hi - lo > STATIC_MAP_GROUP_LINEAR_MAX {
+                let mid = lo + (hi - lo) / 2
+                let e = self.es.get(mid) ?? return None
+                match mem.compare(e.0, *k) {
+                    .Less => { lo = mid + 1 },
+                    .Equal => return Some(e),
+                    .Greater => { hi = mid },
+                }
+            }
+            for i in lo..hi {
+                let e = self.es.get(i) ?? return None
+                if e.0 == *k { return Some(e) }
             }
             None
         }
@@ -1123,6 +1158,102 @@ pub fn StaticMap(comptime K: type, comptime V: type) type {
 /// below.
 pub const STATIC_MAP_LINEAR_MAX: usize = 16
 
+/// The most `[]u8` keys of one length a `StaticMap` scans linearly; a larger group is binary-searched.
+pub const STATIC_MAP_GROUP_LINEAR_MAX: usize = 8
+
+// The compile error for the key of entries `first` and `second` (counting from 0) given twice.
+fn repeated_message(
+    comptime K: type,
+    comptime V: type,
+    comptime entries: [](K, V),
+    comptime first: usize,
+    comptime second: usize,
+) []u8 {
+    comptime if is_bytes(K) {
+        text.fmt(
+            "StaticMap: the key \"{}\" is given twice (entries {} and {}, counting from 0); remove one of them",
+            (entries[first].0, first, second),
+        )
+    } else if K.kind_of == .Int or K.kind_of == .Enum {
+        text.fmt(
+            "StaticMap: the key {} is given twice (entries {} and {}, counting from 0); remove one of them",
+            (entries[first].0, first, second),
+        )
+    } else {
+        text.fmt(
+            "StaticMap: entries {} and {} have the same key (counting from 0); remove one of them",
+            (first, second),
+        )
+    }
+}
+
+// The length of the longest key of `es` (0 for a key that is not bytes).
+fn longest_key(comptime K: type, comptime V: type, es: [](K, V)) usize {
+    comptime if not is_bytes(K) { return 0 }
+    var longest: usize = 0
+    for i in 0..es.len { longest = math.max(longest, es[i].0.len) }
+    longest
+}
+
+// Fills `grouped` with the entries (`next` is scratch) of `es` ordered by key length (a counting sort, so equal lengths stay in
+// key order) and `starts` with where each length's group begins.
+fn group_by_length(
+    comptime K: type,
+    comptime V: type,
+    es: [](K, V),
+    grouped: []mut (K, V),
+    counts: []mut usize,
+    next: []mut usize,
+    place: []mut usize,
+) void {
+    for e in es { _ = bump(counts, e.0.len + 1, 1) }
+    for n in 1..counts.len { _ = bump(counts, n, *(counts.get(n - 1) ?? &0)) }
+    for n in 0..counts.len { _ = bump(next, n, *(counts.get(n) ?? &0)) }
+    for (i, e) in es.enumerate() {
+        let at = bump(next, e.0.len, 1)
+        if grouped.get_mut(at) is Some(slot) { *slot = e }
+        _ = bump(place, i, at)
+    }
+}
+
+// The bytes a number up to `n` takes: 1, 2, 4 or 8.
+fn index_width(n: usize) usize {
+    if n <= u8.MAX { return 1 }
+    if n <= u16.MAX { return 2 }
+    if n <= u32.MAX { return 4 }
+    8
+}
+
+// `numbers` as `width` little-endian bytes each, into `out`.
+fn pack_indexes(numbers: []usize, width: usize, out: []mut u8) void {
+    for (i, number) in numbers.enumerate() {
+        var rest = number
+        for b in 0..width {
+            if out.get_mut(i * width + b) is Some(slot) { *slot = (rest % 256).truncate(u8) }
+            rest = rest / 256
+        }
+    }
+}
+
+// The number `i` of `bytes`, `width` little-endian bytes each; 0 past the end.
+fn read_index(bytes: []u8, width: usize, i: usize) usize {
+    var number: usize = 0
+    var b = width
+    while b > 0 {
+        b -= 1
+        number = number *% 256 +% (*(bytes.get(i * width + b) ?? &0) as usize)
+    }
+    number
+}
+
+// Adds `by` to `xs[i]` and returns what it was.
+fn bump(xs: []mut usize, i: usize, by: usize) usize {
+    let slot = xs.get_mut(i) ?? return 0
+    let old = *slot
+    *slot = old + by
+    old
+}
+
 /// `StaticMap(K, V).init(entries)` with `K` and `V` taken from the entries:
 /// `static_map(&[("http", 80), ("https", 443)])` is a
 /// `StaticMap([]u8, i32)`; `static_map([]u8, u16, &[("http", 80)])` names
@@ -1138,10 +1269,19 @@ pub(package) fn static_map(
 fn StaticMapIter(comptime K: type, comptime V: type) type {
     return struct {
         es: [](K, V),
+        // As `StaticMap.order`: empty when `es` is already in the order to follow.
+        order: []u8,
+        width: usize,
         i: usize,
 
         pub fn next(self: &mut Self) ?(K, V) {
-            let e = self.es.get(self.i) ?? return None
+            if self.i >= self.es.len { return None }
+            let at = if self.order.len == 0 {
+                self.i
+            } else {
+                read_index(self.order, self.width, self.i)
+            }
+            let e = self.es.get(at) ?? return None
             self.i += 1
             Some(*e)
         }
@@ -1238,6 +1378,46 @@ fn positions_of(comptime K: type, comptime V: type, entries: [](K, V), k: &K) ?(
         }
     }
     None
+}
+
+const GROUPED = StaticMap([]u8, u32).init(&[
+    ("", 0),
+    ("a", 1),
+    ("kb", 2),
+    ("ka", 3),
+    ("k1", 4),
+    ("k2", 5),
+    ("k3", 6),
+    ("k4", 7),
+    ("k5", 8),
+    ("k6", 9),
+    ("k7", 10),
+    ("k8", 11),
+    ("long key", 12),
+])
+
+test "StaticMap of byte keys finds each key in its length group, and only those" {
+    testing.expect(GROUPED.get("") == Some(0))?
+    testing.expect(GROUPED.get("a") == Some(1))?
+    testing.expect(GROUPED.get("ka") == Some(3))?
+    testing.expect(GROUPED.get("k8") == Some(11))?
+    testing.expect(GROUPED.get("k1") == Some(4))?
+    testing.expect(GROUPED.get("long key") == Some(12))?
+    testing.expect(GROUPED.get("k0") is None and GROUPED.get("kz") is None)?
+    testing.expect(GROUPED.get("b") is None and GROUPED.get("k") is None)?
+    testing.expect(GROUPED.get("a very long key indeed") is None)?
+}
+
+test "StaticMap of byte keys iterates in key order" {
+    var it = GROUPED.iter()
+    testing.expect(it.next() == Some(("", 0)))?
+    testing.expect(it.next() == Some(("a", 1)))?
+    testing.expect(it.next() == Some(("k1", 4)))?
+    for want in ["k2", "k3", "k4", "k5", "k6", "k7", "k8", "ka", "kb", "long key"] {
+        let (key, _) = it.next() ?? return Err(testing.fail("too few entries"))
+        testing.expect(key == want)?
+    }
+    testing.expect(it.next() is None)?
 }
 
 const MapBurnItem = linear struct {

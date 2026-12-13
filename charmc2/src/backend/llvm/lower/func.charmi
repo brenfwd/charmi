@@ -1,0 +1,356 @@
+// backend.llvm.lower.func: one CIR function as one LLVM function definition, in a module of its
+// own that `backend.llvm.shard` merges.
+//
+// Exports, each imported by name (`import backend.llvm.lower.func.lower_function`):
+// `lower_function`, `LoweredFn`.
+//
+// The entry block receives the parameters as `lower.sig` passes them and gives every other local
+// a slot; each CIR block is then one LLVM block (and the blocks its checks split it into); each
+// trap site ends the function with a call of the trap routine (`lower.trap`).  The definition
+// carries the attributes of 8.3: `nounwind` (nothing unwinds), an asynchronous unwind table,
+// frame pointers kept, `cold`, `noinline`, `alwaysinline` and `optsize` as the function and the
+// session say.
+
+import backend.llvm.ir.attr
+import backend.llvm.ir.ids.GlobalId
+import backend.llvm.ir.ids.Label
+import backend.llvm.ir.ids.Value
+import backend.llvm.ir.module.Attr
+import backend.llvm.ir.module.Module
+import backend.llvm.lower.enums.discriminant
+import backend.llvm.lower.inst.lower_inst
+import backend.llvm.lower.names.feature_list
+import backend.llvm.lower.names.fn_type_of
+import backend.llvm.lower.names.function_symbol
+import backend.llvm.lower.place.address
+import backend.llvm.lower.place.local_slot
+import backend.llvm.lower.place.operand
+import backend.llvm.lower.session.Session
+import backend.llvm.lower.shapes.Shapes
+import backend.llvm.lower.sig.Sig
+import backend.llvm.lower.sig.signature
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.trap.trap_sites
+import base.ctx.Ctx
+import base.stop.Stop
+import cir.func.Function
+import cir.ids.BlockId
+import cir.ids.LocalId
+import cir.inst.SwitchCase
+import cir.side.Defers
+import cir.side.Proofs
+import cir.side.executed
+
+/// A function lowered into a module of its own.
+pub const LoweredFn = linear struct {
+    pub module: Module,
+    /// The function's global in `module`.
+    pub function: GlobalId,
+    /// The CIR instructions and terminators lowered, for the measures of speed.
+    pub cir_count: u32,
+
+    /// The module, the function in it.
+    pub fn into_module(self: LoweredFn) Module {
+        let LoweredFn { module, function: _, cir_count: _ } = self
+        module
+    }
+
+    /// Makes the function a copy of another object's definition (`available_externally`): the
+    /// optimizer may read and inline it, and the object gets no code for it.
+    pub fn make_import(self: &mut LoweredFn, ctx: &Ctx) Stop!void {
+        self.module.global_mut(ctx, self.function)?.linkage = .AvailableExternally
+        Ok()
+    }
+
+    /// Frees the module.
+    pub fn deinit(self: LoweredFn) void {
+        let LoweredFn { module, function: _, cir_count: _ } = self
+        module.deinit()
+    }
+}
+
+/// Lowers `f`, whose obligations `proofs` answers and whose deferred groups `defers` decides.
+pub fn lower_function(
+    ctx: &Ctx,
+    s: &Session,
+    f: &Function,
+    proofs: &Proofs,
+    defers: &Defers,
+) Stop!LoweredFn {
+    // No debug metadata is written yet: a build asking for it stops rather than silently giving
+    // an object without DWARF.
+    if s.options.debug { return Err(ctx.unimplemented("llvm: debug information (-g)")) }
+    let x = In { s, f, proofs, defers }
+    let alloc = ctx.alloc()
+    var m = Module.init(alloc)
+    var shapes = Shapes.init(alloc)
+    var symbol = List(u8).init(alloc)
+    let sig = match prepare(ctx, &x, &mut m, &mut shapes, &mut symbol) {
+        Ok(sig) => sig,
+        Err(e) => {
+            m.deinit()
+            shapes.deinit()
+            symbol.deinit()
+            return Err(e)
+        },
+    }
+    var l = Lower.init(ctx, m, shapes, sig, symbol)?
+    if body(&mut l, ctx, &x) is Err(e) {
+        let (m, b) = l.into_parts()
+        b.abandon()
+        m.deinit()
+        return Err(e)
+    }
+    finish(l, ctx, &x)
+}
+
+// The function's symbol and signature.
+fn prepare(ctx: &Ctx, x: &In, m: &mut Module, shapes: &mut Shapes, symbol: &mut List(u8)) Stop!Sig {
+    match x.f.attrs.export_name {
+        Some(name) => symbol.extend_from_slice(ctx.symbols.text(name))?,
+        None => function_symbol(ctx, x.s, x.f.name, symbol)?,
+    }
+    let fn_type = fn_type_of(ctx, x.s, x.f.name)?
+    signature(ctx, x.s, shapes, m, fn_type, &[])
+}
+
+// The blocks of the function.
+fn body(l: &mut Lower, ctx: &Ctx, x: &In) Stop!void {
+    let entry = l.b.label()?
+    l.b.begin(ctx, entry)?
+    receive(l, ctx, x)?
+    for _ in x.f.blocks().iter() { l.labels.push(l.b.label()?)? }
+    l.b.br(ctx, *(l.labels.get(0) ?? return Err(ctx.bug("llvm lower: a function without blocks"))))?
+    var count: u32 = 0
+    for block in x.f.blocks().iter() {
+        l.b.begin(
+            ctx,
+            *(l.labels.get(block.raw() as usize)
+                ?? return Err(ctx.bug("llvm lower: a block without its label"))),
+        )?
+        var walk = executed(x.f, block, x.defers)
+        while walk.next() is Some(i) {
+            ctx.check()?
+            l.at = .Inst(i)
+            lower_inst(l, ctx, x, &x.f.inst(i))?
+            count += 1
+        }
+        l.at = .Term(block)
+        terminator(l, ctx, x, block)?
+        count += 1
+    }
+    l.cir_count = count
+    trap_sites(l, ctx, x)?
+    l.define_frozen(ctx, x.s)
+}
+
+// Stores each parameter into its local's slot (or takes the memory it arrives in), and gives every
+// other local a slot.
+fn receive(l: &mut Lower, ctx: &Ctx, x: &In) Stop!void {
+    for _ in x.f.locals().iter() { l.locals.push(None)? }
+    if l.sig.result is .Sret {
+        let result = x.f.result().raw() as usize
+        if l.locals.get_mut(result) is Some(slot) { *slot = Some(Value.Arg(0)) }
+    }
+    for local in x.f.params().iter() {
+        let ty = x.f.local(local).ty
+        let way = *(l.sig.args.get(local.raw() as usize)
+            ?? return Err(ctx.bug("llvm lower: a parameter the signature does not have")))
+        match way {
+            .ByVal(p) | .ByCopy(p) => if l.locals.get_mut(local.raw() as usize) is Some(slot) {
+                *slot = Some(Value.Arg(p))
+            },
+            .None => {},
+            .Reg(p) => {
+                let at = new_slot(l, ctx, x, local.raw())?
+                l.store(ctx, x, ty, at, .Reg(Value.Arg(p)))?
+            },
+            .Pieces(first, count, param) => {
+                let at = new_slot(l, ctx, x, local.raw())?
+                for k in 0..count {
+                    let piece = *(l.sig.pieces.get((first + k) as usize)
+                        ?? return Err(ctx.bug("llvm lower: a piece the signature does not have")))
+                    let p = l.offset(ctx, at, piece.offset as u64)?
+                    l.b.store(ctx, p, Value.Arg(param + k), 1, .NotAtomic)?
+                }
+            },
+        }
+    }
+    for local in x.f.locals().iter() {
+        if l.locals.get(local.raw() as usize) is Some(slot) and *slot is None {
+            _ = new_slot(l, ctx, x, local.raw())?
+        }
+    }
+    Ok()
+}
+
+// A slot for local `local`; none for a zero-sized one.
+fn new_slot(l: &mut Lower, ctx: &Ctx, x: &In, local: u32) Stop!Value {
+    let id = LocalId.try_from(local) ?? return Err(ctx.bug("llvm lower: no such local"))
+    let (size, align) = l.size_align(ctx, x, x.f.local(id).ty)?
+    if size == 0 { return local_slot(l, ctx, id) }
+    let at = l.slot(ctx, size, align)?
+    if l.locals.get_mut(local as usize) is Some(slot) { *slot = Some(at) }
+    Ok(at)
+}
+
+// The terminator of `block`.
+fn terminator(l: &mut Lower, ctx: &Ctx, x: &In, block: BlockId) Stop!void {
+    match x.f.terminator(block) {
+        .Goto(to) => l.b.br(ctx, label_of(l, ctx, to)?),
+        .Branch(br) => {
+            let .Reg(c) = operand(l, ctx, x, &br.cond)? else {
+                return Err(ctx.bug("llvm lower: a condition in memory"))
+            }
+            let yes = label_of(l, ctx, br.on_true)?
+            let no = label_of(l, ctx, br.on_false)?
+            l.b.cond_br(ctx, c, yes, no)
+        },
+        .SwitchInt(sw) => {
+            let .Reg(v) = operand(l, ctx, x, &sw.value)? else {
+                return Err(ctx.bug("llvm lower: a switch on a value in memory"))
+            }
+            let t = l.b.type_of(ctx, &mut l.m, v)?
+            defer var cases = List((Value, Label)).init(ctx.alloc())
+            for arm in sw.arms {
+                let .Int(n) = x.s.types.pool.value_key(arm.value) else {
+                    return Err(ctx.bug("llvm lower: a switch arm that is no integer"))
+                }
+                cases.push((l.const_int(ctx, t, n.bits)?, label_of(l, ctx, arm.target)?))?
+            }
+            let default = label_of(l, ctx, sw.default)?
+            l.b.switch(ctx, v, default, cases.as_slice())
+        },
+        .SwitchCase(sw) => switch_case(l, ctx, x, &sw),
+        .Return => ret(l, ctx, x),
+        .Unreachable => l.b.unreachable(ctx),
+    }
+}
+
+fn label_of(l: &Lower, ctx: &Ctx, block: BlockId) Stop!Label {
+    Ok(
+        *(l.labels.get(block.raw() as usize)
+            ?? return Err(ctx.bug("llvm lower: a jump to no block"))),
+    )
+}
+
+// A jump on the variant a place holds.
+fn switch_case(l: &mut Lower, ctx: &Ctx, x: &In, sw: &SwitchCase) Stop!void {
+    let (at, ty) = address(l, ctx, x, sw.of)?
+    let index = discriminant(l, ctx, x, at, ty)?
+    let i32 = l.int(ctx, 32)?
+    defer var cases = List((Value, Label)).init(ctx.alloc())
+    for arm in sw.arms {
+        cases.push((l.const_int(ctx, i32, arm.variant as u128)?, label_of(l, ctx, arm.target)?))?
+    }
+    let default = match sw.default {
+        Some(b) => label_of(l, ctx, b)?,
+        None => {
+            // Every variant has an arm: no value reaches the default.
+            let none = l.b.label()?
+            l.b.switch(ctx, index, none, cases.as_slice())?
+            l.b.begin(ctx, none)?
+            return l.b.unreachable(ctx)
+        },
+    }
+    l.b.switch(ctx, index, default, cases.as_slice())
+}
+
+// Leaves with the value of the result local.
+fn ret(l: &mut Lower, ctx: &Ctx, x: &In) Stop!void {
+    let result = x.f.result()
+    match l.sig.result {
+        .Void | .Sret => l.b.ret(ctx, None),
+        .Reg(t) => {
+            let at = local_slot(l, ctx, result)?
+            let (_, align) = l.size_align(ctx, x, x.f.local(result).ty)?
+            let v = l.load_reg(ctx, t, at, align)?
+            l.b.ret(ctx, Some(v))
+        },
+        .Pieces(first, count) => {
+            let at = local_slot(l, ctx, result)?
+            var whole: ?Value = None
+            let ret_ty = match l.m.type_view(ctx, l.sig.fn_ty)? {
+                .Func(_, r, _) => r,
+                _ => return Err(ctx.bug("llvm lower: a signature that is no function type")),
+            }
+            for k in 0..count {
+                let piece = *(l.sig.pieces.get((first + k) as usize)
+                    ?? return Err(ctx.bug("llvm lower: a piece the signature does not have")))
+                let p = l.offset(ctx, at, piece.offset as u64)?
+                let v = l.b.load(ctx, piece.ty, p, 1, .NotAtomic)?
+                if count == 1 { return l.b.ret(ctx, Some(v)) }
+                let agg = whole ?? Value.Const(l.m.poison(ctx, ret_ty)?)
+                whole = Some(l.b.insert_value(ctx, &mut l.m, agg, v, k)?)
+            }
+            l.b.ret(ctx, whole)
+        },
+    }
+}
+
+// The definition: the function's global, its attributes, and its body.
+fn finish(l: Lower, ctx: &Ctx, x: &In) Stop!LoweredFn {
+    var lower = l
+    let defined = define(&mut lower, ctx, x)
+    let count = lower.cir_count
+    let (m, b) = lower.into_parts()
+    var module = m
+    let g = match defined {
+        Ok(g) => g,
+        Err(e) => {
+            b.abandon()
+            module.deinit()
+            return Err(e)
+        },
+    }
+    let finished = match b.finish(ctx) {
+        Ok(body) => module.define(ctx, g, body),
+        Err(e) => Err(e),
+    }
+    if finished is Err(e) {
+        module.deinit()
+        return Err(e)
+    }
+    Ok(LoweredFn { module, function: g, cir_count: count })
+}
+
+// The function's global with its linkage and attributes.
+fn define(l: &mut Lower, ctx: &Ctx, x: &In) Stop!GlobalId {
+    let fn_ty = l.sig.fn_ty
+    let g = l.m.global(ctx, l.symbol.as_slice(), .Function(fn_ty))?
+    defer var attrs = List(Attr).init(ctx.alloc())
+    function_attrs(l, ctx, x, &mut attrs)?
+    let list = l.sig.definition_attrs(ctx, &mut l.m, attrs.as_slice())?
+    let exported = x.f.attrs.export_name is Some(_)
+    let info = l.m.global_mut(ctx, g)?
+    info.kind = .Function(fn_ty)
+    info.attrs = list
+    info.hidden = not exported
+    Ok(g)
+}
+
+// The attributes of the definition (specification 8.3).
+fn function_attrs(l: &mut Lower, ctx: &Ctx, x: &In, out: &mut List(Attr)) Stop!void {
+    out.push(.Flag(attr.NOUNWIND))?
+    out.push(.Int(attr.UW_TABLE, attr.UW_TABLE_ASYNC))?
+    out.push(.Text(l.m.text(ctx, "frame-pointer")?, l.m.text(ctx, "all")?))?
+    // LLVM reports every frame larger than 0 bytes: the sizes the stack analysis of 5.5 reads.
+    out.push(.Text(l.m.text(ctx, "warn-stack-size")?, l.m.text(ctx, "0")?))?
+    if l.sig.never { out.push(.Flag(attr.NO_RETURN))? }
+    if x.f.attrs.cold { out.push(.Flag(attr.COLD))? }
+    match x.f.attrs.inlining {
+        .Always => out.push(.Flag(attr.ALWAYS_INLINE))?,
+        .Never => out.push(.Flag(attr.NO_INLINE))?,
+        .Auto => {},
+    }
+    if x.s.options.level == .Os { out.push(.Flag(attr.OPTIMIZE_FOR_SIZE))? }
+    // The CPU and the features instruction selection may use: the build's and `@target_features`'.
+    out.push(.Text(l.m.text(ctx, "target-cpu")?, l.m.text(ctx, x.s.target.cpu.name())?))?
+    defer var features = List(u8).init(ctx.alloc())
+    feature_list(&x.s.target.features.merge(&x.f.attrs.features), &mut features)?
+    if features.len() > 0 {
+        out.push(.Text(l.m.text(ctx, "target-features")?, l.m.text(ctx, features.as_slice())?))?
+    }
+    Ok()
+}

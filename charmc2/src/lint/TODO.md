@@ -36,7 +36,42 @@ compiler included; each lands only with every existing finding in the repository
   with identifiers and literals renamed, and blocks of 10 or more lines whose fingerprints overlap 80% or more;
   repetitive structure (single-expression match arms, literal table rows) is excluded by a syntactic rule.
   Help: extract the shared part.  `tools/` has the first version (`./x next lint`); this one replaces it.
-Add both to the documentation's rule tables with this lane.
+- `silent-fallback` (syntactic, decided 2026-12-13, `warn`): outside test code, `??` whose fallback invents a
+  typed id (`?? Id.MIN`, `?? &BlockId.MIN`) or gives a value for a lookup by an id's number
+  (`xs.get(id.raw() as usize) ?? &0`, `?? &None`).  Such a lookup cannot miss; when it does the compiler is
+  broken.  Help: `?? fatal_bug("...")`, `?? return Err(ctx.bug("..."))`, or a structure that cannot miss.
+  `charmc2/tests/fallbacks.py` has the first version (`./x next lint`); this one replaces it.
+
+Two more, decided 2026-12-13, `warn`, on everywhere, each with an automatic fix where one exists and no baseline
+(`charmc2/tests/tables.py` is the first version, run by `./x next lint`; these rules replace it):
+- `hand-written-variant-names` (syntactic): a tuple array or slice whose rows pair an enum variant with a string
+  literal, in either order (two or more rows within three lines of each other; a call such as `f(.V, "x")` is not
+  a row).  Help: derive the text with `std.meta.variant` (`text_of`, `from_text`; `@variant.rename("word")` on a
+  variant that an outside format spells differently).  Fix: none (the enum gains the annotation by hand).
+- `linear-table-search` (syntactic): a module-level or local fixed array of (key, value) pairs that a `for` loop
+  walks to compare and return.  Help: use `static_map` (`std.collections.map.StaticMap`), which is sorted and
+  binary-searched at compile time and refuses a repeated key.  A loop that only runs each row (test cases) is
+  not a search.
+
+Two more of the same terms, from a review of the back ends (2026-12-13); `charmc2/tests/patterns.py` has the
+first version (`./x next lint`), which this replaces:
+- `vacuous-test` (syntactic): a `return Ok()` of a `test` block itself (not of a function literal inside it),
+  which ends the test as passed before it checked anything.  Help: `return testing.skip(why)` for a test that cannot run here, `Err(testing.fail(why))`
+  for a value the test needs and did not get.
+- `typed-variant-names` (syntactic): a `match` of two or more arms whose every arm maps a variant to a string of
+  its own name (`.Abs64 => "Abs64"`).  Help: read the name from `E.variants` (`v.name` of the row whose `v.tag`
+  is the value's `@tag_of`).  Fix: that loop.
+- `size-truncate` (typed): `.truncate(u8|u16|u32)` of a size or an alignment (a value of a layout, an
+  aggregate, a slot), which cuts a large one silently (an alignment of 4096 as a `u8` is 0).  The typed rule
+  knows the receiver is a size or alignment from its source (a `Layout`, `SizeAlign`, `Aggregate` field, a
+  parameter so named) and that it is not a constant.  Help: `u32.try_from(x) ?? return Err(ctx.bug(...))`, or
+  a field wide enough.
+- `test-only-module` (syntactic, across the files of a package; decided 2026-12-13): a module not named
+  `*_test.charmi` (spec 7.6: a test module) that exports test machinery (a `pub fn` that uses `std.testing`
+  or `std.bench` outside a test context) or that nothing imports, exports nothing and holds `test`,
+  `bench` or `fuzz` blocks.  Help: rename it `NAME_test.charmi`, or make the machinery `pub(test)`.  The first
+  version is `charmc2/tests/testonly.py` (`./x next lint`); this one replaces it.
+Add them to the documentation's rule tables with this lane.
 
 ## Acceptance
 

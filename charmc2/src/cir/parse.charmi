@@ -69,11 +69,11 @@ import cir.scan.Scan
 import cir.scan.SyntaxError
 import cir.scan.parse_string
 import cir.scan.skip_string
-import cir.text.ARCH_WORDS
-import cir.text.MODE_WORDS
 import cir.types.Types
 import cir.typing
+import std.meta.variant.from_text
 import std.testing
+import targets.arch.Arch
 import targets.features.Features
 import types.key.DynMode
 import types.key.Escape
@@ -234,6 +234,8 @@ const LocalDecl = struct {
     ty: TypeId,
     name: ?Sym,
     mutable: bool,
+    // What the function's type promises about a parameter; `May` for every other local.
+    escape: Escape,
     span: ?SpanText,
 }
 
@@ -281,34 +283,6 @@ const Keyword = enum {
     Return,
     Unreachable,
 }
-
-const KEYWORDS: [_](Keyword, []u8) = [
-    (.Ref, "ref"),
-    (.Addr, "addr"),
-    (.Slice, "slice"),
-    (.Struct, "struct"),
-    (.Tuple, "tuple"),
-    (.Array, "array"),
-    (.Closure, "closure"),
-    (.Case, "case"),
-    (.Union, "union"),
-    (.Repeat, "repeat"),
-    (.Len, "len"),
-    (.Discriminant, "discriminant"),
-    (.Call, "call"),
-    (.View, "view"),
-    (.Upcast, "upcast"),
-    (.ViewConst, "view_const"),
-    (.Live, "live"),
-    (.Dead, "dead"),
-    (.Deferred, "deferred"),
-    (.Goto, "goto"),
-    (.Branch, "branch"),
-    (.SwitchInt, "switch_int"),
-    (.SwitchCase, "switch_case"),
-    (.Return, "return"),
-    (.Unreachable, "unreachable"),
-]
 
 /// A program read from text, and the definitions of its nominal types.
 pub const Parsed = linear struct {
@@ -404,7 +378,7 @@ fn survey_item(
     let head = header(env, scan, &mut locals)?
     defer var params = List(Param).init(env.ctx.alloc())
     for local in locals.as_slice().slice(0, head.params) ?? &[] {
-        params.push(Param { ty: local.ty, escape: Escape.May })?
+        params.push(Param { ty: local.ty, escape: local.escape })?
     }
     let key = FnKey { params: &params, result: head.result, conv: head.attrs.conv, variadic: false }
     let ty = env.types.pool.intern_type(env.ctx, env.types.decls, TypeKey.Fn(key))?
@@ -478,8 +452,11 @@ fn header(env: &Env, scan: &mut Scan, locals: &mut List(LocalDecl)) ParseError!H
     scan.expect("(", "`(`")?
     while not scan.eat(")") {
         if locals.len() > 0 { scan.expect(",", "`,` or `)`")? }
+        let escape = if scan.eat_word("@noescape") { Escape.Never } else { Escape.May }
         let mutable = scan.eat_word("var")
-        locals.push(local_decl(env, scan, locals.len(), mutable)?)?
+        var param = local_decl(env, scan, locals.len(), mutable)?
+        param.escape = escape
+        locals.push(param)?
     }
     let params = locals.len()
     local_number(scan, params)?
@@ -510,7 +487,7 @@ fn local_decl(env: &Env, scan: &mut Scan, expected: usize, mutable: bool) ParseE
     }
     scan.expect(":", "`:`")?
     let ty = env.ty(scan)?
-    Ok(LocalDecl { ty, name, mutable, span: span_text(scan)? })
+    Ok(LocalDecl { ty, name, mutable, escape: .May, span: span_text(scan)? })
 }
 
 // `@lo..hi in #K`, or nothing.
@@ -618,12 +595,9 @@ fn features(scan: &mut Scan) ParseError!Features {
     while scan.peek() is Some(byte) and byte != b')' and byte != b'\n' { scan.at += 1 }
     let list = scan.text.slice(start, scan.at) ?? return Err(scan.fail("a feature list"))
     scan.expect(")", "`)`")?
-    for (arch, text) in &ARCH_WORDS {
-        if text != word { continue }
-        if Features.empty().apply_spec(arch, list) is .Applied(set) { return Ok(set) }
-        return Err(scan.fail("features of that architecture"))
-    }
-    Err(scan.fail("an architecture"))
+    let arch = from_text(Arch, word) ?? return Err(scan.fail("an architecture"))
+    if Features.empty().apply_spec(arch, list) is .Applied(set) { return Ok(set) }
+    Err(scan.fail("features of that architecture"))
 }
 
 // ---- virtual tables
@@ -884,7 +858,7 @@ const Body = linear struct {
             return self.assign(dst)
         }
         if self.scan.peek() == Some(b'.') { return self.intrinsic(dst, before) }
-        if keyword_of(word) is Some(keyword) { return self.keyword(keyword, dst) }
+        if from_text(Keyword, word) is Some(keyword) { return self.keyword(keyword, dst) }
         let target = dst ?? return Err(self.fail("an instruction"))
         if UnaryOp.from_text(word) is Some(op) {
             let arg = self.operand()?
@@ -990,8 +964,10 @@ const Body = linear struct {
     // The instructions that take one operand after their word: `repeat`, `view`, `upcast`.
     fn of_operand(self: &mut Body, keyword: Keyword, dst: PlaceId) ParseError!bool {
         if keyword == .View {
-            let word = self.scan.word() ?? return Err(self.fail("`shared`, `mut` or `linear`"))
-            let mode = mode_of(word) ?? return Err(self.fail("`shared`, `mut` or `linear`"))
+            let word = self.scan.word()
+                ?? return Err(self.fail("`shared`, `exclusive` or `linear`"))
+            let mode = from_text(DynMode, word)
+                ?? return Err(self.fail("`shared`, `exclusive` or `linear`"))
             let concrete = self.env.ty(&mut self.scan)?
             let arg = self.operand()?
             return self.emit(Inst.MakeView(MakeView { dst, mode, arg, concrete }))
@@ -1324,16 +1300,6 @@ fn mismatch(function: &Function, notes: &List(Note), kinds: &List(ObligationKind
             if function.obligation(id).kind != *written { return Some(note.text_at) }
         }
     }
-    None
-}
-
-fn keyword_of(word: []u8) ?Keyword {
-    for (keyword, text) in &KEYWORDS { if text == word { return Some(keyword) } }
-    None
-}
-
-fn mode_of(word: []u8) ?DynMode {
-    for (mode, text) in &MODE_WORDS { if text == word { return Some(mode) } }
     None
 }
 

@@ -16,8 +16,8 @@
 // The order and the boundary rules are those of `analysis.flow.flow`'s doc comment: forward from
 // `boundary()` at the entry in reverse post-order; backward from `boundary()` at each `Return` (and
 // `bottom()` at `Unreachable`) in post-order, the terminator first and the instructions last to
-// first.  Repeated sweeps visit the blocks whose input changed, in that order, until a sweep
-// changes nothing; only reachable blocks are visited.
+// first.  The blocks whose input changed are visited from a worklist that always takes the one
+// earliest in that order, until none is left; only reachable blocks are visited.
 
 import analysis.flow.flow.FnFlow
 import analysis.flow.graph.Graph
@@ -101,31 +101,32 @@ pub fn solve_graph(
     var solution = Solution(Fact).init(ctx.alloc(), dir)
     errdefer solution.deinit(P, p)
     seed(Fact, P, p, dir, function, graph, &mut solution)?
-    defer var sweeper = Sweep {
+    defer var work = Worklist {
         pending: BitSet.init(ctx.alloc(), graph.reachable_count() as usize)?,
         changes: List(u32).init(ctx.alloc()),
     }
-    sweeper.pending.fill()
-    for _ in 0..graph.block_count() { sweeper.changes.push(0)? }
-    while not sweeper.pending.is_empty() {
-        for position in 0..graph.reachable_count() {
-            if not sweeper.pending.remove(position as usize) { continue }
-            ctx.check()?
-            let block = at_position(graph, dir, position)
-                ?? return Err(ctx.bug("flow: a lost block"))
-            visit(Fact, P, p, dir, function, graph, &mut solution, &mut sweeper, block)?
-        }
+    work.pending.fill()
+    for _ in 0..graph.block_count() { work.changes.push(0)? }
+    // A priority worklist: always the pending block earliest in the direction's order, so an
+    // inner loop settles before the code after it runs again (the iteration order of Bourdoncle's
+    // weak topological ordering, kept by its positions instead of a nesting of components).
+    while work.pending.iter().next() is Some(position) {
+        _ = work.pending.remove(position)
+        ctx.check()?
+        let block = at_position(graph, dir, position.truncate(u32))
+            ?? return Err(ctx.bug("flow: a lost block"))
+        visit(Fact, P, p, dir, function, graph, &mut solution, &mut work, block)?
     }
     Ok(solution)
 }
 
-// What the sweeps still have to visit, and how often each block's input changed.
-const Sweep = linear struct {
+// The blocks still to visit, by position, and how often each block's input changed.
+const Worklist = linear struct {
     pending: BitSet,
     changes: List(u32),
 
-    fn deinit(self: Sweep) void {
-        let Sweep { pending, changes } = self
+    fn deinit(self: Worklist) void {
+        let Worklist { pending, changes } = self
         pending.deinit()
         changes.deinit()
     }
@@ -177,7 +178,7 @@ fn visit(
     function: &Function,
     graph: &Graph,
     solution: &mut Solution(Fact),
-    sweep: &mut Sweep,
+    work: &mut Worklist,
     block: BlockId,
 ) Stop!void {
     var fact = p.clone(solution.input(block))?
@@ -187,23 +188,48 @@ fn visit(
         .Forward => graph.succs(block),
         .Backward => graph.preds(block),
     }
-    for next in neighbours {
-        if not graph.reachable(next) { continue }
-        var sent = p.clone(&fact)?
-        errdefer p.deinit_fact(sent)
-        match dir {
-            .Forward => p.edge(&mut sent, block, next)?,
-            .Backward => p.edge(&mut sent, next, block)?,
-        }
-        let changed = merge(Fact, P, p, graph, solution, sweep, next, &sent)?
-        p.deinit_fact(sent)
-        if changed {
-            if position_of(graph, dir, next) is Some(position) {
-                _ = sweep.pending.insert(position as usize)
-            }
-        }
+    // The last reachable neighbour takes the block's own fact; only the others take a copy.
+    var last: ?(usize, BlockId) = None
+    for (index, next) in neighbours.enumerate() {
+        if graph.reachable(next) { last = Some((index, next)) }
     }
-    p.deinit_fact(fact)
+    let Some((last_index, last_next)) = last else {
+        p.deinit_fact(fact)
+        return Ok()
+    }
+    for (index, next) in neighbours.enumerate() {
+        if not graph.reachable(next) or index == last_index { continue }
+        let sent = p.clone(&fact)?
+        send(Fact, P, p, dir, graph, solution, work, block, next, sent)?
+    }
+    send(Fact, P, p, dir, graph, solution, work, block, last_next, fact)
+}
+
+// Refines `sent` on the edge between `block` and `next`, merges it into `next`'s input and
+// frees it; `next` is visited again when its input changed.
+fn send(
+    comptime Fact: type,
+    comptime P: Problem(Fact),
+    p: &mut P,
+    comptime dir: Direction,
+    graph: &Graph,
+    solution: &mut Solution(Fact),
+    work: &mut Worklist,
+    block: BlockId,
+    next: BlockId,
+    sent: Fact,
+) Stop!void {
+    var held = sent
+    errdefer p.deinit_fact(held)
+    match dir {
+        .Forward => p.edge(&mut held, block, next)?,
+        .Backward => p.edge(&mut held, next, block)?,
+    }
+    let changed = merge(Fact, P, p, graph, solution, work, next, &held)?
+    p.deinit_fact(held)
+    if changed and position_of(graph, dir, next) is Some(position) {
+        _ = work.pending.insert(position as usize)
+    }
     Ok()
 }
 
@@ -214,12 +240,12 @@ fn merge(
     p: &mut P,
     graph: &Graph,
     solution: &mut Solution(Fact),
-    sweep: &mut Sweep,
+    work: &mut Worklist,
     target: BlockId,
     sent: &Fact,
 ) Stop!bool {
     let index = target.raw() as usize
-    let seen = *(sweep.changes.get(index) ?? &0)
+    let seen = *(work.changes.get(index) ?? &0)
     let into = solution.input_mut(target)
     let changed = if graph.is_widening_point(target) and seen >= P.JOINS_BEFORE_WIDEN {
         p.widen(into, sent)?
@@ -227,7 +253,7 @@ fn merge(
         p.join(into, sent)?
     }
     if changed {
-        if sweep.changes.get_mut(index) is Some(n) { *n +%= 1 }
+        if work.changes.get_mut(index) is Some(n) { *n +%= 1 }
     }
     Ok(changed)
 }

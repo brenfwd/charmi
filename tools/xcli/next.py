@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 
-from xcli.build import find_fast_charmc
+from xcli.build import find_fast_charmc, llvm_link_words
 from xcli.common import ROOT
 
 PACKAGE = os.path.join(ROOT, "charmc2")
@@ -23,7 +23,7 @@ SOURCES = os.path.join(PACKAGE, "src")
 OUT_DIR = os.path.join(ROOT, "build", "next")
 BINARY = os.path.join(OUT_DIR, "charmc")
 RESULTS = os.path.join(OUT_DIR, "corpus.json")
-CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py")
+CHECKS = ("layers.py", "clean.py", "foundations.py", "sizes.py", "workarounds.py", "tables.py", "fallbacks.py", "patterns.py", "encodings.py", "testonly.py")
 USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint | fmt [--write]"
 
 ERROR_LINE = re.compile(r"^error(\[\w+\])?: ", re.MULTILINE)
@@ -53,7 +53,11 @@ def cmd_check(argv: list[str]) -> int:
     A test build of one file checks only that file's program, so it can miss errors the package shows.
     `test` does not build `bench` blocks, so `bench --list` (which builds them without running) runs beside it."""
     charmc = find_fast_charmc()
-    steps = {"test": [charmc, "test", "--no-run", *argv], "bench": [charmc, "bench", "--list", *argv]}
+    llvm = llvm_link_words()
+    steps = {
+        "test": [charmc, "test", "--no-run", *llvm, *argv],
+        "bench": [charmc, "bench", "--list", *llvm, *argv],
+    }
     jobs = {name: subprocess.Popen(step, cwd=PACKAGE, env=own_std_env(), stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True) for name, step in steps.items()}
     status = 0
@@ -70,7 +74,7 @@ def cmd_check(argv: list[str]) -> int:
 
 def cmd_build(argv: list[str]) -> int:
     os.makedirs(OUT_DIR, exist_ok=True)
-    return run([find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *argv], cwd=PACKAGE)
+    return run([find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *llvm_link_words(), *argv], cwd=PACKAGE)
 
 
 def source_dir(arg: str) -> str:
@@ -101,13 +105,15 @@ def read_text(path: str) -> str:
 
 def cmd_test(argv: list[str]) -> int:
     charmc = find_fast_charmc()
+    # backend/llvm calls LLVM through std.llvm, which links it statically (tools/llvm_config.py).
+    llvm = llvm_link_words()
     if not argv:
-        return run([charmc, "test"], cwd=PACKAGE)
+        return run([charmc, "test", *llvm], cwd=PACKAGE)
     files = [f for d in argv for f in test_files(source_dir(d))]
     if not files:
         print("0 tests (no `test` block in " + ", ".join(argv) + ")")
         return 0
-    return run([charmc, "test", *files], cwd=PACKAGE)
+    return run([charmc, "test", *llvm, *files], cwd=PACKAGE)
 
 
 def cmd_fmt(argv: list[str]) -> int:
@@ -121,7 +127,9 @@ def cmd_fmt(argv: list[str]) -> int:
 
 
 def cmd_lint(argv: list[str]) -> int:
-    """The tests that need no compiler: layering, clean room, and `unsafe` only in the foundations."""
+    """The tests that need no compiler: layering, clean room, `unsafe` only in the foundations, file sizes, test-only
+    modules named `*_test`, no silent fallback on a lookup that cannot miss, and the table, pattern and encoding
+    lints."""
     failed = [name for name in CHECKS if run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) != 0]
     print("x next lint: " + ("FAILED: " + ", ".join(failed) if failed else "ok"))
     return 1 if failed else 0

@@ -1,0 +1,145 @@
+// backend.llvm.lower.enums: the variant an enum, option or result holds, read and written in
+// memory as `types.layout` lays it out.
+//
+// Exports, each imported by name (`import backend.llvm.lower.enums.discriminant`):
+// `discriminant`, `write_case`.
+//
+// A tagged value keeps the variant's index in its tag; an option with a niche is `None` exactly
+// when the niche holds its pattern; a payload-free enum is its stored integer, which for a
+// numbered `@repr(c)` enum is the variant's number, not its index.
+
+import backend.llvm.ir.ids.Value
+import backend.llvm.lower.arith.fit_int
+import backend.llvm.lower.consts.case_number
+import backend.llvm.lower.consts.stored_tag
+import backend.llvm.lower.place.payload_offset
+import backend.llvm.lower.state.In
+import backend.llvm.lower.state.Lower
+import backend.llvm.lower.state.Val
+import base.ctx.Ctx
+import base.stop.Stop
+import types.key.TypeId
+
+// The variant `None` of an option: `Some` is 0.
+const NONE_INDEX: u128 = 1
+
+/// The index of the variant the value of type `ty` at `addr` holds, as an `i32`.
+pub fn discriminant(l: &mut Lower, ctx: &Ctx, x: &In, addr: Value, ty: TypeId) Stop!Value {
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    let i32 = l.int(ctx, 32)?
+    match lay.parts {
+        .Tagged(t) => {
+            let tag = l.shapes.layout(ctx, x.s.layouts, t.tag)?
+            let tag_ty = l.int(ctx, (tag.size * 8).truncate(u32))?
+            let v = l.b.load(ctx, tag_ty, addr, tag.align, .NotAtomic)?
+            fit_int(l, ctx, v, i32)
+        },
+        .Niched(n) => {
+            let at = l.offset(ctx, addr, n.offset)?
+            let t = l.int(ctx, n.bytes * 8)?
+            let v = l.b.load(ctx, t, at, 1, .NotAtomic)?
+            let pattern = l.const_int(ctx, t, n.value)?
+            let none = l.b.cmp(ctx, &mut l.m, .Eq, v, pattern)?
+            l.b.cast(ctx, .ZExt, none, i32)
+        },
+        .Scalar(_) => {
+            let t = l.int(ctx, (lay.size * 8).truncate(u32))?
+            let v = l.b.load(ctx, t, addr, lay.align, .NotAtomic)?
+            index_of_number(l, ctx, x, ty, v)
+        },
+        .Empty => l.const_int(ctx, i32, 0),
+        .Fields(_) | .Array(_) | .Vector(_) => Err(
+            ctx.bug("llvm lower: the variant of a type without variants"),
+        ),
+    }
+}
+
+// The index of the variant whose stored integer is `v`: the integer itself, unless the enum
+// numbers its variants.
+fn index_of_number(l: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId, v: Value) Stop!Value {
+    let i32 = l.int(ctx, 32)?
+    let count = x.s.types.case_count(ctx, ty)? ?? 0
+    let t = l.b.type_of(ctx, &mut l.m, v)?
+    var index = fit_int(l, ctx, v, i32)?
+    var numbered = false
+    for k in 0..count { numbered = numbered or stored_tag(ctx, x.s, ty, k)? != k as u128 }
+    if not numbered { return Ok(index) }
+    // Each variant's number selects its index; a value no variant has is no value of the type.
+    index = l.const_int(ctx, i32, 0)?
+    for k in 0..count {
+        let number = l.const_int(ctx, t, stored_tag(ctx, x.s, ty, k)?)?
+        let is = l.b.cmp(ctx, &mut l.m, .Eq, v, number)?
+        let k_value = l.const_int(ctx, i32, k as u128)?
+        index = l.b.select(ctx, &mut l.m, is, k_value, index)?
+    }
+    Ok(index)
+}
+
+/// The number (`enum_to_int`) of the payload-free enum of type `ty` whose stored integer is
+/// `stored`: the stored integer itself for a `@repr(c)` enum or one that numbers no variant, else
+/// the number of the variant whose index it is.
+pub fn enum_number(l: &mut Lower, ctx: &Ctx, x: &In, ty: TypeId, stored: Value) Stop!Value {
+    let Some(.Enum(shape)) = x.s.types.shape(ctx, ty)? else { return Ok(stored) }
+    var numbered = false
+    for c in shape.cases { numbered = numbered or c.number is Some(_) }
+    if shape.repr_c or not numbered { return Ok(stored) }
+    let t = l.b.type_of(ctx, &mut l.m, stored)?
+    var number = l.const_int(ctx, t, case_number(ctx, x.s, ty, 0)?)?
+    for k in 1..shape.cases.len.truncate(u32) {
+        let index = l.const_int(ctx, t, k as u128)?
+        let is = l.b.cmp(ctx, &mut l.m, .Eq, stored, index)?
+        let n = l.const_int(ctx, t, case_number(ctx, x.s, ty, k)?)?
+        number = l.b.select(ctx, &mut l.m, is, n, number)?
+    }
+    Ok(number)
+}
+
+/// Writes variant `variant` of type `ty` with the payload values `args` (of types `arg_types`)
+/// at `addr`.
+pub fn write_case(
+    l: &mut Lower,
+    ctx: &Ctx,
+    x: &In,
+    addr: Value,
+    ty: TypeId,
+    variant: u32,
+    args: []Val,
+    arg_types: []TypeId,
+) Stop!void {
+    let lay = l.shapes.layout(ctx, x.s.layouts, ty)?
+    match lay.parts {
+        .Tagged(t) => {
+            let tag = l.shapes.layout(ctx, x.s.layouts, t.tag)?
+            let tag_ty = l.int(ctx, (tag.size * 8).truncate(u32))?
+            let v = l.const_int(ctx, tag_ty, variant as u128)?
+            l.b.store(ctx, addr, v, tag.align, .NotAtomic)?
+        },
+        .Niched(n) => if variant as u128 == NONE_INDEX {
+            let at = l.offset(ctx, addr, n.offset)?
+            let t = l.int(ctx, n.bytes * 8)?
+            let pattern = l.const_int(ctx, t, n.value)?
+            l.b.store(ctx, at, pattern, 1, .NotAtomic)?
+        },
+        .Scalar(_) => {
+            let t = l.int(ctx, (lay.size * 8).truncate(u32))?
+            let v = l.const_int(ctx, t, stored_tag(ctx, x.s, ty, variant)?)?
+            l.b.store(ctx, addr, v, lay.align, .NotAtomic)?
+        },
+        .Empty => {},
+        .Fields(_) | .Array(_) | .Vector(_) => return Err(
+            ctx.bug("llvm lower: a variant of a type without variants"),
+        ),
+    }
+    for (i, v) in args.enumerate() {
+        let at = payload_offset(l, ctx, x, ty, &lay, variant, i.truncate(u32))?
+        let p = l.offset(ctx, addr, at)?
+        l.store(
+            ctx,
+            x,
+            *(arg_types.get(i) ?? return Err(ctx.bug("llvm lower: a payload without its type"))),
+            p,
+            v,
+        )?
+    }
+    Ok()
+}

@@ -21,6 +21,7 @@
 // no vector; every other local is a memory local of the frame's block.
 
 import base.ctx.Ctx
+import base.stop.fatal_bug
 import cir.func.Function
 import cir.ids.BlockId
 import cir.ids.InstId
@@ -214,28 +215,27 @@ fn lay_out_locals(ctx: &Ctx, d: &mut Decoder, image: &mut Image) Halt!FnCode {
 
 // Replaces the block numbers the terminators were decoded with by positions.
 fn patch_jumps(ctx: &Ctx, d: &Decoder, image: &mut Image, entry: u32) Halt!void {
-    let blocks = d.block_at.as_slice()
     for at in (entry as usize)..image.ops.len() {
         let Some(op) = image.ops.get_mut(at) else { continue }
         match *op {
-            .Goto(block) => { *op = .Goto(position(blocks, block)) },
+            .Goto(block) => { *op = .Goto(position(ctx, d, block)?) },
             .Branch(v) => {
                 *op = .Branch(BranchOp {
                     cond: v.cond,
-                    on_true: position(blocks, v.on_true),
-                    on_false: position(blocks, v.on_false),
+                    on_true: position(ctx, d, v.on_true)?,
+                    on_false: position(ctx, d, v.on_false)?,
                 })
             },
             .SwitchInt(v) => {
-                patch_arms(&mut image.arms, blocks, v.first, v.len)
+                patch_arms(ctx, d, &mut image.arms, v.first, v.len)?
                 var patched = v
-                patched.default = position(blocks, v.default)
+                patched.default = position(ctx, d, v.default)?
                 *op = .SwitchInt(patched)
             },
             .SwitchCase(v) => {
-                patch_arms(&mut image.arms, blocks, v.first, v.len)
+                patch_arms(ctx, d, &mut image.arms, v.first, v.len)?
                 var patched = v
-                if v.default is Some(block) { patched.default = Some(position(blocks, block)) }
+                if v.default is Some(block) { patched.default = Some(position(ctx, d, block)?) }
                 *op = .SwitchCase(patched)
             },
             _ => {},
@@ -244,13 +244,18 @@ fn patch_jumps(ctx: &Ctx, d: &Decoder, image: &mut Image, entry: u32) Halt!void 
     Ok()
 }
 
-fn patch_arms(arms: &mut List(Arm), blocks: []u32, first: u32, len: u32) void {
+fn patch_arms(ctx: &Ctx, d: &Decoder, arms: &mut List(Arm), first: u32, len: u32) Halt!void {
     for index in (first as usize)..((first + len) as usize) {
-        if arms.get_mut(index) is Some(arm) { arm.target = position(blocks, arm.target) }
+        let arm = arms.get_mut(index) ?? return Err(bug(ctx, d, "interp: a switch arm not decoded"))
+        arm.target = position(ctx, d, arm.target)?
     }
+    Ok()
 }
 
-fn position(blocks: []u32, block: u32) u32 { *(blocks.get(block as usize) ?? &0) }
+// The position of the first operation of block `block`.
+fn position(ctx: &Ctx, d: &Decoder, block: u32) Halt!u32 {
+    Ok(*(d.block_at.get(block as usize) ?? return Err(bug(ctx, d, "interp: a jump to no block"))))
+}
 
 // ---- types
 
@@ -270,7 +275,8 @@ fn slot_of(ctx: &Ctx, d: &Decoder, image: &Image, local: LocalId) Halt!Slot {
 
 // The index in `Image.places` of the place `id`, decoded on first use.
 fn place(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: PlaceId) Halt!u32 {
-    let known = *(d.place_of.get(id.raw() as usize) ?? &UNSET)
+    let known = *(d.place_of.get(id.raw() as usize)
+        ?? fatal_bug("interp.decode: `place_of` was asked for an id it did not issue"))
     if known != UNSET { return Ok(known) }
     let made = decode_place(ctx, d, image, id)?
     if d.place_of.get_mut(id.raw() as usize) is Some(slot) { *slot = made }
@@ -310,6 +316,11 @@ fn decode_place(ctx: &Ctx, d: &mut Decoder, image: &mut Image, id: PlaceId) Halt
     Ok(index)
 }
 
+// The offset of field `index` of a value whose fields are at `offsets`.
+fn field_offset(ctx: &Ctx, d: &Decoder, offsets: []u64, index: u32) Halt!u64 {
+    Ok(*(offsets.get(index as usize) ?? return Err(bug(ctx, d, "interp: a field past the layout"))))
+}
+
 // What one projection of a value of `ty` is: a step that needs a value, or only an offset.
 fn decode_step(
     ctx: &Ctx,
@@ -322,7 +333,7 @@ fn decode_step(
     match *step {
         .Deref => Ok((Some(StepKind.Deref), 0)),
         .Field(index) => match repr.shape {
-            .Fields(offsets) => Ok((None, *(offsets.get(index as usize) ?? &0))),
+            .Fields(offsets) => Ok((None, field_offset(ctx, d, offsets, index)?)),
             .Zst => Ok((None, 0)),
             _ => Err(bug(ctx, d, "interp: a field of a value without fields")),
         },
@@ -342,7 +353,7 @@ fn decode_step(
             var offset: u64 = 0
             if payload is Some(inner) and d.env.types.payload_len(ctx, ty, variant)? != Some(1) {
                 if image.reprs.get(ctx, d.env, inner)?.shape is .Fields(offsets) {
-                    offset = *(offsets.get(index as usize) ?? &0)
+                    offset = field_offset(ctx, d, offsets, index)?
                 }
             }
             if repr.shape is .Tagged(tag) { offset += tag.payload }
@@ -715,7 +726,9 @@ fn decode_cast(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Cast) Halt!Op 
     // vector bit cast to a scalar as an unsigned integer of its size.
     var source = scalar_of(&arg.repr)
     if v.kind == .BitCast and arg.repr.shape is .Vector(_, _) {
-        source = Scalar { kind: .Uint, bytes: arg.repr.size.truncate(u8) }
+        let bytes = u8.try_from(arg.repr.size)
+            ?? return Err(ctx.bug("interp.decode: a vector of 256 bytes or more cast to a scalar"))
+        source = Scalar { kind: .Uint, bytes }
     }
     if v.kind == .EnumToInt {
         if arg.repr.shape is .Tagged(tag) { source = Scalar { kind: .Uint, bytes: tag.bytes } }
@@ -733,13 +746,33 @@ fn decode_cast(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Cast) Halt!Op 
 }
 
 // The bounds of the `Range` type `ty` as two imms: the index of the first.
+// The bounds of the `Range` type `ty` as two immediates, its least and its greatest value in the
+// stored form; the number of the first.  The greatest is kept, not the exclusive bound, which
+// for `Range(u128, lo, 2^128)` fits no 128 bits.
 fn range_bounds(ctx: &Ctx, d: &Decoder, image: &mut Image, ty: TypeId) Halt!u64 {
-    let .Range(range) = d.env.types.key(ty) else { return Ok(NO_AUX) }
-    let lo = int_bits(ctx, d, range.lo) ?? return Ok(NO_AUX)
-    let hi = int_bits(ctx, d, range.hi) ?? return Ok(NO_AUX)
+    let .Range(range) = d.env.types.key(ty) else {
+        return Err(bug(ctx, d, "interp: a `to_range` into another type"))
+    }
+    let lo = int_bits(ctx, d, range.lo)
+        ?? return Err(bug(ctx, d, "interp: a range bound past 128 bits"))
+    let max = one_below(d, range.hi)
+        ?? return Err(bug(ctx, d, "interp: a range bound past 128 bits"))
     let first = image.imm(Val { bits: lo, prov: 0 })?
-    _ = image.imm(Val { bits: hi, prov: 0 })?
+    _ = image.imm(Val { bits: max, prov: 0 })?
     Ok(first as u64)
+}
+
+// The integer one below `value` in the stored form, also when `value` is 2^127 or more (a big
+// value); `None` past 2^128.
+fn one_below(d: &Decoder, value: ValueId) ?u128 {
+    match d.env.types.pool.value_key(value) {
+        .Int(int) => Some(int.bits -% 1),
+        .Big(big) => {
+            if big.as_u128() is Some(magnitude) { return Some(magnitude -% 1) }
+            if big.is_two_to_128() { Some(u128.MAX) } else { None }
+        },
+        _ => None,
+    }
 }
 
 // The value of a `comptime_int` that 128 bits hold.
@@ -771,6 +804,14 @@ fn array_len(ctx: &Ctx, d: &Decoder, image: &mut Image, ty: TypeId) Halt!u64 {
         return Err(bug(ctx, d, "interp: an array-to-slice conversion of no array"))
     }
     Ok(elements.len)
+}
+
+// Where operand `index` of an aggregate goes past its base: at its field when the aggregate has
+// fields (`offsets`), else at 0 (an array strides from there; a union or a single payload is
+// one operand).
+fn operand_offset(ctx: &Ctx, d: &Decoder, offsets: []u64, index: usize) Halt!u64 {
+    if offsets.len == 0 { return Ok(0) }
+    field_offset(ctx, d, offsets, index.truncate(u32))
 }
 
 fn decode_aggregate(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Aggregate) Halt!Op {
@@ -810,7 +851,7 @@ fn decode_aggregate(ctx: &Ctx, d: &mut Decoder, image: &mut Image, v: &Aggregate
     }
     for (index, source) in v.args.enumerate() {
         let item = operand(ctx, d, image, &source)?
-        let offset = base + *(offsets.get(index) ?? &0) + (index as u64) * stride
+        let offset = base + operand_offset(ctx, d, offsets, index)? + (index as u64) * stride
         found.push(part(&item, offset))?
     }
     let first = image.parts.len().truncate(u32)
@@ -911,7 +952,8 @@ fn decode_term(ctx: &Ctx, d: &mut Decoder, image: &mut Image, block: BlockId) Ha
             let value = operand(ctx, d, image, &v.value)?
             let first = image.arms.len().truncate(u32)
             for arm in v.arms {
-                let bits = int_bits(ctx, d, arm.value) ?? 0
+                let bits = int_bits(ctx, d, arm.value)
+                    ?? return Err(bug(ctx, d, "interp: a switch arm that is no integer"))
                 image.arms.push(Arm { value: bits, target: arm.target.raw() })?
             }
             Ok(.SwitchInt(SwitchOp {

@@ -1,0 +1,278 @@
+// driver.session.kit: what the session's tests share.
+//
+// Exports, to the tests and benchmarks of this directory (`pub(package)`): `EditableFiles`, `MemCache`, `TOY`, `Fixture`, `FILES`.
+//
+// The semantic stages register their compute functions through `sema.wire`; these tests stand
+// in for them with one: `body` reads the item's head and body inputs, and reports a diagnostic
+// for every function whose name starts with `bad`, and stops with `Bug` on one whose name starts
+// with `broken`, with `Exhausted` on one whose name starts with `exhausted`.  So a check of a fixture computes one `body`
+// per function, and the engine's counts say exactly which ones an edit made it compute again.
+
+import base.hash.Fingerprint
+import base.hash.Hasher
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Builder
+import diag.diagnostic.Pos
+import driver.cache.cache.Cache
+import driver.cache.cache.Key
+import driver.cache.cache.Kind
+import driver.session.inputs.Inputs
+import driver.session.inputs.Start
+import driver.session.inputs.Wiring
+import index.graph.PackageInput
+import index.lookup.RootSpec
+import project.kit
+import project.problems.Problems
+import project.settings.Overrides
+import project.settings.Settings
+import project.settings.resolve
+import sema.queries.body.Body
+import sema.queries.body.Code as BodyCode
+import sema.queries.host.Host
+import sema.queries.item_body.ItemBody
+import sema.queries.item_head.ItemHead
+import sema.queries.key.DeclKey
+import sema.queries.key.Item
+import sema.query.db.Db
+import sema.query.engine.Engine
+import sema.tt.facts.Facts
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.Names
+import source.memloader.MemLoader
+import std.mem
+import std.sync.Mutex
+
+/// The wiring of the tests: the stand-in `body`.
+pub(package) const TOY: Wiring = Wiring { register: register_toy }
+
+fn register_toy(engine: &mut Engine(Host)) Stop!void { engine.provide(Body, toy_body) }
+
+// The stand-in for `body`: reads the item's inputs; a `bad` function gets a diagnostic.
+fn toy_body(db: &Db(Host), key: &Item) Stop!BodyCode {
+    let Item.Decl(decl) = *key else { return Ok(BodyCode.failed_code()) }
+    let head = db.get(ItemHead, DeclKey.from(decl))?
+    let body = *db.get(ItemBody, DeclKey.from(decl))?
+    let host = db.host()
+    let name = host.symbols.text(host.decls.segment(decl).name)
+    if mem.starts_with(name, "broken") { return Err(db.ctx().bug("a broken function")) }
+    if mem.starts_with(name, "exhausted") { return Err(db.ctx().exhausted("a stand-in limit")) }
+    if mem.starts_with(name, "bad") {
+        let alloc = db.ctx().alloc()
+        var buf = Buf.for_decl(alloc, host.decls.fingerprint(decl))
+        let b = Builder.init(alloc, Code.TypeNotInferred, Pos.rel(0, 2), "here", "a bad function")
+        buf.report(b.finish())
+        db.report(buf)?
+    }
+    var h = Hasher.init()
+    h.update_fingerprint(head.hash)
+    if body is Some(print) { h.update_fingerprint(print) }
+    var hashes = List(Fingerprint).init(db.keep())
+    errdefer hashes.deinit()
+    hashes.push(h.finish())?
+    Ok(BodyCode {
+        functions: &[],
+        hashes: hashes.leak(),
+        interpreted: &[],
+        interpreted_hashes: &[],
+        facts: Facts.none(),
+        failed: false,
+    })
+}
+
+/// The fixture's files, which a test edits while a session reads them: the session borrows its
+/// loader for its whole life, as a server's sessions borrow the editor's open files.
+pub(package) const EditableFiles = @satisfies(Loader) linear struct {
+    files: Mutex(MemLoader),
+
+    /// The fixture's files.
+    pub fn init(alloc: Allocator) Stop!EditableFiles {
+        var files = MemLoader.init(alloc)
+        errdefer files.deinit()
+        for (path, text) in FILES { files.put(path, text)? }
+        Ok(EditableFiles { files: Mutex(MemLoader).init(files) })
+    }
+
+    /// Frees the files.
+    pub fn deinit(self: EditableFiles) void {
+        let EditableFiles { files } = self
+        files.into_inner().deinit()
+    }
+
+    /// Sets the text of the file `path`.
+    pub fn put(self: &EditableFiles, path: []u8, text: []u8) Stop!void {
+        var held = self.files.lock()
+        defer held.unlock()
+        held.get_mut().put(path, text)?
+        Ok()
+    }
+
+    pub fn read(self: &EditableFiles, alloc: Allocator, @noescape path: []u8) LoadError!List(u8) {
+        var held = self.files.lock()
+        defer held.unlock()
+        held.get().read(alloc, path)
+    }
+
+    pub fn exists(self: &EditableFiles, @noescape path: []u8) bool {
+        var held = self.files.lock()
+        defer held.unlock()
+        held.get().exists(path)
+    }
+
+    pub fn list(self: &EditableFiles, alloc: Allocator, @noescape dir: []u8) LoadError!Names {
+        var held = self.files.lock()
+        defer held.unlock()
+        held.get().list(alloc, dir)
+    }
+
+    pub fn canonical(self: &EditableFiles, alloc: Allocator, @noescape path: []u8) LoadError!List(
+        u8,
+    ) {
+        var held = self.files.lock()
+        defer held.unlock()
+        held.get().canonical(alloc, path)
+    }
+}
+
+/// A cache in memory, for the tests of the cold path.
+pub(package) const MemCache = @satisfies(Cache) linear struct {
+    entries: Mutex(List((Kind, Key, List(u8)))),
+    alloc: Allocator,
+
+    /// An empty cache.
+    pub fn init(alloc: Allocator) MemCache {
+        MemCache {
+            entries: Mutex(List((Kind, Key, List(u8)))).init(
+                List((Kind, Key, List(u8))).init(alloc)
+            ),
+            alloc
+        }
+    }
+
+    /// Frees the entries.
+    pub fn deinit(self: MemCache) void {
+        let MemCache { entries, alloc: _ } = self
+        let all = entries.into_inner()
+        let rest = for (_, _, bytes) in all.drain() { bytes.deinit() }
+        rest.free_empty()
+    }
+
+    /// A copy of the entry, if there is one.
+    pub fn get(self: &MemCache, alloc: Allocator, kind: Kind, key: Key) ?List(u8) {
+        var held = self.entries.lock()
+        defer held.unlock()
+        for (k, at, bytes) in held.get_mut().as_slice() {
+            if *k == kind and at.eql(&key) {
+                return List(u8).from_slice(alloc, bytes.as_slice()).ok()
+            }
+        }
+        None
+    }
+
+    /// Keeps a copy of `bytes`, replacing an entry of the same key.
+    pub fn put(self: &MemCache, kind: Kind, key: Key, @noescape bytes: []u8) void {
+        let Ok(copy) = List(u8).from_slice(self.alloc, bytes) else { return }
+        var held = self.entries.lock()
+        defer held.unlock()
+        let list = held.get_mut()
+        for i in 0..list.len() {
+            let Some(entry) = list.get_mut(i) else { break }
+            if entry.0 == kind and entry.1.eql(&key) {
+                mem.replace(List(u8), &mut entry.2, copy).deinit()
+                return
+            }
+        }
+        if list.try_push((kind, key, copy)) is Err((_, lost)) {
+            let (_, _, bytes) = lost
+            bytes.deinit()
+        }
+    }
+}
+
+// What the command line of a test session asks for: nothing.
+const NO_OVERRIDES: Overrides = Overrides {
+    profile: None,
+    release: false,
+    opt_level: None,
+    debug: None,
+    is_static: None,
+    leak_check: None,
+    pie: None,
+    c_malloc: None,
+    target: None,
+    cpu: None,
+    target_features: None,
+    main_stack: None,
+    max_grow_stack: None,
+    features: &[],
+    no_default_features: false,
+    all_features: false,
+    options: &[],
+    link_args: &[],
+}
+
+const ROOTS: [1]RootSpec = [RootSpec { kind: .Own, dir: "src", mount: "", id: "" }]
+const PACKAGES: [1]PackageInput = [
+    PackageInput { name: "app", roots: &ROOTS, note: None, dev_dependencies: &[] },
+]
+
+/// The files of the fixture project, as `(path, text)`.
+pub(package) const FILES: [4]([]u8, []u8) = [
+    (
+        "src/main.charmi",
+        "import util\nimport shapes\n\nfn main() void { util.helper() }\n\nfn bad_one() i32 { 1 }\n",
+    ),
+    (
+        "src/util.charmi",
+        "pub fn helper() void {}\n\npub fn bad_two() void {}\n\nfn three() i32 { 3 }\n",
+    ),
+    (
+        "src/shapes.charmi",
+        "pub const Point = struct {\n    x: i32,\n}\n\npub fn area(p: &Point) i32 { p.x }\n",
+    ),
+    ("src/extra.charmi", "fn alone() void {}\n"),
+]
+
+/// The starts of the fixture: every file of `src`.
+const STARTS: [4]Start = [
+    Start { pkg: 0, path: "src/main.charmi" },
+    Start { pkg: 0, path: "src/util.charmi" },
+    Start { pkg: 0, path: "src/shapes.charmi" },
+    Start { pkg: 0, path: "src/extra.charmi" },
+]
+
+/// The inputs of the fixture project and the settings they point at.
+pub(package) const Fixture = linear struct {
+    settings: Settings,
+
+    /// The settings of a package that asks for nothing.
+    pub fn init(alloc: Allocator) Stop!Fixture {
+        defer var project = kit.Kit.init(alloc)?
+        defer let parsed = project.parse("charmi.toml", "[package]\nname = \"app\"\n", .Root)?
+        defer var problems = Problems.init(alloc)
+        Ok(Fixture { settings: resolve(alloc, &parsed.manifest, &NO_OVERRIDES, &mut problems)? })
+    }
+
+    /// Frees the settings.
+    pub fn deinit(self: Fixture) void {
+        let Fixture { settings } = self
+        settings.deinit()
+    }
+
+    /// The inputs: the package `app` with every fixture file as a start.
+    pub fn inputs(self: &Fixture) Inputs { self.inputs_of(&PACKAGES, &STARTS) }
+
+    /// The inputs of other packages and starts, with the fixture's settings.
+    pub fn inputs_of(self: &Fixture, packages: []PackageInput, starts: []Start) Inputs {
+        Inputs {
+            packages,
+            files: starts,
+            modules: &[],
+            settings: &self.settings,
+            testing: false,
+            facts: false
+        }
+    }
+}

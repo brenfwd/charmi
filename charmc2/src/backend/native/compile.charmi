@@ -14,6 +14,11 @@
 // 5. The prologue, encoded last and placed first: relocations, unwind rows and line rows of the
 //    body move by its length.
 //
+// A function whose body is a `trampoline` (a static executable's entry, specification 10.1
+// `start`) has no prologue and no epilogue: the kernel enters it with the stack pointer at `argc`
+// and no return address, and the machine's code for the instruction is the whole function, as
+// Zig's naked `_start` is.  Its frame size is 0.
+//
 // Everything is allocated in the job's arena (`ctx.alloc()`); the same function, target and
 // options give the same bytes.
 
@@ -22,6 +27,7 @@ import backend.lir.builder.Builder
 import backend.lir.caps.Capabilities
 import backend.lir.function.Function
 import backend.lir.function.Symbol
+import backend.lir.inst.InstId
 import backend.lir.inst.TrapId
 import backend.native.alloc.RegAlloc
 import backend.native.emit.Emit
@@ -35,6 +41,7 @@ import backend.native.sink.UnwindRow
 import backend.native.toy.Toy
 import base.ctx.Ctx
 import base.stop.Stop
+import base.stop.fatal_bug
 import base.testctx.TestCtx
 import std.testing
 import std.testing.expect
@@ -55,8 +62,11 @@ pub const MachFunction = struct {
     /// The bytes from the canonical frame address down to the stack pointer of the body: what
     /// the stack-bound check adds up.
     pub frame_size: u32,
-    /// The offset of each slot from the canonical frame address (negative), for debug
-    /// information: a variable has it for its whole scope.
+    /// The offset of each slot from the stack pointer of the body, for debug information (a
+    /// location relative to the stack pointer register, `DW_OP_breg`): the body never moves the
+    /// stack pointer, so a variable has it for its whole scope.  Not from the frame address: a
+    /// frame realigned past the stack's alignment is a varying distance below it, as LLVM's
+    /// realigned frames address their objects from the stack pointer.
     pub slots: List(i32),
 
     /// A list of machine functions frees them with itself.
@@ -179,7 +189,7 @@ fn assemble(
     let alloc = ctx.alloc()
     var head = Sink.init(alloc)
     defer head.deinit()
-    let frame_size = m.prologue(&mut head, frame)?
+    let frame_size = if is_entry(f) { 0 } else { m.prologue(&mut head, frame)? }
     resolve(M, ctx, m, &mut head)?
     let shift = head.offset()
     var code = List(u8).init_capacity(alloc, (shift + e.sink.offset()) as usize)?
@@ -192,15 +202,24 @@ fn assemble(
     errdefer unwind.deinit()
     var lines = joined(LineRow, alloc, &[], e.lines.as_slice(), shift)?
     errdefer lines.deinit()
-    var slots = List(i32).init(alloc)
+    var slots = List(i32).from_slice(alloc, e.slots.as_slice())?
     errdefer slots.deinit()
-    for offset in e.slots.as_slice() { slots.push(offset - frame_size.truncate(i32))? }
     var symbols = List(Symbol).init(alloc)
     errdefer symbols.deinit()
     for id in f.symbol_ids().iter() {
         if f.symbol(id) is Some(symbol) { symbols.push(symbol)? }
     }
     Ok(MachFunction { code, relocs, symbols, lines, unwind, frame_size, slots })
+}
+
+// True when `f` is a program's entry: its one block ends with a `trampoline` (`verify` refuses
+// one with any other instruction but position markers).
+fn is_entry(f: &Function) bool {
+    if f.block_ids().len != 1 { return false }
+    let last = f.inst_count().saturating_sub(1)
+    f.inst(
+        InstId.try_from(last) ?? fatal_bug("backend.native.compile: no `InstId` has this number"),
+    ) is .Trampoline(_)
 }
 
 // The rows of `head`, then those of `body` `shift` bytes further: the rows of a function whose
