@@ -1,0 +1,157 @@
+// interp.kit: a host over a program of CIR text, for the fixtures of this directory and for the
+// differential tests of the stages that are checked against the interpreter.
+//
+// Exports (`import interp.kit.ProgramHost`): `ProgramHost`.
+//
+// A fixture is a program in CIR's text form.  `ProgramHost` answers the interpreter from it: a
+// function of the program is its body, with every deferred group run; `declare host fn` is an
+// `Answered` function, whose answer is its first argument; `declare fn` is an `Extern` one; a
+// layout is `types.layout`'s for the target given; a site is its span, relative to its function.
+// A declaration under `interp::template` is a template whose first parameter is compile-time;
+// its instance for `k` is the program's function of the same path followed by `_k`.
+
+import base.ctx.Ctx
+import base.decl.Decls
+import base.stop.Stop
+import cir.program.Program
+import cir.program.VTable
+import cir.scan.push_u128
+import cir.side.Defers
+import diag.diagnostic.Pos
+import interp.host.Answer
+import interp.host.Body
+import interp.host.Callee
+import interp.host.Located
+import interp.host.MachineOp
+import interp.trap.Site
+import types.key.TypeId
+import types.key.ValueId
+import types.layout.Layouts
+import types.layout.Sized
+import types.text.Printer
+
+const MACHINE_WORDS: [_]([]u8, MachineOp) = [
+    ("interp::comptime_alloc", .ComptimeAlloc),
+    ("interp::comptime_free", .ComptimeFree),
+    ("interp::comptime_slice", .ComptimeSlice),
+    ("interp::page_alloc", .PageAlloc),
+    ("interp::page_free", .PageFree),
+    ("interp::page_resize", .PageResize),
+    ("interp::page_remap", .PageRemap),
+]
+
+// The path of a declared template: its first parameter is compile-time, and its instance for
+// the value `k` is the function of the program whose path is the template's and then `_k`.
+const TEMPLATE_WORD: []u8 = "interp::template"
+
+// True when `text` begins with `prefix`.
+fn begins(text: []u8, prefix: []u8) bool {
+    text.len >= prefix.len and (text.slice(0, prefix.len) ?? "") == prefix
+}
+
+/// A `Host` that answers from a program read from text.
+pub const ProgramHost = struct {
+    pub program: &Program,
+    /// The decisions for each function of the program, in the program's order.
+    pub defers: &List(Defers),
+    pub layouts: Layouts,
+    pub decls: &Decls,
+
+    /// A function of the program is its body; a declared one is answered or `extern`.
+    pub fn callee(self: &ProgramHost, ctx: &Ctx, name: ValueId) Stop!Callee {
+        for index in 0..self.program.function_count() {
+            let function = self.program.function(index) ?? break
+            if function.name != name { continue }
+            let defers = self.defers.get(index)
+                ?? return Err(ctx.bug("interp kit: a function without its decisions"))
+            return Ok(.Body(Body { function, defers }))
+        }
+        for entry in self.program.declared() {
+            if entry.name != name { continue }
+            if not entry.host { return Ok(.Extern) }
+            if self.machine_op(ctx, name)? is Some(op) { return Ok(.Machine(op)) }
+            if begins(self.path_of(ctx, name)?, TEMPLATE_WORD) { return Ok(.Template(1)) }
+            return Ok(.Answered)
+        }
+        Err(ctx.bug("interp kit: a function the program does not have"))
+    }
+
+    // The machine operation a declaration's path names: `interp::` and the operation's word,
+    // which a fixture may follow by a suffix per element type.
+    fn machine_op(self: &ProgramHost, ctx: &Ctx, name: ValueId) Stop!?MachineOp {
+        let path = self.path_of(ctx, name)?
+        for (word, op) in MACHINE_WORDS {
+            if begins(path, word) { return Ok(Some(op)) }
+        }
+        Ok(None)
+    }
+
+    // The path of the function reference `name`, in the job's memory.
+    fn path_of(self: &ProgramHost, ctx: &Ctx, name: ValueId) Stop![]u8 {
+        let .Fn(function) = self.layouts.types.pool.value_key(name) else { return Ok("") }
+        var text = List(u8).init(ctx.alloc())
+        let written = Printer
+            .init(ctx, self.layouts.types.pool, self.decls)
+            .write_fn_ref(&mut text, function.target)
+        if written is Err(stop) {
+            text.deinit()
+            return Err(stop)
+        }
+        Ok(text.leak())
+    }
+
+    /// The first argument.
+    pub fn answer(
+        self: &ProgramHost,
+        ctx: &Ctx,
+        name: ValueId,
+        args: []ValueId,
+        stack: []Site,
+    ) Stop!Answer {
+        _ = name
+        _ = stack
+        _ = self
+        let first = args.get(0)
+            ?? return Err(ctx.bug("interp kit: an answered call without arguments"))
+        Ok(.Value(*first))
+    }
+
+    /// The function whose path is the template's followed by `_` and its first argument.
+    pub fn instance(self: &ProgramHost, ctx: &Ctx, name: ValueId, args: []ValueId) Stop!ValueId {
+        let first = args.get(0) ?? return Err(ctx.bug("interp kit: a template without arguments"))
+        let .Int(k) = self.layouts.types.pool.value_key(*first) else {
+            return Err(ctx.bug("interp kit: a template argument that is no integer"))
+        }
+        defer var wanted = List(u8).init(ctx.alloc())
+        wanted.extend_from_slice(self.path_of(ctx, name)?)?
+        wanted.push(b'_')?
+        _ = push_u128(&mut wanted, k.bits)?
+        for index in 0..self.program.function_count() {
+            let function = self.program.function(index) ?? break
+            if self.path_of(ctx, function.name)? == wanted.as_slice() { return Ok(function.name) }
+        }
+        Err(ctx.bug("interp kit: a template without the instance asked"))
+    }
+
+    /// The layout of `ty` on the host's target.
+    pub fn layout(self: &ProgramHost, ctx: &Ctx, ty: TypeId) Stop!Sized {
+        self.layouts.layout(ctx, ty)
+    }
+
+    /// The table the program declares for the pair.
+    pub fn vtable(self: &ProgramHost, ctx: &Ctx, iface: TypeId, concrete: TypeId) Stop!?VTable {
+        _ = ctx
+        Ok(self.program.find_vtable(iface, concrete))
+    }
+
+    /// The span of the site, relative to its function; no text.
+    pub fn locate(self: &ProgramHost, ctx: &Ctx, site: Site) Stop!Located {
+        _ = ctx
+        var at = Pos.rel(0, 0)
+        if site.span is Some(id) and self.program.find(site.function) is Some(function) {
+            let span = function.span(id)
+            at = Pos.rel(span.lo, span.hi)
+        }
+        Ok(Located { at, text: "", place: "" })
+    }
+}

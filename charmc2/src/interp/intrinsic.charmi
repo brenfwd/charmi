@@ -1,0 +1,483 @@
+// interp.intrinsic: the built-in operations of `cir.inst.IntrinsicOp`.
+//
+// Exports, each imported by name (`import interp.intrinsic.perform`): `perform`,
+// `at_compile_time`, `AtCompileTime`.
+//
+// `at_compile_time` is the table of what `Mode.CompileTime` does with each operation (10.1,
+// column CT); `Mode.Reference` executes every one with the semantics of one thread, except the
+// few that need the operating system or another stack, which are not implemented there:
+//
+//   atomic.*            the plain read or write of the scalar at the pointer; `add` and `sub`
+//                       wrap; `max` and `min` compare by the type's sign; `cmpxchg` and
+//                       `cmpxchg_weak` write `new` when the value equals `expected`, never
+//                       fail otherwise, and give the value before; `fence` does nothing
+//   float.*             IEEE 754 at the operand's width, each rounded once
+//   hint.likely unlikely, math.value_barrier    the operand
+//   hint.assume         `Trap.Assume` when the operand is false; `hint.prefetch_at` nothing
+//   math.count_ones leading_zeros trailing_zeros    counted in the operand's width: 0 gives
+//                       the width for the two zero counts
+//   math.byte_swap reverse_bits    within the operand's width
+//   mem.leak, pattern.destructure    nothing (the operand is not read: its linear parts
+//                       may already be moved out)
+//   mem.uninit          a value no byte of which is written
+//   mem.copy mem.set    on the bytes of `n` elements; nothing for `n` = 0
+//   mem.from_raw_parts(_mut)    the slice; at compile time `n` elements at `p` must lie in
+//                       `p`'s object unless `n` is 0
+//   int.checked_*       `Some` of the exact result, `None` where the plain operator fails
+//   int.saturating_*    the exact result clamped to the type's bounds
+//   int.*_unchecked     the exact result; `Trap.Overflow` when it does not fit
+//   int.min int.max     by the type's sign
+//   ptr.add ptr.sub     the address moved by a count of elements, wrapping; the provenance
+//                       stays, so a pointer moved out of its object fails where it is used
+//   slice.copy_from     `Trap.LenEq` unless the lengths are equal
+//   valgrind.request    0
+//   x86.crc32c aarch64.crc32    the CRC of the second operand's bytes, low byte first, into
+//                       the first; no inversion
+//   rt.stack_check      true, and one more live activation of the function, unless the bound
+//                       of its `@recursive` attribute is reached; `rt.stack_leave` one fewer
+//   bench.state, heap.process_state, heap.c_state, heap.tls_stripe, fiber.tls_slot,
+//   sys.errno_location  (`Mode.Reference`) the address of one zeroed block per evaluation, of
+//                       the size 10.1 gives it
+//   bench.keep_addr, thread.set_stack_low, crypto.secure_zero (zeroes), heap.c_max_align (16)
+//                       (`Mode.Reference`) as 10.1 says
+//
+// The vector operations are in `interp.vector`; the operations above on a vector apply lane by
+// lane.
+
+import base.ctx.Ctx
+import cir.inst.IntrinsicOp
+import interp.arith
+import interp.code.IntrinsicCode
+import interp.code.Part
+import interp.code.Val
+import interp.exec.Machine
+import interp.exec.Reg
+import interp.memory.BASE
+import interp.memory.Ptr
+import interp.ops
+import interp.repr.Env
+import interp.repr.Scalar
+import interp.trap.Arith
+import interp.trap.ArithOp
+import interp.trap.Halt
+import interp.trap.Lengths
+import interp.vector
+import types.key.NONE_CASE
+import types.key.SOME_CASE
+import types.key.TypeId
+
+/// What `Mode.CompileTime` does with an operation (10.1, column CT).
+pub const AtCompileTime = enum(u8) {
+    /// Evaluated exactly: the result of run time.
+    Eval,
+    /// `C0003`: a run-time operation.
+    Refused,
+    /// Returns its operand.
+    Identity,
+    /// Does nothing.
+    NoOp,
+    /// A value with unspecified contents: reading it is an error.
+    UninitValue,
+    /// The constant 0.
+    Zero,
+    /// `C0004` when the operand is false.
+    FailsIfFalse,
+}
+
+/// What `Mode.CompileTime` does with `op`.
+pub fn at_compile_time(op: IntrinsicOp) AtCompileTime {
+    match op {
+        .BenchState | .BenchKeepAddr | .CryptoSecureZero | .FiberSwitch | .FiberTlsSlot => .Refused,
+        .HeapProcessState | .HeapCState | .HeapTlsStripe | .HeapCFree | .HeapCMaxAlign => .Refused,
+        .SysSpawnAddchdir | .SysCLayout | .SysErrnoLocation | .ThreadSetStackLow => .Refused,
+        .ArchCpuHas => .Refused,
+        .HintLikely | .HintUnlikely | .MathValueBarrier => .Identity,
+        .AtomicFence | .HintPrefetchAt | .MemLeak | .PatternDestructure => .NoOp,
+        .MemUninit => .UninitValue,
+        .ValgrindRequest => .Zero,
+        .HintAssume => .FailsIfFalse,
+        _ => .Eval,
+    }
+}
+
+const U32: Scalar = Scalar { kind: .Uint, bytes: 4 }
+const USIZE: Scalar = Scalar { kind: .Uint, bytes: 8 }
+const CRC32C: u64 = 0x82F6_3B78
+const CRC32: u64 = 0xEDB8_8320
+
+fn operand(m: &Machine, v: &IntrinsicCode, index: u32) Part { m.part(v.first + index) }
+
+// True when the first operand is a vector: the operation applies lane by lane.
+fn on_vector(m: &Machine, v: &IntrinsicCode) bool { not operand(m, v, 0).scalar.is_some() }
+
+fn value(m: &mut Machine, v: &IntrinsicCode, index: u32) Halt!Val {
+    let part = operand(m, v, index)
+    m.read(part.arg, part.scalar)
+}
+
+// Writes the scalar result `bits`.
+fn give(m: &mut Machine, v: &IntrinsicCode, bits: u128) Halt!void {
+    let Some(dst) = v.dst else { return Ok() }
+    m.write(dst, v.scalar, Reg { bits: arith.wrap(v.scalar, bits), prov: 0, set: true })
+}
+
+// The size of what a pointer or slice of type `ty` points to.
+fn pointee_size(m: &mut Machine, ctx: &Ctx, env: Env, ty: TypeId) Halt!u64 {
+    let to = match env.types.key(env.types.base(ctx, ty)?) {
+        .Ptr(pointer) => pointer.to,
+        .Ref(reference) => reference.to,
+        .Slice(slice) => slice.of,
+        _ => return Err(.Stopped(ctx.bug("interp: an intrinsic on a pointer of no pointer type"))),
+    }
+    Ok(m.image.reprs.get(ctx, env, to)?.size)
+}
+
+// The pointer and the length of the slice operand `index`.
+fn slice_operand(m: &mut Machine, v: &IntrinsicCode, index: u32) Halt!(Val, u64) {
+    let part = operand(m, v, index)
+    let at = m.bytes_of(part.arg, 16)?
+    let first = m.image.memory.load(at, m.image.memory.word())
+    let len = m.image.memory.load(at + 8, 8)
+    if not first.set or not len.set { return Err(m.uninit(16)) }
+    Ok((Val { bits: first.bits, prov: first.prov }, len.bits.truncate(u64)))
+}
+
+/// Performs the intrinsic `v` of the running frame.
+// fmt-allow: too-long-fn one arm per group of operations
+pub fn perform(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    if env.mode == .CompileTime {
+        match at_compile_time(v.op) {
+            .Refused => return Err(m.fail(.RunTimeOnly(v.op))),
+            .NoOp => return Ok(),
+            .Zero => return give(m, v, 0),
+            .Eval | .Identity | .UninitValue | .FailsIfFalse => {},
+        }
+    }
+    match v.op {
+        .AtomicLoad |
+            .AtomicStore |
+            .AtomicSwap |
+            .AtomicCmpxchg |
+            .AtomicCmpxchgWeak |
+            .AtomicAdd |
+            .AtomicSub |
+            .AtomicAnd |
+            .AtomicOr |
+            .AtomicXor |
+            .AtomicMax |
+            .AtomicMin => atomic(m, v),
+        .AtomicFence |
+            .HintPrefetchAt |
+            .MemLeak |
+            .PatternDestructure |
+            .BenchKeepAddr |
+            .ThreadSetStackLow => Ok(),
+        .FloatSqrt |
+            .FloatFma |
+            .FloatFloor |
+            .FloatCeil |
+            .FloatTrunc |
+            .FloatRound |
+            .FloatRoundEven |
+            .FloatAbs |
+            .FloatCopysign |
+            .FloatMinimum |
+            .FloatMaximum => if on_vector(m, v) {
+            vector.lifted(m, ctx, env, v)
+        } else {
+            floats(m, v)
+        },
+        .HintLikely | .HintUnlikely | .MathValueBarrier => {
+            let a = value(m, v, 0)?
+            let Some(dst) = v.dst else { return Ok() }
+            m.write(dst, v.scalar, Reg { bits: a.bits, prov: a.prov, set: true })
+        },
+        .HintAssume => if value(m, v, 0)?.bits == 0 { Err(m.fail(.Assume)) } else { Ok() },
+        .MathCountOnes |
+            .MathLeadingZeros |
+            .MathTrailingZeros |
+            .MathByteSwap |
+            .MathReverseBits => if on_vector(m, v) {
+            vector.lifted(m, ctx, env, v)
+        } else {
+            bits_of(m, v)
+        },
+        .MemUninit => uninit_value(m, ctx, env, v),
+        .MemCopy |
+            .MemSet |
+            .MemFromRawParts |
+            .MemFromRawPartsMut |
+            .SliceCopyFrom |
+            .CryptoSecureZero => memory(m, ctx, env, v),
+        .ValgrindRequest => give(m, v, 0),
+        .HeapCMaxAlign => give(m, v, 16),
+        .X86Crc32c => crc(m, v, CRC32C),
+        .Aarch64Crc32 => crc(m, v, CRC32),
+        .IntCheckedAdd | .IntCheckedSub | .IntCheckedMul | .IntCheckedDiv | .IntCheckedRem => {
+            if on_vector(m, v) { vector.lifted(m, ctx, env, v) } else { checked(m, ctx, env, v) }
+        },
+        .IntSaturatingAdd |
+            .IntSaturatingSub |
+            .IntSaturatingMul |
+            .IntMin |
+            .IntMax |
+            .IntAddUnchecked |
+            .IntSubUnchecked |
+            .IntMulUnchecked => if on_vector(m, v) {
+            vector.lifted(m, ctx, env, v)
+        } else {
+            integers(m, v)
+        },
+        .PtrAdd | .PtrSub => {
+            let p = value(m, v, 0)?
+            let n = value(m, v, 1)?.bits.truncate(u64)
+            let step = n *% pointee_size(m, ctx, env, operand(m, v, 0).ty)?
+            let addr = p.bits.truncate(u64)
+            let moved = if v.op == .PtrAdd { addr +% step } else { addr -% step }
+            let Some(dst) = v.dst else { return Ok() }
+            m.write(dst, v.scalar, Reg { bits: moved as u128, prov: p.prov, set: true })
+        },
+        .RtStackCheck => {
+            let fits = m.activate()?
+            give(m, v, if fits { 1 } else { 0 })
+        },
+        .RtStackLeave => {
+            m.deactivate()
+            Ok()
+        },
+        .BenchState => state(m, v, 1024),
+        .HeapProcessState => state(m, v, 16384),
+        .HeapCState => state(m, v, 4096),
+        .HeapTlsStripe | .FiberTlsSlot => state(m, v, 8),
+        .SysErrnoLocation => state(m, v, 4),
+        .FiberSwitch | .HeapCFree | .SysSpawnAddchdir | .SysCLayout | .ArchCpuHas => Err(
+            .Stopped(
+                ctx.unimplemented("an operating-system intrinsic in the reference interpreter"),
+            ),
+        ),
+        .X86Pshufb |
+            .Aarch64Tbl1 |
+            .VecSplat |
+            .VecFromArray |
+            .VecToArray |
+            .VecLane |
+            .VecWithLane |
+            .VecSelect |
+            .VecAll |
+            .VecAny |
+            .VecCount |
+            .VecToBits |
+            .VecShuffle |
+            .VecReduceAddWrapping |
+            .VecReduceMulWrapping |
+            .VecReduceMin |
+            .VecReduceMax |
+            .VecReduceAnd |
+            .VecReduceOr |
+            .VecReduceXor |
+            .VecReduceAdd |
+            .VecReduceMul |
+            .VecReduceMinimum |
+            .VecReduceMaximum |
+            .VecLoad |
+            .VecStore => vector.intrinsic(m, ctx, env, v),
+    }
+}
+
+// The address of the zeroed block of `size` bytes that stands for a piece of run-time state:
+// one per operation and evaluation.
+fn state(m: &mut Machine, v: &IntrinsicCode, size: u64) Halt!void {
+    let key = (v.op as u8) as usize
+    while m.states_of.len() <= key { m.states_of.push(Val { bits: 0, prov: 0 })? }
+    var found = *(m.states_of.get(key) ?? &Val { bits: 0, prov: 0 })
+    if found.prov == 0 {
+        let addr = m.image.memory.alloc_block(size, 16)?
+        m.image.memory.fill(addr - BASE, size, 0)
+        let prov = m.image.memory.new_object(addr, size, .Heap, true, 0)?
+        found = Val { bits: addr as u128, prov }
+        if m.states_of.get_mut(key) is Some(slot) { *slot = found }
+    }
+    let Some(dst) = v.dst else { return Ok() }
+    m.write(dst, v.scalar, Reg { bits: found.bits, prov: found.prov, set: true })
+}
+
+fn atomic(m: &mut Machine, v: &IntrinsicCode) Halt!void {
+    let p = value(m, v, 0)?
+    // The scalar accessed: the result's, or the stored value's for a store.
+    let scalar = if v.op == .AtomicStore { operand(m, v, 1).scalar } else { v.scalar }
+    let len = scalar.bytes as u64
+    let write = v.op != .AtomicLoad
+    let at = m.resolve(p.bits.truncate(u64), p.prov, len, write)?
+    var old = Reg { bits: 0, prov: 0, set: true }
+    if v.op != .AtomicStore {
+        let loaded = m.image.memory.load(at, len)
+        if not loaded.set { return Err(m.uninit(len)) }
+        old = Reg { bits: arith.wrap(scalar, loaded.bits), prov: loaded.prov, set: true }
+    }
+    if write {
+        let b = value(m, v, 1)?
+        var new = Reg { bits: b.bits, prov: b.prov, set: true }
+        match v.op {
+            .AtomicAdd => { new = number(arith.wrap(scalar, old.bits +% b.bits)) },
+            .AtomicSub => { new = number(arith.wrap(scalar, old.bits -% b.bits)) },
+            .AtomicAnd => { new = number(old.bits & b.bits) },
+            .AtomicOr => { new = number(old.bits | b.bits) },
+            .AtomicXor => { new = number(old.bits ^ b.bits) },
+            .AtomicMax => if arith.compare(.Ge, scalar, old.bits, b.bits) { new = old },
+            .AtomicMin => if arith.compare(.Le, scalar, old.bits, b.bits) { new = old },
+            .AtomicCmpxchg | .AtomicCmpxchgWeak => {
+                let replacement = value(m, v, 2)?
+                new = if old.bits == b.bits {
+                    Reg { bits: replacement.bits, prov: replacement.prov, set: true }
+                } else {
+                    old
+                }
+            },
+            _ => {},
+        }
+        m.store(at, scalar, new)
+    }
+    let Some(dst) = v.dst else { return Ok() }
+    m.write(dst, scalar, old)
+}
+
+fn number(bits: u128) Reg { Reg { bits, prov: 0, set: true } }
+
+fn floats(m: &mut Machine, v: &IntrinsicCode) Halt!void {
+    let a = value(m, v, 0)?.bits
+    var b: u128 = 0
+    var c: u128 = 0
+    if v.len > 1 { b = value(m, v, 1)?.bits }
+    if v.len > 2 { c = value(m, v, 2)?.bits }
+    give(m, v, ops.float_op(v.op, v.scalar, a, b, c))
+}
+
+// The bit counts, the byte swap and the bit reversal.
+fn bits_of(m: &mut Machine, v: &IntrinsicCode) Halt!void {
+    let scalar = operand(m, v, 0).scalar
+    give(m, v, ops.bits_op(v.op, scalar, value(m, v, 0)?.bits))
+}
+
+fn uninit_value(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let Some(dst) = v.dst else { return Ok() }
+    if dst.reg { return m.write(dst, v.scalar, Reg { bits: 0, prov: 0, set: false }) }
+    let size = m.image.reprs.get(ctx, env, v.ty)?.size
+    let at = m.locate(dst.at, size, true)?
+    m.image.memory.mark(at, size, false)
+    Ok()
+}
+
+fn memory(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    match v.op {
+        .MemCopy => {
+            let dst = value(m, v, 0)?
+            let src = value(m, v, 1)?
+            let n = value(m, v, 2)?.bits.truncate(u64)
+            let len = n.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
+            if len == 0 { return Ok() }
+            let from = m.resolve(src.bits.truncate(u64), src.prov, len, false)?
+            let to = m.resolve(dst.bits.truncate(u64), dst.prov, len, true)?
+            m.image.memory.move_bytes(to, from, len)
+        },
+        .MemSet => {
+            let dst = value(m, v, 0)?
+            let byte = value(m, v, 1)?.bits.truncate(u8)
+            let n = value(m, v, 2)?.bits.truncate(u64)
+            if n == 0 { return Ok() }
+            let to = m.resolve(dst.bits.truncate(u64), dst.prov, n, true)?
+            m.image.memory.fill(to, n, byte)
+        },
+        .CryptoSecureZero => {
+            let (first, len) = slice_operand(m, v, 0)?
+            if len == 0 { return Ok() }
+            let to = m.resolve(first.bits.truncate(u64), first.prov, len, true)?
+            m.image.memory.fill(to, len, 0)
+        },
+        .SliceCopyFrom => {
+            let (dst, dst_len) = slice_operand(m, v, 0)?
+            let (src, src_len) = slice_operand(m, v, 1)?
+            if dst_len != src_len {
+                return Err(m.fail(.LenEq(Lengths { dst: dst_len, src: src_len })))
+            }
+            let len = dst_len.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
+            if len == 0 { return Ok() }
+            let from = m.resolve(src.bits.truncate(u64), src.prov, len, false)?
+            let to = m.resolve(dst.bits.truncate(u64), dst.prov, len, true)?
+            m.image.memory.move_bytes(to, from, len)
+        },
+        _ => {
+            // `mem.from_raw_parts(p, n)` and its `_mut` form.
+            let p = value(m, v, 0)?
+            let n = value(m, v, 1)?.bits.truncate(u64)
+            let len = n.saturating_mul(pointee_size(m, ctx, env, operand(m, v, 0).ty)?)
+            if env.mode == .CompileTime and n > 0 {
+                _ = m.resolve(p.bits.truncate(u64), p.prov, len, false)?
+            }
+            let Some(dst) = v.dst else { return Ok() }
+            let at = m.locate(dst.at, 16, true)?
+            m.image.memory.store_ptr(at, Ptr { addr: p.bits.truncate(u64), prov: p.prov })
+            m.image.memory.store(at + 8, 8, n as u128)
+        },
+    }
+    Ok()
+}
+
+// One CRC step per byte of the second operand, low byte first, with the reflected polynomial.
+fn crc(m: &mut Machine, v: &IntrinsicCode, polynomial: u64) Halt!void {
+    var state = value(m, v, 0)?.bits.truncate(u64) & 0xFFFF_FFFF
+    let data = value(m, v, 1)?.bits
+    for byte in 0..(operand(m, v, 1).scalar.bytes as u32) {
+        state ^= data.shr_wrapping((byte * 8) as u128).truncate(u64) & 0xFF
+        for _ in 0..8u32 {
+            let low = state & 1
+            state >>= 1
+            if low == 1 { state ^= polynomial }
+        }
+    }
+    give(m, v, state as u128)
+}
+
+// `int.checked_*`: the option of the exact result.
+fn checked(m: &mut Machine, ctx: &Ctx, env: Env, v: &IntrinsicCode) Halt!void {
+    let scalar = operand(m, v, 0).scalar
+    let a = value(m, v, 0)?.bits
+    let b = value(m, v, 1)?.bits
+    let result = arith.binary(ops.checked_op(v.op), scalar, a, b).ok()
+    let Some(dst) = v.dst else { return Ok() }
+    let repr = m.image.reprs.get(ctx, env, v.ty)?
+    let .Tagged(tag) = repr.shape else {
+        return Err(.Stopped(ctx.bug("interp: a checked operation whose result is no option")))
+    }
+    let at = m.locate(dst.at, repr.size, true)?
+    m.image.memory.mark(at, repr.size, false)
+    if result is Some(bits) {
+        m.image.memory.store(at, tag.bytes as u64, SOME_CASE as u128)
+        m.image.memory.store(at + tag.payload, scalar.bytes as u64, bits)
+    } else {
+        m.image.memory.store(at, tag.bytes as u64, NONE_CASE as u128)
+    }
+    Ok()
+}
+
+fn integers(m: &mut Machine, v: &IntrinsicCode) Halt!void {
+    let part = operand(m, v, 0)
+    let a = value(m, v, 0)?.bits
+    let b = value(m, v, 1)?.bits
+    match ops.int_op(v.op, part.scalar, a, b) {
+        Ok(bits) => give(m, v, bits),
+        Err(_) => {
+            let signed = part.scalar.kind == .Sint
+            let op = unchecked_op(v.op)
+            Err(m.fail(.Overflow(Arith { op, ty: part.ty, signed, lhs: a, rhs: b })))
+        },
+    }
+}
+
+// The operator an `int.*_unchecked` operation reports when it overflows.
+fn unchecked_op(op: IntrinsicOp) ArithOp {
+    match op {
+        .IntAddUnchecked => .Add,
+        .IntSubUnchecked => .Sub,
+        _ => .Mul,
+    }
+}
